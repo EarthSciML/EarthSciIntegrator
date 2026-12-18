@@ -333,6 +333,48 @@ function with_plan_document_error(f, path, opname)
     end
 end
 
+"""Keep the frozen outputs and the observed definitions they and the initial conditions read."""
+function frozen_observeds_flat(flat)
+    terms = [EarthSciAST.TermOrigin(; component = FROZEN_COMPONENT)]
+    flat, _, _ = EarthSciAST._select_flat(flat, :all, terms)
+    # EarthSciAST 0.20's selection treats indexed definitions as roots. Follow
+    # those definitions only when a retained equation actually reads them.
+    equations = EarthSciAST._tpl_augmented_equations(flat.equations, flat.template_registry)
+    ics = vcat(flat.initialization_equations, [Equation(VarExpr(n), rhs) for (n, rhs) in flat.field_ics])
+    roots = Set{String}()
+    for eq in EarthSciAST._tpl_augmented_equations(ics, flat.template_registry)
+        union!(roots, EarthSciAST.free_variables(eq.lhs), EarthSciAST.free_variables(eq.rhs))
+    end
+    defs = Dict{String, Vector{ASTExpr}}()
+    # Arrayed definitions can be filed as states in the flattened system.
+    names = [defined_name(eq.lhs) for eq in flat.equations]
+    for (eq, n) in zip(equations, names)
+        if n === nothing
+            union!(roots, EarthSciAST.free_variables(eq.lhs), EarthSciAST.free_variables(eq.rhs))
+        else
+            push!(get!(Vector{ASTExpr}, defs, n), eq.lhs, eq.rhs)
+        end
+    end
+    live = Set{String}()
+    todo = collect(roots)
+    while !isempty(todo)
+        name = pop!(todo)
+        name in live && continue
+        push!(live, name)
+        for expr in get(defs, name, ())
+            append!(todo, EarthSciAST.free_variables(expr))
+        end
+    end
+    keep = [n === nothing || n in live for n in names]
+    kept_var(k) = !haskey(defs, k) || k in live
+    return EarthSciAST.FlattenedSystem(
+        flat; equations = flat.equations[keep], equation_contributions = flat.equation_contributions[keep],
+        observed_variables = filter(p -> kept_var(first(p)), flat.observed_variables),
+        state_variables = filter(p -> kept_var(first(p)), flat.state_variables),
+        lifted_shapes = filter(p -> kept_var(first(p)), flat.lifted_shapes)
+    )
+end
+
 """
 Load and build the derived document at `path` (§8.1). The document is loaded
 and flattened once, and the problem is built as its program (EarthSciAST's
@@ -583,7 +625,7 @@ function evaluate(f, d::PlanDocument, u, p, t, fs = nothing, shifts = (); at_cel
         return f(w.du)
     finally
         _release(d, w)
-        _profile_document_stop(profiled, d.path, gc === nothing ? :domain : :cells, gc === nothing ? 0 : size(last(gc), 2))
+        _profile_document_stop(profiled, d.path, gc === nothing ? :domain : :cells, gc === nothing ? 0 : size(gc.cells, 2))
     end
 end
 
@@ -1811,11 +1853,21 @@ function plan_problem(
         return path, h, bytes
     end
     checked_path(op, kind) = checked_rel("derived/$op.$kind.esm", "operator '$op'")
-    # Each derived document is built once (§8.1), whichever reader asks first.
-    function build_doc(op, kind)
+    # Each derived document or observeds-only selection is built once (§8.1).
+    function build_doc(op, kind, observeds_only)
         path, h, bytes = checked_path(op, kind)
         workers = kind == "rhs" ? rhs_workers : 1
-        build() = build_plan_document(path, op, tspan; json = String(bytes), arrays, threads = workers)
+        entry = get(plan["operators"], op, nothing)
+        observeds_only = observeds_only ||
+            (kind == "frozen_residual" && get(entry, "frozen_gives_residual", false) === true && haskey(entry, "forcing"))
+        function build()
+            json = String(bytes)
+            observeds_only || return build_plan_document(path, op, tspan; json, arrays, threads = workers)
+            flat = with_plan_document_error(path, op) do
+                frozen_observeds_flat(EarthSciAST.flatten(EarthSciAST.load_string(json; base_path = dirname(abspath(path)))))
+            end
+            return build_plan_document(path, op, tspan; flat, arrays, threads = workers)
+        end
         cache === nothing && return build()
         # A derived document is self-contained (spec/plan.md §6.1: no data
         # sources, function tables or other files), so its bytes and the
@@ -1823,11 +1875,13 @@ function plan_problem(
         # its workspaces also have the same worker budget.
         key = arrays ? h * ":runtime_arrays" : h
         workers > 1 && (key *= ":threads=$workers")
+        observeds_only && (key *= ":observeds_only")
         d = get!(build, cache, (key, tspan))
         return _with(d; path)
     end
-    docs = Dict{Tuple{String, String}, PlanDocument}()
-    doc(op, kind) = get!(() -> build_doc(op, kind), docs, (String(op), String(kind)))
+    docs = Dict{Tuple{String, String, Bool}, PlanDocument}()
+    doc(op, kind, observeds_only = false) =
+        get!(() -> build_doc(op, kind, observeds_only), docs, (String(op), String(kind), observeds_only))
     read_docjson(op, kind) = JSON.parsefile(joinpath(dir, "derived/$op.$kind.esm"))
     function discover_rhs(n)
         _, _, bytes = checked_path(n, "rhs")
@@ -1885,7 +1939,7 @@ function plan_problem(
                 return nothing
             end
             # Built now, from the document the check loaded.
-            return docs[(n, "jacobian")] = build_plan_document(path, n, tspan; flat, arrays)
+            return docs[(n, "jacobian", false)] = build_plan_document(path, n, tspan; flat, arrays)
         end
         return doc(n, "jacobian")
     end
@@ -2365,7 +2419,10 @@ function frozen_docs(name, entry, L::DofLayout, pnames, doc, zdofs)
     length(names) == length(fdofs) || throw(
         ConfigError("operator '$name': the plan entry lists $(length(names)) frozen observeds, its frozen residual document $(length(fdofs))")
     )
-    return FrozenDocs(names, r, j, length(Lf.names), tolf, fdofs, points)
+    # D245: build_doc selects the observeds alone when the residual reads data.
+    gives = get(entry, "frozen_gives_residual", false) === true && !haskey(entry, "forcing")
+    observeds = gives ? bind_document(doc(name, "frozen_residual", true), Lf, pnames, name) : r
+    return FrozenDocs(names, r, j, length(Lf.names), tolf, fdofs, points, gives, observeds)
 end
 
 """

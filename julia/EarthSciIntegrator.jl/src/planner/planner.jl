@@ -299,6 +299,8 @@ function operator_json(m::PlanModel, op::PlanOperator, stiff, held = nothing)
         bj === nothing || (d["bounds"] = bj)
         # §6.5: the frozen observeds, in order (D125).
         isempty(op.frozen) || (d["frozen"] = Any[op.frozen...])
+        # D245: the frozen residual document also gives G.
+        (!isempty(op.frozen) && op.frozen_gives_residual) && (d["frozen_gives_residual"] = true)
         return d
     end
     d = Dict{String, Any}(

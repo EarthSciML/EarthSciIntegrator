@@ -950,6 +950,30 @@ pub fn residual_document(
     Ok(solved_document(info, name, &zrhs, &[], &refs))
 }
 
+/// §6.5 (D245): the frozen residual document of algebraic operator `op`
+/// that a `relax` node solves: §6.4's residual document's state equations
+/// of the unknowns, with the frozen states `extra`, keeping the observeds
+/// the residuals and `refs` reach.
+pub fn frozen_residual_with_residual(
+    info: &ModelInfo,
+    name: &str,
+    op: &crate::operators::Operator,
+    at: &str,
+    extra: &[(String, Value, Value)],
+    refs: &BTreeSet<String>,
+) -> Result<Value> {
+    let mut zrhs = BTreeMap::new();
+    let mut all = refs.clone();
+    for (r, z) in op.residuals.iter().zip(&op.pairing) {
+        zrhs.insert(
+            z.clone(),
+            crate::algebraic::residual_rhs(info, r, &info.shapes[z], at)?,
+        );
+        all.extend(r.refs.iter().cloned());
+    }
+    Ok(solved_document(info, name, &zrhs, extra, &all))
+}
+
 /// §6.5: the frozen residual document of operator `name`, with the frozen
 /// states `extra`, keeping the observeds `refs` reach.
 pub fn frozen_residual_document(

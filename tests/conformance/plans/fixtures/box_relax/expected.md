@@ -2,7 +2,7 @@
 
 A toy of MOSAIC's MESA for the `relax` method (D173, spec/methods.md §15.9). In each of three cells a solid `Salt.E` (`lb` 0) exchanges with a liquid `L = T - E`, saturation `S = L/K`, rate `g = S - 1` (the constraint `0 ~ g`). The equilibrium is `E = max(T - K, 0)`: `(6, 0, 9.9)` for `T = (10, 1, 10)`, `K = (4, 2, 0.1)`. The solve starts from the guess `E0 = (0, 0.005, 0)` (`warm_start` `initial`, D167).
 
-**Operator `salt`.** kind `algebraic`, locality `pointwise`, a block structure of one element per cell (`block_diagonal`), so `linsolve` resolves to `block_lu` (unused by `relax`) and each cell is a block that stops on its own. `bounds` `{"Salt.E": {"lb": 0}}`. `frozen` `["Salt.L", "Salt.phi", "Salt.small", "Salt.full"]`: the relax observeds in the order capacity, measure, snap, stop (spec/plan.md §6.5), none read by the residual and all reading the unknown, so `salt` has a `frozen_residual` document.
+**Operator `salt`.** kind `algebraic`, locality `pointwise`, a block structure of one element per cell (`block_diagonal`), so `linsolve` resolves to `block_lu` (unused by `relax`) and each cell is a block that stops on its own. `bounds` `{"Salt.E": {"lb": 0}}`. `frozen` `["Salt.L", "Salt.phi", "Salt.small", "Salt.full"]`: the relax observeds in the order capacity, measure, snap, stop (spec/plan.md §6.5), none read by the residual and all reading the unknown, so `salt` has a `frozen_residual` document. A `relax` node solves `salt`, so that document also gives the residual, `D(Salt.E) = g`, and the plan entry has `"frozen_gives_residual": true` (spec/plan.md §6.5, D245): a pass evaluates one document.
 
 ## relax
 

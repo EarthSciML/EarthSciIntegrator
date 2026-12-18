@@ -515,14 +515,17 @@ fn try_run_batches(
 }
 
 /// [`try_run_batches`] with the fewest groups of a lock-step batch,
-/// [`RunSpec::set_min_lockstep_lanes`], the default when `None`.
-fn try_run_lockstep(
+/// [`RunSpec::set_min_lockstep_lanes`], the default when `None`, and
+/// lock-step batches of nodes when `nodes` ([`RunSpec::set_lockstep_nodes`]).
+#[allow(clippy::too_many_arguments)]
+fn try_run_lockstep_with(
     rc: &Path,
     dir: &Path,
     threads: usize,
     lanes: Option<usize>,
     pooled: bool,
     min: Option<usize>,
+    nodes: bool,
 ) -> (
     Result<ForwardRun<f64>, earthsci_integrator::Error>,
     RunSpec<f64>,
@@ -539,11 +542,41 @@ fn try_run_lockstep(
         spec.set_lanes(n);
     }
     spec.set_pooled_lanes(pooled);
+    spec.set_lockstep_nodes(nodes);
     if let Some(n) = min {
         spec.set_min_lockstep_lanes(n);
     }
     let out = spec.forward_with_history(&spec.u0(), &spec.problem.p);
     (out, spec)
+}
+
+/// [`try_run_lockstep_with`] without lock-step batches of nodes.
+fn try_run_lockstep(
+    rc: &Path,
+    dir: &Path,
+    threads: usize,
+    lanes: Option<usize>,
+    pooled: bool,
+    min: Option<usize>,
+) -> (
+    Result<ForwardRun<f64>, earthsci_integrator::Error>,
+    RunSpec<f64>,
+) {
+    try_run_lockstep_with(rc, dir, threads, lanes, pooled, min, false)
+}
+
+/// [`try_run_lockstep_with`] with lock-step batches of nodes (D252).
+fn try_run_nodes(
+    rc: &Path,
+    dir: &Path,
+    threads: usize,
+    lanes: Option<usize>,
+    min: Option<usize>,
+) -> (
+    Result<ForwardRun<f64>, earthsci_integrator::Error>,
+    RunSpec<f64>,
+) {
+    try_run_lockstep_with(rc, dir, threads, lanes, false, min, true)
 }
 
 fn run_threads(rc: &Path, dir: &Path, threads: usize) -> (ForwardRun<f64>, RunSpec<f64>) {
@@ -1227,4 +1260,332 @@ fn lockstep_batches_hold_at_least_the_minimum() {
     assert_eq!(lockstep_batch(64, 59, 16, 0), Some(4), "below 2 means 2");
     assert_eq!(lockstep_batch(1, 59, 1, 0), None, "one lane is no batch");
     assert_eq!(lockstep_batch(64, 59 * 300, 16, d), Some(64));
+}
+
+/// Salt boxes over `n` cells and two salts, one group per cell (D252): the
+/// total `T` relaxes towards its inflow `Tin` at the cell's own rate `r`
+/// (a forward Euler leaf), a map takes a tenth of the solid `E` out of the
+/// total, and a solve finds the solid, `0 = 1 - (T - E)/K` with `E ≥ 0`, by
+/// MOSAIC's relaxation over each cell and salt (box_relax_group's
+/// observeds) or by Newton's method, warm started from the substep before.
+/// The cells' substeps are `0.3/r` under the limits, over two decades of
+/// `r`, so the groups take different numbers of substeps and passes.
+/// `wrap` changes the subcycle's child before it is written.
+fn node_inputs(test: &str, n: usize, solve: Value, wrap: impl Fn(Value) -> Value) -> PathBuf {
+    let ix = |v: &str| json!({"op": "index", "args": [v, "i", "j"]});
+    let faq2 = |expr: Value| {
+        json!({"op": "faq", "args": [], "output_idx": ["i", "j"],
+            "ranges": {"i": {"from": "cell"}, "j": {"from": "salt"}}, "expr": expr})
+    };
+    let grid = |f: &dyn Fn(usize, usize) -> f64| -> Value {
+        json!((0..n)
+            .map(|i| (0..2).map(|j| f(i, j)).collect::<Vec<_>>())
+            .collect::<Vec<_>>())
+    };
+    let x = n.max(2) as f64 - 1.0;
+    let cell = |i: usize| i as f64 / x;
+    let obs =
+        |name: &str| json!({"type": "unknown", "shape": ["cell", "salt"], "description": name});
+    let model = json!({
+        "esm": "2.1.0",
+        "metadata": {"name": "lockstep_salts"},
+        "index_sets": {"cell": {"kind": "interval", "size": n},
+                       "salt": {"kind": "interval", "size": 2}},
+        "models": {"Salt": {
+            "variables": {
+                "E": {"type": "unknown", "shape": ["cell", "salt"], "lb": 0.0},
+                "E0": {"type": "parameter", "shape": ["cell", "salt"],
+                       "default": grid(&|i, j| if j == 0 && i % 3 == 1 { 0.005 } else { 0.0 })},
+                "T": {"type": "unknown", "shape": ["cell", "salt"],
+                      "default": grid(&|i, j| if j == 0 { 10.0 - 8.0 * cell(i) } else { 10.0 - 5.0 * cell(i) })},
+                "Tin": {"type": "parameter", "shape": ["cell", "salt"],
+                        "default": grid(&|i, j| if j == 0 { 12.0 - 9.0 * cell(i) } else { 4.0 + 3.0 * cell(i) })},
+                "K": {"type": "parameter", "shape": ["cell", "salt"],
+                      "default": grid(&|i, j| if j == 0 { 4.0 - 2.0 * cell(i) } else { 0.1 + 1.9 * cell(i) })},
+                "r": {"type": "parameter", "shape": ["cell"],
+                      "default": (0..n).map(|i| 0.3 * 10f64.powf(2.0 * cell(i))).collect::<Vec<_>>()},
+                "L": obs("the liquid, T - E: relax's capacity"),
+                "S": obs("the saturation ratio L/K"),
+                "g": obs("S - 1"),
+                "phi": obs("relax's measure"),
+                "small": obs("relax's snap"),
+                "full": obs("relax's stop"),
+                "T_taken": obs("the total after the map takes a tenth of the solid")
+            },
+            "equations": [
+                {"lhs": {"op": "D", "args": ["T"], "wrt": "t"},
+                 "rhs": faq2(json!({"op": "*", "args": [{"op": "index", "args": ["r", "i"]},
+                    {"op": "-", "args": [ix("Tin"), ix("T")]}]}))},
+                {"lhs": "T_taken", "rhs": faq2(json!({"op": "-", "args": [ix("T"),
+                    {"op": "*", "args": [0.1, ix("E")]}]}))},
+                {"lhs": "L", "rhs": faq2(json!({"op": "-", "args": [ix("T"), ix("E")]}))},
+                {"lhs": "S", "rhs": faq2(json!({"op": "/", "args": [ix("L"), ix("K")]}))},
+                {"lhs": "g", "rhs": faq2(json!({"op": "-", "args": [ix("S"), 1.0]}))},
+                {"lhs": "phi", "rhs": faq2(json!({"op": "ifelse", "args": [
+                    {"op": "and", "args": [{"op": "<=", "args": [ix("E"), 0.0]},
+                                           {"op": "<", "args": [ix("S"), 1.0]}]},
+                    0.0,
+                    {"op": "/", "args": [ix("g"), {"op": "max", "args": [ix("S"), 1.0]}]}]}))},
+                {"lhs": "small", "rhs": faq2(json!({"op": "ifelse", "args": [
+                    {"op": "and", "args": [{"op": ">", "args": [ix("E"), 0.0]},
+                                           {"op": "<", "args": [ix("S"), 1.0]},
+                                           {"op": "<", "args": [ix("E"), {"op": "*", "args": [0.01, ix("T")]}]}]},
+                    1.0, 0.0]}))},
+                {"lhs": "full", "rhs": faq2(json!({"op": "ifelse", "args": [
+                    {"op": ">=", "args": [ix("E"), {"op": "*", "args": [0.98, ix("T")]}]}, 1.0, 0.0]}))},
+                {"lhs": faq2(json!({"op": "-", "args": [1.0,
+                    {"op": "/", "args": [{"op": "-", "args": [ix("T"), ix("E")]}, ix("K")]}]})),
+                 "rhs": 0.0}
+            ],
+            "guesses": {"E": "E0"}
+        }},
+        "solver": {"time_span": {"start": 0, "end": 2}}
+    });
+    let child = json!({"sequence": [
+        {"id": "take", "map": "take"},
+        {"id": "inflow", "leaf": "flow", "alg": "ForwardEuler", "dt": "step",
+         "control": {"dt_scope": "global"}},
+        solve
+    ]});
+    let rc = json!({
+        "esm_integrator": "0.1.0",
+        "model": "model.esm",
+        "operators": {
+            "flow": {"select": {"terms": ["Salt"]}},
+            "salt": {"select": {"variables": "Salt.E"}},
+            "take": {"map": {"Salt.T": "Salt.T_taken"}}
+        },
+        "step": {"dt": 1},
+        "schedule": {"sequence": [{
+            "id": "groups",
+            "subcycle": wrap(child),
+            "group": ["cell"],
+            "limits": [{"name": "lim", "expr": {"op": "/", "args": [0.3, "Salt.r"]}}],
+            "resolution": "none"
+        }]}
+    });
+    write_inputs(test, rc, model)
+}
+
+/// The salt boxes' solve by MOSAIC's relaxation, each cell and salt a block.
+fn relax_solve(maxiter: usize) -> Value {
+    json!({"id": "salt_solve", "solve": "salt", "unknowns": ["Salt.E"],
+        "method": {"relax": {"capacity": {"Salt.E": "Salt.L"}, "measure": {"Salt.E": "Salt.phi"},
+                             "snap": {"Salt.E": "Salt.small"}, "stop": {"Salt.E": "Salt.full"},
+                             "group": ["cell", "salt"]},
+                   "converged": {"residual": 0.01}, "maxiter": maxiter},
+        "warm_start": "previous"})
+}
+
+/// The salt boxes' solve by Newton's method.
+fn newton_solve() -> Value {
+    json!({"id": "salt_solve", "solve": "salt", "unknowns": ["Salt.E"],
+        "method": {"newton": {}, "converged": {"residual": 1e-12}, "maxiter": 50},
+        "warm_start": "previous"})
+}
+
+/// D252: a grouped subcycle whose groups' children are sequences of a map,
+/// an explicit leaf and a solve (relaxation or Newton's method), with and
+/// without the map as a leading node and with the leaf in a fixed
+/// subcycle, runs as lanes of lock-step batches of nodes; the run is that
+/// of every group alone, bit for bit, at every batch size and thread count,
+/// and the groups do share calls.
+#[test]
+fn lockstep_nodes_match_groups_alone() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let same = |c: Value| c;
+    let subcycled = |mut c: Value| {
+        let leaf = c["sequence"][1].take();
+        c["sequence"][1] = json!({"id": "inflow_twice", "subcycle": leaf, "n": 2});
+        c
+    };
+    let served = earthsci_integrator::lanes::NODE_LANES_SERVED.load(Relaxed);
+    type Wrap<'a> = &'a dyn Fn(Value) -> Value;
+    let cases: Vec<(&str, Value, Wrap, bool)> = vec![
+        ("relax", relax_solve(80), &same, false),
+        ("relax_after", relax_solve(80), &same, true),
+        ("newton", newton_solve(), &same, false),
+        ("relax_subcycled", relax_solve(80), &subcycled, false),
+    ];
+    for (case, solve, wrap, after) in cases {
+        let path = node_inputs(&format!("nodes_{case}"), 20, solve, wrap);
+        if after {
+            let mut rc: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            rc["schedule"]["sequence"][0]["after"] = json!("take");
+            std::fs::write(&path, serde_json::to_vec(&rc).unwrap()).unwrap();
+        }
+        let (alone, spec) = try_run_batches(
+            &path,
+            &scratch(&["nodes", case, "alone"]),
+            1,
+            Some(1),
+            false,
+        );
+        let alone = alone.unwrap_or_else(|e| panic!("{case}: {e}"));
+        let counts: Vec<Vec<usize>> = alone
+            .tape
+            .records
+            .iter()
+            .filter_map(|r| match r {
+                TapeRecord::Subcycle {
+                    groups: Some(g), ..
+                } => Some(g.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(!counts.is_empty(), "{case}: no grouped subcycle record");
+        assert!(
+            counts.iter().flatten().any(|&c| c != counts[0][0]),
+            "{case}: every group took the same substeps: {counts:?}"
+        );
+        assert_eq!(grouped_subcycles(&spec.schedule.root).len(), 1, "{case}");
+        let case_served = earthsci_integrator::lanes::NODE_LANES_SERVED.load(Relaxed);
+        for threads in [1, 16] {
+            for lanes in [1, 3, 8, 64] {
+                for min in [Some(2), None] {
+                    let (run, run_spec) = try_run_nodes(
+                        &path,
+                        &scratch(&["nodes", case, &format!("{lanes}x{threads}x{min:?}")]),
+                        threads,
+                        Some(lanes),
+                        min,
+                    );
+                    let run = run.unwrap_or_else(|e| panic!("{case}, {lanes} lanes: {e}"));
+                    let what = format!("{case}, {lanes} lanes, {threads} threads, minimum {min:?}");
+                    assert_bitwise(&alone, &run, &what);
+                    assert_group_local(&run_spec, &what);
+                }
+            }
+        }
+        let n = earthsci_integrator::lanes::NODE_LANES_SERVED.load(Relaxed) - case_served;
+        eprintln!("{case}: {n} evaluations served by node rounds");
+        assert!(n > 0, "{case}: no node round served an evaluation");
+    }
+    assert!(
+        earthsci_integrator::lanes::NODE_LANES_SERVED.load(Relaxed) > served,
+        "no node round served an evaluation"
+    );
+    assert!(
+        earthsci_integrator::lanes::MAX_GROUP_LANES.load(Relaxed) > 1,
+        "no lane-program call served more than one group"
+    );
+}
+
+/// D252, spec/partitioning.md §3.1 rule 5: a group whose solve fails (a
+/// relaxation allowed too few passes) ends its lane alone, and the run of
+/// lock-step batches of nodes returns the error of the run of every group
+/// alone: the first failed group's, in group order.
+#[test]
+fn a_failing_lane_of_a_node_batch_fails_as_alone() {
+    let path = node_inputs("nodes_fail", 12, relax_solve(3), |c| c);
+    let (alone, _) = try_run_batches(&path, &scratch(&["nodes_fail", "alone"]), 1, Some(1), false);
+    let err = alone.expect_err("a slow group's relaxation fails");
+    assert!(err.to_string().contains("SolveFailure"), "{err}");
+    for threads in [1, 3] {
+        for lanes in [2, 5, 12] {
+            let (run, _) = try_run_nodes(
+                &path,
+                &scratch(&["nodes_fail", &format!("{lanes}x{threads}")]),
+                threads,
+                Some(lanes),
+                Some(2),
+            );
+            assert_eq!(
+                run.err(),
+                Some(err.clone()),
+                "{lanes} lanes, {threads} threads"
+            );
+        }
+    }
+}
+
+#[test]
+fn node_round_leaf_reports_the_rhs_fault() {
+    let path = node_inputs("nodes_rhs_fault", 4, relax_solve(80), |c| c);
+    let model_path = path.with_file_name("model.esm");
+    let mut model: Value = serde_json::from_slice(&std::fs::read(&model_path).unwrap()).unwrap();
+    model["index_sets"]["class"] = json!({"kind": "interval", "size": 2});
+    let salt = &mut model["models"]["Salt"];
+    salt["variables"]["table"] =
+        json!({"type": "parameter", "shape": ["class"], "default": [0.0, 1.0]});
+    let rhs = &mut salt["equations"][0]["rhs"]["expr"];
+    let rate = rhs.take();
+    // Only the first cell's first salt has Tin > 11. Its solve on the
+    // first substep raises E above 1, so the next RHS faults.
+    *rhs = json!({"op": "+", "args": [rate, {"op": "index", "args": ["table",
+        {"op": "floor", "args": [{"op": "ifelse", "args": [
+            {"op": "and", "args": [
+                {"op": ">", "args": [{"op": "index", "args": ["Tin", "i", "j"]}, 11.0]},
+                {"op": ">", "args": [{"op": "index", "args": ["E", "i", "j"]}, 1.0]}
+            ]}, 3, 1
+        ]}]}
+    ]}]});
+    std::fs::write(model_path, serde_json::to_vec(&model).unwrap()).unwrap();
+
+    let (alone, _) = try_run_batches(
+        &path,
+        &scratch(&["nodes_rhs_fault", "alone"]),
+        1,
+        Some(1),
+        false,
+    );
+    let expected = alone.expect_err("the table lookup must fail");
+    assert!(
+        expected
+            .to_string()
+            .contains("its right-hand-side document"),
+        "{expected}"
+    );
+    let (batched, _) = try_run_nodes(
+        &path,
+        &scratch(&["nodes_rhs_fault", "batched"]),
+        1,
+        Some(4),
+        Some(2),
+    );
+    assert_eq!(batched.expect_err("the batched lookup must fail"), expected);
+}
+
+/// D252, spec/partitioning.md §3.1 rule 5: when a batched call of a node
+/// round fails (the test hook refuses every call over more than one lane
+/// that holds the third cell), its lanes are served again by groups at one
+/// time and then alone, and the run is that of every group alone, bit for
+/// bit.
+#[test]
+fn a_refused_node_round_call_is_served_again_lane_by_lane() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let _hook = REFUSE_HOOK.lock().unwrap_or_else(|e| e.into_inner());
+    let path = node_inputs("nodes_refused", 10, relax_solve(80), |c| c);
+    let (alone, _) = try_run_batches(
+        &path,
+        &scratch(&["nodes_refused", "alone"]),
+        1,
+        Some(1),
+        false,
+    );
+    let alone = alone.unwrap_or_else(|e| panic!("{e}"));
+    let before = earthsci_integrator::lanes::LANES_EVALUATED_ALONE.load(Relaxed)
+        + earthsci_integrator::lanes::LANES_REGROUPED_BY_TIME.load(Relaxed);
+    earthsci_integrator::lanes::TEST_REFUSE_CELL.store(3, Relaxed);
+    let runs: Vec<_> = [(1, 4), (1, 10), (3, 10)]
+        .into_iter()
+        .map(|(threads, lanes)| {
+            let (run, _) = try_run_nodes(
+                &path,
+                &scratch(&["nodes_refused", &format!("{lanes}x{threads}")]),
+                threads,
+                Some(lanes),
+                Some(2),
+            );
+            (threads, lanes, run)
+        })
+        .collect();
+    earthsci_integrator::lanes::TEST_REFUSE_CELL.store(0, Relaxed);
+    for (threads, lanes, run) in runs {
+        let run = run.unwrap_or_else(|e| panic!("{lanes} lanes, {threads} threads: {e}"));
+        assert_bitwise(&alone, &run, &format!("{lanes} lanes, {threads} threads"));
+    }
+    let after = earthsci_integrator::lanes::LANES_EVALUATED_ALONE.load(Relaxed)
+        + earthsci_integrator::lanes::LANES_REGROUPED_BY_TIME.load(Relaxed);
+    assert!(after > before, "no batched call of a node round failed");
 }

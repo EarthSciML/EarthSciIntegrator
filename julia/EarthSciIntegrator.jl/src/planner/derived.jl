@@ -555,6 +555,23 @@ function residual_document(m::PlanModel, name::AbstractString, op)
 end
 
 """
+    frozen_residual_with_residual(m, op, extra) -> Dict
+
+§6.5 (D245): the frozen residual document of algebraic operator `op` that a
+`relax` node solves: §6.4's residual document's state equations of the
+unknowns, with the frozen states `extra`, keeping the observeds the
+residuals and the frozen observeds reach.
+"""
+function frozen_residual_with_residual(m::PlanModel, op, extra)
+    zrhs = Dict{String, Any}()
+    for (r, z) in zip(op.residuals, op.pairing)
+        zrhs[z] = residual_rhs(m, r, get(m.shapes, z, String[]), op.pointer == "" ? "/schedule" : op.pointer)
+    end
+    refs = vcat(reduce(vcat, (r.refs for r in op.residuals); init = String[]), op.frozen)
+    return _rhs_document(m, op.name, Term[], false; zrhs, extra, extra_refs = refs)
+end
+
+"""
     residual_probe_document(m, residuals, shapes, at) -> Dict
 
 §5.9.4's probe: §6.1's document with no terms, and residual `k` (of

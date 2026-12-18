@@ -54,11 +54,15 @@ fn profiled(
         spec.set_lanes(n);
         spec.set_min_lockstep_lanes(2);
     }
+    profile_forward(&spec)
+}
+
+fn profile_forward(spec: &RunSpec<f64>) -> (ForwardRun<f64>, Value) {
     profile::reset();
     profile::set_enabled(true);
     let run = spec.forward_with_history(&spec.u0(), &spec.problem.p);
     profile::set_enabled(false);
-    let run = run.unwrap_or_else(|e| panic!("{}: forward: {e}", dir.display()));
+    let run = run.expect("profiled forward run");
     (run, profile::report())
 }
 
@@ -349,7 +353,7 @@ fn profile_counts() {
     let s = row(&r, "solves", &path);
     let want = json!({
         "layout": r["nodes"][0]["layout"], "path": path, "invocations": 1, "attempts": 1, "iterations": 9, "blocks_iterated": 13,
-        "jacobians": 0, "factorizations": 0, "start_evaluations": 2, "observed_evaluations": 0,
+        "jacobians": 0, "factorizations": 0, "start_evaluations": 1, "observed_evaluations": 0,
     });
     assert_eq!(s, &want, "{r:#}");
     let docs: BTreeMap<String, (u64, u64)> = r["documents"]
@@ -371,10 +375,9 @@ fn profile_counts() {
         })
         .collect();
     eprintln!("box_relax_group documents: {docs:?}");
-    // Passes 5 to 9 evaluate the residual and the frozen observeds at cell
-    // 2 alone.
-    assert_eq!(docs.get("salt.residual@cells"), Some(&(5, 5)), "{docs:?}");
-    assert_eq!(docs.get("salt.frozen_residual@cells").map(|x| x.1), Some(5));
+    // Passes 5 to 9 use the combined document at cell 2 alone.
+    assert_eq!(docs.get("salt.residual@cells"), None, "{docs:?}");
+    assert_eq!(docs.get("salt.frozen_residual@cells"), Some(&(5, 5)));
     let table = profile::format_table(&r);
     assert!(table.contains("schedule nodes account for"), "{table}");
 
@@ -444,6 +447,27 @@ fn profile_counts() {
     assert_eq!(solve, &want);
 
     overlapping_profiles(sub);
+
+    // A node round replays a solve and a leaf. Discarded runs must not
+    // inflate logical invocations, iterations or group progress.
+    let rc = fixtures()
+        .join("toy_subcycle_groups")
+        .join("limits.run.json");
+    let spec = build_spec(&rc, &scratch("lockstep_nodes"));
+    spec.set_lanes(8);
+    spec.set_min_lockstep_lanes(2);
+    spec.set_threads(1);
+    let (alone, ra) = profile_forward(&spec);
+    spec.set_lockstep_nodes(true);
+    let (batched, rb) = profile_forward(&spec);
+    agrees_with_tape(&alone, &ra, "nodes alone", None);
+    agrees_with_tape(&batched, &rb, "node rounds", None);
+    assert_eq!(ra["solves"], rb["solves"]);
+    assert_eq!(ra["leaves"], rb["leaves"]);
+    let sa = row(&ra, "subcycles", "root/groups");
+    let sb = row(&rb, "subcycles", "root/groups");
+    assert_eq!(sa["substeps_by_group"], sb["substeps_by_group"]);
+    assert!(sb["rounds"].as_u64().unwrap() > 0);
 
     // Lock-step batches (D232) count the leaves' work as the groups run
     // alone do.

@@ -69,7 +69,9 @@ maps each model DOF to its DOF there, `fdofs[m]` lists the DOFs of
 `FrozenEval.frozen_m`, and `points` the frozen Jacobian's band points whose
 row and column are unknowns, as `(slot, row, col)`: the slot of the band
 field in `jac`'s output, and the positions of the row and column among the
-operator's unknowns.
+operator's unknowns. `gives_residual` means the evaluator includes the
+residual in the unknowns' slots (`frozen_gives_residual` in the plan, D245).
+`observeds` evaluates the frozen outputs alone.
 """
 struct FrozenDocs
     names::Vector{String}            # the frozen observeds O_m, in order (the plan entry's `frozen`)
@@ -79,7 +81,11 @@ struct FrozenDocs
     tolf::Vector{Int}
     fdofs::Vector{Vector{Int}}
     points::Vector{NTuple{3, Int}}
+    gives_residual::Bool
+    observeds::Any
 end
+FrozenDocs(names, resid, jac, nf, tolf, fdofs, points) =
+    FrozenDocs(names, resid, jac, nf, tolf, fdofs, points, false, resid)
 
 """The frozen layout's state at the model state `x`, its frozen states zero."""
 function frozen_state_vector(F::FrozenDocs, x)
@@ -90,13 +96,13 @@ end
 
 """The values of the frozen observeds `O_m` at the model state `x` (spec/plan.md §6.5), each column-major."""
 function frozen_values(F::FrozenDocs, x, p, t, fs = nothing)
-    return evaluate_frozen(du -> _frozen_slots(du, F.resid.perm, F.fdofs), F, x, p, t, fs)
+    return evaluate_frozen(du -> _frozen_slots(du, F.observeds.perm, F.fdofs), F, x, p, t, fs)
 end
 
 """
     evaluate_frozen(f, F, x, p, t, fs = nothing)
 
-`f(du)` with `du` the output of the frozen residual document of `F` at the
+`f(du)` with `du` the output of the observeds document of `F` at the
 frozen layout's state at the model state `x` ([`frozen_state_vector`](@ref)):
 the model's states from `x`, the frozen states zero. With Float64 states and
 parameters the document's buffer is filled from `x` through `F.tolf` and no
@@ -107,15 +113,32 @@ function evaluate_frozen(f, F::FrozenDocs, x, p, t, fs = nothing)
     if eltype(x) === Float64 && eltype(p) === Float64
         length(x) == length(F.tolf) ||
             throw(DimensionMismatch("the model state has $(length(x)) values for $(length(F.tolf)) model DOFs"))
-        return evaluate(f, F.resid, x, p, t, fs; model_to_layout = F.tolf)
+        return evaluate(f, F.observeds, x, p, t, fs; model_to_layout = F.tolf)
     end
-    return evaluate(f, F.resid, frozen_state_vector(F, x), p, t, fs)
+    return evaluate(f, F.observeds, frozen_state_vector(F, x), p, t, fs)
 end
 
 # Each frozen observed's values from the frozen document's output `du`: a
 # function barrier, as `F.resid` is untyped and its `perm` would otherwise be
 # looked up once per element.
 _frozen_slots(du, perm::Vector{Int}, fdofs) = [Float64[du[perm[k]] for k in ds] for ds in fdofs]
+
+"""
+    frozen_values_with_residual(F, x, p, t, dofs) -> (vals, g)
+
+[`frozen_values`](@ref) at the model state `x` and, from the same evaluation
+of the frozen residual document when it gives the residual (D245), `G` at
+the model DOFs `dofs`, each row as the residual operator accumulates it;
+`g` is `nothing` when the document does not give it.
+"""
+function frozen_values_with_residual(F::FrozenDocs, x, p, t, dofs)
+    F.gives_residual || return frozen_values(F, x, p, t), nothing
+    return evaluate(du -> _frozen_and_residual(du, F.resid.perm, F.fdofs, F.tolf, dofs), F.resid, frozen_state_vector(F, x), p, t)
+end
+
+# As `_frozen_slots`, with `G` at the model DOFs `dofs` from the unknowns' slots.
+_frozen_and_residual(du, perm::Vector{Int}, fdofs, tolf::Vector{Int}, dofs) =
+    (_frozen_slots(du, perm, fdofs), Float64[0.0 + du[perm[tolf[d]]] for d in dofs])
 
 """A step limit that samples data at the start of the step it sizes."""
 struct PlannedLimit
@@ -493,6 +516,74 @@ function residual_at(ops, dofs, u, z, p, t)
         rhs!(op, out, x, p, t)
     end
     return out[dofs]
+end
+
+"""
+    SolveEvals()
+
+A solve invocation's last whole-domain evaluation of `G` or of the frozen
+observeds (spec/methods.md §15.10, D245): the unknowns `z` it was made at
+and what it gave (`g`, `vals`, `nothing` where it gave none). When recovery
+changes a parameter, the invocation discards the previous evaluation.
+"""
+mutable struct SolveEvals
+    z::Any
+    g::Any
+    vals::Any
+end
+SolveEvals() = SolveEvals(nothing, nothing, nothing)
+
+# Equal element for element: a zero only to a zero of the same sign, any NaN
+# to any NaN.
+_same_values(a, b) = length(a) == length(b) && all(i -> isequal(a[i], b[i]), eachindex(a, b))
+
+_evals_at(E::SolveEvals, z) = E.z !== nothing && _same_values(E.z, z)
+_has_frozen_evals(E::SolveEvals, z) = _evals_at(E, z) && E.vals !== nothing
+
+function _evals_keep!(E::SolveEvals, z, g, vals)
+    if _evals_at(E, z)
+        E.g === nothing && (E.g = g)
+        E.vals === nothing && (E.vals = vals)
+    else
+        E.z, E.g, E.vals = copy(z), g, vals
+    end
+    return nothing
+end
+
+"""
+Whether the frozen documents `F` give `G` as the residual operator of `ops`
+does (D245): the frozen residual document gives the residual, and one plain
+planned operator (no switching surfaces, held inputs or data) is evaluated
+on Float64 values.
+"""
+function _one_document(ops, F, p)
+    (F isa FrozenDocs && F.gives_residual && length(ops) == 1 && eltype(p) <: Float64) || return false
+    op = only(ops)
+    return op isa PlannedOperator && op.sw === nothing && op.held === nothing && op.rhs.held === nothing &&
+        op.forcing === nothing
+end
+
+"""`G(z)` (§15.1), from the invocation's last evaluation when it was at `z` and `p` (D245)."""
+function eval_residual!(E::SolveEvals, ops, dofs, u, z, p, t)
+    _evals_at(E, z) && E.g !== nothing && return copy(E.g)
+    g = residual_at(ops, dofs, u, z, p, t)
+    _evals_keep!(E, z, copy(g), nothing)
+    return g
+end
+
+"""The frozen observeds at `z`, from the invocation's last evaluation when it was at `z` and `p`, keeping `G` when the frozen residual document gives it (D245)."""
+function eval_frozen!(E::SolveEvals, ops, F, dofs, u, z, p, t; observeds_only = false)
+    _has_frozen_evals(E, z) && return deepcopy(E.vals)
+    x = _with_z(u, dofs, z)
+    vals, g = !observeds_only && _one_document(ops, F, p) ? frozen_values_with_residual(F, x, p, t, dofs) : (frozen_values(F, x, p, t), nothing)
+    _evals_keep!(E, z, g, deepcopy(vals))
+    return vals
+end
+
+"""The frozen observeds and `G` at `z`: one evaluation of the frozen residual document when it gives the residual, else one of each document (D245)."""
+function eval_both!(E::SolveEvals, ops, F, dofs, u, z, p, t)
+    vals = eval_frozen!(E, ops, F, dofs, u, z, p, t)
+    return vals, eval_residual!(E, ops, dofs, u, z, p, t)
 end
 
 """
@@ -998,18 +1089,20 @@ One attempt of a solve from `z0` (§15.2–§15.5); `ω` the under-relaxation,
 attempt converges when every criterion given is met; the change is measured
 from the previous iterate, so the starting iterate cannot meet it.
 """
-function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l, h, ω, d = ones(length(info.dofs)); frelax = Tuple{Int, Float64}[], cells = nothing, last = nothing)
+function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l, h, ω, d = ones(length(info.dofs)); frelax = Tuple{Int, Float64}[], cells = nothing, last = nothing, evals = SolveEvals())
     dofs = info.dofs
     F = _frozen(info, m)
     _profile_solve_count(:attempts)
-    m.kind === :relax && return relax_attempt(ops, info, F, u, z0, p, t, m, l, h; cells = cells, last = last)
+    m.kind === :relax && return relax_attempt(ops, info, F, u, z0, p, t, m, l, h; cells = cells, last = last, evals = evals)
     # The iteration works on the scaled residual D·G (§15.1, D125); the
-    # convergence test on the unscaled one.
-    G(z) = residual_at(ops, dofs, u, z, p, t) .* d
+    # convergence test on the unscaled one. An evaluation at the iterate of
+    # the last one takes its values (D245).
+    G(z) = eval_residual!(evals, ops, dofs, u, z, p, t) .* d
     conv(z, g) = _ninf(_R(z, g ./ d, l, h))
     active = m.relchange == 0 ? nothing : group_convergence_elements(F, m.relchange)
+    jac_observeds(z, x) = m.relchange == 0 ? frozen_values(F, x, p, t) : eval_frozen!(evals, ops, F, dofs, u, z, p, t)
     function O(z)
-        values = frozen_values(F, _with_z(u, dofs, z), p, t)[m.relchange]
+        values = eval_frozen!(evals, ops, F, dofs, u, z, p, t)[m.relchange]
         # Keep the indexing used by the l1_by norm.
         active === nothing || (values[.!active] .= 0)
         return values
@@ -1020,7 +1113,7 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
     n = _ninf(r)
     isfinite(n) || return z, false, 0
     m.relchange == 0 && conv(z, g) <= m.tol && return z, true, 0
-    F !== nothing && m.relchange != 0 && _profile_solve_count(:start_evaluations)
+    F !== nothing && m.relchange != 0 && _profile_active() && !_has_frozen_evals(evals, z) && _profile_solve_count(:start_evaluations)
     o = m.relchange == 0 ? nothing : O(z)
     B = SolveBlocks(info, m)
     # The step's groups (D172): the linsolve's blocks under `step_scope`
@@ -1059,7 +1152,7 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
         gk, rk = g, r
         if m.kind === :picard && !isempty(frelax)
             x = _with_z(u, dofs, z)
-            ov = frozen_values(F, x, p, t)
+            ov = jac_observeds(z, x)
             ob = deepcopy(ov)
             if obar !== nothing
                 for (i, w) in frelax
@@ -1084,8 +1177,12 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
             A = copy(kept)
         else
             _profile_solve_count(:jacobians)
-            A = m.kind === :picard ? frozen_jacobian(F, _with_z(u, dofs, z), length(z), p, t) :
-                residual_jacobian(ops, dofs, u, z, p, t)
+            if m.kind === :picard
+                x = _with_z(u, dofs, z)
+                A = frozen_jacobian(F, x, length(z), p, t; vals = jac_observeds(z, x))
+            else
+                A = residual_jacobian(ops, dofs, u, z, p, t)
+            end
         end
         if !chord || fresh
             for (rc, v) in A
@@ -1199,6 +1296,7 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
                 α[.!done] .= 2.0^-10
             end
             z = _proj(Float64[z[i] + α[grp[i]] * s[i] for i in eachindex(z)], l, h)
+            # D245: at the last trial's iterate, that trial's G.
             g = G(z)
             r = _R(z, g, l, h)
             n_prev = n
@@ -1256,14 +1354,17 @@ nonzero or whose measure is within `converged.residual`, and steps each
 element of the others by a fraction of its capacity, the fraction adapted
 from the measure's last two values. With an evaluation at cells (`cells`, a
 [`RelaxCells`](@ref), D190) a pass evaluates the documents only at the cells
-of the blocks still taking passes, to the same values.
+of the blocks still taking passes, to the same values. A pass evaluates the
+frozen residual document once when it gives the residual (D245).
 """
-function relax_attempt(ops, info::AlgebraicInfo, F, u, z0, p, t, m::SolveMethod, l, h; cells = nothing, last = nothing)
+function relax_attempt(ops, info::AlgebraicInfo, F, u, z0, p, t, m::SolveMethod, l, h; cells = nothing, last = nothing, evals = SolveEvals())
     dofs = info.dofs
     nz = length(z0)
     z = _proj(z0, l, h)
-    _profile_solve_count(:start_evaluations)
-    vals = frozen_values(F, _with_z(u, dofs, z), p, t)
+    _profile_active() && !_has_frozen_evals(evals, z) && _profile_solve_count(:start_evaluations)
+    # Step 1 of the first pass, over the whole domain: the invocation's
+    # evaluation at the warm start when the projection changed nothing.
+    vals, g = eval_both!(evals, ops, F, dofs, u, z, p, t)
     sizes = length.(vals)
     # D221: the frozen observed of each `last_pass` target, and the iterate
     # each block's last pass started from (before its snaps).
@@ -1282,9 +1383,25 @@ function relax_attempt(ops, info::AlgebraicInfo, F, u, z0, p, t, m::SolveMethod,
     tol = isfinite(m.tol) ? m.tol : 0.0
     B = SolveBlocks(info, m)
     stopped = falses(length(B.blocks))
+    # D245: step 1's values at each cell are those at the start of its
+    # block's last pass when every cell holds one block's elements (or there
+    # is one block), so they serve the `last_pass` observeds.
+    one_block_per_cell = if cells === nothing
+        length(B.blocks) == 1
+    else
+        block_of = zeros(Int, size(cells.cells, 2))
+        all(eachindex(cells.cell_of)) do i
+            c, b = cells.cell_of[i], B.of[i][1]
+            block_of[c] == 0 && (block_of[c] = b)
+            block_of[c] == b
+        end
+    end
+    both_at_cells = cells !== nothing && cells.rcp === nothing
     φold = zeros(nz)
     aold = zeros(nz)
-    g = zeros(nz)
+    # The observeds at a snapped iterate (step 2), read only in the blocks
+    # still taking passes; `vals` keeps step 1's.
+    svals = nothing
     # The iterate's model state, copied on the first partial-cell pass and
     # reused on subsequent passes.
     xz = nothing
@@ -1305,13 +1422,16 @@ function relax_attempt(ops, info::AlgebraicInfo, F, u, z0, p, t, m::SolveMethod,
             length(a) < length(on) && (act = a)
         end
         if act === nothing
-            k > 1 && (vals = frozen_values(F, _with_z(u, dofs, z), p, t))
-            g = residual_at(ops, dofs, u, z, p, t)
+            k > 1 && ((vals, g) = eval_both!(evals, ops, F, dofs, u, z, p, t))
         else
             xz === nothing && (xz = Float64.(u))
             x = _place_z!(xz, dofs, z)
-            k > 1 && relax_frozen!(vals, cells, x, p, t, act)
-            relax_residual!(g, cells, x, p, t, act)
+            if both_at_cells
+                relax_both!(g, vals, cells, x, p, t, act)
+            else
+                k > 1 && relax_frozen!(vals, cells, x, p, t, act)
+                relax_residual!(g, cells, x, p, t, act)
+            end
         end
         # The rate: G, zero where it points out of the box at a bound.
         rate = Float64[((z[i] <= l[i] && g[i] < 0) || (z[i] >= h[i] && g[i] > 0)) ? 0.0 : g[i] for i in 1:nz]
@@ -1335,18 +1455,20 @@ function relax_attempt(ops, info::AlgebraicInfo, F, u, z0, p, t, m::SolveMethod,
         # The capacity and stop observeds at the snapped iterate.
         if snapped
             if act === nothing
-                vals = frozen_values(F, _with_z(u, dofs, z), p, t)
+                svals = eval_frozen!(evals, ops, F, dofs, u, z, p, t; observeds_only = true)
             else
-                relax_frozen!(vals, cells, _place_z!(xz, dofs, z), p, t, act)
+                svals === nothing && (svals = deepcopy(vals))
+                relax_frozen!(svals, cells, _place_z!(xz, dofs, z), p, t, act)
             end
         end
+        cs = snapped ? svals : vals
         for (b, blk) in enumerate(B.blocks)
             stopped[b] && continue
-            halt = any(i -> (v = at(vals, stop[i]); v !== nothing && v != 0), blk)
+            halt = any(i -> (v = at(cs, stop[i]); v !== nothing && v != 0), blk)
             (halt || all(i -> abs(φ[i]) <= tol, blk)) && (stopped[b] = true)
         end
         if all(stopped)
-            _relax_report!(last, reported, F, cells, vals, _with_z(u, dofs, zstart), p, t)
+            _relax_report!(last, reported, evals, ops, F, dofs, u, vals, zstart, p, t, one_block_per_cell)
             return z, true, k
         end
         for i in 1:nz
@@ -1359,7 +1481,7 @@ function relax_attempt(ops, info::AlgebraicInfo, F, u, z0, p, t, m::SolveMethod,
             φold[i] = ph
             aold[i] = α
             fi = rate[i]
-            c = at(vals, cap[i])
+            c = at(cs, cap[i])
             step = if fi > 0
                 τ = c / fi
                 τ == 0 ? 0.0 : α * τ * fi
@@ -1374,22 +1496,22 @@ function relax_attempt(ops, info::AlgebraicInfo, F, u, z0, p, t, m::SolveMethod,
             z[i] = min(max(z[i] + step, l[i]), h[i])
         end
     end
-    m.accept && _relax_report!(last, reported, F, cells, vals, _with_z(u, dofs, zstart), p, t)
+    m.accept && _relax_report!(last, reported, evals, ops, F, dofs, u, vals, zstart, p, t, one_block_per_cell)
     return z, m.accept, m.maxiter
 end
 
 """
-D221: the `last_pass` observeds (frozen observeds `reported`) at the state `x`
-whose unknowns are the iterate each block's last pass started from, into
-`last`: one more evaluation of the frozen documents, at every cell of the node
-when it has an evaluation at cells (`vals` the attempt's last values).
+D221: the `last_pass` observeds (frozen observeds `reported`) at the state
+whose unknowns are `zstart`, the iterate each block's last pass started from,
+into `last`. With one block per cell (or one block) they are step 1's values
+of each block's last pass, `vals` (D245); otherwise one more evaluation of the
+frozen documents.
 """
-function _relax_report!(last, reported, F, cells, vals, x, p, t)
+function _relax_report!(last, reported, evals, ops, F, dofs, u, vals, zstart, p, t, one_block_per_cell)
     (last === nothing || isempty(reported)) && return nothing
-    _profile_solve_count(:observed_evaluations)
+    !one_block_per_cell && _profile_active() && !_has_frozen_evals(evals, zstart) && _profile_solve_count(:observed_evaluations)
     empty!(last)
-    vv = cells === nothing ? frozen_values(F, x, p, t) :
-        relax_frozen!(vals, cells, x, p, t, collect(1:size(cells.cells, 2)))
+    vv = one_block_per_cell ? vals : eval_frozen!(evals, ops, F, dofs, u, zstart, p, t)
     for k in reported
         push!(last, copy(vv[k]))
     end
@@ -1407,9 +1529,15 @@ unknowns (`revert_warm_start`).
 function run_solve(ops, info::AlgebraicInfo, u, p, t, m::SolveMethod, warm, initial, pnames; id = "", cells = nothing)
     # Referenced bounds and scales are evaluated once per invocation (D125),
     # and again from the scaled parameters after a scale_param action (§15.7).
+    # D245: the invocation's whole-domain evaluations; the one at the warm
+    # start serves an attempt's first iterate when projecting it onto the box
+    # changes nothing.
+    evals = SolveEvals()
     function box(pv)
-        info.frozen === nothing || _profile_solve_count(:start_evaluations)
-        obs = observed_values(info, _with_z(u, info.dofs, warm), pv, t)
+        F = info.frozen
+        F !== nothing && _profile_active() && !_has_frozen_evals(evals, warm) && _profile_solve_count(:start_evaluations)
+        obs = F === nothing ? Dict{String, Vector{Float64}}() :
+            Dict(zip(F.names, eval_frozen!(evals, ops, F, info.dofs, u, warm, pv, t)))
         l, h = bound_values(info, pv, obs)
         d = scale_values(info, m, pv, pnames, obs, id)
         any(i -> l[i] > h[i], eachindex(l)) && throw(
@@ -1427,14 +1555,14 @@ function run_solve(ops, info::AlgebraicInfo, u, p, t, m::SolveMethod, warm, init
     l, h, d = box(p)
     actions = String[]
     last = Vector{Float64}[]
-    z, ok, it = solve_attempt(ops, info, u, warm, p, t, m, l, h, 1.0, d; cells = cells, last = last)
+    z, ok, it = solve_attempt(ops, info, u, warm, p, t, m, l, h, 1.0, d; cells = cells, last = last, evals = evals)
     pp = copy(p)
     scaled = Dict{Int, Int}()
     for a in m.recover
         ok && break
         if a isa AbstractDict && haskey(a, "underrelax")
             push!(actions, "underrelax")
-            z, ok, it = solve_attempt(ops, info, u, warm, pp, t, m, l, h, Float64(a["underrelax"]), d; cells = cells, last = last)
+            z, ok, it = solve_attempt(ops, info, u, warm, pp, t, m, l, h, Float64(a["underrelax"]), d; cells = cells, last = last, evals = evals)
         elseif a isa AbstractDict && haskey(a, "underrelax_frozen")
             names = info.frozen === nothing ? String[] : info.frozen.names
             fr = Tuple{Int, Float64}[]
@@ -1446,32 +1574,34 @@ function run_solve(ops, info::AlgebraicInfo, u, p, t, m::SolveMethod, warm, init
                 push!(fr, (i, Float64(w)))
             end
             push!(actions, "underrelax_frozen")
-            z, ok, it = solve_attempt(ops, info, u, warm, pp, t, m, l, h, 1.0, d; frelax = fr, cells = cells, last = last)
+            z, ok, it = solve_attempt(ops, info, u, warm, pp, t, m, l, h, 1.0, d; frelax = fr, cells = cells, last = last, evals = evals)
         elseif a isa AbstractDict && haskey(a, "scale_param")
             i = findfirst(==(String(a["scale_param"])), pnames)
             i === nothing && throw(ConfigError("solve: recover scale_param $(a["scale_param"]) is not a scalar parameter"))
             for _ in 1:Int(get(a, "max", 1))
                 ok && break
+                previous = pp[i]
                 pp[i] *= Float64(a["by"])
+                isequal(previous, pp[i]) || (evals.z = nothing)
                 l, h, d = box(pp)
                 push!(actions, "scale_param")
-                z, ok, it = solve_attempt(ops, info, u, warm, pp, t, m, l, h, 1.0, d; cells = cells, last = last)
+                z, ok, it = solve_attempt(ops, info, u, warm, pp, t, m, l, h, 1.0, d; cells = cells, last = last, evals = evals)
             end
         elseif a == "revert_warm_start" || (a isa AbstractDict && haskey(a, "revert_warm_start"))
             push!(actions, "revert_warm_start")
-            z, ok, it = solve_attempt(ops, info, u, initial, pp, t, m, l, h, 1.0, d; cells = cells, last = last)
+            z, ok, it = solve_attempt(ops, info, u, initial, pp, t, m, l, h, 1.0, d; cells = cells, last = last, evals = evals)
         elseif a isa AbstractDict && haskey(a, "method")
             # An attempt with another method from the warm start (D125).
             push!(actions, "method")
-            z, ok, it = solve_attempt(ops, info, u, warm, pp, t, recover_method(m, a["method"]), l, h, 1.0, d; cells = cells, last = last)
+            z, ok, it = solve_attempt(ops, info, u, warm, pp, t, recover_method(m, a["method"]), l, h, 1.0, d; cells = cells, last = last, evals = evals)
         end
     end
     # D221: a `recover` attempt by another method has no passes; its
     # `last_pass` observeds are at its solution.
     if ok && isempty(last) && m.kind === :relax && !isempty(m.relax["last_pass"])
         F = _frozen(info, m)
-        _profile_solve_count(:observed_evaluations)
-        vals = frozen_values(F, _with_z(u, info.dofs, z), pp, t)
+        _profile_active() && !_has_frozen_evals(evals, z) && _profile_solve_count(:observed_evaluations)
+        vals = eval_frozen!(evals, ops, F, info.dofs, u, z, pp, t)
         for (_, o) in m.relax["last_pass"]
             k = findfirst(==(o), F.names)
             k === nothing && throw(ConfigError("solve: the relax last_pass observed $o is not among the operator's frozen observeds (spec/plan.md §6.5)"))
@@ -1490,7 +1620,8 @@ function run_solve(ops, info::AlgebraicInfo, u, p, t, m::SolveMethod, warm, init
             end
         end
     elseif ok
-        g = residual_at(ops, info.dofs, u, z, pp, t)
+        # D245: G at the solution is the attempt's last evaluation.
+        g = eval_residual!(evals, ops, info.dofs, u, z, pp, t)
         ε = isfinite(m.tol) ? m.tol : 0.0
         for i in eachindex(z)
             (isfinite(l[i]) || isfinite(h[i])) || continue
@@ -2053,24 +2184,25 @@ over the node's cell sets (API_SPEC §5.8, "Evaluation at cells"), every value
 at an unknown on a listed cell equal bit for bit to the whole-domain
 evaluation's. `cells` holds each cell's 1-based indices on the sets (a
 column per cell), `cell_of` the cell of each unknown by position, `rslot` its
-row's slot in the residual document's output, and `fat` per frozen observed,
-per element, its slot in the frozen residual document's output and its cell
-(0 on a cell no unknown is on). An evaluation at a list of cells moves only
-those cells' elements: `rreads` and `freads` ([`CellReads`](@ref)) list the
-state slots each document reads at each cell, `rat` the unknowns on each
-cell (positions) and `fcat` the frozen observeds' elements on each cell, as
-`(observed, element, slot)`. Workspaces are kept in the pools `rws` and
-`fws`, taken and returned under `lock`.
+row's slot in the residual document's output (in the frozen residual
+document's when that gives the residual, D245, and `rcp` is `nothing`: the
+residual operator's document is not evaluated and `bcp` is used). An evaluation
+at a list of cells moves only those cells' elements: `rreads` and `freads`
+([`CellReads`](@ref)) list the state slots read at each cell by the residual
+(or combined) program and the observeds-only program, respectively. `rat`
+holds the unknowns on each cell (positions) and `fcat` the frozen observeds'
+elements as `(observed, element, DOF)`. Workspaces are kept in the pools
+`rws` and `fws`, taken and returned under `lock`.
 """
 struct RelaxCells{O}
     op::O
     rcp::Any                        # cell programs, untyped as PlanDocument's `prog`
     fcp::Any
+    bcp::Any
     F::FrozenDocs
     cells::Matrix{Int32}
     cell_of::Vector{Int}
     rslot::Vector{Int}
-    fat::Vector{Vector{Tuple{Int, Int}}}
     lock::ReentrantLock
     rws::Vector{RelaxWorkspace}
     fws::Vector{RelaxWorkspace}
@@ -2126,23 +2258,26 @@ function relax_cells(op, info::AlgebraicInfo, sets::Vector{String})
     (op isa PlannedOperator && F isa FrozenDocs) || return nothing
     (op.sw === nothing && op.held === nothing && op.rhs.held === nothing && F.resid.held === nothing) ||
         return nothing
-    rcp, fcp = try
+    # D245: a frozen residual document that gives the residual serves both.
+    one = _one_document(Any[op], F, Float64[])
+    rcp, fcp, bcp = try
         (
-            EarthSciAST.cell_program(op.rhs.prog, sets; chunk = RELAX_CELL_CHUNK),
-            EarthSciAST.cell_program(F.resid.prog, sets; chunk = RELAX_CELL_CHUNK),
+            one ? nothing : EarthSciAST.cell_program(op.rhs.prog, sets; chunk = RELAX_CELL_CHUNK),
+            EarthSciAST.cell_program(F.observeds.prog, sets; chunk = RELAX_CELL_CHUNK),
+            one ? EarthSciAST.cell_program(F.resid.prog, sets; chunk = RELAX_CELL_CHUNK) : nothing,
         )
     catch err
         err isa EarthSciAST.EarthSciASTError || rethrow()
         return nothing
     end
-    RL = EarthSciAST.tile_layout(op.rhs.prog)
-    FL = EarthSciAST.tile_layout(F.resid.prog)
+    RL = EarthSciAST.tile_layout(one ? F.resid.prog : op.rhs.prog)
+    FL = EarthSciAST.tile_layout(F.observeds.prog)
     index = Dict{Vector{Int32}, Int}()
     cols = Vector{Int32}[]
     cell_of = Int[]
     rslot = Int[]
     for dof in info.dofs
-        s = op.rhs.perm[dof]
+        s = one ? F.resid.perm[F.tolf[dof]] : op.rhs.perm[dof]
         c = _slot_cell(RL, s, sets)
         c === nothing && return nothing
         k = get!(index, c) do
@@ -2156,10 +2291,9 @@ function relax_cells(op, info::AlgebraicInfo, sets::Vector{String})
     for ds in F.fdofs
         at = Tuple{Int, Int}[]
         for d in ds
-            s = F.resid.perm[d]
-            c = _slot_cell(FL, s, sets)
+            c = _slot_cell(FL, F.observeds.perm[d], sets)
             c === nothing && return nothing
-            push!(at, (s, get(index, c, 0)))
+            push!(at, (d, get(index, c, 0)))
         end
         push!(fat, at)
     end
@@ -2169,12 +2303,13 @@ function relax_cells(op, info::AlgebraicInfo, sets::Vector{String})
         push!(rat[c], i)
     end
     fcat = [NTuple{3, Int}[] for _ in cols]
-    for (k, at) in enumerate(fat), (e, (slot, c)) in enumerate(at)
-        c > 0 && push!(fcat[c], (k, e, slot))
+    for (k, at) in enumerate(fat), (e, (d, c)) in enumerate(at)
+        c > 0 && push!(fcat[c], (k, e, d))
     end
+    rreads = one ? cell_reads(F.resid, F.tolf, sets) : cell_reads(op.rhs, nothing, sets)
     return RelaxCells(
-        op, rcp, fcp, F, cells, cell_of, rslot, fat, ReentrantLock(), RelaxWorkspace[], RelaxWorkspace[],
-        cell_reads(op.rhs, nothing, sets), cell_reads(F.resid, F.tolf, sets), rat, fcat
+        op, rcp, fcp, bcp, F, cells, cell_of, rslot, ReentrantLock(), RelaxWorkspace[], RelaxWorkspace[],
+        rreads, cell_reads(F.observeds, F.tolf, sets), rat, fcat
     )
 end
 
@@ -2224,6 +2359,7 @@ end
 
 """`G` at the model state `x`, written into `g` at each unknown on the cells `act` (D190); `g`'s other entries are left as they were."""
 function relax_residual!(g, rc::RelaxCells, x, p, t, act)
+    rc.rcp === nothing && return relax_both!(g, nothing, rc, x, p, t, act)
     op = rc.op
     fs = _doc_forcing(op, op.rhs, op.rhs_fs, t)
     _relax_cells_eval(rc, rc.rws, rc.rcp, op.rhs, rc.rreads, x, p, t, fs, act) do du
@@ -2235,13 +2371,39 @@ function relax_residual!(g, rc::RelaxCells, x, p, t, act)
     return g
 end
 
+"""
+`G` into `g` and the frozen observeds into `vals` (unless `nothing`) at the
+model state `x` on the cells `act`: one evaluation of the frozen residual
+document when it gives the residual (D245), else one of each document.
+"""
+function relax_both!(g, vals, rc::RelaxCells, x, p, t, act)
+    if rc.rcp !== nothing
+        vals === nothing || relax_frozen!(vals, rc, x, p, t, act)
+        return relax_residual!(g, rc, x, p, t, act)
+    end
+    F = rc.F
+    _relax_cells_eval(rc, rc.rws, rc.bcp, F.resid, rc.rreads, x, p, t, nothing, act) do du
+        _relax_write_frozen!(vals, rc, act, du, F.resid.perm)
+        @inbounds for c in act, i in rc.rat[c]
+            g[i] = 0.0 + du[rc.rslot[i]]
+        end
+    end
+    return g
+end
+
 """The frozen observeds at `x`, written into `vals` at each element on the cells `act` (D190); the other elements are left as they were."""
 function relax_frozen!(vals, rc::RelaxCells, x, p, t, act)
     F = rc.F
-    _relax_cells_eval(rc, rc.fws, rc.fcp, F.resid, rc.freads, x, p, t, nothing, act) do du
-        @inbounds for c in act, (k, e, slot) in rc.fcat[c]
-            vals[k][e] = du[slot]
-        end
+    _relax_cells_eval(rc, rc.fws, rc.fcp, F.observeds, rc.freads, x, p, t, nothing, act) do du
+        _relax_write_frozen!(vals, rc, act, du, F.observeds.perm)
     end
     return vals
+end
+
+function _relax_write_frozen!(vals, rc, act, du, perm::Vector{Int})
+    vals === nothing && return nothing
+    @inbounds for c in act, (k, e, d) in rc.fcat[c]
+        vals[k][e] = du[perm[d]]
+    end
+    return nothing
 end

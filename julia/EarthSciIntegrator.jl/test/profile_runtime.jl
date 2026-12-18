@@ -149,11 +149,11 @@ end
     path = r["nodes"][1]["path"]
     s = _row(r, "solves", path)
     @test (s["invocations"], s["attempts"], s["iterations"], s["blocks_iterated"]) == (1, 1, 9, 13)
-    @test (s["jacobians"], s["factorizations"], s["start_evaluations"], s["observed_evaluations"]) == (0, 0, 2, 0)
+    @test (s["jacobians"], s["factorizations"], s["start_evaluations"], s["observed_evaluations"]) == (0, 0, 1, 0)
     docs = Dict("$(d["document"])@$(d["at"])" => (d["evaluations"], d["served"]) for d in r["documents"])
-    # Passes 5 to 9 evaluate the residual and the frozen observeds at cell 2 alone.
-    @test docs["salt.residual@cells"] == (5, 5)
-    @test docs["salt.frozen_residual@cells"][2] == 5
+    # Passes 5 to 9 use the combined document at cell 2 alone.
+    @test !haskey(docs, "salt.residual@cells")
+    @test docs["salt.frozen_residual@cells"] == (5, 5)
     io = IOBuffer()
     profile_table(io, r)
     @test occursin("schedule nodes account for", String(take!(io)))
