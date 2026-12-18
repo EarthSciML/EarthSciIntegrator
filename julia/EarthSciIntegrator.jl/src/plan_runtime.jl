@@ -72,7 +72,7 @@ function kept_values!(kv::KeptValues, p)
     return lock(kv.lock) do
         if kv.generation == 0 || any(j -> reinterpret(UInt64, Float64(p[kv.watch[j]])) != kv.bits[j], eachindex(kv.watch))
             kv.F === nothing && throw(ConfigError("the kept document is evaluated before it is bound"))
-            kv.values = frozen_values(kv.F, zeros(kv.nstate), p, kv.t)
+            kv.values = frozen_values(kv.F, zeros(kv.nstate), p, kv.t; at_cells = false)
             kv.bits = UInt64[reinterpret(UInt64, Float64(p[j])) for j in kv.watch]
             kv.generation += 1
         end
@@ -95,12 +95,13 @@ ArrayInputs(kept_slots::Vector{Tuple{Int, Int}}, kept::Union{Nothing, KeptValues
     ReentrantLock()
 )
 
-"""A scoped leaf's array parameters are fixed across all its units and stages."""
-struct ScopedArrayInputs
+"""A scope's array parameters and kept observeds are fixed across its evaluations."""
+mutable struct ScopedArrayInputs
     sets::Dict{UInt64, EarthSciAST.ForcingSet}
+    kept::Union{Nothing, Vector{Vector{Float64}}}
     lock::ReentrantLock
 end
-ScopedArrayInputs() = ScopedArrayInputs(Dict{UInt64, EarthSciAST.ForcingSet}(), ReentrantLock())
+ScopedArrayInputs() = ScopedArrayInputs(Dict{UInt64, EarthSciAST.ForcingSet}(), nothing, ReentrantLock())
 
 function ArrayInputs(prog, pnames; kept::Union{Nothing, KeptValues} = current_kept())
     kept_slots = Tuple{Int, Int}[
@@ -119,15 +120,20 @@ end
 
 function with_array_inputs(inputs::ArrayInputs, fs, p)
     isempty(inputs.slots) && isempty(inputs.kept_slots) && return fs
-    # The kept values (spec/operator-interface.md §8.7) read no parameter a
-    # node changes, so a scope's sets, fixed across its units, stay valid.
-    gen, vals = isempty(inputs.kept_slots) ? (0, nothing) : kept_values!(inputs.kept, p)
     scope = get(task_local_storage(), :esi_scoped_array_inputs, nothing)
     if scope !== nothing
         return lock(scope.lock) do
-            get!(() -> fill_array_inputs(inputs, fs, p, vals), scope.sets, fs.epoch)
+            cached = get(scope.sets, fs.epoch, nothing)
+            cached === nothing || return cached
+            # Kept observeds read no parameter a node changes. Resolve
+            # them once across all units, even as forcing epochs change.
+            if inputs.kept !== nothing && scope.kept === nothing
+                _, scope.kept = kept_values!(inputs.kept, p)
+            end
+            return scope.sets[fs.epoch] = fill_array_inputs(inputs, fs, p, scope.kept)
         end
     end
+    gen, vals = isempty(inputs.kept_slots) ? (0, nothing) : kept_values!(inputs.kept, p)
     return lock(inputs.lock) do
         cached = inputs.cache[]
         if cached !== nothing && cached[1] == fs.epoch && cached[2] == gen &&

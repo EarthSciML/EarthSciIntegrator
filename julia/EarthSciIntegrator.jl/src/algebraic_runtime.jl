@@ -92,8 +92,8 @@ function frozen_state_vector(F::FrozenDocs, x)
 end
 
 """The values of the frozen observeds `O_m` at the model state `x` (spec/plan.md §6.5), each column-major."""
-function frozen_values(F::FrozenDocs, x, p, t, fs = nothing)
-    return evaluate(du -> _frozen_slots(du, F.resid.perm, F.fdofs), F.resid, frozen_state_vector(F, x), p, t, fs)
+function frozen_values(F::FrozenDocs, x, p, t, fs = nothing; at_cells = true)
+    return evaluate(du -> _frozen_slots(du, F.resid.perm, F.fdofs), F.resid, frozen_state_vector(F, x), p, t, fs; at_cells)
 end
 
 # Each frozen observed's values from the frozen document's output `du`: a
