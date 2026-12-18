@@ -47,9 +47,9 @@ def differences(a, b):
     """The lines describing every difference in counts between a and b."""
     nodes_a, nodes_b = (r.get("nodes", []) for r in (a, b))
     layouts_a, layouts_b = (
-        {row["layout"] for row in nodes if "layout" in row}
-        for nodes in (nodes_a, nodes_b)
+        {row["layout"] for row in nodes if "layout" in row} for nodes in (nodes_a, nodes_b)
     )
+
     # A legacy profile can use the other report's sole layout when their trees match.
     def tree(nodes):
         return [(row["path"], row.get("kind")) for row in nodes]
@@ -57,7 +57,9 @@ def differences(a, b):
     same_tree = tree(nodes_a) == tree(nodes_b)
     ca = counts(a, next(iter(layouts_b)) if same_tree and len(layouts_b) == 1 else "")
     cb = counts(b, next(iter(layouts_a)) if same_tree and len(layouts_a) == 1 else "")
-    show_layouts = len({layout for section, layout, _ in ca.keys() | cb.keys() if section == "nodes"}) > 1
+    show_layouts = (
+        len({layout for section, layout, _ in ca.keys() | cb.keys() if section == "nodes"}) > 1
+    )
     lines = []
     for key in sorted(
         set(ca) | set(cb),
