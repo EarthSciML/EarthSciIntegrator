@@ -113,22 +113,22 @@ function operator_refs(n::SNode)
     return refs
 end
 
-"""Operators used exclusively by split nodes and their implicit fast subset."""
+"""Operators advanced only by split nodes, implicit split uses, and implicit fast uses eligible for restricted Jacobians."""
 function split_jacobian_uses(root::SNode, self_coupled)
-    split, implicit, ordinary = Set{String}(), Set{String}(), Set{String}()
+    split, fast, after, ordinary = Set{String}(), Set{String}(), Set{String}(), Set{String}()
     for n in allnodes(root)
         if is_split(n)
             union!(split, first.(operator_refs(n)))
             body = n.spec["split_explicit"]
             if get(split_fast_algorithm(body), "vertical", "implicit") == "implicit"
-                union!(implicit, (o for (o, _) in split_refs(n, "fast") if self_coupled(o)))
+                union!(fast, (o for (o, _) in split_refs(n, "fast") if self_coupled(o)))
             end
-            union!(implicit, first.(split_after_refs(n)))
+            union!(after, first.(split_after_refs(n)))
         else
             union!(ordinary, first.(operator_refs(n)))
         end
     end
-    return setdiff(split, ordinary), implicit
+    return setdiff(split, ordinary), union!(after, fast), fast
 end
 
 has_own_jacobian_column(writes, structure) = any(b -> b["col"] in writes, structure["bands"])
@@ -1088,14 +1088,21 @@ bound from the backend).
 function operator_stiffness!(ctx, root::SNode, Δ::Dict{String, Float64})
     leaf_of = advancing_leaf(root)
     fonly = frozen_only(root)
-    split = Set{String}(o for n in allnodes(root) if is_split(n) for (o, _) in vcat(operator_refs(n), frozen_refs(n)))
+    # D175: the operators a split node advances; its frozen operators are
+    # classified as frozen (D151) below, as Rust's planner does.
+    split_advanced = Set{String}(o for n in allnodes(root) if is_split(n) for (o, _) in operator_refs(n))
     hint = ctx.model.file.solver === nothing ? nothing : ctx.model.file.solver.stiffness
     stiff = Dict{String, Tuple{Symbol, String}}()
     for o in sort!(collect(keys(ctx.ops)))
         op = ctx.ops[o]
         is_algebraic(op) && continue            # an algebraic operator has no stiffness (§5.5.2)
-        if !haskey(leaf_of, o) && o in split
+        # A split advancing use takes precedence over a leaf's frozen reference.
+        if o in split_advanced
             stiff[o] = (:nonstiff, "split_explicit")
+            continue
+        end
+        if !haskey(leaf_of, o) && o in fonly
+            stiff[o] = (:nonstiff, "frozen")       # D151, as below
             continue
         end
         n = leaf_of[o]

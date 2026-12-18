@@ -77,6 +77,7 @@ jobs:
           PROJECTS: ${{ hashFiles('julia/EarthSciIntegrator.jl/Project.toml', 'julia/EarthSciIntegrator.jl/test/Project.toml') }}
         run: bash tools/julia-depot-cache.sh key "$(date -u +%Y-%m)" >> "$GITHUB_OUTPUT"
       - name: Restore Julia depot
+        id: julia-cache
         uses: actions/cache/restore@v6
         with:
           path: &julia-depot |
@@ -87,6 +88,11 @@ jobs:
             ~/.julia/scratchspaces
           key: ${{ steps.julia-cache-key.outputs.key }}
           restore-keys: ${{ steps.julia-cache-key.outputs.restore-keys }}
+      - name: Prepare Julia package images
+        env:
+          CACHE_WRITE: ${{ steps.julia-cache-key.outputs.write }}
+          CACHE_MATCHED_KEY: ${{ steps.julia-cache.outputs.cache-matched-key }}
+        run: bash tools/julia-depot-cache.sh prepare ~/.julia "$CACHE_WRITE" "$CACHE_MATCHED_KEY" >> "$GITHUB_ENV"
       - name: Snapshot the restored depot
         id: julia-depot-before
         if: steps.julia-cache-key.outputs.write == 'true'
@@ -104,7 +110,8 @@ jobs:
         # in parallel (spec/partitioning.md §9.1); the tests check that they do.
         # Use a lighter optimization level for the tests' generated code.
         # Julia can reuse dependency package images compiled at higher levels.
-        run: julia --project=julia/EarthSciIntegrator.jl -e 'using Pkg; Pkg.test(julia_args=`-O1`)'
+        # Keep EarthSciAST's default workload to reuse restored package images.
+        run: julia --project=julia/EarthSciIntegrator.jl -e 'using Pkg; @info "Julia runner CPU" Sys.CPU_NAME; Pkg.test(julia_args=`-O1`)'
         env:
           JULIA_NUM_THREADS: "4"
           # Limit the compiled variants stored for each package.
@@ -116,7 +123,9 @@ jobs:
           bash tools/julia-depot-cache.sh snapshot ~/.julia > "$RUNNER_TEMP/julia-depot.after"
           bash tools/julia-depot-cache.sh changed "$RUNNER_TEMP/julia-depot.before" "$RUNNER_TEMP/julia-depot.after" >> "$GITHUB_OUTPUT"
       - name: Save Julia depot
-        if: ${{ !cancelled() && steps.julia-depot-changed.outputs.changed == 'true' }}
+        if: >-
+          ${{ !cancelled() && steps.julia-depot-before.outcome == 'success' &&
+          steps.julia-depot-changed.outputs.changed == 'true' }}
         uses: actions/cache/save@v6
         with:
           path: *julia-depot
@@ -154,6 +163,12 @@ jobs:
         run: cargo test --manifest-path rust/Cargo.toml --locked -p earthsci-integrator --no-default-features --test zarr_output
       - name: In-memory WebAssembly build
         run: cargo check --manifest-path rust/Cargo.toml --locked -p earthsci-integrator --no-default-features --target wasm32-unknown-unknown
+      # D248: plans with grouped subcycles (one in lock-step batches) run
+      # under WebAssembly in Node (the runner's own), on one thread, and
+      # write the states of the native runs with the math functions
+      # WebAssembly links, byte for byte.
+      - name: Grouped subcycles under WebAssembly
+        run: tests/wasm/check.sh "$(mktemp -d)"
       - name: Stream the shared fixture with run_plan
         run: |
           fixture="$(mktemp -d)"

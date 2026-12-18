@@ -13,12 +13,19 @@
 //! subcycle as lanes of one lock-step batch where its groups' children are
 //! leaves the lane kernel serves (D232; `--lanes 1` runs every group
 //! alone; a batch of fewer than `--min-lockstep-lanes <n>` groups, default
-//! 8, runs its groups alone), and `--pooled-lanes` also runs the groups of
-//! other grouped subcycles as lanes of pooled batches (D231); none changes
-//! a result.
+//! 8, runs its groups alone), `--lockstep-nodes` also runs in lock-step
+//! batches the groups of grouped subcycles whose children are made of
+//! sequences, leaves, maps and solves (D252), and `--pooled-lanes` runs the
+//! groups of other grouped subcycles as lanes of pooled batches (D231);
+//! none changes a result.
 //! `--threads <n>` runs a `dt_scope` leaf's units,
 //! a grouped subcycle's groups and a top-level pointwise solve's cells on
 //! `n` threads (D99, D208, D217), which changes no result.
+//! `--compiler <name>` names the EarthSciAST compiler that builds every
+//! document of the plan ([`DataOptions::compiler`]): `native` (the default)
+//! or `xla`, which needs this crate's `xla` feature (and its prebuilt
+//! `xla_extension`). The host stepper runs either; a document the named
+//! compiler cannot build is a load error, never another compiler's.
 //!
 //! `--serve` loads the plan once and runs it once per line of standard
 //! input (D218), each line a JSON object `{"values": {name: value, ...},
@@ -37,19 +44,21 @@
 use earthsci_integrator::forcing::DataOptions;
 use earthsci_integrator::planned::{load_plan_with, load_plan_with_array_inputs, LoadedPlan};
 use earthsci_integrator::schedule::RunSpec;
+use earthsci_integrator::serve::Server;
 use earthsci_integrator::tape::TapeRecord;
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
 use std::time::Instant;
 
 fn main() {
-    let usage = "usage: run_plan [--model <path>] [--cache-dir <dir>] [--url <source>=<template>]... [--json <file>] [--history] [--threads <n>] [--lanes <n>] [--pooled-lanes] [--min-lockstep-lanes <n>] [--serve] <plan dir> <variable>...";
+    let usage = "usage: run_plan [--model <path>] [--cache-dir <dir>] [--url <source>=<template>]... [--json <file>] [--history] [--threads <n>] [--compiler native|xla] [--lanes <n>] [--pooled-lanes] [--lockstep-nodes] [--min-lockstep-lanes <n>] [--serve] <plan dir> <variable>...";
     let mut json_out: Option<PathBuf> = None;
     let mut data = DataOptions::default();
     let mut history = false;
     let mut threads = 1usize;
     let mut lanes: Option<usize> = None;
     let mut pooled = false;
+    let mut nodes = false;
     let mut min_lockstep: Option<usize> = None;
     let mut serve = false;
     let mut rest = Vec::new();
@@ -61,8 +70,15 @@ fn main() {
             "--history" => history = true,
             "--serve" => serve = true,
             "--threads" => threads = args.next().and_then(|n| n.parse().ok()).expect(usage),
+            "--compiler" => {
+                let name = args.next().expect(usage);
+                let c =
+                    earthsci_ast::Compiler::parse_named(&name).unwrap_or_else(|e| panic!("{e}"));
+                data.compiler = Some(c);
+            }
             "--lanes" => lanes = Some(args.next().and_then(|n| n.parse().ok()).expect(usage)),
             "--pooled-lanes" => pooled = true,
+            "--lockstep-nodes" => nodes = true,
             "--min-lockstep-lanes" => {
                 min_lockstep = Some(args.next().and_then(|n| n.parse().ok()).expect(usage))
             }
@@ -102,7 +118,7 @@ fn main() {
             lp,
             threads,
             lanes,
-            pooled,
+            (pooled, nodes),
             min_lockstep,
             std::io::stdin().lock(),
             (std::io::stdout(), std::io::stderr()),
@@ -119,6 +135,7 @@ fn main() {
         spec.set_lanes(n);
     }
     spec.set_pooled_lanes(pooled);
+    spec.set_lockstep_nodes(nodes);
     if let Some(n) = min_lockstep {
         spec.set_min_lockstep_lanes(n);
     }
@@ -164,50 +181,8 @@ fn write_json(
     dofs: &std::collections::BTreeMap<String, Vec<usize>>,
     outputs: &[(f64, Vec<f64>)],
 ) -> Result<(), String> {
-    let mut states = serde_json::Map::new();
-    for (name, js) in dofs {
-        let rows: Vec<Vec<f64>> = outputs
-            .iter()
-            .map(|(_, u)| js.iter().map(|&j| u[j]).collect())
-            .collect();
-        states.insert(name.clone(), serde_json::json!(rows));
-    }
-    let t: Vec<f64> = outputs.iter().map(|(t, _)| *t).collect();
-    let doc = serde_json::json!({"t": t, "states": states});
+    let doc = earthsci_integrator::serve::states_json(dofs, outputs);
     std::fs::write(path, doc.to_string()).map_err(|e| format!("{}: {e}", path.display()))
-}
-
-/// A JSON value flattened column-major: a number, or arrays nested with the
-/// first index outermost, as a document's `default`.
-fn flatten(v: &serde_json::Value) -> Result<Vec<f64>, String> {
-    if !v.is_array() {
-        return Ok(vec![v.as_f64().ok_or("neither a number nor an array")?]);
-    }
-    let mut shape = Vec::new();
-    let mut at = v;
-    while let Some(a) = at.as_array() {
-        shape.push(a.len());
-        match a.first() {
-            Some(x) => at = x,
-            None => break,
-        }
-    }
-    let n: usize = shape.iter().product();
-    let mut out = Vec::with_capacity(n);
-    for f in 0..n {
-        // Element f, the first index fastest.
-        let (mut rest, mut x) = (f, v);
-        for &len in &shape {
-            let i = rest % len;
-            rest /= len;
-            x = x
-                .as_array()
-                .and_then(|a| a.get(i))
-                .ok_or("a ragged array")?;
-        }
-        out.push(x.as_f64().ok_or("an array of other than numbers")?);
-    }
-    Ok(out)
 }
 
 /// `--serve` (D218): one run of the loaded plan per request line.
@@ -215,94 +190,31 @@ fn serve_runs(
     lp: LoadedPlan<f64>,
     threads: usize,
     lanes: Option<usize>,
-    pooled: bool,
+    (pooled, nodes): (bool, bool),
     min_lockstep: Option<usize>,
     input: impl BufRead,
     (mut output, mut diagnostics): (impl Write, impl Write),
 ) {
-    let dofs = lp.state_dofs.clone();
-    let timeline = lp.timeline.clone();
-    let initial = lp.initial.clone().expect("a plan read from its directory");
-    let mut spec = RunSpec::with_problem(lp.problem, &lp.run_config, lp.tspan, None)
-        .unwrap_or_else(|e| panic!("run spec: {e}"));
-    spec.record_recoveries = true;
+    let mut server = Server::new(lp).unwrap_or_else(|e| panic!("run spec: {e}"));
+    let spec = &server.spec;
     spec.set_threads(threads);
     if let Some(n) = lanes {
         spec.set_lanes(n);
     }
     spec.set_pooled_lanes(pooled);
+    spec.set_lockstep_nodes(nodes);
     if let Some(n) = min_lockstep {
         spec.set_min_lockstep_lanes(n);
     }
-    let (u0, p0) = (spec.u0(), spec.problem.p.clone());
-    let names = spec.problem.param_names.clone();
-    let mut array_defaults = serde_json::Map::new();
     let mut run = |req: &serde_json::Value| -> Result<f64, String> {
         let t = Instant::now();
         let values = req["values"].as_object().cloned().unwrap_or_default();
-        // The initial state the plan with these defaults starts from, its
-        // ic equations evaluated with them.
-        let mut defaults = array_defaults.clone();
-        defaults.extend(
-            values
-                .iter()
-                .map(|(name, value)| (name.clone(), value.clone())),
-        );
-        let mut u = if defaults.is_empty() {
-            u0.clone()
-        } else {
-            initial
-                .with_defaults(&defaults)
-                .map_err(|e| format!("initial state: {e}"))?
-        };
-        let mut p = p0.clone();
+        let (mut u, mut p) = server.initial(&values)?;
         let ti = t.elapsed().as_secs_f64();
-        for (name, value) in &values {
-            let x = flatten(value).map_err(|e| format!("{name}: {e}"))?;
-            if let Some(js) = dofs.get(name) {
-                if x.len() != js.len() {
-                    return Err(format!(
-                        "{name}: {} values for {} elements",
-                        x.len(),
-                        js.len()
-                    ));
-                }
-                for (&j, &v) in js.iter().zip(&x) {
-                    u[j] = v;
-                }
-            } else if let Some(i) = names.iter().position(|n| n == name) {
-                match x[..] {
-                    [v] => p[i] = v,
-                    _ => {
-                        return Err(format!(
-                            "{name}: a scalar parameter given {} values",
-                            x.len()
-                        ))
-                    }
-                }
-            } else {
-                if timeline.set_array_parameter(name, &x)? == 0 {
-                    return Err(format!(
-                        "{name} is no state, scalar parameter or array parameter a document reads"
-                    ));
-                }
-                array_defaults.insert(name.clone(), value.clone());
-            }
-        }
-        let out = spec.forward_with_initial_defaults(&u, &p).map_err(|e| {
-            let faults: Vec<String> = spec
-                .problem
-                .operators
-                .iter()
-                .filter_map(|op| op.fault().map(|f| format!("operator {}: {f}", op.name())))
-                .collect();
-            format!(
-                "forward: {e}{}",
-                faults.iter().map(|f| format!("; {f}")).collect::<String>()
-            )
-        })?;
+        server.apply(&values, &mut u, &mut p)?;
+        let out = server.run(&u, &p)?;
         if let Some(path) = req["json"].as_str() {
-            write_json(std::path::Path::new(path), &dofs, &out.outputs)?;
+            write_json(std::path::Path::new(path), &server.dofs, &out.outputs)?;
         }
         for r in &out.recoveries {
             writeln!(
@@ -394,7 +306,7 @@ mod tests {
             lp,
             1,
             None,
-            false,
+            (false, false),
             None,
             input.as_bytes(),
             (&mut reply, std::io::sink()),
@@ -427,7 +339,7 @@ mod tests {
             lp,
             1,
             None,
-            false,
+            (false, false),
             None,
             input.to_string().as_bytes(),
             (&mut reply, std::io::sink()),
@@ -448,7 +360,7 @@ mod tests {
             lp,
             1,
             None,
-            false,
+            (false, false),
             None,
             &b"{}\n"[..],
             (&mut reply, &mut diagnostics),

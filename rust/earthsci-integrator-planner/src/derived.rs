@@ -388,7 +388,7 @@ pub fn domain_json(domain: &Domain) -> Result<Option<Value>> {
 /// The right-hand-side document of an operator named `name` whose terms are
 /// `terms` (§6.1). Also the document of a single term (§5.2.2).
 pub fn rhs_document(info: &ModelInfo, name: &str, terms: &[&Term]) -> Value {
-    term_document(info, name, terms, false, &BTreeSet::new())
+    term_document(info, name, terms, false, &BTreeSet::new(), false)
 }
 
 /// The component of the probe document's new states (§5.2.2): the name
@@ -418,21 +418,31 @@ pub fn probe_state(k: usize) -> String {
 /// are carried as in every derived document (§6.1.5).
 pub fn probe_document(info: &ModelInfo, terms: &[Term]) -> Value {
     let terms: Vec<&Term> = terms.iter().collect();
-    term_document(info, "probe", &terms, true, &BTreeSet::new())
+    term_document(info, "probe", &terms, true, &BTreeSet::new(), false)
 }
 
 /// §5.2.2's argument probe: the probe document of `terms`
 /// ([`probe_document`]) in which every variable of `args` is instead a
 /// state of its own shape with the zero right-hand side: its definition (an
 /// observed's equation) and its data rule (a data-fed parameter's) are
-/// dropped. Its bands with row `probe_state(k)` and column in `args` are
+/// dropped. Every other state but the probe states is a parameter there
+/// (D236). Its bands with row `probe_state(k)` and column in `args` are
 /// the `k`-th term's argument bands (D105).
 pub fn argument_probe_document(
     info: &ModelInfo,
     terms: &[&Term],
     args: &BTreeSet<String>,
 ) -> Value {
-    term_document(info, "probe", terms, true, args)
+    term_document(info, "probe", terms, true, args, true)
+}
+
+/// The argument probe with the model's states kept as differentiation targets.
+pub(crate) fn argument_probe_document_with_states(
+    info: &ModelInfo,
+    terms: &[&Term],
+    args: &BTreeSet<String>,
+) -> Value {
+    term_document(info, "probe", terms, true, args, false)
 }
 
 /// Every name in a binding of an operator reference that term `t`'s
@@ -597,6 +607,39 @@ fn wire_defines(lhs: &Value, v: &str) -> bool {
     }
 }
 
+/// An argument probe's other states as parameters (§5.2.2): every state
+/// of the model, solved unknown and held observed that `tree` declares as a
+/// state, other than the variables of `args`, is declared a parameter of
+/// its shape and `default` instead, and its state and `ic` equations are
+/// dropped. The probe states keep theirs. Only bands with a column in
+/// `args` are read from an argument probe, and whether a variable that is
+/// not a column is a state or a parameter changes none of them; as
+/// parameters these are not EarthSciASTDiff's targets, so it inlines and
+/// differentiates only what moves with the variables of `args`, not again
+/// everything that moves with the model's states, which the term bands
+/// already did.
+fn demote_other_states(info: &ModelInfo, tree: &mut Tree, args: &BTreeSet<String>) {
+    let others = info
+        .states
+        .iter()
+        .chain(&info.solved)
+        .chain(&info.held)
+        .filter(|s| !args.contains(*s));
+    for s in others {
+        let local = s.rsplit_once('.').map_or(s.as_str(), |(_, v)| v);
+        let c = tree.at(component_of(s));
+        let Some(var) = c.variables.get_mut(local) else {
+            continue;
+        };
+        if var["type"] != "unknown" {
+            continue;
+        }
+        var["type"] = json!("parameter");
+        let (d, ic) = (d_of(s), json!({"op": "ic", "args": [s]}));
+        c.equations.retain(|eq| eq["lhs"] != d && eq["lhs"] != ic);
+    }
+}
+
 /// [`rhs_document`] (`probe` false) or [`probe_document`] (`probe` true) of
 /// `terms`, so the two documents are built by the same code; with `args`,
 /// the argument probe ([`argument_probe_document`]).
@@ -606,6 +649,7 @@ fn term_document(
     terms: &[&Term],
     probe: bool,
     args: &BTreeSet<String>,
+    demote_states: bool,
 ) -> Value {
     let mut by_eq: BTreeMap<usize, Vec<&Term>> = BTreeMap::new();
     let mut names = BTreeSet::new();
@@ -651,6 +695,9 @@ fn term_document(
                 .collect();
             let rhs = json!({"op": "makearray", "args": [], "regions": [region], "values": [0.0]});
             c.equations.push(json!({"lhs": d_of(v), "rhs": rhs}));
+        }
+        if demote_states && !args.is_empty() {
+            demote_other_states(info, &mut tree, args);
         }
     }
     let mut models = tree.to_json();
@@ -892,6 +939,30 @@ pub fn residual_document(
         refs.extend(r.refs.iter().cloned());
     }
     Ok(solved_document(info, name, &zrhs, &[], &refs))
+}
+
+/// §6.5 (D245): the frozen residual document of algebraic operator `op`
+/// that a `relax` node solves: §6.4's residual document's state equations
+/// of the unknowns, with the frozen states `extra`, keeping the observeds
+/// the residuals and `refs` reach.
+pub fn frozen_residual_with_residual(
+    info: &ModelInfo,
+    name: &str,
+    op: &crate::operators::Operator,
+    at: &str,
+    extra: &[(String, Value, Value)],
+    refs: &BTreeSet<String>,
+) -> Result<Value> {
+    let mut zrhs = BTreeMap::new();
+    let mut all = refs.clone();
+    for (r, z) in op.residuals.iter().zip(&op.pairing) {
+        zrhs.insert(
+            z.clone(),
+            crate::algebraic::residual_rhs(info, r, &info.shapes[z], at)?,
+        );
+        all.extend(r.refs.iter().cloned());
+    }
+    Ok(solved_document(info, name, &zrhs, extra, &all))
 }
 
 /// §6.5: the frozen residual document of operator `name`, with the frozen

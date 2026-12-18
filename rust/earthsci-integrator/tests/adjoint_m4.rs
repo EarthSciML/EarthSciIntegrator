@@ -18,9 +18,8 @@ fn repo() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
-fn cases(path: &str) -> Vec<Value> {
-    let v: Value =
-        serde_json::from_str(&std::fs::read_to_string(repo().join(path)).unwrap()).unwrap();
+fn cases(path: &Path) -> Vec<Value> {
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
     v["cases"].as_array().unwrap().clone()
 }
 
@@ -38,8 +37,9 @@ fn close(a: f64, b: f64, rtol: f64) -> bool {
 /// The M2 case `id` with its M1 case's adjoint: planned, loaded and run
 /// forward; then its gradient checks.
 fn planned_gradient(id: &str, rtol: f64) {
-    let m2 = cases("tests/conformance/m2/cases.json");
-    let m1 = cases("tests/conformance/m1/cases.json");
+    let m2_dir = repo().join("tests/conformance/m2");
+    let m2 = cases(&m2_dir.join("cases.json"));
+    let m1 = cases(&repo().join("tests/conformance/m1/cases.json"));
     let c2 = m2.iter().find(|c| c["id"] == id).unwrap();
     let c1 = m1.iter().find(|c| c["id"] == id[3..]).unwrap();
     let model = c2["layout"][0].as_str().unwrap().split('.').next().unwrap();
@@ -51,21 +51,16 @@ fn planned_gradient(id: &str, rtol: f64) {
     }
     let mut rc = c2["run_config"].clone();
     rc["adjoint"] = adj.clone();
-    // The model path is relative to the cases file (spec/toy-problems.md §4.2).
+    // Resolve the model relative to the cases file (spec/toy-problems.md §4.2)
+    // before writing the scratch config.
+    let model_path = m2_dir
+        .join(rc["model"].as_str().unwrap())
+        .canonicalize()
+        .unwrap();
+    rc["model"] = Value::from(model_path.to_str().expect("fixture path must be UTF-8"));
     let base = Path::new(env!("CARGO_TARGET_TMPDIR")).join("adjoint_m4");
-    let cfgdir = base.join("m2");
-    std::fs::create_dir_all(&cfgdir).unwrap();
-    let toys = base.join("toys");
-    if !toys.exists() {
-        std::fs::create_dir_all(&toys).unwrap();
-        for e in std::fs::read_dir(repo().join("tests/conformance/toys")).unwrap() {
-            let e = e.unwrap();
-            if e.file_type().unwrap().is_file() {
-                std::fs::copy(e.path(), toys.join(e.file_name())).unwrap();
-            }
-        }
-    }
-    let rcpath = cfgdir.join(format!("{id}.json"));
+    std::fs::create_dir_all(&base).unwrap();
+    let rcpath = base.join(format!("{id}.json"));
     std::fs::write(&rcpath, serde_json::to_string(&rc).unwrap()).unwrap();
     let dir = base.join(id);
     let _ = std::fs::remove_dir_all(&dir);

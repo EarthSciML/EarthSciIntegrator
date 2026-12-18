@@ -148,6 +148,117 @@ RosenbrockContext(ops, ls, s, dt, cs) = RosenbrockContext(ops, ls, s, dt, cs, no
 """Whether f_t is formed for this method and leaf (spec/methods.md §4.2)."""
 forms_ft(m::RosenbrockMethod, ctx::RosenbrockContext) = m.uses_ft && ctx.depends_on_t
 
+# ---- Jacobian reuse over a grouped trial's start point (D219) ----------------
+
+"""
+The Rosenbrock methods whose order holds with any Jacobian approximation
+(W-methods), which `tolerance.reuse_jacobian` allows (spec/methods.md §18.3,
+D219).
+"""
+const W_METHODS = ("ROS2",)
+
+"""
+A Jacobian and the point it was formed at (D219): the leaf, its model state
+outside the step (the invocation's background), the step's state and time,
+the parameters before the step's `bind_dt` bindings, and the effective held
+inputs, compared bit for bit.
+"""
+struct JacAt
+    model::Vector{Float64}
+    u::Vector{Float64}
+    t::Float64
+    p::Vector{Float64}
+    held::Union{Nothing, IdDict}
+    J::Any
+end
+
+"""
+The Jacobians of the trials from one start point of a grouped subcycle with
+`tolerance.reuse_jacobian` (D219): per leaf, the first formed at the start
+(kept through the second half, for the retries) and the most recent.
+"""
+struct TrialJacobians
+    start::Float64
+    leaves::Dict{String, Vector{Union{Nothing, JacAt}}}
+end
+TrialJacobians(start::Float64) = TrialJacobians(start, Dict{String, Vector{Union{Nothing, JacAt}}}())
+
+"""The process's counts of Rosenbrock Jacobians in trials that reuse them (D219): formed, reused."""
+const JAC_REUSE_STATS = (Threads.Atomic{Int}(0), Threads.Atomic{Int}(0))
+
+"""`f()` with a fresh Jacobian cache from `start` when `on` (a locate probe's trials, D219), the caller's restored after."""
+function with_trial_jacobians(f, on::Bool, start::Float64)
+    on || return f()
+    outer = get(task_local_storage(), :esi_jac_reuse, nothing)
+    task_local_storage(:esi_jac_reuse, TrialJacobians(start))
+    try
+        return f()
+    finally
+        task_local_storage(:esi_jac_reuse, outer)
+    end
+end
+
+_same_bits(a::AbstractVector, b::AbstractVector) =
+    a === b || (length(a) == length(b) && all(i -> reinterpret(UInt64, Float64(a[i])) == reinterpret(UInt64, Float64(b[i])), eachindex(a, b)))
+
+function _same_trial_holds(a, b)
+    a === b && return true
+    (a === nothing || b === nothing || length(a) != length(b)) && return false
+    return all(a) do (input, x)
+        y = get(b, input, nothing)
+        y !== nothing && length(x) == length(y) && all(i -> _same_bits(x[i], y[i]), eachindex(x))
+    end
+end
+
+_matches(j::JacAt, model, u, t, p, held) =
+    reinterpret(UInt64, j.t) == reinterpret(UInt64, Float64(t)) && _same_bits(j.u, u) && _same_bits(j.p, p) &&
+    _same_bits(j.model, model) && _same_trial_holds(j.held, held)
+
+"""The trial cache, leaf's point and held inputs for a reusable step (D219); else `nothing`."""
+function _trial_reuse(u)
+    eltype(u) === Float64 || return nothing
+    tls = task_local_storage()
+    cache = get(tls, :esi_jac_reuse, nothing)
+    leaf = get(tls, :esi_jac_leaf, nothing)
+    (cache === nothing || leaf === nothing) && return nothing
+    return cache, leaf, get(tls, :esi_held_inputs, nothing)
+end
+
+function _trial_jacobian((cache, (id, model, p), held), u, t)
+    entry = get(cache.leaves, id, nothing)
+    entry === nothing && return nothing
+    for j in entry
+        j !== nothing && _matches(j, model, u, t, p, held) && return j
+    end
+    return nothing
+end
+
+function _save_trial_jacobian!((cache, (id, model, p), held), u, t, J)
+    entry = get!(() -> Union{Nothing, JacAt}[nothing, nothing], cache.leaves, id)
+    # hold! replaces entries in the invocation's dictionary with new samples.
+    at = JacAt(model, copy(u), Float64(t), p, held === nothing ? nothing : copy(held), _jac_snapshot(J))
+    t == cache.start && entry[1] === nothing && (entry[1] = at)
+    entry[2] = at
+    return nothing
+end
+
+_jac_snapshot(J::DenseJacobian) = DenseJacobian(copy(J.A))
+_jac_snapshot(J::BlockJacobian) = BlockJacobian(J.ncells, J.n, copy(J.data))
+_jac_snapshot(J::BandedJacobian) = BandedJacobian(J.s, J.m, J.ld, copy(J.data))
+_jac_snapshot(J::CellBlockJacobian{T}) where {T} = CellBlockJacobian{T}(J.s, copy(J.data))
+_jac_snapshot(J::SparseBlockJacobian) = SparseBlockJacobian(J.structure, [copy(c) for c in J.columns])
+_jac_snapshot(J) = deepcopy(J)
+
+_jac_copy!(J::DenseJacobian, S::DenseJacobian) = copyto!(J.A, S.A)
+_jac_copy!(J::Union{BlockJacobian, BandedJacobian, CellBlockJacobian}, S) = copyto!(J.data, S.data)
+function _jac_copy!(J::SparseBlockJacobian, S::SparseBlockJacobian)
+    for (d, c) in zip(J.columns, S.columns)
+        empty!(d)
+        merge!(d, c)
+    end
+    return J
+end
+
 """
     rosenbrock_linearization(m, ctx, u, p, t, h) -> (J, ft, F)
 
@@ -159,15 +270,43 @@ function rosenbrock_linearization(m::RosenbrockMethod, ctx::RosenbrockContext, u
     N = length(u)
     # Operators add their entries into J. A workspace's is cleared even after
     # a rejected or singular step.
-    J = workspace === nothing ? jacobian_storage(ctx.ls, ctx.structure, T, N) : workspace_jacobian(ctx.structure, workspace)
-    jac!(ctx.ops, J, u, p, t)
+    fresh() = workspace === nothing ? jacobian_storage(ctx.ls, ctx.structure, T, N) : workspace_jacobian(ctx.structure, workspace)
+    J = fresh()
+    # D219: within a grouped trial, a Jacobian formed at the same point.
+    reuse = _trial_reuse(u)
+    cached = reuse === nothing ? nothing : _trial_jacobian(reuse, u, t)
+    if cached === nothing
+        jac!(ctx.ops, J, u, p, t)
+        _profile_leaf_count(:jacobians)
+        if reuse !== nothing
+            _save_trial_jacobian!(reuse, u, t, J)
+            Threads.atomic_add!(JAC_REUSE_STATS[1], 1)
+        end
+    else
+        _jac_copy!(J, cached.J)
+        _profile_leaf_count(:jacobian_reuses)
+        Threads.atomic_add!(JAC_REUSE_STATS[2], 1)
+    end
     ft = nothing
     if forms_ft(m, ctx)
         ft = fill!(stage_buffer(workspace, :ft, T, N), zero(T))
         ft!(ctx.ops, ft, u, p, t)
     end
     α = m.form === :rosenbrock23 ? inv(h * m.d[1]) : inv(h * m.gamma)
-    F = workspace === nothing ? factor_W(J, α, ctx.ls; mass = ctx.mass) : workspace_factor(J, α, ctx, workspace)
+    function factor(J)
+        _profile_leaf_count(:factorizations)
+        return workspace === nothing ? factor_W(J, α, ctx.ls; mass = ctx.mass) : workspace_factor(J, α, ctx, workspace)
+    end
+    F = factor(J)
+    # A W singular with a reused Jacobian: form this step's and factor again.
+    if cached !== nothing && !issuccess_lu(F)
+        J = fresh()
+        jac!(ctx.ops, J, u, p, t)
+        _profile_leaf_count(:jacobians)
+        _save_trial_jacobian!(reuse, u, t, J)
+        Threads.atomic_add!(JAC_REUSE_STATS[1], 1)
+        F = factor(J)
+    end
     return J, ft, F
 end
 

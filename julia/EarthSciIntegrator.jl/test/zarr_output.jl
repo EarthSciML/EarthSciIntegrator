@@ -30,12 +30,33 @@ function EarthSciIntegrator.rhs!(o::ObserveZarr, out, u, p, t)
     return EarthSciIntegrator.rhs!(o.op, out, u, p, t)
 end
 
+@testset "planned output validates sink time types" begin
+    mktempdir() do dir
+        plan_dir = zarr_fixture(dir)
+        pp = EarthSciIntegrator.plan_problem(plan_dir)
+        plan = deepcopy(pp.plan)
+        # The Rust planner writes an integral time as a JSON integer.
+        plan["output"]["times"] = Any[1, 2, 3]
+        for (i, sink) in enumerate(plan["output"]["sinks"])
+            sink["times"] = i == 1 ? Any[1, 2, 3] : Any[2, 3]
+        end
+        out = EarthSciIntegrator.planned_output(plan, pp.layout, (0.0, 3.0))
+        @test out.times == [1.0, 2.0, 3.0]
+        @test out.times isa Vector{Float64}
+
+        plan["output"]["sinks"][1]["times"] = Any[true, 2, 3]
+        @test_throws EarthSciIntegrator.ConfigError EarthSciIntegrator.planned_output(plan, pp.layout, (0.0, 3.0))
+    end
+end
+
 @testset "Planned Zarr output" begin
     mktempdir() do dir
         plan_dir = zarr_fixture(dir)
         output = zarr_json(plan_dir, "plan.json")["output"]
         expected = zarr_json(dir, "expected.json")
         store = joinpath(dir, "results.zarr")
+        @test_throws "serve mode does not support plans with Zarr output sinks" EarthSciIntegrator.PlanServer(plan_dir)
+        @test !ispath(store)
         for sink in output["sinks"]
             @test sink["path"] == store
             sink["path"] = "/RUN_CONFIG_DIR/results.zarr"

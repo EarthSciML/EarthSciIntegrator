@@ -400,6 +400,276 @@ fn uncapped_ptc_keeps_shift_for_converged_block() {
     assert!(close(&at_end(&run, &lp, "Pair.z"), &[0.0, 100.0], 1e-12));
 }
 
+#[test]
+fn newton_shift_skips_converged_singular_block() {
+    let (run, lp) = run_variant(
+        "block_steps",
+        "newton_block",
+        "newton_shift_zero_block",
+        |model, cfg| {
+            let pair = &mut model["models"]["Pair"];
+            pair["variables"]["z0"]["default"][0] = json!(0.0);
+            pair["variables"]["c"]["default"][1] = json!(1.0);
+            let expr = &mut pair["equations"][0]["lhs"]["expr"];
+            let z = json!({"op": "index", "args": ["z", "i"]});
+            expr["args"][0]["args"][1] = json!({"op": "*", "args": [z, z, z]});
+            expr["args"][1]["args"][1]["args"][0] = z;
+            cfg["schedule"]["method"]["linsolve"] = json!({"block_lu": {}});
+            cfg["schedule"]["method"]["newton"] = json!({"shift": 1.0});
+        },
+    )
+    .unwrap();
+    // At the warm start, cell 1 has G = G_z = 0, and cell 2 has G = 1.
+    let z = at_end(&run, &lp, "Pair.z");
+    assert_eq!(z[0], 0.0);
+    assert!((z[1] - 1.0).abs() <= 1e-12);
+}
+
+#[test]
+fn newton_shift_rejects_nan_rate_at_lower_bound() {
+    let run = run_variant(
+        "block_steps",
+        "newton_block",
+        "newton_shift_nan_rate",
+        |model, cfg| {
+            let pair = &mut model["models"]["Pair"];
+            pair["variables"]["z"]["lb"] = json!(0.0);
+            pair["variables"]["z0"]["default"] = json!([0.0, 0.0]);
+            pair["variables"]["c"]["default"] = json!([-0.25, 0.25]);
+            pair["equations"][0]["lhs"]["expr"] = json!({"op": "sqrt", "args": [
+                {"op": "+", "args": [
+                    {"op": "index", "args": ["z", "i"]},
+                    {"op": "index", "args": ["c", "i"]}
+                ]}
+            ]});
+            pair["equations"][0]["rhs"] = json!(1.0);
+            cfg["schedule"]["method"]["linsolve"] = json!({"block_lu": {}});
+            cfg["schedule"]["method"]["newton"] = json!({"shift": 1.0});
+        },
+    );
+    // G is undefined in cell 1, while cell 2 can reach z = 0.75.
+    assert!(matches!(run, Err(Error::Run(ref msg)) if msg.contains("SolveFailure")));
+}
+
+#[test]
+fn newton_shift_recovery_uses_one_gmres_block() {
+    let config = variant_config(
+        "block_steps",
+        "newton_block",
+        "newton_shift_gmres_recovery",
+        |model, cfg| {
+            let pair = &mut model["models"]["Pair"];
+            pair["variables"]["z"]["lb"] = json!(0.0);
+            pair["variables"]["z"]["ub"] = json!(1.0);
+            pair["variables"]["z0"]["default"] = json!([0.5, 0.5]);
+            pair["variables"]["a"] = json!({"type": "parameter", "default": 0.125});
+            pair["variables"]["c"]["default"] = json!([0.0625, 0.75]);
+            pair["variables"]["capacity"] = json!({"type": "unknown", "shape": ["cell"]});
+            let at = |v: &str| json!({"op": "index", "args": [v, "i"]});
+            let slope = json!({"op": "ifelse", "args": [
+                {"op": "==", "args": ["i", 1]}, "a", 1.0
+            ]});
+            pair["equations"][0]["lhs"]["expr"] = json!({"op": "-", "args": [
+                {"op": "*", "args": [slope, at("z")]}, at("c")
+            ]});
+            pair["equations"].as_array_mut().unwrap().push(json!({
+                "lhs": "capacity", "rhs": "z0"
+            }));
+            cfg["schedule"]["method"] = json!({
+                "relax": {"capacity": {"Pair.z": "Pair.capacity"}, "group": ["cell"]},
+                "linsolve": {"gmres": {}}, "converged": {"residual": 1e-12}, "maxiter": 1,
+                "recover": [{"method": {"newton": {"shift": 1.0}}}]
+            });
+        },
+    );
+    let lp = plan_config(&config, &config.with_file_name("plan"));
+    let spec = RunSpec::with_problem(lp.problem, &lp.run_config, lp.tspan, None).unwrap();
+    let mut p = spec.problem.p.clone();
+    // The planner checks the default rate's sign. Supply the positive rate
+    // derivative in the first cell through the runtime parameter instead.
+    let a = spec
+        .problem
+        .param_names
+        .iter()
+        .position(|n| n == "Pair.a")
+        .unwrap();
+    p[a] = -0.125;
+    let run = spec.forward_with_history(&spec.u0(), &p).unwrap();
+    // Recovery restarts at (0.5, 0.5). The shared shift is 1/4. A shift of
+    // 1/8 for the first cell would cancel its −1/8 diagonal in ILU.
+    let TapeRecord::Solve { recover, .. } = solve_record(&run.tape) else {
+        unreachable!();
+    };
+    assert_eq!(recover, &["method"]);
+    assert!(close(
+        &at_end(&run, &lp.state_dofs, "Pair.z"),
+        &[1.0, 0.75],
+        1e-12
+    ));
+}
+
+#[test]
+fn newton_shift_mixed_bounds_retries_unusable_newton_steps() {
+    let dy = json!({"op": "-", "args": ["y", 1.0]});
+    let singular = json!({
+        "lhs": {"op": "*", "args": [dy, dy, dy]},
+        "rhs": {"op": "+", "args": [1.0, "x"]}
+    });
+    let linear = json!({"lhs": dy, "rhs": 1000.0});
+    let small_pivot = json!({
+        "lhs": {"op": "+", "args": [
+            {"op": "*", "args": [1e-4, "y"]},
+            {"op": "*", "args": ["y", "y", "y"]}
+        ]},
+        "rhs": 1.0
+    });
+    for (name, equation, root) in [
+        ("singular", singular, Some(2.0)),
+        ("linear", linear, Some(1001.0)),
+        ("small_pivot", small_pivot, None),
+    ] {
+        let (run, lp) = run_variant(
+            "adjoint_box",
+            "newton",
+            &format!("newton_shift_mixed_bounds_{name}"),
+            |model, cfg| {
+                model.as_object_mut().unwrap().remove("index_sets");
+                model["models"]["Box"] = json!({
+                    "variables": {
+                        "x": {"type": "unknown", "default": 0.0, "lb": 0.0, "ub": 1.0},
+                        "y": {"type": "unknown", "default": if root.is_some() { 1.0 } else { 0.0 }, "lb": 0.0}
+                    },
+                    "equations": [
+                        {"lhs": {"op": "+", "args": [1.0, "x"]}, "rhs": 0.0},
+                        equation
+                    ]
+                });
+                cfg.as_object_mut().unwrap().remove("adjoint");
+                cfg["schedule"]["unknowns"] = json!(["Box.x", "Box.y"]);
+                cfg["schedule"]["method"] = json!({
+                    "newton": {"shift": 1.0}, "linsolve": {"dense_lu": {}}, "maxiter": if root.is_some() { 1 } else { 4 },
+                    "linesearch": if root.is_some() { "none" } else { "backtracking" }
+                });
+            },
+        )
+        .unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(at_end(&run, &lp, "Box.x"), [0.0]);
+        let [y]: [f64; 1] = at_end(&run, &lp, "Box.y").try_into().unwrap();
+        if let Some(root) = root {
+            assert_eq!(y, root);
+        } else {
+            assert!((1e-4 * y + y * y * y - 1.0).abs() <= 1e-10);
+        }
+    }
+}
+
+/// D235's degenerate triple, a toy of MOSAIC's MESA with letovicite: salts
+/// A (ion P), B (ion Q) and C = A + B in [0, 1] exchange with a liquid
+/// p = 1 − a − c, q = 1 − b − c, rates g = (p − 0.7, q − 0.8, p + q − 1.3).
+/// g_C − g_A − g_B = 0.2 everywhere, so the three rows have no interior
+/// solution and with all three free (the start, all supersaturated) the
+/// Newton system is exactly singular along (+1, +1, −1), which leaves the
+/// liquid unchanged. The solution is C = 0.35 alone (p = q = 0.65, A and B
+/// undersaturated). Plain Newton fails at its first linear solve; with
+/// `newton.shift` the shifted step moves along the null direction and the
+/// iteration converges, quadratically at the end.
+fn degenerate_triple(name: &str, newton: Value) -> Result<(ForwardRun<f64>, Dofs), Error> {
+    run_variant("adjoint_box", "newton", name, |model, cfg| {
+        let e = |k: usize| json!({"op": "index", "args": ["z", k]});
+        let liquid =
+            |s: usize| json!({"op": "-", "args": [{"op": "-", "args": [1.0, e(s)]}, e(3)]});
+        let at = |v: &str| json!({"op": "index", "args": [v, "i"]});
+        let g = json!({"op": "-", "args": [
+            {"op": "+", "args": [
+                {"op": "*", "args": [at("alpha"), liquid(1)]},
+                {"op": "*", "args": [at("beta"), liquid(2)]}]},
+            at("K")]});
+        *model = json!({
+            "esm": "2.1.0",
+            "metadata": {"name": "degenerate_triple", "description": "D235: three salts, one the sum of the other two"},
+            "index_sets": {"salt": {"kind": "interval", "size": 3}},
+            "models": {"Box": {
+                "variables": {
+                    "z": {"type": "unknown", "shape": ["salt"], "default": 0.0, "lb": 0.0, "ub": 1.0},
+                    "K": {"type": "parameter", "shape": ["salt"], "default": [0.7, 0.8, 1.3]},
+                    "alpha": {"type": "parameter", "shape": ["salt"], "default": [1.0, 0.0, 1.0]},
+                    "beta": {"type": "parameter", "shape": ["salt"], "default": [0.0, 1.0, 1.0]}
+                },
+                "equations": [
+                    // The equation is -g ~ 0, so its residual 0 - (-g) is the rate g.
+                    {"lhs": {"op": "faq", "output_idx": ["i"], "args": [],
+                        "ranges": {"i": {"from": "salt"}},
+                        "expr": {"op": "-", "args": [g]}}, "rhs": 0.0}
+                ]
+            }},
+            "solver": {"time_span": {"start": 0, "end": 1}}
+        });
+        cfg.as_object_mut().unwrap().remove("adjoint");
+        cfg["schedule"]["method"] = json!({
+            "newton": newton, "linesearch": "backtracking",
+            "converged": {"residual": 1e-12}, "maxiter": 50
+        });
+    })
+}
+
+#[test]
+fn newton_shift_solves_a_degenerate_triple() {
+    let plain = degenerate_triple("degenerate_triple", json!({}));
+    assert!(
+        matches!(plain, Err(Error::Run(ref m)) if m.contains("SolveFailure")),
+        "{plain:?}"
+    );
+    for c in [0.1, 1.0, 10.0] {
+        let (run, lp) =
+            degenerate_triple(&format!("degenerate_triple_shift_{c}"), json!({"shift": c}))
+                .unwrap_or_else(|e| panic!("shift {c}: {e}"));
+        let TapeRecord::Solve {
+            iterations,
+            recover,
+            ..
+        } = solve_record(&run.tape)
+        else {
+            unreachable!()
+        };
+        assert!(recover.is_empty());
+        assert!(*iterations <= 12, "shift {c}: {iterations} iterations");
+        let z = at_end(&run, &lp, "Box.z");
+        assert!(close(&z, &[0.0, 0.0, 0.35], 1e-12), "shift {c}: {z:?}");
+    }
+}
+
+/// D235: on a nonsingular problem the shift changes the iterates but not the
+/// solution beyond the tolerance.
+#[test]
+fn newton_shift_keeps_the_solution() {
+    let (plain, lp) = run_case("adjoint_box", "newton");
+    let (shifted, lq) = run_variant("adjoint_box", "newton", "adjoint_box_shift", |_, cfg| {
+        cfg["schedule"]["method"]["newton"] = json!({"shift": 1.0});
+    })
+    .unwrap();
+    let (a, b) = (at_end(&plain, &lp, "Box.z"), at_end(&shifted, &lq, "Box.z"));
+    assert!(close(&a, &b, 1e-12), "{a:?} vs {b:?}");
+}
+
+#[test]
+fn newton_shift_with_inexact_is_refused() {
+    let config = variant_config(
+        "adjoint_box",
+        "newton",
+        "adjoint_box_shift_inexact",
+        |_, cfg| {
+            cfg["schedule"]["method"]["newton"] = json!({"shift": 1.0, "inexact": true});
+        },
+    );
+    let lp = plan_config(&config, &config.with_file_name("plan"));
+    let r = RunSpec::<f64>::with_problem(lp.problem, &lp.run_config, lp.tspan, None);
+    assert!(
+        matches!(r, Err(Error::Unimplemented(ref m)) if m.contains("newton.shift")),
+        "{:?}",
+        r.err()
+    );
+}
+
 /// D234: after Newton fails, the first PTC step crosses the rise in G from
 /// 0.003 to 0.3. Switched evolution relaxation then shrinks the step from
 /// 0.1 to 0.001 and keeps it there on the plateau, too small to reach the
@@ -1117,5 +1387,353 @@ fn dae_adjoint_robertson() {
             &vec![false; p.len()],
         );
         assert!(mis <= 1e-12, "{case}: initialization identity {mis:e}");
+    }
+}
+
+/// Counts of the evaluations a solve makes through its frozen documents
+/// (D245): whole-domain evaluations of the frozen observeds alone and with
+/// the residual, and evaluations at cells of both, of the frozen observeds
+/// alone and of the residual alone.
+#[derive(Default, Debug)]
+struct Counts {
+    values: std::sync::atomic::AtomicUsize,
+    with_residual: std::sync::atomic::AtomicUsize,
+    cells_both: std::sync::atomic::AtomicUsize,
+    cells_frozen: std::sync::atomic::AtomicUsize,
+    cells_residual: std::sync::atomic::AtomicUsize,
+}
+
+impl Counts {
+    fn get(&self) -> [usize; 5] {
+        use std::sync::atomic::Ordering::Relaxed;
+        [
+            self.values.load(Relaxed),
+            self.with_residual.load(Relaxed),
+            self.cells_both.load(Relaxed),
+            self.cells_frozen.load(Relaxed),
+            self.cells_residual.load(Relaxed),
+        ]
+    }
+}
+
+fn bump(c: &std::sync::atomic::AtomicUsize) {
+    c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+struct CountingFrozen {
+    inner: std::sync::Arc<dyn earthsci_integrator::algebraic::FrozenEval>,
+    n: std::sync::Arc<Counts>,
+}
+
+impl earthsci_integrator::algebraic::FrozenEval for CountingFrozen {
+    fn values(&self, x: &[f64], p: &[f64], t: f64) -> Result<Vec<Vec<f64>>, String> {
+        bump(&self.n.values);
+        self.inner.values(x, p, t)
+    }
+    fn has_jacobian(&self) -> bool {
+        self.inner.has_jacobian()
+    }
+    fn jacobian(
+        &self,
+        x: &[f64],
+        p: &[f64],
+        t: f64,
+    ) -> Result<earthsci_integrator::algebraic::Entries, String> {
+        self.inner.jacobian(x, p, t)
+    }
+    fn jacobian_at(
+        &self,
+        x: &[f64],
+        frozen: &[Vec<f64>],
+        p: &[f64],
+        t: f64,
+    ) -> Result<earthsci_integrator::algebraic::Entries, String> {
+        self.inner.jacobian_at(x, frozen, p, t)
+    }
+    fn names(&self) -> &[String] {
+        self.inner.names()
+    }
+    fn gives_residual(&self) -> bool {
+        self.inner.gives_residual()
+    }
+    fn values_with_residual(
+        &self,
+        x: &[f64],
+        p: &[f64],
+        t: f64,
+        dofs: &[usize],
+    ) -> Result<earthsci_integrator::algebraic::ValuesWithResidual, String> {
+        bump(&self.n.with_residual);
+        self.inner.values_with_residual(x, p, t, dofs)
+    }
+}
+
+struct CountingCells {
+    inner: std::sync::Arc<dyn earthsci_integrator::algebraic::RelaxCells>,
+    n: std::sync::Arc<Counts>,
+}
+
+impl earthsci_integrator::algebraic::RelaxCells for CountingCells {
+    fn n_cells(&self) -> usize {
+        self.inner.n_cells()
+    }
+    fn cell_of(&self) -> &[usize] {
+        self.inner.cell_of()
+    }
+    fn residual(&self, x: &[f64], p: &[f64], t: f64, cells: &[usize], g: &mut [f64]) {
+        bump(&self.n.cells_residual);
+        self.inner.residual(x, p, t, cells, g)
+    }
+    fn frozen(
+        &self,
+        x: &[f64],
+        p: &[f64],
+        t: f64,
+        cells: &[usize],
+        vals: &mut [Vec<f64>],
+    ) -> Result<(), String> {
+        bump(&self.n.cells_frozen);
+        self.inner.frozen(x, p, t, cells, vals)
+    }
+    fn gives_residual(&self) -> bool {
+        self.inner.gives_residual()
+    }
+    fn both(
+        &self,
+        x: &[f64],
+        p: &[f64],
+        t: f64,
+        cells: &[usize],
+        g: &mut [f64],
+        vals: &mut [Vec<f64>],
+    ) -> Result<(), String> {
+        if self.inner.gives_residual() {
+            bump(&self.n.cells_both);
+            return self.inner.both(x, p, t, cells, g, vals);
+        }
+        // Through the counted calls.
+        self.frozen(x, p, t, cells, vals)?;
+        self.residual(x, p, t, cells, g);
+        Ok(())
+    }
+}
+
+/// The schedule's one solve run with its frozen documents and evaluation at
+/// cells counted, at cells (`at_cells`) or over the whole domain: the
+/// outcome and the counts.
+fn counted_solve(
+    spec: &RunSpec<f64>,
+    at_cells: bool,
+) -> (earthsci_integrator::algebraic::SolveOutcome, [usize; 5]) {
+    use earthsci_integrator::algebraic::{Frozen, RelaxCellsRef};
+    use std::sync::Arc;
+    let s = &spec.schedule.solves[0];
+    let u0 = spec.u0();
+    let p = spec.problem.p.clone();
+    let n = Arc::new(Counts::default());
+    let mut info = s.info.clone();
+    let Some(Frozen(f)) = &info.frozen else {
+        panic!("the solve has frozen documents")
+    };
+    info.frozen = Some(Frozen(Arc::new(CountingFrozen {
+        inner: f.clone(),
+        n: n.clone(),
+    })));
+    info.relax_cells = match (&info.relax_cells, at_cells) {
+        (Some(RelaxCellsRef(c)), true) => Some(RelaxCellsRef(Arc::new(CountingCells {
+            inner: c.clone(),
+            n: n.clone(),
+        }))),
+        (None, true) => panic!("the solve has an evaluation at cells"),
+        (_, false) => None,
+    };
+    let r = Residual {
+        ops: &s.ops,
+        dofs: &s.info.dofs,
+        u: &u0,
+        t: 0.0,
+        team: None,
+    };
+    let o = run_solve(
+        &r, &info, &p, &s.pnames, &s.method, &s.initial, &s.initial, "x",
+    )
+    .unwrap();
+    let counts = n.get();
+    (o, counts)
+}
+
+/// The fixture case's plan as planned (its frozen residual document gives
+/// the residual, D245) and the same plan without `frozen_gives_residual`,
+/// whose runtime evaluates the two documents.
+fn one_and_two_documents(
+    fixture: &str,
+    case: &str,
+    name: &str,
+    change: impl FnOnce(&mut Value),
+) -> (RunSpec<f64>, RunSpec<f64>) {
+    let one = spec_of(fixture, case, name, change);
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("algebraic_runtime")
+        .join(name)
+        .join("plan");
+    let path = dir.join("plan.json");
+    let mut plan: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let mut found = false;
+    for (_, entry) in plan["operators"].as_object_mut().unwrap() {
+        if let Some(e) = entry.as_object_mut() {
+            found |= e.remove("frozen_gives_residual") == Some(json!(true));
+        }
+    }
+    assert!(
+        found,
+        "{fixture}/{case}: the plan has frozen_gives_residual"
+    );
+    std::fs::write(&path, serde_json::to_vec(&plan).unwrap()).unwrap();
+    let lp = load_plan::<f64>(&dir).unwrap();
+    let two = RunSpec::<f64>::with_problem(lp.problem, &lp.run_config, lp.tspan, None).unwrap();
+    (one, two)
+}
+
+fn same_outcome(
+    a: &earthsci_integrator::algebraic::SolveOutcome,
+    b: &earthsci_integrator::algebraic::SolveOutcome,
+) {
+    let bits = |z: &[f64]| z.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+    assert_eq!(bits(&a.z), bits(&b.z), "{:?} vs {:?}", a.z, b.z);
+    assert_eq!((a.ok, a.iterations), (b.ok, b.iterations));
+    assert_eq!((&a.lower, &a.upper), (&b.lower, &b.upper));
+    let lp = |o: &earthsci_integrator::algebraic::SolveOutcome| {
+        o.last_pass.iter().map(|v| bits(v)).collect::<Vec<_>>()
+    };
+    assert_eq!(lp(a), lp(b));
+}
+
+/// D245: with the frozen residual document giving the residual, a relax pass
+/// evaluates one document, the start's evaluation serves the first pass, and
+/// the last-pass observeds come from the passes; the iterate, the passes and
+/// the last-pass values are the two documents' bit for bit. box_relax_last
+/// grouped by cell, so that it evaluates at cells: nine passes; cell 2
+/// snaps on the first and stops, cell 3 stops on pass 4.
+#[test]
+fn relax_evaluates_one_document_per_pass() {
+    let (one, two) = one_and_two_documents("box_relax_last", "last", "relax_one_document", |c| {
+        c["schedule"]["method"]["relax"]["group"] = json!(["cell"]);
+    });
+    for at_cells in [true, false] {
+        let (o1, n1) = counted_solve(&one, at_cells);
+        let (o2, n2) = counted_solve(&two, at_cells);
+        same_outcome(&o1, &o2);
+        assert!(o1.ok);
+        assert_eq!(o1.iterations, 9);
+        assert_eq!(o1.last_pass.len(), 1);
+        // [whole-domain frozen observeds alone, whole-domain both, at cells
+        // both, at cells frozen alone, at cells residual alone]. At cells:
+        // the bounds' evaluation at the warm start, which serves pass 1, and
+        // pass 1's snap re-evaluation over the whole domain, then one
+        // evaluation of the frozen residual document per pass at cells where
+        // the two documents take two; the last-pass values come from the
+        // passes (one block per cell). Over the whole domain: the same two,
+        // one per pass from pass 2, and the last-pass values at the iterate
+        // the blocks' last passes started from (three blocks, no cells), each
+        // also giving G, which the two documents evaluate apart.
+        let want = if at_cells {
+            ([0, 2, 8, 0, 0], [2, 0, 0, 8, 8])
+        } else {
+            ([0, 11, 0, 0, 0], [11, 0, 0, 0, 0])
+        };
+        assert_eq!((n1, n2), want, "at cells {at_cells}");
+    }
+}
+
+#[test]
+fn relax_recovers_from_combined_residual_faults() {
+    let (reference, dofs) = run_case("box_relax_last", "last");
+    for (name, grouped, index, recover) in [
+        ("bounds", false, json!("class"), true),
+        (
+            "cell_pass",
+            true,
+            json!({"op": "ifelse", "args": [
+                {"op": ">=", "args": [{"op": "index", "args": ["E", "i"]}, 1.0]}, "class", 1
+            ]}),
+            true,
+        ),
+        (
+            "snap",
+            true,
+            json!({"op": "ifelse", "args": [
+                {"op": "and", "args": [{"op": "==", "args": [{"op": "index", "args": ["T", "i"]}, 1.0]},
+                    {"op": "==", "args": [{"op": "index", "args": ["E", "i"]}, 0.0]}]}, "class", 1
+            ]}),
+            false,
+        ),
+    ] {
+        let config = variant_config(
+            "box_relax_last",
+            "last",
+            &format!("relax_fault_{name}"),
+            |m, c| {
+                m["index_sets"]["class"] = json!({"kind": "interval", "size": 2});
+                let salt = &mut m["models"]["Salt"];
+                salt["variables"]["class"] = json!({"type": "parameter", "default": 2.0});
+                salt["variables"]["table"] =
+                    json!({"type": "parameter", "shape": ["class"], "default": [0.0, 0.0]});
+                let eq = salt["equations"]
+                    .as_array_mut()
+                    .unwrap()
+                    .iter_mut()
+                    .find(|eq| eq["lhs"]["op"] == "faq")
+                    .unwrap();
+                let expr = eq["lhs"]["expr"].take();
+                eq["lhs"]["expr"] = json!({"op": "+", "args": [expr,
+                    {"op": "index", "args": ["table", {"op": "floor", "args": [index]}]}
+                ]});
+                let method = &mut c["schedule"]["method"];
+                if grouped {
+                    method["relax"]["group"] = json!(["cell"]);
+                }
+                if recover {
+                    method["recover"] = json!([{"scale_param": "Salt.class", "by": 0.5, "max": 1}]);
+                }
+            },
+        );
+        let lp = plan_config(&config, &config.with_file_name("plan"));
+        let spec = RunSpec::with_problem(lp.problem, &lp.run_config, lp.tspan, None).unwrap();
+        assert_eq!(
+            spec.schedule.solves[0].info.relax_cells.is_some(),
+            grouped,
+            "{name}"
+        );
+        let mut p = spec.problem.p.clone();
+        let class = spec
+            .problem
+            .param_names
+            .iter()
+            .position(|n| n == "Salt.class")
+            .unwrap();
+        // The plan validates its documents at their defaults. Supply the
+        // out-of-range class for the solve itself.
+        p[class] = 4.0;
+        let run = spec
+            .forward_with_history(&spec.u0(), &p)
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        let TapeRecord::Solve {
+            recover: actions, ..
+        } = solve_record(&run.tape)
+        else {
+            unreachable!()
+        };
+        assert_eq!(
+            actions.as_slice(),
+            if recover { &["scale_param"] } else { &[][..] },
+            "{name}"
+        );
+        for field in ["Salt.E", "Salt.W"] {
+            assert_eq!(
+                at_end(&run, &dofs, field),
+                at_end(&reference, &dofs, field),
+                "{name}: {field}"
+            );
+        }
     }
 }

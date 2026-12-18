@@ -43,10 +43,73 @@ end
 
 _tt_substeps(run) = sum(sum(r.groups) for r in run.tape.records if r isa TT.SubcycleRecord)
 
-@testset "tolerance.reuse_jacobian is refused by the Julia runtime" begin
+@testset "tolerance.reuse_jacobian (D219)" begin
+    # toy_regime_switch's Jacobian does not depend on the step size: reusing
+    # it over a trial's start point gives the run without reuse, bit for bit.
     c = _tt_config("hold")
+    plain, pp, _ = _tt_run(c)
     c["schedule"]["sequence"][1]["tolerance"]["reuse_jacobian"] = true
-    @test_throws TT.ConfigError _tt_run(c)
+    formed, reused = TT.JAC_REUSE_STATS[1][], TT.JAC_REUSE_STATS[2][]
+    run, _, _ = _tt_run(c)
+    @test run.u == plain.u
+    @test _tt_substeps(run) == _tt_substeps(plain)
+    @test TT.JAC_REUSE_STATS[1][] > formed
+    @test TT.JAC_REUSE_STATS[2][] > reused
+    # A Rosenbrock leaf that is no W-method is refused.
+    c["schedule"]["sequence"][1]["subcycle"]["sequence"][1]["alg"] = "Rodas4"
+    err = try
+        _tt_run(c)
+        nothing
+    catch e
+        e
+    end
+    @test err isa TT.ConfigError && occursin("W-method", err.msg)
+end
+
+@testset "A retry matches the held sample used by the Jacobian" begin
+    input = TT.HeldInputs(["phase"], nothing, nothing, nothing, nothing, nothing)
+    u, p, t = [1.0], [2.0], 0.0
+    TT.with_trial_jacobians(true, t) do
+        task_local_storage(:esi_jac_leaf, ("ros", u, p)) do
+            sample(phase) = begin
+                values = task_local_storage(:esi_held_inputs)
+                values[input] = TT.trial_held(() -> [[phase]], input)
+                TT._trial_reuse(u)
+            end
+            TT.with_trial_holds(["phase"]) do
+                TT.with_held_inputs() do
+                    reuse = sample(0.0)
+                    TT._save_trial_jacobian!(reuse, u, t, TT.DenseJacobian(reshape([1.0], 1, 1)))
+                    @test TT._trial_jacobian(sample(1.0), u, t) !== nothing
+                end
+            end
+            TT.with_trial_holds(["phase"]) do
+                TT.with_held_inputs(() -> sample(1.0))
+                # This half-step starts from the old point but uses the new
+                # whole-step sample, even though its own phase would be zero.
+                TT.with_held_inputs() do
+                    @test TT._trial_jacobian(sample(0.0), u, t) === nothing
+                end
+            end
+        end
+    end
+end
+
+@testset "The Jacobian key shares the invocation's background and parameters" begin
+    config = Dict(
+        "esm_integrator" => string(TT.SPEC_VERSION), "model" => "toy:forced_decay",
+        "step" => Dict("dt" => 1), "schedule" => Dict("leaf" => "decay", "alg" => "ROS2", "dt" => "step"),
+    )
+    run = TT.build_run(config; tspan = (0.0, 1.0))
+    background = copy(run.u0)
+    ctx = TT.ExecCtx(1, 1.0, Dict{String, Int}(), TT.ForwardMode(run.tape, run.controllers))
+    TT.with_trial_jacobians(true, 0.0) do
+        TT.advance!(run, ctx, run.root, background, 0.0, 1.0)
+        cache = task_local_storage(:esi_jac_reuse)
+        at = first(cache.leaves[run.root.id])
+        @test at.model === background
+        @test at.p === run.p
+    end
 end
 
 @testset "tolerance.hold entries are checked" begin
@@ -109,6 +172,16 @@ const TL_FIX = joinpath(PFIX, "toy_regime_locate")
 _tl_config(case) = JSON.parsefile(joinpath(TL_FIX, "$case.run.json"))
 _tl_model() = JSON.parsefile(joinpath(TL_FIX, _tl_config("locate")["model"]))
 
+struct TLCancelChild <: TT.Node
+    failed::Threads.Atomic{Int}
+    calls::Base.RefValue{Int}
+end
+function TT.advance!(run::TT.Run, ctx::TT.ExecCtx, child::TLCancelChild, u, a::Float64, b::Float64)
+    child.calls[] += 1
+    child.failed[] = 1
+    return u
+end
+
 @testset "tolerance.locate entries are checked" begin
     for (hold, locate) in ((["Box.on"], ["Box.on", "Box.fast"]), (["Box.decay", "Box.on"], ["Box.on", "Box.decay"]))
         c = _tl_config("locate")
@@ -147,6 +220,23 @@ end
     # The same run again gives the same state, bit for bit.
     again, app, _ = _tt_run(_tl_config("locate"), _tl_model())
     @test _tt_values(again, app, "Box.x") == x && _tt_values(again, app, "Box.y") == y
+
+    @testset "switch location stops before the next child substep" begin
+        node = only(n for n in TT.allnodes(loc.root) if n isa TT.GroupedSubcycleNode)
+        ctrls = node.controllers[2]
+        ctx = TT.ExecCtx(1, 1.0, Dict{String, Int}(), TT.ForwardMode(TT.Tape(), ctrls))
+        child = TLCancelChild(Threads.Atomic{Int}(3), Ref(0))
+        discarded = Ref(0)
+        discard!() = discarded[] += 1
+        a, b = loc.tspan
+        ra = TT.locate_eval(node.locate, loc.u0, loc.p, a)
+        rb = TT.locate_eval(node.locate, loc.u, loc.p, b)
+        @test TT._locate_regime(
+            loc, ctx, node, child, node.locate, fill(nothing, length(ra)), [], ra, ra, rb,
+            loc.u0, Vector{Float64}[], a, b, ctrls, Dict{String, Vector{Float64}}(), discard!, () -> child.failed[] < 2
+        ) === nothing
+        @test child.calls[] == discarded[] == 1
+    end
 end
 
 # The switch locator alone (spec/methods.md §18.6, D214), as

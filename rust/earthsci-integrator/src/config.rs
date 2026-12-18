@@ -35,6 +35,9 @@ pub struct RunConfig {
     /// The stepper (§7.5, D202): `host` (the default) or `xla_step`.
     #[serde(default)]
     pub backend: crate::xla_step::StepBackend,
+    /// The compiler selected by the plan loader for its documents.
+    #[serde(skip)]
+    pub compiler: earthsci_ast::Compiler,
 }
 
 impl RunConfig {

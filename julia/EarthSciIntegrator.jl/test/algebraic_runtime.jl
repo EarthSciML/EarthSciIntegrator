@@ -10,6 +10,27 @@ using JSON
 
 const AR = EarthSciIntegrator
 
+struct CountedFrozenDocument
+    doc::AR.PlanDocument
+    perm::Vector{Int}
+    calls::Base.RefValue{Int}
+end
+function AR.evaluate(f, d::CountedFrozenDocument, args...; kwargs...)
+    d.calls[] += 1
+    return AR.evaluate(f, d.doc, args...; kwargs...)
+end
+
+"""A model state that records the DOFs read from it."""
+struct ARReadState <: AbstractVector{Float64}
+    values::Vector{Float64}
+    reads::Vector{Int}
+end
+Base.size(u::ARReadState) = size(u.values)
+function Base.getindex(u::ARReadState, j::Int)
+    push!(u.reads, j)
+    return u.values[j]
+end
+
 """Plan the fixture case, run it forward, and return the run and its problem."""
 function _run_case(fixture, case)
     out = mktempdir()
@@ -120,6 +141,23 @@ end
         it = _solve_record(run).iterations
         @test case == "newton_rel_change" ? it <= 8 : 30 <= it <= 100
     end
+    @testset "Picard reuses observeds from rel_change for the Jacobian" begin
+        run, _ = _run_case("toy_picard_roots", "rel_change")
+        node = run.root
+        i = node.info
+        F = i.frozen
+        d = CountedFrozenDocument(F.resid, F.resid.perm, Ref(0))
+        counted = AR.FrozenDocs(F.names, d, F.jac, F.nf, F.tolf, F.fdofs, F.points)
+        info = AR.AlgebraicInfo(i.dofs, i.names, i.lower, i.upper, counted, i.blocks)
+        u = run.u0
+        l, h = AR.bound_values(info, run.p)
+        for frelax in (Tuple{Int, Float64}[], [(1, 0.9)])
+            d.calls[] = 0
+            _, ok, it = AR.solve_attempt(node.ops, info, u, u[i.dofs], run.p, 0.0, node.method, l, h, 1.0; frelax)
+            @test ok
+            @test d.calls[] == it + 1
+        end
+    end
     @testset "picard_faces l1_by (D137)" begin
         run, pp = _run_case("toy_picard_roots", "l1_by_face")
         # §1.11 over cell × face, column-major, c = ((0.25, 0.5), (0.75, 1.0)).
@@ -158,6 +196,29 @@ end
         rec = _solve_record(run)
         @test rec.active == Dict("Box.z" => ([1], [0], Int[]))
         @test rec.recover == (case == "recover_method" ? ["method"] : String[])
+    end
+    @testset "newton.chord refreshes the Jacobian when a bound releases (D220)" begin
+        dir = mktempdir()
+        src = joinpath(PFIX, "box_scaled")
+        model = JSON.parsefile(joinpath(src, "model.esm"))
+        bx = model["models"]["Box"]
+        bx["variables"]["z"]["default"] = 1.0
+        bx["variables"]["zmax"]["default"] = [10.0, 10.0]
+        dz = Dict("op" => "-", "args" => Any[Dict("op" => "index", "args" => Any["z", "i"]), 1.0])
+        bx["equations"][1]["lhs"]["expr"] = Dict("op" => "+", "args" => Any[2.0, Dict("op" => "*", "args" => Any[2.25, dz, dz, dz])])
+        write(joinpath(dir, "model.esm"), JSON.json(model))
+        cfg = JSON.parsefile(joinpath(src, "recover_method.run.json"))
+        cfg["schedule"]["method"] = Dict("newton" => Dict("chord" => true), "converged" => Dict("residual" => 1.0e-12))
+        write(joinpath(dir, "chord.run.json"), JSON.json(cfg))
+        out = mktempdir()
+        AR.write_plan(AR.plan(joinpath(dir, "chord.run.json")), out)
+        run, pp = AR.build_plan_run(out)
+        AR.forward!(run; history = true)
+        # The first step moves the held row to zero, reducing the residual
+        # norm from 1 to 0.25; the derivative at the old iterate is zero, so
+        # a kept Jacobian would be singular on the released row.
+        root = 1 - cbrt(8 / 9)
+        @test isapprox(_end(run, pp, "Box.z"), [root, root]; atol = 1.0e-12)
     end
     @testset "a scale that is not positive fails the invocation" begin
         out = mktempdir()
@@ -302,6 +363,30 @@ end
         rec = _solve_record(run)
         @test rec.iterations == 9
         @test rec.active["Salt.E"][1] == [1]
+        if isdefined(AR.EarthSciAST, :cell_program)
+            @testset "a one-cell relax solve makes no partial-pass state copy" begin
+                node = run.root
+                op = only(node.ops)
+                keep = Set(node.info.dofs[node.cells.cell_of .== 1])
+                info = AR.restrict_info(node.info, keep)
+                cells = AR.relax_cells(op, info, ["cell"])
+                @test size(cells.cells, 2) == 1
+                # Restricting the solve must reuse the whole solve's
+                # inverse bindings and block geometry for both documents.
+                for (restricted, full) in ((cells.rreads, node.cells.rreads), (cells.freads, node.cells.freads))
+                    @test restricted.canonical === full.canonical
+                    @test restricted.blocks === full.blocks
+                end
+                u = Float64.(run.u0)
+                z0 = u[info.dofs]
+                a, b = ARReadState(u, Int[]), ARReadState(u, Int[])
+                plain = AR.run_solve(node.ops, info, a, run.p, 0.0, node.method, z0, z0, pp.prob.pnames)
+                scoped = AR.run_solve(node.ops, info, b, run.p, 0.0, node.method, z0, z0, pp.prob.pnames; cells)
+                @test reinterpret(UInt64, scoped.z) == reinterpret(UInt64, plain.z)
+                @test (scoped.ok, scoped.iterations) == (true, 4)
+                @test b.reads == a.reads
+            end
+        end
         run, pp = _run_case("box_relax_group", "ungrouped")
         @test isapprox(_end(run, pp, "Salt.E"), [6.0232220185800935, 0.0, 9.933, 3.0116110092900468]; atol = 1.0e-12)
         @test _solve_record(run).iterations == 9
@@ -335,6 +420,200 @@ end
             @test reinterpret(UInt64, o.z) == reinterpret(UInt64, w.z)
             @test (o.ok, o.iterations) == (w.ok, w.iterations) == (true, iters)
             @test isapprox(o.z, want; atol = 1.0e-12)
+            node.cells === nothing && continue
+            # An evaluation at a cell reads the model state at that cell's
+            # elements only, and writes the values at that cell only, the
+            # values of the evaluation at every cell.
+            rc = node.cells
+            names = node.ops[1].layout.names
+            x = copy(u)
+            x[node.info.dofs] = o.z
+            all_cells = collect(1:size(rc.cells, 2))
+            gall = AR.relax_residual!(fill(NaN, length(o.z)), rc, x, run.p, 0.0, all_cells)
+            vall = AR.relax_frozen!(AR.frozen_values(rc.F, x, run.p, 0.0), rc, x, run.p, 0.0, all_cells)
+            for c in all_cells
+                at_cell = Set(i for (i, n) in enumerate(names) if parse(Int, match(r"\[(\d+)", n)[1]) == rc.cells[1, c])
+                xr = ARReadState(copy(x), Int[])
+                g = AR.relax_residual!(fill(NaN, length(o.z)), rc, xr, run.p, 0.0, [c])
+                @test !isempty(xr.reads) && issubset(xr.reads, at_cell)
+                on = rc.cell_of .== c
+                @test reinterpret(UInt64, g[on]) == reinterpret(UInt64, gall[on]) && all(isnan, g[.!on])
+                xr = ARReadState(copy(x), Int[])
+                v = AR.relax_frozen!([fill(NaN, length(w)) for w in vall], rc, xr, run.p, 0.0, [c])
+                @test !isempty(xr.reads) && issubset(xr.reads, at_cell)
+                written = Set((k, e) for (k, e, _) in rc.fcat[c])
+                for k in eachindex(v), e in eachindex(v[k])
+                    @test (k, e) in written ? v[k][e] === vall[k][e] : isnan(v[k][e])
+                end
+            end
+        end
+    end
+    @testset "box_relax_last: one evaluation per relax pass (D245)" begin
+        # The frozen residual document gives the residual: a pass evaluates
+        # it once, at cells or over the whole domain, and the last-pass
+        # observeds come from the passes. The iterate, the passes and the
+        # last-pass values are those of the two documents, bit for bit.
+        out = mktempdir()
+        AR.write_plan(AR.plan(joinpath(PFIX, "box_relax_last", "last.run.json")), out)
+        @test JSON.parsefile(joinpath(out, "plan.json"))["operators"]["salt"]["frozen_gives_residual"] === true
+        run, pp = AR.build_plan_run(out)
+        node = run.root
+        @test node isa AR.SolveNode
+        F = node.info.frozen
+        @test F.gives_residual
+        # The same documents, read as two: G from the residual document.
+        F2 = AR.FrozenDocs(F.names, F.observeds, F.jac, F.nf, F.tolf, F.fdofs, F.points)
+        i = node.info
+        info2 = AR.AlgebraicInfo(i.dofs, i.names, i.lower, i.upper, F2, i.blocks, i.doc, i.extents, i.vjp, i.fvjp, i.elems, i.keep)
+        sets = AR._relax_sets(node.method, only(node.ops))
+        cells2 = AR.relax_cells(only(node.ops), info2, sets)
+        if node.cells !== nothing
+            @test node.cells.rcp === nothing
+            @test cells2.rcp !== nothing
+        end
+        u = Float64.(run.u0)
+        init = u[node.info.dofs]
+        solve(info, cells) = AR.run_solve(node.ops, info, u, run.p, 0.0, node.method, init, init, pp.prob.pnames; cells)
+        bits(o) = (reinterpret(UInt64, o.z), o.ok, o.iterations, [reinterpret(UInt64, v) for v in o.last_pass])
+        one = solve(node.info, node.cells)
+        @test one.ok && one.iterations == 9
+        @test isapprox(only(one.last_pass), [10.0 - 6.0232220185800935, 0.995, 10.0 - 9.933]; atol = 1.0e-12)
+        for o in (solve(node.info, nothing), solve(info2, cells2), solve(info2, nothing))
+            @test bits(o) == bits(one)
+        end
+        # The memo of an invocation's last evaluation: G at the same
+        # unknowns and parameters is the stored one, a different z evaluates.
+        E = AR.SolveEvals()
+        g1 = AR.eval_residual!(E, node.ops, i.dofs, u, init, run.p, 0.0)
+        @test E.g == g1 && E.vals === nothing
+        v, g2 = AR.eval_both!(E, node.ops, F, i.dofs, u, init, run.p, 0.0)
+        @test reinterpret(UInt64, g2) == reinterpret(UInt64, g1) && E.vals == v
+        z2 = init .+ 0.5
+        g3 = AR.eval_residual!(E, node.ops, i.dofs, u, z2, run.p, 0.0)
+        @test E.z == z2 && E.vals === nothing && g3 != g1
+        # -0.0 is not 0.0 to the memo.
+        @test !AR._same_values([0.0], [-0.0]) && AR._same_values([NaN], [NaN])
+    end
+    @testset "relax snap evaluates only the frozen observeds" begin
+        fixture = joinpath(PFIX, "box_relax_last")
+        mktempdir() do dir
+            model = JSON.parsefile(joinpath(fixture, "model.esm"))
+            model["index_sets"]["class"] = Dict("kind" => "interval", "size" => 2)
+            salt = model["models"]["Salt"]
+            # Cells 1 and 3 are already at equilibrium. Cell 2 snaps and
+            # stops on its first pass, when only its observeds are needed.
+            salt["variables"]["T"]["default"] = [4.0, 1.0, 0.1]
+            salt["variables"]["class"] = Dict("type" => "parameter", "default" => 2.0)
+            salt["variables"]["table"] = Dict("type" => "parameter", "shape" => ["class"], "default" => [0.0, 1.0])
+            lhs = only(e["lhs"] for e in salt["equations"] if e["lhs"] isa AbstractDict && e["lhs"]["op"] == "faq")
+            op(name, args...) = Dict("op" => name, "args" => Any[args...])
+            snapped = op("and", op("==", op("index", "T", "i"), 1.0), op("==", op("index", "E", "i"), 0.0))
+            lookup = op("index", "table", op("floor", op("ifelse", snapped, "class", 1)))
+            lhs["expr"] = op("+", lhs["expr"], lookup)
+            write(joinpath(dir, "model.esm"), JSON.json(model))
+
+            rc = JSON.parsefile(joinpath(fixture, "last.run.json"))
+            rc["schedule"]["method"]["relax"]["group"] = ["cell"]
+            path = joinpath(dir, "last.run.json")
+            write(path, JSON.json(rc))
+            AR.write_plan(AR.plan(path), dir)
+            run, pp = AR.build_plan_run(dir)
+            node = run.root
+            @test node.info.frozen.gives_residual
+
+            # The table is valid at planning defaults. With the runtime
+            # class, its out-of-bounds index is read only after the snap.
+            p = copy(run.p)
+            p[findfirst(==("Salt.class"), pp.prob.pnames)] = 4.0
+            u = Float64.(run.u0)
+            init = u[node.info.dofs]
+            result = AR.run_solve(node.ops, node.info, u, p, 0.0, node.method, init, init, pp.prob.pnames)
+            @test result.ok
+            @test result.iterations == 1
+            @test result.z == zeros(3)
+            @test only(result.last_pass)[2] == 0.995
+        end
+    end
+    @testset "solve memo misses do not copy unrelated gridded parameters" begin
+        run, _ = _run_case("box_relax_last", "last")
+        node = run.root
+        u = run.u0
+        dofs = node.info.dofs
+        z = u[dofs]
+        p = vcat(run.p, zeros(100_000))
+        E = AR.SolveEvals()
+        AR.eval_residual!(E, node.ops, dofs, u, z, p, 0.0)
+        z2 = z .+ 0.5
+        @test (@allocated AR.eval_residual!(E, node.ops, dofs, u, z2, p, 0.0)) < sizeof(p)
+    end
+    @testset "reusing a planner backend releases frozen observeds" begin
+        backend = AR.DiffBackend()
+        AR.plan(joinpath(PFIX, "toy_picard_roots", "rel_change.run.json"); backend)
+        @test Set(keys(backend.frozen_observeds)) == Set(["picard"])
+        AR.plan(joinpath(PFIX, "box_relax_last", "last.run.json"); backend)
+        @test Set(keys(backend.frozen_observeds)) == Set(["salt"])
+    end
+    @testset "relax reads file forcing only in the residual" begin
+        ref, rp = _run_case("box_relax_last", "last")
+        mktempdir() do dir
+            toy = joinpath(CONF, "toys", "data_decay.esm")
+            data = JSON.parsefile(toy)["data_sources"]["Scale"]
+            cp(joinpath(dirname(toy), data["source"]["url_template"]), joinpath(dir, "scale.nc"))
+            data["source"]["url_template"] = "scale.nc"
+            fixture = joinpath(PFIX, "box_relax_last")
+            model = JSON.parsefile(joinpath(fixture, "model.esm"))
+            model["data_sources"] = Dict("Scale" => data)
+            model["index_sets"]["class"] = Dict("kind" => "interval", "size" => 2)
+            salt = model["models"]["Salt"]
+            salt["variables"]["land"] = Dict(
+                "type" => "parameter", "shape" => ["cell"], "default" => 4.0,
+                "update" => Dict("kind" => "data", "source" => "Scale", "from" => Dict("file_variable" => "S"))
+            )
+            salt["variables"]["table"] = Dict("type" => "parameter", "shape" => ["class"], "default" => [0.0, 1.0])
+            lhs = only(e["lhs"] for e in salt["equations"] if e["lhs"] isa AbstractDict && e["lhs"]["op"] == "faq")
+            land = Dict("op" => "index", "args" => ["land", "i"])
+            lookup = Dict("op" => "index", "args" => ["table", Dict("op" => "floor", "args" => [land])])
+            lhs["expr"] = Dict("op" => "+", "args" => [lhs["expr"], lookup])
+            write(joinpath(dir, "model.esm"), JSON.json(model))
+            path = joinpath(dir, "last.run.json")
+            write(path, read(joinpath(fixture, "last.run.json"), String))
+            AR.write_plan(AR.plan(path), dir)
+            @testset "indexed recurrence = $indexed" for indexed in (false, true)
+                if indexed
+                    # Exercise the loader with an indexed recurrence in the combined
+                    # artifact. EarthSciAST 0.20's planner build cannot bind a live
+                    # array read inside a sweep. With the file's first class (1),
+                    # the recurrence adds zero to G. With the default (4), log faults.
+                    rel = "derived/salt.frozen_residual.esm"
+                    combined = JSON.parsefile(joinpath(dir, rel))
+                    salt = combined["models"]["Salt"]
+                    salt["variables"]["accum"] = Dict("type" => "unknown", "shape" => ["cell"])
+                    op(name, args...) = Dict("op" => name, "args" => Any[args...])
+                    region(expr) = Dict("op" => "faq", "args" => [], "output_idx" => ["i"], "ranges" => Dict("i" => Dict("from" => "cell")), "expr" => expr)
+                    lag = op("index", "Salt.accum", op("-", "i", 1))
+                    input = op("log", op("-", 2, op("floor", op("index", "Salt.land", 1))))
+                    push!(
+                        salt["equations"], Dict(
+                            "lhs" => region(op("index", "Salt.accum", "i")),
+                            "rhs" => region(op("ifelse", op("<=", "i", 1), input, op("+", lag, input)))
+                        )
+                    )
+                    rate = only(e["rhs"] for e in salt["equations"] if e["lhs"] isa AbstractDict && e["lhs"]["op"] == "D" && e["lhs"]["args"] == ["Salt.E"])
+                    rate["expr"] = op("+", rate["expr"], op("index", "Salt.accum", only(rate["output_idx"])))
+                    bytes = JSON.json(combined)
+                    write(joinpath(dir, rel), bytes)
+                    planpath = joinpath(dir, "plan.json")
+                    plan = JSON.parsefile(planpath)
+                    plan["derived"][rel]["sha256"] = bytes2hex(AR.sha256(bytes))
+                    write(planpath, JSON.json(plan))
+                end
+                run, pp = AR.build_plan_run(dir)
+                @test pp.plan["operators"]["salt"]["frozen_gives_residual"] === true
+                AR.forward!(run; history = true)
+                @test run.retcode == "Success"
+                @test _end(run, pp, "Salt.E") == _end(ref, rp, "Salt.E")
+                @test _end(run, pp, "Salt.W") == _end(ref, rp, "Salt.W")
+            end
         end
     end
     @testset "robertson_dae $case" for (case, rtol) in (("rodas4", 1.0e-8), ("kvaerno4", 1.0e-6), ("trbdf2", 1.0e-4), ("inconsistent", 1.0e-8))
@@ -446,6 +725,165 @@ end
         @test _solve_record(run).recover == ["method"]
         want = 0.95 + 0.02 * atanh(0.3 / 0.65 - 1)
         @test all(abs.(_end(run, pp, "Box.z") .- want) .<= 1.0e-10)
+    end
+    @testset "newton shift skips a converged singular block" begin
+        fixture = joinpath(PFIX, "block_steps")
+        model = JSON.parsefile(joinpath(fixture, "model.esm"))
+        pair = model["models"]["Pair"]
+        pair["variables"]["z0"]["default"][1] = 0.0
+        pair["variables"]["c"]["default"][2] = 1.0
+        args = pair["equations"][1]["lhs"]["expr"]["args"]
+        z = Dict("op" => "index", "args" => ["z", "i"])
+        args[1]["args"][2] = Dict("op" => "*", "args" => [z, z, z])
+        args[2]["args"][2]["args"][1] = z
+        rc = JSON.parsefile(joinpath(fixture, "newton_block.run.json"))
+        rc["schedule"]["method"]["linsolve"] = Dict("block_lu" => Dict())
+        rc["schedule"]["method"]["newton"] = Dict("shift" => 1.0)
+        dir, out = mktempdir(), mktempdir()
+        write(joinpath(dir, "model.esm"), JSON.json(model))
+        path = joinpath(dir, "shift.run.json")
+        write(path, JSON.json(rc))
+        AR.write_plan(AR.plan(path), out)
+        run, pp = AR.build_plan_run(out)
+        AR.forward!(run; history = true)
+        # At the warm start, cell 1 has G = G_z = 0, and cell 2 has G = 1.
+        @test run.retcode == "Success"
+        z_end = _end(run, pp, "Pair.z")
+        @test z_end[1] == 0.0
+        @test z_end[2] ≈ 1.0 atol = 1.0e-12 rtol = 0
+    end
+    @testset "newton shift retries unusable mixed-bound Newton steps" begin
+        fixture = joinpath(PFIX, "adjoint_box")
+        model = JSON.parsefile(joinpath(fixture, "model.esm"))
+        delete!(model, "index_sets")
+        dy = Dict("op" => "-", "args" => ["y", 1.0])
+        model["models"]["Box"] = Dict(
+            "variables" => Dict(
+                "x" => Dict("type" => "unknown", "default" => 0.0, "lb" => 0.0, "ub" => 1.0),
+                "y" => Dict("type" => "unknown", "default" => 1.0, "lb" => 0.0)
+            ),
+            "equations" => [
+                Dict("lhs" => Dict("op" => "+", "args" => [1.0, "x"]), "rhs" => 0.0),
+                Dict("lhs" => Dict("op" => "*", "args" => [dy, dy, dy]), "rhs" => Dict("op" => "+", "args" => [1.0, "x"])),
+            ]
+        )
+        rc = JSON.parsefile(joinpath(fixture, "newton.run.json"))
+        delete!(rc, "adjoint")
+        rc["schedule"]["unknowns"] = ["Box.x", "Box.y"]
+        rc["schedule"]["method"] = Dict("newton" => Dict("shift" => 1.0), "linsolve" => Dict("dense_lu" => Dict()), "maxiter" => 1)
+        equations = model["models"]["Box"]["equations"]
+        small_pivot = Dict(
+            "lhs" => Dict(
+                "op" => "+", "args" => [
+                    Dict("op" => "*", "args" => [1.0e-4, "y"]),
+                    Dict("op" => "*", "args" => ["y", "y", "y"]),
+                ]
+            ), "rhs" => 1.0
+        )
+        for (equation, root) in ((equations[2], 2.0), (Dict("lhs" => dy, "rhs" => 1000.0), 1001.0), (small_pivot, nothing))
+            equations[2] = equation
+            model["models"]["Box"]["variables"]["y"]["default"] = root === nothing ? 0.0 : 1.0
+            rc["schedule"]["method"]["linesearch"] = root === nothing ? "backtracking" : "none"
+            rc["schedule"]["method"]["maxiter"] = root === nothing ? 4 : 1
+            dir, out = mktempdir(), mktempdir()
+            write(joinpath(dir, "model.esm"), JSON.json(model))
+            path = joinpath(dir, "shift.run.json")
+            write(path, JSON.json(rc))
+            AR.write_plan(AR.plan(path), out)
+            run, pp = AR.build_plan_run(out)
+            AR.forward!(run; history = true)
+            @test run.retcode == "Success"
+            @test _end(run, pp, "Box.x") == [0.0]
+            y = only(_end(run, pp, "Box.y"))
+            @test root === nothing ? abs(1.0e-4 * y + y * y * y - 1.0) <= 1.0e-10 : y == root
+        end
+    end
+    # D235's degenerate triple, a toy of MOSAIC's MESA with letovicite: salts
+    # A (ion P), B (ion Q) and C = A + B in [0, 1] exchange with a liquid
+    # p = 1 - a - c, q = 1 - b - c, rates g = (p - 0.7, q - 0.8, p + q - 1.3).
+    # g_C - g_A - g_B = 0.2 everywhere, so with all three free (the start) the
+    # Newton system is exactly singular along (+1, +1, -1). The solution is
+    # C = 0.35 alone. Plain Newton fails at its first linear solve; with
+    # newton.shift the iteration converges.
+    @testset "newton shift solves a degenerate triple" begin
+        e(k) = Dict("op" => "index", "args" => ["z", k])
+        liquid(s) = Dict("op" => "-", "args" => [Dict("op" => "-", "args" => [1.0, e(s)]), e(3)])
+        at(v) = Dict("op" => "index", "args" => [v, "i"])
+        g = Dict(
+            "op" => "-", "args" => [
+                Dict("op" => "+", "args" => [Dict("op" => "*", "args" => [at("alpha"), liquid(1)]), Dict("op" => "*", "args" => [at("beta"), liquid(2)])]),
+                at("K"),
+            ]
+        )
+        model = Dict(
+            "esm" => "2.1.0", "metadata" => Dict("name" => "degenerate_triple", "description" => "D235: three salts, one the sum of the other two"),
+            "index_sets" => Dict("salt" => Dict("kind" => "interval", "size" => 3)),
+            "models" => Dict(
+                "Box" => Dict(
+                    "variables" => Dict(
+                        "z" => Dict("type" => "unknown", "shape" => ["salt"], "default" => 0.0, "lb" => 0.0, "ub" => 1.0),
+                        "K" => Dict("type" => "parameter", "shape" => ["salt"], "default" => [0.7, 0.8, 1.3]),
+                        "alpha" => Dict("type" => "parameter", "shape" => ["salt"], "default" => [1.0, 0.0, 1.0]),
+                        "beta" => Dict("type" => "parameter", "shape" => ["salt"], "default" => [0.0, 1.0, 1.0]),
+                    ),
+                    "equations" => [
+                        # The equation is -g ~ 0, so its residual 0 - (-g) is the rate g.
+                        Dict(
+                            "lhs" => Dict(
+                                "op" => "faq", "output_idx" => ["i"], "args" => [],
+                                "ranges" => Dict("i" => Dict("from" => "salt")), "expr" => Dict("op" => "-", "args" => [g])
+                            ), "rhs" => 0.0
+                        ),
+                    ]
+                )
+            ),
+            "solver" => Dict("time_span" => Dict("start" => 0, "end" => 1))
+        )
+        function triple(newton)
+            dir = mktempdir()
+            write(joinpath(dir, "model.esm"), JSON.json(model))
+            rc = JSON.parsefile(joinpath(PFIX, "adjoint_box", "newton.run.json"))
+            delete!(rc, "adjoint")
+            rc["schedule"]["method"] = Dict(
+                "newton" => newton, "linesearch" => "backtracking", "converged" => Dict("residual" => 1.0e-12), "maxiter" => 50
+            )
+            write(joinpath(dir, "triple.run.json"), JSON.json(rc))
+            out = mktempdir()
+            AR.write_plan(AR.plan(joinpath(dir, "triple.run.json")), out)
+            run, pp = AR.build_plan_run(out)
+            AR.forward!(run; history = true)
+            return run, pp
+        end
+        run, _ = triple(Dict{String, Any}())
+        @test run.retcode == "SolveFailure"
+        for c in (0.1, 1.0, 10.0)
+            run, pp = triple(Dict{String, Any}("shift" => c))
+            @test run.retcode == "Success"
+            rec = _solve_record(run)
+            @test isempty(rec.recover)
+            @test rec.iterations <= 12
+            @test all(abs.(_end(run, pp, "Box.z") .- [0.0, 0.0, 0.35]) .<= 1.0e-12)
+        end
+    end
+    # D235: on a nonsingular problem the shift changes the iterates but not
+    # the solution beyond the tolerance; with inexact it is refused.
+    @testset "newton shift keeps the solution" begin
+        run0, pp0 = _run_case("adjoint_box", "newton")
+        function shifted(newton)
+            dir = mktempdir()
+            cp(joinpath(PFIX, "adjoint_box", "model.esm"), joinpath(dir, "model.esm"))
+            rc = JSON.parsefile(joinpath(PFIX, "adjoint_box", "newton.run.json"))
+            rc["schedule"]["method"]["newton"] = newton
+            write(joinpath(dir, "shift.run.json"), JSON.json(rc))
+            out = mktempdir()
+            AR.write_plan(AR.plan(joinpath(dir, "shift.run.json")), out)
+            return out
+        end
+        run1, pp1 = AR.build_plan_run(shifted(Dict{String, Any}("shift" => 1.0)))
+        AR.forward!(run1; history = true)
+        @test run1.retcode == "Success"
+        @test all(abs.(_end(run1, pp1, "Box.z") .- _end(run0, pp0, "Box.z")) .<= 1.0e-12)
+        @test_throws AR.UnsupportedError AR.build_plan_run(shifted(Dict{String, Any}("shift" => 1.0, "inexact" => true)))
     end
     # spec/methods.md §15.7: a scale_param action rescales a parameter, and
     # a bound that reads it (adjoint_box's observed upper bound zcap = cap

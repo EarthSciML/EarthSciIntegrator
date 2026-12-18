@@ -1497,7 +1497,18 @@ impl<T: Scalar> LeafSpec<T> {
         if let Some(plan) = &self.scope {
             return crate::scope::invoke_sampled(self, plan, u, persist, call, sample);
         }
-        self.invoke_global_sampled(u, persist, call, None, sample)
+        if !crate::profile::active() {
+            return self.invoke_global_sampled(u, persist, call, None, sample);
+        }
+        // Scoped units reach this branch on the executor that factors their matrices.
+        let factored = earthsci_integrator_solvers::counters::factorizations();
+        let out = self.invoke_global_sampled(u, persist, call, None, sample)?;
+        crate::profile::count(
+            &self.id,
+            crate::profile::Counter::Factorizations,
+            earthsci_integrator_solvers::counters::factorizations() - factored,
+        );
+        Ok(out)
     }
 
     /// Invokes a global leaf, optionally adding its split-explicit stage's
@@ -1864,8 +1875,12 @@ impl<T: Scalar> LeafSpec<T> {
                                 if let Some(cached) = cached {
                                     o.clone_from(&cached.matrix);
                                     reused = true;
-                                    JAC_REUSE_STATS[1]
-                                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    crate::profile::count(
+                                        &self.id,
+                                        crate::profile::Counter::JacobianReuses,
+                                        1,
+                                    );
+                                    crate::lanes::count(&JAC_REUSE_STATS[1], 1);
                                     return;
                                 }
                             }
@@ -1873,9 +1888,9 @@ impl<T: Scalar> LeafSpec<T> {
                                 Some(s) => s.jac_part(Part::All, o, uu, pb, tt),
                                 None => b.jac(o, uu, pb, tt),
                             }
+                            crate::profile::count(&self.id, crate::profile::Counter::Jacobians, 1);
                             if trial_reuse {
-                                JAC_REUSE_STATS[0]
-                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                crate::lanes::count(&JAC_REUSE_STATS[0], 1);
                             }
                             if use_cache {
                                 b.model(uu, &[], |state, _| {
@@ -1924,10 +1939,12 @@ impl<T: Scalar> LeafSpec<T> {
                         Some(s) => s.rhs_part(part, o, uu, pb, tt),
                         None => b.rhs_part(part, o, uu, pb, tt),
                     };
-                    let mut jp = |part: Part, o: &mut MatrixStorage<T>, uu: &[T], tt: f64| match sw
-                    {
-                        Some(s) => s.jac_part(part, o, uu, pb, tt),
-                        None => b.jac_part(part, o, uu, pb, tt),
+                    let mut jp = |part: Part, o: &mut MatrixStorage<T>, uu: &[T], tt: f64| {
+                        crate::profile::count(&self.id, crate::profile::Counter::Jacobians, 1);
+                        match sw {
+                            Some(s) => s.jac_part(part, o, uu, pb, tt),
+                            None => b.jac_part(part, o, uu, pb, tt),
+                        }
                     };
                     let mut nrm =
                         |e: &[f64], un: &[T], unew: &[T]| self.error_norm_noting(e, un, unew);

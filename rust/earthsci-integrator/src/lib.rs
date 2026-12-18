@@ -15,6 +15,7 @@
 
 pub mod adjoint;
 pub mod algebraic;
+pub(crate) mod clock;
 pub mod config;
 pub mod conformance;
 pub mod conformance_m2;
@@ -26,9 +27,11 @@ mod locate;
 pub mod operator;
 mod output;
 pub mod planned;
+pub mod profile;
 pub mod restart;
 pub mod schedule;
 pub mod scope;
+pub mod serve;
 pub mod split;
 pub mod switching;
 pub mod tape;
@@ -40,6 +43,26 @@ pub use earthsci_integrator_solvers::Scalar;
 /// Version of the integrator spec (the run config's `esm_integrator` key)
 /// this crate implements.
 pub const SPEC_VERSION: &str = "0.1.0";
+
+/// The number of threads this crate's runtime has started in this process,
+/// including `dt_scope` executors, grouped subcycles, pooled lanes and
+/// solves (spec/partitioning.md §4).
+///
+/// With one executor and grouped-subcycle pooling off, groups and lock-step
+/// batches run on the calling thread (D248). Native `dt_scope: cell` lane
+/// pools and opt-in grouped-subcycle pools can start one thread per lane
+/// even with one executor.
+/// On `wasm32`, the runtime uses one executor and disables both pools.
+pub fn threads_started() -> usize {
+    THREADS_STARTED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+static THREADS_STARTED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Counts a thread the runtime is about to start ([`threads_started`]).
+pub(crate) fn count_thread_start() {
+    THREADS_STARTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
 
 /// Errors: refusals of a run config or schedule, and failed runs.
 #[derive(Debug, Clone, PartialEq)]
