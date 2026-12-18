@@ -572,6 +572,76 @@
       }
     },
     {
+      "name": "profile_enable",
+      "kind": "function",
+      "tier": "stable",
+      "bindings": {
+        "julia": "profile_enable!",
+        "rust": "profile::set_enabled"
+      }
+    },
+    {
+      "name": "profile_enabled",
+      "kind": "function",
+      "tier": "stable",
+      "bindings": {
+        "julia": "profile_enabled",
+        "rust": "profile::enabled"
+      }
+    },
+    {
+      "name": "profile_reset",
+      "kind": "function",
+      "tier": "stable",
+      "bindings": {
+        "julia": "profile_reset!",
+        "rust": "profile::reset"
+      }
+    },
+    {
+      "name": "profile_report",
+      "kind": "function",
+      "tier": "stable",
+      "bindings": {
+        "julia": "profile_report",
+        "rust": "profile::report"
+      }
+    },
+    {
+      "name": "profile_table",
+      "kind": "function",
+      "tier": "stable",
+      "bindings": {
+        "julia": "profile_table",
+        "rust": "profile::table_text"
+      }
+    },
+    {
+      "name": "profile_format_table",
+      "kind": "function",
+      "tier": "stable",
+      "bindings": {
+        "rust": "profile::format_table"
+      }
+    },
+    {
+      "name": "profile_write_json",
+      "kind": "function",
+      "tier": "stable",
+      "bindings": {
+        "julia": "profile_write_json",
+        "rust": "profile::write_json"
+      }
+    },
+    {
+      "name": "profile_set_clock",
+      "kind": "function",
+      "tier": "stable",
+      "bindings": {
+        "rust": "profile::set_clock"
+      }
+    },
+    {
       "name": "tableau",
       "kind": "type",
       "tier": "stable",
@@ -657,6 +727,14 @@
       "tier": "stable",
       "bindings": {
         "rust": "earthsci_integrator_solvers::RhsFn"
+      }
+    },
+    {
+      "name": "solver_factorizations",
+      "kind": "function",
+      "tier": "stable",
+      "bindings": {
+        "rust": "earthsci_integrator_solvers::counters::factorizations"
       }
     }
   ]

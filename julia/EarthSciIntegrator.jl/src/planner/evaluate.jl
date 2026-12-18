@@ -14,7 +14,86 @@ element name as EarthSciAST writes it (`x` or `x[i,j,…]`).
 struct DofLayout
     offset::Dict{String, Int}
     extents::Dict{String, Vector{Int}}
-    names::Vector{String}
+    names::AbstractVector{String}
+end
+
+"""
+    ElementNames(vars, extents)
+
+The element names of a canonical layout (each of `vars`, in order, its cells
+column-major), computed when read rather than stored: a whole-domain layout
+has millions of them. Two of them are equal when their variables and
+extents are.
+"""
+struct ElementNames <: AbstractVector{String}
+    vars::Vector{String}
+    starts::Vector{Int}              # each variable's 0-based offset
+    extents::Vector{Vector{Int}}
+    n::Int
+end
+function ElementNames(vars::Vector{String}, extents::Vector{Vector{Int}})
+    starts = Int[]
+    n = 0
+    for e in extents
+        push!(starts, n)
+        n += prod(e; init = 1)
+    end
+    return ElementNames(vars, starts, extents, n)
+end
+Base.size(e::ElementNames) = (e.n,)
+Base.IndexStyle(::Type{ElementNames}) = IndexLinear()
+function Base.getindex(e::ElementNames, i::Int)
+    @boundscheck checkbounds(e, i)
+    v = searchsortedlast(e.starts, i - 1)
+    # Skip any empty variable that starts at the same offset.
+    while prod(e.extents[v]; init = 1) == 0
+        v += 1
+    end
+    ext = e.extents[v]
+    isempty(ext) && return e.vars[v]
+    r = i - 1 - e.starts[v]
+    cell = Vector{Int}(undef, length(ext))
+    for d in eachindex(ext)
+        cell[d] = r % ext[d] + 1
+        r ÷= ext[d]
+    end
+    return element_name(e.vars[v], cell)
+end
+Base.:(==)(a::ElementNames, b::ElementNames) = a.vars == b.vars && a.extents == b.extents
+
+"""The canonical layout of the variables of `ext` (name => extents): sorted by code point, each array's cells column-major."""
+function DofLayout(ext::Dict{String, Vector{Int}})
+    vars = sort!(collect(keys(ext)))
+    names = ElementNames(vars, [ext[x] for x in vars])
+    return DofLayout(Dict{String, Int}(x => o for (x, o) in zip(vars, names.starts)), ext, names)
+end
+
+"""
+    layout_positions(missing, Lf, L) -> Vector{Int}
+
+For each element of layout `L`, in order, its position in layout `Lf`, whole
+variables at a time where `Lf` has the variable with the same extents (both
+column-major); `missing(name)` for an element `Lf` lacks (which may throw).
+"""
+function layout_positions(missing, Lf::DofLayout, L::DofLayout)
+    out = Vector{Int}(undef, length(L.names))
+    at = nothing
+    for (x, o) in L.offset
+        ext = L.extents[x]
+        n = prod(ext; init = 1)
+        if haskey(Lf.offset, x) && Lf.extents[x] == ext
+            for k in 1:n
+                out[o + k] = Lf.offset[x] + k
+            end
+        else
+            at === nothing && (at = Dict(nm => i for (i, nm) in enumerate(Lf.names)))
+            for k in 1:n
+                nm = L.names[o + k]
+                out[o + k] = get(() -> missing(nm), at, nm)
+            end
+        end
+    end
+    return out
 end
 
 """Element name `x[i,j,…]` (or `x` for a scalar), as EarthSciAST's state layout writes it."""
@@ -293,7 +372,9 @@ function esm_problem_unset_initial(input, tspan, fill::Real; u0 = nothing, kwarg
             union!(filled, new)
             continue
         end
-        if !iszero(fill)
+        # (Iterating `var_map` names every element: skip it when nothing was
+        # filled.)
+        if !iszero(fill) && !isempty(filled)
             for (k, s) in prob.var_map
                 first(split(String(k), '['; limit = 2)) in filled && (prob.u0[s] = fill)
             end

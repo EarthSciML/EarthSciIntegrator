@@ -38,6 +38,9 @@ pub struct Operator {
     /// picard solve).
     pub frozen: Vec<String>,
     pub nfreeze: usize,
+    /// Whether a `relax` node solves it, so its frozen residual document
+    /// also gives the residual (spec/plan.md §6.5, D245).
+    pub frozen_gives_residual: bool,
 }
 
 impl Operator {
@@ -464,6 +467,7 @@ pub fn select(
                 pairing: vec![],
                 frozen: vec![],
                 nfreeze: 0,
+                frozen_gives_residual: false,
             },
         );
     }
@@ -492,6 +496,7 @@ pub fn select(
                 pairing: vec![],
                 frozen: vec![],
                 nfreeze: 0,
+                frozen_gives_residual: false,
             },
         );
     }

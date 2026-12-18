@@ -31,12 +31,13 @@ case "$1" in
     platform="$RUNNER_OS-$RUNNER_ARCH-$JULIA_VERSION"
     # Pkg resolves the current projects and Julia validates each package
     # image, so a project edit can reuse the same month's depot.
-    base="integrator-julia-v3-$platform"
+    base="integrator-julia-v4-$platform"
+    native="integrator-julia-v3-$platform"
     legacy="integrator-julia-v2-$platform-$PROJECTS"
     prefix="$base-$2"
     printf 'key=%s-%s-%s\n' "$prefix" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
-    # Bootstrap the shared key from an existing project-specific depot.
-    restore_keys="$prefix-"$'\n'"$legacy-$2-"
+    # Bootstrap the portable depot with sources and artifacts from older keys.
+    restore_keys="$prefix-"$'\n'"$native-$2-"$'\n'"$legacy-$2-"
 
     # A reusable workflow inherits the caller's workflow ref and push event.
     if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/main &&
@@ -46,9 +47,23 @@ case "$1" in
       # Restore-only jobs can reuse last month's depot while main seeds a
       # fresh one. Keep the writer scoped to the current month for pruning.
       previous_month=$(date -u -d "$2-01 -1 month" +%Y-%m)
-      restore_keys+=$'\n'"$base-$previous_month-"$'\n'"$legacy-$previous_month-"
+      restore_keys+=$'\n'"$base-$previous_month-"$'\n'"$native-$previous_month-"$'\n'"$legacy-$previous_month-"
     fi
     printf 'restore-keys<<EOF\n%s\nEOF\n' "$restore_keys"
+    ;;
+  prepare)
+    depot="$2"
+    write="$3"
+    matched_key="$4"
+    if [[ "$matched_key" == integrator-julia-v[23]-* ]]; then
+      # Restore-only jobs can reuse native images on a compatible CPU.
+      if [[ "$write" != true ]]; then
+        exit 0
+      fi
+      # Writers keep the restored sources and artifacts and rebuild the images.
+      rm -rf -- "$depot/compiled"
+    fi
+    echo 'JULIA_CPU_TARGET=generic'
     ;;
   snapshot)
     snapshot "$2" | LC_ALL=C sort
@@ -60,7 +75,7 @@ case "$1" in
     fi
     ;;
   *)
-    echo "Usage: $0 {key MONTH|snapshot DEPOT|changed BEFORE AFTER}" >&2
+    echo "Usage: $0 {key MONTH|prepare DEPOT WRITE MATCHED_KEY|snapshot DEPOT|changed BEFORE AFTER}" >&2
     exit 2
     ;;
 esac

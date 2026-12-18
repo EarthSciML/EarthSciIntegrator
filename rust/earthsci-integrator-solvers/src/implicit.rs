@@ -444,6 +444,7 @@ impl Implicit {
         w.factored = None;
         let sigma = 1.0 / (h * self.w_gamma()?);
         jac(part, &mut w.jac, u, t);
+        crate::counters::factored();
         w.lu.factor_shifted(&w.jac, w.w.as_mut(), T::from_f64(sigma), w.mass.as_deref())
             .then_some(sigma)
     }

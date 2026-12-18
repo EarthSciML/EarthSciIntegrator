@@ -2232,6 +2232,11 @@ fn node_frozen_shared(n: &Node, info: &ModelInfo) -> (Vec<String>, usize) {
     (out, nfreeze)
 }
 
+/// Whether `n` is a solve node whose method is `relax` (D173).
+pub fn is_relax(n: &Node) -> bool {
+    matches!(n.kind, Kind::Solve) && n.value.get("method").and_then(|m| m.get("relax")).is_some()
+}
+
 /// A `relax` solve node's `last_pass` observeds (D221), targets in
 /// code-point order; empty for another node. They are the node's own: an
 /// operator solved at several nodes (D201) lists every node's after the

@@ -984,6 +984,9 @@ fn plan_read(
                 }
             }
             op.nfreeze = nfreeze;
+            // D245: a relax pass reads the residual and the frozen
+            // observeds at one iterate, from one document.
+            op.frozen_gives_residual |= crate::algebraic::is_relax(n);
             i += k;
         }
     }
@@ -1058,7 +1061,15 @@ fn plan_read(
                 refs.insert(o.clone());
             }
             let fr = derived::frozen_residual_document(&info, name, &extra, &refs);
-            let mut docs = vec![("frozen_residual", derived::to_bytes(&fr))];
+            // D245: under a relax node the emitted document also gives the
+            // residual; the parameter product (§6.6) is of the observeds'
+            // document alone.
+            let emitted = if op.frozen_gives_residual {
+                derived::frozen_residual_with_residual(&info, name, op, &at, &extra, &refs)?
+            } else {
+                fr.clone()
+            };
+            let mut docs = vec![("frozen_residual", derived::to_bytes(&emitted))];
             frozen_doc = Some(fr);
             if op.nfreeze > 0 {
                 let mut fdoc = doc.clone();
@@ -2088,6 +2099,10 @@ impl Planned {
             // §6.5: the frozen observeds, in order (D125).
             if !op.frozen.is_empty() {
                 out.insert("frozen".into(), json!(op.frozen));
+                // D245: the frozen residual document also gives G.
+                if op.frozen_gives_residual {
+                    out.insert("frozen_gives_residual".into(), json!(true));
+                }
             }
             out.insert("structure".into(), self.structures[name].to_json());
             if let Some(fb) = self.frozen_bands.get(name) {

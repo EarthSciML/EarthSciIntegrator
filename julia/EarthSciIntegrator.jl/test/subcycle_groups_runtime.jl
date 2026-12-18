@@ -60,14 +60,26 @@ end
 """The subcycle records of the tape, in order."""
 _sg_records(run) = [r for r in run.tape.records if r isa SG.SubcycleRecord]
 
-struct SGReadState <: AbstractVector{Float64}
-    values::Vector{Float64}
+struct SGReadState{T} <: AbstractVector{T}
+    values::Vector{T}
     reads::Vector{Int}
 end
 Base.size(u::SGReadState) = size(u.values)
 function Base.getindex(u::SGReadState, j::Int)
     push!(u.reads, j)
     return u.values[j]
+end
+
+@testset "planned map targets are visited once across groups" begin
+    F = SG.FrozenDocs(String[], nothing, nothing, 0, Int[], [[11, 12, 13, 14], [15], [16]], NTuple{3, Int}[])
+    op = SG.PlannedMap("map", F, [[1, 2, 3, 4], Int[], [3, 2]], [(2, 1)])
+    keeps = [[2, 4], [1], Int[]]
+    group_of = SGReadState([2, 1, 0, 1], Int[])
+    expected = [[(2, 12), (4, 14), (2, 16)], [(1, 11)], Tuple{Int, Int}[]]
+    @test SG.group_map_writes(op, group_of, length(keeps)) == expected
+    @test group_of.reads == [1, 2, 3, 4, 3, 2]
+    maps = SG.restrict_maps(Dict("map" => op), keeps)
+    @test [m["map"].writes for m in maps] == expected
 end
 
 @testset "a scoped limit reads only its group's model DOFs" begin
@@ -135,8 +147,8 @@ end
     gs = [g.slots["SwitchingEval.g_$k[1,1]"] for (k, _) in sites]
     @test gs[1] > gs[2]
     gsites = [(4 * i - 3, slot, 4) for (i, slot) in enumerate(gs)]
-    sw = SG.SwitchingDocs(gsites, Int8[s.zero for (_, s) in sites], 0, g, sd, nothing, nothing, ntuple(_ -> SG.EpochSetRef(), 4)...)
-    op = (sw = sw, forcing = nothing)
+    sw = SG.SwitchingDocs(gsites, Int8[s.zero for (_, s) in sites], g, sd, nothing, nothing, ntuple(_ -> SG.EpochSetRef(), 4)...)
+    op = (sw = sw, nparams = 0, forcing = nothing)
     zero = Dict("op" => "makearray", "args" => [], "regions" => [[[1, 2], [1, 2]]], "values" => [0.0])
     hd = bind(build(document(Dict("x" => state, "h" => state), [rate("Z.x", "Z.h"), rate("Z.h", zero)])), L)
     h = SG.HeldInputs(["Z.h"], nothing, nothing, nothing, [[3.0, 5.0, 7.0, 11.0]], nothing)

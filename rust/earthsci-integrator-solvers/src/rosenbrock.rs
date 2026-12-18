@@ -418,6 +418,7 @@ impl Rosenbrock {
     pub fn factor_formed<T: Scalar>(&self, w: &mut RosWork<T>, h: f64) -> Option<f64> {
         let dtgamma = h * self.w_gamma();
         let sigma = 1.0 / dtgamma;
+        crate::counters::factored();
         w.lu.factor_shifted(&w.jac, w.w.as_mut(), T::from_f64(sigma), w.mass.as_deref())
             .then_some(sigma)
     }

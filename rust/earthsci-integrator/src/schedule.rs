@@ -895,6 +895,10 @@ pub struct Schedule<T: Scalar> {
     /// not serve run as lanes of pooled batches (D231): a run-time option,
     /// which changes no result. Default false.
     group_pooled: std::sync::atomic::AtomicBool,
+    /// Whether the groups of a grouped subcycle that lock-step batches of
+    /// leaves do not serve run in lock-step batches of nodes (D252): a
+    /// run-time option, which changes no result. Default false.
+    group_nodes: std::sync::atomic::AtomicBool,
     /// The fewest groups a lock-step batch must hold for a grouped
     /// subcycle to run in lock-step batches (D232): a run-time option,
     /// which changes no result.
@@ -961,6 +965,7 @@ impl<T: Scalar> Schedule<T> {
             group_threads: std::sync::atomic::AtomicUsize::new(1),
             group_lanes: std::sync::atomic::AtomicUsize::new(DEFAULT_GROUP_LANES),
             group_pooled: std::sync::atomic::AtomicBool::new(false),
+            group_nodes: std::sync::atomic::AtomicBool::new(false),
             group_min_lockstep: std::sync::atomic::AtomicUsize::new(DEFAULT_MIN_LOCKSTEP_LANES),
             restrict: None,
             static_patterns: BTreeMap::new(),
@@ -1650,6 +1655,32 @@ impl<T: Scalar> Schedule<T> {
             .chain(self.splits.iter().map(|split| &split.slow))
             .map(LeafSpec::initial_persist)
             .collect()
+    }
+
+    /// The schedule's nodes as `(id, path, kind)` in its order, for the
+    /// run profile (spec/profile.md §3.1): a node's path is its ancestors'
+    /// ids and its own, joined by `/`; a grouped subcycle's child is its
+    /// groups' one child.
+    pub(crate) fn profile_nodes(&self) -> Vec<(String, String, String)> {
+        crate::profile::walk(&self.root, &|n: &SNode| match n {
+            SNode::Leaf { id, .. } => (id.as_str(), "leaf", vec![]),
+            SNode::Map { id, .. } => (id.as_str(), "map", vec![]),
+            SNode::Solve { id, .. } => (id.as_str(), "solve", vec![]),
+            SNode::SplitExplicit { id, .. } => (id.as_str(), "split_explicit", vec![]),
+            SNode::Sequence { id, children, .. } => {
+                (id.as_str(), "sequence", children.iter().collect())
+            }
+            SNode::Strang { id, children } => (id.as_str(), "strang", children.iter().collect()),
+            SNode::Subcycle { id, child, .. } | SNode::AdaptiveSubcycle { id, child, .. } => {
+                (id.as_str(), "subcycle", vec![child.as_ref()])
+            }
+            SNode::GroupedSubcycle { id, groups, .. } => (
+                id.as_str(),
+                "grouped_subcycle",
+                groups.iter().take(1).map(|g| &g.child).collect(),
+            ),
+            SNode::Every { id, child, .. } => (id.as_str(), "every", vec![child.as_ref()]),
+        })
     }
 
     /// Methods of every leaf, `(id, alg)`.
@@ -3695,6 +3726,7 @@ impl<'a, T: Scalar> ExecSeed<'a, T> {
             macro_index: self.macro_index,
             macro_dt: self.macro_dt,
             persist,
+            persist_start: 0,
             replay: None,
             tape_out: Vec::new(),
             adj: None,
@@ -3727,6 +3759,8 @@ struct Exec<'a, 's, T: Scalar> {
     macro_index: usize,
     macro_dt: f64,
     persist: &'a mut [LeafPersist],
+    /// The schedule index of the first entry when a node lane holds a group slice.
+    persist_start: usize,
     replay: Option<&'a HashMap<&'a str, &'a TapeRecord>>,
     tape_out: Vec<TapeRecord>,
     adj: Option<Vec<AdjRecord<T>>>,
@@ -3802,6 +3836,7 @@ impl InvocationFailure {
 fn run_pooled_group_batch(
     batch: &[usize],
     permits: &Arc<crate::lanes::Permits>,
+    profile: Option<&crate::profile::Context>,
     run_one: &(impl Fn(usize) + Sync),
     #[cfg(test)] fail_spawn: Option<usize>,
 ) -> std::io::Result<()> {
@@ -3826,6 +3861,8 @@ fn run_pooled_group_batch(
                     .read()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if ready {
+                    // Leaving the lane can serve another group's pending evaluation.
+                    let _profile = crate::profile::enter(profile.cloned());
                     let _lane = crate::lanes::CellBatchLane::enter(batcher, lane);
                     run_one(group);
                 }
@@ -4024,24 +4061,40 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         t1: f64,
     ) -> Result<(), Error> {
         for i in range {
-            let Some(inc) = increments else {
-                self.exec(&children[i], u, t0, t1, false)?;
-                continue;
-            };
-            let mut before: Vec<_> = inc.capture[i].iter().map(|&j| u[j].to_f64()).collect();
-            let params = (!inc.read[i].is_empty()).then(|| {
-                let mut p = self.p.to_vec();
-                for &(param, source, slot) in &inc.read[i] {
-                    p[param] = history[source][slot];
-                }
-                p
-            });
-            self.exec_node(&children[i], u, t0, t1, false, params.as_deref())?;
-            for (value, &j) in before.iter_mut().zip(&inc.capture[i]) {
-                *value = u[j].to_f64() - *value;
-            }
-            history.push(before);
+            self.exec_child(children, increments, i, history, u, t0, t1)?;
         }
+        Ok(())
+    }
+
+    /// Child `i` of a sequence ([`Exec::exec_sequence`]), with its
+    /// increment captured into `history` when the sequence keeps any.
+    #[allow(clippy::too_many_arguments)]
+    fn exec_child(
+        &mut self,
+        children: &[SNode],
+        increments: Option<&SequenceIncrements>,
+        i: usize,
+        history: &mut Vec<Vec<f64>>,
+        u: &mut [T],
+        t0: f64,
+        t1: f64,
+    ) -> Result<(), Error> {
+        let Some(inc) = increments else {
+            return self.exec(&children[i], u, t0, t1, false);
+        };
+        let mut before: Vec<_> = inc.capture[i].iter().map(|&j| u[j].to_f64()).collect();
+        let params = (!inc.read[i].is_empty()).then(|| {
+            let mut p = self.p.to_vec();
+            for &(param, source, slot) in &inc.read[i] {
+                p[param] = history[source][slot];
+            }
+            p
+        });
+        self.exec_node(&children[i], u, t0, t1, false, params.as_deref())?;
+        for (value, &j) in before.iter_mut().zip(&inc.capture[i]) {
+            *value = u[j].to_f64() - *value;
+        }
+        history.push(before);
         Ok(())
     }
 
@@ -4133,7 +4186,8 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         t0: f64,
         t1: f64,
     ) -> Result<usize, Error> {
-        let (mut a, mut n) = (t0, 0usize);
+        let mut a = t0;
+        let mut progress = crate::profile::GroupProgress::new(g);
         while a != t1 {
             self.check_stop()?;
             let r0 = self.tape_out.len();
@@ -4144,9 +4198,9 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
             self.stamp_solves(r0..r1, b - a);
             self.rest(&gr.child, after, &mut history, u, a, b)?;
             a = b;
-            n += 1;
+            progress.substeps += 1;
         }
-        Ok(n)
+        Ok(progress.substeps)
     }
 
     /// Group `g`'s substeps under `tolerance` (spec/methods.md §18.3): step
@@ -4203,7 +4257,8 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         let err_at: Vec<usize> = gr.err.iter().map(|&j| at(j)).collect();
         let skipped_at: Vec<usize> = gr.skipped.iter().map(|&j| at(j)).collect();
         let own = |u: &[T]| -> Vec<T> { writes.iter().map(|&j| u[j]).collect() };
-        let (mut a, mut n) = (t0, 0usize);
+        let mut a = t0;
+        let mut progress = crate::profile::GroupProgress::new(g);
         let mut proposal = f64::NAN;
         // D212: the leading nodes' run at the end of an accepted trial that
         // was tested for crossing, which the next trial starts from: their
@@ -4336,6 +4391,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                     ))));
                 }
                 let mark = self.tape_out.len();
+                progress.trials += 1;
                 // D209: the trial's held observeds, from its first step on.
                 let trial = hold_scope();
                 // One substep over [a, b], compared with and then
@@ -4481,7 +4537,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                             let end = if hi == b - a { b } else { a + hi };
                             let left = a + lo;
                             let mid = a + (left - a) / 2.0;
-                            LOCATE_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            crate::lanes::count(&LOCATE_STATS[0], 1);
                             event = Some(LocatedEvent {
                                 end,
                                 crossed_size: b - a,
@@ -4499,7 +4555,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                         // converged only to its tolerance). That trial is
                         // taken held, as without `locate` (D209).
                         if slides {
-                            LOCATE_STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            crate::lanes::count(&LOCATE_STATS[1], 1);
                         }
                         self.stamp_solves(r0..r1, b - a);
                         proposal = (b - a) / q;
@@ -4517,7 +4573,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                             carried = Some((hb, rb0, rb1, rb));
                         }
                         a = b;
-                        n += 2;
+                        progress.substeps += 2;
                         pre_event = None;
                         break;
                     }
@@ -4529,10 +4585,11 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                     };
                     pre_event = event_from.take();
                     a = b;
-                    n += 2;
+                    progress.substeps += 2;
                     break;
                 }
                 restore(self, mark);
+                progress.rejected += 1;
                 rejected_end = Some(b);
                 event = None;
                 event_from = None;
@@ -4544,7 +4601,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 h = h.min(lim).min(t1 - a);
             }
         }
-        Ok(n)
+        Ok(progress.substeps)
     }
 
     /// Four steps on the pre-switch interval, with the same starting
@@ -4643,7 +4700,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         // The end regime of the latest unswitched iterate (`ra` at size 0).
         let mut rlo: Option<Regime> = None;
         while let Some(x) = loc.next() {
-            LOCATE_STATS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            crate::lanes::count(&LOCATE_STATS[2], 1);
             let (bx, mx) = (a + x, a + x / 2.0);
             let trial = scope();
             put_own(u, writes, y);
@@ -4701,7 +4758,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 restore(self, mark);
                 r
             };
-            LOCATE_STATS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            crate::lanes::count(&LOCATE_STATS[3], 1);
             // Past the jump in the start's regime: no switch beyond the
             // band, and the switched iterate's regime stands.
             if l.changed(masks, ra, &past).iter().any(|&c| c) {
@@ -4828,7 +4885,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         tolerance: Option<&GroupTolerance>,
         threads: usize,
         lanes: usize,
-        lockstep: Option<&[(String, usize)]>,
+        lockstep: Option<&lockstep::Lockstep>,
         u: &mut [T],
         t0: f64,
         t1: f64,
@@ -4867,6 +4924,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         // `GroupRun::writes`, and its leaves' persistent state). So a
         // thread copies the whole state once, not once per group, and a
         // group's result holds only its own values.
+        let profile = crate::profile::context();
         let run_one = |g: usize, uu: &mut Vec<T>, pp: &mut Vec<LeafPersist>| {
             // Work is ordered by cost, so a later slot can still name an
             // earlier group. Skip only the groups after the first failure.
@@ -4898,37 +4956,55 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
             gr.cost.store(nanos.max(1), Ordering::Relaxed);
             *slots[g].lock().expect("group slot") = Some(done);
         };
-        if let Some(leaves) = lockstep {
+        if let Some(ls) = lockstep {
             // D232: the groups in lock-step batches, each batch driven by
             // one thread, every lane through the same stages together. A
             // batch holds at most `lanes` groups, and fewer when that
             // leaves a thread without a batch; which groups share a batch
-            // changes no result.
+            // changes no result. D252: every lane through the same nodes
+            // together.
             let cap = lanes.min(groups.len().div_ceil(threads.max(1))).max(1);
             debug_assert!(lockstep_batch(lanes, groups.len(), threads, 2) == Some(cap));
             let batches: Vec<&[usize]> = order.chunks(cap).collect();
             let spec = &self.sched.limits[limits.expect("checked by lockstep_leaves")];
             let run_batch = || {
+                let _profile = crate::profile::enter(profile.clone());
                 // The thread's one copy of the start state, which its
                 // batches' lanes share (lockstep::batch).
                 let mut uu = u0.to_vec();
                 let model = std::cell::RefCell::new(&mut uu[..]);
                 while let Some(batch) = batches.get(next.fetch_add(1, Ordering::Relaxed)) {
                     let started = crate::clock::Stopwatch::start();
-                    let done = lockstep::batch(
-                        &seed,
-                        groups,
-                        leaves,
-                        batch,
-                        sets,
-                        spec,
-                        u0,
-                        &model,
-                        persist,
-                        t0,
-                        t1,
-                        &first_failed,
-                    );
+                    let done = match ls {
+                        lockstep::Lockstep::Leaves(leaves) => lockstep::batch(
+                            &seed,
+                            groups,
+                            leaves,
+                            batch,
+                            sets,
+                            spec,
+                            u0,
+                            &model,
+                            persist,
+                            t0,
+                            t1,
+                            &first_failed,
+                        ),
+                        lockstep::Lockstep::Nodes => lockstep::node_batch(
+                            &seed,
+                            groups,
+                            batch,
+                            sets,
+                            spec,
+                            after,
+                            u0,
+                            &model,
+                            persist,
+                            t0,
+                            t1,
+                            &first_failed,
+                        ),
+                    };
                     // Each group's share of the batch's time, by attempts
                     // (D216 orders groups by cost; it changes no result).
                     let nanos = started.elapsed().as_nanos() as f64;
@@ -4977,6 +5053,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                     run_pooled_group_batch(
                         batch,
                         &permits,
+                        profile.as_ref(),
                         &run_lane,
                         #[cfg(test)]
                         None,
@@ -5005,6 +5082,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
             })?;
         } else {
             let work = || {
+                let _profile = crate::profile::enter(profile.clone());
                 let (mut uu, mut pp) = (Vec::new(), Vec::new());
                 while let Some(&g) = order.get(next.fetch_add(1, Ordering::Relaxed)) {
                     run_one(g, &mut uu, &mut pp);
@@ -5074,6 +5152,8 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         replayed_rejected: Option<u64>,
     ) -> Result<(), Error> {
         let leaf = &self.sched.leaves[idx];
+        crate::profile::count(&leaf.id, crate::profile::Counter::Steps, out.accepted);
+        crate::profile::count(&leaf.id, crate::profile::Counter::Rejected, out.rejected);
         self.rhs_calls += out.rhs_calls;
         self.integral += out.integral;
         self.stop_states.extend(out.stop_states.iter().cloned());
@@ -5142,6 +5222,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         is_root: bool,
         increment_params: Option<&[f64]>,
     ) -> Result<(), Error> {
+        let _profiled = crate::profile::node(node.id());
         // Every invocation's Δ is its interval's length, `t1 − t0`.
         let delta = t1 - t0;
         match node {
@@ -5253,7 +5334,8 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 } else {
                     None
                 };
-                let out = leaf.invoke_sampled(u, &mut self.persist[*idx], &call, sample)?;
+                let persist = &mut self.persist[*idx - self.persist_start];
+                let out = leaf.invoke_sampled(u, persist, &call, sample)?;
                 self.leaf_record(*idx, path, t0, delta, &out, replayed_rejected)?;
                 if let Some(adj) = &mut self.adj {
                     adj.push(AdjRecord::Leaf {
@@ -5699,12 +5781,6 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                     .group_lanes
                     .load(std::sync::atomic::Ordering::Relaxed)
                     .min(groups.len());
-                let profiled = crate::planned::eval_profile::enabled().then(|| {
-                    (
-                        crate::clock::Stopwatch::start(),
-                        format!("subcycle {id} ({lanes} lanes, {threads} threads)"),
-                    )
-                });
                 let concurrent = self.adj.is_none()
                     && self.sample.is_none()
                     && groups.iter().all(|gr| gr.writes.is_some());
@@ -5715,9 +5791,21 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                     .sched
                     .group_min_lockstep
                     .load(std::sync::atomic::Ordering::Relaxed);
+                // D252: elsewhere lock-step batches of nodes, where every
+                // group's child is made of the nodes they serve.
                 let lockstep = (concurrent
                     && lockstep_batch(lanes, groups.len(), threads, min_cap).is_some())
-                .then(|| self.lockstep_leaves(groups, *after, limits, tolerance.as_ref()))
+                .then(
+                    || match self.lockstep_leaves(groups, *after, limits, tolerance.as_ref()) {
+                        Some(leaves) => Some(lockstep::Lockstep::Leaves(leaves)),
+                        None => (self
+                            .sched
+                            .group_nodes
+                            .load(std::sync::atomic::Ordering::Relaxed)
+                            && self.lockstep_nodes(groups, limits, tolerance.as_ref()))
+                        .then_some(lockstep::Lockstep::Nodes),
+                    },
+                )
                 .flatten();
                 let pooled = self
                     .sched
@@ -5728,6 +5816,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 } else {
                     1
                 };
+                let _profile = crate::profile::group(id, groups.len());
                 let counts = if (threads > 1 || lanes > 1) && concurrent {
                     self.groups_parallel(
                         groups,
@@ -5737,7 +5826,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                         tolerance.as_ref(),
                         threads,
                         lanes,
-                        lockstep.as_deref(),
+                        lockstep.as_ref(),
                         u,
                         t0,
                         t1,
@@ -5759,9 +5848,6 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                     }
                     counts
                 };
-                if let Some((start, label)) = profiled {
-                    crate::planned::eval_profile::add(&label, start.elapsed().as_secs_f64());
-                }
                 self.tape_out.push(TapeRecord::Subcycle {
                     path,
                     t: t0,
@@ -6561,6 +6647,20 @@ impl<T: Scalar> RunSpec<T> {
         );
     }
 
+    /// Whether a grouped subcycle whose groups lock-step batches of leaves
+    /// (D232) do not serve runs them in lock-step batches of nodes (D252):
+    /// where every group's child is made of sequences, Strang splittings,
+    /// fixed subcycles, leaves, maps and solves, the lanes of a batch run
+    /// each node of their substeps together, and the evaluations they make
+    /// at their cells are served together in lane-program calls. Default
+    /// false: on EqWeFiC's MOSAIC column it is no faster than every group
+    /// alone (D252). It changes no result.
+    pub fn set_lockstep_nodes(&self, on: bool) {
+        self.schedule
+            .group_nodes
+            .store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// The fewest groups a lock-step batch must hold for a grouped
     /// subcycle to run in lock-step batches (D232); a subcycle whose
     /// batches, at most `ceil(groups / threads)` and the lane count, would
@@ -6894,6 +6994,12 @@ impl<T: Scalar> RunSpec<T> {
                     .into(),
             ));
         }
+        let profiled = tape.is_none().then(|| crate::profile::run(false)).flatten();
+        let _profile = crate::profile::enter(
+            profiled
+                .as_ref()
+                .map(|_| crate::profile::register_nodes(self.schedule.profile_nodes())),
+        );
         let t0 = self.tspan.0;
         let output = self.planned_output.as_ref();
         let stream_only = output.is_some_and(|o| o.stream_only);
@@ -7257,6 +7363,7 @@ impl<T: Scalar> RunSpec<T> {
         adj: Option<&mut Vec<AdjRecord<T>>>,
         every: &mut HashMap<String, f64>,
     ) -> Result<MacroOut<T>, Error> {
+        let _profile = crate::profile::enter(None);
         check_fixed_parameters(&self.problem, p)?;
         self.macro_step_with(
             k,
@@ -7298,6 +7405,9 @@ impl<T: Scalar> RunSpec<T> {
             ot[ot.partition_point(|&x| x <= t0)..ot.partition_point(|&x| x < t1)].to_vec()
         };
         let stops = stops_in(t0, t1);
+        if crate::profile::active() {
+            crate::profile::macro_steps(1);
+        }
         let mut ex = Exec {
             sched: &self.schedule,
             problem: &self.problem,
@@ -7306,6 +7416,7 @@ impl<T: Scalar> RunSpec<T> {
             macro_index: k,
             macro_dt: delta,
             persist,
+            persist_start: 0,
             replay,
             tape_out: Vec::new(),
             adj: adj.as_ref().map(|_| Vec::new()),
@@ -7337,6 +7448,7 @@ impl<T: Scalar> RunSpec<T> {
                 // step.after (D138): the leading solve and map nodes at t0,
                 // then the limits on the state and parameters they leave
                 // give the macro step's end; their records carry its Δ.
+                let _profiled = crate::profile::node(self.schedule.root.id());
                 let mut history = Vec::new();
                 ex.exec_sequence(children, increments.as_ref(), 0..j, &mut history, u, t0, t0)?;
                 let (h, reason, isstop) = lim.step(u, &ex.p, t0, tau, "tstop")?;
@@ -7488,13 +7600,73 @@ mod tests {
         let run_group = |_| {
             starts.fetch_add(1, Relaxed);
         };
-        let error = run_pooled_group_batch(&[0, 1, 2], &permits, &run_group, Some(1))
+        let error = run_pooled_group_batch(&[0, 1, 2], &permits, None, &run_group, Some(1))
             .expect_err("startup fails after creating the first worker");
         assert_eq!(error.to_string(), "injected pooled lane spawn failure");
         assert_eq!(starts.load(Relaxed), 0);
-        run_pooled_group_batch(&[0, 1, 2], &permits, &run_group, None)
+        run_pooled_group_batch(&[0, 1, 2], &permits, None, &run_group, None)
             .expect("a subsequent batch can run");
         assert_eq!(starts.load(Relaxed), 3);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn pooled_group_exit_profiles_a_waiting_document() {
+        use crate::profile;
+        use earthsci_integrator_planner::{astdiff::AstDiffBands, plan, Options};
+
+        let input = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/conformance/plans/fixtures/toy_subcycle_groups/limits.run.json");
+        let dir = tempfile::tempdir().unwrap();
+        plan(&input, &Options::default(), &AstDiffBands)
+            .and_then(|plan| plan.write(dir.path()))
+            .unwrap();
+        let problem = crate::planned::load_plan::<f64>(dir.path())
+            .unwrap()
+            .problem;
+        let decay = problem.operator("decay").unwrap();
+        let u = vec![1.0; problem.n];
+        let rhs = || {
+            let _cells =
+                crate::planned::CellScope::enter(Arc::from(["cell".into()]), Arc::from([1]));
+            let mut out = vec![0.0; problem.n];
+            decay.rhs(&mut out, &u, &problem.p, 0.0);
+            out
+        };
+        let expected = rhs();
+
+        let was_enabled = profile::enabled();
+        profile::set_enabled(true);
+        let context = profile::register_nodes(Vec::new());
+        let permits = Arc::new(crate::lanes::Permits::new(2));
+        let run_group = |group| {
+            if group == 0 {
+                let (batcher, _) = crate::lanes::cell_batch().unwrap();
+                // Leave only once the other group's request is queued, so
+                // the exiting worker must serve it.
+                let started = std::time::Instant::now();
+                while !batcher.has_pending() {
+                    assert!(started.elapsed().as_secs() < 5, "no pending evaluation");
+                    std::thread::yield_now();
+                }
+            } else {
+                assert_eq!(rhs(), expected);
+            }
+        };
+        let result = run_pooled_group_batch(&[0, 1], &permits, Some(&context), &run_group, None);
+        profile::set_enabled(was_enabled);
+        result.unwrap();
+
+        let report = profile::report();
+        let doc = report["documents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|doc| doc["document"] == "decay.rhs" && doc["at"] == "lanes")
+            .expect("the waiting evaluation is profiled");
+        assert_eq!(doc["evaluations"], 1);
+        assert_eq!(doc["served"], 1);
+        assert!(doc["seconds"].as_f64().unwrap() > 0.0);
     }
 
     #[test]
