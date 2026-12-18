@@ -423,15 +423,11 @@ end
 """
 A program's cell program over a subcycle's group sets, shared by the groups:
 the EarthSciAST cell program `cp`, its workspaces (taken and returned under
-`lock`, as groups on threads, D239, evaluate it at once) and, per binding of
-the program's state buffer (a state permutation and, for a frozen document
-reading the model state, the model-to-layout map), the canonical DOF that
-fills each slot (0 for a slot no DOF fills), built under `lock`.
+`lock`, as groups on threads, D239, evaluate it at once).
 """
 struct SharedCellProgram
     cp::Any                          # an EarthSciAST.CellProgram, untyped as PlanDocument's `prog`
     pool::Vector{Any}
-    canonical::Vector{Tuple{Vector{Int}, Union{Nothing, Vector{Int}}, Vector{Int}}}
     lock::ReentrantLock
 end
 
@@ -502,7 +498,7 @@ function _group_cell_program(gc::GroupCells, prog)
             # would read or write the wrong slot if that set repeats.
             repeats_cell_set(EarthSciAST.tile_layout(prog), cps.sets) && return nothing
             try
-                SharedCellProgram(EarthSciAST.cell_program(prog, cps.sets), Any[], Tuple{Vector{Int}, Union{Nothing, Vector{Int}}, Vector{Int}}[], cps.lock)
+                SharedCellProgram(EarthSciAST.cell_program(prog, cps.sets), Any[], cps.lock)
             catch err
                 err isa EarthSciAST.EarthSciASTError || rethrow()
                 nothing
@@ -524,34 +520,41 @@ function repeats_cell_set(layout, sets)
 end
 
 """
-    cell_read_slots(layout, sets, cell) -> Vector{Int}
-
-The slots of a program's state buffer (`layout` its tile layout) that its
-EarthSciAST cell program over the cell sets `sets` reads when it is evaluated
-at `cell` (its index on each set), in increasing order: every element at the
-cell of every state block that carries all the sets. The cell program reads
-nothing else of the state (API_SPEC §5.8: it refuses a rule that reads
-another cell along a cell set, and leaves out a state that lacks a set), so
-filling these slots alone gives the evaluation the values a fill of the whole
-buffer would. A block that repeats a cell set ([`repeats_cell_set`](@ref)) is
-not covered.
+The state blocks read by a document's cell program over `sets` (EarthSciAST
+API_SPEC §5.8). A block carrying every cell set contributes its elements at
+the selected cell. Cache the slots at coordinate zero and the cell strides
+once for all evaluations and restricted solves using these sets. A repeated
+cell set requires a whole-buffer fill (`nothing`).
 """
-function cell_read_slots(layout, sets, cell::AbstractVector{<:Integer})
-    slots = Int[]
-    for block in layout.u
-        dims = [findfirst(==(s), block.sets) for s in sets]
-        any(isnothing, dims) && continue
-        strides = block.strides
-        base = block.base
-        for (k, d) in enumerate(dims)
-            base += (Int(cell[k]) - first(block.storage[d])) * strides[d]
-        end
-        others = [d for d in eachindex(block.sets) if !(d in dims)]
-        for idx in Iterators.product((0:(length(block.storage[d]) - 1) for d in others)...)
-            push!(slots, base + sum((i * strides[d] for (i, d) in zip(idx, others)); init = 0))
+function cell_read_blocks(d::PlanDocument, sets::Vector{String})
+    return lock(d.lock) do
+        get!(d.cell_blocks, sets) do
+            layout = EarthSciAST.tile_layout(d.prog)
+            repeats_cell_set(layout, sets) && return nothing
+            blocks = CellReadBlock[]
+            for b in layout.u
+                dims = [findfirst(==(s), b.sets) for s in sets]
+                any(isnothing, dims) && continue
+                strides = Int[b.strides[i] for i in dims]
+                base = b.base - sum(first(b.storage[i]) * b.strides[i] for i in dims)
+                slots = Int[base]
+                for i in eachindex(b.sets)
+                    i in dims && continue
+                    slots = Int[s + j * b.strides[i] for j in 0:(length(b.storage[i]) - 1) for s in slots]
+                end
+                push!(blocks, CellReadBlock(slots, strides))
+            end
+            return blocks
         end
     end
-    return sort!(unique!(slots))
+end
+
+@inline function cell_read_shift(b::CellReadBlock, cells::Matrix{Int32}, c::Integer)
+    shift = 0
+    @inbounds for k in eachindex(b.strides)
+        shift += Int(cells[k, c]) * b.strides[k]
+    end
+    return shift
 end
 
 """The canonical DOF that fills each slot of a state buffer of `n` slots bound by `perm` (and `model_to_layout`, see [`group_cell_slots`](@ref)); 0 for a slot no DOF fills."""
@@ -562,6 +565,18 @@ function canonical_of_slots(n::Int, perm::Vector{Int}, model_to_layout)
         canonical[perm[k]] = i
     end
     return canonical
+end
+
+"""The document's inverse state binding, shared by all evaluations at cells."""
+function canonical_of_slots(d::PlanDocument, model_to_layout)::Vector{Int}
+    return lock(d.lock) do
+        for (m, canonical) in d.cell_bindings
+            m === model_to_layout && return canonical
+        end
+        canonical = canonical_of_slots(d.nslots, d.perm, model_to_layout)
+        push!(d.cell_bindings, (model_to_layout, canonical))
+        return canonical
+    end
 end
 
 """The slots of a solve's convergence observed that belong to the current group."""
@@ -601,29 +616,29 @@ function group_cells_rhs!(gc::GroupCellProgram, du, U, aux, P, t, set)
 end
 
 """
-    group_cell_slots(gc, prog, perm, model_to_layout = nothing) -> Vector{Tuple{Int, Int}}
+    group_cell_slots(gc, d, model_to_layout = nothing) -> Vector{Tuple{Int, Int}}
 
-The slots of `prog`'s state buffer that its cell program reads at the
-group's cell ([`cell_read_slots`](@ref)), each with the canonical DOF that
+The slots of `d`'s state buffer that its cell program reads at the
+group's cell ([`cell_read_blocks`](@ref)), each with the canonical DOF that
 fills it (`perm[i]` is DOF `i`'s slot) or 0 for a slot no DOF fills. For a
 frozen document reading the model state, `model_to_layout` maps model DOFs
 to the frozen layout's DOFs before applying `perm`. Found at the group's
 first call with the binding and kept by the group.
 """
-function group_cell_slots(gc::GroupCellProgram, prog, perm::Vector{Int}, model_to_layout = nothing)
+function group_cell_slots(gc::GroupCellProgram, d::PlanDocument, model_to_layout = nothing)
+    perm = d.perm
     for (q, m, slots) in gc.slots
         (q === perm && m === model_to_layout) && return slots
     end
-    shared = gc.shared
-    canonical = lock(shared.lock) do
-        for (q, m, c) in shared.canonical
-            (q === perm && m === model_to_layout) && return c
+    canonical = canonical_of_slots(d, model_to_layout)
+    slots = Tuple{Int, Int}[]
+    for b in cell_read_blocks(d, gc.sets)::Vector{CellReadBlock}
+        shift = cell_read_shift(b, gc.cells, 1)
+        for base in b.slots
+            s = base + shift
+            push!(slots, (s, canonical[s]))
         end
-        c = canonical_of_slots(EarthSciAST.n_states(prog), perm, model_to_layout)
-        push!(shared.canonical, (perm, model_to_layout, c))
-        return c
     end
-    slots = Tuple{Int, Int}[(s, canonical[s]) for s in cell_read_slots(EarthSciAST.tile_layout(prog), gc.sets, vec(gc.cells))]
     push!(gc.slots, (perm, model_to_layout, slots))
     return slots
 end

@@ -344,12 +344,19 @@ end
                 info = AR.restrict_info(node.info, keep)
                 cells = AR.relax_cells(op, info, ["cell"])
                 @test size(cells.cells, 2) == 1
+                # Restricting the solve must reuse the whole solve's
+                # inverse bindings and block geometry for both documents.
+                for (restricted, full) in ((cells.rreads, node.cells.rreads), (cells.freads, node.cells.freads))
+                    @test restricted.canonical === full.canonical
+                    @test restricted.blocks === full.blocks
+                end
                 u = Float64.(run.u0)
                 z0 = u[info.dofs]
                 a, b = ARReadState(u, Int[]), ARReadState(u, Int[])
                 plain = AR.run_solve(node.ops, info, a, run.p, 0.0, node.method, z0, z0, pp.prob.pnames)
                 scoped = AR.run_solve(node.ops, info, b, run.p, 0.0, node.method, z0, z0, pp.prob.pnames; cells)
-                @test (scoped.z, scoped.ok, scoped.iterations) == (plain.z, true, 4)
+                @test reinterpret(UInt64, scoped.z) == reinterpret(UInt64, plain.z)
+                @test (scoped.ok, scoped.iterations) == (true, 4)
                 @test b.reads == a.reads
             end
         end

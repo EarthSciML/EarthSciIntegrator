@@ -1967,60 +1967,46 @@ const RELAX_CELL_CHUNK = 16
 """
     CellReads
 
-Where one document of a [`RelaxCells`](@ref) takes its state at each cell:
-for cell `c`, `reads[ptr[c]:(ptr[c + 1] - 1)]` lists each slot of the
-document's state buffer that its cell program reads at the cell
-([`cell_read_slots`](@ref)) with the model DOF that fills it (0 for a slot no
-model DOF fills, which holds zero). When a state block repeats a cell set
-(`bycell` false), the slots read at a cell are not known, and every slot is
-filled from `whole`, the model DOF of each slot. `n` is the length of the
-model state.
+Where one document of a [`RelaxCells`](@ref) takes its state. `blocks`
+describes the slots a cell program reads at a cell ([`cell_read_blocks`](@ref)).
+`canonical` gives the model DOF of each slot (0 for a slot filled with zero).
+Both are shared across solves using the same binding and cell sets. When
+`blocks` is `nothing`, every slot is filled. `n` is the model state length.
 """
 struct CellReads
     n::Int
-    bycell::Bool
-    ptr::Vector{Int}
-    reads::Vector{Tuple{Int, Int}}
-    whole::Vector{Int}
+    blocks::Union{Nothing, Vector{CellReadBlock}}
+    canonical::Vector{Int}
 end
 
 """
-The [`CellReads`](@ref) of document `d` at the cells `cells` (a column per
-cell) of the sets `sets`, its state buffer bound to the model state by its
-permutation and, for a frozen document, `model_to_layout` (the model DOFs'
-DOFs in its frozen layout).
+The [`CellReads`](@ref) of document `d` over the sets `sets`. Its permutation
+binds the state buffer to the model state, through `model_to_layout` for a
+frozen document (the model DOFs' indices in its frozen layout).
 """
-function cell_reads(d::PlanDocument, model_to_layout, sets::Vector{String}, cells::Matrix{Int32})
-    canonical = canonical_of_slots(d.nslots, d.perm, model_to_layout)
+function cell_reads(d::PlanDocument, model_to_layout, sets::Vector{String})
     n = model_to_layout === nothing ? length(d.perm) : length(model_to_layout)
-    layout = EarthSciAST.tile_layout(d.prog)
-    whole = CellReads(n, false, Int[], Tuple{Int, Int}[], canonical)
-    repeats_cell_set(layout, sets) && return whole
-    ptr = Int[1]
-    reads = Tuple{Int, Int}[]
-    for c in axes(cells, 2)
-        for s in cell_read_slots(layout, sets, view(cells, :, c))
-            1 <= s <= d.nslots || return whole
-            push!(reads, (s, canonical[s]))
-        end
-        push!(ptr, length(reads) + 1)
-    end
-    return CellReads(n, true, ptr, reads, Int[])
+    return CellReads(n, cell_read_blocks(d, sets), canonical_of_slots(d, model_to_layout))
 end
 
 """Fill the slots of `U` that a cell program reads at the cells `act` (positions into a [`RelaxCells`](@ref)'s cells) from the model state `x`, as [`CellReads`](@ref) `r` lists them."""
-function fill_cell_reads!(U::Vector{Float64}, x::AbstractVector{Float64}, r::CellReads, act)
+function fill_cell_reads!(U::Vector{Float64}, x::AbstractVector{Float64}, r::CellReads, cells::Matrix{Int32}, act)
     length(x) == r.n || throw(DimensionMismatch("the model state has $(length(x)) values for $(r.n) model DOFs"))
-    if !r.bycell
-        @inbounds for s in eachindex(r.whole)
-            i = r.whole[s]
+    blocks, canonical = r.blocks, r.canonical
+    if blocks === nothing
+        @inbounds for s in eachindex(canonical)
+            i = canonical[s]
             U[s] = i == 0 ? 0.0 : x[i]
         end
         return U
     end
-    @inbounds for c in act, k in r.ptr[c]:(r.ptr[c + 1] - 1)
-        s, i = r.reads[k]
-        U[s] = i == 0 ? 0.0 : x[i]
+    @inbounds for c in act, b in blocks
+        shift = cell_read_shift(b, cells, c)
+        for base in b.slots
+            s = base + shift
+            i = canonical[s]
+            U[s] = i == 0 ? 0.0 : x[i]
+        end
     end
     return U
 end
@@ -2171,7 +2157,7 @@ function relax_cells(op, info::AlgebraicInfo, sets::Vector{String})
     end
     return RelaxCells(
         op, rcp, fcp, F, cells, cell_of, rslot, fat, ReentrantLock(), RelaxWorkspace[], RelaxWorkspace[],
-        cell_reads(op.rhs, nothing, sets, cells), cell_reads(F.resid, F.tolf, sets, cells), rat, fcat
+        cell_reads(op.rhs, nothing, sets), cell_reads(F.resid, F.tolf, sets), rat, fcat
     )
 end
 
@@ -2194,7 +2180,7 @@ function _relax_cells_eval(f, rc::RelaxCells, pool::Vector{RelaxWorkspace}, cp, 
     end
     try
         U, P = w.U, w.P
-        fill_cell_reads!(U, x, reads, act)
+        fill_cell_reads!(U, x, reads, rc.cells, act)
         @inbounds for j in eachindex(d.pidx)
             P[j] = p[d.pidx[j]]
         end

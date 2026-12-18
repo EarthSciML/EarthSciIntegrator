@@ -85,6 +85,13 @@ function fill_array_inputs(inputs, fs, p)
     return fs
 end
 
+# The state slots of one block at cell coordinates zero, and the stride
+# along each cell set. Add the cell's stride-weighted indices to the slots.
+struct CellReadBlock
+    slots::Vector{Int}
+    strides::Vector{Int}
+end
+
 """
     PlanDocument
 
@@ -135,13 +142,18 @@ struct PlanDocument
     # For a document that reads data: its problem built again with a live
     # buffer per forcing slot (`param_arrays`), on the first dual evaluation.
     dataprob::Base.RefValue{Any}
+    # Shared by solves restricted to groups. The inverse depends on the
+    # model-to-layout binding, and the block geometry on the cell sets.
+    cell_bindings::Vector{Tuple{Union{Nothing, Vector{Int}}, Vector{Int}}}
+    cell_blocks::Dict{Vector{String}, Union{Nothing, Vector{CellReadBlock}}}
 end
 
 """`d` with another `path` (the plan directory's own, for a document a cache built for another plan), `perm`, `pidx`, `array_inputs`, `held` or `fpidx`."""
 _with(d::PlanDocument; path = d.path, perm = d.perm, pidx = d.pidx, array_inputs = d.array_inputs, held = d.held, fpidx = d.fpidx) =
     PlanDocument(
     String(path), d.prog, d.nslots, perm, pidx, array_inputs, d.slots, d.u0, d.threads, d.pool, d.lock, held,
-    d.f!, d.prob, d.flat, d.fpnames, fpidx, d.dataprob
+    d.f!, d.prob, d.flat, d.fpnames, fpidx, d.dataprob,
+    perm === d.perm ? d.cell_bindings : empty(d.cell_bindings), d.cell_blocks
 )
 
 struct SplitSamples
@@ -281,7 +293,8 @@ function build_flat_document(path::AbstractString, opname::AbstractString, tspan
     fpnames = prob.p isa NamedTuple ? collect(Symbol, keys(prob.p)) : Symbol[]
     return PlanDocument(
         String(path), prog, nslots, Int[], Int[], ArrayInputs(), slots, Float64.(u0), threads, DocWorkspace[w], ReentrantLock(), nothing,
-        prob.f!, prob, flat, fpnames, Int[], Ref{Any}(nothing)
+        prob.f!, prob, flat, fpnames, Int[], Ref{Any}(nothing),
+        Tuple{Union{Nothing, Vector{Int}}, Vector{Int}}[], Dict{Vector{String}, Union{Nothing, Vector{CellReadBlock}}}()
     )
 end
 
@@ -368,7 +381,7 @@ function evaluate(f, d::PlanDocument, u, p, t, fs = nothing, shifts = (); at_cel
         else
             # Only the slots the cell program reads at the group's cell, as
             # the whole fill would set them (D196).
-            _fill_cell_slots!(U, u, group_cell_slots(gc, d.prog, d.perm, model_to_layout)::Vector{Tuple{Int, Int}})
+            _fill_cell_slots!(U, u, group_cell_slots(gc, d, model_to_layout)::Vector{Tuple{Int, Int}})
         end
         @inbounds for j in eachindex(d.pidx)
             P[j] = p[d.pidx[j]]
