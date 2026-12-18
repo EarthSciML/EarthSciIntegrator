@@ -2173,7 +2173,7 @@ function plan_problem(
         haskey(plan["derived"], rel) && plan["derived"][rel]["kind"] == "invariant" ||
             throw(ConfigError("operator '$o' has invariant observeds and no invariant document $rel"))
         path, _, _ = checked_rel(rel, "the invariant document of '$o'")
-        invariant_docs[o] = docs[(o, "invariant")] = build_plan_document(path, "invariant", tspan; arrays)
+        invariant_docs[o] = docs[(o, "invariant", false)] = build_plan_document(path, "invariant", tspan; arrays)
     end
     # A held operator's documents hold its held observeds as states beside
     # the model's (spec/plan.md §5.4.1).
