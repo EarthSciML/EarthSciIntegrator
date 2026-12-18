@@ -129,6 +129,12 @@ refuses such a run when `wrt` names a parameter, so only entries outside
 `wrt` can be NaN. Needs [`forward!`](@ref) first. Point terms are added on reaching their output times (§2.1).
 """
 function gradient(run::Run)
+    return task_local_storage(:esi_profile_layout, nothing) do
+        _gradient(run)
+    end
+end
+
+function _gradient(run::Run)
     run.retcode == "Success" || error("gradient needs a successful forward run (retcode $(run.retcode))")
     F = run.functional
     F === nothing && error("the run config has no adjoint.functional")

@@ -778,6 +778,8 @@ function _advance!(
             run.prob.pnames, run.tspan; sample = ctx.sample
         )
         push!(mode.tape, out.record)
+        profile_count(node.id, :steps, out.record.accepted)
+        profile_count(node.id, :rejected, out.record.rejected)
         if mode.tape === run.tape
             run.accepted += out.record.accepted
             run.rejected += out.record.rejected
@@ -795,12 +797,16 @@ function _advance!(
         # outside its steps: its background and its unbound parameters.
         # Schedule nodes return new states and replace parameter vectors
         # when applying maps, increments or bindings.
-        run_leaf() = leaf_forward(node, cs, u, pinv, ta, tb, path, ctx.Δmacro, stops; sample = ctx.sample)
+        run_leaf() = _profile_in_leaf(node.id) do
+            leaf_forward(node, cs, u, pinv, ta, tb, path, ctx.Δmacro, stops; sample = ctx.sample)
+        end
         out = node.method isa RosenbrockMethod && haskey(task_local_storage(), :esi_jac_reuse) &&
             task_local_storage(:esi_jac_reuse) !== nothing ?
             task_local_storage(run_leaf, :esi_jac_leaf, (node.id, model, params)) :
             run_leaf()
         push!(mode.tape, out.record)
+        profile_count(node.id, :steps, out.record.accepted)
+        profile_count(node.id, :rejected, out.record.rejected)
         if mode.tape === run.tape
             run.accepted += out.record.accepted
             run.rejected += out.record.rejected
@@ -871,7 +877,7 @@ function advance_sequence!(run, ctx, node::SequenceNode, range, history, u, ta, 
     for i in range
         child = node.children[i]
         if inc === nothing
-            u = advance!(run, ctx, child, u, ta, tb)
+            u = advance_node!(run, ctx, child, u, ta, tb)
             continue
         end
         before = u[inc.capture[i]]
@@ -884,7 +890,7 @@ function advance_sequence!(run, ctx, node::SequenceNode, range, history, u, ta, 
             end
             call = ExecCtx(ctx.k, ctx.Δmacro, ctx.occ, ctx.mode, p, nothing, ctx.min_map_time)
         end
-        u = advance!(run, call, child, u, ta, tb)
+        u = advance_node!(run, call, child, u, ta, tb)
         push!(history, u[inc.capture[i]] .- before)
     end
     return u
@@ -898,11 +904,11 @@ function advance!(run::Run, ctx::ExecCtx, node::StrangNode, u, ta::Float64, tb::
     tm = ta + (tb - ta) / 2
     n = length(node.children)
     for i in 1:(n - 1)
-        u = advance!(run, ctx, node.children[i], u, ta, tm)
+        u = advance_node!(run, ctx, node.children[i], u, ta, tm)
     end
-    u = advance!(run, ctx, node.children[n], u, ta, tb)
+    u = advance_node!(run, ctx, node.children[n], u, ta, tb)
     for i in (n - 1):-1:1
-        u = advance!(run, ctx, node.children[i], u, tm, tb)
+        u = advance_node!(run, ctx, node.children[i], u, tm, tb)
     end
     return u
 end
@@ -911,7 +917,7 @@ function advance!(run::Run, ctx::ExecCtx, node::EveryNode, u, ta::Float64, tb::F
     next_firing(node, ta) < tb || return u
     a = get(run.every_last, node.id, run.tspan[1])
     child_ctx = ExecCtx(ctx.k, ctx.Δmacro, ctx.occ, ctx.mode, ctx.increment_params, ctx.sample, max(ctx.min_map_time, ta))
-    u = advance!(run, child_ctx, node.child, u, a, tb)
+    u = advance_node!(run, child_ctx, node.child, u, a, tb)
     run.every_last[node.id] = tb
     return u
 end
@@ -960,7 +966,7 @@ function advance!(run::Run, ctx::ExecCtx, node::AdaptiveSubcycleNode, u, ta::Flo
         end
         h, _, isstop = limit_step(run.prob, node.limits, u, p, a, tb, "remaining")
         b = isstop ? tb : a + h
-        u = advance!(run, ctx, node.child, u, a, b)
+        u = advance_node!(run, ctx, node.child, u, a, b)
         a, n = b, n + 1
     end
     if mode isa ForwardMode
@@ -978,7 +984,7 @@ function advance!(run::Run, ctx::ExecCtx, node::SubcycleNode, u, ta::Float64, tb
     for i in 0:(node.n - 1)
         a = ta + i * δ
         b = i == node.n - 1 ? tb : ta + (i + 1) * δ
-        u = advance!(run, ctx, node.child, u, a, b)
+        u = advance_node!(run, ctx, node.child, u, a, b)
     end
     mode = ctx.mode
     if mode isa ForwardMode
@@ -1062,6 +1068,12 @@ function drain_output!(run, streams, stream_only)
 end
 
 function _forward!(run::Run, checkpoints, io, keep_history)
+    return _profile_forward(run) do
+        _forward_run!(run, checkpoints, io, keep_history)
+    end
+end
+
+function _forward_run!(run::Run, checkpoints, io, keep_history)
     streams = open_streams(run.planned_output, run.tspan[1])
     stream_only = run.planned_output !== nothing && run.planned_output.stream_only
     stream_sample!(streams, run.tspan[1], run.u0)
@@ -1115,42 +1127,50 @@ function _forward!(run::Run, checkpoints, io, keep_history)
                 push!(run.every_at, copy(run.every_last))
                 checkpoint!(k, ta, u)
             end
-            lead = 0
-            if run.limits !== nothing
-                lead = run.limits.after
-                if lead > 0
-                    # step.after (D138): the leading solve nodes run first,
-                    # at ta, and the limits are evaluated on their result.
-                    ctx = ExecCtx(k, NaN, Dict{String, Int}(), mode)
-                    n0 = length(run.tape.records)
-                    history = Vector{eltype(u)}[]
-                    u = advance_sequence!(run, ctx, run.root, 1:lead, history, u, ta, ta)
-                end
-                τ = next_stop(run.tstops, ta)
-                # The parameters as maps have left them (D146), as Rust's limits read.
-                h, reason, isstop = limit_step(run.prob, run.limits, u, _params(run, mode), ta, τ, "tstop")
-                tb = isstop ? τ : ta + h
-                if keep_history
-                    push!(run.bounds, tb)
-                    push!(run.reasons, reason)
-                end
-                if lead > 0
-                    # The leading nodes' records carry the macro step's Δ.
-                    for i in (n0 + 1):length(run.tape.records)
-                        r = run.tape.records[i]
-                        run.tape.records[i] = stamp_dt(r, tb - ta)
+            _profile_macro_step()
+            lead = run.limits === nothing ? 0 : run.limits.after
+            # Time the whole root invocation when step.after runs its children directly.
+            layout = lead > 0 ? _profile_context() : nothing
+            root_profiled = layout === nothing ? nothing : _profile_node_start(layout, run.root.id)
+            local tb, reason
+            try
+                if run.limits !== nothing
+                    if lead > 0
+                        # step.after (D138): the leading solve nodes run first,
+                        # at ta, and the limits are evaluated on their result.
+                        ctx = ExecCtx(k, NaN, Dict{String, Int}(), mode)
+                        n0 = length(run.tape.records)
+                        history = Vector{eltype(u)}[]
+                        u = advance_sequence!(run, ctx, run.root, 1:lead, history, u, ta, ta)
                     end
+                    τ = next_stop(run.tstops, ta)
+                    # The parameters as maps have left them (D146), as Rust's limits read.
+                    h, reason, isstop = limit_step(run.prob, run.limits, u, _params(run, mode), ta, τ, "tstop")
+                    tb = isstop ? τ : ta + h
+                    if keep_history
+                        push!(run.bounds, tb)
+                        push!(run.reasons, reason)
+                    end
+                    if lead > 0
+                        # The leading nodes' records carry the macro step's Δ.
+                        for i in (n0 + 1):length(run.tape.records)
+                            r = run.tape.records[i]
+                            run.tape.records[i] = stamp_dt(r, tb - ta)
+                        end
+                    end
+                else
+                    tb = run.bounds[k + 2]
+                    reason = run.reasons[k + 1]
                 end
-            else
-                tb = run.bounds[k + 2]
-                reason = run.reasons[k + 1]
-            end
-            if lead == 0
-                ctx = ExecCtx(k, tb - ta, Dict{String, Int}(), mode, nothing, sample)
-                u = advance!(run, ctx, run.root, u, ta, tb)
-            else
-                ctx.Δmacro = tb - ta
-                u = advance_sequence!(run, ctx, run.root, (lead + 1):length(run.root.children), history, u, ta, tb)
+                if lead == 0
+                    ctx = ExecCtx(k, tb - ta, Dict{String, Int}(), mode, nothing, sample)
+                    u = advance_node!(run, ctx, run.root, u, ta, tb)
+                else
+                    ctx.Δmacro = tb - ta
+                    u = advance_sequence!(run, ctx, run.root, (lead + 1):length(run.root.children), history, u, ta, tb)
+                end
+            finally
+                root_profiled === nothing || _profile_node_stop(layout, run.root.id, root_profiled)
             end
             keep_history && push!(run.tape, MacroRecord(string(k), ta, tb - ta, reason))
             drain_output!(run, streams, stream_only)
@@ -1242,7 +1262,7 @@ function rerun_macro(run::Run, k::Integer)
     fend = frozen_checkpoint(run)
     restore_frozen!(run, cp.frozen)
     u = try
-        advance!(run, ctx, run.root, copy(cp.u), ta, tb)
+        advance_node!(run, ctx, run.root, copy(cp.u), ta, tb)
     finally
         run.pcur = pend
         restore_frozen!(run, fend)
@@ -1262,6 +1282,12 @@ using the tape's step sequences and masks (spec/tape.md §3). The tape's macro
 record `k` must have the run's boundaries, `t` and `dt` bitwise.
 """
 function replay_macro(run::Run, k::Integer, u, p; tape::Tape = run.tape, trace = nothing, visit = nothing, qacc = nothing, split_history = true)
+    return task_local_storage(:esi_profile_layout, nothing) do
+        _replay_macro(run, k, u, p, tape, trace, visit, qacc, split_history)
+    end
+end
+
+function _replay_macro(run, k, u, p, tape, trace, visit, qacc, split_history)
     isempty(tape.records) && throw(ReplayMismatchError("replaying a macro step requires a recorded tape"))
     check_unscoped(run)
     ta, tb = run.bounds[k + 1], run.bounds[k + 2]
@@ -1274,13 +1300,13 @@ function replay_macro(run::Run, k::Integer, u, p; tape::Tape = run.tape, trace =
             finish = frozen_checkpoint(run)
             restore_frozen!(run, run.checkpoints[k + 1].frozen, frozen)
             try
-                return advance!(run, ctx, run.root, u, ta, tb)
+                return advance_node!(run, ctx, run.root, u, ta, tb)
             finally
                 restore_frozen!(run, finish, frozen)
             end
         end
     end
-    return advance!(run, ctx, run.root, u, ta, tb)
+    return advance_node!(run, ctx, run.root, u, ta, tb)
 end
 
 """

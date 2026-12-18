@@ -530,6 +530,7 @@ function evaluate(f, d::PlanDocument, u, p, t, fs = nothing, shifts = (); at_cel
     # A group of a subcycle (D196) evaluates a document only at its
     # cells (spec/methods.md §18.5), when the document has a cell program.
     gc = at_cells ? group_cell_program(d.prog) : nothing
+    profiled = _profile_document_start()
     w = _acquire(d)
     try
         U, P = w.U, w.P
@@ -569,6 +570,7 @@ function evaluate(f, d::PlanDocument, u, p, t, fs = nothing, shifts = (); at_cel
         return f(w.du)
     finally
         _release(d, w)
+        _profile_document_stop(profiled, d.path, gc === nothing ? :domain : :cells, gc === nothing ? 0 : size(last(gc), 2))
     end
 end
 

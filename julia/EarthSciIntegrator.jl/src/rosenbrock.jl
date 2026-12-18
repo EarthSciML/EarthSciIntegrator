@@ -277,12 +277,14 @@ function rosenbrock_linearization(m::RosenbrockMethod, ctx::RosenbrockContext, u
     cached = reuse === nothing ? nothing : _trial_jacobian(reuse, u, t)
     if cached === nothing
         jac!(ctx.ops, J, u, p, t)
+        _profile_leaf_count(:jacobians)
         if reuse !== nothing
             _save_trial_jacobian!(reuse, u, t, J)
             Threads.atomic_add!(JAC_REUSE_STATS[1], 1)
         end
     else
         _jac_copy!(J, cached.J)
+        _profile_leaf_count(:jacobian_reuses)
         Threads.atomic_add!(JAC_REUSE_STATS[2], 1)
     end
     ft = nothing
@@ -291,12 +293,16 @@ function rosenbrock_linearization(m::RosenbrockMethod, ctx::RosenbrockContext, u
         ft!(ctx.ops, ft, u, p, t)
     end
     α = m.form === :rosenbrock23 ? inv(h * m.d[1]) : inv(h * m.gamma)
-    factor(J) = workspace === nothing ? factor_W(J, α, ctx.ls; mass = ctx.mass) : workspace_factor(J, α, ctx, workspace)
+    function factor(J)
+        _profile_leaf_count(:factorizations)
+        return workspace === nothing ? factor_W(J, α, ctx.ls; mass = ctx.mass) : workspace_factor(J, α, ctx, workspace)
+    end
     F = factor(J)
     # A W singular with a reused Jacobian: form this step's and factor again.
     if cached !== nothing && !issuccess_lu(F)
         J = fresh()
         jac!(ctx.ops, J, u, p, t)
+        _profile_leaf_count(:jacobians)
         _save_trial_jacobian!(reuse, u, t, J)
         Threads.atomic_add!(JAC_REUSE_STATS[1], 1)
         F = factor(J)
