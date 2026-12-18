@@ -127,12 +127,7 @@ fn a_run_supplies_nested_array_defaults_and_requires_even_held_states() {
 /// A join keyed on `offset + k`: EarthSciAST bakes `offset` into the build,
 /// so a run given another `offset` is refused, naming it, and a run given
 /// another value of a parameter no key reads runs.
-///
-/// Needs an EarthSciAST that bakes a key parameter when the document names
-/// the model's own variables under its prefix, as the derived documents do
-/// (EarthSciAST > 0.20.1); run with `--ignored` against one.
 #[test]
-#[ignore = "needs EarthSciAST > 0.20.1 (join keys defined under the model's prefix bake their parameters)"]
 fn a_run_is_refused_another_value_of_a_baked_parameter() {
     let model = json!({
         "esm": "2.3.0",
