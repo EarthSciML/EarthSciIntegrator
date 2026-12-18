@@ -14,6 +14,7 @@ One spec, implemented natively in Julia ([`../julia/EarthSciIntegrator.jl`](../j
 | [`tableaus/`](tableaus/) | Method coefficients and controller constants as data, extracted from OrdinaryDiffEq (D54). The Julia package and the Rust solvers crate read copies in their own `data/` (a released package cannot reach `spec/`); refresh them with `tools/sync-package-data.sh` | M1 |
 | [`operator-interface.md`](operator-interface.md) | What a leaf calls on an operator: right-hand side, derivative products, Jacobian storage, maps; operators a plan supplies | M1 draft, M2 §8 |
 | [`partitioning.md`](partitioning.md) | Partitioning and executors in shared memory: `dt_scope`, lane pools, executors, ordered reductions, shards and re-sharding, forcing at scale, tiles for stencil leaves, invariance and its fixtures | M3 draft |
+| [`profile.md`](profile.md) | The run profile: counts and times by schedule node, document, solve, leaf and grouped subcycle, one format for both runtimes | draft (D247) |
 | [`tape.md`](tape.md) | The tape, replay, checkpoints, and a serialized form for tests | M1 draft |
 | [`toy-problems.md`](toy-problems.md) | The hand-written toy problems, the M1 conformance cases and checks, and result files; their `.esm` versions and the M2 end-to-end cases | M1 draft, M2 §4 |
 | [`schemas/run-config.schema.json`](schemas/run-config.schema.json) | JSON Schema (2020-12) for run configs | 0.1.0 |

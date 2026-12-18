@@ -49,6 +49,7 @@ impl<T: Scalar> RunSpec<T> {
     /// The gradient of the functional by the discrete adjoint of the
     /// frozen-tape map of `run` (spec/adjoint.md §2.2).
     pub fn gradient(&self, run: &ForwardRun<T>, p: &[f64]) -> Result<Gradient, Error> {
+        let _profile = crate::profile::enter(None);
         let f = self
             .functional
             .as_ref()

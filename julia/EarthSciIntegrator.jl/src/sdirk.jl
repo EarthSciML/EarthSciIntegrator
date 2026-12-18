@@ -145,6 +145,8 @@ function _factor_at(ctx::ImplicitContext, ops, u, p, t, σ)
     up, pp = map(_f64, u), map(_f64, p)
     J = jacobian_storage(ctx.ls, ctx.structure, Float64, length(u))
     jac!(ops, J, up, pp, t)
+    _profile_leaf_count(:jacobians)
+    _profile_leaf_count(:factorizations)
     return factor_W(J, σ, ctx.ls; mass = ctx.mass)
 end
 
@@ -564,6 +566,8 @@ function imex_linearized_stage(ctx::ImplicitContext, u, p, t, h)
     T = promote_type(eltype(u), eltype(p))
     J = jacobian_storage(ctx.ls, ctx.structure, T, length(u))
     jac!(ctx.opsI, J, u, p, t)
+    _profile_leaf_count(:jacobians)
+    _profile_leaf_count(:factorizations)
     F = factor_W(J, inv(h), ctx.ls)
     issuccess_lu(F) || return nothing, F
     # f_E + f_I, each part one right-hand-side evaluation (as in the Rust implementation).

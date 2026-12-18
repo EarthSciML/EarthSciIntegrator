@@ -36,6 +36,7 @@ enum Source {
 
 /// One derived document's lane program and its inputs.
 struct LaneDoc {
+    label: String,
     lanes: LaneProgram,
     prog: Arc<Program>,
     /// Each parameter of the program, from the problem's `p` (§8.2).
@@ -109,6 +110,7 @@ impl LaneDoc {
         let u_fill = fill(&layout.u)?;
         let aux_fill = fill(&layout.aux)?;
         Ok(LaneDoc {
+            label: doc.label.clone(),
             u_len: layout.u_len,
             aux_len: layout.aux_len,
             lanes,
@@ -184,8 +186,8 @@ impl LaneDoc {
             .array_inputs
             .forcing_set(&self.prog, timeline.at(t), p)
             .and_then(|fs| {
-                self.lanes
-                    .eval_into(
+                crate::profile::lane_document(&self.label, nb, || {
+                    self.lanes.eval_into(
                         &s.u,
                         &s.aux,
                         &s.p,
@@ -196,7 +198,8 @@ impl LaneDoc {
                         &mut s.du,
                         &mut s.ws,
                     )
-                    .map_err(|e| format!("EarthSciAST lane evaluation: {e}"))
+                })
+                .map_err(|e| format!("EarthSciAST lane evaluation: {e}"))
             });
         if res.is_ok() {
             g(&s.du, cap);
@@ -868,8 +871,8 @@ impl LaneDoc {
         s.p.extend_from_slice(&chunk[0].p);
         self.calls
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        self.lanes
-            .eval_times_into(
+        crate::profile::lane_document(&self.label, nb, || {
+            self.lanes.eval_times_into(
                 &s.u,
                 &s.aux,
                 &s.p,
@@ -880,7 +883,8 @@ impl LaneDoc {
                 &mut s.du,
                 &mut s.ws,
             )
-            .map_err(|e| format!("EarthSciAST lane evaluation: {e}"))
+        })
+        .map_err(|e| format!("EarthSciAST lane evaluation: {e}"))
     }
 }
 
@@ -1024,6 +1028,11 @@ impl Batcher {
         self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn has_pending(&self) -> bool {
+        !self.lock().pending.is_empty()
     }
 
     fn submit(&self, lane: usize, r: Request) -> Result<Vec<f64>, String> {
@@ -1211,8 +1220,6 @@ pub(crate) struct CellLanes {
     axes: Vec<Vec<(usize, i64)>>,
     /// The cell's index range on each lane set.
     extents: Vec<(i64, i64)>,
-    /// The evaluation profile's label of the batched calls.
-    label: String,
 }
 
 impl CellLanes {
@@ -1305,6 +1312,7 @@ impl CellLanes {
         let docs = docs
             .into_iter()
             .map(|(lanes, layout)| LaneDoc {
+                label: doc.label.clone(),
                 u_len: layout.u_len,
                 aux_len: layout.aux_len,
                 lanes,
@@ -1323,7 +1331,6 @@ impl CellLanes {
             scatter,
             axes,
             extents,
-            label: format!("{}@lanes", doc.label),
         }))
     }
 
@@ -1426,9 +1433,7 @@ impl CellLanes {
             let take = rest.min(doc.lanes.capacity());
             GROUP_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             GROUP_LANES_SERVED.fetch_add(take, std::sync::atomic::Ordering::Relaxed);
-            out.extend(crate::planned::eval_profile::time(&self.label, || {
-                doc.eval_requests(&reqs[at..at + take])
-            }));
+            out.extend(doc.eval_requests(&reqs[at..at + take]));
             at += take;
         }
         out
@@ -1540,26 +1545,14 @@ pub(crate) fn round(lanes: &[usize], mut f: impl FnMut(usize)) {
     let set_lane = |l: usize| {
         ROUND.with(|r| r.borrow_mut().as_mut().expect("a round").lane = l);
     };
-    let prof = crate::planned::eval_profile::enabled();
-    let clock = crate::clock::Stopwatch::start();
+    crate::profile::round(lanes.len());
     for &l in lanes {
         set_lane(l);
         f(l);
     }
-    if prof {
-        crate::planned::eval_profile::add(
-            "lock-step round: collect",
-            clock.elapsed().as_secs_f64(),
-        );
-    }
     let pending =
         ROUND.with(|r| std::mem::take(&mut r.borrow_mut().as_mut().expect("a round").pending));
-    let clock = crate::clock::Stopwatch::start();
     let res = serve_requests(&pending);
-    if prof {
-        crate::planned::eval_profile::add("lock-step round: serve", clock.elapsed().as_secs_f64());
-    }
-    let clock = crate::clock::Stopwatch::start();
     ROUND.with(|r| {
         let mut r = r.borrow_mut();
         let st = r.as_mut().expect("a round");
@@ -1571,9 +1564,6 @@ pub(crate) fn round(lanes: &[usize], mut f: impl FnMut(usize)) {
     for &l in lanes {
         set_lane(l);
         f(l);
-    }
-    if prof {
-        crate::planned::eval_profile::add("lock-step round: replay", clock.elapsed().as_secs_f64());
     }
 }
 

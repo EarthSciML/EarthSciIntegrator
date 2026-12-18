@@ -1640,6 +1640,32 @@ impl<T: Scalar> Schedule<T> {
             .collect()
     }
 
+    /// The schedule's nodes as `(id, path, kind)` in its order, for the
+    /// run profile (spec/profile.md §3.1): a node's path is its ancestors'
+    /// ids and its own, joined by `/`; a grouped subcycle's child is its
+    /// groups' one child.
+    pub(crate) fn profile_nodes(&self) -> Vec<(String, String, String)> {
+        crate::profile::walk(&self.root, &|n: &SNode| match n {
+            SNode::Leaf { id, .. } => (id.as_str(), "leaf", vec![]),
+            SNode::Map { id, .. } => (id.as_str(), "map", vec![]),
+            SNode::Solve { id, .. } => (id.as_str(), "solve", vec![]),
+            SNode::SplitExplicit { id, .. } => (id.as_str(), "split_explicit", vec![]),
+            SNode::Sequence { id, children, .. } => {
+                (id.as_str(), "sequence", children.iter().collect())
+            }
+            SNode::Strang { id, children } => (id.as_str(), "strang", children.iter().collect()),
+            SNode::Subcycle { id, child, .. } | SNode::AdaptiveSubcycle { id, child, .. } => {
+                (id.as_str(), "subcycle", vec![child.as_ref()])
+            }
+            SNode::GroupedSubcycle { id, groups, .. } => (
+                id.as_str(),
+                "grouped_subcycle",
+                groups.iter().take(1).map(|g| &g.child).collect(),
+            ),
+            SNode::Every { id, child, .. } => (id.as_str(), "every", vec![child.as_ref()]),
+        })
+    }
+
     /// Methods of every leaf, `(id, alg)`.
     pub fn algs(&self) -> Vec<(String, String)> {
         self.leaves
@@ -3683,6 +3709,7 @@ impl InvocationFailure {
 fn run_pooled_group_batch(
     batch: &[usize],
     permits: &Arc<crate::lanes::Permits>,
+    profile: Option<&crate::profile::Context>,
     run_one: &(impl Fn(usize) + Sync),
     #[cfg(test)] fail_spawn: Option<usize>,
 ) -> std::io::Result<()> {
@@ -3707,6 +3734,8 @@ fn run_pooled_group_batch(
                     .read()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if ready {
+                    // Leaving the lane can serve another group's pending evaluation.
+                    let _profile = crate::profile::enter(profile.cloned());
                     let _lane = crate::lanes::CellBatchLane::enter(batcher, lane);
                     run_one(group);
                 }
@@ -4014,7 +4043,8 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         t0: f64,
         t1: f64,
     ) -> Result<usize, Error> {
-        let (mut a, mut n) = (t0, 0usize);
+        let mut a = t0;
+        let mut progress = crate::profile::GroupProgress::new(g);
         while a != t1 {
             self.check_stop()?;
             let r0 = self.tape_out.len();
@@ -4025,9 +4055,9 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
             self.stamp_solves(r0..r1, b - a);
             self.rest(&gr.child, after, &mut history, u, a, b)?;
             a = b;
-            n += 1;
+            progress.substeps += 1;
         }
-        Ok(n)
+        Ok(progress.substeps)
     }
 
     /// Group `g`'s substeps under `tolerance` (spec/methods.md §18.3): step
@@ -4084,7 +4114,8 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         let err_at: Vec<usize> = gr.err.iter().map(|&j| at(j)).collect();
         let skipped_at: Vec<usize> = gr.skipped.iter().map(|&j| at(j)).collect();
         let own = |u: &[T]| -> Vec<T> { writes.iter().map(|&j| u[j]).collect() };
-        let (mut a, mut n) = (t0, 0usize);
+        let mut a = t0;
+        let mut progress = crate::profile::GroupProgress::new(g);
         let mut proposal = f64::NAN;
         // D212: the leading nodes' run at the end of an accepted trial that
         // was tested for crossing, which the next trial starts from: their
@@ -4217,6 +4248,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                     ))));
                 }
                 let mark = self.tape_out.len();
+                progress.trials += 1;
                 // D209: the trial's held observeds, from its first step on.
                 let trial = hold_scope();
                 // One substep over [a, b], compared with and then
@@ -4398,7 +4430,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                             carried = Some((hb, rb0, rb1, rb));
                         }
                         a = b;
-                        n += 2;
+                        progress.substeps += 2;
                         pre_event = None;
                         break;
                     }
@@ -4410,10 +4442,11 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                     };
                     pre_event = event_from.take();
                     a = b;
-                    n += 2;
+                    progress.substeps += 2;
                     break;
                 }
                 restore(self, mark);
+                progress.rejected += 1;
                 rejected_end = Some(b);
                 event = None;
                 event_from = None;
@@ -4425,7 +4458,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 h = h.min(lim).min(t1 - a);
             }
         }
-        Ok(n)
+        Ok(progress.substeps)
     }
 
     /// Four steps on the pre-switch interval, with the same starting
@@ -4748,6 +4781,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         // `GroupRun::writes`, and its leaves' persistent state). So a
         // thread copies the whole state once, not once per group, and a
         // group's result holds only its own values.
+        let profile = crate::profile::context();
         let run_one = |g: usize, uu: &mut Vec<T>, pp: &mut Vec<LeafPersist>| {
             // Work is ordered by cost, so a later slot can still name an
             // earlier group. Skip only the groups after the first failure.
@@ -4790,6 +4824,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
             let batches: Vec<&[usize]> = order.chunks(cap).collect();
             let spec = &self.sched.limits[limits.expect("checked by lockstep_leaves")];
             let run_batch = || {
+                let _profile = crate::profile::enter(profile.clone());
                 // The thread's one copy of the start state, which its
                 // batches' lanes share (lockstep::batch).
                 let mut uu = u0.to_vec();
@@ -4858,6 +4893,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                     run_pooled_group_batch(
                         batch,
                         &permits,
+                        profile.as_ref(),
                         &run_lane,
                         #[cfg(test)]
                         None,
@@ -4886,6 +4922,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
             })?;
         } else {
             let work = || {
+                let _profile = crate::profile::enter(profile.clone());
                 let (mut uu, mut pp) = (Vec::new(), Vec::new());
                 while let Some(&g) = order.get(next.fetch_add(1, Ordering::Relaxed)) {
                     run_one(g, &mut uu, &mut pp);
@@ -4955,6 +4992,8 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         replayed_rejected: Option<u64>,
     ) -> Result<(), Error> {
         let leaf = &self.sched.leaves[idx];
+        crate::profile::count(&leaf.id, crate::profile::Counter::Steps, out.accepted);
+        crate::profile::count(&leaf.id, crate::profile::Counter::Rejected, out.rejected);
         self.rhs_calls += out.rhs_calls;
         self.integral += out.integral;
         self.stop_states.extend(out.stop_states.iter().cloned());
@@ -5023,6 +5062,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         is_root: bool,
         increment_params: Option<&[f64]>,
     ) -> Result<(), Error> {
+        let _profiled = crate::profile::node(node.id());
         // Every invocation's Δ is its interval's length, `t1 − t0`.
         let delta = t1 - t0;
         match node {
@@ -5580,12 +5620,6 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                     .group_lanes
                     .load(std::sync::atomic::Ordering::Relaxed)
                     .min(groups.len());
-                let profiled = crate::planned::eval_profile::enabled().then(|| {
-                    (
-                        crate::clock::Stopwatch::start(),
-                        format!("subcycle {id} ({lanes} lanes, {threads} threads)"),
-                    )
-                });
                 let concurrent = self.adj.is_none()
                     && self.sample.is_none()
                     && groups.iter().all(|gr| gr.writes.is_some());
@@ -5609,6 +5643,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 } else {
                     1
                 };
+                let _profile = crate::profile::group(id, groups.len());
                 let counts = if (threads > 1 || lanes > 1) && concurrent {
                     self.groups_parallel(
                         groups,
@@ -5640,9 +5675,6 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                     }
                     counts
                 };
-                if let Some((start, label)) = profiled {
-                    crate::planned::eval_profile::add(&label, start.elapsed().as_secs_f64());
-                }
                 self.tape_out.push(TapeRecord::Subcycle {
                     path,
                     t: t0,
@@ -6775,6 +6807,12 @@ impl<T: Scalar> RunSpec<T> {
                     .into(),
             ));
         }
+        let profiled = tape.is_none().then(|| crate::profile::run(false)).flatten();
+        let _profile = crate::profile::enter(
+            profiled
+                .as_ref()
+                .map(|_| crate::profile::register_nodes(self.schedule.profile_nodes())),
+        );
         let t0 = self.tspan.0;
         let output = self.planned_output.as_ref();
         let stream_only = output.is_some_and(|o| o.stream_only);
@@ -7138,6 +7176,7 @@ impl<T: Scalar> RunSpec<T> {
         adj: Option<&mut Vec<AdjRecord<T>>>,
         every: &mut HashMap<String, f64>,
     ) -> Result<MacroOut<T>, Error> {
+        let _profile = crate::profile::enter(None);
         check_fixed_parameters(&self.problem, p)?;
         self.macro_step_with(
             k,
@@ -7179,6 +7218,9 @@ impl<T: Scalar> RunSpec<T> {
             ot[ot.partition_point(|&x| x <= t0)..ot.partition_point(|&x| x < t1)].to_vec()
         };
         let stops = stops_in(t0, t1);
+        if crate::profile::active() {
+            crate::profile::macro_steps(1);
+        }
         let mut ex = Exec {
             sched: &self.schedule,
             problem: &self.problem,
@@ -7218,6 +7260,7 @@ impl<T: Scalar> RunSpec<T> {
                 // step.after (D138): the leading solve and map nodes at t0,
                 // then the limits on the state and parameters they leave
                 // give the macro step's end; their records carry its Δ.
+                let _profiled = crate::profile::node(self.schedule.root.id());
                 let mut history = Vec::new();
                 ex.exec_sequence(children, increments.as_ref(), 0..j, &mut history, u, t0, t0)?;
                 let (h, reason, isstop) = lim.step(u, &ex.p, t0, tau, "tstop")?;
@@ -7369,13 +7412,73 @@ mod tests {
         let run_group = |_| {
             starts.fetch_add(1, Relaxed);
         };
-        let error = run_pooled_group_batch(&[0, 1, 2], &permits, &run_group, Some(1))
+        let error = run_pooled_group_batch(&[0, 1, 2], &permits, None, &run_group, Some(1))
             .expect_err("startup fails after creating the first worker");
         assert_eq!(error.to_string(), "injected pooled lane spawn failure");
         assert_eq!(starts.load(Relaxed), 0);
-        run_pooled_group_batch(&[0, 1, 2], &permits, &run_group, None)
+        run_pooled_group_batch(&[0, 1, 2], &permits, None, &run_group, None)
             .expect("a subsequent batch can run");
         assert_eq!(starts.load(Relaxed), 3);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn pooled_group_exit_profiles_a_waiting_document() {
+        use crate::profile;
+        use earthsci_integrator_planner::{astdiff::AstDiffBands, plan, Options};
+
+        let input = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/conformance/plans/fixtures/toy_subcycle_groups/limits.run.json");
+        let dir = tempfile::tempdir().unwrap();
+        plan(&input, &Options::default(), &AstDiffBands)
+            .and_then(|plan| plan.write(dir.path()))
+            .unwrap();
+        let problem = crate::planned::load_plan::<f64>(dir.path())
+            .unwrap()
+            .problem;
+        let decay = problem.operator("decay").unwrap();
+        let u = vec![1.0; problem.n];
+        let rhs = || {
+            let _cells =
+                crate::planned::CellScope::enter(Arc::from(["cell".into()]), Arc::from([1]));
+            let mut out = vec![0.0; problem.n];
+            decay.rhs(&mut out, &u, &problem.p, 0.0);
+            out
+        };
+        let expected = rhs();
+
+        let was_enabled = profile::enabled();
+        profile::set_enabled(true);
+        let context = profile::register_nodes(Vec::new());
+        let permits = Arc::new(crate::lanes::Permits::new(2));
+        let run_group = |group| {
+            if group == 0 {
+                let (batcher, _) = crate::lanes::cell_batch().unwrap();
+                // Leave only once the other group's request is queued, so
+                // the exiting worker must serve it.
+                let started = std::time::Instant::now();
+                while !batcher.has_pending() {
+                    assert!(started.elapsed().as_secs() < 5, "no pending evaluation");
+                    std::thread::yield_now();
+                }
+            } else {
+                assert_eq!(rhs(), expected);
+            }
+        };
+        let result = run_pooled_group_batch(&[0, 1], &permits, Some(&context), &run_group, None);
+        profile::set_enabled(was_enabled);
+        result.unwrap();
+
+        let report = profile::report();
+        let doc = report["documents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|doc| doc["document"] == "decay.rhs" && doc["at"] == "lanes")
+            .expect("the waiting evaluation is profiled");
+        assert_eq!(doc["evaluations"], 1);
+        assert_eq!(doc["served"], 1);
+        assert!(doc["seconds"].as_f64().unwrap() > 0.0);
     }
 
     #[test]

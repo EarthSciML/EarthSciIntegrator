@@ -423,9 +423,9 @@ fn mixed_time_case() -> Value {
         "m3.mixed_time_cells",
         &mixed_time_model(&[0.05, 0.1, 0.2, 0.4, 0.8, 1.6]),
         json!({
-            "operators": {"decay": {"select": {"components": "Mix"}}},
+            "operators": {"mixed_decay": {"select": {"components": "Mix"}}},
             "schedule": {
-                "leaf": "decay",
+                "leaf": "mixed_decay",
                 "alg": "Rosenbrock23",
                 "control": {"reltol": 1e-6, "abstol": 1e-9, "dt0": 0.5, "dt_scope": "cell"},
                 "partition": {"shards": 2, "lanes": 3}
@@ -454,8 +454,31 @@ fn lanes_threads(lanes: u64, threads: usize) -> Variant {
 /// equal to the whole-domain program's.
 #[test]
 fn a_failing_batched_call_is_served_again_lane_by_lane() {
+    use earthsci_integrator::profile;
+
     let c = mixed_time_case();
-    let base = run(&c, lanes_threads(1, 1), "l1");
+    let run_profiled = |v, tag: &str| {
+        profile::reset();
+        profile::set_enabled(true);
+        let run = run(&c, v, tag);
+        profile::set_enabled(false);
+        let profile = profile::report();
+        let served = |doc| {
+            profile["documents"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|d| d["document"] == doc && d["at"] == "lanes")
+                .unwrap_or_else(|| panic!("missing {doc} lane evaluations"))["served"]
+                .as_u64()
+                .unwrap()
+        };
+        (
+            run,
+            [served("mixed_decay.rhs"), served("mixed_decay.jacobian")],
+        )
+    };
+    let (base, base_served) = run_profiled(lanes_threads(1, 1), "l1");
     let before = earthsci_integrator::lanes::LANES_EVALUATED_ALONE
         .load(std::sync::atomic::Ordering::Relaxed);
     for (k, v) in [
@@ -467,7 +490,8 @@ fn a_failing_batched_call_is_served_again_lane_by_lane() {
     .into_iter()
     .enumerate()
     {
-        let r = run(&c, v, &format!("v{k}"));
+        let (r, served) = run_profiled(v, &format!("v{k}"));
+        assert_eq!(served, base_served, "{v:?}");
         if let Err(e) = bitwise_same(&base, &r) {
             panic!("{v:?} differs from one lane on one thread: {e}");
         }
