@@ -514,6 +514,8 @@ pub struct ForcingTimeline {
     /// The run's array parameters: the programs of the plan's documents,
     /// whose run-time slots take values set between runs (D218).
     inputs: Arc<ArrayInputsRegistry>,
+    /// The plan's kept document (spec/plan.md §6.12, D250), once built.
+    kept: Arc<std::sync::OnceLock<Arc<crate::planned::Kept>>>,
 }
 
 /// The programs of a plan's documents, and the array parameters a solve
@@ -522,6 +524,24 @@ pub struct ForcingTimeline {
 struct ArrayInputsRegistry {
     programs: std::sync::Mutex<Vec<std::sync::Weak<Program>>>,
     fixed: std::sync::Mutex<BTreeMap<String, String>>,
+    /// Each array parameter set so far: a version that changes when its
+    /// values change, bit for bit, and the values (D250: the kept values
+    /// are evaluated again only when what they read changes).
+    versions: std::sync::Mutex<BTreeMap<String, ArrayVersion>>,
+}
+
+/// An array parameter's version and the values it was set to.
+pub(crate) type ArrayVersion = (u64, Arc<[f64]>);
+
+/// The versions of a run's array parameters' values.
+#[derive(Debug, Clone)]
+pub(crate) struct ArrayVersions(Arc<ArrayInputsRegistry>);
+
+impl ArrayVersions {
+    /// Hold while taking a snapshot of the programs' array parameter buffers.
+    pub(crate) fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, ArrayVersion>> {
+        self.0.versions.lock().expect("array inputs")
+    }
 }
 
 impl ForcingTimeline {
@@ -532,7 +552,31 @@ impl ForcingTimeline {
             epochs: vec![Forcing::empty()],
             at_boundary: vec![Forcing::empty()],
             inputs: Arc::default(),
+            kept: Arc::default(),
         }
+    }
+
+    /// The plan's kept document (spec/plan.md §6.12), once it is built.
+    pub(crate) fn kept(&self) -> Option<&Arc<crate::planned::Kept>> {
+        self.kept.get()
+    }
+
+    /// Sets the plan's kept document, before any document that reads it
+    /// is built.
+    pub(crate) fn set_kept(&self, kept: Arc<crate::planned::Kept>) {
+        let _ = self.kept.set(kept);
+    }
+
+    /// The versions of the array parameters' values.
+    pub(crate) fn array_versions(&self) -> ArrayVersions {
+        ArrayVersions(Arc::clone(&self.inputs))
+    }
+
+    /// How many times the plan's kept document has been evaluated
+    /// (spec/operator-interface.md §8.7); `None` without one.
+    #[doc(hidden)]
+    pub fn kept_evaluations(&self) -> Option<usize> {
+        self.kept().map(|k| k.evaluations())
     }
 
     /// Takes `prog`, a program of one of the plan's documents, among those
@@ -573,16 +617,36 @@ impl ForcingTimeline {
                 "the array parameter {name} cannot be set: {why} reads it when the plan is loaded"
             ));
         }
-        let values: Arc<[f64]> = Arc::from(values);
+        // Readers of the kept document take its versions and buffers under
+        // this same lock.
+        let mut versions = self.inputs.versions.lock().expect("array inputs");
         let mut programs = self.inputs.programs.lock().expect("array inputs");
         programs.retain(|p| p.strong_count() > 0);
-        let mut n = 0;
+        let mut readers = Vec::new();
         for p in programs.iter().filter_map(std::sync::Weak::upgrade) {
-            if p.set_array_parameter(name, &values)? {
-                n += 1;
+            if p.validate_array_parameter(name, values.len())? {
+                readers.push(p);
             }
         }
-        Ok(n)
+        if readers.is_empty() {
+            return Ok(0);
+        }
+        let values: Arc<[f64]> = Arc::from(values);
+        for p in &readers {
+            p.set_array_parameter(name, &values)?;
+        }
+        let same = versions.get(name).is_some_and(|(_, old)| {
+            old.len() == values.len()
+                && old
+                    .iter()
+                    .zip(values.iter())
+                    .all(|(a, b)| a.to_bits() == b.to_bits())
+        });
+        if !same {
+            let v = versions.get(name).map_or(1, |(v, _)| v + 1);
+            versions.insert(name.to_string(), (v, values));
+        }
+        Ok(readers.len())
     }
 
     /// The forcing a call at `t` takes (§8.4.1), inside the step of the
@@ -660,6 +724,7 @@ impl ForcingTimeline {
             epochs,
             at_boundary,
             inputs: Arc::default(),
+            kept: Arc::default(),
         }
     }
 

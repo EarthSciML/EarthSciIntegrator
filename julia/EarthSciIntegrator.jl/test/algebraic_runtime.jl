@@ -442,8 +442,8 @@ end
                 v = AR.relax_frozen!([fill(NaN, length(w)) for w in vall], rc, xr, run.p, 0.0, [c])
                 @test !isempty(xr.reads) && issubset(xr.reads, at_cell)
                 written = Set((k, e) for (k, e, _) in rc.fcat[c])
-                for k in eachindex(v), e in eachindex(v[k])
-                    @test (k, e) in written ? v[k][e] === vall[k][e] : isnan(v[k][e])
+                for (k, values) in enumerate(v), e in eachindex(values)
+                    @test (k, e) in written ? values[e] === vall[k][e] : isnan(values[e])
                 end
             end
         end

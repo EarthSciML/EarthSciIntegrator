@@ -178,12 +178,14 @@ mutable struct DiffBackend <: PlanBackend
     # Which of pass 8's checks run (spec/plan.md §8.1, D188): "structural",
     # or "full", which adds `band_model` and `time_band_model`.
     validate::String
+    # The kept observeds (spec/plan.md §6.12, D250), when the pass kept some.
+    kept::Union{Nothing, Vector{String}}
 end
 DiffBackend(; validate::AbstractString = "structural") = DiffBackend(
     nothing, Dict{String, OperatorArtifacts}(), nothing, nothing, nothing, nothing, Dict{String, Any}(), Dict{String, Any}(),
     Dict{String, Any}(),
     Dict{String, Vector{Tuple{String, Any}}}(), Dict{String, Vector{Dict{String, Any}}}(), Dict{String, Any}(),
-    Dict{String, Tuple{Vector{Tuple{String, Any}}, Dict{String, Any}}}(), Dict{String, Any}(), check_validate(validate)
+    Dict{String, Tuple{Vector{Tuple{String, Any}}, Dict{String, Any}}}(), Dict{String, Any}(), check_validate(validate), nothing
 )
 
 """
@@ -211,6 +213,7 @@ function bind!(b::DiffBackend, ctx)
     empty!(b.frozen_observeds)
     empty!(b.products)
     empty!(b.observed_docs)
+    b.kept = nothing
     return b
 end
 
@@ -1269,6 +1272,7 @@ function rosenbrock_stages(ctx, schedule)
 end
 
 function derived_and_validation(b::DiffBackend, ctx, schedule = nothing; validate = b.validate)
+    bind!(b, ctx)
     m = ctx.model
     names = sort!(collect(keys(ctx.ops)))
     timed = schedule === nothing ? Set{String}() : rosenbrock_time_operators(ctx, schedule)

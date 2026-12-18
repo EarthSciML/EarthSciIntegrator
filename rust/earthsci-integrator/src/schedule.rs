@@ -6329,9 +6329,8 @@ impl<T: Scalar> RunSpec<T> {
         // Macro-step boundaries t0 + k·dt, the last one t_f exactly by the stop
         // rule of spec/methods.md §10 (multiplied, not accumulated); a boundary
         // within the landing tolerance of a tstop is that tstop (run-config §5).
-        // The forcing refresh times of the operators that read data are
-        // tstops of every run (operator-interface.md §8.4.3), whether or not
-        // the caller gives them.
+        // Forcing refresh times from the run's data readers are tstops
+        // (operator-interface.md §8.4.3).
         let mut extra: Vec<f64> = tstops
             .iter()
             .copied()
@@ -6345,7 +6344,8 @@ impl<T: Scalar> RunSpec<T> {
                 problem
                     .limits
                     .values()
-                    .flat_map(|l| l.forcing_refresh_times().iter().copied()),
+                    .chain(problem.switching.values())
+                    .flat_map(|doc| doc.forcing_refresh_times().iter().copied()),
             )
             .chain(
                 schedule
