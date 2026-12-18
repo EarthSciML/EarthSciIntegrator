@@ -125,7 +125,7 @@ end
             for visit in 1:2
                 task_local_storage(:esi_scoped_array_inputs, MP.ScopedArrayInputs()) do
                     for set in (fs, fs, next_fs)
-                        @test MP.with_array_inputs(kept_inputs, set, p).bufs[slot] == only(kv.values)
+                        @test MP.with_array_inputs(kept_inputs, set, p).bufs[slot] == only(last(kv.cache)[3])
                     end
                 end
                 @test p.reads[kv.watch] == fill(visit, length(kv.watch))
