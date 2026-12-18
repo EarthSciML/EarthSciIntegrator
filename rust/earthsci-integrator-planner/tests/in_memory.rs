@@ -298,12 +298,17 @@ fn assert_behind_probe_locality(c_rhs: Option<Value>, locality: &str) {
         "metadata": {"name": "behind-inferred-observed-extent"},
         "solver": {"time_span": {"start": 0, "end": 1}},
         "index_sets": {"lon": {"kind": "interval", "size": 2}, "lev": {"kind": "interval", "size": 3}},
+        // P is data-fed: only a data-fed parameter is a behind variable (D253).
+        "data_sources": {"Field": {
+            "kind": "static", "source": {"url_template": "field.nc"}, "metadata": {"esio_format": "netcdf"}
+        }},
         "models": {"M": {
             "operators": {"pick": {"params": ["X"], "body": {"op": "index", "args": ["X", "i", "k"]}}},
             "variables": {
                 "u": {"type": "unknown", "shape": ["lon", "lev"], "default": 1.0},
                 "q": {"type": "unknown", "shape": ["lev"], "default": 1.0},
-                "P": {"type": "parameter", "shape": ["lon", "lev"], "default": [[1, 2, 3], [4, 5, 6]]},
+                "P": {"type": "parameter", "shape": ["lon", "lev"], "default": [[1, 2, 3], [4, 5, 6]],
+                    "update": {"kind": "data", "source": "Field", "from": {"file_variable": "P"}}},
                 "C": {"type": "unknown", "shape": ["lon", "lev"]},
                 "A": {"type": "unknown", "shape": ["lon", "lev"]},
                 "B": {"type": "unknown"}
@@ -323,7 +328,9 @@ fn assert_behind_probe_locality(c_rhs: Option<Value>, locality: &str) {
         "esm_integrator": "0.1.0", "model": "model.esm",
         "axes": {"horizontal": ["lon"], "vertical": "lev"},
         "operators": {"advance": {"select": {"variables": ["M.u"], "locality": locality}}},
-        "schedule": "auto", "step": {"dt": 0.1}
+        // P is data-fed, so the automatic schedule cannot classify the
+        // stiffness from its synthetic samples: the leaf names its method.
+        "schedule": {"leaf": "advance", "alg": "ForwardEuler", "dt": "step"}, "step": {"dt": 0.1}
     });
     let planned = plan_in_memory(
         "behind-inferred-observed-extent.run.json",
