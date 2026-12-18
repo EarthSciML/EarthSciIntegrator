@@ -1502,6 +1502,12 @@ impl Document {
 /// A time-derivative document and, per band field, `(program offset, row
 /// variable's first canonical DOF, cells)`.
 pub(crate) type TimeDocument = (Document, Vec<(usize, usize, usize)>);
+/// An operator's sites and the shift states of its shifted products
+/// (spec/methods.md §16.7): `(k, site)` and `(shift name, slot, cells)`.
+type ProductShifts = (
+    Vec<(usize, crate::switching::Site)>,
+    Vec<(String, usize, usize)>,
+);
 
 /// An operator's switching documents (spec/methods.md §16.2).
 pub(crate) struct Switching {
@@ -3719,10 +3725,7 @@ fn load_plan_from<T: Scalar>(
         let entry = &plan["operators"][name];
         // The operator's sites and their shift states, for its shifted
         // products (§16.7, D254).
-        let product_shifts: Option<(
-            Vec<(usize, crate::switching::Site)>,
-            Vec<(String, usize, usize)>,
-        )> = switch_progs.get(name).map(|sp| {
+        let product_shifts: Option<ProductShifts> = switch_progs.get(name).map(|sp| {
             (
                 sp.ks
                     .iter()
