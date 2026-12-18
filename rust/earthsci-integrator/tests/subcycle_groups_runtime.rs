@@ -1499,6 +1499,53 @@ fn a_failing_lane_of_a_node_batch_fails_as_alone() {
     }
 }
 
+#[test]
+fn node_round_leaf_reports_the_rhs_fault() {
+    let path = node_inputs("nodes_rhs_fault", 4, relax_solve(80), |c| c);
+    let model_path = path.with_file_name("model.esm");
+    let mut model: Value = serde_json::from_slice(&std::fs::read(&model_path).unwrap()).unwrap();
+    model["index_sets"]["class"] = json!({"kind": "interval", "size": 2});
+    let salt = &mut model["models"]["Salt"];
+    salt["variables"]["table"] =
+        json!({"type": "parameter", "shape": ["class"], "default": [0.0, 1.0]});
+    let rhs = &mut salt["equations"][0]["rhs"]["expr"];
+    let rate = rhs.take();
+    // Only the first cell's first salt has Tin > 11. Its solve on the
+    // first substep raises E above 1, so the next RHS faults.
+    *rhs = json!({"op": "+", "args": [rate, {"op": "index", "args": ["table",
+        {"op": "floor", "args": [{"op": "ifelse", "args": [
+            {"op": "and", "args": [
+                {"op": ">", "args": [{"op": "index", "args": ["Tin", "i", "j"]}, 11.0]},
+                {"op": ">", "args": [{"op": "index", "args": ["E", "i", "j"]}, 1.0]}
+            ]}, 3, 1
+        ]}]}
+    ]}]});
+    std::fs::write(model_path, serde_json::to_vec(&model).unwrap()).unwrap();
+
+    let (alone, _) = try_run_batches(
+        &path,
+        &scratch(&["nodes_rhs_fault", "alone"]),
+        1,
+        Some(1),
+        false,
+    );
+    let expected = alone.err().expect("the table lookup must fail");
+    assert!(
+        expected
+            .to_string()
+            .contains("its right-hand-side document"),
+        "{expected}"
+    );
+    let (batched, _) = try_run_nodes(
+        &path,
+        &scratch(&["nodes_rhs_fault", "batched"]),
+        1,
+        Some(4),
+        Some(2),
+    );
+    assert_eq!(batched.expect_err("the batched lookup must fail"), expected);
+}
+
 /// D252, spec/partitioning.md §3.1 rule 5: when a batched call of a node
 /// round fails (the test hook refuses every call over more than one lane
 /// that holds the third cell), its lanes are served again by groups at one

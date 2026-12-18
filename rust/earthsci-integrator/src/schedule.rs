@@ -3607,6 +3607,7 @@ impl<'a, T: Scalar> ExecSeed<'a, T> {
             macro_index: self.macro_index,
             macro_dt: self.macro_dt,
             persist,
+            persist_start: 0,
             replay: None,
             tape_out: Vec::new(),
             adj: None,
@@ -3639,6 +3640,8 @@ struct Exec<'a, 's, T: Scalar> {
     macro_index: usize,
     macro_dt: f64,
     persist: &'a mut [LeafPersist],
+    /// The schedule index of the first entry when a node lane holds a group slice.
+    persist_start: usize,
     replay: Option<&'a HashMap<&'a str, &'a TapeRecord>>,
     tape_out: Vec<TapeRecord>,
     adj: Option<Vec<AdjRecord<T>>>,
@@ -5212,7 +5215,8 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 } else {
                     None
                 };
-                let out = leaf.invoke_sampled(u, &mut self.persist[*idx], &call, sample)?;
+                let persist = &mut self.persist[*idx - self.persist_start];
+                let out = leaf.invoke_sampled(u, persist, &call, sample)?;
                 self.leaf_record(*idx, path, t0, delta, &out, replayed_rejected)?;
                 if let Some(adj) = &mut self.adj {
                     adj.push(AdjRecord::Leaf {
@@ -7293,6 +7297,7 @@ impl<T: Scalar> RunSpec<T> {
             macro_index: k,
             macro_dt: delta,
             persist,
+            persist_start: 0,
             replay,
             tape_out: Vec::new(),
             adj: adj.as_ref().map(|_| Vec::new()),

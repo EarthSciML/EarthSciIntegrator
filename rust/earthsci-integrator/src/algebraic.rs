@@ -2508,7 +2508,7 @@ fn relax_attempt<T: Scalar>(
     let mut at_top = SaveAtStop {
         id: resume.map(|(id, _)| id),
         top: None,
-        count_checkpoint: 0,
+        effect_checkpoint: 0,
     };
     let both_at_cells = T::NAME == "f64" && bl.cells.is_some_and(|c| c.gives_residual());
     // The `last_pass` observeds at `z_start`.
@@ -2538,7 +2538,7 @@ fn relax_attempt<T: Scalar>(
             && !(resumed && k == first)
             && crate::lanes::node_stopped() == Some(false)
         {
-            at_top.count_checkpoint = crate::lanes::node_count_checkpoint();
+            at_top.effect_checkpoint = crate::lanes::node_effect_checkpoint();
             at_top.top = Some(RelaxPass {
                 k,
                 z: z.clone(),
@@ -2723,13 +2723,13 @@ struct RelaxPass {
 struct SaveAtStop<S: 'static> {
     id: Option<usize>,
     top: Option<S>,
-    count_checkpoint: usize,
+    effect_checkpoint: usize,
 }
 
 impl<S: 'static> Drop for SaveAtStop<S> {
     fn drop(&mut self) {
         if let (Some(id), Some(top)) = (self.id, self.top.take()) {
-            crate::lanes::node_loop_save(id, self.count_checkpoint, top);
+            crate::lanes::node_loop_save(id, self.effect_checkpoint, top);
         }
     }
 }

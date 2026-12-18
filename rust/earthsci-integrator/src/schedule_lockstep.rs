@@ -364,6 +364,12 @@ enum Pos {
     Rest(usize),
 }
 
+/// Copy the group's contiguous leaf entries, keeping their schedule offset.
+fn node_persist(persist: &[LeafPersist], leaves: &[usize]) -> (usize, Vec<LeafPersist>) {
+    let start = leaves.first().copied().unwrap_or(0);
+    (start, persist[start..start + leaves.len()].to_vec())
+}
+
 /// A lane of a batch of nodes.
 struct NodeLaneState {
     g: usize,
@@ -447,7 +453,7 @@ pub(super) fn node_batch<'m, T: Scalar>(
 ) -> Vec<(usize, GroupDone<T>, u64)> {
     let nl = batch.len();
     let mut skipped = vec![false; nl];
-    let mut pps: Vec<Vec<LeafPersist>> = Vec::with_capacity(nl);
+    let mut pps = Vec::with_capacity(nl);
     let mut lanes: Vec<NodeLaneState> = Vec::with_capacity(nl);
     let mut owns: Vec<Vec<T>> = Vec::with_capacity(nl);
     for (l, &g) in batch.iter().enumerate() {
@@ -461,9 +467,9 @@ pub(super) fn node_batch<'m, T: Scalar>(
             writes.iter().map(|&j| u0[j]).collect()
         });
         pps.push(if skipped[l] {
-            Vec::new()
+            (0, Vec::new())
         } else {
-            persist0.to_vec()
+            node_persist(persist0, &groups[g].leaves)
         });
         lanes.push(NodeLaneState {
             g,
@@ -480,7 +486,11 @@ pub(super) fn node_batch<'m, T: Scalar>(
     let mut execs: Vec<Exec<'_, '_, T>> = pps
         .iter_mut()
         .zip(batch)
-        .map(|(pp, &g)| seed.exec(pp, Some((first_failed, g))))
+        .map(|((start, pp), &g)| {
+            let mut ex = seed.exec(pp, Some((first_failed, g)));
+            ex.persist_start = *start;
+            ex
+        })
         .collect();
     // The child's top-level nodes: a sequence's children, or the child.
     let child_of = |g: usize| -> (&[SNode], Option<&SequenceIncrements>) {
@@ -537,7 +547,7 @@ pub(super) fn node_batch<'m, T: Scalar>(
                         rhs_calls: ex.rhs_calls,
                         integral: ex.integral,
                         stop_states: ex.stop_states.len(),
-                        persist: gr.leaves.iter().map(|&j| ex.persist[j].clone()).collect(),
+                        persist: ex.persist.to_vec(),
                         history: lane.history.len(),
                     };
                     let mut m = model.borrow_mut();
@@ -580,8 +590,8 @@ pub(super) fn node_batch<'m, T: Scalar>(
                         ex.integral = before.integral;
                         ex.stop_states.truncate(before.stop_states);
                         ex.invocation_failure = None;
-                        for (&j, p) in gr.leaves.iter().zip(before.persist) {
-                            ex.persist[j] = p;
+                        for (slot, p) in ex.persist.iter_mut().zip(before.persist) {
+                            *slot = p;
                         }
                         lane.history.truncate(before.history);
                         again.push(k);
@@ -642,14 +652,33 @@ pub(super) fn node_batch<'m, T: Scalar>(
         .zip(skipped)
         .filter(|(_, skipped)| !skipped)
         .map(|(((lane, ex), values), _)| {
-            let gr = &groups[lane.g];
-            let persist = gr
-                .leaves
-                .iter()
-                .map(|&k| std::mem::replace(&mut ex.persist[k], persist0[k].clone()))
+            let persist = ex
+                .persist
+                .iter_mut()
+                .map(|p| std::mem::replace(p, LeafPersist::new(None)))
                 .collect();
             let done = ex.group_done(lane.res.expect("every lane ended"), values, persist);
             (lane.g, done, lane.runs.max(1))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn node_lane_copies_only_its_group_leaf_state() {
+        let persist: Vec<_> = (1..=6)
+            .map(|i| {
+                let mut p = LeafPersist::new(None);
+                p.proposal = Some(f64::from(i));
+                p
+            })
+            .collect();
+        let (start, lane) = node_persist(&persist, &[2, 3]);
+        assert_eq!(start, 2);
+        assert_eq!(lane, persist[2..4]);
+        assert!(node_persist(&persist, &[]).1.is_empty());
+    }
 }

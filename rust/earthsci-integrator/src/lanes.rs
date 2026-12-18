@@ -1682,13 +1682,12 @@ pub(crate) struct NodeLane {
     /// after that fails at once with [`STOPPED`].
     stopped: bool,
     /// The states the lane's loops saved where a run stopped, by the loop's
-    /// number in the run, each with the counts made before it.
-    loops: HashMap<usize, (Box<dyn std::any::Any>, Counts)>,
+    /// number in the run, each with the effects made before it.
+    loops: HashMap<usize, (Box<dyn std::any::Any>, RunEffects)>,
     /// The loop numbers the current run gave out.
     next_loop: usize,
-    /// The process counts the current run made, added to the process's
-    /// only when the run is kept.
-    counts: Counts,
+    /// The side effects of this run, published only when the run is kept.
+    effects: RunEffects,
     /// The evaluations the current run took from `served`.
     hits: usize,
     /// Where the columns served after the lane's last run start in
@@ -1707,14 +1706,20 @@ pub(crate) struct NodeLane {
 /// for each of them.
 const NODE_RUN_HITS: usize = 32;
 
-/// Increments of the process's counters, in the order they were made.
+/// Side effects published only when the node run is retained.
 #[derive(Clone)]
-enum Count {
+enum RunEffect {
     Process(&'static std::sync::atomic::AtomicU64, u64),
     Profile(std::rc::Rc<dyn Fn()>),
+    Fault(std::rc::Rc<PendingFault>),
 }
 
-type Counts = Vec<Count>;
+type RunEffects = Vec<RunEffect>;
+
+struct PendingFault {
+    slot: Arc<Mutex<Option<String>>>,
+    message: String,
+}
 
 /// The evaluations of node rounds (D252) served from a batched call, over
 /// the process: how the tests see the paths taken.
@@ -1760,12 +1765,12 @@ fn request_hash(r: &Request) -> u64 {
 
 impl NodeLane {
     /// Starts a run of the lane's node: nothing collected, no loop numbers
-    /// given out, no counts.
+    /// given out, no effects.
     fn begin(&mut self) {
         self.pending.clear();
         self.stopped = false;
         self.next_loop = 0;
-        self.counts.clear();
+        self.effects.clear();
         self.hits = 0;
         self.progressed = false;
         self.runs += 1;
@@ -1806,21 +1811,28 @@ impl NodeLane {
         self.served.push((r, col));
     }
 
-    /// Adds the counts of a kept run to the process's.
+    /// Publishes the effects of a kept run.
     fn commit(&mut self) {
-        for count in self.counts.drain(..) {
-            match count {
-                Count::Process(c, n) => {
+        for effect in self.effects.drain(..) {
+            match effect {
+                RunEffect::Process(c, n) => {
                     c.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
                 }
-                Count::Profile(update) => update(),
+                RunEffect::Profile(update) => update(),
+                RunEffect::Fault(fault) => {
+                    fault
+                        .slot
+                        .lock()
+                        .expect("fault")
+                        .get_or_insert_with(|| fault.message.clone());
+                }
             }
         }
     }
 
     /// Runs `f` as one run of the lane's node: the run is kept when it
     /// made no evaluation that had not been served ([`NodeLane::stopped`]
-    /// is false after), and its counts are then the process's.
+    /// is false after), and its effects are then published.
     pub(crate) fn run<R>(&mut self, f: impl FnOnce() -> R) -> R {
         struct Back<'a>(&'a mut NodeLane);
         impl Drop for Back<'_> {
@@ -1857,12 +1869,11 @@ pub(crate) fn node_stopped() -> Option<bool> {
 }
 
 /// Adds `n` to the process counter `c`, or, in a lane's run of a node
-/// round, to the run's counts, which reach the process only if the run is
-/// kept (D252).
+/// round, buffers the increment until the run is kept (D252).
 pub(crate) fn count(c: &'static std::sync::atomic::AtomicU64, n: u64) {
     let kept = NODE_RUN.with(|r| match r.borrow_mut().as_mut() {
         Some(nl) => {
-            nl.counts.push(Count::Process(c, n));
+            nl.effects.push(RunEffect::Process(c, n));
             true
         }
         None => false,
@@ -1878,7 +1889,8 @@ pub(crate) fn profile_update(update: impl Fn() + 'static) {
     if node_stopped().is_some() {
         NODE_RUN.with(|r| {
             if let Some(nl) = r.borrow_mut().as_mut() {
-                nl.counts.push(Count::Profile(std::rc::Rc::new(update)));
+                nl.effects
+                    .push(RunEffect::Profile(std::rc::Rc::new(update)));
             }
         });
     } else {
@@ -1886,15 +1898,51 @@ pub(crate) fn profile_update(update: impl Fn() + 'static) {
     }
 }
 
-/// The number of updates made at the start of a resumable pass.
-pub(crate) fn node_count_checkpoint() -> usize {
-    NODE_RUN.with(|n| n.borrow().as_ref().map_or(0, |nl| nl.counts.len()))
+/// Stages a first fault so a retained run can publish it. A pause has
+/// already marked the run as stopped and carries no diagnostic.
+pub(crate) fn record_fault(slot: &Arc<Mutex<Option<String>>>, fault: impl FnOnce() -> String) {
+    NODE_RUN.with(|r| match r.borrow_mut().as_mut() {
+        Some(nl) => {
+            if !nl.stopped && pending_fault(nl, slot).is_none() {
+                nl.effects
+                    .push(RunEffect::Fault(std::rc::Rc::new(PendingFault {
+                        slot: Arc::clone(slot),
+                        message: fault(),
+                    })));
+            }
+        }
+        None => {
+            slot.lock().expect("fault").get_or_insert_with(fault);
+        }
+    });
+}
+
+fn pending_fault<'a>(lane: &'a NodeLane, slot: &Arc<Mutex<Option<String>>>) -> Option<&'a str> {
+    lane.effects.iter().find_map(|effect| match effect {
+        RunEffect::Fault(fault) if Arc::ptr_eq(&fault.slot, slot) => Some(fault.message.as_str()),
+        _ => None,
+    })
+}
+
+/// A retained fault, or the current run's first fault for its error message.
+pub(crate) fn fault(slot: &Arc<Mutex<Option<String>>>) -> Option<String> {
+    slot.lock().expect("fault").clone().or_else(|| {
+        NODE_RUN.with(|r| {
+            let run = r.borrow();
+            pending_fault(run.as_ref()?, slot).map(str::to_owned)
+        })
+    })
+}
+
+/// The number of effects recorded at the start of a resumable pass.
+pub(crate) fn node_effect_checkpoint() -> usize {
+    NODE_RUN.with(|n| n.borrow().as_ref().map_or(0, |nl| nl.effects.len()))
 }
 
 /// In a lane's run of a node round, a loop that can resume where an
 /// earlier run of the lane stopped (D252): its number in the run and, when
 /// an earlier run stopped inside it and saved its state there
-/// ([`node_loop_save`]), that state; the run's counts are then those made
+/// ([`node_loop_save`]), that state; the run's effects are then those made
 /// before it. `None` outside a node round. A loop's state must hold
 /// everything the loop has changed since it started, so that resuming
 /// from it is the run the loop would have made.
@@ -1904,14 +1952,14 @@ pub(crate) fn node_loop<S: Clone + 'static>() -> Option<(usize, Option<S>)> {
         let nl = n.as_mut()?;
         let id = nl.next_loop;
         nl.next_loop += 1;
-        let saved = nl.loops.get(&id).and_then(|(s, counts)| {
+        let saved = nl.loops.get(&id).and_then(|(s, effects)| {
             let s = s.downcast_ref::<S>()?.clone();
-            Some((s, counts.clone()))
+            Some((s, effects.clone()))
         });
         Some((
             id,
-            saved.map(|(s, counts)| {
-                nl.counts = counts;
+            saved.map(|(s, effects)| {
+                nl.effects = effects;
                 s
             }),
         ))
@@ -1920,11 +1968,11 @@ pub(crate) fn node_loop<S: Clone + 'static>() -> Option<(usize, Option<S>)> {
 
 /// Saves the state `s` of loop `id` ([`node_loop`]) for the next run of
 /// the lane when the current run has stopped at an evaluation.
-pub(crate) fn node_loop_save<S: 'static>(id: usize, count_checkpoint: usize, s: S) {
+pub(crate) fn node_loop_save<S: 'static>(id: usize, effect_checkpoint: usize, s: S) {
     NODE_RUN.with(|n| {
         if let Some(nl) = n.borrow_mut().as_mut().filter(|nl| nl.stopped) {
-            let counts = nl.counts[..count_checkpoint].to_vec();
-            nl.loops.insert(id, (Box::new(s), counts));
+            let effects = nl.effects[..effect_checkpoint].to_vec();
+            nl.loops.insert(id, (Box::new(s), effects));
         }
     });
 }

@@ -1695,7 +1695,7 @@ pub struct PlannedOperator {
     /// `jvp_u`/`vjp_u` accumulators, one per thread that is evaluating.
     acc: Mutex<Vec<Vec<f64>>>,
     /// The first evaluation fault (see [`Operator::fault`]).
-    fault: Mutex<Option<String>>,
+    fault: Arc<Mutex<Option<String>>>,
     /// See [`Operator::fixed_parameters`].
     fixed: Vec<(usize, f64, String)>,
 }
@@ -1868,10 +1868,7 @@ impl PlannedOperator {
 
     /// Records the first evaluation fault.
     fn record(&self, doc: &str, e: String) {
-        let mut f = self.fault.lock().expect("fault");
-        if f.is_none() {
-            *f = Some(format!("its {doc} document: {e}"));
-        }
+        crate::lanes::record_fault(&self.fault, || format!("its {doc} document: {e}"));
     }
 
     /// `out += J v` (`transpose` false) or `out += Jᵀ v` from the assembled
@@ -2213,7 +2210,7 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
         }
     }
     fn fault(&self) -> Option<String> {
-        self.fault.lock().expect("fault").clone()
+        crate::lanes::fault(&self.fault)
     }
     fn fixed_parameters(&self) -> &[(usize, f64, String)] {
         &self.fixed
@@ -5993,7 +5990,7 @@ fn build_operator(
         held,
         unlocated,
         acc: Mutex::new(Vec::new()),
-        fault: Mutex::new(None),
+        fault: Arc::new(Mutex::new(None)),
         fixed: Vec::new(),
     })
 }
