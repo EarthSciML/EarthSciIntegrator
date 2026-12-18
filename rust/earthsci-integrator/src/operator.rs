@@ -536,6 +536,10 @@ pub trait MapOperator<T: Scalar>: Send + Sync {
     fn forcing_refresh_times(&self) -> &[f64] {
         &[]
     }
+    /// See [`Operator::fixed_parameters`].
+    fn fixed_parameters(&self) -> &[(usize, f64, String)] {
+        &[]
+    }
     /// The DOFs (full-state indices, ascending) the map writes. The caller
     /// fills `out` with `u` before `apply`, so every other DOF passes
     /// through unchanged, and `map_vjp` covers only the written rows.

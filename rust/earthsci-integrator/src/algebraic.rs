@@ -41,6 +41,10 @@ pub trait FrozenEval: Send + Sync {
     fn forcing_refresh_times(&self) -> &[f64] {
         &[]
     }
+    /// Parameters fixed at build time when used as a step-limit evaluator.
+    fn fixed_parameters(&self) -> &[(usize, f64, String)] {
+        &[]
+    }
 
     /// The values of the frozen observeds `O_m` at `x`, each column-major.
     fn values(&self, x: &[f64], p: &[f64], t: f64) -> Result<Vec<Vec<f64>>, String>;

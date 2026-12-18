@@ -3754,10 +3754,26 @@ fn run_pooled_group_batch(
     })
 }
 
-/// Refuse changes to the immutable values baked into an operator's build.
+/// Refuse changes to the immutable values baked into a document's build.
 fn check_fixed_parameters<T: Scalar>(problem: &ToyProblem<T>, p: &[f64]) -> Result<(), Error> {
-    for op in &problem.operators {
-        for (i, built, why) in op.fixed_parameters() {
+    let fixed = problem
+        .operators
+        .iter()
+        .map(|op| (op.name(), op.fixed_parameters()))
+        .chain(
+            problem
+                .maps
+                .iter()
+                .map(|op| (op.name(), op.fixed_parameters())),
+        )
+        .chain(
+            problem
+                .limits
+                .iter()
+                .map(|(name, limit)| (name.as_str(), limit.fixed_parameters())),
+        );
+    for (operator, parameters) in fixed {
+        for (i, built, why) in parameters {
             let name = &problem.param_names[*i];
             let Some(&given) = p.get(*i) else {
                 return Err(Error::Config(format!(
@@ -3766,8 +3782,7 @@ fn check_fixed_parameters<T: Scalar>(problem: &ToyProblem<T>, p: &[f64]) -> Resu
             };
             if given.to_bits() != built.to_bits() {
                 return Err(Error::Config(format!(
-                    "the parameter {name} is {given}, and operator {}'s documents were built with {built}: {why}; plan a model whose default is {given} instead (D229)",
-                    op.name()
+                    "the parameter {name} is {given}, and the documents for {operator} were built with {built}: {why}; plan a model whose default is {given} instead (D229)",
                 )));
             }
         }
