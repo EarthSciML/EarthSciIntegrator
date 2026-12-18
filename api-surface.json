@@ -523,6 +523,22 @@
       }
     },
     {
+      "name": "load_plan_files_with_array_inputs",
+      "kind": "function",
+      "tier": "stable",
+      "bindings": {
+        "rust": "planned::load_plan_files_with_array_inputs"
+      }
+    },
+    {
+      "name": "load_plan_files_with_array_inputs_and_options",
+      "kind": "function",
+      "tier": "stable",
+      "bindings": {
+        "rust": "planned::load_plan_files_with_array_inputs_and_options"
+      }
+    },
+    {
       "name": "pass_summary",
       "kind": "function",
       "tier": "stable",
@@ -546,6 +562,22 @@
       "tier": "stable",
       "bindings": {
         "rust": "passes::PassTally"
+      }
+    },
+    {
+      "name": "plan_server",
+      "kind": "type",
+      "tier": "stable",
+      "bindings": {
+        "rust": "serve::Server"
+      }
+    },
+    {
+      "name": "threads_started",
+      "kind": "function",
+      "tier": "stable",
+      "bindings": {
+        "rust": "threads_started"
       }
     },
     {
