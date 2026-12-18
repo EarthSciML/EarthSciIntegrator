@@ -57,7 +57,7 @@ fn planned_gradient(id: &str, rtol: f64) {
         .join(rc["model"].as_str().unwrap())
         .canonicalize()
         .unwrap();
-    rc["model"] = Value::from(model_path.to_str().unwrap());
+    rc["model"] = Value::from(model_path.to_str().expect("fixture path must be UTF-8"));
     let base = Path::new(env!("CARGO_TARGET_TMPDIR")).join("adjoint_m4");
     std::fs::create_dir_all(&base).unwrap();
     let rcpath = base.join(format!("{id}.json"));

@@ -159,6 +159,12 @@ jobs:
         run: cargo test --manifest-path rust/Cargo.toml --locked -p earthsci-integrator --no-default-features --test zarr_output
       - name: In-memory WebAssembly build
         run: cargo check --manifest-path rust/Cargo.toml --locked -p earthsci-integrator --no-default-features --target wasm32-unknown-unknown
+      # D248: plans with grouped subcycles (one in lock-step batches) run
+      # under WebAssembly in Node (the runner's own), on one thread, and
+      # write the states of the native runs with the math functions
+      # WebAssembly links, byte for byte.
+      - name: Grouped subcycles under WebAssembly
+        run: tests/wasm/check.sh "$(mktemp -d)"
       - name: Stream the shared fixture with run_plan
         run: |
           fixture="$(mktemp -d)"

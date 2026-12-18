@@ -1,0 +1,20 @@
+# The C math functions from `libm`, Rust's port of musl's math library, which
+# is what the Rust standard library links for them on wasm32 (through
+# compiler-builtins), built as a library to preload into a native run in
+# place of the C library's (`LD_PRELOAD`, Linux). A native run with it is the
+# WebAssembly run bit for bit (D248), which tests/wasm/check.sh checks.
+[package]
+name = "rustlibm"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "AGPL-3.0-only"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+libm = "0.2.16"
+
+# Not part of the runtime's workspace (rust/).
+[workspace]
