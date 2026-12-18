@@ -1,0 +1,42 @@
+{
+  "esm_integrator": "0.1.0",
+  "description": "D250: two leaves whose documents read the parameter observeds Params.k and Params.m, which the plan keeps, and Params.g, which reads the map target Params.s and is not kept.",
+  "model": "model.esm",
+  "operators": {
+    "du": {
+      "select": {
+        "components": "U"
+      }
+    },
+    "dv": {
+      "select": {
+        "components": "V"
+      }
+    },
+    "lag": {
+      "map": {
+        "Params.s": "Params.w"
+      }
+    }
+  },
+  "step": {
+    "dt": 0.25
+  },
+  "schedule": {
+    "sequence": [
+      {
+        "leaf": "du",
+        "alg": "ForwardEuler",
+        "dt": "step"
+      },
+      {
+        "leaf": "dv",
+        "alg": "ForwardEuler",
+        "dt": "step"
+      },
+      {
+        "map": "lag"
+      }
+    ]
+  }
+}

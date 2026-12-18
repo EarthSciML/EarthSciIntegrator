@@ -514,6 +514,8 @@ pub struct ForcingTimeline {
     /// The run's array parameters: the programs of the plan's documents,
     /// whose run-time slots take values set between runs (D218).
     inputs: Arc<ArrayInputsRegistry>,
+    /// The plan's kept document (spec/plan.md §6.12, D250), once built.
+    kept: Arc<std::sync::OnceLock<Arc<crate::planned::Kept>>>,
 }
 
 /// The programs of a plan's documents, and the array parameters a solve
@@ -532,7 +534,19 @@ impl ForcingTimeline {
             epochs: vec![Forcing::empty()],
             at_boundary: vec![Forcing::empty()],
             inputs: Arc::default(),
+            kept: Arc::default(),
         }
+    }
+
+    /// The plan's kept document (spec/plan.md §6.12), once it is built.
+    pub(crate) fn kept(&self) -> Option<&Arc<crate::planned::Kept>> {
+        self.kept.get()
+    }
+
+    /// Sets the plan's kept document, before any document that reads it
+    /// is built.
+    pub(crate) fn set_kept(&self, kept: Arc<crate::planned::Kept>) {
+        let _ = self.kept.set(kept);
     }
 
     /// Takes `prog`, a program of one of the plan's documents, among those
@@ -660,6 +674,7 @@ impl ForcingTimeline {
             epochs,
             at_boundary,
             inputs: Arc::default(),
+            kept: Arc::default(),
         }
     }
 

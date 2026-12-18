@@ -148,14 +148,18 @@ struct PlanDocs<'a> {
     parsed: RefCell<HashMap<String, Arc<Value>>>,
     /// The compiler of every program built from the plan's documents.
     compiler: Compiler,
+    /// The plan's kept observeds (spec/plan.md §6.12), whose slots the
+    /// data layer does not fill.
+    kept: BTreeSet<String>,
 }
 
 impl<'a> PlanDocs<'a> {
-    fn new(src: PlanFiles<'a>, compiler: Compiler) -> Self {
+    fn new(src: PlanFiles<'a>, compiler: Compiler, kept: BTreeSet<String>) -> Self {
         PlanDocs {
             src,
             parsed: RefCell::new(HashMap::new()),
             compiler,
+            kept,
         }
     }
 
@@ -264,7 +268,7 @@ impl<'a> PlanDocs<'a> {
             .iter()
             .any(|slot| slot.kind != SlotKind::ArrayParameter)
         {
-            register_forcing_slots(&prog, &index_set_sizes(&doc), forcing, slots)?;
+            register_forcing_slots(&prog, &index_set_sizes(&doc), forcing, &self.kept, slots)?;
         }
         Ok(prog)
     }
@@ -421,6 +425,131 @@ type Remap = (Vec<(usize, usize, usize)>, usize);
 pub(crate) struct ArrayInputs {
     slots: Vec<(usize, Range<usize>)>,
     cache: Mutex<Option<(u64, ForcingSet)>>,
+    /// The kept observeds' values, when the document reads some from the
+    /// kept document (spec/plan.md §6.12, D250).
+    kept: Option<Arc<Kept>>,
+}
+
+/// A kept forcing set: the base set's id, the kept program's epoch, the
+/// bits of the parameters it read, and the set with the kept buffers.
+type KeptEntry = (u64, u64, Vec<u64>, Arc<Forcing>);
+
+/// The kept document of a plan (spec/plan.md §6.12, D250) and its values:
+/// one buffer per kept observed, which every document that reads it takes
+/// in its forcing slot of the same name.
+///
+/// The kept observeds read no state, no `t`, no data and no parameter a
+/// node changes, so their values are a function of the scalar parameters
+/// the document reads, bit for bit, and of its array parameters' values:
+/// they are evaluated again only when one of those changes, which a key of
+/// the parameters' bits and the epoch of the kept program's own forcing
+/// set (which changes when an array parameter is set) detects.
+pub(crate) struct Kept {
+    names: Vec<String>,
+    prog: Arc<Program>,
+    p_index: Vec<ParamSource>,
+    /// The indices in `p` of the scalar parameters its equations read: the
+    /// only ones whose change can change a kept value.
+    watch: Vec<usize>,
+    array_inputs: Arc<ArrayInputs>,
+    /// Each kept observed's block in the program's output.
+    blocks: Vec<(usize, usize)>,
+    /// The state it is evaluated at: it reads none.
+    u: Vec<f64>,
+    t: f64,
+    /// The last few evaluations: the base forcing's id, the kept program's
+    /// forcing epoch, the parameters' bits, and the base forcing with the
+    /// kept buffers added.
+    cache: Mutex<Vec<KeptEntry>>,
+}
+
+impl std::fmt::Debug for Kept {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Kept").field("names", &self.names).finish()
+    }
+}
+
+impl Kept {
+    fn new(
+        doc: Document,
+        names: Vec<String>,
+        reads: &BTreeSet<String>,
+        n: usize,
+        t: f64,
+    ) -> Result<Kept, String> {
+        let watch = doc
+            .prog
+            .program()
+            .parameters()
+            .iter()
+            .zip(&doc.p_index)
+            .filter_map(|(ps, src)| match src {
+                ParamSource::P(k) if reads.contains(&ps.name) => Some(*k),
+                _ => None,
+            })
+            .collect();
+        let blocks = (1..=names.len())
+            .map(|k| {
+                let x = earthsci_integrator_planner::algebraic::frozen_state(k);
+                doc.prog
+                    .block_range(&x)
+                    .ok_or_else(|| format!("the kept document has no {x}"))
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(Kept {
+            names,
+            prog: doc.prog,
+            p_index: doc.p_index,
+            watch,
+            array_inputs: doc.array_inputs,
+            blocks,
+            u: vec![0.0; n],
+            t,
+            cache: Mutex::new(Vec::new()),
+        })
+    }
+
+    /// Whether `name` is a kept observed.
+    pub(crate) fn has(&self, name: &str) -> bool {
+        self.names.iter().any(|n| n == name)
+    }
+
+    /// `base` with the kept observeds' buffers at the parameters `p` (the
+    /// plan's order) added.
+    fn extend(&self, base: &Forcing, p: &[f64]) -> Result<Arc<Forcing>, String> {
+        let fs = self.array_inputs.forcing_set(&self.prog, base, p)?;
+        let epoch = fs.epoch();
+        let bits: Vec<u64> = self.watch.iter().map(|&k| p[k].to_bits()).collect();
+        let mut cache = self.cache.lock().expect("kept values");
+        if let Some((_, _, _, f)) = cache
+            .iter()
+            .find(|(b, e, k, _)| *b == base.id() && *e == epoch && *k == bits)
+        {
+            return Ok(f.clone());
+        }
+        let pv = |i: usize| match self.p_index[i] {
+            ParamSource::P(k) => p[k],
+            ParamSource::Fixed(x) => x,
+        };
+        let values: Vec<Arc<[f64]>> = eval_profile::time("kept", || {
+            eval_state(&self.prog, &self.u, pv, self.t, &fs, &[], |du| {
+                self.blocks
+                    .iter()
+                    .map(|&(off, len)| Arc::from(&du[off..off + len]))
+                    .collect()
+            })
+        })?;
+        let mut bufs = base.bufs().clone();
+        for (n, v) in self.names.iter().zip(values) {
+            bufs.insert(n.clone(), v);
+        }
+        let f = Arc::new(Forcing::new(bufs));
+        if cache.len() >= 8 {
+            cache.remove(0);
+        }
+        cache.push((base.id(), epoch, bits, f.clone()));
+        Ok(f)
+    }
 }
 
 /// A scoped leaf's array parameters are fixed across all its units and stages.
@@ -446,7 +575,7 @@ impl Drop for ArrayInputGuard {
 }
 
 impl ArrayInputs {
-    fn new(prog: &RhsProgram, params: &[String]) -> Self {
+    fn new(prog: &RhsProgram, params: &[String], kept: Option<&Arc<Kept>>) -> Self {
         let slots = prog
             .forcing_slots()
             .iter()
@@ -458,9 +587,13 @@ impl ArrayInputs {
                 Some((i, increment_range(params, &slot.name, slot.len())?))
             })
             .collect();
+        let kept = kept
+            .filter(|k| prog.forcing_slots().iter().any(|s| k.has(&s.name)))
+            .cloned();
         Self {
             slots,
             cache: Mutex::new(None),
+            kept,
         }
     }
 
@@ -470,7 +603,10 @@ impl ArrayInputs {
         forcing: &Forcing,
         p: &[f64],
     ) -> Result<ForcingSet, String> {
-        let base = prog.forcing_set(forcing)?;
+        let base = match &self.kept {
+            Some(k) => prog.forcing_set(&*k.extend(forcing, p)?)?,
+            None => prog.forcing_set(forcing)?,
+        };
         if self.slots.is_empty() {
             return Ok(base);
         }
@@ -1042,20 +1178,21 @@ impl Document {
                 )),
             })
             .collect::<Result<Vec<_>, _>>()?;
-        // §8.4.1: every forcing slot is a data-fed parameter of the plan.
+        // §8.4.1: every forcing slot is a data-fed parameter of the plan,
+        // or a kept observed (spec/plan.md §6.12).
         let prog = Program::from_program(prog, dofs)?;
-        if let Some(slot) = prog
-            .program()
-            .forcing_slots()
-            .iter()
-            .find(|s| s.kind != SlotKind::ArrayParameter && !forcing.contains_key(&s.name))
-        {
+        let kept = timeline.kept();
+        if let Some(slot) = prog.program().forcing_slots().iter().find(|s| {
+            s.kind != SlotKind::ArrayParameter
+                && !forcing.contains_key(&s.name)
+                && !kept.is_some_and(|k| k.has(&s.name))
+        }) {
             return Err(format!(
                 "its forcing slot {} is not a data-fed parameter of the plan's forcing",
                 slot.name
             ));
         }
-        let array_inputs = Arc::new(ArrayInputs::new(prog.program(), params));
+        let array_inputs = Arc::new(ArrayInputs::new(prog.program(), params, kept));
         let prog = Arc::new(prog);
         timeline.register(&prog);
         Ok(Document {
@@ -1251,7 +1388,9 @@ impl Document {
             ParamSource::Fixed(x) => x,
         };
         eval_profile::time(&self.label, || {
-            let fs = self.prog.forcing_set(self.timeline.at(t))?;
+            let fs = self
+                .array_inputs
+                .forcing_set(&self.prog, self.timeline.at(t), p)?;
             eval_state(&self.prog, u, pv, t, &fs, extra, g)
         })
     }
@@ -2966,7 +3105,31 @@ fn load_plan_from<T: Scalar>(
     } else {
         src.with_array_inputs()
     };
-    let files = PlanDocs::new(src, data.compiler.unwrap_or(Compiler::Native));
+    // §6.12 (D250): the kept observeds and their document.
+    let kept_names: Vec<String> = plan
+        .get("kept")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_string)
+        .collect();
+    let kept_path = plan["derived"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .find(|(_, d)| d["kind"].as_str() == Some("kept"))
+        .map(|(path, _)| path.clone());
+    if kept_names.is_empty() != kept_path.is_none() {
+        return Err(cfg(
+            "plan.json: kept observeds without a kept document, or a kept document without kept observeds".into(),
+        ));
+    }
+    let files = PlanDocs::new(
+        src,
+        data.compiler.unwrap_or(Compiler::Native),
+        kept_names.iter().cloned().collect(),
+    );
     let mut names = Vec::new();
     schedule_operators(&plan["schedule"], &mut names);
     // A plan with no right-hand-side or residual document has the state
@@ -3221,7 +3384,7 @@ fn load_plan_from<T: Scalar>(
             progs.push((tp, path));
         }
         for (prog, path) in progs {
-            register_forcing_slots(prog, &sizes, &forcing, &mut slots)
+            register_forcing_slots(prog, &sizes, &forcing, &files.kept, &mut slots)
                 .map_err(|e| refuse(name, path, e))?;
         }
         // The sampled observeds can be the only readers of a data slot.
@@ -3310,7 +3473,7 @@ fn load_plan_from<T: Scalar>(
             let (prob, prog) = files
                 .build_json(&with_state_anchor(&doc), path, tspan)
                 .map_err(what)?;
-            register_forcing_slots(&prog, &index_set_sizes(&doc), &forcing, &mut slots)
+            register_forcing_slots(&prog, &index_set_sizes(&doc), &forcing, &files.kept, &mut slots)
                 .map_err(what)?;
             let this = program_dofs(&prog, |n| n == anchor);
             new_model(path, &prob, &prog, this, index_set_sizes(&doc)).map_err(what)?
@@ -3374,6 +3537,37 @@ fn load_plan_from<T: Scalar>(
     // A solve's scales are read from its residual document's defaults
     // (spec/methods.md §15.1), not from the run-time slots.
     fix_scales(&plan["schedule"], &timeline);
+    // §6.12 (D250): the kept document, before every document that reads it.
+    if let Some(path) = &kept_path {
+        let what = |e: String| cfg(format!("the kept document {path}: {e}"));
+        // The names its equations read: the parameters a kept value can
+        // depend on are among them.
+        let mut reads = BTreeSet::new();
+        fn equations(c: &Value, out: &mut BTreeSet<String>) {
+            for eq in c["equations"].as_array().into_iter().flatten() {
+                earthsci_integrator_planner::operator_refs::for_each_read_string(eq, &mut |s| {
+                    out.insert(s.to_string());
+                });
+            }
+            for s in c["subsystems"].as_object().into_iter().flatten() {
+                equations(s.1, out);
+            }
+        }
+        for c in files.doc(path).map_err(what)?["models"]
+            .as_object()
+            .into_iter()
+            .flatten()
+        {
+            equations(c.1, &mut reads);
+        }
+        let (_, prog) = files.build_program(path, tspan).map_err(what)?;
+        files.forget(path);
+        let mut doc =
+            Document::new(prog, &m.dofs, &m.params, &forcing, timeline.clone()).map_err(what)?;
+        doc.label = "kept".into();
+        let kept = Kept::new(doc, kept_names, &reads, m.u0.len(), tspan.0).map_err(what)?;
+        timeline.set_kept(Arc::new(kept));
+    }
     // D218: the initial state with other defaults, from the first
     // operator's right-hand-side document.
     let (path, text) = match src {
@@ -4196,10 +4390,13 @@ fn register_forcing_slots(
     prog: &RhsProgram,
     sizes: &BTreeMap<String, usize>,
     forcing: &BTreeMap<String, PlanForcing>,
+    kept: &BTreeSet<String>,
     slots: &mut BTreeMap<String, earthsci_ast::ForcingSlot>,
 ) -> Result<(), String> {
     for slot in prog.forcing_slots() {
-        if slot.kind == SlotKind::ArrayParameter {
+        // A kept observed's slot is filled from the kept document
+        // (spec/plan.md §6.12), not by the data layer.
+        if slot.kind == SlotKind::ArrayParameter || kept.contains(&slot.name) {
             continue;
         }
         let planned = forcing.get(&slot.name).ok_or_else(|| {
@@ -5960,7 +6157,11 @@ mod tests {
             }
         });
         let source = BTreeMap::from([("limit.esm".into(), serde_json::to_vec(&doc).unwrap())]);
-        let files = PlanDocs::new(PlanFiles::Memory(&source, false), Compiler::Native);
+        let files = PlanDocs::new(
+            PlanFiles::Memory(&source, false),
+            Compiler::Native,
+            BTreeSet::new(),
+        );
         let layout = Dofs::from_shapes([("Z.x".into(), vec![2])]);
         let frozen = PlannedFrozen::load(
             &files,
@@ -6391,7 +6592,11 @@ mod tests {
                 ]}}
         });
         let files = BTreeMap::from([("jac.esm".into(), serde_json::to_vec(&doc).unwrap())]);
-        let files = PlanDocs::new(PlanFiles::Memory(&files, true), Compiler::Native);
+        let files = PlanDocs::new(
+            PlanFiles::Memory(&files, true),
+            Compiler::Native,
+            BTreeSet::new(),
+        );
         let names = vec!["M.h".to_owned()];
         let (array, promoted) = files
             .build_split_jacobian("jac.esm", (0.0, 4.0), &names)
@@ -6548,6 +6753,9 @@ mod xla_lowering {
             }
             if !self.array_inputs.slots.is_empty() {
                 return Err("array parameters fed from p".into());
+            }
+            if self.array_inputs.kept.is_some() {
+                return Err("kept observeds (spec/plan.md §6.12)".into());
             }
             let prog = self.prog.program();
             if prog.compiler() != earthsci_ast::Compiler::Xla {

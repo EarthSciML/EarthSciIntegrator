@@ -109,7 +109,10 @@ struct LaneDoc
     lock::ReentrantLock
 end
 
-function LaneDoc(lp, L::Int, pnames::Vector{String}, species::Vector{String}, layout::DofLayout, ncells::Int, what)
+function LaneDoc(
+        lp, L::Int, pnames::Vector{String}, species::Vector{String}, layout::DofLayout, ncells::Int, what;
+        kept::Union{Nothing, KeptValues} = nothing
+    )
     lay = EarthSciAST.lane_layout(lp)
     isempty(lay.aux) || throw(ConfigError("$what: its lane program has auxiliary blocks $(join((b.name for b in lay.aux), ", ")), which a leaf's lane pool does not fill"))
     pindex = Dict(n => i for (i, n) in enumerate(pnames))
@@ -132,11 +135,11 @@ function LaneDoc(lp, L::Int, pnames::Vector{String}, species::Vector{String}, la
             push!(fill, (b.offset, 0, layout.offset[b.name] + 1))
         end
     end
-    empty = all(s -> s.kind === :array_parameter, EarthSciAST.forcing_slots(lp)) ? EarthSciAST.default_forcing_set(lp) : nothing
+    empty = reads_data(lp, kept) ? nothing : EarthSciAST.default_forcing_set(lp)
     # The first workspace fixes the pool's element type.
     w = LaneWork(lp, lay.n_u, lay.n_aux, length(pidx), L)
     return LaneDoc(
-        lp, L, pidx, ArrayInputs(lp, pnames), fill, lay.n_u, lay.n_aux, offsets, LaneWork[w], empty, Dict{NTuple{2, Int}, EarthSciAST.ForcingSet}(),
+        lp, L, pidx, ArrayInputs(lp, pnames; kept), fill, lay.n_u, lay.n_aux, offsets, LaneWork[w], empty, Dict{NTuple{2, Int}, EarthSciAST.ForcingSet}(),
         ReentrantLock()
     )
 end
@@ -282,7 +285,7 @@ function lane_ops(op::PlannedOperator, species::Vector{String}, capacity::Int, p
     sets = String[String(s) for s in sets]
     what(kind) = "operator '$(op.name)': derived/$(op.name).$kind.esm"
     build(d, kind) = try
-        LaneDoc(lane_program(d, sets, capacity), capacity, pnames, species, L, ncells, what(kind))
+        LaneDoc(lane_program(d, sets, capacity), capacity, pnames, species, L, ncells, what(kind); kept = op.rhs.array_inputs.kept)
     catch e
         e isa InterruptException && rethrow()
         e isa ConfigError && rethrow()
