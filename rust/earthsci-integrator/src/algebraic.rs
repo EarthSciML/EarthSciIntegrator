@@ -1324,6 +1324,9 @@ impl Team<'_> {
         let sets = &self.team.sets;
         let f = &f;
         let profile = crate::profile::context();
+        // D251: the invocation's invariant values on every thread.
+        let invariants = crate::planned::InvariantScope::current();
+        let invariants = &invariants;
         std::thread::scope(|s| {
             let handles: Vec<_> = parts
                 .into_iter()
@@ -1332,6 +1335,7 @@ impl Team<'_> {
                     crate::count_thread_start();
                     s.spawn(move || {
                         let _profile = crate::profile::enter(profile);
+                        let _invariants = invariants.as_ref().map(|i| i.enter());
                         let _scope = crate::planned::CellScope::enter(sets.clone(), at);
                         let r = f(&pos, &dofs);
                         (pos, r)
@@ -2762,6 +2766,11 @@ pub fn run_solve<T: Scalar>(
     // start serves an attempt's first iterate when projecting it onto the
     // box changes nothing.
     let mut evals = Evals::default();
+    // D251: the invariant observeds of the operators' documents, once per
+    // invocation, at the state the invocation holds.
+    let _invariants =
+        crate::planned::enter_invariants(r.ops, &r.state(warm), &r.state_f64(warm), p, r.t)
+            .map_err(|e| Error::Run(format!("solve: the invariant documents: {e}")))?;
     let bounds = |pv: &[f64], evals: &mut Evals| -> Result<BoxScale, Error> {
         let obs: Observed = match &info.frozen {
             Some(Frozen(f)) => {

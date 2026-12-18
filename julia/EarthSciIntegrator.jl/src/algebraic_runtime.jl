@@ -1524,6 +1524,33 @@ function _relax_report!(last, reported, evals, ops, F, dofs, u, vals, zstart, p,
 end
 
 """
+    with_invariants(f, ops, info, u, p, t)
+
+`f()` with the invariant values of the operators `ops` (spec/plan.md §6.13,
+D251) evaluated once, at the solve's state `u`, parameters `p` and time `t`,
+and given to their residual and frozen residual documents for every
+evaluation `f` makes (spec/operator-interface.md §8.8).
+"""
+function with_invariants(f, ops, info::AlgebraicInfo, u, p, t)
+    invs = InvariantDoc[]
+    for op in ops
+        r = op isa PlannedOperator ? op.rhs : nothing
+        r isa PlanDocument && r.array_inputs.invariant !== nothing && push!(invs, r.array_inputs.invariant)
+    end
+    F = info.frozen
+    F isa FrozenDocs && F.resid.array_inputs.invariant !== nothing && push!(invs, F.resid.array_inputs.invariant)
+    isempty(invs) && return f()
+    outer = get(task_local_storage(), :esi_invariant_values, nothing)
+    scope = outer === nothing ? IdDict{Any, Any}() : copy(outer)
+    for inv in unique(invs)
+        inv.F === nothing && throw(ConfigError("the invariant document of '$(inv.op)' is evaluated before it is bound"))
+        inv.evaluations += 1
+        scope[inv] = (frozen_values(inv.F, u, p, t), Dict{Tuple{UInt64, UInt64}, Any}(), ReentrantLock())
+    end
+    return task_local_storage(f, :esi_invariant_values, scope)
+end
+
+"""
     run_solve(ops, info, u, p, t, m, warm, initial, pnames) -> SolveOutcome
 
 A solve with its `recover` ladder (§15.7) and, at convergence, the active set
@@ -1532,6 +1559,12 @@ A solve with its `recover` ladder (§15.7) and, at convergence, the active set
 unknowns (`revert_warm_start`).
 """
 function run_solve(ops, info::AlgebraicInfo, u, p, t, m::SolveMethod, warm, initial, pnames; id = "", cells = nothing)
+    return with_invariants(ops, info, u, p, t) do
+        _run_solve(ops, info, u, p, t, m, warm, initial, pnames; id, cells)
+    end
+end
+
+function _run_solve(ops, info::AlgebraicInfo, u, p, t, m::SolveMethod, warm, initial, pnames; id = "", cells = nothing)
     # Referenced bounds and scales are evaluated once per invocation (D125),
     # and again from the scaled parameters after a scale_param action (§15.7).
     # D245: the invocation's whole-domain evaluations; the one at the warm

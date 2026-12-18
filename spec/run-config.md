@@ -363,6 +363,7 @@ The two backends take the same steps with the same methods. Their results agree 
 `passes` switches the planner's optimization passes, each by name: `true` runs it, `false` does not, and a pass not named runs (D250). A pass changes how a plan computes, never what: a plan made with a pass and one made without it give the same bits, so the switch exists to measure a pass and to run without it. The passes:
 
 - `kept_observeds` (spec/plan.md §6.12): the observeds that depend on parameters only are evaluated once, in the plan's kept document, and the other documents read them.
+- `solve_invariants` (spec/plan.md §6.13, D251): the observeds of a solved algebraic operator's residual documents that read none of its unknowns are evaluated once per invocation of a `solve` node, in the operator's invariant document, and those documents read them.
 
 ## 8. Rules the planner checks
 

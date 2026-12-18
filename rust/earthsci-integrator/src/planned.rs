@@ -428,6 +428,12 @@ pub(crate) struct ArrayInputs {
     /// The kept observeds' values, when the document reads some from the
     /// kept document (spec/plan.md §6.12, D250).
     kept: Option<Arc<Kept>>,
+    /// Its operator's invariant document, when it reads one of its
+    /// observeds (spec/plan.md §6.13, D251), and whether it is evaluated at
+    /// the `f64` state (a frozen document).
+    /// The invariant document whose observeds it reads, whether at the
+    /// `f64` state, and (slot, observed's position) of each such slot.
+    invariant: Option<InvariantReads>,
 }
 
 /// A base forcing's id, the generation of the kept values, and that forcing
@@ -662,6 +668,252 @@ impl Kept {
     }
 }
 
+/// An algebraic operator's invariant document (spec/plan.md §6.13, D251):
+/// the observeds of its residual and frozen residual documents that read
+/// none of its unknowns and no parameter its solves' recovery scales, which
+/// hold one value over an invocation of a `solve` node. A solve evaluates
+/// the document once at its start ([`enter_invariants`]), and the readers
+/// take each observed's buffer in their forcing slot of the same name.
+pub(crate) struct Invariant {
+    names: Vec<String>,
+    doc: Document,
+    /// Each invariant observed's block in the document's output.
+    blocks: Vec<(usize, usize)>,
+    evaluations: std::sync::atomic::AtomicUsize,
+    /// Per base forcing, the base with a zero buffer for each invariant
+    /// observed: the readers' forcing sets are built from it once, and an
+    /// invocation replaces those slots only.
+    placeholders: Mutex<Vec<(u64, Arc<Forcing>)>>,
+}
+
+impl std::fmt::Debug for Invariant {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Invariant")
+            .field("names", &self.names)
+            .finish()
+    }
+}
+
+impl Invariant {
+    fn new(doc: Document, names: Vec<String>) -> Result<Invariant, String> {
+        let blocks = (1..=names.len())
+            .map(|k| {
+                let x = earthsci_integrator_planner::algebraic::frozen_state(k);
+                doc.prog
+                    .block_range(&x)
+                    .ok_or_else(|| format!("the invariant document has no {x}"))
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(Invariant {
+            names,
+            doc,
+            blocks,
+            evaluations: std::sync::atomic::AtomicUsize::new(0),
+            placeholders: Mutex::new(Vec::new()),
+        })
+    }
+
+    /// `base` with a zero buffer for each invariant observed.
+    fn placeholder(&self, base: &Forcing) -> Arc<Forcing> {
+        let mut cache = self.placeholders.lock().expect("invariant placeholders");
+        if let Some((_, f)) = cache.iter().find(|(b, _)| *b == base.id()) {
+            return Arc::clone(f);
+        }
+        let mut bufs = base.bufs().clone();
+        for (n, &(_, len)) in self.names.iter().zip(&self.blocks) {
+            bufs.insert(n.clone(), Arc::from(vec![0.0; len]));
+        }
+        let f = Arc::new(Forcing::new(bufs));
+        if cache.len() >= 8 {
+            cache.remove(0);
+        }
+        cache.push((base.id(), Arc::clone(&f)));
+        f
+    }
+
+    /// Whether `name` is one of its observeds.
+    fn has(&self, name: &str) -> bool {
+        self.names.iter().any(|n| n == name)
+    }
+
+    /// How many solve invocations have evaluated the document.
+    fn evaluations(&self) -> usize {
+        self.evaluations.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The observeds' values at the model state `x`, the parameters `p` and
+    /// the time `t`: inside a [`CellScope`] at the scope's cells (the other
+    /// elements unspecified), as the readers in that scope read them.
+    fn values<T: Scalar>(&self, x: &[T], p: &[f64], t: f64) -> Result<Vec<Arc<[f64]>>, String> {
+        self.doc.eval(x, p, t, |du| {
+            self.blocks
+                .iter()
+                .map(|&(off, len)| Arc::from(&du[off..off + len]))
+                .collect()
+        })
+    }
+}
+
+/// How many times the invariant documents of the operators `ops` have
+/// been evaluated (spec/plan.md §6.13), for tests.
+#[doc(hidden)]
+pub fn invariant_evaluations<T: Scalar>(ops: &[Arc<dyn crate::operator::Operator<T>>]) -> usize {
+    ops.iter()
+        .filter_map(|op| {
+            op.as_any()
+                .and_then(|a| a.downcast_ref::<PlannedOperator>())
+                .and_then(|o| o.invariant.as_ref())
+        })
+        .map(|i| i.evaluations())
+        .sum()
+}
+
+/// The invariant document a program reads, whether at the `f64` state, and
+/// (slot, observed's position) of each slot it reads.
+type InvariantReads = (Arc<Invariant>, bool, Vec<(usize, usize)>);
+
+/// One solve invocation's invariant values (D251), and its readers'
+/// forcing sets with them in place: per base set and state type.
+struct InvariantEntry {
+    id: usize,
+    /// At the solve's state in its scalar type, as the operator's
+    /// right-hand-side document reads it, and in `f64`, as the frozen
+    /// documents read it (the same evaluation when the type is `f64`).
+    values: Vec<Arc<[f64]>>,
+    values_f64: Vec<Arc<[f64]>>,
+    sets: Mutex<Vec<(u64, bool, ForcingSet)>>,
+}
+
+impl InvariantEntry {
+    /// `base` with the buffers of `slots` (slot, invariant observed's
+    /// position) replaced by the invocation's values: at the `f64` state
+    /// when `f64_state`.
+    fn set(
+        &self,
+        base: &ForcingSet,
+        f64_state: bool,
+        slots: &[(usize, usize)],
+    ) -> Result<ForcingSet, String> {
+        let mut cache = self.sets.lock().expect("invariant forcing sets");
+        if let Some((_, _, fs)) = cache
+            .iter()
+            .find(|(e, s, _)| *e == base.epoch() && *s == f64_state)
+        {
+            return Ok(fs.clone());
+        }
+        let values = if f64_state {
+            &self.values_f64
+        } else {
+            &self.values
+        };
+        let mut fs = base.clone();
+        for &(slot, k) in slots {
+            fs = fs
+                .replace(slot, Arc::clone(&values[k]))
+                .map_err(|e| e.to_string())?;
+        }
+        if cache.len() >= 8 {
+            cache.remove(0);
+        }
+        cache.push((base.epoch(), f64_state, fs.clone()));
+        Ok(fs)
+    }
+}
+
+/// The invariant values of the solve invocations the calling thread is
+/// making (D251). A solve enters one at its start, and the threads it
+/// evaluates on enter the same.
+#[derive(Clone, Default)]
+pub(crate) struct InvariantScope(Arc<Vec<Arc<InvariantEntry>>>);
+
+thread_local! {
+    static INVARIANTS: RefCell<Option<InvariantScope>> = const { RefCell::new(None) };
+}
+
+/// Restores the thread's previous [`InvariantScope`] when dropped.
+pub(crate) struct InvariantGuard(Option<InvariantScope>);
+
+impl Drop for InvariantGuard {
+    fn drop(&mut self) {
+        INVARIANTS.with(|c| c.replace(self.0.take()));
+    }
+}
+
+impl InvariantScope {
+    /// The calling thread's scope.
+    pub(crate) fn current() -> Option<InvariantScope> {
+        INVARIANTS.with(|c| c.borrow().clone())
+    }
+
+    /// Makes this the calling thread's scope until the guard is dropped.
+    pub(crate) fn enter(&self) -> InvariantGuard {
+        InvariantGuard(INVARIANTS.with(|c| c.replace(Some(self.clone()))))
+    }
+}
+
+/// Evaluates the invariant documents of the operators `ops` of a solve at
+/// its state `x` (spec/plan.md §6.13, D251), and makes their values the
+/// calling thread's until the guard is dropped; `None` when no operator
+/// has one. Every evaluation of the operators' readers during the
+/// invocation is at a state that differs from `x` only in the solve's
+/// unknowns, which the invariant observeds do not read, and at parameters
+/// that differ from `p` only in those a `scale_param` action scales, which
+/// they do not read either.
+pub(crate) fn enter_invariants<T: Scalar>(
+    ops: &[Arc<dyn crate::operator::Operator<T>>],
+    x: &[T],
+    x64: &[f64],
+    p: &[f64],
+    t: f64,
+) -> Result<Option<InvariantGuard>, String> {
+    let invs: Vec<&Arc<Invariant>> = ops
+        .iter()
+        .filter_map(|op| {
+            op.as_any()
+                .and_then(|a| a.downcast_ref::<PlannedOperator>())
+                .and_then(|o| o.invariant.as_ref())
+        })
+        .collect();
+    let guard = enter_invariant_docs(&invs, x, x64, p, t)?;
+    for inv in invs {
+        inv.evaluations
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    Ok(guard)
+}
+
+/// [`enter_invariants`] of the invariant documents `invs`.
+fn enter_invariant_docs<T: Scalar>(
+    invs: &[&Arc<Invariant>],
+    x: &[T],
+    x64: &[f64],
+    p: &[f64],
+    t: f64,
+) -> Result<Option<InvariantGuard>, String> {
+    let mut entries: Vec<Arc<InvariantEntry>> = InvariantScope::current()
+        .map(|s| s.0.iter().cloned().collect())
+        .unwrap_or_default();
+    let mut any = false;
+    for &inv in invs {
+        let id = Arc::as_ptr(inv) as usize;
+        let values = inv.values(x, p, t)?;
+        let values_f64 = if T::NAME == "f64" {
+            values.clone()
+        } else {
+            inv.values(x64, p, t)?
+        };
+        entries.retain(|e| e.id != id);
+        entries.push(Arc::new(InvariantEntry {
+            id,
+            values,
+            values_f64,
+            sets: Mutex::new(Vec::new()),
+        }));
+        any = true;
+    }
+    Ok(any.then(|| InvariantScope(Arc::new(entries)).enter()))
+}
+
 /// A scoped leaf's array parameters are fixed across all its units and stages.
 #[derive(Clone, Default)]
 pub(crate) struct ScopedArrayInputs(Arc<Mutex<HashMap<u64, ForcingSet>>>);
@@ -685,7 +937,12 @@ impl Drop for ArrayInputGuard {
 }
 
 impl ArrayInputs {
-    fn new(prog: &RhsProgram, params: &[String], kept: Option<&Arc<Kept>>) -> Self {
+    fn new(
+        prog: &RhsProgram,
+        params: &[String],
+        kept: Option<&Arc<Kept>>,
+        invariant: Option<(&Arc<Invariant>, bool)>,
+    ) -> Self {
         let slots = prog
             .forcing_slots()
             .iter()
@@ -700,14 +957,53 @@ impl ArrayInputs {
         let kept = kept
             .filter(|k| prog.forcing_slots().iter().any(|s| k.has(&s.name)))
             .cloned();
+        let invariant = invariant
+            .map(|(inv, f64_state)| {
+                let slots: Vec<(usize, usize)> = prog
+                    .forcing_slots()
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(k, s)| {
+                        inv.names.iter().position(|n| *n == s.name).map(|i| (k, i))
+                    })
+                    .collect();
+                (Arc::clone(inv), f64_state, slots)
+            })
+            .filter(|(_, _, slots)| !slots.is_empty());
         Self {
             slots,
             cache: Mutex::new(None),
             kept,
+            invariant,
         }
     }
 
     pub(crate) fn forcing_set(
+        &self,
+        prog: &Program,
+        forcing: &Forcing,
+        p: &[f64],
+    ) -> Result<ForcingSet, String> {
+        let Some((inv, f64_state, slots)) = &self.invariant else {
+            return self.forcing_set_base(prog, forcing, p);
+        };
+        // §6.13 (D251): the invariant values of the solve the thread is in.
+        let id = Arc::as_ptr(inv) as usize;
+        let outside = || {
+            format!(
+                "it reads the invariant observeds of {} outside a solve (spec/plan.md §6.13)",
+                inv.doc.label
+            )
+        };
+        let scope = InvariantScope::current().ok_or_else(outside)?;
+        let entry = scope.0.iter().find(|e| e.id == id).ok_or_else(outside)?;
+        // The set with placeholders is the same over invocations, so the
+        // caches keyed by it stay warm; an invocation replaces its slots.
+        let base = self.forcing_set_base(prog, &inv.placeholder(forcing), p)?;
+        entry.set(&base, *f64_state, slots)
+    }
+
+    fn forcing_set_base(
         &self,
         prog: &Program,
         forcing: &Forcing,
@@ -1270,6 +1566,20 @@ impl Document {
         forcing: &BTreeMap<String, PlanForcing>,
         timeline: Arc<ForcingTimeline>,
     ) -> Result<Document, String> {
+        Self::reading(prog, dofs, params, forcing, timeline, None)
+    }
+
+    /// [`Document::new`] of a document that reads the invariant observeds
+    /// of `invariant` (spec/plan.md §6.13, D251) in its forcing slots of
+    /// their names.
+    fn reading(
+        prog: RhsProgram,
+        dofs: &Dofs,
+        params: &[String],
+        forcing: &BTreeMap<String, PlanForcing>,
+        timeline: Arc<ForcingTimeline>,
+        invariant: Option<(&Arc<Invariant>, bool)>,
+    ) -> Result<Document, String> {
         let p_index = prog
             .parameters()
             .iter()
@@ -1286,20 +1596,22 @@ impl Document {
             })
             .collect::<Result<Vec<_>, _>>()?;
         // §8.4.1: every forcing slot is a data-fed parameter of the plan,
-        // or a kept observed (spec/plan.md §6.12).
+        // a kept observed (spec/plan.md §6.12) or an invariant observed of
+        // its operator (§6.13).
         let prog = Program::from_program(prog, dofs)?;
         let kept = timeline.kept();
         if let Some(slot) = prog.program().forcing_slots().iter().find(|s| {
             s.kind != SlotKind::ArrayParameter
                 && !forcing.contains_key(&s.name)
                 && !kept.is_some_and(|k| k.has(&s.name))
+                && !invariant.is_some_and(|(i, _)| i.has(&s.name))
         }) {
             return Err(format!(
                 "its forcing slot {} is not a data-fed parameter of the plan's forcing",
                 slot.name
             ));
         }
-        let array_inputs = Arc::new(ArrayInputs::new(prog.program(), params, kept));
+        let array_inputs = Arc::new(ArrayInputs::new(prog.program(), params, kept, invariant));
         let prog = Arc::new(prog);
         timeline.register(&prog);
         Ok(Document {
@@ -1934,6 +2246,9 @@ pub struct PlannedOperator {
     /// The parameter product `<op>.vjp.esm` (spec/plan.md §6.6, M4), when
     /// the plan gives one: `vjp_p` (§8.3).
     vjp: Option<PlannedProduct>,
+    /// An algebraic operator's invariant document (spec/plan.md §6.13,
+    /// D251), when the plan gives one.
+    pub(crate) invariant: Option<Arc<Invariant>>,
     /// The second-order products by kind (`hess_u`, `hess_p`, `ft_vjp_u`,
     /// `ft_vjp_p`; spec/plan.md §6.6, D130), those the plan gives.
     pub(crate) hvp: BTreeMap<String, PlannedHvp>,
@@ -3251,10 +3566,46 @@ fn load_plan_from<T: Scalar>(
             "plan.json: kept observeds without a kept document, or a kept document without kept observeds".into(),
         ));
     }
+    // §6.13 (D251): each solved operator's invariant observeds and
+    // document.
+    let mut invariant_docs: BTreeMap<String, (Vec<String>, String)> = BTreeMap::new();
+    for (path, d) in plan["derived"].as_object().into_iter().flatten() {
+        if d["kind"].as_str() != Some("invariant") {
+            continue;
+        }
+        let op = d["operator"].as_str().unwrap_or_default().to_string();
+        let names: Vec<String> = plan["operators"][op.as_str()]["invariant"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect();
+        if names.is_empty() {
+            return Err(cfg(format!(
+                "plan.json: an invariant document {path} without invariant observeds"
+            )));
+        }
+        invariant_docs.insert(op, (names, path.clone()));
+    }
+    if let Some((op, _)) = plan["operators"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .find(|(o, e)| e.get("invariant").is_some() && !invariant_docs.contains_key(o.as_str()))
+    {
+        return Err(cfg(format!(
+            "plan.json: operator {op} has invariant observeds and no invariant document"
+        )));
+    }
     let files = PlanDocs::new(
         src,
         data.compiler.unwrap_or(Compiler::Native),
-        kept_names.iter().cloned().collect(),
+        kept_names
+            .iter()
+            .chain(invariant_docs.values().flat_map(|(n, _)| n))
+            .cloned()
+            .collect(),
     );
     let mut names = Vec::new();
     schedule_operators(&plan["schedule"], &mut names);
@@ -3693,6 +4044,19 @@ fn load_plan_from<T: Scalar>(
         let kept = Kept::new(doc, kept_names, &reads, m.u0.len(), tspan.0).map_err(what)?;
         timeline.set_kept(Arc::new(kept));
     }
+    // §6.13 (D251): the invariant documents, after the kept document (they
+    // may read kept observeds) and before the documents that read them.
+    let mut invariants: BTreeMap<String, Arc<Invariant>> = BTreeMap::new();
+    for (op, (names, path)) in &invariant_docs {
+        let what = |e: String| cfg(format!("the invariant document {path}: {e}"));
+        let (_, prog) = files.build_program(path, tspan).map_err(what)?;
+        files.forget(path);
+        let mut doc =
+            Document::new(prog, &m.dofs, &m.params, &forcing, timeline.clone()).map_err(what)?;
+        doc.label = profile_name(path);
+        let inv = Invariant::new(doc, names.clone()).map_err(what)?;
+        invariants.insert(op.clone(), Arc::new(inv));
+    }
     // D218: the initial state with other defaults, from the first
     // operator's right-hand-side document.
     let (path, text) = match src {
@@ -3801,8 +4165,19 @@ fn load_plan_from<T: Scalar>(
         if let Some(rp) = docs.get(&(b.name.clone(), "frozen_residual".to_string())) {
             let jp = docs.get(&(b.name.clone(), "frozen_jacobian".to_string()));
             let f = PlannedFrozen::load(
-                &files, tspan, &b.name, entry, &m.dofs, &m.params, &forcing, &timeline, &info.dofs,
-                rp, jp, None,
+                &files,
+                tspan,
+                &b.name,
+                entry,
+                &m.dofs,
+                &m.params,
+                &forcing,
+                &timeline,
+                &info.dofs,
+                rp,
+                jp,
+                None,
+                invariants.get(&b.name),
             )?;
             frozen_layout = Some(f.layout.clone());
             info.frozen = Some(crate::algebraic::Frozen(Arc::new(f)));
@@ -3997,8 +4372,15 @@ fn load_plan_from<T: Scalar>(
             }
         };
         let (rhs_prog, jac_prog, time_prog) = (b.rhs_prog, b.jac_prog, b.time_prog);
-        let mut rhs = Document::new(rhs_prog, &m.dofs, &m.params, &forcing, timeline.clone())
-            .map_err(|e| refuse(name, rhs_path, e))?;
+        let mut rhs = Document::reading(
+            rhs_prog,
+            &m.dofs,
+            &m.params,
+            &forcing,
+            timeline.clone(),
+            invariants.get(name).map(|i| (i, false)),
+        )
+        .map_err(|e| refuse(name, rhs_path, e))?;
         rhs.label = profile_name(rhs_path);
         let mut jacobian = match (jac_prog, jac_path) {
             (Some(jp), Some(path)) => Some({
@@ -4153,6 +4535,13 @@ fn load_plan_from<T: Scalar>(
         if let (Some(j), Some(path)) = (&jacobian, jac_path) {
             checked.push((j, path));
         }
+        // §6.13 (D251): an operator's residual document is checked with
+        // its invariant observeds at the initial state.
+        let _invariants = match invariants.get(name) {
+            Some(inv) => enter_invariant_docs(&[inv], &m.u0, &m.u0, &m.p, tspan.0)
+                .map_err(|e| refuse(name, rhs_path, format!("at the initial state: {e}")))?,
+            None => None,
+        };
         for (doc, path) in checked {
             doc.eval(&m.u0, &m.p, tspan.0, |_| ())
                 .map_err(|e| refuse(name, path, format!("at the initial state: {e}")))?;
@@ -4219,6 +4608,7 @@ fn load_plan_from<T: Scalar>(
             unlocated.contains(name),
         )?;
         op.vjp = vjp;
+        op.invariant = invariants.get(name).cloned();
         // §6.6 (D130): the second-order products the plan gives.
         for kind in ["hess_u", "hess_p", "ft_vjp_u", "ft_vjp_p"] {
             if let Some(path) = docs.get(&(name.clone(), kind.to_string())) {
@@ -4323,6 +4713,7 @@ fn load_plan_from<T: Scalar>(
             path,
             None,
             limit_programs.remove(path.as_str()),
+            None,
         )?;
         if kind == "switching" {
             switching.insert(o.clone(), Arc::new(f));
@@ -4654,6 +5045,7 @@ impl PlannedFrozen {
         rpath: &str,
         jpath: Option<&String>,
         residual: Option<RhsProgram>,
+        invariant: Option<&Arc<Invariant>>,
     ) -> Result<PlannedFrozen, Error> {
         let rprog = match residual {
             Some(program) => program,
@@ -4690,8 +5082,15 @@ impl PlannedFrozen {
             }
             _ => OperatorRegistry::default(),
         };
-        let mut resid = Document::new(rprog, &lf, params, forcing, timeline.clone())
-            .map_err(|e| refuse(name, rpath, e))?;
+        let mut resid = Document::reading(
+            rprog,
+            &lf,
+            params,
+            forcing,
+            timeline.clone(),
+            invariant.map(|i| (i, true)),
+        )
+        .map_err(|e| refuse(name, rpath, e))?;
         resid.label = profile_name(rpath);
         let (mut fdofs, mut fslots): (Vec<Vec<usize>>, Vec<Vec<usize>>) = (vec![], vec![]);
         loop {
@@ -4739,8 +5138,15 @@ impl PlannedFrozen {
                 .program()
                 .select(&selection)
                 .map_err(|e| refuse(name, rpath, e))?;
-            let mut doc = Document::new(prog, &lf, params, forcing, timeline.clone())
-                .map_err(|e| refuse(name, rpath, e))?;
+            let mut doc = Document::reading(
+                prog,
+                &lf,
+                params,
+                forcing,
+                timeline.clone(),
+                invariant.map(|i| (i, true)),
+            )
+            .map_err(|e| refuse(name, rpath, e))?;
             doc.label = resid.label.clone();
             Some(doc)
         } else {
@@ -6290,6 +6696,7 @@ fn build_operator(
         by_row: std::sync::OnceLock::new(),
         time,
         vjp: None,
+        invariant: None,
         hvp: BTreeMap::new(),
         switching,
         held,
@@ -6355,6 +6762,7 @@ mod tests {
             &Arc::new(ForcingTimeline::empty(0.0)),
             &[],
             "limit.esm",
+            None,
             None,
             None,
         )

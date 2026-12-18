@@ -671,10 +671,12 @@ const PLAN_FILES = String[]
         jac_kinds(o) = o in fonly ? () : ("jacobian",)
         # An operator with held observeds has a held-values document (§6.9, D165).
         held_kinds(o) = haskey(p["operators"][o], "held") ? ("held",) : ()
+        # §6.13 (D251): a solved operator with invariant observeds has an invariant document.
+        invariant_kinds(o) = haskey(p["operators"][o], "invariant") ? ("invariant",) : ()
         @test sort!(collect(keys(p["derived"]))) ==
             sort!(
             vcat(
-                ["derived/$o.$k.esm" for o in ops for k in (first_kind(o), jac_kinds(o)..., time_kinds(o)..., held_kinds(o)..., frozen_kinds(o)..., product_kinds(o)...)],
+                ["derived/$o.$k.esm" for o in ops for k in (first_kind(o), jac_kinds(o)..., time_kinds(o)..., held_kinds(o)..., frozen_kinds(o)..., invariant_kinds(o)..., product_kinds(o)...)],
                 ["derived/$o.map.esm" for o in maps], ["derived/$o.limit.esm" for o in limits],
                 # §6.10 (D212): each subcycle with `tolerance.locate` has a
                 # switching document.
@@ -712,8 +714,11 @@ const PLAN_FILES = String[]
                 # §6.12: a kept observed is a parameter of the kept document's
                 # readers, never of the kept document itself.
                 x["kind"] == "kept" && @test !occursin("esm_integrator_kept", String(copy(bytes)))
-            elseif x["kind"] in ("rhs", "residual", "frozen_residual", "map", "limit", "held", "switching")
+            elseif x["kind"] in ("rhs", "residual", "frozen_residual", "map", "limit", "held", "switching", "invariant")
                 @test doc["esm"] == "2.6.0" && doc["metadata"] == Dict("name" => x["operator"])
+                # §6.13: an invariant observed is a parameter of the invariant
+                # document's readers, never of the invariant document itself.
+                x["kind"] == "invariant" && @test !occursin("esm_integrator_invariant", String(copy(bytes)))
             elseif x["kind"] in ("vjp", "frozen_vjp")
                 # EarthSciASTDiff's product document (§6.6): its inputs and
                 # outputs are the plan entry's, declared in `VjpEval`.
@@ -772,6 +777,8 @@ const PLAN_FILES = String[]
                     # after the planner's last build of it, which still
                     # computes the kept observeds itself.
                     occursin("esm_integrator_kept", dd.bytes) && continue
+                    # §6.13: likewise the pass of solve-invariant observeds.
+                    occursin("esm_integrator_invariant", dd.bytes) && continue
                     for (s, (t, u)) in enumerate(EarthSciIntegrator.samples!(b, ctx))
                         F = EarthSciIntegrator.sample_forcing(b, ctx, s)
                         @test EarthSciIntegrator.eval_slots(B, u, t, F) == EarthSciIntegrator.eval_slots(built, u, t, F)

@@ -137,6 +137,7 @@ include("planner/locate.jl")
 include("planner/outputs.jl")
 include("planner/settings.jl")
 include("planner/kept.jl")
+include("planner/invariant.jl")
 include("planner/planner.jl")
 include("planner/cache.jl")
 

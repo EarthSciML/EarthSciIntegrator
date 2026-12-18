@@ -52,7 +52,8 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "kept_observeds": {"description": "The kept observeds (spec/plan.md §6.12, D250): the observeds that depend on parameters only are evaluated once, in one document, and the other documents read them. Default true.", "type": "boolean"}
+        "kept_observeds": {"description": "The kept observeds (spec/plan.md §6.12, D250): the observeds that depend on parameters only are evaluated once, in one document, and the other documents read them. Default true.", "type": "boolean"},
+        "solve_invariants": {"description": "The solve-invariant observeds (spec/plan.md §6.13, D251): the observeds of a solved algebraic operator's residual documents that read none of its unknowns are evaluated once per invocation of a solve node, in one document, and those documents read them. Default true.", "type": "boolean"}
       }
     },
     "adjoint": {"$ref": "#/$defs/adjoint"},
