@@ -388,9 +388,11 @@ function profile_table(io::IO = stderr, r = profile_report())
         else
             rp = root["path"]
             top += sum(
-                (something(f(n["seconds"]), 0.0) for n in nodes if
-                    layout(n) == key && startswith(n["path"], rp * "/") &&
-                    count(==('/'), n["path"]) == count(==('/'), rp) + 1);
+                (
+                    something(f(n["seconds"]), 0.0) for n in nodes if
+                        layout(n) == key && startswith(n["path"], rp * "/") &&
+                        count(==('/'), n["path"]) == count(==('/'), rp) + 1
+                );
                 init = 0.0,
             )
         end
