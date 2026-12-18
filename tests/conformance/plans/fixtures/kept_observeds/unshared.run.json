@@ -1,0 +1,45 @@
+{
+  "esm_integrator": "0.1.0",
+  "description": "D250: the same run with the pass of kept observeds switched off: no kept document, and each document defines every observed it reads.",
+  "model": "model.esm",
+  "operators": {
+    "du": {
+      "select": {
+        "components": "U"
+      }
+    },
+    "dv": {
+      "select": {
+        "components": "V"
+      }
+    },
+    "lag": {
+      "map": {
+        "Params.s": "Params.w"
+      }
+    }
+  },
+  "step": {
+    "dt": 0.25
+  },
+  "schedule": {
+    "sequence": [
+      {
+        "leaf": "du",
+        "alg": "ForwardEuler",
+        "dt": "step"
+      },
+      {
+        "leaf": "dv",
+        "alg": "ForwardEuler",
+        "dt": "step"
+      },
+      {
+        "map": "lag"
+      }
+    ]
+  },
+  "passes": {
+    "kept_observeds": false
+  }
+}

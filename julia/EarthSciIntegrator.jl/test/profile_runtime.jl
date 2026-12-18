@@ -151,7 +151,7 @@ end
     @test (s["invocations"], s["attempts"], s["iterations"], s["blocks_iterated"]) == (1, 1, 9, 13)
     @test (s["jacobians"], s["factorizations"], s["start_evaluations"], s["observed_evaluations"]) == (0, 0, 1, 0)
     docs = Dict("$(d["document"])@$(d["at"])" => (d["evaluations"], d["served"]) for d in r["documents"])
-    # Passes 5 to 9 use the combined document at cell 2 alone.
+    # Passes 5 to 9 get both results from the frozen residual at cell 2 alone.
     @test !haskey(docs, "salt.residual@cells")
     @test docs["salt.frozen_residual@cells"] == (5, 5)
     io = IOBuffer()

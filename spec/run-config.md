@@ -358,6 +358,12 @@ Which stepper runs the schedule (D202). The value is one of two strings; the def
 
 The two backends take the same steps with the same methods. Their results agree to rounding, and bitwise when the XLA program does not contract multiply-adds (D202). A lowered step that fails, or whose linear solve the host would take differently than the lowered one (a retry without row equilibration or with pivoted dense LU, D203), is replayed on the host from the state its run of steps started from, so its result or its error is the host's. A fail-closed check a document carries (a read out of range) is a fault of the lowered step in the same way. The planner copies the key into the plan (spec/plan.md §3), so a plan records the stepper it was made for. A runtime that has no lowered stepper accepts `"host"` and refuses `"xla_step"`; the Julia runtime does so at 0.1.0.
 
+### 7.6 `passes`
+
+`passes` switches the planner's optimization passes, each by name: `true` runs it, `false` does not, and a pass not named runs (D250). A pass changes how a plan computes, never what: a plan made with a pass and one made without it give the same bits, so the switch exists to measure a pass and to run without it. The passes:
+
+- `kept_observeds` (spec/plan.md §6.12): the observeds that depend on parameters only are evaluated once, in the plan's kept document, and the other documents read them.
+
 ## 8. Rules the planner checks
 
 The schema checks structure. The planner additionally refuses, naming the offending key:

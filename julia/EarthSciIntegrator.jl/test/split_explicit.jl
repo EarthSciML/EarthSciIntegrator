@@ -1,4 +1,5 @@
 using EarthSciIntegrator: build_plan_run, forward!, plan, plan_dict, replay, rerun_macro, write_plan
+using LinearAlgebra: Bidiagonal, I
 
 @testset "split_explicit plans and runs WRF RK3" begin
     dt, substeps, steps, epssm = 0.125, 4, 4, 0.2
@@ -458,5 +459,118 @@ end
         manifest["schedule"]["split_explicit"]["frozen_first"] = ["damp"]
         write(manifest_path, JSON.json(manifest))
         @test_throws EarthSciIntegrator.ConfigError build_plan_run(out)
+    end
+end
+
+@testset "interleaved block storage (Rust's interleaved_blocks)" begin
+    ib = EarthSciIntegrator.interleaved_blocks
+    # Leaf DOFs are model DOFs 1:3 and 8:13 (loc their leaf index). Leaf rows
+    # 4 and 7 both couple to row 1; model DOF 5 is outside the leaf (held),
+    # so its point does not enter the leaf's matrix.
+    loc = zeros(Int, 13)
+    for (i, d) in enumerate([1, 2, 3, 8, 9, 10, 11, 12, 13])
+        loc[d] = i
+    end
+    points = [(1, 8, 1), (2, 1, 11), (3, 13, 5)]
+    @test ib(loc, points, 9) == EarthSciIntegrator.BlockDiagonalStructure(3, 3)
+    # One off-block dependency prevents the factorization.
+    @test ib(loc, vcat(points, [(4, 8, 9)]), 9) === nothing
+    # A purely diagonal Jacobian has one DOF per block.
+    @test ib(loc, [(1, 8, 8)], 9) == EarthSciIntegrator.BlockDiagonalStructure(9, 1)
+end
+
+@testset "an implicit split fast stage factors independent $nz-level columns" for (nz, solver) in ((3, :block_lu), (123, :sparse_block_lu))
+    # Fp's horizontal stencil reads Fu.u, held during Fp's step. Only the
+    # vertical couplings of Fp.p enter the implicit solve.
+    dt, substeps, steps, epssm, c, b = 0.125, 4, 4, 0.2, 1.5, 0.5
+    θ = (1 + epssm) / 2
+    nx = 3
+    p0 = [0.5 + 0.05i + 0.002k for i in 1:nx, k in 1:nz]
+    u0 = [1.0 + 0.1i - 0.003k for i in 1:nx, k in 1:nz]
+    x, z = [1, nx], [1, nz]
+    ix(v, i = "i", k = "k") = Dict("op" => "index", "args" => Any[v, i, k])
+    faq(e, xr = x, zr = z) = Dict("op" => "faq", "args" => [], "output_idx" => ["i", "k"], "ranges" => Dict("i" => xr, "k" => zr), "expr" => e)
+    pieces(regions, values) = Dict("op" => "makearray", "args" => [], "regions" => regions, "values" => values)
+    state(a) = Dict("type" => "unknown", "shape" => ["x", "z"], "default" => [a[i, :] for i in 1:nx])
+    deriv(x) = Dict("op" => "D", "args" => [x], "wrt" => "t")
+    mul(a...) = Dict("op" => "*", "args" => Any[a...])
+    plus(a...) = Dict("op" => "+", "args" => Any[a...])
+    horizontal = pieces(
+        [[[1, nx - 1], z], [[nx, nx], z]], [
+            faq(ix("Fu.u", plus("i", 1)), [1, nx - 1]), faq(ix("Fu.u"), [nx, nx]),
+        ]
+    )
+    vertical = pieces(
+        [[x, [1, 1]], [x, [2, nz]]], [
+            faq(mul(-c, ix("p")), x, [1, 1]),
+            faq(plus(mul(-c, ix("p")), mul(b, ix("p", "i", plus("k", -1)))), x, [2, nz]),
+        ]
+    )
+    models = Dict(
+        "Fu" => Dict(
+            "variables" => Dict("u" => state(u0)),
+            "equations" => [Dict("lhs" => deriv("u"), "rhs" => faq(mul(-2, ix("Fp.p"))))]
+        ),
+        "Fp" => Dict(
+            "variables" => Dict("p" => state(p0)),
+            "equations" => [Dict("lhs" => deriv("p"), "rhs" => plus(horizontal, vertical))]
+        ),
+        "S" => Dict(
+            "variables" => Dict("q" => Dict("type" => "unknown", "default" => 2.0)),
+            "equations" => [Dict("lhs" => deriv("q"), "rhs" => mul(-0.4, "q"))]
+        ),
+    )
+    model = Dict(
+        "esm" => "1.3.0", "metadata" => Dict("name" => "split-blocks"),
+        "index_sets" => Dict("x" => Dict("kind" => "interval", "size" => nx), "z" => Dict("kind" => "interval", "size" => nz)),
+        "models" => models, "solver" => Dict("time_span" => Dict("start" => 0, "end" => steps * dt))
+    )
+    config = Dict(
+        "esm_integrator" => "0.1.0", "model" => "model.esm", "step" => Dict("dt" => dt),
+        "axes" => Dict("horizontal" => ["x"], "vertical" => "z"),
+        "operators" => Dict(k => Dict("select" => Dict("components" => k)) for k in keys(models)),
+        "schedule" => Dict(
+            "split_explicit" => Dict(
+                "slow" => "S", "fast" => ["Fu", "Fp"], "alg" => "WRF_RK3", "substeps" => substeps,
+                "fast_alg" => Dict("forward_backward" => Dict("vertical" => "implicit", "epssm" => epssm))
+            )
+        )
+    )
+    function reference()
+        A = Bidiagonal(fill(-c, nz), fill(b, nz - 1), :L)
+        p, u = copy(p0), copy(u0)
+        for _ in 1:steps
+            pn, un = copy(p), copy(u)
+            for (h, count) in ((dt / 3, 1), (dt / 2, 2), (dt, substeps))
+                p, u = copy(pn), copy(un)
+                τ = h / count
+                for _ in 1:count
+                    u .-= 2τ .* p
+                    for i in 1:nx
+                        col = p[i, :]
+                        forcing = u[min(i + 1, nx), :]
+                        p[i, :] = (I - τ * θ * A) \ (col + τ * (forcing + (1 - θ) * (A * col)))
+                    end
+                end
+            end
+        end
+        return p, u
+    end
+    mktempdir() do dir
+        write(joinpath(dir, "model.esm"), JSON.json(model))
+        write(joinpath(dir, "split.run.json"), JSON.json(config))
+        write_plan(plan(joinpath(dir, "split.run.json")), joinpath(dir, "plan"))
+        run, pp = build_plan_run(joinpath(dir, "plan"))
+        fp = only(l for l in run.root.fast if l.opnames == ["Fp"])
+        @test only(fp.ops.ops).op.class == "stencil"
+        @test EarthSciIntegrator.structure(fp.ops) == EarthSciIntegrator.BlockDiagonalStructure(nx, nz)
+        @test fp.linsolve.kind === solver
+        forward!(run)
+        @test run.retcode == "Success"
+        pref, uref = reference()
+        p = run.u[EarthSciIntegrator.variable_dofs(pp.prob, "Fp.p")]
+        u = run.u[EarthSciIntegrator.variable_dofs(pp.prob, "Fu.u")]
+        @test p ≈ vec(pref) rtol = 1.0e-12
+        @test u ≈ vec(uref) rtol = 1.0e-12
     end
 end

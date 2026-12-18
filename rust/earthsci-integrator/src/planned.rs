@@ -148,14 +148,18 @@ struct PlanDocs<'a> {
     parsed: RefCell<HashMap<String, Arc<Value>>>,
     /// The compiler of every program built from the plan's documents.
     compiler: Compiler,
+    /// The plan's kept observeds (spec/plan.md §6.12), whose slots the
+    /// data layer does not fill.
+    kept: BTreeSet<String>,
 }
 
 impl<'a> PlanDocs<'a> {
-    fn new(src: PlanFiles<'a>, compiler: Compiler) -> Self {
+    fn new(src: PlanFiles<'a>, compiler: Compiler, kept: BTreeSet<String>) -> Self {
         PlanDocs {
             src,
             parsed: RefCell::new(HashMap::new()),
             compiler,
+            kept,
         }
     }
 
@@ -264,7 +268,7 @@ impl<'a> PlanDocs<'a> {
             .iter()
             .any(|slot| slot.kind != SlotKind::ArrayParameter)
         {
-            register_forcing_slots(&prog, &index_set_sizes(&doc), forcing, slots)?;
+            register_forcing_slots(&prog, &index_set_sizes(&doc), forcing, &self.kept, slots)?;
         }
         Ok(prog)
     }
@@ -421,6 +425,241 @@ type Remap = (Vec<(usize, usize, usize)>, usize);
 pub(crate) struct ArrayInputs {
     slots: Vec<(usize, Range<usize>)>,
     cache: Mutex<Option<(u64, ForcingSet)>>,
+    /// The kept observeds' values, when the document reads some from the
+    /// kept document (spec/plan.md §6.12, D250).
+    kept: Option<Arc<Kept>>,
+}
+
+/// A base forcing's id, the generation of the kept values, and that forcing
+/// with the kept buffers added.
+type KeptEntry = (u64, u64, Arc<Forcing>);
+
+/// One shared buffer per kept observed.
+type KeptBuffers = Vec<Arc<[f64]>>;
+
+/// Kept values evaluated: the versions of the array parameters and the
+/// bits of the scalar parameters they read, their generation, and the
+/// values.
+struct KeptValues {
+    versions: Vec<u64>,
+    bits: Vec<u64>,
+    generation: u64,
+    values: KeptBuffers,
+}
+
+/// A generation of the kept values and the values (one buffer per kept
+/// observed).
+type KeptGeneration = (u64, KeptBuffers);
+
+/// The kept document of a plan (spec/plan.md §6.12, D250) and its values:
+/// one buffer per kept observed, which every document that reads it takes
+/// in its forcing slot of the same name.
+///
+/// The kept observeds read no state, no `t`, no data and no parameter a
+/// node changes, so their values are a function of the scalar parameters
+/// the document reads, bit for bit, and of its array parameters' values:
+/// they are evaluated again only when one of those changes, which a key of
+/// the parameters' bits and the versions of its array parameters (which a
+/// set changes only when it changes the values) detects.
+pub(crate) struct Kept {
+    names: Vec<String>,
+    prog: Arc<Program>,
+    p_index: Vec<ParamSource>,
+    /// The indices in `p` of the scalar parameters its equations read: the
+    /// only ones whose change can change a kept value.
+    watch: Vec<usize>,
+    array_inputs: Arc<ArrayInputs>,
+    /// Each kept observed's block in the program's output.
+    blocks: Vec<(usize, usize)>,
+    /// The state it is evaluated at: it reads none.
+    u: Vec<f64>,
+    t: f64,
+    /// The forcing it is evaluated with: it reads no data, so only its own
+    /// array parameters' slots are filled.
+    empty: Forcing,
+    /// The array parameters of its own forcing slots, whose versions
+    /// the values depend on.
+    arrays: Vec<String>,
+    versions: crate::forcing::ArrayVersions,
+    /// The last few values evaluated, most recent last: a run may alternate
+    /// between parameter vectors (a request's and the plan's own).
+    values: Mutex<Vec<KeptValues>>,
+    generation: std::sync::atomic::AtomicU64,
+    evaluations: std::sync::atomic::AtomicUsize,
+    /// Its lowering for the whole-step XLA backend, once built.
+    #[cfg(feature = "xla")]
+    lowered: std::sync::OnceLock<Arc<crate::xla_step::OpLowering>>,
+    /// The last few base forcings with the kept buffers added.
+    cache: Mutex<Vec<KeptEntry>>,
+}
+
+impl std::fmt::Debug for Kept {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Kept").field("names", &self.names).finish()
+    }
+}
+
+impl Kept {
+    fn new(
+        doc: Document,
+        names: Vec<String>,
+        reads: &BTreeSet<String>,
+        n: usize,
+        t: f64,
+    ) -> Result<Kept, String> {
+        let mut watch: Vec<usize> = doc
+            .prog
+            .program()
+            .parameters()
+            .iter()
+            .zip(&doc.p_index)
+            .filter_map(|(ps, src)| match src {
+                ParamSource::P(k) if reads.contains(&ps.name) => Some(*k),
+                _ => None,
+            })
+            .collect();
+        // Array parameters it takes from `p` (D218).
+        for (_, r) in &doc.array_inputs.slots {
+            watch.extend(r.clone());
+        }
+        let blocks = (1..=names.len())
+            .map(|k| {
+                let x = earthsci_integrator_planner::algebraic::frozen_state(k);
+                doc.prog
+                    .block_range(&x)
+                    .ok_or_else(|| format!("the kept document has no {x}"))
+            })
+            .collect::<Result<_, _>>()?;
+        if let Some(s) = doc
+            .prog
+            .program()
+            .forcing_slots()
+            .iter()
+            .find(|s| s.kind != SlotKind::ArrayParameter)
+        {
+            return Err(format!("the kept document reads data ({})", s.name));
+        }
+        let arrays = doc
+            .prog
+            .program()
+            .forcing_slots()
+            .iter()
+            .map(|s| s.name.clone())
+            .collect();
+        Ok(Kept {
+            names,
+            prog: doc.prog,
+            p_index: doc.p_index,
+            watch,
+            array_inputs: doc.array_inputs,
+            blocks,
+            u: vec![0.0; n],
+            t,
+            empty: Forcing::empty(),
+            arrays,
+            versions: doc.timeline.array_versions(),
+            values: Mutex::new(Vec::new()),
+            generation: std::sync::atomic::AtomicU64::new(0),
+            evaluations: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(feature = "xla")]
+            lowered: std::sync::OnceLock::new(),
+            cache: Mutex::new(Vec::new()),
+        })
+    }
+
+    /// Whether `name` is a kept observed.
+    pub(crate) fn has(&self, name: &str) -> bool {
+        self.names.iter().any(|n| n == name)
+    }
+
+    /// How many times the kept document has been evaluated.
+    pub(crate) fn evaluations(&self) -> usize {
+        self.evaluations.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The kept values at the parameters `p` (the plan's order), with their
+    /// generation: evaluated again only when a parameter they read changed,
+    /// which the bits of its scalars, the indices of `p` its array slots
+    /// take, and the versions of its run-time array parameters detect.
+    fn values(&self, p: &[f64]) -> Result<KeptGeneration, String> {
+        let bits: Vec<u64> = self.watch.iter().map(|&k| p[k].to_bits()).collect();
+        let mut cache = self.values.lock().expect("kept values");
+        let snapshot = (!self.arrays.is_empty()).then(|| self.versions.lock());
+        let versions: Vec<u64> = snapshot
+            .as_ref()
+            .map(|versions| {
+                self.arrays
+                    .iter()
+                    .map(|n| versions.get(n).map_or(0, |v| v.0))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if let Some(i) = cache
+            .iter()
+            .position(|v| v.versions == versions && v.bits == bits)
+        {
+            let v = cache.remove(i);
+            let out = (v.generation, v.values.clone());
+            cache.push(v);
+            return Ok(out);
+        }
+        if crate::lanes::node_stopped() == Some(true) {
+            return Err(crate::lanes::STOPPED.to_string());
+        }
+        let fs = self.array_inputs.forcing_set(&self.prog, &self.empty, p)?;
+        drop(snapshot);
+        let pv = |i: usize| match self.p_index[i] {
+            ParamSource::P(k) => p[k],
+            ParamSource::Fixed(x) => x,
+        };
+        let values: KeptBuffers = crate::profile::cached_document("kept", || {
+            eval_state(&self.prog, &self.u, pv, self.t, &fs, &[], |du| {
+                self.blocks
+                    .iter()
+                    .map(|&(off, len)| Arc::from(&du[off..off + len]))
+                    .collect()
+            })
+        })?;
+        self.evaluations
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let generation = self
+            .generation
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
+        if cache.len() >= 4 {
+            cache.remove(0);
+        }
+        cache.push(KeptValues {
+            versions,
+            bits,
+            generation,
+            values: values.clone(),
+        });
+        Ok((generation, values))
+    }
+
+    /// `base` with the kept observeds' buffers at the parameters `p` (the
+    /// plan's order) added.
+    fn extend(&self, base: &Forcing, p: &[f64]) -> Result<Arc<Forcing>, String> {
+        let (generation, values) = self.values(p)?;
+        let mut cache = self.cache.lock().expect("kept forcing");
+        if let Some((_, _, f)) = cache
+            .iter()
+            .find(|(b, g, _)| *b == base.id() && *g == generation)
+        {
+            return Ok(f.clone());
+        }
+        let mut bufs = base.bufs().clone();
+        for (n, v) in self.names.iter().zip(values) {
+            bufs.insert(n.clone(), v);
+        }
+        let f = Arc::new(Forcing::new(bufs));
+        if cache.len() >= 8 {
+            cache.remove(0);
+        }
+        cache.push((base.id(), generation, f.clone()));
+        Ok(f)
+    }
 }
 
 /// A scoped leaf's array parameters are fixed across all its units and stages.
@@ -446,7 +685,7 @@ impl Drop for ArrayInputGuard {
 }
 
 impl ArrayInputs {
-    fn new(prog: &RhsProgram, params: &[String]) -> Self {
+    fn new(prog: &RhsProgram, params: &[String], kept: Option<&Arc<Kept>>) -> Self {
         let slots = prog
             .forcing_slots()
             .iter()
@@ -458,9 +697,13 @@ impl ArrayInputs {
                 Some((i, increment_range(params, &slot.name, slot.len())?))
             })
             .collect();
+        let kept = kept
+            .filter(|k| prog.forcing_slots().iter().any(|s| k.has(&s.name)))
+            .cloned();
         Self {
             slots,
             cache: Mutex::new(None),
+            kept,
         }
     }
 
@@ -470,7 +713,10 @@ impl ArrayInputs {
         forcing: &Forcing,
         p: &[f64],
     ) -> Result<ForcingSet, String> {
-        let base = prog.forcing_set(forcing)?;
+        let base = match &self.kept {
+            Some(k) => prog.forcing_set(&*k.extend(forcing, p)?)?,
+            None => prog.forcing_set(forcing)?,
+        };
         if self.slots.is_empty() {
             return Ok(base);
         }
@@ -1005,6 +1251,18 @@ fn node_eval_cells<R>(
 }
 
 impl Document {
+    /// Whether a document reads external forcing that can introduce time stops.
+    fn reads_data(&self) -> bool {
+        self.prog.program().forcing_slots().iter().any(|slot| {
+            slot.kind != SlotKind::ArrayParameter
+                && self
+                    .array_inputs
+                    .kept
+                    .as_ref()
+                    .is_none_or(|kept| !kept.has(&slot.name))
+        })
+    }
+
     fn new(
         prog: RhsProgram,
         dofs: &Dofs,
@@ -1027,20 +1285,21 @@ impl Document {
                 )),
             })
             .collect::<Result<Vec<_>, _>>()?;
-        // §8.4.1: every forcing slot is a data-fed parameter of the plan.
+        // §8.4.1: every forcing slot is a data-fed parameter of the plan,
+        // or a kept observed (spec/plan.md §6.12).
         let prog = Program::from_program(prog, dofs)?;
-        if let Some(slot) = prog
-            .program()
-            .forcing_slots()
-            .iter()
-            .find(|s| s.kind != SlotKind::ArrayParameter && !forcing.contains_key(&s.name))
-        {
+        let kept = timeline.kept();
+        if let Some(slot) = prog.program().forcing_slots().iter().find(|s| {
+            s.kind != SlotKind::ArrayParameter
+                && !forcing.contains_key(&s.name)
+                && !kept.is_some_and(|k| k.has(&s.name))
+        }) {
             return Err(format!(
                 "its forcing slot {} is not a data-fed parameter of the plan's forcing",
                 slot.name
             ));
         }
-        let array_inputs = Arc::new(ArrayInputs::new(prog.program(), params));
+        let array_inputs = Arc::new(ArrayInputs::new(prog.program(), params, kept));
         let prog = Arc::new(prog);
         timeline.register(&prog);
         Ok(Document {
@@ -1259,7 +1518,9 @@ impl Document {
             ParamSource::Fixed(x) => x,
         };
         crate::profile::document(&self.label, crate::profile::At::Domain, 0, || {
-            let fs = self.prog.forcing_set(self.timeline.at(t))?;
+            let fs = self
+                .array_inputs
+                .forcing_set(&self.prog, self.timeline.at(t), p)?;
             eval_state(&self.prog, u, pv, t, &fs, extra, g)
         })
     }
@@ -2170,20 +2431,13 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
     fn forcing_refresh_times(&self) -> Vec<f64> {
         // The run's epochs are shared by every operator that reads data
         // (§8.4.3); one that reads none adds no stops.
-        let reads_data = |doc: &Document| {
-            doc.prog
-                .program()
-                .forcing_slots()
-                .iter()
-                .any(|slot| slot.kind != SlotKind::ArrayParameter)
-        };
-        if reads_data(&self.rhs)
-            || self.jacobian.as_ref().is_some_and(reads_data)
-            || self.time.as_ref().is_some_and(|(doc, _)| reads_data(doc))
+        if self.rhs.reads_data()
+            || self.jacobian.as_ref().is_some_and(Document::reads_data)
+            || self.time.as_ref().is_some_and(|(doc, _)| doc.reads_data())
             || self
                 .held
                 .as_ref()
-                .is_some_and(|held| reads_data(&held.values))
+                .is_some_and(|held| held.values.reads_data())
         {
             self.rhs.timeline.refresh_times().to_vec()
         } else {
@@ -2977,7 +3231,31 @@ fn load_plan_from<T: Scalar>(
     } else {
         src.with_array_inputs()
     };
-    let files = PlanDocs::new(src, data.compiler.unwrap_or(Compiler::Native));
+    // §6.12 (D250): the kept observeds and their document.
+    let kept_names: Vec<String> = plan
+        .get("kept")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_string)
+        .collect();
+    let kept_path = plan["derived"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .find(|(_, d)| d["kind"].as_str() == Some("kept"))
+        .map(|(path, _)| path.clone());
+    if kept_names.is_empty() != kept_path.is_none() {
+        return Err(cfg(
+            "plan.json: kept observeds without a kept document, or a kept document without kept observeds".into(),
+        ));
+    }
+    let files = PlanDocs::new(
+        src,
+        data.compiler.unwrap_or(Compiler::Native),
+        kept_names.iter().cloned().collect(),
+    );
     let mut names = Vec::new();
     schedule_operators(&plan["schedule"], &mut names);
     // A plan with no right-hand-side or residual document has the state
@@ -3232,7 +3510,7 @@ fn load_plan_from<T: Scalar>(
             progs.push((tp, path));
         }
         for (prog, path) in progs {
-            register_forcing_slots(prog, &sizes, &forcing, &mut slots)
+            register_forcing_slots(prog, &sizes, &forcing, &files.kept, &mut slots)
                 .map_err(|e| refuse(name, path, e))?;
         }
         // The sampled observeds can be the only readers of a data slot.
@@ -3321,7 +3599,7 @@ fn load_plan_from<T: Scalar>(
             let (prob, prog) = files
                 .build_json(&with_state_anchor(&doc), path, tspan)
                 .map_err(what)?;
-            register_forcing_slots(&prog, &index_set_sizes(&doc), &forcing, &mut slots)
+            register_forcing_slots(&prog, &index_set_sizes(&doc), &forcing, &files.kept, &mut slots)
                 .map_err(what)?;
             let this = program_dofs(&prog, |n| n == anchor);
             new_model(path, &prob, &prog, this, index_set_sizes(&doc)).map_err(what)?
@@ -3385,6 +3663,36 @@ fn load_plan_from<T: Scalar>(
     // A solve's scales are read from its residual document's defaults
     // (spec/methods.md §15.1), not from the run-time slots.
     fix_scales(&plan["schedule"], &timeline);
+    // §6.12 (D250): the kept document, before every document that reads it.
+    if let Some(path) = &kept_path {
+        let what = |e: String| cfg(format!("the kept document {path}: {e}"));
+        // The names its equations read: the parameters a kept value can
+        // depend on are among them.
+        let mut reads = BTreeSet::new();
+        fn equations(c: &Value, out: &mut BTreeSet<String>) {
+            for eq in c["equations"].as_array().into_iter().flatten() {
+                earthsci_integrator_planner::operator_refs::for_each_read_string(eq, &mut |s| {
+                    out.insert(s.to_string());
+                });
+            }
+            for s in c["subsystems"].as_object().into_iter().flatten() {
+                equations(s.1, out);
+            }
+        }
+        for c in files.doc(path).map_err(what)?["models"]
+            .as_object()
+            .into_iter()
+            .flatten()
+        {
+            equations(c.1, &mut reads);
+        }
+        let (_, prog) = files.build_program(path, tspan).map_err(what)?;
+        files.forget(path);
+        let doc =
+            Document::new(prog, &m.dofs, &m.params, &forcing, timeline.clone()).map_err(what)?;
+        let kept = Kept::new(doc, kept_names, &reads, m.u0.len(), tspan.0).map_err(what)?;
+        timeline.set_kept(Arc::new(kept));
+    }
     // D218: the initial state with other defaults, from the first
     // operator's right-hand-side document.
     let (path, text) = match src {
@@ -4102,6 +4410,7 @@ fn load_plan_from<T: Scalar>(
         algebraic,
         limits,
         switching,
+        shapes: m.shapes,
     };
 
     // The run config of the resolved schedule and step (spec/plan.md §7.1,
@@ -4207,10 +4516,13 @@ fn register_forcing_slots(
     prog: &RhsProgram,
     sizes: &BTreeMap<String, usize>,
     forcing: &BTreeMap<String, PlanForcing>,
+    kept: &BTreeSet<String>,
     slots: &mut BTreeMap<String, earthsci_ast::ForcingSlot>,
 ) -> Result<(), String> {
     for slot in prog.forcing_slots() {
-        if slot.kind == SlotKind::ArrayParameter {
+        // A kept observed's slot is filled from the kept document
+        // (spec/plan.md §6.12), not by the data layer.
+        if slot.kind == SlotKind::ArrayParameter || kept.contains(&slot.name) {
             continue;
         }
         let planned = forcing.get(&slot.name).ok_or_else(|| {
@@ -5121,14 +5433,7 @@ impl PlannedRelaxCells {
 
 impl crate::algebraic::FrozenEval for PlannedFrozen {
     fn forcing_refresh_times(&self) -> &[f64] {
-        if self
-            .resid
-            .prog
-            .program()
-            .forcing_slots()
-            .iter()
-            .any(|s| s.kind != SlotKind::ArrayParameter)
-        {
+        if self.resid.reads_data() {
             self.resid.timeline.refresh_times()
         } else {
             &[]
@@ -6033,7 +6338,11 @@ mod tests {
             }
         });
         let source = BTreeMap::from([("limit.esm".into(), serde_json::to_vec(&doc).unwrap())]);
-        let files = PlanDocs::new(PlanFiles::Memory(&source, false), Compiler::Native);
+        let files = PlanDocs::new(
+            PlanFiles::Memory(&source, false),
+            Compiler::Native,
+            BTreeSet::new(),
+        );
         let layout = Dofs::from_shapes([("Z.x".into(), vec![2])]);
         let frozen = PlannedFrozen::load(
             &files,
@@ -6464,7 +6773,11 @@ mod tests {
                 ]}}
         });
         let files = BTreeMap::from([("jac.esm".into(), serde_json::to_vec(&doc).unwrap())]);
-        let files = PlanDocs::new(PlanFiles::Memory(&files, true), Compiler::Native);
+        let files = PlanDocs::new(
+            PlanFiles::Memory(&files, true),
+            Compiler::Native,
+            BTreeSet::new(),
+        );
         let names = vec!["M.h".to_owned()];
         let (array, promoted) = files
             .build_split_jacobian("jac.esm", (0.0, 4.0), &names)
@@ -6642,6 +6955,8 @@ mod xla_lowering {
             // its forcing input as the host's xla program packs it.
             let mut forcing = Vec::new();
             let mut forcing_base = Vec::new();
+            let mut kept_pieces = Vec::new();
+            let kept = self.array_inputs.kept.as_ref();
             if let Some(flen) = frag.forcing_len() {
                 forcing_base = vec![0.0f64; flen];
                 let arrays = matches!(binding_kind, Some(HeldBinding::Array(_)));
@@ -6661,6 +6976,18 @@ mod xla_lowering {
                     // (column-major) order unless it is row-major and the
                     // box has two or more non-unit axes.
                     let ordered = frag.col_major() || shape.iter().filter(|&&n| n > 1).count() <= 1;
+                    // A kept observed (spec/plan.md §6.12): from the kept
+                    // document, evaluated in the step program.
+                    if let Some(i) = kept.and_then(|k| k.names.iter().position(|n| *n == f)) {
+                        if !ordered {
+                            return Err(format!(
+                                "its document loads the kept observed {f} row-major"
+                            ));
+                        }
+                        let (ko, n) = kept.expect("found above").blocks[i];
+                        kept_pieces.push((ko, n, off));
+                        continue;
+                    }
                     let h = held.filter(|_| arrays);
                     if let Some(i) = h.and_then(|h| h.names.iter().position(|n| *n == f)) {
                         if !ordered {
@@ -6678,9 +7005,21 @@ mod xla_lowering {
                         ));
                     }
                     if constant.is_none() {
+                        let epoch = self.timeline.epoch(0);
+                        // The step program supplies the kept pieces. Their
+                        // slots need placeholders in the set used to pack
+                        // the constant pieces.
+                        let with_placeholders = kept.map(|kept| {
+                            let mut bufs = epoch.bufs().clone();
+                            for slot in slots.iter().filter(|s| kept.has(&s.name)) {
+                                bufs.entry(slot.name.clone())
+                                    .or_insert_with(|| Arc::from(vec![0.0; slot.len()]));
+                            }
+                            Forcing::new(bufs)
+                        });
                         constant = Some(
                             self.prog
-                                .forcing_set(self.timeline.epoch(0))
+                                .forcing_set(with_placeholders.as_ref().unwrap_or(epoch))
                                 .map_err(|e| format!("its forcing: {e}"))?,
                         );
                     }
@@ -6752,7 +7091,62 @@ mod xla_lowering {
                 forcing,
                 forcing_base,
                 zero_len,
+                kept_doc: match kept {
+                    Some(k) if !kept_pieces.is_empty() => Some(k.lowering()?),
+                    _ => None,
+                },
+                kept: kept_pieces,
             })
+        }
+    }
+
+    impl Kept {
+        /// The kept document as a fragment (spec/operator-interface.md
+        /// §8.7): it reads no state, so every state is bound to the zero
+        /// slot, and no forcing (an array parameter fed at run time is not
+        /// lowered).
+        pub(super) fn lowering(&self) -> Result<Arc<OpLowering>, String> {
+            let what = |m: String| format!("the kept document: {m}");
+            if let Some(l) = self.lowered.get() {
+                return Ok(Arc::clone(l));
+            }
+            let prog = self.prog.program();
+            if prog.compiler() != earthsci_ast::Compiler::Xla {
+                return Err(what(
+                    "it was not built by the xla compiler (DataOptions::compiler)".into(),
+                ));
+            }
+            let frag = prog.xla_fragment().map_err(|e| what(e.to_string()))?;
+            if frag.forcing_len().is_some() {
+                return Err(what("it loads array parameters".into()));
+            }
+            let mut binding = StateBinding::new();
+            let mut zero_len = 1usize;
+            for blk in prog.state_layout() {
+                zero_len = zero_len.max(blk.shape.iter().product::<usize>().max(1));
+                binding.bind(blk.name.clone(), 2, 0);
+            }
+            let params = self
+                .p_index
+                .iter()
+                .map(|s| match s {
+                    ParamSource::P(k) => Ok(*k),
+                    ParamSource::Fixed(x) => Err(*x),
+                })
+                .collect();
+            let l = Arc::new(OpLowering {
+                name: "kept".into(),
+                prog: self.prog.clone(),
+                binding,
+                params,
+                writes: Vec::new(),
+                forcing: Vec::new(),
+                forcing_base: Vec::new(),
+                zero_len,
+                kept: Vec::new(),
+                kept_doc: None,
+            });
+            Ok(Arc::clone(self.lowered.get_or_init(|| l)))
         }
     }
 

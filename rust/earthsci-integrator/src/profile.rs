@@ -368,7 +368,12 @@ impl Drop for Span<'_> {
 /// serving `served` cells or lanes (0 over the whole domain).
 #[inline]
 pub(crate) fn document<R>(name: &str, at: At, served: usize, f: impl FnOnce() -> R) -> R {
-    timed_document(name, at, f, |_| served)
+    timed_document(name, at, f, |_| served, true)
+}
+
+/// Counts a whole-domain evaluation whose cached result survives a node replay.
+pub(crate) fn cached_document<R>(name: &str, f: impl FnOnce() -> R) -> R {
+    timed_document(name, At::Domain, f, |_| 0, false)
 }
 
 /// Counts and times every lane evaluation, including calls that produce no output.
@@ -378,7 +383,13 @@ pub(crate) fn lane_document<R, E>(
     lanes: usize,
     f: impl FnOnce() -> Result<R, E>,
 ) -> Result<R, E> {
-    timed_document(name, At::Lanes, f, |r| if r.is_ok() { lanes } else { 0 })
+    timed_document(
+        name,
+        At::Lanes,
+        f,
+        |r| if r.is_ok() { lanes } else { 0 },
+        false,
+    )
 }
 
 #[inline]
@@ -387,6 +398,7 @@ fn timed_document<R>(
     at: At,
     f: impl FnOnce() -> R,
     served: impl FnOnce(&R) -> usize,
+    discard_on_replay: bool,
 ) -> R {
     if !active() {
         return f();
@@ -395,7 +407,10 @@ fn timed_document<R>(
     let r = f();
     let dt = start.and_then(|s| now().map(|n| n - s)).unwrap_or(0.0);
     let served = served(&r);
-    if matches!(at, At::Cells | At::Domain) && crate::lanes::node_stopped().is_some() {
+    if discard_on_replay
+        && matches!(at, At::Cells | At::Domain)
+        && crate::lanes::node_stopped().is_some()
+    {
         let name = name.to_owned();
         crate::lanes::profile_update(move || record_document(&name, at, served, dt));
     } else {
