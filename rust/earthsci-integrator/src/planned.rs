@@ -430,9 +430,18 @@ pub(crate) struct ArrayInputs {
     kept: Option<Arc<Kept>>,
 }
 
-/// A kept forcing set: the base set's id, the kept program's epoch, the
-/// bits of the parameters it read, and the set with the kept buffers.
-type KeptEntry = (u64, u64, Vec<u64>, Arc<Forcing>);
+/// A base forcing's id, the generation of the kept values, and that forcing
+/// with the kept buffers added.
+type KeptEntry = (u64, u64, Arc<Forcing>);
+
+/// The kept values last evaluated: the kept program's forcing epoch and the
+/// bits of the parameters it read then, their generation, and the values.
+struct KeptValues {
+    epoch: u64,
+    bits: Vec<u64>,
+    generation: u64,
+    values: Vec<Arc<[f64]>>,
+}
 
 /// The kept document of a plan (spec/plan.md §6.12, D250) and its values:
 /// one buffer per kept observed, which every document that reads it takes
@@ -457,9 +466,12 @@ pub(crate) struct Kept {
     /// The state it is evaluated at: it reads none.
     u: Vec<f64>,
     t: f64,
-    /// The last few evaluations: the base forcing's id, the kept program's
-    /// forcing epoch, the parameters' bits, and the base forcing with the
-    /// kept buffers added.
+    /// The forcing it is evaluated with: it reads no data, so only its own
+    /// array parameters' slots are filled.
+    empty: Forcing,
+    /// The values last evaluated.
+    values: Mutex<Option<KeptValues>>,
+    /// The last few base forcings with the kept buffers added.
     cache: Mutex<Vec<KeptEntry>>,
 }
 
@@ -496,6 +508,15 @@ impl Kept {
                     .ok_or_else(|| format!("the kept document has no {x}"))
             })
             .collect::<Result<_, _>>()?;
+        if let Some(s) = doc
+            .prog
+            .program()
+            .forcing_slots()
+            .iter()
+            .find(|s| s.kind != SlotKind::ArrayParameter)
+        {
+            return Err(format!("the kept document reads data ({})", s.name));
+        }
         Ok(Kept {
             names,
             prog: doc.prog,
@@ -505,6 +526,8 @@ impl Kept {
             blocks,
             u: vec![0.0; n],
             t,
+            empty: Forcing::empty(),
+            values: Mutex::new(None),
             cache: Mutex::new(Vec::new()),
         })
     }
@@ -514,18 +537,17 @@ impl Kept {
         self.names.iter().any(|n| n == name)
     }
 
-    /// `base` with the kept observeds' buffers at the parameters `p` (the
-    /// plan's order) added.
-    fn extend(&self, base: &Forcing, p: &[f64]) -> Result<Arc<Forcing>, String> {
-        let fs = self.array_inputs.forcing_set(&self.prog, base, p)?;
+    /// The kept values at the parameters `p` (the plan's order), with their
+    /// generation: evaluated again only when a parameter they read changed.
+    fn values(&self, p: &[f64]) -> Result<(u64, Vec<Arc<[f64]>>), String> {
+        let fs = self.array_inputs.forcing_set(&self.prog, &self.empty, p)?;
         let epoch = fs.epoch();
         let bits: Vec<u64> = self.watch.iter().map(|&k| p[k].to_bits()).collect();
-        let mut cache = self.cache.lock().expect("kept values");
-        if let Some((_, _, _, f)) = cache
-            .iter()
-            .find(|(b, e, k, _)| *b == base.id() && *e == epoch && *k == bits)
-        {
-            return Ok(f.clone());
+        let mut last = self.values.lock().expect("kept values");
+        if let Some(v) = &*last {
+            if v.epoch == epoch && v.bits == bits {
+                return Ok((v.generation, v.values.clone()));
+            }
         }
         let pv = |i: usize| match self.p_index[i] {
             ParamSource::P(k) => p[k],
@@ -539,6 +561,27 @@ impl Kept {
                     .collect()
             })
         })?;
+        let generation = last.as_ref().map_or(1, |v| v.generation + 1);
+        *last = Some(KeptValues {
+            epoch,
+            bits,
+            generation,
+            values: values.clone(),
+        });
+        Ok((generation, values))
+    }
+
+    /// `base` with the kept observeds' buffers at the parameters `p` (the
+    /// plan's order) added.
+    fn extend(&self, base: &Forcing, p: &[f64]) -> Result<Arc<Forcing>, String> {
+        let (generation, values) = self.values(p)?;
+        let mut cache = self.cache.lock().expect("kept forcing");
+        if let Some((_, _, f)) = cache
+            .iter()
+            .find(|(b, g, _)| *b == base.id() && *g == generation)
+        {
+            return Ok(f.clone());
+        }
         let mut bufs = base.bufs().clone();
         for (n, v) in self.names.iter().zip(values) {
             bufs.insert(n.clone(), v);
@@ -547,7 +590,7 @@ impl Kept {
         if cache.len() >= 8 {
             cache.remove(0);
         }
-        cache.push((base.id(), epoch, bits, f.clone()));
+        cache.push((base.id(), generation, f.clone()));
         Ok(f)
     }
 }

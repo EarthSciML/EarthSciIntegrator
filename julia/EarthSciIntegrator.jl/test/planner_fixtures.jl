@@ -684,7 +684,9 @@ const PLAN_FILES = String[]
                 ],
                 # §6.11 (D226): with no right-hand-side or residual document,
                 # the state document.
-                isempty(ops) ? ["derived/state.esm"] : String[]
+                isempty(ops) ? ["derived/state.esm"] : String[],
+                # §6.12 (D250): the kept document, exactly when the plan keeps observeds.
+                haskey(p, "kept") ? ["derived/kept.esm"] : String[]
             )
         )
         # Products exist only with `adjoint`; a frozen residual's only for an
@@ -704,9 +706,12 @@ const PLAN_FILES = String[]
             @test EarthSciASTDiff.stable_json(doc) == String(bytes)
             # §2.2: no `const` value written as an integral float.
             @test isempty(integral_float_consts(doc))
-            if x["kind"] == "state"
+            if x["kind"] in ("state", "kept")
                 @test !haskey(x, "operator")
-                @test doc["esm"] == "2.6.0" && doc["metadata"] == Dict("name" => "state")
+                @test doc["esm"] == "2.6.0" && doc["metadata"] == Dict("name" => x["kind"])
+                # §6.12: a kept observed is a parameter of the kept document's
+                # readers, never of the kept document itself.
+                x["kind"] == "kept" && @test !occursin("esm_integrator_kept", String(copy(bytes)))
             elseif x["kind"] in ("rhs", "residual", "frozen_residual", "map", "limit", "held", "switching")
                 @test doc["esm"] == "2.6.0" && doc["metadata"] == Dict("name" => x["operator"])
             elseif x["kind"] in ("vjp", "frozen_vjp")
