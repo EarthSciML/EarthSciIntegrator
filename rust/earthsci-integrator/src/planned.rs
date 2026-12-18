@@ -434,13 +434,16 @@ pub(crate) struct ArrayInputs {
 /// with the kept buffers added.
 type KeptEntry = (u64, u64, Arc<Forcing>);
 
+/// One shared buffer per kept observed.
+type KeptBuffers = Vec<Arc<[f64]>>;
+
 /// The kept values last evaluated: the kept program's forcing epoch and the
 /// bits of the parameters it read then, their generation, and the values.
 struct KeptValues {
     epoch: u64,
     bits: Vec<u64>,
     generation: u64,
-    values: Vec<Arc<[f64]>>,
+    values: KeptBuffers,
 }
 
 /// The kept document of a plan (spec/plan.md §6.12, D250) and its values:
@@ -539,7 +542,7 @@ impl Kept {
 
     /// The kept values at the parameters `p` (the plan's order), with their
     /// generation: evaluated again only when a parameter they read changed.
-    fn values(&self, p: &[f64]) -> Result<(u64, Vec<Arc<[f64]>>), String> {
+    fn values(&self, p: &[f64]) -> Result<(u64, KeptBuffers), String> {
         let fs = self.array_inputs.forcing_set(&self.prog, &self.empty, p)?;
         let epoch = fs.epoch();
         let bits: Vec<u64> = self.watch.iter().map(|&k| p[k].to_bits()).collect();
@@ -553,7 +556,7 @@ impl Kept {
             ParamSource::P(k) => p[k],
             ParamSource::Fixed(x) => x,
         };
-        let values: Vec<Arc<[f64]>> = eval_profile::time("kept", || {
+        let values: KeptBuffers = eval_profile::time("kept", || {
             eval_state(&self.prog, &self.u, pv, self.t, &fs, &[], |du| {
                 self.blocks
                     .iter()
