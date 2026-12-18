@@ -145,9 +145,13 @@ struct PlanDocument
     # program does not take.
     f!::Any
     prob::Any
-    # Source of this build, retained for a dual evaluator with live buffers
-    # for data or array parameters.
+    # Source of this build, kept only where a later call rebuilds from it: a
+    # dual evaluator with live buffers for data, or the IC-free rebuild that
+    # classifies a served run's baked parameters (D229).
     flat::Union{Nothing, EarthSciAST.FlattenedSystem}
+    # In a build with runtime array parameters, the Float64 default of each
+    # parameter its kernel bakes in (`:structural` or `:const_folded`, D229).
+    baked::Dict{String, Float64}
     fpnames::Vector{Symbol}
     fpidx::Vector{Int}
     # The problem built again with a live buffer per forcing slot
@@ -159,7 +163,7 @@ end
 _with(d::PlanDocument; path = d.path, perm = d.perm, pidx = d.pidx, array_inputs = d.array_inputs, held = d.held, fpidx = d.fpidx) =
     PlanDocument(
     String(path), d.prog, d.nslots, perm, pidx, array_inputs, d.slots, d.u0, d.threads, d.pool, d.lock, held,
-    d.f!, d.prob, d.flat, d.fpnames, fpidx, d.dataprob
+    d.f!, d.prob, d.flat, d.baked, d.fpnames, fpidx, d.dataprob
 )
 
 struct SplitSamples
@@ -389,13 +393,27 @@ function build_flat_document(path::AbstractString, opname::AbstractString, tspan
     w = DocWorkspace(prog, nslots, length(EarthSciAST.parameters(prog)), threads)
     fpnames = prob.p isa NamedTuple ? collect(Symbol, keys(prob.p)) : Symbol[]
     # A dual evaluation with forcing buffers rebuilds the problem from `flat`
-    # ([`evaluate_generic`](@ref)), and a build with runtime array parameters
-    # reads its baked defaults from `flat` and may rebuild from it (D229,
-    # `record_baked_defaults!`); no other document keeps it.
-    has_buffers = !isempty(EarthSciAST.forcing_slots(prog))
+    # ([`evaluate_generic`](@ref)). With runtime array parameters, the
+    # document records the defaults its kernel bakes in, and keeps `flat`
+    # only if an `ic` equation reads one of those parameters: such a
+    # document is classified again from a build without its `ic` equations
+    # (`resolve_baked_defaults!`, D229). No other document keeps it.
+    keep = !isempty(EarthSciAST.forcing_slots(prog))
+    baked = Dict{String, Float64}()
+    if arrays
+        structural = Set{String}()
+        for (k, c) in EarthSciAST.parameter_classes(prob)
+            c in (:structural, :const_folded) || continue
+            name = String(k)
+            push!(structural, name)
+            v = get(flat.parameters, name, nothing)
+            v !== nothing && v.default isa Float64 && (baked[name] = v.default)
+        end
+        keep = keep || ic_reads(flat, structural)
+    end
     return PlanDocument(
         String(path), prog, nslots, Int[], Int[], ArrayInputs(), slots, Float64.(u0), threads, DocWorkspace[w], ReentrantLock(), nothing,
-        prob.f!, prob, has_buffers || arrays ? flat : nothing, fpnames, Int[], Ref{Any}(nothing)
+        prob.f!, prob, keep ? flat : nothing, baked, fpnames, Int[], Ref{Any}(nothing)
     )
 end
 
@@ -1672,8 +1690,8 @@ end
 function record_baked_defaults!(baked, d, candidates, classes)
     for name in candidates
         get(classes, name, nothing) in (:structural, :const_folded) || continue
-        default = d.flat.parameters[name].default
-        default isa Float64 || continue
+        default = get(d.baked, name, nothing)
+        default === nothing && continue
         v = get!(baked, name, default)
         v === default ||
             throw(ConfigError("parameter $name is baked with conflicting defaults $v and $default in the plan's documents"))
@@ -2213,12 +2231,12 @@ function plan_problem(
             classes = EarthSciAST.parameter_classes(d.prob)
             candidates = Set{String}(n for (n, c) in classes if haskey(defaults, n) && c in (:structural, :const_folded))
             for name in candidates
-                v = d.flat.parameters[name].default
-                matching_defaults &= !(v isa Float64) || v === defaults[name]
+                v = get(d.baked, name, nothing)
+                matching_defaults &= v === nothing || v === defaults[name]
             end
             # IC-only reads can be marked structural. Defer checking the build
             # without ICs until a request tries to change a candidate.
-            if ic_reads(d.flat, candidates)
+            if d.flat !== nothing && ic_reads(d.flat, candidates)
                 push!(pending_baked_defaults, (d, candidates))
             else
                 record_baked_defaults!(baked_defaults, d, candidates, classes)
