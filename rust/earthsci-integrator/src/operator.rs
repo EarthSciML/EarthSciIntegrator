@@ -117,6 +117,21 @@ pub fn add_restricted<T: crate::Scalar>(
                 }
             }
         }
+        MatrixStorage::StaticBlock {
+            ncells,
+            pattern,
+            data,
+        } => {
+            let nc = *ncells;
+            for (slot, (i, j)) in pattern.entries().enumerate() {
+                for c in 0..nc {
+                    let v = m.get(d[i * nc + c], d[j * nc + c]);
+                    if v != T::zero() {
+                        data[slot * nc + c] += v;
+                    }
+                }
+            }
+        }
         MatrixStorage::BlockDiagonal { ncells, n, .. } => {
             let (nc, n) = (*ncells, *n);
             for i in 0..n {

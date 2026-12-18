@@ -1695,10 +1695,13 @@ impl<T: Scalar> LeafSpec<T> {
                         let mut w =
                             match (&self.column_layout, &self.cell_layout, compact_pattern, ls) {
                                 (Some(layout), _, _, _) => m.banded_workspace(layout.clone()),
-                                (None, None, _, LinsolveKind::StaticBlockLu) => self
-                                    .static_workspace(n, |nc, p| {
+                                (None, None, _, LinsolveKind::StaticBlockLu)
+                                    if m.w_gamma().is_some() =>
+                                {
+                                    self.static_workspace(n, |nc, p| {
                                         m.static_block_workspace(n, nc, p)
-                                    })?,
+                                    })?
+                                }
                                 (None, Some(layout), _, LinsolveKind::SparseBlockLu) => {
                                     m.sparse_block_workspace(layout.clone())
                                 }

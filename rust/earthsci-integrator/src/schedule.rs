@@ -902,6 +902,8 @@ pub struct Schedule<T: Scalar> {
     /// While building a grouped subcycle's child at a group (D196): the
     /// group's DOFs, to which its leaves, solves and maps are restricted.
     restrict: Option<Arc<BTreeSet<usize>>>,
+    // Build-time interning of projected patterns across subcycle groups.
+    static_patterns: StaticBlockPatterns,
 }
 
 /// What the adjoint will need, so the build can refuse missing calls.
@@ -961,6 +963,7 @@ impl<T: Scalar> Schedule<T> {
             group_pooled: std::sync::atomic::AtomicBool::new(false),
             group_min_lockstep: std::sync::atomic::AtomicUsize::new(DEFAULT_MIN_LOCKSTEP_LANES),
             restrict: None,
+            static_patterns: BTreeMap::new(),
         };
         if needs.adjoint {
             let mut inputs = BTreeSet::new();
@@ -973,6 +976,7 @@ impl<T: Scalar> Schedule<T> {
         }
         let root = s.build_node(node, "root", pb, needs, false, &hold_first)?;
         s.root = root;
+        s.static_patterns.clear();
         let mut ids = std::collections::HashSet::new();
         check_ids(&s.root, &mut ids)?;
         Ok(s)
@@ -1003,7 +1007,14 @@ impl<T: Scalar> Schedule<T> {
         Ok(match node {
             Node::Leaf(l) => {
                 let id = id_or(&l.id);
-                let spec = build_leaf_at(l, &id, pb, needs, self.restrict.as_deref())?;
+                let spec = build_leaf_at(
+                    l,
+                    &id,
+                    pb,
+                    needs,
+                    self.restrict.as_deref(),
+                    &mut self.static_patterns,
+                )?;
                 self.leaves.push(spec);
                 SNode::Leaf {
                     id,
@@ -1732,7 +1743,7 @@ fn build_leaf<T: Scalar>(
     pb: &ToyProblem<T>,
     needs: Needs,
 ) -> Result<LeafSpec<T>, Error> {
-    build_leaf_at(l, id, pb, needs, None)
+    build_leaf_at(l, id, pb, needs, None, &mut BTreeMap::new())
 }
 
 /// [`build_leaf`] restricted, at a subcycle's group (D196), to the DOFs
@@ -1743,6 +1754,7 @@ fn build_leaf_at<T: Scalar>(
     pb: &ToyProblem<T>,
     needs: Needs,
     restrict: Option<&BTreeSet<usize>>,
+    static_patterns: &mut StaticBlockPatterns,
 ) -> Result<LeafSpec<T>, Error> {
     let names = l
         .leaf
@@ -1923,10 +1935,8 @@ fn build_leaf_at<T: Scalar>(
     } else {
         Vec::new()
     };
-    let in_w = |k: usize| {
-        imex_implicit.get(k).copied().unwrap_or(true)
-            && !(tab.family == Family::Theta && l.theta == Some(0.0))
-    };
+    let has_w = !(tab.family == Family::Theta && l.theta == Some(0.0));
+    let in_w = |k: usize| has_w && imex_implicit.get(k).copied().unwrap_or(true);
     let method = match tab.family {
         Family::ExplicitRk => {
             LeafMethod::Erk(ExplicitRk::from_tableau(tab).map_err(Error::Config)?)
@@ -2004,7 +2014,8 @@ fn build_leaf_at<T: Scalar>(
                     linsolve(
                         l.linsolve.as_ref(),
                         Structure::BlockDiagonal { ncells: 1, n: 1 },
-                        id
+                        id,
+                        has_w,
                     ),
                     Ok(LinsolveKind::BlockLu { .. } | LinsolveKind::SparseBlockLu)
                 );
@@ -2020,9 +2031,10 @@ fn build_leaf_at<T: Scalar>(
                     l.linsolve.as_ref(),
                     Structure::BlockDiagonal { ncells: 1, n: 1 },
                     id,
+                    has_w,
                 )?
             } else {
-                linsolve(l.linsolve.as_ref(), structure, id).map_err(|e| {
+                linsolve(l.linsolve.as_ref(), structure, id, has_w).map_err(|e| {
                     // A block solver was requested for a dense leaf.
                     match (&block_err, &cell_err) {
                         (Some(b), _) if asks_block => Error::Config(b.clone()),
@@ -2059,7 +2071,7 @@ fn build_leaf_at<T: Scalar>(
             }
             // D246: static_block_lu eliminates the blocks in the order the
             // plan records for the operators, over their entries' fill.
-            if matches!(ls, LinsolveKind::StaticBlockLu) {
+            if has_w && matches!(ls, LinsolveKind::StaticBlockLu) {
                 let Structure::BlockDiagonal { ncells, n } = structure else {
                     unreachable!("linsolve refuses static_block_lu on other storage")
                 };
@@ -2069,9 +2081,14 @@ fn build_leaf_at<T: Scalar>(
                     .filter(|&(k, _)| in_w(k))
                     .map(|(_, o)| o)
                     .collect();
-                static_pattern = Some(Arc::new(static_block_pattern(
-                    &w_ops, &dofs, ncells, n, id,
-                )?));
+                static_pattern = Some(static_block_pattern(
+                    &w_ops,
+                    &dofs,
+                    ncells,
+                    n,
+                    id,
+                    static_patterns,
+                )?);
             }
             if tab.family == Family::Rosenbrock {
                 LeafMethod::Ros(Rosenbrock::from_tableau(tab).map_err(Error::Config)?, ls)
@@ -3312,6 +3329,7 @@ fn linsolve(
     v: Option<&serde_json::Value>,
     structure: Structure,
     id: &str,
+    has_w: bool,
 ) -> Result<LinsolveKind, Error> {
     use serde_json::Value;
     let block = matches!(structure, Structure::BlockDiagonal { .. });
@@ -3424,12 +3442,15 @@ fn linsolve(
         (LinsolveKind::SparseBlockLu, false) => Err(Error::Config(format!(
             "leaf {id}: sparse_block_lu needs block_diagonal or cell_block storage (operator-interface.md §8.3)"
         ))),
-        (LinsolveKind::StaticBlockLu, false) => Err(Error::Config(format!(
+        (LinsolveKind::StaticBlockLu, false) if has_w => Err(Error::Config(format!(
             "leaf {id}: static_block_lu needs a block_diagonal leaf (operator-interface.md §8.3, D246)"
         ))),
         _ => Ok(kind),
     }
 }
+
+type StaticBlockPatterns =
+    BTreeMap<(usize, Vec<usize>, BTreeSet<(usize, usize)>), Arc<StaticBlockPattern>>;
 
 /// `static_block_lu`'s symbolic factorization of a `block_diagonal` leaf
 /// over `dofs` (`ncells` blocks of `n` variables) whose Jacobian the
@@ -3444,7 +3465,8 @@ fn static_block_pattern<T: Scalar>(
     ncells: usize,
     n: usize,
     id: &str,
-) -> Result<StaticBlockPattern, Error> {
+    patterns: &mut StaticBlockPatterns,
+) -> Result<Arc<StaticBlockPattern>, Error> {
     let mut order: Option<(Vec<usize>, String)> = None;
     let mut edges = BTreeSet::new();
     for o in ops {
@@ -3478,12 +3500,20 @@ fn static_block_pattern<T: Scalar>(
             "leaf {id}: static_block_lu with no operator whose Jacobian it factors (D246)"
         )));
     };
-    StaticBlockPattern::new(n, &order, edges).map_err(|e| {
-        Error::Config(format!(
-            "leaf {id}: static_block_lu: operator {name}'s recorded elimination order \
-             does not cover the leaf's {n} variables: {e} (D246)"
-        ))
-    })
+    match patterns.entry((n, order, edges)) {
+        std::collections::btree_map::Entry::Occupied(e) => Ok(e.get().clone()),
+        std::collections::btree_map::Entry::Vacant(e) => {
+            let (n, order, edges) = e.key();
+            let pattern =
+                StaticBlockPattern::new(*n, order, edges.iter().copied()).map_err(|e| {
+                    Error::Config(format!(
+                        "leaf {id}: static_block_lu: operator {name}'s recorded elimination order \
+                     does not cover the leaf's {n} variables: {e} (D246)"
+                    ))
+                })?;
+            Ok(e.insert(Arc::new(pattern)).clone())
+        }
+    }
 }
 
 type ControlParts = (Tolerances, ControllerKind, Option<f64>, f64, Option<f64>);
@@ -7556,7 +7586,7 @@ mod tests {
     #[test]
     fn linsolve_options() {
         let block = Structure::BlockDiagonal { ncells: 2, n: 3 };
-        let ls = |v: serde_json::Value| linsolve(Some(&v), block, "l");
+        let ls = |v: serde_json::Value| linsolve(Some(&v), block, "l", true);
         assert!(matches!(
             ls(serde_json::json!({"block_lu": {"pivot": false}})),
             Ok(LinsolveKind::BlockLu { pivot: false })
@@ -7603,7 +7633,12 @@ mod tests {
             },
         ] {
             assert!(matches!(
-                linsolve(Some(&serde_json::json!("static_block_lu")), structure, "l"),
+                linsolve(
+                    Some(&serde_json::json!("static_block_lu")),
+                    structure,
+                    "l",
+                    true
+                ),
                 Err(Error::Config(_))
             ));
         }

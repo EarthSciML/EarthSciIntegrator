@@ -31,6 +31,7 @@ struct StaticBlockPattern
     n::Int
     order::Vector{Int}
     entries::Vector{Int}
+    slots::Dict{Int, Int}
     diag::Vector{Int}
     lower_start::Vector{Int}
     lower_row::Vector{Int}
@@ -95,7 +96,8 @@ function StaticBlockPattern(n::Integer, order::AbstractVector{<:Integer}, edges)
         j < i && push!(columns[j + 1], i)
     end
     s = StaticBlockPattern(
-        n, collect(Int, order), entries, [slot[(p, p)] for p in 0:(n - 1)],
+        n, collect(Int, order), entries, Dict(e => k - 1 for (k, e) in enumerate(entries)),
+        [slot[(p, p)] for p in 0:(n - 1)],
         [0], Int[], Int[], [0], Int[], Int[], Int[], [0], Int[], Int[], [0], Int[], Int[]
     )
     for p in 0:(n - 1)
@@ -133,6 +135,28 @@ end
 """The entries `(row, col)` (0-based, leaf order) of the factors, in slot order."""
 static_entries(s::StaticBlockPattern) = [(divrem(e, s.n)...,) for e in s.entries]
 
+"""Jacobian entries in the static factor layout, with the cell index innermost."""
+struct StaticBlockJacobian{T} <: JacobianStorage
+    ncells::Int
+    pattern::StaticBlockPattern
+    data::Vector{T}
+end
+StaticBlockJacobian{T}(nc, s) where {T} = StaticBlockJacobian(nc, s, zeros(T, nc * length(s)))
+
+@inline function addentry!(J::StaticBlockJacobian, i::Integer, j::Integer, v)
+    nc, s = J.ncells, J.pattern
+    ri, ci = divrem(i - 1, nc)
+    rj, cj = divrem(j - 1, nc)
+    ci == cj || throw(ArgumentError("entry ($i, $j) couples cells $ci and $cj of a block-diagonal Jacobian"))
+    slot = get(s.slots, ri * s.n + rj, -1)
+    if 0 <= ri < s.n && 0 <= rj < s.n && slot >= 0
+        J.data[slot * nc + ci + 1] += v
+    elseif !(0 <= ri < s.n && 0 <= rj < s.n && iszero(v))
+        throw(ArgumentError("block-diagonal entry ($i, $j) is outside its pattern"))
+    end
+    return J
+end
+
 """`static_block_lu`'s factors of `ncells` blocks, cell innermost: slot `s` of cell `c` at `s·ncells + c`."""
 struct StaticBlockLU{T}
     ncells::Int
@@ -157,6 +181,28 @@ function lu_factor_static(W::BlockJacobian{T}, s::StaticBlockPattern; factors = 
     @inbounds for (k, e) in enumerate(s.entries), c in 1:nc
         F[(k - 1) * nc + c] = a[e * nc + c]
     end
+    return _factor_static!(F, nc, s)
+end
+
+"""Load σM − J directly into the factor slots and factor it in place."""
+function lu_factor_static(J::StaticBlockJacobian, σ; mass = nothing, factors = nothing)
+    nc, s = J.ncells, J.pattern
+    T = promote_type(eltype(J.data), typeof(σ))
+    F = factors === nothing ? Vector{T}(undef, length(J.data)) : resize!(factors, length(J.data))
+    @inbounds for k in eachindex(F, J.data)
+        F[k] = -J.data[k]
+    end
+    @inbounds for (slot, row) in zip(s.diag, s.order), c in 1:nc
+        if mass === nothing || !mass[row * nc + c]
+            k = slot * nc + c
+            F[k] = σ - J.data[k]
+        end
+    end
+    return _factor_static!(F, nc, s)
+end
+
+function _factor_static!(F, nc, s)
+    n = s.n
     u = 0
     @inbounds for p in 0:(n - 1)
         d = s.diag[p + 1] * nc
@@ -247,7 +293,7 @@ lu_solve_transpose(F::StaticBlockLU, b::AbstractVector) =
     lu_solve_transpose!(F, copyto!(Vector{promote_type(eltype(F.F), eltype(b))}(undef, length(b)), b))
 
 """
-    static_block_pattern(jac_ops, st::BlockDiagonalStructure, id) -> StaticBlockPattern
+    static_block_pattern(jac_ops, st::BlockDiagonalStructure, id, patterns) -> StaticBlockPattern
 
 `static_block_lu`'s symbolic factorization of a `block_diagonal` leaf whose
 Jacobian the bound planned operators `jac_ops` form (D246): the entries of a
@@ -255,7 +301,7 @@ cell's block that their Jacobians can fill, eliminated in the order the plan
 records for their `structure.block`. Every operator must record one, and each,
 restricted to the leaf's variables, must be the same and hold every one of them.
 """
-function static_block_pattern(jac_ops, st::BlockDiagonalStructure, id)
+function static_block_pattern(jac_ops, st::BlockDiagonalStructure, id, patterns)
     nc, n = st.ncells, st.n
     isempty(jac_ops) && throw(ConfigError("leaf $id: static_block_lu with no operator whose Jacobian it factors (D246)"))
     order = nothing
@@ -265,13 +311,14 @@ function static_block_pattern(jac_ops, st::BlockDiagonalStructure, id)
         (o isa LeafOperator && !isempty(o.op.block_order)) || throw(
             ConfigError("leaf $id: static_block_lu needs every operator it factors to record a block_diagonal elimination order (structure.block), and operator $(opname(o)) does not (spec/methods.md §4.2, D246)")
         )
-        L, loc = o.op.layout, o.leaf.loc
+        L, dofs = o.op.layout, o.leaf.dofs
         oo = Int[]
         for x in o.op.block_order
             haskey(L.offset, x) || continue
-            k = findfirst(d -> loc[d] > 0, _var_dofs(L, x))
-            k === nothing && continue
-            push!(oo, (loc[_var_dofs(L, x)[k]] - 1) ÷ nc)
+            range = _var_dofs(L, x)
+            k = searchsortedfirst(dofs, first(range))
+            k <= length(dofs) && dofs[k] <= last(range) || continue
+            push!(oo, (k - 1) ÷ nc)
         end
         if order === nothing
             order, first_name = oo, opname(o)
@@ -283,7 +330,10 @@ function static_block_pattern(jac_ops, st::BlockDiagonalStructure, id)
         end
     end
     return try
-        StaticBlockPattern(n, order, sort!(collect(edges)))
+        projected = sort!(collect(edges))
+        get!(patterns, (n, order, projected)) do
+            StaticBlockPattern(n, order, projected)
+        end
     catch e
         e isa ArgumentError || rethrow()
         throw(ConfigError("leaf $id: static_block_lu: operator $first_name's recorded elimination order does not cover the leaf's $n variables: $(e.msg) (D246)"))

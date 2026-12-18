@@ -750,6 +750,12 @@ pub enum MatrixStorage<T> {
         layout: Arc<CellBlockLayout>,
         data: Vec<T>,
     },
+    /// Independent cell blocks in the fixed factor slot order (D246).
+    StaticBlock {
+        ncells: usize,
+        pattern: Arc<crate::static_block::StaticBlockPattern>,
+        data: Vec<T>,
+    },
     /// Sparse independent cell blocks, including lane-innermost storage for a
     /// certified pattern.
     SparseBlock(SparseBlockMatrix<T>),
@@ -789,6 +795,17 @@ impl<T: Scalar> MatrixStorage<T> {
         Self::SparseBlock(SparseBlockMatrix::mixed(layout))
     }
 
+    pub(crate) fn static_block(
+        ncells: usize,
+        pattern: Arc<crate::static_block::StaticBlockPattern>,
+    ) -> Self {
+        Self::StaticBlock {
+            ncells,
+            data: vec![T::zero(); ncells * pattern.len()],
+            pattern,
+        }
+    }
+
     pub(crate) fn reduced_block(ncells: usize, pattern: Arc<BlockReduction>) -> Self {
         Self::SparseBlock(SparseBlockMatrix::reduced(ncells, pattern))
     }
@@ -823,6 +840,7 @@ impl<T: Scalar> MatrixStorage<T> {
             MatrixStorage::SparseBlock(a) => &a.data,
             MatrixStorage::Dense { data, .. }
             | MatrixStorage::BlockDiagonal { data, .. }
+            | MatrixStorage::StaticBlock { data, .. }
             | MatrixStorage::Banded { data, .. }
             | MatrixStorage::CellBlock { data, .. } => data,
         }
@@ -834,6 +852,7 @@ impl<T: Scalar> MatrixStorage<T> {
             MatrixStorage::SparseBlock(a) => &mut a.data,
             MatrixStorage::Dense { data, .. }
             | MatrixStorage::BlockDiagonal { data, .. }
+            | MatrixStorage::StaticBlock { data, .. }
             | MatrixStorage::Banded { data, .. }
             | MatrixStorage::CellBlock { data, .. } => data,
         }
@@ -851,6 +870,23 @@ impl<T: Scalar> MatrixStorage<T> {
                 let (j, c2) = (col / *ncells, col % *ncells);
                 assert_eq!(c, c2, "block-diagonal entry ({row}, {col}) crosses cells");
                 data[(i * *n + j) * *ncells + c] += v;
+            }
+            MatrixStorage::StaticBlock {
+                ncells,
+                pattern,
+                data,
+            } => {
+                let (i, c) = (row / *ncells, row % *ncells);
+                let (j, c2) = (col / *ncells, col % *ncells);
+                assert_eq!(c, c2, "block-diagonal entry ({row}, {col}) crosses cells");
+                if let Some(slot) = pattern.slot(i, j) {
+                    data[slot * *ncells + c] += v;
+                } else {
+                    assert!(
+                        v == T::zero() && i < pattern.size() && j < pattern.size(),
+                        "block-diagonal entry ({row}, {col}) is outside its pattern"
+                    );
+                }
             }
             MatrixStorage::Banded { layout, data } => {
                 let k = layout
@@ -879,6 +915,21 @@ impl<T: Scalar> MatrixStorage<T> {
                     T::zero()
                 } else {
                     data[(i * *n + j) * *ncells + c]
+                }
+            }
+            MatrixStorage::StaticBlock {
+                ncells,
+                pattern,
+                data,
+            } => {
+                let (i, c) = (row / *ncells, row % *ncells);
+                let (j, c2) = (col / *ncells, col % *ncells);
+                if c != c2 {
+                    T::zero()
+                } else {
+                    pattern
+                        .slot(i, j)
+                        .map_or(T::zero(), |slot| data[slot * *ncells + c])
                 }
             }
             MatrixStorage::Banded { layout, data } => match layout.offset(row, col) {
@@ -1002,6 +1053,22 @@ impl<T: Scalar> MatrixStorage<T> {
                         data[k] = sigma - j[k];
                     }
                 }
+            }
+            (
+                MatrixStorage::StaticBlock {
+                    ncells,
+                    pattern,
+                    data,
+                },
+                MatrixStorage::StaticBlock {
+                    ncells: c2,
+                    pattern: p2,
+                    data: j,
+                },
+            ) => {
+                assert_eq!(ncells, c2);
+                assert!(Arc::ptr_eq(pattern, p2) || pattern == p2);
+                pattern.shift(*ncells, data, j, sigma, mass);
             }
             _ => panic!("shifted_negation: storage shapes differ"),
         }
@@ -2708,12 +2775,34 @@ impl<T: Scalar> LinearSolver<T> {
                 };
                 lu.factor(a)
             }
-            LinearSolver::StaticBlock(lu) => {
-                let MatrixStorage::BlockDiagonal { data, .. } = a else {
-                    panic!("static_block_lu needs block_diagonal storage");
-                };
-                lu.factor(data)
-            }
+            LinearSolver::StaticBlock(lu) => match a {
+                MatrixStorage::BlockDiagonal { data, .. } => lu.factor(data),
+                MatrixStorage::StaticBlock { pattern, data, .. } => {
+                    assert!(Arc::ptr_eq(lu.pattern(), pattern) || lu.pattern() == pattern);
+                    lu.factor_slots(data)
+                }
+                _ => panic!("static_block_lu needs block_diagonal storage"),
+            },
+        }
+    }
+
+    /// Factors σM − J, forming it directly in the static solver's factor slots.
+    pub(crate) fn factor_shifted(
+        &mut self,
+        jac: &MatrixStorage<T>,
+        w: Option<&mut MatrixStorage<T>>,
+        sigma: T,
+        mass: Option<&[bool]>,
+    ) -> bool {
+        if let (LinearSolver::StaticBlock(lu), MatrixStorage::StaticBlock { pattern, data, .. }) =
+            (&mut *self, jac)
+        {
+            assert!(Arc::ptr_eq(lu.pattern(), pattern) || lu.pattern() == pattern);
+            lu.factor_shifted(data, sigma, mass)
+        } else {
+            let w = w.expect("iteration matrix workspace");
+            w.shifted_negation_masked(jac, sigma, mass);
+            self.factor(w)
         }
     }
 

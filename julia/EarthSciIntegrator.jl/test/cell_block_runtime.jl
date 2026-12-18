@@ -362,8 +362,8 @@ end
 # Against dense_lu and block_lu without pivoting, to roundoff, on a leaf over
 # every cell and on a grouped subcycle; and on the cell-scoped leaf of
 # pointwise_chemistry.
-function _network_run(linsolve; grouped = false, n = 12)
-    r = [0.3 * 10.0^(5 * (i - 1) / (n - 1)) for i in 1:n]
+function _network_run(linsolve; grouped = false, n = 12, theta = nothing)
+    r = theta === nothing ? [0.3 * 10.0^(5 * (i - 1) / (n - 1)) for i in 1:n] : fill(0.7, n)
     x(v) = Dict("op" => "index", "args" => [v, "i"])
     op(o, a...) = Dict("op" => o, "args" => collect(Any, a))
     faq(e) = Dict("op" => "faq", "args" => [], "output_idx" => ["i"], "ranges" => Dict("i" => Dict("from" => "cell")), "expr" => e)
@@ -396,6 +396,10 @@ function _network_run(linsolve; grouped = false, n = 12)
         "leaf" => "chem", "alg" => "KPP_Rodas3", "jacobian" => "symbolic", "linsolve" => linsolve,
         "control" => Dict("controller" => "KPP", "dt0" => 0.01, "reltol" => 1.0e-4, "abstol" => 1.0e-9, "dt_scope" => "global")
     )
+    if theta !== nothing
+        merge!(leaf, Dict("alg" => "Theta", "theta" => theta, "dt" => 0.25))
+        delete!(leaf, "control")
+    end
     node = grouped ? Dict("id" => "groups", "subcycle" => leaf, "group" => ["cell"], "limits" => [Dict("max" => 2)], "resolution" => "none") :
         merge(leaf, Dict("id" => "chem_all"))
     config = Dict(
@@ -425,12 +429,26 @@ _largest_relative_difference(a, b) = maximum(
     @test leaf.linsolve.kind === :static_block_lu
     P = leaf.linsolve.pattern
     @test P.n == 6 && P.order != 0:5 && length(P) < 36
+    st = CB.structure(leaf.ops)
+    J = CB.jacobian_storage(leaf.linsolve, st, Float64, st.ncells * st.n)
+    @test length(J.data) == st.ncells * length(P)
+    ws = CB.new_workspace(leaf.method)
+    J = CB.workspace_jacobian(st, ws, P)
+    F = CB.workspace_factor(J, 1.0, (; ls = leaf.linsolve, mass = nothing), ws)
+    @test CB.issuccess_lu(F) && length(F.F) == length(J.data)
+    @test isempty(ws.iteration_matrix)
     for ref in (_network_run(Dict("dense_lu" => Dict())), _network_run(Dict("block_lu" => Dict("pivot" => false))))
         @test ref.retcode == "Success"
         @test _largest_relative_difference(run, ref) < 1.0e-9
     end
     grouped = _network_run("static_block_lu"; grouped = true)
     @test grouped.retcode == "Success"
+    leaves = _cb_leaves(grouped.root)
+    @test length(leaves) == st.ncells
+    first_pattern = first(leaves).linsolve.pattern
+    @test all(l -> l.linsolve.pattern === first_pattern, leaves)
+    @test first_pattern.order == P.order
+    @test first_pattern.entries == P.entries
     @test _largest_relative_difference(grouped, _network_run(Dict("dense_lu" => Dict()); grouped = true)) < 1.0e-9
 
     scoped = _cell_block_run("named"; fixture = "pointwise_chemistry", solver = "static_block_lu", macro_dt = 600)
@@ -440,4 +458,16 @@ _largest_relative_difference(a, b) = maximum(
     @test leaf.linsolve.kind === :static_block_lu
     @test leaf.scope !== nothing
     @test scoped.outputs[end][2] ≈ ref.outputs[end][2] rtol = 1.0e-12
+end
+
+
+@testset "static_block_lu Theta endpoint" begin
+    for theta in (0.0, 0.5)
+        statik = _network_run("static_block_lu"; theta, n = 2)
+        dense = _network_run("dense_lu"; theta, n = 2)
+        @test statik.retcode == dense.retcode == "Success"
+        leaf = only(_cb_leaves(statik.root))
+        @test (leaf.linsolve.pattern === nothing) == iszero(theta)
+        @test _largest_relative_difference(statik, dense) <= (iszero(theta) ? 0 : 1.0e-10)
+    end
 end

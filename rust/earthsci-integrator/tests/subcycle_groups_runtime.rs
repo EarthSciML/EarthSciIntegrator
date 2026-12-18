@@ -1347,13 +1347,19 @@ fn static_block_lu_agrees_with_dense_and_batches() {
 
     // Grouped, in lock-step batches and alone.
     let path = network_inputs("static_grouped", &r, json!("static_block_lu"), true);
-    let (alone, _) = try_run_batches(
+    let (alone, grouped) = try_run_batches(
         &path,
         &scratch(&["static_grouped", "alone"]),
         1,
         Some(1),
         false,
     );
+    let leaves = &grouped.schedule.leaves;
+    assert_eq!(leaves.len(), r.len());
+    let pattern = leaves[0].static_pattern.as_ref().unwrap();
+    assert!(leaves
+        .iter()
+        .all(|l| Arc::ptr_eq(l.static_pattern.as_ref().unwrap(), pattern)));
     let alone = alone.unwrap();
     for lanes in [3, 8, 64] {
         let (run, _) = try_run_lockstep(
@@ -1380,6 +1386,43 @@ fn static_block_lu_agrees_with_dense_and_batches() {
     );
     let d = largest_relative_difference(&alone, &dense.unwrap());
     assert!(d < 1e-9, "grouped, against dense_lu: {d}");
+}
+
+#[test]
+fn static_block_lu_theta_at_zero_skips_the_jacobian() {
+    let run_theta = |theta, solver, name: &str| {
+        let path = network_inputs(name, &[0.3, 0.7], json!(solver), false);
+        let mut rc: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let leaf = &mut rc["schedule"]["sequence"][0];
+        leaf["alg"] = json!("Theta");
+        leaf["theta"] = json!(theta);
+        leaf["dt"] = json!(0.25);
+        leaf.as_object_mut().unwrap().remove("control");
+        std::fs::write(&path, serde_json::to_vec(&rc).unwrap()).unwrap();
+        run(&path, &scratch(&[name, "plan"]))
+    };
+
+    let (statik, spec) = run_theta(0.0, "static_block_lu", "theta_zero_static");
+    let leaf = &spec.schedule.leaves[0];
+    assert!(leaf.static_pattern.is_none());
+    assert!(leaf
+        .take_work(leaf.dofs.len())
+        .unwrap()
+        .imp()
+        .unwrap()
+        .jac
+        .data()
+        .is_empty());
+    let (dense, _) = run_theta(0.0, "dense_lu", "theta_zero_dense");
+    assert_bitwise(&statik, &dense, "Theta at zero");
+
+    let (statik, spec) = run_theta(0.5, "static_block_lu", "theta_half_static");
+    let leaf = &spec.schedule.leaves[0];
+    let pattern = leaf.static_pattern.as_ref().unwrap();
+    let mut work = leaf.take_work(leaf.dofs.len()).unwrap();
+    assert_eq!(work.imp().unwrap().jac.data().len(), 2 * pattern.len());
+    let (dense, _) = run_theta(0.5, "dense_lu", "theta_half_dense");
+    assert!(largest_relative_difference(&statik, &dense) < 1.0e-10);
 }
 
 /// D246: `static_block_lu` needs `block_diagonal` storage and a recorded

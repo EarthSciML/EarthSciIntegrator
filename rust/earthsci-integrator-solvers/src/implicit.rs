@@ -299,6 +299,14 @@ impl Implicit {
         structure: Structure,
         linsolve: LinsolveKind,
     ) -> Result<ImplicitWork<T>, String> {
+        if linsolve == LinsolveKind::StaticBlockLu && self.w_gamma().is_none() {
+            let lu = LinearSolver::new(LinsolveKind::DenseLu, Structure::Dense, 0)?;
+            return Ok(self.workspace_with_matrices(
+                n,
+                MatrixStorage::zeros(Structure::Dense, 0),
+                lu,
+            ));
+        }
         let lu = LinearSolver::new(linsolve, structure, n)?;
         Ok(self.workspace_with_matrices(n, MatrixStorage::for_solver(structure, n, linsolve), lu))
     }
@@ -364,11 +372,10 @@ impl Implicit {
         ncells: usize,
         pattern: Arc<crate::static_block::StaticBlockPattern>,
     ) -> ImplicitWork<T> {
-        let width = pattern.size();
-        assert_eq!(ncells * width, n);
+        assert_eq!(ncells * pattern.size(), n);
         self.workspace_with_matrices(
             n,
-            MatrixStorage::zeros(Structure::BlockDiagonal { ncells, n: width }, n),
+            MatrixStorage::static_block(ncells, pattern.clone()),
             LinearSolver::static_block(ncells, pattern),
         )
     }
@@ -390,7 +397,7 @@ impl Implicit {
             r: v(),
             ustep: v(),
             e: vec![0.0; n],
-            w: jac.clone(),
+            w: (!matches!(jac, MatrixStorage::StaticBlock { .. })).then(|| jac.clone()),
             jac,
             lu,
             unew: v(),
@@ -437,8 +444,8 @@ impl Implicit {
         w.factored = None;
         let sigma = 1.0 / (h * self.w_gamma()?);
         jac(part, &mut w.jac, u, t);
-        w.w.shifted_negation_masked(&w.jac, T::from_f64(sigma), w.mass.as_deref());
-        w.lu.factor(&w.w).then_some(sigma)
+        w.lu.factor_shifted(&w.jac, w.w.as_mut(), T::from_f64(sigma), w.mass.as_deref())
+            .then_some(sigma)
     }
 
     /// Takes one step of size `h` from `(un, t)`.
@@ -903,7 +910,7 @@ pub struct ImplicitWork<T> {
     /// `J` at the last factorization.
     pub jac: MatrixStorage<T>,
     /// `σI − J`.
-    w: MatrixStorage<T>,
+    w: Option<MatrixStorage<T>>,
     /// Its factorization.
     pub lu: LinearSolver<T>,
     /// `u_{n+1}`.

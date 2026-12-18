@@ -338,12 +338,17 @@ end
 
 has_increments(nodes) = any(n -> n isa SequenceNode && n.increments !== nothing, nodes)
 
+const StaticBlockPatterns = Dict{Tuple{Int, Vector{Int}, Vector{Tuple{Int, Int}}}, StaticBlockPattern}
+
 struct ForwardWorkspacePools
     shu_osher::Dict{Int, ForwardWorkspacePool{ShuOsherWorkspace}}
     rosenbrock::ForwardWorkspacePool{BlockRosenbrockWorkspace}
+    static_patterns::StaticBlockPatterns
 end
 
-ForwardWorkspacePools() = ForwardWorkspacePools(Dict{Int, ForwardWorkspacePool{ShuOsherWorkspace}}(), ForwardWorkspacePool{BlockRosenbrockWorkspace}())
+ForwardWorkspacePools() = ForwardWorkspacePools(
+    Dict{Int, ForwardWorkspacePool{ShuOsherWorkspace}}(), ForwardWorkspacePool{BlockRosenbrockWorkspace}(), StaticBlockPatterns()
+)
 
 """
     build_node(spec, prob, path) -> Node
@@ -936,14 +941,15 @@ function build_leaf(spec::AbstractDict, prob::ToyProblem, id::String, workspace_
             throw(UnsupportedError("leaf $id: jacobian '$jacobian' is not implemented in this stage (symbolic is)"))
         st = structure(opsum)
         auto_banded = split && ls === nothing && st isa ColumnStructure
-        linsolve = parse_linsolve(auto_banded ? "banded" : ls, st, id)
+        linsolve = parse_linsolve(auto_banded ? "banded" : ls, st, id; has_w = !isempty(jac_indices))
         # `jac_indices` excludes the IMEX explicit part, θ = 0 and the frozen
         # sum (operator-interface.md §3, D145).
         jac_ops = ops[jac_indices]
         # D246: static_block_lu eliminates the blocks in the order the plan
         # records for the operators, over their entries' fill.
-        if linsolve.kind === :static_block_lu
-            linsolve = LinsolveSpec(:static_block_lu, false, static_block_pattern(jac_ops, st, id))
+        if linsolve.kind === :static_block_lu && !isempty(jac_indices)
+            pattern = static_block_pattern(jac_ops, st, id, workspace_pools.static_patterns)
+            linsolve = LinsolveSpec(:static_block_lu, false, pattern)
         end
         # D131: a banded W holds the couplings inside each column only.
         if linsolve.kind === :banded

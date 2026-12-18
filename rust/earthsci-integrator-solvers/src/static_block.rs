@@ -27,7 +27,7 @@
 
 use crate::linalg::lu_multiple;
 use crate::Scalar;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 /// The symbolic factorization of one block: its elimination order and the
 /// pattern of its factors, laid out for the numerical factorization and the
@@ -40,6 +40,8 @@ pub struct StaticBlockPattern {
     /// Each slot's entry `(row, col)` as `row·n + col`, the offset of the
     /// entry in a row-major `n × n` block.
     entries: Vec<usize>,
+    /// Factor slot for a row-major entry, shared by all cells.
+    slots: HashMap<usize, usize>,
     /// The slot of pivot `p`'s diagonal.
     diag: Vec<usize>,
     /// Column `p` of `L`: the rows eliminated after `p` with an entry in
@@ -123,7 +125,7 @@ impl StaticBlockPattern {
         }
         // Slots: one per entry of the factors, row by row in elimination
         // positions.
-        let mut slot_of = std::collections::HashMap::new();
+        let mut slot_of = HashMap::new();
         let mut entries = Vec::new();
         for (i, row) in rows.iter().enumerate() {
             for &j in row {
@@ -142,6 +144,7 @@ impl StaticBlockPattern {
             n,
             order: order.to_vec(),
             entries: Vec::new(),
+            slots: HashMap::new(),
             diag: (0..n).map(|p| slot(p, p)).collect(),
             lower_start: vec![0],
             lower_row: Vec::new(),
@@ -197,6 +200,11 @@ impl StaticBlockPattern {
                 "the factors of the {n} × {n} block have too many entries"
             ));
         }
+        s.slots = entries
+            .iter()
+            .enumerate()
+            .map(|(slot, &e)| (e, slot))
+            .collect();
         s.entries = entries;
         Ok(s)
     }
@@ -225,6 +233,36 @@ impl StaticBlockPattern {
     /// order.
     pub fn entries(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
         self.entries.iter().map(|&k| (k / self.n, k % self.n))
+    }
+
+    pub(crate) fn slot(&self, row: usize, col: usize) -> Option<usize> {
+        if row >= self.n || col >= self.n {
+            return None;
+        }
+        self.slots.get(&(row * self.n + col)).copied()
+    }
+
+    /// Forms σM − J in slot order, rounding each diagonal subtraction once.
+    pub(crate) fn shift<T: Scalar>(
+        &self,
+        nc: usize,
+        out: &mut [T],
+        jac: &[T],
+        sigma: T,
+        mass: Option<&[bool]>,
+    ) {
+        assert_eq!(out.len(), jac.len());
+        for (v, &j) in out.iter_mut().zip(jac) {
+            *v = -j;
+        }
+        for (&slot, &row) in self.diag.iter().zip(&self.order) {
+            for c in 0..nc {
+                if mass.is_none_or(|m| !m[row * nc + c]) {
+                    let k = slot * nc + c;
+                    out[k] = sigma - jac[k];
+                }
+            }
+        }
     }
 
     /// The multiply-adds of one block's factorization (the divisions not
@@ -273,13 +311,35 @@ impl<T: Scalar> StaticBlockLu<T> {
         let nc = self.ncells;
         let s = &*self.pattern;
         assert_eq!(a.len(), nc * s.n * s.n);
+        if nc == 1 {
+            for (v, &e) in self.lu.iter_mut().zip(&s.entries) {
+                *v = a[e];
+            }
+        } else {
+            for (k, &e) in s.entries.iter().enumerate() {
+                self.lu[k * nc..(k + 1) * nc].copy_from_slice(&a[e * nc..(e + 1) * nc]);
+            }
+        }
+        self.factor_loaded()
+    }
+
+    pub(crate) fn factor_slots(&mut self, a: &[T]) -> bool {
+        self.lu.copy_from_slice(a);
+        self.factor_loaded()
+    }
+
+    pub(crate) fn factor_shifted(&mut self, jac: &[T], sigma: T, mass: Option<&[bool]>) -> bool {
+        self.pattern
+            .shift(self.ncells, &mut self.lu, jac, sigma, mass);
+        self.factor_loaded()
+    }
+
+    fn factor_loaded(&mut self) -> bool {
+        let (nc, s) = (self.ncells, &*self.pattern);
         self.ok = false;
         if nc == 1 {
-            self.ok = self.factor_single(a);
+            self.ok = self.factor_single();
             return self.ok;
-        }
-        for (k, &e) in s.entries.iter().enumerate() {
-            self.lu[k * nc..(k + 1) * nc].copy_from_slice(&a[e * nc..(e + 1) * nc]);
         }
         let lu = &mut self.lu;
         let mut u = 0;
@@ -316,14 +376,11 @@ impl<T: Scalar> StaticBlockLu<T> {
         self.ok
     }
 
-    /// [`factor`](Self::factor) for one cell: the same operations in the
+    /// [`factor_loaded`](Self::factor_loaded) for one cell: the same operations in the
     /// same order, without the loops over cells.
-    fn factor_single(&mut self, a: &[T]) -> bool {
+    fn factor_single(&mut self) -> bool {
         let s = &*self.pattern;
         let lu = &mut self.lu;
-        for (v, &e) in lu.iter_mut().zip(&s.entries) {
-            *v = a[e];
-        }
         let mut u = 0;
         for p in 0..s.n {
             let piv = lu[s.diag[p]];
@@ -588,6 +645,69 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn shifted_jacobian_uses_only_factor_slots() {
+        use crate::linalg::{LinearSolver, MatrixStorage, Structure};
+        let order = [1, 0, 2];
+        let edges = [(0, 1), (1, 2)];
+        let pattern = Arc::new(StaticBlockPattern::new(3, &order, edges).unwrap());
+        for nc in [1, 4] {
+            let mut j = MatrixStorage::static_block(nc, pattern.clone());
+            let mut dense_j =
+                MatrixStorage::zeros(Structure::BlockDiagonal { ncells: nc, n: 3 }, nc * 3);
+            let mut mass = vec![false; nc * 3];
+            mass[nc - 1] = true;
+            for (i, k) in edges.into_iter().chain((0..3).map(|i| (i, i))) {
+                for c in 0..nc {
+                    let v = -((i + k + c + 1) as f64);
+                    j.add(i * nc + c, k * nc + c, v);
+                    dense_j.add(i * nc + c, k * nc + c, v);
+                }
+            }
+            assert_eq!(j.data().len(), nc * pattern.len());
+            assert!(j.data().len() < dense_j.data().len());
+            let mut lu = LinearSolver::static_block(nc, pattern.clone());
+            assert!(lu.factor_shifted(&j, None, 0.25, Some(&mass)));
+            let mut dense_w = dense_j.clone();
+            dense_w.shifted_negation_masked(&dense_j, 0.25, Some(&mass));
+            let mut reference = LinearSolver::static_block(nc, pattern.clone());
+            assert!(reference.factor(&dense_w));
+            for transpose in [false, true] {
+                let mut b = vec![1.0; nc * 3];
+                let mut expected = b.clone();
+                if transpose {
+                    lu.solve_t(&mut b);
+                    reference.solve_t(&mut expected);
+                } else {
+                    lu.solve(&mut b);
+                    reference.solve(&mut expected);
+                }
+                assert!(b
+                    .iter()
+                    .zip(expected)
+                    .all(|(x, y)| x.to_bits() == y.to_bits()));
+            }
+        }
+    }
+
+    #[test]
+    fn finite_factors_can_give_an_inaccurate_solution() {
+        let pattern = Arc::new(StaticBlockPattern::new(2, &[0, 1], [(0, 1), (1, 0)]).unwrap());
+        let a = [2f64.powi(-54), 1.0, 1.0, 1.0];
+        let mut lu = StaticBlockLu::new(1, pattern);
+        assert!(lu.factor(&a));
+        let mut x = [1.0, 0.0];
+        lu.solve(&mut x);
+        assert_eq!(x, [0.0, 1.0]);
+
+        let mut pivoted = BlockLu::new(1, 2, true);
+        assert!(pivoted.factor(&a));
+        let mut x = [1.0, 0.0];
+        pivoted.solve(&mut x);
+        assert!((x[0] + 1.0).abs() < f64::EPSILON);
+        assert!((x[1] - 1.0).abs() < f64::EPSILON);
     }
 
     #[test]

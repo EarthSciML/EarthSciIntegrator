@@ -54,7 +54,7 @@ The leaf's `linsolve` option. `"auto"` (or absent) is `block_lu` on a
 block-diagonal leaf and `dense_lu` otherwise. `block_lu.pivot` defaults to
 `true` (spec/run-config.md does not give a default; see the stage report).
 """
-function parse_linsolve(x, s::Structure, id)
+function parse_linsolve(x, s::Structure, id; has_w = true)
     kind, opts = if x === nothing || x == "auto"
         (s isa BlockDiagonalStructure ? "block_lu" : "dense_lu"), Dict{String, Any}()
     elseif x isa AbstractString
@@ -87,7 +87,7 @@ function parse_linsolve(x, s::Structure, id)
             throw(UnsupportedError("leaf $id: block_lu refine = $(opts["refine"]) (iterative refinement) is not implemented in this stage"))
         return LinsolveSpec(:block_lu, Bool(get(opts, "pivot", true)))
     elseif kind == "static_block_lu"
-        s isa BlockDiagonalStructure ||
+        (!has_w || s isa BlockDiagonalStructure) ||
             throw(ConfigError("leaf $id: static_block_lu needs a block_diagonal leaf (operator-interface.md §8.3, D246)"))
         isempty(opts) || throw(ConfigError("leaf $id: static_block_lu takes no options"))
         return LinsolveSpec(:static_block_lu, false)
@@ -108,7 +108,8 @@ end
 
 """The Jacobian storage the leaf's linear solver owns (operator-interface.md §4)."""
 jacobian_storage(ls::LinsolveSpec, s::Structure, ::Type{T}, N) where {T} =
-    ls.kind in (:block_lu, :static_block_lu) ? (s isa CellBlockStructure ? CellBlockJacobian{T}(s) : BlockJacobian{T}(s.ncells, s.n)) :
+    ls.kind === :static_block_lu ? StaticBlockJacobian{T}(s.ncells, ls.pattern) :
+    ls.kind === :block_lu ? (s isa CellBlockStructure ? CellBlockJacobian{T}(s) : BlockJacobian{T}(s.ncells, s.n)) :
     ls.kind === :sparse_block_lu ? SparseBlockJacobian{T}(s, N) :
     ls.kind === :banded ? BandedJacobian{T}(s) : DenseJacobian{T}(N)
 
@@ -1139,4 +1140,5 @@ Form `W = α I - J` from the Jacobian storage and factor it with the leaf's
 linear solver. Check `issuccess_lu` before solving.
 """
 factor_W(J::Union{DenseJacobian, BlockJacobian, BandedJacobian, CellBlockJacobian}, α, ls::LinsolveSpec; mass = nothing) =
-    ls.kind === :static_block_lu ? lu_factor_static(form_W(J, α, mass), ls.pattern) : lu_factor(form_W(J, α, mass), ls.pivot)
+    lu_factor(form_W(J, α, mass), ls.pivot)
+factor_W(J::StaticBlockJacobian, α, ::LinsolveSpec; mass = nothing) = lu_factor_static(J, α; mass)
