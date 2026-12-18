@@ -240,14 +240,19 @@ function same_layout(slots::DocSlots, vm)
     end
     for b in vm.blocks
         sb = get(slots.blocks, b.name, nothing)
-        (sb !== nothing && sb[1] == b.base && length(sb[2]) == length(b.lo)) || return false
-        stride = 1
-        for d in eachindex(b.lo)
-            (b.lo[d] == 1 && b.hi[d] == sb[2][d] && b.strides[d] == stride) || return false
-            stride *= sb[2][d]
-        end
+        (sb !== nothing && sb[1] == b.base && matches_state_block(b, sb[2])) || return false
     end
     return length(vm.scalars) + length(vm.blocks) == length(slots.blocks)
+end
+
+function matches_state_block(b, ext)
+    length(b.lo) == length(ext) || return false
+    stride = 1
+    for d in eachindex(ext)
+        (b.lo[d] == 1 && b.hi[d] == ext[d] && b.strides[d] == stride) || return false
+        stride *= ext[d]
+    end
+    return true
 end
 
 """The slots of block `x` of `s`, column-major, or `nothing` without one."""
@@ -394,26 +399,53 @@ function build_flat_document(path::AbstractString, opname::AbstractString, tspan
     )
 end
 
-"""`d` with its canonical permutation and parameter map for the layout `L` and parameter names `pnames`."""
-function bind_document(d::PlanDocument, L::DofLayout, pnames::Vector{String}, opname)
+function matching_block_start(slots::DocSlots, x, ext)
+    b = get(slots.blocks, x, nothing)
+    return b !== nothing && b[2] == ext ? b[1] : nothing
+end
+
+function matching_block_start(slots::EarthSciAST.StateLayout, x, ext)
+    isempty(ext) && return get(slots.scalars, x, nothing)
+    i = get(slots.block_of, x, 0)
+    i == 0 && return nothing
+    b = slots.blocks[i]
+    return matches_state_block(b, ext) ? b.base : nothing
+end
+
+"""Map the canonical DOFs to slots. Use `element` for mismatched blocks, or return `nothing` if it is absent."""
+function slot_permutation(element, slots, L::DofLayout)
+    if element === nothing
+        # Check before allocating a full permutation when the caller will
+        # fall back to an elementwise gather for the entire layout.
+        for (x, ext) in L.extents
+            if prod(ext; init = 1) != 0 && matching_block_start(slots, x, ext) === nothing
+                return nothing
+            end
+        end
+    end
     # Whole variables at a time: a variable the document lays out with the
     # layout's extents takes its block's slots in order (both column-major).
     perm = Vector{Int}(undef, length(L.names))
     for (x, o) in L.offset
         ext = L.extents[x]
         n = prod(ext; init = 1)
-        b = get(d.slots.blocks, x, nothing)
-        if b !== nothing && b[2] == ext
-            for k in 1:n
-                perm[o + k] = b[1] + k - 1
-            end
+        start = matching_block_start(slots, x, ext)
+        if start !== nothing
+            copyto!(perm, o + 1, start:(start + n - 1), 1, n)
         else
             for k in 1:n
-                e = L.names[o + k]
-                perm[o + k] = get(d.slots, e) do
-                    throw(ConfigError("operator '$opname': $(basename(d.path)) does not declare state element $e"))
-                end
+                perm[o + k] = element(L.names[o + k])
             end
+        end
+    end
+    return perm
+end
+
+"""`d` with its canonical permutation and parameter map for the layout `L` and parameter names `pnames`."""
+function bind_document(d::PlanDocument, L::DofLayout, pnames::Vector{String}, opname)
+    perm = slot_permutation(d.slots, L) do e
+        get(d.slots, e) do
+            throw(ConfigError("operator '$opname': $(basename(d.path)) does not declare state element $e"))
         end
     end
     pindex = Dict(n => i for (i, n) in enumerate(pnames))
@@ -2500,14 +2532,18 @@ function data_initial_state(file, F, tspan, L::DofLayout)
         e isa InterruptException && rethrow()
         throw(ConfigError("building a derived document with the model's data, for the initial state, failed: " * sprint(showerror, e)))
     end
-    vm = Dict{String, Int}(String(k) => Int(v) for (k, v) in prob.var_map)
-    return Float64[
-        prob.u0[
-            get(vm, n) do
-                throw(ConfigError("the derived document built with the model's data has no state element $n"))
-            end,
-        ] for n in L.names
-    ]
+    return initial_state_in_layout(prob.u0, prob.var_map, L) do n
+        throw(ConfigError("the derived document built with the model's data has no state element $n"))
+    end
+end
+
+function initial_state_in_layout(missing, u0::Vector{Float64}, vm, L::DofLayout)
+    if vm isa EarthSciAST.StateLayout
+        perm = slot_permutation(nothing, vm, L)
+        perm === nothing || return u0[perm]
+    end
+    slots = Dict{String, Int}(String(k) => Int(v) for (k, v) in vm)
+    return Float64[u0[get(() -> missing(n), slots, n)] for n in L.names]
 end
 
 bitwise_same(a, b) = length(a) == length(b) && all(i -> reinterpret(UInt64, a[i]) == reinterpret(UInt64, b[i]), eachindex(a))
