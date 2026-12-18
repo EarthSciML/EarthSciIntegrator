@@ -1280,6 +1280,7 @@ impl Team<'_> {
             let handles: Vec<_> = parts
                 .into_iter()
                 .map(|(at, pos, dofs)| {
+                    crate::count_thread_start();
                     s.spawn(move || {
                         let _scope = crate::planned::CellScope::enter(sets.clone(), at);
                         let r = f(&pos, &dofs);

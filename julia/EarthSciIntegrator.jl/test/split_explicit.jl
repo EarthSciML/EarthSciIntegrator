@@ -100,7 +100,23 @@ using EarthSciIntegrator: build_plan_run, forward!, plan, plan_dict, replay, rer
             data = plan_dict(draft)
             @test !haskey(data["derived"], "derived/S.jacobian.esm")
             @test !haskey(data["derived"], "derived/Fu.jacobian.esm")
-            @test haskey(data["derived"], "derived/Fp.jacobian.esm") == (mode == "implicit")
+            # §6.2: only the implicit fast stage differentiates Fp, and its
+            # band in column Fu.u falls outside its writes, so its Jacobian
+            # document is the split one, with the own-column bands only; the
+            # plan's structure keeps every band.
+            @test !haskey(data["derived"], "derived/Fp.jacobian.esm")
+            @test haskey(data["derived"], "derived/Fp.split_jacobian.esm") == (mode == "implicit")
+            fp_bands = data["operators"]["Fp"]["structure"]["bands"]
+            @test any(b -> b["col"] == "Fu.u", fp_bands)
+            if mode == "implicit"
+                @test data["derived"]["derived/Fp.split_jacobian.esm"]["kind"] == "split_jacobian"
+                bytes = EarthSciIntegrator.derived_files(draft.ctx.backend)["derived/Fp.split_jacobian.esm"]
+                fields = keys(JSON.parse(bytes)["models"]["JacobianEval"]["variables"])
+                @test length(fields) == count(b -> b["col"] == "Fp.p", fp_bands)
+                # §8.1: the numerical band check holds Fu.u at its sample.
+                full = plan(input; validate = "full")
+                @test full.ctx.backend.report["band_model"]["Fp"] <= 1.0e-10
+            end
             # D151, D175: a split node's frozen operator is classified frozen,
             # the operators it advances split_explicit (as Rust's planner does).
             @test data["operators"]["F"]["stiffness"]["source"] == "frozen"
@@ -203,6 +219,56 @@ using EarthSciIntegrator: build_plan_run, forward!, plan, plan_dict, replay, rer
     end
 end
 
+@testset "split Jacobians with switching and frozen uses" begin
+    expr(op, args...) = Dict("op" => op, "args" => Any[args...])
+    function component(name, initial, rhs)
+        return Dict(
+            "variables" => Dict(name => Dict("type" => "unknown", "default" => initial)),
+            "equations" => [Dict("lhs" => Dict("op" => "D", "args" => [name], "wrt" => "t"), "rhs" => rhs)]
+        )
+    end
+    models = Dict(
+        "S" => component("u", 1.0, -0.1),
+        "F" => component("p", 0.5, expr("-", "S.u", expr("ifelse", expr(">", "p", 0.0), "p", expr("*", 2, "p"))))
+    )
+    split = Dict("split_explicit" => Dict("slow" => "S", "fast" => "F", "alg" => "WRF_RK3", "substeps" => 2))
+    config = Dict{String, Any}(
+        "esm_integrator" => "0.1.0", "model" => "model.esm", "step" => Dict("dt" => 0.125),
+        "schedule" => split,
+        "operators" => Dict(name => Dict("select" => Dict("components" => name)) for name in keys(models))
+    )
+    model = Dict(
+        "esm" => "1.3.0", "metadata" => Dict("name" => "split-jacobian"),
+        "models" => models, "solver" => Dict("time_span" => Dict("start" => 0, "end" => 0.25))
+    )
+    mktempdir() do dir
+        model_path = joinpath(dir, "model.esm")
+        input = joinpath(dir, "split.run.json")
+        @testset "state-dependent switching in an implicit fast operator" begin
+            write(model_path, JSON.json(model))
+            write(input, JSON.json(config))
+            draft = plan(input)
+            @test haskey(plan_dict(draft)["derived"], "derived/F.split_jacobian.esm")
+            out = joinpath(dir, "switching")
+            write_plan(draft, out)
+            run, _ = build_plan_run(out)
+            forward!(run)
+            @test run.retcode == "Success"
+        end
+        @testset "implicit fast operator also frozen in an auto leaf" begin
+            models["F"] = component("p", 0.5, expr("-", "S.u", "p"))
+            models["L"] = component("q", 1.0, expr("*", -1, "q"))
+            config["operators"]["L"] = Dict("select" => Dict("components" => "L"))
+            config["schedule"] = Dict("sequence" => [split, Dict("leaf" => "L", "alg" => "auto", "frozen" => ["F"])])
+            write(model_path, JSON.json(model))
+            write(input, JSON.json(config))
+            draft = plan(input)
+            @test draft.stiffness["F"] == (:nonstiff, "split_explicit")
+            @test haskey(plan_dict(draft)["derived"], "derived/F.split_jacobian.esm")
+        end
+    end
+end
+
 @testset "stage maps and implicit_after in a split_explicit plan" begin
     dt, ns, steps = 0.125, 4, 3
     expr(op, args...) = Dict("op" => op, "args" => Any[args...])
@@ -222,7 +288,7 @@ end
         "A" => comp(Dict("fw" => observed, "fph" => observed), eq("fw", expr("*", -1, "W.ph")), eq("fph", expr("*", 2, "W.w"))),
         "Dm" => comp(
             Dict("f" => observed, "h" => parameter),
-            eq("f", expr("*", -1, expr("+", 2, "h"), expr("+", "W.w", "S.qh")))
+            eq("f", expr("*", -1, expr("+", 2, "h"), expr("+", "W.w", "S.qh", expr("*", 0.2, "W.ph"))))
         ),
         "S" => comp(
             Dict("q" => state(0.05), "qh" => observed, "floor" => observed, "dk" => parameter),
@@ -256,12 +322,13 @@ end
                 qheld = hold_first && stage > 1 ? 0.0 : q
                 ph, w = pn, wn
                 h = dk / count
-                first = frozen_first && stage == 1 ? -3 * (wn + qn) : 0.0
+                first = frozen_first && stage == 1 ? -3 * (wn + qn + 0.2pn) : 0.0
                 for _ in 1:count
                     p0, w0 = ph, w
                     w1 = (w0 - h * p0 - 2h^2 * θ * (1 - θ) * w0 + h * first) / (1 + 2h^2 * θ^2)
                     γ = 2 + h
-                    w = frozen_first ? w1 : (w1 - h * γ * qheld) / (1 + h * γ)
+                    ph1 = p0 + 2h * (θ * w1 + (1 - θ) * w0)
+                    w = frozen_first ? w1 : (w1 - h * γ * (qheld + 0.2ph1)) / (1 + h * γ)
                     ph = p0 + 2h * (θ * w + (1 - θ) * w0)
                 end
                 q = max(qn + dk * rq, -dk)
@@ -289,7 +356,9 @@ end
             @test resolved["implicit_after"] == after
             @test resolved["implicit_after_bind_dt"] == Dict("damp" => Dict("Dm.h" => "leaf"))
             @test data["operators"]["damp"]["held"] == ["S.qh"]
+            @test any(b -> b["col"] == "W.ph", data["operators"]["damp"]["structure"]["bands"])
             @test haskey(data["derived"], "derived/damp.jacobian.esm")
+            @test !haskey(data["derived"], "derived/damp.split_jacobian.esm")
             out = joinpath(dir, vertical)
             write_plan(draft, out)
             run, _ = build_plan_run(out)
