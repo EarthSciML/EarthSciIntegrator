@@ -11,6 +11,7 @@ The state of one planning run, passed to the passes and to the
 mutable struct PlanContext
     inputs::PlanInputs
     config::AbstractDict
+    schedule::Union{AbstractDict, AbstractString}
     model::PlanModel
     backend::PlanBackend
     axes::Axes
@@ -51,7 +52,7 @@ function plan_context(inp::PlanInputs, backend::PlanBackend; tspan = nothing)
     axes = resolve_axes(m, inp.config)
     time = resolve_time(m, inp.config; tspan)
     return PlanContext(
-        inp, inp.config, m, backend, axes, time, Term[], Dict{String, PlanOperator}(),
+        inp, inp.config, inp.config["schedule"], m, backend, axes, time, Term[], Dict{String, PlanOperator}(),
         Dict{String, Dict{String, Any}}(), String[], Dict{String, Vector{String}}(), Dict{String, PlanModel}(), Dict{String, Dict{String, Vector{String}}}(),
         Dict{String, Vector{Term}}(), Set{String}(), Dict{String, Dict{String, Any}}()
     )
@@ -121,9 +122,8 @@ function plan(config_path::AbstractString; tspan = nothing, validate::Union{Noth
     # §7.1: the schedule's tree, as the operators' localities give it.
     sched = config["schedule"]
     splitting = m.file.solver === nothing ? nothing : m.file.solver.splitting
-    root = sched == "auto" ?
-        build_snode(auto_schedule(ctx.ops, splitting), "root", "/schedule", true) :
-        build_snode(sched, "root", "/schedule", false)
+    ctx.schedule = sched == "auto" ? auto_schedule(ctx.ops, splitting) : sched
+    root = build_snode(ctx.schedule, "root", "/schedule", sched == "auto")
     # §5.4.1 (D165): each operator's held observeds, then, for an operator
     # that has some, its terms' band lists, locality and DOF sets again on
     # the model as it sees it.

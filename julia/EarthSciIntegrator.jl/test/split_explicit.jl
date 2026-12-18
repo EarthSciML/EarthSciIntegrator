@@ -574,3 +574,59 @@ end
         @test u ≈ vec(uref) rtol = 1.0e-12
     end
 end
+
+@testset "own-column Jacobian across separate leaves" begin
+    @isdefined(REPO) || include("paths.jl")
+    cfg = JSON.parsefile(joinpath(PFIX, "toy_advection_reaction", "strang.run.json"))
+    model = JSON.parsefile(joinpath(CONF, "toys", "advection_reaction.esm"))
+    # Transport writes A. Reaction now writes only B, but still reads A.
+    popfirst!(model["models"]["Reaction"]["equations"])
+    model["coupling"][1]["require_match"] = false
+    mktempdir() do dir
+        cfg["model"] = "model.esm"
+        write(joinpath(dir, cfg["model"]), JSON.json(model))
+        input = joinpath(dir, "run.json")
+        explicit = cfg["schedule"]
+        cfg["schedule"] = "auto"
+        write(input, JSON.json(cfg))
+        draft = plan(input)
+        @test haskey(plan_dict(draft)["derived"], "derived/reaction.split_jacobian.esm")
+        @test draft.stiffness["reaction"][2] == "gershgorin"
+        @test EarthSciIntegrator.gershgorin_bound(draft.ctx.backend, draft.ctx, draft.ctx.ops["reaction"]) == 25.0
+
+        cfg["schedule"] = explicit
+        reaction = explicit["strang"][2]
+        reaction["alg"] = "RK4"
+        reaction["dt"] = 0.001
+        delete!(reaction, "jacobian")
+        delete!(reaction, "linsolve")
+        write(input, JSON.json(cfg))
+        out = joinpath(dir, "plan")
+        write_plan(plan(input), out)
+        run, pp = build_plan_run(out)
+        @test forward!(run).retcode == "Success"
+        op = pp.prob.operators["reaction"]
+        handle = getfield(op, :jac)
+        @test handle isa EarthSciIntegrator.DeferredBuild
+        @test !EarthSciIntegrator.provides(op, :vjp_u)
+        @test handle.value === nothing
+
+        # A joint implicit leaf would need the omitted derivative dB'/dA.
+        cfg = Dict{String, Any}("esm_integrator" => "0.1.0", "step" => pp.plan["step"])
+        cfg["schedule"] = Dict(
+            "leaf" => ["transport", "reaction"], "alg" => "BackwardEuler",
+            "implicit_solve" => "linearized", "dt" => "step"
+        )
+        @test_throws r"operator 'reaction'.*does not provide jac" EarthSciIntegrator.build_run(cfg; tspan = pp.prob.tspan, prob = pp.prob)
+        @test handle.value === nothing
+        cfg["schedule"] = Dict("leaf" => ["transport", "reaction"], "alg" => "RK4", "dt" => 0.005)
+        run = EarthSciIntegrator.build_run(cfg; tspan = pp.prob.tspan, prob = pp.prob)
+        @test forward!(run).retcode == "Success"
+        @test handle.value === nothing
+
+        cfg["schedule"] = Dict("leaf" => "reaction", "alg" => "BackwardEuler", "implicit_solve" => "linearized", "dt" => "step")
+        run = EarthSciIntegrator.build_run(cfg; tspan = pp.prob.tspan, prob = pp.prob)
+        @test forward!(run).retcode == "Success"
+        @test handle.value isa EarthSciIntegrator.PlanDocument
+    end
+end

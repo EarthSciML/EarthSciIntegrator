@@ -611,7 +611,7 @@ config has no `adjoint` ([`own_columns_only`](@ref), D254).
 function jacobian_document!(b::DiffBackend, ctx, op::PlanOperator)
     a = artifacts!(b, ctx, op)
     a.jac === nothing && !haskey(ctx.config, "adjoint") &&
-        own_columns_only(ctx.config["schedule"], op.name, op.writes) && split_jacobian!(b, ctx, op)
+        own_columns_only(ctx.schedule, op.name, op.writes) && split_jacobian!(b, ctx, op)
     # §6.2 item 5: the right-hand-side document's stubs, so the data-fed
     # parameters keep their data rules (EarthSciASTDiff#55).
     a.jac === nothing &&
@@ -792,9 +792,10 @@ function jac_built!(b::DiffBackend, ctx, op::PlanOperator)
     a = artifacts!(b, ctx, op)
     if a.jac_built === nothing
         L = layout!(b, ctx)
+        doc = jacobian_document!(b, ctx, op)
         _, bands = jacobian_bands(a)
         a.jac_built = build_document(
-            jacobian_document!(b, ctx, op).flat, L, ctx.time; fields = band_fields(L, bands), probes = held_probes(ctx, op)
+            doc.flat, L, ctx.time; fields = band_fields(L, bands), probes = held_probes(ctx, op)
         )
         a.points = band_points(L, bands; operators = a.rhs.flat.template_registry)
     end

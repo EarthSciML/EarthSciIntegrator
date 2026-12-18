@@ -2446,10 +2446,18 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
     }
     fn provides_jac_over(&self, dofs: &[usize]) -> bool {
         // A split_jacobian document gives the columns of the operator's own
-        // writes (spec/plan.md §6.2): a Jacobian over any of them. Both
-        // lists ascend.
+        // writes (spec/plan.md §6.2). Search the written variables' ranges,
+        // whose number does not grow with grid size.
         self.jacobian.is_some()
-            && (!self.split_jacobian || dofs.iter().all(|d| self.writes.binary_search(d).is_ok()))
+            && (!self.split_jacobian
+                || dofs.iter().all(|&d| {
+                    let i = self
+                        .rhs_writes
+                        .partition_point(|&(start, _, len)| start + len <= d);
+                    self.rhs_writes
+                        .get(i)
+                        .is_some_and(|&(start, _, _)| start <= d)
+                }))
     }
     fn provides(&self, call: Call) -> bool {
         // ft from the time-derivative document (or zero for an operator

@@ -406,6 +406,12 @@ function build_run(
         any(n -> n isa EveryNode, nodes) &&
             throw(UnsupportedError("the adjoint through an every node is not implemented in this stage"))
         for n in nodes
+            if n isa SolveNode
+                for op in n.ops
+                    provides(op, :vjp_u) ||
+                        throw(ConfigError("operator '$(opname(op))' of solve node $(n.id) does not provide vjp_u, which the adjoint needs"))
+                end
+            end
             n isa LeafNode && n.scope !== nothing && throw(
                 UnsupportedError("leaf $(n.id): the adjoint of a dt_scope cell or shard leaf arrives with M4 (spec/partitioning.md §11)")
             )
@@ -493,7 +499,7 @@ function build_run(
         # missing a call, whatever the order of the `leaves` Dict.
         in_order = [leaves[n.id] for n in nodes if haskey(leaves, n.id)]
         for leaf in in_order, op in leaf.ops.ops
-            need = isempty(wrt_p) ? Symbol[] : [:vjp_p]
+            need = isempty(wrt_p) ? [:vjp_u] : [:vjp_u, :vjp_p]
             # hess_u is zero for an operator linear in u, and is not called
             # for it (operator-interface.md §3).
             if leaf.method isa IMEXEulerMethod && leaf.method.linearized && (leaf.imex === nothing || op in leaf.imex[2].ops)

@@ -145,8 +145,8 @@ advances `op` alone with no operator frozen into it, a `solve` of `op` whose
 split's fast stage. A `coupled` node, a leaf that also advances or freezes
 another operator, and an `implicit_after` entry read, or may read, other
 columns. Uses that read no Jacobian (an explicit split's stages, a `frozen`
-list) do not count; `false` when no use reads it. `node` is the run
-config's schedule as written (the Rust planner's `schedule::own_columns_only`).
+list) do not count; `false` when no use reads it. `node` is the written,
+generated or resolved schedule (the Rust planner's `schedule::own_columns_only`).
 """
 own_columns_only(node, op::AbstractString, writes) = _own_column_uses(node, String(op), Set{String}(writes)) === true
 
