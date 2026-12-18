@@ -85,6 +85,13 @@ function fill_array_inputs(inputs, fs, p)
     return fs
 end
 
+# The state slots of one block at cell coordinates zero, and the stride
+# along each cell set. Add the cell's stride-weighted indices to the slots.
+struct CellReadBlock
+    slots::Vector{Int}
+    strides::Vector{Int}
+end
+
 """
     DocSlots
 
@@ -157,13 +164,18 @@ struct PlanDocument
     # The problem built again with a live buffer per forcing slot
     # (`param_arrays`), on the first dual evaluation with forcing.
     dataprob::Base.RefValue{Any}
+    # Shared by solves restricted to groups. The inverse depends on the
+    # model-to-layout binding, and the block geometry on the cell sets.
+    cell_bindings::Vector{Tuple{Union{Nothing, Vector{Int}}, Vector{Int}}}
+    cell_blocks::Dict{Vector{String}, Union{Nothing, Vector{CellReadBlock}}}
 end
 
 """`d` with another `path` (the plan directory's own, for a document a cache built for another plan), `perm`, `pidx`, `array_inputs`, `held` or `fpidx`."""
 _with(d::PlanDocument; path = d.path, perm = d.perm, pidx = d.pidx, array_inputs = d.array_inputs, held = d.held, fpidx = d.fpidx) =
     PlanDocument(
     String(path), d.prog, d.nslots, perm, pidx, array_inputs, d.slots, d.u0, d.threads, d.pool, d.lock, held,
-    d.f!, d.prob, d.flat, d.baked, d.fpnames, fpidx, d.dataprob
+    d.f!, d.prob, d.flat, d.baked, d.fpnames, fpidx, d.dataprob,
+    perm === d.perm ? d.cell_bindings : empty(d.cell_bindings), d.cell_blocks
 )
 
 struct SplitSamples
@@ -413,7 +425,8 @@ function build_flat_document(path::AbstractString, opname::AbstractString, tspan
     end
     return PlanDocument(
         String(path), prog, nslots, Int[], Int[], ArrayInputs(), slots, Float64.(u0), threads, DocWorkspace[w], ReentrantLock(), nothing,
-        prob.f!, prob, keep ? flat : nothing, baked, fpnames, Int[], Ref{Any}(nothing)
+        prob.f!, prob, keep ? flat : nothing, baked, fpnames, Int[], Ref{Any}(nothing),
+        Tuple{Union{Nothing, Vector{Int}}, Vector{Int}}[], Dict{Vector{String}, Union{Nothing, Vector{CellReadBlock}}}()
     )
 end
 
@@ -543,7 +556,7 @@ function evaluate(f, d::PlanDocument, u, p, t, fs = nothing, shifts = (); at_cel
         else
             # Only the slots the cell program reads at the group's cell, as
             # the whole fill would set them (D196).
-            _fill_cell_slots!(U, u, group_cell_slots(gc, d.prog, d.perm, model_to_layout)::Vector{Tuple{Int, Int}})
+            _fill_cell_slots!(U, u, group_cell_slots(gc, d, model_to_layout)::Vector{Tuple{Int, Int}})
         end
         @inbounds for j in eachindex(d.pidx)
             P[j] = p[d.pidx[j]]
@@ -945,7 +958,7 @@ end
 
 function held_values(h::HeldInputs, u, p, t, F = h.values)
     fs = h.forcing === nothing ? nothing : forcing_set_for(h.forcing, F.resid.prog, Float64(t), h.fs)
-    return evaluate(du -> _frozen_slots(du, F.resid.perm, F.fdofs), F.resid, frozen_state_vector(F, u), p, t, fs)
+    return evaluate_frozen(du -> _frozen_slots(du, F.resid.perm, F.fdofs), F, u, p, t, fs)
 end
 
 """
@@ -2400,10 +2413,10 @@ end
 PlannedMap(name, F, targets, params = Tuple{Int, Int}[]) = PlannedMap(name, F, targets, params, nothing, EpochSetRef())
 forcing_epochs(op::PlannedMap) = op.forcing === nothing ? Float64[] : discrete_epochs(op.forcing)
 
-function frozen_values(op::PlannedMap, u, p, t)
-    fs = op.forcing === nothing ? nothing : forcing_set_for(op.forcing, op.F.resid.prog, t, op.cache)
-    return frozen_values(op.F, u, p, t, fs)
-end
+"""The forcing set the map document of `op` is evaluated with at `t` (`nothing`: the document's own)."""
+map_forcing_set(op::PlannedMap, t) = op.forcing === nothing ? nothing : forcing_set_for(op.forcing, op.F.resid.prog, t, op.cache)
+
+frozen_values(op::PlannedMap, u, p, t) = frozen_values(op.F, u, p, t, map_forcing_set(op, t))
 
 param_writes(op::PlannedMap) = Int[i for (_, i) in op.params]
 function apply_params!(op::PlannedMap, pout, u, p, t, Δ)

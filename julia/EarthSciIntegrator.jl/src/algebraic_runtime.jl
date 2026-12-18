@@ -90,7 +90,26 @@ end
 
 """The values of the frozen observeds `O_m` at the model state `x` (spec/plan.md §6.5), each column-major."""
 function frozen_values(F::FrozenDocs, x, p, t, fs = nothing)
-    return evaluate(du -> _frozen_slots(du, F.resid.perm, F.fdofs), F.resid, frozen_state_vector(F, x), p, t, fs)
+    return evaluate_frozen(du -> _frozen_slots(du, F.resid.perm, F.fdofs), F, x, p, t, fs)
+end
+
+"""
+    evaluate_frozen(f, F, x, p, t, fs = nothing)
+
+`f(du)` with `du` the output of the frozen residual document of `F` at the
+frozen layout's state at the model state `x` ([`frozen_state_vector`](@ref)):
+the model's states from `x`, the frozen states zero. With Float64 states and
+parameters the document's buffer is filled from `x` through `F.tolf` and no
+frozen-layout state is built ([`evaluate`](@ref)'s `model_to_layout`), so an
+evaluation at a group's cells moves only those cells' elements.
+"""
+function evaluate_frozen(f, F::FrozenDocs, x, p, t, fs = nothing)
+    if eltype(x) === Float64 && eltype(p) === Float64
+        length(x) == length(F.tolf) ||
+            throw(DimensionMismatch("the model state has $(length(x)) values for $(length(F.tolf)) model DOFs"))
+        return evaluate(f, F.resid, x, p, t, fs; model_to_layout = F.tolf)
+    end
+    return evaluate(f, F.resid, frozen_state_vector(F, x), p, t, fs)
 end
 
 # Each frozen observed's values from the frozen document's output `du`: a
@@ -938,6 +957,14 @@ function _with_z(u, dofs, z)
     return x
 end
 
+"""`x` (a model state) with the unknowns `z` at their DOFs `dofs`, in place."""
+function _place_z!(x::Vector{Float64}, dofs, z)
+    @inbounds for (i, d) in enumerate(dofs)
+        x[d] = z[i]
+    end
+    return x
+end
+
 """The frozen documents of `info`, which a picard method or `converged.rel_change` needs (spec/plan.md §6.5)."""
 function _frozen(info::AlgebraicInfo, m::SolveMethod)
     (m.kind === :picard || m.kind === :relax || m.relchange > 0) || return nothing
@@ -1258,6 +1285,10 @@ function relax_attempt(ops, info::AlgebraicInfo, F, u, z0, p, t, m::SolveMethod,
     φold = zeros(nz)
     aold = zeros(nz)
     g = zeros(nz)
+    # The iterate's model state, copied on the first partial-cell pass and
+    # reused on subsequent passes.
+    xz = nothing
+    on = cells === nothing ? nothing : falses(size(cells.cells, 2))
     for k in 1:m.maxiter
         _profile_solve_count(:iterations)
         _profile_solve_count(:blocks_iterated, count(!, stopped))
@@ -1266,7 +1297,7 @@ function relax_attempt(ops, info::AlgebraicInfo, F, u, z0, p, t, m::SolveMethod,
         # values are never read again.
         act = nothing
         if cells !== nothing
-            on = falses(size(cells.cells, 2))
+            fill!(on, false)
             for i in 1:nz
                 stopped[B.of[i][1]] || (on[cells.cell_of[i]] = true)
             end
@@ -1277,7 +1308,8 @@ function relax_attempt(ops, info::AlgebraicInfo, F, u, z0, p, t, m::SolveMethod,
             k > 1 && (vals = frozen_values(F, _with_z(u, dofs, z), p, t))
             g = residual_at(ops, dofs, u, z, p, t)
         else
-            x = _with_z(u, dofs, z)
+            xz === nothing && (xz = Float64.(u))
+            x = _place_z!(xz, dofs, z)
             k > 1 && relax_frozen!(vals, cells, x, p, t, act)
             relax_residual!(g, cells, x, p, t, act)
         end
@@ -1305,7 +1337,7 @@ function relax_attempt(ops, info::AlgebraicInfo, F, u, z0, p, t, m::SolveMethod,
             if act === nothing
                 vals = frozen_values(F, _with_z(u, dofs, z), p, t)
             else
-                relax_frozen!(vals, cells, _with_z(u, dofs, z), p, t, act)
+                relax_frozen!(vals, cells, _place_z!(xz, dofs, z), p, t, act)
             end
         end
         for (b, blk) in enumerate(B.blocks)
@@ -1950,6 +1982,68 @@ end
 const RELAX_CELL_CHUNK = 16
 
 """
+    CellReads
+
+Where one document of a [`RelaxCells`](@ref) takes its state. `blocks`
+describes the slots a cell program reads at a cell ([`cell_read_blocks`](@ref)).
+`canonical` gives the model DOF of each slot (0 for a slot filled with zero).
+Both are shared across solves using the same binding and cell sets. When
+`blocks` is `nothing`, every slot is filled. `n` is the model state length.
+"""
+struct CellReads
+    n::Int
+    blocks::Union{Nothing, Vector{CellReadBlock}}
+    canonical::Vector{Int}
+end
+
+"""
+The [`CellReads`](@ref) of document `d` over the sets `sets`. Its permutation
+binds the state buffer to the model state, through `model_to_layout` for a
+frozen document (the model DOFs' indices in its frozen layout).
+"""
+function cell_reads(d::PlanDocument, model_to_layout, sets::Vector{String})
+    n = model_to_layout === nothing ? length(d.perm) : length(model_to_layout)
+    return CellReads(n, cell_read_blocks(d, sets), canonical_of_slots(d, model_to_layout))
+end
+
+"""Fill the slots of `U` that a cell program reads at the cells `act` (positions into a [`RelaxCells`](@ref)'s cells) from the model state `x`, as [`CellReads`](@ref) `r` lists them."""
+function fill_cell_reads!(U::Vector{Float64}, x::AbstractVector{Float64}, r::CellReads, cells::Matrix{Int32}, act)
+    length(x) == r.n || throw(DimensionMismatch("the model state has $(length(x)) values for $(r.n) model DOFs"))
+    blocks, canonical = r.blocks, r.canonical
+    if blocks === nothing
+        @inbounds for s in eachindex(canonical)
+            i = canonical[s]
+            U[s] = i == 0 ? 0.0 : x[i]
+        end
+        return U
+    end
+    @inbounds for c in act, b in blocks
+        shift = cell_read_shift(b, cells, c)
+        for base in b.slots
+            s = base + shift
+            i = canonical[s]
+            U[s] = i == 0 ? 0.0 : x[i]
+        end
+    end
+    return U
+end
+
+"""
+The buffers of one evaluation of a [`RelaxCells`](@ref) document: the cell
+program's workspace, the document's state, output and parameter buffers,
+its auxiliary buffer (zero: a cell program reads it and never writes it) and
+the list of cells evaluated.
+"""
+mutable struct RelaxWorkspace
+    const cw::Any                   # an EarthSciAST.CellWorkspace
+    const U::Vector{Float64}
+    const du::Vector{Float64}
+    const P::Vector{Float64}
+    const aux::Vector{Float64}
+    cells::Matrix{Int32}
+end
+
+"""
     RelaxCells
 
 A `relax` node's residual and frozen observeds evaluated at a list of cells
@@ -1961,7 +2055,12 @@ evaluation's. `cells` holds each cell's 1-based indices on the sets (a
 column per cell), `cell_of` the cell of each unknown by position, `rslot` its
 row's slot in the residual document's output, and `fat` per frozen observed,
 per element, its slot in the frozen residual document's output and its cell
-(0 on a cell no unknown is on).
+(0 on a cell no unknown is on). An evaluation at a list of cells moves only
+those cells' elements: `rreads` and `freads` ([`CellReads`](@ref)) list the
+state slots each document reads at each cell, `rat` the unknowns on each
+cell (positions) and `fcat` the frozen observeds' elements on each cell, as
+`(observed, element, slot)`. Workspaces are kept in the pools `rws` and
+`fws`, taken and returned under `lock`.
 """
 struct RelaxCells{O}
     op::O
@@ -1973,8 +2072,12 @@ struct RelaxCells{O}
     rslot::Vector{Int}
     fat::Vector{Vector{Tuple{Int, Int}}}
     lock::ReentrantLock
-    rws::Vector{Any}
-    fws::Vector{Any}
+    rws::Vector{RelaxWorkspace}
+    fws::Vector{RelaxWorkspace}
+    rreads::CellReads
+    freads::CellReads
+    rat::Vector{Vector{Int}}
+    fcat::Vector{Vector{NTuple{3, Int}}}
 end
 
 """A relax node's cell sets (D190): its `group` sets, else its operator's `structure.block` cell axes, else none."""
@@ -2061,35 +2164,56 @@ function relax_cells(op, info::AlgebraicInfo, sets::Vector{String})
         push!(fat, at)
     end
     cells = Int32[c[r] for r in eachindex(sets), c in cols]
-    return RelaxCells(op, rcp, fcp, F, cells, cell_of, rslot, fat, ReentrantLock(), Any[], Any[])
+    rat = [Int[] for _ in cols]
+    for (i, c) in enumerate(cell_of)
+        push!(rat[c], i)
+    end
+    fcat = [NTuple{3, Int}[] for _ in cols]
+    for (k, at) in enumerate(fat), (e, (slot, c)) in enumerate(at)
+        c > 0 && push!(fcat[c], (k, e, slot))
+    end
+    return RelaxCells(
+        op, rcp, fcp, F, cells, cell_of, rslot, fat, ReentrantLock(), RelaxWorkspace[], RelaxWorkspace[],
+        cell_reads(op.rhs, nothing, sets), cell_reads(F.resid, F.tolf, sets), rat, fcat
+    )
 end
 
-# The cell program `cp` of the document `d` at the canonical state `x` on the
-# cells `act`, with forcing set `fs` (`nothing`: the document's own); `f` of
-# its program-layout output.
-function _relax_cells_eval(f, rc::RelaxCells, pool, cp, d::PlanDocument, x, p, t, fs, act)
+# The cell program `cp` of the document `d` at the model state `x` on the
+# cells `act` (sorted positions into `rc.cells`), with forcing set `fs`
+# (`nothing`: the document's own); `f` of its program-layout output. Only the
+# slots the cell program reads at those cells are filled (`reads`); the other
+# slots of the pooled buffer hold values of earlier calls, which it does not
+# read.
+function _relax_cells_eval(f, rc::RelaxCells, pool::Vector{RelaxWorkspace}, cp, d::PlanDocument, reads::CellReads, x, p, t, fs, act)
     _check_f64(x, p)
     profiled = _profile_document_start()
     w = lock(rc.lock) do
         isempty(pool) ? nothing : pop!(pool)
     end
-    w === nothing && (w = (EarthSciAST.rhs_workspace(cp), zeros(d.nslots), zeros(d.nslots), zeros(length(d.pidx))))
+    if w === nothing
+        w = RelaxWorkspace(
+            EarthSciAST.rhs_workspace(cp), zeros(d.nslots), zeros(d.nslots), zeros(length(d.pidx)),
+            zeros(EarthSciAST.tile_layout(d.prog).n_aux), similar(rc.cells)
+        )
+    end
     try
-        cw, U, du, P = w
-        fill!(U, 0.0)
-        @inbounds for i in eachindex(d.perm)
-            U[d.perm[i]] = x[i]
-        end
+        U, P = w.U, w.P
+        fill_cell_reads!(U, x, reads, rc.cells, act)
         @inbounds for j in eachindex(d.pidx)
             P[j] = p[d.pidx[j]]
         end
-        aux = zeros(EarthSciAST.tile_layout(d.prog).n_aux)
+        n = length(act)
+        # A cell listed twice is evaluated twice, to the same values.
+        n > size(w.cells, 2) && (w.cells = similar(rc.cells, size(rc.cells, 1), n))
+        @inbounds for (l, c) in enumerate(act), r in axes(rc.cells, 1)
+            w.cells[r, l] = rc.cells[r, c]
+        end
         set = fs === nothing ? EarthSciAST.default_forcing_set(d.prog) : fs
         EarthSciAST.rhs!(
-            du, cp, cw, U, aux, P, Float64(t), with_array_inputs(d.array_inputs, set, p),
-            rc.cells[:, act]
+            w.du, cp, w.cw, U, w.aux, P, Float64(t), with_array_inputs(d.array_inputs, set, p),
+            view(w.cells, :, 1:n)
         )
-        return f(du)
+        return f(w.du)
     finally
         lock(rc.lock) do
             push!(pool, w)
@@ -2100,14 +2224,12 @@ end
 
 """`G` at the model state `x`, written into `g` at each unknown on the cells `act` (D190); `g`'s other entries are left as they were."""
 function relax_residual!(g, rc::RelaxCells, x, p, t, act)
-    on = falses(size(rc.cells, 2))
-    on[act] .= true
     op = rc.op
     fs = _doc_forcing(op, op.rhs, op.rhs_fs, t)
-    _relax_cells_eval(rc, rc.rws, rc.rcp, op.rhs, x, p, t, fs, act) do du
-        @inbounds for i in eachindex(rc.cell_of)
+    _relax_cells_eval(rc, rc.rws, rc.rcp, op.rhs, rc.rreads, x, p, t, fs, act) do du
+        @inbounds for c in act, i in rc.rat[c]
             # As the residual operator accumulates its rows.
-            on[rc.cell_of[i]] && (g[i] = 0.0 + du[rc.rslot[i]])
+            g[i] = 0.0 + du[rc.rslot[i]]
         end
     end
     return g
@@ -2115,15 +2237,10 @@ end
 
 """The frozen observeds at `x`, written into `vals` at each element on the cells `act` (D190); the other elements are left as they were."""
 function relax_frozen!(vals, rc::RelaxCells, x, p, t, act)
-    on = falses(size(rc.cells, 2))
-    on[act] .= true
     F = rc.F
-    uf = frozen_state_vector(F, x)
-    _relax_cells_eval(rc, rc.fws, rc.fcp, F.resid, uf, p, t, nothing, act) do du
-        for (v, at) in zip(vals, rc.fat)
-            @inbounds for (e, (slot, c)) in enumerate(at)
-                (c > 0 && on[c]) && (v[e] = du[slot])
-            end
+    _relax_cells_eval(rc, rc.fws, rc.fcp, F.resid, rc.freads, x, p, t, nothing, act) do du
+        @inbounds for c in act, (k, e, slot) in rc.fcat[c]
+            vals[k][e] = du[slot]
         end
     end
     return vals
