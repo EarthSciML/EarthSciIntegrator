@@ -135,8 +135,8 @@ end
     gs = [g.slots["SwitchingEval.g_$k[1,1]"] for (k, _) in sites]
     @test gs[1] > gs[2]
     gsites = [(4 * i - 3, slot, 4) for (i, slot) in enumerate(gs)]
-    sw = SG.SwitchingDocs(gsites, Int8[s.zero for (_, s) in sites], 0, g, sd, nothing, nothing, ntuple(_ -> SG.EpochSetRef(), 4)...)
-    op = (sw = sw, forcing = nothing)
+    sw = SG.SwitchingDocs(gsites, Int8[s.zero for (_, s) in sites], g, sd, nothing, nothing, ntuple(_ -> SG.EpochSetRef(), 4)...)
+    op = (sw = sw, nparams = 0, forcing = nothing)
     zero = Dict("op" => "makearray", "args" => [], "regions" => [[[1, 2], [1, 2]]], "values" => [0.0])
     hd = bind(build(document(Dict("x" => state, "h" => state), [rate("Z.x", "Z.h"), rate("Z.h", zero)])), L)
     h = SG.HeldInputs(["Z.h"], nothing, nothing, nothing, [[3.0, 5.0, 7.0, 11.0]], nothing)
