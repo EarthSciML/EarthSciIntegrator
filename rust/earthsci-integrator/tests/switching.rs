@@ -522,21 +522,15 @@ fn switching_gradient(
         if alg == "Rodas4" {
             rc["schedule"]["linsolve"] = "dense_lu".into();
         }
+        if case == "cells" {
+            rc["schedule"]["control"]["reltol"] = json!(1e-10);
+            rc["schedule"]["control"]["abstol"] = json!(1e-12);
+        }
         if let Some(m) = &model {
             rc["model_json"] = m.clone();
         }
     });
-    let lp = load_plan::<f64>(&out).map_err(|e| e.to_string())?;
-    let pj: Value =
-        serde_json::from_str(&std::fs::read_to_string(out.join("plan.json")).unwrap()).unwrap();
-    let rcrun = earthsci_integrator::config::RunConfig::from_value(&json!({
-        "esm_integrator": "0.1.0", "model": "model.esm",
-        "schedule": pj["schedule"], "step": pj["step"],
-        "adjoint": {"functional": {"mean": "M.x", "over": "final"}, "wrt": ["u0", "params:M.*"]},
-    }))
-    .map_err(|e| e.to_string())?;
-    let spec = RunSpec::<f64>::with_problem(lp.problem, &rcrun, lp.tspan, None)
-        .map_err(|e| e.to_string())?;
+    let spec = switching_adjoint_spec(&out)?;
     let (u0, p) = (spec.u0(), spec.problem.p.clone());
     let run = spec.forward(&u0, &p).map_err(|e| e.to_string())?;
     let g = spec.gradient(&run, &p).map_err(|e| e.to_string())?;
@@ -557,6 +551,19 @@ fn switching_gradient(
     assert!(matches!(o, Outcome::Pass(_)), "{case}/{alg} replay: {o:?}");
     let names = spec.problem.param_names.clone();
     Ok((g.functional, g.u0, names.into_iter().zip(g.p).collect()))
+}
+
+fn switching_adjoint_spec(out: &Path) -> Result<RunSpec<f64>, String> {
+    let lp = load_plan::<f64>(out).map_err(|e| e.to_string())?;
+    let pj: Value =
+        serde_json::from_str(&std::fs::read_to_string(out.join("plan.json")).unwrap()).unwrap();
+    let rcrun = earthsci_integrator::config::RunConfig::from_value(&json!({
+        "esm_integrator": "0.1.0", "model": "model.esm",
+        "schedule": pj["schedule"], "step": pj["step"],
+        "adjoint": {"functional": {"mean": "M.x", "over": "final"}, "wrt": ["u0", "params:M.*"]},
+    }))
+    .map_err(|e| e.to_string())?;
+    RunSpec::<f64>::with_problem(lp.problem, &rcrun, lp.tspan, None).map_err(|e| e.to_string())
 }
 
 /// The adjoint of a switching leaf holds each step's mode
@@ -610,4 +617,51 @@ fn adjoint_holds_each_steps_mode() {
     // A step sliding on the surface combines both sides: refused.
     let e = switching_gradient("slide", "TRBDF2", None, false).expect_err("sliding adjoint");
     assert!(e.contains("sliding"), "{e}");
+}
+
+/// Scalar parameter products sum the derivatives of all cells, using the
+/// pre-crossing coefficients at the crossing step's endpoint.
+#[test]
+fn adjoint_holds_mode_inside_parameter_reduction() {
+    let mut model: Value = serde_json::from_str(
+        &std::fs::read_to_string(conformance().join("toys/switch_cross.esm")).unwrap(),
+    )
+    .unwrap();
+    model["index_sets"] = json!({"cell": {"kind": "interval", "size": 4}});
+    let m = &mut model["models"]["M"];
+    m["variables"]["x"]["shape"] = json!(["cell"]);
+    m["variables"]["x"]["default"] = json!([1.0, 2.0, 3.0, 4.0]);
+    m["variables"]["a"]["default"] = json!(0.001);
+    m["variables"]["b"]["default"] = json!(0.002);
+    m["equations"][0]["rhs"] = json!({
+        "op": "faq", "args": [], "output_idx": ["i"], "ranges": {"i": [1, 4]},
+        "expr": {"op": "ifelse", "args": [
+            {"op": "<", "args": ["t", 75]},
+            {"op": "*", "args": [-1, "a", {"op": "index", "args": ["x", "i"]}]},
+            {"op": "*", "args": [-1, "b", {"op": "index", "args": ["x", "i"]}]}
+        ]}
+    });
+    let (j, _, p) = switching_gradient("cells", "TRBDF2", Some(model), true).unwrap();
+    assert!((p["M.a"] / j + 75.0).abs() < 1e-4, "{p:?}");
+    assert!((p["M.b"] / j + 125.0).abs() < 1e-4, "{p:?}");
+}
+
+#[test]
+fn switching_adjoint_keeps_loaded_products() {
+    let out = plan_case("cross", "Rodas4", "_removed_plan", |rc| {
+        rc["adjoint"] =
+            json!({"functional": {"mean": "M.x", "over": "final"}, "wrt": ["u0", "params:M.*"]});
+    });
+    let spec = switching_adjoint_spec(&out).unwrap();
+    std::fs::remove_dir_all(out).unwrap();
+    let p = &spec.problem.p;
+    let run = spec.forward(&spec.u0(), p).unwrap();
+    let g = spec.gradient(&run, p).unwrap();
+    let a = spec
+        .problem
+        .param_names
+        .iter()
+        .position(|n| n == "M.a")
+        .unwrap();
+    assert!((g.p[a] - 1100.0).abs() < 1e-3, "{:?}", g.p);
 }

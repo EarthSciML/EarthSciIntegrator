@@ -4370,7 +4370,7 @@ fn load_plan_from<T: Scalar>(
                         sites: mine.clone(),
                         shifts: shifts.clone(),
                     },
-                );
+                )?;
                 sw.products.insert(
                     kind.to_string(),
                     ShiftedProduct {
@@ -5765,42 +5765,27 @@ struct ShiftedProductSpec {
 }
 
 /// The build of operator `spec.name`'s product `spec.kind` in its shifted
-/// form, for [`ShiftedProduct`]: its document read on first use.
+/// form. Keep the source at load time so the build can run after the plan
+/// directory has changed or been removed.
 #[allow(clippy::type_complexity)]
 fn shifted_product_builder(
     files: &PlanDocs<'_>,
     tspan: (f64, f64),
     spec: ShiftedProductSpec,
-) -> Box<dyn Fn() -> Result<Option<ShiftedKind>, String> + Send + Sync> {
-    // The plan's files are borrowed for loading only: a directory's path is
-    // kept, a plan held in memory keeps the document's bytes.
-    let source: Result<(Option<std::path::PathBuf>, Option<Vec<u8>>), String> = match files.src {
-        PlanFiles::Dir(d, _) => Ok((Some(d.join(&spec.path)), None)),
-        PlanFiles::Memory(m, _) => m
-            .get(&spec.path)
-            .cloned()
-            .map(|b| (None, Some(b)))
-            .ok_or_else(|| format!("the plan has no file {}", spec.path)),
-    };
+) -> Result<Box<dyn Fn() -> Result<Option<ShiftedKind>, String> + Send + Sync>, Error> {
+    let source = files
+        .src
+        .read(&spec.path)
+        .map_err(|e| refuse(&spec.name, &spec.path, e))?;
     let (arrays, base, compiler) = (
         files.src.array_inputs(),
         files.src.base_path(&spec.path),
         files.compiler,
     );
-    Box::new(move || {
+    Ok(Box::new(move || {
         let s = &spec;
-        let text = match &source {
-            Ok((Some(file), _)) => {
-                std::fs::read(file).map_err(|e| format!("{}: {e}", file.display()))?
-            }
-            Ok((None, Some(b))) => b.clone(),
-            Ok(_) => unreachable!(),
-            Err(e) => return Err(e.clone()),
-        };
-        let doc: Value = serde_json::from_slice(&text).map_err(|e| format!("{}: {e}", s.path))?;
-        // A comparison that is no cell of a site is evaluated as written, as
-        // the right-hand side evaluates it (§16.1).
-        let Some(x) = crate::switching::with_shifts(&doc, &s.sites)? else {
+        let doc: Value = serde_json::from_str(&source).map_err(|e| format!("{}: {e}", s.path))?;
+        let Some(x) = crate::switching::product_with_shifts(&doc, &s.sites)? else {
             return Ok(None);
         };
         let (_, prog) = build_input(
@@ -5848,7 +5833,7 @@ fn shifted_product_builder(
         };
         doc.set_shifts(&s.shifts)?;
         Ok(Some(k))
-    })
+    }))
 }
 
 impl PlannedHvp {

@@ -434,28 +434,38 @@ impl<'a> Names<'a> {
         }
     }
 
-    /// The index names, and the first and last value of each one's range,
-    /// of a `faq` that maps cells to cells: no key but `op`, `args`
-    /// (empty), `output_idx`, `ranges` and `expr`, its ranges exactly its
-    /// output indices, each `[1, n]` or `{"from": X}` with `X` an index set
-    /// of the document; with `offsets` (a shifted document's walk, §16.2),
-    /// also `[m, n]` with `1 ≤ m ≤ n`.
-    fn map_faq(&self, e: &Map<String, Value>, offsets: bool) -> Option<FaqCtx> {
-        if e.keys()
-            .any(|k| !matches!(k.as_str(), "op" | "args" | "output_idx" | "ranges" | "expr"))
-            || e.get("args")
-                .and_then(Value::as_array)
-                .is_some_and(|a| !a.is_empty())
-        {
-            return None;
-        }
-        let out: Vec<String> = e["output_idx"]
-            .as_array()?
-            .iter()
-            .map(|x| x.as_str().map(String::from))
-            .collect::<Option<_>>()?;
-        let ranges = e["ranges"].as_object()?;
-        if out.is_empty() || ranges.len() != out.len() {
+    /// A `faq`'s indices and bounds. Site discovery takes only cell maps.
+    /// Product rewriting also needs the indices bound by reductions.
+    fn faq_context(
+        &self,
+        e: &Map<String, Value>,
+        offsets: bool,
+        reductions: bool,
+    ) -> Option<FaqCtx> {
+        let ranges = e.get("ranges")?.as_object()?;
+        let out: Vec<String> = if reductions {
+            let mut indices: Vec<_> = ranges.keys().cloned().collect();
+            indices.sort();
+            indices
+        } else {
+            if e.keys()
+                .any(|k| !matches!(k.as_str(), "op" | "args" | "output_idx" | "ranges" | "expr"))
+                || e.get("args")
+                    .and_then(Value::as_array)
+                    .is_some_and(|a| !a.is_empty())
+            {
+                return None;
+            }
+            let indices = e.get("output_idx")?.as_array()?;
+            if ranges.len() != indices.len() {
+                return None;
+            }
+            indices
+                .iter()
+                .map(|x| x.as_str().map(String::from))
+                .collect::<Option<_>>()?
+        };
+        if out.is_empty() {
             return None;
         }
         let (mut lo, mut ext) = (Vec::new(), Vec::new());
@@ -515,6 +525,10 @@ fn equations(doc: &Value) -> Vec<(Vec<Seg>, &Value)> {
 /// site), and one of them varies. With `offsets` (§16.2), a `faq`'s ranges
 /// may start above 1.
 pub fn occurrences(doc: &Value, offsets: bool) -> Vec<(Vec<Seg>, Site)> {
+    comparison_occurrences(doc, offsets, false)
+}
+
+fn comparison_occurrences(doc: &Value, offsets: bool, reductions: bool) -> Vec<(Vec<Seg>, Site)> {
     let names = Names::new(doc);
     let mut out = Vec::new();
     type Ctx = Option<FaqCtx>;
@@ -609,10 +623,10 @@ pub fn occurrences(doc: &Value, offsets: bool) -> Vec<(Vec<Seg>, Site)> {
         e: &Value,
         path: Vec<Seg>,
         ctx: &Ctx,
-        w: (&Names, bool),
+        w: (&Names, bool, bool),
         out: &mut Vec<(Vec<Seg>, Site)>,
     ) {
-        let (names, offsets) = w;
+        let (names, offsets, reductions) = w;
         let Some(op) = e["op"].as_str() else { return };
         let sub = |k: &str, j: Option<usize>| {
             let mut p = path.clone();
@@ -628,9 +642,21 @@ pub fn occurrences(doc: &Value, offsets: bool) -> Vec<(Vec<Seg>, Site)> {
             }
             return;
         }
-        if ctx.is_none() && op == "faq" {
-            if let Some(c) = e.as_object().and_then(|m| names.map_faq(m, offsets)) {
-                walk(&e["expr"], sub("expr", None), &Some(c), w, out);
+        if (ctx.is_none() || reductions) && op == "faq" {
+            if let Some((mut idx, mut lo, mut ext)) = e
+                .as_object()
+                .and_then(|m| names.faq_context(m, offsets, reductions))
+            {
+                if let Some((outer_idx, outer_lo, outer_ext)) = ctx {
+                    for (j, name) in outer_idx.iter().enumerate() {
+                        if !idx.contains(name) {
+                            idx.push(name.clone());
+                            lo.push(outer_lo[j]);
+                            ext.push(outer_ext[j]);
+                        }
+                    }
+                }
+                walk(&e["expr"], sub("expr", None), &Some((idx, lo, ext)), w, out);
             }
             return;
         }
@@ -647,7 +673,7 @@ pub fn occurrences(doc: &Value, offsets: bool) -> Vec<(Vec<Seg>, Site)> {
         }
     }
     for (path, rhs) in equations(doc) {
-        walk(rhs, path, &None, (&names, offsets), &mut out);
+        walk(rhs, path, &None, (&names, offsets, reductions), &mut out);
     }
     out
 }
@@ -768,13 +794,29 @@ fn state_var(k: usize, s: &Site) -> Value {
 /// Jacobian's band fields do. `None` when the document has none of the
 /// sites' comparisons.
 pub fn with_shifts(doc: &Value, sites: &[(usize, Site)]) -> Result<Option<Value>, String> {
+    shift_comparisons(doc, sites, false)
+}
+
+/// Rewrites comparisons of known sites in products, including reduction bodies.
+pub(crate) fn product_with_shifts(
+    doc: &Value,
+    sites: &[(usize, Site)],
+) -> Result<Option<Value>, String> {
+    shift_comparisons(doc, sites, true)
+}
+
+fn shift_comparisons(
+    doc: &Value,
+    sites: &[(usize, Site)],
+    reductions: bool,
+) -> Result<Option<Value>, String> {
     let mut x = SiteIndex::default();
     for (_, s) in sites {
         x.add(s.clone());
     }
     let mut out = doc.clone();
     let mut used = false;
-    for (path, s) in occurrences(doc, true) {
+    for (path, s) in comparison_occurrences(doc, true, reductions) {
         let Some((_, reversed, shift)) = x.find(&s, |j| sites[j].0) else {
             continue;
         };

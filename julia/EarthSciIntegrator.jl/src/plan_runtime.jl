@@ -2297,16 +2297,16 @@ function plan_problem(
         # site numbering above stays eager.
         source(d) = d === nothing ? nothing : String(last(checked_rel("derived/$(basename(d.path))", "operator '$n'")))
         jac_src, time_src = source(j), source(tdoc)
-        function shifted_product_build(kind)
+        entry = plan["operators"][n]
+        function shifted_product_build(kind, source)
             return task_local_storage(:esi_kept_values, kv) do
                 # A comparison that is no cell of a site is evaluated as written,
                 # as the right-hand side evaluates it (§16.1).
-                x = with_shifts(JSON.parse(String(last(checked_path(n, kind)))), mine)
+                x = with_shifts(JSON.parse(source), mine; reductions = true)
                 x === nothing && return :plain
                 raw = with_plan_document_error(joinpath(dir, "derived/$n.$kind.esm"), n) do
                     build_plan_document(joinpath(dir, "derived/$n.$kind.esm"), n, tspan; json = JSON.json(x), arrays)
                 end
-                entry = plan["operators"][n]
                 P = kind == "vjp" ? param_product(n, kind, entry, L, pnames, (_, _) -> raw) : hvp_product(n, kind, entry, L, pnames, (_, _) -> raw)
                 shifts = NTuple{3, Int}[
                     (first_slot(P.doc, cell1(shift_name(k), s)), length(pnames) + sites[k][2], site_cells(s)) for (k, s) in mine
@@ -2316,6 +2316,14 @@ function plan_problem(
                 return (P, EpochSetRef())
             end
         end
+        # Keep the checked sources with the loaded plan and build their shifted
+        # forms only when the adjoint needs them (§6.6, D254).
+        products = Dict{String, Any}()
+        for kind in ("vjp", "hess_u", "hess_p", "ft_vjp_u", "ft_vjp_p")
+            haskey(entry, kind) || continue
+            product_src = String(last(checked_path(n, kind)))
+            products[kind] = LazyProduct(() -> shifted_product_build(kind, product_src))
+        end
         return DeferredBuild{SwitchingDocs}() do
             task_local_storage(:esi_kept_values, kv) do
                 json = JSON.parse(rhs_src)
@@ -2324,13 +2332,6 @@ function plan_problem(
                 srhs = shifted(json, "rhs", r)
                 sjac = jac_src === nothing ? nothing : shifted(JSON.parse(jac_src), "jacobian", j)
                 stime = time_src === nothing ? nothing : shifted(JSON.parse(time_src), "time_derivative", tdoc)
-                # The products the adjoint calls (spec/plan.md §6.6) in their
-                # shifted forms, built on first use (D254): only a gradient needs them.
-                entry = plan["operators"][n]
-                products = Dict{String, Any}(
-                    kind => LazyProduct(() -> shifted_product_build(kind))
-                        for kind in ("vjp", "hess_u", "hess_p", "ft_vjp_u", "ft_vjp_p") if haskey(entry, kind)
-                )
                 SwitchingDocs(
                     gsites, Int8[sites[k][1].zero for (k, _) in mine], g, srhs, sjac, stime, EpochSetRef(), EpochSetRef(), EpochSetRef(), EpochSetRef();
                     products

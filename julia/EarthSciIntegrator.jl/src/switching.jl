@@ -299,19 +299,22 @@ function _varies(n::_DocNames, e, seen::Vector{String})
     return false
 end
 
-# The index names, and the first and last value of each one's range, of a
-# `faq` that maps cells to cells, or nothing. Every range starts at 1 unless
-# `offsets` (a shifted document's walk, §16.2).
-function _map_faq(n::_DocNames, e, offsets::Bool)
-    all(k -> k in ("op", "args", "output_idx", "ranges", "expr"), keys(e)) || return nothing
-    a = get(e, "args", nothing)
-    a isa AbstractVector && !isempty(a) && return nothing
-    oi = get(e, "output_idx", nothing)
-    (oi isa AbstractVector && all(x -> x isa AbstractString, oi)) || return nothing
-    out = String[x for x in oi]
+# A `faq`'s indices and bounds. Site discovery takes only cell maps.
+# Product rewriting also needs the indices bound by reductions.
+function _faq_context(n::_DocNames, e, offsets::Bool, reductions::Bool)
     ranges = get(e, "ranges", nothing)
     ranges isa AbstractDict || return nothing
-    (isempty(out) || length(ranges) != length(out)) && return nothing
+    out = if reductions
+        sort!(collect(String, keys(ranges)))
+    else
+        all(k -> k in ("op", "args", "output_idx", "ranges", "expr"), keys(e)) || return nothing
+        a = get(e, "args", nothing)
+        a isa AbstractVector && !isempty(a) && return nothing
+        oi = get(e, "output_idx", nothing)
+        (oi isa AbstractVector && all(x -> x isa AbstractString, oi) && length(ranges) == length(oi)) || return nothing
+        String[x for x in oi]
+    end
+    isempty(out) && return nothing
     lo = Int[]
     ext = Int[]
     for o in out
@@ -392,7 +395,7 @@ scalars (per cell, in a `faq`), or arrays of one declared shape written
 without indices (an elementwise site), and one of them varies. With
 `offsets` (§16.2), a `faq`'s ranges may start above 1.
 """
-function occurrences(doc; offsets::Bool = false)
+function occurrences(doc; offsets::Bool = false, reductions::Bool = false)
     names = _DocNames(doc)
     out = Tuple{Vector{Any}, Site}[]
     function conds(c, path, ctx)
@@ -418,9 +421,15 @@ function occurrences(doc; offsets::Bool = false)
             end
             return
         end
-        if ctx === nothing && op == "faq"
-            c = _map_faq(names, e, offsets)
-            c === nothing || walk(e["expr"], vcat(path, Any["expr"]), c)
+        if (ctx === nothing || reductions) && op == "faq"
+            c = _faq_context(names, e, offsets, reductions)
+            c === nothing && return
+            if ctx !== nothing
+                indices, lo, ext = ctx
+                keep = findall(!in(c[1]), indices)
+                c = (vcat(indices[keep], c[1]), vcat(lo[keep], c[2]), vcat(ext[keep], c[3]))
+            end
+            walk(e["expr"], vcat(path, Any["expr"]), c)
             return
         end
         op in _SCALAR_OPS || return
@@ -499,17 +508,18 @@ end
 shift state `shift_k` (its cell, `index(shift_k, i…)`, in a `faq`; see
 [`site_shift`](@ref)), declared in [`SWITCHING_MODEL`](@ref) with the site's
 shape, its derivative 0. The walk takes `faq`s whose ranges start above 1,
-as a Jacobian's band fields do. `nothing` when the document has none of the
-sites' comparisons.
+as a Jacobian's band fields do. With `reductions`, also visit reduction
+bodies to match existing sites in derivative products. Returns `nothing`
+when the document has none of the sites' comparisons.
 """
-function with_shifts(doc, sites::Vector{Pair{Int, Site}})
+function with_shifts(doc, sites::Vector{Pair{Int, Site}}; reductions::Bool = false)
     x = SiteIndex()
     for (_, s) in sites
         add_site!(x, s)
     end
     out = _copyjson(doc)
     used = false
-    for (path, s) in occurrences(doc; offsets = true)
+    for (path, s) in occurrences(doc; offsets = true, reductions)
         hit = find_site(x, s, j -> first(sites[j]))
         hit === nothing && continue
         used = true

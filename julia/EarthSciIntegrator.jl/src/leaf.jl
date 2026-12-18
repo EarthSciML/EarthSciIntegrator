@@ -589,28 +589,29 @@ The adjoint of [`leaf_step`](@ref): the clip mask first (spec/adjoint.md §5.7),
 then the method's adjoint step. A skipped (sub-eps) stop step is the identity.
 The adjoint step re-evaluates the step's stages with `t` as the step's start,
 so they take the forcing buffers the forward step took (spec/operator-interface.md
-§8.4.1, D88; [`with_step_start`](@ref)).
+§8.4.1, D88; [`with_step_start`](@ref)). For switching replay, `np` is the
+number of parameters before the recorded shifts in `p`.
 """
-function leaf_step_adjoint(leaf::LeafNode, u, p, t, h, mask, λ, skipped::Bool = false, tk1 = t)
-    return with_step_start(() -> _leaf_step_adjoint(leaf, u, p, t, h, mask, λ, skipped, tk1), t)
+function leaf_step_adjoint(leaf::LeafNode, u, p, t, h, mask, λ, skipped::Bool = false, tk1 = t; np = length(p))
+    return with_step_start(() -> _leaf_step_adjoint(leaf, u, p, t, h, mask, λ, skipped, tk1, np), t)
 end
 
-function _leaf_step_adjoint(leaf::LeafNode, u, p, t, h, mask, λ, skipped::Bool, tk1)
+function _leaf_step_adjoint(leaf::LeafNode, u, p, t, h, mask, λ, skipped::Bool, tk1, np)
     if mask !== nothing
         λ = copy(λ)
         for i in mask
             λ[i + 1] = 0.0
         end
     end
-    skipped && return copy(λ), zeros(length(p))
+    skipped && return copy(λ), zeros(np)
     λn, p̄, _ = if leaf.method isa RosenbrockMethod
-        rosenbrock_adjoint_step(leaf.method, rosenbrock_context(leaf), u, p, t, h, λ; tk1, ψ = leaf.ψ)
+        rosenbrock_adjoint_step(leaf.method, rosenbrock_context(leaf), u, p, t, h, λ; tk1, ψ = leaf.ψ, np)
     elseif leaf.method isa SDIRKMethod
-        sdirk_adjoint_step(leaf.method, implicit_context(leaf), u, p, t, h, λ; ψ = leaf.ψ, adaptive = is_adaptive(leaf))
+        sdirk_adjoint_step(leaf.method, implicit_context(leaf), u, p, t, h, λ; ψ = leaf.ψ, adaptive = is_adaptive(leaf), np)
     elseif leaf.method isa ImplicitMethod
-        one_stage_adjoint(leaf.method, implicit_context(leaf), u, p, t, h, λ; ψ = leaf.ψ)
+        one_stage_adjoint(leaf.method, implicit_context(leaf), u, p, t, h, λ; ψ = leaf.ψ, np)
     else
-        erk_adjoint_step(leaf.method, leaf.ops, u, p, t, h, λ; tk1, ψ = leaf.ψ)
+        erk_adjoint_step(leaf.method, leaf.ops, u, p, t, h, λ; tk1, ψ = leaf.ψ, np)
     end
     return λn, p̄
 end
