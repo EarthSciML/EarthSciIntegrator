@@ -166,14 +166,21 @@ function dot_mismatch(λ1, δu1, λn, δu, p̄, δp)
     return abs(lhs - rhs) / scale
 end
 
-# `pmask` zeroes the parameter directions it is false for: the tangent of a
-# planned problem's gridded field is not carried by its dual numbers (M4).
+# The parameter directions are those of `wrt` (`run.wrt_p`), as in
+# `check_fd_gradient`: p̄ is the derivative with respect to those parameters,
+# and an operator need not form the rest (operator-interface.md §3; a planned
+# problem writes parameter documents for `wrt` only). `pmask` zeroes the
+# directions it is false for besides: the tangent of a planned problem's
+# gridded field is not carried by its dual numbers (M4).
 function check_dot_product(case, run, chk, grad = gradient(run); pmask = trues(length(run.p)))
     id = case["id"]
     rng = Random.MersenneTwister(hash(id))
     worst_step, worst_macro, nsteps = 0.0, 0.0, 0
     worst_info = ""
     P = length(run.p)
+    inwrt = falses(P)
+    inwrt[run.wrt_p] .= true
+    pmask = pmask .& inwrt
     for k in 0:(length(run.bounds) - 2)
         trace = Any[]
         replay_macro(run, k, copy(run.checkpoints[k + 1].u), run.p; trace)
