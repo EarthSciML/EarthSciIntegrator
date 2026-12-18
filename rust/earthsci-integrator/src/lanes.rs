@@ -1030,6 +1030,11 @@ impl Batcher {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn has_pending(&self) -> bool {
+        !self.lock().pending.is_empty()
+    }
+
     fn submit(&self, lane: usize, r: Request) -> Result<Vec<f64>, String> {
         // A waiting lane runs nothing: its permit goes to another lane, and
         // it takes one again before it goes on.

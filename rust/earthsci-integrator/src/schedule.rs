@@ -3709,6 +3709,7 @@ impl InvocationFailure {
 fn run_pooled_group_batch(
     batch: &[usize],
     permits: &Arc<crate::lanes::Permits>,
+    profile: Option<&crate::profile::Context>,
     run_one: &(impl Fn(usize) + Sync),
     #[cfg(test)] fail_spawn: Option<usize>,
 ) -> std::io::Result<()> {
@@ -3733,6 +3734,8 @@ fn run_pooled_group_batch(
                     .read()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if ready {
+                    // Leaving the lane can serve another group's pending evaluation.
+                    let _profile = crate::profile::enter(profile.cloned());
                     let _lane = crate::lanes::CellBatchLane::enter(batcher, lane);
                     run_one(group);
                 }
@@ -4793,7 +4796,6 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 pp.extend_from_slice(persist);
             }
             let gr = &groups[g];
-            let _profile = crate::profile::enter(profile.clone());
             let mut ex = seed.exec(pp, Some((&first_failed, g)));
             let n = ex.run_group(gr, g, sets, after, limits, tolerance, uu, t0, t1);
             if n.is_err() {
@@ -4891,6 +4893,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                     run_pooled_group_batch(
                         batch,
                         &permits,
+                        profile.as_ref(),
                         &run_lane,
                         #[cfg(test)]
                         None,
@@ -4919,6 +4922,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
             })?;
         } else {
             let work = || {
+                let _profile = crate::profile::enter(profile.clone());
                 let (mut uu, mut pp) = (Vec::new(), Vec::new());
                 while let Some(&g) = order.get(next.fetch_add(1, Ordering::Relaxed)) {
                     run_one(g, &mut uu, &mut pp);
@@ -7408,13 +7412,73 @@ mod tests {
         let run_group = |_| {
             starts.fetch_add(1, Relaxed);
         };
-        let error = run_pooled_group_batch(&[0, 1, 2], &permits, &run_group, Some(1))
+        let error = run_pooled_group_batch(&[0, 1, 2], &permits, None, &run_group, Some(1))
             .expect_err("startup fails after creating the first worker");
         assert_eq!(error.to_string(), "injected pooled lane spawn failure");
         assert_eq!(starts.load(Relaxed), 0);
-        run_pooled_group_batch(&[0, 1, 2], &permits, &run_group, None)
+        run_pooled_group_batch(&[0, 1, 2], &permits, None, &run_group, None)
             .expect("a subsequent batch can run");
         assert_eq!(starts.load(Relaxed), 3);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn pooled_group_exit_profiles_a_waiting_document() {
+        use crate::profile;
+        use earthsci_integrator_planner::{astdiff::AstDiffBands, plan, Options};
+
+        let input = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/conformance/plans/fixtures/toy_subcycle_groups/limits.run.json");
+        let dir = tempfile::tempdir().unwrap();
+        plan(&input, &Options::default(), &AstDiffBands)
+            .and_then(|plan| plan.write(dir.path()))
+            .unwrap();
+        let problem = crate::planned::load_plan::<f64>(dir.path())
+            .unwrap()
+            .problem;
+        let decay = problem.operator("decay").unwrap();
+        let u = vec![1.0; problem.n];
+        let rhs = || {
+            let _cells =
+                crate::planned::CellScope::enter(Arc::from(["cell".into()]), Arc::from([1]));
+            let mut out = vec![0.0; problem.n];
+            decay.rhs(&mut out, &u, &problem.p, 0.0);
+            out
+        };
+        let expected = rhs();
+
+        let was_enabled = profile::enabled();
+        profile::set_enabled(true);
+        let context = profile::register_nodes(Vec::new());
+        let permits = Arc::new(crate::lanes::Permits::new(2));
+        let run_group = |group| {
+            if group == 0 {
+                let (batcher, _) = crate::lanes::cell_batch().unwrap();
+                // Leave only once the other group's request is queued, so
+                // the exiting worker must serve it.
+                let started = std::time::Instant::now();
+                while !batcher.has_pending() {
+                    assert!(started.elapsed().as_secs() < 5, "no pending evaluation");
+                    std::thread::yield_now();
+                }
+            } else {
+                assert_eq!(rhs(), expected);
+            }
+        };
+        let result = run_pooled_group_batch(&[0, 1], &permits, Some(&context), &run_group, None);
+        profile::set_enabled(was_enabled);
+        result.unwrap();
+
+        let report = profile::report();
+        let doc = report["documents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|doc| doc["document"] == "decay.rhs" && doc["at"] == "lanes")
+            .expect("the waiting evaluation is profiled");
+        assert_eq!(doc["evaluations"], 1);
+        assert_eq!(doc["served"], 1);
+        assert!(doc["seconds"].as_f64().unwrap() > 0.0);
     }
 
     #[test]
