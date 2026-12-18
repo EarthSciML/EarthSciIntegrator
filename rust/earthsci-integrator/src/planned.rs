@@ -786,6 +786,10 @@ pub(crate) struct Document {
     /// node rounds (D252), by sets, shared by every group's solve: built on
     /// first use, once.
     relax_lanes: Mutex<Vec<(Vec<String>, LaneSlot)>>,
+    /// Its relaxation cell programs (D190), by cell sets, built on first
+    /// use and shared by every solve that evaluates it there: the groups of
+    /// a grouped subcycle each keep their own cells and offsets (D245).
+    relax_cells: RelaxPrograms,
     /// The document's name in the run profile (spec/profile.md §3.5): its
     /// plan file's name without `.esm`.
     pub(crate) label: String,
@@ -809,6 +813,7 @@ type Scope = (Arc<[String]>, Arc<[i32]>);
 /// A document's evaluations at cells, by cell sets; `None` for sets it has
 /// no cell program over.
 type ScopePrograms = Mutex<Vec<(Vec<String>, Option<Arc<ScopeCells>>)>>;
+type RelaxPrograms = Mutex<Vec<(Vec<String>, Option<Arc<DocCells>>)>>;
 
 /// A document's evaluation at the cells of some sets (EarthSciAST's
 /// `cell_program`), with the buffers of its callers.
@@ -1312,6 +1317,7 @@ impl Document {
             held: None,
             at_cells: Mutex::new(Vec::new()),
             relax_lanes: Mutex::new(Vec::new()),
+            relax_cells: Mutex::new(Vec::new()),
             label: String::new(),
         })
     }
@@ -5123,10 +5129,10 @@ impl DocCells {
 /// residual operator's right-hand-side document and the frozen residual
 /// document, each a cell program over the node's cell sets.
 struct PlannedRelaxCells {
-    resid: DocCells,
-    frozen: DocCells,
+    resid: Arc<DocCells>,
+    frozen: Arc<DocCells>,
     /// The combined document and its residual output offsets (D245).
-    combined: Option<(DocCells, Vec<usize>)>,
+    combined: Option<(Arc<DocCells>, Vec<usize>)>,
     /// The number of cell sets and each cell's 1-based indices on them.
     d: usize,
     cells: Vec<i32>,
@@ -5159,8 +5165,31 @@ impl Document {
             held: None,
             at_cells: Mutex::new(Vec::new()),
             relax_lanes: Mutex::new(Vec::new()),
+            relax_cells: Mutex::new(Vec::new()),
             label: self.label.clone(),
         })
+    }
+
+    /// This plain document's relaxation cell program over `sets` (D190),
+    /// built once and shared by the solves of every group; `None` when it
+    /// is not a plain document or has no cell program over the sets.
+    fn relax_cell_program(&self, sets: &[String]) -> Option<Arc<DocCells>> {
+        let mut built = self.relax_cells.lock().expect("relax cell programs");
+        if let Some((_, c)) = built.iter().find(|(s, _)| s[..] == sets[..]) {
+            return c.clone();
+        }
+        let c = self.plain_copy().and_then(|doc| {
+            let cp = doc.prog.cell_program(sets, RELAX_CELL_CAPACITY)?;
+            Some(Arc::new(DocCells {
+                doc,
+                cp,
+                pool: Mutex::new(Vec::new()),
+                sets: sets.to_vec(),
+                lanes: self.relax_lane_slot(sets),
+            }))
+        });
+        built.push((sets.to_vec(), c.clone()));
+        c
     }
 
     /// The slot of its lane programs over `sets` for the relaxation's
@@ -5221,17 +5250,7 @@ impl PlannedRelaxCells {
         if sets.is_empty() || op.held.is_some() || op.switching.is_some() {
             return Ok(None);
         }
-        let build = |d: &Document| {
-            let doc = d.plain_copy()?;
-            let cp = doc.prog.cell_program(sets, RELAX_CELL_CAPACITY)?;
-            Some(DocCells {
-                doc,
-                cp,
-                pool: Mutex::new(Vec::new()),
-                sets: sets.to_vec(),
-                lanes: d.relax_lane_slot(sets),
-            })
-        };
+        let build = |d: &Document| d.relax_cell_program(sets);
         let (Some(resid), Some(frozen)) = (
             build(&op.rhs),
             build(fz.observeds.as_ref().unwrap_or(&fz.resid)),

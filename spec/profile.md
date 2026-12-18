@@ -84,6 +84,8 @@ The counts of a `solve` node's solves, and of a leaf's consistent initialization
 | `start_evaluations` | evaluations of the frozen documents for the bounds and scales (D125) and the attempt's start values |
 | `observed_evaluations` | evaluations of the frozen documents for the reported `last_pass` observeds (D221) |
 
+`start_evaluations` and `observed_evaluations` count the evaluations made: values an invocation takes from its last evaluation, or `last_pass` observeds taken from the passes (spec/methods.md §15.10, D245), are not counted. A `relax` pass counts in §3.5, not here: when the operator's `frozen_residual` document gives the residual, a pass is one evaluation of that document (at `cells` or `domain`) and none of its `residual` document; otherwise one of each. A snap adds one evaluation of the `frozen_residual` document at the snapped iterate, and the first pass evaluates nothing when it takes the start's evaluation.
+
 ### 3.4 Grouped subcycles
 
 A failed invocation contributes the work it reached, including accepted substeps, started trials and lock-step rounds.

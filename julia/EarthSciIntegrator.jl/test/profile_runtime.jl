@@ -151,9 +151,14 @@ end
     @test (s["invocations"], s["attempts"], s["iterations"], s["blocks_iterated"]) == (1, 1, 9, 13)
     @test (s["jacobians"], s["factorizations"], s["start_evaluations"], s["observed_evaluations"]) == (0, 0, 1, 0)
     docs = Dict("$(d["document"])@$(d["at"])" => (d["evaluations"], d["served"]) for d in r["documents"])
-    # Passes 5 to 9 get both results from the frozen residual at cell 2 alone.
-    @test !haskey(docs, "salt.residual@cells")
+    # The frozen residual document gives the residual (D245): the bounds'
+    # evaluation at the warm start serves pass 1 (one start evaluation), pass
+    # 1's snap and passes 2 to 4 evaluate it over the whole domain, and
+    # passes 5 to 9 at cell 2 alone, once per pass; the residual document is
+    # not evaluated.
+    @test !haskey(docs, "salt.residual@cells") && !haskey(docs, "salt.residual@domain")
     @test docs["salt.frozen_residual@cells"] == (5, 5)
+    @test docs["salt.frozen_residual@domain"][1] == 5
     io = IOBuffer()
     profile_table(io, r)
     @test occursin("schedule nodes account for", String(take!(io)))
