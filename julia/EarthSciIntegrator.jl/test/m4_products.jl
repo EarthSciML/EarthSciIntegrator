@@ -59,3 +59,24 @@ end
         @test_throws EarthSciIntegrator.ConfigError build_run(cfg; prob = pp.prob, tspan = pp.prob.tspan)
     end
 end
+@testset "Dual replay with fixed gridded field values" begin
+    fixture = joinpath(PFIX, "field_source")
+    cfg = joinpath(fixture, "auto.run.json")
+    mktempdir() do dir
+        write_plan(plan(cfg), dir)
+        adjoint = JSON.parsefile(cfg)["adjoint"]
+        run, _ = build_plan_run(dir; adjoint)
+        forward!(run)
+        at(n) = findfirst(==(n), run.prob.pnames)
+        p = ForwardDiff.Dual.(run.p, 0.0)
+        e, k = run.p[at("Box.e")], run.p[at("Box.k")]
+        p[at("Box.e")] = ForwardDiff.Dual(e, 1.0)
+        field = [2.0, 3.0, 4.0, 5.0]
+        p[[at("Box.s[$i]") for i in 1:4]] .= ForwardDiff.Dual.(field, 0.0)
+        u, _, _ = EarthSciIntegrator.replay(run, ForwardDiff.Dual.(run.u0, 1.0), p)
+        decay = exp(-2k)
+        source = field .* (1.0:0.25:1.75) .* ((1 - decay) / k)
+        @test ForwardDiff.value.(u) ≈ decay .* run.u0 .+ e .* source
+        @test first.(ForwardDiff.partials.(u)) ≈ decay .+ source
+    end
+end

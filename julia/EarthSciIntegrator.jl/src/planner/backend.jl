@@ -1272,6 +1272,7 @@ function rosenbrock_stages(ctx, schedule)
 end
 
 function derived_and_validation(b::DiffBackend, ctx, schedule = nothing; validate = b.validate)
+    bind!(b, ctx)
     m = ctx.model
     names = sort!(collect(keys(ctx.ops)))
     timed = schedule === nothing ? Set{String}() : rosenbrock_time_operators(ctx, schedule)

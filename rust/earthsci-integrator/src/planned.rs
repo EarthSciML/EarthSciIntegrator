@@ -434,6 +434,9 @@ pub(crate) struct ArrayInputs {
 /// with the kept buffers added.
 type KeptEntry = (u64, u64, Arc<Forcing>);
 
+/// One shared buffer per kept observed.
+type KeptBuffers = Vec<Arc<[f64]>>;
+
 /// Kept values evaluated: the versions of the array parameters and the
 /// bits of the scalar parameters they read, their generation, and the
 /// values.
@@ -441,12 +444,12 @@ struct KeptValues {
     versions: Vec<u64>,
     bits: Vec<u64>,
     generation: u64,
-    values: Vec<Arc<[f64]>>,
+    values: KeptBuffers,
 }
 
 /// A generation of the kept values and the values (one buffer per kept
 /// observed).
-type KeptGeneration = (u64, Vec<Arc<[f64]>>);
+type KeptGeneration = (u64, KeptBuffers);
 
 /// The kept document of a plan (spec/plan.md §6.12, D250) and its values:
 /// one buffer per kept observed, which every document that reads it takes
@@ -596,7 +599,7 @@ impl Kept {
             ParamSource::P(k) => p[k],
             ParamSource::Fixed(x) => x,
         };
-        let values: Vec<Arc<[f64]>> = eval_profile::time("kept", || {
+        let values: KeptBuffers = eval_profile::time("kept", || {
             eval_state(&self.prog, &self.u, pv, self.t, &fs, &[], |du| {
                 self.blocks
                     .iter()

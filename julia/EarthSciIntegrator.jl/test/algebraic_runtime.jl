@@ -15,9 +15,9 @@ struct CountedFrozenDocument
     perm::Vector{Int}
     calls::Base.RefValue{Int}
 end
-function AR.evaluate(f, d::CountedFrozenDocument, args...)
+function AR.evaluate(f, d::CountedFrozenDocument, args...; kwargs...)
     d.calls[] += 1
-    return AR.evaluate(f, d.doc, args...)
+    return AR.evaluate(f, d.doc, args...; kwargs...)
 end
 
 """Plan the fixture case, run it forward, and return the run and its problem."""
