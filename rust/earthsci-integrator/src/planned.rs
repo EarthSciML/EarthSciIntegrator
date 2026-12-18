@@ -544,7 +544,6 @@ pub(crate) struct Document {
 pub(crate) mod eval_profile {
     use std::collections::BTreeMap;
     use std::sync::{Mutex, OnceLock};
-    use std::time::Instant;
 
     type Table = Mutex<BTreeMap<String, (u64, f64)>>;
 
@@ -552,6 +551,7 @@ pub(crate) mod eval_profile {
         static T: OnceLock<Option<Table>> = OnceLock::new();
         T.get_or_init(|| {
             std::env::var_os("ESI_PROFILE").map(|_| {
+                #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
                 extern "C" fn dump() {
                     if let Some(t) = table() {
                         let t = t.lock().unwrap();
@@ -579,10 +579,15 @@ pub(crate) mod eval_profile {
                         }
                     }
                 }
-                extern "C" {
-                    fn atexit(f: extern "C" fn()) -> i32;
+                // wasm32 has no process exit to print at (nor an
+                // environment to set `ESI_PROFILE` in).
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    extern "C" {
+                        fn atexit(f: extern "C" fn()) -> i32;
+                    }
+                    unsafe { atexit(dump) };
                 }
-                unsafe { atexit(dump) };
                 Mutex::new(BTreeMap::new())
             })
         })
@@ -606,7 +611,7 @@ pub(crate) mod eval_profile {
 
     pub(crate) fn time<R>(label: &str, f: impl FnOnce() -> R) -> R {
         let Some(t) = table() else { return f() };
-        let start = Instant::now();
+        let start = crate::clock::Stopwatch::start();
         let r = f();
         let dt = start.elapsed().as_secs_f64();
         let mut t = t.lock().unwrap();
@@ -2664,8 +2669,8 @@ pub struct LoadedPlan<T: Scalar> {
     /// epoch for a plan without `forcing`. Its refresh times are the
     /// `forcing_refresh` tstops.
     pub timeline: Arc<ForcingTimeline>,
-    /// The plan's initial state for other defaults (D218): `None` for a plan
-    /// held in memory.
+    /// The plan's initial state for other defaults (D218). The plan loaders
+    /// populate it for plans from disk or memory.
     pub initial: Option<InitialStates>,
 }
 
@@ -2676,7 +2681,11 @@ pub struct LoadedPlan<T: Scalar> {
 /// whose documents' defaults were edited would start.
 #[derive(Clone)]
 pub struct InitialStates {
+    /// The document's file, or for a plan held in memory its path relative
+    /// to the plan directory.
     path: std::path::PathBuf,
+    /// The document's text, for a plan held in memory; `None` reads `path`.
+    text: Option<Arc<[u8]>>,
     tspan: (f64, f64),
     arrays: bool,
     dofs: Arc<Dofs>,
@@ -2708,8 +2717,15 @@ impl InitialStates {
         let doc = match self.doc.get() {
             Some(d) => d.clone(),
             None => {
-                let text = std::fs::read_to_string(&self.path).map_err(|e| cfg(e.to_string()))?;
-                let d: Value = serde_json::from_str(&text).map_err(|e| cfg(e.to_string()))?;
+                let d: Value = match &self.text {
+                    Some(text) => serde_json::from_slice(text),
+                    None => {
+                        let text =
+                            std::fs::read_to_string(&self.path).map_err(|e| cfg(e.to_string()))?;
+                        serde_json::from_str(&text)
+                    }
+                }
+                .map_err(|e| cfg(e.to_string()))?;
                 self.doc.get_or_init(|| Arc::new(d)).clone()
             }
         };
@@ -2729,7 +2745,12 @@ impl InitialStates {
                 }
             }
         }
-        let base = self.path.parent().map(Path::to_path_buf);
+        // A plan held in memory has no directory to resolve against.
+        let base = self
+            .text
+            .is_none()
+            .then(|| self.path.parent().map(Path::to_path_buf))
+            .flatten();
         let (prob, _) = build_input(
             ProblemInput::Json(&doc),
             self.tspan,
@@ -2924,6 +2945,14 @@ pub fn load_plan_files<T: Scalar>(
     files: &BTreeMap<String, Vec<u8>>,
 ) -> Result<LoadedPlan<T>, Error> {
     load_plan_from(PlanFiles::Memory(files, false), &DataOptions::default())
+}
+
+/// [`load_plan_files`] with every document reading its array parameters
+/// from run-time slots, as [`load_plan_with_array_inputs`] (D218).
+pub fn load_plan_files_with_array_inputs<T: Scalar>(
+    files: &BTreeMap<String, Vec<u8>>,
+) -> Result<LoadedPlan<T>, Error> {
+    load_plan_from(PlanFiles::Memory(files, true), &DataOptions::default())
 }
 
 fn load_plan_from<T: Scalar>(
@@ -3381,18 +3410,23 @@ fn load_plan_from<T: Scalar>(
     fix_scales(&plan["schedule"], &timeline);
     // D218: the initial state with other defaults, from the first
     // operator's right-hand-side document.
-    let initial = match src {
-        PlanFiles::Dir(dir, arrays) => Some(InitialStates {
-            path: dir.join(&m.path),
-            tspan,
-            arrays,
-            dofs: Arc::new(m.dofs.clone()),
-            refused: ic_reads_data.then(|| {
-                "the initial state with other defaults where an ic equation reads data".to_string()
-            }),
-            doc: Arc::default(),
+    let (path, text) = match src {
+        PlanFiles::Dir(dir, _) => (dir.join(&m.path), None),
+        PlanFiles::Memory(files, _) => (
+            std::path::PathBuf::from(&m.path),
+            files.get(&m.path).map(|b| Arc::from(&b[..])),
+        ),
+    };
+    let initial = InitialStates {
+        path,
+        text,
+        tspan,
+        arrays: src.array_inputs(),
+        dofs: Arc::new(m.dofs.clone()),
+        refused: ic_reads_data.then(|| {
+            "the initial state with other defaults where an ic equation reads data".to_string()
         }),
-        PlanFiles::Memory(..) => None,
+        doc: Arc::default(),
     };
 
     let mut operators: Vec<Arc<dyn Operator<T>>> = Vec::new();
@@ -4136,7 +4170,7 @@ fn load_plan_from<T: Scalar>(
         tspan,
         state_dofs,
         timeline,
-        initial,
+        initial: Some(initial),
     })
 }
 

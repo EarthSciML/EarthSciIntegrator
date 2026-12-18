@@ -864,6 +864,7 @@ pub(crate) fn invoke_sampled<T: Scalar>(
         std::thread::scope(|s| {
             for k in 0..total {
                 let w = &work;
+                crate::count_thread_start();
                 s.spawn(move || w(k));
             }
         });
