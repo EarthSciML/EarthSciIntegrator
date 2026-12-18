@@ -863,6 +863,7 @@ pub(crate) fn invoke_sampled<T: Scalar>(
             for k in 0..total {
                 let w = &work;
                 let profile = profile.clone();
+                crate::count_thread_start();
                 s.spawn(move || {
                     let _profile = crate::profile::enter(profile);
                     w(k)

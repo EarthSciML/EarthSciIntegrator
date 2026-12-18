@@ -267,18 +267,22 @@ fn lanes_equal_the_whole_domain_program() {
 }
 
 /// spec/partitioning.md §3.2, U19: under `dt_scope: cell` a lane pool
-/// serves cells at different times in one lane-program call.
+/// serves cells at different times in one lane-program call, even when
+/// there is one executor.
 #[test]
 fn a_lane_pool_batches_cells_at_different_times() {
     let c = case_json("m3.reseact_mini.cell");
+    let started = earthsci_integrator::threads_started();
     let _ = run(
         &c,
         Variant {
             lanes: Some(8),
+            threads: Some(1),
             ..Default::default()
         },
         "pooled",
     );
+    assert!(earthsci_integrator::threads_started() > started);
     let mixed =
         earthsci_integrator::lanes::MIXED_TIME_LANES.load(std::sync::atomic::Ordering::Relaxed);
     assert!(

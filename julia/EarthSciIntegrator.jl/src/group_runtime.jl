@@ -205,8 +205,14 @@ mutable struct GroupedSubcycleNode <: Node
     order::Int
     errdofs::Vector{Vector{Int}}
     skipdofs::Vector{Vector{Int}}    # per group, the pure outputs left out of errdofs (D213)
+    writes::Vector{Vector{Int}}      # the child's writes from the plan's group_dims
     controllers::Vector{Dict{String, ControllerState}}
     cells::Vector{Any}               # per group, its GroupCells; nothing without group or a cell program
+    # D239: the executor threads its groups may run on (a run-time option,
+    # `build_run`'s `threads`), and each group's wall time in the invocation
+    # before, which hands the groups to the threads costliest first (D216).
+    threads::Int
+    costs::Vector{Float64}
 end
 # The groups' children have the same ids; the tree lists the first group's.
 children(n::GroupedSubcycleNode) = Node[n.children[1]]
@@ -335,7 +341,10 @@ function build_grouped_subcycle(spec::AbstractDict, prob::ToyProblem, id::String
         end
     end
     order = _child_order(kids[1], spec["subcycle"], after, hold)
-    return GroupedSubcycleNode(id, kids, probs, lims, res, after, tol, reuse, hold, locate, order, errdofs, skipdofs, [Dict{String, ControllerState}() for _ in 1:ng], gcells)
+    return GroupedSubcycleNode(
+        id, kids, probs, lims, res, after, tol, reuse, hold, locate, order, errdofs, skipdofs, something(keeps, Vector{Int}[]),
+        [Dict{String, ControllerState}() for _ in 1:ng], gcells, 1, zeros(ng)
+    )
 end
 
 # ---------------------------------------------------------------------------
@@ -362,7 +371,12 @@ end
 struct GroupCells
     programs::CellPrograms
     cells::Matrix{Int32}
+    # The group's own memo of `programs`' entries, by program: a group runs
+    # on one task at a time, so it reads this without the shared lock, which
+    # groups on threads (D239) would otherwise take at every evaluation.
+    memo::IdDict{Any, Any}
 end
+GroupCells(programs::CellPrograms, cells::Matrix{Int32}) = GroupCells(programs, cells, IdDict{Any, Any}())
 
 """
     group_cell_program(prog) -> Union{Nothing, Tuple}
@@ -377,6 +391,15 @@ the whole domain.
 function group_cell_program(prog)
     gc = get(task_local_storage(), :esi_group_cells, nothing)
     (gc === nothing || !isdefined(EarthSciAST, :cell_program)) && return nothing
+    gc = gc::GroupCells
+    cached = get(gc.memo, prog, missing)
+    cached === missing || return cached
+    out = _group_cell_program(gc, prog)
+    gc.memo[prog] = out
+    return out
+end
+
+function _group_cell_program(gc::GroupCells, prog)
     cps = gc.programs
     entry = lock(cps.lock) do
         get!(cps.progs, prog) do
@@ -530,25 +553,206 @@ function advance!(run::Run, ctx::ExecCtx, node::GroupedSubcycleNode, u, ta::Floa
     mode isa ForwardMode || throw(
         UnsupportedError("subcycle $(node.id): replaying a subcycle with group or tolerance is not implemented (unsupported_subcycle_adjoint, D196)")
     )
-    counts = Int[]
     profiled = _profile_group(node.id, length(node.children))
-    for γ in eachindex(node.children)
-        gctx = ExecCtx(ctx.k, ctx.Δmacro, ctx.occ, ForwardMode(mode.tape, node.controllers[γ]), ctx.increment_params, ctx.sample, ctx.min_map_time)
-        go() = node.tol === nothing ? _group_limits!(run, gctx, node, γ, u, ta, tb, profiled) : _group_tolerance!(run, gctx, node, γ, u, ta, tb, profiled)
-        # The group's documents are evaluated at its cells (§18.5).
-        u, n = node.cells[γ] === nothing ? go() : task_local_storage(go, :esi_group_cells, node.cells[γ])
-        push!(counts, n)
+    if _groups_concurrent(run, ctx, node)
+        u, counts = _advance_groups_threaded!(run, ctx, node, u, ta, tb; profiled)
+    else
+        counts = Int[]
+        for γ in eachindex(node.children)
+            gctx = ExecCtx(ctx.k, ctx.Δmacro, ctx.occ, ForwardMode(mode.tape, node.controllers[γ]), ctx.increment_params, ctx.sample, ctx.min_map_time)
+            u, n = _run_group(run, gctx, node, γ, u, ta, tb; profiled)
+            push!(counts, n)
+        end
     end
     push!(mode.tape, SubcycleRecord(path, ta, tb - ta, sum(counts), counts))
     return u
 end
 
+"""Group `γ`'s substeps over `[ta, tb]` at its cells (§18.5): `(u, n)`, or `nothing` if an earlier group failed."""
+function _run_group(run, gctx, node::GroupedSubcycleNode, γ, u, ta, tb, failed = nothing; profiled = nothing)
+    go() = node.tol === nothing ? _group_limits!(run, gctx, node, γ, u, ta, tb, profiled, failed) :
+        _group_tolerance!(run, gctx, node, γ, u, ta, tb, profiled, failed)
+    return node.cells[γ] === nothing ? go() : task_local_storage(go, :esi_group_cells, node.cells[γ])
+end
+
+"""
+    _groups_concurrent(run, ctx, node) -> Bool
+
+Whether the groups of `node` run on threads (D239, Rust's D208): with more
+than one executor thread and more than one group, when the child holds only
+leaves without `dt_scope` (their own executors), solves, maps that write no
+parameter (D146: the groups would share the parameters), sequences, Strang
+splittings and fixed-`n` subcycles, and the run integrates no functional
+(whose sum order would change), differentiates nothing and samples nothing
+(spec/methods.md §18.4). Every group then starts
+from the subcycle's start state and, by rule 23, reads nothing another group
+writes, so the groups are independent work.
+"""
+function _groups_concurrent(run, ctx, node::GroupedSubcycleNode)
+    (node.threads > 1 && length(node.children) > 1) || return false
+    (ctx.sample === nothing && run.functional === nothing && !run.wrt_u0 && isempty(run.wrt_p)) || return false
+    for c in node.children, n in allnodes(c)
+        n isa _GROUP_CHILD_NODES || return false
+        n isa LeafNode && n.scope !== nothing && return false
+        n isa MapNode && !isempty(param_writes(n.op)) && return false
+    end
+    return true
+end
+
+"""
+    _advance_groups_threaded!(run, ctx, node, u, ta, tb; profiled = nothing) -> (u, counts)
+
+The groups of `node` over `[ta, tb]` on `node.threads` tasks (D239, Rust's
+D208 and D216): the tasks take the groups from a shared counter, costliest
+first by each group's wall time in the invocation before, each group on its
+own copy of the start state `u`, with its own counters, parameters and tape
+and the occurrence counters at the subcycle's start. The results are merged
+in group order, so the run is bit for bit the run with the groups one after
+another: each group's written elements, its statistics, its tape records
+with each invocation path's occurrence number continued from the groups
+before it (spec/tape.md §1), and the first error in group order.
+"""
+function _advance_groups_threaded!(run, ctx, node::GroupedSubcycleNode, u, ta, tb; profiled = nothing)
+    G = length(node.children)
+    occ0 = copy(ctx.occ)
+    order = sortperm(node.costs; rev = true, alg = Base.Sort.DEFAULT_STABLE)
+    results = Vector{Any}(nothing, G)
+    next = Threads.Atomic{Int}(1)
+    # Groups after the first failed group can stop at their next substep.
+    failed = Threads.Atomic{Int}(G + 1)
+    # A task starts with empty task-local storage; each takes the caller's
+    # scopes (a group opens its own inside them).
+    outer = copy(task_local_storage())
+    # Workers share the profile layout and keep their own counter stacks.
+    delete!(outer, :esi_profile_solves)
+    delete!(outer, :esi_profile_leaves)
+    nt = min(node.threads, G, Threads.nthreads())
+    tasks = map(1:nt) do _
+        Threads.@spawn begin
+            tls = task_local_storage()
+            for (k, v) in outer
+                tls[k] = v
+            end
+            # Each thread keeps its own band values (`band_cache`).
+            tls[:esi_group_threaded] = true
+            while true
+                i = Threads.atomic_add!(next, 1)
+                i > G && break
+                γ = order[i]
+                γ > failed[] && continue
+                t0 = time_ns()
+                grun = _group_run(run)
+                gtape = Tape()
+                # A leaf counts its steps into the run where it records
+                # on the run's tape (not in a trial's scratch context).
+                ctx.mode.tape === run.tape && (grun.tape = gtape)
+                gctx = ExecCtx(ctx.k, ctx.Δmacro, copy(occ0), ForwardMode(gtape, node.controllers[γ]), ctx.increment_params, ctx.sample, ctx.min_map_time)
+                local group_err = nothing
+                result = nothing
+                try
+                    # The child writes no parameter, so a group's array
+                    # parameters are fixed for its run, as a scoped leaf's
+                    # are: its documents fill their array inputs once per
+                    # forcing set, in a scope of the group's own, instead of
+                    # comparing them at every call under one shared lock.
+                    group = task_local_storage(:esi_scoped_array_inputs, ScopedArrayInputs()) do
+                        _run_group(grun, gctx, node, γ, copy(u), ta, tb, failed; profiled)
+                    end
+                    (group === nothing || γ > failed[]) && continue
+                    uγ, n = group
+                    result = (values = uγ[node.writes[γ]], n = n)
+                catch e
+                    group_err = e
+                    Threads.atomic_min!(failed, γ)
+                end
+                results[γ] = (; result, tape = gtape, occ = gctx.occ, err = group_err, grun.accepted, grun.rejected, grun.nf, grun.pending_outputs)
+                node.costs[γ] = (time_ns() - t0) / 1.0e9
+            end
+        end
+    end
+    foreach(wait, tasks)
+    out = copy(u)
+    counts = Int[]
+    shift = Dict{String, Int}()
+    tape = ctx.mode.tape
+    merge_err = nothing
+    first_failed = failed[]
+    for γ in 1:min(G, first_failed)
+        r = results[γ]
+        if r.result !== nothing
+            out[node.writes[γ]] = r.result.values
+            push!(counts, r.result.n)
+        end
+        for rec in r.tape.records
+            push!(tape, _shift_path(rec, shift))
+        end
+        γ == first_failed && (merge_err = _shift_failure(r.err, shift))
+        for (id, c) in r.occ
+            shift[id] = get(shift, id, 0) + c - get(occ0, id, 0)
+        end
+        run.accepted += r.accepted
+        run.rejected += r.rejected
+        run.nf += r.nf
+        append!(run.pending_outputs, r.pending_outputs)
+    end
+    for (id, d) in shift
+        ctx.occ[id] = get(occ0, id, 0) + d
+    end
+    first_failed <= G && throw(merge_err)
+    return out, counts
+end
+
+"""A group's own run on a thread (D239): `run` with zero counters, no pending outputs and its own copy of the current parameters (and, set by the caller, its own tape)."""
+function _group_run(run::Run)
+    g = Run((getfield(run, f) for f in fieldnames(Run))...)
+    g.accepted, g.rejected, g.nf, g.q = 0, 0, 0, 0.0
+    g.pending_outputs = similar(run.pending_outputs, 0)
+    g.pcur = _pcopy(run)
+    return g
+end
+
+"""
+The invocation `path` of a group run on a thread (D239) with its occurrence
+number moved past the occurrences of the earlier groups (`shift`, by node id).
+"""
+function _shift_path(path::String, shift)
+    slash = findfirst('/', path)
+    rest = path[(slash + 1):end]
+    m = match(r"^(.*)#(\d+)$", rest)
+    id, occ = m === nothing ? (rest, 0) : (String(m.captures[1]), parse(Int, m.captures[2]))
+    d = get(shift, id, 0)
+    return d == 0 ? path : invocation_path(parse(Int, path[1:(slash - 1)]), id, occ + d)
+end
+
+function _shift_path(rec::TapeRecord, shift)
+    np = _shift_path(rec.path, shift)
+    np === rec.path && return rec
+    if ismutable(rec)
+        rec.path = np
+        return rec
+    end
+    T = typeof(rec)
+    return T((f === :path ? np : getfield(rec, f) for f in fieldnames(T))...)
+end
+
+_shift_failure(err, shift) = err
+function _shift_failure(err::RunFailure, shift)
+    # Leaf and solve failures prefix their diagnostic with the node and path.
+    m = match(r"^(?:leaf|solve node) \S+ \((\d+/[^)]+)\)", err.msg)
+    m === nothing && return err
+    path = String(only(m.captures))
+    shifted = _shift_path(path, shift)
+    shifted === path && return err
+    return RunFailure(err.retcode, replace(err.msg, "($path)" => "($shifted)"; count = 1))
+end
+
 """Group `γ`'s substeps under its limits (spec/methods.md §18.2)."""
-function _group_limits!(run, ctx, node::GroupedSubcycleNode, γ, u, ta, tb, profiled)
+function _group_limits!(run, ctx, node::GroupedSubcycleNode, γ, u, ta, tb, profiled, failed)
     child, prob, L, tape = node.children[γ], node.probs[γ], node.limits[γ], ctx.mode.tape
     a, n = ta, 0
     try
         while a != tb
+            failed !== nothing && γ > failed[] && return nothing
             n0 = length(tape.records)
             u, history = _lead(run, ctx, node, child, u, a)
             h, _, isstop = limit_step(prob, L, u, _params(run, ctx.mode), a, tb, "remaining")
@@ -647,7 +851,7 @@ scaled RMS of their difference over the error elements is at most 1. The
 single substep runs on a scratch tape, and a rejected pair's records are
 removed; their changes to persistent state and run statistics are discarded.
 """
-function _group_tolerance!(run, ctx, node::GroupedSubcycleNode, γ, u, ta, tb, profiled)
+function _group_tolerance!(run, ctx, node::GroupedSubcycleNode, γ, u, ta, tb, profiled, failed)
     child, prob, L, tape = node.children[γ], node.probs[γ], node.limits[γ], ctx.mode.tape
     reltol, abstol = node.tol
     tol = Tolerances(reltol, abstol, node.errdofs[γ], nothing, node.skipdofs[γ])
@@ -670,8 +874,10 @@ function _group_tolerance!(run, ctx, node::GroupedSubcycleNode, γ, u, ta, tb, p
     # D219: the Jacobians of the trials from one start point, kept until an
     # accepted pair moves it.
     outer_reuse = get(task_local_storage(), :esi_jac_reuse, nothing)
+    cancelled() = failed !== nothing && γ > failed[]
     try
         while a != tb
+            cancelled() && return nothing
             node.reuse_jacobian && task_local_storage(:esi_jac_reuse, TrialJacobians(a))
             if carried === nothing
                 n0 = length(tape.records)
@@ -735,6 +941,7 @@ function _group_tolerance!(run, ctx, node::GroupedSubcycleNode, γ, u, ta, tb, p
             event = nothing
             event_from = nothing
             while true
+                cancelled() && return nothing
                 # A retry must shorten the interval, even within the landing
                 # tolerance; an event trial ends where the location put it.
                 probe = event !== nothing && event.probe !== nothing
@@ -833,10 +1040,12 @@ function _group_tolerance!(run, ctx, node::GroupedSubcycleNode, γ, u, ta, tb, p
                             for x in locate_monitors(loc, live, changed, regime, rmid)
                                 any(y -> y[1] == x[1] && y[2] == x[2], mon) || push!(mon, x)
                             end
-                            lo, hi, rhi = _locate_regime(
+                            location = _locate_regime(
                                 run, ctx, node, child, loc, live, mon, regime, rmid, rb, y, history, a, b, ctrls, preset,
-                                restore_trial!, discard_trial!
+                                discard_trial!, cancelled
                             )
+                            location === nothing && return nothing
+                            lo, hi, rhi = location
                             Threads.atomic_add!(LOCATE_STATS[1], 1)
                             stop = hi == b - a ? b : a + hi
                             left = a + lo
@@ -966,7 +1175,7 @@ locate_stats() = (LOCATE_STATS[1][], LOCATE_STATS[2][], LOCATE_STATS[3][])
 located_jumps() = LOCATE_STATS[4][]
 
 """
-    _locate_regime(...) -> (lo, hi, rhi)
+    _locate_regime(...) -> (lo, hi, rhi) or nothing on cancellation
 
 Locates the switch of a trial from `a` to `b` that crossed (spec/methods.md
 §18.6, D212, D214, D215): the bracket `(lo, hi]` of trial sizes, at most
@@ -984,7 +1193,7 @@ jump ([`at_jump`](@ref), D228), the regime at the end of an iterate
 tolerance after the locator's 200 iterates ends the run with
 `LocationFailure` (spec/methods.md §12).
 """
-function _locate_regime(run, ctx, node, child, loc, masks, mon, ra, rm, rb, y, history, a, b, ctrls, preset, restore_trial!, discard_trial!)
+function _locate_regime(run, ctx, node, child, loc, masks, mon, ra, rm, rb, y, history, a, b, ctrls, preset, discard_trial!, cancelled)
     tol = location_tol(a, b)
     sl = SwitchLocator(b - a, tol, located_phi(mon, ra), run_phi(mon, rm, rb), !isempty(mon))
     rhi = rb
@@ -994,22 +1203,32 @@ function _locate_regime(run, ctx, node, child, loc, masks, mon, ra, rm, rb, y, h
     function iterate(x)
         bx, mx = a + x, a + x / 2
         scratch = ExecCtx(ctx.k, ctx.Δmacro, copy(ctx.occ), ForwardMode(Tape(), ctrls), ctx.increment_params, nothing, ctx.min_map_time)
-        yx, rmx = with_trial_holds(node.hold, preset) do
+        half_pair = with_trial_holds(node.hold, preset) do
             ym = _rest(run, scratch, node, child, history, y, a, mx)
+            cancelled() && return nothing
             ym, hm = _lead(run, scratch, node, child, ym, mx)
             rmx = locate_eval(loc, ym, _params(run, ctx.mode), mx)
+            cancelled() && return nothing
             _rest(run, scratch, node, child, hm, ym, mx, bx), rmx
         end
+        if half_pair === nothing || cancelled()
+            discard_trial!()
+            return nothing
+        end
+        yx, rmx = half_pair
         yx, _ = _lead(run, scratch, node, child, yx, bx)
         r = locate_eval(loc, yx, _params(run, ctx.mode), bx)
         discard_trial!()
         return rmx, r
     end
     while true
+        cancelled() && return nothing
         x = locator_next(sl)
         x === nothing && break
         Threads.atomic_add!(LOCATE_STATS[3], 1)
-        rmx, r = iterate(x)
+        regimes = iterate(x)
+        regimes === nothing && return nothing
+        rmx, r = regimes
         # D215: switched at its midpoint or its end.
         switched = any(locate_changed(loc, masks, ra, rmx)) || any(locate_changed(loc, masks, ra, r))
         locator_update!(sl, x, switched, run_phi(mon, rmx, r))
@@ -1032,7 +1251,13 @@ function _locate_regime(run, ctx, node, child, loc, masks, mon, ra, rm, rb, y, h
     h = b - a
     if at_jump(mon, ra, rb, rlo, rhi, sqrt(tol / h))
         x = hi + tol
-        past = x >= h ? rb : iterate(x)[2]
+        past = rb
+        if x < h
+            cancelled() && return nothing
+            regimes = iterate(x)
+            regimes === nothing && return nothing
+            past = regimes[2]
+        end
         Threads.atomic_add!(LOCATE_STATS[4], 1)
         # Past the jump in the start's regime: no switch beyond the band,
         # and the switched iterate's regime stands.

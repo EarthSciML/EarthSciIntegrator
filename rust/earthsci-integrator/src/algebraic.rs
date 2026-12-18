@@ -1282,6 +1282,7 @@ impl Team<'_> {
                 .into_iter()
                 .map(|(at, pos, dofs)| {
                     let profile = profile.clone();
+                    crate::count_thread_start();
                     s.spawn(move || {
                         let _profile = crate::profile::enter(profile);
                         let _scope = crate::planned::CellScope::enter(sets.clone(), at);

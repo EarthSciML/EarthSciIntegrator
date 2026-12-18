@@ -3726,6 +3726,7 @@ fn run_pooled_group_batch(
             }
             let batcher = Arc::clone(&batcher);
             let start = &start;
+            crate::count_thread_start();
             std::thread::Builder::new().spawn_scoped(scope, move || {
                 // A failed spawn drops the lock with `ready` still false.
                 let ready = *start
@@ -4784,7 +4785,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
             if first_failed.load(Ordering::Relaxed) < g {
                 return;
             }
-            let started = std::time::Instant::now();
+            let started = crate::clock::Stopwatch::start();
             if uu.len() != u0.len() {
                 uu.extend_from_slice(u0);
             }
@@ -4827,7 +4828,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 let mut uu = u0.to_vec();
                 let model = std::cell::RefCell::new(&mut uu[..]);
                 while let Some(batch) = batches.get(next.fetch_add(1, Ordering::Relaxed)) {
-                    let started = std::time::Instant::now();
+                    let started = crate::clock::Stopwatch::start();
                     let done = lockstep::batch(
                         &seed,
                         groups,
@@ -4855,12 +4856,19 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                     }
                 }
             };
-            // A panic in any batch is re-raised here, after every thread ends.
-            std::thread::scope(|s| {
-                for _ in 0..threads.min(batches.len()).max(1) {
-                    s.spawn(run_batch);
-                }
-            });
+            let workers = threads.min(batches.len()).max(1);
+            if workers == 1 {
+                // D248: one thread runs every batch on the calling thread.
+                run_batch();
+            } else {
+                // A panic in any batch is re-raised here, after every thread ends.
+                std::thread::scope(|s| {
+                    for _ in 0..workers {
+                        crate::count_thread_start();
+                        s.spawn(run_batch);
+                    }
+                });
+            }
         } else if lanes > 1 {
             // D231: the groups in batches of `lanes`, costliest first, each
             // group a lane on a thread of its own whose evaluations at its
@@ -4895,6 +4903,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
             std::thread::scope(|s| -> Result<(), Error> {
                 let mut workers = Vec::new();
                 for _ in 0..threads.min(batches.len()) {
+                    crate::count_thread_start();
                     workers.push(
                         std::thread::Builder::new()
                             .spawn_scoped(s, run_batch)
@@ -4915,9 +4924,12 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                     run_one(g, &mut uu, &mut pp);
                 }
             };
-            // A panic in any group is re-raised here, after every thread ends.
+            // More than one thread (the caller runs one thread's groups
+            // alone, D248). A panic in any group is re-raised here, after
+            // every thread ends.
             std::thread::scope(|s| {
                 for _ in 0..threads {
+                    crate::count_thread_start();
                     s.spawn(work);
                 }
             });
@@ -6449,10 +6461,13 @@ impl<T: Scalar> RunSpec<T> {
     /// serve runs them, under [`set_lanes`](Self::set_lanes), as lanes of
     /// pooled batches, each lane on a thread of its own whose evaluations
     /// are served together (D231). Default false. It changes no result.
+    /// Pooled lanes are threads, so on `wasm32`, which has none, it is
+    /// always false (D248).
     pub fn set_pooled_lanes(&self, pooled: bool) {
-        self.schedule
-            .group_pooled
-            .store(pooled, std::sync::atomic::Ordering::Relaxed);
+        self.schedule.group_pooled.store(
+            pooled && !cfg!(target_arch = "wasm32"),
+            std::sync::atomic::Ordering::Relaxed,
+        );
     }
 
     /// The fewest groups a lock-step batch must hold for a grouped
@@ -6469,8 +6484,14 @@ impl<T: Scalar> RunSpec<T> {
 
     /// The number of executor threads a `dt_scope` `cell` or `shard` leaf
     /// integrates its units on (spec/partitioning.md §4, D99): a run-time
-    /// option, which changes no result. Default 1.
+    /// option, which changes no result. Default 1. On `wasm32`, which has
+    /// no threads, it is always 1 (D248).
     pub fn set_threads(&self, threads: usize) {
+        let threads = if cfg!(target_arch = "wasm32") {
+            1
+        } else {
+            threads
+        };
         // D208: and the threads a grouped subcycle's groups run on.
         self.schedule
             .group_threads

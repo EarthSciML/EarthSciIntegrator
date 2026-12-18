@@ -515,6 +515,30 @@
       }
     },
     {
+      "name": "load_plan_files_with_array_inputs",
+      "kind": "function",
+      "tier": "stable",
+      "bindings": {
+        "rust": "planned::load_plan_files_with_array_inputs"
+      }
+    },
+    {
+      "name": "plan_server",
+      "kind": "type",
+      "tier": "stable",
+      "bindings": {
+        "rust": "serve::Server"
+      }
+    },
+    {
+      "name": "threads_started",
+      "kind": "function",
+      "tier": "stable",
+      "bindings": {
+        "rust": "threads_started"
+      }
+    },
+    {
       "name": "data_options",
       "kind": "type",
       "tier": "stable",

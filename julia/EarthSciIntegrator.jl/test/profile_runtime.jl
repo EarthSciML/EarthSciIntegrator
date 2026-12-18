@@ -183,6 +183,17 @@ end
     @test (solve["jacobians"], solve["factorizations"], solve["start_evaluations"], solve["observed_evaluations"]) ==
         (11, 11, 0, 0)
 
+    if Threads.nthreads() > 1
+        @testset "threaded grouped trials" begin
+            threaded, threaded_report = _profiled_case("toy_subcycle_groups", "tolerance"; threads = 2)
+            @test all(>(0), threaded.root.children[1].costs)
+            @test threaded.u == run.u
+            for section in ("leaves", "solves", "subcycles")
+                @test threaded_report[section] == r[section]
+            end
+        end
+    end
+
     @testset "overlapping forward runs and replay" begin
         _overlapping_profiles(sub["trials_by_group"])
     end

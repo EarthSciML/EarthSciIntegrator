@@ -1,0 +1,52 @@
+{
+ "esm_integrator": "0.1.0",
+ "model": "model.esm",
+ "operators": {
+  "chem": {
+   "select": {
+    "components": "Box"
+   }
+  }
+ },
+ "step": {
+  "dt": 4
+ },
+ "schedule": {
+  "sequence": [
+   {
+    "id": "groups",
+    "subcycle": {
+     "leaf": "chem",
+     "alg": "KPP_Rodas3",
+     "jacobian": "symbolic",
+     "linsolve": {
+      "dense_lu": {}
+     },
+     "control": {
+      "controller": "KPP",
+      "dt0": 0.6,
+      "reltol": 0.001,
+      "abstol": 1e-06,
+      "dt_scope": "global"
+     }
+    },
+    "group": [
+     "cell"
+    ],
+    "limits": [
+     {
+      "name": "lim",
+      "expr": {
+       "op": "/",
+       "args": [
+        40,
+        "Box.r"
+       ]
+      }
+     }
+    ],
+    "resolution": "none"
+   }
+  ]
+ }
+}
