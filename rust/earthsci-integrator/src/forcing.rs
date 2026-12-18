@@ -524,6 +524,30 @@ pub struct ForcingTimeline {
 struct ArrayInputsRegistry {
     programs: std::sync::Mutex<Vec<std::sync::Weak<Program>>>,
     fixed: std::sync::Mutex<BTreeMap<String, String>>,
+    /// Each array parameter set so far: a version that changes when its
+    /// values change, bit for bit, and the values (D250: the kept values
+    /// are evaluated again only when what they read changes).
+    versions: std::sync::Mutex<BTreeMap<String, ArrayVersion>>,
+}
+
+/// An array parameter's version and the values it was set to.
+type ArrayVersion = (u64, Arc<[f64]>);
+
+/// The versions of a run's array parameters' values.
+#[derive(Debug, Clone)]
+pub(crate) struct ArrayVersions(Arc<ArrayInputsRegistry>);
+
+impl ArrayVersions {
+    /// The version of the array parameter `name`'s values: 0 until it is
+    /// set, and changed by each set that changes them, bit for bit.
+    pub(crate) fn get(&self, name: &str) -> u64 {
+        self.0
+            .versions
+            .lock()
+            .expect("array inputs")
+            .get(name)
+            .map_or(0, |v| v.0)
+    }
 }
 
 impl ForcingTimeline {
@@ -547,6 +571,19 @@ impl ForcingTimeline {
     /// is built.
     pub(crate) fn set_kept(&self, kept: Arc<crate::planned::Kept>) {
         let _ = self.kept.set(kept);
+    }
+
+    /// The versions of the array parameters' values
+    /// ([`ArrayVersions::get`]).
+    pub(crate) fn array_versions(&self) -> ArrayVersions {
+        ArrayVersions(Arc::clone(&self.inputs))
+    }
+
+    /// How many times the plan's kept document has been evaluated
+    /// (spec/operator-interface.md §8.7); `None` without one.
+    #[doc(hidden)]
+    pub fn kept_evaluations(&self) -> Option<usize> {
+        self.kept().map(|k| k.evaluations())
     }
 
     /// Takes `prog`, a program of one of the plan's documents, among those
@@ -588,6 +625,20 @@ impl ForcingTimeline {
             ));
         }
         let values: Arc<[f64]> = Arc::from(values);
+        {
+            let mut versions = self.inputs.versions.lock().expect("array inputs");
+            let same = versions.get(name).is_some_and(|(_, old)| {
+                old.len() == values.len()
+                    && old
+                        .iter()
+                        .zip(values.iter())
+                        .all(|(a, b)| a.to_bits() == b.to_bits())
+            });
+            if !same {
+                let v = versions.get(name).map_or(1, |(v, _)| v + 1);
+                versions.insert(name.to_string(), (v, Arc::clone(&values)));
+            }
+        }
         let mut programs = self.inputs.programs.lock().expect("array inputs");
         programs.retain(|p| p.strong_count() > 0);
         let mut n = 0;

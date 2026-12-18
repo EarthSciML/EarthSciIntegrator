@@ -20,12 +20,12 @@ const KEPT_ELIGIBLE = ("rhs", "residual", "frozen_residual", "map", "limit", "he
 """
 Whether the pass runs for the run config `config`: its switch
 `passes.kept_observeds` is not `false` (spec/run-config.md §7.6), and it has
-neither `adjoint` nor `backend`.
+no `adjoint`.
 """
 function kept_enabled(config::AbstractDict)
     passes = get(config, "passes", nothing)
     switch = passes isa AbstractDict ? get(passes, "kept_observeds", true) : true
-    return switch !== false && !haskey(config, "adjoint") && !haskey(config, "backend")
+    return switch !== false && !haskey(config, "adjoint")
 end
 
 """

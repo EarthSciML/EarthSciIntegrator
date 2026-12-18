@@ -1117,7 +1117,7 @@ impl Loop<'_> {
             Some(_) => {
                 let base = match so.site {
                     Some(k) => self.forcing[k].clone(),
-                    None => forcing_input(b, &so.op, &[], &ph)?.expect("a forcing input"),
+                    None => forcing_input(b, &so.op, &[], &ph, p, t)?.expect("a forcing input"),
                 };
                 if so.lag_forcing.is_empty() {
                     Some(base)
@@ -1935,8 +1935,10 @@ fn stage_body(
     for so in sl.subs() {
         if so.site.is_some() {
             let src = &hv[so.held_src.expect("checked when lowered")];
-            forcing
-                .push(forcing_input(&b, &so.op, &so.held_forcing, src)?.expect("a forcing input"));
+            forcing.push(
+                forcing_input(&b, &so.op, &so.held_forcing, src, &p, &tk)?
+                    .expect("a forcing input"),
+            );
         }
     }
     // The substeps.

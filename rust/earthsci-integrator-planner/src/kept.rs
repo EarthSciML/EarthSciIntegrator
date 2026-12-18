@@ -48,13 +48,10 @@ pub const ELIGIBLE: [&str; 9] = [
 ];
 
 /// Whether the pass runs for this run config: the switch is not `false`,
-/// and the run config has neither `adjoint` (a kept observed would be a
-/// constant of the parameter products and of forward sensitivities) nor
-/// `backend` (the whole-step lowering, spec/run-config.md §7.5).
+/// and the run config has no `adjoint` (a kept observed would be a
+/// constant of the parameter products and of forward sensitivities).
 pub fn enabled(run_config: &Value) -> bool {
-    run_config.pointer(SWITCH) != Some(&Value::Bool(false))
-        && run_config.get("adjoint").is_none()
-        && run_config.get("backend").is_none()
+    run_config.pointer(SWITCH) != Some(&Value::Bool(false)) && run_config.get("adjoint").is_none()
 }
 
 /// The changeable parameters (§6.12): the parameters some node may set to

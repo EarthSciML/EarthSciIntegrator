@@ -213,6 +213,7 @@ function bind!(b::DiffBackend, ctx)
     empty!(b.frozen_observeds)
     empty!(b.products)
     empty!(b.observed_docs)
+    b.kept = nothing
     return b
 end
 

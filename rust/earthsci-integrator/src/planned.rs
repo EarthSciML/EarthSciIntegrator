@@ -434,14 +434,19 @@ pub(crate) struct ArrayInputs {
 /// with the kept buffers added.
 type KeptEntry = (u64, u64, Arc<Forcing>);
 
-/// The kept values last evaluated: the kept program's forcing epoch and the
-/// bits of the parameters it read then, their generation, and the values.
+/// Kept values evaluated: the versions of the array parameters and the
+/// bits of the scalar parameters they read, their generation, and the
+/// values.
 struct KeptValues {
-    epoch: u64,
+    versions: Vec<u64>,
     bits: Vec<u64>,
     generation: u64,
     values: Vec<Arc<[f64]>>,
 }
+
+/// A generation of the kept values and the values (one buffer per kept
+/// observed).
+type KeptGeneration = (u64, Vec<Arc<[f64]>>);
 
 /// The kept document of a plan (spec/plan.md §6.12, D250) and its values:
 /// one buffer per kept observed, which every document that reads it takes
@@ -451,8 +456,8 @@ struct KeptValues {
 /// node changes, so their values are a function of the scalar parameters
 /// the document reads, bit for bit, and of its array parameters' values:
 /// they are evaluated again only when one of those changes, which a key of
-/// the parameters' bits and the epoch of the kept program's own forcing
-/// set (which changes when an array parameter is set) detects.
+/// the parameters' bits and the versions of its array parameters (which a
+/// set changes only when it changes the values) detects.
 pub(crate) struct Kept {
     names: Vec<String>,
     prog: Arc<Program>,
@@ -469,8 +474,18 @@ pub(crate) struct Kept {
     /// The forcing it is evaluated with: it reads no data, so only its own
     /// array parameters' slots are filled.
     empty: Forcing,
-    /// The values last evaluated.
-    values: Mutex<Option<KeptValues>>,
+    /// The array parameters of its own forcing slots, whose versions
+    /// the values depend on.
+    arrays: Vec<String>,
+    versions: crate::forcing::ArrayVersions,
+    /// The last few values evaluated, most recent last: a run may alternate
+    /// between parameter vectors (a request's and the plan's own).
+    values: Mutex<Vec<KeptValues>>,
+    generation: std::sync::atomic::AtomicU64,
+    evaluations: std::sync::atomic::AtomicUsize,
+    /// Its lowering for the whole-step XLA backend, once built.
+    #[cfg(feature = "xla")]
+    lowered: std::sync::OnceLock<Arc<crate::xla_step::OpLowering>>,
     /// The last few base forcings with the kept buffers added.
     cache: Mutex<Vec<KeptEntry>>,
 }
@@ -489,7 +504,7 @@ impl Kept {
         n: usize,
         t: f64,
     ) -> Result<Kept, String> {
-        let watch = doc
+        let mut watch: Vec<usize> = doc
             .prog
             .program()
             .parameters()
@@ -500,6 +515,10 @@ impl Kept {
                 _ => None,
             })
             .collect();
+        // Array parameters it takes from `p` (D218).
+        for (_, r) in &doc.array_inputs.slots {
+            watch.extend(r.clone());
+        }
         let blocks = (1..=names.len())
             .map(|k| {
                 let x = earthsci_integrator_planner::algebraic::frozen_state(k);
@@ -517,6 +536,13 @@ impl Kept {
         {
             return Err(format!("the kept document reads data ({})", s.name));
         }
+        let arrays = doc
+            .prog
+            .program()
+            .forcing_slots()
+            .iter()
+            .map(|s| s.name.clone())
+            .collect();
         Ok(Kept {
             names,
             prog: doc.prog,
@@ -527,7 +553,13 @@ impl Kept {
             u: vec![0.0; n],
             t,
             empty: Forcing::empty(),
-            values: Mutex::new(None),
+            arrays,
+            versions: doc.timeline.array_versions(),
+            values: Mutex::new(Vec::new()),
+            generation: std::sync::atomic::AtomicU64::new(0),
+            evaluations: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(feature = "xla")]
+            lowered: std::sync::OnceLock::new(),
             cache: Mutex::new(Vec::new()),
         })
     }
@@ -537,18 +569,29 @@ impl Kept {
         self.names.iter().any(|n| n == name)
     }
 
+    /// How many times the kept document has been evaluated.
+    pub(crate) fn evaluations(&self) -> usize {
+        self.evaluations.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// The kept values at the parameters `p` (the plan's order), with their
-    /// generation: evaluated again only when a parameter they read changed.
-    fn values(&self, p: &[f64]) -> Result<(u64, Vec<Arc<[f64]>>), String> {
-        let fs = self.array_inputs.forcing_set(&self.prog, &self.empty, p)?;
-        let epoch = fs.epoch();
+    /// generation: evaluated again only when a parameter they read changed,
+    /// which the bits of its scalars, the indices of `p` its array slots
+    /// take, and the versions of its run-time array parameters detect.
+    fn values(&self, p: &[f64]) -> Result<KeptGeneration, String> {
+        let versions: Vec<u64> = self.arrays.iter().map(|n| self.versions.get(n)).collect();
         let bits: Vec<u64> = self.watch.iter().map(|&k| p[k].to_bits()).collect();
-        let mut last = self.values.lock().expect("kept values");
-        if let Some(v) = &*last {
-            if v.epoch == epoch && v.bits == bits {
-                return Ok((v.generation, v.values.clone()));
-            }
+        let mut cache = self.values.lock().expect("kept values");
+        if let Some(i) = cache
+            .iter()
+            .position(|v| v.versions == versions && v.bits == bits)
+        {
+            let v = cache.remove(i);
+            let out = (v.generation, v.values.clone());
+            cache.push(v);
+            return Ok(out);
         }
+        let fs = self.array_inputs.forcing_set(&self.prog, &self.empty, p)?;
         let pv = |i: usize| match self.p_index[i] {
             ParamSource::P(k) => p[k],
             ParamSource::Fixed(x) => x,
@@ -561,9 +604,17 @@ impl Kept {
                     .collect()
             })
         })?;
-        let generation = last.as_ref().map_or(1, |v| v.generation + 1);
-        *last = Some(KeptValues {
-            epoch,
+        self.evaluations
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let generation = self
+            .generation
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
+        if cache.len() >= 4 {
+            cache.remove(0);
+        }
+        cache.push(KeptValues {
+            versions,
             bits,
             generation,
             values: values.clone(),
@@ -6797,9 +6848,6 @@ mod xla_lowering {
             if !self.array_inputs.slots.is_empty() {
                 return Err("array parameters fed from p".into());
             }
-            if self.array_inputs.kept.is_some() {
-                return Err("kept observeds (spec/plan.md §6.12)".into());
-            }
             let prog = self.prog.program();
             if prog.compiler() != earthsci_ast::Compiler::Xla {
                 return Err(
@@ -6820,6 +6868,8 @@ mod xla_lowering {
             // its forcing input as the host's xla program packs it.
             let mut forcing = Vec::new();
             let mut forcing_base = Vec::new();
+            let mut kept_pieces = Vec::new();
+            let kept = self.array_inputs.kept.as_ref();
             if let Some(flen) = frag.forcing_len() {
                 forcing_base = vec![0.0f64; flen];
                 let arrays = matches!(binding_kind, Some(HeldBinding::Array(_)));
@@ -6839,6 +6889,18 @@ mod xla_lowering {
                     // (column-major) order unless it is row-major and the
                     // box has two or more non-unit axes.
                     let ordered = frag.col_major() || shape.iter().filter(|&&n| n > 1).count() <= 1;
+                    // A kept observed (spec/plan.md §6.12): from the kept
+                    // document, evaluated in the step program.
+                    if let Some(i) = kept.and_then(|k| k.names.iter().position(|n| *n == f)) {
+                        if !ordered {
+                            return Err(format!(
+                                "its document loads the kept observed {f} row-major"
+                            ));
+                        }
+                        let (ko, n) = kept.expect("found above").blocks[i];
+                        kept_pieces.push((ko, n, off));
+                        continue;
+                    }
                     let h = held.filter(|_| arrays);
                     if let Some(i) = h.and_then(|h| h.names.iter().position(|n| *n == f)) {
                         if !ordered {
@@ -6930,7 +6992,62 @@ mod xla_lowering {
                 forcing,
                 forcing_base,
                 zero_len,
+                kept_doc: match kept {
+                    Some(k) if !kept_pieces.is_empty() => Some(k.lowering()?),
+                    _ => None,
+                },
+                kept: kept_pieces,
             })
+        }
+    }
+
+    impl Kept {
+        /// The kept document as a fragment (spec/operator-interface.md
+        /// §8.7): it reads no state, so every state is bound to the zero
+        /// slot, and no forcing (an array parameter fed at run time is not
+        /// lowered).
+        pub(super) fn lowering(&self) -> Result<Arc<OpLowering>, String> {
+            let what = |m: String| format!("the kept document: {m}");
+            if let Some(l) = self.lowered.get() {
+                return Ok(Arc::clone(l));
+            }
+            let prog = self.prog.program();
+            if prog.compiler() != earthsci_ast::Compiler::Xla {
+                return Err(what(
+                    "it was not built by the xla compiler (DataOptions::compiler)".into(),
+                ));
+            }
+            let frag = prog.xla_fragment().map_err(|e| what(e.to_string()))?;
+            if frag.forcing_len().is_some() {
+                return Err(what("it loads array parameters".into()));
+            }
+            let mut binding = StateBinding::new();
+            let mut zero_len = 1usize;
+            for blk in prog.state_layout() {
+                zero_len = zero_len.max(blk.shape.iter().product::<usize>().max(1));
+                binding.bind(blk.name.clone(), 2, 0);
+            }
+            let params = self
+                .p_index
+                .iter()
+                .map(|s| match s {
+                    ParamSource::P(k) => Ok(*k),
+                    ParamSource::Fixed(x) => Err(*x),
+                })
+                .collect();
+            let l = Arc::new(OpLowering {
+                name: "kept".into(),
+                prog: self.prog.clone(),
+                binding,
+                params,
+                writes: Vec::new(),
+                forcing: Vec::new(),
+                forcing_base: Vec::new(),
+                zero_len,
+                kept: Vec::new(),
+                kept_doc: None,
+            });
+            Ok(Arc::clone(self.lowered.get_or_init(|| l)))
         }
     }
 

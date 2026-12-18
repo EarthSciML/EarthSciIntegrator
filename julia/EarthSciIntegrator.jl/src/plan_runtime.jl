@@ -52,14 +52,17 @@ mutable struct KeptValues
     # Indices in `p` of the parameters the kept document reads (scalars and
     # the elements of array parameters appended to `p`).
     watch::Vector{Int}
-    bits::Vector{UInt64}
-    values::Vector{Vector{Float64}}
+    # The last few evaluations, most recent last: the bits of the watched
+    # parameters, the generation, the values. A run may alternate between
+    # parameter vectors (a request's and the plan's own).
+    cache::Vector{Tuple{Vector{UInt64}, Int, Vector{Vector{Float64}}}}
     generation::Int
+    evaluations::Int
     lock::ReentrantLock
 end
 KeptValues(names) = KeptValues(
-    String.(names), Dict(String(x) => i for (i, x) in enumerate(names)), nothing, 0, 0.0, Int[], UInt64[],
-    Vector{Float64}[], 0, ReentrantLock()
+    String.(names), Dict(String(x) => i for (i, x) in enumerate(names)), nothing, 0, 0.0, Int[],
+    Tuple{Vector{UInt64}, Int, Vector{Vector{Float64}}}[], 0, 0, ReentrantLock()
 )
 is_kept(kv::Union{Nothing, KeptValues}, name) = kv !== nothing && haskey(kv.index, name)
 # A slot the data layer fills: neither an array parameter nor a kept observed.
@@ -70,13 +73,21 @@ current_kept() = get(task_local_storage(), :esi_kept_values, nothing)
 """The kept values for parameters `p`, and their generation, evaluated again when a parameter they read changed."""
 function kept_values!(kv::KeptValues, p)
     return lock(kv.lock) do
-        if kv.generation == 0 || any(j -> reinterpret(UInt64, Float64(p[kv.watch[j]])) != kv.bits[j], eachindex(kv.watch))
-            kv.F === nothing && throw(ConfigError("the kept document is evaluated before it is bound"))
-            kv.values = frozen_values(kv.F, zeros(kv.nstate), p, kv.t)
-            kv.bits = UInt64[reinterpret(UInt64, Float64(p[j])) for j in kv.watch]
-            kv.generation += 1
+        bits = UInt64[reinterpret(UInt64, Float64(p[j])) for j in kv.watch]
+        i = findfirst(e -> e[1] == bits, kv.cache)
+        if i !== nothing
+            e = kv.cache[i]
+            deleteat!(kv.cache, i)
+            push!(kv.cache, e)
+            return (e[2], e[3])
         end
-        (kv.generation, kv.values)
+        kv.F === nothing && throw(ConfigError("the kept document is evaluated before it is bound"))
+        values = frozen_values(kv.F, zeros(kv.nstate), p, kv.t)
+        kv.generation += 1
+        kv.evaluations += 1
+        length(kv.cache) >= 4 && popfirst!(kv.cache)
+        push!(kv.cache, (bits, kv.generation, values))
+        (kv.generation, values)
     end
 end
 
@@ -1614,6 +1625,8 @@ struct PlanProblem
     array_extents::Dict{String, Vector{Int}}
     baked_defaults::Dict{String, Float64}
     pending_baked_defaults::Vector{Tuple{PlanDocument, Set{String}}}
+    # The plan's kept observeds (spec/plan.md §6.12), or `nothing`.
+    kept::Union{Nothing, KeptValues}
 end
 
 """Record scalar served parameters that a document's runtime kernel bakes into its build (D229)."""
@@ -2194,7 +2207,7 @@ function plan_problem(
         # Resolve eagerly if documents may bake different defaults for a scalar.
         matching_defaults || resolve_baked_defaults!(baked_defaults, pending_baked_defaults, tspan)
     end
-    return PlanProblem(prob, plan, L, F, array_extents, baked_defaults, pending_baked_defaults)
+    return PlanProblem(prob, plan, L, F, array_extents, baked_defaults, pending_baked_defaults, kv)
 end
 
 """The index sets of variable `name` as declared in a derived document's JSON (`[]` for a scalar)."""
@@ -2338,7 +2351,7 @@ function bind_kept!(kv::KeptValues, d::PlanDocument, L::DofLayout, pnames, t0)
         append!(watch, rg)
     end
     kv.F, kv.nstate, kv.t, kv.watch = F, length(L.names), Float64(t0), watch
-    kv.generation = 0
+    empty!(kv.cache)
     return kv
 end
 
