@@ -40,14 +40,15 @@ export GITHUB_RUN_ID=123 GITHUB_RUN_ATTEMPT=1 GITHUB_REPOSITORY=owner/repo
 export GITHUB_REF=refs/heads/main GITHUB_EVENT_NAME=push
 export GITHUB_WORKFLOW_REF="$GITHUB_REPOSITORY/.github/workflows/ci.yml@$GITHUB_REF"
 
-prefix=integrator-julia-v3-Linux-X64-1.10.12
+prefix=integrator-julia-v4-Linux-X64-1.10.12
+native=integrator-julia-v3-Linux-X64-1.10.12
 legacy=integrator-julia-v2-Linux-X64-1.10.12-projects
 december="$prefix-2026-12"
 january="$prefix-2027-01"
 
 for month in 2026-12 2027-01; do
-  expected=$(printf 'key=%s-%s-123-1\nwrite=true\nrestore-keys<<EOF\n%s-%s-\n%s-%s-\nEOF\n' \
-    "$prefix" "$month" "$prefix" "$month" "$legacy" "$month")
+  expected=$(printf 'key=%s-%s-123-1\nwrite=true\nrestore-keys<<EOF\n%s-%s-\n%s-%s-\n%s-%s-\nEOF\n' \
+    "$prefix" "$month" "$prefix" "$month" "$native" "$month" "$legacy" "$month")
   test "$(bash "$script" key "$month")" = "$expected"
 done
 edited=$(PROJECTS=edited bash "$script" key 2027-01)
@@ -56,11 +57,34 @@ release=$(GITHUB_WORKFLOW_REF="$GITHUB_REPOSITORY/.github/workflows/release-regi
   bash "$script" key 2027-01)
 manual=$(GITHUB_EVENT_NAME=workflow_dispatch bash "$script" key 2027-01)
 pr=$(GITHUB_EVENT_NAME=pull_request bash "$script" key 2027-01)
-expected=$(printf 'key=%s-123-1\nrestore-keys<<EOF\n%s-\n%s-2027-01-\n%s-\n%s-2026-12-\nEOF\n' \
-  "$january" "$january" "$legacy" "$december" "$legacy")
+expected=$(printf 'key=%s-123-1\nrestore-keys<<EOF\n%s-\n%s-2027-01-\n%s-2027-01-\n%s-\n%s-2026-12-\n%s-2026-12-\nEOF\n' \
+  "$january" "$january" "$native" "$legacy" "$december" "$native" "$legacy")
 test "$release" = "$expected"
 test "$manual" = "$expected"
 test "$pr" = "$expected"
+
+# Keep the default CPU target only when reading a restored native depot.
+for matched_key in "$native-2027-01-123-1" "$legacy-2026-12-123-1"; do
+  result=$(bash "$script" prepare "$depot" '' "$matched_key")
+  test -z "$result"
+  test -f "$cache"
+
+  result=$(bash "$script" prepare "$depot" true "$matched_key")
+  test "$result" = 'JULIA_CPU_TARGET=generic'
+  test ! -e "$depot/compiled"
+  test -d "$depot/packages/Dependency/old"
+  test -d "$depot/artifacts/old"
+  mkdir -p "$(dirname "$cache")"
+  touch "$cache"
+done
+
+for matched_key in "$january-123-1" "$december-123-1" ''; do
+  for write in '' true; do
+    result=$(bash "$script" prepare "$depot" "$write" "$matched_key")
+    test "$result" = 'JULIA_CPU_TARGET=generic'
+    test -f "$cache"
+  done
+done
 
 # Restored EarthSciAST images were built with the default workload.
 awk '
