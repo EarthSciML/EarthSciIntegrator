@@ -6,10 +6,10 @@ Model `Box` over `cell` (3): state `x` (1.0), algebraic unknowns `z` and `w` (0.
 
 `sequence[solve z_solve (alg_z, Box.z, newton), solve w_solve (alg_w, Box.w, newton), leaf decay ForwardEuler dt "step"]`. Both algebraic operators have plan entries of kind `algebraic`, each residual paired with its own unknown, and residual and Jacobian documents.
 
-**Derived.** alg_w.jacobian.esm, alg_w.residual.esm, alg_z.jacobian.esm, alg_z.residual.esm, decay.jacobian.esm, decay.rhs.esm
+**Derived.** alg_w.residual.esm, alg_w.split_jacobian.esm, alg_z.residual.esm, alg_z.split_jacobian.esm, decay.rhs.esm, decay.split_jacobian.esm
 
 ## mapped
 
 `alg_z` has `"mapped": ["Box.z"]` and the map operator `z_pass` writes `Box.z` from `Box.z_map`: `sequence[map z_map (z_pass), solve w_solve, leaf decay]`. No node solves `alg_z`; its plan entry is `{"kind": "mapped", "mapped": ["Box.z"], "residuals": [{"id": "Box.residual[1]", "origin": "Box"}]}`, with no derived documents and no validation entry. `z_pass`'s entry is `{"kind": "map", "map": {"Box.z": "Box.z_map"}, "writes": ["Box.z"]}`, with its map document.
 
-**Derived.** alg_w.jacobian.esm, alg_w.residual.esm, decay.jacobian.esm, decay.rhs.esm, z_pass.map.esm
+**Derived.** alg_w.residual.esm, alg_w.split_jacobian.esm, decay.rhs.esm, decay.split_jacobian.esm, z_pass.map.esm

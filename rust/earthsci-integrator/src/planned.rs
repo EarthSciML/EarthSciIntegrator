@@ -2191,7 +2191,11 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
         }
     }
     fn provides_jac_over(&self, dofs: &[usize]) -> bool {
-        self.jacobian.is_some() && (!self.split_jacobian || dofs == self.writes)
+        // A split_jacobian document gives the columns of the operator's own
+        // writes (spec/plan.md §6.2): a Jacobian over any of them. Both
+        // lists ascend.
+        self.jacobian.is_some()
+            && (!self.split_jacobian || dofs.iter().all(|d| self.writes.binary_search(d).is_ok()))
     }
     fn provides(&self, call: Call) -> bool {
         // ft from the time-derivative document (or zero for an operator
@@ -3130,11 +3134,27 @@ fn load_plan_from<T: Scalar>(
         });
         let split_path = docs.get(&(name.clone(), "split_jacobian".to_string()));
         let jac_path = if let Some(path) = split_path {
-            if usage != Some(earthsci_integrator_planner::schedule::JacobianUse::ImplicitSplit)
+            // spec/plan.md §6.2, D254: an implicit split's fast stage, or
+            // uses that each read only the operator's own columns, without
+            // an adjoint (the plan's checkpoint_schedule, §7.6).
+            let writes: Vec<String> = entry["writes"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|w| w.as_str().map(str::to_string))
+                .collect();
+            let own = plan.get("checkpoint_schedule").is_none()
+                && earthsci_integrator_planner::schedule::own_columns_only(
+                    &plan["schedule"],
+                    name,
+                    &writes,
+                );
+            if (usage != Some(earthsci_integrator_planner::schedule::JacobianUse::ImplicitSplit)
+                && !own)
                 || rhs_only
                 || docs.contains_key(&(name.clone(), "jacobian".to_string()))
             {
-                return Err(cfg(format!("operator {name}: split_jacobian requires an exclusively implicit split use and one Jacobian document")));
+                return Err(cfg(format!("operator {name}: split_jacobian requires an implicit split use, or uses that read only its own columns, and one Jacobian document")));
             }
             Some(path.clone())
         } else if *role == Role::Frozen || rhs_only {

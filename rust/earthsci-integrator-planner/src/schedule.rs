@@ -1187,6 +1187,67 @@ pub fn jacobian_use(node: &Value, op: &str) -> Option<JacobianUse> {
         .and_then(|c| jacobian_use(c, op))
 }
 
+/// Whether every use of operator `op` that reads its Jacobian reads only
+/// the columns of the states `op` writes (`writes`; spec/plan.md §6.2,
+/// D254): a leaf that advances `op` alone with no operator frozen into it,
+/// a `solve` of `op` whose `unknowns` (all of `writes` when absent) are
+/// among `writes`, and an implicit split's fast stage. A `coupled` node, a
+/// leaf that also advances or freezes another operator, and an
+/// `implicit_after` entry read, or may read, other columns. Uses that read
+/// no Jacobian (an explicit split's stages, a `frozen` list) do not count;
+/// `false` when no use reads it. Accepts the written or resolved schedule,
+/// as [`jacobian_use`] does.
+pub fn own_columns_only(node: &Value, op: &str, writes: &[String]) -> bool {
+    own_column_uses(node, op, writes) == Some(true)
+}
+
+/// [`own_columns_only`] over `node`: `None` when no use under it reads the
+/// Jacobian, else whether every such use reads only own columns.
+fn own_column_uses(node: &Value, op: &str, writes: &[String]) -> Option<bool> {
+    fn strings(v: Option<&Value>) -> Vec<&str> {
+        crate::operators::strings(v).unwrap_or_default()
+    }
+    let leaf = strings(node.get("leaf"));
+    if leaf.contains(&op) {
+        let frozen = node
+            .get("frozen")
+            .and_then(Value::as_array)
+            .is_some_and(|fz| !fz.is_empty());
+        return Some(leaf.len() == 1 && !frozen);
+    }
+    if strings(node.get("coupled")).contains(&op) {
+        return Some(false);
+    }
+    if strings(node.get("solve")).contains(&op) {
+        return Some(
+            strings(node.get("unknowns"))
+                .iter()
+                .all(|z| writes.iter().any(|w| w == z)),
+        );
+    }
+    if node.get("split_explicit").is_some() {
+        return match jacobian_use(node, op)? {
+            JacobianUse::RhsOnly => None,
+            JacobianUse::ImplicitSplit => Some(true),
+            JacobianUse::Full => Some(false),
+        };
+    }
+    if let Some(children) = node
+        .get("sequence")
+        .or_else(|| node.get("strang"))
+        .and_then(Value::as_array)
+    {
+        let uses: Vec<bool> = children
+            .iter()
+            .filter_map(|c| own_column_uses(c, op, writes))
+            .collect();
+        return (!uses.is_empty()).then(|| uses.iter().all(|&u| u));
+    }
+    node.get("subcycle")
+        .or_else(|| node.get("every"))
+        .and_then(|c| own_column_uses(c, op, writes))
+}
+
 impl JacobianUse {
     pub fn rhs_only(self, self_coupled: bool) -> bool {
         self == Self::RhsOnly || (self == Self::ImplicitSplit && !self_coupled)
@@ -2856,6 +2917,31 @@ mod split_derivative_tests {
         assert_eq!(jacobian_use(&node, "g"), Some(ImplicitSplit));
         assert_eq!(jacobian_use(&node, "h"), Some(RhsOnly));
         assert_eq!(jacobian_use(&node, "absent"), None);
+    }
+
+    #[test]
+    fn own_columns_only_when_every_jacobian_use_reads_own_columns() {
+        let w = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let alone = json!({"sequence":[{"leaf":["a"]},{"subcycle":{"sequence":[
+            {"map":"m"},{"leaf":"a"},{"solve":"r","unknowns":["x","y"]}]}}]});
+        assert!(own_columns_only(&alone, "a", &w(&["u"])));
+        assert!(own_columns_only(&alone, "r", &w(&["x", "y"])));
+        assert!(!own_columns_only(&alone, "r", &w(&["x"])));
+        assert!(!own_columns_only(&alone, "absent", &w(&["u"])));
+        // another operator advanced or frozen into the leaf, or a coupled node
+        let shared = json!({"sequence":[{"leaf":"a"},{"leaf":["a","b"]}]});
+        assert!(!own_columns_only(&shared, "a", &w(&["u"])));
+        let frozen = json!({"leaf":"a","frozen":["b"]});
+        assert!(!own_columns_only(&frozen, "a", &w(&["u"])));
+        let coupled = json!({"sequence":[{"leaf":"a"},{"coupled":["a","b"]}]});
+        assert!(!own_columns_only(&coupled, "a", &w(&["u"])));
+        // an implicit split's fast stage reads own columns; its explicit
+        // stages read no Jacobian
+        let split = json!({"sequence":[{"split_explicit":{"slow":"s","fast":"f"}},{"leaf":"s"}]});
+        assert!(own_columns_only(&split, "f", &w(&["u"])));
+        assert!(own_columns_only(&split, "s", &w(&["u"])));
+        let after = json!({"split_explicit":{"slow":"s","fast":"f","implicit_after":[{"op":"g"}]}});
+        assert!(!own_columns_only(&after, "g", &w(&["u"])));
     }
 }
 

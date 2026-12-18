@@ -305,7 +305,10 @@ fn adjoint_through_a_planned_leaf() {
         }
     }
 
-    // push reads Z, which its leaf does not advance.
+    // push reads Z, which its leaf does not advance. Its leaf advances it
+    // alone and the plan has no adjoint, so its document holds only the
+    // columns of its own writes (spec/plan.md §6.2, D254) and gives no
+    // vjp_u: the adjoint is refused before its constants are looked at.
     let refused = RunSpec::with_problem(
         problem_of(&plan_dir),
         &mixed_rc(
@@ -317,11 +320,7 @@ fn adjoint_through_a_planned_leaf() {
         None,
     );
     match refused {
-        Err(Error::Unimplemented(m)) => assert_eq!(
-            m,
-            "leaf root.2: operator push may read states the leaf does not advance; the adjoint \
-             of a leaf through its constants is not implemented (operator-interface.md §1)"
-        ),
+        Err(Error::Config(m)) => assert_eq!(m, "leaf root.2: operator push does not provide vjp_u"),
         Err(e) => panic!("{e}"),
         Ok(_) => panic!("an adjoint through a leaf that reads its constants was accepted"),
     }

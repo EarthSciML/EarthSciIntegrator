@@ -929,6 +929,9 @@ struct PlannedOperator{R <: PlanDocument, J <: Union{Nothing, PlanDocument, Defe
     # The second-order products by kind (`hess_u`, `hess_p`, `ft_vjp_u`,
     # `ft_vjp_p`; spec/plan.md §6.6, M4), those the plan gives.
     hvp::Dict{String, HvpProduct}
+    # The DOFs of the columns of the bands a `split_jacobian` document leaves
+    # out (spec/plan.md §6.2): the operator may still read them.
+    unscattered_reads::Vector{Int}
 end
 
 # Callers inspecting the public Jacobian document get the same PlanDocument
@@ -1162,15 +1165,22 @@ writes(op::PlannedOperator, N) = op.writes
 # also rest on: a dependence the planner's bands miss would make vjp_u wrong
 # for a leaf over every state too, so the bands' completeness is the planner's
 # to guarantee (esm-jacobian-spec), not something this check can add.
-reads(op::PlannedOperator, N) = sort!(unique!(Int[c for (_, _, _, c) in op.bandpts]))
+# A may-read set: a band a `split_jacobian` document leaves out covers its
+# whole column variable.
+reads(op::PlannedOperator, N) = sort!(unique!(vcat(Int[c for (_, _, _, c) in op.bandpts], op.unscattered_reads)))
 # §8.3: a Rosenbrock leaf on a planned operator that depends on t and has no
 # time-derivative document is refused, whatever the method's dᵢ.
 ft_refused_on_rosenbrock(op::PlannedOperator) = op.time === nothing
 
 # §8.3 (D102): `ft` is provided by an operator that does not depend on t (zero)
 # and by one the plan gives a time-derivative document.
+# A `split_jacobian` document (spec/plan.md §6.2) holds only the columns of
+# the operator's writes: no product with a whole tangent or cotangent.
+split_jacobian(op::PlannedOperator) = op.jac isa PlanDocument && endswith(op.jac.path, ".split_jacobian.esm")
+
 provides(op::PlannedOperator, call::Symbol) =
     call === :ft ? (!op.depends_on_t || op.time !== nothing) :
+    call in (:jvp_u, :vjp_u) && split_jacobian(op) ? false :
     call === :vjp_p ? op.vjp !== nothing :
     call in (:hess_u, :hess_p, :ft_vjp_u, :ft_vjp_p) ? haskey(op.hvp, String(call)) :
     # D151: without a Jacobian document (an operator run only frozen) only `rhs`.
@@ -1914,7 +1924,13 @@ function plan_problem(
         entry = plan["operators"][n]
         rel = "derived/$n.jacobian.esm"
         if !haskey(plan["derived"], rel)
-            if n in split_only && n in implicit_split && haskey(plan["derived"], "derived/$n.split_jacobian.esm")
+            # spec/plan.md §6.2, D254: an implicit split's fast stage, or
+            # uses that each read only the operator's own columns, without
+            # an adjoint (the plan's checkpoint_schedule, §7.6).
+            own = !haskey(plan, "checkpoint_schedule") &&
+                own_columns_only(schedule, n, String.(entry["writes"]))
+            if ((n in split_only && n in implicit_split) || own) &&
+                    haskey(plan["derived"], "derived/$n.split_jacobian.esm")
                 return doc(n, "split_jacobian")
             end
             if n in fonly || (n in split_only && !(n in implicit_split))
@@ -2601,7 +2617,8 @@ end
 _with_forcing(op::PlannedOperator, F) = PlannedOperator(
     op.name, op.writes, op.structure, op.depends_on_t, op.linear_in_u, op.rhs, getfield(op, :jac), op.points, op.cache,
     op.layout, op.blockable, F, EpochSetRef(), EpochSetRef(), op.bandpts, op.time, op.time_points, op.time_rows, EpochSetRef(),
-    op.class, op.column, op.sw, op.nparams, op.held, op.unlocated, op.cellblock, op.vjp, EpochSetRef(), op.hvp
+    op.class, op.column, op.sw, op.nparams, op.held, op.unlocated, op.cellblock, op.vjp, EpochSetRef(), op.hvp,
+    op.unscattered_reads
 )
 
 """
@@ -2714,7 +2731,11 @@ function planned_operator(
     # An operator run only frozen has no Jacobian document (D151): it gives
     # `rhs` only, and its bands are never scattered.
     entries = j === nothing ? Any[] : st["bands"]
+    unscattered = Int[]
     if j isa PlanDocument && endswith(j.path, ".split_jacobian.esm")
+        for c in unique(String(b["col"]) for b in entries if !(b["col"] in entry["writes"]))
+            haskey(L.offset, c) && append!(unscattered, _var_dofs(L, c))
+        end
         entries = [b for b in entries if b["col"] in entry["writes"]]
     end
     bands = BandEntry[BandEntry(b) for b in entries]
@@ -2757,7 +2778,7 @@ function planned_operator(
         String(name), w, planned_structure(entry, L), Bool(st["depends_on_t"]), Bool(st["linear_in_u"]), r, j, points,
         BandCache(), L, _blockable(entry), nothing, EpochSetRef(), EpochSetRef(),
         bandpts, time, tpoints, trows, EpochSetRef(), String(get(entry["locality"], "class", "")), column, sw,
-        nparams, held, unlocated, cellblock, vjp, EpochSetRef(), hvp
+        nparams, held, unlocated, cellblock, vjp, EpochSetRef(), hvp, unscattered
     )
 end
 

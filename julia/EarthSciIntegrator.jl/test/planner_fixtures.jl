@@ -113,7 +113,9 @@ end
         write(path, JSON.json(config))
         plan = EarthSciIntegrator.plan(path)
         @test [b["col"] for b in plan.ctx.ops["table"].structure["bands"]] == ["M.z", "M.z"]
-        @test haskey(first(plan.derived), "derived/table.jacobian.esm")
+        # Its leaf advances it alone, so its document holds only the columns
+        # of its writes (§6.2, D254).
+        @test haskey(first(plan.derived), "derived/table.split_jacobian.esm")
     end
 
     @testset "frozen recurrence linearity" begin
@@ -668,7 +670,17 @@ const PLAN_FILES = String[]
         # An operator the schedule runs only frozen has no Jacobian document,
         # no `band_model` check and no band values (D151).
         fonly = EarthSciIntegrator.frozen_only(EarthSciIntegrator.build_snode(p["schedule"], "root", "/schedule", false))
-        jac_kinds(o) = o in fonly ? () : ("jacobian",)
+        # §6.2 (D254): without an adjoint, an operator whose every use reads
+        # only its own columns, some band of which reads another column, has
+        # the restricted `split_jacobian` document.
+        function jac_kinds(o)
+            o in fonly && return ()
+            e = p["operators"][o]
+            w = String.(e["writes"])
+            own = !haskey(p, "checkpoint_schedule") && EarthSciIntegrator.own_columns_only(p["schedule"], o, w) &&
+                any(b -> !(b["col"] in w), e["structure"]["bands"])
+            return (own || haskey(p["derived"], "derived/$o.split_jacobian.esm") ? "split_jacobian" : "jacobian",)
+        end
         # An operator with held observeds has a held-values document (§6.9, D165).
         held_kinds(o) = haskey(p["operators"][o], "held") ? ("held",) : ()
         @test sort!(collect(keys(p["derived"]))) ==
@@ -733,7 +745,11 @@ const PLAN_FILES = String[]
                 entry = p["operators"][x["operator"]]
                 nb = length(
                     x["kind"] == "time_derivative" ? entry["structure"]["time_bands"] :
-                        x["kind"] == "frozen_jacobian" ? entry["frozen_bands"] : entry["structure"]["bands"]
+                        x["kind"] == "frozen_jacobian" ? entry["frozen_bands"] :
+                        # A split document (§6.2): the bands whose column the operator writes.
+                        x["kind"] == "split_jacobian" ?
+                        filter(b -> b["col"] in entry["writes"], entry["structure"]["bands"]) :
+                        entry["structure"]["bands"]
                 )
                 # The band fields, plus the observeds subtree sharing hoists
                 # (`Jcse<n>`, esm-jacobian-spec §8.1; D90).
@@ -748,7 +764,8 @@ const PLAN_FILES = String[]
         let b = d.ctx.backend, ctx = d.ctx, L = EarthSciIntegrator.layout!(b, ctx)
             for o in ops
                 a = b.ops[o]
-                jfields = EarthSciIntegrator.band_fields(L, a.bands)
+                # A split document's fields are its own-column bands (§6.2).
+                jfields = EarthSciIntegrator.band_fields(L, last(EarthSciIntegrator.jacobian_bands(a)))
                 rb = EarthSciIntegrator.rhs_built!(b, ctx, ctx.ops[o])
                 docs = Any[(a.rhs, rb, Vector{Int}[])]
                 o in fonly || push!(docs, (a.jac, EarthSciIntegrator.jac_built!(b, ctx, ctx.ops[o]), jfields))

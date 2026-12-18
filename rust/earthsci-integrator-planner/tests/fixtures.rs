@@ -629,11 +629,12 @@ fn every_case() {
                 .keys()
                 .filter(|k| k.starts_with("JacobianEval.J_"))
                 .count();
-            assert_eq!(
-                fields,
-                p.structures[op].bands.len(),
-                "{fixture}/{case} {op}"
-            );
+            // A split document (§6.2) has one band field per own-column band.
+            let bands = match &p.structures[op].split_bands {
+                Some(own) if d.jacobian_kind == "split_jacobian" => own.len(),
+                _ => p.structures[op].bands.len(),
+            };
+            assert_eq!(fields, bands, "{fixture}/{case} {op}");
         }
         // A stencil operator's footprint reads the pattern its radius reads
         // (§5.2.2, §5.4): on each horizontal axis its offsets reach exactly

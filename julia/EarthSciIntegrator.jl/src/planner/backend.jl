@@ -580,10 +580,11 @@ end
 Restrict the operator's Jacobian document to the bands whose column the
 operator writes, and return `true`, when some band's column falls outside
 its `writes` (§6.2, `split_jacobian`). The caller decides that only implicit
-split stages differentiate the operator. Such a stage takes derivatives with
-every other state held at its supplied value, so the other columns are never
-read, and differentiating them can cost far more than the document a stage
-reads (a horizontal stencil of states the stage holds). The plan's
+split stages, or only uses that read the operator's own columns (D254),
+differentiate the operator. Such a use takes derivatives with every other
+state held at its supplied value, so the other columns are never read, and
+differentiating them can cost far more than the document the use reads (a
+horizontal stencil of states a stage holds, the inputs of a leaf). The plan's
 `structure.bands` stays the full structural list. Must be called before the
 Jacobian document is first built.
 """
@@ -598,9 +599,16 @@ function split_jacobian!(b::DiffBackend, ctx, op::PlanOperator)
     return true
 end
 
-"""The operator's Jacobian document (§6.2), built on first use."""
+"""
+The operator's Jacobian document (§6.2), built on first use: with only the
+bands whose column the operator writes ([`split_jacobian!`](@ref)) when every
+use of the schedule that reads it reads only those columns and the run
+config has no `adjoint` ([`own_columns_only`](@ref), D254).
+"""
 function jacobian_document!(b::DiffBackend, ctx, op::PlanOperator)
     a = artifacts!(b, ctx, op)
+    a.jac === nothing && !haskey(ctx.config, "adjoint") &&
+        own_columns_only(ctx.config["schedule"], op.name, op.writes) && split_jacobian!(b, ctx, op)
     # §6.2 item 5: the right-hand-side document's stubs, so the data-fed
     # parameters keep their data rules (EarthSciASTDiff#55).
     a.jac === nothing &&
@@ -1290,8 +1298,9 @@ function derived_and_validation(b::DiffBackend, ctx, schedule = nothing; validat
         op = ctx.ops[o]
         docs = Any[(is_algebraic(op) ? "residual" : "rhs", artifacts!(b, ctx, op).rhs)]
         if !(o in rhs_only)
-            kind = o in split_jac && !is_algebraic(op) && split_jacobian!(b, ctx, op) ? "split_jacobian" : "jacobian"
-            push!(docs, (kind, jacobian_document!(b, ctx, op)))
+            o in split_jac && !is_algebraic(op) && b.ops[o].jac_bands === nothing && split_jacobian!(b, ctx, op)
+            jd = jacobian_document!(b, ctx, op)
+            push!(docs, (b.ops[o].jac_bands === nothing ? "jacobian" : "split_jacobian", jd))
         end
         if o in timed
             # §6.7: the document, and the time bands in the plan's structure.
