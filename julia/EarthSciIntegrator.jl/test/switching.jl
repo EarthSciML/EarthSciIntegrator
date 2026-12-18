@@ -284,6 +284,17 @@ const _SW_METHODS = ("TRBDF2", "Kvaerno4", "Tsit5")
         end
     end
 
+    @testset "deferred switching after the plan directory is removed" begin
+        out = _switch_plan("cross", "TRBDF2")
+        run, pp = SW.build_plan_run(out; saveat = [200.0])
+        op = only(values(pp.prob.operators))
+        @test SW.built_switching(op) === nothing
+        rm(out; recursive = true)
+        SW.forward!(run)
+        @test run.retcode == "Success"
+        @test only(_at(run.outputs, 200.0)) ≈ _exact("cross", 200.0)
+    end
+
     @testset "the Jacobian and time derivative follow the held side" begin
         # switch_cells with arms that read the state, `a - k x` below the
         # threshold and `c t - b - 2k x` above it, so that the derived
@@ -306,13 +317,13 @@ const _SW_METHODS = ("TRBDF2", "Kvaerno4", "Tsit5")
             js = SW.layout_dofs(pp, ["M.x"])
             op = only(values(Dict(pp.prob.operators)))
             expected_threads = applicable(SW.EarthSciAST.rhs_workspace, op.rhs.prog, 2) ? min(2, Threads.nthreads()) : 1
-            @test op.sw.rhs.d.threads == op.rhs.threads == expected_threads
-            @test op.sw.jac.d.threads == op.sw.time.d.threads == 1
-            @test op.sw.g.threads == 1
             k, c = 1.0e-4, (0.0, 0.0, 1.0e-4, 0.0)
-            # x = 0, below every threshold: g < 0.
+            # x = 0, below every threshold. An ordinary RHS call stays lazy.
             u = zeros(N)
-            for (shift, below) in ((nothing, true), (Inf, true), (-Inf, false))
+            SW.rhs!(op, zeros(N), u, pp.prob.p, 50.0)
+            @test SW.built_switching(op) === nothing
+            # The first Jacobian call shifts every cell to the upper branch.
+            for (shift, below) in ((-Inf, false), (nothing, true), (Inf, true))
                 p = shift === nothing ? copy(pp.prob.p) : vcat(pp.prob.p, fill(shift, 4))
                 J = SW.DenseJacobian{Float64}(N)
                 SW.jac!(op, J, u, p, 50.0)
@@ -322,6 +333,11 @@ const _SW_METHODS = ("TRBDF2", "Kvaerno4", "Tsit5")
                     @test ft[j] ≈ (below ? 0.0 : c[cell]) rtol = 1.0e-12
                 end
             end
+            sw = SW.built_switching(op)
+            @test sw === SW.op_switching(op)
+            @test sw.rhs.d.threads == op.rhs.threads == expected_threads
+            @test sw.jac.d.threads == sw.time.d.threads == 1
+            @test sw.g.threads == 1
         end
     end
 
