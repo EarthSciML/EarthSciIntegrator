@@ -894,6 +894,10 @@ pub struct Schedule<T: Scalar> {
     /// not serve run as lanes of pooled batches (D231): a run-time option,
     /// which changes no result. Default false.
     group_pooled: std::sync::atomic::AtomicBool,
+    /// Whether the groups of a grouped subcycle that lock-step batches of
+    /// leaves do not serve run in lock-step batches of nodes (D252): a
+    /// run-time option, which changes no result. Default false.
+    group_nodes: std::sync::atomic::AtomicBool,
     /// The fewest groups a lock-step batch must hold for a grouped
     /// subcycle to run in lock-step batches (D232): a run-time option,
     /// which changes no result.
@@ -958,6 +962,7 @@ impl<T: Scalar> Schedule<T> {
             group_threads: std::sync::atomic::AtomicUsize::new(1),
             group_lanes: std::sync::atomic::AtomicUsize::new(DEFAULT_GROUP_LANES),
             group_pooled: std::sync::atomic::AtomicBool::new(false),
+            group_nodes: std::sync::atomic::AtomicBool::new(false),
             group_min_lockstep: std::sync::atomic::AtomicUsize::new(DEFAULT_MIN_LOCKSTEP_LANES),
             restrict: None,
         };
@@ -3905,24 +3910,40 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         t1: f64,
     ) -> Result<(), Error> {
         for i in range {
-            let Some(inc) = increments else {
-                self.exec(&children[i], u, t0, t1, false)?;
-                continue;
-            };
-            let mut before: Vec<_> = inc.capture[i].iter().map(|&j| u[j].to_f64()).collect();
-            let params = (!inc.read[i].is_empty()).then(|| {
-                let mut p = self.p.to_vec();
-                for &(param, source, slot) in &inc.read[i] {
-                    p[param] = history[source][slot];
-                }
-                p
-            });
-            self.exec_node(&children[i], u, t0, t1, false, params.as_deref())?;
-            for (value, &j) in before.iter_mut().zip(&inc.capture[i]) {
-                *value = u[j].to_f64() - *value;
-            }
-            history.push(before);
+            self.exec_child(children, increments, i, history, u, t0, t1)?;
         }
+        Ok(())
+    }
+
+    /// Child `i` of a sequence ([`Exec::exec_sequence`]), with its
+    /// increment captured into `history` when the sequence keeps any.
+    #[allow(clippy::too_many_arguments)]
+    fn exec_child(
+        &mut self,
+        children: &[SNode],
+        increments: Option<&SequenceIncrements>,
+        i: usize,
+        history: &mut Vec<Vec<f64>>,
+        u: &mut [T],
+        t0: f64,
+        t1: f64,
+    ) -> Result<(), Error> {
+        let Some(inc) = increments else {
+            return self.exec(&children[i], u, t0, t1, false);
+        };
+        let mut before: Vec<_> = inc.capture[i].iter().map(|&j| u[j].to_f64()).collect();
+        let params = (!inc.read[i].is_empty()).then(|| {
+            let mut p = self.p.to_vec();
+            for &(param, source, slot) in &inc.read[i] {
+                p[param] = history[source][slot];
+            }
+            p
+        });
+        self.exec_node(&children[i], u, t0, t1, false, params.as_deref())?;
+        for (value, &j) in before.iter_mut().zip(&inc.capture[i]) {
+            *value = u[j].to_f64() - *value;
+        }
+        history.push(before);
         Ok(())
     }
 
@@ -4362,7 +4383,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                             let end = if hi == b - a { b } else { a + hi };
                             let left = a + lo;
                             let mid = a + (left - a) / 2.0;
-                            LOCATE_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            crate::lanes::count(&LOCATE_STATS[0], 1);
                             event = Some(LocatedEvent {
                                 end,
                                 crossed_size: b - a,
@@ -4380,7 +4401,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                         // converged only to its tolerance). That trial is
                         // taken held, as without `locate` (D209).
                         if slides {
-                            LOCATE_STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            crate::lanes::count(&LOCATE_STATS[1], 1);
                         }
                         self.stamp_solves(r0..r1, b - a);
                         proposal = (b - a) / q;
@@ -4524,7 +4545,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         // The end regime of the latest unswitched iterate (`ra` at size 0).
         let mut rlo: Option<Regime> = None;
         while let Some(x) = loc.next() {
-            LOCATE_STATS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            crate::lanes::count(&LOCATE_STATS[2], 1);
             let (bx, mx) = (a + x, a + x / 2.0);
             let trial = scope();
             put_own(u, writes, y);
@@ -4582,7 +4603,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 restore(self, mark);
                 r
             };
-            LOCATE_STATS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            crate::lanes::count(&LOCATE_STATS[3], 1);
             // Past the jump in the start's regime: no switch beyond the
             // band, and the switched iterate's regime stands.
             if l.changed(masks, ra, &past).iter().any(|&c| c) {
@@ -4709,7 +4730,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         tolerance: Option<&GroupTolerance>,
         threads: usize,
         lanes: usize,
-        lockstep: Option<&[(String, usize)]>,
+        lockstep: Option<&lockstep::Lockstep>,
         u: &mut [T],
         t0: f64,
         t1: f64,
@@ -4779,12 +4800,13 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
             gr.cost.store(nanos.max(1), Ordering::Relaxed);
             *slots[g].lock().expect("group slot") = Some(done);
         };
-        if let Some(leaves) = lockstep {
+        if let Some(ls) = lockstep {
             // D232: the groups in lock-step batches, each batch driven by
             // one thread, every lane through the same stages together. A
             // batch holds at most `lanes` groups, and fewer when that
             // leaves a thread without a batch; which groups share a batch
-            // changes no result.
+            // changes no result. D252: every lane through the same nodes
+            // together.
             let cap = lanes.min(groups.len().div_ceil(threads.max(1))).max(1);
             debug_assert!(lockstep_batch(lanes, groups.len(), threads, 2) == Some(cap));
             let batches: Vec<&[usize]> = order.chunks(cap).collect();
@@ -4796,20 +4818,36 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 let model = std::cell::RefCell::new(&mut uu[..]);
                 while let Some(batch) = batches.get(next.fetch_add(1, Ordering::Relaxed)) {
                     let started = crate::clock::Stopwatch::start();
-                    let done = lockstep::batch(
-                        &seed,
-                        groups,
-                        leaves,
-                        batch,
-                        sets,
-                        spec,
-                        u0,
-                        &model,
-                        persist,
-                        t0,
-                        t1,
-                        &first_failed,
-                    );
+                    let done = match ls {
+                        lockstep::Lockstep::Leaves(leaves) => lockstep::batch(
+                            &seed,
+                            groups,
+                            leaves,
+                            batch,
+                            sets,
+                            spec,
+                            u0,
+                            &model,
+                            persist,
+                            t0,
+                            t1,
+                            &first_failed,
+                        ),
+                        lockstep::Lockstep::Nodes => lockstep::node_batch(
+                            &seed,
+                            groups,
+                            batch,
+                            sets,
+                            spec,
+                            after,
+                            u0,
+                            &model,
+                            persist,
+                            t0,
+                            t1,
+                            &first_failed,
+                        ),
+                    };
                     // Each group's share of the batch's time, by attempts
                     // (D216 orders groups by cost; it changes no result).
                     let nanos = started.elapsed().as_nanos() as f64;
@@ -5596,9 +5634,21 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                     .sched
                     .group_min_lockstep
                     .load(std::sync::atomic::Ordering::Relaxed);
+                // D252: elsewhere lock-step batches of nodes, where every
+                // group's child is made of the nodes they serve.
                 let lockstep = (concurrent
                     && lockstep_batch(lanes, groups.len(), threads, min_cap).is_some())
-                .then(|| self.lockstep_leaves(groups, *after, limits, tolerance.as_ref()))
+                .then(
+                    || match self.lockstep_leaves(groups, *after, limits, tolerance.as_ref()) {
+                        Some(leaves) => Some(lockstep::Lockstep::Leaves(leaves)),
+                        None => (self
+                            .sched
+                            .group_nodes
+                            .load(std::sync::atomic::Ordering::Relaxed)
+                            && self.lockstep_nodes(groups, limits, tolerance.as_ref()))
+                        .then_some(lockstep::Lockstep::Nodes),
+                    },
+                )
                 .flatten();
                 let pooled = self
                     .sched
@@ -5618,7 +5668,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                         tolerance.as_ref(),
                         threads,
                         lanes,
-                        lockstep.as_deref(),
+                        lockstep.as_ref(),
                         u,
                         t0,
                         t1,
@@ -6440,6 +6490,20 @@ impl<T: Scalar> RunSpec<T> {
             pooled && !cfg!(target_arch = "wasm32"),
             std::sync::atomic::Ordering::Relaxed,
         );
+    }
+
+    /// Whether a grouped subcycle whose groups lock-step batches of leaves
+    /// (D232) do not serve runs them in lock-step batches of nodes (D252):
+    /// where every group's child is made of sequences, Strang splittings,
+    /// fixed subcycles, leaves, maps and solves, the lanes of a batch run
+    /// each node of their substeps together, and the evaluations they make
+    /// at their cells are served together in lane-program calls. Default
+    /// false: on EqWeFiC's MOSAIC column it is no faster than every group
+    /// alone (D252). It changes no result.
+    pub fn set_lockstep_nodes(&self, on: bool) {
+        self.schedule
+            .group_nodes
+            .store(on, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// The fewest groups a lock-step batch must hold for a grouped

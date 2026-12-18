@@ -1859,8 +1859,7 @@ impl<T: Scalar> LeafSpec<T> {
                                 if let Some(cached) = cached {
                                     o.clone_from(&cached.matrix);
                                     reused = true;
-                                    JAC_REUSE_STATS[1]
-                                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    crate::lanes::count(&JAC_REUSE_STATS[1], 1);
                                     return;
                                 }
                             }
@@ -1869,8 +1868,7 @@ impl<T: Scalar> LeafSpec<T> {
                                 None => b.jac(o, uu, pb, tt),
                             }
                             if trial_reuse {
-                                JAC_REUSE_STATS[0]
-                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                crate::lanes::count(&JAC_REUSE_STATS[0], 1);
                             }
                             if use_cache {
                                 b.model(uu, &[], |state, _| {

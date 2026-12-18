@@ -1242,7 +1242,8 @@ pub fn newton_stats() -> (u64, u64, u64) {
 }
 
 fn count(k: usize) {
-    NEWTON_STATS[k].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // A lane's run of a node round that is discarded counts nothing (D252).
+    crate::lanes::count(&NEWTON_STATS[k], 1);
 }
 
 /// The outcome of a solve.
@@ -1447,6 +1448,7 @@ fn same_bits(a: &[f64], b: &[f64]) -> bool {
 /// The last whole-domain evaluation of a solve invocation (spec/methods.md
 /// §15.10, D245): the unknowns and parameters it was made at, and what it
 /// gave, `G`, the frozen observeds or both.
+#[derive(Clone)]
 struct LastEval {
     z: Vec<f64>,
     p: Vec<f64>,
@@ -1458,7 +1460,7 @@ struct LastEval {
 /// observeds (spec/methods.md §15.10, D245): an evaluation at the unknowns
 /// and parameters of the last one takes its values, and the frozen residual
 /// document gives both when it gives the residual.
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Evals {
     last: Option<LastEval>,
 }
@@ -2458,6 +2460,30 @@ fn relax_attempt<T: Scalar>(
     // still taking passes; `vals` keeps step 1's.
     let mut snapped_vals: Vec<Vec<f64>> = Vec::new();
     let mut active: Vec<usize> = Vec::new();
+    // D252: a lane of a lock-step batch resumes at the pass where its last
+    // run stopped, with what the passes before it left.
+    let resume = crate::lanes::node_loop::<RelaxPass>();
+    let mut first = 1;
+    // A resumed run's first pass makes the evaluation the run before it
+    // stopped at, now served: it does not stop there.
+    let mut resumed = false;
+    if let Some((_, Some(st))) = &resume {
+        first = st.k;
+        resumed = true;
+        z.clone_from(&st.z);
+        vals.clone_from(&st.vals);
+        g.clone_from(&st.g);
+        z_start.clone_from(&st.z_start);
+        stopped.clone_from(&st.stopped);
+        phi_old.clone_from(&st.phi_old);
+        a_old.clone_from(&st.a_old);
+        snapped_vals.clone_from(&st.snapped_vals);
+        *ev = st.ev.clone();
+    }
+    let mut at_top = SaveAtStop {
+        id: resume.map(|(id, _)| id),
+        top: None,
+    };
     let both_at_cells = T::NAME == "f64" && bl.cells.is_some_and(|c| c.gives_residual());
     // The `last_pass` observeds at `z_start`.
     let report = |z_start: &[f64],
@@ -2478,7 +2504,24 @@ fn relax_attempt<T: Scalar>(
         out.extend(reported.iter().map(|&k| vals[k].clone()));
         Ok(())
     };
-    for k in 1..=m.maxiter {
+    for k in first..=m.maxiter {
+        if at_top.id.is_some()
+            && !(resumed && k == first)
+            && crate::lanes::node_stopped() == Some(false)
+        {
+            at_top.top = Some(RelaxPass {
+                k,
+                z: z.clone(),
+                vals: vals.clone(),
+                g: g.clone(),
+                z_start: z_start.clone(),
+                stopped: stopped.clone(),
+                phi_old: phi_old.clone(),
+                a_old: a_old.clone(),
+                snapped_vals: snapped_vals.clone(),
+                ev: ev.clone(),
+            });
+        }
         // D190: a pass evaluates the documents at the cells of the blocks
         // still taking passes, when that is not every cell; a stopped block's
         // values are never read again.
@@ -2620,6 +2663,39 @@ fn relax_attempt<T: Scalar>(
         report(&z_start, &vals, ev, last_pass)?;
     }
     Ok((z, m.accept, m.maxiter))
+}
+
+/// What a `relax` attempt holds at the start of its pass `k`: everything
+/// its passes change, so that a lane of a lock-step batch can resume there
+/// (D252).
+#[derive(Clone)]
+struct RelaxPass {
+    k: usize,
+    z: Vec<f64>,
+    vals: Vec<Vec<f64>>,
+    g: Vec<f64>,
+    z_start: Vec<f64>,
+    stopped: Vec<bool>,
+    phi_old: Vec<f64>,
+    a_old: Vec<f64>,
+    snapped_vals: Vec<Vec<f64>>,
+    ev: Evals,
+}
+
+/// The start of a loop's current iteration, saved for a lane of a
+/// lock-step batch when its run stops at an evaluation in the iteration,
+/// however the loop is left (D252).
+struct SaveAtStop<S: 'static> {
+    id: Option<usize>,
+    top: Option<S>,
+}
+
+impl<S: 'static> Drop for SaveAtStop<S> {
+    fn drop(&mut self) {
+        if let (Some(id), Some(top)) = (self.id, self.top.take()) {
+            crate::lanes::node_loop_save(id, move || top);
+        }
+    }
 }
 
 /// A solve's lower and upper bounds and scales, per unknown DOF.
