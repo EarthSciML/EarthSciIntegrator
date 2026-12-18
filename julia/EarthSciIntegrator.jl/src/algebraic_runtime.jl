@@ -71,6 +71,7 @@ row and column are unknowns, as `(slot, row, col)`: the slot of the band
 field in `jac`'s output, and the positions of the row and column among the
 operator's unknowns. `gives_residual` means the evaluator includes the
 residual in the unknowns' slots (`frozen_gives_residual` in the plan, D245).
+`observeds` evaluates the frozen outputs alone.
 """
 struct FrozenDocs
     names::Vector{String}            # the frozen observeds O_m, in order (the plan entry's `frozen`)
@@ -81,8 +82,10 @@ struct FrozenDocs
     fdofs::Vector{Vector{Int}}
     points::Vector{NTuple{3, Int}}
     gives_residual::Bool
+    observeds::Any
 end
-FrozenDocs(names, resid, jac, nf, tolf, fdofs, points) = FrozenDocs(names, resid, jac, nf, tolf, fdofs, points, false)
+FrozenDocs(names, resid, jac, nf, tolf, fdofs, points) =
+    FrozenDocs(names, resid, jac, nf, tolf, fdofs, points, false, resid)
 
 """The frozen layout's state at the model state `x`, its frozen states zero."""
 function frozen_state_vector(F::FrozenDocs, x)
@@ -93,30 +96,30 @@ end
 
 """The values of the frozen observeds `O_m` at the model state `x` (spec/plan.md §6.5), each column-major."""
 function frozen_values(F::FrozenDocs, x, p, t, fs = nothing; at_cells = true)
-    return evaluate_frozen(du -> _frozen_slots(du, F.resid.perm, F.fdofs), F, x, p, t, fs; at_cells)
+    return evaluate_frozen(du -> _frozen_slots(du, F.observeds.perm, F.fdofs), F, x, p, t, fs; at_cells)
 end
 
 """
-    evaluate_frozen(f, F, x, p, t, fs = nothing; at_cells = true)
+    evaluate_frozen(f, F, x, p, t, fs = nothing; at_cells = true, document = F.observeds)
 
-`f(du)` with `du` the output of the frozen residual document of `F` at the
+`f(du)` with `du` the output of `document` at the
 frozen layout's state at the model state `x` ([`frozen_state_vector`](@ref)):
 the model's states from `x`, the frozen states zero. With Float64 states and
 parameters the document's buffer is filled from `x` through `F.tolf` and no
 frozen-layout state is built ([`evaluate`](@ref)'s `model_to_layout`), so an
 evaluation at a group's cells moves only those cells' elements.
 """
-function evaluate_frozen(f, F::FrozenDocs, x, p, t, fs = nothing; at_cells = true)
+function evaluate_frozen(f, F::FrozenDocs, x, p, t, fs = nothing; at_cells = true, document = F.observeds)
     if eltype(x) === Float64 && eltype(p) === Float64
         length(x) == length(F.tolf) ||
             throw(DimensionMismatch("the model state has $(length(x)) values for $(length(F.tolf)) model DOFs"))
-        return evaluate(f, F.resid, x, p, t, fs; model_to_layout = F.tolf, at_cells)
+        return evaluate(f, document, x, p, t, fs; model_to_layout = F.tolf, at_cells)
     end
-    return evaluate(f, F.resid, frozen_state_vector(F, x), p, t, fs; at_cells)
+    return evaluate(f, document, frozen_state_vector(F, x), p, t, fs; at_cells)
 end
 
 # Each frozen observed's values from the frozen document's output `du`: a
-# function barrier, as `F.resid` is untyped and its `perm` would otherwise be
+# function barrier, as the document is untyped and its `perm` would otherwise be
 # looked up once per element.
 _frozen_slots(du, perm::Vector{Int}, fdofs) = [Float64[du[perm[k]] for k in ds] for ds in fdofs]
 
@@ -130,7 +133,7 @@ the model DOFs `dofs`, each row as the residual operator accumulates it;
 """
 function frozen_values_with_residual(F::FrozenDocs, x, p, t, dofs)
     F.gives_residual || return frozen_values(F, x, p, t), nothing
-    return evaluate_frozen(du -> _frozen_and_residual(du, F.resid.perm, F.fdofs, F.tolf, dofs), F, x, p, t)
+    return evaluate_frozen(du -> _frozen_and_residual(du, F.resid.perm, F.fdofs, F.tolf, dofs), F, x, p, t; document = F.resid)
 end
 
 # As `_frozen_slots`, with `G` at the model DOFs `dofs` from the unknowns' slots.
@@ -574,10 +577,10 @@ function eval_residual!(E::SolveEvals, ops, dofs, u, z, p, t)
 end
 
 """The frozen observeds at `z`, from the invocation's last evaluation when it was at `z` and `p`, keeping `G` when the frozen residual document gives it (D245)."""
-function eval_frozen!(E::SolveEvals, ops, F, dofs, u, z, p, t)
+function eval_frozen!(E::SolveEvals, ops, F, dofs, u, z, p, t; observeds_only = false)
     _evals_have_frozen(E, z) && return deepcopy(E.vals)
     x = _with_z(u, dofs, z)
-    vals, g = _one_document(ops, F, p) ? frozen_values_with_residual(F, x, p, t, dofs) : (frozen_values(F, x, p, t), nothing)
+    vals, g = !observeds_only && _one_document(ops, F, p) ? frozen_values_with_residual(F, x, p, t, dofs) : (frozen_values(F, x, p, t), nothing)
     _evals_keep!(E, z, g, deepcopy(vals))
     return vals
 end
@@ -1177,13 +1180,14 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
         elseif chord && !fresh
             # A copy: a Krylov step removes the held rows' entries from A.
             A = copy(kept)
-        elseif m.kind === :picard
-            _profile_solve_count(:jacobians)
-            x = _with_z(u, dofs, z)
-            A = frozen_jacobian(F, x, length(z), p, t; vals = jac_observeds(z, x))
         else
             _profile_solve_count(:jacobians)
-            A = residual_jacobian(ops, dofs, u, z, p, t)
+            if m.kind === :picard
+                x = _with_z(u, dofs, z)
+                A = frozen_jacobian(F, x, length(z), p, t; vals = jac_observeds(z, x))
+            else
+                A = residual_jacobian(ops, dofs, u, z, p, t)
+            end
         end
         if !chord || fresh
             for (rc, v) in A
@@ -1430,7 +1434,7 @@ function relax_attempt(ops, info::AlgebraicInfo, F, u, z0, p, t, m::SolveMethod,
             if both_at_cells
                 relax_both!(g, vals, cells, x, p, t, act)
             else
-                relax_frozen!(vals, cells, x, p, t, act)
+                k > 1 && relax_frozen!(vals, cells, x, p, t, act)
                 relax_residual!(g, cells, x, p, t, act)
             end
         end
@@ -1456,7 +1460,7 @@ function relax_attempt(ops, info::AlgebraicInfo, F, u, z0, p, t, m::SolveMethod,
         # The capacity and stop observeds at the snapped iterate.
         if snapped
             if act === nothing
-                svals = eval_frozen!(evals, ops, F, dofs, u, z, p, t)
+                svals = eval_frozen!(evals, ops, F, dofs, u, z, p, t; observeds_only = true)
             else
                 svals === nothing && (svals = deepcopy(vals))
                 relax_frozen!(svals, cells, _place_z!(xz, dofs, z), p, t, act)
@@ -2186,18 +2190,20 @@ at an unknown on a listed cell equal bit for bit to the whole-domain
 evaluation's. `cells` holds each cell's 1-based indices on the sets (a
 column per cell), `cell_of` the cell of each unknown by position, `rslot` its
 row's slot in the residual document's output (in the frozen residual
-document's when that gives the residual, D245, and `rcp` is `nothing`).
-An evaluation at a list of cells moves only
-those cells' elements: `rreads` and `freads` ([`CellReads`](@ref)) list the
-state slots each document reads at each cell, `rat` the unknowns on each
-cell (positions) and `fcat` the frozen observeds' elements on each cell, as
-`(observed, element, slot)`. Workspaces are kept in the pools `rws` and
-`fws`, taken and returned under `lock`.
+document's when that gives the residual, D245, and `rcp` is `nothing`: the
+residual operator's document is not evaluated and `bcp` is used). An evaluation
+at a list of cells moves only those cells' elements: `rreads` and `freads`
+([`CellReads`](@ref)) list the state slots read at each cell by the residual
+(or combined) program and the observeds-only program, respectively. `rat`
+holds the unknowns on each cell (positions) and `fcat` the frozen observeds'
+elements as `(observed, element, DOF)`. Workspaces are kept in the pools
+`rws` and `fws`, taken and returned under `lock`.
 """
 struct RelaxCells{O}
     op::O
     rcp::Any                        # cell programs, untyped as PlanDocument's `prog`
     fcp::Any
+    bcp::Any
     F::FrozenDocs
     cells::Matrix{Int32}
     cell_of::Vector{Int}
@@ -2259,24 +2265,25 @@ function relax_cells(op, info::AlgebraicInfo, sets::Vector{String})
         return nothing
     # D245: a frozen residual document that gives the residual serves both.
     one = _one_document(Any[op], F, Float64[])
-    rcp, fcp = try
+    rcp, fcp, bcp = try
         (
             one ? nothing : EarthSciAST.cell_program(op.rhs.prog, sets; chunk = RELAX_CELL_CHUNK),
-            EarthSciAST.cell_program(F.resid.prog, sets; chunk = RELAX_CELL_CHUNK),
+            EarthSciAST.cell_program(F.observeds.prog, sets; chunk = RELAX_CELL_CHUNK),
+            one ? EarthSciAST.cell_program(F.resid.prog, sets; chunk = RELAX_CELL_CHUNK) : nothing,
         )
     catch err
         err isa EarthSciAST.EarthSciASTError || rethrow()
         return nothing
     end
-    RL = EarthSciAST.tile_layout(op.rhs.prog)
-    FL = EarthSciAST.tile_layout(F.resid.prog)
+    RL = EarthSciAST.tile_layout(one ? F.resid.prog : op.rhs.prog)
+    FL = EarthSciAST.tile_layout(F.observeds.prog)
     index = Dict{Vector{Int32}, Int}()
     cols = Vector{Int32}[]
     cell_of = Int[]
     rslot = Int[]
     for dof in info.dofs
         s = one ? F.resid.perm[F.tolf[dof]] : op.rhs.perm[dof]
-        c = _slot_cell(one ? FL : RL, s, sets)
+        c = _slot_cell(RL, s, sets)
         c === nothing && return nothing
         k = get!(index, c) do
             push!(cols, c)
@@ -2292,15 +2299,15 @@ function relax_cells(op, info::AlgebraicInfo, sets::Vector{String})
     end
     fcat = [NTuple{3, Int}[] for _ in cols]
     for (k, ds) in enumerate(F.fdofs), (e, d) in enumerate(ds)
-        slot = F.resid.perm[d]
-        c = _slot_cell(FL, slot, sets)
+        c = _slot_cell(FL, F.observeds.perm[d], sets)
         c === nothing && return nothing
         j = get(index, c, 0)
-        j > 0 && push!(fcat[j], (k, e, slot))
+        j > 0 && push!(fcat[j], (k, e, d))
     end
+    rreads = one ? cell_reads(F.resid, F.tolf, sets) : cell_reads(op.rhs, nothing, sets)
     return RelaxCells(
-        op, rcp, fcp, F, cells, cell_of, rslot, ReentrantLock(), RelaxWorkspace[], RelaxWorkspace[],
-        cell_reads(op.rhs, nothing, sets), cell_reads(F.resid, F.tolf, sets), rat, fcat
+        op, rcp, fcp, bcp, F, cells, cell_of, rslot, ReentrantLock(), RelaxWorkspace[], RelaxWorkspace[],
+        rreads, cell_reads(F.observeds, F.tolf, sets), rat, fcat
     )
 end
 
@@ -2370,8 +2377,8 @@ function relax_both!(g, vals, rc::RelaxCells, x, p, t, act)
         return relax_residual!(g, rc, x, p, t, act)
     end
     F = rc.F
-    _relax_cells_eval(rc, rc.fws, rc.fcp, F.resid, rc.freads, x, p, t, nothing, act) do du
-        vals === nothing || _relax_write_frozen!(vals, rc, act, du)
+    _relax_cells_eval(rc, rc.rws, rc.bcp, F.resid, rc.rreads, x, p, t, nothing, act) do du
+        _relax_write_frozen!(vals, rc, act, du, F.resid.perm)
         _relax_write_residual!(g, rc, act, du)
     end
     return g
@@ -2380,8 +2387,8 @@ end
 """The frozen observeds at `x`, written into `vals` at each element on the cells `act` (D190); the other elements are left as they were."""
 function relax_frozen!(vals, rc::RelaxCells, x, p, t, act)
     F = rc.F
-    _relax_cells_eval(rc, rc.fws, rc.fcp, F.resid, rc.freads, x, p, t, nothing, act) do du
-        _relax_write_frozen!(vals, rc, act, du)
+    _relax_cells_eval(rc, rc.fws, rc.fcp, F.observeds, rc.freads, x, p, t, nothing, act) do du
+        _relax_write_frozen!(vals, rc, act, du, F.observeds.perm)
     end
     return vals
 end
@@ -2395,9 +2402,10 @@ function _relax_write_residual!(g, rc::RelaxCells, act, du)
     return nothing
 end
 
-function _relax_write_frozen!(vals, rc::RelaxCells, act, du)
-    @inbounds for c in act, (k, e, slot) in rc.fcat[c]
-        vals[k][e] = du[slot]
+function _relax_write_frozen!(vals, rc::RelaxCells, act, du, perm::Vector{Int})
+    vals === nothing && return nothing
+    @inbounds for c in act, (k, e, d) in rc.fcat[c]
+        vals[k][e] = du[perm[d]]
     end
     return nothing
 end

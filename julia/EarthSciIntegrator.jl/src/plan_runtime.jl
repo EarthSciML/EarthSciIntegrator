@@ -1947,17 +1947,18 @@ function plan_problem(
         return path, h, bytes
     end
     checked_path(op, kind) = checked_rel("derived/$op.$kind.esm", "operator '$op'")
-    # Each derived document is built once (§8.1), whichever reader asks first.
-    function build_doc(op, kind)
+    # Each derived document or observeds-only selection is built once (§8.1).
+    function build_doc(op, kind, observeds_only)
         path, h, bytes = checked_path(op, kind)
         workers = kind == "rhs" ? rhs_workers : 1
         entry = get(plan["operators"], op, nothing)
-        observeds_only = kind == "frozen_residual" && get(entry, "frozen_gives_residual", false) === true && haskey(entry, "forcing")
+        observeds_only = observeds_only ||
+            (kind == "frozen_residual" && get(entry, "frozen_gives_residual", false) === true && haskey(entry, "forcing"))
         function build()
-            src = String(bytes)
-            observeds_only || return build_plan_document(path, op, tspan; json = src, arrays, threads = workers)
+            json = String(bytes)
+            observeds_only || return build_plan_document(path, op, tspan; json, arrays, threads = workers)
             flat = with_plan_document_error(path, op) do
-                frozen_observeds_flat(EarthSciAST.flatten(EarthSciAST.load_string(src; base_path = dirname(abspath(path)))))
+                frozen_observeds_flat(EarthSciAST.flatten(EarthSciAST.load_string(json; base_path = dirname(abspath(path)))))
             end
             return build_plan_document(path, op, tspan; flat, arrays, threads = workers)
         end
@@ -1972,8 +1973,9 @@ function plan_problem(
         d = get!(build, cache, (key, tspan))
         return _with(d; path)
     end
-    docs = Dict{Tuple{String, String}, PlanDocument}()
-    doc(op, kind) = get!(() -> build_doc(op, kind), docs, (String(op), String(kind)))
+    docs = Dict{Tuple{String, String, Bool}, PlanDocument}()
+    doc(op, kind, observeds_only = false) =
+        get!(() -> build_doc(op, kind, observeds_only), docs, (String(op), String(kind), observeds_only))
     read_docjson(op, kind) = JSON.parsefile(joinpath(dir, "derived/$op.$kind.esm"))
     function discover_rhs(n)
         _, _, bytes = checked_path(n, "rhs")
@@ -2031,7 +2033,7 @@ function plan_problem(
                 return nothing
             end
             # Built now, from the document the check loaded.
-            return docs[(n, "jacobian")] = build_plan_document(path, n, tspan; flat, arrays)
+            return docs[(n, "jacobian", false)] = build_plan_document(path, n, tspan; flat, arrays)
         end
         return doc(n, "jacobian")
     end
@@ -2056,7 +2058,7 @@ function plan_problem(
             throw(ConfigError("the plan has kept observeds and no kept document $KEPT_DOCUMENT"))
         kept_path, _, kept_bytes = checked_rel(KEPT_DOCUMENT, "the kept document")
         # Among `docs`, so that its baked parameters are checked as the others'.
-        docs[("kept", "kept")] = build_plan_document(kept_path, "kept", tspan; json = String(kept_bytes), arrays)
+        docs[("kept", "kept", false)] = build_plan_document(kept_path, "kept", tspan; json = String(kept_bytes), arrays)
     end
     # A held operator's documents hold its held observeds as states beside
     # the model's (spec/plan.md §5.4.1).
@@ -2528,7 +2530,8 @@ function frozen_docs(name, entry, L::DofLayout, pnames, doc, zdofs)
     )
     # D245: build_doc selects the observeds alone when the residual reads data.
     gives = get(entry, "frozen_gives_residual", false) === true && !haskey(entry, "forcing")
-    return FrozenDocs(names, r, j, length(Lf.names), tolf, fdofs, points, gives)
+    observeds = gives ? bind_document(doc(name, "frozen_residual", true), Lf, pnames, name) : r
+    return FrozenDocs(names, r, j, length(Lf.names), tolf, fdofs, points, gives, observeds)
 end
 
 """

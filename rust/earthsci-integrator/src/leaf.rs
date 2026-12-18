@@ -1875,8 +1875,7 @@ impl<T: Scalar> LeafSpec<T> {
                                         crate::profile::Counter::JacobianReuses,
                                         1,
                                     );
-                                    JAC_REUSE_STATS[1]
-                                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    crate::lanes::count(&JAC_REUSE_STATS[1], 1);
                                     return;
                                 }
                             }
@@ -1886,8 +1885,7 @@ impl<T: Scalar> LeafSpec<T> {
                             }
                             crate::profile::count(&self.id, crate::profile::Counter::Jacobians, 1);
                             if trial_reuse {
-                                JAC_REUSE_STATS[0]
-                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                crate::lanes::count(&JAC_REUSE_STATS[0], 1);
                             }
                             if use_cache {
                                 b.model(uu, &[], |state, _| {

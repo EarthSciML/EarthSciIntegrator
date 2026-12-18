@@ -462,7 +462,7 @@ end
         F = node.info.frozen
         @test F.gives_residual
         # The same documents, read as two: G from the residual document.
-        F2 = AR.FrozenDocs(F.names, F.resid, F.jac, F.nf, F.tolf, F.fdofs, F.points, false)
+        F2 = AR.FrozenDocs(F.names, F.observeds, F.jac, F.nf, F.tolf, F.fdofs, F.points)
         i = node.info
         info2 = AR.AlgebraicInfo(i.dofs, i.names, i.lower, i.upper, F2, i.blocks, i.doc, i.extents, i.vjp, i.fvjp, i.elems, i.keep)
         sets = AR._relax_sets(node.method, only(node.ops))
@@ -493,6 +493,46 @@ end
         @test E.z == z2 && E.vals === nothing && g3 != g1
         # -0.0 is not 0.0 to the memo.
         @test !AR._same_values([0.0], [-0.0]) && AR._same_values([NaN], [NaN])
+    end
+    @testset "relax snap evaluates only the frozen observeds" begin
+        fixture = joinpath(PFIX, "box_relax_last")
+        mktempdir() do dir
+            model = JSON.parsefile(joinpath(fixture, "model.esm"))
+            model["index_sets"]["class"] = Dict("kind" => "interval", "size" => 2)
+            salt = model["models"]["Salt"]
+            # Cells 1 and 3 are already at equilibrium. Cell 2 snaps and
+            # stops on its first pass, when only its observeds are needed.
+            salt["variables"]["T"]["default"] = [4.0, 1.0, 0.1]
+            salt["variables"]["class"] = Dict("type" => "parameter", "default" => 2.0)
+            salt["variables"]["table"] = Dict("type" => "parameter", "shape" => ["class"], "default" => [0.0, 1.0])
+            lhs = only(e["lhs"] for e in salt["equations"] if e["lhs"] isa AbstractDict && e["lhs"]["op"] == "faq")
+            op(name, args...) = Dict("op" => name, "args" => Any[args...])
+            snapped = op("and", op("==", op("index", "T", "i"), 1.0), op("==", op("index", "E", "i"), 0.0))
+            lookup = op("index", "table", op("floor", op("ifelse", snapped, "class", 1)))
+            lhs["expr"] = op("+", lhs["expr"], lookup)
+            write(joinpath(dir, "model.esm"), JSON.json(model))
+
+            rc = JSON.parsefile(joinpath(fixture, "last.run.json"))
+            rc["schedule"]["method"]["relax"]["group"] = ["cell"]
+            path = joinpath(dir, "last.run.json")
+            write(path, JSON.json(rc))
+            AR.write_plan(AR.plan(path), dir)
+            run, pp = AR.build_plan_run(dir)
+            node = run.root
+            @test node.info.frozen.gives_residual
+
+            # The table is valid at planning defaults. With the runtime
+            # class, its out-of-bounds index is read only after the snap.
+            p = copy(run.p)
+            p[findfirst(==("Salt.class"), pp.prob.pnames)] = 4.0
+            u = Float64.(run.u0)
+            init = u[node.info.dofs]
+            result = AR.run_solve(node.ops, node.info, u, p, 0.0, node.method, init, init, pp.prob.pnames)
+            @test result.ok
+            @test result.iterations == 1
+            @test result.z == zeros(3)
+            @test only(result.last_pass)[2] == 0.995
+        end
     end
     @testset "solve memo misses do not copy unrelated gridded parameters" begin
         run, _ = _run_case("box_relax_last", "last")

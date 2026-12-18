@@ -603,21 +603,23 @@ impl Kept {
             cache.push(v);
             return Ok(out);
         }
+        if crate::lanes::node_stopped() == Some(true) {
+            return Err(crate::lanes::STOPPED.to_string());
+        }
         let fs = self.array_inputs.forcing_set(&self.prog, &self.empty, p)?;
         drop(snapshot);
         let pv = |i: usize| match self.p_index[i] {
             ParamSource::P(k) => p[k],
             ParamSource::Fixed(x) => x,
         };
-        let values: KeptBuffers =
-            crate::profile::document("kept", crate::profile::At::Domain, 0, || {
-                eval_state(&self.prog, &self.u, pv, self.t, &fs, &[], |du| {
-                    self.blocks
-                        .iter()
-                        .map(|&(off, len)| Arc::from(&du[off..off + len]))
-                        .collect()
-                })
-            })?;
+        let values: KeptBuffers = crate::profile::cached_document("kept", || {
+            eval_state(&self.prog, &self.u, pv, self.t, &fs, &[], |du| {
+                self.blocks
+                    .iter()
+                    .map(|&(off, len)| Arc::from(&du[off..off + len]))
+                    .collect()
+            })
+        })?;
         self.evaluations
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let generation = self
@@ -780,10 +782,18 @@ pub(crate) struct Document {
     /// Its evaluations at cells, by cell sets, built on first use inside a
     /// [`CellScope`] (D196); `None` for sets it has no cell program over.
     at_cells: ScopePrograms,
+    /// Its lane programs over cell sets for the relaxation's evaluations in
+    /// node rounds (D252), by sets, shared by every group's solve: built on
+    /// first use, once.
+    relax_lanes: Mutex<Vec<(Vec<String>, LaneSlot)>>,
     /// The document's name in the run profile (spec/profile.md §3.5): its
     /// plan file's name without `.esm`.
     pub(crate) label: String,
 }
+
+/// A document's lane programs over some cell sets, built on first use;
+/// `None` inside when it has none.
+type LaneSlot = Arc<std::sync::OnceLock<Option<Arc<crate::lanes::CellLanes>>>>;
 
 /// A document's name in the run profile (spec/profile.md §3.5): its plan
 /// file's name without the `.esm` extension.
@@ -1182,13 +1192,77 @@ fn eval_state<T: Scalar, R>(
     extra: &[(usize, &[f64])],
     g: impl FnOnce(&[f64]) -> R,
 ) -> Result<R, String> {
+    // D252: a lane's run of a node round that has stopped evaluates nothing.
+    if crate::lanes::node_stopped() == Some(true) {
+        return Err(crate::lanes::STOPPED.to_string());
+    }
     match as_f64s(u) {
         Some(u) => prog.eval_slice_with_extra(u, p, t, fs, extra, g),
         None => prog.eval_with_extra(|j| u[j].to_f64(), p, t, fs, extra, g),
     }
 }
 
+/// A lane's evaluation at the cells `cells` in its run of a node round
+/// (D252): the cells' columns through the lane programs `lanes`, served
+/// with the other lanes' requests, or [`crate::lanes::STOPPED`] when they
+/// are collected; when a column was served a failure, the cells are
+/// evaluated as alone, by the cell program a scratch of `pool` (or
+/// `scratch()`) holds, so the run fails as it fails alone.
+#[allow(clippy::too_many_arguments)]
+fn node_eval_cells<R>(
+    prog: &Program,
+    pool: &Mutex<Vec<CellScratch>>,
+    scratch: impl FnOnce() -> CellScratch,
+    lanes: &Arc<crate::lanes::CellLanes>,
+    cells: &[i32],
+    read: impl Fn(usize) -> f64,
+    pv: impl Fn(usize) -> f64,
+    t: f64,
+    fs: &ForcingSet,
+    extra: &[(usize, &[f64])],
+    g: impl FnOnce(&[f64]) -> R,
+) -> Result<R, String> {
+    const ALONE: &str = "served a failure: evaluated alone";
+    let popped = pool.lock().expect("cell pool").pop();
+    let mut s = popped.unwrap_or_else(scratch);
+    let mut g = Some(g);
+    let mut r = prog.eval_cells_by(
+        &mut s,
+        &read,
+        &pv,
+        extra,
+        cells,
+        |uu, pp, du| match lanes
+            .node_eval(uu, pp, t, fs, cells, du)
+            .expect("in a node round")
+        {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(ALONE.to_string()),
+            Err(e) => Err(e),
+        },
+        |du| (g.take().expect("called once"))(du),
+    );
+    if matches!(&r, Err(e) if e == ALONE) {
+        let g = g.take().expect("not called");
+        r = prog.eval_cells_with_extra(&mut s, &read, &pv, t, fs, extra, cells, g);
+    }
+    pool.lock().expect("cell pool").push(s);
+    r
+}
+
 impl Document {
+    /// Whether a document reads external forcing that can introduce time stops.
+    fn reads_data(&self) -> bool {
+        self.prog.program().forcing_slots().iter().any(|slot| {
+            slot.kind != SlotKind::ArrayParameter
+                && self
+                    .array_inputs
+                    .kept
+                    .as_ref()
+                    .is_none_or(|kept| !kept.has(&slot.name))
+        })
+    }
+
     fn new(
         prog: RhsProgram,
         dofs: &Dofs,
@@ -1237,6 +1311,7 @@ impl Document {
             remap: None,
             held: None,
             at_cells: Mutex::new(Vec::new()),
+            relax_lanes: Mutex::new(Vec::new()),
             label: String::new(),
         })
     }
@@ -1331,6 +1406,29 @@ impl Document {
         extra: &[(usize, &[f64])],
         g: impl FnOnce(&[f64]) -> R,
     ) -> Result<R, String> {
+        // D252: a lane's run of a node round takes its column served with
+        // the other lanes' when the document has lane programs over the
+        // scope's sets; otherwise it evaluates as alone.
+        if let Some(stopped) = crate::lanes::node_stopped() {
+            if stopped {
+                return Err(crate::lanes::STOPPED.to_string());
+            }
+            if let Some(lanes) = self.cell_lanes(sc, cells) {
+                return node_eval_cells(
+                    &self.prog,
+                    &sc.pool,
+                    || self.prog.cell_scratch(&sc.cp),
+                    &lanes,
+                    cells,
+                    read,
+                    pv,
+                    t,
+                    fs,
+                    extra,
+                    g,
+                );
+            }
+        }
         let round = crate::lanes::in_round();
         let lanes = round.then(|| self.cell_lanes(sc, cells)).flatten();
         if round && lanes.is_none() && crate::lanes::round_collecting() {
@@ -1858,7 +1956,7 @@ pub struct PlannedOperator {
     /// `jvp_u`/`vjp_u` accumulators, one per thread that is evaluating.
     acc: Mutex<Vec<Vec<f64>>>,
     /// The first evaluation fault (see [`Operator::fault`]).
-    fault: Mutex<Option<String>>,
+    fault: Arc<Mutex<Option<String>>>,
     /// See [`Operator::fixed_parameters`].
     fixed: Vec<(usize, f64, String)>,
 }
@@ -2031,10 +2129,7 @@ impl PlannedOperator {
 
     /// Records the first evaluation fault.
     fn record(&self, doc: &str, e: String) {
-        let mut f = self.fault.lock().expect("fault");
-        if f.is_none() {
-            *f = Some(format!("its {doc} document: {e}"));
-        }
+        crate::lanes::record_fault(&self.fault, || format!("its {doc} document: {e}"));
     }
 
     /// `out += J v` (`transpose` false) or `out += Jᵀ v` from the assembled
@@ -2336,20 +2431,13 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
     fn forcing_refresh_times(&self) -> Vec<f64> {
         // The run's epochs are shared by every operator that reads data
         // (§8.4.3); one that reads none adds no stops.
-        let reads_data = |doc: &Document| {
-            doc.prog
-                .program()
-                .forcing_slots()
-                .iter()
-                .any(|slot| slot.kind != SlotKind::ArrayParameter)
-        };
-        if reads_data(&self.rhs)
-            || self.jacobian.as_ref().is_some_and(reads_data)
-            || self.time.as_ref().is_some_and(|(doc, _)| reads_data(doc))
+        if self.rhs.reads_data()
+            || self.jacobian.as_ref().is_some_and(Document::reads_data)
+            || self.time.as_ref().is_some_and(|(doc, _)| doc.reads_data())
             || self
                 .held
                 .as_ref()
-                .is_some_and(|held| reads_data(&held.values))
+                .is_some_and(|held| held.values.reads_data())
         {
             self.rhs.timeline.refresh_times().to_vec()
         } else {
@@ -2376,7 +2464,7 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
         }
     }
     fn fault(&self) -> Option<String> {
-        self.fault.lock().expect("fault").clone()
+        crate::lanes::fault(&self.fault)
     }
     fn fixed_parameters(&self) -> &[(usize, f64, String)] {
         &self.fixed
@@ -4942,8 +5030,13 @@ const RELAX_CELL_CAPACITY: usize = 16;
 struct DocCells {
     doc: Document,
     cp: CellProgram,
-    dimensions: usize,
     pool: Mutex<Vec<CellScratch>>,
+    /// The cell sets of `cp`.
+    sets: Vec<String>,
+    /// The document's lane programs over `sets`, for a lane of a node round
+    /// (D252), built on first use and shared with the other groups' solves
+    /// (the source document's slot); `None` inside when it has none.
+    lanes: LaneSlot,
 }
 
 impl DocCells {
@@ -4958,17 +5051,61 @@ impl DocCells {
         cells: &[i32],
         g: impl FnOnce(&[f64]) -> R,
     ) -> Result<R, String> {
-        let d = &self.doc;
-        let pv = |i: usize| match d.p_index[i] {
-            ParamSource::P(k) => p[k],
-            ParamSource::Fixed(x) => x,
-        };
         crate::profile::document(
-            &d.label,
+            &self.doc.label,
             crate::profile::At::Cells,
-            cells.len() / self.dimensions,
+            cells.len() / self.sets.len(),
             || {
+                let d = &self.doc;
+                let pv = |i: usize| match d.p_index[i] {
+                    ParamSource::P(k) => p[k],
+                    ParamSource::Fixed(x) => x,
+                };
                 let fs = d.array_inputs.forcing_set(&d.prog, d.timeline.at(t), p)?;
+                // D252: a lane's run of a node round takes its cells' columns served
+                // with the other lanes' requests; a document with no lane programs
+                // over the sets evaluates as alone.
+                if let Some(stopped) = crate::lanes::node_stopped() {
+                    if stopped {
+                        return Err(crate::lanes::STOPPED.to_string());
+                    }
+                    let lanes = self
+                        .lanes
+                        .get_or_init(|| {
+                            crate::profile::document(
+                                &d.label,
+                                crate::profile::At::LaneBuild,
+                                0,
+                                || {
+                                    crate::lanes::CellLanes::new(
+                                        d,
+                                        &self.sets,
+                                        *crate::lanes::GROUP_LANE_LADDER
+                                            .last()
+                                            .expect("a capacity"),
+                                    )
+                                },
+                            )
+                        })
+                        .clone();
+                    if let Some(lanes) =
+                        lanes.filter(|l| cells.chunks_exact(self.sets.len()).all(|c| l.holds(c)))
+                    {
+                        return node_eval_cells(
+                            &d.prog,
+                            &self.pool,
+                            || d.prog.cell_scratch(&self.cp),
+                            &lanes,
+                            cells,
+                            |j| u[j],
+                            pv,
+                            t,
+                            &fs,
+                            &[],
+                            g,
+                        );
+                    }
+                }
                 let popped = self.pool.lock().expect("cell pool").pop();
                 let mut s = popped.unwrap_or_else(|| d.prog.cell_scratch(&self.cp));
                 let r = d
@@ -5020,8 +5157,21 @@ impl Document {
             remap: None,
             held: None,
             at_cells: Mutex::new(Vec::new()),
+            relax_lanes: Mutex::new(Vec::new()),
             label: self.label.clone(),
         })
+    }
+
+    /// The slot of its lane programs over `sets` for the relaxation's
+    /// evaluations in node rounds (D252).
+    fn relax_lane_slot(&self, sets: &[String]) -> LaneSlot {
+        let mut slots = self.relax_lanes.lock().expect("lane programs");
+        if let Some((_, slot)) = slots.iter().find(|(s, _)| s[..] == sets[..]) {
+            return Arc::clone(slot);
+        }
+        let slot = LaneSlot::default();
+        slots.push((sets.to_vec(), Arc::clone(&slot)));
+        slot
     }
 }
 
@@ -5076,8 +5226,9 @@ impl PlannedRelaxCells {
             Some(DocCells {
                 doc,
                 cp,
-                dimensions: sets.len(),
                 pool: Mutex::new(Vec::new()),
+                sets: sets.to_vec(),
+                lanes: d.relax_lane_slot(sets),
             })
         };
         let (Some(resid), Some(frozen)) = (
@@ -5281,14 +5432,7 @@ impl PlannedRelaxCells {
 
 impl crate::algebraic::FrozenEval for PlannedFrozen {
     fn forcing_refresh_times(&self) -> &[f64] {
-        if self
-            .resid
-            .prog
-            .program()
-            .forcing_slots()
-            .iter()
-            .any(|s| s.kind != SlotKind::ArrayParameter)
-        {
+        if self.resid.reads_data() {
             self.resid.timeline.refresh_times()
         } else {
             &[]
@@ -6150,7 +6294,7 @@ fn build_operator(
         held,
         unlocated,
         acc: Mutex::new(Vec::new()),
-        fault: Mutex::new(None),
+        fault: Arc::new(Mutex::new(None)),
         fixed: Vec::new(),
     })
 }

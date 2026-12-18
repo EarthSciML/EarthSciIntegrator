@@ -285,13 +285,23 @@ fn update_node(layout: &Layout, id: &str, f: impl FnOnce(&mut NodeStats)) {
     }
 }
 
+/// Applies a node update once the current lock-step run is kept.
+fn record_node(layout: &Arc<Layout>, id: &str, update: impl Fn(&mut NodeStats) + 'static) {
+    if crate::lanes::node_stopped().is_none() {
+        update_node(layout, id, update);
+    } else {
+        let (layout, id) = (layout.clone(), id.to_owned());
+        crate::lanes::profile_update(move || update_node(&layout, &id, &update));
+    }
+}
+
 /// Times one invocation of a schedule node; the time is added when it is dropped.
 pub(crate) fn node(id: &str) -> Option<Span<'_>> {
     if !enabled() {
         return None;
     }
     let layout = CONTEXT.with(|c| c.borrow().as_ref().map(|c| c.layout.clone()))?;
-    update_node(&layout, id, |s| s.invocations += 1);
+    record_node(&layout, id, |s| s.invocations += 1);
     Some(Span {
         what: SpanOf::Node(layout, id),
         start: now(),
@@ -348,7 +358,7 @@ impl Drop for Span<'_> {
             return;
         };
         match &self.what {
-            SpanOf::Node(layout, id) => update_node(layout, id, |s| s.seconds += dt),
+            SpanOf::Node(layout, id) => record_node(layout, id, move |s| s.seconds += dt),
             SpanOf::Run => table().run_seconds += dt,
         }
     }
@@ -358,7 +368,12 @@ impl Drop for Span<'_> {
 /// serving `served` cells or lanes (0 over the whole domain).
 #[inline]
 pub(crate) fn document<R>(name: &str, at: At, served: usize, f: impl FnOnce() -> R) -> R {
-    timed_document(name, at, f, |_| served)
+    timed_document(name, at, f, |_| served, true)
+}
+
+/// Counts a whole-domain evaluation whose cached result survives a node replay.
+pub(crate) fn cached_document<R>(name: &str, f: impl FnOnce() -> R) -> R {
+    timed_document(name, At::Domain, f, |_| 0, false)
 }
 
 /// Counts and times every lane evaluation, including calls that produce no output.
@@ -368,7 +383,13 @@ pub(crate) fn lane_document<R, E>(
     lanes: usize,
     f: impl FnOnce() -> Result<R, E>,
 ) -> Result<R, E> {
-    timed_document(name, At::Lanes, f, |r| if r.is_ok() { lanes } else { 0 })
+    timed_document(
+        name,
+        At::Lanes,
+        f,
+        |r| if r.is_ok() { lanes } else { 0 },
+        false,
+    )
 }
 
 #[inline]
@@ -377,6 +398,7 @@ fn timed_document<R>(
     at: At,
     f: impl FnOnce() -> R,
     served: impl FnOnce(&R) -> usize,
+    discard_on_replay: bool,
 ) -> R {
     if !active() {
         return f();
@@ -384,15 +406,28 @@ fn timed_document<R>(
     let start = now();
     let r = f();
     let dt = start.and_then(|s| now().map(|n| n - s)).unwrap_or(0.0);
+    let served = served(&r);
+    if discard_on_replay
+        && matches!(at, At::Cells | At::Domain)
+        && crate::lanes::node_stopped().is_some()
+    {
+        let name = name.to_owned();
+        crate::lanes::profile_update(move || record_document(&name, at, served, dt));
+    } else {
+        record_document(name, at, served, dt);
+    }
+    r
+}
+
+fn record_document(name: &str, at: At, served: usize, dt: f64) {
     let mut t = table();
     if !t.documents.contains_key(name) {
         t.documents.insert(name.to_string(), Default::default());
     }
     let d = &mut t.documents.get_mut(name).expect("inserted")[at as usize];
     d.evaluations += 1;
-    d.served += served(&r) as u64;
+    d.served += served as u64;
     d.seconds += dt;
-    r
 }
 
 /// Adds `n` to the counter `c` of the node `id`.
@@ -401,7 +436,7 @@ pub(crate) fn count(id: &str, c: Counter, n: u64) {
     if enabled() {
         CONTEXT.with(|cx| {
             if let Some(cx) = cx.borrow().as_ref() {
-                update_node(&cx.layout, id, |s| s.counters[c as usize] += n);
+                record_node(&cx.layout, id, move |s| s.counters[c as usize] += n);
             }
         });
     }

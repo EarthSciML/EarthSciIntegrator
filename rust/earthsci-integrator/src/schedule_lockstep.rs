@@ -303,3 +303,382 @@ fn with_own<T: Scalar, R>(
     }
     r
 }
+
+/// Which lock-step batches serve a grouped subcycle: D232's, of groups
+/// whose children are one adaptive Rosenbrock leaf each, or D252's, of
+/// groups whose children are made of nodes [`Exec::lockstep_nodes`] takes.
+pub(super) enum Lockstep {
+    Leaves(Vec<(String, usize)>),
+    Nodes,
+}
+
+/// Whether a lane of a lock-step batch of nodes (D252) can run `node`: a
+/// leaf, map or solve, or a sequence, Strang splitting or fixed subcycle of
+/// such nodes. An `every` node, a `split_explicit` node and the subcycles
+/// under limits or with groups keep state or a schedule of their own
+/// across invocations that a lane does not hold.
+fn node_lockstep(node: &SNode) -> bool {
+    match node {
+        SNode::Leaf { .. } | SNode::Map { .. } | SNode::Solve { .. } => true,
+        SNode::Sequence { children, .. } | SNode::Strang { children, .. } => {
+            children.iter().all(node_lockstep)
+        }
+        SNode::Subcycle { child, .. } => node_lockstep(child),
+        SNode::AdaptiveSubcycle { .. }
+        | SNode::GroupedSubcycle { .. }
+        | SNode::Every { .. }
+        | SNode::SplitExplicit { .. } => false,
+    }
+}
+
+impl<T: Scalar> Exec<'_, '_, T> {
+    /// Whether a grouped subcycle's groups can run as lanes of lock-step
+    /// batches of nodes (D252): under limits (rule mode, no `tolerance`),
+    /// every group's child made of the nodes [`node_lockstep`] takes and
+    /// writing only its own DOFs; and the run neither records an adjoint
+    /// nor samples.
+    pub(super) fn lockstep_nodes(
+        &self,
+        groups: &[GroupRun],
+        limits: &Option<usize>,
+        tolerance: Option<&GroupTolerance>,
+    ) -> bool {
+        tolerance.is_none()
+            && limits.is_some()
+            && self.adj.is_none()
+            && self.sample.is_none()
+            && self.replay.is_none()
+            && groups
+                .iter()
+                .all(|gr| gr.writes.is_some() && node_lockstep(&gr.child))
+    }
+}
+
+/// Where a lane of a batch of nodes is in its substep (group_limited's
+/// loop): at child `i` of the leading solves, at the limits, or at child
+/// `i` of the rest.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Pos {
+    Lead(usize),
+    Limits,
+    Rest(usize),
+}
+
+/// Copy the group's contiguous leaf entries, keeping their schedule offset.
+fn node_persist(persist: &[LeafPersist], leaves: &[usize]) -> (usize, Vec<LeafPersist>) {
+    let start = leaves.first().copied().unwrap_or(0);
+    (start, persist[start..start + leaves.len()].to_vec())
+}
+
+/// A lane of a batch of nodes.
+struct NodeLaneState {
+    g: usize,
+    /// The current substep `[a, b]` and the substeps done.
+    a: f64,
+    b: f64,
+    progress: crate::profile::GroupProgress,
+    pos: Pos,
+    /// The substep's sequence increment history, and where its leading
+    /// solves' tape records start.
+    history: Vec<Vec<f64>>,
+    r0: usize,
+    res: Option<Result<usize, Error>>,
+    /// Runs of its nodes, the lane's share of the batch's cost (D216).
+    runs: u64,
+}
+
+/// What a lane's executor had before a run of a node, which a run that
+/// stopped at an evaluation gives back.
+struct Before<'a> {
+    tape: usize,
+    occ: HashMap<String, usize>,
+    p: std::borrow::Cow<'a, [f64]>,
+    rhs_calls: u64,
+    integral: f64,
+    stop_states: usize,
+    persist: Vec<LeafPersist>,
+    history: usize,
+}
+
+/// A lane starts its next substep (group_limited's loop head), or ends.
+fn start_substep<T: Scalar>(
+    lane: &mut NodeLaneState,
+    ex: &Exec<'_, '_, T>,
+    after: usize,
+    t1: f64,
+    first_failed: &AtomicUsize,
+) {
+    if lane.a == t1 {
+        lane.res = Some(Ok(lane.progress.substeps));
+        return;
+    }
+    if let Err(e) = ex.check_stop() {
+        first_failed.fetch_min(lane.g, Ordering::Relaxed);
+        lane.res = Some(Err(e));
+        return;
+    }
+    lane.r0 = ex.tape_out.len();
+    lane.history.clear();
+    lane.pos = if after > 0 { Pos::Lead(0) } else { Pos::Limits };
+}
+
+/// Runs the groups `batch` of a grouped subcycle over `[t0, t1]` as one
+/// lock-step batch of nodes (D252) on the calling thread, each from the
+/// state `u0` and the persistent state `persist0`, under the limits `spec`
+/// with `after` leading solves. Every lane runs its own substeps as
+/// group_limited runs them; the lanes at the same node of the child (or at
+/// the limits) run it together, a node round ([`crate::lanes::NodeLane`]):
+/// each lane runs the node until a run makes no evaluation that was not
+/// served, and the evaluations the lanes' runs collect are served together
+/// between runs. `model` is the thread's copy of `u0`, which every lane
+/// shares, each placing its own values (at its group's written DOFs) there
+/// for the length of a run. Returns each group's run as D208's threads
+/// leave it, with its runs. A group after the first failed one
+/// (`first_failed`, shared with the other batches) stops at its next
+/// substep or never starts, as on D208's threads.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn node_batch<'m, T: Scalar>(
+    seed: &'m ExecSeed<'m, T>,
+    groups: &[GroupRun],
+    batch: &[usize],
+    sets: &Arc<[String]>,
+    spec: &LimitSpec,
+    after: usize,
+    u0: &[T],
+    model: &'m RefCell<&'m mut [T]>,
+    persist0: &[LeafPersist],
+    t0: f64,
+    t1: f64,
+    first_failed: &'m AtomicUsize,
+) -> Vec<(usize, GroupDone<T>, u64)> {
+    let nl = batch.len();
+    let mut skipped = vec![false; nl];
+    let mut pps = Vec::with_capacity(nl);
+    let mut lanes: Vec<NodeLaneState> = Vec::with_capacity(nl);
+    let mut owns: Vec<Vec<T>> = Vec::with_capacity(nl);
+    for (l, &g) in batch.iter().enumerate() {
+        // Work is ordered by cost, so a later batch can still hold an
+        // earlier group. Skip only the groups after the first failure.
+        skipped[l] = first_failed.load(Ordering::Relaxed) < g;
+        let writes = groups[g].writes.as_deref().expect("checked by the caller");
+        owns.push(if skipped[l] {
+            Vec::new()
+        } else {
+            writes.iter().map(|&j| u0[j]).collect()
+        });
+        pps.push(if skipped[l] {
+            (0, Vec::new())
+        } else {
+            node_persist(persist0, &groups[g].leaves)
+        });
+        lanes.push(NodeLaneState {
+            g,
+            a: t0,
+            b: t0,
+            progress: crate::profile::GroupProgress::new(g),
+            pos: Pos::Limits,
+            history: Vec::new(),
+            r0: 0,
+            res: skipped[l].then_some(Ok(0)),
+            runs: 0,
+        });
+    }
+    let mut execs: Vec<Exec<'_, '_, T>> = pps
+        .iter_mut()
+        .zip(batch)
+        .map(|((start, pp), &g)| {
+            let mut ex = seed.exec(pp, Some((first_failed, g)));
+            ex.persist_start = *start;
+            ex
+        })
+        .collect();
+    // The child's top-level nodes: a sequence's children, or the child.
+    let child_of = |g: usize| -> (&[SNode], Option<&SequenceIncrements>) {
+        match &groups[g].child {
+            SNode::Sequence {
+                children,
+                increments,
+                ..
+            } => (children.as_slice(), increments.as_ref()),
+            c => (std::slice::from_ref(c), None),
+        }
+    };
+    let start = |lane: &mut NodeLaneState, ex: &Exec<'_, '_, T>| {
+        start_substep(lane, ex, after, t1, first_failed)
+    };
+    for l in 0..nl {
+        if lanes[l].res.is_none() {
+            start(&mut lanes[l], &execs[l]);
+        }
+    }
+    // The positions in the order a substep takes them.
+    let len = child_of(batch[0]).0.len();
+    let positions: Vec<Pos> = (0..after)
+        .map(Pos::Lead)
+        .chain(std::iter::once(Pos::Limits))
+        .chain((after..len).map(Pos::Rest))
+        .collect();
+    while lanes.iter().any(|l| l.res.is_none()) {
+        for &pos in &positions {
+            let at: Vec<usize> = (0..nl)
+                .filter(|&l| lanes[l].res.is_none() && lanes[l].pos == pos)
+                .collect();
+            if at.is_empty() {
+                continue;
+            }
+            let mut rounds: Vec<crate::lanes::NodeLane> = at
+                .iter()
+                .map(|_| crate::lanes::NodeLane::default())
+                .collect();
+            let mut todo: Vec<usize> = (0..at.len()).collect();
+            while !todo.is_empty() {
+                let mut again = Vec::new();
+                for &k in &todo {
+                    let l = at[k];
+                    let lane = &mut lanes[l];
+                    let ex = &mut execs[l];
+                    let gr = &groups[lane.g];
+                    let writes = gr.writes.as_deref().expect("checked by the caller");
+                    let (children, increments) = child_of(lane.g);
+                    let before = Before {
+                        tape: ex.tape_out.len(),
+                        occ: ex.occ.clone(),
+                        p: ex.p.clone(),
+                        rhs_calls: ex.rhs_calls,
+                        integral: ex.integral,
+                        stop_states: ex.stop_states.len(),
+                        persist: ex.persist.to_vec(),
+                        history: lane.history.len(),
+                    };
+                    let mut m = model.borrow_mut();
+                    for (&j, &v) in writes.iter().zip(&owns[l]) {
+                        m[j] = v;
+                    }
+                    let _scope = crate::planned::CellScope::enter(sets.clone(), gr.cells.clone());
+                    let (a, b, g) = (lane.a, lane.b, lane.g);
+                    let history = &mut lane.history;
+                    let mut body = || -> Result<Option<f64>, Error> {
+                        match pos {
+                            Pos::Lead(i) => ex
+                                .exec_child(children, increments, i, history, &mut m, a, a)
+                                .map(|()| None),
+                            Pos::Limits => {
+                                let (h, _, isstop) =
+                                    spec.step_at(&m, &ex.p, a, t1, "remaining", g)?;
+                                Ok(Some(if isstop { t1 } else { a + h }))
+                            }
+                            Pos::Rest(i) => ex
+                                .exec_child(children, increments, i, history, &mut m, a, b)
+                                .map(|()| None),
+                        }
+                    };
+                    let round = &mut rounds[k];
+                    let alone = round.run_alone();
+                    let r = if alone { body() } else { round.run(body) };
+                    lane.runs += 1;
+                    if !alone && round.stopped() {
+                        // Discarded: the lane's executor, values and history
+                        // as they were before the run.
+                        for &j in writes {
+                            m[j] = u0[j];
+                        }
+                        drop(m);
+                        ex.tape_out.truncate(before.tape);
+                        ex.occ = before.occ;
+                        ex.p = before.p;
+                        ex.rhs_calls = before.rhs_calls;
+                        ex.integral = before.integral;
+                        ex.stop_states.truncate(before.stop_states);
+                        ex.invocation_failure = None;
+                        for (slot, p) in ex.persist.iter_mut().zip(before.persist) {
+                            *slot = p;
+                        }
+                        lane.history.truncate(before.history);
+                        again.push(k);
+                        continue;
+                    }
+                    owns[l] = take_own(&mut m, writes, u0);
+                    drop(m);
+                    match (r, pos) {
+                        (Err(e), _) => {
+                            first_failed.fetch_min(lane.g, Ordering::Relaxed);
+                            lane.res = Some(Err(e));
+                        }
+                        (Ok(_), Pos::Lead(i)) => {
+                            lane.pos = if i + 1 < after {
+                                Pos::Lead(i + 1)
+                            } else {
+                                Pos::Limits
+                            };
+                        }
+                        (Ok(b), Pos::Limits) => {
+                            let b = b.expect("the limits give the substep's end");
+                            lane.b = b;
+                            let r1 = ex.tape_out.len();
+                            ex.stamp_solves(lane.r0..r1, b - lane.a);
+                            lane.pos = Pos::Rest(after);
+                            if after >= len {
+                                lane.a = b;
+                                lane.progress.substeps += 1;
+                                start(lane, ex);
+                            }
+                        }
+                        (Ok(_), Pos::Rest(i)) => {
+                            if i + 1 < len {
+                                lane.pos = Pos::Rest(i + 1);
+                            } else {
+                                lane.a = lane.b;
+                                lane.progress.substeps += 1;
+                                start(lane, ex);
+                            }
+                        }
+                    }
+                }
+                let mut serving: Vec<&mut crate::lanes::NodeLane> = rounds
+                    .iter_mut()
+                    .enumerate()
+                    .filter(|(k, _)| again.contains(k))
+                    .map(|(_, r)| r)
+                    .collect();
+                crate::lanes::serve_node_round(&mut serving);
+                todo = again;
+            }
+        }
+    }
+    lanes
+        .into_iter()
+        .zip(execs)
+        .zip(owns)
+        .zip(skipped)
+        .filter(|(_, skipped)| !skipped)
+        .map(|(((lane, ex), values), _)| {
+            let persist = ex
+                .persist
+                .iter_mut()
+                .map(|p| std::mem::replace(p, LeafPersist::new(None)))
+                .collect();
+            let done = ex.group_done(lane.res.expect("every lane ended"), values, persist);
+            (lane.g, done, lane.runs.max(1))
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn node_lane_copies_only_its_group_leaf_state() {
+        let persist: Vec<_> = (1..=6)
+            .map(|i| {
+                let mut p = LeafPersist::new(None);
+                p.proposal = Some(f64::from(i));
+                p
+            })
+            .collect();
+        let (start, lane) = node_persist(&persist, &[2, 3]);
+        assert_eq!(start, 2);
+        assert_eq!(lane, persist[2..4]);
+        assert!(node_persist(&persist, &[]).1.is_empty());
+    }
+}

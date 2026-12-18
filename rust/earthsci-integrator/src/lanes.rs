@@ -1651,3 +1651,409 @@ impl CellLanes {
         Some(col.map(|c| self.scatter(&c, cell, du)))
     }
 }
+
+// ---------------------------------------------------------------------------
+// Node rounds (D252).
+// ---------------------------------------------------------------------------
+
+/// The message of the error an evaluation returns in a lane's run of a node
+/// that has stopped (D252): the run's evaluation was collected to be served
+/// with the other lanes', so nothing it computes after it is kept.
+pub(crate) const STOPPED: &str = "a lock-step lane stopped at an evaluation to be served";
+
+/// A lane of a node round (D252): a group of a lock-step batch running one
+/// node of its child (or the limits at its substep) together with the other
+/// lanes at the same node. The driver runs the lane's node from its start
+/// again until a run makes no evaluation that has not been served: each run
+/// takes the columns served to the lane's earlier runs for the evaluations
+/// it makes again (the same requests, bit for bit), and its first
+/// evaluation that has none is collected and stops the run, which is then
+/// discarded. A loop that saved its state where an earlier run stopped
+/// ([`node_loop`]) resumes there, so a solve's passes are not run again.
+#[derive(Default)]
+pub(crate) struct NodeLane {
+    /// Every request served to the lane in this round, with its column, and
+    /// their positions by a hash of the request.
+    served: Vec<Served>,
+    index: HashMap<u64, Vec<usize>>,
+    /// The requests the current run collected.
+    pending: Vec<Request>,
+    /// Whether the current run collected its requests: every evaluation
+    /// after that fails at once with [`STOPPED`].
+    stopped: bool,
+    /// The states the lane's loops saved where a run stopped, by the loop's
+    /// number in the run, each with the effects made before it.
+    loops: HashMap<usize, (Box<dyn std::any::Any>, RunEffects)>,
+    /// The loop numbers the current run gave out.
+    next_loop: usize,
+    /// The side effects of this run, published only when the run is kept.
+    effects: RunEffects,
+    /// The evaluations the current run took from `served`.
+    hits: usize,
+    /// Where the columns served after the lane's last run start in
+    /// `served`, and whether the current run took one of them: a run that
+    /// stops without taking any made no progress.
+    fresh: usize,
+    progressed: bool,
+    /// The lane's runs in this round.
+    runs: usize,
+}
+
+/// The most evaluations a lane's run of a node may take from those served
+/// to its earlier runs before the lane runs the node alone (D252): a node
+/// whose evaluations depend on one another and that cannot resume where it
+/// stopped (a leaf of many steps, say) would otherwise run its start again
+/// for each of them.
+const NODE_RUN_HITS: usize = 32;
+
+/// Side effects published only when the node run is retained.
+#[derive(Clone)]
+enum RunEffect {
+    Process(&'static std::sync::atomic::AtomicU64, u64),
+    Profile(std::rc::Rc<dyn Fn()>),
+    Fault(std::rc::Rc<PendingFault>),
+}
+
+type RunEffects = Vec<RunEffect>;
+
+struct PendingFault {
+    slot: Arc<Mutex<Option<String>>>,
+    message: String,
+}
+
+/// The evaluations of node rounds (D252) served from a batched call, over
+/// the process: how the tests see the paths taken.
+pub static NODE_LANES_SERVED: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+/// The runs of a lane's node that stopped at an evaluation not yet served
+/// and were discarded (D252), over the process.
+pub static NODE_RUNS_STOPPED: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+thread_local! {
+    static NODE_RUN: std::cell::RefCell<Option<NodeLane>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// A hash of everything that makes a request's value (FNV-1a over its
+/// bits).
+fn request_hash(r: &Request) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut put = |x: u64| {
+        h ^= x;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    match &r.target {
+        Target::Leaf { ops, doc, cell } => {
+            put(Arc::as_ptr(ops) as usize as u64);
+            put(*doc as u64);
+            put(*cell as u64);
+        }
+        Target::Cells { lanes, cell } => {
+            put(Arc::as_ptr(lanes) as usize as u64);
+            cell.iter().for_each(|&c| put(c as u64));
+        }
+    }
+    put(r.t.to_bits());
+    put(r.fs.epoch());
+    r.p.iter()
+        .chain(&r.u)
+        .chain(&r.aux)
+        .for_each(|x| put(x.to_bits()));
+    h
+}
+
+impl NodeLane {
+    /// Starts a run of the lane's node: nothing collected, no loop numbers
+    /// given out, no effects.
+    fn begin(&mut self) {
+        self.pending.clear();
+        self.stopped = false;
+        self.next_loop = 0;
+        self.effects.clear();
+        self.hits = 0;
+        self.progressed = false;
+        self.runs += 1;
+    }
+
+    /// The column served for `r`, if any, and whether it was served after
+    /// the lane's last run.
+    fn lookup(&self, r: &Request, h: u64) -> Option<(&Result<Vec<f64>, String>, bool)> {
+        self.index
+            .get(&h)?
+            .iter()
+            .find(|&&k| same_request(&self.served[k].0, r))
+            .map(|&k| (&self.served[k].1, k >= self.fresh))
+    }
+
+    /// Whether the lane's next run of the node is to be made alone: its
+    /// last run took more than [`NODE_RUN_HITS`] served evaluations again,
+    /// or stopped without taking any of those served after the run before
+    /// it (its requests are not made again the same, bit for bit).
+    pub(crate) fn run_alone(&self) -> bool {
+        self.hits > NODE_RUN_HITS || (self.stopped && self.runs > 1 && !self.progressed)
+    }
+
+    /// Whether the run that just ended stopped at an evaluation.
+    pub(crate) fn stopped(&self) -> bool {
+        self.stopped
+    }
+
+    /// Takes the requests the run collected.
+    fn take_pending(&mut self) -> Vec<Request> {
+        std::mem::take(&mut self.pending)
+    }
+
+    /// Adds a served request and its column.
+    fn serve(&mut self, r: Request, col: Result<Vec<f64>, String>) {
+        let h = request_hash(&r);
+        self.index.entry(h).or_default().push(self.served.len());
+        self.served.push((r, col));
+    }
+
+    /// Publishes the effects of a kept run.
+    fn commit(&mut self) {
+        for effect in self.effects.drain(..) {
+            match effect {
+                RunEffect::Process(c, n) => {
+                    c.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+                }
+                RunEffect::Profile(update) => update(),
+                RunEffect::Fault(fault) => {
+                    fault
+                        .slot
+                        .lock()
+                        .expect("fault")
+                        .get_or_insert_with(|| fault.message.clone());
+                }
+            }
+        }
+    }
+
+    /// Runs `f` as one run of the lane's node: the run is kept when it
+    /// made no evaluation that had not been served ([`NodeLane::stopped`]
+    /// is false after), and its effects are then published.
+    pub(crate) fn run<R>(&mut self, f: impl FnOnce() -> R) -> R {
+        struct Back<'a>(&'a mut NodeLane);
+        impl Drop for Back<'_> {
+            fn drop(&mut self) {
+                if let Some(nl) = NODE_RUN.with(|n| n.borrow_mut().take()) {
+                    *self.0 = nl;
+                }
+            }
+        }
+        self.begin();
+        let me = std::mem::take(self);
+        NODE_RUN.with(|n| {
+            let mut n = n.borrow_mut();
+            assert!(n.is_none(), "a node round inside another");
+            *n = Some(me);
+        });
+        let back = Back(self);
+        let r = f();
+        drop(back);
+        if self.stopped {
+            NODE_RUNS_STOPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        } else {
+            self.commit();
+        }
+        r
+    }
+}
+
+/// In a lane's run of a node round, whether the run has stopped at an
+/// evaluation (every evaluation then fails with [`STOPPED`]); `None` outside
+/// a node round.
+pub(crate) fn node_stopped() -> Option<bool> {
+    NODE_RUN.with(|n| n.borrow().as_ref().map(|nl| nl.stopped))
+}
+
+/// Adds `n` to the process counter `c`, or, in a lane's run of a node
+/// round, buffers the increment until the run is kept (D252).
+pub(crate) fn count(c: &'static std::sync::atomic::AtomicU64, n: u64) {
+    let kept = NODE_RUN.with(|r| match r.borrow_mut().as_mut() {
+        Some(nl) => {
+            nl.effects.push(RunEffect::Process(c, n));
+            true
+        }
+        None => false,
+    });
+    if !kept {
+        c.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Applies a node profile update once the run is kept, or immediately
+/// outside a node round.
+pub(crate) fn profile_update(update: impl Fn() + 'static) {
+    if node_stopped().is_some() {
+        NODE_RUN.with(|r| {
+            if let Some(nl) = r.borrow_mut().as_mut() {
+                nl.effects
+                    .push(RunEffect::Profile(std::rc::Rc::new(update)));
+            }
+        });
+    } else {
+        update();
+    }
+}
+
+/// Stages a first fault so a retained run can publish it. A pause has
+/// already marked the run as stopped and carries no diagnostic.
+pub(crate) fn record_fault(slot: &Arc<Mutex<Option<String>>>, fault: impl FnOnce() -> String) {
+    NODE_RUN.with(|r| match r.borrow_mut().as_mut() {
+        Some(nl) => {
+            if !nl.stopped && pending_fault(nl, slot).is_none() {
+                nl.effects
+                    .push(RunEffect::Fault(std::rc::Rc::new(PendingFault {
+                        slot: Arc::clone(slot),
+                        message: fault(),
+                    })));
+            }
+        }
+        None => {
+            slot.lock().expect("fault").get_or_insert_with(fault);
+        }
+    });
+}
+
+fn pending_fault<'a>(lane: &'a NodeLane, slot: &Arc<Mutex<Option<String>>>) -> Option<&'a str> {
+    lane.effects.iter().find_map(|effect| match effect {
+        RunEffect::Fault(fault) if Arc::ptr_eq(&fault.slot, slot) => Some(fault.message.as_str()),
+        _ => None,
+    })
+}
+
+/// A retained fault, or the current run's first fault for its error message.
+pub(crate) fn fault(slot: &Arc<Mutex<Option<String>>>) -> Option<String> {
+    slot.lock().expect("fault").clone().or_else(|| {
+        NODE_RUN.with(|r| {
+            let run = r.borrow();
+            pending_fault(run.as_ref()?, slot).map(str::to_owned)
+        })
+    })
+}
+
+/// The number of effects recorded at the start of a resumable pass.
+pub(crate) fn node_effect_checkpoint() -> usize {
+    NODE_RUN.with(|n| n.borrow().as_ref().map_or(0, |nl| nl.effects.len()))
+}
+
+/// In a lane's run of a node round, a loop that can resume where an
+/// earlier run of the lane stopped (D252): its number in the run and, when
+/// an earlier run stopped inside it and saved its state there
+/// ([`node_loop_save`]), that state; the run's effects are then those made
+/// before it. `None` outside a node round. A loop's state must hold
+/// everything the loop has changed since it started, so that resuming
+/// from it is the run the loop would have made.
+pub(crate) fn node_loop<S: Clone + 'static>() -> Option<(usize, Option<S>)> {
+    NODE_RUN.with(|n| {
+        let mut n = n.borrow_mut();
+        let nl = n.as_mut()?;
+        let id = nl.next_loop;
+        nl.next_loop += 1;
+        let saved = nl.loops.get(&id).and_then(|(s, effects)| {
+            let s = s.downcast_ref::<S>()?.clone();
+            Some((s, effects.clone()))
+        });
+        Some((
+            id,
+            saved.map(|(s, effects)| {
+                nl.effects = effects;
+                s
+            }),
+        ))
+    })
+}
+
+/// Saves the state `s` of loop `id` ([`node_loop`]) for the next run of
+/// the lane when the current run has stopped at an evaluation.
+pub(crate) fn node_loop_save<S: 'static>(id: usize, effect_checkpoint: usize, s: S) {
+    NODE_RUN.with(|n| {
+        if let Some(nl) = n.borrow_mut().as_mut().filter(|nl| nl.stopped) {
+            let effects = nl.effects[..effect_checkpoint].to_vec();
+            nl.loops.insert(id, (Box::new(s), effects));
+        }
+    });
+}
+
+/// Serves the requests the lanes of a node round collected (`pending`, by
+/// lane), one lane-program call per document, forcing set and parameter
+/// vector, and hands each lane its columns.
+pub(crate) fn serve_node_round(lanes: &mut [&mut NodeLane]) {
+    let mut pending: Vec<(usize, Request)> = Vec::new();
+    for (l, nl) in lanes.iter_mut().enumerate() {
+        pending.extend(nl.take_pending().into_iter().map(|r| (l, r)));
+    }
+    if pending.is_empty() {
+        return;
+    }
+    crate::profile::round(lanes.len());
+    let res = serve_requests(&pending);
+    for nl in lanes.iter_mut() {
+        nl.fresh = nl.served.len();
+    }
+    for ((l, r), col) in pending.into_iter().zip(res) {
+        lanes[l].serve(r, col);
+    }
+}
+
+impl CellLanes {
+    /// In a lane's run of a node round (D252): the evaluation of the
+    /// document at the cells `cells` (`[D, n]`, each one cell's indices on
+    /// the lane sets) with the program-layout state `u`, parameters `p`,
+    /// time `t` and forcing set `fs`. `None` outside a node round;
+    /// `Some(Ok(true))` when every cell's column was served, written into
+    /// `du` (whole-domain layout); `Some(Ok(false))` when one was served a
+    /// failure, so the caller evaluates the cells as it does alone; and an
+    /// error ([`STOPPED`]) when the run has stopped, or stops here because
+    /// some cell's evaluation is collected.
+    pub(crate) fn node_eval(
+        self: &Arc<Self>,
+        u: &[f64],
+        p: &[f64],
+        t: f64,
+        fs: &earthsci_ast::ForcingSet,
+        cells: &[i32],
+        du: &mut [f64],
+    ) -> Option<Result<bool, String>> {
+        let d = self.extents.len();
+        NODE_RUN.with(|n| {
+            let mut n = n.borrow_mut();
+            let nl = n.as_mut()?;
+            if nl.stopped {
+                return Some(Err(STOPPED.to_string()));
+            }
+            let mut cols: Vec<Option<Vec<f64>>> = Vec::new();
+            let mut missing = Vec::new();
+            let mut fresh = false;
+            for cell in cells.chunks_exact(d.max(1)) {
+                let r = self.request(u, p, t, fs, cell);
+                let h = request_hash(&r);
+                match nl.lookup(&r, h) {
+                    Some((Ok(col), new)) => {
+                        fresh |= new;
+                        cols.push(Some(col.clone()));
+                    }
+                    Some((Err(_), _)) => return Some(Ok(false)),
+                    None => {
+                        cols.push(None);
+                        missing.push(r);
+                    }
+                }
+            }
+            nl.progressed |= fresh;
+            if !missing.is_empty() {
+                nl.pending.extend(missing);
+                nl.stopped = true;
+                return Some(Err(STOPPED.to_string()));
+            }
+            nl.hits += 1;
+            NODE_LANES_SERVED.fetch_add(cols.len(), std::sync::atomic::Ordering::Relaxed);
+            for (cell, col) in cells.chunks_exact(d.max(1)).zip(cols) {
+                self.scatter(&col.expect("served"), cell, du);
+            }
+            Some(Ok(true))
+        })
+    }
+}

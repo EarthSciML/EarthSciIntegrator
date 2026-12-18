@@ -54,11 +54,15 @@ fn profiled(
         spec.set_lanes(n);
         spec.set_min_lockstep_lanes(2);
     }
+    profile_forward(&spec)
+}
+
+fn profile_forward(spec: &RunSpec<f64>) -> (ForwardRun<f64>, Value) {
     profile::reset();
     profile::set_enabled(true);
     let run = spec.forward_with_history(&spec.u0(), &spec.problem.p);
     profile::set_enabled(false);
-    let run = run.unwrap_or_else(|e| panic!("{}: forward: {e}", dir.display()));
+    let run = run.expect("profiled forward run");
     (run, profile::report())
 }
 
@@ -153,16 +157,19 @@ fn lockstep_inputs(n: usize) -> PathBuf {
                 "u": {"type": "unknown", "shape": ["cell"],
                       "default": (0..n).map(|i| 1.0 + 0.05 * i as f64).collect::<Vec<_>>()},
                 "v": {"type": "unknown", "shape": ["cell"], "default": 0.2},
-                "r": {"type": "parameter", "shape": ["cell"], "default": r}
+                "r": {"type": "parameter", "shape": ["cell"], "default": r},
+                "rate_scale": {"type": "parameter", "default": 1.0},
+                "rate": {"type": "unknown", "shape": ["cell"]}
             },
             "equations": [
+                {"lhs": "rate", "rhs": faq(json!({"op": "*", "args": ["rate_scale", idx("r")]}))},
                 {"lhs": {"op": "D", "args": ["u"], "wrt": "t"},
                  "rhs": faq(json!({"op": "+", "args": [
-                    {"op": "*", "args": [{"op": "-", "args": [idx("r")]}, diff]},
+                    {"op": "*", "args": [{"op": "-", "args": [idx("rate")]}, diff]},
                     {"op": "/", "args": ["t", 100]}]}))},
                 {"lhs": {"op": "D", "args": ["v"], "wrt": "t"},
                  "rhs": faq(json!({"op": "-", "args": [
-                    {"op": "*", "args": [idx("r"), diff]},
+                    {"op": "*", "args": [idx("rate"), diff]},
                     {"op": "/", "args": [{"op": "*", "args": [idx("v"), idx("v")]}, 2]}]}))}
             ]
         }},
@@ -444,6 +451,27 @@ fn profile_counts() {
 
     overlapping_profiles(sub);
 
+    // A node round replays a solve and a leaf. Discarded runs must not
+    // inflate logical invocations, iterations or group progress.
+    let rc = fixtures()
+        .join("toy_subcycle_groups")
+        .join("limits.run.json");
+    let spec = build_spec(&rc, &scratch("lockstep_nodes"));
+    spec.set_lanes(8);
+    spec.set_min_lockstep_lanes(2);
+    spec.set_threads(1);
+    let (alone, ra) = profile_forward(&spec);
+    spec.set_lockstep_nodes(true);
+    let (batched, rb) = profile_forward(&spec);
+    agrees_with_tape(&alone, &ra, "nodes alone", None);
+    agrees_with_tape(&batched, &rb, "node rounds", None);
+    assert_eq!(ra["solves"], rb["solves"]);
+    assert_eq!(ra["leaves"], rb["leaves"]);
+    let sa = row(&ra, "subcycles", "root/groups");
+    let sb = row(&rb, "subcycles", "root/groups");
+    assert_eq!(sa["substeps_by_group"], sb["substeps_by_group"]);
+    assert!(sb["rounds"].as_u64().unwrap() > 0);
+
     // Lock-step batches (D232) count the leaves' work as the groups run
     // alone do.
     let rc = lockstep_inputs(6);
@@ -481,6 +509,45 @@ fn profile_counts() {
         .unwrap()
         .iter()
         .any(|d| d["at"] == "lanes"));
+
+    // The first node-round reader computes the kept array. The result and
+    // its evaluation count survive when that lane's execution is replayed.
+    let mut config: Value = serde_json::from_slice(&std::fs::read(&rc).unwrap()).unwrap();
+    let child = &mut config["schedule"]["sequence"][0]["subcycle"];
+    *child = json!({"subcycle": child.take(), "n": 1});
+    let node_rc = rc.with_file_name("kept_nodes.run.json");
+    std::fs::write(&node_rc, serde_json::to_vec(&config).unwrap()).unwrap();
+    let mut spec = build_spec(&node_rc, &scratch("lockstep_kept"));
+    // Loading validates the RHS at the default parameter values.
+    let scale = spec
+        .problem
+        .param_names
+        .iter()
+        .position(|name| name == "Box.rate_scale")
+        .unwrap();
+    spec.problem.p[scale] = 0.75;
+    spec.set_lanes(64);
+    spec.set_min_lockstep_lanes(2);
+    spec.set_lockstep_nodes(true);
+    let served =
+        earthsci_integrator::lanes::NODE_LANES_SERVED.load(std::sync::atomic::Ordering::Relaxed);
+    let (replayed, report) = profile_forward(&spec);
+    assert!(
+        earthsci_integrator::lanes::NODE_LANES_SERVED.load(std::sync::atomic::Ordering::Relaxed)
+            > served
+    );
+    spec.set_lanes(1);
+    let serial = spec
+        .forward_with_history(&spec.u0(), &spec.problem.p)
+        .unwrap();
+    assert_eq!(replayed.outputs, serial.outputs);
+    let kept = report["documents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["document"] == "kept" && d["at"] == "domain")
+        .expect("the kept array evaluation is profiled");
+    assert_eq!(kept["evaluations"], json!(1));
 
     // Run the same Rosenbrock leaf over independent cells, both on the caller
     // and through pooled lane workers.

@@ -58,7 +58,7 @@ function restrict_info(info::AlgebraicInfo, keep::Set{Int})
     F = info.frozen
     if F isa FrozenDocs && !isempty(F.points)
         pts = NTuple{3, Int}[(s, pos[r], pos[c]) for (s, r, c) in F.points if pos[r] > 0 && pos[c] > 0]
-        F = FrozenDocs(F.names, F.resid, F.jac, F.nf, F.tolf, F.fdofs, pts, F.gives_residual)
+        F = FrozenDocs(F.names, F.resid, F.jac, F.nf, F.tolf, F.fdofs, pts, F.gives_residual, F.observeds)
     end
     return AlgebraicInfo(
         info.dofs[sel], info.names[sel], info.lower[sel], info.upper[sel], F, blocks, info.doc, info.extents,
