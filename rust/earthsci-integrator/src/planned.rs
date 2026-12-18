@@ -6388,7 +6388,9 @@ mod tests {
 #[cfg(feature = "xla")]
 mod xla_lowering {
     use super::*;
-    use crate::xla_step::{HeldLowering, LagLowering, MapLowering, OpLowering, SampleLowering};
+    use crate::xla_step::{
+        ForcingSlice, HeldLowering, LagLowering, MapLowering, OpLowering, SampleLowering,
+    };
     use earthsci_ast::simulate_array::tape::xla_emit::{ForcingBlock, StateBinding};
 
     /// Each held observed's offset in the operator's held-values vector,
@@ -6481,11 +6483,14 @@ mod xla_lowering {
                     let ordered = frag.col_major() || shape.iter().filter(|&&n| n > 1).count() <= 1;
                     let h = held.filter(|_| arrays);
                     if let Some(i) = h.and_then(|h| h.names.iter().position(|n| *n == f)) {
-                        if !ordered {
-                            return Err(format!("its document loads the held array {f} row-major"));
-                        }
                         let len = h.expect("a held document").slots[i].1;
-                        forcing.push((hoffs[i], len, off));
+                        forcing.push(ForcingSlice {
+                            src: hoffs[i],
+                            len,
+                            dst: off,
+                            row_major_shape: (!ordered)
+                                .then(|| shape.iter().map(|&n| n as i64).collect()),
+                        });
                         continue;
                     }
                     if slots[k].kind != SlotKind::ArrayParameter

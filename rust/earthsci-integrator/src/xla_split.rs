@@ -50,7 +50,7 @@
 
 use super::lowered::{
     du_region, emit_doc, emit_slots, forcing_input, place, placeholder, pred, sum_ops, xe,
-    zero_slot, FaultFrame, OpLowering,
+    zero_slot, FaultFrame, ForcingSlice, OpLowering,
 };
 use super::lowered::{HeldLowering, MapLowering, SampleLowering};
 use super::{refuse, LoweredMap, LoweredSplit};
@@ -156,10 +156,9 @@ struct SubOp {
     full: bool,
     /// The held arrays it loads as forcing: from the held values, placed
     /// once per stage (`site`, its index among the loop's hoisted forcing
-    /// inputs), and from the lagged values, placed per substep; each
-    /// `(offset in its source, length, offset in the forcing)`.
-    held_forcing: Vec<(usize, usize, usize)>,
-    lag_forcing: Vec<(usize, usize, usize)>,
+    /// inputs), and from the lagged values, placed per substep.
+    held_forcing: Vec<ForcingSlice>,
+    lag_forcing: Vec<ForcingSlice>,
     site: Option<usize>,
     /// The held operator whose held values it reads.
     held_src: Option<usize>,
@@ -388,10 +387,13 @@ impl FastLayout {
         }
         let mut held_forcing = Vec::new();
         let mut lag_forcing = Vec::new();
-        for &(ho, n, fo) in &op.forcing {
-            match in_lag(ho, n)? {
-                Some(lo) => lag_forcing.push((lo, n, fo)),
-                None => held_forcing.push((ho, n, fo)),
+        for mut piece in op.forcing.iter().cloned() {
+            match in_lag(piece.src, piece.len)? {
+                Some(lo) => {
+                    piece.src = lo;
+                    lag_forcing.push(piece);
+                }
+                None => held_forcing.push(piece),
             }
         }
         if !held_forcing.is_empty() && held_src.is_none() {

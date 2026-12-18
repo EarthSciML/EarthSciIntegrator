@@ -128,8 +128,11 @@ struct PlanDocument
     # program does not take.
     f!::Any
     prob::Any
-    # Source of this build, retained for a dual evaluator with live buffers.
+    # Source of this build, retained for rebuilds. Projection pushdown needs
+    # the original document, before flattening.
     flat::EarthSciAST.FlattenedSystem
+    source::Union{Nothing, EarthSciAST.EsmFile}
+    load_passes::Tuple
     fpnames::Vector{Symbol}
     fpidx::Vector{Int}
     # For a document that reads data: its problem built again with a live
@@ -144,7 +147,7 @@ end
 _with(d::PlanDocument; path = d.path, perm = d.perm, pidx = d.pidx, array_inputs = d.array_inputs, held = d.held, fpidx = d.fpidx, builds = d.builds) =
     PlanDocument(
     String(path), d.prog, d.nslots, perm, pidx, array_inputs, d.slots, d.u0, d.threads, d.pool, d.lock, held,
-    d.f!, d.prob, d.flat, d.fpnames, fpidx, d.dataprob, builds
+    d.f!, d.prob, d.flat, d.source, d.load_passes, d.fpnames, fpidx, d.dataprob, builds
 )
 
 struct SplitSamples
@@ -223,26 +226,29 @@ switches and the tally the build adds to (D249). A build failure is a
 [`ConfigError`](@ref) naming the operator and the document.
 """
 function build_plan_document(
-        path::AbstractString, opname::AbstractString, tspan; builds::PassBuilds, json = nothing, flat = nothing,
+        path::AbstractString, opname::AbstractString, tspan; builds::PassBuilds, json = nothing, parsed = nothing,
         arrays = false, threads::Int = 1
     )
     # `json` holds verified source for a deferred build or a document the
     # runtime rewrote to include its switching surfaces (spec/methods.md §16.2);
-    # `flat` the document at `path` already loaded and flattened.
-    if flat === nothing
-        flat = with_plan_document_error(path, opname) do
-            EarthSciAST.flatten(json === nothing ? EarthSciAST.load_path(path) : EarthSciAST.load_string(json))
+    # `parsed` holds the document at `path` and its flattened form.
+    if parsed === nothing
+        parsed = with_plan_document_error(path, opname) do
+            loaded = json === nothing ? EarthSciAST.load_path(path) : EarthSciAST.load_string(json)
+            loaded, EarthSciAST.flatten(loaded)
         end
     end
+    file, flat = parsed
+    source = get(builds.switches, "projection_pushdown", false) ? file : nothing
     # The plan stores documents behind the PlanDocument interface. Compile the
     # native program build when it runs, so inferring the plan does not infer
     # every EarthSciAST build path the plan could take.
-    return Base.inferencebarrier(build_flat_document)(path, opname, tspan, flat, arrays, threads, builds)::PlanDocument
+    return Base.inferencebarrier(build_flat_document)(path, opname, tspan, flat, source, arrays, threads, builds)::PlanDocument
 end
 
 """[`build_plan_document`](@ref) of the document at `path`, loaded and flattened as `flat`."""
 function build_flat_document(
-        path::AbstractString, opname::AbstractString, tspan, flat, arrays::Bool, threads::Int, builds::PassBuilds
+        path::AbstractString, opname::AbstractString, tspan, flat, source, arrays::Bool, threads::Int, builds::PassBuilds
     )
     # A document whose `ic` equations read one of its data-fed parameters
     # (spec/plan.md §6.3) is built twice: EarthSciAST's `rhs_program` cannot
@@ -250,22 +256,24 @@ function build_flat_document(
     # `ic` equations and the initial state from the document as written. An
     # unknown the document gives no starting value starts from NaN: a run
     # supplies it (D218, D229).
-    prob, prog, u0 = with_plan_document_error(path, opname) do
+    input = source === nothing ? flat : source
+    prob, prog, u0, load_passes = with_plan_document_error(path, opname) do
         if ic_reads(flat, Set(fed_parameters(flat)))
-            full = build_problem(builds, flat, tspan; fill = NaN, compiler = :native)
-            src, ic_u0 = without_ic(flat, full)
+            full = build_problem(builds, input, tspan; fill = NaN, compiler = :native)
+            src, ic_u0 = without_ic(flat, full; source)
             pp = build_problem(
                 builds, src, tspan; fill = NaN, compiler = :native, u0 = ic_u0, program_build = true,
                 runtime_array_parameters = arrays
             )
             Dict(String(k) => Int(v) for (k, v) in pp.var_map) == Dict(String(k) => Int(v) for (k, v) in full.var_map) ||
                 error("its two builds lay out the states differently")
-            pp, EarthSciAST.rhs_program(pp), full.u0
+            reports = (EarthSciAST.compiler_report(full).passes, EarthSciAST.compiler_report(pp).passes)
+            pp, EarthSciAST.rhs_program(pp), full.u0, reports
         else
             prob = build_problem(
-                builds, flat, tspan; fill = NaN, compiler = :native, program_build = true, runtime_array_parameters = arrays
+                builds, input, tspan; fill = NaN, compiler = :native, program_build = true, runtime_array_parameters = arrays
             )
-            prob, EarthSciAST.rhs_program(prob), prob.u0
+            prob, EarthSciAST.rhs_program(prob), prob.u0, (EarthSciAST.compiler_report(prob).passes,)
         end
     end
     nslots = EarthSciAST.n_states(prog)
@@ -293,7 +301,7 @@ function build_flat_document(
     fpnames = prob.p isa NamedTuple ? collect(Symbol, keys(prob.p)) : Symbol[]
     return PlanDocument(
         String(path), prog, nslots, Int[], Int[], ArrayInputs(), slots, Float64.(u0), threads, DocWorkspace[w], ReentrantLock(), nothing,
-        prob.f!, prob, flat, fpnames, Int[], Ref{Any}(nothing), builds
+        prob.f!, prob, flat, source, load_passes, fpnames, Int[], Ref{Any}(nothing), builds
     )
 end
 
@@ -455,8 +463,8 @@ function evaluate_generic(f, d::PlanDocument, u, p, t, fs = nothing)
             arrays = Dict{String, Any}(s.name => reshape(copy(b), Tuple(s.shape)) for (s, b) in zip(fs.slots, fs.bufs))
             # Initialization already ran when the plan was built. Replay supplies
             # the state explicitly, including at a later forcing epoch.
-            flat, ic_u0 = without_ic(d.flat, d.prob)
-            prob = build_problem(d.builds, flat, d.prob.tspan; compiler = :native, param_arrays = arrays, u0 = ic_u0)
+            input, ic_u0 = without_ic(d.flat, d.prob; source = d.source)
+            prob = build_problem(d.builds, input, d.prob.tspan; compiler = :native, param_arrays = arrays, u0 = ic_u0)
             Dict(String(k) => Int(v) for (k, v) in prob.var_map) == Dict(String(k) => Int(v) for (k, v) in d.prob.var_map) ||
                 error("$(basename(d.path)): its build with live forcing buffers lays out the states differently")
             at = Dict(n => i for (i, n) in enumerate(d.fpnames))
@@ -1544,9 +1552,9 @@ function resolve_baked_defaults!(baked, pending, tspan, name = nothing)
     for i in reverse(eachindex(pending))
         d, candidates = pending[i]
         (name === nothing || name in candidates) || continue
-        flat, u0 = without_ic(d.flat, d.prob)
+        input, u0 = without_ic(d.flat, d.prob; source = d.source)
         prob = build_problem(
-            d.builds, flat, tspan; fill = NaN, u0, compiler = :native,
+            d.builds, input, tspan; fill = NaN, u0, compiler = :native,
             program_build = true, runtime_array_parameters = true
         )
         record_baked_defaults!(baked, d, candidates, EarthSciAST.parameter_classes(prob))
@@ -1665,7 +1673,7 @@ function plan_problem(
         d = get!(() -> build_plan_document(path, op, tspan; builds, arrays, threads = workers), cache, (key, tspan))
         # Built for another plan with the same switches: its passes count
         # among this plan's documents too.
-        d.builds === builds || _tally!(builds, EarthSciAST.compiler_report(d.prob).passes)
+        d.builds === builds || foreach(records -> _tally!(builds, records), d.load_passes)
         return _with(d; path, builds)
     end
     docs = Dict{Tuple{String, String}, PlanDocument}()
@@ -1711,20 +1719,21 @@ function plan_problem(
             # Keep the verified source so that derivatives still work after a
             # temporary plan directory is removed.
             src = String(bytes)
-            flat = with_plan_document_error(path, n) do
-                EarthSciAST.flatten(EarthSciAST.load_string(src; base_path = dirname(abspath(path))))
+            parsed = with_plan_document_error(path, n) do
+                loaded = EarthSciAST.load_string(src; base_path = dirname(abspath(path)))
+                loaded, EarthSciAST.flatten(loaded)
             end
             defer = with_plan_document_error(path, n) do
                 rhsjson, found = discover_rhs(n)
                 early_switching[n] = (isempty(found) ? nothing : rhsjson, found)
-                isempty(found) && deferable_jacobian(flat, rhs[n], entry)
+                isempty(found) && deferable_jacobian(last(parsed), rhs[n], entry)
             end
             if defer
                 deferred[n] = (path, src)
                 return nothing
             end
             # Built now, from the document the check loaded.
-            return docs[(n, "jacobian")] = build_plan_document(path, n, tspan; builds, flat, arrays)
+            return docs[(n, "jacobian")] = build_plan_document(path, n, tspan; builds, parsed, arrays)
         end
         return doc(n, "jacobian")
     end

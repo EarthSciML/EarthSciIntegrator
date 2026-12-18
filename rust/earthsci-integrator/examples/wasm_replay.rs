@@ -120,7 +120,9 @@ pub unsafe extern "C" fn esi_add_file(
 /// Loads the plan from the files added, and drops them. `options` is a JSON
 /// object with the run-time options `lanes`, `min_lockstep_lanes` and
 /// `passes`, as in `run_plan --lanes`, `--min-lockstep-lanes` and
-/// `--passes`. When `passes` is set, the host logs the pass summary.
+/// `--passes`. This runner cannot enable `projection_pushdown` on WebAssembly.
+/// Invalid pass options leave the uploaded files available for a retry.
+/// When `passes` is set, the host logs the pass summary.
 /// The run has one thread.
 ///
 /// # Safety
@@ -140,6 +142,9 @@ pub unsafe extern "C" fn esi_load(options: *mut u8, options_len: usize) -> i32 {
                 .ok_or("passes: expected a string of pass switches")?;
             data.passes =
                 earthsci_ast::PassSwitches::parse(text).map_err(|e| format!("passes: {e}"))?;
+            if matches!(data.passes.is_on("projection_pushdown"), Ok(true)) {
+                return Err("passes: projection_pushdown=on is unavailable on WebAssembly".into());
+            }
         }
         let files = STATE.with(|s| std::mem::take(&mut s.borrow_mut().files));
         let lp = load_plan_files_with_array_inputs_and_options::<f64>(&files, &data)
@@ -237,6 +242,41 @@ mod tests {
     use super::*;
     use earthsci_integrator::planned::load_plan_with_array_inputs;
     use std::path::Path;
+
+    #[test]
+    fn unsupported_projection_pushdown_keeps_files_for_retry() {
+        fn load(options: &[u8]) -> i32 {
+            let ptr = esi_alloc(options.len());
+            unsafe {
+                std::ptr::copy_nonoverlapping(options.as_ptr(), ptr, options.len());
+                esi_load(ptr, options.len())
+            }
+        }
+
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/conformance/plans/fixtures/toy_advection_reaction/strang.golden");
+        let mut files = BTreeMap::from([(
+            "plan.json".into(),
+            std::fs::read(dir.join("plan.json")).unwrap(),
+        )]);
+        for entry in std::fs::read_dir(dir.join("derived")).unwrap() {
+            let entry = entry.unwrap();
+            let path = format!("derived/{}", entry.file_name().to_str().unwrap());
+            files.insert(path, std::fs::read(entry.path()).unwrap());
+        }
+        STATE.with(|s| s.borrow_mut().files = files);
+
+        assert_eq!(load(br#"{"passes":"projection_pushdown=on"}"#), 1);
+        STATE.with(|s| {
+            let state = s.borrow();
+            assert_eq!(
+                state.answer,
+                b"passes: projection_pushdown=on is unavailable on WebAssembly"
+            );
+        });
+        let code = load(br#"{"passes":"projection_pushdown=off"}"#);
+        STATE.with(|s| assert_eq!(code, 0, "{}", String::from_utf8_lossy(&s.borrow().answer)));
+    }
 
     #[test]
     fn an_unprepared_run_keeps_the_plan_and_array_overrides() {

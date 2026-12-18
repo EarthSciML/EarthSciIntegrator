@@ -1092,7 +1092,9 @@ pub fn run_host(
 }
 
 #[cfg(feature = "xla")]
-pub(crate) use lowered::{HeldLowering, LagLowering, MapLowering, OpLowering, SampleLowering};
+pub(crate) use lowered::{
+    ForcingSlice, HeldLowering, LagLowering, MapLowering, OpLowering, SampleLowering,
+};
 #[cfg(feature = "xla")]
 #[path = "xla_split.rs"]
 mod xla_split;
@@ -1136,13 +1138,22 @@ mod lowered {
         /// `(canonical start, program offset, length)` of what the operator
         /// adds into the model's tendency.
         pub writes: Vec<(usize, usize, usize)>,
-        /// Held arrays it loads as forcing: `(offset in the held values,
-        /// length, offset in its forcing input)`.
-        pub forcing: Vec<(usize, usize, usize)>,
+        /// Held arrays it loads as forcing.
+        pub forcing: Vec<ForcingSlice>,
         /// The forcing input before the held arrays are placed in it: the
         /// forcing that is constant over the run, zero elsewhere.
         pub forcing_base: Vec<f64>,
         pub zero_len: usize,
+    }
+
+    /// A held array copied from the held (or lagged) values into forcing.
+    #[derive(Clone)]
+    pub(crate) struct ForcingSlice {
+        pub src: usize,
+        pub len: usize,
+        pub dst: usize,
+        /// Shape of an array the fragment reads in row-major order.
+        pub row_major_shape: Option<Vec<i64>>,
     }
 
     impl OpLowering {
@@ -1220,13 +1231,12 @@ mod lowered {
             .map_err(xe)
     }
 
-    /// `op`'s forcing input: its constant base with each `(offset in src,
-    /// length, offset in the forcing)` of `pieces` placed from `src`;
+    /// `op`'s forcing input: its constant base with `pieces` placed from `src`;
     /// `None` when its document loads no forcing.
     pub(crate) fn forcing_input(
         b: &XlaBuilder,
         op: &OpLowering,
-        pieces: &[(usize, usize, usize)],
+        pieces: &[ForcingSlice],
         src: &XlaOp,
     ) -> Result<Option<XlaOp>, String> {
         let Some(len) = op.fragment().forcing_len() else {
@@ -1242,19 +1252,29 @@ mod lowered {
         Ok(Some(place(b, base, pieces, src)?))
     }
 
-    /// `f` with each `(offset in src, length, offset in f)` of `pieces`
-    /// set from `src`.
+    /// `f` with each held array placed from `src` in the fragment's order.
     pub(crate) fn place(
         b: &XlaBuilder,
         mut f: XlaOp,
-        pieces: &[(usize, usize, usize)],
+        pieces: &[ForcingSlice],
         src: &XlaOp,
     ) -> Result<XlaOp, String> {
-        for &(ho, n, fo) in pieces {
-            let v = src
-                .slice_in_dim1(ho as i64, (ho + n) as i64, 0)
+        for piece in pieces {
+            let mut v = src
+                .slice_in_dim1(piece.src as i64, (piece.src + piece.len) as i64, 0)
                 .map_err(xe)?;
-            let at = b.c0(fo as i32).map_err(xe)?;
+            if let Some(shape) = &piece.row_major_shape {
+                // Reshape the column-major vector as a row-major array with
+                // reversed axes, then restore the document's axis order.
+                let reversed_shape: Vec<_> = shape.iter().rev().copied().collect();
+                let reversed_axes: Vec<_> = (0..shape.len() as i64).rev().collect();
+                v = v
+                    .reshape(&reversed_shape)
+                    .and_then(|v| v.transpose(&reversed_axes))
+                    .and_then(|v| v.reshape(&[piece.len as i64]))
+                    .map_err(xe)?;
+            }
+            let at = b.c0(piece.dst as i32).map_err(xe)?;
             f = f.dynamic_update_slice(&v, &[at]).map_err(xe)?;
         }
         Ok(f)

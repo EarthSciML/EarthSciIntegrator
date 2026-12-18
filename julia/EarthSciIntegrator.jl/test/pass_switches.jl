@@ -59,6 +59,22 @@ using Test
         @test again.documents == o.documents && row(again, "interning").documents == 0
     end
 
+    @testset "projection pushdown reaches each derived document" begin
+        pp = plan_problem(dir; passes = "projection_pushdown=on", eager_jacobians = true)
+        summary = pass_summary(pp)
+        projection = only(r for r in summary.passes if r.name == "projection_pushdown")
+        @test projection.on && projection.documents == summary.documents >= 2
+    end
+
+    @testset "scoped lanes are cached per switches" begin
+        cache = Dict()
+        default = plan_problem(dir; cache).prob.operators["reaction"].rhs
+        switched = plan_problem(dir; cache, passes = "interning=off").prob.operators["reaction"].rhs
+        lanes = ESI.lane_program(default, ["cell"], 2)
+        @test ESI.lane_program(switched, ["cell"], 2) !== lanes
+        @test ESI.lane_program(default, ["cell"], 2) === lanes
+    end
+
     @testset "an unknown pass name is refused, never ignored" begin
         err = try
             plan_problem(dir; passes = "fuse=off")

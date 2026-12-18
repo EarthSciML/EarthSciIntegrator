@@ -30,8 +30,8 @@
 # ---------------------------------------------------------------------------
 # Lane programs (spec/partitioning.md §3)
 
-"""The lane programs built so far, by derived document (its path and bytes' hash) and lane capacity."""
-const _LANE_PROGRAMS = Dict{Tuple{String, String, Int}, Any}()
+"""The lane programs built so far, by document path, hash, pass switches and lane capacity."""
+const _LANE_PROGRAMS = Dict{Tuple{String, String, String, Int}, Any}()
 const _LANE_LOCK = ReentrantLock()
 
 """
@@ -40,11 +40,11 @@ const _LANE_LOCK = ReentrantLock()
 EarthSciAST's lane program (`lanes(prog, :cells, sets; chunk = capacity)`) of
 the derived document `d`'s program, the one its build made (the document is
 loaded once, spec/operator-interface.md §8.1), compiled natively. Built once
-per document and capacity, and shared by every thread and every run that uses
-that document (it is reentrant across workspaces).
+per document, pass switches and capacity, and shared by every thread and every
+run with that key (it is reentrant across workspaces).
 """
 function lane_program(d::PlanDocument, sets::Vector{String}, capacity::Int)
-    key = (d.path, bytes2hex(sha256(read(d.path))), capacity)
+    key = (d.path, bytes2hex(sha256(read(d.path))), pass_switch_text(d.builds.switches), capacity)
     return lock(_LANE_LOCK) do
         get!(() -> EarthSciAST.lanes(d.prog, :cells, sets; chunk = capacity), _LANE_PROGRAMS, key)
     end
