@@ -103,6 +103,7 @@ include("rosenbrock.jl")
 include("sdirk.jl")
 include("schedule.jl")
 include("profile.jl")
+include("parameter_scope.jl")
 include("switching.jl")
 include("tape.jl")
 include("leaf.jl")
@@ -173,5 +174,13 @@ export plan_problem, build_plan_run, PlannedOperator, serve_plan, pass_summary, 
 export plan, plan_into, plan_dict, plan_json, write_plan, PlannerRefusal, PlannerStageError, PlanBackend, PendingBackend, DiffBackend, BandEntry, jcs
 export observed_document, ObservedDocument, observed_values, observed_names
 export profile_enable!, profile_enabled, profile_reset!, profile_report, profile_table, profile_write_json
+export check_parameter_scopes!
+
+# The checking mode of parameter scopes (D261), switched on at load by the
+# environment variable `ESI_CHECK_PARAMETER_SCOPES`.
+function __init__()
+    haskey(ENV, "ESI_CHECK_PARAMETER_SCOPES") && check_parameter_scopes!(true)
+    return nothing
+end
 
 end
