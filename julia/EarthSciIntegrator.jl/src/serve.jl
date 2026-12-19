@@ -1,6 +1,7 @@
 # Runs of a loaded plan with other defaults (spec/operator-interface.md §8.2,
-# D218): the plan is loaded once, and each run takes its own initial states,
-# scalar parameters and array parameters.
+# D218, D265): the plan is loaded once, the array parameters its runs set read
+# from run-time slots (every one, or those the host names), and each run takes
+# its own initial states, scalar parameters and array parameters.
 
 """
     PlanServer
@@ -23,24 +24,29 @@ mutable struct PlanServer
     initial_json::Any
     array_defaults::Dict{String, Any}
     initial_seconds::Float64   # the last run's time to make its initial state
+    # The array parameters the host named (D265), or `nothing`: every one.
+    named::Union{Nothing, Set{String}}
 end
 
 """
-    PlanServer(dir; threads = 1, model = nothing, cache_root = nothing, url_overrides = Dict(), passes = nothing) -> PlanServer
+    PlanServer(dir; threads = 1, model = nothing, cache_root = nothing, url_overrides = Dict(), array_parameters = nothing, passes = nothing) -> PlanServer
 
-Load the plan in `dir` with every array parameter a derived document reads
-in run-time slots ([`build_plan_run`](@ref) with `array_parameters`), for
-[`serve_run!`](@ref). They are held apart from the parameter vector, which
+Load the plan in `dir` with the array parameters its runs set in run-time
+slots ([`build_plan_run`](@ref) with `array_parameters`), for
+[`serve_run!`](@ref): every one a derived document reads, or with
+`array_parameters` the names the host gives (D265), every other one baked
+into the documents. They are held apart from the parameter vector, which
 holds the scalars (and the elements of an array an increment feeds), in the
-plan's array store, versioned, as the Rust runtime holds them.
-`passes` is [`plan_problem`](@ref)'s: the initial states of
-later runs are built with the same switches (D249).
+plan's array store, versioned, as the Rust runtime holds them. Initial states
+of later runs use the same optimization pass switches as the loaded plan (D249).
+The names form requires an EarthSciAST build that includes EarthSciAST#1103.
 """
 function PlanServer(
         dir::AbstractString; threads::Integer = 1, model = nothing, cache_root = nothing,
-        url_overrides = Dict{String, String}(), passes = nothing
+        url_overrides = Dict{String, String}(), array_parameters = nothing, passes = nothing
     )
-    run, pp = build_plan_run(dir; threads, model, cache_root, url_overrides, array_parameters = true, passes)
+    named = array_parameters === nothing ? nothing : Set{String}(String(x) for x in array_parameters)
+    run, pp = build_plan_run(dir; threads, model, cache_root, url_overrides, array_parameters = something(named, true), passes)
     run.planned_output === nothing || throw(UnsupportedError("serve mode does not support plans with Zarr output sinks"))
     plan = pp.plan
     names = schedule_operators(plan["schedule"])
@@ -53,8 +59,9 @@ function PlanServer(
     path = joinpath(dir, rel)
     flat = EarthSciAST.flatten(EarthSciAST.load_path(path))
     dofs = Dict{String, Vector{Int}}(x => d for (x, d) in pp.prob.variables)
-    pindex = Dict{String, Int}(x => i for (i, x) in enumerate(pp.prob.pnames))
-    return PlanServer(run, pp, copy(run.u0), copy(run.p), dofs, pindex, path, flat, nothing, Dict{String, Any}(), 0.0)
+    # In named mode, array elements in p can only be set by their array's name.
+    pindex = Dict{String, Int}(x => i for (i, x) in enumerate(pp.prob.pnames) if named === nothing || !occursin('[', x))
+    return PlanServer(run, pp, copy(run.u0), copy(run.p), dofs, pindex, path, flat, nothing, Dict{String, Any}(), 0.0, named)
 end
 
 """
@@ -87,6 +94,16 @@ function flatten_default(v)
     return shape, out
 end
 
+function build_served_initial_problem(s::PlanServer, file)
+    # Like build_plan_document, give projection pushdown the source document
+    # so it can rewrite it before flattening.
+    input = get(s.pp.builds.switches, "projection_pushdown", false) ? file : EarthSciAST.flatten(file)
+    return build_problem(
+        s.pp.builds, input, s.run.tspan; fill = NaN, compiler = :native, program_build = true,
+        runtime_array_parameters = runtime_arrays_for(s.pp.array_slots, s.initial_flat, nothing), note = false
+    )
+end
+
 """
 The initial state of a run with `defaults` (variable name => value, as a
 document writes it): EarthSciAST's initial state of the first operator's
@@ -115,17 +132,19 @@ function initial_with_defaults(s::PlanServer, defaults::AbstractDict)
     if s.pp.forcing !== nothing && ic_reads(s.initial_flat, Set{String}(keys(s.pp.plan["forcing"])))
         return data_initial_state(file, s.pp.forcing, s.run.tspan, s.pp.layout, s.pp.builds)
     end
-    # Built as the plan's documents are (`build_plan_document`): from the
-    # document when projection pushdown is on, which rewrites a document
-    # before it is flattened.
-    input = get(s.pp.builds.switches, "projection_pushdown", false) ? file : EarthSciAST.flatten(file)
-    prob = build_problem(
-        s.pp.builds, input, s.run.tspan; fill = NaN, compiler = :native, program_build = true,
-        runtime_array_parameters = true, label = "initial state"
-    )
-    return initial_state_in_layout(prob.u0, prob.var_map, s.pp.layout) do n
+    prob = build_served_initial_problem(s, file)
+    u = initial_state_in_layout(prob.u0, prob.var_map, s.pp.layout) do n
         throw(ConfigError("$(basename(s.initial_path)) with the run's defaults has no state element $n"))
     end
+    # EarthSciAST may return NaN for an invalid IC with run-supplied defaults.
+    # Keep NaN placeholders for states whose initial values the plan leaves unset.
+    for i in eachindex(u, s.u0)
+        if isnan(u[i]) && !isnan(s.u0[i])
+            throw(ConfigError("$(basename(s.initial_path)): initial condition for $(s.pp.layout.names[i]) evaluated to NaN"))
+        end
+    end
+    note_build!(s.pp.builds, "initial state", problem_records(prob))
+    return u
 end
 
 """
@@ -175,6 +194,15 @@ function serve_run!(s::PlanServer, values::AbstractDict)
             p[i] = x[1]
         else
             extents = get(s.pp.array_extents, name, nothing)
+            if s.named !== nothing && !(name in s.named)
+                v = get(s.initial_flat.parameters, name, nothing)
+                (extents !== nothing || (v !== nothing && _slot_candidate(v))) && throw(
+                    ConfigError(
+                        "$name is an array parameter the plan was not loaded to set: name it when loading the plan " *
+                            "(`array_parameters`, `--array-parameters`) (D265)"
+                    )
+                )
+            end
             extents === nothing && throw(ConfigError("$name is no state, scalar parameter or array parameter a document reads"))
             a = get(s.pp.arrays, name, nothing)
             r = a === nothing ? increment_range(s.pp.prob.pnames, name, length(x)) : nothing
@@ -267,7 +295,7 @@ function write_states_json(path::AbstractString, run::Run)
 end
 
 """
-    serve_plan(dir; input = stdin, output = stdout, diagnostics = stderr, threads = 1, model = nothing, cache_root = nothing, url_overrides = Dict(), passes = nothing, pass_summary = false)
+    serve_plan(dir; input = stdin, output = stdout, diagnostics = stderr, threads = 1, model = nothing, cache_root = nothing, url_overrides = Dict(), array_parameters = nothing, passes = nothing, pass_summary = false)
 
 Load the plan in `dir` once and run it once per line of `input` (D218), as
 the Rust runtime's `run_plan --serve`: each line a JSON object `{"values":
@@ -276,18 +304,22 @@ at every output time goes to the `json` file, when given, and one JSON line
 `{"ok": true, "seconds": s}` or `{"ok": false, "error": "..."}` answers each
 request on `output`. The load time and each run's times go to
 `diagnostics`. Plans with Zarr output sinks cannot be served because the
-destinations are fixed across requests. `passes` is [`plan_problem`](@ref)'s
-(D249): after the load, `diagnostics` gets the switches, whether the run is a
+destinations are fixed across requests. `array_parameters`, the names of the
+array parameters the requests set (D265), bakes every other one into the
+documents; a request that sets another is refused, naming it.
+
+`passes` is [`plan_problem`](@ref)'s (D249): after the load,
+`diagnostics` gets the switches, whether the run is a
 measuring run, and with `pass_summary = true` the summary of the passes
 ([`report_passes`](@ref)).
 """
 function serve_plan(
         dir::AbstractString; input::IO = stdin, output::IO = stdout, diagnostics::IO = stderr,
         threads::Integer = 1, model = nothing, cache_root = nothing, url_overrides = Dict{String, String}(),
-        passes = nothing, pass_summary::Bool = false
+        array_parameters = nothing, passes = nothing, pass_summary::Bool = false
     )
     t0 = time()
-    s = PlanServer(dir; threads, model, cache_root, url_overrides, passes)
+    s = PlanServer(dir; threads, model, cache_root, url_overrides, array_parameters, passes)
     println(diagnostics, "load ", round(time() - t0; digits = 2), " s")
     report_passes(diagnostics, s.pp; summary = pass_summary)
     flush(diagnostics)

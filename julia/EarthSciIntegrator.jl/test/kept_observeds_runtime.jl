@@ -83,7 +83,10 @@ end
         fixture = joinpath(PFIX, "array_product")
         model = JSON.parsefile(joinpath(fixture, "model.esm"))
         # A scalar initial value also covers the cell program's padded lanes.
-        model["models"]["Box"]["variables"]["x"]["default"] = 1.0
+        box = model["models"]["Box"]
+        box["variables"]["x"]["default"] = 1.0
+        # The kept expression reads both a stored array and a scalar in p.
+        box["equations"][1]["rhs"] = Dict("op" => "*", "args" => ["e", "k"])
         write(joinpath(dir, "model.esm"), JSON.json(model))
         config = JSON.parsefile(joinpath(fixture, "named.run.json"))
         config["time"]["end"] = 1
@@ -121,11 +124,8 @@ end
             fs = MP.EarthSciAST.default_forcing_set(rhs.prog)
             slot, _ = first(inputs.kept_slots)
             next_fs = MP.EarthSciAST.replace_forcing(fs, slot, fs.bufs[slot])
-            # The scalars it reads and the elements of its array parameters in
-            # `p`; a served plan holds its array parameters apart (compared by
-            # version, never read from `p`).
-            watched = vcat(kv.watch, (collect(r) for r in kv.arrays)...)
-            @test !isempty(watched) || !isempty(kv.stored)
+            watched = kv.watch
+            @test pp.prob.pnames[watched] == ["Box.e"]
             for visit in 1:2
                 task_local_storage(:esi_scoped_array_inputs, MP.ScopedArrayInputs()) do
                     for set in (fs, fs, next_fs)

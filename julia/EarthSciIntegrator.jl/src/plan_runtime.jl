@@ -691,6 +691,51 @@ function frozen_observeds_flat(flat)
 end
 
 """
+    ArraySlotNames(names, patterns)
+
+The array parameters a plan's documents read from run-time slots when the
+host names them (D265): the names the host gave, with those the runtime binds
+itself (the increments' parameters and the gradient fields), and the glob
+patterns of the gradient fields (`fields:` in `adjoint.wrt`). Every other
+array parameter is baked into the documents, as with no slots at all.
+"""
+struct ArraySlotNames
+    names::Set{String}
+    patterns::Vector{Regex}
+end
+
+# EarthSciAST #1103 adds the names form without changing the Boolean forms.
+const NAMED_ARRAY_SLOTS = Set{String} <: fieldtype(EarthSciAST.BuildOptions, :runtime_array_parameters)
+
+# Whether the flattened document's parameter `v` can be a run-time slot: a
+# shaped parameter with a value and no `update` (EarthSciAST's
+# `runtime_array_parameters`).
+_slot_candidate(v) = v.shape !== nothing && !isempty(v.shape) && v.update === nothing && v.default !== nothing
+
+"""
+    runtime_arrays_for(arrays, flat, source) -> Bool or Set{String}
+
+EarthSciAST's `runtime_array_parameters` for the flattened document `flat`:
+`arrays` itself when it is a `Bool`; for [`ArraySlotNames`](@ref), the named
+parameters `flat` declares as slots can be, which is what EarthSciAST accepts.
+"""
+runtime_arrays_for(arrays::Bool, flat, source) = arrays
+function runtime_arrays_for(a::ArraySlotNames, flat, source)
+    if source isa SelectedSource
+        # The frozen-observeds selection preserves parameter declarations.
+        flat = source.select(EarthSciAST.flatten(source.doc))
+    end
+    return Set{String}(
+        n for (n, v) in flat.parameters if _slot_candidate(v) && (n in a.names || any(p -> occursin(p, n), a.patterns))
+    )
+end
+
+# The build cache's key part for `arrays` (§8.1): the names select the build.
+_arrays_key(arrays::Bool) = arrays ? ":runtime_arrays" : ""
+_arrays_key(a::ArraySlotNames) =
+    ":runtime_arrays=" * join(sort!(collect(a.names)), ",") * ";" * join(sort!([p.pattern for p in a.patterns]), ",")
+
+"""
 Load and build the derived document at `path` (§8.1). The document is loaded
 and flattened once, and the problem is built as its program (EarthSciAST's
 `program_build`), so `rhs_program` returns the program that build made rather
@@ -726,7 +771,7 @@ struct SelectedICBuild <: Exception end
 
 """[`build_plan_document`](@ref) of the document at `path`, loaded and flattened as `flat`."""
 function build_flat_document(
-        path::AbstractString, opname::AbstractString, tspan, flat, source, arrays::Bool, threads::Int, builds::PassBuilds, projection_fired
+        path::AbstractString, opname::AbstractString, tspan, flat, source, arrays, threads::Int, builds::PassBuilds, projection_fired
     )
     # A document whose `ic` equations read one of its data-fed parameters
     # (spec/plan.md §6.3) is built twice: EarthSciAST's `rhs_program` cannot
@@ -738,11 +783,12 @@ function build_flat_document(
     rel = plan_relpath(path)
     projection_prepared = projection_fired !== nothing
     program_record(prog) = projection_prepared ? prog => projection_fired : prog
-    build_program(src; u0 = nothing) = build_problem(
-        builds, src, tspan; fill = NaN, compiler = :native, u0, program_build = true,
-        runtime_array_parameters = arrays, note = false, projection_prepared
-    )
     prob, prog, u0, load_builds = with_plan_document_error(path, opname) do
+        array_slots = runtime_arrays_for(arrays, flat, source)
+        build_program(src; u0 = nothing) = build_problem(
+            builds, src, tspan; fill = NaN, compiler = :native, u0, program_build = true,
+            runtime_array_parameters = array_slots, note = false, projection_prepared
+        )
         selected_prob = nothing
         if source isa SelectedSource
             function select_for_program(system)
@@ -805,7 +851,7 @@ function build_flat_document(
     # (`resolve_baked_defaults!`, D229). No other document keeps it.
     keep = !isempty(EarthSciAST.forcing_slots(prog))
     baked = Dict{String, Float64}()
-    if arrays
+    if arrays !== false
         structural = Set{String}()
         for (k, c) in EarthSciAST.parameter_classes(prob)
             c in (:structural, :const_folded) || continue
@@ -2243,6 +2289,8 @@ struct PlanProblem
     arrays::ArrayStore
     # Each solved operator's invariant document (spec/plan.md §6.13), or `nothing`.
     invariants::Union{Nothing, Dict{String, InvariantDoc}}
+    # The slot selection to reuse when a served request rebuilds its ICs.
+    array_slots::Union{Bool, ArraySlotNames}
 end
 
 pass_summary(pp::PlanProblem) = pass_summary(pp.builds)
@@ -2316,7 +2364,10 @@ options, in neither the run config nor the plan. Array inputs are selected by
 `output.adjoint` when the caller supplies no adjoint. `array_parameters =
 true` selects every array parameter a derived document reads that is not
 data-fed: a run of the loaded plan may then set any of them (D218,
-[`serve_plan`](@ref)).
+[`serve_plan`](@ref)). A collection of names selects those only (D265): every
+other array parameter is baked into the documents, and a name no document
+declares as a shaped parameter with a value and no `update` is refused.
+The names form requires an EarthSciAST build that includes EarthSciAST#1103.
 
 `passes` switches EarthSciAST's optimization passes for every Problem and
 program built from the plan (spec/operator-interface.md §8.1, D249): a
@@ -2350,7 +2401,7 @@ function plan_problem(
         model::Union{Nothing, AbstractString} = nothing,
         cache_root::Union{Nothing, AbstractString} = nothing, url_overrides::AbstractDict = Dict{String, String}(),
         threads::Integer = 1, eager_jacobians::Bool = false, fields::AbstractVector{<:AbstractString} = String[],
-        adjoint = nothing, array_parameters::Bool = false, passes = nothing
+        adjoint = nothing, array_parameters = false, passes = nothing
     )
     threads >= 1 || throw(ConfigError("threads = $threads: at least one executor thread"))
     builds = PassBuilds(passes)
@@ -2376,7 +2427,17 @@ function plan_problem(
     # Array parameters read from run-time slots (D218): the increments, the
     # gridded fields the run differentiates (M4), and every one when a run of
     # the loaded plan may set them (D218).
-    arrays = array_parameters || !isempty(increments) || !isempty(fields) || !isempty(field_patterns)
+    # The host's names of the array parameters its runs set (D265), or
+    # `nothing` when it names none (`true`: every one; `false`: none).
+    served = array_parameters isa Bool ? nothing : Set{String}(String(x) for x in array_parameters)
+    if served !== nothing && !NAMED_ARRAY_SLOTS
+        throw(UnsupportedError("named array_parameters requires EarthSciAST with named runtime_array_parameters support (EarthSciAST#1103)"))
+    end
+    serving = served !== nothing || array_parameters === true
+    arrays = serving || !isempty(increments) || !isempty(fields) || !isempty(field_patterns)
+    # What each document is given as EarthSciAST's `runtime_array_parameters`.
+    slots = served === nothing ? arrays :
+        ArraySlotNames(union(served, increments, Set{String}(String.(fields))), field_patterns)
     names = schedule_operators(schedule)
     # A plan with no right-hand-side or residual document has the state
     # document instead (spec/plan.md §6.11, D226).
@@ -2402,7 +2463,7 @@ function plan_problem(
             (kind == "frozen_residual" && get(entry, "frozen_gives_residual", false) === true && haskey(entry, "forcing"))
         function build()
             json = String(bytes)
-            observeds_only || return build_plan_document(path, op, tspan; builds, json, arrays, threads = workers)
+            observeds_only || return build_plan_document(path, op, tspan; builds, json, arrays = slots, threads = workers)
             # The selection is made after flattening, and projection pushdown
             # rewrites a document before it is flattened. With the pass on,
             # the document is built from its source with the selection made
@@ -2414,7 +2475,7 @@ function plan_problem(
                     file = EarthSciAST.load_string(json; base_path = dirname(abspath(path)))
                     SelectedSource(file, frozen_observeds_flat), nothing
                 end
-                return build_plan_document(path, op, tspan; builds, parsed, arrays, threads = workers)
+                return build_plan_document(path, op, tspan; builds, parsed, arrays = slots, threads = workers)
             end
             # An EarthSciAST without `select_flat` (0.21.1): the runtime
             # applies the document pass before flattening and selecting the
@@ -2429,7 +2490,7 @@ function plan_problem(
                 end
                 frozen_observeds_flat(EarthSciAST.flatten(file)), projection_fired
             end
-            return build_plan_document(path, op, tspan; builds, parsed = (nothing, flat), arrays, threads = workers, projection_fired)
+            return build_plan_document(path, op, tspan; builds, parsed = (nothing, flat), arrays = slots, threads = workers, projection_fired)
         end
         cache === nothing && return build()
         # A derived document is self-contained (spec/plan.md §6.1: no data
@@ -2437,7 +2498,7 @@ function plan_problem(
         # interval determine its build. Reuse it, under this plan's path, if
         # its workspaces also have the same worker budget.
         # Built with other pass switches, it is another build (D249).
-        key = arrays ? h * ":runtime_arrays" : h
+        key = h * _arrays_key(slots)
         workers > 1 && (key *= ":threads=$workers")
         observeds_only && (key *= ":observeds_only")
         isempty(builds.switches) || (key *= ":passes=" * pass_switch_text(builds.switches))
@@ -2529,7 +2590,7 @@ function plan_problem(
                 return nothing
             end
             # Built now, from the document the check loaded.
-            return docs[(n, kind, false)] = build_plan_document(path, n, tspan; builds, parsed, arrays)
+            return docs[(n, kind, false)] = build_plan_document(path, n, tspan; builds, parsed, arrays = slots)
         end
         return doc(n, kind)
     end
@@ -2545,7 +2606,7 @@ function plan_problem(
     # default, in code-point order of their names (§8.2).
     state_doc = if isempty(names)
         state_path, _, _ = checked_rel(STATE_DOCUMENT, "the state document")
-        build_plan_document(state_path, "state", tspan; builds, arrays)
+        build_plan_document(state_path, "state", tspan; builds, arrays = slots)
     end
     first_rhs = state_doc === nothing ? built[first(names)][1] : state_doc
     # §6.12 (D250): the kept document, built as a map document.
@@ -2554,7 +2615,7 @@ function plan_problem(
             throw(ConfigError("the plan has kept observeds and no kept document $KEPT_DOCUMENT"))
         kept_path, _, kept_bytes = checked_rel(KEPT_DOCUMENT, "the kept document")
         # Among `docs`, so that its baked parameters are checked as the others'.
-        docs[("kept", "kept", false)] = build_plan_document(kept_path, "kept", tspan; builds, json = String(kept_bytes), arrays)
+        docs[("kept", "kept", false)] = build_plan_document(kept_path, "kept", tspan; builds, json = String(kept_bytes), arrays = slots)
     end
     # §6.13 (D251): each solved operator's invariant document, built as a
     # map document.
@@ -2565,7 +2626,7 @@ function plan_problem(
         haskey(plan["derived"], rel) && plan["derived"][rel]["kind"] == "invariant" ||
             throw(ConfigError("operator '$o' has invariant observeds and no invariant document $rel"))
         path, _, _ = checked_rel(rel, "the invariant document of '$o'")
-        invariant_docs[o] = docs[(o, "invariant", false)] = build_plan_document(path, "invariant", tspan; builds, arrays)
+        invariant_docs[o] = docs[(o, "invariant", false)] = build_plan_document(path, "invariant", tspan; builds, arrays = slots)
     end
     # A held operator's documents hold its held observeds as states beside
     # the model's (spec/plan.md §5.4.1).
@@ -2613,7 +2674,8 @@ function plan_problem(
                 x = slot.name
                 slot.kind === :array_parameter && !haskey(array_extents, x) || continue
                 is_field = !haskey(fed, x) && (x in fields || any(pat -> occursin(pat, x), field_patterns))
-                is_field || (d === first_rhs && x in increments) || (array_parameters && !haskey(fed, x)) || continue
+                is_field || (d === first_rhs && x in increments) ||
+                    (serving && !haskey(fed, x) && (served === nothing || x in served)) || continue
                 in_p = is_field || x in increments
                 array_extents[x] = collect(Int, slot.shape)
                 # Held apart from the parameter vector, as Rust holds them,
@@ -2629,6 +2691,16 @@ function plan_problem(
         end
         for x in fields
             haskey(array_extents, x) || throw(ConfigError("field $x: no derived document declares it as an array parameter"))
+        end
+        # A name the host gave that no document reads from a slot (D265).
+        if served !== nothing
+            unknown = sort!([x for x in served if !haskey(array_extents, x)])
+            isempty(unknown) || throw(
+                ConfigError(
+                    "array parameters " * join(unknown, ", ") * ": no derived document of the plan declares " *
+                        (length(unknown) == 1 ? "it" : "them") * " as a shaped parameter with a value and no `update` (D265)"
+                )
+            )
         end
     end
     if kept_doc !== nothing
@@ -2710,7 +2782,7 @@ function plan_problem(
         function bj(d, kind; threads = 1)
             label = joinpath(dir, "derived/$n.$kind.esm")
             return try
-                bind_document(build_plan_document(label, n, tspan; builds, json = JSON.json(d), arrays, threads), L, pnames, n)
+                bind_document(build_plan_document(label, n, tspan; builds, json = JSON.json(d), arrays = slots, threads), L, pnames, n)
             catch e
                 e isa ConfigError || rethrow()
                 throw(ConfigError("operator '$n': with its switching surfaces: " * e.msg))
@@ -2750,7 +2822,7 @@ function plan_problem(
                 x = with_shifts(JSON.parse(source), mine; reductions = true)
                 x === nothing && return :plain
                 raw = with_plan_document_error(joinpath(dir, "derived/$n.$kind.esm"), n) do
-                    build_plan_document(joinpath(dir, "derived/$n.$kind.esm"), n, tspan; builds, json = JSON.json(x), arrays)
+                    build_plan_document(joinpath(dir, "derived/$n.$kind.esm"), n, tspan; builds, json = JSON.json(x), arrays = slots)
                 end
                 P = kind == "vjp" ? param_product(n, kind, entry, L, pnames, (_, _) -> raw) : hvp_product(n, kind, entry, L, pnames, (_, _) -> raw)
                 shifts = NTuple{3, Int}[
@@ -2969,7 +3041,7 @@ function plan_problem(
     )
     baked_defaults = Dict{String, Float64}()
     pending_baked_defaults = Tuple{PlanDocument, Set{String}}[]
-    if array_parameters
+    if serving
         matching_defaults = true
         for d in values(docs)
             classes = EarthSciAST.parameter_classes(d.prob)
@@ -2989,7 +3061,7 @@ function plan_problem(
         # Resolve eagerly if documents may bake different defaults for a scalar.
         matching_defaults || resolve_baked_defaults!(baked_defaults, pending_baked_defaults, tspan)
     end
-    return PlanProblem(prob, plan, L, F, array_extents, baked_defaults, pending_baked_defaults, builds, kv, store, invs)
+    return PlanProblem(prob, plan, L, F, array_extents, baked_defaults, pending_baked_defaults, builds, kv, store, invs, slots)
 end
 
 """The index sets of variable `name` as declared in a derived document's JSON (`[]` for a scalar)."""
@@ -3604,7 +3676,7 @@ evaluate their operators over the whole state instead of their lane programs
 function build_plan_run(
         dir::AbstractString; saveat = nothing, tspan = nothing, cache = nothing, model = nothing,
         cache_root = nothing, url_overrides = Dict{String, String}(), threads::Integer = 1, whole_state::Bool = false,
-        eager_jacobians::Bool = false, adjoint = nothing, array_parameters::Bool = false, passes = nothing
+        eager_jacobians::Bool = false, adjoint = nothing, array_parameters = false, passes = nothing
     )
     pp = plan_problem(dir; cache, model, cache_root, url_overrides, threads, eager_jacobians, adjoint, array_parameters, passes)
     prob, plan = pp.prob, pp.plan

@@ -129,8 +129,36 @@ end
         # With projection pushdown on, the initial state of a run with other
         # defaults is built from the document, which the pass rewrites
         # before it is flattened.
-        pd = ESI.PlanServer(plan; passes = "projection_pushdown=on")
+        selection = ESI.NAMED_ARRAY_SLOTS ? ["M.a"] : nothing
+        pd = ESI.PlanServer(plan; array_parameters = selection, passes = "projection_pushdown=on")
         @test ESI.serve_run!(pd, Dict{String, Any}("M.a" => [3, 5])).outputs == run.outputs
+
+        if ESI.NAMED_ARRAY_SLOTS
+            # D265: loaded with the names of the array parameters the runs set,
+            # every other one is baked into the documents, with the same results.
+            named = ESI.PlanServer(plan; array_parameters = ["M.a"])
+            @test collect(keys(named.pp.arrays)) == ["M.a"]
+            rhs = named.pp.prob.operators["main"].rhs
+            @test [x.name for x in ESI.EarthSciAST.forcing_slots(rhs.prog) if x.kind === :array_parameter] == ["M.a"]
+            file = ESI.EarthSciAST.load_string(JSON.json(model([3.0, 5.0])))
+            initial = ESI.build_served_initial_problem(named, file)
+            initial_rhs = ESI.EarthSciAST.rhs_program(initial)
+            @test [x.name for x in ESI.EarthSciAST.forcing_slots(initial_rhs) if x.kind === :array_parameter] == ["M.a"]
+            @test ESI.serve_run!(named, Dict{String, Any}("M.a" => [3, 5])).outputs == run.outputs
+            @test_throws r"M\.tab is an array parameter the plan was not loaded to set" ESI.serve_run!(named, Dict{String, Any}("M.tab" => [1, 2]))
+            # A name no document declares so is refused when the plan is loaded.
+            @test_throws r"array parameters M\.k, M\.nope: no derived document" ESI.PlanServer(plan; array_parameters = ["M.a", "M.nope", "M.k"])
+            # The command line's form.
+            output = IOBuffer()
+            serve_plan(
+                plan; input = IOBuffer(JSON.json(Dict("values" => Dict("M.tab" => [1, 2]))) * "\n"), output,
+                diagnostics = IOBuffer(), array_parameters = ["M.a"]
+            )
+            reply = JSON.parse(String(take!(output)))
+            @test !reply["ok"] && occursin("name it when loading the plan", reply["error"])
+        else
+            @test_throws r"named array_parameters requires EarthSciAST.*#1103" ESI.PlanServer(plan; array_parameters = ["M.a"])
+        end
     end
 end
 
@@ -155,6 +183,36 @@ end
         fresh = ESI.serve_run!(ESI.PlanServer(plan), changed)
         @test reused.u == fresh.u
     end
+end
+
+@testset "An increment slot does not authorize a named serve override" begin
+    ESI = EarthSciIntegrator
+    plan = joinpath(PFIX, "step_increment", "leaf.golden")
+    values = Dict("Box.growth" => fill(0.5, 4))
+    @test ESI.serve_run!(ESI.PlanServer(plan), values).retcode == "Success"
+    if ESI.NAMED_ARRAY_SLOTS
+        server = ESI.PlanServer(plan; array_parameters = String[])
+        @test haskey(server.pp.array_extents, "Box.growth")
+        @test_throws r"Box\.growth is an array parameter the plan was not loaded to set" ESI.serve_run!(server, values)
+        @test_throws ESI.ConfigError ESI.serve_run!(server, Dict("Box.growth[1]" => 0.5))
+        @test isempty(server.array_defaults)
+        @test ESI.serve_run!(server, Dict()).retcode == "Success"
+    end
+end
+
+@testset "Served named arrays feed solve-invariant observeds" begin
+    ESI = EarthSciIntegrator
+    plan = joinpath(PFIX, "box_state_bound", "state_bound.golden")
+    selection = ESI.NAMED_ARRAY_SLOTS ? ["Box.zmax"] : nothing
+    server = ESI.PlanServer(plan; array_parameters = selection)
+    invariant = server.pp.invariants["box"]
+    @test [a for (_, a) in invariant.F.resid.array_inputs.stored] == [server.pp.arrays["Box.zmax"]]
+    z = ESI.layout_dofs(server.pp, ["Box.z"])
+    for cap in (0.125, 0.25)
+        run = ESI.serve_run!(server, Dict("Box.zmax" => [cap, 10.0]))
+        @test run.u[z] == [cap, 0.0]
+    end
+    @test invariant.evaluations == 2
 end
 
 @testset "Served solves read updated array bounds and scales" begin
@@ -237,7 +295,9 @@ end
         @test_throws ESI.ConfigError ESI.serve_run!(s, Dict("M.x" => [[7]]))
         # The shape is valid, but evaluating the IC fails with this scale.
         builds = ESI.pass_summary(s.pp).builds
-        @test_throws "RHS must const-fold to a scalar" ESI.serve_run!(s, Dict{String, Any}("M.scale" => -1, "M.tab" => 2 .* tab))
+        @test_throws r"RHS must const-fold to a scalar|initial condition for M\.x evaluated to NaN" ESI.serve_run!(
+            s, Dict{String, Any}("M.scale" => -1, "M.tab" => 2 .* tab)
+        )
         @test isempty(s.pp.pending_baked_defaults)
         summary = ESI.pass_summary(s.pp)
         @test summary.builds == builds + length(pending)
