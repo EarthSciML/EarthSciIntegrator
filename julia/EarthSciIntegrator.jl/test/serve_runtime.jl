@@ -56,6 +56,22 @@ end
         ),
         "solver" => Dict("time_span" => Dict("start" => 0, "end" => 1)),
     )
+    @testset "pass tally releases the rebuilt initial-state buffer" begin
+        builds = ESI.PassBuilds()
+        @noinline function build_and_drop(builds)
+            file = ESI.EarthSciAST.load_string(JSON.json(model([3.0, 5.0])))
+            prob = ESI.build_problem(
+                builds, ESI.EarthSciAST.flatten(file), (0.0, 1.0); fill = NaN, compiler = :native,
+                program_build = true, runtime_array_parameters = true
+            )
+            return WeakRef(prob.u0)
+        end
+        initial = build_and_drop(builds)
+        GC.gc()
+        @test initial.value === nothing
+        recorded = only(pass_builds(builds))
+        @test !recorded.program && recorded.label == "initial state" && !isempty(recorded.records)
+    end
     config = Dict(
         "esm_integrator" => string(ESI.SPEC_VERSION), "model" => "model.esm",
         "operators" => Dict("main" => Dict("select" => Dict("components" => "M"))),
@@ -110,6 +126,11 @@ end
         s = ESI.PlanServer(plan)
         served = ESI.serve_run!(s, Dict{String, Any}("M.a" => [3, 5]))
         @test served.outputs == run.outputs
+        # With projection pushdown on, the initial state of a run with other
+        # defaults is built from the document, which the pass rewrites
+        # before it is flattened.
+        pd = ESI.PlanServer(plan; passes = "projection_pushdown=on")
+        @test ESI.serve_run!(pd, Dict{String, Any}("M.a" => [3, 5])).outputs == run.outputs
     end
 end
 
@@ -202,7 +223,7 @@ end
         write(rc, JSON.json(config))
         plan_dir = joinpath(dir, "plan")
         ESI.write_plan(ESI.plan(rc), plan_dir)
-        s = ESI.PlanServer(plan_dir)
+        s = ESI.PlanServer(plan_dir; passes = "interning=off")
         pending = copy(s.pp.pending_baked_defaults)
         @test any("M.scale" in candidates for (_, candidates) in pending)
         tab = [[1, 2, 3], [4, 5, 6]]
@@ -215,8 +236,12 @@ end
         @test_throws ESI.ConfigError ESI.serve_run!(s, Dict("M.scale" => [1]))
         @test_throws ESI.ConfigError ESI.serve_run!(s, Dict("M.x" => [[7]]))
         # The shape is valid, but evaluating the IC fails with this scale.
+        builds = ESI.pass_summary(s.pp).builds
         @test_throws "RHS must const-fold to a scalar" ESI.serve_run!(s, Dict{String, Any}("M.scale" => -1, "M.tab" => 2 .* tab))
         @test isempty(s.pp.pending_baked_defaults)
+        summary = ESI.pass_summary(s.pp)
+        @test summary.builds == builds + length(pending)
+        @test only(r for r in summary.passes if r.name == "interning" && r.backend === :native).builds == 0
         @test ESI.serve_run!(s, Dict("M.scale" => 4.0)).u == [22.0]
         @test isempty(s.pp.pending_baked_defaults)
         @test s.array_defaults["M.tab"] == tab

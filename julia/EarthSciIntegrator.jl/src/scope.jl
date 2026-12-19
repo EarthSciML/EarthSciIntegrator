@@ -30,8 +30,8 @@
 # ---------------------------------------------------------------------------
 # Lane programs (spec/partitioning.md §3)
 
-"""The lane programs built so far, by derived document (its path and bytes' hash) and lane capacity."""
-const _LANE_PROGRAMS = Dict{Tuple{String, String, Int}, Any}()
+"""The lane programs built so far, by document path, hash, pass switches and lane capacity."""
+const _LANE_PROGRAMS = Dict{Tuple{String, String, String, Int}, Any}()
 const _LANE_LOCK = ReentrantLock()
 
 """
@@ -40,14 +40,17 @@ const _LANE_LOCK = ReentrantLock()
 EarthSciAST's lane program (`lanes(prog, :cells, sets; chunk = capacity)`) of
 the derived document `d`'s program, the one its build made (the document is
 loaded once, spec/operator-interface.md §8.1), compiled natively. Built once
-per document and capacity, and shared by every thread and every run that uses
-that document (it is reentrant across workspaces).
+per document, pass switches and capacity, and shared by every thread and every
+run with that key (it is reentrant across workspaces).
 """
 function lane_program(d::PlanDocument, sets::Vector{String}, capacity::Int)
-    key = (d.path, bytes2hex(sha256(read(d.path))), capacity)
-    return lock(_LANE_LOCK) do
+    key = (d.path, bytes2hex(sha256(read(d.path))), pass_switch_text(d.builds.switches), capacity)
+    lp = lock(_LANE_LOCK) do
         get!(() -> EarthSciAST.lanes(d.prog, :cells, sets; chunk = capacity), _LANE_PROGRAMS, key)
     end
+    # One of the plan's builds: its pass records are the lane build's (D249).
+    note_build!(d.builds, plan_relpath(d.path) * " (lanes)", lp)
+    return lp
 end
 
 """A workspace of a [`LaneDoc`](@ref): EarthSciAST's, and the lane buffers of one call."""
@@ -1056,7 +1059,7 @@ function make_resident!(leaf::LeafNode, ta, tb)
 end
 
 """
-    scoped_forward(leaf, s, x, bg, p, ta, tb, path, Δmacro, stops, k, pnames, tspan) -> LeafOutcome
+    scoped_forward(leaf, s, x, bg, p, ta, tb, path, Δmacro, stops, k, pnames, tspan; sample, end_value) -> LeafOutcome
 
 One invocation of the scoped leaf `leaf` over `[ta, tb]` from its state `x`,
 the model state at its start being `bg`, in macro step `k`: every unit
@@ -1071,12 +1074,12 @@ records, in unit order), and the invocation's code is the first non-success
 in unit order. A unit whose integration throws contributes nothing to the
 merge; after the merge, the first such exception in unit order is rethrown.
 """
-function scoped_forward(leaf, s, x, bg, p, ta, tb, path, Δmacro, stops, k, pnames, tspan; sample = nothing)
+function scoped_forward(leaf, s, x, bg, p, ta, tb, path, Δmacro, stops, k, pnames, tspan; sample = nothing, end_value::Bool = true)
     if sample === nothing || length(stops) <= 1
-        return _scoped_forward(leaf, s, x, bg, p, ta, tb, path, Δmacro, stops, k, pnames, tspan, nothing)
+        return _scoped_forward(leaf, s, x, bg, p, ta, tb, path, Δmacro, stops, k, pnames, tspan, nothing, end_value)
     end
     return mktemp() do _, io
-        _scoped_forward(leaf, s, x, bg, p, ta, tb, path, Δmacro, stops, k, pnames, tspan, (io, sample))
+        _scoped_forward(leaf, s, x, bg, p, ta, tb, path, Δmacro, stops, k, pnames, tspan, (io, sample), end_value)
     end
 end
 
@@ -1122,7 +1125,7 @@ end
 
 function _scoped_forward(
         leaf::LeafNode, s::ScopeState, x::Vector{Float64}, bg::Vector{Float64}, p, ta::Float64, tb::Float64,
-        path::String, Δmacro::Float64, stops::Vector{Float64}, k::Int, pnames, tspan, spool
+        path::String, Δmacro::Float64, stops::Vector{Float64}, k::Int, pnames, tspan, spool, end_value::Bool
     )
     n, nc = s.n, s.ncells
     length(s.signal) == nc || (s.signal = zeros(nc); s.previous = zeros(nc))
@@ -1208,7 +1211,7 @@ function _scoped_forward(
             results[i] = try
                 visit = samples === nothing ? nothing : (t, u) -> samples(i, t, u)
                 out = _profile_in_leaf(leaf.id) do
-                    leaf_forward(ul, cs, xu, p, ta, tb, path, Δmacro, copy(stops); sample = visit)
+                    leaf_forward(ul, cs, xu, p, ta, tb, path, Δmacro, copy(stops); sample = visit, end_value)
                 end
                 (out, cs, cr === nothing ? nothing : copy(cr.acc))
             catch e

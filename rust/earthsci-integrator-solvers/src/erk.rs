@@ -66,6 +66,7 @@ pub struct ExplicitRk {
     /// A first-same-as-last method whose stages do not include
     /// `f(u_{n+1})` evaluates it after the step, at `t_n + h` (Heun, RK4,
     /// ForwardEuler), as OrdinaryDiffEq and the Julia implementation do.
+    /// Cleared by [`drop_end_value`](Self::drop_end_value).
     pub end_eval: bool,
 }
 
@@ -130,6 +131,14 @@ impl ExplicitRk {
             last_stage_is_end,
             end_eval: fsal && !last_stage_is_end,
         })
+    }
+
+    /// Drops the end-of-step evaluation `f(u_{n+1}, t_n + h)` of a leaf that
+    /// never takes a second step in an invocation and never forms an error
+    /// estimate, so nothing can use the value (spec/methods.md §3.3, D263).
+    /// Stages are still all evaluated: they are the step.
+    pub fn drop_end_value(&mut self) {
+        self.end_eval = false;
     }
 
     /// Whether the method has an error estimate.

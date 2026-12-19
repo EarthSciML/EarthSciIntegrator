@@ -515,11 +515,79 @@
       }
     },
     {
+      "name": "load_plan_files_with",
+      "kind": "function",
+      "tier": "stable",
+      "bindings": {
+        "rust": "planned::load_plan_files_with"
+      }
+    },
+    {
       "name": "load_plan_files_with_array_inputs",
       "kind": "function",
       "tier": "stable",
       "bindings": {
         "rust": "planned::load_plan_files_with_array_inputs"
+      }
+    },
+    {
+      "name": "load_plan_files_with_array_inputs_and_options",
+      "kind": "function",
+      "tier": "stable",
+      "bindings": {
+        "rust": "planned::load_plan_files_with_array_inputs_and_options"
+      }
+    },
+    {
+      "name": "pass_builds",
+      "kind": "function",
+      "tier": "stable",
+      "bindings": {
+        "julia": "pass_builds",
+        "rust": "passes::PassTally::builds"
+      }
+    },
+    {
+      "name": "pass_builds",
+      "kind": "type",
+      "tier": "stable",
+      "bindings": {
+        "rust": "passes::BuildPasses"
+      }
+    },
+    {
+      "name": "pass_switches",
+      "kind": "function",
+      "tier": "stable",
+      "bindings": {
+        "julia": "pass_switches",
+        "rust": "passes::parse_switches"
+      }
+    },
+    {
+      "name": "pass_summary",
+      "kind": "function",
+      "tier": "stable",
+      "bindings": {
+        "julia": "pass_summary",
+        "rust": "passes::PassTally::summary"
+      }
+    },
+    {
+      "name": "pass_summary",
+      "kind": "type",
+      "tier": "stable",
+      "bindings": {
+        "julia": "PassSummary",
+        "rust": "passes::PassSummary"
+      }
+    },
+    {
+      "name": "pass_tally",
+      "kind": "type",
+      "tier": "stable",
+      "bindings": {
+        "rust": "passes::PassTally"
       }
     },
     {
