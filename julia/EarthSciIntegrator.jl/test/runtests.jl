@@ -13,6 +13,10 @@ using LinearAlgebra: dot
 using Random
 using Test
 
+# Every lookup that relies on a parameter vector not being written in place
+# checks it (D261).
+check_parameter_scopes!(true)
+
 const FIXTURES = joinpath(@__DIR__, "..", "..", "..", "tests", "conformance", "run-configs", "valid")
 
 @testset verbose = true "EarthSciIntegrator" begin

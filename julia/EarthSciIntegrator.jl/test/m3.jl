@@ -49,7 +49,8 @@ function m3_plan(case, variant)
     id = case["id"]
     rc = m3_run_config(case, variant)
     text = JSON.json(rc)
-    tag = bytes2hex(sha256(text))[1:12]
+    model_hash = bytes2hex(open(sha256, rc["model"]))
+    tag = bytes2hex(sha256(text * model_hash))[1:12]
     mkpath(M3_PLANS)
     cfg = joinpath(M3_PLANS, "$id.$tag.run.json")
     write(cfg, text)
@@ -545,6 +546,14 @@ end
         variants(scope) = scope == "cell" ?
             [Dict{String, Any}("lanes" => l, "threads" => t, "shards" => sh) for (l, t, sh) in ((1, 1, 1), (8, 1, 2), (3, 2, 3), (8, 3, 5), (2, 4, 6))] :
             [Dict{String, Any}("lanes" => l, "threads" => t) for (l, t) in ((1, 1), (8, 2), (3, 3), (2, 4))]
+        @testset "Editing a model at the same path invalidates its plan" begin
+            variant = first(variants("cell"))
+            case = failing_case("cache_invalidation", 0.003, -100.0, euler("cell"))
+            before, _ = m3_plan(case, variant)
+            failing_case("cache_invalidation", 0.003, 0.4, euler("cell"))
+            after, _ = m3_plan(case, variant)
+            @test after != before
+        end
         # What a run leaves: the exception it threw, its return code and
         # totals, its tape's leaf records, its outputs and the units' controllers.
         function outcome(case, v)
