@@ -6,6 +6,10 @@
 //! document builds on its own with a plain `esm_problem`, its plan loads,
 //! and its initial state is the `ic` equation's, as with the default.
 
+// The test builds a document on its own, outside any plan's load, so not
+// through the runtime's `passes::Builds` (D249).
+#![allow(clippy::disallowed_methods)]
+
 use earthsci_ast::{esm_problem, rhs_program, Compiler, ProblemInput, ProblemOptions};
 use earthsci_integrator::planned::load_plan;
 use earthsci_integrator_planner::astdiff::AstDiffBands;

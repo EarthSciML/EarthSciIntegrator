@@ -113,7 +113,9 @@ end
         write(path, JSON.json(config))
         plan = EarthSciIntegrator.plan(path)
         @test [b["col"] for b in plan.ctx.ops["table"].structure["bands"]] == ["M.z", "M.z"]
-        @test haskey(first(plan.derived), "derived/table.jacobian.esm")
+        # Its leaf advances it alone, so its document holds only the columns
+        # of its writes (§6.2, D257).
+        @test haskey(first(plan.derived), "derived/table.split_jacobian.esm")
     end
 
     @testset "frozen recurrence linearity" begin
@@ -677,13 +679,25 @@ const PLAN_FILES = String[]
         # An operator the schedule runs only frozen has no Jacobian document,
         # no `band_model` check and no band values (D151).
         fonly = EarthSciIntegrator.frozen_only(EarthSciIntegrator.build_snode(p["schedule"], "root", "/schedule", false))
-        jac_kinds(o) = o in fonly ? () : ("jacobian",)
+        # §6.2 (D257): without an adjoint, an operator whose every use reads
+        # only its own columns, some band of which reads another column, has
+        # the restricted `split_jacobian` document.
+        function jac_kinds(o)
+            o in fonly && return ()
+            e = p["operators"][o]
+            w = String.(e["writes"])
+            own = !haskey(p, "checkpoint_schedule") && EarthSciIntegrator.own_columns_only(p["schedule"], o, w) &&
+                any(b -> !(b["col"] in w), e["structure"]["bands"])
+            return (own || haskey(p["derived"], "derived/$o.split_jacobian.esm") ? "split_jacobian" : "jacobian",)
+        end
         # An operator with held observeds has a held-values document (§6.9, D165).
         held_kinds(o) = haskey(p["operators"][o], "held") ? ("held",) : ()
+        # §6.13 (D251): a solved operator with invariant observeds has an invariant document.
+        invariant_kinds(o) = haskey(p["operators"][o], "invariant") ? ("invariant",) : ()
         @test sort!(collect(keys(p["derived"]))) ==
             sort!(
             vcat(
-                ["derived/$o.$k.esm" for o in ops for k in (first_kind(o), jac_kinds(o)..., time_kinds(o)..., held_kinds(o)..., frozen_kinds(o)..., product_kinds(o)...)],
+                ["derived/$o.$k.esm" for o in ops for k in (first_kind(o), jac_kinds(o)..., time_kinds(o)..., held_kinds(o)..., frozen_kinds(o)..., invariant_kinds(o)..., product_kinds(o)...)],
                 ["derived/$o.map.esm" for o in maps], ["derived/$o.limit.esm" for o in limits],
                 # §6.10 (D212): each subcycle with `tolerance.locate` has a
                 # switching document.
@@ -696,7 +710,7 @@ const PLAN_FILES = String[]
                 isempty(ops) ? ["derived/state.esm"] : String[],
                 # §6.12 (D250): the kept document, exactly when the plan keeps observeds.
                 haskey(p, "kept") ? ["derived/kept.esm"] : String[],
-                # §6.13 (D262): a handed document per span.
+                # §6.14 (D262): a handed document per span.
                 String[h["document"] for h in get(p, "handed", Any[])]
             )
         )
@@ -724,12 +738,15 @@ const PLAN_FILES = String[]
                 # readers, never of the kept document itself.
                 x["kind"] == "kept" && @test !occursin("esm_integrator_kept", String(copy(bytes)))
             elseif x["kind"] == "handed"
-                # §6.13: a map document of the span's handed observeds, named for it.
+                # §6.14: a map document of the span's handed observeds, named for it.
                 @test !haskey(x, "operator")
                 @test doc["esm"] == "2.6.0" && doc["metadata"] == Dict("name" => basename(path)[1:(end - 4)])
                 @test any(h -> h["document"] == path, p["handed"])
-            elseif x["kind"] in ("rhs", "residual", "frozen_residual", "map", "limit", "held", "switching")
+            elseif x["kind"] in ("rhs", "residual", "frozen_residual", "map", "limit", "held", "switching", "invariant")
                 @test doc["esm"] == "2.6.0" && doc["metadata"] == Dict("name" => x["operator"])
+                # §6.13: an invariant observed is a parameter of the invariant
+                # document's readers, never of the invariant document itself.
+                x["kind"] == "invariant" && @test !occursin("esm_integrator_invariant", String(copy(bytes)))
             elseif x["kind"] in ("vjp", "frozen_vjp")
                 # EarthSciASTDiff's product document (§6.6): its inputs and
                 # outputs are the plan entry's, declared in `VjpEval`.
@@ -754,7 +771,11 @@ const PLAN_FILES = String[]
                 entry = p["operators"][x["operator"]]
                 nb = length(
                     x["kind"] == "time_derivative" ? entry["structure"]["time_bands"] :
-                        x["kind"] == "frozen_jacobian" ? entry["frozen_bands"] : entry["structure"]["bands"]
+                        x["kind"] == "frozen_jacobian" ? entry["frozen_bands"] :
+                        # A split document (§6.2): the bands whose column the operator writes.
+                        x["kind"] == "split_jacobian" ?
+                        filter(b -> b["col"] in entry["writes"], entry["structure"]["bands"]) :
+                        entry["structure"]["bands"]
                 )
                 # The band fields, plus the observeds subtree sharing hoists
                 # (`Jcse<n>`, esm-jacobian-spec §8.1; D90).
@@ -769,14 +790,15 @@ const PLAN_FILES = String[]
         let b = d.ctx.backend, ctx = d.ctx, L = EarthSciIntegrator.layout!(b, ctx)
             for o in ops
                 a = b.ops[o]
-                jfields = EarthSciIntegrator.band_fields(L, a.bands)
+                # A split document's fields are its own-column bands (§6.2).
+                jfields = EarthSciIntegrator.band_fields(L, last(EarthSciIntegrator.jacobian_bands(a)))
                 rb = EarthSciIntegrator.rhs_built!(b, ctx, ctx.ops[o])
                 docs = Any[(a.rhs, rb, Vector{Int}[])]
                 o in fonly || push!(docs, (a.jac, EarthSciIntegrator.jac_built!(b, ctx, ctx.ops[o]), jfields))
                 for (dd, built, fields) in docs
                     parsed = EarthSciAST.load_string(dd.bytes)
                     @test EarthSciAST.serialize_esm_file(parsed) == EarthSciAST.serialize_esm_file(dd.file)
-                    # §6.13: the pass of handed-on observeds rewrites a
+                    # §6.14: the pass of handed-on observeds rewrites a
                     # reader's right-hand side after the planner's last build
                     # of it (its handed observeds become states).
                     dd === a.rhs && any(h -> haskey(h["readers"], "derived/$o.rhs.esm"), get(p, "handed", Any[])) && continue
@@ -792,6 +814,8 @@ const PLAN_FILES = String[]
                     # after the planner's last build of it, which still
                     # computes the kept observeds itself.
                     occursin("esm_integrator_kept", dd.bytes) && continue
+                    # §6.13: likewise the pass of solve-invariant observeds.
+                    occursin("esm_integrator_invariant", dd.bytes) && continue
                     for (s, (t, u)) in enumerate(EarthSciIntegrator.samples!(b, ctx))
                         F = EarthSciIntegrator.sample_forcing(b, ctx, s)
                         @test EarthSciIntegrator.eval_slots(B, u, t, F) == EarthSciIntegrator.eval_slots(built, u, t, F)

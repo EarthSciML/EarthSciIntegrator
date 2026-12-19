@@ -154,25 +154,43 @@ fn every_golden_without_data_runs_the_same_from_memory() {
 fn a_plan_in_memory_runs_with_other_values() {
     use earthsci_integrator::forcing::DataOptions;
     use earthsci_integrator::planned::{
-        load_plan_files_with_array_inputs, load_plan_with_array_inputs,
+        load_plan_files_with_array_inputs, load_plan_files_with_array_inputs_and_options,
+        load_plan_with_array_inputs,
     };
     use earthsci_integrator::serve::Server;
     let dir = fixtures().join("toy_subcycle_groups/limits.golden");
     let values = serde_json::json!({"Box.m": 0.75, "Box.x": [2.0, 0.5], "Box.s": [3.0, 20.0]});
     let values = values.as_object().unwrap();
     let run = |lp, values: &serde_json::Map<String, serde_json::Value>| {
+        let lp: earthsci_integrator::planned::LoadedPlan<f64> = lp;
+        let passes = lp.passes.clone();
+        let builds = passes.summary().builds;
         let mut server = Server::new(lp).unwrap();
         let (mut u, mut p) = server.initial(values).unwrap();
+        if !values.is_empty() {
+            assert_eq!(passes.summary().builds, builds + 1);
+        }
         server.apply(values, &mut u, &mut p).unwrap();
         let out = server.run(&u, &p).unwrap();
         server.states_json(&out.outputs).to_string()
     };
     let disk = run(
-        load_plan_with_array_inputs::<f64>(&dir, &DataOptions::default()).unwrap(),
+        load_plan_with_array_inputs::<f64, _>(&dir, &DataOptions::default(), ["Box.s"]).unwrap(),
         values,
     );
-    let memory = || load_plan_files_with_array_inputs::<f64>(&files(&dir)).unwrap();
+    let memory = || load_plan_files_with_array_inputs::<f64, _>(&files(&dir), ["Box.s"]).unwrap();
     assert_eq!(disk, run(memory(), values));
+    let data = DataOptions {
+        passes: earthsci_ast::PassSwitches::parse("fuse=off").unwrap(),
+        ..Default::default()
+    };
+    let switched =
+        load_plan_files_with_array_inputs_and_options(&files(&dir), &data, ["Box.s"]).unwrap();
+    let passes = switched.passes.clone();
+    assert_eq!(disk, run(switched, values));
+    let summary = passes.summary();
+    let fuse = summary.passes.iter().find(|p| p.name == "fuse").unwrap();
+    assert!(!fuse.on && fuse.builds == 0, "{summary}");
     // The values took effect.
     assert_ne!(disk, run(memory(), &serde_json::Map::new()));
 

@@ -138,12 +138,14 @@ include("planner/locate.jl")
 include("planner/outputs.jl")
 include("planner/settings.jl")
 include("planner/kept.jl")
+include("planner/invariant.jl")
 include("planner/handed.jl")
 include("planner/planner.jl")
 include("planner/cache.jl")
 
 # Executing a plan (spec/operator-interface.md §8): operators built from the
 # plan's derived documents, run by the schedule interpreter above.
+include("pass_switches.jl")
 include("forcing_runtime.jl")
 include("plan_runtime.jl")
 include("split_explicit.jl")
@@ -157,9 +159,9 @@ include("serve.jl")
     odefunction(ops::OperatorSum; inplace=true)
     odefunction(leaf::LeafNode; inplace=true)
 
-The sum of a leaf's operators as a `SciMLBase.ODEFunction` with `jac`, `tgrad`,
-`vjp` and `jvp` filled from the operator calls (operator-interface.md §5,
-D33).
+The sum of a leaf's operators as a `SciMLBase.ODEFunction`. The adapter
+supplies `jac` and `tgrad`, and in-place `vjp` and `jvp`, when the operators
+provide the corresponding derivatives (operator-interface.md §5, D33).
 """
 function odefunction end
 
@@ -169,7 +171,7 @@ export SPEC_VERSION, UnsupportedError, ConfigError, ReplayMismatchError
 export rhs!, jvp_u!, vjp_u!, vjp_p!, jac!, ft!, hess_u!, hess_p!, ft_vjp_u!, ft_vjp_p!
 export apply!, map_vjp!, map_jvp!
 export toy_problem, TABLEAUS, build_run, forward!, replay, gradient, odefunction
-export plan_problem, build_plan_run, PlannedOperator, serve_plan
+export plan_problem, build_plan_run, PlannedOperator, serve_plan, pass_summary, pass_builds, PassSummary
 export plan, plan_into, plan_dict, plan_json, write_plan, PlannerRefusal, PlannerStageError, PlanBackend, PendingBackend, DiffBackend, BandEntry, jcs
 export observed_document, ObservedDocument, observed_values, observed_names
 export profile_enable!, profile_enabled, profile_reset!, profile_report, profile_table, profile_write_json

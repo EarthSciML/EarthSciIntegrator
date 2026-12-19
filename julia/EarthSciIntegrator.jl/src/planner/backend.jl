@@ -180,15 +180,18 @@ mutable struct DiffBackend <: PlanBackend
     validate::String
     # The kept observeds (spec/plan.md §6.12, D250), when the pass kept some.
     kept::Union{Nothing, Vector{String}}
-    # The handed-on observeds' spans (spec/plan.md §6.13, D262), when the
+    # The handed-on observeds' spans (spec/plan.md §6.14, D262), when the
     # pass handed some on.
     handed::Union{Nothing, Vector{Any}}
+    # Each solved operator's invariant observeds (spec/plan.md §6.13, D251).
+    invariant::Dict{String, Vector{String}}
 end
 DiffBackend(; validate::AbstractString = "structural") = DiffBackend(
     nothing, Dict{String, OperatorArtifacts}(), nothing, nothing, nothing, nothing, Dict{String, Any}(), Dict{String, Any}(),
     Dict{String, Any}(),
     Dict{String, Vector{Tuple{String, Any}}}(), Dict{String, Vector{Dict{String, Any}}}(), Dict{String, Any}(),
-    Dict{String, Tuple{Vector{Tuple{String, Any}}, Dict{String, Any}}}(), Dict{String, Any}(), check_validate(validate), nothing, nothing
+    Dict{String, Tuple{Vector{Tuple{String, Any}}, Dict{String, Any}}}(), Dict{String, Any}(), check_validate(validate), nothing, nothing,
+    Dict{String, Vector{String}}()
 )
 
 """
@@ -216,6 +219,7 @@ function bind!(b::DiffBackend, ctx)
     empty!(b.frozen_observeds)
     empty!(b.products)
     empty!(b.observed_docs)
+    empty!(b.invariant)
     b.kept = nothing
     b.handed = nothing
     return b
@@ -587,10 +591,11 @@ end
 Restrict the operator's Jacobian document to the bands whose column the
 operator writes, and return `true`, when some band's column falls outside
 its `writes` (§6.2, `split_jacobian`). The caller decides that only implicit
-split stages differentiate the operator. Such a stage takes derivatives with
-every other state held at its supplied value, so the other columns are never
-read, and differentiating them can cost far more than the document a stage
-reads (a horizontal stencil of states the stage holds). The plan's
+split stages, or only uses that read the operator's own columns (D257),
+differentiate the operator. Such a use takes derivatives with every other
+state held at its supplied value, so the other columns are never read, and
+differentiating them can cost far more than the document the use reads (a
+horizontal stencil of states a stage holds, the inputs of a leaf). The plan's
 `structure.bands` stays the full structural list. Must be called before the
 Jacobian document is first built.
 """
@@ -605,9 +610,16 @@ function split_jacobian!(b::DiffBackend, ctx, op::PlanOperator)
     return true
 end
 
-"""The operator's Jacobian document (§6.2), built on first use."""
+"""
+The operator's Jacobian document (§6.2), built on first use: with only the
+bands whose column the operator writes ([`split_jacobian!`](@ref)) when every
+use of the schedule that reads it reads only those columns and the run
+config has no `adjoint` ([`own_columns_only`](@ref), D257).
+"""
 function jacobian_document!(b::DiffBackend, ctx, op::PlanOperator)
     a = artifacts!(b, ctx, op)
+    a.jac === nothing && !haskey(ctx.config, "adjoint") &&
+        own_columns_only(ctx.schedule, op.name, op.writes) && split_jacobian!(b, ctx, op)
     # §6.2 item 5: the right-hand-side document's stubs, so the data-fed
     # parameters keep their data rules (EarthSciASTDiff#55).
     a.jac === nothing &&
@@ -788,9 +800,12 @@ function jac_built!(b::DiffBackend, ctx, op::PlanOperator)
     a = artifacts!(b, ctx, op)
     if a.jac_built === nothing
         L = layout!(b, ctx)
+        # The document first: it decides whether the bands are restricted
+        # to the operator's own columns (D257).
+        doc = jacobian_document!(b, ctx, op)
         _, bands = jacobian_bands(a)
         a.jac_built = build_document(
-            jacobian_document!(b, ctx, op).flat, L, ctx.time; fields = band_fields(L, bands), probes = held_probes(ctx, op)
+            doc.flat, L, ctx.time; fields = band_fields(L, bands), probes = held_probes(ctx, op)
         )
         a.points = band_points(L, bands; operators = a.rhs.flat.template_registry)
     end
@@ -1026,6 +1041,35 @@ function sparse_cell_blocks(a::OperatorArtifacts, axes, collect_pattern)
     return (; axes, names, vars, size, pattern)
 end
 
+"""
+    block_axes(a, blocks)
+
+The blocks of a solved operator as small as its coupling (§5.4, D256): the
+cell axes of `blocks` extended, in code-point order, by each further index set
+that every variable of the band list carries at one dimension and along which
+no band couples two elements, so that each block holds the elements of one
+index along it. The Jacobian pattern within a cell is then the same for every
+cell and falls into one connected part per index of the set, which a solve's
+linear solves and its convergence test take as blocks of their own.
+"""
+function block_axes(a::OperatorArtifacts, blocks)
+    candidates = nothing
+    for en in a.entries, name in (en.u, en.v)
+        variable = get(a.sv.variables, name, nothing)
+        (variable === nothing || variable.shape === nothing) && return blocks
+        shape = variable.shape
+        once = Set{String}(String(d) for d in shape if count(==(d), shape) == 1)
+        candidates = candidates === nothing ? once : intersect(candidates, once)
+    end
+    candidates === nothing && return blocks
+    for set in sort!(collect(candidates))
+        set in blocks.axes && continue
+        refined = sparse_cell_blocks(a, vcat(blocks.axes, set), true)
+        refined === nothing || (blocks = refined)
+    end
+    return blocks
+end
+
 # The leaves store each index's current Markowitz cost. Internal nodes
 # store the cheapest descendant, with ties resolved by natural index.
 function update_pivot_cost!(tree, at, value)
@@ -1118,7 +1162,7 @@ function coupling(op::PlanOperator, m::PlanModel, axes::Axes)
     return first(classify_bands(states, m.shapes, axes, m.sizes))
 end
 
-function operator_structure(b::DiffBackend, ctx, op::PlanOperator, frozen_only::Bool = false)
+function operator_structure(b::DiffBackend, ctx, op::PlanOperator, frozen_only::Bool = false, refine_blocks::Bool = is_algebraic(op))
     a = artifacts!(b, ctx, op; coefficients = !frozen_only)
     m, axes = ctx.model, ctx.axes
     if is_algebraic(op)
@@ -1137,6 +1181,8 @@ function operator_structure(b::DiffBackend, ctx, op::PlanOperator, frozen_only::
     if !frozen_only && !(cls in (:empty, :block_diagonal))
         cax = cell_axes(axes, a)
         cax === nothing || (blocks = sparse_cell_blocks(a, cax, cpl === :pointwise))
+        # §5.4, D256: a solved operator's blocks as small as its coupling.
+        blocks !== nothing && refine_blocks && cpl === :pointwise && (blocks = block_axes(a, blocks))
     end
     blocks === nothing || (cls = :cell_block)
     s = Dict{String, Any}(
@@ -1298,8 +1344,9 @@ function derived_and_validation(b::DiffBackend, ctx, schedule = nothing; validat
         op = ctx.ops[o]
         docs = Any[(is_algebraic(op) ? "residual" : "rhs", artifacts!(b, ctx, op).rhs)]
         if !(o in rhs_only)
-            kind = o in split_jac && !is_algebraic(op) && split_jacobian!(b, ctx, op) ? "split_jacobian" : "jacobian"
-            push!(docs, (kind, jacobian_document!(b, ctx, op)))
+            o in split_jac && !is_algebraic(op) && b.ops[o].jac_bands === nothing && split_jacobian!(b, ctx, op)
+            jd = jacobian_document!(b, ctx, op)
+            push!(docs, (b.ops[o].jac_bands === nothing ? "jacobian" : "split_jacobian", jd))
         end
         if o in timed
             # §6.7: the document, and the time bands in the plan's structure.

@@ -1068,12 +1068,11 @@ fn disk_backed_checkpoints_produce_the_same_adjoint_and_replay() {
 /// invocation. Results are the same bits, and only the counts differ.
 #[test]
 fn one_step_leaves_skip_the_end_of_step_value() {
-    // A power of two, so that every macro step's t1 - t0 is H exactly. With
-    // another step the two runs may differ by an ulp, as the spec has them:
-    // `"step"` takes one step of Δ = t1 - t0, a numeric `dt` substeps of
-    // `dt` (spec/run-config.md §4.2), and the macro boundaries are
-    // t0 + k dt by multiplication (§5), so Δ need not be `dt` (at 0.005,
-    // the third and fourth steps' Δ are an ulp below and above it).
+    // A power of two makes every macro interval Δ equal to H exactly.
+    // At H = 0.005 the third interval is an ulp shorter than H, so the
+    // numeric dt's stop step of min(dt, Δ) (§10 of spec/methods.md) matches
+    // "step". The fourth interval is an ulp longer, so numeric dt keeps H
+    // while "step" takes the full Δ, which can change the result's bits.
     const H: f64 = 1.0 / 256.0;
     for (alg, stages) in [
         ("ForwardEuler", 1u64),
@@ -1119,4 +1118,58 @@ fn one_step_leaves_skip_the_end_of_step_value() {
     let s = spec(&r, (0.0, 4.0 * H), Some(&[2.0 * H, 4.0 * H]));
     let f = s.forward(&s.u0(), &s.problem.p).unwrap();
     assert_eq!(f.rhs_calls, 4 * 3);
+}
+
+#[test]
+fn scoped_one_step_leaves_skip_the_end_of_step_value() {
+    const H: f64 = 1.0 / 256.0;
+    for (scope, units) in [("cell", 64), ("shard", 2)] {
+        let r = advection(
+            json!({"sequence": [
+                {"leaf": "transport", "alg": "SSPRK33", "dt": "step"},
+                {"leaf": "reaction", "alg": "Heun", "dt": "step",
+                 "control": {"dt_scope": scope}, "partition": {"shards": 2}}
+            ]}),
+            H,
+            None,
+        );
+        let s = spec(&r, (0.0, H), None);
+        let f = s.forward(&s.u0(), &s.problem.p).unwrap();
+        assert_eq!(f.accepted, 1 + units, "{scope}");
+        assert_eq!(f.rhs_calls, 3 + 2 * units, "{scope}");
+    }
+}
+
+#[test]
+fn accumulated_leaves_skip_the_end_of_step_value() {
+    const H: f64 = 1.0 / 256.0;
+    let r = rc(
+        "toy:forced_decay",
+        json!({"every": {"leaf": "decay", "alg": "Heun", "dt": "accumulated"},
+               "period": 2.0 * H, "phase": H}),
+        H,
+        None,
+    );
+    // Check the totals through each firing and the step recorded for each invocation.
+    for firings in 1..=2 {
+        let s = spec(&r, (0.0, firings as f64 * 2.0 * H), None);
+        let f = s.forward_with_history(&s.u0(), &s.problem.p).unwrap();
+        assert_eq!(f.rhs_calls, 2 * firings);
+        let invocations: Vec<_> = f
+            .tape
+            .records
+            .iter()
+            .filter_map(|record| match record {
+                TapeRecord::Leaf {
+                    accepted, steps, ..
+                } => Some((*accepted, steps.as_slice())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(invocations.len(), firings as usize);
+        for (i, (accepted, steps)) in invocations.into_iter().enumerate() {
+            assert_eq!(accepted, 1);
+            assert_eq!(steps, &[[i as f64 * 2.0 * H, 2.0 * H]]);
+        }
+    }
 }

@@ -1,4 +1,4 @@
-# Handed-on observeds at run time (spec/plan.md §6.13, D262); Rust's
+# Handed-on observeds at run time (spec/plan.md §6.14, D262); Rust's
 # handed.rs. A plan's `handed` lists spans of a sequence: the span's handed
 # document is evaluated at the entry state of child `from`, and until child
 # `to` has run every evaluation of a reader document sets the reader's
@@ -196,16 +196,16 @@ function with_handed(d::PlanDocument, states, opname)
     return _with(d; handed = slots)
 end
 
-"""The handed states' values of `d` into `U` (§6.13); an error when a span is not open, or when it was evaluated at a group's cells and `d` is not (`at_cells`)."""
+"""The handed states' values of `d` into `U` (§6.14); an error when a span is not open, or when it was evaluated at a group's cells and `d` is not (`at_cells`)."""
 function fill_handed!(U, d, at_cells::Bool)
     s = handed_store()
     for (key, idx, sl) in d.handed
         v = get(s.spans, key, nothing)
         v === nothing &&
-            error("$(basename(d.path)): its handed-on values were not evaluated at the entry of their span (spec/plan.md §6.13)")
+            error("$(basename(d.path)): its handed-on values were not evaluated at the entry of their span (spec/plan.md §6.14)")
         vals, cells = v
         cells && !at_cells &&
-            error("$(basename(d.path)): its handed-on values were evaluated at a group's cells, and it is evaluated over the whole domain (spec/plan.md §6.13)")
+            error("$(basename(d.path)): its handed-on values were evaluated at a group's cells, and it is evaluated over the whole domain (spec/plan.md §6.14)")
         U[sl] .= vals[idx]
     end
     return U

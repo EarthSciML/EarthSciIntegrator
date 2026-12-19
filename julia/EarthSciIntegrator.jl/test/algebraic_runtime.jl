@@ -58,6 +58,36 @@ function _adjoint_run(fixture, case)
     return run, pp
 end
 
+@testset "bounded restricted solve refuses an adjoint" begin
+    input = joinpath(PFIX, "toy_resolve_decay", "resolve.run.json")
+    cfg = JSON.parsefile(input)
+    model = JSON.parsefile(joinpath(dirname(input), cfg["model"]))
+    box = model["models"]["Box"]
+    # x' = -x supports the leaf adjoint; 2z = x still needs d(residual)/dx.
+    box["equations"][2]["rhs"]["args"][2] = "x"
+    box["variables"]["z"]["lb"] = 0.0
+    popfirst!(cfg["schedule"]["sequence"])
+    mktempdir() do dir
+        cfg["model"] = "model.esm"
+        write(joinpath(dir, cfg["model"]), JSON.json(model))
+        path = joinpath(dir, "run.json")
+        write(path, JSON.json(cfg))
+        draft = AR.plan(path)
+        @test haskey(AR.plan_dict(draft)["derived"], "derived/alg.split_jacobian.esm")
+        out = joinpath(dir, "plan")
+        AR.write_plan(draft, out)
+        run, pp = AR.build_plan_run(out)
+        @test AR.forward!(run).retcode == "Success"
+        @test _end(run, pp, "Box.z") ≈ _end(run, pp, "Box.x") ./ 2
+
+        rc = Dict{String, Any}(
+            "esm_integrator" => "0.1.0", "schedule" => pp.plan["schedule"], "step" => pp.plan["step"],
+            "adjoint" => Dict("functional" => Dict("sum" => "Box.z", "over" => "final"), "wrt" => ["u0"])
+        )
+        @test_throws r"solve node z_after does not provide vjp_u" AR.build_run(rc; tspan = pp.prob.tspan, prob = pp.prob)
+    end
+end
+
 """
 The relative error of central differences of the frozen-tape functional
 (spec/adjoint.md §7.2) against the gradient's directional derivative, the
@@ -106,6 +136,40 @@ function _node_dot(ops, info, u, z, p, t, held, up, wrt_p; seed = 2)
 end
 
 @testset "algebraic runtime" begin
+    @testset "planned Jacobian entry selection" begin
+        mktempdir() do dir
+            AR.write_plan(AR.plan(joinpath(PFIX, "toy_cubic_roots", "newton.run.json")), dir)
+            run, _ = AR.build_plan_run(dir)
+            node = run.root
+            op = only(node.ops)
+            u = copy(run.u0)
+            p = run.p
+            dofs = node.info.dofs
+            u[dofs] .= eachindex(dofs)
+            @testset "broad solves leave the row index unbuilt" begin
+                for rows in (dofs, reverse(dofs)[1:3])
+                    J = AR.residual_jacobian(node.ops, rows, u, u[rows], p, 0.0)
+                    @test all(i -> J[(i, i)] == -1 - 3u[rows[i]]^2, eachindex(rows))
+                    @test op.by_row.value === nothing
+                end
+            end
+            @testset "group misses leave the full band cache intact" begin
+                # Seed a full cache and check a subset hit at the same state.
+                full = AR.residual_jacobian(node.ops, collect(eachindex(u)), u, u, p, 0.0)
+                vals = op.cache.vals
+                programs = AR.CellPrograms(["cell"])
+                for (cell, d) in enumerate(dofs)
+                    jac = () -> AR.residual_jacobian(node.ops, [d], u, [u[d]], p, 0.0)
+                    expected = Dict((1, 1) => full[(d, d)])
+                    @test isequal(jac(), expected)
+                    scope = AR.GroupCells(programs, reshape(Int32[cell], 1, 1))
+                    @test isequal(task_local_storage(jac, :esi_group_cells, scope), expected)
+                    @test op.cache.vals === vals
+                end
+            end
+        end
+    end
+
     @testset "cubic_roots $case" for case in ("newton", "newton_inexact", "ptc")
         run, pp = _run_case("toy_cubic_roots", case)
         @test run.outputs[end][1] == 1.0
@@ -323,6 +387,46 @@ end
         @test iters["newton_block"] == 6
         @test iters["ptc_block"] == 70
     end
+    @testset "section_blocks: blocks as small as the coupling, each converging on its own (D256)" begin
+        # Stopped blocks have no matrix, even when their rows were evaluated.
+        B = AR.SolveBlocks([[1], [2]], [(1, 1), (2, 1)])
+        matrices = AR._block_matrices(Dict((1, 1) => -1.0, (2, 2) => -2.0), 0.0, falses(2), B, [false, true])
+        @test matrices[1] === nothing
+        @test only(matrices[2]) == 2.0
+        # w[cell, sec], s[cell, sec, salt], column-major.
+        T1 = [2.0 3.0 0.4 0.2; 0.5 4.0 1.5 5.0]
+        T2 = [1.0 1.0 1.0 0.3; 1.0 2.0 0.5 1.0]
+        w = [T1[c, q] > T2[c, q] ? T2[c, q] : (T1[c, q] + T2[c, q]) / 2 for c in 1:2, q in 1:4]
+        s = zeros(2, 4, 2)
+        for c in 1:2, q in 1:4
+            T1[c, q] > T2[c, q] && (s[c, q, 1] = T1[c, q] - T2[c, q])
+        end
+        for case in ("newton_block", "newton_global", "ptc_block")
+            run, pp = _run_case("section_blocks", case)
+            @test isapprox(_end(run, pp, "Phase.w"), vec(w); atol = 1.0e-10)
+            @test isapprox(_end(run, pp, "Phase.s"), vec(s); atol = 1.0e-10)
+        end
+        # Under step_scope block, changing T1[2, 4] leaves section (1, 1)'s
+        # bits unchanged.
+        fixture = joinpath(PFIX, "section_blocks")
+        for case in ("newton_block", "ptc_block")
+            ends = map((nothing, 9.0)) do t1
+                model = JSON.parsefile(joinpath(fixture, "model.esm"))
+                t1 === nothing || (model["models"]["Phase"]["variables"]["T1"]["default"][2][4] = t1)
+                dir, out = mktempdir(), mktempdir()
+                write(joinpath(dir, "model.esm"), JSON.json(model))
+                cp(joinpath(fixture, "$case.run.json"), joinpath(dir, "$case.run.json"))
+                AR.write_plan(AR.plan(joinpath(dir, "$case.run.json")), out)
+                run, pp = AR.build_plan_run(out)
+                AR.forward!(run; history = true)
+                (_end(run, pp, "Phase.w"), _end(run, pp, "Phase.s"))
+            end
+            (wa, sa), (wb, sb) = ends
+            @test wa[1] === wb[1]
+            @test sa[1] === sb[1] && sa[9] === sb[9]
+            @test wa[8] != wb[8]
+        end
+    end
     @testset "box_relax: MOSAIC's relaxation (D173)" begin
         # Cell 2 snaps to 0 on the first pass, cell 3 stops when its solid
         # passes 98% of its total (pass 4), cell 1 when its measure is within
@@ -447,6 +551,46 @@ end
                 end
             end
         end
+    end
+    @testset "relax stops active blocks by observed or measure" begin
+        blocks = [[1, 2], [3, 4], [5, 6], [7]]
+        stopped = BitVector([false, false, false, true])
+        vals = [[-1.0, 0.0, 0.0]]
+        stop = AR.RelaxSlotTable([nothing, (1, 1), (1, 2), nothing, (1, 3), nothing, nothing])
+        φ = [1.0, 1.0, -0.125, 0.0, 0.0, 1.0, 1.0]
+        AR._relax_stop!(stopped, blocks, vals, stop, φ, 0.125)
+        @test stopped == [true, true, false, true]
+    end
+    @testset "relax active-cell buffer" begin
+        on = trues(194)
+        buf = Int[]
+        @test AR._relax_active_cells!(buf, on) === nothing
+        @test isempty(buf)
+
+        fill!(on, false)
+        on[[2, 129, 194]] .= true
+        @test AR._relax_active_cells!(buf, on) === buf
+        @test buf == [2, 129, 194]
+        on[129] = false
+        @test AR._relax_active_cells!(buf, on) == [2, 194]
+    end
+    @testset "relax slots are cached by part mapping" begin
+        F = AR.FrozenDocs(
+            ["field", "scalar", "wrong_size"], nothing, nothing, 9,
+            [1, 2, 3], [[4, 5], [6], [7, 8, 9]], NTuple{3, Int}[]
+        )
+        info = AR.AlgebraicInfo([1, 2, 3], ["z", "z", "w"], fill(nothing, 3), fill(nothing, 3), F)
+        part = Dict("z" => "field")
+        same = Dict("z" => "field")
+        @test same !== part
+        slots = AR._relax_slots(info, F, part)
+        @test slots == [(1, 1), (1, 2), nothing]
+        @test AR._relax_slots(info, F, same) === slots
+
+        other = AR._relax_slots(info, F, Dict("z" => "scalar"))
+        @test other !== slots
+        @test other == [(2, 1), (2, 1), nothing]
+        @test_throws AR.ConfigError AR._relax_slots(info, F, Dict("z" => "wrong_size"))
     end
     @testset "box_relax_last: one evaluation per relax pass (D245)" begin
         # The frozen residual document gives the residual: a pass evaluates
@@ -915,6 +1059,38 @@ end
         @test g[findfirst(==("Box.cap"), pp.prob.pnames)] ≈ 0.375 atol = 1.0e-14
         err, D = _fd_error(run)
         @test err <= 1.0e-6
+    end
+    @testset "DAE initialization stops each independent block (D256)" begin
+        mktempdir() do dir
+            fixture = joinpath(PFIX, "block_steps")
+            model = JSON.parsefile(joinpath(fixture, "model.esm"))
+            pair = model["models"]["Pair"]
+            pair["variables"]["a"]["default"] = [1.0e-8, 1.0]
+            pair["variables"]["z0"]["default"] = [0.0, 0.0]
+            delete!(pair["variables"], "c")
+            idx(v) = Dict("op" => "index", "args" => [v, "i"])
+            # G = a[i] * (1 - z[i]); only the second cell needs a Newton step.
+            only(pair["equations"])["lhs"]["expr"] =
+                Dict("op" => "*", "args" => [idx("a"), Dict("op" => "-", "args" => [1, idx("z")])])
+            write(joinpath(dir, "model.esm"), JSON.json(model))
+            rc = JSON.parsefile(joinpath(fixture, "newton_block.run.json"))
+            rc["schedule"] = Dict(
+                "coupled" => ["pair"], "alg" => "Rodas4",
+                "initialize" => Dict(
+                    "newton" => Dict(), "linsolve" => "block_lu", "step_scope" => "block",
+                    "converged" => Dict("residual" => 1.0e-6),
+                ),
+            )
+            rcpath = joinpath(dir, "run.json")
+            write(rcpath, JSON.json(rc))
+            out = mkpath(joinpath(dir, "plan"))
+            AR.write_plan(AR.plan(rcpath), out)
+            run, _ = AR.build_plan_run(out)
+            node = run.root
+            ctx = AR.ExecCtx(1, 1.0, Dict{String, Int}(), AR.ForwardMode(run.tape, run.controllers))
+            u = AR.dae_initialize(run, ctx, node, run.u0, 0.0)
+            @test u[node.dae.info.dofs] == [0.0, 1.0]
+        end
     end
     # The adjoint of an index-1 DAE (spec/adjoint.md §5.10, D127) with respect
     # to the initial state: ESDIRK steps with σM − J and the consistent

@@ -51,7 +51,9 @@ pub(crate) struct LaneLeaf<'a, T: Scalar> {
     lw: Option<LeafWork<T>>,
     /// The leaf's state vector.
     x: Vec<T>,
-    p: Vec<f64>,
+    /// The parameters: the run's own vector, borrowed, so that the
+    /// documents find their forcing sets by its parameter scope (D260).
+    p: std::borrow::Cow<'a, [f64]>,
     pbuf: Vec<f64>,
     args: CallArgs,
     t0: f64,
@@ -152,7 +154,7 @@ impl<'a, T: Scalar> LaneLeaf<'a, T> {
         x0: &[T],
         model: &'a RefCell<&'a mut [T]>,
         mut persist: LeafPersist,
-        p: Vec<f64>,
+        p: std::borrow::Cow<'a, [f64]>,
         t0: f64,
         t1: f64,
         macro_dt: f64,
@@ -181,7 +183,7 @@ impl<'a, T: Scalar> LaneLeaf<'a, T> {
         let pbuf = if leaf.binds.is_empty() {
             Vec::new()
         } else {
-            p.clone()
+            p.to_vec()
         };
         let delta = t1 - t0;
         let mut lane = LaneLeaf {

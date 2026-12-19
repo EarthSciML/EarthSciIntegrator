@@ -378,11 +378,50 @@ fn profile_counts() {
         })
         .collect();
     eprintln!("box_relax_group documents: {docs:?}");
-    // Passes 5 to 9 get both results from the frozen residual at cell 2 alone.
-    assert!(!docs.contains_key("salt.residual@cells"), "{docs:?}");
+    // The frozen residual document gives the residual (D245): the bounds'
+    // evaluation at the warm start serves pass 1 (one start evaluation),
+    // pass 1's snap and passes 2 to 4 evaluate it over the whole domain,
+    // and passes 5 to 9 at cell 2 alone, once per pass; the residual
+    // document is not evaluated.
+    assert_eq!(docs.get("salt.residual@cells"), None, "{docs:?}");
+    assert_eq!(docs.get("salt.residual@domain"), None, "{docs:?}");
     assert_eq!(docs.get("salt.frozen_residual@cells"), Some(&(5, 5)));
+    assert_eq!(
+        docs.get("salt.frozen_residual@domain").map(|x| x.0),
+        Some(5),
+        "{docs:?}"
+    );
     let table = profile::format_table(&r);
     assert!(table.contains("schedule nodes account for"), "{table}");
+
+    // D256: later Jacobians and residuals omit sections that have stopped.
+    let rc = fixtures()
+        .join("section_blocks")
+        .join("newton_block.run.json");
+    let (_, r) = profiled(&rc, &scratch("section_blocks"), None, 1);
+    let documents = r["documents"].as_array().unwrap();
+    let counts = |document: &str, at: &str| {
+        documents
+            .iter()
+            .find(|d| d["document"] == document && d["at"] == at)
+            .map(|d| {
+                (
+                    d["evaluations"].as_u64().unwrap(),
+                    d["served"].as_u64().unwrap(),
+                )
+            })
+            .unwrap_or_default()
+    };
+    let (j_calls, j_cells) = counts("phase.jacobian", "cells");
+    let (g_calls, g_cells) = counts("phase.residual", "cells");
+    assert!(j_calls > 0 && j_cells < 8 * j_calls, "{r:#}");
+    assert!(g_calls > 0 && g_cells < 8 * g_calls, "{r:#}");
+    let (j_domain, _) = counts("phase.jacobian", "domain");
+    assert_eq!(
+        j_cells + 8 * j_domain,
+        r["solves"][0]["blocks_iterated"].as_u64().unwrap(),
+        "{r:#}"
+    );
 
     // Step doubling of grouped trials, with a Newton solve and a leaf.
     let rc = fixtures()

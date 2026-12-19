@@ -186,7 +186,7 @@ pub struct Planned {
     /// §6.12 (D250): the kept observeds, in code-point order, when the
     /// pass kept some; their document is among `observed_docs`.
     pub kept: Option<Vec<String>>,
-    /// §6.13 (D262): the handed-on observeds' spans, when the pass handed
+    /// §6.14 (D262): the handed-on observeds' spans, when the pass handed
     /// some on; their documents are among `observed_docs`.
     pub handed: Option<Vec<Value>>,
     /// `plan.report.json` (§1): what differs between implementations.
@@ -756,6 +756,12 @@ fn plan_read(
     let mut lagged_docs: BTreeMap<String, Value> = BTreeMap::new();
     let mut rhs_sum = sumcheck::RhsSum::new(&info);
     let mut jac_docs = BTreeMap::new();
+    // §6.2, D257: whether every Jacobian use of operator `name` reads only
+    // the columns of its own writes. An adjoint reads every column.
+    let schedule_tree = Value::Object(root.value.clone());
+    let own_columns_only = |name: &str, writes: &[String]| {
+        rc.at("/adjoint").is_none() && schedule::own_columns_only(&schedule_tree, name, writes)
+    };
     let mut structures = BTreeMap::new();
     let model_state_dependent = info.state_dependent();
     for (name, op) in &ops {
@@ -867,7 +873,10 @@ fn plan_read(
         trace(&format!("operator {name}: bands and structure"));
         let rhs_only = usage.is_some_and(|u| u.rhs_only(st.bands.iter().any(own_column)));
         if !frozen && !rhs_only {
-            if usage == Some(schedule::JacobianUse::ImplicitSplit)
+            // §6.2, D257: the bands an implicit split's fast stage, or every
+            // Jacobian use of the schedule without an adjoint, reads.
+            if (usage == Some(schedule::JacobianUse::ImplicitSplit)
+                || own_columns_only(name, &op.writes))
                 && st.bands.iter().any(|b| !own_column(b))
             {
                 st.split_bands = Some(st.bands.iter().filter(|b| own_column(b)).cloned().collect());
@@ -961,11 +970,17 @@ fn plan_read(
     }
     // §5.9: each solving node's pairing, in tree order, then each algebraic
     // operator's passes 2–4 on its residual document, in code-point order.
+    // Ungrouped relaxation uses the operator's original blocks for stop,
+    // also when Newton or PTC shares the operator.
+    let mut ungrouped_relax = BTreeSet::new();
     for n in root.preorder() {
         if !crate::algebraic::is_solving(n, &ops) {
             continue;
         }
         let names = crate::algebraic::node_algebraic_ops(n, &ops);
+        if crate::algebraic::is_relax(n) && n.value["method"]["relax"].get("group").is_none() {
+            ungrouped_relax.extend(names.iter().cloned());
+        }
         let sn = crate::algebraic::SolvingNode {
             node: n,
             ops: names.clone(),
@@ -1042,7 +1057,7 @@ fn plan_read(
             op.reads = info.close_over_observeds(&refs).into_iter().collect();
             op.forcing = info.forcing_among(&op.reads);
         }
-        let st = structure::algebraic_structure(
+        let mut st = structure::algebraic_structure_with_refinement(
             &info,
             &axes,
             &ops[name],
@@ -1050,8 +1065,25 @@ fn plan_read(
             band_list,
             view.flat.operators(),
             &model_state_dependent,
+            !ungrouped_relax.contains(name),
         )?;
-        jac_docs.insert(name.clone(), derived::jacobian_document(&sv, &st.bands)?);
+        // §6.2, D257: a solve reads the columns of its unknowns.
+        if own_columns_only(name, &ops[name].writes)
+            && st.bands.iter().any(|b| !ops[name].writes.contains(&b.v))
+        {
+            let writes = &ops[name].writes;
+            st.split_bands = Some(
+                st.bands
+                    .iter()
+                    .filter(|b| writes.contains(&b.v))
+                    .cloned()
+                    .collect(),
+            );
+        }
+        jac_docs.insert(
+            name.clone(),
+            derived::jacobian_document(&sv, st.jacobian_bands())?,
+        );
         // §6.5: the frozen documents.
         let op = &ops[name];
         let mut frozen_doc: Option<Value> = None;
@@ -1785,8 +1817,9 @@ fn plan_read(
     report.insert("gershgorin".into(), Value::Object(gershgorin_report));
     // The planner's optimization passes (spec/run-config.md §7.6), after
     // validation, which checked the documents as §6.1–§6.11 write them,
-    // in this order: §6.13 (D262) the handed-on observeds, then §6.12
-    // (D250) the kept observeds, which also rewrites the handed documents.
+    // in this order: §6.14 (D262) the handed-on observeds, §6.13 (D251)
+    // the solve-invariant observeds, then §6.12 (D250) the kept observeds,
+    // which also rewrites the handed and invariant documents.
     for (_, pass) in PASSES {
         pass(&mut planned).map_err(internal)?;
     }
@@ -2118,6 +2151,10 @@ impl Planned {
                 if op.frozen_gives_residual {
                     out.insert("frozen_gives_residual".into(), json!(true));
                 }
+            }
+            // §6.13 (D251): the solve-invariant observeds.
+            if !op.invariant.is_empty() {
+                out.insert("invariant".into(), json!(op.invariant));
             }
             out.insert("structure".into(), self.structures[name].to_json());
             if let Some(fb) = self.frozen_bands.get(name) {
@@ -2793,12 +2830,13 @@ type Pass = fn(&mut Planned) -> std::result::Result<(), String>;
 
 /// The planner's optimization passes, by their `passes` name, in the order
 /// they run.
-pub const PASSES: [(&str, Pass); 2] = [
+pub const PASSES: [(&str, Pass); 3] = [
     ("handed_observeds", hand_on_observeds),
+    ("solve_invariants", solve_invariants),
     ("kept_observeds", keep_observeds),
 ];
 
-/// §6.13 (D262): rewrites the documents that read an observed another
+/// §6.14 (D262): rewrites the documents that read an observed another
 /// document of their sequence computes at a state that agrees on what it
 /// reads, to read it from the span's handed document, which joins
 /// `observed_docs`.
@@ -2830,7 +2868,7 @@ fn hand_on_observeds(planned: &mut Planned) -> std::result::Result<(), String> {
     let writes_of = |n: &str| writes.get(n).cloned();
     let mut docs: Vec<crate::handed::Doc<'_>> = Vec::new();
     for (op, d) in planned.documents.iter_mut() {
-        // §6.13: only a right-hand-side document reads handed values. Its
+        // §6.14: only a right-hand-side document reads handed values. Its
         // Jacobian and time-derivative documents were built from it before
         // the pass and keep their own observeds; a leaf whose method uses
         // its Jacobian does not read them (handed::node_docs).
@@ -2871,6 +2909,54 @@ fn hand_on_observeds(planned: &mut Planned) -> std::result::Result<(), String> {
                 .push((path, crate::handed::HANDED_KIND, String::new(), bytes));
         }
         planned.handed = Some(o.entries);
+    }
+    Ok(())
+}
+
+/// §6.13 (D251): rewrites each solved algebraic operator's residual and
+/// frozen residual documents to read its solve-invariant observeds from its
+/// invariant document, which joins its documents.
+fn solve_invariants(planned: &mut Planned) -> std::result::Result<(), String> {
+    if !crate::invariant::enabled(&planned.run_config.value) {
+        return Ok(());
+    }
+    // The kept observeds are the pass of kept observeds' when it runs.
+    let params = if crate::kept::enabled(&planned.run_config.value) {
+        let changeable = crate::kept::changeable_parameters(
+            &planned.model,
+            &planned.run_config.value,
+            &planned.resolved_schedule,
+            &planned.maps,
+        );
+        crate::kept::parameter_observeds(&planned.model, &changeable)
+    } else {
+        BTreeSet::new()
+    };
+    let solved = crate::invariant::solved_operators(&planned.resolved_schedule);
+    for (name, scaled) in &solved {
+        let Some(op) = planned.operators.get(name).filter(|o| o.is_algebraic()) else {
+            continue;
+        };
+        let Some(d) = planned.documents.get_mut(name) else {
+            continue;
+        };
+        let unknowns: BTreeSet<String> = op.writes.iter().cloned().collect();
+        let candidates =
+            crate::invariant::invariant_observeds(&planned.model, &unknowns, scaled, &params);
+        let mut docs: Vec<(&str, &mut Vec<u8>)> = vec![(d.rhs_kind, &mut d.rhs)];
+        for (kind, bytes) in d.extra.iter_mut() {
+            docs.push((kind, bytes));
+        }
+        if let Some((names, bytes)) =
+            crate::invariant::apply(&planned.model, name, &candidates, &mut docs)?
+        {
+            d.extra.push((crate::invariant::INVARIANT_KIND, bytes));
+            planned
+                .operators
+                .get_mut(name)
+                .expect("found above")
+                .invariant = names;
+        }
     }
     Ok(())
 }

@@ -26,6 +26,20 @@
 //! or `xla`, which needs this crate's `xla` feature (and its prebuilt
 //! `xla_extension`). The host stepper runs either; a document the named
 //! compiler cannot build is a load error, never another compiler's.
+//! `--passes <name>=on|off,...` switches EarthSciAST's optimization passes
+//! for every document of the plan ([`DataOptions::passes`], D249), by this
+//! binding's names (`earthsci_ast::optimization_passes`): a backend pass
+//! (`fuse`, say) changes no result; a document pass that may change the
+//! last bits, switched from its default, makes the run a measuring run,
+//! which standard error says. Refused: a name EarthSciAST does not know, a
+//! pass of a backend the run's compiler does not use (`fuse`, a tape pass,
+//! with `--compiler xla`), and a pass of the planner (`kept_observeds`),
+//! which the run config switches before the plan is made
+//! ([`earthsci_integrator::passes::parse_switches`]).
+//! `--pass-summary` prints, after the runs, per pass whether it is on, the
+//! number of builds (programs, and Problems built for no program) it ran
+//! in and its total count of changes ([`LoadedPlan::passes`]), to standard
+//! error.
 //!
 //! `--serve` loads the plan once and runs it once per line of standard
 //! input (D218), each line a JSON object `{"values": {name: value, ...},
@@ -35,7 +49,11 @@
 //! A run is the run of the plan with those values as the variables'
 //! defaults: its initial state is EarthSciAST's, `ic` equations evaluated
 //! with them, and the other scalar parameters are the plan's; an array
-//! parameter keeps the value last given. Every state at every
+//! parameter keeps the value last given. The array parameters a request
+//! may set are named when the plan is loaded, `--array-parameters
+//! <name>,<name>,...` (D265): the documents read those from run-time slots
+//! and bake every other one, and a request that sets another is refused
+//! with an error that names it. Every state at every
 //! output time goes to the `json` file as with `--json`, and one JSON line
 //! `{"ok": true, "seconds": s}` or `{"ok": false, "error": "..."}` answers
 //! each request on standard output. A solve that converged only after its
@@ -51,7 +69,7 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 fn main() {
-    let usage = "usage: run_plan [--model <path>] [--cache-dir <dir>] [--url <source>=<template>]... [--json <file>] [--history] [--threads <n>] [--compiler native|xla] [--lanes <n>] [--pooled-lanes] [--lockstep-nodes] [--min-lockstep-lanes <n>] [--serve] <plan dir> <variable>...";
+    let usage = "usage: run_plan [--model <path>] [--cache-dir <dir>] [--url <source>=<template>]... [--json <file>] [--history] [--threads <n>] [--compiler native|xla] [--passes <name>=on|off,...] [--pass-summary] [--lanes <n>] [--pooled-lanes] [--lockstep-nodes] [--min-lockstep-lanes <n>] [--serve [--array-parameters <name>,...]] <plan dir> <variable>...";
     let mut json_out: Option<PathBuf> = None;
     let mut data = DataOptions::default();
     let mut history = false;
@@ -61,6 +79,9 @@ fn main() {
     let mut nodes = false;
     let mut min_lockstep: Option<usize> = None;
     let mut serve = false;
+    let mut array_parameters: Vec<String> = Vec::new();
+    let mut pass_summary = false;
+    let mut passes: Option<String> = None;
     let mut rest = Vec::new();
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
@@ -69,6 +90,13 @@ fn main() {
             "--json" => json_out = Some(PathBuf::from(args.next().expect(usage))),
             "--history" => history = true,
             "--serve" => serve = true,
+            "--array-parameters" => array_parameters.extend(
+                args.next()
+                    .expect(usage)
+                    .split(',')
+                    .filter(|n| !n.is_empty())
+                    .map(str::to_string),
+            ),
             "--threads" => threads = args.next().and_then(|n| n.parse().ok()).expect(usage),
             "--compiler" => {
                 let name = args.next().expect(usage);
@@ -76,6 +104,8 @@ fn main() {
                     earthsci_ast::Compiler::parse_named(&name).unwrap_or_else(|e| panic!("{e}"));
                 data.compiler = Some(c);
             }
+            "--passes" => passes = Some(args.next().expect(usage)),
+            "--pass-summary" => pass_summary = true,
             "--lanes" => lanes = Some(args.next().and_then(|n| n.parse().ok()).expect(usage)),
             "--pooled-lanes" => pooled = true,
             "--lockstep-nodes" => nodes = true,
@@ -90,6 +120,10 @@ fn main() {
             }
             _ => rest.push(a),
         }
+    }
+    if let Some(text) = passes {
+        let compiler = data.compiler.unwrap_or(earthsci_ast::Compiler::Native);
+        data.passes = parse_passes(&text, compiler).unwrap_or_else(|e| panic!("{e}"));
     }
     let mut rest = rest.into_iter();
     let dir = PathBuf::from(rest.next().expect(usage));
@@ -111,9 +145,11 @@ fn main() {
     }
     let t0 = Instant::now();
     if serve {
-        let lp =
-            load_plan_with_array_inputs::<f64>(&dir, &data).unwrap_or_else(|e| panic!("load: {e}"));
+        let lp = load_plan_with_array_inputs::<f64, _>(&dir, &data, &array_parameters)
+            .unwrap_or_else(|e| panic!("load: {e}"));
         eprintln!("load {:.2} s", t0.elapsed().as_secs_f64());
+        report_passes(&lp, &data);
+        let tally = lp.passes.clone();
         serve_runs(
             lp,
             threads,
@@ -123,9 +159,14 @@ fn main() {
             std::io::stdin().lock(),
             (std::io::stdout(), std::io::stderr()),
         );
+        if pass_summary {
+            eprint!("{}", tally.summary());
+        }
         return;
     }
     let lp = load_plan_with::<f64>(&dir, &data).unwrap_or_else(|e| panic!("load: {e}"));
+    report_passes(&lp, &data);
+    let tally = lp.passes.clone();
     let dofs = lp.state_dofs.clone();
     let mut spec = RunSpec::with_problem(lp.problem, &lp.run_config, lp.tspan, None)
         .unwrap_or_else(|e| panic!("run spec: {e}"));
@@ -151,6 +192,9 @@ fn main() {
             panic!("forward: {e}")
         }
     };
+    if pass_summary {
+        eprint!("{}", tally.summary());
+    }
     let u = run.final_state();
     for v in &vars {
         let x: Vec<f64> = dofs[v].iter().map(|&j| u[j]).collect();
@@ -172,6 +216,37 @@ fn main() {
     let (jf, jr) = earthsci_integrator::leaf::jacobian_reuse_stats();
     if jf + jr > 0 {
         println!("trial Jacobians: {jf} formed, {jr} reused");
+    }
+}
+
+/// The switches of `--passes <text>` for a run whose programs `compiler`
+/// builds: EarthSciAST's text form, refused, with the option named, where
+/// [`earthsci_integrator::passes::parse_switches`] refuses it (a planner
+/// pass, an unknown name, a part that is not `name=on` or `name=off`, a
+/// pass of a backend the run does not use), never ignored (D249).
+fn parse_passes(
+    text: &str,
+    compiler: earthsci_ast::Compiler,
+) -> Result<earthsci_ast::PassSwitches, String> {
+    earthsci_integrator::passes::parse_switches(text, compiler)
+        .map_err(|e| format!("--passes {text}: {e}"))
+}
+
+/// Says on standard error which pass switches the run was loaded with, and
+/// that it is a measuring run when a pass that may change the last bits is
+/// off its default (D249). With `--pass-summary`, the summary of the passes
+/// over the plan's builds follows the runs, so that it holds the programs
+/// the first step finishes (a program's tiling).
+fn report_passes(lp: &LoadedPlan<f64>, data: &DataOptions) {
+    if data.passes != earthsci_ast::PassSwitches::DEFAULT {
+        eprintln!("passes {}", data.passes);
+    }
+    let measuring = lp.passes.summary().measuring();
+    if !measuring.is_empty() {
+        eprintln!(
+            "a measuring run: {} switched from EarthSciAST's default, so results may differ from the plan's in the last bits",
+            measuring.join(", ")
+        );
     }
 }
 
@@ -255,6 +330,26 @@ mod tests {
     use serde_json::{json, Value};
     use std::path::Path;
 
+    /// `--passes` passes EarthSciAST's refusal of a name it does not know
+    /// on, naming the option, and takes this binding's names.
+    #[test]
+    fn passes_option_refuses_an_unknown_name() {
+        let native = earthsci_ast::Compiler::Native;
+        let e = parse_passes("fusion=off", native).unwrap_err();
+        assert!(
+            e.starts_with("--passes fusion=off: ")
+                && e.contains("no optimization pass is named `fusion`"),
+            "{e}"
+        );
+        // A Julia backend pass is not this binding's.
+        assert!(parse_passes("cadence_tiers=off", native).is_err());
+        // A planner pass is switched in the run config.
+        let e = parse_passes("kept_observeds=off", native).unwrap_err();
+        assert!(e.contains("run config"), "{e}");
+        let s = parse_passes("fuse=off, narrow=off", native).unwrap();
+        assert!(!s.is_on("fuse").unwrap() && !s.is_on("narrow").unwrap());
+    }
+
     #[test]
     fn resident_requests_use_retained_arrays_for_initial_equations() {
         let dir = tempfile::tempdir().unwrap();
@@ -266,10 +361,11 @@ mod tests {
                 "M": {
                     "variables": {
                         "x": {"type": "unknown", "shape": ["cell"]},
-                        "a": {"type": "parameter", "shape": ["cell"], "default": [1, 2]}
+                        "a": {"type": "parameter", "shape": ["cell"], "default": [1, 2]},
+                        "b": {"type": "parameter", "shape": ["cell"], "default": [0, 0]}
                     },
                     "equations": [
-                        {"lhs": {"op": "D", "args": ["x"], "wrt": "t"}, "rhs": "a"},
+                        {"lhs": {"op": "D", "args": ["x"], "wrt": "t"}, "rhs": {"op": "+", "args": ["a", "b"]}},
                         {"lhs": {"op": "ic", "args": ["x"]}, "rhs": "a"}
                     ]
                 }
@@ -290,7 +386,8 @@ mod tests {
         plan(&input, &Options::default(), &AstDiffBands)
             .and_then(|p| p.write(&plan_dir))
             .unwrap();
-        let lp = load_plan_with_array_inputs::<f64>(&plan_dir, &DataOptions::default()).unwrap();
+        let lp = load_plan_with_array_inputs::<f64, _>(&plan_dir, &DataOptions::default(), ["M.a"])
+            .unwrap();
 
         let first = dir.path().join("first.json");
         let second = dir.path().join("second.json");
@@ -320,13 +417,55 @@ mod tests {
             let run: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
             assert_eq!(run["states"]["M.x"], json!([[3.0, 5.0], [6.0, 10.0]]));
         }
+
+        // D265: an array parameter not named at load is baked, and a
+        // request that sets it is refused by name, never ignored.
+        let lp = load_plan_with_array_inputs::<f64, _>(&plan_dir, &DataOptions::default(), ["M.a"])
+            .unwrap();
+        let after_rejection = dir.path().join("after_rejection.json");
+        let input = format!(
+            "{}\n{}\n",
+            json!({"values": {"M.a": [3, 5], "M.b": [7, 9]}}),
+            json!({"json": after_rejection}),
+        );
+        let mut reply = Vec::new();
+        serve_runs(
+            lp,
+            1,
+            None,
+            (false, false),
+            None,
+            input.as_bytes(),
+            (&mut reply, std::io::sink()),
+        );
+        let reply = String::from_utf8(reply).unwrap();
+        let mut lines = reply.lines();
+        let response: Value = serde_json::from_str(lines.next().unwrap()).unwrap();
+        assert_eq!(response["ok"], false, "{response}");
+        let error = response["error"].as_str().unwrap();
+        assert!(
+            error.contains("M.b") && error.contains("--array-parameters"),
+            "{error}"
+        );
+        let response: Value = serde_json::from_str(lines.next().unwrap()).unwrap();
+        assert_eq!(response["ok"], true, "{response}");
+        let run: Value = serde_json::from_slice(&std::fs::read(after_rejection).unwrap()).unwrap();
+        assert_eq!(run["states"]["M.x"], json!([[1.0, 2.0], [2.0, 4.0]]));
+        // A name no document declares is refused at load.
+        let err =
+            load_plan_with_array_inputs::<f64, _>(&plan_dir, &DataOptions::default(), ["M.nope"])
+                .err()
+                .expect("refused")
+                .to_string();
+        assert!(err.contains("M.nope"), "{err}");
     }
 
     #[test]
     fn resident_solves_use_the_requests_initial_guess() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/conformance/plans/fixtures/toy_cubic_roots/newton.golden");
-        let mut lp = load_plan_with_array_inputs::<f64>(&dir, &DataOptions::default()).unwrap();
+        let mut lp =
+            load_plan_with_array_inputs::<f64, &str>(&dir, &DataOptions::default(), []).unwrap();
         lp.run_config.schedule["warm_start"] = json!("initial");
         lp.run_config.schedule["method"]["maxiter"] = json!(1);
         // These four roots meet the initial residual test. The plan's
@@ -352,7 +491,8 @@ mod tests {
     fn resident_forward_reports_recovery() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/conformance/plans/fixtures/box_scaled/recover_method.golden");
-        let lp = load_plan_with_array_inputs::<f64>(&dir, &DataOptions::default()).unwrap();
+        let lp =
+            load_plan_with_array_inputs::<f64, &str>(&dir, &DataOptions::default(), []).unwrap();
         assert!(lp.run_config.adjoint.is_none());
         let mut reply = Vec::new();
         let mut diagnostics = Vec::new();

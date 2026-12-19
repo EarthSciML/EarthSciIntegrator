@@ -5,7 +5,9 @@
 //! The same interpreter replays a run from its tape (controller off) for
 //! the adjoint and the frozen-tape finite differences.
 
-use crate::algebraic::{run_solve, DaeSpec, Recover, Residual, SolveMethod, SolveSpec};
+use crate::algebraic::{
+    run_solve, run_solve_with_entries, DaeSpec, Recover, Residual, SolveMethod, SolveSpec,
+};
 use crate::config::{increment_element, parse_duration, Control, LeafNode, Node, RunConfig};
 use crate::forcing::TrialHoldScope;
 use crate::leaf::{
@@ -908,7 +910,7 @@ pub struct Schedule<T: Scalar> {
     restrict: Option<Arc<BTreeSet<usize>>>,
     // Build-time interning of projected patterns across subcycle groups.
     static_patterns: StaticBlockPatterns,
-    /// The plan's handed-on observeds' spans (spec/plan.md §6.13, D262).
+    /// The plan's handed-on observeds' spans (spec/plan.md §6.14, D262).
     pub(crate) handed: crate::handed::HandedSchedule,
 }
 
@@ -984,24 +986,10 @@ impl<T: Scalar> Schedule<T> {
         }
         let root = s.build_node(node, "root", pb, needs, false, &hold_first)?;
         s.root = root;
-        // spec/methods.md §3.3 (D263): a leaf that takes exactly one step per
-        // invocation (`dt: "step"` or Δ accumulated) and is not the
-        // schedule's root, the only leaf given interior stops, never takes a
-        // second step in an invocation and forms no error estimate, so
-        // nothing can read its end-of-step value; it is not evaluated.
-        let root_leaf = match &s.root {
-            SNode::Leaf { idx, .. } => Some(*idx),
-            _ => None,
-        };
-        for (i, leaf) in s.leaves.iter_mut().enumerate() {
-            if Some(i) != root_leaf && matches!(leaf.dt_mode, DtMode::Step | DtMode::Accumulated) {
-                leaf.method.drop_end_value();
-            }
-        }
         s.static_patterns.clear();
         let mut ids = std::collections::HashSet::new();
         check_ids(&s.root, &mut ids)?;
-        // §6.13 (D262): the spans, by the ids of their sequences' children.
+        // §6.14 (D262): the spans, by the ids of their sequences' children.
         if !pb.handed.is_empty() {
             let root = &s.root;
             s.handed = crate::handed::HandedSchedule::build(&pb.handed, |id| {
@@ -1059,6 +1047,7 @@ impl<T: Scalar> Schedule<T> {
                     &id,
                     pb,
                     needs,
+                    path == "root",
                     self.restrict.as_deref(),
                     &mut self.static_patterns,
                 )?;
@@ -1107,6 +1096,11 @@ impl<T: Scalar> Schedule<T> {
                 };
                 let initial = info.dofs.iter().map(|&d| pb.u0[d]).collect();
                 let method = SolveMethod::from_json(&spec["method"], &id)?;
+                if needs.adjoint && !op.provides(crate::operator::Call::VjpU) {
+                    return Err(Error::Config(format!(
+                        "solve node {id}: operator {name} does not provide vjp_u"
+                    )));
+                }
                 let mut info = info;
                 // A relax node evaluates its documents at the cells of the
                 // blocks still taking passes (spec/methods.md §15.9, D190):
@@ -1130,6 +1124,14 @@ impl<T: Scalar> Schedule<T> {
                             .map(crate::algebraic::RelaxCellsRef);
                     }
                 }
+                // D256: a node that converges per block evaluates its
+                // documents at the cells of the blocks still iterating,
+                // when the operator has an evaluation at those cells.
+                if method.per_block && info.blocks.as_ref().is_some_and(|b| b.len() > 1) {
+                    if let Some(bc) = info.block_cells.as_mut() {
+                        bc.evaluable = op.evaluates_at_cells(&bc.sets);
+                    }
+                }
                 // D221: the DOFs of each `last_pass` target, at a group only
                 // the group's.
                 let mut last_pass = Vec::new();
@@ -1149,6 +1151,7 @@ impl<T: Scalar> Schedule<T> {
                     ));
                 }
                 let ops = vec![op];
+                let entries = crate::algebraic::SolveEntries::new(ops.len());
                 // D217: a pointwise solve outside a subcycle's group may be
                 // evaluated on threads, a part of its cells each.
                 let team = self
@@ -1166,6 +1169,7 @@ impl<T: Scalar> Schedule<T> {
                     warm_initial: warm == "initial",
                     last_pass,
                     team,
+                    entries,
                 });
                 SNode::Solve {
                     id,
@@ -1816,7 +1820,7 @@ fn build_leaf<T: Scalar>(
     pb: &ToyProblem<T>,
     needs: Needs,
 ) -> Result<LeafSpec<T>, Error> {
-    build_leaf_at(l, id, pb, needs, None, &mut BTreeMap::new())
+    build_leaf_at(l, id, pb, needs, true, None, &mut BTreeMap::new())
 }
 
 /// [`build_leaf`] restricted, at a subcycle's group (D196), to the DOFs
@@ -1826,6 +1830,7 @@ fn build_leaf_at<T: Scalar>(
     id: &str,
     pb: &ToyProblem<T>,
     needs: Needs,
+    keep_end_value: bool,
     restrict: Option<&BTreeSet<usize>>,
     static_patterns: &mut StaticBlockPatterns,
 ) -> Result<LeafSpec<T>, Error> {
@@ -2010,7 +2015,7 @@ fn build_leaf_at<T: Scalar>(
     };
     let has_w = !(tab.family == Family::Theta && l.theta == Some(0.0));
     let in_w = |k: usize| has_w && imex_implicit.get(k).copied().unwrap_or(true);
-    let method = match tab.family {
+    let mut method = match tab.family {
         Family::ExplicitRk => {
             LeafMethod::Erk(ExplicitRk::from_tableau(tab).map_err(Error::Config)?)
         }
@@ -2372,6 +2377,14 @@ fn build_leaf_at<T: Scalar>(
     } else {
         None
     };
+    // D263 (spec/methods.md §3.3): only the root can have interior stops.
+    // A non-root Step or Accumulated leaf takes one step without an error
+    // estimate, so its endpoint has no consumer. Configure the method
+    // before scope_plan clones it for the unit leaves.
+    let end_value = keep_end_value || !matches!(dt_mode, DtMode::Step | DtMode::Accumulated);
+    if let (false, LeafMethod::Erk(m)) = (end_value, &mut method) {
+        m.drop_end_value();
+    }
     let scope = scope_plan(
         l,
         id,
@@ -2385,6 +2398,7 @@ fn build_leaf_at<T: Scalar>(
             static_pattern: &static_pattern,
             alg: &alg,
             method: &method,
+            ros_end_value: end_value,
             dt_mode,
             tol: &tol,
             controller: &controller,
@@ -2425,6 +2439,7 @@ fn build_leaf_at<T: Scalar>(
         static_pattern,
         alg,
         method,
+        ros_end_value: end_value,
         dt_mode,
         tol,
         controller,
@@ -2941,6 +2956,7 @@ struct ScopeInputs<'a, T: Scalar> {
     static_pattern: &'a Option<Arc<StaticBlockPattern>>,
     alg: &'a str,
     method: &'a LeafMethod,
+    ros_end_value: bool,
     dt_mode: DtMode,
     tol: &'a Tolerances,
     controller: &'a Option<Controller>,
@@ -3078,6 +3094,7 @@ fn scope_plan<T: Scalar>(
     let template = Template {
         alg: x.alg.to_string(),
         method: x.method.clone(),
+        ros_end_value: x.ros_end_value,
         dt_mode: x.dt_mode,
         abstol,
         // D213: a species is a state, so its cells are all left out or none.
@@ -3879,10 +3896,13 @@ fn run_pooled_group_batch(
     batch: &[usize],
     permits: &Arc<crate::lanes::Permits>,
     profile: Option<&crate::profile::Context>,
+    params: &crate::planned::ParamContext,
     run_one: &(impl Fn(usize) + Sync),
     #[cfg(test)] fail_spawn: Option<usize>,
 ) -> std::io::Result<()> {
     let start = std::sync::RwLock::new(false);
+    // D260: the lanes run in the `std::thread::scope` below, which ends
+    // before this function returns, so inside the caller's parameter scopes.
     let batcher = Arc::new(crate::lanes::Batcher::with_permits(
         batch.len(),
         Arc::clone(permits),
@@ -3895,6 +3915,7 @@ fn run_pooled_group_batch(
                 return Err(std::io::Error::other("injected pooled lane spawn failure"));
             }
             let batcher = Arc::clone(&batcher);
+            let params = params.clone();
             let start = &start;
             crate::count_thread_start();
             std::thread::Builder::new().spawn_scoped(scope, move || {
@@ -3905,6 +3926,7 @@ fn run_pooled_group_batch(
                 if ready {
                     // Leaving the lane can serve another group's pending evaluation.
                     let _profile = crate::profile::enter(profile.cloned());
+                    let _params = params.enter();
                     let _lane = crate::lanes::CellBatchLane::enter(batcher, lane);
                     run_one(group);
                 }
@@ -4136,7 +4158,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         t0: f64,
         t1: f64,
     ) -> Result<(), Error> {
-        // §6.13 (D262): the spans that open at this child's entry, unless
+        // §6.14 (D262): the spans that open at this child's entry, unless
         // their limits evaluated them at this state; those it closes, after
         // it; and those it lies in, when it fails.
         let id = children[i].id();
@@ -4170,7 +4192,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
     /// Before the limits of a subcycle whose child is `child` (with `after`
     /// leading children): the spans that open at the entry of the child
     /// the limits are evaluated before, evaluated at `u` (spec/plan.md
-    /// §6.13), so the limit documents among their readers read them.
+    /// §6.14), so the limit documents among their readers read them.
     pub(super) fn handed_before_limits(
         &self,
         child: &SNode,
@@ -5055,6 +5077,9 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         // thread copies the whole state once, not once per group, and a
         // group's result holds only its own values.
         let profile = crate::profile::context();
+        // D260: every thread below is started in a `std::thread::scope` of
+        // this call, which ends before the macro step's parameter scope.
+        let params = crate::planned::ParamScope::context();
         let run_one = |g: usize, uu: &mut Vec<T>, pp: &mut Vec<LeafPersist>| {
             // Work is ordered by cost, so a later slot can still name an
             // earlier group. Skip only the groups after the first failure.
@@ -5099,6 +5124,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
             let spec = &self.sched.limits[limits.expect("checked by lockstep_leaves")];
             let run_batch = || {
                 let _profile = crate::profile::enter(profile.clone());
+                let _params = params.clone().enter();
                 // The thread's one copy of the start state, which its
                 // batches' lanes share (lockstep::batch).
                 let mut uu = u0.to_vec();
@@ -5184,6 +5210,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                         batch,
                         &permits,
                         profile.as_ref(),
+                        &params,
                         &run_lane,
                         #[cfg(test)]
                         None,
@@ -5213,6 +5240,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         } else {
             let work = || {
                 let _profile = crate::profile::enter(profile.clone());
+                let _params = params.clone().enter();
                 let (mut uu, mut pp) = (Vec::new(), Vec::new());
                 while let Some(&g) = order.get(next.fetch_add(1, Ordering::Relaxed)) {
                     run_one(g, &mut uu, &mut pp);
@@ -5640,7 +5668,15 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                                 t: t0,
                                 team: None,
                             };
-                            crate::algebraic::replay_held(&r, &s.info, z, &pp, &held, &up)?
+                            crate::algebraic::replay_held_with_entries(
+                                &r,
+                                Some(&s.entries),
+                                &s.info,
+                                z,
+                                &pp,
+                                &held,
+                                &up,
+                            )?
                         } else {
                             z.clone()
                         };
@@ -5675,8 +5711,16 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                             t: t0,
                             team,
                         };
-                        let o = run_solve(
-                            &r, &s.info, params, &s.pnames, &s.method, &warm, &initial, id,
+                        let o = run_solve_with_entries(
+                            &r,
+                            Some(&s.entries),
+                            &s.info,
+                            params,
+                            &s.pnames,
+                            &s.method,
+                            &warm,
+                            &initial,
+                            id,
                         )?;
                         if !o.ok {
                             return Err(self.invocation_error(
@@ -7604,6 +7648,8 @@ impl<T: Scalar> RunSpec<T> {
         if crate::profile::active() {
             crate::profile::macro_steps(1);
         }
+        // D260: the documents' forcing sets at `p`, built once per step.
+        let _params = crate::planned::ParamScope::enter(p);
         let mut ex = Exec {
             sched: &self.schedule,
             problem: &self.problem,
@@ -7796,13 +7842,42 @@ mod tests {
         let run_group = |_| {
             starts.fetch_add(1, Relaxed);
         };
-        let error = run_pooled_group_batch(&[0, 1, 2], &permits, None, &run_group, Some(1))
-            .expect_err("startup fails after creating the first worker");
+        let params = crate::planned::ParamScope::context();
+        let error =
+            run_pooled_group_batch(&[0, 1, 2], &permits, None, &params, &run_group, Some(1))
+                .expect_err("startup fails after creating the first worker");
         assert_eq!(error.to_string(), "injected pooled lane spawn failure");
         assert_eq!(starts.load(Relaxed), 0);
-        run_pooled_group_batch(&[0, 1, 2], &permits, None, &run_group, None)
+        run_pooled_group_batch(&[0, 1, 2], &permits, None, &params, &run_group, None)
             .expect("a subsequent batch can run");
         assert_eq!(starts.load(Relaxed), 3);
+    }
+
+    #[test]
+    fn pooled_groups_inherit_the_parent_parameter_scope() {
+        use crate::planned::ParamScope;
+
+        let p = [1.0];
+        let _params = ParamScope::enter(&p);
+        let context = ParamScope::context();
+        let permits = Arc::new(crate::lanes::Permits::new(2));
+        std::thread::scope(|threads| {
+            threads
+                .spawn(|| {
+                    assert_eq!(ParamScope::context(), Default::default());
+                    run_pooled_group_batch(
+                        &[0, 1],
+                        &permits,
+                        None,
+                        &context,
+                        &|_| assert_eq!(ParamScope::context(), context),
+                        None,
+                    )
+                    .unwrap();
+                })
+                .join()
+                .unwrap();
+        });
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -7815,7 +7890,7 @@ mod tests {
             .join("../../tests/conformance/plans/fixtures/toy_subcycle_groups");
         let dir = tempfile::tempdir().unwrap();
         // The operator is evaluated here outside a run, so the plan hands
-        // no observeds on (spec/plan.md §6.13).
+        // no observeds on (spec/plan.md §6.14).
         let mut rc: serde_json::Value =
             serde_json::from_slice(&std::fs::read(fixture.join("limits.run.json")).unwrap())
                 .unwrap();
@@ -7859,7 +7934,9 @@ mod tests {
                 assert_eq!(rhs(), expected);
             }
         };
-        let result = run_pooled_group_batch(&[0, 1], &permits, Some(&context), &run_group, None);
+        let params = crate::planned::ParamScope::context();
+        let result =
+            run_pooled_group_batch(&[0, 1], &permits, Some(&context), &params, &run_group, None);
         profile::set_enabled(was_enabled);
         result.unwrap();
 

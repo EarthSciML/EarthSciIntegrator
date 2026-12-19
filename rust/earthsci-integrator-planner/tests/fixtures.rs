@@ -88,6 +88,7 @@ const CASES: &[(&str, &str)] = &[
     ("toy_freeze_relax", "unfrozen"),
     ("box_scaled", "scaled_ptc"),
     ("box_scaled", "recover_method"),
+    ("bounded_own_columns", "split"),
     ("box_state_scale", "state_scale"),
     ("box_state_scale", "late_scale"),
     ("box_state_bound", "state_bound"),
@@ -95,6 +96,9 @@ const CASES: &[(&str, &str)] = &[
     ("block_steps", "newton_global"),
     ("block_steps", "newton_block"),
     ("block_steps", "ptc_block"),
+    ("section_blocks", "newton_global"),
+    ("section_blocks", "newton_block"),
+    ("section_blocks", "ptc_block"),
     ("box_relax", "relax"),
     ("box_relax", "relax_accept"),
     ("box_relax_group", "grouped"),
@@ -633,11 +637,12 @@ fn every_case() {
                 .keys()
                 .filter(|k| k.starts_with("JacobianEval.J_"))
                 .count();
-            assert_eq!(
-                fields,
-                p.structures[op].bands.len(),
-                "{fixture}/{case} {op}"
-            );
+            // A split document (§6.2) has one band field per own-column band.
+            let bands = match &p.structures[op].split_bands {
+                Some(own) if d.jacobian_kind == "split_jacobian" => own.len(),
+                _ => p.structures[op].bands.len(),
+            };
+            assert_eq!(fields, bands, "{fixture}/{case} {op}");
         }
         // A stencil operator's footprint reads the pattern its radius reads
         // (§5.2.2, §5.4): on each horizontal axis its offsets reach exactly
@@ -2181,6 +2186,26 @@ fn toy_advection_reaction() {
     );
     assert_eq!(p.reference_steps["root.0"], 0.025);
     assert_eq!(p.reference_steps["root.1"], 0.05);
+}
+
+#[test]
+fn auto_schedule_restricts_cross_leaf_jacobian() {
+    let p = plan_observed_shape_variant("toy_advection_reaction", "strang", |model, config| {
+        // Transport writes A. Reaction now writes only B, but still reads A.
+        model["models"]["Reaction"]["equations"]
+            .as_array_mut()
+            .unwrap()
+            .remove(0);
+        model["coupling"][0]["require_match"] = json!(false);
+        config["schedule"] = json!("auto");
+    })
+    .unwrap();
+    assert_eq!(p.documents["reaction"].jacobian_kind, "split_jacobian");
+    let rho = p.report["validation"]["gershgorin"]["reaction"]["rho"]
+        .as_array()
+        .unwrap();
+    assert!(!rho.is_empty());
+    assert!(rho.iter().all(|r| r.as_f64() == Some(25.0)), "{rho:?}");
 }
 
 #[test]

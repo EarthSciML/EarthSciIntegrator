@@ -83,7 +83,7 @@ mutable struct Run
     # The parameters as maps with parameter targets leave them (D146); `nothing`
     # until one runs in a forward run, which then reads these instead of `p`.
     pcur::Union{Nothing, Vector{Float64}}
-    # A plan's handed-on observeds' spans on `root` (spec/plan.md §6.13,
+    # A plan's handed-on observeds' spans on `root` (spec/plan.md §6.14,
     # D262), or `nothing`.
     handed::Any
 end
@@ -409,6 +409,12 @@ function build_run(
         any(n -> n isa EveryNode, nodes) &&
             throw(UnsupportedError("the adjoint through an every node is not implemented in this stage"))
         for n in nodes
+            if n isa SolveNode
+                for op in n.ops
+                    provides(op, :vjp_u) ||
+                        throw(ConfigError("operator '$(opname(op))' of solve node $(n.id) does not provide vjp_u, which the adjoint needs"))
+                end
+            end
             n isa LeafNode && n.scope !== nothing && throw(
                 UnsupportedError("leaf $(n.id): the adjoint of a dt_scope cell or shard leaf arrives with M4 (spec/partitioning.md §11)")
             )
@@ -496,7 +502,7 @@ function build_run(
         # missing a call, whatever the order of the `leaves` Dict.
         in_order = [leaves[n.id] for n in nodes if haskey(leaves, n.id)]
         for leaf in in_order, op in leaf.ops.ops
-            need = isempty(wrt_p) ? Symbol[] : [:vjp_p]
+            need = isempty(wrt_p) ? [:vjp_u] : [:vjp_u, :vjp_p]
             # hess_u is zero for an operator linear in u, and is not called
             # for it (operator-interface.md §3).
             if leaf.method isa IMEXEulerMethod && leaf.method.linearized && (leaf.imex === nothing || op in leaf.imex[2].ops)
@@ -773,13 +779,14 @@ function _advance!(
     pinv = apply_bindings(params, nb, 0.0, tb - ta, ctx.Δmacro)
     stops = _stops(run, node, ta, tb, isroot)
     mode = ctx.mode
+    end_value = needs_end_value(node, isroot)
     if node.scope !== nothing
         # spec/partitioning.md §2.3, §2.4: units with their own controllers.
         mode isa ForwardMode ||
             throw(UnsupportedError("leaf $(node.id): replaying a dt_scope cell or shard leaf from the tape arrives with M4 (spec/partitioning.md §11)"))
         out = scoped_forward(
             node, node.scope, collect(Float64, u), collect(Float64, model), pinv, ta, tb, path, ctx.Δmacro, stops, ctx.k,
-            run.prob.pnames, run.tspan; sample = ctx.sample
+            run.prob.pnames, run.tspan; sample = ctx.sample, end_value
         )
         push!(mode.tape, out.record)
         profile_count(node.id, :steps, out.record.accepted)
@@ -802,7 +809,7 @@ function _advance!(
         # Schedule nodes return new states and replace parameter vectors
         # when applying maps, increments or bindings.
         run_leaf() = _profile_in_leaf(node.id) do
-            leaf_forward(node, cs, u, pinv, ta, tb, path, ctx.Δmacro, stops; sample = ctx.sample, end_value = needs_end_value(node, isroot))
+            leaf_forward(node, cs, u, pinv, ta, tb, path, ctx.Δmacro, stops; sample = ctx.sample, end_value)
         end
         out = node.method isa RosenbrockMethod && haskey(task_local_storage(), :esi_jac_reuse) &&
             task_local_storage(:esi_jac_reuse) !== nothing ?
@@ -879,7 +886,7 @@ end
 function advance_sequence!(run, ctx, node::SequenceNode, range, history, u, ta, tb)
     for i in range
         child = node.children[i]
-        # §6.13 (D262): the child inside its spans of handed-on values.
+        # §6.14 (D262): the child inside its spans of handed-on values.
         if run.handed !== nothing
             u = with_handed_spans(run.handed, child.id, u, _params(run, ctx.mode), ta) do
                 _advance_child!(run, ctx, node, i, history, u, ta, tb)

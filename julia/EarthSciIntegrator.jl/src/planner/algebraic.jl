@@ -1094,9 +1094,13 @@ code-point order, then rule 18's sign check (§5.9.7).
 function algebraic_structure!(ctx, root)
     b = ctx.backend
     nodes = SolvingNode[]
+    ungrouped_relax = Set{String}()
     for n in allnodes(root)
         is_solving(ctx, n) || continue
         names = node_algebraic_ops(ctx, n)
+        if is_relax(n) && !haskey(n.spec["method"]["relax"], "group")
+            union!(ungrouped_relax, names)
+        end
         sn = SolvingNode(n, names, Residual[r for o in names for r in ctx.ops[o].residuals], node_unknowns(ctx, n), String[])
         pair_node!(b, ctx, sn)
         frozen, nfreeze = node_frozen(ctx, n)
@@ -1121,7 +1125,9 @@ function algebraic_structure!(ctx, root)
         isempty(op.pairing) && continue          # rule 5 refused an operator no node advances
         op.writes = sort!(unique(op.pairing))
         op.reads = observed_closure(m, reduce(vcat, (r.refs for r in op.residuals); init = String[]))
-        op.structure = operator_structure(b, ctx, op)
+        # Ungrouped relaxation stops at the original cell boundary, even
+        # when another solve node shares the operator's structure.
+        op.structure = operator_structure(b, ctx, op, false, !(o in ungrouped_relax))
     end
     # D201: an operator's solve nodes share its pairing, so it is checked at
     # the first.

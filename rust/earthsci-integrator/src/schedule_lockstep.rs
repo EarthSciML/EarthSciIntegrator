@@ -203,7 +203,12 @@ pub(super) fn batch<'m, T: Scalar>(
                     &owns[l],
                     model,
                     ex.persist[0].clone(),
-                    ex.p.to_vec(),
+                    // The run's vector itself when the lane's is it (D260).
+                    if ex.p.as_ptr() == seed.p.as_ptr() && ex.p.len() == seed.p.len() {
+                        std::borrow::Cow::Borrowed(&seed.p[..])
+                    } else {
+                        std::borrow::Cow::Owned(ex.p.to_vec())
+                    },
                     lane.a,
                     b,
                     ex.macro_dt,
@@ -385,7 +390,7 @@ struct NodeLaneState {
     res: Option<Result<usize, Error>>,
     /// Runs of its nodes, the lane's share of the batch's cost (D216).
     runs: u64,
-    /// Its open spans of handed-on values (spec/plan.md §6.13).
+    /// Its open spans of handed-on values (spec/plan.md §6.14).
     handed: crate::handed::Store,
 }
 
@@ -553,7 +558,7 @@ pub(super) fn node_batch<'m, T: Scalar>(
                         persist: ex.persist.to_vec(),
                         history: lane.history.len(),
                     };
-                    // §6.13: the lane's open spans, on the thread for its run.
+                    // §6.14: the lane's open spans, on the thread for its run.
                     let handed_before = lane.handed.clone();
                     let mut m = model.borrow_mut();
                     for (&j, &v) in writes.iter().zip(&owns[l]) {

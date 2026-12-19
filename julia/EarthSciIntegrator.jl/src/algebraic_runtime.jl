@@ -31,7 +31,13 @@ struct AlgebraicInfo
     # The group's model DOFs (D196), whose elements a relax method's
     # `last_pass` targets are written at (D221); `nothing` outside a group.
     keep::Union{Nothing, Set{Int}}
+    # The residual document has a cell program over the block axes.
+    independent::Bool
+    # What the solves compute once from the fields above (`InfoMemo`).
+    memo::Any
 end
+AlgebraicInfo(dofs, names, lower, upper, frozen, blocks, doc, extents, vjp, fvjp, elems, keep, independent::Bool) =
+    AlgebraicInfo(dofs, names, lower, upper, frozen, blocks, doc, extents, vjp, fvjp, elems, keep, independent, InfoMemo())
 AlgebraicInfo(dofs, names, lower, upper) = AlgebraicInfo(dofs, names, lower, upper, nothing, nothing)
 AlgebraicInfo(dofs, names, lower, upper, frozen) = AlgebraicInfo(dofs, names, lower, upper, frozen, nothing)
 AlgebraicInfo(dofs, names, lower, upper, frozen, blocks) =
@@ -42,21 +48,58 @@ AlgebraicInfo(dofs, names, lower, upper, frozen, blocks, doc, extents, vjp, fvjp
     AlgebraicInfo(dofs, names, lower, upper, frozen, blocks, doc, extents, vjp, fvjp, nothing)
 AlgebraicInfo(dofs, names, lower, upper, frozen, blocks, doc, extents, vjp, fvjp, elems) =
     AlgebraicInfo(dofs, names, lower, upper, frozen, blocks, doc, extents, vjp, fvjp, elems, nothing)
+AlgebraicInfo(dofs, names, lower, upper, frozen, blocks, doc, extents, vjp, fvjp, elems, keep) =
+    AlgebraicInfo(dofs, names, lower, upper, frozen, blocks, doc, extents, vjp, fvjp, elems, keep, false)
+
+const RelaxSlotTable = Vector{Union{Nothing, Tuple{Int, Int}}}
+
+"""
+What the solves of an algebraic operator compute once from its
+[`AlgebraicInfo`](@ref) rather than at every attempt: each DOF's element, each
+unknown's number of elements, and a `relax` method's tables of observed slots
+by frozen documents and part (`_relax_slots`). Filled on first use, under
+`lock`.
+"""
+mutable struct InfoMemo
+    offsets::Union{Nothing, Vector{Int}}
+    counts::Union{Nothing, Dict{String, Int}}
+    # By frozen documents (identity) and part (by value: a recovery's
+    # method may build its parts again).
+    relax::IdDict{Any, Dict{Any, RelaxSlotTable}}
+    const lock::ReentrantLock
+end
+InfoMemo() = InfoMemo(nothing, nothing, IdDict{Any, Dict{Any, RelaxSlotTable}}(), ReentrantLock())
 
 """Each DOF's element within its unknown variable, 0-based column-major."""
 function element_offsets(info::AlgebraicInfo)
     info.elems === nothing || return info.elems
-    first = Dict{String, Int}()
-    out = Int[]
-    for (i, z) in enumerate(info.names)
-        haskey(first, z) || (first[z] = i)
-        push!(out, i - first[z])
+    m = info.memo::InfoMemo
+    return lock(m.lock) do
+        m.offsets === nothing || return m.offsets
+        first = Dict{String, Int}()
+        out = Int[]
+        for (i, z) in enumerate(info.names)
+            haskey(first, z) || (first[z] = i)
+            push!(out, i - first[z])
+        end
+        m.offsets = out
     end
-    return out
 end
 
 """The number of elements of unknown variable `z` (all of them, also when `info` holds a group's, D196)."""
-element_count(info::AlgebraicInfo, z) = info.elems === nothing ? count(==(z), info.names) : prod(info.extents[z]; init = 1)
+function element_count(info::AlgebraicInfo, z)
+    info.elems === nothing || return prod(info.extents[z]; init = 1)
+    m = info.memo::InfoMemo
+    counts = lock(m.lock) do
+        m.counts === nothing || return m.counts
+        c = Dict{String, Int}()
+        for x in info.names
+            c[x] = get(c, x, 0) + 1
+        end
+        m.counts = c
+    end
+    return get(counts, z, 0)
+end
 
 """
     FrozenDocs
@@ -606,8 +649,55 @@ struct EntryJacobian <: JacobianStorage
 end
 @inline function addentry!(S::EntryJacobian, i::Integer, j::Integer, v)
     pi, pj = get(S.pos, i, 0), get(S.pos, j, 0)
-    (pi > 0 && pj > 0) && (S.A[(pi, pj)] = get(S.A, (pi, pj), 0.0) + v)
+    (pi > 0 && pj > 0) && add_entry_at_position!(S, pi, pj, v)
     return S
+end
+
+@inline function add_entry_at_position!(S::EntryJacobian, pi, pj, v)
+    S.A[(pi, pj)] = get(S.A, (pi, pj), 0.0) + v
+    return S
+end
+
+function entry_point_indices(op, pts, pos)
+    # Scan in band order for broad solves or when row searches would cost
+    # at least a scan. A row can have several band points.
+    n = length(pos)
+    if n >= cld(length(op.writes), 2) || n * ndigits(length(pts); base = 2) >= length(pts)
+        return eachindex(pts)
+    end
+    by_row = resolve(op.by_row)
+    ks = Int[]
+    for r in keys(pos)
+        lo = searchsortedfirst(by_row, (r, 0))
+        while lo <= length(by_row) && by_row[lo][1] == r
+            k = by_row[lo][2]
+            haskey(pos, pts[k][3]) && push!(ks, k)
+            lo += 1
+        end
+    end
+    return sort!(ks)
+end
+
+function scatter_entries!(out, pts, ks, vals, slot)
+    for k in ks
+        s, r, c = pts[k]
+        pi, pj = get(out.pos, r, 0), get(out.pos, c, 0)
+        (pi > 0 && pj > 0) && add_entry_at_position!(out, pi, pj, vals[slot(k, s)])
+    end
+    return out
+end
+
+# Keep the band order so duplicate entries are summed in the usual order.
+function jac!(op::PlannedOperator, out::EntryJacobian, u, p, t)
+    if length(out.pos) == length(u)
+        return invoke(jac!, Tuple{PlannedOperator, Any, Any, Any, Any}, op, out, u, p, t)
+    end
+    pts = op.points isa DeferredPoints ? resolve(op.points.data) : op.points
+    ks = entry_point_indices(op, pts, out.pos)
+    on_miss(du) = scatter_entries!(out, pts, ks, du, (_, s) -> s)
+    return with_band_values(op, u, p, t, on_miss) do vals
+        scatter_entries!(out, pts, ks, vals, (k, _) -> k)
+    end
 end
 
 """`G_z` over the unknowns, as entries `(row, col) => value` by position."""
@@ -696,10 +786,12 @@ fallback shift used in `σ`. Returns `nothing` when a block remains singular.
 Shifted block solves can take a zero step
 on a block with an exactly zero RHS.
 """
-function _linsolve(A::AbstractDict, σ, held, b, B::SolveBlocks, pivot::Bool; skip_zero_rhs = false, fallback = ())
-    Ms = _block_matrices(A, σ, held, B)
+function _linsolve(A::AbstractDict, σ, held, b, B::SolveBlocks, pivot::Bool; skip_zero_rhs = false, fallback = (), on = nothing)
+    Ms = _block_matrices(A, σ, held, B, on)
     x = zeros(length(b))
     for (k, P) in enumerate(B.blocks)
+        # D256: a block that has converged takes no step.
+        on === nothing || on[k] || continue
         skip_zero_rhs && all(i -> iszero(b[i]), P) && continue
         M = Ms[k]
         shift = get(fallback, k, 0.0)
@@ -723,15 +815,18 @@ end
 _sig(σ::Number, i) = σ
 _sig(σ::AbstractVector, i) = σ[i]
 
-"""The matrix `σI − A`, with the rows `held` replaced by the identity's, block by block (`B`)."""
-function _block_matrices(A::AbstractDict, σ, held, B::SolveBlocks)
-    Ms = [zeros(length(P), length(P)) for P in B.blocks]
+"""The matrix `σI − A`, with the rows `held` replaced by the identity's, block by block (`B`); with a mask `on`, the blocks it selects only (D256)."""
+function _block_matrices(A::AbstractDict, σ, held, B::SolveBlocks, on = nothing)
+    is_on(k) = on === nothing || on[k]
+    Ms = [is_on(k) ? zeros(length(P), length(P)) : nothing for (k, P) in enumerate(B.blocks)]
     for ((r, c), v) in A
         (kr, ir), (kc, ic) = B.of[r], B.of[c]
         kr == kc || throw(ConfigError("solve: the Jacobian couples unknowns $r and $c of two blocks of the plan's block structure"))
+        is_on(kr) || continue
         Ms[kr][ir, ic] -= v
     end
     for (k, P) in enumerate(B.blocks)
+        is_on(k) || continue
         M = Ms[k]
         for (i, q) in enumerate(P)
             M[i, i] += _sig(σ, q)
@@ -1093,6 +1188,14 @@ function _rel_met(o, oprev, tol, (stride, count)::Tuple{Int, Int})
 end
 
 """
+Whether `m` allows independent blocks to converge separately (spec/methods.md
+§15.2, D256): `newton` or `ptc` with `step_scope` `block`, a direct solve
+of the blocks (no Krylov step) and the residual test alone.
+"""
+converges_per_block(m::SolveMethod) =
+    m.per_block && m.kind in (:newton, :ptc) && !m.inexact && m.gmres === nothing && m.relchange == 0
+
+"""
 One attempt of a solve from `z0` (§15.2–§15.5); `ω` the under-relaxation,
 `p` the parameters (possibly scaled). With `converged.rel_change` the
 attempt converges when every criterion given is met; the change is measured
@@ -1152,8 +1255,16 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
     chord = m.chord && m.kind === :newton
     kept = nothing
     fresh = true
+    # D256: a block can stop independently only when its residual reads
+    # its own block, including in branch conditions.
+    blockwise = converges_per_block(m) && ng > 1 && info.independent
+    gconv(z, g) = gmax(_R(z, g ./ d, l, h))
+    on = blockwise ? gconv(z, g) .> m.tol : trues(ng)
+    trial(z, i, step) = on[grp[i]] ? _mid(l[i], z[i] + step, h[i]) : z[i]
+    fresh_b = trues(ng)
     for k in 1:m.maxiter
         _profile_solve_count(:iterations)
+        blockwise && _profile_solve_count(:blocks_iterated, count(on))
         # underrelax_frozen (D139): the picard step solves the frozen system
         # at Ō_k = ω O(z_k) + (1 − ω) Ō_{k−1} (Ō_1 = O(z_1)), its residual
         # G + (J(Ō_k) − J(O)) z, exact when the residual is affine in the
@@ -1181,6 +1292,26 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
             end
             gk = g .+ d .* sh
             rk = _R(z, gk, l, h)
+        elseif blockwise
+            # D256: the Jacobian rows of the blocks still iterating that form
+            # one; every other block keeps its rows, which no step reads once
+            # it has converged.
+            need = Bool[on[b] && (!chord || fresh_b[b]) for b in 1:ng]
+            if any(need)
+                _profile_solve_count(:jacobians)
+                formed = residual_jacobian(ops, dofs, u, z, p, t)
+                filter!(e -> need[grp[e[1][1]]], formed)
+                for (rc, v) in formed
+                    formed[rc] = v * d[rc[1]]
+                end
+                if chord && kept !== nothing
+                    filter!(e -> !need[grp[e[1][1]]] && on[grp[e[1][1]]], kept)
+                    merge!(kept, formed)
+                else
+                    kept = formed
+                end
+            end
+            A = kept
         elseif chord && !fresh
             # A copy: a Krylov step removes the held rows' entries from A.
             A = copy(kept)
@@ -1193,7 +1324,7 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
                 A = residual_jacobian(ops, dofs, u, z, p, t)
             end
         end
-        if !chord || fresh
+        if !blockwise && (!chord || fresh)
             for (rc, v) in A
                 A[rc] = v * d[rc[1]]
             end
@@ -1205,7 +1336,8 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
             b = copy(g)
             b[held] .= 0.0
             σ = m.per_block ? Float64[1 / δ[grp[i]] for i in eachindex(z)] : 1 / δ[1]
-            s = m.gmres === nothing ? _linsolve(A, σ, held, b, B, m.pivot) : _gmres(A, σ, held, b, m.gmres, m.gmres.rtol)
+            mask = blockwise ? on : nothing
+            s = m.gmres === nothing ? _linsolve(A, σ, held, b, B, m.pivot; on = mask) : _gmres(A, σ, held, b, m.gmres, m.gmres.rtol)
             s === nothing && return z, false, k
             # A step that is not finite (a NaN or infinite Jacobian entry)
             # fails the attempt (§15.7).
@@ -1213,14 +1345,20 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
             # A held component takes s_i = 0 exactly (D225): the pivoted,
             # row-scaled LU leaves a roundoff step on its identity row.
             s[held] .= 0.0
-            znew = _proj(z .+ ω .* s, l, h)
+            znew = Float64[trial(z, i, ω * s[i]) for i in eachindex(z)]
             gnew = G(znew)
+            if blockwise
+                # D256: a stopped block keeps its values.
+                kept_g = .!on[grp]
+                gnew[kept_g] .= g[kept_g]
+            end
             rnew = _R(znew, gnew, l, h)
             nnew = _ninf(rnew)
             isfinite(nnew) || return z, false, k
             # Each group's step grows with its own residual (D172).
             go, gn = gmax(r), gmax(rnew)
             for k in 1:ng
+                on[k] || continue
                 # Keep the shift for a zero-residual block while other blocks iterate.
                 m.per_block && isinf(m.growth) && gn[k] == 0 && continue
                 δ[k] *= gn[k] == 0 ? m.growth : min(m.growth, go[k] / gn[k])
@@ -1246,8 +1384,9 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
                 m.gmres === nothing ? nothing : m.gmres.rtol
             end
             skip_zero_rhs = m.block && m.shift !== nothing
+            mask = blockwise ? on : nothing
             s = if η === nothing
-                _linsolve(A, σ, held, b, B, m.pivot; skip_zero_rhs, fallback)
+                _linsolve(A, σ, held, b, B, m.pivot; skip_zero_rhs, fallback, on = mask)
             else
                 rhs = _held_krylov_rhs!(A, held, b)
                 all(isfinite, rhs) || return z, false, k
@@ -1258,14 +1397,16 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
             s === nothing && return z, false, k
             all(isfinite, s) || return z, false, k
             # A held row is the identity's: s_i = -R_i exactly (D225).
-            s[held] .= b[held]
+            correct = blockwise ? held .& on[grp] : held
+            s[correct] .= b[correct]
             s .*= ω
             # Each group's step length (D172): the first of 1, 1/2, …, 2^-10
             # that decreases its own merit, else 2^-10.
             α = ones(ng)
             if m.linesearch === :backtracking
                 φ = half_sq(r)
-                done = falses(ng)
+                # D256: a block that has converged takes no trial.
+                done = .!on
                 step = s
                 trials = 11
                 for j in 0:(2 * trials - 1)
@@ -1279,17 +1420,22 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
                             end
                         end
                         retry || break
-                        shifted = _linsolve(A, σ, held, b, B, m.pivot; skip_zero_rhs)
+                        shifted = _linsolve(A, σ, held, b, B, m.pivot; skip_zero_rhs, on = mask)
                         shifted !== nothing && all(isfinite, shifted) || break
-                        shifted[held] .= b[held]
+                        shifted[correct] .= b[correct]
                         shifted .*= ω
                         accepted = done[grp]
                         shifted[accepted] .= s[accepted]
                         step = shifted
                     end
                     a = 2.0^-(j % trials)
-                    zt = _proj(Float64[z[i] + (done[grp[i]] ? α[grp[i]] : a) * step[i] for i in eachindex(z)], l, h)
-                    pt = half_sq(_R(zt, G(zt), l, h))
+                    zt = Float64[trial(z, i, (done[grp[i]] ? α[grp[i]] : a) * step[i]) for i in eachindex(z)]
+                    gt = G(zt)
+                    if blockwise
+                        decided = done[grp]
+                        gt[decided] .= g[decided]
+                    end
+                    pt = half_sq(_R(zt, gt, l, h))
                     for k in 1:ng
                         if !done[k] && pt[k] <= (1 - 1.0e-4 * a) * φ[k]
                             α[k] = a
@@ -1304,9 +1450,16 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
                 end
                 α[.!done] .= 2.0^-10
             end
-            z = _proj(Float64[z[i] + α[grp[i]] * s[i] for i in eachindex(z)], l, h)
+            z = Float64[trial(z, i, α[grp[i]] * s[i]) for i in eachindex(z)]
+            nb_prev = blockwise ? gmax(r) : nothing
             # D245: at the last trial's iterate, that trial's G.
-            g = G(z)
+            gz = G(z)
+            if blockwise
+                # D256: a stopped block keeps its values.
+                stopped = .!on[grp]
+                gz[stopped] .= g[stopped]
+            end
+            g = gz
             r = _R(z, g, l, h)
             n_prev = n
             n = _ninf(r)
@@ -1314,12 +1467,29 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
             # D220: a new Jacobian after a cut step, a residual that did not
             # halve, or a change of the rows held at bounds (the free rows'
             # submatrix of the kept Jacobian can be singular there).
-            fresh = chord && (
-                any(!=(1.0), α) || !(n <= CHORD_RATE * n_prev) ||
-                    any(i -> held[i] != (z[i] + g[i] <= l[i] || z[i] + g[i] >= h[i]), eachindex(z))
-            )
+            if blockwise
+                # D256: each block's own step length, contraction and held rows.
+                nb = gmax(r)
+                moved = falses(ng)
+                for i in eachindex(z)
+                    held[i] != (z[i] + g[i] <= l[i] || z[i] + g[i] >= h[i]) && (moved[grp[i]] = true)
+                end
+                for b in 1:ng
+                    fresh_b[b] = chord && on[b] && (α[b] != 1.0 || nb[b] > CHORD_RATE * nb_prev[b] || moved[b])
+                end
+            else
+                fresh = chord && (
+                    any(!=(1.0), α) || !(n <= CHORD_RATE * n_prev) ||
+                        any(i -> held[i] != (z[i] + g[i] <= l[i] || z[i] + g[i] >= h[i]), eachindex(z))
+                )
+            end
         end
-        if m.relchange == 0
+        if blockwise
+            # D256: each block's own test; the attempt converges when every
+            # block has.
+            on .&= gconv(z, g) .> m.tol
+            any(on) || return z, true, k
+        elseif m.relchange == 0
             conv(z, g) <= m.tol && return z, true, k
         else
             onew = O(z)
@@ -1333,11 +1503,22 @@ end
 
 """
 Per DOF of `info`, the frozen observed and element a `relax` part names for
-its unknown (§15.9), `nothing` where the part names none.
+its unknown (§15.9), `nothing` where the part names none. Computed once per
+operator, frozen documents and part.
 """
-function _relax_slots(info::AlgebraicInfo, F::FrozenDocs, part::AbstractDict, sizes)
+function _relax_slots(info::AlgebraicInfo, F::FrozenDocs, part::AbstractDict)
+    m = info.memo::InfoMemo
+    return lock(m.lock) do
+        byF = get!(() -> Dict{Any, RelaxSlotTable}(), m.relax, F)
+        get!(byF, part) do
+            _relax_slots_uncached(info, F, part)
+        end
+    end
+end
+
+function _relax_slots_uncached(info::AlgebraicInfo, F::FrozenDocs, part::AbstractDict)
     eo = element_offsets(info)
-    out = Union{Nothing, Tuple{Int, Int}}[]
+    out = RelaxSlotTable()
     for (i, z) in enumerate(info.names)
         o = get(part, z, nothing)
         if o === nothing
@@ -1347,12 +1528,24 @@ function _relax_slots(info::AlgebraicInfo, F::FrozenDocs, part::AbstractDict, si
         k = findfirst(==(o), F.names)
         k === nothing && throw(ConfigError("solve: the relax observed $o is not among the operator's frozen observeds (spec/plan.md §6.5)"))
         count = element_count(info, z)
-        n = sizes[k]
+        n = length(F.fdofs[k])
         (n == 1 || n == count) ||
             throw(ConfigError("solve: the relax observed $o of $z has $n elements, expected 1 or $count"))
         push!(out, (k, n == 1 ? 1 : eo[i] + 1))
     end
     return out
+end
+
+"""The active cells in `buf`, or `nothing` when every cell is active."""
+function _relax_active_cells!(buf, on::BitVector)
+    all(on) && return nothing
+    empty!(buf)
+    c = findnext(on, 1)
+    while c !== nothing
+        push!(buf, c)
+        c = findnext(on, c + 1)
+    end
+    return buf
 end
 
 """
@@ -1374,7 +1567,6 @@ function relax_attempt(ops, info::AlgebraicInfo, F, u, z0, p, t, m::SolveMethod,
     # Step 1 of the first pass, over the whole domain: the invocation's
     # evaluation at the warm start when the projection changed nothing.
     vals, g = eval_both!(evals, ops, F, dofs, u, z, p, t)
-    sizes = length.(vals)
     # D221: the frozen observed of each `last_pass` target, and the iterate
     # each block's last pass started from (before its snaps).
     reported = Int[]
@@ -1384,11 +1576,10 @@ function relax_attempt(ops, info::AlgebraicInfo, F, u, z0, p, t, m::SolveMethod,
         push!(reported, k)
     end
     zstart = copy(z)
-    cap = _relax_slots(info, F, m.relax["capacity"], sizes)
-    meas = _relax_slots(info, F, m.relax["measure"], sizes)
-    snap = _relax_slots(info, F, m.relax["snap"], sizes)
-    stop = _relax_slots(info, F, m.relax["stop"], sizes)
-    at(v, s) = s === nothing ? nothing : v[s[1]][s[2]]
+    cap = _relax_slots(info, F, m.relax["capacity"])
+    meas = _relax_slots(info, F, m.relax["measure"])
+    snap = _relax_slots(info, F, m.relax["snap"])
+    stop = _relax_slots(info, F, m.relax["stop"])
     tol = isfinite(m.tol) ? m.tol : 0.0
     B = SolveBlocks(info, m)
     stopped = falses(length(B.blocks))
@@ -1407,6 +1598,10 @@ function relax_attempt(ops, info::AlgebraicInfo, F, u, z0, p, t, m::SolveMethod,
     end
     both_at_cells = cells !== nothing && cells.rcp === nothing
     φold = zeros(nz)
+    # The pass's rate and measure, written in place at each pass.
+    rate = zeros(nz)
+    φ = zeros(nz)
+    act_buf = Int[]
     aold = zeros(nz)
     # The observeds at a snapped iterate (step 2), read only in the blocks
     # still taking passes; `vals` keeps step 1's.
@@ -1427,8 +1622,7 @@ function relax_attempt(ops, info::AlgebraicInfo, F, u, z0, p, t, m::SolveMethod,
             for i in 1:nz
                 stopped[B.of[i][1]] || (on[cells.cell_of[i]] = true)
             end
-            a = findall(on)
-            length(a) < length(on) && (act = a)
+            act = _relax_active_cells!(act_buf, on)
         end
         if act === nothing
             k > 1 && ((vals, g) = eval_both!(evals, ops, F, dofs, u, z, p, t))
@@ -1443,24 +1637,13 @@ function relax_attempt(ops, info::AlgebraicInfo, F, u, z0, p, t, m::SolveMethod,
             end
         end
         # The rate: G, zero where it points out of the box at a bound.
-        rate = Float64[((z[i] <= l[i] && g[i] < 0) || (z[i] >= h[i] && g[i] > 0)) ? 0.0 : g[i] for i in 1:nz]
-        φ = Float64[(v = at(vals, meas[i]); v === nothing ? rate[i] : v) for i in 1:nz]
+        _relax_rate!(rate, φ, z, l, h, g, vals, meas)
         all(i -> stopped[B.of[i][1]] || (isfinite(rate[i]) && isfinite(φ[i])), 1:nz) ||
             return z, false, k
         for i in 1:nz
             stopped[B.of[i][1]] || (zstart[i] = z[i])
         end
-        snapped = false
-        for i in 1:nz
-            stopped[B.of[i][1]] && continue
-            v = at(vals, snap[i])
-            if v !== nothing && v != 0 && z[i] > l[i]
-                z[i] = l[i]
-                rate[i] = 0.0
-                φ[i] = 0.0
-                snapped = true
-            end
-        end
+        snapped = _relax_snap!(z, rate, φ, l, vals, snap, stopped, B.of)
         # The capacity and stop observeds at the snapped iterate.
         if snapped
             if act === nothing
@@ -1471,42 +1654,96 @@ function relax_attempt(ops, info::AlgebraicInfo, F, u, z0, p, t, m::SolveMethod,
             end
         end
         cs = snapped ? svals : vals
-        for (b, blk) in enumerate(B.blocks)
-            stopped[b] && continue
-            halt = any(i -> (v = at(cs, stop[i]); v !== nothing && v != 0), blk)
-            (halt || all(i -> abs(φ[i]) <= tol, blk)) && (stopped[b] = true)
-        end
+        _relax_stop!(stopped, B.blocks, cs, stop, φ, tol)
         if all(stopped)
             _relax_report!(last, reported, evals, ops, F, dofs, u, vals, zstart, p, t, one_block_per_cell)
             return z, true, k
         end
-        for i in 1:nz
-            stopped[B.of[i][1]] && continue
-            # The step fraction from the measure's last two values.
-            ph = φ[i]
-            bar = (k > 1 && ph * φold[i] > 0) ? (abs(ph) - abs(φold[i])) / aold[i] : 0.0
-            α = bar < 0 ? min(3.0 * exp(max(bar, -10.0)) * abs(ph), 0.9) :
-                bar > 0 ? min(abs(ph), 0.5) : min(abs(ph) / 3.0, 0.5)
-            φold[i] = ph
-            aold[i] = α
-            fi = rate[i]
-            c = at(cs, cap[i])
-            step = if fi > 0
-                τ = c / fi
-                τ == 0 ? 0.0 : α * τ * fi
-            elseif fi < 0
-                τp = -c / fi
-                τd = -(z[i] - l[i]) / fi
-                (τp == 0 ? α * τd : α * min(τp, τd)) * fi
-            else
-                0.0
-            end
-            isfinite(step) || return z, false, k
-            z[i] = min(max(z[i] + step, l[i]), h[i])
-        end
+        _relax_steps!(z, φ, φold, aold, rate, l, h, cs, cap, stopped, B.of, k) || return z, false, k
     end
     m.accept && _relax_report!(last, reported, evals, ops, F, dofs, u, vals, zstart, p, t, one_block_per_cell)
     return z, m.accept, m.maxiter
+end
+
+# A relax pass's loops over the unknowns, behind function barriers: the
+# observeds `vals` come from an evaluation whose type is not inferred.
+
+# The value of a relax part's observed slot `s` among `vals`, or `nothing`.
+_slot_value(vals, s) = s === nothing ? nothing : vals[s[1]][s[2]]
+
+# The rate (G, zero where it points out of the box at a bound) and the measure.
+function _relax_rate!(rate, φ, z, l, h, g, vals, meas)
+    for i in eachindex(rate)
+        rate[i] = ((z[i] <= l[i] && g[i] < 0) || (z[i] >= h[i] && g[i] > 0)) ? 0.0 : g[i]
+        v = _slot_value(vals, meas[i])
+        φ[i] = v === nothing ? rate[i] : v
+    end
+    return nothing
+end
+
+# The snaps of the blocks still taking passes; whether any unknown snapped.
+function _relax_snap!(z, rate, φ, l, vals, snap, stopped, of)
+    snapped = false
+    for i in eachindex(z)
+        stopped[of[i][1]] && continue
+        v = _slot_value(vals, snap[i])
+        if v !== nothing && v != 0 && z[i] > l[i]
+            z[i] = l[i]
+            rate[i] = 0.0
+            φ[i] = 0.0
+            snapped = true
+        end
+    end
+    return snapped
+end
+
+# Stop active blocks on a nonzero stop observed or convergence of every measure.
+function _relax_stop!(stopped, blocks, cs, stop, φ, tol)
+    for (b, blk) in enumerate(blocks)
+        stopped[b] && continue
+        halt = _relax_halts(cs, stop, blk)
+        (halt || all(i -> abs(φ[i]) <= tol, blk)) && (stopped[b] = true)
+    end
+    return nothing
+end
+
+# Whether a stop observed of block `blk` is nonzero.
+function _relax_halts(cs, stop, blk)
+    for i in blk
+        v = _slot_value(cs, stop[i])
+        v !== nothing && v != 0 && return true
+    end
+    return false
+end
+
+# The pass's step of each unknown of the blocks still taking passes; false
+# when a step is not finite.
+function _relax_steps!(z, φ, φold, aold, rate, l, h, cs, cap, stopped, of, k)
+    for i in eachindex(z)
+        stopped[of[i][1]] && continue
+        # The step fraction from the measure's last two values.
+        ph = φ[i]
+        bar = (k > 1 && ph * φold[i] > 0) ? (abs(ph) - abs(φold[i])) / aold[i] : 0.0
+        α = bar < 0 ? min(3.0 * exp(max(bar, -10.0)) * abs(ph), 0.9) :
+            bar > 0 ? min(abs(ph), 0.5) : min(abs(ph) / 3.0, 0.5)
+        φold[i] = ph
+        aold[i] = α
+        fi = rate[i]
+        c = _slot_value(cs, cap[i])
+        step = if fi > 0
+            τ = c / fi
+            τ == 0 ? 0.0 : α * τ * fi
+        elseif fi < 0
+            τp = -c / fi
+            τd = -(z[i] - l[i]) / fi
+            (τp == 0 ? α * τd : α * min(τp, τd)) * fi
+        else
+            0.0
+        end
+        isfinite(step) || return false
+        z[i] = min(max(z[i] + step, l[i]), h[i])
+    end
+    return true
 end
 
 """
@@ -1528,6 +1765,34 @@ function _relax_report!(last, reported, evals, ops, F, dofs, u, vals, zstart, p,
 end
 
 """
+    with_invariants(f, ops, info, u, p, t)
+
+`f()` with the invariant values of the operators `ops` (spec/plan.md §6.13,
+D251) evaluated once, at the solve's state `u`, parameters `p` and time `t`,
+and given to their residual and frozen residual documents for every
+evaluation `f` makes (spec/operator-interface.md §8.8).
+"""
+function with_invariants(f, ops, info::AlgebraicInfo, u, p, t)
+    invs = InvariantDoc[]
+    for op in ops
+        r = op isa PlannedOperator ? op.rhs : nothing
+        r isa PlanDocument && r.array_inputs.invariant !== nothing && push!(invs, r.array_inputs.invariant)
+    end
+    F = info.frozen
+    F isa FrozenDocs && F.resid.array_inputs.invariant !== nothing && push!(invs, F.resid.array_inputs.invariant)
+    isempty(invs) && return f()
+    outer = get(task_local_storage(), :esi_invariant_values, nothing)
+    scope = outer === nothing ? IdDict{Any, Any}() : copy(outer)
+    for inv in unique(invs)
+        inv.F === nothing && throw(ConfigError("the invariant document of '$(inv.op)' is evaluated before it is bound"))
+        inv.evaluations += 1
+        fs = _doc_forcing(inv, inv.F.observeds, inv.fs, t)
+        scope[inv] = (frozen_values(inv.F, u, p, t, fs), Dict{Tuple{UInt64, UInt64}, Any}(), ReentrantLock())
+    end
+    return task_local_storage(f, :esi_invariant_values, scope)
+end
+
+"""
     run_solve(ops, info, u, p, t, m, warm, initial, pnames) -> SolveOutcome
 
 A solve with its `recover` ladder (§15.7) and, at convergence, the active set
@@ -1536,6 +1801,12 @@ A solve with its `recover` ladder (§15.7) and, at convergence, the active set
 unknowns (`revert_warm_start`).
 """
 function run_solve(ops, info::AlgebraicInfo, u, p, t, m::SolveMethod, warm, initial, pnames; id = "", cells = nothing)
+    return with_invariants(ops, info, u, p, t) do
+        _run_solve(ops, info, u, p, t, m, warm, initial, pnames; id, cells)
+    end
+end
+
+function _run_solve(ops, info::AlgebraicInfo, u, p, t, m::SolveMethod, warm, initial, pnames; id = "", cells = nothing)
     # Referenced bounds and scales are evaluated once per invocation (D125),
     # and again from the scaled parameters after a scale_param action (§15.7).
     # D245: the invocation's whole-domain evaluations; the one at the warm
@@ -1842,13 +2113,15 @@ function dae_info(spec::AbstractDict, prob::ToyProblem, id, names, leafstate)
     any(i -> any(!isnothing, i.lower) || any(!isnothing, i.upper), infos) &&
         throw(ConfigError("coupled node $id: a bounded unknown in a DAE is not specified (unsupported_dae_bounds)"))
     # One algebraic operator's frozen documents serve a picard or rel_change
-    # initialization (spec/plan.md §6.5), and its blocks a block_lu one; with
-    # two or more the planner refuses an initialize that needs them
-    # (unsupported_dae_initialize, spec/plan.md §7.1).
+    # initialization (spec/plan.md §6.5). Block LU uses that operator's blocks
+    # and their locality. With two or more algebraic operators the planner
+    # refuses an initialize that needs them (unsupported_dae_initialize,
+    # spec/plan.md §7.1).
     one = length(infos) == 1
     info = AlgebraicInfo(
         dofs, znames, Any[nothing for _ in dofs], Any[nothing for _ in dofs], one ? only(infos).frozen : nothing,
-        one ? only(infos).blocks : nothing, nothing, Dict{String, Vector{Int}}(), reduce(vcat, (i.vjp for i in infos)), Any[]
+        one ? only(infos).blocks : nothing, nothing, Dict{String, Vector{Int}}(),
+        reduce(vcat, (i.vjp for i in infos)), Any[], nothing, nothing, one && only(infos).independent
     )
     model_dofs = leafstate === nothing ? collect(1:prob.N) : leafstate.dofs
     zset = Set(dofs)
@@ -2090,6 +2363,12 @@ D127): the active set held (`z_A = b_A` at `p`), Newton on the free rows from
 `z0`, increments applied while they shrink.
 """
 function replay_held(ops, info::AlgebraicInfo, u, z0, p, t, held, up)
+    return with_invariants(ops, info, u, p, t) do
+        _replay_held(ops, info, u, z0, p, t, held, up)
+    end
+end
+
+function _replay_held(ops, info::AlgebraicInfo, u, z0, p, t, held, up)
     dofs = info.dofs
     uf = Float64.(u)
     obs = observed_values(info, _with_z(uf, dofs, z0), p, t)

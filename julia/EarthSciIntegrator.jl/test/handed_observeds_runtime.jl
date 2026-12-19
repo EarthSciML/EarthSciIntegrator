@@ -1,4 +1,4 @@
-# The handed-on observeds (spec/plan.md §6.13, D262) on the plan fixture
+# The handed-on observeds (spec/plan.md §6.14, D262) on the plan fixture
 # handed_observeds: the plan made with the pass and the plan made without it
 # give the same bits; a plan whose `handed` and documents disagree, or whose
 # reader's derivative is built after the substitution, is refused at load.

@@ -1,4 +1,4 @@
-//! Handed-on observeds at run time (spec/plan.md §6.13, D262).
+//! Handed-on observeds at run time (spec/plan.md §6.14, D262).
 //!
 //! A plan's `handed` lists spans of a sequence: the span's handed document
 //! is evaluated at the entry state of child `from`, and until child `to`
@@ -248,11 +248,11 @@ impl Binding {
     pub(crate) fn values(&self, at_cells: bool, keep: &mut Vec<Arc<Values>>) -> Result<(), String> {
         for &(key, _, _, _) in &self.slots {
             let v = get(key).ok_or_else(|| {
-                "its handed-on values were not evaluated at the entry of their span (spec/plan.md §6.13)"
+                "its handed-on values were not evaluated at the entry of their span (spec/plan.md §6.14)"
                     .to_string()
             })?;
             if v.at_cells && !at_cells {
-                return Err("its handed-on values were evaluated at a group's cells, and it is evaluated over the whole domain (spec/plan.md §6.13)".to_string());
+                return Err("its handed-on values were evaluated at a group's cells, and it is evaluated over the whole domain (spec/plan.md §6.14)".to_string());
             }
             keep.push(v);
         }

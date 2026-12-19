@@ -47,7 +47,7 @@ pub struct ToyProblem<T: Scalar> {
     /// subcycle's with `tolerance.locate`, by its node id; empty for the
     /// toys.
     pub switching: std::collections::BTreeMap<String, Arc<dyn crate::algebraic::FrozenEval>>,
-    /// A plan's handed-on observeds (spec/plan.md §6.13, D262): each span
+    /// A plan's handed-on observeds (spec/plan.md §6.14, D262): each span
     /// with its handed document's evaluator, in the plan's order; empty
     /// for the toys.
     pub handed: Vec<crate::handed::HandedRun>,

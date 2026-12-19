@@ -45,17 +45,6 @@ pub enum LeafMethod {
 }
 
 impl LeafMethod {
-    /// The method no longer evaluates the end-of-step value
-    /// `f(u_{n+1}, t_n + h)` that only a next step of the same invocation or
-    /// an error estimate reads (spec/methods.md §3.3, D263).
-    pub fn drop_end_value(&mut self) {
-        match self {
-            LeafMethod::Erk(m) => m.drop_end_value(),
-            LeafMethod::Ros(m, _) => m.end_value = false,
-            LeafMethod::Imp(..) => {}
-        }
-    }
-
     /// Operator calls the method's forward step needs from an operator
     /// (operator-interface.md §3): `ft` only from operators that depend on
     /// `t`, and only when the method reads `f_t`. `op_in_w` says whether the
@@ -410,6 +399,7 @@ pub struct LeafSpec<T: Scalar> {
     pub static_pattern: Option<Arc<earthsci_integrator_solvers::static_block::StaticBlockPattern>>,
     pub alg: String,
     pub method: LeafMethod,
+    pub(crate) ros_end_value: bool,
     pub dt_mode: DtMode,
     /// Tolerances over the leaf's state vector.
     pub tol: Tolerances,
@@ -1958,8 +1948,18 @@ impl<T: Scalar> LeafSpec<T> {
                             |e: &[f64], un: &[T], unew: &[T]| self.error_norm_noting(e, un, unew);
                         let norm: Option<&mut NormFn<'_, T>> =
                             if want_err { Some(&mut norm) } else { None };
-                        let out =
-                            m.step(w, &mut f, &mut jac, ft, u, t, h, reuse.map(|_| fsal), norm);
+                        let out = m.step_with_end_value(
+                            w,
+                            &mut f,
+                            &mut jac,
+                            ft,
+                            u,
+                            t,
+                            h,
+                            reuse.map(|_| fsal),
+                            norm,
+                            self.ros_end_value,
+                        );
                         (out, reused)
                     };
                     let (mut o, reused) = step(w, true);

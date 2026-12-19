@@ -60,6 +60,7 @@ pub enum UnitSource<T: Scalar> {
 pub struct Template<T: Scalar> {
     pub alg: String,
     pub method: LeafMethod,
+    pub(crate) ros_end_value: bool,
     pub dt_mode: DtMode,
     /// `abstol` per species (equal over a species' cells).
     pub abstol: Vec<f64>,
@@ -209,7 +210,11 @@ impl<T: Scalar> Operator<T> for UnitOperator<T> {
         self.base.forcing_refresh_times()
     }
     fn provides(&self, call: Call) -> bool {
+        // A unit's DOFs are among its leaf's, which an operator whose
+        // document gives only its own columns (spec/plan.md §6.2, D257)
+        // advances alone: its writes.
         self.base.provides(call)
+            || (call == Call::Jac && self.base.provides_jac_over(&self.base.writes()))
     }
     fn fault(&self) -> Option<String> {
         let tg = self.target.lock().expect("unit target");
@@ -407,6 +412,7 @@ impl<T: Scalar> ScopePlan<T> {
             static_pattern: tp.static_pattern.clone(),
             alg: tp.alg.clone(),
             method: tp.method.clone(),
+            ros_end_value: tp.ros_end_value,
             dt_mode: tp.dt_mode,
             tol: Tolerances {
                 abstol,
@@ -862,13 +868,18 @@ pub(crate) fn invoke_sampled<T: Scalar>(
     } else {
         // A panic in any lane ends every lane (above) and is re-raised here.
         let profile = crate::profile::context();
+        // D260: the lanes' threads end with this `std::thread::scope`,
+        // inside the caller's parameter scopes.
+        let params = crate::planned::ParamScope::context();
         std::thread::scope(|s| {
             for k in 0..total {
                 let w = &work;
                 let profile = profile.clone();
+                let params = params.clone();
                 crate::count_thread_start();
                 s.spawn(move || {
                     let _profile = crate::profile::enter(profile);
+                    let _params = params.enter();
                     w(k)
                 });
             }

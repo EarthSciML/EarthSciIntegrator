@@ -1,4 +1,4 @@
-# Handed-on observeds (spec/plan.md §6.13, D262): an observed that several
+# Handed-on observeds (spec/plan.md §6.14, D262): an observed that several
 # documents of one `sequence` compute at states that agree on everything it
 # reads is evaluated once, by a planner-built document, at the entry of the
 # first child that reads it, and handed to the others as a state of theirs
@@ -11,7 +11,7 @@
 
 """The handed documents' kind in `derived` (§7.7)."""
 const HANDED_KIND = "handed"
-"""The kinds of documents that read handed values (§6.13)."""
+"""The kinds of documents that read handed values (§6.14)."""
 const HANDED_CONSUMERS = ("rhs", "map", "limit")
 
 """
@@ -74,13 +74,13 @@ end
 
 """
 Whether a right-hand-side document may have switching surfaces (spec/methods.md §16.1): it has an
-`ifelse`, whose condition the runtime takes as a switching site when it reads what varies (§6.13).
+`ifelse`, whose condition the runtime takes as a switching site when it reads what varies (§6.14).
 """
 _handed_may_switch(x) =
     x isa AbstractDict ? (get(x, "op", nothing) == "ifelse" || any(_handed_may_switch, values(x))) :
     x isa AbstractVector ? any(_handed_may_switch, x) : false
 
-"""An observed's identity in a document, the states it reads, and whether it may be handed on (§6.13)."""
+"""An observed's identity in a document, the states it reads, and whether it may be handed on (§6.14)."""
 struct _HandedObserved
     id::String
     states::Set{String}
@@ -178,7 +178,7 @@ function _handed_read_ids(p::_HandedParsed, o)
     return out
 end
 
-"""The frontier of `p` for the identities `ids` (§6.13)."""
+"""The frontier of `p` for the identities `ids` (§6.14)."""
 function _handed_frontier(p::_HandedParsed, ids::Set{String})
     handed(n) = (x = get(p.observeds, n, nothing); x !== nothing && x.handable && x.id in ids)
     by_name = Dict{String, Vector{_KeptEquation}}()
@@ -216,7 +216,7 @@ function _handed_strings!(out::Set{String}, x)
     return out
 end
 
-"""The states a node may write (§6.13)."""
+"""The states a node may write (§6.14)."""
 function _handed_node_writes(m::PlanModel, node, writes_of)
     names = _handed_strings!(Set{String}(), node)
     out = Set{String}()
@@ -235,7 +235,7 @@ function _handed_names_at(node, key)
     return String[]
 end
 
-"""The documents a child evaluates that may read handed values (§6.13), with whether each is evaluated only at its entry state."""
+"""The documents a child evaluates that may read handed values (§6.14), with whether each is evaluated only at its entry state."""
 function _handed_node_docs(node, root::Bool)
     mp = get(node, "map", nothing)
     mp isa AbstractString && return Tuple{String, Bool}[("derived/$mp.map.esm", true)]
@@ -243,7 +243,7 @@ function _handed_node_docs(node, root::Bool)
     scope = get(get(node, "control", Dict{String, Any}()), "dt_scope", nothing)
     plain = !any(k -> haskey(node, k), ("frozen", "freeze", "imex")) && (scope === nothing || scope == "global")
     # A method that forms the Jacobian differentiates the right-hand side:
-    # its documents do not read handed values (§6.13).
+    # its documents do not read handed values (§6.14).
     alg = get(node, "alg", nothing)
     explicit = alg isa AbstractString && haskey(TABLEAUS, alg) && !forms_jacobian(alg)
     (plain && explicit) || return Tuple{String, Bool}[]
@@ -272,7 +272,7 @@ function _handed_limit_docs(subcycle, children)
 end
 
 """
-Every place the schedule evaluates each document, in any role (§6.13): `(sequence, child)` (0-based) for
+Every place the schedule evaluates each document, in any role (§6.14): `(sequence, child)` (0-based) for
 (part of) a child of a sequence, `nothing` elsewhere. A map node's map document, the right-hand-side
 documents of every operator a node names, a subcycle's limit documents (at the child of its sequence
 after `after`).
@@ -391,10 +391,10 @@ function _handed_sequences(m::PlanModel, schedule, step_after, writes_of)
     return out
 end
 
-"""The handed document of sequence `seq`'s span from child `from` (§6.13)."""
+"""The handed document of sequence `seq`'s span from child `from` (§6.14)."""
 handed_document(m::PlanModel, seq, from, names::Vector{String}) = observed_document(m, "$seq.$from.handed", names)
 
-"""`doc` reading each of `names` as a state the runtime fills (§6.13)."""
+"""`doc` reading each of `names` as a state the runtime fills (§6.14)."""
 function handed_rewrite!(m::PlanModel, doc, names::Set{String})
     models = doc["models"]
     for q in names
@@ -451,7 +451,7 @@ end
 """
     hand_on_observeds!(b, ctx, derived, schedule, step)
 
-§6.13 (D262): rewrites the documents that read an observed another document
+§6.14 (D262): rewrites the documents that read an observed another document
 of their sequence computes at a state that agrees on what it reads, adds the
 handed documents to `derived`, and records the spans in `b.handed`.
 """
@@ -627,5 +627,6 @@ schedule, step)` and decides from the run config whether it runs.
 """
 const PLANNER_PASSES = (
     ("handed_observeds", hand_on_observeds!),
+    ("solve_invariants", solve_invariants!),
     ("kept_observeds", keep_observeds!),
 )

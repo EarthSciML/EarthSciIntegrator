@@ -35,7 +35,7 @@ pub const SWITCH: &str = "/passes/kept_observeds";
 /// document (§6.12). Jacobian documents, parameter products and time
 /// derivatives differentiate their observeds and keep them; switching and
 /// state documents are evaluated rarely.
-pub const ELIGIBLE: [&str; 10] = [
+pub const ELIGIBLE: [&str; 11] = [
     "handed",
     "rhs",
     "residual",
@@ -46,6 +46,7 @@ pub const ELIGIBLE: [&str; 10] = [
     "lagged",
     "averaged",
     "step_start",
+    "invariant",
 ];
 
 /// Whether the pass runs for this run config: the switch is not `false`,
@@ -265,7 +266,7 @@ pub(crate) fn declaration_mut<'a>(models: &'a mut Value, name: &str) -> Option<&
 /// definitions (the frontier, §6.12): read by a state equation or by the
 /// definition of an observed that is not a parameter observed, and not
 /// reached from an `ic` equation through the definitions `doc` holds.
-fn frontier(doc: &Value, params: &BTreeSet<String>) -> BTreeSet<String> {
+pub(crate) fn frontier(doc: &Value, params: &BTreeSet<String>) -> BTreeSet<String> {
     let mut eqs = Vec::new();
     if let Some(models) = doc.get("models").and_then(Value::as_object) {
         for (k, m) in models {
@@ -311,11 +312,12 @@ fn frontier(doc: &Value, params: &BTreeSet<String>) -> BTreeSet<String> {
 /// observed no state or `ic` equation reaches any more through the
 /// definitions left is removed with its definitions, the `operators`
 /// blocks are written again, and the data source's stub is added.
-fn rewrite(
+pub(crate) fn rewrite(
     info: &ModelInfo,
     doc: &mut Value,
     kept: &BTreeSet<String>,
     shapes: &BTreeMap<String, Value>,
+    (source, stub): (&str, &str),
 ) -> Result<(), String> {
     let models = doc.get_mut("models").ok_or("a document without models")?;
     for q in kept {
@@ -331,7 +333,7 @@ fn rewrite(
         d.insert("default".into(), json!(0.0));
         d.insert(
             "update".into(),
-            json!({"kind": "data", "source": KEPT_SOURCE, "from": {"file_variable": q}}),
+            json!({"kind": "data", "source": source, "from": {"file_variable": q}}),
         );
         *decl = Value::Object(d);
     }
@@ -406,14 +408,12 @@ fn rewrite(
     let sources = sources
         .as_object_mut()
         .ok_or("data_sources that is not an object")?;
-    if sources.contains_key(KEPT_SOURCE) {
-        return Err(format!(
-            "the document already has a data source {KEPT_SOURCE}"
-        ));
+    if sources.contains_key(source) {
+        return Err(format!("the document already has a data source {source}"));
     }
     sources.insert(
-        KEPT_SOURCE.into(),
-        json!({"kind": "static", "source": {"url_template": KEPT_STUB_URL}}),
+        source.into(),
+        json!({"kind": "static", "source": {"url_template": stub}}),
     );
     Ok(())
 }
@@ -437,7 +437,7 @@ fn kept_document(info: &ModelInfo, kept: &BTreeSet<String>) -> Value {
 
 /// The defining equations of each of `names` in `doc`, with the path of
 /// the component each is in, in document order.
-fn definitions(
+pub(crate) fn definitions(
     doc: &Value,
     names: &BTreeSet<String>,
 ) -> BTreeMap<String, Vec<(Vec<String>, Value)>> {
@@ -558,7 +558,7 @@ pub fn apply(
         if f.is_empty() {
             continue;
         }
-        rewrite(info, &mut doc, &f, &shapes)?;
+        rewrite(info, &mut doc, &f, &shapes, (KEPT_SOURCE, KEPT_STUB_URL))?;
         *docs[i].bytes = crate::derived::to_bytes(&doc);
     }
     let refs: BTreeSet<String> = kept.iter().cloned().collect();

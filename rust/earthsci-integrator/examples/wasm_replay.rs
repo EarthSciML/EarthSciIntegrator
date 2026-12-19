@@ -15,7 +15,8 @@
 //! `esi_answer_ptr` and `esi_answer_len`, and provides `env.esi_log`, which
 //! prints a message (a panic's, or a solve's recovery).
 
-use earthsci_integrator::planned::load_plan_files_with_array_inputs;
+use earthsci_integrator::forcing::DataOptions;
+use earthsci_integrator::planned::load_plan_files_with_array_inputs_and_options;
 use earthsci_integrator::serve::Server;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -117,9 +118,14 @@ pub unsafe extern "C" fn esi_add_file(
 }
 
 /// Loads the plan from the files added, and drops them. `options` is a JSON
-/// object with the run-time options `lanes` and `min_lockstep_lanes`, as
-/// `run_plan --lanes` and `--min-lockstep-lanes` (unset: the defaults); the
-/// run has one thread.
+/// object with `array_parameters`, the names of the array parameters a
+/// request may set, as in `run_plan --serve --array-parameters` (D265).
+/// It also takes the run-time options `lanes`, `min_lockstep_lanes` and
+/// `passes`, as in `run_plan --lanes`, `--min-lockstep-lanes` and
+/// `--passes`. This runner cannot enable `projection_pushdown` on WebAssembly.
+/// Invalid pass options leave the uploaded files available for a retry.
+/// When `passes` is set, the host logs the pass summary.
+/// The run has one thread.
 ///
 /// # Safety
 ///
@@ -130,10 +136,33 @@ pub unsafe extern "C" fn esi_load(options: *mut u8, options_len: usize) -> i32 {
     answer((|| {
         let options: serde_json::Value =
             serde_json::from_slice(&options).map_err(|e| format!("options: {e}"))?;
+        // The array parameters a request may set (D265).
+        let names = options
+            .get("array_parameters")
+            .map(<Vec<String> as serde::Deserialize>::deserialize)
+            .transpose()
+            .map_err(|e| format!("options: array_parameters: {e}"))?
+            .unwrap_or_default();
+        let mut data = DataOptions::default();
+        let passes = options.get("passes");
+        if let Some(passes) = passes {
+            let text = passes
+                .as_str()
+                .ok_or("passes: expected a string of pass switches")?;
+            data.passes =
+                earthsci_integrator::passes::parse_switches(text, earthsci_ast::Compiler::Native)
+                    .map_err(|e| format!("passes: {e}"))?;
+            if matches!(data.passes.is_on("projection_pushdown"), Ok(true)) {
+                return Err("passes: projection_pushdown=on is unavailable on WebAssembly".into());
+            }
+        }
         let files = STATE.with(|s| std::mem::take(&mut s.borrow_mut().files));
-        let lp =
-            load_plan_files_with_array_inputs::<f64>(&files).map_err(|e| format!("load: {e}"))?;
+        let lp = load_plan_files_with_array_inputs_and_options::<f64, _>(&files, &data, names)
+            .map_err(|e| format!("load: {e}"))?;
         drop(files);
+        if passes.is_some() {
+            log(&lp.passes.summary().to_string());
+        }
         let server = Server::new(lp).map_err(|e| format!("run spec: {e}"))?;
         if let Some(n) = options["lanes"].as_u64() {
             server.spec.set_lanes(n as usize);
@@ -221,9 +250,64 @@ pub extern "C" fn esi_threads_started() -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use earthsci_integrator::forcing::DataOptions;
     use earthsci_integrator::planned::load_plan_with_array_inputs;
     use std::path::Path;
+
+    #[test]
+    fn load_rejects_malformed_array_parameter_options() {
+        for options in [
+            br#"{"array_parameters":"Box.s"}"#.as_slice(),
+            br#"{"array_parameters":["Box.s",3]}"#,
+            br#"{"array_parameters":null}"#,
+        ] {
+            let ptr = esi_alloc(options.len());
+            let code = unsafe {
+                std::ptr::copy_nonoverlapping(options.as_ptr(), ptr, options.len());
+                esi_load(ptr, options.len())
+            };
+            assert_eq!(code, 1);
+            STATE.with(|s| {
+                let state = s.borrow();
+                let error = std::str::from_utf8(&state.answer).unwrap();
+                assert!(error.starts_with("options: array_parameters:"), "{error}");
+            });
+        }
+    }
+
+    #[test]
+    fn unsupported_projection_pushdown_keeps_files_for_retry() {
+        fn load(options: &[u8]) -> i32 {
+            let ptr = esi_alloc(options.len());
+            unsafe {
+                std::ptr::copy_nonoverlapping(options.as_ptr(), ptr, options.len());
+                esi_load(ptr, options.len())
+            }
+        }
+
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/conformance/plans/fixtures/toy_advection_reaction/strang.golden");
+        let mut files = BTreeMap::from([(
+            "plan.json".into(),
+            std::fs::read(dir.join("plan.json")).unwrap(),
+        )]);
+        for entry in std::fs::read_dir(dir.join("derived")).unwrap() {
+            let entry = entry.unwrap();
+            let path = format!("derived/{}", entry.file_name().to_str().unwrap());
+            files.insert(path, std::fs::read(entry.path()).unwrap());
+        }
+        STATE.with(|s| s.borrow_mut().files = files);
+
+        assert_eq!(load(br#"{"passes":"projection_pushdown=on"}"#), 1);
+        STATE.with(|s| {
+            let state = s.borrow();
+            assert_eq!(
+                state.answer,
+                b"passes: projection_pushdown=on is unavailable on WebAssembly"
+            );
+        });
+        let code = load(br#"{"passes":"projection_pushdown=off"}"#);
+        STATE.with(|s| assert_eq!(code, 0, "{}", String::from_utf8_lossy(&s.borrow().answer)));
+    }
 
     #[test]
     fn an_unprepared_run_keeps_the_plan_and_array_overrides() {
@@ -237,7 +321,7 @@ mod tests {
 
         let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/conformance/plans/fixtures/toy_subcycle_groups/limits.golden");
-        let lp = load_plan_with_array_inputs(&dir, &DataOptions::default()).unwrap();
+        let lp = load_plan_with_array_inputs(&dir, &DataOptions::default(), ["Box.s"]).unwrap();
         let server = Server::new(lp).unwrap();
         STATE.with(|s| s.borrow_mut().server = Some(server));
 

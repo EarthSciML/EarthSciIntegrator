@@ -166,7 +166,7 @@ fn check_against_cells(test: &str, case: &str) -> (Vec<usize>, Vec<f64>) {
 fn scoped_rhs_adds_repeated_cells_once() {
     // The operator is evaluated here outside the run, so the plan hands no
     // observeds on (its right-hand side would read `Box.k` from the span
-    // the limit opens, spec/plan.md §6.13).
+    // the limit opens, spec/plan.md §6.14).
     let (mut rc, model) = fixture_inputs("limits");
     rc["passes"] = json!({"handed_observeds": false});
     let path = write_inputs("scoped_rhs_duplicates", rc, model);
@@ -1051,11 +1051,14 @@ fn lockstep_lanes_match_groups_alone() {
     let kpp = json!({"controller": "KPP", "dt0": 0.6, "reltol": 1e-3, "abstol": 1e-6,
         "dt_scope": "global"});
     let pi = json!({"reltol": 1e-4, "abstol": 1e-8, "dt_scope": "global"});
+    let mut rodas3 = pi.clone();
+    rodas3["dt0"] = json!(0.6);
     let max = json!({"max": 1.5});
     let own = json!({"name": "lim", "expr": {"op": "/", "args": [40, "Box.r"]}});
     let cases = [
         ("kpp_max", "KPP_Rodas3", kpp.clone(), max.clone()),
         ("kpp_own", "KPP_Rodas3", kpp, own.clone()),
+        ("rodas3_max", "Rodas3", rodas3, max.clone()),
         ("rodas4_max", "Rodas4", pi.clone(), max),
         ("ros3p_own", "ROS3P", pi, own),
     ];
@@ -1080,6 +1083,15 @@ fn lockstep_lanes_match_groups_alone() {
             counts.iter().any(|c| c.1 > 0),
             "{case}: no group rejected a step: {counts:?}"
         );
+        // Both Rodas3 variants reuse stage one's RHS at stage two (D264).
+        // Count error-rejected attempts too, since they evaluate the stages.
+        if matches!(alg, "Rodas3" | "KPP_Rodas3") {
+            let attempts: u64 = counts
+                .iter()
+                .map(|(accepted, rejected)| accepted + rejected)
+                .sum();
+            assert_eq!(alone.rhs_calls, 3 * attempts, "{case}: RHS calls");
+        }
         let subcycles = grouped_subcycles(&spec.schedule.root);
         assert_eq!(subcycles.len(), 1, "{case}");
         for threads in [1, 16] {
@@ -1373,6 +1385,46 @@ fn node_inputs(test: &str, n: usize, solve: Value, wrap: impl Fn(Value) -> Value
     write_inputs(test, rc, model)
 }
 
+/// The salt boxes of [`node_inputs`] at `path` with a saturation point
+/// that reads the state `T` and not the solve's unknown `E`: an invariant
+/// observed of the solve (spec/plan.md §6.13, D251).
+fn invariant_saturation(path: &std::path::Path) {
+    let model_path = path.with_file_name("model.esm");
+    let mut model: Value = serde_json::from_slice(&std::fs::read(&model_path).unwrap()).unwrap();
+    fn read_kt(v: &mut Value) -> usize {
+        match v {
+            Value::Object(o) => {
+                let mut n = 0;
+                if o.get("op") == Some(&json!("index")) {
+                    if let Some(a) = o.get_mut("args").and_then(|a| a.get_mut(0)) {
+                        if *a == json!("K") {
+                            *a = json!("Kt");
+                            n += 1;
+                        }
+                    }
+                }
+                n + o.values_mut().map(read_kt).sum::<usize>()
+            }
+            Value::Array(a) => a.iter_mut().map(read_kt).sum(),
+            _ => 0,
+        }
+    }
+    let salt = &mut model["models"]["Salt"];
+    assert!(
+        read_kt(&mut salt["equations"]) > 0,
+        "the model reads K through no index"
+    );
+    salt["variables"]["Kt"] =
+        json!({"type": "unknown", "shape": ["cell", "salt"], "description": "K, raised by T"});
+    let ix = |v: &str| json!({"op": "index", "args": [v, "i", "j"]});
+    salt["equations"].as_array_mut().unwrap().push(json!({"lhs": "Kt", "rhs": {
+        "op": "faq", "args": [], "output_idx": ["i", "j"],
+        "ranges": {"i": {"from": "cell"}, "j": {"from": "salt"}},
+        "expr": {"op": "*", "args": [ix("K"), {"op": "+", "args": [1.0, {"op": "*", "args": [0.01, ix("T")]}]}]}}}));
+    let text = serde_json::to_vec(&model).unwrap();
+    std::fs::write(&model_path, text).unwrap();
+}
+
 /// The salt boxes' solve by MOSAIC's relaxation, each cell and salt a block.
 fn relax_solve(maxiter: usize) -> Value {
     json!({"id": "salt_solve", "solve": "salt", "unknowns": ["Salt.E"],
@@ -1412,12 +1464,20 @@ fn lockstep_nodes_match_groups_alone() {
         ("relax_after", relax_solve(80), &same, true),
         ("newton", newton_solve(), &same, false),
         ("relax_subcycled", relax_solve(80), &subcycled, false),
+        ("relax_invariant", relax_solve(80), &same, false),
+        ("newton_invariant", newton_solve(), &same, false),
     ];
     for (case, solve, wrap, after) in cases {
         let path = node_inputs(&format!("nodes_{case}"), 20, solve, wrap);
         if after {
             let mut rc: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
             rc["schedule"]["sequence"][0]["after"] = json!("take");
+            std::fs::write(&path, serde_json::to_vec(&rc).unwrap()).unwrap();
+        }
+        if case.ends_with("_invariant") {
+            invariant_saturation(&path);
+            let mut rc: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            rc["passes"] = json!({"solve_invariants": true});
             std::fs::write(&path, serde_json::to_vec(&rc).unwrap()).unwrap();
         }
         let (alone, spec) = try_run_batches(
@@ -1428,6 +1488,16 @@ fn lockstep_nodes_match_groups_alone() {
             false,
         );
         let alone = alone.unwrap_or_else(|e| panic!("{case}: {e}"));
+        if case.ends_with("_invariant") {
+            // D251 leaves observeds inline in grouped solves even with the pass enabled.
+            let dir = scratch(&["nodes", case, "alone"]);
+            let plan: Value =
+                serde_json::from_slice(&std::fs::read(dir.join("plan.json")).unwrap()).unwrap();
+            assert!(
+                plan["operators"]["salt"].get("invariant").is_none(),
+                "{case}"
+            );
+        }
         let counts: Vec<Vec<usize>> = alone
             .tape
             .records

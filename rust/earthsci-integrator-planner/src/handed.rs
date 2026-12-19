@@ -1,4 +1,4 @@
-//! Handed-on observeds (spec/plan.md §6.13, D262): an observed that several
+//! Handed-on observeds (spec/plan.md §6.14, D262): an observed that several
 //! documents of one `sequence` compute at states that agree on everything
 //! it reads is evaluated once, by a planner-built document, at the entry of
 //! the first child that reads it, and handed to the others as a state of
@@ -9,7 +9,7 @@
 //! states each document is evaluated (a map's at its node's entry state, a
 //! one-step Forward Euler leaf's at its start state, a limit's at the state
 //! its subcycle evaluates it). Observeds are matched across documents by
-//! their structural identity (§6.13): the definitions' trees, with each
+//! their structural identity (§6.14): the definitions' trees, with each
 //! observed they read replaced by its own identity, so two observeds of one
 //! name and different definitions never match, and two of different names
 //! and one definition do. Template and operator references stay references.
@@ -31,7 +31,7 @@ pub fn enabled(run_config: &Value) -> bool {
     run_config.pointer(SWITCH) != Some(&Value::Bool(false)) && run_config.get("adjoint").is_none()
 }
 
-/// The kinds of documents that read handed values (§6.13).
+/// The kinds of documents that read handed values (§6.14).
 pub const CONSUMERS: [&str; 3] = ["rhs", "map", "limit"];
 
 /// A document of the plan the pass reads and may rewrite: its path, kind
@@ -45,7 +45,7 @@ pub struct Doc<'a> {
 /// Whether a right-hand-side document may have switching surfaces
 /// (spec/methods.md §16.1): it has an `ifelse`, whose condition the runtime
 /// takes as a switching site when it reads what varies. An operator with
-/// such a document and no held inputs does not read handed values (§6.13):
+/// such a document and no held inputs does not read handed values (§6.14):
 /// its switching documents are built from its right-hand side.
 pub fn may_switch(bytes: &[u8]) -> bool {
     fn has(v: &Value) -> bool {
@@ -168,7 +168,7 @@ fn equation_values(doc: &Value) -> Vec<Value> {
     out
 }
 
-/// The identities of the observeds `doc` defines (§6.13).
+/// The identities of the observeds `doc` defines (§6.14).
 fn parse(info: &ModelInfo, changeable: &BTreeSet<String>, doc: Value) -> Parsed {
     let mut eqs = Vec::new();
     if let Some(models) = doc.get("models").and_then(Value::as_object) {
@@ -297,7 +297,7 @@ fn parse(info: &ModelInfo, changeable: &BTreeSet<String>, doc: Value) -> Parsed 
 }
 
 /// The observeds of `p` whose identities are in `ids`, read outside their
-/// own definitions (the document's frontier, §6.13): reached from an
+/// own definitions (the document's frontier, §6.14): reached from an
 /// equation that defines no observed, through the definitions of observeds
 /// not in `ids`, and not reached from an `ic` equation.
 fn frontier(p: &Parsed, ids: &BTreeSet<String>) -> BTreeSet<String> {
@@ -360,7 +360,7 @@ fn strings(node: &Value, out: &mut BTreeSet<String>) {
     }
 }
 
-/// The states a node may write (§6.13): every state its subtree names and
+/// The states a node may write (§6.14): every state its subtree names and
 /// every state an operator or map its subtree names writes.
 fn node_writes(
     info: &ModelInfo,
@@ -394,7 +394,7 @@ fn names_at(node: &Value, key: &str) -> Vec<String> {
     }
 }
 
-/// The documents a child evaluates that may read handed values (§6.13).
+/// The documents a child evaluates that may read handed values (§6.14).
 fn node_docs(node: &Value, root: bool) -> Vec<(String, bool)> {
     if let Some(m) = node.get("map").and_then(Value::as_str) {
         return vec![(format!("derived/{m}.map.esm"), true)];
@@ -410,7 +410,7 @@ fn node_docs(node: &Value, root: bool) -> Vec<(String, bool)> {
                 .and_then(Value::as_str)
                 .is_none_or(|s| s == "global");
         // A method that forms the Jacobian differentiates the right-hand
-        // side: its documents do not read handed values (§6.13).
+        // side: its documents do not read handed values (§6.14).
         let alg = node.get("alg").and_then(Value::as_str).unwrap_or_default();
         let explicit =
             crate::strategy::family(alg).is_some() && !crate::strategy::forms_jacobian(alg);
@@ -430,7 +430,7 @@ fn node_docs(node: &Value, root: bool) -> Vec<(String, bool)> {
 }
 
 /// The limit documents of `subcycle` and the child (index) at whose entry
-/// state they are evaluated (§6.13): after its `after` child, else at 0.
+/// state they are evaluated (§6.14): after its `after` child, else at 0.
 fn limit_docs(subcycle: &Value, children: &[Value]) -> Option<(usize, Vec<String>)> {
     let limits = subcycle.get("limits")?.as_array()?;
     let at = match subcycle.get("after").and_then(Value::as_str) {
@@ -453,7 +453,7 @@ fn limit_docs(subcycle: &Value, children: &[Value]) -> Option<(usize, Vec<String
 /// the sequence `.0`, or elsewhere (`None`).
 type Occurrence = Option<(String, usize)>;
 
-/// Every place the schedule evaluates each document, in any role (§6.13):
+/// Every place the schedule evaluates each document, in any role (§6.14):
 /// a map node's map document, the right-hand-side documents of every
 /// operator a node names, a subcycle's limit documents (at the child of its
 /// sequence after `after`).
@@ -522,7 +522,7 @@ fn occurrences(schedule: &Value) -> BTreeMap<String, Vec<Occurrence>> {
     out
 }
 
-/// One span (§6.13): the sequence's id, the child at whose entry it is
+/// One span (§6.14): the sequence's id, the child at whose entry it is
 /// evaluated, the last child that reads it, and the consumer documents.
 struct Span {
     seq: String,
@@ -623,7 +623,7 @@ fn sequences(
     out
 }
 
-/// The pass (§6.13). `docs` are the plan's documents; the consumer kinds
+/// The pass (§6.14). `docs` are the plan's documents; the consumer kinds
 /// among them are read and, when they read handed values, rewritten.
 pub fn apply(
     info: &ModelInfo,
@@ -905,7 +905,7 @@ pub fn apply(
 }
 
 /// The handed document of sequence `seq`'s span from child `from`
-/// (§6.13): §6.8's document of the list `names`, `FrozenEval.frozen_m`
+/// (§6.14): §6.8's document of the list `names`, `FrozenEval.frozen_m`
 /// holding the `m`-th in code-point order.
 fn handed_document(info: &ModelInfo, seq: &str, from: usize, names: &BTreeSet<String>) -> Value {
     let extra: Vec<(String, Value, Value)> = names
@@ -922,7 +922,7 @@ fn handed_document(info: &ModelInfo, seq: &str, from: usize, names: &BTreeSet<St
     crate::derived::frozen_residual_document(info, &format!("{seq}.{from}.handed"), &extra, names)
 }
 
-/// `doc` reading each of `names` as a state the runtime fills (§6.13):
+/// `doc` reading each of `names` as a state the runtime fills (§6.14):
 /// declared as §6.5 declares a frozen state, its definitions replaced by
 /// the zero right-hand side at the place of the first, then every observed
 /// that no equation reaches any more removed with its definitions and the
