@@ -196,17 +196,33 @@ function with_handed(d::PlanDocument, states, opname)
     return _with(d; handed = slots)
 end
 
-"""The handed states' values of `d` into `U` (§6.14); an error when a span is not open, or when it was evaluated at a group's cells and `d` is not (`at_cells`)."""
-function fill_handed!(U, d, at_cells::Bool)
+"""
+The handed states' values of `d` into `U` (§6.14); an error when a span is
+not open, or when it was evaluated at a group's cells and `d` is not. At a
+group's cell, `cell_slots` are the slots the cell program reads there
+(`(slot, DOF)`, as [`group_cell_slots`](@ref) gives them), and only those
+of the handed states are set: a cell program reads a state only at its
+cells, and the whole of each state would be copied for every call
+otherwise.
+"""
+function fill_handed!(U, d, cell_slots::Union{Nothing, Vector{Tuple{Int, Int}}})
     s = handed_store()
     for (key, idx, sl) in d.handed
         v = get(s.spans, key, nothing)
         v === nothing &&
             error("$(basename(d.path)): its handed-on values were not evaluated at the entry of their span (spec/plan.md §6.14)")
         vals, cells = v
-        cells && !at_cells &&
+        cells && cell_slots === nothing &&
             error("$(basename(d.path)): its handed-on values were evaluated at a group's cells, and it is evaluated over the whole domain (spec/plan.md §6.14)")
-        U[sl] .= vals[idx]
+        x = vals[idx]
+        if cell_slots === nothing
+            U[sl] .= x
+        else
+            lo, hi = first(sl), last(sl)
+            @inbounds for (slot, _) in cell_slots
+                lo <= slot <= hi && (U[slot] = x[slot - lo + 1])
+            end
+        end
     end
     return U
 end

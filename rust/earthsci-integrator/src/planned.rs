@@ -6228,7 +6228,14 @@ struct PlannedFrozen {
     layout: Dofs,
     /// A frozen-layout state buffer, reused for whole-domain evaluations.
     scratch: Mutex<Vec<f64>>,
+    /// Per cell sets, each frozen observed's elements by cell, built once
+    /// ([`PlannedFrozen::cell_elements`]).
+    cell_elements: Mutex<Vec<(Vec<String>, Option<Arc<CellElements>>)>>,
 }
+
+/// Per cell (its indices on some cell sets), each frozen observed's
+/// elements there: `(observed, element)`.
+type CellElements = HashMap<Vec<i32>, Vec<(usize, usize)>>;
 
 fn read_frozen_state(fromf: &[usize], j: usize, x: impl FnOnce(usize) -> f64) -> f64 {
     match fromf[j] {
@@ -6474,7 +6481,38 @@ impl PlannedFrozen {
             gslots,
             layout: lf,
             scratch: Mutex::new(Vec::new()),
+            cell_elements: Mutex::new(Vec::new()),
         })
+    }
+
+    /// Each frozen observed's elements by cell of `sets`, built once; `None`
+    /// when some frozen observed's state does not carry every one of the
+    /// sets (its values are then gathered whole).
+    fn cell_elements(&self, sets: &[String]) -> Option<Arc<CellElements>> {
+        let mut built = self.cell_elements.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, c)) = built.iter().find(|(s, _)| s[..] == sets[..]) {
+            return c.clone();
+        }
+        let doc = self.observeds.as_ref().unwrap_or(&self.resid);
+        let mut by: CellElements = HashMap::new();
+        let mut ok = true;
+        for (m, slots) in self.fslots.iter().enumerate() {
+            let name = earthsci_integrator_planner::algebraic::frozen_state(m + 1);
+            match block_cells(&doc.prog, &name, sets) {
+                Some(coords) if coords.len() == slots.len() => {
+                    for (e, c) in coords.into_iter().enumerate() {
+                        by.entry(c).or_default().push((m, e));
+                    }
+                }
+                _ => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        let c = ok.then(|| Arc::new(by));
+        built.push((sets.to_vec(), c.clone()));
+        c
     }
 
     /// The frozen layout's state at the model state `x`, its frozen states
@@ -7184,6 +7222,46 @@ impl crate::algebraic::FrozenEval for PlannedFrozen {
                 .iter()
                 .map(|s| s.iter().map(|&k| du[k]).collect())
                 .collect()
+        })
+    }
+
+    fn values_by_into(
+        &self,
+        x: &dyn Fn(usize) -> f64,
+        _n: usize,
+        p: &[f64],
+        t: f64,
+        vals: &mut Vec<Vec<f64>>,
+    ) -> Result<(), String> {
+        if vals.len() != self.fslots.len()
+            || vals
+                .iter()
+                .zip(&self.fslots)
+                .any(|(v, s)| v.len() != s.len())
+        {
+            *vals = self.fslots.iter().map(|s| vec![0.0; s.len()]).collect();
+        }
+        // At a group's cells, only the elements there: the document's output
+        // is not specified elsewhere, and its readers, evaluated at the same
+        // cells, read the values only there (a cell program reads a state
+        // only at its cells).
+        let at = if self.at_cells() { cell_scope() } else { None };
+        let by = at.as_ref().and_then(|(sets, _)| self.cell_elements(sets));
+        self.eval_by(x, p, t, |du| match (&at, &by) {
+            (Some((sets, cells)), Some(by)) => {
+                for cell in cells.chunks_exact(sets.len().max(1)) {
+                    for &(m, e) in by.get(cell).map_or(&[][..], Vec::as_slice) {
+                        vals[m][e] = du[self.fslots[m][e]];
+                    }
+                }
+            }
+            _ => {
+                for (v, s) in vals.iter_mut().zip(&self.fslots) {
+                    for (x, &k) in v.iter_mut().zip(s) {
+                        *x = du[k];
+                    }
+                }
+            }
         })
     }
 

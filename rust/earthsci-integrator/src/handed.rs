@@ -161,6 +161,10 @@ pub(crate) struct Values {
 #[derive(Debug, Default, Clone)]
 pub(crate) struct Store {
     spans: HashMap<usize, Arc<Values>>,
+    /// The buffers of closed spans' values, by key, for the next opening:
+    /// a span opens at every entry of its first child (each substep), and
+    /// its values are as long as the whole domain.
+    spare: HashMap<usize, Vec<Vec<f64>>>,
     pre: HashMap<usize, u64>,
     /// The number of children run on this store: a span evaluated before
     /// its entry is taken at the entry only when none ran between.
@@ -176,12 +180,26 @@ pub(crate) fn get(key: usize) -> Option<Arc<Values>> {
     STORE.with(|s| s.borrow().spans.get(&key).cloned())
 }
 
+/// The buffers span `key`'s values last had, if they are free.
+fn take_spare(key: usize) -> Vec<Vec<f64>> {
+    STORE.with(|s| s.borrow_mut().spare.remove(&key).unwrap_or_default())
+}
+
+/// Keeps `v`'s buffers for span `key`'s next opening when nothing else
+/// holds them.
+fn keep_spare(s: &mut Store, key: usize, v: Option<Arc<Values>>) {
+    if let Some(Ok(v)) = v.map(Arc::try_unwrap) {
+        s.spare.insert(key, v.vals);
+    }
+}
+
 /// Opens span `key` with `v`; `pre` when it is evaluated before its entry.
 pub(crate) fn open(key: usize, v: Values, pre: bool) {
     STORE.with(|s| {
         let mut s = s.borrow_mut();
         let runs = s.runs;
-        s.spans.insert(key, Arc::new(v));
+        let old = s.spans.insert(key, Arc::new(v));
+        keep_spare(&mut s, key, old);
         if pre {
             s.pre.insert(key, runs);
         } else {
@@ -204,7 +222,8 @@ pub(crate) fn take_pre(key: usize) -> bool {
 pub(crate) fn close(key: usize) {
     STORE.with(|s| {
         let mut s = s.borrow_mut();
-        s.spans.remove(&key);
+        let old = s.spans.remove(&key);
+        keep_spare(&mut s, key, old);
         s.pre.remove(&key);
     });
 }
@@ -338,9 +357,9 @@ impl HandedSchedule {
         let whole =
             crate::planned::cell_scope_sets().is_some_and(|sets| !r.readers.at_cells(&sets));
         let _scope = whole.then(|| crate::planned::CellScope::enter(Arc::from([]), Arc::from([])));
-        let vals = r
-            .eval
-            .values_by(x, n, p, t)
+        let mut vals = take_spare(key);
+        r.eval
+            .values_by_into(x, n, p, t, &mut vals)
             .map_err(|e| format!("the handed document {}: {e}", r.spec.document))?;
         open(
             key,

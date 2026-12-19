@@ -628,6 +628,9 @@ pub struct CellProgram {
 /// program's reads at one cell.
 type CellRuns = Arc<[(usize, usize, usize)]>;
 
+/// Runs of a set of states, by cell.
+type CellRunsByCell = HashMap<Vec<i32>, Option<CellRuns>, CellRunHasher>;
+
 /// Per cell, the runs of the canonical state a cell program reads there
 /// (see [`Program::cell_runs`]), found at a cell's first call. `None` when
 /// the program's layout does not allow it: then every call copies the
@@ -649,6 +652,11 @@ pub struct CellScratch {
     /// The runs of the cells this caller evaluated, taken from `reads`
     /// once each.
     runs: HashMap<Vec<i32>, Option<CellRuns>, CellRunHasher>,
+    /// The program states a caller sets per evaluation (held inputs, D165;
+    /// handed-on values, D262), as `(offset, length)`, and per cell their
+    /// runs there: `(position in the concatenation of their values with
+    /// one gap between consecutive states, program offset, length)`.
+    extra_runs: (Vec<(usize, usize)>, CellRunsByCell),
     u: Vec<f64>,
     p: Vec<f64>,
     du: Vec<f64>,
@@ -1092,6 +1100,7 @@ impl Program {
             eval: (cp.make)(),
             reads: Arc::clone(&cp.reads),
             runs: HashMap::default(),
+            extra_runs: Default::default(),
             u: vec![0.0; n],
             p: vec![0.0; self.p.len()],
             du: vec![0.0; n],
@@ -1211,12 +1220,77 @@ impl Program {
                 }
             }
         }
-        for &(off, vals) in extra {
-            s.u[off..off + vals.len()].copy_from_slice(vals);
+        // The states set per evaluation: at the cells only, as the state's
+        // runs there, since a cell program reads a state only at its cells
+        // (the whole of each state would be copied for every call of a
+        // group's evaluation otherwise).
+        if whole || d == 0 || !self.fill_extra_at_cells(s, extra, cells) {
+            for &(off, vals) in extra {
+                s.u[off..off + vals.len()].copy_from_slice(vals);
+            }
         }
         for (i, slot) in s.p.iter_mut().enumerate() {
             *slot = p(i);
         }
+    }
+
+    /// Writes into `s` the elements of the states `extra` (offset, values)
+    /// at `cells` (as [`Program::cell_runs`] finds them), reusing the runs
+    /// found for a cell before; `false`, writing nothing, when a cell has
+    /// no runs (a state's offset in the program is not where the runs put
+    /// it).
+    fn fill_extra_at_cells(
+        &self,
+        s: &mut CellScratch,
+        extra: &[(usize, &[f64])],
+        cells: &[i32],
+    ) -> bool {
+        if extra.is_empty() {
+            return true;
+        }
+        let d = s.reads.sets.len();
+        let (sig, by_cell) = &mut s.extra_runs;
+        if sig.len() != extra.len()
+            || sig
+                .iter()
+                .zip(extra)
+                .any(|(&(o, n), &(off, v))| o != off || n != v.len())
+        {
+            *sig = extra.iter().map(|&(off, v)| (off, v.len())).collect();
+            by_cell.clear();
+        }
+        // Each state's position in the concatenation, with a gap of one
+        // so that no run spans two states.
+        let mut starts = Vec::with_capacity(extra.len());
+        let mut at = 0;
+        for &(_, v) in extra {
+            starts.push(at);
+            at += v.len() + 1;
+        }
+        for cell in cells.chunks_exact(d) {
+            let runs = match by_cell.get(cell) {
+                Some(r) => r.clone(),
+                None => {
+                    let entries: Vec<(usize, usize, usize)> = extra
+                        .iter()
+                        .zip(&starts)
+                        .map(|(&(off, v), &st)| (st, off, v.len()))
+                        .collect();
+                    let r = self.cell_runs(&entries, &s.reads.sets, cell).map(Arc::from);
+                    by_cell.insert(cell.to_vec(), r.clone());
+                    r
+                }
+            };
+            let Some(runs) = runs else {
+                return false;
+            };
+            for &(j, off, len) in runs.iter() {
+                let k = starts.partition_point(|&st| st <= j) - 1;
+                let from = j - starts[k];
+                s.u[off..off + len].copy_from_slice(&extra[k].1[from..from + len]);
+            }
+        }
+        true
     }
 
     /// The names of the program's forcing slots, in slot order.

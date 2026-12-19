@@ -794,6 +794,7 @@ function evaluate(f, d::PlanDocument, u, p, t, fs = nothing, shifts = (); at_cel
     # A group of a subcycle (D196) evaluates a document only at its
     # cells (spec/methods.md §18.5), when the document has a cell program.
     gc = at_cells ? group_cell_program(d.prog) : nothing
+    cell_slots = nothing
     profiled = _profile_document_start()
     w = _acquire(d)
     try
@@ -807,7 +808,8 @@ function evaluate(f, d::PlanDocument, u, p, t, fs = nothing, shifts = (); at_cel
         else
             # Only the slots the cell program reads at the group's cell, as
             # the whole fill would set them (D196).
-            _fill_cell_slots!(U, u, group_cell_slots(gc, d, model_to_layout)::Vector{Tuple{Int, Int}})
+            cell_slots = group_cell_slots(gc, d, model_to_layout)::Vector{Tuple{Int, Int}}
+            _fill_cell_slots!(U, u, cell_slots)
         end
         @inbounds for j in eachindex(d.pidx)
             P[j] = p[d.pidx[j]]
@@ -823,7 +825,7 @@ function evaluate(f, d::PlanDocument, u, p, t, fs = nothing, shifts = (); at_cel
             end
         end
         # §6.14: a reader's handed states from the open spans' values.
-        d.handed === nothing || fill_handed!(U, d, gc !== nothing)
+        d.handed === nothing || fill_handed!(U, d, gc === nothing ? nothing : cell_slots)
         for (slot, at, n) in shifts, c in 0:(n - 1)
             U[slot + c] = get(p, at + c, 0.0)
         end
