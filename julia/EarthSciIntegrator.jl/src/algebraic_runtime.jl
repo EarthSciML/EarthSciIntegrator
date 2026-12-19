@@ -610,6 +610,31 @@ end
     return S
 end
 
+# A solve's `G_z` over its unknowns (an `EntryJacobian`): only the points in
+# the unknowns' rows are visited, through the points by row, and added in
+# the order of the points, as the general method adds them.
+function jac!(op::PlannedOperator, out::EntryJacobian, u, p, t)
+    pts = op.points isa DeferredPoints ? resolve(op.points.data) : op.points
+    by_row = resolve(op.by_row)
+    ks = Int[]
+    for r in keys(out.pos)
+        lo = searchsortedfirst(by_row, (r, 0))
+        while lo <= length(by_row) && by_row[lo][1] == r
+            k = by_row[lo][2]
+            haskey(out.pos, pts[k][3]) && push!(ks, k)
+            lo += 1
+        end
+    end
+    sort!(ks)
+    return with_band_values(op, u, p, t) do vals
+        for k in ks
+            _, r, c = pts[k]
+            addentry!(out, r, c, vals[k])
+        end
+        out
+    end
+end
+
 """`G_z` over the unknowns, as entries `(row, col) => value` by position."""
 function residual_jacobian(ops, dofs, u, z, p, t)
     x = copy(u)

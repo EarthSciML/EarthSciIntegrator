@@ -1107,6 +1107,7 @@ impl<T: Scalar> Schedule<T> {
                     ));
                 }
                 let ops = vec![op];
+                let entries = crate::algebraic::SolveEntries::new(ops.len());
                 // D217: a pointwise solve outside a subcycle's group may be
                 // evaluated on threads, a part of its cells each.
                 let team = self
@@ -1124,6 +1125,7 @@ impl<T: Scalar> Schedule<T> {
                     warm_initial: warm == "initial",
                     last_pass,
                     team,
+                    entries,
                 });
                 SNode::Solve {
                     id,
@@ -5256,6 +5258,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                         u: &uf,
                         t: t0,
                         team: None,
+                        entries: None,
                     };
                     let initial = self.solve_initial(&d.info.dofs, &d.initial);
                     let o = run_solve(
@@ -5524,6 +5527,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                                 u: &uf,
                                 t: t0,
                                 team: None,
+                                entries: Some(&s.entries),
                             };
                             crate::algebraic::replay_held(&r, &s.info, z, &pp, &held, &up)?
                         } else {
@@ -5559,6 +5563,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                             u: &uf,
                             t: t0,
                             team,
+                            entries: Some(&s.entries),
                         };
                         let o = run_solve(
                             &r, &s.info, params, &s.pnames, &s.method, &warm, &initial, id,

@@ -726,6 +726,7 @@ fn ptc_dt_min_crosses_a_plateau() {
         u: &u0,
         t: 0.0,
         team: None,
+        entries: None,
     };
     let failed = run_solve(
         &residual,
@@ -935,6 +936,7 @@ fn relax_at_cells_and_whole(spec: &RunSpec<f64>) -> (Vec<f64>, usize, bool) {
         u: &u0,
         t: 0.0,
         team: None,
+        entries: None,
     };
     let cells = run_solve(
         &r, &s.info, &p, &s.pnames, &s.method, &s.initial, &s.initial, "x",
@@ -1252,6 +1254,7 @@ fn solve_adjoint_toys() {
             u: &u0,
             t: *t,
             team: None,
+            entries: None,
         };
         let mis = node_dot(&r, &s.info, z, &p, &held, &up, &spec.wrt_p);
         assert!(mis <= 1e-12, "{what}: per-invocation identity {mis:e}");
@@ -1373,6 +1376,7 @@ fn dae_adjoint_robertson() {
             u: &u0,
             t: 0.0,
             team: None,
+            entries: None,
         };
         let warm: Vec<f64> = d.info.dofs.iter().map(|&j| u0[j]).collect();
         let o = run_solve(&r, &d.info, &p, &d.pnames, &d.init, &warm, &warm, case).unwrap();
@@ -1553,6 +1557,7 @@ fn counted_solve(
         u: &u0,
         t: 0.0,
         team: None,
+        entries: None,
     };
     let o = run_solve(
         &r, &info, &p, &s.pnames, &s.method, &s.initial, &s.initial, "x",

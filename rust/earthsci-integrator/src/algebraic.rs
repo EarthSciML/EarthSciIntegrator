@@ -9,11 +9,11 @@ use crate::tape::ActiveSet;
 use crate::{Error, Scalar};
 use earthsci_integrator_solvers::linalg::DenseLu;
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 /// A Jacobian over a solve's unknowns: `(row, column)` positions to values.
 pub type Entries = BTreeMap<(usize, usize), f64>;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// Where a bound's value comes from (spec/plan.md §5.9.7).
 #[derive(Debug, Clone, PartialEq)]
@@ -1286,6 +1286,64 @@ pub struct Residual<'a, T: Scalar> {
     pub t: f64,
     /// Evaluate `G` and `G_z` on threads, a part of the cells each (D217).
     pub team: Option<Team<'a>>,
+    /// The Jacobian's entries among `dofs`, and among each team part's,
+    /// kept by the solve node across its invocations; `None` finds them at
+    /// each evaluation.
+    pub entries: Option<&'a SolveEntries>,
+}
+
+/// A solve node's Jacobian entries among its unknowns, per operator
+/// ([`EntrySelection`](crate::operator::EntrySelection)), found at the first
+/// evaluation and kept: the unknowns are fixed when the node is built, and
+/// so are a team's parts for a number of threads (D217).
+#[derive(Default)]
+pub struct SolveEntries {
+    whole: Vec<crate::operator::EntrySelection>,
+    /// By (threads, part).
+    parts: Mutex<HashMap<(usize, usize), PartEntries>>,
+}
+
+/// A team part's selections, one per operator.
+type PartEntries = Arc<[crate::operator::EntrySelection]>;
+
+impl SolveEntries {
+    /// Empty selections for `n` operators.
+    pub fn new(n: usize) -> Self {
+        SolveEntries {
+            whole: (0..n).map(|_| Default::default()).collect(),
+            parts: Mutex::default(),
+        }
+    }
+
+    fn part(&self, threads: usize, part: usize) -> PartEntries {
+        let mut parts = self.parts.lock().unwrap_or_else(|e| e.into_inner());
+        parts
+            .entry((threads, part))
+            .or_insert_with(|| (0..self.whole.len()).map(|_| Default::default()).collect())
+            .clone()
+    }
+}
+
+/// Each operator's entries among `dofs`, through the kept `selections` when
+/// there are, added into `a`.
+fn add_entries<T: Scalar>(
+    ops: &[Arc<dyn Operator<T>>],
+    selections: Option<&[crate::operator::EntrySelection]>,
+    dofs: &[usize],
+    x: &[T],
+    p: &[f64],
+    t: f64,
+    a: &mut Entries,
+) {
+    for (k, op) in ops.iter().enumerate() {
+        let mut add = |r, c, v: T| {
+            *a.entry((r, c)).or_insert(0.0) += v.to_f64();
+        };
+        match selections.and_then(|e| e.get(k)) {
+            Some(selection) => op.jac_entries_in(dofs, selection, x, p, t, &mut add),
+            None => op.jac_entries(dofs, x, p, t, &mut add),
+        }
+    }
 }
 
 /// A pointwise solve's unknowns by cell along one of its operators' cell
@@ -1333,7 +1391,10 @@ impl Team<'_> {
 
     /// `f` of each part on its own thread, in a scope of the part's cells;
     /// the results in part order.
-    fn run<R: Send>(&self, f: impl Fn(&[usize], &[usize]) -> R + Sync) -> Vec<(Vec<usize>, R)> {
+    fn run<R: Send>(
+        &self,
+        f: impl Fn(usize, &[usize], &[usize]) -> R + Sync,
+    ) -> Vec<(Vec<usize>, R)> {
         let parts = self.parts();
         let sets = &self.team.sets;
         let f = &f;
@@ -1341,13 +1402,14 @@ impl Team<'_> {
         std::thread::scope(|s| {
             let handles: Vec<_> = parts
                 .into_iter()
-                .map(|(at, pos, dofs)| {
+                .enumerate()
+                .map(|(k, (at, pos, dofs))| {
                     let profile = profile.clone();
                     crate::count_thread_start();
                     s.spawn(move || {
                         let _profile = crate::profile::enter(profile);
                         let _scope = crate::planned::CellScope::enter(sets.clone(), at);
-                        let r = f(&pos, &dofs);
+                        let r = f(k, &pos, &dofs);
                         (pos, r)
                     })
                 })
@@ -1384,7 +1446,7 @@ impl<T: Scalar> Residual<'_, T> {
         if let Some(team) = self.team {
             // D217: each part's elements from an evaluation at its cells.
             let mut g = vec![0.0; z.len()];
-            for (pos, vals) in team.run(|_, dofs| {
+            for (pos, vals) in team.run(|_, _, dofs| {
                 let mut out = vec![T::zero(); x.len()];
                 for op in self.ops {
                     op.rhs(&mut out, &x, p, self.t);
@@ -1434,13 +1496,10 @@ impl<T: Scalar> Residual<'_, T> {
             // D217: each part's block of entries from an evaluation at its
             // cells, the part's own positions renumbered.
             let mut a = Entries::new();
-            for (pos, part) in team.run(|_, dofs| {
+            for (pos, part) in team.run(|k, _, dofs| {
                 let mut a = Entries::new();
-                for op in self.ops {
-                    op.jac_entries(dofs, &x, p, self.t, &mut |r, c, v| {
-                        *a.entry((r, c)).or_insert(0.0) += v.to_f64();
-                    });
-                }
+                let kept = self.entries.map(|e| e.part(team.threads, k));
+                add_entries(self.ops, kept.as_deref(), dofs, &x, p, self.t, &mut a);
                 a
             }) {
                 a.extend(part.into_iter().map(|((r, c), v)| ((pos[r], pos[c]), v)));
@@ -1448,11 +1507,8 @@ impl<T: Scalar> Residual<'_, T> {
             return a;
         }
         let mut a = Entries::new();
-        for op in self.ops {
-            op.jac_entries(self.dofs, &x, p, self.t, &mut |r, c, v| {
-                *a.entry((r, c)).or_insert(0.0) += v.to_f64();
-            });
-        }
+        let kept = self.entries.map(|e| &e.whole[..]);
+        add_entries(self.ops, kept, self.dofs, &x, p, self.t, &mut a);
         a
     }
 }
@@ -3016,6 +3072,9 @@ pub struct SolveSpec<T: Scalar> {
     /// Its unknowns by cell, when its residual is evaluated on threads at
     /// the top level (D217).
     pub team: Option<SolveTeam>,
+    /// Its Jacobian's entries among the unknowns, found at the first
+    /// evaluation and kept.
+    pub entries: SolveEntries,
 }
 
 impl SolveTeam {
@@ -3496,6 +3555,7 @@ mod relax_cell_tests {
             u: &[0.0, 2.0 + eps / 4.0, 0.0],
             t: 0.0,
             team: None,
+            entries: None,
         };
         let mut x = r.state_f64(&[1.0 + eps / 4.0, 3.0 + eps / 4.0]);
         let mut g = [f64::NAN; 2];

@@ -2064,6 +2064,30 @@ impl PlannedOperator {
         points_among(&self.points, by_row, dofs)
     }
 
+    /// The Jacobian's entries at `at` (from [`points_in`](Self::points_in):
+    /// index in `points`, row and column positions), in the order of
+    /// `points`, handed to `f`; NaN where the document cannot be evaluated.
+    fn entries_at<T: Scalar>(
+        &self,
+        at: &[(usize, usize, usize)],
+        u: &[T],
+        p: &[f64],
+        t: f64,
+        f: &mut dyn FnMut(usize, usize, T),
+    ) {
+        let done = self.jac_doc(p).eval(u, p, t, |du| {
+            for &(i, a, b) in at {
+                f(a, b, T::from_f64(du[self.points[i].0]));
+            }
+        });
+        if let Err(e) = done {
+            self.record("Jacobian", e);
+            for &(_, a, b) in at {
+                f(a, b, T::from_f64(f64::NAN));
+            }
+        }
+    }
+
     /// For `static_block_lu` (D246) on a `block_diagonal` leaf over `dofs`
     /// with `ncells` cells: the operator's recorded elimination order of the
     /// leaf's variables that it holds (each the variable's index in the
@@ -2880,6 +2904,18 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
         }
     }
 
+    fn jac_entries_in(
+        &self,
+        dofs: &[usize],
+        selection: &crate::operator::EntrySelection,
+        u: &[T],
+        p: &[f64],
+        t: f64,
+        f: &mut dyn FnMut(usize, usize, T),
+    ) {
+        let at = selection.get_or_init(|| self.points_in(dofs));
+        self.entries_at(at, u, p, t, f);
+    }
     fn jac_entries(
         &self,
         dofs: &[usize],
@@ -2888,24 +2924,9 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
         t: f64,
         f: &mut dyn FnMut(usize, usize, T),
     ) {
-        let at = |&(k, r, c): &(usize, usize, usize)| {
-            Some((
-                k,
-                dofs.binary_search(&r).ok()?,
-                dofs.binary_search(&c).ok()?,
-            ))
-        };
-        let done = self.jac_doc(p).eval(u, p, t, |du| {
-            for (k, a, b) in self.points.iter().filter_map(at) {
-                f(a, b, T::from_f64(du[k]));
-            }
-        });
-        if let Err(e) = done {
-            self.record("Jacobian", e);
-            for (_, a, b) in self.points.iter().filter_map(at) {
-                f(a, b, T::from_f64(f64::NAN));
-            }
-        }
+        // Through the points by row: only the rows of `dofs` are visited.
+        let at = self.points_in(dofs);
+        self.entries_at(&at, u, p, t, f);
     }
 
     fn jac(&self, out: &mut MatrixStorage<T>, u: &[T], p: &[f64], t: f64) {
