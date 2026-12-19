@@ -1,0 +1,186 @@
+{
+  "esm": "2.1.0",
+  "metadata": {
+    "name": "bounded_own_columns",
+    "description": "box_scaled's bounded box whose residual reads the state Src.s of another operator (D257)"
+  },
+  "index_sets": {
+    "k": {
+      "kind": "interval",
+      "size": 2
+    }
+  },
+  "models": {
+    "Box": {
+      "variables": {
+        "z": {
+          "type": "unknown",
+          "shape": [
+            "k"
+          ],
+          "default": 0.0,
+          "lb": 0,
+          "ub": "zcap"
+        },
+        "zmax": {
+          "type": "parameter",
+          "shape": [
+            "k"
+          ],
+          "default": [
+            0.25,
+            10.0
+          ]
+        },
+        "b": {
+          "type": "parameter",
+          "shape": [
+            "k"
+          ],
+          "default": [
+            1.0,
+            -2.0
+          ]
+        },
+        "zcap": {
+          "type": "unknown",
+          "shape": [
+            "k"
+          ],
+          "description": "a state-free observed cap, 1.5 zmax"
+        }
+      },
+      "equations": [
+        {
+          "lhs": {
+            "op": "faq",
+            "output_idx": [
+              "i"
+            ],
+            "args": [],
+            "ranges": {
+              "i": {
+                "from": "k"
+              }
+            },
+            "expr": {
+              "op": "-",
+              "args": [
+                {
+                  "op": "faq",
+                  "output_idx": [],
+                  "args": [],
+                  "ranges": {
+                    "j": {
+                      "from": "k"
+                    }
+                  },
+                  "expr": {
+                    "op": "*",
+                    "args": [
+                      {
+                        "op": "ifelse",
+                        "args": [
+                          {
+                            "op": "==",
+                            "args": [
+                              "i",
+                              "j"
+                            ]
+                          },
+                          2.0,
+                          1.0
+                        ]
+                      },
+                      {
+                        "op": "index",
+                        "args": [
+                          "z",
+                          "j"
+                        ]
+                      }
+                    ]
+                  }
+                },
+                {
+                  "op": "*",
+                  "args": [
+                    {
+                      "op": "index",
+                      "args": [
+                        "b",
+                        "i"
+                      ]
+                    },
+                    "Src.s"
+                  ]
+                }
+              ]
+            }
+          },
+          "rhs": 0.0
+        },
+        {
+          "lhs": "zcap",
+          "rhs": {
+            "op": "faq",
+            "output_idx": [
+              "i"
+            ],
+            "args": [],
+            "ranges": {
+              "i": {
+                "from": "k"
+              }
+            },
+            "expr": {
+              "op": "*",
+              "args": [
+                1.5,
+                {
+                  "op": "index",
+                  "args": [
+                    "zmax",
+                    "i"
+                  ]
+                }
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "Src": {
+      "variables": {
+        "s": {
+          "type": "unknown",
+          "default": 1.0
+        }
+      },
+      "equations": [
+        {
+          "lhs": {
+            "op": "D",
+            "args": [
+              "s"
+            ],
+            "wrt": "t"
+          },
+          "rhs": {
+            "op": "*",
+            "args": [
+              -0.5,
+              "s"
+            ]
+          }
+        }
+      ]
+    }
+  },
+  "solver": {
+    "time_span": {
+      "start": 0,
+      "end": 1
+    }
+  }
+}

@@ -1068,6 +1068,11 @@ impl<T: Scalar> Schedule<T> {
                 };
                 let initial = info.dofs.iter().map(|&d| pb.u0[d]).collect();
                 let method = SolveMethod::from_json(&spec["method"], &id)?;
+                if needs.adjoint && !op.provides(crate::operator::Call::VjpU) {
+                    return Err(Error::Config(format!(
+                        "solve node {id}: operator {name} does not provide vjp_u"
+                    )));
+                }
                 let mut info = info;
                 // A relax node evaluates its documents at the cells of the
                 // blocks still taking passes (spec/methods.md §15.9, D190):
