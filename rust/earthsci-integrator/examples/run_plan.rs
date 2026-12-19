@@ -49,7 +49,11 @@
 //! A run is the run of the plan with those values as the variables'
 //! defaults: its initial state is EarthSciAST's, `ic` equations evaluated
 //! with them, and the other scalar parameters are the plan's; an array
-//! parameter keeps the value last given. Every state at every
+//! parameter keeps the value last given. The array parameters a request
+//! may set are named when the plan is loaded, `--array-parameters
+//! <name>,<name>,...` (D265): the documents read those from run-time slots
+//! and bake every other one, and a request that sets another is refused
+//! with an error that names it. Every state at every
 //! output time goes to the `json` file as with `--json`, and one JSON line
 //! `{"ok": true, "seconds": s}` or `{"ok": false, "error": "..."}` answers
 //! each request on standard output. A solve that converged only after its
@@ -65,7 +69,7 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 fn main() {
-    let usage = "usage: run_plan [--model <path>] [--cache-dir <dir>] [--url <source>=<template>]... [--json <file>] [--history] [--threads <n>] [--compiler native|xla] [--passes <name>=on|off,...] [--pass-summary] [--lanes <n>] [--pooled-lanes] [--lockstep-nodes] [--min-lockstep-lanes <n>] [--serve] <plan dir> <variable>...";
+    let usage = "usage: run_plan [--model <path>] [--cache-dir <dir>] [--url <source>=<template>]... [--json <file>] [--history] [--threads <n>] [--compiler native|xla] [--passes <name>=on|off,...] [--pass-summary] [--lanes <n>] [--pooled-lanes] [--lockstep-nodes] [--min-lockstep-lanes <n>] [--serve [--array-parameters <name>,...]] <plan dir> <variable>...";
     let mut json_out: Option<PathBuf> = None;
     let mut data = DataOptions::default();
     let mut history = false;
@@ -75,6 +79,7 @@ fn main() {
     let mut nodes = false;
     let mut min_lockstep: Option<usize> = None;
     let mut serve = false;
+    let mut array_parameters: Vec<String> = Vec::new();
     let mut pass_summary = false;
     let mut passes: Option<String> = None;
     let mut rest = Vec::new();
@@ -85,6 +90,13 @@ fn main() {
             "--json" => json_out = Some(PathBuf::from(args.next().expect(usage))),
             "--history" => history = true,
             "--serve" => serve = true,
+            "--array-parameters" => array_parameters.extend(
+                args.next()
+                    .expect(usage)
+                    .split(',')
+                    .filter(|n| !n.is_empty())
+                    .map(str::to_string),
+            ),
             "--threads" => threads = args.next().and_then(|n| n.parse().ok()).expect(usage),
             "--compiler" => {
                 let name = args.next().expect(usage);
@@ -133,8 +145,8 @@ fn main() {
     }
     let t0 = Instant::now();
     if serve {
-        let lp =
-            load_plan_with_array_inputs::<f64>(&dir, &data).unwrap_or_else(|e| panic!("load: {e}"));
+        let lp = load_plan_with_array_inputs::<f64, _>(&dir, &data, &array_parameters)
+            .unwrap_or_else(|e| panic!("load: {e}"));
         eprintln!("load {:.2} s", t0.elapsed().as_secs_f64());
         report_passes(&lp, &data);
         let tally = lp.passes.clone();
@@ -349,10 +361,11 @@ mod tests {
                 "M": {
                     "variables": {
                         "x": {"type": "unknown", "shape": ["cell"]},
-                        "a": {"type": "parameter", "shape": ["cell"], "default": [1, 2]}
+                        "a": {"type": "parameter", "shape": ["cell"], "default": [1, 2]},
+                        "b": {"type": "parameter", "shape": ["cell"], "default": [0, 0]}
                     },
                     "equations": [
-                        {"lhs": {"op": "D", "args": ["x"], "wrt": "t"}, "rhs": "a"},
+                        {"lhs": {"op": "D", "args": ["x"], "wrt": "t"}, "rhs": {"op": "+", "args": ["a", "b"]}},
                         {"lhs": {"op": "ic", "args": ["x"]}, "rhs": "a"}
                     ]
                 }
@@ -373,7 +386,8 @@ mod tests {
         plan(&input, &Options::default(), &AstDiffBands)
             .and_then(|p| p.write(&plan_dir))
             .unwrap();
-        let lp = load_plan_with_array_inputs::<f64>(&plan_dir, &DataOptions::default()).unwrap();
+        let lp = load_plan_with_array_inputs::<f64, _>(&plan_dir, &DataOptions::default(), ["M.a"])
+            .unwrap();
 
         let first = dir.path().join("first.json");
         let second = dir.path().join("second.json");
@@ -403,13 +417,55 @@ mod tests {
             let run: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
             assert_eq!(run["states"]["M.x"], json!([[3.0, 5.0], [6.0, 10.0]]));
         }
+
+        // D265: an array parameter not named at load is baked, and a
+        // request that sets it is refused by name, never ignored.
+        let lp = load_plan_with_array_inputs::<f64, _>(&plan_dir, &DataOptions::default(), ["M.a"])
+            .unwrap();
+        let after_rejection = dir.path().join("after_rejection.json");
+        let input = format!(
+            "{}\n{}\n",
+            json!({"values": {"M.a": [3, 5], "M.b": [7, 9]}}),
+            json!({"json": after_rejection}),
+        );
+        let mut reply = Vec::new();
+        serve_runs(
+            lp,
+            1,
+            None,
+            (false, false),
+            None,
+            input.as_bytes(),
+            (&mut reply, std::io::sink()),
+        );
+        let reply = String::from_utf8(reply).unwrap();
+        let mut lines = reply.lines();
+        let response: Value = serde_json::from_str(lines.next().unwrap()).unwrap();
+        assert_eq!(response["ok"], false, "{response}");
+        let error = response["error"].as_str().unwrap();
+        assert!(
+            error.contains("M.b") && error.contains("--array-parameters"),
+            "{error}"
+        );
+        let response: Value = serde_json::from_str(lines.next().unwrap()).unwrap();
+        assert_eq!(response["ok"], true, "{response}");
+        let run: Value = serde_json::from_slice(&std::fs::read(after_rejection).unwrap()).unwrap();
+        assert_eq!(run["states"]["M.x"], json!([[1.0, 2.0], [2.0, 4.0]]));
+        // A name no document declares is refused at load.
+        let err =
+            load_plan_with_array_inputs::<f64, _>(&plan_dir, &DataOptions::default(), ["M.nope"])
+                .err()
+                .expect("refused")
+                .to_string();
+        assert!(err.contains("M.nope"), "{err}");
     }
 
     #[test]
     fn resident_solves_use_the_requests_initial_guess() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/conformance/plans/fixtures/toy_cubic_roots/newton.golden");
-        let mut lp = load_plan_with_array_inputs::<f64>(&dir, &DataOptions::default()).unwrap();
+        let mut lp =
+            load_plan_with_array_inputs::<f64, &str>(&dir, &DataOptions::default(), []).unwrap();
         lp.run_config.schedule["warm_start"] = json!("initial");
         lp.run_config.schedule["method"]["maxiter"] = json!(1);
         // These four roots meet the initial residual test. The plan's
@@ -435,7 +491,8 @@ mod tests {
     fn resident_forward_reports_recovery() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/conformance/plans/fixtures/box_scaled/recover_method.golden");
-        let lp = load_plan_with_array_inputs::<f64>(&dir, &DataOptions::default()).unwrap();
+        let lp =
+            load_plan_with_array_inputs::<f64, &str>(&dir, &DataOptions::default(), []).unwrap();
         assert!(lp.run_config.adjoint.is_none());
         let mut reply = Vec::new();
         let mut diagnostics = Vec::new();

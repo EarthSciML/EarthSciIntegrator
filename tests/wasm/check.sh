@@ -35,18 +35,22 @@ $cargo build --release --locked --manifest-path "$root/tools/wasm-replay/rustlib
 rustlibm=$target/rustlibm/release/librustlibm.so
 run_plan=$target/$out/examples/run_plan
 check() {
-    local case=$1 plan=$2 requests=$3
+    local case=$1 plan=$2 requests=$3 array_parameter=$4
     mkdir -p "$work/$case/native" "$work/$case/native-rustlibm" "$work/$case/wasm"
-    (cd "$work/$case/native" && "$run_plan" --threads 1 --serve "$plan" < "$requests" > answers.txt)
+    (cd "$work/$case/native" &&
+        "$run_plan" --threads 1 --serve --array-parameters "$array_parameter" "$plan" \
+            < "$requests" > answers.txt)
     (cd "$work/$case/native-rustlibm" &&
-        LD_PRELOAD=$rustlibm "$run_plan" --threads 1 --serve "$plan" < "$requests" > answers.txt)
+        LD_PRELOAD=$rustlibm "$run_plan" --threads 1 --serve --array-parameters "$array_parameter" "$plan" \
+            < "$requests" > answers.txt)
     for d in native native-rustlibm; do
         if grep -v '"ok":true' "$work/$case/$d/answers.txt"; then
             echo "$case: a native run failed" >&2
             exit 1
         fi
     done
-    CARGO_FLAGS="$flags" "$root/tools/wasm-replay/run.sh" "$plan" "$requests" "$work/$case/wasm"
+    CARGO_FLAGS="$flags" "$root/tools/wasm-replay/run.sh" "$plan" "$requests" "$work/$case/wasm" \
+        "" "{\"array_parameters\":[\"$array_parameter\"]}"
     grep -q '"threads_started": 0' "$work/$case/wasm/times.json"
     for f in "$work/$case/native-rustlibm"/out_*.json; do
         cmp "$f" "$work/$case/wasm/$(basename "$f")"
@@ -61,9 +65,9 @@ lockstep_plan=$work/lockstep_boxes/plan
 # catches an attempt to read those files without needing a large fixture.
 mkdir -p "$lockstep_plan/saved-results"
 ln -sfn missing.json "$lockstep_plan/saved-results/state.json"
-check lockstep_boxes "$lockstep_plan" "$root/tests/wasm/lockstep_boxes/requests.jsonl"
+check lockstep_boxes "$lockstep_plan" "$root/tests/wasm/lockstep_boxes/requests.jsonl" Box.r
 check toy_subcycle_groups "$root/tests/conformance/plans/fixtures/toy_subcycle_groups/limits.golden" \
-    "$root/tests/wasm/toy_subcycle_groups/requests.jsonl"
+    "$root/tests/wasm/toy_subcycle_groups/requests.jsonl" Box.s
 
 check_collision() {
     local name=$1

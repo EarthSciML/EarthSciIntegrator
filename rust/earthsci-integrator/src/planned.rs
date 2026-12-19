@@ -30,8 +30,8 @@ use crate::toy::ToyProblem;
 use crate::{Error, Scalar};
 use earthsci_ast::operator_refs::OperatorRegistry;
 use earthsci_ast::{
-    Compiler, ForcingSet, ProblemInput, ProblemOptions, RhsProgram, RhsSelection, SlotKind,
-    TermOrigin,
+    Compiler, ForcingSet, ProblemInput, ProblemOptions, RhsProgram, RhsSelection,
+    RuntimeArrayParameters, SlotKind, TermOrigin,
 };
 use earthsci_integrator_planner::numeric::{
     CellProgram, CellScratch, Dofs, Forcing, Program, band_field, band_operators, band_scatter,
@@ -65,7 +65,7 @@ fn build_input(
     label: &str,
     input: ProblemInput<'_>,
     tspan: (f64, f64),
-    runtime_array_parameters: bool,
+    runtime_array_parameters: RuntimeArrayParameters,
     base_path: Option<std::path::PathBuf>,
     builds: &Builds,
 ) -> Result<(earthsci_ast::EsmProblem, RhsProgram), String> {
@@ -84,7 +84,7 @@ fn build_native_problem(
     label: &str,
     input: ProblemInput<'_>,
     tspan: (f64, f64),
-    runtime_array_parameters: bool,
+    runtime_array_parameters: RuntimeArrayParameters,
     base_path: Option<std::path::PathBuf>,
     builds: &Builds,
 ) -> Result<earthsci_ast::EsmProblem, String> {
@@ -103,13 +103,13 @@ fn build_native_problem(
 /// compiled by the run's compiler), and an unknown the model gives no
 /// starting value starts from NaN: a run supplies it (D218, D229).
 fn native_options(
-    runtime_array_parameters: bool,
+    runtime_array_parameters: RuntimeArrayParameters,
     base_path: Option<std::path::PathBuf>,
 ) -> impl FnMut() -> Result<ProblemOptions, String> {
     move || {
         Ok(ProblemOptions {
             compiler: Some(Compiler::Native),
-            runtime_array_parameters,
+            runtime_array_parameters: runtime_array_parameters.clone(),
             base_path: base_path.clone(),
             ..Default::default()
         })
@@ -124,21 +124,136 @@ fn native_options(
 /// [`Planned::files`]: earthsci_integrator_planner::Planned::files
 #[derive(Clone, Copy)]
 enum PlanFiles<'a> {
-    Dir(&'a Path, bool),
-    Memory(&'a BTreeMap<String, Vec<u8>>, bool),
+    Dir(&'a Path, &'a ArraySlots),
+    Memory(&'a BTreeMap<String, Vec<u8>>, &'a ArraySlots),
 }
 
-impl PlanFiles<'_> {
-    fn with_array_inputs(self) -> Self {
+/// Which array parameters a plan's documents read from run-time slots
+/// (EarthSciAST's `runtime_array_parameters`, D218, D265); the others are
+/// baked into the programs.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ArraySlots {
+    /// None: every array parameter is baked.
+    #[default]
+    None,
+    /// Every shaped parameter with a value and no `update`.
+    All,
+    /// The named ones: those the host sets between runs, and those the
+    /// integrator binds itself (increment parameters, held arrays).
+    Named(BTreeSet<String>),
+}
+
+/// [`ArraySlots::None`], for a plan whose documents bake every array
+/// parameter.
+static NO_ARRAY_SLOTS: ArraySlots = ArraySlots::None;
+
+impl ArraySlots {
+    /// These slots and the array parameters in `extra`, which the
+    /// integrator binds itself. With internal bindings, the loaders without
+    /// an array names argument keep all arrays in slots.
+    fn with(&self, extra: &BTreeSet<String>) -> ArraySlots {
         match self {
-            Self::Dir(dir, _) => Self::Dir(dir, true),
-            Self::Memory(files, _) => Self::Memory(files, true),
+            _ if extra.is_empty() => self.clone(),
+            ArraySlots::None | ArraySlots::All => ArraySlots::All,
+            ArraySlots::Named(names) => ArraySlots::Named(names.union(extra).cloned().collect()),
         }
     }
 
-    fn array_inputs(self) -> bool {
+    /// EarthSciAST's option for a document whose shaped parameters with a
+    /// value and no `update` are `declared`: the named ones it declares.
+    fn for_declared(&self, declared: &BTreeSet<String>) -> RuntimeArrayParameters {
         match self {
-            Self::Dir(_, arrays) | Self::Memory(_, arrays) => arrays,
+            ArraySlots::None => RuntimeArrayParameters::None,
+            ArraySlots::All => RuntimeArrayParameters::All,
+            ArraySlots::Named(names) => {
+                RuntimeArrayParameters::Named(names.intersection(declared).cloned().collect())
+            }
+        }
+    }
+}
+
+/// The shaped parameters with a value and no `update` that the document
+/// `doc` declares, by flattened name (`Model.Sub.x`): those
+/// EarthSciAST's `runtime_array_parameters` can keep in slots.
+fn declared_array_parameters(doc: &Value) -> BTreeSet<String> {
+    fn walk(model: &Value, prefix: &str, out: &mut BTreeSet<String>) {
+        for (name, v) in model["variables"].as_object().into_iter().flatten() {
+            let shaped = v["shape"].as_array().is_some_and(|s| !s.is_empty());
+            if v["type"].as_str() == Some("parameter")
+                && shaped
+                && !v["default"].is_null()
+                && v.get("update").is_none()
+            {
+                out.insert(format!("{prefix}{name}"));
+            }
+        }
+        for (name, sub) in model["subsystems"].as_object().into_iter().flatten() {
+            walk(sub, &format!("{prefix}{name}."), out);
+        }
+    }
+    let mut out = BTreeSet::new();
+    for (name, model) in doc["models"].as_object().into_iter().flatten() {
+        walk(model, &format!("{name}."), &mut out);
+    }
+    out
+}
+
+/// [`declared_array_parameters`] of a document's text, reading only its
+/// variable declarations.
+fn declared_array_parameters_of_text(text: &str) -> Result<BTreeSet<String>, String> {
+    use serde::de::IgnoredAny;
+    #[derive(serde::Deserialize)]
+    struct Doc {
+        #[serde(default)]
+        models: BTreeMap<String, Model>,
+    }
+    #[derive(serde::Deserialize, Default)]
+    #[serde(default)]
+    struct Model {
+        variables: BTreeMap<String, Var>,
+        subsystems: BTreeMap<String, Model>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Var {
+        #[serde(rename = "type")]
+        kind: Option<String>,
+        shape: Option<Vec<IgnoredAny>>,
+        default: Option<IgnoredAny>,
+        update: Option<IgnoredAny>,
+    }
+    fn walk(model: &Model, prefix: &str, out: &mut BTreeSet<String>) {
+        for (name, v) in &model.variables {
+            if v.kind.as_deref() == Some("parameter")
+                && v.shape.as_ref().is_some_and(|s| !s.is_empty())
+                && v.default.is_some()
+                && v.update.is_none()
+            {
+                out.insert(format!("{prefix}{name}"));
+            }
+        }
+        for (name, sub) in &model.subsystems {
+            walk(sub, &format!("{prefix}{name}."), out);
+        }
+    }
+    let doc: Doc = serde_json::from_str(text).map_err(|e| e.to_string())?;
+    let mut out = BTreeSet::new();
+    for (name, model) in &doc.models {
+        walk(model, &format!("{name}."), &mut out);
+    }
+    Ok(out)
+}
+
+impl<'a> PlanFiles<'a> {
+    fn with_slots(self, slots: &'a ArraySlots) -> Self {
+        match self {
+            Self::Dir(dir, _) => Self::Dir(dir, slots),
+            Self::Memory(files, _) => Self::Memory(files, slots),
+        }
+    }
+
+    fn slots(self) -> &'a ArraySlots {
+        match self {
+            Self::Dir(_, slots) | Self::Memory(_, slots) => slots,
         }
     }
 
@@ -183,6 +298,9 @@ struct PlanDocs<'a> {
     /// The plan's kept observeds (spec/plan.md §6.12), whose slots the
     /// data layer does not fill.
     kept: BTreeSet<String>,
+    /// Under named array slots, the array parameters the documents built so
+    /// far declare (D265): one of them a run may not set is baked.
+    declared: RefCell<BTreeSet<String>>,
 }
 
 impl<'a> PlanDocs<'a> {
@@ -192,7 +310,33 @@ impl<'a> PlanDocs<'a> {
             parsed: RefCell::new(HashMap::new()),
             builds,
             kept,
+            declared: RefCell::default(),
         }
+    }
+
+    /// EarthSciAST's `runtime_array_parameters` for the document `doc`,
+    /// recording what it declares under named slots.
+    fn slots_for(&self, doc: &Value) -> RuntimeArrayParameters {
+        match self.src.slots() {
+            ArraySlots::Named(_) => self.slots_for_declared(declared_array_parameters(doc)),
+            slots => slots.for_declared(&BTreeSet::new()),
+        }
+    }
+
+    /// [`Self::slots_for`] of a document's text.
+    fn slots_for_text(&self, rel: &str, text: &str) -> Result<RuntimeArrayParameters, String> {
+        match self.src.slots() {
+            ArraySlots::Named(_) => Ok(self.slots_for_declared(
+                declared_array_parameters_of_text(text).map_err(|e| format!("{rel}: {e}"))?,
+            )),
+            slots => Ok(slots.for_declared(&BTreeSet::new())),
+        }
+    }
+
+    fn slots_for_declared(&self, declared: BTreeSet<String>) -> RuntimeArrayParameters {
+        let r = self.src.slots().for_declared(&declared);
+        self.declared.borrow_mut().extend(declared);
+        r
     }
 
     /// The derived document at `rel`, parsed, and kept until
@@ -240,14 +384,22 @@ impl<'a> PlanDocs<'a> {
         let kept = self.parsed.borrow().get(rel).cloned();
         match (kept, self.src) {
             (Some(doc), _) => self.build_json(&doc, rel, tspan),
-            (None, PlanFiles::Dir(dir, arrays)) => build_input(
-                rel,
-                ProblemInput::Path(&dir.join(rel)),
-                tspan,
-                arrays,
-                None,
-                &self.builds,
-            ),
+            (None, PlanFiles::Dir(dir, slots)) => {
+                // Under named slots the names a document declares are read
+                // from its declarations alone; EarthSciAST parses it.
+                let arrays = match slots {
+                    ArraySlots::Named(_) => self.slots_for_text(rel, &self.src.read(rel)?)?,
+                    slots => slots.for_declared(&BTreeSet::new()),
+                };
+                build_input(
+                    rel,
+                    ProblemInput::Path(&dir.join(rel)),
+                    tspan,
+                    arrays,
+                    None,
+                    &self.builds,
+                )
+            }
             (None, PlanFiles::Memory(..)) => self.build_json(&*self.parse(rel)?, rel, tspan),
         }
     }
@@ -265,11 +417,24 @@ impl<'a> PlanDocs<'a> {
         if !promote_held_arrays(&mut doc, held) {
             return self.build_json(&doc, rel, tspan).map(|(_, p)| (p, false));
         }
+        // The held arrays are slots, beside what the plan's array slots
+        // name; a plan without named slots keeps every array parameter in
+        // one, as before (D265).
+        let arrays = match self.src.slots() {
+            ArraySlots::Named(names) => {
+                let declared = declared_array_parameters(&doc);
+                let r = ArraySlots::Named(names.iter().chain(held).cloned().collect())
+                    .for_declared(&declared);
+                self.declared.borrow_mut().extend(declared);
+                r
+            }
+            _ => RuntimeArrayParameters::All,
+        };
         if let Ok((_, prog)) = build_input(
             rel,
             ProblemInput::Json(&doc),
             tspan,
-            true,
+            arrays,
             self.src.base_path(rel),
             &self.builds,
         ) {
@@ -319,7 +484,7 @@ impl<'a> PlanDocs<'a> {
             rel,
             ProblemInput::Json(doc),
             tspan,
-            self.src.array_inputs(),
+            self.slots_for(doc),
             self.src.base_path(rel),
             &self.builds,
         )
@@ -3691,7 +3856,11 @@ impl InitialStates {
             "initial state",
             ProblemInput::Json(&doc),
             self.tspan,
-            self.arrays,
+            if self.arrays {
+                RuntimeArrayParameters::All
+            } else {
+                RuntimeArrayParameters::None
+            },
             base,
             &self.builds,
         )
@@ -3852,20 +4021,32 @@ pub fn load_plan<T: Scalar>(dir: &Path) -> Result<LoadedPlan<T>, Error> {
 /// [`load_plan`], fetching the data of a plan with `forcing` as `data`
 /// says (operator-interface.md §8.4).
 pub fn load_plan_with<T: Scalar>(dir: &Path, data: &DataOptions) -> Result<LoadedPlan<T>, Error> {
-    load_plan_from(PlanFiles::Dir(dir, false), data)
+    load_plan_from(PlanFiles::Dir(dir, &NO_ARRAY_SLOTS), data)
 }
 
-/// [`load_plan_with`], every document reading its array parameters from
-/// run-time slots (EarthSciAST's `runtime_array_parameters`), so that the
-/// loaded plan can be run again with other array parameters, set by
+/// [`load_plan_with`], the documents reading the array parameters `names`
+/// from run-time slots (EarthSciAST's `runtime_array_parameters`), so that
+/// the loaded plan can be run again with other values of them, set by
 /// [`ForcingTimeline::set_array_parameter`] on its
-/// [`timeline`](LoadedPlan::timeline) (D218). The documents compute what
-/// they compute with the array parameters folded in, at the values set.
-pub fn load_plan_with_array_inputs<T: Scalar>(
+/// [`timeline`](LoadedPlan::timeline) (D218). Every other array parameter
+/// is baked into the programs at its value, as [`load_plan_with`] bakes
+/// them, and setting one is refused (D265); the integrator adds the ones it
+/// binds itself (increment parameters, held arrays). A name that no
+/// document declares as a shaped parameter with a value and no `update` is
+/// refused. The documents compute what they compute with the array
+/// parameters folded in, at the values set.
+pub fn load_plan_with_array_inputs<T: Scalar, S: AsRef<str>>(
     dir: &Path,
     data: &DataOptions,
+    names: impl IntoIterator<Item = S>,
 ) -> Result<LoadedPlan<T>, Error> {
-    load_plan_from(PlanFiles::Dir(dir, true), data)
+    let slots = named_slots(names);
+    load_plan_from(PlanFiles::Dir(dir, &slots), data)
+}
+
+/// The array slots of the host's `names` (D265).
+fn named_slots<S: AsRef<str>>(names: impl IntoIterator<Item = S>) -> ArraySlots {
+    ArraySlots::Named(names.into_iter().map(|n| n.as_ref().to_string()).collect())
 }
 
 /// Marks the names a solve method's `scale` gives anywhere in `node` as
@@ -3905,24 +4086,28 @@ pub fn load_plan_files_with<T: Scalar>(
     files: &BTreeMap<String, Vec<u8>>,
     data: &DataOptions,
 ) -> Result<LoadedPlan<T>, Error> {
-    load_plan_from(PlanFiles::Memory(files, false), data)
+    load_plan_from(PlanFiles::Memory(files, &NO_ARRAY_SLOTS), data)
 }
 
-/// [`load_plan_files`] with every document reading its array parameters
-/// from run-time slots, as [`load_plan_with_array_inputs`] (D218).
-pub fn load_plan_files_with_array_inputs<T: Scalar>(
+/// [`load_plan_files`] with the documents reading the array parameters
+/// `names` from run-time slots, as [`load_plan_with_array_inputs`] (D218,
+/// D265).
+pub fn load_plan_files_with_array_inputs<T: Scalar, S: AsRef<str>>(
     files: &BTreeMap<String, Vec<u8>>,
+    names: impl IntoIterator<Item = S>,
 ) -> Result<LoadedPlan<T>, Error> {
-    load_plan_files_with_array_inputs_and_options(files, &DataOptions::default())
+    load_plan_files_with_array_inputs_and_options(files, &DataOptions::default(), names)
 }
 
 /// [`load_plan_files_with_array_inputs`] with the compiler and pass
 /// switches of `data`, as in [`load_plan_files_with`].
-pub fn load_plan_files_with_array_inputs_and_options<T: Scalar>(
+pub fn load_plan_files_with_array_inputs_and_options<T: Scalar, S: AsRef<str>>(
     files: &BTreeMap<String, Vec<u8>>,
     data: &DataOptions,
+    names: impl IntoIterator<Item = S>,
 ) -> Result<LoadedPlan<T>, Error> {
-    load_plan_from(PlanFiles::Memory(files, true), data)
+    let slots = named_slots(names);
+    load_plan_from(PlanFiles::Memory(files, &slots), data)
 }
 
 fn load_plan_from<T: Scalar>(
@@ -3965,11 +4150,10 @@ fn load_plan_from<T: Scalar>(
             "the adjoint through uses_increment is not implemented".into(),
         ));
     }
-    let src = if increment_params.is_empty() {
-        src
-    } else {
-        src.with_array_inputs()
-    };
+    // The increment parameters are slots: the schedule sets them (D218).
+    let host_slots = src.slots();
+    let array_slots = host_slots.with(&increment_params);
+    let src = src.with_slots(&array_slots);
     // §6.12 (D250): the kept observeds and their document.
     let kept_names: Vec<String> = plan
         .get("kept")
@@ -4495,7 +4679,7 @@ fn load_plan_from<T: Scalar>(
         path,
         text,
         tspan,
-        arrays: src.array_inputs(),
+        arrays: *src.slots() == ArraySlots::All,
         dofs: Arc::new(m.dofs.clone()),
         refused: ic_reads_data.then(|| {
             "the initial state with other defaults where an ic equation reads data".to_string()
@@ -5316,6 +5500,23 @@ fn load_plan_from<T: Scalar>(
     }
     let mut run_config = RunConfig::from_value(&rc)?;
     run_config.compiler = files.builds.compiler;
+    // D265: every array parameter the host named is one a document declares,
+    // and a run may set only those, even when internal bindings need slots.
+    if let ArraySlots::Named(names) = host_slots {
+        let declared = files.declared.borrow();
+        let missing: Vec<&str> = names
+            .iter()
+            .filter(|n| !declared.contains(*n))
+            .map(String::as_str)
+            .collect();
+        if !missing.is_empty() {
+            return Err(cfg(format!(
+                "the array parameters {} are named as set at run time, and no document of the plan declares one as a shaped parameter with a value and no `update`",
+                missing.join(", ")
+            )));
+        }
+        timeline.name_array_inputs(names.clone(), declared.clone());
+    }
     Ok(LoadedPlan {
         problem,
         run_config,
@@ -6554,7 +6755,9 @@ fn shifted_product_builder(
         .read(&spec.path)
         .map_err(|e| refuse(&spec.name, &spec.path, e))?;
     let (arrays, base, builds) = (
-        files.src.array_inputs(),
+        files
+            .slots_for_text(&spec.path, &source)
+            .map_err(|e| refuse(&spec.name, &spec.path, e))?,
         files.src.base_path(&spec.path),
         files.builds.clone(),
     );
@@ -6568,7 +6771,7 @@ fn shifted_product_builder(
             &s.path,
             ProblemInput::Json(&x),
             tspan,
-            arrays,
+            arrays.clone(),
             base.clone(),
             &builds,
         )
@@ -7402,6 +7605,53 @@ mod tests {
 
     use super::*;
 
+    /// D265: the array parameters a document declares, read from its value
+    /// or from its text, and the slots of a document under named slots.
+    #[test]
+    fn named_array_slots_take_what_a_document_declares() {
+        let doc = json!({
+            "esm": "2.4.0", "metadata": {"name": "declared"},
+            "index_sets": {"cell": {"kind": "interval", "size": 2}},
+            "models": {
+                "M": {
+                    "variables": {
+                        "a": {"type": "parameter", "shape": ["cell"], "default": [1, 2]},
+                        "b": {"type": "parameter", "shape": ["cell"], "default": 0.5},
+                        "k": {"type": "parameter", "default": 1.0},
+                        "f": {"type": "parameter", "shape": ["cell"], "default": 0.0,
+                              "update": [{"from": "data"}]},
+                        "n": {"type": "parameter", "shape": ["cell"]},
+                        "x": {"type": "unknown", "shape": ["cell"], "default": 0.0}
+                    },
+                    "subsystems": {"S": {"variables": {
+                        "c": {"type": "parameter", "shape": ["cell"], "default": [3, 4]}
+                    }}}
+                }
+            }
+        });
+        let want: BTreeSet<String> = ["M.a", "M.b", "M.S.c"].map(String::from).into();
+        assert_eq!(declared_array_parameters(&doc), want);
+        assert_eq!(
+            declared_array_parameters_of_text(&doc.to_string()).unwrap(),
+            want
+        );
+        let named = named_slots(["M.a", "M.S.c", "Other.z"]);
+        assert_eq!(
+            named.for_declared(&want),
+            RuntimeArrayParameters::named(["M.a", "M.S.c"])
+        );
+        // The integrator's own bindings join the host's names; a plan
+        // without names keeps every array parameter in a slot when it binds
+        // one, as before.
+        let incr: BTreeSet<String> = ["M.b".to_string()].into();
+        assert_eq!(
+            named.with(&incr).for_declared(&want),
+            RuntimeArrayParameters::named(["M.a", "M.b", "M.S.c"])
+        );
+        assert_eq!(ArraySlots::None.with(&incr), ArraySlots::All);
+        assert_eq!(ArraySlots::None.with(&BTreeSet::new()), ArraySlots::None);
+    }
+
     thread_local! {
         pub(super) static SCANNED_SCOPED_ENTRIES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
@@ -7461,11 +7711,12 @@ mod tests {
             }}
         });
         let (_, prog) = build_input(
+            "resolved-scope.esm",
             ProblemInput::Json(&source),
             (0.0, 1.0),
-            false,
+            RuntimeArrayParameters::None,
             None,
-            Compiler::Native,
+            &test_builds(),
         )
         .unwrap();
         let doc = Document::new(
@@ -7560,8 +7811,8 @@ mod tests {
             ),
         ]);
         let files = PlanDocs::new(
-            PlanFiles::Memory(&source, false),
-            Compiler::Native,
+            PlanFiles::Memory(&source, &NO_ARRAY_SLOTS),
+            test_builds(),
             BTreeSet::new(),
         );
         let tspan = (0.0, 1.0);
@@ -7652,7 +7903,7 @@ mod tests {
         });
         let source = BTreeMap::from([("limit.esm".into(), serde_json::to_vec(&doc).unwrap())]);
         let files = PlanDocs::new(
-            PlanFiles::Memory(&source, false),
+            PlanFiles::Memory(&source, &NO_ARRAY_SLOTS),
             test_builds(),
             BTreeSet::new(),
         );
@@ -7827,7 +8078,7 @@ mod tests {
                 "test.esm",
                 ProblemInput::Json(source),
                 (0.0, 1.0),
-                false,
+                RuntimeArrayParameters::None,
                 None,
                 &test_builds(),
             )
@@ -7947,7 +8198,7 @@ mod tests {
                 "test.esm",
                 ProblemInput::Json(source),
                 (0.0, 1.0),
-                false,
+                RuntimeArrayParameters::None,
                 None,
                 &test_builds(),
             )
@@ -8091,7 +8342,7 @@ mod tests {
         });
         let files = BTreeMap::from([("jac.esm".into(), serde_json::to_vec(&doc).unwrap())]);
         let files = PlanDocs::new(
-            PlanFiles::Memory(&files, true),
+            PlanFiles::Memory(&files, &ArraySlots::All),
             test_builds(),
             BTreeSet::new(),
         );
