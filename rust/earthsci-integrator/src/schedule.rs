@@ -3837,13 +3837,13 @@ fn run_pooled_group_batch(
     batch: &[usize],
     permits: &Arc<crate::lanes::Permits>,
     profile: Option<&crate::profile::Context>,
+    params: &crate::planned::ParamContext,
     run_one: &(impl Fn(usize) + Sync),
     #[cfg(test)] fail_spawn: Option<usize>,
 ) -> std::io::Result<()> {
     let start = std::sync::RwLock::new(false);
     // D260: the lanes run in the `std::thread::scope` below, which ends
     // before this function returns, so inside the caller's parameter scopes.
-    let params = crate::planned::ParamScope::context();
     let batcher = Arc::new(crate::lanes::Batcher::with_permits(
         batch.len(),
         Arc::clone(permits),
@@ -5078,6 +5078,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                         batch,
                         &permits,
                         profile.as_ref(),
+                        &params,
                         &run_lane,
                         #[cfg(test)]
                         None,
@@ -7691,13 +7692,42 @@ mod tests {
         let run_group = |_| {
             starts.fetch_add(1, Relaxed);
         };
-        let error = run_pooled_group_batch(&[0, 1, 2], &permits, None, &run_group, Some(1))
-            .expect_err("startup fails after creating the first worker");
+        let params = crate::planned::ParamScope::context();
+        let error =
+            run_pooled_group_batch(&[0, 1, 2], &permits, None, &params, &run_group, Some(1))
+                .expect_err("startup fails after creating the first worker");
         assert_eq!(error.to_string(), "injected pooled lane spawn failure");
         assert_eq!(starts.load(Relaxed), 0);
-        run_pooled_group_batch(&[0, 1, 2], &permits, None, &run_group, None)
+        run_pooled_group_batch(&[0, 1, 2], &permits, None, &params, &run_group, None)
             .expect("a subsequent batch can run");
         assert_eq!(starts.load(Relaxed), 3);
+    }
+
+    #[test]
+    fn pooled_groups_inherit_the_parent_parameter_scope() {
+        use crate::planned::ParamScope;
+
+        let p = [1.0];
+        let _params = ParamScope::enter(&p);
+        let context = ParamScope::context();
+        let permits = Arc::new(crate::lanes::Permits::new(2));
+        std::thread::scope(|threads| {
+            threads
+                .spawn(|| {
+                    assert_eq!(ParamScope::context(), Default::default());
+                    run_pooled_group_batch(
+                        &[0, 1],
+                        &permits,
+                        None,
+                        &context,
+                        &|_| assert_eq!(ParamScope::context(), context),
+                        None,
+                    )
+                    .unwrap();
+                })
+                .join()
+                .unwrap();
+        });
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -7744,7 +7774,9 @@ mod tests {
                 assert_eq!(rhs(), expected);
             }
         };
-        let result = run_pooled_group_batch(&[0, 1], &permits, Some(&context), &run_group, None);
+        let params = crate::planned::ParamScope::context();
+        let result =
+            run_pooled_group_batch(&[0, 1], &permits, Some(&context), &params, &run_group, None);
         profile::set_enabled(was_enabled);
         result.unwrap();
 

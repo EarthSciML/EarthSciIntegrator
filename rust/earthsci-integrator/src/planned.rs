@@ -481,6 +481,7 @@ pub(crate) struct ParamScope<'p> {
 /// A live scope: the vector's address and length, the scope's id, and
 /// whether the scope it was entered by is still live.
 #[derive(Clone)]
+#[cfg_attr(test, derive(Debug))]
 struct LiveParams {
     at: (usize, usize),
     id: u64,
@@ -496,6 +497,7 @@ impl PartialEq for LiveParams {
 /// The parameter scopes of a thread, to enter on the threads it starts in
 /// a [`std::thread::scope`], which end before its scopes do.
 #[derive(Clone, Default)]
+#[cfg_attr(test, derive(Debug, PartialEq))]
 pub(crate) struct ParamContext(Vec<LiveParams>);
 
 impl<'p> ParamScope<'p> {
@@ -904,6 +906,9 @@ impl ArrayInputs {
         forcing: &Forcing,
         p: &[f64],
     ) -> Result<ForcingSet, String> {
+        if prog.program().forcing_slots().is_empty() {
+            return prog.forcing_set(forcing);
+        }
         // A scoped leaf's set is its scope's (below).
         let scoped =
             !self.slots.is_empty() && SCOPED_ARRAY_INPUTS.with(|scope| scope.borrow().is_some());
@@ -6934,6 +6939,83 @@ mod tests {
             assert_eq!(id(&p), Some(a));
         }
         assert_eq!(id(&p), None);
+    }
+
+    fn array_forcing_program(runtime_array_parameters: bool) -> Arc<Program> {
+        let doc = json!({
+            "esm": "2.4.0", "metadata": {"name": "array-forcing"},
+            "index_sets": {"cell": {"kind": "interval", "size": 2}},
+            "models": {"M": {
+                "variables": {
+                    "x": {"type": "unknown", "shape": ["cell"], "default": 0.0},
+                    "a": {"type": "parameter", "shape": ["cell"], "default": [1.0, 2.0]}
+                },
+                "equations": [
+                    {"lhs": {"op": "D", "args": ["x"], "wrt": "t"}, "rhs": "a"}
+                ]
+            }}
+        });
+        let (_, prog) = build_input(
+            (&doc).into(),
+            (0.0, 1.0),
+            runtime_array_parameters,
+            None,
+            Compiler::Native,
+        )
+        .unwrap();
+        let dofs = Dofs::from_shapes([("M.x".into(), vec![2])]);
+        Arc::new(Program::from_program(prog, &dofs).unwrap())
+    }
+
+    #[test]
+    fn scoped_forcing_sets_reuse_invalidate_and_clear() {
+        let prog = array_forcing_program(true);
+        let timeline = ForcingTimeline::empty(0.0);
+        timeline.register(&prog);
+        let inputs = ArrayInputs::new(prog.program(), &[], None, timeline.array_versions());
+        let p = [1.0];
+        let base = timeline.at(0.0);
+
+        {
+            let _scope = ParamScope::enter(&p);
+            let initial = inputs.forcing_set(&prog, base, &p).unwrap();
+            assert_eq!(initial.buffer(0), [1.0, 2.0]);
+
+            assert_eq!(timeline.set_array_parameter("M.a", &[3.0, 4.0]), Ok(1));
+            let updated = inputs.forcing_set(&prog, base, &p).unwrap();
+            assert_eq!(updated.buffer(0), [3.0, 4.0]);
+            assert_ne!(updated.epoch(), initial.epoch());
+
+            // Setting the same values clears Program's recent sets without
+            // changing the array epoch, so reuse must come from the scope.
+            assert_eq!(timeline.set_array_parameter("M.a", &[3.0, 4.0]), Ok(1));
+            let reused = inputs.forcing_set(&prog, base, &p).unwrap();
+            assert_eq!(reused.epoch(), updated.epoch());
+
+            let other_base = Forcing::new(BTreeMap::new());
+            let switched = inputs.forcing_set(&prog, &other_base, &p).unwrap();
+            assert_ne!(switched.epoch(), reused.epoch());
+            assert_eq!(switched.buffer(0), [3.0, 4.0]);
+            PARAMS.with(|c| {
+                let c = c.borrow();
+                let cached = c.sets[inputs.reader].as_ref().unwrap();
+                assert_eq!(cached.set.epoch(), switched.epoch());
+            });
+        }
+        assert!(PARAMS.with(|c| c.borrow().sets.is_empty()));
+    }
+
+    #[test]
+    fn forcing_free_program_skips_the_scope_cache() {
+        let prog = array_forcing_program(false);
+        let timeline = ForcingTimeline::empty(0.0);
+        let inputs = ArrayInputs::new(prog.program(), &[], None, timeline.array_versions());
+        let p = [1.0];
+        let _scope = ParamScope::enter(&p);
+        let base = timeline.at(0.0);
+        let set = inputs.forcing_set(&prog, base, &p).unwrap();
+        assert!(set.slots().is_empty());
+        assert_eq!(set.epoch(), prog.forcing_set(base).unwrap().epoch());
         assert!(PARAMS.with(|c| c.borrow().sets.is_empty()));
     }
 
