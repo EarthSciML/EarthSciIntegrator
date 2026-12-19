@@ -7390,13 +7390,13 @@ mod xla_lowering {
                     // A kept observed (spec/plan.md §6.12): from the kept
                     // document, evaluated in the step program.
                     if let Some(i) = kept.and_then(|k| k.names.iter().position(|n| *n == f)) {
-                        if !ordered {
-                            return Err(format!(
-                                "its document loads the kept observed {f} row-major"
-                            ));
-                        }
                         let (ko, n) = kept.expect("found above").blocks[i];
-                        kept_pieces.push((ko, n, off));
+                        kept_pieces.push((
+                            ko,
+                            n,
+                            off,
+                            (!ordered).then(|| shape.iter().map(|&n| n as i64).collect()),
+                        ));
                         continue;
                     }
                     let h = held.filter(|_| arrays);

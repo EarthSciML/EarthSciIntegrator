@@ -65,7 +65,7 @@ fn model() -> Value {
 /// Plans the model with the pass on or off (`backend` in the run config or
 /// not) and loads it with `compiler`.
 fn load(id: &str, kept: bool, backend: bool, compiler: Compiler) -> (RunSpec<f64>, Value) {
-    load_model(id, &model(), kept, backend, compiler)
+    load_model(id, &model(), kept, backend, compiler, "")
 }
 
 fn load_model(
@@ -74,6 +74,7 @@ fn load_model(
     kept: bool,
     backend: bool,
     compiler: Compiler,
+    passes: &str,
 ) -> (RunSpec<f64>, Value) {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
         .join("xla_kept")
@@ -108,6 +109,7 @@ fn load_model(
         model: Some(model_path),
         cache_dir: Some(dir.join("esio-cache")),
         compiler: Some(compiler),
+        passes: earthsci_integrator::passes::parse_switches(passes, compiler).unwrap(),
         ..Default::default()
     };
     let lp = load_plan_with::<f64>(&plan_dir, &data).unwrap_or_else(|e| panic!("{id}: {e}"));
@@ -137,8 +139,8 @@ fn xla_step_with_kept_and_static_forcing() {
     let rhs = &mut model["models"]["U"]["equations"][0]["rhs"];
     *rhs = json!({"op": "+", "args": [rhs.take(), {"op": "index", "args": ["s", 2]}]});
 
-    let (mut plain, _) = load_model("static.plain", &model, false, true, Compiler::Xla);
-    let (mut kept, pj) = load_model("static.kept", &model, true, true, Compiler::Xla);
+    let (mut plain, _) = load_model("static.plain", &model, false, true, Compiler::Xla, "");
+    let (mut kept, pj) = load_model("static.kept", &model, true, true, Compiler::Xla, "");
     assert_eq!(pj["kept"], json!(["P.k", "P.m"]));
     assert_eq!(pj["forcing"]["U.s"]["source"], "Scale");
     let p = kept.problem.p.clone();
@@ -231,5 +233,86 @@ fn xla_step_with_kept_observeds() {
             assert_eq!(host_replays(), replays, "a call was replayed on the host");
             same("xla_step", &r, &a, true);
         }
+    }
+}
+
+/// The model with the kept observeds `P.k` and `P.m` over `x` by `y`: a
+/// whole-step program that stores its boxes row-major (`state_layout=off`)
+/// reads them row-major from the kept document's column-major output.
+fn model_2d() -> Value {
+    let op = |o: &str, a: Vec<Value>| json!({"op": o, "args": a});
+    let d = |x: &str| json!({"op": "D", "args": [x], "wrt": "t"});
+    json!({
+        "esm": "1.3.0",
+        "metadata": {"name": "xla_kept_2d"},
+        "index_sets": {"x": {"kind": "interval", "size": 3}, "y": {"kind": "interval", "size": 2}},
+        "models": {
+            "P": {
+                "variables": {
+                    "a": {"type": "parameter", "shape": ["x", "y"],
+                          "default": [[0.3, 0.1], [0.7, 0.2], [0.05, 0.9]]},
+                    "b": {"type": "parameter", "default": 2.0},
+                    "c": {"type": "parameter", "default": 0.1},
+                    "k": {"type": "unknown", "shape": ["x", "y"]},
+                    "m": {"type": "unknown", "shape": ["x", "y"]}
+                },
+                "equations": [
+                    {"lhs": "k", "rhs": op("*", vec![op("exp", vec![json!("a")]), json!("b")])},
+                    {"lhs": "m", "rhs": op("+", vec![json!("k"), op("sqrt", vec![json!("c")])])}
+                ]
+            },
+            "U": {
+                "variables": {"u": {"type": "unknown", "shape": ["x", "y"],
+                                    "default": [[1.0, 0.5], [2.0, 1.5], [0.25, 3.0]]}},
+                "equations": [{"lhs": d("u"), "rhs": op("-", vec![op("*", vec![json!("P.m"), json!("u")])])}]
+            },
+            "V": {
+                "variables": {"v": {"type": "unknown", "shape": ["x", "y"],
+                                    "default": [[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]]}},
+                "equations": [{"lhs": d("v"), "rhs": op("-", vec![json!("P.k"), op("*", vec![json!("P.m"), json!("v")])])}]
+            }
+        },
+        "solver": {"time_span": {"start": 0, "end": 1}}
+    })
+}
+
+/// Kept observeds over two non-unit axes on the whole-step backend, with
+/// `state_layout` on and off: each run gives the values of the host run of
+/// the plan without kept observeds, so the kept values reach each cell.
+#[test]
+fn xla_step_reads_2d_kept_observeds_with_state_layout_off() {
+    let model = model_2d();
+    let (mut plain, _) = load_model("2d.plain", &model, false, false, Compiler::Xla, "");
+    let mut runs = Vec::new();
+    for passes in ["", "state_layout=off"] {
+        let id = format!(
+            "2d.kept.{}",
+            if passes.is_empty() { "default" } else { "off" }
+        );
+        let (mut kept, pj) = load_model(&id, &model, true, true, Compiler::Xla, passes);
+        assert_eq!(pj["kept"], json!(["P.k", "P.m"]));
+        let mut these = Vec::new();
+        let mut other = kept.problem.p.clone();
+        let c = kept
+            .problem
+            .param_names
+            .iter()
+            .position(|n| n == "P.c")
+            .unwrap();
+        other[c] = 0.25;
+        for p in [kept.problem.p.clone(), other] {
+            let r = run(&mut plain, StepBackend::Host, &p).unwrap();
+            let replays = host_replays();
+            let a = run(&mut kept, StepBackend::XlaStep, &p)
+                .unwrap_or_else(|e| panic!("xla_step, {id}: {e}"));
+            assert_eq!(host_replays(), replays, "a call was replayed on the host");
+            same(&id, &r, &a, true);
+            these.push(a);
+        }
+        runs.push(these);
+    }
+    // The pass changes where the values are stored, never the values.
+    for (on, off) in runs[0].iter().zip(&runs[1]) {
+        same("state_layout on and off", on, off, false);
     }
 }

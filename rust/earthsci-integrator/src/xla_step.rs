@@ -1160,8 +1160,9 @@ mod lowered {
         /// Kept observeds it loads as forcing (spec/plan.md §6.12): `(offset
         /// in the kept document's output, length, offset in its forcing
         /// input)`, computed in the step program from the parameters by
-        /// [`Self::kept_doc`] (spec/operator-interface.md §8.7).
-        pub kept: Vec<(usize, usize, usize)>,
+        /// [`Self::kept_doc`] (spec/operator-interface.md §8.7), with the
+        /// shape the fragment reads it row-major over, if it does.
+        pub kept: Vec<(usize, usize, usize, Option<Vec<i64>>)>,
         /// The plan's kept document, every state bound to the zero slot.
         pub kept_doc: Option<Arc<OpLowering>>,
     }
@@ -1278,13 +1279,30 @@ mod lowered {
             let ph = placeholder(b)?;
             let zero = zero_slot(b, kd)?;
             let blocks = emit_slots(b, kd, vec![ph.clone(), ph, zero], None, p, t)?;
-            for &(ko, n, fo) in &op.kept {
-                let v = du_region(b, &blocks, ko, n)?;
+            for (ko, n, fo, shape) in &op.kept {
+                let (ko, n, fo) = (*ko, *n, *fo);
+                let mut v = du_region(b, &blocks, ko, n)?;
+                if let Some(shape) = shape {
+                    v = row_major(v, shape, n)?;
+                }
                 let at = b.c0(fo as i32).map_err(xe)?;
                 f = f.dynamic_update_slice(&v, &[at]).map_err(xe)?;
             }
         }
         Ok(Some(f))
+    }
+
+    /// The column-major values `v` (`len` of them) over the box `shape`, in
+    /// row-major order.
+    fn row_major(v: XlaOp, shape: &[i64], len: usize) -> Result<XlaOp, String> {
+        // Reshape the column-major vector as a row-major array with
+        // reversed axes, then restore the document's axis order.
+        let reversed_shape: Vec<_> = shape.iter().rev().copied().collect();
+        let reversed_axes: Vec<_> = (0..shape.len() as i64).rev().collect();
+        v.reshape(&reversed_shape)
+            .and_then(|v| v.transpose(&reversed_axes))
+            .and_then(|v| v.reshape(&[len as i64]))
+            .map_err(xe)
     }
 
     /// `f` with each held array placed from `src` in the fragment's order.
@@ -1299,15 +1317,7 @@ mod lowered {
                 .slice_in_dim1(piece.src as i64, (piece.src + piece.len) as i64, 0)
                 .map_err(xe)?;
             if let Some(shape) = &piece.row_major_shape {
-                // Reshape the column-major vector as a row-major array with
-                // reversed axes, then restore the document's axis order.
-                let reversed_shape: Vec<_> = shape.iter().rev().copied().collect();
-                let reversed_axes: Vec<_> = (0..shape.len() as i64).rev().collect();
-                v = v
-                    .reshape(&reversed_shape)
-                    .and_then(|v| v.transpose(&reversed_axes))
-                    .and_then(|v| v.reshape(&[piece.len as i64]))
-                    .map_err(xe)?;
+                v = row_major(v, shape, piece.len)?;
             }
             let at = b.c0(piece.dst as i32).map_err(xe)?;
             f = f.dynamic_update_slice(&v, &[at]).map_err(xe)?;
