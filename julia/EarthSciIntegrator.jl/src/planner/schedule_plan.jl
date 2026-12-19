@@ -144,7 +144,8 @@ advances `op` alone with no operator frozen into it, a `solve` of `op` whose
 `unknowns` (all of `writes` when absent) are among `writes`, and an implicit
 split's fast stage. A `coupled` node, a leaf that also advances or freezes
 another operator, and an `implicit_after` entry read, or may read, other
-columns. Uses that read no Jacobian (an explicit split's stages, a `frozen`
+columns, and so does a node of a kind this walk does not list that names
+`op`. Uses that read no Jacobian (an explicit split's stages, a `frozen`
 list) do not count; `false` when no use reads it. `node` is the run
 config's schedule as written (the Rust planner's `schedule::own_columns_only`).
 """
@@ -176,8 +177,18 @@ function _own_column_uses(node, op::String, writes::Set{String})
     for k in ("subcycle", "every")
         haskey(node, k) && return _own_column_uses(node[k], op, writes)
     end
-    return nothing
+    # A leaf, coupled node, solve or map that does not advance the operator
+    # reads no Jacobian of it (a `frozen` list reads its right-hand side).
+    any(k -> haskey(node, k), ("leaf", "coupled", "solve", "map")) && return nothing
+    # A node of a kind this walk does not list that names the operator
+    # anywhere: its use is not known, so it may read every column.
+    return _names_anywhere(node, op) ? false : nothing
 end
+
+_names_anywhere(v::AbstractString, op) = v == op
+_names_anywhere(v::AbstractVector, op) = any(x -> _names_anywhere(x, op), v)
+_names_anywhere(v::AbstractDict, op) = any(x -> _names_anywhere(x, op), values(v))
+_names_anywhere(v, op) = false
 
 function frozen_refs(n::SNode)
     refs = Tuple{String, String}[]

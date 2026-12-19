@@ -1193,7 +1193,8 @@ pub fn jacobian_use(node: &Value, op: &str) -> Option<JacobianUse> {
 /// a `solve` of `op` whose `unknowns` (all of `writes` when absent) are
 /// among `writes`, and an implicit split's fast stage. A `coupled` node, a
 /// leaf that also advances or freezes another operator, and an
-/// `implicit_after` entry read, or may read, other columns. Uses that read
+/// `implicit_after` entry read, or may read, other columns, and so does a
+/// node of a kind this walk does not list that names `op`. Uses that read
 /// no Jacobian (an explicit split's stages, a `frozen` list) do not count;
 /// `false` when no use reads it. Accepts the written or resolved schedule,
 /// as [`jacobian_use`] does.
@@ -1243,9 +1244,30 @@ fn own_column_uses(node: &Value, op: &str, writes: &[String]) -> Option<bool> {
             .collect();
         return (!uses.is_empty()).then(|| uses.iter().all(|&u| u));
     }
-    node.get("subcycle")
-        .or_else(|| node.get("every"))
-        .and_then(|c| own_column_uses(c, op, writes))
+    if let Some(c) = node.get("subcycle").or_else(|| node.get("every")) {
+        return own_column_uses(c, op, writes);
+    }
+    // A leaf, coupled node, solve or map that does not advance the operator
+    // reads no Jacobian of it (a `frozen` list reads its right-hand side).
+    if ["leaf", "coupled", "solve", "map"]
+        .iter()
+        .any(|k| node.get(*k).is_some())
+    {
+        return None;
+    }
+    // A node of a kind this walk does not list that names the operator
+    // anywhere: its use is not known, so it may read every column.
+    names_anywhere(node, op).then_some(false)
+}
+
+/// Whether `op` is a string anywhere in `v`.
+fn names_anywhere(v: &Value, op: &str) -> bool {
+    match v {
+        Value::String(s) => s == op,
+        Value::Array(a) => a.iter().any(|x| names_anywhere(x, op)),
+        Value::Object(o) => o.values().any(|x| names_anywhere(x, op)),
+        _ => false,
+    }
 }
 
 impl JacobianUse {
@@ -2942,6 +2964,15 @@ mod split_derivative_tests {
         assert!(own_columns_only(&split, "s", &w(&["u"])));
         let after = json!({"split_explicit":{"slow":"s","fast":"f","implicit_after":[{"op":"g"}]}});
         assert!(!own_columns_only(&after, "g", &w(&["u"])));
+        // a node of a kind the walk does not list keeps the full document
+        // when it names the operator, and is no use of another
+        let unknown = json!({"sequence":[{"leaf":"a"},{"future_kind":{"ops":["a"]}}]});
+        assert!(!own_columns_only(&unknown, "a", &w(&["u"])));
+        let other = json!({"sequence":[{"leaf":"a"},{"future_kind":{"ops":["b"]}}]});
+        assert!(own_columns_only(&other, "a", &w(&["u"])));
+        // a leaf that only freezes the operator reads no Jacobian of it
+        let frozen_only = json!({"sequence":[{"leaf":"a"},{"leaf":"b","frozen":["a"]}]});
+        assert!(own_columns_only(&frozen_only, "a", &w(&["u"])));
     }
 }
 

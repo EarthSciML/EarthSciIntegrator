@@ -160,6 +160,14 @@ fn mixed_shapes_doc() -> Value {
 /// sequence, in the work directory `name`: the plan's directory, its
 /// resolved leaves and its step.
 fn mixed_shapes_plan(name: &str) -> (std::path::PathBuf, Vec<Value>, Value) {
+    mixed_shapes_plan_with(name, None)
+}
+
+/// [`mixed_shapes_plan`], planned with `adjoint` in the run config.
+fn mixed_shapes_plan_with(
+    name: &str,
+    adjoint: Option<Value>,
+) -> (std::path::PathBuf, Vec<Value>, Value) {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
@@ -183,6 +191,10 @@ fn mixed_shapes_plan(name: &str) -> (std::path::PathBuf, Vec<Value>, Value) {
         ]},
         "step": {"dt": 0.25},
     });
+    let mut rc = rc;
+    if let Some(a) = adjoint {
+        rc["adjoint"] = a;
+    }
     let rc_path = dir.join("mixed_shapes.run.json");
     std::fs::write(&rc_path, serde_json::to_vec_pretty(&rc).unwrap()).unwrap();
     let plan_dir = dir.join("mixed_shapes.plan");
@@ -321,6 +333,27 @@ fn adjoint_through_a_planned_leaf() {
     );
     match refused {
         Err(Error::Config(m)) => assert_eq!(m, "leaf root.2: operator push does not provide vjp_u"),
+        Err(e) => panic!("{e}"),
+        Ok(_) => panic!("an adjoint through a leaf that reads its constants was accepted"),
+    }
+    // Planned with the adjoint, push keeps its full Jacobian document, and
+    // the adjoint through its leaf is refused because the leaf reads Z as a
+    // constant.
+    let w_final = json!({"functional": {"sum": "Box.W", "over": "final"}, "wrt": ["u0"]});
+    let (adj_dir, adj_leaves, adj_step) =
+        mixed_shapes_plan_with("leaf_state_m2_adjoint_planned", Some(w_final.clone()));
+    let refused = RunSpec::with_problem(
+        problem_of(&adj_dir),
+        &mixed_rc(adj_leaves[2].clone(), &adj_step, Some(w_final)),
+        (0.0, 1.0),
+        None,
+    );
+    match refused {
+        Err(Error::Unimplemented(m)) => assert_eq!(
+            m,
+            "leaf root.2: operator push may read states the leaf does not advance; the adjoint \
+             of a leaf through its constants is not implemented (operator-interface.md §1)"
+        ),
         Err(e) => panic!("{e}"),
         Ok(_) => panic!("an adjoint through a leaf that reads its constants was accepted"),
     }

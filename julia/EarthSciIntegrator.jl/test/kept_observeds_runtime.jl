@@ -182,6 +182,51 @@ end
     @test r1.outputs == r0.outputs
 end
 
+# A kept observed read by an operator whose Jacobian document is restricted
+# to its own columns (spec/plan.md §6.2, D254): `dv` reads `Params.m` and
+# `U.u`, and each leaf advances one operator, so `dv` has a `split_jacobian`
+# document, which, as every Jacobian document, computes its observeds; its
+# right-hand side reads `Params.m` as data. The plan with the pass gives the
+# bits of the plan without it. The Rust counterpart is
+# `a_restricted_jacobian_reads_a_kept_observed`.
+@testset "a restricted Jacobian reads a kept observed (D250, D254)" begin
+    MP = EarthSciIntegrator
+    fx = joinpath(PFIX, "kept_observeds")
+    model = JSON.parsefile(joinpath(fx, "model.esm"))
+    model["models"]["V"]["equations"][1]["rhs"] = Dict(
+        "op" => "-", "args" => Any[
+            Dict("op" => "-", "args" => Any["Params.k", Dict("op" => "*", "args" => Any["Params.g", "v"])]),
+            Dict("op" => "*", "args" => Any["Params.m", "U.u"]),
+        ]
+    )
+    cfg = JSON.parsefile(joinpath(fx, "shared.run.json"))
+    for node in cfg["schedule"]["sequence"]
+        haskey(node, "leaf") || continue
+        node["alg"] = "ROS2"
+        node["linsolve"] = "dense_lu"
+    end
+    runs = map((true, false)) do on
+        dir = mktempdir()
+        write(joinpath(dir, "model.esm"), JSON.json(model))
+        c = deepcopy(cfg)
+        c["model"] = "model.esm"
+        c["passes"] = Dict("kept_observeds" => on)
+        write(joinpath(dir, "case.run.json"), JSON.json(c))
+        out = joinpath(dir, "plan")
+        MP.write_plan(MP.plan(joinpath(dir, "case.run.json")), out)
+        derived = joinpath(out, "derived")
+        @test isfile(joinpath(derived, "dv.split_jacobian.esm"))
+        @test !isfile(joinpath(derived, "dv.jacobian.esm"))
+        @test !occursin("esm_integrator_kept", read(joinpath(derived, "dv.split_jacobian.esm"), String))
+        @test occursin("esm_integrator_kept", read(joinpath(derived, "dv.rhs.esm"), String)) == on
+        run, _ = MP.build_plan_run(out)
+        MP.forward!(run; history = true)
+        (get(JSON.parsefile(joinpath(out, "plan.json")), "kept", nothing), run)
+    end
+    @test runs[1][1] == ["Params.k", "Params.m"] && runs[2][1] === nothing
+    @test runs[1][2].outputs == runs[2][2].outputs
+end
+
 @testset "serve mode evaluates the kept values once per change (D250)" begin
     MP = EarthSciIntegrator
     faq(expr) = Dict("op" => "faq", "output_idx" => ["i"], "args" => Any[], "ranges" => Dict("i" => Dict("from" => "k")), "expr" => expr)

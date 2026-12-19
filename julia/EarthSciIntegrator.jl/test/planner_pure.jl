@@ -331,4 +331,27 @@ using EarthSciIntegrator: BandEntry, ecma_number, jcs, schema_errors, run_config
         @test amb(3, [[1, 2], [1, 2], [3]], [1, 2, 3], [false, false, true]) === nothing
         @test amb(3, [[1, 2], [1, 2], [3]], [1, 2, 3], [true, false, true]) == (1, [1, 2, 4, 5])
     end
+    # §6.2 (D254): the schedule uses that read only an operator's own columns.
+    @testset "own-column uses" begin
+        own(n, op, w) = EarthSciIntegrator.own_columns_only(n, op, w)
+        alone = Dict(
+            "sequence" => Any[
+                Dict("leaf" => ["a"]),
+                Dict("subcycle" => Dict("sequence" => Any[Dict("map" => "m"), Dict("leaf" => "a"), Dict("solve" => "r", "unknowns" => ["x", "y"])])),
+            ]
+        )
+        @test own(alone, "a", ["u"])
+        @test own(alone, "r", ["x", "y"])
+        @test !own(alone, "r", ["x"])
+        @test !own(alone, "absent", ["u"])
+        @test !own(Dict("sequence" => Any[Dict("leaf" => "a"), Dict("leaf" => ["a", "b"])]), "a", ["u"])
+        @test !own(Dict("leaf" => "a", "frozen" => ["b"]), "a", ["u"])
+        @test !own(Dict("sequence" => Any[Dict("leaf" => "a"), Dict("coupled" => ["a", "b"])]), "a", ["u"])
+        # A node of a kind the walk does not list keeps the full document when
+        # it names the operator, and is no use of another.
+        @test !own(Dict("sequence" => Any[Dict("leaf" => "a"), Dict("future_kind" => Dict("ops" => ["a"]))]), "a", ["u"])
+        @test own(Dict("sequence" => Any[Dict("leaf" => "a"), Dict("future_kind" => Dict("ops" => ["b"]))]), "a", ["u"])
+        # A leaf that only freezes the operator reads no Jacobian of it.
+        @test own(Dict("sequence" => Any[Dict("leaf" => "a"), Dict("leaf" => "b", "frozen" => ["a"])]), "a", ["u"])
+    end
 end

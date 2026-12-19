@@ -181,6 +181,45 @@ fn a_scale_param_recovery_with_kept_observeds() {
     assert_eq!(runs[0].1.outputs, runs[1].1.outputs);
 }
 
+/// A kept observed read by an operator whose Jacobian document is
+/// restricted to its own columns (spec/plan.md §6.2, D254): `dv` reads
+/// `Params.m` and `U.u`, and each leaf advances one operator, so `dv` has a
+/// `split_jacobian` document, which, as every Jacobian document, computes
+/// its observeds; its right-hand side reads `Params.m` as data. The plan
+/// with the pass gives the bits of the plan without it.
+#[test]
+fn a_restricted_jacobian_reads_a_kept_observed() {
+    let fx = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/conformance/plans/fixtures/kept_observeds");
+    let mut model: Value =
+        serde_json::from_slice(&std::fs::read(fx.join("model.esm")).unwrap()).unwrap();
+    model["models"]["V"]["equations"][0]["rhs"] = json!({"op": "-", "args": [
+        {"op": "-", "args": ["Params.k", {"op": "*", "args": ["Params.g", "v"]}]},
+        {"op": "*", "args": ["Params.m", "U.u"]}
+    ]});
+    let mut config: Value =
+        serde_json::from_slice(&std::fs::read(fx.join("shared.run.json")).unwrap()).unwrap();
+    for leaf in config["schedule"]["sequence"].as_array_mut().unwrap() {
+        if leaf.get("leaf").is_some() {
+            leaf["alg"] = json!("ROS2");
+            leaf["linsolve"] = json!("dense_lu");
+        }
+    }
+    let runs = both("restricted", &model, &config);
+    assert_eq!(runs[0].0, json!(["Params.k", "Params.m"]));
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("kept_observeds_runtime");
+    for on in [true, false] {
+        let derived = dir.join(format!("restricted_{on}/plan/derived"));
+        assert!(derived.join("dv.split_jacobian.esm").exists(), "{on}");
+        assert!(!derived.join("dv.jacobian.esm").exists(), "{on}");
+        let split = std::fs::read_to_string(derived.join("dv.split_jacobian.esm")).unwrap();
+        assert!(!split.contains("esm_integrator_kept"), "{on}");
+    }
+    let rhs = std::fs::read_to_string(dir.join("restricted_true/plan/derived/dv.rhs.esm")).unwrap();
+    assert!(rhs.contains("esm_integrator_kept"));
+    assert_eq!(runs[0].1.outputs, runs[1].1.outputs);
+}
+
 fn array_parameter_plan(id: &str) -> earthsci_integrator::planned::LoadedPlan<f64> {
     let model = json!({
         "esm": "2.1.0",
