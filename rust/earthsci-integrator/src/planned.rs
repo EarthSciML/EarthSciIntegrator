@@ -1969,6 +1969,12 @@ fn points_among(
 
 type JacobianEntry = (usize, usize, usize);
 
+/// Scan when the scope covers at least a quarter of the entries and the
+/// estimated heap work reaches the cost of a scan.
+fn scan_scoped_entries(all: usize, count: usize, groups: usize) -> bool {
+    count >= all.div_ceil(4) && groups > 1 && count.saturating_mul(groups.ilog2() as usize) >= all
+}
+
 /// Select the entries at these cells in point order. The cell buckets are
 /// disjoint and each is already in point order.
 fn entries_at_cells<'a>(
@@ -2001,6 +2007,19 @@ fn entries_at_cells<'a>(
     }
     if let [group] = groups.as_slice() {
         return Some(Cow::Owned(group.to_vec()));
+    }
+    if scan_scoped_entries(all.len(), count, groups.len()) {
+        // Every entry in a row belongs to the same cell. Reuse the set of
+        // seen cells to record their rows and scan in the original order.
+        seen.clear();
+        seen.extend(groups.into_iter().flatten().map(|&(_, row, _)| row));
+        let mut at = Vec::with_capacity(count);
+        at.extend(
+            all.iter()
+                .copied()
+                .filter(|&(_, row, _)| seen.contains(&row)),
+        );
+        return Some(Cow::Owned(at));
     }
     // Each bucket's first entry gives it a unique position in the merge.
     let mut next = BinaryHeap::from(groups.into_iter().map(Reverse).collect::<Vec<_>>());
@@ -6825,6 +6844,23 @@ mod tests {
         };
         let selected = entries_at_cells(&all, &index, &[2, 4]).unwrap();
         assert!(std::ptr::eq(selected.as_ref(), &all[..]));
+    }
+
+    #[test]
+    fn broad_partial_scope_scans_diagonal_entries_in_point_order() {
+        let all: Vec<_> = (0..128).map(|i| (i, i, i)).collect();
+        let index = crate::operator::CellEntries {
+            extents: vec![all.len()],
+            cells: all.iter().map(|&entry| (entry.1, vec![entry])).collect(),
+        };
+        // One entry per cell. The scope covers only half the entries and
+        // supplies its cells in reverse order, with one repeated cell.
+        let mut cells: Vec<_> = (1..=64).rev().collect();
+        cells.push(64);
+        assert!(scan_scoped_entries(all.len(), 64, 64));
+        let selected = entries_at_cells(&all, &index, &cells).unwrap();
+        assert_eq!(selected.as_ref(), &all[..64]);
+        assert!(!scan_scoped_entries(all.len(), 2, 2));
     }
 
     #[test]
