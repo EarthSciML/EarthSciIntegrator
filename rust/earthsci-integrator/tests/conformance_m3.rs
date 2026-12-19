@@ -10,7 +10,8 @@
 use earthsci_integrator::conformance::Outcome;
 use earthsci_integrator::conformance_m2::{write_result, Case, Check, RunResult};
 use earthsci_integrator::conformance_m3::{
-    bitwise_same, resume_and_concurrent_runs, run_plan_configured, scope_agreement, Variant,
+    bitwise_same, resume_and_concurrent_runs, run_plan_configured, scope_agreement, unit_counts,
+    Variant,
 };
 use earthsci_integrator::forcing::DataOptions;
 use earthsci_integrator::planned::load_plan_with;
@@ -263,11 +264,24 @@ fn lanes_equal_the_whole_domain_program() {
         // and scope-agreement tests still use the full conformance interval.
         c["tspan"] = json!([85800.0, 87300.0]);
         c["saveat"] = json!([86400.0, 87300.0]);
-        let lanes = run(&c, v, "lanes");
-        let whole = run_as(&c, v, "whole", true);
-        if let Err(e) = bitwise_same(&lanes, &whole) {
-            panic!("{id}: lane programs differ from the whole-domain program: {e}");
+        let spec = run_spec(&c, v, "lanes-whole");
+        let u0 = spec.u0();
+        let forward = |mode| {
+            spec.forward_with_history(&u0, &spec.problem.p)
+                .unwrap_or_else(|e| panic!("{id} ({mode}): {e}"))
+        };
+        let lanes = forward("lanes");
+        spec.set_whole_state_units(true);
+        let whole = forward("whole");
+        assert_eq!(lanes.outputs.len(), whole.outputs.len(), "{id}");
+        for ((ta, ua), (tb, ub)) in lanes.outputs.iter().zip(&whole.outputs) {
+            assert_eq!(ta.to_bits(), tb.to_bits(), "{id}: output time");
+            assert_eq!(ua.len(), ub.len(), "{id}: state size at {ta}");
+            for (j, (a, b)) in ua.iter().zip(ub).enumerate() {
+                assert_eq!(a.to_bits(), b.to_bits(), "{id}: state {j} at {ta}");
+            }
         }
+        assert_eq!(unit_counts(&lanes.tape), unit_counts(&whole.tape), "{id}");
     }
 }
 
