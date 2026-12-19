@@ -8322,22 +8322,37 @@ mod tests {
         let base = timeline.at(0.0);
         let _scope = ParamScope::enter(&p);
         let set = |values: &[f64]| {
-            let update = timeline.prepare_array_parameter("M.a", values).unwrap().unwrap();
+            let update = timeline
+                .prepare_array_parameter("M.a", values)
+                .unwrap()
+                .unwrap();
             timeline.apply_array_parameters([update]);
         };
-        assert_eq!(inputs.forcing_set(&prog, base, &p).unwrap().buffer(0), [1.0, 2.0]);
+        assert_eq!(
+            inputs.forcing_set(&prog, base, &p).unwrap().buffer(0),
+            [1.0, 2.0]
+        );
         set(&[3.0, 4.0]);
-        assert_eq!(inputs.forcing_set(&prog, base, &p).unwrap().buffer(0), [3.0, 4.0]);
+        assert_eq!(
+            inputs.forcing_set(&prog, base, &p).unwrap().buffer(0),
+            [3.0, 4.0]
+        );
         set(&[5.0, 6.0]);
-        assert_eq!(inputs.forcing_set(&prog, base, &p).unwrap().buffer(0), [5.0, 6.0]);
+        assert_eq!(
+            inputs.forcing_set(&prog, base, &p).unwrap().buffer(0),
+            [5.0, 6.0]
+        );
         set(&[3.0, 4.0]);
-        assert_eq!(inputs.forcing_set(&prog, base, &p).unwrap().buffer(0), [3.0, 4.0]);
+        assert_eq!(
+            inputs.forcing_set(&prog, base, &p).unwrap().buffer(0),
+            [3.0, 4.0]
+        );
     }
 
     #[test]
     fn scoped_forcing_sets_reuse_the_base_with_fresh_invariants() {
         use earthsci_integrator_planner::astdiff::AstDiffBands;
-        use earthsci_integrator_planner::{Options, plan_in_memory};
+        use earthsci_integrator_planner::{plan_in_memory, Options};
 
         let plan = plan_in_memory(
             "state_bound.run.json",
