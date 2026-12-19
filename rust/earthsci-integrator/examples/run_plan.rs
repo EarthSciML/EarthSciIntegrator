@@ -26,6 +26,20 @@
 //! or `xla`, which needs this crate's `xla` feature (and its prebuilt
 //! `xla_extension`). The host stepper runs either; a document the named
 //! compiler cannot build is a load error, never another compiler's.
+//! `--passes <name>=on|off,...` switches EarthSciAST's optimization passes
+//! for every document of the plan ([`DataOptions::passes`], D249), by this
+//! binding's names (`earthsci_ast::optimization_passes`): a backend pass
+//! (`fuse`, say) changes no result; a document pass that may change the
+//! last bits, switched from its default, makes the run a measuring run,
+//! which standard error says. Refused: a name EarthSciAST does not know, a
+//! pass of a backend the run's compiler does not use (`fuse`, a tape pass,
+//! with `--compiler xla`), and a pass of the planner (`kept_observeds`),
+//! which the run config switches before the plan is made
+//! ([`earthsci_integrator::passes::parse_switches`]).
+//! `--pass-summary` prints, after the runs, per pass whether it is on, the
+//! number of builds (programs, and Problems built for no program) it ran
+//! in and its total count of changes ([`LoadedPlan::passes`]), to standard
+//! error.
 //!
 //! `--serve` loads the plan once and runs it once per line of standard
 //! input (D218), each line a JSON object `{"values": {name: value, ...},
@@ -51,7 +65,7 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 fn main() {
-    let usage = "usage: run_plan [--model <path>] [--cache-dir <dir>] [--url <source>=<template>]... [--json <file>] [--history] [--threads <n>] [--compiler native|xla] [--lanes <n>] [--pooled-lanes] [--lockstep-nodes] [--min-lockstep-lanes <n>] [--serve] <plan dir> <variable>...";
+    let usage = "usage: run_plan [--model <path>] [--cache-dir <dir>] [--url <source>=<template>]... [--json <file>] [--history] [--threads <n>] [--compiler native|xla] [--passes <name>=on|off,...] [--pass-summary] [--lanes <n>] [--pooled-lanes] [--lockstep-nodes] [--min-lockstep-lanes <n>] [--serve] <plan dir> <variable>...";
     let mut json_out: Option<PathBuf> = None;
     let mut data = DataOptions::default();
     let mut history = false;
@@ -61,6 +75,8 @@ fn main() {
     let mut nodes = false;
     let mut min_lockstep: Option<usize> = None;
     let mut serve = false;
+    let mut pass_summary = false;
+    let mut passes: Option<String> = None;
     let mut rest = Vec::new();
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
@@ -76,6 +92,8 @@ fn main() {
                     earthsci_ast::Compiler::parse_named(&name).unwrap_or_else(|e| panic!("{e}"));
                 data.compiler = Some(c);
             }
+            "--passes" => passes = Some(args.next().expect(usage)),
+            "--pass-summary" => pass_summary = true,
             "--lanes" => lanes = Some(args.next().and_then(|n| n.parse().ok()).expect(usage)),
             "--pooled-lanes" => pooled = true,
             "--lockstep-nodes" => nodes = true,
@@ -90,6 +108,10 @@ fn main() {
             }
             _ => rest.push(a),
         }
+    }
+    if let Some(text) = passes {
+        let compiler = data.compiler.unwrap_or(earthsci_ast::Compiler::Native);
+        data.passes = parse_passes(&text, compiler).unwrap_or_else(|e| panic!("{e}"));
     }
     let mut rest = rest.into_iter();
     let dir = PathBuf::from(rest.next().expect(usage));
@@ -114,6 +136,8 @@ fn main() {
         let lp =
             load_plan_with_array_inputs::<f64>(&dir, &data).unwrap_or_else(|e| panic!("load: {e}"));
         eprintln!("load {:.2} s", t0.elapsed().as_secs_f64());
+        report_passes(&lp, &data);
+        let tally = lp.passes.clone();
         serve_runs(
             lp,
             threads,
@@ -123,9 +147,14 @@ fn main() {
             std::io::stdin().lock(),
             (std::io::stdout(), std::io::stderr()),
         );
+        if pass_summary {
+            eprint!("{}", tally.summary());
+        }
         return;
     }
     let lp = load_plan_with::<f64>(&dir, &data).unwrap_or_else(|e| panic!("load: {e}"));
+    report_passes(&lp, &data);
+    let tally = lp.passes.clone();
     let dofs = lp.state_dofs.clone();
     let mut spec = RunSpec::with_problem(lp.problem, &lp.run_config, lp.tspan, None)
         .unwrap_or_else(|e| panic!("run spec: {e}"));
@@ -151,6 +180,9 @@ fn main() {
             panic!("forward: {e}")
         }
     };
+    if pass_summary {
+        eprint!("{}", tally.summary());
+    }
     let u = run.final_state();
     for v in &vars {
         let x: Vec<f64> = dofs[v].iter().map(|&j| u[j]).collect();
@@ -172,6 +204,37 @@ fn main() {
     let (jf, jr) = earthsci_integrator::leaf::jacobian_reuse_stats();
     if jf + jr > 0 {
         println!("trial Jacobians: {jf} formed, {jr} reused");
+    }
+}
+
+/// The switches of `--passes <text>` for a run whose programs `compiler`
+/// builds: EarthSciAST's text form, refused, with the option named, where
+/// [`earthsci_integrator::passes::parse_switches`] refuses it (a planner
+/// pass, an unknown name, a part that is not `name=on` or `name=off`, a
+/// pass of a backend the run does not use), never ignored (D249).
+fn parse_passes(
+    text: &str,
+    compiler: earthsci_ast::Compiler,
+) -> Result<earthsci_ast::PassSwitches, String> {
+    earthsci_integrator::passes::parse_switches(text, compiler)
+        .map_err(|e| format!("--passes {text}: {e}"))
+}
+
+/// Says on standard error which pass switches the run was loaded with, and
+/// that it is a measuring run when a pass that may change the last bits is
+/// off its default (D249). With `--pass-summary`, the summary of the passes
+/// over the plan's builds follows the runs, so that it holds the programs
+/// the first step finishes (a program's tiling).
+fn report_passes(lp: &LoadedPlan<f64>, data: &DataOptions) {
+    if data.passes != earthsci_ast::PassSwitches::DEFAULT {
+        eprintln!("passes {}", data.passes);
+    }
+    let measuring = lp.passes.summary().measuring();
+    if !measuring.is_empty() {
+        eprintln!(
+            "a measuring run: {} switched from EarthSciAST's default, so results may differ from the plan's in the last bits",
+            measuring.join(", ")
+        );
     }
 }
 
@@ -254,6 +317,26 @@ mod tests {
     use earthsci_integrator_planner::{astdiff::AstDiffBands, plan, Options};
     use serde_json::{json, Value};
     use std::path::Path;
+
+    /// `--passes` passes EarthSciAST's refusal of a name it does not know
+    /// on, naming the option, and takes this binding's names.
+    #[test]
+    fn passes_option_refuses_an_unknown_name() {
+        let native = earthsci_ast::Compiler::Native;
+        let e = parse_passes("fusion=off", native).unwrap_err();
+        assert!(
+            e.starts_with("--passes fusion=off: ")
+                && e.contains("no optimization pass is named `fusion`"),
+            "{e}"
+        );
+        // A Julia backend pass is not this binding's.
+        assert!(parse_passes("cadence_tiers=off", native).is_err());
+        // A planner pass is switched in the run config.
+        let e = parse_passes("kept_observeds=off", native).unwrap_err();
+        assert!(e.contains("run config"), "{e}");
+        let s = parse_passes("fuse=off, narrow=off", native).unwrap();
+        assert!(!s.is_on("fuse").unwrap() && !s.is_on("narrow").unwrap());
+    }
 
     #[test]
     fn resident_requests_use_retained_arrays_for_initial_equations() {

@@ -22,7 +22,7 @@
 //! `$CARGO_TARGET_TMPDIR/xla_step_m2`.
 #![cfg(feature = "xla")]
 
-use earthsci_ast::Compiler;
+use earthsci_ast::{Compiler, PassSwitches};
 use earthsci_integrator::forcing::DataOptions;
 use earthsci_integrator::planned::load_plan_with;
 use earthsci_integrator::schedule::{ForwardRun, RunSpec};
@@ -64,11 +64,21 @@ fn load(id: &str, mut rc: Value, model: Option<&Value>, tspan: (f64, f64)) -> Ru
     plan(&rc_path, &options, &AstDiffBands)
         .and_then(|p| p.write(&plan_dir))
         .unwrap_or_else(|e| panic!("planning {id}: {e}"));
+    load_compiled(id, &plan_dir, tspan, PassSwitches::default())
+}
+
+fn load_compiled(
+    id: &str,
+    plan_dir: &Path,
+    tspan: (f64, f64),
+    passes: PassSwitches,
+) -> RunSpec<f64> {
     let data = DataOptions {
         compiler: Some(Compiler::Xla),
+        passes,
         ..Default::default()
     };
-    let lp = load_plan_with::<f64>(&plan_dir, &data).unwrap_or_else(|e| panic!("{id}: {e}"));
+    let lp = load_plan_with::<f64>(plan_dir, &data).unwrap_or_else(|e| panic!("{id}: {e}"));
     let spec = RunSpec::<f64>::with_problem(lp.problem, &lp.run_config, tspan, None)
         .unwrap_or_else(|e| panic!("{id}: {e}"));
     assert_eq!(
@@ -226,6 +236,46 @@ fn column_split_theta() {
         "the fast leaf's block reduction"
     );
     check("column.theta", spec);
+}
+
+#[test]
+fn column_split_theta_with_row_major_held_forcing() {
+    let mut model = column_model();
+    // Vary the held coefficient along both axes so a misplaced value
+    // changes the Jacobian and the fast implicit step.
+    model["models"]["Col"]["variables"]["kz_held"] =
+        json!({"type": "unknown", "shape": ["x", "lev"]});
+    let equations = model["models"]["Col"]["equations"].as_array_mut().unwrap();
+    for value in equations[0]["rhs"]["args"][0]["values"]
+        .as_array_mut()
+        .unwrap()
+    {
+        // The read of B gives the full Jacobian a column outside the fast
+        // operator's writes, so the planner emits an own-state split Jacobian.
+        value["expr"]["args"][0] = json!({"op": "+", "args": [
+            {"op": "index", "args": ["Col.kz_held", "i", "k"]},
+            {"op": "index", "args": ["Col.B", "i", "k"]}
+        ]});
+    }
+    equations.push(json!({"lhs": "kz_held", "rhs": {
+        "op": "faq", "args": [], "output_idx": ["i", "k"],
+        "ranges": {"i": {"from": "x"}, "k": {"from": "lev"}},
+        "expr": {"op": "+", "args": ["Col.kz", "i", {"op":"*", "args":[2, "k"]}]}
+    }}));
+    let node = json!({"slow": ["horizontal", "chemistry"], "fast": ["vertical"],
+        "alg": "WRF_RK3", "substeps": 4, "fast_alg": fast_alg("implicit"),
+        "hold": ["Col.kz_held"]});
+    let id = "column.held_row_major";
+    let tspan = (0.0, 0.1);
+    let default = load(id, column_rc(node), Some(&model), tspan);
+    let plan_dir = work().join(id).join("plan");
+    assert!(plan_dir
+        .join("derived/vertical.split_jacobian.esm")
+        .is_file());
+    check(id, default);
+    let switches = PassSwitches::parse("state_layout=off").unwrap();
+    let spec = load_compiled(id, &plan_dir, tspan, switches);
+    check(id, spec);
 }
 
 /// A θ-step the host would solve differently raises the program's fault
