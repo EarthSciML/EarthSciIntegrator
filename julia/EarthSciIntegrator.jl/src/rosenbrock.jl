@@ -446,7 +446,7 @@ and the unchanged state; the caller distinguishes it by `singular`.
 """
 function rosenbrock_step(
         m::RosenbrockMethod, ctx::RosenbrockContext, u, p, t, h, k1, adaptive::Bool, tol; tk1 = t,
-        ψ = nothing, estimate::Bool = adaptive, workspace = nothing
+        ψ = nothing, estimate::Bool = adaptive, workspace = nothing, end_value::Bool = true
     )
     st = rosenbrock_stages(m, ctx, u, p, t, h, k1; tk1, workspace)
     if st.singular
@@ -457,8 +457,9 @@ function rosenbrock_step(
     u1 = st.u1
     E = NaN
     fsal = nothing
-    if m.form === :rosenbrock23
-        # f(u_{n+1}, tₙ + h): the error estimate's f₂ and the next step's f₀ (§3.3).
+    if m.form === :rosenbrock23 && (estimate || end_value)
+        # f(u_{n+1}, tₙ + h): the error estimate's f₂ and the next step's f₀
+        # (§3.3); not evaluated when neither can use it (D263).
         f2 = zeros(eltype(u1), length(u1))
         rhs!(ctx.ops, f2, u1, p, t + h)
         nf += 1
