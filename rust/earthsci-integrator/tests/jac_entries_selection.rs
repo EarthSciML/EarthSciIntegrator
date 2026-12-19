@@ -155,6 +155,8 @@ fn a_cell_scope_visits_only_its_cells_entries() {
     let selection = EntrySelection::default();
     for cells in [
         vec![2],
+        vec![2, 2],
+        vec![4, 2, 4, 2],
         vec![1, 4],
         vec![4, 3, 1],
         vec![1, 2, 3, 4],
