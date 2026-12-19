@@ -1105,6 +1105,16 @@ impl SolveMethod {
                 recover.push(Recover::Method(mm.clone()));
             }
         }
+        // D246: static_block_lu factors a leaf's W; a solve node's blocks
+        // are factored by block_lu, sparse_block_lu or dense_lu.
+        if m.get("linsolve").is_some_and(|l| {
+            l.as_str() == Some("static_block_lu") || l.get("static_block_lu").is_some()
+        }) {
+            return Err(Error::Unimplemented(
+                "solve: linsolve static_block_lu factors a leaf's W only (spec/methods.md §4.2, D246)"
+                    .into(),
+            ));
+        }
         Ok(SolveMethod {
             kind: if ptc.is_some() {
                 MethodKind::Ptc

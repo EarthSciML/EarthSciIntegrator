@@ -52,6 +52,7 @@ struct BlockRosenbrockWorkspace
     error::Vector{Float64}
     row_scales::Vector{Float64}
     row_ranges::Vector{Tuple{Float64, Float64}}
+    static_factors::Vector{Float64}   # `static_block_lu`'s factors (D246)
 end
 
 # A forward block solve owns its workspace until the leaf returns. Tangent
@@ -63,13 +64,18 @@ scale_stage(x, σ, ::Nothing) = x .* σ
 scale_stage(x, σ, ::BlockRosenbrockWorkspace) = (x .*= σ)
 stage_solve!(F, x, ::Nothing) = lu_solve(F, x)
 stage_solve!(F::Union{BlockLU, CellBlockLU}, x, ws::BlockRosenbrockWorkspace) = lu_solve!(F, x; scratch = ws.solve_rhs)
+stage_solve!(F::StaticBlockLU, x, ::BlockRosenbrockWorkspace) = lu_solve!(F, x)
 
 # A forward workspace's Jacobian and factors of W, cleared (block_diagonal
 # storage, or cell_block storage, D179).
-function workspace_jacobian(s::BlockDiagonalStructure, workspace)
+function workspace_jacobian(s::BlockDiagonalStructure, workspace, pattern)
+    if pattern !== nothing
+        data = fill!(resize!(workspace.jacobian, s.ncells * length(pattern)), 0.0)
+        return StaticBlockJacobian(s.ncells, pattern, data)
+    end
     return BlockJacobian(s.ncells, s.n, fill!(resize!(workspace.jacobian, s.ncells * s.n^2), 0.0))
 end
-function workspace_jacobian(s::CellBlockStructure, workspace)
+function workspace_jacobian(s::CellBlockStructure, workspace, pattern)
     return CellBlockJacobian{Float64}(s, fill!(resize!(workspace.jacobian, storage_length(s)), 0.0))
 end
 function workspace_factor(J::BlockJacobian, α, ctx, workspace)
@@ -79,6 +85,9 @@ function workspace_factor(J::BlockJacobian, α, ctx, workspace)
         original_buffer = workspace.original_matrix, row_scales = workspace.row_scales, row_ranges = workspace.row_ranges,
     )
 end
+workspace_factor(J::StaticBlockJacobian, α, ctx, workspace) =
+    lu_factor_static(J, α; mass = ctx.mass, factors = workspace.static_factors)
+
 function workspace_factor(J::CellBlockJacobian, α, ctx, workspace)
     W = CellBlockJacobian{Float64}(J.s, resize!(workspace.iteration_matrix, length(J.data)))
     return lu_factor!(form_W!(W, J, α, ctx.mass), ctx.ls.pivot, workspace.permutation; original_buffer = workspace.original_matrix)
@@ -104,7 +113,7 @@ struct RosenbrockMethod <: AbstractMethod
 end
 
 new_workspace(::RosenbrockMethod) =
-    BlockRosenbrockWorkspace(Float64[], Float64[], Int[], ntuple(_ -> Float64[], 11)..., Tuple{Float64, Float64}[])
+    BlockRosenbrockWorkspace(Float64[], Float64[], Int[], ntuple(_ -> Float64[], 11)..., Tuple{Float64, Float64}[], Float64[])
 
 function RosenbrockMethod(tab::Tableau, workspaces = ForwardWorkspacePool{BlockRosenbrockWorkspace}())
     if tab.form === :rosenbrock23
@@ -244,13 +253,14 @@ end
 
 _jac_snapshot(J::DenseJacobian) = DenseJacobian(copy(J.A))
 _jac_snapshot(J::BlockJacobian) = BlockJacobian(J.ncells, J.n, copy(J.data))
+_jac_snapshot(J::StaticBlockJacobian) = StaticBlockJacobian(J.ncells, J.pattern, copy(J.data))
 _jac_snapshot(J::BandedJacobian) = BandedJacobian(J.s, J.m, J.ld, copy(J.data))
 _jac_snapshot(J::CellBlockJacobian{T}) where {T} = CellBlockJacobian{T}(J.s, copy(J.data))
 _jac_snapshot(J::SparseBlockJacobian) = SparseBlockJacobian(J.structure, [copy(c) for c in J.columns])
 _jac_snapshot(J) = deepcopy(J)
 
 _jac_copy!(J::DenseJacobian, S::DenseJacobian) = copyto!(J.A, S.A)
-_jac_copy!(J::Union{BlockJacobian, BandedJacobian, CellBlockJacobian}, S) = copyto!(J.data, S.data)
+_jac_copy!(J::Union{BlockJacobian, StaticBlockJacobian, BandedJacobian, CellBlockJacobian}, S) = copyto!(J.data, S.data)
 function _jac_copy!(J::SparseBlockJacobian, S::SparseBlockJacobian)
     for (d, c) in zip(J.columns, S.columns)
         empty!(d)
@@ -270,7 +280,7 @@ function rosenbrock_linearization(m::RosenbrockMethod, ctx::RosenbrockContext, u
     N = length(u)
     # Operators add their entries into J. A workspace's is cleared even after
     # a rejected or singular step.
-    fresh() = workspace === nothing ? jacobian_storage(ctx.ls, ctx.structure, T, N) : workspace_jacobian(ctx.structure, workspace)
+    fresh() = workspace === nothing ? jacobian_storage(ctx.ls, ctx.structure, T, N) : workspace_jacobian(ctx.structure, workspace, ctx.ls.pattern)
     J = fresh()
     # D219: within a grouped trial, a Jacobian formed at the same point.
     reuse = _trial_reuse(u)
