@@ -84,7 +84,10 @@ using Test
     # document hashes are the plan's, so the edit is a stale plan unless
     # the hash is updated too.)
     bad = copied(on)
-    jp = joinpath(bad, "derived", "dy.jacobian.esm")
+    # (The split Jacobian, D257, when the plan has one: the document the
+    # runtime builds the operator's Jacobian from.)
+    jname = first(filter(n -> isfile(joinpath(bad, "derived", n)), ["dy.split_jacobian.esm", "dy.jacobian.esm"]))
+    jp = joinpath(bad, "derived", jname)
     rewrite(jp) do jd
         r = jd["models"]["R"]
         r["variables"]["q"] = Dict("type" => "unknown", "default" => 0.0)
@@ -93,11 +96,11 @@ using Test
         jd
     end
     rewrite(joinpath(bad, "plan.json")) do pj
-        pj["derived"]["derived/dy.jacobian.esm"]["sha256"] = bytes2hex(MP.sha256(read(jp)))
+        pj["derived"]["derived/$jname"]["sha256"] = bytes2hex(MP.sha256(read(jp)))
         pj
     end
     e = load_error(bad)
-    @test occursin("dy.jacobian.esm", e) && occursin("after the substitution", e)
+    @test occursin(jname, e) && occursin("after the substitution", e)
 
     # An operator with no held inputs whose right-hand side has an `ifelse`
     # locates its switching surfaces from it as written: it is not a reader.

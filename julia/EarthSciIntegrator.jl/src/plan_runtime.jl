@@ -2842,7 +2842,7 @@ function plan_problem(
     hdocs = Any[]
     for h in hspans
         hpath, _, hbytes = checked_rel(h.document, "the handed document")
-        hd = build_plan_document(hpath, h.node, tspan; json = String(hbytes), arrays)
+        hd = build_plan_document(hpath, h.node, tspan; builds, json = String(hbytes), arrays)
         push!(hdocs, observed_eval(h.node, "handed", hd, L, pnames))
     end
     for (rel, states) in bound_readers, (key, idx, sl) in states

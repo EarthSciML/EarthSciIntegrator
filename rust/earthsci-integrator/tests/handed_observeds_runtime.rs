@@ -178,7 +178,13 @@ fn a_differentiated_operator_never_reads_handed_values() {
     let base = planned("derivative", &run_config("handed"));
     let bad = tmp("derivative_bad");
     copy_dir(&base, &bad);
-    let jp = bad.join("derived/dy.jacobian.esm");
+    // (The split Jacobian, D257, when the plan has one: the document the
+    // runtime builds the operator's Jacobian from.)
+    let jname = ["dy.split_jacobian.esm", "dy.jacobian.esm"]
+        .into_iter()
+        .find(|n| bad.join("derived").join(n).exists())
+        .expect("dy's Jacobian document");
+    let jp = bad.join("derived").join(jname);
     let mut jd: Value = serde_json::from_slice(&std::fs::read(&jp).unwrap()).unwrap();
     let r = &mut jd["models"]["R"];
     r["variables"]["q"] = json!({"type": "unknown", "default": 0.0});
@@ -192,7 +198,7 @@ fn a_differentiated_operator_never_reads_handed_values() {
     std::fs::write(&jp, serde_json::to_vec(&jd).unwrap()).unwrap();
     let e = load_error(&bad);
     assert!(
-        e.contains("dy.jacobian.esm") && e.contains("after the substitution"),
+        e.contains(jname) && e.contains("after the substitution"),
         "{e}"
     );
 }
