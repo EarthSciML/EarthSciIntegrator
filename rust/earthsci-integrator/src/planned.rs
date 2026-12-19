@@ -17,10 +17,10 @@
 //! operators' writes ([`crate::leaf::Bound`]). Parameters are the flattened model's scalar
 //! parameters in code-point order of their names, at their defaults.
 
-use crate::config::{increment_element, increment_range, Node, RunConfig};
+use crate::config::{Node, RunConfig, increment_element, increment_range};
 use crate::forcing::{
-    plan_forcing, AverageScope, CarryScope, DataOptions, ForcingTimeline, HeldValues, ModelData,
-    PlanForcing, StartScope, StepScope, TrialHoldScope,
+    AverageScope, CarryScope, DataOptions, ForcingTimeline, HeldValues, ModelData, PlanForcing,
+    StartScope, StepScope, TrialHoldScope, plan_forcing,
 };
 use crate::operator::{
     Call, ColumnOver, ColumnVariables, JacOverScratch, MatrixStorage, MuPair, Operator, Structure,
@@ -34,12 +34,12 @@ use earthsci_ast::{
     TermOrigin,
 };
 use earthsci_integrator_planner::numeric::{
-    band_field, band_operators, band_scatter, CellProgram, CellScratch, Dofs, Forcing, Program,
+    CellProgram, CellScratch, Dofs, Forcing, Program, band_field, band_operators, band_scatter,
 };
 use earthsci_integrator_solvers::linalg::{
     ColumnAxis, ColumnLayout, ColumnVar, PreparedScatter, ReducedScatter, SparseBlockMatrix,
 };
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::cmp::Reverse;
@@ -1150,7 +1150,7 @@ type ResolvedScope = (Arc<ScopeCells>, Arc<[i32]>);
 
 /// A document's evaluations at cells, by cell sets; `None` for sets it has
 /// no cell program over.
-type ScopePrograms = Mutex<Vec<(Vec<String>, Option<Arc<ScopeCells>>)>>;
+type ScopePrograms = Mutex<Vec<(Arc<[String]>, Option<Arc<ScopeCells>>)>>;
 type RelaxPrograms = Mutex<Vec<(Vec<String>, Option<Arc<DocCells>>)>>;
 
 /// A document's evaluation at the cells of some sets (EarthSciAST's
@@ -1440,7 +1440,7 @@ impl HeldState {
                         Some((_, n)) => {
                             return Err(format!(
                                 "its lagged-values document's held state {o} has {n} elements, the held value {len}"
-                            ))
+                            ));
                         }
                         // A held observed the lagged ones do not read.
                         None => {}
@@ -1680,10 +1680,22 @@ impl Document {
     /// there is a scope and this document has a cell program over them.
     fn scope_cells(&self) -> Option<ResolvedScope> {
         let (sets, cells) = cell_scope()?;
+        self.cells_over(&sets).map(|c| (c, cells))
+    }
+
+    /// Whether the document has an evaluation at cells of `sets` (built
+    /// here when it is not yet, as inside a [`CellScope`] of the sets).
+    pub(crate) fn has_cells_over(&self, sets: &[String]) -> bool {
+        self.cells_over(sets).is_some()
+    }
+
+    /// The document's cell program over `sets`, built once.
+    fn cells_over(&self, sets: &[String]) -> Option<Arc<ScopeCells>> {
         let mut built = self.at_cells.lock().expect("cell programs");
         if let Some((_, c)) = built.iter().find(|(s, _)| s[..] == sets[..]) {
-            return c.clone().map(|c| (c, cells));
+            return c.clone();
         }
+        let sets: Arc<[String]> = Arc::from(sets);
         let c = self
             .prog
             .cell_program(&sets, SCOPE_CELL_CAPACITY)
@@ -1696,8 +1708,8 @@ impl Document {
                     lanes: std::sync::OnceLock::new(),
                 })
             });
-        built.push((sets.to_vec(), c.clone()));
-        c.map(|c| (c, cells))
+        built.push((sets, c.clone()));
+        c
     }
 
     /// Inside a [`CellScope`] where this document is evaluated at the
@@ -3006,6 +3018,19 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
     fn cell_axes(&self) -> Option<Option<Vec<String>>> {
         self.cell_axes.clone()
     }
+    fn residual_is_cell_local(&self, sets: &[String]) -> bool {
+        self.held.is_none() && self.switching.is_none() && self.rhs.has_cells_over(sets)
+    }
+    fn evaluates_at_cells(&self, sets: &[String]) -> bool {
+        // D256: the residual (right-hand-side) and Jacobian documents, as
+        // a solve evaluates them; a document with held inputs or switching
+        // surfaces is evaluated over the whole domain.
+        <Self as Operator<T>>::residual_is_cell_local(self, sets)
+            && self
+                .jacobian
+                .as_ref()
+                .is_none_or(|j| j.has_cells_over(sets))
+    }
     fn cells_over(&self, dofs: &[usize], axes: &[String]) -> Option<Vec<usize>> {
         // §8.3, D179: every state variable at `dofs` holding each cell axis
         // at one dimension, with the same extents along them. A variable
@@ -4141,7 +4166,7 @@ fn load_plan_from<T: Scalar>(
                 return Err(cfg(format!(
                     "operator {name}: its kind {} is not one a plan's runtime runs",
                     entry["kind"]
-                )))
+                )));
             }
         };
         let path_of = |kind: &str| -> Result<String, Error> {
@@ -4166,7 +4191,9 @@ fn load_plan_from<T: Scalar>(
                 || rhs_only
                 || docs.contains_key(&(name.clone(), "jacobian".to_string()))
             {
-                return Err(cfg(format!("operator {name}: split_jacobian requires an exclusively implicit split use and one Jacobian document")));
+                return Err(cfg(format!(
+                    "operator {name}: split_jacobian requires an exclusively implicit split use and one Jacobian document"
+                )));
             }
             Some(path.clone())
         } else if *role == Role::Frozen || rhs_only {
@@ -4289,7 +4316,7 @@ fn load_plan_from<T: Scalar>(
                     name,
                     &rhs_path,
                     "its states are not those of the other operators' documents",
-                ))
+                ));
             }
             Some(_) => {}
         }
@@ -4500,6 +4527,7 @@ fn load_plan_from<T: Scalar>(
             vjp: vec![],
             fvjp: vec![],
             relax_cells: None,
+            block_cells: None,
             elems: None,
         };
         let frozen_names: Vec<&str> = entry["frozen"]
@@ -4619,8 +4647,12 @@ fn load_plan_from<T: Scalar>(
                 info.fvjp.push(pr);
             }
         }
-        info.blocks = solve_blocks(&b.name, entry, &m.dofs, &doc, &info.names)
+        let blocks = solve_blocks(&b.name, entry, &m.dofs, &doc, &info.names)
             .map_err(|e| refuse(&b.name, &b.rhs_path, format!("its block structure: {e}")))?;
+        (info.blocks, info.block_cells) = match blocks {
+            Some((bs, cells)) => (Some(bs), cells),
+            None => (None, None),
+        };
         files.forget(&b.rhs_path);
         info.doc = Some(doc);
         algebraic.insert(b.name.clone(), info);
@@ -6933,6 +6965,16 @@ impl crate::algebraic::ProductEval for PlannedProduct {
     }
 }
 
+/// In a block_diagonal plan each block is at one index of the unknowns'
+/// common shape, if they all have the same shape.
+pub(crate) fn diagonal_block_axes(info: &crate::algebraic::AlgebraicInfo) -> Option<Vec<String>> {
+    let doc = info.doc.as_ref()?;
+    let mut names = info.extents.keys();
+    let shape = declared_shape(doc, names.next()?).ok()?;
+    (!shape.is_empty() && names.all(|z| declared_shape(doc, z).as_ref() == Ok(&shape)))
+        .then_some(shape)
+}
+
 /// The index sets of variable `name` as declared in a derived document.
 fn declared_shape(doc: &Value, name: &str) -> Result<Vec<String>, String> {
     let segs: Vec<&str> = name.split('.').collect();
@@ -6967,7 +7009,7 @@ fn solve_blocks(
     dofs: &Dofs,
     doc: &Value,
     names: &[String],
-) -> Result<Option<Vec<Vec<usize>>>, String> {
+) -> Result<Option<SolveBlocks>, String> {
     let _ = name;
     let blk = &entry["structure"]["block"];
     if blk.is_null() {
@@ -7056,12 +7098,25 @@ fn solve_blocks(
     if k != names.len() {
         return Err("the unknowns are not those of the plan entry".into());
     }
+    // Each block's cell on the cell axes, in their order (D256).
+    let cells = cell_axes.map(|ax| crate::algebraic::BlockCells {
+        sets: Arc::from(ax),
+        cells: groups
+            .keys()
+            .map(|k| k.iter().rev().map(|&i| i as i32).collect())
+            .collect(),
+        evaluable: false,
+    });
     let out: Vec<Vec<usize>> = groups.into_values().collect();
     if out.iter().any(|g| g.contains(&usize::MAX)) {
         return Err("a cell lacks an element of its block".into());
     }
-    Ok(Some(out))
+    Ok(Some((out, cells)))
 }
+
+/// A solve's blocks ([`solve_blocks`]) and, for a `cell_block` structure,
+/// their cells.
+type SolveBlocks = (Vec<Vec<usize>>, Option<crate::algebraic::BlockCells>);
 
 /// One operator from its plan entry and documents (§8.2, §8.3). `ncells` is
 /// the number of cells of the states' one shape, when they share one.
@@ -7437,7 +7492,7 @@ mod tests {
     fn subcycle_groups_share_relax_cell_programs() {
         use crate::schedule::{RunSpec, SNode};
         use earthsci_integrator_planner::astdiff::AstDiffBands;
-        use earthsci_integrator_planner::{plan_in_memory, Options};
+        use earthsci_integrator_planner::{Options, plan_in_memory};
 
         let mut config: Value = serde_json::from_str(include_str!(
             "../../../tests/conformance/plans/fixtures/box_relax_group/grouped.run.json"
@@ -7948,7 +8003,7 @@ mod tests {
     #[test]
     fn split_jacobian_promotes_stage_held_nested_arrays() {
         use earthsci_integrator_planner::astdiff::AstDiffBands;
-        use earthsci_integrator_planner::{plan_in_memory, Options};
+        use earthsci_integrator_planner::{Options, plan_in_memory};
 
         let state = json!({"type":"unknown","shape":["x"],"default":1.0});
         let dt = |name| json!({"op":"D","args":[name],"wrt":"t"});

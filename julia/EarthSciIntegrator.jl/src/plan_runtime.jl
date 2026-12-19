@@ -2275,6 +2275,20 @@ function plan_problem(
     # A frozen operator or an explicitly advanced split operator can omit
     # its Jacobian. Implicit split operators may provide only the own-state bands.
     root = build_snode(schedule, "root", "/schedule", false)
+    block_steps = Set{String}()
+    for node in allnodes(root)
+        if node.kind == "solve" && get(node.spec["method"], "step_scope", "") == "block"
+            push!(block_steps, node.spec["solve"])
+        elseif node.kind == "coupled"
+            init = get(node.spec, "initialize", nothing)
+            init === nothing && continue
+            get(init, "step_scope", "") == "block" || continue
+            ls = get(init, "linsolve", nothing)
+            ls isa AbstractDict && (haskey(ls, "block_lu") || haskey(ls, "sparse_block_lu")) || continue
+            alg = filter(n -> first_kind(n) == "residual", leaf_ops(node))
+            length(alg) == 1 && push!(block_steps, only(alg))
+        end
+    end
     fonly = frozen_only(root)
     split_only, implicit_split = split_jacobian_uses(
         root, name -> begin
@@ -2668,7 +2682,9 @@ function plan_problem(
         vj = haskey(entry, "vjp") ? Any[param_product(n, "vjp", entry, L, pnames, doc)] : Any[]
         fv = haskey(entry, "frozen_vjp") ?
             Any[param_product(n, "frozen_vjp", entry, canonical_layout(doc(n, "frozen_residual")), pnames, doc)] : Any[]
-        info = AlgebraicInfo(info.dofs, info.names, info.lower, info.upper, fz, solve_blocks(n, entry, L, resjson, info), resjson, ext, vj, fv)
+        blocks, axes = solve_blocks(n, entry, L, resjson, info)
+        independent = n in block_steps && blocks !== nothing && length(blocks) > 1 && residual_is_cell_local(ops[n], axes)
+        info = AlgebraicInfo(info.dofs, info.names, info.lower, info.upper, fz, blocks, resjson, ext, vj, fv, nothing, nothing, independent)
         algebraic[n] = info
     end
     # §6.8 (D132): the map operators and the limits.
@@ -2786,11 +2802,12 @@ A `cell_block` plan lists its elements (a variable and its indices along the
 axes inside the cell) and its cell axes; a `block_diagonal` plan has one
 element per variable, in its `ordering` of `vars`, and every axis is a cell
 axis. Elements of variables the operator only reads are left out. Blocks
-are in column-major order of their cells.
+are in column-major order of their cells. Return the blocks and the axes
+that identify their cells, or an empty axis list when these are unknown.
 """
 function solve_blocks(name, entry, L::DofLayout, docjson, info)
     st = entry["structure"]
-    haskey(st, "block") || return nothing
+    haskey(st, "block") || return nothing, String[]
     blk = st["block"]
     cellaxes, elems = if haskey(blk, "elements")
         String.(blk["cell_axes"]), Tuple{String, Vector{Int}}[(String(e[1]), Int.(e[2])) for e in blk["elements"]]
@@ -2805,8 +2822,9 @@ function solve_blocks(name, entry, L::DofLayout, docjson, info)
     bad(msg) = throw(ConfigError("operator '$name': its block structure: $msg"))
     groups = Dict{Vector{Int}, Vector{Int}}()
     k = 0
-    for z in unique(info.names)
-        shape = declared_shape(docjson, z, name)
+    unknowns = unique(info.names)
+    shapes = [declared_shape(docjson, z, name) for z in unknowns]
+    for (z, shape) in zip(unknowns, shapes)
         cd = cellaxes === nothing ? collect(eachindex(shape)) : Int[
                 something(findfirst(==(a), shape), 0) for a in cellaxes
             ]
@@ -2824,7 +2842,23 @@ function solve_blocks(name, entry, L::DofLayout, docjson, info)
     k == length(info.dofs) || bad("the unknowns are not those of the plan entry")
     out = Vector{Int}[groups[key] for key in sort!(collect(keys(groups)); by = reverse)]
     any(g -> any(==(0), g), out) && bad("a cell lacks an element of its block")
-    return out
+    # With block_diagonal the cell axes are the unknowns' common shape.
+    axes = cellaxes === nothing ?
+        (isempty(shapes) || !allequal(shapes) ? String[] : first(shapes)) : cellaxes
+    return out, axes
+end
+
+function residual_is_cell_local(op::PlannedOperator, axes)
+    isempty(axes) && return false
+    isdefined(EarthSciAST, :cell_program) || return false
+    (op.sw === nothing && op.held === nothing && op.rhs.held === nothing) || return false
+    try
+        EarthSciAST.cell_program(op.rhs.prog, axes; chunk = 1)
+        return true
+    catch err
+        err isa EarthSciAST.EarthSciASTError || rethrow()
+        return false
+    end
 end
 
 """

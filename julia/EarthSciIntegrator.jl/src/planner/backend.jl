@@ -1026,6 +1026,35 @@ function sparse_cell_blocks(a::OperatorArtifacts, axes, collect_pattern)
     return (; axes, names, vars, size, pattern)
 end
 
+"""
+    block_axes(a, blocks)
+
+The blocks of a solved operator as small as its coupling (§5.4, D256): the
+cell axes of `blocks` extended, in code-point order, by each further index set
+that every variable of the band list carries at one dimension and along which
+no band couples two elements, so that each block holds the elements of one
+index along it. The Jacobian pattern within a cell is then the same for every
+cell and falls into one connected part per index of the set, which a solve's
+linear solves and its convergence test take as blocks of their own.
+"""
+function block_axes(a::OperatorArtifacts, blocks)
+    candidates = nothing
+    for en in a.entries, name in (en.u, en.v)
+        variable = get(a.sv.variables, name, nothing)
+        (variable === nothing || variable.shape === nothing) && return blocks
+        shape = variable.shape
+        once = Set{String}(String(d) for d in shape if count(==(d), shape) == 1)
+        candidates = candidates === nothing ? once : intersect(candidates, once)
+    end
+    candidates === nothing && return blocks
+    for set in sort!(collect(candidates))
+        set in blocks.axes && continue
+        refined = sparse_cell_blocks(a, vcat(blocks.axes, set), true)
+        refined === nothing || (blocks = refined)
+    end
+    return blocks
+end
+
 # The leaves store each index's current Markowitz cost. Internal nodes
 # store the cheapest descendant, with ties resolved by natural index.
 function update_pivot_cost!(tree, at, value)
@@ -1118,7 +1147,7 @@ function coupling(op::PlanOperator, m::PlanModel, axes::Axes)
     return first(classify_bands(states, m.shapes, axes, m.sizes))
 end
 
-function operator_structure(b::DiffBackend, ctx, op::PlanOperator, frozen_only::Bool = false)
+function operator_structure(b::DiffBackend, ctx, op::PlanOperator, frozen_only::Bool = false, refine_blocks::Bool = is_algebraic(op))
     a = artifacts!(b, ctx, op; coefficients = !frozen_only)
     m, axes = ctx.model, ctx.axes
     if is_algebraic(op)
@@ -1137,6 +1166,8 @@ function operator_structure(b::DiffBackend, ctx, op::PlanOperator, frozen_only::
     if !frozen_only && !(cls in (:empty, :block_diagonal))
         cax = cell_axes(axes, a)
         cax === nothing || (blocks = sparse_cell_blocks(a, cax, cpl === :pointwise))
+        # §5.4, D256: a solved operator's blocks as small as its coupling.
+        blocks !== nothing && refine_blocks && cpl === :pointwise && (blocks = block_axes(a, blocks))
     end
     blocks === nothing || (cls = :cell_block)
     s = Dict{String, Any}(

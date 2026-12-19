@@ -78,7 +78,7 @@ The counts of a `solve` node's solves, and of a leaf's consistent initialization
 |---|---|
 | `attempts` | attempts, the first and each `recover` attempt (§15.7) |
 | `iterations` | passes of a `relax` method, iterations of the others, over all attempts |
-| `blocks_iterated` | for `relax`, the blocks still taking passes, summed over the passes (so `blocks_iterated / iterations` is the mean number of blocks a pass iterates) |
+| `blocks_iterated` | for `relax`, and for a method that converges per block (spec/methods.md §15.2, D256), the blocks still taking passes or iterating, summed over the passes or iterations (so `blocks_iterated / iterations` is the mean number of blocks a pass iterates); `0` for the others |
 | `jacobians` | Jacobians formed (a chord iteration's kept one is not formed again); `0` for a leaf's initialization |
 | `factorizations` | the linear solves' block matrices factored, a retry with the fallback shift (D235) counted again; `0` for a leaf's initialization |
 | `start_evaluations` | evaluations of the frozen documents for the bounds and scales (D125) and the attempt's start values |
