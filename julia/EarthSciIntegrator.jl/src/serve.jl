@@ -7,9 +7,10 @@
     PlanServer
 
 A plan loaded once for runs with other defaults (D218,
-[`serve_plan`](@ref)): its run, its problem, its current parameters, and what
-the initial state of a run with other defaults is recomputed from (the first
-operator's right-hand-side document, spec/operator-interface.md §8.2).
+[`serve_plan`](@ref)): its run, its problem with the versioned array store,
+the parameter vector, and what the initial state of a run with other
+defaults is recomputed from (the first operator's right-hand-side
+document, spec/operator-interface.md §8.2).
 """
 mutable struct PlanServer
     run::Run

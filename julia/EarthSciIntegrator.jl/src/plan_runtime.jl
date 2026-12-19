@@ -91,10 +91,6 @@ reads_data(prog, kv::Union{Nothing, KeptValues}) =
     any(s -> s.kind !== :array_parameter && !is_kept(kv, s.name) && !is_invariant(s.name), EarthSciAST.forcing_slots(prog))
 current_kept() = get(task_local_storage(), :esi_kept_values, nothing)
 
-"""Run `f` with the kept values `kv` and the array store `store` as those of the documents it binds."""
-with_plan_inputs(f, kv, store) =
-    task_local_storage(() -> task_local_storage(f, :esi_array_store, store), :esi_kept_values, kv)
-
 """
     InvariantDoc
 
@@ -120,6 +116,10 @@ InvariantDoc(op, names) = InvariantDoc(String(op), String.(names), Dict(String(x
 # The plan's invariant documents by operator, while the plan loads.
 current_invariant_docs() = get(task_local_storage(), :esi_invariant_docs, nothing)
 is_invariant(name) = (d = current_invariant_docs(); d !== nothing && any(inv -> haskey(inv.index, name), values(d)))
+
+"""Run `f` with the loaded plan's inputs available to the documents it binds."""
+with_plan_inputs(f, kv, store, invs) =
+    task_local_storage(() -> task_local_storage(() -> task_local_storage(f, :esi_invariant_docs, invs), :esi_array_store, store), :esi_kept_values, kv)
 
 """The kept values for parameters `p`, and their generation, evaluated again when a parameter they read changed."""
 function kept_values!(kv::KeptValues, p)
@@ -201,16 +201,13 @@ struct ArrayInputs
     invariant::Union{Nothing, InvariantDoc}
 end
 ArrayInputs() = ArrayInputs(Tuple{Int, Int}[], nothing, nothing)
-function ArrayInputs(
-        kept_slots::Vector{Tuple{Int, Int}}, kept::Union{Nothing, KeptValues}, prog, store = nothing,
-        invariant_slots = Tuple{Int, Int}[], invariant = nothing
-    )
-    return ArrayInputs(
-        Tuple{Int, UnitRange{Int}}[], Tuple{Int, StoredArray}[], kept_slots, kept, store,
-        Ref{Union{Nothing, Tuple{UInt64, Int, UInt64, EarthSciAST.ForcingSet}}}(nothing),
-        ReentrantLock(), _next_param_id(), prog, invariant_slots, invariant
-    )
-end
+ArrayInputs(
+    kept_slots::Vector{Tuple{Int, Int}}, kept::Union{Nothing, KeptValues}, prog, store = nothing,
+    invariant_slots = Tuple{Int, Int}[], invariant = nothing
+) = ArrayInputs(
+    Tuple{Int, UnitRange{Int}}[], Tuple{Int, StoredArray}[], kept_slots, kept, store, Ref{Union{Nothing, Tuple{UInt64, Int, UInt64, EarthSciAST.ForcingSet}}}(nothing),
+    ReentrantLock(), _next_param_id(), prog, invariant_slots, invariant
+)
 
 """A scope's array parameters and kept observeds are fixed across its evaluations."""
 mutable struct ScopedArrayInputs
@@ -220,7 +217,10 @@ mutable struct ScopedArrayInputs
 end
 ScopedArrayInputs() = ScopedArrayInputs(Dict{UInt64, EarthSciAST.ForcingSet}(), nothing, ReentrantLock())
 
-function ArrayInputs(prog, pnames; kept::Union{Nothing, KeptValues} = current_kept(), store::Union{Nothing, ArrayStore} = current_store(), invariant::Union{Nothing, InvariantDoc} = nothing)
+function ArrayInputs(
+        prog, pnames; kept::Union{Nothing, KeptValues} = current_kept(),
+        store::Union{Nothing, ArrayStore} = current_store(), invariant::Union{Nothing, InvariantDoc} = nothing
+    )
     kept_slots = Tuple{Int, Int}[
         (i, kept.index[slot.name]) for (i, slot) in enumerate(EarthSciAST.forcing_slots(prog))
             if slot.kind !== :array_parameter && is_kept(kept, slot.name)
@@ -258,7 +258,8 @@ and its kept observeds at `p` (D218, D250). A call at the vector of the live
 parameter scope takes the set built first under the scope for these inputs and
 `fs` (D261); other calls take the set built last when the base set, the kept
 values and the array parameters are the same, the array parameters compared
-bit for bit unless the forward run already found them current.
+bit for bit unless the forward run already found them current. Solve-invariant
+observeds (D251) are added from the active solve's scope after this lookup.
 """
 function with_array_inputs(inputs::ArrayInputs, fs, p)
     fs = _with_array_inputs(inputs, fs, p)
@@ -1347,6 +1348,10 @@ struct PlannedOperator{R <: PlanDocument, J <: Union{Nothing, PlanDocument, Defe
     # The second-order products by kind (`hess_u`, `hess_p`, `ft_vjp_u`,
     # `ft_vjp_p`; spec/plan.md §6.6, M4), those the plan gives.
     hvp::Dict{String, HvpProduct}
+    # The DOFs of the columns of the bands a `split_jacobian` document leaves
+    # out (spec/plan.md §6.2): the operator may still read them.
+    unscattered_reads::Vector{Int}
+    restricted_jacobian::Bool
     # A `block_diagonal` `structure.block`'s variables in its elimination
     # order (`ordering`), else empty: `static_block_lu` eliminates a leaf's
     # blocks in it (D246).
@@ -1620,15 +1625,22 @@ writes(op::PlannedOperator, N) = op.writes
 # also rest on: a dependence the planner's bands miss would make vjp_u wrong
 # for a leaf over every state too, so the bands' completeness is the planner's
 # to guarantee (esm-jacobian-spec), not something this check can add.
-reads(op::PlannedOperator, N) = sort!(unique!(Int[c for (_, _, _, c) in op.bandpts]))
+# A may-read set: a band a `split_jacobian` document leaves out covers its
+# whole column variable.
+reads(op::PlannedOperator, N) = sort!(unique!(vcat(Int[c for (_, _, _, c) in op.bandpts], op.unscattered_reads)))
 # §8.3: a Rosenbrock leaf on a planned operator that depends on t and has no
 # time-derivative document is refused, whatever the method's dᵢ.
 ft_refused_on_rosenbrock(op::PlannedOperator) = op.time === nothing
 
 # §8.3 (D102): `ft` is provided by an operator that does not depend on t (zero)
 # and by one the plan gives a time-derivative document.
+# A `split_jacobian` document (spec/plan.md §6.2) holds only the columns of
+# the operator's writes: no product with a whole tangent or cotangent.
+split_jacobian(op::PlannedOperator) = op.restricted_jacobian
+
 provides(op::PlannedOperator, call::Symbol) =
     call === :ft ? (!op.depends_on_t || op.time !== nothing) :
+    call in (:jvp_u, :vjp_u) && split_jacobian(op) ? false :
     call === :vjp_p ? op.vjp !== nothing :
     call in (:hess_u, :hess_p, :ft_vjp_u, :ft_vjp_p) ? haskey(op.hvp, String(call)) :
     # D151: without a Jacobian document (an operator run only frozen) only `rhs`.
@@ -1698,13 +1710,13 @@ end
     with_band_values(f, op, u, p, t, on_miss = nothing)
 
 `f(vals)`, with `vals[k]` the value of the Jacobian document at band point
-`op.points[k]` at `(u, p, t)`. The document is evaluated once per point
-`(u, p, t)`, compared bitwise, and the call's forcing and held inputs;
-the calls at the point it last saw reuse it. The parameters are not compared
-when both calls are at the vector of the live parameter scope (D261).
-The callback may read `vals` only for the duration of the call.
-A caller that only needs a subset can supply `on_miss(du)` to read document
-slots directly without gathering or caching the full band.
+`op.points[k]` at `(u, p, t)`. The latest full band can be reused when
+`(u, p, t)` matches bitwise and the forcing, held inputs and group match.
+Calls at the vector of the same live parameter scope skip the parameter
+comparison (D261).
+The callback may read `vals` only for the duration of the call. A caller that
+only needs a subset can supply `on_miss(du)` to read document slots directly
+without gathering or caching the full band.
 """
 function with_band_values(f, op::PlannedOperator, u, p, t, on_miss = nothing)
     if !(eltype(u) <: Float64 && eltype(p) <: Float64)
@@ -1828,9 +1840,16 @@ writes(o::LeafOperator, N) = o.writes
 # Model-state DOFs, as the adjoint's check compares them with the leaf's (§1).
 reads(o::LeafOperator, N) = reads(o.op, N)
 ft_refused_on_rosenbrock(o::LeafOperator) = ft_refused_on_rosenbrock(o.op)
-provides(o::LeafOperator, call::Symbol) =
-    call in (:ft, :vjp_p, :hess_u, :hess_p, :ft_vjp_u, :ft_vjp_p) ? provides(o.op, call) : !has_jacobian(o.op) ? call === :rhs :
-    invoke(provides, Tuple{AbstractOperator, Symbol}, o, call)
+function provides(o::LeafOperator, call::Symbol)
+    if call in (:jac, :jvp_u, :vjp_u) && split_jacobian(o.op)
+        # The leaf state is the union of its operators' (possibly group-restricted)
+        # writes. An operator therefore covers every leaf DOF exactly when
+        # its writes have the same length as that union.
+        return length(o.op.writes) == length(o.leaf.dofs)
+    end
+    call in (:ft, :vjp_p, :hess_u, :hess_p, :ft_vjp_u, :ft_vjp_p) && return provides(o.op, call)
+    return has_jacobian(o.op) ? invoke(provides, Tuple{AbstractOperator, Symbol}, o, call) : call === :rhs
+end
 missing_parameter_column(o::LeafOperator, wrt_p) = missing_parameter_column(o.op, wrt_p)
 
 """
@@ -2373,9 +2392,8 @@ function plan_problem(dir::AbstractString; kwargs...)
     invs = Dict{String, InvariantDoc}(
         String(o) => InvariantDoc(o, e["invariant"]) for (o, e) in plan["operators"] if e isa AbstractDict && haskey(e, "invariant")
     )
-    return task_local_storage(:esi_invariant_docs, invs) do
-        with_plan_inputs(() -> plan_problem(dir, plan, kv; kwargs...), kv, ArrayStore())
-    end
+    # Bind documents against the same store that will hold served arrays.
+    return with_plan_inputs(() -> plan_problem(dir, plan, kv; kwargs...), kv, ArrayStore(), invs)
 end
 
 function plan_problem(
@@ -2539,17 +2557,22 @@ function plan_problem(
     early_switching = Dict{String, Tuple{Nothing, Vector{Site}, Union{String, Nothing}}}()
     function jacdoc(n)
         entry = plan["operators"][n]
-        rel = "derived/$n.jacobian.esm"
-        if !haskey(plan["derived"], rel)
-            if n in split_only && n in implicit_split && haskey(plan["derived"], "derived/$n.split_jacobian.esm")
-                return doc(n, "split_jacobian")
-            end
-            if n in fonly || (n in split_only && !(n in implicit_split))
+        kind = "jacobian"
+        if !haskey(plan["derived"], "derived/$n.jacobian.esm")
+            # spec/plan.md §6.2, D257: an implicit split's fast stage, or
+            # uses that each read only the operator's own columns, without
+            # an adjoint (the plan's checkpoint_schedule, §7.6).
+            own = !haskey(plan, "checkpoint_schedule") &&
+                own_columns_only(schedule, n, String.(entry["writes"]))
+            if ((n in split_only && n in implicit_split) || own) &&
+                    haskey(plan["derived"], "derived/$n.split_jacobian.esm")
+                kind = "split_jacobian"
+            elseif n in fonly || (n in split_only && !(n in implicit_split))
                 return nothing
             end
         end
         if n in candidates && isempty(get(entry, "held", [])) && !haskey(entry["structure"], "column")
-            path, _, bytes = checked_path(n, "jacobian")
+            path, _, bytes = checked_path(n, kind)
             # Keep the verified source so that derivatives still work after a
             # temporary plan directory is removed.
             src = String(bytes)
@@ -2560,16 +2583,16 @@ function plan_problem(
             defer = with_plan_document_error(path, n) do
                 _, found, rhs_src = discover_rhs(n)
                 early_switching[n] = (nothing, found, rhs_src)
-                isempty(found) && deferable_jacobian(last(parsed), rhs[n], entry)
+                isempty(found) && deferable_jacobian(last(parsed), rhs[n], jacobian_entries(entry, kind == "split_jacobian"))
             end
             if defer
                 deferred[n] = (path, src)
                 return nothing
             end
             # Built now, from the document the check loaded.
-            return docs[(n, "jacobian", false)] = build_plan_document(path, n, tspan; builds, parsed, arrays = slots)
+            return docs[(n, kind, false)] = build_plan_document(path, n, tspan; builds, parsed, arrays = slots)
         end
-        return doc(n, "jacobian")
+        return doc(n, kind)
     end
     built = Dict{String, Tuple{PlanDocument, Union{Nothing, PlanDocument}}}(n => (rhs[n], jacdoc(n)) for n in names)
     # §6.7 (D102): the time-derivative documents the plan gives.
@@ -2741,7 +2764,7 @@ function plan_problem(
     sites = Tuple{Site, Int}[]
     siteindex = SiteIndex()
     nslots = 0
-    function switching_docs(n, rhs_src, found, r, j, tdoc)
+    function switching_docs(n, rhs_src, found, r, j, tdoc; restricted)
         mine = Pair{Int, Site}[]
         for s in found
             hit = find_site(siteindex, s)
@@ -2793,7 +2816,7 @@ function plan_problem(
         jac_src, time_src = source(j), source(tdoc)
         entry = plan["operators"][n]
         function shifted_product_build(kind, source)
-            return with_plan_inputs(kv, store) do
+            return with_plan_inputs(kv, store, invs) do
                 # A comparison that is no cell of a site is evaluated as written,
                 # as the right-hand side evaluates it (§16.1).
                 x = with_shifts(JSON.parse(source), mine; reductions = true)
@@ -2819,12 +2842,13 @@ function plan_problem(
             products[kind] = LazyProduct(() -> shifted_product_build(kind, product_src))
         end
         return DeferredBuild{SwitchingDocs}() do
-            with_plan_inputs(kv, store) do
+            with_plan_inputs(kv, store, invs) do
                 json = JSON.parse(rhs_src)
                 g = bj(switching_document(json, mine), "rhs")
                 gsites = NTuple{3, Int}[(sites[k][2], first_slot(g, cell1(function_name(k), s)), site_cells(s)) for (k, s) in mine]
                 srhs = shifted(json, "rhs", r)
-                sjac = jac_src === nothing ? nothing : shifted(JSON.parse(jac_src), "jacobian", j)
+                jac_kind = restricted ? "split_jacobian" : "jacobian"
+                sjac = jac_src === nothing ? nothing : shifted(JSON.parse(jac_src), jac_kind, j)
                 stime = time_src === nothing ? nothing : shifted(JSON.parse(time_src), "time_derivative", tdoc)
                 SwitchingDocs(
                     gsites, Int8[sites[k][1].zero for (k, _) in mine], g, srhs, sjac, stime, EpochSetRef(), EpochSetRef(), EpochSetRef(), EpochSetRef();
@@ -2873,10 +2897,12 @@ function plan_problem(
             j === nothing || (j = with_held(j, held, n))
             tdoc === nothing || (tdoc = with_held(tdoc, held, n))
         end
+        jac_path = j === nothing ? "" : j.path
         if haskey(deferred, n)
-            path, src = deferred[n]
-            j = deferred_document(path, src, n, tspan, L, pnames, builds)
+            jac_path, src = deferred[n]
+            j = deferred_document(jac_path, src, n, tspan, L, pnames, builds)
         end
+        restricted = endswith(jac_path, ".split_jacobian.esm")
         # Use the current operator's parse for switching and for its column
         # index sets. Only a residual needed by the algebraic reader is kept.
         column = haskey(plan["operators"][n]["structure"], "column")
@@ -2892,7 +2918,7 @@ function plan_problem(
         # An operator with held inputs has no switching documents: an
         # adaptive leaf that advances it is refused when it is built.
         unlocated = !isempty(found) && held !== nothing
-        sw = isempty(found) || unlocated ? nothing : switching_docs(n, rhs_src, found, r, j, tdoc)
+        sw = isempty(found) || unlocated ? nothing : switching_docs(n, rhs_src, found, r, j, tdoc; restricted)
         # §6.6 (M4): a right-hand-side operator's parameter product, and its
         # second-order products.
         entry = plan["operators"][n]
@@ -2902,7 +2928,7 @@ function plan_problem(
         )
         op = planned_operator(
             n, entry, L, r, j, tdoc, sw; nparams = length(pnames),
-            docjson = column ? rhsjson : nothing, held, unlocated, shapes, vjp = vj, hvp = hv
+            docjson = column ? rhsjson : nothing, held, unlocated, shapes, vjp = vj, hvp = hv, restricted
         )
         held === nothing || (held.initial = held_values(held, u0, p, tspan[1]))
         if haskey(plan["operators"][n], "forcing") || (held !== nothing && held.forcing !== nothing)
@@ -3374,8 +3400,8 @@ end
 _with_forcing(op::PlannedOperator, F) = PlannedOperator(
     op.name, op.writes, op.structure, op.depends_on_t, op.linear_in_u, op.rhs, getfield(op, :jac), op.points, op.cache,
     op.layout, op.blockable, F, EpochSetRef(), EpochSetRef(), op.bandpts, op.time, op.time_points, op.time_rows, EpochSetRef(),
-    op.class, op.column, op.sw, op.nparams, op.held, op.unlocated, op.cellblock, op.vjp, EpochSetRef(), op.hvp, op.block_order,
-    op.by_row
+    op.class, op.column, op.sw, op.nparams, op.held, op.unlocated, op.cellblock, op.vjp, EpochSetRef(), op.hvp,
+    op.unscattered_reads, op.restricted_jacobian, op.block_order, op.by_row
 )
 
 """
@@ -3427,9 +3453,14 @@ function explicit_jacobian_candidates(root)
     return setdiff(eligible, eager)
 end
 
+function jacobian_entries(entry, restricted)
+    bands = entry["structure"]["bands"]
+    return restricted ? [b for b in bands if b["col"] in entry["writes"]] : bands
+end
+
 # Prove that skipping the compiled document cannot hide a different input
 # signature. More general documents fall back to the normal eager builder.
-function deferable_jacobian(flat, r, entry)
+function deferable_jacobian(flat, r, bands)
     ext(v) = Int[Int(flat.index_sets[x].size) for x in something(v.shape, String[])]
     params = Dict(s.name => s.default for s in EarthSciAST.parameters(r.prog))
     for (n, v) in flat.parameters
@@ -3444,7 +3475,7 @@ function deferable_jacobian(flat, r, entry)
     for (n, shape) in states
         haskey(flat.state_variables, n) && ext(flat.state_variables[n]) == shape || return false
     end
-    for (k, raw) in enumerate(entry["structure"]["bands"])
+    for (k, raw) in enumerate(bands)
         b = BandEntry(raw)
         haskey(states, b.row) && haskey(states, b.col) || return false
         field = get(flat.state_variables, "JacobianEval.J_$k", nothing)
@@ -3454,13 +3485,10 @@ function deferable_jacobian(flat, r, entry)
 end
 
 function deferred_document(path, src, name, tspan, layout, pnames, builds::PassBuilds)
-    kv, store = current_kept(), current_store()
-    invs = current_invariant_docs()
+    kv, store, invs = current_kept(), current_store(), current_invariant_docs()
     return DeferredBuild{PlanDocument}() do
-        with_plan_inputs(kv, store) do
-            task_local_storage(:esi_invariant_docs, invs) do
-                bind_document(build_plan_document(path, name, tspan; builds, json = src), layout, pnames, name)
-            end
+        with_plan_inputs(kv, store, invs) do
+            bind_document(build_plan_document(path, name, tspan; builds, json = src), layout, pnames, name)
         end
     end
 end
@@ -3469,7 +3497,7 @@ end
 function planned_operator(
         name, entry, L::DofLayout, r::PlanDocument, j::Union{Nothing, PlanDocument, DeferredBuild{PlanDocument}}, time = nothing, sw = nothing;
         nparams::Int, docjson = nothing, held = nothing, unlocated = false, shapes = nothing,
-        vjp = nothing, hvp = Dict{String, HvpProduct}()
+        vjp = nothing, hvp = Dict{String, HvpProduct}(), restricted = false
     )
     st = entry["structure"]
     column = nothing
@@ -3494,9 +3522,12 @@ function planned_operator(
     end
     # An operator run only frozen has no Jacobian document (D151): it gives
     # `rhs` only, and its bands are never scattered.
-    entries = j === nothing ? Any[] : st["bands"]
-    if j isa PlanDocument && endswith(j.path, ".split_jacobian.esm")
-        entries = [b for b in entries if b["col"] in entry["writes"]]
+    entries = j === nothing ? Any[] : jacobian_entries(entry, restricted)
+    unscattered = Int[]
+    if restricted
+        for c in unique(String(b["col"]) for b in st["bands"] if !(b["col"] in entry["writes"]))
+            haskey(L.offset, c) && append!(unscattered, _var_dofs(L, c))
+        end
     end
     bands = BandEntry[BandEntry(b) for b in entries]
     w = state_dofs(L, String.(entry["writes"]))
@@ -3538,7 +3569,7 @@ function planned_operator(
         String(name), w, planned_structure(entry, L), Bool(st["depends_on_t"]), Bool(st["linear_in_u"]), r, j, points,
         BandCache(), L, _blockable(entry), nothing, EpochSetRef(), EpochSetRef(),
         bandpts, time, tpoints, trows, EpochSetRef(), String(get(entry["locality"], "class", "")), column, sw,
-        nparams, held, unlocated, cellblock, vjp, EpochSetRef(), hvp, _block_order(entry),
+        nparams, held, unlocated, cellblock, vjp, EpochSetRef(), hvp, unscattered, restricted, _block_order(entry),
         DeferredBuild{Vector{Tuple{Int, Int}}}(() -> points_by_row(points))
     )
 end

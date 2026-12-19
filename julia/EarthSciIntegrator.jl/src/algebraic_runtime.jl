@@ -33,16 +33,16 @@ struct AlgebraicInfo
     # The group's model DOFs (D196), whose elements a relax method's
     # `last_pass` targets are written at (D221); `nothing` outside a group.
     keep::Union{Nothing, Set{Int}}
-    # The residual document has a cell program over the block axes.
-    independent::Bool
     # The array parameters held apart from the parameter vector (D218),
     # which a scale may name; `nothing` when the plan holds none.
     arrays::Union{Nothing, ArrayStore}
+    # The residual document has a cell program over the block axes.
+    independent::Bool
     # What the solves compute once from the fields above (`InfoMemo`).
     memo::Any
 end
 AlgebraicInfo(dofs, names, lower, upper, frozen, blocks, doc, extents, vjp, fvjp, elems, keep, independent::Bool, arrays = nothing) =
-    AlgebraicInfo(dofs, names, lower, upper, frozen, blocks, doc, extents, vjp, fvjp, elems, keep, independent, arrays, InfoMemo())
+    AlgebraicInfo(dofs, names, lower, upper, frozen, blocks, doc, extents, vjp, fvjp, elems, keep, arrays, independent, InfoMemo())
 AlgebraicInfo(dofs, names, lower, upper) = AlgebraicInfo(dofs, names, lower, upper, nothing, nothing)
 AlgebraicInfo(dofs, names, lower, upper, frozen) = AlgebraicInfo(dofs, names, lower, upper, frozen, nothing)
 AlgebraicInfo(dofs, names, lower, upper, frozen, blocks) =

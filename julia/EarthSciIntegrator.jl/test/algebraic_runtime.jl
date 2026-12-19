@@ -58,6 +58,36 @@ function _adjoint_run(fixture, case)
     return run, pp
 end
 
+@testset "bounded restricted solve refuses an adjoint" begin
+    input = joinpath(PFIX, "toy_resolve_decay", "resolve.run.json")
+    cfg = JSON.parsefile(input)
+    model = JSON.parsefile(joinpath(dirname(input), cfg["model"]))
+    box = model["models"]["Box"]
+    # x' = -x supports the leaf adjoint; 2z = x still needs d(residual)/dx.
+    box["equations"][2]["rhs"]["args"][2] = "x"
+    box["variables"]["z"]["lb"] = 0.0
+    popfirst!(cfg["schedule"]["sequence"])
+    mktempdir() do dir
+        cfg["model"] = "model.esm"
+        write(joinpath(dir, cfg["model"]), JSON.json(model))
+        path = joinpath(dir, "run.json")
+        write(path, JSON.json(cfg))
+        draft = AR.plan(path)
+        @test haskey(AR.plan_dict(draft)["derived"], "derived/alg.split_jacobian.esm")
+        out = joinpath(dir, "plan")
+        AR.write_plan(draft, out)
+        run, pp = AR.build_plan_run(out)
+        @test AR.forward!(run).retcode == "Success"
+        @test _end(run, pp, "Box.z") ≈ _end(run, pp, "Box.x") ./ 2
+
+        rc = Dict{String, Any}(
+            "esm_integrator" => "0.1.0", "schedule" => pp.plan["schedule"], "step" => pp.plan["step"],
+            "adjoint" => Dict("functional" => Dict("sum" => "Box.z", "over" => "final"), "wrt" => ["u0"])
+        )
+        @test_throws r"solve node z_after does not provide vjp_u" AR.build_run(rc; tspan = pp.prob.tspan, prob = pp.prob)
+    end
+end
+
 """
 The relative error of central differences of the frozen-tape functional
 (spec/adjoint.md §7.2) against the gradient's directional derivative, the
@@ -124,17 +154,24 @@ end
                 end
             end
             @testset "group misses leave the full band cache intact" begin
-                # Seed a full cache and check a subset hit at the same state.
-                full = AR.residual_jacobian(node.ops, collect(eachindex(u)), u, u, p, 0.0)
-                vals = op.cache.vals
-                programs = AR.CellPrograms(["cell"])
-                for (cell, d) in enumerate(dofs)
-                    jac = () -> AR.residual_jacobian(node.ops, [d], u, [u[d]], p, 0.0)
-                    expected = Dict((1, 1) => full[(d, d)])
-                    @test isequal(jac(), expected)
-                    scope = AR.GroupCells(programs, reshape(Int32[cell], 1, 1))
-                    @test isequal(task_local_storage(jac, :esi_group_cells, scope), expected)
-                    @test op.cache.vals === vals
+                AR.with_param_scope(p) do
+                    # Use a new time to seed the full cache under this scope.
+                    t = 1.0
+                    full = AR.residual_jacobian(node.ops, collect(eachindex(u)), u, u, p, t)
+                    vals = op.cache.vals
+                    expected_vals = copy(vals)
+                    @test op.cache.pscope == AR.scope_of(p).id
+                    programs = AR.CellPrograms(["cell"])
+                    for (cell, d) in enumerate(dofs)
+                        jac = () -> AR.residual_jacobian(node.ops, [d], u, [u[d]], p, t)
+                        expected = Dict((1, 1) => full[(d, d)])
+                        @test isequal(jac(), expected)
+                        group = AR.GroupCells(programs, reshape(Int32[cell], 1, 1))
+                        @test isequal(task_local_storage(jac, :esi_group_cells, group), expected)
+                        @test op.cache.valid && op.cache.group === nothing
+                        @test op.cache.vals === vals
+                        @test isequal(vals, expected_vals)
+                    end
                 end
             end
         end
