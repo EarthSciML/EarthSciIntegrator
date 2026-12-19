@@ -289,6 +289,19 @@ using LinearAlgebra: I
         @test run.nf == 1 + 2 * 4
     end
 
+    @testset "Rodas3 stage state reuse with domain checking" begin
+        E = EarthSciIntegrator
+        op = E.ForcedDecay()
+        ctx = E.RosenbrockContext(op, LinsolveSpec(:dense_lu, true), E.structure(op), true, [1])
+        p = toy_problem("toy:forced_decay").p
+        for alg in ("Rodas3", "KPP_Rodas3")
+            m = RosenbrockMethod(TABLEAUS[alg])
+            st = E.rosenbrock_stages(m, ctx, [-1.0], p, 0.0, 0.5)
+            @test st.U[2] === st.U[1]
+            @test st.violation
+        end
+    end
+
     @testset "block_lu and dense_lu give the same run" begin
         cfg(ls) = Dict(
             "esm_integrator" => "0.1.0", "model" => "toy:photostationary_cells",
