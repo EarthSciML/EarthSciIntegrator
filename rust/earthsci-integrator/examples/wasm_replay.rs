@@ -117,7 +117,10 @@ pub unsafe extern "C" fn esi_add_file(
 }
 
 /// Loads the plan from the files added, and drops them. `options` is a JSON
-/// object with the run-time options `lanes` and `min_lockstep_lanes`, as
+/// object with `array_parameters`, the names of the array parameters a
+/// request may set, as `run_plan --serve --array-parameters` (D265; the
+/// others are baked), and the run-time options `lanes` and
+/// `min_lockstep_lanes`, as
 /// `run_plan --lanes` and `--min-lockstep-lanes` (unset: the defaults); the
 /// run has one thread.
 ///
@@ -130,9 +133,16 @@ pub unsafe extern "C" fn esi_load(options: *mut u8, options_len: usize) -> i32 {
     answer((|| {
         let options: serde_json::Value =
             serde_json::from_slice(&options).map_err(|e| format!("options: {e}"))?;
+        // The array parameters a request may set (D265).
+        let names = options
+            .get("array_parameters")
+            .map(<Vec<String> as serde::Deserialize>::deserialize)
+            .transpose()
+            .map_err(|e| format!("options: array_parameters: {e}"))?
+            .unwrap_or_default();
         let files = STATE.with(|s| std::mem::take(&mut s.borrow_mut().files));
-        let lp =
-            load_plan_files_with_array_inputs::<f64>(&files).map_err(|e| format!("load: {e}"))?;
+        let lp = load_plan_files_with_array_inputs::<f64, _>(&files, names)
+            .map_err(|e| format!("load: {e}"))?;
         drop(files);
         let server = Server::new(lp).map_err(|e| format!("run spec: {e}"))?;
         if let Some(n) = options["lanes"].as_u64() {
@@ -226,6 +236,27 @@ mod tests {
     use std::path::Path;
 
     #[test]
+    fn load_rejects_malformed_array_parameter_options() {
+        for options in [
+            br#"{"array_parameters":"Box.s"}"#.as_slice(),
+            br#"{"array_parameters":["Box.s",3]}"#,
+            br#"{"array_parameters":null}"#,
+        ] {
+            let ptr = esi_alloc(options.len());
+            let code = unsafe {
+                std::ptr::copy_nonoverlapping(options.as_ptr(), ptr, options.len());
+                esi_load(ptr, options.len())
+            };
+            assert_eq!(code, 1);
+            STATE.with(|s| {
+                let state = s.borrow();
+                let error = std::str::from_utf8(&state.answer).unwrap();
+                assert!(error.starts_with("options: array_parameters:"), "{error}");
+            });
+        }
+    }
+
+    #[test]
     fn an_unprepared_run_keeps_the_plan_and_array_overrides() {
         fn prepare(request: &[u8]) -> i32 {
             let ptr = esi_alloc(request.len());
@@ -237,7 +268,7 @@ mod tests {
 
         let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/conformance/plans/fixtures/toy_subcycle_groups/limits.golden");
-        let lp = load_plan_with_array_inputs(&dir, &DataOptions::default()).unwrap();
+        let lp = load_plan_with_array_inputs(&dir, &DataOptions::default(), ["Box.s"]).unwrap();
         let server = Server::new(lp).unwrap();
         STATE.with(|s| s.borrow_mut().server = Some(server));
 
