@@ -637,13 +637,18 @@ struct CellReads {
     by_cell: Mutex<HashMap<Vec<i32>, Option<CellRuns>>>,
 }
 
+#[cfg(not(test))]
+type CellRunHasher = std::collections::hash_map::RandomState;
+#[cfg(test)]
+type CellRunHasher = tests::CountingHashBuilder;
+
 /// A caller's evaluator and its program-layout state, parameters and result.
 pub struct CellScratch {
     eval: Box<CellEval>,
     reads: Arc<CellReads>,
     /// The runs of the cells this caller evaluated, taken from `reads`
     /// once each.
-    runs: HashMap<Vec<i32>, Option<CellRuns>>,
+    runs: HashMap<Vec<i32>, Option<CellRuns>, CellRunHasher>,
     u: Vec<f64>,
     p: Vec<f64>,
     du: Vec<f64>,
@@ -659,8 +664,8 @@ struct ForcingSets {
     values: Vec<Option<Arc<[f64]>>>,
     /// The defaults with the values set, once built.
     defaults: Option<ForcingSet>,
-    /// Each slot's default buffer, shared by the sets built, once built.
-    default_bufs: Vec<Arc<[f64]>>,
+    /// Array slots' default buffers, shared by the sets that use them.
+    default_bufs: Vec<Option<Arc<[f64]>>>,
 }
 
 /// A document's right-hand side, compiled by EarthSciAST (`rhs_program`),
@@ -1086,7 +1091,7 @@ impl Program {
         CellScratch {
             eval: (cp.make)(),
             reads: Arc::clone(&cp.reads),
-            runs: HashMap::new(),
+            runs: HashMap::default(),
             u: vec![0.0; n],
             p: vec![0.0; self.p.len()],
             du: vec![0.0; n],
@@ -1169,7 +1174,9 @@ impl Program {
         let d = s.reads.sets.len();
         let mut whole = false;
         for cell in cells.chunks_exact(d.max(1)) {
-            if !s.runs.contains_key(cell) {
+            let runs = if let Some(runs) = s.runs.get(cell) {
+                runs
+            } else {
                 let mut by_cell = s.reads.by_cell.lock().expect("cell reads");
                 let r = match by_cell.get(cell) {
                     Some(r) => r.clone(),
@@ -1181,9 +1188,9 @@ impl Program {
                         r
                     }
                 };
-                s.runs.insert(cell.to_vec(), r);
-            }
-            match &s.runs[cell] {
+                s.runs.entry(cell.to_vec()).or_insert(r)
+            };
+            match runs {
                 Some(runs) => {
                     for &(start, off, len) in runs.iter() {
                         for k in 0..len {
@@ -1226,31 +1233,28 @@ impl Program {
     /// or one of the wrong length, is an error. Sets are kept for the last
     /// few `f`s, so asking again is cheap.
     pub fn forcing_set(&self, f: &Forcing) -> Result<ForcingSet, String> {
-        if self.prog.forcing_slots().is_empty() {
+        let slots = self.prog.forcing_slots();
+        if slots.is_empty() {
             return Ok(self.forcing.clone());
         }
         let mut sets = self.sets.lock().expect("forcing sets");
         if let Some((_, fs)) = sets.recent.iter().find(|(id, _)| *id == f.id()) {
             return Ok(fs.clone());
         }
-        if sets.default_bufs.is_empty() {
-            sets.default_bufs = (0..self.prog.forcing_slots().len())
-                .map(|i| Arc::from(self.forcing.buffer(i)))
-                .collect();
-        }
-        let bufs = self
-            .prog
-            .forcing_slots()
+        let bufs = slots
             .iter()
             .enumerate()
             .map(|(i, slot)| {
                 if slot.kind == earthsci_ast::SlotKind::ArrayParameter {
-                    return Ok(sets
-                        .values
-                        .get(i)
-                        .cloned()
-                        .flatten()
-                        .unwrap_or_else(|| Arc::clone(&sets.default_bufs[i])));
+                    if let Some(Some(buf)) = sets.values.get(i) {
+                        return Ok(Arc::clone(buf));
+                    }
+                    if sets.default_bufs.is_empty() {
+                        sets.default_bufs.resize(slots.len(), None);
+                    }
+                    let default = sets.default_bufs[i]
+                        .get_or_insert_with(|| Arc::from(self.forcing.buffer(i)));
+                    return Ok(Arc::clone(default));
                 }
                 f.bufs().get(&slot.name).cloned().ok_or_else(|| {
                     format!(
@@ -2284,6 +2288,127 @@ pub fn held_extra<'a>(offsets: &[usize], values: &'a [Vec<f64>]) -> Vec<(usize, 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::hash_map::{DefaultHasher, RandomState};
+    use std::hash::BuildHasher;
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+    #[derive(Default)]
+    pub(super) struct CountingHashBuilder {
+        inner: RandomState,
+        hashes: AtomicUsize,
+    }
+
+    impl BuildHasher for CountingHashBuilder {
+        type Hasher = DefaultHasher;
+
+        fn build_hasher(&self) -> Self::Hasher {
+            self.hashes.fetch_add(1, Relaxed);
+            self.inner.build_hasher()
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn forcing_sets_share_defaults_only_for_array_slots_that_use_them() {
+        let doc = serde_json::json!({
+            "esm": "2.6.0", "metadata": {"name": "forcing-defaults"},
+            "index_sets": {"cell": {"kind": "interval", "size": 2}},
+            "data_sources": {"Field": {
+                "kind": "static", "source": {"url_template": "field.nc"},
+                "metadata": {"esio_format": "netcdf"}
+            }},
+            "models": {"M": {
+                "variables": {
+                    "x": {"type": "unknown", "shape": ["cell"], "default": 0.0},
+                    "a": {"type": "parameter", "shape": ["cell"], "default": [1.0, 2.0]},
+                    "b": {"type": "parameter", "shape": ["cell"], "default": [3.0, 4.0]},
+                    "s": {"type": "parameter", "shape": ["cell"], "default": [5.0, 6.0],
+                          "update": {"kind": "data", "source": "Field", "from": {"file_variable": "S"}}}
+                },
+                "equations": [
+                    {"lhs": {"op": "D", "args": ["x"], "wrt": "t"},
+                     "rhs": {"op": "+", "args": ["a", "b", "s"]}}
+                ]
+            }}
+        });
+        let problem = esm_problem_unset_initial(
+            (&doc).into(),
+            (0.0, 1.0),
+            || {
+                let field: Box<dyn DataProvider> =
+                    Box::new(FixedProvider::new(&[2], vec![5.0, 6.0])?);
+                Ok(ProblemOptions {
+                    compiler: Some(Compiler::Native),
+                    runtime_array_parameters: true,
+                    providers: HashMap::from([("M.s".into(), field)]),
+                    ..Default::default()
+                })
+            },
+            0.0,
+        )
+        .unwrap();
+        let dofs = Dofs::from_shapes([("M.x".into(), vec![2])]);
+        let prog = Program::from_program(rhs_program(&problem).unwrap(), &dofs).unwrap();
+        let slots = prog.forcing_slot_names();
+        let slot = |name| slots.iter().position(|&s| s == name).unwrap();
+        let (a, b, s) = (slot("M.a"), slot("M.b"), slot("M.s"));
+        assert!(prog
+            .set_array_parameter("M.b", &[7.0, 8.0][..].into())
+            .unwrap());
+        let forcing =
+            |field: [f64; 2]| Forcing::new(BTreeMap::from([("M.s".into(), field.into())]));
+        let first = prog.forcing_set(&forcing([9.0, 10.0])).unwrap();
+        let second = prog.forcing_set(&forcing([11.0, 12.0])).unwrap();
+        assert_eq!(first.buffer(a), [1.0, 2.0]);
+        assert_eq!(second.buffer(b), [7.0, 8.0]);
+        assert_eq!(first.buffer(s), [9.0, 10.0]);
+        assert_eq!(second.buffer(s), [11.0, 12.0]);
+        assert!(std::ptr::eq(first.buffer(a), second.buffer(a)));
+        let sets = prog.sets.lock().unwrap();
+        assert!(sets.default_bufs[b].is_none());
+        assert!(sets.default_bufs[s].is_none());
+    }
+
+    #[test]
+    fn warm_cell_scratch_reuses_its_runs() {
+        let doc = serde_json::json!({
+            "esm": "2.4.0", "metadata": {"name": "cell-runs"},
+            "index_sets": {"cell": {"kind": "interval", "size": 2}},
+            "models": {"M": {
+                "variables": {"x": {"type": "unknown", "shape": ["cell"], "default": 0.0}},
+                "equations": [{"lhs": {"op": "D", "args": ["x"], "wrt": "t"}, "rhs": "x"}]
+            }}
+        });
+        let dofs = Dofs::from_shapes([("M.x".into(), vec![2])]);
+        let prog = Program::new(&doc, (0.0, 1.0), &dofs).unwrap();
+        let cell = prog.cell_program(&["cell".into()], 1).unwrap();
+        let mut scratch = prog.cell_scratch(&cell);
+        let forcing = prog.forcing_set(&Forcing::empty()).unwrap();
+        let eval = |scratch: &mut CellScratch, x: [f64; 2]| {
+            prog.eval_cells_with(
+                scratch,
+                |i| x[i],
+                |_| unreachable!(),
+                0.0,
+                &forcing,
+                &[2],
+                |du| du[1],
+            )
+            .unwrap()
+        };
+        assert_eq!(eval(&mut scratch, [2.0, 3.0]), 3.0);
+        assert!(cell
+            .reads
+            .by_cell
+            .lock()
+            .unwrap()
+            .remove(&[2][..])
+            .is_some());
+        let hashes = scratch.runs.hasher().hashes.load(Relaxed);
+        assert_eq!(eval(&mut scratch, [5.0, 7.0]), 7.0);
+        assert_eq!(scratch.runs.hasher().hashes.load(Relaxed) - hashes, 1);
+        assert!(cell.reads.by_cell.lock().unwrap().is_empty());
+    }
 
     #[test]
     fn read_map_clips_the_blocks_to_the_ranges_read() {
