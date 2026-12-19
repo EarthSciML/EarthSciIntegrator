@@ -2,7 +2,12 @@
  "esm": "2.4.0",
  "metadata": {
   "name": "argument_behind_observed",
-  "description": "Planner fixture for the reach behind an argument observed: Col.A is passed to an operator reference and its own definition reads P at the faces above and below each level (through divz); Col.B has the same definition and is read directly. Both terms read P at two levels."
+  "description": "Planner fixture for the reach behind an argument observed: Col.A is passed to an operator reference and its own definition reads P at the faces above and below each level (through divz); Col.B has the same definition and is read directly. Both terms read P at two levels. P is data-fed; Q, with P's values, is a constant parameter (no data rule), read through the observed E (as A reads P) by Col.e's term and passed to divz directly by Col.f's: a constant is held whole wherever it is read, so neither term reaches another cell (D253)."
+ },
+ "domain": {
+  "temporal": {
+   "reference_time": "2016-01-01T00:00:00Z"
+  }
  },
  "index_sets": {
   "lon": {
@@ -16,6 +21,17 @@
   "lev_nodes": {
    "kind": "interval",
    "size": 5
+  }
+ },
+ "data_sources": {
+  "Faces": {
+   "kind": "static",
+   "source": {
+    "url_template": "faces.nc"
+   },
+   "metadata": {
+    "esio_format": "netcdf"
+   }
   }
  },
  "solver": {
@@ -90,7 +106,60 @@
      ],
      "default": 2.0
     },
+    "e": {
+     "type": "unknown",
+     "shape": [
+      "lon",
+      "lev"
+     ],
+     "default": 3.0
+    },
+    "f": {
+     "type": "unknown",
+     "shape": [
+      "lon",
+      "lev"
+     ],
+     "default": 4.0
+    },
     "P": {
+     "type": "parameter",
+     "shape": [
+      "lon",
+      "lev_nodes"
+     ],
+     "default": [
+      [
+       0.1,
+       0.4,
+       0.9,
+       1.6,
+       2.5
+      ],
+      [
+       0.12,
+       0.48,
+       1.08,
+       1.92,
+       3.0
+      ],
+      [
+       0.14,
+       0.56,
+       1.26,
+       2.24,
+       3.5
+      ]
+     ],
+     "update": {
+      "kind": "data",
+      "source": "Faces",
+      "from": {
+       "file_variable": "P"
+      }
+     }
+    },
+    "Q": {
      "type": "parameter",
      "shape": [
       "lon",
@@ -128,6 +197,13 @@
      ]
     },
     "B": {
+     "type": "unknown",
+     "shape": [
+      "lon",
+      "lev"
+     ]
+    },
+    "E": {
      "type": "unknown",
      "shape": [
       "lon",
@@ -190,6 +266,35 @@
        "name": "divz",
        "bindings": {
         "M": "P"
+       }
+      }
+     }
+    },
+    {
+     "lhs": "E",
+     "rhs": {
+      "op": "faq",
+      "args": [],
+      "output_idx": [
+       "i",
+       "k"
+      ],
+      "ranges": {
+       "i": [
+        1,
+        3
+       ],
+       "k": [
+        1,
+        4
+       ]
+      },
+      "expr": {
+       "op": "apply_operator",
+       "args": [],
+       "name": "divz",
+       "bindings": {
+        "M": "Q"
        }
       }
      }
@@ -287,6 +392,104 @@
           "i",
           "k"
          ]
+        }
+       ]
+      }
+     }
+    },
+    {
+     "lhs": {
+      "op": "D",
+      "args": [
+       "e"
+      ],
+      "wrt": "t"
+     },
+     "rhs": {
+      "op": "faq",
+      "args": [],
+      "output_idx": [
+       "i",
+       "k"
+      ],
+      "ranges": {
+       "i": [
+        1,
+        3
+       ],
+       "k": [
+        1,
+        4
+       ]
+      },
+      "expr": {
+       "op": "*",
+       "args": [
+        -1,
+        {
+         "op": "index",
+         "args": [
+          "e",
+          "i",
+          "k"
+         ]
+        },
+        {
+         "op": "apply_operator",
+         "args": [],
+         "name": "pick",
+         "bindings": {
+          "X": "E"
+         }
+        }
+       ]
+      }
+     }
+    },
+    {
+     "lhs": {
+      "op": "D",
+      "args": [
+       "f"
+      ],
+      "wrt": "t"
+     },
+     "rhs": {
+      "op": "faq",
+      "args": [],
+      "output_idx": [
+       "i",
+       "k"
+      ],
+      "ranges": {
+       "i": [
+        1,
+        3
+       ],
+       "k": [
+        1,
+        4
+       ]
+      },
+      "expr": {
+       "op": "*",
+       "args": [
+        -1,
+        {
+         "op": "index",
+         "args": [
+          "f",
+          "i",
+          "k"
+         ]
+        },
+        {
+         "op": "apply_operator",
+         "args": [],
+         "name": "divz",
+         "bindings": {
+          "M": "Q"
+         }
         }
        ]
       }
