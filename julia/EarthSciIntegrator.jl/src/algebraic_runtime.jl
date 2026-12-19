@@ -606,32 +606,54 @@ struct EntryJacobian <: JacobianStorage
 end
 @inline function addentry!(S::EntryJacobian, i::Integer, j::Integer, v)
     pi, pj = get(S.pos, i, 0), get(S.pos, j, 0)
-    (pi > 0 && pj > 0) && (S.A[(pi, pj)] = get(S.A, (pi, pj), 0.0) + v)
+    (pi > 0 && pj > 0) && add_entry_at_position!(S, pi, pj, v)
     return S
 end
 
-# A solve's `G_z` over its unknowns (an `EntryJacobian`): only the points in
-# the unknowns' rows are visited, through the points by row, and added in
-# the order of the points, as the general method adds them.
-function jac!(op::PlannedOperator, out::EntryJacobian, u, p, t)
-    pts = op.points isa DeferredPoints ? resolve(op.points.data) : op.points
+@inline function add_entry_at_position!(S::EntryJacobian, pi, pj, v)
+    S.A[(pi, pj)] = get(S.A, (pi, pj), 0.0) + v
+    return S
+end
+
+function entry_point_indices(op, pts, pos)
+    # Scan in band order for broad solves or when row searches would cost
+    # at least a scan. A row can have several band points.
+    n = length(pos)
+    if n >= cld(length(op.writes), 2) || n * ndigits(length(pts); base = 2) >= length(pts)
+        return eachindex(pts)
+    end
     by_row = resolve(op.by_row)
     ks = Int[]
-    for r in keys(out.pos)
+    for r in keys(pos)
         lo = searchsortedfirst(by_row, (r, 0))
         while lo <= length(by_row) && by_row[lo][1] == r
             k = by_row[lo][2]
-            haskey(out.pos, pts[k][3]) && push!(ks, k)
+            haskey(pos, pts[k][3]) && push!(ks, k)
             lo += 1
         end
     end
-    sort!(ks)
-    return with_band_values(op, u, p, t) do vals
-        for k in ks
-            _, r, c = pts[k]
-            addentry!(out, r, c, vals[k])
-        end
-        out
+    return sort!(ks)
+end
+
+function scatter_entries!(out, pts, ks, vals, slot)
+    for k in ks
+        s, r, c = pts[k]
+        pi, pj = get(out.pos, r, 0), get(out.pos, c, 0)
+        (pi > 0 && pj > 0) && add_entry_at_position!(out, pi, pj, vals[slot(k, s)])
+    end
+    return out
+end
+
+# Keep the band order so duplicate entries are summed in the usual order.
+function jac!(op::PlannedOperator, out::EntryJacobian, u, p, t)
+    if length(out.pos) == length(u)
+        return invoke(jac!, Tuple{PlannedOperator, Any, Any, Any, Any}, op, out, u, p, t)
+    end
+    pts = op.points isa DeferredPoints ? resolve(op.points.data) : op.points
+    ks = entry_point_indices(op, pts, out.pos)
+    on_miss(du) = scatter_entries!(out, pts, ks, du, (_, s) -> s)
+    return with_band_values(op, u, p, t, on_miss) do vals
+        scatter_entries!(out, pts, ks, vals, (k, _) -> k)
     end
 end
 
@@ -1924,7 +1946,7 @@ function product!(P::ParamProduct, p̄, x, p, t, w, fs = nothing)
     for j in eachindex(w)
         (P.lam[j] > 0 && w[j] != 0) && (U[P.lam[j]] = w[j])
     end
-    evaluate(P.doc, U, p, t, fs) do du
+    evaluate(P.doc, U, p, t, fs, P.shifts) do du
         for (k, o) in P.out
             p̄[k] += du[P.doc.perm[o]]
         end

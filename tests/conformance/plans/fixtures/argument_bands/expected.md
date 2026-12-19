@@ -1,11 +1,11 @@
 # argument_bands: expected plan contents
 
-The model (`model.esm`, esm 2.4.0): one component `Col` over `lon × lat × lev` = 5 × 3 × 4 (60 cells), with two more index sets, `lev_nodes` (5, the faces of `lev`) and `src` (2, no axis). States `Col.c` and `Col.d` on `[lon, lat, lev]`; parameters `Col.kc`, `Col.kd`, `Col.u`, `Col.q[lon, lat, lev]`, `Col.Mz[lon, lat, lev_nodes]` and `Col.E[lon, lat, src]`; the observed `Col.Fx[lon, lat, lev] = u * q[i, j, k]`. Three operator definitions in `Col.operators`: `divz(M) = M[i, j, k+1] - M[i, j, k]` (a face difference along `lev`), `ddx(F, a, b) = F[a, j, k] - F[b, j, k]`, and `regrid(E) = Σ_s E[i, j, s]` (a sum over `src`). The equations:
+The model (`model.esm`, esm 2.4.0): one component `Col` over `lon × lat × lev` = 5 × 3 × 4 (60 cells), with two more index sets, `lev_nodes` (5, the faces of `lev`) and `src` (2, no axis). States `Col.c` and `Col.d` on `[lon, lat, lev]`; parameters `Col.kc`, `Col.kd`, `Col.u`, `Col.q[lon, lat, lev]`, `Col.Mz[lon, lat, lev_nodes]` (data-fed, from the static source `Fluxes`) and `Col.E[lon, lat, src]`; the observed `Col.Fx[lon, lat, lev] = u * q[i, j, k]`. Three operator definitions in `Col.operators`: `divz(M) = M[i, j, k+1] - M[i, j, k]` (a face difference along `lev`), `ddx(F, a, b) = F[a, j, k] - F[b, j, k]`, and `regrid(E) = Σ_s E[i, j, s]` (a sum over `src`). The equations:
 
 - `D(c) = faq(-c[i,j,k] * divz(M = Mz)) + faq(regrid(E = E)) + faq(-kc * c[i,j,k])`;
 - `D(d) = makearray(i ∈ 2..5: -ddx(F = Fx, a = i, b = i - 1); i = 1: -ddx(F = Fx, a = 1, b = 5)) + faq(-kd * d[i,j,k])`.
 
-It covers argument bands and face sets (spec/plan.md §5.2.1–§5.2.3, D105, D123), and the coupling that `structure.block` reads (§5.2.4, D224). No term's state bands reach beyond its cell: `c`'s summand 0 reads `c` at the cell, and `d`'s summand 0 reads no state. Their argument variables are `Col.Mz` and `Col.Fx`: `Mz` read at the face above and the face below the cell, `Fx` one cell upwind along `lon`, wrapping at the seam. `Col.E` is an argument variable too (dimensions on `lon` and `lat`), but its `src` dimension is on no axis and reaches nothing, so the `regrid` term stays pointwise. Both cases give `axes` `{"horizontal": ["lon", "lat"], "vertical": "lev"}`, operators `transport` = locality `stencil` and `column`, `chemistry` = locality `pointwise`, the schedule `sequence` [`transport` `SSPRK43`, `chemistry` `Tsit5`] with default controls, and `step` `{"dt": 300}`; they differ only in `axes.faces`.
+It covers argument bands and face sets (spec/plan.md §5.2.1–§5.2.3, D105, D123), and the coupling that `structure.block` reads (§5.2.4, D224). No term's state bands reach beyond its cell: `c`'s summand 0 reads `c` at the cell, and `d`'s summand 0 reads no state. Their argument variables are `Col.Mz` and `Col.Fx` (`Mz` counts because it is data-fed: a constant parameter is no argument variable, D253): `Mz` read at the face above and the face below the cell, `Fx` one cell upwind along `lon`, wrapping at the seam. `Col.E` is a constant parameter, so D253 excludes it from the argument probe and the `regrid` term stays pointwise. Both cases give `axes` `{"horizontal": ["lon", "lat"], "vertical": "lev"}`, operators `transport` = locality `stencil` and `column`, `chemistry` = locality `pointwise`, the schedule `sequence` [`transport` `SSPRK43`, `chemistry` `Tsit5`] with default controls, and `step` `{"dt": 300}`; they differ only in `axes.faces`.
 
 ## Common to both cases
 
@@ -13,11 +13,13 @@ It covers argument bands and face sets (spec/plan.md §5.2.1–§5.2.3, D105, D1
 
 **Operators.** `transport`: locality `stencil`, radius `{"lat": [0, 0], "lon": [1, 0]}`, `structure.stencil.footprint` `[[-1, 0], [0, 0]]` (from the argument bands), stiffness `nonstiff` from the run config, `depends_on_t` false, `linear_in_u` true. `chemistry`: locality `pointwise`, `writes` `["Col.c", "Col.d"]`, `structure.class` `block_diagonal` with block `vars` `["Col.c", "Col.d"]`, `pattern` `[[1, 1], [2, 2]]`.
 
+**Forcing.** `forcing` `{"Col.Mz": {"source": "Fluxes", "file_variable": "Mz", "cadence": "const", "records_per_sample": 1, "shape": ["lon", "lat", "lev_nodes"]}}`; the operator holding `Col.c` summand 0 has `forcing` `["Col.Mz"]`.
+
 **Partition.** `ranks` and `tiles` `[1, 1]`; `halo` `{"lat": 0, "lon": 1}`; `shards` `{"root.1": 1}` (the pointwise `Tsit5` leaf has `dt_scope` `cell`).
 
 **Validation.** `rhs_sum`; `non_empty` for `chemistry` and `transport`, all passed (no `band_model` entry, D188).
 
-**Derived documents.** `rhs` and `jacobian` for both operators. Every document declares the five index sets. The operator references stay references: each right-hand-side document carries in `Col.operators` the definitions its terms reach.
+**Derived documents.** `rhs` and `jacobian` for both operators. Every document declares the five index sets. D250 evaluates the parameter-only observed `Col.Fx` in `derived/kept.esm` and supplies it to the transport RHS. The operator references stay references: each right-hand-side document carries in `Col.operators` the definitions its terms reach.
 
 ## faces
 

@@ -349,6 +349,7 @@ impl<'a, T: Scalar> LaneLeaf<'a, T> {
             &mut self.x,
             step,
             &mut None,
+            None,
         )
         .expect("lock-step leaves do not sample");
         self.lw = Some(lw);
