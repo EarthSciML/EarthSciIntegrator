@@ -915,9 +915,14 @@ function build_leaf(spec::AbstractDict, prob::ToyProblem, id::String, workspace_
     opsum = OperatorSum(ops)
     # Split stages have no adjoint and the fast implicit stages form their
     # Jacobian directly. Explicit split operators may provide only their RHS.
-    required_calls = split ? (:rhs,) : (:rhs, :jvp_u, :vjp_u)
-    for op in ops, call in required_calls
-        provides(op, call) || throw(ConfigError("operator '$(opname(op))' of leaf $id does not provide $call"))
+    # Restricted documents are checked where the actual leaf needs derivatives:
+    # the implicit matrix below and the adjoint in build_run.
+    for op in ops
+        restricted = op isa LeafOperator && split_jacobian(op.op)
+        required_calls = split || restricted ? (:rhs,) : (:rhs, :jvp_u, :vjp_u)
+        for call in required_calls
+            provides(op, call) || throw(ConfigError("operator '$(opname(op))' of leaf $id does not provide $call"))
+        end
     end
     # D145: the frozen sum joins the leaf's sum (and an IMEX leaf's explicit
     # part) as one constant operator, after the checks above: it provides no

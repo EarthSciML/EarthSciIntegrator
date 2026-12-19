@@ -158,9 +158,9 @@ include("serve.jl")
     odefunction(ops::OperatorSum; inplace=true)
     odefunction(leaf::LeafNode; inplace=true)
 
-The sum of a leaf's operators as a `SciMLBase.ODEFunction` with `jac`, `tgrad`,
-`vjp` and `jvp` filled from the operator calls (operator-interface.md §5,
-D33).
+The sum of a leaf's operators as a `SciMLBase.ODEFunction`. The adapter
+supplies `jac` and `tgrad`, and in-place `vjp` and `jvp`, when the operators
+provide the corresponding derivatives (operator-interface.md §5, D33).
 """
 function odefunction end
 

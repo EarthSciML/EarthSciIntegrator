@@ -1423,6 +1423,9 @@ impl Team<'_> {
         let sets = &self.team.sets;
         let f = &f;
         let profile = crate::profile::context();
+        // D260: the parts' threads end with this `std::thread::scope`,
+        // inside the caller's parameter scopes.
+        let params = crate::planned::ParamScope::context();
         // D251: the invocation's invariant values on every thread.
         let invariants = crate::planned::InvariantScope::current();
         let invariants = &invariants;
@@ -1432,9 +1435,11 @@ impl Team<'_> {
                 .enumerate()
                 .map(|(k, (at, pos, dofs))| {
                     let profile = profile.clone();
+                    let params = params.clone();
                     crate::count_thread_start();
                     s.spawn(move || {
                         let _profile = crate::profile::enter(profile);
+                        let _params = params.enter();
                         let _invariants = invariants.as_ref().map(|i| i.enter());
                         let _scope = crate::planned::CellScope::enter(sets.clone(), at);
                         let r = f(k, &pos, &dofs);

@@ -58,6 +58,36 @@ function _adjoint_run(fixture, case)
     return run, pp
 end
 
+@testset "bounded restricted solve refuses an adjoint" begin
+    input = joinpath(PFIX, "toy_resolve_decay", "resolve.run.json")
+    cfg = JSON.parsefile(input)
+    model = JSON.parsefile(joinpath(dirname(input), cfg["model"]))
+    box = model["models"]["Box"]
+    # x' = -x supports the leaf adjoint; 2z = x still needs d(residual)/dx.
+    box["equations"][2]["rhs"]["args"][2] = "x"
+    box["variables"]["z"]["lb"] = 0.0
+    popfirst!(cfg["schedule"]["sequence"])
+    mktempdir() do dir
+        cfg["model"] = "model.esm"
+        write(joinpath(dir, cfg["model"]), JSON.json(model))
+        path = joinpath(dir, "run.json")
+        write(path, JSON.json(cfg))
+        draft = AR.plan(path)
+        @test haskey(AR.plan_dict(draft)["derived"], "derived/alg.split_jacobian.esm")
+        out = joinpath(dir, "plan")
+        AR.write_plan(draft, out)
+        run, pp = AR.build_plan_run(out)
+        @test AR.forward!(run).retcode == "Success"
+        @test _end(run, pp, "Box.z") ≈ _end(run, pp, "Box.x") ./ 2
+
+        rc = Dict{String, Any}(
+            "esm_integrator" => "0.1.0", "schedule" => pp.plan["schedule"], "step" => pp.plan["step"],
+            "adjoint" => Dict("functional" => Dict("sum" => "Box.z", "over" => "final"), "wrt" => ["u0"])
+        )
+        @test_throws r"solve node z_after does not provide vjp_u" AR.build_run(rc; tspan = pp.prob.tspan, prob = pp.prob)
+    end
+end
+
 """
 The relative error of central differences of the frozen-tape functional
 (spec/adjoint.md §7.2) against the gradient's directional derivative, the

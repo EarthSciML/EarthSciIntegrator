@@ -17,8 +17,9 @@
 //!   term is left out when `f_t` is not formed (§4.2) or `d_i = 0`;
 //! - `u_{n+1} = u_n + Σ_i b_i k_i` ascending, and `e = Σ_i b̃_i k_i` (in f64);
 //! - a stage whose row of `A` and whose `c_i` equal the previous stage's
-//!   reuses its `f` value (OrdinaryDiffEq's test, from the third stage on;
-//!   §4.1). This is KPP's `new_f` for the KPP tables.
+//!   reuses its `f` value, from the second stage on (§4.1, D264; OrdinaryDiffEq
+//!   applies the test from the third stage on). This is KPP's `new_f` for the
+//!   KPP tables.
 //!
 //! **Rosenbrock23** (`src/rosenbrock_perform_step.jl:34-140`, the ode23s
 //! step). With `γ = h·d` and `σ = 1/γ`, OrdinaryDiffEq factors
@@ -122,11 +123,16 @@ impl Rosenbrock {
                 {
                     return Err(format!("{}: coefficient sizes differ from stages", t.name));
                 }
-                // OrdinaryDiffEqRosenbrock src/rosenbrock_perform_step.jl:470-474:
-                // `stage > 2 && c[stage] == c[stage-1] && all(A[stage, j] ==
-                // A[stage-1, j] for j in 1:stage-1)`.
+                // Stage `i ≥ 1` takes stage `i − 1`'s f value when its time and
+                // state are that stage's: `c_i = c_{i−1}` and `A_ij = A_{i−1,j}`
+                // for every `j < i` (so `A_{i,i−1} = 0`). Both states are
+                // formed by the same operations (`stage_state` skips zero
+                // coefficients; stage 0's state is `u_n` itself), so they are
+                // equal bit for bit (spec/methods.md §4.1, D264).
+                // OrdinaryDiffEqRosenbrock (src/rosenbrock_perform_step.jl:470-474)
+                // applies the same test from the third stage on only.
                 let reuse_f = (0..s)
-                    .map(|i| i >= 2 && c[i] == c[i - 1] && (0..i).all(|j| a[i][j] == a[i - 1][j]))
+                    .map(|i| i >= 1 && c[i] == c[i - 1] && (0..i).all(|j| a[i][j] == a[i - 1][j]))
                     .collect();
                 RosForm::Transformed {
                     a,
@@ -747,35 +753,52 @@ mod tests {
         }
     }
 
+    /// The reuse rule (spec/methods.md §4.1, D264) on every Rosenbrock
+    /// method in the table: a stage reuses an evaluation exactly when its
+    /// time and stage state equal an earlier stage's, and that earlier stage
+    /// is always the previous one, so one held f value suffices.
     #[test]
-    fn kpp_new_f_is_the_reuse_rule() {
-        for t in all_tableaus().filter(|t| t.kpp.is_some()) {
+    fn reuse_rule_is_equal_stage_state_and_time() {
+        let mut gains = Vec::new();
+        for t in all_tableaus().filter(|t| t.family == Family::Rosenbrock) {
             let m = Rosenbrock::from_tableau(t).unwrap();
-            let RosForm::Transformed { reuse_f, .. } = &m.form else {
-                panic!()
+            let RosForm::Transformed { a, c, reuse_f, .. } = &m.form else {
+                continue;
             };
-            let new_f = &t.kpp.as_ref().unwrap().new_f;
-            // From the third stage on, every stage KPP does not re-evaluate is
-            // one this rule reuses. KPP_Rodas3's second stage (KPP reuses the
-            // first stage's f there) and KPP_Rodas4's sixth (KPP evaluates
-            // it) differ only in the evaluation count.
-            for (i, (&r, &nf)) in reuse_f.iter().zip(new_f).enumerate().skip(2) {
-                if !nf {
-                    assert!(r, "{} stage {i}", t.name);
+            let s = m.stages;
+            // Stage i's state is u_n + Σ_{j<i} A_ij k_j: rows padded with zeros.
+            let row = |i: usize| {
+                (0..s)
+                    .map(|j| if j < i { a[i][j] } else { 0.0 })
+                    .collect::<Vec<_>>()
+            };
+            for i in 0..s {
+                let equal: Vec<usize> = (0..i)
+                    .filter(|&e| c[i] == c[e] && row(i) == row(e))
+                    .collect();
+                assert_eq!(reuse_f[i], !equal.is_empty(), "{} stage {i}", t.name);
+                if reuse_f[i] {
+                    assert_eq!(equal, [i - 1], "{} stage {i}", t.name);
+                    gains.push(format!("{} {i}", t.name));
                 }
             }
+            // KPP's `new_f` is the same rule.
+            if let Some(kpp) = &t.kpp {
+                let new_f: Vec<bool> = reuse_f.iter().map(|r| !r).collect();
+                assert_eq!(new_f, kpp.new_f, "{}", t.name);
+            }
         }
-        // ROS3P's third stage repeats its second (spec/methods.md §4.1 names
-        // Rodas4, but Rodas4's last two rows of A differ: A_65 = 1).
-        let rows = |name: &str| {
-            let m = Rosenbrock::from_tableau(crate::tableau::tableau(name).unwrap()).unwrap();
-            let RosForm::Transformed { reuse_f, .. } = m.form else {
-                panic!()
-            };
-            reuse_f
-        };
-        assert_eq!(rows("ROS3P"), [false, false, true]);
-        assert!(rows("Rodas4").iter().all(|r| !r));
+        gains.sort();
+        assert_eq!(
+            gains,
+            [
+                "KPP_Rodas3 1",
+                "KPP_Ros3 2",
+                "KPP_Ros4 3",
+                "ROS3P 2",
+                "Rodas3 1"
+            ]
+        );
     }
 
     #[test]

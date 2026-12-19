@@ -6,7 +6,7 @@ spec/toy-problems.md §1.13 (`tests/conformance/toys/solve_limit.esm`): the alge
 
 `step` `{"after": "z_solve", "hit": [], "limits": ["Box.lim", {"max": 1}], "resolution": 0.01}` (D138); the root sequence is the solve node `z_solve` (newton, `block_lu`), then the ForwardEuler leaf `root.1` with `dt` `step`.
 
-**Derived.** Box.lim.limit.esm, alg.jacobian.esm, alg.residual.esm, decay.jacobian.esm, decay.rhs.esm
+**Derived.** Box.lim.limit.esm, alg.jacobian.esm, alg.residual.esm, decay.rhs.esm, decay.split_jacobian.esm
 
 ## before
 
