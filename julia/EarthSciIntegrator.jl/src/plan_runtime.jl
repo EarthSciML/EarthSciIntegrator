@@ -255,7 +255,19 @@ end
 # kept observeds' slots replaced: one set built for the document's program,
 # sharing `fs`'s other buffers.
 function fill_array_inputs(inputs, fs, p, kept = nothing; arrays = true)
-    (arrays ? isempty(inputs.slots) : true) && isempty(inputs.kept_slots) && return fs
+    n_arrays = arrays ? length(inputs.slots) : 0
+    n_replacements = n_arrays + length(inputs.kept_slots)
+    n_replacements == 0 && return fs
+    # Replacement keeps the base set's slots. Use the program's slots when
+    # building from a different layout.
+    if n_replacements == 1 && fs.slots === EarthSciAST.forcing_slots(inputs.prog)
+        if n_arrays == 1
+            i, r = only(inputs.slots)
+            return EarthSciAST.replace_forcing(fs, i, p[r])
+        end
+        i, k = only(inputs.kept_slots)
+        return EarthSciAST.replace_forcing(fs, i, kept[k])
+    end
     bufs = Vector{Any}(fs.bufs)
     if arrays
         for (i, r) in inputs.slots

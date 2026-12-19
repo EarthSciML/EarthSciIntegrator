@@ -345,6 +345,39 @@ end
                     @test first(MP.kept_values!(kv, p)) == g1
                 end
             end
+            @testset "a kept-only refresh shares the scheduled array buffers" begin
+                kept_slot, _ = only(inputs.kept_slots)
+                k = MP.increment_range(pp.prob.pnames, "Box.k", 3)
+                # The generated consumer still declares Box.k. Leave that
+                # slot at its default so only Box.kr follows k in this lookup.
+                consumer_inputs = MP.ArrayInputs(inputs.kept_slots, inputs.kept, rhs.prog)
+                append!(consumer_inputs.slots, [(i, r) for (i, r) in inputs.slots if r != k])
+                @test !isempty(consumer_inputs.slots)
+                p = copy(run.p)
+                original = MP.with_array_inputs(consumer_inputs, fs, p)
+                q = copy(p)
+                q[k] .+= 1
+                refreshed = MP.with_array_inputs(consumer_inputs, fs, q)
+                @test refreshed.bufs[kept_slot] == q[k]
+                @test original.bufs[kept_slot] == p[k]
+                for (i, _) in consumer_inputs.slots
+                    @test refreshed.bufs[i] === original.bufs[i]
+                end
+            end
+            @testset "one slot needs only one buffer-list copy" begin
+                kept_slot, i = only(inputs.kept_slots)
+                p = run.p
+                _, values = MP.kept_values!(inputs.kept, p)
+                refresh() = MP.fill_array_inputs(inputs, fs, p, values; arrays = false)
+                function batched_refresh()
+                    bufs = Vector{Any}(fs.bufs)
+                    bufs[kept_slot] = values[i]
+                    return MP.EarthSciAST.forcing_set(inputs.prog, bufs)
+                end
+                refresh()
+                batched_refresh()
+                @test (@allocated refresh()) < (@allocated batched_refresh())
+            end
             @testset "a run with the checks on gives the run's results" begin
                 MP.forward!(run)
                 @test run.retcode == "Success"
