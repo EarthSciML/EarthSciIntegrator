@@ -149,6 +149,82 @@ const _SW_METHODS = ("TRBDF2", "Kvaerno4", "Tsit5")
         @test [SW.zero_side(op) for op in (">", "<=", ">=", "<")] == [-1, -1, 1, 1]
     end
 
+    @testset "a site reads a state or is a function of t and data alone (D266)" begin
+        cmp(op, a, b) = Dict{String, Any}("op" => op, "args" => Any[a, b])
+        mul(a, b) = Dict{String, Any}("op" => "*", "args" => Any[a, b])
+        eq(x, c) = Dict{String, Any}(
+            "lhs" => Dict{String, Any}("op" => "D", "args" => Any[x], "wrt" => "t"),
+            "rhs" => Dict{String, Any}("op" => "ifelse", "args" => Any[c, 1.0, 0.0]),
+        )
+        var(ty) = Dict{String, Any}("type" => ty, "default" => 0.0)
+        rhs = Dict{String, Any}(
+            "models" => Dict{String, Any}(
+                "M" => Dict{String, Any}(
+                    "variables" => merge(
+                        Dict{String, Any}(v => var("unknown") for v in ("s", "o", "r", "a", "b", "c", "d", "e", "f", "g", "u")),
+                        Dict{String, Any}("k" => var("parameter")),
+                    ),
+                    "equations" => Any[
+                        Dict{String, Any}(
+                            "lhs" => Dict{String, Any}("op" => "D", "args" => Any["M.s"], "wrt" => "t"), "rhs" => 1.0
+                        ),
+                        # `M.o` is fed by a parameter and `t`, `M.r` by a state.
+                        Dict{String, Any}("lhs" => "M.o", "rhs" => mul("M.k", "t")),
+                        Dict{String, Any}("lhs" => "M.r", "rhs" => mul("M.s", "t")),
+                        eq("M.a", cmp(">", "M.o", 0.0)),
+                        eq("M.b", cmp(">=", "t", 1.0)),
+                        eq("M.c", cmp("<", "M.k", "t")),
+                        eq("M.d", cmp(">", "M.r", 0.0)),
+                        eq("M.e", cmp(">", "M.s", "M.o")),
+                        # `M.u` is declared, not a parameter, and has no
+                        # equation: it is taken to be a state.
+                        eq("M.f", cmp(">", Dict{String, Any}("op" => "+", "args" => Any["M.u", "t"]), 0.0)),
+                    ],
+                )
+            )
+        )
+        found = SW.discover(rhs)
+        @test [(s.a, s.state_free) for s in found] ==
+            [("M.o", true), ("t", true), ("M.k", true), ("M.r", false), ("M.s", false), (Dict("op" => "+", "args" => Any["M.u", "t"]), false)]
+    end
+
+    @testset "a surface that reads no state is decided without fields (D266)" begin
+        out = _switch_plan("state_free", "TRBDF2")
+        function go(on)
+            SW._STATE_FREE_RATES[] = on
+            try
+                run, pp = SW.build_plan_run(out)
+                profile_reset!()
+                profile_enable!()
+                try
+                    SW.forward!(run; history = true)
+                finally
+                    profile_enable!(false)
+                end
+                r = profile_report()
+                _, routs, _ = SW.replay(run)
+                n = sum(d["evaluations"] for d in r["documents"] if occursin("rhs", d["document"]); init = 0)
+                return run, pp, n, _bitwise(routs, run.outputs)
+            finally
+                SW._STATE_FREE_RATES[] = true
+            end
+        end
+        fast, pp, nfast, same = go(true)
+        slow, _, nslow, sslow = go(false)
+        @test same && sslow
+        # The same decisions, so the same steps and states, bit for bit.
+        @test length(fast.outputs) == length(slow.outputs) &&
+            all(i -> fast.outputs[i][1] === slow.outputs[i][1] && SW.bitwise_same(fast.outputs[i][2], slow.outputs[i][2]), eachindex(fast.outputs))
+        # 41 surfaces start at g = 0 in the first invocation, decided in at
+        # least two passes, and 39 in the second; only `M.s > 0` needs the
+        # fields, two per pass.
+        @test nslow - nfast >= 2 * (2 * 40 + 39)
+        u = fast.outputs[end][2]
+        x = u[SW.layout_dofs(pp, ["M.x"])]
+        @test x ≈ [i == 3 ? 2.0 : -2.0 for i in 1:40] atol = 1.0e-9
+        @test u[SW.layout_dofs(pp, ["M.s", "M.z"])] ≈ [2.0, 5.0] atol = 1.0e-9
+    end
+
     @testset "a comparison exactly at 0 starts on its side as written (issue #136, D180)" begin
         fix = joinpath(CONF, "plans", "fixtures", "zero_side")
         function ends(case, alg = nothing)

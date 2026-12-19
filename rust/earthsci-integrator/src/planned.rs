@@ -562,6 +562,9 @@ struct SwitchingPrograms {
     ks: Vec<(usize, usize, usize)>,
     /// Per site, the side its first comparison takes where `g = 0`.
     zero: Vec<i8>,
+    /// Per site, whether each of its comparisons in the operator's
+    /// right-hand-side document reads no state (D266).
+    state_free: Vec<bool>,
     /// The switching document.
     g: RhsProgram,
     /// The right-hand-side, Jacobian and time-derivative documents with
@@ -2595,6 +2598,9 @@ pub(crate) struct Switching {
     /// Per site, the side its first comparison takes where `g = 0`, as
     /// written (spec/methods.md §16.3, D180).
     zero: Vec<i8>,
+    /// Per site, whether each of its comparisons in the operator's
+    /// right-hand-side document reads no state (D266).
+    state_free: Vec<bool>,
     /// The plan's number of parameters: a longer `p` carries shifts.
     n_params: usize,
     /// The right-hand-side, Jacobian and time-derivative documents with
@@ -3537,6 +3543,18 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
                     .iter()
                     .zip(&s.zero)
                     .flat_map(|(site, &z)| (site.slot..site.slot + site.cells).map(move |k| (k, z)))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+    fn switch_state_free(&self) -> Vec<(usize, bool)> {
+        self.switching
+            .as_ref()
+            .map(|s| {
+                s.sites
+                    .iter()
+                    .zip(&s.state_free)
+                    .flat_map(|(site, &f)| (site.slot..site.slot + site.cells).map(move |k| (k, f)))
                     .collect()
             })
             .unwrap_or_default()
@@ -5167,7 +5185,11 @@ fn load_plan_from<T: Scalar>(
         let read = |path: &str| files.doc(path).map_err(|e| refuse(&b.name, path, e));
         let doc = read(&b.rhs_path)?;
         let mut mine: Vec<(usize, crate::switching::Site)> = Vec::new();
+        // A site is state-free here when each of its comparisons in this
+        // document is (D266).
+        let mut free: BTreeMap<usize, bool> = BTreeMap::new();
         for s in found {
+            let state_free = s.state_free;
             let k = match site_index.find(&s, |k| k) {
                 Some((k, _, _)) => k,
                 None => {
@@ -5178,6 +5200,7 @@ fn load_plan_from<T: Scalar>(
                 }
             };
             mine.push((k, sites[k].0.clone()));
+            *free.entry(k).or_insert(true) &= state_free;
         }
         // Two of the document's sites may be cells of one found before.
         mine.sort_by_key(|(k, _)| *k);
@@ -5220,6 +5243,7 @@ fn load_plan_from<T: Scalar>(
                     .map(|(k, s)| (*k, sites[*k].1, s.cells()))
                     .collect(),
                 zero: mine.iter().map(|(k, _)| sites[*k].0.zero).collect(),
+                state_free: mine.iter().map(|(k, _)| free[k]).collect(),
                 g,
                 rhs,
                 jac,
@@ -5290,6 +5314,7 @@ fn load_plan_from<T: Scalar>(
                     g,
                     sites,
                     zero: sp.zero,
+                    state_free: sp.state_free,
                     n_params: m.params.len(),
                     rhs: shifted(sp.rhs, &b.rhs_prog, rhs_path)?,
                     jac: match (&b.jac_prog, jac_path) {
@@ -8627,6 +8652,7 @@ mod tests {
             sites: Switching::bind_sites(&g, &[(ids[0], 0, 4), (ids[1], 4, 4)]).unwrap(),
             g: bind(g),
             zero: vec![1, 1],
+            state_free: vec![false, false],
             n_params: 0,
             rhs: Some(shifted),
             jac: None,

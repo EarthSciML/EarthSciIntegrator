@@ -1,0 +1,26 @@
+{
+  "esm_integrator": "0.1.0",
+  "description": "D266: switch_state_free on TRBDF2, one invocation per unit of time.",
+  "model": "../toys/switch_state_free.esm",
+  "operators": {
+    "m": {
+      "select": {
+        "components": "M"
+      }
+    }
+  },
+  "step": {
+    "dt": 1
+  },
+  "schedule": {
+    "leaf": "m",
+    "alg": "TRBDF2",
+    "jacobian": "symbolic",
+    "linsolve": "dense_lu",
+    "control": {
+      "reltol": 1e-08,
+      "abstol": 1e-10,
+      "dt_scope": "global"
+    }
+  }
+}

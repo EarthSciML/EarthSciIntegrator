@@ -40,6 +40,9 @@ scalar site. `key` is the comparison per cell with its index names numbered
 in order of first appearance, `cnames` those names by number (§16.1); `fkey`
 and `fnames` are the same for `b OP a`. `zero` is the side the comparison takes
 where `g = 0`, as written (§16.3, D180); a site's is its first comparison's.
+`state_free`: neither operand reads a state of the document, directly or
+through observeds; its switching function is a function of `t` and the
+parameters alone, whose rates need no field (§16.4, D266).
 """
 struct Site
     a::Any
@@ -54,6 +57,7 @@ struct Site
     fkey::String
     fnames::Vector{String}
     zero::Int8
+    state_free::Bool
 end
 
 # A canonical JSON text of `x`, object keys sorted, for comparing operands.
@@ -110,10 +114,10 @@ function _cell_key(x, y, idx::Vector{String})
 end
 
 # A comparison `a OP b` as a site with its keys (§16.1).
-function _make_site(a, b, idx, lo, ext, shape, elementwise, zero, ca, cb, cidx)
+function _make_site(a, b, idx, lo, ext, shape, elementwise, zero, ca, cb, cidx; state_free::Bool = false)
     key, cnames = _cell_key(ca, cb, cidx)
     fkey, fnames = _cell_key(cb, ca, cidx)
-    return Site(a, b, idx, lo, ext, shape, elementwise, key, cnames, fkey, fnames, zero)
+    return Site(a, b, idx, lo, ext, shape, elementwise, key, cnames, fkey, fnames, zero, state_free)
 end
 
 """
@@ -187,16 +191,23 @@ _op(e) = e isa AbstractDict ? get(e, "op", nothing) : nothing
 _args(e) = e isa AbstractDict ? get(e, "args", Any[]) : Any[]
 _isuint(x) = x isa Integer && !(x isa Bool) && x >= 0
 
-"""What a document says about its variables (full names `Model.var`), its states, observeds and index sets."""
+"""
+What a document says about its variables (full names `Model.var`), its
+states, observeds and index sets; `unbound`, its declared variables other
+than parameters with neither a `D` nor an observed equation, which
+[`_reads_state`](@ref) counts as states.
+"""
 struct _DocNames
     shapes::Dict{String, Vector{String}}
     states::Set{String}
     observed::Dict{String, Any}
     sizes::Dict{String, Int}
+    unbound::Set{String}
 end
 
 function _DocNames(doc)
-    n = _DocNames(Dict{String, Vector{String}}(), Set{String}(), Dict{String, Any}(), Dict{String, Int}())
+    n = _DocNames(Dict{String, Vector{String}}(), Set{String}(), Dict{String, Any}(), Dict{String, Int}(), Set{String}())
+    declared = Tuple{String, Any}[]
     for (x, d) in get(doc, "index_sets", Dict())
         sz = get(d, "size", nothing)
         _isuint(sz) && (n.sizes[x] = Int(sz))
@@ -205,6 +216,7 @@ function _DocNames(doc)
         for (v, d) in get(m, "variables", Dict())
             sh = get(d, "shape", nothing)
             n.shapes["$mname.$v"] = sh isa AbstractVector ? String[x for x in sh if x isa AbstractString] : String[]
+            push!(declared, ("$mname.$v", d isa AbstractDict ? get(d, "type", nothing) : nothing))
         end
         for eq in get(m, "equations", Any[])
             lhs = eq["lhs"]
@@ -214,6 +226,9 @@ function _DocNames(doc)
                 push!(n.states, String(first(lhs["args"])))
             end
         end
+    end
+    for (v, ty) in declared
+        ty == "parameter" || v in n.states || haskey(n.observed, v) || push!(n.unbound, v)
     end
     return n
 end
@@ -299,6 +314,26 @@ function _varies(n::_DocNames, e, seen::Vector{String})
     return false
 end
 
+# Whether `e` reads a state, directly or through observeds (`t` does not
+# count): a declared variable with a `D` equation, or one of `n.unbound`.
+function _reads_state(n::_DocNames, e, seen::Vector{String})
+    if e isa AbstractString
+        (e in n.states || e in n.unbound) && return true
+        e in seen && return false
+        d = get(n.observed, e, nothing)
+        d === nothing && return false
+        push!(seen, e)
+        r = _reads_state(n, d, seen)
+        pop!(seen)
+        return r
+    elseif e isa AbstractVector
+        return any(x -> _reads_state(n, x, seen), e)
+    elseif e isa AbstractDict
+        return any(x -> _reads_state(n, x, seen), values(e))
+    end
+    return false
+end
+
 # A `faq`'s indices and bounds. Site discovery takes only cell maps.
 # Product rewriting also needs the indices bound by reductions.
 function _faq_context(n::_DocNames, e, offsets::Bool, reductions::Bool)
@@ -349,9 +384,10 @@ end
 function _site(n::_DocNames, op, a, b, ctx)
     zero = zero_side(op)
     (_varies(n, a, String[]) || _varies(n, b, String[])) || return nothing
+    state_free = !(_reads_state(n, a, String[]) || _reads_state(n, b, String[]))
     none = String[]
     if _scalar(n, a, none, none) && _scalar(n, b, none, none)
-        return _make_site(a, b, none, Int[], Int[], none, false, zero, a, b, none)
+        return _make_site(a, b, none, Int[], Int[], none, false, zero, a, b, none; state_free)
     end
     if ctx !== nothing
         out, lo, ext = ctx
@@ -359,7 +395,7 @@ function _site(n::_DocNames, op, a, b, ctx)
         # Its cells: the `faq`'s index names the operands read, in output order.
         _, read = _cell_key(a, b, out)
         keep = findall(in(read), out)
-        return _make_site(a, b, out[keep], lo[keep], ext[keep], none, false, zero, a, b, out)
+        return _make_site(a, b, out[keep], lo[keep], ext[keep], none, false, zero, a, b, out; state_free)
     end
     oka, sa = _elementwise(n, a)
     okb, sb = _elementwise(n, b)
@@ -378,7 +414,7 @@ function _site(n::_DocNames, op, a, b, ctx)
     cn = _cell_names(length(shape))
     return _make_site(
         a, b, none, ones(Int, length(shape)), Int[n.sizes[x] for x in shape], copy(shape), true, zero,
-        _indexed(a, n, shape, cn), _indexed(b, n, shape, cn), cn
+        _indexed(a, n, shape, cn), _indexed(b, n, shape, cn), cn; state_free
     )
 end
 
@@ -603,6 +639,21 @@ written (spec/methods.md §16.3, D180). A surface not listed starts there on +1.
 """
 switch_zero_sides(::AbstractOperator) = Pair{Int, Int8}[]
 switch_zero_sides(s::OperatorSum) = reduce(vcat, (switch_zero_sides(op) for op in s.ops); init = Pair{Int, Int8}[])
+"""
+Per switching surface of [`switches`](@ref), `K => state_free`: whether its
+switching function, as the operator's documents write it, reads no state,
+directly or through observeds (spec/methods.md §16.4, D266). A surface not
+listed is taken to read one.
+"""
+switch_state_free(::AbstractOperator) = Pair{Int, Bool}[]
+function switch_state_free(s::OperatorSum)
+    out = Pair{Int, Bool}[]
+    for op in s.ops
+        free = Dict{Int, Bool}(switch_state_free(op))
+        append!(out, (k => get(free, k, false) for k in switches(op)))
+    end
+    return out
+end
 """`out[K] = g_K(u, p, t)` for each slot `K` of the operator's switching surfaces (spec/methods.md §16.2)."""
 switching!(::AbstractOperator, out, u, p, t) = out
 function switching!(s::OperatorSum, out, u, p, t)
@@ -635,6 +686,7 @@ mutable struct SwitchState{O}
     mode::SwMode
     can_slide::Bool
     zero::Vector{Int8}
+    state_free::Vector{Bool}
     scale::Float64
     ops::O
 end
@@ -645,7 +697,15 @@ function SwitchState(ops, nparams::Int, can_slide::Bool)
     isempty(ks) && return nothing
     sides = Dict{Int, Int8}(switch_zero_sides(ops))
     zero = Int8[get(sides, k, Int8(1)) for k in ks]
-    return SwitchState(ks, nparams, nparams + last(ks), SwMode(fill(Int8(1), length(ks)), Int[]), can_slide, zero, 1.0, ops)
+    # State-free in every operator that lists it; unknown reads a state.
+    free = Dict{Int, Bool}()
+    for (k, f) in switch_state_free(ops)
+        free[k] = get(free, k, true) & f
+    end
+    state_free = Bool[get(free, k, false) for k in ks]
+    return SwitchState(
+        ks, nparams, nparams + last(ks), SwMode(fill(Int8(1), length(ks)), Int[]), can_slide, zero, state_free, 1.0, ops
+    )
 end
 
 """Part `ops` of a leaf's operators evaluated in the leaf's mode (§16.3); `s.ops` is the whole leaf."""
@@ -812,9 +872,40 @@ sw_crossed(start, stop) = any(j -> start[j] >= 0 && stop[j] < 0, eachindex(start
 """`φ`, the smallest monitor among those that start at or above 0 (§16.6)."""
 sw_phi(start, m) = minimum((m[j] for j in eachindex(start) if start[j] >= 0); init = Inf)
 
+# Whether the decisions take a state-free surface's rate without its fields
+# (D266). Only tests turn it off, to compare with the fields' rates.
+const _STATE_FREE_RATES = Ref(true)
+
+"""
+The rates `∂g_i/∂t` at `(u, t)` of the leaf's surfaces whose switching
+functions read no state (§16.4, D266), computed on first use and shared by
+every decision at that point: such a `g_i` never reads `u`, so its central
+difference along any field `v`, `(g_i(u + εv, t + ε) - g_i(u - εv, t - ε)) / 2ε`,
+is `(g_i(u, t + ε) - g_i(u, t - ε)) / 2ε` bit for bit, and `D₋ = D₊`.
+"""
+mutable struct _FreeRates
+    r::Union{Nothing, Vector{Float64}}
+end
+_FreeRates() = _FreeRates(nothing)
+
+function _free_rates!(c::_FreeRates, s::SwitchState, u, p, t)
+    c.r === nothing || return c.r
+    e = _sw_eps(s, t)
+    uf = Float64[u[j] for j in eachindex(u)]
+    gp = switching_values(s, uf, p, t + e)
+    gm = switching_values(s, uf, p, t - e)
+    c.r = Float64[(gp[i] - gm[i]) / (2.0 * e) for i in eachindex(gp)]
+    return c.r
+end
+
 """The decision of §16.4 for surface `i`, reached at `(u, t)`: `0` to slide, else the side."""
-function _reached(s::SwitchState, mode::SwMode, i::Int, side::Int8, u, p, t)
-    dm, dp = _sides(s, mode, i, u, p, t)
+function _reached(s::SwitchState, mode::SwMode, i::Int, side::Int8, u, p, t, free::_FreeRates)
+    dm, dp = if s.state_free[i] && _STATE_FREE_RATES[]
+        d = _free_rates!(free, s, u, p, t)[i]
+        d, d
+    else
+        _sides(s, mode, i, u, p, t)
+    end
     dm > 0 && dp < 0 && return Int8(0)
     dm > 0 && return Int8(1)
     dp < 0 && return Int8(-1)
@@ -873,10 +964,11 @@ function sw_start!(s::SwitchState, u, p, t)
     # Another zero surface can change this one's rates as it adopts its
     # outgoing mode. Validate sliding only once those decisions agree.
     seen = Set{Tuple{Vector{Int8}, Vector{Int}}}()
+    free = _FreeRates()
     while true
         before = (copy(mode.side), copy(mode.sliding))
         for i in at_zero
-            _decide!(mode, i, _reached(s, mode, i, s.zero[i], u, p, t))
+            _decide!(mode, i, _reached(s, mode, i, s.zero[i], u, p, t, free))
         end
         (length(at_zero) <= 1 || (mode.side, mode.sliding) == before) && break
         before in seen && throw(UnsupportedError("the switching modes at the start of the invocation cycle (spec/methods.md §16.3)"))
@@ -900,10 +992,11 @@ function sw_after!(s::SwitchState, start, stop, u, p, t)
         end
     end
     g = switching_values(s, u, p, t)
+    free = _FreeRates()
     for (i, gi) in enumerate(g)
         if cross(i)
             side = gi > 0 ? Int8(1) : gi < 0 ? Int8(-1) : s.mode.side[i]
-            r = _reached(s, s.mode, i, side, u, p, t)
+            r = _reached(s, s.mode, i, side, u, p, t, free)
             mode = SwMode(copy(s.mode.side), copy(s.mode.sliding))
             _decide!(mode, i, r)
             r == 0 && _check_sliding(s, mode, i, u, p, t)

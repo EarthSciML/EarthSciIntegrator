@@ -1,0 +1,257 @@
+{
+ "esm": "2.1.0",
+ "metadata": {
+  "name": "switch_state_free",
+  "description": "D266: forty switching surfaces whose functions read no state, q_i = w_i t > 0 with w_i = 0 but in cells 3 (0.5) and 7 (-0.5), so that every one starts at g = 0, and t >= 1, at g = 0 at the second invocation's start; and one that reads a state, s > 0, at g = 0 at the first. x_i' = 1 where q_i > 0 and -1 elsewhere, s' = 1, z' = 2 where s > 0 plus 1 from t = 1."
+ },
+ "index_sets": {
+  "cell": {
+   "kind": "interval",
+   "size": 40
+  }
+ },
+ "models": {
+  "M": {
+   "variables": {
+    "x": {
+     "type": "unknown",
+     "units": "1",
+     "shape": [
+      "cell"
+     ],
+     "default": 0.0,
+     "description": "state"
+    },
+    "w": {
+     "type": "parameter",
+     "units": "1/s",
+     "shape": [
+      "cell"
+     ],
+     "default": [
+      0.0,
+      0.0,
+      0.5,
+      0.0,
+      0.0,
+      0.0,
+      -0.5,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0
+     ],
+     "description": "slope of q"
+    },
+    "q": {
+     "type": "unknown",
+     "units": "1",
+     "shape": [
+      "cell"
+     ],
+     "description": "a function of t and w alone"
+    },
+    "s": {
+     "type": "unknown",
+     "units": "1",
+     "default": 0.0,
+     "description": "state"
+    },
+    "z": {
+     "type": "unknown",
+     "units": "1",
+     "default": 0.0,
+     "description": "state"
+    }
+   },
+   "equations": [
+    {
+     "lhs": "q",
+     "rhs": {
+      "op": "makearray",
+      "args": [],
+      "regions": [
+       [
+        [
+         1,
+         40
+        ]
+       ]
+      ],
+      "values": [
+       {
+        "op": "faq",
+        "args": [],
+        "output_idx": [
+         "i"
+        ],
+        "ranges": {
+         "i": [
+          1,
+          40
+         ]
+        },
+        "expr": {
+         "op": "*",
+         "args": [
+          {
+           "op": "index",
+           "args": [
+            "w",
+            "i"
+           ]
+          },
+          "t"
+         ]
+        }
+       }
+      ]
+     }
+    },
+    {
+     "lhs": {
+      "op": "D",
+      "args": [
+       "x"
+      ],
+      "wrt": "t"
+     },
+     "rhs": {
+      "op": "makearray",
+      "args": [],
+      "regions": [
+       [
+        [
+         1,
+         40
+        ]
+       ]
+      ],
+      "values": [
+       {
+        "op": "faq",
+        "args": [],
+        "output_idx": [
+         "i"
+        ],
+        "ranges": {
+         "i": [
+          1,
+          40
+         ]
+        },
+        "expr": {
+         "op": "ifelse",
+         "args": [
+          {
+           "op": ">",
+           "args": [
+            {
+             "op": "index",
+             "args": [
+              "q",
+              "i"
+             ]
+            },
+            0
+           ]
+          },
+          1,
+          -1
+         ]
+        }
+       }
+      ]
+     }
+    },
+    {
+     "lhs": {
+      "op": "D",
+      "args": [
+       "s"
+      ],
+      "wrt": "t"
+     },
+     "rhs": 1
+    },
+    {
+     "lhs": {
+      "op": "D",
+      "args": [
+       "z"
+      ],
+      "wrt": "t"
+     },
+     "rhs": {
+      "op": "+",
+      "args": [
+       {
+        "op": "ifelse",
+        "args": [
+         {
+          "op": ">",
+          "args": [
+           "s",
+           0
+          ]
+         },
+         2,
+         0
+        ]
+       },
+       {
+        "op": "ifelse",
+        "args": [
+         {
+          "op": ">=",
+          "args": [
+           "t",
+           1
+          ]
+         },
+         1,
+         0
+        ]
+       }
+      ]
+     }
+    }
+   ]
+  }
+ },
+ "solver": {
+  "time_span": {
+   "start": 0,
+   "end": 2
+  }
+ }
+}
