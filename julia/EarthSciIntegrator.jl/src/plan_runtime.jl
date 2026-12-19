@@ -258,7 +258,8 @@ and its kept observeds at `p` (D218, D250). A call at the vector of the live
 parameter scope takes the set built first under the scope for these inputs and
 `fs` (D261); other calls take the set built last when the base set, the kept
 values and the array parameters are the same, the array parameters compared
-bit for bit unless the forward run already found them current.
+bit for bit unless the forward run already found them current. Solve-invariant
+observeds (D251) are added from the active solve's scope after this lookup.
 """
 function with_array_inputs(inputs::ArrayInputs, fs, p)
     fs = _with_array_inputs(inputs, fs, p)
@@ -1652,13 +1653,13 @@ end
     with_band_values(f, op, u, p, t, on_miss = nothing)
 
 `f(vals)`, with `vals[k]` the value of the Jacobian document at band point
-`op.points[k]` at `(u, p, t)`. The document is evaluated once per point
-`(u, p, t)`, compared bitwise, and the call's forcing and held inputs;
-the calls at the point it last saw reuse it. The parameters are not compared
-when both calls are at the vector of the live parameter scope (D261).
-The callback may read `vals` only for the duration of the call. A caller that only needs a
-subset can supply `on_miss(du)` to read document slots directly without
-gathering or caching the full band.
+`op.points[k]` at `(u, p, t)`. The latest full band can be reused when
+`(u, p, t)` matches bitwise and the forcing, held inputs and group match.
+Calls at the vector of the same live parameter scope skip the parameter
+comparison (D261).
+The callback may read `vals` only for the duration of the call. A caller that
+only needs a subset can supply `on_miss(du)` to read document slots directly
+without gathering or caching the full band.
 """
 function with_band_values(f, op::PlannedOperator, u, p, t, on_miss = nothing)
     if !(eltype(u) <: Float64 && eltype(p) <: Float64)
