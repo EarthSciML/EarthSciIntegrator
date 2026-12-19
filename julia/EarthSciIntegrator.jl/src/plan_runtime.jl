@@ -703,6 +703,9 @@ struct ArraySlotNames
     patterns::Vector{Regex}
 end
 
+# EarthSciAST #1103 adds the names form without changing the Boolean forms.
+const NAMED_ARRAY_SLOTS = Set{String} <: fieldtype(EarthSciAST.BuildOptions, :runtime_array_parameters)
+
 # Whether the flattened document's parameter `v` can be a run-time slot: a
 # shaped parameter with a value and no `update` (EarthSciAST's
 # `runtime_array_parameters`).
@@ -2267,6 +2270,8 @@ struct PlanProblem
     arrays::ArrayStore
     # Each solved operator's invariant document (spec/plan.md §6.13), or `nothing`.
     invariants::Union{Nothing, Dict{String, InvariantDoc}}
+    # The slot selection to reuse when a served request rebuilds its ICs.
+    array_slots::Union{Bool, ArraySlotNames}
 end
 
 pass_summary(pp::PlanProblem) = pass_summary(pp.builds)
@@ -2343,6 +2348,7 @@ data-fed: a run of the loaded plan may then set any of them (D218,
 [`serve_plan`](@ref)). A collection of names selects those only (D265): every
 other array parameter is baked into the documents, and a name no document
 declares as a shaped parameter with a value and no `update` is refused.
+The names form requires an EarthSciAST build that includes EarthSciAST#1103.
 
 `passes` switches EarthSciAST's optimization passes for every Problem and
 program built from the plan (spec/operator-interface.md §8.1, D249): a
@@ -2406,6 +2412,9 @@ function plan_problem(
     # The host's names of the array parameters its runs set (D265), or
     # `nothing` when it names none (`true`: every one; `false`: none).
     served = array_parameters isa Bool ? nothing : Set{String}(String(x) for x in array_parameters)
+    if served !== nothing && !NAMED_ARRAY_SLOTS
+        throw(UnsupportedError("named array_parameters requires EarthSciAST with named runtime_array_parameters support (EarthSciAST#1103)"))
+    end
     serving = served !== nothing || array_parameters === true
     arrays = serving || !isempty(increments) || !isempty(fields) || !isempty(field_patterns)
     # What each document is given as EarthSciAST's `runtime_array_parameters`.
@@ -3026,7 +3035,7 @@ function plan_problem(
         # Resolve eagerly if documents may bake different defaults for a scalar.
         matching_defaults || resolve_baked_defaults!(baked_defaults, pending_baked_defaults, tspan)
     end
-    return PlanProblem(prob, plan, L, F, array_extents, baked_defaults, pending_baked_defaults, builds, kv, store, invs)
+    return PlanProblem(prob, plan, L, F, array_extents, baked_defaults, pending_baked_defaults, builds, kv, store, invs, slots)
 end
 
 """The index sets of variable `name` as declared in a derived document's JSON (`[]` for a scalar)."""

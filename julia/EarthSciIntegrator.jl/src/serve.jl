@@ -38,6 +38,7 @@ into the documents. They are held apart from the parameter vector, which
 holds the scalars (and the elements of an array an increment feeds), in the
 plan's array store, versioned, as the Rust runtime holds them. Initial states
 of later runs use the same optimization pass switches as the loaded plan (D249).
+The names form requires an EarthSciAST build that includes EarthSciAST#1103.
 """
 function PlanServer(
         dir::AbstractString; threads::Integer = 1, model = nothing, cache_root = nothing,
@@ -57,7 +58,8 @@ function PlanServer(
     path = joinpath(dir, rel)
     flat = EarthSciAST.flatten(EarthSciAST.load_path(path))
     dofs = Dict{String, Vector{Int}}(x => d for (x, d) in pp.prob.variables)
-    pindex = Dict{String, Int}(x => i for (i, x) in enumerate(pp.prob.pnames))
+    # In named mode, array elements in p can only be set by their array's name.
+    pindex = Dict{String, Int}(x => i for (i, x) in enumerate(pp.prob.pnames) if named === nothing || !occursin('[', x))
     return PlanServer(run, pp, copy(run.u0), copy(run.p), dofs, pindex, path, flat, nothing, Dict{String, Any}(), 0.0, named)
 end
 
@@ -91,6 +93,16 @@ function flatten_default(v)
     return shape, out
 end
 
+function build_served_initial_problem(s::PlanServer, file)
+    # Like build_plan_document, give projection pushdown the source document
+    # so it can rewrite it before flattening.
+    input = get(s.pp.builds.switches, "projection_pushdown", false) ? file : EarthSciAST.flatten(file)
+    return build_problem(
+        s.pp.builds, input, s.run.tspan; fill = NaN, compiler = :native, program_build = true,
+        runtime_array_parameters = runtime_arrays_for(s.pp.array_slots, s.initial_flat, nothing), note = false
+    )
+end
+
 """
 The initial state of a run with `defaults` (variable name => value, as a
 document writes it): EarthSciAST's initial state of the first operator's
@@ -119,14 +131,7 @@ function initial_with_defaults(s::PlanServer, defaults::AbstractDict)
     if s.pp.forcing !== nothing && ic_reads(s.initial_flat, Set{String}(keys(s.pp.plan["forcing"])))
         return data_initial_state(file, s.pp.forcing, s.run.tspan, s.pp.layout, s.pp.builds)
     end
-    # Built as the plan's documents are (`build_plan_document`): from the
-    # document when projection pushdown is on, which rewrites a document
-    # before it is flattened.
-    input = get(s.pp.builds.switches, "projection_pushdown", false) ? file : EarthSciAST.flatten(file)
-    prob = build_problem(
-        s.pp.builds, input, s.run.tspan; fill = NaN, compiler = :native, program_build = true,
-        runtime_array_parameters = true, note = false
-    )
+    prob = build_served_initial_problem(s, file)
     u = initial_state_in_layout(prob.u0, prob.var_map, s.pp.layout) do n
         throw(ConfigError("$(basename(s.initial_path)) with the run's defaults has no state element $n"))
     end
@@ -188,9 +193,9 @@ function serve_run!(s::PlanServer, values::AbstractDict)
             p[i] = x[1]
         else
             extents = get(s.pp.array_extents, name, nothing)
-            if extents === nothing && s.named !== nothing
+            if s.named !== nothing && !(name in s.named)
                 v = get(s.initial_flat.parameters, name, nothing)
-                v !== nothing && _slot_candidate(v) && throw(
+                (extents !== nothing || (v !== nothing && _slot_candidate(v))) && throw(
                     ConfigError(
                         "$name is an array parameter the plan was not loaded to set: name it when loading the plan " *
                             "(`array_parameters`, `--array-parameters`) (D265)"
