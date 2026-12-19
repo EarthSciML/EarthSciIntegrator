@@ -168,7 +168,7 @@ end
 
 # The parameter directions are those of `wrt` (`run.wrt_p`), as in
 # `check_fd_gradient`: p̄ is the derivative with respect to those parameters,
-# and an operator need not form the rest (operator-interface.md §3; a planned
+# and an operator need not form the rest (spec/adjoint.md §7.1; a planned
 # problem writes parameter documents for `wrt` only). `pmask` zeroes the
 # directions it is false for besides: the tangent of a planned problem's
 # gridded field is not carried by its dual numbers (M4).
