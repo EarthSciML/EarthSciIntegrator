@@ -1405,9 +1405,9 @@ impl ArrayInputs {
         };
         let scope = InvariantScope::current().ok_or_else(outside)?;
         let entry = scope.0.iter().find(|e| e.id == id).ok_or_else(outside)?;
-        // The set with placeholders is the same over invocations, so the
-        // caches keyed by it stay warm; an invocation replaces its slots.
-        let base = self.forcing_set_scoped(prog, &inv.placeholder(forcing), p)?;
+        // Find the placeholder set by the original forcing's id. Each
+        // solve supplies its own values after the lookup.
+        let base = self.forcing_set_scoped(prog, forcing, p)?;
         entry.set(&base, *f64_state, slots)
     }
 
@@ -1472,6 +1472,11 @@ impl ArrayInputs {
     }
 
     fn build(&self, prog: &Program, forcing: &Forcing, p: &[f64]) -> Result<ForcingSet, String> {
+        let placeholder = self
+            .invariant
+            .as_ref()
+            .map(|(inv, _, _)| inv.placeholder(forcing));
+        let forcing = placeholder.as_deref().unwrap_or(forcing);
         let base = match &self.kept {
             Some(k) => prog.forcing_set(&*k.extend(forcing, p)?)?,
             None => prog.forcing_set(forcing)?,
@@ -8299,6 +8304,50 @@ mod tests {
         assert_eq!(inputs.forcing_set(&prog, base, &p).unwrap().buffer(0), [5.0, 6.0]);
         set(&[3.0, 4.0]);
         assert_eq!(inputs.forcing_set(&prog, base, &p).unwrap().buffer(0), [3.0, 4.0]);
+    }
+
+    #[test]
+    fn scoped_forcing_sets_reuse_the_base_with_fresh_invariants() {
+        use earthsci_integrator_planner::astdiff::AstDiffBands;
+        use earthsci_integrator_planner::{Options, plan_in_memory};
+
+        let plan = plan_in_memory(
+            "state_bound.run.json",
+            include_bytes!(
+                "../../../tests/conformance/plans/fixtures/box_state_bound/state_bound.run.json"
+            ),
+            include_bytes!("../../../tests/conformance/plans/fixtures/box_state_bound/model.esm"),
+            &Options::default(),
+            &AstDiffBands,
+        )
+        .unwrap();
+        let loaded = load_plan_files::<f64>(&plan.files().unwrap()).unwrap();
+        let problem = &loaded.problem;
+        let inv = problem
+            .operators
+            .iter()
+            .filter_map(|op| op.as_any()?.downcast_ref::<PlannedOperator>())
+            .find_map(|op| op.invariant.as_ref())
+            .unwrap();
+        let reader = &problem.algebraic["box"].frozen.as_ref().unwrap().0;
+        let p = &problem.p;
+        let _params = ParamScope::enter(p);
+        let mut x = problem.u0.clone();
+        let eval = |x: &[f64], expected: &[f64]| {
+            let _solve = enter_invariant_docs(&[inv], x, x, p, 0.0).unwrap().unwrap();
+            assert_eq!(reader.values(x, p, 0.0).unwrap(), [expected.to_vec()]);
+            let scope = InvariantScope::current().unwrap();
+            let (base_epoch, _, _) = scope.0[0].sets.lock().unwrap()[0];
+            base_epoch
+        };
+
+        let first = eval(&x, &[0.5, 20.0]);
+        // Simulate eviction from the shared placeholder cache. A scoped
+        // hit should reuse its base set without rebuilding the placeholder.
+        inv.placeholders.lock().unwrap().clear();
+        x[loaded.state_dofs["Box.x"][0]] = 0.0;
+        assert_eq!(eval(&x, &[0.25, 10.0]), first);
+        assert!(inv.placeholders.lock().unwrap().is_empty());
     }
 
     #[test]
