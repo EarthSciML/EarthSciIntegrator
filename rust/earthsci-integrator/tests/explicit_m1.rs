@@ -1068,7 +1068,12 @@ fn disk_backed_checkpoints_produce_the_same_adjoint_and_replay() {
 /// invocation. Results are the same bits, and only the counts differ.
 #[test]
 fn one_step_leaves_skip_the_end_of_step_value() {
-    // A power of two, so that every macro step's t1 - t0 is H exactly.
+    // A power of two, so that every macro step's t1 - t0 is H exactly. With
+    // another step the two runs may differ by an ulp, as the spec has them:
+    // `"step"` takes one step of Δ = t1 - t0, a numeric `dt` substeps of
+    // `dt` (spec/run-config.md §4.2), and the macro boundaries are
+    // t0 + k dt by multiplication (§5), so Δ need not be `dt` (at 0.005,
+    // the third and fourth steps' Δ are an ulp below and above it).
     const H: f64 = 1.0 / 256.0;
     for (alg, stages) in [("ForwardEuler", 1u64), ("Heun", 2), ("RK4", 4), ("Rosenbrock23", 2)] {
         let leaves = |dt: Value| {

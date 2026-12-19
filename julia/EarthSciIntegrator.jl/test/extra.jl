@@ -405,7 +405,12 @@ end
 # bits; only the counts differ. The Rust counterpart is
 # one_step_leaves_skip_the_end_of_step_value in tests/explicit_m1.rs.
 @testset "one-step leaves skip the end-of-step value (D263)" begin
-    H = 1 / 256   # a power of two, so that every macro step's tb - ta is H exactly
+    # A power of two, so that every macro step's tb - ta is H exactly. With
+    # another step the two runs may differ by an ulp, as the spec has them:
+    # "step" takes one step of Δ = tb - ta, a numeric dt substeps of dt
+    # (spec/run-config.md §4.2), and the macro boundaries are t0 + k dt by
+    # multiplication (§5), so Δ need not be dt.
+    H = 1 / 256
     oc(sch) = Dict{String, Any}(
         "esm_integrator" => "0.1.0", "model" => "toy:advection_reaction", "schedule" => sch, "step" => Dict("dt" => H)
     )
