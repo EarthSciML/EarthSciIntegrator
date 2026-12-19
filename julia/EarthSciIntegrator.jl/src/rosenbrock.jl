@@ -127,7 +127,12 @@ function RosenbrockMethod(tab::Tableau, workspaces = ForwardWorkspacePool{BlockR
     d = something(tab.d)::Vector{Float64}
     bt = tab.btilde === nothing ? zeros(length(b)) : tab.btilde
     s = length(b)
-    reuse = [i > 2 && c[i] == c[i - 1] && all(j -> A[i, j] == A[i - 1, j], 1:(i - 1)) for i in 1:s]
+    # Stage i ≥ 2 takes stage i − 1's f value when its time and state are that
+    # stage's: cᵢ = cᵢ₋₁ and Aᵢⱼ = Aᵢ₋₁,ⱼ for every j < i (so Aᵢ,ᵢ₋₁ = 0). Both
+    # states are formed by the same operations (zero coefficients are skipped;
+    # stage 1's state is uₙ itself), so they are equal bit for bit
+    # (spec/methods.md §4.1, D264).
+    reuse = [i > 1 && c[i] == c[i - 1] && all(j -> A[i, j] == A[i - 1, j], 1:(i - 1)) for i in 1:s]
     return RosenbrockMethod(
         tab, :transformed, s, A, C, b, bt, c, d, something(tab.gamma), NaN, reuse,
         any(!iszero, d), workspaces

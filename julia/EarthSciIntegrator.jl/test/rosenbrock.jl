@@ -261,14 +261,29 @@ using LinearAlgebra: I
         end
     end
 
-    @testset "f reuse follows OrdinaryDiffEq's rule (third stage on)" begin
-        @test RosenbrockMethod(TABLEAUS["ROS3P"]).reuse_f == [false, false, true]
-        @test !any(RosenbrockMethod(TABLEAUS["Rodas4"]).reuse_f)
-        @test !any(RosenbrockMethod(TABLEAUS["Rodas3"]).reuse_f)
-        @test RosenbrockMethod(TABLEAUS["KPP_Ros4"]).reuse_f == [false, false, false, true]
+    @testset "f reuse: a stage whose time and state equal an earlier stage's (D264)" begin
+        gains = String[]
+        for (name, tab) in TABLEAUS
+            (tab.family === :rosenbrock && tab.form !== :rosenbrock23) || continue
+            m = RosenbrockMethod(tab)
+            # Stage i's state is uₙ + Σ_{j<i} Aᵢⱼ kⱼ: compare whole rows of A.
+            for i in 1:m.s
+                equal = [e for e in 1:(i - 1) if m.c[i] == m.c[e] && m.A[i, :] == m.A[e, :]]
+                @test m.reuse_f[i] == !isempty(equal)
+                if m.reuse_f[i]
+                    # The equal stage is always the previous one: one f value is held.
+                    @test equal == [i - 1]
+                    push!(gains, "$name $i")
+                end
+            end
+        end
+        @test sort(gains) == ["KPP_Rodas3 2", "KPP_Ros3 3", "KPP_Ros4 4", "ROS3P 3", "Rodas3 2"]
         # One f per stage except reused ones: ROS3P at fixed dt takes 2 per step.
         run = forward!(build_run(base("ROS3P"; dt = 0.5); tspan = (0, 2)))
         @test run.nf == 2 * 4
+        # Rodas3 reuses its first stage's f in its second: 3 per step.
+        run = forward!(build_run(base("Rodas3"; dt = 0.5); tspan = (0, 2)))
+        @test run.nf == 3 * 4
         # Rosenbrock23 evaluates f(u_{n+1}) every step, fixed dt included (first same as last).
         run = forward!(build_run(base("Rosenbrock23"; dt = 0.5); tspan = (0, 2)))
         @test run.nf == 1 + 2 * 4
