@@ -825,6 +825,10 @@ pub(crate) struct Document {
     /// node rounds (D252), by sets, shared by every group's solve: built on
     /// first use, once.
     relax_lanes: Mutex<Vec<(Vec<String>, LaneSlot)>>,
+    /// Its relaxation cell programs (D190), by cell sets, built on first
+    /// use and shared by every solve that evaluates it there: the groups of
+    /// a grouped subcycle each keep their own cells and offsets (D245).
+    relax_cells: RelaxPrograms,
     /// The document's name in the run profile (spec/profile.md §3.5): its
     /// plan file's name without `.esm`.
     pub(crate) label: String,
@@ -851,6 +855,7 @@ type ResolvedScope = (Arc<ScopeCells>, Arc<[i32]>);
 /// A document's evaluations at cells, by cell sets; `None` for sets it has
 /// no cell program over.
 type ScopePrograms = Mutex<Vec<(Vec<String>, Option<Arc<ScopeCells>>)>>;
+type RelaxPrograms = Mutex<Vec<(Vec<String>, Option<Arc<DocCells>>)>>;
 
 /// A document's evaluation at the cells of some sets (EarthSciAST's
 /// `cell_program`), with the buffers of its callers.
@@ -1354,6 +1359,7 @@ impl Document {
             held: None,
             at_cells: Mutex::new(Vec::new()),
             relax_lanes: Mutex::new(Vec::new()),
+            relax_cells: Mutex::new(Vec::new()),
             label: String::new(),
         })
     }
@@ -5468,6 +5474,11 @@ impl<T: Scalar> crate::operator::MapOperator<T> for PlannedMap {
 /// computed whole, so a few cells cost a batch.
 const RELAX_CELL_CAPACITY: usize = 16;
 
+#[cfg(test)]
+thread_local! {
+    static RELAX_CELL_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// A document evaluated at cells of its index sets (EarthSciAST's
 /// `cell_program`, API_SPEC §5.8), with the buffers of its callers.
 struct DocCells {
@@ -5565,10 +5576,10 @@ impl DocCells {
 /// residual operator's right-hand-side document and the frozen residual
 /// document, each a cell program over the node's cell sets.
 struct PlannedRelaxCells {
-    resid: DocCells,
-    frozen: DocCells,
+    resid: Arc<DocCells>,
+    frozen: Arc<DocCells>,
     /// The combined document and its residual output offsets (D245).
-    combined: Option<(DocCells, Vec<usize>)>,
+    combined: Option<(Arc<DocCells>, Vec<usize>)>,
     /// The number of cell sets and each cell's 1-based indices on them.
     d: usize,
     cells: Vec<i32>,
@@ -5601,8 +5612,33 @@ impl Document {
             held: None,
             at_cells: Mutex::new(Vec::new()),
             relax_lanes: Mutex::new(Vec::new()),
+            relax_cells: Mutex::new(Vec::new()),
             label: self.label.clone(),
         })
+    }
+
+    /// This plain document's relaxation cell program over `sets` (D190),
+    /// built once and shared by the solves of every group; `None` when it
+    /// is not a plain document or has no cell program over the sets.
+    fn relax_cell_program(&self, sets: &[String]) -> Option<Arc<DocCells>> {
+        let mut built = self.relax_cells.lock().expect("relax cell programs");
+        if let Some((_, c)) = built.iter().find(|(s, _)| s[..] == sets[..]) {
+            return c.clone();
+        }
+        let c = self.plain_copy().and_then(|doc| {
+            let cp = doc.prog.cell_program(sets, RELAX_CELL_CAPACITY)?;
+            #[cfg(test)]
+            RELAX_CELL_BUILDS.with(|count| count.set(count.get() + 1));
+            Some(Arc::new(DocCells {
+                doc,
+                cp,
+                pool: Mutex::new(Vec::new()),
+                sets: sets.to_vec(),
+                lanes: self.relax_lane_slot(sets),
+            }))
+        });
+        built.push((sets.to_vec(), c.clone()));
+        c
     }
 
     /// The slot of its lane programs over `sets` for the relaxation's
@@ -5663,17 +5699,7 @@ impl PlannedRelaxCells {
         if sets.is_empty() || op.held.is_some() || op.switching.is_some() {
             return Ok(None);
         }
-        let build = |d: &Document| {
-            let doc = d.plain_copy()?;
-            let cp = doc.prog.cell_program(sets, RELAX_CELL_CAPACITY)?;
-            Some(DocCells {
-                doc,
-                cp,
-                pool: Mutex::new(Vec::new()),
-                sets: sets.to_vec(),
-                lanes: d.relax_lane_slot(sets),
-            })
-        };
+        let build = |d: &Document| d.relax_cell_program(sets);
         let (Some(resid), Some(frozen)) = (
             build(&op.rhs),
             build(fz.observeds.as_ref().unwrap_or(&fz.resid)),
@@ -6996,6 +7022,50 @@ mod tests {
             .eval_resolved_scope(&[2.0, 3.0], &[], 0.0, Some(resolved), |du| du[1])
             .unwrap();
         assert_eq!(value, 3.0);
+    }
+
+    #[test]
+    fn subcycle_groups_share_relax_cell_programs() {
+        use crate::schedule::{RunSpec, SNode};
+        use earthsci_integrator_planner::astdiff::AstDiffBands;
+        use earthsci_integrator_planner::{plan_in_memory, Options};
+
+        let mut config: Value = serde_json::from_str(include_str!(
+            "../../../tests/conformance/plans/fixtures/box_relax_group/grouped.run.json"
+        ))
+        .unwrap();
+        let solve = config["schedule"].take();
+        config["schedule"] = json!({
+            "subcycle": solve, "group": ["cell"],
+            "limits": [{"name": "limit", "expr": 1.0}]
+        });
+        let plan = plan_in_memory(
+            "grouped.run.json",
+            &serde_json::to_vec(&config).unwrap(),
+            include_bytes!("../../../tests/conformance/plans/fixtures/box_relax_group/model.esm"),
+            &Options::default(),
+            &AstDiffBands,
+        )
+        .unwrap();
+        let loaded = load_plan_files::<f64>(&plan.files().unwrap()).unwrap();
+
+        let before = RELAX_CELL_BUILDS.with(std::cell::Cell::get);
+        let spec =
+            RunSpec::with_problem(loaded.problem, &loaded.run_config, loaded.tspan, None).unwrap();
+        let SNode::GroupedSubcycle { groups, .. } = &spec.schedule.root else {
+            panic!("expected a grouped subcycle");
+        };
+        assert_eq!(groups.len(), 2);
+        for group in groups {
+            let SNode::Solve { idx, .. } = group.child else {
+                panic!("expected a solve in each group");
+            };
+            let cells = spec.schedule.solves[idx].info.relax_cells.as_ref().unwrap();
+            assert_eq!(cells.0.n_cells(), 1);
+            assert!(cells.0.gives_residual());
+        }
+        // One program each for the residual, frozen observeds, and combined document.
+        assert_eq!(RELAX_CELL_BUILDS.with(std::cell::Cell::get) - before, 3);
     }
 
     #[test]
