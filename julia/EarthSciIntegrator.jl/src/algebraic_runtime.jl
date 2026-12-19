@@ -1523,11 +1523,7 @@ function relax_attempt(ops, info::AlgebraicInfo, F, u, z0, p, t, m::SolveMethod,
             end
         end
         cs = snapped ? svals : vals
-        for (b, blk) in enumerate(B.blocks)
-            stopped[b] && continue
-            halt = _relax_halts(cs, stop, blk)
-            (halt || all(i -> abs(φ[i]) <= tol, blk)) && (stopped[b] = true)
-        end
+        _relax_stop!(stopped, B.blocks, cs, stop, φ, tol)
         if all(stopped)
             _relax_report!(last, reported, evals, ops, F, dofs, u, vals, zstart, p, t, one_block_per_cell)
             return z, true, k
@@ -1568,6 +1564,16 @@ function _relax_snap!(z, rate, φ, l, vals, snap, stopped, of)
         end
     end
     return snapped
+end
+
+# Stop active blocks on a nonzero stop observed or convergence of every measure.
+function _relax_stop!(stopped, blocks, cs, stop, φ, tol)
+    for (b, blk) in enumerate(blocks)
+        stopped[b] && continue
+        halt = _relax_halts(cs, stop, blk)
+        (halt || all(i -> abs(φ[i]) <= tol, blk)) && (stopped[b] = true)
+    end
+    return nothing
 end
 
 # Whether a stop observed of block `blk` is nonzero.

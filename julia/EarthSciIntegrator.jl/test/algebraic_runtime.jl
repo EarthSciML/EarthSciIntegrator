@@ -448,6 +448,15 @@ end
             end
         end
     end
+    @testset "relax stops active blocks by observed or measure" begin
+        blocks = [[1, 2], [3, 4], [5, 6], [7]]
+        stopped = BitVector([false, false, false, true])
+        vals = [[-1.0, 0.0, 0.0]]
+        stop = AR.RelaxSlotTable([nothing, (1, 1), (1, 2), nothing, (1, 3), nothing, nothing])
+        φ = [1.0, 1.0, -0.125, 0.0, 0.0, 1.0, 1.0]
+        AR._relax_stop!(stopped, blocks, vals, stop, φ, 0.125)
+        @test stopped == [true, true, false, true]
+    end
     @testset "relax active-cell buffer" begin
         on = trues(194)
         buf = Int[]
