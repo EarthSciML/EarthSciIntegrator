@@ -498,9 +498,11 @@ end
 # every unit's counts in unit order, its code the first non-success in unit
 # order; an exception a unit throws is rethrown after the merge, the first in
 # unit order. Six cells, each with dA/dt = -k (7 - i) A and
-# dB/dt = c sqrt(A - a + 10 (i - 4)²): with ForwardEuler at k Δt = 0.18,
-# cell 0 steps A below zero (DomainViolation); with a = 0.4, cell 3 takes the
-# square root of a negative number once its A falls below 0.4, which throws.
+# dB/dt = c acosh(1 + A - a + 10 (i - 4)²): with ForwardEuler at k Δt = 0.18,
+# cell 0 steps A below zero (DomainViolation); with a = 0.4, cell 3 takes
+# `acosh` below 1 once its A falls below 0.4, which throws. (`acosh` below 1
+# is binding-defined and throws in Julia; `sqrt` of a negative number is NaN
+# under EarthSciAST 0.22, esm-spec §4.2.)
 # (The planner's samples of A are at least 0.5.)
 @testset "M3: a failing unit fails alone, the same on any threads" begin
     pat = get(ENV, "EARTHSCIINTEGRATOR_CASES", "")
@@ -520,7 +522,7 @@ end
                         "variables" => Dict("A" => st(1.0), "B" => st(1.0), "k" => par(k), "a" => par(a), "c" => par(1.0e-3)),
                         "equations" => Any[
                             Dict("lhs" => D("A"), "rhs" => faq(op("-", 0, op("*", op("*", "k", op("-", 7, "i")), ix("A", "i"))))),
-                            Dict("lhs" => D("B"), "rhs" => faq(op("*", "c", op("sqrt", op("+", op("-", ix("A", "i"), "a"), op("*", 10, op("^", op("-", "i", 4), 2))))))),
+                            Dict("lhs" => D("B"), "rhs" => faq(op("*", "c", op("acosh", op("+", 1, op("+", op("-", ix("A", "i"), "a"), op("*", 10, op("^", op("-", "i", 4), 2)))))))),
                         ],
                     )
                 ),
