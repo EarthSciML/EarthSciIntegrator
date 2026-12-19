@@ -1338,14 +1338,17 @@ impl Team<'_> {
         let sets = &self.team.sets;
         let f = &f;
         let profile = crate::profile::context();
+        let params = crate::planned::ParamScope::context();
         std::thread::scope(|s| {
             let handles: Vec<_> = parts
                 .into_iter()
                 .map(|(at, pos, dofs)| {
                     let profile = profile.clone();
+                    let params = params.clone();
                     crate::count_thread_start();
                     s.spawn(move || {
                         let _profile = crate::profile::enter(profile);
+                        let _params = params.enter();
                         let _scope = crate::planned::CellScope::enter(sets.clone(), at);
                         let r = f(&pos, &dofs);
                         (pos, r)

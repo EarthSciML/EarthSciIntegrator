@@ -641,6 +641,9 @@ struct CellReads {
 pub struct CellScratch {
     eval: Box<CellEval>,
     reads: Arc<CellReads>,
+    /// The runs of the cells this caller evaluated, taken from `reads`
+    /// once each.
+    runs: HashMap<Vec<i32>, Option<CellRuns>>,
     u: Vec<f64>,
     p: Vec<f64>,
     du: Vec<f64>,
@@ -656,6 +659,8 @@ struct ForcingSets {
     values: Vec<Option<Arc<[f64]>>>,
     /// The defaults with the values set, once built.
     defaults: Option<ForcingSet>,
+    /// Each slot's default buffer, shared by the sets built, once built.
+    default_bufs: Vec<Arc<[f64]>>,
 }
 
 /// A document's right-hand side, compiled by EarthSciAST (`rhs_program`),
@@ -1081,6 +1086,7 @@ impl Program {
         CellScratch {
             eval: (cp.make)(),
             reads: Arc::clone(&cp.reads),
+            runs: HashMap::new(),
             u: vec![0.0; n],
             p: vec![0.0; self.p.len()],
             du: vec![0.0; n],
@@ -1163,9 +1169,9 @@ impl Program {
         let d = s.reads.sets.len();
         let mut whole = false;
         for cell in cells.chunks_exact(d.max(1)) {
-            let runs = {
+            if !s.runs.contains_key(cell) {
                 let mut by_cell = s.reads.by_cell.lock().expect("cell reads");
-                match by_cell.get(cell) {
+                let r = match by_cell.get(cell) {
                     Some(r) => r.clone(),
                     None => {
                         let r = self
@@ -1174,9 +1180,10 @@ impl Program {
                         by_cell.insert(cell.to_vec(), r.clone());
                         r
                     }
-                }
-            };
-            match runs {
+                };
+                s.runs.insert(cell.to_vec(), r);
+            }
+            match &s.runs[cell] {
                 Some(runs) => {
                     for &(start, off, len) in runs.iter() {
                         for k in 0..len {
@@ -1226,6 +1233,11 @@ impl Program {
         if let Some((_, fs)) = sets.recent.iter().find(|(id, _)| *id == f.id()) {
             return Ok(fs.clone());
         }
+        if sets.default_bufs.is_empty() {
+            sets.default_bufs = (0..self.prog.forcing_slots().len())
+                .map(|i| Arc::from(self.forcing.buffer(i)))
+                .collect();
+        }
         let bufs = self
             .prog
             .forcing_slots()
@@ -1238,7 +1250,7 @@ impl Program {
                         .get(i)
                         .cloned()
                         .flatten()
-                        .unwrap_or_else(|| Arc::from(self.forcing.buffer(i))));
+                        .unwrap_or_else(|| Arc::clone(&sets.default_bufs[i])));
                 }
                 f.bufs().get(&slot.name).cloned().ok_or_else(|| {
                     format!(
