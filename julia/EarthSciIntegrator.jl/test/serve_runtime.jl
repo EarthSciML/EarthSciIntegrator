@@ -56,6 +56,22 @@ end
         ),
         "solver" => Dict("time_span" => Dict("start" => 0, "end" => 1)),
     )
+    @testset "pass tally releases the rebuilt initial-state buffer" begin
+        builds = ESI.PassBuilds()
+        @noinline function build_and_drop(builds)
+            file = ESI.EarthSciAST.load_string(JSON.json(model([3.0, 5.0])))
+            prob = ESI.build_problem(
+                builds, ESI.EarthSciAST.flatten(file), (0.0, 1.0); fill = NaN, compiler = :native,
+                program_build = true, runtime_array_parameters = true
+            )
+            return WeakRef(prob.u0)
+        end
+        initial = build_and_drop(builds)
+        GC.gc()
+        @test initial.value === nothing
+        recorded = only(pass_builds(builds))
+        @test !recorded.program && recorded.label == "initial state" && !isempty(recorded.records)
+    end
     config = Dict(
         "esm_integrator" => string(ESI.SPEC_VERSION), "model" => "model.esm",
         "operators" => Dict("main" => Dict("select" => Dict("components" => "M"))),

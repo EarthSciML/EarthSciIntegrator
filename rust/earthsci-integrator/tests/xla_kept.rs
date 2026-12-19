@@ -65,7 +65,7 @@ fn model() -> Value {
 /// Plans the model with the pass on or off (`backend` in the run config or
 /// not) and loads it with `compiler`.
 fn load(id: &str, kept: bool, backend: bool, compiler: Compiler) -> (RunSpec<f64>, Value) {
-    load_model(id, &model(), kept, backend, compiler)
+    load_model(id, &model(), kept, backend, compiler, "")
 }
 
 fn load_model(
@@ -74,6 +74,7 @@ fn load_model(
     kept: bool,
     backend: bool,
     compiler: Compiler,
+    passes: &str,
 ) -> (RunSpec<f64>, Value) {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
         .join("xla_kept")
@@ -108,6 +109,7 @@ fn load_model(
         model: Some(model_path),
         cache_dir: Some(dir.join("esio-cache")),
         compiler: Some(compiler),
+        passes: earthsci_ast::PassSwitches::parse(passes).unwrap(),
         ..Default::default()
     };
     let lp = load_plan_with::<f64>(&plan_dir, &data).unwrap_or_else(|e| panic!("{id}: {e}"));
@@ -137,8 +139,8 @@ fn xla_step_with_kept_and_static_forcing() {
     let rhs = &mut model["models"]["U"]["equations"][0]["rhs"];
     *rhs = json!({"op": "+", "args": [rhs.take(), {"op": "index", "args": ["s", 2]}]});
 
-    let (mut plain, _) = load_model("static.plain", &model, false, true, Compiler::Xla);
-    let (mut kept, pj) = load_model("static.kept", &model, true, true, Compiler::Xla);
+    let (mut plain, _) = load_model("static.plain", &model, false, true, Compiler::Xla, "");
+    let (mut kept, pj) = load_model("static.kept", &model, true, true, Compiler::Xla, "");
     assert_eq!(pj["kept"], json!(["P.k", "P.m"]));
     assert_eq!(pj["forcing"]["U.s"]["source"], "Scale");
     let p = kept.problem.p.clone();
@@ -232,4 +234,44 @@ fn xla_step_with_kept_observeds() {
             same("xla_step", &r, &a, true);
         }
     }
+}
+
+#[test]
+fn xla_step_with_row_major_kept_observed() {
+    let mut model = model();
+    model["index_sets"] = json!({
+        "x": {"kind": "interval", "size": 2},
+        "y": {"kind": "interval", "size": 3}
+    });
+    model["models"]["P"]["variables"]["a"] = json!({
+        "type": "parameter", "shape": ["x", "y"],
+        "default": [[0.1, 0.2, 0.3], [0.4, 0.5, 0.6]]
+    });
+    model["models"]["P"]["variables"]["k"]["shape"] = json!(["x", "y"]);
+    model["models"]["P"]["equations"][0]["rhs"] = json!({
+        "op": "faq", "args": [], "output_idx": ["i", "j"],
+        "ranges": {"i": {"from": "x"}, "j": {"from": "y"}},
+        "expr": {"op": "exp", "args": [{"op": "index", "args": ["a", "i", "j"]}]}
+    });
+    model["models"]["P"]["equations"][1]["rhs"]["args"][0] =
+        json!({"op": "index", "args": ["k", 2, 1]});
+    model["models"]["V"]["equations"][0]["rhs"]["args"][0] =
+        json!({"op": "index", "args": ["P.k", 1, 3]});
+
+    let (mut plain, _) = load_model("row_major.plain", &model, false, false, Compiler::Xla, "");
+    let (mut kept, pj) = load_model(
+        "row_major.kept",
+        &model,
+        true,
+        true,
+        Compiler::Xla,
+        "state_layout=off",
+    );
+    assert_eq!(pj["kept"], json!(["P.k", "P.m"]));
+    let p = kept.problem.p.clone();
+    let expected = run(&mut plain, StepBackend::Host, &p).unwrap();
+    let replays = host_replays();
+    let actual = run(&mut kept, StepBackend::XlaStep, &p).unwrap();
+    assert_eq!(host_replays(), replays, "a call was replayed on the host");
+    same("row-major kept observed", &expected, &actual, true);
 }

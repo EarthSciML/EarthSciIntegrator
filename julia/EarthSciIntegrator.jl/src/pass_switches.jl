@@ -124,16 +124,38 @@ builds a Problem (D249). With `note`, it is one of the plan's builds, named
 `label`; a caller that builds a program of it notes the program instead
 ([`note_build!`](@ref)).
 """
-function build_problem(b::PassBuilds, input, tspan; fill = nothing, label::AbstractString = "initial state", note::Bool = true, kwargs...)
+function build_problem(
+        b::PassBuilds, input, tspan; fill = nothing, label::AbstractString = "initial state",
+        note::Bool = true, projection_prepared::Bool = false, kwargs...
+    )
+    switches = b.switches
+    if projection_prepared
+        # This input was selected after the document pass already ran.
+        switches = copy(switches)
+        switches["projection_pushdown"] = false
+    end
     prob = fill === nothing ?
-        EarthSciAST.esm_problem(input, tspan; passes = b.switches, kwargs...) :
-        esm_problem_unset_initial(input, tspan, fill; passes = b.switches, kwargs...)
+        EarthSciAST.esm_problem(input, tspan; passes = switches, kwargs...) :
+        esm_problem_unset_initial(input, tspan, fill; passes = switches, kwargs...)
     note && note_build!(b, label, problem_records(prob))
     return prob
 end
 
 """The pass records of the Problem `prob`, standing for it among a plan's builds (a Problem is not kept)."""
 problem_records(prob) = collect(EarthSciAST.pass_records(prob))
+
+# A frozen-observeds program is lowered from a selection of the already
+# rewritten document. Keep the document pass record alongside the program.
+function with_projection_record(records, fired::Bool)
+    return EarthSciAST.PassRecord[
+        r.name == "projection_pushdown" ? EarthSciAST.PassRecord(r.name, r.level, r.backend, true, Int(fired)) : r
+            for r in records
+    ]
+end
+
+build_records(x::AbstractVector) = copy(x)
+build_records(x) = collect(EarthSciAST.pass_records(x))
+build_records(x::Pair{<:EarthSciAST.RhsProgram, Bool}) = with_projection_record(EarthSciAST.pass_records(x.first), x.second)
 
 """
     note_build!(b::PassBuilds, label, x)
@@ -166,7 +188,7 @@ the build that made it), read now.
 function pass_builds(b::PassBuilds)
     built = lock(() -> copy(b.built), b.lock)
     return [
-        (; label, program = !(x isa AbstractVector), records = x isa AbstractVector ? copy(x) : collect(EarthSciAST.pass_records(x)))
+        (; label, program = !(x isa AbstractVector), records = build_records(x))
             for (label, x) in built
     ]
 end

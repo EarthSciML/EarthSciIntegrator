@@ -74,19 +74,21 @@ using Test
         @test projection.on && projection.builds == summary.builds >= 2
     end
 
-    @testset "frozen observeds selected after flattening refuse projection pushdown" begin
-        # EarthSciAST's projection pushdown rewrites a document before it is
-        # flattened; a relaxation's frozen observeds are selected after.
-        out = mktempdir()
-        ESI.write_plan(ESI.plan(joinpath(PFIX, "box_relax_last", "last.run.json")), out)
-        err = try
-            plan_problem(out; passes = "projection_pushdown=on")
-            nothing
-        catch e
-            e
+    @testset "projection pushdown before frozen-observeds selection" begin
+        mktempdir() do out
+            ESI.write_plan(ESI.plan(joinpath(PFIX, "box_relax_last", "last.run.json")), out)
+            function final_state(; kwargs...)
+                run, pp = build_plan_run(out; kwargs...)
+                ESI.require_run_success(forward!(run))
+                return run.outputs[end][2], pass_builds(pp)
+            end
+            expected, _ = final_state()
+            actual, builds = final_state(; passes = "projection_pushdown=on")
+            @test ESI.bitwise_same(expected, actual)
+            frozen = filter(b -> b.label == "derived/salt.frozen_residual.esm", builds)
+            @test length(frozen) == 2
+            @test all(b -> only(r for r in b.records if r.name == "projection_pushdown").ran, frozen)
         end
-        @test err isa ConfigError && occursin("projection_pushdown=on", err.msg)
-        @test pass_summary(plan_problem(out; passes = "interning=off")).builds > 0
     end
 
     @testset "scoped lanes are cached per switches" begin

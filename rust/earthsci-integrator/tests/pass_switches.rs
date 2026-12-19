@@ -151,3 +151,49 @@ fn switches_that_would_do_nothing_are_refused() {
         .to_string();
     assert!(e.contains("passes:") && e.contains("tape"), "{e}");
 }
+
+#[test]
+fn frozen_observeds_report_their_backend_without_recounting_projection() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/conformance/plans/fixtures/box_relax_last/last.golden");
+    let loaded = load_plan_with::<f64>(&dir, &with_passes("projection_pushdown=on")).unwrap();
+    let builds = loaded.passes.builds();
+    let label = "derived/salt.frozen_residual.esm";
+    let selected = format!("{label} (frozen observeds)");
+    for name in [label, &selected] {
+        let b = builds.iter().find(|b| b.label == name).unwrap();
+        assert!(b.program);
+        assert!(b
+            .records
+            .iter()
+            .any(|r| r.name == "projection_pushdown" && r.ran));
+        assert!(b.records.iter().any(|r| r.backend == Some("tape") && r.ran));
+    }
+
+    let summary = loaded.passes.summary();
+    let projection = summary
+        .passes
+        .iter()
+        .find(|r| r.name == "projection_pushdown")
+        .unwrap();
+    let original_records = builds
+        .iter()
+        .filter(|b| b.label != selected)
+        .flat_map(|b| &b.records)
+        .filter(|r| r.name == "projection_pushdown");
+    assert_eq!(
+        projection.builds,
+        original_records.clone().filter(|r| r.ran).count()
+    );
+    assert_eq!(
+        projection.fired,
+        original_records.map(|r| r.fired).sum::<u64>()
+    );
+    let tape = summary
+        .passes
+        .iter()
+        .find(|r| r.name == "value_numbering")
+        .unwrap();
+    assert_eq!(tape.builds, builds.len());
+    assert_eq!(summary.programs, builds.len());
+}

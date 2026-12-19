@@ -1157,16 +1157,14 @@ mod lowered {
         /// forcing that is constant over the run, zero elsewhere.
         pub forcing_base: Vec<f64>,
         pub zero_len: usize,
-        /// Kept observeds it loads as forcing (spec/plan.md §6.12): `(offset
-        /// in the kept document's output, length, offset in its forcing
-        /// input)`, computed in the step program from the parameters by
-        /// [`Self::kept_doc`] (spec/operator-interface.md §8.7).
-        pub kept: Vec<(usize, usize, usize)>,
+        /// Kept observeds it loads as forcing (spec/plan.md §6.12), taken
+        /// from the output of [`Self::kept_doc`] in the step program.
+        pub kept: Vec<ForcingSlice>,
         /// The plan's kept document, every state bound to the zero slot.
         pub kept_doc: Option<Arc<OpLowering>>,
     }
 
-    /// A held array copied from the held (or lagged) values into forcing.
+    /// A held or kept array copied into forcing.
     #[derive(Clone)]
     pub(crate) struct ForcingSlice {
         pub src: usize,
@@ -1278,10 +1276,9 @@ mod lowered {
             let ph = placeholder(b)?;
             let zero = zero_slot(b, kd)?;
             let blocks = emit_slots(b, kd, vec![ph.clone(), ph, zero], None, p, t)?;
-            for &(ko, n, fo) in &op.kept {
-                let v = du_region(b, &blocks, ko, n)?;
-                let at = b.c0(fo as i32).map_err(xe)?;
-                f = f.dynamic_update_slice(&v, &[at]).map_err(xe)?;
+            for piece in &op.kept {
+                let v = du_region(b, &blocks, piece.src, piece.len)?;
+                f = place_slice(b, f, piece, v)?;
             }
         }
         Ok(Some(f))
@@ -1295,24 +1292,33 @@ mod lowered {
         src: &XlaOp,
     ) -> Result<XlaOp, String> {
         for piece in pieces {
-            let mut v = src
+            let v = src
                 .slice_in_dim1(piece.src as i64, (piece.src + piece.len) as i64, 0)
                 .map_err(xe)?;
-            if let Some(shape) = &piece.row_major_shape {
-                // Reshape the column-major vector as a row-major array with
-                // reversed axes, then restore the document's axis order.
-                let reversed_shape: Vec<_> = shape.iter().rev().copied().collect();
-                let reversed_axes: Vec<_> = (0..shape.len() as i64).rev().collect();
-                v = v
-                    .reshape(&reversed_shape)
-                    .and_then(|v| v.transpose(&reversed_axes))
-                    .and_then(|v| v.reshape(&[piece.len as i64]))
-                    .map_err(xe)?;
-            }
-            let at = b.c0(piece.dst as i32).map_err(xe)?;
-            f = f.dynamic_update_slice(&v, &[at]).map_err(xe)?;
+            f = place_slice(b, f, piece, v)?;
         }
         Ok(f)
+    }
+
+    fn place_slice(
+        b: &XlaBuilder,
+        f: XlaOp,
+        piece: &ForcingSlice,
+        mut v: XlaOp,
+    ) -> Result<XlaOp, String> {
+        if let Some(shape) = &piece.row_major_shape {
+            // Reshape the column-major vector as a row-major array with
+            // reversed axes, then restore the document's axis order.
+            let reversed_shape: Vec<_> = shape.iter().rev().copied().collect();
+            let reversed_axes: Vec<_> = (0..shape.len() as i64).rev().collect();
+            v = v
+                .reshape(&reversed_shape)
+                .and_then(|v| v.transpose(&reversed_axes))
+                .and_then(|v| v.reshape(&[piece.len as i64]))
+                .map_err(xe)?;
+        }
+        let at = b.c0(piece.dst as i32).map_err(xe)?;
+        f.dynamic_update_slice(&v, &[at]).map_err(xe)
     }
 
     /// `op`'s document emitted with its binding's slots `slots` and its

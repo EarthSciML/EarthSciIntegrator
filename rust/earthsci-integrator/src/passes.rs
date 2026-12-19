@@ -191,14 +191,26 @@ impl Builds {
         let prob = self.build(input, tspan, opts, fill)?;
         let prog = rhs_program_compiled(&prob, self.compiler)
             .map_err(|e| format!("EarthSciAST rhs_program ({}): {e}", self.compiler.as_str()))?;
-        self.tally.push(label, Built::Program(prog.clone()));
+        self.tally.push(
+            label,
+            Built::Program {
+                prog: prog.clone(),
+                inherited_document_passes: false,
+            },
+        );
         Ok((prob, prog))
     }
 
     /// Count `prog`, a program cut from one of these builds' programs (a
     /// selection of its terms), among the plan's builds as `label`.
-    pub(crate) fn note_program(&self, label: &str, prog: &RhsProgram) {
-        self.tally.push(label, Built::Program(prog.clone()));
+    pub(crate) fn note_selection(&self, label: &str, prog: &RhsProgram) {
+        self.tally.push(
+            label,
+            Built::Program {
+                prog: prog.clone(),
+                inherited_document_passes: true,
+            },
+        );
     }
 
     /// The tally every clone of these builds adds to.
@@ -213,7 +225,10 @@ enum Built {
     /// A Problem built for no program: its compiler report's records.
     Problem(Vec<PassRecord>),
     /// A program: its records are read when asked.
-    Program(RhsProgram),
+    Program {
+        prog: RhsProgram,
+        inherited_document_passes: bool,
+    },
 }
 
 /// What the passes did in one build of a plan ([`PassTally::builds`]).
@@ -258,30 +273,45 @@ impl PassTally {
 
     /// Every build so far, in the order built, with its pass records.
     pub fn builds(&self) -> Vec<BuildPasses> {
+        self.build_records().into_iter().map(|(b, _)| b).collect()
+    }
+
+    fn build_records(&self) -> Vec<(BuildPasses, bool)> {
         let built = self.built.lock().unwrap_or_else(|e| e.into_inner()).clone();
         built
             .into_iter()
-            .map(|(label, b)| match b {
-                Built::Problem(records) => BuildPasses {
-                    label,
-                    program: false,
-                    records,
-                },
-                Built::Program(prog) => BuildPasses {
-                    label,
-                    program: true,
-                    records: prog.passes().to_vec(),
-                },
+            .map(|(label, b)| {
+                let (program, records, inherited) = match b {
+                    Built::Problem(records) => (false, records, false),
+                    Built::Program {
+                        prog,
+                        inherited_document_passes,
+                    } => (true, prog.passes().to_vec(), inherited_document_passes),
+                };
+                (
+                    BuildPasses {
+                        label,
+                        program,
+                        records,
+                    },
+                    inherited,
+                )
             })
             .collect()
     }
 
-    /// The summary of every build so far.
+    /// The summary of every build so far. A selection reports the original
+    /// document passes, but only its backend passes ran again.
     pub fn summary(&self) -> PassSummary {
-        let builds = self.builds();
+        let builds = self.build_records();
         // Per pass and backend: the builds it ran in and its fired counts.
         let mut rows: Vec<(PassRecord, usize)> = Vec::new();
-        for r in builds.iter().flat_map(|b| &b.records) {
+        let records = builds.iter().flat_map(|(b, inherited)| {
+            b.records
+                .iter()
+                .filter(move |r| !inherited || r.level != PassLevel::Document)
+        });
+        for r in records {
             let i = match rows
                 .iter()
                 .position(|(x, _)| x.name == r.name && x.backend == r.backend)
@@ -332,7 +362,7 @@ impl PassTally {
         PassSummary {
             switches: self.switches,
             builds: builds.len(),
-            programs: builds.iter().filter(|b| b.program).count(),
+            programs: builds.iter().filter(|(b, _)| b.program).count(),
             passes,
         }
     }
