@@ -1449,7 +1449,6 @@ function relax_attempt(ops, info::AlgebraicInfo, F, u, z0, p, t, m::SolveMethod,
     meas = _relax_slots(info, F, m.relax["measure"])
     snap = _relax_slots(info, F, m.relax["snap"])
     stop = _relax_slots(info, F, m.relax["stop"])
-    at(v, s) = s === nothing ? nothing : v[s[1]][s[2]]
     tol = isfinite(m.tol) ? m.tol : 0.0
     B = SolveBlocks(info, m)
     stopped = falses(length(B.blocks))
@@ -1507,27 +1506,13 @@ function relax_attempt(ops, info::AlgebraicInfo, F, u, z0, p, t, m::SolveMethod,
             end
         end
         # The rate: G, zero where it points out of the box at a bound.
-        for i in 1:nz
-            rate[i] = ((z[i] <= l[i] && g[i] < 0) || (z[i] >= h[i] && g[i] > 0)) ? 0.0 : g[i]
-            v = at(vals, meas[i])
-            φ[i] = v === nothing ? rate[i] : v
-        end
+        _relax_rate!(rate, φ, z, l, h, g, vals, meas)
         all(i -> stopped[B.of[i][1]] || (isfinite(rate[i]) && isfinite(φ[i])), 1:nz) ||
             return z, false, k
         for i in 1:nz
             stopped[B.of[i][1]] || (zstart[i] = z[i])
         end
-        snapped = false
-        for i in 1:nz
-            stopped[B.of[i][1]] && continue
-            v = at(vals, snap[i])
-            if v !== nothing && v != 0 && z[i] > l[i]
-                z[i] = l[i]
-                rate[i] = 0.0
-                φ[i] = 0.0
-                snapped = true
-            end
-        end
+        snapped = _relax_snap!(z, rate, φ, l, vals, snap, stopped, B.of)
         # The capacity and stop observeds at the snapped iterate.
         if snapped
             if act === nothing
@@ -1540,40 +1525,88 @@ function relax_attempt(ops, info::AlgebraicInfo, F, u, z0, p, t, m::SolveMethod,
         cs = snapped ? svals : vals
         for (b, blk) in enumerate(B.blocks)
             stopped[b] && continue
-            halt = any(i -> (v = at(cs, stop[i]); v !== nothing && v != 0), blk)
+            halt = _relax_halts(cs, stop, blk)
             (halt || all(i -> abs(φ[i]) <= tol, blk)) && (stopped[b] = true)
         end
         if all(stopped)
             _relax_report!(last, reported, evals, ops, F, dofs, u, vals, zstart, p, t, one_block_per_cell)
             return z, true, k
         end
-        for i in 1:nz
-            stopped[B.of[i][1]] && continue
-            # The step fraction from the measure's last two values.
-            ph = φ[i]
-            bar = (k > 1 && ph * φold[i] > 0) ? (abs(ph) - abs(φold[i])) / aold[i] : 0.0
-            α = bar < 0 ? min(3.0 * exp(max(bar, -10.0)) * abs(ph), 0.9) :
-                bar > 0 ? min(abs(ph), 0.5) : min(abs(ph) / 3.0, 0.5)
-            φold[i] = ph
-            aold[i] = α
-            fi = rate[i]
-            c = at(cs, cap[i])
-            step = if fi > 0
-                τ = c / fi
-                τ == 0 ? 0.0 : α * τ * fi
-            elseif fi < 0
-                τp = -c / fi
-                τd = -(z[i] - l[i]) / fi
-                (τp == 0 ? α * τd : α * min(τp, τd)) * fi
-            else
-                0.0
-            end
-            isfinite(step) || return z, false, k
-            z[i] = min(max(z[i] + step, l[i]), h[i])
-        end
+        _relax_steps!(z, φ, φold, aold, rate, l, h, cs, cap, stopped, B.of, k) || return z, false, k
     end
     m.accept && _relax_report!(last, reported, evals, ops, F, dofs, u, vals, zstart, p, t, one_block_per_cell)
     return z, m.accept, m.maxiter
+end
+
+# A relax pass's loops over the unknowns, behind function barriers: the
+# observeds `vals` come from an evaluation whose type is not inferred.
+
+# The value of a relax part's observed slot `s` among `vals`, or `nothing`.
+_slot_value(vals, s) = s === nothing ? nothing : vals[s[1]][s[2]]
+
+# The rate (G, zero where it points out of the box at a bound) and the measure.
+function _relax_rate!(rate, φ, z, l, h, g, vals, meas)
+    for i in eachindex(rate)
+        rate[i] = ((z[i] <= l[i] && g[i] < 0) || (z[i] >= h[i] && g[i] > 0)) ? 0.0 : g[i]
+        v = _slot_value(vals, meas[i])
+        φ[i] = v === nothing ? rate[i] : v
+    end
+    return nothing
+end
+
+# The snaps of the blocks still taking passes; whether any unknown snapped.
+function _relax_snap!(z, rate, φ, l, vals, snap, stopped, of)
+    snapped = false
+    for i in eachindex(z)
+        stopped[of[i][1]] && continue
+        v = _slot_value(vals, snap[i])
+        if v !== nothing && v != 0 && z[i] > l[i]
+            z[i] = l[i]
+            rate[i] = 0.0
+            φ[i] = 0.0
+            snapped = true
+        end
+    end
+    return snapped
+end
+
+# Whether a stop observed of block `blk` is nonzero.
+function _relax_halts(cs, stop, blk)
+    for i in blk
+        v = _slot_value(cs, stop[i])
+        v !== nothing && v != 0 && return true
+    end
+    return false
+end
+
+# The pass's step of each unknown of the blocks still taking passes; false
+# when a step is not finite.
+function _relax_steps!(z, φ, φold, aold, rate, l, h, cs, cap, stopped, of, k)
+    for i in eachindex(z)
+        stopped[of[i][1]] && continue
+        # The step fraction from the measure's last two values.
+        ph = φ[i]
+        bar = (k > 1 && ph * φold[i] > 0) ? (abs(ph) - abs(φold[i])) / aold[i] : 0.0
+        α = bar < 0 ? min(3.0 * exp(max(bar, -10.0)) * abs(ph), 0.9) :
+            bar > 0 ? min(abs(ph), 0.5) : min(abs(ph) / 3.0, 0.5)
+        φold[i] = ph
+        aold[i] = α
+        fi = rate[i]
+        c = _slot_value(cs, cap[i])
+        step = if fi > 0
+            τ = c / fi
+            τ == 0 ? 0.0 : α * τ * fi
+        elseif fi < 0
+            τp = -c / fi
+            τd = -(z[i] - l[i]) / fi
+            (τp == 0 ? α * τd : α * min(τp, τd)) * fi
+        else
+            0.0
+        end
+        isfinite(step) || return false
+        z[i] = min(max(z[i] + step, l[i]), h[i])
+    end
+    return true
 end
 
 """
