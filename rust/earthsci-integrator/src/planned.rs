@@ -40,8 +40,10 @@ use earthsci_integrator_solvers::linalg::{
     ColumnAxis, ColumnLayout, ColumnVar, PreparedScatter, ReducedScatter, SparseBlockMatrix,
 };
 use serde_json::{json, Value};
+use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
 use std::ops::Range;
 use std::path::Path;
 use std::rc::Rc;
@@ -843,6 +845,9 @@ fn profile_name(path: &str) -> String {
 /// column-major).
 type Scope = (Arc<[String]>, Arc<[i32]>);
 
+/// A resolved cell program and the cells it will evaluate.
+type ResolvedScope = (Arc<ScopeCells>, Arc<[i32]>);
+
 /// A document's evaluations at cells, by cell sets; `None` for sets it has
 /// no cell program over.
 type ScopePrograms = Mutex<Vec<(Vec<String>, Option<Arc<ScopeCells>>)>>;
@@ -853,7 +858,7 @@ pub(crate) struct ScopeCells {
     cp: CellProgram,
     pool: Mutex<Vec<CellScratch>>,
     /// The sets the cell program is over.
-    sets: Vec<String>,
+    sets: Arc<[String]>,
     /// Per cell, the runs of the operator's written fields that lie on it
     /// ([`Program::cell_runs`]); `None` when the layout does not allow it.
     writes: Mutex<HashMap<Vec<i32>, Option<WriteRuns>>>,
@@ -1355,7 +1360,7 @@ impl Document {
 
     /// The evaluation at cells of the current [`CellScope`]'s sets, when
     /// there is a scope and this document has a cell program over them.
-    fn scope_cells(&self) -> Option<(Arc<ScopeCells>, Arc<[i32]>)> {
+    fn scope_cells(&self) -> Option<ResolvedScope> {
         let (sets, cells) = cell_scope()?;
         let mut built = self.at_cells.lock().expect("cell programs");
         if let Some((_, c)) = built.iter().find(|(s, _)| s[..] == sets[..]) {
@@ -1368,7 +1373,7 @@ impl Document {
                 Arc::new(ScopeCells {
                     cp,
                     pool: Mutex::new(Vec::new()),
-                    sets: sets.to_vec(),
+                    sets: Arc::clone(&sets),
                     writes: Mutex::new(HashMap::new()),
                     lanes: std::sync::OnceLock::new(),
                 })
@@ -1571,12 +1576,24 @@ impl Document {
         at_cells: bool,
         g: impl FnOnce(&[f64]) -> R,
     ) -> Result<R, String> {
+        let scoped = at_cells.then(|| self.scope_cells()).flatten();
+        self.eval_resolved_scope(u, p, t, scoped, g)
+    }
+
+    fn eval_resolved_scope<T: Scalar, R>(
+        &self,
+        u: &[T],
+        p: &[f64],
+        t: f64,
+        scoped: Option<ResolvedScope>,
+        g: impl FnOnce(&[f64]) -> R,
+    ) -> Result<R, String> {
         // A lane's evaluation in a lock-step round's first pass is only
         // collected: the evaluation counted is the second pass's.
         if !crate::profile::enabled() || crate::lanes::round_collecting() {
-            return self.eval_with_scope_inner(u, p, t, at_cells, g);
+            return self.eval_with_scope_inner(u, p, t, scoped, g);
         }
-        let (at, served) = match at_cells.then(|| self.scope_cells()).flatten() {
+        let (at, served) = match &scoped {
             Some((sc, cells)) => (
                 crate::profile::At::Cells,
                 cells.len() / sc.sets.len().max(1),
@@ -1584,7 +1601,7 @@ impl Document {
             None => (crate::profile::At::Domain, 0),
         };
         crate::profile::document(&self.label, at, served, || {
-            self.eval_with_scope_inner(u, p, t, at_cells, g)
+            self.eval_with_scope_inner(u, p, t, scoped, g)
         })
     }
 
@@ -1636,10 +1653,9 @@ impl Document {
         u: &[T],
         p: &[f64],
         t: f64,
-        at_cells: bool,
+        scoped: Option<ResolvedScope>,
         g: impl FnOnce(&[f64]) -> R,
     ) -> Result<R, String> {
-        let scoped = at_cells.then(|| self.scope_cells()).flatten();
         if scoped.is_none() && crate::lanes::round_collecting() {
             let len = self
                 .remap
@@ -1984,6 +2000,73 @@ fn points_among(
     found
 }
 
+type JacobianEntry = (usize, usize, usize);
+
+/// Scan when the estimated heap work reaches the cost of a scan.
+fn scan_scoped_entries(all: usize, count: usize, groups: usize) -> bool {
+    groups > 1 && count.saturating_mul(groups.ilog2() as usize) >= all
+}
+
+/// Select the entries at these cells in point order. The cell buckets are
+/// disjoint and each is already in point order.
+fn entries_at_cells<'a>(
+    all: &'a [JacobianEntry],
+    index: &crate::operator::CellEntries,
+    cells: &[i32],
+) -> Option<Cow<'a, [JacobianEntry]>> {
+    let d = index.extents.len().max(1);
+    let mut seen = HashSet::new();
+    let mut groups = Vec::new();
+    let mut count = 0;
+    for cell in cells.chunks(d) {
+        // The cell's 1-based indices, column-major over the axes.
+        let (mut pos, mut stride) = (0usize, 1usize);
+        for (&i, &n) in cell.iter().zip(&index.extents) {
+            pos += (i as usize).checked_sub(1)? * stride;
+            stride *= n;
+        }
+        if let Some(entries) = index.cells.get(&pos) {
+            // Repeated cells overwrite the same slots in the document.
+            if cells.len() <= d || seen.insert(pos) {
+                groups.push(entries.as_slice());
+                count += entries.len();
+            }
+        }
+    }
+    // A team part's DOFs already restrict its entries to the scope.
+    if count == all.len() {
+        return Some(Cow::Borrowed(all));
+    }
+    if let [group] = groups.as_slice() {
+        return Some(Cow::Owned(group.to_vec()));
+    }
+    if scan_scoped_entries(all.len(), count, groups.len()) {
+        #[cfg(test)]
+        tests::SCANNED_SCOPED_ENTRIES.set(true);
+        // Every entry in a row belongs to the same cell. Reuse the set of
+        // seen cells to record their rows and scan in the original order.
+        seen.clear();
+        seen.extend(groups.into_iter().flatten().map(|&(_, row, _)| row));
+        let mut at = Vec::with_capacity(count);
+        at.extend(
+            all.iter()
+                .copied()
+                .filter(|&(_, row, _)| seen.contains(&row)),
+        );
+        return Some(Cow::Owned(at));
+    }
+    // Each bucket's first entry gives it a unique position in the merge.
+    let mut next = BinaryHeap::from(groups.into_iter().map(Reverse).collect::<Vec<_>>());
+    let mut at = Vec::with_capacity(count);
+    while let Some(Reverse(group)) = next.pop() {
+        at.push(group[0]);
+        if group.len() > 1 {
+            next.push(Reverse(&group[1..]));
+        }
+    }
+    Some(Cow::Owned(at))
+}
+
 /// An operator's elimination order of a leaf's variables and the entries
 /// `(row, col)` of a cell's block its Jacobian can fill
 /// ([`PlannedOperator::static_block`], D246).
@@ -2160,6 +2243,116 @@ impl PlannedOperator {
     fn points_in(&self, dofs: &[usize]) -> Vec<(usize, usize, usize)> {
         let by_row = self.by_row.get_or_init(|| points_by_row(&self.points));
         points_among(&self.points, by_row, dofs)
+    }
+
+    /// Inside a [`CellScope`] where the Jacobian document is evaluated at
+    /// the scope's cells, the entries of `all` (from
+    /// [`points_in`](Self::points_in) over `dofs`) whose row lies at one of
+    /// those cells, in the order of `all`: the document's values elsewhere
+    /// are unspecified, and the caller reads only the scope's rows (a
+    /// solve's blocks still iterating, D256; a team part's cells, D217).
+    /// The entries by cell over the scope's sets are kept in `kept` (a solve
+    /// node's selection), so a call visits only its own cells' entries.
+    /// When the operator's states have no cells over the scope's sets,
+    /// returns `None` and the caller visits every entry of `all`.
+    fn scoped_entries<'a>(
+        &self,
+        dofs: &[usize],
+        all: &'a [JacobianEntry],
+        kept: Option<&crate::operator::EntrySelection>,
+        (scope, cells): &ResolvedScope,
+    ) -> Option<Cow<'a, [JacobianEntry]>> {
+        let sets = &scope.sets;
+        let build = || -> Option<Arc<crate::operator::CellEntries>> {
+            let extents = self.cell_extents(sets)?;
+            let row_cell = <Self as Operator<f64>>::cells_over(self, dofs, sets)?;
+            let mut by: HashMap<usize, Vec<JacobianEntry>> = HashMap::new();
+            for &(i, a, b) in all {
+                by.entry(row_cell[a]).or_default().push((i, a, b));
+            }
+            Some(Arc::new(crate::operator::CellEntries {
+                extents,
+                cells: by,
+            }))
+        };
+        let index = match kept {
+            Some(sel) => {
+                let mut list = sel.by_cell.lock().unwrap_or_else(|e| e.into_inner());
+                match list.iter().find(|(s, _)| s[..] == sets[..]) {
+                    Some((_, c)) => c.clone(),
+                    None => {
+                        let c = build();
+                        list.push((Arc::clone(sets), c.clone()));
+                        c
+                    }
+                }
+            }
+            None => build(),
+        }?;
+        entries_at_cells(all, &index, cells)
+    }
+
+    /// The extents along the cell axes `axes` of the operator's states that
+    /// hold them, when they agree (as [`Operator::cells_over`] requires).
+    fn cell_extents(&self, axes: &[String]) -> Option<Vec<usize>> {
+        let mut out: Option<Vec<usize>> = None;
+        for ((_, ext), shape) in self.states.iter().zip(&self.shapes) {
+            let e: Option<Vec<usize>> = axes
+                .iter()
+                .map(|a| {
+                    shape
+                        .iter()
+                        .position(|s| s == a)
+                        .and_then(|d| ext.get(d).copied())
+                })
+                .collect();
+            let Some(e) = e else { continue };
+            match &out {
+                None => out = Some(e),
+                Some(o) if *o == e => {}
+                _ => return None,
+            }
+        }
+        out
+    }
+
+    /// The Jacobian's entries over `dofs` at the current scope, in point
+    /// order, handed to `f`; NaN where the document cannot be evaluated.
+    fn entries_at<T: Scalar>(
+        &self,
+        dofs: &[usize],
+        kept: Option<&crate::operator::EntrySelection>,
+        u: &[T],
+        p: &[f64],
+        t: f64,
+        f: &mut dyn FnMut(usize, usize, T),
+    ) {
+        let all = match kept {
+            Some(selection) => Cow::Borrowed(
+                selection
+                    .whole
+                    .get_or_init(|| self.points_in(dofs))
+                    .as_slice(),
+            ),
+            None => Cow::Owned(self.points_in(dofs)),
+        };
+        let doc = self.jac_doc(p);
+        let scoped = doc.scope_cells();
+        let at = scoped
+            .as_ref()
+            .and_then(|scope| self.scoped_entries(dofs, &all, kept, scope));
+        let at = at.as_deref().unwrap_or(&all);
+        let done = doc.eval_resolved_scope(u, p, t, scoped, |du| {
+            for &(i, a, b) in at {
+                f(a, b, T::from_f64(du[self.points[i].0]));
+            }
+        });
+        if let Err(e) = done {
+            self.record("Jacobian", e);
+            for &(_, a, b) in at {
+                f(a, b, T::from_f64(f64::NAN));
+            }
+        }
     }
 
     /// For `static_block_lu` (D246) on a `block_diagonal` leaf over `dofs`
@@ -3002,6 +3195,17 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
         }
     }
 
+    fn jac_entries_in(
+        &self,
+        dofs: &[usize],
+        selection: &crate::operator::EntrySelection,
+        u: &[T],
+        p: &[f64],
+        t: f64,
+        f: &mut dyn FnMut(usize, usize, T),
+    ) {
+        self.entries_at(dofs, Some(selection), u, p, t, f);
+    }
     fn jac_entries(
         &self,
         dofs: &[usize],
@@ -3010,24 +3214,7 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
         t: f64,
         f: &mut dyn FnMut(usize, usize, T),
     ) {
-        let at = |&(k, r, c): &(usize, usize, usize)| {
-            Some((
-                k,
-                dofs.binary_search(&r).ok()?,
-                dofs.binary_search(&c).ok()?,
-            ))
-        };
-        let done = self.jac_doc(p).eval(u, p, t, |du| {
-            for (k, a, b) in self.points.iter().filter_map(at) {
-                f(a, b, T::from_f64(du[k]));
-            }
-        });
-        if let Err(e) = done {
-            self.record("Jacobian", e);
-            for (_, a, b) in self.points.iter().filter_map(at) {
-                f(a, b, T::from_f64(f64::NAN));
-            }
-        }
+        self.entries_at(dofs, None, u, p, t, f);
     }
 
     fn jac(&self, out: &mut MatrixStorage<T>, u: &[T], p: &[f64], t: f64) {
@@ -6724,6 +6911,92 @@ mod tests {
     }
 
     use super::*;
+
+    thread_local! {
+        pub(super) static SCANNED_SCOPED_ENTRIES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    #[test]
+    fn entries_for_a_whole_part_borrow_the_cached_slice() {
+        // Two bands over a part with DOFs at cells 2 and 4.
+        let all = [(0, 0, 0), (1, 1, 1), (2, 0, 2), (3, 1, 3)];
+        let index = crate::operator::CellEntries {
+            extents: vec![4],
+            cells: HashMap::from([(1, vec![all[0], all[2]]), (3, vec![all[1], all[3]])]),
+        };
+        let selected = entries_at_cells(&all, &index, &[2, 4]).unwrap();
+        assert!(std::ptr::eq(selected.as_ref(), &all[..]));
+    }
+
+    #[test]
+    fn broad_partial_scope_scans_diagonal_entries_in_point_order() {
+        let all: Vec<_> = (0..128).map(|i| (i, i, i)).collect();
+        let index = crate::operator::CellEntries {
+            extents: vec![all.len()],
+            cells: all.iter().map(|&entry| (entry.1, vec![entry])).collect(),
+        };
+        // One entry per cell. The scope covers only half the entries and
+        // supplies its cells in reverse order, with one repeated cell.
+        let mut cells: Vec<_> = (1..=64).rev().collect();
+        cells.push(64);
+        assert!(scan_scoped_entries(all.len(), 64, 64));
+        let selected = entries_at_cells(&all, &index, &cells).unwrap();
+        assert_eq!(selected.as_ref(), &all[..64]);
+        assert!(!scan_scoped_entries(all.len(), 2, 2));
+    }
+
+    #[test]
+    fn below_quarter_scope_scans_when_heap_work_exceeds_the_scan() {
+        let all: Vec<_> = (0..320).map(|i| (i, i, i)).collect();
+        let index = crate::operator::CellEntries {
+            extents: vec![all.len()],
+            cells: all.iter().map(|&entry| (entry.1, vec![entry])).collect(),
+        };
+        // 20% coverage, with an estimated 64 * 6 heap steps for 320 entries.
+        let cells: Vec<_> = (1..=64).rev().collect();
+        SCANNED_SCOPED_ENTRIES.set(false);
+        let selected = entries_at_cells(&all, &index, &cells).unwrap();
+        assert!(SCANNED_SCOPED_ENTRIES.get());
+        assert_eq!(selected.as_ref(), &all[..64]);
+    }
+
+    #[test]
+    fn document_evaluates_the_already_resolved_scope() {
+        let source = json!({
+            "esm": "2.4.0", "metadata": {"name": "resolved-scope"},
+            "index_sets": {"cell": {"kind": "interval", "size": 2}},
+            "models": {"Z": {
+                "variables": {"x": {"type": "unknown", "shape": ["cell"], "default": 0.0}},
+                "equations": [{"lhs": {"op": "D", "args": ["Z.x"], "wrt": "t"}, "rhs": "Z.x"}]
+            }}
+        });
+        let (_, prog) = build_input(
+            ProblemInput::Json(&source),
+            (0.0, 1.0),
+            false,
+            None,
+            Compiler::Native,
+        )
+        .unwrap();
+        let doc = Document::new(
+            prog,
+            &Dofs::from_shapes([("Z.x".into(), vec![2])]),
+            &[],
+            &BTreeMap::new(),
+            Arc::new(ForcingTimeline::empty(0.0)),
+        )
+        .unwrap();
+        let sets: Arc<[String]> = Arc::from(["cell".into()]);
+        let scope = CellScope::enter(sets.clone(), Arc::from([2]));
+        let resolved = doc.scope_cells().expect("cell program");
+        drop(scope);
+        // The scope used for entry selection must also drive evaluation.
+        let _other = CellScope::enter(sets, Arc::from([1]));
+        let value = doc
+            .eval_resolved_scope(&[2.0, 3.0], &[], 0.0, Some(resolved), |du| du[1])
+            .unwrap();
+        assert_eq!(value, 3.0);
+    }
 
     #[test]
     fn unscoped_limit_reuses_frozen_layout_scratch() {

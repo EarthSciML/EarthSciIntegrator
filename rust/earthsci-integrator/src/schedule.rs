@@ -5,7 +5,9 @@
 //! The same interpreter replays a run from its tape (controller off) for
 //! the adjoint and the frozen-tape finite differences.
 
-use crate::algebraic::{run_solve, DaeSpec, Recover, Residual, SolveMethod, SolveSpec};
+use crate::algebraic::{
+    run_solve, run_solve_with_entries, DaeSpec, Recover, Residual, SolveMethod, SolveSpec,
+};
 use crate::config::{increment_element, parse_duration, Control, LeafNode, Node, RunConfig};
 use crate::forcing::TrialHoldScope;
 use crate::leaf::{
@@ -1107,6 +1109,7 @@ impl<T: Scalar> Schedule<T> {
                     ));
                 }
                 let ops = vec![op];
+                let entries = crate::algebraic::SolveEntries::new(ops.len());
                 // D217: a pointwise solve outside a subcycle's group may be
                 // evaluated on threads, a part of its cells each.
                 let team = self
@@ -1124,6 +1127,7 @@ impl<T: Scalar> Schedule<T> {
                     warm_initial: warm == "initial",
                     last_pass,
                     team,
+                    entries,
                 });
                 SNode::Solve {
                     id,
@@ -5525,7 +5529,15 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                                 t: t0,
                                 team: None,
                             };
-                            crate::algebraic::replay_held(&r, &s.info, z, &pp, &held, &up)?
+                            crate::algebraic::replay_held_with_entries(
+                                &r,
+                                Some(&s.entries),
+                                &s.info,
+                                z,
+                                &pp,
+                                &held,
+                                &up,
+                            )?
                         } else {
                             z.clone()
                         };
@@ -5560,8 +5572,16 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                             t: t0,
                             team,
                         };
-                        let o = run_solve(
-                            &r, &s.info, params, &s.pnames, &s.method, &warm, &initial, id,
+                        let o = run_solve_with_entries(
+                            &r,
+                            Some(&s.entries),
+                            &s.info,
+                            params,
+                            &s.pnames,
+                            &s.method,
+                            &warm,
+                            &initial,
+                            id,
                         )?;
                         if !o.ok {
                             return Err(self.invocation_error(

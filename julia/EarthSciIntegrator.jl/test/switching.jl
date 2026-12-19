@@ -5,6 +5,7 @@
 # surface it slides on.
 
 using EarthSciIntegrator
+using ForwardDiff
 using Test
 using JSON
 @isdefined(REPO) || include("paths.jl")
@@ -343,6 +344,13 @@ const _SW_METHODS = ("TRBDF2", "Kvaerno4", "Tsit5")
                 end
             end
             sw = SW.built_switching(op)
+            # A subset reader gets the shifted document's values in the plan's slot order.
+            slot = first(s for (s, row, col) in op.points if row == col == first(js))
+            p = ForwardDiff.Dual.(vcat(pp.prob.p, fill(-Inf, 4)), 0.0)
+            value = SW.with_band_values(op, u, p, 50.0, du -> du[slot]) do _
+                error("subset evaluation gathered the full band")
+            end
+            @test ForwardDiff.value(value) ≈ -2k rtol = 1.0e-12
             @test sw === SW.op_switching(op)
             @test sw.rhs.d.threads == op.rhs.threads == expected_threads
             @test sw.jac.d.threads == sw.time.d.threads == 1

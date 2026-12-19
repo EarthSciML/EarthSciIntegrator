@@ -1085,6 +1085,9 @@ struct PlannedOperator{R <: PlanDocument, J <: Union{Nothing, PlanDocument, Defe
     # order (`ordering`), else empty: `static_block_lu` eliminates a leaf's
     # blocks in it (D246).
     block_order::Vector{String}
+    # The points by row, `(row, index in points)` ascending, built at first
+    # use: a solve's `G_z` visits only the points in its unknowns' rows.
+    by_row::DeferredBuild{Vector{Tuple{Int, Int}}}
 end
 
 # Callers inspecting the public Jacobian document get the same PlanDocument
@@ -1426,16 +1429,19 @@ function rhs!(op::PlannedOperator, out, u, p, t)
 end
 
 """
-    with_band_values(f, op, u, p, t)
+    with_band_values(f, op, u, p, t, on_miss = nothing)
 
 `f(vals)`, with `vals[k]` the value of the Jacobian document at band point
 `op.points[k]` at `(u, p, t)`. The document is evaluated once per point
 `(u, p, t)`, compared bitwise, and the call's forcing and held inputs;
-the calls at the point it last saw reuse it.
+the calls at the point it last saw reuse it. A caller that only needs a
+subset can supply `on_miss(du)` to read document slots directly without
+gathering or caching the full band.
 """
-function with_band_values(f, op::PlannedOperator, u, p, t)
+function with_band_values(f, op::PlannedOperator, u, p, t, on_miss = nothing)
     if !(eltype(u) <: Float64 && eltype(p) <: Float64)
         # Dual numbers (forward sensitivities): not cached.
+        on_miss === nothing || return evaluate_kind(on_miss, op, :jac, u, p, t)
         vals = evaluate_kind(op, :jac, u, p, t) do du
             [du[s] for (s, _, _) in op.points]
         end
@@ -1451,6 +1457,7 @@ function with_band_values(f, op::PlannedOperator, u, p, t)
             bitwise_same(c.u, u) && bitwise_same(c.p, p) ? (true, f(c.vals)) : (false, nothing)
     end
     hit && return res
+    on_miss === nothing || return evaluate_kind(on_miss, op, :jac, u, p, tt)
     vals = evaluate_kind(op, :jac, u, p, tt) do du
         _band_gather(du, op.points)
     end
@@ -1473,6 +1480,9 @@ function _band_gather(du::AbstractVector{Float64}, pts::Vector{NTuple{3, Int}})
     end
     return vals
 end
+
+"""The band points `points` by row: `(row, index in points)`, ascending."""
+points_by_row(points) = sort!(Tuple{Int, Int}[(r, k) for (k, (_, r, _)) in enumerate(points)])
 
 function jac!(op::PlannedOperator, out, u, p, t)
     return with_band_values(op, u, p, t) do vals
@@ -2975,7 +2985,8 @@ end
 _with_forcing(op::PlannedOperator, F) = PlannedOperator(
     op.name, op.writes, op.structure, op.depends_on_t, op.linear_in_u, op.rhs, getfield(op, :jac), op.points, op.cache,
     op.layout, op.blockable, F, EpochSetRef(), EpochSetRef(), op.bandpts, op.time, op.time_points, op.time_rows, EpochSetRef(),
-    op.class, op.column, op.sw, op.nparams, op.held, op.unlocated, op.cellblock, op.vjp, EpochSetRef(), op.hvp, op.block_order
+    op.class, op.column, op.sw, op.nparams, op.held, op.unlocated, op.cellblock, op.vjp, EpochSetRef(), op.hvp, op.block_order,
+    op.by_row
 )
 
 """
@@ -3135,7 +3146,8 @@ function planned_operator(
         String(name), w, planned_structure(entry, L), Bool(st["depends_on_t"]), Bool(st["linear_in_u"]), r, j, points,
         BandCache(), L, _blockable(entry), nothing, EpochSetRef(), EpochSetRef(),
         bandpts, time, tpoints, trows, EpochSetRef(), String(get(entry["locality"], "class", "")), column, sw,
-        nparams, held, unlocated, cellblock, vjp, EpochSetRef(), hvp, _block_order(entry)
+        nparams, held, unlocated, cellblock, vjp, EpochSetRef(), hvp, _block_order(entry),
+        DeferredBuild{Vector{Tuple{Int, Int}}}(() -> points_by_row(points))
     )
 end
 
