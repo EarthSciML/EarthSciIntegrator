@@ -127,12 +127,7 @@ fn a_run_supplies_nested_array_defaults_and_requires_even_held_states() {
 /// A join keyed on `offset + k`: EarthSciAST bakes `offset` into the build,
 /// so a run given another `offset` is refused, naming it, and a run given
 /// another value of a parameter no key reads runs.
-///
-/// Needs an EarthSciAST that bakes a key parameter when the document names
-/// the model's own variables under its prefix, as the derived documents do
-/// (EarthSciAST > 0.20.1); run with `--ignored` against one.
 #[test]
-#[ignore = "needs EarthSciAST > 0.20.1 (join keys defined under the model's prefix bake their parameters)"]
 fn a_run_is_refused_another_value_of_a_baked_parameter() {
     let model = json!({
         "esm": "2.3.0",
@@ -209,4 +204,28 @@ fn a_run_is_refused_another_value_of_a_baked_parameter() {
         panic!("a map cannot substitute a baked value");
     };
     assert!(err.to_string().contains("M.offset"), "{err}");
+
+    // The kept document can also be used by a plan with only a map.
+    let mut model = model;
+    model["models"]["M"]["equations"][3]["rhs"] = json!(0.0);
+    let lp = load_plan::<f64>(&planned("baked_map_only", &model, |rc| {
+        rc["operators"] = json!({"set_acc": {"map": {"M.acc": "M.total"}}});
+        rc["schedule"] = json!({"map": "set_acc"});
+    }))
+    .unwrap();
+    assert!(lp.problem.operators.is_empty());
+    let spec = RunSpec::<f64>::with_problem(lp.problem, &lp.run_config, lp.tspan, None).unwrap();
+    let u0 = spec.u0();
+    spec.forward(&u0, &spec.problem.p).unwrap();
+    let mut p = spec.problem.p.clone();
+    assert_eq!(spec.problem.param_names[offset], "M.offset");
+    p[offset] = 1.0;
+    let Err(err) = spec.forward(&u0, &p).map(|_| ()) else {
+        panic!("a map-only plan must check the kept document's baked values");
+    };
+    let err = err.to_string();
+    assert!(
+        err.contains("M.offset") && err.contains("derived/kept.esm"),
+        "{err}"
+    );
 }

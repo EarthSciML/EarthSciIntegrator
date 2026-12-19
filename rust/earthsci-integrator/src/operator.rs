@@ -117,6 +117,21 @@ pub fn add_restricted<T: crate::Scalar>(
                 }
             }
         }
+        MatrixStorage::StaticBlock {
+            ncells,
+            pattern,
+            data,
+        } => {
+            let nc = *ncells;
+            for (slot, (i, j)) in pattern.entries().enumerate() {
+                for c in 0..nc {
+                    let v = m.get(d[i * nc + c], d[j * nc + c]);
+                    if v != T::zero() {
+                        data[slot * nc + c] += v;
+                    }
+                }
+            }
+        }
         MatrixStorage::BlockDiagonal { ncells, n, .. } => {
             let (nc, n) = (*ncells, *n);
             for i in 0..n {
@@ -534,6 +549,10 @@ pub trait MapOperator<T: Scalar>: Send + Sync {
     }
     /// Discrete forcing refresh times, empty for a map without data.
     fn forcing_refresh_times(&self) -> &[f64] {
+        &[]
+    }
+    /// See [`Operator::fixed_parameters`].
+    fn fixed_parameters(&self) -> &[(usize, f64, String)] {
         &[]
     }
     /// The DOFs (full-state indices, ascending) the map writes. The caller

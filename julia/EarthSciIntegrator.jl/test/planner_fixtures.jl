@@ -606,11 +606,20 @@ const PLAN_FILES = String[]
     cases = fixture_cases()
     frozen_cases = ("frozen", "frozen_auto")
     @test all(case -> ("assembly_inline", case) in cases, frozen_cases)
+    # Keep only the drafts inspected by the focused checks below. The tests
+    # that mutate a planner backend still construct their own drafts.
+    reused_cases = (
+        "assembly_inline/together", "assembly_inline/together_scaled", "cell_block_wide/rodas4",
+        "column_contraction/auto", "forced_column/named", "periodic_stencil/auto",
+        "pointwise_chemistry/auto", "reseact_shaped/named", "toy_advection_reaction/strang", "toy_robertson/rodas4",
+    )
+    fixture_drafts = Dict{String, EarthSciIntegrator.PlanDraft}()
     @testset "fixture $fixture/$case" for (fixture, case) in cases
         key = "$fixture/$case"
         # `validate = "full"` (D188): the band-value files need ForwardDiff's
         # values, which only the numerical checks compute.
         d = EarthSciIntegrator.plan(joinpath(PFIX, fixture, "$case.run.json"); validate = "full")
+        key in reused_cases && (fixture_drafts[key] = d)
         dir = mktempdir()
         write_plan(d, dir; bandvalues = true)
         text = read(joinpath(dir, "plan.json"), String)
@@ -929,7 +938,7 @@ const PLAN_FILES = String[]
     end
 
     @testset "derived documents load, flatten and keep their names" begin
-        d = EarthSciIntegrator.plan(joinpath(PFIX, "reseact_shaped", "named.run.json"))
+        d = fixture_drafts["reseact_shaped/named"]
         m = d.ctx.model
         for (o, a) in d.ctx.backend.ops
             # Flattening a derived document gives back the flattened model's names (D68).
@@ -940,7 +949,8 @@ const PLAN_FILES = String[]
             # reaction rate shares the name `j` (EarthSciAST#610).
             @test !occursin("_c1_", a.rhs.bytes) && !occursin("\"Chem.j\",\"Chem.k\"", a.rhs.bytes)
         end
-        # The same plan twice is the same bytes.
+        # An independent build with structural validation gives the same plan
+        # and derived bytes as the one that ran the numerical checks.
         d2 = EarthSciIntegrator.plan(joinpath(PFIX, "reseact_shaped", "named.run.json"))
         @test EarthSciIntegrator.plan_json(d2) == EarthSciIntegrator.plan_json(d)
         @test EarthSciIntegrator.derived_files(d2.ctx.backend) == EarthSciIntegrator.derived_files(d.ctx.backend)
@@ -955,7 +965,7 @@ const PLAN_FILES = String[]
         @test wf(Int128(5)) === 5 && wf(Int32(3)) === 3 && wf(UInt8(7)) === 7
         @test wf(Float32(0.5)) === 0.5 && wf(big"0.25") === 0.25 && wf(1 // 2) === 0.5
         @test wf(:a) == "a" && wf((1, "b")) == Any[1, "b"]
-        d = EarthSciIntegrator.plan(joinpath(PFIX, "reseact_shaped", "named.run.json"))
+        d = fixture_drafts["reseact_shaped/named"]
         a = first(values(d.ctx.backend.ops))
         doc = deepcopy(a.rhs.doc)
         set = 0
@@ -972,7 +982,7 @@ const PLAN_FILES = String[]
 
     # The 18 scalar unknowns per cell block exceed the automatic threshold.
     @testset "a wide cell_block leaf takes sparse_block_lu" begin
-        d = EarthSciIntegrator.plan(joinpath(PFIX, "cell_block_wide", "rodas4.run.json"))
+        d = fixture_drafts["cell_block_wide/rodas4"]
         p = JSON.parse(EarthSciIntegrator.plan_json(d))
         block = p["operators"]["cond"]["structure"]["block"]
         @test length(block["vars"]) == 17
@@ -984,7 +994,7 @@ const PLAN_FILES = String[]
     # D152: a state the run config's `sampling_scale` names is sampled around
     # its scale; every other state keeps the default rule.
     @testset "sampling_scale" begin
-        d = EarthSciIntegrator.plan(joinpath(PFIX, "assembly_inline", "together_scaled.run.json"))
+        d = fixture_drafts["assembly_inline/together_scaled"]
         b, ctx = d.ctx.backend, d.ctx
         L = EarthSciIntegrator.layout!(b, ctx)
         q, T = L.offset["Asm.q"] + 1, L.offset["Asm.T"] + 1
@@ -992,7 +1002,7 @@ const PLAN_FILES = String[]
             @test 0.001 <= u[q] < 0.003
             @test 150 <= u[T] < 450
         end
-        d0 = EarthSciIntegrator.plan(joinpath(PFIX, "assembly_inline", "together.run.json"))
+        d0 = fixture_drafts["assembly_inline/together"]
         without_rc(x) = (p = Dict{String, Any}(JSON.parse(EarthSciIntegrator.plan_json(x))); p["inputs"] = filter(kv -> kv[1] != "run_config", p["inputs"]); p)
         @test without_rc(d) == without_rc(d0)
     end
@@ -1005,7 +1015,7 @@ const PLAN_FILES = String[]
         d = EarthSciIntegrator.plan(cfg)
         @test d.ctx.backend.validate == "structural"
         @test !haskey(d.ctx.backend.report, "band_model") && isempty(d.ctx.backend.bandvalues)
-        full = EarthSciIntegrator.plan(cfg; validate = "full")
+        full = fixture_drafts["toy_robertson/rodas4"]
         @test haskey(full.ctx.backend.report["band_model"], "kinetics")
         @test haskey(full.ctx.backend.bandvalues, "kinetics")
         @test EarthSciIntegrator.plan_json(full) == EarthSciIntegrator.plan_json(d)
@@ -1068,8 +1078,7 @@ const PLAN_FILES = String[]
             ("toy_robertson/rodas4", "kinetics") => (3, 5),
         )
         for key in unique(first.(collect(keys(want))))
-            fixture, case = split(key, "/")
-            d = EarthSciIntegrator.plan(joinpath(PFIX, fixture, "$case.run.json"); validate = "full")
+            d = fixture_drafts[key]
             b, ctx = d.ctx.backend, d.ctx
             L = E.layout!(b, ctx)
             for o in sort!(collect(keys(b.ops)))
@@ -1138,7 +1147,7 @@ const PLAN_FILES = String[]
         end
         failed(e) = e isa PlannerRefusal && e.code == "validation_rhs_sum_failed" && e.at == "/model"
         for (fixture, case) in (("reseact_shaped", "named"), ("forced_column", "named"), ("toy_advection_reaction", "strang"))
-            d = EarthSciIntegrator.plan(joinpath(PFIX, fixture, "$case.run.json"))
+            d = fixture_drafts["$fixture/$case"]
             b, ctx = d.ctx.backend, d.ctx
             m = ctx.model
             names = sort!(collect(keys(b.ops)))
@@ -1204,7 +1213,7 @@ const PLAN_FILES = String[]
         end
         # An observed defined otherwise than in the model, and an initial
         # condition changed (forced_column has both).
-        d = EarthSciIntegrator.plan(joinpath(PFIX, "forced_column", "named.run.json"))
+        d = fixture_drafts["forced_column/named"]
         b, ctx = d.ctx.backend, d.ctx
         names = sort!(collect(keys(b.ops)))
         function edited(f)
@@ -1275,7 +1284,7 @@ const PLAN_FILES = String[]
     end
 
     @testset "the Jacobian document's band fields are the operator's bands" begin
-        d = EarthSciIntegrator.plan(joinpath(PFIX, "toy_robertson", "rodas4.run.json"))
+        d = fixture_drafts["toy_robertson/rodas4"]
         a = d.ctx.backend.ops["kinetics"]
         # The bands are passed to EarthSciASTDiff as given: one field `J_k`
         # per band passed, in their order.
@@ -1310,7 +1319,13 @@ const PLAN_FILES = String[]
         @test EarthSciIntegrator.plan_json(d2) == EarthSciIntegrator.plan_json(d1)
     end
 
-    @testset "the probe document gives each term's own bands (§5.2.2): $fixture/$case" for (fixture, case) in fixture_cases()
+    # These probe checks use the model's terms without run-config inlining.
+    # Schedule and solver variants of that model give the same probe inputs.
+    probe_cases = unique(cases) do (fixture, case)
+        dir = joinpath(PFIX, fixture)
+        normpath(joinpath(dir, JSON.parsefile(joinpath(dir, "$case.run.json"))["model"]))
+    end
+    @testset "the probe document gives each term's own bands (§5.2.2): $fixture/$case" for (fixture, case) in probe_cases
         inp = EarthSciIntegrator.read_inputs(joinpath(PFIX, fixture, "$case.run.json"))
         b = DiffBackend()
         ctx = EarthSciIntegrator.plan_context(inp, b)
@@ -1337,12 +1352,18 @@ const PLAN_FILES = String[]
         # ends only where the next term would take it over the bound.
         sizes = [EarthSciIntegrator.operator_nodes(t.expr, 10^9) for t in terms]
         median = isempty(sizes) ? 0 : sort(sizes)[cld(length(sizes), 2)]
+        # Distinct bounds often give exactly the same batches. Check the
+        # partition at every bound and differentiate each partition once.
+        differentiated = Set([EarthSciIntegrator.probe_batches(terms)])
         for large in unique!([0, 1, median, sum(sizes; init = 0)])
             batches = EarthSciIntegrator.probe_batches(terms; large)
             @test reduce(vcat, collect.(batches); init = Int[]) == collect(eachindex(terms))
             @test all(r -> length(r) == 1 || sum(sizes[r]) <= large, batches)
             @test all(i -> sum(sizes[batches[i]]) + sizes[first(batches[i + 1])] > large, 1:(length(batches) - 1))
-            @test [map(fields, x) for x in EarthSciIntegrator.all_term_bands(b, ctx, terms; large)] == individual_fields
+            if !(batches in differentiated)
+                push!(differentiated, batches)
+                @test [map(fields, x) for x in EarthSciIntegrator.all_term_bands(b, ctx, terms; large)] == individual_fields
+            end
         end
         # The probe states are declared with their equation state's index sets.
         doc = EarthSciIntegrator.probe_document(m, terms)
@@ -1563,7 +1584,7 @@ const PLAN_FILES = String[]
     end
 
     @testset "write_plan removes an earlier plan's files" begin
-        d = EarthSciIntegrator.plan(joinpath(PFIX, "toy_robertson", "rodas4.run.json"))
+        d = fixture_drafts["toy_robertson/rodas4"]
         dir = mktempdir()
         mkpath(joinpath(dir, "derived")); mkpath(joinpath(dir, "validation"))
         write(joinpath(dir, "derived", "old.rhs.esm"), "{}")
