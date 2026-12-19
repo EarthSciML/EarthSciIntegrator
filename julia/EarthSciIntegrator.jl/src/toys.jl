@@ -38,12 +38,17 @@ struct ToyProblem
     # `adjoint.functional.where` selects along them, spec/run-config.md §7.2);
     # empty for a hand-written problem, whose arrays are over `cell`.
     dims::Dict{String, Vector{Pair{String, Int}}}
+    # A plan's handed-on observeds' spans (spec/plan.md §6.13, D262): their
+    # `HandedRuntime` (handed_runtime.jl) once the schedule is built, or
+    # their entries and documents before; `nothing` for a problem without.
+    handed::Any
 end
 const _NoDims = Dict{String, Vector{Pair{String, Int}}}
 ToyProblem(args::Vararg{Any, 12}) = ToyProblem(args..., Dict{String, Any}(), Dict{String, Any}(), Dict{String, Any}(), _NoDims())
 ToyProblem(args::Vararg{Any, 13}) = ToyProblem(args..., Dict{String, Any}(), Dict{String, Any}(), _NoDims())
 ToyProblem(args::Vararg{Any, 14}) = ToyProblem(args..., Dict{String, Any}(), _NoDims())
 ToyProblem(args::Vararg{Any, 15}) = ToyProblem(args..., _NoDims())
+ToyProblem(args::Vararg{Any, 16}) = ToyProblem(args..., nothing)
 
 """The 1-based DOF indices of variable `name`."""
 function variable_dofs(prob::ToyProblem, name::AbstractString)

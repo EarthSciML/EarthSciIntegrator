@@ -908,6 +908,8 @@ pub struct Schedule<T: Scalar> {
     restrict: Option<Arc<BTreeSet<usize>>>,
     // Build-time interning of projected patterns across subcycle groups.
     static_patterns: StaticBlockPatterns,
+    /// The plan's handed-on observeds' spans (spec/plan.md §6.13, D262).
+    pub(crate) handed: crate::handed::HandedSchedule,
 }
 
 /// What the adjoint will need, so the build can refuse missing calls.
@@ -969,6 +971,7 @@ impl<T: Scalar> Schedule<T> {
             group_min_lockstep: std::sync::atomic::AtomicUsize::new(DEFAULT_MIN_LOCKSTEP_LANES),
             restrict: None,
             static_patterns: BTreeMap::new(),
+            handed: Default::default(),
         };
         if needs.adjoint {
             let mut inputs = BTreeSet::new();
@@ -998,6 +1001,31 @@ impl<T: Scalar> Schedule<T> {
         s.static_patterns.clear();
         let mut ids = std::collections::HashSet::new();
         check_ids(&s.root, &mut ids)?;
+        // §6.13 (D262): the spans, by the ids of their sequences' children.
+        if !pb.handed.is_empty() {
+            let root = &s.root;
+            s.handed = crate::handed::HandedSchedule::build(&pb.handed, |id| {
+                fn find<'a>(n: &'a SNode, id: &str) -> Option<&'a [SNode]> {
+                    match n {
+                        SNode::Sequence {
+                            id: i, children, ..
+                        } if i == id => Some(children),
+                        SNode::Sequence { children, .. } | SNode::Strang { children, .. } => {
+                            children.iter().find_map(|c| find(c, id))
+                        }
+                        SNode::Subcycle { child, .. }
+                        | SNode::AdaptiveSubcycle { child, .. }
+                        | SNode::Every { child, .. } => find(child, id),
+                        SNode::GroupedSubcycle { groups, .. } => {
+                            groups.iter().find_map(|g| find(&g.child, id))
+                        }
+                        _ => None,
+                    }
+                }
+                find(root, id).map(|c| c.iter().map(|n| n.id().to_string()).collect())
+            })
+            .map_err(Error::Config)?;
+        }
         Ok(s)
     }
 
@@ -4108,6 +4136,78 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         t0: f64,
         t1: f64,
     ) -> Result<(), Error> {
+        // §6.13 (D262): the spans that open at this child's entry, unless
+        // their limits evaluated them at this state; those it closes, after
+        // it; and those it lies in, when it fails.
+        let id = children[i].id();
+        let handed = &self.sched.handed;
+        if handed.runs.is_empty() {
+            return self.exec_child_inner(children, increments, i, history, u, t0, t1);
+        }
+        if let Some(keys) = handed.enter.get(id) {
+            for &k in keys {
+                if !crate::handed::take_pre(k) {
+                    handed
+                        .open_at(k, &|j| u[j].to_f64(), u.len(), &self.p, t0, false)
+                        .map_err(Error::Run)?;
+                }
+            }
+        }
+        let r = self.exec_child_inner(children, increments, i, history, u, t0, t1);
+        crate::handed::ran();
+        let handed = &self.sched.handed;
+        let done = if r.is_ok() {
+            handed.leave.get(id)
+        } else {
+            handed.member.get(id)
+        };
+        for &k in done.into_iter().flatten() {
+            crate::handed::close(k);
+        }
+        r
+    }
+
+    /// Before the limits of a subcycle whose child is `child` (with `after`
+    /// leading children): the spans that open at the entry of the child
+    /// the limits are evaluated before, evaluated at `u` (spec/plan.md
+    /// §6.13), so the limit documents among their readers read them.
+    pub(super) fn handed_before_limits(
+        &self,
+        child: &SNode,
+        after: usize,
+        u: &[T],
+        t: f64,
+    ) -> Result<(), Error> {
+        let handed = &self.sched.handed;
+        if handed.runs.is_empty() {
+            return Ok(());
+        }
+        let SNode::Sequence { children, .. } = child else {
+            return Ok(());
+        };
+        let Some(c) = children.get(after) else {
+            return Ok(());
+        };
+        for &k in handed.enter.get(c.id()).into_iter().flatten() {
+            handed
+                .open_at(k, &|j| u[j].to_f64(), u.len(), &self.p, t, true)
+                .map_err(Error::Run)?;
+        }
+        Ok(())
+    }
+
+    /// [`Exec::exec_child`] without the spans.
+    #[allow(clippy::too_many_arguments)]
+    fn exec_child_inner(
+        &mut self,
+        children: &[SNode],
+        increments: Option<&SequenceIncrements>,
+        i: usize,
+        history: &mut Vec<Vec<f64>>,
+        u: &mut [T],
+        t0: f64,
+        t1: f64,
+    ) -> Result<(), Error> {
         let Some(inc) = increments else {
             return self.exec(&children[i], u, t0, t1, false);
         };
@@ -4222,6 +4322,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
             let r0 = self.tape_out.len();
             let mut history = self.lead(&gr.child, after, u, a)?;
             let r1 = self.tape_out.len();
+            self.handed_before_limits(&gr.child, after, u, a)?;
             let (h, _, isstop) = spec.step_at(u, &self.p, a, t1, "remaining", g)?;
             let b = if isstop { t1 } else { a + h };
             self.stamp_solves(r0..r1, b - a);
@@ -5748,6 +5849,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                         } else {
                             // Run the leading nodes before the limits and stamp
                             // their elapsed time once the substep is known.
+                            self.handed_before_limits(child, *after, u, a)?;
                             let (h, _, isstop) = spec.step(u, &self.p, a, t1, "remaining")?;
                             let b = if isstop { t1 } else { a + h };
                             stamp_lead(&mut self.tape_out[r0..], b - a);
@@ -5766,6 +5868,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                         n += 1;
                         continue;
                     }
+                    self.handed_before_limits(child, 0, u, a)?;
                     let (h, _, isstop) = spec.step(u, &self.p, a, t1, "remaining")?;
                     let b = if isstop { t1 } else { a + h };
                     self.exec(child, u, a, b, false)?;
@@ -7708,9 +7811,19 @@ mod tests {
         use crate::profile;
         use earthsci_integrator_planner::{astdiff::AstDiffBands, plan, Options};
 
-        let input = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../tests/conformance/plans/fixtures/toy_subcycle_groups/limits.run.json");
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/conformance/plans/fixtures/toy_subcycle_groups");
         let dir = tempfile::tempdir().unwrap();
+        // The operator is evaluated here outside a run, so the plan hands
+        // no observeds on (spec/plan.md §6.13).
+        let mut rc: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(fixture.join("limits.run.json")).unwrap())
+                .unwrap();
+        let model = fixture.join(rc["model"].as_str().unwrap());
+        rc["model"] = serde_json::json!(model.to_str().unwrap());
+        rc["passes"] = serde_json::json!({"handed_observeds": false});
+        let input = dir.path().join("limits.run.json");
+        std::fs::write(&input, serde_json::to_vec(&rc).unwrap()).unwrap();
         plan(&input, &Options::default(), &AstDiffBands)
             .and_then(|plan| plan.write(dir.path()))
             .unwrap();

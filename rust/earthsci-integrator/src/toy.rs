@@ -47,6 +47,10 @@ pub struct ToyProblem<T: Scalar> {
     /// subcycle's with `tolerance.locate`, by its node id; empty for the
     /// toys.
     pub switching: std::collections::BTreeMap<String, Arc<dyn crate::algebraic::FrozenEval>>,
+    /// A plan's handed-on observeds (spec/plan.md §6.13, D262): each span
+    /// with its handed document's evaluator, in the plan's order; empty
+    /// for the toys.
+    pub handed: Vec<crate::handed::HandedRun>,
     /// Each state's named index sets, one per dimension of its `extents`
     /// (a plan's, as its derived documents declare them); empty for the
     /// hand-written toys. An adjoint functional's `where` selects cells by
@@ -87,6 +91,7 @@ pub fn toy_problem<T: Scalar>(model: &str) -> Result<ToyProblem<T>, Error> {
             algebraic: Default::default(),
             limits: Default::default(),
             switching: Default::default(),
+            handed: Default::default(),
             shapes: Default::default(),
         },
         "van_der_pol/nonstiff" | "van_der_pol/stiff" => {
@@ -107,6 +112,7 @@ pub fn toy_problem<T: Scalar>(model: &str) -> Result<ToyProblem<T>, Error> {
                 algebraic: Default::default(),
                 limits: Default::default(),
                 switching: Default::default(),
+                handed: Default::default(),
                 shapes: Default::default(),
             }
         }
@@ -126,6 +132,7 @@ pub fn toy_problem<T: Scalar>(model: &str) -> Result<ToyProblem<T>, Error> {
             algebraic: Default::default(),
             limits: Default::default(),
             switching: Default::default(),
+            handed: Default::default(),
             shapes: Default::default(),
         },
         "photostationary_cells" => {
@@ -164,6 +171,7 @@ pub fn toy_problem<T: Scalar>(model: &str) -> Result<ToyProblem<T>, Error> {
                 algebraic: Default::default(),
                 limits: Default::default(),
                 switching: Default::default(),
+                handed: Default::default(),
                 shapes: Default::default(),
             }
         }
@@ -198,6 +206,7 @@ pub fn toy_problem<T: Scalar>(model: &str) -> Result<ToyProblem<T>, Error> {
                 algebraic: Default::default(),
                 limits: Default::default(),
                 switching: Default::default(),
+                handed: Default::default(),
                 shapes: Default::default(),
             }
         }
@@ -217,6 +226,7 @@ pub fn toy_problem<T: Scalar>(model: &str) -> Result<ToyProblem<T>, Error> {
             algebraic: Default::default(),
             limits: Default::default(),
             switching: Default::default(),
+            handed: Default::default(),
             shapes: Default::default(),
         },
         _ => {

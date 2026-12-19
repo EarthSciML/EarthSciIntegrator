@@ -1,0 +1,190 @@
+# The handed-on observeds (spec/plan.md §6.13, D262) on the plan fixture
+# handed_observeds: the plan made with the pass and the plan made without it
+# give the same bits; a plan whose `handed` and documents disagree, or whose
+# reader's derivative is built after the substitution, is refused at load.
+# The Rust counterpart is
+# rust/earthsci-integrator/tests/handed_observeds_runtime.rs.
+
+using EarthSciIntegrator
+import JSON
+using Test
+@isdefined(REPO) || include("paths.jl")
+
+@testset "handed-on observeds (D262)" begin
+    MP = EarthSciIntegrator
+    fx = joinpath(PFIX, "handed_observeds")
+    backend = MP.DiffBackend()
+    function planned(rc; edit = identity)
+        dir = mktempdir()
+        write(joinpath(dir, "model.esm"), JSON.json(edit(JSON.parsefile(joinpath(fx, "model.esm")))))
+        write(joinpath(dir, "case.run.json"), JSON.json(rc))
+        out = joinpath(dir, "plan")
+        MP.write_plan(MP.plan(joinpath(dir, "case.run.json"); backend), out)
+        return out
+    end
+    run_config(case) = JSON.parsefile(joinpath(fx, "$case.run.json"))
+    function outputs(dir)
+        run, _ = MP.build_plan_run(dir)
+        MP.forward!(run)
+        @test run.retcode == "Success"
+        first = deepcopy(run.outputs)
+        MP.forward!(run)
+        @test run.outputs == first
+        return first
+    end
+    function copied(dir)
+        out = mktempdir()
+        cp(dir, out; force = true)
+        return out
+    end
+    load_error(dir) =
+    try
+        run, _ = MP.build_plan_run(dir)
+        MP.forward!(run)
+        "loaded"
+    catch e
+        sprint(showerror, e)
+    end
+    rewrite(f, path) = write(path, JSON.json(f(JSON.parsefile(path))))
+
+    on, off = planned(run_config("handed")), planned(run_config("unhanded"))
+    pon, poff = JSON.parsefile(joinpath(on, "plan.json")), JSON.parsefile(joinpath(off, "plan.json"))
+    @test !haskey(poff, "handed")
+    @test pon["handed"] == [
+        Dict(
+            "node" => "root", "from" => 1, "to" => 3, "document" => "derived/root.1.handed.esm",
+            "observeds" => ["R.p"],
+            "readers" => Dict(
+                "derived/dy.rhs.esm" => Dict("R.q" => "R.p"),
+                "derived/dz.rhs.esm" => Dict("R.p" => "R.p", "R.q" => "R.p"),
+                "derived/hold.map.esm" => Dict("R.q" => "R.p"),
+            ),
+        ),
+    ]
+    @test pon["derived"]["derived/root.1.handed.esm"]["kind"] == "handed"
+    dz = JSON.parsefile(joinpath(on, "derived", "dz.rhs.esm"))
+    @test haskey(dz["models"]["R"]["variables"], "r")
+    @test !haskey(dz["models"]["R"]["variables"], "q2")
+    a, b = outputs(on), outputs(off)
+    @test length(a) > 1
+    @test a == b
+    @test all(reinterpret(UInt64, x[2]) == reinterpret(UInt64, y[2]) for (x, y) in zip(a, b))
+
+    # An implicit leaf differentiates its right-hand side: it does not read.
+    rc = run_config("handed")
+    rc["schedule"]["sequence"][3]["alg"] = "Rosenbrock23"
+    imp = planned(rc)
+    readers = JSON.parsefile(joinpath(imp, "plan.json"))["handed"][1]["readers"]
+    @test haskey(readers, "derived/dy.rhs.esm") && haskey(readers, "derived/hold.map.esm")
+    @test !haskey(readers, "derived/dz.rhs.esm")
+    rc["passes"] = Dict("handed_observeds" => false)
+    @test outputs(imp) == outputs(planned(rc))
+
+    # A derivative built after the substitution is refused at load. (The
+    # document hashes are the plan's, so the edit is a stale plan unless
+    # the hash is updated too.)
+    bad = copied(on)
+    jp = joinpath(bad, "derived", "dy.jacobian.esm")
+    rewrite(jp) do jd
+        r = jd["models"]["R"]
+        r["variables"]["q"] = Dict("type" => "unknown", "default" => 0.0)
+        i = findfirst(e -> e["lhs"] == "R.q", r["equations"])
+        r["equations"][i] = Dict("lhs" => Dict("op" => "D", "args" => ["R.q"], "wrt" => "t"), "rhs" => 0.0)
+        jd
+    end
+    rewrite(joinpath(bad, "plan.json")) do pj
+        pj["derived"]["derived/dy.jacobian.esm"]["sha256"] = bytes2hex(MP.sha256(read(jp)))
+        pj
+    end
+    e = load_error(bad)
+    @test occursin("dy.jacobian.esm", e) && occursin("after the substitution", e)
+
+    # An operator with no held inputs whose right-hand side has an `ifelse`
+    # locates its switching surfaces from it as written: it is not a reader.
+    function switch_y!(eqs, y)
+        e = eqs[findfirst(e -> e["lhs"] isa AbstractDict && e["lhs"]["op"] == "D" && e["lhs"]["args"][1] == y, eqs)]
+        e["rhs"] = Dict("op" => "ifelse", "args" => Any[Dict("op" => ">", "args" => Any[y, 0.5]), e["rhs"], 0.0])
+        return eqs
+    end
+    sw(m) = (switch_y!(m["models"]["Y"]["equations"], "y"); m)
+    swon = planned(run_config("handed"); edit = sw)
+    readers = JSON.parsefile(joinpath(swon, "plan.json"))["handed"][1]["readers"]
+    @test !haskey(readers, "derived/dy.rhs.esm")
+    @test haskey(readers, "derived/dz.rhs.esm") && haskey(readers, "derived/hold.map.esm")
+    @test outputs(swon) == outputs(planned(run_config("unhanded"); edit = sw))
+    # A plan whose reader has switching surfaces it locates is refused.
+    bad = copied(on)
+    rp = joinpath(bad, "derived", "dy.rhs.esm")
+    rewrite(rd -> (switch_y!(rd["models"]["Y"]["equations"], "Y.y"); rd), rp)
+    rewrite(joinpath(bad, "plan.json")) do pj
+        pj["derived"]["derived/dy.rhs.esm"]["sha256"] = bytes2hex(MP.sha256(read(rp)))
+        pj
+    end
+    e = load_error(bad)
+    @test occursin("dy.rhs.esm", e) && occursin("located switching surfaces", e)
+
+    # A document evaluated outside a span does not read its values: the
+    # map runs first and last, and at child 0 the span from child 2 is not
+    # open.
+    rc = run_config("handed")
+    pushfirst!(rc["schedule"]["sequence"], deepcopy(rc["schedule"]["sequence"][4]))
+    twice = planned(rc)
+    h = JSON.parsefile(joinpath(twice, "plan.json"))["handed"]
+    @test length(h) == 1 && h[1]["from"] == 2
+    @test !haskey(h[1]["readers"], "derived/hold.map.esm")
+    @test haskey(h[1]["readers"], "derived/dy.rhs.esm") && haskey(h[1]["readers"], "derived/dz.rhs.esm")
+    rc["passes"] = Dict("handed_observeds" => false)
+    @test outputs(twice) == outputs(planned(rc))
+
+    # A listed state the document does not declare.
+    bad = copied(on)
+    rewrite(joinpath(bad, "plan.json")) do pj
+        pj["handed"][1]["readers"]["derived/dx.rhs.esm"] = Dict("R.q" => "R.p")
+        pj
+    end
+    e = load_error(bad)
+    @test occursin("dx.rhs.esm", e) && occursin("declares no state R.q", e)
+    # A reader the plan does not list: it declares a state the model lacks.
+    bad = copied(on)
+    rewrite(joinpath(bad, "plan.json")) do pj
+        delete!(pj["handed"][1]["readers"], "derived/dy.rhs.esm")
+        pj
+    end
+    @test load_error(bad) != "loaded"
+    # A span of a sequence the schedule does not have.
+    bad = copied(on)
+    rewrite(joinpath(bad, "plan.json")) do pj
+        pj["handed"][1]["node"] = "nowhere"
+        pj
+    end
+    @test occursin("nowhere", load_error(bad))
+
+    # Identity is the definition, not the name (as the Rust planner's
+    # handed::tests::identity_is_the_definition_not_the_name).
+    m = MP.plan_model(MP.read_inputs(joinpath(fx, "handed.run.json")))
+    doc(eqs) = Dict{String, Any}("models" => Dict{String, Any}("R" => Dict{String, Any}("variables" => Dict{String, Any}(), "equations" => eqs)))
+    exp_x(k) = Dict("op" => "*", "args" => Any[k, Dict("op" => "exp", "args" => Any[Dict("op" => "-", "args" => Any["X.x"])])])
+    twice(x) = Dict("op" => "*", "args" => Any[2.0, x])
+    id(d, o) = MP._handed_parse(m, Set{String}(), d).observeds[o].id
+    a = doc(Any[Dict("lhs" => "R.q", "rhs" => exp_x(1.0)), Dict("lhs" => "R.q2", "rhs" => twice("R.q"))])
+    b = doc(Any[Dict("lhs" => "R.q", "rhs" => exp_x(3.0)), Dict("lhs" => "R.q2", "rhs" => twice("R.q"))])
+    c = doc(Any[Dict("lhs" => "R.p", "rhs" => exp_x(1.0)), Dict("lhs" => "R.r", "rhs" => twice("R.p"))])
+    d = doc(Any[Dict("lhs" => "R.q2", "rhs" => twice("R.q"))])
+    @test id(a, "R.q") != id(b, "R.q")
+    @test id(a, "R.q2") != id(b, "R.q2")
+    @test id(a, "R.q") == id(c, "R.p")
+    @test id(a, "R.q2") == id(c, "R.r")
+    @test id(a, "R.q2") != id(d, "R.q2")
+    e = doc(
+        Any[
+            Dict("lhs" => "R.c", "rhs" => Dict("op" => "*", "args" => Any[0.5, "R.a"])),
+            Dict("lhs" => "R.q", "rhs" => Dict("op" => "*", "args" => Any["R.c", Dict("op" => "exp", "args" => Any["X.x"])])),
+            Dict("lhs" => "R.q2", "rhs" => twice("t")),
+            Dict("lhs" => "R.r", "rhs" => Dict("op" => "*", "args" => Any["R.q2", "X.x"])),
+        ]
+    )
+    pe = MP._handed_parse(m, Set{String}(), e)
+    @test !pe.observeds["R.c"].handable && pe.observeds["R.q"].handable && !pe.observeds["R.r"].handable
+    pa = MP._handed_parse(m, Set{String}(), a)
+    @test pa.observeds["R.q"].handable && pa.observeds["R.q"].states == Set(["X.x"])
+end

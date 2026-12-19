@@ -1,0 +1,232 @@
+{
+  "esm": "1.3.0",
+  "metadata": {
+    "name": "handed_observeds",
+    "description": "Planner fixture of the handed-on observeds (spec/plan.md \u00a76.13, D262). R.q and R.p have the same definition, c\u00b7exp(\u2212X.x) with the observed R.c = a/2, which reads only a parameter, which reads the state X.x, which only the first leaf writes; the two leaves after it and the map read them (dz R.p, and R.q through R.r; the map R.q through R.q2), so one value is evaluated at the entry of the second leaf and handed to the three documents under both names. R.r reads Y.y, which the leaf dy writes: it is not handed on."
+  },
+  "models": {
+    "R": {
+      "variables": {
+        "a": {
+          "type": "parameter",
+          "default": 0.8
+        },
+        "q": {
+          "type": "unknown"
+        },
+        "q2": {
+          "type": "unknown"
+        },
+        "r": {
+          "type": "unknown"
+        },
+        "p": {
+          "type": "unknown"
+        },
+        "c": {
+          "type": "unknown"
+        }
+      },
+      "equations": [
+        {
+          "lhs": "c",
+          "rhs": {
+            "op": "*",
+            "args": [
+              0.5,
+              "a"
+            ]
+          }
+        },
+        {
+          "lhs": "q",
+          "rhs": {
+            "op": "*",
+            "args": [
+              "c",
+              {
+                "op": "exp",
+                "args": [
+                  {
+                    "op": "-",
+                    "args": [
+                      "X.x"
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "lhs": "p",
+          "rhs": {
+            "op": "*",
+            "args": [
+              "c",
+              {
+                "op": "exp",
+                "args": [
+                  {
+                    "op": "-",
+                    "args": [
+                      "X.x"
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "lhs": "q2",
+          "rhs": {
+            "op": "*",
+            "args": [
+              2.0,
+              "q"
+            ]
+          }
+        },
+        {
+          "lhs": "r",
+          "rhs": {
+            "op": "+",
+            "args": [
+              "q",
+              "Y.y"
+            ]
+          }
+        }
+      ]
+    },
+    "X": {
+      "variables": {
+        "x": {
+          "type": "unknown",
+          "default": 0.5
+        }
+      },
+      "equations": [
+        {
+          "lhs": {
+            "op": "D",
+            "args": [
+              "x"
+            ],
+            "wrt": "t"
+          },
+          "rhs": {
+            "op": "*",
+            "args": [
+              0.3,
+              "x"
+            ]
+          }
+        }
+      ]
+    },
+    "Y": {
+      "variables": {
+        "y": {
+          "type": "unknown",
+          "default": 1.0
+        }
+      },
+      "equations": [
+        {
+          "lhs": {
+            "op": "D",
+            "args": [
+              "y"
+            ],
+            "wrt": "t"
+          },
+          "rhs": {
+            "op": "-",
+            "args": [
+              {
+                "op": "*",
+                "args": [
+                  "R.q",
+                  "y"
+                ]
+              }
+            ]
+          }
+        }
+      ]
+    },
+    "Z": {
+      "variables": {
+        "z": {
+          "type": "unknown",
+          "default": 0.2
+        }
+      },
+      "equations": [
+        {
+          "lhs": {
+            "op": "D",
+            "args": [
+              "z"
+            ],
+            "wrt": "t"
+          },
+          "rhs": {
+            "op": "-",
+            "args": [
+              "R.p",
+              {
+                "op": "*",
+                "args": [
+                  "R.r",
+                  "z"
+                ]
+              }
+            ]
+          }
+        }
+      ]
+    },
+    "W": {
+      "variables": {
+        "w": {
+          "type": "unknown",
+          "default": 0.0
+        },
+        "src": {
+          "type": "unknown"
+        }
+      },
+      "equations": [
+        {
+          "lhs": {
+            "op": "D",
+            "args": [
+              "w"
+            ],
+            "wrt": "t"
+          },
+          "rhs": 0.0
+        },
+        {
+          "lhs": "src",
+          "rhs": {
+            "op": "+",
+            "args": [
+              "R.q2",
+              "w"
+            ]
+          }
+        }
+      ]
+    }
+  },
+  "solver": {
+    "time_span": {
+      "start": 0,
+      "end": 2
+    }
+  }
+}

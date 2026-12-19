@@ -35,7 +35,8 @@ pub const SWITCH: &str = "/passes/kept_observeds";
 /// document (§6.12). Jacobian documents, parameter products and time
 /// derivatives differentiate their observeds and keep them; switching and
 /// state documents are evaluated rarely.
-pub const ELIGIBLE: [&str; 9] = [
+pub const ELIGIBLE: [&str; 10] = [
+    "handed",
     "rhs",
     "residual",
     "frozen_residual",
@@ -182,7 +183,7 @@ pub fn parameter_observeds(info: &ModelInfo, changeable: &BTreeSet<String>) -> B
 
 /// The name a serialized left-hand side defines: `v`, `index(v, …)`, or
 /// either inside a `faq`; `None` for `D(…)`, `ic(…)` and anything else.
-fn wire_defined(lhs: &Value) -> Option<&str> {
+pub(crate) fn wire_defined(lhs: &Value) -> Option<&str> {
     let lhs = match lhs {
         Value::Object(o) if o.get("op").and_then(Value::as_str) == Some("faq") => {
             o.get("expr").unwrap_or(lhs)
@@ -201,16 +202,16 @@ fn wire_defined(lhs: &Value) -> Option<&str> {
 /// One equation of a document: its component's path of keys from the
 /// document's `models`, its index there, the name it defines (an
 /// observed's definition) and the strings it reads.
-struct Equation {
-    component: Vec<String>,
-    index: usize,
-    defines: Option<String>,
-    is_ic: bool,
-    reads: BTreeSet<String>,
+pub(crate) struct Equation {
+    pub(crate) component: Vec<String>,
+    pub(crate) index: usize,
+    pub(crate) defines: Option<String>,
+    pub(crate) is_ic: bool,
+    pub(crate) reads: BTreeSet<String>,
 }
 
 /// Every equation of the component `c` at `path` and of its subsystems.
-fn equations(c: &Value, path: &mut Vec<String>, out: &mut Vec<Equation>) {
+pub(crate) fn equations(c: &Value, path: &mut Vec<String>, out: &mut Vec<Equation>) {
     if let Some(eqs) = c.get("equations").and_then(Value::as_array) {
         for (i, eq) in eqs.iter().enumerate() {
             let lhs = &eq["lhs"];
@@ -242,7 +243,7 @@ fn equations(c: &Value, path: &mut Vec<String>, out: &mut Vec<Equation>) {
 }
 
 /// The component at `path` (keys from `models`: a model, then subsystems).
-fn component_mut<'a>(models: &'a mut Value, path: &[String]) -> Option<&'a mut Value> {
+pub(crate) fn component_mut<'a>(models: &'a mut Value, path: &[String]) -> Option<&'a mut Value> {
     let mut c = models.get_mut(path.first()?)?;
     for k in &path[1..] {
         c = c.get_mut("subsystems")?.get_mut(k)?;
@@ -252,7 +253,7 @@ fn component_mut<'a>(models: &'a mut Value, path: &[String]) -> Option<&'a mut V
 
 /// The declaration of the qualified name `name` in `models`: its last
 /// segment in the component its other segments name.
-fn declaration_mut<'a>(models: &'a mut Value, name: &str) -> Option<&'a mut Value> {
+pub(crate) fn declaration_mut<'a>(models: &'a mut Value, name: &str) -> Option<&'a mut Value> {
     let (path, local) = name.rsplit_once('.')?;
     let path: Vec<String> = path.split('.').map(str::to_string).collect();
     component_mut(models, &path)?

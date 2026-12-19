@@ -374,6 +374,7 @@ fn push_relax() -> ToyProblem<f64> {
         algebraic: Default::default(),
         limits: Default::default(),
         switching: Default::default(),
+        handed: Default::default(),
         shapes: Default::default(),
     }
 }
@@ -489,6 +490,7 @@ fn a_block_structure_short_of_the_model_state_is_refused() {
         algebraic: Default::default(),
         limits: Default::default(),
         switching: Default::default(),
+        handed: Default::default(),
         shapes: Default::default(),
     };
     let rc = |leaf: Value| rc_model("short", leaf, 0.25, None);
@@ -646,6 +648,7 @@ fn a_short_block_structure_runs_in_a_leaf_that_writes_every_dof() {
         algebraic: Default::default(),
         limits: Default::default(),
         switching: Default::default(),
+        handed: Default::default(),
         shapes: Default::default(),
     };
     let r = rc_model(
@@ -733,6 +736,7 @@ fn a_block_leaf_structure_short_of_the_leaf_state_is_refused() {
         algebraic: Default::default(),
         limits: Default::default(),
         switching: Default::default(),
+        handed: Default::default(),
         shapes: Default::default(),
     };
     let r = rc_model(

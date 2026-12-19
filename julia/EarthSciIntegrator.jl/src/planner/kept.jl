@@ -15,7 +15,7 @@ const KEPT_SOURCE = "esm_integrator_kept"
 """The URL template of the kept data source's stub (§6.12)."""
 const KEPT_STUB_URL = "{esm_integrator_kept}"
 """The kinds of documents whose kept observeds are read from the kept document (§6.12)."""
-const KEPT_ELIGIBLE = ("rhs", "residual", "frozen_residual", "map", "limit", "held", "lagged", "averaged", "step_start")
+const KEPT_ELIGIBLE = ("handed", "rhs", "residual", "frozen_residual", "map", "limit", "held", "lagged", "averaged", "step_start")
 
 """
 Whether the pass runs for the run config `config`: its switch
@@ -277,7 +277,7 @@ kept_document(m::PlanModel, kept::Vector{String}) = observed_document(m, "kept",
 observeds from the kept document, updates their hashes in `derived`, adds the
 kept document, and records the kept observeds in `b.kept`.
 """
-function keep_observeds!(b::DiffBackend, ctx, derived::AbstractDict, schedule)
+function keep_observeds!(b::DiffBackend, ctx, derived::AbstractDict, schedule, step = nothing)
     m = ctx.model
     kept_enabled(ctx.config) || return nothing
     srcs = m.file.data_sources

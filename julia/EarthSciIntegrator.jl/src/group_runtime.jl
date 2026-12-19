@@ -894,6 +894,7 @@ function _group_limits!(run, ctx, node::GroupedSubcycleNode, γ, u, ta, tb, prof
             failed !== nothing && γ > failed[] && return nothing
             n0 = length(tape.records)
             u, history = _lead(run, ctx, node, child, u, a)
+            handed_before_limits!(run.handed, child, node.after, u, _params(run, ctx.mode), a)
             h, _, isstop = limit_step(prob, L, u, _params(run, ctx.mode), a, tb, "remaining")
             b = isstop ? tb : a + h
             _solve_dt!(tape, n0, length(tape.records), b - a)

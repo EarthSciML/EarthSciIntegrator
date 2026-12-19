@@ -226,6 +226,11 @@ struct PlanDocument
     # observed, the slots of its state, and the held inputs whose values
     # [`evaluate`](@ref) writes there; `nothing` otherwise.
     held::Any
+    # A reader of handed-on values (spec/plan.md §6.13, D262): per handed
+    # state, its span, the position of its value among the span's
+    # observeds and its slots, which [`evaluate`](@ref) fills; `nothing`
+    # otherwise.
+    handed::Any
     # The problem's own right-hand side `f!(du, u, p, t)` (EarthSciAST's
     # native compiled function, generic over the element type), its
     # parameter names in its `p` order, and each one's index in the model's
@@ -253,9 +258,9 @@ struct PlanDocument
 end
 
 """`d` with another `path` (the plan directory's own, for a document a cache built for another plan), `perm`, `pidx`, `array_inputs`, `held` or `fpidx`."""
-_with(d::PlanDocument; path = d.path, perm = d.perm, pidx = d.pidx, array_inputs = d.array_inputs, held = d.held, fpidx = d.fpidx) =
+_with(d::PlanDocument; path = d.path, perm = d.perm, pidx = d.pidx, array_inputs = d.array_inputs, held = d.held, handed = d.handed, fpidx = d.fpidx) =
     PlanDocument(
-    String(path), d.prog, d.nslots, perm, pidx, array_inputs, d.slots, d.u0, d.threads, d.pool, d.lock, held,
+    String(path), d.prog, d.nslots, perm, pidx, array_inputs, d.slots, d.u0, d.threads, d.pool, d.lock, held, handed,
     d.f!, d.prob, d.flat, d.baked, d.fpnames, fpidx, d.dataprob,
     perm === d.perm ? d.cell_bindings : empty(d.cell_bindings), d.cell_blocks
 )
@@ -547,7 +552,7 @@ function build_flat_document(path::AbstractString, opname::AbstractString, tspan
         keep = keep || ic_reads(flat, structural)
     end
     return PlanDocument(
-        String(path), prog, nslots, Int[], Int[], ArrayInputs(), slots, Float64.(u0), threads, DocWorkspace[w], ReentrantLock(), nothing,
+        String(path), prog, nslots, Int[], Int[], ArrayInputs(), slots, Float64.(u0), threads, DocWorkspace[w], ReentrantLock(), nothing, nothing,
         prob.f!, prob, keep ? flat : nothing, baked, fpnames, Int[], Ref{Any}(nothing),
         Tuple{Union{Nothing, Vector{Int}}, Vector{Int}}[], Dict{Vector{String}, Union{Nothing, Vector{CellReadBlock}}}()
     )
@@ -651,6 +656,9 @@ function evaluate(f, d::PlanDocument, u, p, t, fs = nothing, shifts = (); at_cel
         d.held === nothing || throw(
             UnsupportedError("$(basename(d.path)): dual numbers through held inputs are not implemented")
         )
+        d.handed === nothing || throw(
+            UnsupportedError("$(basename(d.path)): dual numbers through handed-on values are not implemented (spec/plan.md §6.13)")
+        )
         if !isempty(d.array_inputs.slots)
             for (_, r) in d.array_inputs.slots, k in r
                 pk = p[k]
@@ -694,6 +702,8 @@ function evaluate(f, d::PlanDocument, u, p, t, fs = nothing, shifts = (); at_cel
                 isempty(sl) || (U[sl] .= v)
             end
         end
+        # §6.13: a reader's handed states from the open spans' values.
+        d.handed === nothing || fill_handed!(U, d, gc !== nothing)
         for (slot, at, n) in shifts, c in 0:(n - 1)
             U[slot + c] = get(p, at + c, 0.0)
         end
@@ -2014,6 +2024,30 @@ function plan_problem(
     # the kept document's values (the planner keeps none with `adjoint`).
     adjoint !== nothing && kv !== nothing &&
         throw(UnsupportedError("derivatives of a plan with kept observeds (spec/plan.md §6.12): plan it with passes.kept_observeds = false"))
+    # §6.13 (D262): the handed-on observeds' spans, and per reader document
+    # its handed states `(span, value, name)`.
+    hspans = parse_handed(plan)
+    adjoint !== nothing && !isempty(hspans) &&
+        throw(UnsupportedError("derivatives of a plan that hands observeds on (its pass handed_observeds, spec/plan.md §6.13): plan it with passes.handed_observeds = false"))
+    handed_readers = Dict{String, Vector{Tuple{Int, Int, String}}}()
+    for (key, h) in enumerate(hspans)
+        get(get(plan["derived"], h.document, Dict()), "kind", nothing) == "handed" ||
+            throw(ConfigError("plan.json: the handed document $(h.document) is not in derived with kind handed"))
+        for (path, states) in h.readers, (q, i) in states
+            push!(get!(handed_readers, path, Tuple{Int, Int, String}[]), (key, i, q))
+        end
+    end
+    handed_names(d) = String[q for (_, _, q) in get(handed_readers, "derived/" * basename(d.path), ())]
+    bound_readers = Dict{String, Any}()
+    reader_progs = Dict{String, Any}()
+    function bind_handed(d, opname)
+        rel = "derived/" * basename(d.path)
+        haskey(handed_readers, rel) || return d
+        r = with_handed(d, handed_readers[rel], opname)
+        bound_readers[rel] = r.handed
+        reader_progs[rel] = r.prog
+        return r
+    end
     wrt = adjoint === nothing ? String[] : adjoint["wrt"]
     field_patterns = [_glob(w[8:end]) for w in wrt if startswith(w, "fields:")]
     # Array parameters read from run-time slots (D218): the increments, the
@@ -2152,7 +2186,7 @@ function plan_problem(
     # A held operator's documents hold its held observeds as states beside
     # the model's (spec/plan.md §5.4.1).
     held_of(n) = String[String(x) for x in get(plan["operators"][n], "held", Any[])]
-    L = canonical_layout(first_rhs; skip = isempty(names) ? String[] : held_of(first(names)))
+    L = canonical_layout(first_rhs; skip = isempty(names) ? String[] : vcat(held_of(first(names)), handed_names(first_rhs)))
     # The map and limit documents and the split and leaf sampling documents.
     observed = Dict{Tuple{String, String}, PlanDocument}()
     for (path, e) in plan["derived"]
@@ -2357,7 +2391,7 @@ function plan_problem(
     end
     for n in names
         r, j = (d === nothing ? nothing : bind_document(d, L, pnames, n) for d in built[n])
-        rs = canonical_layout(r; skip = held_of(n))
+        rs = canonical_layout(r; skip = vcat(held_of(n), handed_names(r)))
         rs.names == L.names ||
             throw(ConfigError("operator '$n': derived/$n.rhs.esm declares other states than derived/$(first(names)).rhs.esm"))
         x0 = r.u0[r.perm]
@@ -2398,6 +2432,26 @@ function plan_problem(
             resjson, Site[], nothing
         else
             nothing, Site[], nothing
+        end
+        # §6.13: a reader of handed-on values is a right-hand-side document
+        # with no located switching surfaces (an operator with held inputs
+        # does not locate them), and its operator's derivative documents
+        # are built from the full right-hand side, before the substitution:
+        # they declare none of its handed states.
+        hn = handed_names(r)
+        if !isempty(hn)
+            (first_kind(n) == "rhs" && (isempty(found) || get(plan["operators"][n], "held", nothing) isa AbstractVector)) ||
+                throw(ConfigError("operator '$n': $(basename(r.path)) reads handed-on values (spec/plan.md §6.13), and it is a residual document or has located switching surfaces"))
+            for kind in ("jacobian", "split_jacobian", "time_derivative")
+                rel = "derived/$n.$kind.esm"
+                haskey(plan["derived"], rel) || continue
+                dj = JSON.parse(String(last(checked_rel(rel, "operator '$n'"))))
+                q = findfirst(x -> declares_state(dj, x), hn)
+                q === nothing || throw(
+                    ConfigError("operator '$n': $rel declares $(hn[q]), a handed-on value of its right-hand-side document (spec/plan.md §6.13): a derivative built after the substitution, to which the value would be a constant")
+                )
+            end
+            r = bind_handed(r, n)
         end
         # An operator with held inputs has no switching documents: an
         # adaptive leaf that advances it is refused when it is built.
@@ -2469,7 +2523,11 @@ function plan_problem(
     end
     for ((n, kind), d) in observed
         kind in ("map", "limit") || continue
-        ev = observed_eval(n, kind, d, L, pnames)
+        ev = observed_eval(n, kind, d, L, pnames; handed = get(handed_readers, "derived/" * basename(d.path), nothing))
+        if haskey(handed_readers, "derived/" * basename(d.path))
+            bound_readers["derived/" * basename(d.path)] = ev.resid.handed
+            reader_progs["derived/" * basename(d.path)] = ev.resid.prog
+        end
         feeds = reads_data(d.prog, kv)
         if kind == "map"
             entry = plan["operators"][n]
@@ -2514,9 +2572,31 @@ function plan_problem(
         extents === nothing && continue
         length(b.sets) == length(extents) && (dims[b.name] = [s => e for (s, e) in zip(b.sets, extents)])
     end
+    # §6.13 (D262): the handed documents, each a document of its observeds
+    # as a map or limit document is, and every reader's handed states of
+    # their lengths.
+    hdocs = Any[]
+    for h in hspans
+        hpath, _, hbytes = checked_rel(h.document, "the handed document")
+        hd = build_plan_document(hpath, h.node, tspan; json = String(hbytes), arrays)
+        push!(hdocs, observed_eval(h.node, "handed", hd, L, pnames))
+    end
+    for (rel, states) in bound_readers, (key, idx, sl) in states
+        want = length(hdocs[key].fdofs[idx])
+        length(sl) == want || throw(
+            ConfigError("$rel: its handed state for $(hspans[key].observeds[idx]) has $(length(sl)) elements, the handed value $want")
+        )
+    end
+    for rel in keys(handed_readers)
+        haskey(bound_readers, rel) || throw(
+            ConfigError("plan.json: handed lists the reader $rel, which is not a right-hand-side, map or limit document the plan runs")
+        )
+    end
     prob = ToyProblem(
         name, length(L.names), u0, p, pnames, tspan, ops, maps, variables,
-        Function[], nothing, false, algebraic, limits, switching, dims
+        Function[], nothing, false, algebraic, limits, switching, dims,
+        isempty(hspans) ? nothing :
+            (hspans, hdocs, [Any[reader_progs[rel] for (rel, states) in bound_readers if any(x -> x[1] == key, states)] for key in eachindex(hspans)])
     )
     baked_defaults = Dict{String, Float64}()
     pending_baked_defaults = Tuple{PlanDocument, Set{String}}[]
@@ -2694,10 +2774,13 @@ residual document is: its layout is the model's states and the states
 `FrozenEval.frozen_m`, which evaluating it at a model state fills with the
 observeds' values ([`frozen_values`](@ref)).
 """
-function observed_eval(name, kind, d::PlanDocument, L::DofLayout, pnames; held = nothing, names = String[])
-    Lf = canonical_layout(d; skip = names)
+function observed_eval(name, kind, d::PlanDocument, L::DofLayout, pnames; held = nothing, names = String[], handed = nothing)
+    # §6.13: a reader's handed states `(span, value, name)` are its own.
+    hn = handed === nothing ? String[] : String[q for (_, _, q) in handed]
+    Lf = canonical_layout(d; skip = vcat(names, hn))
     r = bind_document(d, Lf, pnames, name)
     held === nothing || (r = with_held(r, held, name; names))
+    handed === nothing || (r = with_handed(r, handed, name))
     tolf = layout_positions(Lf, L) do n
         throw(ConfigError("derived/$name.$kind.esm does not declare state element $n"))
     end

@@ -186,6 +186,9 @@ pub struct Planned {
     /// §6.12 (D250): the kept observeds, in code-point order, when the
     /// pass kept some; their document is among `observed_docs`.
     pub kept: Option<Vec<String>>,
+    /// §6.13 (D262): the handed-on observeds' spans, when the pass handed
+    /// some on; their documents are among `observed_docs`.
+    pub handed: Option<Vec<Value>>,
     /// `plan.report.json` (§1): what differs between implementations.
     pub report: Value,
 }
@@ -1352,6 +1355,7 @@ fn plan_read(
         mapped,
         observed_docs: Vec::new(),
         kept: None,
+        handed: None,
         structures,
         schedule: root,
         step,
@@ -1779,9 +1783,13 @@ fn plan_read(
     }
     report.insert("operators".into(), Value::Object(per_op));
     report.insert("gershgorin".into(), Value::Object(gershgorin_report));
-    // §6.12 (D250): the kept observeds, after validation, which checked
-    // the documents as §6.1–§6.10 write them.
-    keep_observeds(&mut planned).map_err(internal)?;
+    // The planner's optimization passes (spec/run-config.md §7.6), after
+    // validation, which checked the documents as §6.1–§6.11 write them,
+    // in this order: §6.13 (D262) the handed-on observeds, then §6.12
+    // (D250) the kept observeds, which also rewrites the handed documents.
+    for (_, pass) in PASSES {
+        pass(&mut planned).map_err(internal)?;
+    }
     planned.report = json!({
         "planner": "earthsci-integrator-planner (Rust)",
         "version": env!("CARGO_PKG_VERSION"),
@@ -2735,6 +2743,9 @@ impl Planned {
         if let Some(kept) = &self.kept {
             out.insert("kept".into(), json!(kept));
         }
+        if let Some(handed) = &self.handed {
+            out.insert("handed".into(), json!(handed));
+        }
         out.insert("derived".into(), self.derived_json());
         out.insert("validation".into(), Value::Array(self.validation.clone()));
         Value::Object(out)
@@ -2772,6 +2783,96 @@ impl Planned {
         out.insert("plan.report.json".to_string(), report);
         Ok(out)
     }
+}
+
+/// A planner pass (spec/run-config.md §7.6): it rewrites the planned
+/// documents in place and may add documents; each decides from the run
+/// config whether it runs (its `passes` switch and what it is refused
+/// with).
+type Pass = fn(&mut Planned) -> std::result::Result<(), String>;
+
+/// The planner's optimization passes, by their `passes` name, in the order
+/// they run.
+pub const PASSES: [(&str, Pass); 2] = [
+    ("handed_observeds", hand_on_observeds),
+    ("kept_observeds", keep_observeds),
+];
+
+/// §6.13 (D262): rewrites the documents that read an observed another
+/// document of their sequence computes at a state that agrees on what it
+/// reads, to read it from the span's handed document, which joins
+/// `observed_docs`.
+fn hand_on_observeds(planned: &mut Planned) -> std::result::Result<(), String> {
+    if !crate::handed::enabled(&planned.run_config.value) {
+        return Ok(());
+    }
+    let changeable = crate::kept::changeable_parameters(
+        &planned.model,
+        &planned.run_config.value,
+        &planned.resolved_schedule,
+        &planned.maps,
+    );
+    let mut writes: BTreeMap<String, Vec<String>> = planned
+        .operators
+        .iter()
+        .map(|(n, o)| (n.clone(), o.writes.clone()))
+        .collect();
+    for (n, e) in planned.maps.iter().chain(planned.mapped.iter()) {
+        let w = e["writes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect();
+        writes.insert(n.clone(), w);
+    }
+    let writes_of = |n: &str| writes.get(n).cloned();
+    let mut docs: Vec<crate::handed::Doc<'_>> = Vec::new();
+    for (op, d) in planned.documents.iter_mut() {
+        // §6.13: only a right-hand-side document reads handed values. Its
+        // Jacobian and time-derivative documents were built from it before
+        // the pass and keep their own observeds; a leaf whose method uses
+        // its Jacobian does not read them (handed::node_docs).
+        if d.rhs_kind != "rhs" {
+            continue;
+        }
+        // An operator with switching surfaces and no held inputs has
+        // switching documents built from its right-hand side.
+        if !planned.held.contains_key(op) && crate::handed::may_switch(&d.rhs) {
+            continue;
+        }
+        docs.push(crate::handed::Doc {
+            path: Planned::derived_path(op, d.rhs_kind),
+            kind: d.rhs_kind,
+            bytes: &mut d.rhs,
+        });
+    }
+    for (path, kind, _, bytes) in planned.observed_docs.iter_mut() {
+        docs.push(crate::handed::Doc {
+            path: path.clone(),
+            kind,
+            bytes,
+        });
+    }
+    let schedule = planned.resolved_schedule.clone();
+    let outcome = crate::handed::apply(
+        &planned.model,
+        &changeable,
+        &schedule,
+        planned.step.get("after"),
+        &writes_of,
+        &mut docs,
+    )?;
+    if let Some(o) = outcome {
+        for (path, bytes) in o.documents {
+            planned
+                .observed_docs
+                .push((path, crate::handed::HANDED_KIND, String::new(), bytes));
+        }
+        planned.handed = Some(o.entries);
+    }
+    Ok(())
 }
 
 /// §6.12 (D250): rewrites the eligible documents of `planned` to read the

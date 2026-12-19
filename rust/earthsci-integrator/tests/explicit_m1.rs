@@ -1075,7 +1075,12 @@ fn one_step_leaves_skip_the_end_of_step_value() {
     // t0 + k dt by multiplication (§5), so Δ need not be `dt` (at 0.005,
     // the third and fourth steps' Δ are an ulp below and above it).
     const H: f64 = 1.0 / 256.0;
-    for (alg, stages) in [("ForwardEuler", 1u64), ("Heun", 2), ("RK4", 4), ("Rosenbrock23", 2)] {
+    for (alg, stages) in [
+        ("ForwardEuler", 1u64),
+        ("Heun", 2),
+        ("RK4", 4),
+        ("Rosenbrock23", 2),
+    ] {
         let leaves = |dt: Value| {
             json!({"sequence": [{"leaf": "transport", "alg": "SSPRK33", "dt": "step"},
                                 {"leaf": "reaction", "alg": alg, "dt": dt}]})
@@ -1088,8 +1093,15 @@ fn one_step_leaves_skip_the_end_of_step_value() {
         let one = run(json!("step"));
         let fixed = run(json!(H));
         assert_eq!(
-            one.final_state().iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
-            fixed.final_state().iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+            one.final_state()
+                .iter()
+                .map(|x| x.to_bits())
+                .collect::<Vec<_>>(),
+            fixed
+                .final_state()
+                .iter()
+                .map(|x| x.to_bits())
+                .collect::<Vec<_>>(),
             "{alg}"
         );
         // Four macro steps: SSPRK33's three stages each, and the reaction

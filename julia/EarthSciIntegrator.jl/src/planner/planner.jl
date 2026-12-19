@@ -183,9 +183,14 @@ function plan(config_path::AbstractString; tspan = nothing, validate::Union{Noth
     else
         derived_and_validation(backend, ctx, schedule)
     end
-    # §6.12 (D250): the kept observeds, after validation, which checked the
-    # documents as §6.1–§6.10 write them.
-    derived === nothing || backend isa DiffBackend && keep_observeds!(backend, ctx, derived[1], schedule)
+    # The planner's optimization passes (spec/run-config.md §7.6), after
+    # validation, which checked the documents as §6.1–§6.11 write them, in
+    # PLANNER_PASSES's order.
+    if derived !== nothing && backend isa DiffBackend
+        for (_, pass!) in PLANNER_PASSES
+            pass!(backend, ctx, derived[1], schedule, step)
+        end
+    end
     return PlanDraft(ctx, stiff, schedule, step, output, restart, partition, precision, derived)
 end
 
@@ -364,6 +369,8 @@ function plan_dict(d::PlanDraft)
     haskey(ctx.config, "backend") && (out["backend"] = ctx.config["backend"])
     # §6.12 (D250): the kept observeds.
     ctx.backend isa DiffBackend && ctx.backend.kept !== nothing && (out["kept"] = Any[ctx.backend.kept...])
+    # §6.13 (D262): the handed-on observeds' spans.
+    ctx.backend isa DiffBackend && ctx.backend.handed !== nothing && (out["handed"] = ctx.backend.handed)
     for (name, samples) in ctx.split_samples
         merge!(out["operators"][name], samples)
     end

@@ -52,6 +52,7 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "handed_observeds": {"description": "The handed-on observeds (spec/plan.md §6.13, D262): an observed several documents of one sequence evaluate at states that agree on what it reads is evaluated once, at the entry of the first child that reads it, and handed to the others. Default true.", "type": "boolean"},
         "kept_observeds": {"description": "The kept observeds (spec/plan.md §6.12, D250): the observeds that depend on parameters only are evaluated once, in one document, and the other documents read them. Default true.", "type": "boolean"}
       }
     },

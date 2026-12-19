@@ -83,6 +83,9 @@ mutable struct Run
     # The parameters as maps with parameter targets leave them (D146); `nothing`
     # until one runs in a forward run, which then reads these instead of `p`.
     pcur::Union{Nothing, Vector{Float64}}
+    # A plan's handed-on observeds' spans on `root` (spec/plan.md §6.13,
+    # D262), or `nothing`.
+    handed::Any
 end
 
 """
@@ -528,7 +531,8 @@ function build_run(
         functional, wrt_u0, wrt_p, bound, Dict{String, ControllerState}(), Tape(), Checkpoint[],
         Tuple{Float64, Vector{Float64}}[], Tuple{Float64, Vector{Float64}}[], planned_output, 0.0,
         Float64[], 0, 0, 0, "Default", "", 0.0, limits,
-        Dict{String, Float64}(), Dict{String, Float64}[], nothing
+        Dict{String, Float64}(), Dict{String, Float64}[], nothing,
+        prob.handed === nothing ? nothing : handed_runtime(prob.handed[1], prob.handed[2], prob.handed[3], root)
     )
 end
 
@@ -873,26 +877,37 @@ function advance!(run::Run, ctx::ExecCtx, node::MapNode, u, ta::Float64, tb::Flo
 end
 
 function advance_sequence!(run, ctx, node::SequenceNode, range, history, u, ta, tb)
-    inc = node.increments
     for i in range
         child = node.children[i]
-        if inc === nothing
-            u = advance_node!(run, ctx, child, u, ta, tb)
+        # §6.13 (D262): the child inside its spans of handed-on values.
+        if run.handed !== nothing
+            u = with_handed_spans(run.handed, child.id, u, _params(run, ctx.mode), ta) do
+                _advance_child!(run, ctx, node, i, history, u, ta, tb)
+            end
             continue
         end
-        before = u[inc.capture[i]]
-        call = ctx
-        if !isempty(inc.read[i])
-            base = _params(run, ctx.mode)
-            p = Vector{promote_type(eltype(base), eltype(u))}(base)
-            for (j, source, slot) in inc.read[i]
-                p[j] = history[source][slot]
-            end
-            call = ExecCtx(ctx.k, ctx.Δmacro, ctx.occ, ctx.mode, p, nothing, ctx.min_map_time)
-        end
-        u = advance_node!(run, call, child, u, ta, tb)
-        push!(history, u[inc.capture[i]] .- before)
+        u = _advance_child!(run, ctx, node, i, history, u, ta, tb)
     end
+    return u
+end
+
+"""Child `i` of a sequence, with its increment captured into `history` when the sequence keeps any."""
+function _advance_child!(run, ctx, node::SequenceNode, i, history, u, ta, tb)
+    inc = node.increments
+    child = node.children[i]
+    inc === nothing && return advance_node!(run, ctx, child, u, ta, tb)
+    before = u[inc.capture[i]]
+    call = ctx
+    if !isempty(inc.read[i])
+        base = _params(run, ctx.mode)
+        p = Vector{promote_type(eltype(base), eltype(u))}(base)
+        for (j, source, slot) in inc.read[i]
+            p[j] = history[source][slot]
+        end
+        call = ExecCtx(ctx.k, ctx.Δmacro, ctx.occ, ctx.mode, p, nothing, ctx.min_map_time)
+    end
+    u = advance_node!(run, call, child, u, ta, tb)
+    push!(history, u[inc.capture[i]] .- before)
     return u
 end
 
@@ -937,6 +952,7 @@ function advance!(run::Run, ctx::ExecCtx, node::AdaptiveSubcycleNode, u, ta::Flo
             if mode isa ForwardMode
                 n0 = length(ctx.mode.tape.records)
                 u = advance_sequence!(run, ctx, seq, 1:node.after, history, u, a, a)
+                handed_before_limits!(run.handed, seq, node.after, u, _params(run, ctx.mode), a)
                 h, _, isstop = limit_step(run.prob, node.limits, u, _params(run, ctx.mode), a, tb, "remaining")
                 b = isstop ? tb : a + h
                 for i in (n0 + 1):length(ctx.mode.tape.records)
@@ -964,6 +980,7 @@ function advance!(run::Run, ctx::ExecCtx, node::AdaptiveSubcycleNode, u, ta::Flo
             a, n = b, n + 1
             continue
         end
+        handed_before_limits!(run.handed, node.child, 0, u, p, a)
         h, _, isstop = limit_step(run.prob, node.limits, u, p, a, tb, "remaining")
         b = isstop ? tb : a + h
         u = advance_node!(run, ctx, node.child, u, a, b)

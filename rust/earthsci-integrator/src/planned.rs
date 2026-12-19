@@ -783,6 +783,9 @@ pub(crate) struct Document {
     /// values and, per held observed in order, the program offset of its
     /// state in this document.
     held: Option<(Arc<HeldState>, HeldBinding)>,
+    /// A reader of handed-on values (spec/plan.md §6.13, D262): its handed
+    /// states, set from the open spans' values at every evaluation.
+    handed: crate::handed::Binding,
     /// Its evaluations at cells, by cell sets, built on first use inside a
     /// [`CellScope`] (D196); `None` for sets it has no cell program over.
     at_cells: ScopePrograms,
@@ -876,6 +879,11 @@ impl Drop for CellScope {
 /// Whether the calling thread is in a [`CellScope`] of some cells.
 pub(crate) fn in_cell_scope() -> bool {
     CELL_SCOPE.with(|c| c.borrow().is_some())
+}
+
+/// The current scope's sets, if any.
+pub(crate) fn cell_scope_sets() -> Option<Arc<[String]>> {
+    CELL_SCOPE.with(|c| c.borrow().as_ref().map(|(s, _)| s.clone()))
 }
 
 /// The current scope's sets and cells, if any.
@@ -1314,6 +1322,7 @@ impl Document {
             shifts: Vec::new(),
             remap: None,
             held: None,
+            handed: crate::handed::Binding::default(),
             at_cells: Mutex::new(Vec::new()),
             relax_lanes: Mutex::new(Vec::new()),
             label: String::new(),
@@ -1525,7 +1534,17 @@ impl Document {
             let fs = self
                 .array_inputs
                 .forcing_set(&self.prog, self.timeline.at(t), p)?;
-            eval_state(&self.prog, u, pv, t, &fs, extra, g)
+            let mut keep = Vec::new();
+            self.handed.values(false, &mut keep)?;
+            eval_state(
+                &self.prog,
+                u,
+                pv,
+                t,
+                &fs,
+                &self.handed.extra(extra, &keep),
+                g,
+            )
         })
     }
 
@@ -1589,7 +1608,10 @@ impl Document {
             let fs = self
                 .array_inputs
                 .forcing_set(&self.prog, self.timeline.at(t), p)?;
-            self.eval_scoped(&sc, &cells, &read, pv, t, &fs, &[], g)
+            let mut keep = Vec::new();
+            self.handed.values(true, &mut keep)?;
+            let extra = self.handed.extra(&[], &keep);
+            self.eval_scoped(&sc, &cells, &read, pv, t, &fs, &extra, g)
         };
         if !crate::profile::enabled() || crate::lanes::round_collecting() {
             return inner();
@@ -1621,6 +1643,9 @@ impl Document {
         let fs = self
             .array_inputs
             .forcing_set(&self.prog, self.timeline.at(t), p)?;
+        // §6.13: a reader's handed states.
+        let mut keep = Vec::new();
+        self.handed.values(scoped.is_some(), &mut keep)?;
         if let Some((state, binding)) = &self.held {
             // §5.4.1: the held states from the values held at the step's
             // start.
@@ -1657,11 +1682,19 @@ impl Document {
                             pv,
                             t,
                             &set,
-                            &[],
+                            &self.handed.extra(&[], &keep),
                             g,
                         );
                     }
-                    return eval_state(&self.prog, u, pv, t, &set, &[], g);
+                    return eval_state(
+                        &self.prog,
+                        u,
+                        pv,
+                        t,
+                        &set,
+                        &self.handed.extra(&[], &keep),
+                        g,
+                    );
                 }
             };
             let extra: Vec<(usize, &[f64])> = offs
@@ -1670,15 +1703,41 @@ impl Document {
                 .map(|(&o, v)| (o, v.as_slice()))
                 .collect();
             if let Some((sc, cells)) = scoped {
-                return self.eval_scoped(&sc, &cells, |j| u[j].to_f64(), pv, t, &fs, &extra, g);
+                return self.eval_scoped(
+                    &sc,
+                    &cells,
+                    |j| u[j].to_f64(),
+                    pv,
+                    t,
+                    &fs,
+                    &self.handed.extra(&extra, &keep),
+                    g,
+                );
             }
-            return eval_state(&self.prog, u, pv, t, &fs, &extra, g);
+            return eval_state(
+                &self.prog,
+                u,
+                pv,
+                t,
+                &fs,
+                &self.handed.extra(&extra, &keep),
+                g,
+            );
         }
         if self.remap.is_none() && self.shifts.is_empty() {
             if let Some((sc, cells)) = scoped {
-                return self.eval_scoped(&sc, &cells, |j| u[j].to_f64(), pv, t, &fs, &[], g);
+                return self.eval_scoped(
+                    &sc,
+                    &cells,
+                    |j| u[j].to_f64(),
+                    pv,
+                    t,
+                    &fs,
+                    &self.handed.extra(&[], &keep),
+                    g,
+                );
             }
-            return eval_state(&self.prog, u, pv, t, &fs, &[], g);
+            return eval_state(&self.prog, u, pv, t, &fs, &self.handed.extra(&[], &keep), g);
         }
         // A shifted document: its shift states from `p` (0 past its end),
         // its output in the plan document's layout; a shifted product
@@ -1700,9 +1759,26 @@ impl Document {
             .collect();
         let Some((blocks, n)) = self.remap.as_ref() else {
             if let Some((sc, cells)) = scoped {
-                return self.eval_scoped(&sc, &cells, |j| u[j].to_f64(), pv, t, &fs, &extra, g);
+                return self.eval_scoped(
+                    &sc,
+                    &cells,
+                    |j| u[j].to_f64(),
+                    pv,
+                    t,
+                    &fs,
+                    &self.handed.extra(&extra, &keep),
+                    g,
+                );
             }
-            return eval_state(&self.prog, u, pv, t, &fs, &extra, g);
+            return eval_state(
+                &self.prog,
+                u,
+                pv,
+                t,
+                &fs,
+                &self.handed.extra(&extra, &keep),
+                g,
+            );
         };
         let remap = |du: &[f64]| {
             let mut out = vec![0.0; *n];
@@ -1712,9 +1788,26 @@ impl Document {
             g(&out)
         };
         if let Some((sc, cells)) = scoped {
-            return self.eval_scoped(&sc, &cells, |j| u[j].to_f64(), pv, t, &fs, &extra, remap);
+            return self.eval_scoped(
+                &sc,
+                &cells,
+                |j| u[j].to_f64(),
+                pv,
+                t,
+                &fs,
+                &self.handed.extra(&extra, &keep),
+                remap,
+            );
         }
-        eval_state(&self.prog, u, pv, t, &fs, &extra, remap)
+        eval_state(
+            &self.prog,
+            u,
+            pv,
+            t,
+            &fs,
+            &self.handed.extra(&extra, &keep),
+            remap,
+        )
     }
 
     /// Reads the shifts of `p` past the plan's parameters into this shifted
@@ -3393,6 +3486,40 @@ fn load_plan_from<T: Scalar>(
             "plan.json: kept observeds without a kept document, or a kept document without kept observeds".into(),
         ));
     }
+    // §6.13 (D262): the handed-on observeds' spans, and per reader
+    // document its handed states `(span, value, name)`.
+    let handed_specs = crate::handed::parse(&plan).map_err(cfg)?;
+    if !handed_specs.is_empty() {
+        if data.compiler == Some(Compiler::Xla) {
+            return Err(Error::Unimplemented(
+                "the plan hands observeds on (its pass handed_observeds, spec/plan.md §6.13), which the XLA compiler does not lower: plan it with passes.handed_observeds false, or run it with the native compiler".into(),
+            ));
+        }
+        let adjoint = plan.get("checkpoint_schedule").is_some()
+            || output.as_ref().is_some_and(|o| o.adjoint.is_some());
+        if adjoint {
+            return Err(cfg(
+                "plan.json: the plan hands observeds on (its pass handed_observeds, spec/plan.md §6.13), which an adjoint does not differentiate through: plan it with passes.handed_observeds false".into(),
+            ));
+        }
+        for h in &handed_specs {
+            if plan["derived"][&h.document]["kind"].as_str() != Some(crate::handed::HANDED_KIND) {
+                return Err(cfg(format!(
+                    "plan.json: the handed document {} is not in derived with kind handed",
+                    h.document
+                )));
+            }
+        }
+    }
+    let mut readers: HashMap<String, Vec<(usize, usize, String)>> = HashMap::new();
+    for (key, h) in handed_specs.iter().enumerate() {
+        for (path, names) in &h.readers {
+            readers
+                .entry(path.clone())
+                .or_default()
+                .extend(names.iter().map(|(q, i)| (key, *i, q.clone())));
+        }
+    }
     let files = PlanDocs::new(
         src,
         data.compiler.unwrap_or(Compiler::Native),
@@ -3628,7 +3755,45 @@ fn load_plan_from<T: Scalar>(
             ),
             None => (None, false),
         };
-        let this = program_dofs(&rhs_prog, |n| held_names.iter().any(|h| h == n));
+        // §6.13: a reader's handed states are its own, not the model's; an
+        // operator something differentiates never reads them.
+        let handed_names: Vec<&str> = readers
+            .get(&rhs_path)
+            .into_iter()
+            .flatten()
+            .map(|(_, _, q)| q.as_str())
+            .collect();
+        // An operator with held inputs does not locate its switching
+        // surfaces: its right-hand side is evaluated as written.
+        let located = !sites.is_empty() && !entry["held"].is_array();
+        if !handed_names.is_empty() && (first != "rhs" || located) {
+            return Err(refuse(
+                name,
+                &rhs_path,
+                "it reads handed-on values (spec/plan.md §6.13), and it is a residual document or has located switching surfaces",
+            ));
+        }
+        // A handed value is a constant to anything that differentiates its
+        // reader: the operator's derivative documents must be built from the
+        // full right-hand side, before the substitution, so they declare
+        // none of the handed states.
+        for (prog, path) in [(&jac_prog, &jac_path), (&time_prog, &time_path)] {
+            if let (Some(prog), Some(path)) = (prog, path) {
+                if let Some(q) = handed_names
+                    .iter()
+                    .find(|q| prog.state_layout().iter().any(|b| b.name == **q))
+                {
+                    return Err(refuse(
+                        name,
+                        path,
+                        format!("it declares {q}, a handed-on value of its right-hand-side document (spec/plan.md §6.13): a derivative built after the substitution, to which the value would be a constant"),
+                    ));
+                }
+            }
+        }
+        let this = program_dofs(&rhs_prog, |n| {
+            held_names.iter().any(|h| h == n) || handed_names.contains(&n)
+        });
         if let (Some(jp), Some(jprog)) = (&jac_path, &jac_prog) {
             let jac_states = program_dofs(jprog, |n| {
                 n.starts_with(&format!("{JACOBIAN_MODEL}.")) || held_names.iter().any(|h| h == n)
@@ -3711,6 +3876,12 @@ fn load_plan_from<T: Scalar>(
             .build_slot_program(path, tspan, &forcing, &mut slots)
             .map_err(|e| refuse(name, path, e))?;
         limit_programs.insert(path.as_str(), prog);
+    }
+    for h in &handed_specs {
+        let prog = files
+            .build_slot_program(&h.document, tspan, &forcing, &mut slots)
+            .map_err(|e| refuse(&h.node, &h.document, e))?;
+        limit_programs.insert(h.document.as_str(), prog);
     }
     let mut m = match (model, &state_path) {
         (Some(m), _) => m,
@@ -3852,6 +4023,9 @@ fn load_plan_from<T: Scalar>(
     };
 
     let mut operators: Vec<Arc<dyn Operator<T>>> = Vec::new();
+    // §6.13: every reader's handed states, by document, checked against the
+    // handed documents once they are built.
+    let mut handed_bound: Vec<(String, crate::handed::Binding, Arc<Program>)> = Vec::new();
     // Each algebraic operator's unknowns and bounds (spec/plan.md §5.9.7).
     let mut algebraic = BTreeMap::new();
     for b in &built {
@@ -3938,8 +4112,19 @@ fn load_plan_from<T: Scalar>(
         if let Some(rp) = docs.get(&(b.name.clone(), "frozen_residual".to_string())) {
             let jp = docs.get(&(b.name.clone(), "frozen_jacobian".to_string()));
             let f = PlannedFrozen::load(
-                &files, tspan, &b.name, entry, &m.dofs, &m.params, &forcing, &timeline, &info.dofs,
-                rp, jp, None,
+                &files,
+                tspan,
+                &b.name,
+                entry,
+                &m.dofs,
+                &m.params,
+                &forcing,
+                &timeline,
+                &info.dofs,
+                rp,
+                jp,
+                None,
+                &[],
             )?;
             frozen_layout = Some(f.layout.clone());
             info.frozen = Some(crate::algebraic::Frozen(Arc::new(f)));
@@ -4154,6 +4339,10 @@ fn load_plan_from<T: Scalar>(
         let mut rhs = Document::new(rhs_prog, &m.dofs, &m.params, &forcing, timeline.clone())
             .map_err(|e| refuse(name, rhs_path, e))?;
         rhs.label = profile_name(rhs_path);
+        if let Some(r) = readers.get(rhs_path.as_str()) {
+            rhs.bind_handed(r).map_err(|e| refuse(name, rhs_path, e))?;
+            handed_bound.push((rhs_path.clone(), rhs.handed.clone(), rhs.prog.clone()));
+        }
         let mut jacobian = match (jac_prog, jac_path) {
             (Some(jp), Some(path)) => Some({
                 let mut d = Document::new(jp, &m.dofs, &m.params, &forcing, timeline.clone())
@@ -4303,7 +4492,13 @@ fn load_plan_from<T: Scalar>(
         // A document that cannot be evaluated at the initial state is
         // refused here, with EarthSciAST's message, rather than failing
         // every step of the run.
-        let mut checked = vec![(&rhs, rhs_path)];
+        // A reader of handed-on values (§6.13) is evaluated only inside its
+        // spans; its handed documents are checked at the initial state
+        // instead, below.
+        let mut checked = vec![];
+        if rhs.handed.slots.is_empty() {
+            checked.push((&rhs, rhs_path));
+        }
         if let (Some(j), Some(path)) = (&jacobian, jac_path) {
             checked.push((j, path));
         }
@@ -4503,7 +4698,11 @@ fn load_plan_from<T: Scalar>(
             path,
             None,
             limit_programs.remove(path.as_str()),
+            readers.get(path.as_str()).map_or(&[][..], Vec::as_slice),
         )?;
+        if readers.contains_key(path.as_str()) {
+            handed_bound.push((path.clone(), f.resid.handed.clone(), f.resid.prog.clone()));
+        }
         if kind == "switching" {
             switching.insert(o.clone(), Arc::new(f));
             continue;
@@ -4570,6 +4769,62 @@ fn load_plan_from<T: Scalar>(
     if let Some(output) = &output {
         crate::output::validate(output, tspan, &m.shapes, &m.sizes)?;
     }
+    // §6.13 (D262): the handed documents, each a document of its observeds
+    // as a limit or map document is, and every reader's handed states of
+    // their lengths.
+    let mut handed = Vec::new();
+    for h in &handed_specs {
+        let f = PlannedFrozen::load(
+            &files,
+            tspan,
+            &h.node,
+            &json!({ "frozen": h.observeds }),
+            &m.dofs,
+            &m.params,
+            &forcing,
+            &timeline,
+            &[],
+            &h.document,
+            None,
+            limit_programs.remove(h.document.as_str()),
+            &[],
+        )?;
+        {
+            use crate::algebraic::FrozenEval;
+            f.values(&m.u0, &m.p, tspan.0)
+                .map_err(|e| refuse(&h.node, &h.document, format!("at the initial state: {e}")))?;
+        }
+        let key = handed.len();
+        let progs = handed_bound
+            .iter()
+            .filter(|(_, b, _)| b.slots.iter().any(|s| s.0 == key))
+            .map(|(_, _, p)| p.clone())
+            .collect();
+        handed.push(crate::handed::HandedRun {
+            spec: h.clone(),
+            lens: f.fdofs.iter().map(Vec::len).collect(),
+            eval: Arc::new(f),
+            readers: Arc::new(crate::handed::ReaderCells::new(progs)),
+        });
+    }
+    for (path, binding, _) in &handed_bound {
+        for &(key, idx, _, len) in &binding.slots {
+            let want = handed[key].lens[idx];
+            if len != want {
+                return Err(cfg(format!(
+                    "{path}: its handed state for {} has {len} elements, the handed value {want}",
+                    handed_specs[key].observeds[idx]
+                )));
+            }
+        }
+    }
+    for path in readers.keys() {
+        if !handed_bound.iter().any(|(p, _, _)| p == path) {
+            return Err(cfg(format!(
+                "plan.json: handed lists the reader {path}, which is not a right-hand-side, map or limit document the plan runs"
+            )));
+        }
+    }
     let by_cell = m.shapes.values().all(|s| s.len() == 1 && s[0] == "cell");
     let problem = ToyProblem {
         name: plan["inputs"]["model"]["path"]
@@ -4590,6 +4845,7 @@ fn load_plan_from<T: Scalar>(
         algebraic,
         limits,
         switching,
+        handed,
         shapes: m.shapes,
     };
 
@@ -4834,6 +5090,7 @@ impl PlannedFrozen {
         rpath: &str,
         jpath: Option<&String>,
         residual: Option<RhsProgram>,
+        handed: &[(usize, usize, String)],
     ) -> Result<PlannedFrozen, Error> {
         let rprog = match residual {
             Some(program) => program,
@@ -4844,7 +5101,8 @@ impl PlannedFrozen {
                     .1
             }
         };
-        let lf = program_dofs(&rprog, |_| false);
+        // §6.13: a reader's handed states are its own.
+        let lf = program_dofs(&rprog, |n| handed.iter().any(|(_, _, q)| q == n));
         let mut tolf = vec![0usize; dofs.n];
         for (st, (start, ext)) in &dofs.states {
             let r = lf.dofs_of(st).ok_or_else(|| {
@@ -4873,6 +5131,9 @@ impl PlannedFrozen {
         let mut resid = Document::new(rprog, &lf, params, forcing, timeline.clone())
             .map_err(|e| refuse(name, rpath, e))?;
         resid.label = profile_name(rpath);
+        resid
+            .bind_handed(handed)
+            .map_err(|e| refuse(name, rpath, e))?;
         let (mut fdofs, mut fslots): (Vec<Vec<usize>>, Vec<Vec<usize>>) = (vec![], vec![]);
         loop {
             let x = format!(
@@ -4922,6 +5183,8 @@ impl PlannedFrozen {
             let mut doc = Document::new(prog, &lf, params, forcing, timeline.clone())
                 .map_err(|e| refuse(name, rpath, e))?;
             doc.label = resid.label.clone();
+            doc.bind_handed(handed)
+                .map_err(|e| refuse(name, rpath, e))?;
             Some(doc)
         } else {
             None
@@ -5327,6 +5590,18 @@ struct PlannedRelaxCells {
 }
 
 impl Document {
+    /// Binds the handed states `(span, value, name)` the plan lists for this
+    /// document (spec/plan.md §6.13).
+    fn bind_handed(&mut self, states: &[(usize, usize, String)]) -> Result<(), String> {
+        for (key, idx, q) in states {
+            let (off, len) = self.prog.block_range(q).ok_or_else(|| {
+                format!("the plan's handed lists {q} for it, and it declares no state {q}")
+            })?;
+            self.handed.slots.push((*key, *idx, off, len));
+        }
+        Ok(())
+    }
+
     /// A copy of this plain document (no shifts, no held inputs) sharing its
     /// program, for an evaluation at cells.
     fn plain_copy(&self) -> Option<Document> {
@@ -5341,6 +5616,7 @@ impl Document {
             shifts: Vec::new(),
             remap: None,
             held: None,
+            handed: self.handed.clone(),
             at_cells: Mutex::new(Vec::new()),
             relax_lanes: Mutex::new(Vec::new()),
             label: self.label.clone(),
@@ -5616,6 +5892,11 @@ impl PlannedRelaxCells {
 }
 
 impl crate::algebraic::FrozenEval for PlannedFrozen {
+    fn at_cells(&self) -> bool {
+        let d = self.observeds.as_ref().unwrap_or(&self.resid);
+        d.held.is_none() && d.remap.is_none() && d.shifts.is_empty() && d.scope_cells().is_some()
+    }
+
     fn fixed_parameters(&self) -> &[(usize, f64, String)] {
         self.resid.timeline.kept().map_or(&[], |kept| &kept.fixed)
     }
@@ -6686,6 +6967,7 @@ mod tests {
             "limit.esm",
             None,
             None,
+            &[],
         )
         .unwrap();
 

@@ -362,6 +362,7 @@ The two backends take the same steps with the same methods. Their results agree 
 
 `passes` switches the planner's optimization passes, each by name: `true` runs it, `false` does not, and a pass not named runs (D250). A pass changes how a plan computes, never what: a plan made with a pass and one made without it give the same bits, so the switch exists to measure a pass and to run without it. The passes:
 
+- `handed_observeds` (spec/plan.md §6.13, D262): an observed that several documents of one `sequence` evaluate at states that agree on what it reads is evaluated once, by a handed document at the entry of the first child that reads it, and the others read its value. It runs before `kept_observeds`.
 - `kept_observeds` (spec/plan.md §6.12): the observeds that depend on parameters only are evaluated once, in the plan's kept document, and the other documents read them.
 
 ## 8. Rules the planner checks

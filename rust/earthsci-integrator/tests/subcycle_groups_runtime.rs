@@ -164,7 +164,13 @@ fn check_against_cells(test: &str, case: &str) -> (Vec<usize>, Vec<f64>) {
 
 #[test]
 fn scoped_rhs_adds_repeated_cells_once() {
-    let (run, spec) = run_case("scoped_rhs_duplicates", "limits");
+    // The operator is evaluated here outside the run, so the plan hands no
+    // observeds on (its right-hand side would read `Box.k` from the span
+    // the limit opens, spec/plan.md §6.13).
+    let (mut rc, model) = fixture_inputs("limits");
+    rc["passes"] = json!({"handed_observeds": false});
+    let path = write_inputs("scoped_rhs_duplicates", rc, model);
+    let (run, spec) = run(&path, &path.parent().unwrap().join("plan"));
     let op = spec
         .problem
         .operators

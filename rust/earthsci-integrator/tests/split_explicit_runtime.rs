@@ -301,6 +301,7 @@ impl Slice {
             algebraic: Default::default(),
             limits: Default::default(),
             switching: Default::default(),
+            handed: Default::default(),
             shapes: Default::default(),
         }
     }
@@ -4140,6 +4141,7 @@ fn hold_first_refuses_legacy_operator_with_held_inputs() {
         algebraic: Default::default(),
         limits: Default::default(),
         switching: Default::default(),
+        handed: Default::default(),
         shapes: Default::default(),
     };
     let mut config = rc(
