@@ -548,7 +548,7 @@ switches and the tally the build adds to (D249). A build failure is a
 """
 function build_plan_document(
         path::AbstractString, opname::AbstractString, tspan; builds::PassBuilds, json = nothing, parsed = nothing,
-        arrays = false, threads::Int = 1, projection_fired::Union{Nothing, Bool} = nothing
+        arrays = false, threads::Int = 1, projection_fired::Union{Nothing, Bool} = nothing, initial_fill = NaN
     )
     # `json` holds verified source or a document rewritten for switching
     # surfaces (spec/methods.md §16.2); `parsed` holds the source and its
@@ -565,7 +565,9 @@ function build_plan_document(
     # The plan stores documents behind the PlanDocument interface. Compile the
     # native program build when it runs, so inferring the plan does not infer
     # every EarthSciAST build path the plan could take.
-    return Base.inferencebarrier(build_flat_document)(path, opname, tspan, flat, source, arrays, threads, builds, projection_fired)::PlanDocument
+    return Base.inferencebarrier(build_flat_document)(
+        path, opname, tspan, flat, source, arrays, threads, builds, projection_fired, initial_fill
+    )::PlanDocument
 end
 
 # Abort the program build after selection when the initial state needs its
@@ -574,7 +576,8 @@ struct SelectedICBuild <: Exception end
 
 """[`build_plan_document`](@ref) of the document at `path`, loaded and flattened as `flat`."""
 function build_flat_document(
-        path::AbstractString, opname::AbstractString, tspan, flat, source, arrays::Bool, threads::Int, builds::PassBuilds, projection_fired
+        path::AbstractString, opname::AbstractString, tspan, flat, source, arrays::Bool, threads::Int, builds::PassBuilds,
+        projection_fired, initial_fill
     )
     # A document whose `ic` equations read one of its data-fed parameters
     # (spec/plan.md §6.3) is built twice: EarthSciAST's `rhs_program` cannot
@@ -587,7 +590,7 @@ function build_flat_document(
     projection_prepared = projection_fired !== nothing
     program_record(prog) = projection_prepared ? prog => projection_fired : prog
     build_program(src; u0 = nothing) = build_problem(
-        builds, src, tspan; fill = NaN, compiler = :native, u0, program_build = true,
+        builds, src, tspan; fill = initial_fill, compiler = :native, u0, program_build = true,
         runtime_array_parameters = arrays, note = false, projection_prepared
     )
     prob, prog, u0, load_builds = with_plan_document_error(path, opname) do
@@ -606,7 +609,7 @@ function build_flat_document(
         end
         separate_ic = source isa SelectedSource ? selected_prob === nothing : ic_reads(flat, Set(fed_parameters(flat)))
         if separate_ic
-            full = build_problem(builds, input, tspan; fill = NaN, compiler = :native, note = false, projection_prepared)
+            full = build_problem(builds, input, tspan; fill = initial_fill, compiler = :native, note = false, projection_prepared)
             src, ic_u0 = without_ic(flat, full; source)
             pp = build_program(src; u0 = ic_u0)
             Dict(String(k) => Int(v) for (k, v) in pp.var_map) == Dict(String(k) => Int(v) for (k, v) in full.var_map) ||
@@ -2177,7 +2180,7 @@ function plan_problem(
         model::Union{Nothing, AbstractString} = nothing,
         cache_root::Union{Nothing, AbstractString} = nothing, url_overrides::AbstractDict = Dict{String, String}(),
         threads::Integer = 1, eager_jacobians::Bool = false, fields::AbstractVector{<:AbstractString} = String[],
-        adjoint = nothing, array_parameters::Bool = false, passes = nothing
+        adjoint = nothing, array_parameters::Bool = false, passes = nothing, initial_fill = NaN
     )
     threads >= 1 || throw(ConfigError("threads = $threads: at least one executor thread"))
     builds = PassBuilds(passes)
@@ -2227,9 +2230,10 @@ function plan_problem(
         entry = get(plan["operators"], op, nothing)
         observeds_only = observeds_only ||
             (kind == "frozen_residual" && get(entry, "frozen_gives_residual", false) === true && haskey(entry, "forcing"))
+        state_fill = kind in ("rhs", "residual") ? initial_fill : NaN
         function build()
             json = String(bytes)
-            observeds_only || return build_plan_document(path, op, tspan; builds, json, arrays, threads = workers)
+            observeds_only || return build_plan_document(path, op, tspan; builds, json, arrays, threads = workers, initial_fill = state_fill)
             # The selection is made after flattening, and projection pushdown
             # rewrites a document before it is flattened. With the pass on,
             # the document is built from its source with the selection made
@@ -2267,6 +2271,7 @@ function plan_problem(
         key = arrays ? h * ":runtime_arrays" : h
         workers > 1 && (key *= ":threads=$workers")
         observeds_only && (key *= ":observeds_only")
+        state_fill === NaN || (key *= ":initial_fill=" * bitstring(state_fill))
         isempty(builds.switches) || (key *= ":passes=" * pass_switch_text(builds.switches))
         d = get!(build, cache, (key, tspan))
         # Built for another plan with the same switches: its passes count
@@ -2372,7 +2377,7 @@ function plan_problem(
     # default, in code-point order of their names (§8.2).
     state_doc = if isempty(names)
         state_path, _, _ = checked_rel(STATE_DOCUMENT, "the state document")
-        build_plan_document(state_path, "state", tspan; builds, arrays)
+        build_plan_document(state_path, "state", tspan; builds, arrays, initial_fill)
     end
     first_rhs = state_doc === nothing ? built[first(names)][1] : state_doc
     # §6.12 (D250): the kept document, built as a map document.
@@ -2692,7 +2697,7 @@ function plan_problem(
     if F !== nothing
         initial_file = EarthSciAST.load_path(first_rhs.path)
         if ic_reads(EarthSciAST.flatten(initial_file), Set(keys(plan["forcing"])))
-            u0 = data_initial_state(initial_file, F, tspan, L, builds)
+            u0 = data_initial_state(initial_file, F, tspan, L, builds; fill = initial_fill)
         end
     end
     algebraic = Dict{String, Any}()
@@ -3423,9 +3428,9 @@ evaluate their operators over the whole state instead of their lane programs
 function build_plan_run(
         dir::AbstractString; saveat = nothing, tspan = nothing, cache = nothing, model = nothing,
         cache_root = nothing, url_overrides = Dict{String, String}(), threads::Integer = 1, whole_state::Bool = false,
-        eager_jacobians::Bool = false, adjoint = nothing, array_parameters::Bool = false, passes = nothing
+        eager_jacobians::Bool = false, adjoint = nothing, array_parameters::Bool = false, passes = nothing, initial_fill = NaN
     )
-    pp = plan_problem(dir; cache, model, cache_root, url_overrides, threads, eager_jacobians, adjoint, array_parameters, passes)
+    pp = plan_problem(dir; cache, model, cache_root, url_overrides, threads, eager_jacobians, adjoint, array_parameters, passes, initial_fill)
     prob, plan = pp.prob, pp.plan
     # Restart files (spec/run-config.md §7.3, D198) are written and read by
     # the Rust runtime only, so far.

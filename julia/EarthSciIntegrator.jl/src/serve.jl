@@ -3,6 +3,10 @@
 # parameter vector, and each run takes its own initial states, scalar
 # parameters and array parameters.
 
+# The builder fills unset slots after evaluating the initial conditions.
+# Keep their bits distinct from a computed NaN until request validation.
+const SERVE_UNSET = reinterpret(Float64, 0x7ff8000000000001)
+
 """
     PlanServer
 
@@ -38,7 +42,7 @@ function PlanServer(
         dir::AbstractString; threads::Integer = 1, model = nothing, cache_root = nothing,
         url_overrides = Dict{String, String}(), passes = nothing
     )
-    run, pp = build_plan_run(dir; threads, model, cache_root, url_overrides, array_parameters = true, passes)
+    run, pp = build_plan_run(dir; threads, model, cache_root, url_overrides, array_parameters = true, passes, initial_fill = SERVE_UNSET)
     run.planned_output === nothing || throw(UnsupportedError("serve mode does not support plans with Zarr output sinks"))
     plan = pp.plan
     names = schedule_operators(plan["schedule"])
@@ -92,10 +96,9 @@ right-hand-side document with those defaults, its `ic` equations evaluated
 with them (spec/operator-interface.md §8.2). When no `ic` equation reads one
 of them, directly or through the equations it reads, that is the loaded
 initial state, which the run's own states then replace; otherwise the
-document is built again with the defaults edited. Reject non-finite rebuilt
-values except unset placeholders and states explicitly supplied in `given`.
+document is built again with the defaults edited.
 """
-function initial_with_defaults(s::PlanServer, defaults::AbstractDict, given)
+function initial_with_defaults(s::PlanServer, defaults::AbstractDict)
     (isempty(defaults) || !ic_reads(s.initial_flat, Set{String}(keys(defaults)))) && return copy(s.u0)
     s.initial_json === nothing && (s.initial_json = JSON.parsefile(s.initial_path))
     doc = deepcopy(s.initial_json)
@@ -111,32 +114,33 @@ function initial_with_defaults(s::PlanServer, defaults::AbstractDict, given)
         (haskey(var, "default") || get(var, "type", "") in ("unknown", "state", "parameter")) && (var["default"] = value)
     end
     file = EarthSciAST.load_string(JSON.json(doc); base_path = dirname(abspath(s.initial_path)))
-    # The builder writes this fill value only to unset slots after evaluating
-    # the initial conditions. Keep its bits distinct from a computed NaN.
-    unset = reinterpret(Float64, 0x7ff8000000000001)
     layout = s.pp.layout
-    u = if s.pp.forcing !== nothing && ic_reads(s.initial_flat, Set{String}(keys(s.pp.plan["forcing"])))
-        data_initial_state(file, s.pp.forcing, s.run.tspan, layout, s.pp.builds; fill = unset)
+    return if s.pp.forcing !== nothing && ic_reads(s.initial_flat, Set{String}(keys(s.pp.plan["forcing"])))
+        data_initial_state(file, s.pp.forcing, s.run.tspan, layout, s.pp.builds; fill = SERVE_UNSET)
     else
         # Projection pushdown rewrites the document before flattening.
         input = get(s.pp.builds.switches, "projection_pushdown", false) ? file : EarthSciAST.flatten(file)
         prob = build_problem(
-            s.pp.builds, input, s.run.tspan; fill = unset, compiler = :native, program_build = true,
+            s.pp.builds, input, s.run.tspan; fill = SERVE_UNSET, compiler = :native, program_build = true,
             runtime_array_parameters = true, label = "initial state"
         )
         initial_state_in_layout(prob.u0, prob.var_map, layout) do n
             throw(ConfigError("$(basename(s.initial_path)) with the run's defaults has no state element $n"))
         end
     end
+end
+
+function validate_serve_initial!(s::PlanServer, u, given)
+    all(isfinite, u) && return
     for (name, dofs) in s.dofs
         haskey(given, name) && continue
         for i in dofs
             isfinite(u[i]) && continue
-            u[i] === unset || throw(ConfigError("non-finite initial value for $(layout.names[i])"))
+            u[i] === SERVE_UNSET || throw(ConfigError("non-finite initial value for $(s.pp.layout.names[i])"))
             u[i] = NaN
         end
     end
-    return u
+    return nothing
 end
 
 """
@@ -195,7 +199,8 @@ function serve_run!(s::PlanServer, values::AbstractDict)
     end
     defaults = merge(s.array_defaults, Dict{String, Any}(String(k) => v for (k, v) in values))
     t0 = time()
-    u = initial_with_defaults(s, defaults, given)
+    u = initial_with_defaults(s, defaults)
+    validate_serve_initial!(s, u, given)
     s.initial_seconds = time() - t0
     for (name, x) in given
         u[s.dofs[name]] = x

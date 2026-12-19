@@ -316,5 +316,19 @@ end
         @test s.u0 == [1.0, 1.25, 1.5, 1.0]
         @test ESI.serve_run!(s, Dict("Decay.bias" => 2.0)).u0 == [1.0, 1.25, 1.5, 2.0]
         @test ESI.serve_run!(s, Dict()).u0 == s.u0
+
+        # The default s[2] is 1.0, but the provider supplies 1.25.
+        decay["variables"]["tab"] = Dict("type" => "parameter", "shape" => ["x"], "default" => [1, 2, 3])
+        decay["equations"][end - 1]["rhs"] = Dict(
+            "op" => "sqrt", "args" => [Dict("op" => "-", "args" => [1.125, Dict("op" => "index", "args" => ["Decay.s", 2])])]
+        )
+        decay["equations"][end]["rhs"] = Dict("op" => "index", "args" => ["Decay.tab", 1])
+        write(model, JSON.json(doc))
+        plan_dir = joinpath(dir, "nan_plan")
+        ESI.write_plan(ESI.plan(rc; tspan = [79200, 82800]), plan_dir)
+        s = ESI.PlanServer(plan_dir; model)
+        @test_throws "non-finite initial value for Decay.v" ESI.serve_run!(s, Dict("Decay.tab" => [4, 5, 6]))
+        run = ESI.serve_run!(s, Dict("Decay.v" => 2.0))
+        @test run.u[only(s.dofs["Decay.v"])] == 3602.0
     end
 end
