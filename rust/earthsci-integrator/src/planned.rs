@@ -5038,7 +5038,7 @@ struct PlannedFrozen {
     /// Each model DOF's DOF in the frozen layout.
     tolf: Vec<usize>,
     /// Each frozen-layout DOF's model DOF, `usize::MAX` for a frozen state.
-    fromf: Vec<usize>,
+    fromf: Arc<[usize]>,
     /// Per frozen observed: its frozen state's DOFs in the frozen layout,
     /// and its slots in the frozen residual document's output.
     fdofs: Vec<Vec<usize>>,
@@ -5056,6 +5056,13 @@ struct PlannedFrozen {
     scratch: Mutex<Vec<f64>>,
 }
 
+fn read_frozen_state(fromf: &[usize], j: usize, x: impl FnOnce(usize) -> f64) -> f64 {
+    match fromf[j] {
+        usize::MAX => 0.0,
+        i => x(i),
+    }
+}
+
 impl PlannedFrozen {
     /// Evaluates the frozen document with its added states zeroed.
     fn eval_by<R>(
@@ -5065,10 +5072,7 @@ impl PlannedFrozen {
         t: f64,
         g: impl FnOnce(&[f64]) -> R,
     ) -> Result<R, String> {
-        let read = |j: usize| match self.fromf[j] {
-            usize::MAX => 0.0,
-            i => x(i),
-        };
+        let read = |j| read_frozen_state(&self.fromf, j, &x);
         self.observeds.as_ref().unwrap_or(&self.resid).eval_by(
             read,
             self.nf,
@@ -5265,7 +5269,7 @@ impl PlannedFrozen {
                 for (i, &j) in tolf.iter().enumerate() {
                     fromf[j] = i;
                 }
-                fromf
+                fromf.into()
             },
             tolf,
             fdofs,
@@ -5494,12 +5498,12 @@ struct DocCells {
 }
 
 impl DocCells {
-    /// The document's program-layout result at the canonical state `u` on
-    /// the cells `cells` (`[D, n]`, 1-based), handed to `g`; elements on
-    /// other cells are unspecified.
+    /// Evaluates at `cells` (`[D, n]`, 1-based), taking canonical state
+    /// values from `read`. The program-layout result passed to `g` has
+    /// unspecified values on other cells.
     fn eval<R>(
         &self,
-        u: &[f64],
+        read: impl Fn(usize) -> f64,
         p: &[f64],
         t: f64,
         cells: &[i32],
@@ -5551,7 +5555,7 @@ impl DocCells {
                             || d.prog.cell_scratch(&self.cp),
                             &lanes,
                             cells,
-                            |j| u[j],
+                            read,
                             pv,
                             t,
                             &fs,
@@ -5562,9 +5566,7 @@ impl DocCells {
                 }
                 let popped = self.pool.lock().expect("cell pool").pop();
                 let mut s = popped.unwrap_or_else(|| d.prog.cell_scratch(&self.cp));
-                let r = d
-                    .prog
-                    .eval_cells_with(&mut s, |j| u[j], pv, t, &fs, cells, g);
+                let r = d.prog.eval_cells_with(&mut s, read, pv, t, &fs, cells, g);
                 self.pool.lock().expect("cell pool").push(s);
                 r
             },
@@ -5590,9 +5592,8 @@ struct PlannedRelaxCells {
     /// Per frozen observed, per element: its offset in the frozen residual
     /// document's output and its cell, `None` on a cell no unknown is on.
     f_at: Vec<Vec<(usize, Option<usize>)>>,
-    /// The frozen layout (the frozen residual document's states).
-    nf: usize,
-    tolf: Vec<usize>,
+    /// The frozen-to-model DOF map, shared with the other groups (D255).
+    fromf: Arc<[usize]>,
 }
 
 impl Document {
@@ -5780,8 +5781,7 @@ impl PlannedRelaxCells {
             cell_of,
             r_off,
             f_at,
-            nf: fz.nf,
-            tolf: fz.tolf.clone(),
+            fromf: Arc::clone(&fz.fromf),
         }))
     }
 
@@ -5809,14 +5809,20 @@ impl crate::algebraic::RelaxCells for PlannedRelaxCells {
 
     fn residual(&self, x: &[f64], p: &[f64], t: f64, cells: &[usize], g: &mut [f64]) {
         let (flat, on) = self.listed(cells);
-        let done = self.resid.eval(x, p, t, &flat, |du| {
-            for (i, &c) in self.cell_of.iter().enumerate() {
-                if on[c] {
-                    // As the residual operator accumulates its rows.
-                    g[i] = 0.0 + du[self.r_off[i]];
+        let done = self.resid.eval(
+            |j| x[j],
+            p,
+            t,
+            &flat,
+            |du| {
+                for (i, &c) in self.cell_of.iter().enumerate() {
+                    if on[c] {
+                        // As the residual operator accumulates its rows.
+                        g[i] = 0.0 + du[self.r_off[i]];
+                    }
                 }
-            }
-        });
+            },
+        );
         if done.is_err() {
             for (i, &c) in self.cell_of.iter().enumerate() {
                 if on[c] {
@@ -5835,9 +5841,9 @@ impl crate::algebraic::RelaxCells for PlannedRelaxCells {
         vals: &mut [Vec<f64>],
     ) -> Result<(), String> {
         let (flat, on) = self.listed(cells);
-        let uf = self.frozen_state(x);
+        let read = |j| read_frozen_state(&self.fromf, j, |i| x[i]);
         self.frozen
-            .eval(&uf, p, t, &flat, |du| self.write_frozen(du, &on, vals))
+            .eval(read, p, t, &flat, |du| self.write_frozen(du, &on, vals))
     }
 
     fn gives_residual(&self) -> bool {
@@ -5855,8 +5861,8 @@ impl crate::algebraic::RelaxCells for PlannedRelaxCells {
     ) -> Result<(), String> {
         if let Some((doc, offsets)) = &self.combined {
             let (flat, on) = self.listed(cells);
-            let uf = self.frozen_state(x);
-            let done = doc.eval(&uf, p, t, &flat, |du| {
+            let read = |j| read_frozen_state(&self.fromf, j, |i| x[i]);
+            let done = doc.eval(read, p, t, &flat, |du| {
                 self.write_frozen(du, &on, vals);
                 for (i, &c) in self.cell_of.iter().enumerate() {
                     if on[c] {
@@ -5877,15 +5883,6 @@ impl crate::algebraic::RelaxCells for PlannedRelaxCells {
 }
 
 impl PlannedRelaxCells {
-    /// The frozen layout's state at the model state `x`.
-    fn frozen_state(&self, x: &[f64]) -> Vec<f64> {
-        let mut uf = vec![0.0; self.nf];
-        for (i, &j) in self.tolf.iter().enumerate() {
-            uf[j] = x[i];
-        }
-        uf
-    }
-
     /// The frozen observeds from the frozen residual document's output
     /// `du`, into `vals` at each element on a cell `on` marks.
     fn write_frozen(&self, du: &[f64], on: &[bool], vals: &mut [Vec<f64>]) {
@@ -7066,6 +7063,106 @@ mod tests {
         }
         // One program each for the residual, frozen observeds, and combined document.
         assert_eq!(RELAX_CELL_BUILDS.with(std::cell::Cell::get) - before, 3);
+    }
+
+    #[test]
+    fn grouped_relax_cells_share_frozen_layout_map() {
+        use crate::algebraic::RelaxCells;
+        use earthsci_integrator_planner::derived::FROZEN_COMPONENT;
+
+        let state = json!({"type": "unknown", "shape": ["cell"], "default": 0.0});
+        let rate = |name: &str, rhs: Value| json!({"lhs": {"op": "D", "args": [name], "wrt": "t"}, "rhs": rhs});
+        let model = json!({
+            "esm": "2.4.0", "metadata": {"name": "grouped-relax"},
+            "index_sets": {"cell": {"kind": "interval", "size": 4}},
+            "models": {
+                "Z": {"variables": {"x": state}, "equations": [rate("Z.x", json!("Z.x"))]}
+            }
+        });
+        let mut frozen_doc = model.clone();
+        let added = format!("{FROZEN_COMPONENT}.frozen_1");
+        frozen_doc["models"][FROZEN_COMPONENT] = json!({
+            "variables": {"frozen_1": state},
+            "equations": [rate(&added, json!({"op": "+", "args": ["Z.x", added]}))]
+        });
+        let source = BTreeMap::from([
+            ("residual.esm".into(), serde_json::to_vec(&model).unwrap()),
+            (
+                "frozen.esm".into(),
+                serde_json::to_vec(&frozen_doc).unwrap(),
+            ),
+        ]);
+        let files = PlanDocs::new(
+            PlanFiles::Memory(&source, false),
+            Compiler::Native,
+            BTreeSet::new(),
+        );
+        let tspan = (0.0, 1.0);
+        let timeline = Arc::new(ForcingTimeline::empty(0.0));
+        let forcing = BTreeMap::new();
+        let (_, prog) = files.build_program("residual.esm", tspan).unwrap();
+        let layout = program_dofs(&prog, |_| false);
+        let rhs = Document::new(prog, &layout, &[], &forcing, timeline.clone()).unwrap();
+        let op = build_operator(
+            "relax",
+            &json!({"writes": ["Z.x"], "structure": {
+                "bands": [], "depends_on_t": false, "linear_in_u": true
+            }}),
+            &layout,
+            &BTreeMap::from([("Z.x".into(), vec!["cell".into()])]),
+            Some(4),
+            rhs,
+            None,
+            None,
+            None,
+            &OperatorRegistry::default(),
+            false,
+            None,
+            false,
+        )
+        .unwrap();
+        let frozen = PlannedFrozen::load(
+            &files,
+            tspan,
+            "relax",
+            &json!({"frozen": ["observed"], "frozen_gives_residual": true}),
+            &layout,
+            &[],
+            &forcing,
+            &timeline,
+            &[0, 1, 2, 3],
+            "frozen.esm",
+            None,
+            None,
+        )
+        .unwrap();
+
+        for dofs in [[0, 1], [2, 3]] {
+            let group = PlannedRelaxCells::new(
+                &op,
+                &frozen,
+                &dofs,
+                &["Z.x".into(), "Z.x".into()],
+                &dofs,
+                &["cell".into()],
+            )
+            .unwrap()
+            .unwrap();
+            assert!(Arc::ptr_eq(&group.fromf, &frozen.fromf));
+            assert!(group.gives_residual());
+
+            let x = [2.0, 3.0, 5.0, 7.0];
+            let mut vals = [vec![-1.0; 4]];
+            let mut g = [-1.0; 2];
+            group.both(&x, &[], 0.0, &[1], &mut g, &mut vals).unwrap();
+            assert_eq!(g, [-1.0, x[dofs[1]]]);
+            group.frozen(&x, &[], 0.0, &[0], &mut vals).unwrap();
+            let mut expected = vec![-1.0; 4];
+            for j in dofs {
+                expected[j] = x[j];
+            }
+            assert_eq!(vals[0], expected);
+        }
     }
 
     #[test]
