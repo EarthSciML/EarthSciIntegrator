@@ -522,7 +522,7 @@ mod tests {
         let e = parse_switches("fuse=off", Compiler::Xla).unwrap_err();
         assert!(e.contains("tape backend") && e.contains("xla"), "{e}");
         assert!(parse_switches("value_numbering=off", Compiler::Xla).is_ok());
-        let s = parse_switches("fuse=off, power_lowering=off", Compiler::Native).unwrap();
-        assert!(!s.is_on("fuse").unwrap() && !s.is_on("power_lowering").unwrap());
+        let s = parse_switches("fuse=off, projection_pushdown=on", Compiler::Native).unwrap();
+        assert!(!s.is_on("fuse").unwrap() && s.is_on("projection_pushdown").unwrap());
     }
 }

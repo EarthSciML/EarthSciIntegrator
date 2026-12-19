@@ -31,10 +31,12 @@
 # this binding's names (`EarthSciAST.optimization_passes()`): a backend pass
 # (`cadence_tiers`, say) changes no result; a document pass that may change the
 # last bits, switched from its default, makes the run a measuring run, which
-# standard error says. A name EarthSciAST does not know fails the load.
+# standard error says. Refused before the load builds anything: a name
+# EarthSciAST does not know, and a pass of the planner (`kept_observeds`), which
+# the run config switches before the plan is made.
 # `--pass-summary` prints, after the load, per pass whether it is on, the
-# number of documents it ran for and its total count of changes
-# (`pass_summary`), to standard error.
+# number of builds (programs, and Problems built for no program) it ran in and
+# its total count of changes (`pass_summary`), to standard error.
 
 using EarthSciIntegrator
 using JSON
