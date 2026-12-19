@@ -3841,6 +3841,8 @@ fn run_pooled_group_batch(
     #[cfg(test)] fail_spawn: Option<usize>,
 ) -> std::io::Result<()> {
     let start = std::sync::RwLock::new(false);
+    // D260: the lanes run in the `std::thread::scope` below, which ends
+    // before this function returns, so inside the caller's parameter scopes.
     let params = crate::planned::ParamScope::context();
     let batcher = Arc::new(crate::lanes::Batcher::with_permits(
         batch.len(),
@@ -4943,6 +4945,8 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         // thread copies the whole state once, not once per group, and a
         // group's result holds only its own values.
         let profile = crate::profile::context();
+        // D260: every thread below is started in a `std::thread::scope` of
+        // this call, which ends before the macro step's parameter scope.
         let params = crate::planned::ParamScope::context();
         let run_one = |g: usize, uu: &mut Vec<T>, pp: &mut Vec<LeafPersist>| {
             // Work is ordered by cost, so a later slot can still name an

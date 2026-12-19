@@ -862,6 +862,8 @@ pub(crate) fn invoke_sampled<T: Scalar>(
     } else {
         // A panic in any lane ends every lane (above) and is re-raised here.
         let profile = crate::profile::context();
+        // D260: the lanes' threads end with this `std::thread::scope`,
+        // inside the caller's parameter scopes.
         let params = crate::planned::ParamScope::context();
         std::thread::scope(|s| {
             for k in 0..total {

@@ -453,7 +453,7 @@ struct ScopedSet {
 /// one, by its reader index.
 #[derive(Default)]
 struct ParamScopes {
-    live: Vec<(usize, usize, u64)>,
+    live: Vec<LiveParams>,
     sets: Vec<Option<ScopedSet>>,
 }
 
@@ -471,26 +471,51 @@ static NEXT_INPUTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64:
 /// built for it (its array parameters' slots and its kept observeds) is
 /// found again by the scope's id, without comparing the parameters.
 pub(crate) struct ParamScope<'p> {
-    pushed: Vec<(usize, usize, u64)>,
+    pushed: Vec<LiveParams>,
+    /// Whether the scope entered by [`ParamScope::enter`] is live, which
+    /// the copies of it on other threads check (debug builds).
+    origin: Option<Arc<std::sync::atomic::AtomicBool>>,
     _p: std::marker::PhantomData<&'p [f64]>,
+}
+
+/// A live scope: the vector's address and length, the scope's id, and
+/// whether the scope it was entered by is still live.
+#[derive(Clone)]
+struct LiveParams {
+    at: (usize, usize),
+    id: u64,
+    origin: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl PartialEq for LiveParams {
+    fn eq(&self, o: &Self) -> bool {
+        (self.at, self.id) == (o.at, o.id) && Arc::ptr_eq(&self.origin, &o.origin)
+    }
 }
 
 /// The parameter scopes of a thread, to enter on the threads it starts in
 /// a [`std::thread::scope`], which end before its scopes do.
 #[derive(Clone, Default)]
-pub(crate) struct ParamContext(Vec<(usize, usize, u64)>);
+pub(crate) struct ParamContext(Vec<LiveParams>);
 
 impl<'p> ParamScope<'p> {
     /// The scope of the parameters `p`.
     pub(crate) fn enter(p: &'p [f64]) -> ParamScope<'p> {
-        let id = NEXT_PARAMS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        ParamScope::push(vec![(p.as_ptr() as usize, p.len(), id)])
+        let origin = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let mut s = ParamScope::push(vec![LiveParams {
+            at: (p.as_ptr() as usize, p.len()),
+            id: NEXT_PARAMS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            origin: Arc::clone(&origin),
+        }]);
+        s.origin = Some(origin);
+        s
     }
 
-    fn push(pushed: Vec<(usize, usize, u64)>) -> ParamScope<'p> {
+    fn push(pushed: Vec<LiveParams>) -> ParamScope<'p> {
         PARAMS.with(|c| c.borrow_mut().live.extend_from_slice(&pushed));
         ParamScope {
             pushed,
+            origin: None,
             _p: std::marker::PhantomData,
         }
     }
@@ -503,7 +528,10 @@ impl<'p> ParamScope<'p> {
 
 impl ParamContext {
     /// Enters, on a thread started inside a [`std::thread::scope`] of the
-    /// thread that took it, that thread's scopes.
+    /// thread that took it, that thread's scopes. Sound only there: the
+    /// scoped thread ends before the scopes copied (and the borrows of
+    /// their vectors) can end on the thread that took them. A debug build
+    /// checks it at each lookup through a copy.
     pub(crate) fn enter(self) -> ParamScope<'static> {
         ParamScope::push(self.0)
     }
@@ -511,6 +539,9 @@ impl ParamContext {
 
 impl Drop for ParamScope<'_> {
     fn drop(&mut self) {
+        if let Some(origin) = &self.origin {
+            origin.store(false, std::sync::atomic::Ordering::Release);
+        }
         PARAMS.with(|c| {
             let mut c = c.borrow_mut();
             for e in self.pushed.iter().rev() {
@@ -528,11 +559,12 @@ impl Drop for ParamScope<'_> {
 /// The id of the live parameter scope of `p` on this thread, if any.
 fn param_scope(c: &ParamScopes, p: &[f64]) -> Option<u64> {
     let at = (p.as_ptr() as usize, p.len());
-    c.live
-        .iter()
-        .rev()
-        .find(|&&(a, n, _)| (a, n) == at)
-        .map(|e| e.2)
+    let e = c.live.iter().rev().find(|e| e.at == at)?;
+    debug_assert!(
+        e.origin.load(std::sync::atomic::Ordering::Acquire),
+        "a parameter scope entered on a thread that outlived the scope it copies"
+    );
+    Some(e.id)
 }
 
 /// A base forcing's id, the generation of the kept values, and that forcing
@@ -6860,6 +6892,19 @@ fn find_node<'v>(v: &'v Value, id: &str) -> Option<&'v Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "outlived the scope it copies")]
+    fn a_parameter_context_entered_after_its_scope_ended_is_caught() {
+        let p = vec![1.0, 2.0];
+        let scope = ParamScope::enter(&p);
+        let context = ParamScope::context();
+        drop(scope);
+        // As on a thread that outlived the scope: the copy is still there.
+        let _entered = context.enter();
+        PARAMS.with(|c| param_scope(&c.borrow(), &p));
+    }
 
     #[test]
     fn parameter_scopes_name_a_vector_only_while_held() {

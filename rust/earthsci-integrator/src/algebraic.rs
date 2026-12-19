@@ -1338,6 +1338,8 @@ impl Team<'_> {
         let sets = &self.team.sets;
         let f = &f;
         let profile = crate::profile::context();
+        // D260: the parts' threads end with this `std::thread::scope`,
+        // inside the caller's parameter scopes.
         let params = crate::planned::ParamScope::context();
         std::thread::scope(|s| {
             let handles: Vec<_> = parts
