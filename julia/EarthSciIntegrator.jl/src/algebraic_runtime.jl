@@ -696,10 +696,12 @@ fallback shift used in `σ`. Returns `nothing` when a block remains singular.
 Shifted block solves can take a zero step
 on a block with an exactly zero RHS.
 """
-function _linsolve(A::AbstractDict, σ, held, b, B::SolveBlocks, pivot::Bool; skip_zero_rhs = false, fallback = ())
-    Ms = _block_matrices(A, σ, held, B)
+function _linsolve(A::AbstractDict, σ, held, b, B::SolveBlocks, pivot::Bool; skip_zero_rhs = false, fallback = (), on = nothing)
+    Ms = _block_matrices(A, σ, held, B, on)
     x = zeros(length(b))
     for (k, P) in enumerate(B.blocks)
+        # D256: a block that has converged takes no step.
+        on === nothing || on[k] || continue
         skip_zero_rhs && all(i -> iszero(b[i]), P) && continue
         M = Ms[k]
         shift = get(fallback, k, 0.0)
@@ -723,15 +725,18 @@ end
 _sig(σ::Number, i) = σ
 _sig(σ::AbstractVector, i) = σ[i]
 
-"""The matrix `σI − A`, with the rows `held` replaced by the identity's, block by block (`B`)."""
-function _block_matrices(A::AbstractDict, σ, held, B::SolveBlocks)
-    Ms = [zeros(length(P), length(P)) for P in B.blocks]
+"""The matrix `σI − A`, with the rows `held` replaced by the identity's, block by block (`B`); with a mask `on`, the blocks it selects only (D256)."""
+function _block_matrices(A::AbstractDict, σ, held, B::SolveBlocks, on = nothing)
+    is_on(k) = on === nothing || on[k]
+    Ms = [is_on(k) ? zeros(length(P), length(P)) : zeros(0, 0) for (k, P) in enumerate(B.blocks)]
     for ((r, c), v) in A
         (kr, ir), (kc, ic) = B.of[r], B.of[c]
         kr == kc || throw(ConfigError("solve: the Jacobian couples unknowns $r and $c of two blocks of the plan's block structure"))
+        is_on(kr) || continue
         Ms[kr][ir, ic] -= v
     end
     for (k, P) in enumerate(B.blocks)
+        is_on(k) || continue
         M = Ms[k]
         for (i, q) in enumerate(P)
             M[i, i] += _sig(σ, q)
@@ -1093,6 +1098,14 @@ function _rel_met(o, oprev, tol, (stride, count)::Tuple{Int, Int})
 end
 
 """
+Whether `m` converges block by block (spec/methods.md §15.2, D256): `newton`
+or `ptc` with `step_scope` `block`, a direct solve of the blocks (no Krylov
+step) and the residual test alone.
+"""
+converges_per_block(m::SolveMethod) =
+    m.per_block && m.kind in (:newton, :ptc) && !m.inexact && m.gmres === nothing && m.relchange == 0
+
+"""
 One attempt of a solve from `z0` (§15.2–§15.5); `ω` the under-relaxation,
 `p` the parameters (possibly scaled). With `converged.rel_change` the
 attempt converges when every criterion given is met; the change is measured
@@ -1152,8 +1165,20 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
     chord = m.chord && m.kind === :newton
     kept = nothing
     fresh = true
+    # D256: under `step_scope` `block` each block converges on its own: it
+    # stops when its own residual norm meets the test, keeps its iterate and
+    # takes no further Jacobian, linear solve or trial. `on` is the mask of
+    # the blocks still iterating; under `chord` each block decides on its own
+    # when to form a new Jacobian. A block's residual reads its own unknowns
+    # only, so a whole evaluation gives each block its own values and `g`
+    # keeps those of the stopped blocks.
+    blockwise = converges_per_block(m) && ng > 1
+    gconv(z, g) = gmax(_R(z, g ./ d, l, h))
+    on = blockwise ? gconv(z, g) .> m.tol : trues(ng)
+    fresh_b = trues(ng)
     for k in 1:m.maxiter
         _profile_solve_count(:iterations)
+        blockwise && _profile_solve_count(:blocks_iterated, count(on))
         # underrelax_frozen (D139): the picard step solves the frozen system
         # at Ō_k = ω O(z_k) + (1 − ω) Ō_{k−1} (Ō_1 = O(z_1)), its residual
         # G + (J(Ō_k) − J(O)) z, exact when the residual is affine in the
@@ -1181,6 +1206,22 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
             end
             gk = g .+ d .* sh
             rk = _R(z, gk, l, h)
+        elseif blockwise
+            # D256: the Jacobian rows of the blocks still iterating that form
+            # one; every other block keeps its rows, which no step reads once
+            # it has converged.
+            need = Bool[on[b] && (!chord || fresh_b[b]) for b in 1:ng]
+            if any(need)
+                _profile_solve_count(:jacobians)
+                formed = residual_jacobian(ops, dofs, u, z, p, t)
+                all_ = kept === nothing ? Dict{Tuple{Int, Int}, Float64}() : kept
+                filter!(e -> !need[grp[e[1][1]]], all_)
+                for (rc, v) in formed
+                    need[grp[rc[1]]] && (all_[rc] = v * d[rc[1]])
+                end
+                kept = all_
+            end
+            A = copy(kept)
         elseif chord && !fresh
             # A copy: a Krylov step removes the held rows' entries from A.
             A = copy(kept)
@@ -1193,7 +1234,7 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
                 A = residual_jacobian(ops, dofs, u, z, p, t)
             end
         end
-        if !chord || fresh
+        if !blockwise && (!chord || fresh)
             for (rc, v) in A
                 A[rc] = v * d[rc[1]]
             end
@@ -1205,7 +1246,8 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
             b = copy(g)
             b[held] .= 0.0
             σ = m.per_block ? Float64[1 / δ[grp[i]] for i in eachindex(z)] : 1 / δ[1]
-            s = m.gmres === nothing ? _linsolve(A, σ, held, b, B, m.pivot) : _gmres(A, σ, held, b, m.gmres, m.gmres.rtol)
+            mask = blockwise ? on : nothing
+            s = m.gmres === nothing ? _linsolve(A, σ, held, b, B, m.pivot; on = mask) : _gmres(A, σ, held, b, m.gmres, m.gmres.rtol)
             s === nothing && return z, false, k
             # A step that is not finite (a NaN or infinite Jacobian entry)
             # fails the attempt (§15.7).
@@ -1215,12 +1257,18 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
             s[held] .= 0.0
             znew = _proj(z .+ ω .* s, l, h)
             gnew = G(znew)
+            if blockwise
+                # D256: a stopped block keeps its values.
+                kept_g = .!on[grp]
+                gnew[kept_g] .= g[kept_g]
+            end
             rnew = _R(znew, gnew, l, h)
             nnew = _ninf(rnew)
             isfinite(nnew) || return z, false, k
             # Each group's step grows with its own residual (D172).
             go, gn = gmax(r), gmax(rnew)
             for k in 1:ng
+                on[k] || continue
                 # Keep the shift for a zero-residual block while other blocks iterate.
                 m.per_block && isinf(m.growth) && gn[k] == 0 && continue
                 δ[k] *= gn[k] == 0 ? m.growth : min(m.growth, go[k] / gn[k])
@@ -1246,8 +1294,9 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
                 m.gmres === nothing ? nothing : m.gmres.rtol
             end
             skip_zero_rhs = m.block && m.shift !== nothing
+            mask = blockwise ? on : nothing
             s = if η === nothing
-                _linsolve(A, σ, held, b, B, m.pivot; skip_zero_rhs, fallback)
+                _linsolve(A, σ, held, b, B, m.pivot; skip_zero_rhs, fallback, on = mask)
             else
                 rhs = _held_krylov_rhs!(A, held, b)
                 all(isfinite, rhs) || return z, false, k
@@ -1265,7 +1314,8 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
             α = ones(ng)
             if m.linesearch === :backtracking
                 φ = half_sq(r)
-                done = falses(ng)
+                # D256: a block that has converged takes no trial.
+                done = .!on
                 step = s
                 trials = 11
                 for j in 0:(2 * trials - 1)
@@ -1279,7 +1329,7 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
                             end
                         end
                         retry || break
-                        shifted = _linsolve(A, σ, held, b, B, m.pivot; skip_zero_rhs)
+                        shifted = _linsolve(A, σ, held, b, B, m.pivot; skip_zero_rhs, on = mask)
                         shifted !== nothing && all(isfinite, shifted) || break
                         shifted[held] .= b[held]
                         shifted .*= ω
@@ -1289,7 +1339,12 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
                     end
                     a = 2.0^-(j % trials)
                     zt = _proj(Float64[z[i] + (done[grp[i]] ? α[grp[i]] : a) * step[i] for i in eachindex(z)], l, h)
-                    pt = half_sq(_R(zt, G(zt), l, h))
+                    gt = G(zt)
+                    if blockwise
+                        decided = done[grp]
+                        gt[decided] .= g[decided]
+                    end
+                    pt = half_sq(_R(zt, gt, l, h))
                     for k in 1:ng
                         if !done[k] && pt[k] <= (1 - 1.0e-4 * a) * φ[k]
                             α[k] = a
@@ -1305,8 +1360,15 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
                 α[.!done] .= 2.0^-10
             end
             z = _proj(Float64[z[i] + α[grp[i]] * s[i] for i in eachindex(z)], l, h)
+            nb_prev = blockwise ? gmax(r) : nothing
             # D245: at the last trial's iterate, that trial's G.
-            g = G(z)
+            gz = G(z)
+            if blockwise
+                # D256: a stopped block keeps its values.
+                stopped = .!on[grp]
+                gz[stopped] .= g[stopped]
+            end
+            g = gz
             r = _R(z, g, l, h)
             n_prev = n
             n = _ninf(r)
@@ -1314,12 +1376,29 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
             # D220: a new Jacobian after a cut step, a residual that did not
             # halve, or a change of the rows held at bounds (the free rows'
             # submatrix of the kept Jacobian can be singular there).
-            fresh = chord && (
-                any(!=(1.0), α) || !(n <= CHORD_RATE * n_prev) ||
-                    any(i -> held[i] != (z[i] + g[i] <= l[i] || z[i] + g[i] >= h[i]), eachindex(z))
-            )
+            if blockwise
+                # D256: each block's own step length, contraction and held rows.
+                nb = gmax(r)
+                moved = falses(ng)
+                for i in eachindex(z)
+                    held[i] != (z[i] + g[i] <= l[i] || z[i] + g[i] >= h[i]) && (moved[grp[i]] = true)
+                end
+                for b in 1:ng
+                    fresh_b[b] = chord && on[b] && (α[b] != 1.0 || nb[b] > CHORD_RATE * nb_prev[b] || moved[b])
+                end
+            else
+                fresh = chord && (
+                    any(!=(1.0), α) || !(n <= CHORD_RATE * n_prev) ||
+                        any(i -> held[i] != (z[i] + g[i] <= l[i] || z[i] + g[i] >= h[i]), eachindex(z))
+                )
+            end
         end
-        if m.relchange == 0
+        if blockwise
+            # D256: each block's own test; the attempt converges when every
+            # block has.
+            on .&= gconv(z, g) .> m.tol
+            any(on) || return z, true, k
+        elseif m.relchange == 0
             conv(z, g) <= m.tol && return z, true, k
         else
             onew = O(z)

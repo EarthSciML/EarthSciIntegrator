@@ -1737,3 +1737,123 @@ fn relax_recovers_from_combined_residual_faults() {
         }
     }
 }
+
+/// `section_blocks`' solution (spec/toy-problems.md §1.9 in each of three
+/// sections of each of two cells): `w[cell, sec]`, then `s[cell, sec,
+/// salt]`, column-major.
+fn section_blocks_solution() -> (Vec<f64>, Vec<f64>) {
+    let t1 = [[2.0, 3.0, 0.4, 0.2], [0.5, 4.0, 1.5, 5.0]];
+    let t2 = [[1.0, 1.0, 1.0, 0.3], [1.0, 2.0, 0.5, 1.0]];
+    let (mut w, mut s) = (vec![0.0; 8], vec![0.0; 16]);
+    for q in 0..4 {
+        for c in 0..2 {
+            let (a, b) = (t1[c][q], t2[c][q]);
+            if a > b {
+                w[c + 2 * q] = b;
+                s[c + 2 * q] = a - b;
+            } else {
+                w[c + 2 * q] = (a + b) / 2.0;
+            }
+        }
+    }
+    (w, s)
+}
+
+/// D256: the planner's blocks are one per cell and section (the cell axes go
+/// on with `sec`, along which nothing couples), and every case reaches the
+/// solution.
+#[test]
+fn section_blocks() {
+    let (w, s) = section_blocks_solution();
+    for case in ["newton_block", "newton_global", "ptc_block"] {
+        let (run, lp) = run_case("section_blocks", case);
+        assert!(close(&at_end(&run, &lp, "Phase.w"), &w, 1e-10), "{case}");
+        assert!(close(&at_end(&run, &lp, "Phase.s"), &s, 1e-10), "{case}");
+        let spec = spec_of(
+            "section_blocks",
+            case,
+            &format!("section_blocks_{case}"),
+            |_| {},
+        );
+        let info = &spec.schedule.solves[0].info;
+        assert_eq!(info.blocks.as_ref().map(Vec::len), Some(8), "{case}");
+        assert!(info.blocks.as_ref().unwrap().iter().all(|b| b.len() == 3));
+        let bc = info.block_cells.as_ref().expect("the blocks' cells");
+        assert_eq!(&bc.sets[..], &["cell".to_string(), "sec".to_string()]);
+        // The documents are evaluated at the blocks' cells only where the
+        // node converges per block.
+        assert_eq!(bc.evaluable, case != "newton_global", "{case}");
+    }
+}
+
+/// D256: under `step_scope: "block"` a block's iterates do not depend on the
+/// other blocks: changing another section's totals leaves the bits of
+/// section (1, 1) unchanged, and evaluating the documents at the cells of
+/// the blocks still iterating gives the bits of whole-domain evaluation.
+#[test]
+fn section_blocks_converge_on_their_own() {
+    for (case, chord) in [
+        ("newton_block", false),
+        ("newton_block", true),
+        ("ptc_block", false),
+    ] {
+        let run = |name: &str, t1: f64| {
+            let config = variant_config("section_blocks", case, name, |model, c| {
+                if chord {
+                    c["schedule"]["method"]["newton"]["chord"] = json!(true);
+                }
+                if t1 != 0.0 {
+                    // T1[2, 4]
+                    model["models"]["Phase"]["variables"]["T1"]["default"][1][3] = json!(t1);
+                }
+            });
+            let lp = plan_config(&config, &config.with_file_name("plan"));
+            let spec =
+                RunSpec::<f64>::with_problem(lp.problem, &lp.run_config, lp.tspan, None).unwrap();
+            let s = &spec.schedule.solves[0];
+            let p = spec.problem.p.clone();
+            let u0 = spec.u0();
+            let r = Residual {
+                ops: &s.ops,
+                dofs: &s.info.dofs,
+                u: &u0,
+                t: 0.0,
+                team: None,
+            };
+            let cells = run_solve(
+                &r, &s.info, &p, &s.pnames, &s.method, &s.initial, &s.initial, "x",
+            )
+            .unwrap();
+            let mut whole_info = s.info.clone();
+            whole_info.block_cells = None;
+            let whole = run_solve(
+                &r,
+                &whole_info,
+                &p,
+                &s.pnames,
+                &s.method,
+                &s.initial,
+                &s.initial,
+                "x",
+            )
+            .unwrap();
+            let bits = |z: &[f64]| z.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+            assert_eq!(bits(&cells.z), bits(&whole.z), "{case}");
+            assert_eq!(cells.iterations, whole.iterations, "{case}");
+            assert!(cells.ok, "{case}");
+            (cells.z, s.info.blocks.clone().expect("blocks"))
+        };
+        let (a, blocks) = run(&format!("section_blocks_own_{case}_{chord}_a"), 0.0);
+        let (b, _) = run(&format!("section_blocks_own_{case}_{chord}_b"), 9.0);
+        // The blocks in column-major order of their cells: the first is
+        // cell 1, section 1, the last cell 2, section 4.
+        assert_eq!(blocks.len(), 8);
+        for &i in &blocks[0] {
+            assert_eq!(a[i].to_bits(), b[i].to_bits(), "{case}: position {i}");
+        }
+        assert!(
+            blocks[7].iter().any(|&i| a[i].to_bits() != b[i].to_bits()),
+            "{case}"
+        );
+    }
+}

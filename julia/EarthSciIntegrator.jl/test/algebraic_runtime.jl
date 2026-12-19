@@ -323,6 +323,41 @@ end
         @test iters["newton_block"] == 6
         @test iters["ptc_block"] == 70
     end
+    @testset "section_blocks: blocks as small as the coupling, each converging on its own (D256)" begin
+        # w[cell, sec], s[cell, sec, salt], column-major.
+        T1 = [2.0 3.0 0.4 0.2; 0.5 4.0 1.5 5.0]
+        T2 = [1.0 1.0 1.0 0.3; 1.0 2.0 0.5 1.0]
+        w = [T1[c, q] > T2[c, q] ? T2[c, q] : (T1[c, q] + T2[c, q]) / 2 for c in 1:2, q in 1:4]
+        s = zeros(2, 4, 2)
+        for c in 1:2, q in 1:4
+            T1[c, q] > T2[c, q] && (s[c, q, 1] = T1[c, q] - T2[c, q])
+        end
+        for case in ("newton_block", "newton_global", "ptc_block")
+            run, pp = _run_case("section_blocks", case)
+            @test isapprox(_end(run, pp, "Phase.w"), vec(w); atol = 1.0e-10)
+            @test isapprox(_end(run, pp, "Phase.s"), vec(s); atol = 1.0e-10)
+        end
+        # Under step_scope block, changing T1[2, 4] leaves section (1, 1)'s
+        # bits unchanged.
+        fixture = joinpath(PFIX, "section_blocks")
+        for case in ("newton_block", "ptc_block")
+            ends = map((nothing, 9.0)) do t1
+                model = JSON.parsefile(joinpath(fixture, "model.esm"))
+                t1 === nothing || (model["models"]["Phase"]["variables"]["T1"]["default"][2][4] = t1)
+                dir, out = mktempdir(), mktempdir()
+                write(joinpath(dir, "model.esm"), JSON.json(model))
+                cp(joinpath(fixture, "$case.run.json"), joinpath(dir, "$case.run.json"))
+                AR.write_plan(AR.plan(joinpath(dir, "$case.run.json")), out)
+                run, pp = AR.build_plan_run(out)
+                AR.forward!(run; history = true)
+                (_end(run, pp, "Phase.w"), _end(run, pp, "Phase.s"))
+            end
+            (wa, sa), (wb, sb) = ends
+            @test wa[1] === wb[1]
+            @test sa[1] === sb[1] && sa[9] === sb[9]
+            @test wa[8] != wb[8]
+        end
+    end
     @testset "box_relax: MOSAIC's relaxation (D173)" begin
         # Cell 2 snaps to 0 on the first pass, cell 3 stops when its solid
         # passes 98% of its total (pass 4), cell 1 when its measure is within

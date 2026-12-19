@@ -1324,24 +1324,32 @@ impl Document {
     /// there is a scope and this document has a cell program over them.
     fn scope_cells(&self) -> Option<(Arc<ScopeCells>, Arc<[i32]>)> {
         let (sets, cells) = cell_scope()?;
+        self.cells_over(&sets).map(|c| (c, cells))
+    }
+
+    /// Whether the document has an evaluation at cells of `sets` (built
+    /// here when it is not yet, as inside a [`CellScope`] of the sets).
+    pub(crate) fn has_cells_over(&self, sets: &[String]) -> bool {
+        self.cells_over(sets).is_some()
+    }
+
+    /// The document's cell program over `sets`, built once.
+    fn cells_over(&self, sets: &[String]) -> Option<Arc<ScopeCells>> {
         let mut built = self.at_cells.lock().expect("cell programs");
         if let Some((_, c)) = built.iter().find(|(s, _)| s[..] == sets[..]) {
-            return c.clone().map(|c| (c, cells));
+            return c.clone();
         }
-        let c = self
-            .prog
-            .cell_program(&sets, SCOPE_CELL_CAPACITY)
-            .map(|cp| {
-                Arc::new(ScopeCells {
-                    cp,
-                    pool: Mutex::new(Vec::new()),
-                    sets: sets.to_vec(),
-                    writes: Mutex::new(HashMap::new()),
-                    lanes: std::sync::OnceLock::new(),
-                })
-            });
+        let c = self.prog.cell_program(sets, SCOPE_CELL_CAPACITY).map(|cp| {
+            Arc::new(ScopeCells {
+                cp,
+                pool: Mutex::new(Vec::new()),
+                sets: sets.to_vec(),
+                writes: Mutex::new(HashMap::new()),
+                lanes: std::sync::OnceLock::new(),
+            })
+        });
         built.push((sets.to_vec(), c.clone()));
-        c.map(|c| (c, cells))
+        c
     }
 
     /// Inside a [`CellScope`] where this document is evaluated at the
@@ -2378,6 +2386,18 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
     }
     fn cell_axes(&self) -> Option<Option<Vec<String>>> {
         self.cell_axes.clone()
+    }
+    fn evaluates_at_cells(&self, sets: &[String]) -> bool {
+        // D256: the residual (right-hand-side) and Jacobian documents, as
+        // a solve evaluates them; a document with held inputs or switching
+        // surfaces is evaluated over the whole domain.
+        self.held.is_none()
+            && self.switching.is_none()
+            && self.rhs.has_cells_over(sets)
+            && self
+                .jacobian
+                .as_ref()
+                .is_none_or(|j| j.has_cells_over(sets))
     }
     fn cells_over(&self, dofs: &[usize], axes: &[String]) -> Option<Vec<usize>> {
         // §8.3, D179: every state variable at `dofs` holding each cell axis
@@ -3785,6 +3805,7 @@ fn load_plan_from<T: Scalar>(
             vjp: vec![],
             fvjp: vec![],
             relax_cells: None,
+            block_cells: None,
             elems: None,
         };
         let frozen_names: Vec<&str> = entry["frozen"]
@@ -3893,8 +3914,12 @@ fn load_plan_from<T: Scalar>(
                 info.fvjp.push(pr);
             }
         }
-        info.blocks = solve_blocks(&b.name, entry, &m.dofs, &doc, &info.names)
+        let blocks = solve_blocks(&b.name, entry, &m.dofs, &doc, &info.names)
             .map_err(|e| refuse(&b.name, &b.rhs_path, format!("its block structure: {e}")))?;
+        (info.blocks, info.block_cells) = match blocks {
+            Some((bs, cells)) => (Some(bs), cells),
+            None => (None, None),
+        };
         files.forget(&b.rhs_path);
         info.doc = Some(doc);
         algebraic.insert(b.name.clone(), info);
@@ -6017,7 +6042,7 @@ fn solve_blocks(
     dofs: &Dofs,
     doc: &Value,
     names: &[String],
-) -> Result<Option<Vec<Vec<usize>>>, String> {
+) -> Result<Option<SolveBlocks>, String> {
     let _ = name;
     let blk = &entry["structure"]["block"];
     if blk.is_null() {
@@ -6106,12 +6131,25 @@ fn solve_blocks(
     if k != names.len() {
         return Err("the unknowns are not those of the plan entry".into());
     }
+    // Each block's cell on the cell axes, in their order (D256).
+    let cells = cell_axes.map(|ax| crate::algebraic::BlockCells {
+        sets: Arc::from(ax),
+        cells: groups
+            .keys()
+            .map(|k| k.iter().rev().map(|&i| i as i32).collect())
+            .collect(),
+        evaluable: false,
+    });
     let out: Vec<Vec<usize>> = groups.into_values().collect();
     if out.iter().any(|g| g.contains(&usize::MAX)) {
         return Err("a cell lacks an element of its block".into());
     }
-    Ok(Some(out))
+    Ok(Some((out, cells)))
 }
+
+/// A solve's blocks ([`solve_blocks`]) and, for a `cell_block` structure,
+/// their cells.
+type SolveBlocks = (Vec<Vec<usize>>, Option<crate::algebraic::BlockCells>);
 
 /// One operator from its plan entry and documents (§8.2, §8.3). `ncells` is
 /// the number of cells of the states' one shape, when they share one.
