@@ -45,9 +45,12 @@ run with that key (it is reentrant across workspaces).
 """
 function lane_program(d::PlanDocument, sets::Vector{String}, capacity::Int)
     key = (d.path, bytes2hex(sha256(read(d.path))), pass_switch_text(d.builds.switches), capacity)
-    return lock(_LANE_LOCK) do
+    lp = lock(_LANE_LOCK) do
         get!(() -> EarthSciAST.lanes(d.prog, :cells, sets; chunk = capacity), _LANE_PROGRAMS, key)
     end
+    # One of the plan's builds: its pass records are the lane build's (D249).
+    note_build!(d.builds, plan_relpath(d.path) * " (lanes)", lp)
+    return lp
 end
 
 """A workspace of a [`LaneDoc`](@ref): EarthSciAST's, and the lane buffers of one call."""

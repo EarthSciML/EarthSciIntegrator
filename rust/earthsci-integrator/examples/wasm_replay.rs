@@ -141,7 +141,8 @@ pub unsafe extern "C" fn esi_load(options: *mut u8, options_len: usize) -> i32 {
                 .as_str()
                 .ok_or("passes: expected a string of pass switches")?;
             data.passes =
-                earthsci_ast::PassSwitches::parse(text).map_err(|e| format!("passes: {e}"))?;
+                earthsci_integrator::passes::parse_switches(text, earthsci_ast::Compiler::Native)
+                    .map_err(|e| format!("passes: {e}"))?;
             if matches!(data.passes.is_on("projection_pushdown"), Ok(true)) {
                 return Err("passes: projection_pushdown=on is unavailable on WebAssembly".into());
             }

@@ -117,7 +117,7 @@ function initial_with_defaults(s::PlanServer, defaults::AbstractDict)
     # Built as the plan's documents are (`build_plan_document`).
     prob = build_problem(
         s.pp.builds, flat, s.run.tspan; fill = NaN, compiler = :native, program_build = true,
-        runtime_array_parameters = true
+        runtime_array_parameters = true, label = "initial state"
     )
     return initial_state_in_layout(prob.u0, prob.var_map, s.pp.layout) do n
         throw(ConfigError("$(basename(s.initial_path)) with the run's defaults has no state element $n"))

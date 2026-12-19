@@ -7,59 +7,102 @@
 # (the keyword `passes` of `plan_problem`, `build_plan_run` and `serve_plan`,
 # `tools/run_plan.jl --passes`), never a key of the plan or the run config,
 # and every EarthSciAST Problem the runtime builds from the plan is built by
-# `build_problem`, which sets them and tallies the passes each Problem's
-# compiler report says ran. No other runtime code calls `esm_problem` (the
-# test `pass_switches.jl` checks), so a new place that builds a document
+# `build_problem`, which sets them. No other runtime code calls `esm_problem`
+# (the test `pass_switches.jl` checks), so a new place that builds a document
 # cannot leave the switches out.
+#
+# These are not the planner's passes (`kept_observeds`, ...), which the run
+# config's `passes` switches (spec/run-config.md §7.6) and which have already
+# run when a plan is loaded: `pass_switches` refuses a planner pass's name,
+# saying where it is switched, and the planner refuses one of these in the run
+# config.
+#
+# `PassBuilds` keeps what every build of the plan did: each program built from
+# a derived document (and each lane program cut from one), and each Problem
+# built for no program (an initial state, the model's data). Their pass records
+# (`EarthSciAST.pass_records`) are read when asked: `pass_builds` lists them and
+# `pass_summary` adds them up.
 
 """
     PassBuilds(passes = nothing)
 
 How the runtime builds every EarthSciAST Problem of one plan: the run's
-optimization-pass switches (`passes`: a dictionary or named tuple of
-`name => Bool`, a vector of pairs, or the text `"cadence_tiers=off,interning=off"`;
-`nothing`, every pass at its default) and the tally of what the builds' passes
-did, which [`pass_summary`](@ref) reads. The names are this binding's
-(`EarthSciAST.optimization_passes()`); EarthSciAST refuses one it does not
-know when the first document is built, and the load fails with its reason.
+optimization-pass switches (`passes`, any form [`pass_switches`](@ref) takes;
+`nothing`, every pass at its default) and the builds made with them, whose pass
+records [`pass_builds`](@ref) and [`pass_summary`](@ref) read.
 """
-mutable struct PassBuilds
-    const switches::Dict{String, Bool}
-    const lock::ReentrantLock
-    # The Problems built, and per pass and backend the documents it ran for
-    # and its fired counts, in the order first reported.
-    documents::Int
-    const rows::Vector{Any}
+struct PassBuilds
+    switches::Dict{String, Bool}
+    lock::ReentrantLock
+    # Each build, in the order built: its label and the Problem or program.
+    built::Vector{Pair{String, Any}}
+    # The objects in `built`, so that a build noted twice (a cached document
+    # credited again) counts once.
+    seen::IdDict{Any, Nothing}
 end
 
-PassBuilds(passes = nothing) = PassBuilds(pass_switches(passes), ReentrantLock(), 0, Any[])
+PassBuilds(passes = nothing) = PassBuilds(pass_switches(passes), ReentrantLock(), Pair{String, Any}[], IdDict{Any, Nothing}())
+
+"""The backends whose passes run for the programs this runtime builds: every plan document is built `:native`."""
+const PLAN_BACKENDS = (:native,)
 
 """
     pass_switches(passes) -> Dict{String, Bool}
 
-The switches `passes` as a dictionary, in any form EarthSciAST's `passes`
-keyword takes. Only the form is checked here; the names are EarthSciAST's to
-refuse.
+The switches `passes` (a dictionary or named tuple of `name => Bool`, a vector
+of pairs, or the text `"cadence_tiers=off,interning=off"`; `nothing`, none),
+checked before anything is built (D249). Refused, as a [`ConfigError`](@ref)
+that says why: a pass of the planner (switched in the run config's `passes`,
+spec/run-config.md §7.6), a name EarthSciAST does not know or a switch that is
+not on or off (`EarthSciAST.pass_switches`), and a backend pass of a backend
+the plan's programs are not built by.
 """
 pass_switches(::Nothing) = Dict{String, Bool}()
-pass_switches(d::AbstractDict) = Dict{String, Bool}(String(string(k)) => _switch_value(k, v) for (k, v) in d)
-pass_switches(nt::NamedTuple) = pass_switches(Dict(pairs(nt)))
-pass_switches(v::AbstractVector) = pass_switches(Dict(v))
-function pass_switches(text::AbstractString)
-    out = Dict{String, Bool}()
-    for part in split(text, ',')
-        part = strip(part)
-        isempty(part) && continue
-        kv = split(part, '='; limit = 2)
-        v = length(kv) == 2 ? strip(kv[2]) : ""
-        on = v in ("on", "true", "1") ? true : v in ("off", "false", "0") ? false :
-            throw(ConfigError("passes: `$part` is not a pass switch; write `name=on` or `name=off`"))
-        out[String(strip(kv[1]))] = on
+pass_switches(nt::NamedTuple) = pass_switches(collect(pairs(nt)))
+pass_switches(d::AbstractDict) = pass_switches(collect(d))
+function pass_switches(passes::Union{AbstractString, AbstractVector})
+    names = passes isa AbstractString ?
+        [String(strip(first(split(p, '='; limit = 2)))) for p in split(passes, ',')] :
+        [String(string(first(p))) for p in passes]
+    planner = planner_passes()
+    for n in names
+        n in planner && throw(
+            ConfigError(
+                "passes: `$n` is a pass of the planner, not of EarthSciAST: switch it in the run config's " *
+                    "`passes` (spec/run-config.md §7.6) and plan again; a plan holds its result. The run-time " *
+                    "switches are EarthSciAST's passes: " * join((p.name for p in EarthSciAST.optimization_passes()), ", ")
+            )
+        )
     end
-    return out
+    switches = try
+        EarthSciAST.pass_switches(passes)
+    catch e
+        e isa EarthSciAST.SimulateError || rethrow()
+        throw(ConfigError("passes: " * replace(e.msg, r"^esm_problem: passes: " => "")))
+    end
+    for (name, _) in switches
+        info = only(p for p in EarthSciAST.optimization_passes() if p.name == name)
+        info.level === :backend && isempty(intersect(info.backends, PLAN_BACKENDS)) && throw(
+            ConfigError(
+                "passes: `$name` is a pass of the $(join(info.backends, " and ")) backend, and this runtime " *
+                    "builds a plan's programs with the $(join(PLAN_BACKENDS, " and ")) compiler, which does not run it"
+            )
+        )
+    end
+    return switches
 end
-_switch_value(k, v::Bool) = v
-_switch_value(k, v) = throw(ConfigError("passes: the switch of pass `$k` is $(repr(v)), not a Bool"))
+
+"""
+    planner_passes() -> Vector{String}
+
+The planner's optimization passes, which the run config's `passes` switches
+(spec/run-config.md §7.6), in the run-config schema's order. They are not
+EarthSciAST's optimization passes, which a runtime switches at run time.
+"""
+function planner_passes()
+    passes = get(run_config_schema()["properties"], "passes", Dict())
+    return collect(String, keys(get(passes, "properties", Dict())))
+end
 
 """
     pass_switch_text(switches) -> String
@@ -70,56 +113,79 @@ cache key carry.
 pass_switch_text(s::AbstractDict) = join(("$k=$(v ? "on" : "off")" for (k, v) in sort!(collect(s); by = first)), ",")
 
 """
-    build_problem(b::PassBuilds, input, tspan; fill = nothing, kwargs...) -> EsmProblem
+    build_problem(b::PassBuilds, input, tspan; fill = nothing, label = "initial state", note = true, kwargs...) -> EsmProblem
 
 EarthSciAST's Problem of `input` (`esm_problem(input, tspan; kwargs...)`, or
 with `fill` the planner's `esm_problem_unset_initial(input, tspan, fill;
-kwargs...)`, D229) with the run's pass switches, its pass records added to
-the tally of `b`. The one place the runtime builds a Problem (D249).
+kwargs...)`, D229) with the run's pass switches. The one place the runtime
+builds a Problem (D249). With `note`, it is one of the plan's builds, named
+`label`; a caller that builds a program of it notes the program instead
+([`note_build!`](@ref)).
 """
-function build_problem(b::PassBuilds, input, tspan; fill = nothing, kwargs...)
+function build_problem(b::PassBuilds, input, tspan; fill = nothing, label::AbstractString = "initial state", note::Bool = true, kwargs...)
     prob = fill === nothing ?
         EarthSciAST.esm_problem(input, tspan; passes = b.switches, kwargs...) :
         esm_problem_unset_initial(input, tspan, fill; passes = b.switches, kwargs...)
-    _tally!(b, EarthSciAST.compiler_report(prob).passes)
+    note && note_build!(b, label, prob)
     return prob
 end
 
-function _tally!(b::PassBuilds, records)
+"""
+    note_build!(b::PassBuilds, label, x)
+
+Count the Problem or program `x` among the plan's builds, named `label` (a
+document's path in the plan); a build noted before counts once.
+"""
+function note_build!(b::PassBuilds, label::AbstractString, x)
     lock(b.lock) do
-        b.documents += 1
-        for r in records
-            k = findfirst(x -> x.name == r.name && x.backend === r.backend, b.rows)
-            if k === nothing
-                push!(b.rows, (; r.name, r.level, r.backend, documents = Ref(0), fired = Ref(0)))
-                k = length(b.rows)
-            end
-            row = b.rows[k]
-            r.ran && (row.documents[] += 1)
-            row.fired[] += r.fired
-        end
+        haskey(b.seen, x) && return nothing
+        b.seen[x] = nothing
+        push!(b.built, String(label) => x)
+        return nothing
     end
     return nothing
 end
 
 """
+    pass_builds(b::PassBuilds) -> Vector
+    pass_builds(pp::PlanProblem) -> Vector
+
+Every build of the plan so far, in the order built, as named tuples `(label,
+program, records)`: `label` the document's path in the plan (or what the build
+was for), `program` whether it is a program (rather than a Problem evaluated
+without one), and `records` its `EarthSciAST.PassRecord`s
+(`EarthSciAST.pass_records`: the document passes, then the backend passes of
+the build that made it), read now.
+"""
+function pass_builds(b::PassBuilds)
+    built = lock(() -> copy(b.built), b.lock)
+    return [
+        (; label, program = !(x isa EarthSciAST.EsmProblem), records = collect(EarthSciAST.pass_records(x)))
+            for (label, x) in built
+    ]
+end
+
+"""
     PassSummary
 
-The optimization passes over the Problems built for one plan (D249):
-`switches` (the run's, as text), `documents` (the Problems built: each derived
-document once, and each initial state built since), `measuring` (the passes
-that may change the last bits and are switched from their defaults: a run with
-any is a measuring run, whose results may differ from the plan's in the last
-bits) and `passes`, one named tuple per pass of EarthSciAST's registry, in its
-order, and per backend the builds reported it for: `name`, `level`, `backend`
-(`:native` or `:xla`; `nothing` for a document pass, or a pass no build
-reported), `on`, `default_on`, `may_change`, `documents` (the documents whose
-build ran it) and `fired` (its `fired` counts summed over them: how often it
-changed something, in the pass's own unit).
+The optimization passes over the programs and Problems built for one plan
+(D249): `switches` (the run's, as text), `builds` (each derived document's
+program once, each lane program cut from one, and each Problem built for no
+program: initial states, the model's data), `programs` (how many of those are
+programs), `measuring` (the passes that may change the last bits and are
+switched from their defaults: a run with any is a measuring run, whose results
+may differ from the plan's in the last bits) and `passes`, one named tuple per
+pass of EarthSciAST's registry, in its order, and per backend the builds
+reported it for: `name`, `level`, `backend` (`:native` or `:xla`; `nothing`
+for a document pass, or a pass no build reported), `on`, `default_on`,
+`may_change`, `builds` (the builds that ran it) and `fired` (its `fired`
+counts summed over them: how often it changed something, in the pass's own
+unit).
 """
 struct PassSummary
     switches::String
-    documents::Int
+    builds::Int
+    programs::Int
     measuring::Vector{String}
     passes::Vector{Any}
 end
@@ -128,51 +194,58 @@ end
     pass_summary(b::PassBuilds) -> PassSummary
     pass_summary(pp::PlanProblem) -> PassSummary
 
-What EarthSciAST's optimization passes did in the Problems built for a plan,
-under the run's switches (D249).
+What EarthSciAST's optimization passes did in the programs and Problems built
+for a plan, under the run's switches (D249).
 """
 function pass_summary(b::PassBuilds)
-    return lock(b.lock) do
-        rows = Any[]
-        for info in EarthSciAST.optimization_passes()
-            on = get(b.switches, info.name, info.default_on)
-            mine = [r for r in b.rows if r.name == info.name]
-            for r in (isempty(mine) ? [nothing] : mine)
-                push!(
-                    rows, (;
-                        name = info.name, level = info.level, backend = r === nothing ? nothing : r.backend,
-                        on, default_on = info.default_on, may_change = info.may_change,
-                        documents = r === nothing ? 0 : r.documents[], fired = r === nothing ? 0 : r.fired[],
-                    )
-                )
-            end
-        end
-        measuring = unique(String[r.name for r in rows if r.may_change === :last_bits && r.on != r.default_on])
-        PassSummary(pass_switch_text(b.switches), b.documents, measuring, rows)
+    builds = pass_builds(b)
+    totals = Dict{Tuple{String, Any}, Tuple{Int, Int}}()
+    for bd in builds, r in bd.records
+        n, f = get(totals, (r.name, r.backend), (0, 0))
+        totals[(r.name, r.backend)] = (n + r.ran, f + r.fired)
     end
+    rows = Any[]
+    for info in EarthSciAST.optimization_passes()
+        on = get(b.switches, info.name, info.default_on)
+        backends = sort!(Any[k[2] for k in keys(totals) if k[1] == info.name]; by = string)
+        for backend in (isempty(backends) ? Any[nothing] : backends)
+            n, f = get(totals, (info.name, backend), (0, 0))
+            push!(
+                rows, (;
+                    name = info.name, level = info.level, backend, on, default_on = info.default_on,
+                    may_change = info.may_change, builds = n, fired = f,
+                )
+            )
+        end
+    end
+    measuring = unique(String[r.name for r in rows if r.may_change === :last_bits && r.on != r.default_on])
+    return PassSummary(pass_switch_text(b.switches), length(builds), count(bd -> bd.program, builds), measuring, rows)
 end
 
 """The summary as a dictionary, the form a run's report carries (the Rust runtime's `PassSummary::to_json`)."""
 function pass_summary_dict(s::PassSummary)
     return OrderedDict(
-        "switches" => s.switches, "documents" => s.documents, "measuring" => s.measuring,
+        "switches" => s.switches, "builds" => s.builds, "programs" => s.programs, "measuring" => s.measuring,
         "passes" => [
             OrderedDict(
                 "name" => r.name, "level" => String(r.level),
                 "backend" => r.backend === nothing ? nothing : String(r.backend),
                 "on" => r.on, "default_on" => r.default_on, "may_change" => String(r.may_change),
-                "documents" => r.documents, "fired" => r.fired
+                "builds" => r.builds, "fired" => r.fired
             ) for r in s.passes
         ],
     )
 end
 
 function Base.show(io::IO, ::MIME"text/plain", s::PassSummary)
-    println(io, "optimization passes over $(s.documents) documents (switches: $(isempty(s.switches) ? "none" : s.switches))")
+    println(
+        io, "optimization passes over $(s.builds) builds, $(s.programs) of them programs " *
+            "(switches: $(isempty(s.switches) ? "none" : s.switches))"
+    )
     fmt(a, b, c, d, e, f) = println(io, "  ", rpad(a, 22), " ", rpad(b, 9), " ", rpad(c, 8), " ", rpad(d, 4), " ", lpad(e, 10), " ", lpad(f, 12))
-    fmt("pass", "level", "backend", "on", "documents", "changes")
+    fmt("pass", "level", "backend", "on", "builds", "changes")
     for r in s.passes
-        fmt(r.name, String(r.level), r.backend === nothing ? "-" : String(r.backend), r.on ? "on" : "off", string(r.documents), string(r.fired))
+        fmt(r.name, String(r.level), r.backend === nothing ? "-" : String(r.backend), r.on ? "on" : "off", string(r.builds), string(r.fired))
     end
     isempty(s.measuring) || println(
         io, "  a measuring run: $(join(s.measuring, ", ")) switched from the default, " *
@@ -186,8 +259,8 @@ end
 
 Say on `io` which pass switches the plan was loaded with, and that the run is
 a measuring run when a pass that may change the last bits is off its default
-(D249); with `summary`, the summary of the passes over the plan's documents
-([`pass_summary`](@ref)).
+(D249); with `summary`, the summary of the passes over the plan's builds so
+far ([`pass_summary`](@ref)).
 """
 function report_passes(io::IO, pp; summary::Bool = false)
     s = pass_summary(pp)

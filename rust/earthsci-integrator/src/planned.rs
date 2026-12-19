@@ -30,8 +30,8 @@ use crate::toy::ToyProblem;
 use crate::{Error, Scalar};
 use earthsci_ast::operator_refs::OperatorRegistry;
 use earthsci_ast::{
-    rhs_program_compiled, Compiler, ForcingSet, ProblemInput, ProblemOptions, RhsProgram,
-    RhsSelection, SlotKind, TermOrigin,
+    Compiler, ForcingSet, ProblemInput, ProblemOptions, RhsProgram, RhsSelection, SlotKind,
+    TermOrigin,
 };
 use earthsci_integrator_planner::numeric::{
     band_field, band_operators, band_scatter, CellProgram, CellScratch, Dofs, Forcing, Program,
@@ -54,48 +54,64 @@ const FROZEN_MODEL: &str = earthsci_integrator_planner::derived::FROZEN_COMPONEN
 
 /// Build an EarthSciAST program (§8.1): the document as a native problem,
 /// with the run's pass switches (D249), whose program the compiler of
-/// `builds` compiles (`native`, or `xla`). Shaped step inputs use the
+/// `builds` compiles (`native`, or `xla`), kept in the plan's pass tally as
+/// `label` (the document's path in the plan). Shaped step inputs use the
 /// program's runtime array parameter slots. `base_path` anchors the
 /// document's relative references, as the directory of the file it was
 /// read from.
 fn build_input(
+    label: &str,
     input: ProblemInput<'_>,
     tspan: (f64, f64),
     runtime_array_parameters: bool,
     base_path: Option<std::path::PathBuf>,
     builds: &Builds,
 ) -> Result<(earthsci_ast::EsmProblem, RhsProgram), String> {
-    let compiler = builds.compiler;
-    let prob = build_native_problem(input, tspan, runtime_array_parameters, base_path, builds)?;
-    let prog = rhs_program_compiled(&prob, compiler)
-        .map_err(|e| format!("EarthSciAST rhs_program ({}): {e}", compiler.as_str()))?;
-    Ok((prob, prog))
+    builds.program(
+        label,
+        input,
+        tspan,
+        native_options(runtime_array_parameters, base_path),
+        Some(f64::NAN),
+    )
 }
 
+/// [`build_input`]'s Problem without a program, for an initial state
+/// (`label` in the plan's pass tally).
 fn build_native_problem(
+    label: &str,
     input: ProblemInput<'_>,
     tspan: (f64, f64),
     runtime_array_parameters: bool,
     base_path: Option<std::path::PathBuf>,
     builds: &Builds,
 ) -> Result<earthsci_ast::EsmProblem, String> {
-    // An unknown the model gives no starting value starts from NaN: a run
-    // supplies it (D218, D229).
     builds
         .problem(
+            label,
             input,
             tspan,
-            || {
-                Ok(ProblemOptions {
-                    compiler: Some(Compiler::Native),
-                    runtime_array_parameters,
-                    base_path: base_path.clone(),
-                    ..Default::default()
-                })
-            },
+            native_options(runtime_array_parameters, base_path),
             Some(f64::NAN),
         )
         .map_err(|e| format!("EarthSciAST esm_problem: {e}"))
+}
+
+/// The options of a plan document's Problem: built `native` (its program is
+/// compiled by the run's compiler), and an unknown the model gives no
+/// starting value starts from NaN: a run supplies it (D218, D229).
+fn native_options(
+    runtime_array_parameters: bool,
+    base_path: Option<std::path::PathBuf>,
+) -> impl FnMut() -> Result<ProblemOptions, String> {
+    move || {
+        Ok(ProblemOptions {
+            compiler: Some(Compiler::Native),
+            runtime_array_parameters,
+            base_path: base_path.clone(),
+            ..Default::default()
+        })
+    }
 }
 
 /// Where a plan's files are read from: its directory, or the files
@@ -223,6 +239,7 @@ impl<'a> PlanDocs<'a> {
         match (kept, self.src) {
             (Some(doc), _) => self.build_json(&doc, rel, tspan),
             (None, PlanFiles::Dir(dir, arrays)) => build_input(
+                rel,
                 ProblemInput::Path(&dir.join(rel)),
                 tspan,
                 arrays,
@@ -247,6 +264,7 @@ impl<'a> PlanDocs<'a> {
             return self.build_json(&doc, rel, tspan).map(|(_, p)| (p, false));
         }
         if let Ok((_, prog)) = build_input(
+            rel,
             ProblemInput::Json(&doc),
             tspan,
             true,
@@ -296,6 +314,7 @@ impl<'a> PlanDocs<'a> {
         tspan: (f64, f64),
     ) -> Result<(earthsci_ast::EsmProblem, RhsProgram), String> {
         build_input(
+            rel,
             ProblemInput::Json(doc),
             tspan,
             self.src.array_inputs(),
@@ -3045,10 +3064,13 @@ pub struct LoadedPlan<T: Scalar> {
     /// The plan's initial state for other defaults (D218). The plan loaders
     /// populate it for plans from disk or memory.
     pub initial: Option<InitialStates>,
-    /// What EarthSciAST's optimization passes did in the Problems built for
-    /// the plan, under the switches of [`DataOptions::passes`] (D249):
-    /// [`PassTally::summary`]. Initial states built later
-    /// ([`InitialStates::with_defaults`]) add to it.
+    /// What EarthSciAST's optimization passes did in the programs and
+    /// Problems built for the plan, under the switches of
+    /// [`DataOptions::passes`] (D249): each build's pass records
+    /// ([`PassTally::builds`]) and their sum ([`PassTally::summary`]).
+    /// Builds made later (an initial state with other defaults,
+    /// [`InitialStates::with_defaults`]; a shifted product on first use)
+    /// add to it.
     pub passes: PassTally,
 }
 
@@ -3133,6 +3155,7 @@ impl InitialStates {
             .then(|| self.path.parent().map(Path::to_path_buf))
             .flatten();
         let prob = build_native_problem(
+            "initial state",
             ProblemInput::Json(&doc),
             self.tspan,
             self.arrays,
@@ -3434,6 +3457,10 @@ fn load_plan_from<T: Scalar>(
             "plan.json: kept observeds without a kept document, or a kept document without kept observeds".into(),
         ));
     }
+    // Switches that would do nothing are refused before anything is built
+    // (D249).
+    crate::passes::check(data.passes, data.compiler.unwrap_or(Compiler::Native))
+        .map_err(|e| cfg(format!("passes: {e}")))?;
     let files = PlanDocs::new(src, Builds::new(data), kept_names.iter().cloned().collect());
     let mut names = Vec::new();
     schedule_operators(&plan["schedule"], &mut names);
@@ -5880,6 +5907,7 @@ fn shifted_product_builder(
             return Ok(None);
         };
         let (_, prog) = build_input(
+            &s.path,
             ProblemInput::Json(&x),
             tspan,
             arrays,
@@ -6711,7 +6739,11 @@ mod tests {
             }
         });
         let source = BTreeMap::from([("limit.esm".into(), serde_json::to_vec(&doc).unwrap())]);
-        let files = PlanDocs::new(PlanFiles::Memory(&source, false), test_builds(), BTreeSet::new());
+        let files = PlanDocs::new(
+            PlanFiles::Memory(&source, false),
+            test_builds(),
+            BTreeSet::new(),
+        );
         let layout = Dofs::from_shapes([("Z.x".into(), vec![2])]);
         let frozen = PlannedFrozen::load(
             &files,
@@ -6879,6 +6911,7 @@ mod tests {
         let sites: Vec<_> = ids.into_iter().zip(sites).collect();
         let raw = |source: &Value| {
             build_input(
+                "test.esm",
                 ProblemInput::Json(source),
                 (0.0, 1.0),
                 false,
@@ -6998,6 +7031,7 @@ mod tests {
         assert_eq!(sites.len(), 1);
         let raw = |source: &Value| {
             build_input(
+                "test.esm",
                 ProblemInput::Json(source),
                 (0.0, 1.0),
                 false,
@@ -7143,7 +7177,11 @@ mod tests {
                 ]}}
         });
         let files = BTreeMap::from([("jac.esm".into(), serde_json::to_vec(&doc).unwrap())]);
-        let files = PlanDocs::new(PlanFiles::Memory(&files, true), test_builds(), BTreeSet::new());
+        let files = PlanDocs::new(
+            PlanFiles::Memory(&files, true),
+            test_builds(),
+            BTreeSet::new(),
+        );
         let names = vec!["M.h".to_owned()];
         let (array, promoted) = files
             .build_split_jacobian("jac.esm", (0.0, 4.0), &names)

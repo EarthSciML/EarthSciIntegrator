@@ -242,9 +242,10 @@ struct PlanDocument
     # rebuild takes instead of `flat` (the pass rewrites it before it is
     # flattened); `nothing` otherwise (D249).
     source::Union{Nothing, EarthSciAST.EsmFile}
-    # The pass records of every Problem the load built for this document,
-    # credited again when a cache hands the document to another plan (D249).
-    load_passes::Tuple
+    # The builds the load made for this document (its program, and the
+    # Problem of its initial state when that is built apart), noted again in
+    # the builds of another plan a cache hands the document to (D249).
+    load_builds::Vector{Pair{String, Any}}
     # In a build with runtime array parameters, the Float64 default of each
     # parameter its kernel bakes in (`:structural` or `:const_folded`, D229).
     baked::Dict{String, Float64}
@@ -266,7 +267,7 @@ end
 _with(d::PlanDocument; path = d.path, perm = d.perm, pidx = d.pidx, array_inputs = d.array_inputs, held = d.held, fpidx = d.fpidx, builds = d.builds) =
     PlanDocument(
     String(path), d.prog, d.nslots, perm, pidx, array_inputs, d.slots, d.u0, d.threads, d.pool, d.lock, held,
-    d.f!, d.prob, d.flat, d.source, d.load_passes, d.baked, d.fpnames, fpidx, d.dataprob, builds,
+    d.f!, d.prob, d.flat, d.source, d.load_builds, d.baked, d.fpnames, fpidx, d.dataprob, builds,
     perm === d.perm ? d.cell_bindings : empty(d.cell_bindings), d.cell_blocks
 )
 
@@ -416,6 +417,9 @@ function Base.iterate(s::DocSlots, st = (1, 1))
     return nothing
 end
 
+"""A plan document's name in the plan's pass builds: its path relative to the plan directory (`derived/<op>.rhs.esm`)."""
+plan_relpath(path) = basename(dirname(path)) == "derived" ? "derived/" * basename(path) : basename(path)
+
 function with_plan_document_error(f, path, opname)
     try
         return f()
@@ -508,24 +512,30 @@ function build_flat_document(
     # unknown the document gives no starting value starts from NaN: a run
     # supplies it (D218, D229).
     input = source === nothing ? flat : source
-    prob, prog, u0, load_passes = with_plan_document_error(path, opname) do
+    rel = plan_relpath(path)
+    prob, prog, u0, load_builds = with_plan_document_error(path, opname) do
         if ic_reads(flat, Set(fed_parameters(flat)))
-            full = build_problem(builds, input, tspan; fill = NaN, compiler = :native)
+            full = build_problem(builds, input, tspan; fill = NaN, compiler = :native, note = false)
             src, ic_u0 = without_ic(flat, full; source)
             pp = build_problem(
                 builds, src, tspan; fill = NaN, compiler = :native, u0 = ic_u0, program_build = true,
-                runtime_array_parameters = arrays
+                runtime_array_parameters = arrays, note = false
             )
             Dict(String(k) => Int(v) for (k, v) in pp.var_map) == Dict(String(k) => Int(v) for (k, v) in full.var_map) ||
                 error("its two builds lay out the states differently")
-            reports = (EarthSciAST.compiler_report(full).passes, EarthSciAST.compiler_report(pp).passes)
-            pp, EarthSciAST.rhs_program(pp), full.u0, reports
+            prog = EarthSciAST.rhs_program(pp)
+            pp, prog, full.u0, Pair{String, Any}[rel * " (initial state)" => full, rel => prog]
         else
             prob = build_problem(
-                builds, input, tspan; fill = NaN, compiler = :native, program_build = true, runtime_array_parameters = arrays
+                builds, input, tspan; fill = NaN, compiler = :native, program_build = true, runtime_array_parameters = arrays,
+                note = false
             )
-            prob, EarthSciAST.rhs_program(prob), prob.u0, (EarthSciAST.compiler_report(prob).passes,)
+            prog = EarthSciAST.rhs_program(prob)
+            prob, prog, prob.u0, Pair{String, Any}[rel => prog]
         end
+    end
+    for (label, x) in load_builds
+        note_build!(builds, label, x)
     end
     nslots = EarthSciAST.n_states(prog)
     nslots == length(prob.u0) ||
@@ -571,7 +581,7 @@ function build_flat_document(
     end
     return PlanDocument(
         String(path), prog, nslots, Int[], Int[], ArrayInputs(), slots, Float64.(u0), threads, DocWorkspace[w], ReentrantLock(), nothing,
-        prob.f!, prob, keep ? flat : nothing, source, load_passes, baked, fpnames, Int[], Ref{Any}(nothing), builds,
+        prob.f!, prob, keep ? flat : nothing, source, load_builds, baked, fpnames, Int[], Ref{Any}(nothing), builds,
         Tuple{Union{Nothing, Vector{Int}}, Vector{Int}}[], Dict{Vector{String}, Union{Nothing, Vector{CellReadBlock}}}()
     )
 end
@@ -782,7 +792,10 @@ function evaluate_generic(f, d::PlanDocument, u, p, t, fs = nothing, shifts = ()
             # Initialization already ran when the plan was built. Replay supplies
             # the state explicitly, including at a later forcing epoch.
             input, ic_u0 = without_ic(d.flat, d.prob; source = d.source)
-            prob = build_problem(d.builds, input, d.prob.tspan; compiler = :native, param_arrays = arrays, u0 = ic_u0)
+            prob = build_problem(
+                d.builds, input, d.prob.tspan; compiler = :native, param_arrays = arrays, u0 = ic_u0,
+                label = plan_relpath(d.path) * " (dual numbers)"
+            )
             Dict(String(k) => Int(v) for (k, v) in prob.var_map) == Dict(String(k) => Int(v) for (k, v) in d.prob.var_map) ||
                 error("$(basename(d.path)): its build with live forcing buffers lays out the states differently")
             at = Dict(n => i for (i, n) in enumerate(d.fpnames))
@@ -1942,6 +1955,7 @@ struct PlanProblem
 end
 
 pass_summary(pp::PlanProblem) = pass_summary(pp.builds)
+pass_builds(pp::PlanProblem) = pass_builds(pp.builds)
 
 """Record scalar served parameters that a document's runtime kernel bakes into its build (D229)."""
 function record_baked_defaults!(baked, d, candidates, classes)
@@ -1964,7 +1978,8 @@ function resolve_baked_defaults!(baked, pending, tspan, name = nothing)
         input, u0 = without_ic(d.flat, d.prob; source = d.source)
         prob = build_problem(
             d.builds, input, tspan; fill = NaN, u0, compiler = :native,
-            program_build = true, runtime_array_parameters = true
+            program_build = true, runtime_array_parameters = true,
+            label = plan_relpath(d.path) * " (baked parameters)"
         )
         record_baked_defaults!(baked, d, candidates, EarthSciAST.parameter_classes(prob))
         deleteat!(pending, i)
@@ -2012,14 +2027,18 @@ true` selects every array parameter a derived document reads that is not
 data-fed: a run of the loaded plan may then set any of them (D218,
 [`serve_plan`](@ref)).
 
-`passes` switches EarthSciAST's optimization passes for every Problem built
-from the plan (spec/operator-interface.md §8.1, D249): a dictionary or named
-tuple of `name => Bool`, a vector of pairs, or the text `"cadence_tiers=off"`,
-by this binding's names (`EarthSciAST.optimization_passes()`). Like the three
-above it is a run-time option. A backend pass changes no result; a document
-pass that may change the last bits, switched from its default, makes the run
-a measuring run ([`pass_summary`](@ref) says so). A name EarthSciAST does not
-know fails the load with EarthSciAST's reason.
+`passes` switches EarthSciAST's optimization passes for every Problem and
+program built from the plan (spec/operator-interface.md §8.1, D249): a
+dictionary or named tuple of `name => Bool`, a vector of pairs, or the text
+`"cadence_tiers=off"`, by this binding's names
+(`EarthSciAST.optimization_passes()`). Like the three above it is a run-time
+option. A backend pass changes no result; a document pass that may change the
+last bits, switched from its default, makes the run a measuring run
+([`pass_summary`](@ref) says so). Before anything is built, the load refuses
+a name EarthSciAST does not know, a pass of a backend the plan's programs are
+not built by, and a pass of the planner (`kept_observeds`), which the run
+config switches ([`pass_switches`](@ref)). [`pass_builds`](@ref) gives each
+build's pass records.
 """
 function plan_problem(dir::AbstractString; kwargs...)
     plan = JSON.parsefile(joinpath(dir, "plan.json"))
@@ -2107,7 +2126,9 @@ function plan_problem(
         d = get!(build, cache, (key, tspan))
         # Built for another plan with the same switches: its passes count
         # among this plan's documents too.
-        d.builds === builds || foreach(records -> _tally!(builds, records), d.load_passes)
+        for (label, x) in d.load_builds
+            note_build!(builds, label, x)
+        end
         return _with(d; path, builds)
     end
     docs = Dict{Tuple{String, String, Bool}, PlanDocument}()
@@ -2923,7 +2944,7 @@ plan's `forcing` only), the one whose own solve a planned run reproduces
 switches of `builds` (D249).
 """
 data_problem(file::EarthSciAST.EsmFile, F::ForcingRuntime, tspan, builds::PassBuilds = PassBuilds()) =
-    build_problem(builds, file, tspan; compiler = :native, providers = F.providers)
+    build_problem(builds, file, tspan; compiler = :native, providers = F.providers, label = "model data")
 
 """The initial state of [`data_problem`](@ref) of `file` (the first operator's derived document), in the canonical order of `L` (§8.4.5), built by the plan's `builds` (D249)."""
 function data_initial_state(file, F, tspan, L::DofLayout, builds::PassBuilds)

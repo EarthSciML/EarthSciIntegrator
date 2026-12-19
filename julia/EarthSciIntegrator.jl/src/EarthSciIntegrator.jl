@@ -168,7 +168,7 @@ export SPEC_VERSION, UnsupportedError, ConfigError, ReplayMismatchError
 export rhs!, jvp_u!, vjp_u!, vjp_p!, jac!, ft!, hess_u!, hess_p!, ft_vjp_u!, ft_vjp_p!
 export apply!, map_vjp!, map_jvp!
 export toy_problem, TABLEAUS, build_run, forward!, replay, gradient, odefunction
-export plan_problem, build_plan_run, PlannedOperator, serve_plan, pass_summary, PassSummary
+export plan_problem, build_plan_run, PlannedOperator, serve_plan, pass_summary, pass_builds, PassSummary
 export plan, plan_into, plan_dict, plan_json, write_plan, PlannerRefusal, PlannerStageError, PlanBackend, PendingBackend, DiffBackend, BandEntry, jcs
 export observed_document, ObservedDocument, observed_values, observed_names
 export profile_enable!, profile_enabled, profile_reset!, profile_report, profile_table, profile_write_json

@@ -5,8 +5,9 @@ using Test
 
 # D249: EarthSciAST's optimization-pass switches as a run-time option of a
 # plan's load (spec/operator-interface.md §8.1). Every document of the plan is
-# built with them, the summary says which passes ran, and a backend pass
-# switched off changes no result.
+# built with them, every program's pass records are at hand, the summary says
+# which passes ran, a backend pass switched off changes no result, and switches
+# that would do nothing are refused.
 @testset "Optimization-pass switches for every document of a plan" begin
     ESI = EarthSciIntegrator
     dir = joinpath(PFIX, "toy_advection_reaction", "strang.golden")
@@ -17,18 +18,25 @@ using Test
         return run.outputs[end][2], pass_summary(pp)
     end
 
-    @testset "a backend pass switched off runs for no document" begin
+    @testset "a backend pass switched off runs in no build" begin
         ud, d = end_state()
         uo, o = end_state(; passes = "interning=off")
-        @test d.documents == o.documents >= 2
+        @test d.builds == o.builds >= 2 && o.programs >= 2
         @test d.switches == "" && o.switches == "interning=off"
         # `interning` runs in every native build it is on for.
-        @test row(d, "interning").on && row(d, "interning").documents == d.documents
-        @test !row(o, "interning").on && row(o, "interning").documents == 0 && row(o, "interning").fired == 0
+        @test row(d, "interning").on && row(d, "interning").builds == d.builds
+        @test !row(o, "interning").on && row(o, "interning").builds == 0 && row(o, "interning").fired == 0
+        # Each program's own records say so too.
+        builds = pass_builds(plan_problem(dir; passes = "interning=off"))
+        @test any(b -> b.program && b.label == "derived/reaction.rhs.esm", builds)
+        for b in builds
+            r = only(r for r in b.records if r.name == "interning")
+            @test !r.ran && r.fired == 0
+        end
         # The other backend passes are untouched.
         for (a, b) in zip(d.passes, o.passes)
             @test a.name == b.name
-            a.level === :backend && a.name != "interning" && @test (a.on, a.documents) == (b.on, b.documents)
+            a.level === :backend && a.name != "interning" && @test (a.on, a.builds) == (b.on, b.builds)
         end
         @test isempty(d.measuring) && isempty(o.measuring)
         @test ESI.bitwise_same(ud, uo)
@@ -42,7 +50,7 @@ using Test
         names = [p.name for p in EarthSciAST.optimization_passes() if p.level === :backend]
         ud, _ = end_state()
         uo, o = end_state(; passes = Dict(n => false for n in names))
-        @test all(r -> !r.on && r.documents == 0, (r for r in o.passes if r.level === :backend))
+        @test all(r -> !r.on && r.builds == 0, (r for r in o.passes if r.level === :backend))
         @test ESI.bitwise_same(ud, uo)
         @test ESI.pass_switches((interning = false,)) == Dict("interning" => false)
         @test ESI.pass_switches(["interning" => false]) == Dict("interning" => false)
@@ -53,17 +61,17 @@ using Test
         d = pass_summary(plan_problem(dir; cache))
         o = pass_summary(plan_problem(dir; cache, passes = "interning=off"))
         again = pass_summary(plan_problem(dir; cache, passes = "interning=off"))
-        @test row(d, "interning").documents == d.documents
-        @test row(o, "interning").documents == 0
+        @test row(d, "interning").builds == d.builds
+        @test row(o, "interning").builds == 0
         # Taken from the cache, the documents still count as this plan's.
-        @test again.documents == o.documents && row(again, "interning").documents == 0
+        @test again.builds == o.builds && row(again, "interning").builds == 0
     end
 
     @testset "projection pushdown reaches each derived document" begin
         pp = plan_problem(dir; passes = "projection_pushdown=on", eager_jacobians = true)
         summary = pass_summary(pp)
         projection = only(r for r in summary.passes if r.name == "projection_pushdown")
-        @test projection.on && projection.documents == summary.documents >= 2
+        @test projection.on && projection.builds == summary.builds >= 2
     end
 
     @testset "scoped lanes are cached per switches" begin
@@ -73,6 +81,9 @@ using Test
         lanes = ESI.lane_program(default, ["cell"], 2)
         @test ESI.lane_program(switched, ["cell"], 2) !== lanes
         @test ESI.lane_program(default, ["cell"], 2) === lanes
+        # A lane program is one of the plan's builds, with its own records.
+        lb = only(b for b in pass_builds(switched.builds) if endswith(b.label, "(lanes)"))
+        @test lb.program && !only(r for r in lb.records if r.name == "interning").ran
     end
 
     @testset "an unknown pass name is refused, never ignored" begin
@@ -87,6 +98,19 @@ using Test
         @test occursin("passes", err.msg)
         @test_throws ConfigError plan_problem(dir; passes = "interning")
         @test_throws ConfigError plan_problem(dir; passes = Dict("interning" => 0))
+    end
+
+    @testset "a planner pass is refused, saying where it is switched" begin
+        @test "kept_observeds" in ESI.planner_passes()
+        for passes in ("kept_observeds=off", Dict("kept_observeds" => false))
+            err = try
+                plan_problem(dir; passes)
+                nothing
+            catch e
+                e
+            end
+            @test err isa ConfigError && occursin("run config", err.msg) && occursin("planner", err.msg)
+        end
     end
 
     # Every Problem the runtime builds goes through `build_problem`, which

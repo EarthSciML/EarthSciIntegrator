@@ -365,6 +365,8 @@ The two backends take the same steps with the same methods. Their results agree 
 
 - `kept_observeds` (spec/plan.md §6.12): the observeds that depend on parameters only are evaluated once, in the plan's kept document, and the other documents read them.
 
+These are the planner's passes, done when the plan is made. EarthSciAST's optimization passes (`power_lowering`, `fuse`, ...) are another set, switched at run time when a runtime loads a plan (spec/operator-interface.md §8.1, D249); the planner refuses one of their names here (`run_config_invalid` at `/passes/<name>`), saying where it is switched, and a runtime refuses a planner pass's name in its run-time option.
+
 ## 8. Rules the planner checks
 
 The schema checks structure. The planner additionally refuses, naming the offending key:

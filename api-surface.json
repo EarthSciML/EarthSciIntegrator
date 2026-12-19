@@ -539,6 +539,32 @@
       }
     },
     {
+      "name": "pass_builds",
+      "kind": "function",
+      "tier": "stable",
+      "bindings": {
+        "julia": "pass_builds",
+        "rust": "passes::PassTally::builds"
+      }
+    },
+    {
+      "name": "pass_builds",
+      "kind": "type",
+      "tier": "stable",
+      "bindings": {
+        "rust": "passes::BuildPasses"
+      }
+    },
+    {
+      "name": "pass_switches",
+      "kind": "function",
+      "tier": "stable",
+      "bindings": {
+        "julia": "pass_switches",
+        "rust": "passes::parse_switches"
+      }
+    },
+    {
       "name": "pass_summary",
       "kind": "function",
       "tier": "stable",

@@ -31,10 +31,15 @@
 //! binding's names (`earthsci_ast::optimization_passes`): a backend pass
 //! (`fuse`, say) changes no result; a document pass that may change the
 //! last bits, switched from its default, makes the run a measuring run,
-//! which standard error says. A name EarthSciAST does not know is refused.
-//! `--pass-summary` prints, after the load, per pass whether it is on, the
-//! number of documents it ran for and its total count of changes
-//! ([`LoadedPlan::passes`]), to standard error.
+//! which standard error says. Refused: a name EarthSciAST does not know, a
+//! pass of a backend the run's compiler does not use (`fuse`, a tape pass,
+//! with `--compiler xla`), and a pass of the planner (`kept_observeds`),
+//! which the run config switches before the plan is made
+//! ([`earthsci_integrator::passes::parse_switches`]).
+//! `--pass-summary` prints, after the runs, per pass whether it is on, the
+//! number of builds (programs, and Problems built for no program) it ran
+//! in and its total count of changes ([`LoadedPlan::passes`]), to standard
+//! error.
 //!
 //! `--serve` loads the plan once and runs it once per line of standard
 //! input (D218), each line a JSON object `{"values": {name: value, ...},
@@ -71,6 +76,7 @@ fn main() {
     let mut min_lockstep: Option<usize> = None;
     let mut serve = false;
     let mut pass_summary = false;
+    let mut passes: Option<String> = None;
     let mut rest = Vec::new();
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
@@ -86,10 +92,7 @@ fn main() {
                     earthsci_ast::Compiler::parse_named(&name).unwrap_or_else(|e| panic!("{e}"));
                 data.compiler = Some(c);
             }
-            "--passes" => {
-                let text = args.next().expect(usage);
-                data.passes = parse_passes(&text).unwrap_or_else(|e| panic!("{e}"));
-            }
+            "--passes" => passes = Some(args.next().expect(usage)),
             "--pass-summary" => pass_summary = true,
             "--lanes" => lanes = Some(args.next().and_then(|n| n.parse().ok()).expect(usage)),
             "--pooled-lanes" => pooled = true,
@@ -105,6 +108,10 @@ fn main() {
             }
             _ => rest.push(a),
         }
+    }
+    if let Some(text) = passes {
+        let compiler = data.compiler.unwrap_or(earthsci_ast::Compiler::Native);
+        data.passes = parse_passes(&text, compiler).unwrap_or_else(|e| panic!("{e}"));
     }
     let mut rest = rest.into_iter();
     let dir = PathBuf::from(rest.next().expect(usage));
@@ -129,7 +136,8 @@ fn main() {
         let lp =
             load_plan_with_array_inputs::<f64>(&dir, &data).unwrap_or_else(|e| panic!("load: {e}"));
         eprintln!("load {:.2} s", t0.elapsed().as_secs_f64());
-        report_passes(&lp, &data, pass_summary);
+        report_passes(&lp, &data);
+        let tally = lp.passes.clone();
         serve_runs(
             lp,
             threads,
@@ -139,10 +147,14 @@ fn main() {
             std::io::stdin().lock(),
             (std::io::stdout(), std::io::stderr()),
         );
+        if pass_summary {
+            eprint!("{}", tally.summary());
+        }
         return;
     }
     let lp = load_plan_with::<f64>(&dir, &data).unwrap_or_else(|e| panic!("load: {e}"));
-    report_passes(&lp, &data, pass_summary);
+    report_passes(&lp, &data);
+    let tally = lp.passes.clone();
     let dofs = lp.state_dofs.clone();
     let mut spec = RunSpec::with_problem(lp.problem, &lp.run_config, lp.tspan, None)
         .unwrap_or_else(|e| panic!("run spec: {e}"));
@@ -168,6 +180,9 @@ fn main() {
             panic!("forward: {e}")
         }
     };
+    if pass_summary {
+        eprint!("{}", tally.summary());
+    }
     let u = run.final_state();
     for v in &vars {
         let x: Vec<f64> = dofs[v].iter().map(|&j| u[j]).collect();
@@ -192,27 +207,30 @@ fn main() {
     }
 }
 
-/// The switches of `--passes <text>`: EarthSciAST's text form, refused,
-/// with the option named, where EarthSciAST refuses it (an unknown name, a
-/// part that is not `name=on` or `name=off`), never ignored (D249).
-fn parse_passes(text: &str) -> Result<earthsci_ast::PassSwitches, String> {
-    earthsci_ast::PassSwitches::parse(text).map_err(|e| format!("--passes {text}: {e}"))
+/// The switches of `--passes <text>` for a run whose programs `compiler`
+/// builds: EarthSciAST's text form, refused, with the option named, where
+/// [`earthsci_integrator::passes::parse_switches`] refuses it (a planner
+/// pass, an unknown name, a part that is not `name=on` or `name=off`, a
+/// pass of a backend the run does not use), never ignored (D249).
+fn parse_passes(
+    text: &str,
+    compiler: earthsci_ast::Compiler,
+) -> Result<earthsci_ast::PassSwitches, String> {
+    earthsci_integrator::passes::parse_switches(text, compiler)
+        .map_err(|e| format!("--passes {text}: {e}"))
 }
 
 /// Says on standard error which pass switches the run was loaded with, and
 /// that it is a measuring run when a pass that may change the last bits is
-/// off its default (D249); with `summary`, the summary of the passes over
-/// the plan's documents.
-fn report_passes(lp: &LoadedPlan<f64>, data: &DataOptions, summary: bool) {
-    let s = lp.passes.summary();
+/// off its default (D249). With `--pass-summary`, the summary of the passes
+/// over the plan's builds follows the runs, so that it holds the programs
+/// the first step finishes (a program's tiling).
+fn report_passes(lp: &LoadedPlan<f64>, data: &DataOptions) {
     if data.passes != earthsci_ast::PassSwitches::DEFAULT {
         eprintln!("passes {}", data.passes);
     }
-    let measuring = s.measuring();
-    if summary {
-        // The summary says it too.
-        eprint!("{s}");
-    } else if !measuring.is_empty() {
+    let measuring = lp.passes.summary().measuring();
+    if !measuring.is_empty() {
         eprintln!(
             "a measuring run: {} switched from EarthSciAST's default, so results may differ from the plan's in the last bits",
             measuring.join(", ")
@@ -304,15 +322,19 @@ mod tests {
     /// on, naming the option, and takes this binding's names.
     #[test]
     fn passes_option_refuses_an_unknown_name() {
-        let e = parse_passes("fusion=off").unwrap_err();
+        let native = earthsci_ast::Compiler::Native;
+        let e = parse_passes("fusion=off", native).unwrap_err();
         assert!(
             e.starts_with("--passes fusion=off: ")
                 && e.contains("no optimization pass is named `fusion`"),
             "{e}"
         );
         // A Julia backend pass is not this binding's.
-        assert!(parse_passes("cadence_tiers=off").is_err());
-        let s = parse_passes("fuse=off, narrow=off").unwrap();
+        assert!(parse_passes("cadence_tiers=off", native).is_err());
+        // A planner pass is switched in the run config.
+        let e = parse_passes("kept_observeds=off", native).unwrap_err();
+        assert!(e.contains("run config"), "{e}");
+        let s = parse_passes("fuse=off, narrow=off", native).unwrap();
         assert!(!s.is_on("fuse").unwrap() && !s.is_on("narrow").unwrap());
     }
 

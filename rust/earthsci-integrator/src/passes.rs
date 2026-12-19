@@ -6,28 +6,104 @@
 //! esm-libraries-spec §2.5.14). A run takes the switches as a run-time
 //! option ([`DataOptions::passes`], `run_plan --passes`), never a key of the
 //! plan or the run config, and every EarthSciAST Problem the runtime builds
-//! from the plan is built through [`Builds::problem`], which sets them and
-//! tallies the passes each Problem's compiler report says ran. No other code
+//! from the plan is built through [`Builds`], which sets them. No other code
 //! of this crate calls `esm_problem` (the crate's `clippy.toml` refuses it),
 //! so a new place that builds a document cannot leave the switches out.
 //!
-//! [`PassSummary`] is the tally: per pass, whether it is on, for how many of
-//! the plan's documents it ran, and how often it changed something.
+//! These are not the planner's passes (`kept_observeds`, ...), which the run
+//! config's `passes` switches (spec/run-config.md §7.6) and which have
+//! already run when a plan is loaded: [`parse_switches`] refuses a planner
+//! pass's name, saying where it is switched, and the planner refuses one of
+//! these in the run config.
+//!
+//! [`PassTally`] keeps what every build of the plan did: per program built
+//! from a derived document, its own pass records
+//! ([`earthsci_ast::RhsProgram::passes`], read when asked, so the tiling a
+//! program's first workspace chooses is in them), and per Problem built for
+//! no program (an initial state, the model's data), its compiler report's.
+//! [`PassTally::builds`] lists them; [`PassSummary`] adds them up.
 
 use crate::forcing::DataOptions;
 use earthsci_ast::{
-    optimization_passes, Compiler, EsmProblem, PassEffect, PassLevel, PassRecord, PassSwitches,
-    ProblemInput, ProblemOptions,
+    optimization_passes, rhs_program_compiled, Compiler, EsmProblem, PassEffect, PassLevel,
+    PassRecord, PassSwitches, ProblemInput, ProblemOptions, RhsProgram,
 };
 use serde_json::{json, Value};
 use std::fmt;
 use std::sync::{Arc, Mutex};
 
-/// How the runtime builds every EarthSciAST Problem of one plan: the
-/// compiler of the documents' programs, the run's pass switches, and the
+/// The backend whose passes run for the programs `compiler` builds
+/// (EarthSciAST's `PassInfo::backends`): the tape under `native`, the XLA
+/// emitter under `xla`; none under the interpreter.
+fn backend_of(compiler: Compiler) -> Option<&'static str> {
+    match compiler {
+        Compiler::Native => Some("tape"),
+        Compiler::Xla => Some("xla"),
+        _ => None,
+    }
+}
+
+/// The switches of the text `text` (EarthSciAST's form, `fuse=off,narrow=off`)
+/// for a run whose programs `compiler` builds, refused where they would not
+/// do what they say (D249): a name of the planner's passes (switched in the
+/// run config, spec/run-config.md §7.6), a name EarthSciAST does not know,
+/// a part that is not `name=on|off`, or a backend pass of a backend this
+/// run does not use ([`check`]).
+pub fn parse_switches(text: &str, compiler: Compiler) -> Result<PassSwitches, String> {
+    let planner = earthsci_integrator_planner::runconfig::planner_passes();
+    for part in text.split(',') {
+        let name = part.split('=').next().unwrap_or("").trim();
+        if planner.iter().any(|p| p == name) {
+            return Err(format!(
+                "`{name}` is a pass of the planner, not of EarthSciAST: switch it in the run \
+                 config's `passes` (spec/run-config.md §7.6) and plan again; a plan holds \
+                 its result. The run-time switches are EarthSciAST's passes: {}",
+                pass_names()
+            ));
+        }
+    }
+    let switches = PassSwitches::parse(text).map_err(|e| e.to_string())?;
+    check(switches, compiler)?;
+    Ok(switches)
+}
+
+/// EarthSciAST's pass names, in its order.
+fn pass_names() -> String {
+    optimization_passes()
+        .iter()
+        .map(|p| p.name)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Refuses switches that name a backend pass of a backend whose programs
+/// this run does not build: under `xla`, a pass of the tape only, and the
+/// like. Switching it would change nothing, and a measurement that switched
+/// it would measure nothing (D249).
+pub fn check(switches: PassSwitches, compiler: Compiler) -> Result<(), String> {
+    let backend = backend_of(compiler);
+    for (name, _) in switches.explicit() {
+        let Some(info) = optimization_passes().iter().find(|p| p.name == name) else {
+            continue;
+        };
+        if info.level == PassLevel::Backend && !backend.is_some_and(|b| info.backends.contains(&b))
+        {
+            return Err(format!(
+                "`{name}` is a pass of the {} backend, and this run's programs are built by \
+                 the {} compiler, which does not run it",
+                info.backends.join(" and "),
+                compiler.as_str()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// How the runtime builds every EarthSciAST Problem and program of one plan:
+/// the compiler of the documents' programs, the run's pass switches, and the
 /// tally of what the builds' passes did. Cloned into everything that builds
-/// a document later (an initial state with other defaults, D218); every
-/// clone adds to one tally.
+/// a document later (an initial state with other defaults, D218; a shifted
+/// product on first use); every clone adds to one tally.
 #[derive(Clone)]
 pub(crate) struct Builds {
     /// The compiler of every program built from the plan's documents
@@ -52,9 +128,8 @@ impl Builds {
     /// makes and the run's pass switches, which replace whatever `opts`
     /// set. With `fill`, an unknown nothing gives a starting value starts
     /// from it (`numeric::esm_problem_unset_initial`, D229); without, such
-    /// an unknown is EarthSciAST's refusal. The Problem's pass records are
-    /// added to the tally.
-    pub(crate) fn problem(
+    /// an unknown is EarthSciAST's refusal.
+    fn build(
         &self,
         input: ProblemInput<'_>,
         tspan: (f64, f64),
@@ -80,8 +155,44 @@ impl Builds {
             None => earthsci_ast::esm_problem(input, tspan, with_switches()?)
                 .map_err(|e| e.to_string())?,
         };
-        self.tally.add(prob.compiler_report().passes());
         Ok(prob)
+    }
+
+    /// [`Self::build`] of a Problem the runtime uses without a program of
+    /// its own (an initial state, the model's data), named `label` in the
+    /// tally, which takes its compiler report's pass records.
+    pub(crate) fn problem(
+        &self,
+        label: &str,
+        input: ProblemInput<'_>,
+        tspan: (f64, f64),
+        opts: impl FnMut() -> Result<ProblemOptions, String>,
+        fill: Option<f64>,
+    ) -> Result<EsmProblem, String> {
+        let prob = self.build(input, tspan, opts, fill)?;
+        self.tally.push(
+            label,
+            Built::Problem(prob.compiler_report().passes().to_vec()),
+        );
+        Ok(prob)
+    }
+
+    /// [`Self::build`] and the program the compiler of these builds makes of
+    /// it (`rhs_program_compiled`, §8.1), named `label` in the tally, which
+    /// keeps the program and reads its pass records when asked.
+    pub(crate) fn program(
+        &self,
+        label: &str,
+        input: ProblemInput<'_>,
+        tspan: (f64, f64),
+        opts: impl FnMut() -> Result<ProblemOptions, String>,
+        fill: Option<f64>,
+    ) -> Result<(EsmProblem, RhsProgram), String> {
+        let prob = self.build(input, tspan, opts, fill)?;
+        let prog = rhs_program_compiled(&prob, self.compiler)
+            .map_err(|e| format!("EarthSciAST rhs_program ({}): {e}", self.compiler.as_str()))?;
+        self.tally.push(label, Built::Program(prog.clone()));
+        Ok((prob, prog))
     }
 
     /// The tally every clone of these builds adds to.
@@ -90,42 +201,88 @@ impl Builds {
     }
 }
 
-/// What the passes did over the Problems a loaded plan built: a handle to
-/// a tally that later builds (an initial state with other defaults, D218)
-/// keep adding to. [`Self::summary`] reads it.
+/// One build of a plan's tally.
+#[derive(Clone)]
+enum Built {
+    /// A Problem built for no program: its compiler report's records.
+    Problem(Vec<PassRecord>),
+    /// A program: its records are read when asked.
+    Program(RhsProgram),
+}
+
+/// What the passes did in one build of a plan ([`PassTally::builds`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct BuildPasses {
+    /// The build's document: its path in the plan (`derived/<op>.rhs.esm`),
+    /// or what the runtime built it for (`initial state`, `model data`).
+    pub label: String,
+    /// Whether it is a program (EarthSciAST's `RhsProgram`), rather than a
+    /// Problem the runtime evaluates without one.
+    pub program: bool,
+    /// Its pass records: for a program, `RhsProgram::passes` (the document
+    /// passes, then the backend passes of the compiler that built it); for a
+    /// Problem, its compiler report's.
+    pub records: Vec<PassRecord>,
+}
+
+/// What the passes did over the Problems and programs a loaded plan built:
+/// a handle that later builds (an initial state with other defaults, D218;
+/// a shifted product on first use) keep adding to. [`Self::builds`] lists
+/// them and [`Self::summary`] adds them up.
 #[derive(Clone)]
 pub struct PassTally {
     switches: PassSwitches,
-    totals: Arc<Mutex<Totals>>,
-}
-
-#[derive(Default)]
-struct Totals {
-    documents: usize,
-    /// Per pass and backend, in the order first reported.
-    rows: Vec<(PassRecord, usize)>,
+    built: Arc<Mutex<Vec<(String, Built)>>>,
 }
 
 impl PassTally {
     fn new(switches: PassSwitches) -> Self {
         PassTally {
             switches,
-            totals: Arc::default(),
+            built: Arc::default(),
         }
     }
 
-    fn add(&self, records: &[PassRecord]) {
-        let mut t = self.totals.lock().unwrap_or_else(|e| e.into_inner());
-        t.documents += 1;
-        for r in records {
-            let row = match t
-                .rows
+    fn push(&self, label: &str, b: Built) {
+        self.built
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((label.to_string(), b));
+    }
+
+    /// Every build so far, in the order built, with its pass records.
+    pub fn builds(&self) -> Vec<BuildPasses> {
+        let built = self.built.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        built
+            .into_iter()
+            .map(|(label, b)| match b {
+                Built::Problem(records) => BuildPasses {
+                    label,
+                    program: false,
+                    records,
+                },
+                Built::Program(prog) => BuildPasses {
+                    label,
+                    program: true,
+                    records: prog.passes().to_vec(),
+                },
+            })
+            .collect()
+    }
+
+    /// The summary of every build so far.
+    pub fn summary(&self) -> PassSummary {
+        let builds = self.builds();
+        // Per pass and backend: the builds it ran in and its fired counts.
+        let mut rows: Vec<(PassRecord, usize)> = Vec::new();
+        for r in builds.iter().flat_map(|b| &b.records) {
+            let i = match rows
                 .iter()
                 .position(|(x, _)| x.name == r.name && x.backend == r.backend)
             {
-                Some(i) => &mut t.rows[i],
+                Some(i) => i,
                 None => {
-                    t.rows.push((
+                    rows.push((
                         PassRecord {
                             ran: false,
                             fired: 0,
@@ -133,69 +290,59 @@ impl PassTally {
                         },
                         0,
                     ));
-                    t.rows.last_mut().expect("just pushed")
+                    rows.len() - 1
                 }
             };
             if r.ran {
-                row.0.ran = true;
-                row.1 += 1;
+                rows[i].0.ran = true;
+                rows[i].1 += 1;
             }
-            row.0.fired += r.fired;
+            rows[i].0.fired += r.fired;
         }
-    }
-
-    /// The summary of every build so far.
-    pub fn summary(&self) -> PassSummary {
-        let t = self.totals.lock().unwrap_or_else(|e| e.into_inner());
         let mut passes = Vec::new();
         for info in optimization_passes() {
             let on = self
                 .switches
                 .is_on(info.name)
                 .expect("a pass of EarthSciAST's registry");
-            let mut reported = false;
-            for (r, documents) in t.rows.iter().filter(|(r, _)| r.name == info.name) {
-                reported = true;
-                passes.push(PassTotal {
-                    name: info.name,
-                    level: info.level,
-                    backend: r.backend,
-                    on,
-                    default_on: info.default_on,
-                    may_change: info.may_change,
-                    documents: *documents,
-                    fired: r.fired,
-                });
+            let total = |backend, builds, fired| PassTotal {
+                name: info.name,
+                level: info.level,
+                backend,
+                on,
+                default_on: info.default_on,
+                may_change: info.may_change,
+                builds,
+                fired,
+            };
+            let mine: Vec<_> = rows.iter().filter(|(r, _)| r.name == info.name).collect();
+            if mine.is_empty() {
+                passes.push(total(None, 0, 0));
             }
-            if !reported {
-                passes.push(PassTotal {
-                    name: info.name,
-                    level: info.level,
-                    backend: None,
-                    on,
-                    default_on: info.default_on,
-                    may_change: info.may_change,
-                    documents: 0,
-                    fired: 0,
-                });
+            for (r, n) in mine {
+                passes.push(total(r.backend, *n, r.fired));
             }
         }
         PassSummary {
             switches: self.switches,
-            documents: t.documents,
+            builds: builds.len(),
+            programs: builds.iter().filter(|b| b.program).count(),
             passes,
         }
     }
 }
 
-/// The optimization passes over the Problems built for one plan (D249).
+/// The optimization passes over the programs and Problems built for one plan
+/// (D249).
 #[derive(Clone, Debug, PartialEq)]
 pub struct PassSummary {
     /// The run's switches, as given.
     pub switches: PassSwitches,
-    /// The Problems built (each derived document once, and each initial
-    /// state built since).
-    pub documents: usize,
+    /// The builds: each derived document's program once, and each Problem
+    /// built for no program (initial states, the model's data).
+    pub builds: usize,
+    /// How many of those are programs.
+    pub programs: usize,
     /// One row per pass of EarthSciAST's registry, in its order, and per
     /// backend the builds reported it for; a pass no build reported has one
     /// row with no backend.
@@ -216,8 +363,8 @@ pub struct PassTotal {
     pub default_on: bool,
     /// What it may change in a result.
     pub may_change: PassEffect,
-    /// The documents whose build ran it.
-    pub documents: usize,
+    /// The builds that ran it.
+    pub builds: usize,
     /// Its `fired` counts summed over those builds: how often it changed
     /// something, in the pass's own unit (EarthSciAST's `PassRecord`).
     pub fired: u64,
@@ -239,14 +386,15 @@ impl PassSummary {
         out
     }
 
-    /// The summary as JSON: `{"switches": "fuse=off", "documents": n,
-    /// "measuring": [names], "passes": [{"name", "level", "backend", "on",
-    /// "default_on", "may_change", "documents", "fired"}, ...]}`, the form a
-    /// run's report carries.
+    /// The summary as JSON: `{"switches": "fuse=off", "builds": n,
+    /// "programs": m, "measuring": [names], "passes": [{"name", "level",
+    /// "backend", "on", "default_on", "may_change", "builds", "fired"},
+    /// ...]}`, the form a run's report carries.
     pub fn to_json(&self) -> Value {
         json!({
             "switches": self.switches.to_string(),
-            "documents": self.documents,
+            "builds": self.builds,
+            "programs": self.programs,
             "measuring": self.measuring(),
             "passes": self.passes.iter().map(|p| json!({
                 "name": p.name,
@@ -255,7 +403,7 @@ impl PassSummary {
                 "on": p.on,
                 "default_on": p.default_on,
                 "may_change": p.may_change.as_str(),
-                "documents": p.documents,
+                "builds": p.builds,
                 "fired": p.fired,
             })).collect::<Vec<_>>(),
         })
@@ -267,14 +415,15 @@ impl fmt::Display for PassSummary {
         let given = self.switches.to_string();
         writeln!(
             f,
-            "optimization passes over {} documents (switches: {})",
-            self.documents,
+            "optimization passes over {} builds, {} of them programs (switches: {})",
+            self.builds,
+            self.programs,
             if given.is_empty() { "none" } else { &given }
         )?;
         writeln!(
             f,
             "  {:<22} {:<9} {:<8} {:<4} {:>10} {:>12}",
-            "pass", "level", "backend", "on", "documents", "changes"
+            "pass", "level", "backend", "on", "builds", "changes"
         )?;
         for p in &self.passes {
             writeln!(
@@ -284,7 +433,7 @@ impl fmt::Display for PassSummary {
                 p.level.as_str(),
                 p.backend.unwrap_or("-"),
                 if p.on { "on" } else { "off" },
-                p.documents,
+                p.builds,
                 p.fired
             )?;
         }
@@ -330,34 +479,50 @@ mod tests {
     fn tally_sums_builds_in_registry_order() {
         let switches = PassSwitches::parse("fuse=off").unwrap();
         let tally = PassTally::new(switches);
-        tally.add(&[
-            record("projection_pushdown", None, false, 0),
-            record("fuse", Some("tape"), false, 0),
-            record("value_numbering", Some("tape"), true, 5),
-        ]);
-        tally.add(&[
-            record("projection_pushdown", None, false, 0),
-            record("fuse", Some("tape"), false, 0),
-            record("value_numbering", Some("tape"), true, 2),
-        ]);
+        for n in [5, 2] {
+            tally.push(
+                "initial state",
+                Built::Problem(vec![
+                    record("projection_pushdown", None, false, 0),
+                    record("fuse", Some("tape"), false, 0),
+                    record("value_numbering", Some("tape"), true, n),
+                ]),
+            );
+        }
         let s = tally.summary();
-        assert_eq!(s.documents, 2);
+        assert_eq!((s.builds, s.programs), (2, 0));
+        assert_eq!(tally.builds()[0].records[2].fired, 5);
         assert_eq!(s.passes.len(), optimization_passes().len());
         for (row, info) in s.passes.iter().zip(optimization_passes()) {
             assert_eq!(row.name, info.name);
         }
         let row = |n: &str| s.passes.iter().find(|p| p.name == n).unwrap();
-        assert!(!row("fuse").on && row("fuse").documents == 0);
+        assert!(!row("fuse").on && row("fuse").builds == 0);
         assert_eq!(
-            (
-                row("value_numbering").documents,
-                row("value_numbering").fired
-            ),
+            (row("value_numbering").builds, row("value_numbering").fired),
             (2, 7)
         );
         assert_eq!(row("narrow").backend, None);
         assert!(s.measuring().is_empty());
         assert_eq!(s.to_json()["switches"], "fuse=off");
         assert!(s.to_string().contains("fuse"));
+    }
+
+    /// A planner pass, an unknown name and a pass of a backend the run does
+    /// not use are refused, each saying why (D249).
+    #[test]
+    fn switches_are_refused_where_they_would_do_nothing() {
+        let e = parse_switches("kept_observeds=off", Compiler::Native).unwrap_err();
+        assert!(
+            e.contains("pass of the planner") && e.contains("run config"),
+            "{e}"
+        );
+        let e = parse_switches("fusion=off", Compiler::Native).unwrap_err();
+        assert!(e.contains("no optimization pass is named `fusion`"), "{e}");
+        let e = parse_switches("fuse=off", Compiler::Xla).unwrap_err();
+        assert!(e.contains("tape backend") && e.contains("xla"), "{e}");
+        assert!(parse_switches("value_numbering=off", Compiler::Xla).is_ok());
+        let s = parse_switches("fuse=off, power_lowering=off", Compiler::Native).unwrap();
+        assert!(!s.is_on("fuse").unwrap() && !s.is_on("power_lowering").unwrap());
     }
 }

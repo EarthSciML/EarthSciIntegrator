@@ -163,12 +163,12 @@ end
         @test_throws ESI.ConfigError ESI.serve_run!(s, Dict("M.scale" => [1]))
         @test_throws ESI.ConfigError ESI.serve_run!(s, Dict("M.x" => [[7]]))
         # The shape is valid, but evaluating the IC fails with this scale.
-        documents = ESI.pass_summary(s.pp).documents
+        builds = ESI.pass_summary(s.pp).builds
         @test_throws "RHS must const-fold to a scalar" ESI.serve_run!(s, Dict{String, Any}("M.scale" => -1, "M.tab" => 2 .* tab))
         @test isempty(s.pp.pending_baked_defaults)
         summary = ESI.pass_summary(s.pp)
-        @test summary.documents == documents + length(pending)
-        @test only(r for r in summary.passes if r.name == "interning" && r.backend === :native).documents == 0
+        @test summary.builds == builds + length(pending)
+        @test only(r for r in summary.passes if r.name == "interning" && r.backend === :native).builds == 0
         @test ESI.serve_run!(s, Dict("M.scale" => 4.0)).u == [22.0]
         @test isempty(s.pp.pending_baked_defaults)
         @test s.array_defaults["M.tab"] == tab

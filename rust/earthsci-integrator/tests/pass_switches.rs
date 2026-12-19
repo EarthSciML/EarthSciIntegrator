@@ -1,7 +1,8 @@
 //! EarthSciAST's optimization-pass switches as a run-time option of a plan's
 //! load (spec/operator-interface.md §8.1, D249): every document of the plan
-//! is built with them, the summary says which passes ran, and a backend pass
-//! switched off changes no result.
+//! is built with them, every program's pass records are at hand, the summary
+//! says which passes ran, a backend pass switched off changes no result, and
+//! switches that would do nothing are refused.
 
 use earthsci_ast::{PassLevel, PassSwitchError, PassSwitches};
 use earthsci_integrator::forcing::DataOptions;
@@ -29,18 +30,35 @@ fn end_state(lp: LoadedPlan<f64>) -> Vec<u64> {
     run.final_state().iter().map(|x| x.to_bits()).collect()
 }
 
-/// A plan loaded with `fuse` off builds every document without it: the
-/// summary's record of `fuse` says it is off and ran for no document, while
-/// with the defaults it ran for every document. The run is bit for bit the
+/// A plan loaded with `fuse` off builds every document without it: each
+/// program's records, and the summary's, say it is off and ran in no build,
+/// while with the defaults it ran in every program. The run is bit for bit the
 /// default run, as a backend pass changes no result.
 #[test]
 fn a_backend_pass_switched_off_runs_for_no_document() {
     let default = load_plan_with::<f64>(&plan_dir(), &DataOptions::default()).unwrap();
     let off = load_plan_with::<f64>(&plan_dir(), &with_passes("fuse=off")).unwrap();
     let (d, o) = (default.passes.summary(), off.passes.summary());
-    // Two operators, each with a right-hand-side and a Jacobian document.
-    assert_eq!(d.documents, 4, "{d}");
-    assert_eq!(o.documents, 4, "{o}");
+    // Two operators, each with a right-hand-side and a Jacobian document,
+    // each built as a program.
+    assert_eq!((d.builds, d.programs), (4, 4), "{d}");
+    assert_eq!((o.builds, o.programs), (4, 4), "{o}");
+    let builds = off.passes.builds();
+    let mut labels: Vec<_> = builds.iter().map(|b| b.label.as_str()).collect();
+    labels.sort();
+    assert_eq!(
+        labels,
+        [
+            "derived/reaction.jacobian.esm",
+            "derived/reaction.rhs.esm",
+            "derived/transport.jacobian.esm",
+            "derived/transport.rhs.esm"
+        ]
+    );
+    for b in &builds {
+        let r = b.records.iter().find(|r| r.name == "fuse").unwrap();
+        assert!(b.program && !r.ran && r.fired == 0, "{}", b.label);
+    }
     let fuse = |s: &earthsci_integrator::passes::PassSummary| {
         s.passes
             .iter()
@@ -49,13 +67,13 @@ fn a_backend_pass_switched_off_runs_for_no_document() {
             .unwrap_or_else(|| panic!("no tape record of fuse in\n{s}"))
     };
     let (fd, fo) = (fuse(&d), fuse(&o));
-    assert!(fd.on && fd.documents == d.documents, "{d}");
-    assert!(!fo.on && fo.documents == 0 && fo.fired == 0, "{o}");
+    assert!(fd.on && fd.builds == d.builds, "{d}");
+    assert!(!fo.on && fo.builds == 0 && fo.fired == 0, "{o}");
     // The other backend passes are untouched.
     for (a, b) in d.passes.iter().zip(&o.passes) {
         assert_eq!(a.name, b.name);
         if a.name != "fuse" && a.level == PassLevel::Backend {
-            assert_eq!((a.on, a.documents), (b.on, b.documents), "{}", a.name);
+            assert_eq!((a.on, a.builds), (b.on, b.builds), "{}", a.name);
         }
     }
     assert!(d.measuring().is_empty() && o.measuring().is_empty());
@@ -85,9 +103,9 @@ fn every_backend_pass_off_changes_no_result() {
     };
     let off = load_plan_files_with::<f64>(&files, &data).unwrap();
     let s = off.passes.summary();
-    assert_eq!(s.documents, 4, "{s}");
+    assert_eq!(s.builds, 4, "{s}");
     for p in s.passes.iter().filter(|p| p.level == PassLevel::Backend) {
-        assert!(!p.on && p.documents == 0 && p.fired == 0, "{s}");
+        assert!(!p.on && p.builds == 0 && p.fired == 0, "{s}");
     }
     let default = load_plan_with::<f64>(&plan_dir(), &DataOptions::default()).unwrap();
     assert_eq!(end_state(default), end_state(off));
@@ -109,4 +127,27 @@ fn an_unknown_pass_name_is_refused() {
         PassSwitches::parse("fuse"),
         Err(PassSwitchError::Malformed(_))
     ));
+}
+
+/// Switches that would do nothing are refused with a reason that says where
+/// they belong: a planner pass (the run config's `passes`), and, at the
+/// load, a pass of a backend the run's compiler does not use (D249).
+#[test]
+fn switches_that_would_do_nothing_are_refused() {
+    use earthsci_ast::Compiler;
+    use earthsci_integrator::passes::parse_switches;
+    let e = parse_switches("kept_observeds=off", Compiler::Native).unwrap_err();
+    assert!(e.contains("run config"), "{e}");
+    let e = parse_switches("fuse=off", Compiler::Xla).unwrap_err();
+    assert!(e.contains("tape"), "{e}");
+    // A load given such switches directly refuses them before it builds.
+    let data = DataOptions {
+        compiler: Some(Compiler::Xla),
+        ..with_passes("fuse=off")
+    };
+    let e = load_plan_with::<f64>(&plan_dir(), &data)
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(e.contains("passes:") && e.contains("tape"), "{e}");
 }

@@ -465,7 +465,10 @@ pub struct DataOptions {
     /// plan's results are defined with. A backend pass changes no result; a
     /// document pass that may change the last bits makes the run a
     /// measuring run ([`crate::passes::PassSummary::measuring`]). Names are
-    /// this binding's (`PassSwitches::parse` refuses another's).
+    /// this binding's (`PassSwitches::parse` refuses another's); a load
+    /// refuses a switched pass of a backend `compiler` does not use
+    /// ([`crate::passes::check`]). Not the planner's passes, which the run
+    /// config switches (spec/run-config.md §7.6).
     pub passes: earthsci_ast::PassSwitches,
 }
 
@@ -1004,6 +1007,7 @@ impl ModelData {
     ) -> Result<earthsci_ast::EsmProblem, String> {
         crate::passes::Builds::new(opts)
             .problem(
+                "model data",
                 earthsci_ast::ProblemInput::File(&self.file),
                 tspan,
                 || self.problem_options(names, tspan, opts),
@@ -1028,6 +1032,7 @@ impl ModelData {
     ) -> Result<earthsci_ast::EsmProblem, String> {
         builds
             .problem(
+                "initial state",
                 earthsci_ast::ProblemInput::Path(path),
                 tspan,
                 || self.problem_options(names, tspan, opts),

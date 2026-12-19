@@ -164,11 +164,11 @@ fn a_plan_in_memory_runs_with_other_values() {
     let run = |lp, values: &serde_json::Map<String, serde_json::Value>| {
         let lp: earthsci_integrator::planned::LoadedPlan<f64> = lp;
         let passes = lp.passes.clone();
-        let documents = passes.summary().documents;
+        let builds = passes.summary().builds;
         let mut server = Server::new(lp).unwrap();
         let (mut u, mut p) = server.initial(values).unwrap();
         if !values.is_empty() {
-            assert_eq!(passes.summary().documents, documents + 1);
+            assert_eq!(passes.summary().builds, builds + 1);
         }
         server.apply(values, &mut u, &mut p).unwrap();
         let out = server.run(&u, &p).unwrap();
@@ -189,7 +189,7 @@ fn a_plan_in_memory_runs_with_other_values() {
     assert_eq!(disk, run(switched, values));
     let summary = passes.summary();
     let fuse = summary.passes.iter().find(|p| p.name == "fuse").unwrap();
-    assert!(!fuse.on && fuse.documents == 0, "{summary}");
+    assert!(!fuse.on && fuse.builds == 0, "{summary}");
     // The values took effect.
     assert_ne!(disk, run(memory(), &serde_json::Map::new()));
 

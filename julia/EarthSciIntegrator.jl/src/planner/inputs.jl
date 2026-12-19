@@ -181,6 +181,30 @@ function resolve_parameter_chains(file::EarthSciAST.EsmFile)
 end
 
 """
+    check_run_config_passes(config)
+
+Refuse a run config whose `passes` names one of EarthSciAST's optimization
+passes (`run_config_invalid` at `/passes/<name>`): those are switched at run
+time (spec/operator-interface.md §8.1, D249), and the message says so rather
+than only that the schema has no such key. The run config's `passes` switch
+the planner's passes ([`planner_passes`](@ref), spec/run-config.md §7.6).
+"""
+function check_run_config_passes(config)
+    passes = get(config, "passes", nothing)
+    passes isa AbstractDict || return nothing
+    for name in keys(passes)
+        any(p -> p.name == name, EarthSciAST.optimization_passes()) || continue
+        refuse(
+            "run_config_invalid", jptr("/passes", name),
+            "`$name` is an optimization pass of EarthSciAST, not of the planner: switch it at run time with the " *
+                "runtime's `passes` option (`plan_problem(dir; passes = \"$name=off\")`, spec/operator-interface.md " *
+                "§8.1); the run config's `passes` switch the planner's passes: " * join(planner_passes(), ", ")
+        )
+    end
+    return nothing
+end
+
+"""
     read_inputs(config_path) -> PlanInputs
 
 spec/plan.md §4 steps 1–5, refusing with the step's code at its pointer.
@@ -194,6 +218,7 @@ function read_inputs(config_path::AbstractString)
         refuse("run_config_invalid", "", "the run config is not JSON: " * sprint(showerror, e))
     end
     config isa AbstractDict || refuse("run_config_invalid", "", "the run config is not a JSON object")
+    check_run_config_passes(config)
     err = schema_errors(run_config_schema(), config)
     # The schema's failure is reported at the document root: which of a
     # oneOf's branches "the" error is in has no single answer.
