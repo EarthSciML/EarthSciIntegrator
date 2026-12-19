@@ -85,14 +85,41 @@ KeptValues(names) = KeptValues(
     StoredArray[], KeptEntry[], 0, 0, ReentrantLock()
 )
 is_kept(kv::Union{Nothing, KeptValues}, name) = kv !== nothing && haskey(kv.index, name)
-# A slot the data layer fills: neither an array parameter nor a kept observed.
+# A slot the data layer fills: neither an array parameter, nor a kept
+# observed, nor an invariant observed of an operator of the plan.
 reads_data(prog, kv::Union{Nothing, KeptValues}) =
-    any(s -> s.kind !== :array_parameter && !is_kept(kv, s.name), EarthSciAST.forcing_slots(prog))
+    any(s -> s.kind !== :array_parameter && !is_kept(kv, s.name) && !is_invariant(s.name), EarthSciAST.forcing_slots(prog))
 current_kept() = get(task_local_storage(), :esi_kept_values, nothing)
 
-"""Run `f` with the kept values `kv` and the array store `store` as those of the documents it binds."""
-with_plan_inputs(f, kv, store) =
-    task_local_storage(() -> task_local_storage(f, :esi_array_store, store), :esi_kept_values, kv)
+"""
+    InvariantDoc
+
+An algebraic operator's invariant document (spec/plan.md §6.13,
+spec/operator-interface.md §8.8, D251): the observeds of its residual and
+frozen residual documents that read none of its unknowns and no parameter
+its solves' recovery scales, and the document's evaluator (a
+[`FrozenDocs`](@ref), bound once the plan's layout and parameters are
+known). A solve evaluates it once at its start ([`with_invariants`](@ref)),
+and the readers take each observed's values in their forcing slot of its
+name.
+"""
+mutable struct InvariantDoc
+    op::String
+    names::Vector{String}
+    index::Dict{String, Int}
+    F::Any
+    forcing::Union{Nothing, ForcingRuntime}
+    fs::EpochSetRef
+    evaluations::Int
+end
+InvariantDoc(op, names) = InvariantDoc(String(op), String.(names), Dict(String(x) => i for (i, x) in enumerate(names)), nothing, nothing, EpochSetRef(), 0)
+# The plan's invariant documents by operator, while the plan loads.
+current_invariant_docs() = get(task_local_storage(), :esi_invariant_docs, nothing)
+is_invariant(name) = (d = current_invariant_docs(); d !== nothing && any(inv -> haskey(inv.index, name), values(d)))
+
+"""Run `f` with the loaded plan's inputs available to the documents it binds."""
+with_plan_inputs(f, kv, store, invs) =
+    task_local_storage(() -> task_local_storage(() -> task_local_storage(f, :esi_invariant_docs, invs), :esi_array_store, store), :esi_kept_values, kv)
 
 """The kept values for parameters `p`, and their generation, evaluated again when a parameter they read changed."""
 function kept_values!(kv::KeptValues, p)
@@ -167,11 +194,19 @@ struct ArrayInputs
     lock::ReentrantLock
     id::UInt64
     prog::Any
+    # (slot, invariant observed's position) of each slot that reads an
+    # invariant observed of its operator (spec/plan.md §6.13), and that
+    # operator's invariant document.
+    invariant_slots::Vector{Tuple{Int, Int}}
+    invariant::Union{Nothing, InvariantDoc}
 end
 ArrayInputs() = ArrayInputs(Tuple{Int, Int}[], nothing, nothing)
-ArrayInputs(kept_slots::Vector{Tuple{Int, Int}}, kept::Union{Nothing, KeptValues}, prog, store = nothing) = ArrayInputs(
+ArrayInputs(
+    kept_slots::Vector{Tuple{Int, Int}}, kept::Union{Nothing, KeptValues}, prog, store = nothing,
+    invariant_slots = Tuple{Int, Int}[], invariant = nothing
+) = ArrayInputs(
     Tuple{Int, UnitRange{Int}}[], Tuple{Int, StoredArray}[], kept_slots, kept, store, Ref{Union{Nothing, Tuple{UInt64, Int, UInt64, EarthSciAST.ForcingSet}}}(nothing),
-    ReentrantLock(), _next_param_id(), prog
+    ReentrantLock(), _next_param_id(), prog, invariant_slots, invariant
 )
 
 """A scope's array parameters and kept observeds are fixed across its evaluations."""
@@ -182,12 +217,25 @@ mutable struct ScopedArrayInputs
 end
 ScopedArrayInputs() = ScopedArrayInputs(Dict{UInt64, EarthSciAST.ForcingSet}(), nothing, ReentrantLock())
 
-function ArrayInputs(prog, pnames; kept::Union{Nothing, KeptValues} = current_kept(), store::Union{Nothing, ArrayStore} = current_store())
+function ArrayInputs(
+        prog, pnames; kept::Union{Nothing, KeptValues} = current_kept(),
+        store::Union{Nothing, ArrayStore} = current_store(), invariant::Union{Nothing, InvariantDoc} = nothing
+    )
     kept_slots = Tuple{Int, Int}[
         (i, kept.index[slot.name]) for (i, slot) in enumerate(EarthSciAST.forcing_slots(prog))
             if slot.kind !== :array_parameter && is_kept(kept, slot.name)
     ]
-    inputs = ArrayInputs(kept_slots, isempty(kept_slots) ? nothing : kept, prog, store)
+    invariant_slots = Tuple{Int, Int}[]
+    if invariant !== nothing
+        for (i, slot) in enumerate(EarthSciAST.forcing_slots(prog))
+            slot.kind !== :array_parameter && haskey(invariant.index, slot.name) &&
+                push!(invariant_slots, (i, invariant.index[slot.name]))
+        end
+    end
+    inputs = ArrayInputs(
+        kept_slots, isempty(kept_slots) ? nothing : kept, prog, store,
+        invariant_slots, isempty(invariant_slots) ? nothing : invariant
+    )
     for (i, slot) in enumerate(EarthSciAST.forcing_slots(prog))
         slot.kind === :array_parameter || continue
         a = store === nothing ? nothing : get(store, slot.name, nothing)
@@ -213,6 +261,26 @@ values and the array parameters are the same, the array parameters compared
 bit for bit unless the forward run already found them current.
 """
 function with_array_inputs(inputs::ArrayInputs, fs, p)
+    fs = _with_array_inputs(inputs, fs, p)
+    isempty(inputs.invariant_slots) && return fs
+    # §6.13 (D251): the invariant values of the solve the task is in.
+    scope = get(task_local_storage(), :esi_invariant_values, nothing)
+    entry = scope === nothing ? nothing : get(scope, inputs.invariant, nothing)
+    entry === nothing &&
+        error("a document of operator $(inputs.invariant.op) reads its invariant observeds outside a solve (spec/plan.md §6.13)")
+    vals, sets, lk = entry
+    return lock(lk) do
+        get!(sets, (inputs.id, fs.epoch)) do
+            set = fs
+            for (i, k) in inputs.invariant_slots
+                set = EarthSciAST.replace_forcing(set, i, vals[k])
+            end
+            set
+        end
+    end
+end
+
+function _with_array_inputs(inputs::ArrayInputs, fs, p)
     isempty(inputs.slots) && isempty(inputs.stored) && isempty(inputs.kept_slots) && return fs
     scope = get(task_local_storage(), :esi_scoped_array_inputs, nothing)
     if scope !== nothing
@@ -814,7 +882,9 @@ function bind_document(d::PlanDocument, L::DofLayout, pnames::Vector{String}, op
             throw(ConfigError("operator '$opname': $(basename(d.path))'s problem has parameter $s, which the model does not declare"))
             for s in d.fpnames
     ]
-    return _with(d; perm, pidx, fpidx, array_inputs = ArrayInputs(d.prog, pnames))
+    invs = current_invariant_docs()
+    invariant = invs === nothing ? nothing : get(invs, String(opname), nothing)
+    return _with(d; perm, pidx, fpidx, array_inputs = ArrayInputs(d.prog, pnames; invariant))
 end
 
 function _acquire(d::PlanDocument)::DocWorkspace
@@ -2152,6 +2222,8 @@ struct PlanProblem
     kept::Union{Nothing, KeptValues}
     # The array parameters held apart from the parameter vector (D218).
     arrays::ArrayStore
+    # Each solved operator's invariant document (spec/plan.md §6.13), or `nothing`.
+    invariants::Union{Nothing, Dict{String, InvariantDoc}}
 end
 
 pass_summary(pp::PlanProblem) = pass_summary(pp.builds)
@@ -2245,9 +2317,13 @@ function plan_problem(dir::AbstractString; kwargs...)
     # The plan's kept observeds (spec/plan.md §6.12): every document bound
     # while the plan loads reads them from one evaluator.
     kv = haskey(plan, "kept") ? KeptValues(plan["kept"]) : nothing
-    # The array parameters a run of the loaded plan may set (D218), which
-    # every document bound while the plan loads reads.
-    return with_plan_inputs(() -> plan_problem(dir, plan, kv; kwargs...), kv, ArrayStore())
+    # §6.13 (D251): each solved operator's invariant document, which its
+    # residual and frozen residual documents read while the plan loads.
+    invs = Dict{String, InvariantDoc}(
+        String(o) => InvariantDoc(o, e["invariant"]) for (o, e) in plan["operators"] if e isa AbstractDict && haskey(e, "invariant")
+    )
+    # Bind documents against the same store that will hold served arrays.
+    return with_plan_inputs(() -> plan_problem(dir, plan, kv; kwargs...), kv, ArrayStore(), invs)
 end
 
 function plan_problem(
@@ -2371,6 +2447,20 @@ function plan_problem(
     # A frozen operator or an explicitly advanced split operator can omit
     # its Jacobian. Implicit split operators may provide only the own-state bands.
     root = build_snode(schedule, "root", "/schedule", false)
+    block_steps = Set{String}()
+    for node in allnodes(root)
+        if node.kind == "solve" && get(node.spec["method"], "step_scope", "") == "block"
+            push!(block_steps, node.spec["solve"])
+        elseif node.kind == "coupled"
+            init = get(node.spec, "initialize", nothing)
+            init === nothing && continue
+            get(init, "step_scope", "") == "block" || continue
+            ls = get(init, "linsolve", nothing)
+            ls isa AbstractDict && (haskey(ls, "block_lu") || haskey(ls, "sparse_block_lu")) || continue
+            alg = filter(n -> first_kind(n) == "residual", leaf_ops(node))
+            length(alg) == 1 && push!(block_steps, only(alg))
+        end
+    end
     fonly = frozen_only(root)
     split_only, implicit_split = split_jacobian_uses(
         root, name -> begin
@@ -2442,6 +2532,17 @@ function plan_problem(
         # Among `docs`, so that its baked parameters are checked as the others'.
         docs[("kept", "kept", false)] = build_plan_document(kept_path, "kept", tspan; builds, json = String(kept_bytes), arrays)
     end
+    # §6.13 (D251): each solved operator's invariant document, built as a
+    # map document.
+    invs = current_invariant_docs()
+    invariant_docs = Dict{String, PlanDocument}()
+    for (o, _) in (invs === nothing ? () : invs)
+        rel = "derived/$o.invariant.esm"
+        haskey(plan["derived"], rel) && plan["derived"][rel]["kind"] == "invariant" ||
+            throw(ConfigError("operator '$o' has invariant observeds and no invariant document $rel"))
+        path, _, _ = checked_rel(rel, "the invariant document of '$o'")
+        invariant_docs[o] = docs[(o, "invariant", false)] = build_plan_document(path, "invariant", tspan; builds, arrays)
+    end
     # A held operator's documents hold its held observeds as states beside
     # the model's (spec/plan.md §5.4.1).
     held_of(n) = String[String(x) for x in get(plan["operators"][n], "held", Any[])]
@@ -2457,7 +2558,8 @@ function plan_problem(
     alldocs(n) = filter(!isnothing, haskey(timed, n) ? [built[n]..., timed[n]] : [built[n]...])
     for (n, d) in vcat(
                 [(n, d) for n in names for d in alldocs(n)], [(k[1], d) for (k, d) in observed],
-                state_doc === nothing ? [] : [("state", state_doc)], kept_doc === nothing ? [] : [("kept", kept_doc)]
+                state_doc === nothing ? [] : [("state", state_doc)], kept_doc === nothing ? [] : [("kept", kept_doc)],
+                [(o, d) for (o, d) in invariant_docs]
             ),
             s in EarthSciAST.parameters(d.prog)
         s.default === nothing &&
@@ -2479,7 +2581,7 @@ function plan_problem(
             haskey(fed, x) && throw(ConfigError("field $x is data-fed: its gradient is the forcing stage's"))
         end
         docs_with_arrays = Iterators.flatten(
-            ((first_rhs,), (d for n in names for d in alldocs(n)), values(observed), kept_doc === nothing ? () : (kept_doc,))
+            ((first_rhs,), (d for n in names for d in alldocs(n)), values(observed), kept_doc === nothing ? () : (kept_doc,), values(invariant_docs))
         )
         for d in docs_with_arrays
             dflt = EarthSciAST.default_forcing_set(d.prog)
@@ -2508,6 +2610,11 @@ function plan_problem(
     if kept_doc !== nothing
         bind_kept!(kv, kept_doc, L, pnames, tspan[1])
     end
+    for (o, d) in invariant_docs
+        invs[o].F = observed_eval(o, "invariant", d, L, pnames)
+        length(invs[o].F.fdofs) == length(invs[o].names) ||
+            throw(ConfigError("derived/$o.invariant.esm evaluates $(length(invs[o].F.fdofs)) observeds for the operator's $(length(invs[o].names)) invariant observeds"))
+    end
     # The data (spec/operator-interface.md §8.4): the plan's model, located by
     # its `inputs` entry and checked against its hash, gives the providers.
     F, mfile, mflat = nothing, nothing, nothing
@@ -2525,7 +2632,7 @@ function plan_problem(
         shapes = forcing_shapes(mflat, plan["forcing"])
         function check_slots(n, d, auxiliary)
             for s in EarthSciAST.forcing_slots(d.prog)
-                (s.kind === :array_parameter || is_kept(kv, s.name)) && continue
+                (s.kind === :array_parameter || is_kept(kv, s.name) || is_invariant(s.name)) && continue
                 ((auxiliary || s.name in operator_readers) && haskey(shapes, s.name)) || throw(
                     ConfigError("operator '$n': $(basename(d.path)) has a forcing slot $(s.name), which has no matching forcing entry in the plan")
                 )
@@ -2539,12 +2646,20 @@ function plan_problem(
         for n in names, d in alldocs(n)
             check_slots(n, d, false)
         end
+        for (n, d) in invariant_docs
+            check_slots(n, d, true)
+        end
         for ((n, _), d) in observed
             check_slots(n, d, true)
         end
         state_doc === nothing || check_slots("state", state_doc, true)
         root = cache_root === nothing ? joinpath(dir, "data-cache") : String(cache_root)
         F = forcing_runtime(mfile, plan, tspan, sort!(collect(readers)); cache_root = root, url_overrides, flat = mflat)
+        for (n, d) in invariant_docs
+            if any(s -> haskey(F.records, s.name), EarthSciAST.forcing_slots(d.prog))
+                invs[n].forcing = F
+            end
+        end
     end
     # The switching surfaces (spec/methods.md §16.1, §16.2): the comparison
     # sites of each term operator's right-hand-side document, operators in
@@ -2605,7 +2720,7 @@ function plan_problem(
         jac_src, time_src = source(j), source(tdoc)
         entry = plan["operators"][n]
         function shifted_product_build(kind, source)
-            return with_plan_inputs(kv, store) do
+            return with_plan_inputs(kv, store, invs) do
                 # A comparison that is no cell of a site is evaluated as written,
                 # as the right-hand side evaluates it (§16.1).
                 x = with_shifts(JSON.parse(source), mine; reductions = true)
@@ -2631,7 +2746,7 @@ function plan_problem(
             products[kind] = LazyProduct(() -> shifted_product_build(kind, product_src))
         end
         return DeferredBuild{SwitchingDocs}() do
-            with_plan_inputs(kv, store) do
+            with_plan_inputs(kv, store, invs) do
                 json = JSON.parse(rhs_src)
                 g = bj(switching_document(json, mine), "rhs")
                 gsites = NTuple{3, Int}[(sites[k][2], first_slot(g, cell1(function_name(k), s)), site_cells(s)) for (k, s) in mine]
@@ -2748,9 +2863,11 @@ function plan_problem(
         vj = haskey(entry, "vjp") ? Any[param_product(n, "vjp", entry, L, pnames, doc)] : Any[]
         fv = haskey(entry, "frozen_vjp") ?
             Any[param_product(n, "frozen_vjp", entry, canonical_layout(doc(n, "frozen_residual")), pnames, doc)] : Any[]
+        blocks, axes = solve_blocks(n, entry, L, resjson, info)
+        independent = n in block_steps && blocks !== nothing && length(blocks) > 1 && residual_is_cell_local(ops[n], axes)
         info = AlgebraicInfo(
-            info.dofs, info.names, info.lower, info.upper, fz, solve_blocks(n, entry, L, resjson, info), resjson, ext, vj, fv,
-            nothing, nothing, isempty(store) ? nothing : store
+            info.dofs, info.names, info.lower, info.upper, fz, blocks, resjson, ext, vj, fv,
+            nothing, nothing, independent, isempty(store) ? nothing : store
         )
         algebraic[n] = info
     end
@@ -2845,7 +2962,7 @@ function plan_problem(
         # Resolve eagerly if documents may bake different defaults for a scalar.
         matching_defaults || resolve_baked_defaults!(baked_defaults, pending_baked_defaults, tspan)
     end
-    return PlanProblem(prob, plan, L, F, array_extents, baked_defaults, pending_baked_defaults, builds, kv, store)
+    return PlanProblem(prob, plan, L, F, array_extents, baked_defaults, pending_baked_defaults, builds, kv, store, invs)
 end
 
 """The index sets of variable `name` as declared in a derived document's JSON (`[]` for a scalar)."""
@@ -2869,11 +2986,12 @@ A `cell_block` plan lists its elements (a variable and its indices along the
 axes inside the cell) and its cell axes; a `block_diagonal` plan has one
 element per variable, in its `ordering` of `vars`, and every axis is a cell
 axis. Elements of variables the operator only reads are left out. Blocks
-are in column-major order of their cells.
+are in column-major order of their cells. Return the blocks and the axes
+that identify their cells, or an empty axis list when these are unknown.
 """
 function solve_blocks(name, entry, L::DofLayout, docjson, info)
     st = entry["structure"]
-    haskey(st, "block") || return nothing
+    haskey(st, "block") || return nothing, String[]
     blk = st["block"]
     cellaxes, elems = if haskey(blk, "elements")
         String.(blk["cell_axes"]), Tuple{String, Vector{Int}}[(String(e[1]), Int.(e[2])) for e in blk["elements"]]
@@ -2888,8 +3006,9 @@ function solve_blocks(name, entry, L::DofLayout, docjson, info)
     bad(msg) = throw(ConfigError("operator '$name': its block structure: $msg"))
     groups = Dict{Vector{Int}, Vector{Int}}()
     k = 0
-    for z in unique(info.names)
-        shape = declared_shape(docjson, z, name)
+    unknowns = unique(info.names)
+    shapes = [declared_shape(docjson, z, name) for z in unknowns]
+    for (z, shape) in zip(unknowns, shapes)
         cd = cellaxes === nothing ? collect(eachindex(shape)) : Int[
                 something(findfirst(==(a), shape), 0) for a in cellaxes
             ]
@@ -2907,7 +3026,23 @@ function solve_blocks(name, entry, L::DofLayout, docjson, info)
     k == length(info.dofs) || bad("the unknowns are not those of the plan entry")
     out = Vector{Int}[groups[key] for key in sort!(collect(keys(groups)); by = reverse)]
     any(g -> any(==(0), g), out) && bad("a cell lacks an element of its block")
-    return out
+    # With block_diagonal the cell axes are the unknowns' common shape.
+    axes = cellaxes === nothing ?
+        (isempty(shapes) || !allequal(shapes) ? String[] : first(shapes)) : cellaxes
+    return out, axes
+end
+
+function residual_is_cell_local(op::PlannedOperator, axes)
+    isempty(axes) && return false
+    isdefined(EarthSciAST, :cell_program) || return false
+    (op.sw === nothing && op.held === nothing && op.rhs.held === nothing) || return false
+    try
+        EarthSciAST.cell_program(op.rhs.prog, axes; chunk = 1)
+        return true
+    catch err
+        err isa EarthSciAST.EarthSciASTError || rethrow()
+        return false
+    end
 end
 
 """
@@ -3246,9 +3381,9 @@ function deferable_jacobian(flat, r, entry)
 end
 
 function deferred_document(path, src, name, tspan, layout, pnames, builds::PassBuilds)
-    kv, store = current_kept(), current_store()
+    kv, store, invs = current_kept(), current_store(), current_invariant_docs()
     return DeferredBuild{PlanDocument}() do
-        with_plan_inputs(kv, store) do
+        with_plan_inputs(kv, store, invs) do
             bind_document(build_plan_document(path, name, tspan; builds, json = src), layout, pnames, name)
         end
     end

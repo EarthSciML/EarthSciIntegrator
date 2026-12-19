@@ -1,12 +1,86 @@
 use earthsci_integrator::algebraic::SolveMethod;
-use earthsci_integrator::planned::load_plan;
+use earthsci_integrator::forcing::DataOptions;
+use earthsci_integrator::planned::{load_plan, load_plan_with_array_inputs};
 use earthsci_integrator::schedule::RunSpec;
+use earthsci_integrator::serve::Server;
 use earthsci_integrator_planner::astdiff::AstDiffBands;
 use earthsci_integrator_planner::{plan, Options, PlanError};
 use serde_json::{json, Value};
 use std::path::Path;
 
 const FIXTURE: &str = "../../tests/conformance/plans/fixtures/step_increment";
+
+#[test]
+fn served_increment_bindings_need_no_host_array_names() {
+    for array in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut model = json!({
+            "esm": "2.4.0",
+            "metadata": {"name": "increments"},
+            "models": {"M": {
+                "variables": {
+                    "x": {"type": "unknown", "default": 1},
+                    "y": {"type": "unknown", "default": 3},
+                    "a": {"type": "parameter", "default": 0}
+                },
+                "equations": [
+                    {"lhs": {"op": "D", "args": ["x"], "wrt": "t"}, "rhs": "x"},
+                    {"lhs": {"op": "D", "args": ["y"], "wrt": "t"}, "rhs": "a"}
+                ]
+            }},
+            "solver": {"time_span": {"start": 0, "end": 1}}
+        });
+        if array {
+            model["index_sets"] = json!({"cell": {"kind": "interval", "size": 2}});
+            for name in ["x", "y", "a"] {
+                model["models"]["M"]["variables"][name]["shape"] = json!(["cell"]);
+            }
+        }
+        let config = json!({
+            "esm_integrator": "0.1.0",
+            "model": "model.esm",
+            "operators": {
+                "grow": {"select": {"variables": "M.x"}},
+                "read": {"select": {"variables": "M.y"}}
+            },
+            "step": {"dt": 1},
+            "schedule": {"sequence": [
+                {"leaf": "grow", "id": "growth", "alg": "ForwardEuler", "dt": "step"},
+                {"leaf": "read", "alg": "ForwardEuler", "dt": "step",
+                 "uses_increment": [{"from": "growth", "states": {"M.a": "M.x"}}]}
+            ]}
+        });
+        let input = dir.path().join("run.json");
+        std::fs::write(dir.path().join("model.esm"), model.to_string()).unwrap();
+        std::fs::write(&input, config.to_string()).unwrap();
+        let plan_dir = dir.path().join("plan");
+        plan(&input, &Options::default(), &AstDiffBands)
+            .and_then(|p| p.write(&plan_dir))
+            .unwrap();
+        let lp = load_plan_with_array_inputs::<f64, &str>(&plan_dir, &DataOptions::default(), [])
+            .unwrap();
+        let mut server = Server::new(lp).unwrap();
+        if array {
+            let request = json!({"M.a": [4, 5]});
+            let values = request.as_object().unwrap();
+            let (mut u, mut p) = server.initial(values).unwrap();
+            let error = server.apply(values, &mut u, &mut p).unwrap_err();
+            assert!(
+                error.contains("M.a") && error.contains("--array-parameters"),
+                "{error}"
+            );
+        }
+        let (u, p) = server.initial(&Default::default()).unwrap();
+        let run = server.run(&u, &p).unwrap();
+        let states = server.states_json(&run.outputs);
+        let want = if array {
+            json!([4.0, 4.0])
+        } else {
+            json!([4.0])
+        };
+        assert_eq!(states["states"]["M.y"][1], want);
+    }
+}
 
 #[test]
 fn remap_reads_the_net_change_of_each_cell() {
