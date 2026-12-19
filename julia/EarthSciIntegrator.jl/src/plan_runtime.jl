@@ -138,7 +138,7 @@ A document's scheduled array parameters and kept observeds, with a reusable
 forcing set: the last one built, with the base forcing set's epoch, the kept
 values' generation and the forward run it was last found current in (0: none,
 D261). `id` tells the document's inputs from every other's under a parameter
-scope.
+scope; `prog` is the document's program, which a set is built for.
 """
 struct ArrayInputs
     slots::Vector{Tuple{Int, UnitRange{Int}}}
@@ -148,11 +148,12 @@ struct ArrayInputs
     cache::Base.RefValue{Union{Nothing, Tuple{UInt64, Int, UInt64, EarthSciAST.ForcingSet}}}
     lock::ReentrantLock
     id::UInt64
+    prog::Any
 end
-ArrayInputs() = ArrayInputs(Tuple{Int, Int}[], nothing)
-ArrayInputs(kept_slots::Vector{Tuple{Int, Int}}, kept::Union{Nothing, KeptValues}) = ArrayInputs(
+ArrayInputs() = ArrayInputs(Tuple{Int, Int}[], nothing, nothing)
+ArrayInputs(kept_slots::Vector{Tuple{Int, Int}}, kept::Union{Nothing, KeptValues}, prog) = ArrayInputs(
     Tuple{Int, UnitRange{Int}}[], kept_slots, kept, Ref{Union{Nothing, Tuple{UInt64, Int, UInt64, EarthSciAST.ForcingSet}}}(nothing),
-    ReentrantLock(), _next_param_id()
+    ReentrantLock(), _next_param_id(), prog
 )
 
 """A scope's array parameters and kept observeds are fixed across its evaluations."""
@@ -168,7 +169,7 @@ function ArrayInputs(prog, pnames; kept::Union{Nothing, KeptValues} = current_ke
         (i, kept.index[slot.name]) for (i, slot) in enumerate(EarthSciAST.forcing_slots(prog))
             if slot.kind !== :array_parameter && is_kept(kept, slot.name)
     ]
-    inputs = isempty(kept_slots) ? ArrayInputs() : ArrayInputs(kept_slots, kept)
+    inputs = ArrayInputs(kept_slots, isempty(kept_slots) ? nothing : kept, prog)
     for (i, slot) in enumerate(EarthSciAST.forcing_slots(prog))
         slot.kind === :array_parameter || continue
         r = increment_range(pnames, slot.name, prod(slot.shape))
@@ -218,11 +219,17 @@ function _array_inputs_set(inputs::ArrayInputs, fs, p)
     ra = current_run_arrays()
     return lock(inputs.lock) do
         cached = inputs.cache[]
-        if cached !== nothing && cached[1] == fs.epoch && cached[2] == gen && _arrays_current(cached, inputs, p, ra)
-            ra === nothing || (inputs.cache[] = (cached[1], cached[2], ra.id, cached[4]))
-            return cached[4]
+        filled = if cached !== nothing && cached[1] == fs.epoch && _arrays_current(cached, inputs, p, ra)
+            if cached[2] == gen
+                ra === nothing || (inputs.cache[] = (cached[1], cached[2], ra.id, cached[4]))
+                return cached[4]
+            end
+            # Only the kept values changed: the cached set's array buffers
+            # serve (a set's buffers are never written).
+            fill_array_inputs(inputs, cached[4], p, vals; arrays = false)
+        else
+            fill_array_inputs(inputs, fs, p, vals)
         end
-        filled = fill_array_inputs(inputs, fs, p, vals)
         inputs.cache[] = (fs.epoch, gen, ra === nothing ? UInt64(0) : ra.id, filled)
         return filled
     end
@@ -244,14 +251,21 @@ function _arrays_current(cached, inputs::ArrayInputs, p, ra::Union{Nothing, RunA
     return true
 end
 
-function fill_array_inputs(inputs, fs, p, kept = nothing)
-    for (i, r) in inputs.slots
-        fs = EarthSciAST.replace_forcing(fs, i, p[r])
+# `fs` with the array parameters' slots (unless `arrays` is false) and the
+# kept observeds' slots replaced: one set built for the document's program,
+# sharing `fs`'s other buffers.
+function fill_array_inputs(inputs, fs, p, kept = nothing; arrays = true)
+    (arrays ? isempty(inputs.slots) : true) && isempty(inputs.kept_slots) && return fs
+    bufs = Vector{Any}(fs.bufs)
+    if arrays
+        for (i, r) in inputs.slots
+            bufs[i] = p[r]
+        end
     end
     for (i, k) in inputs.kept_slots
-        fs = EarthSciAST.replace_forcing(fs, i, kept[k])
+        bufs[i] = kept[k]
     end
-    return fs
+    return EarthSciAST.forcing_set(inputs.prog, bufs)
 end
 
 # The state slots of one block at cell coordinates zero, and the stride

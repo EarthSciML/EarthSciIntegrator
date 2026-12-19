@@ -116,7 +116,7 @@ end
         @testset "one parameter scan per scope" begin
             # The cache is warm. Count the reads used to validate it while
             # lane submissions reuse a forcing set and then change epochs.
-            kept_inputs = MP.ArrayInputs(inputs.kept_slots, kv)
+            kept_inputs = MP.ArrayInputs(inputs.kept_slots, kv, rhs.prog)
             p = KeptParameterReads(shared.p, zeros(Int, length(shared.p)))
             fs = MP.EarthSciAST.default_forcing_set(rhs.prog)
             slot, _ = first(inputs.kept_slots)
