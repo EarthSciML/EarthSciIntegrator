@@ -133,6 +133,63 @@ end
 
 has_own_jacobian_column(writes, structure) = any(b -> b["col"] in writes, structure["bands"])
 
+_names_in(v) = v === nothing ? String[] : v isa AbstractString ? [String(v)] : String[String(x) for x in v]
+
+"""
+    own_columns_only(node, op, writes) -> Bool
+
+Whether every use of operator `op` that reads its Jacobian reads only the
+columns of the states `op` writes (`writes`; §6.2, D257): a leaf that
+advances `op` alone with no operator frozen into it, a `solve` of `op` whose
+`unknowns` (all of `writes` when absent) are among `writes`, and an implicit
+split's fast stage. A `coupled` node, a leaf that also advances or freezes
+another operator, and an `implicit_after` entry read, or may read, other
+columns, and so does a node of a kind this walk does not list that names
+`op`. Uses that read no Jacobian (an explicit split's stages, a `frozen`
+list) do not count; `false` when no use reads it. `node` is the written,
+generated or resolved schedule (the Rust planner's `schedule::own_columns_only`).
+"""
+own_columns_only(node, op::AbstractString, writes) = _own_column_uses(node, String(op), Set{String}(writes)) === true
+
+function _own_column_uses(node, op::String, writes::Set{String})
+    node isa AbstractDict || return nothing
+    leaf = _names_in(get(node, "leaf", nothing))
+    if op in leaf
+        return length(leaf) == 1 && isempty(get(node, "frozen", Any[]))
+    end
+    op in _names_in(get(node, "coupled", nothing)) && return false
+    if op in _names_in(get(node, "solve", nothing))
+        return all(in(writes), _names_in(get(node, "unknowns", nothing)))
+    end
+    if haskey(node, "split_explicit")
+        body = node["split_explicit"]
+        if op in _names_in(get(body, "fast", nothing))
+            return get(split_fast_algorithm(body), "vertical", "implicit") == "explicit" ? nothing : true
+        end
+        any(e -> get(e, "op", nothing) == op, split_after(body)) && return false
+        return nothing
+    end
+    for k in ("sequence", "strang")
+        haskey(node, k) || continue
+        uses = filter(!isnothing, Any[_own_column_uses(c, op, writes) for c in node[k]])
+        return isempty(uses) ? nothing : all(==(true), uses)
+    end
+    for k in ("subcycle", "every")
+        haskey(node, k) && return _own_column_uses(node[k], op, writes)
+    end
+    # A leaf, coupled node, solve or map that does not advance the operator
+    # reads no Jacobian of it (a `frozen` list reads its right-hand side).
+    any(k -> haskey(node, k), ("leaf", "coupled", "solve", "map")) && return nothing
+    # A node of a kind this walk does not list that names the operator
+    # anywhere: its use is not known, so it may read every column.
+    return _names_anywhere(node, op) ? false : nothing
+end
+
+_names_anywhere(v::AbstractString, op) = v == op
+_names_anywhere(v::AbstractVector, op) = any(x -> _names_anywhere(x, op), v)
+_names_anywhere(v::AbstractDict, op) = any(x -> _names_anywhere(x, op), values(v))
+_names_anywhere(v, op) = false
+
 function frozen_refs(n::SNode)
     refs = Tuple{String, String}[]
     body = is_split(n) ? n.spec["split_explicit"] : n.spec

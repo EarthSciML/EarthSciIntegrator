@@ -6,7 +6,7 @@ spec/toy-problems.md §1.16 (`tests/conformance/toys/subcycle_groups.esm`): the 
 
 The root is a sequence. Its first child is the subcycle `groups`: `group` `["cell"]`, `group_dims` `{"Box.x": [1], "Box.z": [1]}` (the variables its child writes: the decay leaf's state and the solve's unknown), `limits` `[{"expr": {"args": [0.1, "Box.k"], "op": "/"}, "name": "xlim"}]` as written, `after` `z_solve`, `resolution` `"none"`, no `tolerance`; its child the sequence of the solve node `z_solve` (newton, `block_lu`) and the ForwardEuler leaf over `decay` with `dt` `step`. The second child is the ForwardEuler leaf over `mix` and `vdecay`. The coupling test passes: the decay terms read `x` and `z` at their own cell, the solve's residual reads `z` at its own cell, and the limit reads `k` at its own cell.
 
-**Derived.** alg.jacobian.esm, alg.residual.esm, decay.jacobian.esm, decay.rhs.esm, mix.jacobian.esm, mix.rhs.esm, vdecay.jacobian.esm, vdecay.rhs.esm, xlim.limit.esm. `xlim.limit.esm`'s `FrozenEval.frozen_1` has `shape` `["cell"]` (the group sets) and `default` 0.0; `D(frozen_1)` is the `faq` with `output_idx` `["_l1"]`, `ranges` `_l1` from `cell` and `reduce` `"min"` of `0.1 / index(Box.k, _l1)`: the limit's value at each cell.
+**Derived.** alg.jacobian.esm, alg.residual.esm, decay.rhs.esm, decay.split_jacobian.esm, mix.jacobian.esm, mix.rhs.esm, vdecay.jacobian.esm, vdecay.rhs.esm, xlim.limit.esm. `xlim.limit.esm`'s `FrozenEval.frozen_1` has `shape` `["cell"]` (the group sets) and `default` 0.0; `D(frozen_1)` is the `faq` with `output_idx` `["_l1"]`, `ranges` `_l1` from `cell` and `reduce` `"min"` of `0.1 / index(Box.k, _l1)`: the limit's value at each cell.
 
 ## faq
 

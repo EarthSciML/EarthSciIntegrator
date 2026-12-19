@@ -1045,11 +1045,14 @@ fn lockstep_lanes_match_groups_alone() {
     let kpp = json!({"controller": "KPP", "dt0": 0.6, "reltol": 1e-3, "abstol": 1e-6,
         "dt_scope": "global"});
     let pi = json!({"reltol": 1e-4, "abstol": 1e-8, "dt_scope": "global"});
+    let mut rodas3 = pi.clone();
+    rodas3["dt0"] = json!(0.6);
     let max = json!({"max": 1.5});
     let own = json!({"name": "lim", "expr": {"op": "/", "args": [40, "Box.r"]}});
     let cases = [
         ("kpp_max", "KPP_Rodas3", kpp.clone(), max.clone()),
         ("kpp_own", "KPP_Rodas3", kpp, own.clone()),
+        ("rodas3_max", "Rodas3", rodas3, max.clone()),
         ("rodas4_max", "Rodas4", pi.clone(), max),
         ("ros3p_own", "ROS3P", pi, own),
     ];
@@ -1074,6 +1077,15 @@ fn lockstep_lanes_match_groups_alone() {
             counts.iter().any(|c| c.1 > 0),
             "{case}: no group rejected a step: {counts:?}"
         );
+        // Both Rodas3 variants reuse stage one's RHS at stage two (D264).
+        // Count error-rejected attempts too, since they evaluate the stages.
+        if matches!(alg, "Rodas3" | "KPP_Rodas3") {
+            let attempts: u64 = counts
+                .iter()
+                .map(|(accepted, rejected)| accepted + rejected)
+                .sum();
+            assert_eq!(alone.rhs_calls, 3 * attempts, "{case}: RHS calls");
+        }
         let subcycles = grouped_subcycles(&spec.schedule.root);
         assert_eq!(subcycles.len(), 1, "{case}");
         for threads in [1, 16] {

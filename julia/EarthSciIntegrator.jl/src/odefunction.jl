@@ -3,12 +3,17 @@
 # (A SciMLBase package extension until SciMLBase became a dependency.)
 
 function odefunction(ops::OperatorSum; inplace::Bool = true)
-    jac = (J, u, p, t) -> (fill!(J, zero(eltype(J))); jac!(ops, DenseJacobian(J), u, p, t); J)
-    tgrad = (dT, u, p, t) -> (fill!(dT, zero(eltype(dT))); ft!(ops, dT, u, p, t); dT)
-    vjp = (out, w, u, p, t) -> (fill!(out, zero(eltype(out))); vjp_u!(ops, out, u, p, t, w); out)
-    jvp = (out, v, u, p, t) -> (fill!(out, zero(eltype(out))); jvp_u!(ops, out, u, p, t, v); out)
+    # Unbound planned operators act on the full model state.
+    has_jac = all(op -> provides(op, :jac) && (!(op isa PlannedOperator) || isempty(op.unscattered_reads)), ops.ops)
+    has_tgrad = all(op -> !depends_on_t(op) || provides(op, :ft), ops.ops)
     if inplace
         f! = (du, u, p, t) -> (eval_rhs!(du, ops, u, p, t); nothing)
+        jac = has_jac ? (J, u, p, t) -> (fill!(J, zero(eltype(J))); jac!(ops, DenseJacobian(J), u, p, t); J) : nothing
+        tgrad = has_tgrad ? (dT, u, p, t) -> (fill!(dT, zero(eltype(dT))); ft!(ops, dT, u, p, t); dT) : nothing
+        vjp = all(op -> provides(op, :vjp_u), ops.ops) ?
+            (out, w, u, p, t) -> (fill!(out, zero(eltype(out))); vjp_u!(ops, out, u, p, t, w); out) : nothing
+        jvp = all(op -> provides(op, :jvp_u), ops.ops) ?
+            (out, v, u, p, t) -> (fill!(out, zero(eltype(out))); jvp_u!(ops, out, u, p, t, v); out) : nothing
         return SciMLBase.ODEFunction{true}(f!; jac, tgrad, vjp, jvp)
     else
         _T(u, p, t) = promote_type(eltype(u), eltype(p), typeof(t))
@@ -27,7 +32,7 @@ function odefunction(ops::OperatorSum; inplace::Bool = true)
             ft!(ops, dT, u, p, t)
             return dT
         end
-        return SciMLBase.ODEFunction{false}(f; jac = jac_oop, tgrad = tgrad_oop)
+        return SciMLBase.ODEFunction{false}(f; jac = has_jac ? jac_oop : nothing, tgrad = has_tgrad ? tgrad_oop : nothing)
     end
 end
 
