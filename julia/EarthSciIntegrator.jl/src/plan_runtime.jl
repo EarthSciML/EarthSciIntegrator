@@ -1512,20 +1512,23 @@ function with_band_values(f, op::PlannedOperator, u, p, t)
             bitwise_same(c.u, u) && _band_params_same(c, sc, p) ? (true, f(c.vals)) : (false, nothing)
     end
     hit && return res
-    vals = evaluate_kind(op, :jac, u, p, tt) do du
-        _band_gather(du, op.points)
-    end
-    lock(c.lock) do
-        resize!(c.u, length(u)) .= u
-        if sc === nothing
-            resize!(c.p, length(p)) .= p
-            c.pvalid, c.pscope = true, UInt64(0)
-        else
-            c.pvalid, c.pscope = false, sc.id
+    # A miss gathers into the cache's own buffer and serves `f` from it under
+    # the lock, as a hit does.
+    return evaluate_kind(op, :jac, u, p, tt) do du
+        lock(c.lock) do
+            c.valid = false
+            _band_gather!(c.vals, du, op.points)
+            resize!(c.u, length(u)) .= u
+            if sc === nothing
+                resize!(c.p, length(p)) .= p
+                c.pvalid, c.pscope = true, UInt64(0)
+            else
+                c.pvalid, c.pscope = false, sc.id
+            end
+            c.t, c.fkey, c.held, c.group, c.valid = tt, fkey, held, group, true
+            f(c.vals)
         end
-        c.t, c.fkey, c.held, c.group, c.vals, c.valid = tt, fkey, held, group, vals, true
     end
-    return f(vals)
 end
 
 # Whether the band cache `c` holds the values at the parameters `p`: under the
@@ -1536,9 +1539,9 @@ _band_params_same(c::BandCache, sc, p) =
 # The Jacobian document's values at the band points `pts`, behind a function
 # barrier: `points` is a union field and the document's output abstractly
 # typed, and an iteration over either boxes every point.
-_band_gather(du, pts::DeferredPoints) = _band_gather(du, resolve(pts.data))
-function _band_gather(du::AbstractVector{Float64}, pts::Vector{NTuple{3, Int}})
-    vals = Vector{Float64}(undef, length(pts))
+_band_gather!(vals, du, pts::DeferredPoints) = _band_gather!(vals, du, resolve(pts.data))
+function _band_gather!(vals::Vector{Float64}, du::AbstractVector{Float64}, pts::Vector{NTuple{3, Int}})
+    resize!(vals, length(pts))
     @inbounds for (k, (s, _, _)) in enumerate(pts)
         vals[k] = du[s]
     end
