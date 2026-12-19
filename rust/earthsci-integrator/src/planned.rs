@@ -30,7 +30,8 @@ use crate::toy::ToyProblem;
 use crate::{Error, Scalar};
 use earthsci_ast::operator_refs::OperatorRegistry;
 use earthsci_ast::{
-    rhs_program_compiled, Compiler, ForcingSet, ProblemInput, ProblemOptions, RhsProgram, SlotKind,
+    rhs_program_compiled, Compiler, ForcingSet, ProblemInput, ProblemOptions, RhsProgram,
+    RhsSelection, SlotKind, TermOrigin,
 };
 use earthsci_integrator_planner::numeric::{
     band_field, band_operators, band_scatter, CellProgram, CellScratch, Dofs, Forcing, Program,
@@ -161,14 +162,18 @@ struct PlanDocs<'a> {
     /// How every Problem and program of the plan's documents is built: the
     /// compiler and the pass switches (D249).
     builds: Builds,
+    /// The plan's kept observeds (spec/plan.md §6.12), whose slots the
+    /// data layer does not fill.
+    kept: BTreeSet<String>,
 }
 
 impl<'a> PlanDocs<'a> {
-    fn new(src: PlanFiles<'a>, builds: Builds) -> Self {
+    fn new(src: PlanFiles<'a>, builds: Builds, kept: BTreeSet<String>) -> Self {
         PlanDocs {
             src,
             parsed: RefCell::new(HashMap::new()),
             builds,
+            kept,
         }
     }
 
@@ -277,7 +282,7 @@ impl<'a> PlanDocs<'a> {
             .iter()
             .any(|slot| slot.kind != SlotKind::ArrayParameter)
         {
-            register_forcing_slots(&prog, &index_set_sizes(&doc), forcing, slots)?;
+            register_forcing_slots(&prog, &index_set_sizes(&doc), forcing, &self.kept, slots)?;
         }
         Ok(prog)
     }
@@ -434,6 +439,245 @@ type Remap = (Vec<(usize, usize, usize)>, usize);
 pub(crate) struct ArrayInputs {
     slots: Vec<(usize, Range<usize>)>,
     cache: Mutex<Option<(u64, ForcingSet)>>,
+    /// The kept observeds' values, when the document reads some from the
+    /// kept document (spec/plan.md §6.12, D250).
+    kept: Option<Arc<Kept>>,
+}
+
+/// A base forcing's id, the generation of the kept values, and that forcing
+/// with the kept buffers added.
+type KeptEntry = (u64, u64, Arc<Forcing>);
+
+/// One shared buffer per kept observed.
+type KeptBuffers = Vec<Arc<[f64]>>;
+
+/// Kept values evaluated: the versions of the array parameters and the
+/// bits of the scalar parameters they read, their generation, and the
+/// values.
+struct KeptValues {
+    versions: Vec<u64>,
+    bits: Vec<u64>,
+    generation: u64,
+    values: KeptBuffers,
+}
+
+/// A generation of the kept values and the values (one buffer per kept
+/// observed).
+type KeptGeneration = (u64, KeptBuffers);
+
+/// The kept document of a plan (spec/plan.md §6.12, D250) and its values:
+/// one buffer per kept observed, which every document that reads it takes
+/// in its forcing slot of the same name.
+///
+/// The kept observeds read no state, no `t`, no data and no parameter a
+/// node changes, so their values are a function of the scalar parameters
+/// the document reads, bit for bit, and of its array parameters' values:
+/// they are evaluated again only when one of those changes, which a key of
+/// the parameters' bits and the versions of its array parameters (which a
+/// set changes only when it changes the values) detects.
+pub(crate) struct Kept {
+    names: Vec<String>,
+    /// Parameters fixed by the kept document's build, in the plan's order.
+    fixed: Vec<(usize, f64, String)>,
+    prog: Arc<Program>,
+    p_index: Vec<ParamSource>,
+    /// The indices in `p` of the scalar parameters its equations read: the
+    /// only ones whose change can change a kept value.
+    watch: Vec<usize>,
+    array_inputs: Arc<ArrayInputs>,
+    /// Each kept observed's block in the program's output.
+    blocks: Vec<(usize, usize)>,
+    /// The state it is evaluated at: it reads none.
+    u: Vec<f64>,
+    t: f64,
+    /// The forcing it is evaluated with: it reads no data, so only its own
+    /// array parameters' slots are filled.
+    empty: Forcing,
+    /// The array parameters of its own forcing slots, whose versions
+    /// the values depend on.
+    arrays: Vec<String>,
+    versions: crate::forcing::ArrayVersions,
+    /// The last few values evaluated, most recent last: a run may alternate
+    /// between parameter vectors (a request's and the plan's own).
+    values: Mutex<Vec<KeptValues>>,
+    generation: std::sync::atomic::AtomicU64,
+    evaluations: std::sync::atomic::AtomicUsize,
+    /// Its lowering for the whole-step XLA backend, once built.
+    #[cfg(feature = "xla")]
+    lowered: std::sync::OnceLock<Arc<crate::xla_step::OpLowering>>,
+    /// The last few base forcings with the kept buffers added.
+    cache: Mutex<Vec<KeptEntry>>,
+}
+
+impl std::fmt::Debug for Kept {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Kept").field("names", &self.names).finish()
+    }
+}
+
+impl Kept {
+    fn new(
+        doc: Document,
+        names: Vec<String>,
+        fixed: Vec<(usize, f64, String)>,
+        reads: &BTreeSet<String>,
+        n: usize,
+        t: f64,
+    ) -> Result<Kept, String> {
+        let mut watch: Vec<usize> = doc
+            .prog
+            .program()
+            .parameters()
+            .iter()
+            .zip(&doc.p_index)
+            .filter_map(|(ps, src)| match src {
+                ParamSource::P(k) if reads.contains(&ps.name) => Some(*k),
+                _ => None,
+            })
+            .collect();
+        // Array parameters it takes from `p` (D218).
+        for (_, r) in &doc.array_inputs.slots {
+            watch.extend(r.clone());
+        }
+        let blocks = (1..=names.len())
+            .map(|k| {
+                let x = earthsci_integrator_planner::algebraic::frozen_state(k);
+                doc.prog
+                    .block_range(&x)
+                    .ok_or_else(|| format!("the kept document has no {x}"))
+            })
+            .collect::<Result<_, _>>()?;
+        if let Some(s) = doc
+            .prog
+            .program()
+            .forcing_slots()
+            .iter()
+            .find(|s| s.kind != SlotKind::ArrayParameter)
+        {
+            return Err(format!("the kept document reads data ({})", s.name));
+        }
+        let arrays = doc
+            .prog
+            .program()
+            .forcing_slots()
+            .iter()
+            .map(|s| s.name.clone())
+            .collect();
+        Ok(Kept {
+            names,
+            fixed,
+            prog: doc.prog,
+            p_index: doc.p_index,
+            watch,
+            array_inputs: doc.array_inputs,
+            blocks,
+            u: vec![0.0; n],
+            t,
+            empty: Forcing::empty(),
+            arrays,
+            versions: doc.timeline.array_versions(),
+            values: Mutex::new(Vec::new()),
+            generation: std::sync::atomic::AtomicU64::new(0),
+            evaluations: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(feature = "xla")]
+            lowered: std::sync::OnceLock::new(),
+            cache: Mutex::new(Vec::new()),
+        })
+    }
+
+    /// Whether `name` is a kept observed.
+    pub(crate) fn has(&self, name: &str) -> bool {
+        self.names.iter().any(|n| n == name)
+    }
+
+    /// How many times the kept document has been evaluated.
+    pub(crate) fn evaluations(&self) -> usize {
+        self.evaluations.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The kept values at the parameters `p` (the plan's order), with their
+    /// generation: evaluated again only when a parameter they read changed,
+    /// which the bits of its scalars, the indices of `p` its array slots
+    /// take, and the versions of its run-time array parameters detect.
+    fn values(&self, p: &[f64]) -> Result<KeptGeneration, String> {
+        let bits: Vec<u64> = self.watch.iter().map(|&k| p[k].to_bits()).collect();
+        let mut cache = self.values.lock().expect("kept values");
+        let snapshot = (!self.arrays.is_empty()).then(|| self.versions.lock());
+        let versions: Vec<u64> = snapshot
+            .as_ref()
+            .map(|versions| {
+                self.arrays
+                    .iter()
+                    .map(|n| versions.get(n).map_or(0, |v| v.0))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if let Some(i) = cache
+            .iter()
+            .position(|v| v.versions == versions && v.bits == bits)
+        {
+            let v = cache.remove(i);
+            let out = (v.generation, v.values.clone());
+            cache.push(v);
+            return Ok(out);
+        }
+        if crate::lanes::node_stopped() == Some(true) {
+            return Err(crate::lanes::STOPPED.to_string());
+        }
+        let fs = self.array_inputs.forcing_set(&self.prog, &self.empty, p)?;
+        drop(snapshot);
+        let pv = |i: usize| match self.p_index[i] {
+            ParamSource::P(k) => p[k],
+            ParamSource::Fixed(x) => x,
+        };
+        let values: KeptBuffers = crate::profile::cached_document("kept", || {
+            eval_state(&self.prog, &self.u, pv, self.t, &fs, &[], |du| {
+                self.blocks
+                    .iter()
+                    .map(|&(off, len)| Arc::from(&du[off..off + len]))
+                    .collect()
+            })
+        })?;
+        self.evaluations
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let generation = self
+            .generation
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
+        if cache.len() >= 4 {
+            cache.remove(0);
+        }
+        cache.push(KeptValues {
+            versions,
+            bits,
+            generation,
+            values: values.clone(),
+        });
+        Ok((generation, values))
+    }
+
+    /// `base` with the kept observeds' buffers at the parameters `p` (the
+    /// plan's order) added.
+    fn extend(&self, base: &Forcing, p: &[f64]) -> Result<Arc<Forcing>, String> {
+        let (generation, values) = self.values(p)?;
+        let mut cache = self.cache.lock().expect("kept forcing");
+        if let Some((_, _, f)) = cache
+            .iter()
+            .find(|(b, g, _)| *b == base.id() && *g == generation)
+        {
+            return Ok(f.clone());
+        }
+        let mut bufs = base.bufs().clone();
+        for (n, v) in self.names.iter().zip(values) {
+            bufs.insert(n.clone(), v);
+        }
+        let f = Arc::new(Forcing::new(bufs));
+        if cache.len() >= 8 {
+            cache.remove(0);
+        }
+        cache.push((base.id(), generation, f.clone()));
+        Ok(f)
+    }
 }
 
 /// A scoped leaf's array parameters are fixed across all its units and stages.
@@ -459,7 +703,7 @@ impl Drop for ArrayInputGuard {
 }
 
 impl ArrayInputs {
-    fn new(prog: &RhsProgram, params: &[String]) -> Self {
+    fn new(prog: &RhsProgram, params: &[String], kept: Option<&Arc<Kept>>) -> Self {
         let slots = prog
             .forcing_slots()
             .iter()
@@ -471,9 +715,13 @@ impl ArrayInputs {
                 Some((i, increment_range(params, &slot.name, slot.len())?))
             })
             .collect();
+        let kept = kept
+            .filter(|k| prog.forcing_slots().iter().any(|s| k.has(&s.name)))
+            .cloned();
         Self {
             slots,
             cache: Mutex::new(None),
+            kept,
         }
     }
 
@@ -483,7 +731,10 @@ impl ArrayInputs {
         forcing: &Forcing,
         p: &[f64],
     ) -> Result<ForcingSet, String> {
-        let base = prog.forcing_set(forcing)?;
+        let base = match &self.kept {
+            Some(k) => prog.forcing_set(&*k.extend(forcing, p)?)?,
+            None => prog.forcing_set(forcing)?,
+        };
         if self.slots.is_empty() {
             return Ok(base);
         }
@@ -549,91 +800,24 @@ pub(crate) struct Document {
     /// Its evaluations at cells, by cell sets, built on first use inside a
     /// [`CellScope`] (D196); `None` for sets it has no cell program over.
     at_cells: ScopePrograms,
-    /// `<operator>/<kind>`, for the opt-in evaluation profile (`ESI_PROFILE`).
+    /// Its lane programs over cell sets for the relaxation's evaluations in
+    /// node rounds (D252), by sets, shared by every group's solve: built on
+    /// first use, once.
+    relax_lanes: Mutex<Vec<(Vec<String>, LaneSlot)>>,
+    /// The document's name in the run profile (spec/profile.md §3.5): its
+    /// plan file's name without `.esm`.
     pub(crate) label: String,
 }
 
-/// Opt-in wall-clock profile of document evaluations, by label: set
-/// `ESI_PROFILE=1` and the totals are printed to stderr at exit.
-pub(crate) mod eval_profile {
-    use std::collections::BTreeMap;
-    use std::sync::{Mutex, OnceLock};
+/// A document's lane programs over some cell sets, built on first use;
+/// `None` inside when it has none.
+type LaneSlot = Arc<std::sync::OnceLock<Option<Arc<crate::lanes::CellLanes>>>>;
 
-    type Table = Mutex<BTreeMap<String, (u64, f64)>>;
-
-    fn table() -> Option<&'static Table> {
-        static T: OnceLock<Option<Table>> = OnceLock::new();
-        T.get_or_init(|| {
-            std::env::var_os("ESI_PROFILE").map(|_| {
-                #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-                extern "C" fn dump() {
-                    if let Some(t) = table() {
-                        let t = t.lock().unwrap();
-                        let total: f64 = t.values().map(|v| v.1).sum();
-                        eprintln!("ESI_PROFILE: {total:.3} s in document evaluations");
-                        {
-                            use std::sync::atomic::Ordering::Relaxed;
-                            eprintln!(
-                                "  lanes: {} group calls of {} lanes (most {}), {} lanes served again by time, {} alone, most distinct times {}",
-                                crate::lanes::GROUP_CALLS.load(Relaxed),
-                                crate::lanes::GROUP_LANES_SERVED.load(Relaxed),
-                                crate::lanes::MAX_GROUP_LANES.load(Relaxed),
-                                crate::lanes::LANES_REGROUPED_BY_TIME.load(Relaxed),
-                                crate::lanes::LANES_EVALUATED_ALONE.load(Relaxed),
-                                crate::lanes::MIXED_TIME_LANES.load(Relaxed),
-                            );
-                        }
-                        let mut rows: Vec<_> = t.iter().collect();
-                        rows.sort_by(|a, b| b.1 .1.total_cmp(&a.1 .1));
-                        for (k, (n, secs)) in rows {
-                            eprintln!(
-                                "  {k:40} {n:8} calls {secs:10.3} s {:9.3} ms/call",
-                                1e3 * secs / *n as f64
-                            );
-                        }
-                    }
-                }
-                // wasm32 has no process exit to print at (nor an
-                // environment to set `ESI_PROFILE` in).
-                #[cfg(not(target_arch = "wasm32"))]
-                {
-                    extern "C" {
-                        fn atexit(f: extern "C" fn()) -> i32;
-                    }
-                    unsafe { atexit(dump) };
-                }
-                Mutex::new(BTreeMap::new())
-            })
-        })
-        .as_ref()
-    }
-
-    /// Whether `ESI_PROFILE` is set.
-    pub(crate) fn enabled() -> bool {
-        table().is_some()
-    }
-
-    /// Adds one call of `secs` under `label`.
-    pub(crate) fn add(label: &str, secs: f64) {
-        if let Some(t) = table() {
-            let mut t = t.lock().unwrap();
-            let e = t.entry(label.to_string()).or_insert((0, 0.0));
-            e.0 += 1;
-            e.1 += secs;
-        }
-    }
-
-    pub(crate) fn time<R>(label: &str, f: impl FnOnce() -> R) -> R {
-        let Some(t) = table() else { return f() };
-        let start = crate::clock::Stopwatch::start();
-        let r = f();
-        let dt = start.elapsed().as_secs_f64();
-        let mut t = t.lock().unwrap();
-        let e = t.entry(label.to_string()).or_insert((0, 0.0));
-        e.0 += 1;
-        e.1 += dt;
-        r
-    }
+/// A document's name in the run profile (spec/profile.md §3.5): its plan
+/// file's name without the `.esm` extension.
+fn profile_name(path: &str) -> String {
+    let file = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    file.strip_suffix(".esm").unwrap_or(file).to_string()
 }
 
 /// A [`CellScope`]'s sets and its cells' 1-based indices on them (`[D, n]`,
@@ -1026,13 +1210,77 @@ fn eval_state<T: Scalar, R>(
     extra: &[(usize, &[f64])],
     g: impl FnOnce(&[f64]) -> R,
 ) -> Result<R, String> {
+    // D252: a lane's run of a node round that has stopped evaluates nothing.
+    if crate::lanes::node_stopped() == Some(true) {
+        return Err(crate::lanes::STOPPED.to_string());
+    }
     match as_f64s(u) {
         Some(u) => prog.eval_slice_with_extra(u, p, t, fs, extra, g),
         None => prog.eval_with_extra(|j| u[j].to_f64(), p, t, fs, extra, g),
     }
 }
 
+/// A lane's evaluation at the cells `cells` in its run of a node round
+/// (D252): the cells' columns through the lane programs `lanes`, served
+/// with the other lanes' requests, or [`crate::lanes::STOPPED`] when they
+/// are collected; when a column was served a failure, the cells are
+/// evaluated as alone, by the cell program a scratch of `pool` (or
+/// `scratch()`) holds, so the run fails as it fails alone.
+#[allow(clippy::too_many_arguments)]
+fn node_eval_cells<R>(
+    prog: &Program,
+    pool: &Mutex<Vec<CellScratch>>,
+    scratch: impl FnOnce() -> CellScratch,
+    lanes: &Arc<crate::lanes::CellLanes>,
+    cells: &[i32],
+    read: impl Fn(usize) -> f64,
+    pv: impl Fn(usize) -> f64,
+    t: f64,
+    fs: &ForcingSet,
+    extra: &[(usize, &[f64])],
+    g: impl FnOnce(&[f64]) -> R,
+) -> Result<R, String> {
+    const ALONE: &str = "served a failure: evaluated alone";
+    let popped = pool.lock().expect("cell pool").pop();
+    let mut s = popped.unwrap_or_else(scratch);
+    let mut g = Some(g);
+    let mut r = prog.eval_cells_by(
+        &mut s,
+        &read,
+        &pv,
+        extra,
+        cells,
+        |uu, pp, du| match lanes
+            .node_eval(uu, pp, t, fs, cells, du)
+            .expect("in a node round")
+        {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(ALONE.to_string()),
+            Err(e) => Err(e),
+        },
+        |du| (g.take().expect("called once"))(du),
+    );
+    if matches!(&r, Err(e) if e == ALONE) {
+        let g = g.take().expect("not called");
+        r = prog.eval_cells_with_extra(&mut s, &read, &pv, t, fs, extra, cells, g);
+    }
+    pool.lock().expect("cell pool").push(s);
+    r
+}
+
 impl Document {
+    /// Whether a document reads external forcing that can introduce time stops.
+    fn reads_data(&self) -> bool {
+        self.prog.program().forcing_slots().iter().any(|slot| {
+            slot.kind != SlotKind::ArrayParameter
+                && self
+                    .array_inputs
+                    .kept
+                    .as_ref()
+                    .is_none_or(|kept| !kept.has(&slot.name))
+        })
+    }
+
     fn new(
         prog: RhsProgram,
         dofs: &Dofs,
@@ -1055,20 +1303,21 @@ impl Document {
                 )),
             })
             .collect::<Result<Vec<_>, _>>()?;
-        // §8.4.1: every forcing slot is a data-fed parameter of the plan.
+        // §8.4.1: every forcing slot is a data-fed parameter of the plan,
+        // or a kept observed (spec/plan.md §6.12).
         let prog = Program::from_program(prog, dofs)?;
-        if let Some(slot) = prog
-            .program()
-            .forcing_slots()
-            .iter()
-            .find(|s| s.kind != SlotKind::ArrayParameter && !forcing.contains_key(&s.name))
-        {
+        let kept = timeline.kept();
+        if let Some(slot) = prog.program().forcing_slots().iter().find(|s| {
+            s.kind != SlotKind::ArrayParameter
+                && !forcing.contains_key(&s.name)
+                && !kept.is_some_and(|k| k.has(&s.name))
+        }) {
             return Err(format!(
                 "its forcing slot {} is not a data-fed parameter of the plan's forcing",
                 slot.name
             ));
         }
-        let array_inputs = Arc::new(ArrayInputs::new(prog.program(), params));
+        let array_inputs = Arc::new(ArrayInputs::new(prog.program(), params, kept));
         let prog = Arc::new(prog);
         timeline.register(&prog);
         Ok(Document {
@@ -1080,6 +1329,7 @@ impl Document {
             remap: None,
             held: None,
             at_cells: Mutex::new(Vec::new()),
+            relax_lanes: Mutex::new(Vec::new()),
             label: String::new(),
         })
     }
@@ -1148,8 +1398,7 @@ impl Document {
         let lanes = sc
             .lanes
             .get_or_init(|| {
-                let label = format!("{}@lanes-build", self.label);
-                eval_profile::time(&label, || {
+                crate::profile::document(&self.label, crate::profile::At::LaneBuild, 0, || {
                     crate::lanes::CellLanes::new(
                         self,
                         &sc.sets,
@@ -1175,6 +1424,29 @@ impl Document {
         extra: &[(usize, &[f64])],
         g: impl FnOnce(&[f64]) -> R,
     ) -> Result<R, String> {
+        // D252: a lane's run of a node round takes its column served with
+        // the other lanes' when the document has lane programs over the
+        // scope's sets; otherwise it evaluates as alone.
+        if let Some(stopped) = crate::lanes::node_stopped() {
+            if stopped {
+                return Err(crate::lanes::STOPPED.to_string());
+            }
+            if let Some(lanes) = self.cell_lanes(sc, cells) {
+                return node_eval_cells(
+                    &self.prog,
+                    &sc.pool,
+                    || self.prog.cell_scratch(&sc.cp),
+                    &lanes,
+                    cells,
+                    read,
+                    pv,
+                    t,
+                    fs,
+                    extra,
+                    g,
+                );
+            }
+        }
         let round = crate::lanes::in_round();
         let lanes = round.then(|| self.cell_lanes(sc, cells)).flatten();
         if round && lanes.is_none() && crate::lanes::round_collecting() {
@@ -1263,8 +1535,10 @@ impl Document {
             ParamSource::P(k) => p[k],
             ParamSource::Fixed(x) => x,
         };
-        eval_profile::time(&self.label, || {
-            let fs = self.prog.forcing_set(self.timeline.at(t))?;
+        crate::profile::document(&self.label, crate::profile::At::Domain, 0, || {
+            let fs = self
+                .array_inputs
+                .forcing_set(&self.prog, self.timeline.at(t), p)?;
             eval_state(&self.prog, u, pv, t, &fs, extra, g)
         })
     }
@@ -1278,16 +1552,21 @@ impl Document {
         at_cells: bool,
         g: impl FnOnce(&[f64]) -> R,
     ) -> Result<R, String> {
-        if !eval_profile::enabled() {
+        // A lane's evaluation in a lock-step round's first pass is only
+        // collected: the evaluation counted is the second pass's.
+        if !crate::profile::enabled() || crate::lanes::round_collecting() {
             return self.eval_with_scope_inner(u, p, t, at_cells, g);
         }
-        // The label is formed only when the profile is on.
-        let label = if at_cells && cell_scope().is_some() {
-            format!("{}@cells", self.label)
-        } else {
-            self.label.clone()
+        let (at, served) = match at_cells.then(|| self.scope_cells()).flatten() {
+            Some((sc, cells)) => (
+                crate::profile::At::Cells,
+                cells.len() / sc.sets.len().max(1),
+            ),
+            None => (crate::profile::At::Domain, 0),
         };
-        eval_profile::time(&label, || self.eval_with_scope_inner(u, p, t, at_cells, g))
+        crate::profile::document(&self.label, at, served, || {
+            self.eval_with_scope_inner(u, p, t, at_cells, g)
+        })
     }
 
     /// [`Document::eval`] at the canonical state read through `read`, of
@@ -1305,7 +1584,7 @@ impl Document {
         t: f64,
         g: impl FnOnce(&[f64]) -> R,
     ) -> Result<R, String> {
-        let scoped = (self.held.is_none() && self.remap.is_none())
+        let scoped = (self.held.is_none() && self.remap.is_none() && self.shifts.is_empty())
             .then(|| self.scope_cells())
             .flatten();
         let Some((sc, cells)) = scoped else {
@@ -1326,10 +1605,11 @@ impl Document {
                 .forcing_set(&self.prog, self.timeline.at(t), p)?;
             self.eval_scoped(&sc, &cells, &read, pv, t, &fs, &[], g)
         };
-        if !eval_profile::enabled() {
+        if !crate::profile::enabled() || crate::lanes::round_collecting() {
             return inner();
         }
-        eval_profile::time(&format!("{}@cells", self.label), inner)
+        let served = cells.len() / sc.sets.len().max(1);
+        crate::profile::document(&self.label, crate::profile::At::Cells, served, inner)
     }
 
     fn eval_with_scope_inner<T: Scalar, R>(
@@ -1408,14 +1688,15 @@ impl Document {
             }
             return eval_state(&self.prog, u, pv, t, &fs, &extra, g);
         }
-        if self.remap.is_none() {
+        if self.remap.is_none() && self.shifts.is_empty() {
             if let Some((sc, cells)) = scoped {
                 return self.eval_scoped(&sc, &cells, |j| u[j].to_f64(), pv, t, &fs, &[], g);
             }
             return eval_state(&self.prog, u, pv, t, &fs, &[], g);
         }
         // A shifted document: its shift states from `p` (0 past its end),
-        // its output in the plan document's layout.
+        // its output in the plan document's layout; a shifted product
+        // (D254) keeps its own layout.
         let vals: Vec<Vec<f64>> = self
             .shifts
             .iter()
@@ -1431,7 +1712,12 @@ impl Document {
             .zip(&vals)
             .map(|(&(off, _, _), v)| (off, &v[..]))
             .collect();
-        let (blocks, n) = self.remap.as_ref().expect("checked");
+        let Some((blocks, n)) = self.remap.as_ref() else {
+            if let Some((sc, cells)) = scoped {
+                return self.eval_scoped(&sc, &cells, |j| u[j].to_f64(), pv, t, &fs, &extra, g);
+            }
+            return eval_state(&self.prog, u, pv, t, &fs, &extra, g);
+        };
         let remap = |du: &[f64]| {
             let mut out = vec![0.0; *n];
             for &(own, at, len) in blocks {
@@ -1443,6 +1729,23 @@ impl Document {
             return self.eval_scoped(&sc, &cells, |j| u[j].to_f64(), pv, t, &fs, &extra, remap);
         }
         eval_state(&self.prog, u, pv, t, &fs, &extra, remap)
+    }
+
+    /// Reads the shifts of `p` past the plan's parameters into this shifted
+    /// product's shift states (spec/methods.md §16.2): `shifts` as
+    /// [`Self::shifted_of`]'s. A product keeps its own layout.
+    fn set_shifts(&mut self, shifts: &[(String, usize, usize)]) -> Result<(), String> {
+        let own = self.prog.program().state_layout();
+        self.shifts = shifts
+            .iter()
+            .map(|(name, at, len)| {
+                own.iter()
+                    .find(|b| &b.name == name)
+                    .map(|b| (b.flat_offset, *at, *len))
+                    .ok_or_else(|| format!("its shifted product has no {name}"))
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(())
     }
 
     /// This document as the shifted version of the plan document `plan`
@@ -1478,6 +1781,12 @@ impl Document {
 /// A time-derivative document and, per band field, `(program offset, row
 /// variable's first canonical DOF, cells)`.
 pub(crate) type TimeDocument = (Document, Vec<(usize, usize, usize)>);
+/// An operator's sites and the shift states of its shifted products
+/// (spec/methods.md §16.7): `(k, site)` and `(shift name, slot, cells)`.
+type ProductShifts = (
+    Vec<(usize, crate::switching::Site)>,
+    Vec<(String, usize, usize)>,
+);
 
 /// An operator's switching documents (spec/methods.md §16.2).
 pub(crate) struct Switching {
@@ -1493,6 +1802,33 @@ pub(crate) struct Switching {
     rhs: Option<Document>,
     jac: Option<Document>,
     time: Option<Document>,
+    /// The products of spec/plan.md §6.6 the adjoint calls, in their
+    /// shifted forms, by kind, built on first use (D254).
+    products: BTreeMap<String, ShiftedProduct>,
+}
+
+/// A product the adjoint calls in a step's mode (spec/methods.md §16.7,
+/// D254), built on first use: only a gradient needs it.
+pub(crate) struct ShiftedProduct {
+    built: std::sync::OnceLock<Result<Option<ShiftedKind>, String>>,
+    #[allow(clippy::type_complexity)]
+    build: Box<dyn Fn() -> Result<Option<ShiftedKind>, String> + Send + Sync>,
+}
+
+/// A shifted product document; `None` from the build when the document
+/// compares nothing a site holds, so that it holds every mode as it is.
+enum ShiftedKind {
+    Vjp(PlannedProduct),
+    Hvp(PlannedHvp),
+}
+
+impl ShiftedProduct {
+    fn get(&self) -> Result<Option<&ShiftedKind>, String> {
+        match self.built.get_or_init(|| (self.build)()) {
+            Ok(k) => Ok(k.as_ref()),
+            Err(e) => Err(e.clone()),
+        }
+    }
 }
 
 struct SwitchingSite {
@@ -1629,6 +1965,11 @@ fn points_among(
     found
 }
 
+/// An operator's elimination order of a leaf's variables and the entries
+/// `(row, col)` of a cell's block its Jacobian can fill
+/// ([`PlannedOperator::static_block`], D246).
+pub(crate) type StaticBlock = (Vec<usize>, BTreeSet<(usize, usize)>);
+
 /// An operator built from a plan (§8).
 pub struct PlannedOperator {
     pub(crate) name: String,
@@ -1648,6 +1989,10 @@ pub struct PlannedOperator {
     /// Pointwise with `structure.block`: `None` for a `block_diagonal`
     /// block, the block's `cell_axes` for a `cell_block` one (D179).
     cell_axes: Option<Option<Vec<String>>>,
+    /// A `block_diagonal` `structure.block`'s elimination order (its
+    /// `ordering`), as each variable's canonical DOFs; empty without one.
+    /// `static_block_lu` eliminates a leaf's blocks in it (D246).
+    block_order: Vec<std::ops::Range<usize>>,
     depends_on_t: bool,
     linear_in_u: bool,
     /// Canonical DOFs written, ascending.
@@ -1694,7 +2039,7 @@ pub struct PlannedOperator {
     /// `jvp_u`/`vjp_u` accumulators, one per thread that is evaluating.
     acc: Mutex<Vec<Vec<f64>>>,
     /// The first evaluation fault (see [`Operator::fault`]).
-    fault: Mutex<Option<String>>,
+    fault: Arc<Mutex<Option<String>>>,
     /// See [`Operator::fixed_parameters`].
     fixed: Vec<(usize, f64, String)>,
 }
@@ -1732,9 +2077,18 @@ impl PlannedOperator {
         t: f64,
         pairs: Vec<(Vec<f64>, Vec<f64>)>,
     ) {
-        let Some(h) = self.hvp.get(kind) else {
+        let Some(mut h) = self.hvp.get(kind) else {
             unimplemented!("{}: {kind} without its product document", self.name)
         };
+        match self.shifted_product(kind, p) {
+            Ok(Some(ShiftedKind::Hvp(s))) => h = s,
+            Ok(_) => {}
+            Err(e) => {
+                self.record(kind, e);
+                out.iter_mut().for_each(|o| *o = f64::NAN);
+                return;
+            }
+        }
         let x: Vec<f64> = u.iter().map(|v| v.to_f64()).collect();
         if let Err(e) = h.add(out, &x, p, t, &pairs) {
             self.record(kind, e);
@@ -1787,6 +2141,32 @@ impl PlannedOperator {
     fn points_in(&self, dofs: &[usize]) -> Vec<(usize, usize, usize)> {
         let by_row = self.by_row.get_or_init(|| points_by_row(&self.points));
         points_among(&self.points, by_row, dofs)
+    }
+
+    /// For `static_block_lu` (D246) on a `block_diagonal` leaf over `dofs`
+    /// with `ncells` cells: the operator's recorded elimination order of the
+    /// leaf's variables that it holds (each the variable's index in the
+    /// leaf, `dofs` being species-major, §8.3), and the entries `(row, col)`
+    /// of a cell's block that its Jacobian can fill. `None` when the
+    /// operator records no `block_diagonal` order.
+    pub(crate) fn static_block(&self, dofs: &[usize], ncells: usize) -> Option<StaticBlock> {
+        if self.block_order.is_empty() || ncells == 0 {
+            return None;
+        }
+        let order = self
+            .block_order
+            .iter()
+            .filter_map(|r| {
+                let k = dofs.partition_point(|&d| d < r.start);
+                (k < dofs.len() && dofs[k] < r.end).then_some(k / ncells)
+            })
+            .collect();
+        let edges = self
+            .points_in(dofs)
+            .into_iter()
+            .map(|(_, lr, lc)| (lr / ncells, lc / ncells))
+            .collect();
+        Some((order, edges))
     }
 
     fn leaf_points<'a>(
@@ -1851,6 +2231,21 @@ impl PlannedOperator {
     fn shifted(&self, p: &[f64]) -> Option<&Switching> {
         self.switching.as_ref().filter(|s| p.len() > s.n_params)
     }
+    /// Product `kind` in its shifted form when `p` carries shifts and the
+    /// product's document compares a site; `Ok(None)` for the plan's own.
+    fn shifted_product(&self, kind: &str, p: &[f64]) -> Result<Option<&ShiftedKind>, String> {
+        let Some(s) = self.shifted(p) else {
+            return Ok(None);
+        };
+        match s.products.get(kind) {
+            Some(sp) => sp.get(),
+            None => Err(format!(
+                "no shifted {kind} product, which its switching surfaces need \
+                 (spec/methods.md §16.7)"
+            )),
+        }
+    }
+
     /// The right-hand-side document a call with `p` evaluates.
     fn rhs_doc(&self, p: &[f64]) -> &Document {
         self.shifted(p)
@@ -1867,10 +2262,7 @@ impl PlannedOperator {
 
     /// Records the first evaluation fault.
     fn record(&self, doc: &str, e: String) {
-        let mut f = self.fault.lock().expect("fault");
-        if f.is_none() {
-            *f = Some(format!("its {doc} document: {e}"));
-        }
+        crate::lanes::record_fault(&self.fault, || format!("its {doc} document: {e}"));
     }
 
     /// `out += J v` (`transpose` false) or `out += Jᵀ v` from the assembled
@@ -2172,20 +2564,13 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
     fn forcing_refresh_times(&self) -> Vec<f64> {
         // The run's epochs are shared by every operator that reads data
         // (§8.4.3); one that reads none adds no stops.
-        let reads_data = |doc: &Document| {
-            doc.prog
-                .program()
-                .forcing_slots()
-                .iter()
-                .any(|slot| slot.kind != SlotKind::ArrayParameter)
-        };
-        if reads_data(&self.rhs)
-            || self.jacobian.as_ref().is_some_and(reads_data)
-            || self.time.as_ref().is_some_and(|(doc, _)| reads_data(doc))
+        if self.rhs.reads_data()
+            || self.jacobian.as_ref().is_some_and(Document::reads_data)
+            || self.time.as_ref().is_some_and(|(doc, _)| doc.reads_data())
             || self
                 .held
                 .as_ref()
-                .is_some_and(|held| reads_data(&held.values))
+                .is_some_and(|held| held.values.reads_data())
         {
             self.rhs.timeline.refresh_times().to_vec()
         } else {
@@ -2212,7 +2597,7 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
         }
     }
     fn fault(&self) -> Option<String> {
-        self.fault.lock().expect("fault").clone()
+        crate::lanes::fault(&self.fault)
     }
     fn fixed_parameters(&self) -> &[(usize, f64, String)] {
         &self.fixed
@@ -2534,9 +2919,18 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
         self.second_order("ft_vjp_p", out, u, p, t, pairs);
     }
     fn vjp_p(&self, out: &mut [f64], u: &[T], p: &[f64], t: f64, w: &[T]) {
-        let Some(pr) = &self.vjp else {
+        let Some(mut pr) = self.vjp.as_ref() else {
             unimplemented!("{}: vjp_p without a parameter product", self.name)
         };
+        match self.shifted_product("vjp", p) {
+            Ok(Some(ShiftedKind::Vjp(s))) => pr = s,
+            Ok(_) => {}
+            Err(e) => {
+                self.record("parameter product", e);
+                out.iter_mut().for_each(|o| *o = f64::NAN);
+                return;
+            }
+        }
         let x: Vec<f64> = u.iter().map(|v| v.to_f64()).collect();
         let wf: Vec<f64> = w.iter().map(|v| v.to_f64()).collect();
         if let Err(e) = crate::algebraic::ProductEval::add(pr, out, &x, p, t, &wf, &[]) {
@@ -2750,16 +3144,15 @@ impl InitialStates {
     }
 }
 
-/// The parameters among `names` that EarthSciAST baked into `prob`'s build
-/// (a join's key column or overlap envelope reads them, say), each with
-/// EarthSciAST's reason: [`earthsci_ast::remake`] refuses to substitute
-/// them, since the compiled right-hand side holds their values (D229).
-fn baked_parameters<'a>(
+/// The program's parameters that EarthSciAST baked into `prob`'s build
+/// (for example, because a join key reads them), with their build values and
+/// the reasons [`earthsci_ast::remake`] refuses to substitute them (D229).
+fn baked_parameters(
     prob: &earthsci_ast::EsmProblem,
-    names: impl Iterator<Item = &'a String>,
-) -> Vec<(String, String)> {
+    prog: &RhsProgram,
+) -> Result<Vec<(String, f64, String)>, String> {
     use earthsci_ast::{Remake, SimulateError};
-    let mut left: Vec<&String> = names.collect();
+    let mut left: Vec<_> = prog.parameters().iter().map(|s| &s.name).collect();
     let mut baked = Vec::new();
     while !left.is_empty() {
         let changes = Remake {
@@ -2781,7 +3174,22 @@ fn baked_parameters<'a>(
             _ => break,
         }
     }
-    baked
+    if baked.is_empty() {
+        return Ok(Vec::new());
+    }
+    let values = prog
+        .parameter_vector(&HashMap::new())
+        .map_err(|e| format!("parameters: {e}"))?;
+    Ok(baked
+        .into_iter()
+        .filter_map(|(name, why)| {
+            let i = prog
+                .parameters()
+                .iter()
+                .position(|slot| slot.name == name)?;
+            Some((name, values[i], why))
+        })
+        .collect())
 }
 
 fn refuse(op: &str, doc: &str, m: impl std::fmt::Display) -> Error {
@@ -3006,7 +3414,27 @@ fn load_plan_from<T: Scalar>(
     } else {
         src.with_array_inputs()
     };
-    let files = PlanDocs::new(src, Builds::new(data));
+    // §6.12 (D250): the kept observeds and their document.
+    let kept_names: Vec<String> = plan
+        .get("kept")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_string)
+        .collect();
+    let kept_path = plan["derived"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .find(|(_, d)| d["kind"].as_str() == Some("kept"))
+        .map(|(path, _)| path.clone());
+    if kept_names.is_empty() != kept_path.is_none() {
+        return Err(cfg(
+            "plan.json: kept observeds without a kept document, or a kept document without kept observeds".into(),
+        ));
+    }
+    let files = PlanDocs::new(src, Builds::new(data), kept_names.iter().cloned().collect());
     let mut names = Vec::new();
     schedule_operators(&plan["schedule"], &mut names);
     // A plan with no right-hand-side or residual document has the state
@@ -3261,7 +3689,7 @@ fn load_plan_from<T: Scalar>(
             progs.push((tp, path));
         }
         for (prog, path) in progs {
-            register_forcing_slots(prog, &sizes, &forcing, &mut slots)
+            register_forcing_slots(prog, &sizes, &forcing, &files.kept, &mut slots)
                 .map_err(|e| refuse(name, path, e))?;
         }
         // The sampled observeds can be the only readers of a data slot.
@@ -3293,24 +3721,8 @@ fn load_plan_from<T: Scalar>(
         if sites.is_empty() && first == "rhs" {
             files.forget(&rhs_path);
         }
-        let baked = baked_parameters(&rhs_prob, rhs_prog.parameters().iter().map(|s| &s.name));
-        let baked = if baked.is_empty() {
-            Vec::new()
-        } else {
-            let values = rhs_prog
-                .parameter_vector(&HashMap::new())
-                .map_err(|e| refuse(name, &rhs_path, format!("parameters: {e}")))?;
-            baked
-                .into_iter()
-                .filter_map(|(name, why)| {
-                    let i = rhs_prog
-                        .parameters()
-                        .iter()
-                        .position(|slot| slot.name == name)?;
-                    Some((name, values[i], why))
-                })
-                .collect()
-        };
+        let baked =
+            baked_parameters(&rhs_prob, &rhs_prog).map_err(|e| refuse(name, &rhs_path, e))?;
         built.push(Built {
             baked,
             name: name.clone(),
@@ -3350,7 +3762,7 @@ fn load_plan_from<T: Scalar>(
             let (prob, prog) = files
                 .build_json(&with_state_anchor(&doc), path, tspan)
                 .map_err(what)?;
-            register_forcing_slots(&prog, &index_set_sizes(&doc), &forcing, &mut slots)
+            register_forcing_slots(&prog, &index_set_sizes(&doc), &forcing, &files.kept, &mut slots)
                 .map_err(what)?;
             let this = program_dofs(&prog, |n| n == anchor);
             new_model(path, &prob, &prog, this, index_set_sizes(&doc)).map_err(what)?
@@ -3414,6 +3826,47 @@ fn load_plan_from<T: Scalar>(
     // A solve's scales are read from its residual document's defaults
     // (spec/methods.md §15.1), not from the run-time slots.
     fix_scales(&plan["schedule"], &timeline);
+    let fixed_parameters = |baked: &[(String, f64, String)], path: &str| {
+        baked
+            .iter()
+            .filter_map(|(p, value, why)| {
+                let i = m.params.iter().position(|x| x == p)?;
+                Some((i, *value, format!("{path}: {why}")))
+            })
+            .collect::<Vec<_>>()
+    };
+    // §6.12 (D250): the kept document, before every document that reads it.
+    if let Some(path) = &kept_path {
+        let what = |e: String| cfg(format!("the kept document {path}: {e}"));
+        // The names its equations read: the parameters a kept value can
+        // depend on are among them.
+        let mut reads = BTreeSet::new();
+        fn equations(c: &Value, out: &mut BTreeSet<String>) {
+            for eq in c["equations"].as_array().into_iter().flatten() {
+                earthsci_integrator_planner::operator_refs::for_each_read_string(eq, &mut |s| {
+                    out.insert(s.to_string());
+                });
+            }
+            for s in c["subsystems"].as_object().into_iter().flatten() {
+                equations(s.1, out);
+            }
+        }
+        for c in files.doc(path).map_err(what)?["models"]
+            .as_object()
+            .into_iter()
+            .flatten()
+        {
+            equations(c.1, &mut reads);
+        }
+        let (prob, prog) = files.build_program(path, tspan).map_err(what)?;
+        let baked = baked_parameters(&prob, &prog).map_err(what)?;
+        let fixed = fixed_parameters(&baked, path);
+        files.forget(path);
+        let doc =
+            Document::new(prog, &m.dofs, &m.params, &forcing, timeline.clone()).map_err(what)?;
+        let kept = Kept::new(doc, kept_names, fixed, &reads, m.u0.len(), tspan.0).map_err(what)?;
+        timeline.set_kept(Arc::new(kept));
+    }
     // D218: the initial state with other defaults, from the first
     // operator's right-hand-side document.
     let (path, text) = match src {
@@ -3664,6 +4117,22 @@ fn load_plan_from<T: Scalar>(
     for b in built {
         let (name, rhs_path, jac_path) = (&b.name, &b.rhs_path, &b.jac_path);
         let entry = &plan["operators"][name];
+        // The operator's sites and their shift states, for its shifted
+        // products (§16.7, D254).
+        let product_shifts: Option<ProductShifts> = switch_progs.get(name).map(|sp| {
+            (
+                sp.ks
+                    .iter()
+                    .map(|&(k, _, _)| (k, sites[k].0.clone()))
+                    .collect(),
+                sp.ks
+                    .iter()
+                    .map(|&(k, slot, n)| {
+                        (crate::switching::shift_name(k), m.params.len() + slot, n)
+                    })
+                    .collect(),
+            )
+        });
         let switching = match switch_progs.remove(name) {
             None => None,
             Some(sp) => {
@@ -3671,7 +4140,7 @@ fn load_plan_from<T: Scalar>(
                     Document::new(prog, &m.dofs, &m.params, &forcing, timeline.clone())
                         .map_err(|e| refuse(name, path, e))
                         .map(|mut d| {
-                            d.label = format!("{name}/switch");
+                            d.label = profile_name(path);
                             d
                         })
                 };
@@ -3715,18 +4184,19 @@ fn load_plan_from<T: Scalar>(
                         _ => None,
                     },
                     time,
+                    products: BTreeMap::new(),
                 })
             }
         };
         let (rhs_prog, jac_prog, time_prog) = (b.rhs_prog, b.jac_prog, b.time_prog);
         let mut rhs = Document::new(rhs_prog, &m.dofs, &m.params, &forcing, timeline.clone())
             .map_err(|e| refuse(name, rhs_path, e))?;
-        rhs.label = format!("{name}/rhs");
+        rhs.label = profile_name(rhs_path);
         let mut jacobian = match (jac_prog, jac_path) {
             (Some(jp), Some(path)) => Some({
                 let mut d = Document::new(jp, &m.dofs, &m.params, &forcing, timeline.clone())
                     .map_err(|e| refuse(name, path, e))?;
-                d.label = format!("{name}/jac");
+                d.label = profile_name(path);
                 d
             }),
             _ => None,
@@ -3751,7 +4221,7 @@ fn load_plan_from<T: Scalar>(
                 .expect("held program was built before the forcing timeline");
             let mut values = Document::new(hprog, &m.dofs, &m.params, &forcing, timeline.clone())
                 .map_err(|e| refuse(name, hp, e))?;
-            values.label = format!("{name}/held");
+            values.label = profile_name(hp);
             let mut state = HeldState::new(held_names, values, &m.u0, &m.p, tspan.0)
                 .map_err(|e| refuse(name, hp, e))?;
             // D177: a split_explicit fast operator's lagged observeds.
@@ -3796,7 +4266,7 @@ fn load_plan_from<T: Scalar>(
                             let mut d =
                                 Document::new(prog, &m.dofs, &m.params, &forcing, timeline.clone())
                                     .map_err(|e| refuse(name, path, e))?;
-                            d.label = format!("{name}/{kind}");
+                            d.label = profile_name(path);
                             d
                         })
                     } else {
@@ -3822,7 +4292,7 @@ fn load_plan_from<T: Scalar>(
                     .expect("lagged program was built before the forcing timeline");
                 let mut ldoc = Document::new(lprog, &m.dofs, &m.params, &forcing, timeline.clone())
                     .map_err(|e| refuse(name, lp, e))?;
-                ldoc.label = format!("{name}/lagged");
+                ldoc.label = profile_name(lp);
                 state = state
                     .with_lag(&lagged, &carried, ldoc)
                     .map_err(|e| refuse(name, lp, e))?;
@@ -3883,7 +4353,7 @@ fn load_plan_from<T: Scalar>(
             (Some(tp), Some(path)) => {
                 let mut d = Document::new(tp, &m.dofs, &m.params, &forcing, timeline.clone())
                     .map_err(|e| refuse(name, path, e))?;
-                d.label = format!("{name}/time");
+                d.label = profile_name(path);
                 if let Some(state) = &held {
                     let offs = state
                         .offsets_in(&d.prog)
@@ -3958,14 +4428,40 @@ fn load_plan_from<T: Scalar>(
                 op.hvp.insert(kind.to_string(), h);
             }
         }
-        op.fixed = b
-            .baked
-            .iter()
-            .filter_map(|(p, value, why)| {
-                let i = m.params.iter().position(|x| x == p)?;
-                Some((i, *value, format!("{rhs_path}: {why}")))
-            })
-            .collect();
+        op.fixed = fixed_parameters(&b.baked, rhs_path);
+        if let Some(kept) = timeline.kept() {
+            op.fixed.extend_from_slice(&kept.fixed);
+        }
+        if let (Some(sw), Some((mine, shifts))) = (op.switching.as_mut(), product_shifts) {
+            for kind in ["vjp", "hess_u", "hess_p", "ft_vjp_u", "ft_vjp_p"] {
+                let Some(path) = docs.get(&(name.clone(), kind.to_string())) else {
+                    continue;
+                };
+                let build = shifted_product_builder(
+                    &files,
+                    tspan,
+                    ShiftedProductSpec {
+                        name: name.clone(),
+                        kind: kind.to_string(),
+                        io: entry[kind].clone(),
+                        dofs: m.dofs.clone(),
+                        params: m.params.clone(),
+                        forcing: forcing.clone(),
+                        timeline: timeline.clone(),
+                        path: path.clone(),
+                        sites: mine.clone(),
+                        shifts: shifts.clone(),
+                    },
+                )?;
+                sw.products.insert(
+                    kind.to_string(),
+                    ShiftedProduct {
+                        built: std::sync::OnceLock::new(),
+                        build,
+                    },
+                );
+            }
+        }
         operators.push(Arc::new(op));
     }
 
@@ -4132,6 +4628,7 @@ fn load_plan_from<T: Scalar>(
         algebraic,
         limits,
         switching,
+        shapes: m.shapes,
     };
 
     // The run config of the resolved schedule and step (spec/plan.md §7.1,
@@ -4238,10 +4735,13 @@ fn register_forcing_slots(
     prog: &RhsProgram,
     sizes: &BTreeMap<String, usize>,
     forcing: &BTreeMap<String, PlanForcing>,
+    kept: &BTreeSet<String>,
     slots: &mut BTreeMap<String, earthsci_ast::ForcingSlot>,
 ) -> Result<(), String> {
     for slot in prog.forcing_slots() {
-        if slot.kind == SlotKind::ArrayParameter {
+        // A kept observed's slot is filled from the kept document
+        // (spec/plan.md §6.12), not by the data layer.
+        if slot.kind == SlotKind::ArrayParameter || kept.contains(&slot.name) {
             continue;
         }
         let planned = forcing.get(&slot.name).ok_or_else(|| {
@@ -4310,6 +4810,8 @@ struct PlannedFrozen {
     /// The frozen observeds, in order (the plan entry's `frozen`).
     names: Vec<String>,
     resid: Document,
+    /// The frozen observeds alone, when `resid` also computes G.
+    observeds: Option<Document>,
     jac: Option<Document>,
     /// The length of the frozen layout.
     nf: usize,
@@ -4324,6 +4826,10 @@ struct PlannedFrozen {
     /// The frozen Jacobian's band points among the unknowns: (output slot,
     /// row position, column position).
     points: Vec<(usize, usize, usize)>,
+    /// When the document also gives the residual (the plan entry's
+    /// `frozen_gives_residual`, spec/plan.md §6.5, D245): each model DOF's
+    /// slot in its output.
+    gslots: Option<Vec<usize>>,
     /// The frozen residual document's canonical layout.
     layout: Dofs,
     /// A frozen-layout state buffer, reused for whole-domain evaluations.
@@ -4343,7 +4849,14 @@ impl PlannedFrozen {
             usize::MAX => 0.0,
             i => x(i),
         };
-        self.resid.eval_by(read, self.nf, &self.scratch, p, t, g)
+        self.observeds.as_ref().unwrap_or(&self.resid).eval_by(
+            read,
+            self.nf,
+            &self.scratch,
+            p,
+            t,
+            g,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4398,7 +4911,7 @@ impl PlannedFrozen {
         };
         let mut resid = Document::new(rprog, &lf, params, forcing, timeline.clone())
             .map_err(|e| refuse(name, rpath, e))?;
-        resid.label = format!("{name}/resid");
+        resid.label = profile_name(rpath);
         let (mut fdofs, mut fslots): (Vec<Vec<usize>>, Vec<Vec<usize>>) = (vec![], vec![]);
         loop {
             let x = format!(
@@ -4414,6 +4927,44 @@ impl PlannedFrozen {
             fslots.push(r.clone().map(|j| off + j - r.start).collect());
             fdofs.push(r.collect());
         }
+        // D245: the residual's slots, by model DOF.
+        let gslots = if entry["frozen_gives_residual"].as_bool() == Some(true) {
+            let mut g = vec![0usize; dofs.n];
+            for (st, (start, _)) in &dofs.states {
+                let r = lf.dofs_of(st).expect("checked above");
+                let (off, _) = resid
+                    .prog
+                    .block_range(st)
+                    .ok_or_else(|| refuse(name, rpath, format!("no block {st}")))?;
+                for (k, j) in r.clone().enumerate() {
+                    g[start + k] = off + j - r.start;
+                }
+            }
+            Some(g)
+        } else {
+            None
+        };
+        let observeds = if gslots.is_some() {
+            // Keep the original state and output layout, including the zero
+            // derivatives of model states, when selecting the frozen terms.
+            let selection = RhsSelection {
+                writes: Some(lf.states.keys().cloned().collect()),
+                terms: Some(vec![TermOrigin::Component {
+                    component: FROZEN_MODEL.into(),
+                }]),
+            };
+            let prog = resid
+                .prog
+                .program()
+                .select(&selection)
+                .map_err(|e| refuse(name, rpath, e))?;
+            let mut doc = Document::new(prog, &lf, params, forcing, timeline.clone())
+                .map_err(|e| refuse(name, rpath, e))?;
+            doc.label = resid.label.clone();
+            Some(doc)
+        } else {
+            None
+        };
         if lf.n != dofs.n + fdofs.iter().map(Vec::len).sum::<usize>() {
             return Err(refuse(
                 name,
@@ -4430,7 +4981,7 @@ impl PlannedFrozen {
                     .map_err(|e| refuse(name, jp, e))?;
                 let mut jac = Document::new(jprog, &lf, params, forcing, timeline.clone())
                     .map_err(|e| refuse(name, jp, e))?;
-                jac.label = format!("{name}/resid_jac");
+                jac.label = profile_name(jp);
                 let zpos: HashMap<usize, usize> = zdofs
                     .iter()
                     .enumerate()
@@ -4481,6 +5032,7 @@ impl PlannedFrozen {
         Ok(PlannedFrozen {
             names,
             resid,
+            observeds,
             jac,
             nf: lf.n,
             fromf: {
@@ -4494,6 +5046,7 @@ impl PlannedFrozen {
             fdofs,
             fslots,
             points,
+            gslots,
             layout: lf,
             scratch: Mutex::new(Vec::new()),
         })
@@ -4595,6 +5148,10 @@ impl<T: Scalar> crate::operator::MapOperator<T> for PlannedMap {
     fn forcing_refresh_times(&self) -> &[f64] {
         use crate::algebraic::FrozenEval;
         self.frozen.forcing_refresh_times()
+    }
+    fn fixed_parameters(&self) -> &[(usize, f64, String)] {
+        use crate::algebraic::FrozenEval;
+        self.frozen.fixed_parameters()
     }
     fn writes(&self) -> Vec<usize> {
         let mut w: Vec<usize> = self.targets.iter().cloned().flatten().collect();
@@ -4698,6 +5255,12 @@ struct DocCells {
     doc: Document,
     cp: CellProgram,
     pool: Mutex<Vec<CellScratch>>,
+    /// The cell sets of `cp`.
+    sets: Vec<String>,
+    /// The document's lane programs over `sets`, for a lane of a node round
+    /// (D252), built on first use and shared with the other groups' solves
+    /// (the source document's slot); `None` inside when it has none.
+    lanes: LaneSlot,
 }
 
 impl DocCells {
@@ -4712,19 +5275,70 @@ impl DocCells {
         cells: &[i32],
         g: impl FnOnce(&[f64]) -> R,
     ) -> Result<R, String> {
-        let d = &self.doc;
-        let pv = |i: usize| match d.p_index[i] {
-            ParamSource::P(k) => p[k],
-            ParamSource::Fixed(x) => x,
-        };
-        let fs = d.array_inputs.forcing_set(&d.prog, d.timeline.at(t), p)?;
-        let popped = self.pool.lock().expect("cell pool").pop();
-        let mut s = popped.unwrap_or_else(|| d.prog.cell_scratch(&self.cp));
-        let r = d
-            .prog
-            .eval_cells_with(&mut s, |j| u[j], pv, t, &fs, cells, g);
-        self.pool.lock().expect("cell pool").push(s);
-        r
+        crate::profile::document(
+            &self.doc.label,
+            crate::profile::At::Cells,
+            cells.len() / self.sets.len(),
+            || {
+                let d = &self.doc;
+                let pv = |i: usize| match d.p_index[i] {
+                    ParamSource::P(k) => p[k],
+                    ParamSource::Fixed(x) => x,
+                };
+                let fs = d.array_inputs.forcing_set(&d.prog, d.timeline.at(t), p)?;
+                // D252: a lane's run of a node round takes its cells' columns served
+                // with the other lanes' requests; a document with no lane programs
+                // over the sets evaluates as alone.
+                if let Some(stopped) = crate::lanes::node_stopped() {
+                    if stopped {
+                        return Err(crate::lanes::STOPPED.to_string());
+                    }
+                    let lanes = self
+                        .lanes
+                        .get_or_init(|| {
+                            crate::profile::document(
+                                &d.label,
+                                crate::profile::At::LaneBuild,
+                                0,
+                                || {
+                                    crate::lanes::CellLanes::new(
+                                        d,
+                                        &self.sets,
+                                        *crate::lanes::GROUP_LANE_LADDER
+                                            .last()
+                                            .expect("a capacity"),
+                                    )
+                                },
+                            )
+                        })
+                        .clone();
+                    if let Some(lanes) =
+                        lanes.filter(|l| cells.chunks_exact(self.sets.len()).all(|c| l.holds(c)))
+                    {
+                        return node_eval_cells(
+                            &d.prog,
+                            &self.pool,
+                            || d.prog.cell_scratch(&self.cp),
+                            &lanes,
+                            cells,
+                            |j| u[j],
+                            pv,
+                            t,
+                            &fs,
+                            &[],
+                            g,
+                        );
+                    }
+                }
+                let popped = self.pool.lock().expect("cell pool").pop();
+                let mut s = popped.unwrap_or_else(|| d.prog.cell_scratch(&self.cp));
+                let r = d
+                    .prog
+                    .eval_cells_with(&mut s, |j| u[j], pv, t, &fs, cells, g);
+                self.pool.lock().expect("cell pool").push(s);
+                r
+            },
+        )
     }
 }
 
@@ -4734,6 +5348,8 @@ impl DocCells {
 struct PlannedRelaxCells {
     resid: DocCells,
     frozen: DocCells,
+    /// The combined document and its residual output offsets (D245).
+    combined: Option<(DocCells, Vec<usize>)>,
     /// The number of cell sets and each cell's 1-based indices on them.
     d: usize,
     cells: Vec<i32>,
@@ -4765,8 +5381,21 @@ impl Document {
             remap: None,
             held: None,
             at_cells: Mutex::new(Vec::new()),
-            label: format!("{}(copy)", self.label),
+            relax_lanes: Mutex::new(Vec::new()),
+            label: self.label.clone(),
         })
+    }
+
+    /// The slot of its lane programs over `sets` for the relaxation's
+    /// evaluations in node rounds (D252).
+    fn relax_lane_slot(&self, sets: &[String]) -> LaneSlot {
+        let mut slots = self.relax_lanes.lock().expect("lane programs");
+        if let Some((_, slot)) = slots.iter().find(|(s, _)| s[..] == sets[..]) {
+            return Arc::clone(slot);
+        }
+        let slot = LaneSlot::default();
+        slots.push((sets.to_vec(), Arc::clone(&slot)));
+        slot
     }
 }
 
@@ -4815,12 +5444,31 @@ impl PlannedRelaxCells {
         if sets.is_empty() || op.held.is_some() || op.switching.is_some() {
             return Ok(None);
         }
-        let (Some(rdoc), Some(fdoc)) = (op.rhs.plain_copy(), fz.resid.plain_copy()) else {
+        let build = |d: &Document| {
+            let doc = d.plain_copy()?;
+            let cp = doc.prog.cell_program(sets, RELAX_CELL_CAPACITY)?;
+            Some(DocCells {
+                doc,
+                cp,
+                pool: Mutex::new(Vec::new()),
+                sets: sets.to_vec(),
+                lanes: d.relax_lane_slot(sets),
+            })
+        };
+        let (Some(resid), Some(frozen)) = (
+            build(&op.rhs),
+            build(fz.observeds.as_ref().unwrap_or(&fz.resid)),
+        ) else {
             return Ok(None);
         };
-        let build = |d: &Document| d.prog.cell_program(sets, RELAX_CELL_CAPACITY);
-        let (Some(rcp), Some(fcp)) = (build(&rdoc), build(&fdoc)) else {
-            return Ok(None);
+        let combined = match &fz.gslots {
+            Some(g) => {
+                let Some(doc) = build(&fz.resid) else {
+                    return Ok(None);
+                };
+                Some((doc, dofs.iter().map(|&d| g[d]).collect()))
+            }
+            None => None,
         };
         // The cells, in order of first appearance over the unknowns.
         let mut index: HashMap<Vec<i32>, usize> = HashMap::new();
@@ -4831,7 +5479,7 @@ impl PlannedRelaxCells {
         for (i, (z, &dof)) in names.iter().zip(dofs).enumerate() {
             let k = elems[i];
             if !by_var.contains_key(z.as_str()) {
-                let Some(c) = block_cells(&rdoc.prog, z, sets) else {
+                let Some(c) = block_cells(&resid.doc.prog, z, sets) else {
                     return Ok(None);
                 };
                 by_var.insert(z.as_str(), c);
@@ -4864,7 +5512,7 @@ impl PlannedRelaxCells {
                 earthsci_integrator_planner::derived::FROZEN_COMPONENT,
                 m + 1
             );
-            let Some(coords) = block_cells(&fdoc.prog, &name, sets) else {
+            let Some(coords) = block_cells(&frozen.doc.prog, &name, sets) else {
                 return Ok(None);
             };
             if coords.len() != slots.len() {
@@ -4879,16 +5527,9 @@ impl PlannedRelaxCells {
             );
         }
         Ok(Some(PlannedRelaxCells {
-            resid: DocCells {
-                doc: rdoc,
-                cp: rcp,
-                pool: Mutex::new(Vec::new()),
-            },
-            frozen: DocCells {
-                doc: fdoc,
-                cp: fcp,
-                pool: Mutex::new(Vec::new()),
-            },
+            resid,
+            frozen,
+            combined,
             d: sets.len(),
             cells,
             cell_of,
@@ -4949,32 +5590,77 @@ impl crate::algebraic::RelaxCells for PlannedRelaxCells {
         vals: &mut [Vec<f64>],
     ) -> Result<(), String> {
         let (flat, on) = self.listed(cells);
+        let uf = self.frozen_state(x);
+        self.frozen
+            .eval(&uf, p, t, &flat, |du| self.write_frozen(du, &on, vals))
+    }
+
+    fn gives_residual(&self) -> bool {
+        self.combined.is_some()
+    }
+
+    fn both(
+        &self,
+        x: &[f64],
+        p: &[f64],
+        t: f64,
+        cells: &[usize],
+        g: &mut [f64],
+        vals: &mut [Vec<f64>],
+    ) -> Result<(), String> {
+        if let Some((doc, offsets)) = &self.combined {
+            let (flat, on) = self.listed(cells);
+            let uf = self.frozen_state(x);
+            let done = doc.eval(&uf, p, t, &flat, |du| {
+                self.write_frozen(du, &on, vals);
+                for (i, &c) in self.cell_of.iter().enumerate() {
+                    if on[c] {
+                        g[i] = 0.0 + du[offsets[i]];
+                    }
+                }
+            });
+            if done.is_ok() {
+                return Ok(());
+            }
+        }
+        // The standalone residual turns evaluation faults into NaNs so the
+        // solve can recover. A fault in the observeds still propagates.
+        self.frozen(x, p, t, cells, vals)?;
+        self.residual(x, p, t, cells, g);
+        Ok(())
+    }
+}
+
+impl PlannedRelaxCells {
+    /// The frozen layout's state at the model state `x`.
+    fn frozen_state(&self, x: &[f64]) -> Vec<f64> {
         let mut uf = vec![0.0; self.nf];
         for (i, &j) in self.tolf.iter().enumerate() {
             uf[j] = x[i];
         }
-        self.frozen.eval(&uf, p, t, &flat, |du| {
-            for (v, at) in vals.iter_mut().zip(&self.f_at) {
-                for (e, &(off, c)) in at.iter().enumerate() {
-                    if c.is_some_and(|c| on[c]) {
-                        v[e] = du[off];
-                    }
+        uf
+    }
+
+    /// The frozen observeds from the frozen residual document's output
+    /// `du`, into `vals` at each element on a cell `on` marks.
+    fn write_frozen(&self, du: &[f64], on: &[bool], vals: &mut [Vec<f64>]) {
+        for (v, at) in vals.iter_mut().zip(&self.f_at) {
+            for (e, &(off, c)) in at.iter().enumerate() {
+                if c.is_some_and(|c| on[c]) {
+                    v[e] = du[off];
                 }
             }
-        })
+        }
     }
 }
 
 impl crate::algebraic::FrozenEval for PlannedFrozen {
+    fn fixed_parameters(&self) -> &[(usize, f64, String)] {
+        self.resid.timeline.kept().map_or(&[], |kept| &kept.fixed)
+    }
+
     fn forcing_refresh_times(&self) -> &[f64] {
-        if self
-            .resid
-            .prog
-            .program()
-            .forcing_slots()
-            .iter()
-            .any(|s| s.kind != SlotKind::ArrayParameter)
-        {
+        if self.resid.reads_data() {
             self.resid.timeline.refresh_times()
         } else {
             &[]
@@ -4984,7 +5670,8 @@ impl crate::algebraic::FrozenEval for PlannedFrozen {
     fn values(&self, x: &[f64], p: &[f64], t: f64) -> Result<Vec<Vec<f64>>, String> {
         let mut uf = std::mem::take(&mut *self.scratch.lock().unwrap_or_else(|e| e.into_inner()));
         self.state_into(x, &mut uf);
-        let out = self.resid.eval(&uf, p, t, |du| {
+        let doc = self.observeds.as_ref().unwrap_or(&self.resid);
+        let out = doc.eval(&uf, p, t, |du| {
             self.fslots
                 .iter()
                 .map(|s| s.iter().map(|&k| du[k]).collect())
@@ -4992,6 +5679,38 @@ impl crate::algebraic::FrozenEval for PlannedFrozen {
         });
         *self.scratch.lock().unwrap_or_else(|e| e.into_inner()) = uf;
         out
+    }
+
+    fn gives_residual(&self) -> bool {
+        self.gslots.is_some()
+    }
+
+    fn values_with_residual(
+        &self,
+        x: &[f64],
+        p: &[f64],
+        t: f64,
+        dofs: &[usize],
+    ) -> Result<crate::algebraic::ValuesWithResidual, String> {
+        let Some(gs) = &self.gslots else {
+            return Ok((self.values(x, p, t)?, None));
+        };
+        let mut uf = std::mem::take(&mut *self.scratch.lock().unwrap_or_else(|e| e.into_inner()));
+        self.state_into(x, &mut uf);
+        let out = self.resid.eval(&uf, p, t, |du| {
+            let vals = self
+                .fslots
+                .iter()
+                .map(|s| s.iter().map(|&k| du[k]).collect())
+                .collect();
+            // As the residual operator accumulates its rows.
+            let g = dofs.iter().map(|&d| 0.0 + du[gs[d]]).collect();
+            (vals, Some(g))
+        });
+        *self.scratch.lock().unwrap_or_else(|e| e.into_inner()) = uf;
+        // If the observeds succeed alone, the solve can evaluate G through
+        // the standalone residual's usual failure handling when it needs G.
+        out.or_else(|_| self.values(x, p, t).map(|vals| (vals, None)))
     }
 
     fn values_by(
@@ -5122,6 +5841,92 @@ pub(crate) struct PlannedHvp {
     out: Vec<(usize, usize)>,
 }
 
+/// What a shifted product is built from (spec/methods.md §16.7, D254).
+struct ShiftedProductSpec {
+    name: String,
+    kind: String,
+    io: Value,
+    dofs: Dofs,
+    params: Vec<String>,
+    forcing: BTreeMap<String, PlanForcing>,
+    timeline: Arc<ForcingTimeline>,
+    path: String,
+    sites: Vec<(usize, crate::switching::Site)>,
+    shifts: Vec<(String, usize, usize)>,
+}
+
+/// The build of operator `spec.name`'s product `spec.kind` in its shifted
+/// form. Keep the source at load time so the build can run after the plan
+/// directory has changed or been removed.
+#[allow(clippy::type_complexity)]
+fn shifted_product_builder(
+    files: &PlanDocs<'_>,
+    tspan: (f64, f64),
+    spec: ShiftedProductSpec,
+) -> Result<Box<dyn Fn() -> Result<Option<ShiftedKind>, String> + Send + Sync>, Error> {
+    let source = files
+        .src
+        .read(&spec.path)
+        .map_err(|e| refuse(&spec.name, &spec.path, e))?;
+    let (arrays, base, builds) = (
+        files.src.array_inputs(),
+        files.src.base_path(&spec.path),
+        files.builds.clone(),
+    );
+    Ok(Box::new(move || {
+        let s = &spec;
+        let doc: Value = serde_json::from_str(&source).map_err(|e| format!("{}: {e}", s.path))?;
+        let Some(x) = crate::switching::product_with_shifts(&doc, &s.sites)? else {
+            return Ok(None);
+        };
+        let (_, prog) = build_input(
+            ProblemInput::Json(&x),
+            tspan,
+            arrays,
+            base.clone(),
+            &builds,
+        )
+        .map_err(|e| format!("operator {}: {}: {e}", s.name, s.path))?;
+        let err = |e: Error| e.to_string();
+        let mut k = if s.kind == "vjp" {
+            ShiftedKind::Vjp(
+                PlannedProduct::from_program(
+                    prog,
+                    &s.name,
+                    &s.io,
+                    &s.dofs,
+                    None,
+                    &s.params,
+                    &s.forcing,
+                    &s.timeline,
+                    &s.path,
+                )
+                .map_err(err)?,
+            )
+        } else {
+            ShiftedKind::Hvp(
+                PlannedHvp::from_program(
+                    prog,
+                    &s.name,
+                    &s.io,
+                    &s.dofs,
+                    &s.params,
+                    &s.forcing,
+                    &s.timeline,
+                    &s.path,
+                )
+                .map_err(err)?,
+            )
+        };
+        let doc = match &mut k {
+            ShiftedKind::Vjp(p) => &mut p.doc,
+            ShiftedKind::Hvp(h) => &mut h.doc,
+        };
+        doc.set_shifts(&s.shifts)?;
+        Ok(Some(k))
+    }))
+}
+
 impl PlannedHvp {
     #[allow(clippy::too_many_arguments)]
     fn load(
@@ -5138,10 +5943,26 @@ impl PlannedHvp {
         let (_, prog) = files
             .build_program(path, tspan)
             .map_err(|e| refuse(name, path, e))?;
+        Self::from_program(prog, name, io, dofs, params, forcing, timeline, path)
+    }
+
+    /// The product of the program `prog` built from `path`'s document (or
+    /// its shifted form, §16.2).
+    #[allow(clippy::too_many_arguments)]
+    fn from_program(
+        prog: RhsProgram,
+        name: &str,
+        io: &Value,
+        dofs: &Dofs,
+        params: &[String],
+        forcing: &BTreeMap<String, PlanForcing>,
+        timeline: &Arc<ForcingTimeline>,
+        path: &str,
+    ) -> Result<PlannedHvp, Error> {
         let lv = program_dofs(&prog, |_| false);
         let mut doc = Document::new(prog, &lv, params, forcing, timeline.clone())
             .map_err(|e| refuse(name, path, e))?;
-        doc.label = format!("{name}/second-order");
+        doc.label = profile_name(path);
         let var = |v: &str| -> Result<String, Error> {
             let xs: Vec<&String> = lv
                 .states
@@ -5307,10 +6128,29 @@ impl PlannedProduct {
         let (_, prog) = files
             .build_program(path, tspan)
             .map_err(|e| refuse(name, path, e))?;
+        Self::from_program(
+            prog, name, io, dofs, frozen, params, forcing, timeline, path,
+        )
+    }
+
+    /// The product of the program `prog` built from `path`'s document (or
+    /// its shifted form, §16.2).
+    #[allow(clippy::too_many_arguments)]
+    fn from_program(
+        prog: RhsProgram,
+        name: &str,
+        io: &Value,
+        dofs: &Dofs,
+        frozen: Option<&Dofs>,
+        params: &[String],
+        forcing: &BTreeMap<String, PlanForcing>,
+        timeline: &Arc<ForcingTimeline>,
+        path: &str,
+    ) -> Result<PlannedProduct, Error> {
         let lv = program_dofs(&prog, |_| false);
         let mut doc = Document::new(prog, &lv, params, forcing, timeline.clone())
             .map_err(|e| refuse(name, path, e))?;
-        doc.label = format!("{name}/product");
+        doc.label = profile_name(path);
         // An input or output variable, by its unscoped name (EarthSciASTDiff
         // declares it in the model `VjpEval`).
         let var = |v: &str| -> Result<String, Error> {
@@ -5744,6 +6584,25 @@ fn build_operator(
         }
         _ => Structure::Dense,
     };
+    // The block's elimination order (D246): `ordering` holds 1-based
+    // positions in `vars`.
+    let block_order = if blockable {
+        let vars = st["block"]["vars"].as_array().cloned().unwrap_or_default();
+        st["block"]["ordering"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|k| {
+                k.as_u64()
+                    .and_then(|k| vars.get((k as usize).checked_sub(1)?))
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| bad(format!("structure.block.ordering entry {k}")))
+            })
+            .filter_map(|name| name.map(|v| dofs.dofs_of(v)).transpose())
+            .collect::<Result<Vec<_>, _>>()?
+    } else {
+        Vec::new()
+    };
     // A column operator's axis, its face sets and the other axes, which the
     // plan lists (D131, D153, D191).
     let names = |key: &str| -> Vec<String> {
@@ -5786,6 +6645,7 @@ fn build_operator(
                     .collect()
             })
         }),
+        block_order,
         depends_on_t,
         linear_in_u,
         writes,
@@ -5803,7 +6663,7 @@ fn build_operator(
         held,
         unlocated,
         acc: Mutex::new(Vec::new()),
-        fault: Mutex::new(None),
+        fault: Arc::new(Mutex::new(None)),
         fixed: Vec::new(),
     })
 }
@@ -5851,7 +6711,7 @@ mod tests {
             }
         });
         let source = BTreeMap::from([("limit.esm".into(), serde_json::to_vec(&doc).unwrap())]);
-        let files = PlanDocs::new(PlanFiles::Memory(&source, false), test_builds());
+        let files = PlanDocs::new(PlanFiles::Memory(&source, false), test_builds(), BTreeSet::new());
         let layout = Dofs::from_shapes([("Z.x".into(), vec![2])]);
         let frozen = PlannedFrozen::load(
             &files,
@@ -6050,6 +6910,7 @@ mod tests {
             rhs: Some(shifted),
             jac: None,
             time: None,
+            products: BTreeMap::new(),
         };
         assert!(sw.sites[0].block > sw.sites[1].block);
         let shifted = sw.rhs.as_ref().unwrap();
@@ -6282,7 +7143,7 @@ mod tests {
                 ]}}
         });
         let files = BTreeMap::from([("jac.esm".into(), serde_json::to_vec(&doc).unwrap())]);
-        let files = PlanDocs::new(PlanFiles::Memory(&files, true), test_builds());
+        let files = PlanDocs::new(PlanFiles::Memory(&files, true), test_builds(), BTreeSet::new());
         let names = vec!["M.h".to_owned()];
         let (array, promoted) = files
             .build_split_jacobian("jac.esm", (0.0, 4.0), &names)
@@ -6462,6 +7323,8 @@ mod xla_lowering {
             // its forcing input as the host's xla program packs it.
             let mut forcing = Vec::new();
             let mut forcing_base = Vec::new();
+            let mut kept_pieces = Vec::new();
+            let kept = self.array_inputs.kept.as_ref();
             if let Some(flen) = frag.forcing_len() {
                 forcing_base = vec![0.0f64; flen];
                 let arrays = matches!(binding_kind, Some(HeldBinding::Array(_)));
@@ -6481,6 +7344,18 @@ mod xla_lowering {
                     // (column-major) order unless it is row-major and the
                     // box has two or more non-unit axes.
                     let ordered = frag.col_major() || shape.iter().filter(|&&n| n > 1).count() <= 1;
+                    // A kept observed (spec/plan.md §6.12): from the kept
+                    // document, evaluated in the step program.
+                    if let Some(i) = kept.and_then(|k| k.names.iter().position(|n| *n == f)) {
+                        if !ordered {
+                            return Err(format!(
+                                "its document loads the kept observed {f} row-major"
+                            ));
+                        }
+                        let (ko, n) = kept.expect("found above").blocks[i];
+                        kept_pieces.push((ko, n, off));
+                        continue;
+                    }
                     let h = held.filter(|_| arrays);
                     if let Some(i) = h.and_then(|h| h.names.iter().position(|n| *n == f)) {
                         let len = h.expect("a held document").slots[i].1;
@@ -6501,9 +7376,21 @@ mod xla_lowering {
                         ));
                     }
                     if constant.is_none() {
+                        let epoch = self.timeline.epoch(0);
+                        // The step program supplies the kept pieces. Their
+                        // slots need placeholders in the set used to pack
+                        // the constant pieces.
+                        let with_placeholders = kept.map(|kept| {
+                            let mut bufs = epoch.bufs().clone();
+                            for slot in slots.iter().filter(|s| kept.has(&s.name)) {
+                                bufs.entry(slot.name.clone())
+                                    .or_insert_with(|| Arc::from(vec![0.0; slot.len()]));
+                            }
+                            Forcing::new(bufs)
+                        });
                         constant = Some(
                             self.prog
-                                .forcing_set(self.timeline.epoch(0))
+                                .forcing_set(with_placeholders.as_ref().unwrap_or(epoch))
                                 .map_err(|e| format!("its forcing: {e}"))?,
                         );
                     }
@@ -6575,7 +7462,62 @@ mod xla_lowering {
                 forcing,
                 forcing_base,
                 zero_len,
+                kept_doc: match kept {
+                    Some(k) if !kept_pieces.is_empty() => Some(k.lowering()?),
+                    _ => None,
+                },
+                kept: kept_pieces,
             })
+        }
+    }
+
+    impl Kept {
+        /// The kept document as a fragment (spec/operator-interface.md
+        /// §8.7): it reads no state, so every state is bound to the zero
+        /// slot, and no forcing (an array parameter fed at run time is not
+        /// lowered).
+        pub(super) fn lowering(&self) -> Result<Arc<OpLowering>, String> {
+            let what = |m: String| format!("the kept document: {m}");
+            if let Some(l) = self.lowered.get() {
+                return Ok(Arc::clone(l));
+            }
+            let prog = self.prog.program();
+            if prog.compiler() != earthsci_ast::Compiler::Xla {
+                return Err(what(
+                    "it was not built by the xla compiler (DataOptions::compiler)".into(),
+                ));
+            }
+            let frag = prog.xla_fragment().map_err(|e| what(e.to_string()))?;
+            if frag.forcing_len().is_some() {
+                return Err(what("it loads array parameters".into()));
+            }
+            let mut binding = StateBinding::new();
+            let mut zero_len = 1usize;
+            for blk in prog.state_layout() {
+                zero_len = zero_len.max(blk.shape.iter().product::<usize>().max(1));
+                binding.bind(blk.name.clone(), 2, 0);
+            }
+            let params = self
+                .p_index
+                .iter()
+                .map(|s| match s {
+                    ParamSource::P(k) => Ok(*k),
+                    ParamSource::Fixed(x) => Err(*x),
+                })
+                .collect();
+            let l = Arc::new(OpLowering {
+                name: "kept".into(),
+                prog: self.prog.clone(),
+                binding,
+                params,
+                writes: Vec::new(),
+                forcing: Vec::new(),
+                forcing_base: Vec::new(),
+                zero_len,
+                kept: Vec::new(),
+                kept_doc: None,
+            });
+            Ok(Arc::clone(self.lowered.get_or_init(|| l)))
         }
     }
 

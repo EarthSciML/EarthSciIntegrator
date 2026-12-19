@@ -13,9 +13,11 @@
 //! subcycle as lanes of one lock-step batch where its groups' children are
 //! leaves the lane kernel serves (D232; `--lanes 1` runs every group
 //! alone; a batch of fewer than `--min-lockstep-lanes <n>` groups, default
-//! 8, runs its groups alone), and `--pooled-lanes` also runs the groups of
-//! other grouped subcycles as lanes of pooled batches (D231); none changes
-//! a result.
+//! 8, runs its groups alone), `--lockstep-nodes` also runs in lock-step
+//! batches the groups of grouped subcycles whose children are made of
+//! sequences, leaves, maps and solves (D252), and `--pooled-lanes` runs the
+//! groups of other grouped subcycles as lanes of pooled batches (D231);
+//! none changes a result.
 //! `--threads <n>` runs a `dt_scope` leaf's units,
 //! a grouped subcycle's groups and a top-level pointwise solve's cells on
 //! `n` threads (D99, D208, D217), which changes no result.
@@ -58,13 +60,14 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 fn main() {
-    let usage = "usage: run_plan [--model <path>] [--cache-dir <dir>] [--url <source>=<template>]... [--json <file>] [--history] [--threads <n>] [--compiler native|xla] [--passes <name>=on|off,...] [--pass-summary] [--lanes <n>] [--pooled-lanes] [--min-lockstep-lanes <n>] [--serve] <plan dir> <variable>...";
+    let usage = "usage: run_plan [--model <path>] [--cache-dir <dir>] [--url <source>=<template>]... [--json <file>] [--history] [--threads <n>] [--compiler native|xla] [--passes <name>=on|off,...] [--pass-summary] [--lanes <n>] [--pooled-lanes] [--lockstep-nodes] [--min-lockstep-lanes <n>] [--serve] <plan dir> <variable>...";
     let mut json_out: Option<PathBuf> = None;
     let mut data = DataOptions::default();
     let mut history = false;
     let mut threads = 1usize;
     let mut lanes: Option<usize> = None;
     let mut pooled = false;
+    let mut nodes = false;
     let mut min_lockstep: Option<usize> = None;
     let mut serve = false;
     let mut pass_summary = false;
@@ -90,6 +93,7 @@ fn main() {
             "--pass-summary" => pass_summary = true,
             "--lanes" => lanes = Some(args.next().and_then(|n| n.parse().ok()).expect(usage)),
             "--pooled-lanes" => pooled = true,
+            "--lockstep-nodes" => nodes = true,
             "--min-lockstep-lanes" => {
                 min_lockstep = Some(args.next().and_then(|n| n.parse().ok()).expect(usage))
             }
@@ -130,7 +134,7 @@ fn main() {
             lp,
             threads,
             lanes,
-            pooled,
+            (pooled, nodes),
             min_lockstep,
             std::io::stdin().lock(),
             (std::io::stdout(), std::io::stderr()),
@@ -148,6 +152,7 @@ fn main() {
         spec.set_lanes(n);
     }
     spec.set_pooled_lanes(pooled);
+    spec.set_lockstep_nodes(nodes);
     if let Some(n) = min_lockstep {
         spec.set_min_lockstep_lanes(n);
     }
@@ -230,7 +235,7 @@ fn serve_runs(
     lp: LoadedPlan<f64>,
     threads: usize,
     lanes: Option<usize>,
-    pooled: bool,
+    (pooled, nodes): (bool, bool),
     min_lockstep: Option<usize>,
     input: impl BufRead,
     (mut output, mut diagnostics): (impl Write, impl Write),
@@ -242,6 +247,7 @@ fn serve_runs(
         spec.set_lanes(n);
     }
     spec.set_pooled_lanes(pooled);
+    spec.set_lockstep_nodes(nodes);
     if let Some(n) = min_lockstep {
         spec.set_min_lockstep_lanes(n);
     }
@@ -361,7 +367,7 @@ mod tests {
             lp,
             1,
             None,
-            false,
+            (false, false),
             None,
             input.as_bytes(),
             (&mut reply, std::io::sink()),
@@ -394,7 +400,7 @@ mod tests {
             lp,
             1,
             None,
-            false,
+            (false, false),
             None,
             input.to_string().as_bytes(),
             (&mut reply, std::io::sink()),
@@ -415,7 +421,7 @@ mod tests {
             lp,
             1,
             None,
-            false,
+            (false, false),
             None,
             &b"{}\n"[..],
             (&mut reply, &mut diagnostics),

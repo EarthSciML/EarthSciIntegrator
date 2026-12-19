@@ -96,11 +96,13 @@ include("toys.jl")
 include("tableaus.jl")
 include("control.jl")
 include("erk.jl")
+include("static_block.jl")
 include("linsolve.jl")
 include("sparse_block.jl")
 include("rosenbrock.jl")
 include("sdirk.jl")
 include("schedule.jl")
+include("profile.jl")
 include("switching.jl")
 include("tape.jl")
 include("leaf.jl")
@@ -135,6 +137,7 @@ include("planner/held.jl")
 include("planner/locate.jl")
 include("planner/outputs.jl")
 include("planner/settings.jl")
+include("planner/kept.jl")
 include("planner/planner.jl")
 include("planner/cache.jl")
 
@@ -168,5 +171,6 @@ export toy_problem, TABLEAUS, build_run, forward!, replay, gradient, odefunction
 export plan_problem, build_plan_run, PlannedOperator, serve_plan, pass_summary, PassSummary
 export plan, plan_into, plan_dict, plan_json, write_plan, PlannerRefusal, PlannerStageError, PlanBackend, PendingBackend, DiffBackend, BandEntry, jcs
 export observed_document, ObservedDocument, observed_values, observed_names
+export profile_enable!, profile_enabled, profile_reset!, profile_report, profile_table, profile_write_json
 
 end

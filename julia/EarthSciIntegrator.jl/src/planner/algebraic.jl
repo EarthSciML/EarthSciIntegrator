@@ -1109,6 +1109,9 @@ function algebraic_structure!(ctx, root)
             # last_pass observeds in schedule order (D221).
             union!(op.frozen, frozen)
             op.nfreeze = nfreeze
+            # D245: a relax pass reads the residual and the frozen observeds
+            # at one iterate, from one document.
+            op.frozen_gives_residual |= is_relax(n)
         end
         push!(nodes, sn)
     end
@@ -1306,6 +1309,9 @@ const DEFAULT_INITIALIZE = Dict{String, Any}(
 # ---------------------------------------------------------------------------
 # The frozen documents (spec/plan.md §6.5, D124)
 
+"""Whether `n` is a solve node whose method is `relax` (D173)."""
+is_relax(n) = n.kind == "solve" && haskey(n.spec["method"], "relax")
+
 """
 A solving node's frozen observeds (§6.5, D124, D125), each once at its first
 occurrence: picard's freeze (in written order), the rel_change observed, the
@@ -1438,7 +1444,11 @@ function frozen_documents!(b, ctx, op)
     m = ctx.model
     extra = Any[(frozen_state(k), frozen_declaration(m, o), frozen_rhs(m, o)) for (k, o) in enumerate(op.frozen)]
     fr = DerivedDocument(_rhs_document(m, op.name, Term[], false; extra, extra_refs = op.frozen))
-    docs = Any[("frozen_residual", fr)]
+    # D245: under a relax node the emitted document also gives the residual;
+    # the parameter product (§6.6) is of the observeds' document alone.
+    emitted = op.frozen_gives_residual ? DerivedDocument(frozen_residual_with_residual(m, op, extra)) : fr
+    docs = Any[("frozen_residual", emitted)]
+    b.frozen_observeds[op.name] = fr
     if op.nfreeze > 0
         doc = residual_document(m, op.name, op)
         # Only picard's freeze observeds are held (§6.5).
@@ -1599,7 +1609,8 @@ function product_documents!(b, ctx, op, wrt_params)
     push!(docs, ("vjp", d))
     ios["vjp"] = io
     if is_algebraic(op) && !isempty(bound_observeds(ctx, op))
-        fr = only(d for (k, d) in frozen_documents!(b, ctx, op) if k == "frozen_residual")
+        frozen_documents!(b, ctx, op)
+        fr = b.frozen_observeds[op.name]
         d2, io2 = parameter_product(fr)
         push!(docs, ("frozen_vjp", d2))
         ios["frozen_vjp"] = io2

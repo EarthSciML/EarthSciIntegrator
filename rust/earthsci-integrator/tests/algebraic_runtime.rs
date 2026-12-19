@@ -1389,3 +1389,351 @@ fn dae_adjoint_robertson() {
         assert!(mis <= 1e-12, "{case}: initialization identity {mis:e}");
     }
 }
+
+/// Counts of the evaluations a solve makes through its frozen documents
+/// (D245): whole-domain evaluations of the frozen observeds alone and with
+/// the residual, and evaluations at cells of both, of the frozen observeds
+/// alone and of the residual alone.
+#[derive(Default, Debug)]
+struct Counts {
+    values: std::sync::atomic::AtomicUsize,
+    with_residual: std::sync::atomic::AtomicUsize,
+    cells_both: std::sync::atomic::AtomicUsize,
+    cells_frozen: std::sync::atomic::AtomicUsize,
+    cells_residual: std::sync::atomic::AtomicUsize,
+}
+
+impl Counts {
+    fn get(&self) -> [usize; 5] {
+        use std::sync::atomic::Ordering::Relaxed;
+        [
+            self.values.load(Relaxed),
+            self.with_residual.load(Relaxed),
+            self.cells_both.load(Relaxed),
+            self.cells_frozen.load(Relaxed),
+            self.cells_residual.load(Relaxed),
+        ]
+    }
+}
+
+fn bump(c: &std::sync::atomic::AtomicUsize) {
+    c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+struct CountingFrozen {
+    inner: std::sync::Arc<dyn earthsci_integrator::algebraic::FrozenEval>,
+    n: std::sync::Arc<Counts>,
+}
+
+impl earthsci_integrator::algebraic::FrozenEval for CountingFrozen {
+    fn values(&self, x: &[f64], p: &[f64], t: f64) -> Result<Vec<Vec<f64>>, String> {
+        bump(&self.n.values);
+        self.inner.values(x, p, t)
+    }
+    fn has_jacobian(&self) -> bool {
+        self.inner.has_jacobian()
+    }
+    fn jacobian(
+        &self,
+        x: &[f64],
+        p: &[f64],
+        t: f64,
+    ) -> Result<earthsci_integrator::algebraic::Entries, String> {
+        self.inner.jacobian(x, p, t)
+    }
+    fn jacobian_at(
+        &self,
+        x: &[f64],
+        frozen: &[Vec<f64>],
+        p: &[f64],
+        t: f64,
+    ) -> Result<earthsci_integrator::algebraic::Entries, String> {
+        self.inner.jacobian_at(x, frozen, p, t)
+    }
+    fn names(&self) -> &[String] {
+        self.inner.names()
+    }
+    fn gives_residual(&self) -> bool {
+        self.inner.gives_residual()
+    }
+    fn values_with_residual(
+        &self,
+        x: &[f64],
+        p: &[f64],
+        t: f64,
+        dofs: &[usize],
+    ) -> Result<earthsci_integrator::algebraic::ValuesWithResidual, String> {
+        bump(&self.n.with_residual);
+        self.inner.values_with_residual(x, p, t, dofs)
+    }
+}
+
+struct CountingCells {
+    inner: std::sync::Arc<dyn earthsci_integrator::algebraic::RelaxCells>,
+    n: std::sync::Arc<Counts>,
+}
+
+impl earthsci_integrator::algebraic::RelaxCells for CountingCells {
+    fn n_cells(&self) -> usize {
+        self.inner.n_cells()
+    }
+    fn cell_of(&self) -> &[usize] {
+        self.inner.cell_of()
+    }
+    fn residual(&self, x: &[f64], p: &[f64], t: f64, cells: &[usize], g: &mut [f64]) {
+        bump(&self.n.cells_residual);
+        self.inner.residual(x, p, t, cells, g)
+    }
+    fn frozen(
+        &self,
+        x: &[f64],
+        p: &[f64],
+        t: f64,
+        cells: &[usize],
+        vals: &mut [Vec<f64>],
+    ) -> Result<(), String> {
+        bump(&self.n.cells_frozen);
+        self.inner.frozen(x, p, t, cells, vals)
+    }
+    fn gives_residual(&self) -> bool {
+        self.inner.gives_residual()
+    }
+    fn both(
+        &self,
+        x: &[f64],
+        p: &[f64],
+        t: f64,
+        cells: &[usize],
+        g: &mut [f64],
+        vals: &mut [Vec<f64>],
+    ) -> Result<(), String> {
+        if self.inner.gives_residual() {
+            bump(&self.n.cells_both);
+            return self.inner.both(x, p, t, cells, g, vals);
+        }
+        // Through the counted calls.
+        self.frozen(x, p, t, cells, vals)?;
+        self.residual(x, p, t, cells, g);
+        Ok(())
+    }
+}
+
+/// The schedule's one solve run with its frozen documents and evaluation at
+/// cells counted, at cells (`at_cells`) or over the whole domain: the
+/// outcome and the counts.
+fn counted_solve(
+    spec: &RunSpec<f64>,
+    at_cells: bool,
+) -> (earthsci_integrator::algebraic::SolveOutcome, [usize; 5]) {
+    use earthsci_integrator::algebraic::{Frozen, RelaxCellsRef};
+    use std::sync::Arc;
+    let s = &spec.schedule.solves[0];
+    let u0 = spec.u0();
+    let p = spec.problem.p.clone();
+    let n = Arc::new(Counts::default());
+    let mut info = s.info.clone();
+    let Some(Frozen(f)) = &info.frozen else {
+        panic!("the solve has frozen documents")
+    };
+    info.frozen = Some(Frozen(Arc::new(CountingFrozen {
+        inner: f.clone(),
+        n: n.clone(),
+    })));
+    info.relax_cells = match (&info.relax_cells, at_cells) {
+        (Some(RelaxCellsRef(c)), true) => Some(RelaxCellsRef(Arc::new(CountingCells {
+            inner: c.clone(),
+            n: n.clone(),
+        }))),
+        (None, true) => panic!("the solve has an evaluation at cells"),
+        (_, false) => None,
+    };
+    let r = Residual {
+        ops: &s.ops,
+        dofs: &s.info.dofs,
+        u: &u0,
+        t: 0.0,
+        team: None,
+    };
+    let o = run_solve(
+        &r, &info, &p, &s.pnames, &s.method, &s.initial, &s.initial, "x",
+    )
+    .unwrap();
+    let counts = n.get();
+    (o, counts)
+}
+
+/// The fixture case's plan as planned (its frozen residual document gives
+/// the residual, D245) and the same plan without `frozen_gives_residual`,
+/// whose runtime evaluates the two documents.
+fn one_and_two_documents(
+    fixture: &str,
+    case: &str,
+    name: &str,
+    change: impl FnOnce(&mut Value),
+) -> (RunSpec<f64>, RunSpec<f64>) {
+    let one = spec_of(fixture, case, name, change);
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("algebraic_runtime")
+        .join(name)
+        .join("plan");
+    let path = dir.join("plan.json");
+    let mut plan: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let mut found = false;
+    for (_, entry) in plan["operators"].as_object_mut().unwrap() {
+        if let Some(e) = entry.as_object_mut() {
+            found |= e.remove("frozen_gives_residual") == Some(json!(true));
+        }
+    }
+    assert!(
+        found,
+        "{fixture}/{case}: the plan has frozen_gives_residual"
+    );
+    std::fs::write(&path, serde_json::to_vec(&plan).unwrap()).unwrap();
+    let lp = load_plan::<f64>(&dir).unwrap();
+    let two = RunSpec::<f64>::with_problem(lp.problem, &lp.run_config, lp.tspan, None).unwrap();
+    (one, two)
+}
+
+fn same_outcome(
+    a: &earthsci_integrator::algebraic::SolveOutcome,
+    b: &earthsci_integrator::algebraic::SolveOutcome,
+) {
+    let bits = |z: &[f64]| z.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+    assert_eq!(bits(&a.z), bits(&b.z), "{:?} vs {:?}", a.z, b.z);
+    assert_eq!((a.ok, a.iterations), (b.ok, b.iterations));
+    assert_eq!((&a.lower, &a.upper), (&b.lower, &b.upper));
+    let lp = |o: &earthsci_integrator::algebraic::SolveOutcome| {
+        o.last_pass.iter().map(|v| bits(v)).collect::<Vec<_>>()
+    };
+    assert_eq!(lp(a), lp(b));
+}
+
+/// D245: with the frozen residual document giving the residual, a relax pass
+/// evaluates one document, the start's evaluation serves the first pass, and
+/// the last-pass observeds come from the passes; the iterate, the passes and
+/// the last-pass values are the two documents' bit for bit. box_relax_last
+/// grouped by cell, so that it evaluates at cells: nine passes; cell 2
+/// snaps on the first and stops, cell 3 stops on pass 4.
+#[test]
+fn relax_evaluates_one_document_per_pass() {
+    let (one, two) = one_and_two_documents("box_relax_last", "last", "relax_one_document", |c| {
+        c["schedule"]["method"]["relax"]["group"] = json!(["cell"]);
+    });
+    for at_cells in [true, false] {
+        let (o1, n1) = counted_solve(&one, at_cells);
+        let (o2, n2) = counted_solve(&two, at_cells);
+        same_outcome(&o1, &o2);
+        assert!(o1.ok);
+        assert_eq!(o1.iterations, 9);
+        assert_eq!(o1.last_pass.len(), 1);
+        // [whole-domain frozen observeds alone, whole-domain both, at cells
+        // both, at cells frozen alone, at cells residual alone]. At cells:
+        // the bounds' evaluation at the warm start, which serves pass 1, and
+        // pass 1's snap re-evaluation over the whole domain, then one
+        // evaluation of the frozen residual document per pass at cells where
+        // the two documents take two; the last-pass values come from the
+        // passes (one block per cell). Over the whole domain: the same two,
+        // one per pass from pass 2, and the last-pass values at the iterate
+        // the blocks' last passes started from (three blocks, no cells), each
+        // also giving G, which the two documents evaluate apart.
+        let want = if at_cells {
+            ([0, 2, 8, 0, 0], [2, 0, 0, 8, 8])
+        } else {
+            ([0, 11, 0, 0, 0], [11, 0, 0, 0, 0])
+        };
+        assert_eq!((n1, n2), want, "at cells {at_cells}");
+    }
+}
+
+#[test]
+fn relax_recovers_from_combined_residual_faults() {
+    let (reference, dofs) = run_case("box_relax_last", "last");
+    for (name, grouped, index, recover) in [
+        ("bounds", false, json!("class"), true),
+        (
+            "cell_pass",
+            true,
+            json!({"op": "ifelse", "args": [
+                {"op": ">=", "args": [{"op": "index", "args": ["E", "i"]}, 1.0]}, "class", 1
+            ]}),
+            true,
+        ),
+        (
+            "snap",
+            true,
+            json!({"op": "ifelse", "args": [
+                {"op": "and", "args": [{"op": "==", "args": [{"op": "index", "args": ["T", "i"]}, 1.0]},
+                    {"op": "==", "args": [{"op": "index", "args": ["E", "i"]}, 0.0]}]}, "class", 1
+            ]}),
+            false,
+        ),
+    ] {
+        let config = variant_config(
+            "box_relax_last",
+            "last",
+            &format!("relax_fault_{name}"),
+            |m, c| {
+                m["index_sets"]["class"] = json!({"kind": "interval", "size": 2});
+                let salt = &mut m["models"]["Salt"];
+                salt["variables"]["class"] = json!({"type": "parameter", "default": 2.0});
+                salt["variables"]["table"] =
+                    json!({"type": "parameter", "shape": ["class"], "default": [0.0, 0.0]});
+                let eq = salt["equations"]
+                    .as_array_mut()
+                    .unwrap()
+                    .iter_mut()
+                    .find(|eq| eq["lhs"]["op"] == "faq")
+                    .unwrap();
+                let expr = eq["lhs"]["expr"].take();
+                eq["lhs"]["expr"] = json!({"op": "+", "args": [expr,
+                    {"op": "index", "args": ["table", {"op": "floor", "args": [index]}]}
+                ]});
+                let method = &mut c["schedule"]["method"];
+                if grouped {
+                    method["relax"]["group"] = json!(["cell"]);
+                }
+                if recover {
+                    method["recover"] = json!([{"scale_param": "Salt.class", "by": 0.5, "max": 1}]);
+                }
+            },
+        );
+        let lp = plan_config(&config, &config.with_file_name("plan"));
+        let spec = RunSpec::with_problem(lp.problem, &lp.run_config, lp.tspan, None).unwrap();
+        assert_eq!(
+            spec.schedule.solves[0].info.relax_cells.is_some(),
+            grouped,
+            "{name}"
+        );
+        let mut p = spec.problem.p.clone();
+        let class = spec
+            .problem
+            .param_names
+            .iter()
+            .position(|n| n == "Salt.class")
+            .unwrap();
+        // The plan validates its documents at their defaults. Supply the
+        // out-of-range class for the solve itself.
+        p[class] = 4.0;
+        let run = spec
+            .forward_with_history(&spec.u0(), &p)
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        let TapeRecord::Solve {
+            recover: actions, ..
+        } = solve_record(&run.tape)
+        else {
+            unreachable!()
+        };
+        assert_eq!(
+            actions.as_slice(),
+            if recover { &["scale_param"] } else { &[][..] },
+            "{name}"
+        );
+        for field in ["Salt.E", "Salt.W"] {
+            assert_eq!(
+                at_end(&run, &dofs, field),
+                at_end(&reference, &dofs, field),
+                "{name}: {field}"
+            );
+        }
+    }
+}

@@ -63,7 +63,8 @@ function _leaf_adjoint!(entry, λ, p̄, seeds)
         end
         ts = next_stop(stops, t)
         _, isstop = stop_rule(t, h, ts)
-        λ, pc = leaf_step_adjoint(leaf, u, pp, t, h, mask, λ, isstop && h < eps(abs(t)), tk1)
+        # The step evaluates with its recorded shifts, which receive no cotangent.
+        λ, pc = leaf_step_adjoint(leaf, u, pp, t, h, mask, λ, isstop && h < eps(abs(t)), tk1; np = length(p̄))
         p̄ .+= pc
     end
     return λ
@@ -129,6 +130,12 @@ refuses such a run when `wrt` names a parameter, so only entries outside
 `wrt` can be NaN. Needs [`forward!`](@ref) first. Point terms are added on reaching their output times (§2.1).
 """
 function gradient(run::Run)
+    return task_local_storage(:esi_profile_layout, nothing) do
+        _gradient(run)
+    end
+end
+
+function _gradient(run::Run)
     run.retcode == "Success" || error("gradient needs a successful forward run (retcode $(run.retcode))")
     F = run.functional
     F === nothing && error("the run config has no adjoint.functional")

@@ -999,6 +999,17 @@ pub fn run_host(
     u: &mut Vec<f64>,
     p: &[f64],
 ) -> Result<(), Error> {
+    run_host_with_progress(spec, plan, steps, u, p, &mut 0)
+}
+
+fn run_host_with_progress(
+    spec: &RunSpec<f64>,
+    plan: &StepPlan,
+    steps: &[Step],
+    u: &mut Vec<f64>,
+    p: &[f64],
+    completed: &mut usize,
+) -> Result<(), Error> {
     // Each split node's persistent state, carried from step to step as the
     // schedule interpreter carries it. A lowered split keeps none across
     // steps (its frozen `every` entries are refused), so a call replayed
@@ -1008,7 +1019,8 @@ pub fn run_host(
         .iter()
         .map(|ls| spec.schedule.splits[ls.idx].slow.initial_persist())
         .collect();
-    for st in steps {
+    for (i, st) in steps.iter().enumerate() {
+        *completed = i;
         let (leaf, times) = match &st.kind {
             StepKind::Compute { leaf, times } => (leaf, times),
             StepKind::Skip => continue,
@@ -1088,6 +1100,7 @@ pub fn run_host(
         }
         *u = unew;
     }
+    *completed = steps.len();
     Ok(())
 }
 
@@ -1144,6 +1157,13 @@ mod lowered {
         /// forcing that is constant over the run, zero elsewhere.
         pub forcing_base: Vec<f64>,
         pub zero_len: usize,
+        /// Kept observeds it loads as forcing (spec/plan.md §6.12): `(offset
+        /// in the kept document's output, length, offset in its forcing
+        /// input)`, computed in the step program from the parameters by
+        /// [`Self::kept_doc`] (spec/operator-interface.md §8.7).
+        pub kept: Vec<(usize, usize, usize)>,
+        /// The plan's kept document, every state bound to the zero slot.
+        pub kept_doc: Option<Arc<OpLowering>>,
     }
 
     /// A held array copied from the held (or lagged) values into forcing.
@@ -1214,7 +1234,7 @@ mod lowered {
             Some(h) => h.clone(),
             None => placeholder(b)?,
         };
-        let forcing = forcing_input(b, op, &op.forcing, &h)?;
+        let forcing = forcing_input(b, op, &op.forcing, &h, p, t)?;
         let zero = zero_slot(b, op)?;
         emit_slots(b, op, vec![y.clone(), h, zero], forcing, p, t)
     }
@@ -1231,13 +1251,17 @@ mod lowered {
             .map_err(xe)
     }
 
-    /// `op`'s forcing input: its constant base with `pieces` placed from `src`;
-    /// `None` when its document loads no forcing.
+    /// `op`'s forcing input: its constant base with `pieces` placed from
+    /// `src` ([`place`]), and its kept observeds placed from the kept
+    /// document evaluated here at the parameters `p` (it reads no state and
+    /// no time); `None` when its document loads no forcing.
     pub(crate) fn forcing_input(
         b: &XlaBuilder,
         op: &OpLowering,
         pieces: &[ForcingSlice],
         src: &XlaOp,
+        p: &XlaOp,
+        t: &XlaOp,
     ) -> Result<Option<XlaOp>, String> {
         let Some(len) = op.fragment().forcing_len() else {
             return Ok(None);
@@ -1249,7 +1273,18 @@ mod lowered {
                 .and_then(|z| z.broadcast(&[len as i64]))
                 .map_err(xe)?
         };
-        Ok(Some(place(b, base, pieces, src)?))
+        let mut f = place(b, base, pieces, src)?;
+        if let Some(kd) = &op.kept_doc {
+            let ph = placeholder(b)?;
+            let zero = zero_slot(b, kd)?;
+            let blocks = emit_slots(b, kd, vec![ph.clone(), ph, zero], None, p, t)?;
+            for &(ko, n, fo) in &op.kept {
+                let v = du_region(b, &blocks, ko, n)?;
+                let at = b.c0(fo as i32).map_err(xe)?;
+                f = f.dynamic_update_slice(&v, &[at]).map_err(xe)?;
+            }
+        }
+        Ok(Some(f))
     }
 
     /// `f` with each held array placed from `src` in the fragment's order.
@@ -2100,11 +2135,13 @@ mod lowered {
         u0: &[T],
         p: &[f64],
     ) -> Result<ForwardRun<T>, Error> {
+        let _profile = crate::profile::enter(None);
+        let profiled = crate::profile::run(true);
         let spec64 = (spec as &dyn std::any::Any)
             .downcast_ref::<RunSpec<f64>>()
             .ok_or_else(|| refuse(format!("precision {}", T::NAME)))?;
         let u0: Vec<f64> = u0.iter().map(|x| x.to_f64()).collect();
-        let fwd = forward_f64(spec64, &u0, p)?;
+        let fwd = forward_f64(spec64, &u0, p, profiled.is_some())?;
         let conv = |u: Vec<f64>| u.into_iter().map(T::from_f64).collect::<Vec<T>>();
         let outputs = fwd.outputs.into_iter().map(|(t, u)| (t, conv(u))).collect();
         let checkpoints = fwd
@@ -2130,10 +2167,15 @@ mod lowered {
         )
     }
 
-    fn forward_f64(spec: &RunSpec<f64>, u0: &[f64], p: &[f64]) -> Result<ForwardRun<f64>, Error> {
+    fn forward_f64(
+        spec: &RunSpec<f64>,
+        u0: &[f64],
+        p: &[f64],
+        profiled: bool,
+    ) -> Result<ForwardRun<f64>, Error> {
         let (plan, prog) = compile(spec, p.len(), None)?;
         let need = needed_samples(spec, &plan);
-        let profile = std::env::var_os("ESI_PROFILE").is_some();
+        let profile = crate::profile::enabled();
         if profile {
             eprintln!(
                 "xla_step: {} steps, {} samples, K_max {}, built and compiled in {:.2} s",
@@ -2161,8 +2203,24 @@ mod lowered {
         // step.
         let mut by_kind: std::collections::BTreeMap<String, (usize, f64)> = Default::default();
         let mut replays = 0usize;
-        for (s, _) in plan.samples.iter().zip(&need).filter(|x| *x.1) {
-            while done < s.after {
+        let mut next_sample = 0;
+        let mut record_progress = |done, through| {
+            if profiled {
+                let samples = &plan.samples[next_sample..through];
+                let reached = samples.partition_point(|s| s.after <= done);
+                next_sample += reached;
+                let boundaries = samples[..reached].iter().filter(|s| s.boundary).count();
+                if boundaries > 0 {
+                    crate::profile::macro_steps(boundaries);
+                }
+            }
+        };
+        for (i, s) in plan.samples.iter().enumerate().filter(|(i, _)| need[*i]) {
+            loop {
+                record_progress(done, i + 1);
+                if done == s.after {
+                    break;
+                }
                 let end = (done + prog.kmax()).min(s.after);
                 let steps = &plan.steps[done..end];
                 let call_start = Instant::now();
@@ -2194,8 +2252,14 @@ mod lowered {
                         steps.len(),
                         steps[0].t
                     );
-                    let mut v = prog.download(&buf).map_err(Error::Run)?;
-                    run_host(spec, &plan, steps, &mut v, p)?;
+                    let mut v = prog.download(&buf).map_err(Error::Run).inspect_err(|_| {
+                        record_progress(done + f, i + 1);
+                    })?;
+                    let mut completed = 0;
+                    let result =
+                        run_host_with_progress(spec, &plan, steps, &mut v, p, &mut completed);
+                    record_progress(done + completed, i + 1);
+                    result?;
                     buf = prog.upload(&v).map_err(Error::Run)?;
                 } else {
                     buf = nb;

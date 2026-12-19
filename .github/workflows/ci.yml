@@ -29,8 +29,9 @@ jobs:
       # earthsci-ast is EarthSciAST's Python binding, pinned to the release the
       # fixtures are written against (spec/plan.md §0.2): tier 0 loads,
       # validates and flattens every .esm under tests/conformance with it.
-      - run: pip install "jsonschema>=4.18" "earthsci-ast==0.20.1"
+      - run: pip install "jsonschema>=4.18" "earthsci-ast==0.21.1"
       - run: python tests/conformance/validate_schemas.py --require-esm
+      - run: python tests/conformance/test_validate_schemas.py
       - name: M1, M2 and M3 cases are up to date with their generators
         run: |
           python tests/conformance/m1/make_cases.py
@@ -70,6 +71,9 @@ jobs:
         id: julia
         with:
           version: ${{ matrix.version }}
+      - name: Check the EarthSciAST compatibility floor
+        if: matrix.version == '1.10'
+        run: julia --startup-file=no tests/ci/julia-compat.jl
       - name: Julia cache key
         id: julia-cache-key
         env:
@@ -88,6 +92,11 @@ jobs:
             ~/.julia/scratchspaces
           key: ${{ steps.julia-cache-key.outputs.key }}
           restore-keys: ${{ steps.julia-cache-key.outputs.restore-keys }}
+      - name: Prepare Julia package images
+        env:
+          CACHE_WRITE: ${{ steps.julia-cache-key.outputs.write }}
+          CACHE_MATCHED_KEY: ${{ steps.julia-cache.outputs.cache-matched-key }}
+        run: bash tools/julia-depot-cache.sh prepare ~/.julia "$CACHE_WRITE" "$CACHE_MATCHED_KEY" >> "$GITHUB_ENV"
       - name: Snapshot the restored depot
         id: julia-depot-before
         if: steps.julia-cache-key.outputs.write == 'true'
@@ -106,7 +115,7 @@ jobs:
         # Use a lighter optimization level for the tests' generated code.
         # Julia can reuse dependency package images compiled at higher levels.
         # Keep EarthSciAST's default workload to reuse restored package images.
-        run: julia --project=julia/EarthSciIntegrator.jl -e 'using Pkg; Pkg.test(julia_args=`-O1`)'
+        run: julia --project=julia/EarthSciIntegrator.jl -e 'using Pkg; @info "Julia runner CPU" Sys.CPU_NAME; Pkg.test(julia_args=`-O1`)'
         env:
           JULIA_NUM_THREADS: "4"
           # Limit the compiled variants stored for each package.
@@ -120,8 +129,7 @@ jobs:
       - name: Save Julia depot
         if: >-
           ${{ !cancelled() && steps.julia-depot-before.outcome == 'success' &&
-          (steps.julia-depot-changed.outputs.changed == 'true' ||
-          startsWith(steps.julia-cache.outputs.cache-matched-key, 'integrator-julia-v2-')) }}
+          steps.julia-depot-changed.outputs.changed == 'true' }}
         uses: actions/cache/save@v6
         with:
           path: *julia-depot
@@ -238,11 +246,11 @@ jobs:
           # links; this crate's test binaries find the library here.
           echo "LD_LIBRARY_PATH=$dir/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
       - name: Whole-step XLA tests, bitwise against the host (no FMA3)
-        run: cargo test --manifest-path rust/Cargo.toml --locked -p earthsci-integrator --features xla --lib --test xla_step_m1 --test xla_step_m2
+        run: cargo test --manifest-path rust/Cargo.toml --locked -p earthsci-integrator --features xla --lib --test xla_step_m1 --test xla_step_m2 --test xla_kept
         env:
           XLA_FLAGS: --xla_cpu_max_isa=AVX
       - name: Whole-step XLA tests, within tolerance (the runner's ISA)
-        run: cargo test --manifest-path rust/Cargo.toml --locked -p earthsci-integrator --features xla --lib --test xla_step_m1 --test xla_step_m2
+        run: cargo test --manifest-path rust/Cargo.toml --locked -p earthsci-integrator --features xla --lib --test xla_step_m1 --test xla_step_m2 --test xla_kept
 
   cross-language:
     name: Julia ${{ matrix.version }} against Rust (conformance tier 3)

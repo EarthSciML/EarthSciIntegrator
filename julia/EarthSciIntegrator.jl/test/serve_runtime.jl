@@ -3,6 +3,23 @@ using JSON
 using Test
 @isdefined(REPO) || include("paths.jl")
 
+@testset "Gathering rebuilt gridded initial conditions" begin
+    ESI = EarthSciIntegrator
+    layout = ESI.DofLayout(Dict("M.x" => [64, 64], "M.y" => Int[]))
+    # EarthSciAST puts the scalar first, while canonical order puts the field first.
+    vm = ESI.EarthSciAST.StateLayout(["M.y"], ["M.x" => ([1, 1], [64, 64])])
+    u0 = collect(Float64, 1:length(vm))
+    gather(vm, layout) = ESI.initial_state_in_layout(n -> throw(ESI.ConfigError("missing $n")), u0, vm, layout)
+    @test gather(vm, layout) == [u0[2:end]; u0[1]]
+    # The permutation and result each need one entry per cell. Formatting
+    # element names or building a string-keyed dictionary exceeds this budget.
+    @test (@allocated gather(vm, layout)) < 32 * length(u0)
+
+    subset = ESI.DofLayout(Dict("M.x" => [2, 2], "M.y" => Int[]))
+    @test gather(vm, subset) == u0[[2, 3, 66, 67, 1]]
+    @test_throws "missing M.x[65,1]" gather(vm, ESI.DofLayout(Dict("M.x" => [65, 1])))
+end
+
 # D218: a plan loaded once and run once per request, each with its own
 # defaults, as the Rust runtime's `run_plan --serve`.
 @testset "Runs of a loaded plan with other defaults" begin

@@ -338,12 +338,17 @@ end
 
 has_increments(nodes) = any(n -> n isa SequenceNode && n.increments !== nothing, nodes)
 
+const StaticBlockPatterns = Dict{Tuple{Int, Vector{Int}, Vector{Tuple{Int, Int}}}, StaticBlockPattern}
+
 struct ForwardWorkspacePools
     shu_osher::Dict{Int, ForwardWorkspacePool{ShuOsherWorkspace}}
     rosenbrock::ForwardWorkspacePool{BlockRosenbrockWorkspace}
+    static_patterns::StaticBlockPatterns
 end
 
-ForwardWorkspacePools() = ForwardWorkspacePools(Dict{Int, ForwardWorkspacePool{ShuOsherWorkspace}}(), ForwardWorkspacePool{BlockRosenbrockWorkspace}())
+ForwardWorkspacePools() = ForwardWorkspacePools(
+    Dict{Int, ForwardWorkspacePool{ShuOsherWorkspace}}(), ForwardWorkspacePool{BlockRosenbrockWorkspace}(), StaticBlockPatterns()
+)
 
 """
     build_node(spec, prob, path) -> Node
@@ -425,8 +430,8 @@ state (the hand-written toy problems) by [`bind_part_leaf`](@ref) when they
 write part of it. `nothing` for a leaf that writes every DOF, which advances
 the whole state as it is.
 """
-function bind_leaf(ops, prob, id; nown = length(ops), jac_indices = 1:nown, block_solver = nothing)
-    any(binds_to_leaf, ops) && return bind_planned_leaf(ops, prob, id; nown, jac_indices, block_solver)
+function bind_leaf(ops, prob, id; nown = length(ops), jac_indices = 1:nown, block_solver = nothing, interleave = false)
+    any(binds_to_leaf, ops) && return bind_planned_leaf(ops, prob, id; nown, jac_indices, block_solver, interleave)
     N = prob.N
     length(unique(reduce(vcat, (writes(o, N) for o in ops); init = Int[]))) == N && return nothing
     return bind_part_leaf(ops, prob, id)
@@ -873,8 +878,14 @@ function build_leaf(spec::AbstractDict, prob::ToyProblem, id::String, workspace_
     # A block solver needs a planned leaf's cell partition (D179).
     ls = get(spec, "linsolve", nothing)
     kind = ls isa AbstractDict && length(ls) == 1 ? only(keys(ls)) : ls
-    block_solver = !isempty(jac_indices) && kind in ("block_lu", "sparse_block_lu") ? kind : nothing
-    bound = bind_leaf(ops, prob, id; nown = nleaf, jac_indices, block_solver)
+    block_solver = !isempty(jac_indices) && kind in ("block_lu", "sparse_block_lu", "static_block_lu") ? kind : nothing
+    # A Theta leaf of one operator with the automatic solver factors the
+    # blocks its Jacobian's points leave independent (`interleaved_blocks`),
+    # as Rust's does: an implicit split fast stage of a horizontal stencil
+    # whose own-column bands couple each column only.
+    interleave = tab.family === :theta && !iszero(theta) && lk == "leaf" && (ls === nothing || ls == "auto") &&
+        length(ops) == 1
+    bound = bind_leaf(ops, prob, id; nown = nleaf, jac_indices, block_solver, interleave)
     leafstate = bound === nothing ? nothing : bound[2]
     bound === nothing || (ops = bound[1])
     frozen_ops = ops[(nleaf + 1):end]
@@ -936,10 +947,22 @@ function build_leaf(spec::AbstractDict, prob::ToyProblem, id::String, workspace_
             throw(UnsupportedError("leaf $id: jacobian '$jacobian' is not implemented in this stage (symbolic is)"))
         st = structure(opsum)
         auto_banded = split && ls === nothing && st isa ColumnStructure
-        linsolve = parse_linsolve(auto_banded ? "banded" : ls, st, id)
+        # A non-pointwise leaf gets block storage only by inference under
+        # interleave. Use sparse LU for wide blocks when at most an eighth of
+        # their slots are needed, counting W's diagonal even where J has none.
+        op = interleave ? only(ops) : nothing
+        auto_sparse = op isa LeafOperator && op.op.class != "pointwise" && st isa BlockDiagonalStructure && st.n >= 96 &&
+            count(p -> p[2] != p[3], op.points) <= N * (st.n ÷ 8 - 1)
+        linsolve = parse_linsolve(auto_banded ? "banded" : auto_sparse ? "sparse_block_lu" : ls, st, id; has_w = !isempty(jac_indices))
         # `jac_indices` excludes the IMEX explicit part, θ = 0 and the frozen
         # sum (operator-interface.md §3, D145).
         jac_ops = ops[jac_indices]
+        # D246: static_block_lu eliminates the blocks in the order the plan
+        # records for the operators, over their entries' fill.
+        if linsolve.kind === :static_block_lu && !isempty(jac_indices)
+            pattern = static_block_pattern(jac_ops, st, id, workspace_pools.static_patterns)
+            linsolve = LinsolveSpec(:static_block_lu, false, pattern)
+        end
         # D131: a banded W holds the couplings inside each column only.
         if linsolve.kind === :banded
             for op in jac_ops

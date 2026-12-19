@@ -14,6 +14,7 @@ One spec, implemented natively in Julia ([`../julia/EarthSciIntegrator.jl`](../j
 | [`tableaus/`](tableaus/) | Method coefficients and controller constants as data, extracted from OrdinaryDiffEq (D54). The Julia package and the Rust solvers crate read copies in their own `data/` (a released package cannot reach `spec/`); refresh them with `tools/sync-package-data.sh` | M1 |
 | [`operator-interface.md`](operator-interface.md) | What a leaf calls on an operator: right-hand side, derivative products, Jacobian storage, maps; operators a plan supplies | M1 draft, M2 §8 |
 | [`partitioning.md`](partitioning.md) | Partitioning and executors in shared memory: `dt_scope`, lane pools, executors, ordered reductions, shards and re-sharding, forcing at scale, tiles for stencil leaves, invariance and its fixtures | M3 draft |
+| [`profile.md`](profile.md) | The run profile: counts and times by schedule node, document, solve, leaf and grouped subcycle, one format for both runtimes | draft (D247) |
 | [`tape.md`](tape.md) | The tape, replay, checkpoints, and a serialized form for tests | M1 draft |
 | [`toy-problems.md`](toy-problems.md) | The hand-written toy problems, the M1 conformance cases and checks, and result files; their `.esm` versions and the M2 end-to-end cases | M1 draft, M2 §4 |
 | [`schemas/run-config.schema.json`](schemas/run-config.schema.json) | JSON Schema (2020-12) for run configs | 0.1.0 |
@@ -24,12 +25,12 @@ Chapters still to come: linear and nonlinear solvers beyond what methods.md stat
 
 ## Upstream versions
 
-The implementations use these sibling releases. Conformance tier 0 pins the EarthSciAST Python binding to `earthsci-ast==0.20.1`.
+The implementations use these sibling releases. Conformance tier 0 pins the EarthSciAST Python binding to `earthsci-ast==0.21.0`.
 
 | Package | Version | Used for |
 |---|---|---|
-| EarthSciAST (Julia, Rust, Python bindings) | 0.20 (Rust 0.20.1 or later in the 0.20 series), esm format 2.6.0 | loading, flattening with per-term provenance (U2), the reaction lowering of esm-libraries-spec §4.6.2 and the lifted states' index sets, `solver.external` (U1), `solver.time_span` and `resolve_time_span` (U16), right-hand-side kernels, the public reentrant right-hand side `rhs_program` (U4), the clock accessors `time_origin` and `timestamp_to_seconds`, Rust's `initial_state` |
-| EarthSciASTDiff (Julia, Rust) | 0.9.2 | band models, structure-only band lists (`jacobian_bands(...; coefficients = false)`, Rust `jacobian_structure_view`), structure classes, the evaluation document with subtree sharing (the Jacobian document, spec/plan.md §6.2), the block factorization plan (`plan_factorization`, `serialize_plan`), Rust's `sysview_flat`, `stable_json` (spec/plan.md §0.2) |
+| EarthSciAST (Julia, Rust, Python bindings) | 0.21 (Rust 0.21.0 or later in the 0.21 series), esm format 2.6.0 | loading, flattening with per-term provenance (U2), the reaction lowering of esm-libraries-spec §4.6.2 and the lifted states' index sets, `solver.external` (U1), `solver.time_span` and `resolve_time_span` (U16), right-hand-side kernels, the public reentrant right-hand side `rhs_program` (U4), the clock accessors `time_origin` and `timestamp_to_seconds`, Rust's `initial_state` |
+| EarthSciASTDiff (Julia, Rust) | 0.9.3 | band models, structure-only band lists (`jacobian_bands(...; coefficients = false)`, Rust `jacobian_structure_view`), structure classes, the evaluation document with subtree sharing (the Jacobian document, spec/plan.md §6.2), the block factorization plan (`plan_factorization`, `serialize_plan`), Rust's `sysview_flat`, `stable_json` (spec/plan.md §0.2) |
 
 ## Conventions
 

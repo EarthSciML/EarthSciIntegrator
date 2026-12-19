@@ -49,6 +49,7 @@ impl<T: Scalar> RunSpec<T> {
     /// The gradient of the functional by the discrete adjoint of the
     /// frozen-tape map of `run` (spec/adjoint.md §2.2).
     pub fn gradient(&self, run: &ForwardRun<T>, p: &[f64]) -> Result<Gradient, Error> {
+        let _profile = crate::profile::enter(None);
         let f = self
             .functional
             .as_ref()
@@ -345,15 +346,18 @@ fn leaf_adjoint_steps<T: Scalar>(
         // (operator-interface.md §8.4.1, spec/adjoint.md §2.4), so the
         // Rosenbrock W at u_n is the forward factorization (§3).
         leaf.set_step(st.t, st.h);
+        // Evaluations read the recorded switching shifts after the parameters.
+        // Only the original parameters receive cotangents.
+        let np = pbar.len();
         let pc = match &leaf.method {
-            LeafMethod::Erk(m) => erk_adjoint_step(leaf, m, st, l),
+            LeafMethod::Erk(m) => erk_adjoint_step_with_param_count(leaf, m, st, l, np),
             LeafMethod::Ros(m, _) => {
                 let w = lw.ros().expect("a Rosenbrock leaf's workspace");
-                ros_adjoint_step(leaf, m, w, st, l)?
+                ros_adjoint_step_with_param_count(leaf, m, w, st, l, np)?
             }
             LeafMethod::Imp(m, _) => {
                 let w = lw.imp().expect("an implicit leaf's workspace");
-                imp_adjoint_step(leaf, m, w, st, l)?
+                imp_adjoint_step_with_param_count(leaf, m, w, st, l, np)?
             }
         };
         accumulate(pbar, &pc, bound);
@@ -392,8 +396,17 @@ pub fn erk_adjoint_step<T: Scalar>(
     st: &StepData<T>,
     lam: &mut [T],
 ) -> Vec<f64> {
+    erk_adjoint_step_with_param_count(leaf, m, st, lam, st.p.len())
+}
+
+fn erk_adjoint_step_with_param_count<T: Scalar>(
+    leaf: &Bound<'_, T>,
+    m: &ExplicitRk,
+    st: &StepData<T>,
+    lam: &mut [T],
+    np: usize,
+) -> Vec<f64> {
     let n = lam.len();
-    let np = st.p.len();
     let (t, h, p) = (st.t, st.h, st.p.as_slice());
     let s = m.stages;
     match &m.form {
@@ -531,8 +544,18 @@ pub fn ros_adjoint_step<T: Scalar>(
     st: &StepData<T>,
     lam: &mut [T],
 ) -> Result<Vec<f64>, Error> {
+    ros_adjoint_step_with_param_count(leaf, m, w, st, lam, st.p.len())
+}
+
+fn ros_adjoint_step_with_param_count<T: Scalar>(
+    leaf: &Bound<'_, T>,
+    m: &Rosenbrock,
+    w: &mut RosWork<T>,
+    st: &StepData<T>,
+    lam: &mut [T],
+    np: usize,
+) -> Result<Vec<f64>, Error> {
     let n = lam.len();
-    let np = st.p.len();
     let (t, h, p) = (st.t, st.h, st.p.as_slice());
     let un = &st.y[0];
     let mut jac = |o: &mut MatrixStorage<T>, uu: &[T], tt: f64| leaf.jac(o, uu, p, tt);
@@ -743,8 +766,18 @@ pub fn imp_adjoint_step<T: Scalar>(
     st: &StepData<T>,
     lam: &mut [T],
 ) -> Result<Vec<f64>, Error> {
+    imp_adjoint_step_with_param_count(leaf, m, w, st, lam, st.p.len())
+}
+
+fn imp_adjoint_step_with_param_count<T: Scalar>(
+    leaf: &Bound<'_, T>,
+    m: &Implicit,
+    w: &mut ImplicitWork<T>,
+    st: &StepData<T>,
+    lam: &mut [T],
+    np: usize,
+) -> Result<Vec<f64>, Error> {
     let n = lam.len();
-    let np = st.p.len();
     let (t, h, p) = (st.t, st.h, st.p.as_slice());
     let with_p = leaf.has_vjp_p();
     let mut pc = vec![0.0; np];

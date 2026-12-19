@@ -391,12 +391,15 @@ mutable struct PlanOperator
     # first are picard's freeze (0 for a node that is not a picard solve).
     frozen::Vector{String}
     nfreeze::Int
+    # Whether a `relax` node solves it, so its frozen residual document also
+    # gives the residual (spec/plan.md §6.5, D245).
+    frozen_gives_residual::Bool
 end
 
 PlanOperator(name, terms, bind_dt, pointer, locality, radius, writes, reads, structure) =
-    PlanOperator(name, terms, bind_dt, pointer, locality, radius, writes, reads, structure, :rhs, Any[], String[], String[], 0)
+    PlanOperator(name, terms, bind_dt, pointer, locality, radius, writes, reads, structure, :rhs, Any[], String[], String[], 0, false)
 PlanOperator(name, terms, bind_dt, pointer, locality, radius, writes, reads, structure, kind, residuals, pairing) =
-    PlanOperator(name, terms, bind_dt, pointer, locality, radius, writes, reads, structure, kind, residuals, pairing, String[], 0)
+    PlanOperator(name, terms, bind_dt, pointer, locality, radius, writes, reads, structure, kind, residuals, pairing, String[], 0, false)
 
 is_algebraic(op::PlanOperator) = op.kind === :algebraic
 

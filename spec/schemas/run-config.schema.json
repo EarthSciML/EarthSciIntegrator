@@ -47,6 +47,14 @@
     "partition": {"$ref": "#/$defs/partition"},
     "precision": {"$ref": "#/$defs/precision"},
     "backend": {"$ref": "#/$defs/backend"},
+    "passes": {
+      "description": "Switches of the planner's optimization passes (spec/run-config.md §7.6): each pass named here runs when true and not when false; one not named runs.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "kept_observeds": {"description": "The kept observeds (spec/plan.md §6.12, D250): the observeds that depend on parameters only are evaluated once, in one document, and the other documents read them. Default true.", "type": "boolean"}
+      }
+    },
     "adjoint": {"$ref": "#/$defs/adjoint"},
     "output": {"$ref": "#/$defs/output"},
     "restart": {"$ref": "#/$defs/restart"}
@@ -767,7 +775,7 @@
     },
     "linsolve": {
       "oneOf": [
-        {"enum": ["auto", "dense_lu", "block_lu", "sparse_block_lu", "banded", "block_tridiagonal", "gmres", "bicgstab", "matrix_free"]},
+        {"enum": ["auto", "dense_lu", "block_lu", "sparse_block_lu", "static_block_lu", "banded", "block_tridiagonal", "gmres", "bicgstab", "matrix_free"]},
         {
           "type": "object", "minProperties": 1, "maxProperties": 1, "additionalProperties": false,
           "properties": {
@@ -779,6 +787,7 @@
               "type": "object", "additionalProperties": false,
               "properties": {"refine": {"type": "integer", "minimum": 0}}
             },
+            "static_block_lu": {"type": "object", "additionalProperties": false, "properties": {}},
             "banded": {"type": "object", "additionalProperties": false, "properties": {}},
             "block_tridiagonal": {"type": "object", "additionalProperties": false, "properties": {}},
             "gmres": {"$ref": "#/$defs/krylovOptions"},

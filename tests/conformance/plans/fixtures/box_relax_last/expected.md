@@ -2,7 +2,7 @@
 
 box_relax (D173, spec/methods.md §15.9) with a state `Salt.W` (shape `cell`, no tendency, initially 0) that the relax node's `last_pass` sets (D221): after the solve, `W` is the liquid `L = T - E` at the iterate each cell's last pass started from, before that pass's snaps. MOSAIC's `mesa_ptc` leaves its water so: formed at the start of each pass, before the small salts dissolve and the salts are updated.
 
-**Operator `salt`.** As in box_relax: kind `algebraic`, locality `pointwise`, `block_diagonal`, `bounds` `{"Salt.E": {"lb": 0}}`, `frozen` `["Salt.L", "Salt.phi", "Salt.small", "Salt.full"]`: the relax observeds in the order capacity, measure, snap, stop, then the `last_pass` observeds (spec/plan.md §6.5), here `Salt.L` again, listed once. `W` has a zero right-hand side, so it is in no operator.
+**Operator `salt`.** As in box_relax: kind `algebraic`, locality `pointwise`, `block_diagonal`, `bounds` `{"Salt.E": {"lb": 0}}`, `frozen` `["Salt.L", "Salt.phi", "Salt.small", "Salt.full"]`: the relax observeds in the order capacity, measure, snap, stop, then the `last_pass` observeds (spec/plan.md §6.5), here `Salt.L` again, listed once. As in box_relax, the `frozen_residual` document also gives the residual and the entry has `"frozen_gives_residual": true` (D245). `W` has a zero right-hand side, so it is in no operator.
 
 ## last
 

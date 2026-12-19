@@ -299,6 +299,14 @@ impl Implicit {
         structure: Structure,
         linsolve: LinsolveKind,
     ) -> Result<ImplicitWork<T>, String> {
+        if linsolve == LinsolveKind::StaticBlockLu && self.w_gamma().is_none() {
+            let lu = LinearSolver::new(LinsolveKind::DenseLu, Structure::Dense, 0)?;
+            return Ok(self.workspace_with_matrices(
+                n,
+                MatrixStorage::zeros(Structure::Dense, 0),
+                lu,
+            ));
+        }
         let lu = LinearSolver::new(linsolve, structure, n)?;
         Ok(self.workspace_with_matrices(n, MatrixStorage::for_solver(structure, n, linsolve), lu))
     }
@@ -356,6 +364,22 @@ impl Implicit {
         )
     }
 
+    /// A workspace for `static_block_lu` (D246): `ncells` blocks of
+    /// `pattern` in `block_diagonal` storage over a state of length `n`.
+    pub fn static_block_workspace<T: Scalar>(
+        &self,
+        n: usize,
+        ncells: usize,
+        pattern: Arc<crate::static_block::StaticBlockPattern>,
+    ) -> ImplicitWork<T> {
+        assert_eq!(ncells * pattern.size(), n);
+        self.workspace_with_matrices(
+            n,
+            MatrixStorage::static_block(ncells, pattern.clone()),
+            LinearSolver::static_block(ncells, pattern),
+        )
+    }
+
     fn workspace_with_matrices<T: Scalar>(
         &self,
         n: usize,
@@ -373,7 +397,7 @@ impl Implicit {
             r: v(),
             ustep: v(),
             e: vec![0.0; n],
-            w: jac.clone(),
+            w: (!matches!(jac, MatrixStorage::StaticBlock { .. })).then(|| jac.clone()),
             jac,
             lu,
             unew: v(),
@@ -420,8 +444,9 @@ impl Implicit {
         w.factored = None;
         let sigma = 1.0 / (h * self.w_gamma()?);
         jac(part, &mut w.jac, u, t);
-        w.w.shifted_negation_masked(&w.jac, T::from_f64(sigma), w.mass.as_deref());
-        w.lu.factor(&w.w).then_some(sigma)
+        crate::counters::factored();
+        w.lu.factor_shifted(&w.jac, w.w.as_mut(), T::from_f64(sigma), w.mass.as_deref())
+            .then_some(sigma)
     }
 
     /// Takes one step of size `h` from `(un, t)`.
@@ -886,7 +911,7 @@ pub struct ImplicitWork<T> {
     /// `J` at the last factorization.
     pub jac: MatrixStorage<T>,
     /// `σI − J`.
-    w: MatrixStorage<T>,
+    w: Option<MatrixStorage<T>>,
     /// Its factorization.
     pub lu: LinearSolver<T>,
     /// `u_{n+1}`.

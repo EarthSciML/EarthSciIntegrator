@@ -9,11 +9,17 @@
 using EarthSciIntegrator: Run, LeafNode, LeafRecord, MapRecord, leaf_replay, leaf_step, leaf_step_adjoint,
     macro_adjoint, replay_macro, rerun_macro, functional_value, write_tape, read_tape, tape_string, stop_rule,
     next_stop, result_json, map_jvp!, map_vjp!
+using TOML
 
 @isdefined(REPO) || include("paths.jl")
 const CASES_FILE = joinpath(REPO, "tests", "conformance", "m1", "cases.json")
 const REFERENCE_DIR = joinpath(REPO, "tests", "conformance", "m1", "reference")
 const RESULTS_DIR = get(ENV, "EARTHSCIINTEGRATOR_RESULTS", joinpath(@__DIR__, "results"))
+
+@testset "M1 reference generator declares its Verner dependency" begin
+    deps = TOML.parsefile(joinpath(REFERENCE_DIR, "Project.toml"))["deps"]
+    @test haskey(deps, "OrdinaryDiffEqVerner")
+end
 
 """A check's outcome, printed in the summary: the measured quantity and the threshold."""
 struct CheckOutcome
@@ -180,7 +186,10 @@ function check_dot_product(case, run, chk, grad = gradient(run); pmask = trues(l
                 for (u, t, h, pp, mask, tnew, tk1) in states
                     _, isstop = stop_rule(t, h, next_stop(stops, t))
                     skipped = isstop && h < eps(abs(t))
-                    δu, δp, λ = direction(rng, u), direction(rng, pp) .* pmask, randn(rng, length(u))
+                    # A switching leaf's steps record its mode's shifts after
+                    # the parameters (D254): constants of the step, not perturbed.
+                    δu, δp, λ = direction(rng, u), direction(rng, view(pp, 1:P)) .* pmask, randn(rng, length(u))
+                    δp = vcat(δp, zeros(length(pp) - P))
                     λn, p̄ = leaf_step_adjoint(leaf, u, pp, t, h, mask, λ, skipped, tk1)
                     if leaf.ψ === nothing
                         u1 = skipped ? dual(u, δu) : leaf_step(leaf, dual(u, δu), dual(pp, δp), t, h, mask, tk1)

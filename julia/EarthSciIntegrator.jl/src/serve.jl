@@ -119,14 +119,9 @@ function initial_with_defaults(s::PlanServer, defaults::AbstractDict)
         s.pp.builds, flat, s.run.tspan; fill = NaN, compiler = :native, program_build = true,
         runtime_array_parameters = true
     )
-    vm = Dict{String, Int}(String(k) => Int(v) for (k, v) in prob.var_map)
-    return Float64[
-        prob.u0[
-            get(vm, n) do
-                throw(ConfigError("$(basename(s.initial_path)) with the run's defaults has no state element $n"))
-            end,
-        ] for n in s.pp.layout.names
-    ]
+    return initial_state_in_layout(prob.u0, prob.var_map, s.pp.layout) do n
+        throw(ConfigError("$(basename(s.initial_path)) with the run's defaults has no state element $n"))
+    end
 end
 
 """

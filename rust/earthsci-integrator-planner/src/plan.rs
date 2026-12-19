@@ -183,6 +183,9 @@ pub struct Planned {
     pub documents: BTreeMap<String, Documents>,
     /// Pass 8: the checks that ran, in the plan's order (§8.1).
     pub validation: Vec<Value>,
+    /// §6.12 (D250): the kept observeds, in code-point order, when the
+    /// pass kept some; their document is among `observed_docs`.
+    pub kept: Option<Vec<String>>,
     /// `plan.report.json` (§1): what differs between implementations.
     pub report: Value,
 }
@@ -984,6 +987,9 @@ fn plan_read(
                 }
             }
             op.nfreeze = nfreeze;
+            // D245: a relax pass reads the residual and the frozen
+            // observeds at one iterate, from one document.
+            op.frozen_gives_residual |= crate::algebraic::is_relax(n);
             i += k;
         }
     }
@@ -1058,7 +1064,15 @@ fn plan_read(
                 refs.insert(o.clone());
             }
             let fr = derived::frozen_residual_document(&info, name, &extra, &refs);
-            let mut docs = vec![("frozen_residual", derived::to_bytes(&fr))];
+            // D245: under a relax node the emitted document also gives the
+            // residual; the parameter product (§6.6) is of the observeds'
+            // document alone.
+            let emitted = if op.frozen_gives_residual {
+                derived::frozen_residual_with_residual(&info, name, op, &at, &extra, &refs)?
+            } else {
+                fr.clone()
+            };
+            let mut docs = vec![("frozen_residual", derived::to_bytes(&emitted))];
             frozen_doc = Some(fr);
             if op.nfreeze > 0 {
                 let mut fdoc = doc.clone();
@@ -1337,6 +1351,7 @@ fn plan_read(
         maps,
         mapped,
         observed_docs: Vec::new(),
+        kept: None,
         structures,
         schedule: root,
         step,
@@ -1764,6 +1779,9 @@ fn plan_read(
     }
     report.insert("operators".into(), Value::Object(per_op));
     report.insert("gershgorin".into(), Value::Object(gershgorin_report));
+    // §6.12 (D250): the kept observeds, after validation, which checked
+    // the documents as §6.1–§6.10 write them.
+    keep_observeds(&mut planned).map_err(internal)?;
     planned.report = json!({
         "planner": "earthsci-integrator-planner (Rust)",
         "version": env!("CARGO_PKG_VERSION"),
@@ -2088,6 +2106,10 @@ impl Planned {
             // §6.5: the frozen observeds, in order (D125).
             if !op.frozen.is_empty() {
                 out.insert("frozen".into(), json!(op.frozen));
+                // D245: the frozen residual document also gives G.
+                if op.frozen_gives_residual {
+                    out.insert("frozen_gives_residual".into(), json!(true));
+                }
             }
             out.insert("structure".into(), self.structures[name].to_json());
             if let Some(fb) = self.frozen_bands.get(name) {
@@ -2710,6 +2732,9 @@ impl Planned {
         if let Some(c) = &self.checkpoint_schedule {
             out.insert("checkpoint_schedule".into(), c.clone());
         }
+        if let Some(kept) = &self.kept {
+            out.insert("kept".into(), json!(kept));
+        }
         out.insert("derived".into(), self.derived_json());
         out.insert("validation".into(), Value::Array(self.validation.clone()));
         Value::Object(out)
@@ -2747,6 +2772,43 @@ impl Planned {
         out.insert("plan.report.json".to_string(), report);
         Ok(out)
     }
+}
+
+/// §6.12 (D250): rewrites the eligible documents of `planned` to read the
+/// kept observeds from the kept document, which joins `observed_docs`.
+fn keep_observeds(planned: &mut Planned) -> std::result::Result<(), String> {
+    if !crate::kept::enabled(&planned.run_config.value) {
+        return Ok(());
+    }
+    let changeable = crate::kept::changeable_parameters(
+        &planned.model,
+        &planned.run_config.value,
+        &planned.resolved_schedule,
+        &planned.maps,
+    );
+    let mut docs: Vec<crate::kept::Doc<'_>> = Vec::new();
+    for d in planned.documents.values_mut() {
+        docs.push(crate::kept::Doc {
+            kind: d.rhs_kind,
+            bytes: &mut d.rhs,
+        });
+        for (kind, bytes) in d.extra.iter_mut() {
+            docs.push(crate::kept::Doc { kind, bytes });
+        }
+    }
+    for (_, kind, _, bytes) in planned.observed_docs.iter_mut() {
+        docs.push(crate::kept::Doc { kind, bytes });
+    }
+    if let Some((kept, bytes)) = crate::kept::apply(&planned.model, &changeable, &mut docs)? {
+        planned.observed_docs.push((
+            crate::kept::KEPT_DOCUMENT.to_string(),
+            crate::kept::KEPT_KIND,
+            String::new(),
+            bytes,
+        ));
+        planned.kept = Some(kept);
+    }
+    Ok(())
 }
 
 /// §6.9 (D165): the held-values document of operator `name` holding the

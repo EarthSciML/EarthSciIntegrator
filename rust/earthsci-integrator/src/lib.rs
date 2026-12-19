@@ -28,6 +28,7 @@ pub mod operator;
 mod output;
 pub mod passes;
 pub mod planned;
+pub mod profile;
 pub mod restart;
 pub mod schedule;
 pub mod scope;

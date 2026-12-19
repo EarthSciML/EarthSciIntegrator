@@ -1,6 +1,6 @@
 name = "EarthSciIntegrator"
 uuid = "32373ebd-92e7-4f26-b916-9b5db62dd90f"
-version = "0.8.0"
+version = "0.9.0"
 authors = ["EarthSciML"]
 
 [deps]
@@ -22,8 +22,9 @@ TOML = "fa267f1f-6049-4f14-aa54-33bafae1ed76"
 Blosc = "0.7"
 Serialization = "1"
 DiffEqCallbacks = "4"
-EarthSciAST = "0.20"
-EarthSciASTDiff = "0.9.2"
+EarthSciAST = "0.21.1"
+# Pinned: a patch release of EarthSciASTDiff may change the product documents (0.9.3 did), which the planners must build alike.
+EarthSciASTDiff = "=0.9.3"
 EarthSciIO = "0.5"
 ForwardDiff = "0.10, 1"
 JSON = "0.21, 1"
@@ -33,9 +34,3 @@ SHA = "0.7, 1"
 SciMLBase = "2, 3"
 TOML = "1"
 julia = "1.10"
-
-# The optimization-pass switches (D249) need EarthSciAST's named passes,
-# draft EarthSciAST#1074, not yet released: pinned at its branch on the fork.
-# Replace with the release that carries them.
-[sources]
-EarthSciAST = {url = "https://github.com/ctessum-claude/EarthSciSerialization.git", subdir = "pkg/EarthSciAST.jl", rev = "9bf952ecb130390d6b99b1e543249f130412b9f4"}

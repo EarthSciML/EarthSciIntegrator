@@ -445,11 +445,19 @@ function reference_arguments(m::PlanModel, t::Term)
 end
 
 """
+Whether `n` is a data-fed parameter (§4.1). Only these, of the parameters,
+are argument or behind variables (§5.2.2, D253): a parameter that no data
+rule feeds is constant over the run and held whole wherever it is read, so
+reading it at another cell reaches no other cell's data.
+"""
+is_data_param(m::PlanModel, n) = is_param(m, n) && haskey(m.forcing, n)
+
+"""
     argument_variables(m, axes, t) -> Vector{String}
 
 The variables term `t` reads as operator-reference arguments (§5.2.2,
 D105): every name of [`reference_arguments`](@ref) that is an observed or a
-parameter with a declared shape that has a dimension on a horizontal or the
+data-fed parameter (D253) with a declared shape that has a dimension on a horizontal or the
 vertical axis or on a declared face set. (A dimension on any other index set
 reaches nothing, §5.2.3, so an array with only such dimensions is never
 differentiated.) Sorted by code point.
@@ -457,7 +465,7 @@ differentiated.) Sorted by code point.
 function argument_variables(m::PlanModel, axes::Axes, t::Term)
     return sort!(
         [
-            v for v in reference_arguments(m, t) if (is_observed(m, v) || is_param(m, v)) && !(v in m.held) && haskey(m.shapes, v) &&
+            v for v in reference_arguments(m, t) if (is_observed(m, v) || is_data_param(m, v)) && !(v in m.held) && haskey(m.shapes, v) &&
                 any(X -> axis_role(axes, cell_axis(axes, X)) !== :other, m.shapes[v])
         ]
     )
@@ -467,7 +475,7 @@ end
     behind_variables(m, axes, args) -> Vector{String}
 
 The parameters behind a term's observed argument variables `args` (§5.2.2,
-D227): every parameter with a declared shape that has a dimension on a
+D227): every data-fed parameter (D253) with a declared shape that has a dimension on a
 horizontal or the vertical axis or on a declared face set, that the
 definition of an observed of `args` reads, directly or through other
 observeds' definitions (a held observed's is not followed). The argument
@@ -480,7 +488,7 @@ function behind_variables(m::PlanModel, axes::Axes, args)
     out = Set{String}()
     for o in live_observeds(m, [v for v in args if is_observed(m, v)]), r in get(m.observed_rhs, o, ASTExpr[])
         for n in EarthSciAST.free_variables(r)
-            is_param(m, n) && !(n in m.held) && haskey(m.shapes, n) &&
+            is_data_param(m, n) && !(n in m.held) && haskey(m.shapes, n) &&
                 any(X -> axis_role(axes, cell_axis(axes, X)) !== :other, m.shapes[n]) && push!(out, n)
         end
     end
@@ -552,6 +560,23 @@ function residual_document(m::PlanModel, name::AbstractString, op)
         zrhs[z] = residual_rhs(m, r, get(m.shapes, z, String[]), op.pointer == "" ? "/schedule" : op.pointer)
     end
     return _rhs_document(m, name, Term[], false; zrhs, extra_refs = reduce(vcat, (r.refs for r in op.residuals); init = String[]))
+end
+
+"""
+    frozen_residual_with_residual(m, op, extra) -> Dict
+
+§6.5 (D245): the frozen residual document of algebraic operator `op` that a
+`relax` node solves: §6.4's residual document's state equations of the
+unknowns, with the frozen states `extra`, keeping the observeds the
+residuals and the frozen observeds reach.
+"""
+function frozen_residual_with_residual(m::PlanModel, op, extra)
+    zrhs = Dict{String, Any}()
+    for (r, z) in zip(op.residuals, op.pairing)
+        zrhs[z] = residual_rhs(m, r, get(m.shapes, z, String[]), op.pointer == "" ? "/schedule" : op.pointer)
+    end
+    refs = vcat(reduce(vcat, (r.refs for r in op.residuals); init = String[]), op.frozen)
+    return _rhs_document(m, op.name, Term[], false; zrhs, extra, extra_refs = refs)
 end
 
 """

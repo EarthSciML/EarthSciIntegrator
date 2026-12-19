@@ -32,23 +32,94 @@ DocWorkspace(prog, nslots::Integer, npar::Integer, threads::Int = 1) = DocWorksp
     zeros(EarthSciAST.tile_layout(prog).n_aux), EarthSciAST.default_forcing_set(prog)
 )
 
-"""A document's scheduled array parameters, with a reusable forcing set."""
+"""
+    KeptValues
+
+A plan's kept observeds (spec/plan.md §6.12, spec/operator-interface.md
+§8.7, D250): their names, the kept document's evaluator (a
+[`FrozenDocs`](@ref), bound once the plan's layout and parameters are known)
+and the values it last gave, with the bits of the parameters it read then.
+The values are a function of those parameters alone, so they are evaluated
+again exactly when one of them changes, and every document of the plan
+reads the same buffers.
+"""
+mutable struct KeptValues
+    names::Vector{String}
+    index::Dict{String, Int}
+    F::Any
+    nstate::Int
+    t::Float64
+    # Indices in `p` of the parameters the kept document reads (scalars and
+    # the elements of array parameters appended to `p`).
+    watch::Vector{Int}
+    # The last few evaluations, most recent last: the bits of the watched
+    # parameters, the generation, the values. A run may alternate between
+    # parameter vectors (a request's and the plan's own).
+    cache::Vector{Tuple{Vector{UInt64}, Int, Vector{Vector{Float64}}}}
+    generation::Int
+    evaluations::Int
+    lock::ReentrantLock
+end
+KeptValues(names) = KeptValues(
+    String.(names), Dict(String(x) => i for (i, x) in enumerate(names)), nothing, 0, 0.0, Int[],
+    Tuple{Vector{UInt64}, Int, Vector{Vector{Float64}}}[], 0, 0, ReentrantLock()
+)
+is_kept(kv::Union{Nothing, KeptValues}, name) = kv !== nothing && haskey(kv.index, name)
+# A slot the data layer fills: neither an array parameter nor a kept observed.
+reads_data(prog, kv::Union{Nothing, KeptValues}) =
+    any(s -> s.kind !== :array_parameter && !is_kept(kv, s.name), EarthSciAST.forcing_slots(prog))
+current_kept() = get(task_local_storage(), :esi_kept_values, nothing)
+
+"""The kept values for parameters `p`, and their generation, evaluated again when a parameter they read changed."""
+function kept_values!(kv::KeptValues, p)
+    return lock(kv.lock) do
+        bits = UInt64[reinterpret(UInt64, Float64(p[j])) for j in kv.watch]
+        i = findfirst(e -> e[1] == bits, kv.cache)
+        if i !== nothing
+            e = kv.cache[i]
+            deleteat!(kv.cache, i)
+            push!(kv.cache, e)
+            return (e[2], e[3])
+        end
+        kv.F === nothing && throw(ConfigError("the kept document is evaluated before it is bound"))
+        values = frozen_values(kv.F, zeros(kv.nstate), p, kv.t; at_cells = false)
+        kv.generation += 1
+        kv.evaluations += 1
+        length(kv.cache) >= 4 && popfirst!(kv.cache)
+        push!(kv.cache, (bits, kv.generation, values))
+        (kv.generation, values)
+    end
+end
+
+"""A document's scheduled array parameters and kept observeds, with a reusable forcing set."""
 struct ArrayInputs
     slots::Vector{Tuple{Int, UnitRange{Int}}}
-    cache::Base.RefValue{Union{Nothing, Tuple{UInt64, EarthSciAST.ForcingSet}}}
+    # (slot, kept observed's position) of each slot that reads a kept observed.
+    kept_slots::Vector{Tuple{Int, Int}}
+    kept::Union{Nothing, KeptValues}
+    cache::Base.RefValue{Union{Nothing, Tuple{UInt64, Int, EarthSciAST.ForcingSet}}}
     lock::ReentrantLock
 end
-ArrayInputs() = ArrayInputs(Tuple{Int, UnitRange{Int}}[], Ref{Union{Nothing, Tuple{UInt64, EarthSciAST.ForcingSet}}}(nothing), ReentrantLock())
+ArrayInputs() = ArrayInputs(Tuple{Int, Int}[], nothing)
+ArrayInputs(kept_slots::Vector{Tuple{Int, Int}}, kept::Union{Nothing, KeptValues}) = ArrayInputs(
+    Tuple{Int, UnitRange{Int}}[], kept_slots, kept, Ref{Union{Nothing, Tuple{UInt64, Int, EarthSciAST.ForcingSet}}}(nothing),
+    ReentrantLock()
+)
 
-"""A scoped leaf's array parameters are fixed across all its units and stages."""
-struct ScopedArrayInputs
+"""A scope's array parameters and kept observeds are fixed across its evaluations."""
+mutable struct ScopedArrayInputs
     sets::Dict{UInt64, EarthSciAST.ForcingSet}
+    kept::Union{Nothing, Vector{Vector{Float64}}}
     lock::ReentrantLock
 end
-ScopedArrayInputs() = ScopedArrayInputs(Dict{UInt64, EarthSciAST.ForcingSet}(), ReentrantLock())
+ScopedArrayInputs() = ScopedArrayInputs(Dict{UInt64, EarthSciAST.ForcingSet}(), nothing, ReentrantLock())
 
-function ArrayInputs(prog, pnames)
-    inputs = ArrayInputs()
+function ArrayInputs(prog, pnames; kept::Union{Nothing, KeptValues} = current_kept())
+    kept_slots = Tuple{Int, Int}[
+        (i, kept.index[slot.name]) for (i, slot) in enumerate(EarthSciAST.forcing_slots(prog))
+            if slot.kind !== :array_parameter && is_kept(kept, slot.name)
+    ]
+    inputs = isempty(kept_slots) ? ArrayInputs() : ArrayInputs(kept_slots, kept)
     for (i, slot) in enumerate(EarthSciAST.forcing_slots(prog))
         slot.kind === :array_parameter || continue
         r = increment_range(pnames, slot.name, prod(slot.shape))
@@ -59,30 +130,65 @@ function ArrayInputs(prog, pnames)
 end
 
 function with_array_inputs(inputs::ArrayInputs, fs, p)
-    isempty(inputs.slots) && return fs
+    isempty(inputs.slots) && isempty(inputs.kept_slots) && return fs
     scope = get(task_local_storage(), :esi_scoped_array_inputs, nothing)
     if scope !== nothing
         return lock(scope.lock) do
-            get!(() -> fill_array_inputs(inputs, fs, p), scope.sets, fs.epoch)
+            cached = get(scope.sets, fs.epoch, nothing)
+            cached === nothing || return cached
+            # Kept observeds read no parameter a node changes. Resolve
+            # them once across all units, even as forcing epochs change.
+            if inputs.kept !== nothing && scope.kept === nothing
+                _, scope.kept = kept_values!(inputs.kept, p)
+            end
+            return scope.sets[fs.epoch] = fill_array_inputs(inputs, fs, p, scope.kept)
         end
     end
+    gen, vals = isempty(inputs.kept_slots) ? (0, nothing) : kept_values!(inputs.kept, p)
     return lock(inputs.lock) do
         cached = inputs.cache[]
-        if cached !== nothing && cached[1] == fs.epoch &&
-                all(((i, r),) -> isequal(cached[2].bufs[i], view(p, r)), inputs.slots)
-            return cached[2]
+        if cached !== nothing && cached[1] == fs.epoch && cached[2] == gen &&
+                all(((i, r),) -> isequal(cached[3].bufs[i], view(p, r)), inputs.slots)
+            return cached[3]
         end
-        filled = fill_array_inputs(inputs, fs, p)
-        inputs.cache[] = (fs.epoch, filled)
+        filled = fill_array_inputs(inputs, fs, p, vals)
+        inputs.cache[] = (fs.epoch, gen, filled)
         return filled
     end
 end
 
-function fill_array_inputs(inputs, fs, p)
+function fill_array_inputs(inputs, fs, p, kept = nothing)
     for (i, r) in inputs.slots
         fs = EarthSciAST.replace_forcing(fs, i, p[r])
     end
+    for (i, k) in inputs.kept_slots
+        fs = EarthSciAST.replace_forcing(fs, i, kept[k])
+    end
     return fs
+end
+
+# The state slots of one block at cell coordinates zero, and the stride
+# along each cell set. Add the cell's stride-weighted indices to the slots.
+struct CellReadBlock
+    slots::Vector{Int}
+    strides::Vector{Int}
+end
+
+"""
+    DocSlots
+
+The slot of every state element of a document's program in its `u`, from its
+state layout: each block's cells column-major from the block's offset. A
+dictionary from element names (`x[i,j,…]`, a scalar's bare name, as
+[`element_name`](@ref) writes them) to slots, held as one entry per block
+(`blocks[x] = (first slot, extents)`) rather than one per element: a
+whole-domain document has millions of elements, and every document of a plan
+kept such a dictionary.
+"""
+struct DocSlots <: AbstractDict{String, Int}
+    blocks::Dict{String, Tuple{Int, Vector{Int}}}
+    order::Vector{String}            # the blocks in slot order
+    n::Int
 end
 
 """
@@ -111,7 +217,7 @@ struct PlanDocument
     perm::Vector{Int}
     pidx::Vector{Int}
     array_inputs::ArrayInputs
-    slots::Dict{String, Int}
+    slots::DocSlots
     u0::Vector{Float64}
     threads::Int
     pool::Vector{DocWorkspace}
@@ -128,26 +234,40 @@ struct PlanDocument
     # program does not take.
     f!::Any
     prob::Any
-    # Source of this build, retained for rebuilds. Projection pushdown needs
-    # the original document, before flattening.
-    flat::EarthSciAST.FlattenedSystem
+    # Source of this build, kept only where a later call rebuilds from it: a
+    # dual evaluator with live buffers for data, or the IC-free rebuild that
+    # classifies a served run's baked parameters (D229).
+    flat::Union{Nothing, EarthSciAST.FlattenedSystem}
+    # With projection pushdown on, the document before flattening, which a
+    # rebuild takes instead of `flat` (the pass rewrites it before it is
+    # flattened); `nothing` otherwise (D249).
     source::Union{Nothing, EarthSciAST.EsmFile}
+    # The pass records of every Problem the load built for this document,
+    # credited again when a cache hands the document to another plan (D249).
     load_passes::Tuple
+    # In a build with runtime array parameters, the Float64 default of each
+    # parameter its kernel bakes in (`:structural` or `:const_folded`, D229).
+    baked::Dict{String, Float64}
     fpnames::Vector{Symbol}
     fpidx::Vector{Int}
-    # For a document that reads data: its problem built again with a live
-    # buffer per forcing slot (`param_arrays`), on the first dual evaluation.
+    # The problem built again with a live buffer per forcing slot
+    # (`param_arrays`), on the first dual evaluation with forcing.
     dataprob::Base.RefValue{Any}
     # The plan's builds: the run's pass switches, which that later build
     # takes too, and the tally it adds to (D249).
     builds::PassBuilds
+    # Shared by solves restricted to groups. The inverse depends on the
+    # model-to-layout binding, and the block geometry on the cell sets.
+    cell_bindings::Vector{Tuple{Union{Nothing, Vector{Int}}, Vector{Int}}}
+    cell_blocks::Dict{Vector{String}, Union{Nothing, Vector{CellReadBlock}}}
 end
 
 """`d` with another `path` (the plan directory's own, for a document a cache built for another plan), `perm`, `pidx`, `array_inputs`, `held`, `fpidx` or `builds` (that plan's)."""
 _with(d::PlanDocument; path = d.path, perm = d.perm, pidx = d.pidx, array_inputs = d.array_inputs, held = d.held, fpidx = d.fpidx, builds = d.builds) =
     PlanDocument(
     String(path), d.prog, d.nslots, perm, pidx, array_inputs, d.slots, d.u0, d.threads, d.pool, d.lock, held,
-    d.f!, d.prob, d.flat, d.source, d.load_passes, d.fpnames, fpidx, d.dataprob, builds
+    d.f!, d.prob, d.flat, d.source, d.load_passes, d.baked, d.fpnames, fpidx, d.dataprob, builds,
+    perm === d.perm ? d.cell_bindings : empty(d.cell_bindings), d.cell_blocks
 )
 
 struct SplitSamples
@@ -189,23 +309,111 @@ function with_held(d::PlanDocument, h::HeldInputs, opname; names = h.names)
     slots = map(h.names) do o
         o in names || return Int[]
         haskey(blocks, o) || throw(ConfigError("operator '$opname': $(basename(d.path)) has no held state $o"))
-        Int[d.slots[element_name(o, c)] for c in cells(blocks[o])]
+        r = block_slots(d.slots, o)
+        (r === nothing || length(r) != prod(blocks[o]; init = 1)) &&
+            throw(ConfigError("operator '$opname': $(basename(d.path)) lays out its held state $o other than its program"))
+        collect(r)
     end
     return _with(d; held = (slots, h))
 end
 
-"""
-The slot of every state element of program `prog` in its `u`, from its state
-layout: each block's cells column-major from the block's offset.
-"""
+"""The [`DocSlots`](@ref) of program `prog`."""
 function program_slots(prog)
-    slots = Dict{String, Int}()
+    blocks = Dict{String, Tuple{Int, Vector{Int}}}()
+    order = String[]
+    n = 0
     for b in EarthSciAST.state_layout(prog)
-        for (k, c) in enumerate(cells(collect(Int, b.shape)))
-            slots[element_name(b.name, c)] = b.offset + k - 1
-        end
+        name = String(b.name)
+        haskey(blocks, name) && throw(ArgumentError("the program's state layout has two blocks named $name"))
+        ext = collect(Int, b.shape)
+        blocks[name] = (Int(b.offset), ext)
+        push!(order, name)
+        n += prod(ext; init = 1)
     end
-    return slots
+    sort!(order; by = x -> first(blocks[x]))
+    return DocSlots(blocks, order, n)
+end
+
+"""
+Whether the problem's `var_map`, when it is EarthSciAST's `StateLayout`, puts
+every element where `slots` does, compared block by block (a block of cells
+`1:n` per index, column-major, at the same first slot). `false` when it cannot
+tell that way, and the caller compares element by element.
+"""
+function same_layout(slots::DocSlots, vm)
+    vm isa EarthSciAST.StateLayout || return false
+    length(vm) == length(slots) || return false
+    for (n, k) in vm.scalars
+        get(slots.blocks, n, nothing) == (k, Int[]) || return false
+    end
+    for b in vm.blocks
+        sb = get(slots.blocks, b.name, nothing)
+        (sb !== nothing && sb[1] == b.base && matches_state_block(b, sb[2])) || return false
+    end
+    return length(vm.scalars) + length(vm.blocks) == length(slots.blocks)
+end
+
+function matches_state_block(b, ext)
+    length(b.lo) == length(ext) || return false
+    stride = 1
+    for d in eachindex(ext)
+        (b.lo[d] == 1 && b.hi[d] == ext[d] && b.strides[d] == stride) || return false
+        stride *= ext[d]
+    end
+    return true
+end
+
+"""The slots of block `x` of `s`, column-major, or `nothing` without one."""
+function block_slots(s::DocSlots, x::AbstractString)
+    b = get(s.blocks, x, nothing)
+    b === nothing && return nothing
+    return b[1]:(b[1] + prod(b[2]; init = 1) - 1)
+end
+
+"""The slot of element `e` (`x[i,j,…]` or a scalar `x`) of `s`, or 0."""
+function element_slot(s::DocSlots, e::AbstractString)
+    b = get(s.blocks, e, nothing)
+    b !== nothing && return isempty(b[2]) ? b[1] : 0
+    endswith(e, ']') || return 0
+    i = findlast('[', e)
+    i === nothing && return 0
+    b = get(s.blocks, SubString(e, 1, prevind(e, i)), nothing)
+    b === nothing && return 0
+    off, ext = b
+    parts = split(SubString(e, nextind(e, i), prevind(e, lastindex(e))), ',')
+    length(parts) == length(ext) || return 0
+    k, stride = 0, 1
+    for (d, t) in enumerate(parts)
+        c = tryparse(Int, t)
+        (c === nothing || !(1 <= c <= ext[d])) && return 0
+        k += (c - 1) * stride
+        stride *= ext[d]
+    end
+    return off + k
+end
+
+Base.length(s::DocSlots) = s.n
+Base.haskey(s::DocSlots, e::AbstractString) = element_slot(s, e) != 0
+Base.get(s::DocSlots, e::AbstractString, default) = (k = element_slot(s, e); k == 0 ? default : k)
+Base.get(f::Base.Callable, s::DocSlots, e::AbstractString) = (k = element_slot(s, e); k == 0 ? f() : k)
+Base.getindex(s::DocSlots, e::AbstractString) = (k = element_slot(s, e); k == 0 ? throw(KeyError(e)) : k)
+function Base.iterate(s::DocSlots, st = (1, 1))
+    bi, k = st
+    while bi <= length(s.order)
+        off, ext = s.blocks[s.order[bi]]
+        n = prod(ext; init = 1)
+        if k <= n
+            cell = Vector{Int}(undef, length(ext))
+            r = k - 1
+            for d in eachindex(ext)
+                cell[d] = r % ext[d] + 1
+                r ÷= ext[d]
+            end
+            return element_name(s.order[bi], cell) => off + k - 1, (bi, k + 1)
+        end
+        bi, k = bi + 1, 1
+    end
+    return nothing
 end
 
 function with_plan_document_error(f, path, opname)
@@ -215,6 +423,48 @@ function with_plan_document_error(f, path, opname)
         e isa InterruptException && rethrow()
         throw(ConfigError("operator '$opname': building $(basename(path)) failed: " * sprint(showerror, e)))
     end
+end
+
+"""Keep the frozen outputs and the observed definitions they and the initial conditions read."""
+function frozen_observeds_flat(flat)
+    terms = [EarthSciAST.TermOrigin(; component = FROZEN_COMPONENT)]
+    flat, _, _ = EarthSciAST._select_flat(flat, :all, terms)
+    # EarthSciAST 0.20's selection treats indexed definitions as roots. Follow
+    # those definitions only when a retained equation actually reads them.
+    equations = EarthSciAST._tpl_augmented_equations(flat.equations, flat.template_registry)
+    ics = vcat(flat.initialization_equations, [Equation(VarExpr(n), rhs) for (n, rhs) in flat.field_ics])
+    roots = Set{String}()
+    for eq in EarthSciAST._tpl_augmented_equations(ics, flat.template_registry)
+        union!(roots, EarthSciAST.free_variables(eq.lhs), EarthSciAST.free_variables(eq.rhs))
+    end
+    defs = Dict{String, Vector{ASTExpr}}()
+    # Arrayed definitions can be filed as states in the flattened system.
+    names = [defined_name(eq.lhs) for eq in flat.equations]
+    for (eq, n) in zip(equations, names)
+        if n === nothing
+            union!(roots, EarthSciAST.free_variables(eq.lhs), EarthSciAST.free_variables(eq.rhs))
+        else
+            push!(get!(Vector{ASTExpr}, defs, n), eq.lhs, eq.rhs)
+        end
+    end
+    live = Set{String}()
+    todo = collect(roots)
+    while !isempty(todo)
+        name = pop!(todo)
+        name in live && continue
+        push!(live, name)
+        for expr in get(defs, name, ())
+            append!(todo, EarthSciAST.free_variables(expr))
+        end
+    end
+    keep = [n === nothing || n in live for n in names]
+    kept_var(k) = !haskey(defs, k) || k in live
+    return EarthSciAST.FlattenedSystem(
+        flat; equations = flat.equations[keep], equation_contributions = flat.equation_contributions[keep],
+        observed_variables = filter(p -> kept_var(first(p)), flat.observed_variables),
+        state_variables = filter(p -> kept_var(first(p)), flat.state_variables),
+        lifted_shapes = filter(p -> kept_var(first(p)), flat.lifted_shapes)
+    )
 end
 
 """
@@ -229,12 +479,13 @@ function build_plan_document(
         path::AbstractString, opname::AbstractString, tspan; builds::PassBuilds, json = nothing, parsed = nothing,
         arrays = false, threads::Int = 1
     )
-    # `json` holds verified source for a deferred build or a document the
-    # runtime rewrote to include its switching surfaces (spec/methods.md §16.2);
-    # `parsed` holds the document at `path` and its flattened form.
+    # `json` holds verified source or a document rewritten for switching
+    # surfaces (spec/methods.md §16.2); `parsed` holds the document at `path`
+    # and its flattened form.
     if parsed === nothing
         parsed = with_plan_document_error(path, opname) do
-            loaded = json === nothing ? EarthSciAST.load_path(path) : EarthSciAST.load_string(json)
+            loaded = json === nothing ? EarthSciAST.load_path(path) :
+                EarthSciAST.load_string(json; base_path = dirname(abspath(path)))
             loaded, EarthSciAST.flatten(loaded)
         end
     end
@@ -286,7 +537,7 @@ function build_flat_document(
     slots = program_slots(prog)
     length(slots) == nslots ||
         throw(ConfigError("operator '$opname': $(basename(path)): the program's state layout covers $(length(slots)) of its $nslots states"))
-    for (k, v) in prob.var_map
+    same_layout(slots, prob.var_map) || for (k, v) in prob.var_map
         n = String(k)
         get(slots, n, 0) == Int(v) || throw(
             ConfigError(
@@ -299,19 +550,81 @@ function build_flat_document(
         throw(ConfigError("operator '$opname': $(basename(path)): the problem names $(length(prob.var_map)) of the program's $nslots states"))
     w = DocWorkspace(prog, nslots, length(EarthSciAST.parameters(prog)), threads)
     fpnames = prob.p isa NamedTuple ? collect(Symbol, keys(prob.p)) : Symbol[]
+    # A dual evaluation with forcing buffers rebuilds the problem from `flat`
+    # ([`evaluate_generic`](@ref)). With runtime array parameters, the
+    # document records the defaults its kernel bakes in, and keeps `flat`
+    # only if an `ic` equation reads one of those parameters: such a
+    # document is classified again from a build without its `ic` equations
+    # (`resolve_baked_defaults!`, D229). No other document keeps it.
+    keep = !isempty(EarthSciAST.forcing_slots(prog))
+    baked = Dict{String, Float64}()
+    if arrays
+        structural = Set{String}()
+        for (k, c) in EarthSciAST.parameter_classes(prob)
+            c in (:structural, :const_folded) || continue
+            name = String(k)
+            push!(structural, name)
+            v = get(flat.parameters, name, nothing)
+            v !== nothing && v.default isa Float64 && (baked[name] = v.default)
+        end
+        keep = keep || ic_reads(flat, structural)
+    end
     return PlanDocument(
         String(path), prog, nslots, Int[], Int[], ArrayInputs(), slots, Float64.(u0), threads, DocWorkspace[w], ReentrantLock(), nothing,
-        prob.f!, prob, flat, source, load_passes, fpnames, Int[], Ref{Any}(nothing), builds
+        prob.f!, prob, keep ? flat : nothing, source, load_passes, baked, fpnames, Int[], Ref{Any}(nothing), builds,
+        Tuple{Union{Nothing, Vector{Int}}, Vector{Int}}[], Dict{Vector{String}, Union{Nothing, Vector{CellReadBlock}}}()
     )
+end
+
+function matching_block_start(slots::DocSlots, x, ext)
+    b = get(slots.blocks, x, nothing)
+    return b !== nothing && b[2] == ext ? b[1] : nothing
+end
+
+function matching_block_start(slots::EarthSciAST.StateLayout, x, ext)
+    isempty(ext) && return get(slots.scalars, x, nothing)
+    i = get(slots.block_of, x, 0)
+    i == 0 && return nothing
+    b = slots.blocks[i]
+    return matches_state_block(b, ext) ? b.base : nothing
+end
+
+"""Map the canonical DOFs to slots. Use `element` for mismatched blocks, or return `nothing` if it is absent."""
+function slot_permutation(element, slots, L::DofLayout)
+    if element === nothing
+        # Check before allocating a full permutation when the caller will
+        # fall back to an elementwise gather for the entire layout.
+        for (x, ext) in L.extents
+            if prod(ext; init = 1) != 0 && matching_block_start(slots, x, ext) === nothing
+                return nothing
+            end
+        end
+    end
+    # Whole variables at a time: a variable the document lays out with the
+    # layout's extents takes its block's slots in order (both column-major).
+    perm = Vector{Int}(undef, length(L.names))
+    for (x, o) in L.offset
+        ext = L.extents[x]
+        n = prod(ext; init = 1)
+        start = matching_block_start(slots, x, ext)
+        if start !== nothing
+            copyto!(perm, o + 1, start:(start + n - 1), 1, n)
+        else
+            for k in 1:n
+                perm[o + k] = element(L.names[o + k])
+            end
+        end
+    end
+    return perm
 end
 
 """`d` with its canonical permutation and parameter map for the layout `L` and parameter names `pnames`."""
 function bind_document(d::PlanDocument, L::DofLayout, pnames::Vector{String}, opname)
-    perm = Int[
-        haskey(d.slots, n) ? d.slots[n] :
-            throw(ConfigError("operator '$opname': $(basename(d.path)) does not declare state element $n"))
-            for n in L.names
-    ]
+    perm = slot_permutation(d.slots, L) do e
+        get(d.slots, e) do
+            throw(ConfigError("operator '$opname': $(basename(d.path)) does not declare state element $e"))
+        end
+    end
     pindex = Dict(n => i for (i, n) in enumerate(pnames))
     pidx = Int[
         haskey(pindex, s.name) ? pindex[s.name] :
@@ -358,8 +671,8 @@ the program's output in its own slot order and return what `f` returns.
 function evaluate(f, d::PlanDocument, u, p, t, fs = nothing, shifts = (); at_cells = true, model_to_layout = nothing)
     if !(eltype(u) <: Float64 && eltype(p) <: Float64)
         # Dual numbers (forward sensitivities, M4): the problem's own `f!`.
-        (isempty(shifts) && d.held === nothing) || throw(
-            UnsupportedError("$(basename(d.path)): dual numbers through switching shifts or held inputs are not implemented")
+        d.held === nothing || throw(
+            UnsupportedError("$(basename(d.path)): dual numbers through held inputs are not implemented")
         )
         if !isempty(d.array_inputs.slots)
             for (_, r) in d.array_inputs.slots, k in r
@@ -370,12 +683,13 @@ function evaluate(f, d::PlanDocument, u, p, t, fs = nothing, shifts = (); at_cel
             end
             fs = fill_array_inputs(d.array_inputs, fs === nothing ? EarthSciAST.default_forcing_set(d.prog) : fs, map(primal, p))
         end
-        return evaluate_generic(f, d, u, p, t, fs)
+        return evaluate_generic(f, d, u, p, t, fs, shifts)
     end
     _check_f64(u, p)
     # A group of a subcycle (D196) evaluates a document only at its
     # cells (spec/methods.md §18.5), when the document has a cell program.
     gc = at_cells ? group_cell_program(d.prog) : nothing
+    profiled = _profile_document_start()
     w = _acquire(d)
     try
         U, P = w.U, w.P
@@ -388,7 +702,7 @@ function evaluate(f, d::PlanDocument, u, p, t, fs = nothing, shifts = (); at_cel
         else
             # Only the slots the cell program reads at the group's cell, as
             # the whole fill would set them (D196).
-            _fill_cell_slots!(U, u, group_cell_slots(gc, d.prog, d.perm, model_to_layout)::Vector{Tuple{Int, Int}})
+            _fill_cell_slots!(U, u, group_cell_slots(gc, d, model_to_layout)::Vector{Tuple{Int, Int}})
         end
         @inbounds for j in eachindex(d.pidx)
             P[j] = p[d.pidx[j]]
@@ -415,6 +729,7 @@ function evaluate(f, d::PlanDocument, u, p, t, fs = nothing, shifts = (); at_cel
         return f(w.du)
     finally
         _release(d, w)
+        _profile_document_stop(profiled, d.path, gc === nothing ? :domain : :cells, gc === nothing ? 0 : size(gc.cells, 2))
     end
 end
 
@@ -433,8 +748,10 @@ end
 A parameter product document (spec/plan.md §6.6) of an algebraic or a right-hand-side operator bound to its own layout of
 `n` DOFs: `src[j]` is the DOF of source-layout DOF `j` (the model's layout
 for a residual document, the frozen layout for a frozen residual document),
-`lam[j]` the DOF of its cotangent input (0 for a state with none), and `out`
-the `(parameter index, output DOF)` of each scalar parameter of the run.
+`lam[j]` the DOF of its cotangent input (0 for a state with none), `out`
+the `(parameter index, output DOF)` of each scalar parameter of the run, and
+`shifts` the switching shifts of a shifted product (spec/methods.md §16.2,
+as [`ShiftedDoc`](@ref)'s; empty for the plan's own).
 """
 struct ParamProduct
     doc::Any
@@ -442,7 +759,9 @@ struct ParamProduct
     src::Vector{Int}
     lam::Vector{Int}
     out::Vector{Tuple{Int, Int}}
+    shifts::Vector{NTuple{3, Int}}
 end
+ParamProduct(doc, n, src, lam, out) = ParamProduct(doc, n, src, lam, out, NTuple{3, Int}[])
 
 """
     evaluate_generic(f, d, u, p, t, fs)
@@ -451,13 +770,12 @@ end
 numbers, for forward sensitivities; spec/adjoint.md §2.3, D36), through the
 document's problem function, EarthSciAST's native `f!`, which is generic over
 the element type where the program is not. Every slot but the canonical
-states is zero, as in `evaluate`. For a document that reads data, the
-forcing set `fs` is written into the problem's live forcing buffers (which
-its `f!` reads) before the call, under the document's lock: the problem is
-shared, so these calls are serialized.
+states is zero, as in `evaluate`. A nonempty forcing set `fs` is written
+into the live buffers that `f!` reads. The document's lock serializes
+these calls to the shared problem.
 """
-function evaluate_generic(f, d::PlanDocument, u, p, t, fs = nothing)
-    fs === nothing && return _evaluate_generic(f, d, u, p, t, d.f!, d.fpnames, d.fpidx)
+function evaluate_generic(f, d::PlanDocument, u, p, t, fs = nothing, shifts = ())
+    (fs === nothing || isempty(fs.slots)) && return _evaluate_generic(f, d, u, p, t, d.f!, d.fpnames, d.fpidx, shifts)
     return lock(d.lock) do
         if d.dataprob[] === nothing
             arrays = Dict{String, Any}(s.name => reshape(copy(b), Tuple(s.shape)) for (s, b) in zip(fs.slots, fs.bufs))
@@ -481,15 +799,20 @@ function evaluate_generic(f, d::PlanDocument, u, p, t, fs = nothing)
         end
         EarthSciAST.notify_forcing_refresh!(prob)
         prob.dm.materialize!()
-        _evaluate_generic(f, d, u, p, t, prob.f!, names, view(d.fpidx, indices))
+        _evaluate_generic(f, d, u, p, t, prob.f!, names, view(d.fpidx, indices), shifts)
     end
 end
 
-function _evaluate_generic(f, d::PlanDocument, u, p, t, fun!, fpnames, fpidx)
+function _evaluate_generic(f, d::PlanDocument, u, p, t, fun!, fpnames, fpidx, shifts = ())
     T = promote_type(eltype(u), eltype(p), Float64)
     U = zeros(T, d.nslots)
     @inbounds for i in eachindex(d.perm)
         U[d.perm[i]] = u[i]
+    end
+    # Switching shifts (spec/methods.md §16.2) are constants of the step:
+    # ±Inf holds a comparison, and only its value is compared.
+    for (slot, at, n) in shifts, c in 0:(n - 1)
+        U[slot + c] = T(primal(get(p, at + c, 0.0)))
     end
     P = isempty(fpnames) ? nothing : NamedTuple{Tuple(fpnames)}(Tuple(T(p[k]) for k in fpidx))
     du = zeros(T, d.nslots)
@@ -505,7 +828,9 @@ A second-order product document (spec/plan.md §6.6, M4; esm-jacobian-spec
 DOF `j`; `mu[i][j]` and `w[i][j]` the DOFs of stage pair `i`'s inputs for
 model DOF `j` (0 for none; on a time pair `w[i]` has the one DOF of `t`'s
 weight); `out` the `(index, output DOF)` of each output: a model DOF for a
-`["…", "states"]` pair, a parameter index for `["…", "parameters"]`.
+`["…", "states"]` pair, a parameter index for `["…", "parameters"]`; and
+`shifts` the switching shifts of a shifted product (§16.2; empty for the
+plan's own).
 """
 struct HvpProduct
     doc::Any
@@ -515,7 +840,9 @@ struct HvpProduct
     w::Vector{Vector{Int}}
     out::Vector{Tuple{Int, Int}}
     fs::EpochSetRef
+    shifts::Vector{NTuple{3, Int}}
 end
+HvpProduct(doc, n, src, mu, w, out, fs) = HvpProduct(doc, n, src, mu, w, out, fs, NTuple{3, Int}[])
 
 """
 Adds `∇ Σᵢ μᵢᵀ J wᵢ` (or, on a time pair, `∇ Σᵢ wᵢ μᵢᵀ f_t`) to `out` at the
@@ -539,7 +866,7 @@ function hvp!(H::HvpProduct, out, x, p, t, pairs, fs = nothing)
             end
         end
     end
-    evaluate(H.doc, U, p, t, fs) do du
+    evaluate(H.doc, U, p, t, fs, H.shifts) do du
         for (k, o) in H.out
             out[k] += du[H.doc.perm[o]]
         end
@@ -701,6 +1028,7 @@ struct PlannedOperator{R <: PlanDocument, J <: Union{Nothing, PlanDocument, Defe
     column::Union{Nothing, Tuple{String, Dict{String, Tuple{Vector{Tuple{Int, Symbol}}, Vector{Tuple{String, Int}}}}}}
     # The switching surfaces (spec/methods.md §16.2), or `nothing`: see `SwitchingDocs`.
     sw::Any
+    nparams::Int                 # entries of p before any switching shifts
     # Its held inputs (spec/plan.md §5.4.1, D165), or `nothing`; and whether
     # its right-hand side has switching surfaces that are not located
     # because it has them.
@@ -718,6 +1046,10 @@ struct PlannedOperator{R <: PlanDocument, J <: Union{Nothing, PlanDocument, Defe
     # The second-order products by kind (`hess_u`, `hess_p`, `ft_vjp_u`,
     # `ft_vjp_p`; spec/plan.md §6.6, M4), those the plan gives.
     hvp::Dict{String, HvpProduct}
+    # A `block_diagonal` `structure.block`'s variables in its elimination
+    # order (`ordering`), else empty: `static_block_lu` eliminates a leaf's
+    # blocks in it (D246).
+    block_order::Vector{String}
 end
 
 # Callers inspecting the public Jacobian document get the same PlanDocument
@@ -789,7 +1121,7 @@ end
 
 function held_values(h::HeldInputs, u, p, t, F = h.values)
     fs = h.forcing === nothing ? nothing : forcing_set_for(h.forcing, F.resid.prog, Float64(t), h.fs)
-    return evaluate(du -> _frozen_slots(du, F.resid.perm, F.fdofs), F.resid, frozen_state_vector(F, u), p, t, fs)
+    return evaluate_frozen(du -> _frozen_slots(du, F.resid.perm, F.fdofs), F, u, p, t, fs)
 end
 
 """
@@ -807,8 +1139,7 @@ end
 """
 The switching documents of a planned operator (spec/methods.md §16.2): per
 site, its first plan-wide slot, the slot of its function `g_K`'s first cell
-in the switching document `g`, and its cells; the number of the plan's
-parameters (`p` longer than that carries shifts); the right-hand-side,
+in the switching document `g`, and its cells; the right-hand-side,
 Jacobian and time-derivative documents with their comparisons shifted, where
 they have any; and the forcing sets each last evaluated with. The blocks of
 `g` for the sites are kept in site order for group-local evaluation.
@@ -816,7 +1147,6 @@ they have any; and the forcing sets each last evaluated with. The blocks of
 struct SwitchingDocs
     sites::Vector{NTuple{3, Int}}
     zero::Vector{Int8}
-    nparams::Int
     g::PlanDocument
     rhs::Union{Nothing, ShiftedDoc}
     jac::Union{Nothing, ShiftedDoc}
@@ -826,13 +1156,47 @@ struct SwitchingDocs
     jac_fs::EpochSetRef
     time_fs::EpochSetRef
     blocks::Vector{EarthSciAST.TileBlock}
+    products::Dict{String, Any}
 end
 
-function SwitchingDocs(sites, zero, nparams, g, rhs, jac, time, g_fs, rhs_fs, jac_fs, time_fs)
+function SwitchingDocs(sites, zero, g, rhs, jac, time, g_fs, rhs_fs, jac_fs, time_fs; products = Dict{String, Any}())
     by_base = Dict(b.base => b for b in EarthSciAST.tile_layout(g.prog).u)
     blocks = EarthSciAST.TileBlock[by_base[gs] for (_, gs, _) in sites]
-    return SwitchingDocs(sites, zero, nparams, g, rhs, jac, time, g_fs, rhs_fs, jac_fs, time_fs, blocks)
+    return SwitchingDocs(sites, zero, g, rhs, jac, time, g_fs, rhs_fs, jac_fs, time_fs, blocks, products)
 end
+
+"""
+A shifted product (spec/methods.md §16.2, D254), built on first use: the
+adjoint holds each step's mode (§16.7), so its products are evaluated in the
+shifted forms of their documents, as the right-hand side, Jacobian and time
+derivative are. `build()` returns `(product, forcing set)`, or `:plain` for
+a document that compares no cell of the operator's sites.
+"""
+mutable struct LazyProduct
+    const build::Any
+    value::Any
+    const lock::ReentrantLock
+end
+LazyProduct(build) = LazyProduct(build, nothing, ReentrantLock())
+
+"""Operator `op`'s product `kind` in its shifted form, for parameters `p` that carry shifts; `nothing` when they carry none."""
+function shifted_product(op, kind::String, p)
+    length(p) > op.nparams || return nothing
+    sw = op_switching(op)
+    sw === nothing && return nothing
+    lp = get(sw.products, kind, nothing)
+    lp === nothing && throw(
+        UnsupportedError("operator $(op.name): no shifted $kind product, which its switching surfaces need (spec/methods.md §16.7)")
+    )
+    v = lock(lp.lock) do
+        lp.value === nothing && (lp.value = lp.build())
+        lp.value
+    end
+    # A product document with no comparison of the sites holds every mode as it is.
+    v === :plain && return nothing
+    return v
+end
+resolve(x::SwitchingDocs) = x
 
 _doc_forcing(op, d, ref, t) = op.forcing === nothing ? nothing : forcing_set_for(op.forcing, d.prog, t, ref)
 
@@ -845,8 +1209,8 @@ document, with its shift states from `p` (0 past its end), when `p` carries
 shifts (spec/methods.md §16.2), the plan document otherwise.
 """
 function evaluate_kind(f, op, kind::Symbol, u, p, t)
-    sw = op.sw
-    if sw !== nothing && length(p) > sw.nparams
+    sw = length(p) > op.nparams ? op_switching(op) : nothing
+    if sw !== nothing
         sd = getfield(sw, kind)
         if sd !== nothing
             d = sd.d
@@ -896,16 +1260,26 @@ function foreach_switching_point(f, sw::SwitchingDocs, gc)
     return nothing
 end
 
+"""An operator's switching documents, built on first use, or `nothing` without switching surfaces."""
+op_switching(op)::Union{Nothing, SwitchingDocs} = resolve(op.sw)
+"""An operator's switching documents if they have been built, or `nothing`."""
+built_switching(op)::Union{Nothing, SwitchingDocs} =
+    op.sw isa DeferredBuild ? (op.sw.value === nothing ? nothing : op.sw.value) : op.sw
+
 function switches(op::PlannedOperator)
     slots = Int[]
-    op.sw === nothing && return slots
-    foreach_switching_point((slot, _) -> push!(slots, slot), op.sw, switching_cells(op.sw))
+    sw = op_switching(op)
+    sw === nothing && return slots
+    foreach_switching_point((slot, _) -> push!(slots, slot), sw, switching_cells(sw))
     return slots
 end
-switch_zero_sides(op::PlannedOperator) = op.sw === nothing ? Pair{Int, Int8}[] :
-    Pair{Int, Int8}[k => z for ((slot, _, n), z) in zip(op.sw.sites, op.sw.zero) for k in slot:(slot + n - 1)]
+function switch_zero_sides(op::PlannedOperator)
+    sw = op_switching(op)
+    sw === nothing && return Pair{Int, Int8}[]
+    return Pair{Int, Int8}[k => z for ((slot, _, n), z) in zip(sw.sites, sw.zero) for k in slot:(slot + n - 1)]
+end
 function switching!(op::PlannedOperator, out, u, p, t)
-    sw = op.sw
+    sw = op_switching(op)
     sw === nothing && return out
     gc = switching_cells(sw)
     return evaluate(sw.g, u, p, t, _doc_forcing(op, sw.g, sw.g_fs, t); at_cells = gc !== nothing) do du
@@ -986,13 +1360,18 @@ nothing.
 function vjp_p!(op::PlannedOperator, out, u, p, t, w)
     P = op.vjp
     P === nothing && throw(UnsupportedError("operator $(op.name): the plan gives it no parameter product (spec/plan.md §6.6)"))
-    fs = op.forcing === nothing ? nothing : forcing_set_for(op.forcing, P.doc.prog, t, op.vjp_fs)
+    ref = op.vjp_fs
+    S = shifted_product(op, "vjp", p)
+    S === nothing || ((P, ref) = S)
+    fs = op.forcing === nothing ? nothing : forcing_set_for(op.forcing, P.doc.prog, t, ref)
     return product!(P, out, u, p, t, w, fs)
 end
 
 function _hvp!(op::PlannedOperator, kind, out, u, p, t, pairs)
     H = get(op.hvp, kind, nothing)
     H === nothing && throw(UnsupportedError("operator $(op.name): the plan gives it no $kind product (spec/plan.md §6.6)"))
+    S = shifted_product(op, kind, p)
+    S === nothing || (H = first(S))
     fs = op.forcing === nothing ? nothing : forcing_set_for(op.forcing, H.doc.prog, t, H.fs)
     return hvp!(H, out, u, p, t, pairs, fs)
 end
@@ -1022,7 +1401,7 @@ the calls at the point it last saw reuse it.
 function with_band_values(f, op::PlannedOperator, u, p, t)
     if !(eltype(u) <: Float64 && eltype(p) <: Float64)
         # Dual numbers (forward sensitivities): not cached.
-        vals = evaluate(op.jac, u, p, t, op_forcing(op, t, true)) do du
+        vals = evaluate_kind(op, :jac, u, p, t) do du
             [du[s] for (s, _, _) in op.points]
         end
         return f(vals)
@@ -1306,9 +1685,13 @@ scalars), `n` the number of the leaf's state variables; otherwise `column`
 when its own operators give it columns ([`column_structure`](@ref)), else
 `dense` (§8.3). When `block_solver` names `block_lu` or `sparse_block_lu`,
 the leaf needs `block_diagonal` or `cell_block` storage
-([`cell_block_structure`](@ref), D179).
+([`cell_block_structure`](@ref), D179). With `interleave` (a Theta leaf of
+one operator and the automatic solver), a leaf that would be `dense`, or
+whose operator is not pointwise and that is not `column`, is `block_diagonal` over the blocks its
+Jacobian's points leave independent, when there are two or more
+([`interleaved_blocks`](@ref)), as Rust's leaf is.
 """
-function bind_planned_leaf(ops, prob, id; nown = length(ops), jac_indices = 1:nown, block_solver = nothing)
+function bind_planned_leaf(ops, prob, id; nown = length(ops), jac_indices = 1:nown, block_solver = nothing, interleave = false)
     all(o -> o isa PlannedOperator, ops) ||
         throw(ConfigError("leaf $id mixes operators a plan supplies with others"))
     leaf = leaf_state(ops, prob.N, id)
@@ -1325,6 +1708,11 @@ function bind_planned_leaf(ops, prob, id; nown = length(ops), jac_indices = 1:no
     else
         column_structure(ops[1:nown], ops[jac_indices], L, loc, length(leaf.dofs))
     end
+    # A column leaf keeps its banded storage (a split leaf factors it banded).
+    if interleave && length(ops) == 1 && !(st isa ColumnStructure) && (st isa DenseStructure || only(ops).class != "pointwise")
+        ib = interleaved_blocks(loc, only(ops).points, length(leaf.dofs))
+        ib === nothing || (st = ib)
+    end
     if block_solver !== nothing && !(st isa BlockDiagonalStructure)
         cb = cell_block_structure(ops[jac_indices], L, loc, vars, length(leaf.dofs))
         cb isa CellBlockStructure || throw(
@@ -1340,6 +1728,31 @@ function bind_planned_leaf(ops, prob, id; nown = length(ops), jac_indices = 1:no
         LeafOperator(o, leaf, loc[o.writes], pts, st, bg, Vector{Float64}[], ReentrantLock())
     end
     return AbstractOperator[bound...], leaf
+end
+
+"""
+    interleaved_blocks(loc, points, n) -> BlockDiagonalStructure or nothing
+
+The finest `block_diagonal` storage of a leaf of `n` DOFs (`loc` the leaf
+index of each model DOF, 0 outside the leaf) that holds every Jacobian point
+`(_, row, col)` of `points` between two of the leaf's DOFs: in species-major
+storage leaf DOF `i` is in block `(i - 1) % ncells`, so `ncells` is the
+greatest common divisor of `n` and of every such point's distance
+`|loc[row] - loc[col]|`. `nothing` when that is 1. A point into a DOF outside
+the leaf (a state the leaf holds, as a split fast stage holds the states
+its operator reads but does not write) does not enter the leaf's matrix.
+The rule is Rust's (`interleaved_blocks`, schedule.rs). For an implicit split
+fast stage whose own-column bands (`split_jacobian`, spec/plan.md §6.2)
+couple only the levels of a column, the blocks are the columns.
+"""
+function interleaved_blocks(loc, points, n)
+    nblocks = n
+    for (_, r, c) in points
+        (loc[r] > 0 && loc[c] > 0) || continue
+        nblocks = gcd(nblocks, abs(loc[r] - loc[c]))
+        nblocks == 1 && return nothing
+    end
+    return nblocks > 1 ? BlockDiagonalStructure(nblocks, n ÷ nblocks) : nothing
 end
 
 """
@@ -1502,13 +1915,7 @@ extents its program's state layout gives.
 function canonical_layout(d::PlanDocument; skip = String[])
     blocks = EarthSciAST.state_layout(d.prog)
     ext = Dict{String, Vector{Int}}(b.name => collect(Int, b.shape) for b in blocks if !(String(b.name) in skip))
-    offset = Dict{String, Int}()
-    names = String[]
-    for x in sort!(collect(keys(ext)))
-        offset[x] = length(names)
-        append!(names, element_name(x, c) for c in cells(ext[x]))
-    end
-    return DofLayout(offset, ext, names)
+    return DofLayout(ext)
 end
 
 """
@@ -1530,6 +1937,8 @@ struct PlanProblem
     # How the plan's Problems were built: the run's pass switches and what
     # the passes did ([`pass_summary`](@ref), D249).
     builds::PassBuilds
+    # The plan's kept observeds (spec/plan.md §6.12), or `nothing`.
+    kept::Union{Nothing, KeptValues}
 end
 
 pass_summary(pp::PlanProblem) = pass_summary(pp.builds)
@@ -1538,8 +1947,8 @@ pass_summary(pp::PlanProblem) = pass_summary(pp.builds)
 function record_baked_defaults!(baked, d, candidates, classes)
     for name in candidates
         get(classes, name, nothing) in (:structural, :const_folded) || continue
-        default = d.flat.parameters[name].default
-        default isa Float64 || continue
+        default = get(d.baked, name, nothing)
+        default === nothing && continue
         v = get!(baked, name, default)
         v === default ||
             throw(ConfigError("parameter $name is baked with conflicting defaults $v and $default in the plan's documents"))
@@ -1612,8 +2021,17 @@ pass that may change the last bits, switched from its default, makes the run
 a measuring run ([`pass_summary`](@ref) says so). A name EarthSciAST does not
 know fails the load with EarthSciAST's reason.
 """
+function plan_problem(dir::AbstractString; kwargs...)
+    plan = JSON.parsefile(joinpath(dir, "plan.json"))
+    # The plan's kept observeds (spec/plan.md §6.12): every document bound
+    # while the plan loads reads them from one evaluator.
+    kv = haskey(plan, "kept") ? KeptValues(plan["kept"]) : nothing
+    return task_local_storage(() -> plan_problem(dir, plan, kv; kwargs...), :esi_kept_values, kv)
+end
+
 function plan_problem(
-        dir::AbstractString; cache::Union{Nothing, AbstractDict} = nothing, model::Union{Nothing, AbstractString} = nothing,
+        dir::AbstractString, plan::AbstractDict, kv::Union{Nothing, KeptValues}; cache::Union{Nothing, AbstractDict} = nothing,
+        model::Union{Nothing, AbstractString} = nothing,
         cache_root::Union{Nothing, AbstractString} = nothing, url_overrides::AbstractDict = Dict{String, String}(),
         threads::Integer = 1, eager_jacobians::Bool = false, fields::AbstractVector{<:AbstractString} = String[],
         adjoint = nothing, array_parameters::Bool = false, passes = nothing
@@ -1622,8 +2040,6 @@ function plan_problem(
     builds = PassBuilds(passes)
     rhs_workers = hasmethod(EarthSciAST.rhs_workspace, Tuple{EarthSciAST.RhsProgram, Int}) ?
         Int(min(threads, Threads.nthreads())) : 1
-    planfile = joinpath(dir, "plan.json")
-    plan = JSON.parsefile(planfile)
     VersionNumber(plan["esm_integrator"]) == SPEC_VERSION ||
         throw(ConfigError("plan is for spec $(plan["esm_integrator"]); this implementation implements $SPEC_VERSION"))
     tspan = (Float64(plan["time"]["start"]), Float64(plan["time"]["end"]))
@@ -1635,6 +2051,10 @@ function plan_problem(
     !isempty(increments) && haskey(plan, "checkpoint_schedule") &&
         throw(UnsupportedError("the adjoint through uses_increment is not implemented"))
     adjoint = plan_adjoint(plan, adjoint)
+    # Derivatives evaluate each document's own problem, which does not read
+    # the kept document's values (the planner keeps none with `adjoint`).
+    adjoint !== nothing && kv !== nothing &&
+        throw(UnsupportedError("derivatives of a plan with kept observeds (spec/plan.md §6.12): plan it with passes.kept_observeds = false"))
     wrt = adjoint === nothing ? String[] : adjoint["wrt"]
     field_patterns = [_glob(w[8:end]) for w in wrt if startswith(w, "fields:")]
     # Array parameters read from run-time slots (D218): the increments, the
@@ -1657,11 +2077,24 @@ function plan_problem(
         return path, h, bytes
     end
     checked_path(op, kind) = checked_rel("derived/$op.$kind.esm", "operator '$op'")
-    # Each derived document is built once (§8.1), whichever reader asks first.
-    function build_doc(op, kind)
-        path, h, _ = checked_path(op, kind)
+    # Each derived document or observeds-only selection is built once (§8.1).
+    function build_doc(op, kind, observeds_only)
+        path, h, bytes = checked_path(op, kind)
         workers = kind == "rhs" ? rhs_workers : 1
-        cache === nothing && return build_plan_document(path, op, tspan; builds, arrays, threads = workers)
+        entry = get(plan["operators"], op, nothing)
+        observeds_only = observeds_only ||
+            (kind == "frozen_residual" && get(entry, "frozen_gives_residual", false) === true && haskey(entry, "forcing"))
+        function build()
+            json = String(bytes)
+            observeds_only || return build_plan_document(path, op, tspan; builds, json, arrays, threads = workers)
+            # The selection is made after flattening, so a rebuild has no
+            # unflattened source to take.
+            parsed = with_plan_document_error(path, op) do
+                nothing, frozen_observeds_flat(EarthSciAST.flatten(EarthSciAST.load_string(json; base_path = dirname(abspath(path)))))
+            end
+            return build_plan_document(path, op, tspan; builds, parsed, arrays, threads = workers)
+        end
+        cache === nothing && return build()
         # A derived document is self-contained (spec/plan.md §6.1: no data
         # sources, function tables or other files), so its bytes and the
         # interval determine its build. Reuse it, under this plan's path, if
@@ -1669,19 +2102,24 @@ function plan_problem(
         # Built with other pass switches, it is another build (D249).
         key = arrays ? h * ":runtime_arrays" : h
         workers > 1 && (key *= ":threads=$workers")
+        observeds_only && (key *= ":observeds_only")
         isempty(builds.switches) || (key *= ":passes=" * pass_switch_text(builds.switches))
-        d = get!(() -> build_plan_document(path, op, tspan; builds, arrays, threads = workers), cache, (key, tspan))
+        d = get!(build, cache, (key, tspan))
         # Built for another plan with the same switches: its passes count
         # among this plan's documents too.
         d.builds === builds || foreach(records -> _tally!(builds, records), d.load_passes)
         return _with(d; path, builds)
     end
-    docs = Dict{Tuple{String, String}, PlanDocument}()
-    doc(op, kind) = get!(() -> build_doc(op, kind), docs, (String(op), String(kind)))
+    docs = Dict{Tuple{String, String, Bool}, PlanDocument}()
+    doc(op, kind, observeds_only = false) =
+        get!(() -> build_doc(op, kind, observeds_only), docs, (String(op), String(kind), observeds_only))
     read_docjson(op, kind) = JSON.parsefile(joinpath(dir, "derived/$op.$kind.esm"))
     function discover_rhs(n)
-        rhsjson = read_docjson(n, "rhs")
-        return rhsjson, discover(rhsjson)
+        _, _, bytes = checked_path(n, "rhs")
+        src = String(bytes)
+        rhsjson = JSON.parse(src)
+        found = discover(rhsjson)
+        return rhsjson, found, isempty(found) ? nothing : src
     end
     # An algebraic operator's first document is its residual document
     # (spec/plan.md §6.4), evaluated as a right-hand side.
@@ -1700,9 +2138,9 @@ function plan_problem(
     # A cached plan promises to populate the caller's document cache eagerly.
     candidates = !eager_jacobians && cache === nothing && !arrays ? explicit_jacobian_candidates(root) : Set{String}()
     deferred = Dict{String, Any}()
-    # The deferral check also discovers switching sites. Keep the RHS JSON
-    # only if those sites need it later to build switching documents.
-    early_switching = Dict{String, Tuple{Any, Vector{Site}}}()
+    # The deferral check also discovers switching sites. Keep the verified
+    # RHS source for switching builds and reuse the discovery at binding.
+    early_switching = Dict{String, Tuple{Nothing, Vector{Site}, Union{String, Nothing}}}()
     function jacdoc(n)
         entry = plan["operators"][n]
         rel = "derived/$n.jacobian.esm"
@@ -1724,8 +2162,8 @@ function plan_problem(
                 loaded, EarthSciAST.flatten(loaded)
             end
             defer = with_plan_document_error(path, n) do
-                rhsjson, found = discover_rhs(n)
-                early_switching[n] = (isempty(found) ? nothing : rhsjson, found)
+                _, found, rhs_src = discover_rhs(n)
+                early_switching[n] = (nothing, found, rhs_src)
                 isempty(found) && deferable_jacobian(last(parsed), rhs[n], entry)
             end
             if defer
@@ -1733,7 +2171,7 @@ function plan_problem(
                 return nothing
             end
             # Built now, from the document the check loaded.
-            return docs[(n, "jacobian")] = build_plan_document(path, n, tspan; builds, parsed, arrays)
+            return docs[(n, "jacobian", false)] = build_plan_document(path, n, tspan; builds, parsed, arrays)
         end
         return doc(n, "jacobian")
     end
@@ -1748,10 +2186,18 @@ function plan_problem(
     # model's: every scalar parameter any of the documents reads, at its
     # default, in code-point order of their names (§8.2).
     state_doc = if isempty(names)
-        path, _, _ = checked_rel(STATE_DOCUMENT, "the state document")
-        build_plan_document(path, "state", tspan; builds, arrays)
+        state_path, _, _ = checked_rel(STATE_DOCUMENT, "the state document")
+        build_plan_document(state_path, "state", tspan; builds, arrays)
     end
     first_rhs = state_doc === nothing ? built[first(names)][1] : state_doc
+    # §6.12 (D250): the kept document, built as a map document.
+    kept_doc = if kv !== nothing
+        haskey(plan["derived"], KEPT_DOCUMENT) && plan["derived"][KEPT_DOCUMENT]["kind"] == "kept" ||
+            throw(ConfigError("the plan has kept observeds and no kept document $KEPT_DOCUMENT"))
+        kept_path, _, kept_bytes = checked_rel(KEPT_DOCUMENT, "the kept document")
+        # Among `docs`, so that its baked parameters are checked as the others'.
+        docs[("kept", "kept", false)] = build_plan_document(kept_path, "kept", tspan; builds, json = String(kept_bytes), arrays)
+    end
     # A held operator's documents hold its held observeds as states beside
     # the model's (spec/plan.md §5.4.1).
     held_of(n) = String[String(x) for x in get(plan["operators"][n], "held", Any[])]
@@ -1767,7 +2213,7 @@ function plan_problem(
     alldocs(n) = filter(!isnothing, haskey(timed, n) ? [built[n]..., timed[n]] : [built[n]...])
     for (n, d) in vcat(
                 [(n, d) for n in names for d in alldocs(n)], [(k[1], d) for (k, d) in observed],
-                state_doc === nothing ? [] : [("state", state_doc)]
+                state_doc === nothing ? [] : [("state", state_doc)], kept_doc === nothing ? [] : [("kept", kept_doc)]
             ),
             s in EarthSciAST.parameters(d.prog)
         s.default === nothing &&
@@ -1787,7 +2233,9 @@ function plan_problem(
         for x in fields
             haskey(fed, x) && throw(ConfigError("field $x is data-fed: its gradient is the forcing stage's"))
         end
-        docs_with_arrays = Iterators.flatten(((first_rhs,), (d for n in names for d in alldocs(n)), values(observed)))
+        docs_with_arrays = Iterators.flatten(
+            ((first_rhs,), (d for n in names for d in alldocs(n)), values(observed), kept_doc === nothing ? () : (kept_doc,))
+        )
         for d in docs_with_arrays
             dflt = EarthSciAST.default_forcing_set(d.prog)
             for (i, slot) in enumerate(EarthSciAST.forcing_slots(d.prog))
@@ -1803,6 +2251,9 @@ function plan_problem(
         for x in fields
             haskey(array_extents, x) || throw(ConfigError("field $x: no derived document declares it as an array parameter"))
         end
+    end
+    if kept_doc !== nothing
+        bind_kept!(kv, kept_doc, L, pnames, tspan[1])
     end
     # The data (spec/operator-interface.md §8.4): the plan's model, located by
     # its `inputs` entry and checked against its hash, gives the providers.
@@ -1821,7 +2272,7 @@ function plan_problem(
         shapes = forcing_shapes(mflat, plan["forcing"])
         function check_slots(n, d, auxiliary)
             for s in EarthSciAST.forcing_slots(d.prog)
-                s.kind === :array_parameter && continue
+                (s.kind === :array_parameter || is_kept(kv, s.name)) && continue
                 ((auxiliary || s.name in operator_readers) && haskey(shapes, s.name)) || throw(
                     ConfigError("operator '$n': $(basename(d.path)) has a forcing slot $(s.name), which has no matching forcing entry in the plan")
                 )
@@ -1849,7 +2300,7 @@ function plan_problem(
     sites = Tuple{Site, Int}[]
     siteindex = SiteIndex()
     nslots = 0
-    function switching_docs(n, rhsjson, found, plan_docs)
+    function switching_docs(n, rhs_src, found, r, j, tdoc)
         mine = Pair{Int, Site}[]
         for s in found
             hit = find_site(siteindex, s)
@@ -1883,22 +2334,63 @@ function plan_problem(
                 (first_slot(sd, cell1(shift_name(k), s)), length(pnames) + sites[k][2], site_cells(s)) for (k, s) in mine
             ]
             remap = zeros(Int, plan_doc.nslots)
-            for (name, slot) in plan_doc.slots
-                remap[slot] = get(sd.slots, name) do
-                    throw(ConfigError("operator '$n': its shifted $kind document has no $name"))
+            for (x, (off, ext)) in plan_doc.slots.blocks
+                b = get(sd.slots.blocks, x, nothing)
+                (b !== nothing && b[2] == ext) ||
+                    throw(ConfigError("operator '$n': its shifted $kind document has no $(element_name(x, ones(Int, length(ext))))"))
+                for k in 1:prod(ext; init = 1)
+                    remap[off + k - 1] = b[1] + k - 1
                 end
             end
             return ShiftedDoc(sd, shifts, remap)
         end
-        g = bj(switching_document(rhsjson, mine), "rhs")
-        gsites = NTuple{3, Int}[(sites[k][2], first_slot(g, cell1(function_name(k), s)), site_cells(s)) for (k, s) in mine]
-        r, j, tdoc = plan_docs
-        srhs = shifted(rhsjson, "rhs", r)
-        sjac = j === nothing ? nothing : shifted(JSON.parsefile(j.path), "jacobian", j)
-        stime = tdoc === nothing ? nothing : shifted(read_docjson(n, "time_derivative"), "time_derivative", tdoc)
-        return SwitchingDocs(
-            gsites, Int8[sites[k][1].zero for (k, _) in mine], length(pnames), g, srhs, sjac, stime, EpochSetRef(), EpochSetRef(), EpochSetRef(), EpochSetRef()
-        )
+        # Only an adaptive leaf monitors switching surfaces (spec/methods.md
+        # §16, `leaf_switching`), so the documents, each a whole build of the
+        # operator's, are built when one first asks for them. The plan-wide
+        # site numbering above stays eager.
+        source(d) = d === nothing ? nothing : String(last(checked_rel("derived/$(basename(d.path))", "operator '$n'")))
+        jac_src, time_src = source(j), source(tdoc)
+        entry = plan["operators"][n]
+        function shifted_product_build(kind, source)
+            return task_local_storage(:esi_kept_values, kv) do
+                # A comparison that is no cell of a site is evaluated as written,
+                # as the right-hand side evaluates it (§16.1).
+                x = with_shifts(JSON.parse(source), mine; reductions = true)
+                x === nothing && return :plain
+                raw = with_plan_document_error(joinpath(dir, "derived/$n.$kind.esm"), n) do
+                    build_plan_document(joinpath(dir, "derived/$n.$kind.esm"), n, tspan; builds, json = JSON.json(x), arrays)
+                end
+                P = kind == "vjp" ? param_product(n, kind, entry, L, pnames, (_, _) -> raw) : hvp_product(n, kind, entry, L, pnames, (_, _) -> raw)
+                shifts = NTuple{3, Int}[
+                    (first_slot(P.doc, cell1(shift_name(k), s)), length(pnames) + sites[k][2], site_cells(s)) for (k, s) in mine
+                ]
+                P = kind == "vjp" ? ParamProduct(P.doc, P.n, P.src, P.lam, P.out, shifts) :
+                    HvpProduct(P.doc, P.n, P.src, P.mu, P.w, P.out, EpochSetRef(), shifts)
+                return (P, EpochSetRef())
+            end
+        end
+        # Keep the checked sources with the loaded plan and build their shifted
+        # forms only when the adjoint needs them (§6.6, D254).
+        products = Dict{String, Any}()
+        for kind in ("vjp", "hess_u", "hess_p", "ft_vjp_u", "ft_vjp_p")
+            haskey(entry, kind) || continue
+            product_src = String(last(checked_path(n, kind)))
+            products[kind] = LazyProduct(() -> shifted_product_build(kind, product_src))
+        end
+        return DeferredBuild{SwitchingDocs}() do
+            task_local_storage(:esi_kept_values, kv) do
+                json = JSON.parse(rhs_src)
+                g = bj(switching_document(json, mine), "rhs")
+                gsites = NTuple{3, Int}[(sites[k][2], first_slot(g, cell1(function_name(k), s)), site_cells(s)) for (k, s) in mine]
+                srhs = shifted(json, "rhs", r)
+                sjac = jac_src === nothing ? nothing : shifted(JSON.parse(jac_src), "jacobian", j)
+                stime = time_src === nothing ? nothing : shifted(JSON.parse(time_src), "time_derivative", tdoc)
+                SwitchingDocs(
+                    gsites, Int8[sites[k][1].zero for (k, _) in mine], g, srhs, sjac, stime, EpochSetRef(), EpochSetRef(), EpochSetRef(), EpochSetRef();
+                    products
+                )
+            end
+        end
     end
     ops = Dict{String, AbstractOperator}()
     residual_json = Dict{String, Any}()
@@ -1929,10 +2421,10 @@ function plan_problem(
             hd = get(observed, (n, "held")) do
                 throw(ConfigError("operator '$n': the plan lists no held-values document"))
             end
-            reads_data = any(s -> s.kind !== :array_parameter, EarthSciAST.forcing_slots(hd.prog))
-            reads_data && F === nothing &&
+            held_data = reads_data(hd.prog, kv)
+            held_data && F === nothing &&
                 throw(ConfigError("operator '$n': $(basename(hd.path)) reads forcing absent from the plan"))
-            held = HeldInputs(held_of(n), observed_eval(n, "held", hd, L, pnames), reads_data ? F : nothing, EpochSetRef(), nothing, nothing)
+            held = HeldInputs(held_of(n), observed_eval(n, "held", hd, L, pnames), held_data ? F : nothing, EpochSetRef(), nothing, nothing)
             if n in split_only
                 held.split = split_sample_policy(held, plan["operators"][n], n, observed, L, pnames)
             end
@@ -1947,19 +2439,19 @@ function plan_problem(
         # Use the current operator's parse for switching and for its column
         # index sets. Only a residual needed by the algebraic reader is kept.
         column = haskey(plan["operators"][n]["structure"], "column")
-        rhsjson, found = if first_kind(n) == "rhs"
+        rhsjson, found, rhs_src = if first_kind(n) == "rhs"
             haskey(early_switching, n) ? pop!(early_switching, n) : discover_rhs(n)
         elseif column
             resjson = read_docjson(n, "residual")
             residual_json[n] = resjson
-            resjson, Site[]
+            resjson, Site[], nothing
         else
-            nothing, Site[]
+            nothing, Site[], nothing
         end
         # An operator with held inputs has no switching documents: an
         # adaptive leaf that advances it is refused when it is built.
         unlocated = !isempty(found) && held !== nothing
-        sw = isempty(found) || unlocated ? nothing : switching_docs(n, rhsjson, found, (r, j, tdoc))
+        sw = isempty(found) || unlocated ? nothing : switching_docs(n, rhs_src, found, r, j, tdoc)
         # §6.6 (M4): a right-hand-side operator's parameter product, and its
         # second-order products.
         entry = plan["operators"][n]
@@ -1968,8 +2460,8 @@ function plan_problem(
             k => hvp_product(n, k, entry, L, pnames, doc) for k in ("hess_u", "hess_p", "ft_vjp_u", "ft_vjp_p") if haskey(entry, k)
         )
         op = planned_operator(
-            n, plan["operators"][n], L, r, j, tdoc, sw; docjson = column ? rhsjson : nothing, held, unlocated, shapes,
-            vjp = vj, hvp = hv
+            n, entry, L, r, j, tdoc, sw; nparams = length(pnames),
+            docjson = column ? rhsjson : nothing, held, unlocated, shapes, vjp = vj, hvp = hv
         )
         held === nothing || (held.initial = held_values(held, u0, p, tspan[1]))
         if haskey(plan["operators"][n], "forcing") || (held !== nothing && held.forcing !== nothing)
@@ -2016,7 +2508,7 @@ function plan_problem(
     for ((n, kind), d) in observed
         kind == "switching" || continue
         ev = observed_eval(n, kind, d, L, pnames)
-        feeds = any(s -> s.kind !== :array_parameter, EarthSciAST.forcing_slots(d.prog))
+        feeds = reads_data(d.prog, kv)
         if feeds
             F === nothing && throw(ConfigError("subcycle '$n': its switching document reads forcing absent from the plan"))
             switching[n] = PlannedLimit(ev, F, EpochSetRef())
@@ -2027,7 +2519,7 @@ function plan_problem(
     for ((n, kind), d) in observed
         kind in ("map", "limit") || continue
         ev = observed_eval(n, kind, d, L, pnames)
-        feeds = any(s -> s.kind !== :array_parameter, EarthSciAST.forcing_slots(d.prog))
+        feeds = reads_data(d.prog, kv)
         if kind == "map"
             entry = plan["operators"][n]
             targets = String.(entry["writes"])
@@ -2083,12 +2575,12 @@ function plan_problem(
             classes = EarthSciAST.parameter_classes(d.prob)
             candidates = Set{String}(n for (n, c) in classes if haskey(defaults, n) && c in (:structural, :const_folded))
             for name in candidates
-                v = d.flat.parameters[name].default
-                matching_defaults &= !(v isa Float64) || v === defaults[name]
+                v = get(d.baked, name, nothing)
+                matching_defaults &= v === nothing || v === defaults[name]
             end
             # IC-only reads can be marked structural. Defer checking the build
             # without ICs until a request tries to change a candidate.
-            if ic_reads(d.flat, candidates)
+            if d.flat !== nothing && ic_reads(d.flat, candidates)
                 push!(pending_baked_defaults, (d, candidates))
             else
                 record_baked_defaults!(baked_defaults, d, candidates, classes)
@@ -2097,7 +2589,7 @@ function plan_problem(
         # Resolve eagerly if documents may bake different defaults for a scalar.
         matching_defaults || resolve_baked_defaults!(baked_defaults, pending_baked_defaults, tspan)
     end
-    return PlanProblem(prob, plan, L, F, array_extents, baked_defaults, pending_baked_defaults, builds)
+    return PlanProblem(prob, plan, L, F, array_extents, baked_defaults, pending_baked_defaults, builds, kv)
 end
 
 """The index sets of variable `name` as declared in a derived document's JSON (`[]` for a scalar)."""
@@ -2173,12 +2665,9 @@ function frozen_docs(name, entry, L::DofLayout, pnames, doc, zdofs)
     r = doc(name, "frozen_residual")
     Lf = canonical_layout(r)
     r = bind_document(r, Lf, pnames, name)
-    at = Dict(n => i for (i, n) in enumerate(Lf.names))
-    tolf = Int[
-        get(at, n) do
-            throw(ConfigError("operator '$name': derived/$name.frozen_residual.esm does not declare state element $n"))
-        end for n in L.names
-    ]
+    tolf = layout_positions(Lf, L) do n
+        throw(ConfigError("operator '$name': derived/$name.frozen_residual.esm does not declare state element $n"))
+    end
     fdofs = Vector{Int}[]
     while haskey(Lf.offset, "FrozenEval.frozen_$(length(fdofs) + 1)")
         x = "FrozenEval.frozen_$(length(fdofs) + 1)"
@@ -2205,7 +2694,45 @@ function frozen_docs(name, entry, L::DofLayout, pnames, doc, zdofs)
     length(names) == length(fdofs) || throw(
         ConfigError("operator '$name': the plan entry lists $(length(names)) frozen observeds, its frozen residual document $(length(fdofs))")
     )
-    return FrozenDocs(names, r, j, length(Lf.names), tolf, fdofs, points)
+    # D245: build_doc selects the observeds alone when the residual reads data.
+    gives = get(entry, "frozen_gives_residual", false) === true && !haskey(entry, "forcing")
+    observeds = gives ? bind_document(doc(name, "frozen_residual", true), Lf, pnames, name) : r
+    return FrozenDocs(names, r, j, length(Lf.names), tolf, fdofs, points, gives, observeds)
+end
+
+"""
+    bind_kept!(kv, d, L, pnames, t0)
+
+Bind the kept document `d` (spec/plan.md §6.12) as a map document and give
+`kv` its evaluator: at the model's zero state and `t0`, as it reads no state
+and no time, with the parameters its equations read watched.
+"""
+function bind_kept!(kv::KeptValues, d::PlanDocument, L::DofLayout, pnames, t0)
+    F = observed_eval("kept", "kept", d, L, pnames)
+    length(F.fdofs) == length(kv.names) ||
+        throw(ConfigError("$KEPT_DOCUMENT evaluates $(length(F.fdofs)) observeds for the plan's $(length(kv.names)) kept observeds"))
+    any(s -> s.kind !== :array_parameter, EarthSciAST.forcing_slots(F.resid.prog)) &&
+        throw(ConfigError("$KEPT_DOCUMENT reads data"))
+    # The names its equations read: the parameters a kept value can depend
+    # on are among them.
+    reads = Set{String}()
+    collect_strings!(x::AbstractString) = push!(reads, x)
+    collect_strings!(x::AbstractDict) = foreach(collect_strings!, values(x))
+    collect_strings!(x::AbstractVector) = foreach(collect_strings!, x)
+    collect_strings!(_) = nothing
+    function equations!(c)
+        collect_strings!(get(c, "equations", Any[]))
+        return foreach(equations!, values(get(c, "subsystems", Dict())))
+    end
+    foreach(equations!, values(JSON.parsefile(d.path)["models"]))
+    r = F.resid
+    watch = Int[r.pidx[k] for (k, s) in enumerate(EarthSciAST.parameters(r.prog)) if s.name in reads]
+    for (_, rg) in r.array_inputs.slots
+        append!(watch, rg)
+    end
+    kv.F, kv.nstate, kv.t, kv.watch = F, length(L.names), Float64(t0), watch
+    empty!(kv.cache)
+    return kv
 end
 
 """
@@ -2220,12 +2747,9 @@ function observed_eval(name, kind, d::PlanDocument, L::DofLayout, pnames; held =
     Lf = canonical_layout(d; skip = names)
     r = bind_document(d, Lf, pnames, name)
     held === nothing || (r = with_held(r, held, name; names))
-    at = Dict(n => i for (i, n) in enumerate(Lf.names))
-    tolf = Int[
-        get(at, n) do
-            throw(ConfigError("derived/$name.$kind.esm does not declare state element $n"))
-        end for n in L.names
-    ]
+    tolf = layout_positions(Lf, L) do n
+        throw(ConfigError("derived/$name.$kind.esm does not declare state element $n"))
+    end
     fdofs = Vector{Int}[]
     while haskey(Lf.offset, "FrozenEval.frozen_$(length(fdofs) + 1)")
         x = "FrozenEval.frozen_$(length(fdofs) + 1)"
@@ -2256,10 +2780,10 @@ end
 PlannedMap(name, F, targets, params = Tuple{Int, Int}[]) = PlannedMap(name, F, targets, params, nothing, EpochSetRef())
 forcing_epochs(op::PlannedMap) = op.forcing === nothing ? Float64[] : discrete_epochs(op.forcing)
 
-function frozen_values(op::PlannedMap, u, p, t)
-    fs = op.forcing === nothing ? nothing : forcing_set_for(op.forcing, op.F.resid.prog, t, op.cache)
-    return frozen_values(op.F, u, p, t, fs)
-end
+"""The forcing set the map document of `op` is evaluated with at `t` (`nothing`: the document's own)."""
+map_forcing_set(op::PlannedMap, t) = op.forcing === nothing ? nothing : forcing_set_for(op.forcing, op.F.resid.prog, t, op.cache)
+
+frozen_values(op::PlannedMap, u, p, t) = frozen_values(op.F, u, p, t, map_forcing_set(op, t))
 
 param_writes(op::PlannedMap) = Int[i for (_, i) in op.params]
 function apply_params!(op::PlannedMap, pout, u, p, t, Δ)
@@ -2294,9 +2818,8 @@ function param_product(name, kind, entry, Ls::DofLayout, pnames, doc)
     d = doc(name, kind)
     Lv = canonical_layout(d)
     d = bind_document(d, Lv, pnames, name)
-    at = Dict(n => i for (i, n) in enumerate(Lv.names))
     bad(msg) = throw(ConfigError("operator '$name': derived/$name.$kind.esm $msg"))
-    src = Int[get(() -> bad("does not declare state element $n"), at, n) for n in Ls.names]
+    src = layout_positions(n -> bad("does not declare state element $n"), Lv, Ls)
     # An input or output variable, by its unscoped name (EarthSciASTDiff
     # declares it in the model `VjpEval`).
     function var(v)
@@ -2353,7 +2876,7 @@ function hvp_product(name, kind, entry, L::DofLayout, pnames, doc)
         length(xs) == 1 || bad("declares $(length(xs)) variables named $v")
         return only(xs)
     end
-    src = Int[get(() -> bad("does not declare state element $n"), Dict(n => i for (i, n) in enumerate(Lv.names)), n) for n in L.names]
+    src = layout_positions(n -> bad("does not declare state element $n"), Lv, L)
     function inputs(m)
         idx = zeros(Int, length(L.names))
         for (s, v) in m
@@ -2388,7 +2911,7 @@ end
 _with_forcing(op::PlannedOperator, F) = PlannedOperator(
     op.name, op.writes, op.structure, op.depends_on_t, op.linear_in_u, op.rhs, getfield(op, :jac), op.points, op.cache,
     op.layout, op.blockable, F, EpochSetRef(), EpochSetRef(), op.bandpts, op.time, op.time_points, op.time_rows, EpochSetRef(),
-    op.class, op.column, op.sw, op.held, op.unlocated, op.cellblock, op.vjp, EpochSetRef(), op.hvp
+    op.class, op.column, op.sw, op.nparams, op.held, op.unlocated, op.cellblock, op.vjp, EpochSetRef(), op.hvp, op.block_order
 )
 
 """
@@ -2410,14 +2933,18 @@ function data_initial_state(file, F, tspan, L::DofLayout, builds::PassBuilds)
         e isa InterruptException && rethrow()
         throw(ConfigError("building a derived document with the model's data, for the initial state, failed: " * sprint(showerror, e)))
     end
-    vm = Dict{String, Int}(String(k) => Int(v) for (k, v) in prob.var_map)
-    return Float64[
-        prob.u0[
-            get(vm, n) do
-                throw(ConfigError("the derived document built with the model's data has no state element $n"))
-            end,
-        ] for n in L.names
-    ]
+    return initial_state_in_layout(prob.u0, prob.var_map, L) do n
+        throw(ConfigError("the derived document built with the model's data has no state element $n"))
+    end
+end
+
+function initial_state_in_layout(missing, u0::Vector{Float64}, vm, L::DofLayout)
+    if vm isa EarthSciAST.StateLayout
+        perm = slot_permutation(nothing, vm, L)
+        perm === nothing || return u0[perm]
+    end
+    slots = Dict{String, Int}(String(k) => Int(v) for (k, v) in vm)
+    return Float64[u0[get(() -> missing(n), slots, n)] for n in L.names]
 end
 
 bitwise_same(a, b) = length(a) == length(b) && all(i -> reinterpret(UInt64, a[i]) == reinterpret(UInt64, b[i]), eachindex(a))
@@ -2463,15 +2990,18 @@ function deferable_jacobian(flat, r, entry)
 end
 
 function deferred_document(path, src, name, tspan, layout, pnames, builds::PassBuilds)
+    kv = current_kept()
     return DeferredBuild{PlanDocument}() do
-        bind_document(build_plan_document(path, name, tspan; builds, json = src), layout, pnames, name)
+        task_local_storage(:esi_kept_values, kv) do
+            bind_document(build_plan_document(path, name, tspan; builds, json = src), layout, pnames, name)
+        end
     end
 end
 
 """The [`PlannedOperator`](@ref) of plan entry `entry` (spec/plan.md §3) on its built documents (`time` its time-derivative document, or `nothing`)."""
 function planned_operator(
         name, entry, L::DofLayout, r::PlanDocument, j::Union{Nothing, PlanDocument, DeferredBuild{PlanDocument}}, time = nothing, sw = nothing;
-        docjson = nothing, held = nothing, unlocated = false, shapes = nothing,
+        nparams::Int, docjson = nothing, held = nothing, unlocated = false, shapes = nothing,
         vjp = nothing, hvp = Dict{String, HvpProduct}()
     )
     st = entry["structure"]
@@ -2519,12 +3049,21 @@ function planned_operator(
             row = String(b["row"])
             haskey(L.extents, row) || throw(ConfigError("operator '$name': time band $k's row $row is not a state"))
             push!(trows, row)
-            for (f, c) in enumerate(cells(L.extents[row]))
-                e = element_name("JacobianEval.J_$k", c)
-                slot = get(time.slots, e) do
-                    throw(ConfigError("operator '$name': derived/$name.time_derivative.esm has no band field element $e"))
+            ext, offset = L.extents[row], L.offset[row]
+            field = "JacobianEval.J_$k"
+            block = get(time.slots.blocks, field, nothing)
+            if block !== nothing && block[2] == ext
+                for (f, slot) in enumerate(block_slots(time.slots, field))
+                    push!(tpoints, (k, slot, offset + f))
                 end
-                push!(tpoints, (k, slot, L.offset[row] + f))
+            else
+                for (f, c) in enumerate(cells(ext))
+                    e = element_name(field, c)
+                    slot = get(time.slots, e) do
+                        throw(ConfigError("operator '$name': derived/$name.time_derivative.esm has no band field element $e"))
+                    end
+                    push!(tpoints, (k, slot, offset + f))
+                end
             end
         end
     end
@@ -2532,8 +3071,15 @@ function planned_operator(
         String(name), w, planned_structure(entry, L), Bool(st["depends_on_t"]), Bool(st["linear_in_u"]), r, j, points,
         BandCache(), L, _blockable(entry), nothing, EpochSetRef(), EpochSetRef(),
         bandpts, time, tpoints, trows, EpochSetRef(), String(get(entry["locality"], "class", "")), column, sw,
-        held, unlocated, cellblock, vjp, EpochSetRef(), hvp
+        nparams, held, unlocated, cellblock, vjp, EpochSetRef(), hvp, _block_order(entry)
     )
+end
+
+"""A `block_diagonal` `structure.block`'s variables in its elimination order (`ordering`, 1-based positions in `vars`), else none (D246)."""
+function _block_order(entry)
+    _blockable(entry) || return String[]
+    b = entry["structure"]["block"]
+    return String[String(b["vars"][k]) for k in b["ordering"]]
 end
 
 function scatter_points(j, bands, bandpts, L, name)
@@ -2541,6 +3087,9 @@ function scatter_points(j, bands, bandpts, L, name)
     # contracted dimensions (spec/plan.md §6.2), column-major.
     fields = map(enumerate(bands)) do (k, b)
         ext = vcat(L.extents[b.row], Int[hi for (_, _, hi) in b.contracted])
+        f = "JacobianEval.J_$k"
+        blk = get(j.slots.blocks, f, nothing)
+        blk !== nothing && blk[2] == ext && return collect(something(block_slots(j.slots, f)))
         Int[
             get(j.slots, element_name("JacobianEval.J_$k", c)) do
                 throw(ConfigError("operator '$name': derived/$name.jacobian.esm has no band field element $(element_name("JacobianEval.J_$k", c))"))

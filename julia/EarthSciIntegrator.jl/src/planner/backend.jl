@@ -166,6 +166,10 @@ mutable struct DiffBackend <: PlanBackend
     # operator: (kind, document) pairs, and the frozen Jacobian's bands.
     frozen::Dict{String, Vector{Tuple{String, Any}}}
     frozen_bands::Dict{String, Vector{Dict{String, Any}}}
+    # By operator, the document of its frozen observeds alone, which its
+    # frozen parameter product differentiates (§6.6): the emitted frozen
+    # residual document also gives the residual under a relax node (D245).
+    frozen_observeds::Dict{String, Any}
     # An algebraic operator's parameter products (spec/plan.md §6.6, D127),
     # by operator: (kind, document) pairs, and each product's plan-entry io.
     products::Dict{String, Tuple{Vector{Tuple{String, Any}}, Dict{String, Any}}}
@@ -174,12 +178,14 @@ mutable struct DiffBackend <: PlanBackend
     # Which of pass 8's checks run (spec/plan.md §8.1, D188): "structural",
     # or "full", which adds `band_model` and `time_band_model`.
     validate::String
+    # The kept observeds (spec/plan.md §6.12, D250), when the pass kept some.
+    kept::Union{Nothing, Vector{String}}
 end
 DiffBackend(; validate::AbstractString = "structural") = DiffBackend(
     nothing, Dict{String, OperatorArtifacts}(), nothing, nothing, nothing, nothing, Dict{String, Any}(), Dict{String, Any}(),
     Dict{String, Any}(),
-    Dict{String, Vector{Tuple{String, Any}}}(), Dict{String, Vector{Dict{String, Any}}}(),
-    Dict{String, Tuple{Vector{Tuple{String, Any}}, Dict{String, Any}}}(), Dict{String, Any}(), check_validate(validate)
+    Dict{String, Vector{Tuple{String, Any}}}(), Dict{String, Vector{Dict{String, Any}}}(), Dict{String, Any}(),
+    Dict{String, Tuple{Vector{Tuple{String, Any}}, Dict{String, Any}}}(), Dict{String, Any}(), check_validate(validate), nothing
 )
 
 """
@@ -204,8 +210,10 @@ function bind!(b::DiffBackend, ctx)
     empty!(b.report)
     empty!(b.frozen)
     empty!(b.frozen_bands)
+    empty!(b.frozen_observeds)
     empty!(b.products)
     empty!(b.observed_docs)
+    b.kept = nothing
     return b
 end
 
@@ -1264,6 +1272,7 @@ function rosenbrock_stages(ctx, schedule)
 end
 
 function derived_and_validation(b::DiffBackend, ctx, schedule = nothing; validate = b.validate)
+    bind!(b, ctx)
     m = ctx.model
     names = sort!(collect(keys(ctx.ops)))
     timed = schedule === nothing ? Set{String}() : rosenbrock_time_operators(ctx, schedule)

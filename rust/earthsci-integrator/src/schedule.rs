@@ -23,6 +23,7 @@ use earthsci_integrator_solvers::initdt::{initial_dt, InitDtInput};
 use earthsci_integrator_solvers::linalg::{CellBlockLayout, ColumnLayout, ColumnVar, LinsolveKind};
 use earthsci_integrator_solvers::norm::Tolerances;
 use earthsci_integrator_solvers::rosenbrock::Rosenbrock;
+use earthsci_integrator_solvers::static_block::StaticBlockPattern;
 use earthsci_integrator_solvers::tableau::{tableau, Family};
 use std::borrow::Cow;
 use std::cell::RefCell;
@@ -894,6 +895,10 @@ pub struct Schedule<T: Scalar> {
     /// not serve run as lanes of pooled batches (D231): a run-time option,
     /// which changes no result. Default false.
     group_pooled: std::sync::atomic::AtomicBool,
+    /// Whether the groups of a grouped subcycle that lock-step batches of
+    /// leaves do not serve run in lock-step batches of nodes (D252): a
+    /// run-time option, which changes no result. Default false.
+    group_nodes: std::sync::atomic::AtomicBool,
     /// The fewest groups a lock-step batch must hold for a grouped
     /// subcycle to run in lock-step batches (D232): a run-time option,
     /// which changes no result.
@@ -901,6 +906,8 @@ pub struct Schedule<T: Scalar> {
     /// While building a grouped subcycle's child at a group (D196): the
     /// group's DOFs, to which its leaves, solves and maps are restricted.
     restrict: Option<Arc<BTreeSet<usize>>>,
+    // Build-time interning of projected patterns across subcycle groups.
+    static_patterns: StaticBlockPatterns,
 }
 
 /// What the adjoint will need, so the build can refuse missing calls.
@@ -958,8 +965,10 @@ impl<T: Scalar> Schedule<T> {
             group_threads: std::sync::atomic::AtomicUsize::new(1),
             group_lanes: std::sync::atomic::AtomicUsize::new(DEFAULT_GROUP_LANES),
             group_pooled: std::sync::atomic::AtomicBool::new(false),
+            group_nodes: std::sync::atomic::AtomicBool::new(false),
             group_min_lockstep: std::sync::atomic::AtomicUsize::new(DEFAULT_MIN_LOCKSTEP_LANES),
             restrict: None,
+            static_patterns: BTreeMap::new(),
         };
         if needs.adjoint {
             let mut inputs = BTreeSet::new();
@@ -972,6 +981,7 @@ impl<T: Scalar> Schedule<T> {
         }
         let root = s.build_node(node, "root", pb, needs, false, &hold_first)?;
         s.root = root;
+        s.static_patterns.clear();
         let mut ids = std::collections::HashSet::new();
         check_ids(&s.root, &mut ids)?;
         Ok(s)
@@ -1002,7 +1012,14 @@ impl<T: Scalar> Schedule<T> {
         Ok(match node {
             Node::Leaf(l) => {
                 let id = id_or(&l.id);
-                let spec = build_leaf_at(l, &id, pb, needs, self.restrict.as_deref())?;
+                let spec = build_leaf_at(
+                    l,
+                    &id,
+                    pb,
+                    needs,
+                    self.restrict.as_deref(),
+                    &mut self.static_patterns,
+                )?;
                 self.leaves.push(spec);
                 SNode::Leaf {
                     id,
@@ -1640,6 +1657,32 @@ impl<T: Scalar> Schedule<T> {
             .collect()
     }
 
+    /// The schedule's nodes as `(id, path, kind)` in its order, for the
+    /// run profile (spec/profile.md §3.1): a node's path is its ancestors'
+    /// ids and its own, joined by `/`; a grouped subcycle's child is its
+    /// groups' one child.
+    pub(crate) fn profile_nodes(&self) -> Vec<(String, String, String)> {
+        crate::profile::walk(&self.root, &|n: &SNode| match n {
+            SNode::Leaf { id, .. } => (id.as_str(), "leaf", vec![]),
+            SNode::Map { id, .. } => (id.as_str(), "map", vec![]),
+            SNode::Solve { id, .. } => (id.as_str(), "solve", vec![]),
+            SNode::SplitExplicit { id, .. } => (id.as_str(), "split_explicit", vec![]),
+            SNode::Sequence { id, children, .. } => {
+                (id.as_str(), "sequence", children.iter().collect())
+            }
+            SNode::Strang { id, children } => (id.as_str(), "strang", children.iter().collect()),
+            SNode::Subcycle { id, child, .. } | SNode::AdaptiveSubcycle { id, child, .. } => {
+                (id.as_str(), "subcycle", vec![child.as_ref()])
+            }
+            SNode::GroupedSubcycle { id, groups, .. } => (
+                id.as_str(),
+                "grouped_subcycle",
+                groups.iter().take(1).map(|g| &g.child).collect(),
+            ),
+            SNode::Every { id, child, .. } => (id.as_str(), "every", vec![child.as_ref()]),
+        })
+    }
+
     /// Methods of every leaf, `(id, alg)`.
     pub fn algs(&self) -> Vec<(String, String)> {
         self.leaves
@@ -1731,7 +1774,7 @@ fn build_leaf<T: Scalar>(
     pb: &ToyProblem<T>,
     needs: Needs,
 ) -> Result<LeafSpec<T>, Error> {
-    build_leaf_at(l, id, pb, needs, None)
+    build_leaf_at(l, id, pb, needs, None, &mut BTreeMap::new())
 }
 
 /// [`build_leaf`] restricted, at a subcycle's group (D196), to the DOFs
@@ -1742,6 +1785,7 @@ fn build_leaf_at<T: Scalar>(
     pb: &ToyProblem<T>,
     needs: Needs,
     restrict: Option<&BTreeSet<usize>>,
+    static_patterns: &mut StaticBlockPatterns,
 ) -> Result<LeafSpec<T>, Error> {
     let names = l
         .leaf
@@ -1872,6 +1916,7 @@ fn build_leaf_at<T: Scalar>(
     let mut column_layout = None;
     let mut cell_layout: Option<Arc<CellBlockLayout>> = None;
     let mut block_reduction = None;
+    let mut static_pattern = None;
     // A block_diagonal leaf's blocks must cover its state vector, so no
     // entry passes through block_lu unsolved (§2); an operator's
     // structure_over that says otherwise refuses the leaf.
@@ -1921,10 +1966,8 @@ fn build_leaf_at<T: Scalar>(
     } else {
         Vec::new()
     };
-    let in_w = |k: usize| {
-        imex_implicit.get(k).copied().unwrap_or(true)
-            && !(tab.family == Family::Theta && l.theta == Some(0.0))
-    };
+    let has_w = !(tab.family == Family::Theta && l.theta == Some(0.0));
+    let in_w = |k: usize| has_w && imex_implicit.get(k).copied().unwrap_or(true);
     let method = match tab.family {
         Family::ExplicitRk => {
             LeafMethod::Erk(ExplicitRk::from_tableau(tab).map_err(Error::Config)?)
@@ -2002,7 +2045,8 @@ fn build_leaf_at<T: Scalar>(
                     linsolve(
                         l.linsolve.as_ref(),
                         Structure::BlockDiagonal { ncells: 1, n: 1 },
-                        id
+                        id,
+                        has_w,
                     ),
                     Ok(LinsolveKind::BlockLu { .. } | LinsolveKind::SparseBlockLu)
                 );
@@ -2018,9 +2062,10 @@ fn build_leaf_at<T: Scalar>(
                     l.linsolve.as_ref(),
                     Structure::BlockDiagonal { ncells: 1, n: 1 },
                     id,
+                    has_w,
                 )?
             } else {
-                linsolve(l.linsolve.as_ref(), structure, id).map_err(|e| {
+                linsolve(l.linsolve.as_ref(), structure, id, has_w).map_err(|e| {
                     // A block solver was requested for a dense leaf.
                     match (&block_err, &cell_err) {
                         (Some(b), _) if asks_block => Error::Config(b.clone()),
@@ -2054,6 +2099,27 @@ fn build_leaf_at<T: Scalar>(
             // the leaf stores them dense (operator-interface.md §8.3).
             if matches!(ls, LinsolveKind::DenseLu) {
                 structure = Structure::Dense;
+            }
+            // D246: static_block_lu eliminates the blocks in the order the
+            // plan records for the operators, over their entries' fill.
+            if has_w && matches!(ls, LinsolveKind::StaticBlockLu) {
+                let Structure::BlockDiagonal { ncells, n } = structure else {
+                    unreachable!("linsolve refuses static_block_lu on other storage")
+                };
+                let w_ops: Vec<_> = ops
+                    .iter()
+                    .enumerate()
+                    .filter(|&(k, _)| in_w(k))
+                    .map(|(_, o)| o)
+                    .collect();
+                static_pattern = Some(static_block_pattern(
+                    &w_ops,
+                    &dofs,
+                    ncells,
+                    n,
+                    id,
+                    static_patterns,
+                )?);
             }
             if tab.family == Family::Rosenbrock {
                 LeafMethod::Ros(Rosenbrock::from_tableau(tab).map_err(Error::Config)?, ls)
@@ -2274,6 +2340,7 @@ fn build_leaf_at<T: Scalar>(
             dense: structure == Structure::Dense
                 && column_layout.is_none()
                 && cell_layout.is_none(),
+            static_pattern: &static_pattern,
             alg: &alg,
             method: &method,
             dt_mode,
@@ -2313,6 +2380,7 @@ fn build_leaf_at<T: Scalar>(
         column_layout,
         cell_layout,
         block_reduction,
+        static_pattern,
         alg,
         method,
         dt_mode,
@@ -2828,6 +2896,7 @@ struct ScopeInputs<'a, T: Scalar> {
     dofs: &'a [usize],
     cells: Structure,
     dense: bool,
+    static_pattern: &'a Option<Arc<StaticBlockPattern>>,
     alg: &'a str,
     method: &'a LeafMethod,
     dt_mode: DtMode,
@@ -2984,6 +3053,7 @@ fn scope_plan<T: Scalar>(
         domain,
         imex_implicit: x.imex_implicit.to_vec(),
         dense: x.dense,
+        static_pattern: x.static_pattern.clone(),
         ops: x.ops.to_vec(),
         sources,
     };
@@ -3290,6 +3360,7 @@ fn linsolve(
     v: Option<&serde_json::Value>,
     structure: Structure,
     id: &str,
+    has_w: bool,
 ) -> Result<LinsolveKind, Error> {
     use serde_json::Value;
     let block = matches!(structure, Structure::BlockDiagonal { .. });
@@ -3300,10 +3371,11 @@ fn linsolve(
             "dense_lu" => Some(LinsolveKind::DenseLu),
             "block_lu" => Some(LinsolveKind::BlockLu { pivot: true }),
             "sparse_block_lu" => Some(LinsolveKind::SparseBlockLu),
+            "static_block_lu" => Some(LinsolveKind::StaticBlockLu),
             "banded" => Some(LinsolveKind::Banded),
             o => {
                 return Err(Error::Unimplemented(format!(
-                    "leaf {id}: linsolve {o:?} is not implemented (dense_lu, block_lu, sparse_block_lu, banded)"
+                    "leaf {id}: linsolve {o:?} is not implemented (dense_lu, block_lu, sparse_block_lu, static_block_lu, banded)"
                 )))
             }
         },
@@ -3372,9 +3444,17 @@ fn linsolve(
                         )))
                     }
                 },
+                "static_block_lu" => match opts {
+                    Value::Object(o) if o.is_empty() => Some(LinsolveKind::StaticBlockLu),
+                    _ => {
+                        return Err(Error::Config(format!(
+                            "leaf {id}: static_block_lu takes no options, not {opts}"
+                        )))
+                    }
+                },
                 o => {
                     return Err(Error::Unimplemented(format!(
-                        "leaf {id}: linsolve {o:?} is not implemented (dense_lu, block_lu, sparse_block_lu, banded)"
+                        "leaf {id}: linsolve {o:?} is not implemented (dense_lu, block_lu, sparse_block_lu, static_block_lu, banded)"
                     )))
                 }
             }
@@ -3393,7 +3473,77 @@ fn linsolve(
         (LinsolveKind::SparseBlockLu, false) => Err(Error::Config(format!(
             "leaf {id}: sparse_block_lu needs block_diagonal or cell_block storage (operator-interface.md §8.3)"
         ))),
+        (LinsolveKind::StaticBlockLu, false) if has_w => Err(Error::Config(format!(
+            "leaf {id}: static_block_lu needs a block_diagonal leaf (operator-interface.md §8.3, D246)"
+        ))),
         _ => Ok(kind),
+    }
+}
+
+type StaticBlockPatterns =
+    BTreeMap<(usize, Vec<usize>, BTreeSet<(usize, usize)>), Arc<StaticBlockPattern>>;
+
+/// `static_block_lu`'s symbolic factorization of a `block_diagonal` leaf
+/// over `dofs` (`ncells` blocks of `n` variables) whose Jacobian the
+/// operators `ops` form (D246, spec/methods.md §4.2): the entries of a
+/// cell's block that their Jacobians can fill, eliminated in the order the
+/// plan records for their `structure.block`. Every operator must record
+/// one, and each, restricted to the leaf's variables, must be the same and
+/// hold every one of them.
+fn static_block_pattern<T: Scalar>(
+    ops: &[&Arc<dyn crate::operator::Operator<T>>],
+    dofs: &[usize],
+    ncells: usize,
+    n: usize,
+    id: &str,
+    patterns: &mut StaticBlockPatterns,
+) -> Result<Arc<StaticBlockPattern>, Error> {
+    let mut order: Option<(Vec<usize>, String)> = None;
+    let mut edges = BTreeSet::new();
+    for o in ops {
+        let Some((oo, oe)) = o
+            .as_any()
+            .and_then(|a| a.downcast_ref::<crate::planned::PlannedOperator>())
+            .and_then(|p| p.static_block(dofs, ncells))
+        else {
+            return Err(Error::Config(format!(
+                "leaf {id}: static_block_lu needs every operator it factors to record a \
+                 block_diagonal elimination order (structure.block), and operator {} does not \
+                 (spec/methods.md §4.2, D246)",
+                o.name()
+            )));
+        };
+        match &order {
+            None => order = Some((oo, o.name().to_string())),
+            Some((first, name)) if *first != oo => {
+                return Err(Error::Config(format!(
+                    "leaf {id}: static_block_lu needs one elimination order, and operators \
+                     {name} and {} record different orders of the leaf's variables (D246)",
+                    o.name()
+                )))
+            }
+            Some(_) => {}
+        }
+        edges.extend(oe);
+    }
+    let Some((order, name)) = order else {
+        return Err(Error::Config(format!(
+            "leaf {id}: static_block_lu with no operator whose Jacobian it factors (D246)"
+        )));
+    };
+    match patterns.entry((n, order, edges)) {
+        std::collections::btree_map::Entry::Occupied(e) => Ok(e.get().clone()),
+        std::collections::btree_map::Entry::Vacant(e) => {
+            let (n, order, edges) = e.key();
+            let pattern =
+                StaticBlockPattern::new(*n, order, edges.iter().copied()).map_err(|e| {
+                    Error::Config(format!(
+                        "leaf {id}: static_block_lu: operator {name}'s recorded elimination order \
+                     does not cover the leaf's {n} variables: {e} (D246)"
+                    ))
+                })?;
+            Ok(e.insert(Arc::new(pattern)).clone())
+        }
     }
 }
 
@@ -3576,6 +3726,7 @@ impl<'a, T: Scalar> ExecSeed<'a, T> {
             macro_index: self.macro_index,
             macro_dt: self.macro_dt,
             persist,
+            persist_start: 0,
             replay: None,
             tape_out: Vec::new(),
             adj: None,
@@ -3608,6 +3759,8 @@ struct Exec<'a, 's, T: Scalar> {
     macro_index: usize,
     macro_dt: f64,
     persist: &'a mut [LeafPersist],
+    /// The schedule index of the first entry when a node lane holds a group slice.
+    persist_start: usize,
     replay: Option<&'a HashMap<&'a str, &'a TapeRecord>>,
     tape_out: Vec<TapeRecord>,
     adj: Option<Vec<AdjRecord<T>>>,
@@ -3683,6 +3836,7 @@ impl InvocationFailure {
 fn run_pooled_group_batch(
     batch: &[usize],
     permits: &Arc<crate::lanes::Permits>,
+    profile: Option<&crate::profile::Context>,
     run_one: &(impl Fn(usize) + Sync),
     #[cfg(test)] fail_spawn: Option<usize>,
 ) -> std::io::Result<()> {
@@ -3707,6 +3861,8 @@ fn run_pooled_group_batch(
                     .read()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if ready {
+                    // Leaving the lane can serve another group's pending evaluation.
+                    let _profile = crate::profile::enter(profile.cloned());
                     let _lane = crate::lanes::CellBatchLane::enter(batcher, lane);
                     run_one(group);
                 }
@@ -3717,10 +3873,26 @@ fn run_pooled_group_batch(
     })
 }
 
-/// Refuse changes to the immutable values baked into an operator's build.
+/// Refuse changes to the immutable values baked into a document's build.
 fn check_fixed_parameters<T: Scalar>(problem: &ToyProblem<T>, p: &[f64]) -> Result<(), Error> {
-    for op in &problem.operators {
-        for (i, built, why) in op.fixed_parameters() {
+    let fixed = problem
+        .operators
+        .iter()
+        .map(|op| (op.name(), op.fixed_parameters()))
+        .chain(
+            problem
+                .maps
+                .iter()
+                .map(|op| (op.name(), op.fixed_parameters())),
+        )
+        .chain(
+            problem
+                .limits
+                .iter()
+                .map(|(name, limit)| (name.as_str(), limit.fixed_parameters())),
+        );
+    for (operator, parameters) in fixed {
+        for (i, built, why) in parameters {
             let name = &problem.param_names[*i];
             let Some(&given) = p.get(*i) else {
                 return Err(Error::Config(format!(
@@ -3729,8 +3901,7 @@ fn check_fixed_parameters<T: Scalar>(problem: &ToyProblem<T>, p: &[f64]) -> Resu
             };
             if given.to_bits() != built.to_bits() {
                 return Err(Error::Config(format!(
-                    "the parameter {name} is {given}, and operator {}'s documents were built with {built}: {why}; plan a model whose default is {given} instead (D229)",
-                    op.name()
+                    "the parameter {name} is {given}, and the documents for {operator} were built with {built}: {why}; plan a model whose default is {given} instead (D229)",
                 )));
             }
         }
@@ -3905,24 +4076,40 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         t1: f64,
     ) -> Result<(), Error> {
         for i in range {
-            let Some(inc) = increments else {
-                self.exec(&children[i], u, t0, t1, false)?;
-                continue;
-            };
-            let mut before: Vec<_> = inc.capture[i].iter().map(|&j| u[j].to_f64()).collect();
-            let params = (!inc.read[i].is_empty()).then(|| {
-                let mut p = self.p.to_vec();
-                for &(param, source, slot) in &inc.read[i] {
-                    p[param] = history[source][slot];
-                }
-                p
-            });
-            self.exec_node(&children[i], u, t0, t1, false, params.as_deref())?;
-            for (value, &j) in before.iter_mut().zip(&inc.capture[i]) {
-                *value = u[j].to_f64() - *value;
-            }
-            history.push(before);
+            self.exec_child(children, increments, i, history, u, t0, t1)?;
         }
+        Ok(())
+    }
+
+    /// Child `i` of a sequence ([`Exec::exec_sequence`]), with its
+    /// increment captured into `history` when the sequence keeps any.
+    #[allow(clippy::too_many_arguments)]
+    fn exec_child(
+        &mut self,
+        children: &[SNode],
+        increments: Option<&SequenceIncrements>,
+        i: usize,
+        history: &mut Vec<Vec<f64>>,
+        u: &mut [T],
+        t0: f64,
+        t1: f64,
+    ) -> Result<(), Error> {
+        let Some(inc) = increments else {
+            return self.exec(&children[i], u, t0, t1, false);
+        };
+        let mut before: Vec<_> = inc.capture[i].iter().map(|&j| u[j].to_f64()).collect();
+        let params = (!inc.read[i].is_empty()).then(|| {
+            let mut p = self.p.to_vec();
+            for &(param, source, slot) in &inc.read[i] {
+                p[param] = history[source][slot];
+            }
+            p
+        });
+        self.exec_node(&children[i], u, t0, t1, false, params.as_deref())?;
+        for (value, &j) in before.iter_mut().zip(&inc.capture[i]) {
+            *value = u[j].to_f64() - *value;
+        }
+        history.push(before);
         Ok(())
     }
 
@@ -4014,7 +4201,8 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         t0: f64,
         t1: f64,
     ) -> Result<usize, Error> {
-        let (mut a, mut n) = (t0, 0usize);
+        let mut a = t0;
+        let mut progress = crate::profile::GroupProgress::new(g);
         while a != t1 {
             self.check_stop()?;
             let r0 = self.tape_out.len();
@@ -4025,9 +4213,9 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
             self.stamp_solves(r0..r1, b - a);
             self.rest(&gr.child, after, &mut history, u, a, b)?;
             a = b;
-            n += 1;
+            progress.substeps += 1;
         }
-        Ok(n)
+        Ok(progress.substeps)
     }
 
     /// Group `g`'s substeps under `tolerance` (spec/methods.md §18.3): step
@@ -4084,7 +4272,8 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         let err_at: Vec<usize> = gr.err.iter().map(|&j| at(j)).collect();
         let skipped_at: Vec<usize> = gr.skipped.iter().map(|&j| at(j)).collect();
         let own = |u: &[T]| -> Vec<T> { writes.iter().map(|&j| u[j]).collect() };
-        let (mut a, mut n) = (t0, 0usize);
+        let mut a = t0;
+        let mut progress = crate::profile::GroupProgress::new(g);
         let mut proposal = f64::NAN;
         // D212: the leading nodes' run at the end of an accepted trial that
         // was tested for crossing, which the next trial starts from: their
@@ -4217,6 +4406,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                     ))));
                 }
                 let mark = self.tape_out.len();
+                progress.trials += 1;
                 // D209: the trial's held observeds, from its first step on.
                 let trial = hold_scope();
                 // One substep over [a, b], compared with and then
@@ -4362,7 +4552,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                             let end = if hi == b - a { b } else { a + hi };
                             let left = a + lo;
                             let mid = a + (left - a) / 2.0;
-                            LOCATE_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            crate::lanes::count(&LOCATE_STATS[0], 1);
                             event = Some(LocatedEvent {
                                 end,
                                 crossed_size: b - a,
@@ -4380,7 +4570,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                         // converged only to its tolerance). That trial is
                         // taken held, as without `locate` (D209).
                         if slides {
-                            LOCATE_STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            crate::lanes::count(&LOCATE_STATS[1], 1);
                         }
                         self.stamp_solves(r0..r1, b - a);
                         proposal = (b - a) / q;
@@ -4398,7 +4588,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                             carried = Some((hb, rb0, rb1, rb));
                         }
                         a = b;
-                        n += 2;
+                        progress.substeps += 2;
                         pre_event = None;
                         break;
                     }
@@ -4410,10 +4600,11 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                     };
                     pre_event = event_from.take();
                     a = b;
-                    n += 2;
+                    progress.substeps += 2;
                     break;
                 }
                 restore(self, mark);
+                progress.rejected += 1;
                 rejected_end = Some(b);
                 event = None;
                 event_from = None;
@@ -4425,7 +4616,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 h = h.min(lim).min(t1 - a);
             }
         }
-        Ok(n)
+        Ok(progress.substeps)
     }
 
     /// Four steps on the pre-switch interval, with the same starting
@@ -4524,7 +4715,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         // The end regime of the latest unswitched iterate (`ra` at size 0).
         let mut rlo: Option<Regime> = None;
         while let Some(x) = loc.next() {
-            LOCATE_STATS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            crate::lanes::count(&LOCATE_STATS[2], 1);
             let (bx, mx) = (a + x, a + x / 2.0);
             let trial = scope();
             put_own(u, writes, y);
@@ -4582,7 +4773,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 restore(self, mark);
                 r
             };
-            LOCATE_STATS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            crate::lanes::count(&LOCATE_STATS[3], 1);
             // Past the jump in the start's regime: no switch beyond the
             // band, and the switched iterate's regime stands.
             if l.changed(masks, ra, &past).iter().any(|&c| c) {
@@ -4709,7 +4900,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         tolerance: Option<&GroupTolerance>,
         threads: usize,
         lanes: usize,
-        lockstep: Option<&[(String, usize)]>,
+        lockstep: Option<&lockstep::Lockstep>,
         u: &mut [T],
         t0: f64,
         t1: f64,
@@ -4748,6 +4939,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         // `GroupRun::writes`, and its leaves' persistent state). So a
         // thread copies the whole state once, not once per group, and a
         // group's result holds only its own values.
+        let profile = crate::profile::context();
         let run_one = |g: usize, uu: &mut Vec<T>, pp: &mut Vec<LeafPersist>| {
             // Work is ordered by cost, so a later slot can still name an
             // earlier group. Skip only the groups after the first failure.
@@ -4779,37 +4971,55 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
             gr.cost.store(nanos.max(1), Ordering::Relaxed);
             *slots[g].lock().expect("group slot") = Some(done);
         };
-        if let Some(leaves) = lockstep {
+        if let Some(ls) = lockstep {
             // D232: the groups in lock-step batches, each batch driven by
             // one thread, every lane through the same stages together. A
             // batch holds at most `lanes` groups, and fewer when that
             // leaves a thread without a batch; which groups share a batch
-            // changes no result.
+            // changes no result. D252: every lane through the same nodes
+            // together.
             let cap = lanes.min(groups.len().div_ceil(threads.max(1))).max(1);
             debug_assert!(lockstep_batch(lanes, groups.len(), threads, 2) == Some(cap));
             let batches: Vec<&[usize]> = order.chunks(cap).collect();
             let spec = &self.sched.limits[limits.expect("checked by lockstep_leaves")];
             let run_batch = || {
+                let _profile = crate::profile::enter(profile.clone());
                 // The thread's one copy of the start state, which its
                 // batches' lanes share (lockstep::batch).
                 let mut uu = u0.to_vec();
                 let model = std::cell::RefCell::new(&mut uu[..]);
                 while let Some(batch) = batches.get(next.fetch_add(1, Ordering::Relaxed)) {
                     let started = crate::clock::Stopwatch::start();
-                    let done = lockstep::batch(
-                        &seed,
-                        groups,
-                        leaves,
-                        batch,
-                        sets,
-                        spec,
-                        u0,
-                        &model,
-                        persist,
-                        t0,
-                        t1,
-                        &first_failed,
-                    );
+                    let done = match ls {
+                        lockstep::Lockstep::Leaves(leaves) => lockstep::batch(
+                            &seed,
+                            groups,
+                            leaves,
+                            batch,
+                            sets,
+                            spec,
+                            u0,
+                            &model,
+                            persist,
+                            t0,
+                            t1,
+                            &first_failed,
+                        ),
+                        lockstep::Lockstep::Nodes => lockstep::node_batch(
+                            &seed,
+                            groups,
+                            batch,
+                            sets,
+                            spec,
+                            after,
+                            u0,
+                            &model,
+                            persist,
+                            t0,
+                            t1,
+                            &first_failed,
+                        ),
+                    };
                     // Each group's share of the batch's time, by attempts
                     // (D216 orders groups by cost; it changes no result).
                     let nanos = started.elapsed().as_nanos() as f64;
@@ -4858,6 +5068,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                     run_pooled_group_batch(
                         batch,
                         &permits,
+                        profile.as_ref(),
                         &run_lane,
                         #[cfg(test)]
                         None,
@@ -4886,6 +5097,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
             })?;
         } else {
             let work = || {
+                let _profile = crate::profile::enter(profile.clone());
                 let (mut uu, mut pp) = (Vec::new(), Vec::new());
                 while let Some(&g) = order.get(next.fetch_add(1, Ordering::Relaxed)) {
                     run_one(g, &mut uu, &mut pp);
@@ -4955,6 +5167,8 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         replayed_rejected: Option<u64>,
     ) -> Result<(), Error> {
         let leaf = &self.sched.leaves[idx];
+        crate::profile::count(&leaf.id, crate::profile::Counter::Steps, out.accepted);
+        crate::profile::count(&leaf.id, crate::profile::Counter::Rejected, out.rejected);
         self.rhs_calls += out.rhs_calls;
         self.integral += out.integral;
         self.stop_states.extend(out.stop_states.iter().cloned());
@@ -5023,6 +5237,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         is_root: bool,
         increment_params: Option<&[f64]>,
     ) -> Result<(), Error> {
+        let _profiled = crate::profile::node(node.id());
         // Every invocation's Δ is its interval's length, `t1 − t0`.
         let delta = t1 - t0;
         match node {
@@ -5134,7 +5349,8 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 } else {
                     None
                 };
-                let out = leaf.invoke_sampled(u, &mut self.persist[*idx], &call, sample)?;
+                let persist = &mut self.persist[*idx - self.persist_start];
+                let out = leaf.invoke_sampled(u, persist, &call, sample)?;
                 self.leaf_record(*idx, path, t0, delta, &out, replayed_rejected)?;
                 if let Some(adj) = &mut self.adj {
                     adj.push(AdjRecord::Leaf {
@@ -5580,12 +5796,6 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                     .group_lanes
                     .load(std::sync::atomic::Ordering::Relaxed)
                     .min(groups.len());
-                let profiled = crate::planned::eval_profile::enabled().then(|| {
-                    (
-                        crate::clock::Stopwatch::start(),
-                        format!("subcycle {id} ({lanes} lanes, {threads} threads)"),
-                    )
-                });
                 let concurrent = self.adj.is_none()
                     && self.sample.is_none()
                     && groups.iter().all(|gr| gr.writes.is_some());
@@ -5596,9 +5806,21 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                     .sched
                     .group_min_lockstep
                     .load(std::sync::atomic::Ordering::Relaxed);
+                // D252: elsewhere lock-step batches of nodes, where every
+                // group's child is made of the nodes they serve.
                 let lockstep = (concurrent
                     && lockstep_batch(lanes, groups.len(), threads, min_cap).is_some())
-                .then(|| self.lockstep_leaves(groups, *after, limits, tolerance.as_ref()))
+                .then(
+                    || match self.lockstep_leaves(groups, *after, limits, tolerance.as_ref()) {
+                        Some(leaves) => Some(lockstep::Lockstep::Leaves(leaves)),
+                        None => (self
+                            .sched
+                            .group_nodes
+                            .load(std::sync::atomic::Ordering::Relaxed)
+                            && self.lockstep_nodes(groups, limits, tolerance.as_ref()))
+                        .then_some(lockstep::Lockstep::Nodes),
+                    },
+                )
                 .flatten();
                 let pooled = self
                     .sched
@@ -5609,6 +5831,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 } else {
                     1
                 };
+                let _profile = crate::profile::group(id, groups.len());
                 let counts = if (threads > 1 || lanes > 1) && concurrent {
                     self.groups_parallel(
                         groups,
@@ -5618,7 +5841,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                         tolerance.as_ref(),
                         threads,
                         lanes,
-                        lockstep.as_deref(),
+                        lockstep.as_ref(),
                         u,
                         t0,
                         t1,
@@ -5640,9 +5863,6 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                     }
                     counts
                 };
-                if let Some((start, label)) = profiled {
-                    crate::planned::eval_profile::add(&label, start.elapsed().as_secs_f64());
-                }
                 self.tape_out.push(TapeRecord::Subcycle {
                     path,
                     t: t0,
@@ -6138,17 +6358,80 @@ impl<T: Scalar> RunSpec<T> {
                     ))
                 }
             };
-            let mut dofs: Vec<usize> = (0..problem.n)
-                .filter(|&j| problem.variables[j] == *name)
-                .collect();
-            if dofs.is_empty() {
-                return Err(Error::Config(format!(
+            let unknown_quantity = || {
+                Error::Config(format!(
                     "functional quantity {name:?} is not a variable of {}",
                     problem.name
-                )));
-            }
-            if let Some(wh) = &f.where_ {
+                ))
+            };
+            let planned_shape = match (problem.extents.get(name), problem.shapes.get(name)) {
+                (Some((start, ext)), Some(sets)) if !sets.is_empty() && sets.len() == ext.len() => {
+                    Some((*start, ext, sets))
+                }
+                _ => None,
+            };
+            let dofs: Vec<usize> = if let (Some(wh), Some((start, ext, sets))) =
+                (&f.where_, planned_shape)
+            {
+                let len = ext.iter().product::<usize>();
+                if len == 0 {
+                    return Err(unknown_quantity());
+                }
+                // A plan's array variable: its cells column-major over its
+                // index sets, the first fastest; `where` keeps the cells
+                // inside each named set's 1-based inclusive range
+                // (spec/run-config.md §7.2).
+                let mut keep: Vec<(usize, usize)> = ext.iter().map(|&e| (1, e)).collect();
                 for (set, sel) in wh {
+                    let d = sets.iter().position(|s| s == set).ok_or_else(|| {
+                        Error::Config(format!(
+                            "functional variable {name} has no index set {set:?} (its sets: {})",
+                            sets.join(", ")
+                        ))
+                    })?;
+                    let index = |v: &serde_json::Value| {
+                        if let Some(i) = v.as_u64() {
+                            return usize::try_from(i).ok();
+                        }
+                        let i = v.as_f64()?;
+                        // Use an exclusive upper bound since usize::MAX
+                        // can round up when converted to f64.
+                        (i >= 1.0 && i < usize::MAX as f64 + 1.0 && i.fract() == 0.0)
+                            .then_some(i as usize)
+                    };
+                    let range = match sel {
+                        serde_json::Value::Array(a) if a.len() == 2 => {
+                            index(&a[0]).zip(index(&a[1]))
+                        }
+                        v => index(v).map(|i| (i, i)),
+                    };
+                    match range {
+                        Some((lo, hi)) if 1 <= lo && lo <= hi && hi <= ext[d] => keep[d] = (lo, hi),
+                        _ => {
+                            return Err(Error::Config(format!(
+                                "where {set} = {sel} is out of range"
+                            )))
+                        }
+                    }
+                }
+                (start..start + len)
+                    .filter(|&j| {
+                        let mut rem = j - start;
+                        ext.iter().zip(&keep).all(|(&e, &(lo, hi))| {
+                            let i = rem % e + 1;
+                            rem /= e;
+                            lo <= i && i <= hi
+                        })
+                    })
+                    .collect()
+            } else {
+                let mut dofs: Vec<usize> = (0..problem.n)
+                    .filter(|&j| problem.variables[j] == *name)
+                    .collect();
+                if dofs.is_empty() {
+                    return Err(unknown_quantity());
+                }
+                for (set, sel) in f.where_.iter().flatten() {
                     let cells = match (set.as_str(), &problem.cells) {
                         ("cell", Some(c)) => c,
                         _ => {
@@ -6172,7 +6455,8 @@ impl<T: Scalar> RunSpec<T> {
                     // 1-based, inclusive.
                     dofs.retain(|&j| cells[j] + 1 >= lo && cells[j] < hi);
                 }
-            }
+                dofs
+            };
             let weight = if mean { 1.0 / dofs.len() as f64 } else { 1.0 };
             let times = match f.over.as_str() {
                 "final" => vec![tspan.1],
@@ -6243,9 +6527,8 @@ impl<T: Scalar> RunSpec<T> {
         // Macro-step boundaries t0 + k·dt, the last one t_f exactly by the stop
         // rule of spec/methods.md §10 (multiplied, not accumulated); a boundary
         // within the landing tolerance of a tstop is that tstop (run-config §5).
-        // The forcing refresh times of the operators that read data are
-        // tstops of every run (operator-interface.md §8.4.3), whether or not
-        // the caller gives them.
+        // Forcing refresh times from the run's data readers are tstops
+        // (operator-interface.md §8.4.3).
         let mut extra: Vec<f64> = tstops
             .iter()
             .copied()
@@ -6259,7 +6542,8 @@ impl<T: Scalar> RunSpec<T> {
                 problem
                     .limits
                     .values()
-                    .flat_map(|l| l.forcing_refresh_times().iter().copied()),
+                    .chain(problem.switching.values())
+                    .flat_map(|doc| doc.forcing_refresh_times().iter().copied()),
             )
             .chain(
                 schedule
@@ -6440,6 +6724,20 @@ impl<T: Scalar> RunSpec<T> {
             pooled && !cfg!(target_arch = "wasm32"),
             std::sync::atomic::Ordering::Relaxed,
         );
+    }
+
+    /// Whether a grouped subcycle whose groups lock-step batches of leaves
+    /// (D232) do not serve runs them in lock-step batches of nodes (D252):
+    /// where every group's child is made of sequences, Strang splittings,
+    /// fixed subcycles, leaves, maps and solves, the lanes of a batch run
+    /// each node of their substeps together, and the evaluations they make
+    /// at their cells are served together in lane-program calls. Default
+    /// false: on EqWeFiC's MOSAIC column it is no faster than every group
+    /// alone (D252). It changes no result.
+    pub fn set_lockstep_nodes(&self, on: bool) {
+        self.schedule
+            .group_nodes
+            .store(on, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// The fewest groups a lock-step batch must hold for a grouped
@@ -6775,6 +7073,12 @@ impl<T: Scalar> RunSpec<T> {
                     .into(),
             ));
         }
+        let profiled = tape.is_none().then(|| crate::profile::run(false)).flatten();
+        let _profile = crate::profile::enter(
+            profiled
+                .as_ref()
+                .map(|_| crate::profile::register_nodes(self.schedule.profile_nodes())),
+        );
         let t0 = self.tspan.0;
         let output = self.planned_output.as_ref();
         let stream_only = output.is_some_and(|o| o.stream_only);
@@ -7138,6 +7442,7 @@ impl<T: Scalar> RunSpec<T> {
         adj: Option<&mut Vec<AdjRecord<T>>>,
         every: &mut HashMap<String, f64>,
     ) -> Result<MacroOut<T>, Error> {
+        let _profile = crate::profile::enter(None);
         check_fixed_parameters(&self.problem, p)?;
         self.macro_step_with(
             k,
@@ -7179,6 +7484,9 @@ impl<T: Scalar> RunSpec<T> {
             ot[ot.partition_point(|&x| x <= t0)..ot.partition_point(|&x| x < t1)].to_vec()
         };
         let stops = stops_in(t0, t1);
+        if crate::profile::active() {
+            crate::profile::macro_steps(1);
+        }
         let mut ex = Exec {
             sched: &self.schedule,
             problem: &self.problem,
@@ -7187,6 +7495,7 @@ impl<T: Scalar> RunSpec<T> {
             macro_index: k,
             macro_dt: delta,
             persist,
+            persist_start: 0,
             replay,
             tape_out: Vec::new(),
             adj: adj.as_ref().map(|_| Vec::new()),
@@ -7218,6 +7527,7 @@ impl<T: Scalar> RunSpec<T> {
                 // step.after (D138): the leading solve and map nodes at t0,
                 // then the limits on the state and parameters they leave
                 // give the macro step's end; their records carry its Δ.
+                let _profiled = crate::profile::node(self.schedule.root.id());
                 let mut history = Vec::new();
                 ex.exec_sequence(children, increments.as_ref(), 0..j, &mut history, u, t0, t0)?;
                 let (h, reason, isstop) = lim.step(u, &ex.p, t0, tau, "tstop")?;
@@ -7369,13 +7679,73 @@ mod tests {
         let run_group = |_| {
             starts.fetch_add(1, Relaxed);
         };
-        let error = run_pooled_group_batch(&[0, 1, 2], &permits, &run_group, Some(1))
+        let error = run_pooled_group_batch(&[0, 1, 2], &permits, None, &run_group, Some(1))
             .expect_err("startup fails after creating the first worker");
         assert_eq!(error.to_string(), "injected pooled lane spawn failure");
         assert_eq!(starts.load(Relaxed), 0);
-        run_pooled_group_batch(&[0, 1, 2], &permits, &run_group, None)
+        run_pooled_group_batch(&[0, 1, 2], &permits, None, &run_group, None)
             .expect("a subsequent batch can run");
         assert_eq!(starts.load(Relaxed), 3);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn pooled_group_exit_profiles_a_waiting_document() {
+        use crate::profile;
+        use earthsci_integrator_planner::{astdiff::AstDiffBands, plan, Options};
+
+        let input = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/conformance/plans/fixtures/toy_subcycle_groups/limits.run.json");
+        let dir = tempfile::tempdir().unwrap();
+        plan(&input, &Options::default(), &AstDiffBands)
+            .and_then(|plan| plan.write(dir.path()))
+            .unwrap();
+        let problem = crate::planned::load_plan::<f64>(dir.path())
+            .unwrap()
+            .problem;
+        let decay = problem.operator("decay").unwrap();
+        let u = vec![1.0; problem.n];
+        let rhs = || {
+            let _cells =
+                crate::planned::CellScope::enter(Arc::from(["cell".into()]), Arc::from([1]));
+            let mut out = vec![0.0; problem.n];
+            decay.rhs(&mut out, &u, &problem.p, 0.0);
+            out
+        };
+        let expected = rhs();
+
+        let was_enabled = profile::enabled();
+        profile::set_enabled(true);
+        let context = profile::register_nodes(Vec::new());
+        let permits = Arc::new(crate::lanes::Permits::new(2));
+        let run_group = |group| {
+            if group == 0 {
+                let (batcher, _) = crate::lanes::cell_batch().unwrap();
+                // Leave only once the other group's request is queued, so
+                // the exiting worker must serve it.
+                let started = std::time::Instant::now();
+                while !batcher.has_pending() {
+                    assert!(started.elapsed().as_secs() < 5, "no pending evaluation");
+                    std::thread::yield_now();
+                }
+            } else {
+                assert_eq!(rhs(), expected);
+            }
+        };
+        let result = run_pooled_group_batch(&[0, 1], &permits, Some(&context), &run_group, None);
+        profile::set_enabled(was_enabled);
+        result.unwrap();
+
+        let report = profile::report();
+        let doc = report["documents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|doc| doc["document"] == "decay.rhs" && doc["at"] == "lanes")
+            .expect("the waiting evaluation is profiled");
+        assert_eq!(doc["evaluations"], 1);
+        assert_eq!(doc["served"], 1);
+        assert!(doc["seconds"].as_f64().unwrap() > 0.0);
     }
 
     #[test]
@@ -7467,7 +7837,7 @@ mod tests {
     #[test]
     fn linsolve_options() {
         let block = Structure::BlockDiagonal { ncells: 2, n: 3 };
-        let ls = |v: serde_json::Value| linsolve(Some(&v), block, "l");
+        let ls = |v: serde_json::Value| linsolve(Some(&v), block, "l", true);
         assert!(matches!(
             ls(serde_json::json!({"block_lu": {"pivot": false}})),
             Ok(LinsolveKind::BlockLu { pivot: false })
@@ -7490,5 +7860,38 @@ mod tests {
             ls(serde_json::json!({"block_lu": {"refine": 1}})),
             Err(Error::Unimplemented(_))
         ));
+        // D246: static_block_lu takes no options and needs block_diagonal
+        // storage.
+        for ok in [
+            serde_json::json!("static_block_lu"),
+            serde_json::json!({"static_block_lu": {}}),
+        ] {
+            assert!(matches!(ls(ok), Ok(LinsolveKind::StaticBlockLu)));
+        }
+        assert!(matches!(
+            ls(serde_json::json!({"static_block_lu": {"pivot": false}})),
+            Err(Error::Config(_))
+        ));
+        for structure in [
+            Structure::Dense,
+            Structure::Column {
+                ncols: 2,
+                n: 3,
+                nv: 4,
+                stride: 1,
+                kl: 1,
+                ku: 1,
+            },
+        ] {
+            assert!(matches!(
+                linsolve(
+                    Some(&serde_json::json!("static_block_lu")),
+                    structure,
+                    "l",
+                    true
+                ),
+                Err(Error::Config(_))
+            ));
+        }
     }
 }

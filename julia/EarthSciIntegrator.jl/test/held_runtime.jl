@@ -7,16 +7,14 @@
 @testset "held inputs (D165)" begin
     k, c, f, dt = 0.0002, 0.001, 0.5, 60.0
     heat(T) = -k * (T - 250.0) * (T / 290.0)
+    # The planner fixture tests regenerate these plans and check their bytes.
+    held_plan(case) = joinpath(PFIX, "held_inputs", "$case.golden")
     function final(case)
-        out = mktempdir()
-        d = EarthSciIntegrator.plan(joinpath(PFIX, "held_inputs", "$case.run.json"))
-        EarthSciIntegrator.write_plan(d, out)
-        p = JSON.parsefile(joinpath(out, "plan.json"))
-        run, _ = EarthSciIntegrator.build_plan_run(out)
+        run, pp = EarthSciIntegrator.build_plan_run(held_plan(case))
         forward!(run)
-        tspan = (Float64(p["time"]["start"]), Float64(p["time"]["end"]))
-        n = round(Int, (tspan[2] - tspan[1]) / dt)
-        return p, run.outputs[end][2], n
+        @test run.retcode == "Success"
+        n = round(Int, (run.tspan[2] - run.tspan[1]) / dt)
+        return pp.plan, run.outputs[end][2], n
     end
     close(got, want) = all(abs(g - w) <= 1.0e-12 * abs(w) for (g, w) in zip(got, want))
     p, u, n = final("split")
@@ -40,7 +38,7 @@
         q = (q + dt * c * 0.015) / (1.0 + dt * c)
     end
     @test close(u, [T, q])
-    p = EarthSciIntegrator.plan_dict(EarthSciIntegrator.plan(joinpath(PFIX, "held_inputs", "together.run.json")))
+    p = JSON.parsefile(joinpath(held_plan("together"), "plan.json"))
     @test !haskey(p["operators"]["pbl"], "held")
     # D166 with D165: the boundary layer's step as one linearly implicit
     # step, Rad.heat held; linear in T given the held value.
@@ -73,13 +71,12 @@
     # held K = c0 (1 + a), the step is linear, so the linearized step is
     # backward Euler of each cell's relaxation, then Mtc's ForwardEuler step.
     @testset "held observed declared without a shape (D187)" begin
-        out = mktempdir()
-        d = EarthSciIntegrator.plan(joinpath(PFIX, "held_lifted_observed", "split.run.json"))
-        EarthSciIntegrator.write_plan(d, out)
-        p = JSON.parsefile(joinpath(out, "plan.json"))
+        out = joinpath(PFIX, "held_lifted_observed", "split.golden")
+        run, pp = EarthSciIntegrator.build_plan_run(out)
+        p = pp.plan
         @test p["operators"]["transfer"]["held"] == ["Mtc.kg"]
-        run, _ = EarthSciIntegrator.build_plan_run(out)
         forward!(run)
+        @test run.retcode == "Success"
         u = run.outputs[end][2]
         c0, h = 0.5, 1.0
         a = [1.0 0.5; 2.0 1.5; 0.25 3.0]

@@ -77,6 +77,8 @@ pub struct Template<T: Scalar> {
     pub imex_implicit: Vec<bool>,
     /// The leaf's storage is `dense` (a `dense_lu` leaf).
     pub dense: bool,
+    /// `static_block_lu`'s block pattern (D246), the same for every unit.
+    pub static_pattern: Option<Arc<earthsci_integrator_solvers::static_block::StaticBlockPattern>>,
     pub ops: Vec<Arc<dyn Operator<T>>>,
     pub sources: Vec<UnitSource<T>>,
 }
@@ -402,6 +404,7 @@ impl<T: Scalar> ScopePlan<T> {
             column_layout: None,
             cell_layout: None,
             block_reduction: None,
+            static_pattern: tp.static_pattern.clone(),
             alg: tp.alg.clone(),
             method: tp.method.clone(),
             dt_mode: tp.dt_mode,
@@ -858,11 +861,16 @@ pub(crate) fn invoke_sampled<T: Scalar>(
         work(0);
     } else {
         // A panic in any lane ends every lane (above) and is re-raised here.
+        let profile = crate::profile::context();
         std::thread::scope(|s| {
             for k in 0..total {
                 let w = &work;
+                let profile = profile.clone();
                 crate::count_thread_start();
-                s.spawn(move || w(k));
+                s.spawn(move || {
+                    let _profile = crate::profile::enter(profile);
+                    w(k)
+                });
             }
         });
     }
