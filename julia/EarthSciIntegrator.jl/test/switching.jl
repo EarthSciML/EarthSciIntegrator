@@ -332,10 +332,16 @@ const _SW_METHODS = ("TRBDF2", "Kvaerno4", "Tsit5")
             SW.rhs!(op, zeros(N), u, pp.prob.p, 50.0)
             @test SW.built_switching(op) === nothing
             # The first Jacobian call shifts every cell to the upper branch.
+            local vals
             for (shift, below) in ((-Inf, false), (nothing, true), (Inf, true))
                 p = shift === nothing ? copy(pp.prob.p) : vcat(pp.prob.p, fill(shift, 4))
                 J = SW.DenseJacobian{Float64}(N)
                 SW.jac!(op, J, u, p, 50.0)
+                if shift === -Inf
+                    vals = op.cache.vals
+                else
+                    @test op.cache.vals === vals
+                end
                 ft = SW.ft!(op, zeros(N), u, p, 50.0)
                 for (cell, j) in enumerate(js)
                     @test J.A[j, j] ≈ (below ? -k : -2k) rtol = 1.0e-12

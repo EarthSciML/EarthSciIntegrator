@@ -971,9 +971,9 @@ The values of a planned operator's band points at the last linearization
 point `(u, p, t)` and forcing it was evaluated at, so `jac`, `jvp_u` and
 `vjp_u` at one point evaluate the Jacobian document once. `fkey` is the
 [`forcing_key`](@ref) of the call (`(0, 0)` for an operator that reads no
-data): at a forcing epoch boundary two calls at one `(u, p, t)` can take
-different buffers (spec/operator-interface.md §8.4.1, D88). `vals` is
-replaced, never written in place.
+data): at a forcing epoch boundary two calls at one `(u, p, t)` can see
+different values (spec/operator-interface.md §8.4.1, D88). The cache owns
+`vals` and updates it in place under its lock on a miss.
 """
 mutable struct BandCache
     valid::Bool
@@ -1492,6 +1492,7 @@ end
 `(u, p, t)`, compared bitwise, and the call's forcing and held inputs;
 the calls at the point it last saw reuse it. The parameters are not compared
 when both calls are at the vector of the live parameter scope (D261).
+The callback may read `vals` only for the duration of the call.
 """
 function with_band_values(f, op::PlannedOperator, u, p, t)
     if !(eltype(u) <: Float64 && eltype(p) <: Float64)
