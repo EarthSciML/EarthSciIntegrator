@@ -2115,7 +2115,7 @@ function plan_problem(
         entry = plan["operators"][n]
         kind = "jacobian"
         if !haskey(plan["derived"], "derived/$n.jacobian.esm")
-            # spec/plan.md §6.2, D255: an implicit split's fast stage, or
+            # spec/plan.md §6.2, D257: an implicit split's fast stage, or
             # uses that each read only the operator's own columns, without
             # an adjoint (the plan's checkpoint_schedule, §7.6).
             own = !haskey(plan, "checkpoint_schedule") &&

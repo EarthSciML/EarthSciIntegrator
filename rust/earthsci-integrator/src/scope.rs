@@ -210,7 +210,7 @@ impl<T: Scalar> Operator<T> for UnitOperator<T> {
     }
     fn provides(&self, call: Call) -> bool {
         // A unit's DOFs are among its leaf's, which an operator whose
-        // document gives only its own columns (spec/plan.md §6.2, D255)
+        // document gives only its own columns (spec/plan.md §6.2, D257)
         // advances alone: its writes.
         self.base.provides(call)
             || (call == Call::Jac && self.base.provides_jac_over(&self.base.writes()))

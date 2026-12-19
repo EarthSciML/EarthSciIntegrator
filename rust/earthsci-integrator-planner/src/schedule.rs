@@ -1189,7 +1189,7 @@ pub fn jacobian_use(node: &Value, op: &str) -> Option<JacobianUse> {
 
 /// Whether every use of operator `op` that reads its Jacobian reads only
 /// the columns of the states `op` writes (`writes`; spec/plan.md §6.2,
-/// D255): a leaf that advances `op` alone with no operator frozen into it,
+/// D257): a leaf that advances `op` alone with no operator frozen into it,
 /// a `solve` of `op` whose `unknowns` (all of `writes` when absent) are
 /// among `writes`, and an implicit split's fast stage. A `coupled` node, a
 /// leaf that also advances or freezes another operator, and an

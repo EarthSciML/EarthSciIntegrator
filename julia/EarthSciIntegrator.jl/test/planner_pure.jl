@@ -331,7 +331,7 @@ using EarthSciIntegrator: BandEntry, ecma_number, jcs, schema_errors, run_config
         @test amb(3, [[1, 2], [1, 2], [3]], [1, 2, 3], [false, false, true]) === nothing
         @test amb(3, [[1, 2], [1, 2], [3]], [1, 2, 3], [true, false, true]) == (1, [1, 2, 4, 5])
     end
-    # §6.2 (D255): the schedule uses that read only an operator's own columns.
+    # §6.2 (D257): the schedule uses that read only an operator's own columns.
     @testset "own-column uses" begin
         own(n, op, w) = EarthSciIntegrator.own_columns_only(n, op, w)
         alone = Dict(

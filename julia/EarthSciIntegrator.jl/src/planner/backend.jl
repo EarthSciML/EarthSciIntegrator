@@ -583,7 +583,7 @@ end
 Restrict the operator's Jacobian document to the bands whose column the
 operator writes, and return `true`, when some band's column falls outside
 its `writes` (§6.2, `split_jacobian`). The caller decides that only implicit
-split stages, or only uses that read the operator's own columns (D255),
+split stages, or only uses that read the operator's own columns (D257),
 differentiate the operator. Such a use takes derivatives with every other
 state held at its supplied value, so the other columns are never read, and
 differentiating them can cost far more than the document the use reads (a
@@ -606,7 +606,7 @@ end
 The operator's Jacobian document (§6.2), built on first use: with only the
 bands whose column the operator writes ([`split_jacobian!`](@ref)) when every
 use of the schedule that reads it reads only those columns and the run
-config has no `adjoint` ([`own_columns_only`](@ref), D255).
+config has no `adjoint` ([`own_columns_only`](@ref), D257).
 """
 function jacobian_document!(b::DiffBackend, ctx, op::PlanOperator)
     a = artifacts!(b, ctx, op)
@@ -793,7 +793,7 @@ function jac_built!(b::DiffBackend, ctx, op::PlanOperator)
     if a.jac_built === nothing
         L = layout!(b, ctx)
         # The document first: it decides whether the bands are restricted
-        # to the operator's own columns (D255).
+        # to the operator's own columns (D257).
         doc = jacobian_document!(b, ctx, op)
         _, bands = jacobian_bands(a)
         a.jac_built = build_document(

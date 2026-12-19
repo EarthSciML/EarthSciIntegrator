@@ -182,11 +182,11 @@ end
     @test r1.outputs == r0.outputs
 end
 
-# The restricted Jacobian (spec/plan.md §6.2, D255) drops the `U.u` column
+# The restricted Jacobian (spec/plan.md §6.2, D257) drops the `U.u` column
 # but still computes `Params.m` for the `V.v` coefficient. The right-hand
 # side reads `Params.m` as data when the pass is enabled. The Rust
 # counterpart is `a_restricted_jacobian_reads_a_kept_observed`.
-@testset "a restricted Jacobian reads a kept observed (D250, D255)" begin
+@testset "a restricted Jacobian reads a kept observed (D250, D257)" begin
     MP = EarthSciIntegrator
     fx = joinpath(PFIX, "kept_observeds")
     model = JSON.parsefile(joinpath(fx, "model.esm"))

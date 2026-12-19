@@ -3562,7 +3562,7 @@ fn load_plan_from<T: Scalar>(
         });
         let split_path = docs.get(&(name.clone(), "split_jacobian".to_string()));
         let jac_path = if let Some(path) = split_path {
-            // spec/plan.md §6.2, D255: an implicit split's fast stage, or
+            // spec/plan.md §6.2, D257: an implicit split's fast stage, or
             // uses that each read only the operator's own columns, without
             // an adjoint (the plan's checkpoint_schedule, §7.6).
             let writes: Vec<String> = entry["writes"]

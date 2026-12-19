@@ -1,6 +1,6 @@
 {
   "esm_integrator": "0.1.0",
-  "description": "D255: a solve of its own unknowns whose bounded residual reads another operator's state: the planner checks the bounds' sign on the split_jacobian document.",
+  "description": "D257: a solve of its own unknowns whose bounded residual reads another operator's state: the planner checks the bounds' sign on the split_jacobian document.",
   "model": "model.esm",
   "operators": {
     "box": {

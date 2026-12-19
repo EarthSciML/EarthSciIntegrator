@@ -753,7 +753,7 @@ fn plan_read(
     let mut lagged_docs: BTreeMap<String, Value> = BTreeMap::new();
     let mut rhs_sum = sumcheck::RhsSum::new(&info);
     let mut jac_docs = BTreeMap::new();
-    // §6.2, D255: whether every Jacobian use of operator `name` reads only
+    // §6.2, D257: whether every Jacobian use of operator `name` reads only
     // the columns of its own writes. An adjoint reads every column.
     let schedule_tree = Value::Object(root.value.clone());
     let own_columns_only = |name: &str, writes: &[String]| {
@@ -870,7 +870,7 @@ fn plan_read(
         trace(&format!("operator {name}: bands and structure"));
         let rhs_only = usage.is_some_and(|u| u.rhs_only(st.bands.iter().any(own_column)));
         if !frozen && !rhs_only {
-            // §6.2, D255: the bands an implicit split's fast stage, or every
+            // §6.2, D257: the bands an implicit split's fast stage, or every
             // Jacobian use of the schedule without an adjoint, reads.
             if (usage == Some(schedule::JacobianUse::ImplicitSplit)
                 || own_columns_only(name, &op.writes))
@@ -1057,7 +1057,7 @@ fn plan_read(
             view.flat.operators(),
             &model_state_dependent,
         )?;
-        // §6.2, D255: a solve reads the columns of its unknowns.
+        // §6.2, D257: a solve reads the columns of its unknowns.
         if own_columns_only(name, &ops[name].writes)
             && st.bands.iter().any(|b| !ops[name].writes.contains(&b.v))
         {

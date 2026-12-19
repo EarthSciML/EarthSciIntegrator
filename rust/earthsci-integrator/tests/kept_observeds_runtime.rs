@@ -181,7 +181,7 @@ fn a_scale_param_recovery_with_kept_observeds() {
     assert_eq!(runs[0].1.outputs, runs[1].1.outputs);
 }
 
-/// The restricted Jacobian (spec/plan.md §6.2, D255) drops the `U.u` column
+/// The restricted Jacobian (spec/plan.md §6.2, D257) drops the `U.u` column
 /// but still computes `Params.m` for the `V.v` coefficient. The right-hand
 /// side reads `Params.m` as data when the pass is enabled.
 #[test]

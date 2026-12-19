@@ -319,7 +319,7 @@ fn adjoint_through_a_planned_leaf() {
 
     // push reads Z, which its leaf does not advance. Its leaf advances it
     // alone and the plan has no adjoint, so its document holds only the
-    // columns of its own writes (spec/plan.md §6.2, D255) and gives no
+    // columns of its own writes (spec/plan.md §6.2, D257) and gives no
     // vjp_u: the adjoint is refused before its constants are looked at.
     let refused = RunSpec::with_problem(
         problem_of(&plan_dir),
