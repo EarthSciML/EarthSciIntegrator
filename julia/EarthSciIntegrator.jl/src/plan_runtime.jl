@@ -1013,6 +1013,11 @@ struct PlannedOperator{R <: PlanDocument, J <: Union{Nothing, PlanDocument, Defe
     # The DOFs of the columns of the bands a `split_jacobian` document leaves
     # out (spec/plan.md §6.2): the operator may still read them.
     unscattered_reads::Vector{Int}
+    restricted_jacobian::Bool
+    # A `block_diagonal` `structure.block`'s variables in its elimination
+    # order (`ordering`), else empty: `static_block_lu` eliminates a leaf's
+    # blocks in it (D246).
+    block_order::Vector{String}
 end
 
 # Callers inspecting the public Jacobian document get the same PlanDocument
@@ -1257,7 +1262,7 @@ ft_refused_on_rosenbrock(op::PlannedOperator) = op.time === nothing
 # and by one the plan gives a time-derivative document.
 # A `split_jacobian` document (spec/plan.md §6.2) holds only the columns of
 # the operator's writes: no product with a whole tangent or cotangent.
-split_jacobian(op::PlannedOperator) = op.jac isa PlanDocument && endswith(op.jac.path, ".split_jacobian.esm")
+split_jacobian(op::PlannedOperator) = op.restricted_jacobian
 
 provides(op::PlannedOperator, call::Symbol) =
     call === :ft ? (!op.depends_on_t || op.time !== nothing) :
@@ -1433,9 +1438,16 @@ writes(o::LeafOperator, N) = o.writes
 # Model-state DOFs, as the adjoint's check compares them with the leaf's (§1).
 reads(o::LeafOperator, N) = reads(o.op, N)
 ft_refused_on_rosenbrock(o::LeafOperator) = ft_refused_on_rosenbrock(o.op)
-provides(o::LeafOperator, call::Symbol) =
-    call in (:ft, :vjp_p, :hess_u, :hess_p, :ft_vjp_u, :ft_vjp_p) ? provides(o.op, call) : !has_jacobian(o.op) ? call === :rhs :
-    invoke(provides, Tuple{AbstractOperator, Symbol}, o, call)
+function provides(o::LeafOperator, call::Symbol)
+    if call in (:jac, :jvp_u, :vjp_u) && split_jacobian(o.op)
+        # The leaf state is the union of its operators' (possibly group-restricted)
+        # writes. An operator therefore covers every leaf DOF exactly when
+        # its writes have the same length as that union.
+        return length(o.op.writes) == length(o.leaf.dofs)
+    end
+    call in (:ft, :vjp_p, :hess_u, :hess_p, :ft_vjp_u, :ft_vjp_p) && return provides(o.op, call)
+    return has_jacobian(o.op) ? invoke(provides, Tuple{AbstractOperator, Symbol}, o, call) : call === :rhs
+end
 missing_parameter_column(o::LeafOperator, wrt_p) = missing_parameter_column(o.op, wrt_p)
 
 """
@@ -2050,8 +2062,8 @@ function plan_problem(
     early_switching = Dict{String, Tuple{Nothing, Vector{Site}, Union{String, Nothing}}}()
     function jacdoc(n)
         entry = plan["operators"][n]
-        rel = "derived/$n.jacobian.esm"
-        if !haskey(plan["derived"], rel)
+        kind = "jacobian"
+        if !haskey(plan["derived"], "derived/$n.jacobian.esm")
             # spec/plan.md §6.2, D254: an implicit split's fast stage, or
             # uses that each read only the operator's own columns, without
             # an adjoint (the plan's checkpoint_schedule, §7.6).
@@ -2059,14 +2071,13 @@ function plan_problem(
                 own_columns_only(schedule, n, String.(entry["writes"]))
             if ((n in split_only && n in implicit_split) || own) &&
                     haskey(plan["derived"], "derived/$n.split_jacobian.esm")
-                return doc(n, "split_jacobian")
-            end
-            if n in fonly || (n in split_only && !(n in implicit_split))
+                kind = "split_jacobian"
+            elseif n in fonly || (n in split_only && !(n in implicit_split))
                 return nothing
             end
         end
         if n in candidates && isempty(get(entry, "held", [])) && !haskey(entry["structure"], "column")
-            path, _, bytes = checked_path(n, "jacobian")
+            path, _, bytes = checked_path(n, kind)
             # Keep the verified source so that derivatives still work after a
             # temporary plan directory is removed.
             src = String(bytes)
@@ -2076,16 +2087,16 @@ function plan_problem(
             defer = with_plan_document_error(path, n) do
                 _, found, rhs_src = discover_rhs(n)
                 early_switching[n] = (nothing, found, rhs_src)
-                isempty(found) && deferable_jacobian(flat, rhs[n], entry)
+                isempty(found) && deferable_jacobian(flat, rhs[n], jacobian_entries(entry, kind == "split_jacobian"))
             end
             if defer
                 deferred[n] = (path, src)
                 return nothing
             end
             # Built now, from the document the check loaded.
-            return docs[(n, "jacobian", false)] = build_plan_document(path, n, tspan; flat, arrays)
+            return docs[(n, kind, false)] = build_plan_document(path, n, tspan; flat, arrays)
         end
-        return doc(n, "jacobian")
+        return doc(n, kind)
     end
     built = Dict{String, Tuple{PlanDocument, Union{Nothing, PlanDocument}}}(n => (rhs[n], jacdoc(n)) for n in names)
     # §6.7 (D102): the time-derivative documents the plan gives.
@@ -2316,9 +2327,10 @@ function plan_problem(
             j === nothing || (j = with_held(j, held, n))
             tdoc === nothing || (tdoc = with_held(tdoc, held, n))
         end
+        jac_path = j === nothing ? "" : j.path
         if haskey(deferred, n)
-            path, src = deferred[n]
-            j = deferred_document(path, src, n, tspan, L, pnames)
+            jac_path, src = deferred[n]
+            j = deferred_document(jac_path, src, n, tspan, L, pnames)
         end
         # Use the current operator's parse for switching and for its column
         # index sets. Only a residual needed by the algebraic reader is kept.
@@ -2345,7 +2357,8 @@ function plan_problem(
         )
         op = planned_operator(
             n, entry, L, r, j, tdoc, sw; nparams = length(pnames),
-            docjson = column ? rhsjson : nothing, held, unlocated, shapes, vjp = vj, hvp = hv
+            docjson = column ? rhsjson : nothing, held, unlocated, shapes, vjp = vj, hvp = hv,
+            restricted = endswith(jac_path, ".split_jacobian.esm")
         )
         held === nothing || (held.initial = held_values(held, u0, p, tspan[1]))
         if haskey(plan["operators"][n], "forcing") || (held !== nothing && held.forcing !== nothing)
@@ -2796,7 +2809,7 @@ _with_forcing(op::PlannedOperator, F) = PlannedOperator(
     op.name, op.writes, op.structure, op.depends_on_t, op.linear_in_u, op.rhs, getfield(op, :jac), op.points, op.cache,
     op.layout, op.blockable, F, EpochSetRef(), EpochSetRef(), op.bandpts, op.time, op.time_points, op.time_rows, EpochSetRef(),
     op.class, op.column, op.sw, op.nparams, op.held, op.unlocated, op.cellblock, op.vjp, EpochSetRef(), op.hvp,
-    op.unscattered_reads
+    op.unscattered_reads, op.restricted_jacobian, op.block_order
 )
 
 """
@@ -2847,9 +2860,14 @@ function explicit_jacobian_candidates(root)
     return setdiff(eligible, eager)
 end
 
+function jacobian_entries(entry, restricted)
+    bands = entry["structure"]["bands"]
+    return restricted ? [b for b in bands if b["col"] in entry["writes"]] : bands
+end
+
 # Prove that skipping the compiled document cannot hide a different input
 # signature. More general documents fall back to the normal eager builder.
-function deferable_jacobian(flat, r, entry)
+function deferable_jacobian(flat, r, bands)
     ext(v) = Int[Int(flat.index_sets[x].size) for x in something(v.shape, String[])]
     params = Dict(s.name => s.default for s in EarthSciAST.parameters(r.prog))
     for (n, v) in flat.parameters
@@ -2864,7 +2882,7 @@ function deferable_jacobian(flat, r, entry)
     for (n, shape) in states
         haskey(flat.state_variables, n) && ext(flat.state_variables[n]) == shape || return false
     end
-    for (k, raw) in enumerate(entry["structure"]["bands"])
+    for (k, raw) in enumerate(bands)
         b = BandEntry(raw)
         haskey(states, b.row) && haskey(states, b.col) || return false
         field = get(flat.state_variables, "JacobianEval.J_$k", nothing)
@@ -2886,7 +2904,7 @@ end
 function planned_operator(
         name, entry, L::DofLayout, r::PlanDocument, j::Union{Nothing, PlanDocument, DeferredBuild{PlanDocument}}, time = nothing, sw = nothing;
         nparams::Int, docjson = nothing, held = nothing, unlocated = false, shapes = nothing,
-        vjp = nothing, hvp = Dict{String, HvpProduct}()
+        vjp = nothing, hvp = Dict{String, HvpProduct}(), restricted = false
     )
     st = entry["structure"]
     column = nothing
@@ -2911,13 +2929,12 @@ function planned_operator(
     end
     # An operator run only frozen has no Jacobian document (D151): it gives
     # `rhs` only, and its bands are never scattered.
-    entries = j === nothing ? Any[] : st["bands"]
+    entries = j === nothing ? Any[] : jacobian_entries(entry, restricted)
     unscattered = Int[]
-    if j isa PlanDocument && endswith(j.path, ".split_jacobian.esm")
-        for c in unique(String(b["col"]) for b in entries if !(b["col"] in entry["writes"]))
+    if restricted
+        for c in unique(String(b["col"]) for b in st["bands"] if !(b["col"] in entry["writes"]))
             haskey(L.offset, c) && append!(unscattered, _var_dofs(L, c))
         end
-        entries = [b for b in entries if b["col"] in entry["writes"]]
     end
     bands = BandEntry[BandEntry(b) for b in entries]
     w = state_dofs(L, String.(entry["writes"]))
@@ -2959,8 +2976,15 @@ function planned_operator(
         String(name), w, planned_structure(entry, L), Bool(st["depends_on_t"]), Bool(st["linear_in_u"]), r, j, points,
         BandCache(), L, _blockable(entry), nothing, EpochSetRef(), EpochSetRef(),
         bandpts, time, tpoints, trows, EpochSetRef(), String(get(entry["locality"], "class", "")), column, sw,
-        nparams, held, unlocated, cellblock, vjp, EpochSetRef(), hvp, unscattered
+        nparams, held, unlocated, cellblock, vjp, EpochSetRef(), hvp, unscattered, restricted, _block_order(entry)
     )
+end
+
+"""A `block_diagonal` `structure.block`'s variables in its elimination order (`ordering`, 1-based positions in `vars`), else none (D246)."""
+function _block_order(entry)
+    _blockable(entry) || return String[]
+    b = entry["structure"]["block"]
+    return String[String(b["vars"][k]) for k in b["ordering"]]
 end
 
 function scatter_points(j, bands, bandpts, L, name)

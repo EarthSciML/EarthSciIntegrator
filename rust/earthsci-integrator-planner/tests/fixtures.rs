@@ -2184,6 +2184,26 @@ fn toy_advection_reaction() {
 }
 
 #[test]
+fn auto_schedule_restricts_cross_leaf_jacobian() {
+    let p = plan_observed_shape_variant("toy_advection_reaction", "strang", |model, config| {
+        // Transport writes A. Reaction now writes only B, but still reads A.
+        model["models"]["Reaction"]["equations"]
+            .as_array_mut()
+            .unwrap()
+            .remove(0);
+        model["coupling"][0]["require_match"] = json!(false);
+        config["schedule"] = json!("auto");
+    })
+    .unwrap();
+    assert_eq!(p.documents["reaction"].jacobian_kind, "split_jacobian");
+    let rho = p.report["validation"]["gershgorin"]["reaction"]["rho"]
+        .as_array()
+        .unwrap();
+    assert!(!rho.is_empty());
+    assert!(rho.iter().all(|r| r.as_f64() == Some(25.0)), "{rho:?}");
+}
+
+#[test]
 fn toy_photostationary_cells() {
     let p = planned("toy_photostationary_cells", "kvaerno4");
     assert_eq!(p.terms.len(), 3);

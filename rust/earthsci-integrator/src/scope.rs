@@ -77,6 +77,8 @@ pub struct Template<T: Scalar> {
     pub imex_implicit: Vec<bool>,
     /// The leaf's storage is `dense` (a `dense_lu` leaf).
     pub dense: bool,
+    /// `static_block_lu`'s block pattern (D246), the same for every unit.
+    pub static_pattern: Option<Arc<earthsci_integrator_solvers::static_block::StaticBlockPattern>>,
     pub ops: Vec<Arc<dyn Operator<T>>>,
     pub sources: Vec<UnitSource<T>>,
 }
@@ -406,6 +408,7 @@ impl<T: Scalar> ScopePlan<T> {
             column_layout: None,
             cell_layout: None,
             block_reduction: None,
+            static_pattern: tp.static_pattern.clone(),
             alg: tp.alg.clone(),
             method: tp.method.clone(),
             dt_mode: tp.dt_mode,

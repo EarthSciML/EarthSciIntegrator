@@ -755,11 +755,9 @@ fn plan_read(
     let mut jac_docs = BTreeMap::new();
     // §6.2, D254: whether every Jacobian use of operator `name` reads only
     // the columns of its own writes. An adjoint reads every column.
+    let schedule_tree = Value::Object(root.value.clone());
     let own_columns_only = |name: &str, writes: &[String]| {
-        rc.at("/adjoint").is_none()
-            && rc
-                .at("/schedule")
-                .is_some_and(|n| schedule::own_columns_only(n, name, writes))
+        rc.at("/adjoint").is_none() && schedule::own_columns_only(&schedule_tree, name, writes)
     };
     let mut structures = BTreeMap::new();
     let model_state_dependent = info.state_dependent();

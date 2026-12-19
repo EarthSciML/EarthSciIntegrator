@@ -1226,6 +1226,54 @@ fn node_dot(
     (lhs - rhs).abs() / scale.max(f64::MIN_POSITIVE)
 }
 
+#[test]
+fn adjoint_refuses_restricted_solve() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = fixtures().join("toy_resolve_decay/resolve.run.json");
+    let read =
+        |path: &Path| serde_json::from_slice::<Value>(&std::fs::read(path).unwrap()).unwrap();
+    let mut config = read(&input);
+    let mut model = read(
+        &input
+            .parent()
+            .unwrap()
+            .join(config["model"].as_str().unwrap()),
+    );
+    // The differential leaf can take an adjoint. Only the solve reads an
+    // external state, through the residual 2z = x.
+    model["models"]["Box"]["equations"][1]["rhs"]["args"][1] = json!("x");
+    config["model"] = json!("model.esm");
+    config["schedule"]["sequence"]
+        .as_array_mut()
+        .unwrap()
+        .remove(0);
+    std::fs::write(
+        dir.path().join("model.esm"),
+        serde_json::to_vec(&model).unwrap(),
+    )
+    .unwrap();
+    let path = dir.path().join("run.json");
+    std::fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
+    let out = dir.path().join("plan");
+    let lp = plan_config(&path, &out);
+    assert!(out.join("derived/alg.split_jacobian.esm").is_file());
+    let manifest = read(&out.join("plan.json"));
+    let rc = RunConfig::from_value(&json!({
+        "esm_integrator": "0.1.0", "model": "model.esm",
+        "schedule": manifest["schedule"], "step": manifest["step"],
+        "adjoint": {"functional": {"sum": "Box.z", "over": "final"}, "wrt": ["u0"]}
+    }))
+    .unwrap();
+    let err = RunSpec::<f64>::with_problem(lp.problem, &rc, lp.tspan, None)
+        .err()
+        .expect("the solve's state product is unavailable");
+    assert!(
+        err.to_string()
+            .contains("solve node z_after: operator alg does not provide vjp_u"),
+        "{err}"
+    );
+}
+
 /// The adjoint of a solve (spec/adjoint.md §4.6, D127): the parameter
 /// products, a parameter and an observed bound, the per-invocation identity,
 /// finite differences of the frozen-tape map (the active set held) and the
