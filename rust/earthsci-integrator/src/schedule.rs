@@ -1091,6 +1091,14 @@ impl<T: Scalar> Schedule<T> {
                             .map(crate::algebraic::RelaxCellsRef);
                     }
                 }
+                // D256: a node that converges per block evaluates its
+                // documents at the cells of the blocks still iterating,
+                // when the operator has an evaluation at those cells.
+                if method.per_block && info.blocks.as_ref().is_some_and(|b| b.len() > 1) {
+                    if let Some(bc) = info.block_cells.as_mut() {
+                        bc.evaluable = op.evaluates_at_cells(&bc.sets);
+                    }
+                }
                 // D221: the DOFs of each `last_pass` target, at a group only
                 // the group's.
                 let mut last_pass = Vec::new();

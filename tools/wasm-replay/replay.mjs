@@ -16,7 +16,9 @@
 // Standard error gets the load time and, per request, "initial state <s> s, run
 // <s> s" in run_plan's words; <out dir>/times.json gets the same numbers.
 // [options JSON] is the module's load options, for example
-// '{"lanes": 8, "min_lockstep_lanes": 8}' (default '{}', run_plan's defaults).
+// '{"array_parameters": ["M.a"], "lanes": 8, "min_lockstep_lanes": 8}'
+// (default '{}', run_plan's defaults): `array_parameters` names the array
+// parameters the requests set, as `run_plan --serve --array-parameters`.
 import { readFileSync, writeFileSync, mkdirSync } from "node:fs";
 import { join, basename, isAbsolute } from "node:path";
 import { performance } from "node:perf_hooks";
