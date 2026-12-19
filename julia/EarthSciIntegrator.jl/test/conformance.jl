@@ -159,7 +159,10 @@ partials(x) = [ForwardDiff.partials(v)[1] for v in x]
 # spec/adjoint.md §7.1 (as amended in PR #9): the mismatch of the two sides
 # divided by the larger of the summed magnitudes of their individual terms,
 # max(Σ|λ_{n+1,i} δu_{n+1,i}|, Σ|λ_{n,i} δu_i| + Σ|p̄_k δp_k|).
-function dot_mismatch(λ1, δu1, λn, δu, p̄, δp)
+function dot_mismatch(λ1, δu1, λn, δu, p̄, δp, active_params)
+    # Excluded cotangents may be NaN, even where the direction is zero.
+    p̄ = view(p̄, active_params)
+    δp = view(δp, active_params)
     lhs = dot(λ1, δu1)
     rhs = dot(λn, δu) + dot(p̄, δp)
     scale = max(sum(abs, λ1 .* δu1), sum(abs, λn .* δu) + sum(abs, p̄ .* δp), floatmin())
@@ -172,8 +175,7 @@ end
 # problem writes parameter documents for `wrt` only). `pmask` zeroes the
 # directions it is false for besides: the tangent of a planned problem's
 # gridded field is not carried by its dual numbers (M4).
-function check_dot_product(case, run, chk, grad = gradient(run); pmask = trues(length(run.p)))
-    id = case["id"]
+function dot_product_mismatches(id, run, grad; pmask = trues(length(run.p)))
     rng = Random.MersenneTwister(hash(id))
     worst_step, worst_macro, nsteps = 0.0, 0.0, 0
     worst_info = ""
@@ -181,6 +183,7 @@ function check_dot_product(case, run, chk, grad = gradient(run); pmask = trues(l
     inwrt = falses(P)
     inwrt[run.wrt_p] .= true
     pmask = pmask .& inwrt
+    active_params = findall(pmask)
     for k in 0:(length(run.bounds) - 2)
         trace = Any[]
         replay_macro(run, k, copy(run.checkpoints[k + 1].u), run.p; trace)
@@ -200,13 +203,13 @@ function check_dot_product(case, run, chk, grad = gradient(run); pmask = trues(l
                     λn, p̄ = leaf_step_adjoint(leaf, u, pp, t, h, mask, λ, skipped, tk1)
                     if leaf.ψ === nothing
                         u1 = skipped ? dual(u, δu) : leaf_step(leaf, dual(u, δu), dual(pp, δp), t, h, mask, tk1)
-                        r = dot_mismatch(λ, partials(u1), λn, δu, p̄, δp)
+                        r = dot_mismatch(λ, partials(u1), λn, δu, p̄, δp, active_params)
                     else
                         # The integrating leaf's step also maps to Δq, with q̄ = 1.
                         u1, dq = skipped ? (dual(u, δu), 0.0) :
                             leaf_step(leaf, dual(u, δu), dual(pp, δp), t, h, mask, tk1; withq = true)
                         δdq = dq isa ForwardDiff.Dual ? ForwardDiff.partials(dq)[1] : 0.0
-                        r = dot_mismatch(vcat(λ, 1.0), vcat(partials(u1), δdq), λn, δu, p̄, δp)
+                        r = dot_mismatch(vcat(λ, 1.0), vcat(partials(u1), δdq), λn, δu, p̄, δp, active_params)
                     end
                     if r > worst_step
                         worst_step = r
@@ -221,7 +224,7 @@ function check_dot_product(case, run, chk, grad = gradient(run); pmask = trues(l
                 map_jvp!(node.op, jv, uin, pm, t, rec.dt, rec.mask, δu, δp)
                 λb, p̄ = zeros(length(uin)), zeros(P)
                 map_vjp!(node.op, λb, p̄, uin, pm, t, rec.dt, rec.mask, λ)
-                worst_step = max(worst_step, dot_mismatch(λ, jv, λb, δu, p̄, δp))
+                worst_step = max(worst_step, dot_mismatch(λ, jv, λb, δu, p̄, δp, active_params))
                 nsteps += 1
             end
         end
@@ -238,7 +241,7 @@ function check_dot_product(case, run, chk, grad = gradient(run); pmask = trues(l
         if timefun
             λ1, δu1 = vcat(λ, 1.0), vcat(δu1, qacc[] isa ForwardDiff.Dual ? ForwardDiff.partials(qacc[])[1] : 0.0)
         end
-        worst_macro = max(worst_macro, dot_mismatch(λ1, δu1, λn, δu, p̄, δp))
+        worst_macro = max(worst_macro, dot_mismatch(λ1, δu1, λn, δu, p̄, δp, active_params))
     end
     # The whole run: the frozen-tape tangent of J against the gradient.
     δu, δp = direction(rng, run.u0), direction(rng, run.p) .* pmask
@@ -255,7 +258,13 @@ function check_dot_product(case, run, chk, grad = gradient(run); pmask = trues(l
         λ1 = reduce(vcat, [w for _ in finals])
         δu1 = reduce(vcat, [partials(u) for (_, u) in finals])
     end
-    whole = dot_mismatch(λ1, δu1, ū0, δu, p̄, δp)
+    whole = dot_mismatch(λ1, δu1, ū0, δu, p̄, δp, active_params)
+    return (; worst_step, worst_macro, whole, nsteps, worst_info)
+end
+
+function check_dot_product(case, run, chk, grad = gradient(run); pmask = trues(length(run.p)))
+    id = case["id"]
+    (; worst_step, worst_macro, whole, nsteps, worst_info) = dot_product_mismatches(id, run, grad; pmask)
     worst = max(worst_step, worst_macro, whole)
     return record!(
         id, "dot_product", worst <= chk["rtol"],

@@ -224,8 +224,8 @@ end
     at(n) = findfirst(==(n), run.prob.pnames)
     ke, kk = at("Box.e"), at("Box.k")
     @test run.wrt_p == [ke]
-    _, _, p̄ = gradient(run)
-    k, e = run.p[kk], run.p[ke]
+    J, ū0, p̄ = gradient(run)
+    k = run.p[kk]
     # J = Σ_i u_i(2), u_i(2) = e^{-2k} u_i(0) + e c_i (1 - e^{-2k})/k.
     @test isapprox(p̄[ke], sum(1 + (i - 1) / 4 for i in 1:4) * (1 - exp(-2k)) / k; rtol = 1.0e-8)
     δk = zeros(length(run.p))
@@ -235,8 +235,12 @@ end
     @test abs(dJdk) > 0.1
     @test !isapprox(p̄[kk], dJdk; rtol = 1.0e-3)
     case = Dict{String, Any}("id" => "m4.field_source.wrt_e")
-    check_dot_product(case, run, Dict{String, Any}("check" => "dot_product", "rtol" => 1.0e-12))
+    rtol = 1.0e-12
+    check_dot_product(case, run, Dict{String, Any}("check" => "dot_product", "rtol" => rtol), (J, ū0, p̄))
     @test last(OUTCOMES).passed
+    wrong_p̄ = copy(p̄)
+    wrong_p̄[ke] = 0.0
+    @test dot_product_mismatches(case["id"], run, (J, ū0, wrong_p̄)).whole > rtol
 end
 
 @testset "Field-only planned adjoint with a sink and Dual replay" begin
