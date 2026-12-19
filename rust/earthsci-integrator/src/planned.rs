@@ -463,6 +463,8 @@ type KeptGeneration = (u64, KeptBuffers);
 /// set changes only when it changes the values) detects.
 pub(crate) struct Kept {
     names: Vec<String>,
+    /// Parameters fixed by the kept document's build, in the plan's order.
+    fixed: Vec<(usize, f64, String)>,
     prog: Arc<Program>,
     p_index: Vec<ParamSource>,
     /// The indices in `p` of the scalar parameters its equations read: the
@@ -503,6 +505,7 @@ impl Kept {
     fn new(
         doc: Document,
         names: Vec<String>,
+        fixed: Vec<(usize, f64, String)>,
         reads: &BTreeSet<String>,
         n: usize,
         t: f64,
@@ -548,6 +551,7 @@ impl Kept {
             .collect();
         Ok(Kept {
             names,
+            fixed,
             prog: doc.prog,
             p_index: doc.p_index,
             watch,
@@ -3029,16 +3033,15 @@ impl InitialStates {
     }
 }
 
-/// The parameters among `names` that EarthSciAST baked into `prob`'s build
-/// (a join's key column or overlap envelope reads them, say), each with
-/// EarthSciAST's reason: [`earthsci_ast::remake`] refuses to substitute
-/// them, since the compiled right-hand side holds their values (D229).
-fn baked_parameters<'a>(
+/// The program's parameters that EarthSciAST baked into `prob`'s build
+/// (for example, because a join key reads them), with their build values and
+/// the reasons [`earthsci_ast::remake`] refuses to substitute them (D229).
+fn baked_parameters(
     prob: &earthsci_ast::EsmProblem,
-    names: impl Iterator<Item = &'a String>,
-) -> Vec<(String, String)> {
+    prog: &RhsProgram,
+) -> Result<Vec<(String, f64, String)>, String> {
     use earthsci_ast::{Remake, SimulateError};
-    let mut left: Vec<&String> = names.collect();
+    let mut left: Vec<_> = prog.parameters().iter().map(|s| &s.name).collect();
     let mut baked = Vec::new();
     while !left.is_empty() {
         let changes = Remake {
@@ -3060,7 +3063,22 @@ fn baked_parameters<'a>(
             _ => break,
         }
     }
-    baked
+    if baked.is_empty() {
+        return Ok(Vec::new());
+    }
+    let values = prog
+        .parameter_vector(&HashMap::new())
+        .map_err(|e| format!("parameters: {e}"))?;
+    Ok(baked
+        .into_iter()
+        .filter_map(|(name, why)| {
+            let i = prog
+                .parameters()
+                .iter()
+                .position(|slot| slot.name == name)?;
+            Some((name, values[i], why))
+        })
+        .collect())
 }
 
 fn refuse(op: &str, doc: &str, m: impl std::fmt::Display) -> Error {
@@ -3577,24 +3595,8 @@ fn load_plan_from<T: Scalar>(
         if sites.is_empty() && first == "rhs" {
             files.forget(&rhs_path);
         }
-        let baked = baked_parameters(&rhs_prob, rhs_prog.parameters().iter().map(|s| &s.name));
-        let baked = if baked.is_empty() {
-            Vec::new()
-        } else {
-            let values = rhs_prog
-                .parameter_vector(&HashMap::new())
-                .map_err(|e| refuse(name, &rhs_path, format!("parameters: {e}")))?;
-            baked
-                .into_iter()
-                .filter_map(|(name, why)| {
-                    let i = rhs_prog
-                        .parameters()
-                        .iter()
-                        .position(|slot| slot.name == name)?;
-                    Some((name, values[i], why))
-                })
-                .collect()
-        };
+        let baked =
+            baked_parameters(&rhs_prob, &rhs_prog).map_err(|e| refuse(name, &rhs_path, e))?;
         built.push(Built {
             baked,
             name: name.clone(),
@@ -3698,6 +3700,15 @@ fn load_plan_from<T: Scalar>(
     // A solve's scales are read from its residual document's defaults
     // (spec/methods.md §15.1), not from the run-time slots.
     fix_scales(&plan["schedule"], &timeline);
+    let fixed_parameters = |baked: &[(String, f64, String)], path: &str| {
+        baked
+            .iter()
+            .filter_map(|(p, value, why)| {
+                let i = m.params.iter().position(|x| x == p)?;
+                Some((i, *value, format!("{path}: {why}")))
+            })
+            .collect::<Vec<_>>()
+    };
     // §6.12 (D250): the kept document, before every document that reads it.
     if let Some(path) = &kept_path {
         let what = |e: String| cfg(format!("the kept document {path}: {e}"));
@@ -3721,11 +3732,13 @@ fn load_plan_from<T: Scalar>(
         {
             equations(c.1, &mut reads);
         }
-        let (_, prog) = files.build_program(path, tspan).map_err(what)?;
+        let (prob, prog) = files.build_program(path, tspan).map_err(what)?;
+        let baked = baked_parameters(&prob, &prog).map_err(what)?;
+        let fixed = fixed_parameters(&baked, path);
         files.forget(path);
         let doc =
             Document::new(prog, &m.dofs, &m.params, &forcing, timeline.clone()).map_err(what)?;
-        let kept = Kept::new(doc, kept_names, &reads, m.u0.len(), tspan.0).map_err(what)?;
+        let kept = Kept::new(doc, kept_names, fixed, &reads, m.u0.len(), tspan.0).map_err(what)?;
         timeline.set_kept(Arc::new(kept));
     }
     // D218: the initial state with other defaults, from the first
@@ -4271,14 +4284,10 @@ fn load_plan_from<T: Scalar>(
                 op.hvp.insert(kind.to_string(), h);
             }
         }
-        op.fixed = b
-            .baked
-            .iter()
-            .filter_map(|(p, value, why)| {
-                let i = m.params.iter().position(|x| x == p)?;
-                Some((i, *value, format!("{rhs_path}: {why}")))
-            })
-            .collect();
+        op.fixed = fixed_parameters(&b.baked, &rhs_path);
+        if let Some(kept) = timeline.kept() {
+            op.fixed.extend_from_slice(&kept.fixed);
+        }
         operators.push(Arc::new(op));
     }
 
@@ -4965,6 +4974,10 @@ impl<T: Scalar> crate::operator::MapOperator<T> for PlannedMap {
         use crate::algebraic::FrozenEval;
         self.frozen.forcing_refresh_times()
     }
+    fn fixed_parameters(&self) -> &[(usize, f64, String)] {
+        use crate::algebraic::FrozenEval;
+        self.frozen.fixed_parameters()
+    }
     fn writes(&self) -> Vec<usize> {
         let mut w: Vec<usize> = self.targets.iter().cloned().flatten().collect();
         w.sort_unstable();
@@ -5467,6 +5480,10 @@ impl PlannedRelaxCells {
 }
 
 impl crate::algebraic::FrozenEval for PlannedFrozen {
+    fn fixed_parameters(&self) -> &[(usize, f64, String)] {
+        self.resid.timeline.kept().map_or(&[], |kept| &kept.fixed)
+    }
+
     fn forcing_refresh_times(&self) -> &[f64] {
         if self.resid.reads_data() {
             self.resid.timeline.refresh_times()

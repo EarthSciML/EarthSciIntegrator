@@ -753,12 +753,11 @@ pub fn jacobian_document(sv: &SysView, entries: &[JacEntry]) -> Result<Value> {
 pub fn parameter_product(sv: &SysView) -> Result<(Value, Value)> {
     let msg =
         |e: earthsci_astdiff::BandError| PlanError::Internal(format!("vjp_document: {}", e.0));
-    let entries =
-        earthsci_astdiff::jacobian_bands_view(sv, earthsci_astdiff::Wrt::Parameters, None)
-            .map_err(msg)?;
-    let (mut doc, io) = earthsci_astdiff::vjp_document(
+    // The view entry point, as Julia's `vjp_document(flat)`: EarthSciASTDiff
+    // forms the bands itself and writes the sweep product (§9.1, §9.3), so
+    // both planners write the same document byte for byte.
+    let (mut doc, io) = earthsci_astdiff::vjp_document_view(
         sv,
-        &entries,
         earthsci_astdiff::Wrt::Parameters,
         &earthsci_astdiff::ProductOptions::default(),
     )
@@ -793,21 +792,12 @@ pub fn hvp_product(
         Some(ps) if wrt.1 == earthsci_astdiff::Wrt::Parameters => sv.with_parameters(Some(ps)),
         _ => sv,
     };
-    // The second-order bands name the flattened view's variables, as
-    // Julia's `hvp_document(flat)` does (EarthSciASTDiff#95).
-    let entries = earthsci_astdiff::jacobian_bands2_view(&sv, wrt, None).map_err(|e| e.0)?;
-    hvp_product_view(&sv, &entries, wrt, stages)
-}
-
-fn hvp_product_view(
-    sv: &earthsci_astdiff::SysView,
-    entries: &[earthsci_astdiff::JacEntry2],
-    wrt: (earthsci_astdiff::Wrt, earthsci_astdiff::Wrt),
-    stages: usize,
-) -> std::result::Result<(Value, Value), String> {
-    let (mut out, io) = earthsci_astdiff::hvp_document(
-        sv,
-        entries,
+    // The view entry point, as Julia's `hvp_document(flat)`: EarthSciASTDiff
+    // forms the second-order bands itself, naming the flattened view's
+    // variables (EarthSciASTDiff#95), and writes the sweep product, so both
+    // planners write the same document byte for byte.
+    let (mut out, io) = earthsci_astdiff::hvp_document_view(
+        &sv,
         wrt,
         stages,
         earthsci_astdiff::HvpForm::Contract,
