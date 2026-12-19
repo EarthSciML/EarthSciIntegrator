@@ -528,6 +528,10 @@ struct ArrayInputsRegistry {
     /// values change, bit for bit, and the values (D250: the kept values
     /// are evaluated again only when what they read changes).
     versions: std::sync::Mutex<BTreeMap<String, ArrayVersion>>,
+    /// For a plan loaded with named array slots (D265): the names in slots,
+    /// and every array parameter its documents declare; one of the others
+    /// is baked and cannot be set.
+    named: std::sync::OnceLock<(BTreeSet<String>, BTreeSet<String>)>,
 }
 
 /// An array parameter's version and the values it was set to.
@@ -600,6 +604,12 @@ impl ForcingTimeline {
             .or_insert(why);
     }
 
+    /// Records that the plan's documents read only the array parameters
+    /// `slots` from run-time slots, and bake the rest of `declared` (D265).
+    pub(crate) fn name_array_slots(&self, slots: BTreeSet<String>, declared: BTreeSet<String>) {
+        let _ = self.inputs.named.set((slots, declared));
+    }
+
     /// Sets the values of the array parameter `name`, column-major, for
     /// every later evaluation of the plan's documents, in place of its
     /// `default` (D218): the run-time option to run a loaded plan again
@@ -607,11 +617,20 @@ impl ForcingTimeline {
     /// takes other scalar parameters and initial states. The documents read
     /// array parameters from run-time slots only when the plan binds one by
     /// `uses_increment` or the plan was loaded with
-    /// [`crate::planned::load_plan_with_array_inputs`]. Returns the number
+    /// [`crate::planned::load_plan_with_array_inputs`] naming it; under
+    /// named slots, setting another the documents declare is an error
+    /// (D265). Returns the number
     /// of the documents' programs that read it; setting one that a solve
     /// read when the plan was loaded (a bound or a scale) is an error, as is
     /// a value of the wrong length.
     pub fn set_array_parameter(&self, name: &str, values: &[f64]) -> Result<usize, String> {
+        if let Some((slots, declared)) = self.inputs.named.get() {
+            if !slots.contains(name) && declared.contains(name) {
+                return Err(format!(
+                    "the array parameter {name} was not named as set at run time when the plan was loaded, so it is baked into the programs: to set it, name it when loading the plan (run_plan --serve --array-parameters, or the names given to load_plan_with_array_inputs)"
+                ));
+            }
+        }
         if let Some(why) = self.inputs.fixed.lock().expect("array inputs").get(name) {
             return Err(format!(
                 "the array parameter {name} cannot be set: {why} reads it when the plan is loaded"
