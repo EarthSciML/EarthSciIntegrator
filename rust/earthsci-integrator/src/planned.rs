@@ -4985,6 +4985,11 @@ impl PlannedFrozen {
                 .program()
                 .select(&selection)
                 .map_err(|e| refuse(name, rpath, e))?;
+            // A program of its own, cut from the residual's under its
+            // switches: one of the plan's builds (D249).
+            files
+                .builds
+                .note_program(&format!("{rpath} (frozen observeds)"), &prog);
             let mut doc = Document::new(prog, &lf, params, forcing, timeline.clone())
                 .map_err(|e| refuse(name, rpath, e))?;
             doc.label = resid.label.clone();

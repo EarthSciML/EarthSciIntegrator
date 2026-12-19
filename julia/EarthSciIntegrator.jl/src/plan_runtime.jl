@@ -524,7 +524,7 @@ function build_flat_document(
             Dict(String(k) => Int(v) for (k, v) in pp.var_map) == Dict(String(k) => Int(v) for (k, v) in full.var_map) ||
                 error("its two builds lay out the states differently")
             prog = EarthSciAST.rhs_program(pp)
-            pp, prog, full.u0, Pair{String, Any}[rel * " (initial state)" => full, rel => prog]
+            pp, prog, full.u0, Pair{String, Any}[rel * " (initial state)" => problem_records(full), rel => prog]
         else
             prob = build_problem(
                 builds, input, tspan; fill = NaN, compiler = :native, program_build = true, runtime_array_parameters = arrays,
@@ -2106,8 +2106,15 @@ function plan_problem(
         function build()
             json = String(bytes)
             observeds_only || return build_plan_document(path, op, tspan; builds, json, arrays, threads = workers)
-            # The selection is made after flattening, so a rebuild has no
-            # unflattened source to take.
+            # The selection is made after flattening, and projection pushdown
+            # rewrites a document before it is flattened (EarthSciAST refuses a
+            # flattened one): with the pass on, this document cannot be built.
+            get(builds.switches, "projection_pushdown", false) && throw(
+                ConfigError(
+                    "operator '$op': $(basename(path)): projection_pushdown=on cannot build its frozen observeds, " *
+                        "which are selected after the document is flattened; load the plan without it (D249)"
+                )
+            )
             parsed = with_plan_document_error(path, op) do
                 nothing, frozen_observeds_flat(EarthSciAST.flatten(EarthSciAST.load_string(json; base_path = dirname(abspath(path)))))
             end

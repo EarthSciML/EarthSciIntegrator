@@ -195,6 +195,12 @@ impl Builds {
         Ok((prob, prog))
     }
 
+    /// Count `prog`, a program cut from one of these builds' programs (a
+    /// selection of its terms), among the plan's builds as `label`.
+    pub(crate) fn note_program(&self, label: &str, prog: &RhsProgram) {
+        self.tally.push(label, Built::Program(prog.clone()));
+    }
+
     /// The tally every clone of these builds adds to.
     pub(crate) fn tally(&self) -> PassTally {
         self.tally.clone()

@@ -34,7 +34,9 @@ records [`pass_builds`](@ref) and [`pass_summary`](@ref) read.
 struct PassBuilds
     switches::Dict{String, Bool}
     lock::ReentrantLock
-    # Each build, in the order built: its label and the Problem or program.
+    # Each build, in the order built: its label and the program, or the pass
+    # records of a Problem built for no program (the records only, so that a
+    # long-lived server keeps no Problem of a run's initial state).
     built::Vector{Pair{String, Any}}
     # The objects in `built`, so that a build noted twice (a cached document
     # credited again) counts once.
@@ -126,14 +128,18 @@ function build_problem(b::PassBuilds, input, tspan; fill = nothing, label::Abstr
     prob = fill === nothing ?
         EarthSciAST.esm_problem(input, tspan; passes = b.switches, kwargs...) :
         esm_problem_unset_initial(input, tspan, fill; passes = b.switches, kwargs...)
-    note && note_build!(b, label, prob)
+    note && note_build!(b, label, problem_records(prob))
     return prob
 end
+
+"""The pass records of the Problem `prob`, standing for it among a plan's builds (a Problem is not kept)."""
+problem_records(prob) = collect(EarthSciAST.pass_records(prob))
 
 """
     note_build!(b::PassBuilds, label, x)
 
-Count the Problem or program `x` among the plan's builds, named `label` (a
+Count the program `x`, or the pass records `x` of a Problem
+([`problem_records`](@ref)), among the plan's builds, named `label` (a
 document's path in the plan); a build noted before counts once.
 """
 function note_build!(b::PassBuilds, label::AbstractString, x)
@@ -160,7 +166,7 @@ the build that made it), read now.
 function pass_builds(b::PassBuilds)
     built = lock(() -> copy(b.built), b.lock)
     return [
-        (; label, program = !(x isa EarthSciAST.EsmProblem), records = collect(EarthSciAST.pass_records(x)))
+        (; label, program = !(x isa AbstractVector), records = x isa AbstractVector ? copy(x) : collect(EarthSciAST.pass_records(x)))
             for (label, x) in built
     ]
 end

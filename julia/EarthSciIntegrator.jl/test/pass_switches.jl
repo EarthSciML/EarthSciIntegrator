@@ -74,6 +74,21 @@ using Test
         @test projection.on && projection.builds == summary.builds >= 2
     end
 
+    @testset "frozen observeds selected after flattening refuse projection pushdown" begin
+        # EarthSciAST's projection pushdown rewrites a document before it is
+        # flattened; a relaxation's frozen observeds are selected after.
+        out = mktempdir()
+        ESI.write_plan(ESI.plan(joinpath(PFIX, "box_relax_last", "last.run.json")), out)
+        err = try
+            plan_problem(out; passes = "projection_pushdown=on")
+            nothing
+        catch e
+            e
+        end
+        @test err isa ConfigError && occursin("projection_pushdown=on", err.msg)
+        @test pass_summary(plan_problem(out; passes = "interning=off")).builds > 0
+    end
+
     @testset "scoped lanes are cached per switches" begin
         cache = Dict()
         default = plan_problem(dir; cache).prob.operators["reaction"].rhs
