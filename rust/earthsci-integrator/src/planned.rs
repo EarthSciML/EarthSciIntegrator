@@ -2064,6 +2064,92 @@ impl PlannedOperator {
         points_among(&self.points, by_row, dofs)
     }
 
+    /// Inside a [`CellScope`] where the Jacobian document is evaluated at
+    /// the scope's cells, the entries of `all` (from
+    /// [`points_in`](Self::points_in) over `dofs`) whose row lies at one of
+    /// those cells, in the order of `all`: the document's values elsewhere
+    /// are unspecified, and the caller reads only the scope's rows (a
+    /// solve's blocks still iterating, D256; a team part's cells, D217).
+    /// The entries by cell over the scope's sets are kept in `kept` (a solve
+    /// node's selection), so a call visits only its own cells' entries.
+    /// `None` outside a scope, or when the document or the operator's states
+    /// have no cells over its sets: then every entry of `all` is visited.
+    fn scoped_entries(
+        &self,
+        dofs: &[usize],
+        all: &[(usize, usize, usize)],
+        kept: Option<&crate::operator::EntrySelection>,
+        p: &[f64],
+    ) -> Option<Vec<(usize, usize, usize)>> {
+        let (sets, cells) = cell_scope()?;
+        self.jac_doc(p).scope_cells()?;
+        let build = || -> Option<Arc<crate::operator::CellEntries>> {
+            let extents = self.cell_extents(&sets)?;
+            let row_cell = <Self as Operator<f64>>::cells_over(self, dofs, &sets)?;
+            let mut by: HashMap<usize, Vec<(usize, usize, usize)>> = HashMap::new();
+            for &(i, a, b) in all {
+                by.entry(row_cell[a]).or_default().push((i, a, b));
+            }
+            Some(Arc::new(crate::operator::CellEntries {
+                extents,
+                cells: by,
+            }))
+        };
+        let index = match kept {
+            Some(sel) => {
+                let mut list = sel.by_cell.lock().unwrap_or_else(|e| e.into_inner());
+                match list.iter().find(|(s, _)| s[..] == sets[..]) {
+                    Some((_, c)) => c.clone(),
+                    None => {
+                        let c = build();
+                        list.push((Arc::clone(&sets), c.clone()));
+                        c
+                    }
+                }
+            }
+            None => build(),
+        }?;
+        let d = sets.len().max(1);
+        let mut at = Vec::new();
+        for cell in cells.chunks(d) {
+            // The cell's 1-based indices, column-major over the axes.
+            let (mut pos, mut stride) = (0usize, 1usize);
+            for (&i, &n) in cell.iter().zip(&index.extents) {
+                pos += (i as usize).checked_sub(1)? * stride;
+                stride *= n;
+            }
+            if let Some(es) = index.cells.get(&pos) {
+                at.extend_from_slice(es);
+            }
+        }
+        at.sort_unstable_by_key(|e| e.0);
+        Some(at)
+    }
+
+    /// The extents along the cell axes `axes` of the operator's states that
+    /// hold them, when they agree (as [`Operator::cells_over`] requires).
+    fn cell_extents(&self, axes: &[String]) -> Option<Vec<usize>> {
+        let mut out: Option<Vec<usize>> = None;
+        for ((_, ext), shape) in self.states.iter().zip(&self.shapes) {
+            let e: Option<Vec<usize>> = axes
+                .iter()
+                .map(|a| {
+                    shape
+                        .iter()
+                        .position(|s| s == a)
+                        .and_then(|d| ext.get(d).copied())
+                })
+                .collect();
+            let Some(e) = e else { continue };
+            match &out {
+                None => out = Some(e),
+                Some(o) if *o == e => {}
+                _ => return None,
+            }
+        }
+        out
+    }
+
     /// The Jacobian's entries at `at` (from [`points_in`](Self::points_in):
     /// index in `points`, row and column positions), in the order of
     /// `points`, handed to `f`; NaN where the document cannot be evaluated.
@@ -2913,8 +2999,11 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
         t: f64,
         f: &mut dyn FnMut(usize, usize, T),
     ) {
-        let at = selection.get_or_init(|| self.points_in(dofs));
-        self.entries_at(at, u, p, t, f);
+        let all = selection.whole.get_or_init(|| self.points_in(dofs));
+        match self.scoped_entries(dofs, all, Some(selection), p) {
+            Some(at) => self.entries_at(&at, u, p, t, f),
+            None => self.entries_at(all, u, p, t, f),
+        }
     }
     fn jac_entries(
         &self,
@@ -2924,9 +3013,13 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
         t: f64,
         f: &mut dyn FnMut(usize, usize, T),
     ) {
-        // Through the points by row: only the rows of `dofs` are visited.
-        let at = self.points_in(dofs);
-        self.entries_at(&at, u, p, t, f);
+        // Through the points by row: only the rows of `dofs` are visited,
+        // and inside a cell scope only those at its cells.
+        let all = self.points_in(dofs);
+        match self.scoped_entries(dofs, &all, None, p) {
+            Some(at) => self.entries_at(&at, u, p, t, f),
+            None => self.entries_at(&all, u, p, t, f),
+        }
     }
 
     fn jac(&self, out: &mut MatrixStorage<T>, u: &[T], p: &[f64], t: f64) {
