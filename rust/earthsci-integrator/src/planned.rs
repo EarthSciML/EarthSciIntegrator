@@ -1969,10 +1969,9 @@ fn points_among(
 
 type JacobianEntry = (usize, usize, usize);
 
-/// Scan when the scope covers at least a quarter of the entries and the
-/// estimated heap work reaches the cost of a scan.
+/// Scan when the estimated heap work reaches the cost of a scan.
 fn scan_scoped_entries(all: usize, count: usize, groups: usize) -> bool {
-    count >= all.div_ceil(4) && groups > 1 && count.saturating_mul(groups.ilog2() as usize) >= all
+    groups > 1 && count.saturating_mul(groups.ilog2() as usize) >= all
 }
 
 /// Select the entries at these cells in point order. The cell buckets are
@@ -2009,6 +2008,8 @@ fn entries_at_cells<'a>(
         return Some(Cow::Owned(group.to_vec()));
     }
     if scan_scoped_entries(all.len(), count, groups.len()) {
+        #[cfg(test)]
+        tests::SCANNED_SCOPED_ENTRIES.set(true);
         // Every entry in a row belongs to the same cell. Reuse the set of
         // seen cells to record their rows and scan in the original order.
         seen.clear();
@@ -6834,6 +6835,10 @@ fn find_node<'v>(v: &'v Value, id: &str) -> Option<&'v Value> {
 mod tests {
     use super::*;
 
+    thread_local! {
+        pub(super) static SCANNED_SCOPED_ENTRIES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
     #[test]
     fn entries_for_a_whole_part_borrow_the_cached_slice() {
         // Two bands over a part with DOFs at cells 2 and 4.
@@ -6861,6 +6866,21 @@ mod tests {
         let selected = entries_at_cells(&all, &index, &cells).unwrap();
         assert_eq!(selected.as_ref(), &all[..64]);
         assert!(!scan_scoped_entries(all.len(), 2, 2));
+    }
+
+    #[test]
+    fn below_quarter_scope_scans_when_heap_work_exceeds_the_scan() {
+        let all: Vec<_> = (0..320).map(|i| (i, i, i)).collect();
+        let index = crate::operator::CellEntries {
+            extents: vec![all.len()],
+            cells: all.iter().map(|&entry| (entry.1, vec![entry])).collect(),
+        };
+        // 20% coverage, with an estimated 64 * 6 heap steps for 320 entries.
+        let cells: Vec<_> = (1..=64).rev().collect();
+        SCANNED_SCOPED_ENTRIES.set(false);
+        let selected = entries_at_cells(&all, &index, &cells).unwrap();
+        assert!(SCANNED_SCOPED_ENTRIES.get());
+        assert_eq!(selected.as_ref(), &all[..64]);
     }
 
     #[test]
