@@ -438,8 +438,10 @@ end
         sch = Dict(
             "sequence" => [
                 Dict("leaf" => "transport", "alg" => "SSPRK33", "dt" => "step"),
-                Dict("id" => "react", "leaf" => "reaction", "alg" => "ForwardEuler", "dt" => "step",
-                    "control" => Dict("dt_scope" => scope)),
+                Dict(
+                    "id" => "react", "leaf" => "reaction", "alg" => "ForwardEuler", "dt" => "step",
+                    "control" => Dict("dt_scope" => scope)
+                ),
             ]
         )
         c = xcase("d263.$scope", "toy:advection_reaction", sch, Dict("dt" => H), [0.0, H])
