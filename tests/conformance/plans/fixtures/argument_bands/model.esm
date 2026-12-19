@@ -2,7 +2,12 @@
   "esm": "2.4.0",
   "metadata": {
     "name": "argument_bands",
-    "description": "Planner fixture for D105: terms whose locality comes from what operator references read in their array arguments (argument bands), a vertical face set paired with its cell axis by axes.faces, and an argument on an index set that is no axis, which reaches nothing."
+    "description": "Planner fixture for D105: terms whose locality comes from what operator references read in their array arguments (argument bands), a vertical face set paired with its cell axis by axes.faces, and an argument on an index set that is no axis, which reaches nothing. Mz, the face fluxes, is data-fed: a constant parameter is no argument variable (D253)."
+  },
+  "domain": {
+    "temporal": {
+      "reference_time": "2016-01-01T00:00:00Z"
+    }
   },
   "index_sets": {
     "lon": {
@@ -24,6 +29,17 @@
     "src": {
       "kind": "interval",
       "size": 2
+    }
+  },
+  "data_sources": {
+    "Fluxes": {
+      "kind": "static",
+      "source": {
+        "url_template": "fluxes.nc"
+      },
+      "metadata": {
+        "esio_format": "netcdf"
+      }
     }
   },
   "models": {
@@ -166,7 +182,14 @@
             "lat",
             "lev_nodes"
           ],
-          "default": 0.25
+          "default": 0.25,
+          "update": {
+            "kind": "data",
+            "source": "Fluxes",
+            "from": {
+              "file_variable": "Mz"
+            }
+          }
         },
         "E": {
           "type": "parameter",

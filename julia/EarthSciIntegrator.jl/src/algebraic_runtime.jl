@@ -1899,7 +1899,7 @@ function product!(P::ParamProduct, p̄, x, p, t, w, fs = nothing)
     for j in eachindex(w)
         (P.lam[j] > 0 && w[j] != 0) && (U[P.lam[j]] = w[j])
     end
-    evaluate(P.doc, U, p, t, fs) do du
+    evaluate(P.doc, U, p, t, fs, P.shifts) do du
         for (k, o) in P.out
             p̄[k] += du[P.doc.perm[o]]
         end
