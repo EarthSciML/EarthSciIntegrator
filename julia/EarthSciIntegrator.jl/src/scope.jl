@@ -1226,9 +1226,14 @@ function _scoped_forward(
     else
         tids = zeros(Int, total)
         layout = _profile_context()
+        # The run's array identity and the macro step's parameter scope
+        # (D261), which the started tasks end within.
+        params = param_context()
         function worker(k)
             tids[k] = Threads.threadid()
-            return task_local_storage(() -> work(k), :esi_profile_layout, layout)
+            return enter_param_context(params) do
+                task_local_storage(() -> work(k), :esi_profile_layout, layout)
+            end
         end
         tasks = [Threads.@spawn worker(k) for k in 1:total]
         # Every task ends before anything is rethrown: a failure outside a

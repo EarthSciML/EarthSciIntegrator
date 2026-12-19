@@ -1836,7 +1836,9 @@ function _run_solve(ops, info::AlgebraicInfo, u, p, t, m::SolveMethod, warm, ini
     actions = String[]
     last = Vector{Float64}[]
     z, ok, it = solve_attempt(ops, info, u, warm, p, t, m, l, h, 1.0, d; cells = cells, last = last, evals = evals)
-    pp = copy(p)
+    # The parameters of the recovery's attempts: `p` until a `scale_param`
+    # action changes one, in a vector of its own.
+    pp = p
     scaled = Dict{Int, Int}()
     for a in m.recover
         ok && break
@@ -1861,6 +1863,9 @@ function _run_solve(ops, info::AlgebraicInfo, u, p, t, m::SolveMethod, warm, ini
             for _ in 1:Int(get(a, "max", 1))
                 ok && break
                 previous = pp[i]
+                # A new vector: nothing writes into one the solve has
+                # evaluated documents at (D261).
+                pp = copy(pp)
                 pp[i] *= Float64(a["by"])
                 isequal(previous, pp[i]) || (evals.z = nothing)
                 l, h, d = box(pp)
