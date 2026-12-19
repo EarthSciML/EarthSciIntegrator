@@ -1647,3 +1647,216 @@ fn a_refused_node_round_call_is_served_again_lane_by_lane() {
         + earthsci_integrator::lanes::LANES_REGROUPED_BY_TIME.load(Relaxed);
     assert!(after > before, "no batched call of a node round failed");
 }
+
+/// A box per cell with six species reacting (a stiff, nonlinear network
+/// whose Jacobian block is sparse and fills when eliminated), each cell
+/// with its own rate `r`. With `grouped`, the run config is a grouped
+/// subcycle over the cells whose child is one adaptive Rosenbrock leaf
+/// (D232); otherwise the leaf runs over every cell at once.
+fn network_inputs(test: &str, r: &[f64], linsolve: Value, grouped: bool) -> PathBuf {
+    let n = r.len();
+    let x = |v: &str| json!({"op": "index", "args": [v, "i"]});
+    let mul = |a: Value, b: Value| json!({"op": "*", "args": [a, b]});
+    let add = |a: Value, b: Value| json!({"op": "+", "args": [a, b]});
+    let sub = |a: Value, b: Value| json!({"op": "-", "args": [a, b]});
+    let faq = |expr: Value| {
+        json!({"op": "faq", "args": [], "output_idx": ["i"],
+            "ranges": {"i": {"from": "cell"}}, "expr": expr})
+    };
+    let eq =
+        |s: &str, rhs: Value| json!({"lhs": {"op": "D", "args": [s], "wrt": "t"}, "rhs": faq(rhs)});
+    // a + b -> c (r), c -> a (1), c + e -> d (r/10), d -> b + f (2),
+    // f -> e (r), e -> (0.1).
+    let r1 = mul(x("r"), mul(x("a"), x("b")));
+    let r2 = x("c");
+    let r3 = mul(mul(x("r"), json!(0.1)), mul(x("c"), x("e")));
+    let r4 = mul(json!(2), x("d"));
+    let r5 = mul(x("r"), x("f"));
+    let r6 = mul(json!(0.1), x("e"));
+    let state = |v: f64| json!({"type": "unknown", "shape": ["cell"], "default": v});
+    let model = json!({
+        "esm": "1.3.0",
+        "metadata": {"name": "static_block_network"},
+        "index_sets": {"cell": {"kind": "interval", "size": n}},
+        "models": {"Box": {
+            "variables": {
+                "a": state(1.0), "b": state(0.8), "c": state(0.1),
+                "d": state(0.05), "e": state(0.5), "f": state(0.2),
+                "r": {"type": "parameter", "shape": ["cell"], "default": r}
+            },
+            "equations": [
+                eq("a", sub(r2.clone(), r1.clone())),
+                eq("b", add(sub(json!(0), r1.clone()), r4.clone())),
+                eq("c", sub(sub(r1, r2), r3.clone())),
+                eq("d", sub(r3.clone(), r4.clone())),
+                eq("e", sub(sub(r5.clone(), r3), r6)),
+                eq("f", sub(r4, r5)),
+            ]
+        }},
+        "solver": {"stiffness": "high", "time_span": {"start": 0, "end": 8}}
+    });
+    let leaf = json!({
+        "leaf": "chem",
+        "alg": "KPP_Rodas3",
+        "jacobian": "symbolic",
+        "linsolve": linsolve,
+        "control": {"controller": "KPP", "dt0": 0.01, "reltol": 1e-4, "abstol": 1e-9,
+            "dt_scope": "global"}
+    });
+    let node = if grouped {
+        json!({"id": "groups", "subcycle": leaf, "group": ["cell"],
+            "limits": [{"max": 2}], "resolution": "none"})
+    } else {
+        let mut l = leaf;
+        l["id"] = json!("chem_all");
+        l
+    };
+    let rc = json!({
+        "esm_integrator": "0.1.0",
+        "operators": {"chem": {"select": {"components": "Box"}}},
+        "step": {"dt": 4},
+        "schedule": {"sequence": [node]}
+    });
+    write_inputs(test, rc, model)
+}
+
+/// The largest difference of two runs' outputs relative to the larger
+/// magnitude (at least 1e-12).
+fn largest_relative_difference(a: &ForwardRun<f64>, b: &ForwardRun<f64>) -> f64 {
+    assert_eq!(a.outputs.len(), b.outputs.len());
+    a.outputs
+        .iter()
+        .zip(&b.outputs)
+        .flat_map(|((_, ua), (_, ub))| ua.iter().zip(ub))
+        .map(|(x, y)| (x - y).abs() / x.abs().max(y.abs()).max(1e-12))
+        .fold(0.0, f64::max)
+}
+
+/// D246: `static_block_lu` factors each cell's block over the pattern and
+/// elimination order the plan records, without pivoting. On a whole-domain
+/// leaf and on a grouped subcycle run in lock-step batches (D232), it
+/// agrees with `dense_lu` and `block_lu` to roundoff; the lock-step run is
+/// that of every group alone, bit for bit.
+#[test]
+fn static_block_lu_agrees_with_dense_and_batches() {
+    let r = lockstep_rates(12);
+    // Whole-domain leaf: block_diagonal storage over 12 cells of 6 species.
+    let whole = |solver: Value, name: &str| {
+        let path = network_inputs(&format!("static_whole_{name}"), &r, solver, false);
+        run(&path, &scratch(&["static_whole", name]))
+    };
+    let (statik, spec) = whole(json!("static_block_lu"), "static");
+    let pattern = spec.schedule.leaves[0]
+        .static_pattern
+        .as_ref()
+        .expect("static_block_lu's pattern");
+    assert_eq!(pattern.size(), 6);
+    assert_ne!(
+        pattern.order(),
+        &[0, 1, 2, 3, 4, 5],
+        "the recorded order is not the leaf order"
+    );
+    assert!(pattern.len() < 36, "the block is sparse: {}", pattern.len());
+    let (dense, _) = whole(json!({"dense_lu": {}}), "dense");
+    let (block, _) = whole(json!({"block_lu": {"pivot": false}}), "block");
+    for (what, reference) in [("dense_lu", &dense), ("block_lu", &block)] {
+        let d = largest_relative_difference(&statik, reference);
+        assert!(d < 1e-9, "against {what}: {d}");
+    }
+
+    // Grouped, in lock-step batches and alone.
+    let path = network_inputs("static_grouped", &r, json!("static_block_lu"), true);
+    let (alone, grouped) = try_run_batches(
+        &path,
+        &scratch(&["static_grouped", "alone"]),
+        1,
+        Some(1),
+        false,
+    );
+    let leaves = &grouped.schedule.leaves;
+    assert_eq!(leaves.len(), r.len());
+    let pattern = leaves[0].static_pattern.as_ref().unwrap();
+    assert!(leaves
+        .iter()
+        .all(|l| Arc::ptr_eq(l.static_pattern.as_ref().unwrap(), pattern)));
+    let alone = alone.unwrap();
+    for lanes in [3, 8, 64] {
+        let (run, _) = try_run_lockstep(
+            &path,
+            &scratch(&["static_grouped", &format!("{lanes}")]),
+            1,
+            Some(lanes),
+            false,
+            Some(2),
+        );
+        assert_bitwise(
+            &alone,
+            &run.unwrap(),
+            &format!("static_block_lu, {lanes} lanes"),
+        );
+    }
+    let path = network_inputs("static_grouped_dense", &r, json!({"dense_lu": {}}), true);
+    let (dense, _) = try_run_batches(
+        &path,
+        &scratch(&["static_grouped", "dense"]),
+        1,
+        Some(1),
+        false,
+    );
+    let d = largest_relative_difference(&alone, &dense.unwrap());
+    assert!(d < 1e-9, "grouped, against dense_lu: {d}");
+}
+
+#[test]
+fn static_block_lu_theta_at_zero_skips_the_jacobian() {
+    let run_theta = |theta, solver, name: &str| {
+        let path = network_inputs(name, &[0.3, 0.7], json!(solver), false);
+        let mut rc: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let leaf = &mut rc["schedule"]["sequence"][0];
+        leaf["alg"] = json!("Theta");
+        leaf["theta"] = json!(theta);
+        leaf["dt"] = json!(0.25);
+        leaf.as_object_mut().unwrap().remove("control");
+        std::fs::write(&path, serde_json::to_vec(&rc).unwrap()).unwrap();
+        run(&path, &scratch(&[name, "plan"]))
+    };
+
+    let (statik, spec) = run_theta(0.0, "static_block_lu", "theta_zero_static");
+    let leaf = &spec.schedule.leaves[0];
+    assert!(leaf.static_pattern.is_none());
+    assert!(leaf
+        .take_work(leaf.dofs.len())
+        .unwrap()
+        .imp()
+        .unwrap()
+        .jac
+        .data()
+        .is_empty());
+    let (dense, _) = run_theta(0.0, "dense_lu", "theta_zero_dense");
+    assert_bitwise(&statik, &dense, "Theta at zero");
+
+    let (statik, spec) = run_theta(0.5, "static_block_lu", "theta_half_static");
+    let leaf = &spec.schedule.leaves[0];
+    let pattern = leaf.static_pattern.as_ref().unwrap();
+    let mut work = leaf.take_work(leaf.dofs.len()).unwrap();
+    assert_eq!(work.imp().unwrap().jac.data().len(), 2 * pattern.len());
+    let (dense, _) = run_theta(0.5, "dense_lu", "theta_half_dense");
+    assert!(largest_relative_difference(&statik, &dense) < 1.0e-10);
+}
+
+/// D246: `static_block_lu` needs `block_diagonal` storage and a recorded
+/// elimination order, and factors a leaf's W only, not a solve node's.
+#[test]
+fn static_block_lu_refusals() {
+    let r = lockstep_rates(4);
+    let path = network_inputs(
+        "static_options",
+        &r,
+        json!({"static_block_lu": {"pivot": true}}),
+        false,
+    );
+    let dir = scratch(&["static_options"]);
+    let _ = std::fs::remove_dir_all(&dir);
+    // The run-config schema refuses an option.
+    assert!(plan(&path, &Options::default(), &AstDiffBands).is_err());
+}

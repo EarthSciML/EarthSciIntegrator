@@ -394,8 +394,12 @@ pub struct LeafSpec<T: Scalar> {
     /// The leaf's mixed-shape cell blocks (D179).
     pub cell_layout: Option<Arc<CellBlockLayout>>,
     pub block_reduction: Option<Arc<earthsci_integrator_solvers::reduction::BlockReduction>>,
+    /// `static_block_lu`'s pattern and elimination order of the leaf's
+    /// blocks (D246); `None` for the other solvers.
+    pub static_pattern: Option<Arc<earthsci_integrator_solvers::static_block::StaticBlockPattern>>,
     pub alg: String,
     pub method: LeafMethod,
+    pub(crate) ros_end_value: bool,
     pub dt_mode: DtMode,
     /// Tolerances over the leaf's state vector.
     pub tol: Tolerances,
@@ -1330,6 +1334,7 @@ impl<T: Scalar> LeafSpec<T> {
         u: &mut [T],
         s: Accepted,
         sample: &mut Option<&mut StopSample<'_, T>>,
+        sw: Option<&crate::switching::Switched<'_, '_, T>>,
     ) -> Result<(), Error> {
         let (w, fsal) = lw;
         let Accepted {
@@ -1341,10 +1346,20 @@ impl<T: Scalar> LeafSpec<T> {
         } = s;
         let skipped = tk1.is_none();
         if call.record_stages {
+            let p = self.params(call.p, pbuf, h, call);
+            // A leaf with switching surfaces: the step's parameters with the
+            // shifts of the mode it was taken in, which the adjoint's
+            // products hold (spec/methods.md §16.7, D254).
+            let p = match sw {
+                Some(sw) => sw
+                    .held_parameters(p)
+                    .map_err(|e| Error::Unimplemented(format!("leaf {}: {e}", self.id)))?,
+                None => p.to_vec(),
+            };
             out.stage_data.push(StepData {
                 t,
                 h,
-                p: self.params(call.p, pbuf, h, call).to_vec(),
+                p,
                 y: if skipped { Vec::new() } else { w.y().to_vec() },
                 k: if skipped { Vec::new() } else { w.k().to_vec() },
                 clip: clip.clone(),
@@ -1621,6 +1636,33 @@ impl<T: Scalar> LeafSpec<T> {
         Ok(out)
     }
 
+    /// A `static_block_lu` workspace (D246) for a state of length `n`, made
+    /// by `make` from the leaf's block count over that state and its block
+    /// pattern.
+    fn static_workspace<W>(
+        &self,
+        n: usize,
+        make: impl FnOnce(
+            usize,
+            Arc<earthsci_integrator_solvers::static_block::StaticBlockPattern>,
+        ) -> W,
+    ) -> Result<W, Error> {
+        let pattern = self.static_pattern.clone().ok_or_else(|| {
+            Error::Config(format!(
+                "leaf {}: static_block_lu without its block pattern (D246)",
+                self.id
+            ))
+        })?;
+        let width = pattern.size();
+        if width == 0 || !n.is_multiple_of(width) {
+            return Err(Error::Config(format!(
+                "leaf {}: static_block_lu's blocks of {width} do not divide its state of {n}",
+                self.id
+            )));
+        }
+        Ok(make(n / width, pattern))
+    }
+
     /// A workspace for a state of length `n`: a pooled one, or a new one.
     ///
     /// A workspace carries nothing from one invocation to the next: every
@@ -1648,6 +1690,8 @@ impl<T: Scalar> LeafSpec<T> {
                     LeafMethod::Ros(m, ls) => MethodWork::Ros(Box::new({
                         let mut w = match (&self.column_layout, &self.cell_layout, ls) {
                             (Some(layout), _, _) => m.banded_workspace(layout.clone()),
+                            (None, None, LinsolveKind::StaticBlockLu) => self
+                                .static_workspace(n, |nc, p| m.static_block_workspace(n, nc, p))?,
                             (None, Some(layout), LinsolveKind::SparseBlockLu) => {
                                 m.sparse_block_workspace(layout.clone())
                             }
@@ -1674,6 +1718,13 @@ impl<T: Scalar> LeafSpec<T> {
                         let mut w =
                             match (&self.column_layout, &self.cell_layout, compact_pattern, ls) {
                                 (Some(layout), _, _, _) => m.banded_workspace(layout.clone()),
+                                (None, None, _, LinsolveKind::StaticBlockLu)
+                                    if m.w_gamma().is_some() =>
+                                {
+                                    self.static_workspace(n, |nc, p| {
+                                        m.static_block_workspace(n, nc, p)
+                                    })?
+                                }
                                 (None, Some(layout), _, LinsolveKind::SparseBlockLu) => {
                                     m.sparse_block_workspace(layout.clone())
                                 }
@@ -1749,12 +1800,6 @@ impl<T: Scalar> LeafSpec<T> {
         } else {
             None
         };
-        if sw.is_some() && call.record_stages {
-            return Err(Error::Unimplemented(format!(
-                "leaf {}: the adjoint of a leaf with switching surfaces (spec/methods.md §16.7)",
-                self.id
-            )));
-        }
         let sw = sw.as_ref();
         let mut out = LeafOutcome {
             steps: Vec::new(),
@@ -1903,8 +1948,18 @@ impl<T: Scalar> LeafSpec<T> {
                             |e: &[f64], un: &[T], unew: &[T]| self.error_norm_noting(e, un, unew);
                         let norm: Option<&mut NormFn<'_, T>> =
                             if want_err { Some(&mut norm) } else { None };
-                        let out =
-                            m.step(w, &mut f, &mut jac, ft, u, t, h, reuse.map(|_| fsal), norm);
+                        let out = m.step_with_end_value(
+                            w,
+                            &mut f,
+                            &mut jac,
+                            ft,
+                            u,
+                            t,
+                            h,
+                            reuse.map(|_| fsal),
+                            norm,
+                            self.ros_end_value,
+                        );
                         (out, reused)
                     };
                     let (mut o, reused) = step(w, true);
@@ -2069,6 +2124,7 @@ impl<T: Scalar> LeafSpec<T> {
                     u,
                     step,
                     &mut sample,
+                    sw,
                 )?;
                 held.borrow_mut().commit();
                 after_step(&mut cache, &mut mon, u, (t, tnew, h))?;
@@ -2219,6 +2275,7 @@ impl<T: Scalar> LeafSpec<T> {
                     u,
                     step,
                     &mut sample,
+                    sw,
                 )?;
                 after_step(&mut cache, &mut mon, u, (t, tnew, h))?;
                 t = tnew;
@@ -2330,6 +2387,7 @@ impl<T: Scalar> LeafSpec<T> {
                 u,
                 step,
                 &mut sample,
+                sw,
             )?;
             held.borrow_mut().commit();
             after_step(&mut cache, &mut mon, u, (t, tnew, h))?;

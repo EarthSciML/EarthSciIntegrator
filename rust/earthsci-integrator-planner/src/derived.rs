@@ -487,9 +487,9 @@ pub fn reference_arguments(info: &ModelInfo, t: &Term) -> BTreeSet<String> {
 
 /// The variables term `t` reads as operator-reference arguments (§5.2.2,
 /// D105): every name of [`reference_arguments`] that is an observed or a
-/// parameter with a declared shape that has a dimension on a horizontal or
-/// the vertical axis or on a declared face set. (A dimension on any other
-/// index set reaches nothing, §5.2.3, so an array with only such
+/// data-fed parameter (D253) with a declared shape that has a dimension on
+/// a horizontal axis, the vertical axis, or a declared face set. (A dimension
+/// on any other index set reaches nothing, §5.2.3, so an array with only such
 /// dimensions is never differentiated.)
 pub fn argument_variables(
     info: &ModelInfo,
@@ -499,7 +499,7 @@ pub fn argument_variables(
     reference_arguments(info, t)
         .into_iter()
         .filter(|s| {
-            (info.is_observed(s) || info.is_parameter(s))
+            (info.is_observed(s) || info.is_data_fed_parameter(s))
                 && !info.held.contains(s)
                 && info.array_shapes.get(s).is_some_and(|sh| {
                     sh.iter()
@@ -510,9 +510,9 @@ pub fn argument_variables(
 }
 
 /// The parameters behind term `t`'s observed argument variables (§5.2.2,
-/// D227): every parameter with a declared shape that has a dimension on a
-/// horizontal or the vertical axis or on a declared face set, that the
-/// definition of an observed of `args` (the term's
+/// D227): every data-fed parameter (D253) with a declared shape that has a
+/// dimension on a horizontal axis, the vertical axis, or a declared face
+/// set, that the definition of an observed of `args` (the term's
 /// [`argument_variables`]) reads, directly or through other observeds'
 /// definitions (a held observed's is not followed). The argument probe
 /// makes an observed argument a state and drops its definition, so what
@@ -535,7 +535,7 @@ pub fn behind_variables(
             continue;
         };
         for n in info.names_in(def) {
-            if info.is_parameter(&n)
+            if info.is_data_fed_parameter(&n)
                 && !info.held.contains(&n)
                 && info.array_shapes.get(&n).is_some_and(|sh| {
                     sh.iter()
@@ -749,16 +749,16 @@ pub fn jacobian_document(sv: &SysView, entries: &[JacEntry]) -> Result<Value> {
 /// §6.6: EarthSciASTDiff's `vjp` product on the parameters axis of the view
 /// `sv` (a residual or frozen residual document), written as §6.2 writes
 /// the Jacobian document (no `ic` equations, every state a `default`), and
-/// its inputs and outputs for the plan entry (`lam`, `vjp`).
+/// its inputs and outputs for the plan entry (`lam`, `vjp`). Built from the
+/// view (`vjp_document_view`), as Julia's `vjp_document(flat; wrt =
+/// :parameters, parameters)` builds it, so that both planners write the
+/// same document: the reverse sweep through the observed graph, with use
+/// nodes for operator references.
 pub fn parameter_product(sv: &SysView) -> Result<(Value, Value)> {
     let msg =
         |e: earthsci_astdiff::BandError| PlanError::Internal(format!("vjp_document: {}", e.0));
-    let entries =
-        earthsci_astdiff::jacobian_bands_view(sv, earthsci_astdiff::Wrt::Parameters, None)
-            .map_err(msg)?;
-    let (mut doc, io) = earthsci_astdiff::vjp_document(
+    let (mut doc, io) = earthsci_astdiff::vjp_document_view(
         sv,
-        &entries,
         earthsci_astdiff::Wrt::Parameters,
         &earthsci_astdiff::ProductOptions::default(),
     )
@@ -793,21 +793,12 @@ pub fn hvp_product(
         Some(ps) if wrt.1 == earthsci_astdiff::Wrt::Parameters => sv.with_parameters(Some(ps)),
         _ => sv,
     };
-    // The second-order bands name the flattened view's variables, as
-    // Julia's `hvp_document(flat)` does (EarthSciASTDiff#95).
-    let entries = earthsci_astdiff::jacobian_bands2_view(&sv, wrt, None).map_err(|e| e.0)?;
-    hvp_product_view(&sv, &entries, wrt, stages)
-}
-
-fn hvp_product_view(
-    sv: &earthsci_astdiff::SysView,
-    entries: &[earthsci_astdiff::JacEntry2],
-    wrt: (earthsci_astdiff::Wrt, earthsci_astdiff::Wrt),
-    stages: usize,
-) -> std::result::Result<(Value, Value), String> {
-    let (mut out, io) = earthsci_astdiff::hvp_document(
-        sv,
-        entries,
+    // Built from the view, as Julia's `hvp_document(flat; parameters)`
+    // builds it: the reverse contraction needs no second-order bands, and
+    // EarthSciASTDiff composes them itself only through an active
+    // recurrence.
+    let (mut out, io) = earthsci_astdiff::hvp_document_view(
+        &sv,
         wrt,
         stages,
         earthsci_astdiff::HvpForm::Contract,

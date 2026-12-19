@@ -316,7 +316,7 @@ function ic_reads(flat::EarthSciAST.FlattenedSystem, fed)
 end
 
 """
-    without_ic(flat, full) -> (FlattenedSystem, u0)
+    without_ic(flat, full; source = nothing) -> (input, u0)
 
 `flat` without its `ic` equations, for a build whose program is used but whose
 initial state is not (EarthSciAST's `rhs_program` cannot yet rebuild an `ic`
@@ -328,12 +328,23 @@ such state is set to one by its name, which sets every element of an array.
 The value is a placeholder that nothing reads: the caller takes the initial
 state from `full` and evaluates the program only at states it passes. One
 rather than zero only so that, were it ever evaluated there, a term dividing
-by the state would not be infinite.
+by the state would not be infinite. For a derived document with projection
+pushdown enabled, remove the equations from its unflattened source (a
+[`SelectedSource`](@ref) stays one).
 """
-function without_ic(flat::EarthSciAST.FlattenedSystem, full)
+function without_ic(flat::EarthSciAST.FlattenedSystem, full; source = nothing)
     slotted = Set{String}(first(split(String(k), '[')) for k in keys(full.var_map))
     u0 = Dict{String, Float64}(n => 1.0 for (n, v) in flat.state_variables if v.default === nothing && n in slotted)
-    return EarthSciAST.FlattenedSystem(flat; field_ics = empty(flat.field_ics)), (isempty(u0) ? nothing : u0)
+    selected = source isa SelectedSource
+    doc_source = selected ? source.doc : source
+    input = if doc_source === nothing
+        EarthSciAST.FlattenedSystem(flat; field_ics = empty(flat.field_ics))
+    else
+        doc = EarthSciAST.serialize_esm_file(doc_source)
+        drop_ic!(doc["models"])
+        doc
+    end
+    return (selected ? SelectedSource(input, source.select) : input), (isempty(u0) ? nothing : u0)
 end
 
 """

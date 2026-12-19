@@ -105,9 +105,52 @@ pub fn from_bytes(path: &Path, bytes: Vec<u8>) -> Result<RunConfig> {
     })
 }
 
+/// The planner's optimization passes, which the run config's `passes`
+/// switches (spec/run-config.md §7.6), in the schema's order. They are not
+/// EarthSciAST's optimization passes, which a runtime switches at run time
+/// (spec/operator-interface.md §8.1, D249).
+pub fn planner_passes() -> Vec<String> {
+    let schema: Value = serde_json::from_str(RUN_CONFIG_SCHEMA).expect("run-config schema is JSON");
+    schema
+        .pointer("/properties/passes/properties")
+        .and_then(Value::as_object)
+        .map(|m| m.keys().cloned().collect())
+        .unwrap_or_default()
+}
+
+/// The refusal of a run config whose `passes` names one of EarthSciAST's
+/// optimization passes: those are switched at run time, and the message says
+/// so rather than only that the schema has no such key.
+fn check_passes(value: &Value) -> Result<()> {
+    let Some(passes) = value.get("passes").and_then(Value::as_object) else {
+        return Ok(());
+    };
+    for name in passes.keys() {
+        if earthsci_ast::optimization_passes()
+            .iter()
+            .any(|p| p.name == name)
+        {
+            return Err(refuse(
+                codes::RUN_CONFIG_INVALID,
+                format!("/passes/{}", crate::error::token(name)),
+                format!(
+                    "`{name}` is an optimization pass of EarthSciAST, not of the planner: \
+                     switch it at run time with the runtime's `passes` option (`run_plan \
+                     --passes {name}=off`, spec/operator-interface.md §8.1); the run \
+                     config's `passes` switch the planner's passes: {}",
+                    planner_passes().join(", ")
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Validates a run config against its schema; the refusal points at the
-/// first failing instance location.
+/// first failing instance location. A `passes` key that names one of
+/// EarthSciAST's passes is refused first, saying where it is switched.
 pub fn check_schema(value: &Value) -> Result<()> {
+    check_passes(value)?;
     if let Some(e) = validator().iter_errors(value).next() {
         return Err(refuse(
             codes::RUN_CONFIG_INVALID,
@@ -185,6 +228,32 @@ mod tests {
     fn schema_fixtures() {
         check_dir("run-configs/valid", true);
         check_dir("run-configs/invalid", false);
+    }
+
+    /// A pass of EarthSciAST in the run config's `passes` is refused with a
+    /// message that says where it is switched; the planner's own pass is
+    /// accepted (D249).
+    #[test]
+    fn run_config_passes_are_the_planners() {
+        assert!(planner_passes().contains(&"kept_observeds".to_string()));
+        let mut config = json!({
+            "esm_integrator": SPEC_VERSION,
+            "model": "model.esm",
+            "schedule": {"sequence": [{"leaf": "physics", "alg": "Theta", "theta": 0.5}]},
+            "passes": {"kept_observeds": false}
+        });
+        check_schema(&config).unwrap();
+        config["passes"] = json!({"fuse": false});
+        let error = check_schema(&config).unwrap_err();
+        let PlanError::Refused(r) = &error else {
+            panic!("{error}")
+        };
+        assert_eq!(
+            (r.code, r.pointer.as_str()),
+            (codes::RUN_CONFIG_INVALID, "/passes/fuse")
+        );
+        assert!(r.message.contains("at run time"), "{}", r.message);
+        assert!(r.message.contains("kept_observeds"), "{}", r.message);
     }
 
     #[test]

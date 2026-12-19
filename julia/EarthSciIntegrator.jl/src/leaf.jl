@@ -79,24 +79,24 @@ step's parameters `p`. `adaptive` sets the stages and the Newton mode;
 `estimate` whether the error estimate is formed (not on a location step,
 spec/methods.md §16.6).
 """
-function method_step(leaf::LeafNode, f!, p, u, t, h, k1, adaptive::Bool, hist = nothing, sw = nothing; estimate::Bool = adaptive, workspace = nothing)
+function method_step(leaf::LeafNode, f!, p, u, t, h, k1, adaptive::Bool, hist = nothing, sw = nothing; estimate::Bool = adaptive, workspace = nothing, end_value::Bool = true)
     m = leaf.method
     m isa RosenbrockMethod &&
-        return rosenbrock_step(m, rosenbrock_context(leaf, sw), u, p, t, h, k1, adaptive, leaf.tol; ψ = leaf.ψ, estimate, workspace)
+        return rosenbrock_step(m, rosenbrock_context(leaf, sw), u, p, t, h, k1, adaptive, leaf.tol; ψ = leaf.ψ, estimate, workspace, end_value)
     m isa SDIRKMethod && return sdirk_step(m, implicit_context(leaf, sw), u, p, t, h, adaptive, hist; ψ = leaf.ψ, estimate)
     m isa Union{ThetaMethod, IMEXEulerMethod} && return one_stage_step(m, implicit_context(leaf, sw), u, p, t, h; ψ = leaf.ψ)
-    m isa ShuOsherERK && return erk_step(m, f!, u, t, h, k1, adaptive, leaf.tol; ψ = leaf.ψ, estimate, workspace)
-    return erk_step(m, f!, u, t, h, k1, adaptive, leaf.tol; ψ = leaf.ψ, estimate)
+    m isa ShuOsherERK && return erk_step(m, f!, u, t, h, k1, adaptive, leaf.tol; ψ = leaf.ψ, estimate, workspace, end_value)
+    return erk_step(m, f!, u, t, h, k1, adaptive, leaf.tol; ψ = leaf.ψ, estimate, end_value)
 end
 
 # The switched operator and linear solver are fixed across attempts in a leaf.
-function forward_attempt(ctx, leaf, fsw, p, u, t, h, k1, adaptive, hist, sw, estimate, workspace)
+function forward_attempt(ctx, leaf, fsw, p, u, t, h, k1, adaptive, hist, sw, estimate, workspace, end_value::Bool = true)
     prev = set_step_start!(t)
     try
         if ctx isa RosenbrockContext
-            return rosenbrock_step(leaf.method, ctx, u, p, t, h, k1, adaptive, leaf.tol; ψ = leaf.ψ, estimate, workspace)
+            return rosenbrock_step(leaf.method, ctx, u, p, t, h, k1, adaptive, leaf.tol; ψ = leaf.ψ, estimate, workspace, end_value)
         end
-        return method_step(leaf, fsw(p), p, u, t, h, k1, adaptive, hist, sw; estimate, workspace)
+        return method_step(leaf, fsw(p), p, u, t, h, k1, adaptive, hist, sw; estimate, workspace, end_value)
     finally
         set_step_start!(prev)
     end
@@ -141,7 +141,19 @@ function sw_begin!(sw::SwitchState, u, p, ta, Δ)
 end
 
 """
-    leaf_forward(leaf, cs, u, p, ta, tb, path, Δmacro, stops) -> LeafOutcome
+    needs_end_value(leaf, isroot) -> Bool
+
+Whether a step of `leaf` evaluates the end-of-step value f(u_{n+1}, tₙ + h)
+of a first-same-as-last method (spec/methods.md §3.3, D263): not on a leaf
+that takes exactly one step per invocation (`dt: "step"` or `"accumulated"`)
+and is not the schedule's root, the only leaf given interior stops. Such a
+leaf never takes a second step in an invocation and forms no error estimate,
+so nothing reads the value. A property of the plan, fixed when it is loaded.
+"""
+needs_end_value(leaf::LeafNode, isroot::Bool) = isroot || !(leaf.dt === :step || leaf.dt === :accumulated)
+
+"""
+    leaf_forward(leaf, cs, u, p, ta, tb, path, Δmacro, stops; sample, end_value) -> LeafOutcome
 
 Advance `leaf` over `[ta, tb]` from `u` with its controller (state `cs`,
 persistent across invocations). `stops` are the stops inside the interval,
@@ -150,21 +162,21 @@ sorted, ending with `tb` (spec/methods.md §10). `p` already has the `node` and
 """
 function leaf_forward(
         leaf::LeafNode, cs::ControllerState, u0::Vector{Float64}, p, ta::Float64, tb::Float64,
-        path::String, Δmacro::Float64, stops::Vector{Float64}; sample = nothing
+        path::String, Δmacro::Float64, stops::Vector{Float64}; sample = nothing, end_value::Bool = true
     )
     held = any(holds, leaf.ops.ops)
     function advance(workspace)
-        integrate() = _leaf_forward(leaf, cs, u0, p, ta, tb, path, Δmacro, stops, held, workspace, sample)
+        integrate() = _leaf_forward(leaf, cs, u0, p, ta, tb, path, Δmacro, stops, held, workspace, sample, end_value)
         return held ? with_held_inputs(integrate) : integrate()
     end
     m = leaf.method
-    if m isa ShuOsherERK || (m isa RosenbrockMethod && leaf.linsolve.kind === :block_lu && structure(leaf.ops) isa Union{BlockDiagonalStructure, CellBlockStructure} && eltype(p) === Float64)
+    if m isa ShuOsherERK || (m isa RosenbrockMethod && leaf.linsolve.kind in (:block_lu, :static_block_lu) && structure(leaf.ops) isa Union{BlockDiagonalStructure, CellBlockStructure} && eltype(p) === Float64)
         return with_workspace(advance, m)
     end
     return advance(nothing)
 end
 
-function _leaf_forward(leaf, cs, u0, p, ta, tb, path, Δmacro, stops, held, workspace, sample)
+function _leaf_forward(leaf, cs, u0, p, ta, tb, path, Δmacro, stops, held, workspace, sample, end_value::Bool = true)
     tab = leaf.tab
     adaptive = is_adaptive(leaf)
     cc = tab.controller
@@ -298,7 +310,7 @@ function _leaf_forward(leaf, cs, u0, p, ta, tb, path, Δmacro, stops, held, work
         k1 = (reuse_stage && fsal !== nothing && (!leaf_bound || fsal_h == h)) ? fsal : nothing
         freeze!(leaf.ops, u, pp, t, h)
         begin_attempt!(leaf.tol)
-        res = forward_attempt(ctx, leaf, fsw, pp, u, t, h, k1, adaptive, hist, sw, adaptive, workspace)
+        res = forward_attempt(ctx, leaf, fsw, pp, u, t, h, k1, adaptive, hist, sw, adaptive, workspace, end_value)
         nf += res.nf
         # A shard unit's re-sharding signal (spec/partitioning.md §6.2): the
         # ratios of the attempt's error estimate, when it has a finite one.
@@ -343,7 +355,7 @@ function _leaf_forward(leaf, cs, u0, p, ta, tb, path, Δmacro, stops, held, work
                             kx = (reuse_stage && fsal !== nothing && (!leaf_bound || fsal_h == x)) ? fsal : nothing
                             px = pstep(x)
                             held && freeze!(leaf.ops, u, px, t, x)
-                            r = forward_attempt(ctx, leaf, fsw, px, u, t, x, kx, adaptive, hist, sw, false, workspace)
+                            r = forward_attempt(ctx, leaf, fsw, px, u, t, x, kx, adaptive, hist, sw, false, workspace, end_value)
                             nf += r.nf
                             r.newton_fail || r.singular ? nothing : r.u
                         end
@@ -442,15 +454,16 @@ function _leaf_replay(leaf, u0, p, rec, stops, held; states, visit, qacc, qheld)
     u = copy(u0)
     clipmap = Dict(rec.clips)
     # Switching surfaces (spec/methods.md §16): the forward run's mode
-    # decisions, taken again at the same states. The adjoint and the
-    # frozen-tape tangent of a leaf with switching surfaces are not
-    # implemented (§16.7).
+    # decisions, taken again at the same states (their primal values, under
+    # a tangent). On the frozen tape a located step is a recorded step, so
+    # the adjoint and the tangent hold each step's mode (§16.7, D254): the
+    # adjoint's steps record the parameters with the mode's shifts, and a
+    # sliding step, which combines both sides, is refused.
     sw = leaf_switching(leaf, p)
+    differentiating = states !== nothing || !(eltype(u) <: Float64 && eltype(p) <: Float64)
+    _primal(x) = eltype(x) <: Float64 ? x : map(primal, x)
     if sw !== nothing
-        (states === nothing && eltype(u) === Float64 && eltype(p) === Float64) || throw(
-            UnsupportedError("leaf $(leaf.id): the adjoint and tangent of a leaf with switching surfaces (spec/methods.md §16.7)")
-        )
-        mon = sw_begin!(sw, u, p, rec.t, rec.dt)
+        mon = sw_begin!(sw, _primal(u), _primal(p), rec.t, rec.dt)
     end
     swops = sw === nothing ? leaf.ops : Switched(leaf.ops, sw)
     lb = filter(b -> b.second === :leaf, leaf.bindings)
@@ -469,7 +482,12 @@ function _leaf_replay(leaf, u0, p, rec, stops, held; states, visit, qacc, qheld)
         pp = apply_bindings(p, lb, h, 0.0, 0.0)
         mask = get(clipmap, n - 1, nothing)    # 0-based clipped DOFs of this step
         tk1 = (reuse_stage && tk1_next !== nothing && (!leaf_bound || hprev == h)) ? tk1_next : t
-        states === nothing || push!(states, (copy(u), t, h, pp, mask, tnew, tk1))
+        if sw !== nothing && differentiating
+            px = held_parameters(sw, _primal(pp))
+            states === nothing || push!(states, (copy(u), t, h, px, mask, tnew, tk1))
+        else
+            states === nothing || push!(states, (copy(u), t, h, pp, mask, tnew, tk1))
+        end
         if isstop && h < eps(abs(t))
             tk1_next = nothing
         else
@@ -487,7 +505,7 @@ function _leaf_replay(leaf, u0, p, rec, stops, held; states, visit, qacc, qheld)
             hprev = h
         end
         if sw !== nothing
-            mon, changed = sw_after_step!(sw, mon, u, p, t, tnew, h)
+            mon, changed = sw_after_step!(sw, mon, _primal(u), _primal(p), t, tnew, h)
             changed && (tk1_next = nothing)
         end
         visit === nothing || visit(tnew, u)
@@ -559,7 +577,7 @@ function _leaf_step(leaf::LeafNode, u, p, t, h, mask, tk1, withq::Bool, sw = not
         else
             ops = sw === nothing ? leaf.ops : Switched(leaf.ops, sw)
             f! = (out, x, τ) -> eval_rhs!(out, ops, x, p, τ)
-            erk_step(leaf.method, f!, u, t, h, nothing, false, nothing; tk1, ψ)
+            erk_step(leaf.method, f!, u, t, h, nothing, false, nothing; tk1, ψ, end_value = false)
         end
         (r.newton_fail || r.singular) &&
             throw(ReplayMismatchError("the implicit solve fails on replay of the step at t = $t, h = $h of leaf $(leaf.id)"))
@@ -583,28 +601,29 @@ The adjoint of [`leaf_step`](@ref): the clip mask first (spec/adjoint.md §5.7),
 then the method's adjoint step. A skipped (sub-eps) stop step is the identity.
 The adjoint step re-evaluates the step's stages with `t` as the step's start,
 so they take the forcing buffers the forward step took (spec/operator-interface.md
-§8.4.1, D88; [`with_step_start`](@ref)).
+§8.4.1, D88; [`with_step_start`](@ref)). For switching replay, `np` is the
+number of parameters before the recorded shifts in `p`.
 """
-function leaf_step_adjoint(leaf::LeafNode, u, p, t, h, mask, λ, skipped::Bool = false, tk1 = t)
-    return with_step_start(() -> _leaf_step_adjoint(leaf, u, p, t, h, mask, λ, skipped, tk1), t)
+function leaf_step_adjoint(leaf::LeafNode, u, p, t, h, mask, λ, skipped::Bool = false, tk1 = t; np = length(p))
+    return with_step_start(() -> _leaf_step_adjoint(leaf, u, p, t, h, mask, λ, skipped, tk1, np), t)
 end
 
-function _leaf_step_adjoint(leaf::LeafNode, u, p, t, h, mask, λ, skipped::Bool, tk1)
+function _leaf_step_adjoint(leaf::LeafNode, u, p, t, h, mask, λ, skipped::Bool, tk1, np)
     if mask !== nothing
         λ = copy(λ)
         for i in mask
             λ[i + 1] = 0.0
         end
     end
-    skipped && return copy(λ), zeros(length(p))
+    skipped && return copy(λ), zeros(np)
     λn, p̄, _ = if leaf.method isa RosenbrockMethod
-        rosenbrock_adjoint_step(leaf.method, rosenbrock_context(leaf), u, p, t, h, λ; tk1, ψ = leaf.ψ)
+        rosenbrock_adjoint_step(leaf.method, rosenbrock_context(leaf), u, p, t, h, λ; tk1, ψ = leaf.ψ, np)
     elseif leaf.method isa SDIRKMethod
-        sdirk_adjoint_step(leaf.method, implicit_context(leaf), u, p, t, h, λ; ψ = leaf.ψ, adaptive = is_adaptive(leaf))
+        sdirk_adjoint_step(leaf.method, implicit_context(leaf), u, p, t, h, λ; ψ = leaf.ψ, adaptive = is_adaptive(leaf), np)
     elseif leaf.method isa ImplicitMethod
-        one_stage_adjoint(leaf.method, implicit_context(leaf), u, p, t, h, λ; ψ = leaf.ψ)
+        one_stage_adjoint(leaf.method, implicit_context(leaf), u, p, t, h, λ; ψ = leaf.ψ, np)
     else
-        erk_adjoint_step(leaf.method, leaf.ops, u, p, t, h, λ; tk1, ψ = leaf.ψ)
+        erk_adjoint_step(leaf.method, leaf.ops, u, p, t, h, λ; tk1, ψ = leaf.ψ, np)
     end
     return λn, p̄
 end

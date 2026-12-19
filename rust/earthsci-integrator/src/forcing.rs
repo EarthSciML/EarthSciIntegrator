@@ -23,7 +23,7 @@
 use earthsci_ast::esio_provider::{providers_from_document_with, DocumentProviderOptions};
 use earthsci_ast::provider::{DataProvider, ForcingBuffer, RefreshExecutor};
 use earthsci_ast::{forcing_from_sample, ForcingSet, ForcingSlot};
-use earthsci_integrator_planner::numeric::{esm_problem_unset_initial, Forcing, Program};
+use earthsci_integrator_planner::numeric::{Forcing, Program};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -457,6 +457,19 @@ pub struct DataOptions {
     /// the right-hand sides are evaluated, not what they are (results agree
     /// with `native` to the XLA emitter's tolerance, not bit for bit).
     pub compiler: Option<earthsci_ast::Compiler>,
+    /// EarthSciAST's optimization-pass switches (its `PassSwitches`;
+    /// esm-libraries-spec §2.5.14), set on every Problem the runtime builds
+    /// from the plan: each derived document, the documents built for an
+    /// initial state, and so every program built from them (D249). The
+    /// default runs every pass at EarthSciAST's default, which is what a
+    /// plan's results are defined with. A backend pass changes no result; a
+    /// document pass that may change the last bits makes the run a
+    /// measuring run ([`crate::passes::PassSummary::measuring`]). Names are
+    /// this binding's (`PassSwitches::parse` refuses another's); a load
+    /// refuses a switched pass of a backend `compiler` does not use
+    /// ([`crate::passes::check`]). Not the planner's passes, which the run
+    /// config switches (spec/run-config.md §7.6).
+    pub passes: earthsci_ast::PassSwitches,
 }
 
 /// One data-fed parameter of the plan's `forcing` (spec/plan.md §3).
@@ -985,40 +998,47 @@ impl ModelData {
 
     /// EarthSciAST's Problem of the model over `tspan` with the providers of
     /// `names` (§8.4.2 item 3, §8.4.5), as EarthSciAST's own solve of the
-    /// model builds it.
+    /// model builds it, with the pass switches of `opts` (D249).
     pub fn problem(
         &self,
         names: &BTreeMap<String, PlanForcing>,
         tspan: (f64, f64),
         opts: &DataOptions,
     ) -> Result<earthsci_ast::EsmProblem, String> {
-        earthsci_ast::esm_problem(
-            earthsci_ast::ProblemInput::File(&self.file),
-            tspan,
-            self.problem_options(names, tspan, opts)?,
-        )
-        .map_err(|e| format!("EarthSciAST esm_problem of the model: {e}"))
+        crate::passes::Builds::new(opts)
+            .problem(
+                "model data",
+                earthsci_ast::ProblemInput::File(&self.file),
+                tspan,
+                || self.problem_options(names, tspan, opts),
+                None,
+            )
+            .map_err(|e| format!("EarthSciAST esm_problem of the model: {e}"))
     }
 
     /// EarthSciAST's problem of a derived document of the plan (`doc`, at
     /// `path`) with the model's providers: the initial state with data
     /// (§8.4.5). Every derived document holds the model's `ic` equations
     /// (spec/plan.md §6.1.2) and builds, where the model may not (an
-    /// implicit equation a native compile refuses, D140).
-    pub fn derived_problem(
+    /// implicit equation a native compile refuses, D140). Built by the
+    /// plan's `builds`, with its pass switches (D249).
+    pub(crate) fn derived_problem(
         &self,
         path: &Path,
         names: &BTreeMap<String, PlanForcing>,
         tspan: (f64, f64),
         opts: &DataOptions,
+        builds: &crate::passes::Builds,
     ) -> Result<earthsci_ast::EsmProblem, String> {
-        esm_problem_unset_initial(
-            earthsci_ast::ProblemInput::Path(path),
-            tspan,
-            || self.problem_options(names, tspan, opts),
-            f64::NAN,
-        )
-        .map_err(|e| format!("EarthSciAST esm_problem of {}: {e}", path.display()))
+        builds
+            .problem(
+                "initial state",
+                earthsci_ast::ProblemInput::Path(path),
+                tspan,
+                || self.problem_options(names, tspan, opts),
+                Some(f64::NAN),
+            )
+            .map_err(|e| format!("EarthSciAST esm_problem of {}: {e}", path.display()))
     }
 
     /// Whether an `ic` equation of the model reads one of `names`, directly

@@ -244,6 +244,22 @@ impl Rosenbrock {
         )
     }
 
+    /// A workspace for `static_block_lu` (D246): `ncells` blocks of
+    /// `pattern` in `block_diagonal` storage over a state of length `n`.
+    pub fn static_block_workspace<T: Scalar>(
+        &self,
+        n: usize,
+        ncells: usize,
+        pattern: Arc<crate::static_block::StaticBlockPattern>,
+    ) -> RosWork<T> {
+        assert_eq!(ncells * pattern.size(), n);
+        self.workspace_with_matrices(
+            n,
+            MatrixStorage::static_block(ncells, pattern.clone()),
+            LinearSolver::static_block(ncells, pattern),
+        )
+    }
+
     fn workspace_with_matrices<T: Scalar>(
         &self,
         n: usize,
@@ -259,7 +275,7 @@ impl Rosenbrock {
             f1: vec![T::zero(); n],
             r: vec![T::zero(); n],
             ft: vec![T::zero(); n],
-            w: jac.clone(),
+            w: (!matches!(jac, MatrixStorage::StaticBlock { .. })).then(|| jac.clone()),
             jac,
             lu,
             unew: vec![T::zero(); n],
@@ -403,12 +419,8 @@ impl Rosenbrock {
         let dtgamma = h * self.w_gamma();
         let sigma = 1.0 / dtgamma;
         crate::counters::factored();
-        w.w.shifted_negation_masked(&w.jac, T::from_f64(sigma), w.mass.as_deref());
-        if w.lu.factor(&w.w) {
-            Some(sigma)
-        } else {
-            None
-        }
+        w.lu.factor_shifted(&w.jac, w.w.as_mut(), T::from_f64(sigma), w.mass.as_deref())
+            .then_some(sigma)
     }
 
     /// Takes one step of size `h` from `(un, t)`.
@@ -434,6 +446,26 @@ impl Rosenbrock {
         h: f64,
         f0: Option<&[T]>,
         norm: Option<&mut NormFn<'_, T>>,
+    ) -> RosOutcome {
+        self.step_with_end_value(w, f, jac, ft, un, t, h, f0, norm, true)
+    }
+
+    /// Like [`Self::step`], with control of Rosenbrock23's endpoint evaluation.
+    /// Pass `false` when no later step will reuse the endpoint. An error norm
+    /// still requires the evaluation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_with_end_value<T: Scalar>(
+        &self,
+        w: &mut RosWork<T>,
+        f: &mut RhsFn<'_, T>,
+        jac: &mut JacFn<'_, T>,
+        ft: Option<&mut RhsFn<'_, T>>,
+        un: &[T],
+        t: f64,
+        h: f64,
+        f0: Option<&[T]>,
+        norm: Option<&mut NormFn<'_, T>>,
+        end_value: bool,
     ) -> RosOutcome {
         w.has_fend = false;
         let Some(sigma) = self.factor_w(w, jac, un, t, h) else {
@@ -509,7 +541,11 @@ impl Rosenbrock {
                 for ((u, &up), &k2) in w.unew.iter_mut().zip(un.iter()).zip(w.k[1].iter()) {
                     *u = up + hc * k2;
                 }
-                // f2 = f(u_{n+1}, t + h), the next step's f0 (§3.3).
+                // f2 = f(u_{n+1}, t + h), the next step's f0 (§3.3) and the
+                // error estimate's; not evaluated when neither can use it.
+                if !end_value && norm.is_none() {
+                    return RosOutcome::Done(None);
+                }
                 f(&mut w.fend, &w.unew, t + h);
                 w.nf += 1;
                 w.has_fend = true;
@@ -563,7 +599,7 @@ pub struct RosWork<T> {
     /// `J(u_n, t_n)`.
     pub jac: MatrixStorage<T>,
     /// `σI − J`.
-    w: MatrixStorage<T>,
+    w: Option<MatrixStorage<T>>,
     /// Its factorization.
     pub lu: LinearSolver<T>,
     /// `u_{n+1}`.
@@ -609,6 +645,58 @@ mod tests {
         let (k, w) = (2.0f64, 3.0f64);
         let a = |t: f64| (k * (w * t).sin() - w * (w * t).cos()) / (k * k + w * w);
         (1.0 - a(0.0)) * (-k * t).exp() + a(t)
+    }
+
+    #[test]
+    fn rosenbrock23_step_keeps_its_endpoint_by_default() {
+        let m = Rosenbrock {
+            name: "Rosenbrock23".into(),
+            form: RosForm::Ode23s {
+                d: 1.0 / (2.0 + 2.0_f64.sqrt()),
+                c32: 6.0 + 2.0_f64.sqrt(),
+            },
+            stages: 3,
+            order: 2,
+            embedded_order: Some(3),
+            fsal: true,
+        };
+        let mut w = m
+            .workspace(1, Structure::Dense, LinsolveKind::DenseLu)
+            .unwrap();
+        let u = [1.0];
+        let out = m.step(
+            &mut w,
+            &mut forced,
+            &mut forced_jac,
+            Some(&mut forced_ft),
+            &u,
+            0.0,
+            0.125,
+            None,
+            None,
+        );
+        assert_eq!(out, RosOutcome::Done(None));
+        assert!(w.has_fend);
+        assert_eq!(w.nf, 3);
+        let expected = w.unew[0].to_bits();
+
+        w.nf = 0;
+        let out = m.step_with_end_value(
+            &mut w,
+            &mut forced,
+            &mut forced_jac,
+            Some(&mut forced_ft),
+            &u,
+            0.0,
+            0.125,
+            None,
+            None,
+            false,
+        );
+        assert_eq!(out, RosOutcome::Done(None));
+        assert!(!w.has_fend);
+        assert_eq!(w.nf, 2);
+        assert_eq!(w.unew[0].to_bits(), expected);
     }
 
     fn run(m: &Rosenbrock, h: f64) -> f64 {
