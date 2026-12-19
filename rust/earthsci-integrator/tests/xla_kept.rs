@@ -327,3 +327,43 @@ fn xla_step_reads_2d_kept_observeds_with_state_layout_off() {
         same("state_layout on and off", on, off, false);
     }
 }
+
+#[test]
+fn xla_step_with_row_major_kept_observed() {
+    let mut model = model();
+    model["index_sets"] = json!({
+        "x": {"kind": "interval", "size": 2},
+        "y": {"kind": "interval", "size": 3}
+    });
+    model["models"]["P"]["variables"]["a"] = json!({
+        "type": "parameter", "shape": ["x", "y"],
+        "default": [[0.1, 0.2, 0.3], [0.4, 0.5, 0.6]]
+    });
+    model["models"]["P"]["variables"]["k"]["shape"] = json!(["x", "y"]);
+    model["models"]["P"]["equations"][0]["rhs"] = json!({
+        "op": "faq", "args": [], "output_idx": ["i", "j"],
+        "ranges": {"i": {"from": "x"}, "j": {"from": "y"}},
+        "expr": {"op": "exp", "args": [{"op": "index", "args": ["a", "i", "j"]}]}
+    });
+    model["models"]["P"]["equations"][1]["rhs"]["args"][0] =
+        json!({"op": "index", "args": ["k", 2, 1]});
+    model["models"]["V"]["equations"][0]["rhs"]["args"][0] =
+        json!({"op": "index", "args": ["P.k", 1, 3]});
+
+    let (mut plain, _) = load_model("row_major.plain", &model, false, false, Compiler::Xla, "");
+    let (mut kept, pj) = load_model(
+        "row_major.kept",
+        &model,
+        true,
+        true,
+        Compiler::Xla,
+        "state_layout=off",
+    );
+    assert_eq!(pj["kept"], json!(["P.k", "P.m"]));
+    let p = kept.problem.p.clone();
+    let expected = run(&mut plain, StepBackend::Host, &p).unwrap();
+    let replays = host_replays();
+    let actual = run(&mut kept, StepBackend::XlaStep, &p).unwrap();
+    assert_eq!(host_replays(), replays, "a call was replayed on the host");
+    same("row-major kept observed", &expected, &actual, true);
+}

@@ -4989,7 +4989,7 @@ impl PlannedFrozen {
             // switches: one of the plan's builds (D249).
             files
                 .builds
-                .note_program(&format!("{rpath} (frozen observeds)"), &prog);
+                .note_selection(&format!("{rpath} (frozen observeds)"), &prog);
             let mut doc = Document::new(prog, &lf, params, forcing, timeline.clone())
                 .map_err(|e| refuse(name, rpath, e))?;
             doc.label = resid.label.clone();
@@ -7387,16 +7387,18 @@ mod xla_lowering {
                     // (column-major) order unless it is row-major and the
                     // box has two or more non-unit axes.
                     let ordered = frag.col_major() || shape.iter().filter(|&&n| n > 1).count() <= 1;
+                    let row_major_shape =
+                        || (!ordered).then(|| shape.iter().map(|&n| n as i64).collect());
                     // A kept observed (spec/plan.md §6.12): from the kept
                     // document, evaluated in the step program.
                     if let Some(i) = kept.and_then(|k| k.names.iter().position(|n| *n == f)) {
-                        let (ko, n) = kept.expect("found above").blocks[i];
-                        kept_pieces.push((
-                            ko,
-                            n,
-                            off,
-                            (!ordered).then(|| shape.iter().map(|&n| n as i64).collect()),
-                        ));
+                        let (src, len) = kept.expect("found above").blocks[i];
+                        kept_pieces.push(ForcingSlice {
+                            src,
+                            len,
+                            dst: off,
+                            row_major_shape: row_major_shape(),
+                        });
                         continue;
                     }
                     let h = held.filter(|_| arrays);
@@ -7406,8 +7408,7 @@ mod xla_lowering {
                             src: hoffs[i],
                             len,
                             dst: off,
-                            row_major_shape: (!ordered)
-                                .then(|| shape.iter().map(|&n| n as i64).collect()),
+                            row_major_shape: row_major_shape(),
                         });
                         continue;
                     }

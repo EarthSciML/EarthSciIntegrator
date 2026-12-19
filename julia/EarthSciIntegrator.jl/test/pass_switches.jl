@@ -74,31 +74,27 @@ using Test
         @test projection.on && projection.builds == summary.builds >= 2
     end
 
-    @testset "frozen observeds selected after flattening take projection pushdown" begin
+    @testset "projection pushdown on frozen observeds selected after flattening" begin
         # EarthSciAST's projection pushdown rewrites a document before it is
-        # flattened; a relaxation's frozen observeds are selected after, which
-        # EarthSciAST's `select_flat` does inside the build. An EarthSciAST
-        # without it refuses the pass for them.
-        out = mktempdir()
-        ESI.write_plan(ESI.plan(joinpath(PFIX, "box_relax_last", "last.run.json")), out)
-        if ESI.SELECT_FLAT
-            run_on, on = ESI.build_plan_run(out; passes = "projection_pushdown=on")
-            s = pass_summary(on)
-            @test only(r for r in s.passes if r.name == "projection_pushdown").builds == s.builds
-            run_off, _ = ESI.build_plan_run(out)
-            ESI.forward!(run_on)
-            ESI.forward!(run_off)
-            @test run_on.outputs[end][2] == run_off.outputs[end][2]
-        else
-            err = try
-                plan_problem(out; passes = "projection_pushdown=on")
-                nothing
-            catch e
-                e
+        # flattened; a relaxation's frozen observeds are selected after.
+        # EarthSciAST's `select_flat` makes the selection inside the build;
+        # without it (0.21.1) the runtime applies the pass first.
+        mktempdir() do out
+            ESI.write_plan(ESI.plan(joinpath(PFIX, "box_relax_last", "last.run.json")), out)
+            function final_state(; kwargs...)
+                run, pp = build_plan_run(out; kwargs...)
+                ESI.require_run_success(forward!(run))
+                return run.outputs[end][2], pp
             end
-            @test err isa ConfigError && occursin("select_flat", err.msg)
+            expected, _ = final_state()
+            actual, pp = final_state(; passes = "projection_pushdown=on")
+            @test ESI.bitwise_same(expected, actual)
+            s = pass_summary(pp)
+            @test only(r for r in s.passes if r.name == "projection_pushdown").builds == s.builds
+            frozen = filter(b -> b.label == "derived/salt.frozen_residual.esm", pass_builds(pp))
+            @test length(frozen) == 2
+            @test all(b -> only(r for r in b.records if r.name == "projection_pushdown").ran, frozen)
         end
-        @test pass_summary(plan_problem(out; passes = "interning=off")).builds > 0
     end
 
     @testset "scoped lanes are cached per switches" begin
