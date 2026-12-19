@@ -47,6 +47,8 @@ AlgebraicInfo(dofs, names, lower, upper, frozen, blocks, doc, extents, vjp, fvjp
 AlgebraicInfo(dofs, names, lower, upper, frozen, blocks, doc, extents, vjp, fvjp, elems) =
     AlgebraicInfo(dofs, names, lower, upper, frozen, blocks, doc, extents, vjp, fvjp, elems, nothing)
 
+const RelaxSlotTable = Vector{Union{Nothing, Tuple{Int, Int}}}
+
 """
 What the solves of an algebraic operator compute once from its
 [`AlgebraicInfo`](@ref) rather than at every attempt: each DOF's element, each
@@ -59,10 +61,10 @@ mutable struct InfoMemo
     counts::Union{Nothing, Dict{String, Int}}
     # By frozen documents (identity) and part (by value: a recovery's
     # method may build its parts again).
-    relax::IdDict{Any, Dict{Any, Tuple{Vector{Int}, Vector{Union{Nothing, Tuple{Int, Int}}}}}}
+    relax::IdDict{Any, Dict{Any, RelaxSlotTable}}
     const lock::ReentrantLock
 end
-InfoMemo() = InfoMemo(nothing, nothing, IdDict{Any, Dict{Any, Tuple{Vector{Int}, Vector{Union{Nothing, Tuple{Int, Int}}}}}}(), ReentrantLock())
+InfoMemo() = InfoMemo(nothing, nothing, IdDict{Any, Dict{Any, RelaxSlotTable}}(), ReentrantLock())
 
 """Each DOF's element within its unknown variable, 0-based column-major."""
 function element_offsets(info::AlgebraicInfo)
@@ -1373,23 +1375,19 @@ Per DOF of `info`, the frozen observed and element a `relax` part names for
 its unknown (§15.9), `nothing` where the part names none. Computed once per
 operator, frozen documents and part.
 """
-function _relax_slots(info::AlgebraicInfo, F::FrozenDocs, part::AbstractDict, sizes)
+function _relax_slots(info::AlgebraicInfo, F::FrozenDocs, part::AbstractDict)
     m = info.memo::InfoMemo
-    cached = lock(m.lock) do
-        byF = get(m.relax, F, nothing)
-        byF === nothing ? nothing : get(byF, part, nothing)
+    return lock(m.lock) do
+        byF = get!(() -> Dict{Any, RelaxSlotTable}(), m.relax, F)
+        get!(byF, part) do
+            _relax_slots_uncached(info, F, part)
+        end
     end
-    cached !== nothing && cached[1] == sizes && return cached[2]
-    out = _relax_slots_uncached(info, F, part, sizes)
-    lock(m.lock) do
-        get!(() -> Dict{Any, Tuple{Vector{Int}, Vector{Union{Nothing, Tuple{Int, Int}}}}}(), m.relax, F)[part] = (copy(sizes), out)
-    end
-    return out
 end
 
-function _relax_slots_uncached(info::AlgebraicInfo, F::FrozenDocs, part::AbstractDict, sizes)
+function _relax_slots_uncached(info::AlgebraicInfo, F::FrozenDocs, part::AbstractDict)
     eo = element_offsets(info)
-    out = Union{Nothing, Tuple{Int, Int}}[]
+    out = RelaxSlotTable()
     for (i, z) in enumerate(info.names)
         o = get(part, z, nothing)
         if o === nothing
@@ -1399,12 +1397,24 @@ function _relax_slots_uncached(info::AlgebraicInfo, F::FrozenDocs, part::Abstrac
         k = findfirst(==(o), F.names)
         k === nothing && throw(ConfigError("solve: the relax observed $o is not among the operator's frozen observeds (spec/plan.md §6.5)"))
         count = element_count(info, z)
-        n = sizes[k]
+        n = length(F.fdofs[k])
         (n == 1 || n == count) ||
             throw(ConfigError("solve: the relax observed $o of $z has $n elements, expected 1 or $count"))
         push!(out, (k, n == 1 ? 1 : eo[i] + 1))
     end
     return out
+end
+
+"""The active cells in `buf`, or `nothing` when every cell is active."""
+function _relax_active_cells!(buf, on::BitVector)
+    all(on) && return nothing
+    empty!(buf)
+    c = findnext(on, 1)
+    while c !== nothing
+        push!(buf, c)
+        c = findnext(on, c + 1)
+    end
+    return buf
 end
 
 """
@@ -1426,7 +1436,6 @@ function relax_attempt(ops, info::AlgebraicInfo, F, u, z0, p, t, m::SolveMethod,
     # Step 1 of the first pass, over the whole domain: the invocation's
     # evaluation at the warm start when the projection changed nothing.
     vals, g = eval_both!(evals, ops, F, dofs, u, z, p, t)
-    sizes = length.(vals)
     # D221: the frozen observed of each `last_pass` target, and the iterate
     # each block's last pass started from (before its snaps).
     reported = Int[]
@@ -1436,10 +1445,10 @@ function relax_attempt(ops, info::AlgebraicInfo, F, u, z0, p, t, m::SolveMethod,
         push!(reported, k)
     end
     zstart = copy(z)
-    cap = _relax_slots(info, F, m.relax["capacity"], sizes)
-    meas = _relax_slots(info, F, m.relax["measure"], sizes)
-    snap = _relax_slots(info, F, m.relax["snap"], sizes)
-    stop = _relax_slots(info, F, m.relax["stop"], sizes)
+    cap = _relax_slots(info, F, m.relax["capacity"])
+    meas = _relax_slots(info, F, m.relax["measure"])
+    snap = _relax_slots(info, F, m.relax["snap"])
+    stop = _relax_slots(info, F, m.relax["stop"])
     at(v, s) = s === nothing ? nothing : v[s[1]][s[2]]
     tol = isfinite(m.tol) ? m.tol : 0.0
     B = SolveBlocks(info, m)
@@ -1483,11 +1492,7 @@ function relax_attempt(ops, info::AlgebraicInfo, F, u, z0, p, t, m::SolveMethod,
             for i in 1:nz
                 stopped[B.of[i][1]] || (on[cells.cell_of[i]] = true)
             end
-            a = empty!(act_buf)
-            for c in eachindex(on)
-                on[c] && push!(a, c)
-            end
-            length(a) < length(on) && (act = a)
+            act = _relax_active_cells!(act_buf, on)
         end
         if act === nothing
             k > 1 && ((vals, g) = eval_both!(evals, ops, F, dofs, u, z, p, t))
