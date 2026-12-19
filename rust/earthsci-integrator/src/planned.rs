@@ -4612,6 +4612,7 @@ fn load_plan_from<T: Scalar>(
         )?;
         op.vjp = vjp;
         op.invariant = invariants.get(name).cloned();
+        let rhs_path = b.rhs_path;
         // §6.6 (D130): the second-order products the plan gives.
         for kind in ["hess_u", "hess_p", "ft_vjp_u", "ft_vjp_p"] {
             if let Some(path) = docs.get(&(name.clone(), kind.to_string())) {
