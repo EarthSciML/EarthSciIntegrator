@@ -8120,6 +8120,7 @@ mod tests {
             "frozen.esm",
             None,
             None,
+            None,
         )
         .unwrap();
 
@@ -8221,7 +8222,7 @@ mod tests {
             "array-forcing.esm",
             ProblemInput::Json(&doc),
             (0.0, 1.0),
-            runtime_array_parameters,
+            runtime_array_parameters.into(),
             None,
             &test_builds(),
         )

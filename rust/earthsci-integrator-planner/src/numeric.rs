@@ -2339,7 +2339,7 @@ mod tests {
                     Box::new(FixedProvider::new(&[2], vec![5.0, 6.0])?);
                 Ok(ProblemOptions {
                     compiler: Some(Compiler::Native),
-                    runtime_array_parameters: true,
+                    runtime_array_parameters: true.into(),
                     providers: HashMap::from([("M.s".into(), field)]),
                     ..Default::default()
                 })
