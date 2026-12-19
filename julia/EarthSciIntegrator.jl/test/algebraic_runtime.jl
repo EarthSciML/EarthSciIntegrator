@@ -482,6 +482,46 @@ end
             end
         end
     end
+    @testset "relax stops active blocks by observed or measure" begin
+        blocks = [[1, 2], [3, 4], [5, 6], [7]]
+        stopped = BitVector([false, false, false, true])
+        vals = [[-1.0, 0.0, 0.0]]
+        stop = AR.RelaxSlotTable([nothing, (1, 1), (1, 2), nothing, (1, 3), nothing, nothing])
+        φ = [1.0, 1.0, -0.125, 0.0, 0.0, 1.0, 1.0]
+        AR._relax_stop!(stopped, blocks, vals, stop, φ, 0.125)
+        @test stopped == [true, true, false, true]
+    end
+    @testset "relax active-cell buffer" begin
+        on = trues(194)
+        buf = Int[]
+        @test AR._relax_active_cells!(buf, on) === nothing
+        @test isempty(buf)
+
+        fill!(on, false)
+        on[[2, 129, 194]] .= true
+        @test AR._relax_active_cells!(buf, on) === buf
+        @test buf == [2, 129, 194]
+        on[129] = false
+        @test AR._relax_active_cells!(buf, on) == [2, 194]
+    end
+    @testset "relax slots are cached by part mapping" begin
+        F = AR.FrozenDocs(
+            ["field", "scalar", "wrong_size"], nothing, nothing, 9,
+            [1, 2, 3], [[4, 5], [6], [7, 8, 9]], NTuple{3, Int}[]
+        )
+        info = AR.AlgebraicInfo([1, 2, 3], ["z", "z", "w"], fill(nothing, 3), fill(nothing, 3), F)
+        part = Dict("z" => "field")
+        same = Dict("z" => "field")
+        @test same !== part
+        slots = AR._relax_slots(info, F, part)
+        @test slots == [(1, 1), (1, 2), nothing]
+        @test AR._relax_slots(info, F, same) === slots
+
+        other = AR._relax_slots(info, F, Dict("z" => "scalar"))
+        @test other !== slots
+        @test other == [(2, 1), (2, 1), nothing]
+        @test_throws AR.ConfigError AR._relax_slots(info, F, Dict("z" => "wrong_size"))
+    end
     @testset "box_relax_last: one evaluation per relax pass (D245)" begin
         # The frozen residual document gives the residual: a pass evaluates
         # it once, at cells or over the whole domain, and the last-pass
