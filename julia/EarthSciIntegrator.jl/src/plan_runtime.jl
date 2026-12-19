@@ -1320,17 +1320,21 @@ function rhs!(op::PlannedOperator, out, u, p, t)
 end
 
 """
-    with_band_values(f, op, u, p, t)
+    with_band_values(f, op, u, p, t, on_miss = nothing)
 
 `f(vals)`, with `vals[k]` the value of the Jacobian document at band point
 `op.points[k]` at `(u, p, t)`. The document is evaluated once per point
 `(u, p, t)`, compared bitwise, and the call's forcing and held inputs;
-the calls at the point it last saw reuse it.
+the calls at the point it last saw reuse it. A caller that only needs a
+subset can supply `on_miss(du)` to read document slots directly without
+gathering or caching the full band.
 """
-function with_band_values(f, op::PlannedOperator, u, p, t)
+function with_band_values(f, op::PlannedOperator, u, p, t, on_miss = nothing)
     if !(eltype(u) <: Float64 && eltype(p) <: Float64)
         # Dual numbers (forward sensitivities): not cached.
-        vals = evaluate(op.jac, u, p, t, op_forcing(op, t, true)) do du
+        fs = op_forcing(op, t, true)
+        on_miss === nothing || return evaluate(on_miss, op.jac, u, p, t, fs)
+        vals = evaluate(op.jac, u, p, t, fs) do du
             [du[s] for (s, _, _) in op.points]
         end
         return f(vals)
@@ -1345,6 +1349,7 @@ function with_band_values(f, op::PlannedOperator, u, p, t)
             bitwise_same(c.u, u) && bitwise_same(c.p, p) ? (true, f(c.vals)) : (false, nothing)
     end
     hit && return res
+    on_miss === nothing || return evaluate_kind(on_miss, op, :jac, u, p, tt)
     vals = evaluate_kind(op, :jac, u, p, tt) do du
         _band_gather(du, op.points)
     end

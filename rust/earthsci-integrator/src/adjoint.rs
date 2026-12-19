@@ -153,7 +153,6 @@ impl<T: Scalar> RunSpec<T> {
                             u: u_before,
                             t: *t,
                             team: None,
-                            entries: None,
                         };
                         let mut pc = vec![0.0; p.len()];
                         crate::algebraic::solve_adjoint(
@@ -187,7 +186,6 @@ impl<T: Scalar> RunSpec<T> {
                             u: u_before,
                             t: *t,
                             team: None,
-                            entries: None,
                         };
                         let mut pc = vec![0.0; p.len()];
                         crate::algebraic::solve_adjoint(

@@ -5,7 +5,9 @@
 //! The same interpreter replays a run from its tape (controller off) for
 //! the adjoint and the frozen-tape finite differences.
 
-use crate::algebraic::{run_solve, DaeSpec, Recover, Residual, SolveMethod, SolveSpec};
+use crate::algebraic::{
+    run_solve, run_solve_with_entries, DaeSpec, Recover, Residual, SolveMethod, SolveSpec,
+};
 use crate::config::{increment_element, parse_duration, Control, LeafNode, Node, RunConfig};
 use crate::forcing::TrialHoldScope;
 use crate::leaf::{
@@ -5258,7 +5260,6 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                         u: &uf,
                         t: t0,
                         team: None,
-                        entries: None,
                     };
                     let initial = self.solve_initial(&d.info.dofs, &d.initial);
                     let o = run_solve(
@@ -5527,9 +5528,16 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                                 u: &uf,
                                 t: t0,
                                 team: None,
-                                entries: Some(&s.entries),
                             };
-                            crate::algebraic::replay_held(&r, &s.info, z, &pp, &held, &up)?
+                            crate::algebraic::replay_held_with_entries(
+                                &r,
+                                Some(&s.entries),
+                                &s.info,
+                                z,
+                                &pp,
+                                &held,
+                                &up,
+                            )?
                         } else {
                             z.clone()
                         };
@@ -5563,10 +5571,17 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                             u: &uf,
                             t: t0,
                             team,
-                            entries: Some(&s.entries),
                         };
-                        let o = run_solve(
-                            &r, &s.info, params, &s.pnames, &s.method, &warm, &initial, id,
+                        let o = run_solve_with_entries(
+                            &r,
+                            Some(&s.entries),
+                            &s.info,
+                            params,
+                            &s.pnames,
+                            &s.method,
+                            &warm,
+                            &initial,
+                            id,
                         )?;
                         if !o.ok {
                             return Err(self.invocation_error(
