@@ -6,7 +6,7 @@ spec/toy-problems.md §1.14 (`tests/conformance/toys/subcycle_limit.esm`): the a
 
 The root is the subcycle, `limits` `[{"expr": {"args": [0.1, "Box.k"], "op": "/"}, "name": "zlim"}, {"max": 1}]` as written, `resolution` 0.01, `after` `z_solve`; its child the sequence of the solve node `z_solve` (newton, `block_lu`) and the ForwardEuler leaf with `dt` `step`. `step` `{"dt": 1, "hit": []}`.
 
-**Derived.** alg.jacobian.esm, alg.residual.esm, decay.jacobian.esm, decay.rhs.esm, zlim.limit.esm. `zlim.limit.esm`'s `FrozenEval.frozen_1` is scalar, `D(frozen_1)` the `faq` over `_l1` from `cell` with `reduce` `"min"` of `0.1 / index(Box.k, _l1)`, and it keeps the observed `Box.k`.
+**Derived.** alg.jacobian.esm, alg.residual.esm, decay.rhs.esm, decay.split_jacobian.esm, zlim.limit.esm. `zlim.limit.esm`'s `FrozenEval.frozen_1` is scalar, `D(frozen_1)` the `faq` over `_l1` from `cell` with `reduce` `"min"` of `0.1 / index(Box.k, _l1)`, and it keeps the observed `Box.k`.
 
 ## before
 

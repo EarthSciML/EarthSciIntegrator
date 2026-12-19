@@ -753,6 +753,12 @@ fn plan_read(
     let mut lagged_docs: BTreeMap<String, Value> = BTreeMap::new();
     let mut rhs_sum = sumcheck::RhsSum::new(&info);
     let mut jac_docs = BTreeMap::new();
+    // §6.2, D257: whether every Jacobian use of operator `name` reads only
+    // the columns of its own writes. An adjoint reads every column.
+    let schedule_tree = Value::Object(root.value.clone());
+    let own_columns_only = |name: &str, writes: &[String]| {
+        rc.at("/adjoint").is_none() && schedule::own_columns_only(&schedule_tree, name, writes)
+    };
     let mut structures = BTreeMap::new();
     let model_state_dependent = info.state_dependent();
     for (name, op) in &ops {
@@ -864,7 +870,10 @@ fn plan_read(
         trace(&format!("operator {name}: bands and structure"));
         let rhs_only = usage.is_some_and(|u| u.rhs_only(st.bands.iter().any(own_column)));
         if !frozen && !rhs_only {
-            if usage == Some(schedule::JacobianUse::ImplicitSplit)
+            // §6.2, D257: the bands an implicit split's fast stage, or every
+            // Jacobian use of the schedule without an adjoint, reads.
+            if (usage == Some(schedule::JacobianUse::ImplicitSplit)
+                || own_columns_only(name, &op.writes))
                 && st.bands.iter().any(|b| !own_column(b))
             {
                 st.split_bands = Some(st.bands.iter().filter(|b| own_column(b)).cloned().collect());
@@ -1045,7 +1054,7 @@ fn plan_read(
             op.reads = info.close_over_observeds(&refs).into_iter().collect();
             op.forcing = info.forcing_among(&op.reads);
         }
-        let st = structure::algebraic_structure_with_refinement(
+        let mut st = structure::algebraic_structure_with_refinement(
             &info,
             &axes,
             &ops[name],
@@ -1055,7 +1064,23 @@ fn plan_read(
             &model_state_dependent,
             !ungrouped_relax.contains(name),
         )?;
-        jac_docs.insert(name.clone(), derived::jacobian_document(&sv, &st.bands)?);
+        // §6.2, D257: a solve reads the columns of its unknowns.
+        if own_columns_only(name, &ops[name].writes)
+            && st.bands.iter().any(|b| !ops[name].writes.contains(&b.v))
+        {
+            let writes = &ops[name].writes;
+            st.split_bands = Some(
+                st.bands
+                    .iter()
+                    .filter(|b| writes.contains(&b.v))
+                    .cloned()
+                    .collect(),
+            );
+        }
+        jac_docs.insert(
+            name.clone(),
+            derived::jacobian_document(&sv, st.jacobian_bands())?,
+        );
         // §6.5: the frozen documents.
         let op = &ops[name];
         let mut frozen_doc: Option<Value> = None;

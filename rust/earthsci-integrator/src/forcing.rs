@@ -544,6 +544,12 @@ struct ArrayInputsRegistry {
     /// For a plan loaded with named array slots (D265): the names the host
     /// can set, and every array parameter its documents declare.
     named: std::sync::OnceLock<(BTreeSet<String>, BTreeSet<String>)>,
+    /// Raised each time a set changes some array parameter's values: the
+    /// event after which a forcing set built before is built again (D260).
+    epoch: std::sync::atomic::AtomicU64,
+    /// The number of the plan's documents' array inputs, each the index of
+    /// its forcing set in a thread's sets (D260).
+    readers: std::sync::atomic::AtomicUsize,
 }
 
 /// One array parameter update, validated against every program that reads it.
@@ -564,6 +570,18 @@ impl ArrayVersions {
     /// Hold while taking a snapshot of the programs' array parameter buffers.
     pub(crate) fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, ArrayVersion>> {
         self.0.versions.lock().expect("array inputs")
+    }
+
+    /// The number of times a set changed some array parameter's values.
+    pub(crate) fn epoch(&self) -> u64 {
+        self.0.epoch.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// The index of a new reader of the array parameters, among the plan's.
+    pub(crate) fn next_reader(&self) -> usize {
+        self.0
+            .readers
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     }
 }
 
@@ -713,6 +731,9 @@ impl ForcingTimeline {
             if !same {
                 let v = versions.get(name).map_or(1, |(v, _)| v + 1);
                 versions.insert(name.to_string(), (v, values));
+                self.inputs
+                    .epoch
+                    .fetch_add(1, std::sync::atomic::Ordering::Release);
             }
         }
     }

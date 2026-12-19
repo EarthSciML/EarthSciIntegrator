@@ -17,9 +17,10 @@
 # - Zero coefficients skip their term everywhere (as spec/methods.md §3.1 says
 #   for explicit methods). OrdinaryDiffEq multiplies zeros through in its stage
 #   sums; the values agree except for the sign of a zero.
-# - From the third stage on, a stage whose row of A and cᵢ equal the previous
-#   stage's reuses its f value (OrdinaryDiffEq's rule, `:463-466`: ROS3P and
-#   KPP_Ros3/Ros4; not Rodas3 or Rodas4). Only the f count changes.
+# - From the second stage on, a stage whose row of A and cᵢ equal the previous
+#   stage's reuses its state and f value (D264, spec/methods.md §4.1). This
+#   applies to stage two of Rodas3 and KPP_Rodas3, stage three of ROS3P and
+#   KPP_Ros3, and stage four of KPP_Ros4.
 # *Deviation:* OrdinaryDiffEq writes the step under `@muladd`, and its in-place
 # step sums rᵢ flat (`_stage_rhs!`, `:645-663`); both agree with this form to
 # roundoff only.
@@ -127,7 +128,12 @@ function RosenbrockMethod(tab::Tableau, workspaces = ForwardWorkspacePool{BlockR
     d = something(tab.d)::Vector{Float64}
     bt = tab.btilde === nothing ? zeros(length(b)) : tab.btilde
     s = length(b)
-    reuse = [i > 2 && c[i] == c[i - 1] && all(j -> A[i, j] == A[i - 1, j], 1:(i - 1)) for i in 1:s]
+    # Stage i ≥ 2 takes stage i − 1's f value when its time and state are that
+    # stage's: cᵢ = cᵢ₋₁ and Aᵢⱼ = Aᵢ₋₁,ⱼ for every j < i (so Aᵢ,ᵢ₋₁ = 0). Both
+    # states are formed by the same operations (zero coefficients are skipped;
+    # stage 1's state is uₙ itself), so they are equal bit for bit
+    # (spec/methods.md §4.1, D264).
+    reuse = [i > 1 && c[i] == c[i - 1] && all(j -> A[i, j] == A[i - 1, j], 1:(i - 1)) for i in 1:s]
     return RosenbrockMethod(
         tab, :transformed, s, A, C, b, bt, c, d, something(tab.gamma), NaN, reuse,
         any(!iszero, d), workspaces
@@ -382,16 +388,17 @@ function rosenbrock_stages(m::RosenbrockMethod, ctx::RosenbrockContext, u, p, t,
     fv = Vector{Vector{T}}(undef, s)
     k = Vector{Vector{T}}(undef, s)
     for i in 1:s
-        Ui = convert(Vector{T}, copy(u))
-        for j in 1:(i - 1)
-            a = m.A[i, j]
-            a == 0 || _addto!(Ui, a, k[j])
-        end
-        U[i] = Ui
-        violation |= _stage_violation(ctx, Ui)
         if m.reuse_f[i]
+            U[i] = U[i - 1]
             fv[i] = fv[i - 1]
         else
+            Ui = convert(Vector{T}, copy(u))
+            for j in 1:(i - 1)
+                a = m.A[i, j]
+                a == 0 || _addto!(Ui, a, k[j])
+            end
+            U[i] = Ui
+            violation |= _stage_violation(ctx, Ui)
             fv[i] = zeros(T, N)
             rhs!(ctx.ops, fv[i], Ui, p, t + m.c[i] * h)
             nf += 1
