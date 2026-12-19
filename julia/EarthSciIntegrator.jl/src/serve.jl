@@ -30,8 +30,10 @@ end
     PlanServer(dir; threads = 1, model = nothing, cache_root = nothing, url_overrides = Dict()) -> PlanServer
 
 Load the plan in `dir` with every array parameter a derived document reads
-in the parameter vector ([`build_plan_run`](@ref) with `array_parameters`), for
-[`serve_run!`](@ref).
+in run-time slots ([`build_plan_run`](@ref) with `array_parameters`), for
+[`serve_run!`](@ref). They are held apart from the parameter vector, which
+holds the scalars (and the elements of an array an increment feeds), in the
+plan's array store, versioned, as the Rust runtime holds them.
 """
 function PlanServer(
         dir::AbstractString; threads::Integer = 1, model = nothing, cache_root = nothing,
@@ -138,6 +140,7 @@ function serve_run!(s::PlanServer, values::AbstractDict)
     run = s.run
     p = copy(s.p)
     arrays = Dict{String, Tuple{UnitRange{Int}, Vector{Float64}, Any}}()
+    stored = Dict{String, Tuple{Vector{Float64}, Any}}()
     given = Dict{String, Vector{Float64}}()
     for (name, value) in values
         name = String(name)
@@ -167,11 +170,17 @@ function serve_run!(s::PlanServer, values::AbstractDict)
         else
             extents = get(s.pp.array_extents, name, nothing)
             extents === nothing && throw(ConfigError("$name is no state, scalar parameter or array parameter a document reads"))
-            r = increment_range(s.pp.prob.pnames, name, length(x))
-            r === nothing && throw(ConfigError("$name: $(length(x)) values for an array parameter of another size"))
+            a = get(s.pp.arrays, name, nothing)
+            r = a === nothing ? increment_range(s.pp.prob.pnames, name, length(x)) : nothing
+            (a === nothing ? r === nothing : length(x) != length(a.values)) &&
+                throw(ConfigError("$name: $(length(x)) values for an array parameter of another size"))
             shape == extents || throw(ConfigError("$name: expected shape $extents, got $shape"))
-            p[r] = x
-            arrays[name] = (r, x, deepcopy(value))
+            if a === nothing
+                p[r] = x
+                arrays[name] = (r, x, deepcopy(value))
+            else
+                stored[name] = (x, deepcopy(value))
+            end
         end
     end
     defaults = merge(s.array_defaults, Dict{String, Any}(String(k) => v for (k, v) in values))
@@ -181,13 +190,30 @@ function serve_run!(s::PlanServer, values::AbstractDict)
     for (name, x) in given
         u[s.dofs[name]] = x
     end
-    # A held operator's held values at the run's start (§5.4.1).
-    for op in values_of_held(s.pp.prob)
-        op.held.initial = held_values(op.held, u, p, run.tspan[1])
+    # The stored arrays take the request's values for the held values below
+    # and the run; they are given back their own if initialization fails.
+    before = Dict{String, Tuple{Vector{Float64}, UInt64}}(n => (s.pp.arrays[n].values, s.pp.arrays[n].version) for n in keys(stored))
+    try
+        for (name, (x, _)) in stored
+            set_array!(s.pp.arrays[name], x)
+        end
+        # A held operator's held values at the run's start (§5.4.1).
+        for op in values_of_held(s.pp.prob)
+            op.held.initial = held_values(op.held, u, p, run.tspan[1])
+        end
+    catch
+        for (name, (vals, version)) in before
+            a = s.pp.arrays[name]
+            a.values, a.version = vals, version
+        end
+        rethrow()
     end
     # Retain array overrides only after initialization succeeds.
     for (name, (r, x, value)) in arrays
         s.p[r] = x
+        s.array_defaults[name] = value
+    end
+    for (name, (_, value)) in stored
         s.array_defaults[name] = value
     end
     run.u0 = u

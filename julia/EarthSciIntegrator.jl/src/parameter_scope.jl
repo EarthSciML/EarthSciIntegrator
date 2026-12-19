@@ -169,3 +169,43 @@ function leave_step_scope!(prev)
     task_local_storage()[:esi_param_scope] = prev
     return nothing
 end
+
+"""
+    StoredArray
+
+An array parameter a loaded plan holds apart from the parameter vector
+(spec/operator-interface.md §8.2, D218, D261): its values, column-major,
+and their version. The values are never written in place: a set that changes
+them bit for bit replaces the vector and raises the version, so a forcing
+set's slot may hold the vector itself, and a value found current at a version
+is current until the version moves.
+"""
+mutable struct StoredArray
+    values::Vector{Float64}
+    version::UInt64
+end
+StoredArray(values::Vector{Float64}) = StoredArray(values, _next_param_id())
+
+"""
+The array parameters a loaded plan holds apart from its parameter vector,
+by name: every one a derived document reads, when runs of the loaded plan
+may set them (D218), except those an increment feeds or a gradient field
+holds, which are in the parameter vector (§8.2).
+"""
+const ArrayStore = Dict{String, StoredArray}
+
+"""
+    set_array!(a::StoredArray, values) -> Bool
+
+Give `a` the values `values` (column-major, of `a`'s length), raising its
+version when they differ from its values bit for bit. Returns whether they did.
+"""
+function set_array!(a::StoredArray, values::AbstractVector{<:Real})
+    length(values) == length(a.values) || throw(DimensionMismatch("$(length(values)) values for $(length(a.values)) elements"))
+    all(i -> _bits(Float64(values[i])) == _bits(a.values[i]), eachindex(a.values)) && return false
+    a.values = collect(Float64, values)
+    a.version = _next_param_id()
+    return true
+end
+
+current_store() = get(task_local_storage(), :esi_array_store, nothing)

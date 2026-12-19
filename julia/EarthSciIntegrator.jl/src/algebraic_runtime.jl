@@ -7,8 +7,10 @@
 
 What the runtime knows of an algebraic operator beyond its documents: its
 unknowns' DOFs (canonical order) and, per DOF, its lower and upper bound
-sources (spec/plan.md §5.9.7): `(:const, v)` or `(:param, i)` (index into the
-parameter vector), `nothing` for an unbounded side; its frozen documents
+sources (spec/plan.md §5.9.7): `(:const, v)`, `(:param, i)` (index into the
+parameter vector) or `(:stored, a, j)` (element `j` of a [`StoredArray`](@ref),
+read at each solve; no gradient target, as a constant), `nothing` for an
+unbounded side; its frozen documents
 (`FrozenDocs`), when the plan has them; and its blocks, when the plan gives
 its structure a `block` (spec/plan.md §5.4): per cell, the positions among
 the unknowns of the block's elements in the block's order.
@@ -31,6 +33,9 @@ struct AlgebraicInfo
     # The group's model DOFs (D196), whose elements a relax method's
     # `last_pass` targets are written at (D221); `nothing` outside a group.
     keep::Union{Nothing, Set{Int}}
+    # The array parameters held apart from the parameter vector (D218),
+    # which a scale may name; `nothing` when the plan holds none.
+    arrays::Union{Nothing, ArrayStore}
 end
 AlgebraicInfo(dofs, names, lower, upper) = AlgebraicInfo(dofs, names, lower, upper, nothing, nothing)
 AlgebraicInfo(dofs, names, lower, upper, frozen) = AlgebraicInfo(dofs, names, lower, upper, frozen, nothing)
@@ -42,6 +47,8 @@ AlgebraicInfo(dofs, names, lower, upper, frozen, blocks, doc, extents, vjp, fvjp
     AlgebraicInfo(dofs, names, lower, upper, frozen, blocks, doc, extents, vjp, fvjp, nothing)
 AlgebraicInfo(dofs, names, lower, upper, frozen, blocks, doc, extents, vjp, fvjp, elems) =
     AlgebraicInfo(dofs, names, lower, upper, frozen, blocks, doc, extents, vjp, fvjp, elems, nothing)
+AlgebraicInfo(dofs, names, lower, upper, frozen, blocks, doc, extents, vjp, fvjp, elems, keep) =
+    AlgebraicInfo(dofs, names, lower, upper, frozen, blocks, doc, extents, vjp, fvjp, elems, keep, nothing)
 
 """Each DOF's element within its unknown variable, 0-based column-major."""
 function element_offsets(info::AlgebraicInfo)
@@ -190,6 +197,7 @@ function bound_values(info::AlgebraicInfo, p, obs = Dict{String, Vector{Float64}
         b === nothing && return inf
         b[1] === :const && return Float64(b[2])
         b[1] === :param && return Float64(p[b[2]])
+        b[1] === :stored && return b[2].values[b[3]]
         v = obs[b[2]]
         return length(v) == 1 ? v[1] : v[b[3]]
     end
@@ -222,7 +230,8 @@ function scale_values(info::AlgebraicInfo, m, p, pnames, obs, id)
                 length(o) == 1 ? fill(o[1], n) : o
             else
                 r = increment_range(pnames, name, n)
-                r === nothing ? array_default(info.doc, name, info.extents[z], id) : view(p, r)
+                a = info.arrays === nothing ? nothing : get(info.arrays, name, nothing)
+                r !== nothing ? view(p, r) : a !== nothing ? a.values : array_default(info.doc, name, info.extents[z], id)
             end
         end
         length(vals) == n || throw(ConfigError("solve node $id: the scale $v of $z has $(length(vals)) elements, $z $n"))
@@ -276,8 +285,11 @@ function algebraic_info(name, entry, L::DofLayout, pnames::Vector{String}, docjs
                     [(:obs, pn, e) for e in 1:n]
                 else
                     r = increment_range(pnames, pn, n)
-                    r === nothing ? [(:const, x) for x in array_default(docjson, pn, L.extents[z], name)] :
-                        [(:param, j) for j in r]
+                    store = current_store()
+                    a = store === nothing ? nothing : get(store, pn, nothing)
+                    r !== nothing ? [(:param, j) for j in r] :
+                        a !== nothing ? [(:stored, a, j) for j in 1:n] :
+                        [(:const, x) for x in array_default(docjson, pn, L.extents[z], name)]
                 end
             end
             dest[(k + 1):(k + n)] = src
@@ -1853,7 +1865,8 @@ function dae_info(spec::AbstractDict, prob::ToyProblem, id, names, leafstate)
     one = length(infos) == 1
     info = AlgebraicInfo(
         dofs, znames, Any[nothing for _ in dofs], Any[nothing for _ in dofs], one ? only(infos).frozen : nothing,
-        one ? only(infos).blocks : nothing, nothing, Dict{String, Vector{Int}}(), reduce(vcat, (i.vjp for i in infos)), Any[]
+        one ? only(infos).blocks : nothing, nothing, Dict{String, Vector{Int}}(), reduce(vcat, (i.vjp for i in infos)), Any[],
+        nothing, nothing, one ? only(infos).arrays : nothing
     )
     model_dofs = leafstate === nothing ? collect(1:prob.N) : leafstate.dofs
     zset = Set(dofs)

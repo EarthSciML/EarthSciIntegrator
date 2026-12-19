@@ -121,9 +121,11 @@ end
             fs = MP.EarthSciAST.default_forcing_set(rhs.prog)
             slot, _ = first(inputs.kept_slots)
             next_fs = MP.EarthSciAST.replace_forcing(fs, slot, fs.bufs[slot])
-            # The scalars it reads and the elements of its array parameters.
+            # The scalars it reads and the elements of its array parameters in
+            # `p`; a served plan holds its array parameters apart (compared by
+            # version, never read from `p`).
             watched = vcat(kv.watch, (collect(r) for r in kv.arrays)...)
-            @test !isempty(watched)
+            @test !isempty(watched) || !isempty(kv.stored)
             for visit in 1:2
                 task_local_storage(:esi_scoped_array_inputs, MP.ScopedArrayInputs()) do
                     for set in (fs, fs, next_fs)
@@ -260,13 +262,23 @@ end
             MP.write_plan(MP.plan(rc), joinpath(dir, "plan"))
             run, pp = MP.build_plan_run(joinpath(dir, "plan"); array_parameters = true)
             rhs = pp.prob.operators["decay"].rhs
-            inputs = rhs.array_inputs
+            stored = rhs.array_inputs
+            slot_name(i) = MP.EarthSciAST.forcing_slots(rhs.prog)[i].name
+            # A run holds in `p` the array parameters an increment feeds and the
+            # gradient fields, after the scalars: the served plan's stored
+            # arrays laid out so in a vector of their own.
+            p0 = copy(run.p)
+            inputs = MP.ArrayInputs(stored.kept_slots, stored.kept, rhs.prog, stored.store)
+            for (i, a) in stored.stored
+                push!(inputs.slots, (i, (length(p0) + 1):(length(p0) + length(a.values))))
+                append!(p0, a.values)
+            end
             @test !isempty(inputs.slots)
             slot, r = first(inputs.slots)
             fs = MP.EarthSciAST.default_forcing_set(rhs.prog)
             changed(q) = (q = copy(q); q[first(r)] = 2 * q[first(r)] + 1; q)
             @testset "a call at the scope's vector takes the set built first under the scope" begin
-                p = copy(run.p)
+                p = copy(p0)
                 prev = MP.enter_step_scope!(p)
                 try
                     a = MP.with_array_inputs(inputs, fs, p)
@@ -290,7 +302,7 @@ end
                     Dict(), Int[], ReentrantLock(), Tuple{Float64, String}[]
                 )
                 cache = MP.EpochSetRef()
-                p = copy(run.p)
+                p = copy(p0)
                 MP.with_param_scope(p) do
                     MP.with_step_start(0.0) do
                         stage(t) = MP.with_array_inputs(inputs, MP.forcing_set_for(F, rhs.prog, t, cache), p)
@@ -303,7 +315,7 @@ end
                 end
             end
             @testset "outside a forward run, array parameters are compared" begin
-                p = copy(run.p)
+                p = copy(p0)
                 q = changed(p)
                 @test MP.with_array_inputs(inputs, fs, p).bufs[slot] == p[r]
                 @test MP.with_array_inputs(inputs, fs, q).bufs[slot] == q[r]
@@ -311,10 +323,10 @@ end
             end
             @testset "an unrelated increment leaves a cached array trusted" begin
                 # An increment feeds a parameter after the document's arrays.
-                last_changeable = zeros(Int, length(run.p) + 1)
+                last_changeable = zeros(Int, length(p0) + 1)
                 last_changeable[end] = length(last_changeable)
                 ra = MP.RunArrays(MP._next_param_id(), last_changeable)
-                p = copy(run.p)
+                p = copy(p0)
                 MP.with_run_arrays(ra) do
                     a = MP.with_array_inputs(inputs, fs, p)
                     @test MP.with_array_inputs(inputs, fs, copy(p)) === a
@@ -324,49 +336,59 @@ end
                 end
             end
             @testset "array parameters an increment feeds are always compared" begin
-                ra = MP.RunArrays(MP._next_param_id(), collect(eachindex(run.p)))
-                p = copy(run.p)
+                ra = MP.RunArrays(MP._next_param_id(), collect(eachindex(p0)))
+                p = copy(p0)
                 MP.with_run_arrays(ra) do
                     @test MP.with_array_inputs(inputs, fs, p).bufs[slot] == p[r]
                     q = changed(p)
                     @test MP.with_array_inputs(inputs, fs, q).bufs[slot] == q[r]
                 end
             end
-            @testset "the kept values follow the array parameters" begin
-                kv = inputs.kept
-                if kv !== nothing && !isempty(kv.arrays)
-                    p = copy(run.p)
-                    r1 = first(kv.arrays)
-                    q = copy(p)
-                    q[first(r1)] = 2 * q[first(r1)] + 1
-                    g1, _ = MP.kept_values!(kv, p)
-                    g2, _ = MP.kept_values!(kv, q)
-                    @test g1 != g2
-                    @test first(MP.kept_values!(kv, p)) == g1
+            @testset "the kept values follow the stored array parameters" begin
+                kv = stored.kept
+                @test !isempty(kv.stored)
+                a = first(kv.stored)
+                old = a.values
+                g1, v1 = MP.kept_values!(kv, p0)
+                @test first(MP.kept_values!(kv, copy(p0))) == g1
+                try
+                    MP.set_array!(a, 2 .* old .+ 1)
+                    g2, _ = MP.kept_values!(kv, p0)
+                    @test g2 != g1
+                    # A set back is a change too, as in Rust; the values are the first's.
+                    MP.set_array!(a, old)
+                    g3, v3 = MP.kept_values!(kv, p0)
+                    @test g3 != g2 && v3 == v1
+                finally
+                    MP.set_array!(a, old)
                 end
             end
             @testset "a kept-only refresh shares the scheduled array buffers" begin
                 kept_slot, _ = only(inputs.kept_slots)
-                k = MP.increment_range(pp.prob.pnames, "Box.k", 3)
+                k = only(a for (i, a) in stored.stored if slot_name(i) == "Box.k")
                 # The generated consumer still declares Box.k. Leave that
                 # slot at its default so only Box.kr follows k in this lookup.
                 consumer_inputs = MP.ArrayInputs(inputs.kept_slots, inputs.kept, rhs.prog)
-                append!(consumer_inputs.slots, [(i, r) for (i, r) in inputs.slots if r != k])
+                append!(consumer_inputs.slots, [(i, r) for (i, r) in inputs.slots if slot_name(i) != "Box.k"])
                 @test !isempty(consumer_inputs.slots)
-                p = copy(run.p)
+                p = copy(p0)
                 original = MP.with_array_inputs(consumer_inputs, fs, p)
-                q = copy(p)
-                q[k] .+= 1
-                refreshed = MP.with_array_inputs(consumer_inputs, fs, q)
-                @test refreshed.bufs[kept_slot] == q[k]
-                @test original.bufs[kept_slot] == p[k]
-                for (i, _) in consumer_inputs.slots
-                    @test refreshed.bufs[i] === original.bufs[i]
+                old = k.values
+                try
+                    MP.set_array!(k, old .+ 1)
+                    refreshed = MP.with_array_inputs(consumer_inputs, fs, copy(p))
+                    @test refreshed.bufs[kept_slot] == k.values
+                    @test original.bufs[kept_slot] == old
+                    for (i, _) in consumer_inputs.slots
+                        @test refreshed.bufs[i] === original.bufs[i]
+                    end
+                finally
+                    MP.set_array!(k, old)
                 end
             end
             @testset "one slot needs only one buffer-list copy" begin
                 kept_slot, i = only(inputs.kept_slots)
-                p = run.p
+                p = p0
                 _, values = MP.kept_values!(inputs.kept, p)
                 refresh() = MP.fill_array_inputs(inputs, fs, p, values; arrays = false)
                 function batched_refresh()
@@ -382,6 +404,68 @@ end
                 MP.forward!(run)
                 @test run.retcode == "Success"
             end
+        end
+    finally
+        MP.check_parameter_scopes!(checks)
+    end
+end
+
+@testset "a served plan holds its array parameters apart, versioned (D218, D261)" begin
+    MP = EarthSciIntegrator
+    checks = MP._PARAM_CHECKS[]
+    MP.check_parameter_scopes!(true)
+    try
+        mktempdir() do dir
+            fixture = joinpath(PFIX, "array_product")
+            model = JSON.parsefile(joinpath(fixture, "model.esm"))
+            model["models"]["Box"]["variables"]["x"]["default"] = 1.0
+            write(joinpath(dir, "model.esm"), JSON.json(model))
+            config = JSON.parsefile(joinpath(fixture, "named.run.json"))
+            config["time"]["end"] = 1
+            config["schedule"] = Dict(
+                "group" => ["cell"], "limits" => [Dict("name" => "cap", "expr" => 0.25)],
+                "subcycle" => Dict("leaf" => "decay", "alg" => "ForwardEuler", "dt" => "step")
+            )
+            config["passes"] = Dict("kept_observeds" => true)
+            rc = joinpath(dir, "run.json")
+            write(rc, JSON.json(config))
+            MP.write_plan(MP.plan(rc), joinpath(dir, "plan"))
+            run, pp = MP.build_plan_run(joinpath(dir, "plan"); array_parameters = true)
+            # The parameter vector holds the scalars only.
+            @test !any(x -> occursin('[', x), pp.prob.pnames)
+            @test length(run.p) == length(pp.prob.pnames)
+            @test !isempty(pp.arrays)
+            inputs = pp.prob.operators["decay"].rhs.array_inputs
+            @test isempty(inputs.slots)
+            @test !isempty(inputs.stored)
+            slot, a = first(inputs.stored)
+            fs = MP.EarthSciAST.default_forcing_set(pp.prob.operators["decay"].rhs.prog)
+            set = MP.with_array_inputs(inputs, fs, run.p)
+            # A set's slot holds the stored vector itself.
+            @test set.bufs[slot] === a.values
+            @test MP.with_array_inputs(inputs, fs, copy(run.p)) === set
+            v, old = a.version, a.values
+            @test !MP.set_array!(a, copy(a.values))
+            @test a.version == v && a.values === old
+            kv = pp.kept
+            g = kv === nothing || isempty(kv.stored) ? nothing : first(MP.kept_values!(kv, run.p))
+            changed = 2 .* old .+ 1
+            @test MP.set_array!(a, changed)
+            @test a.version != v && a.values == changed && a.values !== old
+            # The values a set was built with are never written.
+            @test old == MP.EarthSciAST.default_forcing_set(pp.prob.operators["decay"].rhs.prog).bufs[slot]
+            moved = MP.with_array_inputs(inputs, fs, run.p)
+            @test moved !== set && moved.bufs[slot] === a.values
+            if g !== nothing && a in kv.stored
+                @test first(MP.kept_values!(kv, run.p)) != g
+            end
+            MP.forward!(run)
+            @test run.retcode == "Success"
+            # A solve's bound read from a stored array is read at each solve.
+            info = MP.AlgebraicInfo([1, 2], ["z", "z"], Any[(:stored, a, 1), (:stored, a, 2)], Any[nothing, nothing])
+            @test first(MP.bound_values(info, run.p)) == a.values[1:2]
+            MP.set_array!(a, a.values .+ 1)
+            @test first(MP.bound_values(info, run.p)) == a.values[1:2]
         end
     finally
         MP.check_parameter_scopes!(checks)
