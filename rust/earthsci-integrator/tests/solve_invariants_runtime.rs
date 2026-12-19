@@ -1,0 +1,318 @@
+//! The solve-invariant observeds (spec/plan.md §6.13, D251): a plan whose
+//! solves read observeds that read none of their unknowns gives the bits of
+//! the same plan without the pass, and evaluates the invariant document
+//! once per invocation of a solve.
+
+use earthsci_integrator::forcing::DataOptions;
+use earthsci_integrator::planned::{invariant_evaluations, load_plan_with};
+use earthsci_integrator::schedule::{ForwardRun, RunSpec};
+use earthsci_integrator::tape::TapeRecord;
+use earthsci_integrator_planner::astdiff::AstDiffBands;
+use earthsci_integrator_planner::plan::{plan, Options};
+use serde_json::{json, Value};
+use std::path::Path;
+
+fn faq(expr: Value) -> Value {
+    json!({"op": "faq", "output_idx": ["i"], "args": [], "ranges": {"i": {"from": "k"}}, "expr": expr})
+}
+
+fn ix(x: &str) -> Value {
+    json!({"op": "index", "args": [x, "i"]})
+}
+
+/// A column of three cells: `x` decays, and the unknown `z` solves
+/// `q z + z^3 - s b = 0` with `q = exp(x) c` (invariant: it reads `x` and a
+/// parameter) and `s = cap x` (not invariant when a recovery scales `cap`).
+fn model() -> Value {
+    json!({
+        "esm": "2.1.0",
+        "metadata": {"name": "solve_invariants"},
+        "index_sets": {"k": {"kind": "interval", "size": 3}},
+        "models": {"Box": {
+            "variables": {
+                "x": {"type": "unknown", "shape": ["k"], "default": [0.1, 0.5, 1.0]},
+                "z": {"type": "unknown", "shape": ["k"], "default": 0.5},
+                "c": {"type": "parameter", "default": 1.25},
+                "cap": {"type": "parameter", "default": 1.0},
+                "b": {"type": "parameter", "shape": ["k"], "default": [1.0, 2.0, 3.0]},
+                "q": {"type": "unknown", "shape": ["k"]},
+                "s": {"type": "unknown", "shape": ["k"]}
+            },
+            "equations": [
+                {"lhs": faq(json!({"op": "D", "args": [ix("x")], "wrt": "t"})),
+                 "rhs": faq(json!({"op": "*", "args": [-0.5, ix("x")]}))},
+                {"lhs": "q", "rhs": faq(json!({"op": "*", "args": [{"op": "exp", "args": [ix("x")]}, "c"]}))},
+                {"lhs": "s", "rhs": faq(json!({"op": "*", "args": ["cap", {"op": "+", "args": [1.0, ix("x")]}]}))},
+                {"lhs": faq(json!({"op": "-", "args": [
+                    {"op": "+", "args": [{"op": "*", "args": [ix("q"), ix("z")]}, {"op": "^", "args": [ix("z"), 3]}]},
+                    {"op": "*", "args": [ix("s"), ix("b")]}]})),
+                 "rhs": 0.0}
+            ]
+        }},
+        "solver": {"time_span": {"start": 0, "end": 1}}
+    })
+}
+
+fn config(method: Value) -> Value {
+    json!({
+        "esm_integrator": "0.1.0",
+        "operators": {"eq": {"select": {"variables": ["Box.z"]}}},
+        "step": {"dt": 0.25},
+        "schedule": {"sequence": [
+            {"leaf": "default_pointwise", "alg": "ForwardEuler", "dt": "step"},
+            {"solve": "eq", "unknowns": ["Box.z"], "method": method}
+        ]}
+    })
+}
+
+/// Plans `model` with `config`, the pass on and off; each plan's operator
+/// `eq` entry and its run.
+fn both(name: &str, model: &Value, config: &Value) -> Vec<(Value, ForwardRun<f64>, usize)> {
+    both_with(name, model, config, &DataOptions::default())
+}
+
+/// [`both`], the plans loaded with `data`.
+fn both_with(
+    name: &str,
+    model: &Value,
+    config: &Value,
+    data: &DataOptions,
+) -> Vec<(Value, ForwardRun<f64>, usize)> {
+    [true, false]
+        .iter()
+        .map(|&on| {
+            let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+                .join("solve_invariants_runtime")
+                .join(format!("{name}_{on}"));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("model.esm"), serde_json::to_vec(model).unwrap()).unwrap();
+            let mut rc = config.clone();
+            rc["model"] = json!("model.esm");
+            rc["passes"] = json!({"solve_invariants": on});
+            std::fs::write(dir.join("case.run.json"), serde_json::to_vec(&rc).unwrap()).unwrap();
+            plan(
+                &dir.join("case.run.json"),
+                &Options::default(),
+                &AstDiffBands,
+            )
+            .and_then(|p| p.write(&dir.join("plan")))
+            .unwrap_or_else(|e| panic!("{name}: plan: {e}"));
+            let pj: Value =
+                serde_json::from_slice(&std::fs::read(dir.join("plan/plan.json")).unwrap())
+                    .unwrap();
+            let lp = load_plan_with::<f64>(&dir.join("plan"), data)
+                .unwrap_or_else(|e| panic!("load: {e}"));
+            let spec =
+                RunSpec::<f64>::with_problem(lp.problem, &lp.run_config, lp.tspan, None).unwrap();
+            let run = spec
+                .forward_with_history(&spec.u0(), &spec.problem.p)
+                .unwrap_or_else(|e| panic!("{name}: forward: {e}"));
+            let n = invariant_evaluations(&spec.problem.operators);
+            (pj["operators"]["eq"].clone(), run, n)
+        })
+        .collect()
+}
+
+fn recover_of(run: &ForwardRun<f64>) -> Vec<Vec<String>> {
+    run.tape
+        .records
+        .iter()
+        .filter_map(|r| match r {
+            TapeRecord::Solve { recover, .. } => Some(recover.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Newton: `Box.q` is invariant, `Box.s` too (no recovery scales `cap`);
+/// the bits are the plan's without the pass.
+#[test]
+fn newton_reads_invariant_observeds() {
+    let runs = both(
+        "newton",
+        &model(),
+        &config(json!({"newton": {}, "converged": {"residual": 1e-13}, "maxiter": 50})),
+    );
+    assert_eq!(runs[0].0["invariant"], json!(["Box.q", "Box.s"]));
+    assert!(runs[1].0.get("invariant").is_none());
+    assert_eq!(runs[0].1.outputs, runs[1].1.outputs);
+    assert!(!runs[0].1.outputs.is_empty());
+    // One evaluation per invocation: four steps, one solve each.
+    let solves = recover_of(&runs[0].1).len();
+    assert_eq!(solves, 4);
+    assert_eq!(runs[0].2, solves);
+    assert_eq!(runs[1].2, 0);
+}
+
+/// Every group reads q from the first cell, which the subcycle never writes.
+#[test]
+fn grouped_solve_reads_another_cells_observed() {
+    let mut m = model();
+    m["models"]["Box"]["equations"][3] = json!({
+        "lhs": faq(json!({"op": "-", "args": [ix("z"), {"op": "index", "args": ["q", 1]}]})),
+        "rhs": 0.0
+    });
+    let mut cfg = config(json!({"newton": {}, "converged": {"residual": 1e-13}}));
+    let solve = cfg["schedule"]["sequence"][1].take();
+    cfg["schedule"]["sequence"][1] = json!({
+        "subcycle": solve, "group": ["k"], "limits": [{"max": 0.25}]
+    });
+    let runs = both("grouped_nonlocal", &m, &cfg);
+    assert!(runs[0].0.get("invariant").is_none());
+    assert_eq!(runs[0].2, 0);
+    assert_eq!(runs[0].1.final_state(), runs[1].1.final_state());
+    let zs: Vec<_> = runs[0]
+        .1
+        .tape
+        .records
+        .iter()
+        .filter_map(|r| match r {
+            TapeRecord::Solve { z, .. } => Some(z[0]),
+            _ => None,
+        })
+        .take(3)
+        .collect();
+    assert_eq!(zs, vec![(0.1_f64 * 0.875).exp() * 1.25; 3]);
+}
+
+/// The bounds evaluated during frozen replay read the perturbed held state.
+#[test]
+fn frozen_replay_recomputes_invariant_bound() {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/conformance/plans/fixtures/box_state_bound");
+    let models = fixture.join("model.esm");
+    let mut m: Value = serde_json::from_slice(&std::fs::read(models).unwrap()).unwrap();
+    // Preserve part of the perturbation in x through the Euler step.
+    let equations = m["models"]["Box"]["equations"].as_array_mut().unwrap();
+    let decay = equations
+        .iter_mut()
+        .find(|eq| eq["lhs"]["op"] == "D" && eq["lhs"]["args"][0] == "x")
+        .unwrap();
+    decay["rhs"] = json!({"op": "*", "args": [-0.5, "x"]});
+    let mut cfg: Value =
+        serde_json::from_slice(&std::fs::read(fixture.join("state_bound.run.json")).unwrap())
+            .unwrap();
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("invariant_bound_replay");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("model.esm"), serde_json::to_vec(&m).unwrap()).unwrap();
+    cfg["passes"] = json!({"solve_invariants": true});
+    let config = dir.join("case.run.json");
+    std::fs::write(&config, serde_json::to_vec(&cfg).unwrap()).unwrap();
+    let out = dir.join("plan");
+    plan(&config, &Options::default(), &AstDiffBands)
+        .and_then(|p| p.write(&out))
+        .unwrap();
+    let lp = load_plan_with::<f64>(&out, &DataOptions::default()).unwrap();
+    let spec = RunSpec::with_problem(lp.problem, &lp.run_config, lp.tspan, None).unwrap();
+    let p = &spec.problem.p;
+    let mut u = spec.u0();
+    let forward = spec.forward_with_history(&u, p).unwrap();
+    let z = spec.problem.algebraic["box"].dofs[0];
+    assert_eq!(forward.final_state()[z], 0.375);
+    // This fixture has only x and the two unknowns z.
+    let x = (0..u.len())
+        .find(|i| !spec.problem.algebraic["box"].dofs.contains(i))
+        .unwrap();
+    u[x] = 2.0;
+    let replay = spec.replay_frozen(&u, p, &forward.tape).unwrap();
+    assert_eq!(replay.final_state()[z], 0.5);
+}
+
+/// A recovery that scales `cap` fires: `Box.s` reads it and is not
+/// invariant, `Box.q` is; the bits and the recoveries are the plan's
+/// without the pass.
+#[test]
+fn a_scale_param_recovery_with_invariant_observeds() {
+    let runs = both(
+        "scale_param",
+        &model(),
+        &config(json!({
+            "ptc": {"dt0": 1e-6}, "converged": {"residual": 1e-13}, "maxiter": 2,
+            "recover": [
+                {"scale_param": "Box.cap", "by": 1.5, "max": 1},
+                {"method": {"newton": {}, "linesearch": "backtracking", "maxiter": 50}}
+            ]
+        })),
+    );
+    assert_eq!(runs[0].0["invariant"], json!(["Box.q"]));
+    let rec = recover_of(&runs[0].1);
+    assert!(
+        rec.iter().any(|r| r.iter().any(|a| a == "method")),
+        "{rec:?}"
+    );
+    assert_eq!(rec, recover_of(&runs[1].1));
+    assert_eq!(runs[0].1.outputs, runs[1].1.outputs);
+}
+
+/// The per-document `xla` compiler: the plan with invariant observeds gives
+/// the bits of the plan without them (under `XLA_FLAGS=
+/// --xla_cpu_max_isa=AVX`; otherwise within 1e-11, as XLA:CPU contracts
+/// into fused multiply-adds). The whole-step lowering (`xla_step`) does not
+/// lower solve nodes, with or without the pass.
+#[cfg(feature = "xla")]
+#[test]
+fn xla_compiler_reads_invariant_observeds() {
+    let data = DataOptions {
+        compiler: Some(earthsci_ast::Compiler::Xla),
+        ..Default::default()
+    };
+    // Scalars (a leaf with a cell program runs over lanes, which take the
+    // native compiler only), `x` in a component of its own.
+    let op = |o: &str, a: Vec<Value>| json!({"op": o, "args": a});
+    let m = json!({
+        "esm": "2.1.0",
+        "metadata": {"name": "solve_invariants_xla"},
+        "models": {
+            "Src": {
+                "variables": {"x": {"type": "unknown", "default": 0.5}},
+                "equations": [{"lhs": {"op": "D", "args": ["x"], "wrt": "t"}, "rhs": op("*", vec![json!(-0.5), json!("x")])}]
+            },
+            "Box": {
+                "variables": {
+                    "z": {"type": "unknown", "default": 0.5},
+                    "c": {"type": "parameter", "default": 1.25},
+                    "cap": {"type": "parameter", "default": 1.0},
+                    "b": {"type": "parameter", "default": 2.0},
+                    "q": {"type": "unknown"},
+                    "s": {"type": "unknown"}
+                },
+                "equations": [
+                    {"lhs": "q", "rhs": op("*", vec![op("exp", vec![json!("Src.x")]), json!("c")])},
+                    {"lhs": "s", "rhs": op("*", vec![json!("cap"), op("+", vec![json!(1.0), json!("Src.x")])])},
+                    {"lhs": op("-", vec![
+                        op("+", vec![op("*", vec![json!("q"), json!("z")]), op("^", vec![json!("z"), json!(3)])]),
+                        op("*", vec![json!("s"), json!("b")])]),
+                     "rhs": 0.0}
+                ]
+            }
+        },
+        "solver": {"time_span": {"start": 0, "end": 1}}
+    });
+    let mut cfg = config(json!({"newton": {}, "converged": {"residual": 1e-13}, "maxiter": 50}));
+    cfg["operators"]["dx"] = json!({"select": {"components": "Src"}});
+    cfg["schedule"]["sequence"][0]["leaf"] = json!("dx");
+    let runs = both_with("xla", &m, &cfg, &data);
+    assert_eq!(runs[0].0["invariant"], json!(["Box.q", "Box.s"]));
+    assert_eq!(runs[0].2, 4);
+    assert!(!runs[0].1.outputs.is_empty());
+    let strict = std::env::var("XLA_FLAGS").is_ok_and(|f| {
+        f.split_whitespace()
+            .any(|a| a == "--xla_cpu_max_isa=AVX" || a.starts_with("--xla_cpu_max_isa=SSE"))
+    });
+    let (r, a) = (&runs[1].1.outputs, &runs[0].1.outputs);
+    assert_eq!(r.len(), a.len());
+    for ((tr, xr), (ta, xa)) in r.iter().zip(a) {
+        assert_eq!(tr.to_bits(), ta.to_bits());
+        for (x, y) in xr.iter().zip(xa) {
+            if strict {
+                assert_eq!(x.to_bits(), y.to_bits(), "{x} {y}");
+            } else {
+                assert!(
+                    (x - y).abs() <= 1e-11 * x.abs().max(y.abs()).max(1.0),
+                    "{x} {y}"
+                );
+            }
+        }
+    }
+}

@@ -1,6 +1,7 @@
 {
   "esm_integrator": "0.1.0",
   "model": "model.esm",
+  "passes": {"solve_invariants": true},
   "description": "A solve's scale that reads a state the node does not solve (D169): the forward-Euler leaf moves x from 1 to 0, and the solve that follows scales its residual by 0.5 + x = 0.5 at that state.",
   "operators": {
     "box": {

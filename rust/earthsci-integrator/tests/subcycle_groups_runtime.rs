@@ -1379,6 +1379,46 @@ fn node_inputs(test: &str, n: usize, solve: Value, wrap: impl Fn(Value) -> Value
     write_inputs(test, rc, model)
 }
 
+/// The salt boxes of [`node_inputs`] at `path` with a saturation point
+/// that reads the state `T` and not the solve's unknown `E`: an invariant
+/// observed of the solve (spec/plan.md §6.13, D251).
+fn invariant_saturation(path: &std::path::Path) {
+    let model_path = path.with_file_name("model.esm");
+    let mut model: Value = serde_json::from_slice(&std::fs::read(&model_path).unwrap()).unwrap();
+    fn read_kt(v: &mut Value) -> usize {
+        match v {
+            Value::Object(o) => {
+                let mut n = 0;
+                if o.get("op") == Some(&json!("index")) {
+                    if let Some(a) = o.get_mut("args").and_then(|a| a.get_mut(0)) {
+                        if *a == json!("K") {
+                            *a = json!("Kt");
+                            n += 1;
+                        }
+                    }
+                }
+                n + o.values_mut().map(read_kt).sum::<usize>()
+            }
+            Value::Array(a) => a.iter_mut().map(read_kt).sum(),
+            _ => 0,
+        }
+    }
+    let salt = &mut model["models"]["Salt"];
+    assert!(
+        read_kt(&mut salt["equations"]) > 0,
+        "the model reads K through no index"
+    );
+    salt["variables"]["Kt"] =
+        json!({"type": "unknown", "shape": ["cell", "salt"], "description": "K, raised by T"});
+    let ix = |v: &str| json!({"op": "index", "args": [v, "i", "j"]});
+    salt["equations"].as_array_mut().unwrap().push(json!({"lhs": "Kt", "rhs": {
+        "op": "faq", "args": [], "output_idx": ["i", "j"],
+        "ranges": {"i": {"from": "cell"}, "j": {"from": "salt"}},
+        "expr": {"op": "*", "args": [ix("K"), {"op": "+", "args": [1.0, {"op": "*", "args": [0.01, ix("T")]}]}]}}}));
+    let text = serde_json::to_vec(&model).unwrap();
+    std::fs::write(&model_path, text).unwrap();
+}
+
 /// The salt boxes' solve by MOSAIC's relaxation, each cell and salt a block.
 fn relax_solve(maxiter: usize) -> Value {
     json!({"id": "salt_solve", "solve": "salt", "unknowns": ["Salt.E"],
@@ -1418,12 +1458,20 @@ fn lockstep_nodes_match_groups_alone() {
         ("relax_after", relax_solve(80), &same, true),
         ("newton", newton_solve(), &same, false),
         ("relax_subcycled", relax_solve(80), &subcycled, false),
+        ("relax_invariant", relax_solve(80), &same, false),
+        ("newton_invariant", newton_solve(), &same, false),
     ];
     for (case, solve, wrap, after) in cases {
         let path = node_inputs(&format!("nodes_{case}"), 20, solve, wrap);
         if after {
             let mut rc: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
             rc["schedule"]["sequence"][0]["after"] = json!("take");
+            std::fs::write(&path, serde_json::to_vec(&rc).unwrap()).unwrap();
+        }
+        if case.ends_with("_invariant") {
+            invariant_saturation(&path);
+            let mut rc: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            rc["passes"] = json!({"solve_invariants": true});
             std::fs::write(&path, serde_json::to_vec(&rc).unwrap()).unwrap();
         }
         let (alone, spec) = try_run_batches(
@@ -1434,6 +1482,16 @@ fn lockstep_nodes_match_groups_alone() {
             false,
         );
         let alone = alone.unwrap_or_else(|e| panic!("{case}: {e}"));
+        if case.ends_with("_invariant") {
+            // D251 leaves observeds inline in grouped solves even with the pass enabled.
+            let dir = scratch(&["nodes", case, "alone"]);
+            let plan: Value =
+                serde_json::from_slice(&std::fs::read(dir.join("plan.json")).unwrap()).unwrap();
+            assert!(
+                plan["operators"]["salt"].get("invariant").is_none(),
+                "{case}"
+            );
+        }
         let counts: Vec<Vec<usize>> = alone
             .tape
             .records

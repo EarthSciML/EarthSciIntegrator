@@ -1,0 +1,39 @@
+{
+  "esm_integrator": "0.1.0",
+  "description": "Newton with a shift of 1 (D235), backtracking and one step length per block (step_scope block, D172): each block of one cell and section converges on its own (D256).",
+  "model": "model.esm",
+  "operators": {
+    "phase": {
+      "select": {
+        "components": "Phase"
+      }
+    }
+  },
+  "step": {
+    "dt": 1
+  },
+  "schedule": {
+    "solve": "phase",
+    "unknowns": [
+      "Phase.w",
+      "Phase.s"
+    ],
+    "method": {
+      "newton": {
+        "shift": 1.0
+      },
+      "linesearch": "backtracking",
+      "converged": {
+        "residual": 1e-12
+      },
+      "maxiter": 50,
+      "step_scope": "block"
+    },
+    "warm_start": "initial"
+  },
+  "axes": {
+    "horizontal": [
+      "cell"
+    ]
+  }
+}

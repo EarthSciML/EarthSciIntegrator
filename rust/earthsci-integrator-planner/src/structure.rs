@@ -137,6 +137,7 @@ pub fn structure(
         state_dependent,
         &op.writes,
         frozen_only,
+        false,
     )
 }
 
@@ -152,6 +153,20 @@ pub fn algebraic_structure(
     bands: Vec<JacEntry>,
     operators: OperatorRegistry,
     state_dependent: &BTreeSet<String>,
+) -> Result<Structure> {
+    algebraic_structure_with_refinement(info, axes, op, sv, bands, operators, state_dependent, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn algebraic_structure_with_refinement(
+    info: &ModelInfo,
+    axes: &Axes,
+    op: &Operator,
+    sv: &SysView,
+    bands: Vec<JacEntry>,
+    operators: OperatorRegistry,
+    state_dependent: &BTreeSet<String>,
+    refine_blocks: bool,
 ) -> Result<Structure> {
     let mut names = BTreeSet::new();
     let mut reads = false;
@@ -180,6 +195,7 @@ pub fn algebraic_structure(
         state_dependent,
         &op.writes,
         false,
+        refine_blocks,
     )
 }
 
@@ -366,6 +382,48 @@ fn cell_blocks(
     }))
 }
 
+/// The blocks of a solved operator as small as its coupling (§5.4, D256):
+/// the cell axes of `blocks` extended, in code-point order, by each further
+/// index set that every variable of the band list carries at one dimension
+/// and along which no band couples two elements, so that each block holds
+/// the elements of one index along it. The Jacobian pattern within a cell
+/// is then the same for every cell and falls into one connected part per
+/// index of the set, which a solve's linear solves and its convergence
+/// test take as blocks of their own.
+fn block_axes(
+    mut blocks: CellBlocks,
+    entries: &[JacEntry],
+    sv: &SysView,
+    ctx: &Ctx,
+    operators: &OperatorRegistry,
+) -> Result<CellBlocks> {
+    let mut candidates: Option<BTreeSet<&String>> = None;
+    for name in entries.iter().flat_map(|en| [&en.u, &en.v]) {
+        let Some(shape) = sv.variables.get(name).and_then(|v| v.shape.as_ref()) else {
+            return Ok(blocks);
+        };
+        let once: BTreeSet<&String> = shape
+            .iter()
+            .filter(|d| shape.iter().filter(|x| x == d).count() == 1)
+            .collect();
+        candidates = Some(match candidates {
+            None => once,
+            Some(c) => c.intersection(&once).copied().collect(),
+        });
+    }
+    for set in candidates.into_iter().flatten() {
+        if blocks.axes.contains(set) {
+            continue;
+        }
+        let mut axes = blocks.axes.clone();
+        axes.push(set.clone());
+        if let Some(b) = cell_blocks(entries, sv, ctx, axes, operators, true)? {
+            blocks = b;
+        }
+    }
+    Ok(blocks)
+}
+
 /// Match EarthSciASTDiff's Markowitz order, breaking ties by natural index.
 /// Only the remaining neighbors of the pivot can change degree or add fill.
 fn sparse_markowitz(size: usize, pattern: &CellPattern) -> (Vec<usize>, CellPattern) {
@@ -466,6 +524,7 @@ fn structure_from(
     state_dependent: &BTreeSet<String>,
     writes: &[String],
     frozen_only: bool,
+    refine_blocks: bool,
 ) -> Result<Structure> {
     let ctx = earthsci_astdiff::ctx_of(sv)
         .map_err(|e| PlanError::Internal(format!("ctx_of: {}", e.0)))?;
@@ -495,14 +554,14 @@ fn structure_from(
         if cell_axes.is_empty() {
             None
         } else {
-            cell_blocks(
-                &bands,
-                sv,
-                &ctx,
-                cell_axes,
-                &operators,
-                coupling == Class::Pointwise,
-            )?
+            let pointwise = coupling == Class::Pointwise;
+            let blocks = cell_blocks(&bands, sv, &ctx, cell_axes, &operators, pointwise)?;
+            match blocks {
+                Some(b) if refine_blocks && pointwise => {
+                    Some(block_axes(b, &bands, sv, &ctx, &operators)?)
+                }
+                b => b,
+            }
         }
     } else {
         None
