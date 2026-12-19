@@ -1060,3 +1060,116 @@ fn disk_backed_checkpoints_produce_the_same_adjoint_and_replay() {
     assert_eq!(actual.u0, expected.u0);
     assert_eq!(actual.p, expected.p);
 }
+
+/// spec/methods.md §3.3 (D263): a leaf with `dt: "step"` that is not the
+/// schedule's root takes one step per invocation and evaluates no
+/// end-of-step value; the same leaf with a numeric `dt` of the macro step
+/// (one substep, but a leaf that could take more) evaluates it once per
+/// invocation. Results are the same bits, and only the counts differ.
+#[test]
+fn one_step_leaves_skip_the_end_of_step_value() {
+    // A power of two makes every macro interval Δ equal to H exactly.
+    // At H = 0.005 the third interval is an ulp shorter than H, so the
+    // numeric dt's stop step of min(dt, Δ) (§10 of spec/methods.md) matches
+    // "step". The fourth interval is an ulp longer, so numeric dt keeps H
+    // while "step" takes the full Δ, which can change the result's bits.
+    const H: f64 = 1.0 / 256.0;
+    for (alg, stages) in [
+        ("ForwardEuler", 1u64),
+        ("Heun", 2),
+        ("RK4", 4),
+        ("Rosenbrock23", 2),
+    ] {
+        let leaves = |dt: Value| {
+            json!({"sequence": [{"leaf": "transport", "alg": "SSPRK33", "dt": "step"},
+                                {"leaf": "reaction", "alg": alg, "dt": dt}]})
+        };
+        let run = |dt: Value| {
+            let r = advection(leaves(dt), H, None);
+            let s = spec(&r, (0.0, 4.0 * H), Some(&[2.0 * H, 4.0 * H]));
+            s.forward(&s.u0(), &s.problem.p).unwrap()
+        };
+        let one = run(json!("step"));
+        let fixed = run(json!(H));
+        assert_eq!(
+            one.final_state()
+                .iter()
+                .map(|x| x.to_bits())
+                .collect::<Vec<_>>(),
+            fixed
+                .final_state()
+                .iter()
+                .map(|x| x.to_bits())
+                .collect::<Vec<_>>(),
+            "{alg}"
+        );
+        // Four macro steps: SSPRK33's three stages each, and the reaction
+        // leaf's stages, plus its end-of-step value only with a numeric dt.
+        assert_eq!(one.rhs_calls, 4 * (3 + stages), "{alg}");
+        assert_eq!(fixed.rhs_calls, 4 * (3 + stages + 1), "{alg}");
+    }
+    // The root leaf is given interior stops, so it keeps the value.
+    let r = rc(
+        "toy:advection_reaction",
+        json!({"leaf": "reaction", "alg": "Heun", "dt": "step"}),
+        H,
+        None,
+    );
+    let s = spec(&r, (0.0, 4.0 * H), Some(&[2.0 * H, 4.0 * H]));
+    let f = s.forward(&s.u0(), &s.problem.p).unwrap();
+    assert_eq!(f.rhs_calls, 4 * 3);
+}
+
+#[test]
+fn scoped_one_step_leaves_skip_the_end_of_step_value() {
+    const H: f64 = 1.0 / 256.0;
+    for (scope, units) in [("cell", 64), ("shard", 2)] {
+        let r = advection(
+            json!({"sequence": [
+                {"leaf": "transport", "alg": "SSPRK33", "dt": "step"},
+                {"leaf": "reaction", "alg": "Heun", "dt": "step",
+                 "control": {"dt_scope": scope}, "partition": {"shards": 2}}
+            ]}),
+            H,
+            None,
+        );
+        let s = spec(&r, (0.0, H), None);
+        let f = s.forward(&s.u0(), &s.problem.p).unwrap();
+        assert_eq!(f.accepted, 1 + units, "{scope}");
+        assert_eq!(f.rhs_calls, 3 + 2 * units, "{scope}");
+    }
+}
+
+#[test]
+fn accumulated_leaves_skip_the_end_of_step_value() {
+    const H: f64 = 1.0 / 256.0;
+    let r = rc(
+        "toy:forced_decay",
+        json!({"every": {"leaf": "decay", "alg": "Heun", "dt": "accumulated"},
+               "period": 2.0 * H, "phase": H}),
+        H,
+        None,
+    );
+    // Check the totals through each firing and the step recorded for each invocation.
+    for firings in 1..=2 {
+        let s = spec(&r, (0.0, firings as f64 * 2.0 * H), None);
+        let f = s.forward_with_history(&s.u0(), &s.problem.p).unwrap();
+        assert_eq!(f.rhs_calls, 2 * firings);
+        let invocations: Vec<_> = f
+            .tape
+            .records
+            .iter()
+            .filter_map(|record| match record {
+                TapeRecord::Leaf {
+                    accepted, steps, ..
+                } => Some((*accepted, steps.as_slice())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(invocations.len(), firings as usize);
+        for (i, (accepted, steps)) in invocations.into_iter().enumerate() {
+            assert_eq!(accepted, 1);
+            assert_eq!(steps, &[[i as f64 * 2.0 * H, 2.0 * H]]);
+        }
+    }
+}

@@ -106,6 +106,47 @@ function _node_dot(ops, info, u, z, p, t, held, up, wrt_p; seed = 2)
 end
 
 @testset "algebraic runtime" begin
+    @testset "planned Jacobian entry selection" begin
+        mktempdir() do dir
+            AR.write_plan(AR.plan(joinpath(PFIX, "toy_cubic_roots", "newton.run.json")), dir)
+            run, _ = AR.build_plan_run(dir)
+            node = run.root
+            op = only(node.ops)
+            u = copy(run.u0)
+            p = run.p
+            dofs = node.info.dofs
+            u[dofs] .= eachindex(dofs)
+            @testset "broad solves leave the row index unbuilt" begin
+                for rows in (dofs, reverse(dofs)[1:3])
+                    J = AR.residual_jacobian(node.ops, rows, u, u[rows], p, 0.0)
+                    @test all(i -> J[(i, i)] == -1 - 3u[rows[i]]^2, eachindex(rows))
+                    @test op.by_row.value === nothing
+                end
+            end
+            @testset "group misses leave the full band cache intact" begin
+                AR.with_param_scope(p) do
+                    # Use a new time to seed the full cache under this scope.
+                    t = 1.0
+                    full = AR.residual_jacobian(node.ops, collect(eachindex(u)), u, u, p, t)
+                    vals = op.cache.vals
+                    expected_vals = copy(vals)
+                    @test op.cache.pscope == AR.scope_of(p).id
+                    programs = AR.CellPrograms(["cell"])
+                    for (cell, d) in enumerate(dofs)
+                        jac = () -> AR.residual_jacobian(node.ops, [d], u, [u[d]], p, t)
+                        expected = Dict((1, 1) => full[(d, d)])
+                        @test isequal(jac(), expected)
+                        group = AR.GroupCells(programs, reshape(Int32[cell], 1, 1))
+                        @test isequal(task_local_storage(jac, :esi_group_cells, group), expected)
+                        @test op.cache.valid && op.cache.group === nothing
+                        @test op.cache.vals === vals
+                        @test isequal(vals, expected_vals)
+                    end
+                end
+            end
+        end
+    end
+
     @testset "cubic_roots $case" for case in ("newton", "newton_inexact", "ptc")
         run, pp = _run_case("toy_cubic_roots", case)
         @test run.outputs[end][1] == 1.0
@@ -447,6 +488,46 @@ end
                 end
             end
         end
+    end
+    @testset "relax stops active blocks by observed or measure" begin
+        blocks = [[1, 2], [3, 4], [5, 6], [7]]
+        stopped = BitVector([false, false, false, true])
+        vals = [[-1.0, 0.0, 0.0]]
+        stop = AR.RelaxSlotTable([nothing, (1, 1), (1, 2), nothing, (1, 3), nothing, nothing])
+        φ = [1.0, 1.0, -0.125, 0.0, 0.0, 1.0, 1.0]
+        AR._relax_stop!(stopped, blocks, vals, stop, φ, 0.125)
+        @test stopped == [true, true, false, true]
+    end
+    @testset "relax active-cell buffer" begin
+        on = trues(194)
+        buf = Int[]
+        @test AR._relax_active_cells!(buf, on) === nothing
+        @test isempty(buf)
+
+        fill!(on, false)
+        on[[2, 129, 194]] .= true
+        @test AR._relax_active_cells!(buf, on) === buf
+        @test buf == [2, 129, 194]
+        on[129] = false
+        @test AR._relax_active_cells!(buf, on) == [2, 194]
+    end
+    @testset "relax slots are cached by part mapping" begin
+        F = AR.FrozenDocs(
+            ["field", "scalar", "wrong_size"], nothing, nothing, 9,
+            [1, 2, 3], [[4, 5], [6], [7, 8, 9]], NTuple{3, Int}[]
+        )
+        info = AR.AlgebraicInfo([1, 2, 3], ["z", "z", "w"], fill(nothing, 3), fill(nothing, 3), F)
+        part = Dict("z" => "field")
+        same = Dict("z" => "field")
+        @test same !== part
+        slots = AR._relax_slots(info, F, part)
+        @test slots == [(1, 1), (1, 2), nothing]
+        @test AR._relax_slots(info, F, same) === slots
+
+        other = AR._relax_slots(info, F, Dict("z" => "scalar"))
+        @test other !== slots
+        @test other == [(2, 1), (2, 1), nothing]
+        @test_throws AR.ConfigError AR._relax_slots(info, F, Dict("z" => "wrong_size"))
     end
     @testset "box_relax_last: one evaluation per relax pass (D245)" begin
         # The frozen residual document gives the residual: a pass evaluates

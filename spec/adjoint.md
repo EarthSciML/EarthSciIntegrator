@@ -563,6 +563,8 @@ For a step map $\Phi_n$, random directions $(\delta u, \delta p, \delta F)$ and 
 - the tangent $\delta u_{n+1}$ come from the frozen-tape tangent-linear step;
 - $(\lambda_n, \bar p, \bar F)$ come from the adjoint step with $\bar p = \bar F = 0$ on entry.
 
+$\delta p$ is nonzero only in the parameters of the run's `wrt`. $\bar p$ is the derivative with respect to those parameters, and an operator need not form the rest: a plan's parameter products cover only those (spec/plan.md §6.6, operator-interface.md §8.3). A parameter bound by `bind_dt` is never in `wrt` (§5.8).
+
 Then
 
 ```math
