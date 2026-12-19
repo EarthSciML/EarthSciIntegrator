@@ -5140,6 +5140,10 @@ struct PlannedRelaxCells {
     /// The frozen layout (the frozen residual document's states).
     nf: usize,
     tolf: Vec<usize>,
+    /// A frozen-layout state kept between evaluations (D255): only the
+    /// positions `tolf` lists are ever written, so the zeros elsewhere
+    /// stay and the next evaluation writes just those positions again.
+    frozen_buf: Mutex<Vec<f64>>,
 }
 
 impl Document {
@@ -5314,6 +5318,7 @@ impl PlannedRelaxCells {
             f_at,
             nf: fz.nf,
             tolf: fz.tolf.clone(),
+            frozen_buf: Mutex::new(Vec::new()),
         }))
     }
 
@@ -5368,8 +5373,11 @@ impl crate::algebraic::RelaxCells for PlannedRelaxCells {
     ) -> Result<(), String> {
         let (flat, on) = self.listed(cells);
         let uf = self.frozen_state(x);
-        self.frozen
-            .eval(&uf, p, t, &flat, |du| self.write_frozen(du, &on, vals))
+        let done = self
+            .frozen
+            .eval(&uf, p, t, &flat, |du| self.write_frozen(du, &on, vals));
+        self.keep_frozen_state(uf);
+        done
     }
 
     fn gives_residual(&self) -> bool {
@@ -5396,6 +5404,7 @@ impl crate::algebraic::RelaxCells for PlannedRelaxCells {
                     }
                 }
             });
+            self.keep_frozen_state(uf);
             if done.is_ok() {
                 return Ok(());
             }
@@ -5411,11 +5420,20 @@ impl crate::algebraic::RelaxCells for PlannedRelaxCells {
 impl PlannedRelaxCells {
     /// The frozen layout's state at the model state `x`.
     fn frozen_state(&self, x: &[f64]) -> Vec<f64> {
-        let mut uf = vec![0.0; self.nf];
+        let mut uf =
+            std::mem::take(&mut *self.frozen_buf.lock().unwrap_or_else(|e| e.into_inner()));
+        if uf.len() != self.nf {
+            uf = vec![0.0; self.nf];
+        }
         for (i, &j) in self.tolf.iter().enumerate() {
             uf[j] = x[i];
         }
         uf
+    }
+
+    /// Hands a state [`Self::frozen_state`] made back for the next one.
+    fn keep_frozen_state(&self, uf: Vec<f64>) {
+        *self.frozen_buf.lock().unwrap_or_else(|e| e.into_inner()) = uf;
     }
 
     /// The frozen observeds from the frozen residual document's output
