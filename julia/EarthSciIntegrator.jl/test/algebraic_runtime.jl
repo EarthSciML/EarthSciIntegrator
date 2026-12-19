@@ -956,6 +956,38 @@ end
         err, D = _fd_error(run)
         @test err <= 1.0e-6
     end
+    @testset "DAE initialization stops each independent block (D256)" begin
+        mktempdir() do dir
+            fixture = joinpath(PFIX, "block_steps")
+            model = JSON.parsefile(joinpath(fixture, "model.esm"))
+            pair = model["models"]["Pair"]
+            pair["variables"]["a"]["default"] = [1.0e-8, 1.0]
+            pair["variables"]["z0"]["default"] = [0.0, 0.0]
+            delete!(pair["variables"], "c")
+            idx(v) = Dict("op" => "index", "args" => [v, "i"])
+            # G = a[i] * (1 - z[i]); only the second cell needs a Newton step.
+            only(pair["equations"])["lhs"]["expr"] =
+                Dict("op" => "*", "args" => [idx("a"), Dict("op" => "-", "args" => [1, idx("z")])])
+            write(joinpath(dir, "model.esm"), JSON.json(model))
+            rc = JSON.parsefile(joinpath(fixture, "newton_block.run.json"))
+            rc["schedule"] = Dict(
+                "coupled" => ["pair"], "alg" => "Rodas4",
+                "initialize" => Dict(
+                    "newton" => Dict(), "linsolve" => "block_lu", "step_scope" => "block",
+                    "converged" => Dict("residual" => 1.0e-6),
+                ),
+            )
+            rcpath = joinpath(dir, "run.json")
+            write(rcpath, JSON.json(rc))
+            out = mkpath(joinpath(dir, "plan"))
+            AR.write_plan(AR.plan(rcpath), out)
+            run, _ = AR.build_plan_run(out)
+            node = run.root
+            ctx = AR.ExecCtx(1, 1.0, Dict{String, Int}(), AR.ForwardMode(run.tape, run.controllers))
+            u = AR.dae_initialize(run, ctx, node, run.u0, 0.0)
+            @test u[node.dae.info.dofs] == [0.0, 1.0]
+        end
+    end
     # The adjoint of an index-1 DAE (spec/adjoint.md §5.10, D127) with respect
     # to the initial state: ESDIRK steps with σM − J and the consistent
     # initialization as a §4.6 solve; finite differences of the frozen-tape

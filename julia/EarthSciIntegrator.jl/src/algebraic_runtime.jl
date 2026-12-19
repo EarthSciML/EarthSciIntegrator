@@ -1926,13 +1926,15 @@ function dae_info(spec::AbstractDict, prob::ToyProblem, id, names, leafstate)
     any(i -> any(!isnothing, i.lower) || any(!isnothing, i.upper), infos) &&
         throw(ConfigError("coupled node $id: a bounded unknown in a DAE is not specified (unsupported_dae_bounds)"))
     # One algebraic operator's frozen documents serve a picard or rel_change
-    # initialization (spec/plan.md §6.5), and its blocks a block_lu one; with
-    # two or more the planner refuses an initialize that needs them
-    # (unsupported_dae_initialize, spec/plan.md §7.1).
+    # initialization (spec/plan.md §6.5). Block LU uses that operator's blocks
+    # and their locality. With two or more algebraic operators the planner
+    # refuses an initialize that needs them (unsupported_dae_initialize,
+    # spec/plan.md §7.1).
     one = length(infos) == 1
     info = AlgebraicInfo(
         dofs, znames, Any[nothing for _ in dofs], Any[nothing for _ in dofs], one ? only(infos).frozen : nothing,
-        one ? only(infos).blocks : nothing, nothing, Dict{String, Vector{Int}}(), reduce(vcat, (i.vjp for i in infos)), Any[]
+        one ? only(infos).blocks : nothing, nothing, Dict{String, Vector{Int}}(),
+        reduce(vcat, (i.vjp for i in infos)), Any[], nothing, nothing, one && only(infos).independent
     )
     model_dofs = leafstate === nothing ? collect(1:prob.N) : leafstate.dofs
     zset = Set(dofs)

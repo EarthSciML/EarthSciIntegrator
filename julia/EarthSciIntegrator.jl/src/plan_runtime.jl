@@ -2079,10 +2079,20 @@ function plan_problem(
     # A frozen operator or an explicitly advanced split operator can omit
     # its Jacobian. Implicit split operators may provide only the own-state bands.
     root = build_snode(schedule, "root", "/schedule", false)
-    block_steps = Set(
-        String(node.spec["solve"]) for node in allnodes(root)
-            if node.kind == "solve" && get(node.spec["method"], "step_scope", "") == "block"
-    )
+    block_steps = Set{String}()
+    for node in allnodes(root)
+        if node.kind == "solve" && get(node.spec["method"], "step_scope", "") == "block"
+            push!(block_steps, node.spec["solve"])
+        elseif node.kind == "coupled"
+            init = get(node.spec, "initialize", nothing)
+            init === nothing && continue
+            get(init, "step_scope", "") == "block" || continue
+            ls = get(init, "linsolve", nothing)
+            ls isa AbstractDict && (haskey(ls, "block_lu") || haskey(ls, "sparse_block_lu")) || continue
+            alg = filter(n -> first_kind(n) == "residual", leaf_ops(node))
+            length(alg) == 1 && push!(block_steps, only(alg))
+        end
+    end
     fonly = frozen_only(root)
     split_only, implicit_split = split_jacobian_uses(
         root, name -> begin
