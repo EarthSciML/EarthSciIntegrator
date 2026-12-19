@@ -7,10 +7,9 @@
     PlanServer
 
 A plan loaded once for runs with other defaults (D218,
-[`serve_plan`](@ref)): its run, its problem, the parameter vector with the
-array parameters set so far, and what the initial state of a run with other
-defaults is recomputed from (the first operator's right-hand-side
-document, spec/operator-interface.md §8.2).
+[`serve_plan`](@ref)): its run, its problem, its current parameters, and what
+the initial state of a run with other defaults is recomputed from (the first
+operator's right-hand-side document, spec/operator-interface.md §8.2).
 """
 mutable struct PlanServer
     run::Run
@@ -29,7 +28,7 @@ mutable struct PlanServer
 end
 
 """
-    PlanServer(dir; threads = 1, model = nothing, cache_root = nothing, url_overrides = Dict(), array_parameters = nothing) -> PlanServer
+    PlanServer(dir; threads = 1, model = nothing, cache_root = nothing, url_overrides = Dict(), array_parameters = nothing, passes = nothing) -> PlanServer
 
 Load the plan in `dir` with the array parameters its runs set in run-time
 slots ([`build_plan_run`](@ref) with `array_parameters`), for
@@ -37,14 +36,15 @@ slots ([`build_plan_run`](@ref) with `array_parameters`), for
 `array_parameters` the names the host gives (D265), every other one baked
 into the documents. They are held apart from the parameter vector, which
 holds the scalars (and the elements of an array an increment feeds), in the
-plan's array store, versioned, as the Rust runtime holds them.
+plan's array store, versioned, as the Rust runtime holds them. Initial states
+of later runs use the same optimization pass switches as the loaded plan (D249).
 """
 function PlanServer(
         dir::AbstractString; threads::Integer = 1, model = nothing, cache_root = nothing,
-        url_overrides = Dict{String, String}(), array_parameters = nothing
+        url_overrides = Dict{String, String}(), array_parameters = nothing, passes = nothing
     )
     named = array_parameters === nothing ? nothing : Set{String}(String(x) for x in array_parameters)
-    run, pp = build_plan_run(dir; threads, model, cache_root, url_overrides, array_parameters = something(named, true))
+    run, pp = build_plan_run(dir; threads, model, cache_root, url_overrides, array_parameters = something(named, true), passes)
     run.planned_output === nothing || throw(UnsupportedError("serve mode does not support plans with Zarr output sinks"))
     plan = pp.plan
     names = schedule_operators(plan["schedule"])
@@ -117,14 +117,28 @@ function initial_with_defaults(s::PlanServer, defaults::AbstractDict)
     end
     file = EarthSciAST.load_string(JSON.json(doc); base_path = dirname(abspath(s.initial_path)))
     if s.pp.forcing !== nothing && ic_reads(s.initial_flat, Set{String}(keys(s.pp.plan["forcing"])))
-        return data_initial_state(file, s.pp.forcing, s.run.tspan, s.pp.layout)
+        return data_initial_state(file, s.pp.forcing, s.run.tspan, s.pp.layout, s.pp.builds)
     end
-    flat = EarthSciAST.flatten(file)
-    # Built as the plan's documents are (`build_plan_document`).
-    prob = esm_problem_unset_initial(flat, s.run.tspan, NaN; compiler = :native, program_build = true, runtime_array_parameters = true)
-    return initial_state_in_layout(prob.u0, prob.var_map, s.pp.layout) do n
+    # Built as the plan's documents are (`build_plan_document`): from the
+    # document when projection pushdown is on, which rewrites a document
+    # before it is flattened.
+    input = get(s.pp.builds.switches, "projection_pushdown", false) ? file : EarthSciAST.flatten(file)
+    prob = build_problem(
+        s.pp.builds, input, s.run.tspan; fill = NaN, compiler = :native, program_build = true,
+        runtime_array_parameters = true, note = false
+    )
+    u = initial_state_in_layout(prob.u0, prob.var_map, s.pp.layout) do n
         throw(ConfigError("$(basename(s.initial_path)) with the run's defaults has no state element $n"))
     end
+    # EarthSciAST may return NaN for an invalid IC with run-supplied defaults.
+    # Keep NaN placeholders for states whose initial values the plan leaves unset.
+    for i in eachindex(u, s.u0)
+        if isnan(u[i]) && !isnan(s.u0[i])
+            throw(ConfigError("$(basename(s.initial_path)): initial condition for $(s.pp.layout.names[i]) evaluated to NaN"))
+        end
+    end
+    note_build!(s.pp.builds, "initial state", problem_records(prob))
+    return u
 end
 
 """
@@ -275,7 +289,7 @@ function write_states_json(path::AbstractString, run::Run)
 end
 
 """
-    serve_plan(dir; input = stdin, output = stdout, diagnostics = stderr, threads = 1, model = nothing, cache_root = nothing, url_overrides = Dict(), array_parameters = nothing)
+    serve_plan(dir; input = stdin, output = stdout, diagnostics = stderr, threads = 1, model = nothing, cache_root = nothing, url_overrides = Dict(), array_parameters = nothing, passes = nothing, pass_summary = false)
 
 Load the plan in `dir` once and run it once per line of `input` (D218), as
 the Rust runtime's `run_plan --serve`: each line a JSON object `{"values":
@@ -287,15 +301,21 @@ request on `output`. The load time and each run's times go to
 destinations are fixed across requests. `array_parameters`, the names of the
 array parameters the requests set (D265), bakes every other one into the
 documents; a request that sets another is refused, naming it.
+
+`passes` is [`plan_problem`](@ref)'s (D249): after the load,
+`diagnostics` gets the switches, whether the run is a
+measuring run, and with `pass_summary = true` the summary of the passes
+([`report_passes`](@ref)).
 """
 function serve_plan(
         dir::AbstractString; input::IO = stdin, output::IO = stdout, diagnostics::IO = stderr,
         threads::Integer = 1, model = nothing, cache_root = nothing, url_overrides = Dict{String, String}(),
-        array_parameters = nothing
+        array_parameters = nothing, passes = nothing, pass_summary::Bool = false
     )
     t0 = time()
-    s = PlanServer(dir; threads, model, cache_root, url_overrides, array_parameters)
+    s = PlanServer(dir; threads, model, cache_root, url_overrides, array_parameters, passes)
     println(diagnostics, "load ", round(time() - t0; digits = 2), " s")
+    report_passes(diagnostics, s.pp; summary = pass_summary)
     flush(diagnostics)
     for line in eachline(input)
         isempty(strip(line)) && continue

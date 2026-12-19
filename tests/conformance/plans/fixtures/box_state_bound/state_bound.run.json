@@ -1,6 +1,7 @@
 {
   "esm_integrator": "0.1.0",
   "model": "model.esm",
+  "passes": {"solve_invariants": true},
   "description": "A solve's upper bound that reads a state the node does not solve (D171): the forward-Euler leaf moves x from 1 to 0, and the solve that follows caps z at zmax (1 + x) = (0.25, 10) at that state, so z[1] ends at its upper bound 0.25.",
   "operators": {
     "box": {
