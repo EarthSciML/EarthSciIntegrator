@@ -125,12 +125,31 @@ builds a Problem (D249). With `note`, it is one of the plan's builds, named
 ([`note_build!`](@ref)).
 """
 function build_problem(b::PassBuilds, input, tspan; fill = nothing, label::AbstractString = "initial state", note::Bool = true, kwargs...)
+    if input isa SelectedSource
+        return build_problem(b, input.doc, tspan; fill, label, note, select_flat = input.select, kwargs...)
+    end
     prob = fill === nothing ?
         EarthSciAST.esm_problem(input, tspan; passes = b.switches, kwargs...) :
         esm_problem_unset_initial(input, tspan, fill; passes = b.switches, kwargs...)
     note && note_build!(b, label, problem_records(prob))
     return prob
 end
+
+"""
+    SelectedSource(doc, select)
+
+The unflattened source `doc` of a document whose equations are selected after
+flattening by `select` (a function of the flattened system): built with
+EarthSciAST's `select_flat`, so the document passes that run before
+flattening (`projection_pushdown`) reach it.
+"""
+struct SelectedSource
+    doc::Any
+    select::Any
+end
+
+"""Whether this EarthSciAST's `esm_problem` takes `select_flat` (after 0.21.1)."""
+const SELECT_FLAT = any(m -> :select_flat in Base.kwarg_decl(m), methods(EarthSciAST.esm_problem))
 
 """The pass records of the Problem `prob`, standing for it among a plan's builds (a Problem is not kept)."""
 problem_records(prob) = collect(EarthSciAST.pass_records(prob))

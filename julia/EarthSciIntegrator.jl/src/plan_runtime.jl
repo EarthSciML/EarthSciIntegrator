@@ -241,7 +241,7 @@ struct PlanDocument
     # With projection pushdown on, the document before flattening, which a
     # rebuild takes instead of `flat` (the pass rewrites it before it is
     # flattened); `nothing` otherwise (D249).
-    source::Union{Nothing, EarthSciAST.EsmFile}
+    source::Union{Nothing, EarthSciAST.EsmFile, SelectedSource}
     # The builds the load made for this document (its program, and the
     # Problem of its initial state when that is built apart), noted again in
     # the builds of another plan a cache hands the document to (D249).
@@ -2107,16 +2107,22 @@ function plan_problem(
             json = String(bytes)
             observeds_only || return build_plan_document(path, op, tspan; builds, json, arrays, threads = workers)
             # The selection is made after flattening, and projection pushdown
-            # rewrites a document before it is flattened (EarthSciAST refuses a
-            # flattened one): with the pass on, this document cannot be built.
-            get(builds.switches, "projection_pushdown", false) && throw(
+            # rewrites a document before it is flattened: with the pass on, the
+            # document is built from its source with the selection applied
+            # after EarthSciAST flattens it (`select_flat`). An EarthSciAST
+            # without `select_flat` (0.21.1) cannot, so the pass is refused.
+            pushdown = get(builds.switches, "projection_pushdown", false)
+            pushdown && !SELECT_FLAT && throw(
                 ConfigError(
                     "operator '$op': $(basename(path)): projection_pushdown=on cannot build its frozen observeds, " *
-                        "which are selected after the document is flattened; load the plan without it (D249)"
+                        "which are selected after the document is flattened, with EarthSciAST " *
+                        "$(pkgversion(EarthSciAST)), which has no `select_flat`; load the plan without it (D249)"
                 )
             )
             parsed = with_plan_document_error(path, op) do
-                nothing, frozen_observeds_flat(EarthSciAST.flatten(EarthSciAST.load_string(json; base_path = dirname(abspath(path)))))
+                file = EarthSciAST.load_string(json; base_path = dirname(abspath(path)))
+                (pushdown ? SelectedSource(file, frozen_observeds_flat) : nothing),
+                    frozen_observeds_flat(EarthSciAST.flatten(file))
             end
             return build_plan_document(path, op, tspan; builds, parsed, arrays, threads = workers)
         end

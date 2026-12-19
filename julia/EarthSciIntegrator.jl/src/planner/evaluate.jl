@@ -329,13 +329,17 @@ The value is a placeholder that nothing reads: the caller takes the initial
 state from `full` and evaluates the program only at states it passes. One
 rather than zero only so that, were it ever evaluated there, a term dividing
 by the state would not be infinite. For a derived document with projection
-pushdown enabled, remove the equations from its unflattened source.
+pushdown enabled, remove the equations from its unflattened source (a
+[`SelectedSource`](@ref) stays one).
 """
 function without_ic(flat::EarthSciAST.FlattenedSystem, full; source = nothing)
     slotted = Set{String}(first(split(String(k), '[')) for k in keys(full.var_map))
     u0 = Dict{String, Float64}(n => 1.0 for (n, v) in flat.state_variables if v.default === nothing && n in slotted)
     input = if source === nothing
         EarthSciAST.FlattenedSystem(flat; field_ics = empty(flat.field_ics))
+    elseif source isa SelectedSource
+        # Its selection is made after the build flattens it.
+        first(without_ic(flat, full; source = source.doc)) |> doc -> SelectedSource(doc, source.select)
     else
         doc = EarthSciAST.serialize_esm_file(source)
         drop_ic!(doc["models"])

@@ -74,18 +74,30 @@ using Test
         @test projection.on && projection.builds == summary.builds >= 2
     end
 
-    @testset "frozen observeds selected after flattening refuse projection pushdown" begin
+    @testset "frozen observeds selected after flattening take projection pushdown" begin
         # EarthSciAST's projection pushdown rewrites a document before it is
-        # flattened; a relaxation's frozen observeds are selected after.
+        # flattened; a relaxation's frozen observeds are selected after, which
+        # EarthSciAST's `select_flat` does inside the build. An EarthSciAST
+        # without it refuses the pass for them.
         out = mktempdir()
         ESI.write_plan(ESI.plan(joinpath(PFIX, "box_relax_last", "last.run.json")), out)
-        err = try
-            plan_problem(out; passes = "projection_pushdown=on")
-            nothing
-        catch e
-            e
+        if ESI.SELECT_FLAT
+            run_on, on = ESI.build_plan_run(out; passes = "projection_pushdown=on")
+            s = pass_summary(on)
+            @test only(r for r in s.passes if r.name == "projection_pushdown").builds == s.builds
+            run_off, _ = ESI.build_plan_run(out)
+            ESI.forward!(run_on)
+            ESI.forward!(run_off)
+            @test run_on.outputs[end][2] == run_off.outputs[end][2]
+        else
+            err = try
+                plan_problem(out; passes = "projection_pushdown=on")
+                nothing
+            catch e
+                e
+            end
+            @test err isa ConfigError && occursin("select_flat", err.msg)
         end
-        @test err isa ConfigError && occursin("projection_pushdown=on", err.msg)
         @test pass_summary(plan_problem(out; passes = "interning=off")).builds > 0
     end
 
