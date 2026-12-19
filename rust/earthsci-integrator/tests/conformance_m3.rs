@@ -257,8 +257,13 @@ fn lanes_equal_the_whole_domain_program() {
             },
         ),
     ] {
-        let c = case_json(id);
-        let lanes = lane_result(&c, v, "lanes");
+        let mut c = case_json(id);
+        // Five macro steps cross the midnight forcing file boundary and let
+        // the shard case reshard and use the new partition. The invariance
+        // and scope-agreement tests still use the full conformance interval.
+        c["tspan"] = json!([85800.0, 87300.0]);
+        c["saveat"] = json!([86400.0, 87300.0]);
+        let lanes = run(&c, v, "lanes");
         let whole = run_as(&c, v, "whole", true);
         if let Err(e) = bitwise_same(&lanes, &whole) {
             panic!("{id}: lane programs differ from the whole-domain program: {e}");

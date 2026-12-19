@@ -24,12 +24,11 @@ out=$CARGO_PROFILE
 [ "$CARGO_PROFILE" = dev ] && out=debug
 # Extra arguments to cargo build (default --locked).
 flags=${CARGO_FLAGS---locked}
+# Build the native examples together so their shared dependencies only
+# need the feature set used by run_plan.
 # shellcheck disable=SC2086
 $cargo build --profile "$CARGO_PROFILE" --manifest-path "$root/rust/Cargo.toml" $flags \
-    -p earthsci-integrator-planner --example plan_one
-# shellcheck disable=SC2086
-$cargo build --profile "$CARGO_PROFILE" --manifest-path "$root/rust/Cargo.toml" $flags \
-    -p earthsci-integrator --example run_plan
+    -p earthsci-integrator-planner -p earthsci-integrator --example plan_one --example run_plan
 $cargo build --release --locked --manifest-path "$root/tools/wasm-replay/rustlibm/Cargo.toml" \
     --target-dir "$target/rustlibm"
 rustlibm=$target/rustlibm/release/librustlibm.so

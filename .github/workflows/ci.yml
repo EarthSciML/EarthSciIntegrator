@@ -145,6 +145,10 @@ jobs:
   rust:
     name: Rust
     runs-on: ubuntu-latest
+    env:
+      # Keep backtrace locations while cutting debug data written and linked
+      # for the workspace tests and native and WebAssembly examples.
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -165,20 +169,21 @@ jobs:
         run: cargo test --manifest-path rust/Cargo.toml --locked -p earthsci-integrator --features zarr-output --test zarr_output
       - name: Planned Zarr streams require the native feature
         run: cargo test --manifest-path rust/Cargo.toml --locked -p earthsci-integrator --no-default-features --test zarr_output
-      - name: In-memory WebAssembly build
-        run: cargo check --manifest-path rust/Cargo.toml --locked -p earthsci-integrator --no-default-features --target wasm32-unknown-unknown
       # D248: plans with grouped subcycles (one in lock-step batches) run
-      # under WebAssembly in Node (the runner's own), on one thread, and
-      # write the states of the native runs with the math functions
-      # WebAssembly links, byte for byte.
+      # under WebAssembly in Node. This also builds and links the in-memory
+      # runtime for wasm32 without default features. Both plans must start
+      # zero threads and match the native runs using the same math library.
       - name: Grouped subcycles under WebAssembly
         run: tests/wasm/check.sh "$(mktemp -d)"
       - name: Stream the shared fixture with run_plan
         run: |
           fixture="$(mktemp -d)"
           cp tests/conformance/output/{model.esm,zarr.run.json} "$fixture"
-          cargo run --manifest-path rust/Cargo.toml --locked -p earthsci-integrator-planner --example plan_one -- "$fixture/zarr.run.json" "$fixture/plan"
-          cargo run --manifest-path rust/Cargo.toml --locked -p earthsci-integrator --features zarr-output --example run_plan -- "$fixture/plan" Air.T Sea.height
+          cargo build --manifest-path rust/Cargo.toml --locked \
+            -p earthsci-integrator-planner -p earthsci-integrator \
+            --features earthsci-integrator/zarr-output --example plan_one --example run_plan
+          rust/target/debug/examples/plan_one "$fixture/zarr.run.json" "$fixture/plan"
+          rust/target/debug/examples/run_plan "$fixture/plan" Air.T Sea.height
           test -f "$fixture/results.zarr/grids/air/output_manifest.json"
           test -f "$fixture/results.zarr/grids/sea/output_manifest.json"
       - name: Upload conformance result files

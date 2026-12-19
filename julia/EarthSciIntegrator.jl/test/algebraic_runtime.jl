@@ -31,11 +31,14 @@ function Base.getindex(u::ARReadState, j::Int)
     return u.values[j]
 end
 
-"""Plan the fixture case, run it forward, and return the run and its problem."""
+# The planner fixture suite regenerates these plans and checks their bytes.
+_algebraic_golden(fixture, case) = joinpath(PFIX, fixture, "$case.golden")
+# Several solver settings use the same residual and Jacobian documents.
+const ALGEBRAIC_DOCUMENT_CACHE = Dict()
+
+"""Run the fixture's checked plan and return the run and its problem."""
 function _run_case(fixture, case)
-    out = mktempdir()
-    AR.write_plan(AR.plan(joinpath(PFIX, fixture, "$case.run.json")), out)
-    run, pp = AR.build_plan_run(out)
+    run, pp = AR.build_plan_run(_algebraic_golden(fixture, case); cache = ALGEBRAIC_DOCUMENT_CACHE)
     AR.forward!(run; history = true)
     return run, pp
 end
@@ -44,12 +47,10 @@ _end(run, pp, v) = run.outputs[end][2][AR.layout_dofs(pp, [v])]
 _solve_record(run) = only(r for r in run.tape.records if r isa AR.SolveRecord)
 
 
-"""Plan the fixture case and run it forward with its run config's `adjoint`."""
+"""Run the fixture's checked plan with its run config's `adjoint`."""
 function _adjoint_run(fixture, case)
-    out = mktempdir()
     rcpath = joinpath(PFIX, fixture, "$case.run.json")
-    AR.write_plan(AR.plan(rcpath), out)
-    pp = AR.plan_problem(out)
+    pp = AR.plan_problem(_algebraic_golden(fixture, case); cache = ALGEBRAIC_DOCUMENT_CACHE)
     cfg = Dict{String, Any}(
         "esm_integrator" => pp.plan["esm_integrator"], "schedule" => pp.plan["schedule"], "step" => pp.plan["step"],
         "adjoint" => JSON.parsefile(rcpath)["adjoint"]
@@ -760,15 +761,17 @@ end
             end
         end
     end
-    @testset "robertson_dae $case" for (case, rtol) in (("rodas4", 1.0e-8), ("kvaerno4", 1.0e-6), ("trbdf2", 1.0e-4), ("inconsistent", 1.0e-8))
+    @testset "robertson_dae" begin
         ode, opp = _run_case("toy_robertson", "rodas4")
-        run, pp = _run_case("toy_robertson_dae", case)
-        @test run.outputs[end][1] == 40.0
-        y = [_end(run, pp, "Rober.y1")[1], _end(run, pp, "Rober.y2")[1], _end(run, pp, "Rober.y3")[1]]
-        @test isapprox(y[1], _end(ode, opp, "Kinetics.y1")[1]; rtol)
-        @test isapprox(y[2], _end(ode, opp, "Kinetics.y2")[1]; rtol)
-        # The algebraic equation holds exactly at the step ends (stiffly accurate methods).
-        @test abs(1 - sum(y)) <= 1.0e-14
+        @testset "$case" for (case, rtol) in (("rodas4", 1.0e-8), ("kvaerno4", 1.0e-6), ("trbdf2", 1.0e-4), ("inconsistent", 1.0e-8))
+            run, pp = _run_case("toy_robertson_dae", case)
+            @test run.outputs[end][1] == 40.0
+            y = [_end(run, pp, "Rober.y1")[1], _end(run, pp, "Rober.y2")[1], _end(run, pp, "Rober.y3")[1]]
+            @test isapprox(y[1], _end(ode, opp, "Kinetics.y1")[1]; rtol)
+            @test isapprox(y[2], _end(ode, opp, "Kinetics.y2")[1]; rtol)
+            # The algebraic equation holds exactly at the step ends (stiffly accurate methods).
+            @test abs(1 - sum(y)) <= 1.0e-14
+        end
     end
     # The adjoint of a solve (spec/adjoint.md §4.6, D127): the parameter
     # products, a parameter and an observed bound, the per-invocation
