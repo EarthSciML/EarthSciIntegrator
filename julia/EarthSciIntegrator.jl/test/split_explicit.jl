@@ -611,6 +611,10 @@ end
         @test !EarthSciIntegrator.provides(op, :vjp_u)
         @test handle.value === nothing
 
+        ops = EarthSciIntegrator.OperatorSum((pp.prob.operators["transport"], op))
+        @test odefunction(ops).jac === nothing
+        @test odefunction(ops; inplace = false).jac === nothing
+
         # A joint implicit leaf would need the omitted derivative dB'/dA.
         cfg = Dict{String, Any}("esm_integrator" => "0.1.0", "step" => pp.plan["step"])
         cfg["schedule"] = Dict(

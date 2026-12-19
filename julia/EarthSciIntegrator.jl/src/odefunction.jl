@@ -3,7 +3,8 @@
 # (A SciMLBase package extension until SciMLBase became a dependency.)
 
 function odefunction(ops::OperatorSum; inplace::Bool = true)
-    has_jac = all(op -> provides(op, :jac), ops.ops)
+    # Unbound planned operators act on the full model state.
+    has_jac = all(op -> provides(op, :jac) && (!(op isa PlannedOperator) || isempty(op.unscattered_reads)), ops.ops)
     has_tgrad = all(op -> !depends_on_t(op) || provides(op, :ft), ops.ops)
     if inplace
         f! = (du, u, p, t) -> (eval_rhs!(du, ops, u, p, t); nothing)
