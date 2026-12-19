@@ -139,6 +139,33 @@ using Test
     rc["passes"] = Dict("handed_observeds" => false)
     @test outputs(twice) == outputs(planned(rc))
 
+    @testset "limit shared with the macro controller" begin
+        rc = run_config("handed")
+        rc["step"] = Dict("limits" => ["R.q"])
+        dy = rc["schedule"]["sequence"][2]
+        rc["schedule"]["sequence"][2] = Dict("subcycle" => Dict("sequence" => [dy]), "limits" => ["R.q"])
+        shared = planned(rc)
+        spans = JSON.parsefile(joinpath(shared, "plan.json"))["handed"]
+        @test all(h -> !haskey(h["readers"], "derived/R.q.limit.esm"), spans)
+        rc["passes"] = Dict("handed_observeds" => false)
+        @test outputs(shared) == outputs(planned(rc))
+    end
+
+    @testset "map used in split-explicit stages" begin
+        rc = run_config("handed")
+        seq = rc["schedule"]["sequence"]
+        deleteat!(seq, [1, 3]) # dx and dz advance in the split node.
+        push!(
+            seq, Dict("split_explicit" => Dict(
+                "slow" => "dx", "fast" => ["dz"], "alg" => "WRF_RK3", "substeps" => 2, "stage_map" => ["hold"],
+            ))
+        )
+        stage = planned(rc)
+        @test !haskey(JSON.parsefile(joinpath(stage, "plan.json")), "handed")
+        rc["passes"] = Dict("handed_observeds" => false)
+        @test outputs(stage) == outputs(planned(rc))
+    end
+
     # A listed state the document does not declare.
     bad = copied(on)
     rewrite(joinpath(bad, "plan.json")) do pj

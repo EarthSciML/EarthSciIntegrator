@@ -542,7 +542,7 @@ function cell_read_blocks(d::PlanDocument, sets::Vector{String})
                     i in dims && continue
                     slots = Int[s + j * b.strides[i] for j in 0:(length(b.storage[i]) - 1) for s in slots]
                 end
-                push!(blocks, CellReadBlock(slots, strides))
+                push!(blocks, CellReadBlock(b.base, slots, strides))
             end
             return blocks
         end

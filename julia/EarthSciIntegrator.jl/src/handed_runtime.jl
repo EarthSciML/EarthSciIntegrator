@@ -39,14 +39,18 @@ function parse_handed(plan)
     return out
 end
 
-"""The open spans' values of a task, by key (`(values, at_cells)`), the spans evaluated before their entry with the number of children run then, and that number."""
+# Each cell-scoped value carries its 0-based offset within its observed's block.
+const HandedCellValues = Vector{Vector{Tuple{Int, Float64}}}
+const HandedValues = Union{Vector{Vector{Float64}}, HandedCellValues}
+
+"""The open spans' values of a task, by key, the spans evaluated before their entry with the number of children run then, and that number."""
 mutable struct HandedStore
     owner::Task
-    spans::Dict{Int, Tuple{Vector{Vector{Float64}}, Bool}}
+    spans::Dict{Int, HandedValues}
     pre::Dict{Int, Int}
     runs::Int
 end
-HandedStore() = HandedStore(current_task(), Dict{Int, Tuple{Vector{Vector{Float64}}, Bool}}(), Dict{Int, Int}(), 0)
+HandedStore() = HandedStore(current_task(), Dict{Int, HandedValues}(), Dict{Int, Int}(), 0)
 
 """
 The current task's store. A task started with a copy of another's task-local
@@ -119,17 +123,36 @@ function handed_open!(h::HandedRuntime, key, u, p, t, pre)
     F = h.docs[key]
     whole = get(task_local_storage(), :esi_group_cells, nothing) !== nothing &&
         !all(r -> group_cell_program(r) !== nothing, h.readers[key])
-    vals, cells = if whole
+    vals = if whole
         task_local_storage(:esi_group_cells, nothing) do
-            frozen_values(F, u, p, t), false
+            frozen_values(F, u, p, t)
         end
     else
-        frozen_values(F, u, p, t), group_cell_program(F.observeds.prog) !== nothing
+        handed_values(F, u, p, t)
     end
     s = handed_store()
-    s.spans[key] = ([Vector{Float64}(v) for v in vals], cells)
+    s.spans[key] = vals
     pre ? (s.pre[key] = s.runs) : delete!(s.pre, key)
     return nothing
+end
+
+"""Read only the slots written by a group's producer, with offsets relative to each frozen output block."""
+function handed_values(F, u, p, t)
+    d = F.observeds
+    gc = group_cell_program(d.prog)
+    gc === nothing && return frozen_values(F, u, p, t)
+    blocks = cell_read_blocks(d, gc.sets)
+    return evaluate_frozen(F, u, p, t) do du
+        map(F.fdofs) do ds
+            isempty(ds) && return Tuple{Int, Float64}[]
+            base = d.perm[first(ds)]
+            i = findfirst(b -> b.base == base, blocks)
+            i === nothing && return Tuple{Int, Float64}[]
+            b = blocks[i]
+            shift = cell_read_shift(b, gc.cells, 1)
+            return Tuple{Int, Float64}[(s + shift - base, du[s + shift]) for s in b.slots]
+        end
+    end
 end
 
 """Whether span `key` was evaluated before its entry with no child run since."""
@@ -196,32 +219,21 @@ function with_handed(d::PlanDocument, states, opname)
     return _with(d; handed = slots)
 end
 
-"""
-The handed states' values of `d` into `U` (§6.14); an error when a span is
-not open, or when it was evaluated at a group's cells and `d` is not. At a
-group's cell, `cell_slots` are the slots the cell program reads there
-(`(slot, DOF)`, as [`group_cell_slots`](@ref) gives them), and only those
-of the handed states are set: a cell program reads a state only at its
-cells, and the whole of each state would be copied for every call
-otherwise.
-"""
-function fill_handed!(U, d, cell_slots::Union{Nothing, Vector{Tuple{Int, Int}}})
+"""The handed states' values of `d` into `U` (§6.14); an error when a span is not open, or when it was evaluated at a group's cells and `d` is not (`at_cells`)."""
+function fill_handed!(U, d, at_cells::Bool)
     s = handed_store()
     for (key, idx, sl) in d.handed
-        v = get(s.spans, key, nothing)
-        v === nothing &&
+        vals = get(s.spans, key, nothing)
+        vals === nothing &&
             error("$(basename(d.path)): its handed-on values were not evaluated at the entry of their span (spec/plan.md §6.14)")
-        vals, cells = v
-        cells && cell_slots === nothing &&
-            error("$(basename(d.path)): its handed-on values were evaluated at a group's cells, and it is evaluated over the whole domain (spec/plan.md §6.14)")
-        x = vals[idx]
-        if cell_slots === nothing
-            U[sl] .= x
-        else
-            lo, hi = first(sl), last(sl)
-            @inbounds for (slot, _) in cell_slots
-                lo <= slot <= hi && (U[slot] = x[slot - lo + 1])
+        if vals isa HandedCellValues
+            at_cells ||
+                error("$(basename(d.path)): its handed-on values were evaluated at a group's cells, and it is evaluated over the whole domain (spec/plan.md §6.14)")
+            for (offset, value) in vals[idx]
+                U[first(sl) + offset] = value
             end
+        else
+            U[sl] .= vals[idx]
         end
     end
     return U

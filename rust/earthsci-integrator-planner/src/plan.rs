@@ -2898,7 +2898,7 @@ fn hand_on_observeds(planned: &mut Planned) -> std::result::Result<(), String> {
         &planned.model,
         &changeable,
         &schedule,
-        planned.step.get("after"),
+        &planned.step,
         &writes_of,
         &mut docs,
     )?;

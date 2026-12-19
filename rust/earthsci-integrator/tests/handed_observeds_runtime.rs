@@ -276,6 +276,44 @@ fn a_document_evaluated_outside_a_span_never_reads_its_values() {
 }
 
 #[test]
+fn a_shared_macro_limit_is_evaluated_outside_the_subcycle_span() {
+    let mut rc = run_config("handed");
+    rc["step"] = json!({"limits": ["R.q"]});
+    let dy = rc["schedule"]["sequence"][1].take();
+    rc["schedule"]["sequence"][1] = json!({
+        "subcycle": {"sequence": [dy]},
+        "limits": ["R.q"],
+    });
+
+    let on = planned("shared_limit", &rc);
+    assert!(plan_json(&on)["handed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|h| { h["readers"].get("derived/R.q.limit.esm").is_none() }));
+    rc["passes"] = json!({"handed_observeds": false});
+    assert_eq!(outputs(&on), outputs(&planned("shared_limit_off", &rc)));
+}
+
+#[test]
+fn a_map_used_in_split_stages_is_evaluated_outside_the_span() {
+    let mut rc = run_config("handed");
+    let seq = rc["schedule"]["sequence"].as_array_mut().unwrap();
+    seq.remove(2); // dz advances in the split node.
+    seq.remove(0); // dx advances in the split node.
+    seq.push(json!({
+        "split_explicit": {
+            "slow": "dx", "fast": ["dz"], "alg": "WRF_RK3", "substeps": 2,
+            "stage_map": ["hold"],
+        },
+    }));
+    let on = planned("stage_map", &rc);
+    assert!(plan_json(&on).get("handed").is_none());
+    rc["passes"] = json!({"handed_observeds": false});
+    assert_eq!(outputs(&on), outputs(&planned("stage_map_off", &rc)));
+}
+
+#[test]
 fn a_plan_whose_handed_and_documents_disagree_is_refused() {
     let on = planned("disagree", &run_config("handed"));
     // A reader the plan does not list: dy declares R.q as a state the model

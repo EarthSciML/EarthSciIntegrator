@@ -4170,7 +4170,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
             for &k in keys {
                 if !crate::handed::take_pre(k) {
                     handed
-                        .open_at(k, &|j| u[j].to_f64(), u.len(), &self.p, t0, false)
+                        .open_at(k, &|j| u[j].to_f64(), &self.p, t0, false)
                         .map_err(Error::Run)?;
                 }
             }
@@ -4212,7 +4212,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         };
         for &k in handed.enter.get(c.id()).into_iter().flatten() {
             handed
-                .open_at(k, &|j| u[j].to_f64(), u.len(), &self.p, t, true)
+                .open_at(k, &|j| u[j].to_f64(), &self.p, t, true)
                 .map_err(Error::Run)?;
         }
         Ok(())

@@ -66,20 +66,6 @@ pub trait FrozenEval: Send + Sync {
         let xs: Vec<f64> = (0..n).map(x).collect();
         self.values(&xs, p, t)
     }
-    /// [`values_by`](Self::values_by) into `vals`, whose buffers are reused:
-    /// when [`at_cells`](Self::at_cells), only the elements at the scope's
-    /// cells need be written (the others are left as they are).
-    fn values_by_into(
-        &self,
-        x: &dyn Fn(usize) -> f64,
-        n: usize,
-        p: &[f64],
-        t: f64,
-        vals: &mut Vec<Vec<f64>>,
-    ) -> Result<(), String> {
-        *vals = self.values_by(x, n, p, t)?;
-        Ok(())
-    }
     /// A step limit's value (spec/run-config.md §3.4): the first frozen
     /// observed at the model state read through `x`, of length `n`, at its
     /// only element or else at its element `g` (a grouped subcycle's group),

@@ -457,7 +457,7 @@ type Occurrence = Option<(String, usize)>;
 /// a map node's map document, the right-hand-side documents of every
 /// operator a node names, a subcycle's limit documents (at the child of its
 /// sequence after `after`).
-fn occurrences(schedule: &Value) -> BTreeMap<String, Vec<Occurrence>> {
+fn occurrences(schedule: &Value, step: &Value) -> BTreeMap<String, Vec<Occurrence>> {
     const CHILDREN: [&str; 4] = ["sequence", "strang", "subcycle", "every"];
     fn strings(v: &Value, out: &mut Vec<String>) {
         match v {
@@ -472,6 +472,12 @@ fn occurrences(schedule: &Value) -> BTreeMap<String, Vec<Occurrence>> {
         let mut docs = Vec::new();
         if let Some(mp) = m.get("map").and_then(Value::as_str) {
             docs.push(format!("derived/{mp}.map.esm"));
+        }
+        // Stage maps run at stage results, outside the sequence's entry-state evaluations.
+        for mp in names_at(&node["split_explicit"], "stage_map") {
+            out.entry(format!("derived/{mp}.map.esm"))
+                .or_default()
+                .push(None);
         }
         let mut names = Vec::new();
         for (k, v) in m {
@@ -519,6 +525,14 @@ fn occurrences(schedule: &Value) -> BTreeMap<String, Vec<Occurrence>> {
     }
     let mut out = BTreeMap::new();
     walk(schedule, None, &mut out);
+    let children = schedule["sequence"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
+    if let Some((_, docs)) = limit_docs(step, children) {
+        for d in docs {
+            out.entry(d).or_default().push(None);
+        }
+    }
     out
 }
 
@@ -629,11 +643,11 @@ pub fn apply(
     info: &ModelInfo,
     changeable: &BTreeSet<String>,
     schedule: &Value,
-    step_after: Option<&Value>,
+    step: &Value,
     writes_of: &dyn Fn(&str) -> Option<Vec<String>>,
     docs: &mut [Doc<'_>],
 ) -> Result<Option<Outcome>, String> {
-    let seqs = sequences(info, schedule, step_after, writes_of);
+    let seqs = sequences(info, schedule, step.get("after"), writes_of);
     if seqs.is_empty() {
         return Ok(None);
     }
@@ -741,7 +755,7 @@ pub fn apply(
     // A document reads a span's values only when every place the schedule
     // evaluates it is a child of the span (a map named by several nodes, an
     // operator advanced by several leaves).
-    let occ = occurrences(schedule);
+    let occ = occurrences(schedule, step);
     for sp in &mut spans {
         sp.docs.retain(|d| {
             occ.get(d).is_some_and(|v| {

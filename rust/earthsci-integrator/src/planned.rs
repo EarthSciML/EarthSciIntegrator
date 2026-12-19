@@ -6200,7 +6200,7 @@ fn state_shapes(
 /// An algebraic operator's frozen documents (spec/plan.md §6.5), bound to
 /// their own canonical layout: the model's states and the frozen states
 /// `FrozenEval.frozen_m`.
-struct PlannedFrozen {
+pub(crate) struct PlannedFrozen {
     /// The frozen observeds, in order (the plan entry's `frozen`).
     names: Vec<String>,
     resid: Document,
@@ -6265,6 +6265,50 @@ impl PlannedFrozen {
             t,
             g,
         )
+    }
+
+    /// A span's values (§6.14) into `vals`, whose buffers are reused, and
+    /// whether the document was evaluated at a group's cells. At the cells,
+    /// only the elements there are written: the document's output is not
+    /// specified elsewhere, and its readers, evaluated at the same cells,
+    /// read the values only there (a cell program reads a state only at its
+    /// cells), so the values are never gathered or copied whole for each
+    /// call.
+    pub(crate) fn handed_values_into(
+        &self,
+        x: &dyn Fn(usize) -> f64,
+        p: &[f64],
+        t: f64,
+        vals: &mut Vec<Vec<f64>>,
+    ) -> Result<bool, String> {
+        if vals.len() != self.fslots.len()
+            || vals
+                .iter()
+                .zip(&self.fslots)
+                .any(|(v, s)| v.len() != s.len())
+        {
+            *vals = self.fslots.iter().map(|s| vec![0.0; s.len()]).collect();
+        }
+        let at_cells = crate::algebraic::FrozenEval::at_cells(self);
+        let at = if at_cells { cell_scope() } else { None };
+        let by = at.as_ref().and_then(|(sets, _)| self.cell_elements(sets));
+        self.eval_by(x, p, t, |du| match (&at, &by) {
+            (Some((sets, cells)), Some(by)) => {
+                for cell in cells.chunks_exact(sets.len().max(1)) {
+                    for &(m, e) in by.get(cell).map_or(&[][..], Vec::as_slice) {
+                        vals[m][e] = du[self.fslots[m][e]];
+                    }
+                }
+            }
+            _ => {
+                for (v, s) in vals.iter_mut().zip(&self.fslots) {
+                    for (x, &k) in v.iter_mut().zip(s) {
+                        *x = du[k];
+                    }
+                }
+            }
+        })?;
+        Ok(at_cells)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -7225,46 +7269,6 @@ impl crate::algebraic::FrozenEval for PlannedFrozen {
                 .iter()
                 .map(|s| s.iter().map(|&k| du[k]).collect())
                 .collect()
-        })
-    }
-
-    fn values_by_into(
-        &self,
-        x: &dyn Fn(usize) -> f64,
-        _n: usize,
-        p: &[f64],
-        t: f64,
-        vals: &mut Vec<Vec<f64>>,
-    ) -> Result<(), String> {
-        if vals.len() != self.fslots.len()
-            || vals
-                .iter()
-                .zip(&self.fslots)
-                .any(|(v, s)| v.len() != s.len())
-        {
-            *vals = self.fslots.iter().map(|s| vec![0.0; s.len()]).collect();
-        }
-        // At a group's cells, only the elements there: the document's output
-        // is not specified elsewhere, and its readers, evaluated at the same
-        // cells, read the values only there (a cell program reads a state
-        // only at its cells).
-        let at = if self.at_cells() { cell_scope() } else { None };
-        let by = at.as_ref().and_then(|(sets, _)| self.cell_elements(sets));
-        self.eval_by(x, p, t, |du| match (&at, &by) {
-            (Some((sets, cells)), Some(by)) => {
-                for cell in cells.chunks_exact(sets.len().max(1)) {
-                    for &(m, e) in by.get(cell).map_or(&[][..], Vec::as_slice) {
-                        vals[m][e] = du[self.fslots[m][e]];
-                    }
-                }
-            }
-            _ => {
-                for (v, s) in vals.iter_mut().zip(&self.fslots) {
-                    for (x, &k) in v.iter_mut().zip(s) {
-                        *x = du[k];
-                    }
-                }
-            }
         })
     }
 
@@ -8258,6 +8262,36 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn handed_values_only_copy_the_active_cell() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/conformance/plans/fixtures/toy_subcycle_groups/limits.golden");
+        let lp = load_plan::<f64>(&dir).unwrap();
+        let problem = lp.problem;
+        let [span] = problem.handed.as_slice() else {
+            panic!("expected one handed span");
+        };
+        let mut u = problem.u0;
+        for (i, &dof) in lp.state_dofs["Box.z"].iter().enumerate() {
+            u[dof] = (i + 1) as f64;
+        }
+        let values = |vals: &mut Vec<Vec<f64>>| {
+            span.eval
+                .handed_values_into(&|j| u[j], &problem.p, 0.0, vals)
+                .unwrap()
+        };
+        let mut full = Vec::new();
+        assert!(!values(&mut full), "whole-domain values");
+        assert_eq!(full[0].len(), 2);
+        // At cell 2, only its element is written; the reused buffer keeps
+        // the rest.
+        let mut active = vec![vec![f64::NAN; 2]];
+        let _scope = CellScope::enter(Arc::from(["cell".into()]), Arc::from([2]));
+        assert!(values(&mut active), "cell-scoped values");
+        assert!(active[0][0].is_nan());
+        assert_eq!(active[0][1].to_bits(), full[0][1].to_bits());
+    }
 
     /// D265: the array parameters a document declares, read from its value
     /// or from its text, and the slots of a document under named slots.
