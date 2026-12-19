@@ -769,13 +769,14 @@ function _advance!(
     pinv = apply_bindings(params, nb, 0.0, tb - ta, ctx.Δmacro)
     stops = _stops(run, node, ta, tb, isroot)
     mode = ctx.mode
+    end_value = needs_end_value(node, isroot)
     if node.scope !== nothing
         # spec/partitioning.md §2.3, §2.4: units with their own controllers.
         mode isa ForwardMode ||
             throw(UnsupportedError("leaf $(node.id): replaying a dt_scope cell or shard leaf from the tape arrives with M4 (spec/partitioning.md §11)"))
         out = scoped_forward(
             node, node.scope, collect(Float64, u), collect(Float64, model), pinv, ta, tb, path, ctx.Δmacro, stops, ctx.k,
-            run.prob.pnames, run.tspan; sample = ctx.sample
+            run.prob.pnames, run.tspan; sample = ctx.sample, end_value
         )
         push!(mode.tape, out.record)
         profile_count(node.id, :steps, out.record.accepted)
@@ -798,7 +799,7 @@ function _advance!(
         # Schedule nodes return new states and replace parameter vectors
         # when applying maps, increments or bindings.
         run_leaf() = _profile_in_leaf(node.id) do
-            leaf_forward(node, cs, u, pinv, ta, tb, path, ctx.Δmacro, stops; sample = ctx.sample, end_value = needs_end_value(node, isroot))
+            leaf_forward(node, cs, u, pinv, ta, tb, path, ctx.Δmacro, stops; sample = ctx.sample, end_value)
         end
         out = node.method isa RosenbrockMethod && haskey(task_local_storage(), :esi_jac_reuse) &&
             task_local_storage(:esi_jac_reuse) !== nothing ?
