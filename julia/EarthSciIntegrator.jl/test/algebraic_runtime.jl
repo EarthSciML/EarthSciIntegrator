@@ -161,6 +161,8 @@ end
                     vals = op.cache.vals
                     expected_vals = copy(vals)
                     @test op.cache.pscope == AR.scope_of(p).id
+                    on_miss = _ -> error("expected a same-scope band cache hit")
+                    @test AR.with_band_values(cached -> cached === vals, op, u, p, t, on_miss)
                     programs = AR.CellPrograms(["cell"])
                     for (cell, d) in enumerate(dofs)
                         jac = () -> AR.residual_jacobian(node.ops, [d], u, [u[d]], p, t)
