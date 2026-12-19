@@ -10,6 +10,17 @@ using Test
         ESI.write_plan(ESI.plan(joinpath(fixture, "remap.run.json")), dir)
         run, pp = ESI.build_plan_run(dir; saveat = [0.25, 0.5, 0.625])
         p0 = copy(run.p)
+        @testset "increment overlap uses the run's prefix index" begin
+            ra = ESI.run_arrays(run)
+            changed = [findfirst(==("Box.growth[$i]"), run.prob.pnames) for i in 1:4]
+            for i in eachindex(p0)
+                @test ra.last_changeable[i] == maximum((j for j in changed if j <= i); init = 0)
+            end
+            for lo in eachindex(p0), hi in lo:length(p0)
+                @test ESI.run_fixed(ra, lo:hi) == !any(in(lo:hi), changed)
+            end
+            @test ESI.run_fixed(ra, (length(p0) + 1):(length(p0) + 2))
+        end
         ESI.forward!(run; history = true)
         @test run.retcode == "Success"
         mdofs = ESI.layout_dofs(pp, ["Box.mass"])
