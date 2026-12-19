@@ -150,9 +150,8 @@ end
                     "equations" => [
                         Dict(
                             "lhs" => Dict("op" => "ic", "args" => ["x"]),
-                            # sqrt(scale) (1 + asin(scale - |scale|)): `asin` below -1 throws
-                            # in Julia (binding-defined, esm-spec §4.2), and a negative scale
-                            # takes it there; `sqrt` of a negative number would be NaN.
+                            # The test's scale = -1 gives `asin(-2)`, which throws
+                            # in Julia (binding-defined, esm-spec §4.2).
                             "rhs" => Dict(
                                 "op" => "*", "args" => [
                                     Dict("op" => "sqrt", "args" => ["scale"]),
