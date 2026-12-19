@@ -488,8 +488,8 @@ function build_plan_document(
         arrays = false, threads::Int = 1, projection_fired::Union{Nothing, Bool} = nothing
     )
     # `json` holds verified source or a document rewritten for switching
-    # surfaces (spec/methods.md §16.2); `parsed` holds the document at `path`
-    # and its flattened form.
+    # surfaces (spec/methods.md §16.2); `parsed` holds the source and its
+    # flattened form, which a SelectedSource gets from the build callback.
     if parsed === nothing
         parsed = with_plan_document_error(path, opname) do
             loaded = json === nothing ? EarthSciAST.load_path(path) :
@@ -505,6 +505,10 @@ function build_plan_document(
     return Base.inferencebarrier(build_flat_document)(path, opname, tspan, flat, source, arrays, threads, builds, projection_fired)::PlanDocument
 end
 
+# Abort the program build after selection when the initial state needs its
+# own Problem. At this point EarthSciAST has not lowered either evaluator.
+struct SelectedICBuild <: Exception end
+
 """[`build_plan_document`](@ref) of the document at `path`, loaded and flattened as `flat`."""
 function build_flat_document(
         path::AbstractString, opname::AbstractString, tspan, flat, source, arrays::Bool, threads::Int, builds::PassBuilds, projection_fired
@@ -519,23 +523,35 @@ function build_flat_document(
     rel = plan_relpath(path)
     projection_prepared = projection_fired !== nothing
     program_record(prog) = projection_prepared ? prog => projection_fired : prog
+    build_program(src; u0 = nothing) = build_problem(
+        builds, src, tspan; fill = NaN, compiler = :native, u0, program_build = true,
+        runtime_array_parameters = arrays, note = false, projection_prepared
+    )
     prob, prog, u0, load_builds = with_plan_document_error(path, opname) do
-        if ic_reads(flat, Set(fed_parameters(flat)))
+        selected_prob = nothing
+        if source isa SelectedSource
+            function select_for_program(system)
+                flat = source.select(system)
+                ic_reads(flat, Set(fed_parameters(flat))) && throw(SelectedICBuild())
+                return flat
+            end
+            try
+                selected_prob = build_program(SelectedSource(source.doc, select_for_program))
+            catch e
+                e isa SelectedICBuild || rethrow()
+            end
+        end
+        separate_ic = source isa SelectedSource ? selected_prob === nothing : ic_reads(flat, Set(fed_parameters(flat)))
+        if separate_ic
             full = build_problem(builds, input, tspan; fill = NaN, compiler = :native, note = false, projection_prepared)
             src, ic_u0 = without_ic(flat, full; source)
-            pp = build_problem(
-                builds, src, tspan; fill = NaN, compiler = :native, u0 = ic_u0, program_build = true,
-                runtime_array_parameters = arrays, note = false, projection_prepared
-            )
+            pp = build_program(src; u0 = ic_u0)
             Dict(String(k) => Int(v) for (k, v) in pp.var_map) == Dict(String(k) => Int(v) for (k, v) in full.var_map) ||
                 error("its two builds lay out the states differently")
             prog = EarthSciAST.rhs_program(pp)
             pp, prog, full.u0, Pair{String, Any}[rel * " (initial state)" => problem_records(full), rel => program_record(prog)]
         else
-            prob = build_problem(
-                builds, input, tspan; fill = NaN, compiler = :native, program_build = true, runtime_array_parameters = arrays,
-                note = false, projection_prepared
-            )
+            prob = selected_prob === nothing ? build_program(input) : selected_prob
             prog = EarthSciAST.rhs_program(prob)
             prob, prog, prob.u0, Pair{String, Any}[rel => program_record(prog)]
         end
@@ -2121,7 +2137,7 @@ function plan_problem(
             if pushdown && SELECT_FLAT
                 parsed = with_plan_document_error(path, op) do
                     file = EarthSciAST.load_string(json; base_path = dirname(abspath(path)))
-                    SelectedSource(file, frozen_observeds_flat), frozen_observeds_flat(EarthSciAST.flatten(file))
+                    SelectedSource(file, frozen_observeds_flat), nothing
                 end
                 return build_plan_document(path, op, tspan; builds, parsed, arrays, threads = workers)
             end

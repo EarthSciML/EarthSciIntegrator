@@ -335,17 +335,16 @@ pushdown enabled, remove the equations from its unflattened source (a
 function without_ic(flat::EarthSciAST.FlattenedSystem, full; source = nothing)
     slotted = Set{String}(first(split(String(k), '[')) for k in keys(full.var_map))
     u0 = Dict{String, Float64}(n => 1.0 for (n, v) in flat.state_variables if v.default === nothing && n in slotted)
-    input = if source === nothing
+    selected = source isa SelectedSource
+    doc_source = selected ? source.doc : source
+    input = if doc_source === nothing
         EarthSciAST.FlattenedSystem(flat; field_ics = empty(flat.field_ics))
-    elseif source isa SelectedSource
-        # Its selection is made after the build flattens it.
-        first(without_ic(flat, full; source = source.doc)) |> doc -> SelectedSource(doc, source.select)
     else
-        doc = EarthSciAST.serialize_esm_file(source)
+        doc = EarthSciAST.serialize_esm_file(doc_source)
         drop_ic!(doc["models"])
         doc
     end
-    return input, (isempty(u0) ? nothing : u0)
+    return (selected ? SelectedSource(input, source.select) : input), (isempty(u0) ? nothing : u0)
 end
 
 """

@@ -1,5 +1,6 @@
 using EarthSciIntegrator
 using EarthSciAST
+using JSON
 using Test
 @isdefined(REPO) || include("paths.jl")
 
@@ -10,6 +11,7 @@ using Test
 # that would do nothing are refused.
 @testset "Optimization-pass switches for every document of a plan" begin
     ESI = EarthSciIntegrator
+    supports_selection = hasmethod(EarthSciAST.esm_problem, Tuple{Any, Any}, (:select_flat,))
     dir = joinpath(PFIX, "toy_advection_reaction", "strang.golden")
     row(s, name) = only(r for r in s.passes if r.name == name && r.backend === :native)
     function end_state(; kw...)
@@ -76,24 +78,52 @@ using Test
 
     @testset "projection pushdown on frozen observeds selected after flattening" begin
         # EarthSciAST's projection pushdown rewrites a document before it is
-        # flattened; a relaxation's frozen observeds are selected after.
-        # EarthSciAST's `select_flat` makes the selection inside the build;
-        # without it (0.21.1) the runtime applies the pass first.
+        # flattened; a relaxation selects frozen observeds after flattening.
         mktempdir() do out
             ESI.write_plan(ESI.plan(joinpath(PFIX, "box_relax_last", "last.run.json")), out)
             function final_state(; kwargs...)
                 run, pp = build_plan_run(out; kwargs...)
                 ESI.require_run_success(forward!(run))
-                return run.outputs[end][2], pp
+                return run.outputs[end][2], run, pp
             end
-            expected, _ = final_state()
-            actual, pp = final_state(; passes = "projection_pushdown=on")
+            expected, _, _ = final_state()
+            actual, run, pp = final_state(; passes = "projection_pushdown=on")
             @test ESI.bitwise_same(expected, actual)
             s = pass_summary(pp)
             @test only(r for r in s.passes if r.name == "projection_pushdown").builds == s.builds
             frozen = filter(b -> b.label == "derived/salt.frozen_residual.esm", pass_builds(pp))
             @test length(frozen) == 2
-            @test all(b -> only(r for r in b.records if r.name == "projection_pushdown").ran, frozen)
+            projection(records) = only(r for r in records if r.name == "projection_pushdown")
+            F = run.root.info.frozen
+            @test F.gives_residual && F.observeds.prog !== F.resid.prog
+            @test projection(EarthSciAST.pass_records(F.resid.prog)).ran
+            # Check the installed API independently of the runtime's dispatch.
+            @test F.observeds.projection_prepared == !supports_selection
+            @test projection(EarthSciAST.pass_records(F.observeds.prog)).ran == supports_selection
+            @test (only(F.observeds.load_builds).second === F.observeds.prog) == supports_selection
+            @test all(b -> b.program && projection(b.records).ran, frozen)
+        end
+    end
+
+    if supports_selection
+        @testset "selected ICs that read forcing get a separate initial-state build" begin
+            path = joinpath(CONF, "toys", "data_decay_ic.esm")
+            doc = JSON.parsefile(path)
+            vars = doc["models"]["Decay"]["variables"]
+            delete!(vars["u"], "default")
+            vars["s"]["default"] = [2.0, 3.0, 4.0]
+            # Like the derived document, build from defaults. Runtime forcing
+            # slots are supplied by the plan after this build.
+            for source in values(doc["data_sources"])
+                source["source"]["url_template"] = ESI.FORCING_STUB_URL
+            end
+            file = EarthSciAST.load_document(doc)
+            source = ESI.SelectedSource(file, identity)
+            builds = ESI.PassBuilds("projection_pushdown=on")
+            d = ESI.build_plan_document(path, "decay", (0.0, 1.0); builds, parsed = (source, nothing))
+            @test d.u0 == [2.0, 3.0, 4.0]
+            @test d.prob.u0 == ones(3)
+            @test length(d.load_builds) == 2
         end
     end
 
