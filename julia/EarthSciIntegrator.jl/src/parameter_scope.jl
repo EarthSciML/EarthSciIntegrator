@@ -54,17 +54,15 @@ array parameter can take (those an increment feeds, `uses_increment`).
 """
 struct RunArrays
     id::UInt64
-    changeable::BitVector
+    # At each index, the last increment-fed index at or before it, or zero.
+    last_changeable::Vector{Int}
 end
 
 """Whether the elements `r` of `p` hold, within the run `ra`, the run's values in every vector of it."""
 @inline function run_fixed(ra::RunArrays, r::UnitRange{Int})
-    ch = ra.changeable
-    isempty(ch) && return true
-    @inbounds for i in r
-        i <= length(ch) && ch[i] && return false
-    end
-    return true
+    ch = ra.last_changeable
+    i = min(last(r), length(ch))
+    return i < first(r) || ch[i] < first(r)
 end
 
 current_run_arrays() = get(task_local_storage(), :esi_run_arrays, nothing)::Union{Nothing, RunArrays}
@@ -77,20 +75,24 @@ with_run_arrays(f, ra::Union{Nothing, RunArrays}) = task_local_storage(f, :esi_r
 
 A macro step's parameter vector (D261): the vector, an id no other scope has,
 in the checking mode the vector's bits at entry, and the forcing sets the
-documents built under the scope, by the document's array inputs and the base
-forcing set's epoch.
+documents built under the scope. Base sets are keyed by the document's cache
+and forcing key, and filled sets by the array inputs and the base set's epoch.
 """
 struct ParamScope
     p::Vector{Float64}
     id::UInt64
     bits::Union{Nothing, Vector{UInt64}}
+    base_sets::Dict{Tuple{Base.RefValue, NTuple{2, Int}}, EarthSciAST.ForcingSet}
     sets::Dict{Tuple{UInt64, UInt64}, EarthSciAST.ForcingSet}
     lock::ReentrantLock
 end
 
 function ParamScope(p::Vector{Float64})
     bits = _PARAM_CHECKS[] ? UInt64[_bits(x) for x in p] : nothing
-    return ParamScope(p, _next_param_id(), bits, Dict{Tuple{UInt64, UInt64}, EarthSciAST.ForcingSet}(), ReentrantLock())
+    return ParamScope(
+        p, _next_param_id(), bits, Dict{Tuple{Base.RefValue, NTuple{2, Int}}, EarthSciAST.ForcingSet}(),
+        Dict{Tuple{UInt64, UInt64}, EarthSciAST.ForcingSet}(), ReentrantLock()
+    )
 end
 
 current_param_scope() = get(task_local_storage(), :esi_param_scope, nothing)::Union{Nothing, ParamScope}

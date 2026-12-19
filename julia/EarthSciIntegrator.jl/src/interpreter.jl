@@ -1082,15 +1082,17 @@ parameters (spec/plan.md §6.12) that can belong to an array parameter.
 """
 function run_arrays(run::Run)
     n = length(run.p)
-    changeable = falses(0)
+    last_changeable = Int[]
     for node in allnodes(run.root)
         node isa SequenceNode && node.increments !== nothing || continue
-        isempty(changeable) && (changeable = falses(n))
         for reads in node.increments.read, (j, _, _) in reads
-            1 <= j <= n && (changeable[j] = true)
+            1 <= j <= n || continue
+            isempty(last_changeable) && (last_changeable = zeros(Int, n))
+            last_changeable[j] = j
         end
     end
-    return RunArrays(_next_param_id(), changeable)
+    accumulate!(max, last_changeable, last_changeable)
+    return RunArrays(_next_param_id(), last_changeable)
 end
 
 function _forward_run!(run::Run, checkpoints, io, keep_history)

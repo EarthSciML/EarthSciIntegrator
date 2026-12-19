@@ -270,6 +270,9 @@ end
                 prev = MP.enter_step_scope!(p)
                 try
                     a = MP.with_array_inputs(inputs, fs, p)
+                    # Evict the ordinary cache without touching the scoped entry.
+                    q = changed(p)
+                    @test MP.with_array_inputs(inputs, fs, q).bufs[slot] == q[r]
                     @test MP.with_array_inputs(inputs, fs, p) === a
                     # Another vector with the same values is not the scope's.
                     @test MP.with_array_inputs(inputs, fs, copy(p)).bufs[slot] == p[r]
@@ -279,6 +282,26 @@ end
                     MP.leave_step_scope!(prev)
                 end
             end
+            @testset "groups reuse filled sets across a forcing refresh" begin
+                # Only the epoch clock matters here. The program supplies its
+                # default buffers and with_array_inputs fills them from p.
+                F = MP.ForcingRuntime(
+                    String[], Dict(), Dict(), Set(), Dict(), [0.0, 1.0], Dict(),
+                    Dict(), Int[], ReentrantLock(), Tuple{Float64, String}[]
+                )
+                cache = MP.EpochSetRef()
+                p = copy(run.p)
+                MP.with_param_scope(p) do
+                    MP.with_step_start(0.0) do
+                        stage(t) = MP.with_array_inputs(inputs, MP.forcing_set_for(F, rhs.prog, t, cache), p)
+                        start, stop = stage(0.0), stage(1.0)
+                        @test start !== stop
+                        @test start.bufs[slot] == stop.bufs[slot] == p[r]
+                        @test stage(0.0) === start
+                        @test stage(1.0) === stop
+                    end
+                end
+            end
             @testset "outside a forward run, array parameters are compared" begin
                 p = copy(run.p)
                 q = changed(p)
@@ -286,8 +309,11 @@ end
                 @test MP.with_array_inputs(inputs, fs, q).bufs[slot] == q[r]
                 @test MP.with_array_inputs(inputs, fs, p).bufs[slot] == p[r]
             end
-            @testset "within a forward run, array parameters found current are not compared again" begin
-                ra = MP.RunArrays(MP._next_param_id(), falses(0))
+            @testset "an unrelated increment leaves a cached array trusted" begin
+                # An increment feeds a parameter after the document's arrays.
+                last_changeable = zeros(Int, length(run.p) + 1)
+                last_changeable[end] = length(last_changeable)
+                ra = MP.RunArrays(MP._next_param_id(), last_changeable)
                 p = copy(run.p)
                 MP.with_run_arrays(ra) do
                     a = MP.with_array_inputs(inputs, fs, p)
@@ -298,7 +324,7 @@ end
                 end
             end
             @testset "array parameters an increment feeds are always compared" begin
-                ra = MP.RunArrays(MP._next_param_id(), trues(length(run.p)))
+                ra = MP.RunArrays(MP._next_param_id(), collect(eachindex(run.p)))
                 p = copy(run.p)
                 MP.with_run_arrays(ra) do
                     @test MP.with_array_inputs(inputs, fs, p).bufs[slot] == p[r]
