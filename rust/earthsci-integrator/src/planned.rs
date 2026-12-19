@@ -628,9 +628,167 @@ pub(crate) struct ArrayInputs {
     /// The kept observeds' values, when the document reads some from the
     /// kept document (spec/plan.md §6.12, D250).
     kept: Option<Arc<Kept>>,
+    /// The versions of the plan's array parameters, whose epoch a forcing
+    /// set kept for a parameter scope was built at (D260).
+    versions: crate::forcing::ArrayVersions,
+    /// Its index among the plan's documents' array inputs, and an id no
+    /// other array inputs of the process has.
+    reader: usize,
+    id: u64,
     /// The invariant document it reads (D251), whether at the `f64` state,
     /// and the (slot, observed position) pairs it reads from that document.
     invariant: Option<InvariantReads>,
+}
+
+/// A forcing set built under a parameter scope: the array inputs it is
+/// for, the scope's id, the base forcing's id, the array parameters' epoch,
+/// and the set.
+struct ScopedSet {
+    inputs: u64,
+    params: u64,
+    forcing: u64,
+    arrays: u64,
+    set: ForcingSet,
+}
+
+/// The parameter scopes live on a thread: each parameter vector's address,
+/// length and id. And the forcing set each array inputs last built under
+/// one, by its reader index.
+#[derive(Default)]
+struct ParamScopes {
+    live: Vec<LiveParams>,
+    sets: Vec<Option<ScopedSet>>,
+}
+
+thread_local! {
+    static PARAMS: RefCell<ParamScopes> = RefCell::new(ParamScopes::default());
+}
+
+static NEXT_PARAMS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+static NEXT_INPUTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// A parameter vector the documents are evaluated at, held by the
+/// macro step that evaluates them (D260). While it lives, the vector cannot
+/// change (it is borrowed), so an evaluation at a vector of the same
+/// address and length is at the same values: the forcing set a document
+/// built for it (its array parameters' slots and its kept observeds) is
+/// found again by the scope's id, without comparing the parameters.
+pub(crate) struct ParamScope<'p> {
+    pushed: Vec<LiveParams>,
+    /// Whether the scope entered by [`ParamScope::enter`] is live, which
+    /// the copies of it on other threads check (debug builds).
+    #[cfg(debug_assertions)]
+    origin: Option<Arc<std::sync::atomic::AtomicBool>>,
+    _p: std::marker::PhantomData<&'p [f64]>,
+}
+
+/// A live scope: the vector's address and length, the scope's id, and
+/// in debug builds whether the scope it was entered by is still live.
+#[derive(Clone)]
+#[cfg_attr(test, derive(Debug))]
+struct LiveParams {
+    at: (usize, usize),
+    id: u64,
+    #[cfg(debug_assertions)]
+    origin: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl PartialEq for LiveParams {
+    fn eq(&self, o: &Self) -> bool {
+        let same = (self.at, self.id) == (o.at, o.id);
+        #[cfg(debug_assertions)]
+        let same = same && Arc::ptr_eq(&self.origin, &o.origin);
+        same
+    }
+}
+
+/// The parameter scopes of a thread, to enter on the threads it starts in
+/// a [`std::thread::scope`], which end before its scopes do.
+#[derive(Clone, Default)]
+#[cfg_attr(test, derive(Debug, PartialEq))]
+pub(crate) struct ParamContext(Vec<LiveParams>);
+
+impl<'p> ParamScope<'p> {
+    /// The scope of the parameters `p`.
+    pub(crate) fn enter(p: &'p [f64]) -> ParamScope<'p> {
+        #[cfg(debug_assertions)]
+        let origin = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        ParamScope::push(
+            vec![LiveParams {
+                at: (p.as_ptr() as usize, p.len()),
+                id: NEXT_PARAMS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+                #[cfg(debug_assertions)]
+                origin: Arc::clone(&origin),
+            }],
+            #[cfg(debug_assertions)]
+            Some(origin),
+        )
+    }
+
+    fn push(
+        pushed: Vec<LiveParams>,
+        #[cfg(debug_assertions)] origin: Option<Arc<std::sync::atomic::AtomicBool>>,
+    ) -> ParamScope<'p> {
+        PARAMS.with(|c| c.borrow_mut().live.extend_from_slice(&pushed));
+        ParamScope {
+            pushed,
+            #[cfg(debug_assertions)]
+            origin,
+            _p: std::marker::PhantomData,
+        }
+    }
+
+    /// The calling thread's live scopes.
+    pub(crate) fn context() -> ParamContext {
+        ParamContext(PARAMS.with(|c| c.borrow().live.clone()))
+    }
+}
+
+impl ParamContext {
+    /// Enters, on a thread started inside a [`std::thread::scope`] of the
+    /// thread that took it, that thread's scopes. Sound only there: the
+    /// scoped thread ends before the scopes copied (and the borrows of
+    /// their vectors) can end on the thread that took them. A debug build
+    /// checks it at each lookup through a copy.
+    pub(crate) fn enter(self) -> ParamScope<'static> {
+        ParamScope::push(
+            self.0,
+            #[cfg(debug_assertions)]
+            None,
+        )
+    }
+}
+
+impl Drop for ParamScope<'_> {
+    fn drop(&mut self) {
+        #[cfg(debug_assertions)]
+        if let Some(origin) = &self.origin {
+            origin.store(false, std::sync::atomic::Ordering::Release);
+        }
+        PARAMS.with(|c| {
+            let mut c = c.borrow_mut();
+            for e in self.pushed.iter().rev() {
+                if let Some(i) = c.live.iter().rposition(|x| x == e) {
+                    c.live.remove(i);
+                }
+            }
+            if c.live.is_empty() {
+                c.sets.clear();
+            }
+        });
+    }
+}
+
+/// The id of the live parameter scope of `p` on this thread, if any.
+fn param_scope(c: &ParamScopes, p: &[f64]) -> Option<u64> {
+    let at = (p.as_ptr() as usize, p.len());
+    let e = c.live.iter().rev().find(|e| e.at == at)?;
+    #[cfg(debug_assertions)]
+    debug_assert!(
+        e.origin.load(std::sync::atomic::Ordering::Acquire),
+        "a parameter scope entered on a thread that outlived the scope it copies"
+    );
+    Some(e.id)
 }
 
 /// A base forcing's id, the generation of the kept values, and that forcing
@@ -645,6 +803,9 @@ type KeptBuffers = Vec<Arc<[f64]>>;
 /// values.
 struct KeptValues {
     versions: Vec<u64>,
+    /// The epoch of the array parameters at which `versions` were last
+    /// found current (D260).
+    arrays: u64,
     bits: Vec<u64>,
     generation: u64,
     values: KeptBuffers,
@@ -673,6 +834,8 @@ pub(crate) struct Kept {
     /// The indices in `p` of the scalar parameters its equations read: the
     /// only ones whose change can change a kept value.
     watch: Vec<usize>,
+    /// `watch` as runs of consecutive indices: (first, length).
+    watch_runs: Vec<(usize, usize)>,
     array_inputs: Arc<ArrayInputs>,
     /// Each kept observed's block in the program's output.
     blocks: Vec<(usize, usize)>,
@@ -752,12 +915,20 @@ impl Kept {
             .iter()
             .map(|s| s.name.clone())
             .collect();
+        let mut watch_runs: Vec<(usize, usize)> = Vec::new();
+        for &k in &watch {
+            match watch_runs.last_mut() {
+                Some((k0, n)) if *k0 + *n == k => *n += 1,
+                _ => watch_runs.push((k, 1)),
+            }
+        }
         Ok(Kept {
             names,
             fixed,
             prog: doc.prog,
             p_index: doc.p_index,
             watch,
+            watch_runs,
             array_inputs: doc.array_inputs,
             blocks,
             u: vec![0.0; n],
@@ -789,9 +960,31 @@ impl Kept {
     /// which the bits of its scalars, the indices of `p` its array slots
     /// take, and the versions of its run-time array parameters detect.
     fn values(&self, p: &[f64]) -> Result<KeptGeneration, String> {
-        let bits: Vec<u64> = self.watch.iter().map(|&k| p[k].to_bits()).collect();
+        // D260: the watched parameters compared in place, run by run, and
+        // the array parameters' versions looked up only after a set changed
+        // some array parameter's values.
+        let same = |bits: &[u64]| {
+            let mut at = 0;
+            self.watch_runs.iter().all(|&(k, n)| {
+                let b = &bits[at..at + n];
+                at += n;
+                b.iter().zip(&p[k..k + n]).all(|(&b, x)| b == x.to_bits())
+            })
+        };
         let mut cache = self.values.lock().expect("kept values");
+        let arrays = self.versions.epoch();
+        if let Some(i) = cache
+            .iter()
+            .position(|v| v.arrays == arrays && same(&v.bits))
+        {
+            let v = cache.remove(i);
+            let out = (v.generation, v.values.clone());
+            cache.push(v);
+            return Ok(out);
+        }
         let snapshot = (!self.arrays.is_empty()).then(|| self.versions.lock());
+        // Under the versions' lock, which every set that raises it holds.
+        let arrays = self.versions.epoch();
         let versions: Vec<u64> = snapshot
             .as_ref()
             .map(|versions| {
@@ -803,13 +996,15 @@ impl Kept {
             .unwrap_or_default();
         if let Some(i) = cache
             .iter()
-            .position(|v| v.versions == versions && v.bits == bits)
+            .position(|v| v.versions == versions && same(&v.bits))
         {
-            let v = cache.remove(i);
+            let mut v = cache.remove(i);
+            v.arrays = arrays;
             let out = (v.generation, v.values.clone());
             cache.push(v);
             return Ok(out);
         }
+        let bits: Vec<u64> = self.watch.iter().map(|&k| p[k].to_bits()).collect();
         if crate::lanes::node_stopped() == Some(true) {
             return Err(crate::lanes::STOPPED.to_string());
         }
@@ -838,6 +1033,7 @@ impl Kept {
         }
         cache.push(KeptValues {
             versions,
+            arrays,
             bits,
             generation,
             values: values.clone(),
@@ -1145,6 +1341,7 @@ impl ArrayInputs {
         prog: &RhsProgram,
         params: &[String],
         kept: Option<&Arc<Kept>>,
+        versions: crate::forcing::ArrayVersions,
         invariant: Option<(&Arc<Invariant>, bool)>,
     ) -> Self {
         let slots = prog
@@ -1179,9 +1376,16 @@ impl ArrayInputs {
             cache: Mutex::new(None),
             kept,
             invariant,
+            reader: versions.next_reader(),
+            versions,
+            id: NEXT_INPUTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         }
     }
 
+    /// The program's forcing set from the base forcing `forcing`, with
+    /// the array parameters' slots from `p` and the kept observeds at `p`.
+    /// Under a parameter scope of `p` the set built first is taken again,
+    /// until the base forcing or an array parameter's values change (D260).
     pub(crate) fn forcing_set(
         &self,
         prog: &Program,
@@ -1189,7 +1393,7 @@ impl ArrayInputs {
         p: &[f64],
     ) -> Result<ForcingSet, String> {
         let Some((inv, f64_state, slots)) = &self.invariant else {
-            return self.forcing_set_base(prog, forcing, p);
+            return self.forcing_set_scoped(prog, forcing, p);
         };
         // §6.13 (D251): the invariant values of the solve the thread is in.
         let id = Arc::as_ptr(inv) as usize;
@@ -1201,18 +1405,78 @@ impl ArrayInputs {
         };
         let scope = InvariantScope::current().ok_or_else(outside)?;
         let entry = scope.0.iter().find(|e| e.id == id).ok_or_else(outside)?;
-        // The set with placeholders is the same over invocations, so the
-        // caches keyed by it stay warm; an invocation replaces its slots.
-        let base = self.forcing_set_base(prog, &inv.placeholder(forcing), p)?;
+        // Find the placeholder set by the original forcing's id. Each
+        // solve supplies its own values after the lookup.
+        let base = self.forcing_set_scoped(prog, forcing, p)?;
         entry.set(&base, *f64_state, slots)
     }
 
-    fn forcing_set_base(
+    /// The forcing set without the invariant observeds: under a parameter
+    /// scope of `p` the set built first is taken again (D260).
+    fn forcing_set_scoped(
         &self,
         prog: &Program,
         forcing: &Forcing,
         p: &[f64],
     ) -> Result<ForcingSet, String> {
+        if prog.program().forcing_slots().is_empty() {
+            return prog.forcing_set(forcing);
+        }
+        // A scoped leaf's set is its scope's (below).
+        let scoped =
+            !self.slots.is_empty() && SCOPED_ARRAY_INPUTS.with(|scope| scope.borrow().is_some());
+        let key = (!scoped)
+            .then(|| {
+                PARAMS.with(|c| {
+                    let c = c.borrow();
+                    let params = param_scope(&c, p)?;
+                    let arrays = self.versions.epoch();
+                    let hit = c
+                        .sets
+                        .get(self.reader)
+                        .and_then(Option::as_ref)
+                        .filter(|e| {
+                            (e.inputs, e.params, e.forcing, e.arrays)
+                                == (self.id, params, forcing.id(), arrays)
+                        });
+                    Some(match hit {
+                        Some(e) => Err(e.set.clone()),
+                        None => Ok((params, arrays)),
+                    })
+                })
+            })
+            .flatten();
+        let (params, arrays) = match key {
+            Some(Err(set)) => return Ok(set),
+            Some(Ok(k)) => k,
+            None => return self.build(prog, forcing, p),
+        };
+        let set = self.build(prog, forcing, p)?;
+        PARAMS.with(|c| {
+            let mut c = c.borrow_mut();
+            if c.live.is_empty() {
+                return;
+            }
+            if c.sets.len() <= self.reader {
+                c.sets.resize_with(self.reader + 1, || None);
+            }
+            c.sets[self.reader] = Some(ScopedSet {
+                inputs: self.id,
+                params,
+                forcing: forcing.id(),
+                arrays,
+                set: set.clone(),
+            });
+        });
+        Ok(set)
+    }
+
+    fn build(&self, prog: &Program, forcing: &Forcing, p: &[f64]) -> Result<ForcingSet, String> {
+        let placeholder = self
+            .invariant
+            .as_ref()
+            .map(|(inv, _, _)| inv.placeholder(forcing));
+        let forcing = placeholder.as_deref().unwrap_or(forcing);
         let base = match &self.kept {
             Some(k) => prog.forcing_set(&*k.extend(forcing, p)?)?,
             None => prog.forcing_set(forcing)?,
@@ -1823,7 +2087,13 @@ impl Document {
                 slot.name
             ));
         }
-        let array_inputs = Arc::new(ArrayInputs::new(prog.program(), params, kept, invariant));
+        let array_inputs = Arc::new(ArrayInputs::new(
+            prog.program(),
+            params,
+            kept,
+            timeline.array_versions(),
+            invariant,
+        ));
         let prog = Arc::new(prog);
         timeline.register(&prog);
         Ok(Document {
@@ -6261,9 +6531,11 @@ struct PlannedRelaxCells {
     /// the residual document's output.
     cell_of: Vec<usize>,
     r_off: Vec<usize>,
-    /// Per frozen observed, per element: its offset in the frozen residual
-    /// document's output and its cell, `None` on a cell no unknown is on.
-    f_at: Vec<Vec<(usize, Option<usize>)>>,
+    /// Per cell, the positions of the unknowns on it (D260).
+    unknowns_at: Vec<Vec<usize>>,
+    /// Per cell, each frozen observed's element on it: the observed, the
+    /// element and its offset in the frozen residual document's output.
+    frozen_at: Vec<Vec<(usize, usize, usize)>>,
     /// The frozen-to-model DOF map, shared with the other groups (D255).
     fromf: Arc<[usize]>,
 }
@@ -6423,7 +6695,11 @@ impl PlannedRelaxCells {
             };
             r_off.push(off + within);
         }
-        let mut f_at = Vec::with_capacity(fz.fslots.len());
+        let mut unknowns_at = vec![Vec::new(); index.len()];
+        for (i, &c) in cell_of.iter().enumerate() {
+            unknowns_at[c].push(i);
+        }
+        let mut frozen_at = vec![Vec::new(); index.len()];
         for (m, slots) in fz.fslots.iter().enumerate() {
             let name = format!(
                 "{}.frozen_{}",
@@ -6436,13 +6712,11 @@ impl PlannedRelaxCells {
             if coords.len() != slots.len() {
                 return Ok(None);
             }
-            f_at.push(
-                slots
-                    .iter()
-                    .zip(&coords)
-                    .map(|(&off, c)| (off, index.get(c).copied()))
-                    .collect(),
-            );
+            for (e, (&off, c)) in slots.iter().zip(&coords).enumerate() {
+                if let Some(&c) = index.get(c) {
+                    frozen_at[c].push((m, e, off));
+                }
+            }
         }
         Ok(Some(PlannedRelaxCells {
             resid,
@@ -6452,21 +6726,26 @@ impl PlannedRelaxCells {
             cells,
             cell_of,
             r_off,
-            f_at,
+            unknowns_at,
+            frozen_at,
             fromf: Arc::clone(&fz.fromf),
         }))
     }
 
-    /// The 1-based indices of the cells `cells`, `[D, n]`, and which cells
-    /// they are.
-    fn listed(&self, cells: &[usize]) -> (Vec<i32>, Vec<bool>) {
+    /// The 1-based indices of the cells `cells`, `[D, n]`.
+    fn listed(&self, cells: &[usize]) -> Vec<i32> {
         let mut flat = Vec::with_capacity(cells.len() * self.d);
-        let mut on = vec![false; self.cells.len() / self.d];
         for &c in cells {
             flat.extend_from_slice(&self.cells[c * self.d..(c + 1) * self.d]);
-            on[c] = true;
         }
-        (flat, on)
+        flat
+    }
+
+    /// The positions of the unknowns on the cells `cells`.
+    fn unknowns_on<'a>(&'a self, cells: &'a [usize]) -> impl Iterator<Item = usize> + 'a {
+        cells
+            .iter()
+            .flat_map(|&c| self.unknowns_at[c].iter().copied())
     }
 }
 
@@ -6480,26 +6759,22 @@ impl crate::algebraic::RelaxCells for PlannedRelaxCells {
     }
 
     fn residual(&self, x: &[f64], p: &[f64], t: f64, cells: &[usize], g: &mut [f64]) {
-        let (flat, on) = self.listed(cells);
+        let flat = self.listed(cells);
         let done = self.resid.eval(
             |j| x[j],
             p,
             t,
             &flat,
             |du| {
-                for (i, &c) in self.cell_of.iter().enumerate() {
-                    if on[c] {
-                        // As the residual operator accumulates its rows.
-                        g[i] = 0.0 + du[self.r_off[i]];
-                    }
+                for i in self.unknowns_on(cells) {
+                    // As the residual operator accumulates its rows.
+                    g[i] = 0.0 + du[self.r_off[i]];
                 }
             },
         );
         if done.is_err() {
-            for (i, &c) in self.cell_of.iter().enumerate() {
-                if on[c] {
-                    g[i] = f64::NAN;
-                }
+            for i in self.unknowns_on(cells) {
+                g[i] = f64::NAN;
             }
         }
     }
@@ -6512,10 +6787,10 @@ impl crate::algebraic::RelaxCells for PlannedRelaxCells {
         cells: &[usize],
         vals: &mut [Vec<f64>],
     ) -> Result<(), String> {
-        let (flat, on) = self.listed(cells);
+        let flat = self.listed(cells);
         let read = |j| read_frozen_state(&self.fromf, j, |i| x[i]);
         self.frozen
-            .eval(read, p, t, &flat, |du| self.write_frozen(du, &on, vals))
+            .eval(read, p, t, &flat, |du| self.write_frozen(du, cells, vals))
     }
 
     fn gives_residual(&self) -> bool {
@@ -6532,14 +6807,12 @@ impl crate::algebraic::RelaxCells for PlannedRelaxCells {
         vals: &mut [Vec<f64>],
     ) -> Result<(), String> {
         if let Some((doc, offsets)) = &self.combined {
-            let (flat, on) = self.listed(cells);
+            let flat = self.listed(cells);
             let read = |j| read_frozen_state(&self.fromf, j, |i| x[i]);
             let done = doc.eval(read, p, t, &flat, |du| {
-                self.write_frozen(du, &on, vals);
-                for (i, &c) in self.cell_of.iter().enumerate() {
-                    if on[c] {
-                        g[i] = 0.0 + du[offsets[i]];
-                    }
+                self.write_frozen(du, cells, vals);
+                for i in self.unknowns_on(cells) {
+                    g[i] = 0.0 + du[offsets[i]];
                 }
             });
             if done.is_ok() {
@@ -6556,11 +6829,11 @@ impl crate::algebraic::RelaxCells for PlannedRelaxCells {
 
 impl PlannedRelaxCells {
     /// The frozen observeds from the frozen residual document's output
-    /// `du`, into `vals` at each element on a cell `on` marks.
-    fn write_frozen(&self, du: &[f64], on: &[bool], vals: &mut [Vec<f64>]) {
-        for (v, at) in vals.iter_mut().zip(&self.f_at) {
-            for (e, &(off, c)) in at.iter().enumerate() {
-                if c.is_some_and(|c| on[c]) {
+    /// `du`, into `vals` at each element on the cells `cells`.
+    fn write_frozen(&self, du: &[f64], cells: &[usize], vals: &mut [Vec<f64>]) {
+        for &c in cells {
+            for &(m, e, off) in &self.frozen_at[c] {
+                if let Some(v) = vals.get_mut(m) {
                     v[e] = du[off];
                 }
             }
@@ -7910,6 +8183,213 @@ mod tests {
             }
             assert_eq!(vals[0], expected);
         }
+    }
+
+    #[test]
+    #[cfg(not(debug_assertions))]
+    fn release_parameter_scopes_have_no_liveness_storage() {
+        use std::mem::size_of;
+
+        assert_eq!(size_of::<LiveParams>(), size_of::<((usize, usize), u64)>());
+        assert_eq!(size_of::<ParamScope<'_>>(), size_of::<Vec<LiveParams>>());
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "outlived the scope it copies")]
+    fn a_parameter_context_entered_after_its_scope_ended_is_caught() {
+        let p = vec![1.0, 2.0];
+        let scope = ParamScope::enter(&p);
+        let context = ParamScope::context();
+        drop(scope);
+        // As on a thread that outlived the scope: the copy is still there.
+        let _entered = context.enter();
+        PARAMS.with(|c| param_scope(&c.borrow(), &p));
+    }
+
+    #[test]
+    fn parameter_scopes_name_a_vector_only_while_held() {
+        let id = |x: &[f64]| PARAMS.with(|c| param_scope(&c.borrow(), x));
+        let p = vec![1.0, 2.0];
+        let q = p.clone();
+        assert_eq!(id(&p), None);
+        {
+            let _scope = ParamScope::enter(&p);
+            let a = id(&p).expect("a scope of p");
+            assert_eq!(id(&q), None, "equal values in another vector");
+            assert_eq!(id(&p[..1]), None, "a part of p");
+            let context = ParamScope::context();
+            std::thread::scope(|threads| {
+                threads.spawn(|| {
+                    assert_eq!(id(&p), None);
+                    let _entered = context.enter();
+                    assert_eq!(id(&p), Some(a));
+                });
+            });
+            {
+                let _inner = ParamScope::enter(&q);
+                assert_eq!(id(&p), Some(a));
+                assert!(id(&q).is_some_and(|b| b != a));
+            }
+            assert_eq!(id(&q), None);
+            assert_eq!(id(&p), Some(a));
+        }
+        assert_eq!(id(&p), None);
+    }
+
+    fn array_forcing_program(
+        runtime_array_parameters: impl Into<earthsci_ast::RuntimeArrayParameters>,
+    ) -> Arc<Program> {
+        let doc = json!({
+            "esm": "2.4.0", "metadata": {"name": "array-forcing"},
+            "index_sets": {"cell": {"kind": "interval", "size": 2}},
+            "models": {"M": {
+                "variables": {
+                    "x": {"type": "unknown", "shape": ["cell"], "default": 0.0},
+                    "a": {"type": "parameter", "shape": ["cell"], "default": [1.0, 2.0]}
+                },
+                "equations": [
+                    {"lhs": {"op": "D", "args": ["x"], "wrt": "t"}, "rhs": "a"}
+                ]
+            }}
+        });
+        let (_, prog) = build_input(
+            "array-forcing.esm",
+            ProblemInput::Json(&doc),
+            (0.0, 1.0),
+            runtime_array_parameters.into(),
+            None,
+            &test_builds(),
+        )
+        .unwrap();
+        let dofs = Dofs::from_shapes([("M.x".into(), vec![2])]);
+        Arc::new(Program::from_program(prog, &dofs).unwrap())
+    }
+
+    #[test]
+    fn scoped_forcing_sets_reuse_invalidate_and_clear() {
+        let prog = array_forcing_program(true);
+        let timeline = ForcingTimeline::empty(0.0);
+        timeline.register(&prog);
+        let inputs = ArrayInputs::new(prog.program(), &[], None, timeline.array_versions(), None);
+        let p = [1.0];
+        let base = timeline.at(0.0);
+
+        {
+            let _scope = ParamScope::enter(&p);
+            let initial = inputs.forcing_set(&prog, base, &p).unwrap();
+            assert_eq!(initial.buffer(0), [1.0, 2.0]);
+
+            assert_eq!(timeline.set_array_parameter("M.a", &[3.0, 4.0]), Ok(1));
+            let updated = inputs.forcing_set(&prog, base, &p).unwrap();
+            assert_eq!(updated.buffer(0), [3.0, 4.0]);
+            assert_ne!(updated.epoch(), initial.epoch());
+
+            // Setting the same values clears Program's recent sets without
+            // changing the array epoch, so reuse must come from the scope.
+            assert_eq!(timeline.set_array_parameter("M.a", &[3.0, 4.0]), Ok(1));
+            let reused = inputs.forcing_set(&prog, base, &p).unwrap();
+            assert_eq!(reused.epoch(), updated.epoch());
+
+            let other_base = Forcing::new(BTreeMap::new());
+            let switched = inputs.forcing_set(&prog, &other_base, &p).unwrap();
+            assert_ne!(switched.epoch(), reused.epoch());
+            assert_eq!(switched.buffer(0), [3.0, 4.0]);
+            PARAMS.with(|c| {
+                let c = c.borrow();
+                let cached = c.sets[inputs.reader].as_ref().unwrap();
+                assert_eq!(cached.set.epoch(), switched.epoch());
+            });
+        }
+        assert!(PARAMS.with(|c| c.borrow().sets.is_empty()));
+    }
+
+    /// A host that names its run-time array parameters sets them through
+    /// the server's validate-then-apply path (D265): new values set while a
+    /// parameter scope holds a forcing set built before must reach the next
+    /// evaluation in that scope (D260's epoch is raised by the apply).
+    #[test]
+    fn named_array_values_set_in_a_warm_scope_are_read() {
+        let prog = array_forcing_program(earthsci_ast::RuntimeArrayParameters::named(["M.a"]));
+        let timeline = ForcingTimeline::empty(0.0);
+        timeline.register(&prog);
+        timeline.name_array_inputs(
+            BTreeSet::from(["M.a".to_string()]),
+            BTreeSet::from(["M.a".to_string()]),
+        );
+        let inputs = ArrayInputs::new(prog.program(), &[], None, timeline.array_versions(), None);
+        let p = [1.0];
+        let base = timeline.at(0.0);
+        let _scope = ParamScope::enter(&p);
+        let set = |values: &[f64]| {
+            let update = timeline.prepare_array_parameter("M.a", values).unwrap().unwrap();
+            timeline.apply_array_parameters([update]);
+        };
+        assert_eq!(inputs.forcing_set(&prog, base, &p).unwrap().buffer(0), [1.0, 2.0]);
+        set(&[3.0, 4.0]);
+        assert_eq!(inputs.forcing_set(&prog, base, &p).unwrap().buffer(0), [3.0, 4.0]);
+        set(&[5.0, 6.0]);
+        assert_eq!(inputs.forcing_set(&prog, base, &p).unwrap().buffer(0), [5.0, 6.0]);
+        set(&[3.0, 4.0]);
+        assert_eq!(inputs.forcing_set(&prog, base, &p).unwrap().buffer(0), [3.0, 4.0]);
+    }
+
+    #[test]
+    fn scoped_forcing_sets_reuse_the_base_with_fresh_invariants() {
+        use earthsci_integrator_planner::astdiff::AstDiffBands;
+        use earthsci_integrator_planner::{Options, plan_in_memory};
+
+        let plan = plan_in_memory(
+            "state_bound.run.json",
+            include_bytes!(
+                "../../../tests/conformance/plans/fixtures/box_state_bound/state_bound.run.json"
+            ),
+            include_bytes!("../../../tests/conformance/plans/fixtures/box_state_bound/model.esm"),
+            &Options::default(),
+            &AstDiffBands,
+        )
+        .unwrap();
+        let loaded = load_plan_files::<f64>(&plan.files().unwrap()).unwrap();
+        let problem = &loaded.problem;
+        let inv = problem
+            .operators
+            .iter()
+            .filter_map(|op| op.as_any()?.downcast_ref::<PlannedOperator>())
+            .find_map(|op| op.invariant.as_ref())
+            .unwrap();
+        let reader = &problem.algebraic["box"].frozen.as_ref().unwrap().0;
+        let p = &problem.p;
+        let _params = ParamScope::enter(p);
+        let mut x = problem.u0.clone();
+        let eval = |x: &[f64], expected: &[f64]| {
+            let _solve = enter_invariant_docs(&[inv], x, x, p, 0.0).unwrap().unwrap();
+            assert_eq!(reader.values(x, p, 0.0).unwrap(), [expected.to_vec()]);
+            let scope = InvariantScope::current().unwrap();
+            let (base_epoch, _, _) = scope.0[0].sets.lock().unwrap()[0];
+            base_epoch
+        };
+
+        let first = eval(&x, &[0.5, 20.0]);
+        // Simulate eviction from the shared placeholder cache. A scoped
+        // hit should reuse its base set without rebuilding the placeholder.
+        inv.placeholders.lock().unwrap().clear();
+        x[loaded.state_dofs["Box.x"][0]] = 0.0;
+        assert_eq!(eval(&x, &[0.25, 10.0]), first);
+        assert!(inv.placeholders.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn forcing_free_program_skips_the_scope_cache() {
+        let prog = array_forcing_program(false);
+        let timeline = ForcingTimeline::empty(0.0);
+        let inputs = ArrayInputs::new(prog.program(), &[], None, timeline.array_versions(), None);
+        let p = [1.0];
+        let _scope = ParamScope::enter(&p);
+        let base = timeline.at(0.0);
+        let set = inputs.forcing_set(&prog, base, &p).unwrap();
+        assert!(set.slots().is_empty());
+        assert_eq!(set.epoch(), prog.forcing_set(base).unwrap().epoch());
+        assert!(PARAMS.with(|c| c.borrow().sets.is_empty()));
     }
 
     #[test]

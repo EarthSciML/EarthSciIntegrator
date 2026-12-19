@@ -3868,10 +3868,13 @@ fn run_pooled_group_batch(
     batch: &[usize],
     permits: &Arc<crate::lanes::Permits>,
     profile: Option<&crate::profile::Context>,
+    params: &crate::planned::ParamContext,
     run_one: &(impl Fn(usize) + Sync),
     #[cfg(test)] fail_spawn: Option<usize>,
 ) -> std::io::Result<()> {
     let start = std::sync::RwLock::new(false);
+    // D260: the lanes run in the `std::thread::scope` below, which ends
+    // before this function returns, so inside the caller's parameter scopes.
     let batcher = Arc::new(crate::lanes::Batcher::with_permits(
         batch.len(),
         Arc::clone(permits),
@@ -3884,6 +3887,7 @@ fn run_pooled_group_batch(
                 return Err(std::io::Error::other("injected pooled lane spawn failure"));
             }
             let batcher = Arc::clone(&batcher);
+            let params = params.clone();
             let start = &start;
             crate::count_thread_start();
             std::thread::Builder::new().spawn_scoped(scope, move || {
@@ -3894,6 +3898,7 @@ fn run_pooled_group_batch(
                 if ready {
                     // Leaving the lane can serve another group's pending evaluation.
                     let _profile = crate::profile::enter(profile.cloned());
+                    let _params = params.enter();
                     let _lane = crate::lanes::CellBatchLane::enter(batcher, lane);
                     run_one(group);
                 }
@@ -4971,6 +4976,9 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         // thread copies the whole state once, not once per group, and a
         // group's result holds only its own values.
         let profile = crate::profile::context();
+        // D260: every thread below is started in a `std::thread::scope` of
+        // this call, which ends before the macro step's parameter scope.
+        let params = crate::planned::ParamScope::context();
         let run_one = |g: usize, uu: &mut Vec<T>, pp: &mut Vec<LeafPersist>| {
             // Work is ordered by cost, so a later slot can still name an
             // earlier group. Skip only the groups after the first failure.
@@ -5015,6 +5023,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
             let spec = &self.sched.limits[limits.expect("checked by lockstep_leaves")];
             let run_batch = || {
                 let _profile = crate::profile::enter(profile.clone());
+                let _params = params.clone().enter();
                 // The thread's one copy of the start state, which its
                 // batches' lanes share (lockstep::batch).
                 let mut uu = u0.to_vec();
@@ -5100,6 +5109,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                         batch,
                         &permits,
                         profile.as_ref(),
+                        &params,
                         &run_lane,
                         #[cfg(test)]
                         None,
@@ -5129,6 +5139,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         } else {
             let work = || {
                 let _profile = crate::profile::enter(profile.clone());
+                let _params = params.clone().enter();
                 let (mut uu, mut pp) = (Vec::new(), Vec::new());
                 while let Some(&g) = order.get(next.fetch_add(1, Ordering::Relaxed)) {
                     run_one(g, &mut uu, &mut pp);
@@ -7534,6 +7545,8 @@ impl<T: Scalar> RunSpec<T> {
         if crate::profile::active() {
             crate::profile::macro_steps(1);
         }
+        // D260: the documents' forcing sets at `p`, built once per step.
+        let _params = crate::planned::ParamScope::enter(p);
         let mut ex = Exec {
             sched: &self.schedule,
             problem: &self.problem,
@@ -7726,13 +7739,42 @@ mod tests {
         let run_group = |_| {
             starts.fetch_add(1, Relaxed);
         };
-        let error = run_pooled_group_batch(&[0, 1, 2], &permits, None, &run_group, Some(1))
-            .expect_err("startup fails after creating the first worker");
+        let params = crate::planned::ParamScope::context();
+        let error =
+            run_pooled_group_batch(&[0, 1, 2], &permits, None, &params, &run_group, Some(1))
+                .expect_err("startup fails after creating the first worker");
         assert_eq!(error.to_string(), "injected pooled lane spawn failure");
         assert_eq!(starts.load(Relaxed), 0);
-        run_pooled_group_batch(&[0, 1, 2], &permits, None, &run_group, None)
+        run_pooled_group_batch(&[0, 1, 2], &permits, None, &params, &run_group, None)
             .expect("a subsequent batch can run");
         assert_eq!(starts.load(Relaxed), 3);
+    }
+
+    #[test]
+    fn pooled_groups_inherit_the_parent_parameter_scope() {
+        use crate::planned::ParamScope;
+
+        let p = [1.0];
+        let _params = ParamScope::enter(&p);
+        let context = ParamScope::context();
+        let permits = Arc::new(crate::lanes::Permits::new(2));
+        std::thread::scope(|threads| {
+            threads
+                .spawn(|| {
+                    assert_eq!(ParamScope::context(), Default::default());
+                    run_pooled_group_batch(
+                        &[0, 1],
+                        &permits,
+                        None,
+                        &context,
+                        &|_| assert_eq!(ParamScope::context(), context),
+                        None,
+                    )
+                    .unwrap();
+                })
+                .join()
+                .unwrap();
+        });
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -7779,7 +7821,9 @@ mod tests {
                 assert_eq!(rhs(), expected);
             }
         };
-        let result = run_pooled_group_batch(&[0, 1], &permits, Some(&context), &run_group, None);
+        let params = crate::planned::ParamScope::context();
+        let result =
+            run_pooled_group_batch(&[0, 1], &permits, Some(&context), &params, &run_group, None);
         profile::set_enabled(was_enabled);
         result.unwrap();
 
