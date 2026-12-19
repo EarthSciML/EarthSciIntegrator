@@ -203,6 +203,42 @@ end
     end
 end
 
+# The dot product's parameter directions are those of `wrt` only. Planned with
+# wrt = [u0, Box.e], the vjp_p document forms p̄ for Box.e only, while Box.k
+# (the decay rate) still drives the run: a tangent in k is nonzero, and p̄ for
+# k is not ∂J/∂k. A direction in k would compare the two and fail the check,
+# as on the full-scale reseact, whose wrt leaves out NEIRegrid's geometry.
+@testset "M4: dot product with a parameter outside wrt" begin
+    fx = joinpath(PFIX, "field_source")
+    rc = JSON.parsefile(joinpath(fx, "auto.run.json"))
+    rc["model"] = joinpath(fx, rc["model"])
+    rc["adjoint"]["wrt"] = ["u0", "params:Box.e"]
+    dir = mktempdir()
+    cfg = joinpath(dir, "wrt_e.run.json")
+    write(cfg, JSON.json(rc))
+    pd = joinpath(dir, "plan")
+    write_plan(plan(cfg), pd)
+    run, _ = build_plan_run(pd; adjoint = rc["adjoint"])
+    forward!(run)
+    @test run.retcode == "Success"
+    at(n) = findfirst(==(n), run.prob.pnames)
+    ke, kk = at("Box.e"), at("Box.k")
+    @test run.wrt_p == [ke]
+    _, _, p̄ = gradient(run)
+    k, e = run.p[kk], run.p[ke]
+    # J = Σ_i u_i(2), u_i(2) = e^{-2k} u_i(0) + e c_i (1 - e^{-2k})/k.
+    @test isapprox(p̄[ke], sum(1 + (i - 1) / 4 for i in 1:4) * (1 - exp(-2k)) / k; rtol = 1.0e-8)
+    δk = zeros(length(run.p))
+    δk[kk] = 1.0
+    u, _, _ = replay(run, run.u0, dual(run.p, δk))
+    dJdk = sum(partials(u))
+    @test abs(dJdk) > 0.1
+    @test !isapprox(p̄[kk], dJdk; rtol = 1.0e-3)
+    case = Dict{String, Any}("id" => "m4.field_source.wrt_e")
+    check_dot_product(case, run, Dict{String, Any}("check" => "dot_product", "rtol" => 1.0e-12))
+    @test last(OUTCOMES).passed
+end
+
 @testset "Field-only planned adjoint with a sink and Dual replay" begin
     mktempdir() do dir
         fx = joinpath(PFIX, "field_source")
