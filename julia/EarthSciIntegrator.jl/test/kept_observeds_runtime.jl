@@ -121,14 +121,16 @@ end
             fs = MP.EarthSciAST.default_forcing_set(rhs.prog)
             slot, _ = first(inputs.kept_slots)
             next_fs = MP.EarthSciAST.replace_forcing(fs, slot, fs.bufs[slot])
-            @test !isempty(kv.watch)
+            # The scalars it reads and the elements of its array parameters.
+            watched = vcat(kv.watch, (collect(r) for r in kv.arrays)...)
+            @test !isempty(watched)
             for visit in 1:2
                 task_local_storage(:esi_scoped_array_inputs, MP.ScopedArrayInputs()) do
                     for set in (fs, fs, next_fs)
-                        @test MP.with_array_inputs(kept_inputs, set, p).bufs[slot] == only(last(kv.cache)[3])
+                        @test MP.with_array_inputs(kept_inputs, set, p).bufs[slot] == only(last(kv.cache).values)
                     end
                 end
-                @test p.reads[kv.watch] == fill(visit, length(kv.watch))
+                @test p.reads[watched] == fill(visit, length(watched))
             end
         end
     end
@@ -234,4 +236,95 @@ end
     scalar = request(Dict{String, Any}("Box.w" => [1.0, 3.0, 4.0], "Box.a" => 0.25))
     @test scalar != other
     @test kv.evaluations == n1 + 2
+end
+
+@testset "parameter scopes and a run's array parameters (D261)" begin
+    MP = EarthSciIntegrator
+    checks = MP._PARAM_CHECKS[]
+    MP.check_parameter_scopes!(true)
+    try
+        mktempdir() do dir
+            fixture = joinpath(PFIX, "array_product")
+            model = JSON.parsefile(joinpath(fixture, "model.esm"))
+            model["models"]["Box"]["variables"]["x"]["default"] = 1.0
+            write(joinpath(dir, "model.esm"), JSON.json(model))
+            config = JSON.parsefile(joinpath(fixture, "named.run.json"))
+            config["time"]["end"] = 1
+            config["schedule"] = Dict(
+                "group" => ["cell"], "limits" => [Dict("name" => "cap", "expr" => 0.25)],
+                "subcycle" => Dict("leaf" => "decay", "alg" => "ForwardEuler", "dt" => "step")
+            )
+            rc = joinpath(dir, "run.json")
+            config["passes"] = Dict("kept_observeds" => true)
+            write(rc, JSON.json(config))
+            MP.write_plan(MP.plan(rc), joinpath(dir, "plan"))
+            run, pp = MP.build_plan_run(joinpath(dir, "plan"); array_parameters = true)
+            rhs = pp.prob.operators["decay"].rhs
+            inputs = rhs.array_inputs
+            @test !isempty(inputs.slots)
+            slot, r = first(inputs.slots)
+            fs = MP.EarthSciAST.default_forcing_set(rhs.prog)
+            changed(q) = (q = copy(q); q[first(r)] = 2 * q[first(r)] + 1; q)
+            @testset "a call at the scope's vector takes the set built first under the scope" begin
+                p = copy(run.p)
+                prev = MP.enter_step_scope!(p)
+                try
+                    a = MP.with_array_inputs(inputs, fs, p)
+                    @test MP.with_array_inputs(inputs, fs, p) === a
+                    # Another vector with the same values is not the scope's.
+                    @test MP.with_array_inputs(inputs, fs, copy(p)).bufs[slot] == p[r]
+                    p[first(r)] += 1
+                    @test_throws ErrorException MP.with_array_inputs(inputs, fs, p)
+                finally
+                    MP.leave_step_scope!(prev)
+                end
+            end
+            @testset "outside a forward run, array parameters are compared" begin
+                p = copy(run.p)
+                q = changed(p)
+                @test MP.with_array_inputs(inputs, fs, p).bufs[slot] == p[r]
+                @test MP.with_array_inputs(inputs, fs, q).bufs[slot] == q[r]
+                @test MP.with_array_inputs(inputs, fs, p).bufs[slot] == p[r]
+            end
+            @testset "within a forward run, array parameters found current are not compared again" begin
+                ra = MP.RunArrays(MP._next_param_id(), falses(0))
+                p = copy(run.p)
+                MP.with_run_arrays(ra) do
+                    a = MP.with_array_inputs(inputs, fs, p)
+                    @test MP.with_array_inputs(inputs, fs, copy(p)) === a
+                    # Writing an array parameter's values within a run breaks the
+                    # convention, which the checking mode reports.
+                    @test_throws ErrorException MP.with_array_inputs(inputs, fs, changed(p))
+                end
+            end
+            @testset "array parameters an increment feeds are always compared" begin
+                ra = MP.RunArrays(MP._next_param_id(), trues(length(run.p)))
+                p = copy(run.p)
+                MP.with_run_arrays(ra) do
+                    @test MP.with_array_inputs(inputs, fs, p).bufs[slot] == p[r]
+                    q = changed(p)
+                    @test MP.with_array_inputs(inputs, fs, q).bufs[slot] == q[r]
+                end
+            end
+            @testset "the kept values follow the array parameters" begin
+                kv = inputs.kept
+                if kv !== nothing && !isempty(kv.arrays)
+                    p = copy(run.p)
+                    r1 = first(kv.arrays)
+                    q = copy(p)
+                    q[first(r1)] = 2 * q[first(r1)] + 1
+                    g1, _ = MP.kept_values!(kv, p)
+                    g2, _ = MP.kept_values!(kv, q)
+                    @test g1 != g2
+                    @test first(MP.kept_values!(kv, p)) == g1
+                end
+            end
+            @testset "a run with the checks on gives the run's results" begin
+                MP.forward!(run)
+                @test run.retcode == "Success"
+            end
+        end
+    finally
+        MP.check_parameter_scopes!(checks)
+    end
 end

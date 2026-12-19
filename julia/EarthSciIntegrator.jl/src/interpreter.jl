@@ -1069,8 +1069,28 @@ end
 
 function _forward!(run::Run, checkpoints, io, keep_history)
     return _profile_forward(run) do
-        _forward_run!(run, checkpoints, io, keep_history)
+        with_run_arrays(run_arrays(run)) do
+            _forward_run!(run, checkpoints, io, keep_history)
+        end
     end
+end
+
+"""
+A forward run's identity for its array parameters (D261): a new id, and the
+elements of `p` an increment feeds (`uses_increment`), the only changeable
+parameters (spec/plan.md §6.12) that can belong to an array parameter.
+"""
+function run_arrays(run::Run)
+    n = length(run.p)
+    changeable = falses(0)
+    for node in allnodes(run.root)
+        node isa SequenceNode && node.increments !== nothing || continue
+        isempty(changeable) && (changeable = falses(n))
+        for reads in node.increments.read, (j, _, _) in reads
+            1 <= j <= n && (changeable[j] = true)
+        end
+    end
+    return RunArrays(_next_param_id(), changeable)
 end
 
 function _forward_run!(run::Run, checkpoints, io, keep_history)
@@ -1133,6 +1153,9 @@ function _forward_run!(run::Run, checkpoints, io, keep_history)
             layout = lead > 0 ? _profile_context() : nothing
             root_profiled = layout === nothing ? nothing : _profile_node_start(layout, run.root.id)
             local tb, reason
+            # D261: the macro step's parameter vector is the scope's; nothing
+            # writes into it while the step runs.
+            scope_prev = enter_step_scope!(_params(run, mode))
             try
                 if run.limits !== nothing
                     if lead > 0
@@ -1170,6 +1193,7 @@ function _forward_run!(run::Run, checkpoints, io, keep_history)
                     u = advance_sequence!(run, ctx, run.root, (lead + 1):length(run.root.children), history, u, ta, tb)
                 end
             finally
+                leave_step_scope!(scope_prev)
                 root_profiled === nothing || _profile_node_stop(layout, run.root.id, root_profiled)
             end
             keep_history && push!(run.tape, MacroRecord(string(k), ta, tb - ta, reason))
