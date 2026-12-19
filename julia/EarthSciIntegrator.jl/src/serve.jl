@@ -193,9 +193,10 @@ function serve_run!(s::PlanServer, values::AbstractDict)
     # The stored arrays take the request's values for the held values below
     # and the run; they are given back their own if initialization fails.
     before = Dict{String, Tuple{Vector{Float64}, UInt64}}(n => (s.pp.arrays[n].values, s.pp.arrays[n].version) for n in keys(stored))
+    arrays_changed = false
     try
         for (name, (x, _)) in stored
-            set_array!(s.pp.arrays[name], x)
+            arrays_changed |= set_array!(s.pp.arrays[name], x)
         end
         # A held operator's held values at the run's start (§5.4.1).
         for op in values_of_held(s.pp.prob)
@@ -207,6 +208,17 @@ function serve_run!(s::PlanServer, values::AbstractDict)
             a.values, a.version = vals, version
         end
         rethrow()
+    end
+    if arrays_changed
+        # Stored arrays are outside the band cache's parameter key. Reset
+        # the shared caches and their group-thread entries between runs.
+        for op in Base.values(s.pp.prob.operators)
+            op isa PlannedOperator || continue
+            op.cache.valid = false
+            for cache in op.cache.threads
+                cache.valid = false
+            end
+        end
     end
     # Retain array overrides only after initialization succeeds.
     for (name, (r, x, value)) in arrays
