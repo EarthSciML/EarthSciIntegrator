@@ -7,8 +7,10 @@
 
 What the runtime knows of an algebraic operator beyond its documents: its
 unknowns' DOFs (canonical order) and, per DOF, its lower and upper bound
-sources (spec/plan.md §5.9.7): `(:const, v)` or `(:param, i)` (index into the
-parameter vector), `nothing` for an unbounded side; its frozen documents
+sources (spec/plan.md §5.9.7): `(:const, v)`, `(:param, i)` (index into the
+parameter vector) or `(:stored, a, j)` (element `j` of a [`StoredArray`](@ref),
+read at each solve; no gradient target, as a constant), `nothing` for an
+unbounded side; its frozen documents
 (`FrozenDocs`), when the plan has them; and its blocks, when the plan gives
 its structure a `block` (spec/plan.md §5.4): per cell, the positions among
 the unknowns of the block's elements in the block's order.
@@ -33,11 +35,14 @@ struct AlgebraicInfo
     keep::Union{Nothing, Set{Int}}
     # The residual document has a cell program over the block axes.
     independent::Bool
+    # The array parameters held apart from the parameter vector (D218),
+    # which a scale may name; `nothing` when the plan holds none.
+    arrays::Union{Nothing, ArrayStore}
     # What the solves compute once from the fields above (`InfoMemo`).
     memo::Any
 end
-AlgebraicInfo(dofs, names, lower, upper, frozen, blocks, doc, extents, vjp, fvjp, elems, keep, independent::Bool) =
-    AlgebraicInfo(dofs, names, lower, upper, frozen, blocks, doc, extents, vjp, fvjp, elems, keep, independent, InfoMemo())
+AlgebraicInfo(dofs, names, lower, upper, frozen, blocks, doc, extents, vjp, fvjp, elems, keep, independent::Bool, arrays = nothing) =
+    AlgebraicInfo(dofs, names, lower, upper, frozen, blocks, doc, extents, vjp, fvjp, elems, keep, independent, arrays, InfoMemo())
 AlgebraicInfo(dofs, names, lower, upper) = AlgebraicInfo(dofs, names, lower, upper, nothing, nothing)
 AlgebraicInfo(dofs, names, lower, upper, frozen) = AlgebraicInfo(dofs, names, lower, upper, frozen, nothing)
 AlgebraicInfo(dofs, names, lower, upper, frozen, blocks) =
@@ -233,6 +238,7 @@ function bound_values(info::AlgebraicInfo, p, obs = Dict{String, Vector{Float64}
         b === nothing && return inf
         b[1] === :const && return Float64(b[2])
         b[1] === :param && return Float64(p[b[2]])
+        b[1] === :stored && return b[2].values[b[3]]
         v = obs[b[2]]
         return length(v) == 1 ? v[1] : v[b[3]]
     end
@@ -265,7 +271,8 @@ function scale_values(info::AlgebraicInfo, m, p, pnames, obs, id)
                 length(o) == 1 ? fill(o[1], n) : o
             else
                 r = increment_range(pnames, name, n)
-                r === nothing ? array_default(info.doc, name, info.extents[z], id) : view(p, r)
+                a = info.arrays === nothing ? nothing : get(info.arrays, name, nothing)
+                r !== nothing ? view(p, r) : a !== nothing ? a.values : array_default(info.doc, name, info.extents[z], id)
             end
         end
         length(vals) == n || throw(ConfigError("solve node $id: the scale $v of $z has $(length(vals)) elements, $z $n"))
@@ -319,8 +326,11 @@ function algebraic_info(name, entry, L::DofLayout, pnames::Vector{String}, docjs
                     [(:obs, pn, e) for e in 1:n]
                 else
                     r = increment_range(pnames, pn, n)
-                    r === nothing ? [(:const, x) for x in array_default(docjson, pn, L.extents[z], name)] :
-                        [(:param, j) for j in r]
+                    store = current_store()
+                    a = store === nothing ? nothing : get(store, pn, nothing)
+                    r !== nothing ? [(:param, j) for j in r] :
+                        a !== nothing ? [(:stored, a, j) for j in 1:n] :
+                        [(:const, x) for x in array_default(docjson, pn, L.extents[z], name)]
                 end
             end
             dest[(k + 1):(k + n)] = src
@@ -1836,7 +1846,9 @@ function _run_solve(ops, info::AlgebraicInfo, u, p, t, m::SolveMethod, warm, ini
     actions = String[]
     last = Vector{Float64}[]
     z, ok, it = solve_attempt(ops, info, u, warm, p, t, m, l, h, 1.0, d; cells = cells, last = last, evals = evals)
-    pp = copy(p)
+    # The parameters of the recovery's attempts: `p` until a `scale_param`
+    # action changes one, in a vector of its own.
+    pp = p
     scaled = Dict{Int, Int}()
     for a in m.recover
         ok && break
@@ -1861,6 +1873,9 @@ function _run_solve(ops, info::AlgebraicInfo, u, p, t, m::SolveMethod, warm, ini
             for _ in 1:Int(get(a, "max", 1))
                 ok && break
                 previous = pp[i]
+                # A new vector: nothing writes into one the solve has
+                # evaluated documents at (D261).
+                pp = copy(pp)
                 pp[i] *= Float64(a["by"])
                 isequal(previous, pp[i]) || (evals.z = nothing)
                 l, h, d = box(pp)
@@ -2121,7 +2136,8 @@ function dae_info(spec::AbstractDict, prob::ToyProblem, id, names, leafstate)
     info = AlgebraicInfo(
         dofs, znames, Any[nothing for _ in dofs], Any[nothing for _ in dofs], one ? only(infos).frozen : nothing,
         one ? only(infos).blocks : nothing, nothing, Dict{String, Vector{Int}}(),
-        reduce(vcat, (i.vjp for i in infos)), Any[], nothing, nothing, one && only(infos).independent
+        reduce(vcat, (i.vjp for i in infos)), Any[], nothing, nothing, one && only(infos).independent,
+        one ? only(infos).arrays : nothing
     )
     model_dofs = leafstate === nothing ? collect(1:prob.N) : leafstate.dofs
     zset = Set(dofs)
