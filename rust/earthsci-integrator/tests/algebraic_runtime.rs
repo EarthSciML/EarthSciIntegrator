@@ -1261,6 +1261,54 @@ fn node_dot(
     (lhs - rhs).abs() / scale.max(f64::MIN_POSITIVE)
 }
 
+#[test]
+fn adjoint_refuses_restricted_solve() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = fixtures().join("toy_resolve_decay/resolve.run.json");
+    let read =
+        |path: &Path| serde_json::from_slice::<Value>(&std::fs::read(path).unwrap()).unwrap();
+    let mut config = read(&input);
+    let mut model = read(
+        &input
+            .parent()
+            .unwrap()
+            .join(config["model"].as_str().unwrap()),
+    );
+    // The differential leaf can take an adjoint. Only the solve reads an
+    // external state, through the residual 2z = x.
+    model["models"]["Box"]["equations"][1]["rhs"]["args"][1] = json!("x");
+    config["model"] = json!("model.esm");
+    config["schedule"]["sequence"]
+        .as_array_mut()
+        .unwrap()
+        .remove(0);
+    std::fs::write(
+        dir.path().join("model.esm"),
+        serde_json::to_vec(&model).unwrap(),
+    )
+    .unwrap();
+    let path = dir.path().join("run.json");
+    std::fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
+    let out = dir.path().join("plan");
+    let lp = plan_config(&path, &out);
+    assert!(out.join("derived/alg.split_jacobian.esm").is_file());
+    let manifest = read(&out.join("plan.json"));
+    let rc = RunConfig::from_value(&json!({
+        "esm_integrator": "0.1.0", "model": "model.esm",
+        "schedule": manifest["schedule"], "step": manifest["step"],
+        "adjoint": {"functional": {"sum": "Box.z", "over": "final"}, "wrt": ["u0"]}
+    }))
+    .unwrap();
+    let err = RunSpec::<f64>::with_problem(lp.problem, &rc, lp.tspan, None)
+        .err()
+        .expect("the solve's state product is unavailable");
+    assert!(
+        err.to_string()
+            .contains("solve node z_after: operator alg does not provide vjp_u"),
+        "{err}"
+    );
+}
+
 /// The adjoint of a solve (spec/adjoint.md §4.6, D127): the parameter
 /// products, a parameter and an observed bound, the per-invocation identity,
 /// finite differences of the frozen-tape map (the active set held) and the
@@ -1901,6 +1949,77 @@ fn section_blocks_converge_on_their_own() {
             blocks[7].iter().any(|&i| a[i].to_bits() != b[i].to_bits()),
             "{case}"
         );
+    }
+}
+
+#[test]
+fn section_blocks_with_restricted_jacobian() {
+    let config = variant_config(
+        "section_blocks",
+        "newton_block",
+        "section_blocks_restricted",
+        |model, config| {
+            let phase = &mut model["models"]["Phase"];
+            phase["variables"]["T1"]["type"] = json!("unknown");
+            // Cell 1, section 1 starts at equilibrium after the leaf doubles
+            // T1, so Newton can omit that block from its first Jacobian call.
+            phase["variables"]["T1"]["default"][0][0] = json!(1.0);
+            let total = json!({"op": "index", "args": ["T1", "c", "q"]});
+            let mut rate = phase["equations"][0]["lhs"].clone();
+            rate["expr"] = total.clone();
+            let mut lhs = rate.clone();
+            lhs["expr"] = json!({"op": "D", "args": [total], "wrt": "t"});
+            phase["equations"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"lhs": lhs, "rhs": rate}));
+            config["operators"] = json!({
+                "phase": {"select": {"variables": ["Phase.w", "Phase.s"]}},
+                "totals": {"select": {"terms": ["Phase"]}}
+            });
+            let solve = config["schedule"].take();
+            config["schedule"] = json!({"sequence": [
+                {"leaf": "totals", "alg": "ForwardEuler", "dt": "step"},
+                solve
+            ]});
+        },
+    );
+    let dir = config.with_file_name("plan");
+    let lp = plan_config(&config, &dir);
+    assert!(dir.join("derived/phase.split_jacobian.esm").is_file());
+
+    let dofs = lp.state_dofs;
+    let mut spec =
+        RunSpec::<f64>::with_problem(lp.problem, &lp.run_config, lp.tspan, None).unwrap();
+    let info = &spec.schedule.solves[0].info;
+    let blocks = info.blocks.as_ref().unwrap();
+    assert_eq!(blocks.len(), 8);
+    assert!(blocks.iter().all(|b| b.len() == 3));
+    let cells = info.block_cells.as_ref().unwrap();
+    assert_eq!(&*cells.sets, &["cell", "sec"]);
+    assert!(cells.evaluable);
+
+    let mut u0 = spec.u0();
+    for &dof in &dofs["Phase.T1"] {
+        u0[dof] *= 0.5;
+    }
+    let scoped = spec.forward(&u0, &spec.problem.p).unwrap();
+    // Keep per-block Newton enabled and change only the document evaluation.
+    spec.schedule.solves[0]
+        .info
+        .block_cells
+        .as_mut()
+        .unwrap()
+        .evaluable = false;
+    let whole = spec.forward(&u0, &spec.problem.p).unwrap();
+
+    let (w, mut s) = section_blocks_solution();
+    s[0] = 0.0;
+    for (field, expected) in [("Phase.w", w), ("Phase.s", s)] {
+        let scoped = at_end(&scoped, &dofs, field);
+        let whole = at_end(&whole, &dofs, field);
+        assert!(close(&scoped, &expected, 1e-10), "{field}: {scoped:?}");
+        assert_eq!(scoped, whole, "{field}");
     }
 }
 
