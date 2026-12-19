@@ -346,3 +346,72 @@ using LinearAlgebra: I
         end
     end
 end
+
+# `static_block_lu` (D246, spec/methods.md §4.2): the factorization and both
+# solves equal `block_lu` with `pivot: false` on the block with its rows and
+# columns in the elimination order, bit for bit; the fill is the symbolic
+# elimination's; a zero pivot or nonfinite factors fail. linalg.rs's
+# `static_block` tests are the same.
+@testset "static_block_lu" begin
+    E = EarthSciIntegrator
+    rng = Random.MersenneTwister(246)
+    for (n, nc, per_row) in ((12, 1, 2), (40, 3, 3), (64, 5, 12), (5, 2, 5))
+        edges = Tuple{Int, Int}[(i, rand(rng, 0:(n - 1))) for i in 0:(n - 1) for _ in 1:per_row]
+        order = Random.randperm(rng, n) .- 1
+        P = E.StaticBlockPattern(n, order, edges)
+        J = BlockJacobian{Float64}(nc, n)
+        for c in 1:nc
+            for (i, j) in edges
+                J.data[(i * n + j) * nc + c] = (2 * rand(rng) - 1) * 10.0^(2 * rand(rng) - 1)
+            end
+            for i in 0:(n - 1)
+                J.data[(i * n + i) * nc + c] = 8 + (2 * rand(rng) - 1)
+            end
+        end
+        Jp = BlockJacobian{Float64}(nc, n)
+        for p in 0:(n - 1), q in 0:(n - 1), c in 1:nc
+            Jp.data[(p * n + q) * nc + c] = J.data[(order[p + 1] * n + order[q + 1]) * nc + c]
+        end
+        F = E.lu_factor_static(J, P)
+        G = lu_factor(Jp, false)
+        @test issuccess_lu(F) && issuccess_lu(G)
+        b = 2 .* rand(rng, n * nc) .- 1
+        perm(v) = vcat((v[(order[p + 1] * nc + 1):(order[p + 1] * nc + nc)] for p in 0:(n - 1))...)
+        @test reinterpret(UInt64, perm(lu_solve(F, b))) == reinterpret(UInt64, lu_solve(G, perm(b)))
+        @test reinterpret(UInt64, perm(lu_solve_transpose(F, b))) == reinterpret(UInt64, lu_solve_transpose(G, perm(b)))
+        # The fill is a dense boolean elimination's.
+        pos = invperm(order .+ 1) .- 1
+        nz = falses(n, n)
+        for i in 1:n
+            nz[i, i] = true
+        end
+        for (i, j) in edges
+            nz[pos[i + 1] + 1, pos[j + 1] + 1] = true
+        end
+        for p in 1:n, i in (p + 1):n, j in (p + 1):n
+            nz[i, p] && nz[p, j] && (nz[i, j] = true)
+        end
+        expected = Set((order[i], order[j]) for i in 1:n for j in 1:n if nz[i, j])
+        @test Set(E.static_entries(P)) == expected
+        @test length(P) == length(expected) < n^2
+    end
+    # A zero pivot, also one made by elimination, and nonfinite factors fail.
+    P = E.StaticBlockPattern(4, [3, 2, 1, 0], [(0, 1), (1, 0), (2, 3), (3, 2), (1, 2)])
+    J = BlockJacobian{Float64}(1, 4)
+    for i in 0:3
+        J.data[i * 4 + i + 1] = 1.0
+    end
+    @test issuccess_lu(E.lu_factor_static(J, P))
+    J.data[3 * 4 + 3 + 1], J.data[3 * 4 + 2 + 1], J.data[2 * 4 + 3 + 1] = 2.0, 1.0, 2.0
+    @test !issuccess_lu(E.lu_factor_static(J, P))
+    J.data[3 * 4 + 3 + 1], J.data[3 * 4 + 2 + 1], J.data[2 * 4 + 3 + 1] = 1.0e-300, 1.0e300, 1.0e300
+    @test !issuccess_lu(E.lu_factor_static(J, P))
+    J.data[3 * 4 + 3 + 1] = NaN
+    @test !issuccess_lu(E.lu_factor_static(J, P))
+    @test_throws ArgumentError E.StaticBlockPattern(3, [0, 1], Tuple{Int, Int}[])
+    @test_throws ArgumentError E.StaticBlockPattern(3, [0, 1, 1], Tuple{Int, Int}[])
+    @test_throws ArgumentError E.StaticBlockPattern(3, [0, 1, 2], [(0, 3)])
+    @test E.parse_linsolve("static_block_lu", E.BlockDiagonalStructure(2, 3), "l").kind === :static_block_lu
+    @test_throws ConfigError E.parse_linsolve(Dict("static_block_lu" => Dict("pivot" => false)), E.BlockDiagonalStructure(2, 3), "l")
+    @test_throws ConfigError E.parse_linsolve("static_block_lu", E.DenseStructure(), "l")
+end

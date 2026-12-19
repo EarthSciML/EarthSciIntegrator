@@ -41,6 +41,10 @@ pub trait FrozenEval: Send + Sync {
     fn forcing_refresh_times(&self) -> &[f64] {
         &[]
     }
+    /// Parameters fixed at build time when used as a step-limit evaluator.
+    fn fixed_parameters(&self) -> &[(usize, f64, String)] {
+        &[]
+    }
 
     /// The values of the frozen observeds `O_m` at `x`, each column-major.
     fn values(&self, x: &[f64], p: &[f64], t: f64) -> Result<Vec<Vec<f64>>, String>;
@@ -1104,6 +1108,16 @@ impl SolveMethod {
             } else if let Some(mm) = a.get("method") {
                 recover.push(Recover::Method(mm.clone()));
             }
+        }
+        // D246: static_block_lu factors a leaf's W; a solve node's blocks
+        // are factored by block_lu, sparse_block_lu or dense_lu.
+        if m.get("linsolve").is_some_and(|l| {
+            l.as_str() == Some("static_block_lu") || l.get("static_block_lu").is_some()
+        }) {
+            return Err(Error::Unimplemented(
+                "solve: linsolve static_block_lu factors a leaf's W only (spec/methods.md §4.2, D246)"
+                    .into(),
+            ));
         }
         Ok(SolveMethod {
             kind: if ptc.is_some() {
