@@ -6230,12 +6230,15 @@ struct PlannedFrozen {
     scratch: Mutex<Vec<f64>>,
     /// Per cell sets, each frozen observed's elements by cell, built once
     /// ([`PlannedFrozen::cell_elements`]).
-    cell_elements: Mutex<Vec<(Vec<String>, Option<Arc<CellElements>>)>>,
+    cell_elements: Mutex<Vec<(Vec<String>, CellElementsOf)>>,
 }
 
 /// Per cell (its indices on some cell sets), each frozen observed's
 /// elements there: `(observed, element)`.
 type CellElements = HashMap<Vec<i32>, Vec<(usize, usize)>>;
+
+/// [`CellElements`] over some cell sets, `None` when they cannot be found.
+type CellElementsOf = Option<Arc<CellElements>>;
 
 fn read_frozen_state(fromf: &[usize], j: usize, x: impl FnOnce(usize) -> f64) -> f64 {
     match fromf[j] {
