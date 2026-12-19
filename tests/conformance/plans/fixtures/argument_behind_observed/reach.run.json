@@ -1,6 +1,6 @@
 {
   "esm_integrator": "0.1.0",
-  "description": "Col.c's term passes the observed A to pick; Col.d's term reads B, defined as A is, directly. Both read P at the faces above and below each level, so both terms are column.",
+  "description": "Col.c's term passes the observed A to pick; Col.d's term reads B, defined as A is, directly. Both read the data-fed P at the faces above and below each level, so both terms are column. Col.e's term passes E, defined from the constant Q as A is from P, to pick, and Col.f's passes Q to divz itself: both are pointwise (D253).",
   "model": "model.esm",
   "axes": {
     "horizontal": [
@@ -25,6 +25,20 @@
           "Col.d"
         ]
       }
+    },
+    "ope": {
+      "select": {
+        "variables": [
+          "Col.e"
+        ]
+      }
+    },
+    "opf": {
+      "select": {
+        "variables": [
+          "Col.f"
+        ]
+      }
     }
   },
   "schedule": {
@@ -35,6 +49,14 @@
       },
       {
         "leaf": "opd",
+        "alg": "SSPRK43"
+      },
+      {
+        "leaf": "ope",
+        "alg": "SSPRK43"
+      },
+      {
+        "leaf": "opf",
         "alg": "SSPRK43"
       }
     ]

@@ -2,7 +2,7 @@
   "esm": "2.1.0",
   "metadata": {
     "name": "bounded_own_columns",
-    "description": "box_scaled's bounded box whose residual reads the state Src.s of another operator (D254)"
+    "description": "box_scaled's bounded box whose residual reads the state Src.s of another operator (D255)"
   },
   "index_sets": {
     "k": {

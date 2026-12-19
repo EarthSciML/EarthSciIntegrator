@@ -114,7 +114,7 @@ end
         plan = EarthSciIntegrator.plan(path)
         @test [b["col"] for b in plan.ctx.ops["table"].structure["bands"]] == ["M.z", "M.z"]
         # Its leaf advances it alone, so its document holds only the columns
-        # of its writes (§6.2, D254).
+        # of its writes (§6.2, D255).
         @test haskey(first(plan.derived), "derived/table.split_jacobian.esm")
     end
 
@@ -679,7 +679,7 @@ const PLAN_FILES = String[]
         # An operator the schedule runs only frozen has no Jacobian document,
         # no `band_model` check and no band values (D151).
         fonly = EarthSciIntegrator.frozen_only(EarthSciIntegrator.build_snode(p["schedule"], "root", "/schedule", false))
-        # §6.2 (D254): without an adjoint, an operator whose every use reads
+        # §6.2 (D255): without an adjoint, an operator whose every use reads
         # only its own columns, some band of which reads another column, has
         # the restricted `split_jacobian` document.
         function jac_kinds(o)

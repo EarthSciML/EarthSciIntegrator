@@ -442,15 +442,16 @@ function _leaf_replay(leaf, u0, p, rec, stops, held; states, visit, qacc, qheld)
     u = copy(u0)
     clipmap = Dict(rec.clips)
     # Switching surfaces (spec/methods.md §16): the forward run's mode
-    # decisions, taken again at the same states. The adjoint and the
-    # frozen-tape tangent of a leaf with switching surfaces are not
-    # implemented (§16.7).
+    # decisions, taken again at the same states (their primal values, under
+    # a tangent). On the frozen tape a located step is a recorded step, so
+    # the adjoint and the tangent hold each step's mode (§16.7, D254): the
+    # adjoint's steps record the parameters with the mode's shifts, and a
+    # sliding step, which combines both sides, is refused.
     sw = leaf_switching(leaf, p)
+    differentiating = states !== nothing || !(eltype(u) <: Float64 && eltype(p) <: Float64)
+    _primal(x) = eltype(x) <: Float64 ? x : map(primal, x)
     if sw !== nothing
-        (states === nothing && eltype(u) === Float64 && eltype(p) === Float64) || throw(
-            UnsupportedError("leaf $(leaf.id): the adjoint and tangent of a leaf with switching surfaces (spec/methods.md §16.7)")
-        )
-        mon = sw_begin!(sw, u, p, rec.t, rec.dt)
+        mon = sw_begin!(sw, _primal(u), _primal(p), rec.t, rec.dt)
     end
     swops = sw === nothing ? leaf.ops : Switched(leaf.ops, sw)
     lb = filter(b -> b.second === :leaf, leaf.bindings)
@@ -469,7 +470,12 @@ function _leaf_replay(leaf, u0, p, rec, stops, held; states, visit, qacc, qheld)
         pp = apply_bindings(p, lb, h, 0.0, 0.0)
         mask = get(clipmap, n - 1, nothing)    # 0-based clipped DOFs of this step
         tk1 = (reuse_stage && tk1_next !== nothing && (!leaf_bound || hprev == h)) ? tk1_next : t
-        states === nothing || push!(states, (copy(u), t, h, pp, mask, tnew, tk1))
+        if sw !== nothing && differentiating
+            px = held_parameters(sw, _primal(pp))
+            states === nothing || push!(states, (copy(u), t, h, px, mask, tnew, tk1))
+        else
+            states === nothing || push!(states, (copy(u), t, h, pp, mask, tnew, tk1))
+        end
         if isstop && h < eps(abs(t))
             tk1_next = nothing
         else
@@ -487,7 +493,7 @@ function _leaf_replay(leaf, u0, p, rec, stops, held; states, visit, qacc, qheld)
             hprev = h
         end
         if sw !== nothing
-            mon, changed = sw_after_step!(sw, mon, u, p, t, tnew, h)
+            mon, changed = sw_after_step!(sw, mon, _primal(u), _primal(p), t, tnew, h)
             changed && (tk1_next = nothing)
         end
         visit === nothing || visit(tnew, u)
@@ -583,28 +589,29 @@ The adjoint of [`leaf_step`](@ref): the clip mask first (spec/adjoint.md §5.7),
 then the method's adjoint step. A skipped (sub-eps) stop step is the identity.
 The adjoint step re-evaluates the step's stages with `t` as the step's start,
 so they take the forcing buffers the forward step took (spec/operator-interface.md
-§8.4.1, D88; [`with_step_start`](@ref)).
+§8.4.1, D88; [`with_step_start`](@ref)). For switching replay, `np` is the
+number of parameters before the recorded shifts in `p`.
 """
-function leaf_step_adjoint(leaf::LeafNode, u, p, t, h, mask, λ, skipped::Bool = false, tk1 = t)
-    return with_step_start(() -> _leaf_step_adjoint(leaf, u, p, t, h, mask, λ, skipped, tk1), t)
+function leaf_step_adjoint(leaf::LeafNode, u, p, t, h, mask, λ, skipped::Bool = false, tk1 = t; np = length(p))
+    return with_step_start(() -> _leaf_step_adjoint(leaf, u, p, t, h, mask, λ, skipped, tk1, np), t)
 end
 
-function _leaf_step_adjoint(leaf::LeafNode, u, p, t, h, mask, λ, skipped::Bool, tk1)
+function _leaf_step_adjoint(leaf::LeafNode, u, p, t, h, mask, λ, skipped::Bool, tk1, np)
     if mask !== nothing
         λ = copy(λ)
         for i in mask
             λ[i + 1] = 0.0
         end
     end
-    skipped && return copy(λ), zeros(length(p))
+    skipped && return copy(λ), zeros(np)
     λn, p̄, _ = if leaf.method isa RosenbrockMethod
-        rosenbrock_adjoint_step(leaf.method, rosenbrock_context(leaf), u, p, t, h, λ; tk1, ψ = leaf.ψ)
+        rosenbrock_adjoint_step(leaf.method, rosenbrock_context(leaf), u, p, t, h, λ; tk1, ψ = leaf.ψ, np)
     elseif leaf.method isa SDIRKMethod
-        sdirk_adjoint_step(leaf.method, implicit_context(leaf), u, p, t, h, λ; ψ = leaf.ψ, adaptive = is_adaptive(leaf))
+        sdirk_adjoint_step(leaf.method, implicit_context(leaf), u, p, t, h, λ; ψ = leaf.ψ, adaptive = is_adaptive(leaf), np)
     elseif leaf.method isa ImplicitMethod
-        one_stage_adjoint(leaf.method, implicit_context(leaf), u, p, t, h, λ; ψ = leaf.ψ)
+        one_stage_adjoint(leaf.method, implicit_context(leaf), u, p, t, h, λ; ψ = leaf.ψ, np)
     else
-        erk_adjoint_step(leaf.method, leaf.ops, u, p, t, h, λ; tk1, ψ = leaf.ψ)
+        erk_adjoint_step(leaf.method, leaf.ops, u, p, t, h, λ; tk1, ψ = leaf.ψ, np)
     end
     return λn, p̄
 end
