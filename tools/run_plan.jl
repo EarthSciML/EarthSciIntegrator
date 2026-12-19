@@ -24,14 +24,17 @@
 # `--threads <n>` bounds the threads a run uses (start Julia with at least
 # that many, `-t <n>`); `--model <path>`, `--cache-dir <dir>` and
 # `--url <source>=<template>` (repeatable) locate a plan's data (its
-# `forcing`, spec/operator-interface.md §8.4).
+# `forcing`, spec/operator-interface.md §8.4). With `--serve`,
+# `--array-parameters <name>,...` names the array parameters the requests set
+# (D265): every other one is baked into the documents, and a request that sets
+# one is refused.
 
 using EarthSciIntegrator
 using JSON
 
 function main(args)
-    usage = "usage: run_plan.jl [--model <path>] [--cache-dir <dir>] [--url <source>=<template>]... [--json <file>] [--threads <n>] [--serve] <plan dir> <variable>..."
-    json, model, cache_root, threads, serve = nothing, nothing, nothing, 1, false
+    usage = "usage: run_plan.jl [--model <path>] [--cache-dir <dir>] [--url <source>=<template>]... [--json <file>] [--threads <n>] [--serve [--array-parameters <name>,...]] <plan dir> <variable>..."
+    json, model, cache_root, threads, serve, names = nothing, nothing, nothing, 1, false, nothing
     urls = Dict{String, String}()
     rest = String[]
     it = Iterators.Stateful(args)
@@ -50,6 +53,8 @@ function main(args)
             threads = parse(Int, next())
         elseif a == "--serve"
             serve = true
+        elseif a == "--array-parameters"
+            names = String[strip(x) for x in split(next(), ',') if !isempty(strip(x))]
         else
             push!(rest, a)
         end
@@ -58,8 +63,9 @@ function main(args)
     dir, vars = rest[1], rest[2:end]
     threads > Threads.nthreads() &&
         @warn "--threads $threads with Julia started on $(Threads.nthreads()) threads: start it with -t $threads"
+    names === nothing || serve || error("--array-parameters needs --serve")
     if serve
-        serve_plan(dir; threads, model, cache_root, url_overrides = urls)
+        serve_plan(dir; threads, model, cache_root, url_overrides = urls, array_parameters = names)
         return
     end
     t0 = time()

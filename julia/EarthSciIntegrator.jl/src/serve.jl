@@ -1,7 +1,7 @@
 # Runs of a loaded plan with other defaults (spec/operator-interface.md §8.2,
-# D218): the plan is loaded once, every array parameter read from the
-# parameter vector, and each run takes its own initial states, scalar
-# parameters and array parameters.
+# D218, D265): the plan is loaded once, the array parameters its runs set read
+# from run-time slots (every one, or those the host names), and each run takes
+# its own initial states, scalar parameters and array parameters.
 
 """
     PlanServer
@@ -24,22 +24,27 @@ mutable struct PlanServer
     initial_json::Any
     array_defaults::Dict{String, Any}
     initial_seconds::Float64   # the last run's time to make its initial state
+    # The array parameters the host named (D265), or `nothing`: every one.
+    named::Union{Nothing, Set{String}}
 end
 
 """
-    PlanServer(dir; threads = 1, model = nothing, cache_root = nothing, url_overrides = Dict()) -> PlanServer
+    PlanServer(dir; threads = 1, model = nothing, cache_root = nothing, url_overrides = Dict(), array_parameters = nothing) -> PlanServer
 
-Load the plan in `dir` with every array parameter a derived document reads
-in run-time slots ([`build_plan_run`](@ref) with `array_parameters`), for
-[`serve_run!`](@ref). They are held apart from the parameter vector, which
+Load the plan in `dir` with the array parameters its runs set in run-time
+slots ([`build_plan_run`](@ref) with `array_parameters`), for
+[`serve_run!`](@ref): every one a derived document reads, or with
+`array_parameters` the names the host gives (D265), every other one baked
+into the documents. They are held apart from the parameter vector, which
 holds the scalars (and the elements of an array an increment feeds), in the
 plan's array store, versioned, as the Rust runtime holds them.
 """
 function PlanServer(
         dir::AbstractString; threads::Integer = 1, model = nothing, cache_root = nothing,
-        url_overrides = Dict{String, String}()
+        url_overrides = Dict{String, String}(), array_parameters = nothing
     )
-    run, pp = build_plan_run(dir; threads, model, cache_root, url_overrides, array_parameters = true)
+    named = array_parameters === nothing ? nothing : Set{String}(String(x) for x in array_parameters)
+    run, pp = build_plan_run(dir; threads, model, cache_root, url_overrides, array_parameters = something(named, true))
     run.planned_output === nothing || throw(UnsupportedError("serve mode does not support plans with Zarr output sinks"))
     plan = pp.plan
     names = schedule_operators(plan["schedule"])
@@ -53,7 +58,7 @@ function PlanServer(
     flat = EarthSciAST.flatten(EarthSciAST.load_path(path))
     dofs = Dict{String, Vector{Int}}(x => d for (x, d) in pp.prob.variables)
     pindex = Dict{String, Int}(x => i for (i, x) in enumerate(pp.prob.pnames))
-    return PlanServer(run, pp, copy(run.u0), copy(run.p), dofs, pindex, path, flat, nothing, Dict{String, Any}(), 0.0)
+    return PlanServer(run, pp, copy(run.u0), copy(run.p), dofs, pindex, path, flat, nothing, Dict{String, Any}(), 0.0, named)
 end
 
 """
@@ -169,6 +174,15 @@ function serve_run!(s::PlanServer, values::AbstractDict)
             p[i] = x[1]
         else
             extents = get(s.pp.array_extents, name, nothing)
+            if extents === nothing && s.named !== nothing
+                v = get(s.initial_flat.parameters, name, nothing)
+                v !== nothing && _slot_candidate(v) && throw(
+                    ConfigError(
+                        "$name is an array parameter the plan was not loaded to set: name it when loading the plan " *
+                            "(`array_parameters`, `--array-parameters`) (D265)"
+                    )
+                )
+            end
             extents === nothing && throw(ConfigError("$name is no state, scalar parameter or array parameter a document reads"))
             a = get(s.pp.arrays, name, nothing)
             r = a === nothing ? increment_range(s.pp.prob.pnames, name, length(x)) : nothing
@@ -249,7 +263,7 @@ function write_states_json(path::AbstractString, run::Run)
 end
 
 """
-    serve_plan(dir; input = stdin, output = stdout, diagnostics = stderr, threads = 1, model = nothing, cache_root = nothing, url_overrides = Dict())
+    serve_plan(dir; input = stdin, output = stdout, diagnostics = stderr, threads = 1, model = nothing, cache_root = nothing, url_overrides = Dict(), array_parameters = nothing)
 
 Load the plan in `dir` once and run it once per line of `input` (D218), as
 the Rust runtime's `run_plan --serve`: each line a JSON object `{"values":
@@ -258,14 +272,17 @@ at every output time goes to the `json` file, when given, and one JSON line
 `{"ok": true, "seconds": s}` or `{"ok": false, "error": "..."}` answers each
 request on `output`. The load time and each run's times go to
 `diagnostics`. Plans with Zarr output sinks cannot be served because the
-destinations are fixed across requests.
+destinations are fixed across requests. `array_parameters`, the names of the
+array parameters the requests set (D265), bakes every other one into the
+documents; a request that sets another is refused, naming it.
 """
 function serve_plan(
         dir::AbstractString; input::IO = stdin, output::IO = stdout, diagnostics::IO = stderr,
-        threads::Integer = 1, model = nothing, cache_root = nothing, url_overrides = Dict{String, String}()
+        threads::Integer = 1, model = nothing, cache_root = nothing, url_overrides = Dict{String, String}(),
+        array_parameters = nothing
     )
     t0 = time()
-    s = PlanServer(dir; threads, model, cache_root, url_overrides)
+    s = PlanServer(dir; threads, model, cache_root, url_overrides, array_parameters)
     println(diagnostics, "load ", round(time() - t0; digits = 2), " s")
     flush(diagnostics)
     for line in eachline(input)

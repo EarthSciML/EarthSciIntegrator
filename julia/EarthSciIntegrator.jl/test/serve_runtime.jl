@@ -110,6 +110,24 @@ end
         s = ESI.PlanServer(plan)
         served = ESI.serve_run!(s, Dict{String, Any}("M.a" => [3, 5]))
         @test served.outputs == run.outputs
+        # D265: loaded with the names of the array parameters the runs set,
+        # every other one is baked into the documents, with the same results.
+        named = ESI.PlanServer(plan; array_parameters = ["M.a"])
+        @test collect(keys(named.pp.arrays)) == ["M.a"]
+        rhs = named.pp.prob.operators["main"].rhs
+        @test [x.name for x in ESI.EarthSciAST.forcing_slots(rhs.prog) if x.kind === :array_parameter] == ["M.a"]
+        @test ESI.serve_run!(named, Dict{String, Any}("M.a" => [3, 5])).outputs == run.outputs
+        @test_throws r"M\.tab is an array parameter the plan was not loaded to set" ESI.serve_run!(named, Dict{String, Any}("M.tab" => [1, 2]))
+        # A name no document declares so is refused when the plan is loaded.
+        @test_throws r"array parameters M\.k, M\.nope: no derived document" ESI.PlanServer(plan; array_parameters = ["M.a", "M.nope", "M.k"])
+        # The command line's form.
+        output = IOBuffer()
+        serve_plan(
+            plan; input = IOBuffer(JSON.json(Dict("values" => Dict("M.tab" => [1, 2]))) * "\n"), output,
+            diagnostics = IOBuffer(), array_parameters = ["M.a"]
+        )
+        reply = JSON.parse(String(take!(output)))
+        @test !reply["ok"] && occursin("name it when loading the plan", reply["error"])
     end
 end
 
