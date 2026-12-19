@@ -6200,7 +6200,7 @@ fn state_shapes(
 /// An algebraic operator's frozen documents (spec/plan.md §6.5), bound to
 /// their own canonical layout: the model's states and the frozen states
 /// `FrozenEval.frozen_m`.
-struct PlannedFrozen {
+pub(crate) struct PlannedFrozen {
     /// The frozen observeds, in order (the plan entry's `frozen`).
     names: Vec<String>,
     resid: Document,
@@ -6255,6 +6255,56 @@ impl PlannedFrozen {
             t,
             g,
         )
+    }
+
+    /// Extract only the output runs written at the group's cells. Other
+    /// frozen evaluators keep their whole-block layout for their callers.
+    pub(crate) fn handed_values_by(
+        &self,
+        x: &dyn Fn(usize) -> f64,
+        p: &[f64],
+        t: f64,
+    ) -> Result<crate::handed::Values, String> {
+        let scoped = self.resid.scope_cells();
+        let runs = scoped.as_ref().and_then(|(sc, cells)| {
+            self.fslots
+                .iter()
+                .map(|slots| {
+                    let Some(&base) = slots.first() else {
+                        return Some(Vec::new());
+                    };
+                    cells
+                        .chunks_exact(sc.sets.len())
+                        .try_fold(Vec::new(), |mut runs, cell| {
+                            runs.extend(self.resid.prog.cell_runs(
+                                &[(0, base, slots.len())],
+                                &sc.sets,
+                                cell,
+                            )?);
+                            Some(runs)
+                        })
+                })
+                .collect::<Option<Vec<_>>>()
+        });
+        let _whole = (scoped.is_some() && runs.is_none())
+            .then(|| CellScope::enter(Arc::from([]), Arc::from([])));
+        self.eval_by(x, p, t, |du| match runs {
+            Some(runs) => crate::handed::Values::Cells(
+                runs.into_iter()
+                    .map(|r| {
+                        r.into_iter()
+                            .map(|(start, off, len)| (start, du[off..off + len].to_vec()))
+                            .collect()
+                    })
+                    .collect(),
+            ),
+            None => crate::handed::Values::Whole(
+                self.fslots
+                    .iter()
+                    .map(|s| s.iter().map(|&k| du[k]).collect())
+                    .collect(),
+            ),
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -8177,6 +8227,37 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn handed_values_only_copy_the_active_cell() {
+        use crate::handed::Values;
+
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/conformance/plans/fixtures/toy_subcycle_groups/limits.golden");
+        let lp = load_plan::<f64>(&dir).unwrap();
+        let problem = lp.problem;
+        let [span] = problem.handed.as_slice() else {
+            panic!("expected one handed span");
+        };
+        let mut u = problem.u0;
+        for (i, &dof) in lp.state_dofs["Box.z"].iter().enumerate() {
+            u[dof] = (i + 1) as f64;
+        }
+        let values = || {
+            span.eval
+                .handed_values_by(&|j| u[j], &problem.p, 0.0)
+                .unwrap()
+        };
+        let Values::Whole(full) = values() else {
+            panic!("expected whole-domain values");
+        };
+        assert_eq!(full[0].len(), 2);
+        let _scope = CellScope::enter(Arc::from(["cell".into()]), Arc::from([2]));
+        let Values::Cells(active) = values() else {
+            panic!("expected cell-scoped values");
+        };
+        assert_eq!(active, vec![vec![(1, vec![full[0][1]])]]);
+    }
 
     /// D265: the array parameters a document declares, read from its value
     /// or from its text, and the slots of a document under named slots.

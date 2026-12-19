@@ -101,7 +101,7 @@ pub struct HandedRun {
     pub(crate) spec: HandedSpec,
     /// Each handed observed's number of elements.
     pub(crate) lens: Vec<usize>,
-    pub(crate) eval: Arc<dyn crate::algebraic::FrozenEval>,
+    pub(crate) eval: Arc<crate::planned::PlannedFrozen>,
     /// Its readers' programs: in a cell scope the handed document is
     /// evaluated at the cells only when each has a cell program over the
     /// scope's sets, and over the whole domain otherwise, so that a reader
@@ -147,12 +147,12 @@ impl std::fmt::Debug for HandedRun {
     }
 }
 
-/// A span's values: per handed observed, its value column-major, and
-/// whether the handed document was evaluated at a group's cells only.
+/// A span's values: per handed observed, contiguous runs of values and
+/// their offsets within that observed's column-major block.
 #[derive(Debug)]
-pub(crate) struct Values {
-    pub(crate) vals: Vec<Vec<f64>>,
-    pub(crate) at_cells: bool,
+pub(crate) enum Values {
+    Whole(Vec<Vec<f64>>),
+    Cells(Vec<Vec<(usize, Vec<f64>)>>),
 }
 
 /// The open spans' values on a thread (or of a lane), by key, and the
@@ -251,7 +251,7 @@ impl Binding {
                 "its handed-on values were not evaluated at the entry of their span (spec/plan.md §6.14)"
                     .to_string()
             })?;
-            if v.at_cells && !at_cells {
+            if matches!(&*v, Values::Cells(_)) && !at_cells {
                 return Err("its handed-on values were evaluated at a group's cells, and it is evaluated over the whole domain (spec/plan.md §6.14)".to_string());
             }
             keep.push(v);
@@ -268,7 +268,14 @@ impl Binding {
     ) -> Vec<(usize, &'a [f64])> {
         let mut out = extra.to_vec();
         for (&(_, idx, off, _), v) in self.slots.iter().zip(keep) {
-            out.push((off, &v.vals[idx][..]));
+            match &**v {
+                Values::Whole(vals) => out.push((off, vals[idx].as_slice())),
+                Values::Cells(vals) => out.extend(
+                    vals[idx]
+                        .iter()
+                        .map(|(start, vals)| (off + start, vals.as_slice())),
+                ),
+            }
         }
         out
     }
@@ -329,7 +336,6 @@ impl HandedSchedule {
         &self,
         key: usize,
         x: &dyn Fn(usize) -> f64,
-        n: usize,
         p: &[f64],
         t: f64,
         pre: bool,
@@ -338,18 +344,11 @@ impl HandedSchedule {
         let whole =
             crate::planned::cell_scope_sets().is_some_and(|sets| !r.readers.at_cells(&sets));
         let _scope = whole.then(|| crate::planned::CellScope::enter(Arc::from([]), Arc::from([])));
-        let vals = r
+        let values = r
             .eval
-            .values_by(x, n, p, t)
+            .handed_values_by(x, p, t)
             .map_err(|e| format!("the handed document {}: {e}", r.spec.document))?;
-        open(
-            key,
-            Values {
-                vals,
-                at_cells: r.eval.at_cells(),
-            },
-            pre,
-        );
+        open(key, values, pre);
         Ok(())
     }
 }

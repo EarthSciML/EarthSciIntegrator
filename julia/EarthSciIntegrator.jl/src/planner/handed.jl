@@ -277,7 +277,7 @@ Every place the schedule evaluates each document, in any role (§6.14): `(sequen
 documents of every operator a node names, a subcycle's limit documents (at the child of its sequence
 after `after`).
 """
-function _handed_occurrences(schedule)
+function _handed_occurrences(schedule, step)
     out = Dict{String, Vector{Any}}()
     strs!(acc, v) = v isa AbstractString ? push!(acc, String(v)) :
         v isa AbstractVector ? foreach(x -> strs!(acc, x), v) :
@@ -287,6 +287,10 @@ function _handed_occurrences(schedule)
         docs = String[]
         mp = get(node, "map", nothing)
         mp isa AbstractString && push!(docs, "derived/$mp.map.esm")
+        # Stage maps run at stage results, outside the sequence's entry-state evaluations.
+        for mp in _handed_names_at(get(node, "split_explicit", Dict()), "stage_map")
+            push!(get!(out, "derived/$mp.map.esm", Any[]), nothing)
+        end
         names = String[]
         for (k, v) in node
             k in ("sequence", "strang", "subcycle", "every", "limits", "id", "map") && continue
@@ -322,6 +326,12 @@ function _handed_occurrences(schedule)
         return
     end
     walk(schedule, nothing)
+    limits = _handed_limit_docs(step, get(schedule, "sequence", Any[]))
+    if limits !== nothing
+        for d in limits[2]
+            push!(get!(out, d, Any[]), nothing)
+        end
+    end
     return out
 end
 
@@ -528,7 +538,7 @@ function hand_on_observeds!(b::DiffBackend, ctx, derived::AbstractDict, schedule
     # A document reads a span's values only when every place the schedule
     # evaluates it is a child of the span (a map named by several nodes, an
     # operator advanced by several leaves).
-    occ = _handed_occurrences(schedule)
+    occ = _handed_occurrences(schedule, step)
     for sp in spans
         filter!(sp.docs) do d
             all(o -> o !== nothing && o[1] == sp.seq && sp.from <= o[2] <= sp.to, get(occ, d, Any[nothing]))

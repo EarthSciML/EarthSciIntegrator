@@ -233,6 +233,7 @@ end
 # The state slots of one block at cell coordinates zero, and the stride
 # along each cell set. Add the cell's stride-weighted indices to the slots.
 struct CellReadBlock
+    base::Int
     slots::Vector{Int}
     strides::Vector{Int}
 end
