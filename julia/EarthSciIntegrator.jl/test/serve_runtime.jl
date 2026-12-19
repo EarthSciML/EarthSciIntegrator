@@ -150,7 +150,15 @@ end
                     "equations" => [
                         Dict(
                             "lhs" => Dict("op" => "ic", "args" => ["x"]),
-                            "rhs" => Dict("op" => "*", "args" => [Dict("op" => "sqrt", "args" => ["scale"]), Dict("op" => "index", "args" => ["tab", 1, 1])]),
+                            # The test's scale = -1 gives `asin(-2)`, which throws
+                            # in Julia (binding-defined, esm-spec §4.2).
+                            "rhs" => Dict(
+                                "op" => "*", "args" => [
+                                    Dict("op" => "sqrt", "args" => ["scale"]),
+                                    Dict("op" => "+", "args" => [1, Dict("op" => "asin", "args" => [Dict("op" => "-", "args" => ["scale", Dict("op" => "abs", "args" => ["scale"])])])]),
+                                    Dict("op" => "index", "args" => ["tab", 1, 1]),
+                                ],
+                            ),
                         ),
                         Dict(
                             "lhs" => Dict("op" => "D", "args" => ["x"], "wrt" => "t"),
