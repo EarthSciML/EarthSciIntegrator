@@ -33,7 +33,11 @@ struct AlgebraicInfo
     keep::Union{Nothing, Set{Int}}
     # The residual document has a cell program over the block axes.
     independent::Bool
+    # What the solves compute once from the fields above (`InfoMemo`).
+    memo::Any
 end
+AlgebraicInfo(dofs, names, lower, upper, frozen, blocks, doc, extents, vjp, fvjp, elems, keep, independent::Bool) =
+    AlgebraicInfo(dofs, names, lower, upper, frozen, blocks, doc, extents, vjp, fvjp, elems, keep, independent, InfoMemo())
 AlgebraicInfo(dofs, names, lower, upper) = AlgebraicInfo(dofs, names, lower, upper, nothing, nothing)
 AlgebraicInfo(dofs, names, lower, upper, frozen) = AlgebraicInfo(dofs, names, lower, upper, frozen, nothing)
 AlgebraicInfo(dofs, names, lower, upper, frozen, blocks) =
@@ -47,20 +51,55 @@ AlgebraicInfo(dofs, names, lower, upper, frozen, blocks, doc, extents, vjp, fvjp
 AlgebraicInfo(dofs, names, lower, upper, frozen, blocks, doc, extents, vjp, fvjp, elems, keep) =
     AlgebraicInfo(dofs, names, lower, upper, frozen, blocks, doc, extents, vjp, fvjp, elems, keep, false)
 
+const RelaxSlotTable = Vector{Union{Nothing, Tuple{Int, Int}}}
+
+"""
+What the solves of an algebraic operator compute once from its
+[`AlgebraicInfo`](@ref) rather than at every attempt: each DOF's element, each
+unknown's number of elements, and a `relax` method's tables of observed slots
+by frozen documents and part (`_relax_slots`). Filled on first use, under
+`lock`.
+"""
+mutable struct InfoMemo
+    offsets::Union{Nothing, Vector{Int}}
+    counts::Union{Nothing, Dict{String, Int}}
+    # By frozen documents (identity) and part (by value: a recovery's
+    # method may build its parts again).
+    relax::IdDict{Any, Dict{Any, RelaxSlotTable}}
+    const lock::ReentrantLock
+end
+InfoMemo() = InfoMemo(nothing, nothing, IdDict{Any, Dict{Any, RelaxSlotTable}}(), ReentrantLock())
+
 """Each DOF's element within its unknown variable, 0-based column-major."""
 function element_offsets(info::AlgebraicInfo)
     info.elems === nothing || return info.elems
-    first = Dict{String, Int}()
-    out = Int[]
-    for (i, z) in enumerate(info.names)
-        haskey(first, z) || (first[z] = i)
-        push!(out, i - first[z])
+    m = info.memo::InfoMemo
+    return lock(m.lock) do
+        m.offsets === nothing || return m.offsets
+        first = Dict{String, Int}()
+        out = Int[]
+        for (i, z) in enumerate(info.names)
+            haskey(first, z) || (first[z] = i)
+            push!(out, i - first[z])
+        end
+        m.offsets = out
     end
-    return out
 end
 
 """The number of elements of unknown variable `z` (all of them, also when `info` holds a group's, D196)."""
-element_count(info::AlgebraicInfo, z) = info.elems === nothing ? count(==(z), info.names) : prod(info.extents[z]; init = 1)
+function element_count(info::AlgebraicInfo, z)
+    info.elems === nothing || return prod(info.extents[z]; init = 1)
+    m = info.memo::InfoMemo
+    counts = lock(m.lock) do
+        m.counts === nothing || return m.counts
+        c = Dict{String, Int}()
+        for x in info.names
+            c[x] = get(c, x, 0) + 1
+        end
+        m.counts = c
+    end
+    return get(counts, z, 0)
+end
 
 """
     FrozenDocs
@@ -610,8 +649,55 @@ struct EntryJacobian <: JacobianStorage
 end
 @inline function addentry!(S::EntryJacobian, i::Integer, j::Integer, v)
     pi, pj = get(S.pos, i, 0), get(S.pos, j, 0)
-    (pi > 0 && pj > 0) && (S.A[(pi, pj)] = get(S.A, (pi, pj), 0.0) + v)
+    (pi > 0 && pj > 0) && add_entry_at_position!(S, pi, pj, v)
     return S
+end
+
+@inline function add_entry_at_position!(S::EntryJacobian, pi, pj, v)
+    S.A[(pi, pj)] = get(S.A, (pi, pj), 0.0) + v
+    return S
+end
+
+function entry_point_indices(op, pts, pos)
+    # Scan in band order for broad solves or when row searches would cost
+    # at least a scan. A row can have several band points.
+    n = length(pos)
+    if n >= cld(length(op.writes), 2) || n * ndigits(length(pts); base = 2) >= length(pts)
+        return eachindex(pts)
+    end
+    by_row = resolve(op.by_row)
+    ks = Int[]
+    for r in keys(pos)
+        lo = searchsortedfirst(by_row, (r, 0))
+        while lo <= length(by_row) && by_row[lo][1] == r
+            k = by_row[lo][2]
+            haskey(pos, pts[k][3]) && push!(ks, k)
+            lo += 1
+        end
+    end
+    return sort!(ks)
+end
+
+function scatter_entries!(out, pts, ks, vals, slot)
+    for k in ks
+        s, r, c = pts[k]
+        pi, pj = get(out.pos, r, 0), get(out.pos, c, 0)
+        (pi > 0 && pj > 0) && add_entry_at_position!(out, pi, pj, vals[slot(k, s)])
+    end
+    return out
+end
+
+# Keep the band order so duplicate entries are summed in the usual order.
+function jac!(op::PlannedOperator, out::EntryJacobian, u, p, t)
+    if length(out.pos) == length(u)
+        return invoke(jac!, Tuple{PlannedOperator, Any, Any, Any, Any}, op, out, u, p, t)
+    end
+    pts = op.points isa DeferredPoints ? resolve(op.points.data) : op.points
+    ks = entry_point_indices(op, pts, out.pos)
+    on_miss(du) = scatter_entries!(out, pts, ks, du, (_, s) -> s)
+    return with_band_values(op, u, p, t, on_miss) do vals
+        scatter_entries!(out, pts, ks, vals, (k, _) -> k)
+    end
 end
 
 """`G_z` over the unknowns, as entries `(row, col) => value` by position."""
@@ -1417,11 +1503,22 @@ end
 
 """
 Per DOF of `info`, the frozen observed and element a `relax` part names for
-its unknown (§15.9), `nothing` where the part names none.
+its unknown (§15.9), `nothing` where the part names none. Computed once per
+operator, frozen documents and part.
 """
-function _relax_slots(info::AlgebraicInfo, F::FrozenDocs, part::AbstractDict, sizes)
+function _relax_slots(info::AlgebraicInfo, F::FrozenDocs, part::AbstractDict)
+    m = info.memo::InfoMemo
+    return lock(m.lock) do
+        byF = get!(() -> Dict{Any, RelaxSlotTable}(), m.relax, F)
+        get!(byF, part) do
+            _relax_slots_uncached(info, F, part)
+        end
+    end
+end
+
+function _relax_slots_uncached(info::AlgebraicInfo, F::FrozenDocs, part::AbstractDict)
     eo = element_offsets(info)
-    out = Union{Nothing, Tuple{Int, Int}}[]
+    out = RelaxSlotTable()
     for (i, z) in enumerate(info.names)
         o = get(part, z, nothing)
         if o === nothing
@@ -1431,12 +1528,24 @@ function _relax_slots(info::AlgebraicInfo, F::FrozenDocs, part::AbstractDict, si
         k = findfirst(==(o), F.names)
         k === nothing && throw(ConfigError("solve: the relax observed $o is not among the operator's frozen observeds (spec/plan.md §6.5)"))
         count = element_count(info, z)
-        n = sizes[k]
+        n = length(F.fdofs[k])
         (n == 1 || n == count) ||
             throw(ConfigError("solve: the relax observed $o of $z has $n elements, expected 1 or $count"))
         push!(out, (k, n == 1 ? 1 : eo[i] + 1))
     end
     return out
+end
+
+"""The active cells in `buf`, or `nothing` when every cell is active."""
+function _relax_active_cells!(buf, on::BitVector)
+    all(on) && return nothing
+    empty!(buf)
+    c = findnext(on, 1)
+    while c !== nothing
+        push!(buf, c)
+        c = findnext(on, c + 1)
+    end
+    return buf
 end
 
 """
@@ -1458,7 +1567,6 @@ function relax_attempt(ops, info::AlgebraicInfo, F, u, z0, p, t, m::SolveMethod,
     # Step 1 of the first pass, over the whole domain: the invocation's
     # evaluation at the warm start when the projection changed nothing.
     vals, g = eval_both!(evals, ops, F, dofs, u, z, p, t)
-    sizes = length.(vals)
     # D221: the frozen observed of each `last_pass` target, and the iterate
     # each block's last pass started from (before its snaps).
     reported = Int[]
@@ -1468,11 +1576,10 @@ function relax_attempt(ops, info::AlgebraicInfo, F, u, z0, p, t, m::SolveMethod,
         push!(reported, k)
     end
     zstart = copy(z)
-    cap = _relax_slots(info, F, m.relax["capacity"], sizes)
-    meas = _relax_slots(info, F, m.relax["measure"], sizes)
-    snap = _relax_slots(info, F, m.relax["snap"], sizes)
-    stop = _relax_slots(info, F, m.relax["stop"], sizes)
-    at(v, s) = s === nothing ? nothing : v[s[1]][s[2]]
+    cap = _relax_slots(info, F, m.relax["capacity"])
+    meas = _relax_slots(info, F, m.relax["measure"])
+    snap = _relax_slots(info, F, m.relax["snap"])
+    stop = _relax_slots(info, F, m.relax["stop"])
     tol = isfinite(m.tol) ? m.tol : 0.0
     B = SolveBlocks(info, m)
     stopped = falses(length(B.blocks))
@@ -1491,6 +1598,10 @@ function relax_attempt(ops, info::AlgebraicInfo, F, u, z0, p, t, m::SolveMethod,
     end
     both_at_cells = cells !== nothing && cells.rcp === nothing
     φold = zeros(nz)
+    # The pass's rate and measure, written in place at each pass.
+    rate = zeros(nz)
+    φ = zeros(nz)
+    act_buf = Int[]
     aold = zeros(nz)
     # The observeds at a snapped iterate (step 2), read only in the blocks
     # still taking passes; `vals` keeps step 1's.
@@ -1511,8 +1622,7 @@ function relax_attempt(ops, info::AlgebraicInfo, F, u, z0, p, t, m::SolveMethod,
             for i in 1:nz
                 stopped[B.of[i][1]] || (on[cells.cell_of[i]] = true)
             end
-            a = findall(on)
-            length(a) < length(on) && (act = a)
+            act = _relax_active_cells!(act_buf, on)
         end
         if act === nothing
             k > 1 && ((vals, g) = eval_both!(evals, ops, F, dofs, u, z, p, t))
@@ -1527,24 +1637,13 @@ function relax_attempt(ops, info::AlgebraicInfo, F, u, z0, p, t, m::SolveMethod,
             end
         end
         # The rate: G, zero where it points out of the box at a bound.
-        rate = Float64[((z[i] <= l[i] && g[i] < 0) || (z[i] >= h[i] && g[i] > 0)) ? 0.0 : g[i] for i in 1:nz]
-        φ = Float64[(v = at(vals, meas[i]); v === nothing ? rate[i] : v) for i in 1:nz]
+        _relax_rate!(rate, φ, z, l, h, g, vals, meas)
         all(i -> stopped[B.of[i][1]] || (isfinite(rate[i]) && isfinite(φ[i])), 1:nz) ||
             return z, false, k
         for i in 1:nz
             stopped[B.of[i][1]] || (zstart[i] = z[i])
         end
-        snapped = false
-        for i in 1:nz
-            stopped[B.of[i][1]] && continue
-            v = at(vals, snap[i])
-            if v !== nothing && v != 0 && z[i] > l[i]
-                z[i] = l[i]
-                rate[i] = 0.0
-                φ[i] = 0.0
-                snapped = true
-            end
-        end
+        snapped = _relax_snap!(z, rate, φ, l, vals, snap, stopped, B.of)
         # The capacity and stop observeds at the snapped iterate.
         if snapped
             if act === nothing
@@ -1555,42 +1654,96 @@ function relax_attempt(ops, info::AlgebraicInfo, F, u, z0, p, t, m::SolveMethod,
             end
         end
         cs = snapped ? svals : vals
-        for (b, blk) in enumerate(B.blocks)
-            stopped[b] && continue
-            halt = any(i -> (v = at(cs, stop[i]); v !== nothing && v != 0), blk)
-            (halt || all(i -> abs(φ[i]) <= tol, blk)) && (stopped[b] = true)
-        end
+        _relax_stop!(stopped, B.blocks, cs, stop, φ, tol)
         if all(stopped)
             _relax_report!(last, reported, evals, ops, F, dofs, u, vals, zstart, p, t, one_block_per_cell)
             return z, true, k
         end
-        for i in 1:nz
-            stopped[B.of[i][1]] && continue
-            # The step fraction from the measure's last two values.
-            ph = φ[i]
-            bar = (k > 1 && ph * φold[i] > 0) ? (abs(ph) - abs(φold[i])) / aold[i] : 0.0
-            α = bar < 0 ? min(3.0 * exp(max(bar, -10.0)) * abs(ph), 0.9) :
-                bar > 0 ? min(abs(ph), 0.5) : min(abs(ph) / 3.0, 0.5)
-            φold[i] = ph
-            aold[i] = α
-            fi = rate[i]
-            c = at(cs, cap[i])
-            step = if fi > 0
-                τ = c / fi
-                τ == 0 ? 0.0 : α * τ * fi
-            elseif fi < 0
-                τp = -c / fi
-                τd = -(z[i] - l[i]) / fi
-                (τp == 0 ? α * τd : α * min(τp, τd)) * fi
-            else
-                0.0
-            end
-            isfinite(step) || return z, false, k
-            z[i] = min(max(z[i] + step, l[i]), h[i])
-        end
+        _relax_steps!(z, φ, φold, aold, rate, l, h, cs, cap, stopped, B.of, k) || return z, false, k
     end
     m.accept && _relax_report!(last, reported, evals, ops, F, dofs, u, vals, zstart, p, t, one_block_per_cell)
     return z, m.accept, m.maxiter
+end
+
+# A relax pass's loops over the unknowns, behind function barriers: the
+# observeds `vals` come from an evaluation whose type is not inferred.
+
+# The value of a relax part's observed slot `s` among `vals`, or `nothing`.
+_slot_value(vals, s) = s === nothing ? nothing : vals[s[1]][s[2]]
+
+# The rate (G, zero where it points out of the box at a bound) and the measure.
+function _relax_rate!(rate, φ, z, l, h, g, vals, meas)
+    for i in eachindex(rate)
+        rate[i] = ((z[i] <= l[i] && g[i] < 0) || (z[i] >= h[i] && g[i] > 0)) ? 0.0 : g[i]
+        v = _slot_value(vals, meas[i])
+        φ[i] = v === nothing ? rate[i] : v
+    end
+    return nothing
+end
+
+# The snaps of the blocks still taking passes; whether any unknown snapped.
+function _relax_snap!(z, rate, φ, l, vals, snap, stopped, of)
+    snapped = false
+    for i in eachindex(z)
+        stopped[of[i][1]] && continue
+        v = _slot_value(vals, snap[i])
+        if v !== nothing && v != 0 && z[i] > l[i]
+            z[i] = l[i]
+            rate[i] = 0.0
+            φ[i] = 0.0
+            snapped = true
+        end
+    end
+    return snapped
+end
+
+# Stop active blocks on a nonzero stop observed or convergence of every measure.
+function _relax_stop!(stopped, blocks, cs, stop, φ, tol)
+    for (b, blk) in enumerate(blocks)
+        stopped[b] && continue
+        halt = _relax_halts(cs, stop, blk)
+        (halt || all(i -> abs(φ[i]) <= tol, blk)) && (stopped[b] = true)
+    end
+    return nothing
+end
+
+# Whether a stop observed of block `blk` is nonzero.
+function _relax_halts(cs, stop, blk)
+    for i in blk
+        v = _slot_value(cs, stop[i])
+        v !== nothing && v != 0 && return true
+    end
+    return false
+end
+
+# The pass's step of each unknown of the blocks still taking passes; false
+# when a step is not finite.
+function _relax_steps!(z, φ, φold, aold, rate, l, h, cs, cap, stopped, of, k)
+    for i in eachindex(z)
+        stopped[of[i][1]] && continue
+        # The step fraction from the measure's last two values.
+        ph = φ[i]
+        bar = (k > 1 && ph * φold[i] > 0) ? (abs(ph) - abs(φold[i])) / aold[i] : 0.0
+        α = bar < 0 ? min(3.0 * exp(max(bar, -10.0)) * abs(ph), 0.9) :
+            bar > 0 ? min(abs(ph), 0.5) : min(abs(ph) / 3.0, 0.5)
+        φold[i] = ph
+        aold[i] = α
+        fi = rate[i]
+        c = _slot_value(cs, cap[i])
+        step = if fi > 0
+            τ = c / fi
+            τ == 0 ? 0.0 : α * τ * fi
+        elseif fi < 0
+            τp = -c / fi
+            τd = -(z[i] - l[i]) / fi
+            (τp == 0 ? α * τd : α * min(τp, τd)) * fi
+        else
+            0.0
+        end
+        isfinite(step) || return false
+        z[i] = min(max(z[i] + step, l[i]), h[i])
+    end
+    return true
 end
 
 """

@@ -102,6 +102,41 @@ fn close(a: &[f64], b: &[f64], tol: f64) -> bool {
 }
 
 #[test]
+fn public_residual_literal_matches_scheduled_solve() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("public_residual");
+    let lp = plan_config(&fixtures().join("toy_cubic_roots/newton.run.json"), &dir);
+    let spec = RunSpec::<f64>::with_problem(lp.problem, &lp.run_config, lp.tspan, None).unwrap();
+    let solve = &spec.schedule.solves[0];
+    let u = spec.u0();
+    let p = &spec.problem.p;
+    let r = Residual {
+        ops: &solve.ops,
+        dofs: &solve.info.dofs,
+        u: &u,
+        t: spec.tspan.0,
+        team: None,
+    };
+    let warm: Vec<_> = r.dofs.iter().map(|&d| u[d]).collect();
+    let direct = run_solve(
+        &r,
+        &solve.info,
+        p,
+        &solve.pnames,
+        &solve.method,
+        &warm,
+        &solve.initial,
+        "public",
+    )
+    .unwrap();
+    assert!(direct.ok);
+    let scheduled = spec.forward_with_history(&u, p).unwrap();
+    let TapeRecord::Solve { z, .. } = solve_record(&scheduled.tape) else {
+        unreachable!()
+    };
+    assert_eq!(&direct.z, z);
+}
+
+#[test]
 fn cubic_roots() {
     for case in ["newton", "newton_inexact", "ptc"] {
         let (run, lp) = run_case("toy_cubic_roots", case);

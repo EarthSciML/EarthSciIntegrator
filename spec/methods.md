@@ -101,6 +101,8 @@ For the methods whose table has `first_same_as_last: true` (Tsit5, BS3, Heun, RK
 
 After a rejected step the start point is unchanged, so the stored first stage stays valid when the conditions above still allow reuse. ForwardEuler needs the end-of-step evaluation only for this reuse: a leaf MAY skip it and evaluate $f(u_n)$ at the start of each step instead.
 
+An end-of-step evaluation that is not one of the method's stages (ForwardEuler, Heun, RK4; Rosenbrock23's $f_2$) is read only by the next step of the same invocation and by an error estimate (RK4's residual control, Rosenbrock23's). A leaf that takes exactly one step per invocation (`dt: "step"`, or Δ accumulated) and is not the schedule's root, the only leaf given interior stops (§10), never has a next step in its invocation and forms no error estimate; it MUST NOT evaluate that value (D263). This is decided from the plan when it is loaded, never at run time from values. Nothing else reads the value: outputs and reported observeds are evaluated from the state, a following node starts a new invocation, a grouped subcycle's trials and step-doubling reruns invoke the leaf afresh, lock-step lanes invoke it once per round, and replay, the adjoint and the tangent take the step's stages, with a reused first stage recomputed at its recorded time. Tsit5's and BS3's last stage is a stage and is evaluated as before.
+
 ## 4. Rosenbrock
 
 ### 4.1 Step

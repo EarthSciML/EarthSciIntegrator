@@ -9,11 +9,11 @@ use crate::tape::ActiveSet;
 use crate::{Error, Scalar};
 use earthsci_integrator_solvers::linalg::DenseLu;
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 /// A Jacobian over a solve's unknowns: `(row, column)` positions to values.
 pub type Entries = BTreeMap<(usize, usize), f64>;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// Where a bound's value comes from (spec/plan.md §5.9.7).
 #[derive(Debug, Clone, PartialEq)]
@@ -301,11 +301,7 @@ impl AlgebraicInfo {
             Some(Bound::Param(i)) => p[*i],
             Some(Bound::Obs(name, e)) => {
                 let o = &obs[name];
-                if o.len() == 1 {
-                    o[0]
-                } else {
-                    o[*e]
-                }
+                if o.len() == 1 { o[0] } else { o[*e] }
             }
         };
         (
@@ -747,11 +743,7 @@ impl GmresOpts {
 /// The diagonal shift σ of position `i`: one for every position, or one per
 /// position (a per-block pseudo-time step, D172).
 fn sig(sigma: &[f64], i: usize) -> f64 {
-    if sigma.len() == 1 {
-        sigma[0]
-    } else {
-        sigma[i]
-    }
+    if sigma.len() == 1 { sigma[0] } else { sigma[i] }
 }
 
 /// The compressed rows of `M = σI − A`, the rows `held` the identity's
@@ -1324,6 +1316,60 @@ pub struct Residual<'a, T: Scalar> {
     pub team: Option<Team<'a>>,
 }
 
+/// A solve node's Jacobian entries among its unknowns, per operator
+/// ([`EntrySelection`](crate::operator::EntrySelection)), found at the first
+/// evaluation and kept: the unknowns are fixed when the node is built, and
+/// so are a team's parts for a number of threads (D217).
+#[derive(Default)]
+pub struct SolveEntries {
+    whole: Vec<crate::operator::EntrySelection>,
+    /// By (threads, part).
+    parts: Mutex<HashMap<(usize, usize), PartEntries>>,
+}
+
+/// A team part's selections, one per operator.
+type PartEntries = Arc<[crate::operator::EntrySelection]>;
+
+impl SolveEntries {
+    /// Empty selections for `n` operators.
+    pub fn new(n: usize) -> Self {
+        SolveEntries {
+            whole: (0..n).map(|_| Default::default()).collect(),
+            parts: Mutex::default(),
+        }
+    }
+
+    fn part(&self, threads: usize, part: usize) -> PartEntries {
+        let mut parts = self.parts.lock().unwrap_or_else(|e| e.into_inner());
+        parts
+            .entry((threads, part))
+            .or_insert_with(|| (0..self.whole.len()).map(|_| Default::default()).collect())
+            .clone()
+    }
+}
+
+/// Each operator's entries among `dofs`, through the kept `selections` when
+/// there are, added into `a`.
+fn add_entries<T: Scalar>(
+    ops: &[Arc<dyn Operator<T>>],
+    selections: Option<&[crate::operator::EntrySelection]>,
+    dofs: &[usize],
+    x: &[T],
+    p: &[f64],
+    t: f64,
+    a: &mut Entries,
+) {
+    for (k, op) in ops.iter().enumerate() {
+        let mut add = |r, c, v: T| {
+            *a.entry((r, c)).or_insert(0.0) += v.to_f64();
+        };
+        match selections.and_then(|e| e.get(k)) {
+            Some(selection) => op.jac_entries_in(dofs, selection, x, p, t, &mut add),
+            None => op.jac_entries(dofs, x, p, t, &mut add),
+        }
+    }
+}
+
 /// A pointwise solve's unknowns by cell along one of its operators' cell
 /// axes (D217): its residual and Jacobian at a cell read only that cell, so
 /// each part of the cells can be evaluated at its cells on its own thread,
@@ -1369,7 +1415,10 @@ impl Team<'_> {
 
     /// `f` of each part on its own thread, in a scope of the part's cells;
     /// the results in part order.
-    fn run<R: Send>(&self, f: impl Fn(&[usize], &[usize]) -> R + Sync) -> Vec<(Vec<usize>, R)> {
+    fn run<R: Send>(
+        &self,
+        f: impl Fn(usize, &[usize], &[usize]) -> R + Sync,
+    ) -> Vec<(Vec<usize>, R)> {
         let parts = self.parts();
         let sets = &self.team.sets;
         let f = &f;
@@ -1377,13 +1426,14 @@ impl Team<'_> {
         std::thread::scope(|s| {
             let handles: Vec<_> = parts
                 .into_iter()
-                .map(|(at, pos, dofs)| {
+                .enumerate()
+                .map(|(k, (at, pos, dofs))| {
                     let profile = profile.clone();
                     crate::count_thread_start();
                     s.spawn(move || {
                         let _profile = crate::profile::enter(profile);
                         let _scope = crate::planned::CellScope::enter(sets.clone(), at);
-                        let r = f(&pos, &dofs);
+                        let r = f(k, &pos, &dofs);
                         (pos, r)
                     })
                 })
@@ -1420,7 +1470,7 @@ impl<T: Scalar> Residual<'_, T> {
         if let Some(team) = self.team {
             // D217: each part's elements from an evaluation at its cells.
             let mut g = vec![0.0; z.len()];
-            for (pos, vals) in team.run(|_, dofs| {
+            for (pos, vals) in team.run(|_, _, dofs| {
                 let mut out = vec![T::zero(); x.len()];
                 for op in self.ops {
                     op.rhs(&mut out, &x, p, self.t);
@@ -1465,18 +1515,19 @@ impl<T: Scalar> Residual<'_, T> {
 
     /// `G_z` over the unknowns, by position (the unknowns' DOFs ascending).
     pub fn gz(&self, z: &[f64], p: &[f64]) -> Entries {
+        self.gz_with_entries(z, p, None)
+    }
+
+    fn gz_with_entries(&self, z: &[f64], p: &[f64], entries: Option<&SolveEntries>) -> Entries {
         let x = self.state(z);
         if let Some(team) = self.team {
             // D217: each part's block of entries from an evaluation at its
             // cells, the part's own positions renumbered.
             let mut a = Entries::new();
-            for (pos, part) in team.run(|_, dofs| {
+            for (pos, part) in team.run(|k, _, dofs| {
                 let mut a = Entries::new();
-                for op in self.ops {
-                    op.jac_entries(dofs, &x, p, self.t, &mut |r, c, v| {
-                        *a.entry((r, c)).or_insert(0.0) += v.to_f64();
-                    });
-                }
+                let kept = entries.map(|e| e.part(team.threads, k));
+                add_entries(self.ops, kept.as_deref(), dofs, &x, p, self.t, &mut a);
                 a
             }) {
                 a.extend(part.into_iter().map(|((r, c), v)| ((pos[r], pos[c]), v)));
@@ -1484,11 +1535,8 @@ impl<T: Scalar> Residual<'_, T> {
             return a;
         }
         let mut a = Entries::new();
-        for op in self.ops {
-            op.jac_entries(self.dofs, &x, p, self.t, &mut |r, c, v| {
-                *a.entry((r, c)).or_insert(0.0) += v.to_f64();
-            });
-        }
+        let kept = entries.map(|e| &e.whole[..]);
+        add_entries(self.ops, kept, self.dofs, &x, p, self.t, &mut a);
         a
     }
 }
@@ -2109,6 +2157,7 @@ const CHORD_RATE: f64 = 0.5;
 #[allow(clippy::too_many_arguments)]
 fn attempt<T: Scalar>(
     r: &Residual<'_, T>,
+    entries: Option<&SolveEntries>,
     fz: Option<&dyn FrozenEval>,
     bl: &Blocks<'_>,
     z0: &[f64],
@@ -2332,7 +2381,7 @@ fn attempt<T: Scalar>(
                         count(2);
                     }
                     let sc = scope(&need);
-                    let mut formed = r.gz(&z, p);
+                    let mut formed = r.gz_with_entries(&z, p, entries);
                     drop(sc);
                     formed.retain(|&(row, _), v| {
                         *v *= d[row];
@@ -2359,7 +2408,7 @@ fn attempt<T: Scalar>(
             _ if chord && !fresh => kept.clone().expect("a formed Jacobian"),
             _ => {
                 crate::profile::solve_count(crate::profile::Counter::Jacobians, 1);
-                r.gz(&z, p)
+                r.gz_with_entries(&z, p, entries)
             }
         };
         if m.kind != MethodKind::Ptc {
@@ -3044,11 +3093,7 @@ fn relax_attempt<T: Scalar>(
             let c = at(cs, cap[i]).expect("capacity names every unknown");
             let step = if fi > 0.0 {
                 let tau = c / fi;
-                if tau == 0.0 {
-                    0.0
-                } else {
-                    alpha * tau * fi
-                }
+                if tau == 0.0 { 0.0 } else { alpha * tau * fi }
             } else if fi < 0.0 {
                 let tau_p = -c / fi;
                 let tau_d = -(z[i] - l[i]) / fi;
@@ -3123,6 +3168,21 @@ pub fn run_solve<T: Scalar>(
     initial: &[f64],
     id: &str,
 ) -> Result<SolveOutcome, Error> {
+    run_solve_with_entries(r, None, info, p, pnames, m, warm, initial, id)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_solve_with_entries<T: Scalar>(
+    r: &Residual<'_, T>,
+    entries: Option<&SolveEntries>,
+    info: &AlgebraicInfo,
+    p: &[f64],
+    pnames: &[String],
+    m: &SolveMethod,
+    warm: &[f64],
+    initial: &[f64],
+    id: &str,
+) -> Result<SolveOutcome, Error> {
     let _profiled = crate::profile::solve(id);
     // Referenced bounds and scales are evaluated once per invocation (D125),
     // and again from the scaled parameters after a scale_param action
@@ -3167,8 +3227,22 @@ pub fn run_solve<T: Scalar>(
     let mut actions = Vec::new();
     let mut last = Vec::new();
     let ev = &mut evals;
-    let (mut z, mut ok, mut it) =
-        attempt(r, fz, &bl, warm, p, m, &l, &h, 1.0, &d, &[], &mut last, ev)?;
+    let (mut z, mut ok, mut it) = attempt(
+        r,
+        entries,
+        fz,
+        &bl,
+        warm,
+        p,
+        m,
+        &l,
+        &h,
+        1.0,
+        &d,
+        &[],
+        &mut last,
+        ev,
+    )?;
     let mut pp = p.to_vec();
     for a in &m.recover {
         if ok {
@@ -3177,13 +3251,28 @@ pub fn run_solve<T: Scalar>(
         match a {
             Recover::Underrelax(w) => {
                 actions.push("underrelax".to_string());
-                (z, ok, it) =
-                    attempt(r, fz, &bl, warm, &pp, m, &l, &h, *w, &d, &[], &mut last, ev)?;
+                (z, ok, it) = attempt(
+                    r,
+                    entries,
+                    fz,
+                    &bl,
+                    warm,
+                    &pp,
+                    m,
+                    &l,
+                    &h,
+                    *w,
+                    &d,
+                    &[],
+                    &mut last,
+                    ev,
+                )?;
             }
             Recover::UnderrelaxFrozen(fr) => {
                 actions.push("underrelax_frozen".to_string());
-                (z, ok, it) =
-                    attempt(r, fz, &bl, warm, &pp, m, &l, &h, 1.0, &d, fr, &mut last, ev)?;
+                (z, ok, it) = attempt(
+                    r, entries, fz, &bl, warm, &pp, m, &l, &h, 1.0, &d, fr, &mut last, ev,
+                )?;
             }
             Recover::ScaleParam { param, by, max } => {
                 let i = pnames.iter().position(|x| x == param).ok_or_else(|| {
@@ -3200,6 +3289,7 @@ pub fn run_solve<T: Scalar>(
                     actions.push("scale_param".to_string());
                     (z, ok, it) = attempt(
                         r,
+                        entries,
                         fz,
                         &bl,
                         warm,
@@ -3219,6 +3309,7 @@ pub fn run_solve<T: Scalar>(
                 actions.push("revert_warm_start".to_string());
                 (z, ok, it) = attempt(
                     r,
+                    entries,
                     fz,
                     &bl,
                     initial,
@@ -3247,6 +3338,7 @@ pub fn run_solve<T: Scalar>(
                 let bl = recovery_blocks.as_ref().unwrap_or(&bl);
                 (z, ok, it) = attempt(
                     r,
+                    entries,
                     fz,
                     bl,
                     warm,
@@ -3371,6 +3463,9 @@ pub struct SolveSpec<T: Scalar> {
     /// Its unknowns by cell, when its residual is evaluated on threads at
     /// the top level (D217).
     pub team: Option<SolveTeam>,
+    /// Its Jacobian's entries among the unknowns, found at the first
+    /// evaluation and kept.
+    pub entries: SolveEntries,
 }
 
 impl SolveTeam {
@@ -3650,7 +3745,7 @@ pub fn solve_adjoint<T: Scalar>(
                 return Err(Error::Run(format!(
                     "solve adjoint: {} is recorded at a bound it does not have",
                     info.names[i]
-                )))
+                )));
             }
         }
     }
@@ -3747,6 +3842,18 @@ pub fn replay_held<T: Scalar>(
     held: &[bool],
     up: &[bool],
 ) -> Result<Vec<f64>, Error> {
+    replay_held_with_entries(r, None, info, z0, p, held, up)
+}
+
+pub(crate) fn replay_held_with_entries<T: Scalar>(
+    r: &Residual<'_, T>,
+    entries: Option<&SolveEntries>,
+    info: &AlgebraicInfo,
+    z0: &[f64],
+    p: &[f64],
+    held: &[bool],
+    up: &[bool],
+) -> Result<Vec<f64>, Error> {
     let obs = info.observed(&r.state_f64(z0), p, r.t)?;
     let (l, h) = info.values(p, &obs);
     let mut z = z0.to_vec();
@@ -3764,7 +3871,7 @@ pub fn replay_held<T: Scalar>(
                 g[i] = 0.0;
             }
         }
-        let a = r.gz(&z, p);
+        let a = r.gz_with_entries(&z, p, entries);
         let s = linsolve(&a, &mut [0.0], held, &g, &bl, false, &[], None)?.ok_or_else(|| {
             Error::Run(format!(
                 "solve replay: the free block is singular at t = {}",

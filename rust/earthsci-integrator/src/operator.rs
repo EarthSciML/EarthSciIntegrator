@@ -25,6 +25,41 @@ use crate::{Error, Scalar};
 use earthsci_integrator_solvers::linalg::ColumnVar;
 pub use earthsci_integrator_solvers::linalg::{MatrixStorage, Structure};
 
+/// An operator's entries among a fixed set of DOFs, as `(entry, row
+/// position, column position)`, found at the first
+/// [`jac_entries_in`](Operator::jac_entries_in) call over that set and kept
+/// by its owner (a solve node, one per operator) for every later call: the
+/// DOFs of a solve node are fixed when the schedule is built. Inside a
+/// cell scope (`crate::planned::CellScope`) a call visits only the entries
+/// whose row lies at one of the scope's cells, through the entries by cell
+/// over the scope's sets, kept here too.
+#[derive(Debug, Default)]
+pub struct EntrySelection {
+    /// Every entry among the DOFs, in the operator's order.
+    pub whole: std::sync::OnceLock<Vec<(usize, usize, usize)>>,
+    /// Per set of cell axes a scope gave: the entries by their row's cell,
+    /// or `None` when the operator has no cells over those axes.
+    pub by_cell: std::sync::Mutex<Vec<ByCell>>,
+}
+
+/// A set of cell axes and the entries by cell over them, if the operator
+/// has cells over those axes ([`EntrySelection::by_cell`]).
+pub type ByCell = (
+    std::sync::Arc<[String]>,
+    Option<std::sync::Arc<CellEntries>>,
+);
+
+/// An operator's entries among a solve's DOFs by their row's cell over some
+/// cell axes ([`EntrySelection::by_cell`]).
+#[derive(Debug)]
+pub struct CellEntries {
+    /// The axes' extents.
+    pub extents: Vec<usize>,
+    /// By cell (column-major position over the axes), the entries whose row
+    /// lies there, in the operator's order.
+    pub cells: std::collections::HashMap<usize, Vec<(usize, usize, usize)>>,
+}
+
 /// What an operator's [`jac_over`](Operator::jac_over) keeps between calls
 /// for one leaf. The leaf owns it, one per operator, and passes the same
 /// one to every call, so an operator, which holds no state of its own,
@@ -468,6 +503,23 @@ pub trait Operator<T: Scalar>: Send + Sync {
     /// (an operator that adds through [`MatrixStorage::add`] fills either).
     fn jac(&self, out: &mut MatrixStorage<T>, u: &[T], p: &[f64], t: f64) {
         unimplemented!("{}: jac", self.name())
+    }
+    /// [`jac_entries`](Operator::jac_entries) over a set of DOFs that does
+    /// not change between calls, with the entries among them kept in
+    /// `selection` (empty at the first call over the set, filled by it):
+    /// an operator that knows its entries finds them once, and each later
+    /// call visits only those. The default ignores `selection`.
+    fn jac_entries_in(
+        &self,
+        dofs: &[usize],
+        selection: &EntrySelection,
+        u: &[T],
+        p: &[f64],
+        t: f64,
+        f: &mut dyn FnMut(usize, usize, T),
+    ) {
+        let _ = selection;
+        self.jac_entries(dofs, u, p, t, f)
     }
     /// Each nonzero entry of `J_k(u)` whose row and column are both among
     /// `dofs` (ascending), handed to `f` as `(row position, column
