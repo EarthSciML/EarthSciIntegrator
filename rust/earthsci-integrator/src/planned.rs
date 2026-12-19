@@ -8204,7 +8204,9 @@ mod tests {
         assert_eq!(id(&p), None);
     }
 
-    fn array_forcing_program(runtime_array_parameters: bool) -> Arc<Program> {
+    fn array_forcing_program(
+        runtime_array_parameters: impl Into<earthsci_ast::RuntimeArrayParameters>,
+    ) -> Arc<Program> {
         let doc = json!({
             "esm": "2.4.0", "metadata": {"name": "array-forcing"},
             "index_sets": {"cell": {"kind": "interval", "size": 2}},
@@ -8267,6 +8269,36 @@ mod tests {
             });
         }
         assert!(PARAMS.with(|c| c.borrow().sets.is_empty()));
+    }
+
+    /// A host that names its run-time array parameters sets them through
+    /// the server's validate-then-apply path (D265): new values set while a
+    /// parameter scope holds a forcing set built before must reach the next
+    /// evaluation in that scope (D260's epoch is raised by the apply).
+    #[test]
+    fn named_array_values_set_in_a_warm_scope_are_read() {
+        let prog = array_forcing_program(earthsci_ast::RuntimeArrayParameters::named(["M.a"]));
+        let timeline = ForcingTimeline::empty(0.0);
+        timeline.register(&prog);
+        timeline.name_array_inputs(
+            BTreeSet::from(["M.a".to_string()]),
+            BTreeSet::from(["M.a".to_string()]),
+        );
+        let inputs = ArrayInputs::new(prog.program(), &[], None, timeline.array_versions(), None);
+        let p = [1.0];
+        let base = timeline.at(0.0);
+        let _scope = ParamScope::enter(&p);
+        let set = |values: &[f64]| {
+            let update = timeline.prepare_array_parameter("M.a", values).unwrap().unwrap();
+            timeline.apply_array_parameters([update]);
+        };
+        assert_eq!(inputs.forcing_set(&prog, base, &p).unwrap().buffer(0), [1.0, 2.0]);
+        set(&[3.0, 4.0]);
+        assert_eq!(inputs.forcing_set(&prog, base, &p).unwrap().buffer(0), [3.0, 4.0]);
+        set(&[5.0, 6.0]);
+        assert_eq!(inputs.forcing_set(&prog, base, &p).unwrap().buffer(0), [5.0, 6.0]);
+        set(&[3.0, 4.0]);
+        assert_eq!(inputs.forcing_set(&prog, base, &p).unwrap().buffer(0), [3.0, 4.0]);
     }
 
     #[test]
