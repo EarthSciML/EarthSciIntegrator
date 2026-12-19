@@ -118,8 +118,8 @@ static NO_ARRAY_SLOTS: ArraySlots = ArraySlots::None;
 
 impl ArraySlots {
     /// These slots and the array parameters in `extra`, which the
-    /// integrator binds itself. A plan that names no array parameter keeps
-    /// all of them in slots, as before names could be given.
+    /// integrator binds itself. With internal bindings, the loaders without
+    /// an array names argument keep all arrays in slots.
     fn with(&self, extra: &BTreeSet<String>) -> ArraySlots {
         match self {
             _ if extra.is_empty() => self.clone(),
@@ -3556,7 +3556,8 @@ fn load_plan_from<T: Scalar>(
         ));
     }
     // The increment parameters are slots: the schedule sets them (D218).
-    let array_slots = src.slots().with(&increment_params);
+    let host_slots = src.slots();
+    let array_slots = host_slots.with(&increment_params);
     let src = src.with_slots(&array_slots);
     // §6.12 (D250): the kept observeds and their document.
     let kept_names: Vec<String> = plan
@@ -4816,8 +4817,8 @@ fn load_plan_from<T: Scalar>(
     let mut run_config = RunConfig::from_value(&rc)?;
     run_config.compiler = files.compiler;
     // D265: every array parameter the host named is one a document declares,
-    // and a run may set only those; the others are baked.
-    if let ArraySlots::Named(names) = &array_slots {
+    // and a run may set only those, even when internal bindings need slots.
+    if let ArraySlots::Named(names) = host_slots {
         let declared = files.declared.borrow();
         let missing: Vec<&str> = names
             .iter()
@@ -4830,7 +4831,7 @@ fn load_plan_from<T: Scalar>(
                 missing.join(", ")
             )));
         }
-        timeline.name_array_slots(names.clone(), declared.clone());
+        timeline.name_array_inputs(names.clone(), declared.clone());
     }
     Ok(LoadedPlan {
         problem,

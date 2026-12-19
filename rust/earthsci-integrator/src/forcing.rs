@@ -528,10 +528,16 @@ struct ArrayInputsRegistry {
     /// values change, bit for bit, and the values (D250: the kept values
     /// are evaluated again only when what they read changes).
     versions: std::sync::Mutex<BTreeMap<String, ArrayVersion>>,
-    /// For a plan loaded with named array slots (D265): the names in slots,
-    /// and every array parameter its documents declare; one of the others
-    /// is baked and cannot be set.
+    /// For a plan loaded with named array slots (D265): the names the host
+    /// can set, and every array parameter its documents declare.
     named: std::sync::OnceLock<(BTreeSet<String>, BTreeSet<String>)>,
+}
+
+/// One array parameter update, validated against every program that reads it.
+pub(crate) struct ArrayParameterUpdate<'a> {
+    name: &'a str,
+    values: Arc<[f64]>,
+    readers: Vec<Arc<Program>>,
 }
 
 /// An array parameter's version and the values it was set to.
@@ -604,10 +610,10 @@ impl ForcingTimeline {
             .or_insert(why);
     }
 
-    /// Records that the plan's documents read only the array parameters
-    /// `slots` from run-time slots, and bake the rest of `declared` (D265).
-    pub(crate) fn name_array_slots(&self, slots: BTreeSet<String>, declared: BTreeSet<String>) {
-        let _ = self.inputs.named.set((slots, declared));
+    /// Records the host's allowed array inputs and the declared array
+    /// parameters, for reporting attempts to set one the host did not name.
+    pub(crate) fn name_array_inputs(&self, names: BTreeSet<String>, declared: BTreeSet<String>) {
+        let _ = self.inputs.named.set((names, declared));
     }
 
     /// Sets the values of the array parameter `name`, column-major, for
@@ -624,10 +630,23 @@ impl ForcingTimeline {
     /// read when the plan was loaded (a bound or a scale) is an error, as is
     /// a value of the wrong length.
     pub fn set_array_parameter(&self, name: &str, values: &[f64]) -> Result<usize, String> {
-        if let Some((slots, declared)) = self.inputs.named.get() {
-            if !slots.contains(name) && declared.contains(name) {
+        let Some(update) = self.prepare_array_parameter(name, values)? else {
+            return Ok(0);
+        };
+        let count = update.readers.len();
+        self.apply_array_parameters([update]);
+        Ok(count)
+    }
+
+    pub(crate) fn prepare_array_parameter<'a>(
+        &self,
+        name: &'a str,
+        values: &[f64],
+    ) -> Result<Option<ArrayParameterUpdate<'a>>, String> {
+        if let Some((names, declared)) = self.inputs.named.get() {
+            if !names.contains(name) && declared.contains(name) {
                 return Err(format!(
-                    "the array parameter {name} was not named as set at run time when the plan was loaded, so it is baked into the programs: to set it, name it when loading the plan (run_plan --serve --array-parameters, or the names given to load_plan_with_array_inputs)"
+                    "the array parameter {name} was not named as set at run time when the plan was loaded: to set it, name it when loading the plan (run_plan --serve --array-parameters, or the names given to load_plan_with_array_inputs)"
                 ));
             }
         }
@@ -636,9 +655,6 @@ impl ForcingTimeline {
                 "the array parameter {name} cannot be set: {why} reads it when the plan is loaded"
             ));
         }
-        // Readers of the kept document take its versions and buffers under
-        // this same lock.
-        let mut versions = self.inputs.versions.lock().expect("array inputs");
         let mut programs = self.inputs.programs.lock().expect("array inputs");
         programs.retain(|p| p.strong_count() > 0);
         let mut readers = Vec::new();
@@ -648,24 +664,44 @@ impl ForcingTimeline {
             }
         }
         if readers.is_empty() {
-            return Ok(0);
+            return Ok(None);
         }
-        let values: Arc<[f64]> = Arc::from(values);
-        for p in &readers {
-            p.set_array_parameter(name, &values)?;
+        Ok(Some(ArrayParameterUpdate {
+            name,
+            values: Arc::from(values),
+            readers,
+        }))
+    }
+
+    pub(crate) fn apply_array_parameters<'a>(
+        &self,
+        updates: impl IntoIterator<Item = ArrayParameterUpdate<'a>>,
+    ) {
+        // Readers of the kept document take its versions and buffers under
+        // this same lock.
+        let mut versions = self.inputs.versions.lock().expect("array inputs");
+        for ArrayParameterUpdate {
+            name,
+            values,
+            readers,
+        } in updates
+        {
+            for p in readers {
+                p.set_array_parameter(name, &values)
+                    .expect("validated against immutable program slots");
+            }
+            let same = versions.get(name).is_some_and(|(_, old)| {
+                old.len() == values.len()
+                    && old
+                        .iter()
+                        .zip(values.iter())
+                        .all(|(a, b)| a.to_bits() == b.to_bits())
+            });
+            if !same {
+                let v = versions.get(name).map_or(1, |(v, _)| v + 1);
+                versions.insert(name.to_string(), (v, values));
+            }
         }
-        let same = versions.get(name).is_some_and(|(_, old)| {
-            old.len() == values.len()
-                && old
-                    .iter()
-                    .zip(values.iter())
-                    .all(|(a, b)| a.to_bits() == b.to_bits())
-        });
-        if !same {
-            let v = versions.get(name).map_or(1, |(v, _)| v + 1);
-            versions.insert(name.to_string(), (v, values));
-        }
-        Ok(readers.len())
     }
 
     /// The forcing a call at `t` takes (§8.4.1), inside the step of the

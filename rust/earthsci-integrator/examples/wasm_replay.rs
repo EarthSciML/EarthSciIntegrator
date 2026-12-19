@@ -133,14 +133,14 @@ pub unsafe extern "C" fn esi_load(options: *mut u8, options_len: usize) -> i32 {
     answer((|| {
         let options: serde_json::Value =
             serde_json::from_slice(&options).map_err(|e| format!("options: {e}"))?;
-        let files = STATE.with(|s| std::mem::take(&mut s.borrow_mut().files));
         // The array parameters a request may set (D265).
-        let names: Vec<&str> = options["array_parameters"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(serde_json::Value::as_str)
-            .collect();
+        let names = options
+            .get("array_parameters")
+            .map(<Vec<String> as serde::Deserialize>::deserialize)
+            .transpose()
+            .map_err(|e| format!("options: array_parameters: {e}"))?
+            .unwrap_or_default();
+        let files = STATE.with(|s| std::mem::take(&mut s.borrow_mut().files));
         let lp = load_plan_files_with_array_inputs::<f64, _>(&files, names)
             .map_err(|e| format!("load: {e}"))?;
         drop(files);
@@ -234,6 +234,27 @@ mod tests {
     use earthsci_integrator::forcing::DataOptions;
     use earthsci_integrator::planned::load_plan_with_array_inputs;
     use std::path::Path;
+
+    #[test]
+    fn load_rejects_malformed_array_parameter_options() {
+        for options in [
+            br#"{"array_parameters":"Box.s"}"#.as_slice(),
+            br#"{"array_parameters":["Box.s",3]}"#,
+            br#"{"array_parameters":null}"#,
+        ] {
+            let ptr = esi_alloc(options.len());
+            let code = unsafe {
+                std::ptr::copy_nonoverlapping(options.as_ptr(), ptr, options.len());
+                esi_load(ptr, options.len())
+            };
+            assert_eq!(code, 1);
+            STATE.with(|s| {
+                let state = s.borrow();
+                let error = std::str::from_utf8(&state.answer).unwrap();
+                assert!(error.starts_with("options: array_parameters:"), "{error}");
+            });
+        }
+    }
 
     #[test]
     fn an_unprepared_run_keeps_the_plan_and_array_overrides() {

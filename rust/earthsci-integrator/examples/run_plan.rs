@@ -278,10 +278,11 @@ mod tests {
                 "M": {
                     "variables": {
                         "x": {"type": "unknown", "shape": ["cell"]},
-                        "a": {"type": "parameter", "shape": ["cell"], "default": [1, 2]}
+                        "a": {"type": "parameter", "shape": ["cell"], "default": [1, 2]},
+                        "b": {"type": "parameter", "shape": ["cell"], "default": [0, 0]}
                     },
                     "equations": [
-                        {"lhs": {"op": "D", "args": ["x"], "wrt": "t"}, "rhs": "a"},
+                        {"lhs": {"op": "D", "args": ["x"], "wrt": "t"}, "rhs": {"op": "+", "args": ["a", "b"]}},
                         {"lhs": {"op": "ic", "args": ["x"]}, "rhs": "a"}
                     ]
                 }
@@ -336,8 +337,14 @@ mod tests {
 
         // D265: an array parameter not named at load is baked, and a
         // request that sets it is refused by name, never ignored.
-        let lp = load_plan_with_array_inputs::<f64, &str>(&plan_dir, &DataOptions::default(), [])
+        let lp = load_plan_with_array_inputs::<f64, _>(&plan_dir, &DataOptions::default(), ["M.a"])
             .unwrap();
+        let after_rejection = dir.path().join("after_rejection.json");
+        let input = format!(
+            "{}\n{}\n",
+            json!({"values": {"M.a": [3, 5], "M.b": [7, 9]}}),
+            json!({"json": after_rejection}),
+        );
         let mut reply = Vec::new();
         serve_runs(
             lp,
@@ -345,16 +352,22 @@ mod tests {
             None,
             (false, false),
             None,
-            json!({"values": {"M.a": [3, 5]}}).to_string().as_bytes(),
+            input.as_bytes(),
             (&mut reply, std::io::sink()),
         );
-        let response: Value = serde_json::from_slice(&reply).unwrap();
+        let reply = String::from_utf8(reply).unwrap();
+        let mut lines = reply.lines();
+        let response: Value = serde_json::from_str(lines.next().unwrap()).unwrap();
         assert_eq!(response["ok"], false, "{response}");
         let error = response["error"].as_str().unwrap();
         assert!(
-            error.contains("M.a") && error.contains("--array-parameters"),
+            error.contains("M.b") && error.contains("--array-parameters"),
             "{error}"
         );
+        let response: Value = serde_json::from_str(lines.next().unwrap()).unwrap();
+        assert_eq!(response["ok"], true, "{response}");
+        let run: Value = serde_json::from_slice(&std::fs::read(after_rejection).unwrap()).unwrap();
+        assert_eq!(run["states"]["M.x"], json!([[1.0, 2.0], [2.0, 4.0]]));
         // A name no document declares is refused at load.
         let err =
             load_plan_with_array_inputs::<f64, _>(&plan_dir, &DataOptions::default(), ["M.nope"])
