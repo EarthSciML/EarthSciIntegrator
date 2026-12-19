@@ -398,3 +398,31 @@ end
         @test gradient(adj) == expected
     end
 end
+
+# spec/methods.md §3.3 (D263): a leaf with dt "step" that is not the schedule's
+# root takes one step per invocation and evaluates no end-of-step value; the same
+# leaf with a numeric dt of the macro step evaluates it once per invocation. Same
+# bits; only the counts differ. The Rust counterpart is
+# one_step_leaves_skip_the_end_of_step_value in tests/explicit_m1.rs.
+@testset "one-step leaves skip the end-of-step value (D263)" begin
+    H = 1 / 256   # a power of two, so that every macro step's tb - ta is H exactly
+    oc(sch) = Dict{String, Any}(
+        "esm_integrator" => "0.1.0", "model" => "toy:advection_reaction", "schedule" => sch, "step" => Dict("dt" => H)
+    )
+    for (alg, stages) in (("ForwardEuler", 1), ("Heun", 2), ("RK4", 4), ("Rosenbrock23", 2))
+        seq(dt) = Dict(
+            "sequence" => [
+                Dict("leaf" => "transport", "alg" => "SSPRK33", "dt" => "step"),
+                Dict("leaf" => "reaction", "alg" => alg, "dt" => dt),
+            ]
+        )
+        one = forward!(build_run(oc(seq("step")); tspan = (0, 4H)))
+        fixed = forward!(build_run(oc(seq(H)); tspan = (0, 4H)))
+        @test reinterpret(UInt64, one.u) == reinterpret(UInt64, fixed.u)
+        @test one.nf == 4 * (3 + stages)
+        @test fixed.nf == 4 * (3 + stages + 1)
+    end
+    # The root leaf is given interior stops, so it keeps the value.
+    root = forward!(build_run(oc(Dict("leaf" => "reaction", "alg" => "Heun", "dt" => "step")); tspan = (0, 4H)))
+    @test root.nf == 4 * 3
+end

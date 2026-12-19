@@ -798,7 +798,7 @@ function _advance!(
         # Schedule nodes return new states and replace parameter vectors
         # when applying maps, increments or bindings.
         run_leaf() = _profile_in_leaf(node.id) do
-            leaf_forward(node, cs, u, pinv, ta, tb, path, ctx.Δmacro, stops; sample = ctx.sample)
+            leaf_forward(node, cs, u, pinv, ta, tb, path, ctx.Δmacro, stops; sample = ctx.sample, end_value = needs_end_value(node, isroot))
         end
         out = node.method isa RosenbrockMethod && haskey(task_local_storage(), :esi_jac_reuse) &&
             task_local_storage(:esi_jac_reuse) !== nothing ?

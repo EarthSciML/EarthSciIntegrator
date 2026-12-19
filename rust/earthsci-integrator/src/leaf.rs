@@ -45,6 +45,17 @@ pub enum LeafMethod {
 }
 
 impl LeafMethod {
+    /// The method no longer evaluates the end-of-step value
+    /// `f(u_{n+1}, t_n + h)` that only a next step of the same invocation or
+    /// an error estimate reads (spec/methods.md §3.3, D263).
+    pub fn drop_end_value(&mut self) {
+        match self {
+            LeafMethod::Erk(m) => m.drop_end_value(),
+            LeafMethod::Ros(m, _) => m.end_value = false,
+            LeafMethod::Imp(..) => {}
+        }
+    }
+
     /// Operator calls the method's forward step needs from an operator
     /// (operator-interface.md §3): `ft` only from operators that depend on
     /// `t`, and only when the method reads `f_t`. `op_in_w` says whether the

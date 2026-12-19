@@ -76,6 +76,10 @@ pub struct Rosenbrock {
     pub embedded_order: Option<u32>,
     /// The table's `first_same_as_last` (Rosenbrock23).
     pub fsal: bool,
+    /// Whether a step without an error estimate evaluates Rosenbrock23's
+    /// `f(u_{n+1}, t_n + h)` for the next step's first stage. False on a
+    /// leaf that never takes a second step in an invocation (§3.3, D263).
+    pub end_value: bool,
 }
 
 /// The `jac(out, u, t)` call as a step sees it: overwrites `out` with `J(u, t)`.
@@ -161,6 +165,7 @@ impl Rosenbrock {
             order: t.order,
             embedded_order: t.embedded_order,
             fsal: t.first_same_as_last,
+            end_value: true,
         })
     }
 
@@ -521,7 +526,11 @@ impl Rosenbrock {
                 for ((u, &up), &k2) in w.unew.iter_mut().zip(un.iter()).zip(w.k[1].iter()) {
                     *u = up + hc * k2;
                 }
-                // f2 = f(u_{n+1}, t + h), the next step's f0 (§3.3).
+                // f2 = f(u_{n+1}, t + h), the next step's f0 (§3.3) and the
+                // error estimate's; not evaluated when neither can use it.
+                if !self.end_value && norm.is_none() {
+                    return RosOutcome::Done(None);
+                }
                 f(&mut w.fend, &w.unew, t + h);
                 w.nf += 1;
                 w.has_fend = true;

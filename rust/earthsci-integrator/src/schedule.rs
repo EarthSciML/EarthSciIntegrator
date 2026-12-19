@@ -981,6 +981,20 @@ impl<T: Scalar> Schedule<T> {
         }
         let root = s.build_node(node, "root", pb, needs, false, &hold_first)?;
         s.root = root;
+        // spec/methods.md §3.3 (D263): a leaf that takes exactly one step per
+        // invocation (`dt: "step"` or Δ accumulated) and is not the
+        // schedule's root, the only leaf given interior stops, never takes a
+        // second step in an invocation and forms no error estimate, so
+        // nothing can read its end-of-step value; it is not evaluated.
+        let root_leaf = match &s.root {
+            SNode::Leaf { idx, .. } => Some(*idx),
+            _ => None,
+        };
+        for (i, leaf) in s.leaves.iter_mut().enumerate() {
+            if Some(i) != root_leaf && matches!(leaf.dt_mode, DtMode::Step | DtMode::Accumulated) {
+                leaf.method.drop_end_value();
+            }
+        }
         s.static_patterns.clear();
         let mut ids = std::collections::HashSet::new();
         check_ids(&s.root, &mut ids)?;
