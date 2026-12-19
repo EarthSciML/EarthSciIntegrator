@@ -2467,13 +2467,14 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
     fn cell_axes(&self) -> Option<Option<Vec<String>>> {
         self.cell_axes.clone()
     }
+    fn residual_is_cell_local(&self, sets: &[String]) -> bool {
+        self.held.is_none() && self.switching.is_none() && self.rhs.has_cells_over(sets)
+    }
     fn evaluates_at_cells(&self, sets: &[String]) -> bool {
         // D256: the residual (right-hand-side) and Jacobian documents, as
         // a solve evaluates them; a document with held inputs or switching
         // surfaces is evaluated over the whole domain.
-        self.held.is_none()
-            && self.switching.is_none()
-            && self.rhs.has_cells_over(sets)
+        <Self as Operator<T>>::residual_is_cell_local(self, sets)
             && self
                 .jacobian
                 .as_ref()
@@ -6263,6 +6264,16 @@ impl crate::algebraic::ProductEval for PlannedProduct {
             }
         })
     }
+}
+
+/// In a block_diagonal plan each block is at one index of the unknowns'
+/// common shape, if they all have the same shape.
+pub(crate) fn diagonal_block_axes(info: &crate::algebraic::AlgebraicInfo) -> Option<Vec<String>> {
+    let doc = info.doc.as_ref()?;
+    let mut names = info.extents.keys();
+    let shape = declared_shape(doc, names.next()?).ok()?;
+    (!shape.is_empty() && names.all(|z| declared_shape(doc, z).as_ref() == Ok(&shape)))
+        .then_some(shape)
 }
 
 /// The index sets of variable `name` as declared in a derived document.

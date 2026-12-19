@@ -1825,7 +1825,7 @@ fn section_blocks_converge_on_their_own() {
             )
             .unwrap();
             let mut whole_info = s.info.clone();
-            whole_info.block_cells = None;
+            whole_info.block_cells.as_mut().unwrap().evaluable = false;
             let whole = run_solve(
                 &r,
                 &whole_info,
@@ -1841,6 +1841,17 @@ fn section_blocks_converge_on_their_own() {
             assert_eq!(bits(&cells.z), bits(&whole.z), "{case}");
             assert_eq!(cells.iterations, whole.iterations, "{case}");
             assert!(cells.ok, "{case}");
+            if t1 == 0.0 {
+                let (w, solids) = section_blocks_solution();
+                let want: Vec<f64> = s
+                    .info
+                    .names
+                    .iter()
+                    .zip(s.info.elems())
+                    .map(|(name, e)| if name == "Phase.w" { w[e] } else { solids[e] })
+                    .collect();
+                assert!(close(&cells.z, &want, 1e-10), "{case} chord={chord}");
+            }
             (cells.z, s.info.blocks.clone().expect("blocks"))
         };
         let (a, blocks) = run(&format!("section_blocks_own_{case}_{chord}_a"), 0.0);
@@ -1855,5 +1866,82 @@ fn section_blocks_converge_on_their_own() {
             blocks[7].iter().any(|&i| a[i].to_bits() != b[i].to_bits()),
             "{case}"
         );
+    }
+}
+
+/// A scaled held row can belong to a block already inside the unscaled
+/// tolerance. A branch condition can instead tie two diagonal rows together.
+#[test]
+fn stopped_blocks_require_independent_residuals_and_keep_their_iterate() {
+    for (name, initial, target, expected) in [
+        ("held", 0.001, json!(0.0009999), [0.001_f64, 1.0]),
+        (
+            "branch",
+            0.0,
+            json!({"op": "ifelse", "args": [
+                {"op": ">", "args": [{"op": "index", "args": ["w", 2]}, 0.5]}, 2.0, 0.0
+            ]}),
+            [2.0, 1.0],
+        ),
+    ] {
+        let (run, dofs) = run_variant("section_blocks", "newton_block", name, |model, config| {
+            model["models"]["Phase"] = json!({
+                "variables": {
+                    "w": {"type": "unknown", "shape": ["cell"], "default": initial, "lb": 0.0},
+                    "scale": {"type": "parameter", "default": 20000.0}
+                },
+                "equations": [{
+                    "lhs": {"op": "faq", "output_idx": ["c"], "args": [],
+                        "ranges": {"c": {"from": "cell"}}, "expr": {"op": "-", "args": [
+                            {"op": "index", "args": ["w", "c"]},
+                            {"op": "ifelse", "args": [{"op": "==", "args": ["c", 1]}, target, 1.0]}
+                        ]}},
+                    "rhs": 0.0
+                }]
+            });
+            config["schedule"]["unknowns"] = json!(["Phase.w"]);
+            config["schedule"]["method"] = json!({
+                "newton": {}, "step_scope": "block", "converged": {"residual": 1e-6},
+                "scale": if name == "held" { json!({"Phase.w": "Phase.scale"}) } else { json!({}) }
+            });
+        })
+        .unwrap();
+        let w = at_end(&run, &dofs, "Phase.w");
+        assert_eq!(w[0].to_bits(), expected[0].to_bits(), "{name}");
+        assert!((w[1] - expected[1]).abs() < 1e-6, "{name}: {w:?}");
+    }
+}
+
+#[test]
+fn section_blocks_keep_ungrouped_relax_cells_for_shared_operator() {
+    let config = variant_config(
+        "section_blocks",
+        "newton_block",
+        "mixed_relax",
+        |model, config| {
+            let phase = &mut model["models"]["Phase"];
+            phase["variables"]["capacity"] = json!({"type": "unknown"});
+            phase["equations"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"lhs": "capacity", "rhs": 1.0}));
+            let mut newton = config["schedule"].take();
+            newton["method"]["scale"] = json!({"Phase.w": "Phase.capacity"});
+            let mut relax = newton.clone();
+            relax["method"] = json!({"relax": {"capacity": {
+                "Phase.w": "Phase.capacity", "Phase.s": "Phase.capacity"
+            }}});
+            config["schedule"] = json!({"sequence": [newton, relax]});
+        },
+    );
+    let lp = plan_config(&config, &config.with_file_name("plan"));
+    let spec = RunSpec::with_problem(lp.problem, &lp.run_config, lp.tspan, None).unwrap();
+    assert_eq!(spec.schedule.solves.len(), 2);
+    for solve in &spec.schedule.solves {
+        let info = &solve.info;
+        let blocks = info.blocks.as_ref().unwrap();
+        assert_eq!(blocks.len(), 2);
+        assert!(blocks.iter().all(|b| b.len() == 12));
+        assert_eq!(&*info.block_cells.as_ref().unwrap().sets, &["cell"]);
     }
 }

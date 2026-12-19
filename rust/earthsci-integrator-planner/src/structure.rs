@@ -154,6 +154,20 @@ pub fn algebraic_structure(
     operators: OperatorRegistry,
     state_dependent: &BTreeSet<String>,
 ) -> Result<Structure> {
+    algebraic_structure_with_refinement(info, axes, op, sv, bands, operators, state_dependent, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn algebraic_structure_with_refinement(
+    info: &ModelInfo,
+    axes: &Axes,
+    op: &Operator,
+    sv: &SysView,
+    bands: Vec<JacEntry>,
+    operators: OperatorRegistry,
+    state_dependent: &BTreeSet<String>,
+    refine_blocks: bool,
+) -> Result<Structure> {
     let mut names = BTreeSet::new();
     let mut reads = false;
     for r in &op.residuals {
@@ -181,7 +195,7 @@ pub fn algebraic_structure(
         state_dependent,
         &op.writes,
         false,
-        true,
+        refine_blocks,
     )
 }
 
@@ -510,7 +524,7 @@ fn structure_from(
     state_dependent: &BTreeSet<String>,
     writes: &[String],
     frozen_only: bool,
-    solved: bool,
+    refine_blocks: bool,
 ) -> Result<Structure> {
     let ctx = earthsci_astdiff::ctx_of(sv)
         .map_err(|e| PlanError::Internal(format!("ctx_of: {}", e.0)))?;
@@ -543,7 +557,7 @@ fn structure_from(
             let pointwise = coupling == Class::Pointwise;
             let blocks = cell_blocks(&bands, sv, &ctx, cell_axes, &operators, pointwise)?;
             match blocks {
-                Some(b) if solved && pointwise => {
+                Some(b) if refine_blocks && pointwise => {
                     Some(block_axes(b, &bands, sv, &ctx, &operators)?)
                 }
                 b => b,

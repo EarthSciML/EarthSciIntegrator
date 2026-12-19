@@ -324,6 +324,11 @@ end
         @test iters["ptc_block"] == 70
     end
     @testset "section_blocks: blocks as small as the coupling, each converging on its own (D256)" begin
+        # Stopped blocks have no matrix, even when their rows were evaluated.
+        B = AR.SolveBlocks([[1], [2]], [(1, 1), (2, 1)])
+        matrices = AR._block_matrices(Dict((1, 1) => -1.0, (2, 2) => -2.0), 0.0, falses(2), B, [false, true])
+        @test matrices[1] === nothing
+        @test only(matrices[2]) == 2.0
         # w[cell, sec], s[cell, sec, salt], column-major.
         T1 = [2.0 3.0 0.4 0.2; 0.5 4.0 1.5 5.0]
         T2 = [1.0 1.0 1.0 0.3; 1.0 2.0 0.5 1.0]

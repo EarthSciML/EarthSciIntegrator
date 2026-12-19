@@ -1091,7 +1091,7 @@ impl<T: Scalar> Schedule<T> {
                 // D256: a node that converges per block evaluates its
                 // documents at the cells of the blocks still iterating,
                 // when the operator has an evaluation at those cells.
-                if method.converges_per_block() {
+                if method.per_block && info.blocks.as_ref().is_some_and(|b| b.len() > 1) {
                     if let Some(bc) = info.block_cells.as_mut() {
                         bc.evaluable = op.evaluates_at_cells(&bc.sets);
                     }

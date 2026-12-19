@@ -958,11 +958,17 @@ fn plan_read(
     }
     // §5.9: each solving node's pairing, in tree order, then each algebraic
     // operator's passes 2–4 on its residual document, in code-point order.
+    // Ungrouped relaxation uses the operator's original blocks for stop,
+    // also when Newton or PTC shares the operator.
+    let mut ungrouped_relax = BTreeSet::new();
     for n in root.preorder() {
         if !crate::algebraic::is_solving(n, &ops) {
             continue;
         }
         let names = crate::algebraic::node_algebraic_ops(n, &ops);
+        if crate::algebraic::is_relax(n) && n.value["method"]["relax"].get("group").is_none() {
+            ungrouped_relax.extend(names.iter().cloned());
+        }
         let sn = crate::algebraic::SolvingNode {
             node: n,
             ops: names.clone(),
@@ -1039,7 +1045,7 @@ fn plan_read(
             op.reads = info.close_over_observeds(&refs).into_iter().collect();
             op.forcing = info.forcing_among(&op.reads);
         }
-        let st = structure::algebraic_structure(
+        let st = structure::algebraic_structure_with_refinement(
             &info,
             &axes,
             &ops[name],
@@ -1047,6 +1053,7 @@ fn plan_read(
             band_list,
             view.flat.operators(),
             &model_state_dependent,
+            !ungrouped_relax.contains(name),
         )?;
         jac_docs.insert(name.clone(), derived::jacobian_document(&sv, &st.bands)?);
         // §6.5: the frozen documents.

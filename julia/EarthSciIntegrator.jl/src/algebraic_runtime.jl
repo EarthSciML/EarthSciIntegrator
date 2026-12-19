@@ -31,6 +31,8 @@ struct AlgebraicInfo
     # The group's model DOFs (D196), whose elements a relax method's
     # `last_pass` targets are written at (D221); `nothing` outside a group.
     keep::Union{Nothing, Set{Int}}
+    # The residual document has a cell program over the block axes.
+    independent::Bool
 end
 AlgebraicInfo(dofs, names, lower, upper) = AlgebraicInfo(dofs, names, lower, upper, nothing, nothing)
 AlgebraicInfo(dofs, names, lower, upper, frozen) = AlgebraicInfo(dofs, names, lower, upper, frozen, nothing)
@@ -42,6 +44,8 @@ AlgebraicInfo(dofs, names, lower, upper, frozen, blocks, doc, extents, vjp, fvjp
     AlgebraicInfo(dofs, names, lower, upper, frozen, blocks, doc, extents, vjp, fvjp, nothing)
 AlgebraicInfo(dofs, names, lower, upper, frozen, blocks, doc, extents, vjp, fvjp, elems) =
     AlgebraicInfo(dofs, names, lower, upper, frozen, blocks, doc, extents, vjp, fvjp, elems, nothing)
+AlgebraicInfo(dofs, names, lower, upper, frozen, blocks, doc, extents, vjp, fvjp, elems, keep) =
+    AlgebraicInfo(dofs, names, lower, upper, frozen, blocks, doc, extents, vjp, fvjp, elems, keep, false)
 
 """Each DOF's element within its unknown variable, 0-based column-major."""
 function element_offsets(info::AlgebraicInfo)
@@ -728,7 +732,7 @@ _sig(σ::AbstractVector, i) = σ[i]
 """The matrix `σI − A`, with the rows `held` replaced by the identity's, block by block (`B`); with a mask `on`, the blocks it selects only (D256)."""
 function _block_matrices(A::AbstractDict, σ, held, B::SolveBlocks, on = nothing)
     is_on(k) = on === nothing || on[k]
-    Ms = [is_on(k) ? zeros(length(P), length(P)) : zeros(0, 0) for (k, P) in enumerate(B.blocks)]
+    Ms = [is_on(k) ? zeros(length(P), length(P)) : nothing for (k, P) in enumerate(B.blocks)]
     for ((r, c), v) in A
         (kr, ir), (kc, ic) = B.of[r], B.of[c]
         kr == kc || throw(ConfigError("solve: the Jacobian couples unknowns $r and $c of two blocks of the plan's block structure"))
@@ -1098,9 +1102,9 @@ function _rel_met(o, oprev, tol, (stride, count)::Tuple{Int, Int})
 end
 
 """
-Whether `m` converges block by block (spec/methods.md §15.2, D256): `newton`
-or `ptc` with `step_scope` `block`, a direct solve of the blocks (no Krylov
-step) and the residual test alone.
+Whether `m` allows independent blocks to converge separately (spec/methods.md
+§15.2, D256): `newton` or `ptc` with `step_scope` `block`, a direct solve
+of the blocks (no Krylov step) and the residual test alone.
 """
 converges_per_block(m::SolveMethod) =
     m.per_block && m.kind in (:newton, :ptc) && !m.inexact && m.gmres === nothing && m.relchange == 0
@@ -1165,16 +1169,12 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
     chord = m.chord && m.kind === :newton
     kept = nothing
     fresh = true
-    # D256: under `step_scope` `block` each block converges on its own: it
-    # stops when its own residual norm meets the test, keeps its iterate and
-    # takes no further Jacobian, linear solve or trial. `on` is the mask of
-    # the blocks still iterating; under `chord` each block decides on its own
-    # when to form a new Jacobian. A block's residual reads its own unknowns
-    # only, so a whole evaluation gives each block its own values and `g`
-    # keeps those of the stopped blocks.
-    blockwise = converges_per_block(m) && ng > 1
+    # D256: a block can stop independently only when its residual reads
+    # its own block, including in branch conditions.
+    blockwise = converges_per_block(m) && ng > 1 && info.independent
     gconv(z, g) = gmax(_R(z, g ./ d, l, h))
     on = blockwise ? gconv(z, g) .> m.tol : trues(ng)
+    trial(z, i, step) = on[grp[i]] ? _mid(l[i], z[i] + step, h[i]) : z[i]
     fresh_b = trues(ng)
     for k in 1:m.maxiter
         _profile_solve_count(:iterations)
@@ -1214,14 +1214,18 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
             if any(need)
                 _profile_solve_count(:jacobians)
                 formed = residual_jacobian(ops, dofs, u, z, p, t)
-                all_ = kept === nothing ? Dict{Tuple{Int, Int}, Float64}() : kept
-                filter!(e -> !need[grp[e[1][1]]], all_)
+                filter!(e -> need[grp[e[1][1]]], formed)
                 for (rc, v) in formed
-                    need[grp[rc[1]]] && (all_[rc] = v * d[rc[1]])
+                    formed[rc] = v * d[rc[1]]
                 end
-                kept = all_
+                if chord && kept !== nothing
+                    filter!(e -> !need[grp[e[1][1]]] && on[grp[e[1][1]]], kept)
+                    merge!(kept, formed)
+                else
+                    kept = formed
+                end
             end
-            A = copy(kept)
+            A = kept
         elseif chord && !fresh
             # A copy: a Krylov step removes the held rows' entries from A.
             A = copy(kept)
@@ -1255,7 +1259,7 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
             # A held component takes s_i = 0 exactly (D225): the pivoted,
             # row-scaled LU leaves a roundoff step on its identity row.
             s[held] .= 0.0
-            znew = _proj(z .+ ω .* s, l, h)
+            znew = Float64[trial(z, i, ω * s[i]) for i in eachindex(z)]
             gnew = G(znew)
             if blockwise
                 # D256: a stopped block keeps its values.
@@ -1307,7 +1311,8 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
             s === nothing && return z, false, k
             all(isfinite, s) || return z, false, k
             # A held row is the identity's: s_i = -R_i exactly (D225).
-            s[held] .= b[held]
+            correct = blockwise ? held .& on[grp] : held
+            s[correct] .= b[correct]
             s .*= ω
             # Each group's step length (D172): the first of 1, 1/2, …, 2^-10
             # that decreases its own merit, else 2^-10.
@@ -1331,14 +1336,14 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
                         retry || break
                         shifted = _linsolve(A, σ, held, b, B, m.pivot; skip_zero_rhs, on = mask)
                         shifted !== nothing && all(isfinite, shifted) || break
-                        shifted[held] .= b[held]
+                        shifted[correct] .= b[correct]
                         shifted .*= ω
                         accepted = done[grp]
                         shifted[accepted] .= s[accepted]
                         step = shifted
                     end
                     a = 2.0^-(j % trials)
-                    zt = _proj(Float64[z[i] + (done[grp[i]] ? α[grp[i]] : a) * step[i] for i in eachindex(z)], l, h)
+                    zt = Float64[trial(z, i, (done[grp[i]] ? α[grp[i]] : a) * step[i]) for i in eachindex(z)]
                     gt = G(zt)
                     if blockwise
                         decided = done[grp]
@@ -1359,7 +1364,7 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
                 end
                 α[.!done] .= 2.0^-10
             end
-            z = _proj(Float64[z[i] + α[grp[i]] * s[i] for i in eachindex(z)], l, h)
+            z = Float64[trial(z, i, α[grp[i]] * s[i]) for i in eachindex(z)]
             nb_prev = blockwise ? gmax(r) : nothing
             # D245: at the last trial's iterate, that trial's G.
             gz = G(z)

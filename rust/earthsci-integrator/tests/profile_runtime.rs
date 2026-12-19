@@ -384,6 +384,35 @@ fn profile_counts() {
     let table = profile::format_table(&r);
     assert!(table.contains("schedule nodes account for"), "{table}");
 
+    // D256: later Jacobians and residuals omit sections that have stopped.
+    let rc = fixtures()
+        .join("section_blocks")
+        .join("newton_block.run.json");
+    let (_, r) = profiled(&rc, &scratch("section_blocks"), None, 1);
+    let documents = r["documents"].as_array().unwrap();
+    let counts = |document: &str, at: &str| {
+        documents
+            .iter()
+            .find(|d| d["document"] == document && d["at"] == at)
+            .map(|d| {
+                (
+                    d["evaluations"].as_u64().unwrap(),
+                    d["served"].as_u64().unwrap(),
+                )
+            })
+            .unwrap_or_default()
+    };
+    let (j_calls, j_cells) = counts("phase.jacobian", "cells");
+    let (g_calls, g_cells) = counts("phase.residual", "cells");
+    assert!(j_calls > 0 && j_cells < 8 * j_calls, "{r:#}");
+    assert!(g_calls > 0 && g_cells < 8 * g_calls, "{r:#}");
+    let (j_domain, _) = counts("phase.jacobian", "domain");
+    assert_eq!(
+        j_cells + 8 * j_domain,
+        r["solves"][0]["blocks_iterated"].as_u64().unwrap(),
+        "{r:#}"
+    );
+
     // Step doubling of grouped trials, with a Newton solve and a leaf.
     let rc = fixtures()
         .join("toy_subcycle_groups")

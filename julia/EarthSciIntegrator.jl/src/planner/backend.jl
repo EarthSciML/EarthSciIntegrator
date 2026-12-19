@@ -1143,7 +1143,7 @@ function coupling(op::PlanOperator, m::PlanModel, axes::Axes)
     return first(classify_bands(states, m.shapes, axes, m.sizes))
 end
 
-function operator_structure(b::DiffBackend, ctx, op::PlanOperator, frozen_only::Bool = false)
+function operator_structure(b::DiffBackend, ctx, op::PlanOperator, frozen_only::Bool = false, refine_blocks::Bool = is_algebraic(op))
     a = artifacts!(b, ctx, op; coefficients = !frozen_only)
     m, axes = ctx.model, ctx.axes
     if is_algebraic(op)
@@ -1163,7 +1163,7 @@ function operator_structure(b::DiffBackend, ctx, op::PlanOperator, frozen_only::
         cax = cell_axes(axes, a)
         cax === nothing || (blocks = sparse_cell_blocks(a, cax, cpl === :pointwise))
         # §5.4, D256: a solved operator's blocks as small as its coupling.
-        blocks !== nothing && is_algebraic(op) && cpl === :pointwise && (blocks = block_axes(a, blocks))
+        blocks !== nothing && refine_blocks && cpl === :pointwise && (blocks = block_axes(a, blocks))
     end
     blocks === nothing || (cls = :cell_block)
     s = Dict{String, Any}(
