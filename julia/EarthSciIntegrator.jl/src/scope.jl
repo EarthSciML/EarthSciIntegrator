@@ -1056,7 +1056,7 @@ function make_resident!(leaf::LeafNode, ta, tb)
 end
 
 """
-    scoped_forward(leaf, s, x, bg, p, ta, tb, path, Δmacro, stops, k, pnames, tspan) -> LeafOutcome
+    scoped_forward(leaf, s, x, bg, p, ta, tb, path, Δmacro, stops, k, pnames, tspan; sample, end_value) -> LeafOutcome
 
 One invocation of the scoped leaf `leaf` over `[ta, tb]` from its state `x`,
 the model state at its start being `bg`, in macro step `k`: every unit
@@ -1071,12 +1071,12 @@ records, in unit order), and the invocation's code is the first non-success
 in unit order. A unit whose integration throws contributes nothing to the
 merge; after the merge, the first such exception in unit order is rethrown.
 """
-function scoped_forward(leaf, s, x, bg, p, ta, tb, path, Δmacro, stops, k, pnames, tspan; sample = nothing)
+function scoped_forward(leaf, s, x, bg, p, ta, tb, path, Δmacro, stops, k, pnames, tspan; sample = nothing, end_value::Bool = true)
     if sample === nothing || length(stops) <= 1
-        return _scoped_forward(leaf, s, x, bg, p, ta, tb, path, Δmacro, stops, k, pnames, tspan, nothing)
+        return _scoped_forward(leaf, s, x, bg, p, ta, tb, path, Δmacro, stops, k, pnames, tspan, nothing, end_value)
     end
     return mktemp() do _, io
-        _scoped_forward(leaf, s, x, bg, p, ta, tb, path, Δmacro, stops, k, pnames, tspan, (io, sample))
+        _scoped_forward(leaf, s, x, bg, p, ta, tb, path, Δmacro, stops, k, pnames, tspan, (io, sample), end_value)
     end
 end
 
@@ -1122,7 +1122,7 @@ end
 
 function _scoped_forward(
         leaf::LeafNode, s::ScopeState, x::Vector{Float64}, bg::Vector{Float64}, p, ta::Float64, tb::Float64,
-        path::String, Δmacro::Float64, stops::Vector{Float64}, k::Int, pnames, tspan, spool
+        path::String, Δmacro::Float64, stops::Vector{Float64}, k::Int, pnames, tspan, spool, end_value::Bool
     )
     n, nc = s.n, s.ncells
     length(s.signal) == nc || (s.signal = zeros(nc); s.previous = zeros(nc))
@@ -1208,7 +1208,7 @@ function _scoped_forward(
             results[i] = try
                 visit = samples === nothing ? nothing : (t, u) -> samples(i, t, u)
                 out = _profile_in_leaf(leaf.id) do
-                    leaf_forward(ul, cs, xu, p, ta, tb, path, Δmacro, copy(stops); sample = visit)
+                    leaf_forward(ul, cs, xu, p, ta, tb, path, Δmacro, copy(stops); sample = visit, end_value)
                 end
                 (out, cs, cr === nothing ? nothing : copy(cr.acc))
             catch e
