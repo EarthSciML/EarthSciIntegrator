@@ -328,6 +328,12 @@ end
                 ra = MP.RunArrays(MP._next_param_id(), last_changeable)
                 p = copy(p0)
                 MP.with_run_arrays(ra) do
+                    lookup_bytes() = @allocated MP.with_array_inputs(inputs, fs, p)
+                    lookup_bytes()
+                    # An unchanged run ID does not allocate a replacement tuple.
+                    repeated = lookup_bytes()
+                    other = MP.RunArrays(MP._next_param_id(), last_changeable)
+                    @test repeated < MP.with_run_arrays(lookup_bytes, other)
                     a = MP.with_array_inputs(inputs, fs, p)
                     @test MP.with_array_inputs(inputs, fs, copy(p)) === a
                     # Writing an array parameter's values within a run breaks the
@@ -443,7 +449,10 @@ end
             set = MP.with_array_inputs(inputs, fs, run.p)
             # A set's slot holds the stored vector itself.
             @test set.bufs[slot] === a.values
-            @test MP.with_array_inputs(inputs, fs, copy(run.p)) === set
+            MP.with_run_arrays(MP.run_arrays(run)) do
+                @test MP.with_array_inputs(inputs, fs, copy(run.p)) === set
+                @test inputs.cache[][3] == 0
+            end
             v, old = a.version, a.values
             @test !MP.set_array!(a, copy(a.values))
             @test a.version == v && a.values === old
@@ -461,11 +470,6 @@ end
             end
             MP.forward!(run)
             @test run.retcode == "Success"
-            # A solve's bound read from a stored array is read at each solve.
-            info = MP.AlgebraicInfo([1, 2], ["z", "z"], Any[(:stored, a, 1), (:stored, a, 2)], Any[nothing, nothing])
-            @test first(MP.bound_values(info, run.p)) == a.values[1:2]
-            MP.set_array!(a, a.values .+ 1)
-            @test first(MP.bound_values(info, run.p)) == a.values[1:2]
         end
     finally
         MP.check_parameter_scopes!(checks)

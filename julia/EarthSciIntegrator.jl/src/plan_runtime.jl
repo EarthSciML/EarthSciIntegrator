@@ -148,9 +148,10 @@ end
 """
 A document's scheduled array parameters and kept observeds, with a reusable
 forcing set: the last one built, with the base forcing set's epoch, the kept
-values' generation and the forward run it was last found current in (0: none,
-D261). `id` tells the document's inputs from every other's under a parameter
-scope; `prog` is the document's program, which a set is built for.
+values' generation and the forward run its slots from `p` were last found
+current in (0: none, D261). `id` tells the document's inputs from every
+other's under a parameter scope; `prog` is the document's program, which a
+set is built for.
 """
 struct ArrayInputs
     slots::Vector{Tuple{Int, UnitRange{Int}}}
@@ -238,12 +239,14 @@ end
 
 function _array_inputs_set(inputs::ArrayInputs, fs, p)
     gen, vals = isempty(inputs.kept_slots) ? (0, nothing) : kept_values!(inputs.kept, p)
-    ra = current_run_arrays()
+    ra = isempty(inputs.slots) ? nothing : current_run_arrays()
     return lock(inputs.lock) do
         cached = inputs.cache[]
         filled = if cached !== nothing && cached[1] == fs.epoch && _arrays_current(cached, inputs, p, ra)
             if cached[2] == gen
-                ra === nothing || (inputs.cache[] = (cached[1], cached[2], ra.id, cached[4]))
+                if ra !== nothing && cached[3] != ra.id
+                    inputs.cache[] = (cached[1], cached[2], ra.id, cached[4])
+                end
                 return cached[4]
             end
             # Only the kept values changed: the cached set's array buffers
