@@ -31,7 +31,11 @@ struct AlgebraicInfo
     # The group's model DOFs (D196), whose elements a relax method's
     # `last_pass` targets are written at (D221); `nothing` outside a group.
     keep::Union{Nothing, Set{Int}}
+    # What the solves compute once from the fields above (`InfoMemo`).
+    memo::Any
 end
+AlgebraicInfo(dofs, names, lower, upper, frozen, blocks, doc, extents, vjp, fvjp, elems, keep) =
+    AlgebraicInfo(dofs, names, lower, upper, frozen, blocks, doc, extents, vjp, fvjp, elems, keep, InfoMemo())
 AlgebraicInfo(dofs, names, lower, upper) = AlgebraicInfo(dofs, names, lower, upper, nothing, nothing)
 AlgebraicInfo(dofs, names, lower, upper, frozen) = AlgebraicInfo(dofs, names, lower, upper, frozen, nothing)
 AlgebraicInfo(dofs, names, lower, upper, frozen, blocks) =
@@ -43,20 +47,53 @@ AlgebraicInfo(dofs, names, lower, upper, frozen, blocks, doc, extents, vjp, fvjp
 AlgebraicInfo(dofs, names, lower, upper, frozen, blocks, doc, extents, vjp, fvjp, elems) =
     AlgebraicInfo(dofs, names, lower, upper, frozen, blocks, doc, extents, vjp, fvjp, elems, nothing)
 
+"""
+What the solves of an algebraic operator compute once from its
+[`AlgebraicInfo`](@ref) rather than at every attempt: each DOF's element, each
+unknown's number of elements, and a `relax` method's tables of observed slots
+by frozen documents and part (`_relax_slots`). Filled on first use, under
+`lock`.
+"""
+mutable struct InfoMemo
+    offsets::Union{Nothing, Vector{Int}}
+    counts::Union{Nothing, Dict{String, Int}}
+    # By frozen documents (identity) and part (by value: a recovery's
+    # method may build its parts again).
+    relax::IdDict{Any, Dict{Any, Tuple{Vector{Int}, Vector{Union{Nothing, Tuple{Int, Int}}}}}}
+    const lock::ReentrantLock
+end
+InfoMemo() = InfoMemo(nothing, nothing, IdDict{Any, Dict{Any, Tuple{Vector{Int}, Vector{Union{Nothing, Tuple{Int, Int}}}}}}(), ReentrantLock())
+
 """Each DOF's element within its unknown variable, 0-based column-major."""
 function element_offsets(info::AlgebraicInfo)
     info.elems === nothing || return info.elems
-    first = Dict{String, Int}()
-    out = Int[]
-    for (i, z) in enumerate(info.names)
-        haskey(first, z) || (first[z] = i)
-        push!(out, i - first[z])
+    m = info.memo::InfoMemo
+    return lock(m.lock) do
+        m.offsets === nothing || return m.offsets
+        first = Dict{String, Int}()
+        out = Int[]
+        for (i, z) in enumerate(info.names)
+            haskey(first, z) || (first[z] = i)
+            push!(out, i - first[z])
+        end
+        m.offsets = out
     end
-    return out
 end
 
 """The number of elements of unknown variable `z` (all of them, also when `info` holds a group's, D196)."""
-element_count(info::AlgebraicInfo, z) = info.elems === nothing ? count(==(z), info.names) : prod(info.extents[z]; init = 1)
+function element_count(info::AlgebraicInfo, z)
+    info.elems === nothing || return prod(info.extents[z]; init = 1)
+    m = info.memo::InfoMemo
+    counts = lock(m.lock) do
+        m.counts === nothing || return m.counts
+        c = Dict{String, Int}()
+        for x in info.names
+            c[x] = get(c, x, 0) + 1
+        end
+        m.counts = c
+    end
+    return get(counts, z, 0)
+end
 
 """
     FrozenDocs
@@ -1333,9 +1370,24 @@ end
 
 """
 Per DOF of `info`, the frozen observed and element a `relax` part names for
-its unknown (§15.9), `nothing` where the part names none.
+its unknown (§15.9), `nothing` where the part names none. Computed once per
+operator, frozen documents and part.
 """
 function _relax_slots(info::AlgebraicInfo, F::FrozenDocs, part::AbstractDict, sizes)
+    m = info.memo::InfoMemo
+    cached = lock(m.lock) do
+        byF = get(m.relax, F, nothing)
+        byF === nothing ? nothing : get(byF, part, nothing)
+    end
+    cached !== nothing && cached[1] == sizes && return cached[2]
+    out = _relax_slots_uncached(info, F, part, sizes)
+    lock(m.lock) do
+        get!(() -> Dict{Any, Tuple{Vector{Int}, Vector{Union{Nothing, Tuple{Int, Int}}}}}(), m.relax, F)[part] = (copy(sizes), out)
+    end
+    return out
+end
+
+function _relax_slots_uncached(info::AlgebraicInfo, F::FrozenDocs, part::AbstractDict, sizes)
     eo = element_offsets(info)
     out = Union{Nothing, Tuple{Int, Int}}[]
     for (i, z) in enumerate(info.names)
@@ -1407,6 +1459,10 @@ function relax_attempt(ops, info::AlgebraicInfo, F, u, z0, p, t, m::SolveMethod,
     end
     both_at_cells = cells !== nothing && cells.rcp === nothing
     φold = zeros(nz)
+    # The pass's rate and measure, written in place at each pass.
+    rate = zeros(nz)
+    φ = zeros(nz)
+    act_buf = Int[]
     aold = zeros(nz)
     # The observeds at a snapped iterate (step 2), read only in the blocks
     # still taking passes; `vals` keeps step 1's.
@@ -1427,7 +1483,10 @@ function relax_attempt(ops, info::AlgebraicInfo, F, u, z0, p, t, m::SolveMethod,
             for i in 1:nz
                 stopped[B.of[i][1]] || (on[cells.cell_of[i]] = true)
             end
-            a = findall(on)
+            a = empty!(act_buf)
+            for c in eachindex(on)
+                on[c] && push!(a, c)
+            end
             length(a) < length(on) && (act = a)
         end
         if act === nothing
@@ -1443,8 +1502,11 @@ function relax_attempt(ops, info::AlgebraicInfo, F, u, z0, p, t, m::SolveMethod,
             end
         end
         # The rate: G, zero where it points out of the box at a bound.
-        rate = Float64[((z[i] <= l[i] && g[i] < 0) || (z[i] >= h[i] && g[i] > 0)) ? 0.0 : g[i] for i in 1:nz]
-        φ = Float64[(v = at(vals, meas[i]); v === nothing ? rate[i] : v) for i in 1:nz]
+        for i in 1:nz
+            rate[i] = ((z[i] <= l[i] && g[i] < 0) || (z[i] >= h[i] && g[i] > 0)) ? 0.0 : g[i]
+            v = at(vals, meas[i])
+            φ[i] = v === nothing ? rate[i] : v
+        end
         all(i -> stopped[B.of[i][1]] || (isfinite(rate[i]) && isfinite(φ[i])), 1:nz) ||
             return z, false, k
         for i in 1:nz
