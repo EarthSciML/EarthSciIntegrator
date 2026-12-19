@@ -17,10 +17,10 @@
 //! operators' writes ([`crate::leaf::Bound`]). Parameters are the flattened model's scalar
 //! parameters in code-point order of their names, at their defaults.
 
-use crate::config::{increment_element, increment_range, Node, RunConfig};
+use crate::config::{Node, RunConfig, increment_element, increment_range};
 use crate::forcing::{
-    plan_forcing, AverageScope, CarryScope, DataOptions, ForcingTimeline, HeldValues, ModelData,
-    PlanForcing, StartScope, StepScope, TrialHoldScope,
+    AverageScope, CarryScope, DataOptions, ForcingTimeline, HeldValues, ModelData, PlanForcing,
+    StartScope, StepScope, TrialHoldScope, plan_forcing,
 };
 use crate::operator::{
     Call, ColumnOver, ColumnVariables, JacOverScratch, MatrixStorage, MuPair, Operator, Structure,
@@ -30,16 +30,16 @@ use crate::toy::ToyProblem;
 use crate::{Error, Scalar};
 use earthsci_ast::operator_refs::OperatorRegistry;
 use earthsci_ast::{
-    Compiler, ForcingSet, ProblemInput, ProblemOptions, RhsProgram, RhsSelection, SlotKind,
-    TermOrigin,
+    Compiler, ForcingSet, ProblemInput, ProblemOptions, RhsProgram, RhsSelection,
+    RuntimeArrayParameters, SlotKind, TermOrigin,
 };
 use earthsci_integrator_planner::numeric::{
-    band_field, band_operators, band_scatter, CellProgram, CellScratch, Dofs, Forcing, Program,
+    CellProgram, CellScratch, Dofs, Forcing, Program, band_field, band_operators, band_scatter,
 };
 use earthsci_integrator_solvers::linalg::{
     ColumnAxis, ColumnLayout, ColumnVar, PreparedScatter, ReducedScatter, SparseBlockMatrix,
 };
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::cmp::Reverse;
@@ -65,7 +65,7 @@ fn build_input(
     label: &str,
     input: ProblemInput<'_>,
     tspan: (f64, f64),
-    runtime_array_parameters: bool,
+    runtime_array_parameters: RuntimeArrayParameters,
     base_path: Option<std::path::PathBuf>,
     builds: &Builds,
 ) -> Result<(earthsci_ast::EsmProblem, RhsProgram), String> {
@@ -84,7 +84,7 @@ fn build_native_problem(
     label: &str,
     input: ProblemInput<'_>,
     tspan: (f64, f64),
-    runtime_array_parameters: bool,
+    runtime_array_parameters: RuntimeArrayParameters,
     base_path: Option<std::path::PathBuf>,
     builds: &Builds,
 ) -> Result<earthsci_ast::EsmProblem, String> {
@@ -103,13 +103,13 @@ fn build_native_problem(
 /// compiled by the run's compiler), and an unknown the model gives no
 /// starting value starts from NaN: a run supplies it (D218, D229).
 fn native_options(
-    runtime_array_parameters: bool,
+    runtime_array_parameters: RuntimeArrayParameters,
     base_path: Option<std::path::PathBuf>,
 ) -> impl FnMut() -> Result<ProblemOptions, String> {
     move || {
         Ok(ProblemOptions {
             compiler: Some(Compiler::Native),
-            runtime_array_parameters,
+            runtime_array_parameters: runtime_array_parameters.clone(),
             base_path: base_path.clone(),
             ..Default::default()
         })
@@ -124,21 +124,136 @@ fn native_options(
 /// [`Planned::files`]: earthsci_integrator_planner::Planned::files
 #[derive(Clone, Copy)]
 enum PlanFiles<'a> {
-    Dir(&'a Path, bool),
-    Memory(&'a BTreeMap<String, Vec<u8>>, bool),
+    Dir(&'a Path, &'a ArraySlots),
+    Memory(&'a BTreeMap<String, Vec<u8>>, &'a ArraySlots),
 }
 
-impl PlanFiles<'_> {
-    fn with_array_inputs(self) -> Self {
+/// Which array parameters a plan's documents read from run-time slots
+/// (EarthSciAST's `runtime_array_parameters`, D218, D265); the others are
+/// baked into the programs.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ArraySlots {
+    /// None: every array parameter is baked.
+    #[default]
+    None,
+    /// Every shaped parameter with a value and no `update`.
+    All,
+    /// The named ones: those the host sets between runs, and those the
+    /// integrator binds itself (increment parameters, held arrays).
+    Named(BTreeSet<String>),
+}
+
+/// [`ArraySlots::None`], for a plan whose documents bake every array
+/// parameter.
+static NO_ARRAY_SLOTS: ArraySlots = ArraySlots::None;
+
+impl ArraySlots {
+    /// These slots and the array parameters in `extra`, which the
+    /// integrator binds itself. With internal bindings, the loaders without
+    /// an array names argument keep all arrays in slots.
+    fn with(&self, extra: &BTreeSet<String>) -> ArraySlots {
         match self {
-            Self::Dir(dir, _) => Self::Dir(dir, true),
-            Self::Memory(files, _) => Self::Memory(files, true),
+            _ if extra.is_empty() => self.clone(),
+            ArraySlots::None | ArraySlots::All => ArraySlots::All,
+            ArraySlots::Named(names) => ArraySlots::Named(names.union(extra).cloned().collect()),
         }
     }
 
-    fn array_inputs(self) -> bool {
+    /// EarthSciAST's option for a document whose shaped parameters with a
+    /// value and no `update` are `declared`: the named ones it declares.
+    fn for_declared(&self, declared: &BTreeSet<String>) -> RuntimeArrayParameters {
         match self {
-            Self::Dir(_, arrays) | Self::Memory(_, arrays) => arrays,
+            ArraySlots::None => RuntimeArrayParameters::None,
+            ArraySlots::All => RuntimeArrayParameters::All,
+            ArraySlots::Named(names) => {
+                RuntimeArrayParameters::Named(names.intersection(declared).cloned().collect())
+            }
+        }
+    }
+}
+
+/// The shaped parameters with a value and no `update` that the document
+/// `doc` declares, by flattened name (`Model.Sub.x`): those
+/// EarthSciAST's `runtime_array_parameters` can keep in slots.
+fn declared_array_parameters(doc: &Value) -> BTreeSet<String> {
+    fn walk(model: &Value, prefix: &str, out: &mut BTreeSet<String>) {
+        for (name, v) in model["variables"].as_object().into_iter().flatten() {
+            let shaped = v["shape"].as_array().is_some_and(|s| !s.is_empty());
+            if v["type"].as_str() == Some("parameter")
+                && shaped
+                && !v["default"].is_null()
+                && v.get("update").is_none()
+            {
+                out.insert(format!("{prefix}{name}"));
+            }
+        }
+        for (name, sub) in model["subsystems"].as_object().into_iter().flatten() {
+            walk(sub, &format!("{prefix}{name}."), out);
+        }
+    }
+    let mut out = BTreeSet::new();
+    for (name, model) in doc["models"].as_object().into_iter().flatten() {
+        walk(model, &format!("{name}."), &mut out);
+    }
+    out
+}
+
+/// [`declared_array_parameters`] of a document's text, reading only its
+/// variable declarations.
+fn declared_array_parameters_of_text(text: &str) -> Result<BTreeSet<String>, String> {
+    use serde::de::IgnoredAny;
+    #[derive(serde::Deserialize)]
+    struct Doc {
+        #[serde(default)]
+        models: BTreeMap<String, Model>,
+    }
+    #[derive(serde::Deserialize, Default)]
+    #[serde(default)]
+    struct Model {
+        variables: BTreeMap<String, Var>,
+        subsystems: BTreeMap<String, Model>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Var {
+        #[serde(rename = "type")]
+        kind: Option<String>,
+        shape: Option<Vec<IgnoredAny>>,
+        default: Option<IgnoredAny>,
+        update: Option<IgnoredAny>,
+    }
+    fn walk(model: &Model, prefix: &str, out: &mut BTreeSet<String>) {
+        for (name, v) in &model.variables {
+            if v.kind.as_deref() == Some("parameter")
+                && v.shape.as_ref().is_some_and(|s| !s.is_empty())
+                && v.default.is_some()
+                && v.update.is_none()
+            {
+                out.insert(format!("{prefix}{name}"));
+            }
+        }
+        for (name, sub) in &model.subsystems {
+            walk(sub, &format!("{prefix}{name}."), out);
+        }
+    }
+    let doc: Doc = serde_json::from_str(text).map_err(|e| e.to_string())?;
+    let mut out = BTreeSet::new();
+    for (name, model) in &doc.models {
+        walk(model, &format!("{name}."), &mut out);
+    }
+    Ok(out)
+}
+
+impl<'a> PlanFiles<'a> {
+    fn with_slots(self, slots: &'a ArraySlots) -> Self {
+        match self {
+            Self::Dir(dir, _) => Self::Dir(dir, slots),
+            Self::Memory(files, _) => Self::Memory(files, slots),
+        }
+    }
+
+    fn slots(self) -> &'a ArraySlots {
+        match self {
+            Self::Dir(_, slots) | Self::Memory(_, slots) => slots,
         }
     }
 
@@ -183,6 +298,9 @@ struct PlanDocs<'a> {
     /// The plan's kept observeds (spec/plan.md §6.12), whose slots the
     /// data layer does not fill.
     kept: BTreeSet<String>,
+    /// Under named array slots, the array parameters the documents built so
+    /// far declare (D265): one of them a run may not set is baked.
+    declared: RefCell<BTreeSet<String>>,
 }
 
 impl<'a> PlanDocs<'a> {
@@ -192,7 +310,33 @@ impl<'a> PlanDocs<'a> {
             parsed: RefCell::new(HashMap::new()),
             builds,
             kept,
+            declared: RefCell::default(),
         }
+    }
+
+    /// EarthSciAST's `runtime_array_parameters` for the document `doc`,
+    /// recording what it declares under named slots.
+    fn slots_for(&self, doc: &Value) -> RuntimeArrayParameters {
+        match self.src.slots() {
+            ArraySlots::Named(_) => self.slots_for_declared(declared_array_parameters(doc)),
+            slots => slots.for_declared(&BTreeSet::new()),
+        }
+    }
+
+    /// [`Self::slots_for`] of a document's text.
+    fn slots_for_text(&self, rel: &str, text: &str) -> Result<RuntimeArrayParameters, String> {
+        match self.src.slots() {
+            ArraySlots::Named(_) => Ok(self.slots_for_declared(
+                declared_array_parameters_of_text(text).map_err(|e| format!("{rel}: {e}"))?,
+            )),
+            slots => Ok(slots.for_declared(&BTreeSet::new())),
+        }
+    }
+
+    fn slots_for_declared(&self, declared: BTreeSet<String>) -> RuntimeArrayParameters {
+        let r = self.src.slots().for_declared(&declared);
+        self.declared.borrow_mut().extend(declared);
+        r
     }
 
     /// The derived document at `rel`, parsed, and kept until
@@ -240,14 +384,22 @@ impl<'a> PlanDocs<'a> {
         let kept = self.parsed.borrow().get(rel).cloned();
         match (kept, self.src) {
             (Some(doc), _) => self.build_json(&doc, rel, tspan),
-            (None, PlanFiles::Dir(dir, arrays)) => build_input(
-                rel,
-                ProblemInput::Path(&dir.join(rel)),
-                tspan,
-                arrays,
-                None,
-                &self.builds,
-            ),
+            (None, PlanFiles::Dir(dir, slots)) => {
+                // Under named slots the names a document declares are read
+                // from its declarations alone; EarthSciAST parses it.
+                let arrays = match slots {
+                    ArraySlots::Named(_) => self.slots_for_text(rel, &self.src.read(rel)?)?,
+                    slots => slots.for_declared(&BTreeSet::new()),
+                };
+                build_input(
+                    rel,
+                    ProblemInput::Path(&dir.join(rel)),
+                    tspan,
+                    arrays,
+                    None,
+                    &self.builds,
+                )
+            }
             (None, PlanFiles::Memory(..)) => self.build_json(&*self.parse(rel)?, rel, tspan),
         }
     }
@@ -265,11 +417,24 @@ impl<'a> PlanDocs<'a> {
         if !promote_held_arrays(&mut doc, held) {
             return self.build_json(&doc, rel, tspan).map(|(_, p)| (p, false));
         }
+        // The held arrays are slots, beside what the plan's array slots
+        // name; a plan without named slots keeps every array parameter in
+        // one, as before (D265).
+        let arrays = match self.src.slots() {
+            ArraySlots::Named(names) => {
+                let declared = declared_array_parameters(&doc);
+                let r = ArraySlots::Named(names.iter().chain(held).cloned().collect())
+                    .for_declared(&declared);
+                self.declared.borrow_mut().extend(declared);
+                r
+            }
+            _ => RuntimeArrayParameters::All,
+        };
         if let Ok((_, prog)) = build_input(
             rel,
             ProblemInput::Json(&doc),
             tspan,
-            true,
+            arrays,
             self.src.base_path(rel),
             &self.builds,
         ) {
@@ -319,7 +484,7 @@ impl<'a> PlanDocs<'a> {
             rel,
             ProblemInput::Json(doc),
             tspan,
-            self.src.array_inputs(),
+            self.slots_for(doc),
             self.src.base_path(rel),
             &self.builds,
         )
@@ -463,6 +628,9 @@ pub(crate) struct ArrayInputs {
     /// The kept observeds' values, when the document reads some from the
     /// kept document (spec/plan.md §6.12, D250).
     kept: Option<Arc<Kept>>,
+    /// The invariant document it reads (D251), whether at the `f64` state,
+    /// and the (slot, observed position) pairs it reads from that document.
+    invariant: Option<InvariantReads>,
     /// The versions of the plan's array parameters, whose epoch a forcing
     /// set kept for a parameter scope was built at (D260).
     versions: crate::forcing::ArrayVersions,
@@ -897,6 +1065,255 @@ impl Kept {
     }
 }
 
+/// An algebraic operator's invariant document (spec/plan.md §6.13, D251):
+/// the observeds of its residual and frozen residual documents that read
+/// none of its unknowns and no parameter its solves' recovery scales, which
+/// hold one value over an invocation of a `solve` node. A solve evaluates
+/// the document once at its start ([`enter_invariants`]), and the readers
+/// take each observed's buffer in their forcing slot of the same name.
+pub(crate) struct Invariant {
+    names: Vec<String>,
+    doc: Document,
+    /// Each invariant observed's block in the document's output.
+    blocks: Vec<(usize, usize)>,
+    evaluations: std::sync::atomic::AtomicUsize,
+    /// Per base forcing, the base with a zero buffer for each invariant
+    /// observed: the readers' forcing sets are built from it once, and an
+    /// invocation replaces those slots only.
+    placeholders: Mutex<Vec<(u64, Arc<Forcing>)>>,
+}
+
+impl std::fmt::Debug for Invariant {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Invariant")
+            .field("names", &self.names)
+            .finish()
+    }
+}
+
+impl Invariant {
+    fn new(doc: Document, names: Vec<String>) -> Result<Invariant, String> {
+        let blocks = (1..=names.len())
+            .map(|k| {
+                let x = earthsci_integrator_planner::algebraic::frozen_state(k);
+                doc.prog
+                    .block_range(&x)
+                    .ok_or_else(|| format!("the invariant document has no {x}"))
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(Invariant {
+            names,
+            doc,
+            blocks,
+            evaluations: std::sync::atomic::AtomicUsize::new(0),
+            placeholders: Mutex::new(Vec::new()),
+        })
+    }
+
+    /// `base` with a zero buffer for each invariant observed.
+    fn placeholder(&self, base: &Forcing) -> Arc<Forcing> {
+        let mut cache = self.placeholders.lock().expect("invariant placeholders");
+        if let Some((_, f)) = cache.iter().find(|(b, _)| *b == base.id()) {
+            return Arc::clone(f);
+        }
+        let mut bufs = base.bufs().clone();
+        for (n, &(_, len)) in self.names.iter().zip(&self.blocks) {
+            bufs.insert(n.clone(), Arc::from(vec![0.0; len]));
+        }
+        let f = Arc::new(Forcing::new(bufs));
+        if cache.len() >= 8 {
+            cache.remove(0);
+        }
+        cache.push((base.id(), Arc::clone(&f)));
+        f
+    }
+
+    /// Whether `name` is one of its observeds.
+    fn has(&self, name: &str) -> bool {
+        self.names.iter().any(|n| n == name)
+    }
+
+    /// How many solve invocations have evaluated the document.
+    fn evaluations(&self) -> usize {
+        self.evaluations.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The observeds' values at the model state `x`, the parameters `p` and
+    /// the time `t`: inside a [`CellScope`] at the scope's cells (the other
+    /// elements unspecified), as the readers in that scope read them.
+    fn values<T: Scalar>(&self, x: &[T], p: &[f64], t: f64) -> Result<Vec<Arc<[f64]>>, String> {
+        self.doc.eval(x, p, t, |du| {
+            self.blocks
+                .iter()
+                .map(|&(off, len)| Arc::from(&du[off..off + len]))
+                .collect()
+        })
+    }
+}
+
+/// How many times the invariant documents of the operators `ops` have
+/// been evaluated (spec/plan.md §6.13), for tests.
+#[doc(hidden)]
+pub fn invariant_evaluations<T: Scalar>(ops: &[Arc<dyn crate::operator::Operator<T>>]) -> usize {
+    ops.iter()
+        .filter_map(|op| {
+            op.as_any()
+                .and_then(|a| a.downcast_ref::<PlannedOperator>())
+                .and_then(|o| o.invariant.as_ref())
+        })
+        .map(|i| i.evaluations())
+        .sum()
+}
+
+/// The invariant document a program reads, whether at the `f64` state, and
+/// (slot, observed's position) of each slot it reads.
+type InvariantReads = (Arc<Invariant>, bool, Vec<(usize, usize)>);
+
+/// One solve invocation's invariant values (D251), and its readers'
+/// forcing sets with them in place: per base set and state type.
+struct InvariantEntry {
+    id: usize,
+    /// At the solve's state in its scalar type, as the operator's
+    /// right-hand-side document reads it, and in `f64`, as the frozen
+    /// documents read it (the same evaluation when the type is `f64`).
+    values: Vec<Arc<[f64]>>,
+    values_f64: Vec<Arc<[f64]>>,
+    sets: Mutex<Vec<(u64, bool, ForcingSet)>>,
+}
+
+impl InvariantEntry {
+    /// `base` with the buffers of `slots` (slot, invariant observed's
+    /// position) replaced by the invocation's values: at the `f64` state
+    /// when `f64_state`.
+    fn set(
+        &self,
+        base: &ForcingSet,
+        f64_state: bool,
+        slots: &[(usize, usize)],
+    ) -> Result<ForcingSet, String> {
+        let mut cache = self.sets.lock().expect("invariant forcing sets");
+        if let Some((_, _, fs)) = cache
+            .iter()
+            .find(|(e, s, _)| *e == base.epoch() && *s == f64_state)
+        {
+            return Ok(fs.clone());
+        }
+        let values = if f64_state {
+            &self.values_f64
+        } else {
+            &self.values
+        };
+        let mut fs = base.clone();
+        for &(slot, k) in slots {
+            fs = fs
+                .replace(slot, Arc::clone(&values[k]))
+                .map_err(|e| e.to_string())?;
+        }
+        if cache.len() >= 8 {
+            cache.remove(0);
+        }
+        cache.push((base.epoch(), f64_state, fs.clone()));
+        Ok(fs)
+    }
+}
+
+/// The invariant values of the solve invocations the calling thread is
+/// making (D251). A solve enters one at its start, and the threads it
+/// evaluates on enter the same.
+#[derive(Clone, Default)]
+pub(crate) struct InvariantScope(Arc<Vec<Arc<InvariantEntry>>>);
+
+thread_local! {
+    static INVARIANTS: RefCell<Option<InvariantScope>> = const { RefCell::new(None) };
+}
+
+/// Restores the thread's previous [`InvariantScope`] when dropped.
+pub(crate) struct InvariantGuard(Option<InvariantScope>);
+
+impl Drop for InvariantGuard {
+    fn drop(&mut self) {
+        INVARIANTS.with(|c| c.replace(self.0.take()));
+    }
+}
+
+impl InvariantScope {
+    /// The calling thread's scope.
+    pub(crate) fn current() -> Option<InvariantScope> {
+        INVARIANTS.with(|c| c.borrow().clone())
+    }
+
+    /// Makes this the calling thread's scope until the guard is dropped.
+    pub(crate) fn enter(&self) -> InvariantGuard {
+        InvariantGuard(INVARIANTS.with(|c| c.replace(Some(self.clone()))))
+    }
+}
+
+/// Evaluates the invariant documents of the operators `ops` of a solve at
+/// its state `x` (spec/plan.md §6.13, D251), and makes their values the
+/// calling thread's until the guard is dropped; `None` when no operator
+/// has one. Every evaluation of the operators' readers during the
+/// invocation is at a state that differs from `x` only in the solve's
+/// unknowns, which the invariant observeds do not read, and at parameters
+/// that differ from `p` only in those a `scale_param` action scales, which
+/// they do not read either.
+pub(crate) fn enter_invariants<T: Scalar>(
+    ops: &[Arc<dyn crate::operator::Operator<T>>],
+    state: impl FnOnce() -> (Vec<T>, Vec<f64>),
+    p: &[f64],
+    t: f64,
+) -> Result<Option<InvariantGuard>, String> {
+    let invs: Vec<&Arc<Invariant>> = ops
+        .iter()
+        .filter_map(|op| {
+            op.as_any()
+                .and_then(|a| a.downcast_ref::<PlannedOperator>())
+                .and_then(|o| o.invariant.as_ref())
+        })
+        .collect();
+    if invs.is_empty() {
+        return Ok(None);
+    }
+    let (x, x64) = state();
+    let guard = enter_invariant_docs(&invs, &x, &x64, p, t)?;
+    for inv in invs {
+        inv.evaluations
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    Ok(guard)
+}
+
+/// [`enter_invariants`] of the invariant documents `invs`.
+fn enter_invariant_docs<T: Scalar>(
+    invs: &[&Arc<Invariant>],
+    x: &[T],
+    x64: &[f64],
+    p: &[f64],
+    t: f64,
+) -> Result<Option<InvariantGuard>, String> {
+    let mut entries: Vec<Arc<InvariantEntry>> = InvariantScope::current()
+        .map(|s| s.0.iter().cloned().collect())
+        .unwrap_or_default();
+    let mut any = false;
+    for &inv in invs {
+        let id = Arc::as_ptr(inv) as usize;
+        let values = inv.values(x, p, t)?;
+        let values_f64 = if T::NAME == "f64" {
+            values.clone()
+        } else {
+            inv.values(x64, p, t)?
+        };
+        entries.retain(|e| e.id != id);
+        entries.push(Arc::new(InvariantEntry {
+            id,
+            values,
+            values_f64,
+            sets: Mutex::new(Vec::new()),
+        }));
+        any = true;
+    }
+    Ok(any.then(|| InvariantScope(Arc::new(entries)).enter()))
+}
+
 /// A scoped leaf's array parameters are fixed across all its units and stages.
 #[derive(Clone, Default)]
 pub(crate) struct ScopedArrayInputs(Arc<Mutex<HashMap<u64, ForcingSet>>>);
@@ -924,6 +1341,7 @@ impl ArrayInputs {
         prog: &RhsProgram,
         params: &[String],
         kept: Option<&Arc<Kept>>,
+        invariant: Option<(&Arc<Invariant>, bool)>,
         versions: crate::forcing::ArrayVersions,
     ) -> Self {
         let slots = prog
@@ -940,10 +1358,24 @@ impl ArrayInputs {
         let kept = kept
             .filter(|k| prog.forcing_slots().iter().any(|s| k.has(&s.name)))
             .cloned();
+        let invariant = invariant
+            .map(|(inv, f64_state)| {
+                let slots: Vec<(usize, usize)> = prog
+                    .forcing_slots()
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(k, s)| {
+                        inv.names.iter().position(|n| *n == s.name).map(|i| (k, i))
+                    })
+                    .collect();
+                (Arc::clone(inv), f64_state, slots)
+            })
+            .filter(|(_, _, slots)| !slots.is_empty());
         Self {
             slots,
             cache: Mutex::new(None),
             kept,
+            invariant,
             reader: versions.next_reader(),
             versions,
             id: NEXT_INPUTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
@@ -951,10 +1383,36 @@ impl ArrayInputs {
     }
 
     /// The program's forcing set from the base forcing `forcing`, with
-    /// the array parameters' slots from `p` and the kept observeds at `p`.
-    /// Under a parameter scope of `p` the set built first is taken again,
-    /// until the base forcing or an array parameter's values change (D260).
+    /// the array parameters' slots from `p`, the kept observeds at `p`, and
+    /// the invariant observeds of the current solve.
     pub(crate) fn forcing_set(
+        &self,
+        prog: &Program,
+        forcing: &Forcing,
+        p: &[f64],
+    ) -> Result<ForcingSet, String> {
+        let Some((inv, f64_state, slots)) = &self.invariant else {
+            return self.forcing_set_base(prog, forcing, p);
+        };
+        // §6.13 (D251): the invariant values of the solve the thread is in.
+        let id = Arc::as_ptr(inv) as usize;
+        let outside = || {
+            format!(
+                "it reads the invariant observeds of {} outside a solve (spec/plan.md §6.13)",
+                inv.doc.label
+            )
+        };
+        let scope = InvariantScope::current().ok_or_else(outside)?;
+        let entry = scope.0.iter().find(|e| e.id == id).ok_or_else(outside)?;
+        // The parameter scope can span several solves. Cache the set with
+        // placeholders in that scope and replace its slots per invocation.
+        let base = self.forcing_set_base(prog, &inv.placeholder(forcing), p)?;
+        entry.set(&base, *f64_state, slots)
+    }
+
+    /// Reuse the base set under a parameter scope until the base forcing or
+    /// an array parameter's values change (D260).
+    fn forcing_set_base(
         &self,
         prog: &Program,
         forcing: &Forcing,
@@ -990,9 +1448,9 @@ impl ArrayInputs {
         let (params, arrays) = match key {
             Some(Err(set)) => return Ok(set),
             Some(Ok(k)) => k,
-            None => return self.build(prog, forcing, p),
+            None => return self.build_base(prog, forcing, p),
         };
-        let set = self.build(prog, forcing, p)?;
+        let set = self.build_base(prog, forcing, p)?;
         PARAMS.with(|c| {
             let mut c = c.borrow_mut();
             if c.live.is_empty() {
@@ -1012,7 +1470,12 @@ impl ArrayInputs {
         Ok(set)
     }
 
-    fn build(&self, prog: &Program, forcing: &Forcing, p: &[f64]) -> Result<ForcingSet, String> {
+    fn build_base(
+        &self,
+        prog: &Program,
+        forcing: &Forcing,
+        p: &[f64],
+    ) -> Result<ForcingSet, String> {
         let base = match &self.kept {
             Some(k) => prog.forcing_set(&*k.extend(forcing, p)?)?,
             None => prog.forcing_set(forcing)?,
@@ -1115,7 +1578,7 @@ type ResolvedScope = (Arc<ScopeCells>, Arc<[i32]>);
 
 /// A document's evaluations at cells, by cell sets; `None` for sets it has
 /// no cell program over.
-type ScopePrograms = Mutex<Vec<(Vec<String>, Option<Arc<ScopeCells>>)>>;
+type ScopePrograms = Mutex<Vec<(Arc<[String]>, Option<Arc<ScopeCells>>)>>;
 type RelaxPrograms = Mutex<Vec<(Vec<String>, Option<Arc<DocCells>>)>>;
 
 /// A document's evaluation at the cells of some sets (EarthSciAST's
@@ -1405,7 +1868,7 @@ impl HeldState {
                         Some((_, n)) => {
                             return Err(format!(
                                 "its lagged-values document's held state {o} has {n} elements, the held value {len}"
-                            ))
+                            ));
                         }
                         // A held observed the lagged ones do not read.
                         None => {}
@@ -1578,6 +2041,20 @@ impl Document {
         forcing: &BTreeMap<String, PlanForcing>,
         timeline: Arc<ForcingTimeline>,
     ) -> Result<Document, String> {
+        Self::reading(prog, dofs, params, forcing, timeline, None)
+    }
+
+    /// [`Document::new`] of a document that reads the invariant observeds
+    /// of `invariant` (spec/plan.md §6.13, D251) in its forcing slots of
+    /// their names.
+    fn reading(
+        prog: RhsProgram,
+        dofs: &Dofs,
+        params: &[String],
+        forcing: &BTreeMap<String, PlanForcing>,
+        timeline: Arc<ForcingTimeline>,
+        invariant: Option<(&Arc<Invariant>, bool)>,
+    ) -> Result<Document, String> {
         let p_index = prog
             .parameters()
             .iter()
@@ -1594,13 +2071,15 @@ impl Document {
             })
             .collect::<Result<Vec<_>, _>>()?;
         // §8.4.1: every forcing slot is a data-fed parameter of the plan,
-        // or a kept observed (spec/plan.md §6.12).
+        // a kept observed (spec/plan.md §6.12) or an invariant observed of
+        // its operator (§6.13).
         let prog = Program::from_program(prog, dofs)?;
         let kept = timeline.kept();
         if let Some(slot) = prog.program().forcing_slots().iter().find(|s| {
             s.kind != SlotKind::ArrayParameter
                 && !forcing.contains_key(&s.name)
                 && !kept.is_some_and(|k| k.has(&s.name))
+                && !invariant.is_some_and(|(i, _)| i.has(&s.name))
         }) {
             return Err(format!(
                 "its forcing slot {} is not a data-fed parameter of the plan's forcing",
@@ -1611,6 +2090,7 @@ impl Document {
             prog.program(),
             params,
             kept,
+            invariant,
             timeline.array_versions(),
         ));
         let prog = Arc::new(prog);
@@ -1634,10 +2114,22 @@ impl Document {
     /// there is a scope and this document has a cell program over them.
     fn scope_cells(&self) -> Option<ResolvedScope> {
         let (sets, cells) = cell_scope()?;
+        self.cells_over(&sets).map(|c| (c, cells))
+    }
+
+    /// Whether the document has an evaluation at cells of `sets` (built
+    /// here when it is not yet, as inside a [`CellScope`] of the sets).
+    pub(crate) fn has_cells_over(&self, sets: &[String]) -> bool {
+        self.cells_over(sets).is_some()
+    }
+
+    /// The document's cell program over `sets`, built once.
+    fn cells_over(&self, sets: &[String]) -> Option<Arc<ScopeCells>> {
         let mut built = self.at_cells.lock().expect("cell programs");
         if let Some((_, c)) = built.iter().find(|(s, _)| s[..] == sets[..]) {
-            return c.clone().map(|c| (c, cells));
+            return c.clone();
         }
+        let sets: Arc<[String]> = Arc::from(sets);
         let c = self
             .prog
             .cell_program(&sets, SCOPE_CELL_CAPACITY)
@@ -1650,8 +2142,8 @@ impl Document {
                     lanes: std::sync::OnceLock::new(),
                 })
             });
-        built.push((sets.to_vec(), c.clone()));
-        c.map(|c| (c, cells))
+        built.push((sets, c.clone()));
+        c
     }
 
     /// Inside a [`CellScope`] where this document is evaluated at the
@@ -2391,6 +2883,9 @@ pub struct PlannedOperator {
     /// The parameter product `<op>.vjp.esm` (spec/plan.md §6.6, M4), when
     /// the plan gives one: `vjp_p` (§8.3).
     vjp: Option<PlannedProduct>,
+    /// An algebraic operator's invariant document (spec/plan.md §6.13,
+    /// D251), when the plan gives one.
+    pub(crate) invariant: Option<Arc<Invariant>>,
     /// The second-order products by kind (`hess_u`, `hess_p`, `ft_vjp_u`,
     /// `ft_vjp_p`; spec/plan.md §6.6, D130), those the plan gives.
     pub(crate) hvp: BTreeMap<String, PlannedHvp>,
@@ -2956,6 +3451,19 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
     }
     fn cell_axes(&self) -> Option<Option<Vec<String>>> {
         self.cell_axes.clone()
+    }
+    fn residual_is_cell_local(&self, sets: &[String]) -> bool {
+        self.held.is_none() && self.switching.is_none() && self.rhs.has_cells_over(sets)
+    }
+    fn evaluates_at_cells(&self, sets: &[String]) -> bool {
+        // D256: the residual (right-hand-side) and Jacobian documents, as
+        // a solve evaluates them; a document with held inputs or switching
+        // surfaces is evaluated over the whole domain.
+        <Self as Operator<T>>::residual_is_cell_local(self, sets)
+            && self
+                .jacobian
+                .as_ref()
+                .is_none_or(|j| j.has_cells_over(sets))
     }
     fn cells_over(&self, dofs: &[usize], axes: &[String]) -> Option<Vec<usize>> {
         // §8.3, D179: every state variable at `dofs` holding each cell axis
@@ -3617,7 +4125,11 @@ impl InitialStates {
             "initial state",
             ProblemInput::Json(&doc),
             self.tspan,
-            self.arrays,
+            if self.arrays {
+                RuntimeArrayParameters::All
+            } else {
+                RuntimeArrayParameters::None
+            },
             base,
             &self.builds,
         )
@@ -3778,20 +4290,32 @@ pub fn load_plan<T: Scalar>(dir: &Path) -> Result<LoadedPlan<T>, Error> {
 /// [`load_plan`], fetching the data of a plan with `forcing` as `data`
 /// says (operator-interface.md §8.4).
 pub fn load_plan_with<T: Scalar>(dir: &Path, data: &DataOptions) -> Result<LoadedPlan<T>, Error> {
-    load_plan_from(PlanFiles::Dir(dir, false), data)
+    load_plan_from(PlanFiles::Dir(dir, &NO_ARRAY_SLOTS), data)
 }
 
-/// [`load_plan_with`], every document reading its array parameters from
-/// run-time slots (EarthSciAST's `runtime_array_parameters`), so that the
-/// loaded plan can be run again with other array parameters, set by
+/// [`load_plan_with`], the documents reading the array parameters `names`
+/// from run-time slots (EarthSciAST's `runtime_array_parameters`), so that
+/// the loaded plan can be run again with other values of them, set by
 /// [`ForcingTimeline::set_array_parameter`] on its
-/// [`timeline`](LoadedPlan::timeline) (D218). The documents compute what
-/// they compute with the array parameters folded in, at the values set.
-pub fn load_plan_with_array_inputs<T: Scalar>(
+/// [`timeline`](LoadedPlan::timeline) (D218). Every other array parameter
+/// is baked into the programs at its value, as [`load_plan_with`] bakes
+/// them, and setting one is refused (D265); the integrator adds the ones it
+/// binds itself (increment parameters, held arrays). A name that no
+/// document declares as a shaped parameter with a value and no `update` is
+/// refused. The documents compute what they compute with the array
+/// parameters folded in, at the values set.
+pub fn load_plan_with_array_inputs<T: Scalar, S: AsRef<str>>(
     dir: &Path,
     data: &DataOptions,
+    names: impl IntoIterator<Item = S>,
 ) -> Result<LoadedPlan<T>, Error> {
-    load_plan_from(PlanFiles::Dir(dir, true), data)
+    let slots = named_slots(names);
+    load_plan_from(PlanFiles::Dir(dir, &slots), data)
+}
+
+/// The array slots of the host's `names` (D265).
+fn named_slots<S: AsRef<str>>(names: impl IntoIterator<Item = S>) -> ArraySlots {
+    ArraySlots::Named(names.into_iter().map(|n| n.as_ref().to_string()).collect())
 }
 
 /// Marks the names a solve method's `scale` gives anywhere in `node` as
@@ -3831,24 +4355,28 @@ pub fn load_plan_files_with<T: Scalar>(
     files: &BTreeMap<String, Vec<u8>>,
     data: &DataOptions,
 ) -> Result<LoadedPlan<T>, Error> {
-    load_plan_from(PlanFiles::Memory(files, false), data)
+    load_plan_from(PlanFiles::Memory(files, &NO_ARRAY_SLOTS), data)
 }
 
-/// [`load_plan_files`] with every document reading its array parameters
-/// from run-time slots, as [`load_plan_with_array_inputs`] (D218).
-pub fn load_plan_files_with_array_inputs<T: Scalar>(
+/// [`load_plan_files`] with the documents reading the array parameters
+/// `names` from run-time slots, as [`load_plan_with_array_inputs`] (D218,
+/// D265).
+pub fn load_plan_files_with_array_inputs<T: Scalar, S: AsRef<str>>(
     files: &BTreeMap<String, Vec<u8>>,
+    names: impl IntoIterator<Item = S>,
 ) -> Result<LoadedPlan<T>, Error> {
-    load_plan_files_with_array_inputs_and_options(files, &DataOptions::default())
+    load_plan_files_with_array_inputs_and_options(files, &DataOptions::default(), names)
 }
 
 /// [`load_plan_files_with_array_inputs`] with the compiler and pass
 /// switches of `data`, as in [`load_plan_files_with`].
-pub fn load_plan_files_with_array_inputs_and_options<T: Scalar>(
+pub fn load_plan_files_with_array_inputs_and_options<T: Scalar, S: AsRef<str>>(
     files: &BTreeMap<String, Vec<u8>>,
     data: &DataOptions,
+    names: impl IntoIterator<Item = S>,
 ) -> Result<LoadedPlan<T>, Error> {
-    load_plan_from(PlanFiles::Memory(files, true), data)
+    let slots = named_slots(names);
+    load_plan_from(PlanFiles::Memory(files, &slots), data)
 }
 
 fn load_plan_from<T: Scalar>(
@@ -3891,11 +4419,10 @@ fn load_plan_from<T: Scalar>(
             "the adjoint through uses_increment is not implemented".into(),
         ));
     }
-    let src = if increment_params.is_empty() {
-        src
-    } else {
-        src.with_array_inputs()
-    };
+    // The increment parameters are slots: the schedule sets them (D218).
+    let host_slots = src.slots();
+    let array_slots = host_slots.with(&increment_params);
+    let src = src.with_slots(&array_slots);
     // §6.12 (D250): the kept observeds and their document.
     let kept_names: Vec<String> = plan
         .get("kept")
@@ -3916,11 +4443,51 @@ fn load_plan_from<T: Scalar>(
             "plan.json: kept observeds without a kept document, or a kept document without kept observeds".into(),
         ));
     }
+    // §6.13 (D251): each solved operator's invariant observeds and
+    // document.
+    let mut invariant_docs: BTreeMap<String, (Vec<String>, String)> = BTreeMap::new();
+    for (path, d) in plan["derived"].as_object().into_iter().flatten() {
+        if d["kind"].as_str() != Some("invariant") {
+            continue;
+        }
+        let op = d["operator"].as_str().unwrap_or_default().to_string();
+        let names: Vec<String> = plan["operators"][op.as_str()]["invariant"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect();
+        if names.is_empty() {
+            return Err(cfg(format!(
+                "plan.json: an invariant document {path} without invariant observeds"
+            )));
+        }
+        invariant_docs.insert(op, (names, path.clone()));
+    }
+    if let Some((op, _)) = plan["operators"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .find(|(o, e)| e.get("invariant").is_some() && !invariant_docs.contains_key(o.as_str()))
+    {
+        return Err(cfg(format!(
+            "plan.json: operator {op} has invariant observeds and no invariant document"
+        )));
+    }
     // Switches that would do nothing are refused before anything is built
     // (D249).
     crate::passes::check(data.passes, data.compiler.unwrap_or(Compiler::Native))
         .map_err(|e| cfg(format!("passes: {e}")))?;
-    let files = PlanDocs::new(src, Builds::new(data), kept_names.iter().cloned().collect());
+    let files = PlanDocs::new(
+        src,
+        Builds::new(data),
+        kept_names
+            .iter()
+            .chain(invariant_docs.values().flat_map(|(n, _)| n))
+            .cloned()
+            .collect(),
+    );
     let mut names = Vec::new();
     schedule_operators(&plan["schedule"], &mut names);
     // A plan with no right-hand-side or residual document has the state
@@ -4052,7 +4619,7 @@ fn load_plan_from<T: Scalar>(
                 return Err(cfg(format!(
                     "operator {name}: its kind {} is not one a plan's runtime runs",
                     entry["kind"]
-                )))
+                )));
             }
         };
         let path_of = |kind: &str| -> Result<String, Error> {
@@ -4077,7 +4644,9 @@ fn load_plan_from<T: Scalar>(
                 || rhs_only
                 || docs.contains_key(&(name.clone(), "jacobian".to_string()))
             {
-                return Err(cfg(format!("operator {name}: split_jacobian requires an exclusively implicit split use and one Jacobian document")));
+                return Err(cfg(format!(
+                    "operator {name}: split_jacobian requires an exclusively implicit split use and one Jacobian document"
+                )));
             }
             Some(path.clone())
         } else if *role == Role::Frozen || rhs_only {
@@ -4200,7 +4769,7 @@ fn load_plan_from<T: Scalar>(
                     name,
                     &rhs_path,
                     "its states are not those of the other operators' documents",
-                ))
+                ));
             }
             Some(_) => {}
         }
@@ -4353,6 +4922,19 @@ fn load_plan_from<T: Scalar>(
         let kept = Kept::new(doc, kept_names, fixed, &reads, m.u0.len(), tspan.0).map_err(what)?;
         timeline.set_kept(Arc::new(kept));
     }
+    // §6.13 (D251): the invariant documents, after the kept document (they
+    // may read kept observeds) and before the documents that read them.
+    let mut invariants: BTreeMap<String, Arc<Invariant>> = BTreeMap::new();
+    for (op, (names, path)) in &invariant_docs {
+        let what = |e: String| cfg(format!("the invariant document {path}: {e}"));
+        let (_, prog) = files.build_program(path, tspan).map_err(what)?;
+        files.forget(path);
+        let mut doc =
+            Document::new(prog, &m.dofs, &m.params, &forcing, timeline.clone()).map_err(what)?;
+        doc.label = profile_name(path);
+        let inv = Invariant::new(doc, names.clone()).map_err(what)?;
+        invariants.insert(op.clone(), Arc::new(inv));
+    }
     // D218: the initial state with other defaults, from the first
     // operator's right-hand-side document.
     let (path, text) = match src {
@@ -4366,7 +4948,7 @@ fn load_plan_from<T: Scalar>(
         path,
         text,
         tspan,
-        arrays: src.array_inputs(),
+        arrays: *src.slots() == ArraySlots::All,
         dofs: Arc::new(m.dofs.clone()),
         refused: ic_reads_data.then(|| {
             "the initial state with other defaults where an ic equation reads data".to_string()
@@ -4398,6 +4980,7 @@ fn load_plan_from<T: Scalar>(
             vjp: vec![],
             fvjp: vec![],
             relax_cells: None,
+            block_cells: None,
             elems: None,
         };
         let frozen_names: Vec<&str> = entry["frozen"]
@@ -4462,8 +5045,19 @@ fn load_plan_from<T: Scalar>(
         if let Some(rp) = docs.get(&(b.name.clone(), "frozen_residual".to_string())) {
             let jp = docs.get(&(b.name.clone(), "frozen_jacobian".to_string()));
             let f = PlannedFrozen::load(
-                &files, tspan, &b.name, entry, &m.dofs, &m.params, &forcing, &timeline, &info.dofs,
-                rp, jp, None,
+                &files,
+                tspan,
+                &b.name,
+                entry,
+                &m.dofs,
+                &m.params,
+                &forcing,
+                &timeline,
+                &info.dofs,
+                rp,
+                jp,
+                None,
+                invariants.get(&b.name),
             )?;
             frozen_layout = Some(f.layout.clone());
             info.frozen = Some(crate::algebraic::Frozen(Arc::new(f)));
@@ -4506,8 +5100,12 @@ fn load_plan_from<T: Scalar>(
                 info.fvjp.push(pr);
             }
         }
-        info.blocks = solve_blocks(&b.name, entry, &m.dofs, &doc, &info.names)
+        let blocks = solve_blocks(&b.name, entry, &m.dofs, &doc, &info.names)
             .map_err(|e| refuse(&b.name, &b.rhs_path, format!("its block structure: {e}")))?;
+        (info.blocks, info.block_cells) = match blocks {
+            Some((bs, cells)) => (Some(bs), cells),
+            None => (None, None),
+        };
         files.forget(&b.rhs_path);
         info.doc = Some(doc);
         algebraic.insert(b.name.clone(), info);
@@ -4675,8 +5273,15 @@ fn load_plan_from<T: Scalar>(
             }
         };
         let (rhs_prog, jac_prog, time_prog) = (b.rhs_prog, b.jac_prog, b.time_prog);
-        let mut rhs = Document::new(rhs_prog, &m.dofs, &m.params, &forcing, timeline.clone())
-            .map_err(|e| refuse(name, rhs_path, e))?;
+        let mut rhs = Document::reading(
+            rhs_prog,
+            &m.dofs,
+            &m.params,
+            &forcing,
+            timeline.clone(),
+            invariants.get(name).map(|i| (i, false)),
+        )
+        .map_err(|e| refuse(name, rhs_path, e))?;
         rhs.label = profile_name(rhs_path);
         let mut jacobian = match (jac_prog, jac_path) {
             (Some(jp), Some(path)) => Some({
@@ -4831,6 +5436,13 @@ fn load_plan_from<T: Scalar>(
         if let (Some(j), Some(path)) = (&jacobian, jac_path) {
             checked.push((j, path));
         }
+        // §6.13 (D251): an operator's residual document is checked with
+        // its invariant observeds at the initial state.
+        let _invariants = match invariants.get(name) {
+            Some(inv) => enter_invariant_docs(&[inv], &m.u0, &m.u0, &m.p, tspan.0)
+                .map_err(|e| refuse(name, rhs_path, format!("at the initial state: {e}")))?,
+            None => None,
+        };
         for (doc, path) in checked {
             doc.eval(&m.u0, &m.p, tspan.0, |_| ())
                 .map_err(|e| refuse(name, path, format!("at the initial state: {e}")))?;
@@ -4897,6 +5509,8 @@ fn load_plan_from<T: Scalar>(
             unlocated.contains(name),
         )?;
         op.vjp = vjp;
+        op.invariant = invariants.get(name).cloned();
+        let rhs_path = b.rhs_path;
         // §6.6 (D130): the second-order products the plan gives.
         for kind in ["hess_u", "hess_p", "ft_vjp_u", "ft_vjp_p"] {
             if let Some(path) = docs.get(&(name.clone(), kind.to_string())) {
@@ -4914,7 +5528,7 @@ fn load_plan_from<T: Scalar>(
                 op.hvp.insert(kind.to_string(), h);
             }
         }
-        op.fixed = fixed_parameters(&b.baked, rhs_path);
+        op.fixed = fixed_parameters(&b.baked, &rhs_path);
         if let Some(kept) = timeline.kept() {
             op.fixed.extend_from_slice(&kept.fixed);
         }
@@ -5027,6 +5641,7 @@ fn load_plan_from<T: Scalar>(
             path,
             None,
             limit_programs.remove(path.as_str()),
+            None,
         )?;
         if kind == "switching" {
             switching.insert(o.clone(), Arc::new(f));
@@ -5154,6 +5769,23 @@ fn load_plan_from<T: Scalar>(
     }
     let mut run_config = RunConfig::from_value(&rc)?;
     run_config.compiler = files.builds.compiler;
+    // D265: every array parameter the host named is one a document declares,
+    // and a run may set only those, even when internal bindings need slots.
+    if let ArraySlots::Named(names) = host_slots {
+        let declared = files.declared.borrow();
+        let missing: Vec<&str> = names
+            .iter()
+            .filter(|n| !declared.contains(*n))
+            .map(String::as_str)
+            .collect();
+        if !missing.is_empty() {
+            return Err(cfg(format!(
+                "the array parameters {} are named as set at run time, and no document of the plan declares one as a shaped parameter with a value and no `update`",
+                missing.join(", ")
+            )));
+        }
+        timeline.name_array_inputs(names.clone(), declared.clone());
+    }
     Ok(LoadedPlan {
         problem,
         run_config,
@@ -5363,6 +5995,7 @@ impl PlannedFrozen {
         rpath: &str,
         jpath: Option<&String>,
         residual: Option<RhsProgram>,
+        invariant: Option<&Arc<Invariant>>,
     ) -> Result<PlannedFrozen, Error> {
         let rprog = match residual {
             Some(program) => program,
@@ -5399,8 +6032,15 @@ impl PlannedFrozen {
             }
             _ => OperatorRegistry::default(),
         };
-        let mut resid = Document::new(rprog, &lf, params, forcing, timeline.clone())
-            .map_err(|e| refuse(name, rpath, e))?;
+        let mut resid = Document::reading(
+            rprog,
+            &lf,
+            params,
+            forcing,
+            timeline.clone(),
+            invariant.map(|i| (i, true)),
+        )
+        .map_err(|e| refuse(name, rpath, e))?;
         resid.label = profile_name(rpath);
         let (mut fdofs, mut fslots): (Vec<Vec<usize>>, Vec<Vec<usize>>) = (vec![], vec![]);
         loop {
@@ -5453,8 +6093,15 @@ impl PlannedFrozen {
             files
                 .builds
                 .note_selection(&format!("{rpath} (frozen observeds)"), &prog);
-            let mut doc = Document::new(prog, &lf, params, forcing, timeline.clone())
-                .map_err(|e| refuse(name, rpath, e))?;
+            let mut doc = Document::reading(
+                prog,
+                &lf,
+                params,
+                forcing,
+                timeline.clone(),
+                invariant.map(|i| (i, true)),
+            )
+            .map_err(|e| refuse(name, rpath, e))?;
             doc.label = resid.label.clone();
             Some(doc)
         } else {
@@ -6380,7 +7027,9 @@ fn shifted_product_builder(
         .read(&spec.path)
         .map_err(|e| refuse(&spec.name, &spec.path, e))?;
     let (arrays, base, builds) = (
-        files.src.array_inputs(),
+        files
+            .slots_for_text(&spec.path, &source)
+            .map_err(|e| refuse(&spec.name, &spec.path, e))?,
         files.src.base_path(&spec.path),
         files.builds.clone(),
     );
@@ -6394,7 +7043,7 @@ fn shifted_product_builder(
             &s.path,
             ProblemInput::Json(&x),
             tspan,
-            arrays,
+            arrays.clone(),
             base.clone(),
             &builds,
         )
@@ -6791,6 +7440,16 @@ impl crate::algebraic::ProductEval for PlannedProduct {
     }
 }
 
+/// In a block_diagonal plan each block is at one index of the unknowns'
+/// common shape, if they all have the same shape.
+pub(crate) fn diagonal_block_axes(info: &crate::algebraic::AlgebraicInfo) -> Option<Vec<String>> {
+    let doc = info.doc.as_ref()?;
+    let mut names = info.extents.keys();
+    let shape = declared_shape(doc, names.next()?).ok()?;
+    (!shape.is_empty() && names.all(|z| declared_shape(doc, z).as_ref() == Ok(&shape)))
+        .then_some(shape)
+}
+
 /// The index sets of variable `name` as declared in a derived document.
 fn declared_shape(doc: &Value, name: &str) -> Result<Vec<String>, String> {
     let segs: Vec<&str> = name.split('.').collect();
@@ -6825,7 +7484,7 @@ fn solve_blocks(
     dofs: &Dofs,
     doc: &Value,
     names: &[String],
-) -> Result<Option<Vec<Vec<usize>>>, String> {
+) -> Result<Option<SolveBlocks>, String> {
     let _ = name;
     let blk = &entry["structure"]["block"];
     if blk.is_null() {
@@ -6914,12 +7573,25 @@ fn solve_blocks(
     if k != names.len() {
         return Err("the unknowns are not those of the plan entry".into());
     }
+    // Each block's cell on the cell axes, in their order (D256).
+    let cells = cell_axes.map(|ax| crate::algebraic::BlockCells {
+        sets: Arc::from(ax),
+        cells: groups
+            .keys()
+            .map(|k| k.iter().rev().map(|&i| i as i32).collect())
+            .collect(),
+        evaluable: false,
+    });
     let out: Vec<Vec<usize>> = groups.into_values().collect();
     if out.iter().any(|g| g.contains(&usize::MAX)) {
         return Err("a cell lacks an element of its block".into());
     }
-    Ok(Some(out))
+    Ok(Some((out, cells)))
 }
+
+/// A solve's blocks ([`solve_blocks`]) and, for a `cell_block` structure,
+/// their cells.
+type SolveBlocks = (Vec<Vec<usize>>, Option<crate::algebraic::BlockCells>);
 
 /// One operator from its plan entry and documents (§8.2, §8.3). `ncells` is
 /// the number of cells of the states' one shape, when they share one.
@@ -7170,6 +7842,7 @@ fn build_operator(
         by_row: std::sync::OnceLock::new(),
         time,
         vjp: None,
+        invariant: None,
         hvp: BTreeMap::new(),
         switching,
         held,
@@ -7203,6 +7876,53 @@ mod tests {
     }
 
     use super::*;
+
+    /// D265: the array parameters a document declares, read from its value
+    /// or from its text, and the slots of a document under named slots.
+    #[test]
+    fn named_array_slots_take_what_a_document_declares() {
+        let doc = json!({
+            "esm": "2.4.0", "metadata": {"name": "declared"},
+            "index_sets": {"cell": {"kind": "interval", "size": 2}},
+            "models": {
+                "M": {
+                    "variables": {
+                        "a": {"type": "parameter", "shape": ["cell"], "default": [1, 2]},
+                        "b": {"type": "parameter", "shape": ["cell"], "default": 0.5},
+                        "k": {"type": "parameter", "default": 1.0},
+                        "f": {"type": "parameter", "shape": ["cell"], "default": 0.0,
+                              "update": [{"from": "data"}]},
+                        "n": {"type": "parameter", "shape": ["cell"]},
+                        "x": {"type": "unknown", "shape": ["cell"], "default": 0.0}
+                    },
+                    "subsystems": {"S": {"variables": {
+                        "c": {"type": "parameter", "shape": ["cell"], "default": [3, 4]}
+                    }}}
+                }
+            }
+        });
+        let want: BTreeSet<String> = ["M.a", "M.b", "M.S.c"].map(String::from).into();
+        assert_eq!(declared_array_parameters(&doc), want);
+        assert_eq!(
+            declared_array_parameters_of_text(&doc.to_string()).unwrap(),
+            want
+        );
+        let named = named_slots(["M.a", "M.S.c", "Other.z"]);
+        assert_eq!(
+            named.for_declared(&want),
+            RuntimeArrayParameters::named(["M.a", "M.S.c"])
+        );
+        // The integrator's own bindings join the host's names; a plan
+        // without names keeps every array parameter in a slot when it binds
+        // one, as before.
+        let incr: BTreeSet<String> = ["M.b".to_string()].into();
+        assert_eq!(
+            named.with(&incr).for_declared(&want),
+            RuntimeArrayParameters::named(["M.a", "M.b", "M.S.c"])
+        );
+        assert_eq!(ArraySlots::None.with(&incr), ArraySlots::All);
+        assert_eq!(ArraySlots::None.with(&BTreeSet::new()), ArraySlots::None);
+    }
 
     thread_local! {
         pub(super) static SCANNED_SCOPED_ENTRIES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -7266,7 +7986,7 @@ mod tests {
             "resolved-scope.esm",
             ProblemInput::Json(&source),
             (0.0, 1.0),
-            false,
+            RuntimeArrayParameters::None,
             None,
             &test_builds(),
         )
@@ -7295,7 +8015,7 @@ mod tests {
     fn subcycle_groups_share_relax_cell_programs() {
         use crate::schedule::{RunSpec, SNode};
         use earthsci_integrator_planner::astdiff::AstDiffBands;
-        use earthsci_integrator_planner::{plan_in_memory, Options};
+        use earthsci_integrator_planner::{Options, plan_in_memory};
 
         let mut config: Value = serde_json::from_str(include_str!(
             "../../../tests/conformance/plans/fixtures/box_relax_group/grouped.run.json"
@@ -7363,7 +8083,7 @@ mod tests {
             ),
         ]);
         let files = PlanDocs::new(
-            PlanFiles::Memory(&source, false),
+            PlanFiles::Memory(&source, &NO_ARRAY_SLOTS),
             test_builds(),
             BTreeSet::new(),
         );
@@ -7402,6 +8122,7 @@ mod tests {
             &timeline,
             &[0, 1, 2, 3],
             "frozen.esm",
+            None,
             None,
             None,
         )
@@ -7487,7 +8208,7 @@ mod tests {
         assert_eq!(id(&p), None);
     }
 
-    fn array_forcing_program(runtime_array_parameters: bool) -> Arc<Program> {
+    fn array_forcing_program(runtime_array_parameters: RuntimeArrayParameters) -> Arc<Program> {
         let doc = json!({
             "esm": "2.4.0", "metadata": {"name": "array-forcing"},
             "index_sets": {"cell": {"kind": "interval", "size": 2}},
@@ -7516,10 +8237,10 @@ mod tests {
 
     #[test]
     fn scoped_forcing_sets_reuse_invalidate_and_clear() {
-        let prog = array_forcing_program(true);
+        let prog = array_forcing_program(RuntimeArrayParameters::All);
         let timeline = ForcingTimeline::empty(0.0);
         timeline.register(&prog);
-        let inputs = ArrayInputs::new(prog.program(), &[], None, timeline.array_versions());
+        let inputs = ArrayInputs::new(prog.program(), &[], None, None, timeline.array_versions());
         let p = [1.0];
         let base = timeline.at(0.0);
 
@@ -7554,9 +8275,9 @@ mod tests {
 
     #[test]
     fn forcing_free_program_skips_the_scope_cache() {
-        let prog = array_forcing_program(false);
+        let prog = array_forcing_program(RuntimeArrayParameters::None);
         let timeline = ForcingTimeline::empty(0.0);
-        let inputs = ArrayInputs::new(prog.program(), &[], None, timeline.array_versions());
+        let inputs = ArrayInputs::new(prog.program(), &[], None, None, timeline.array_versions());
         let p = [1.0];
         let _scope = ParamScope::enter(&p);
         let base = timeline.at(0.0);
@@ -7586,7 +8307,7 @@ mod tests {
         });
         let source = BTreeMap::from([("limit.esm".into(), serde_json::to_vec(&doc).unwrap())]);
         let files = PlanDocs::new(
-            PlanFiles::Memory(&source, false),
+            PlanFiles::Memory(&source, &NO_ARRAY_SLOTS),
             test_builds(),
             BTreeSet::new(),
         );
@@ -7602,6 +8323,7 @@ mod tests {
             &Arc::new(ForcingTimeline::empty(0.0)),
             &[],
             "limit.esm",
+            None,
             None,
             None,
         )
@@ -7760,7 +8482,7 @@ mod tests {
                 "test.esm",
                 ProblemInput::Json(source),
                 (0.0, 1.0),
-                false,
+                RuntimeArrayParameters::None,
                 None,
                 &test_builds(),
             )
@@ -7880,7 +8602,7 @@ mod tests {
                 "test.esm",
                 ProblemInput::Json(source),
                 (0.0, 1.0),
-                false,
+                RuntimeArrayParameters::None,
                 None,
                 &test_builds(),
             )
@@ -7936,7 +8658,7 @@ mod tests {
     #[test]
     fn split_jacobian_promotes_stage_held_nested_arrays() {
         use earthsci_integrator_planner::astdiff::AstDiffBands;
-        use earthsci_integrator_planner::{plan_in_memory, Options};
+        use earthsci_integrator_planner::{Options, plan_in_memory};
 
         let state = json!({"type":"unknown","shape":["x"],"default":1.0});
         let dt = |name| json!({"op":"D","args":[name],"wrt":"t"});
@@ -8024,7 +8746,7 @@ mod tests {
         });
         let files = BTreeMap::from([("jac.esm".into(), serde_json::to_vec(&doc).unwrap())]);
         let files = PlanDocs::new(
-            PlanFiles::Memory(&files, true),
+            PlanFiles::Memory(&files, &ArraySlots::All),
             test_builds(),
             BTreeSet::new(),
         );

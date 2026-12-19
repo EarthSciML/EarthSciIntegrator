@@ -717,8 +717,7 @@ checksum = "e1d926b4d407d372f141f93bb444696142c29d32962ccbd3531117cf3aa0bfa9"
 [[package]]
 name = "earthsci-ast"
 version = "0.21.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8e24df1f09e4731157bb0f997dc0d1b4cb3163c605d128aea6ce8b9400f26e44"
+source = "git+https://github.com/EarthSciML/EarthSciAST.git?rev=5a5135d05db88c32f84a4e01a816edbe0fbcf06a#5a5135d05db88c32f84a4e01a816edbe0fbcf06a"
 dependencies = [
  "diffsol",
  "earthsciio",

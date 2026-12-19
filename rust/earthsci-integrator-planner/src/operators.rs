@@ -41,6 +41,10 @@ pub struct Operator {
     /// Whether a `relax` node solves it, so its frozen residual document
     /// also gives the residual (spec/plan.md §6.5, D245).
     pub frozen_gives_residual: bool,
+    /// Its solve-invariant observeds (spec/plan.md §6.13, D251), which its
+    /// residual and frozen residual documents read from its invariant
+    /// document; empty when the pass found none.
+    pub invariant: Vec<String>,
 }
 
 impl Operator {
@@ -468,6 +472,7 @@ pub fn select(
                 frozen: vec![],
                 nfreeze: 0,
                 frozen_gives_residual: false,
+                invariant: Vec::new(),
             },
         );
     }
@@ -497,6 +502,7 @@ pub fn select(
                 frozen: vec![],
                 nfreeze: 0,
                 frozen_gives_residual: false,
+                invariant: Vec::new(),
             },
         );
     }
