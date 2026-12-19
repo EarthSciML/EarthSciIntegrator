@@ -4390,7 +4390,7 @@ fn load_plan_from<T: Scalar>(
                 op.hvp.insert(kind.to_string(), h);
             }
         }
-        op.fixed = fixed_parameters(&b.baked, &rhs_path);
+        op.fixed = fixed_parameters(&b.baked, rhs_path);
         if let Some(kept) = timeline.kept() {
             op.fixed.extend_from_slice(&kept.fixed);
         }
