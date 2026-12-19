@@ -603,13 +603,15 @@ end
         write(input, JSON.json(cfg))
         out = joinpath(dir, "plan")
         write_plan(plan(input), out)
-        run, pp = build_plan_run(out)
+        run, pp = build_plan_run(out; passes = "interning=off")
         @test forward!(run).retcode == "Success"
         op = pp.prob.operators["reaction"]
         handle = getfield(op, :jac)
+        jac_label = "derived/reaction.split_jacobian.esm"
         @test handle isa EarthSciIntegrator.DeferredBuild
         @test !EarthSciIntegrator.provides(op, :vjp_u)
         @test handle.value === nothing
+        @test !any(b -> b.label == jac_label, EarthSciIntegrator.pass_builds(pp))
 
         ops = EarthSciIntegrator.OperatorSum((pp.prob.operators["transport"], op))
         @test odefunction(ops).jac === nothing
@@ -637,5 +639,7 @@ end
         run = EarthSciIntegrator.build_run(cfg; tspan = pp.prob.tspan, prob = pp.prob)
         @test forward!(run).retcode == "Success"
         @test handle.value isa EarthSciIntegrator.PlanDocument
+        jac_build = only(b for b in EarthSciIntegrator.pass_builds(pp) if b.label == jac_label)
+        @test !only(r for r in jac_build.records if r.name == "interning").ran
     end
 end

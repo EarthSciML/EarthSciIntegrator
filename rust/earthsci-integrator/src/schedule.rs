@@ -5,7 +5,9 @@
 //! The same interpreter replays a run from its tape (controller off) for
 //! the adjoint and the frozen-tape finite differences.
 
-use crate::algebraic::{run_solve, DaeSpec, Recover, Residual, SolveMethod, SolveSpec};
+use crate::algebraic::{
+    run_solve, run_solve_with_entries, DaeSpec, Recover, Residual, SolveMethod, SolveSpec,
+};
 use crate::config::{increment_element, parse_duration, Control, LeafNode, Node, RunConfig};
 use crate::forcing::TrialHoldScope;
 use crate::leaf::{
@@ -1017,6 +1019,7 @@ impl<T: Scalar> Schedule<T> {
                     &id,
                     pb,
                     needs,
+                    path == "root",
                     self.restrict.as_deref(),
                     &mut self.static_patterns,
                 )?;
@@ -1112,6 +1115,7 @@ impl<T: Scalar> Schedule<T> {
                     ));
                 }
                 let ops = vec![op];
+                let entries = crate::algebraic::SolveEntries::new(ops.len());
                 // D217: a pointwise solve outside a subcycle's group may be
                 // evaluated on threads, a part of its cells each.
                 let team = self
@@ -1129,6 +1133,7 @@ impl<T: Scalar> Schedule<T> {
                     warm_initial: warm == "initial",
                     last_pass,
                     team,
+                    entries,
                 });
                 SNode::Solve {
                     id,
@@ -1779,7 +1784,7 @@ fn build_leaf<T: Scalar>(
     pb: &ToyProblem<T>,
     needs: Needs,
 ) -> Result<LeafSpec<T>, Error> {
-    build_leaf_at(l, id, pb, needs, None, &mut BTreeMap::new())
+    build_leaf_at(l, id, pb, needs, true, None, &mut BTreeMap::new())
 }
 
 /// [`build_leaf`] restricted, at a subcycle's group (D196), to the DOFs
@@ -1789,6 +1794,7 @@ fn build_leaf_at<T: Scalar>(
     id: &str,
     pb: &ToyProblem<T>,
     needs: Needs,
+    keep_end_value: bool,
     restrict: Option<&BTreeSet<usize>>,
     static_patterns: &mut StaticBlockPatterns,
 ) -> Result<LeafSpec<T>, Error> {
@@ -1973,7 +1979,7 @@ fn build_leaf_at<T: Scalar>(
     };
     let has_w = !(tab.family == Family::Theta && l.theta == Some(0.0));
     let in_w = |k: usize| has_w && imex_implicit.get(k).copied().unwrap_or(true);
-    let method = match tab.family {
+    let mut method = match tab.family {
         Family::ExplicitRk => {
             LeafMethod::Erk(ExplicitRk::from_tableau(tab).map_err(Error::Config)?)
         }
@@ -2335,6 +2341,14 @@ fn build_leaf_at<T: Scalar>(
     } else {
         None
     };
+    // D263 (spec/methods.md §3.3): only the root can have interior stops.
+    // A non-root Step or Accumulated leaf takes one step without an error
+    // estimate, so its endpoint has no consumer. Configure the method
+    // before scope_plan clones it for the unit leaves.
+    let end_value = keep_end_value || !matches!(dt_mode, DtMode::Step | DtMode::Accumulated);
+    if let (false, LeafMethod::Erk(m)) = (end_value, &mut method) {
+        m.drop_end_value();
+    }
     let scope = scope_plan(
         l,
         id,
@@ -2348,6 +2362,7 @@ fn build_leaf_at<T: Scalar>(
             static_pattern: &static_pattern,
             alg: &alg,
             method: &method,
+            ros_end_value: end_value,
             dt_mode,
             tol: &tol,
             controller: &controller,
@@ -2388,6 +2403,7 @@ fn build_leaf_at<T: Scalar>(
         static_pattern,
         alg,
         method,
+        ros_end_value: end_value,
         dt_mode,
         tol,
         controller,
@@ -2904,6 +2920,7 @@ struct ScopeInputs<'a, T: Scalar> {
     static_pattern: &'a Option<Arc<StaticBlockPattern>>,
     alg: &'a str,
     method: &'a LeafMethod,
+    ros_end_value: bool,
     dt_mode: DtMode,
     tol: &'a Tolerances,
     controller: &'a Option<Controller>,
@@ -3041,6 +3058,7 @@ fn scope_plan<T: Scalar>(
     let template = Template {
         alg: x.alg.to_string(),
         method: x.method.clone(),
+        ros_end_value: x.ros_end_value,
         dt_mode: x.dt_mode,
         abstol,
         // D213: a species is a state, so its cells are all left out or none.
@@ -5530,7 +5548,15 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                                 t: t0,
                                 team: None,
                             };
-                            crate::algebraic::replay_held(&r, &s.info, z, &pp, &held, &up)?
+                            crate::algebraic::replay_held_with_entries(
+                                &r,
+                                Some(&s.entries),
+                                &s.info,
+                                z,
+                                &pp,
+                                &held,
+                                &up,
+                            )?
                         } else {
                             z.clone()
                         };
@@ -5565,8 +5591,16 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                             t: t0,
                             team,
                         };
-                        let o = run_solve(
-                            &r, &s.info, params, &s.pnames, &s.method, &warm, &initial, id,
+                        let o = run_solve_with_entries(
+                            &r,
+                            Some(&s.entries),
+                            &s.info,
+                            params,
+                            &s.pnames,
+                            &s.method,
+                            &warm,
+                            &initial,
+                            id,
                         )?;
                         if !o.ok {
                             return Err(self.invocation_error(
