@@ -110,6 +110,11 @@ end
         s = ESI.PlanServer(plan)
         served = ESI.serve_run!(s, Dict{String, Any}("M.a" => [3, 5]))
         @test served.outputs == run.outputs
+        # With projection pushdown on, the initial state of a run with other
+        # defaults is built from the document, which the pass rewrites
+        # before it is flattened.
+        pd = ESI.PlanServer(plan; passes = "projection_pushdown=on")
+        @test ESI.serve_run!(pd, Dict{String, Any}("M.a" => [3, 5])).outputs == run.outputs
     end
 end
 

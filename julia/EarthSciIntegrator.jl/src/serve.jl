@@ -113,10 +113,12 @@ function initial_with_defaults(s::PlanServer, defaults::AbstractDict)
     if s.pp.forcing !== nothing && ic_reads(s.initial_flat, Set{String}(keys(s.pp.plan["forcing"])))
         return data_initial_state(file, s.pp.forcing, s.run.tspan, s.pp.layout, s.pp.builds)
     end
-    flat = EarthSciAST.flatten(file)
-    # Built as the plan's documents are (`build_plan_document`).
+    # Built as the plan's documents are (`build_plan_document`): from the
+    # document when projection pushdown is on, which rewrites a document
+    # before it is flattened.
+    input = get(s.pp.builds.switches, "projection_pushdown", false) ? file : EarthSciAST.flatten(file)
     prob = build_problem(
-        s.pp.builds, flat, s.run.tspan; fill = NaN, compiler = :native, program_build = true,
+        s.pp.builds, input, s.run.tspan; fill = NaN, compiler = :native, program_build = true,
         runtime_array_parameters = true, label = "initial state"
     )
     return initial_state_in_layout(prob.u0, prob.var_map, s.pp.layout) do n
