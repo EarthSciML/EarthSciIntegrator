@@ -3160,9 +3160,9 @@ data_problem(file::EarthSciAST.EsmFile, F::ForcingRuntime, tspan, builds::PassBu
     build_problem(builds, file, tspan; compiler = :native, providers = F.providers, label = "model data")
 
 """The initial state of [`data_problem`](@ref) of `file` (the first operator's derived document), in the canonical order of `L` (§8.4.5), built by the plan's `builds` (D249)."""
-function data_initial_state(file, F, tspan, L::DofLayout, builds::PassBuilds)
+function data_initial_state(file, F, tspan, L::DofLayout, builds::PassBuilds; fill = NaN)
     prob = try
-        build_problem(builds, file, tspan; fill = NaN, compiler = :native, providers = F.providers)
+        build_problem(builds, file, tspan; fill, compiler = :native, providers = F.providers)
     catch e
         e isa InterruptException && rethrow()
         throw(ConfigError("building a derived document with the model's data, for the initial state, failed: " * sprint(showerror, e)))

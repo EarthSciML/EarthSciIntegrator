@@ -92,9 +92,10 @@ right-hand-side document with those defaults, its `ic` equations evaluated
 with them (spec/operator-interface.md §8.2). When no `ic` equation reads one
 of them, directly or through the equations it reads, that is the loaded
 initial state, which the run's own states then replace; otherwise the
-document is built again with the defaults edited.
+document is built again with the defaults edited. Reject non-finite rebuilt
+values except unset placeholders and states explicitly supplied in `given`.
 """
-function initial_with_defaults(s::PlanServer, defaults::AbstractDict)
+function initial_with_defaults(s::PlanServer, defaults::AbstractDict, given)
     (isempty(defaults) || !ic_reads(s.initial_flat, Set{String}(keys(defaults)))) && return copy(s.u0)
     s.initial_json === nothing && (s.initial_json = JSON.parsefile(s.initial_path))
     doc = deepcopy(s.initial_json)
@@ -110,20 +111,32 @@ function initial_with_defaults(s::PlanServer, defaults::AbstractDict)
         (haskey(var, "default") || get(var, "type", "") in ("unknown", "state", "parameter")) && (var["default"] = value)
     end
     file = EarthSciAST.load_string(JSON.json(doc); base_path = dirname(abspath(s.initial_path)))
-    if s.pp.forcing !== nothing && ic_reads(s.initial_flat, Set{String}(keys(s.pp.plan["forcing"])))
-        return data_initial_state(file, s.pp.forcing, s.run.tspan, s.pp.layout, s.pp.builds)
+    # The builder writes this fill value only to unset slots after evaluating
+    # the initial conditions. Keep its bits distinct from a computed NaN.
+    unset = reinterpret(Float64, 0x7ff8000000000001)
+    layout = s.pp.layout
+    u = if s.pp.forcing !== nothing && ic_reads(s.initial_flat, Set{String}(keys(s.pp.plan["forcing"])))
+        data_initial_state(file, s.pp.forcing, s.run.tspan, layout, s.pp.builds; fill = unset)
+    else
+        # Projection pushdown rewrites the document before flattening.
+        input = get(s.pp.builds.switches, "projection_pushdown", false) ? file : EarthSciAST.flatten(file)
+        prob = build_problem(
+            s.pp.builds, input, s.run.tspan; fill = unset, compiler = :native, program_build = true,
+            runtime_array_parameters = true, label = "initial state"
+        )
+        initial_state_in_layout(prob.u0, prob.var_map, layout) do n
+            throw(ConfigError("$(basename(s.initial_path)) with the run's defaults has no state element $n"))
+        end
     end
-    # Built as the plan's documents are (`build_plan_document`): from the
-    # document when projection pushdown is on, which rewrites a document
-    # before it is flattened.
-    input = get(s.pp.builds.switches, "projection_pushdown", false) ? file : EarthSciAST.flatten(file)
-    prob = build_problem(
-        s.pp.builds, input, s.run.tspan; fill = NaN, compiler = :native, program_build = true,
-        runtime_array_parameters = true, label = "initial state"
-    )
-    return initial_state_in_layout(prob.u0, prob.var_map, s.pp.layout) do n
-        throw(ConfigError("$(basename(s.initial_path)) with the run's defaults has no state element $n"))
+    for (name, dofs) in s.dofs
+        haskey(given, name) && continue
+        for i in dofs
+            isfinite(u[i]) && continue
+            u[i] === unset || throw(ConfigError("non-finite initial value for $(layout.names[i])"))
+            u[i] = NaN
+        end
     end
+    return u
 end
 
 """
@@ -182,7 +195,7 @@ function serve_run!(s::PlanServer, values::AbstractDict)
     end
     defaults = merge(s.array_defaults, Dict{String, Any}(String(k) => v for (k, v) in values))
     t0 = time()
-    u = initial_with_defaults(s, defaults)
+    u = initial_with_defaults(s, defaults, given)
     s.initial_seconds = time() - t0
     for (name, x) in given
         u[s.dofs[name]] = x

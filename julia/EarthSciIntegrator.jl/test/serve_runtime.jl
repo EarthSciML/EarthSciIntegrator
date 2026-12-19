@@ -150,9 +150,8 @@ end
                     "equations" => [
                         Dict(
                             "lhs" => Dict("op" => "ic", "args" => ["x"]),
-                            # sqrt(scale) (1 + asin(scale - |scale|)): `asin` below -1 throws
-                            # in Julia (binding-defined, esm-spec §4.2), and a negative scale
-                            # takes it there; `sqrt` of a negative number would be NaN.
+                            # At scale = -1, asin throws. At scale = -0.25,
+                            # asin is defined and sqrt returns NaN.
                             "rhs" => Dict(
                                 "op" => "*", "args" => [
                                     Dict("op" => "sqrt", "args" => ["scale"]),
@@ -199,9 +198,11 @@ end
         summary = ESI.pass_summary(s.pp)
         @test summary.builds == builds + length(pending)
         @test only(r for r in summary.passes if r.name == "interning" && r.backend === :native).builds == 0
+        @test_throws "non-finite initial value for M.x" ESI.serve_run!(s, Dict{String, Any}("M.scale" => -0.25, "M.tab" => 2 .* tab))
         @test ESI.serve_run!(s, Dict("M.scale" => 4.0)).u == [22.0]
         @test isempty(s.pp.pending_baked_defaults)
         @test s.array_defaults["M.tab"] == tab
+        @test ESI.serve_run!(s, Dict("M.scale" => -0.25, "M.x" => 7.0)).u == [5.75]
         # Reusing the caller's nested buffers must not change the retained
         # array, which both initialization and the RHS read on the next run.
         tab[1][1] = 99
