@@ -1,14 +1,13 @@
 # Runs of a loaded plan with other defaults (spec/operator-interface.md §8.2,
-# D218): the plan is loaded once, every array parameter read from the
-# parameter vector, and each run takes its own initial states, scalar
-# parameters and array parameters.
+# D218): the plan is loaded once, and each run takes its own initial states,
+# scalar parameters and array parameters.
 
 """
     PlanServer
 
 A plan loaded once for runs with other defaults (D218,
-[`serve_plan`](@ref)): its run, its problem, the parameter vector with the
-array parameters set so far, and what the initial state of a run with other
+[`serve_plan`](@ref)): its run, its problem with the versioned array store,
+the parameter vector, and what the initial state of a run with other
 defaults is recomputed from (the first operator's right-hand-side
 document, spec/operator-interface.md §8.2).
 """
@@ -30,8 +29,11 @@ end
     PlanServer(dir; threads = 1, model = nothing, cache_root = nothing, url_overrides = Dict(), passes = nothing) -> PlanServer
 
 Load the plan in `dir` with every array parameter a derived document reads
-in the parameter vector ([`build_plan_run`](@ref) with `array_parameters`), for
-[`serve_run!`](@ref). `passes` is [`plan_problem`](@ref)'s: the initial states of
+in run-time slots ([`build_plan_run`](@ref) with `array_parameters`), for
+[`serve_run!`](@ref). They are held apart from the parameter vector, which
+holds the scalars (and the elements of an array an increment feeds), in the
+plan's array store, versioned, as the Rust runtime holds them.
+`passes` is [`plan_problem`](@ref)'s: the initial states of
 later runs are built with the same switches (D249).
 """
 function PlanServer(
@@ -144,6 +146,7 @@ function serve_run!(s::PlanServer, values::AbstractDict)
     run = s.run
     p = copy(s.p)
     arrays = Dict{String, Tuple{UnitRange{Int}, Vector{Float64}, Any}}()
+    stored = Dict{String, Tuple{Vector{Float64}, Any}}()
     given = Dict{String, Vector{Float64}}()
     for (name, value) in values
         name = String(name)
@@ -173,11 +176,17 @@ function serve_run!(s::PlanServer, values::AbstractDict)
         else
             extents = get(s.pp.array_extents, name, nothing)
             extents === nothing && throw(ConfigError("$name is no state, scalar parameter or array parameter a document reads"))
-            r = increment_range(s.pp.prob.pnames, name, length(x))
-            r === nothing && throw(ConfigError("$name: $(length(x)) values for an array parameter of another size"))
+            a = get(s.pp.arrays, name, nothing)
+            r = a === nothing ? increment_range(s.pp.prob.pnames, name, length(x)) : nothing
+            (a === nothing ? r === nothing : length(x) != length(a.values)) &&
+                throw(ConfigError("$name: $(length(x)) values for an array parameter of another size"))
             shape == extents || throw(ConfigError("$name: expected shape $extents, got $shape"))
-            p[r] = x
-            arrays[name] = (r, x, deepcopy(value))
+            if a === nothing
+                p[r] = x
+                arrays[name] = (r, x, deepcopy(value))
+            else
+                stored[name] = (x, deepcopy(value))
+            end
         end
     end
     defaults = merge(s.array_defaults, Dict{String, Any}(String(k) => v for (k, v) in values))
@@ -187,13 +196,42 @@ function serve_run!(s::PlanServer, values::AbstractDict)
     for (name, x) in given
         u[s.dofs[name]] = x
     end
-    # A held operator's held values at the run's start (§5.4.1).
-    for op in values_of_held(s.pp.prob)
-        op.held.initial = held_values(op.held, u, p, run.tspan[1])
+    # The stored arrays take the request's values for the held values below
+    # and the run; they are given back their own if initialization fails.
+    before = Dict{String, Tuple{Vector{Float64}, UInt64}}(n => (s.pp.arrays[n].values, s.pp.arrays[n].version) for n in keys(stored))
+    arrays_changed = false
+    try
+        for (name, (x, _)) in stored
+            arrays_changed |= set_array!(s.pp.arrays[name], x)
+        end
+        # A held operator's held values at the run's start (§5.4.1).
+        for op in values_of_held(s.pp.prob)
+            op.held.initial = held_values(op.held, u, p, run.tspan[1])
+        end
+    catch
+        for (name, (vals, version)) in before
+            a = s.pp.arrays[name]
+            a.values, a.version = vals, version
+        end
+        rethrow()
+    end
+    if arrays_changed
+        # Stored arrays are outside the band cache's parameter key. Reset
+        # the shared caches and their group-thread entries between runs.
+        for op in Base.values(s.pp.prob.operators)
+            op isa PlannedOperator || continue
+            op.cache.valid = false
+            for cache in op.cache.threads
+                cache.valid = false
+            end
+        end
     end
     # Retain array overrides only after initialization succeeds.
     for (name, (r, x, value)) in arrays
         s.p[r] = x
+        s.array_defaults[name] = value
+    end
+    for (name, (_, value)) in stored
         s.array_defaults[name] = value
     end
     run.u0 = u

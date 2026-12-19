@@ -134,6 +134,58 @@ end
     end
 end
 
+@testset "Served array changes refresh a bound Rosenbrock leaf's Jacobian" begin
+    ESI = EarthSciIntegrator
+    fixture = joinpath(PFIX, "array_product")
+    mktempdir() do dir
+        cp(joinpath(fixture, "model.esm"), joinpath(dir, "model.esm"))
+        config = JSON.parsefile(joinpath(fixture, "named.run.json"))
+        config["time"]["end"] = 1
+        config["schedule"]["dt"] = "step"
+        config["schedule"]["bind_dt"] = Dict("Box.e" => "leaf")
+        config["schedule"]["linsolve"] = "dense_lu"
+        rc = joinpath(dir, "run.json")
+        write(rc, JSON.json(config))
+        plan = joinpath(dir, "plan")
+        ESI.write_plan(ESI.plan(rc), plan)
+        server = ESI.PlanServer(plan)
+        ESI.serve_run!(server, Dict("Box.k" => [0.1, 0.2, 0.3]))
+        changed = Dict("Box.k" => [0.6, 0.7, 0.8])
+        reused = ESI.serve_run!(server, changed)
+        fresh = ESI.serve_run!(ESI.PlanServer(plan), changed)
+        @test reused.u == fresh.u
+    end
+end
+
+@testset "Served solves read updated array bounds and scales" begin
+    ESI = EarthSciIntegrator
+    fixture = joinpath(PFIX, "box_scaled")
+    mktempdir() do dir
+        model = JSON.parsefile(joinpath(fixture, "model.esm"))
+        box = model["models"]["Box"]
+        box["variables"]["z"]["ub"] = "b"
+        box["variables"]["b"]["default"] = [0.125, 0.25]
+        # The residual stays negative at both upper bounds in both requests.
+        box["equations"][1]["rhs"] = 1.0
+        write(joinpath(dir, "model.esm"), JSON.json(model))
+        config = JSON.parsefile(joinpath(fixture, "recover_method.run.json"))
+        config["schedule"]["method"] = Dict("newton" => Dict(), "scale" => Dict("Box.z" => "Box.b"))
+        rc = joinpath(dir, "run.json")
+        write(rc, JSON.json(config))
+        plan = joinpath(dir, "plan")
+        ESI.write_plan(ESI.plan(rc), plan)
+        server = ESI.PlanServer(plan)
+        @test haskey(server.pp.arrays, "Box.b")
+        z = ESI.layout_dofs(server.pp, ["Box.z"])
+        for bounds in ([0.125, 0.25], [0.25, 0.125])
+            run = ESI.serve_run!(server, Dict("Box.b" => bounds))
+            @test run.u[z] == bounds
+        end
+        # A zero upper bound is valid, but a zero scale fails the solve.
+        @test_throws "not positive and finite" ESI.serve_run!(server, Dict("Box.b" => [0.0, 0.125]))
+    end
+end
+
 @testset "Array overrides are validated before they are retained" begin
     ESI = EarthSciIntegrator
     mktempdir() do dir

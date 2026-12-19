@@ -91,6 +91,32 @@ using Test
     @test recovers(r1) == recovers(r0)
     @test r1.outputs == r0.outputs
 
+    @testset "invariant reads served array overrides" begin
+        served = deepcopy(model)
+        equations = served["models"]["Box"]["equations"]
+        equations[2]["rhs"] = faq(op("+", ix("x"), ix("b")))
+        equations[4] = Dict("lhs" => faq(op("-", ix("z"), ix("q"))), "rhs" => 0.0)
+        mktempdir() do dir
+            write(joinpath(dir, "model.esm"), JSON.json(served))
+            cfg = config(Dict("newton" => Dict()))
+            cfg["passes"] = Dict("solve_invariants" => true)
+            rc = joinpath(dir, "case.run.json")
+            write(rc, JSON.json(cfg))
+            out = joinpath(dir, "plan")
+            MP.write_plan(MP.plan(rc), out)
+            server = MP.PlanServer(out)
+            @test haskey(server.pp.arrays, "Box.b")
+            @test only(values(server.pp.invariants)).names == ["Box.q"]
+            x = MP.layout_dofs(server.pp, ["Box.x"])
+            z = MP.layout_dofs(server.pp, ["Box.z"])
+            for b in ([1.0, 2.0, 3.0, 4.0], [4.0, 3.0, 2.0, 1.0])
+                run = MP.serve_run!(server, Dict("Box.b" => b))
+                @test run.u[z] ≈ run.u[x] + b
+            end
+            @test only(values(server.pp.invariants)).evaluations == 8
+        end
+    end
+
     @testset "opt-in default" begin
         k, _, n = only(both(config(Dict("newton" => Dict())); switches = (nothing,)))
         @test k === nothing && n == 0
