@@ -1458,6 +1458,9 @@ fn lockstep_nodes_match_groups_alone() {
         }
         if case.ends_with("_invariant") {
             invariant_saturation(&path);
+            let mut rc: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            rc["passes"] = json!({"solve_invariants": true});
+            std::fs::write(&path, serde_json::to_vec(&rc).unwrap()).unwrap();
         }
         let (alone, spec) = try_run_batches(
             &path,
@@ -1468,13 +1471,12 @@ fn lockstep_nodes_match_groups_alone() {
         );
         let alone = alone.unwrap_or_else(|e| panic!("{case}: {e}"));
         if case.ends_with("_invariant") {
-            // D251: the saturation point is the solve's invariant observed.
+            // D251 leaves observeds inline in grouped solves even with the pass enabled.
             let dir = scratch(&["nodes", case, "alone"]);
             let plan: Value =
                 serde_json::from_slice(&std::fs::read(dir.join("plan.json")).unwrap()).unwrap();
-            assert_eq!(
-                plan["operators"]["salt"]["invariant"],
-                json!(["Salt.Kt"]),
+            assert!(
+                plan["operators"]["salt"].get("invariant").is_none(),
                 "{case}"
             );
         }

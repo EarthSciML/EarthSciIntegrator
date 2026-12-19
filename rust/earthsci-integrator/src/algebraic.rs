@@ -1368,6 +1368,15 @@ impl<T: Scalar> Residual<'_, T> {
         x
     }
 
+    fn enter_invariants(
+        &self,
+        z: &[f64],
+        p: &[f64],
+    ) -> Result<Option<crate::planned::InvariantGuard>, Error> {
+        crate::planned::enter_invariants(self.ops, || (self.state(z), self.state_f64(z)), p, self.t)
+            .map_err(|e| Error::Run(format!("solve: the invariant documents: {e}")))
+    }
+
     /// `G(z)` (§15.1).
     pub fn g(&self, z: &[f64], p: &[f64]) -> Vec<f64> {
         let x = self.state(z);
@@ -2768,9 +2777,7 @@ pub fn run_solve<T: Scalar>(
     let mut evals = Evals::default();
     // D251: the invariant observeds of the operators' documents, once per
     // invocation, at the state the invocation holds.
-    let _invariants =
-        crate::planned::enter_invariants(r.ops, &r.state(warm), &r.state_f64(warm), p, r.t)
-            .map_err(|e| Error::Run(format!("solve: the invariant documents: {e}")))?;
+    let _invariants = r.enter_invariants(warm, p)?;
     let bounds = |pv: &[f64], evals: &mut Evals| -> Result<BoxScale, Error> {
         let obs: Observed = match &info.frozen {
             Some(Frozen(f)) => {
@@ -3385,6 +3392,7 @@ pub fn replay_held<T: Scalar>(
     held: &[bool],
     up: &[bool],
 ) -> Result<Vec<f64>, Error> {
+    let _invariants = r.enter_invariants(z0, p)?;
     let obs = info.observed(&r.state_f64(z0), p, r.t)?;
     let (l, h) = info.values(p, &obs);
     let mut z = z0.to_vec();

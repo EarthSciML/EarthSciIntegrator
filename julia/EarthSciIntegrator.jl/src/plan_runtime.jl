@@ -88,9 +88,11 @@ mutable struct InvariantDoc
     names::Vector{String}
     index::Dict{String, Int}
     F::Any
+    forcing::Union{Nothing, ForcingRuntime}
+    fs::EpochSetRef
     evaluations::Int
 end
-InvariantDoc(op, names) = InvariantDoc(String(op), String.(names), Dict(String(x) => i for (i, x) in enumerate(names)), nothing, 0)
+InvariantDoc(op, names) = InvariantDoc(String(op), String.(names), Dict(String(x) => i for (i, x) in enumerate(names)), nothing, nothing, EpochSetRef(), 0)
 # The plan's invariant documents by operator, while the plan loads.
 current_invariant_docs() = get(task_local_storage(), :esi_invariant_docs, nothing)
 is_invariant(name) = (d = current_invariant_docs(); d !== nothing && any(inv -> haskey(inv.index, name), values(d)))
@@ -2269,12 +2271,20 @@ function plan_problem(
         for n in names, d in alldocs(n)
             check_slots(n, d, false)
         end
+        for (n, d) in invariant_docs
+            check_slots(n, d, true)
+        end
         for ((n, _), d) in observed
             check_slots(n, d, true)
         end
         state_doc === nothing || check_slots("state", state_doc, true)
         root = cache_root === nothing ? joinpath(dir, "data-cache") : String(cache_root)
         F = forcing_runtime(mfile, plan, tspan, sort!(collect(readers)); cache_root = root, url_overrides, flat = mflat)
+        for (n, d) in invariant_docs
+            if any(s -> haskey(F.records, s.name), EarthSciAST.forcing_slots(d.prog))
+                invs[n].forcing = F
+            end
+        end
     end
     # The switching surfaces (spec/methods.md §16.1, §16.2): the comparison
     # sites of each term operator's right-hand-side document, operators in

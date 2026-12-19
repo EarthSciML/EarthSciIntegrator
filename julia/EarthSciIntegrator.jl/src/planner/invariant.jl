@@ -21,23 +21,24 @@ const INVARIANT_READERS = ("residual", "frozen_residual")
 
 """
 Whether the pass runs for the run config `config`: its switch
-`passes.solve_invariants` is not `false` (spec/run-config.md §7.6), and it
+`passes.solve_invariants` is `true` (spec/run-config.md §7.6), and it
 has no `adjoint`.
 """
 function invariant_enabled(config::AbstractDict)
     passes = get(config, "passes", nothing)
-    switch = passes isa AbstractDict ? get(passes, "solve_invariants", true) : true
-    return switch !== false && !haskey(config, "adjoint")
+    switch = passes isa AbstractDict ? get(passes, "solve_invariants", false) : false
+    return switch === true && !haskey(config, "adjoint")
 end
 
 """
 The algebraic operators the pass applies to (§6.13): those `solve` nodes of
-the resolved schedule name and no `coupled` node does, each with the
-parameters a `scale_param` action of one of their nodes names.
+the resolved schedule name outside grouped subcycles and which have no
+grouped or coupled use. Records the parameters named by their
+`scale_param` recovery actions.
 """
 function solved_operators(schedule)
     solved = Dict{String, Set{String}}()
-    coupled = Set{String}()
+    excluded = Set{String}()
     function scale_params!(out, v)
         if v isa AbstractDict
             for (k, x) in v
@@ -49,23 +50,29 @@ function solved_operators(schedule)
         end
         return out
     end
-    function walk(v)
+    function walk(v, grouped)
         if v isa AbstractDict
+            grouped = grouped || (haskey(v, "subcycle") && (haskey(v, "group") || haskey(v, "tolerance")))
             op = get(v, "solve", nothing)
             if op isa AbstractString
-                scale_params!(get!(solved, String(op), Set{String}()), get(v, "method", nothing))
+                # Readers can reach other groups, and each forcing slot holds a full grid.
+                if grouped
+                    push!(excluded, String(op))
+                else
+                    scale_params!(get!(solved, String(op), Set{String}()), get(v, "method", nothing))
+                end
             end
             c = get(v, "coupled", nothing)
-            c isa AbstractString && push!(coupled, String(c))
-            c isa AbstractVector && union!(coupled, String[String(x) for x in c if x isa AbstractString])
-            foreach(walk, values(v))
+            c isa AbstractString && push!(excluded, String(c))
+            c isa AbstractVector && union!(excluded, String[String(x) for x in c if x isa AbstractString])
+            foreach(x -> walk(x, grouped), values(v))
         elseif v isa AbstractVector
-            foreach(walk, v)
+            foreach(x -> walk(x, grouped), v)
         end
         return nothing
     end
-    walk(schedule)
-    for o in coupled
+    walk(schedule, false)
+    for o in excluded
         delete!(solved, o)
     end
     return solved

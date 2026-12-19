@@ -38,48 +38,55 @@ pub const SWITCH: &str = "/passes/solve_invariants";
 /// them.
 pub const READERS: [&str; 2] = ["residual", "frozen_residual"];
 
-/// Whether the pass runs for this run config: the switch is not `false`,
+/// Whether the pass runs for this run config: the switch is `true`,
 /// and the run config has no `adjoint` (a solve's adjoint differentiates
 /// its residual with respect to the states it holds, through the
 /// observeds that read them).
 pub fn enabled(run_config: &Value) -> bool {
-    run_config.pointer(SWITCH) != Some(&Value::Bool(false)) && run_config.get("adjoint").is_none()
+    run_config.pointer(SWITCH) == Some(&Value::Bool(true)) && run_config.get("adjoint").is_none()
 }
 
 /// The algebraic operators the pass applies to (§6.13): those `solve`
-/// nodes of the resolved schedule `schedule` name and no `coupled` node
-/// does, with every parameter a `scale_param` action of one of their nodes
-/// names.
+/// nodes of the resolved schedule `schedule` name outside grouped
+/// subcycles and which have no grouped or coupled use. Records the
+/// parameters named by their `scale_param` recovery actions.
 pub fn solved_operators(schedule: &Value) -> BTreeMap<String, BTreeSet<String>> {
     fn walk(
         v: &Value,
         solved: &mut BTreeMap<String, BTreeSet<String>>,
-        coupled: &mut BTreeSet<String>,
+        excluded: &mut BTreeSet<String>,
+        grouped: bool,
     ) {
         match v {
             Value::Object(m) => {
+                let grouped = grouped
+                    || (m.contains_key("subcycle")
+                        && (m.contains_key("group") || m.contains_key("tolerance")));
                 if let Some(op) = m.get("solve").and_then(Value::as_str) {
-                    let scaled = solved.entry(op.to_string()).or_default();
-                    let mut params = BTreeSet::new();
-                    scale_params(m.get("method").unwrap_or(&Value::Null), &mut params);
-                    scaled.extend(params);
+                    // Readers can reach other groups, and each forcing slot holds a full grid.
+                    if grouped {
+                        excluded.insert(op.to_string());
+                    } else {
+                        let scaled = solved.entry(op.to_string()).or_default();
+                        scale_params(m.get("method").unwrap_or(&Value::Null), scaled);
+                    }
                 }
                 if let Some(c) = m.get("coupled") {
                     match c {
                         Value::String(s) => {
-                            coupled.insert(s.clone());
+                            excluded.insert(s.clone());
                         }
                         Value::Array(a) => {
-                            coupled.extend(a.iter().filter_map(Value::as_str).map(str::to_string))
+                            excluded.extend(a.iter().filter_map(Value::as_str).map(str::to_string))
                         }
                         _ => {}
                     }
                 }
                 for x in m.values() {
-                    walk(x, solved, coupled);
+                    walk(x, solved, excluded, grouped);
                 }
             }
-            Value::Array(a) => a.iter().for_each(|x| walk(x, solved, coupled)),
+            Value::Array(a) => a.iter().for_each(|x| walk(x, solved, excluded, grouped)),
             _ => {}
         }
     }
@@ -98,9 +105,9 @@ pub fn solved_operators(schedule: &Value) -> BTreeMap<String, BTreeSet<String>> 
         }
     }
     let mut solved = BTreeMap::new();
-    let mut coupled = BTreeSet::new();
-    walk(schedule, &mut solved, &mut coupled);
-    solved.retain(|op, _| !coupled.contains(op));
+    let mut excluded = BTreeSet::new();
+    walk(schedule, &mut solved, &mut excluded, false);
+    solved.retain(|op, _| !excluded.contains(op));
     solved
 }
 

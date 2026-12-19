@@ -861,8 +861,7 @@ impl InvariantScope {
 /// they do not read either.
 pub(crate) fn enter_invariants<T: Scalar>(
     ops: &[Arc<dyn crate::operator::Operator<T>>],
-    x: &[T],
-    x64: &[f64],
+    state: impl FnOnce() -> (Vec<T>, Vec<f64>),
     p: &[f64],
     t: f64,
 ) -> Result<Option<InvariantGuard>, String> {
@@ -874,7 +873,11 @@ pub(crate) fn enter_invariants<T: Scalar>(
                 .and_then(|o| o.invariant.as_ref())
         })
         .collect();
-    let guard = enter_invariant_docs(&invs, x, x64, p, t)?;
+    if invs.is_empty() {
+        return Ok(None);
+    }
+    let (x, x64) = state();
+    let guard = enter_invariant_docs(&invs, &x, &x64, p, t)?;
     for inv in invs {
         inv.evaluations
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);

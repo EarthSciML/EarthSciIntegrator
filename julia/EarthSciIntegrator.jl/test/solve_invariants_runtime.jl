@@ -53,22 +53,24 @@ using Test
             ]
         )
     )
-    function both(cfg)
-        return map((true, false)) do on
+    function both(cfg, doc = model; switches = (true, false), operator = "eq")
+        return map(switches) do on
             dir = mktempdir()
-            write(joinpath(dir, "model.esm"), JSON.json(model))
+            write(joinpath(dir, "model.esm"), JSON.json(doc))
             c = deepcopy(cfg)
-            c["passes"] = Dict("solve_invariants" => on)
+            on === nothing || (c["passes"] = Dict("solve_invariants" => on))
             write(joinpath(dir, "case.run.json"), JSON.json(c))
             out = joinpath(dir, "plan")
             MP.write_plan(MP.plan(joinpath(dir, "case.run.json")), out)
-            run, pp = MP.build_plan_run(out)
+            run, pp = MP.build_plan_run(out; model = joinpath(dir, "model.esm"))
             MP.forward!(run; history = true)
             invs = [inv for inv in values(something(pp.invariants, Dict()))]
-            (get(JSON.parsefile(joinpath(out, "plan.json"))["operators"]["eq"], "invariant", nothing), run, sum((i.evaluations for i in invs); init = 0))
+            (get(JSON.parsefile(joinpath(out, "plan.json"))["operators"][operator], "invariant", nothing), run, sum((i.evaluations for i in invs); init = 0))
         end
     end
-    recovers(run) = [r.recover for r in run.tape.records if r isa MP.SolveRecord]
+    solves(run) = [r for r in run.tape.records if r isa MP.SolveRecord]
+    recovers(run) = [r.recover for r in solves(run)]
+    roots(run) = [r.z for r in solves(run)]
     (k1, r1, n1), (k0, r0, n0) = both(config(Dict("newton" => Dict(), "converged" => Dict("residual" => 1.0e-13), "maxiter" => 50)))
     @test k1 == ["Box.q", "Box.s"] && k0 === nothing
     @test r1.outputs == r0.outputs
@@ -86,4 +88,69 @@ using Test
     @test any(r -> "method" in r, recovers(r1))
     @test recovers(r1) == recovers(r0)
     @test r1.outputs == r0.outputs
+
+    @testset "opt-in default" begin
+        k, _, n = only(both(config(Dict("newton" => Dict())); switches = (nothing,)))
+        @test k === nothing && n == 0
+    end
+
+    @testset "grouped solve reads another cell's observed" begin
+        grouped = deepcopy(model)
+        grouped["models"]["Box"]["equations"][4] =
+            Dict("lhs" => faq(op("-", ix("z"), op("index", "q", 1))), "rhs" => 0.0)
+        cfg = config(Dict("newton" => Dict()))
+        seq = cfg["schedule"]["sequence"]
+        seq[2] = Dict("subcycle" => seq[2], "group" => ["k"], "limits" => [Dict("max" => 0.25)])
+        (k, run, n), (_, baseline, _) = both(cfg, grouped)
+        @test k === nothing && n == 0
+        @test !isempty(roots(run)) && roots(run) == roots(baseline)
+    end
+
+    @testset "frozen replay of an invariant bound" begin
+        fixture = joinpath(REPO, "tests", "conformance", "plans", "fixtures", "box_state_bound")
+        bounded = JSON.parsefile(joinpath(fixture, "model.esm"))
+        decay = only(e for e in bounded["models"]["Box"]["equations"] if e["lhs"] isa AbstractDict && get(e["lhs"], "op", nothing) == "D")
+        decay["rhs"] = op("*", -0.5, "x")
+        cfg = JSON.parsefile(joinpath(fixture, "state_bound.run.json"))
+        (k, run, _), (_, baseline, _) = both(cfg, bounded; operator = "box")
+        @test k == ["Box.zcap"]
+        u = copy(run.u0)
+        x = only(findall(==(1.0), u)) # Only x starts at one.
+        u[x] = 2.0
+        MP.with_tight_newton() do
+            reference = first(MP.replay(baseline, u))
+            @test 0.5 in reference
+            @test first(MP.replay(run, u)) == reference
+        end
+    end
+
+    @testset "invariant reads the current data epoch" begin
+        toys = joinpath(REPO, "tests", "conformance", "toys")
+        source = JSON.parsefile(joinpath(toys, "data_decay.esm"))
+        fed = deepcopy(model)
+        fed["domain"] = source["domain"]
+        fed["data_sources"] = Dict("Rate" => source["data_sources"]["Rate"])
+        rate = fed["data_sources"]["Rate"]["source"]
+        rate["url_template"] = joinpath(toys, rate["url_template"])
+        fed["index_sets"]["k"]["size"] = 3
+        fed["solver"]["time_span"] = Dict("start" => 79200, "end" => 86400)
+        box = fed["models"]["Box"]
+        box["variables"] = Dict{String, Any}(box["variables"])
+        for n in ("b", "c", "s", "cap")
+            delete!(box["variables"], n)
+        end
+        field = source["models"]["Decay"]["variables"]["F_k"]
+        field["shape"] = ["k"]
+        box["variables"]["temperature"] = field
+        box["equations"][1]["rhs"] = faq(op("*", -0.00005, ix("x")))
+        box["equations"][2]["rhs"] = faq(op("+", ix("x"), op("*", 1000, ix("temperature"))))
+        deleteat!(box["equations"], 3)
+        box["equations"][3] = Dict("lhs" => faq(op("-", ix("z"), ix("q"))), "rhs" => 0.0)
+        cfg = config(Dict("newton" => Dict()))
+        cfg["step"] = Dict("dt" => 3600, "hit" => ["forcing_refresh"])
+        (k, run, n), (_, baseline, _) = both(cfg, fed)
+        @test k == ["Box.q"] && n == 2
+        @test roots(run) == roots(baseline)
+        @test length(unique(roots(run))) == 2
+    end
 end

@@ -145,6 +145,80 @@ fn newton_reads_invariant_observeds() {
     assert_eq!(runs[1].2, 0);
 }
 
+/// Every group reads q from the first cell, which the subcycle never writes.
+#[test]
+fn grouped_solve_reads_another_cells_observed() {
+    let mut m = model();
+    m["models"]["Box"]["equations"][3] = json!({
+        "lhs": faq(json!({"op": "-", "args": [ix("z"), {"op": "index", "args": ["q", 1]}]})),
+        "rhs": 0.0
+    });
+    let mut cfg = config(json!({"newton": {}, "converged": {"residual": 1e-13}}));
+    let solve = cfg["schedule"]["sequence"][1].take();
+    cfg["schedule"]["sequence"][1] = json!({
+        "subcycle": solve, "group": ["k"], "limits": [{"max": 0.25}]
+    });
+    let runs = both("grouped_nonlocal", &m, &cfg);
+    assert!(runs[0].0.get("invariant").is_none());
+    assert_eq!(runs[0].2, 0);
+    assert_eq!(runs[0].1.final_state(), runs[1].1.final_state());
+    let zs: Vec<_> = runs[0]
+        .1
+        .tape
+        .records
+        .iter()
+        .filter_map(|r| match r {
+            TapeRecord::Solve { z, .. } => Some(z[0]),
+            _ => None,
+        })
+        .take(3)
+        .collect();
+    assert_eq!(zs, vec![(0.1_f64 * 0.875).exp() * 1.25; 3]);
+}
+
+/// The bounds evaluated during frozen replay read the perturbed held state.
+#[test]
+fn frozen_replay_recomputes_invariant_bound() {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/conformance/plans/fixtures/box_state_bound");
+    let models = fixture.join("model.esm");
+    let mut m: Value = serde_json::from_slice(&std::fs::read(models).unwrap()).unwrap();
+    // Preserve part of the perturbation in x through the Euler step.
+    let equations = m["models"]["Box"]["equations"].as_array_mut().unwrap();
+    let decay = equations
+        .iter_mut()
+        .find(|eq| eq["lhs"]["op"] == "D" && eq["lhs"]["args"][0] == "x")
+        .unwrap();
+    decay["rhs"] = json!({"op": "*", "args": [-0.5, "x"]});
+    let mut cfg: Value =
+        serde_json::from_slice(&std::fs::read(fixture.join("state_bound.run.json")).unwrap())
+            .unwrap();
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("invariant_bound_replay");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("model.esm"), serde_json::to_vec(&m).unwrap()).unwrap();
+    cfg["passes"] = json!({"solve_invariants": true});
+    let config = dir.join("case.run.json");
+    std::fs::write(&config, serde_json::to_vec(&cfg).unwrap()).unwrap();
+    let out = dir.join("plan");
+    plan(&config, &Options::default(), &AstDiffBands)
+        .and_then(|p| p.write(&out))
+        .unwrap();
+    let lp = load_plan_with::<f64>(&out, &DataOptions::default()).unwrap();
+    let spec = RunSpec::with_problem(lp.problem, &lp.run_config, lp.tspan, None).unwrap();
+    let p = &spec.problem.p;
+    let mut u = spec.u0();
+    let forward = spec.forward_with_history(&u, p).unwrap();
+    let z = spec.problem.algebraic["box"].dofs[0];
+    assert_eq!(forward.final_state()[z], 0.375);
+    // This fixture has only x and the two unknowns z.
+    let x = (0..u.len())
+        .find(|i| !spec.problem.algebraic["box"].dofs.contains(i))
+        .unwrap();
+    u[x] = 2.0;
+    let replay = spec.replay_frozen(&u, p, &forward.tape).unwrap();
+    assert_eq!(replay.final_state()[z], 0.5);
+}
+
 /// A recovery that scales `cap` fires: `Box.s` reads it and is not
 /// invariant, `Box.q` is; the bits and the recoveries are the plan's
 /// without the pass.
