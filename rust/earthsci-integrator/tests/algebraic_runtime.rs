@@ -1952,6 +1952,77 @@ fn section_blocks_converge_on_their_own() {
     }
 }
 
+#[test]
+fn section_blocks_with_restricted_jacobian() {
+    let config = variant_config(
+        "section_blocks",
+        "newton_block",
+        "section_blocks_restricted",
+        |model, config| {
+            let phase = &mut model["models"]["Phase"];
+            phase["variables"]["T1"]["type"] = json!("unknown");
+            // Cell 1, section 1 starts at equilibrium after the leaf doubles
+            // T1, so Newton can omit that block from its first Jacobian call.
+            phase["variables"]["T1"]["default"][0][0] = json!(1.0);
+            let total = json!({"op": "index", "args": ["T1", "c", "q"]});
+            let mut rate = phase["equations"][0]["lhs"].clone();
+            rate["expr"] = total.clone();
+            let mut lhs = rate.clone();
+            lhs["expr"] = json!({"op": "D", "args": [total], "wrt": "t"});
+            phase["equations"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"lhs": lhs, "rhs": rate}));
+            config["operators"] = json!({
+                "phase": {"select": {"variables": ["Phase.w", "Phase.s"]}},
+                "totals": {"select": {"terms": ["Phase"]}}
+            });
+            let solve = config["schedule"].take();
+            config["schedule"] = json!({"sequence": [
+                {"leaf": "totals", "alg": "ForwardEuler", "dt": "step"},
+                solve
+            ]});
+        },
+    );
+    let dir = config.with_file_name("plan");
+    let lp = plan_config(&config, &dir);
+    assert!(dir.join("derived/phase.split_jacobian.esm").is_file());
+
+    let dofs = lp.state_dofs;
+    let mut spec =
+        RunSpec::<f64>::with_problem(lp.problem, &lp.run_config, lp.tspan, None).unwrap();
+    let info = &spec.schedule.solves[0].info;
+    let blocks = info.blocks.as_ref().unwrap();
+    assert_eq!(blocks.len(), 8);
+    assert!(blocks.iter().all(|b| b.len() == 3));
+    let cells = info.block_cells.as_ref().unwrap();
+    assert_eq!(&*cells.sets, &["cell", "sec"]);
+    assert!(cells.evaluable);
+
+    let mut u0 = spec.u0();
+    for &dof in &dofs["Phase.T1"] {
+        u0[dof] *= 0.5;
+    }
+    let scoped = spec.forward(&u0, &spec.problem.p).unwrap();
+    // Keep per-block Newton enabled and change only the document evaluation.
+    spec.schedule.solves[0]
+        .info
+        .block_cells
+        .as_mut()
+        .unwrap()
+        .evaluable = false;
+    let whole = spec.forward(&u0, &spec.problem.p).unwrap();
+
+    let (w, mut s) = section_blocks_solution();
+    s[0] = 0.0;
+    for (field, expected) in [("Phase.w", w), ("Phase.s", s)] {
+        let scoped = at_end(&scoped, &dofs, field);
+        let whole = at_end(&whole, &dofs, field);
+        assert!(close(&scoped, &expected, 1e-10), "{field}: {scoped:?}");
+        assert_eq!(scoped, whole, "{field}");
+    }
+}
+
 /// A scaled held row can belong to a block already inside the unscaled
 /// tolerance. A branch condition can instead tie two diagonal rows together.
 #[test]
