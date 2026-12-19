@@ -1023,6 +1023,10 @@ struct PlannedOperator{R <: PlanDocument, J <: Union{Nothing, PlanDocument, Defe
     # The second-order products by kind (`hess_u`, `hess_p`, `ft_vjp_u`,
     # `ft_vjp_p`; spec/plan.md §6.6, M4), those the plan gives.
     hvp::Dict{String, HvpProduct}
+    # A `block_diagonal` `structure.block`'s variables in its elimination
+    # order (`ordering`), else empty: `static_block_lu` eliminates a leaf's
+    # blocks in it (D246).
+    block_order::Vector{String}
 end
 
 # Callers inspecting the public Jacobian document get the same PlanDocument
@@ -2858,7 +2862,7 @@ end
 _with_forcing(op::PlannedOperator, F) = PlannedOperator(
     op.name, op.writes, op.structure, op.depends_on_t, op.linear_in_u, op.rhs, getfield(op, :jac), op.points, op.cache,
     op.layout, op.blockable, F, EpochSetRef(), EpochSetRef(), op.bandpts, op.time, op.time_points, op.time_rows, EpochSetRef(),
-    op.class, op.column, op.sw, op.nparams, op.held, op.unlocated, op.cellblock, op.vjp, EpochSetRef(), op.hvp
+    op.class, op.column, op.sw, op.nparams, op.held, op.unlocated, op.cellblock, op.vjp, EpochSetRef(), op.hvp, op.block_order
 )
 
 """
@@ -3017,8 +3021,15 @@ function planned_operator(
         String(name), w, planned_structure(entry, L), Bool(st["depends_on_t"]), Bool(st["linear_in_u"]), r, j, points,
         BandCache(), L, _blockable(entry), nothing, EpochSetRef(), EpochSetRef(),
         bandpts, time, tpoints, trows, EpochSetRef(), String(get(entry["locality"], "class", "")), column, sw,
-        nparams, held, unlocated, cellblock, vjp, EpochSetRef(), hvp
+        nparams, held, unlocated, cellblock, vjp, EpochSetRef(), hvp, _block_order(entry)
     )
+end
+
+"""A `block_diagonal` `structure.block`'s variables in its elimination order (`ordering`, 1-based positions in `vars`), else none (D246)."""
+function _block_order(entry)
+    _blockable(entry) || return String[]
+    b = entry["structure"]["block"]
+    return String[String(b["vars"][k]) for k in b["ordering"]]
 end
 
 function scatter_points(j, bands, bandpts, L, name)

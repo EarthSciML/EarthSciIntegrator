@@ -1,6 +1,6 @@
 name = "EarthSciIntegrator"
 uuid = "32373ebd-92e7-4f26-b916-9b5db62dd90f"
-version = "0.8.0"
+version = "0.9.0"
 authors = ["EarthSciML"]
 
 [deps]
@@ -22,7 +22,7 @@ TOML = "fa267f1f-6049-4f14-aa54-33bafae1ed76"
 Blosc = "0.7"
 Serialization = "1"
 DiffEqCallbacks = "4"
-EarthSciAST = "0.21"
+EarthSciAST = "0.21.1"
 # Pinned: a patch release of EarthSciASTDiff may change the product documents (0.9.3 did), which the planners must build alike.
 EarthSciASTDiff = "=0.9.3"
 EarthSciIO = "0.5"

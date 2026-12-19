@@ -463,6 +463,8 @@ type KeptGeneration = (u64, KeptBuffers);
 /// set changes only when it changes the values) detects.
 pub(crate) struct Kept {
     names: Vec<String>,
+    /// Parameters fixed by the kept document's build, in the plan's order.
+    fixed: Vec<(usize, f64, String)>,
     prog: Arc<Program>,
     p_index: Vec<ParamSource>,
     /// The indices in `p` of the scalar parameters its equations read: the
@@ -503,6 +505,7 @@ impl Kept {
     fn new(
         doc: Document,
         names: Vec<String>,
+        fixed: Vec<(usize, f64, String)>,
         reads: &BTreeSet<String>,
         n: usize,
         t: f64,
@@ -548,6 +551,7 @@ impl Kept {
             .collect();
         Ok(Kept {
             names,
+            fixed,
             prog: doc.prog,
             p_index: doc.p_index,
             watch,
@@ -1947,6 +1951,11 @@ fn points_among(
     found
 }
 
+/// An operator's elimination order of a leaf's variables and the entries
+/// `(row, col)` of a cell's block its Jacobian can fill
+/// ([`PlannedOperator::static_block`], D246).
+pub(crate) type StaticBlock = (Vec<usize>, BTreeSet<(usize, usize)>);
+
 /// An operator built from a plan (§8).
 pub struct PlannedOperator {
     pub(crate) name: String,
@@ -1966,6 +1975,10 @@ pub struct PlannedOperator {
     /// Pointwise with `structure.block`: `None` for a `block_diagonal`
     /// block, the block's `cell_axes` for a `cell_block` one (D179).
     cell_axes: Option<Option<Vec<String>>>,
+    /// A `block_diagonal` `structure.block`'s elimination order (its
+    /// `ordering`), as each variable's canonical DOFs; empty without one.
+    /// `static_block_lu` eliminates a leaf's blocks in it (D246).
+    block_order: Vec<std::ops::Range<usize>>,
     depends_on_t: bool,
     linear_in_u: bool,
     /// Canonical DOFs written, ascending.
@@ -2114,6 +2127,32 @@ impl PlannedOperator {
     fn points_in(&self, dofs: &[usize]) -> Vec<(usize, usize, usize)> {
         let by_row = self.by_row.get_or_init(|| points_by_row(&self.points));
         points_among(&self.points, by_row, dofs)
+    }
+
+    /// For `static_block_lu` (D246) on a `block_diagonal` leaf over `dofs`
+    /// with `ncells` cells: the operator's recorded elimination order of the
+    /// leaf's variables that it holds (each the variable's index in the
+    /// leaf, `dofs` being species-major, §8.3), and the entries `(row, col)`
+    /// of a cell's block that its Jacobian can fill. `None` when the
+    /// operator records no `block_diagonal` order.
+    pub(crate) fn static_block(&self, dofs: &[usize], ncells: usize) -> Option<StaticBlock> {
+        if self.block_order.is_empty() || ncells == 0 {
+            return None;
+        }
+        let order = self
+            .block_order
+            .iter()
+            .filter_map(|r| {
+                let k = dofs.partition_point(|&d| d < r.start);
+                (k < dofs.len() && dofs[k] < r.end).then_some(k / ncells)
+            })
+            .collect();
+        let edges = self
+            .points_in(dofs)
+            .into_iter()
+            .map(|(_, lr, lc)| (lr / ncells, lc / ncells))
+            .collect();
+        Some((order, edges))
     }
 
     fn leaf_points<'a>(
@@ -3083,16 +3122,15 @@ impl InitialStates {
     }
 }
 
-/// The parameters among `names` that EarthSciAST baked into `prob`'s build
-/// (a join's key column or overlap envelope reads them, say), each with
-/// EarthSciAST's reason: [`earthsci_ast::remake`] refuses to substitute
-/// them, since the compiled right-hand side holds their values (D229).
-fn baked_parameters<'a>(
+/// The program's parameters that EarthSciAST baked into `prob`'s build
+/// (for example, because a join key reads them), with their build values and
+/// the reasons [`earthsci_ast::remake`] refuses to substitute them (D229).
+fn baked_parameters(
     prob: &earthsci_ast::EsmProblem,
-    names: impl Iterator<Item = &'a String>,
-) -> Vec<(String, String)> {
+    prog: &RhsProgram,
+) -> Result<Vec<(String, f64, String)>, String> {
     use earthsci_ast::{Remake, SimulateError};
-    let mut left: Vec<&String> = names.collect();
+    let mut left: Vec<_> = prog.parameters().iter().map(|s| &s.name).collect();
     let mut baked = Vec::new();
     while !left.is_empty() {
         let changes = Remake {
@@ -3114,7 +3152,22 @@ fn baked_parameters<'a>(
             _ => break,
         }
     }
-    baked
+    if baked.is_empty() {
+        return Ok(Vec::new());
+    }
+    let values = prog
+        .parameter_vector(&HashMap::new())
+        .map_err(|e| format!("parameters: {e}"))?;
+    Ok(baked
+        .into_iter()
+        .filter_map(|(name, why)| {
+            let i = prog
+                .parameters()
+                .iter()
+                .position(|slot| slot.name == name)?;
+            Some((name, values[i], why))
+        })
+        .collect())
 }
 
 fn refuse(op: &str, doc: &str, m: impl std::fmt::Display) -> Error {
@@ -3631,24 +3684,8 @@ fn load_plan_from<T: Scalar>(
         if sites.is_empty() && first == "rhs" {
             files.forget(&rhs_path);
         }
-        let baked = baked_parameters(&rhs_prob, rhs_prog.parameters().iter().map(|s| &s.name));
-        let baked = if baked.is_empty() {
-            Vec::new()
-        } else {
-            let values = rhs_prog
-                .parameter_vector(&HashMap::new())
-                .map_err(|e| refuse(name, &rhs_path, format!("parameters: {e}")))?;
-            baked
-                .into_iter()
-                .filter_map(|(name, why)| {
-                    let i = rhs_prog
-                        .parameters()
-                        .iter()
-                        .position(|slot| slot.name == name)?;
-                    Some((name, values[i], why))
-                })
-                .collect()
-        };
+        let baked =
+            baked_parameters(&rhs_prob, &rhs_prog).map_err(|e| refuse(name, &rhs_path, e))?;
         built.push(Built {
             baked,
             name: name.clone(),
@@ -3752,6 +3789,15 @@ fn load_plan_from<T: Scalar>(
     // A solve's scales are read from its residual document's defaults
     // (spec/methods.md §15.1), not from the run-time slots.
     fix_scales(&plan["schedule"], &timeline);
+    let fixed_parameters = |baked: &[(String, f64, String)], path: &str| {
+        baked
+            .iter()
+            .filter_map(|(p, value, why)| {
+                let i = m.params.iter().position(|x| x == p)?;
+                Some((i, *value, format!("{path}: {why}")))
+            })
+            .collect::<Vec<_>>()
+    };
     // §6.12 (D250): the kept document, before every document that reads it.
     if let Some(path) = &kept_path {
         let what = |e: String| cfg(format!("the kept document {path}: {e}"));
@@ -3775,11 +3821,13 @@ fn load_plan_from<T: Scalar>(
         {
             equations(c.1, &mut reads);
         }
-        let (_, prog) = files.build_program(path, tspan).map_err(what)?;
+        let (prob, prog) = files.build_program(path, tspan).map_err(what)?;
+        let baked = baked_parameters(&prob, &prog).map_err(what)?;
+        let fixed = fixed_parameters(&baked, path);
         files.forget(path);
         let doc =
             Document::new(prog, &m.dofs, &m.params, &forcing, timeline.clone()).map_err(what)?;
-        let kept = Kept::new(doc, kept_names, &reads, m.u0.len(), tspan.0).map_err(what)?;
+        let kept = Kept::new(doc, kept_names, fixed, &reads, m.u0.len(), tspan.0).map_err(what)?;
         timeline.set_kept(Arc::new(kept));
     }
     // D218: the initial state with other defaults, from the first
@@ -4342,14 +4390,10 @@ fn load_plan_from<T: Scalar>(
                 op.hvp.insert(kind.to_string(), h);
             }
         }
-        op.fixed = b
-            .baked
-            .iter()
-            .filter_map(|(p, value, why)| {
-                let i = m.params.iter().position(|x| x == p)?;
-                Some((i, *value, format!("{rhs_path}: {why}")))
-            })
-            .collect();
+        op.fixed = fixed_parameters(&b.baked, &rhs_path);
+        if let Some(kept) = timeline.kept() {
+            op.fixed.extend_from_slice(&kept.fixed);
+        }
         if let (Some(sw), Some((mine, shifts))) = (op.switching.as_mut(), product_shifts) {
             for kind in ["vjp", "hess_u", "hess_p", "ft_vjp_u", "ft_vjp_p"] {
                 let Some(path) = docs.get(&(name.clone(), kind.to_string())) else {
@@ -5066,6 +5110,10 @@ impl<T: Scalar> crate::operator::MapOperator<T> for PlannedMap {
         use crate::algebraic::FrozenEval;
         self.frozen.forcing_refresh_times()
     }
+    fn fixed_parameters(&self) -> &[(usize, f64, String)] {
+        use crate::algebraic::FrozenEval;
+        self.frozen.fixed_parameters()
+    }
     fn writes(&self) -> Vec<usize> {
         let mut w: Vec<usize> = self.targets.iter().cloned().flatten().collect();
         w.sort_unstable();
@@ -5568,6 +5616,10 @@ impl PlannedRelaxCells {
 }
 
 impl crate::algebraic::FrozenEval for PlannedFrozen {
+    fn fixed_parameters(&self) -> &[(usize, f64, String)] {
+        self.resid.timeline.kept().map_or(&[], |kept| &kept.fixed)
+    }
+
     fn forcing_refresh_times(&self) -> &[f64] {
         if self.resid.reads_data() {
             self.resid.timeline.refresh_times()
@@ -6493,6 +6545,25 @@ fn build_operator(
         }
         _ => Structure::Dense,
     };
+    // The block's elimination order (D246): `ordering` holds 1-based
+    // positions in `vars`.
+    let block_order = if blockable {
+        let vars = st["block"]["vars"].as_array().cloned().unwrap_or_default();
+        st["block"]["ordering"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|k| {
+                k.as_u64()
+                    .and_then(|k| vars.get((k as usize).checked_sub(1)?))
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| bad(format!("structure.block.ordering entry {k}")))
+            })
+            .filter_map(|name| name.map(|v| dofs.dofs_of(v)).transpose())
+            .collect::<Result<Vec<_>, _>>()?
+    } else {
+        Vec::new()
+    };
     // A column operator's axis, its face sets and the other axes, which the
     // plan lists (D131, D153, D191).
     let names = |key: &str| -> Vec<String> {
@@ -6535,6 +6606,7 @@ fn build_operator(
                     .collect()
             })
         }),
+        block_order,
         depends_on_t,
         linear_in_u,
         writes,

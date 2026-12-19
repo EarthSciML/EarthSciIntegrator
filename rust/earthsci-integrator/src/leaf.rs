@@ -394,6 +394,9 @@ pub struct LeafSpec<T: Scalar> {
     /// The leaf's mixed-shape cell blocks (D179).
     pub cell_layout: Option<Arc<CellBlockLayout>>,
     pub block_reduction: Option<Arc<earthsci_integrator_solvers::reduction::BlockReduction>>,
+    /// `static_block_lu`'s pattern and elimination order of the leaf's
+    /// blocks (D246); `None` for the other solvers.
+    pub static_pattern: Option<Arc<earthsci_integrator_solvers::static_block::StaticBlockPattern>>,
     pub alg: String,
     pub method: LeafMethod,
     pub dt_mode: DtMode,
@@ -1632,6 +1635,33 @@ impl<T: Scalar> LeafSpec<T> {
         Ok(out)
     }
 
+    /// A `static_block_lu` workspace (D246) for a state of length `n`, made
+    /// by `make` from the leaf's block count over that state and its block
+    /// pattern.
+    fn static_workspace<W>(
+        &self,
+        n: usize,
+        make: impl FnOnce(
+            usize,
+            Arc<earthsci_integrator_solvers::static_block::StaticBlockPattern>,
+        ) -> W,
+    ) -> Result<W, Error> {
+        let pattern = self.static_pattern.clone().ok_or_else(|| {
+            Error::Config(format!(
+                "leaf {}: static_block_lu without its block pattern (D246)",
+                self.id
+            ))
+        })?;
+        let width = pattern.size();
+        if width == 0 || !n.is_multiple_of(width) {
+            return Err(Error::Config(format!(
+                "leaf {}: static_block_lu's blocks of {width} do not divide its state of {n}",
+                self.id
+            )));
+        }
+        Ok(make(n / width, pattern))
+    }
+
     /// A workspace for a state of length `n`: a pooled one, or a new one.
     ///
     /// A workspace carries nothing from one invocation to the next: every
@@ -1659,6 +1689,8 @@ impl<T: Scalar> LeafSpec<T> {
                     LeafMethod::Ros(m, ls) => MethodWork::Ros(Box::new({
                         let mut w = match (&self.column_layout, &self.cell_layout, ls) {
                             (Some(layout), _, _) => m.banded_workspace(layout.clone()),
+                            (None, None, LinsolveKind::StaticBlockLu) => self
+                                .static_workspace(n, |nc, p| m.static_block_workspace(n, nc, p))?,
                             (None, Some(layout), LinsolveKind::SparseBlockLu) => {
                                 m.sparse_block_workspace(layout.clone())
                             }
@@ -1685,6 +1717,13 @@ impl<T: Scalar> LeafSpec<T> {
                         let mut w =
                             match (&self.column_layout, &self.cell_layout, compact_pattern, ls) {
                                 (Some(layout), _, _, _) => m.banded_workspace(layout.clone()),
+                                (None, None, _, LinsolveKind::StaticBlockLu)
+                                    if m.w_gamma().is_some() =>
+                                {
+                                    self.static_workspace(n, |nc, p| {
+                                        m.static_block_workspace(n, nc, p)
+                                    })?
+                                }
                                 (None, Some(layout), _, LinsolveKind::SparseBlockLu) => {
                                     m.sparse_block_workspace(layout.clone())
                                 }

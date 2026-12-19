@@ -244,6 +244,22 @@ impl Rosenbrock {
         )
     }
 
+    /// A workspace for `static_block_lu` (D246): `ncells` blocks of
+    /// `pattern` in `block_diagonal` storage over a state of length `n`.
+    pub fn static_block_workspace<T: Scalar>(
+        &self,
+        n: usize,
+        ncells: usize,
+        pattern: Arc<crate::static_block::StaticBlockPattern>,
+    ) -> RosWork<T> {
+        assert_eq!(ncells * pattern.size(), n);
+        self.workspace_with_matrices(
+            n,
+            MatrixStorage::static_block(ncells, pattern.clone()),
+            LinearSolver::static_block(ncells, pattern),
+        )
+    }
+
     fn workspace_with_matrices<T: Scalar>(
         &self,
         n: usize,
@@ -259,7 +275,7 @@ impl Rosenbrock {
             f1: vec![T::zero(); n],
             r: vec![T::zero(); n],
             ft: vec![T::zero(); n],
-            w: jac.clone(),
+            w: (!matches!(jac, MatrixStorage::StaticBlock { .. })).then(|| jac.clone()),
             jac,
             lu,
             unew: vec![T::zero(); n],
@@ -403,12 +419,8 @@ impl Rosenbrock {
         let dtgamma = h * self.w_gamma();
         let sigma = 1.0 / dtgamma;
         crate::counters::factored();
-        w.w.shifted_negation_masked(&w.jac, T::from_f64(sigma), w.mass.as_deref());
-        if w.lu.factor(&w.w) {
-            Some(sigma)
-        } else {
-            None
-        }
+        w.lu.factor_shifted(&w.jac, w.w.as_mut(), T::from_f64(sigma), w.mass.as_deref())
+            .then_some(sigma)
     }
 
     /// Takes one step of size `h` from `(un, t)`.
@@ -563,7 +575,7 @@ pub struct RosWork<T> {
     /// `J(u_n, t_n)`.
     pub jac: MatrixStorage<T>,
     /// `σI − J`.
-    w: MatrixStorage<T>,
+    w: Option<MatrixStorage<T>>,
     /// Its factorization.
     pub lu: LinearSolver<T>,
     /// `u_{n+1}`.

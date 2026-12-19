@@ -39,9 +39,13 @@
 
 """Which linear solver a leaf uses for W, and its options."""
 struct LinsolveSpec
-    kind::Symbol      # :dense_lu, :block_lu, :sparse_block_lu or :banded
+    kind::Symbol      # :dense_lu, :block_lu, :sparse_block_lu, :static_block_lu or :banded
     pivot::Bool
+    # `static_block_lu`'s block pattern (D246), set when the leaf is built
+    # ([`static_block_pattern`](@ref)); `nothing` for the other solvers.
+    pattern::Union{Nothing, StaticBlockPattern}
 end
+LinsolveSpec(kind::Symbol, pivot::Bool) = LinsolveSpec(kind, pivot, nothing)
 
 """
     parse_linsolve(x, structure, id) -> LinsolveSpec
@@ -50,7 +54,7 @@ The leaf's `linsolve` option. `"auto"` (or absent) is `block_lu` on a
 block-diagonal leaf and `dense_lu` otherwise. `block_lu.pivot` defaults to
 `true` (spec/run-config.md does not give a default; see the stage report).
 """
-function parse_linsolve(x, s::Structure, id)
+function parse_linsolve(x, s::Structure, id; has_w = true)
     kind, opts = if x === nothing || x == "auto"
         (s isa BlockDiagonalStructure ? "block_lu" : "dense_lu"), Dict{String, Any}()
     elseif x isa AbstractString
@@ -82,6 +86,11 @@ function parse_linsolve(x, s::Structure, id)
         get(opts, "refine", 0) == 0 ||
             throw(UnsupportedError("leaf $id: block_lu refine = $(opts["refine"]) (iterative refinement) is not implemented in this stage"))
         return LinsolveSpec(:block_lu, Bool(get(opts, "pivot", true)))
+    elseif kind == "static_block_lu"
+        (!has_w || s isa BlockDiagonalStructure) ||
+            throw(ConfigError("leaf $id: static_block_lu needs a block_diagonal leaf (operator-interface.md §8.3, D246)"))
+        isempty(opts) || throw(ConfigError("leaf $id: static_block_lu takes no options"))
+        return LinsolveSpec(:static_block_lu, false)
     elseif kind == "banded"
         s isa ColumnStructure || throw(
             ConfigError(
@@ -93,12 +102,13 @@ function parse_linsolve(x, s::Structure, id)
         isempty(opts) || throw(ConfigError("leaf $id: banded takes no options"))
         return LinsolveSpec(:banded, true)
     else
-        throw(UnsupportedError("leaf $id: linsolve '$kind' is not implemented in this stage (dense_lu, block_lu, sparse_block_lu and banded are)"))
+        throw(UnsupportedError("leaf $id: linsolve '$kind' is not implemented in this stage (dense_lu, block_lu, sparse_block_lu, static_block_lu and banded are)"))
     end
 end
 
 """The Jacobian storage the leaf's linear solver owns (operator-interface.md §4)."""
 jacobian_storage(ls::LinsolveSpec, s::Structure, ::Type{T}, N) where {T} =
+    ls.kind === :static_block_lu ? StaticBlockJacobian{T}(s.ncells, ls.pattern) :
     ls.kind === :block_lu ? (s isa CellBlockStructure ? CellBlockJacobian{T}(s) : BlockJacobian{T}(s.ncells, s.n)) :
     ls.kind === :sparse_block_lu ? SparseBlockJacobian{T}(s, N) :
     ls.kind === :banded ? BandedJacobian{T}(s) : DenseJacobian{T}(N)
@@ -1129,4 +1139,6 @@ issuccess_lu(F::Union{DenseLU, BlockLU, BandedLU, CellBlockLU}) = F.ok
 Form `W = α I - J` from the Jacobian storage and factor it with the leaf's
 linear solver. Check `issuccess_lu` before solving.
 """
-factor_W(J::Union{DenseJacobian, BlockJacobian, BandedJacobian, CellBlockJacobian}, α, ls::LinsolveSpec; mass = nothing) = lu_factor(form_W(J, α, mass), ls.pivot)
+factor_W(J::Union{DenseJacobian, BlockJacobian, BandedJacobian, CellBlockJacobian}, α, ls::LinsolveSpec; mass = nothing) =
+    lu_factor(form_W(J, α, mass), ls.pivot)
+factor_W(J::StaticBlockJacobian, α, ::LinsolveSpec; mass = nothing) = lu_factor_static(J, α; mass)

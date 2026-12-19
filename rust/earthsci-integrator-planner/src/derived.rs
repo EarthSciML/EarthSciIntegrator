@@ -487,9 +487,9 @@ pub fn reference_arguments(info: &ModelInfo, t: &Term) -> BTreeSet<String> {
 
 /// The variables term `t` reads as operator-reference arguments (§5.2.2,
 /// D105): every name of [`reference_arguments`] that is an observed or a
-/// data-fed parameter (D253) with a declared shape that has a dimension on a horizontal or
-/// the vertical axis or on a declared face set. (A dimension on any other
-/// index set reaches nothing, §5.2.3, so an array with only such
+/// data-fed parameter (D253) with a declared shape that has a dimension on
+/// a horizontal axis, the vertical axis, or a declared face set. (A dimension
+/// on any other index set reaches nothing, §5.2.3, so an array with only such
 /// dimensions is never differentiated.)
 pub fn argument_variables(
     info: &ModelInfo,
@@ -510,9 +510,9 @@ pub fn argument_variables(
 }
 
 /// The parameters behind term `t`'s observed argument variables (§5.2.2,
-/// D227): every data-fed parameter (D253) with a declared shape that has a dimension on a
-/// horizontal or the vertical axis or on a declared face set, that the
-/// definition of an observed of `args` (the term's
+/// D227): every data-fed parameter (D253) with a declared shape that has a
+/// dimension on a horizontal axis, the vertical axis, or a declared face
+/// set, that the definition of an observed of `args` (the term's
 /// [`argument_variables`]) reads, directly or through other observeds'
 /// definitions (a held observed's is not followed). The argument probe
 /// makes an observed argument a state and drops its definition, so what

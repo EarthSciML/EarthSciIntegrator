@@ -766,6 +766,16 @@ function jac!(o::UnitOperator, out, x, p, t)
     o.lanes === nothing || bt === nothing || return pooled_jac!(o.lanes, bt[1], bt[2], out, tg.cells[1], x, tg.bg, p, t)
     o.lanes === nothing || return lane_jac!(o.lanes, out, o.target.cells, x, o.target.bg, p, t)
     y = _leaf_vector(o, x)
+    if out isa StaticBlockJacobian
+        s = out.pattern
+        S = StaticBlockJacobian{Float64}(o.ncells, s)
+        jac!(o.base, S, y, p, t)
+        for slot in eachindex(s.entries), (k, c) in enumerate(tg.cells)
+            v = S.data[(slot - 1) * o.ncells + c]
+            v === 0.0 || (out.data[(slot - 1) * o.m + k] += v)
+        end
+        return out
+    end
     S = BlockJacobian{Float64}(o.ncells, o.n)
     jac!(o.base, S, y, p, t)
     m = o.m

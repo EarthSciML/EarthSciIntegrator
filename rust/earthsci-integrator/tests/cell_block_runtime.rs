@@ -255,6 +255,21 @@ fn sparse_leaf_with_cell_scoped_steps() {
     assert_close(&run, &reference);
 }
 
+/// D246: `static_block_lu` on the same cell-scoped leaf: every unit of
+/// cells factors its blocks over the leaf's one pattern.
+#[test]
+fn static_leaf_with_cell_scoped_steps() {
+    let fx = fixture("pointwise_chemistry");
+    let model = read_json(&fx.join("model.esm"));
+    let mut config = read_json(&fx.join("named.run.json"));
+    config["step"] = json!({"dt": 600});
+    let (reference, _, _) = run_config("uniform-block-reference", &model, &config);
+    config["schedule"]["linsolve"] = json!("static_block_lu");
+    let (run, _, chosen) = run_config("uniform-static", &model, &config);
+    assert_eq!(chosen, json!({"static_block_lu": {}}));
+    assert_close(&run, &reference);
+}
+
 /// D224: `vert`'s one term, `-c * divz(M = Mz)`, is column by its argument
 /// band (the reference reads `Mz` at the faces above and below each level)
 /// and pointwise by its state bands. Its coupling is pointwise, so the plan

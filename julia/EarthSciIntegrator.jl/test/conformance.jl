@@ -9,11 +9,17 @@
 using EarthSciIntegrator: Run, LeafNode, LeafRecord, MapRecord, leaf_replay, leaf_step, leaf_step_adjoint,
     macro_adjoint, replay_macro, rerun_macro, functional_value, write_tape, read_tape, tape_string, stop_rule,
     next_stop, result_json, map_jvp!, map_vjp!
+using TOML
 
 @isdefined(REPO) || include("paths.jl")
 const CASES_FILE = joinpath(REPO, "tests", "conformance", "m1", "cases.json")
 const REFERENCE_DIR = joinpath(REPO, "tests", "conformance", "m1", "reference")
 const RESULTS_DIR = get(ENV, "EARTHSCIINTEGRATOR_RESULTS", joinpath(@__DIR__, "results"))
+
+@testset "M1 reference generator declares its Verner dependency" begin
+    deps = TOML.parsefile(joinpath(REFERENCE_DIR, "Project.toml"))["deps"]
+    @test haskey(deps, "OrdinaryDiffEqVerner")
+end
 
 """A check's outcome, printed in the summary: the measured quantity and the threshold."""
 struct CheckOutcome
