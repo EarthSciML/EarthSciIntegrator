@@ -361,9 +361,10 @@ The two backends take the same steps with the same methods. Their results agree 
 
 ### 7.6 `passes`
 
-`passes` switches the planner's optimization passes, each by name: `true` runs it, `false` does not, and a pass not named runs (D250). A pass changes how a plan computes, never what: a plan made with a pass and one made without it give the same bits, so the switch exists to measure a pass and to run without it. The passes:
+`passes` switches the planner's optimization passes, each by name: `true` runs it, `false` does not, and an omitted pass uses its default (D250). A pass changes how a plan computes, never what: a plan made with a pass and one made without it give the same bits, so the switch exists to measure a pass and to run without it. The passes:
 
-- `kept_observeds` (spec/plan.md §6.12): the observeds that depend on parameters only are evaluated once, in the plan's kept document, and the other documents read them.
+- `kept_observeds` (spec/plan.md §6.12): the observeds that depend on parameters only are evaluated once, in the plan's kept document, and the other documents read them. Defaults to `true`.
+- `solve_invariants` (spec/plan.md §6.13, D251): the observeds of a solved algebraic operator's residual documents that read none of its unknowns are evaluated once per invocation of a `solve` node, in the operator's invariant document, and those documents read them. Defaults to `false`.
 
 These are the planner's passes, done when the plan is made. EarthSciAST's optimization passes (`power_lowering`, `fuse`, ...) are another set, switched at run time when a runtime loads a plan (spec/operator-interface.md §8.1, D249); the planner refuses one of their names here (`run_config_invalid` at `/passes/<name>`), saying where it is switched, and a runtime refuses a planner pass's name in its run-time option.
 

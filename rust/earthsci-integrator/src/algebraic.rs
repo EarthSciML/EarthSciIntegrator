@@ -1395,6 +1395,9 @@ impl Team<'_> {
         let sets = &self.team.sets;
         let f = &f;
         let profile = crate::profile::context();
+        // D251: the invocation's invariant values on every thread.
+        let invariants = crate::planned::InvariantScope::current();
+        let invariants = &invariants;
         std::thread::scope(|s| {
             let handles: Vec<_> = parts
                 .into_iter()
@@ -1404,6 +1407,7 @@ impl Team<'_> {
                     crate::count_thread_start();
                     s.spawn(move || {
                         let _profile = crate::profile::enter(profile);
+                        let _invariants = invariants.as_ref().map(|i| i.enter());
                         let _scope = crate::planned::CellScope::enter(sets.clone(), at);
                         let r = f(k, &pos, &dofs);
                         (pos, r)
@@ -1434,6 +1438,15 @@ impl<T: Scalar> Residual<'_, T> {
             x[d] = v;
         }
         x
+    }
+
+    fn enter_invariants(
+        &self,
+        z: &[f64],
+        p: &[f64],
+    ) -> Result<Option<crate::planned::InvariantGuard>, Error> {
+        crate::planned::enter_invariants(self.ops, || (self.state(z), self.state_f64(z)), p, self.t)
+            .map_err(|e| Error::Run(format!("solve: the invariant documents: {e}")))
     }
 
     /// `G(z)` (§15.1).
@@ -2848,6 +2861,9 @@ pub(crate) fn run_solve_with_entries<T: Scalar>(
     // start serves an attempt's first iterate when projecting it onto the
     // box changes nothing.
     let mut evals = Evals::default();
+    // D251: the invariant observeds of the operators' documents, once per
+    // invocation, at the state the invocation holds.
+    let _invariants = r.enter_invariants(warm, p)?;
     let bounds = |pv: &[f64], evals: &mut Evals| -> Result<BoxScale, Error> {
         let obs: Observed = match &info.frozen {
             Some(Frozen(f)) => {
@@ -3509,6 +3525,7 @@ pub(crate) fn replay_held_with_entries<T: Scalar>(
     held: &[bool],
     up: &[bool],
 ) -> Result<Vec<f64>, Error> {
+    let _invariants = r.enter_invariants(z0, p)?;
     let obs = info.observed(&r.state_f64(z0), p, r.t)?;
     let (l, h) = info.values(p, &obs);
     let mut z = z0.to_vec();

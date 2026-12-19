@@ -180,12 +180,15 @@ mutable struct DiffBackend <: PlanBackend
     validate::String
     # The kept observeds (spec/plan.md §6.12, D250), when the pass kept some.
     kept::Union{Nothing, Vector{String}}
+    # Each solved operator's invariant observeds (spec/plan.md §6.13, D251).
+    invariant::Dict{String, Vector{String}}
 end
 DiffBackend(; validate::AbstractString = "structural") = DiffBackend(
     nothing, Dict{String, OperatorArtifacts}(), nothing, nothing, nothing, nothing, Dict{String, Any}(), Dict{String, Any}(),
     Dict{String, Any}(),
     Dict{String, Vector{Tuple{String, Any}}}(), Dict{String, Vector{Dict{String, Any}}}(), Dict{String, Any}(),
-    Dict{String, Tuple{Vector{Tuple{String, Any}}, Dict{String, Any}}}(), Dict{String, Any}(), check_validate(validate), nothing
+    Dict{String, Tuple{Vector{Tuple{String, Any}}, Dict{String, Any}}}(), Dict{String, Any}(), check_validate(validate), nothing,
+    Dict{String, Vector{String}}()
 )
 
 """
@@ -213,6 +216,7 @@ function bind!(b::DiffBackend, ctx)
     empty!(b.frozen_observeds)
     empty!(b.products)
     empty!(b.observed_docs)
+    empty!(b.invariant)
     b.kept = nothing
     return b
 end
