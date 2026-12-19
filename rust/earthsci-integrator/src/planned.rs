@@ -7852,6 +7852,7 @@ mod tests {
             "frozen.esm",
             None,
             None,
+            None,
         )
         .unwrap();
 
