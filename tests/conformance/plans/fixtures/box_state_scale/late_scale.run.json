@@ -1,6 +1,7 @@
 {
   "esm_integrator": "0.1.0",
   "model": "model.esm",
+  "passes": {"solve_invariants": true},
   "description": "As state_scale with the scale x - 0.5: planned, and at run time -0.5 at the state the solve sees, which fails the invocation (spec/methods.md \u00a715.1).",
   "operators": {
     "box": {

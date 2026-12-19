@@ -541,12 +541,22 @@ struct ArrayInputsRegistry {
     /// values change, bit for bit, and the values (D250: the kept values
     /// are evaluated again only when what they read changes).
     versions: std::sync::Mutex<BTreeMap<String, ArrayVersion>>,
+    /// For a plan loaded with named array slots (D265): the names the host
+    /// can set, and every array parameter its documents declare.
+    named: std::sync::OnceLock<(BTreeSet<String>, BTreeSet<String>)>,
     /// Raised each time a set changes some array parameter's values: the
     /// event after which a forcing set built before is built again (D260).
     epoch: std::sync::atomic::AtomicU64,
     /// The number of the plan's documents' array inputs, each the index of
     /// its forcing set in a thread's sets (D260).
     readers: std::sync::atomic::AtomicUsize,
+}
+
+/// One array parameter update, validated against every program that reads it.
+pub(crate) struct ArrayParameterUpdate<'a> {
+    name: &'a str,
+    values: Arc<[f64]>,
+    readers: Vec<Arc<Program>>,
 }
 
 /// An array parameter's version and the values it was set to.
@@ -631,6 +641,12 @@ impl ForcingTimeline {
             .or_insert(why);
     }
 
+    /// Records the host's allowed array inputs and the declared array
+    /// parameters, for reporting attempts to set one the host did not name.
+    pub(crate) fn name_array_inputs(&self, names: BTreeSet<String>, declared: BTreeSet<String>) {
+        let _ = self.inputs.named.set((names, declared));
+    }
+
     /// Sets the values of the array parameter `name`, column-major, for
     /// every later evaluation of the plan's documents, in place of its
     /// `default` (D218): the run-time option to run a loaded plan again
@@ -638,19 +654,38 @@ impl ForcingTimeline {
     /// takes other scalar parameters and initial states. The documents read
     /// array parameters from run-time slots only when the plan binds one by
     /// `uses_increment` or the plan was loaded with
-    /// [`crate::planned::load_plan_with_array_inputs`]. Returns the number
+    /// [`crate::planned::load_plan_with_array_inputs`] naming it; under
+    /// named slots, setting another the documents declare is an error
+    /// (D265). Returns the number
     /// of the documents' programs that read it; setting one that a solve
     /// read when the plan was loaded (a bound or a scale) is an error, as is
     /// a value of the wrong length.
     pub fn set_array_parameter(&self, name: &str, values: &[f64]) -> Result<usize, String> {
+        let Some(update) = self.prepare_array_parameter(name, values)? else {
+            return Ok(0);
+        };
+        let count = update.readers.len();
+        self.apply_array_parameters([update]);
+        Ok(count)
+    }
+
+    pub(crate) fn prepare_array_parameter<'a>(
+        &self,
+        name: &'a str,
+        values: &[f64],
+    ) -> Result<Option<ArrayParameterUpdate<'a>>, String> {
+        if let Some((names, declared)) = self.inputs.named.get() {
+            if !names.contains(name) && declared.contains(name) {
+                return Err(format!(
+                    "the array parameter {name} was not named as set at run time when the plan was loaded: to set it, name it when loading the plan (run_plan --serve --array-parameters, or the names given to load_plan_with_array_inputs)"
+                ));
+            }
+        }
         if let Some(why) = self.inputs.fixed.lock().expect("array inputs").get(name) {
             return Err(format!(
                 "the array parameter {name} cannot be set: {why} reads it when the plan is loaded"
             ));
         }
-        // Readers of the kept document take its versions and buffers under
-        // this same lock.
-        let mut versions = self.inputs.versions.lock().expect("array inputs");
         let mut programs = self.inputs.programs.lock().expect("array inputs");
         programs.retain(|p| p.strong_count() > 0);
         let mut readers = Vec::new();
@@ -660,27 +695,47 @@ impl ForcingTimeline {
             }
         }
         if readers.is_empty() {
-            return Ok(0);
+            return Ok(None);
         }
-        let values: Arc<[f64]> = Arc::from(values);
-        for p in &readers {
-            p.set_array_parameter(name, &values)?;
+        Ok(Some(ArrayParameterUpdate {
+            name,
+            values: Arc::from(values),
+            readers,
+        }))
+    }
+
+    pub(crate) fn apply_array_parameters<'a>(
+        &self,
+        updates: impl IntoIterator<Item = ArrayParameterUpdate<'a>>,
+    ) {
+        // Readers of the kept document take its versions and buffers under
+        // this same lock.
+        let mut versions = self.inputs.versions.lock().expect("array inputs");
+        for ArrayParameterUpdate {
+            name,
+            values,
+            readers,
+        } in updates
+        {
+            for p in readers {
+                p.set_array_parameter(name, &values)
+                    .expect("validated against immutable program slots");
+            }
+            let same = versions.get(name).is_some_and(|(_, old)| {
+                old.len() == values.len()
+                    && old
+                        .iter()
+                        .zip(values.iter())
+                        .all(|(a, b)| a.to_bits() == b.to_bits())
+            });
+            if !same {
+                let v = versions.get(name).map_or(1, |(v, _)| v + 1);
+                versions.insert(name.to_string(), (v, values));
+                self.inputs
+                    .epoch
+                    .fetch_add(1, std::sync::atomic::Ordering::Release);
+            }
         }
-        let same = versions.get(name).is_some_and(|(_, old)| {
-            old.len() == values.len()
-                && old
-                    .iter()
-                    .zip(values.iter())
-                    .all(|(a, b)| a.to_bits() == b.to_bits())
-        });
-        if !same {
-            let v = versions.get(name).map_or(1, |(v, _)| v + 1);
-            versions.insert(name.to_string(), (v, values));
-            self.inputs
-                .epoch
-                .fetch_add(1, std::sync::atomic::Ordering::Release);
-        }
-        Ok(readers.len())
     }
 
     /// The forcing a call at `t` takes (§8.4.1), inside the step of the
