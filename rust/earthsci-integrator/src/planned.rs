@@ -5080,6 +5080,11 @@ impl<T: Scalar> crate::operator::MapOperator<T> for PlannedMap {
 /// computed whole, so a few cells cost a batch.
 const RELAX_CELL_CAPACITY: usize = 16;
 
+#[cfg(test)]
+thread_local! {
+    static RELAX_CELL_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// A document evaluated at cells of its index sets (EarthSciAST's
 /// `cell_program`, API_SPEC §5.8), with the buffers of its callers.
 struct DocCells {
@@ -5228,6 +5233,8 @@ impl Document {
         }
         let c = self.plain_copy().and_then(|doc| {
             let cp = doc.prog.cell_program(sets, RELAX_CELL_CAPACITY)?;
+            #[cfg(test)]
+            RELAX_CELL_BUILDS.with(|count| count.set(count.get() + 1));
             Some(Arc::new(DocCells {
                 doc,
                 cp,
@@ -6409,6 +6416,50 @@ fn find_node<'v>(v: &'v Value, id: &str) -> Option<&'v Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn subcycle_groups_share_relax_cell_programs() {
+        use crate::schedule::{RunSpec, SNode};
+        use earthsci_integrator_planner::astdiff::AstDiffBands;
+        use earthsci_integrator_planner::{plan_in_memory, Options};
+
+        let mut config: Value = serde_json::from_str(include_str!(
+            "../../../tests/conformance/plans/fixtures/box_relax_group/grouped.run.json"
+        ))
+        .unwrap();
+        let solve = config["schedule"].take();
+        config["schedule"] = json!({
+            "subcycle": solve, "group": ["cell"],
+            "limits": [{"name": "limit", "expr": 1.0}]
+        });
+        let plan = plan_in_memory(
+            "grouped.run.json",
+            &serde_json::to_vec(&config).unwrap(),
+            include_bytes!("../../../tests/conformance/plans/fixtures/box_relax_group/model.esm"),
+            &Options::default(),
+            &AstDiffBands,
+        )
+        .unwrap();
+        let loaded = load_plan_files::<f64>(&plan.files().unwrap()).unwrap();
+
+        let before = RELAX_CELL_BUILDS.with(std::cell::Cell::get);
+        let spec =
+            RunSpec::with_problem(loaded.problem, &loaded.run_config, loaded.tspan, None).unwrap();
+        let SNode::GroupedSubcycle { groups, .. } = &spec.schedule.root else {
+            panic!("expected a grouped subcycle");
+        };
+        assert_eq!(groups.len(), 2);
+        for group in groups {
+            let SNode::Solve { idx, .. } = group.child else {
+                panic!("expected a solve in each group");
+            };
+            let cells = spec.schedule.solves[idx].info.relax_cells.as_ref().unwrap();
+            assert_eq!(cells.0.n_cells(), 1);
+            assert!(cells.0.gives_residual());
+        }
+        // One program each for the residual, frozen observeds, and combined document.
+        assert_eq!(RELAX_CELL_BUILDS.with(std::cell::Cell::get) - before, 3);
+    }
 
     #[test]
     fn unscoped_limit_reuses_frozen_layout_scratch() {
