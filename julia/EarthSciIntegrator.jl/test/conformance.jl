@@ -211,7 +211,9 @@ function dot_product_mismatches(id, run, grad; pmask = trues(length(run.p)))
                         δdq = dq isa ForwardDiff.Dual ? ForwardDiff.partials(dq)[1] : 0.0
                         r = dot_mismatch(vcat(λ, 1.0), vcat(partials(u1), δdq), λn, δu, p̄, δp, active_params)
                     end
-                    if r > worst_step
+                    # A NaN mismatch is kept (the first one), never dropped
+                    # by the comparison, so the check fails on it.
+                    if isnan(r) ? !isnan(worst_step) : r > worst_step
                         worst_step = r
                         worst_info = "worst step at t = $t"
                     end
