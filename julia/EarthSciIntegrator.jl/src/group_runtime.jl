@@ -498,7 +498,10 @@ function _group_cell_program(gc::GroupCells, prog)
             # would read or write the wrong slot if that set repeats.
             repeats_cell_set(EarthSciAST.tile_layout(prog), cps.sets) && return nothing
             try
-                SharedCellProgram(EarthSciAST.cell_program(prog, cps.sets), Any[], cps.lock)
+                # A group evaluates its one cell per call. A lane program
+                # whose lane arrays pad a call to its whole chunk would
+                # compute the default 64 lanes for that one.
+                SharedCellProgram(EarthSciAST.cell_program(prog, cps.sets; chunk = 1), Any[], cps.lock)
             catch err
                 err isa EarthSciAST.EarthSciASTError || rethrow()
                 nothing
