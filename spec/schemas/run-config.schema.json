@@ -48,7 +48,7 @@
     "precision": {"$ref": "#/$defs/precision"},
     "backend": {"$ref": "#/$defs/backend"},
     "passes": {
-      "description": "Switches of the planner's optimization passes (spec/run-config.md §7.6): each pass named here runs when true and not when false; one not named runs.",
+      "description": "Switches for the planner's optimization passes (spec/run-config.md §7.6). True enables a pass, false disables it, and an omitted switch uses the pass's documented default.",
       "type": "object",
       "additionalProperties": false,
       "properties": {

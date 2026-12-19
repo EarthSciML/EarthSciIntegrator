@@ -76,13 +76,15 @@ using Test
     @test r1.outputs == r0.outputs
     @test length(recovers(r1)) == 4 && n1 == 4 && n0 == 0
     (k1, r1, _), (k0, r0, _) = both(
-        config(Dict(
-            "ptc" => Dict("dt0" => 1.0e-6), "converged" => Dict("residual" => 1.0e-13), "maxiter" => 2,
-            "recover" => Any[
-                Dict("scale_param" => "Box.cap", "by" => 1.5, "max" => 1),
-                Dict("method" => Dict("newton" => Dict(), "linesearch" => "backtracking", "maxiter" => 50)),
-            ]
-        ))
+        config(
+            Dict(
+                "ptc" => Dict("dt0" => 1.0e-6), "converged" => Dict("residual" => 1.0e-13), "maxiter" => 2,
+                "recover" => Any[
+                    Dict("scale_param" => "Box.cap", "by" => 1.5, "max" => 1),
+                    Dict("method" => Dict("newton" => Dict(), "linesearch" => "backtracking", "maxiter" => 50)),
+                ]
+            )
+        )
     )
     @test k1 == ["Box.q"]
     @test any(r -> "method" in r, recovers(r1))

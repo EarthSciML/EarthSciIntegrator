@@ -48,12 +48,12 @@
     "precision": {"$ref": "#/$defs/precision"},
     "backend": {"$ref": "#/$defs/backend"},
     "passes": {
-      "description": "Switches of the planner's optimization passes (spec/run-config.md §7.6): each pass named here runs when true and not when false; one not named runs.",
+      "description": "Switches for the planner's optimization passes (spec/run-config.md §7.6). True enables a pass, false disables it, and an omitted switch uses the pass's documented default.",
       "type": "object",
       "additionalProperties": false,
       "properties": {
         "kept_observeds": {"description": "The kept observeds (spec/plan.md §6.12, D250): the observeds that depend on parameters only are evaluated once, in one document, and the other documents read them. Default true.", "type": "boolean"},
-        "solve_invariants": {"description": "The solve-invariant observeds (spec/plan.md §6.13, D251): the observeds of a solved algebraic operator's residual documents that read none of its unknowns are evaluated once per invocation of a solve node, in one document, and those documents read them. Default true.", "type": "boolean"}
+        "solve_invariants": {"description": "The solve-invariant observeds (spec/plan.md §6.13, D251): the observeds of a solved algebraic operator's residual documents that read none of its unknowns are evaluated once per invocation of a solve node, in one document, and those documents read them. Default false.", "type": "boolean"}
       }
     },
     "adjoint": {"$ref": "#/$defs/adjoint"},

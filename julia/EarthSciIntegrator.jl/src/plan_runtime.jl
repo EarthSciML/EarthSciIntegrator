@@ -157,9 +157,11 @@ function ArrayInputs(prog, pnames; kept::Union{Nothing, KeptValues} = current_ke
             slot.kind !== :array_parameter && haskey(invariant.index, slot.name) &&
                 push!(inputs.invariant_slots, (i, invariant.index[slot.name]))
         end
-        isempty(inputs.invariant_slots) || (inputs = ArrayInputs(
-            inputs.slots, inputs.kept_slots, inputs.kept, inputs.cache, inputs.lock, inputs.invariant_slots, invariant
-        ))
+        isempty(inputs.invariant_slots) || (
+            inputs = ArrayInputs(
+                inputs.slots, inputs.kept_slots, inputs.kept, inputs.cache, inputs.lock, inputs.invariant_slots, invariant
+            )
+        )
     end
     for (i, slot) in enumerate(EarthSciAST.forcing_slots(prog))
         slot.kind === :array_parameter || continue
