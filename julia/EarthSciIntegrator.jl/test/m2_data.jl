@@ -160,6 +160,16 @@ crossed(run, epochs) = [B for r in run.tape.records if r isa EarthSciIntegrator.
             i = findfirst(==(t), Float64.(ref["t"]))
             @test i !== nothing && maximum(abs.(u .- Float64.(ref["u"][i])) ./ [1.0, 1.25, 1.5]) <= 1.0e-6
         end
+        @testset "cached pass reports include the forcing-dependent IC build" begin
+            cache = Dict()
+            for passes in ("interning=off", "projection_pushdown=on")
+                cold = plan_problem(dir; cache, passes)
+                warm = plan_problem(dir; cache, passes)
+                @test cold.prob.u0 == warm.prob.u0 == run.u0
+                @test EarthSciIntegrator.pass_summary_dict(EarthSciIntegrator.pass_summary(cold)) ==
+                    EarthSciIntegrator.pass_summary_dict(EarthSciIntegrator.pass_summary(warm))
+            end
+        end
     end
 
     @testset "an initial condition that reads data keeps other states unset" begin
