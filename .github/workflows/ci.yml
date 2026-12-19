@@ -29,8 +29,9 @@ jobs:
       # earthsci-ast is EarthSciAST's Python binding, pinned to the release the
       # fixtures are written against (spec/plan.md §0.2): tier 0 loads,
       # validates and flattens every .esm under tests/conformance with it.
-      - run: pip install "jsonschema>=4.18" "earthsci-ast==0.20.1"
+      - run: pip install "jsonschema>=4.18" "earthsci-ast==0.21.1"
       - run: python tests/conformance/validate_schemas.py --require-esm
+      - run: python tests/conformance/test_validate_schemas.py
       - name: M1, M2 and M3 cases are up to date with their generators
         run: |
           python tests/conformance/m1/make_cases.py
@@ -70,6 +71,9 @@ jobs:
         id: julia
         with:
           version: ${{ matrix.version }}
+      - name: Check the EarthSciAST compatibility floor
+        if: matrix.version == '1.10'
+        run: julia --startup-file=no tests/ci/julia-compat.jl
       - name: Julia cache key
         id: julia-cache-key
         env:

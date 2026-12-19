@@ -9,6 +9,8 @@
 //! - [`implicit`]: SDIRK/ESDIRK, θ-method and IMEX Euler steps with their
 //!   Newton iteration (§5–§6).
 //! - [`linalg`]: matrix storage and the `dense_lu` and `block_lu` solvers.
+//! - [`static_block`]: `static_block_lu`, per-cell blocks over a fixed
+//!   pattern and elimination order (D246).
 //! - [`norm`]: the error norm (§7).
 //! - [`controller`]: PI, I and PID step-size control (§8).
 //! - [`initdt`]: the first step (§9).
@@ -47,6 +49,7 @@ pub mod ros_lanes;
 pub mod rosenbrock;
 pub mod scalar;
 mod sparse_block;
+pub mod static_block;
 pub mod tableau;
 
 pub use scalar::Scalar;

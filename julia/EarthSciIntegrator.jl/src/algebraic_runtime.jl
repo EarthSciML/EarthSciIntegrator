@@ -414,6 +414,10 @@ function SolveMethod(m::AbstractDict, id)
         rc = findfirst(==(o), frozen)
     end
     ls = get(m, "linsolve", Dict{String, Any}("dense_lu" => Dict{String, Any}()))
+    # D246: static_block_lu factors a leaf's W; a solve node's blocks are
+    # factored by block_lu, sparse_block_lu or dense_lu.
+    (ls == "static_block_lu" || (ls isa AbstractDict && haskey(ls, "static_block_lu"))) &&
+        throw(UnsupportedError("solve: linsolve static_block_lu factors a leaf's W only (spec/methods.md §4.2, D246)"))
     # block_lu and sparse_block_lu factor each block of the plan's structure
     # on its own; within a block both factor densely here.
     block = ls isa AbstractDict && (haskey(ls, "block_lu") || haskey(ls, "sparse_block_lu"))

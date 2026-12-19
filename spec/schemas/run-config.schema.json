@@ -775,7 +775,7 @@
     },
     "linsolve": {
       "oneOf": [
-        {"enum": ["auto", "dense_lu", "block_lu", "sparse_block_lu", "banded", "block_tridiagonal", "gmres", "bicgstab", "matrix_free"]},
+        {"enum": ["auto", "dense_lu", "block_lu", "sparse_block_lu", "static_block_lu", "banded", "block_tridiagonal", "gmres", "bicgstab", "matrix_free"]},
         {
           "type": "object", "minProperties": 1, "maxProperties": 1, "additionalProperties": false,
           "properties": {
@@ -787,6 +787,7 @@
               "type": "object", "additionalProperties": false,
               "properties": {"refine": {"type": "integer", "minimum": 0}}
             },
+            "static_block_lu": {"type": "object", "additionalProperties": false, "properties": {}},
             "banded": {"type": "object", "additionalProperties": false, "properties": {}},
             "block_tridiagonal": {"type": "object", "additionalProperties": false, "properties": {}},
             "gmres": {"$ref": "#/$defs/krylovOptions"},
