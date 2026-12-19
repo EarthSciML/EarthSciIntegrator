@@ -203,7 +203,12 @@ pub(super) fn batch<'m, T: Scalar>(
                     &owns[l],
                     model,
                     ex.persist[0].clone(),
-                    ex.p.to_vec(),
+                    // The run's vector itself when the lane's is it (D260).
+                    if ex.p.as_ptr() == seed.p.as_ptr() && ex.p.len() == seed.p.len() {
+                        std::borrow::Cow::Borrowed(&seed.p[..])
+                    } else {
+                        std::borrow::Cow::Owned(ex.p.to_vec())
+                    },
                     lane.a,
                     b,
                     ex.macro_dt,

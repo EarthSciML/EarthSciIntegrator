@@ -1072,7 +1072,13 @@ fn planned_model_matches_the_hand_written_scheme() {
     );
     let fp = lp.problem.operator("fp").unwrap();
     assert!(!fp.provides(earthsci_integrator::operator::Call::Jac));
-    assert!(fp.provides_jac_over(&fp.writes()));
+    let written = fp.writes();
+    assert!(fp.provides_jac_over(&written));
+    assert!(fp.provides_jac_over(&[written[0], written[2]]));
+    let external = lp.problem.operator("fu").unwrap().writes()[0];
+    let mut mixed = vec![written[0], external];
+    mixed.sort_unstable();
+    assert!(!fp.provides_jac_over(&mixed));
     assert_eq!(fp.reads().unwrap().len(), 6);
     assert_eq!(lp.problem.operator("fu").unwrap().reads().unwrap().len(), 3);
     let names = lp.problem.variables.clone();
