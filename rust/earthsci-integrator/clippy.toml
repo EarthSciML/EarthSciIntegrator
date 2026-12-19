@@ -1,0 +1,7 @@
+# Every EarthSciAST Problem this crate builds goes through
+# `passes::Builds::problem`, which sets the run's optimization-pass switches
+# and tallies the passes that ran (spec/operator-interface.md §8.1, D249).
+disallowed-methods = [
+    { path = "earthsci_ast::esm_problem", reason = "build a plan's Problems with passes::Builds::problem, which sets the run's pass switches (D249)" },
+    { path = "earthsci_integrator_planner::numeric::esm_problem_unset_initial", reason = "build a plan's Problems with passes::Builds::problem, which sets the run's pass switches (D249)" },
+]

@@ -623,6 +623,7 @@ end
         # not formed: NaN, never a partial sum.
         @test all(isnan, p̄)
         case = Dict("id" => "m2.mixed_shapes.adjoint.$what")
+        check_dot_product(case, run, Dict("rtol" => 1.0e-10), grad)
         check_fd_gradient(case, run, Dict("rtol" => 1.0e-6, "epsilons" => [1.0e-3, 1.0e-4, 1.0e-5]), grad)
         check_replay(case, run, Dict())
     end

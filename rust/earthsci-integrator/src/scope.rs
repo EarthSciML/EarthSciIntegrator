@@ -60,6 +60,7 @@ pub enum UnitSource<T: Scalar> {
 pub struct Template<T: Scalar> {
     pub alg: String,
     pub method: LeafMethod,
+    pub(crate) ros_end_value: bool,
     pub dt_mode: DtMode,
     /// `abstol` per species (equal over a species' cells).
     pub abstol: Vec<f64>,
@@ -407,6 +408,7 @@ impl<T: Scalar> ScopePlan<T> {
             static_pattern: tp.static_pattern.clone(),
             alg: tp.alg.clone(),
             method: tp.method.clone(),
+            ros_end_value: tp.ros_end_value,
             dt_mode: tp.dt_mode,
             tol: Tolerances {
                 abstol,
