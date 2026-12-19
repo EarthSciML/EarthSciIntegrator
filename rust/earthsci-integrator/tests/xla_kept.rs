@@ -76,6 +76,11 @@ fn load_model(
     compiler: Compiler,
     passes: &str,
 ) -> (RunSpec<f64>, Value) {
+    // A leaf over arrayed states would step each cell alone (lanes), which
+    // the whole-step backend does not lower: it steps them together.
+    let arrayed = model["models"]["U"]["variables"]["u"]
+        .get("shape")
+        .is_some();
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
         .join("xla_kept")
         .join(id);
@@ -96,6 +101,11 @@ fn load_model(
     });
     if backend {
         rc["backend"] = json!("xla_step");
+    }
+    if arrayed {
+        for leaf in rc["schedule"]["sequence"].as_array_mut().unwrap() {
+            leaf["control"] = json!({"dt_scope": "global"});
+        }
     }
     let rc_path = dir.join("case.run.json");
     std::fs::write(&rc_path, serde_json::to_vec_pretty(&rc).unwrap()).unwrap();
@@ -277,12 +287,13 @@ fn model_2d() -> Value {
 }
 
 /// Kept observeds over two non-unit axes on the whole-step backend, with
-/// `state_layout` on and off: each run gives the values of the host run of
-/// the plan without kept observeds, so the kept values reach each cell.
+/// `state_layout` on and off: each run gives the values of the whole-step run
+/// of the plan without kept observeds, which computes them in each leaf's own
+/// program, so the kept values reach each cell.
 #[test]
 fn xla_step_reads_2d_kept_observeds_with_state_layout_off() {
     let model = model_2d();
-    let (mut plain, _) = load_model("2d.plain", &model, false, false, Compiler::Xla, "");
+    let (mut plain, _) = load_model("2d.plain", &model, false, true, Compiler::Xla, "");
     let mut runs = Vec::new();
     for passes in ["", "state_layout=off"] {
         let id = format!(
@@ -301,7 +312,7 @@ fn xla_step_reads_2d_kept_observeds_with_state_layout_off() {
             .unwrap();
         other[c] = 0.25;
         for p in [kept.problem.p.clone(), other] {
-            let r = run(&mut plain, StepBackend::Host, &p).unwrap();
+            let r = run(&mut plain, StepBackend::XlaStep, &p).unwrap();
             let replays = host_replays();
             let a = run(&mut kept, StepBackend::XlaStep, &p)
                 .unwrap_or_else(|e| panic!("xla_step, {id}: {e}"));
