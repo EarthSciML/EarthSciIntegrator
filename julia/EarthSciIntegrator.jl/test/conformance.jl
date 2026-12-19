@@ -169,6 +169,24 @@ function dot_mismatch(λ1, δu1, λn, δu, p̄, δp, active_params)
     return abs(lhs - rhs) / scale
 end
 
+function update_worst_leaf_step(worst_step, worst_info, r, t)
+    # Keep the first NaN and its location so the tolerance check fails on it.
+    if isnan(r) ? !isnan(worst_step) : r > worst_step
+        return r, "worst step at t = $t"
+    end
+    return worst_step, worst_info
+end
+
+@testset "dot product rejects a NaN leaf-step mismatch" begin
+    worst_step, worst_info = 0.0, ""
+    for (t, r) in enumerate((1.0e-13, NaN, 2.0e-13))
+        worst_step, worst_info = update_worst_leaf_step(worst_step, worst_info, r, t)
+    end
+    worst = max(worst_step, 0.0, 0.0) # Finite macro-step and whole-run mismatches.
+    @test isnan(worst)
+    @test !(worst <= 1.0e-12)
+end
+
 # The parameter directions are those of `wrt` (`run.wrt_p`), as in
 # `check_fd_gradient`: p̄ is the derivative with respect to those parameters,
 # and an operator need not form the rest (spec/adjoint.md §7.1; a planned
@@ -211,12 +229,7 @@ function dot_product_mismatches(id, run, grad; pmask = trues(length(run.p)))
                         δdq = dq isa ForwardDiff.Dual ? ForwardDiff.partials(dq)[1] : 0.0
                         r = dot_mismatch(vcat(λ, 1.0), vcat(partials(u1), δdq), λn, δu, p̄, δp, active_params)
                     end
-                    # A NaN mismatch is kept (the first one), never dropped
-                    # by the comparison, so the check fails on it.
-                    if isnan(r) ? !isnan(worst_step) : r > worst_step
-                        worst_step = r
-                        worst_info = "worst step at t = $t"
-                    end
+                    worst_step, worst_info = update_worst_leaf_step(worst_step, worst_info, r, t)
                     nsteps += 1
                 end
             else
