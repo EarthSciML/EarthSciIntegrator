@@ -115,7 +115,7 @@ end
 
 function LaneDoc(
         path, lp, L::Int, pnames::Vector{String}, species::Vector{String}, layout::DofLayout, ncells::Int, what;
-        kept::Union{Nothing, KeptValues} = nothing
+        kept::Union{Nothing, KeptValues} = nothing, store::Union{Nothing, ArrayStore} = nothing
     )
     lay = EarthSciAST.lane_layout(lp)
     isempty(lay.aux) || throw(ConfigError("$what: its lane program has auxiliary blocks $(join((b.name for b in lay.aux), ", ")), which a leaf's lane pool does not fill"))
@@ -143,7 +143,7 @@ function LaneDoc(
     # The first workspace fixes the pool's element type.
     w = LaneWork(lp, lay.n_u, lay.n_aux, length(pidx), L)
     return LaneDoc(
-        path, lp, L, pidx, ArrayInputs(lp, pnames; kept), fill, lay.n_u, lay.n_aux, offsets, LaneWork[w], empty, Dict{NTuple{2, Int}, EarthSciAST.ForcingSet}(),
+        path, lp, L, pidx, ArrayInputs(lp, pnames; kept, store), fill, lay.n_u, lay.n_aux, offsets, LaneWork[w], empty, Dict{NTuple{2, Int}, EarthSciAST.ForcingSet}(),
         ReentrantLock()
     )
 end
@@ -296,7 +296,10 @@ function lane_ops(op::PlannedOperator, species::Vector{String}, capacity::Int, p
     sets = String[String(s) for s in sets]
     what(kind) = "operator '$(op.name)': derived/$(op.name).$kind.esm"
     build(d, kind) = try
-        LaneDoc(d.path, lane_program(d, sets, capacity), capacity, pnames, species, L, ncells, what(kind); kept = op.rhs.array_inputs.kept)
+        LaneDoc(
+            d.path, lane_program(d, sets, capacity), capacity, pnames, species, L, ncells, what(kind);
+            kept = op.rhs.array_inputs.kept, store = op.rhs.array_inputs.store
+        )
     catch e
         e isa InterruptException && rethrow()
         e isa ConfigError && rethrow()
@@ -1226,9 +1229,14 @@ function _scoped_forward(
     else
         tids = zeros(Int, total)
         layout = _profile_context()
+        # The run's array identity and the macro step's parameter scope
+        # (D261), which the started tasks end within.
+        params = param_context()
         function worker(k)
             tids[k] = Threads.threadid()
-            return task_local_storage(() -> work(k), :esi_profile_layout, layout)
+            return enter_param_context(params) do
+                task_local_storage(() -> work(k), :esi_profile_layout, layout)
+            end
         end
         tasks = [Threads.@spawn worker(k) for k in 1:total]
         # Every task ends before anything is rethrown: a failure outside a

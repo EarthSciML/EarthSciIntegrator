@@ -70,6 +70,42 @@ using Test
     @test a == b
     @test all(reinterpret(UInt64, x[2]) == reinterpret(UInt64, y[2]) for (x, y) in zip(a, b))
 
+    @testset "served arrays feed handed observeds" begin
+        function array_coefficient(m)
+            m["index_sets"] = Dict("cell" => Dict("kind" => "interval", "size" => 2))
+            r = m["models"]["R"]
+            r["variables"]["a"] = Dict("type" => "parameter", "shape" => ["cell"], "default" => [0.8, 1.0])
+            r["variables"]["b"] = Dict("type" => "parameter", "shape" => ["cell"], "default" => [2.0, 3.0])
+            c = only(e for e in r["equations"] if e["lhs"] == "c")
+            at(name) = Dict("op" => "index", "args" => [name, 1])
+            c["rhs"] = Dict("op" => "*", "args" => [at("a"), at("b")])
+            return m
+        end
+        function served(case)
+            rc = run_config(case)
+            get!(rc, "passes", Dict{String, Any}())["kept_observeds"] = false
+            selection = MP.NAMED_ARRAY_SLOTS ? ["R.a"] : nothing
+            return MP.PlanServer(planned(rc; edit = array_coefficient); array_parameters = selection)
+        end
+        handed, unhanded = served("handed"), served("unhanded")
+        producer = only(handed.pp.prob.handed[2]).observeds
+        @test handed.pp.arrays["R.a"] in (a for (_, a) in producer.array_inputs.stored)
+        if MP.NAMED_ARRAY_SLOTS
+            slots = MP.EarthSciAST.forcing_slots(producer.prog)
+            @test [s.name for s in slots if s.kind === :array_parameter] == ["R.a"]
+        end
+        results = map((0.4, 1.6, 0.4)) do value
+            overrides = Dict("R.a" => [value, 1.0])
+            run = MP.serve_run!(handed, overrides)
+            reference = MP.serve_run!(unhanded, overrides)
+            @test run.retcode == reference.retcode == "Success"
+            @test reinterpret(UInt64, run.u) == reinterpret(UInt64, reference.u)
+            return copy(run.u)
+        end
+        @test results[1] != results[2]
+        @test results[1] == results[3]
+    end
+
     # An implicit leaf differentiates its right-hand side: it does not read.
     rc = run_config("handed")
     rc["schedule"]["sequence"][3]["alg"] = "Rosenbrock23"

@@ -306,7 +306,11 @@ impl AlgebraicInfo {
             Some(Bound::Param(i)) => p[*i],
             Some(Bound::Obs(name, e)) => {
                 let o = &obs[name];
-                if o.len() == 1 { o[0] } else { o[*e] }
+                if o.len() == 1 {
+                    o[0]
+                } else {
+                    o[*e]
+                }
             }
         };
         (
@@ -748,7 +752,11 @@ impl GmresOpts {
 /// The diagonal shift σ of position `i`: one for every position, or one per
 /// position (a per-block pseudo-time step, D172).
 fn sig(sigma: &[f64], i: usize) -> f64 {
-    if sigma.len() == 1 { sigma[0] } else { sigma[i] }
+    if sigma.len() == 1 {
+        sigma[0]
+    } else {
+        sigma[i]
+    }
 }
 
 /// The compressed rows of `M = σI − A`, the rows `held` the identity's
@@ -3116,7 +3124,11 @@ fn relax_attempt<T: Scalar>(
             let c = at(cs, cap[i]).expect("capacity names every unknown");
             let step = if fi > 0.0 {
                 let tau = c / fi;
-                if tau == 0.0 { 0.0 } else { alpha * tau * fi }
+                if tau == 0.0 {
+                    0.0
+                } else {
+                    alpha * tau * fi
+                }
             } else if fi < 0.0 {
                 let tau_p = -c / fi;
                 let tau_d = -(z[i] - l[i]) / fi;
