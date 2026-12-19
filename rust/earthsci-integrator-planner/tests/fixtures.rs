@@ -88,6 +88,7 @@ const CASES: &[(&str, &str)] = &[
     ("toy_freeze_relax", "unfrozen"),
     ("box_scaled", "scaled_ptc"),
     ("box_scaled", "recover_method"),
+    ("bounded_own_columns", "split"),
     ("box_state_scale", "state_scale"),
     ("box_state_scale", "late_scale"),
     ("box_state_bound", "state_bound"),

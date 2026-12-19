@@ -792,10 +792,11 @@ function jac_built!(b::DiffBackend, ctx, op::PlanOperator)
     a = artifacts!(b, ctx, op)
     if a.jac_built === nothing
         L = layout!(b, ctx)
+        # The document first: it decides whether the bands are restricted
+        # to the operator's own columns (D254).
+        doc = jacobian_document!(b, ctx, op)
         _, bands = jacobian_bands(a)
-        a.jac_built = build_document(
-            jacobian_document!(b, ctx, op).flat, L, ctx.time; fields = band_fields(L, bands), probes = held_probes(ctx, op)
-        )
+        a.jac_built = build_document(doc.flat, L, ctx.time; fields = band_fields(L, bands), probes = held_probes(ctx, op))
         a.points = band_points(L, bands; operators = a.rhs.flat.template_registry)
     end
     return a.jac_built

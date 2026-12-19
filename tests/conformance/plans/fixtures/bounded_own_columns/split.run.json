@@ -1,0 +1,43 @@
+{
+  "esm_integrator": "0.1.0",
+  "description": "D254: a solve of its own unknowns whose bounded residual reads another operator's state: the planner checks the bounds' sign on the split_jacobian document.",
+  "model": "model.esm",
+  "operators": {
+    "box": {
+      "select": {
+        "components": "Box"
+      }
+    },
+    "src": {
+      "select": {
+        "components": "Src"
+      }
+    }
+  },
+  "step": {
+    "dt": 1
+  },
+  "schedule": {
+    "sequence": [
+      {
+        "leaf": "src",
+        "alg": "ForwardEuler",
+        "dt": "step"
+      },
+      {
+        "solve": "box",
+        "unknowns": [
+          "Box.z"
+        ],
+        "method": {
+          "newton": {},
+          "linesearch": "backtracking",
+          "maxiter": 50,
+          "converged": {
+            "residual": 1e-12
+          }
+        }
+      }
+    ]
+  }
+}
