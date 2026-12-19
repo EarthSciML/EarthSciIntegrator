@@ -270,7 +270,7 @@ fn array_parameter_plan(id: &str) -> earthsci_integrator::planned::LoadedPlan<f6
     let pj: Value =
         serde_json::from_slice(&std::fs::read(dir.join("plan/plan.json")).unwrap()).unwrap();
     assert_eq!(pj["kept"], json!(["Box.q"]));
-    load_plan_with_array_inputs::<f64>(&dir.join("plan"), &DataOptions::default())
+    load_plan_with_array_inputs::<f64, _>(&dir.join("plan"), &DataOptions::default(), ["Box.w"])
         .unwrap_or_else(|e| panic!("load: {e}"))
 }
 

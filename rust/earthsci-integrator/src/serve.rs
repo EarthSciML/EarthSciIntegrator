@@ -79,7 +79,7 @@ impl Server {
 
     /// Puts `values` into the initial state `u` and the parameters `p` of
     /// [`initial`](Self::initial), and sets the array parameters among them
-    /// for this run and the later ones.
+    /// for this run and the later ones after every value passes validation.
     pub fn apply(
         &mut self,
         values: &Map<String, Value>,
@@ -87,6 +87,8 @@ impl Server {
         p: &mut [f64],
     ) -> Result<(), String> {
         let names = &self.spec.problem.param_names;
+        let mut updates = Vec::new();
+        let mut defaults = Vec::new();
         for (name, value) in values {
             let x = flatten(value).map_err(|e| format!("{name}: {e}"))?;
             if let Some(js) = self.dofs.get(name) {
@@ -111,13 +113,22 @@ impl Server {
                     }
                 }
             } else {
-                if self.timeline.set_array_parameter(name, &x)? == 0 {
+                let Some(update) = self.timeline.prepare_array_parameter(name, &x)? else {
                     return Err(format!(
                         "{name} is no state, scalar parameter or array parameter a document reads"
                     ));
-                }
-                self.array_defaults.insert(name.clone(), value.clone());
+                };
+                updates.push(update);
+                defaults.push((name, value));
             }
+        }
+        if !updates.is_empty() {
+            self.timeline.apply_array_parameters(updates);
+            self.array_defaults.extend(
+                defaults
+                    .into_iter()
+                    .map(|(name, value)| (name.clone(), value.clone())),
+            );
         }
         Ok(())
     }

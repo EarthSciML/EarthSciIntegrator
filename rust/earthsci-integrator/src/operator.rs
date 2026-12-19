@@ -311,6 +311,19 @@ pub trait Operator<T: Scalar>: Send + Sync {
     fn cell_axes(&self) -> Option<Option<Vec<String>>> {
         None
     }
+    /// Whether each residual row reads only its own cell over these sets,
+    /// including reads in branch conditions.
+    fn residual_is_cell_local(&self, _sets: &[String]) -> bool {
+        false
+    }
+    /// Whether the documents a solve evaluates (the residual and its
+    /// Jacobian) have an evaluation at cells over the index sets `sets`, so
+    /// that inside a [`crate::planned::CellScope`] of those sets they are
+    /// evaluated at its cells alone (D256).
+    fn evaluates_at_cells(&self, sets: &[String]) -> bool {
+        let _ = sets;
+        false
+    }
     /// The cell of each index of a leaf's state vector, the model state at
     /// `dofs` (ascending), over the cell axes `axes` (§8.3, D179): its
     /// position in column-major order of the axes' extents. `None` when a

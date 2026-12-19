@@ -967,11 +967,17 @@ fn plan_read(
     }
     // §5.9: each solving node's pairing, in tree order, then each algebraic
     // operator's passes 2–4 on its residual document, in code-point order.
+    // Ungrouped relaxation uses the operator's original blocks for stop,
+    // also when Newton or PTC shares the operator.
+    let mut ungrouped_relax = BTreeSet::new();
     for n in root.preorder() {
         if !crate::algebraic::is_solving(n, &ops) {
             continue;
         }
         let names = crate::algebraic::node_algebraic_ops(n, &ops);
+        if crate::algebraic::is_relax(n) && n.value["method"]["relax"].get("group").is_none() {
+            ungrouped_relax.extend(names.iter().cloned());
+        }
         let sn = crate::algebraic::SolvingNode {
             node: n,
             ops: names.clone(),
@@ -1048,7 +1054,7 @@ fn plan_read(
             op.reads = info.close_over_observeds(&refs).into_iter().collect();
             op.forcing = info.forcing_among(&op.reads);
         }
-        let mut st = structure::algebraic_structure(
+        let mut st = structure::algebraic_structure_with_refinement(
             &info,
             &axes,
             &ops[name],
@@ -1056,6 +1062,7 @@ fn plan_read(
             band_list,
             view.flat.operators(),
             &model_state_dependent,
+            !ungrouped_relax.contains(name),
         )?;
         // §6.2, D257: a solve reads the columns of its unknowns.
         if own_columns_only(name, &ops[name].writes)
@@ -1804,8 +1811,10 @@ fn plan_read(
     }
     report.insert("operators".into(), Value::Object(per_op));
     report.insert("gershgorin".into(), Value::Object(gershgorin_report));
-    // §6.12 (D250): the kept observeds, after validation, which checked
-    // the documents as §6.1–§6.10 write them.
+    // §6.13 (D251) and §6.12 (D250): the solve-invariant and the kept
+    // observeds, after validation, which checked the documents as
+    // §6.1–§6.10 write them.
+    solve_invariants(&mut planned).map_err(internal)?;
     keep_observeds(&mut planned).map_err(internal)?;
     planned.report = json!({
         "planner": "earthsci-integrator-planner (Rust)",
@@ -2135,6 +2144,10 @@ impl Planned {
                 if op.frozen_gives_residual {
                     out.insert("frozen_gives_residual".into(), json!(true));
                 }
+            }
+            // §6.13 (D251): the solve-invariant observeds.
+            if !op.invariant.is_empty() {
+                out.insert("invariant".into(), json!(op.invariant));
             }
             out.insert("structure".into(), self.structures[name].to_json());
             if let Some(fb) = self.frozen_bands.get(name) {
@@ -2797,6 +2810,54 @@ impl Planned {
         out.insert("plan.report.json".to_string(), report);
         Ok(out)
     }
+}
+
+/// §6.13 (D251): rewrites each solved algebraic operator's residual and
+/// frozen residual documents to read its solve-invariant observeds from its
+/// invariant document, which joins its documents.
+fn solve_invariants(planned: &mut Planned) -> std::result::Result<(), String> {
+    if !crate::invariant::enabled(&planned.run_config.value) {
+        return Ok(());
+    }
+    // The kept observeds are the pass of kept observeds' when it runs.
+    let params = if crate::kept::enabled(&planned.run_config.value) {
+        let changeable = crate::kept::changeable_parameters(
+            &planned.model,
+            &planned.run_config.value,
+            &planned.resolved_schedule,
+            &planned.maps,
+        );
+        crate::kept::parameter_observeds(&planned.model, &changeable)
+    } else {
+        BTreeSet::new()
+    };
+    let solved = crate::invariant::solved_operators(&planned.resolved_schedule);
+    for (name, scaled) in &solved {
+        let Some(op) = planned.operators.get(name).filter(|o| o.is_algebraic()) else {
+            continue;
+        };
+        let Some(d) = planned.documents.get_mut(name) else {
+            continue;
+        };
+        let unknowns: BTreeSet<String> = op.writes.iter().cloned().collect();
+        let candidates =
+            crate::invariant::invariant_observeds(&planned.model, &unknowns, scaled, &params);
+        let mut docs: Vec<(&str, &mut Vec<u8>)> = vec![(d.rhs_kind, &mut d.rhs)];
+        for (kind, bytes) in d.extra.iter_mut() {
+            docs.push((kind, bytes));
+        }
+        if let Some((names, bytes)) =
+            crate::invariant::apply(&planned.model, name, &candidates, &mut docs)?
+        {
+            d.extra.push((crate::invariant::INVARIANT_KIND, bytes));
+            planned
+                .operators
+                .get_mut(name)
+                .expect("found above")
+                .invariant = names;
+        }
+    }
+    Ok(())
 }
 
 /// §6.12 (D250): rewrites the eligible documents of `planned` to read the

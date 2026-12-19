@@ -15,7 +15,7 @@ const KEPT_SOURCE = "esm_integrator_kept"
 """The URL template of the kept data source's stub (§6.12)."""
 const KEPT_STUB_URL = "{esm_integrator_kept}"
 """The kinds of documents whose kept observeds are read from the kept document (§6.12)."""
-const KEPT_ELIGIBLE = ("rhs", "residual", "frozen_residual", "map", "limit", "held", "lagged", "averaged", "step_start")
+const KEPT_ELIGIBLE = ("rhs", "residual", "frozen_residual", "map", "limit", "held", "lagged", "averaged", "step_start", "invariant")
 
 """
 Whether the pass runs for the run config `config`: its switch
@@ -215,7 +215,10 @@ function kept_definitions(doc, names)
 end
 
 """`doc` reading the kept observeds `kept` (its frontier) from the kept data source (§6.12)."""
-function kept_rewrite!(m::PlanModel, doc, kept::Set{String}, shapes::Dict{String, Any})
+function kept_rewrite!(
+        m::PlanModel, doc, kept::Set{String}, shapes::Dict{String, Any};
+        source::AbstractString = KEPT_SOURCE, stub::AbstractString = KEPT_STUB_URL
+    )
     models = doc["models"]
     for q in kept
         path, loc = rsplit(q, "."; limit = 2)
@@ -224,7 +227,7 @@ function kept_rewrite!(m::PlanModel, doc, kept::Set{String}, shapes::Dict{String
         s = shapes[q]
         isempty(s) || (d["shape"] = s)
         d["update"] = Dict{String, Any}(
-            "kind" => "data", "source" => KEPT_SOURCE, "from" => Dict{String, Any}("file_variable" => q)
+            "kind" => "data", "source" => source, "from" => Dict{String, Any}("file_variable" => q)
         )
         vars[loc] = d
     end
@@ -262,8 +265,8 @@ function kept_rewrite!(m::PlanModel, doc, kept::Set{String}, shapes::Dict{String
     end
     attach_operators!(models, m.operators)
     sources = get!(doc, "data_sources", Dict{String, Any}())
-    haskey(sources, KEPT_SOURCE) && error("the document already has a data source $KEPT_SOURCE")
-    sources[KEPT_SOURCE] = Dict{String, Any}("kind" => "static", "source" => Dict{String, Any}("url_template" => KEPT_STUB_URL))
+    haskey(sources, source) && error("the document already has a data source $source")
+    sources[source] = Dict{String, Any}("kind" => "static", "source" => Dict{String, Any}("url_template" => stub))
     return doc
 end
 
@@ -294,7 +297,7 @@ function keep_observeds!(b::DiffBackend, ctx, derived::AbstractDict, schedule)
             push!(docs, (path, kind, () -> b.ops[o].rhs, d -> (b.ops[o].rhs = d)))
         elseif kind == "held" && haskey(b.ops, o) && b.ops[o].held !== nothing
             push!(docs, (path, kind, () -> b.ops[o].held, d -> (b.ops[o].held = d)))
-        elseif kind == "frozen_residual"
+        elseif kind in ("frozen_residual", "invariant")
             i = findfirst(x -> x[1] == kind, b.frozen[o])
             push!(docs, (path, kind, () -> b.frozen[o][i][2], d -> (b.frozen[o][i] = (kind, d))))
         elseif haskey(b.observed_docs, path)

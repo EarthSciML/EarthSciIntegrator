@@ -175,16 +175,17 @@ fn a_plan_in_memory_runs_with_other_values() {
         server.states_json(&out.outputs).to_string()
     };
     let disk = run(
-        load_plan_with_array_inputs::<f64>(&dir, &DataOptions::default()).unwrap(),
+        load_plan_with_array_inputs::<f64, _>(&dir, &DataOptions::default(), ["Box.s"]).unwrap(),
         values,
     );
-    let memory = || load_plan_files_with_array_inputs::<f64>(&files(&dir)).unwrap();
+    let memory = || load_plan_files_with_array_inputs::<f64, _>(&files(&dir), ["Box.s"]).unwrap();
     assert_eq!(disk, run(memory(), values));
     let data = DataOptions {
         passes: earthsci_ast::PassSwitches::parse("fuse=off").unwrap(),
         ..Default::default()
     };
-    let switched = load_plan_files_with_array_inputs_and_options(&files(&dir), &data).unwrap();
+    let switched =
+        load_plan_files_with_array_inputs_and_options(&files(&dir), &data, ["Box.s"]).unwrap();
     let passes = switched.passes.clone();
     assert_eq!(disk, run(switched, values));
     let summary = passes.summary();
