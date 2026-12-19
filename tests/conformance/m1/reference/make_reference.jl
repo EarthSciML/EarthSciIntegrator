@@ -14,7 +14,8 @@
 # Non-stiff: van_der_pol/nonstiff, advection_reaction.
 #
 # Usage, from the repository root:
-#   julia --project=julia/EarthSciIntegrator.jl/test tests/conformance/m1/reference/make_reference.jl
+#   julia --project=tests/conformance/m1/reference -e 'using Pkg; Pkg.develop(path="julia/EarthSciIntegrator.jl"); Pkg.instantiate()'
+#   julia --project=tests/conformance/m1/reference tests/conformance/m1/reference/make_reference.jl
 
 using EarthSciIntegrator
 using EarthSciIntegrator: OperatorSum, result_json, toy_problem
