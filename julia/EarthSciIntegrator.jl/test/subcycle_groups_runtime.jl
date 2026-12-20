@@ -101,7 +101,10 @@ end
     @test F.tolf == [3, 4]
     scope = SG.GroupCells(SG.CellPrograms(["cell"]), reshape(Int32[2], 1, 1))
     @test task_local_storage(:esi_group_cells, scope) do
-        @test SG.group_cell_program(F.resid.prog) !== nothing
+        gcp = SG.group_cell_program(F.resid.prog)
+        @test gcp !== nothing
+        # A group evaluates its one cell: its lane program is one lane wide.
+        @test gcp.shared.cp.lanes.C == 1
         SG.frozen_values(g, u, Float64[], 0.0) == [[3.0]]
     end
     @test u.reads == [2]

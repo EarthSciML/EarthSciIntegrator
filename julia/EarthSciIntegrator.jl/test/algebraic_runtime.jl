@@ -154,17 +154,26 @@ end
                 end
             end
             @testset "group misses leave the full band cache intact" begin
-                # Seed a full cache and check a subset hit at the same state.
-                full = AR.residual_jacobian(node.ops, collect(eachindex(u)), u, u, p, 0.0)
-                vals = op.cache.vals
-                programs = AR.CellPrograms(["cell"])
-                for (cell, d) in enumerate(dofs)
-                    jac = () -> AR.residual_jacobian(node.ops, [d], u, [u[d]], p, 0.0)
-                    expected = Dict((1, 1) => full[(d, d)])
-                    @test isequal(jac(), expected)
-                    scope = AR.GroupCells(programs, reshape(Int32[cell], 1, 1))
-                    @test isequal(task_local_storage(jac, :esi_group_cells, scope), expected)
-                    @test op.cache.vals === vals
+                AR.with_param_scope(p) do
+                    # Use a new time to seed the full cache under this scope.
+                    t = 1.0
+                    full = AR.residual_jacobian(node.ops, collect(eachindex(u)), u, u, p, t)
+                    vals = op.cache.vals
+                    expected_vals = copy(vals)
+                    @test op.cache.pscope == AR.scope_of(p).id
+                    on_miss = _ -> error("expected a same-scope band cache hit")
+                    @test AR.with_band_values(cached -> cached === vals, op, u, p, t, on_miss)
+                    programs = AR.CellPrograms(["cell"])
+                    for (cell, d) in enumerate(dofs)
+                        jac = () -> AR.residual_jacobian(node.ops, [d], u, [u[d]], p, t)
+                        expected = Dict((1, 1) => full[(d, d)])
+                        @test isequal(jac(), expected)
+                        group = AR.GroupCells(programs, reshape(Int32[cell], 1, 1))
+                        @test isequal(task_local_storage(jac, :esi_group_cells, group), expected)
+                        @test op.cache.valid && op.cache.group === nothing
+                        @test op.cache.vals === vals
+                        @test isequal(vals, expected_vals)
+                    end
                 end
             end
         end

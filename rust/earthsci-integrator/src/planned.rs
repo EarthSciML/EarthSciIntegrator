@@ -17,10 +17,10 @@
 //! operators' writes ([`crate::leaf::Bound`]). Parameters are the flattened model's scalar
 //! parameters in code-point order of their names, at their defaults.
 
-use crate::config::{Node, RunConfig, increment_element, increment_range};
+use crate::config::{increment_element, increment_range, Node, RunConfig};
 use crate::forcing::{
-    AverageScope, CarryScope, DataOptions, ForcingTimeline, HeldValues, ModelData, PlanForcing,
-    StartScope, StepScope, TrialHoldScope, plan_forcing,
+    plan_forcing, AverageScope, CarryScope, DataOptions, ForcingTimeline, HeldValues, ModelData,
+    PlanForcing, StartScope, StepScope, TrialHoldScope,
 };
 use crate::operator::{
     Call, ColumnOver, ColumnVariables, JacOverScratch, MatrixStorage, MuPair, Operator, Structure,
@@ -34,12 +34,12 @@ use earthsci_ast::{
     RuntimeArrayParameters, SlotKind, TermOrigin,
 };
 use earthsci_integrator_planner::numeric::{
-    CellProgram, CellScratch, Dofs, Forcing, Program, band_field, band_operators, band_scatter,
+    band_field, band_operators, band_scatter, CellProgram, CellScratch, Dofs, Forcing, Program,
 };
 use earthsci_integrator_solvers::linalg::{
     ColumnAxis, ColumnLayout, ColumnVar, PreparedScatter, ReducedScatter, SparseBlockMatrix,
 };
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::cmp::Reverse;
@@ -8431,7 +8431,7 @@ mod tests {
     fn subcycle_groups_share_relax_cell_programs() {
         use crate::schedule::{RunSpec, SNode};
         use earthsci_integrator_planner::astdiff::AstDiffBands;
-        use earthsci_integrator_planner::{Options, plan_in_memory};
+        use earthsci_integrator_planner::{plan_in_memory, Options};
 
         let mut config: Value = serde_json::from_str(include_str!(
             "../../../tests/conformance/plans/fixtures/box_relax_group/grouped.run.json"
@@ -8710,22 +8710,37 @@ mod tests {
         let base = timeline.at(0.0);
         let _scope = ParamScope::enter(&p);
         let set = |values: &[f64]| {
-            let update = timeline.prepare_array_parameter("M.a", values).unwrap().unwrap();
+            let update = timeline
+                .prepare_array_parameter("M.a", values)
+                .unwrap()
+                .unwrap();
             timeline.apply_array_parameters([update]);
         };
-        assert_eq!(inputs.forcing_set(&prog, base, &p).unwrap().buffer(0), [1.0, 2.0]);
+        assert_eq!(
+            inputs.forcing_set(&prog, base, &p).unwrap().buffer(0),
+            [1.0, 2.0]
+        );
         set(&[3.0, 4.0]);
-        assert_eq!(inputs.forcing_set(&prog, base, &p).unwrap().buffer(0), [3.0, 4.0]);
+        assert_eq!(
+            inputs.forcing_set(&prog, base, &p).unwrap().buffer(0),
+            [3.0, 4.0]
+        );
         set(&[5.0, 6.0]);
-        assert_eq!(inputs.forcing_set(&prog, base, &p).unwrap().buffer(0), [5.0, 6.0]);
+        assert_eq!(
+            inputs.forcing_set(&prog, base, &p).unwrap().buffer(0),
+            [5.0, 6.0]
+        );
         set(&[3.0, 4.0]);
-        assert_eq!(inputs.forcing_set(&prog, base, &p).unwrap().buffer(0), [3.0, 4.0]);
+        assert_eq!(
+            inputs.forcing_set(&prog, base, &p).unwrap().buffer(0),
+            [3.0, 4.0]
+        );
     }
 
     #[test]
     fn scoped_forcing_sets_reuse_the_base_with_fresh_invariants() {
         use earthsci_integrator_planner::astdiff::AstDiffBands;
-        use earthsci_integrator_planner::{Options, plan_in_memory};
+        use earthsci_integrator_planner::{plan_in_memory, Options};
 
         let plan = plan_in_memory(
             "state_bound.run.json",
@@ -9152,7 +9167,7 @@ mod tests {
     #[test]
     fn split_jacobian_promotes_stage_held_nested_arrays() {
         use earthsci_integrator_planner::astdiff::AstDiffBands;
-        use earthsci_integrator_planner::{Options, plan_in_memory};
+        use earthsci_integrator_planner::{plan_in_memory, Options};
 
         let state = json!({"type":"unknown","shape":["x"],"default":1.0});
         let dt = |name| json!({"op":"D","args":[name],"wrt":"t"});

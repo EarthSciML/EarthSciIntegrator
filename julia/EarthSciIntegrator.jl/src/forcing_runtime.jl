@@ -131,12 +131,23 @@ EpochSetRef() = EpochSetRef(nothing)
     forcing_set_for(F, prog, t, cache) -> ForcingSet
 
 The forcing set of program `prog` for a call at `t` (§8.4.1): the buffers its
-slots name, from the epochs [`forcing_key`](@ref) selects. `cache` holds the
-program's set of the last key it was asked for, so a set is built once per
-epoch and program (a new set at each boundary, never an in-place write, §8.4.3).
+slots name, from the epochs [`forcing_key`](@ref) selects. A macro step reuses
+one base set per key so its filled sets can also be reused when groups
+alternate between stage times at a refresh boundary. `cache` holds the last
+base set built and allows it to be reused across steps.
 """
 function forcing_set_for(F::ForcingRuntime, prog, t::Real, cache::EpochSetRef)
     key = forcing_key(F, t)
+    scope = current_param_scope()
+    scope === nothing && return last_epoch_set!(F, prog, key, cache)
+    return lock(scope.lock) do
+        get!(scope.base_sets, (cache, key)) do
+            last_epoch_set!(F, prog, key, cache)
+        end
+    end
+end
+
+function last_epoch_set!(F, prog, key, cache)
     c = cache[]
     c !== nothing && c.key == key && return c.fs
     fs = epoch_forcing_set(F, prog, key)
