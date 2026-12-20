@@ -78,8 +78,14 @@ end
     fx = joinpath(PFIX, "kept_observeds")
     backend = MP.DiffBackend()
     # The pass's check: an intermediate of a parameter observed is refused.
-    doc(name) = Dict("models" => Dict("Fit" => Dict("variables" =>
-        Dict("k" => Dict("type" => "unknown"), name => Dict("type" => "unknown")))))
+    doc(name) = Dict(
+        "models" => Dict(
+            "Fit" => Dict(
+                "variables" =>
+                    Dict("k" => Dict("type" => "unknown"), name => Dict("type" => "unknown"))
+            )
+        )
+    )
     params = Set(["Fit.k"])
     variables = Dict("Fit.k" => nothing, "Fit.h" => nothing)
     @test_throws ErrorException MP.kept_no_derivative(doc("_du_k_1"), variables, params)
@@ -92,11 +98,13 @@ end
     # The differentiated RHS can generate a name used by an unrelated model operator.
     ref(n) = Dict("op" => "apply_operator", "args" => [], "name" => n, "bindings" => Dict())
     definition(body) = Dict{String, Any}("params" => [], "body" => body)
-    registry = MP.OperatorRefs(Dict{String, Any}(
-        "law.d_x" => definition(ref("unrelated")),
-        "unrelated" => definition(42),
-        "helper" => definition(2),
-    ))
+    registry = MP.OperatorRefs(
+        Dict{String, Any}(
+            "law.d_x" => definition(ref("unrelated")),
+            "unrelated" => definition(42),
+            "helper" => definition(2),
+        )
+    )
     own = Dict("law.d_x" => definition(ref("helper")))
     models = Dict("JacobianEval" => Dict{String, Any}("equations" => [Dict("lhs" => "J_1", "rhs" => ref("law.d_x"))]))
     MP.attach_operators!(models, registry, own)
@@ -321,7 +329,7 @@ end
         # D267: the restricted Jacobian reads Params.m from the kept document too.
         @test occursin("esm_integrator_kept", split) == on
         @test JSON.parse(split)["models"]["Params"]["variables"]["m"]["type"] ==
-              (on ? "parameter" : "unknown")
+            (on ? "parameter" : "unknown")
         @test occursin("esm_integrator_kept", read(joinpath(derived, "dv.rhs.esm"), String)) == on
         run, _ = MP.build_plan_run(out)
         MP.forward!(run; history = true)
