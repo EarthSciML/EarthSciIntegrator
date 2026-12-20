@@ -288,6 +288,7 @@ struct Names<'a> {
     observed: HashMap<String, &'a Value>,
     sizes: BTreeMap<String, usize>,
     unbound: BTreeSet<String>,
+    state_reads: RefCell<HashMap<String, Option<bool>>>,
 }
 
 impl<'a> Names<'a> {
@@ -298,6 +299,7 @@ impl<'a> Names<'a> {
             observed: HashMap::new(),
             sizes: BTreeMap::new(),
             unbound: BTreeSet::new(),
+            state_reads: RefCell::new(HashMap::new()),
         };
         let mut declared: Vec<(String, Option<&str>)> = Vec::new();
         for (x, d) in doc["index_sets"].as_object().into_iter().flatten() {
@@ -454,29 +456,49 @@ impl<'a> Names<'a> {
     /// Whether `e` reads a state, directly or through observeds (`t` does
     /// not count): a declared variable with a `D` equation, or one of
     /// `unbound`.
-    fn reads_state(&self, e: &Value, seen: &mut Vec<String>) -> bool {
+    fn reads_state(&self, e: &Value) -> bool {
+        self.state_dependency(e) == Some(true)
+    }
+
+    // None means a back edge prevented a definitive negative result.
+    // Do not cache that result: the cycle may reach a state via an ancestor.
+    fn state_dependency(&self, e: &Value) -> Option<bool> {
         match e {
             Value::String(s) => {
                 if self.states.contains(s) || self.unbound.contains(s) {
-                    return true;
+                    return Some(true);
                 }
-                if seen.contains(s) {
-                    return false;
+                if let Some(&r) = self.state_reads.borrow().get(s) {
+                    return r;
                 }
-                match self.observed.get(s) {
-                    None => false,
-                    Some(d) => {
-                        seen.push(s.clone());
-                        let r = self.reads_state(d, seen);
-                        seen.pop();
-                        r
-                    }
+                let Some(d) = self.observed.get(s) else {
+                    return Some(false);
+                };
+                self.state_reads.borrow_mut().insert(s.clone(), None);
+                let r = self.state_dependency(d);
+                if r.is_some() {
+                    self.state_reads.borrow_mut().insert(s.clone(), r);
+                } else {
+                    self.state_reads.borrow_mut().remove(s);
                 }
+                r
             }
-            Value::Array(a) => a.iter().any(|x| self.reads_state(x, seen)),
-            Value::Object(m) => m.values().any(|x| self.reads_state(x, seen)),
-            _ => false,
+            Value::Array(a) => self.any_state_dependency(a.iter()),
+            Value::Object(m) => self.any_state_dependency(m.values()),
+            _ => Some(false),
         }
+    }
+
+    fn any_state_dependency<'b>(&self, values: impl Iterator<Item = &'b Value>) -> Option<bool> {
+        let mut result = Some(false);
+        for x in values {
+            match self.state_dependency(x) {
+                Some(true) => return Some(true),
+                Some(false) => {}
+                None => result = None,
+            }
+        }
+        result
     }
 
     /// A `faq`'s indices and bounds. Site discovery takes only cell maps.
@@ -654,8 +676,7 @@ fn comparison_occurrences(doc: &Value, offsets: bool, reductions: bool) -> Vec<(
         let args = c["args"].as_array().map(|a| a.as_slice()).unwrap_or(&[]);
         if COMPARISONS.contains(&op) && args.len() == 2 {
             if let Some(mut s) = site(op, &args[0], &args[1], ctx, names) {
-                s.state_free = !(names.reads_state(&args[0], &mut Vec::new())
-                    || names.reads_state(&args[1], &mut Vec::new()));
+                s.state_free = !(names.reads_state(&args[0]) || names.reads_state(&args[1]));
                 out.push((path, s));
             }
         } else if matches!(op, "and" | "or" | "not") {

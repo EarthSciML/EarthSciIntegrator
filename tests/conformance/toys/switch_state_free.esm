@@ -2,7 +2,7 @@
  "esm": "2.1.0",
  "metadata": {
   "name": "switch_state_free",
-  "description": "D266: forty switching surfaces whose functions read no state, q_i = w_i t > 0 with w_i = 0 but in cells 3 (0.5) and 7 (-0.5), so that every one starts at g = 0, and t >= 1, at g = 0 at the second invocation's start; and one that reads a state, s > 0, at g = 0 at the first. x_i' = 1 where q_i > 0 and -1 elsewhere, s' = 1, z' = 2 where s > 0 plus 1 from t = 1."
+  "description": "D266: q_i = w_i t starts at zero in all 40 cells. Only cells 3 and 7 have nonzero w_i (0.5 and -0.5). The state-free predicate q_i + t >= 0.375 switches inside the first invocation in all cells, with 38 crossing together at t = 0.375. x_i' = 1 where q_i > 0 and -1 elsewhere, plus 1 once the second predicate is true. s' = 1 and z' = 2 where the state-reading predicate s > 0 is true, plus 1 from t = 1."
  },
  "index_sets": {
   "cell": {
@@ -71,6 +71,12 @@
       0.0
      ],
      "description": "slope of q"
+    },
+    "inv_second": {
+     "type": "parameter",
+     "units": "1/s",
+     "default": 1.0,
+     "description": "scale for the time-dependent threshold"
     },
     "q": {
      "type": "unknown",
@@ -170,23 +176,60 @@
          ]
         },
         "expr": {
-         "op": "ifelse",
+         "op": "+",
          "args": [
           {
-           "op": ">",
+           "op": "ifelse",
            "args": [
             {
-             "op": "index",
+             "op": ">",
              "args": [
-              "q",
-              "i"
+              {
+               "op": "index",
+               "args": [
+                "q",
+                "i"
+               ]
+              },
+              0
              ]
             },
-            0
+            1,
+            -1
            ]
           },
-          1,
-          -1
+          {
+           "op": "ifelse",
+           "args": [
+            {
+             "op": ">=",
+             "args": [
+              {
+               "op": "+",
+               "args": [
+                {
+                 "op": "*",
+                 "args": [
+                  "inv_second",
+                  "t"
+                 ]
+                },
+                {
+                 "op": "index",
+                 "args": [
+                  "q",
+                  "i"
+                 ]
+                }
+               ]
+              },
+              0.375
+             ]
+            },
+            1,
+            0
+           ]
+          }
          ]
         }
        }

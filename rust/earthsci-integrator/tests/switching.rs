@@ -518,6 +518,39 @@ fn a_site_reads_a_state_or_is_a_function_of_t_and_data() {
 }
 
 #[test]
+fn state_free_discovery_reuses_shared_observed_dependencies() {
+    use earthsci_integrator::switching::discover;
+
+    let mut vars = serde_json::Map::new();
+    let mut eqs = Vec::new();
+    for i in 0..=35 {
+        let name = format!("q{i}");
+        vars.insert(name.clone(), json!({"type": "unknown", "shape": ["cell"]}));
+        let rhs = if i == 0 {
+            json!("t")
+        } else {
+            let prev = format!("M.q{}", i - 1);
+            json!({"op": "+", "args": [prev, prev]})
+        };
+        eqs.push(json!({"lhs": format!("M.{name}"), "rhs": rhs}));
+    }
+    for i in 0..2 {
+        let name = format!("x{i}");
+        vars.insert(name.clone(), json!({"type": "unknown", "shape": ["cell"]}));
+        let operand = json!({"op": "+", "args": ["t", {"op": "index", "args": ["M.q35", "i"]}]});
+        eqs.push(json!({
+            "lhs": {"op": "D", "args": [format!("M.{name}")], "wrt": "t"},
+            "rhs": {"op": "faq", "args": [], "output_idx": ["i"], "ranges": {"i": [1, 2]},
+                "expr": {"op": "ifelse", "args": [{"op": ">", "args": [operand, i]}, 1, 0]}}
+        }));
+    }
+    let doc = json!({"models": {"M": {"variables": vars, "equations": eqs}}});
+    let sites = discover(&doc);
+    assert_eq!(sites.len(), 2);
+    assert!(sites.iter().all(|s| s.cells() == 2 && s.state_free));
+}
+
+#[test]
 fn zero_start_resolves_outgoing_modes_before_checking_sliding() {
     let out = plan_case("slide", "Rodas4", "_zero_start", |rc| {
         rc["model"] = conformance()

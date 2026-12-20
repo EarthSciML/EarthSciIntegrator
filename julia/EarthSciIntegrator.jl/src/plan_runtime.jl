@@ -1549,17 +1549,17 @@ function switching_cells(sw::SwitchingDocs)
     return gc
 end
 
-"""Visit the plan and program slots of the surfaces written by this evaluation of `g`."""
+"""Visit the plan slot, program slot, and site index of each surface written by this evaluation of `g`."""
 function foreach_switching_point(f, sw::SwitchingDocs, gc)
     if gc === nothing
-        for (slot, gs, n) in sw.sites, c in 0:(n - 1)
-            f(slot + c, gs + c)
+        for (site, (slot, gs, n)) in enumerate(sw.sites), c in 0:(n - 1)
+            f(slot + c, gs + c, site)
         end
         return nothing
     end
     # The other cells of a cell program's output are unspecified.
     sets = gc.programs.sets
-    for ((slot, gs, _), block) in zip(sw.sites, sw.blocks)
+    for (site, ((slot, gs, _), block)) in enumerate(zip(sw.sites, sw.blocks))
         for cell in eachcol(gc.cells)
             ranges = map(block.sets, block.storage) do set, storage
                 i = findfirst(==(set), sets)
@@ -1569,7 +1569,7 @@ function foreach_switching_point(f, sw::SwitchingDocs, gc)
             end
             for coords in Iterators.product(ranges...)
                 offset = sum((c - first(r)) * stride for (c, r, stride) in zip(coords, block.storage, block.strides); init = 0)
-                f(slot + offset, gs + offset)
+                f(slot + offset, gs + offset, site)
             end
         end
     end
@@ -1586,7 +1586,7 @@ function switches(op::PlannedOperator)
     slots = Int[]
     sw = op_switching(op)
     sw === nothing && return slots
-    foreach_switching_point((slot, _) -> push!(slots, slot), sw, switching_cells(sw))
+    foreach_switching_point((slot, _, _) -> push!(slots, slot), sw, switching_cells(sw))
     return slots
 end
 function switch_zero_sides(op::PlannedOperator)
@@ -1597,14 +1597,21 @@ end
 function switch_state_free(op::PlannedOperator)
     sw = op_switching(op)
     sw === nothing && return Pair{Int, Bool}[]
-    return Pair{Int, Bool}[k => f for ((slot, _, n), f) in zip(sw.sites, sw.state_free) for k in slot:(slot + n - 1)]
+    return switch_state_free(sw)
+end
+function switch_state_free(sw::SwitchingDocs)
+    flags = Pair{Int, Bool}[]
+    foreach_switching_point(sw, switching_cells(sw)) do slot, _, site
+        push!(flags, slot => sw.state_free[site])
+    end
+    return flags
 end
 function switching!(op::PlannedOperator, out, u, p, t)
     sw = op_switching(op)
     sw === nothing && return out
     gc = switching_cells(sw)
     return evaluate(sw.g, u, p, t, _doc_forcing(op, sw.g, sw.g_fs, t); at_cells = gc !== nothing) do du
-        foreach_switching_point(sw, gc) do slot, gs
+        foreach_switching_point(sw, gc) do slot, gs, _
             out[slot] = du[gs]
         end
         out

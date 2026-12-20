@@ -79,6 +79,23 @@ end
 # so it is left out of the accuracy checks.
 const _SW_METHODS = ("TRBDF2", "Kvaerno4", "Tsit5")
 
+mutable struct SimultaneousSwitches <: SW.AbstractOperator
+    n::Int
+    probes::Int
+    fields::Int
+end
+SW.switches(op::SimultaneousSwitches) = collect(1:op.n)
+SW.switch_zero_sides(op::SimultaneousSwitches) = [i => Int8(-1) for i in 1:op.n]
+SW.switch_state_free(op::SimultaneousSwitches) = [i => true for i in 1:op.n]
+function SW.switching!(op::SimultaneousSwitches, out, u, p, t)
+    op.probes += 1
+    return fill!(out, t - 0.5)
+end
+function SW.eval_rhs!(out, op::SimultaneousSwitches, u, p, t)
+    op.fields += 1
+    return fill!(out, 0.0)
+end
+
 @testset "switching surfaces (spec/methods.md §16)" begin
     @testset "documents" begin
         doc = JSON.parsefile(joinpath(CONF, "toys", "switch_slide.esm"))
@@ -188,6 +205,27 @@ const _SW_METHODS = ("TRBDF2", "Kvaerno4", "Tsit5")
             [("M.o", true), ("t", true), ("M.k", true), ("M.r", false), ("M.s", false), (Dict("op" => "+", "args" => Any["M.u", "t"]), false)]
     end
 
+    @testset "shared observed dependencies are classified once" begin
+        expr(op, args...) = Dict("op" => op, "args" => collect(Any, args))
+        array = Dict("type" => "unknown", "shape" => ["cell"])
+        vars = Dict("q0" => array)
+        eqs = [Dict{String, Any}("lhs" => "M.q0", "rhs" => "t")]
+        for i in 1:35
+            vars["q$i"] = array
+            prev = "M.q$(i - 1)"
+            push!(eqs, Dict("lhs" => "M.q$i", "rhs" => expr("+", prev, prev)))
+        end
+        for i in 0:1
+            vars["x$i"] = array
+            operand = expr("+", "t", expr("index", "M.q35", "i"))
+            faq = Dict("op" => "faq", "args" => [], "output_idx" => ["i"], "ranges" => Dict("i" => [1, 2]),
+                "expr" => expr("ifelse", expr(">", operand, i), 1, 0))
+            push!(eqs, Dict("lhs" => merge(expr("D", "M.x$i"), Dict("wrt" => "t")), "rhs" => faq))
+        end
+        sites = SW.discover(Dict("models" => Dict("M" => Dict("variables" => vars, "equations" => eqs))))
+        @test length(sites) == 2 && all(s -> SW.site_cells(s) == 2 && s.state_free, sites)
+    end
+
     @testset "a surface that reads no state is decided without fields (D266)" begin
         out = _switch_plan("state_free", "TRBDF2")
         function go(on)
@@ -203,7 +241,7 @@ const _SW_METHODS = ("TRBDF2", "Kvaerno4", "Tsit5")
                 end
                 r = profile_report()
                 _, routs, _ = SW.replay(run)
-                n = sum(d["evaluations"] for d in r["documents"] if occursin("rhs", d["document"]); init = 0)
+                n = sum(d["evaluations"] for d in r["documents"] if endswith(d["document"], ".rhs"); init = 0)
                 return run, pp, n, _bitwise(routs, run.outputs)
             finally
                 SW._STATE_FREE_RATES[] = true
@@ -217,12 +255,34 @@ const _SW_METHODS = ("TRBDF2", "Kvaerno4", "Tsit5")
             all(i -> fast.outputs[i][1] === slow.outputs[i][1] && SW.bitwise_same(fast.outputs[i][2], slow.outputs[i][2]), eachindex(fast.outputs))
         # 41 surfaces start at g = 0 in the first invocation, decided in at
         # least two passes, and 39 in the second; only `M.s > 0` needs the
-        # fields, two per pass.
-        @test nslow - nfast >= 2 * (2 * 40 + 39)
+        # fields, two per pass. Another 40 surfaces cross inside the first invocation.
+        @test nslow - nfast >= 2 * (2 * 40 + 39 + 40)
         u = fast.outputs[end][2]
         x = u[SW.layout_dofs(pp, ["M.x"])]
-        @test x ≈ [i == 3 ? 2.0 : -2.0 for i in 1:40] atol = 1.0e-9
+        @test x ≈ [(i == 3 ? 2.0 : -2.0) + 2.0 - 0.375 / (i == 3 ? 1.5 : i == 7 ? 0.5 : 1.0) for i in 1:40] atol = 1.0e-9
         @test u[SW.layout_dofs(pp, ["M.s", "M.z"])] ≈ [2.0, 5.0] atol = 1.0e-9
+    end
+
+    @testset "simultaneous crossings share one working mode" begin
+        n = 4096
+        op = SimultaneousSwitches(n, 0, 0)
+        sw = SW.SwitchState(op, 0, true)
+        u = p = Float64[]
+        SW.sw_start!(sw, u, p, 0.5)
+        # One initial g and two probes shared across both passes.
+        @test (op.probes, op.fields) == (3, 0)
+        @test all(==(1), sw.mode.side)
+        SW.sw_start!(sw, u, p, 0.0)
+        before = sw.mode
+        start, stop = SW.monitors(sw, u, p, 0.0), SW.monitors(sw, u, p, 1.0)
+        SW.sw_after!(sw, start, stop, u, p, 1.0) # warm up before measuring
+        sw.mode = before
+        op.probes = op.fields = 0
+        # Copying an n-byte side vector for each slot alone would use n² bytes.
+        @test (@allocated SW.sw_after!(sw, start, stop, u, p, 1.0)) < n^2 ÷ 2
+        # One ending g and two probes shared across all slots.
+        @test (op.probes, op.fields) == (3, 0)
+        @test all(==(-1), before.side) && all(==(1), sw.mode.side)
     end
 
     @testset "a comparison exactly at 0 starts on its side as written (issue #136, D180)" begin

@@ -2680,13 +2680,21 @@ impl Switching {
         Some(scope)
     }
 
-    /// Visit the surfaces this evaluation of `g` writes, with their slots
-    /// in the plan and in the switching document. A cell program leaves
-    /// the other cells' outputs untouched.
-    fn for_each_point(&self, scope: Option<&Scope>, mut f: impl FnMut(usize, usize)) {
+    fn state_free_points(&self) -> Vec<(usize, bool)> {
+        let mut flags = Vec::new();
+        self.for_each_point(self.scoped_cells().as_ref(), |slot, _, site| {
+            flags.push((slot, self.state_free[site]));
+        });
+        flags
+    }
+
+    /// Visit each surface this evaluation of `g` writes, giving its plan slot,
+    /// program slot and site index. A cell program leaves the other cells'
+    /// outputs untouched.
+    fn for_each_point(&self, scope: Option<&Scope>, mut f: impl FnMut(usize, usize, usize)) {
         let layout = self.g.prog.program().layout();
         if let Some((sets, cells)) = scope {
-            for site in &self.sites {
+            for (i, site) in self.sites.iter().enumerate() {
                 let block = &layout.u[site.block];
                 for cell in cells.chunks_exact(sets.len()) {
                     let mut offsets = vec![0];
@@ -2706,16 +2714,16 @@ impl Switching {
                             .collect();
                     }
                     for off in offsets {
-                        f(site.slot + off, block.base + off);
+                        f(site.slot + off, block.base + off, i);
                     }
                 }
             }
             return;
         }
-        for site in &self.sites {
+        for (i, site) in self.sites.iter().enumerate() {
             let block = &layout.u[site.block];
             for c in 0..site.cells {
-                f(site.slot + c, block.base + c);
+                f(site.slot + c, block.base + c, i);
             }
         }
     }
@@ -3531,7 +3539,7 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
     fn switches(&self) -> Vec<usize> {
         let mut slots = Vec::new();
         if let Some(s) = &self.switching {
-            s.for_each_point(s.scoped_cells().as_ref(), |slot, _| slots.push(slot));
+            s.for_each_point(s.scoped_cells().as_ref(), |slot, _, _| slots.push(slot));
         }
         slots
     }
@@ -3550,13 +3558,7 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
     fn switch_state_free(&self) -> Vec<(usize, bool)> {
         self.switching
             .as_ref()
-            .map(|s| {
-                s.sites
-                    .iter()
-                    .zip(&s.state_free)
-                    .flat_map(|(site, &f)| (site.slot..site.slot + site.cells).map(move |k| (k, f)))
-                    .collect()
-            })
+            .map(Switching::state_free_points)
             .unwrap_or_default()
     }
     fn switching(&self, out: &mut [f64], u: &[T], p: &[f64], t: f64) {
@@ -3565,11 +3567,11 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
         };
         let scope = s.scoped_cells();
         let done = s.g.eval_with_scope(u, p, t, scope.is_some(), |du| {
-            s.for_each_point(scope.as_ref(), |slot, off| out[slot] = du[off]);
+            s.for_each_point(scope.as_ref(), |slot, off, _| out[slot] = du[off]);
         });
         if let Err(e) = done {
             self.record("switching", e);
-            s.for_each_point(scope.as_ref(), |slot, _| out[slot] = f64::NAN);
+            s.for_each_point(scope.as_ref(), |slot, _, _| out[slot] = f64::NAN);
         }
     }
     fn forcing_refresh_times(&self) -> Vec<f64> {
@@ -8652,7 +8654,7 @@ mod tests {
             sites: Switching::bind_sites(&g, &[(ids[0], 0, 4), (ids[1], 4, 4)]).unwrap(),
             g: bind(g),
             zero: vec![1, 1],
-            state_free: vec![false, false],
+            state_free: vec![false, true],
             n_params: 0,
             rhs: Some(shifted),
             jac: None,
@@ -8683,7 +8685,7 @@ mod tests {
             let second = u.map(|x| x - 1.5);
             let wanted_slots = [want[0], want[1], 4 + want[0], 4 + want[1]];
             let mut bound = Vec::new();
-            sw.for_each_point(cell_scope().as_ref(), |slot, off| {
+            sw.for_each_point(cell_scope().as_ref(), |slot, off, _| {
                 bound.push(slot);
                 let expected = if slot < 4 {
                     first[slot]
@@ -8696,7 +8698,7 @@ mod tests {
             let mut reported = Vec::new();
             let scope = sw.scoped_cells();
             sw.g.eval_with_scope(&u, &p, 0.0, scope.is_some(), |du| {
-                sw.for_each_point(scope.as_ref(), |slot, off| {
+                sw.for_each_point(scope.as_ref(), |slot, off, _| {
                     reported.push(slot);
                     assert_eq!(du[off].to_bits(), full_g[off].to_bits());
                 });
@@ -8707,6 +8709,13 @@ mod tests {
             } else {
                 assert_eq!(reported, [0, 1, 2, 3, 4, 5, 6, 7]);
             }
+            assert_eq!(
+                sw.state_free_points(),
+                reported
+                    .into_iter()
+                    .map(|slot| (slot, slot >= 4))
+                    .collect::<Vec<_>>()
+            );
         }
         // If a shifted document cannot use a cell program, it may still
         // read shifts at other cells, so keep monitoring every surface.

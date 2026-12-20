@@ -203,10 +203,11 @@ struct _DocNames
     observed::Dict{String, Any}
     sizes::Dict{String, Int}
     unbound::Set{String}
+    state_reads::Dict{String, Union{Nothing, Bool}}
 end
 
 function _DocNames(doc)
-    n = _DocNames(Dict{String, Vector{String}}(), Set{String}(), Dict{String, Any}(), Dict{String, Int}(), Set{String}())
+    n = _DocNames(Dict{String, Vector{String}}(), Set{String}(), Dict{String, Any}(), Dict{String, Int}(), Set{String}(), Dict{String, Union{Nothing, Bool}}())
     declared = Tuple{String, Any}[]
     for (x, d) in get(doc, "index_sets", Dict())
         sz = get(d, "size", nothing)
@@ -316,22 +317,33 @@ end
 
 # Whether `e` reads a state, directly or through observeds (`t` does not
 # count): a declared variable with a `D` equation, or one of `n.unbound`.
-function _reads_state(n::_DocNames, e, seen::Vector{String})
+_reads_state(n::_DocNames, e) = _state_dependency(n, e) === true
+
+# nothing means a back edge prevented a definitive negative result.
+# Do not cache that result: the cycle may reach a state via an ancestor.
+function _state_dependency(n::_DocNames, e)
     if e isa AbstractString
         (e in n.states || e in n.unbound) && return true
-        e in seen && return false
+        haskey(n.state_reads, e) && return n.state_reads[e]
         d = get(n.observed, e, nothing)
         d === nothing && return false
-        push!(seen, e)
-        r = _reads_state(n, d, seen)
-        pop!(seen)
+        n.state_reads[e] = nothing
+        r = _state_dependency(n, d)
+        if r === nothing
+            delete!(n.state_reads, e)
+        else
+            n.state_reads[e] = r
+        end
         return r
-    elseif e isa AbstractVector
-        return any(x -> _reads_state(n, x, seen), e)
-    elseif e isa AbstractDict
-        return any(x -> _reads_state(n, x, seen), values(e))
     end
-    return false
+    xs = e isa AbstractDict ? values(e) : e isa AbstractVector ? e : ()
+    result = false
+    for x in xs
+        r = _state_dependency(n, x)
+        r === true && return true
+        r === nothing && (result = nothing)
+    end
+    return result
 end
 
 # A `faq`'s indices and bounds. Site discovery takes only cell maps.
@@ -384,7 +396,7 @@ end
 function _site(n::_DocNames, op, a, b, ctx)
     zero = zero_side(op)
     (_varies(n, a, String[]) || _varies(n, b, String[])) || return nothing
-    state_free = !(_reads_state(n, a, String[]) || _reads_state(n, b, String[]))
+    state_free = !(_reads_state(n, a) || _reads_state(n, b))
     none = String[]
     if _scalar(n, a, none, none) && _scalar(n, b, none, none)
         return _make_site(a, b, none, Int[], Int[], none, false, zero, a, b, none; state_free)
@@ -983,26 +995,25 @@ end
 function sw_after!(s::SwitchState, start, stop, u, p, t)
     n = length(s.ks)
     cross(j) = start[j] >= 0 && stop[j] < 0
-    for i in copy(s.mode.sliding)
+    before = s.mode
+    mode = SwMode(copy(before.side), copy(before.sliding))
+    filter!(mode.sliding) do i
         up = cross(n + 2i)
-        if up || cross(n + 2i - 1)
-            side = copy(s.mode.side)
-            side[i] = up ? 1 : -1
-            s.mode = SwMode(side, Int[j for j in s.mode.sliding if j != i])
-        end
+        (up || cross(n + 2i - 1)) || return true
+        mode.side[i] = up ? 1 : -1
+        return false
     end
     g = switching_values(s, u, p, t)
     free = _FreeRates()
     for (i, gi) in enumerate(g)
         if cross(i)
-            side = gi > 0 ? Int8(1) : gi < 0 ? Int8(-1) : s.mode.side[i]
-            r = _reached(s, s.mode, i, side, u, p, t, free)
-            mode = SwMode(copy(s.mode.side), copy(s.mode.sliding))
+            side = gi > 0 ? Int8(1) : gi < 0 ? Int8(-1) : mode.side[i]
+            r = _reached(s, mode, i, side, u, p, t, free)
             _decide!(mode, i, r)
             r == 0 && _check_sliding(s, mode, i, u, p, t)
-            s.mode = mode
         end
     end
+    s.mode = mode
     return s
 end
 
