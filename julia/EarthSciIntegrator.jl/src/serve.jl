@@ -25,6 +25,9 @@ mutable struct PlanServer
     # The initial document as loaded once, which a run's initial state is
     # built from with the run's values as parameter overrides.
     initial_input::Any
+    projection_fired::Union{Nothing, Bool}
+    # Broadcast seeds for states the loaded plan leaves without a value.
+    unset_initial::Dict{String, Float64}
     # The names the `ic` equations read (`ic_read_names`), and whether one is
     # a data-fed parameter.
     ic_names::Set{String}
@@ -66,15 +69,34 @@ function PlanServer(
     path = joinpath(dir, rel)
     file = EarthSciAST.load_path(path)
     flat = EarthSciAST.flatten(file)
-    # Like build_plan_document, projection pushdown takes the source document.
-    input = get(pp.builds.switches, "projection_pushdown", false) ? file : flat
     ic_names = ic_read_names(flat)
     ic_forcing = pp.forcing !== nothing && any(in(ic_names), keys(plan["forcing"]))
     dofs = Dict{String, Vector{Int}}(x => d for (x, d) in pp.prob.variables)
+    input, projection_fired = flat, nothing
+    unset_initial = Dict{String, Float64}()
+    if !isempty(ic_names) && !ic_forcing
+        build_flat = flat
+        if get(pp.builds.switches, "projection_pushdown", false)
+            base = dirname(abspath(path))
+            rewritten_file, rewritten = EarthSciAST._pushdown_input(file, nothing, Dict{String, Int}(), base)
+            input = EarthSciAST._prepare_run(rewritten_file; base_path = base)
+            projection_fired = rewritten !== nothing
+            build_flat = input.flat
+        end
+        # A separate initialization system can set or read states after their
+        # defaults are seeded. Let its build determine which values are missing.
+        if isempty(build_flat.initialization_equations)
+            ic_targets = Set(first.(build_flat.field_ics))
+            for (n, v) in build_flat.state_variables
+                v.default === nothing && !(n in ic_targets) && haskey(dofs, n) &&
+                    all(i -> isnan(run.u0[i]), dofs[n]) && (unset_initial[n] = 0.0)
+            end
+        end
+    end
     # In named mode, array elements in p can only be set by their array's name.
     pindex = Dict{String, Int}(x => i for (i, x) in enumerate(pp.prob.pnames) if named === nothing || !occursin('[', x))
     return PlanServer(
-        run, pp, copy(run.u0), copy(run.p), dofs, pindex, path, flat, nothing, input, ic_names, ic_forcing,
+        run, pp, copy(run.u0), copy(run.p), dofs, pindex, path, flat, nothing, input, projection_fired, unset_initial, ic_names, ic_forcing,
         Dict{String, Any}(), 0.0, named
     )
 end
@@ -109,13 +131,17 @@ function flatten_default(v)
     return shape, out
 end
 
-function build_served_initial_problem(s::PlanServer, file; p = Dict{String, Any}())
-    # Like build_plan_document, give projection pushdown the source document
-    # so it can rewrite it before flattening.
-    input = file isa EarthSciAST.FlattenedSystem || get(s.pp.builds.switches, "projection_pushdown", false) ? file :
+function build_served_initial_problem(s::PlanServer, file; p = Dict{String, Any}(), u0 = nothing)
+    projection_prepared = file isa EarthSciAST.PreparedRun
+    # A caller supplying an edited document still needs the document pass.
+    input = if projection_prepared || file isa EarthSciAST.FlattenedSystem || get(s.pp.builds.switches, "projection_pushdown", false)
+        file
+    else
         EarthSciAST.flatten(file)
+    end
     return build_problem(
-        s.pp.builds, input, s.run.tspan; fill = NaN, compiler = :native, program_build = true, p,
+        s.pp.builds, input, s.run.tspan; fill = NaN, compiler = :native, program_build = true, p, u0,
+        projection_prepared,
         runtime_array_parameters = runtime_arrays_for(s.pp.array_slots, s.initial_flat, nothing), note = false
     )
 end
@@ -157,9 +183,15 @@ function initial_with_defaults(s::PlanServer, defaults::AbstractDict)
     (isempty(defaults) || !any(in(s.ic_names), keys(defaults))) && return copy(s.u0)
     s.ic_forcing && return data_initial_state(edited_initial_file(s, defaults), s.pp.forcing, s.run.tspan, s.pp.layout, s.pp.builds)
     p = Dict{String, Any}(String(n) => v for (n, v) in defaults if haskey(s.initial_flat.parameters, String(n)))
-    prob = build_served_initial_problem(s, s.initial_input; p)
+    # Seed uninitialized states before the build can refuse them. The
+    # request's states are applied by serve_run! after the IC evaluation.
+    u0 = isempty(s.unset_initial) ? nothing : s.unset_initial
+    prob = build_served_initial_problem(s, s.initial_input; p, u0)
     u = initial_state_in_layout(prob.u0, prob.var_map, s.pp.layout) do n
         throw(ConfigError("$(basename(s.initial_path)) with the run's defaults has no state element $n"))
+    end
+    for n in keys(s.unset_initial)
+        u[s.dofs[n]] .= NaN
     end
     # EarthSciAST may return NaN for an invalid IC with run-supplied defaults.
     # Keep NaN placeholders for states whose initial values the plan leaves unset.
@@ -168,7 +200,9 @@ function initial_with_defaults(s::PlanServer, defaults::AbstractDict)
             throw(ConfigError("$(basename(s.initial_path)): initial condition for $(s.pp.layout.names[i]) evaluated to NaN"))
         end
     end
-    note_build!(s.pp.builds, "initial state", problem_records(prob))
+    records = problem_records(prob)
+    s.projection_fired === nothing || (records = with_projection_record(records, s.projection_fired))
+    note_build!(s.pp.builds, "initial state", records)
     return u
 end
 

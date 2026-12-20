@@ -3,6 +3,19 @@ using JSON
 using Test
 @isdefined(REPO) || include("paths.jl")
 
+struct UnvisitedICDependency <: EarthSciIntegrator.EarthSciAST.ASTExpr end
+EarthSciIntegrator.EarthSciAST.free_variables(::UnvisitedICDependency) = error("unneeded IC dependency was visited")
+
+@testset "IC dependency checks stop at the first match" begin
+    ESI = EarthSciIntegrator
+    AST = ESI.EarthSciAST
+    flat = AST.FlattenedSystem(
+        ; equations = [AST.Equation(AST.VarExpr("M.observed"), UnvisitedICDependency())],
+        field_ics = ["M.x" => AST.VarExpr("M.observed"), "M.y" => AST.VarExpr("M.fed")]
+    )
+    @test ESI.ic_reads(flat, Set(["M.fed"]))
+end
+
 @testset "Gathering rebuilt gridded initial conditions" begin
     ESI = EarthSciIntegrator
     layout = ESI.DofLayout(Dict("M.x" => [64, 64], "M.y" => Int[]))
@@ -135,9 +148,7 @@ end
         edited_prob = ESI.build_served_initial_problem(s, ESI.edited_initial_file(s, defaults))
         from_edit = ESI.initial_state_in_layout(n -> error(n), edited_prob.u0, edited_prob.var_map, s.pp.layout)
         @test reinterpret(UInt64, ESI.initial_with_defaults(s, defaults)) == reinterpret(UInt64, from_edit)
-        # With projection pushdown on, the initial state of a run with other
-        # defaults is built from the document, which the pass rewrites
-        # before it is flattened.
+        # A projection pushdown miss still uses the prepared initial document.
         selection = ESI.NAMED_ARRAY_SLOTS ? ["M.a"] : nothing
         pd = ESI.PlanServer(plan; array_parameters = selection, passes = "projection_pushdown=on")
         @test ESI.serve_run!(pd, Dict{String, Any}("M.a" => [3, 5])).outputs == run.outputs
@@ -202,15 +213,16 @@ end
         "operators" => Dict("main" => Dict("select" => Dict("components" => "M"))),
         "step" => Dict("dt" => 1), "schedule" => Dict("leaf" => "main", "alg" => "ForwardEuler", "dt" => "step"),
     )
-    planned(dir, k, a) = begin
+    planned(dir, k, a; doc = model(k, a)) = begin
         mkpath(dir)
-        write(joinpath(dir, "model.esm"), JSON.json(model(k, a)))
+        write(joinpath(dir, "model.esm"), JSON.json(doc))
         write(joinpath(dir, "run.json"), JSON.json(config))
         ESI.write_plan(ESI.plan(joinpath(dir, "run.json")), joinpath(dir, "plan"))
         joinpath(dir, "plan")
     end
     mktempdir() do dir
-        s = ESI.PlanServer(planned(joinpath(dir, "base"), 2.0, [1.0, 2.0]))
+        plan = planned(joinpath(dir, "base"), 2.0, [1.0, 2.0])
+        s = ESI.PlanServer(plan)
         @test issubset(["M.k", "M.a"], s.ic_names)
         for (n, (values, k, a)) in enumerate(
                 (
@@ -223,6 +235,99 @@ end
             forward!(run)
             # x starts at a and y at 2k (their `ic` equations).
             @test ESI.serve_run!(s, values).outputs == run.outputs
+        end
+        @testset "initial rebuild uses the loaded document" begin
+            fresh = ESI.PlanServer(plan)
+            mv(fresh.initial_path, joinpath(dir, "initial.esm"))
+            run = ESI.serve_run!(fresh, Dict("M.k" => 4.0))
+            @test run.u0[fresh.dofs["M.y"]] == [8.0]
+        end
+    end
+    @testset "states without initial values are seeded before rebuilding" begin
+        mktempdir() do dir
+            doc = model(2.0, [1.0, 2.0])
+            m = doc["models"]["M"]
+            for n in ("z", "w")
+                m["variables"][n] = Dict("type" => "unknown", "shape" => ["cell"])
+                push!(m["equations"], Dict("lhs" => Dict("op" => "D", "args" => ["M.$n"], "wrt" => "t"), "rhs" => "M.a"))
+            end
+            s = ESI.PlanServer(planned(dir, 2.0, [1.0, 2.0]; doc))
+            @test Set(keys(s.unset_initial)) == Set(["M.z", "M.w"])
+            values = Dict{String, Any}("M.k" => 4.0, "M.z" => [5.0, 6.0])
+            u = ESI.initial_with_defaults(s, values)
+            @test all(isnan, u[s.dofs["M.w"]])
+            values["M.w"] = [7.0, 8.0]
+            run = ESI.serve_run!(s, values)
+            @test run.u0[s.dofs["M.z"]] == [5.0, 6.0]
+            @test run.u0[s.dofs["M.w"]] == [7.0, 8.0]
+            @test run.u0[s.dofs["M.y"]] == [8.0]
+        end
+    end
+    @testset "initial builds reuse a matching projection rewrite" begin
+        mktempdir() do dir
+            doc = model(2.0, [1.0, 2.0])
+            m = doc["models"]["M"]
+            for n in ("source", "record", "receiver")
+                doc["index_sets"][n] = Dict("kind" => "interval", "size" => 1)
+            end
+            for (n, axis, value) in (
+                    ("west", "source", 0.0), ("south", "source", 0.0), ("east", "source", 2.0),
+                    ("north", "source", 2.0), ("lon", "record", 1.0), ("lat", "record", 1.0),
+                )
+                m["variables"][n] = Dict("type" => "unknown", "shape" => [axis])
+                push!(m["equations"], Dict("lhs" => n, "rhs" => Dict("op" => "const", "args" => [], "value" => [value])))
+            end
+            m["variables"]["transfer"] = Dict("type" => "parameter", "shape" => ["source", "receiver"], "default" => 3.0)
+            m["variables"]["emissions"] = Dict("type" => "unknown", "shape" => ["source"])
+            m["variables"]["concentration"] = Dict("type" => "unknown", "shape" => ["receiver"])
+            op(name, args...) = Dict("op" => name, "args" => collect(args))
+            at(name, inds...) = op("index", name, inds...)
+            aggregate(i, ranges, args, expr) = Dict(
+                "op" => "faq", "output_idx" => [i], "ranges" => Dict(k => Dict("from" => v) for (k, v) in ranges),
+                "args" => args, "expr" => expr, "reduce" => "+"
+            )
+            contains = op(
+                "and", op("<=", at("west", "c"), at("lon", "r")), op("<", at("lon", "r"), at("east", "c")),
+                op("<=", at("south", "c"), at("lat", "r")), op("<", at("lat", "r"), at("north", "c"))
+            )
+            push!(
+                m["equations"],
+                Dict(
+                    "lhs" => "emissions", "rhs" => aggregate(
+                        "c", ("c" => "source", "r" => "record"), ["west", "south", "east", "north", "lon", "lat"],
+                        op("ifelse", contains, 1.0, 0.0)
+                    )
+                ),
+                Dict(
+                    "lhs" => "concentration", "rhs" => aggregate(
+                        "j", ("c" => "source", "j" => "receiver"), ["transfer", "emissions"],
+                        op("*", at("transfer", "c", "j"), at("emissions", "c"))
+                    )
+                )
+            )
+            m["equations"][4]["rhs"] = op("+", at("M.concentration", 1), "M.k")
+            plan = planned(dir, 2.0, [1.0, 2.0]; doc)
+            # The rewrite matches model-local references. Keep the authored
+            # spelling of the same RHS in this runtime fixture.
+            rel = "derived/main.rhs.esm"
+            rhs = JSON.json(doc)
+            write(joinpath(plan, rel), rhs)
+            manifest_path = joinpath(plan, "plan.json")
+            manifest = JSON.parsefile(manifest_path)
+            manifest["derived"][rel]["sha256"] = bytes2hex(ESI.sha256(rhs))
+            write(manifest_path, JSON.json(manifest))
+            selection = ESI.NAMED_ARRAY_SLOTS ? ["M.a"] : nothing
+            s = ESI.PlanServer(plan; passes = "projection_pushdown=on", array_parameters = selection)
+            @test s.projection_fired === true
+            defaults = Dict("M.k" => 4.0)
+            prob = ESI.build_served_initial_problem(s, s.initial_input; p = defaults)
+            projection(records) = only(r for r in records if r.name == "projection_pushdown")
+            @test !projection(ESI.problem_records(prob)).ran
+            run = ESI.serve_run!(s, defaults)
+            @test run.u0[s.dofs["M.y"]] == [8.0]
+            @test run.u[s.dofs["M.y"]] == [15.0]
+            record = projection(last(pass_builds(s.pp)).records)
+            @test record.ran && record.fired == 1
         end
     end
 end
