@@ -206,7 +206,9 @@ end
     selection = ESI.NAMED_ARRAY_SLOTS ? ["Box.zmax"] : nothing
     server = ESI.PlanServer(plan; array_parameters = selection)
     invariant = server.pp.invariants["box"]
-    @test [a for (_, a) in invariant.F.resid.array_inputs.stored] == [server.pp.arrays["Box.zmax"]]
+    # Without named slots, the frozen residual also binds the declared Box.b array.
+    expected = selection === nothing ? ["Box.b", "Box.zmax"] : selection
+    @test [a for (_, a) in invariant.F.resid.array_inputs.stored] == [server.pp.arrays[n] for n in expected]
     z = ESI.layout_dofs(server.pp, ["Box.z"])
     for cap in (0.125, 0.25)
         run = ESI.serve_run!(server, Dict("Box.zmax" => [cap, 10.0]))
