@@ -157,8 +157,8 @@ decoupled DOFs.
   without a border uses variable-major order (each variable's levels in
   turn) when it gives a smaller `2kl + ku + 1`, and element-major order
   (each variable's elements in turn, each over its levels) when that gives
-  a smaller one still (ties keep the earlier order: level-major, then
-  variable-major).
+  a smaller one still without increasing estimated LU work (ties keep the
+  earlier order: level-major, then variable-major).
   Columns with a border keep level-major order to preserve the order of
   the sums in the bordered solve. `kl` and `ku` are the half-bandwidths
   of each column's band in local indices.
@@ -229,21 +229,32 @@ function column_layout(n, ncols, vars, entries)
     nmax = maximum((nv for (_, nv) in column); init = 0)
     s = _column_tables(n, ncols, m, nbd, nmax, column, border, :level)
     s isa String && return s
-    entries = entries isa AbstractVector{Tuple{Int, Int}} ? entries : collect(Tuple{Int, Int}, entries)
-    w = _column_widths(s, entries)
+    variable = length(column) > 1
+    element = any(column_width(v) > 1 for (v, _) in column)
+    try_others = nbd == 0 && (variable || element)
+    band_entries = Tuple{Int, Int}[]
+    w = _column_widths(s, entries, try_others ? band_entries : nothing)
     w isa String && return w
-    best = ColumnStructure(ncols, m, nbd, w[1], w[2], s.dof, s.slot, s.decoupled, w[3])
+    kl, ku, couplings = w
+    best = ColumnStructure(ncols, m, nbd, kl, ku, s.dof, s.slot, s.decoupled, couplings)
     # Keep the order of the sums in a bordered solve. A diagonal band
     # is already as narrow as possible.
     # The element order differs from the variable order only when a
     # variable has other axes; ties keep the earlier order.
-    if nbd == 0 && (w[1] != 0 || w[2] != 0)
-        for (order, useful) in ((:variable, length(column) > 1), (:element, any(column_width(v) > 1 for (v, _) in column)))
+    if try_others && (kl != 0 || ku != 0)
+        for (order, useful) in ((:variable, variable), (:element, element))
             useful || continue
             v = _column_tables(n, ncols, m, nbd, nmax, column, border, order)
-            vw = _column_widths(v, entries)
-            if 2 * vw[1] + vw[2] < 2 * best.kl + best.ku
-                best = ColumnStructure(ncols, m, nbd, vw[1], vw[2], v.dof, v.slot, v.decoupled, vw[3])
+            # Only distances within a band can change after validation.
+            vkl = vku = 0
+            for (r, c) in band_entries
+                a, b = v.slot[r + 1], v.slot[c + 1]
+                vkl, vku = max(vkl, a - b), max(vku, b - a)
+            end
+            # Updates per interior pivot. Keep the D230 variable-major rule.
+            if 2 * vkl + vku < 2 * best.kl + best.ku &&
+                    (order !== :element || widemul(vkl, vkl + vku) <= widemul(best.kl, best.kl + best.ku))
+                best = ColumnStructure(ncols, m, nbd, vkl, vku, v.dof, v.slot, v.decoupled, couplings)
             end
         end
     end
@@ -297,11 +308,13 @@ function _column_tables(n, ncols, m, nbd, nmax, column, border, order)
     return ColumnStructure(ncols, m, nbd, 0, 0, dof, slot, decoupled, Tuple{Int, Int}[])
 end
 
-"""`(kl, ku, couplings)` of `entries` in the order of `s`, or why `s` cannot hold them."""
-function _column_widths(s::ColumnStructure, entries)
+"""`(kl, ku, couplings)` of `entries` in the order of `s`, or why `s` cannot hold them.
+Save off-diagonal band entries in `band_entries` when supplied."""
+function _column_widths(s::ColumnStructure, entries, band_entries = nothing)
     kl = ku = 0
     couplings = Tuple{Int, Int}[]
-    for (r, c) in entries
+    for entry in entries
+        r, c = convert(Tuple{Int, Int}, entry)
         (pr, ci, a), (pc, cj, b) = column_place(s, r), column_place(s, c)
         if pr === :decoupled
             r == c || return "entry ($r, $c) is in the row of a DOF only frozen operators write"
@@ -311,6 +324,7 @@ function _column_widths(s::ColumnStructure, entries)
             ci == cj || return "entry ($r, $c) couples columns $ci and $cj"
             if pr === :band && pc === :band
                 kl, ku = max(kl, a - b), max(ku, b - a)
+                band_entries !== nothing && r != c && push!(band_entries, (r, c))
             end
         end
     end

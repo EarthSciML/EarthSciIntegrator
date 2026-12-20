@@ -225,9 +225,10 @@ enum Place {
 ///   without a border uses variable-major order (each variable's levels in
 ///   turn) when it gives a smaller `ld = 2kl + ku + 1`, and element-major
 ///   order (each variable's elements in turn, each over its levels) when
-///   that gives a smaller one still: a variable whose elements the bands
-///   never join, such as particle species mixed one by one, is then a
-///   tridiagonal system per element. Ties keep the earlier order
+///   that gives a smaller one still without increasing estimated LU work:
+///   a variable whose elements the bands never join, such as particle
+///   species mixed one by one, is then a tridiagonal system per element.
+///   Ties keep the earlier order
 ///   (level-major, then variable-major). Columns with a border keep
 ///   level-major order to preserve the order of the sums in the bordered
 ///   solve.
@@ -313,32 +314,42 @@ impl ColumnLayout {
         let nmax = column.iter().map(|c| c.1).max().unwrap_or(0);
         let order = |o: Order| Self::ordered(n, ncols, m, nbd, nmax, &column, &border, o);
         let mut s = order(Order::Level)?;
-        let entries: Vec<(usize, usize)> = entries.into_iter().collect();
-        let (kl, ku, couplings) = s.widths(&entries)?;
-        (s.kl, s.ku, s.couplings, s.level_major) = (kl, ku, couplings, (kl, ku));
+        let variable = column.len() > 1;
+        let element = column.iter().any(|(v, _)| v.width() > 1);
+        let try_others = nbd == 0 && (variable || element);
+        let mut band_entries = Vec::new();
+        let (kl, ku, couplings) = s.widths(entries, try_others.then_some(&mut band_entries))?;
+        (s.kl, s.ku, s.level_major) = (kl, ku, (kl, ku));
         // Keep the order of the sums in a bordered solve. A diagonal band
         // is already as narrow as possible.
-        if nbd == 0 && (kl != 0 || ku != 0) {
-            // The same DOFs in another order: the entries were checked
-            // against the columns above, and the other orders keep them.
+        if try_others && (kl != 0 || ku != 0) {
+            // Each saved pair is in the same column, so differences in
+            // slots give local distances. Couplings keep their leaf indices.
             // The element order differs from the variable order only when
             // a variable has other axes; ties keep the earlier order.
-            let others = [
-                (Order::Variable, column.len() > 1),
-                (Order::Element, column.iter().any(|(v, _)| v.width() > 1)),
-            ];
-            for (o, useful) in others {
+            for (o, useful) in [(Order::Variable, variable), (Order::Element, element)] {
                 if !useful {
                     continue;
                 }
                 let mut v = order(o)?;
-                let (vkl, vku, vcouplings) = v.widths(&entries)?;
-                if 2 * vkl + vku < 2 * s.kl + s.ku {
-                    (v.kl, v.ku, v.couplings, v.level_major) = (vkl, vku, vcouplings, (kl, ku));
+                let (mut vkl, mut vku) = (0, 0);
+                for &(r, c) in &band_entries {
+                    let (a, b) = (v.slot[r], v.slot[c]);
+                    vkl = vkl.max(a.saturating_sub(b));
+                    vku = vku.max(b.saturating_sub(a));
+                }
+                // The elimination loop updates kl * (kl + ku) entries per
+                // interior pivot. Keep the D230 variable-major rule.
+                let work = |kl: usize, ku: usize| kl as u128 * (kl as u128 + ku as u128);
+                if 2 * vkl + vku < 2 * s.kl + s.ku
+                    && (o != Order::Element || work(vkl, vku) <= work(s.kl, s.ku))
+                {
+                    (v.kl, v.ku, v.level_major) = (vkl, vku, (kl, ku));
                     s = v;
                 }
             }
         }
+        s.couplings = couplings;
         Ok(s)
     }
 
@@ -434,11 +445,16 @@ impl ColumnLayout {
     }
 
     /// The half-bandwidths and the couplings `entries` need in this
-    /// layout's order; an entry the layout cannot hold is refused.
-    fn widths(&self, entries: &[(usize, usize)]) -> Result<Widths, String> {
+    /// layout's order; an entry the layout cannot hold is refused. Save
+    /// off-diagonal band entries if another order will be scored.
+    fn widths(
+        &self,
+        entries: impl IntoIterator<Item = (usize, usize)>,
+        mut band_entries: Option<&mut Vec<(usize, usize)>>,
+    ) -> Result<Widths, String> {
         let (mut kl, mut ku) = (0usize, 0usize);
         let mut couplings = Vec::new();
-        for &(r, c) in entries {
+        for (r, c) in entries {
             match (self.place(r), self.place(c)) {
                 (Place::Decoupled(_), _) => {
                     if r != c {
@@ -454,6 +470,9 @@ impl ColumnLayout {
                     }
                     kl = kl.max(a.saturating_sub(b));
                     ku = ku.max(b.saturating_sub(a));
+                    if let (true, Some(entries)) = (r != c, &mut band_entries) {
+                        entries.push((r, c));
+                    }
                 }
                 (pr, pc) => {
                     let (ci, cj) = (self.column_of(pr), self.column_of(pc));
@@ -4271,7 +4290,7 @@ mod tests {
         let m = column.iter().map(|(v, nv)| nv * v.width()).sum();
         let nmax = column.iter().map(|c| c.1).max().unwrap();
         let mut s = ColumnLayout::ordered(n, ncols, m, 0, nmax, &column, &[], order).unwrap();
-        let (kl, ku, couplings) = s.widths(entries).unwrap();
+        let (kl, ku, couplings) = s.widths(entries.iter().copied(), None).unwrap();
         (s.kl, s.ku, s.couplings, s.level_major) = (kl, ku, couplings, (kl, ku));
         s
     }
@@ -4299,7 +4318,8 @@ mod tests {
             },
             ColumnVar::levels(r_len, nv, ncols, ncols),
         ];
-        let n = r_len + ncols * nv;
+        let frozen = r_len + ncols * nv;
+        let n = frozen + 1;
         // DOF of element e (w for the number), level k, column c.
         let d = |e: usize, k: usize, c: usize| e * ncols * nv + k * ncols + c;
         let mut entries = Vec::new();
@@ -4312,8 +4332,11 @@ mod tests {
                 }
             }
         }
+        // A frozen DOF's couplings use leaf indices in every order.
+        entries.extend([(frozen - 1, frozen), (0, frozen), (frozen - 1, frozen)]);
         let lay = Arc::new(ColumnLayout::new(n, ncols, &vars, entries.iter().copied()).unwrap());
         assert_eq!((lay.kl(), lay.ku()), (1, 1));
+        assert_eq!(lay.couplings(), &[(0, frozen), (frozen - 1, frozen)]);
         assert_eq!(lay.level_major_widths(), (w + 1, w + 1));
         let vm = layout_in_order(n, ncols, &vars, &entries, Order::Variable);
         assert_eq!((vm.kl(), vm.ku()), (w, w));
@@ -4348,6 +4371,32 @@ mod tests {
                 assert_eq!(tb[i].to_bits(), tl[i].to_bits(), "solve_t {i}");
             }
         }
+    }
+
+    #[test]
+    fn banded_layout_keeps_level_major_when_element_major_increases_lu_work() {
+        let (nv, w) = (59, 128);
+        let vars = [ColumnVar {
+            start: 0,
+            dims: vec![(w, ColumnAxis::Other), (nv, ColumnAxis::Vertical)],
+        }];
+        let mut entries = Vec::new();
+        for k in 0..nv {
+            for e in 0..w {
+                let r = k * w + e;
+                if k + 1 < nv {
+                    entries.push((r, r + w));
+                }
+                if e > 0 {
+                    entries.push((r, r - 1));
+                }
+            }
+        }
+        let element = layout_in_order(nv * w, 1, &vars, &entries, Order::Element);
+        assert_eq!((element.kl(), element.ku()), (nv, 1));
+        let layout = ColumnLayout::new(nv * w, 1, &vars, entries).unwrap();
+        assert_eq!((layout.kl(), layout.ku()), (1, w));
+        assert!(element.ld() < layout.ld());
     }
 
     #[test]

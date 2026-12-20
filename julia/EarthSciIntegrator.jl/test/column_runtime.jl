@@ -161,7 +161,8 @@ const CR = EarthSciIntegrator
             CR.ColumnVar(0, [(ncols, :horizontal), (nv, :vertical), (w, :other)]),
             CR.ColumnVar(rlen, nv, ncols, ncols),
         ]
-        n = rlen + ncols * nv
+        frozen = rlen + ncols * nv
+        n = frozen + 1
         dd(e, k, c) = e * ncols * nv + k * ncols + c
         entries = Tuple{Int, Int}[]
         for e in 0:w, c in 0:(ncols - 1), k in 0:(nv - 1)
@@ -169,8 +170,11 @@ const CR = EarthSciIntegrator
                 push!(entries, (dd(e, k, c), dd(e, kk, c)))
             end
         end
+        # A frozen DOF's couplings use leaf indices in every order.
+        push!(entries, (frozen - 1, frozen), (0, frozen), (frozen - 1, frozen))
         s = CR.column_layout(n, ncols, vars, entries)
         @test (s.kl, s.ku) == (1, 1)
+        @test s.couplings == [(0, frozen), (frozen - 1, frozen)]
         column = [(v, CR.column_nv(v)) for v in vars]
         m = nv * (w + 1)
         function in_order(order)
@@ -192,9 +196,43 @@ const CR = EarthSciIntegrator
         for α in (0.5, 2.0, 7.0)
             F, Fl = CR.lu_factor(CR.form_W(J, α), true), CR.lu_factor(CR.form_W(Jl, α), true)
             b = 2 .* rand(rng, n) .- 1
-            @test CR.lu_solve(F, b) == CR.lu_solve(Fl, b)
-            @test CR.lu_solve_transpose(F, b) == CR.lu_solve_transpose(Fl, b)
+            x, xl = CR.lu_solve(F, b), CR.lu_solve(Fl, b)
+            xt, xtl = CR.lu_solve_transpose(F, b), CR.lu_solve_transpose(Fl, b)
+            @test all(isfinite, x) && isequal(x, xl)
+            @test all(isfinite, xt) && isequal(xt, xtl)
         end
+    end
+
+    @testset "element-major must not increase elimination work" begin
+        nv, w = 59, 128
+        vars = [CR.ColumnVar(0, [(w, :other), (nv, :vertical)])]
+        entries = Tuple{Int, Int}[]
+        for k in 0:(nv - 1), e in 0:(w - 1)
+            r = k * w + e
+            k + 1 < nv && push!(entries, (r, r + w))
+            e > 0 && push!(entries, (r, r - 1))
+        end
+        t = CR._column_tables(nv * w, 1, nv * w, 0, nv, [(only(vars), nv)], CR.ColumnVar[], :element)
+        kl, ku, _ = CR._column_widths(t, entries)
+        @test (kl, ku) == (nv, 1)
+        s = CR.column_layout(nv * w, 1, vars, entries)
+        @test (s.kl, s.ku) == (1, w)
+        @test 2kl + ku < 2s.kl + s.ku
+    end
+
+    @testset "band order can change the sign of zero" begin
+        vars = [CR.ColumnVar(0, [(2, :other), (2, :vertical)])]
+        entries = [(0, 2), (2, 0), (1, 3), (3, 1)]
+        s = CR.column_layout(4, 1, vars, entries)
+        # The level-major indices are already in leaf order.
+        lm = CR.ColumnStructure(1, 1, 4, 1, 2, 2)
+        F = CR.lu_factor(CR.form_W(CR.BandedJacobian{Float64}(s), 1.0), true)
+        Fl = CR.lu_factor(CR.form_W(CR.BandedJacobian{Float64}(lm), 1.0), true)
+        b = [1.0, -0.0, -1.0, -1.0]
+        x, xl = CR.lu_solve(F, b), CR.lu_solve(Fl, b)
+        @test x == xl == b
+        @test signbit(x[2])
+        @test !signbit(xl[2])
     end
 
     @testset "bordered columns preserve the order of Schur sums" begin
