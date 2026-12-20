@@ -68,8 +68,9 @@ by frozen documents and part (`_relax_slots`). Filled on first use, under
 mutable struct InfoMemo
     offsets::Union{Nothing, Vector{Int}}
     counts::Union{Nothing, Dict{String, Int}}
-    # By frozen documents (identity) and part (by value: a recovery's
-    # method may build its parts again).
+    # By the frozen documents' observed names and DOFs (identity of the
+    # vectors) and part (by value: a recovery's method may build its parts
+    # again).
     relax::IdDict{Any, Dict{Any, RelaxSlotTable}}
     const lock::ReentrantLock
 end
@@ -1519,7 +1520,10 @@ operator, frozen documents and part.
 function _relax_slots(info::AlgebraicInfo, F::FrozenDocs, part::AbstractDict)
     m = info.memo::InfoMemo
     return lock(m.lock) do
-        byF = get!(() -> Dict{Any, RelaxSlotTable}(), m.relax, F)
+        # Kept by the two vectors of `F` the table reads: an `IdDict` keyed
+        # by `F` itself would hash it, walking its documents' programs, at
+        # every relax attempt.
+        byF = get!(() -> Dict{Any, RelaxSlotTable}(), m.relax, (F.names, F.fdofs))
         get!(byF, part) do
             _relax_slots_uncached(info, F, part)
         end
