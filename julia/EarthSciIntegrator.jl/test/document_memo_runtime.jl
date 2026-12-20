@@ -74,32 +74,32 @@ poison!(d) = lock(() -> foreach(w -> fill!(w.du, NaN), d.pool), d.lock)
 
         poison!(d)
         @test all(isnan, f(u, p, 0.0))          # the same inputs: not evaluated again
-        # The whole slot buffer is compared: a change of a state the
-        # document does not read (M.y) evaluates it again too.
-        unread = copy(u)
-        unread[3:4] .+= 1.0
-        poison!(d)
-        @test f(unread, p, 0.0) == expected
         poison!(d)
         @test f(u2, p, 0.0) == want(u2, [3.0, 4.0], 2.0, 0.0)
+        # The whole slot buffer is compared: a change of a state the
+        # document does not read (M.y) evaluates it again too.
+        unread = copy(u2)
+        unread[3:4] .+= 1.0
+        poison!(d)
+        @test f(unread, p, 0.0) == want(unread, [3.0, 4.0], 2.0, 0.0)
         p2 = copy(p)
         p2[pi["M.k"]] = 3.0
         poison!(d)
-        @test f(u2, p2, 0.0) == want(u2, [3.0, 4.0], 3.0, 0.0)
+        @test f(unread, p2, 0.0) == want(unread, [3.0, 4.0], 3.0, 0.0)
         poison!(d)
-        @test f(u2, p2, 0.5) == want(u2, [3.0, 4.0], 3.0, 0.5)
+        @test f(unread, p2, 0.5) == want(unread, [3.0, 4.0], 3.0, 0.5)
         # Only the run-time array parameter changes: a new forcing set, so the
         # document is evaluated again.
         @test ESI.set_array!(pp.arrays["M.a"], [6.0, 7.0])
         p3 = p2
         poison!(d)
-        @test f(u2, p3, 0.5) == want(u2, [6.0, 7.0], 3.0, 0.5)
+        @test f(unread, p3, 0.5) == want(unread, [6.0, 7.0], 3.0, 0.5)
         poison!(d)
-        @test all(isnan, f(u2, p3, 0.5))
+        @test all(isnan, f(unread, p3, 0.5))
         # -0.0 and 0.0 differ by their bits.
-        @test f(u2, p3, 0.0) == want(u2, [6.0, 7.0], 3.0, 0.0)
+        @test f(unread, p3, 0.0) == want(unread, [6.0, 7.0], 3.0, 0.0)
         poison!(d)
-        @test f(u2, p3, -0.0) == want(u2, [6.0, 7.0], 3.0, 0.0)
+        @test f(unread, p3, -0.0) == want(unread, [6.0, 7.0], 3.0, 0.0)
     end
 end
 
