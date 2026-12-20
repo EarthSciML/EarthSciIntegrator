@@ -218,8 +218,10 @@ end
         for i in 0:1
             vars["x$i"] = array
             operand = expr("+", "t", expr("index", "M.q35", "i"))
-            faq = Dict("op" => "faq", "args" => [], "output_idx" => ["i"], "ranges" => Dict("i" => [1, 2]),
-                "expr" => expr("ifelse", expr(">", operand, i), 1, 0))
+            faq = Dict(
+                "op" => "faq", "args" => [], "output_idx" => ["i"], "ranges" => Dict("i" => [1, 2]),
+                "expr" => expr("ifelse", expr(">", operand, i), 1, 0)
+            )
             push!(eqs, Dict("lhs" => merge(expr("D", "M.x$i"), Dict("wrt" => "t")), "rhs" => faq))
         end
         sites = SW.discover(Dict("models" => Dict("M" => Dict("variables" => vars, "equations" => eqs))))
