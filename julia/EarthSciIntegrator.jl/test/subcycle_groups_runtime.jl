@@ -101,7 +101,7 @@ end
     @test F.tolf == [3, 4]
     scope = SG.GroupCells(SG.CellPrograms(["cell"]), reshape(Int32[2], 1, 1))
     @test task_local_storage(:esi_group_cells, scope) do
-        gcp = SG.group_cell_program(F.resid.prog)
+        gcp = SG.group_cell_program(F.resid)
         @test gcp !== nothing
         # A group evaluates its one cell: its lane program is one lane wide.
         @test gcp.shared.cp.lanes.C == 1
@@ -175,9 +175,9 @@ end
             @test SG.bitwise_same(dout[within], h.initial[1][within])
             @test SG.bitwise_same(sout[within], full[within])
             if isdefined(SG.EarthSciAST, :cell_program)
-                @test haskey(cps.progs, held.prog) && haskey(cps.progs, shifted.prog)
-                @test cps.progs[held.prog] === nothing || all(isnan, dout[outside])
-                @test cps.progs[shifted.prog] === nothing || all(isnan, sout[outside])
+                @test haskey(cps.progs, held.pool) && haskey(cps.progs, shifted.pool)
+                @test cps.progs[held.pool] === nothing || all(isnan, dout[outside])
+                @test cps.progs[shifted.pool] === nothing || all(isnan, sout[outside])
             end
             reported = Int[]
             gc = SG.switching_cells(sw)
@@ -192,7 +192,7 @@ end
     end
     # A shifted document without a cell program may still read shifts at
     # other cells. Keep all monitors even if g has a cell program.
-    cps.progs[shifted.prog] = nothing
+    cps.progs[shifted.pool] = nothing
     task_local_storage(:esi_group_cells, SG.GroupCells(cps, reshape(Int32[2], 1, 1))) do
         @test SG.switching_cells(sw) === nothing
     end
@@ -209,7 +209,7 @@ end
     h = SG.HeldInputs(["Z.h"], nothing, nothing, nothing, [[1.0, 2.0, 5.0, 7.0]], nothing)
     repeated_held = SG.with_held(hd, h, "group")
     task_local_storage(:esi_group_cells, SG.GroupCells(cps, reshape(Int32[2], 1, 1))) do
-        @test SG.group_cell_program(repeated_held.prog) === nothing
+        @test SG.group_cell_program(repeated_held) === nothing
         @test SG.evaluate(du -> du[repeated_held.perm], repeated_held, u, Float64[], 0.0) == [1.0, 7.0, 1.0, 7.0]
     end
 end

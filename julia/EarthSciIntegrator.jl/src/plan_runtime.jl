@@ -983,7 +983,7 @@ function evaluate(f, d::PlanDocument, u, p, t, fs = nothing, shifts = (); at_cel
     _check_f64(u, p)
     # A group of a subcycle (D196) evaluates a document only at its
     # cells (spec/methods.md §18.5), when the document has a cell program.
-    gc = at_cells ? group_cell_program(d.prog) : nothing
+    gc = at_cells ? group_cell_program(d) : nothing
     profiled = _profile_document_start()
     w = _acquire(d)
     try
@@ -1537,8 +1537,8 @@ end
 function switching_cells(sw::SwitchingDocs)
     gc = get(task_local_storage(), :esi_group_cells, nothing)
     gc === nothing && return nothing
-    group_cell_program(sw.g.prog) === nothing && return nothing
-    all(sd -> sd === nothing || group_cell_program(sd.d.prog) !== nothing, (sw.rhs, sw.jac, sw.time)) || return nothing
+    group_cell_program(sw.g) === nothing && return nothing
+    all(sd -> sd === nothing || group_cell_program(sd.d) !== nothing, (sw.rhs, sw.jac, sw.time)) || return nothing
     return gc
 end
 
