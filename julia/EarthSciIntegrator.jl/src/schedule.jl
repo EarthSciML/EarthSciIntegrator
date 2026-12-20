@@ -1113,7 +1113,7 @@ function with_background(l::LeafNode, u)
     # twice per invocation).
     if l.imex === nothing
         return LeafNode(
-            l.id, l.opnames, OperatorSum(Any[with_background(o, ub) for o in l.ops.ops], l.ops.forms_p), l.tab, l.method,
+            l.id, l.opnames, OperatorSum(Any[with_background(o, ub) for o in l.ops.ops], l.ops.forms_p, Val(:owned)), l.tab, l.method,
             l.dt, l.tol, l.dt0, l.dtmin, l.dtmax, l.controller, l.maxiters, l.nonnegative, l.on_violation, l.bindings,
             l.linsolve, l.check_stages, l.ψ, nothing, l.state, l.scope, l.dae
         )

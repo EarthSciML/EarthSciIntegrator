@@ -583,7 +583,7 @@ end
         on[129] = false
         @test AR._relax_active_cells!(buf, on) == [2, 194]
     end
-    @testset "relax slots are cached by part mapping" begin
+    @testset "relax slots are cached by frozen layout and part mapping" begin
         F = AR.FrozenDocs(
             ["field", "scalar", "wrong_size"], nothing, nothing, 9,
             [1, 2, 3], [[4, 5], [6], [7, 8, 9]], NTuple{3, Int}[]
@@ -595,6 +595,18 @@ end
         slots = AR._relax_slots(info, F, part)
         @test slots == [(1, 1), (1, 2), nothing]
         @test AR._relax_slots(info, F, same) === slots
+        rebound = AR.FrozenDocs(F.names, Ref(:residual), Ref(:jacobian), F.nf, F.tolf, F.fdofs, F.points)
+        @test AR._relax_slots(info, rebound, same) === slots
+
+        renamed = AR.FrozenDocs(["scalar", "field", "wrong_size"], F.resid, F.jac, F.nf, F.tolf, F.fdofs, F.points)
+        renamed_slots = AR._relax_slots(info, renamed, same)
+        @test renamed_slots !== slots
+        @test renamed_slots == [(2, 1), (2, 1), nothing]
+
+        resized = AR.FrozenDocs(F.names, F.resid, F.jac, F.nf, F.tolf, [[4], [6], [7, 8, 9]], F.points)
+        resized_slots = AR._relax_slots(info, resized, same)
+        @test resized_slots !== slots
+        @test resized_slots == [(1, 1), (1, 1), nothing]
 
         other = AR._relax_slots(info, F, Dict("z" => "scalar"))
         @test other !== slots

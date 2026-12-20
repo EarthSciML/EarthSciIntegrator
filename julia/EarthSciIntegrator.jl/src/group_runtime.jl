@@ -648,6 +648,7 @@ function group_cell_slots(gc::GroupCellProgram, d::PlanDocument, model_to_layout
             push!(slots, (s, canonical[s]))
         end
     end
+    sort!(slots)
     push!(gc.slots, (perm, model_to_layout, slots))
     return slots
 end

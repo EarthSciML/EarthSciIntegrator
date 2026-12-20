@@ -169,25 +169,34 @@ end
         task_local_storage(:esi_group_cells, scope) do
             for d in (held, shifted)
                 fill!(only(d.pool).du, NaN)
+                fill!(only(d.pool).U, NaN)
             end
             dout = SG.evaluate(du -> du[held.perm], held, u, Float64[], 0.0)
-            sout = SG.evaluate_kind(copy, op, :rhs, u, p, 0.0)
+            sout = SG.evaluate_kind(op, :rhs, u, p, 0.0) do du
+                @test du isa SubArray && parentindices(du) == (remap,)
+                copy(du)
+            end
             @test SG.bitwise_same(dout[within], h.initial[1][within])
             @test SG.bitwise_same(sout[within], full[within])
-            if isdefined(SG.EarthSciAST, :cell_program)
-                @test haskey(cps.progs, held.pool) && haskey(cps.progs, shifted.pool)
-                @test cps.progs[held.pool] === nothing || all(isnan, dout[outside])
-                @test cps.progs[shifted.pool] === nothing || all(isnan, sout[outside])
+            @test cps.progs[held.pool] isa SG.SharedCellProgram
+            @test cps.progs[shifted.pool] isa SG.SharedCellProgram
+            @test all(isnan, dout[outside])
+            @test all(isnan, sout[outside])
+            held_start = held.slots["Z.h[1,1]"]
+            @test all(i -> isnan(only(held.pool).U[held_start + i - 1]), outside)
+            for (start, _, _) in shifts
+                @test all(i -> isnan(only(shifted.pool).U[start + i - 1]), outside)
             end
             reported = Int[]
             gc = SG.switching_cells(sw)
+            @test gc === scope
             SG.evaluate(g, u, Float64[], 0.0; at_cells = gc !== nothing) do du
                 SG.foreach_switching_point(sw, gc) do slot, off
                     push!(reported, slot)
                     @test du[off] === full_g[slot]
                 end
             end
-            @test reported == (gc === nothing ? collect(1:8) : vcat(within, within .+ 4))
+            @test reported == vcat(within, within .+ 4)
         end
     end
     # A shifted document without a cell program may still read shifts at
@@ -195,6 +204,7 @@ end
     cps.progs[shifted.pool] = nothing
     task_local_storage(:esi_group_cells, SG.GroupCells(cps, reshape(Int32[2], 1, 1))) do
         @test SG.switching_cells(sw) === nothing
+        @test SG.evaluate_kind(copy, op, :rhs, u, p, 0.0) == full
     end
 
     # A held state may repeat a group axis even though the evolved state
