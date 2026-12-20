@@ -21,6 +21,7 @@ poison!(d) = lock(() -> foreach(w -> fill!(w.du, NaN), d.pool), d.lock)
             "M" => Dict(
                 "variables" => Dict(
                     "x" => Dict("type" => "unknown", "shape" => ["cell"], "default" => [1.0, 2.0]),
+                    "y" => Dict("type" => "unknown", "shape" => ["cell"], "default" => [3.0, 4.0]),
                     "a" => Dict("type" => "parameter", "shape" => ["cell"], "default" => [3.0, 4.0]),
                     "k" => Dict("type" => "parameter", "default" => 2.0),
                 ),
@@ -28,6 +29,10 @@ poison!(d) = lock(() -> foreach(w -> fill!(w.du, NaN), d.pool), d.lock)
                     Dict(
                         "lhs" => Dict("op" => "D", "args" => ["M.x"], "wrt" => "t"),
                         "rhs" => Dict("op" => "+", "args" => [Dict("op" => "*", "args" => ["M.k", "M.a", "M.x"]), "t"]),
+                    ),
+                    Dict(
+                        "lhs" => Dict("op" => "D", "args" => ["M.y"], "wrt" => "t"),
+                        "rhs" => Dict("op" => "makearray", "args" => [], "regions" => [[[1, 2]]], "values" => [0.0]),
                     ),
                 ],
             ),
@@ -49,13 +54,29 @@ poison!(d) = lock(() -> foreach(w -> fill!(w.du, NaN), d.pool), d.lock)
         @test length(d.array_inputs.stored) == 1
         pi = Dict(n => i for (i, n) in enumerate(pp.prob.pnames))
         u, p = copy(run.u0), copy(run.p)
-        # D(x) = k a x + t, x and a in cell order.
+        # D(x) = k a x + t and D(y) = 0, with each array in cell order.
         f(u, p, t) = ESI.evaluate(du -> du[d.perm], d, u, p, t)
-        want(x, a, k, t) = k .* a .* x .+ t
-        @test f(u, p, 0.0) == want([1.0, 2.0], [3.0, 4.0], 2.0, 0.0)
+        want(u, a, k, t) = vcat(k .* a .* u[1:2] .+ t, zeros(2))
+        u2 = copy(u)
+        u2[2] = 5.0
+        scope = ESI.GroupCells(ESI.CellPrograms(["cell"]), reshape(Int32[2], 1, 1))
+        at_cell(v) = task_local_storage(:esi_group_cells, scope) do
+            @test ESI.group_cell_program(d.prog) !== nothing
+            f(v, p, 0.0)
+        end
+
+        @test at_cell(u)[2] == 16.0
+        @test only(d.pool).last === nothing && only(d.pool).lastP === nothing
+        expected = want(u, [3.0, 4.0], 2.0, 0.0)
+        @test f(u, p, 0.0) == expected
+        @test at_cell(u2)[2] == 40.0
+        @test f(u, p, 0.0) == expected
+
         poison!(d)
         @test all(isnan, f(u, p, 0.0))          # the same inputs: not evaluated again
-        u2 = [1.0, 5.0]
+        unread = copy(u)
+        unread[3:4] .+= 1.0                    # only the unread M.y block changes
+        @test all(isnan, f(unread, p, 0.0))
         poison!(d)
         @test f(u2, p, 0.0) == want(u2, [3.0, 4.0], 2.0, 0.0)
         p2 = copy(p)
