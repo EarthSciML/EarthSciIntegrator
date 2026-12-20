@@ -24,7 +24,10 @@
 # `--threads <n>` bounds the threads a run uses (start Julia with at least
 # that many, `-t <n>`); `--model <path>`, `--cache-dir <dir>` and
 # `--url <source>=<template>` (repeatable) locate a plan's data (its
-# `forcing`, spec/operator-interface.md §8.4).
+# `forcing`, spec/operator-interface.md §8.4). With `--serve`,
+# `--array-parameters <name>,...` names the array parameters the requests set
+# (D265): every other one is baked into the documents, and a request that sets
+# one is refused.
 #
 # `--passes <name>=on|off,...` switches EarthSciAST's optimization passes for
 # every document of the plan (the keyword `passes` of `plan_problem`, D249), by
@@ -42,8 +45,8 @@ using EarthSciIntegrator
 using JSON
 
 function main(args)
-    usage = "usage: run_plan.jl [--model <path>] [--cache-dir <dir>] [--url <source>=<template>]... [--json <file>] [--threads <n>] [--passes <name>=on|off,...] [--pass-summary] [--serve] <plan dir> <variable>..."
-    json, model, cache_root, threads, serve = nothing, nothing, nothing, 1, false
+    usage = "usage: run_plan.jl [--model <path>] [--cache-dir <dir>] [--url <source>=<template>]... [--json <file>] [--threads <n>] [--passes <name>=on|off,...] [--pass-summary] [--serve [--array-parameters <name>,...]] <plan dir> <variable>..."
+    json, model, cache_root, threads, serve, names = nothing, nothing, nothing, 1, false, nothing
     passes, summary = nothing, false
     urls = Dict{String, String}()
     rest = String[]
@@ -63,6 +66,8 @@ function main(args)
             threads = parse(Int, next())
         elseif a == "--serve"
             serve = true
+        elseif a == "--array-parameters"
+            names = String[strip(x) for x in split(next(), ',') if !isempty(strip(x))]
         elseif a == "--passes"
             passes = next()
         elseif a == "--pass-summary"
@@ -75,8 +80,9 @@ function main(args)
     dir, vars = rest[1], rest[2:end]
     threads > Threads.nthreads() &&
         @warn "--threads $threads with Julia started on $(Threads.nthreads()) threads: start it with -t $threads"
+    names === nothing || serve || error("--array-parameters needs --serve")
     if serve
-        serve_plan(dir; threads, model, cache_root, url_overrides = urls, passes, pass_summary = summary)
+        serve_plan(dir; threads, model, cache_root, url_overrides = urls, array_parameters = names, passes, pass_summary = summary)
         return
     end
     t0 = time()

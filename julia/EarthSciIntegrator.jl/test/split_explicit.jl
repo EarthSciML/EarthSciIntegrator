@@ -230,8 +230,11 @@ end
     end
     models = Dict(
         "S" => component("u", 1.0, -0.1),
-        "F" => component("p", 0.5, expr("-", "S.u", expr("ifelse", expr(">", "p", 0.0), "p", expr("*", 2, "p"))))
+        "F" => component(
+            "p", 0.5, expr("-", "S.u", expr("ifelse", expr(">", "p", 0.0), "p", expr("*", expr("index", "k", 1), "p")))
+        )
     )
+    models["F"]["variables"]["k"] = Dict("type" => "parameter", "shape" => ["cell"], "default" => [2.0, 1.0])
     split = Dict("split_explicit" => Dict("slow" => "S", "fast" => "F", "alg" => "WRF_RK3", "substeps" => 2))
     config = Dict{String, Any}(
         "esm_integrator" => "0.1.0", "model" => "model.esm", "step" => Dict("dt" => 0.125),
@@ -240,6 +243,7 @@ end
     )
     model = Dict(
         "esm" => "1.3.0", "metadata" => Dict("name" => "split-jacobian"),
+        "index_sets" => Dict("cell" => Dict("kind" => "interval", "size" => 2)),
         "models" => models, "solver" => Dict("time_span" => Dict("start" => 0, "end" => 0.25))
     )
     mktempdir() do dir
@@ -255,6 +259,20 @@ end
             run, _ = build_plan_run(out)
             forward!(run)
             @test run.retcode == "Success"
+
+            ESI = EarthSciIntegrator
+            if ESI.NAMED_ARRAY_SLOTS
+                server = ESI.PlanServer(out; array_parameters = ["F.k"])
+                op = server.pp.prob.operators["F"]
+                j = only(ESI.layout_dofs(server.pp, ["F.p"]))
+                for k in (3.0, 5.0)
+                    served = ESI.serve_run!(server, Dict("F.k" => [k, 1.0]))
+                    # Force the p <= 0 branch at the positive initial state.
+                    J = ESI.DenseJacobian{Float64}(length(served.u0))
+                    ESI.jac!(op, J, served.u0, vcat(served.p, Inf), served.tspan[1])
+                    @test J.A[j, j] == -k
+                end
+            end
         end
         @testset "implicit fast operator also frozen in an auto leaf" begin
             models["F"] = component("p", 0.5, expr("-", "S.u", "p"))

@@ -33,15 +33,33 @@ DocWorkspace(prog, nslots::Integer, npar::Integer, threads::Int = 1) = DocWorksp
 )
 
 """
+One evaluation of the kept document (D250, D261): the bits of the scalar
+parameters it read, the values of the array parameters in the parameter
+vector it read (concatenated), the versions of the stored array parameters it
+read, the forward run in which those were last found current (0: none), its
+generation and the kept values.
+"""
+mutable struct KeptEntry
+    const bits::Vector{UInt64}
+    const arrays::Vector{Float64}
+    const versions::Vector{UInt64}
+    run::UInt64
+    const generation::Int
+    const values::Vector{Vector{Float64}}
+end
+
+"""
     KeptValues
 
 A plan's kept observeds (spec/plan.md §6.12, spec/operator-interface.md
 §8.7, D250): their names, the kept document's evaluator (a
 [`FrozenDocs`](@ref), bound once the plan's layout and parameters are known)
-and the values it last gave, with the bits of the parameters it read then.
-The values are a function of those parameters alone, so they are evaluated
-again exactly when one of them changes, and every document of the plan
-reads the same buffers.
+and the values it last gave, with the parameters it read then. The values are
+a function of those parameters alone, so they are evaluated again exactly when
+one of them changes, and every document of the plan reads the same buffers.
+The scalar parameters are compared bit for bit; an array parameter is compared
+only when its values may have changed since they were last found current: in
+another forward run, outside one, or when an increment feeds it (D261).
 """
 mutable struct KeptValues
     names::Vector{String}
@@ -49,20 +67,22 @@ mutable struct KeptValues
     F::Any
     nstate::Int
     t::Float64
-    # Indices in `p` of the parameters the kept document reads (scalars and
-    # the elements of array parameters appended to `p`).
+    # Indices in `p` of the scalar parameters the kept document reads.
     watch::Vector{Int}
-    # The last few evaluations, most recent last: the bits of the watched
-    # parameters, the generation, the values. A run may alternate between
+    # The ranges of `p` of the array parameters it reads.
+    arrays::Vector{UnitRange{Int}}
+    # The stored array parameters it reads.
+    stored::Vector{StoredArray}
+    # The last few evaluations, most recent last. A run may alternate between
     # parameter vectors (a request's and the plan's own).
-    cache::Vector{Tuple{Vector{UInt64}, Int, Vector{Vector{Float64}}}}
+    cache::Vector{KeptEntry}
     generation::Int
     evaluations::Int
     lock::ReentrantLock
 end
 KeptValues(names) = KeptValues(
-    String.(names), Dict(String(x) => i for (i, x) in enumerate(names)), nothing, 0, 0.0, Int[],
-    Tuple{Vector{UInt64}, Int, Vector{Vector{Float64}}}[], 0, 0, ReentrantLock()
+    String.(names), Dict(String(x) => i for (i, x) in enumerate(names)), nothing, 0, 0.0, Int[], UnitRange{Int}[],
+    StoredArray[], KeptEntry[], 0, 0, ReentrantLock()
 )
 is_kept(kv::Union{Nothing, KeptValues}, name) = kv !== nothing && haskey(kv.index, name)
 # A slot the data layer fills: neither an array parameter, nor a kept
@@ -97,45 +117,96 @@ InvariantDoc(op, names) = InvariantDoc(String(op), String.(names), Dict(String(x
 current_invariant_docs() = get(task_local_storage(), :esi_invariant_docs, nothing)
 is_invariant(name) = (d = current_invariant_docs(); d !== nothing && any(inv -> haskey(inv.index, name), values(d)))
 
+"""Run `f` with the loaded plan's inputs available to the documents it binds."""
+with_plan_inputs(f, kv, store, invs) =
+    task_local_storage(() -> task_local_storage(() -> task_local_storage(f, :esi_invariant_docs, invs), :esi_array_store, store), :esi_kept_values, kv)
+
 """The kept values for parameters `p`, and their generation, evaluated again when a parameter they read changed."""
 function kept_values!(kv::KeptValues, p)
+    ra = current_run_arrays()
     return lock(kv.lock) do
-        bits = UInt64[reinterpret(UInt64, Float64(p[j])) for j in kv.watch]
-        i = findfirst(e -> e[1] == bits, kv.cache)
-        if i !== nothing
+        for i in length(kv.cache):-1:1
             e = kv.cache[i]
-            deleteat!(kv.cache, i)
-            push!(kv.cache, e)
-            return (e[2], e[3])
+            _kept_current!(e, kv, p, ra) || continue
+            if i != length(kv.cache)
+                deleteat!(kv.cache, i)
+                push!(kv.cache, e)
+            end
+            return (e.generation, e.values)
         end
         kv.F === nothing && throw(ConfigError("the kept document is evaluated before it is bound"))
         values = frozen_values(kv.F, zeros(kv.nstate), p, kv.t; at_cells = false)
         kv.generation += 1
         kv.evaluations += 1
         length(kv.cache) >= 4 && popfirst!(kv.cache)
-        push!(kv.cache, (bits, kv.generation, values))
+        bits = UInt64[_bits(p[j]) for j in kv.watch]
+        arrays = Float64[Float64(p[j]) for r in kv.arrays for j in r]
+        versions = UInt64[a.version for a in kv.stored]
+        push!(kv.cache, KeptEntry(bits, arrays, versions, ra === nothing ? UInt64(0) : ra.id, kv.generation, values))
         (kv.generation, values)
     end
 end
 
-"""A document's scheduled array parameters and kept observeds, with a reusable forcing set."""
+# Whether the evaluation `e` is that of the parameters `p`: its scalars bit for
+# bit, in place, and its arrays unless the forward run `ra` found them current
+# and no increment feeds them (D261).
+function _kept_current!(e::KeptEntry, kv::KeptValues, p, ra::Union{Nothing, RunArrays})
+    @inbounds for (k, j) in enumerate(kv.watch)
+        e.bits[k] == _bits(p[j]) || return false
+    end
+    for (k, a) in enumerate(kv.stored)
+        e.versions[k] == a.version || return false
+    end
+    trusted = ra !== nothing && e.run == ra.id
+    at = 0
+    for r in kv.arrays
+        vals = view(e.arrays, (at + 1):(at + length(r)))
+        if trusted && run_fixed(ra, r)
+            _PARAM_CHECKS[] && _check_run_values(vals, p, r, "the kept values")
+        else
+            same_bits(vals, p, r) || return false
+        end
+        at += length(r)
+    end
+    ra === nothing || (e.run = ra.id)
+    return true
+end
+
+"""
+A document's scheduled array parameters and kept observeds, with a reusable
+forcing set: the last one built, with the base forcing set's epoch, the kept
+values' generation and the forward run its slots from `p` were last found
+current in (0: none, D261). `id` tells the document's inputs from every
+other's under a parameter scope; `prog` is the document's program, which a
+set is built for.
+"""
 struct ArrayInputs
     slots::Vector{Tuple{Int, UnitRange{Int}}}
+    # (slot, array) of each slot read from the plan's array store.
+    stored::Vector{Tuple{Int, StoredArray}}
     # (slot, kept observed's position) of each slot that reads a kept observed.
     kept_slots::Vector{Tuple{Int, Int}}
     kept::Union{Nothing, KeptValues}
-    cache::Base.RefValue{Union{Nothing, Tuple{UInt64, Int, EarthSciAST.ForcingSet}}}
+    # The plan's array store, which documents built from this one's (lane
+    # programs, during a run) read too.
+    store::Union{Nothing, ArrayStore}
+    cache::Base.RefValue{Union{Nothing, Tuple{UInt64, Int, UInt64, EarthSciAST.ForcingSet}}}
     lock::ReentrantLock
+    id::UInt64
+    prog::Any
     # (slot, invariant observed's position) of each slot that reads an
     # invariant observed of its operator (spec/plan.md §6.13), and that
     # operator's invariant document.
     invariant_slots::Vector{Tuple{Int, Int}}
     invariant::Union{Nothing, InvariantDoc}
 end
-ArrayInputs() = ArrayInputs(Tuple{Int, Int}[], nothing)
-ArrayInputs(kept_slots::Vector{Tuple{Int, Int}}, kept::Union{Nothing, KeptValues}) = ArrayInputs(
-    Tuple{Int, UnitRange{Int}}[], kept_slots, kept, Ref{Union{Nothing, Tuple{UInt64, Int, EarthSciAST.ForcingSet}}}(nothing),
-    ReentrantLock(), Tuple{Int, Int}[], nothing
+ArrayInputs() = ArrayInputs(Tuple{Int, Int}[], nothing, nothing)
+ArrayInputs(
+    kept_slots::Vector{Tuple{Int, Int}}, kept::Union{Nothing, KeptValues}, prog, store = nothing,
+    invariant_slots = Tuple{Int, Int}[], invariant = nothing
+) = ArrayInputs(
+    Tuple{Int, UnitRange{Int}}[], Tuple{Int, StoredArray}[], kept_slots, kept, store, Ref{Union{Nothing, Tuple{UInt64, Int, UInt64, EarthSciAST.ForcingSet}}}(nothing),
+    ReentrantLock(), _next_param_id(), prog, invariant_slots, invariant
 )
 
 """A scope's array parameters and kept observeds are fixed across its evaluations."""
@@ -146,25 +217,32 @@ mutable struct ScopedArrayInputs
 end
 ScopedArrayInputs() = ScopedArrayInputs(Dict{UInt64, EarthSciAST.ForcingSet}(), nothing, ReentrantLock())
 
-function ArrayInputs(prog, pnames; kept::Union{Nothing, KeptValues} = current_kept(), invariant::Union{Nothing, InvariantDoc} = nothing)
+function ArrayInputs(
+        prog, pnames; kept::Union{Nothing, KeptValues} = current_kept(),
+        store::Union{Nothing, ArrayStore} = current_store(), invariant::Union{Nothing, InvariantDoc} = nothing
+    )
     kept_slots = Tuple{Int, Int}[
         (i, kept.index[slot.name]) for (i, slot) in enumerate(EarthSciAST.forcing_slots(prog))
             if slot.kind !== :array_parameter && is_kept(kept, slot.name)
     ]
-    inputs = isempty(kept_slots) ? ArrayInputs() : ArrayInputs(kept_slots, kept)
+    invariant_slots = Tuple{Int, Int}[]
     if invariant !== nothing
         for (i, slot) in enumerate(EarthSciAST.forcing_slots(prog))
             slot.kind !== :array_parameter && haskey(invariant.index, slot.name) &&
-                push!(inputs.invariant_slots, (i, invariant.index[slot.name]))
+                push!(invariant_slots, (i, invariant.index[slot.name]))
         end
-        isempty(inputs.invariant_slots) || (
-            inputs = ArrayInputs(
-                inputs.slots, inputs.kept_slots, inputs.kept, inputs.cache, inputs.lock, inputs.invariant_slots, invariant
-            )
-        )
     end
+    inputs = ArrayInputs(
+        kept_slots, isempty(kept_slots) ? nothing : kept, prog, store,
+        invariant_slots, isempty(invariant_slots) ? nothing : invariant
+    )
     for (i, slot) in enumerate(EarthSciAST.forcing_slots(prog))
         slot.kind === :array_parameter || continue
+        a = store === nothing ? nothing : get(store, slot.name, nothing)
+        if a !== nothing
+            push!(inputs.stored, (i, a))
+            continue
+        end
         r = increment_range(pnames, slot.name, prod(slot.shape))
         r === nothing && continue
         push!(inputs.slots, (i, r))
@@ -172,6 +250,17 @@ function ArrayInputs(prog, pnames; kept::Union{Nothing, KeptValues} = current_ke
     return inputs
 end
 
+"""
+    with_array_inputs(inputs, fs, p) -> ForcingSet
+
+The forcing set `fs` with the array parameters' slots of `inputs` from `p`
+and its kept observeds at `p` (D218, D250). A call at the vector of the live
+parameter scope takes the set built first under the scope for these inputs and
+`fs` (D261); other calls take the set built last when the base set, the kept
+values and the array parameters are the same, the array parameters compared
+bit for bit unless the forward run already found them current. Solve-invariant
+observeds (D251) are added from the active solve's scope after this lookup.
+"""
 function with_array_inputs(inputs::ArrayInputs, fs, p)
     fs = _with_array_inputs(inputs, fs, p)
     isempty(inputs.invariant_slots) && return fs
@@ -182,7 +271,7 @@ function with_array_inputs(inputs::ArrayInputs, fs, p)
         error("a document of operator $(inputs.invariant.op) reads its invariant observeds outside a solve (spec/plan.md §6.13)")
     vals, sets, lk = entry
     return lock(lk) do
-        get!(sets, (objectid(inputs), fs.epoch)) do
+        get!(sets, (inputs.id, fs.epoch)) do
             set = fs
             for (i, k) in inputs.invariant_slots
                 set = EarthSciAST.replace_forcing(set, i, vals[k])
@@ -193,7 +282,7 @@ function with_array_inputs(inputs::ArrayInputs, fs, p)
 end
 
 function _with_array_inputs(inputs::ArrayInputs, fs, p)
-    isempty(inputs.slots) && isempty(inputs.kept_slots) && return fs
+    isempty(inputs.slots) && isempty(inputs.stored) && isempty(inputs.kept_slots) && return fs
     scope = get(task_local_storage(), :esi_scoped_array_inputs, nothing)
     if scope !== nothing
         return lock(scope.lock) do
@@ -207,27 +296,90 @@ function _with_array_inputs(inputs::ArrayInputs, fs, p)
             return scope.sets[fs.epoch] = fill_array_inputs(inputs, fs, p, scope.kept)
         end
     end
+    sc = scope_of(p)
+    sc === nothing && return _array_inputs_set(inputs, fs, p)
+    key = (inputs.id, fs.epoch)
+    hit = Base.@lock sc.lock get(sc.sets, key, nothing)
+    hit === nothing || return hit
+    set = _array_inputs_set(inputs, fs, p)
+    Base.@lock sc.lock sc.sets[key] = set
+    return set
+end
+
+function _array_inputs_set(inputs::ArrayInputs, fs, p)
     gen, vals = isempty(inputs.kept_slots) ? (0, nothing) : kept_values!(inputs.kept, p)
+    ra = isempty(inputs.slots) ? nothing : current_run_arrays()
     return lock(inputs.lock) do
         cached = inputs.cache[]
-        if cached !== nothing && cached[1] == fs.epoch && cached[2] == gen &&
-                all(((i, r),) -> isequal(cached[3].bufs[i], view(p, r)), inputs.slots)
-            return cached[3]
+        filled = if cached !== nothing && cached[1] == fs.epoch && _arrays_current(cached, inputs, p, ra)
+            if cached[2] == gen
+                if ra !== nothing && cached[3] != ra.id
+                    inputs.cache[] = (cached[1], cached[2], ra.id, cached[4])
+                end
+                return cached[4]
+            end
+            # Only the kept values changed: the cached set's array buffers
+            # serve (a set's buffers are never written).
+            fill_array_inputs(inputs, cached[4], p, vals; arrays = false)
+        else
+            fill_array_inputs(inputs, fs, p, vals)
         end
-        filled = fill_array_inputs(inputs, fs, p, vals)
-        inputs.cache[] = (fs.epoch, gen, filled)
+        inputs.cache[] = (fs.epoch, gen, ra === nothing ? UInt64(0) : ra.id, filled)
         return filled
     end
 end
 
-function fill_array_inputs(inputs, fs, p, kept = nothing)
+# Whether the array parameters of the cached set are those of `p`: bit for
+# bit, unless the forward run `ra` found them current and no increment feeds
+# them (D261).
+function _arrays_current(cached, inputs::ArrayInputs, p, ra::Union{Nothing, RunArrays})
+    trusted = ra !== nothing && cached[3] == ra.id
+    set = cached[4]
+    # A stored array's values are replaced, never written, when they change.
+    for (i, a) in inputs.stored
+        set.bufs[i] === a.values || return false
+    end
     for (i, r) in inputs.slots
-        fs = EarthSciAST.replace_forcing(fs, i, p[r])
+        if trusted && run_fixed(ra, r)
+            _PARAM_CHECKS[] && _check_run_values(set.bufs[i], p, r, "a document's forcing set")
+        else
+            same_bits(set.bufs[i], p, r) || return false
+        end
+    end
+    return true
+end
+
+# `fs` with the array parameters' slots (unless `arrays` is false) and the
+# kept observeds' slots replaced: one set built for the document's program,
+# sharing `fs`'s other buffers.
+function fill_array_inputs(inputs, fs, p, kept = nothing; arrays = true)
+    n_arrays = arrays ? length(inputs.slots) + length(inputs.stored) : 0
+    n_replacements = n_arrays + length(inputs.kept_slots)
+    n_replacements == 0 && return fs
+    # Replacement keeps the base set's slots. Use the program's slots when
+    # building from a different layout.
+    if n_replacements == 1 && fs.slots === EarthSciAST.forcing_slots(inputs.prog)
+        if n_arrays == 1
+            isempty(inputs.slots) || return EarthSciAST.replace_forcing(fs, only(inputs.slots)[1], p[only(inputs.slots)[2]])
+            i, a = only(inputs.stored)
+            return EarthSciAST.replace_forcing(fs, i, a.values)
+        end
+        i, k = only(inputs.kept_slots)
+        return EarthSciAST.replace_forcing(fs, i, kept[k])
+    end
+    bufs = Vector{Any}(fs.bufs)
+    if arrays
+        for (i, r) in inputs.slots
+            bufs[i] = p[r]
+        end
+        for (i, a) in inputs.stored
+            bufs[i] = a.values
+        end
     end
     for (i, k) in inputs.kept_slots
-        fs = EarthSciAST.replace_forcing(fs, i, kept[k])
+        bufs[i] = kept[k]
     end
-    return fs
+    return EarthSciAST.forcing_set(inputs.prog, bufs)
 end
 
 # The state slots of one block at cell coordinates zero, and the stride
@@ -539,6 +691,51 @@ function frozen_observeds_flat(flat)
 end
 
 """
+    ArraySlotNames(names, patterns)
+
+The array parameters a plan's documents read from run-time slots when the
+host names them (D265): the names the host gave, with those the runtime binds
+itself (the increments' parameters and the gradient fields), and the glob
+patterns of the gradient fields (`fields:` in `adjoint.wrt`). Every other
+array parameter is baked into the documents, as with no slots at all.
+"""
+struct ArraySlotNames
+    names::Set{String}
+    patterns::Vector{Regex}
+end
+
+# EarthSciAST #1103 adds the names form without changing the Boolean forms.
+const NAMED_ARRAY_SLOTS = Set{String} <: fieldtype(EarthSciAST.BuildOptions, :runtime_array_parameters)
+
+# Whether the flattened document's parameter `v` can be a run-time slot: a
+# shaped parameter with a value and no `update` (EarthSciAST's
+# `runtime_array_parameters`).
+_slot_candidate(v) = v.shape !== nothing && !isempty(v.shape) && v.update === nothing && v.default !== nothing
+
+"""
+    runtime_arrays_for(arrays, flat, source) -> Bool or Set{String}
+
+EarthSciAST's `runtime_array_parameters` for the flattened document `flat`:
+`arrays` itself when it is a `Bool`; for [`ArraySlotNames`](@ref), the named
+parameters `flat` declares as slots can be, which is what EarthSciAST accepts.
+"""
+runtime_arrays_for(arrays::Bool, flat, source) = arrays
+function runtime_arrays_for(a::ArraySlotNames, flat, source)
+    if source isa SelectedSource
+        # The frozen-observeds selection preserves parameter declarations.
+        flat = source.select(EarthSciAST.flatten(source.doc))
+    end
+    return Set{String}(
+        n for (n, v) in flat.parameters if _slot_candidate(v) && (n in a.names || any(p -> occursin(p, n), a.patterns))
+    )
+end
+
+# The build cache's key part for `arrays` (§8.1): the names select the build.
+_arrays_key(arrays::Bool) = arrays ? ":runtime_arrays" : ""
+_arrays_key(a::ArraySlotNames) =
+    ":runtime_arrays=" * join(sort!(collect(a.names)), ",") * ";" * join(sort!([p.pattern for p in a.patterns]), ",")
+
+"""
 Load and build the derived document at `path` (§8.1). The document is loaded
 and flattened once, and the problem is built as its program (EarthSciAST's
 `program_build`), so `rhs_program` returns the program that build made rather
@@ -574,7 +771,7 @@ struct SelectedICBuild <: Exception end
 
 """[`build_plan_document`](@ref) of the document at `path`, loaded and flattened as `flat`."""
 function build_flat_document(
-        path::AbstractString, opname::AbstractString, tspan, flat, source, arrays::Bool, threads::Int, builds::PassBuilds, projection_fired
+        path::AbstractString, opname::AbstractString, tspan, flat, source, arrays, threads::Int, builds::PassBuilds, projection_fired
     )
     # A document whose `ic` equations read one of its data-fed parameters
     # (spec/plan.md §6.3) is built twice: EarthSciAST's `rhs_program` cannot
@@ -586,11 +783,12 @@ function build_flat_document(
     rel = plan_relpath(path)
     projection_prepared = projection_fired !== nothing
     program_record(prog) = projection_prepared ? prog => projection_fired : prog
-    build_program(src; u0 = nothing) = build_problem(
-        builds, src, tspan; fill = NaN, compiler = :native, u0, program_build = true,
-        runtime_array_parameters = arrays, note = false, projection_prepared
-    )
     prob, prog, u0, load_builds = with_plan_document_error(path, opname) do
+        array_slots = runtime_arrays_for(arrays, flat, source)
+        build_program(src; u0 = nothing) = build_problem(
+            builds, src, tspan; fill = NaN, compiler = :native, u0, program_build = true,
+            runtime_array_parameters = array_slots, note = false, projection_prepared
+        )
         selected_prob = nothing
         if source isa SelectedSource
             function select_for_program(system)
@@ -653,7 +851,7 @@ function build_flat_document(
     # (`resolve_baked_defaults!`, D229). No other document keeps it.
     keep = !isempty(EarthSciAST.forcing_slots(prog))
     baked = Dict{String, Float64}()
-    if arrays
+    if arrays !== false
         structural = Set{String}()
         for (k, c) in EarthSciAST.parameter_classes(prob)
             c in (:structural, :const_folded) || continue
@@ -771,7 +969,7 @@ function evaluate(f, d::PlanDocument, u, p, t, fs = nothing, shifts = (); at_cel
         d.held === nothing || throw(
             UnsupportedError("$(basename(d.path)): dual numbers through held inputs are not implemented")
         )
-        if !isempty(d.array_inputs.slots)
+        if !isempty(d.array_inputs.slots) || !isempty(d.array_inputs.stored)
             for (_, r) in d.array_inputs.slots, k in r
                 pk = p[k]
                 if pk isa ForwardDiff.Dual && !all(iszero, ForwardDiff.partials(pk))
@@ -981,9 +1179,9 @@ The values of a planned operator's band points at the last linearization
 point `(u, p, t)` and forcing it was evaluated at, so `jac`, `jvp_u` and
 `vjp_u` at one point evaluate the Jacobian document once. `fkey` is the
 [`forcing_key`](@ref) of the call (`(0, 0)` for an operator that reads no
-data): at a forcing epoch boundary two calls at one `(u, p, t)` can take
-different buffers (spec/operator-interface.md §8.4.1, D88). `vals` is
-replaced, never written in place.
+data): at a forcing epoch boundary two calls at one `(u, p, t)` can see
+different values (spec/operator-interface.md §8.4.1, D88). The cache owns
+`vals` and updates it in place under its lock on a miss.
 """
 mutable struct BandCache
     valid::Bool
@@ -992,13 +1190,17 @@ mutable struct BandCache
     held::Union{Nothing, Vector{Vector{Float64}}}
     group::Any
     u::Vector{Float64}
+    # The parameters: a copy (`pvalid`), or the id of the parameter scope
+    # whose vector they were (`pscope`, D261), which needs no copy.
     p::Vector{Float64}
+    pvalid::Bool
+    pscope::UInt64
     vals::Vector{Float64}
     const lock::ReentrantLock
     # Per executor thread, the caches of groups run on threads (`band_cache`).
     const threads::Vector{BandCache}
 end
-BandCache() = BandCache(false, NaN, (0, 0), nothing, nothing, Float64[], Float64[], Float64[], ReentrantLock(), BandCache[])
+BandCache() = BandCache(false, NaN, (0, 0), nothing, nothing, Float64[], Float64[], false, UInt64(0), Float64[], ReentrantLock(), BandCache[])
 
 """
     band_cache(c::BandCache) -> BandCache
@@ -1508,11 +1710,13 @@ end
     with_band_values(f, op, u, p, t, on_miss = nothing)
 
 `f(vals)`, with `vals[k]` the value of the Jacobian document at band point
-`op.points[k]` at `(u, p, t)`. The document is evaluated once per point
-`(u, p, t)`, compared bitwise, and the call's forcing and held inputs;
-the calls at the point it last saw reuse it. A caller that only needs a
-subset can supply `on_miss(du)` to read document slots directly without
-gathering or caching the full band.
+`op.points[k]` at `(u, p, t)`. The latest full band can be reused when
+`(u, p, t)` matches bitwise and the forcing, held inputs and group match.
+Calls at the vector of the same live parameter scope skip the parameter
+comparison (D261).
+The callback may read `vals` only for the duration of the call. A caller that
+only needs a subset can supply `on_miss(du)` to read document slots directly
+without gathering or caching the full band.
 """
 function with_band_values(f, op::PlannedOperator, u, p, t, on_miss = nothing)
     if !(eltype(u) <: Float64 && eltype(p) <: Float64)
@@ -1528,29 +1732,43 @@ function with_band_values(f, op::PlannedOperator, u, p, t, on_miss = nothing)
     fkey = op_forcing_key(op, tt)
     held = op.held === nothing ? nothing : current_held(op.held)
     group = get(task_local_storage(), :esi_group_cells, nothing)
+    sc = scope_of(p)
     hit, res = lock(c.lock) do
         c.valid && c.t === tt && c.fkey == fkey && c.held === held && c.group === group &&
-            bitwise_same(c.u, u) && bitwise_same(c.p, p) ? (true, f(c.vals)) : (false, nothing)
+            bitwise_same(c.u, u) && _band_params_same(c, sc, p) ? (true, f(c.vals)) : (false, nothing)
     end
     hit && return res
     on_miss === nothing || return evaluate_kind(on_miss, op, :jac, u, p, tt)
-    vals = evaluate_kind(op, :jac, u, p, tt) do du
-        _band_gather(du, op.points)
+    # A miss gathers into the cache's own buffer and serves `f` from it under
+    # the lock, as a hit does.
+    return evaluate_kind(op, :jac, u, p, tt) do du
+        lock(c.lock) do
+            c.valid = false
+            _band_gather!(c.vals, du, op.points)
+            resize!(c.u, length(u)) .= u
+            if sc === nothing
+                resize!(c.p, length(p)) .= p
+                c.pvalid, c.pscope = true, UInt64(0)
+            else
+                c.pvalid, c.pscope = false, sc.id
+            end
+            c.t, c.fkey, c.held, c.group, c.valid = tt, fkey, held, group, true
+            f(c.vals)
+        end
     end
-    lock(c.lock) do
-        resize!(c.u, length(u)) .= u
-        resize!(c.p, length(p)) .= p
-        c.t, c.fkey, c.held, c.group, c.vals, c.valid = tt, fkey, held, group, vals, true
-    end
-    return f(vals)
 end
+
+# Whether the band cache `c` holds the values at the parameters `p`: under the
+# same live parameter scope, or by a bitwise comparison with its copy (D261).
+_band_params_same(c::BandCache, sc, p) =
+    (sc !== nothing && c.pscope == sc.id) || (c.pvalid && bitwise_same(c.p, p))
 
 # The Jacobian document's values at the band points `pts`, behind a function
 # barrier: `points` is a union field and the document's output abstractly
 # typed, and an iteration over either boxes every point.
-_band_gather(du, pts::DeferredPoints) = _band_gather(du, resolve(pts.data))
-function _band_gather(du::AbstractVector{Float64}, pts::Vector{NTuple{3, Int}})
-    vals = Vector{Float64}(undef, length(pts))
+_band_gather!(vals, du, pts::DeferredPoints) = _band_gather!(vals, du, resolve(pts.data))
+function _band_gather!(vals::Vector{Float64}, du::AbstractVector{Float64}, pts::Vector{NTuple{3, Int}})
+    resize!(vals, length(pts))
     @inbounds for (k, (s, _, _)) in enumerate(pts)
         vals[k] = du[s]
     end
@@ -2067,8 +2285,12 @@ struct PlanProblem
     builds::PassBuilds
     # The plan's kept observeds (spec/plan.md §6.12), or `nothing`.
     kept::Union{Nothing, KeptValues}
+    # The array parameters held apart from the parameter vector (D218).
+    arrays::ArrayStore
     # Each solved operator's invariant document (spec/plan.md §6.13), or `nothing`.
     invariants::Union{Nothing, Dict{String, InvariantDoc}}
+    # The slot selection to reuse when a served request rebuilds its ICs.
+    array_slots::Union{Bool, ArraySlotNames}
 end
 
 pass_summary(pp::PlanProblem) = pass_summary(pp.builds)
@@ -2142,7 +2364,10 @@ options, in neither the run config nor the plan. Array inputs are selected by
 `output.adjoint` when the caller supplies no adjoint. `array_parameters =
 true` selects every array parameter a derived document reads that is not
 data-fed: a run of the loaded plan may then set any of them (D218,
-[`serve_plan`](@ref)).
+[`serve_plan`](@ref)). A collection of names selects those only (D265): every
+other array parameter is baked into the documents, and a name no document
+declares as a shaped parameter with a value and no `update` is refused.
+The names form requires an EarthSciAST build that includes EarthSciAST#1103.
 
 `passes` switches EarthSciAST's optimization passes for every Problem and
 program built from the plan (spec/operator-interface.md §8.1, D249): a
@@ -2167,9 +2392,8 @@ function plan_problem(dir::AbstractString; kwargs...)
     invs = Dict{String, InvariantDoc}(
         String(o) => InvariantDoc(o, e["invariant"]) for (o, e) in plan["operators"] if e isa AbstractDict && haskey(e, "invariant")
     )
-    return task_local_storage(:esi_invariant_docs, invs) do
-        task_local_storage(() -> plan_problem(dir, plan, kv; kwargs...), :esi_kept_values, kv)
-    end
+    # Bind documents against the same store that will hold served arrays.
+    return with_plan_inputs(() -> plan_problem(dir, plan, kv; kwargs...), kv, ArrayStore(), invs)
 end
 
 function plan_problem(
@@ -2177,7 +2401,7 @@ function plan_problem(
         model::Union{Nothing, AbstractString} = nothing,
         cache_root::Union{Nothing, AbstractString} = nothing, url_overrides::AbstractDict = Dict{String, String}(),
         threads::Integer = 1, eager_jacobians::Bool = false, fields::AbstractVector{<:AbstractString} = String[],
-        adjoint = nothing, array_parameters::Bool = false, passes = nothing
+        adjoint = nothing, array_parameters = false, passes = nothing
     )
     threads >= 1 || throw(ConfigError("threads = $threads: at least one executor thread"))
     builds = PassBuilds(passes)
@@ -2203,7 +2427,17 @@ function plan_problem(
     # Array parameters read from run-time slots (D218): the increments, the
     # gridded fields the run differentiates (M4), and every one when a run of
     # the loaded plan may set them (D218).
-    arrays = array_parameters || !isempty(increments) || !isempty(fields) || !isempty(field_patterns)
+    # The host's names of the array parameters its runs set (D265), or
+    # `nothing` when it names none (`true`: every one; `false`: none).
+    served = array_parameters isa Bool ? nothing : Set{String}(String(x) for x in array_parameters)
+    if served !== nothing && !NAMED_ARRAY_SLOTS
+        throw(UnsupportedError("named array_parameters requires EarthSciAST with named runtime_array_parameters support (EarthSciAST#1103)"))
+    end
+    serving = served !== nothing || array_parameters === true
+    arrays = serving || !isempty(increments) || !isempty(fields) || !isempty(field_patterns)
+    # What each document is given as EarthSciAST's `runtime_array_parameters`.
+    slots = served === nothing ? arrays :
+        ArraySlotNames(union(served, increments, Set{String}(String.(fields))), field_patterns)
     names = schedule_operators(schedule)
     # A plan with no right-hand-side or residual document has the state
     # document instead (spec/plan.md §6.11, D226).
@@ -2229,7 +2463,7 @@ function plan_problem(
             (kind == "frozen_residual" && get(entry, "frozen_gives_residual", false) === true && haskey(entry, "forcing"))
         function build()
             json = String(bytes)
-            observeds_only || return build_plan_document(path, op, tspan; builds, json, arrays, threads = workers)
+            observeds_only || return build_plan_document(path, op, tspan; builds, json, arrays = slots, threads = workers)
             # The selection is made after flattening, and projection pushdown
             # rewrites a document before it is flattened. With the pass on,
             # the document is built from its source with the selection made
@@ -2241,7 +2475,7 @@ function plan_problem(
                     file = EarthSciAST.load_string(json; base_path = dirname(abspath(path)))
                     SelectedSource(file, frozen_observeds_flat), nothing
                 end
-                return build_plan_document(path, op, tspan; builds, parsed, arrays, threads = workers)
+                return build_plan_document(path, op, tspan; builds, parsed, arrays = slots, threads = workers)
             end
             # An EarthSciAST without `select_flat` (0.21.1): the runtime
             # applies the document pass before flattening and selecting the
@@ -2256,7 +2490,7 @@ function plan_problem(
                 end
                 frozen_observeds_flat(EarthSciAST.flatten(file)), projection_fired
             end
-            return build_plan_document(path, op, tspan; builds, parsed = (nothing, flat), arrays, threads = workers, projection_fired)
+            return build_plan_document(path, op, tspan; builds, parsed = (nothing, flat), arrays = slots, threads = workers, projection_fired)
         end
         cache === nothing && return build()
         # A derived document is self-contained (spec/plan.md §6.1: no data
@@ -2264,7 +2498,7 @@ function plan_problem(
         # interval determine its build. Reuse it, under this plan's path, if
         # its workspaces also have the same worker budget.
         # Built with other pass switches, it is another build (D249).
-        key = arrays ? h * ":runtime_arrays" : h
+        key = h * _arrays_key(slots)
         workers > 1 && (key *= ":threads=$workers")
         observeds_only && (key *= ":observeds_only")
         isempty(builds.switches) || (key *= ":passes=" * pass_switch_text(builds.switches))
@@ -2356,7 +2590,7 @@ function plan_problem(
                 return nothing
             end
             # Built now, from the document the check loaded.
-            return docs[(n, kind, false)] = build_plan_document(path, n, tspan; builds, parsed, arrays)
+            return docs[(n, kind, false)] = build_plan_document(path, n, tspan; builds, parsed, arrays = slots)
         end
         return doc(n, kind)
     end
@@ -2372,7 +2606,7 @@ function plan_problem(
     # default, in code-point order of their names (§8.2).
     state_doc = if isempty(names)
         state_path, _, _ = checked_rel(STATE_DOCUMENT, "the state document")
-        build_plan_document(state_path, "state", tspan; builds, arrays)
+        build_plan_document(state_path, "state", tspan; builds, arrays = slots)
     end
     first_rhs = state_doc === nothing ? built[first(names)][1] : state_doc
     # §6.12 (D250): the kept document, built as a map document.
@@ -2381,7 +2615,7 @@ function plan_problem(
             throw(ConfigError("the plan has kept observeds and no kept document $KEPT_DOCUMENT"))
         kept_path, _, kept_bytes = checked_rel(KEPT_DOCUMENT, "the kept document")
         # Among `docs`, so that its baked parameters are checked as the others'.
-        docs[("kept", "kept", false)] = build_plan_document(kept_path, "kept", tspan; builds, json = String(kept_bytes), arrays)
+        docs[("kept", "kept", false)] = build_plan_document(kept_path, "kept", tspan; builds, json = String(kept_bytes), arrays = slots)
     end
     # §6.13 (D251): each solved operator's invariant document, built as a
     # map document.
@@ -2392,7 +2626,7 @@ function plan_problem(
         haskey(plan["derived"], rel) && plan["derived"][rel]["kind"] == "invariant" ||
             throw(ConfigError("operator '$o' has invariant observeds and no invariant document $rel"))
         path, _, _ = checked_rel(rel, "the invariant document of '$o'")
-        invariant_docs[o] = docs[(o, "invariant", false)] = build_plan_document(path, "invariant", tspan; builds, arrays)
+        invariant_docs[o] = docs[(o, "invariant", false)] = build_plan_document(path, "invariant", tspan; builds, arrays = slots)
     end
     # A held operator's documents hold its held observeds as states beside
     # the model's (spec/plan.md §5.4.1).
@@ -2425,6 +2659,7 @@ function plan_problem(
     pnames = sort!(collect(keys(defaults)))
     p = Float64[defaults[x] for x in pnames]
     array_extents = Dict{String, Vector{Int}}()
+    store = something(current_store(), ArrayStore())
     if arrays
         fed = get(plan, "forcing", Dict())
         for x in fields
@@ -2439,14 +2674,33 @@ function plan_problem(
                 x = slot.name
                 slot.kind === :array_parameter && !haskey(array_extents, x) || continue
                 is_field = !haskey(fed, x) && (x in fields || any(pat -> occursin(pat, x), field_patterns))
-                is_field || (d === first_rhs && x in increments) || (array_parameters && !haskey(fed, x)) || continue
+                is_field || (d === first_rhs && x in increments) ||
+                    (serving && !haskey(fed, x) && (served === nothing || x in served)) || continue
+                in_p = is_field || x in increments
                 array_extents[x] = collect(Int, slot.shape)
+                # Held apart from the parameter vector, as Rust holds them,
+                # unless an increment feeds it or a gradient field holds it
+                # (spec/operator-interface.md §8.2).
+                if !in_p
+                    store[x] = StoredArray(collect(Float64, dflt.bufs[i]))
+                    continue
+                end
                 append!(pnames, (increment_element(x, j) for j in eachindex(dflt.bufs[i])))
                 append!(p, dflt.bufs[i])
             end
         end
         for x in fields
             haskey(array_extents, x) || throw(ConfigError("field $x: no derived document declares it as an array parameter"))
+        end
+        # A name the host gave that no document reads from a slot (D265).
+        if served !== nothing
+            unknown = sort!([x for x in served if !haskey(array_extents, x)])
+            isempty(unknown) || throw(
+                ConfigError(
+                    "array parameters " * join(unknown, ", ") * ": no derived document of the plan declares " *
+                        (length(unknown) == 1 ? "it" : "them") * " as a shaped parameter with a value and no `update` (D265)"
+                )
+            )
         end
     end
     if kept_doc !== nothing
@@ -2528,7 +2782,7 @@ function plan_problem(
         function bj(d, kind; threads = 1)
             label = joinpath(dir, "derived/$n.$kind.esm")
             return try
-                bind_document(build_plan_document(label, n, tspan; builds, json = JSON.json(d), arrays, threads), L, pnames, n)
+                bind_document(build_plan_document(label, n, tspan; builds, json = JSON.json(d), arrays = slots, threads), L, pnames, n)
             catch e
                 e isa ConfigError || rethrow()
                 throw(ConfigError("operator '$n': with its switching surfaces: " * e.msg))
@@ -2562,13 +2816,13 @@ function plan_problem(
         jac_src, time_src = source(j), source(tdoc)
         entry = plan["operators"][n]
         function shifted_product_build(kind, source)
-            return task_local_storage(:esi_kept_values, kv) do
+            return with_plan_inputs(kv, store, invs) do
                 # A comparison that is no cell of a site is evaluated as written,
                 # as the right-hand side evaluates it (§16.1).
                 x = with_shifts(JSON.parse(source), mine; reductions = true)
                 x === nothing && return :plain
                 raw = with_plan_document_error(joinpath(dir, "derived/$n.$kind.esm"), n) do
-                    build_plan_document(joinpath(dir, "derived/$n.$kind.esm"), n, tspan; builds, json = JSON.json(x), arrays)
+                    build_plan_document(joinpath(dir, "derived/$n.$kind.esm"), n, tspan; builds, json = JSON.json(x), arrays = slots)
                 end
                 P = kind == "vjp" ? param_product(n, kind, entry, L, pnames, (_, _) -> raw) : hvp_product(n, kind, entry, L, pnames, (_, _) -> raw)
                 shifts = NTuple{3, Int}[
@@ -2588,7 +2842,7 @@ function plan_problem(
             products[kind] = LazyProduct(() -> shifted_product_build(kind, product_src))
         end
         return DeferredBuild{SwitchingDocs}() do
-            task_local_storage(:esi_kept_values, kv) do
+            with_plan_inputs(kv, store, invs) do
                 json = JSON.parse(rhs_src)
                 g = bj(switching_document(json, mine), "rhs")
                 gsites = NTuple{3, Int}[(sites[k][2], first_slot(g, cell1(function_name(k), s)), site_cells(s)) for (k, s) in mine]
@@ -2710,7 +2964,10 @@ function plan_problem(
             Any[param_product(n, "frozen_vjp", entry, canonical_layout(doc(n, "frozen_residual")), pnames, doc)] : Any[]
         blocks, axes = solve_blocks(n, entry, L, resjson, info)
         independent = n in block_steps && blocks !== nothing && length(blocks) > 1 && residual_is_cell_local(ops[n], axes)
-        info = AlgebraicInfo(info.dofs, info.names, info.lower, info.upper, fz, blocks, resjson, ext, vj, fv, nothing, nothing, independent)
+        info = AlgebraicInfo(
+            info.dofs, info.names, info.lower, info.upper, fz, blocks, resjson, ext, vj, fv,
+            nothing, nothing, independent, isempty(store) ? nothing : store
+        )
         algebraic[n] = info
     end
     # §6.8 (D132): the map operators and the limits.
@@ -2784,7 +3041,7 @@ function plan_problem(
     )
     baked_defaults = Dict{String, Float64}()
     pending_baked_defaults = Tuple{PlanDocument, Set{String}}[]
-    if array_parameters
+    if serving
         matching_defaults = true
         for d in values(docs)
             classes = EarthSciAST.parameter_classes(d.prob)
@@ -2804,7 +3061,7 @@ function plan_problem(
         # Resolve eagerly if documents may bake different defaults for a scalar.
         matching_defaults || resolve_baked_defaults!(baked_defaults, pending_baked_defaults, tspan)
     end
-    return PlanProblem(prob, plan, L, F, array_extents, baked_defaults, pending_baked_defaults, builds, kv, invs)
+    return PlanProblem(prob, plan, L, F, array_extents, baked_defaults, pending_baked_defaults, builds, kv, store, invs, slots)
 end
 
 """The index sets of variable `name` as declared in a derived document's JSON (`[]` for a scalar)."""
@@ -2960,10 +3217,9 @@ function bind_kept!(kv::KeptValues, d::PlanDocument, L::DofLayout, pnames, t0)
     foreach(equations!, values(JSON.parsefile(d.path)["models"]))
     r = F.resid
     watch = Int[r.pidx[k] for (k, s) in enumerate(EarthSciAST.parameters(r.prog)) if s.name in reads]
-    for (_, rg) in r.array_inputs.slots
-        append!(watch, rg)
-    end
-    kv.F, kv.nstate, kv.t, kv.watch = F, length(L.names), Float64(t0), watch
+    arrays = UnitRange{Int}[rg for (_, rg) in r.array_inputs.slots]
+    stored = StoredArray[a for (_, a) in r.array_inputs.stored]
+    kv.F, kv.nstate, kv.t, kv.watch, kv.arrays, kv.stored = F, length(L.names), Float64(t0), watch, arrays, stored
     empty!(kv.cache)
     return kv
 end
@@ -3229,13 +3485,10 @@ function deferable_jacobian(flat, r, bands)
 end
 
 function deferred_document(path, src, name, tspan, layout, pnames, builds::PassBuilds)
-    kv = current_kept()
-    invs = current_invariant_docs()
+    kv, store, invs = current_kept(), current_store(), current_invariant_docs()
     return DeferredBuild{PlanDocument}() do
-        task_local_storage(:esi_kept_values, kv) do
-            task_local_storage(:esi_invariant_docs, invs) do
-                bind_document(build_plan_document(path, name, tspan; builds, json = src), layout, pnames, name)
-            end
+        with_plan_inputs(kv, store, invs) do
+            bind_document(build_plan_document(path, name, tspan; builds, json = src), layout, pnames, name)
         end
     end
 end
@@ -3423,7 +3676,7 @@ evaluate their operators over the whole state instead of their lane programs
 function build_plan_run(
         dir::AbstractString; saveat = nothing, tspan = nothing, cache = nothing, model = nothing,
         cache_root = nothing, url_overrides = Dict{String, String}(), threads::Integer = 1, whole_state::Bool = false,
-        eager_jacobians::Bool = false, adjoint = nothing, array_parameters::Bool = false, passes = nothing
+        eager_jacobians::Bool = false, adjoint = nothing, array_parameters = false, passes = nothing
     )
     pp = plan_problem(dir; cache, model, cache_root, url_overrides, threads, eager_jacobians, adjoint, array_parameters, passes)
     prob, plan = pp.prob, pp.plan
