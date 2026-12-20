@@ -193,6 +193,7 @@ end
     if ESI.NAMED_ARRAY_SLOTS
         server = ESI.PlanServer(plan; array_parameters = String[])
         @test haskey(server.pp.array_extents, "Box.growth")
+        @test ESI.increment_range(server.pp.prob.pnames, "Box.growth", 4) !== nothing
         @test_throws r"Box\.growth is an array parameter the plan was not loaded to set" ESI.serve_run!(server, values)
         @test_throws ESI.ConfigError ESI.serve_run!(server, Dict("Box.growth[1]" => 0.5))
         @test isempty(server.array_defaults)
@@ -303,7 +304,7 @@ end
         @test_throws ESI.ConfigError ESI.serve_run!(s, Dict("M.x" => [[7]]))
         # The shape is valid, but evaluating the IC fails with this scale.
         builds = ESI.pass_summary(s.pp).builds
-        @test_throws r"RHS must const-fold to a scalar|non-finite initial value for M\.x" ESI.serve_run!(
+        @test_throws "RHS must const-fold to a scalar" ESI.serve_run!(
             s, Dict{String, Any}("M.scale" => -1, "M.tab" => 2 .* tab)
         )
         @test isempty(s.pp.pending_baked_defaults)
@@ -322,6 +323,17 @@ end
         run = ESI.serve_run!(s, Dict())
         @test run.u0 == [1.0]
         @test run.u == [6.0]
+
+        # A state with no starting value still gets the D229 diagnostic.
+        m = doc["models"]["M"]
+        delete!(m["variables"]["x"], "default")
+        popfirst!(m["equations"])
+        write(joinpath(dir, "model.esm"), JSON.json(doc))
+        unset_plan = joinpath(dir, "unset_plan")
+        ESI.write_plan(ESI.plan(rc), unset_plan)
+        unset = ESI.PlanServer(unset_plan)
+        @test_throws "no starting value for M.x (D229)" ESI.serve_run!(unset, Dict("M.tab" => [[1, 2, 3], [4, 5, 6]]))
+        @test ESI.serve_run!(unset, Dict("M.x" => 7.0)).u0 == [7.0]
     end
 end
 
