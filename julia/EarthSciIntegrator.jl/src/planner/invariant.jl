@@ -27,7 +27,7 @@ function invariant_enabled(config::AbstractDict)
 end
 
 """
-The algebraic operators the pass applies to (§6.13, D266): those `solve`
+The algebraic operators the pass applies to (§6.13, D269): those `solve`
 nodes of the resolved schedule name and which have no coupled use, each
 with the parameters named by its solves' `scale_param` recovery actions and
 the `group` sets of every grouped subcycle one of its solves lies in, as
@@ -79,7 +79,7 @@ end
 
 """
 Whether band `b` reads its column at another element than its row's along a
-set of `group` (§6.13, D266): for each set the column holds, the row must
+set of `group` (§6.13, D269): for each set the column holds, the row must
 hold it at exactly one dimension and read the column there at the same index
 name (not contracted) or the same fixed integer.
 """
@@ -98,7 +98,7 @@ end
 
 """
 The candidates of `candidates` whose definitions read no state at another
-element along a set of `group` (§6.13, D266), from the structure of the
+element along a set of `group` (§6.13, D269), from the structure of the
 invariant document of all of them (§5.2.2): a row `FrozenEval.frozen_m`
 that reads a column at another element leaves out the `m`-th candidate.
 """
@@ -180,7 +180,7 @@ function solve_invariants!(b::DiffBackend, ctx, derived::AbstractDict, schedule,
         op = get(ctx.ops, o, nothing)
         (op === nothing || !is_algebraic(op) || !haskey(b.ops, o)) && continue
         candidates = invariant_observeds(m, Set{String}(op.writes), scaled, params)
-        # D266: inside a grouped subcycle, only observeds read at their own
+        # D269: inside a grouped subcycle, only observeds read at their own
         # group's elements.
         group = Set{String}(s for sets in groups for s in sets)
         candidates = invariant_local_to_groups(m, o, candidates, group)
@@ -207,7 +207,7 @@ function solve_invariants!(b::DiffBackend, ctx, derived::AbstractDict, schedule,
         end
         isempty(used) && continue
         names = sort!(collect(used))
-        # D266: each reader declares its frontier observeds as states with
+        # D269: each reader declares its frontier observeds as states with
         # the zero right-hand side, set at every evaluation, as handed values
         # are (§6.14).
         readers = map(filter(p -> !isempty(p[3]), parsed)) do (path, doc, f, set_doc)

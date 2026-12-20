@@ -214,7 +214,7 @@ A plan with `kept` (spec/plan.md §6.12) has the kept document `derived/kept.esm
 
 Nothing a node does inside a run changes a kept value: no kept observed reads a parameter a node binds (`bind_dt`), sets (a map's parameter target), feeds from an increment (`uses_increment`) or scales in a recovery (`scale_param`), a state, `t` or data (spec/plan.md §6.12). So a value is computed once per run and parameter vector, and every node, stage, iterate, rejected and retried step, recovery action, grouped subcycle's group, lock-step lane and evaluation at cells reads the same buffer. A parameter vector a caller gives a later run (serve mode, `RunSpec::forward`), or an array parameter set between runs, is a change the comparison above sees, and the values are evaluated again before the first evaluation that reads them. A reader evaluated at a group's cells reads the slot at its cells, which holds the whole-domain value; spec/plan.md §6.12 gives why every reader sees the bits it would have computed itself.
 
-### 8.8 Solve-invariant observeds (D251, D266)
+### 8.8 Solve-invariant observeds (D251, D269)
 
 An algebraic operator whose plan entry has `invariant` (spec/plan.md §6.13) has the invariant document `derived/<op>.invariant.esm`, and its residual and frozen residual documents may declare invariant observeds as states with the zero right-hand side, as a reader of handed values declares them (spec/plan.md §6.14): states other than the model's that the runtime sets at every evaluation (a reader may declare, besides the model's states and its frozen states, the invariant observeds of its own operator). A runtime:
 

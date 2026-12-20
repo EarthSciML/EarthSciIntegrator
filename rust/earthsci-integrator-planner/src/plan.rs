@@ -2947,7 +2947,7 @@ fn solve_invariants(planned: &mut Planned) -> std::result::Result<(), String> {
             &solved.scaled,
             &params,
         );
-        // D266: inside a grouped subcycle, only observeds read at their own
+        // D269: inside a grouped subcycle, only observeds read at their own
         // group's elements.
         let group = solved.groups.iter().flatten().cloned().collect();
         let candidates =

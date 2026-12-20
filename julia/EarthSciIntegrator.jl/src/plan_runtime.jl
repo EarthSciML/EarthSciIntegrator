@@ -101,7 +101,7 @@ its solves' recovery scales, and the document's evaluator (a
 [`FrozenDocs`](@ref), bound once the plan's layout and parameters are
 known). A solve evaluates it once at its start ([`with_invariants`](@ref)),
 and every evaluation of a reader sets the reader's states of their names to
-the values (D266), as handed-on values are set (§6.14). In a group of a
+the values (D269), as handed-on values are set (§6.14). In a group of a
 subcycle the values are evaluated at the group's cells when every reader
 has a cell program over the group's sets, and over the whole domain
 otherwise (`readers`, their programs).
@@ -119,7 +119,7 @@ end
 InvariantDoc(op, names) = InvariantDoc(String(op), String.(names), Dict(String(x) => i for (i, x) in enumerate(names)), nothing, nothing, EpochSetRef(), 0, Any[])
 # The plan's invariant documents by operator, while the plan loads.
 current_invariant_docs() = get(task_local_storage(), :esi_invariant_docs, nothing)
-"""The invariant observeds of operator `op`, which its readers declare as states of their own (§6.13, D266)."""
+"""The invariant observeds of operator `op`, which its readers declare as states of their own (§6.13, D269)."""
 invariant_names(op) = (d = current_invariant_docs(); d === nothing || !haskey(d, String(op)) ? String[] : d[String(op)].names)
 
 """Run `f` with the loaded plan's inputs available to the documents it binds."""
@@ -904,7 +904,7 @@ function bind_document(d::PlanDocument, L::DofLayout, pnames::Vector{String}, op
             for s in d.fpnames
     ]
     r = _with(d; perm, pidx, fpidx, array_inputs = ArrayInputs(d.prog, pnames))
-    # §6.13 (D266): a reader of its operator's invariant observeds declares
+    # §6.13 (D269): a reader of its operator's invariant observeds declares
     # them as states, which every evaluation sets.
     invs = current_invariant_docs()
     invariant = invs === nothing ? nothing : get(invs, String(opname), nothing)
@@ -2466,7 +2466,7 @@ function plan_problem(
         return path, h, bytes
     end
     checked_path(op, kind) = checked_rel("derived/$op.$kind.esm", "operator '$op'")
-    # D266: a reader of invariant observeds declares them as states; one that
+    # D269: a reader of invariant observeds declares them as states; one that
     # names the former data source was written by an older planner, and its
     # values would never be filled.
     for (o, e) in plan["operators"]
@@ -2475,7 +2475,7 @@ function plan_problem(
             rel = "derived/$o.$kind.esm"
             haskey(plan["derived"], rel) || continue
             occursin("\"esm_integrator_invariant\"", String(last(checked_rel(rel, "operator '$o'")))) && throw(
-                ConfigError("$rel reads its invariant observeds from the data source esm_integrator_invariant: the plan was written by an older planner (before D266) and has to be planned again")
+                ConfigError("$rel reads its invariant observeds from the data source esm_integrator_invariant: the plan was written by an older planner (before D269) and has to be planned again")
             )
         end
     end

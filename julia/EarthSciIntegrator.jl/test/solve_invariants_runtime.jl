@@ -10,7 +10,7 @@ import JSON
 using Test
 @isdefined(REPO) || include("paths.jl")
 
-@testset "solve-invariant observeds (D251, D266)" begin
+@testset "solve-invariant observeds (D251, D269)" begin
     MP = EarthSciIntegrator
     faq(expr) = Dict("op" => "faq", "output_idx" => ["i"], "args" => Any[], "ranges" => Dict("i" => Dict("from" => "k")), "expr" => expr)
     ix(x) = Dict("op" => "index", "args" => Any[x, "i"])
@@ -179,7 +179,7 @@ using Test
         @test run.u == baseline.u
     end
 
-    @testset "a definition reading another cell is not invariant in a group (D266)" begin
+    @testset "a definition reading another cell is not invariant in a group (D269)" begin
         other = deepcopy(model)
         other["models"]["Box"]["equations"][2] =
             Dict("lhs" => "q", "rhs" => faq(op("*", op("exp", op("index", "x", 1)), ix("x"), "c")))
@@ -193,7 +193,7 @@ using Test
         @test k === nothing && run.outputs == baseline.outputs
     end
 
-    @testset "toy_subcycle_groups with invariant observeds (D266)" begin
+    @testset "toy_subcycle_groups with invariant observeds (D269)" begin
         cell(e) = Dict("op" => "faq", "output_idx" => ["i"], "args" => Any[], "ranges" => Dict("i" => Dict("from" => "cell")), "expr" => e)
         toy = JSON.parsefile(joinpath(CONF, "toys", "subcycle_groups.esm"))
         box = toy["models"]["Box"]
@@ -212,7 +212,7 @@ using Test
         end
     end
 
-    @testset "a snap at cells reads an invariant observed through the cut (D266)" begin
+    @testset "a snap at cells reads an invariant observed through the cut (D269)" begin
         cell(e) = Dict("op" => "faq", "output_idx" => ["i"], "args" => Any[], "ranges" => Dict("i" => Dict("from" => "cell")), "expr" => e)
         fx = joinpath(CONF, "plans", "fixtures", "box_relax")
         m = JSON.parsefile(joinpath(fx, "model.esm"))
@@ -244,7 +244,7 @@ using Test
         @test run.u == baseline.u
     end
 
-    @testset "regime_jump with a grouped tolerance solve (D266)" begin
+    @testset "regime_jump with a grouped tolerance solve (D269)" begin
         cell(e) = Dict("op" => "faq", "output_idx" => ["i"], "args" => Any[], "ranges" => Dict("i" => Dict("from" => "cell")), "expr" => e)
         toy = JSON.parsefile(joinpath(CONF, "toys", "regime_jump.esm"))
         box = toy["models"]["Box"]
@@ -287,7 +287,7 @@ using Test
         @test run.u == baseline.u
     end
 
-    @testset "a plan with the former invariant source is refused (D266)" begin
+    @testset "a plan with the former invariant source is refused (D269)" begin
         mktempdir() do dir
             write(joinpath(dir, "model.esm"), JSON.json(model))
             cfg = config(Dict("newton" => Dict(), "converged" => Dict("residual" => 1.0e-13), "maxiter" => 50))

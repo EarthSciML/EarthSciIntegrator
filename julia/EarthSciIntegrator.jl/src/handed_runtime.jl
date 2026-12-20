@@ -221,7 +221,7 @@ end
 
 """
 `d` reading the invariant observeds of `inv` it declares as states
-(spec/plan.md §6.13, D266): each one's slots, which [`evaluate`](@ref) fills
+(spec/plan.md §6.13, D269): each one's slots, which [`evaluate`](@ref) fills
 from the values of the solve the task is in. `d` unchanged when it declares
 none.
 """

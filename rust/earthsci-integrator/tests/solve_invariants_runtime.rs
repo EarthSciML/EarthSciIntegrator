@@ -276,7 +276,7 @@ fn grouped_invariant_is_the_only_reader_of_forcing() {
     }
 }
 
-/// The rule of D266: an observed whose definition reads another cell along
+/// The rule of D269: an observed whose definition reads another cell along
 /// a set of the group is not invariant for a solve in that group: `q`
 /// reads `x` at the first cell. Without the group it is; both give the
 /// plan's bits without the pass.
@@ -308,7 +308,7 @@ fn a_definition_reading_another_cell_is_not_invariant_in_a_group() {
 /// limits and under a tolerance: the solve
 /// in each group reads its invariant observed, evaluated at the group's
 /// cells once per invocation, and the bits are the plan's without the
-/// pass (D266).
+/// pass (D269).
 #[test]
 fn toy_subcycle_groups_with_invariant_observeds() {
     let toys = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/conformance");
@@ -347,7 +347,7 @@ fn toy_subcycle_groups_with_invariant_observeds() {
     }
 }
 
-/// The crash the chem column met with the pass on (D266). A relaxation
+/// The crash the chem column met with the pass on (D269). A relaxation
 /// whose frozen residual gives its residual (D245) takes its frozen
 /// observeds alone from a program cut from the residual down to them; with
 /// `relax.group`, a pass after some block has stopped evaluates that
@@ -394,7 +394,7 @@ fn a_snap_at_cells_reads_an_invariant_observed_through_the_cut() {
 
 /// `regime_jump` (spec/toy-problems.md) with a solve leading its grouped
 /// subcycle with a tolerance, whose residual reads an observed of its own
-/// cell: the bits are the plan's without the pass (D266).
+/// cell: the bits are the plan's without the pass (D269).
 #[test]
 fn regime_jump_with_a_grouped_tolerance_solve() {
     let toys = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/conformance/toys");
@@ -445,7 +445,7 @@ fn regime_jump_with_a_grouped_tolerance_solve() {
     assert_eq!(runs[0].1.final_state(), runs[1].1.final_state());
 }
 
-/// D266: a plan whose readers read their invariant observeds from the data
+/// D269: a plan whose readers read their invariant observeds from the data
 /// source of D251's plans was written by an older planner; it is refused
 /// at load, never run with the values unfilled.
 #[test]
@@ -488,7 +488,7 @@ fn a_plan_with_the_former_invariant_source_is_refused() {
 /// too), whose frozen residual
 /// gives the residual (D245) and reads an invariant observed: the cut
 /// program of the frozen observeds writes the invariant states, so its
-/// evaluation at cells takes them (D266), and the bits are the plan's
+/// evaluation at cells takes them (D269), and the bits are the plan's
 /// without the pass. `box_relax`, its saturation amount `Kt = K (1 + t/1000)`.
 #[test]
 fn relax_at_cells_reads_invariant_observeds() {

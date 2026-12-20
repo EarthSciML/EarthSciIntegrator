@@ -315,7 +315,7 @@ fn same_group(b: &BandEntry, row_shape: &[String], col_shape: &[String], group: 
 }
 
 /// Whether a band reads its column at another element than its row's along
-/// a set of `group` (§6.13, D266): for each set the column holds, the row
+/// a set of `group` (§6.13, D269): for each set the column holds, the row
 /// must hold it at exactly one dimension and read the column there at the
 /// same index name (not contracted) or the same fixed integer.
 pub fn reads_other_element(

@@ -1489,7 +1489,7 @@ fn lockstep_nodes_match_groups_alone() {
         );
         let alone = alone.unwrap_or_else(|e| panic!("{case}: {e}"));
         if case.ends_with("_invariant") {
-            // D266: a grouped solve reads its invariant observeds too, and
+            // D269: a grouped solve reads its invariant observeds too, and
             // the lanes below give the bits of the groups run alone.
             let dir = scratch(&["nodes", case, "alone"]);
             let plan: Value =

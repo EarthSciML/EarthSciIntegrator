@@ -48,7 +48,7 @@ pub struct Solved {
     pub groups: BTreeSet<Vec<String>>,
 }
 
-/// The algebraic operators the pass applies to (§6.13, D266): those `solve`
+/// The algebraic operators the pass applies to (§6.13, D269): those `solve`
 /// nodes of the resolved schedule `schedule` name and which have no
 /// coupled use, with what [`Solved`] records. A solve inside a subcycle
 /// with `group` or `tolerance` is solved as any other; the group's sets
@@ -123,7 +123,7 @@ pub fn solved_operators(schedule: &Value) -> BTreeMap<String, Solved> {
 }
 
 /// The candidates of `candidates` whose definitions read no state at
-/// another element along a set of `group` (§6.13, D266): from the structure
+/// another element along a set of `group` (§6.13, D269): from the structure
 /// of the invariant document of all of them (§5.2.2), a row `FrozenEval.
 /// frozen_m` reading a column that holds a group set at an index that is
 /// not the row's own index on that set (shifted, fixed or contracted, or a
@@ -309,7 +309,7 @@ pub fn apply(
     if used.is_empty() {
         return Ok(None);
     }
-    // D266: each reader declares its frontier observeds as states with the
+    // D269: each reader declares its frontier observeds as states with the
     // zero right-hand side, set at every evaluation, as handed values are
     // (§6.14).
     parsed.retain(|(_, _, f)| !f.is_empty());

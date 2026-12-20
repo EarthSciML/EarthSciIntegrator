@@ -1797,7 +1797,7 @@ function with_invariants(f, ops, info::AlgebraicInfo, u, p, t)
         inv.F === nothing && throw(ConfigError("the invariant document of '$(inv.op)' is evaluated before it is bound"))
         inv.evaluations += 1
         fs = _doc_forcing(inv, inv.F.observeds, inv.fs, t)
-        # D266: at a group's cells when every reader has a cell program over
+        # D269: at a group's cells when every reader has a cell program over
         # its sets, over the whole domain otherwise.
         whole = get(task_local_storage(), :esi_group_cells, nothing) !== nothing &&
             !all(r -> group_cell_program(r) !== nothing, inv.readers)

@@ -1062,12 +1062,12 @@ impl Kept {
     }
 }
 
-/// The data source a reader of invariant observeds named before D266, whose
+/// The data source a reader of invariant observeds named before D269, whose
 /// plans are refused at load.
 const OLD_INVARIANT_SOURCE: &str = "\"esm_integrator_invariant\"";
 
 /// An algebraic operator's invariant document (spec/plan.md §6.13, D251,
-/// D266): the observeds of its residual and frozen residual documents that
+/// D269): the observeds of its residual and frozen residual documents that
 /// read none of its unknowns and no parameter its solves' recovery scales,
 /// which hold one value over an invocation of a `solve` node. A solve
 /// evaluates the document once at its start ([`enter_invariants`]), at the
@@ -2041,7 +2041,7 @@ impl Document {
     }
 
     /// [`Document::new`] of a document that reads the invariant observeds
-    /// of `invariant` (spec/plan.md §6.13, D251, D266) as its states of
+    /// of `invariant` (spec/plan.md §6.13, D251, D269) as its states of
     /// their names, at the solve's state in its scalar type or (`true`) in
     /// `f64`.
     fn reading(
@@ -2089,7 +2089,7 @@ impl Document {
         ));
         let prog = Arc::new(prog);
         timeline.register(&prog);
-        // §6.13 (D266): its invariant states, set at every evaluation.
+        // §6.13 (D269): its invariant states, set at every evaluation.
         let mut handed = crate::handed::Binding::default();
         if let Some((inv, f64_state)) = invariant {
             for (idx, q) in inv.names.iter().enumerate() {
@@ -4638,7 +4638,7 @@ fn load_plan_from<T: Scalar>(
     crate::passes::check(data.passes, data.compiler.unwrap_or(Compiler::Native))
         .map_err(|e| cfg(format!("passes: {e}")))?;
     let files = PlanDocs::new(src, Builds::new(data), kept_names.iter().cloned().collect());
-    // D266: a reader of invariant observeds declares them as states; one
+    // D269: a reader of invariant observeds declares them as states; one
     // that names the former data source was written by an older planner,
     // and its values would never be filled.
     for op in invariant_docs.keys() {
@@ -4656,7 +4656,7 @@ fn load_plan_from<T: Scalar>(
                 return Err(cfg(format!(
                     "{rel} reads its invariant observeds from the data source \
                      esm_integrator_invariant: the plan was written by an older planner \
-                     (before D266) and has to be planned again"
+                     (before D269) and has to be planned again"
                 )));
             }
         }
@@ -4945,7 +4945,7 @@ fn load_plan_from<T: Scalar>(
                 }
             }
         }
-        // §6.13 (D266): a solved operator's residual document declares its
+        // §6.13 (D269): a solved operator's residual document declares its
         // invariant observeds as states of its own.
         let invariant_names: &[String] = invariant_docs
             .get(name)
@@ -5173,7 +5173,7 @@ fn load_plan_from<T: Scalar>(
     // §6.13 (D251): the invariant documents, after the kept document (they
     // may read kept observeds) and before the documents that read them.
     let mut invariants: BTreeMap<String, Arc<Invariant>> = BTreeMap::new();
-    // D266: each a document of its observeds as a handed document is.
+    // D269: each a document of its observeds as a handed document is.
     for (op, (names, path)) in &invariant_docs {
         let f = PlannedFrozen::load(
             &files,
@@ -6486,7 +6486,7 @@ impl PlannedFrozen {
         let observeds = if gslots.is_some() {
             // Keep the original state and output layout, including the zero
             // derivatives of model states, when selecting the frozen terms.
-            // Its invariant states too (D266): one the selection did not
+            // Its invariant states too (D269): one the selection did not
             // write would be an input of the cut program, which an
             // evaluation at cells does not fill.
             let mut writes: Vec<String> = lf.states.keys().cloned().collect();
@@ -6887,7 +6887,7 @@ impl DocCells {
                     ParamSource::Fixed(x) => x,
                 };
                 let fs = d.array_inputs.forcing_set(&d.prog, d.timeline.at(t), p)?;
-                // §6.13 (D266): its invariant states, at the cells.
+                // §6.13 (D269): its invariant states, at the cells.
                 let mut keep = Vec::new();
                 d.handed.values(true, &mut keep)?;
                 let extra = d.handed.extra(&[], &keep);
@@ -8842,7 +8842,7 @@ mod tests {
         );
     }
 
-    /// D266: each invocation's invariant values reach the reader as its
+    /// D269: each invocation's invariant values reach the reader as its
     /// states, evaluated again at each invocation; outside one the reader
     /// is refused.
     #[test]

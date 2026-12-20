@@ -265,7 +265,7 @@ impl Drop for StoreScope<'_> {
 
 /// Where a per-evaluation state's values come from: an open span of
 /// handed-on observeds (spec/plan.md §6.14), by key, or the invariant
-/// observeds of the solve invocation the thread is in (§6.13, D266), by
+/// observeds of the solve invocation the thread is in (§6.13, D269), by
 /// the invariant document's id, at the solve's state in its scalar type or
 /// (`true`) in `f64`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

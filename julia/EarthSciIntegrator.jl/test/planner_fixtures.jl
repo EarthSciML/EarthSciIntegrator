@@ -744,7 +744,7 @@ const PLAN_FILES = String[]
                 @test any(h -> h["document"] == path, p["handed"])
             elseif x["kind"] in ("rhs", "residual", "frozen_residual", "map", "limit", "held", "switching", "invariant")
                 @test doc["esm"] == "2.6.0" && doc["metadata"] == Dict("name" => x["operator"])
-                # §6.13 (D266): the invariant document defines the observeds
+                # §6.13 (D269): the invariant document defines the observeds
                 # its operator's entry lists, which its readers declare as states.
                 x["kind"] == "invariant" && @test !isempty(p["operators"][x["operator"]]["invariant"])
             elseif x["kind"] in ("vjp", "frozen_vjp")
