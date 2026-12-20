@@ -206,7 +206,12 @@ end
     selection = ESI.NAMED_ARRAY_SLOTS ? ["Box.zmax"] : nothing
     server = ESI.PlanServer(plan; array_parameters = selection)
     invariant = server.pp.invariants["box"]
-    @test [a for (_, a) in invariant.F.resid.array_inputs.stored] == [server.pp.arrays["Box.zmax"]]
+    # The all-arrays fallback also binds Box.b, which the invariant document declares.
+    expected = selection === nothing ? ["Box.b", "Box.zmax"] : selection
+    resid = invariant.F.resid
+    slots = ESI.EarthSciAST.forcing_slots(resid.prog)
+    stored = sort!([slots[i].name => a for (i, a) in resid.array_inputs.stored]; by = first)
+    @test stored == [name => server.pp.arrays[name] for name in expected]
     z = ESI.layout_dofs(server.pp, ["Box.z"])
     for cap in (0.125, 0.25)
         run = ESI.serve_run!(server, Dict("Box.zmax" => [cap, 10.0]))
