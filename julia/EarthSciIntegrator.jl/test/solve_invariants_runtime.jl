@@ -141,8 +141,10 @@ using Test
                 MP.profile_enable!(false)
             end
             cells = sum(
-                (d["at"] == "domain" ? n * d["evaluations"] : d["served"]
-                    for d in MP.profile_report()["documents"] if d["document"] == "eq.invariant"); init = 0
+                (
+                    d["at"] == "domain" ? n * d["evaluations"] : d["served"]
+                        for d in MP.profile_report()["documents"] if d["document"] == "eq.invariant"
+                ); init = 0
             )
             @test cells == (local_read ? 4 * n : 0)
             @test k == (local_read ? ["Box.q"] : nothing)

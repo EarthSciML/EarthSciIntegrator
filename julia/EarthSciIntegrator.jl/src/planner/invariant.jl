@@ -215,8 +215,10 @@ function solve_invariants!(b::DiffBackend, ctx, derived::AbstractDict, schedule,
             (path, DerivedDocument(doc), set_doc)
         end
         d = observed_document(m, o, names)
-        all(sets -> supports_cells(d, ctx.time, sets) &&
-            all(r -> supports_cells(r[2], ctx.time, sets), readers), groups) || continue
+        all(
+            sets -> supports_cells(d, ctx.time, sets) &&
+                all(r -> supports_cells(r[2], ctx.time, sets), readers), groups
+        ) || continue
         for (path, reader, set_doc) in readers
             set_doc(reader)
             derived[path]["sha256"] = bytes2hex(sha256(Vector{UInt8}(reader.bytes)))
