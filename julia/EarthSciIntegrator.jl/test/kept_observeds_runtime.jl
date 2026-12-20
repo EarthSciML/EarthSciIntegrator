@@ -29,11 +29,14 @@ using Test
     @test haskey(dv["data_sources"], "esm_integrator_kept")
     @test dv["models"]["Params"]["variables"]["k"]["type"] == "parameter"
     @test dv["models"]["Params"]["variables"]["g"]["type"] == "unknown"
+    du_jac = JSON.parsefile(joinpath(shared, "derived", "du.jacobian.esm"))
+    @test du_jac["models"]["Params"]["variables"]["m"]["update"]["source"] == "esm_integrator_kept"
 
     # Every output of a run with parameters `set` changed by name, after a
     # run with the plan's own; a third run with those repeats the first.
     function outputs(dir, set)
         run, pp = MP.build_plan_run(dir)
+        jac = getfield(pp.prob.operators["du"], :jac)
         p0 = copy(run.p)
         MP.forward!(run)
         @test run.retcode == "Success"
@@ -48,6 +51,9 @@ using Test
         run.p = p0
         MP.forward!(run)
         @test run.outputs == first
+        if dir == shared
+            @test jac isa MP.DeferredBuild && jac.value === nothing
+        end
         isempty(set) && @test got == first
         return got
     end
@@ -75,10 +81,26 @@ end
     doc(name) = Dict("models" => Dict("Fit" => Dict("variables" =>
         Dict("k" => Dict("type" => "unknown"), name => Dict("type" => "unknown")))))
     params = Set(["Fit.k"])
-    @test_throws ErrorException MP.kept_no_derivative(doc("_du_k_1"), params)
-    @test_throws ErrorException MP.kept_no_derivative(doc("_df_k_2"), params)
-    @test MP.kept_no_derivative(doc("_du_h_1"), params) === nothing
-    @test MP.kept_no_derivative(doc("h"), params) === nothing
+    variables = Dict("Fit.k" => nothing, "Fit.h" => nothing)
+    @test_throws ErrorException MP.kept_no_derivative(doc("_du_k_1"), variables, params)
+    @test_throws ErrorException MP.kept_no_derivative(doc("_df_k_2"), variables, params)
+    @test MP.kept_no_derivative(doc("_du_h_1"), variables, params) === nothing
+    @test MP.kept_no_derivative(doc("h"), variables, params) === nothing
+    variables["Fit._du_k_1"] = nothing
+    @test MP.kept_no_derivative(doc("_du_k_1"), variables, params) === nothing
+
+    # The differentiated RHS can generate a name used by an unrelated model operator.
+    ref(n) = Dict("op" => "apply_operator", "args" => [], "name" => n, "bindings" => Dict())
+    definition(body) = Dict{String, Any}("params" => [], "body" => body)
+    registry = MP.OperatorRefs(Dict{String, Any}(
+        "law.d_x" => definition(ref("unrelated")),
+        "unrelated" => definition(42),
+        "helper" => definition(2),
+    ))
+    own = Dict("law.d_x" => definition(ref("helper")))
+    models = Dict("JacobianEval" => Dict{String, Any}("equations" => [Dict("lhs" => "J_1", "rhs" => ref("law.d_x"))]))
+    MP.attach_operators!(models, registry, own)
+    @test models["JacobianEval"]["operators"] == merge(own, Dict("helper" => definition(2)))
 
     # The names a document declares as fed from the kept document, and the
     # observeds it still defines.

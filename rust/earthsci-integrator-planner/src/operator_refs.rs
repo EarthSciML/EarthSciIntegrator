@@ -175,15 +175,14 @@ impl OperatorRefs {
     /// hold definitions the flattened model's registry does not: the
     /// derivative definitions EarthSciASTDiff writes into a Jacobian or time
     /// derivative document (esm-jacobian-spec), the switching definitions of
-    /// §6.10. A name the registry holds is written from it; another from
-    /// `own`, the document's own `operators` entries, with the references
-    /// its body holds.
+    /// §6.10. Resolve each name and its callees from the document's own
+    /// definition first, falling back to the flattened model's registry.
     pub fn attach_operators_with(
         &self,
         models: &mut Value,
         own: &Map<String, Value>,
     ) -> Result<(), String> {
-        if own.keys().all(|n| self.registry.contains_key(n)) {
+        if own.is_empty() {
             return self.attach_operators(models);
         }
         let Some(models) = models.as_object_mut() else {
@@ -204,22 +203,19 @@ impl OperatorRefs {
                 if block.contains_key(&n) {
                     continue;
                 }
-                let (entry, callees) = if self.registry.contains_key(&n) {
-                    (self.materialized_entry(&n), self.callees(&n)?.to_vec())
-                } else {
-                    let e = own.get(&n).ok_or_else(|| {
-                        format!(
-                            "an operator reference names {n}, which neither the flattened model's registry nor the document holds"
-                        )
-                    })?;
-                    let mut c = Vec::new();
-                    if let Some(body) = e.get("body") {
-                        referenced_definitions(body, &mut c);
+                let entry = if let Some(e) = own.get(&n) {
+                    let body = e.get("body");
+                    if self.registry.get(&n).is_some_and(|r| r.get("body") == body) {
+                        stack.extend(self.callees(&n)?.iter().cloned());
+                    } else if let Some(body) = body {
+                        referenced_definitions(body, &mut stack);
                     }
-                    (e.clone(), c)
+                    e.clone()
+                } else {
+                    stack.extend(self.callees(&n)?.iter().cloned());
+                    self.materialized_entry(&n)
                 };
                 block.insert(n, entry);
-                stack.extend(callees);
             }
             let block: Map<String, Value> = {
                 let mut v: Vec<(String, Value)> = block.into_iter().collect();
@@ -320,5 +316,15 @@ mod tests {
         });
         read.sort();
         assert_eq!(read, ["M.y", "apply_operator"]);
+
+        // The differentiated RHS can generate a definition whose name is
+        // already used by an operator outside that RHS.
+        let local = json!({"params": ["x"], "body": reference("c", json!({}))});
+        let own = [("a".to_string(), local.clone())].into_iter().collect();
+        r.attach_operators_with(&mut models, &own).unwrap();
+        let ops = models["M"]["operators"].as_object().unwrap();
+        assert_eq!(ops.keys().collect::<Vec<_>>(), ["a", "c"]);
+        assert_eq!(ops["a"], local);
+        assert_eq!(ops["c"]["reference_only"], true);
     }
 }

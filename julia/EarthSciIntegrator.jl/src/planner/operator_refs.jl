@@ -93,12 +93,12 @@ end
 [`attach_operators!`](@ref) of a document that may hold definitions the
 flattened model's registry does not (the derivative definitions
 EarthSciASTDiff writes into a Jacobian or time-derivative document, the
-switching definitions of §6.10): a name the registry holds is written from
-it, another from `own`, the document's own `operators` entries, with the
-references its body holds. The Rust planner's `attach_operators_with`.
+switching definitions of §6.10). Resolve each name and its callees from the
+document's own definition first, falling back to the flattened model's
+registry. The Rust planner's `attach_operators_with`.
 """
 function attach_operators!(models::AbstractDict, r::OperatorRefs, own::AbstractDict)
-    all(n -> haskey(r.registry, n), keys(own)) && return attach_operators!(models, r)
+    isempty(own) && return attach_operators!(models, r)
     for (_, comp) in models
         delete!(comp, "operators")
         stack = referenced_definitions!(String[], comp)
@@ -107,13 +107,17 @@ function attach_operators!(models::AbstractDict, r::OperatorRefs, own::AbstractD
         while !isempty(stack)
             n = pop!(stack)
             haskey(block, n) && continue
-            if haskey(r.registry, n)
-                block[n] = materialized_entry(r, n)
-                append!(stack, callees(r, n))
-            else
-                haskey(own, n) || error("an operator reference names $n, which neither the flattened model's registry nor the document holds")
+            if haskey(own, n)
                 block[n] = own[n]
-                append!(stack, referenced_definitions!(String[], get(own[n], "body", nothing)))
+                body = get(own[n], "body", nothing)
+                if haskey(r.registry, n) && isequal(get(r.registry[n], "body", nothing), body)
+                    append!(stack, callees(r, n))
+                else
+                    referenced_definitions!(stack, body)
+                end
+            else
+                append!(stack, callees(r, n))
+                block[n] = materialized_entry(r, n)
             end
         end
         comp["operators"] = block

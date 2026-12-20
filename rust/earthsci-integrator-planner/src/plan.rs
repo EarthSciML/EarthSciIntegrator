@@ -1826,7 +1826,7 @@ fn plan_read(
     // observeds, after validation, which checked the documents as
     // §6.1–§6.10 write them.
     solve_invariants(&mut planned).map_err(internal)?;
-    keep_observeds(&mut planned).map_err(internal)?;
+    keep_observeds(&mut planned, &rhs_docs).map_err(internal)?;
     planned.report = json!({
         "planner": "earthsci-integrator-planner (Rust)",
         "version": env!("CARGO_PKG_VERSION"),
@@ -2881,7 +2881,10 @@ fn solve_invariants(planned: &mut Planned) -> std::result::Result<(), String> {
 
 /// §6.12 (D250): rewrites the eligible documents of `planned` to read the
 /// kept observeds from the kept document, which joins `observed_docs`.
-fn keep_observeds(planned: &mut Planned) -> std::result::Result<(), String> {
+fn keep_observeds(
+    planned: &mut Planned,
+    rhs_docs: &BTreeMap<String, Value>,
+) -> std::result::Result<(), String> {
     if !crate::kept::enabled(&planned.run_config.value) {
         return Ok(());
     }
@@ -2897,16 +2900,19 @@ fn keep_observeds(planned: &mut Planned) -> std::result::Result<(), String> {
         .map(|op| (op.clone(), (None, None)))
         .collect();
     let mut docs: Vec<crate::kept::Doc<'_>> = Vec::new();
-    for (d, (bj, bt)) in planned.documents.values_mut().zip(unkept.values_mut()) {
+    for ((name, d), (bj, bt)) in planned.documents.iter_mut().zip(unkept.values_mut()) {
+        let rhs = &rhs_docs[name];
         docs.push(crate::kept::Doc {
             kind: d.rhs_kind,
             bytes: &mut d.rhs,
+            derivative_rhs: None,
             before: None,
         });
         if let Some(j) = d.jacobian.as_mut() {
             docs.push(crate::kept::Doc {
                 kind: d.jacobian_kind,
                 bytes: j,
+                derivative_rhs: Some(rhs),
                 before: Some(bj),
             });
         }
@@ -2914,6 +2920,7 @@ fn keep_observeds(planned: &mut Planned) -> std::result::Result<(), String> {
             docs.push(crate::kept::Doc {
                 kind: "time_derivative",
                 bytes: t,
+                derivative_rhs: Some(rhs),
                 before: Some(bt),
             });
         }
@@ -2921,6 +2928,7 @@ fn keep_observeds(planned: &mut Planned) -> std::result::Result<(), String> {
             docs.push(crate::kept::Doc {
                 kind,
                 bytes,
+                derivative_rhs: None,
                 before: None,
             });
         }
@@ -2929,6 +2937,7 @@ fn keep_observeds(planned: &mut Planned) -> std::result::Result<(), String> {
         docs.push(crate::kept::Doc {
             kind,
             bytes,
+            derivative_rhs: None,
             before: None,
         });
     }

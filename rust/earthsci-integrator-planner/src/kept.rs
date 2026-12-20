@@ -56,10 +56,6 @@ pub const ELIGIBLE: [&str; 14] = [
     "switching",
 ];
 
-/// The kinds of derivative documents (§6.6, §6.7): their intermediates
-/// (esm-jacobian-spec §4.6) must not differentiate a kept observed.
-const DERIVATIVE: [&str; 3] = ["jacobian", "split_jacobian", "time_derivative"];
-
 /// Whether the pass runs for this run config: the switch is not `false`,
 /// and the run config has no `adjoint` (a kept observed would be a
 /// constant of the parameter products and of forward sensitivities).
@@ -323,11 +319,15 @@ pub(crate) fn frontier(doc: &Value, params: &BTreeSet<String>) -> BTreeSet<Strin
 /// state and no `t`, which is identically zero. Its presence means the
 /// observed is not what §6.12 takes it for (a parameter that varies with
 /// the state or in time), and reading the observed as data would lose the
-/// term, so the plan is refused.
-fn no_kept_derivative(doc: &Value, params: &BTreeSet<String>) -> Result<(), String> {
-    fn walk(c: &Value, path: &str, params: &BTreeSet<String>) -> Result<(), String> {
+/// term, so the plan is refused. Declarations already in the differentiated
+/// RHS keep their own meaning.
+fn no_kept_derivative(doc: &Value, rhs: &Value, params: &BTreeSet<String>) -> Result<(), String> {
+    fn walk(c: &Value, rhs: &Value, path: &str, params: &BTreeSet<String>) -> Result<(), String> {
         if let Some(Value::Object(vars)) = c.get("variables") {
             for v in vars.keys() {
+                if rhs["variables"].get(v).is_some() {
+                    continue;
+                }
                 let n = format!("{path}.{v}");
                 let o = crate::structure::intermediate_observed(&n);
                 if o != n && params.contains(&o) {
@@ -339,14 +339,14 @@ fn no_kept_derivative(doc: &Value, params: &BTreeSet<String>) -> Result<(), Stri
         }
         if let Some(Value::Object(subs)) = c.get("subsystems") {
             for (k, s) in subs {
-                walk(s, &format!("{path}.{k}"), params)?;
+                walk(s, &rhs["subsystems"][k], &format!("{path}.{k}"), params)?;
             }
         }
         Ok(())
     }
     if let Some(Value::Object(models)) = doc.get("models") {
         for (k, m) in models {
-            walk(m, k, params)?;
+            walk(m, &rhs["models"][k], k, params)?;
         }
     }
     Ok(())
@@ -543,6 +543,8 @@ pub(crate) fn definitions(
 pub struct Doc<'a> {
     pub kind: &'a str,
     pub bytes: &'a mut Vec<u8>,
+    /// The differentiated RHS for a Jacobian or time derivative.
+    pub derivative_rhs: Option<&'a Value>,
     /// Where the bytes as they were go when the pass rewrites them, if
     /// anywhere.
     pub before: Option<&'a mut Option<Vec<u8>>>,
@@ -578,8 +580,8 @@ pub fn apply(
             continue;
         }
         let doc: Value = serde_json::from_slice(d.bytes).map_err(|e| e.to_string())?;
-        if DERIVATIVE.contains(&d.kind) {
-            no_kept_derivative(&doc, &params)?;
+        if let Some(rhs) = d.derivative_rhs {
+            no_kept_derivative(&doc, rhs, &params)?;
         }
         let f = frontier(&doc, &params);
         if !f.is_empty() {
@@ -648,18 +650,21 @@ mod tests {
                 name: {"type": "unknown"}
             }}}})
         };
-        let err = no_kept_derivative(&doc("_du_k_1"), &params).unwrap_err();
+        let rhs = doc("h");
+        let err = no_kept_derivative(&doc("_du_k_1"), &rhs, &params).unwrap_err();
         assert!(
             err.contains("Fit._du_k_1") && err.contains("Fit.k"),
             "{err}"
         );
-        assert!(no_kept_derivative(&doc("_df_k_2"), &params).is_err());
-        assert!(no_kept_derivative(&doc("_du_h_1"), &params).is_ok());
-        assert!(no_kept_derivative(&doc("h"), &params).is_ok());
+        assert!(no_kept_derivative(&doc("_df_k_2"), &rhs, &params).is_err());
+        assert!(no_kept_derivative(&doc("_du_h_1"), &rhs, &params).is_ok());
+        assert!(no_kept_derivative(&doc("h"), &rhs, &params).is_ok());
+        let source_decl = doc("_du_k_1");
+        assert!(no_kept_derivative(&source_decl, &source_decl, &params).is_ok());
         let nested = json!({"models": {"Top": {"subsystems": {"Fit": {"variables": {
             "_du_k_3": {"type": "unknown"}
         }}}}}});
         let nested_params: BTreeSet<String> = ["Top.Fit.k".to_string()].into();
-        assert!(no_kept_derivative(&nested, &nested_params).is_err());
+        assert!(no_kept_derivative(&nested, &rhs, &nested_params).is_err());
     }
 }

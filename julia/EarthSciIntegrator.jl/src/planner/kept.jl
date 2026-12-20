@@ -34,11 +34,13 @@ esm-jacobian-spec §4.6) stand for derivatives of observeds; one of a
 parameter observed would be a derivative of a value that reads no state and
 no `t`, identically zero. Its presence means the observed is not what §6.12
 takes it for, and reading it as data would lose the term: an error.
+Declarations already in the differentiated system keep their own meaning.
 """
-function kept_no_derivative(doc, params::Set{String})
+function kept_no_derivative(doc, variables, params::Set{String})
     function walk(c, path)
         for v in keys(get(c, "variables", Dict()))
             n = "$path.$v"
+            haskey(variables, n) && continue
             o = intermediate_observed(n)
             o != n && o in params &&
                 error("the derivative document holds $n, a derivative of the parameter observed $o, which reads no state and no t (spec/plan.md §6.12)")
@@ -355,7 +357,7 @@ function keep_observeds!(b::DiffBackend, ctx, derived::AbstractDict, schedule)
     parsed = Any[]
     for (path, kind, get_doc, set_doc) in docs
         doc = JSON.parse(get_doc().bytes)
-        kind in KEPT_DERIVATIVE && kept_no_derivative(doc, params)
+        kind in KEPT_DERIVATIVE && kept_no_derivative(doc, b.ops[derived[path]["operator"]].sv.variables, params)
         f = kept_frontier(doc, params)
         isempty(f) || push!(parsed, (path, doc, f, set_doc))
     end
