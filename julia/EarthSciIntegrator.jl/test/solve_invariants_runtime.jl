@@ -212,33 +212,32 @@ using Test
         end
     end
 
-    # The chem column's crash with the pass on (D266), which the Rust
-    # runtime met: a relaxation with `relax.group` evaluates its documents
-    # at the cells of the blocks still taking passes (D190), and after a snap
-    # there its frozen observeds alone, from the frozen residual cut down to
-    # them (D245); the snap observed reads the invariant observed `Salt.Kt`,
-    # which nothing else the cut keeps reads. Cell 3 stops on pass 4 and
-    # cell 2 snaps later. Before the evaluation at cells set the documents'
-    # invariant states, they read zeros there, cell 2 never snapped and the
-    # solve did not converge. The bits are the plan's without the pass.
     @testset "a snap at cells reads an invariant observed through the cut (D266)" begin
         cell(e) = Dict("op" => "faq", "output_idx" => ["i"], "args" => Any[], "ranges" => Dict("i" => Dict("from" => "cell")), "expr" => e)
         fx = joinpath(CONF, "plans", "fixtures", "box_relax")
         m = JSON.parsefile(joinpath(fx, "model.esm"))
         salt = m["models"]["Salt"]
-        salt["variables"]["E0"]["default"] = [0.0, 0.8, 0.0]
+        # Cell 1 starts at equilibrium. Cell 2 crosses the snap threshold
+        # on the first pass and snaps on the next. Cell 3 is still iterating
+        # and uses the capacity recomputed by the observeds-only cell kernel.
+        salt["variables"]["E0"]["default"] = [6.0, 0.011, 0.0]
         salt["variables"]["Kt"] = Dict("type" => "unknown", "shape" => ["cell"])
+        salt["variables"]["capacity"] = Dict("type" => "unknown", "shape" => ["cell"])
         under = salt["equations"][5]["rhs"]["expr"]["args"][1]["args"][3]["args"][2]
         @test under["args"][2] == Dict("op" => "index", "args" => Any["T", "i"])
         under["args"][2] = Dict("op" => "index", "args" => Any["Kt", "i"])
         push!(salt["equations"], Dict("lhs" => "Kt", "rhs" => cell(op("*", Dict("op" => "index", "args" => Any["T", "i"]), op("+", 1.0, op("*", 0.001, "t"))))))
+        push!(salt["equations"], Dict("lhs" => "capacity", "rhs" => cell(op("*", ix("L"), op("-", 1.0, op("*", 0.01, ix("Kt")))))))
         cfg = JSON.parsefile(joinpath(fx, "relax.run.json"))
         delete!(cfg, "description")
         cfg["model"] = "model.esm"
-        cfg["schedule"]["method"]["relax"]["group"] = ["cell"]
+        relax = cfg["schedule"]["method"]["relax"]
+        relax["group"] = ["cell"]
+        relax["capacity"]["Salt.E"] = "Salt.capacity"
         (k, run, n), (_, baseline, _) = both(cfg, m; operator = "salt")
         @test k == ["Salt.Kt"]
         @test n > 0
+        @test run.root.cells !== nothing && run.root.cells.bcp !== nothing
         # Cell 2 snapped to its lower bound.
         @test run.u[2] == 0.0
         @test run.outputs == baseline.outputs
