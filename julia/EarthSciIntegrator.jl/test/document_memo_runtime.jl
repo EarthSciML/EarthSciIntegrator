@@ -74,9 +74,12 @@ poison!(d) = lock(() -> foreach(w -> fill!(w.du, NaN), d.pool), d.lock)
 
         poison!(d)
         @test all(isnan, f(u, p, 0.0))          # the same inputs: not evaluated again
+        # The whole slot buffer is compared: a change of a state the
+        # document does not read (M.y) evaluates it again too.
         unread = copy(u)
-        unread[3:4] .+= 1.0                    # only the unread M.y block changes
-        @test all(isnan, f(unread, p, 0.0))
+        unread[3:4] .+= 1.0
+        poison!(d)
+        @test f(unread, p, 0.0) == expected
         poison!(d)
         @test f(u2, p, 0.0) == want(u2, [3.0, 4.0], 2.0, 0.0)
         p2 = copy(p)

@@ -45,24 +45,23 @@ DocWorkspace(prog, nslots::Integer, npar::Integer, threads::Int = 1) = DocWorksp
     nothing, nothing, false, UInt64(0), UInt64(0)
 )
 
-"""Compare slots `at:at+n-1` bit for bit in equally sized memo buffers."""
-function same_memo_bits(a::Vector{Float64}, b::Vector{Float64}, at = 1, n = length(a))
-    return GC.@preserve a b ccall(
-        :memcmp, Cint, (Ptr{Cvoid}, Ptr{Cvoid}, Csize_t), pointer(a, at), pointer(b, at), n * sizeof(Float64)
-    ) == 0
-end
+"""Whether the equally sized memo buffers `a` and `b` hold the same values bit for bit (`-0.0` and `0.0` differ; a NaN equals only the same NaN)."""
+same_memo_bits(a::Vector{Float64}, b::Vector{Float64}) =
+    GC.@preserve a b ccall(:memcmp, Cint, (Ptr{Cvoid}, Ptr{Cvoid}, Csize_t), a, b, sizeof(a)) == 0
 
 """
-    same_inputs!(w, reads, t, set) -> Bool
+    same_inputs!(w, t, set) -> Bool
 
-Whether the state slots in `reads` and parameters `w.P` just filled, the time `t` and
+Whether the slots `w.U` and parameters `w.P` just filled, the time `t` and
 the forcing set `set` are those of the workspace's last whole-domain
 evaluation, bit for bit and by the set's epoch (which a change of a run-time
 array parameter, a stored array or an invariant value moves, as each gives a
-new set). Either way `w` then records them as the last inputs: the slot
-buffers are exchanged, so the next call fills the older one.
+new set). The whole slot buffer is compared, not only the blocks the program
+reads, as Julia's EarthSciAST has no counterpart of the Rust `state_reads()`
+to take that set from. Either way `w` then records them as the last inputs:
+the slot buffers are exchanged, so the next call fills the older one.
 """
-function same_inputs!(w::DocWorkspace, reads::Vector{UnitRange{Int}}, t::Float64, set)
+function same_inputs!(w::DocWorkspace, t::Float64, set)
     if w.last === nothing
         # The memo compares equal-length pairs. Swapping the state buffers
         # preserves their lengths, and neither parameter buffer is resized.
@@ -72,7 +71,7 @@ function same_inputs!(w::DocWorkspace, reads::Vector{UnitRange{Int}}, t::Float64
     end
     U, lastU, lastP = w.U, w.last::Vector{Float64}, w.lastP::Vector{Float64}
     same = w.valid && w.t == reinterpret(UInt64, t) && w.epoch == set.epoch &&
-        all(r -> same_memo_bits(U, lastU, first(r), length(r)), reads) && same_memo_bits(w.P, lastP)
+        same_memo_bits(U, lastU) && same_memo_bits(w.P, lastP)
     w.U, w.last = lastU, U
     if !same
         w.valid = false
@@ -484,7 +483,6 @@ struct PlanDocument
     pidx::Vector{Int}
     array_inputs::ArrayInputs
     slots::DocSlots
-    state_reads::Vector{UnitRange{Int}}
     u0::Vector{Float64}
     threads::Int
     pool::Vector{DocWorkspace}
@@ -537,7 +535,7 @@ end
 """`d` with another `path` (the plan directory's own, for a document a cache built for another plan), `perm`, `pidx`, `array_inputs`, `held`, `fpidx` or `builds` (that plan's)."""
 _with(d::PlanDocument; path = d.path, perm = d.perm, pidx = d.pidx, array_inputs = d.array_inputs, held = d.held, fpidx = d.fpidx, builds = d.builds) =
     PlanDocument(
-    String(path), d.prog, d.nslots, perm, pidx, array_inputs, d.slots, d.state_reads, d.u0, d.threads, d.pool, d.lock, held,
+    String(path), d.prog, d.nslots, perm, pidx, array_inputs, d.slots, d.u0, d.threads, d.pool, d.lock, held,
     d.f!, d.prob, d.flat, d.source, d.projection_prepared, d.load_builds, d.baked, d.fpnames, fpidx, d.dataprob, builds,
     perm === d.perm ? d.cell_bindings : empty(d.cell_bindings), d.cell_blocks
 )
@@ -640,58 +638,6 @@ function block_slots(s::DocSlots, x::AbstractString)
     b = get(s.blocks, x, nothing)
     b === nothing && return nothing
     return b[1]:(b[1] + prod(b[2]; init = 1) - 1)
-end
-
-"""Conservative state read ranges for a whole-domain program's memo."""
-function memo_state_reads(flat::EarthSciAST.FlattenedSystem, slots::DocSlots)
-    names = Set{String}()
-    function collect_reads!(expr)
-        return EarthSciAST.foreach_subexpr_once(expr) do e
-            if e isa VarExpr
-                push!(names, e.name)
-            elseif e isa OpExpr
-                e.wrt === nothing || push!(names, e.wrt)
-                # Join keys and overlap envelope factors are names outside
-                # the expression children.
-                if e.join !== nothing
-                    for clause in e.join
-                        if clause isa EarthSciAST._OverlapJoinSpec
-                            union!(names, clause.src_env, clause.tgt_env)
-                        else
-                            for (l, r) in clause
-                                push!(names, l, r)
-                            end
-                        end
-                    end
-                end
-            end
-        end
-    end
-    for s in values(flat.index_sets), n in (s.offsets, s.values, s.from_faq)
-        n === nothing || push!(names, n)
-    end
-    equations = isempty(flat.template_registry) ? flat.equations :
-        EarthSciAST._tpl_augmented_equations(flat.equations, flat.template_registry)
-    for eq in equations
-        collect_reads!(eq.rhs)
-        lhs = eq.lhs
-        # A plain D(x) only names the output. Keep other left-hand sides
-        # conservatively, including indexed writes and their guards.
-        lhs isa OpExpr && lhs.op == "D" && length(lhs.args) == 1 && only(lhs.args) isa VarExpr && continue
-        collect_reads!(lhs)
-    end
-    ranges = UnitRange{Int}[]
-    for n in slots.order
-        n in names || continue
-        r = block_slots(slots, n)::UnitRange{Int}
-        isempty(r) && continue
-        if !isempty(ranges) && last(ranges[end]) + 1 == first(r)
-            ranges[end] = first(ranges[end]):last(r)
-        else
-            push!(ranges, r)
-        end
-    end
-    return ranges
 end
 
 """The slot of element `e` (`x[i,j,…]` or a scalar `x`) of `s`, or 0."""
@@ -967,8 +913,7 @@ function build_flat_document(
         keep = keep || ic_reads(flat, structural)
     end
     return PlanDocument(
-        String(path), prog, nslots, Int[], Int[], ArrayInputs(), slots, memo_state_reads(prog.flat, slots),
-        Float64.(u0), threads, DocWorkspace[w], ReentrantLock(), nothing,
+        String(path), prog, nslots, Int[], Int[], ArrayInputs(), slots, Float64.(u0), threads, DocWorkspace[w], ReentrantLock(), nothing,
         prob.f!, prob, keep ? flat : nothing, source, projection_prepared, load_builds, baked, fpnames, Int[], Ref{Any}(nothing), builds,
         Tuple{Union{Nothing, Vector{Int}}, Vector{Int}}[], Dict{Vector{String}, Union{Nothing, Vector{CellReadBlock}}}()
     )
@@ -1125,7 +1070,7 @@ function evaluate(f, d::PlanDocument, u, p, t, fs = nothing, shifts = (); at_cel
         set = with_array_inputs(d.array_inputs, fs === nothing ? w.fs : fs, p)
         if gc === nothing
             # Inputs of the last evaluation, bit for bit: its output serves.
-            if !same_inputs!(w, d.state_reads, Float64(t), set)
+            if !same_inputs!(w, Float64(t), set)
                 EarthSciAST.rhs!(w.du, d.prog, w.ws, U, w.aux, P, Float64(t), set)
                 w.valid = true
             end
