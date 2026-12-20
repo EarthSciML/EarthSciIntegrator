@@ -354,6 +354,44 @@ fn a_plan_with_the_former_invariant_source_is_refused() {
     );
 }
 
+/// A relax solve evaluated at cells (by `relax.group`, and inside a grouped
+/// subcycle, where its bounds' observeds are evaluated at the group's cells
+/// too), whose frozen residual
+/// gives the residual (D245) and reads an invariant observed: the cut
+/// program of the frozen observeds writes the invariant states, so its
+/// evaluation at cells takes them (D266), and the bits are the plan's
+/// without the pass. `box_relax`, its saturation amount `Kt = K (1 + t/1000)`.
+#[test]
+fn relax_at_cells_reads_invariant_observeds() {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/conformance/plans/fixtures/box_relax");
+    let mut m: Value =
+        serde_json::from_slice(&std::fs::read(fixture.join("model.esm")).unwrap()).unwrap();
+    let cell = |e: Value| json!({"op": "faq", "output_idx": ["i"], "args": [], "ranges": {"i": {"from": "cell"}}, "expr": e});
+    let salt = &mut m["models"]["Salt"];
+    salt["variables"]["Kt"] = json!({"type": "unknown", "shape": ["cell"]});
+    salt["equations"][1]["rhs"]["expr"]["args"][1] = json!({"op": "index", "args": ["Kt", "i"]});
+    salt["equations"].as_array_mut().unwrap().push(json!({"lhs": "Kt", "rhs": cell(json!({"op": "*", "args": [
+        {"op": "index", "args": ["K", "i"]},
+        {"op": "+", "args": [1.0, {"op": "*", "args": [0.001, "t"]}]}]}))}));
+    let mut rc: Value =
+        serde_json::from_slice(&std::fs::read(fixture.join("relax.run.json")).unwrap()).unwrap();
+    rc.as_object_mut().unwrap().remove("description");
+    let mut by_relax = rc.clone();
+    by_relax["schedule"]["method"]["relax"]["group"] = json!(["cell"]);
+    let mut grouped = rc.clone();
+    let solve = grouped["schedule"].take();
+    grouped["schedule"] = json!({"subcycle": solve, "group": ["cell"], "limits": [{"max": 1.0}]});
+    for (name, rc) in [("relax_cells", by_relax), ("relax_grouped", grouped)] {
+        let runs = both_of(name, &m, &rc, &DataOptions::default(), "salt");
+        assert_eq!(runs[0].0["invariant"], json!(["Salt.Kt"]), "{name}");
+        assert_eq!(runs[0].0["frozen_gives_residual"], json!(true), "{name}");
+        assert!(runs[0].2 > 0, "{name}");
+        assert_eq!(runs[0].1.outputs, runs[1].1.outputs, "{name}");
+        assert_eq!(runs[0].1.final_state(), runs[1].1.final_state(), "{name}");
+    }
+}
+
 /// The bounds evaluated during frozen replay read the perturbed held state.
 #[test]
 fn frozen_replay_recomputes_invariant_bound() {
