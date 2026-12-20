@@ -147,12 +147,23 @@ impl std::fmt::Debug for HandedRun {
     }
 }
 
-/// A span's values: per handed observed, its value column-major, and
-/// whether the handed document was evaluated at a group's cells (then only
-/// the elements at the cells it was evaluated at are written).
+/// Per observed, either the whole field or the group's (element, value) pairs.
+#[derive(Debug)]
+pub(crate) enum Buffers {
+    Whole(Vec<Vec<f64>>),
+    Cells(Vec<Vec<(usize, f64)>>),
+}
+
+impl Default for Buffers {
+    fn default() -> Self {
+        Self::Whole(Vec::new())
+    }
+}
+
+/// A span's values and whether they were evaluated at a group's cells.
 #[derive(Debug)]
 pub(crate) struct Values {
-    pub(crate) vals: Vec<Vec<f64>>,
+    pub(crate) vals: Buffers,
     pub(crate) at_cells: bool,
 }
 
@@ -162,10 +173,6 @@ pub(crate) struct Values {
 #[derive(Debug, Default, Clone)]
 pub(crate) struct Store {
     spans: HashMap<usize, Arc<Values>>,
-    /// The buffers of closed spans' values, by key, for the next opening:
-    /// a span opens at every entry of its first child (each substep), and
-    /// its values are as long as the whole domain.
-    spare: HashMap<usize, Vec<Vec<f64>>>,
     pre: HashMap<usize, u64>,
     /// The number of children run on this store: a span evaluated before
     /// its entry is taken at the entry only when none ran between.
@@ -174,6 +181,9 @@ pub(crate) struct Store {
 
 thread_local! {
     static STORE: RefCell<Store> = RefCell::new(Store::default());
+    // Closed spans' reusable buffers belong to the thread, including when
+    // it runs several lanes. Rollback snapshots only hold live span values.
+    static SPARE: RefCell<HashMap<usize, Buffers>> = RefCell::new(HashMap::new());
 }
 
 /// The values of span `key`, when it is open.
@@ -182,15 +192,15 @@ pub(crate) fn get(key: usize) -> Option<Arc<Values>> {
 }
 
 /// The buffers span `key`'s values last had, if they are free.
-fn take_spare(key: usize) -> Vec<Vec<f64>> {
-    STORE.with(|s| s.borrow_mut().spare.remove(&key).unwrap_or_default())
+fn take_spare(key: usize) -> Buffers {
+    SPARE.with(|s| s.borrow_mut().remove(&key).unwrap_or_default())
 }
 
 /// Keeps `v`'s buffers for span `key`'s next opening when nothing else
 /// holds them.
-fn keep_spare(s: &mut Store, key: usize, v: Option<Arc<Values>>) {
+fn keep_spare(key: usize, v: Option<Arc<Values>>) {
     if let Some(Ok(v)) = v.map(Arc::try_unwrap) {
-        s.spare.insert(key, v.vals);
+        SPARE.with(|s| s.borrow_mut().insert(key, v.vals));
     }
 }
 
@@ -200,7 +210,7 @@ pub(crate) fn open(key: usize, v: Values, pre: bool) {
         let mut s = s.borrow_mut();
         let runs = s.runs;
         let old = s.spans.insert(key, Arc::new(v));
-        keep_spare(&mut s, key, old);
+        keep_spare(key, old);
         if pre {
             s.pre.insert(key, runs);
         } else {
@@ -224,7 +234,7 @@ pub(crate) fn close(key: usize) {
     STORE.with(|s| {
         let mut s = s.borrow_mut();
         let old = s.spans.remove(&key);
-        keep_spare(&mut s, key, old);
+        keep_spare(key, old);
         s.pre.remove(&key);
     });
 }
@@ -279,8 +289,8 @@ impl Binding {
         Ok(())
     }
 
-    /// `extra` with the handed states of `keep` (as [`Binding::values`]
-    /// gave them) appended.
+    /// `extra` with the full fields from `keep` appended. The cell values
+    /// are placed directly in the cell scratch by [`Binding::fill_cells`].
     pub(crate) fn extra<'a>(
         &self,
         extra: &[(usize, &'a [f64])],
@@ -288,9 +298,26 @@ impl Binding {
     ) -> Vec<(usize, &'a [f64])> {
         let mut out = extra.to_vec();
         for (&(_, idx, off, _), v) in self.slots.iter().zip(keep) {
-            out.push((off, &v.vals[idx][..]));
+            if let Buffers::Whole(vals) = &v.vals {
+                out.push((off, &vals[idx][..]));
+            }
         }
         out
+    }
+
+    /// Fills the already gathered cell values into the reader's scratch.
+    pub(crate) fn fill_cells(
+        &self,
+        keep: &[Arc<Values>],
+        scratch: &mut earthsci_integrator_planner::numeric::CellScratch,
+    ) {
+        for (&(_, idx, off, _), v) in self.slots.iter().zip(keep) {
+            if let Buffers::Cells(vals) = &v.vals {
+                for &(i, x) in &vals[idx] {
+                    scratch.set_extra_element(off + i, x);
+                }
+            }
+        }
     }
 }
 

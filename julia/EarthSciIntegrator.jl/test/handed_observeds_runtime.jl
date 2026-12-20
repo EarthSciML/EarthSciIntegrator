@@ -72,6 +72,12 @@ using Test
 
     @testset "served arrays feed handed observeds" begin
         function array_coefficient(m)
+            # Only the maps read the observed. Their rewritten documents
+            # leave the served array exclusively in the handed producer,
+            # including when serve mode builds the RHS Jacobians eagerly.
+            for (component, state) in [("Y", "y"), ("Z", "z")]
+                only(m["models"][component]["equations"])["rhs"] = state
+            end
             m["index_sets"] = Dict("cell" => Dict("kind" => "interval", "size" => 2))
             r = m["models"]["R"]
             r["variables"]["a"] = Dict("type" => "parameter", "shape" => ["cell"], "default" => [0.8, 1.0])
@@ -84,8 +90,30 @@ using Test
         function served(case)
             rc = run_config(case)
             get!(rc, "passes", Dict{String, Any}())["kept_observeds"] = false
+            rc["operators"]["hold_again"] = deepcopy(rc["operators"]["hold"])
+            push!(rc["schedule"]["sequence"], Dict("map" => "hold_again"))
             selection = MP.NAMED_ARRAY_SLOTS ? ["R.a"] : nothing
-            return MP.PlanServer(planned(rc; edit = array_coefficient); array_parameters = selection)
+            dir = planned(rc; edit = array_coefficient)
+            if case == "handed"
+                pj = JSON.parsefile(joinpath(dir, "plan.json"))
+                span = only(pj["handed"])
+                @test Set(keys(span["readers"])) == Set(["derived/hold.map.esm", "derived/hold_again.map.esm"])
+                # Derived documents can retain unused parameter declarations.
+                # Remove them so no build besides the producer can register R.a.
+                for (path, entry) in pj["derived"]
+                    path == span["document"] && continue
+                    doc = JSON.parsefile(joinpath(dir, path))
+                    variables = get(get(doc["models"], "R", Dict()), "variables", Dict())
+                    haskey(variables, "a") || continue
+                    @test all(e -> !("R.a" in e.reads), MP._kept_equations(doc))
+                    delete!(variables, "a")
+                    bytes = JSON.json(doc)
+                    write(joinpath(dir, path), bytes)
+                    entry["sha256"] = bytes2hex(MP.sha256(bytes))
+                end
+                write(joinpath(dir, "plan.json"), JSON.json(pj))
+            end
+            return MP.PlanServer(dir; array_parameters = selection)
         end
         handed, unhanded = served("handed"), served("unhanded")
         producer = only(handed.pp.prob.handed[2]).observeds

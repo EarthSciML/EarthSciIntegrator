@@ -2000,11 +2000,13 @@ fn node_eval_cells<R>(
     t: f64,
     fs: &ForcingSet,
     extra: &[(usize, &[f64])],
+    fill_extra: impl FnOnce(&mut CellScratch),
     g: impl FnOnce(&[f64]) -> R,
 ) -> Result<R, String> {
     const ALONE: &str = "served a failure: evaluated alone";
     let popped = pool.lock().expect("cell pool").pop();
     let mut s = popped.unwrap_or_else(scratch);
+    fill_extra(&mut s);
     let mut g = Some(g);
     let mut r = prog.eval_cells_by(
         &mut s,
@@ -2220,6 +2222,7 @@ impl Document {
         t: f64,
         fs: &ForcingSet,
         extra: &[(usize, &[f64])],
+        keep: &[Arc<crate::handed::Values>],
         g: impl FnOnce(&[f64]) -> R,
     ) -> Result<R, String> {
         // D252: a lane's run of a node round takes its column served with
@@ -2241,6 +2244,7 @@ impl Document {
                     t,
                     fs,
                     extra,
+                    |s| self.handed.fill_cells(keep, s),
                     g,
                 );
             }
@@ -2255,6 +2259,7 @@ impl Document {
         }
         let popped = sc.pool.lock().expect("cell pool").pop();
         let mut s = popped.unwrap_or_else(|| self.prog.cell_scratch(&sc.cp));
+        self.handed.fill_cells(keep, &mut s);
         // A lane of a lock-step batch (D232) evaluates in rounds: its one
         // cell's evaluation is collected, served with the other lanes' in
         // one lane-program call, and taken in the round's second pass.
@@ -2426,7 +2431,7 @@ impl Document {
             let mut keep = Vec::new();
             self.handed.values(true, &mut keep)?;
             let extra = self.handed.extra(&[], &keep);
-            self.eval_scoped(&sc, &cells, &read, pv, t, &fs, &extra, g)
+            self.eval_scoped(&sc, &cells, &read, pv, t, &fs, &extra, &keep, g)
         };
         if !crate::profile::enabled() || crate::lanes::round_collecting() {
             return inner();
@@ -2497,6 +2502,7 @@ impl Document {
                             t,
                             &set,
                             &self.handed.extra(&[], &keep),
+                            &keep,
                             g,
                         );
                     }
@@ -2525,6 +2531,7 @@ impl Document {
                     t,
                     &fs,
                     &self.handed.extra(&extra, &keep),
+                    &keep,
                     g,
                 );
             }
@@ -2548,6 +2555,7 @@ impl Document {
                     t,
                     &fs,
                     &self.handed.extra(&[], &keep),
+                    &keep,
                     g,
                 );
             }
@@ -2581,6 +2589,7 @@ impl Document {
                     t,
                     &fs,
                     &self.handed.extra(&extra, &keep),
+                    &keep,
                     g,
                 );
             }
@@ -2610,6 +2619,7 @@ impl Document {
                 t,
                 &fs,
                 &self.handed.extra(&extra, &keep),
+                &keep,
                 remap,
             );
         }
@@ -6268,43 +6278,49 @@ impl PlannedFrozen {
     }
 
     /// A span's values (§6.14) into `vals`, whose buffers are reused, and
-    /// whether the document was evaluated at a group's cells. At the cells,
-    /// only the elements there are written: the document's output is not
-    /// specified elsewhere, and its readers, evaluated at the same cells,
-    /// read the values only there (a cell program reads a state only at its
-    /// cells), so the values are never gathered or copied whole for each
-    /// call.
+    /// whether the document was evaluated at a group's cells. In a cell
+    /// scope, gather only the group's elements when the mapping is known.
     pub(crate) fn handed_values_into(
         &self,
         x: &dyn Fn(usize) -> f64,
         p: &[f64],
         t: f64,
-        vals: &mut Vec<Vec<f64>>,
+        vals: &mut crate::handed::Buffers,
     ) -> Result<bool, String> {
-        if vals.len() != self.fslots.len()
-            || vals
-                .iter()
-                .zip(&self.fslots)
-                .any(|(v, s)| v.len() != s.len())
-        {
-            *vals = self.fslots.iter().map(|s| vec![0.0; s.len()]).collect();
-        }
+        use crate::handed::Buffers;
+
         let at_cells = crate::algebraic::FrozenEval::at_cells(self);
         let at = if at_cells { cell_scope() } else { None };
         let by = at.as_ref().and_then(|(sets, _)| self.cell_elements(sets));
         self.eval_by(x, p, t, |du| match (&at, &by) {
             (Some((sets, cells)), Some(by)) => {
+                if !matches!(vals, Buffers::Cells(_)) {
+                    *vals = Buffers::Cells(Vec::new());
+                }
+                let Buffers::Cells(active) = vals else {
+                    unreachable!()
+                };
+                active.resize_with(self.fslots.len(), Vec::new);
+                for v in active.iter_mut() {
+                    v.clear();
+                }
                 for cell in cells.chunks_exact(sets.len().max(1)) {
                     for &(m, e) in by.get(cell).map_or(&[][..], Vec::as_slice) {
-                        vals[m][e] = du[self.fslots[m][e]];
+                        active[m].push((e, du[self.fslots[m][e]]));
                     }
                 }
             }
             _ => {
-                for (v, s) in vals.iter_mut().zip(&self.fslots) {
-                    for (x, &k) in v.iter_mut().zip(s) {
-                        *x = du[k];
-                    }
+                if !matches!(vals, Buffers::Whole(_)) {
+                    *vals = Buffers::Whole(Vec::new());
+                }
+                let Buffers::Whole(full) = vals else {
+                    unreachable!()
+                };
+                full.resize_with(self.fslots.len(), Vec::new);
+                for (v, s) in full.iter_mut().zip(&self.fslots) {
+                    v.clear();
+                    v.extend(s.iter().map(|&k| du[k]));
                 }
             }
         })?;
@@ -6841,6 +6857,7 @@ impl DocCells {
                             t,
                             &fs,
                             &[],
+                            |_| {},
                             g,
                         );
                     }
@@ -8264,7 +8281,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn handed_values_only_copy_the_active_cell() {
+    fn handed_values_only_store_the_active_cell() {
+        use crate::handed::Buffers;
+
         let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/conformance/plans/fixtures/toy_subcycle_groups/limits.golden");
         let lp = load_plan::<f64>(&dir).unwrap();
@@ -8276,21 +8295,28 @@ mod tests {
         for (i, &dof) in lp.state_dofs["Box.z"].iter().enumerate() {
             u[dof] = (i + 1) as f64;
         }
-        let values = |vals: &mut Vec<Vec<f64>>| {
+        let values = |vals: &mut Buffers| {
             span.eval
                 .handed_values_into(&|j| u[j], &problem.p, 0.0, vals)
                 .unwrap()
         };
-        let mut full = Vec::new();
-        assert!(!values(&mut full), "whole-domain values");
+        let mut buffers = Buffers::default();
+        assert!(!values(&mut buffers), "whole-domain values");
+        let Buffers::Whole(full) = &buffers else {
+            panic!("expected whole-domain buffers");
+        };
         assert_eq!(full[0].len(), 2);
-        // At cell 2, only its element is written; the reused buffer keeps
-        // the rest.
-        let mut active = vec![vec![f64::NAN; 2]];
+        let expected = full[0][1].to_bits();
+        // Reuse a buffer from a different cell, as successive lanes do.
+        let mut active = Buffers::Cells(vec![vec![(0, f64::NAN)]]);
         let _scope = CellScope::enter(Arc::from(["cell".into()]), Arc::from([2]));
         assert!(values(&mut active), "cell-scoped values");
-        assert!(active[0][0].is_nan());
-        assert_eq!(active[0][1].to_bits(), full[0][1].to_bits());
+        let Buffers::Cells(active) = active else {
+            panic!("expected compact cell buffers");
+        };
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].len(), 1);
+        assert_eq!((active[0][0].0, active[0][0].1.to_bits()), (1, expected));
     }
 
     /// D265: the array parameters a document declares, read from its value
