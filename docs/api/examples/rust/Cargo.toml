@@ -10,10 +10,6 @@ publish = false
 # A workspace of its own, so cargo never looks for one further up the tree.
 [workspace]
 
-# Match the EarthSciAST revision in rust/Cargo.toml for D265.
-[patch.crates-io]
-earthsci-ast = { git = "https://github.com/EarthSciML/EarthSciAST.git", rev = "5a5135d05db88c32f84a4e01a816edbe0fbcf06a" }
-
 [dependencies]
 earthsci-integrator = { path = "../../../../rust/earthsci-integrator" }
 serde_json = "1"
