@@ -31,12 +31,12 @@ The algebraic operators the pass applies to (§6.13, D266): those `solve`
 nodes of the resolved schedule name and which have no coupled use, each
 with the parameters named by its solves' `scale_param` recovery actions and
 the `group` sets of every grouped subcycle one of its solves lies in, as
-`(scaled, group)`. A solve inside a subcycle with `group` or `tolerance` is
+`(scaled, groups)`. A solve inside a subcycle with `group` or `tolerance` is
 solved as any other; the group's sets restrict its invariant observeds
 ([`invariant_local_to_groups`](@ref)).
 """
 function solved_operators(schedule)
-    solved = Dict{String, Tuple{Set{String}, Set{String}}}()
+    solved = Dict{String, Tuple{Set{String}, Set{Vector{String}}}}()
     excluded = Set{String}()
     function scale_params!(out, v)
         if v isa AbstractDict
@@ -49,27 +49,28 @@ function solved_operators(schedule)
         end
         return out
     end
-    function walk(v, group)
+    function walk(v, groups)
         if v isa AbstractDict
-            if haskey(v, "subcycle") && get(v, "group", nothing) isa AbstractVector
-                group = union(group, Set{String}(String(x) for x in v["group"] if x isa AbstractString))
-            end
+            axes = get(v, "group", nothing)
+            grouped = haskey(v, "subcycle") && axes isa AbstractVector && !isempty(axes)
+            grouped && push!(groups, String[x for x in axes if x isa AbstractString])
             op = get(v, "solve", nothing)
             if op isa AbstractString
-                s = get!(solved, String(op), (Set{String}(), Set{String}()))
+                s = get!(solved, String(op), (Set{String}(), Set{Vector{String}}()))
                 scale_params!(s[1], get(v, "method", nothing))
-                union!(s[2], group)
+                union!(s[2], groups)
             end
             c = get(v, "coupled", nothing)
             c isa AbstractString && push!(excluded, String(c))
             c isa AbstractVector && union!(excluded, String[String(x) for x in c if x isa AbstractString])
-            foreach(x -> walk(x, group), values(v))
+            foreach(x -> walk(x, groups), values(v))
+            grouped && pop!(groups)
         elseif v isa AbstractVector
-            foreach(x -> walk(x, group), v)
+            foreach(x -> walk(x, groups), v)
         end
         return nothing
     end
-    walk(schedule, Set{String}())
+    walk(schedule, Vector{String}[])
     for o in excluded
         delete!(solved, o)
     end
@@ -175,12 +176,13 @@ function solve_invariants!(b::DiffBackend, ctx, derived::AbstractDict, schedule,
     invariant_enabled(ctx.config) || return nothing
     params = kept_enabled(ctx.config) ?
         parameter_observeds(m, changeable_parameters(m, ctx.config, schedule, ctx.maps)) : Set{String}()
-    for (o, (scaled, group)) in sort!(collect(solved_operators(schedule)); by = first)
+    for (o, (scaled, groups)) in sort!(collect(solved_operators(schedule)); by = first)
         op = get(ctx.ops, o, nothing)
         (op === nothing || !is_algebraic(op) || !haskey(b.ops, o)) && continue
         candidates = invariant_observeds(m, Set{String}(op.writes), scaled, params)
         # D266: inside a grouped subcycle, only observeds read at their own
         # group's elements.
+        group = Set{String}(s for sets in groups for s in sets)
         candidates = invariant_local_to_groups(m, o, candidates, group)
         isempty(candidates) && continue
         docs = Any[("derived/$o.residual.esm", () -> b.ops[o].rhs, d -> (b.ops[o].rhs = d))]
@@ -195,8 +197,8 @@ function solve_invariants!(b::DiffBackend, ctx, derived::AbstractDict, schedule,
             isempty(f) || push!(parsed, (path, doc, f, set_doc))
         end
         isempty(parsed) && continue
-        all = sort!(collect(union((p[3] for p in parsed)...)))
-        reference = kept_definitions(JSON.parse(observed_document(m, o, all).bytes), Set(all))
+        frontier = sort!(collect(union((p[3] for p in parsed)...)))
+        reference = kept_definitions(JSON.parse(observed_document(m, o, frontier).bytes), Set(frontier))
         used = Set{String}()
         for p in parsed
             own = kept_definitions(p[2], p[3])
@@ -208,14 +210,17 @@ function solve_invariants!(b::DiffBackend, ctx, derived::AbstractDict, schedule,
         # D266: each reader declares its frontier observeds as states with
         # the zero right-hand side, set at every evaluation, as handed values
         # are (§6.14).
-        for (path, doc, f, set_doc) in parsed
-            isempty(f) && continue
+        readers = map(filter(p -> !isempty(p[3]), parsed)) do (path, doc, f, set_doc)
             handed_rewrite!(m, doc, f)
-            d = DerivedDocument(doc)
-            set_doc(d)
-            derived[path]["sha256"] = bytes2hex(sha256(Vector{UInt8}(d.bytes)))
+            (path, DerivedDocument(doc), set_doc)
         end
         d = observed_document(m, o, names)
+        all(sets -> supports_cells(d, ctx.time, sets) &&
+            all(r -> supports_cells(r[2], ctx.time, sets), readers), groups) || continue
+        for (path, reader, set_doc) in readers
+            set_doc(reader)
+            derived[path]["sha256"] = bytes2hex(sha256(Vector{UInt8}(reader.bytes)))
+        end
         push!(get!(b.frozen, o, Tuple{String, Any}[]), ("invariant", d))
         derived["derived/$o.invariant.esm"] = Dict{String, Any}(
             "kind" => "invariant", "operator" => o, "sha256" => bytes2hex(sha256(Vector{UInt8}(d.bytes)))

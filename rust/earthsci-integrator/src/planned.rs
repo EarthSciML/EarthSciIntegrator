@@ -1174,7 +1174,8 @@ pub fn invariant_evaluations<T: Scalar>(ops: &[Arc<dyn crate::operator::Operator
 struct InvariantEntry {
     id: usize,
     values: Arc<crate::handed::Values>,
-    values_f64: Arc<crate::handed::Values>,
+    /// A separate evaluation only when the solve uses a different scalar type.
+    values_f64: Option<Arc<crate::handed::Values>>,
     /// Whether this scope's guard made it (and may keep its buffers).
     own: bool,
 }
@@ -1214,13 +1215,12 @@ impl Drop for InvariantGuard {
             if !e.own {
                 continue;
             }
-            let same = Arc::ptr_eq(&e.values, &e.values_f64);
-            for (v, f) in [(e.values, false), (e.values_f64, true)] {
+            let buffers = [(e.values, false)]
+                .into_iter()
+                .chain(e.values_f64.map(|v| (v, true)));
+            for (v, f) in buffers {
                 if let Ok(v) = Arc::try_unwrap(v) {
                     INVARIANT_SPARE.with(|s| s.borrow_mut().insert((e.id, f), v.vals));
-                }
-                if same {
-                    break;
                 }
             }
         }
@@ -1246,7 +1246,7 @@ pub(crate) fn invariant_values(id: usize, f64_state: bool) -> Option<Arc<crate::
         let c = c.borrow();
         let e = c.as_ref()?.0.iter().find(|e| e.id == id)?;
         Some(Arc::clone(if f64_state {
-            &e.values_f64
+            e.values_f64.as_ref().unwrap_or(&e.values)
         } else {
             &e.values
         }))
@@ -1263,7 +1263,7 @@ pub(crate) fn invariant_values(id: usize, f64_state: bool) -> Option<Arc<crate::
 /// they do not read either.
 pub(crate) fn enter_invariants<T: Scalar>(
     ops: &[Arc<dyn crate::operator::Operator<T>>],
-    state: impl FnOnce() -> (Vec<T>, Vec<f64>),
+    x: &[f64],
     p: &[f64],
     t: f64,
 ) -> Result<Option<InvariantGuard>, String> {
@@ -1278,8 +1278,7 @@ pub(crate) fn enter_invariants<T: Scalar>(
     if invs.is_empty() {
         return Ok(None);
     }
-    let (x, x64) = state();
-    let guard = enter_invariant_docs(&invs, &x, &x64, p, t)?;
+    let guard = enter_invariant_docs::<T>(&invs, x, p, t)?;
     for inv in invs {
         inv.evaluations
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1290,8 +1289,7 @@ pub(crate) fn enter_invariants<T: Scalar>(
 /// [`enter_invariants`] of the invariant documents `invs`.
 fn enter_invariant_docs<T: Scalar>(
     invs: &[&Arc<Invariant>],
-    x: &[T],
-    x64: &[f64],
+    x: &[f64],
     p: &[f64],
     t: f64,
 ) -> Result<Option<InvariantGuard>, String> {
@@ -1302,7 +1300,7 @@ fn enter_invariant_docs<T: Scalar>(
                     Arc::new(InvariantEntry {
                         id: e.id,
                         values: Arc::clone(&e.values),
-                        values_f64: Arc::clone(&e.values_f64),
+                        values_f64: e.values_f64.clone(),
                         own: false,
                     })
                 })
@@ -1316,14 +1314,14 @@ fn enter_invariant_docs<T: Scalar>(
     for &inv in invs {
         let id = inv.id();
         let mut vals = spare(id, false);
-        let at_cells = inv.values_into(&|j| x[j].to_f64(), p, t, &mut vals)?;
+        let at_cells = inv.values_into(&|j| T::from_f64(x[j]).to_f64(), p, t, &mut vals)?;
         let values = Arc::new(crate::handed::Values { vals, at_cells });
         let values_f64 = if T::NAME == "f64" {
-            Arc::clone(&values)
+            None
         } else {
             let mut vals = spare(id, true);
-            let at_cells = inv.values_into(&|j| x64[j], p, t, &mut vals)?;
-            Arc::new(crate::handed::Values { vals, at_cells })
+            let at_cells = inv.values_into(&|j| x[j], p, t, &mut vals)?;
+            Some(Arc::new(crate::handed::Values { vals, at_cells }))
         };
         entries.retain(|e| e.id != id);
         entries.push(Arc::new(InvariantEntry {
@@ -3675,6 +3673,10 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
             || self.jacobian.as_ref().is_some_and(Document::reads_data)
             || self.time.as_ref().is_some_and(|(doc, _)| doc.reads_data())
             || self
+                .invariant
+                .as_ref()
+                .is_some_and(|inv| inv.eval.resid.reads_data())
+            || self
                 .held
                 .as_ref()
                 .is_some_and(|held| held.values.reads_data())
@@ -5043,6 +5045,13 @@ fn load_plan_from<T: Scalar>(
             .map_err(|e| refuse(&h.node, &h.document, e))?;
         limit_programs.insert(h.document.as_str(), prog);
     }
+    let mut invariant_programs = BTreeMap::new();
+    for (op, (_, path)) in &invariant_docs {
+        let prog = files
+            .build_slot_program(path, tspan, &forcing, &mut slots)
+            .map_err(|e| refuse(op, path, e))?;
+        invariant_programs.insert(path.as_str(), prog);
+    }
     let mut m = match (model, &state_path) {
         (Some(m), _) => m,
         (None, Some(path)) => {
@@ -5178,7 +5187,7 @@ fn load_plan_from<T: Scalar>(
             &[],
             path,
             None,
-            None,
+            invariant_programs.remove(path.as_str()),
             &[],
             None,
         )?;
@@ -5702,7 +5711,7 @@ fn load_plan_from<T: Scalar>(
         // §6.13 (D251): an operator's residual document is checked with
         // its invariant observeds at the initial state.
         let _invariants = match invariants.get(name) {
-            Some(inv) => enter_invariant_docs(&[inv], &m.u0, &m.u0, &m.p, tspan.0)
+            Some(inv) => enter_invariant_docs::<f64>(&[inv], &m.u0, &m.p, tspan.0)
                 .map_err(|e| refuse(name, rhs_path, format!("at the initial state: {e}")))?,
             None => None,
         };
@@ -8864,14 +8873,37 @@ mod tests {
         let _params = ParamScope::enter(p);
         let mut x = problem.u0.clone();
         let eval = |x: &[f64], expected: &[f64]| {
-            let _solve = enter_invariant_docs(&[inv], x, x, p, 0.0).unwrap().unwrap();
+            let _solve = enter_invariant_docs::<f64>(&[inv], x, p, 0.0)
+                .unwrap()
+                .unwrap();
             assert_eq!(reader.values(x, p, 0.0).unwrap(), [expected.to_vec()]);
         };
         eval(&x, &[0.5, 20.0]);
         x[loaded.state_dofs["Box.x"][0]] = 0.0;
         eval(&x, &[0.25, 10.0]);
+        // The f64 residual and frozen reader share one result, which the
+        // invocation must return to the pool when both readers are done.
+        INVARIANT_SPARE.with(|s| {
+            assert!(s.borrow().contains_key(&(inv.id(), false)));
+        });
         // Outside an invocation the reader is refused.
         assert!(reader.values(&x, p, 0.0).is_err());
+
+        // Read through the solve's scalar type for the residual and retain
+        // the original precision in the frozen document.
+        x[loaded.state_dofs["Box.x"][0]] = 1.0 + f64::from(f32::EPSILON) / 2.0;
+        let _solve = enter_invariant_docs::<f32>(&[inv], &x, p, 0.0)
+            .unwrap()
+            .unwrap();
+        let values = |f64_state| {
+            let result = invariant_values(inv.id(), f64_state).unwrap();
+            let crate::handed::Buffers::Whole(full) = &result.vals else {
+                panic!("expected whole-domain invariant values");
+            };
+            full[0][0]
+        };
+        assert_eq!(values(false), 0.5);
+        assert!(values(true) > 0.5);
     }
 
     #[test]

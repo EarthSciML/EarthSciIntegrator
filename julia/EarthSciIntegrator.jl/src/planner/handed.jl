@@ -349,6 +349,7 @@ struct _HandedSequence
     writes::Vector{Set{String}}
     limits::Dict{Int, Vector{String}}
     group_writes::Union{Nothing, Set{String}}
+    group_sets::Vector{String}
     # The first child (0-based) after the leading children of an `after`:
     # no span holds children on both sides of it.
     boundary::Union{Nothing, Int}
@@ -363,7 +364,7 @@ end
 
 function _handed_sequences(m::PlanModel, schedule, step_after, writes_of)
     out = _HandedSequence[]
-    function walk(node, parent_subcycle, after, group)
+    function walk(node, parent_subcycle, after, group, sets)
         # Step doubling's trials evaluate the child's leaves outside the
         # child's run and hold observeds at a trial's start: nothing under a
         # subcycle with `tolerance` hands values on.
@@ -378,26 +379,28 @@ function _handed_sequences(m::PlanModel, schedule, step_after, writes_of)
             push!(
                 out, _HandedSequence(
                     String(get(node, "id", "")), [_handed_node_docs(c, false) for c in children],
-                    [_handed_node_writes(m, c, writes_of) for c in children], limits, group,
+                    [_handed_node_writes(m, c, writes_of) for c in children], limits, group, sets,
                     _handed_boundary(after, children)
                 )
             )
         end
         for key in ("sequence", "strang")
             for c in get(node, key, Any[])
-                walk(c, nothing, nothing, group)
+                walk(c, nothing, nothing, group, sets)
             end
         end
         for key in ("subcycle", "every")
             haskey(node, key) || continue
             c = node[key]
             sub = key == "subcycle"
-            g = sub && haskey(node, "group") ? _handed_node_writes(m, c, writes_of) : group
-            walk(c, sub ? node : nothing, sub ? get(node, "after", nothing) : nothing, g)
+            grouped = sub && haskey(node, "group")
+            g = grouped ? _handed_node_writes(m, c, writes_of) : group
+            axes = grouped ? String.(node["group"]) : sets
+            walk(c, sub ? node : nothing, sub ? get(node, "after", nothing) : nothing, g, axes)
         end
         return nothing
     end
-    walk(schedule, nothing, step_after, nothing)
+    walk(schedule, nothing, step_after, nothing, String[])
     return out
 end
 
@@ -453,6 +456,13 @@ function handed_rewrite!(m::PlanModel, doc, names::Set{String})
     for o in unreached
         path, loc = rsplit(o, "."; limit = 2)
         delete!(_kept_component(models, split(path, "."))["variables"], loc)
+    end
+    # A data source read only by a moved definition belongs to the producer.
+    for n in keys(m.forcing)
+        (n in reached || !any(e -> n in e.reads, eqs)) && continue
+        path, loc = rsplit(n, "."; limit = 2)
+        vars = get(_kept_component(models, split(path, ".")), "variables", Dict())
+        haskey(vars, loc) && delete!(vars[loc], "update")
     end
     attach_operators!(models, m.operators)
     return doc
@@ -593,6 +603,19 @@ function hand_on_observeds!(b::DiffBackend, ctx, derived::AbstractDict, schedule
             n0 = length(group)
             filter!(sp -> (x = get(hp.observeds, idname[sp.id], nothing); x !== nothing && x.id == sp.id), group)
             length(group) != n0 && continue
+            sets = seqs[findfirst(==(key[1]), order)].group_sets
+            if !isempty(sets)
+                local_to_group = supports_cells(hd, ctx.time, sets) && all(frontiers) do (d, f)
+                    isempty(f) && return true
+                    reader = deepcopy(parsed[d].doc)
+                    handed_rewrite!(m, reader, union(f, get(reads_of, d, Set{String}())))
+                    supports_cells(DerivedDocument(reader), ctx.time, sets)
+                end
+                if !local_to_group
+                    empty!(group)
+                    break
+                end
+            end
             docpath = "derived/$(key[1]).$(key[2]).handed.esm"
             b.observed_docs[docpath] = hd
             derived[docpath] = Dict{String, Any}("kind" => HANDED_KIND, "sha256" => bytes2hex(sha256(Vector{UInt8}(hd.bytes))))

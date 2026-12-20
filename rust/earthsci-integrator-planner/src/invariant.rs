@@ -45,7 +45,7 @@ pub fn enabled(run_config: &Value) -> bool {
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct Solved {
     pub scaled: BTreeSet<String>,
-    pub group: BTreeSet<String>,
+    pub groups: BTreeSet<Vec<String>>,
 }
 
 /// The algebraic operators the pass applies to (§6.13, D266): those `solve`
@@ -58,25 +58,26 @@ pub fn solved_operators(schedule: &Value) -> BTreeMap<String, Solved> {
         v: &Value,
         solved: &mut BTreeMap<String, Solved>,
         excluded: &mut BTreeSet<String>,
-        group: &BTreeSet<String>,
+        groups: &mut Vec<Vec<String>>,
     ) {
         match v {
             Value::Object(m) => {
-                let mut group = group.clone();
-                if m.contains_key("subcycle") {
-                    group.extend(
-                        m.get("group")
-                            .and_then(Value::as_array)
-                            .into_iter()
-                            .flatten()
+                let axes = m
+                    .get("group")
+                    .and_then(Value::as_array)
+                    .filter(|axes| m.contains_key("subcycle") && !axes.is_empty());
+                if let Some(axes) = axes {
+                    groups.push(
+                        axes.iter()
                             .filter_map(Value::as_str)
-                            .map(str::to_string),
+                            .map(str::to_string)
+                            .collect(),
                     );
                 }
                 if let Some(op) = m.get("solve").and_then(Value::as_str) {
                     let s = solved.entry(op.to_string()).or_default();
                     scale_params(m.get("method").unwrap_or(&Value::Null), &mut s.scaled);
-                    s.group.extend(group.iter().cloned());
+                    s.groups.extend(groups.iter().cloned());
                 }
                 if let Some(c) = m.get("coupled") {
                     match c {
@@ -90,10 +91,13 @@ pub fn solved_operators(schedule: &Value) -> BTreeMap<String, Solved> {
                     }
                 }
                 for x in m.values() {
-                    walk(x, solved, excluded, &group);
+                    walk(x, solved, excluded, groups);
+                }
+                if axes.is_some() {
+                    groups.pop();
                 }
             }
-            Value::Array(a) => a.iter().for_each(|x| walk(x, solved, excluded, group)),
+            Value::Array(a) => a.iter().for_each(|x| walk(x, solved, excluded, groups)),
             _ => {}
         }
     }
@@ -113,7 +117,7 @@ pub fn solved_operators(schedule: &Value) -> BTreeMap<String, Solved> {
     }
     let mut solved = BTreeMap::new();
     let mut excluded = BTreeSet::new();
-    walk(schedule, &mut solved, &mut excluded, &BTreeSet::new());
+    walk(schedule, &mut solved, &mut excluded, &mut Vec::new());
     solved.retain(|op, _| !excluded.contains(op));
     solved
 }
@@ -264,6 +268,8 @@ pub fn apply(
     info: &ModelInfo,
     op: &str,
     candidates: &BTreeSet<String>,
+    groups: &BTreeSet<Vec<String>>,
+    tspan: (f64, f64),
     docs: &mut [(&str, &mut Vec<u8>)],
 ) -> Result<Option<InvariantOutcome>, String> {
     if candidates.is_empty() {
@@ -306,14 +312,20 @@ pub fn apply(
     // D266: each reader declares its frontier observeds as states with the
     // zero right-hand side, set at every evaluation, as handed values are
     // (§6.14).
-    for (i, mut doc, f) in parsed {
-        if f.is_empty() {
-            continue;
-        }
-        crate::handed::rewrite(info, &mut doc, &f)?;
-        *docs[i].1 = crate::derived::to_bytes(&doc);
+    parsed.retain(|(_, _, f)| !f.is_empty());
+    for (_, doc, f) in &mut parsed {
+        crate::handed::rewrite(info, doc, f)?;
     }
     let doc = invariant_document(info, op, &used);
+    for sets in groups {
+        let supports = |d: &Value| crate::numeric::Program::supports_cells(info, d, tspan, sets);
+        if !supports(&doc) || !parsed.iter().all(|(_, d, _)| supports(d)) {
+            return Ok(None);
+        }
+    }
+    for (i, doc, _) in parsed {
+        *docs[i].1 = crate::derived::to_bytes(&doc);
+    }
     Ok(Some((
         used.into_iter().collect(),
         crate::derived::to_bytes(&doc),

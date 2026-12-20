@@ -409,6 +409,20 @@ function unset_initial_names(e)
     return unique!(String[first(split(x.captures[1], '['; limit = 2)) for x in eachmatch(r"'([^']*)'", m.captures[1])])
 end
 
+"""Whether an optional planner rewrite can still run at a group's cells."""
+function supports_cells(doc, time, sets)
+    isdefined(EarthSciAST, :cell_program) || return false
+    try
+        prog = build_document(doc.flat, DofLayout(Dict{String, Vector{Int}}()), time).prog
+        repeats_cell_set(EarthSciAST.tile_layout(prog), sets) && return false
+        EarthSciAST.cell_program(prog, sets; chunk = 1)
+        return true
+    catch err
+        err isa EarthSciAST.EarthSciASTError || rethrow()
+        return false
+    end
+end
+
 """
 Build `file` (a loaded EarthSciAST document or a flattened model) as
 [`BuiltDocument`](@ref) describes and map its state layout to canonical

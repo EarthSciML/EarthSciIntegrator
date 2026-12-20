@@ -993,7 +993,13 @@ function evaluate(f, d::PlanDocument, u, p, t, fs = nothing, shifts = (); at_cel
             end
         end
         # §6.14: a reader's handed states from the open spans' values.
-        d.handed === nothing || fill_handed!(U, d, gc !== nothing)
+        if d.handed !== nothing
+            if gc === nothing
+                fill_handed!(U, d)
+            else
+                fill_handed!(U, d, cell_read_blocks(d, gc.sets), gc.cells, axes(gc.cells, 2))
+            end
+        end
         for (slot, at, n) in shifts, c in 0:(n - 1)
             U[slot + c] = get(p, at + c, 0.0)
         end

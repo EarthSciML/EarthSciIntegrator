@@ -248,9 +248,10 @@ end
 """
 The handed states' values of `d` into `U` (§6.14), and its invariant states'
 (§6.13); an error when a span is not open or no solve is, or when the values
-were evaluated at a group's cells and `d` is not (`at_cells`).
+were evaluated at a group's cells and `d` is not. When evaluating at
+cells, copy only the slots the cell program reads there.
 """
-function fill_handed!(U, d, at_cells::Bool)
+function fill_handed!(U, d, blocks = nothing, cells = nothing, act = nothing)
     s = handed_store()
     for (key, idx, sl) in d.handed
         vals = if key isa Integer
@@ -262,13 +263,26 @@ function fill_handed!(U, d, at_cells::Bool)
             invariant_values(key, d.path)
         end
         if vals isa HandedCellValues
-            at_cells ||
+            cells !== nothing ||
                 error("$(basename(d.path)): its handed-on values were evaluated at a group's cells, and it is evaluated over the whole domain (spec/plan.md §6.14)")
             for (offset, value) in vals[idx]
                 U[first(sl) + offset] = value
             end
-        else
+        elseif blocks === nothing
             U[sl] .= vals[idx]
+        else
+            base = first(sl)
+            b = findfirst(b -> b.base == base, blocks)
+            b === nothing && continue
+            block = blocks[b]
+            field = vals[idx]
+            for c in act
+                shift = cell_read_shift(block, cells, c)
+                for offset in block.slots
+                    slot = offset + shift
+                    U[slot] = field[slot - base + 1]
+                end
+            end
         end
     end
     return U
