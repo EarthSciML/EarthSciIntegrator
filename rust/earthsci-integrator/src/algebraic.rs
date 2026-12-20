@@ -1481,6 +1481,20 @@ impl<T: Scalar> Residual<'_, T> {
         x
     }
 
+    /// [`state_f64`](Self::state_f64) into `x`, a buffer one solve
+    /// invocation keeps: the whole state the first time, then only the
+    /// unknowns, the only entries that change in an invocation.
+    /// Whoever writes other entries of `x` must clear it first.
+    fn state_f64_into(&self, z: &[f64], x: &mut Vec<f64>) {
+        if x.len() != self.u.len() {
+            *x = self.state_f64(z);
+            return;
+        }
+        for (&d, &v) in self.dofs.iter().zip(z) {
+            x[d] = v;
+        }
+    }
+
     fn enter_invariants(
         &self,
         z: &[f64],
@@ -2961,6 +2975,9 @@ fn relax_attempt<T: Scalar>(
         effect_checkpoint: 0,
     };
     let both_at_cells = T::NAME == "f64" && bl.cells.is_some_and(|c| c.gives_residual());
+    // The model state at the current unknowns for the evaluations at
+    // cells, written whole once and then only at the unknowns.
+    let mut xbuf: Vec<f64> = Vec::new();
     // The `last_pass` observeds at `z_start`.
     let report = |z_start: &[f64],
                   vals: &[Vec<f64>],
@@ -3024,13 +3041,21 @@ fn relax_attempt<T: Scalar>(
         };
         match at_cells {
             Some(c) => {
-                let mut x = r.state_f64(&z);
+                r.state_f64_into(&z, &mut xbuf);
                 if both_at_cells {
-                    c.both(&x, p, r.t, &active, &mut g, &mut vals)
+                    c.both(&xbuf, p, r.t, &active, &mut g, &mut vals)
                         .map_err(fail)?;
                 } else {
-                    c.frozen(&x, p, r.t, &active, &mut vals).map_err(fail)?;
-                    r.g_at_cells(c, &mut x, p, &active, &mut g);
+                    c.frozen(&xbuf, p, r.t, &active, &mut vals).map_err(fail)?;
+                    if T::NAME == "f64" {
+                        r.g_at_cells(c, &mut xbuf, p, &active, &mut g);
+                    } else {
+                        // The residual's conversion rounds every entry of
+                        // its state; the frozen observeds read the
+                        // unrounded one, so the rounding stays off `xbuf`.
+                        let mut x = xbuf.clone();
+                        r.g_at_cells(c, &mut x, p, &active, &mut g);
+                    }
                 }
             }
             None if k > 1 => (vals, g) = ev.both(r, f, &z, p).map_err(fail)?,
@@ -3073,7 +3098,8 @@ fn relax_attempt<T: Scalar>(
                     if snapped_vals.is_empty() {
                         snapped_vals = vals.clone();
                     }
-                    c.frozen(&r.state_f64(&z), p, r.t, &active, &mut snapped_vals)
+                    r.state_f64_into(&z, &mut xbuf);
+                    c.frozen(&xbuf, p, r.t, &active, &mut snapped_vals)
                         .map_err(fail)?
                 }
                 None => snapped_vals = ev.vals(r, f, &z, p).map_err(fail)?,
