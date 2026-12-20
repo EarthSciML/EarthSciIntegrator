@@ -283,4 +283,68 @@ using Test
     @test !pe.observeds["R.c"].handable && pe.observeds["R.q"].handable && !pe.observeds["R.r"].handable
     pa = MP._handed_parse(m, Set{String}(), a)
     @test pa.observeds["R.q"].handable && pa.observeds["R.q"].states == Set(["X.x"])
+
+    # The Rust test a_relaxation_at_cells_never_reads_handed_values:
+    # box_relax with two explicit leaves before the solve sharing
+    # `Salt.q = K (1 + C)`, which the relaxation's residual (`S = L/q`) and
+    # its snap observed read too, the latter an observed the frozen
+    # residual's cut program keeps (D245). With `relax.group`, cell 3 stops
+    # on pass 4 and cell 2 snaps later at the cells still taking passes
+    # (D190). A solve's documents are never readers (§6.14, "Derivatives"):
+    # the leaves share q, the solve evaluates its own, with the same bits.
+    @testset "a relaxation at cells never reads handed values" begin
+        cell(e) = Dict("op" => "faq", "output_idx" => ["i"], "args" => Any[], "ranges" => Dict("i" => Dict("from" => "cell")), "expr" => e)
+        ix(x) = Dict("op" => "index", "args" => Any[x, "i"])
+        op(o, args...) = Dict("op" => o, "args" => Any[args...])
+        rfx = joinpath(PFIX, "box_relax")
+        rm_ = JSON.parsefile(joinpath(rfx, "model.esm"))
+        salt = rm_["models"]["Salt"]
+        salt["variables"]["E0"]["default"] = [0.0, 0.8, 0.0]
+        for (x, d) in (("X", 1.0), ("Y", 2.0), ("C", 0.0))
+            salt["variables"][x] = Dict("type" => "unknown", "shape" => ["cell"], "default" => d)
+        end
+        salt["variables"]["q"] = Dict("type" => "unknown", "shape" => ["cell"])
+        eqs = salt["equations"]
+        @test eqs[2]["lhs"] == "S"
+        eqs[2]["rhs"]["expr"]["args"][2] = ix("q")
+        under = eqs[5]["rhs"]["expr"]["args"][1]["args"][3]["args"][2]
+        @test under["args"][2] == ix("T")
+        under["args"][2] = ix("q")
+        push!(eqs, Dict("lhs" => "q", "rhs" => cell(op("*", ix("K"), op("+", 1.0, ix("C"))))))
+        for (x, k) in (("X", -0.5), ("Y", -0.25))
+            push!(eqs, Dict("lhs" => cell(Dict("op" => "D", "args" => Any[ix(x)], "wrt" => "t")), "rhs" => cell(op("*", k, ix("q"), ix(x)))))
+        end
+        push!(eqs, Dict("lhs" => cell(Dict("op" => "D", "args" => Any[ix("C")], "wrt" => "t")), "rhs" => cell(op("*", -0.1, ix("C")))))
+        solve = JSON.parsefile(joinpath(rfx, "relax.run.json"))["schedule"]
+        solve["method"]["relax"]["group"] = ["cell"]
+        leaf(o) = Dict("leaf" => o, "alg" => "ForwardEuler", "dt" => "step", "control" => Dict("dt_scope" => "global"))
+        plans = map((true, false)) do on
+            rc = Dict(
+                "esm_integrator" => "0.1.0", "model" => "model.esm",
+                "operators" => Dict(
+                    "salt" => Dict("select" => Dict("variables" => ["Salt.E"])),
+                    "dx" => Dict("select" => Dict("variables" => ["Salt.X"])),
+                    "dy" => Dict("select" => Dict("variables" => ["Salt.Y"])),
+                    "dc" => Dict("select" => Dict("variables" => ["Salt.C"])),
+                ),
+                "step" => Dict("dt" => 1),
+                "schedule" => Dict("sequence" => Any[leaf("dx"), leaf("dy"), solve, leaf("dc")]),
+                "passes" => Dict("handed_observeds" => on),
+            )
+            dir = mktempdir()
+            write(joinpath(dir, "model.esm"), JSON.json(rm_))
+            write(joinpath(dir, "case.run.json"), JSON.json(rc))
+            out = joinpath(dir, "plan")
+            MP.write_plan(MP.plan(joinpath(dir, "case.run.json"); backend), out)
+            out
+        end
+        p = JSON.parsefile(joinpath(plans[1], "plan.json"))
+        @test p["operators"]["salt"]["frozen_gives_residual"] == true
+        readers = reduce(vcat, [collect(keys(h["readers"])) for h in get(p, "handed", Any[])]; init = String[])
+        @test "derived/dx.rhs.esm" in readers && "derived/dy.rhs.esm" in readers
+        @test !any(startswith("derived/salt."), readers)
+        a, b = outputs(plans[1]), outputs(plans[2])
+        @test a == b
+        @test all(reinterpret(UInt64, x[2]) == reinterpret(UInt64, y[2]) for (x, y) in zip(a, b))
+    end
 end
