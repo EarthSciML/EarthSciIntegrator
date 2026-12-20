@@ -155,7 +155,10 @@ decoupled DOFs.
   every variable with more than `k` levels, each its `w_i` elements in turn,
   so a variable on a face set adds its elements at the top. A column
   without a border uses variable-major order (each variable's levels in
-  turn) when it gives a smaller `2kl + ku + 1` (ties keep level-major).
+  turn) when it gives a smaller `2kl + ku + 1`, and element-major order
+  (each variable's elements in turn, each over its levels) when that gives
+  a smaller one still (ties keep the earlier order: level-major, then
+  variable-major).
   Columns with a border keep level-major order to preserve the order of
   the sums in the bordered solve. `kl` and `ku` are the half-bandwidths
   of each column's band in local indices.
@@ -224,7 +227,7 @@ function column_layout(n, ncols, vars, entries)
     m = sum((nv * column_width(v) for (v, nv) in column); init = 0)
     nbd = sum((column_width(v) for v in border); init = 0)
     nmax = maximum((nv for (_, nv) in column); init = 0)
-    s = _column_tables(n, ncols, m, nbd, nmax, column, border, false)
+    s = _column_tables(n, ncols, m, nbd, nmax, column, border, :level)
     s isa String && return s
     entries = entries isa AbstractVector{Tuple{Int, Int}} ? entries : collect(Tuple{Int, Int}, entries)
     w = _column_widths(s, entries)
@@ -232,38 +235,48 @@ function column_layout(n, ncols, vars, entries)
     best = ColumnStructure(ncols, m, nbd, w[1], w[2], s.dof, s.slot, s.decoupled, w[3])
     # Keep the order of the sums in a bordered solve. A diagonal band
     # is already as narrow as possible.
-    if nbd == 0 && length(column) > 1 && (w[1] != 0 || w[2] != 0)
-        v = _column_tables(n, ncols, m, nbd, nmax, column, border, true)
-        vw = _column_widths(v, entries)
-        if 2 * vw[1] + vw[2] < 2 * w[1] + w[2]
-            best = ColumnStructure(ncols, m, nbd, vw[1], vw[2], v.dof, v.slot, v.decoupled, vw[3])
+    # The element order differs from the variable order only when a
+    # variable has other axes; ties keep the earlier order.
+    if nbd == 0 && (w[1] != 0 || w[2] != 0)
+        for (order, useful) in ((:variable, length(column) > 1), (:element, any(column_width(v) > 1 for (v, _) in column)))
+            useful || continue
+            v = _column_tables(n, ncols, m, nbd, nmax, column, border, order)
+            vw = _column_widths(v, entries)
+            if 2 * vw[1] + vw[2] < 2 * best.kl + best.ku
+                best = ColumnStructure(ncols, m, nbd, vw[1], vw[2], v.dof, v.slot, v.decoupled, vw[3])
+            end
         end
     end
     return best
 end
 
 """
-The tables of a column layout in the level-major order (`var_major` false)
-or the variable-major one, with no bandwidths or couplings yet; a string
-when the variables overlap or leave the leaf's state.
+The tables of a column layout in the level-major order (`order` `:level`),
+the variable-major one (`:variable`) or the element-major one (`:element`:
+each variable's elements in turn, each over its levels), with no bandwidths
+or couplings yet; a string when the variables overlap or leave the leaf's
+state.
 """
-function _column_tables(n, ncols, m, nbd, nmax, column, border, var_major)
+function _column_tables(n, ncols, m, nbd, nmax, column, border, order)
     nb = ncols * m
     ncol = ncols * (m + nbd)
     dof = zeros(Int, ncol)
     slot = fill(-1, n)
     for col in 0:(ncols - 1)
         l = 0
-        levels = var_major ? ((k, v, nv) for (v, nv) in column for k in 0:(nv - 1)) :
-            ((k, v, nv) for k in 0:(nmax - 1) for (v, nv) in column if k < nv)
-        for (k, v, _) in levels
-            for e in 0:(column_width(v) - 1)
-                d = column_var_dof(v, col, k, e)
-                (d < n && slot[d + 1] < 0) || return "the column variables overlap or leave the leaf's state at DOF $d"
-                dof[col * m + l + 1] = d
-                slot[d + 1] = col * m + l
-                l += 1
-            end
+        places = if order === :variable
+            ((k, v, e) for (v, nv) in column for k in 0:(nv - 1) for e in 0:(column_width(v) - 1))
+        elseif order === :element
+            ((k, v, e) for (v, nv) in column for e in 0:(column_width(v) - 1) for k in 0:(nv - 1))
+        else
+            ((k, v, e) for k in 0:(nmax - 1) for (v, nv) in column if k < nv for e in 0:(column_width(v) - 1))
+        end
+        for (k, v, e) in places
+            d = column_var_dof(v, col, k, e)
+            (d < n && slot[d + 1] < 0) || return "the column variables overlap or leave the leaf's state at DOF $d"
+            dof[col * m + l + 1] = d
+            slot[d + 1] = col * m + l
+            l += 1
         end
         j = 0
         for v in border, e in 0:(column_width(v) - 1)

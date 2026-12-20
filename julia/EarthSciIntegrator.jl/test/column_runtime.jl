@@ -148,6 +148,55 @@ const CR = EarthSciIntegrator
         end
     end
 
+    # D268: a particle state over x × lev × comp beside a number over x ×
+    # lev, every element mixed on its own (tridiagonal over its levels):
+    # level-major gives kl = ku = w + 1, variable-major w, element-major 1,
+    # and the layout takes element-major. Its solves equal the level-major
+    # layout's bitwise. The Rust counterpart is linalg.rs's
+    # banded_layout_takes_the_element_major_order_when_narrower.
+    @testset "element-major order when narrower" begin
+        ncols, nv, w = 2, 7, 4
+        rlen = ncols * nv * w
+        vars = [
+            CR.ColumnVar(0, [(ncols, :horizontal), (nv, :vertical), (w, :other)]),
+            CR.ColumnVar(rlen, nv, ncols, ncols),
+        ]
+        n = rlen + ncols * nv
+        dd(e, k, c) = e * ncols * nv + k * ncols + c
+        entries = Tuple{Int, Int}[]
+        for e in 0:w, c in 0:(ncols - 1), k in 0:(nv - 1)
+            for kk in max(k - 1, 0):min(k + 1, nv - 1)
+                push!(entries, (dd(e, k, c), dd(e, kk, c)))
+            end
+        end
+        s = CR.column_layout(n, ncols, vars, entries)
+        @test (s.kl, s.ku) == (1, 1)
+        column = [(v, CR.column_nv(v)) for v in vars]
+        m = nv * (w + 1)
+        function in_order(order)
+            t = CR._column_tables(n, ncols, m, 0, nv, column, CR.ColumnVar[], order)
+            tw = CR._column_widths(t, entries)
+            return CR.ColumnStructure(ncols, m, 0, tw[1], tw[2], t.dof, t.slot, t.decoupled, tw[3])
+        end
+        vm, lm = in_order(:variable), in_order(:level)
+        @test (vm.kl, vm.ku) == (w, w)
+        @test (lm.kl, lm.ku) == (w + 1, w + 1)
+        rng = MersenneTwister(31)
+        J, Jl = CR.BandedJacobian{Float64}(s), CR.BandedJacobian{Float64}(lm)
+        for (a, b) in entries
+            v = 2 * rand(rng) - 1
+            CR.addentry!(J, a + 1, b + 1, v)
+            CR.addentry!(Jl, a + 1, b + 1, v)
+        end
+        @test CR.todense(J) == CR.todense(Jl)
+        for α in (0.5, 2.0, 7.0)
+            F, Fl = CR.lu_factor(CR.form_W(J, α), true), CR.lu_factor(CR.form_W(Jl, α), true)
+            b = 2 .* rand(rng, n) .- 1
+            @test CR.lu_solve(F, b) == CR.lu_solve(Fl, b)
+            @test CR.lu_solve_transpose(F, b) == CR.lu_solve_transpose(Fl, b)
+        end
+    end
+
     @testset "bordered columns preserve the order of Schur sums" begin
         vars = [CR.ColumnVar(0, 2, 1, 1), CR.ColumnVar(2, 2, 1, 1), CR.ColumnVar(4, [(1, :horizontal)])]
         large = 2.0^54
