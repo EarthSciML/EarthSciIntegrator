@@ -1204,30 +1204,24 @@ impl Program {
         if let Some(plan) = s.lane_plans.get(cells) {
             return plan.clone();
         }
-        let plan = self
-            .build_lane_plan(&s.cp, &s.reads.sets, cells)
-            .map(Arc::new);
+        let plan = self.build_lane_plan(s, cells).map(Arc::new);
         s.lane_plans.insert(cells.to_vec(), plan.clone());
         plan
     }
 
-    fn build_lane_plan(
-        &self,
-        cp: &earthsci_ast::CellProgram,
-        sets: &[String],
-        cells: &[i32],
-    ) -> Option<LanePlan> {
-        let d = sets.len();
+    fn build_lane_plan(&self, s: &mut CellScratch, cells: &[i32]) -> Option<LanePlan> {
+        let d = s.reads.sets.len();
         if d == 0 || cells.is_empty() {
             return None;
         }
         // Where `fill_cells` would copy every read whole, stage as it does.
         if cells
             .chunks_exact(d)
-            .any(|cell| self.cell_runs(&self.read_map, sets, cell).is_none())
+            .any(|cell| self.runs_at(s, cell).is_none())
         {
             return None;
         }
+        let cp = Arc::clone(&s.cp);
         let read_of = self.read_of.get_or_init(|| {
             let mut of = vec![u32::MAX; self.prog.n_states()];
             for &(start, off, len) in &self.read_map {
@@ -1291,6 +1285,30 @@ impl Program {
 
     /// Writes into `s` what a cell program reads at `cells`: the canonical
     /// state's runs there, the states `extra` and the parameters.
+    /// The runs of the canonical state the cell program reads at `cell`
+    /// ([`Self::cell_runs`]): this caller's, else the program's, else
+    /// found now and kept in both.
+    fn runs_at(&self, s: &mut CellScratch, cell: &[i32]) -> Option<CellRuns> {
+        if let Some(r) = s.runs.get(cell) {
+            return r.clone();
+        }
+        let r = {
+            let mut by_cell = s.reads.by_cell.lock().expect("cell reads");
+            match by_cell.get(cell) {
+                Some(r) => r.clone(),
+                None => {
+                    let r = self
+                        .cell_runs(&self.read_map, &s.reads.sets, cell)
+                        .map(Arc::from);
+                    by_cell.insert(cell.to_vec(), r.clone());
+                    r
+                }
+            }
+        };
+        s.runs.insert(cell.to_vec(), r.clone());
+        r
+    }
+
     fn fill_cells(
         &self,
         s: &mut CellScratch,
@@ -1304,22 +1322,7 @@ impl Program {
         let d = s.reads.sets.len();
         let mut whole = false;
         for cell in cells.chunks_exact(d.max(1)) {
-            let runs = if let Some(runs) = s.runs.get(cell) {
-                runs
-            } else {
-                let mut by_cell = s.reads.by_cell.lock().expect("cell reads");
-                let r = match by_cell.get(cell) {
-                    Some(r) => r.clone(),
-                    None => {
-                        let r = self
-                            .cell_runs(&self.read_map, &s.reads.sets, cell)
-                            .map(Arc::from);
-                        by_cell.insert(cell.to_vec(), r.clone());
-                        r
-                    }
-                };
-                s.runs.entry(cell.to_vec()).or_insert(r)
-            };
+            let runs = self.runs_at(s, cell);
             match runs {
                 Some(runs) => {
                     for &(start, off, len) in runs.iter() {
@@ -2534,9 +2537,14 @@ mod tests {
             .unwrap()
             .remove(&[2][..])
             .is_some());
-        let hashes = scratch.runs.hasher().hashes.load(Relaxed);
+        // A warm call looks its cells up once: the list's lane plan (the
+        // per-cell runs it was built from are not looked up again).
+        let hashes = |s: &CellScratch| {
+            s.runs.hasher().hashes.load(Relaxed) + s.lane_plans.hasher().hashes.load(Relaxed)
+        };
+        let before = hashes(&scratch);
         assert_eq!(eval(&mut scratch, [5.0, 7.0]), 7.0);
-        assert_eq!(scratch.runs.hasher().hashes.load(Relaxed) - hashes, 1);
+        assert_eq!(hashes(&scratch) - before, 1);
         assert!(cell.reads.by_cell.lock().unwrap().is_empty());
     }
 
