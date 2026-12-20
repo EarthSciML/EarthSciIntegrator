@@ -220,9 +220,11 @@ using Test
         seq = rc["schedule"]["sequence"]
         deleteat!(seq, [1, 3]) # dx and dz advance in the split node.
         push!(
-            seq, Dict("split_explicit" => Dict(
-                "slow" => "dx", "fast" => ["dz"], "alg" => "WRF_RK3", "substeps" => 2, "stage_map" => ["hold"],
-            ))
+            seq, Dict(
+                "split_explicit" => Dict(
+                    "slow" => "dx", "fast" => ["dz"], "alg" => "WRF_RK3", "substeps" => 2, "stage_map" => ["hold"],
+                )
+            )
         )
         stage = planned(rc)
         @test !haskey(JSON.parsefile(joinpath(stage, "plan.json")), "handed")
