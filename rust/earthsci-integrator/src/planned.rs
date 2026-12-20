@@ -37,7 +37,8 @@ use earthsci_integrator_planner::numeric::{
     band_field, band_operators, band_scatter, CellProgram, CellScratch, Dofs, Forcing, Program,
 };
 use earthsci_integrator_solvers::linalg::{
-    ColumnAxis, ColumnLayout, ColumnVar, PreparedScatter, ReducedScatter, SparseBlockMatrix,
+    CellBlockLayout, ColumnAxis, ColumnLayout, ColumnVar, PreparedScatter, ReducedScatter,
+    SparseBlockMatrix,
 };
 use serde_json::{json, Value};
 use std::borrow::Cow;
@@ -496,6 +497,9 @@ pub(crate) struct ColumnPoints {
     layout: Arc<ColumnLayout>,
     offsets: Vec<(usize, usize)>,
 }
+
+/// A cell block layout and the storage offsets resolved for one leaf operator.
+pub(crate) type BlockOffsets = (Arc<CellBlockLayout>, Vec<(usize, usize)>);
 
 /// Where the Jacobian's band-field values are accumulated for this leaf.
 /// A column layout is immutable, so its offsets can be resolved once.
@@ -3214,6 +3218,33 @@ impl PlannedOperator {
         true
     }
 
+    /// Assemble into sparse blocks with dense storage, resolving offsets once per layout.
+    pub(crate) fn jac_dense_blocks<T: Scalar>(
+        &self,
+        matrix: &mut SparseBlockMatrix<T>,
+        leaf_dofs: Option<&[usize]>,
+        u: &[T],
+        p: &[f64],
+        t: f64,
+        cache: &mut Option<BlockOffsets>,
+    ) -> bool {
+        let Some(layout) = matrix.block_layout() else {
+            return false;
+        };
+        if cache.as_ref().is_none_or(|(l, _)| !Arc::ptr_eq(l, layout)) {
+            let offsets = match leaf_dofs {
+                Some(dofs) => matrix.dense_offsets(|| self.leaf_points(dofs)),
+                None => matrix.dense_offsets(|| self.points.iter().copied()),
+            };
+            *cache = offsets.map(|o| (Arc::clone(layout), o));
+        }
+        let Some((_, offsets)) = cache else {
+            return false;
+        };
+        self.assemble(u, p, t, JacScatter::Offsets(matrix, offsets));
+        true
+    }
+
     /// The shifted documents when `p` carries shifts (spec/methods.md §16.2).
     fn shifted(&self, p: &[f64]) -> Option<&Switching> {
         self.switching.as_ref().filter(|s| p.len() > s.n_params)
@@ -3971,23 +4002,6 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
         let at = scratch
             .points
             .get_or_insert_with(|| self.leaf_points(dofs).collect());
-        // In sparse blocks with dense storage, each point's offset is
-        // found once per layout, not looked up at every assembly.
-        if let MatrixStorage::SparseBlock(m) = out {
-            if let Some(layout) = m.block_layout() {
-                if scratch
-                    .offsets
-                    .as_ref()
-                    .is_none_or(|(l, _)| !Arc::ptr_eq(l, layout))
-                {
-                    scratch.offsets = m.dense_offsets(at).map(|o| (Arc::clone(layout), o));
-                }
-                if let Some((_, offsets)) = &scratch.offsets {
-                    self.assemble(u, p, t, JacScatter::Offsets(m, offsets));
-                    return;
-                }
-            }
-        }
         self.assemble(u, p, t, JacScatter::Indexed(out, at));
     }
     fn ft(&self, out: &mut [T], u: &[T], p: &[f64], t: f64) {
