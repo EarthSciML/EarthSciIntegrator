@@ -355,6 +355,118 @@ fn a_plan_whose_handed_and_documents_disagree_is_refused() {
     assert!(e.contains("nowhere"), "{e}");
 }
 
+/// `box_relax` (a relaxation, D173) with a sequence whose two explicit
+/// leaves before the solve share the observed `Salt.q = K (1 + C)`, which
+/// the solve's residual reads (`S = L/q`) and its snap observed reads too,
+/// an observed the frozen residual's cut program keeps (D245). With
+/// `relax.group`, cell 3 stops on pass 4 and cell 2, which starts with 80%
+/// of its total as solid, snaps later, at the cells still taking passes
+/// (D190). A solve's documents are never readers of handed values (§6.14,
+/// "Derivatives"): the two leaves share `q` and the solve evaluates its own,
+/// with the bits of the plan without the pass.
+#[test]
+fn a_relaxation_at_cells_never_reads_handed_values() {
+    let fx = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/conformance/plans/fixtures/box_relax");
+    let mut m: Value =
+        serde_json::from_slice(&std::fs::read(fx.join("model.esm")).unwrap()).unwrap();
+    let cell = |e: Value| json!({"op": "faq", "output_idx": ["i"], "args": [], "ranges": {"i": {"from": "cell"}}, "expr": e});
+    let ix = |x: &str| json!({"op": "index", "args": [x, "i"]});
+    let salt = &mut m["models"]["Salt"];
+    salt["variables"]["E0"]["default"] = json!([0.0, 0.8, 0.0]);
+    for x in ["X", "Y", "C"] {
+        salt["variables"][x] = json!({"type": "unknown", "shape": ["cell"], "default": 0.0});
+    }
+    salt["variables"]["X"]["default"] = json!(1.0);
+    salt["variables"]["Y"]["default"] = json!(2.0);
+    salt["variables"]["q"] = json!({"type": "unknown", "shape": ["cell"]});
+    let eqs = salt["equations"].as_array_mut().unwrap();
+    // S = L/q, and small's "under 1% of the total" reads q in place of T.
+    assert_eq!(eqs[1]["lhs"], json!("S"));
+    eqs[1]["rhs"]["expr"]["args"][1] = ix("q");
+    let under = &mut eqs[4]["rhs"]["expr"]["args"][0]["args"][2]["args"][1];
+    assert_eq!(under["args"][1], ix("T"));
+    under["args"][1] = ix("q");
+    eqs.push(json!({"lhs": "q", "rhs": cell(json!({"op": "*", "args": [ix("K"), {"op": "+", "args": [1.0, ix("C")]}]}))}));
+    for (x, k) in [("X", -0.5), ("Y", -0.25)] {
+        eqs.push(
+            json!({"lhs": cell(json!({"op": "D", "args": [ix(x)], "wrt": "t"})),
+            "rhs": cell(json!({"op": "*", "args": [k, ix("q"), ix(x)]}))}),
+        );
+    }
+    eqs.push(
+        json!({"lhs": cell(json!({"op": "D", "args": [ix("C")], "wrt": "t"})),
+        "rhs": cell(json!({"op": "*", "args": [-0.1, ix("C")]}))}),
+    );
+    let rc0: Value =
+        serde_json::from_slice(&std::fs::read(fx.join("relax.run.json")).unwrap()).unwrap();
+    let mut solve = rc0["schedule"].clone();
+    solve["method"]["relax"]["group"] = json!(["cell"]);
+    let leaf = |op: &str| json!({"leaf": op, "alg": "ForwardEuler", "dt": "step", "control": {"dt_scope": "global"}});
+    let rc = |on: bool| {
+        json!({
+            "esm_integrator": "0.1.0",
+            "model": "model.esm",
+            "operators": {
+                "salt": {"select": {"variables": ["Salt.E"]}},
+                "dx": {"select": {"variables": ["Salt.X"]}},
+                "dy": {"select": {"variables": ["Salt.Y"]}},
+                "dc": {"select": {"variables": ["Salt.C"]}}
+            },
+            "step": {"dt": 1},
+            "schedule": {"sequence": [leaf("dx"), leaf("dy"), solve.clone(), leaf("dc")]},
+            "passes": {"handed_observeds": on}
+        })
+    };
+    let plans: Vec<PathBuf> = [true, false]
+        .iter()
+        .map(|&on| {
+            let dir = tmp(&format!("relax_cells_{on}"));
+            std::fs::write(dir.join("model.esm"), serde_json::to_vec(&m).unwrap()).unwrap();
+            std::fs::write(
+                dir.join("case.run.json"),
+                serde_json::to_vec(&rc(on)).unwrap(),
+            )
+            .unwrap();
+            plan(
+                &dir.join("case.run.json"),
+                &Options::default(),
+                &AstDiffBands,
+            )
+            .and_then(|p| p.write(&dir.join("plan")))
+            .unwrap_or_else(|e| panic!("plan: {e}"));
+            dir.join("plan")
+        })
+        .collect();
+    let p = plan_json(&plans[0]);
+    assert_eq!(p["operators"]["salt"]["frozen_gives_residual"], json!(true));
+    let handed = p["handed"].as_array().expect("the leaves share q");
+    let readers: Vec<&String> = handed
+        .iter()
+        .flat_map(|h| h["readers"].as_object().unwrap().keys())
+        .collect();
+    assert!(
+        readers.iter().any(|r| r.as_str() == "derived/dx.rhs.esm"),
+        "{readers:?}"
+    );
+    assert!(
+        readers.iter().any(|r| r.as_str() == "derived/dy.rhs.esm"),
+        "{readers:?}"
+    );
+    assert!(
+        readers.iter().all(|r| !r.starts_with("derived/salt.")),
+        "{readers:?}"
+    );
+    let (a, ua) = outputs(&plans[0]);
+    let (b, ub) = outputs(&plans[1]);
+    assert_eq!(a, b);
+    assert_eq!(ua, ub);
+    // Cell 2 snapped to its lower bound.
+    let lp = load_plan::<f64>(&plans[0]).unwrap();
+    let e = lp.problem.algebraic["salt"].dofs[1];
+    assert_eq!(a.last().unwrap().1[e], 0.0);
+}
+
 fn copy_dir(from: &Path, to: &Path) {
     std::fs::create_dir_all(to).unwrap();
     for e in std::fs::read_dir(from).unwrap() {
