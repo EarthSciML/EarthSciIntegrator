@@ -126,6 +126,15 @@ end
         s = ESI.PlanServer(plan)
         served = ESI.serve_run!(s, Dict{String, Any}("M.a" => [3, 5]))
         @test served.outputs == run.outputs
+        # The `ic` equation reads only the parameter M.a, so a run's initial
+        # state is built from the document loaded once, with the run's values
+        # as parameter overrides: the same state, bit for bit, as from the
+        # document edited and loaded again.
+        @test "M.a" in s.ic_names
+        defaults = Dict{String, Any}("M.a" => [3, 5], "M.k" => 1)
+        edited_prob = ESI.build_served_initial_problem(s, ESI.edited_initial_file(s, defaults))
+        from_edit = ESI.initial_state_in_layout(n -> error(n), edited_prob.u0, edited_prob.var_map, s.pp.layout)
+        @test reinterpret(UInt64, ESI.initial_with_defaults(s, defaults)) == reinterpret(UInt64, from_edit)
         # With projection pushdown on, the initial state of a run with other
         # defaults is built from the document, which the pass rewrites
         # before it is flattened.
@@ -158,6 +167,62 @@ end
             @test !reply["ok"] && occursin("name it when loading the plan", reply["error"])
         else
             @test_throws r"named array_parameters requires EarthSciAST.*#1103" ESI.PlanServer(plan; array_parameters = ["M.a"])
+        end
+    end
+end
+
+# A run's initial state is built from the document loaded once, with the
+# run's scalar and array parameters as overrides: the run of the plan with its
+# defaults edited.
+@testset "Served initial states take the run's parameters as overrides" begin
+    ESI = EarthSciIntegrator
+    model(k, a) = Dict(
+        "esm" => "2.6.0", "metadata" => Dict("name" => "served_ic_parameters"),
+        "index_sets" => Dict("cell" => Dict("kind" => "interval", "size" => 2)),
+        "models" => Dict(
+            "M" => Dict(
+                "variables" => Dict(
+                    "x" => Dict("type" => "unknown", "shape" => ["cell"]),
+                    "y" => Dict("type" => "unknown", "default" => 1.0),
+                    "a" => Dict("type" => "parameter", "shape" => ["cell"], "default" => a),
+                    "k" => Dict("type" => "parameter", "default" => k),
+                ),
+                "equations" => [
+                    Dict("lhs" => Dict("op" => "D", "args" => ["M.x"], "wrt" => "t"), "rhs" => "M.a"),
+                    Dict("lhs" => Dict("op" => "ic", "args" => ["M.x"]), "rhs" => "M.a"),
+                    Dict("lhs" => Dict("op" => "ic", "args" => ["M.y"]), "rhs" => Dict("op" => "*", "args" => [2, "M.k"])),
+                    Dict("lhs" => Dict("op" => "D", "args" => ["M.y"], "wrt" => "t"), "rhs" => "M.k"),
+                ],
+            ),
+        ),
+        "solver" => Dict("time_span" => Dict("start" => 0, "end" => 1)),
+    )
+    config = Dict(
+        "esm_integrator" => string(ESI.SPEC_VERSION), "model" => "model.esm",
+        "operators" => Dict("main" => Dict("select" => Dict("components" => "M"))),
+        "step" => Dict("dt" => 1), "schedule" => Dict("leaf" => "main", "alg" => "ForwardEuler", "dt" => "step"),
+    )
+    planned(dir, k, a) = begin
+        mkpath(dir)
+        write(joinpath(dir, "model.esm"), JSON.json(model(k, a)))
+        write(joinpath(dir, "run.json"), JSON.json(config))
+        ESI.write_plan(ESI.plan(joinpath(dir, "run.json")), joinpath(dir, "plan"))
+        joinpath(dir, "plan")
+    end
+    mktempdir() do dir
+        s = ESI.PlanServer(planned(joinpath(dir, "base"), 2.0, [1.0, 2.0]))
+        @test issubset(["M.k", "M.a"], s.ic_names)
+        for (n, (values, k, a)) in enumerate(
+                (
+                    (Dict{String, Any}("M.k" => 3.0), 3.0, [1.0, 2.0]),
+                    (Dict{String, Any}("M.a" => [3, 5]), 2.0, [3.0, 5.0]),
+                    (Dict{String, Any}("M.k" => 3.0, "M.a" => [3, 5]), 3.0, [3.0, 5.0]),
+                )
+            )
+            run, _ = build_plan_run(planned(joinpath(dir, "edited-$n"), k, a))
+            forward!(run)
+            # x starts at a and y at 2k (their `ic` equations).
+            @test ESI.serve_run!(s, values).outputs == run.outputs
         end
     end
 end

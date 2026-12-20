@@ -22,6 +22,13 @@ mutable struct PlanServer
     initial_path::String
     initial_flat::Any
     initial_json::Any
+    # The initial document as loaded once, which a run's initial state is
+    # built from with the run's values as parameter overrides.
+    initial_input::Any
+    # The names the `ic` equations read (`ic_read_names`), and whether one is
+    # a data-fed parameter.
+    ic_names::Set{String}
+    ic_forcing::Bool
     array_defaults::Dict{String, Any}
     initial_seconds::Float64   # the last run's time to make its initial state
     # The array parameters the host named (D265), or `nothing`: every one.
@@ -57,11 +64,19 @@ function PlanServer(
         "derived/$n.$(get(plan["operators"][n], "kind", "rhs") == "algebraic" ? "residual" : "rhs").esm"
     end
     path = joinpath(dir, rel)
-    flat = EarthSciAST.flatten(EarthSciAST.load_path(path))
+    file = EarthSciAST.load_path(path)
+    flat = EarthSciAST.flatten(file)
+    # Like build_plan_document, projection pushdown takes the source document.
+    input = get(pp.builds.switches, "projection_pushdown", false) ? file : flat
+    ic_names = ic_read_names(flat)
+    ic_forcing = pp.forcing !== nothing && any(in(ic_names), keys(plan["forcing"]))
     dofs = Dict{String, Vector{Int}}(x => d for (x, d) in pp.prob.variables)
     # In named mode, array elements in p can only be set by their array's name.
     pindex = Dict{String, Int}(x => i for (i, x) in enumerate(pp.prob.pnames) if named === nothing || !occursin('[', x))
-    return PlanServer(run, pp, copy(run.u0), copy(run.p), dofs, pindex, path, flat, nothing, Dict{String, Any}(), 0.0, named)
+    return PlanServer(
+        run, pp, copy(run.u0), copy(run.p), dofs, pindex, path, flat, nothing, input, ic_names, ic_forcing,
+        Dict{String, Any}(), 0.0, named
+    )
 end
 
 """
@@ -94,27 +109,19 @@ function flatten_default(v)
     return shape, out
 end
 
-function build_served_initial_problem(s::PlanServer, file)
+function build_served_initial_problem(s::PlanServer, file; p = Dict{String, Any}())
     # Like build_plan_document, give projection pushdown the source document
     # so it can rewrite it before flattening.
-    input = get(s.pp.builds.switches, "projection_pushdown", false) ? file : EarthSciAST.flatten(file)
+    input = file isa EarthSciAST.FlattenedSystem || get(s.pp.builds.switches, "projection_pushdown", false) ? file :
+        EarthSciAST.flatten(file)
     return build_problem(
-        s.pp.builds, input, s.run.tspan; fill = NaN, compiler = :native, program_build = true,
+        s.pp.builds, input, s.run.tspan; fill = NaN, compiler = :native, program_build = true, p,
         runtime_array_parameters = runtime_arrays_for(s.pp.array_slots, s.initial_flat, nothing), note = false
     )
 end
 
-"""
-The initial state of a run with `defaults` (variable name => value, as a
-document writes it): EarthSciAST's initial state of the first operator's
-right-hand-side document with those defaults, its `ic` equations evaluated
-with them (spec/operator-interface.md §8.2). When no `ic` equation reads one
-of them, directly or through the equations it reads, that is the loaded
-initial state, which the run's own states then replace; otherwise the
-document is built again with the defaults edited.
-"""
-function initial_with_defaults(s::PlanServer, defaults::AbstractDict)
-    (isempty(defaults) || !ic_reads(s.initial_flat, Set{String}(keys(defaults)))) && return copy(s.u0)
+# The initial document with `defaults` as its variables' defaults, loaded again.
+function edited_initial_file(s::PlanServer, defaults::AbstractDict)
     s.initial_json === nothing && (s.initial_json = JSON.parsefile(s.initial_path))
     doc = deepcopy(s.initial_json)
     for (name, value) in defaults
@@ -128,11 +135,29 @@ function initial_with_defaults(s::PlanServer, defaults::AbstractDict)
         var === nothing && continue
         (haskey(var, "default") || get(var, "type", "") in ("unknown", "state", "parameter")) && (var["default"] = value)
     end
-    file = EarthSciAST.load_string(JSON.json(doc); base_path = dirname(abspath(s.initial_path)))
-    if s.pp.forcing !== nothing && ic_reads(s.initial_flat, Set{String}(keys(s.pp.plan["forcing"])))
-        return data_initial_state(file, s.pp.forcing, s.run.tspan, s.pp.layout, s.pp.builds)
-    end
-    prob = build_served_initial_problem(s, file)
+    return EarthSciAST.load_string(JSON.json(doc); base_path = dirname(abspath(s.initial_path)))
+end
+
+"""
+The initial state of a run with `defaults` (variable name => value, as a
+document writes it): EarthSciAST's initial state of the first operator's
+right-hand-side document with those defaults, its `ic` equations evaluated
+with them (spec/operator-interface.md §8.2). When no `ic` equation reads one
+of them, directly or through the equations it reads, that is the loaded
+initial state, which the run's own states then replace. Otherwise it is built
+from the document loaded once, with the values of the document's parameters
+as overrides: an `ic` equation reads no state, directly or through
+observeds (EarthSciAST refuses one that does), and a run sets only states and
+parameters, so the parameters are all of a run's values an `ic` equation can
+read. When the `ic` equations read data,
+the document is built again with the defaults edited, as before. What the `ic`
+equations read is found when the plan is loaded.
+"""
+function initial_with_defaults(s::PlanServer, defaults::AbstractDict)
+    (isempty(defaults) || !any(in(s.ic_names), keys(defaults))) && return copy(s.u0)
+    s.ic_forcing && return data_initial_state(edited_initial_file(s, defaults), s.pp.forcing, s.run.tspan, s.pp.layout, s.pp.builds)
+    p = Dict{String, Any}(String(n) => v for (n, v) in defaults if haskey(s.initial_flat.parameters, String(n)))
+    prob = build_served_initial_problem(s, s.initial_input; p)
     u = initial_state_in_layout(prob.u0, prob.var_map, s.pp.layout) do n
         throw(ConfigError("$(basename(s.initial_path)) with the run's defaults has no state element $n"))
     end
