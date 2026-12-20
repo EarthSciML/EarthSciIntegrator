@@ -112,6 +112,10 @@ impl Documents {
     }
 }
 
+/// An operator's Jacobian and time-derivative documents before §6.12
+/// rewrote them ([`Planned::unkept`]).
+pub type Unkept = (Option<Vec<u8>>, Option<Vec<u8>>);
+
 /// Everything the planner computes for a run config.
 #[derive(Debug, Clone)]
 pub struct Planned {
@@ -186,6 +190,12 @@ pub struct Planned {
     /// §6.12 (D250): the kept observeds, in code-point order, when the
     /// pass kept some; their document is among `observed_docs`.
     pub kept: Option<Vec<String>>,
+    /// Each operator's Jacobian and time-derivative documents as §6.2 and
+    /// §6.7 write them, when §6.12 rewrote them to read the kept document
+    /// (D267): [`Planned::band_jacobian_at`] and
+    /// [`Planned::time_derivative_at`] evaluate these, which need no kept
+    /// values.
+    pub unkept: BTreeMap<String, Unkept>,
     /// `plan.report.json` (§1): what differs between implementations.
     pub report: Value,
 }
@@ -1384,6 +1394,7 @@ fn plan_read(
         mapped,
         observed_docs: Vec::new(),
         kept: None,
+        unkept: BTreeMap::new(),
         structures,
         schedule: root,
         step,
@@ -2608,11 +2619,16 @@ impl Planned {
             .documents
             .get(op)
             .ok_or_else(|| internal(format!("no operator {op}")))?;
-        let bytes = docs.jacobian.as_ref().ok_or_else(|| {
-            internal(format!(
-                "operator {op} runs only frozen and has no Jacobian document (D151)"
-            ))
-        })?;
+        let bytes = self
+            .unkept
+            .get(op)
+            .and_then(|(j, _)| j.as_ref())
+            .or(docs.jacobian.as_ref())
+            .ok_or_else(|| {
+                internal(format!(
+                    "operator {op} runs only frozen and has no Jacobian document (D151)"
+                ))
+            })?;
         let doc: Value = serde_json::from_slice(bytes).map_err(internal)?;
         let dofs = self.dofs();
         let prog = Program::new(&doc, (self.interval.start, self.interval.end), &dofs)
@@ -2659,8 +2675,11 @@ impl Planned {
             .documents
             .get(op)
             .ok_or_else(|| internal(format!("no operator {op}")))?;
-        let (Some(bytes), Some(tb)) = (&docs.time_derivative, &self.structures[op].time_bands)
-        else {
+        let unkept = self.unkept.get(op).and_then(|(_, t)| t.as_ref());
+        let (Some(bytes), Some(tb)) = (
+            unkept.or(docs.time_derivative.as_ref()),
+            &self.structures[op].time_bands,
+        ) else {
             return Ok(BTreeMap::new());
         };
         let doc: Value = serde_json::from_slice(bytes).map_err(internal)?;
@@ -2872,18 +2891,46 @@ fn keep_observeds(planned: &mut Planned) -> std::result::Result<(), String> {
         &planned.resolved_schedule,
         &planned.maps,
     );
+    let mut unkept: BTreeMap<String, Unkept> = planned
+        .documents
+        .keys()
+        .map(|op| (op.clone(), (None, None)))
+        .collect();
     let mut docs: Vec<crate::kept::Doc<'_>> = Vec::new();
-    for d in planned.documents.values_mut() {
+    for (d, (bj, bt)) in planned.documents.values_mut().zip(unkept.values_mut()) {
         docs.push(crate::kept::Doc {
             kind: d.rhs_kind,
             bytes: &mut d.rhs,
+            before: None,
         });
+        if let Some(j) = d.jacobian.as_mut() {
+            docs.push(crate::kept::Doc {
+                kind: d.jacobian_kind,
+                bytes: j,
+                before: Some(bj),
+            });
+        }
+        if let Some(t) = d.time_derivative.as_mut() {
+            docs.push(crate::kept::Doc {
+                kind: "time_derivative",
+                bytes: t,
+                before: Some(bt),
+            });
+        }
         for (kind, bytes) in d.extra.iter_mut() {
-            docs.push(crate::kept::Doc { kind, bytes });
+            docs.push(crate::kept::Doc {
+                kind,
+                bytes,
+                before: None,
+            });
         }
     }
     for (_, kind, _, bytes) in planned.observed_docs.iter_mut() {
-        docs.push(crate::kept::Doc { kind, bytes });
+        docs.push(crate::kept::Doc {
+            kind,
+            bytes,
+            before: None,
+        });
     }
     if let Some((kept, bytes)) = crate::kept::apply(&planned.model, &changeable, &mut docs)? {
         planned.observed_docs.push((
@@ -2893,6 +2940,8 @@ fn keep_observeds(planned: &mut Planned) -> std::result::Result<(), String> {
             bytes,
         ));
         planned.kept = Some(kept);
+        unkept.retain(|_, (j, t)| j.is_some() || t.is_some());
+        planned.unkept = unkept;
     }
     Ok(())
 }

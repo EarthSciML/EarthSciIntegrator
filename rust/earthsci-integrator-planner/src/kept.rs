@@ -32,10 +32,14 @@ pub const KEPT_STUB_URL: &str = "{esm_integrator_kept}";
 pub const SWITCH: &str = "/passes/kept_observeds";
 
 /// The kinds of documents whose kept observeds are read from the kept
-/// document (§6.12). Jacobian documents, parameter products and time
-/// derivatives differentiate their observeds and keep them; switching and
-/// state documents are evaluated rarely.
-pub const ELIGIBLE: [&str; 10] = [
+/// document (§6.12, D267). A derivative document (Jacobian, split
+/// Jacobian, time derivative) reads a kept observed's value only: the
+/// observed reads no state and no `t`, so its derivative is identically
+/// zero and no derivative document holds one ([`apply`] checks it).
+/// Parameter products differentiate with respect to the parameters and are
+/// not eligible (the pass does not run with `adjoint`); state documents
+/// are evaluated once.
+pub const ELIGIBLE: [&str; 14] = [
     "rhs",
     "residual",
     "frozen_residual",
@@ -46,7 +50,15 @@ pub const ELIGIBLE: [&str; 10] = [
     "averaged",
     "step_start",
     "invariant",
+    "jacobian",
+    "split_jacobian",
+    "time_derivative",
+    "switching",
 ];
+
+/// The kinds of derivative documents (§6.6, §6.7): their intermediates
+/// (esm-jacobian-spec §4.6) must not differentiate a kept observed.
+const DERIVATIVE: [&str; 3] = ["jacobian", "split_jacobian", "time_derivative"];
 
 /// Whether the pass runs for this run config: the switch is not `false`,
 /// and the run config has no `adjoint` (a kept observed would be a
@@ -305,6 +317,41 @@ pub(crate) fn frontier(doc: &Value, params: &BTreeSet<String>) -> BTreeSet<Strin
         .collect()
 }
 
+/// A derivative document's intermediates (`<scope>._du_<observed>_<k>`,
+/// `_df_`, esm-jacobian-spec §4.6) stand for derivatives of observeds; one
+/// of a parameter observed would be a derivative of a value that reads no
+/// state and no `t`, which is identically zero. Its presence means the
+/// observed is not what §6.12 takes it for (a parameter that varies with
+/// the state or in time), and reading the observed as data would lose the
+/// term, so the plan is refused.
+fn no_kept_derivative(doc: &Value, params: &BTreeSet<String>) -> Result<(), String> {
+    fn walk(c: &Value, path: &str, params: &BTreeSet<String>) -> Result<(), String> {
+        if let Some(Value::Object(vars)) = c.get("variables") {
+            for v in vars.keys() {
+                let n = format!("{path}.{v}");
+                let o = crate::structure::intermediate_observed(&n);
+                if o != n && params.contains(&o) {
+                    return Err(format!(
+                        "the derivative document holds {n}, a derivative of the parameter observed {o}, which reads no state and no t (spec/plan.md §6.12)"
+                    ));
+                }
+            }
+        }
+        if let Some(Value::Object(subs)) = c.get("subsystems") {
+            for (k, s) in subs {
+                walk(s, &format!("{path}.{k}"), params)?;
+            }
+        }
+        Ok(())
+    }
+    if let Some(Value::Object(models)) = doc.get("models") {
+        for (k, m) in models {
+            walk(m, k, params)?;
+        }
+    }
+    Ok(())
+}
+
 /// `doc` reading the kept observeds `kept` (its frontier) from the kept
 /// data source (§6.12): each is declared an externally fed parameter of
 /// the shape `shapes` gives it, its definitions are removed, then every
@@ -398,7 +445,17 @@ pub(crate) fn rewrite(
             vars.remove(local);
         }
     }
-    info.operators.attach_operators(models)?;
+    // A derivative or switching document holds definitions of its own
+    // besides the model's (§6.1.5).
+    let mut own = Map::new();
+    if let Some(m) = models.as_object() {
+        for c in m.values() {
+            if let Some(Value::Object(ops)) = c.get("operators") {
+                own.extend(ops.iter().map(|(k, v)| (k.clone(), v.clone())));
+            }
+        }
+    }
+    info.operators.attach_operators_with(models, &own)?;
     let sources = doc
         .as_object_mut()
         .ok_or("a document that is not an object")?
@@ -486,6 +543,9 @@ pub(crate) fn definitions(
 pub struct Doc<'a> {
     pub kind: &'a str,
     pub bytes: &'a mut Vec<u8>,
+    /// Where the bytes as they were go when the pass rewrites them, if
+    /// anywhere.
+    pub before: Option<&'a mut Option<Vec<u8>>>,
 }
 
 /// The kept observeds in code-point order, with the kept document's bytes.
@@ -518,6 +578,9 @@ pub fn apply(
             continue;
         }
         let doc: Value = serde_json::from_slice(d.bytes).map_err(|e| e.to_string())?;
+        if DERIVATIVE.contains(&d.kind) {
+            no_kept_derivative(&doc, &params)?;
+        }
         let f = frontier(&doc, &params);
         if !f.is_empty() {
             parsed.push((i, doc, f));
@@ -558,9 +621,45 @@ pub fn apply(
             continue;
         }
         rewrite(info, &mut doc, &f, &shapes, (KEPT_SOURCE, KEPT_STUB_URL))?;
-        *docs[i].bytes = crate::derived::to_bytes(&doc);
+        let old = std::mem::replace(docs[i].bytes, crate::derived::to_bytes(&doc));
+        if let Some(b) = docs[i].before.as_mut() {
+            **b = Some(old);
+        }
     }
     let refs: BTreeSet<String> = kept.iter().cloned().collect();
     let kept_doc = kept_document(info, &refs);
     Ok(Some((kept, crate::derived::to_bytes(&kept_doc))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// An intermediate of a parameter observed in a derivative document is
+    /// refused; one of an observed that is not a parameter observed, and a
+    /// plain declaration of the parameter observed, are not.
+    #[test]
+    fn a_derivative_of_a_kept_observed_is_refused() {
+        let params: BTreeSet<String> = ["Fit.k".to_string()].into();
+        let doc = |name: &str| {
+            json!({"models": {"Fit": {"variables": {
+                "k": {"type": "unknown"},
+                name: {"type": "unknown"}
+            }}}})
+        };
+        let err = no_kept_derivative(&doc("_du_k_1"), &params).unwrap_err();
+        assert!(
+            err.contains("Fit._du_k_1") && err.contains("Fit.k"),
+            "{err}"
+        );
+        assert!(no_kept_derivative(&doc("_df_k_2"), &params).is_err());
+        assert!(no_kept_derivative(&doc("_du_h_1"), &params).is_ok());
+        assert!(no_kept_derivative(&doc("h"), &params).is_ok());
+        let nested = json!({"models": {"Top": {"subsystems": {"Fit": {"variables": {
+            "_du_k_3": {"type": "unknown"}
+        }}}}}});
+        let nested_params: BTreeSet<String> = ["Top.Fit.k".to_string()].into();
+        assert!(no_kept_derivative(&nested, &nested_params).is_err());
+    }
 }

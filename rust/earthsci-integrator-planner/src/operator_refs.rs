@@ -171,6 +171,66 @@ impl OperatorRefs {
         Value::Object(out)
     }
 
+    /// [`attach_operators`](Self::attach_operators) of a document that may
+    /// hold definitions the flattened model's registry does not: the
+    /// derivative definitions EarthSciASTDiff writes into a Jacobian or time
+    /// derivative document (esm-jacobian-spec), the switching definitions of
+    /// §6.10. A name the registry holds is written from it; another from
+    /// `own`, the document's own `operators` entries, with the references
+    /// its body holds.
+    pub fn attach_operators_with(
+        &self,
+        models: &mut Value,
+        own: &Map<String, Value>,
+    ) -> Result<(), String> {
+        if own.keys().all(|n| self.registry.contains_key(n)) {
+            return self.attach_operators(models);
+        }
+        let Some(models) = models.as_object_mut() else {
+            return Ok(());
+        };
+        for comp in models.values_mut() {
+            let Some(c) = comp.as_object_mut() else {
+                continue;
+            };
+            c.remove("operators");
+            let mut stack = Vec::new();
+            referenced_definitions(comp, &mut stack);
+            if stack.is_empty() {
+                continue;
+            }
+            let mut block = Map::new();
+            while let Some(n) = stack.pop() {
+                if block.contains_key(&n) {
+                    continue;
+                }
+                let (entry, callees) = if self.registry.contains_key(&n) {
+                    (self.materialized_entry(&n), self.callees(&n)?.to_vec())
+                } else {
+                    let e = own.get(&n).ok_or_else(|| {
+                        format!(
+                            "an operator reference names {n}, which neither the flattened model's registry nor the document holds"
+                        )
+                    })?;
+                    let mut c = Vec::new();
+                    if let Some(body) = e.get("body") {
+                        referenced_definitions(body, &mut c);
+                    }
+                    (e.clone(), c)
+                };
+                block.insert(n, entry);
+                stack.extend(callees);
+            }
+            let block: Map<String, Value> = {
+                let mut v: Vec<(String, Value)> = block.into_iter().collect();
+                v.sort_by(|a, b| a.0.cmp(&b.0));
+                v.into_iter().collect()
+            };
+            comp["operators"] = Value::Object(block);
+        }
+        Ok(())
+    }
+
     /// §6.1.5: gives each top-level component of the derived document's
     /// component tree `models` (JSON, as written) whose subtree holds an
     /// operator reference an `operators` block with every definition its

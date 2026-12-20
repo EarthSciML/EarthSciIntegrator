@@ -88,6 +88,40 @@ function materialized_entry(r::OperatorRefs, name::AbstractString)
 end
 
 """
+    attach_operators!(models, r, own) -> models
+
+[`attach_operators!`](@ref) of a document that may hold definitions the
+flattened model's registry does not (the derivative definitions
+EarthSciASTDiff writes into a Jacobian or time-derivative document, the
+switching definitions of §6.10): a name the registry holds is written from
+it, another from `own`, the document's own `operators` entries, with the
+references its body holds. The Rust planner's `attach_operators_with`.
+"""
+function attach_operators!(models::AbstractDict, r::OperatorRefs, own::AbstractDict)
+    all(n -> haskey(r.registry, n), keys(own)) && return attach_operators!(models, r)
+    for (_, comp) in models
+        delete!(comp, "operators")
+        stack = referenced_definitions!(String[], comp)
+        isempty(stack) && continue
+        block = Dict{String, Any}()
+        while !isempty(stack)
+            n = pop!(stack)
+            haskey(block, n) && continue
+            if haskey(r.registry, n)
+                block[n] = materialized_entry(r, n)
+                append!(stack, callees(r, n))
+            else
+                haskey(own, n) || error("an operator reference names $n, which neither the flattened model's registry nor the document holds")
+                block[n] = own[n]
+                append!(stack, referenced_definitions!(String[], get(own[n], "body", nothing)))
+            end
+        end
+        comp["operators"] = block
+    end
+    return models
+end
+
+"""
     attach_operators!(models, r) -> models
 
 §6.1.5: give each top-level component of the derived document's component

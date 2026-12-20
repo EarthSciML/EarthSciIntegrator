@@ -14,8 +14,45 @@ const KEPT_DOCUMENT = "derived/kept.esm"
 const KEPT_SOURCE = "esm_integrator_kept"
 """The URL template of the kept data source's stub (§6.12)."""
 const KEPT_STUB_URL = "{esm_integrator_kept}"
-"""The kinds of documents whose kept observeds are read from the kept document (§6.12)."""
-const KEPT_ELIGIBLE = ("rhs", "residual", "frozen_residual", "map", "limit", "held", "lagged", "averaged", "step_start", "invariant")
+"""
+The kinds of documents whose kept observeds are read from the kept document
+(§6.12, D267). A derivative document reads a kept observed's value only: the
+observed reads no state and no `t`, so its derivative is identically zero
+and no derivative document holds one ([`kept_no_derivative`](@ref) checks
+it). Parameter products are not eligible; state documents are evaluated once.
+"""
+const KEPT_ELIGIBLE = (
+    "rhs", "residual", "frozen_residual", "map", "limit", "held", "lagged", "averaged", "step_start", "invariant",
+    "jacobian", "split_jacobian", "time_derivative", "switching",
+)
+"""The kinds of derivative documents (§6.6, §6.7)."""
+const KEPT_DERIVATIVE = ("jacobian", "split_jacobian", "time_derivative")
+
+"""
+A derivative document's intermediates (`<scope>._du_<observed>_<k>`, `_df_`,
+esm-jacobian-spec §4.6) stand for derivatives of observeds; one of a
+parameter observed would be a derivative of a value that reads no state and
+no `t`, identically zero. Its presence means the observed is not what §6.12
+takes it for, and reading it as data would lose the term: an error.
+"""
+function kept_no_derivative(doc, params::Set{String})
+    function walk(c, path)
+        for v in keys(get(c, "variables", Dict()))
+            n = "$path.$v"
+            o = intermediate_observed(n)
+            o != n && o in params &&
+                error("the derivative document holds $n, a derivative of the parameter observed $o, which reads no state and no t (spec/plan.md §6.12)")
+        end
+        for (k, s) in get(c, "subsystems", Dict())
+            walk(s, "$path.$k")
+        end
+        return nothing
+    end
+    for (k, m) in get(doc, "models", Dict())
+        walk(m, k)
+    end
+    return nothing
+end
 
 """
 Whether the pass runs for the run config `config`: its switch
@@ -263,7 +300,13 @@ function kept_rewrite!(
         path, loc = rsplit(o, "."; limit = 2)
         delete!(_kept_component(models, split(path, "."))["variables"], loc)
     end
-    attach_operators!(models, m.operators)
+    # A derivative or switching document holds definitions of its own
+    # besides the model's (§6.1.5).
+    own = Dict{String, Any}()
+    for (_, c) in models
+        merge!(own, get(c, "operators", Dict{String, Any}()))
+    end
+    attach_operators!(models, m.operators, own)
     sources = get!(doc, "data_sources", Dict{String, Any}())
     haskey(sources, source) && error("the document already has a data source $source")
     sources[source] = Dict{String, Any}("kind" => "static", "source" => Dict{String, Any}("url_template" => stub))
@@ -295,6 +338,10 @@ function keep_observeds!(b::DiffBackend, ctx, derived::AbstractDict, schedule)
         o = get(entry, "operator", "")
         if kind in ("rhs", "residual")
             push!(docs, (path, kind, () -> b.ops[o].rhs, d -> (b.ops[o].rhs = d)))
+        elseif kind in ("jacobian", "split_jacobian") && haskey(b.ops, o) && b.ops[o].jac !== nothing
+            push!(docs, (path, kind, () -> b.ops[o].jac, d -> (b.ops[o].jac = d)))
+        elseif kind == "time_derivative" && haskey(b.ops, o) && b.ops[o].time !== nothing
+            push!(docs, (path, kind, () -> b.ops[o].time, d -> (b.ops[o].time = d)))
         elseif kind == "held" && haskey(b.ops, o) && b.ops[o].held !== nothing
             push!(docs, (path, kind, () -> b.ops[o].held, d -> (b.ops[o].held = d)))
         elseif kind in ("frozen_residual", "invariant")
@@ -308,6 +355,7 @@ function keep_observeds!(b::DiffBackend, ctx, derived::AbstractDict, schedule)
     parsed = Any[]
     for (path, kind, get_doc, set_doc) in docs
         doc = JSON.parse(get_doc().bytes)
+        kind in KEPT_DERIVATIVE && kept_no_derivative(doc, params)
         f = kept_frontier(doc, params)
         isempty(f) || push!(parsed, (path, doc, f, set_doc))
     end

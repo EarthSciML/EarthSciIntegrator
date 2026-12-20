@@ -135,6 +135,7 @@ const CASES: &[(&str, &str)] = &[
     ("map_parameter", "lagged"),
     ("kept_observeds", "shared"),
     ("kept_observeds", "unshared"),
+    ("kept_observeds", "derivatives"),
     ("mapped_unknown", "solved"),
     ("mapped_unknown", "mapped"),
     ("no_operators", "auto"),
