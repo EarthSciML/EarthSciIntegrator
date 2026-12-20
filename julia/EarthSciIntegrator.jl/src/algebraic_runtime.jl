@@ -2639,6 +2639,7 @@ function _relax_cells_eval(f, rc::RelaxCells, pool::Vector{RelaxWorkspace}, cp, 
     try
         U, P = w.U, w.P
         fill_cell_reads!(U, x, reads, rc.cells, act)
+        d.handed === nothing || fill_handed!(U, d, reads.blocks, rc.cells, act)
         @inbounds for j in eachindex(d.pidx)
             P[j] = p[d.pidx[j]]
         end

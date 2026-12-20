@@ -115,12 +115,21 @@ impl DataFed {
 }
 
 impl ModelInfo {
-    /// Sets [`ModelInfo::used`] from the terms' names (pass 1) and the `ic`
-    /// equations (§4.1).
+    /// Sets [`ModelInfo::used`] from the terms, residuals and `ic` equations (§4.1).
     pub fn set_used<'a>(&mut self, term_names: impl IntoIterator<Item = &'a BTreeSet<String>>) {
+        if self.data_fed.is_empty() {
+            self.used.clear();
+            return;
+        }
         let mut names = BTreeSet::new();
         for n in term_names {
             names.extend(n.iter().cloned());
+        }
+        for eq in &self.flat.equations {
+            if crate::algebraic::is_implicit(self, &eq.lhs) {
+                names.extend(self.names_in(&eq.lhs));
+                names.extend(self.names_in(&eq.rhs));
+            }
         }
         for (_, e) in &self.flat.field_ics {
             names.extend(self.names_in(e));

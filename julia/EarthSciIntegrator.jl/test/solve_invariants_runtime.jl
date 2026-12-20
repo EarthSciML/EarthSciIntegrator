@@ -122,20 +122,61 @@ using Test
         @test k === nothing && n == 0
     end
 
-    @testset "grouped solve reads another cell's observed" begin
-        grouped = deepcopy(model)
-        grouped["models"]["Box"]["equations"][4] =
-            Dict("lhs" => faq(op("-", ix("z"), op("index", "q", 1))), "rhs" => 0.0)
+    @testset "grouped invariants only produce at cells" begin
         cfg = config(Dict("newton" => Dict()))
         seq = cfg["schedule"]["sequence"]
         seq[2] = Dict("subcycle" => seq[2], "group" => ["k"], "limits" => [Dict("max" => 0.25)])
-        # D266: q's definition reads its own cell, so it is invariant; its
-        # reader reads another cell, so the invariant document is evaluated
-        # over the whole domain.
-        (k, run, n), (_, baseline, n0) = both(cfg, grouped)
-        @test k == ["Box.q"] && n > 0 && n0 == 0
-        @test !isempty(roots(run)) && roots(run) == roots(baseline)
-        @test run.outputs == baseline.outputs
+        for n in (4, 8), local_read in (true, false)
+            grouped = deepcopy(model)
+            grouped["index_sets"]["k"]["size"] = n
+            box = grouped["models"]["Box"]
+            box["variables"]["b"]["default"] = ones(n)
+            q = local_read ? ix("q") : op("index", "q", 1)
+            box["equations"][4] = Dict("lhs" => faq(op("-", ix("z"), q)), "rhs" => 0.0)
+            MP.profile_reset!()
+            MP.profile_enable!()
+            (k, run, _), (_, baseline, _) = try
+                both(cfg, grouped)
+            finally
+                MP.profile_enable!(false)
+            end
+            cells = sum(
+                (d["at"] == "domain" ? n * d["evaluations"] : d["served"]
+                    for d in MP.profile_report()["documents"] if d["document"] == "eq.invariant"); init = 0
+            )
+            @test cells == (local_read ? 4 * n : 0)
+            @test k == (local_read ? ["Box.q"] : nothing)
+            @test !isempty(roots(run)) && roots(run) == roots(baseline)
+            @test run.outputs == baseline.outputs
+        end
+    end
+
+    @testset "cell relaxation reads invariant states" begin
+        fixture = joinpath(CONF, "plans", "fixtures", "box_relax")
+        doc = JSON.parsefile(joinpath(fixture, "model.esm"))
+        cfg = JSON.parsefile(joinpath(fixture, "relax.run.json"))
+        delete!(cfg, "description")
+        cfg["schedule"]["method"]["relax"]["group"] = ["cell"]
+        salt = doc["models"]["Salt"]
+        salt["variables"]["Kt"] = Dict("type" => "unknown", "shape" => ["cell"])
+        salt["variables"]["E0"]["default"] = [6.0, 0.011, 0.0]
+        salt["equations"][2]["rhs"]["expr"]["args"][2] = ix("Kt")
+        kt = Dict(
+            "op" => "faq", "output_idx" => ["i"], "args" => Any[],
+            "ranges" => Dict("i" => Dict("from" => "cell")), "expr" => op("*", ix("K"), op("+", 1.0, op("*", 0.001, "t")))
+        )
+        push!(salt["equations"], Dict("lhs" => "Kt", "rhs" => kt))
+        MP.profile_reset!()
+        MP.profile_enable!()
+        (k, run, _), (_, baseline, _) = try
+            both(cfg, doc; operator = "salt")
+        finally
+            MP.profile_enable!(false)
+        end
+        @test k == ["Salt.Kt"]
+        @test any(d -> d["document"] == "salt.frozen_residual" && d["at"] == "cells", MP.profile_report()["documents"])
+        @test roots(run) == roots(baseline)
+        @test run.u == baseline.u
     end
 
     @testset "a definition reading another cell is not invariant in a group (D266)" begin
@@ -149,7 +190,7 @@ using Test
         seq = cfg["schedule"]["sequence"]
         seq[2] = Dict("subcycle" => seq[2], "group" => ["k"], "limits" => [Dict("max" => 0.25)])
         (k, run, _), (_, baseline, _) = both(cfg, other)
-        @test k == ["Box.s"] && run.outputs == baseline.outputs
+        @test k === nothing && run.outputs == baseline.outputs
     end
 
     @testset "toy_subcycle_groups with invariant observeds (D266)" begin
