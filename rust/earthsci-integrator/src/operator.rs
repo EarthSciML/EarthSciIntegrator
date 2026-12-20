@@ -73,7 +73,16 @@ pub struct JacOverScratch<T> {
     /// An operator's entries at the leaf's rows and columns, as
     /// `(entry, leaf row, leaf column)`, for one that knows them (a plan's).
     pub points: Option<Vec<(usize, usize, usize)>>,
+    /// Those entries' storage offsets in sparse blocks with dense storage,
+    /// as `(entry, offset)`, with the layout they were found in.
+    pub offsets: Option<BlockOffsets>,
 }
+
+/// A cell block layout and storage offsets of entries found in it.
+pub type BlockOffsets = (
+    std::sync::Arc<earthsci_integrator_solvers::linalg::CellBlockLayout>,
+    Vec<(usize, usize)>,
+);
 
 /// Adds the entries of `m`, storage over the model state, at the rows and
 /// columns `dofs` (ascending) into `out`, storage over the state vector the

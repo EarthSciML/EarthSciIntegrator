@@ -503,6 +503,8 @@ enum JacScatter<'a, T> {
     Column(&'a mut [T], &'a [(usize, usize)]),
     Reduced(PreparedScatter<'a, T>),
     Indexed(&'a mut MatrixStorage<T>, &'a [(usize, usize, usize)]),
+    /// Sparse blocks with dense storage, at offsets resolved once.
+    Offsets(&'a mut SparseBlockMatrix<T>, &'a [(usize, usize)]),
 }
 
 impl<'a, T: Scalar> JacScatter<'a, T> {
@@ -549,6 +551,11 @@ impl<'a, T: Scalar> JacScatter<'a, T> {
             Self::Indexed(matrix, points) => {
                 for &(k, r, c) in points.iter() {
                     matrix.add(r, c, value(k));
+                }
+            }
+            Self::Offsets(matrix, offsets) => {
+                for &(k, at) in offsets.iter() {
+                    matrix.add_at(at, value(k));
                 }
             }
         }
@@ -3964,6 +3971,23 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
         let at = scratch
             .points
             .get_or_insert_with(|| self.leaf_points(dofs).collect());
+        // In sparse blocks with dense storage, each point's offset is
+        // found once per layout, not looked up at every assembly.
+        if let MatrixStorage::SparseBlock(m) = out {
+            if let Some(layout) = m.block_layout() {
+                if scratch
+                    .offsets
+                    .as_ref()
+                    .is_none_or(|(l, _)| !Arc::ptr_eq(l, layout))
+                {
+                    scratch.offsets = m.dense_offsets(at).map(|o| (Arc::clone(layout), o));
+                }
+                if let Some((_, offsets)) = &scratch.offsets {
+                    self.assemble(u, p, t, JacScatter::Offsets(m, offsets));
+                    return;
+                }
+            }
+        }
         self.assemble(u, p, t, JacScatter::Indexed(out, at));
     }
     fn ft(&self, out: &mut [T], u: &[T], p: &[f64], t: f64) {
