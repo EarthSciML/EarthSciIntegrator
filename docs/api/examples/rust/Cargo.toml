@@ -10,9 +10,9 @@ publish = false
 # A workspace of its own, so cargo never looks for one further up the tree.
 [workspace]
 
-# Match the EarthSciAST revision in rust/Cargo.toml for D265.
+# Match the EarthSciAST revision in rust/Cargo.toml for the filled cell-lane API.
 [patch.crates-io]
-earthsci-ast = { git = "https://github.com/EarthSciML/EarthSciAST.git", rev = "5a5135d05db88c32f84a4e01a816edbe0fbcf06a" }
+earthsci-ast = { git = "https://github.com/EarthSciML/EarthSciAST.git", rev = "aa0e4a10c86b3d6a2d6ba5c7c064c4f1a83dba7c" }
 
 [dependencies]
 earthsci-integrator = { path = "../../../../rust/earthsci-integrator" }

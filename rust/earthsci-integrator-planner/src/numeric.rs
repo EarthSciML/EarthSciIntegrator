@@ -9,10 +9,10 @@ use earthsci_ast::operator_refs::{has_reference, reference_node, Frame, Operator
 use earthsci_ast::provider::{DataProvider, ProviderError};
 use earthsci_ast::{
     esm_problem, rhs_program, CellWorkspace, Compiler, Expr, ForcingSet, ProblemInput,
-    ProblemOptions, RhsProgram, RhsWorkspace,
+    ProblemOptions, RhsProgram, RhsWorkspace, TileBlock,
 };
 use earthsci_astdiff::{JacEntry, RIdx};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -654,7 +654,12 @@ type CellRuns = Arc<[(usize, usize, usize)]>;
 struct CellReads {
     sets: Vec<String>,
     by_cell: Mutex<HashMap<Vec<i32>, Option<CellRuns>>>,
+    /// Bounds common to all mapped cell reads, or `None` for a layout
+    /// that requires staging the whole read map.
+    lane_bounds: OnceLock<Option<Vec<(i64, i64)>>>,
 }
+
+const RECENT_LANE_PLANS: usize = 4;
 
 #[cfg(not(test))]
 type CellRunHasher = std::collections::hash_map::RandomState;
@@ -669,9 +674,9 @@ pub struct CellScratch {
     /// The runs of the cells this caller evaluated, taken from `reads`
     /// once each.
     runs: HashMap<Vec<i32>, Option<CellRuns>, CellRunHasher>,
-    /// Per list of cells this caller evaluated, how its lane buffers are
-    /// filled; `None` when they are staged through `u` instead.
-    lane_plans: HashMap<Vec<i32>, Option<Arc<LanePlan>>, CellRunHasher>,
+    /// Recent lists, most recently used first. Each plan can span the
+    /// domain, so keep only a few as relaxation masks change.
+    lane_plans: VecDeque<(Vec<i32>, Option<Arc<LanePlan>>)>,
     u: Vec<f64>,
     p: Vec<f64>,
     du: Vec<f64>,
@@ -1001,6 +1006,7 @@ impl Program {
             reads: Arc::new(CellReads {
                 sets: sets.to_vec(),
                 by_cell: Mutex::new(HashMap::new()),
+                lane_bounds: OnceLock::new(),
             }),
         })
     }
@@ -1025,19 +1031,7 @@ impl Program {
         let mut by_off: Vec<(usize, usize, usize)> = entries.to_vec();
         by_off.sort_by_key(|&(_, off, _)| off);
         let mut slots = Vec::new();
-        for b in &self.prog.layout().u {
-            let len = b.len();
-            if len == 0 {
-                continue;
-            }
-            // Only blocks the entries touch.
-            let first = by_off.partition_point(|&(_, off, n)| off + n <= b.base);
-            if by_off
-                .get(first)
-                .is_none_or(|&(_, off, _)| off >= b.base + len)
-            {
-                continue;
-            }
+        for b in self.cell_run_blocks(&by_off) {
             if self.blocks.get(&b.name).map(|r| r.0) != Some(b.base) {
                 return None;
             }
@@ -1104,6 +1098,46 @@ impl Program {
         Some(runs)
     }
 
+    /// The layout blocks touched by entries sorted by program offset.
+    fn cell_run_blocks<'a>(
+        &'a self,
+        by_off: &'a [(usize, usize, usize)],
+    ) -> impl Iterator<Item = &'a TileBlock> {
+        self.prog.layout().u.iter().filter(move |b| {
+            let len = b.len();
+            let first = by_off.partition_point(|&(_, off, n)| off + n <= b.base);
+            len != 0
+                && by_off
+                    .get(first)
+                    .is_some_and(|&(_, off, _)| off < b.base + len)
+        })
+    }
+
+    /// The same layout and storage restrictions as `cell_runs`, without
+    /// gathering a cell's slots or coalescing them into staged copy runs.
+    fn lane_bounds(&self, sets: &[String]) -> Option<Vec<(i64, i64)>> {
+        let mut by_off = self.read_map.clone();
+        by_off.sort_by_key(|&(_, off, _)| off);
+        let mut bounds = vec![(i64::MIN, i64::MAX); sets.len()];
+        for b in self.cell_run_blocks(&by_off) {
+            if self.blocks.get(&b.name).map(|r| r.0) != Some(b.base) {
+                return None;
+            }
+            let axes: Option<Vec<_>> = sets
+                .iter()
+                .map(|set| b.sets.iter().position(|axis| axis == set))
+                .collect();
+            if let Some(axes) = axes {
+                for ((lo, hi), axis) in bounds.iter_mut().zip(axes) {
+                    let (start, end) = b.storage[axis];
+                    *lo = (*lo).max(start);
+                    *hi = (*hi).min(end);
+                }
+            }
+        }
+        Some(bounds)
+    }
+
     /// The buffers of one caller of [`Program::eval_cells_with`] for the
     /// cell program `cp` of this program.
     pub fn cell_scratch(&self, cp: &CellProgram) -> CellScratch {
@@ -1113,7 +1147,7 @@ impl Program {
             ws: cp.compiled.new_workspace(),
             reads: Arc::clone(&cp.reads),
             runs: HashMap::default(),
-            lane_plans: HashMap::default(),
+            lane_plans: VecDeque::new(),
             u: vec![0.0; n],
             p: vec![0.0; self.p.len()],
             du: vec![0.0; n],
@@ -1197,31 +1231,43 @@ impl Program {
     }
 
     /// How `s`'s cell program fills its lane buffers at `cells` straight
-    /// from the caller's state, found at the list's first call: `None` when
+    /// from the caller's state, reused for recent lists: `None` when
     /// the program reads every cell's state whole (see [`Self::cell_runs`])
     /// or reads read-only inputs, which are staged through `s.u` instead.
     fn lane_plan(&self, s: &mut CellScratch, cells: &[i32]) -> Option<Arc<LanePlan>> {
-        if let Some(plan) = s.lane_plans.get(cells) {
-            return plan.clone();
+        if let Some(i) = s.lane_plans.iter().position(|(key, _)| key == cells) {
+            let entry = s.lane_plans.remove(i).expect("cached lane plan");
+            let plan = entry.1.clone();
+            s.lane_plans.push_front(entry);
+            return plan;
         }
         let plan = self.build_lane_plan(s, cells).map(Arc::new);
-        s.lane_plans.insert(cells.to_vec(), plan.clone());
+        if s.lane_plans.len() == RECENT_LANE_PLANS {
+            s.lane_plans.pop_back();
+        }
+        s.lane_plans.push_front((cells.to_vec(), plan.clone()));
         plan
     }
 
-    fn build_lane_plan(&self, s: &mut CellScratch, cells: &[i32]) -> Option<LanePlan> {
+    fn build_lane_plan(&self, s: &CellScratch, cells: &[i32]) -> Option<LanePlan> {
         let d = s.reads.sets.len();
         if d == 0 || cells.is_empty() {
             return None;
         }
         // Where `fill_cells` would copy every read whole, stage as it does.
-        if cells
-            .chunks_exact(d)
-            .any(|cell| self.runs_at(s, cell).is_none())
-        {
+        let bounds = s
+            .reads
+            .lane_bounds
+            .get_or_init(|| self.lane_bounds(&s.reads.sets))
+            .as_ref()?;
+        if cells.chunks_exact(d).any(|cell| {
+            cell.iter()
+                .zip(bounds)
+                .any(|(&c, &(lo, hi))| !(lo..=hi).contains(&i64::from(c)))
+        }) {
             return None;
         }
-        let cp = Arc::clone(&s.cp);
+        let cp = &s.cp;
         let read_of = self.read_of.get_or_init(|| {
             let mut of = vec![u32::MAX; self.prog.n_states()];
             for &(start, off, len) in &self.read_map {
@@ -2502,32 +2548,41 @@ mod tests {
         assert!(sets.default_bufs[s].is_none());
     }
 
-    #[test]
-    fn warm_cell_scratch_reuses_its_runs() {
+    fn cell_test_program() -> Program {
         let doc = serde_json::json!({
             "esm": "2.4.0", "metadata": {"name": "cell-runs"},
-            "index_sets": {"cell": {"kind": "interval", "size": 2}},
+            "index_sets": {"cell": {"kind": "interval", "size": 5}},
             "models": {"M": {
                 "variables": {"x": {"type": "unknown", "shape": ["cell"], "default": 0.0}},
                 "equations": [{"lhs": {"op": "D", "args": ["x"], "wrt": "t"}, "rhs": "x"}]
             }}
         });
-        let dofs = Dofs::from_shapes([("M.x".into(), vec![2])]);
-        let prog = Program::new(&doc, (0.0, 1.0), &dofs).unwrap();
+        let dofs = Dofs::from_shapes([("M.x".into(), vec![5])]);
+        Program::new(&doc, (0.0, 1.0), &dofs).unwrap()
+    }
+
+    #[test]
+    fn warm_cell_scratch_reuses_its_runs() {
+        let prog = cell_test_program();
         let cell = prog.cell_program(&["cell".into()], 1).unwrap();
         let mut scratch = prog.cell_scratch(&cell);
         let forcing = prog.forcing_set(&Forcing::empty()).unwrap();
         let eval = |scratch: &mut CellScratch, x: [f64; 2]| {
-            prog.eval_cells_with(
-                scratch,
-                |i| x[i],
-                |_| unreachable!(),
-                0.0,
-                &forcing,
-                &[2],
-                |du| du[1],
-            )
-            .unwrap()
+            prog.fill_cells(scratch, |i| x[i], |_| unreachable!(), &[], &[2]);
+            scratch
+                .cp
+                .eval_cells_into(
+                    &scratch.u,
+                    &[],
+                    &scratch.p,
+                    0.0,
+                    &forcing,
+                    &[2],
+                    &mut scratch.du,
+                    &mut scratch.ws,
+                )
+                .unwrap();
+            scratch.du[1]
         };
         assert_eq!(eval(&mut scratch, [2.0, 3.0]), 3.0);
         assert!(cell
@@ -2537,15 +2592,80 @@ mod tests {
             .unwrap()
             .remove(&[2][..])
             .is_some());
-        // A warm call looks its cells up once: the list's lane plan (the
-        // per-cell runs it was built from are not looked up again).
-        let hashes = |s: &CellScratch| {
-            s.runs.hasher().hashes.load(Relaxed) + s.lane_plans.hasher().hashes.load(Relaxed)
-        };
-        let before = hashes(&scratch);
+        let before = scratch.runs.hasher().hashes.load(Relaxed);
         assert_eq!(eval(&mut scratch, [5.0, 7.0]), 7.0);
-        assert_eq!(hashes(&scratch) - before, 1);
+        assert_eq!(scratch.runs.hasher().hashes.load(Relaxed) - before, 1);
         assert!(cell.reads.by_cell.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn direct_cell_fill_matches_staging_across_batches() {
+        let prog = cell_test_program();
+        let cell = prog.cell_program(&["cell".into()], 2).unwrap();
+        let forcing = prog.forcing_set(&Forcing::empty()).unwrap();
+        let mut direct = prog.cell_scratch(&cell);
+        let mut staged = prog.cell_scratch(&cell);
+        let cells = [5, 2, 4, 1, 3];
+        let selected = |du: &[f64]| cells.map(|c| du[c as usize - 1].to_bits());
+        let mut first_plan = None;
+        for values in [[21.0, 31.0], [22.0, 32.0]] {
+            let x = [1.0, 2.0, 3.0, 4.0, 5.0];
+            let extra = [(prog.block_range("M.x").unwrap().0 + 1, &values[..])];
+            let actual = prog
+                .eval_cells_with_extra(
+                    &mut direct,
+                    |i| x[i],
+                    |_| unreachable!(),
+                    0.0,
+                    &forcing,
+                    &extra,
+                    &cells,
+                    selected,
+                )
+                .unwrap();
+            let plan = direct.lane_plans[0].1.as_ref().expect("direct lane plan");
+            assert_eq!(plan.batches.len(), 3);
+            assert_eq!(plan.batches[2].cells, 4..5);
+            assert!(direct.runs.is_empty());
+            if let Some(first) = &first_plan {
+                assert!(Arc::ptr_eq(first, plan));
+            } else {
+                assert!(cell.reads.by_cell.lock().unwrap().is_empty());
+                first_plan = Some(Arc::clone(plan));
+            }
+
+            prog.fill_cells(&mut staged, |i| x[i], |_| unreachable!(), &extra, &cells);
+            staged
+                .cp
+                .eval_cells_into(
+                    &staged.u,
+                    &[],
+                    &staged.p,
+                    0.0,
+                    &forcing,
+                    &cells,
+                    &mut staged.du,
+                    &mut staged.ws,
+                )
+                .unwrap();
+            assert_eq!(actual, selected(&staged.du));
+        }
+    }
+
+    #[test]
+    fn lane_plans_evict_old_relaxation_masks() {
+        let prog = cell_test_program();
+        let cell = prog.cell_program(&["cell".into()], 2).unwrap();
+        let mut scratch = prog.cell_scratch(&cell);
+        let first = [2, 3, 4, 5];
+        let old = Arc::downgrade(&prog.lane_plan(&mut scratch, &first).unwrap());
+        for skipped in 2..=5 {
+            let cells: Vec<_> = (1..=5).filter(|&c| c != skipped).collect();
+            assert!(prog.lane_plan(&mut scratch, &cells).is_some());
+        }
+        assert_eq!(scratch.lane_plans.len(), RECENT_LANE_PLANS);
+        assert!(old.upgrade().is_none());
+        assert!(prog.lane_plan(&mut scratch, &first).is_some());
     }
 
     #[test]
