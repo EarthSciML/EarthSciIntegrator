@@ -6477,8 +6477,20 @@ impl PlannedFrozen {
         let observeds = if gslots.is_some() {
             // Keep the original state and output layout, including the zero
             // derivatives of model states, when selecting the frozen terms.
+            // Its invariant states too (D266): one the selection did not
+            // write would be an input of the cut program, which an
+            // evaluation at cells does not fill.
+            let mut writes: Vec<String> = lf.states.keys().cloned().collect();
+            if let Some(inv) = invariant {
+                writes.extend(
+                    inv.names
+                        .iter()
+                        .filter(|n| resid.prog.block_range(n).is_some())
+                        .cloned(),
+                );
+            }
             let selection = RhsSelection {
-                writes: Some(lf.states.keys().cloned().collect()),
+                writes: Some(writes),
                 terms: Some(vec![TermOrigin::Component {
                     component: FROZEN_MODEL.into(),
                 }]),
