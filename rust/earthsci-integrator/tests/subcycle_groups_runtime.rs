@@ -1489,12 +1489,13 @@ fn lockstep_nodes_match_groups_alone() {
         );
         let alone = alone.unwrap_or_else(|e| panic!("{case}: {e}"));
         if case.ends_with("_invariant") {
-            // D251 leaves observeds inline in grouped solves even with the pass enabled.
+            // D266: a grouped solve reads its invariant observeds too, and
+            // the lanes below give the bits of the groups run alone.
             let dir = scratch(&["nodes", case, "alone"]);
             let plan: Value =
                 serde_json::from_slice(&std::fs::read(dir.join("plan.json")).unwrap()).unwrap();
             assert!(
-                plan["operators"]["salt"].get("invariant").is_none(),
+                plan["operators"]["salt"].get("invariant").is_some(),
                 "{case}"
             );
         }

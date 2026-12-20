@@ -12,22 +12,15 @@
 //! that from the definitions alone, and moves definitions whole, as the
 //! pass of kept observeds does (§6.12), whose helpers it uses.
 
-use crate::kept::{definitions, frontier, rewrite};
+use crate::kept::{definitions, frontier};
 use crate::model::{defined_observed, differentiated, ModelInfo};
 use crate::operator_refs::for_each_read_string;
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The invariant document's kind in `derived` (§7.7); its path is
 /// `derived/<operator>.invariant.esm`.
 pub const INVARIANT_KIND: &str = "invariant";
-
-/// The data source a document's invariant observeds name (§6.13).
-pub const INVARIANT_SOURCE: &str = "esm_integrator_invariant";
-
-/// The URL template of the invariant data source's stub (§6.13), which,
-/// like §6.3's, begins with `{` and so resolves to no path.
-pub const INVARIANT_STUB_URL: &str = "{esm_integrator_invariant}";
 
 /// The run config's switch of the pass (spec/run-config.md §7.6).
 pub const SWITCH: &str = "/passes/solve_invariants";
@@ -46,30 +39,44 @@ pub fn enabled(run_config: &Value) -> bool {
     run_config.pointer(SWITCH) == Some(&Value::Bool(true)) && run_config.get("adjoint").is_none()
 }
 
-/// The algebraic operators the pass applies to (§6.13): those `solve`
-/// nodes of the resolved schedule `schedule` name outside grouped
-/// subcycles and which have no grouped or coupled use. Records the
-/// parameters named by their `scale_param` recovery actions.
-pub fn solved_operators(schedule: &Value) -> BTreeMap<String, BTreeSet<String>> {
+/// A solved operator (§6.13): the parameters its solves' `scale_param`
+/// recovery actions name, and the `group` sets of every grouped subcycle
+/// one of its `solve` nodes lies in.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct Solved {
+    pub scaled: BTreeSet<String>,
+    pub group: BTreeSet<String>,
+}
+
+/// The algebraic operators the pass applies to (§6.13, D266): those `solve`
+/// nodes of the resolved schedule `schedule` name and which have no
+/// coupled use, with what [`Solved`] records. A solve inside a subcycle
+/// with `group` or `tolerance` is solved as any other; the group's sets
+/// restrict its invariant observeds ([`local_to_groups`]).
+pub fn solved_operators(schedule: &Value) -> BTreeMap<String, Solved> {
     fn walk(
         v: &Value,
-        solved: &mut BTreeMap<String, BTreeSet<String>>,
+        solved: &mut BTreeMap<String, Solved>,
         excluded: &mut BTreeSet<String>,
-        grouped: bool,
+        group: &BTreeSet<String>,
     ) {
         match v {
             Value::Object(m) => {
-                let grouped = grouped
-                    || (m.contains_key("subcycle")
-                        && (m.contains_key("group") || m.contains_key("tolerance")));
+                let mut group = group.clone();
+                if m.contains_key("subcycle") {
+                    group.extend(
+                        m.get("group")
+                            .and_then(Value::as_array)
+                            .into_iter()
+                            .flatten()
+                            .filter_map(Value::as_str)
+                            .map(str::to_string),
+                    );
+                }
                 if let Some(op) = m.get("solve").and_then(Value::as_str) {
-                    // Readers can reach other groups, and each forcing slot holds a full grid.
-                    if grouped {
-                        excluded.insert(op.to_string());
-                    } else {
-                        let scaled = solved.entry(op.to_string()).or_default();
-                        scale_params(m.get("method").unwrap_or(&Value::Null), scaled);
-                    }
+                    let s = solved.entry(op.to_string()).or_default();
+                    scale_params(m.get("method").unwrap_or(&Value::Null), &mut s.scaled);
+                    s.group.extend(group.iter().cloned());
                 }
                 if let Some(c) = m.get("coupled") {
                     match c {
@@ -83,10 +90,10 @@ pub fn solved_operators(schedule: &Value) -> BTreeMap<String, BTreeSet<String>> 
                     }
                 }
                 for x in m.values() {
-                    walk(x, solved, excluded, grouped);
+                    walk(x, solved, excluded, &group);
                 }
             }
-            Value::Array(a) => a.iter().for_each(|x| walk(x, solved, excluded, grouped)),
+            Value::Array(a) => a.iter().for_each(|x| walk(x, solved, excluded, group)),
             _ => {}
         }
     }
@@ -106,9 +113,52 @@ pub fn solved_operators(schedule: &Value) -> BTreeMap<String, BTreeSet<String>> 
     }
     let mut solved = BTreeMap::new();
     let mut excluded = BTreeSet::new();
-    walk(schedule, &mut solved, &mut excluded, false);
+    walk(schedule, &mut solved, &mut excluded, &BTreeSet::new());
     solved.retain(|op, _| !excluded.contains(op));
     solved
+}
+
+/// The candidates of `candidates` whose definitions read no state at
+/// another element along a set of `group` (§6.13, D266): from the structure
+/// of the invariant document of all of them (§5.2.2), a row `FrozenEval.
+/// frozen_m` reading a column that holds a group set at an index that is
+/// not the row's own index on that set (shifted, fixed or contracted, or a
+/// set the row lacks) leaves out the `m`-th candidate. A definition read
+/// through another observed's shows in the reader's row as well.
+pub fn local_to_groups(
+    info: &ModelInfo,
+    op: &str,
+    candidates: &BTreeSet<String>,
+    group: &BTreeSet<String>,
+) -> Result<BTreeSet<String>, String> {
+    if group.is_empty() || candidates.is_empty() {
+        return Ok(candidates.clone());
+    }
+    let names: Vec<&String> = candidates.iter().collect();
+    let doc = invariant_document(info, op, candidates);
+    let entries = crate::astdiff::document_structure(doc)?;
+    let mut out = candidates.clone();
+    for en in &entries {
+        let b = crate::astdiff::structure_entry(en);
+        if b.argument {
+            continue;
+        }
+        let Some(m) = b
+            .row
+            .strip_prefix(&format!("{}.", crate::derived::FROZEN_COMPONENT))
+            .and_then(|r| r.strip_prefix("frozen_"))
+            .and_then(|k| k.parse::<usize>().ok())
+            .filter(|&k| k >= 1 && k <= names.len())
+        else {
+            continue;
+        };
+        let row_shape = crate::algebraic::observed_shape(info, names[m - 1]);
+        let col_shape = info.shapes.get(&b.col).cloned().unwrap_or_default();
+        if crate::groups::reads_other_element(&b, &row_shape, &col_shape, group) {
+            out.remove(names[m - 1]);
+        }
+    }
+    Ok(out)
 }
 
 /// The observeds of the flattened model that hold one value over an
@@ -225,13 +275,6 @@ pub fn apply(
             continue;
         }
         let doc: Value = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
-        if doc
-            .get("data_sources")
-            .and_then(Value::as_object)
-            .is_some_and(|d| d.contains_key(INVARIANT_SOURCE))
-        {
-            return Ok(None);
-        }
         let f = frontier(&doc, candidates);
         if !f.is_empty() {
             parsed.push((i, doc, f));
@@ -260,24 +303,14 @@ pub fn apply(
     if used.is_empty() {
         return Ok(None);
     }
-    let shapes: BTreeMap<String, Value> = used
-        .iter()
-        .map(|o| {
-            let d = crate::algebraic::frozen_declaration(info, o);
-            (o.clone(), d.get("shape").cloned().unwrap_or(json!([])))
-        })
-        .collect();
+    // D266: each reader declares its frontier observeds as states with the
+    // zero right-hand side, set at every evaluation, as handed values are
+    // (§6.14).
     for (i, mut doc, f) in parsed {
         if f.is_empty() {
             continue;
         }
-        rewrite(
-            info,
-            &mut doc,
-            &f,
-            &shapes,
-            (INVARIANT_SOURCE, INVARIANT_STUB_URL),
-        )?;
+        crate::handed::rewrite(info, &mut doc, &f)?;
         *docs[i].1 = crate::derived::to_bytes(&doc);
     }
     let doc = invariant_document(info, op, &used);

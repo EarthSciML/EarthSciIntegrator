@@ -10,7 +10,7 @@ import JSON
 using Test
 @isdefined(REPO) || include("paths.jl")
 
-@testset "solve-invariant observeds (D251)" begin
+@testset "solve-invariant observeds (D251, D266)" begin
     MP = EarthSciIntegrator
     faq(expr) = Dict("op" => "faq", "output_idx" => ["i"], "args" => Any[], "ranges" => Dict("i" => Dict("from" => "k")), "expr" => expr)
     ix(x) = Dict("op" => "index", "args" => Any[x, "i"])
@@ -129,9 +129,120 @@ using Test
         cfg = config(Dict("newton" => Dict()))
         seq = cfg["schedule"]["sequence"]
         seq[2] = Dict("subcycle" => seq[2], "group" => ["k"], "limits" => [Dict("max" => 0.25)])
-        (k, run, n), (_, baseline, _) = both(cfg, grouped)
-        @test k === nothing && n == 0
+        # D266: q's definition reads its own cell, so it is invariant; its
+        # reader reads another cell, so the invariant document is evaluated
+        # over the whole domain.
+        (k, run, n), (_, baseline, n0) = both(cfg, grouped)
+        @test k == ["Box.q"] && n > 0 && n0 == 0
         @test !isempty(roots(run)) && roots(run) == roots(baseline)
+        @test run.outputs == baseline.outputs
+    end
+
+    @testset "a definition reading another cell is not invariant in a group (D266)" begin
+        other = deepcopy(model)
+        other["models"]["Box"]["equations"][2] =
+            Dict("lhs" => "q", "rhs" => faq(op("*", op("exp", op("index", "x", 1)), ix("x"), "c")))
+        method = Dict("newton" => Dict(), "converged" => Dict("residual" => 1.0e-13), "maxiter" => 50)
+        (k, run, _), (_, baseline, _) = both(config(method), other)
+        @test k == ["Box.q", "Box.s"] && run.outputs == baseline.outputs
+        cfg = config(method)
+        seq = cfg["schedule"]["sequence"]
+        seq[2] = Dict("subcycle" => seq[2], "group" => ["k"], "limits" => [Dict("max" => 0.25)])
+        (k, run, _), (_, baseline, _) = both(cfg, other)
+        @test k == ["Box.s"] && run.outputs == baseline.outputs
+    end
+
+    @testset "toy_subcycle_groups with invariant observeds (D266)" begin
+        cell(e) = Dict("op" => "faq", "output_idx" => ["i"], "args" => Any[], "ranges" => Dict("i" => Dict("from" => "cell")), "expr" => e)
+        toy = JSON.parsefile(joinpath(CONF, "toys", "subcycle_groups.esm"))
+        box = toy["models"]["Box"]
+        box["variables"]["r"] = Dict("type" => "unknown", "shape" => ["cell"])
+        box["equations"][1]["lhs"]["expr"]["args"][2] = ix("r")
+        push!(box["equations"], Dict("lhs" => "r", "rhs" => cell(op("*", ix("c"), op("+", 1.0, op("*", 0.01, "t"))))))
+        for case in ("limits", "tolerance")
+            cfg = JSON.parsefile(joinpath(CONF, "plans", "fixtures", "toy_subcycle_groups", "$case.run.json"))
+            delete!(cfg, "description")
+            cfg["model"] = "model.esm"
+            (k, run, n), (_, baseline, _) = both(cfg, toy; operator = "alg")
+            @test k == ["Box.r"]
+            @test n > 0
+            @test run.outputs == baseline.outputs
+            @test run.u == baseline.u
+        end
+    end
+
+    @testset "regime_jump with a grouped tolerance solve (D266)" begin
+        cell(e) = Dict("op" => "faq", "output_idx" => ["i"], "args" => Any[], "ranges" => Dict("i" => Dict("from" => "cell")), "expr" => e)
+        toy = JSON.parsefile(joinpath(CONF, "toys", "regime_jump.esm"))
+        box = toy["models"]["Box"]
+        box["variables"]["y"] = Dict("type" => "unknown", "shape" => ["cell"], "default" => 0.5)
+        box["variables"]["ky"] = Dict("type" => "unknown", "shape" => ["cell"])
+        push!(box["equations"], Dict("lhs" => "ky", "rhs" => cell(op("*", ix("k"), op("+", 1.0, op("*", 0.01, "t"))))))
+        push!(box["equations"], Dict("lhs" => cell(op("-", op("+", ix("y"), op("^", ix("y"), 3)), ix("ky"))), "rhs" => 0.0))
+        cfg = Dict(
+            "esm_integrator" => "0.1.0", "model" => "model.esm",
+            "operators" => Dict(
+                "dyn" => Dict("select" => Dict("variables" => ["Box.x", "Box.z"])),
+                "alg" => Dict("select" => Dict("variables" => ["Box.y"])),
+                "expel" => Dict("map" => Dict("Box.z" => "Box.z_kept")),
+            ),
+            "step" => Dict("dt" => 4),
+            "schedule" => Dict(
+                "sequence" => Any[
+                    Dict(
+                        "id" => "trials",
+                        "subcycle" => Dict(
+                            "sequence" => Any[
+                                Dict(
+                                    "id" => "y_solve", "solve" => "alg", "unknowns" => ["Box.y"],
+                                    "method" => Dict("newton" => Dict(), "converged" => Dict("residual" => 1.0e-12), "maxiter" => 50)
+                                ),
+                                Dict("leaf" => "dyn", "alg" => "ROS2", "dt" => "step", "linsolve" => "dense_lu", "control" => Dict("dt_scope" => "global")),
+                                Dict("map" => "expel"),
+                            ]
+                        ),
+                        "group" => ["cell"], "after" => "y_solve", "limits" => [Dict("max" => 1.0)], "resolution" => "none",
+                        "tolerance" => Dict("reltol" => 1.0e-4, "abstol" => 1.0e-8, "hold" => ["Box.poor"], "locate" => ["Box.poor"]),
+                    ),
+                ]
+            )
+        )
+        (k, run, n), (_, baseline, _) = both(cfg, toy; operator = "alg")
+        @test k == ["Box.ky"]
+        @test n > 0
+        @test run.outputs == baseline.outputs
+        @test run.u == baseline.u
+    end
+
+    @testset "a plan with the former invariant source is refused (D266)" begin
+        mktempdir() do dir
+            write(joinpath(dir, "model.esm"), JSON.json(model))
+            cfg = config(Dict("newton" => Dict(), "converged" => Dict("residual" => 1.0e-13), "maxiter" => 50))
+            cfg["passes"] = Dict("solve_invariants" => true)
+            write(joinpath(dir, "case.run.json"), JSON.json(cfg))
+            out = joinpath(dir, "plan")
+            MP.write_plan(MP.plan(joinpath(dir, "case.run.json")), out)
+            MP.plan_problem(out; model = joinpath(dir, "model.esm"))
+            # The residual as D251's planner wrote it, its hash the plan's.
+            rel = "derived/eq.residual.esm"
+            doc = JSON.parsefile(joinpath(out, rel))
+            doc["data_sources"] = Dict(
+                "esm_integrator_invariant" => Dict("kind" => "static", "source" => Dict("url_template" => "{esm_integrator_invariant}"))
+            )
+            bytes = JSON.json(doc)
+            write(joinpath(out, rel), bytes)
+            pj = JSON.parsefile(joinpath(out, "plan.json"))
+            pj["derived"][rel]["sha256"] = bytes2hex(MP.sha256(bytes))
+            write(joinpath(out, "plan.json"), JSON.json(pj))
+            err = try
+                MP.plan_problem(out; model = joinpath(dir, "model.esm"))
+                nothing
+            catch e
+                e
+            end
+            @test err isa MP.ConfigError
+            @test occursin("older planner", sprint(showerror, err)) && occursin("planned again", sprint(showerror, err))
+        end
     end
 
     @testset "frozen replay of an invariant bound" begin

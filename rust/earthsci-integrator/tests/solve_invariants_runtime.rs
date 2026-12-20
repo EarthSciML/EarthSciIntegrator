@@ -78,6 +78,17 @@ fn both_with(
     config: &Value,
     data: &DataOptions,
 ) -> Vec<(Value, ForwardRun<f64>, usize)> {
+    both_of(name, model, config, data, "eq")
+}
+
+/// [`both_with`], each plan's operator `op` entry.
+fn both_of(
+    name: &str,
+    model: &Value,
+    config: &Value,
+    data: &DataOptions,
+    op: &str,
+) -> Vec<(Value, ForwardRun<f64>, usize)> {
     [true, false]
         .iter()
         .map(|&on| {
@@ -109,7 +120,7 @@ fn both_with(
                 .forward_with_history(&spec.u0(), &spec.problem.p)
                 .unwrap_or_else(|e| panic!("{name}: forward: {e}"));
             let n = invariant_evaluations(&spec.problem.operators);
-            (pj["operators"]["eq"].clone(), run, n)
+            (pj["operators"][op].clone(), run, n)
         })
         .collect()
 }
@@ -146,6 +157,9 @@ fn newton_reads_invariant_observeds() {
 }
 
 /// Every group reads q from the first cell, which the subcycle never writes.
+/// q's definition reads its own cell alone, so it is invariant (D266); its
+/// reader reads another cell, so the invariant document is evaluated over
+/// the whole domain, and the bits are the plan's without the pass.
 #[test]
 fn grouped_solve_reads_another_cells_observed() {
     let mut m = model();
@@ -159,8 +173,10 @@ fn grouped_solve_reads_another_cells_observed() {
         "subcycle": solve, "group": ["k"], "limits": [{"max": 0.25}]
     });
     let runs = both("grouped_nonlocal", &m, &cfg);
-    assert!(runs[0].0.get("invariant").is_none());
-    assert_eq!(runs[0].2, 0);
+    assert_eq!(runs[0].0["invariant"], json!(["Box.q"]));
+    assert!(runs[0].2 > 0);
+    assert_eq!(runs[1].2, 0);
+    assert_eq!(runs[0].1.outputs, runs[1].1.outputs);
     assert_eq!(runs[0].1.final_state(), runs[1].1.final_state());
     let zs: Vec<_> = runs[0]
         .1
@@ -174,6 +190,168 @@ fn grouped_solve_reads_another_cells_observed() {
         .take(3)
         .collect();
     assert_eq!(zs, vec![(0.1_f64 * 0.875).exp() * 1.25; 3]);
+}
+
+/// The rule of D266: an observed whose definition reads another cell along
+/// a set of the group is not invariant for a solve in that group: `q`
+/// reads `x` at the first cell. Without the group it is; both give the
+/// plan's bits without the pass.
+#[test]
+fn a_definition_reading_another_cell_is_not_invariant_in_a_group() {
+    let mut m = model();
+    m["models"]["Box"]["equations"][1] = json!({
+        "lhs": "q",
+        "rhs": faq(json!({"op": "*", "args": [
+            {"op": "exp", "args": [{"op": "index", "args": ["x", 1]}]}, ix("x"), "c"]}))
+    });
+    let method = json!({"newton": {}, "converged": {"residual": 1e-13}, "maxiter": 50});
+    let plain = both("rule_plain", &m, &config(method.clone()));
+    assert_eq!(plain[0].0["invariant"], json!(["Box.q", "Box.s"]));
+    assert_eq!(plain[0].1.outputs, plain[1].1.outputs);
+    let mut cfg = config(method);
+    let solve = cfg["schedule"]["sequence"][1].take();
+    cfg["schedule"]["sequence"][1] = json!({
+        "subcycle": solve, "group": ["k"], "limits": [{"max": 0.25}]
+    });
+    let grouped = both("rule_grouped", &m, &cfg);
+    assert_eq!(grouped[0].0["invariant"], json!(["Box.s"]));
+    assert_eq!(grouped[0].1.outputs, grouped[1].1.outputs);
+}
+
+/// `toy_subcycle_groups` (spec/toy-problems.md), its residual reading an
+/// observed of its own cell (of a parameter and `t`: one that read a state
+/// would put the residual in that state's operator's selection), under
+/// limits and under a tolerance: the solve
+/// in each group reads its invariant observed, evaluated at the group's
+/// cells once per invocation, and the bits are the plan's without the
+/// pass (D266).
+#[test]
+fn toy_subcycle_groups_with_invariant_observeds() {
+    let toys = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/conformance");
+    let mut m: Value =
+        serde_json::from_slice(&std::fs::read(toys.join("toys/subcycle_groups.esm")).unwrap())
+            .unwrap();
+    let b = &mut m["models"]["Box"];
+    b["variables"]["r"] = json!({"type": "unknown", "shape": ["cell"]});
+    b["equations"][0]["lhs"]["expr"]["args"][1] = ix("r");
+    b["equations"].as_array_mut().unwrap().push(json!({
+        "lhs": "r",
+        "rhs": {"op": "faq", "output_idx": ["i"], "args": [], "ranges": {"i": {"from": "cell"}},
+                "expr": {"op": "*", "args": [ix("c"),
+                    {"op": "+", "args": [1.0, {"op": "*", "args": [0.01, "t"]}]}]}}
+    }));
+    for case in ["limits", "tolerance"] {
+        let mut rc: Value = serde_json::from_slice(
+            &std::fs::read(toys.join(format!(
+                "plans/fixtures/toy_subcycle_groups/{case}.run.json"
+            )))
+            .unwrap(),
+        )
+        .unwrap();
+        rc.as_object_mut().unwrap().remove("description");
+        let runs = both_of(
+            &format!("toy_subcycle_groups_{case}"),
+            &m,
+            &rc,
+            &DataOptions::default(),
+            "alg",
+        );
+        assert_eq!(runs[0].0["invariant"], json!(["Box.r"]), "{case}");
+        assert!(runs[0].2 > 0, "{case}");
+        assert_eq!(runs[0].1.outputs, runs[1].1.outputs, "{case}");
+        assert_eq!(runs[0].1.final_state(), runs[1].1.final_state(), "{case}");
+    }
+}
+
+/// `regime_jump` (spec/toy-problems.md) with a solve leading its grouped
+/// subcycle with a tolerance, whose residual reads an observed of its own
+/// cell: the bits are the plan's without the pass (D266).
+#[test]
+fn regime_jump_with_a_grouped_tolerance_solve() {
+    let toys = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/conformance/toys");
+    let mut m: Value =
+        serde_json::from_slice(&std::fs::read(toys.join("regime_jump.esm")).unwrap()).unwrap();
+    let b = &mut m["models"]["Box"];
+    b["variables"]["y"] = json!({"type": "unknown", "shape": ["cell"], "default": 0.5});
+    b["variables"]["ky"] = json!({"type": "unknown", "shape": ["cell"]});
+    let cell = |e: Value| json!({"op": "faq", "output_idx": ["i"], "args": [], "ranges": {"i": {"from": "cell"}}, "expr": e});
+    let eqs = b["equations"].as_array_mut().unwrap();
+    eqs.push(
+        json!({"lhs": "ky", "rhs": cell(json!({"op": "*", "args": [ix("k"),
+        {"op": "+", "args": [1.0, {"op": "*", "args": [0.01, "t"]}]}]}))}),
+    );
+    eqs.push(json!({
+        "lhs": cell(json!({"op": "-", "args": [
+            {"op": "+", "args": [ix("y"), {"op": "^", "args": [ix("y"), 3]}]}, ix("ky")]})),
+        "rhs": 0.0
+    }));
+    let rc = json!({
+        "esm_integrator": "0.1.0",
+        "operators": {
+            "dyn": {"select": {"variables": ["Box.x", "Box.z"]}},
+            "alg": {"select": {"variables": ["Box.y"]}},
+            "expel": {"map": {"Box.z": "Box.z_kept"}}
+        },
+        "step": {"dt": 4},
+        "schedule": {"sequence": [{
+            "id": "trials",
+            "subcycle": {"sequence": [
+                {"id": "y_solve", "solve": "alg", "unknowns": ["Box.y"],
+                 "method": {"newton": {}, "converged": {"residual": 1e-12}, "maxiter": 50}},
+                {"leaf": "dyn", "alg": "ROS2", "dt": "step", "linsolve": "dense_lu",
+                 "control": {"dt_scope": "global"}},
+                {"map": "expel"}
+            ]},
+            "group": ["cell"],
+            "after": "y_solve",
+            "limits": [{"max": 1.0}],
+            "resolution": "none",
+            "tolerance": {"reltol": 1e-4, "abstol": 1e-8, "hold": ["Box.poor"], "locate": ["Box.poor"]}
+        }]}
+    });
+    let runs = both_of("regime_jump", &m, &rc, &DataOptions::default(), "alg");
+    assert_eq!(runs[0].0["invariant"], json!(["Box.ky"]));
+    assert!(runs[0].2 > 0);
+    assert_eq!(runs[0].1.outputs, runs[1].1.outputs);
+    assert_eq!(runs[0].1.final_state(), runs[1].1.final_state());
+}
+
+/// D266: a plan whose readers read their invariant observeds from the data
+/// source of D251's plans was written by an older planner; it is refused
+/// at load, never run with the values unfilled.
+#[test]
+fn a_plan_with_the_former_invariant_source_is_refused() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("solve_invariants_runtime")
+        .join("former_source");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("model.esm"), serde_json::to_vec(&model()).unwrap()).unwrap();
+    let mut rc = config(json!({"newton": {}, "converged": {"residual": 1e-13}, "maxiter": 50}));
+    rc["model"] = json!("model.esm");
+    rc["passes"] = json!({"solve_invariants": true});
+    std::fs::write(dir.join("case.run.json"), serde_json::to_vec(&rc).unwrap()).unwrap();
+    plan(
+        &dir.join("case.run.json"),
+        &Options::default(),
+        &AstDiffBands,
+    )
+    .and_then(|p| p.write(&dir.join("plan")))
+    .unwrap();
+    load_plan_with::<f64>(&dir.join("plan"), &DataOptions::default()).unwrap();
+    let path = dir.join("plan/derived/eq.residual.esm");
+    let mut doc: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    doc["data_sources"] = json!({"esm_integrator_invariant": {
+        "kind": "static", "source": {"url_template": "{esm_integrator_invariant}"}}});
+    std::fs::write(&path, serde_json::to_vec(&doc).unwrap()).unwrap();
+    let err = load_plan_with::<f64>(&dir.join("plan"), &DataOptions::default())
+        .err()
+        .expect("a plan of an older planner is refused")
+        .to_string();
+    assert!(
+        err.contains("older planner") && err.contains("planned again"),
+        "{err}"
+    );
 }
 
 /// The bounds evaluated during frozen replay read the perturbed held state.

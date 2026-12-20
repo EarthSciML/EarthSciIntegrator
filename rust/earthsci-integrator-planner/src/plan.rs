@@ -2933,7 +2933,7 @@ fn solve_invariants(planned: &mut Planned) -> std::result::Result<(), String> {
         BTreeSet::new()
     };
     let solved = crate::invariant::solved_operators(&planned.resolved_schedule);
-    for (name, scaled) in &solved {
+    for (name, solved) in &solved {
         let Some(op) = planned.operators.get(name).filter(|o| o.is_algebraic()) else {
             continue;
         };
@@ -2941,8 +2941,16 @@ fn solve_invariants(planned: &mut Planned) -> std::result::Result<(), String> {
             continue;
         };
         let unknowns: BTreeSet<String> = op.writes.iter().cloned().collect();
+        let candidates = crate::invariant::invariant_observeds(
+            &planned.model,
+            &unknowns,
+            &solved.scaled,
+            &params,
+        );
+        // D266: inside a grouped subcycle, only observeds read at their own
+        // group's elements.
         let candidates =
-            crate::invariant::invariant_observeds(&planned.model, &unknowns, scaled, &params);
+            crate::invariant::local_to_groups(&planned.model, name, &candidates, &solved.group)?;
         let mut docs: Vec<(&str, &mut Vec<u8>)> = vec![(d.rhs_kind, &mut d.rhs)];
         for (kind, bytes) in d.extra.iter_mut() {
             docs.push((kind, bytes));

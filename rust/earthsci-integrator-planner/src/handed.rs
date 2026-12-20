@@ -941,7 +941,11 @@ fn handed_document(info: &ModelInfo, seq: &str, from: usize, names: &BTreeSet<St
 /// the zero right-hand side at the place of the first, then every observed
 /// that no equation reaches any more removed with its definitions and the
 /// `operators` blocks written again.
-fn rewrite(info: &ModelInfo, doc: &mut Value, names: &BTreeSet<String>) -> Result<(), String> {
+pub(crate) fn rewrite(
+    info: &ModelInfo,
+    doc: &mut Value,
+    names: &BTreeSet<String>,
+) -> Result<(), String> {
     let models = doc.get_mut("models").ok_or("a document without models")?;
     for q in names {
         let decl = declaration_mut(models, q).ok_or_else(|| format!("no declaration of {q}"))?;

@@ -7,6 +7,8 @@
 
 use earthsci_integrator::planned::load_plan;
 use earthsci_integrator::schedule::RunSpec;
+#[cfg(feature = "xla")]
+use earthsci_integrator::{forcing::DataOptions, planned::load_plan_with};
 use earthsci_integrator_planner::astdiff::AstDiffBands;
 use earthsci_integrator_planner::{plan, Options};
 use serde_json::{json, Value};
@@ -364,4 +366,53 @@ fn copy_dir(from: &Path, to: &Path) {
             std::fs::copy(&p, to.join(e.file_name())).unwrap();
         }
     }
+}
+
+/// Handed values are states the runtime fills at each evaluation of a
+/// reader; the per-document XLA compiler (DataOptions::compiler) takes the
+/// state as its input, so the plan with the pass runs under it and gives
+/// the native run's outputs (bit for bit with XLA:CPU restricted to AVX,
+/// `XLA_FLAGS=--xla_cpu_max_isa=AVX`; otherwise within 1e-11, as XLA:CPU
+/// contracts into fused multiply-adds), as the plan without the pass does.
+#[cfg(feature = "xla")]
+#[test]
+fn xla_compiler_reads_handed_values() {
+    let data = DataOptions {
+        compiler: Some(earthsci_ast::Compiler::Xla),
+        ..Default::default()
+    };
+    let run = |dir: &Path, data: &DataOptions| {
+        let lp = load_plan_with::<f64>(dir, data).unwrap_or_else(|e| panic!("load: {e}"));
+        let spec =
+            RunSpec::<f64>::with_problem(lp.problem, &lp.run_config, lp.tspan, None).unwrap();
+        spec.forward(&spec.u0(), &spec.problem.p).unwrap().outputs
+    };
+    let on = planned("xla_on", &run_config("handed"));
+    let off = planned("xla_off", &run_config("unhanded"));
+    assert!(plan_json(&on).get("handed").is_some());
+    let native = run(&on, &DataOptions::default());
+    let (xon, xoff) = (run(&on, &data), run(&off, &data));
+    assert!(native.len() > 1);
+    let strict = std::env::var("XLA_FLAGS").is_ok_and(|f| {
+        f.split_whitespace()
+            .any(|a| a == "--xla_cpu_max_isa=AVX" || a.starts_with("--xla_cpu_max_isa=SSE"))
+    });
+    for other in [&xon, &xoff] {
+        assert_eq!(native.len(), other.len());
+        for ((tr, xr), (ta, xa)) in native.iter().zip(other) {
+            assert_eq!(tr.to_bits(), ta.to_bits());
+            for (x, y) in xr.iter().zip(xa) {
+                if strict {
+                    assert_eq!(x.to_bits(), y.to_bits(), "{x} {y}");
+                } else {
+                    assert!(
+                        (x - y).abs() <= 1e-11 * x.abs().max(y.abs()).max(1.0),
+                        "{x} {y}"
+                    );
+                }
+            }
+        }
+    }
+    // The pass changes no bit under XLA either.
+    assert_eq!(xon, xoff);
 }
