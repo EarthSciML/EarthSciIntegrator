@@ -263,6 +263,51 @@ fn toy_subcycle_groups_with_invariant_observeds() {
     }
 }
 
+/// The crash the chem column met with the pass on (D266). A relaxation
+/// whose frozen residual gives its residual (D245) takes its frozen
+/// observeds alone from a program cut from the residual down to them; with
+/// `relax.group`, a pass after some block has stopped evaluates that
+/// program at the cells of the blocks still taking passes (D190), and a
+/// snap there evaluates it again for the capacity and stop observeds. Here
+/// the snap observed `Salt.small` reads the invariant observed `Salt.Kt`,
+/// which nothing else the cut keeps reads; cell 3 stops on pass 4 and cell
+/// 2, which starts with 80% of its total as solid, snaps later. The cut
+/// program must hold `Salt.Kt` as a state the runtime fills, not as an
+/// input that an evaluation at cells has no values for ("`aux` does not
+/// fit the program" before the fix).
+#[test]
+fn a_snap_at_cells_reads_an_invariant_observed_through_the_cut() {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/conformance/plans/fixtures/box_relax");
+    let mut m: Value =
+        serde_json::from_slice(&std::fs::read(fixture.join("model.esm")).unwrap()).unwrap();
+    let cell = |e: Value| json!({"op": "faq", "output_idx": ["i"], "args": [], "ranges": {"i": {"from": "cell"}}, "expr": e});
+    let salt = &mut m["models"]["Salt"];
+    salt["variables"]["E0"]["default"] = json!([0.0, 0.8, 0.0]);
+    salt["variables"]["Kt"] = json!({"type": "unknown", "shape": ["cell"]});
+    // `small`'s "under 1% of the total" reads Kt = T (1 + 0.001 t).
+    let under = &mut salt["equations"][4]["rhs"]["expr"]["args"][0]["args"][2]["args"][1];
+    assert_eq!(under["args"][1], json!({"op": "index", "args": ["T", "i"]}));
+    under["args"][1] = json!({"op": "index", "args": ["Kt", "i"]});
+    salt["equations"].as_array_mut().unwrap().push(
+        json!({"lhs": "Kt", "rhs": cell(json!({"op": "*", "args": [
+        {"op": "index", "args": ["T", "i"]},
+        {"op": "+", "args": [1.0, {"op": "*", "args": [0.001, "t"]}]}]}))}),
+    );
+    let mut rc: Value =
+        serde_json::from_slice(&std::fs::read(fixture.join("relax.run.json")).unwrap()).unwrap();
+    rc.as_object_mut().unwrap().remove("description");
+    rc["schedule"]["method"]["relax"]["group"] = json!(["cell"]);
+    let runs = both_of("snap_at_cells", &m, &rc, &DataOptions::default(), "salt");
+    assert_eq!(runs[0].0["invariant"], json!(["Salt.Kt"]));
+    assert_eq!(runs[0].0["frozen_gives_residual"], json!(true));
+    assert!(runs[0].2 > 0);
+    // Cell 2 snapped to its lower bound.
+    assert_eq!(runs[0].1.final_state()[1], 0.0);
+    assert_eq!(runs[0].1.outputs, runs[1].1.outputs);
+    assert_eq!(runs[0].1.final_state(), runs[1].1.final_state());
+}
+
 /// `regime_jump` (spec/toy-problems.md) with a solve leading its grouped
 /// subcycle with a tolerance, whose residual reads an observed of its own
 /// cell: the bits are the plan's without the pass (D266).
@@ -371,9 +416,11 @@ fn relax_at_cells_reads_invariant_observeds() {
     let salt = &mut m["models"]["Salt"];
     salt["variables"]["Kt"] = json!({"type": "unknown", "shape": ["cell"]});
     salt["equations"][1]["rhs"]["expr"]["args"][1] = json!({"op": "index", "args": ["Kt", "i"]});
-    salt["equations"].as_array_mut().unwrap().push(json!({"lhs": "Kt", "rhs": cell(json!({"op": "*", "args": [
+    salt["equations"].as_array_mut().unwrap().push(
+        json!({"lhs": "Kt", "rhs": cell(json!({"op": "*", "args": [
         {"op": "index", "args": ["K", "i"]},
-        {"op": "+", "args": [1.0, {"op": "*", "args": [0.001, "t"]}]}]}))}));
+        {"op": "+", "args": [1.0, {"op": "*", "args": [0.001, "t"]}]}]}))}),
+    );
     let mut rc: Value =
         serde_json::from_slice(&std::fs::read(fixture.join("relax.run.json")).unwrap()).unwrap();
     rc.as_object_mut().unwrap().remove("description");
