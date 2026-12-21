@@ -497,8 +497,9 @@ end
             @test ForwardDiff.value(value) ≈ -2k rtol = 1.0e-12
             @test sw === SW.op_switching(op)
             @test sw.rhs.d.threads == op.rhs.threads == expected_threads
-            @test sw.jac.d.threads == sw.time.d.threads == 1
-            @test sw.g.threads == 1
+            # Every whole-domain document takes the plan's worker budget.
+            @test sw.jac.d.threads == sw.time.d.threads == expected_threads
+            @test sw.g.threads == expected_threads
         end
     end
 

@@ -2469,8 +2469,9 @@ Jacobian source is checked at setup and native compilation is deferred until
 first use. Set `eager_jacobians = true` to validate native Jacobian builds
 during setup. `cache`, a dictionary, reuses eagerly built documents across
 plans with the same effective worker budget. `threads` bounds the workers of
-full-domain RHS workspaces when EarthSciAST supports threaded workspaces.
-Otherwise the effective budget is one.
+every whole-domain document workspace (the right-hand side, Jacobian,
+time-derivative, switching and adjoint-product documents) when EarthSciAST
+supports threaded workspaces. Otherwise the effective budget is one.
 
 A plan with `forcing` reads data (§8.4): its model, at `model` (default: its
 `inputs.model.path` relative to `dir`) and checked against the plan's hash,
@@ -2523,7 +2524,7 @@ function plan_problem(
     )
     threads >= 1 || throw(ConfigError("threads = $threads: at least one executor thread"))
     builds = PassBuilds(passes)
-    rhs_workers = hasmethod(EarthSciAST.rhs_workspace, Tuple{EarthSciAST.RhsProgram, Int}) ?
+    doc_workers = hasmethod(EarthSciAST.rhs_workspace, Tuple{EarthSciAST.RhsProgram, Int}) ?
         Int(min(threads, Threads.nthreads())) : 1
     VersionNumber(plan["esm_integrator"]) == SPEC_VERSION ||
         throw(ConfigError("plan is for spec $(plan["esm_integrator"]); this implementation implements $SPEC_VERSION"))
@@ -2610,7 +2611,7 @@ function plan_problem(
     # Each derived document or observeds-only selection is built once (§8.1).
     function build_doc(op, kind, observeds_only)
         path, h, bytes = checked_path(op, kind)
-        workers = kind == "rhs" ? rhs_workers : 1
+        workers = doc_workers
         entry = get(plan["operators"], op, nothing)
         observeds_only = observeds_only ||
             (kind == "frozen_residual" && get(entry, "frozen_gives_residual", false) === true && haskey(entry, "forcing"))
@@ -2747,7 +2748,7 @@ function plan_problem(
                 return nothing
             end
             # Built now, from the document the check loaded.
-            return docs[(n, kind, false)] = build_plan_document(path, n, tspan; builds, parsed, arrays = slots)
+            return docs[(n, kind, false)] = build_plan_document(path, n, tspan; builds, parsed, arrays = slots, threads = doc_workers)
         end
         return doc(n, kind)
     end
@@ -2994,7 +2995,7 @@ function plan_problem(
                 x = with_shifts(JSON.parse(source), mine; reductions = true)
                 x === nothing && return :plain
                 raw = with_plan_document_error(joinpath(dir, "derived/$n.$kind.esm"), n) do
-                    build_plan_document(joinpath(dir, "derived/$n.$kind.esm"), n, tspan; builds, json = JSON.json(x), arrays = slots)
+                    build_plan_document(joinpath(dir, "derived/$n.$kind.esm"), n, tspan; builds, json = JSON.json(x), arrays = slots, threads = doc_workers)
                 end
                 P = kind == "vjp" ? param_product(n, kind, entry, L, pnames, (_, _) -> raw) : hvp_product(n, kind, entry, L, pnames, (_, _) -> raw)
                 shifts = NTuple{3, Int}[
@@ -3016,7 +3017,7 @@ function plan_problem(
         return DeferredBuild{SwitchingDocs}() do
             with_plan_inputs(kv, store, invs) do
                 json = JSON.parse(rhs_src)
-                g = bj(switching_document(json, mine), "rhs")
+                g = bj(switching_document(json, mine), "rhs"; threads = r.threads)
                 gsites = NTuple{3, Int}[(sites[k][2], first_slot(g, cell1(function_name(k), s)), site_cells(s)) for (k, s) in mine]
                 srhs = shifted(json, "rhs", r)
                 jac_kind = restricted ? "split_jacobian" : "jacobian"
@@ -3072,7 +3073,7 @@ function plan_problem(
         jac_path = j === nothing ? "" : j.path
         if haskey(deferred, n)
             jac_path, src = deferred[n]
-            j = deferred_document(jac_path, src, n, tspan, L, pnames, builds)
+            j = deferred_document(jac_path, src, n, tspan, L, pnames, builds, doc_workers)
         end
         restricted = endswith(jac_path, ".split_jacobian.esm")
         # Use the current operator's parse for switching and for its column
@@ -3701,11 +3702,11 @@ function deferable_jacobian(flat, r, bands)
     return true
 end
 
-function deferred_document(path, src, name, tspan, layout, pnames, builds::PassBuilds)
+function deferred_document(path, src, name, tspan, layout, pnames, builds::PassBuilds, threads::Int = 1)
     kv, store, invs = current_kept(), current_store(), current_invariant_docs()
     return DeferredBuild{PlanDocument}() do
         with_plan_inputs(kv, store, invs) do
-            bind_document(build_plan_document(path, name, tspan; builds, json = src), layout, pnames, name)
+            bind_document(build_plan_document(path, name, tspan; builds, json = src, threads), layout, pnames, name)
         end
     end
 end

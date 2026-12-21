@@ -394,6 +394,12 @@ end
         @test serial.threads == 1
         @test parallel.threads == expected_threads
         @test (serial.pool === parallel.pool) == (expected_threads == 1)
+        # The Jacobian's workspaces take the same budget as the right-hand side's.
+        function jac_threads(pp)
+            j = pp.prob.operators["decay"].jac
+            return (j isa EarthSciIntegrator.DeferredBuild ? EarthSciIntegrator.resolve(j) : j).threads
+        end
+        @test jac_threads(plan_problem(plandir; cache, threads = 2)) == expected_threads
         @test_throws ConfigError plan_problem(plandir; threads = 0)
         # Two callers holding workspaces at once get their own auxiliary
         # buffers, as well as their slot buffers.
