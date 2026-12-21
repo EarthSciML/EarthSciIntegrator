@@ -126,6 +126,7 @@ const M4_RESEACT_TSPAN = (82500.0, 83400.0)
         )
     )
     @test run.retcode == "Success"
+    @test any(cp -> cp.t == 82800.0, @view run.checkpoints[2:(end - 1)])
     case = Dict{String, Any}("id" => "m4.reseact_mini.adjoint_params")
     grad = gradient(run)
     check_dot_product(case, run, Dict("rtol" => 1.0e-12), grad)
@@ -166,6 +167,7 @@ end
         )
     )
     @test run.retcode == "Success"
+    @test any(cp -> cp.t == 82800.0, @view run.checkpoints[2:(end - 1)])
     @test sort(run.wrt_p) == sort(vcat(findfirst(==("Mini.e0"), run.prob.pnames), findfirst(==("Mini.k0"), run.prob.pnames), fieldidx))
     grad = gradient(run)
     _, _, p̄ = grad
