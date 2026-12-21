@@ -168,6 +168,16 @@ end
     @test s.ops == rebound.ops == [SumOpLinear(), SumOpT()]
 end
 
+@testset "OperatorSum only takes ownership when requested" begin
+    ops = Any[SumOpT()]
+    copied = OperatorSum(ops)
+    rebound = OperatorSum(ops, copied.forms_p)
+    owned = OperatorSum(ops, copied.forms_p, Val(:owned))
+    @test owned.ops === ops
+    ops[1] = SumOpLinear()
+    @test copied.ops == rebound.ops == [SumOpT()]
+end
+
 @testset "OperatorSum skips calls an operator need not provide" begin
     s = OperatorSum([SumOpT(), SumOpLinear()])
     u, ν = [2.0], [3.0]

@@ -993,7 +993,7 @@ state slots are zero. Use the model parameters `p` and the forcing set
 `fs` (the program's default set when `nothing`), then call `f(du)` on
 the program's output in its own slot order and return what `f` returns.
 """
-function evaluate(f, d::PlanDocument, u, p, t, fs = nothing, shifts = (); at_cells = true, model_to_layout = nothing)
+function evaluate(f, d::PlanDocument, u, p, t, fs = nothing, shifts = (); at_cells = true, model_to_layout = nothing, remap = nothing)
     if !(eltype(u) <: Float64 && eltype(p) <: Float64)
         # Dual numbers (forward sensitivities, M4): the problem's own `f!`.
         d.held === nothing || throw(
@@ -1011,18 +1011,20 @@ function evaluate(f, d::PlanDocument, u, p, t, fs = nothing, shifts = (); at_cel
             end
             fs = fill_array_inputs(d.array_inputs, fs === nothing ? EarthSciAST.default_forcing_set(d.prog) : fs, map(primal, p))
         end
-        return evaluate_generic(f, d, u, p, t, fs, shifts)
+        remap === nothing && return evaluate_generic(f, d, u, p, t, fs, shifts)
+        return evaluate_generic(du -> f(du[remap]), d, u, p, t, fs, shifts)
     end
     _check_f64(u, p)
     # A group of a subcycle (D196) evaluates a document only at its
     # cells (spec/methods.md §18.5), when the document has a cell program.
-    gc = at_cells ? group_cell_program(d.prog) : nothing
+    gc = at_cells ? group_cell_program(d) : nothing
     profiled = _profile_document_start()
     w = _acquire(d)
     try
         U, P = w.U, w.P
         # An evaluation at cells leaves the output of no whole-domain one.
         gc === nothing || (w.valid = false)
+        cell_slots = nothing
         if gc === nothing
             fill!(U, 0.0)
             layout = model_to_layout === nothing ? eachindex(d.perm) : model_to_layout
@@ -1032,7 +1034,8 @@ function evaluate(f, d::PlanDocument, u, p, t, fs = nothing, shifts = (); at_cel
         else
             # Only the slots the cell program reads at the group's cell, as
             # the whole fill would set them (D196).
-            _fill_cell_slots!(U, u, group_cell_slots(gc, d, model_to_layout)::Vector{Tuple{Int, Int}})
+            cell_slots = group_cell_slots(gc, d, model_to_layout)::Vector{Tuple{Int, Int}}
+            _fill_cell_slots!(U, u, cell_slots)
         end
         @inbounds for j in eachindex(d.pidx)
             P[j] = p[d.pidx[j]]
@@ -1043,8 +1046,12 @@ function evaluate(f, d::PlanDocument, u, p, t, fs = nothing, shifts = (); at_cel
             vals = current_held(h)
             vals === nothing &&
                 error("$(basename(d.path)): its held inputs were not evaluated at the start of a step (spec/plan.md §5.4.1)")
-            for (sl, v) in zip(slots, vals)
-                isempty(sl) || (U[sl] .= v)
+            if cell_slots === nothing
+                for (sl, v) in zip(slots, vals)
+                    isempty(sl) || (U[sl] .= v)
+                end
+            else
+                _fill_cell_held!(U, cell_slots, slots, vals)
             end
         end
         # §6.14: a reader's handed states from the open spans' values.
@@ -1055,8 +1062,12 @@ function evaluate(f, d::PlanDocument, u, p, t, fs = nothing, shifts = (); at_cel
                 fill_handed!(U, d, cell_read_blocks(d, gc.sets), gc.cells, axes(gc.cells, 2))
             end
         end
-        for (slot, at, n) in shifts, c in 0:(n - 1)
-            U[slot + c] = get(p, at + c, 0.0)
+        if cell_slots === nothing
+            for (slot, at, n) in shifts, c in 0:(n - 1)
+                U[slot + c] = get(p, at + c, 0.0)
+            end
+        else
+            _fill_cell_shifts!(U, cell_slots, p, shifts)
         end
         set = with_array_inputs(d.array_inputs, fs === nothing ? w.fs : fs, p)
         if gc === nothing
@@ -1068,7 +1079,11 @@ function evaluate(f, d::PlanDocument, u, p, t, fs = nothing, shifts = (); at_cel
         else
             group_cells_rhs!(gc, w.du, U, w.aux, P, Float64(t), set)
         end
-        return f(w.du)
+        remap === nothing && return f(w.du)
+        gc === nothing && return f(w.du[remap])
+        # The shifted document's build checks the remap. Skip the view's
+        # whole-domain bounds scan so only the callback's indices are read.
+        return f(@inbounds view(w.du, remap))
     finally
         _release(d, w)
         _profile_document_stop(profiled, d.path, gc === nothing ? :domain : :cells, gc === nothing ? 0 : size(gc.cells, 2))
@@ -1082,6 +1097,35 @@ function _fill_cell_slots!(U, u, slots::Vector{Tuple{Int, Int}})
         U[s] = i == 0 ? 0.0 : u[i]
     end
     return U
+end
+
+# The group slots are sorted by whole-domain slot. Find the part that lies
+# in a held state or a shift block without scanning the whole field.
+function cell_slots_in(slots, lo, hi)
+    i = searchsortedfirst(slots, (lo, 0))
+    j = searchsortedlast(slots, (hi, typemax(Int)))
+    return @inbounds view(slots, i:j)
+end
+
+function _fill_cell_held!(U, cell_slots, slots, vals)
+    for (sl, v) in zip(slots, vals)
+        isempty(sl) && continue
+        Base.Broadcast.check_broadcast_axes(axes(sl), v)
+        lo = first(sl)
+        for (s, _) in cell_slots_in(cell_slots, lo, last(sl))
+            U[s] = length(v) == 1 ? v[1] : v[s - lo + 1]
+        end
+    end
+    return nothing
+end
+
+function _fill_cell_shifts!(U, cell_slots, p, shifts)
+    for (slot, at, n) in shifts
+        for (s, _) in cell_slots_in(cell_slots, slot, slot + n - 1)
+            U[s] = get(p, at + (s - slot), 0.0)
+        end
+    end
+    return nothing
 end
 
 """
@@ -1570,6 +1614,7 @@ _doc_forcing(op, d, ref, t) = op.forcing === nothing ? nothing : forcing_set_for
 `:time`) at `(u, p, t)`, in that plan document's slot order: the shifted
 document, with its shift states from `p` (0 past its end), when `p` carries
 shifts (spec/methods.md §16.2), the plan document otherwise.
+The callback may read the output only for the duration of the call.
 """
 function evaluate_kind(f, op, kind::Symbol, u, p, t)
     sw = length(p) > op.nparams ? op_switching(op) : nothing
@@ -1578,9 +1623,7 @@ function evaluate_kind(f, op, kind::Symbol, u, p, t)
         if sd !== nothing
             d = sd.d
             fs = _doc_forcing(op, d, getfield(sw, Symbol(kind, :_fs)), t)
-            return evaluate(d, u, p, t, fs, sd.shifts) do du
-                f(du[sd.remap])
-            end
+            return evaluate(f, d, u, p, t, fs, sd.shifts; remap = sd.remap)
         end
     end
     d, ref = kind === :rhs ? (op.rhs, op.rhs_fs) : kind === :jac ? (op.jac, op.jac_fs) : (op.time, op.time_fs)
@@ -1591,8 +1634,8 @@ end
 function switching_cells(sw::SwitchingDocs)
     gc = get(task_local_storage(), :esi_group_cells, nothing)
     gc === nothing && return nothing
-    group_cell_program(sw.g.prog) === nothing && return nothing
-    all(sd -> sd === nothing || group_cell_program(sd.d.prog) !== nothing, (sw.rhs, sw.jac, sw.time)) || return nothing
+    group_cell_program(sw.g) === nothing && return nothing
+    all(sd -> sd === nothing || group_cell_program(sd.d) !== nothing, (sw.rhs, sw.jac, sw.time)) || return nothing
     return gc
 end
 

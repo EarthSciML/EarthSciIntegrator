@@ -473,27 +473,33 @@ GroupCells(programs::CellPrograms, cells::Matrix{Int32}) =
     GroupCells(programs, cells, IdDict{Any, Union{Nothing, GroupCellProgram}}())
 
 """
-    group_cell_program(prog) -> Union{Nothing, GroupCellProgram}
+    group_cell_program(d::PlanDocument) -> Union{Nothing, GroupCellProgram}
 
 Inside a group's run ([`GroupedSubcycleNode`](@ref)), the cell program of
-`prog` over the group sets at the group's cell, or `nothing`: outside a
-group, or for a program with no cell program over the sets (a rule that
-reads another cell along a set, a state the program writes that lacks a set,
-or a state with a repeated group set). Those programs are evaluated over
-the whole domain.
+the program of document `d` over the group sets at the group's cell, or
+`nothing`: outside a group, or for a program with no cell program over the
+sets (a rule that reads another cell along a set, a state the program writes
+that lacks a set, or a state with a repeated group set). Those programs are
+evaluated over the whole domain.
+
+The programs are kept by the document's workspace pool, which a document
+holds one to one with its program (the copies [`_with`](@ref) makes share
+both). Keyed by the program itself, every lookup hashed it, and hashing an
+immutable program walks all it holds (15 to 20 µs a lookup on the chemistry
+column, at every evaluation at a group's cells).
 """
-function group_cell_program(prog)::Union{Nothing, GroupCellProgram}
+function group_cell_program(d::PlanDocument)::Union{Nothing, GroupCellProgram}
     gc = get(task_local_storage(), :esi_group_cells, nothing)
     (gc === nothing || !isdefined(EarthSciAST, :cell_program)) && return nothing
-    return _group_cell_program(gc::GroupCells, prog)
+    return _group_cell_program(gc::GroupCells, d.prog, d.pool)
 end
 
-function _group_cell_program(gc::GroupCells, prog)
-    cached = get(gc.memo, prog, missing)
+function _group_cell_program(gc::GroupCells, prog, key)
+    cached = get(gc.memo, key, missing)
     cached === missing || return cached
     cps = gc.programs
     shared = lock(cps.lock) do
-        get!(cps.progs, prog) do
+        get!(cps.progs, key) do
             # EarthSciAST's cell copy keeps one stride per group set and
             # would read or write the wrong slot if that set repeats.
             repeats_cell_set(EarthSciAST.tile_layout(prog), cps.sets) && return nothing
@@ -510,7 +516,7 @@ function _group_cell_program(gc::GroupCells, prog)
     end
     out = shared === nothing ? nothing :
         GroupCellProgram(shared, cps.sets, gc.cells, Tuple{Vector{Int}, Union{Nothing, Vector{Int}}, Vector{Tuple{Int, Int}}}[])
-    gc.memo[prog] = out
+    gc.memo[key] = out
     return out
 end
 
@@ -642,6 +648,7 @@ function group_cell_slots(gc::GroupCellProgram, d::PlanDocument, model_to_layout
             push!(slots, (s, canonical[s]))
         end
     end
+    sort!(slots)
     push!(gc.slots, (perm, model_to_layout, slots))
     return slots
 end

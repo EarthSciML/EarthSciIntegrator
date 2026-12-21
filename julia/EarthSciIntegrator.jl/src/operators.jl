@@ -801,7 +801,10 @@ struct OperatorSum
     end
     # The same operators bound afresh (`with_background`) form the same cotangents.
     function OperatorSum(ops::Union{Tuple, AbstractVector}, forms_p::NamedTuple)
-        return new(copyto!(Vector{Any}(undef, length(ops)), ops), forms_p)
+        return OperatorSum(copyto!(Vector{Any}(undef, length(ops)), ops), forms_p, Val(:owned))
+    end
+    function OperatorSum(ops::Vector{Any}, forms_p::NamedTuple, ::Val{:owned})
+        return new(ops, forms_p)
     end
 end
 
