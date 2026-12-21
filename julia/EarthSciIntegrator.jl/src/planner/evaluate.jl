@@ -289,8 +289,18 @@ function default_array(flat::EarthSciAST.FlattenedSystem, n::AbstractString)
 end
 
 """Whether an `ic` equation reads a fed parameter directly or through explicit assignments."""
-function ic_reads(flat::EarthSciAST.FlattenedSystem, fed)
-    (isempty(fed) || isempty(flat.field_ics)) && return false
+ic_reads(flat::EarthSciAST.FlattenedSystem, fed) = !isempty(fed) && any_ic_read(in(fed), flat)
+
+"""The names an `ic` equation reads, directly or through explicit assignments."""
+function ic_read_names(flat::EarthSciAST.FlattenedSystem)
+    seen = Set{String}()
+    any_ic_read(Returns(false), flat, seen)
+    return seen
+end
+
+function any_ic_read(predicate, flat::EarthSciAST.FlattenedSystem, seen = nothing)
+    isempty(flat.field_ics) && return false
+    seen === nothing && (seen = Set{String}())
     # Derived documents can declare an assigned field as an unknown until
     # EarthSciAST builds the program. Follow its equation in either case.
     defs = Dict{String, Vector{ASTExpr}}()
@@ -298,7 +308,6 @@ function ic_reads(flat::EarthSciAST.FlattenedSystem, fed)
         n = defined_name(eq.lhs)
         n === nothing || push!(get!(defs, n, ASTExpr[]), eq.rhs)
     end
-    seen = Set{String}()
     stack = String[]
     for (_, e) in flat.field_ics
         append!(stack, EarthSciAST.free_variables(e))
@@ -307,7 +316,7 @@ function ic_reads(flat::EarthSciAST.FlattenedSystem, fed)
         n = pop!(stack)
         n in seen && continue
         push!(seen, n)
-        n in fed && return true
+        predicate(n) && return true
         for r in get(defs, n, ASTExpr[])
             append!(stack, EarthSciAST.free_variables(r))
         end
