@@ -73,12 +73,12 @@ struct HandedRuntime
     enter::Dict{String, Vector{Int}}
     leave::Dict{String, Vector{Int}}
     member::Dict{String, Vector{Int}}
-    # Each span's readers' programs: in a group the handed document is
+    # Each span's reader documents: in a group the handed document is
     # evaluated at the group's cells only when each has a cell program, and
     # over the whole domain otherwise, so that a reader evaluated over the
     # whole domain (one reading another cell) finds its values there; at
     # the group's cells the two are the same bits (spec/methods.md §18.5).
-    readers::Vector{Vector{Any}}
+    readers::Vector{Vector{PlanDocument}}
 end
 
 """The sequence node `id` of the schedule below `n`, or `nothing`."""
@@ -137,12 +137,12 @@ function handed_open!(h::HandedRuntime, key, u, p, t, pre)
 end
 
 """Read only the slots written by a group's producer, with offsets relative to each frozen output block."""
-function handed_values(F, u, p, t)
+function handed_values(F, u, p, t, fs = nothing)
     d = F.observeds
-    gc = group_cell_program(d.prog)
-    gc === nothing && return frozen_values(F, u, p, t)
+    gc = group_cell_program(d)
+    gc === nothing && return frozen_values(F, u, p, t, fs)
     blocks = cell_read_blocks(d, gc.sets)
-    return evaluate_frozen(F, u, p, t) do du
+    return evaluate_frozen(F, u, p, t, fs) do du
         map(F.fdofs) do ds
             isempty(ds) && return Tuple{Int, Float64}[]
             base = d.perm[first(ds)]
@@ -219,21 +219,70 @@ function with_handed(d::PlanDocument, states, opname)
     return _with(d; handed = slots)
 end
 
-"""The handed states' values of `d` into `U` (§6.14); an error when a span is not open, or when it was evaluated at a group's cells and `d` is not (`at_cells`)."""
-function fill_handed!(U, d, at_cells::Bool)
+"""
+`d` reading the invariant observeds of `inv` it declares as states
+(spec/plan.md §6.13, D269): each one's slots, which [`evaluate`](@ref) fills
+from the values of the solve the task is in. `d` unchanged when it declares
+none.
+"""
+function with_invariant_states(d::PlanDocument, inv)
+    states = Any[]
+    for (idx, q) in enumerate(inv.names)
+        r = block_slots(d.slots, q)
+        r === nothing || push!(states, (inv, idx, collect(r)))
+    end
+    isempty(states) && return d
+    any(r -> r.pool === d.pool, inv.readers) || push!(inv.readers, d)
+    return _with(d; handed = d.handed === nothing ? states : vcat(d.handed, states))
+end
+
+"""The values of the solve the task is in of the invariant observeds of `inv` (§6.13), or an error."""
+function invariant_values(inv, path)
+    scope = get(task_local_storage(), :esi_invariant_values, nothing)
+    vals = scope === nothing ? nothing : get(scope, inv, nothing)
+    vals === nothing &&
+        error("$(basename(path)): it reads the invariant observeds of operator $(inv.op) outside a solve (spec/plan.md §6.13)")
+    return vals
+end
+
+"""
+The handed states' values of `d` into `U` (§6.14), and its invariant states'
+(§6.13); an error when a span is not open or no solve is, or when the values
+were evaluated at a group's cells and `d` is not. When evaluating at
+cells, copy only the slots the cell program reads there.
+"""
+function fill_handed!(U, d, blocks = nothing, cells = nothing, act = nothing)
     s = handed_store()
     for (key, idx, sl) in d.handed
-        vals = get(s.spans, key, nothing)
-        vals === nothing &&
-            error("$(basename(d.path)): its handed-on values were not evaluated at the entry of their span (spec/plan.md §6.14)")
+        vals = if key isa Integer
+            v = get(s.spans, key, nothing)
+            v === nothing &&
+                error("$(basename(d.path)): its handed-on values were not evaluated at the entry of their span (spec/plan.md §6.14)")
+            v
+        else
+            invariant_values(key, d.path)
+        end
         if vals isa HandedCellValues
-            at_cells ||
+            cells !== nothing ||
                 error("$(basename(d.path)): its handed-on values were evaluated at a group's cells, and it is evaluated over the whole domain (spec/plan.md §6.14)")
             for (offset, value) in vals[idx]
                 U[first(sl) + offset] = value
             end
-        else
+        elseif blocks === nothing
             U[sl] .= vals[idx]
+        else
+            base = first(sl)
+            b = findfirst(b -> b.base == base, blocks)
+            b === nothing && continue
+            block = blocks[b]
+            field = vals[idx]
+            for c in act
+                shift = cell_read_shift(block, cells, c)
+                for offset in block.slots
+                    slot = offset + shift
+                    U[slot] = field[slot - base + 1]
+                end
+            end
         end
     end
     return U

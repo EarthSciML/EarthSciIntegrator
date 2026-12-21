@@ -1106,11 +1106,22 @@ function with_background(l::LeafNode, u)
     # which put back what they write ([`with_full_state`](@ref)), so the
     # whole model state is not copied for each invocation.
     ub = get(task_local_storage(), :esi_group_cells, nothing) === nothing ? copy(u) : u
+    # Without IMEX parts each operator of the sum is rebound as it comes: an
+    # `IdDict` keyed by the operators would hash each one, and hashing an
+    # immutable operator walks every immutable it holds, its documents'
+    # programs included (about 0.3 ms an operator on the chemistry column,
+    # twice per invocation).
+    if l.imex === nothing
+        return LeafNode(
+            l.id, l.opnames, OperatorSum(Any[with_background(o, ub) for o in l.ops.ops], l.ops.forms_p, Val(:owned)), l.tab, l.method,
+            l.dt, l.tol, l.dt0, l.dtmin, l.dtmax, l.controller, l.maxiters, l.nonnegative, l.on_violation, l.bindings,
+            l.linsolve, l.check_stages, l.ψ, nothing, l.state, l.scope, l.dae
+        )
+    end
     new = IdDict{Any, Any}()
     re(o) = get!(() -> with_background(o, ub), new, o)
     rebind(s::OperatorSum) = OperatorSum(map(re, s.ops), s.forms_p)
-    imex = l.imex === nothing ? nothing :
-        (l.imex[1] === nothing ? nothing : rebind(l.imex[1]), rebind(l.imex[2]))
+    imex = (l.imex[1] === nothing ? nothing : rebind(l.imex[1]), rebind(l.imex[2]))
     return LeafNode(
         l.id, l.opnames, rebind(l.ops), l.tab, l.method, l.dt, l.tol, l.dt0,
         l.dtmin, l.dtmax, l.controller, l.maxiters, l.nonnegative, l.on_violation, l.bindings, l.linsolve, l.check_stages, l.ψ,

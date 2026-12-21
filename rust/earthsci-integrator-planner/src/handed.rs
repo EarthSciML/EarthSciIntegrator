@@ -554,6 +554,7 @@ struct Sequence {
     limits: BTreeMap<usize, Vec<String>>,
     /// The states the child of the enclosing grouped subcycle writes.
     group_writes: Option<BTreeSet<String>>,
+    group_sets: Vec<String>,
     /// The first child after the leading children of an `after` (of the
     /// enclosing subcycle, or `step.after` for the root): no span holds
     /// children on both sides of it.
@@ -581,7 +582,7 @@ fn sequences(
         node: &Value,
         parent_subcycle: Option<&Value>,
         after: Option<&Value>,
-        group: Option<&BTreeSet<String>>,
+        group: Option<(&BTreeSet<String>, &[String])>,
         writes_of: &dyn Fn(&str) -> Option<Vec<String>>,
         out: &mut Vec<Sequence>,
     ) {
@@ -607,7 +608,8 @@ fn sequences(
                 id: node["id"].as_str().unwrap_or_default().to_string(),
                 positions,
                 limits,
-                group_writes: group.cloned(),
+                group_writes: group.map(|(writes, _)| writes.clone()),
+                group_sets: group.map_or_else(Vec::new, |(_, sets)| sets.to_vec()),
                 boundary: after_boundary(after, children),
             });
         }
@@ -624,9 +626,15 @@ fn sequences(
         for key in ["subcycle", "every"] {
             if let Some(c) = node.get(key) {
                 let sub = key == "subcycle";
-                let grouped = sub && node.get("group").is_some();
-                let w = grouped.then(|| node_writes(info, c, writes_of));
-                let g = w.as_ref().or(group);
+                let grouped = node.get("group").and_then(Value::as_array).filter(|_| sub);
+                let w = grouped.map(|_| node_writes(info, c, writes_of));
+                let sets = grouped
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect::<Vec<_>>();
+                let g = w.as_ref().map(|w| (w, sets.as_slice())).or(group);
                 let after = if sub { node.get("after") } else { None };
                 walk(info, c, sub.then_some(node), after, g, writes_of, out);
             }
@@ -644,6 +652,7 @@ pub fn apply(
     changeable: &BTreeSet<String>,
     schedule: &Value,
     step: &Value,
+    tspan: (f64, f64),
     writes_of: &dyn Fn(&str) -> Option<Vec<String>>,
     docs: &mut [Doc<'_>],
 ) -> Result<Option<Outcome>, String> {
@@ -863,6 +872,32 @@ pub fn apply(
             if group.len() != before {
                 continue;
             }
+            let sets = &seqs
+                .iter()
+                .find(|s| s.id == key.0)
+                .expect("a span's sequence")
+                .group_sets;
+            if !sets.is_empty() {
+                let supports =
+                    |d: &Value| crate::numeric::Program::supports_cells(info, d, tspan, sets);
+                let mut local = supports(&hp.doc);
+                for (d, f) in &frontiers {
+                    if !local {
+                        break;
+                    }
+                    if !f.is_empty() {
+                        let mut reader = parsed[d].doc.clone();
+                        let mut names = f.clone();
+                        names.extend(reads.get(d).into_iter().flat_map(|r| r.keys().cloned()));
+                        rewrite(info, &mut reader, &names)?;
+                        local = supports(&reader);
+                    }
+                }
+                if !local {
+                    group.clear();
+                    break (String::new(), BTreeMap::new(), frontiers);
+                }
+            }
             let path = format!("derived/{}.{}.handed.esm", key.0, key.1);
             let by_name: BTreeMap<String, String> = names
                 .iter()
@@ -941,7 +976,11 @@ fn handed_document(info: &ModelInfo, seq: &str, from: usize, names: &BTreeSet<St
 /// the zero right-hand side at the place of the first, then every observed
 /// that no equation reaches any more removed with its definitions and the
 /// `operators` blocks written again.
-fn rewrite(info: &ModelInfo, doc: &mut Value, names: &BTreeSet<String>) -> Result<(), String> {
+pub(crate) fn rewrite(
+    info: &ModelInfo,
+    doc: &mut Value,
+    names: &BTreeSet<String>,
+) -> Result<(), String> {
     let models = doc.get_mut("models").ok_or("a document without models")?;
     for q in names {
         let decl = declaration_mut(models, q).ok_or_else(|| format!("no declaration of {q}"))?;
@@ -1025,6 +1064,16 @@ fn rewrite(info: &ModelInfo, doc: &mut Value, names: &BTreeSet<String>) -> Resul
             component_mut(models, &path).and_then(|c| c.get_mut("variables"))
         {
             vars.remove(local);
+        }
+    }
+    // A data source read only by a moved definition belongs to the producer.
+    for n in info
+        .data_fed
+        .keys()
+        .filter(|n| !reached.contains(n.as_str()))
+    {
+        if let Some(Value::Object(decl)) = declaration_mut(models, n) {
+            decl.remove("update");
         }
     }
     info.operators.attach_operators(models)?;

@@ -83,20 +83,21 @@ fn last(run: &ForwardRun<f64>, spec: &RunSpec<f64>, name: &str) -> Vec<f64> {
         .collect()
 }
 
-/// The plan carries `locate` and one switching function per regime, and
-/// the switching document reaches `on`'s comparison through a derived
-/// definition of `above`, applied with the reference's own bindings.
+/// The switching document reads the kept threshold through a derived
+/// definition of `above` and finds the same crossings with either plan.
 #[test]
 fn switching_document_is_planned() {
-    let (rc, model) = inputs("locate");
+    let (mut rc, mut model) = inputs("locate");
+    let bx = &mut model["models"]["Box"];
+    bx["variables"]["xc"] = json!({"type": "unknown"});
+    bx["variables"]["base_xc"] = json!({"type": "parameter", "default": 0.5});
+    bx["equations"].as_array_mut().unwrap().push(json!({
+        "lhs": "xc", "rhs": {"op": "*", "args": [2, "base_xc"]}
+    }));
     let dir = scratch(&["planned"]);
-    let path = write_inputs(&dir.join("src"), rc, &model);
+    let path = write_inputs(&dir.join("src"), rc.clone(), &model);
     let out = dir.join("plan");
-    let _ = std::fs::remove_dir_all(&out);
-    plan(&path, &Options::default(), &AstDiffBands)
-        .and_then(|p| p.write(&out))
-        .unwrap();
-    let p: Value = serde_json::from_slice(&std::fs::read(out.join("plan.json")).unwrap()).unwrap();
+    let (located, spec, p) = run(&path, &out, 1);
     let tol = &p["schedule"]["sequence"][0]["tolerance"];
     assert_eq!(tol["locate"], json!(["Box.on", "Box.fast"]), "{tol}");
     assert_eq!(tol["switching"], json!(["Box.on", "Box.fast"]), "{tol}");
@@ -104,12 +105,23 @@ fn switching_document_is_planned() {
     assert_eq!(d["kind"], json!("switching"), "{d}");
     let doc = std::fs::read_to_string(out.join("derived/trials.switching.esm")).unwrap();
     assert!(doc.contains("above__switching_1"), "{doc}");
-    // Nothing expanded: the definition `above` keeps its body, and the
-    // switching function refers to the derived definition by name.
+    // The switching function refers to the derived definition by name.
     let v: Value = serde_json::from_str(&doc).unwrap();
+    assert_eq!(
+        v["models"]["Box"]["variables"]["xc"]["update"],
+        json!({"kind": "data", "source": "esm_integrator_kept", "from": {"file_variable": "Box.xc"}})
+    );
     let ops = &v["models"]["FrozenEval"]["operators"]["above__switching_1"];
     assert_eq!(ops["params"], json!(["v", "c"]), "{ops}");
     assert_eq!(ops["body"], json!({"op": "-", "args": ["v", "c"]}), "{ops}");
+
+    rc["passes"] = json!({"kept_observeds": false});
+    let (unshared, _, _) = run_case("planned_unshared", rc, &model);
+    assert_eq!(located.tape.records, unshared.tape.records);
+    assert_eq!(located.outputs, unshared.outputs);
+    for (x, exact) in last(&located, &spec, "Box.x").into_iter().zip([5.0, 7.0]) {
+        assert!((x - exact).abs() <= 1e-9, "x {x} vs {exact}");
+    }
 }
 
 /// Located, x reaches the exact (5, 7): each trial's slope is that of its

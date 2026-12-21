@@ -1,0 +1,32 @@
+{
+  "esm_integrator": "0.1.0",
+  "description": "D267: a Rosenbrock leaf whose right-hand side, Jacobian and time-derivative documents read the parameter observed Fit.k from the kept document; Fit.h reads a parameter fed from data that change in time and is not kept.",
+  "model": "derivatives.esm",
+  "operators": {
+    "du": {
+      "select": {
+        "components": "U"
+      }
+    }
+  },
+  "step": {
+    "dt": 0.25,
+    "hit": [
+      "forcing_refresh"
+    ]
+  },
+  "schedule": {
+    "sequence": [
+      {
+        "leaf": "du",
+        "alg": "Rosenbrock23",
+        "jacobian": "symbolic",
+        "control": {
+          "reltol": 1e-06,
+          "abstol": 1e-09,
+          "dt0": 0.05
+        }
+      }
+    ]
+  }
+}

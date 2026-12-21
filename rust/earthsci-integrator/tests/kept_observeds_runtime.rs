@@ -182,8 +182,8 @@ fn a_scale_param_recovery_with_kept_observeds() {
 }
 
 /// The restricted Jacobian (spec/plan.md §6.2, D257) drops the `U.u` column
-/// but still computes `Params.m` for the `V.v` coefficient. The right-hand
-/// side reads `Params.m` as data when the pass is enabled.
+/// but still needs `Params.m` for the `V.v` coefficient. With the pass, it
+/// reads `Params.m` as data, as the right-hand side does (D267).
 #[test]
 fn a_restricted_jacobian_reads_a_kept_observed() {
     let fx = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -210,11 +210,11 @@ fn a_restricted_jacobian_reads_a_kept_observed() {
         assert!(derived.join("dv.split_jacobian.esm").exists(), "{on}");
         assert!(!derived.join("dv.jacobian.esm").exists(), "{on}");
         let split = std::fs::read_to_string(derived.join("dv.split_jacobian.esm")).unwrap();
-        assert!(!split.contains("esm_integrator_kept"), "{on}");
+        assert_eq!(split.contains("esm_integrator_kept"), on, "{on}");
         let split: Value = serde_json::from_str(&split).unwrap();
         assert_eq!(
             split["models"]["Params"]["variables"]["m"]["type"],
-            "unknown"
+            if on { "parameter" } else { "unknown" }
         );
     }
     let rhs = std::fs::read_to_string(dir.join("restricted_true/plan/derived/dv.rhs.esm")).unwrap();
@@ -349,5 +349,84 @@ fn kept_array_setters_publish_buffers_with_their_versions() {
             timeline.set_array_parameter("Box.w", &fields[j]).unwrap();
             assert_eq!(run(), expected[j]);
         }
+    }
+}
+
+fn derivatives_fixture(file: &str) -> Value {
+    let p = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/conformance/plans/fixtures/kept_observeds")
+        .join(file);
+    serde_json::from_slice(&std::fs::read(p).unwrap()).unwrap()
+}
+
+/// The parameter names a derived document declares as fed from the kept
+/// document, and the observeds it still defines.
+fn kept_reads(doc: &Path) -> (Vec<String>, Vec<String>) {
+    let d: Value = serde_json::from_slice(&std::fs::read(doc).unwrap()).unwrap();
+    let (mut fed, mut defined) = (Vec::new(), Vec::new());
+    for (m, model) in d["models"].as_object().unwrap() {
+        for (n, v) in model["variables"].as_object().unwrap() {
+            if v["update"]["source"] == "esm_integrator_kept" {
+                fed.push(format!("{m}.{n}"));
+            }
+        }
+        for e in model["equations"].as_array().into_iter().flatten() {
+            if let Some(l) = e["lhs"].as_str() {
+                defined.push(l.to_string());
+            }
+        }
+    }
+    (fed, defined)
+}
+
+/// D267: a Rosenbrock leaf's Jacobian and time-derivative documents read
+/// the kept observed `Fit.k` as data, and the plans with and without the
+/// pass give the same bits. `Met.T` is made a constant parameter here, so
+/// the run needs no data, and `Fit.h` is kept too.
+#[test]
+fn derivative_documents_read_kept_observeds() {
+    let mut model = derivatives_fixture("derivatives.esm");
+    model["models"]["Met"]["variables"]["T"] = json!({"type": "parameter", "default": 280.0});
+    model.as_object_mut().unwrap().remove("data_sources");
+    let mut config = derivatives_fixture("derivatives.run.json");
+    config["step"] = json!({"dt": 0.25});
+    let runs = both("derivatives", &model, &config);
+    assert_eq!(runs[0].0, json!(["Fit.h", "Fit.k"]));
+    assert_eq!(runs[1].0, Value::Null);
+    let derived = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("kept_observeds_runtime/derivatives_true/plan/derived");
+    for doc in ["du.jacobian.esm", "du.time_derivative.esm"] {
+        let (fed, defined) = kept_reads(&derived.join(doc));
+        assert!(fed.contains(&"Fit.k".to_string()), "{doc}: {fed:?}");
+        assert!(
+            !defined.iter().any(|d| d == "Fit.k" || d == "Fit.h"),
+            "{doc}: {defined:?}"
+        );
+    }
+    assert_eq!(runs[0].1.outputs, runs[1].1.outputs);
+    assert!(runs[0].1.outputs.len() > 1);
+}
+
+/// The fixture as written: `Met.T` is fed from data that change in time, so
+/// `Fit.h` is not kept and the right-hand-side and Jacobian documents still
+/// define it, while `Fit.k` is read from the kept document by all three.
+#[test]
+fn an_observed_of_time_varying_data_is_not_kept() {
+    let dir = planned("derivatives");
+    let pj: Value = serde_json::from_slice(&std::fs::read(dir.join("plan.json")).unwrap()).unwrap();
+    assert_eq!(pj["kept"], json!(["Fit.k"]));
+    for doc in ["du.rhs.esm", "du.jacobian.esm", "du.time_derivative.esm"] {
+        let (fed, defined) = kept_reads(&dir.join("derived").join(doc));
+        assert_eq!(fed, ["Fit.k"], "{doc}");
+        assert!(!fed.contains(&"Fit.h".to_string()), "{doc}");
+        assert!(!defined.contains(&"Fit.k".to_string()), "{doc}");
+    }
+    for doc in ["du.rhs.esm", "du.jacobian.esm"] {
+        assert!(
+            kept_reads(&dir.join("derived").join(doc))
+                .1
+                .contains(&"Fit.h".to_string()),
+            "{doc}"
+        );
     }
 }

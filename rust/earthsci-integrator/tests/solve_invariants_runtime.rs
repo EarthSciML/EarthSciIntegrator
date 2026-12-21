@@ -12,6 +12,8 @@ use earthsci_integrator_planner::plan::{plan, Options};
 use serde_json::{json, Value};
 use std::path::Path;
 
+static PROFILE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn faq(expr: Value) -> Value {
     json!({"op": "faq", "output_idx": ["i"], "args": [], "ranges": {"i": {"from": "k"}}, "expr": expr})
 }
@@ -78,40 +80,62 @@ fn both_with(
     config: &Value,
     data: &DataOptions,
 ) -> Vec<(Value, ForwardRun<f64>, usize)> {
+    both_of(name, model, config, data, "eq")
+}
+
+/// [`both_with`], each plan's operator `op` entry.
+fn both_of(
+    name: &str,
+    model: &Value,
+    config: &Value,
+    data: &DataOptions,
+    op: &str,
+) -> Vec<(Value, ForwardRun<f64>, usize)> {
     [true, false]
-        .iter()
-        .map(|&on| {
-            let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
-                .join("solve_invariants_runtime")
-                .join(format!("{name}_{on}"));
-            let _ = std::fs::remove_dir_all(&dir);
-            std::fs::create_dir_all(&dir).unwrap();
-            std::fs::write(dir.join("model.esm"), serde_json::to_vec(model).unwrap()).unwrap();
-            let mut rc = config.clone();
-            rc["model"] = json!("model.esm");
-            rc["passes"] = json!({"solve_invariants": on});
-            std::fs::write(dir.join("case.run.json"), serde_json::to_vec(&rc).unwrap()).unwrap();
-            plan(
-                &dir.join("case.run.json"),
-                &Options::default(),
-                &AstDiffBands,
-            )
-            .and_then(|p| p.write(&dir.join("plan")))
-            .unwrap_or_else(|e| panic!("{name}: plan: {e}"));
-            let pj: Value =
-                serde_json::from_slice(&std::fs::read(dir.join("plan/plan.json")).unwrap())
-                    .unwrap();
-            let lp = load_plan_with::<f64>(&dir.join("plan"), data)
-                .unwrap_or_else(|e| panic!("load: {e}"));
-            let spec =
-                RunSpec::<f64>::with_problem(lp.problem, &lp.run_config, lp.tspan, None).unwrap();
-            let run = spec
-                .forward_with_history(&spec.u0(), &spec.problem.p)
-                .unwrap_or_else(|e| panic!("{name}: forward: {e}"));
-            let n = invariant_evaluations(&spec.problem.operators);
-            (pj["operators"]["eq"].clone(), run, n)
-        })
+        .into_iter()
+        .map(|on| run_case(name, model, config, data, op, on))
         .collect()
+}
+
+fn run_case(
+    name: &str,
+    model: &Value,
+    config: &Value,
+    data: &DataOptions,
+    op: &str,
+    on: bool,
+) -> (Value, ForwardRun<f64>, usize) {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("solve_invariants_runtime")
+        .join(format!("{name}_{on}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("model.esm"), serde_json::to_vec(model).unwrap()).unwrap();
+    let mut rc = config.clone();
+    rc["model"] = json!("model.esm");
+    rc["passes"] = json!({"solve_invariants": on});
+    std::fs::write(dir.join("case.run.json"), serde_json::to_vec(&rc).unwrap()).unwrap();
+    plan(
+        &dir.join("case.run.json"),
+        &Options::default(),
+        &AstDiffBands,
+    )
+    .and_then(|p| p.write(&dir.join("plan")))
+    .unwrap_or_else(|e| panic!("{name}: plan: {e}"));
+    let pj: Value =
+        serde_json::from_slice(&std::fs::read(dir.join("plan/plan.json")).unwrap()).unwrap();
+    let data = DataOptions {
+        model: Some(dir.join("model.esm")),
+        ..data.clone()
+    };
+    let lp =
+        load_plan_with::<f64>(&dir.join("plan"), &data).unwrap_or_else(|e| panic!("load: {e}"));
+    let spec = RunSpec::<f64>::with_problem(lp.problem, &lp.run_config, lp.tspan, None).unwrap();
+    let run = spec
+        .forward_with_history(&spec.u0(), &spec.problem.p)
+        .unwrap_or_else(|e| panic!("{name}: forward: {e}"));
+    let n = invariant_evaluations(&spec.problem.operators);
+    (pj["operators"][op].clone(), run, n)
 }
 
 fn recover_of(run: &ForwardRun<f64>) -> Vec<Vec<String>> {
@@ -145,35 +169,387 @@ fn newton_reads_invariant_observeds() {
     assert_eq!(runs[1].2, 0);
 }
 
-/// Every group reads q from the first cell, which the subcycle never writes.
+/// Reading q[1] in every group would evaluate the invariant producer over
+/// the whole domain once per group. Check the producer's cell count on two
+/// grids, alongside a local read that evaluates exactly one cell per group.
 #[test]
-fn grouped_solve_reads_another_cells_observed() {
-    let mut m = model();
-    m["models"]["Box"]["equations"][3] = json!({
-        "lhs": faq(json!({"op": "-", "args": [ix("z"), {"op": "index", "args": ["q", 1]}]})),
-        "rhs": 0.0
-    });
+fn grouped_invariants_only_produce_at_cells() {
+    use earthsci_integrator::profile;
+
+    let _profile = PROFILE.lock().unwrap();
     let mut cfg = config(json!({"newton": {}, "converged": {"residual": 1e-13}}));
+    cfg["operators"]["counted"] = cfg["operators"]["eq"].take();
+    cfg["operators"].as_object_mut().unwrap().remove("eq");
+    let mut solve = cfg["schedule"]["sequence"][1].take();
+    solve["solve"] = json!("counted");
+    cfg["schedule"]["sequence"][1] = json!({
+        "subcycle": solve, "group": ["k"], "limits": [{"max": 0.25}]
+    });
+    for n in [3, 6] {
+        for local in [true, false] {
+            let mut m = model();
+            m["index_sets"]["k"]["size"] = json!(n);
+            let b = &mut m["models"]["Box"];
+            b["variables"]["x"]["default"] = json!(0.1);
+            b["variables"]["b"]["default"] = json!(1.0);
+            let q = if local {
+                ix("q")
+            } else {
+                json!({"op": "index", "args": ["q", 1]})
+            };
+            b["equations"][3] = json!({
+                "lhs": faq(json!({"op": "-", "args": [ix("z"), q]})), "rhs": 0.0
+            });
+            profile::reset();
+            profile::set_enabled(true);
+            let runs = both_of(
+                &format!("grouped_{local}_{n}"),
+                &m,
+                &cfg,
+                &DataOptions::default(),
+                "counted",
+            );
+            profile::set_enabled(false);
+            let report = profile::report();
+            let cells: u64 = report["documents"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|d| d["document"] == "counted.invariant")
+                .map(|d| {
+                    if d["at"] == "domain" {
+                        d["evaluations"].as_u64().unwrap() * n
+                    } else {
+                        d["served"].as_u64().unwrap()
+                    }
+                })
+                .sum();
+            assert_eq!(cells, if local { 4 * n } else { 0 });
+            assert_eq!(runs[0].0.get("invariant").is_some(), local);
+            assert_eq!(runs[0].1.outputs, runs[1].1.outputs);
+            assert_eq!(runs[0].1.final_state(), runs[1].1.final_state());
+        }
+    }
+}
+
+#[cfg(feature = "esio")]
+#[test]
+fn grouped_invariant_is_the_only_reader_of_forcing() {
+    let inventory =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/conformance/toys/data_monthly");
+    let source: Value =
+        serde_json::from_slice(&std::fs::read(inventory.join("inventory.esm")).unwrap()).unwrap();
+    let mut m = model();
+    m["data_sources"] = source["data_sources"].clone();
+    m["data_sources"]["Inventory"]["source"] = json!({
+        "url_template": format!("{}/inv_point_{{date:%Y%m}}.nc", inventory.display())
+    });
+    m["domain"] = json!({"temporal": {"reference_time": "2016-01-01T00:00:00Z"}});
+    let end = 32 * 86400;
+    m["solver"]["time_span"]["end"] = json!(end);
+    let b = &mut m["models"]["Box"];
+    b["variables"]["temperature"] = source["models"]["Inv"]["variables"]["E"].clone();
+    b["variables"]["temperature"]["shape"] = json!(["k"]);
+    b["equations"][0]["rhs"] = faq(json!(0.0));
+    b["equations"][1]["rhs"] = faq(ix("temperature"));
+    b["equations"][3] = json!({
+        "lhs": faq(json!({"op": "-", "args": [ix("z"), ix("q")]})), "rhs": 0.0
+    });
+
+    let mut cfg = config(json!({"newton": {}, "converged": {"residual": 1e-13}}));
+    cfg["step"] = json!({"limits": [{"max": end}], "hit": ["forcing_refresh"]});
+    let solve = cfg["schedule"]["sequence"][1].take();
+    cfg["schedule"]["sequence"][1] = json!({
+        "subcycle": solve, "group": ["k"], "limits": [{"max": end}]
+    });
+    let data = DataOptions {
+        cache_dir: Some(Path::new(env!("CARGO_TARGET_TMPDIR")).join("invariant-forcing-cache")),
+        ..Default::default()
+    };
+    let runs = both_with("invariant_only_forcing", &m, &cfg, &data);
+    assert_eq!(runs[0].0["invariant"], json!(["Box.q"]));
+    assert_eq!(runs[0].1.final_state(), runs[1].1.final_state());
+    for (_, run, _) in runs {
+        assert!(run.tape.records.iter().any(|r| matches!(
+            r, TapeRecord::Macro { t, .. } if *t == 31.0 * 86400.0
+        )));
+    }
+}
+
+/// The rule of D269: an observed whose definition reads another cell along
+/// a set of the group is not invariant for a solve in that group: `q`
+/// reads `x` at the first cell. Without the group it is; both give the
+/// plan's bits without the pass.
+#[test]
+fn a_definition_reading_another_cell_is_not_invariant_in_a_group() {
+    let mut m = model();
+    m["models"]["Box"]["equations"][1] = json!({
+        "lhs": "q",
+        "rhs": faq(json!({"op": "*", "args": [
+            {"op": "exp", "args": [{"op": "index", "args": ["x", 1]}]}, ix("x"), "c"]}))
+    });
+    let method = json!({"newton": {}, "converged": {"residual": 1e-13}, "maxiter": 50});
+    let plain = both("rule_plain", &m, &config(method.clone()));
+    assert_eq!(plain[0].0["invariant"], json!(["Box.q", "Box.s"]));
+    assert_eq!(plain[0].1.outputs, plain[1].1.outputs);
+    let mut cfg = config(method);
     let solve = cfg["schedule"]["sequence"][1].take();
     cfg["schedule"]["sequence"][1] = json!({
         "subcycle": solve, "group": ["k"], "limits": [{"max": 0.25}]
     });
-    let runs = both("grouped_nonlocal", &m, &cfg);
-    assert!(runs[0].0.get("invariant").is_none());
-    assert_eq!(runs[0].2, 0);
+    let grouped = both("rule_grouped", &m, &cfg);
+    assert!(grouped[0].0.get("invariant").is_none());
+    assert_eq!(grouped[0].1.outputs, grouped[1].1.outputs);
+}
+
+/// `toy_subcycle_groups` (spec/toy-problems.md), its residual reading an
+/// observed of its own cell (of a parameter and `t`: one that read a state
+/// would put the residual in that state's operator's selection), under
+/// limits and under a tolerance: the solve
+/// in each group reads its invariant observed, evaluated at the group's
+/// cells once per invocation, and the bits are the plan's without the
+/// pass (D269).
+#[test]
+fn toy_subcycle_groups_with_invariant_observeds() {
+    let toys = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/conformance");
+    let mut m: Value =
+        serde_json::from_slice(&std::fs::read(toys.join("toys/subcycle_groups.esm")).unwrap())
+            .unwrap();
+    let b = &mut m["models"]["Box"];
+    b["variables"]["r"] = json!({"type": "unknown", "shape": ["cell"]});
+    b["equations"][0]["lhs"]["expr"]["args"][1] = ix("r");
+    b["equations"].as_array_mut().unwrap().push(json!({
+        "lhs": "r",
+        "rhs": {"op": "faq", "output_idx": ["i"], "args": [], "ranges": {"i": {"from": "cell"}},
+                "expr": {"op": "*", "args": [ix("c"),
+                    {"op": "+", "args": [1.0, {"op": "*", "args": [0.01, "t"]}]}]}}
+    }));
+    for case in ["limits", "tolerance"] {
+        let mut rc: Value = serde_json::from_slice(
+            &std::fs::read(toys.join(format!(
+                "plans/fixtures/toy_subcycle_groups/{case}.run.json"
+            )))
+            .unwrap(),
+        )
+        .unwrap();
+        rc.as_object_mut().unwrap().remove("description");
+        let runs = both_of(
+            &format!("toy_subcycle_groups_{case}"),
+            &m,
+            &rc,
+            &DataOptions::default(),
+            "alg",
+        );
+        assert_eq!(runs[0].0["invariant"], json!(["Box.r"]), "{case}");
+        assert!(runs[0].2 > 0, "{case}");
+        assert_eq!(runs[0].1.outputs, runs[1].1.outputs, "{case}");
+        assert_eq!(runs[0].1.final_state(), runs[1].1.final_state(), "{case}");
+    }
+}
+
+/// The crash the chem column met with the pass on (D269). A relaxation
+/// whose frozen residual gives its residual (D245) takes its frozen
+/// observeds alone from a program cut from the residual down to them; with
+/// `relax.group`, a pass after some block has stopped evaluates that
+/// program at the cells of the blocks still taking passes (D190), and a
+/// snap there evaluates it again for the capacity and stop observeds. Here
+/// the snap observed `Salt.small` reads the invariant observed `Salt.Kt`,
+/// which nothing else the cut keeps reads; cell 3 stops on pass 4 and cell
+/// 2, which starts with 80% of its total as solid, snaps later. The cut
+/// program must hold `Salt.Kt` as a state the runtime fills, not as an
+/// input that an evaluation at cells has no values for ("`aux` does not
+/// fit the program" before the fix).
+#[test]
+fn a_snap_at_cells_reads_an_invariant_observed_through_the_cut() {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/conformance/plans/fixtures/box_relax");
+    let mut m: Value =
+        serde_json::from_slice(&std::fs::read(fixture.join("model.esm")).unwrap()).unwrap();
+    let cell = |e: Value| json!({"op": "faq", "output_idx": ["i"], "args": [], "ranges": {"i": {"from": "cell"}}, "expr": e});
+    let salt = &mut m["models"]["Salt"];
+    salt["variables"]["E0"]["default"] = json!([0.0, 0.8, 0.0]);
+    salt["variables"]["Kt"] = json!({"type": "unknown", "shape": ["cell"]});
+    // `small`'s "under 1% of the total" reads Kt = T (1 + 0.001 t).
+    let under = &mut salt["equations"][4]["rhs"]["expr"]["args"][0]["args"][2]["args"][1];
+    assert_eq!(under["args"][1], json!({"op": "index", "args": ["T", "i"]}));
+    under["args"][1] = json!({"op": "index", "args": ["Kt", "i"]});
+    salt["equations"].as_array_mut().unwrap().push(
+        json!({"lhs": "Kt", "rhs": cell(json!({"op": "*", "args": [
+        {"op": "index", "args": ["T", "i"]},
+        {"op": "+", "args": [1.0, {"op": "*", "args": [0.001, "t"]}]}]}))}),
+    );
+    let mut rc: Value =
+        serde_json::from_slice(&std::fs::read(fixture.join("relax.run.json")).unwrap()).unwrap();
+    rc.as_object_mut().unwrap().remove("description");
+    rc["schedule"]["method"]["relax"]["group"] = json!(["cell"]);
+    let runs = both_of("snap_at_cells", &m, &rc, &DataOptions::default(), "salt");
+    assert_eq!(runs[0].0["invariant"], json!(["Salt.Kt"]));
+    assert_eq!(runs[0].0["frozen_gives_residual"], json!(true));
+    assert!(runs[0].2 > 0);
+    // Cell 2 snapped to its lower bound.
+    assert_eq!(runs[0].1.final_state()[1], 0.0);
+    assert_eq!(runs[0].1.outputs, runs[1].1.outputs);
     assert_eq!(runs[0].1.final_state(), runs[1].1.final_state());
-    let zs: Vec<_> = runs[0]
-        .1
-        .tape
-        .records
-        .iter()
-        .filter_map(|r| match r {
-            TapeRecord::Solve { z, .. } => Some(z[0]),
-            _ => None,
-        })
-        .take(3)
-        .collect();
-    assert_eq!(zs, vec![(0.1_f64 * 0.875).exp() * 1.25; 3]);
+}
+
+/// `regime_jump` (spec/toy-problems.md) with a solve leading its grouped
+/// subcycle with a tolerance, whose residual reads an observed of its own
+/// cell: the bits are the plan's without the pass (D269).
+#[test]
+fn regime_jump_with_a_grouped_tolerance_solve() {
+    let toys = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/conformance/toys");
+    let mut m: Value =
+        serde_json::from_slice(&std::fs::read(toys.join("regime_jump.esm")).unwrap()).unwrap();
+    let b = &mut m["models"]["Box"];
+    b["variables"]["y"] = json!({"type": "unknown", "shape": ["cell"], "default": 0.5});
+    b["variables"]["ky"] = json!({"type": "unknown", "shape": ["cell"]});
+    let cell = |e: Value| json!({"op": "faq", "output_idx": ["i"], "args": [], "ranges": {"i": {"from": "cell"}}, "expr": e});
+    let eqs = b["equations"].as_array_mut().unwrap();
+    eqs.push(
+        json!({"lhs": "ky", "rhs": cell(json!({"op": "*", "args": [ix("k"),
+        {"op": "+", "args": [1.0, {"op": "*", "args": [0.01, "t"]}]}]}))}),
+    );
+    eqs.push(json!({
+        "lhs": cell(json!({"op": "-", "args": [
+            {"op": "+", "args": [ix("y"), {"op": "^", "args": [ix("y"), 3]}]}, ix("ky")]})),
+        "rhs": 0.0
+    }));
+    let rc = json!({
+        "esm_integrator": "0.1.0",
+        "operators": {
+            "dyn": {"select": {"variables": ["Box.x", "Box.z"]}},
+            "alg": {"select": {"variables": ["Box.y"]}},
+            "expel": {"map": {"Box.z": "Box.z_kept"}}
+        },
+        "step": {"dt": 4},
+        "schedule": {"sequence": [{
+            "id": "trials",
+            "subcycle": {"sequence": [
+                {"id": "y_solve", "solve": "alg", "unknowns": ["Box.y"],
+                 "method": {"newton": {}, "converged": {"residual": 1e-12}, "maxiter": 50}},
+                {"leaf": "dyn", "alg": "ROS2", "dt": "step", "linsolve": "dense_lu",
+                 "control": {"dt_scope": "global"}},
+                {"map": "expel"}
+            ]},
+            "group": ["cell"],
+            "after": "y_solve",
+            "limits": [{"max": 1.0}],
+            "resolution": "none",
+            "tolerance": {"reltol": 1e-4, "abstol": 1e-8, "hold": ["Box.poor"], "locate": ["Box.poor"]}
+        }]}
+    });
+    let runs = both_of("regime_jump", &m, &rc, &DataOptions::default(), "alg");
+    assert_eq!(runs[0].0["invariant"], json!(["Box.ky"]));
+    assert!(runs[0].2 > 0);
+    assert_eq!(runs[0].1.outputs, runs[1].1.outputs);
+    assert_eq!(runs[0].1.final_state(), runs[1].1.final_state());
+}
+
+/// D269: a plan whose readers read their invariant observeds from the data
+/// source of D251's plans was written by an older planner; it is refused
+/// at load, never run with the values unfilled.
+#[test]
+fn a_plan_with_the_former_invariant_source_is_refused() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("solve_invariants_runtime")
+        .join("former_source");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("model.esm"), serde_json::to_vec(&model()).unwrap()).unwrap();
+    let mut rc = config(json!({"newton": {}, "converged": {"residual": 1e-13}, "maxiter": 50}));
+    rc["model"] = json!("model.esm");
+    rc["passes"] = json!({"solve_invariants": true});
+    std::fs::write(dir.join("case.run.json"), serde_json::to_vec(&rc).unwrap()).unwrap();
+    plan(
+        &dir.join("case.run.json"),
+        &Options::default(),
+        &AstDiffBands,
+    )
+    .and_then(|p| p.write(&dir.join("plan")))
+    .unwrap();
+    load_plan_with::<f64>(&dir.join("plan"), &DataOptions::default()).unwrap();
+    let path = dir.join("plan/derived/eq.residual.esm");
+    let mut doc: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    doc["data_sources"] = json!({"esm_integrator_invariant": {
+        "kind": "static", "source": {"url_template": "{esm_integrator_invariant}"}}});
+    std::fs::write(&path, serde_json::to_vec(&doc).unwrap()).unwrap();
+    let err = load_plan_with::<f64>(&dir.join("plan"), &DataOptions::default())
+        .err()
+        .expect("a plan of an older planner is refused")
+        .to_string();
+    assert!(
+        err.contains("older planner") && err.contains("planned again"),
+        "{err}"
+    );
+}
+
+/// A relax solve evaluated at cells (by `relax.group`, and inside a grouped
+/// subcycle, where its bounds' observeds are evaluated at the group's cells
+/// too), whose frozen residual
+/// gives the residual (D245) and reads an invariant observed: the cut
+/// program of the frozen observeds writes the invariant states, so its
+/// evaluation at cells takes them (D269), and the bits are the plan's
+/// without the pass. `box_relax`, its saturation amount `Kt = K (1 + t/1000)`.
+#[test]
+fn relax_at_cells_reads_invariant_observeds() {
+    use earthsci_integrator::profile;
+
+    let _profile = PROFILE.lock().unwrap();
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/conformance/plans/fixtures/box_relax");
+    let mut m: Value =
+        serde_json::from_slice(&std::fs::read(fixture.join("model.esm")).unwrap()).unwrap();
+    let cell = |e: Value| json!({"op": "faq", "output_idx": ["i"], "args": [], "ranges": {"i": {"from": "cell"}}, "expr": e});
+    let salt = &mut m["models"]["Salt"];
+    salt["variables"]["Kt"] = json!({"type": "unknown", "shape": ["cell"]});
+    salt["equations"][1]["rhs"]["expr"]["args"][1] = json!({"op": "index", "args": ["Kt", "i"]});
+    salt["equations"].as_array_mut().unwrap().push(
+        json!({"lhs": "Kt", "rhs": cell(json!({"op": "*", "args": [
+        {"op": "index", "args": ["K", "i"]},
+        {"op": "+", "args": [1.0, {"op": "*", "args": [0.001, "t"]}]}]}))}),
+    );
+    let mut rc: Value =
+        serde_json::from_slice(&std::fs::read(fixture.join("relax.run.json")).unwrap()).unwrap();
+    rc.as_object_mut().unwrap().remove("description");
+    let mut by_relax = rc.clone();
+    by_relax["schedule"]["method"]["relax"]["group"] = json!(["cell"]);
+    let mut grouped = rc.clone();
+    let solve = grouped["schedule"].take();
+    grouped["schedule"] = json!({"subcycle": solve, "group": ["cell"], "limits": [{"max": 1.0}]});
+    // Cell 1 starts at equilibrium. Cell 2 starts just above the snap
+    // threshold and crosses it on the first pass. At the resulting snap,
+    // cell 3 still takes a step with a capacity that reads Kt.
+    let mut late_snap = m.clone();
+    late_snap["models"]["Salt"]["equations"].as_array_mut().unwrap().push(
+        json!({"lhs": "capacity", "rhs": cell(json!({"op": "+", "args": [ix("L"), ix("Kt")]}))}),
+    );
+    late_snap["models"]["Salt"]["variables"]["capacity"] =
+        json!({"type": "unknown", "shape": ["cell"]});
+    by_relax["schedule"]["method"]["relax"]["capacity"]["Salt.E"] = json!("Salt.capacity");
+    late_snap["models"]["Salt"]["variables"]["E0"]["default"] = json!([6.0, 0.011, 0.0]);
+    for (name, rc, m) in [
+        ("relax_cells", by_relax, &late_snap),
+        ("relax_grouped", grouped, &m),
+    ] {
+        let data = DataOptions::default();
+        profile::reset();
+        profile::set_enabled(true);
+        let on = run_case(name, m, &rc, &data, "salt", true);
+        profile::set_enabled(false);
+        if name == "relax_cells" {
+            assert!(profile::report()["documents"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|d| d["document"] == "salt.frozen_residual" && d["at"] == "cells"));
+        }
+        let runs = [on, run_case(name, m, &rc, &data, "salt", false)];
+        assert_eq!(runs[0].0["invariant"], json!(["Salt.Kt"]), "{name}");
+        assert_eq!(runs[0].0["frozen_gives_residual"], json!(true), "{name}");
+        assert!(runs[0].2 > 0, "{name}");
+        assert_eq!(runs[0].1.outputs, runs[1].1.outputs, "{name}");
+        assert_eq!(runs[0].1.final_state(), runs[1].1.final_state(), "{name}");
+    }
 }
 
 /// The bounds evaluated during frozen replay read the perturbed held state.

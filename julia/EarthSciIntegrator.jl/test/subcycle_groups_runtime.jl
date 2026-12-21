@@ -101,7 +101,7 @@ end
     @test F.tolf == [3, 4]
     scope = SG.GroupCells(SG.CellPrograms(["cell"]), reshape(Int32[2], 1, 1))
     @test task_local_storage(:esi_group_cells, scope) do
-        gcp = SG.group_cell_program(F.resid.prog)
+        gcp = SG.group_cell_program(F.resid)
         @test gcp !== nothing
         # A group evaluates its one cell: its lane program is one lane wide.
         @test gcp.shared.cp.lanes.C == 1
@@ -150,7 +150,7 @@ end
     gs = [g.slots["SwitchingEval.g_$k[1,1]"] for (k, _) in sites]
     @test gs[1] > gs[2]
     gsites = [(4 * i - 3, slot, 4) for (i, slot) in enumerate(gs)]
-    sw = SG.SwitchingDocs(gsites, Int8[s.zero for (_, s) in sites], g, sd, nothing, nothing, ntuple(_ -> SG.EpochSetRef(), 4)...)
+    sw = SG.SwitchingDocs(gsites, Int8[s.zero for (_, s) in sites], g, sd, nothing, nothing, ntuple(_ -> SG.EpochSetRef(), 4)...; state_free = [false, true])
     op = (sw = sw, nparams = 0, forcing = nothing)
     zero = Dict("op" => "makearray", "args" => [], "regions" => [[[1, 2], [1, 2]]], "values" => [0.0])
     hd = bind(build(document(Dict("x" => state, "h" => state), [rate("Z.x", "Z.h"), rate("Z.h", zero)])), L)
@@ -164,37 +164,48 @@ end
     for (cell, within, outside) in [(2, [2, 4], [1, 3]), (1, [1, 3], [2, 4])]
         scope = SG.GroupCells(cps, reshape(Int32[cell], 1, 1))
         points = Tuple{Int, Int}[]
-        SG.foreach_switching_point((slot, off) -> push!(points, (slot, off)), sw, scope)
+        SG.foreach_switching_point((slot, off, _) -> push!(points, (slot, off)), sw, scope)
         @test points == [(4 * i + j, gs[i + 1] + j - 1) for i in 0:1 for j in within]
         task_local_storage(:esi_group_cells, scope) do
             for d in (held, shifted)
                 fill!(only(d.pool).du, NaN)
+                fill!(only(d.pool).U, NaN)
             end
             dout = SG.evaluate(du -> du[held.perm], held, u, Float64[], 0.0)
-            sout = SG.evaluate_kind(copy, op, :rhs, u, p, 0.0)
+            sout = SG.evaluate_kind(op, :rhs, u, p, 0.0) do du
+                @test du isa SubArray && parentindices(du) == (remap,)
+                copy(du)
+            end
             @test SG.bitwise_same(dout[within], h.initial[1][within])
             @test SG.bitwise_same(sout[within], full[within])
-            if isdefined(SG.EarthSciAST, :cell_program)
-                @test haskey(cps.progs, held.prog) && haskey(cps.progs, shifted.prog)
-                @test cps.progs[held.prog] === nothing || all(isnan, dout[outside])
-                @test cps.progs[shifted.prog] === nothing || all(isnan, sout[outside])
+            @test cps.progs[held.pool] isa SG.SharedCellProgram
+            @test cps.progs[shifted.pool] isa SG.SharedCellProgram
+            @test all(isnan, dout[outside])
+            @test all(isnan, sout[outside])
+            held_start = held.slots["Z.h[1,1]"]
+            @test all(i -> isnan(only(held.pool).U[held_start + i - 1]), outside)
+            for (start, _, _) in shifts
+                @test all(i -> isnan(only(shifted.pool).U[start + i - 1]), outside)
             end
             reported = Int[]
             gc = SG.switching_cells(sw)
+            @test gc === scope
             SG.evaluate(g, u, Float64[], 0.0; at_cells = gc !== nothing) do du
-                SG.foreach_switching_point(sw, gc) do slot, off
+                SG.foreach_switching_point(sw, gc) do slot, off, _
                     push!(reported, slot)
                     @test du[off] === full_g[slot]
                 end
             end
             @test reported == (gc === nothing ? collect(1:8) : vcat(within, within .+ 4))
+            @test SG.switch_state_free(sw) == [slot => (slot > 4) for slot in reported]
         end
     end
     # A shifted document without a cell program may still read shifts at
     # other cells. Keep all monitors even if g has a cell program.
-    cps.progs[shifted.prog] = nothing
+    cps.progs[shifted.pool] = nothing
     task_local_storage(:esi_group_cells, SG.GroupCells(cps, reshape(Int32[2], 1, 1))) do
         @test SG.switching_cells(sw) === nothing
+        @test SG.evaluate_kind(copy, op, :rhs, u, p, 0.0) == full
     end
 
     # A held state may repeat a group axis even though the evolved state
@@ -209,7 +220,7 @@ end
     h = SG.HeldInputs(["Z.h"], nothing, nothing, nothing, [[1.0, 2.0, 5.0, 7.0]], nothing)
     repeated_held = SG.with_held(hd, h, "group")
     task_local_storage(:esi_group_cells, SG.GroupCells(cps, reshape(Int32[2], 1, 1))) do
-        @test SG.group_cell_program(repeated_held.prog) === nothing
+        @test SG.group_cell_program(repeated_held) === nothing
         @test SG.evaluate(du -> du[repeated_held.perm], repeated_held, u, Float64[], 0.0) == [1.0, 7.0, 1.0, 7.0]
     end
 end
@@ -226,6 +237,22 @@ end
     group = SG.GroupCells(SG.CellPrograms(["cell"]), reshape(Int32[2], 1, 1))
     task_local_storage(:esi_group_cells, group) do
         @test SG.handed_values(F, u, p, t) == [[(1, full[1][2])]]
+    end
+
+    # A whole-domain producer (e.g. another reader requires it) still
+    # fills just the slots used by this cell reader.
+    reader = SG.with_handed(F.observeds, [(1, 1, "FrozenEval.frozen_1")], "cell reader")
+    U = fill(NaN, reader.nslots)
+    blocks = SG.cell_read_blocks(reader, ["cell"])
+    store = SG.handed_store()
+    store.spans[1] = full
+    try
+        SG.fill_handed!(U, reader, blocks, group.cells, 1:1)
+        slots = only(reader.handed)[3]
+        @test isnan(U[slots[1]])
+        @test U[slots[2]] == full[1][2]
+    finally
+        delete!(store.spans, 1)
     end
 end
 

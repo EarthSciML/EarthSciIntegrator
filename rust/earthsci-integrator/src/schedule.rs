@@ -3232,9 +3232,9 @@ fn imex_partition(
 /// level; one without is in the columns' borders. The other DOFs of the
 /// leaf, which only its frozen operators write (D145), are decoupled. The
 /// half-bandwidths are the largest distances below and above the diagonal,
-/// in the layout's local indices (level-major, or variable-major for a
-/// column without a border when that band is narrower), of the band entries
-/// of the operators the method differentiates inside the bands. Entries
+/// in the layout's local indices (level-major, variable-major, or
+/// element-major, D230 and D268), of the band entries of the operators
+/// the method differentiates inside the bands. Entries
 /// from a column row into a decoupled DOF are the couplings.
 fn column_structure<T: Scalar>(
     ops: &[Arc<dyn Operator<T>>],

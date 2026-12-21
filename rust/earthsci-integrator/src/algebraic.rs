@@ -1486,12 +1486,24 @@ impl<T: Scalar> Residual<'_, T> {
         x
     }
 
-    fn enter_invariants(
-        &self,
-        z: &[f64],
-        p: &[f64],
-    ) -> Result<Option<crate::planned::InvariantGuard>, Error> {
-        crate::planned::enter_invariants(self.ops, || (self.state(z), self.state_f64(z)), p, self.t)
+    /// [`state_f64`](Self::state_f64) into the relaxation buffer. For f64
+    /// only the unknowns change. For other scalars the residual can round
+    /// every entry in place, so restore the fixed entries before reuse.
+    fn state_f64_into(&self, z: &[f64], x: &mut Vec<f64>) {
+        if x.len() != self.u.len() {
+            *x = self.state_f64(z);
+            return;
+        }
+        if T::NAME != "f64" {
+            x.copy_from_slice(self.u);
+        }
+        for (&d, &v) in self.dofs.iter().zip(z) {
+            x[d] = v;
+        }
+    }
+
+    fn enter_invariants(&self, p: &[f64]) -> Result<Option<crate::planned::InvariantGuard>, Error> {
+        crate::planned::enter_invariants(self.ops, self.u, p, self.t)
             .map_err(|e| Error::Run(format!("solve: the invariant documents: {e}")))
     }
 
@@ -2966,6 +2978,8 @@ fn relax_attempt<T: Scalar>(
         effect_checkpoint: 0,
     };
     let both_at_cells = T::NAME == "f64" && bl.cells.is_some_and(|c| c.gives_residual());
+    // The model state at the current unknowns for the evaluations at cells.
+    let mut xbuf: Vec<f64> = Vec::new();
     // The `last_pass` observeds at `z_start`.
     let report = |z_start: &[f64],
                   vals: &[Vec<f64>],
@@ -3029,13 +3043,13 @@ fn relax_attempt<T: Scalar>(
         };
         match at_cells {
             Some(c) => {
-                let mut x = r.state_f64(&z);
+                r.state_f64_into(&z, &mut xbuf);
                 if both_at_cells {
-                    c.both(&x, p, r.t, &active, &mut g, &mut vals)
+                    c.both(&xbuf, p, r.t, &active, &mut g, &mut vals)
                         .map_err(fail)?;
                 } else {
-                    c.frozen(&x, p, r.t, &active, &mut vals).map_err(fail)?;
-                    r.g_at_cells(c, &mut x, p, &active, &mut g);
+                    c.frozen(&xbuf, p, r.t, &active, &mut vals).map_err(fail)?;
+                    r.g_at_cells(c, &mut xbuf, p, &active, &mut g);
                 }
             }
             None if k > 1 => (vals, g) = ev.both(r, f, &z, p).map_err(fail)?,
@@ -3078,7 +3092,8 @@ fn relax_attempt<T: Scalar>(
                     if snapped_vals.is_empty() {
                         snapped_vals = vals.clone();
                     }
-                    c.frozen(&r.state_f64(&z), p, r.t, &active, &mut snapped_vals)
+                    r.state_f64_into(&z, &mut xbuf);
+                    c.frozen(&xbuf, p, r.t, &active, &mut snapped_vals)
                         .map_err(fail)?
                 }
                 None => snapped_vals = ev.vals(r, f, &z, p).map_err(fail)?,
@@ -3228,7 +3243,7 @@ pub(crate) fn run_solve_with_entries<T: Scalar>(
     let mut evals = Evals::default();
     // D251: the invariant observeds of the operators' documents, once per
     // invocation, at the state the invocation holds.
-    let _invariants = r.enter_invariants(warm, p)?;
+    let _invariants = r.enter_invariants(p)?;
     let bounds = |pv: &[f64], evals: &mut Evals| -> Result<BoxScale, Error> {
         let obs: Observed = match &info.frozen {
             Some(Frozen(f)) => {
@@ -3892,7 +3907,7 @@ pub(crate) fn replay_held_with_entries<T: Scalar>(
     held: &[bool],
     up: &[bool],
 ) -> Result<Vec<f64>, Error> {
-    let _invariants = r.enter_invariants(z0, p)?;
+    let _invariants = r.enter_invariants(p)?;
     let obs = info.observed(&r.state_f64(z0), p, r.t)?;
     let (l, h) = info.values(p, &obs);
     let mut z = z0.to_vec();
@@ -3958,7 +3973,10 @@ mod rel_norm_tests {
 
 #[cfg(test)]
 mod relax_cell_tests {
-    use super::{RelaxCells, Residual};
+    use super::{
+        relax_attempt, Blocks, Entries, Evals, FrozenEval, RelaxCells, Residual, SolveMethod,
+    };
+    use std::sync::{Arc, Mutex};
 
     struct Cell;
 
@@ -4004,6 +4022,130 @@ mod relax_cell_tests {
         let mut g = [f64::NAN; 2];
         r.g_at_cells(&Cell, &mut x, &[], &[0], &mut g);
         assert_eq!(g.map(f64::to_bits), [1.0f64.to_bits(), 0.0f64.to_bits()]);
+    }
+
+    const FIXED: f64 = 1.0 + f32::EPSILON as f64 / 4.0;
+
+    struct TwoCells {
+        names: [String; 1],
+        frozen_buffers: Mutex<Vec<usize>>,
+        residual_buffers: Mutex<Vec<usize>>,
+    }
+
+    impl RelaxCells for TwoCells {
+        fn n_cells(&self) -> usize {
+            2
+        }
+
+        fn cell_of(&self) -> &[usize] {
+            &[0, 1]
+        }
+
+        fn residual(&self, x: &[f64], p: &[f64], _: f64, cells: &[usize], g: &mut [f64]) {
+            assert_eq!(cells, &[0]);
+            assert_eq!(x[2].to_bits(), 1.0f64.to_bits());
+            self.residual_buffers
+                .lock()
+                .unwrap()
+                .push(x.as_ptr().addr());
+            g[0] = p[0];
+        }
+
+        fn frozen(
+            &self,
+            x: &[f64],
+            _: &[f64],
+            _: f64,
+            cells: &[usize],
+            _: &mut [Vec<f64>],
+        ) -> Result<(), String> {
+            assert_eq!(cells, &[0]);
+            assert_eq!(x[2].to_bits(), FIXED.to_bits());
+            self.frozen_buffers.lock().unwrap().push(x.as_ptr().addr());
+            // The capacity is constant and already set by the whole-domain pass.
+            Ok(())
+        }
+    }
+
+    impl FrozenEval for TwoCells {
+        fn values(&self, x: &[f64], _: &[f64], _: f64) -> Result<Vec<Vec<f64>>, String> {
+            assert_eq!(x[2].to_bits(), FIXED.to_bits());
+            Ok(vec![vec![3.0]])
+        }
+
+        fn has_jacobian(&self) -> bool {
+            false
+        }
+
+        fn jacobian(&self, _: &[f64], _: &[f64], _: f64) -> Result<Entries, String> {
+            unreachable!()
+        }
+
+        fn jacobian_at(
+            &self,
+            _: &[f64],
+            _: &[Vec<f64>],
+            _: &[f64],
+            _: f64,
+        ) -> Result<Entries, String> {
+            unreachable!()
+        }
+
+        fn names(&self) -> &[String] {
+            &self.names
+        }
+    }
+
+    #[test]
+    fn relax_f32_preserves_fixed_state_across_selected_cell_passes() {
+        let cells = TwoCells {
+            names: ["capacity".into()],
+            frozen_buffers: Mutex::default(),
+            residual_buffers: Mutex::default(),
+        };
+        let bl = Blocks {
+            blocks: vec![vec![0], vec![1]].into(),
+            of: vec![(0, 0), (1, 0)],
+            names: &["z".into(), "z".into()],
+            elems: vec![0, 1],
+            sizes: [("z".into(), 2)].into(),
+            cells: Some(&cells),
+            block_cells: None,
+            independent: false,
+        };
+        let r = Residual::<f32> {
+            ops: &[Arc::new(crate::toy::Source)],
+            dofs: &[0, 1],
+            u: &[0.0, 0.0, FIXED],
+            t: 0.0,
+            team: None,
+        };
+        let m = SolveMethod::from_json(
+            &serde_json::json!({"relax": {"capacity": {"z": "capacity"}}, "maxiter": 3}),
+            "relax_f32",
+        )
+        .unwrap();
+        // Source drives cell 0 to its upper bound in two steps. Cell 1
+        // has zero residual and stops on the whole-domain pass.
+        let result = relax_attempt(
+            &r,
+            Some(&cells),
+            &bl,
+            &[0.0, 0.0],
+            &[1.0],
+            &m,
+            &[0.0, 0.0],
+            &[2.0, 2.0],
+            &mut Vec::new(),
+            &mut Evals::default(),
+        )
+        .unwrap();
+        assert_eq!(result, (vec![2.0, 0.0], true, 3));
+        let frozen_buffers = cells.frozen_buffers.lock().unwrap();
+        let residual_buffers = cells.residual_buffers.lock().unwrap();
+        assert_eq!(frozen_buffers.len(), 2);
+        assert_eq!(*residual_buffers, *frozen_buffers);
+        assert_eq!(frozen_buffers[0], frozen_buffers[1]);
     }
 }
 

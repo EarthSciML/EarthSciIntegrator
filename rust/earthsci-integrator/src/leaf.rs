@@ -7,7 +7,7 @@
 
 use crate::forcing::{StageHoldScope, StepHolds, StepScope, StepSpan};
 use crate::operator::{Call, JacOverScratch, MatrixStorage, MuPair, Operator, Structure};
-use crate::planned::{ColumnPoints, PlannedOperator};
+use crate::planned::{BlockOffsets, ColumnPoints, PlannedOperator};
 use crate::tape::{LeafPersist, Retcode};
 use crate::{Error, Scalar};
 use earthsci_integrator_solvers::controller::{Controller, ControllerKind, Decision};
@@ -2671,6 +2671,7 @@ struct OperatorJacWork<T> {
     indexed: JacOverScratch<T>,
     column: Option<ColumnPoints>,
     reduced: ReducedScatter,
+    block_offsets: Option<BlockOffsets>,
 }
 
 impl<T: Scalar> BoundWork<T> {
@@ -2696,6 +2697,7 @@ impl<T: Scalar> BoundWork<T> {
                     indexed: JacOverScratch::default(),
                     column: None,
                     reduced: ReducedScatter::default(),
+                    block_offsets: None,
                 })
                 .collect(),
         }
@@ -3111,7 +3113,7 @@ impl<T: Scalar> Bound<'_, T> {
     }
 
     /// `out = Σ_{k ∈ part} J_k(u)` in the leaf's matrix storage. Planned
-    /// operators cache offsets for column and certified sparse storage. The
+    /// operators cache offsets for column and sparse-block storage. The
     /// fallback calls `jac` for the whole state or `jac_over` for the leaf's DOFs.
     fn lift_jac(&self, part: Part, out: &mut MatrixStorage<T>, u: &[T], p: &[f64], t: f64) {
         let _scope = self.scope();
@@ -3164,20 +3166,26 @@ impl<T: Scalar> Bound<'_, T> {
                 .as_any()
                 .and_then(|op| op.downcast_ref::<PlannedOperator>())
             {
-                match out {
+                let assembled = match out {
                     MatrixStorage::Banded { layout, data } => {
                         planned.jac_column((layout, data), dofs, model_u, p, t, &mut sc.column);
-                        continue;
+                        true
                     }
                     MatrixStorage::SparseBlock(matrix) => {
-                        // A guard cannot borrow `matrix` mutably.
-                        let reduced =
-                            planned.jac_reduced(matrix, dofs, model_u, p, t, &mut sc.reduced);
-                        if reduced {
-                            continue;
-                        }
+                        planned.jac_reduced(matrix, dofs, model_u, p, t, &mut sc.reduced)
+                            || planned.jac_dense_blocks(
+                                matrix,
+                                dofs,
+                                model_u,
+                                p,
+                                t,
+                                &mut sc.block_offsets,
+                            )
                     }
-                    _ => {}
+                    _ => false,
+                };
+                if assembled {
+                    continue;
                 }
             }
             if let Some(dofs) = dofs {
@@ -3540,6 +3548,85 @@ mod tests {
             op.jac(&mut indexed, &u, p, t);
         }
         assert_eq!(cached.data(), indexed.data());
+    }
+
+    #[test]
+    fn sparse_block_jacobian_reuses_offsets_only_for_the_same_layout() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/conformance/plans/fixtures/cell_block_wide/rodas4.golden");
+        let plan = load_plan::<f64>(&dir).unwrap();
+        let mut spec =
+            RunSpec::with_problem(plan.problem, &plan.run_config, plan.tspan, None).unwrap();
+        let u = spec.u0();
+        let p = &spec.problem.p;
+        let t = spec.tspan.0;
+        let leaf = &mut spec.schedule.leaves[0];
+        let model_layout = leaf.cell_layout.clone().unwrap();
+        for partial in [false, true] {
+            let first = if partial {
+                // Hold the first cell fixed. The remaining points now need remapping.
+                leaf.dofs
+                    .modify(|dofs| dofs.retain(|d| !model_layout.blocks()[0].contains(d)));
+                let blocks = model_layout.blocks()[1..]
+                    .iter()
+                    .map(|block| {
+                        block
+                            .iter()
+                            .map(|d| leaf.dofs.binary_search(d).unwrap())
+                            .collect()
+                    })
+                    .collect();
+                Arc::new(CellBlockLayout::new(leaf.dofs.len(), blocks).unwrap())
+            } else {
+                model_layout.clone()
+            };
+            assert_eq!(leaf.is_partial(), partial);
+            let mut blocks = first.blocks().to_vec();
+            blocks.rotate_left(1);
+            let other = Arc::new(CellBlockLayout::new(first.n(), blocks).unwrap());
+            let x = leaf.gather(&u);
+            let bound = leaf.bound(&u);
+            bound.set_step(t, spec.macro_dt);
+
+            let mut first_offsets = Vec::new();
+            let mut first_ptr = None;
+            let LeafMethod::Ros(method, LinsolveKind::SparseBlockLu) = &leaf.method else {
+                panic!("expected sparse-block Rodas4");
+            };
+            for layout in [&first, &first, &other] {
+                let sparse = || method.sparse_block_workspace(Arc::clone(layout)).jac;
+                let mut cached = sparse();
+                bound.jac(&mut cached, &x, p, t);
+                let work = bound.w.borrow();
+                let sc = &work.as_ref().unwrap().jac[0];
+                assert!(sc.indexed.points.is_none());
+                let (resolved, offsets) = sc.block_offsets.as_ref().unwrap();
+                assert!(Arc::ptr_eq(resolved, layout));
+                if Arc::ptr_eq(layout, &other) {
+                    assert_ne!(offsets, &first_offsets);
+                } else if let Some(ptr) = first_ptr {
+                    assert_eq!(offsets.as_ptr(), ptr);
+                } else {
+                    first_ptr = Some(offsets.as_ptr());
+                    first_offsets.clone_from(offsets);
+                }
+
+                let _scope = bound.scope();
+                let mut indexed = sparse();
+                for op in &leaf.ops {
+                    if partial {
+                        let mut scratch = JacOverScratch {
+                            model: None,
+                            points: None,
+                        };
+                        op.jac_over(&mut indexed, &leaf.dofs, &u, p, t, &mut scratch);
+                    } else {
+                        op.jac(&mut indexed, &u, p, t);
+                    }
+                }
+                assert_eq!(cached, indexed);
+            }
+        }
     }
 
     /// A plan of `A.u' = −u`, `A.v' = −2v` and `B.w' = −3w`, with the

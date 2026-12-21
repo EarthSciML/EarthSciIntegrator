@@ -23,6 +23,7 @@ use earthsci_integrator_solvers::implicit::Part;
 use serde_json::{json, Map, Value};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// The model component of the variables the runtime adds to a document:
 /// the shift states `shift_K` and the switching functions `g_K`
@@ -70,6 +71,10 @@ pub struct Site {
     /// for `a >= b` and `a < b` (spec/methods.md §16.3, D180). A site's is
     /// that of its first comparison.
     pub zero: i8,
+    /// Neither operand reads a state of the document, directly or through
+    /// observeds: its switching function is a function of `t` and the
+    /// parameters alone, whose rates need no field (§16.4, D266).
+    pub state_free: bool,
 }
 
 impl Site {
@@ -105,6 +110,7 @@ impl Site {
             fkey,
             fnames,
             zero,
+            state_free: false,
         }
     }
 
@@ -273,12 +279,16 @@ fn at_mut<'v>(v: &'v mut Value, path: &[Seg]) -> &'v mut Value {
 /// What a document says about its variables: each declared variable's full
 /// name (`Model.var`) with its shape (empty for a scalar), the states (left
 /// -hand sides of `D`), the observeds' definitions and the index sets'
-/// sizes.
+/// sizes; `unbound`, its declared variables other than parameters with
+/// neither a `D` nor an observed equation, which [`Names::reads_state`]
+/// counts as states.
 struct Names<'a> {
     shapes: BTreeMap<String, Vec<String>>,
     states: BTreeSet<String>,
     observed: HashMap<String, &'a Value>,
     sizes: BTreeMap<String, usize>,
+    unbound: BTreeSet<String>,
+    state_reads: RefCell<HashMap<String, Option<bool>>>,
 }
 
 impl<'a> Names<'a> {
@@ -288,7 +298,10 @@ impl<'a> Names<'a> {
             states: BTreeSet::new(),
             observed: HashMap::new(),
             sizes: BTreeMap::new(),
+            unbound: BTreeSet::new(),
+            state_reads: RefCell::new(HashMap::new()),
         };
+        let mut declared: Vec<(String, Option<&str>)> = Vec::new();
         for (x, d) in doc["index_sets"].as_object().into_iter().flatten() {
             if let Some(size) = d["size"].as_u64() {
                 n.sizes.insert(x.clone(), size as usize);
@@ -305,6 +318,7 @@ impl<'a> Names<'a> {
                     })
                     .unwrap_or_default();
                 n.shapes.insert(format!("{mname}.{v}"), shape);
+                declared.push((format!("{mname}.{v}"), d["type"].as_str()));
             }
             for eq in m["equations"].as_array().into_iter().flatten() {
                 match &eq["lhs"] {
@@ -318,6 +332,11 @@ impl<'a> Names<'a> {
                     }
                     _ => {}
                 }
+            }
+        }
+        for (v, ty) in declared {
+            if ty != Some("parameter") && !n.states.contains(&v) && !n.observed.contains_key(&v) {
+                n.unbound.insert(v);
             }
         }
         n
@@ -432,6 +451,54 @@ impl<'a> Names<'a> {
             Value::Object(m) => m.values().any(|x| self.varies(x, seen)),
             _ => false,
         }
+    }
+
+    /// Whether `e` reads a state, directly or through observeds (`t` does
+    /// not count): a declared variable with a `D` equation, or one of
+    /// `unbound`.
+    fn reads_state(&self, e: &Value) -> bool {
+        self.state_dependency(e) == Some(true)
+    }
+
+    // None means a back edge prevented a definitive negative result.
+    // Do not cache that result: the cycle may reach a state via an ancestor.
+    fn state_dependency(&self, e: &Value) -> Option<bool> {
+        match e {
+            Value::String(s) => {
+                if self.states.contains(s) || self.unbound.contains(s) {
+                    return Some(true);
+                }
+                if let Some(&r) = self.state_reads.borrow().get(s) {
+                    return r;
+                }
+                let Some(d) = self.observed.get(s) else {
+                    return Some(false);
+                };
+                self.state_reads.borrow_mut().insert(s.clone(), None);
+                let r = self.state_dependency(d);
+                if r.is_some() {
+                    self.state_reads.borrow_mut().insert(s.clone(), r);
+                } else {
+                    self.state_reads.borrow_mut().remove(s);
+                }
+                r
+            }
+            Value::Array(a) => self.any_state_dependency(a.iter()),
+            Value::Object(m) => self.any_state_dependency(m.values()),
+            _ => Some(false),
+        }
+    }
+
+    fn any_state_dependency<'b>(&self, values: impl Iterator<Item = &'b Value>) -> Option<bool> {
+        let mut result = Some(false);
+        for x in values {
+            match self.state_dependency(x) {
+                Some(true) => return Some(true),
+                Some(false) => {}
+                None => result = None,
+            }
+        }
+        result
     }
 
     /// A `faq`'s indices and bounds. Site discovery takes only cell maps.
@@ -608,7 +675,8 @@ fn comparison_occurrences(doc: &Value, offsets: bool, reductions: bool) -> Vec<(
         let Some(op) = c["op"].as_str() else { return };
         let args = c["args"].as_array().map(|a| a.as_slice()).unwrap_or(&[]);
         if COMPARISONS.contains(&op) && args.len() == 2 {
-            if let Some(s) = site(op, &args[0], &args[1], ctx, names) {
+            if let Some(mut s) = site(op, &args[0], &args[1], ctx, names) {
+                s.state_free = !(names.reads_state(&args[0]) || names.reads_state(&args[1]));
                 out.push((path, s));
             }
         } else if matches!(op, "and" | "or" | "not") {
@@ -967,6 +1035,18 @@ fn cbrt_eps() -> f64 {
 /// another's switching function: the two are coupled (§16.5).
 const COUPLED: f64 = 1e-6;
 
+/// Whether the decisions take a state-free surface's rate without its
+/// fields (D266). Only tests turn it off, to compare with the fields'
+/// rates.
+static STATE_FREE_RATES: AtomicBool = AtomicBool::new(true);
+
+/// Turns the state-free surfaces' rates (D266) on or off, for every leaf
+/// of the process; for tests that compare them with the fields' rates.
+#[doc(hidden)]
+pub fn set_state_free_rates(on: bool) {
+    STATE_FREE_RATES.store(on, Ordering::Relaxed);
+}
+
 /// A sliding mode's fields at one point (§16.5): `f₀` with every sliding
 /// surface held on `−1`, and per sliding surface `i`, the field `f_i` with
 /// `i` held on `+1` instead, `D₋ = ġ_i(f₀)`, `D₊ = ġ_i(f_i)` and `α_i`.
@@ -993,6 +1073,9 @@ pub struct Switched<'b, 'a, T: Scalar> {
     /// Per surface, the side its site's first comparison takes where its
     /// switching function is 0, as written (§16.3, D180).
     zero: Vec<i8>,
+    /// Per surface, whether its switching function reads no state in any
+    /// of the leaf's operators (D266): its rates need no field.
+    state_free: Vec<bool>,
     scale: Cell<f64>,
     gbuf: RefCell<Vec<f64>>,
 }
@@ -1019,6 +1102,19 @@ impl<'b, 'a, T: Scalar> Switched<'b, 'a, T> {
             .iter()
             .map(|k| sides.get(k).copied().unwrap_or(1))
             .collect();
+        // State-free in every operator that has it; unknown reads a state.
+        let mut free: HashMap<usize, bool> = HashMap::new();
+        for o in &b.leaf.ops {
+            let listed: HashMap<usize, bool> = o.switch_state_free().into_iter().collect();
+            for k in o.switches() {
+                let f = listed.get(&k).copied().unwrap_or(false);
+                *free.entry(k).or_insert(true) &= f;
+            }
+        }
+        let state_free = ks
+            .iter()
+            .map(|k| free.get(k).copied().unwrap_or(false))
+            .collect();
         Some(Switched {
             b,
             ks,
@@ -1029,6 +1125,7 @@ impl<'b, 'a, T: Scalar> Switched<'b, 'a, T> {
             }),
             can_slide,
             zero,
+            state_free,
             scale: Cell::new(1.0),
             gbuf: RefCell::new(vec![0.0; last + 1]),
         })
@@ -1268,9 +1365,43 @@ impl<'b, 'a, T: Scalar> Switched<'b, 'a, T> {
         m
     }
 
-    /// The decision of §16.4 for surface `i`, reached at `(u, t)`.
-    fn reached(&self, mode: &Mode, i: usize, side: i8, u: &[T], p: &[f64], t: f64) -> Reached {
-        let (dm, dp) = self.sides(mode, i, u, p, t);
+    /// The rates `∂g_i/∂t` at `(u, t)` of the leaf's surfaces, for those
+    /// whose switching functions read no state (§16.4, D266), computed on
+    /// first use into `free` and shared by every decision at that point:
+    /// such a `g_i` never reads `u`, so its central difference along any
+    /// field `v`, `(g_i(u + εv, t + ε) − g_i(u − εv, t − ε)) / 2ε`, is
+    /// `(g_i(u, t + ε) − g_i(u, t − ε)) / 2ε` bit for bit, and `D₋ = D₊`.
+    fn free_rate(&self, free: &mut Option<Vec<f64>>, i: usize, u: &[T], p: &[f64], t: f64) -> f64 {
+        free.get_or_insert_with(|| {
+            let e = self.eps(t);
+            let gp = self.g(u, p, t + e);
+            let gm = self.g(u, p, t - e);
+            gp.iter()
+                .zip(&gm)
+                .map(|(&a, &b)| (a - b) / (2.0 * e))
+                .collect()
+        })[i]
+    }
+
+    /// The decision of §16.4 for surface `i`, reached at `(u, t)`; `free`
+    /// holds the state-free surfaces' rates at that point once computed.
+    #[allow(clippy::too_many_arguments)]
+    fn reached(
+        &self,
+        mode: &Mode,
+        i: usize,
+        side: i8,
+        u: &[T],
+        p: &[f64],
+        t: f64,
+        free: &mut Option<Vec<f64>>,
+    ) -> Reached {
+        let (dm, dp) = if self.state_free[i] && STATE_FREE_RATES.load(Ordering::Relaxed) {
+            let d = self.free_rate(free, i, u, p, t);
+            (d, d)
+        } else {
+            self.sides(mode, i, u, p, t)
+        };
         if dm > 0.0 && dp < 0.0 {
             Reached::Slide
         } else if dm > 0.0 {
@@ -1352,10 +1483,11 @@ impl<'b, 'a, T: Scalar> Switched<'b, 'a, T> {
         // Another zero surface can change this one's rates as it adopts its
         // outgoing mode. Validate sliding only once those decisions agree.
         let mut seen = HashSet::new();
+        let mut free = None;
         loop {
             let before = mode.clone();
             for &i in &at_zero {
-                let r = self.reached(&mode, i, self.zero[i], u, p, t);
+                let r = self.reached(&mode, i, self.zero[i], u, p, t, &mut free);
                 mode.decide(i, r);
             }
             if at_zero.len() <= 1 || mode == before {
@@ -1410,6 +1542,7 @@ impl<'b, 'a, T: Scalar> Switched<'b, 'a, T> {
             }
         }
         let g = self.g(u, p, t);
+        let mut free = None;
         for (i, &gi) in g.iter().enumerate() {
             if cross(i) {
                 let mut mode = self.mode.borrow_mut();
@@ -1420,7 +1553,7 @@ impl<'b, 'a, T: Scalar> Switched<'b, 'a, T> {
                 } else {
                     mode.side[i]
                 };
-                let r = self.reached(&mode, i, side, u, p, t);
+                let r = self.reached(&mode, i, side, u, p, t, &mut free);
                 let joined = matches!(r, Reached::Slide);
                 mode.decide(i, r);
                 if joined {
