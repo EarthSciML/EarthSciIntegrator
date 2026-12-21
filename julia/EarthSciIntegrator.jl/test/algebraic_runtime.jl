@@ -138,9 +138,8 @@ end
 
 @testset "algebraic runtime" begin
     @testset "planned Jacobian entry selection" begin
-        mktempdir() do dir
-            AR.write_plan(AR.plan(joinpath(PFIX, "toy_cubic_roots", "newton.run.json")), dir)
-            run, _ = AR.build_plan_run(dir)
+        let out = _algebraic_golden("toy_cubic_roots", "newton")
+            run, _ = AR.build_plan_run(out; cache = ALGEBRAIC_DOCUMENT_CACHE)
             node = run.root
             op = only(node.ops)
             u = copy(run.u0)
@@ -295,8 +294,8 @@ end
         @test isapprox(_end(run, pp, "Box.z"), [root, root]; atol = 1.0e-12)
     end
     @testset "a scale that is not positive fails the invocation" begin
-        out = mktempdir()
-        AR.write_plan(AR.plan(joinpath(PFIX, "box_scaled", "recover_method.run.json")), out)
+        out = joinpath(mktempdir(), "plan")
+        cp(_algebraic_golden("box_scaled", "recover_method"), out)
         f = joinpath(out, "plan.json")
         pj = JSON.parsefile(f)
         pj["schedule"]["method"]["scale"]["Box.z"] = -1.0
@@ -321,9 +320,8 @@ end
         @test _solve_record(run).active["Box.z"][1] == [1]
         # x - 0.5 is 0.5 at the start and -0.5 at the solve's state: the
         # invocation fails.
-        out = mktempdir()
-        AR.write_plan(AR.plan(joinpath(PFIX, "box_state_scale", "late_scale.run.json")), out)
-        run2, _ = AR.build_plan_run(out)
+        out = _algebraic_golden("box_state_scale", "late_scale")
+        run2, _ = AR.build_plan_run(out; cache = ALGEBRAIC_DOCUMENT_CACHE)
         AR.forward!(run2)
         @test run2.retcode == "SolveFailure"
         @test occursin("not positive", run2.failure)
@@ -619,10 +617,9 @@ end
         # it once, at cells or over the whole domain, and the last-pass
         # observeds come from the passes. The iterate, the passes and the
         # last-pass values are those of the two documents, bit for bit.
-        out = mktempdir()
-        AR.write_plan(AR.plan(joinpath(PFIX, "box_relax_last", "last.run.json")), out)
+        out = _algebraic_golden("box_relax_last", "last")
         @test JSON.parsefile(joinpath(out, "plan.json"))["operators"]["salt"]["frozen_gives_residual"] === true
-        run, pp = AR.build_plan_run(out)
+        run, pp = AR.build_plan_run(out; cache = ALGEBRAIC_DOCUMENT_CACHE)
         node = run.root
         @test node isa AR.SolveNode
         F = node.info.frozen
@@ -1145,22 +1142,24 @@ end
             ("toy_box_lcp", "newton_inexact"), ("toy_phase_joint", "ptc"), ("toy_picard_roots", "picard"),
             ("picard_pairing", "picard"),
         )
-        function go(ls)
+        function solve_with_gmres(ls)
             rc = JSON.parsefile(joinpath(PFIX, fixture, "$case.run.json"))
             rc["model"] = joinpath(PFIX, fixture, rc["model"])
-            ls === nothing || (rc["schedule"]["method"]["linsolve"] = ls)
+            rc["schedule"]["method"]["linsolve"] = ls
             f = joinpath(mktempdir(), "rc.json")
             write(f, JSON.json(rc))
             out = mktempdir()
             AR.write_plan(AR.plan(f), out)
-            run, _ = AR.build_plan_run(out)
+            run, _ = AR.build_plan_run(out; cache = ALGEBRAIC_DOCUMENT_CACHE)
             AR.forward!(run)
             @test run.retcode == "Success"
             return run.outputs[end][2]
         end
-        direct = go(nothing)
+        direct, _ = AR.build_plan_run(_algebraic_golden(fixture, case); cache = ALGEBRAIC_DOCUMENT_CACHE)
+        AR.forward!(direct)
+        @test direct.retcode == "Success"
         for ls in (Dict("gmres" => Dict()), Dict("gmres" => Dict("precond" => "none", "restart" => 2)))
-            @test isapprox(go(ls), direct; rtol = 1.0e-10, atol = 1.0e-10)
+            @test isapprox(solve_with_gmres(ls), direct.outputs[end][2]; rtol = 1.0e-10, atol = 1.0e-10)
         end
     end
 end

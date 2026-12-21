@@ -614,7 +614,13 @@ const PLAN_FILES = String[]
         "pointwise_chemistry/auto", "reseact_shaped/named", "toy_advection_reaction/strang", "toy_robertson/rodas4",
     )
     fixture_drafts = Dict{String, EarthSciIntegrator.PlanDraft}()
+    round_trip_builds = Dict{Any, EarthSciIntegrator.BuiltDocument}()
+    previous_fixture = ""
     @testset "fixture $fixture/$case" for (fixture, case) in cases
+        if fixture != previous_fixture
+            empty!(round_trip_builds)
+            previous_fixture = fixture
+        end
         key = "$fixture/$case"
         # `validate = "full"` (D188): the band-value files need ForwardDiff's
         # values, which only the numerical checks compute.
@@ -804,9 +810,13 @@ const PLAN_FILES = String[]
                     dd === a.rhs && any(h -> haskey(h["readers"], "derived/$o.rhs.esm"), get(p, "handed", Any[])) && continue
                     # A held operator's builds keep its held states' slots and
                     # take the values held at the last sampled state (§5.4.1).
-                    B = EarthSciIntegrator.build_document(
-                        parsed, L, ctx.time; fields, probes = EarthSciIntegrator.held_probes(ctx, ctx.ops[o])
-                    )
+                    probes = EarthSciIntegrator.held_probes(ctx, ctx.ops[o])
+                    # Solver variants can produce the same wire document with
+                    # the same build inputs. Share the text-loaded build and
+                    # compare it with each variant's own planner build.
+                    B = get!(round_trip_builds, (dd.bytes, L.names, ctx.time, fields, probes)) do
+                        EarthSciIntegrator.build_document(parsed, L, ctx.time; fields, probes)
+                    end
                     B.held[] = built.held[]
                     @test B.perm == built.perm && B.fields == built.fields && B.nslots == built.nslots
                     @test B.u0 == built.u0 && B.pvec == built.pvec
