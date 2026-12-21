@@ -562,6 +562,9 @@ struct SwitchingPrograms {
     ks: Vec<(usize, usize, usize)>,
     /// Per site, the side its first comparison takes where `g = 0`.
     zero: Vec<i8>,
+    /// Per site, whether each of its comparisons in the operator's
+    /// right-hand-side document reads no state (D266).
+    state_free: Vec<bool>,
     /// The switching document.
     g: RhsProgram,
     /// The right-hand-side, Jacobian and time-derivative documents with
@@ -2707,6 +2710,9 @@ pub(crate) struct Switching {
     /// Per site, the side its first comparison takes where `g = 0`, as
     /// written (spec/methods.md §16.3, D180).
     zero: Vec<i8>,
+    /// Per site, whether each of its comparisons in the operator's
+    /// right-hand-side document reads no state (D266).
+    state_free: Vec<bool>,
     /// The plan's number of parameters: a longer `p` carries shifts.
     n_params: usize,
     /// The right-hand-side, Jacobian and time-derivative documents with
@@ -2786,13 +2792,21 @@ impl Switching {
         Some(scope)
     }
 
-    /// Visit the surfaces this evaluation of `g` writes, with their slots
-    /// in the plan and in the switching document. A cell program leaves
-    /// the other cells' outputs untouched.
-    fn for_each_point(&self, scope: Option<&Scope>, mut f: impl FnMut(usize, usize)) {
+    fn state_free_points(&self) -> Vec<(usize, bool)> {
+        let mut flags = Vec::new();
+        self.for_each_point(self.scoped_cells().as_ref(), |slot, _, site| {
+            flags.push((slot, self.state_free[site]));
+        });
+        flags
+    }
+
+    /// Visit each surface this evaluation of `g` writes, giving its plan slot,
+    /// program slot and site index. A cell program leaves the other cells'
+    /// outputs untouched.
+    fn for_each_point(&self, scope: Option<&Scope>, mut f: impl FnMut(usize, usize, usize)) {
         let layout = self.g.prog.program().layout();
         if let Some((sets, cells)) = scope {
-            for site in &self.sites {
+            for (i, site) in self.sites.iter().enumerate() {
                 let block = &layout.u[site.block];
                 for cell in cells.chunks_exact(sets.len()) {
                     let mut offsets = vec![0];
@@ -2812,16 +2826,16 @@ impl Switching {
                             .collect();
                     }
                     for off in offsets {
-                        f(site.slot + off, block.base + off);
+                        f(site.slot + off, block.base + off, i);
                     }
                 }
             }
             return;
         }
-        for site in &self.sites {
+        for (i, site) in self.sites.iter().enumerate() {
             let block = &layout.u[site.block];
             for c in 0..site.cells {
-                f(site.slot + c, block.base + c);
+                f(site.slot + c, block.base + c, i);
             }
         }
     }
@@ -3637,7 +3651,7 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
     fn switches(&self) -> Vec<usize> {
         let mut slots = Vec::new();
         if let Some(s) = &self.switching {
-            s.for_each_point(s.scoped_cells().as_ref(), |slot, _| slots.push(slot));
+            s.for_each_point(s.scoped_cells().as_ref(), |slot, _, _| slots.push(slot));
         }
         slots
     }
@@ -3653,17 +3667,23 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
             })
             .unwrap_or_default()
     }
+    fn switch_state_free(&self) -> Vec<(usize, bool)> {
+        self.switching
+            .as_ref()
+            .map(Switching::state_free_points)
+            .unwrap_or_default()
+    }
     fn switching(&self, out: &mut [f64], u: &[T], p: &[f64], t: f64) {
         let Some(s) = &self.switching else {
             return;
         };
         let scope = s.scoped_cells();
         let done = s.g.eval_with_scope(u, p, t, scope.is_some(), |du| {
-            s.for_each_point(scope.as_ref(), |slot, off| out[slot] = du[off]);
+            s.for_each_point(scope.as_ref(), |slot, off, _| out[slot] = du[off]);
         });
         if let Err(e) = done {
             self.record("switching", e);
-            s.for_each_point(scope.as_ref(), |slot, _| out[slot] = f64::NAN);
+            s.for_each_point(scope.as_ref(), |slot, _, _| out[slot] = f64::NAN);
         }
     }
     fn forcing_refresh_times(&self) -> Vec<f64> {
@@ -5400,7 +5420,11 @@ fn load_plan_from<T: Scalar>(
         let read = |path: &str| files.doc(path).map_err(|e| refuse(&b.name, path, e));
         let doc = read(&b.rhs_path)?;
         let mut mine: Vec<(usize, crate::switching::Site)> = Vec::new();
+        // A site is state-free here when each of its comparisons in this
+        // document is (D266).
+        let mut free: BTreeMap<usize, bool> = BTreeMap::new();
         for s in found {
+            let state_free = s.state_free;
             let k = match site_index.find(&s, |k| k) {
                 Some((k, _, _)) => k,
                 None => {
@@ -5411,6 +5435,7 @@ fn load_plan_from<T: Scalar>(
                 }
             };
             mine.push((k, sites[k].0.clone()));
+            *free.entry(k).or_insert(true) &= state_free;
         }
         // Two of the document's sites may be cells of one found before.
         mine.sort_by_key(|(k, _)| *k);
@@ -5453,6 +5478,7 @@ fn load_plan_from<T: Scalar>(
                     .map(|(k, s)| (*k, sites[*k].1, s.cells()))
                     .collect(),
                 zero: mine.iter().map(|(k, _)| sites[*k].0.zero).collect(),
+                state_free: mine.iter().map(|(k, _)| free[k]).collect(),
                 g,
                 rhs,
                 jac,
@@ -5523,6 +5549,7 @@ fn load_plan_from<T: Scalar>(
                     g,
                     sites,
                     zero: sp.zero,
+                    state_free: sp.state_free,
                     n_params: m.params.len(),
                     rhs: shifted(sp.rhs, &b.rhs_prog, rhs_path)?,
                     jac: match (&b.jac_prog, jac_path) {
@@ -9141,6 +9168,7 @@ mod tests {
             sites: Switching::bind_sites(&g, &[(ids[0], 0, 4), (ids[1], 4, 4)]).unwrap(),
             g: bind(g),
             zero: vec![1, 1],
+            state_free: vec![false, true],
             n_params: 0,
             rhs: Some(shifted),
             jac: None,
@@ -9171,7 +9199,7 @@ mod tests {
             let second = u.map(|x| x - 1.5);
             let wanted_slots = [want[0], want[1], 4 + want[0], 4 + want[1]];
             let mut bound = Vec::new();
-            sw.for_each_point(cell_scope().as_ref(), |slot, off| {
+            sw.for_each_point(cell_scope().as_ref(), |slot, off, _| {
                 bound.push(slot);
                 let expected = if slot < 4 {
                     first[slot]
@@ -9184,7 +9212,7 @@ mod tests {
             let mut reported = Vec::new();
             let scope = sw.scoped_cells();
             sw.g.eval_with_scope(&u, &p, 0.0, scope.is_some(), |du| {
-                sw.for_each_point(scope.as_ref(), |slot, off| {
+                sw.for_each_point(scope.as_ref(), |slot, off, _| {
                     reported.push(slot);
                     assert_eq!(du[off].to_bits(), full_g[off].to_bits());
                 });
@@ -9195,6 +9223,13 @@ mod tests {
             } else {
                 assert_eq!(reported, [0, 1, 2, 3, 4, 5, 6, 7]);
             }
+            assert_eq!(
+                sw.state_free_points(),
+                reported
+                    .into_iter()
+                    .map(|slot| (slot, slot >= 4))
+                    .collect::<Vec<_>>()
+            );
         }
         // If a shifted document cannot use a cell program, it may still
         // read shifts at other cells, so keep monitoring every surface.

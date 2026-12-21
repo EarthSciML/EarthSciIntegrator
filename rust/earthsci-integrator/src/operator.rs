@@ -410,6 +410,14 @@ pub trait Operator<T: Scalar>: Send + Sync {
     fn switch_zero_sides(&self) -> Vec<(usize, i8)> {
         Vec::new()
     }
+    /// Per switching surface of [`switches`](Self::switches), `(K,
+    /// state_free)`: whether its switching function, as the operator's
+    /// documents write it, reads no state, directly or through observeds
+    /// (spec/methods.md §16.4, D266). A surface not listed is taken to read
+    /// one.
+    fn switch_state_free(&self) -> Vec<(usize, bool)> {
+        Vec::new()
+    }
     /// `out[K] = g_K(u, p, t)` for each of its switching surfaces `K`
     /// (spec/methods.md §16.2); `out` is long enough for every one.
     fn switching(&self, out: &mut [f64], u: &[T], p: &[f64], t: f64) {}

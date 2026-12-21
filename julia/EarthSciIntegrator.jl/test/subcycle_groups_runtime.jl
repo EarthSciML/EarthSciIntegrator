@@ -150,7 +150,7 @@ end
     gs = [g.slots["SwitchingEval.g_$k[1,1]"] for (k, _) in sites]
     @test gs[1] > gs[2]
     gsites = [(4 * i - 3, slot, 4) for (i, slot) in enumerate(gs)]
-    sw = SG.SwitchingDocs(gsites, Int8[s.zero for (_, s) in sites], g, sd, nothing, nothing, ntuple(_ -> SG.EpochSetRef(), 4)...)
+    sw = SG.SwitchingDocs(gsites, Int8[s.zero for (_, s) in sites], g, sd, nothing, nothing, ntuple(_ -> SG.EpochSetRef(), 4)...; state_free = [false, true])
     op = (sw = sw, nparams = 0, forcing = nothing)
     zero = Dict("op" => "makearray", "args" => [], "regions" => [[[1, 2], [1, 2]]], "values" => [0.0])
     hd = bind(build(document(Dict("x" => state, "h" => state), [rate("Z.x", "Z.h"), rate("Z.h", zero)])), L)
@@ -164,7 +164,7 @@ end
     for (cell, within, outside) in [(2, [2, 4], [1, 3]), (1, [1, 3], [2, 4])]
         scope = SG.GroupCells(cps, reshape(Int32[cell], 1, 1))
         points = Tuple{Int, Int}[]
-        SG.foreach_switching_point((slot, off) -> push!(points, (slot, off)), sw, scope)
+        SG.foreach_switching_point((slot, off, _) -> push!(points, (slot, off)), sw, scope)
         @test points == [(4 * i + j, gs[i + 1] + j - 1) for i in 0:1 for j in within]
         task_local_storage(:esi_group_cells, scope) do
             for d in (held, shifted)
@@ -182,12 +182,13 @@ end
             reported = Int[]
             gc = SG.switching_cells(sw)
             SG.evaluate(g, u, Float64[], 0.0; at_cells = gc !== nothing) do du
-                SG.foreach_switching_point(sw, gc) do slot, off
+                SG.foreach_switching_point(sw, gc) do slot, off, _
                     push!(reported, slot)
                     @test du[off] === full_g[slot]
                 end
             end
             @test reported == (gc === nothing ? collect(1:8) : vcat(within, within .+ 4))
+            @test SG.switch_state_free(sw) == [slot => (slot > 4) for slot in reported]
         end
     end
     # A shifted document without a cell program may still read shifts at

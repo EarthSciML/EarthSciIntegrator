@@ -469,6 +469,87 @@ fn zero_side_of_a_site_is_its_first_comparisons() {
     assert_eq!([">", "<=", ">=", "<"].map(zero_side), [-1, -1, 1, 1]);
 }
 
+/// D266: a site whose operands read no state, directly or through
+/// observeds, is state-free; `t` alone does not make it read one, and a
+/// declared variable that is neither a parameter nor given by an equation
+/// is taken to be a state.
+#[test]
+fn a_site_reads_a_state_or_is_a_function_of_t_and_data() {
+    use earthsci_integrator::switching::discover;
+    let eq = |x: &str, op: &str, a: Value, b: Value| {
+        json!({"lhs": {"op": "D", "args": [x], "wrt": "t"},
+               "rhs": {"op": "ifelse", "args": [{"op": op, "args": [a, b]}, 1.0, 0.0]}})
+    };
+    let mut vars: serde_json::Map<String, Value> =
+        ["s", "o", "r", "a", "b", "c", "d", "e", "f", "g", "u"]
+            .iter()
+            .map(|v| (v.to_string(), json!({"type": "unknown", "default": 0.0})))
+            .collect();
+    vars.insert("k".into(), json!({"type": "parameter", "default": 0.0}));
+    let mul = |a: &str, b: &str| json!({"op": "*", "args": [a, b]});
+    let doc = json!({"models": {"M": {"variables": vars, "equations": [
+        {"lhs": {"op": "D", "args": ["M.s"], "wrt": "t"}, "rhs": 1.0},
+        // `M.o` is fed by a parameter and `t`, `M.r` by a state.
+        {"lhs": "M.o", "rhs": mul("M.k", "t")},
+        {"lhs": "M.r", "rhs": mul("M.s", "t")},
+        eq("M.a", ">", json!("M.o"), json!(0.0)),
+        eq("M.b", ">=", json!("t"), json!(1.0)),
+        eq("M.c", "<", json!("M.k"), json!("t")),
+        eq("M.d", ">", json!("M.r"), json!(0.0)),
+        eq("M.e", ">", json!("M.s"), json!("M.o")),
+        // `M.u` is declared, not a parameter, and has no equation.
+        eq("M.f", ">", json!({"op": "+", "args": ["M.u", "t"]}), json!(0.0)),
+    ]}}});
+    let found: Vec<(Value, bool)> = discover(&doc)
+        .into_iter()
+        .map(|s| (s.a, s.state_free))
+        .collect();
+    assert_eq!(
+        found,
+        vec![
+            (json!("M.o"), true),
+            (json!("t"), true),
+            (json!("M.k"), true),
+            (json!("M.r"), false),
+            (json!("M.s"), false),
+            (json!({"op": "+", "args": ["M.u", "t"]}), false),
+        ]
+    );
+}
+
+#[test]
+fn state_free_discovery_reuses_shared_observed_dependencies() {
+    use earthsci_integrator::switching::discover;
+
+    let mut vars = serde_json::Map::new();
+    let mut eqs = Vec::new();
+    for i in 0..=35 {
+        let name = format!("q{i}");
+        vars.insert(name.clone(), json!({"type": "unknown", "shape": ["cell"]}));
+        let rhs = if i == 0 {
+            json!("t")
+        } else {
+            let prev = format!("M.q{}", i - 1);
+            json!({"op": "+", "args": [prev, prev]})
+        };
+        eqs.push(json!({"lhs": format!("M.{name}"), "rhs": rhs}));
+    }
+    for i in 0..2 {
+        let name = format!("x{i}");
+        vars.insert(name.clone(), json!({"type": "unknown", "shape": ["cell"]}));
+        let operand = json!({"op": "+", "args": ["t", {"op": "index", "args": ["M.q35", "i"]}]});
+        eqs.push(json!({
+            "lhs": {"op": "D", "args": [format!("M.{name}")], "wrt": "t"},
+            "rhs": {"op": "faq", "args": [], "output_idx": ["i"], "ranges": {"i": [1, 2]},
+                "expr": {"op": "ifelse", "args": [{"op": ">", "args": [operand, i]}, 1, 0]}}
+        }));
+    }
+    let doc = json!({"models": {"M": {"variables": vars, "equations": eqs}}});
+    let sites = discover(&doc);
+    assert_eq!(sites.len(), 2);
+    assert!(sites.iter().all(|s| s.cells() == 2 && s.state_free));
+}
+
 #[test]
 fn zero_start_resolves_outgoing_modes_before_checking_sliding() {
     let out = plan_case("slide", "Rodas4", "_zero_start", |rc| {

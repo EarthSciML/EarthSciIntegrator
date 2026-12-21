@@ -1442,11 +1442,15 @@ site, its first plan-wide slot, the slot of its function `g_K`'s first cell
 in the switching document `g`, and its cells; the right-hand-side,
 Jacobian and time-derivative documents with their comparisons shifted, where
 they have any; and the forcing sets each last evaluated with. The blocks of
-`g` for the sites are kept in site order for group-local evaluation.
+`g` for the sites are kept in site order for group-local evaluation. Per
+site, `zero` is the side its first comparison takes where `g = 0` and
+`state_free` whether every comparison of the site in the operator's
+right-hand-side document reads no state (D266).
 """
 struct SwitchingDocs
     sites::Vector{NTuple{3, Int}}
     zero::Vector{Int8}
+    state_free::Vector{Bool}
     g::PlanDocument
     rhs::Union{Nothing, ShiftedDoc}
     jac::Union{Nothing, ShiftedDoc}
@@ -1459,10 +1463,13 @@ struct SwitchingDocs
     products::Dict{String, Any}
 end
 
-function SwitchingDocs(sites, zero, g, rhs, jac, time, g_fs, rhs_fs, jac_fs, time_fs; products = Dict{String, Any}())
+function SwitchingDocs(
+        sites, zero, g, rhs, jac, time, g_fs, rhs_fs, jac_fs, time_fs;
+        products = Dict{String, Any}(), state_free = fill(false, length(sites))
+    )
     by_base = Dict(b.base => b for b in EarthSciAST.tile_layout(g.prog).u)
     blocks = EarthSciAST.TileBlock[by_base[gs] for (_, gs, _) in sites]
-    return SwitchingDocs(sites, zero, g, rhs, jac, time, g_fs, rhs_fs, jac_fs, time_fs, blocks, products)
+    return SwitchingDocs(sites, zero, state_free, g, rhs, jac, time, g_fs, rhs_fs, jac_fs, time_fs, blocks, products)
 end
 
 """
@@ -1533,17 +1540,17 @@ function switching_cells(sw::SwitchingDocs)
     return gc
 end
 
-"""Visit the plan and program slots of the surfaces written by this evaluation of `g`."""
+"""Visit the plan slot, program slot, and site index of each surface written by this evaluation of `g`."""
 function foreach_switching_point(f, sw::SwitchingDocs, gc)
     if gc === nothing
-        for (slot, gs, n) in sw.sites, c in 0:(n - 1)
-            f(slot + c, gs + c)
+        for (site, (slot, gs, n)) in enumerate(sw.sites), c in 0:(n - 1)
+            f(slot + c, gs + c, site)
         end
         return nothing
     end
     # The other cells of a cell program's output are unspecified.
     sets = gc.programs.sets
-    for ((slot, gs, _), block) in zip(sw.sites, sw.blocks)
+    for (site, ((slot, gs, _), block)) in enumerate(zip(sw.sites, sw.blocks))
         for cell in eachcol(gc.cells)
             ranges = map(block.sets, block.storage) do set, storage
                 i = findfirst(==(set), sets)
@@ -1553,7 +1560,7 @@ function foreach_switching_point(f, sw::SwitchingDocs, gc)
             end
             for coords in Iterators.product(ranges...)
                 offset = sum((c - first(r)) * stride for (c, r, stride) in zip(coords, block.storage, block.strides); init = 0)
-                f(slot + offset, gs + offset)
+                f(slot + offset, gs + offset, site)
             end
         end
     end
@@ -1570,7 +1577,7 @@ function switches(op::PlannedOperator)
     slots = Int[]
     sw = op_switching(op)
     sw === nothing && return slots
-    foreach_switching_point((slot, _) -> push!(slots, slot), sw, switching_cells(sw))
+    foreach_switching_point((slot, _, _) -> push!(slots, slot), sw, switching_cells(sw))
     return slots
 end
 function switch_zero_sides(op::PlannedOperator)
@@ -1578,12 +1585,24 @@ function switch_zero_sides(op::PlannedOperator)
     sw === nothing && return Pair{Int, Int8}[]
     return Pair{Int, Int8}[k => z for ((slot, _, n), z) in zip(sw.sites, sw.zero) for k in slot:(slot + n - 1)]
 end
+function switch_state_free(op::PlannedOperator)
+    sw = op_switching(op)
+    sw === nothing && return Pair{Int, Bool}[]
+    return switch_state_free(sw)
+end
+function switch_state_free(sw::SwitchingDocs)
+    flags = Pair{Int, Bool}[]
+    foreach_switching_point(sw, switching_cells(sw)) do slot, _, site
+        push!(flags, slot => sw.state_free[site])
+    end
+    return flags
+end
 function switching!(op::PlannedOperator, out, u, p, t)
     sw = op_switching(op)
     sw === nothing && return out
     gc = switching_cells(sw)
     return evaluate(sw.g, u, p, t, _doc_forcing(op, sw.g, sw.g_fs, t); at_cells = gc !== nothing) do du
-        foreach_switching_point(sw, gc) do slot, gs
+        foreach_switching_point(sw, gc) do slot, gs, _
             out[slot] = du[gs]
         end
         out
@@ -1893,6 +1912,7 @@ end
 
 switches(o::LeafOperator) = switches(o.op)
 switch_zero_sides(o::LeafOperator) = switch_zero_sides(o.op)
+switch_state_free(o::LeafOperator) = switch_state_free(o.op)
 switching!(o::LeafOperator, out, x, p, t) = with_full_state(u -> switching!(o.op, out, u, p, t), o, x)
 
 holds(o::LeafOperator) = holds(o.op)
@@ -2809,6 +2829,9 @@ function plan_problem(
     nslots = 0
     function switching_docs(n, rhs_src, found, r, j, tdoc; restricted)
         mine = Pair{Int, Site}[]
+        # A site is state-free here when each of its comparisons in this
+        # document is (D266).
+        free = Dict{Int, Bool}()
         for s in found
             hit = find_site(siteindex, s)
             k = if hit === nothing
@@ -2819,6 +2842,7 @@ function plan_problem(
                 first(hit)
             end
             push!(mine, k => sites[k][1])
+            free[k] = get(free, k, true) & s.state_free
         end
         # Two of the document's sites may be cells of one found before.
         unique!(first, sort!(mine; by = first))
@@ -2895,7 +2919,7 @@ function plan_problem(
                 stime = time_src === nothing ? nothing : shifted(JSON.parse(time_src), "time_derivative", tdoc)
                 SwitchingDocs(
                     gsites, Int8[sites[k][1].zero for (k, _) in mine], g, srhs, sjac, stime, EpochSetRef(), EpochSetRef(), EpochSetRef(), EpochSetRef();
-                    products
+                    products, state_free = Bool[free[k] for (k, _) in mine]
                 )
             end
         end
