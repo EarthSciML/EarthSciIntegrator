@@ -1349,6 +1349,34 @@ function Base.iterate(::DeferredPoints, (v, i))
     return i > length(v) ? nothing : (v[i], (v, i + 1))
 end
 
+"""The vector of a point list, built at its first use when deferred."""
+point_vector(x::Vector) = x
+point_vector(x::DeferredPoints) = resolve(x.data)
+
+# The band products' loops. An operator's point list is typed as a union of a
+# vector and a deferred list, so a loop over the field itself is not inferred
+# and boxes every entry; these take the vector. `k` is a point's index in the
+# band values: its position for an operator's points, its first entry for a
+# leaf's.
+function _band_jvp!(out, vals, pts::Vector{NTuple{3, Int}}, v, ::Val{leaf}) where {leaf}
+    @inbounds for (i, (k, r, c)) in enumerate(pts)
+        out[r] += vals[leaf ? k : i] * v[c]
+    end
+    return out
+end
+function _band_vjp!(out, vals, pts::Vector{NTuple{3, Int}}, w, ::Val{leaf}) where {leaf}
+    @inbounds for (i, (k, r, c)) in enumerate(pts)
+        out[c] += vals[leaf ? k : i] * w[r]
+    end
+    return out
+end
+function _band_entries!(out, vals, pts::Vector{NTuple{3, Int}})
+    for (k, r, c) in pts
+        addentry!(out, r, c, vals[k])
+    end
+    return out
+end
+
 """
     StateShapes(load)
 
@@ -1897,21 +1925,13 @@ function jac!(op::PlannedOperator, out, u, p, t)
 end
 
 function jvp_u!(op::PlannedOperator, out, u, p, t, v)
-    return with_band_values(op, u, p, t) do vals
-        @inbounds for (k, (_, r, c)) in enumerate(op.points)
-            out[r] += vals[k] * v[c]
-        end
-        out
-    end
+    pts = point_vector(op.points)
+    return with_band_values(vals -> _band_jvp!(out, vals, pts, v, Val(false)), op, u, p, t)
 end
 
 function vjp_u!(op::PlannedOperator, out, u, p, t, w)
-    return with_band_values(op, u, p, t) do vals
-        @inbounds for (k, (_, r, c)) in enumerate(op.points)
-            out[c] += vals[k] * w[r]
-        end
-        out
-    end
+    pts = point_vector(op.points)
+    return with_band_values(vals -> _band_vjp!(out, vals, pts, w, Val(false)), op, u, p, t)
 end
 
 # ---------------------------------------------------------------------------
@@ -2031,24 +2051,16 @@ function rhs!(o::LeafOperator, out, x, p, t)
 end
 
 function jac!(o::LeafOperator, out, x, p, t)
+    pts = point_vector(o.points)
     return with_full_state(o, x) do u
-        with_band_values(o.op, u, p, t) do vals
-            for (k, r, c) in o.points
-                addentry!(out, r, c, vals[k])
-            end
-            out
-        end
+        with_band_values(vals -> _band_entries!(out, vals, pts), o.op, u, p, t)
     end
 end
 
 function jvp_u!(o::LeafOperator, out, x, p, t, v)
+    pts = point_vector(o.points)
     return with_full_state(o, x) do u
-        with_band_values(o.op, u, p, t) do vals
-            @inbounds for (k, r, c) in o.points
-                out[r] += vals[k] * v[c]
-            end
-            out
-        end
+        with_band_values(vals -> _band_jvp!(out, vals, pts, v, Val(true)), o.op, u, p, t)
     end
 end
 
@@ -2070,13 +2082,9 @@ function ft!(o::LeafOperator, out, x, p, t)
 end
 
 function vjp_u!(o::LeafOperator, out, x, p, t, w)
+    pts = point_vector(o.points)
     return with_full_state(o, x) do u
-        with_band_values(o.op, u, p, t) do vals
-            @inbounds for (k, r, c) in o.points
-                out[c] += vals[k] * w[r]
-            end
-            out
-        end
+        with_band_values(vals -> _band_vjp!(out, vals, pts, w, Val(true)), o.op, u, p, t)
     end
 end
 
