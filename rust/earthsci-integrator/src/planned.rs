@@ -37,7 +37,8 @@ use earthsci_integrator_planner::numeric::{
     band_field, band_operators, band_scatter, CellProgram, CellScratch, Dofs, Forcing, Program,
 };
 use earthsci_integrator_solvers::linalg::{
-    ColumnAxis, ColumnLayout, ColumnVar, PreparedScatter, ReducedScatter, SparseBlockMatrix,
+    CellBlockLayout, ColumnAxis, ColumnLayout, ColumnVar, PreparedScatter, ReducedScatter,
+    SparseBlockMatrix,
 };
 use serde_json::{json, Value};
 use std::borrow::Cow;
@@ -497,12 +498,17 @@ pub(crate) struct ColumnPoints {
     offsets: Vec<(usize, usize)>,
 }
 
+/// A cell block layout and the storage offsets resolved for one leaf operator.
+pub(crate) type BlockOffsets = (Arc<CellBlockLayout>, Vec<(usize, usize)>);
+
 /// Where the Jacobian's band-field values are accumulated for this leaf.
 /// A column layout is immutable, so its offsets can be resolved once.
 enum JacScatter<'a, T> {
     Column(&'a mut [T], &'a [(usize, usize)]),
     Reduced(PreparedScatter<'a, T>),
     Indexed(&'a mut MatrixStorage<T>, &'a [(usize, usize, usize)]),
+    /// Sparse blocks with dense storage, at offsets resolved once.
+    Offsets(&'a mut SparseBlockMatrix<T>, &'a [(usize, usize)]),
 }
 
 impl<'a, T: Scalar> JacScatter<'a, T> {
@@ -549,6 +555,11 @@ impl<'a, T: Scalar> JacScatter<'a, T> {
             Self::Indexed(matrix, points) => {
                 for &(k, r, c) in points.iter() {
                     matrix.add(r, c, value(k));
+                }
+            }
+            Self::Offsets(matrix, offsets) => {
+                for &(k, at) in offsets.iter() {
+                    matrix.add_at(at, value(k));
                 }
             }
         }
@@ -3330,6 +3341,33 @@ impl PlannedOperator {
             return false;
         };
         self.assemble(u, p, t, JacScatter::Reduced(scatter));
+        true
+    }
+
+    /// Assemble into sparse blocks with dense storage, resolving offsets once per layout.
+    pub(crate) fn jac_dense_blocks<T: Scalar>(
+        &self,
+        matrix: &mut SparseBlockMatrix<T>,
+        leaf_dofs: Option<&[usize]>,
+        u: &[T],
+        p: &[f64],
+        t: f64,
+        cache: &mut Option<BlockOffsets>,
+    ) -> bool {
+        let Some(layout) = matrix.block_layout() else {
+            return false;
+        };
+        if cache.as_ref().is_none_or(|(l, _)| !Arc::ptr_eq(l, layout)) {
+            let offsets = match leaf_dofs {
+                Some(dofs) => matrix.dense_offsets(|| self.leaf_points(dofs)),
+                None => matrix.dense_offsets(|| self.points.iter().copied()),
+            };
+            *cache = offsets.map(|o| (Arc::clone(layout), o));
+        }
+        let Some((_, offsets)) = cache else {
+            return false;
+        };
+        self.assemble(u, p, t, JacScatter::Offsets(matrix, offsets));
         true
     }
 

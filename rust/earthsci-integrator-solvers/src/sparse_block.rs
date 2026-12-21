@@ -195,6 +195,54 @@ impl<T: Scalar> SparseBlockMatrix<T> {
         self.implicit_zero = T::zero();
     }
 
+    /// The layout of uniform or mixed blocks, `None` for a reduction.
+    pub fn block_layout(&self) -> Option<&Arc<CellBlockLayout>> {
+        self.layout.as_ref()
+    }
+
+    /// Resolve each `(entry, row, column)` point to `(entry, offset)` for
+    /// blocks with dense storage. For sparse columns or a reduction, return
+    /// `None` without calling `points`. Reject points that cross blocks, as
+    /// [`add`](Self::add) does for dense storage.
+    pub fn dense_offsets<I: Iterator<Item = (usize, usize, usize)>>(
+        &self,
+        points: impl FnOnce() -> I,
+    ) -> Option<Vec<(usize, usize)>> {
+        if self.columns.is_some() {
+            return None;
+        }
+        let layout = self.layout.as_ref()?;
+        Some(
+            points()
+                .map(|(k, row, col)| {
+                    let same_block = match &self.blocks {
+                        Blocks::Uniform(ncells) => row % ncells == col % ncells,
+                        Blocks::Mixed(layout) => layout.same_block(row, col),
+                        Blocks::Reduced(..) => unreachable!("a reduction has no layout"),
+                    };
+                    assert!(
+                        same_block,
+                        "sparse Jacobian entry ({row}, {col}) crosses cell blocks"
+                    );
+                    (
+                        k,
+                        layout.offset(row, col).expect("an entry within its block"),
+                    )
+                })
+                .collect(),
+        )
+    }
+
+    /// Adds `value` at a storage offset [`dense_offsets`](Self::dense_offsets)
+    /// gave: what [`add`](Self::add) does at that entry.
+    pub fn add_at(&mut self, k: usize, value: T) {
+        if !self.stored[k] {
+            self.stored[k] = true;
+            self.data[k] = T::zero();
+        }
+        self.data[k] += value;
+    }
+
     pub(crate) fn add(&mut self, row: usize, col: usize, value: T) {
         let same_block = match &self.blocks {
             Blocks::Uniform(ncells) => row % ncells == col % ncells,
@@ -774,6 +822,56 @@ mod tests {
         }
         check::<f32>();
         check::<f64>();
+    }
+
+    #[test]
+    fn dense_offsets_add_what_add_adds() {
+        fn check<T: Scalar>() {
+            // Two mixed blocks; a repeated entry, an off-diagonal entry
+            // stored only by the scatter, and a value of negative zero.
+            let layout =
+                Arc::new(CellBlockLayout::new(5, vec![vec![0, 2, 4], vec![1, 3]]).unwrap());
+            let points = [
+                (0, 0, 0),
+                (1, 2, 0),
+                (2, 4, 2),
+                (3, 2, 0),
+                (4, 3, 1),
+                (5, 1, 3),
+            ];
+            let v = [3.0, -0.0, 0.5, 1e30, -2.0, 7.0];
+            let mut expected = SparseBlockMatrix::<T>::mixed(Arc::clone(&layout));
+            let mut actual = expected.clone();
+            let offsets = actual.dense_offsets(|| points.into_iter()).unwrap();
+            for _ in 0..2 {
+                expected.clear();
+                actual.clear();
+                for &(k, r, c) in &points {
+                    expected.add(r, c, T::from_f64(v[k]));
+                }
+                for &(k, at) in &offsets {
+                    actual.add_at(at, T::from_f64(v[k]));
+                }
+                assert_eq!(actual.stored, expected.stored);
+                for (&a, &b) in actual.data.iter().zip(&expected.data) {
+                    assert_eq!(a.to_f64().to_bits(), b.to_f64().to_bits());
+                }
+            }
+            // A reduction has no offsets of its own.
+            let pattern = Arc::new(BlockReduction::from_pattern(3, [(1, 0)]).unwrap());
+            assert!(SparseBlockMatrix::<T>::reduced(2, pattern)
+                .dense_offsets(|| points.into_iter())
+                .is_none());
+        }
+        check::<f32>();
+        check::<f64>();
+    }
+
+    #[test]
+    #[should_panic(expected = "crosses cell blocks")]
+    fn dense_offsets_refuse_an_entry_between_blocks() {
+        let layout = Arc::new(CellBlockLayout::new(4, vec![vec![0, 2], vec![1, 3]]).unwrap());
+        SparseBlockMatrix::<f64>::mixed(layout).dense_offsets(|| [(0, 0, 1)].into_iter());
     }
 
     #[test]
