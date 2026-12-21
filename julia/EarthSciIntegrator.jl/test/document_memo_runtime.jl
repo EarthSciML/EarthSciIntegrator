@@ -61,7 +61,7 @@ poison!(d) = lock(() -> foreach(w -> fill!(w.du, NaN), d.pool), d.lock)
         u2[2] = 5.0
         scope = ESI.GroupCells(ESI.CellPrograms(["cell"]), reshape(Int32[2], 1, 1))
         at_cell(v) = task_local_storage(:esi_group_cells, scope) do
-            @test ESI.group_cell_program(d.prog) !== nothing
+            @test ESI.group_cell_program(d) !== nothing
             f(v, p, 0.0)
         end
 

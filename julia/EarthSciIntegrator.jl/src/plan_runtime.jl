@@ -154,7 +154,7 @@ and every evaluation of a reader sets the reader's states of their names to
 the values (D269), as handed-on values are set (§6.14). In a group of a
 subcycle the values are evaluated at the group's cells when every reader
 has a cell program over the group's sets, and over the whole domain
-otherwise (`readers`, their programs).
+otherwise (`readers`, the documents that read the invariants).
 """
 mutable struct InvariantDoc
     op::String
@@ -2546,14 +2546,12 @@ function plan_problem(
         end
     end
     handed_names(d) = String[q for (_, _, q) in get(handed_readers, "derived/" * basename(d.path), ())]
-    bound_readers = Dict{String, Any}()
-    reader_progs = Dict{String, Any}()
+    bound_readers = Dict{String, PlanDocument}()
     function bind_handed(d, opname)
         rel = "derived/" * basename(d.path)
         haskey(handed_readers, rel) || return d
         r = with_handed(d, handed_readers[rel], opname)
-        bound_readers[rel] = r.handed
-        reader_progs[rel] = r.prog
+        bound_readers[rel] = r
         return r
     end
     wrt = adjoint === nothing ? String[] : adjoint["wrt"]
@@ -3178,8 +3176,7 @@ function plan_problem(
         kind in ("map", "limit") || continue
         ev = observed_eval(n, kind, d, L, pnames; handed = get(handed_readers, "derived/" * basename(d.path), nothing))
         if haskey(handed_readers, "derived/" * basename(d.path))
-            bound_readers["derived/" * basename(d.path)] = ev.resid.handed
-            reader_progs["derived/" * basename(d.path)] = ev.resid.prog
+            bound_readers["derived/" * basename(d.path)] = ev.resid
         end
         feeds = reads_data(d.prog, kv)
         if kind == "map"
@@ -3229,7 +3226,7 @@ function plan_problem(
     # as a map or limit document is, and every reader's handed states of
     # their lengths.
     hdocs = Any[observed_eval(h.node, "handed", d, L, pnames) for (h, d) in zip(hspans, handed_docs)]
-    for (rel, states) in bound_readers, (key, idx, sl) in states
+    for (rel, d) in bound_readers, (key, idx, sl) in d.handed
         want = length(hdocs[key].fdofs[idx])
         length(sl) == want || throw(
             ConfigError("$rel: its handed state for $(hspans[key].observeds[idx]) has $(length(sl)) elements, the handed value $want")
@@ -3244,7 +3241,7 @@ function plan_problem(
         name, length(L.names), u0, p, pnames, tspan, ops, maps, variables,
         Function[], nothing, false, algebraic, limits, switching, dims,
         isempty(hspans) ? nothing :
-            (hspans, hdocs, [Any[reader_progs[rel] for (rel, states) in bound_readers if any(x -> x[1] == key, states)] for key in eachindex(hspans)])
+            (hspans, hdocs, [PlanDocument[d for d in values(bound_readers) if any(x -> x[1] == key, d.handed)] for key in eachindex(hspans)])
     )
     baked_defaults = Dict{String, Float64}()
     pending_baked_defaults = Tuple{PlanDocument, Set{String}}[]

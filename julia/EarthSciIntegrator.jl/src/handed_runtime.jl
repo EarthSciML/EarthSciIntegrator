@@ -73,12 +73,12 @@ struct HandedRuntime
     enter::Dict{String, Vector{Int}}
     leave::Dict{String, Vector{Int}}
     member::Dict{String, Vector{Int}}
-    # Each span's readers' programs: in a group the handed document is
+    # Each span's reader documents: in a group the handed document is
     # evaluated at the group's cells only when each has a cell program, and
     # over the whole domain otherwise, so that a reader evaluated over the
     # whole domain (one reading another cell) finds its values there; at
     # the group's cells the two are the same bits (spec/methods.md §18.5).
-    readers::Vector{Vector{Any}}
+    readers::Vector{Vector{PlanDocument}}
 end
 
 """The sequence node `id` of the schedule below `n`, or `nothing`."""
@@ -139,7 +139,7 @@ end
 """Read only the slots written by a group's producer, with offsets relative to each frozen output block."""
 function handed_values(F, u, p, t, fs = nothing)
     d = F.observeds
-    gc = group_cell_program(d.prog)
+    gc = group_cell_program(d)
     gc === nothing && return frozen_values(F, u, p, t, fs)
     blocks = cell_read_blocks(d, gc.sets)
     return evaluate_frozen(F, u, p, t, fs) do du
@@ -232,7 +232,7 @@ function with_invariant_states(d::PlanDocument, inv)
         r === nothing || push!(states, (inv, idx, collect(r)))
     end
     isempty(states) && return d
-    any(r -> r === d.prog, inv.readers) || push!(inv.readers, d.prog)
+    any(r -> r.pool === d.pool, inv.readers) || push!(inv.readers, d)
     return _with(d; handed = d.handed === nothing ? states : vcat(d.handed, states))
 end
 
