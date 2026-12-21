@@ -1142,7 +1142,7 @@ end
             ("toy_box_lcp", "newton_inexact"), ("toy_phase_joint", "ptc"), ("toy_picard_roots", "picard"),
             ("picard_pairing", "picard"),
         )
-        function solve_with_gmres(ls)
+        function solve_with_gmres(ls, precond, restart)
             rc = JSON.parsefile(joinpath(PFIX, fixture, "$case.run.json"))
             rc["model"] = joinpath(PFIX, fixture, rc["model"])
             rc["schedule"]["method"]["linsolve"] = ls
@@ -1151,6 +1151,9 @@ end
             out = mktempdir()
             AR.write_plan(AR.plan(f), out)
             run, _ = AR.build_plan_run(out; cache = ALGEBRAIC_DOCUMENT_CACHE)
+            node = only(n for n in AR.allnodes(run.root) if n isa AR.SolveNode)
+            gmres = node.method.gmres
+            @test gmres !== nothing && (gmres.precond, gmres.restart) == (precond, restart)
             AR.forward!(run)
             @test run.retcode == "Success"
             return run.outputs[end][2]
@@ -1158,8 +1161,9 @@ end
         direct, _ = AR.build_plan_run(_algebraic_golden(fixture, case); cache = ALGEBRAIC_DOCUMENT_CACHE)
         AR.forward!(direct)
         @test direct.retcode == "Success"
-        for ls in (Dict("gmres" => Dict()), Dict("gmres" => Dict("precond" => "none", "restart" => 2)))
-            @test isapprox(solve_with_gmres(ls), direct.outputs[end][2]; rtol = 1.0e-10, atol = 1.0e-10)
+        for (options, precond, restart) in ((Dict(), :ilu0, 0), (Dict("precond" => "none", "restart" => 2), :none, 2))
+            result = solve_with_gmres(Dict("gmres" => options), precond, restart)
+            @test isapprox(result, direct.outputs[end][2]; rtol = 1.0e-10, atol = 1.0e-10)
         end
     end
 end

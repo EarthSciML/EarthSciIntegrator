@@ -472,6 +472,13 @@ const EXPECTED_FLAGS = Dict(
 
 const PLAN_FILES = String[]
 
+function round_trip_document!(cache, bytes)
+    return get!(cache, bytes) do
+        parsed = EarthSciAST.load_string(bytes)
+        (parsed, EarthSciAST.serialize_esm_file(parsed))
+    end
+end
+
 @testset "planner on EarthSciASTDiff" begin
     @testset "sampled states (§5.5.1)" begin
         r = EarthSciIntegrator.splitmix_unit
@@ -614,10 +621,12 @@ const PLAN_FILES = String[]
         "pointwise_chemistry/auto", "reseact_shaped/named", "toy_advection_reaction/strang", "toy_robertson/rodas4",
     )
     fixture_drafts = Dict{String, EarthSciIntegrator.PlanDraft}()
+    round_trip_documents = Dict{String, Tuple{EarthSciAST.EsmFile, Dict{String, Any}}}()
     round_trip_builds = Dict{Any, EarthSciIntegrator.BuiltDocument}()
     previous_fixture = ""
     @testset "fixture $fixture/$case" for (fixture, case) in cases
         if fixture != previous_fixture
+            empty!(round_trip_documents)
             empty!(round_trip_builds)
             previous_fixture = fixture
         end
@@ -802,8 +811,8 @@ const PLAN_FILES = String[]
                 docs = Any[(a.rhs, rb, Vector{Int}[])]
                 o in fonly || push!(docs, (a.jac, EarthSciIntegrator.jac_built!(b, ctx, ctx.ops[o]), jfields))
                 for (dd, built, fields) in docs
-                    parsed = EarthSciAST.load_string(dd.bytes)
-                    @test EarthSciAST.serialize_esm_file(parsed) == EarthSciAST.serialize_esm_file(dd.file)
+                    parsed, serialized = round_trip_document!(round_trip_documents, dd.bytes)
+                    @test serialized == EarthSciAST.serialize_esm_file(dd.file)
                     # §6.14: the pass of handed-on observeds rewrites a
                     # reader's right-hand side after the planner's last build
                     # of it (its handed observeds become states).
@@ -1006,7 +1015,10 @@ const PLAN_FILES = String[]
         @test set > 0
         dd = EarthSciIntegrator.DerivedDocument(doc)
         @test occursin("1267650600228229401496703205376", dd.bytes)
-        @test EarthSciAST.serialize_esm_file(dd.file) == EarthSciAST.serialize_esm_file(EarthSciAST.load_string(dd.bytes))
+        cache = Dict{String, Tuple{EarthSciAST.EsmFile, Dict{String, Any}}}()
+        round_trip = round_trip_document!(cache, dd.bytes)
+        @test round_trip[2] == EarthSciAST.serialize_esm_file(dd.file)
+        @test round_trip_document!(cache, dd.bytes) === round_trip
     end
 
     # The 18 scalar unknowns per cell block exceed the automatic threshold.
