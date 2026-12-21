@@ -881,8 +881,9 @@ fn line_search_reuses_the_minimum_after_a_rejected_breakpoint() {
     )
     .unwrap();
     let u = [0.5];
+    let ops: [Arc<dyn Operator<f64>>; 1] = [op.clone()];
     let r = Residual {
-        ops: &[op.clone()],
+        ops: &ops,
         dofs: &info.dofs,
         u: &u,
         t: 0.0,
