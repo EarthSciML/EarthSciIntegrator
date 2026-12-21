@@ -343,7 +343,7 @@ end
             )
             planpath = joinpath(target, "plan.json")
             write(planpath, JSON.json(plan))
-            run, _ = build_plan_run(target)
+            run, _ = build_plan_run(target; threads = 2)
             _, validated = build_plan_run(target; eager_jacobians = true)
             @test getfield(validated.prob.operators["decay"], :jac) isa EarthSciIntegrator.PlanDocument
 
@@ -385,12 +385,13 @@ end
         @test all(x -> fetch(x) == expected, js)
         @test handle.value !== nothing
         @test d_op.jac === handle.value
+        expected_threads = applicable(EarthSciIntegrator.EarthSciAST.rhs_workspace, d_op.rhs.prog, 2) ? min(2, Threads.nthreads()) : 1
+        @test d_op.jac.threads == expected_threads
         @test vjp_u!(d_op, zero(u), u, p, t, v) == vjp_u!(eager, zero(u), u, p, t, v)
         rm(dir; recursive = true)
         cache = Dict{Any, Any}()
         serial = plan_problem(plandir; cache, threads = 1).prob.operators["decay"].rhs
         parallel = plan_problem(plandir; cache, threads = 2).prob.operators["decay"].rhs
-        expected_threads = applicable(EarthSciIntegrator.EarthSciAST.rhs_workspace, serial.prog, 2) ? min(2, Threads.nthreads()) : 1
         @test serial.threads == 1
         @test parallel.threads == expected_threads
         @test (serial.pool === parallel.pool) == (expected_threads == 1)

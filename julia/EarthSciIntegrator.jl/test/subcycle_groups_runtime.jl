@@ -483,14 +483,14 @@ end
             out = joinpath(dirname(rc), "plan")
             mkpath(out)
             SG.write_plan(SG.plan(rc), out)
-            runs = map((1, 4)) do threads
+            runs = map((1, 2)) do threads
                 run, _ = SG.build_plan_run(out; threads)
                 SG.forward!(run; history = true)
                 run
             end
             serial, threaded = runs
             node = only(n for n in SG.allnodes(threaded.root) if n isa SG.GroupedSubcycleNode)
-            @test node.threads == 4
+            @test node.threads == 2
             @test all(>(0), node.costs)
             @test threaded.retcode == serial.retcode == "Success"
             @test reinterpret(UInt64, threaded.u) == reinterpret(UInt64, serial.u)
@@ -504,8 +504,17 @@ end
             if case == "limits"
                 @testset "the merge uses only the groups' writes" begin
                     ctx = SG.ExecCtx(1, 1.0, Dict{String, Int}(), SG.ForwardMode(SG.Tape(), Dict{String, SG.ControllerState}()))
+                    # Force the planned limit down its whole-domain path inside the executor tasks.
+                    entry = only(node.limits[1].entries)
+                    d = threaded.prob.limits[entry].resid
+                    for cells in node.cells
+                        cells.memo[d.pool] = nothing
+                    end
                     state, counts = SG._advance_groups_threaded!(threaded, ctx, node, SGGroupStart(threaded.u0), 0.0, 1.0)
                     @test counts == only(_sg_records(serial)).groups
+                    if d.threads > 1
+                        @test !isempty(d.serial_pool) && all(w -> w.valid, d.serial_pool)
+                    end
                     for x in ("Box.x", "Box.z")
                         d = SG.variable_dofs(serial.prob, x)
                         @test state[d] == serial.u[d]

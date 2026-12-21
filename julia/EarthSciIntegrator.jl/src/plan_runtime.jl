@@ -455,6 +455,7 @@ struct PlanDocument
     u0::Vector{Float64}
     threads::Int
     pool::Vector{DocWorkspace}
+    serial_pool::Vector{DocWorkspace}
     lock::ReentrantLock
     # A held operator's document (spec/plan.md §5.4.1, D165): per held
     # observed, the slots of its state, and the held inputs whose values
@@ -509,7 +510,7 @@ end
 """`d` with another `path` (the plan directory's own, for a document a cache built for another plan), `perm`, `pidx`, `array_inputs`, `held`, `handed`, `fpidx` or `builds` (that plan's)."""
 _with(d::PlanDocument; path = d.path, perm = d.perm, pidx = d.pidx, array_inputs = d.array_inputs, held = d.held, handed = d.handed, fpidx = d.fpidx, builds = d.builds) =
     PlanDocument(
-    String(path), d.prog, d.nslots, perm, pidx, array_inputs, d.slots, d.u0, d.threads, d.pool, d.lock, held, handed,
+    String(path), d.prog, d.nslots, perm, pidx, array_inputs, d.slots, d.u0, d.threads, d.pool, d.serial_pool, d.lock, held, handed,
     d.f!, d.prob, d.flat, d.source, d.projection_prepared, d.load_builds, d.baked, d.fpnames, fpidx, d.dataprob, builds,
     perm === d.perm ? d.cell_bindings : empty(d.cell_bindings), d.cell_blocks
 )
@@ -890,7 +891,7 @@ function build_flat_document(
         keep = keep || ic_reads(flat, structural)
     end
     return PlanDocument(
-        String(path), prog, nslots, Int[], Int[], ArrayInputs(), slots, Float64.(u0), threads, DocWorkspace[w], ReentrantLock(), nothing, nothing,
+        String(path), prog, nslots, Int[], Int[], ArrayInputs(), slots, Float64.(u0), threads, DocWorkspace[w], DocWorkspace[], ReentrantLock(), nothing, nothing,
         prob.f!, prob, keep ? flat : nothing, source, projection_prepared, load_builds, baked, fpnames, Int[], Ref{Any}(nothing), builds,
         Tuple{Union{Nothing, Vector{Int}}, Vector{Int}}[], Dict{Vector{String}, Union{Nothing, Vector{CellReadBlock}}}()
     )
@@ -964,14 +965,14 @@ function bind_document(d::PlanDocument, L::DofLayout, pnames::Vector{String}, op
     return invariant === nothing ? r : with_invariant_states(r, invariant)
 end
 
-function _acquire(d::PlanDocument)::DocWorkspace
+function _acquire(d::PlanDocument, pool = d.pool)::DocWorkspace
     w = lock(d.lock) do
-        isempty(d.pool) ? nothing : pop!(d.pool)
+        isempty(pool) ? nothing : pop!(pool)
     end
     w === nothing || return w
-    return DocWorkspace(d.prog, d.nslots, length(d.pidx), d.threads)
+    return DocWorkspace(d.prog, d.nslots, length(d.pidx), pool === d.pool ? d.threads : 1)
 end
-_release(d::PlanDocument, w::DocWorkspace) = lock(() -> push!(d.pool, w), d.lock)
+_release(d::PlanDocument, w::DocWorkspace, pool = d.pool) = lock(() -> push!(pool, w), d.lock)
 
 function _check_f64(u, p)
     (eltype(u) <: Float64 && eltype(p) <: Float64) || throw(
@@ -1018,8 +1019,12 @@ function evaluate(f, d::PlanDocument, u, p, t, fs = nothing, shifts = (); at_cel
     # A group of a subcycle (D196) evaluates a document only at its
     # cells (spec/methods.md §18.5), when the document has a cell program.
     gc = at_cells ? group_cell_program(d) : nothing
+    # Concurrent executors already share the worker budget. Use a serial
+    # workspace if one needs a whole-domain evaluation.
+    pool = gc === nothing && d.threads > 1 && get(task_local_storage(), :esi_executor_task, false) === true ?
+        d.serial_pool : d.pool
     profiled = _profile_document_start()
-    w = _acquire(d)
+    w = _acquire(d, pool)
     try
         U, P = w.U, w.P
         # An evaluation at cells leaves the output of no whole-domain one.
@@ -1085,7 +1090,7 @@ function evaluate(f, d::PlanDocument, u, p, t, fs = nothing, shifts = (); at_cel
         # whole-domain bounds scan so only the callback's indices are read.
         return f(@inbounds view(w.du, remap))
     finally
-        _release(d, w)
+        _release(d, w, pool)
         _profile_document_stop(profiled, d.path, gc === nothing ? :domain : :cells, gc === nothing ? 0 : size(gc.cells, 2))
     end
 end
@@ -2773,7 +2778,7 @@ function plan_problem(
             throw(ConfigError("the plan has kept observeds and no kept document $KEPT_DOCUMENT"))
         kept_path, _, kept_bytes = checked_rel(KEPT_DOCUMENT, "the kept document")
         # Among `docs`, so that its baked parameters are checked as the others'.
-        docs[("kept", "kept", false)] = build_plan_document(kept_path, "kept", tspan; builds, json = String(kept_bytes), arrays = slots)
+        docs[("kept", "kept", false)] = build_plan_document(kept_path, "kept", tspan; builds, json = String(kept_bytes), arrays = slots, threads = doc_workers)
     end
     # §6.13 (D251): each solved operator's invariant document, built as a
     # map document.
@@ -2784,14 +2789,14 @@ function plan_problem(
         haskey(plan["derived"], rel) && plan["derived"][rel]["kind"] == "invariant" ||
             throw(ConfigError("operator '$o' has invariant observeds and no invariant document $rel"))
         path, _, _ = checked_rel(rel, "the invariant document of '$o'")
-        invariant_docs[o] = docs[(o, "invariant", false)] = build_plan_document(path, "invariant", tspan; builds, arrays = slots)
+        invariant_docs[o] = docs[(o, "invariant", false)] = build_plan_document(path, "invariant", tspan; builds, arrays = slots, threads = doc_workers)
     end
     # §6.14 (D262): include handed documents in parameter discovery and the
     # served-plan checks, like the other documents that produce observeds.
     handed_docs = map(hspans) do h
         get!(docs, (h.document, "handed", false)) do
             path, _, bytes = checked_rel(h.document, "the handed document")
-            build_plan_document(path, h.node, tspan; builds, json = String(bytes), arrays = slots)
+            build_plan_document(path, h.node, tspan; builds, json = String(bytes), arrays = slots, threads = doc_workers)
         end
     end
     # A held operator's documents hold its held observeds as states beside

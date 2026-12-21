@@ -782,6 +782,7 @@ function _advance_groups_threaded!(run, ctx, node::GroupedSubcycleNode, u, ta, t
             for (k, v) in outer
                 tls[k] = v
             end
+            tls[:esi_executor_task] = true
             # Each thread keeps its own band values (`band_cache`).
             tls[:esi_group_threaded] = true
             while true
