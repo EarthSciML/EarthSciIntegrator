@@ -21,3 +21,7 @@ repository = "https://github.com/EarthSciML/EarthSciIntegrator"
 earthsci-integrator-solvers = { path = "earthsci-integrator-solvers", version = "0.10.0" }
 earthsci-integrator-planner = { path = "earthsci-integrator-planner", version = "0.10.0" }
 
+
+# EarthSciAST PR #1116 provides the filled cell-lane API pending release.
+[patch.crates-io]
+earthsci-ast = { git = "https://github.com/EarthSciML/EarthSciAST.git", rev = "38902183ce8e8d1ec664d7879f1d1027eaea5ca4" }
