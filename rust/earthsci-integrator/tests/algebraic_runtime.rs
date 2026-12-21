@@ -693,8 +693,9 @@ fn newton_shift_keeps_the_solution() {
 /// are nearly proportional, so the shifted Newton step runs along the
 /// near-null direction, on which the merit is flat; the root, a = 0 and
 /// b = 0.5 / 1.001, is on the face where a is absent. On the halving ladder
-/// alone the iteration creeps along the valley at the forced 2^-10 and takes
-/// 152 iterations; the breakpoint where a reaches 0 crosses it at once.
+/// alone the iteration creeps along the valley at the forced 2^-10 and does
+/// not converge in 50 iterations; the breakpoint where a reaches 0 crosses it
+/// at once.
 fn valley(name: &str, maxiter: usize) -> Result<(ForwardRun<f64>, Dofs), Error> {
     run_variant("adjoint_box", "newton", name, |model, cfg| {
         let e = |k: usize| json!({"op": "index", "args": ["z", k]});

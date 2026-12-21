@@ -1052,9 +1052,10 @@ end
     # K_i - 1e-3 z_i with α = (4.62, 1) and K = (0.3, 0). The shifted Newton
     # step runs along the near-null direction, on which the merit is flat;
     # the root, a = 0 and b = 0.5 / 1.001, is on the face where a is absent.
-    # The halving ladder alone creeps at the forced 2^-10 (152 iterations);
-    # the breakpoint where a reaches 0 crosses the valley at once. The
-    # iterates are pinned bit for bit, as the Rust runtime's test pins them.
+    # The halving ladder alone creeps at the forced 2^-10 and does not
+    # converge in 50 iterations; the breakpoint where a reaches 0 crosses the
+    # valley at once. The iterates are pinned bit for bit, as the Rust
+    # runtime's test pins them.
     @testset "line search breakpoints cross a flat valley" begin
         e(k) = Dict("op" => "index", "args" => ["z", k])
         at(v) = Dict("op" => "index", "args" => [v, "i"])
