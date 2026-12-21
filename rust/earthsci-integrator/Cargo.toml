@@ -19,9 +19,9 @@ repository.workspace = true
 # emissions need; esm 2.3.0 (the pointwise lift on every route, deprecated
 # `neg`/`pow`, canonical unit spelling).
 # 0.20.1 provides the XLA fragments used by the whole-step backend.
-earthsci-ast = { version = "0.21.1", default-features = false, features = ["solve"] }
+earthsci-ast = { version = "0.22.0", default-features = false, features = ["solve"] }
 # Reading the plan's band positions (esm-jacobian-spec §4).
-earthsci-astdiff = "0.9.3"
+earthsci-astdiff = "0.9.5"
 # The planner's canonical order, derived-document evaluation and band
 # scatter (its `numeric` module), shared so that a plan is read the way it
 # was checked.
