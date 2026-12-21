@@ -1543,6 +1543,9 @@ pub(crate) struct Document {
     /// values and, per held observed in order, the program offset of its
     /// state in this document.
     held: Option<(Arc<HeldState>, HeldBinding)>,
+    /// A reader of handed-on values (spec/plan.md §6.14, D262): its handed
+    /// states, set from the open spans' values at every evaluation.
+    handed: crate::handed::Binding,
     /// Its evaluations at cells, by cell sets, built on first use inside a
     /// [`CellScope`] (D196); `None` for sets it has no cell program over.
     at_cells: ScopePrograms,
@@ -1644,6 +1647,11 @@ impl Drop for CellScope {
 /// Whether the calling thread is in a [`CellScope`] of some cells.
 pub(crate) fn in_cell_scope() -> bool {
     CELL_SCOPE.with(|c| c.borrow().is_some())
+}
+
+/// The current scope's sets, if any.
+pub(crate) fn cell_scope_sets() -> Option<Arc<[String]>> {
+    CELL_SCOPE.with(|c| c.borrow().as_ref().map(|(s, _)| s.clone()))
 }
 
 /// The current scope's sets and cells, if any.
@@ -1992,11 +2000,13 @@ fn node_eval_cells<R>(
     t: f64,
     fs: &ForcingSet,
     extra: &[(usize, &[f64])],
+    fill_extra: impl FnOnce(&mut CellScratch),
     g: impl FnOnce(&[f64]) -> R,
 ) -> Result<R, String> {
     const ALONE: &str = "served a failure: evaluated alone";
     let popped = pool.lock().expect("cell pool").pop();
     let mut s = popped.unwrap_or_else(scratch);
+    fill_extra(&mut s);
     let mut g = Some(g);
     let mut r = prog.eval_cells_by(
         &mut s,
@@ -2104,6 +2114,7 @@ impl Document {
             shifts: Vec::new(),
             remap: None,
             held: None,
+            handed: crate::handed::Binding::default(),
             at_cells: Mutex::new(Vec::new()),
             relax_lanes: Mutex::new(Vec::new()),
             relax_cells: Mutex::new(Vec::new()),
@@ -2211,6 +2222,7 @@ impl Document {
         t: f64,
         fs: &ForcingSet,
         extra: &[(usize, &[f64])],
+        keep: &[Arc<crate::handed::Values>],
         g: impl FnOnce(&[f64]) -> R,
     ) -> Result<R, String> {
         // D252: a lane's run of a node round takes its column served with
@@ -2232,6 +2244,7 @@ impl Document {
                     t,
                     fs,
                     extra,
+                    |s| self.handed.fill_cells(keep, s),
                     g,
                 );
             }
@@ -2246,6 +2259,7 @@ impl Document {
         }
         let popped = sc.pool.lock().expect("cell pool").pop();
         let mut s = popped.unwrap_or_else(|| self.prog.cell_scratch(&sc.cp));
+        self.handed.fill_cells(keep, &mut s);
         // A lane of a lock-step batch (D232) evaluates in rounds: its one
         // cell's evaluation is collected, served with the other lanes' in
         // one lane-program call, and taken in the round's second pass.
@@ -2328,7 +2342,17 @@ impl Document {
             let fs = self
                 .array_inputs
                 .forcing_set(&self.prog, self.timeline.at(t), p)?;
-            eval_state(&self.prog, u, pv, t, &fs, extra, g)
+            let mut keep = Vec::new();
+            self.handed.values(false, &mut keep)?;
+            eval_state(
+                &self.prog,
+                u,
+                pv,
+                t,
+                &fs,
+                &self.handed.extra(extra, &keep),
+                g,
+            )
         })
     }
 
@@ -2404,7 +2428,10 @@ impl Document {
             let fs = self
                 .array_inputs
                 .forcing_set(&self.prog, self.timeline.at(t), p)?;
-            self.eval_scoped(&sc, &cells, &read, pv, t, &fs, &[], g)
+            let mut keep = Vec::new();
+            self.handed.values(true, &mut keep)?;
+            let extra = self.handed.extra(&[], &keep);
+            self.eval_scoped(&sc, &cells, &read, pv, t, &fs, &extra, &keep, g)
         };
         if !crate::profile::enabled() || crate::lanes::round_collecting() {
             return inner();
@@ -2435,6 +2462,9 @@ impl Document {
         let fs = self
             .array_inputs
             .forcing_set(&self.prog, self.timeline.at(t), p)?;
+        // §6.14: a reader's handed states.
+        let mut keep = Vec::new();
+        self.handed.values(scoped.is_some(), &mut keep)?;
         if let Some((state, binding)) = &self.held {
             // §5.4.1: the held states from the values held at the step's
             // start.
@@ -2471,11 +2501,20 @@ impl Document {
                             pv,
                             t,
                             &set,
-                            &[],
+                            &self.handed.extra(&[], &keep),
+                            &keep,
                             g,
                         );
                     }
-                    return eval_state(&self.prog, u, pv, t, &set, &[], g);
+                    return eval_state(
+                        &self.prog,
+                        u,
+                        pv,
+                        t,
+                        &set,
+                        &self.handed.extra(&[], &keep),
+                        g,
+                    );
                 }
             };
             let extra: Vec<(usize, &[f64])> = offs
@@ -2484,15 +2523,43 @@ impl Document {
                 .map(|(&o, v)| (o, v.as_slice()))
                 .collect();
             if let Some((sc, cells)) = scoped {
-                return self.eval_scoped(&sc, &cells, |j| u[j].to_f64(), pv, t, &fs, &extra, g);
+                return self.eval_scoped(
+                    &sc,
+                    &cells,
+                    |j| u[j].to_f64(),
+                    pv,
+                    t,
+                    &fs,
+                    &self.handed.extra(&extra, &keep),
+                    &keep,
+                    g,
+                );
             }
-            return eval_state(&self.prog, u, pv, t, &fs, &extra, g);
+            return eval_state(
+                &self.prog,
+                u,
+                pv,
+                t,
+                &fs,
+                &self.handed.extra(&extra, &keep),
+                g,
+            );
         }
         if self.remap.is_none() && self.shifts.is_empty() {
             if let Some((sc, cells)) = scoped {
-                return self.eval_scoped(&sc, &cells, |j| u[j].to_f64(), pv, t, &fs, &[], g);
+                return self.eval_scoped(
+                    &sc,
+                    &cells,
+                    |j| u[j].to_f64(),
+                    pv,
+                    t,
+                    &fs,
+                    &self.handed.extra(&[], &keep),
+                    &keep,
+                    g,
+                );
             }
-            return eval_state(&self.prog, u, pv, t, &fs, &[], g);
+            return eval_state(&self.prog, u, pv, t, &fs, &self.handed.extra(&[], &keep), g);
         }
         // A shifted document: its shift states from `p` (0 past its end),
         // its output in the plan document's layout; a shifted product
@@ -2514,9 +2581,27 @@ impl Document {
             .collect();
         let Some((blocks, n)) = self.remap.as_ref() else {
             if let Some((sc, cells)) = scoped {
-                return self.eval_scoped(&sc, &cells, |j| u[j].to_f64(), pv, t, &fs, &extra, g);
+                return self.eval_scoped(
+                    &sc,
+                    &cells,
+                    |j| u[j].to_f64(),
+                    pv,
+                    t,
+                    &fs,
+                    &self.handed.extra(&extra, &keep),
+                    &keep,
+                    g,
+                );
             }
-            return eval_state(&self.prog, u, pv, t, &fs, &extra, g);
+            return eval_state(
+                &self.prog,
+                u,
+                pv,
+                t,
+                &fs,
+                &self.handed.extra(&extra, &keep),
+                g,
+            );
         };
         let remap = |du: &[f64]| {
             let mut out = vec![0.0; *n];
@@ -2526,9 +2611,27 @@ impl Document {
             g(&out)
         };
         if let Some((sc, cells)) = scoped {
-            return self.eval_scoped(&sc, &cells, |j| u[j].to_f64(), pv, t, &fs, &extra, remap);
+            return self.eval_scoped(
+                &sc,
+                &cells,
+                |j| u[j].to_f64(),
+                pv,
+                t,
+                &fs,
+                &self.handed.extra(&extra, &keep),
+                &keep,
+                remap,
+            );
         }
-        eval_state(&self.prog, u, pv, t, &fs, &extra, remap)
+        eval_state(
+            &self.prog,
+            u,
+            pv,
+            t,
+            &fs,
+            &self.handed.extra(&extra, &keep),
+            remap,
+        )
     }
 
     /// Reads the shifts of `p` past the plan's parameters into this shifted
@@ -4456,6 +4559,40 @@ fn load_plan_from<T: Scalar>(
             "plan.json: kept observeds without a kept document, or a kept document without kept observeds".into(),
         ));
     }
+    // §6.14 (D262): the handed-on observeds' spans, and per reader
+    // document its handed states `(span, value, name)`.
+    let handed_specs = crate::handed::parse(&plan).map_err(cfg)?;
+    if !handed_specs.is_empty() {
+        if data.compiler == Some(Compiler::Xla) {
+            return Err(Error::Unimplemented(
+                "the plan hands observeds on (its pass handed_observeds, spec/plan.md §6.14), which the XLA compiler does not lower: plan it with passes.handed_observeds false, or run it with the native compiler".into(),
+            ));
+        }
+        let adjoint = plan.get("checkpoint_schedule").is_some()
+            || output.as_ref().is_some_and(|o| o.adjoint.is_some());
+        if adjoint {
+            return Err(cfg(
+                "plan.json: the plan hands observeds on (its pass handed_observeds, spec/plan.md §6.14), which an adjoint does not differentiate through: plan it with passes.handed_observeds false".into(),
+            ));
+        }
+        for h in &handed_specs {
+            if plan["derived"][&h.document]["kind"].as_str() != Some(crate::handed::HANDED_KIND) {
+                return Err(cfg(format!(
+                    "plan.json: the handed document {} is not in derived with kind handed",
+                    h.document
+                )));
+            }
+        }
+    }
+    let mut readers: HashMap<String, Vec<(usize, usize, String)>> = HashMap::new();
+    for (key, h) in handed_specs.iter().enumerate() {
+        for (path, names) in &h.readers {
+            readers
+                .entry(path.clone())
+                .or_default()
+                .extend(names.iter().map(|(q, i)| (key, *i, q.clone())));
+        }
+    }
     // §6.13 (D251): each solved operator's invariant observeds and
     // document.
     let mut invariant_docs: BTreeMap<String, (Vec<String>, String)> = BTreeMap::new();
@@ -4749,7 +4886,45 @@ fn load_plan_from<T: Scalar>(
             ),
             None => (None, false),
         };
-        let this = program_dofs(&rhs_prog, |n| held_names.iter().any(|h| h == n));
+        // §6.14: a reader's handed states are its own, not the model's; an
+        // operator something differentiates never reads them.
+        let handed_names: Vec<&str> = readers
+            .get(&rhs_path)
+            .into_iter()
+            .flatten()
+            .map(|(_, _, q)| q.as_str())
+            .collect();
+        // An operator with held inputs does not locate its switching
+        // surfaces: its right-hand side is evaluated as written.
+        let located = !sites.is_empty() && !entry["held"].is_array();
+        if !handed_names.is_empty() && (first != "rhs" || located) {
+            return Err(refuse(
+                name,
+                &rhs_path,
+                "it reads handed-on values (spec/plan.md §6.14), and it is a residual document or has located switching surfaces",
+            ));
+        }
+        // A handed value is a constant to anything that differentiates its
+        // reader: the operator's derivative documents must be built from the
+        // full right-hand side, before the substitution, so they declare
+        // none of the handed states.
+        for (prog, path) in [(&jac_prog, &jac_path), (&time_prog, &time_path)] {
+            if let (Some(prog), Some(path)) = (prog, path) {
+                if let Some(q) = handed_names
+                    .iter()
+                    .find(|q| prog.state_layout().iter().any(|b| b.name == **q))
+                {
+                    return Err(refuse(
+                        name,
+                        path,
+                        format!("it declares {q}, a handed-on value of its right-hand-side document (spec/plan.md §6.14): a derivative built after the substitution, to which the value would be a constant"),
+                    ));
+                }
+            }
+        }
+        let this = program_dofs(&rhs_prog, |n| {
+            held_names.iter().any(|h| h == n) || handed_names.contains(&n)
+        });
         if let (Some(jp), Some(jprog)) = (&jac_path, &jac_prog) {
             let jac_states = program_dofs(jprog, |n| {
                 n.starts_with(&format!("{JACOBIAN_MODEL}.")) || held_names.iter().any(|h| h == n)
@@ -4832,6 +5007,12 @@ fn load_plan_from<T: Scalar>(
             .build_slot_program(path, tspan, &forcing, &mut slots)
             .map_err(|e| refuse(name, path, e))?;
         limit_programs.insert(path.as_str(), prog);
+    }
+    for h in &handed_specs {
+        let prog = files
+            .build_slot_program(&h.document, tspan, &forcing, &mut slots)
+            .map_err(|e| refuse(&h.node, &h.document, e))?;
+        limit_programs.insert(h.document.as_str(), prog);
     }
     let mut m = match (model, &state_path) {
         (Some(m), _) => m,
@@ -4987,6 +5168,9 @@ fn load_plan_from<T: Scalar>(
     });
 
     let mut operators: Vec<Arc<dyn Operator<T>>> = Vec::new();
+    // §6.14: every reader's handed states, by document, checked against the
+    // handed documents once they are built.
+    let mut handed_bound: Vec<(String, crate::handed::Binding, Arc<Program>)> = Vec::new();
     // Each algebraic operator's unknowns and bounds (spec/plan.md §5.9.7).
     let mut algebraic = BTreeMap::new();
     for b in &built {
@@ -5086,6 +5270,7 @@ fn load_plan_from<T: Scalar>(
                 rp,
                 jp,
                 None,
+                &[],
                 invariants.get(&b.name),
             )?;
             frozen_layout = Some(f.layout.clone());
@@ -5312,6 +5497,10 @@ fn load_plan_from<T: Scalar>(
         )
         .map_err(|e| refuse(name, rhs_path, e))?;
         rhs.label = profile_name(rhs_path);
+        if let Some(r) = readers.get(rhs_path.as_str()) {
+            rhs.bind_handed(r).map_err(|e| refuse(name, rhs_path, e))?;
+            handed_bound.push((rhs_path.clone(), rhs.handed.clone(), rhs.prog.clone()));
+        }
         let mut jacobian = match (jac_prog, jac_path) {
             (Some(jp), Some(path)) => Some({
                 let mut d = Document::new(jp, &m.dofs, &m.params, &forcing, timeline.clone())
@@ -5461,7 +5650,13 @@ fn load_plan_from<T: Scalar>(
         // A document that cannot be evaluated at the initial state is
         // refused here, with EarthSciAST's message, rather than failing
         // every step of the run.
-        let mut checked = vec![(&rhs, rhs_path)];
+        // A reader of handed-on values (§6.14) is evaluated only inside its
+        // spans; its handed documents are checked at the initial state
+        // instead, below.
+        let mut checked = vec![];
+        if rhs.handed.slots.is_empty() {
+            checked.push((&rhs, rhs_path));
+        }
         if let (Some(j), Some(path)) = (&jacobian, jac_path) {
             checked.push((j, path));
         }
@@ -5670,8 +5865,12 @@ fn load_plan_from<T: Scalar>(
             path,
             None,
             limit_programs.remove(path.as_str()),
+            readers.get(path.as_str()).map_or(&[][..], Vec::as_slice),
             None,
         )?;
+        if readers.contains_key(path.as_str()) {
+            handed_bound.push((path.clone(), f.resid.handed.clone(), f.resid.prog.clone()));
+        }
         if kind == "switching" {
             switching.insert(o.clone(), Arc::new(f));
             continue;
@@ -5738,6 +5937,63 @@ fn load_plan_from<T: Scalar>(
     if let Some(output) = &output {
         crate::output::validate(output, tspan, &m.shapes, &m.sizes)?;
     }
+    // §6.14 (D262): the handed documents, each a document of its observeds
+    // as a limit or map document is, and every reader's handed states of
+    // their lengths.
+    let mut handed = Vec::new();
+    for h in &handed_specs {
+        let f = PlannedFrozen::load(
+            &files,
+            tspan,
+            &h.node,
+            &json!({ "frozen": h.observeds }),
+            &m.dofs,
+            &m.params,
+            &forcing,
+            &timeline,
+            &[],
+            &h.document,
+            None,
+            limit_programs.remove(h.document.as_str()),
+            &[],
+            None,
+        )?;
+        {
+            use crate::algebraic::FrozenEval;
+            f.values(&m.u0, &m.p, tspan.0)
+                .map_err(|e| refuse(&h.node, &h.document, format!("at the initial state: {e}")))?;
+        }
+        let key = handed.len();
+        let progs = handed_bound
+            .iter()
+            .filter(|(_, b, _)| b.slots.iter().any(|s| s.0 == key))
+            .map(|(_, _, p)| p.clone())
+            .collect();
+        handed.push(crate::handed::HandedRun {
+            spec: h.clone(),
+            lens: f.fdofs.iter().map(Vec::len).collect(),
+            eval: Arc::new(f),
+            readers: Arc::new(crate::handed::ReaderCells::new(progs)),
+        });
+    }
+    for (path, binding, _) in &handed_bound {
+        for &(key, idx, _, len) in &binding.slots {
+            let want = handed[key].lens[idx];
+            if len != want {
+                return Err(cfg(format!(
+                    "{path}: its handed state for {} has {len} elements, the handed value {want}",
+                    handed_specs[key].observeds[idx]
+                )));
+            }
+        }
+    }
+    for path in readers.keys() {
+        if !handed_bound.iter().any(|(p, _, _)| p == path) {
+            return Err(cfg(format!(
+                "plan.json: handed lists the reader {path}, which is not a right-hand-side, map or limit document the plan runs"
+            )));
+        }
+    }
     let by_cell = m.shapes.values().all(|s| s.len() == 1 && s[0] == "cell");
     let problem = ToyProblem {
         name: plan["inputs"]["model"]["path"]
@@ -5758,6 +6014,7 @@ fn load_plan_from<T: Scalar>(
         algebraic,
         limits,
         switching,
+        handed,
         shapes: m.shapes,
     };
 
@@ -5953,7 +6210,7 @@ fn state_shapes(
 /// An algebraic operator's frozen documents (spec/plan.md §6.5), bound to
 /// their own canonical layout: the model's states and the frozen states
 /// `FrozenEval.frozen_m`.
-struct PlannedFrozen {
+pub(crate) struct PlannedFrozen {
     /// The frozen observeds, in order (the plan entry's `frozen`).
     names: Vec<String>,
     resid: Document,
@@ -5981,7 +6238,17 @@ struct PlannedFrozen {
     layout: Dofs,
     /// A frozen-layout state buffer, reused for whole-domain evaluations.
     scratch: Mutex<Vec<f64>>,
+    /// Per cell sets, each frozen observed's elements by cell, built once
+    /// ([`PlannedFrozen::cell_elements`]).
+    cell_elements: Mutex<Vec<(Vec<String>, CellElementsOf)>>,
 }
+
+/// Per cell (its indices on some cell sets), each frozen observed's
+/// elements there: `(observed, element)`.
+type CellElements = HashMap<Vec<i32>, Vec<(usize, usize)>>;
+
+/// [`CellElements`] over some cell sets, `None` when they cannot be found.
+type CellElementsOf = Option<Arc<CellElements>>;
 
 fn read_frozen_state(fromf: &[usize], j: usize, x: impl FnOnce(usize) -> f64) -> f64 {
     match fromf[j] {
@@ -6010,6 +6277,56 @@ impl PlannedFrozen {
         )
     }
 
+    /// A span's values (§6.14) into `vals`, whose buffers are reused, and
+    /// whether the document was evaluated at a group's cells. In a cell
+    /// scope, gather only the group's elements when the mapping is known.
+    pub(crate) fn handed_values_into(
+        &self,
+        x: &dyn Fn(usize) -> f64,
+        p: &[f64],
+        t: f64,
+        vals: &mut crate::handed::Buffers,
+    ) -> Result<bool, String> {
+        use crate::handed::Buffers;
+
+        let at_cells = crate::algebraic::FrozenEval::at_cells(self);
+        let at = if at_cells { cell_scope() } else { None };
+        let by = at.as_ref().and_then(|(sets, _)| self.cell_elements(sets));
+        self.eval_by(x, p, t, |du| match (&at, &by) {
+            (Some((sets, cells)), Some(by)) => {
+                if !matches!(vals, Buffers::Cells(_)) {
+                    *vals = Buffers::Cells(Vec::new());
+                }
+                let Buffers::Cells(active) = vals else {
+                    unreachable!()
+                };
+                active.resize_with(self.fslots.len(), Vec::new);
+                for v in active.iter_mut() {
+                    v.clear();
+                }
+                for cell in cells.chunks_exact(sets.len().max(1)) {
+                    for &(m, e) in by.get(cell).map_or(&[][..], Vec::as_slice) {
+                        active[m].push((e, du[self.fslots[m][e]]));
+                    }
+                }
+            }
+            _ => {
+                if !matches!(vals, Buffers::Whole(_)) {
+                    *vals = Buffers::Whole(Vec::new());
+                }
+                let Buffers::Whole(full) = vals else {
+                    unreachable!()
+                };
+                full.resize_with(self.fslots.len(), Vec::new);
+                for (v, s) in full.iter_mut().zip(&self.fslots) {
+                    v.clear();
+                    v.extend(s.iter().map(|&k| du[k]));
+                }
+            }
+        })?;
+        Ok(at_cells)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn load(
         files: &PlanDocs<'_>,
@@ -6024,6 +6341,7 @@ impl PlannedFrozen {
         rpath: &str,
         jpath: Option<&String>,
         residual: Option<RhsProgram>,
+        handed: &[(usize, usize, String)],
         invariant: Option<&Arc<Invariant>>,
     ) -> Result<PlannedFrozen, Error> {
         let rprog = match residual {
@@ -6035,7 +6353,8 @@ impl PlannedFrozen {
                     .1
             }
         };
-        let lf = program_dofs(&rprog, |_| false);
+        // §6.14: a reader's handed states are its own.
+        let lf = program_dofs(&rprog, |n| handed.iter().any(|(_, _, q)| q == n));
         let mut tolf = vec![0usize; dofs.n];
         for (st, (start, ext)) in &dofs.states {
             let r = lf.dofs_of(st).ok_or_else(|| {
@@ -6071,6 +6390,9 @@ impl PlannedFrozen {
         )
         .map_err(|e| refuse(name, rpath, e))?;
         resid.label = profile_name(rpath);
+        resid
+            .bind_handed(handed)
+            .map_err(|e| refuse(name, rpath, e))?;
         let (mut fdofs, mut fslots): (Vec<Vec<usize>>, Vec<Vec<usize>>) = (vec![], vec![]);
         loop {
             let x = format!(
@@ -6132,6 +6454,8 @@ impl PlannedFrozen {
             )
             .map_err(|e| refuse(name, rpath, e))?;
             doc.label = resid.label.clone();
+            doc.bind_handed(handed)
+                .map_err(|e| refuse(name, rpath, e))?;
             Some(doc)
         } else {
             None
@@ -6220,7 +6544,38 @@ impl PlannedFrozen {
             gslots,
             layout: lf,
             scratch: Mutex::new(Vec::new()),
+            cell_elements: Mutex::new(Vec::new()),
         })
+    }
+
+    /// Each frozen observed's elements by cell of `sets`, built once; `None`
+    /// when some frozen observed's state does not carry every one of the
+    /// sets (its values are then gathered whole).
+    fn cell_elements(&self, sets: &[String]) -> Option<Arc<CellElements>> {
+        let mut built = self.cell_elements.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, c)) = built.iter().find(|(s, _)| s[..] == sets[..]) {
+            return c.clone();
+        }
+        let doc = self.observeds.as_ref().unwrap_or(&self.resid);
+        let mut by: CellElements = HashMap::new();
+        let mut ok = true;
+        for (m, slots) in self.fslots.iter().enumerate() {
+            let name = earthsci_integrator_planner::algebraic::frozen_state(m + 1);
+            match block_cells(&doc.prog, &name, sets) {
+                Some(coords) if coords.len() == slots.len() => {
+                    for (e, c) in coords.into_iter().enumerate() {
+                        by.entry(c).or_default().push((m, e));
+                    }
+                }
+                _ => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        let c = ok.then(|| Arc::new(by));
+        built.push((sets.to_vec(), c.clone()));
+        c
     }
 
     /// The frozen layout's state at the model state `x`, its frozen states
@@ -6502,6 +6857,7 @@ impl DocCells {
                             t,
                             &fs,
                             &[],
+                            |_| {},
                             g,
                         );
                     }
@@ -6541,6 +6897,18 @@ struct PlannedRelaxCells {
 }
 
 impl Document {
+    /// Binds the handed states `(span, value, name)` the plan lists for this
+    /// document (spec/plan.md §6.14).
+    fn bind_handed(&mut self, states: &[(usize, usize, String)]) -> Result<(), String> {
+        for (key, idx, q) in states {
+            let (off, len) = self.prog.block_range(q).ok_or_else(|| {
+                format!("the plan's handed lists {q} for it, and it declares no state {q}")
+            })?;
+            self.handed.slots.push((*key, *idx, off, len));
+        }
+        Ok(())
+    }
+
     /// A copy of this plain document (no shifts, no held inputs) sharing its
     /// program, for an evaluation at cells.
     fn plain_copy(&self) -> Option<Document> {
@@ -6555,6 +6923,7 @@ impl Document {
             shifts: Vec::new(),
             remap: None,
             held: None,
+            handed: self.handed.clone(),
             at_cells: Mutex::new(Vec::new()),
             relax_lanes: Mutex::new(Vec::new()),
             relax_cells: Mutex::new(Vec::new()),
@@ -6842,6 +7211,11 @@ impl PlannedRelaxCells {
 }
 
 impl crate::algebraic::FrozenEval for PlannedFrozen {
+    fn at_cells(&self) -> bool {
+        let d = self.observeds.as_ref().unwrap_or(&self.resid);
+        d.held.is_none() && d.remap.is_none() && d.shifts.is_empty() && d.scope_cells().is_some()
+    }
+
     fn fixed_parameters(&self) -> &[(usize, f64, String)] {
         self.resid.timeline.kept().map_or(&[], |kept| &kept.fixed)
     }
@@ -7906,6 +8280,45 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn handed_values_only_store_the_active_cell() {
+        use crate::handed::Buffers;
+
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/conformance/plans/fixtures/toy_subcycle_groups/limits.golden");
+        let lp = load_plan::<f64>(&dir).unwrap();
+        let problem = lp.problem;
+        let [span] = problem.handed.as_slice() else {
+            panic!("expected one handed span");
+        };
+        let mut u = problem.u0;
+        for (i, &dof) in lp.state_dofs["Box.z"].iter().enumerate() {
+            u[dof] = (i + 1) as f64;
+        }
+        let values = |vals: &mut Buffers| {
+            span.eval
+                .handed_values_into(&|j| u[j], &problem.p, 0.0, vals)
+                .unwrap()
+        };
+        let mut buffers = Buffers::default();
+        assert!(!values(&mut buffers), "whole-domain values");
+        let Buffers::Whole(full) = &buffers else {
+            panic!("expected whole-domain buffers");
+        };
+        assert_eq!(full[0].len(), 2);
+        let expected = full[0][1].to_bits();
+        // Reuse a buffer from a different cell, as successive lanes do.
+        let mut active = Buffers::Cells(vec![vec![(0, f64::NAN)]]);
+        let _scope = CellScope::enter(Arc::from(["cell".into()]), Arc::from([2]));
+        assert!(values(&mut active), "cell-scoped values");
+        let Buffers::Cells(active) = active else {
+            panic!("expected compact cell buffers");
+        };
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].len(), 1);
+        assert_eq!((active[0][0].0, active[0][0].1.to_bits()), (1, expected));
+    }
+
     /// D265: the array parameters a document declares, read from its value
     /// or from its text, and the slots of a document under named slots.
     #[test]
@@ -8153,6 +8566,7 @@ mod tests {
             "frozen.esm",
             None,
             None,
+            &[],
             None,
         )
         .unwrap();
@@ -8445,6 +8859,7 @@ mod tests {
             "limit.esm",
             None,
             None,
+            &[],
             None,
         )
         .unwrap();

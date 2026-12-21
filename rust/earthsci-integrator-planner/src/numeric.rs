@@ -628,6 +628,16 @@ pub struct CellProgram {
 /// program's reads at one cell.
 type CellRuns = Arc<[(usize, usize, usize)]>;
 
+/// One copy from an extra state's slice into the program state.
+struct ExtraRun {
+    source: usize,
+    start: usize,
+    offset: usize,
+    len: usize,
+}
+
+type ExtraRuns = Vec<ExtraRun>;
+
 /// Per cell, the runs of the canonical state a cell program reads there
 /// (see [`Program::cell_runs`]), found at a cell's first call. `None` when
 /// the program's layout does not allow it: then every call copies the
@@ -649,9 +659,23 @@ pub struct CellScratch {
     /// The runs of the cells this caller evaluated, taken from `reads`
     /// once each.
     runs: HashMap<Vec<i32>, Option<CellRuns>, CellRunHasher>,
+    /// The program states a caller sets per evaluation (held inputs, D165;
+    /// handed-on values, D262). The layout entries are `(start, offset,
+    /// length)`, with a gap between source slices so runs stay within a
+    /// slice. The runs cache resolves each source offset to its slice.
+    extra_layout: Vec<(usize, usize, usize)>,
+    extra_runs: HashMap<Vec<i32>, Option<ExtraRuns>>,
     u: Vec<f64>,
     p: Vec<f64>,
     du: Vec<f64>,
+}
+
+impl CellScratch {
+    /// Sets an element of an extra state already gathered at the cells.
+    /// The regular state map and extra slices must leave this element alone.
+    pub fn set_extra_element(&mut self, offset: usize, value: f64) {
+        self.u[offset] = value;
+    }
 }
 
 /// A [`Program`]'s recent forcing sets, and the values a caller set for its
@@ -1092,6 +1116,8 @@ impl Program {
             eval: (cp.make)(),
             reads: Arc::clone(&cp.reads),
             runs: HashMap::default(),
+            extra_layout: Vec::new(),
+            extra_runs: Default::default(),
             u: vec![0.0; n],
             p: vec![0.0; self.p.len()],
             du: vec![0.0; n],
@@ -1211,12 +1237,82 @@ impl Program {
                 }
             }
         }
-        for &(off, vals) in extra {
-            s.u[off..off + vals.len()].copy_from_slice(vals);
+        // The states set per evaluation: at the cells only, as the state's
+        // runs there, since a cell program reads a state only at its cells
+        // (the whole of each state would be copied for every call of a
+        // group's evaluation otherwise).
+        if whole || d == 0 || !self.fill_extra_at_cells(s, extra, cells) {
+            for &(off, vals) in extra {
+                s.u[off..off + vals.len()].copy_from_slice(vals);
+            }
         }
         for (i, slot) in s.p.iter_mut().enumerate() {
             *slot = p(i);
         }
+    }
+
+    /// Writes into `s` the elements of the states `extra` (offset, values)
+    /// at `cells` (as [`Program::cell_runs`] finds them), reusing the runs
+    /// found for a cell before. Returns `false` when any cell's runs could
+    /// not be found, so the caller copies the full slices.
+    fn fill_extra_at_cells(
+        &self,
+        s: &mut CellScratch,
+        extra: &[(usize, &[f64])],
+        cells: &[i32],
+    ) -> bool {
+        if extra.is_empty() {
+            return true;
+        }
+        let d = s.reads.sets.len();
+        let layout = &mut s.extra_layout;
+        if layout.len() != extra.len()
+            || layout
+                .iter()
+                .zip(extra)
+                .any(|(&(_, o, n), &(off, v))| o != off || n != v.len())
+        {
+            layout.clear();
+            let mut start = 0;
+            for &(off, v) in extra {
+                layout.push((start, off, v.len()));
+                start += v.len() + 1;
+            }
+            s.extra_runs.clear();
+        }
+        for cell in cells.chunks_exact(d) {
+            let runs = if let Some(runs) = s.extra_runs.get(cell) {
+                runs
+            } else {
+                let runs = self.cell_runs(layout, &s.reads.sets, cell).map(|runs| {
+                    runs.into_iter()
+                        .map(|(j, offset, len)| {
+                            let source = layout.partition_point(|&(start, _, _)| start <= j) - 1;
+                            ExtraRun {
+                                source,
+                                start: j - layout[source].0,
+                                offset,
+                                len,
+                            }
+                        })
+                        .collect()
+                });
+                s.extra_runs.entry(cell.to_vec()).or_insert(runs)
+            };
+            let Some(runs) = runs else {
+                return false;
+            };
+            for &ExtraRun {
+                source,
+                start,
+                offset,
+                len,
+            } in runs
+            {
+                s.u[offset..offset + len].copy_from_slice(&extra[source].1[start..start + len]);
+            }
+        }
+        true
     }
 
     /// The names of the program's forcing slots, in slot order.
@@ -2408,6 +2504,61 @@ mod tests {
         assert_eq!(eval(&mut scratch, [5.0, 7.0]), 7.0);
         assert_eq!(scratch.runs.hasher().hashes.load(Relaxed) - hashes, 1);
         assert!(cell.reads.by_cell.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn cached_extra_runs_copy_from_the_current_strided_slices() {
+        let doc = serde_json::json!({
+            "esm": "2.4.0", "metadata": {"name": "extra-cell-runs"},
+            "index_sets": {
+                "cell": {"kind": "interval", "size": 2},
+                "level": {"kind": "interval", "size": 2}
+            },
+            "models": {"M": {
+                "variables": {
+                    "x": {"type": "unknown", "shape": ["cell", "level"], "default": 0.0},
+                    "y": {"type": "unknown", "shape": ["cell"], "default": 0.0}
+                },
+                "equations": [
+                    {"lhs": {"op": "D", "args": ["x"], "wrt": "t"}, "rhs": "x"},
+                    {"lhs": {"op": "D", "args": ["y"], "wrt": "t"}, "rhs": "y"}
+                ]
+            }}
+        });
+        let dofs = Dofs::from_shapes([("M.x".into(), vec![2, 2]), ("M.y".into(), vec![2])]);
+        let prog = Program::new(&doc, (0.0, 1.0), &dofs).unwrap();
+        let cell = prog.cell_program(&["cell".into()], 1).unwrap();
+        let mut scratch = prog.cell_scratch(&cell);
+        let (x, _) = prog.block_range("M.x").unwrap();
+        let (y, _) = prog.block_range("M.y").unwrap();
+        assert!(prog.fill_extra_at_cells(
+            &mut scratch,
+            &[(y, &[1.0, 2.0]), (x, &[3.0, 4.0, 5.0, 6.0])],
+            &[2],
+        ));
+        let runs = scratch.extra_runs[&[2][..]].as_ref().unwrap();
+        assert_eq!(runs.len(), 3);
+        for r in runs {
+            if r.offset == y + 1 {
+                assert_eq!((r.source, r.start, r.len), (0, 1, 1));
+            } else {
+                assert_eq!((r.source, r.start, r.len), (1, r.offset - x, 1));
+            }
+        }
+        assert!(prog.fill_extra_at_cells(
+            &mut scratch,
+            &[(y, &[7.0, 8.0]), (x, &[9.0, 10.0, 11.0, 12.0])],
+            &[2],
+        ));
+        assert_eq!(scratch.u[x..x + 4], [0.0, 10.0, 0.0, 12.0]);
+        assert_eq!(scratch.u[y..y + 2], [0.0, 8.0]);
+        assert!(prog.fill_extra_at_cells(
+            &mut scratch,
+            &[(x, &[13.0, 14.0, 15.0, 16.0]), (y, &[17.0, 18.0])],
+            &[2],
+        ));
+        assert_eq!(scratch.u[x..x + 4], [0.0, 14.0, 0.0, 16.0]);
+        assert_eq!(scratch.u[y..y + 2], [0.0, 18.0]);
     }
 
     #[test]

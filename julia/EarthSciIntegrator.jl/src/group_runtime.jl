@@ -545,7 +545,7 @@ function cell_read_blocks(d::PlanDocument, sets::Vector{String})
                     i in dims && continue
                     slots = Int[s + j * b.strides[i] for j in 0:(length(b.storage[i]) - 1) for s in slots]
                 end
-                push!(blocks, CellReadBlock(slots, strides))
+                push!(blocks, CellReadBlock(b.base, slots, strides))
             end
             return blocks
         end
@@ -897,6 +897,7 @@ function _group_limits!(run, ctx, node::GroupedSubcycleNode, γ, u, ta, tb, prof
             failed !== nothing && γ > failed[] && return nothing
             n0 = length(tape.records)
             u, history = _lead(run, ctx, node, child, u, a)
+            handed_before_limits!(run.handed, child, node.after, u, _params(run, ctx.mode), a)
             h, _, isstop = limit_step(prob, L, u, _params(run, ctx.mode), a, tb, "remaining")
             b = isstop ? tb : a + h
             _solve_dt!(tape, n0, length(tape.records), b - a)

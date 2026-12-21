@@ -48,6 +48,11 @@ pub trait FrozenEval: Send + Sync {
 
     /// The values of the frozen observeds `O_m` at `x`, each column-major.
     fn values(&self, x: &[f64], p: &[f64], t: f64) -> Result<Vec<Vec<f64>>, String>;
+    /// Whether [`values_by`](Self::values_by) evaluates here at the current
+    /// cell scope's cells only (its values elsewhere are not specified).
+    fn at_cells(&self) -> bool {
+        false
+    }
     /// [`values`](Self::values) at the model state read through `x`, of
     /// length `n`: an evaluator that reads only what it needs (at a group's
     /// cells, spec/methods.md §18.5) does not form the whole state.

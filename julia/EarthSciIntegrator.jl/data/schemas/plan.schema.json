@@ -117,6 +117,30 @@
       "uniqueItems": true,
       "items": {"$ref": "run-config.schema.json#/$defs/qualifiedName"}
     },
+    "handed": {
+      "description": "The handed-on observeds (spec/plan.md §6.14, D262): one entry per span, in tree order of their sequences and then by from. The span's handed document is evaluated at the entry state of child `from` of sequence `node` (and before any limit its enclosing subcycle evaluates there); each document under `readers` declares, as a state with the zero right-hand side, each name it maps to the entry of `observeds` that fills it. Absent when nothing is handed on.",
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": ["node", "from", "to", "document", "observeds", "readers"],
+        "additionalProperties": false,
+        "properties": {
+          "node": {"description": "The id of the sequence node.", "type": "string"},
+          "from": {"description": "The child (0-based) at whose entry state the handed document is evaluated.", "type": "integer", "minimum": 0},
+          "to": {"description": "The last child (0-based) whose documents read the values; they are dropped after it.", "type": "integer", "minimum": 0},
+          "document": {"description": "The handed document, derived/<node>.<from>.handed.esm: FrozenEval.frozen_m holds the m-th entry of observeds.", "type": "string", "pattern": "^derived/[A-Za-z0-9_.-]+\\.handed\\.esm$"},
+          "observeds": {"description": "The handed observeds, in code-point order: the names the handed document evaluates.", "type": "array", "minItems": 1, "uniqueItems": true, "items": {"$ref": "run-config.schema.json#/$defs/qualifiedName"}},
+          "readers": {
+            "description": "Per reading document (its path), each name it declares as a handed state, mapped to the entry of observeds whose value it takes.",
+            "type": "object",
+            "minProperties": 2,
+            "propertyNames": {"type": "string", "pattern": "^derived/[A-Za-z0-9_.-]+\\.esm$"},
+            "additionalProperties": {"type": "object", "minProperties": 1, "propertyNames": {"$ref": "run-config.schema.json#/$defs/qualifiedName"}, "additionalProperties": {"$ref": "run-config.schema.json#/$defs/qualifiedName"}}
+          }
+        }
+      }
+    },
     "derived": {
       "description": "Every derived document the plan refers to, by path relative to plan.json.",
       "type": "object",
@@ -126,7 +150,7 @@
         "required": ["kind", "sha256"],
         "additionalProperties": false,
         "description": "Every document but the state document (spec/plan.md §6.11, D226) and the kept document (§6.12, D250), which belong to no operator, names its operator.",
-        "if": {"properties": {"kind": {"enum": ["state", "kept"]}}},
+        "if": {"properties": {"kind": {"enum": ["state", "kept", "handed"]}}},
         "then": {"not": {"required": ["operator"]}},
         "else": {"required": ["operator"]},
         "properties": {
@@ -250,7 +274,7 @@
     "derivedKind": {
       "enum": [
         "rhs", "jacobian", "split_jacobian", "time_derivative", "frozen_jacobian", "vjp", "second_order", "param_jacobian", "forcing_jacobian",
-        "residual", "frozen_residual", "frozen_vjp", "hess_u", "hess_p", "ft_vjp_u", "ft_vjp_p", "map", "limit", "condition", "held", "lagged", "averaged", "step_start", "switching", "state", "kept", "invariant"
+        "residual", "frozen_residual", "frozen_vjp", "hess_u", "hess_p", "ft_vjp_u", "ft_vjp_p", "map", "limit", "condition", "held", "lagged", "averaged", "step_start", "switching", "state", "kept", "invariant", "handed"
       ]
     },
     "mapOperatorPlan": {

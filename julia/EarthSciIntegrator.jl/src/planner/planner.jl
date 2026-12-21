@@ -183,11 +183,16 @@ function plan(config_path::AbstractString; tspan = nothing, validate::Union{Noth
     else
         derived_and_validation(backend, ctx, schedule)
     end
-    # §6.13 (D251) and §6.12 (D250): the solve-invariant and the kept
-    # observeds, after validation, which checked the documents as §6.1–§6.10
-    # write them.
-    derived === nothing || backend isa DiffBackend && solve_invariants!(backend, ctx, derived[1], schedule)
-    derived === nothing || backend isa DiffBackend && keep_observeds!(backend, ctx, derived[1], schedule)
+    # The planner's optimization passes (spec/run-config.md §7.6), after
+    # validation, which checked the documents as §6.1–§6.11 write them, in
+    # PLANNER_PASSES's order: §6.14 (D262) the handed-on observeds, §6.13
+    # (D251) the solve-invariant observeds, then §6.12 (D250) the kept
+    # observeds.
+    if derived !== nothing && backend isa DiffBackend
+        for (_, pass!) in PLANNER_PASSES
+            pass!(backend, ctx, derived[1], schedule, step)
+        end
+    end
     return PlanDraft(ctx, stiff, schedule, step, output, restart, partition, precision, derived)
 end
 
@@ -366,6 +371,8 @@ function plan_dict(d::PlanDraft)
     haskey(ctx.config, "backend") && (out["backend"] = ctx.config["backend"])
     # §6.12 (D250): the kept observeds.
     ctx.backend isa DiffBackend && ctx.backend.kept !== nothing && (out["kept"] = Any[ctx.backend.kept...])
+    # §6.14 (D262): the handed-on observeds' spans.
+    ctx.backend isa DiffBackend && ctx.backend.handed !== nothing && (out["handed"] = ctx.backend.handed)
     # §6.13 (D251): each solved operator's invariant observeds.
     if ctx.backend isa DiffBackend
         for (o, names) in ctx.backend.invariant

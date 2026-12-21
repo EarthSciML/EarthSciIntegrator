@@ -390,6 +390,8 @@ struct NodeLaneState {
     res: Option<Result<usize, Error>>,
     /// Runs of its nodes, the lane's share of the batch's cost (D216).
     runs: u64,
+    /// Its open spans of handed-on values (spec/plan.md §6.14).
+    handed: crate::handed::Store,
 }
 
 /// What a lane's executor had before a run of a node, which a run that
@@ -486,6 +488,7 @@ pub(super) fn node_batch<'m, T: Scalar>(
             r0: 0,
             res: skipped[l].then_some(Ok(0)),
             runs: 0,
+            handed: Default::default(),
         });
     }
     let mut execs: Vec<Exec<'_, '_, T>> = pps
@@ -555,6 +558,8 @@ pub(super) fn node_batch<'m, T: Scalar>(
                         persist: ex.persist.to_vec(),
                         history: lane.history.len(),
                     };
+                    // §6.14: the lane's open spans, on the thread for its run.
+                    let handed_before = lane.handed.clone();
                     let mut m = model.borrow_mut();
                     for (&j, &v) in writes.iter().zip(&owns[l]) {
                         m[j] = v;
@@ -568,6 +573,7 @@ pub(super) fn node_batch<'m, T: Scalar>(
                                 .exec_child(children, increments, i, history, &mut m, a, a)
                                 .map(|()| None),
                             Pos::Limits => {
+                                ex.handed_before_limits(&gr.child, after, &m, a)?;
                                 let (h, _, isstop) =
                                     spec.step_at(&m, &ex.p, a, t1, "remaining", g)?;
                                 Ok(Some(if isstop { t1 } else { a + h }))
@@ -579,7 +585,14 @@ pub(super) fn node_batch<'m, T: Scalar>(
                     };
                     let round = &mut rounds[k];
                     let alone = round.run_alone();
-                    let r = if alone { body() } else { round.run(body) };
+                    let r = {
+                        let _handed = crate::handed::StoreScope::enter(&mut lane.handed);
+                        if alone {
+                            body()
+                        } else {
+                            round.run(body)
+                        }
+                    };
                     lane.runs += 1;
                     if !alone && round.stopped() {
                         // Discarded: the lane's executor, values and history
@@ -599,6 +612,7 @@ pub(super) fn node_batch<'m, T: Scalar>(
                             *slot = p;
                         }
                         lane.history.truncate(before.history);
+                        lane.handed = handed_before;
                         again.push(k);
                         continue;
                     }

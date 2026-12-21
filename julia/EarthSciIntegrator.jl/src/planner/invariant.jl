@@ -129,7 +129,7 @@ residual documents to read its invariant observeds from its invariant
 document `derived/<op>.invariant.esm`, updates their hashes in `derived`,
 adds the invariant document, and records the observeds in `b.invariant`.
 """
-function solve_invariants!(b::DiffBackend, ctx, derived::AbstractDict, schedule)
+function solve_invariants!(b::DiffBackend, ctx, derived::AbstractDict, schedule, step = nothing)
     m = ctx.model
     invariant_enabled(ctx.config) || return nothing
     params = kept_enabled(ctx.config) ?

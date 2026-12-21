@@ -140,6 +140,7 @@ include("planner/outputs.jl")
 include("planner/settings.jl")
 include("planner/kept.jl")
 include("planner/invariant.jl")
+include("planner/handed.jl")
 include("planner/planner.jl")
 include("planner/cache.jl")
 
@@ -152,6 +153,7 @@ include("split_explicit.jl")
 include("scope.jl")
 include("algebraic_runtime.jl")
 include("group_runtime.jl")
+include("handed_runtime.jl")
 include("serve.jl")
 
 """

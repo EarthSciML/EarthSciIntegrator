@@ -477,6 +477,7 @@ fn reused_singular_ros2_half_step_retries_with_a_fresh_jacobian() {
         algebraic: Default::default(),
         limits: Default::default(),
         switching: Default::default(),
+        handed: Default::default(),
         shapes: Default::default(),
     };
     let config = RunConfig::from_value(&json!({

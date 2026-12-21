@@ -1,0 +1,52 @@
+{
+  "esm_integrator": "0.1.0",
+  "description": "D262: the leaf dx writes X.x; the leaves dy and dz and the map hold read R.q, which reads X.x only, so the plan hands q on from the entry of dy.",
+  "model": "model.esm",
+  "operators": {
+    "dx": {
+      "select": {
+        "components": "X"
+      }
+    },
+    "dy": {
+      "select": {
+        "components": "Y"
+      }
+    },
+    "dz": {
+      "select": {
+        "components": "Z"
+      }
+    },
+    "hold": {
+      "map": {
+        "W.w": "W.src"
+      }
+    }
+  },
+  "step": {
+    "dt": 0.25
+  },
+  "schedule": {
+    "sequence": [
+      {
+        "leaf": "dx",
+        "alg": "ForwardEuler",
+        "dt": "step"
+      },
+      {
+        "leaf": "dy",
+        "alg": "ForwardEuler",
+        "dt": "step"
+      },
+      {
+        "leaf": "dz",
+        "alg": "ForwardEuler",
+        "dt": "step"
+      },
+      {
+        "map": "hold"
+      }
+    ]
+  }
+}

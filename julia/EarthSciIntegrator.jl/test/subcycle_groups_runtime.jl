@@ -214,6 +214,21 @@ end
     end
 end
 
+@testset "handed values only copy the active cell" begin
+    _, pp = SG.build_plan_run(joinpath(SG_FIX, "limits.golden"))
+    _, docs, _ = pp.prob.handed
+    F = only(docs)
+    u = copy(pp.prob.u0)
+    u[SG.state_dofs(pp.layout, ["Box.z"])] .= [1.0, 2.0]
+    p, t = pp.prob.p, first(pp.prob.tspan)
+    full = SG.handed_values(F, u, p, t)
+    @test length(only(full)) == 2
+    group = SG.GroupCells(SG.CellPrograms(["cell"]), reshape(Int32[2], 1, 1))
+    task_local_storage(:esi_group_cells, group) do
+        @test SG.handed_values(F, u, p, t) == [[(1, full[1][2])]]
+    end
+end
+
 @testset "subcycle groups (D196)" begin
     for case in ("limits", "faq", "tolerance")
         @testset "$case" begin
