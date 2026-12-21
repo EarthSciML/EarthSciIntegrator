@@ -12,7 +12,7 @@ publish = false
 
 # Match the EarthSciAST revision in rust/Cargo.toml for the filled cell-lane API.
 [patch.crates-io]
-earthsci-ast = { git = "https://github.com/EarthSciML/EarthSciAST.git", rev = "aa0e4a10c86b3d6a2d6ba5c7c064c4f1a83dba7c" }
+earthsci-ast = { git = "https://github.com/EarthSciML/EarthSciAST.git", rev = "38902183ce8e8d1ec664d7879f1d1027eaea5ca4" }
 
 [dependencies]
 earthsci-integrator = { path = "../../../../rust/earthsci-integrator" }
