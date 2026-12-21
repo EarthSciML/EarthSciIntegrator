@@ -744,9 +744,9 @@ const PLAN_FILES = String[]
                 @test any(h -> h["document"] == path, p["handed"])
             elseif x["kind"] in ("rhs", "residual", "frozen_residual", "map", "limit", "held", "switching", "invariant")
                 @test doc["esm"] == "2.6.0" && doc["metadata"] == Dict("name" => x["operator"])
-                # §6.13: an invariant observed is a parameter of the invariant
-                # document's readers, never of the invariant document itself.
-                x["kind"] == "invariant" && @test !occursin("esm_integrator_invariant", String(copy(bytes)))
+                # §6.13 (D269): the invariant document defines the observeds
+                # its operator's entry lists, which its readers declare as states.
+                x["kind"] == "invariant" && @test !isempty(p["operators"][x["operator"]]["invariant"])
             elseif x["kind"] in ("vjp", "frozen_vjp")
                 # EarthSciASTDiff's product document (§6.6): its inputs and
                 # outputs are the plan entry's, declared in `VjpEval`.
@@ -814,8 +814,9 @@ const PLAN_FILES = String[]
                     # after the planner's last build of it, which still
                     # computes the kept observeds itself.
                     occursin("esm_integrator_kept", dd.bytes) && continue
-                    # §6.13: likewise the pass of solve-invariant observeds.
-                    occursin("esm_integrator_invariant", dd.bytes) && continue
+                    # §6.13: likewise the pass of solve-invariant observeds
+                    # (its invariant observeds become states).
+                    dd === a.rhs && haskey(p["operators"][o], "invariant") && continue
                     for (s, (t, u)) in enumerate(EarthSciIntegrator.samples!(b, ctx))
                         F = EarthSciIntegrator.sample_forcing(b, ctx, s)
                         @test EarthSciIntegrator.eval_slots(B, u, t, F) == EarthSciIntegrator.eval_slots(built, u, t, F)

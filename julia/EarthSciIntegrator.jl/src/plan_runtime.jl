@@ -85,10 +85,10 @@ KeptValues(names) = KeptValues(
     StoredArray[], KeptEntry[], 0, 0, ReentrantLock()
 )
 is_kept(kv::Union{Nothing, KeptValues}, name) = kv !== nothing && haskey(kv.index, name)
-# A slot the data layer fills: neither an array parameter, nor a kept
-# observed, nor an invariant observed of an operator of the plan.
+# A slot the data layer fills: neither an array parameter nor a kept
+# observed.
 reads_data(prog, kv::Union{Nothing, KeptValues}) =
-    any(s -> s.kind !== :array_parameter && !is_kept(kv, s.name) && !is_invariant(s.name), EarthSciAST.forcing_slots(prog))
+    any(s -> s.kind !== :array_parameter && !is_kept(kv, s.name), EarthSciAST.forcing_slots(prog))
 current_kept() = get(task_local_storage(), :esi_kept_values, nothing)
 
 """
@@ -100,8 +100,11 @@ frozen residual documents that read none of its unknowns and no parameter
 its solves' recovery scales, and the document's evaluator (a
 [`FrozenDocs`](@ref), bound once the plan's layout and parameters are
 known). A solve evaluates it once at its start ([`with_invariants`](@ref)),
-and the readers take each observed's values in their forcing slot of its
-name.
+and every evaluation of a reader sets the reader's states of their names to
+the values (D269), as handed-on values are set (§6.14). In a group of a
+subcycle the values are evaluated at the group's cells when every reader
+has a cell program over the group's sets, and over the whole domain
+otherwise (`readers`, their programs).
 """
 mutable struct InvariantDoc
     op::String
@@ -111,11 +114,13 @@ mutable struct InvariantDoc
     forcing::Union{Nothing, ForcingRuntime}
     fs::EpochSetRef
     evaluations::Int
+    readers::Vector{Any}
 end
-InvariantDoc(op, names) = InvariantDoc(String(op), String.(names), Dict(String(x) => i for (i, x) in enumerate(names)), nothing, nothing, EpochSetRef(), 0)
+InvariantDoc(op, names) = InvariantDoc(String(op), String.(names), Dict(String(x) => i for (i, x) in enumerate(names)), nothing, nothing, EpochSetRef(), 0, Any[])
 # The plan's invariant documents by operator, while the plan loads.
 current_invariant_docs() = get(task_local_storage(), :esi_invariant_docs, nothing)
-is_invariant(name) = (d = current_invariant_docs(); d !== nothing && any(inv -> haskey(inv.index, name), values(d)))
+"""The invariant observeds of operator `op`, which its readers declare as states of their own (§6.13, D269)."""
+invariant_names(op) = (d = current_invariant_docs(); d === nothing || !haskey(d, String(op)) ? String[] : d[String(op)].names)
 
 """Run `f` with the loaded plan's inputs available to the documents it binds."""
 with_plan_inputs(f, kv, store, invs) =
@@ -194,19 +199,11 @@ struct ArrayInputs
     lock::ReentrantLock
     id::UInt64
     prog::Any
-    # (slot, invariant observed's position) of each slot that reads an
-    # invariant observed of its operator (spec/plan.md §6.13), and that
-    # operator's invariant document.
-    invariant_slots::Vector{Tuple{Int, Int}}
-    invariant::Union{Nothing, InvariantDoc}
 end
 ArrayInputs() = ArrayInputs(Tuple{Int, Int}[], nothing, nothing)
-ArrayInputs(
-    kept_slots::Vector{Tuple{Int, Int}}, kept::Union{Nothing, KeptValues}, prog, store = nothing,
-    invariant_slots = Tuple{Int, Int}[], invariant = nothing
-) = ArrayInputs(
+ArrayInputs(kept_slots::Vector{Tuple{Int, Int}}, kept::Union{Nothing, KeptValues}, prog, store = nothing) = ArrayInputs(
     Tuple{Int, UnitRange{Int}}[], Tuple{Int, StoredArray}[], kept_slots, kept, store, Ref{Union{Nothing, Tuple{UInt64, Int, UInt64, EarthSciAST.ForcingSet}}}(nothing),
-    ReentrantLock(), _next_param_id(), prog, invariant_slots, invariant
+    ReentrantLock(), _next_param_id(), prog
 )
 
 """A scope's array parameters and kept observeds are fixed across its evaluations."""
@@ -219,23 +216,13 @@ ScopedArrayInputs() = ScopedArrayInputs(Dict{UInt64, EarthSciAST.ForcingSet}(), 
 
 function ArrayInputs(
         prog, pnames; kept::Union{Nothing, KeptValues} = current_kept(),
-        store::Union{Nothing, ArrayStore} = current_store(), invariant::Union{Nothing, InvariantDoc} = nothing
+        store::Union{Nothing, ArrayStore} = current_store()
     )
     kept_slots = Tuple{Int, Int}[
         (i, kept.index[slot.name]) for (i, slot) in enumerate(EarthSciAST.forcing_slots(prog))
             if slot.kind !== :array_parameter && is_kept(kept, slot.name)
     ]
-    invariant_slots = Tuple{Int, Int}[]
-    if invariant !== nothing
-        for (i, slot) in enumerate(EarthSciAST.forcing_slots(prog))
-            slot.kind !== :array_parameter && haskey(invariant.index, slot.name) &&
-                push!(invariant_slots, (i, invariant.index[slot.name]))
-        end
-    end
-    inputs = ArrayInputs(
-        kept_slots, isempty(kept_slots) ? nothing : kept, prog, store,
-        invariant_slots, isempty(invariant_slots) ? nothing : invariant
-    )
+    inputs = ArrayInputs(kept_slots, isempty(kept_slots) ? nothing : kept, prog, store)
     for (i, slot) in enumerate(EarthSciAST.forcing_slots(prog))
         slot.kind === :array_parameter || continue
         a = store === nothing ? nothing : get(store, slot.name, nothing)
@@ -258,28 +245,9 @@ and its kept observeds at `p` (D218, D250). A call at the vector of the live
 parameter scope takes the set built first under the scope for these inputs and
 `fs` (D261); other calls take the set built last when the base set, the kept
 values and the array parameters are the same, the array parameters compared
-bit for bit unless the forward run already found them current. Solve-invariant
-observeds (D251) are added from the active solve's scope after this lookup.
+bit for bit unless the forward run already found them current.
 """
-function with_array_inputs(inputs::ArrayInputs, fs, p)
-    fs = _with_array_inputs(inputs, fs, p)
-    isempty(inputs.invariant_slots) && return fs
-    # §6.13 (D251): the invariant values of the solve the task is in.
-    scope = get(task_local_storage(), :esi_invariant_values, nothing)
-    entry = scope === nothing ? nothing : get(scope, inputs.invariant, nothing)
-    entry === nothing &&
-        error("a document of operator $(inputs.invariant.op) reads its invariant observeds outside a solve (spec/plan.md §6.13)")
-    vals, sets, lk = entry
-    return lock(lk) do
-        get!(sets, (inputs.id, fs.epoch)) do
-            set = fs
-            for (i, k) in inputs.invariant_slots
-                set = EarthSciAST.replace_forcing(set, i, vals[k])
-            end
-            set
-        end
-    end
-end
+with_array_inputs(inputs::ArrayInputs, fs, p) = _with_array_inputs(inputs, fs, p)
 
 function _with_array_inputs(inputs::ArrayInputs, fs, p)
     isempty(inputs.slots) && isempty(inputs.stored) && isempty(inputs.kept_slots) && return fs
@@ -938,9 +906,12 @@ function bind_document(d::PlanDocument, L::DofLayout, pnames::Vector{String}, op
             throw(ConfigError("operator '$opname': $(basename(d.path))'s problem has parameter $s, which the model does not declare"))
             for s in d.fpnames
     ]
+    r = _with(d; perm, pidx, fpidx, array_inputs = ArrayInputs(d.prog, pnames))
+    # §6.13 (D269): a reader of its operator's invariant observeds declares
+    # them as states, which every evaluation sets.
     invs = current_invariant_docs()
     invariant = invs === nothing ? nothing : get(invs, String(opname), nothing)
-    return _with(d; perm, pidx, fpidx, array_inputs = ArrayInputs(d.prog, pnames; invariant))
+    return invariant === nothing ? r : with_invariant_states(r, invariant)
 end
 
 function _acquire(d::PlanDocument)::DocWorkspace
@@ -979,7 +950,7 @@ function evaluate(f, d::PlanDocument, u, p, t, fs = nothing, shifts = (); at_cel
             UnsupportedError("$(basename(d.path)): dual numbers through held inputs are not implemented")
         )
         d.handed === nothing || throw(
-            UnsupportedError("$(basename(d.path)): dual numbers through handed-on values are not implemented (spec/plan.md §6.14)")
+            UnsupportedError("$(basename(d.path)): dual numbers through handed-on or solve-invariant values are not implemented (spec/plan.md §6.13, §6.14)")
         )
         if !isempty(d.array_inputs.slots) || !isempty(d.array_inputs.stored)
             for (_, r) in d.array_inputs.slots, k in r
@@ -1025,7 +996,13 @@ function evaluate(f, d::PlanDocument, u, p, t, fs = nothing, shifts = (); at_cel
             end
         end
         # §6.14: a reader's handed states from the open spans' values.
-        d.handed === nothing || fill_handed!(U, d, gc !== nothing)
+        if d.handed !== nothing
+            if gc === nothing
+                fill_handed!(U, d)
+            else
+                fill_handed!(U, d, cell_read_blocks(d, gc.sets), gc.cells, axes(gc.cells, 2))
+            end
+        end
         for (slot, at, n) in shifts, c in 0:(n - 1)
             U[slot + c] = get(p, at + c, 0.0)
         end
@@ -2492,6 +2469,19 @@ function plan_problem(
         return path, h, bytes
     end
     checked_path(op, kind) = checked_rel("derived/$op.$kind.esm", "operator '$op'")
+    # D269: a reader of invariant observeds declares them as states; one that
+    # names the former data source was written by an older planner, and its
+    # values would never be filled.
+    for (o, e) in plan["operators"]
+        (e isa AbstractDict && haskey(e, "invariant")) || continue
+        for kind in ("residual", "frozen_residual")
+            rel = "derived/$o.$kind.esm"
+            haskey(plan["derived"], rel) || continue
+            occursin("\"esm_integrator_invariant\"", String(last(checked_rel(rel, "operator '$o'")))) && throw(
+                ConfigError("$rel reads its invariant observeds from the data source esm_integrator_invariant: the plan was written by an older planner (before D269) and has to be planned again")
+            )
+        end
+    end
     # Each derived document or observeds-only selection is built once (§8.1).
     function build_doc(op, kind, observeds_only)
         path, h, bytes = checked_path(op, kind)
@@ -2681,7 +2671,7 @@ function plan_problem(
     # A held operator's documents hold its held observeds as states beside
     # the model's (spec/plan.md §5.4.1).
     held_of(n) = String[String(x) for x in get(plan["operators"][n], "held", Any[])]
-    L = canonical_layout(first_rhs; skip = isempty(names) ? String[] : vcat(held_of(first(names)), handed_names(first_rhs)))
+    L = canonical_layout(first_rhs; skip = isempty(names) ? String[] : vcat(held_of(first(names)), handed_names(first_rhs), invariant_names(first(names))))
     # The map and limit documents and the split and leaf sampling documents.
     observed = Dict{Tuple{String, String}, PlanDocument}()
     for (path, e) in plan["derived"]
@@ -2781,7 +2771,7 @@ function plan_problem(
         shapes = forcing_shapes(mflat, plan["forcing"])
         function check_slots(n, d, auxiliary)
             for s in EarthSciAST.forcing_slots(d.prog)
-                (s.kind === :array_parameter || is_kept(kv, s.name) || is_invariant(s.name)) && continue
+                (s.kind === :array_parameter || is_kept(kv, s.name)) && continue
                 ((auxiliary || s.name in operator_readers) && haskey(shapes, s.name)) || throw(
                     ConfigError("operator '$n': $(basename(d.path)) has a forcing slot $(s.name), which has no matching forcing entry in the plan")
                 )
@@ -2924,7 +2914,7 @@ function plan_problem(
     end
     for n in names
         r, j = (d === nothing ? nothing : bind_document(d, L, pnames, n) for d in built[n])
-        rs = canonical_layout(r; skip = vcat(held_of(n), handed_names(r)))
+        rs = canonical_layout(r; skip = vcat(held_of(n), handed_names(r), invariant_names(n)))
         rs.names == L.names ||
             throw(ConfigError("operator '$n': derived/$n.rhs.esm declares other states than derived/$(first(names)).rhs.esm"))
         x0 = r.u0[r.perm]
@@ -3034,7 +3024,7 @@ function plan_problem(
         entry = plan["operators"][n]
         vj = haskey(entry, "vjp") ? Any[param_product(n, "vjp", entry, L, pnames, doc)] : Any[]
         fv = haskey(entry, "frozen_vjp") ?
-            Any[param_product(n, "frozen_vjp", entry, canonical_layout(doc(n, "frozen_residual")), pnames, doc)] : Any[]
+            Any[param_product(n, "frozen_vjp", entry, canonical_layout(doc(n, "frozen_residual"); skip = invariant_names(n)), pnames, doc)] : Any[]
         blocks, axes = solve_blocks(n, entry, L, resjson, info)
         independent = n in block_steps && blocks !== nothing && length(blocks) > 1 && residual_is_cell_local(ops[n], axes)
         info = AlgebraicInfo(
@@ -3247,7 +3237,7 @@ model's states (layout `L`) and the frozen states `FrozenEval.frozen_m`.
 """
 function frozen_docs(name, entry, L::DofLayout, pnames, doc, zdofs)
     r = doc(name, "frozen_residual")
-    Lf = canonical_layout(r)
+    Lf = canonical_layout(r; skip = invariant_names(name))
     r = bind_document(r, Lf, pnames, name)
     tolf = layout_positions(Lf, L) do n
         throw(ConfigError("operator '$name': derived/$name.frozen_residual.esm does not declare state element $n"))

@@ -601,10 +601,9 @@ fn plan_read(
     // Pass 1: terms.
     let terms = terms::terms(&info)?;
     trace(&format!("{} terms", terms.len()));
-    // The used data-fed parameters (§4.1): every term belongs to some
-    // operator, so those the terms read and those the `ic` equations read
-    // are the ones pass 3 finds. The derived documents, probes included,
-    // declare data-fed parameters by it (§6.3).
+    // The used data-fed parameters (§4.1) include reads by both kinds of
+    // operator and by initial conditions. Derived documents, including
+    // probes, use this set for their declarations (§6.3).
     info.set_used(terms.iter().map(|t| &t.names));
     if !info.data_fed.is_empty() {
         let root = schedule::tree(&rc, &info, &BTreeMap::new());
@@ -2921,6 +2920,7 @@ fn hand_on_observeds(
         &changeable,
         &schedule,
         &planned.step,
+        (planned.interval.start, planned.interval.end),
         &writes_of,
         &mut docs,
     )?;
@@ -2958,7 +2958,7 @@ fn solve_invariants(
         BTreeSet::new()
     };
     let solved = crate::invariant::solved_operators(&planned.resolved_schedule);
-    for (name, scaled) in &solved {
+    for (name, solved) in &solved {
         let Some(op) = planned.operators.get(name).filter(|o| o.is_algebraic()) else {
             continue;
         };
@@ -2966,15 +2966,29 @@ fn solve_invariants(
             continue;
         };
         let unknowns: BTreeSet<String> = op.writes.iter().cloned().collect();
+        let candidates = crate::invariant::invariant_observeds(
+            &planned.model,
+            &unknowns,
+            &solved.scaled,
+            &params,
+        );
+        // D269: inside a grouped subcycle, only observeds read at their own
+        // group's elements.
+        let group = solved.groups.iter().flatten().cloned().collect();
         let candidates =
-            crate::invariant::invariant_observeds(&planned.model, &unknowns, scaled, &params);
+            crate::invariant::local_to_groups(&planned.model, name, &candidates, &group)?;
         let mut docs: Vec<(&str, &mut Vec<u8>)> = vec![(d.rhs_kind, &mut d.rhs)];
         for (kind, bytes) in d.extra.iter_mut() {
             docs.push((kind, bytes));
         }
-        if let Some((names, bytes)) =
-            crate::invariant::apply(&planned.model, name, &candidates, &mut docs)?
-        {
+        if let Some((names, bytes)) = crate::invariant::apply(
+            &planned.model,
+            name,
+            &candidates,
+            &solved.groups,
+            (planned.interval.start, planned.interval.end),
+            &mut docs,
+        )? {
             d.extra.push((crate::invariant::INVARIANT_KIND, bytes));
             planned
                 .operators

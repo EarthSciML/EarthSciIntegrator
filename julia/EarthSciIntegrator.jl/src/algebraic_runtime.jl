@@ -1784,12 +1784,12 @@ evaluation `f` makes (spec/operator-interface.md §8.8).
 """
 function with_invariants(f, ops, info::AlgebraicInfo, u, p, t)
     invs = InvariantDoc[]
+    reads(d) = d isa PlanDocument && d.handed !== nothing ? (x[1] for x in d.handed if x[1] isa InvariantDoc) : ()
     for op in ops
-        r = op isa PlannedOperator ? op.rhs : nothing
-        r isa PlanDocument && r.array_inputs.invariant !== nothing && push!(invs, r.array_inputs.invariant)
+        op isa PlannedOperator && append!(invs, reads(op.rhs))
     end
     F = info.frozen
-    F isa FrozenDocs && F.resid.array_inputs.invariant !== nothing && push!(invs, F.resid.array_inputs.invariant)
+    F isa FrozenDocs && append!(invs, reads(F.resid))
     isempty(invs) && return f()
     outer = get(task_local_storage(), :esi_invariant_values, nothing)
     scope = outer === nothing ? IdDict{Any, Any}() : copy(outer)
@@ -1797,7 +1797,15 @@ function with_invariants(f, ops, info::AlgebraicInfo, u, p, t)
         inv.F === nothing && throw(ConfigError("the invariant document of '$(inv.op)' is evaluated before it is bound"))
         inv.evaluations += 1
         fs = _doc_forcing(inv, inv.F.observeds, inv.fs, t)
-        scope[inv] = (frozen_values(inv.F, u, p, t, fs), Dict{Tuple{UInt64, UInt64}, Any}(), ReentrantLock())
+        # D269: at a group's cells when every reader has a cell program over
+        # its sets, over the whole domain otherwise.
+        whole = get(task_local_storage(), :esi_group_cells, nothing) !== nothing &&
+            !all(r -> group_cell_program(r) !== nothing, inv.readers)
+        scope[inv] = if whole
+            task_local_storage(() -> frozen_values(inv.F, u, p, t, fs), :esi_group_cells, nothing)
+        else
+            handed_values(inv.F, u, p, t, fs)
+        end
     end
     return task_local_storage(f, :esi_invariant_values, scope)
 end
@@ -2631,6 +2639,7 @@ function _relax_cells_eval(f, rc::RelaxCells, pool::Vector{RelaxWorkspace}, cp, 
     try
         U, P = w.U, w.P
         fill_cell_reads!(U, x, reads, rc.cells, act)
+        d.handed === nothing || fill_handed!(U, d, reads.blocks, rc.cells, act)
         @inbounds for j in eachindex(d.pidx)
             P[j] = p[d.pidx[j]]
         end

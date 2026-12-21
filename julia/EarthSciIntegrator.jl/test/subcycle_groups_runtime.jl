@@ -227,6 +227,22 @@ end
     task_local_storage(:esi_group_cells, group) do
         @test SG.handed_values(F, u, p, t) == [[(1, full[1][2])]]
     end
+
+    # A whole-domain producer (e.g. another reader requires it) still
+    # fills just the slots used by this cell reader.
+    reader = SG.with_handed(F.observeds, [(1, 1, "FrozenEval.frozen_1")], "cell reader")
+    U = fill(NaN, reader.nslots)
+    blocks = SG.cell_read_blocks(reader, ["cell"])
+    store = SG.handed_store()
+    store.spans[1] = full
+    try
+        SG.fill_handed!(U, reader, blocks, group.cells, 1:1)
+        slots = only(reader.handed)[3]
+        @test isnan(U[slots[1]])
+        @test U[slots[2]] == full[1][2]
+    finally
+        delete!(store.spans, 1)
+    end
 end
 
 @testset "subcycle groups (D196)" begin

@@ -313,3 +313,35 @@ fn same_group(b: &BandEntry, row_shape: &[String], col_shape: &[String], group: 
         }
     })
 }
+
+/// Whether a band reads its column at another element than its row's along
+/// a set of `group` (§6.13, D269): for each set the column holds, the row
+/// must hold it at exactly one dimension and read the column there at the
+/// same index name (not contracted) or the same fixed integer.
+pub fn reads_other_element(
+    b: &BandEntry,
+    row_shape: &[String],
+    col_shape: &[String],
+    group: &BTreeSet<String>,
+) -> bool {
+    group.iter().any(|x| {
+        let Some(cp) = group_positions(col_shape, std::slice::from_ref(x)) else {
+            // A column without the set reads none of its elements; one with it
+            // twice is read along it.
+            return col_shape.iter().any(|s| s == x);
+        };
+        let Some(rp) = group_positions(row_shape, std::slice::from_ref(x)) else {
+            return true;
+        };
+        let (Some(ri), Some(ci)) = (b.row_idx.get(rp[0] - 1), b.col_idx.get(cp[0] - 1)) else {
+            return true;
+        };
+        match ri {
+            RowIdx::Name(name) => {
+                !(matches!(ci, Expr::Variable(v) if v == name)
+                    && !b.contracted.iter().any(|(k, _, _)| k == name))
+            }
+            RowIdx::Fixed(k) => crate::locality::int_const(ci) != Some(*k),
+        }
+    })
+}

@@ -788,6 +788,25 @@ impl Program {
         Ok((prog, u0.expect("asked for")))
     }
 
+    /// Whether an optional planner rewrite can still run at a group's cells.
+    pub(crate) fn supports_cells(
+        info: &ModelInfo,
+        doc: &serde_json::Value,
+        tspan: (f64, f64),
+        sets: &[String],
+    ) -> bool {
+        let dofs = Dofs::from_shapes([]);
+        Self::build(
+            doc.into(),
+            None,
+            tspan,
+            &dofs,
+            &|| default_providers(info),
+            false,
+        )
+        .is_ok_and(|(prog, _)| prog.cell_program(sets, 1).is_some())
+    }
+
     /// `providers` makes the data providers, once per build EarthSciAST
     /// is asked for (D229).
     #[allow(clippy::type_complexity)]

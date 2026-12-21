@@ -34,7 +34,7 @@ pub struct Residual {
 
 /// Whether flattened equation `lhs` is an algebraic (implicit) equation:
 /// neither a state equation nor an observed's definition.
-fn is_implicit(info: &ModelInfo, lhs: &Expr) -> bool {
+pub(crate) fn is_implicit(info: &ModelInfo, lhs: &Expr) -> bool {
     if differentiated(lhs).is_some() {
         return false;
     }

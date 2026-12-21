@@ -10,7 +10,7 @@ import JSON
 using Test
 @isdefined(REPO) || include("paths.jl")
 
-@testset "solve-invariant observeds (D251)" begin
+@testset "solve-invariant observeds (D251, D269)" begin
     MP = EarthSciIntegrator
     faq(expr) = Dict("op" => "faq", "output_idx" => ["i"], "args" => Any[], "ranges" => Dict("i" => Dict("from" => "k")), "expr" => expr)
     ix(x) = Dict("op" => "index", "args" => Any[x, "i"])
@@ -122,16 +122,202 @@ using Test
         @test k === nothing && n == 0
     end
 
-    @testset "grouped solve reads another cell's observed" begin
-        grouped = deepcopy(model)
-        grouped["models"]["Box"]["equations"][4] =
-            Dict("lhs" => faq(op("-", ix("z"), op("index", "q", 1))), "rhs" => 0.0)
+    @testset "grouped invariants only produce at cells" begin
         cfg = config(Dict("newton" => Dict()))
         seq = cfg["schedule"]["sequence"]
         seq[2] = Dict("subcycle" => seq[2], "group" => ["k"], "limits" => [Dict("max" => 0.25)])
-        (k, run, n), (_, baseline, _) = both(cfg, grouped)
-        @test k === nothing && n == 0
-        @test !isempty(roots(run)) && roots(run) == roots(baseline)
+        for n in (4, 8), local_read in (true, false)
+            grouped = deepcopy(model)
+            grouped["index_sets"]["k"]["size"] = n
+            box = grouped["models"]["Box"]
+            box["variables"]["b"]["default"] = ones(n)
+            q = local_read ? ix("q") : op("index", "q", 1)
+            box["equations"][4] = Dict("lhs" => faq(op("-", ix("z"), q)), "rhs" => 0.0)
+            MP.profile_reset!()
+            MP.profile_enable!()
+            (k, run, _), (_, baseline, _) = try
+                both(cfg, grouped)
+            finally
+                MP.profile_enable!(false)
+            end
+            cells = sum(
+                (
+                    d["at"] == "domain" ? n * d["evaluations"] : d["served"]
+                        for d in MP.profile_report()["documents"] if d["document"] == "eq.invariant"
+                ); init = 0
+            )
+            @test cells == (local_read ? 4 * n : 0)
+            @test k == (local_read ? ["Box.q"] : nothing)
+            @test !isempty(roots(run)) && roots(run) == roots(baseline)
+            @test run.outputs == baseline.outputs
+        end
+    end
+
+    @testset "cell relaxation reads invariant states" begin
+        fixture = joinpath(CONF, "plans", "fixtures", "box_relax")
+        doc = JSON.parsefile(joinpath(fixture, "model.esm"))
+        cfg = JSON.parsefile(joinpath(fixture, "relax.run.json"))
+        delete!(cfg, "description")
+        cfg["schedule"]["method"]["relax"]["group"] = ["cell"]
+        salt = doc["models"]["Salt"]
+        salt["variables"]["Kt"] = Dict("type" => "unknown", "shape" => ["cell"])
+        salt["variables"]["E0"]["default"] = [6.0, 0.011, 0.0]
+        salt["equations"][2]["rhs"]["expr"]["args"][2] = ix("Kt")
+        kt = Dict(
+            "op" => "faq", "output_idx" => ["i"], "args" => Any[],
+            "ranges" => Dict("i" => Dict("from" => "cell")), "expr" => op("*", ix("K"), op("+", 1.0, op("*", 0.001, "t")))
+        )
+        push!(salt["equations"], Dict("lhs" => "Kt", "rhs" => kt))
+        MP.profile_reset!()
+        MP.profile_enable!()
+        (k, run, _), (_, baseline, _) = try
+            both(cfg, doc; operator = "salt")
+        finally
+            MP.profile_enable!(false)
+        end
+        @test k == ["Salt.Kt"]
+        @test any(d -> d["document"] == "salt.frozen_residual" && d["at"] == "cells", MP.profile_report()["documents"])
+        @test roots(run) == roots(baseline)
+        @test run.u == baseline.u
+    end
+
+    @testset "a definition reading another cell is not invariant in a group (D269)" begin
+        other = deepcopy(model)
+        other["models"]["Box"]["equations"][2] =
+            Dict("lhs" => "q", "rhs" => faq(op("*", op("exp", op("index", "x", 1)), ix("x"), "c")))
+        method = Dict("newton" => Dict(), "converged" => Dict("residual" => 1.0e-13), "maxiter" => 50)
+        (k, run, _), (_, baseline, _) = both(config(method), other)
+        @test k == ["Box.q", "Box.s"] && run.outputs == baseline.outputs
+        cfg = config(method)
+        seq = cfg["schedule"]["sequence"]
+        seq[2] = Dict("subcycle" => seq[2], "group" => ["k"], "limits" => [Dict("max" => 0.25)])
+        (k, run, _), (_, baseline, _) = both(cfg, other)
+        @test k === nothing && run.outputs == baseline.outputs
+    end
+
+    @testset "toy_subcycle_groups with invariant observeds (D269)" begin
+        cell(e) = Dict("op" => "faq", "output_idx" => ["i"], "args" => Any[], "ranges" => Dict("i" => Dict("from" => "cell")), "expr" => e)
+        toy = JSON.parsefile(joinpath(CONF, "toys", "subcycle_groups.esm"))
+        box = toy["models"]["Box"]
+        box["variables"]["r"] = Dict("type" => "unknown", "shape" => ["cell"])
+        box["equations"][1]["lhs"]["expr"]["args"][2] = ix("r")
+        push!(box["equations"], Dict("lhs" => "r", "rhs" => cell(op("*", ix("c"), op("+", 1.0, op("*", 0.01, "t"))))))
+        for case in ("limits", "tolerance")
+            cfg = JSON.parsefile(joinpath(CONF, "plans", "fixtures", "toy_subcycle_groups", "$case.run.json"))
+            delete!(cfg, "description")
+            cfg["model"] = "model.esm"
+            (k, run, n), (_, baseline, _) = both(cfg, toy; operator = "alg")
+            @test k == ["Box.r"]
+            @test n > 0
+            @test run.outputs == baseline.outputs
+            @test run.u == baseline.u
+        end
+    end
+
+    @testset "a snap at cells reads an invariant observed through the cut (D269)" begin
+        cell(e) = Dict("op" => "faq", "output_idx" => ["i"], "args" => Any[], "ranges" => Dict("i" => Dict("from" => "cell")), "expr" => e)
+        fx = joinpath(CONF, "plans", "fixtures", "box_relax")
+        m = JSON.parsefile(joinpath(fx, "model.esm"))
+        salt = m["models"]["Salt"]
+        # Cell 1 starts at equilibrium. Cell 2 crosses the snap threshold
+        # on the first pass and snaps on the next. Cell 3 is still iterating
+        # and uses the capacity recomputed by the observeds-only cell kernel.
+        salt["variables"]["E0"]["default"] = [6.0, 0.011, 0.0]
+        salt["variables"]["Kt"] = Dict("type" => "unknown", "shape" => ["cell"])
+        salt["variables"]["capacity"] = Dict("type" => "unknown", "shape" => ["cell"])
+        under = salt["equations"][5]["rhs"]["expr"]["args"][1]["args"][3]["args"][2]
+        @test under["args"][2] == Dict("op" => "index", "args" => Any["T", "i"])
+        under["args"][2] = Dict("op" => "index", "args" => Any["Kt", "i"])
+        push!(salt["equations"], Dict("lhs" => "Kt", "rhs" => cell(op("*", Dict("op" => "index", "args" => Any["T", "i"]), op("+", 1.0, op("*", 0.001, "t"))))))
+        push!(salt["equations"], Dict("lhs" => "capacity", "rhs" => cell(op("*", ix("L"), op("-", 1.0, op("*", 0.01, ix("Kt")))))))
+        cfg = JSON.parsefile(joinpath(fx, "relax.run.json"))
+        delete!(cfg, "description")
+        cfg["model"] = "model.esm"
+        relax = cfg["schedule"]["method"]["relax"]
+        relax["group"] = ["cell"]
+        relax["capacity"]["Salt.E"] = "Salt.capacity"
+        (k, run, n), (_, baseline, _) = both(cfg, m; operator = "salt")
+        @test k == ["Salt.Kt"]
+        @test n > 0
+        @test run.root.cells !== nothing && run.root.cells.bcp !== nothing
+        # Cell 2 snapped to its lower bound.
+        @test run.u[2] == 0.0
+        @test run.outputs == baseline.outputs
+        @test run.u == baseline.u
+    end
+
+    @testset "regime_jump with a grouped tolerance solve (D269)" begin
+        cell(e) = Dict("op" => "faq", "output_idx" => ["i"], "args" => Any[], "ranges" => Dict("i" => Dict("from" => "cell")), "expr" => e)
+        toy = JSON.parsefile(joinpath(CONF, "toys", "regime_jump.esm"))
+        box = toy["models"]["Box"]
+        box["variables"]["y"] = Dict("type" => "unknown", "shape" => ["cell"], "default" => 0.5)
+        box["variables"]["ky"] = Dict("type" => "unknown", "shape" => ["cell"])
+        push!(box["equations"], Dict("lhs" => "ky", "rhs" => cell(op("*", ix("k"), op("+", 1.0, op("*", 0.01, "t"))))))
+        push!(box["equations"], Dict("lhs" => cell(op("-", op("+", ix("y"), op("^", ix("y"), 3)), ix("ky"))), "rhs" => 0.0))
+        cfg = Dict(
+            "esm_integrator" => "0.1.0", "model" => "model.esm",
+            "operators" => Dict(
+                "dyn" => Dict("select" => Dict("variables" => ["Box.x", "Box.z"])),
+                "alg" => Dict("select" => Dict("variables" => ["Box.y"])),
+                "expel" => Dict("map" => Dict("Box.z" => "Box.z_kept")),
+            ),
+            "step" => Dict("dt" => 4),
+            "schedule" => Dict(
+                "sequence" => Any[
+                    Dict(
+                        "id" => "trials",
+                        "subcycle" => Dict(
+                            "sequence" => Any[
+                                Dict(
+                                    "id" => "y_solve", "solve" => "alg", "unknowns" => ["Box.y"],
+                                    "method" => Dict("newton" => Dict(), "converged" => Dict("residual" => 1.0e-12), "maxiter" => 50)
+                                ),
+                                Dict("leaf" => "dyn", "alg" => "ROS2", "dt" => "step", "linsolve" => "dense_lu", "control" => Dict("dt_scope" => "global")),
+                                Dict("map" => "expel"),
+                            ]
+                        ),
+                        "group" => ["cell"], "after" => "y_solve", "limits" => [Dict("max" => 1.0)], "resolution" => "none",
+                        "tolerance" => Dict("reltol" => 1.0e-4, "abstol" => 1.0e-8, "hold" => ["Box.poor"], "locate" => ["Box.poor"]),
+                    ),
+                ]
+            )
+        )
+        (k, run, n), (_, baseline, _) = both(cfg, toy; operator = "alg")
+        @test k == ["Box.ky"]
+        @test n > 0
+        @test run.outputs == baseline.outputs
+        @test run.u == baseline.u
+    end
+
+    @testset "a plan with the former invariant source is refused (D269)" begin
+        mktempdir() do dir
+            write(joinpath(dir, "model.esm"), JSON.json(model))
+            cfg = config(Dict("newton" => Dict(), "converged" => Dict("residual" => 1.0e-13), "maxiter" => 50))
+            cfg["passes"] = Dict("solve_invariants" => true)
+            write(joinpath(dir, "case.run.json"), JSON.json(cfg))
+            out = joinpath(dir, "plan")
+            MP.write_plan(MP.plan(joinpath(dir, "case.run.json")), out)
+            MP.plan_problem(out; model = joinpath(dir, "model.esm"))
+            # The residual as D251's planner wrote it, its hash the plan's.
+            rel = "derived/eq.residual.esm"
+            doc = JSON.parsefile(joinpath(out, rel))
+            doc["data_sources"] = Dict(
+                "esm_integrator_invariant" => Dict("kind" => "static", "source" => Dict("url_template" => "{esm_integrator_invariant}"))
+            )
+            bytes = JSON.json(doc)
+            write(joinpath(out, rel), bytes)
+            pj = JSON.parsefile(joinpath(out, "plan.json"))
+            pj["derived"][rel]["sha256"] = bytes2hex(MP.sha256(bytes))
+            write(joinpath(out, "plan.json"), JSON.json(pj))
+            err = try
+                MP.plan_problem(out; model = joinpath(dir, "model.esm"))
+                nothing
+            catch e
+                e
+            end
+            @test err isa MP.ConfigError
+            @test occursin("older planner", sprint(showerror, err)) && occursin("planned again", sprint(showerror, err))
+        end
     end
 
     @testset "frozen replay of an invariant bound" begin

@@ -263,26 +263,49 @@ impl Drop for StoreScope<'_> {
     }
 }
 
-/// A reader document's handed states: per state, its span, the position of
-/// its value among the span's observeds, and its program offset and
-/// length.
+/// Where a per-evaluation state's values come from: an open span of
+/// handed-on observeds (spec/plan.md §6.14), by key, or the invariant
+/// observeds of the solve invocation the thread is in (§6.13, D269), by
+/// the invariant document's id, at the solve's state in its scalar type or
+/// (`true`) in `f64`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Source {
+    Span(usize),
+    Invariant(usize, bool),
+}
+
+/// A reader document's per-evaluation states: per state, where its values
+/// come from, the position of its value among the source's observeds, and
+/// its program offset and length.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Binding {
-    pub(crate) slots: Vec<(usize, usize, usize, usize)>,
+    pub(crate) slots: Vec<(Source, usize, usize, usize)>,
 }
 
 impl Binding {
-    /// The values to set, `(offset, values)`, with the spans' values kept
-    /// alive in `keep`; an error when a span is not open, or when it was
-    /// evaluated at a group's cells and the reader is not (`at_cells`).
+    /// The values to set, `(offset, values)`, with the sources' values kept
+    /// alive in `keep`; an error when a span is not open or the thread is
+    /// in no invocation of the solve, or when the values were evaluated at
+    /// a group's cells and the reader is not (`at_cells`).
     pub(crate) fn values(&self, at_cells: bool, keep: &mut Vec<Arc<Values>>) -> Result<(), String> {
-        for &(key, _, _, _) in &self.slots {
-            let v = get(key).ok_or_else(|| {
-                "its handed-on values were not evaluated at the entry of their span (spec/plan.md §6.14)"
-                    .to_string()
-            })?;
+        for &(source, _, _, _) in &self.slots {
+            let v = match source {
+                Source::Span(key) => get(key).ok_or_else(|| {
+                    "its handed-on values were not evaluated at the entry of their span (spec/plan.md §6.14)"
+                        .to_string()
+                })?,
+                Source::Invariant(id, f64_state) => crate::planned::invariant_values(id, f64_state)
+                    .ok_or_else(|| {
+                        "it reads invariant observeds outside an invocation of their solve (spec/plan.md §6.13)"
+                            .to_string()
+                    })?,
+            };
             if v.at_cells && !at_cells {
-                return Err("its handed-on values were evaluated at a group's cells, and it is evaluated over the whole domain (spec/plan.md §6.14)".to_string());
+                return Err(match source {
+                    Source::Span(_) => "its handed-on values were evaluated at a group's cells, and it is evaluated over the whole domain (spec/plan.md §6.14)",
+                    Source::Invariant(..) => "its invariant observeds were evaluated at a group's cells, and it is evaluated over the whole domain (spec/plan.md §6.13)",
+                }
+                .to_string());
             }
             keep.push(v);
         }
@@ -306,6 +329,9 @@ impl Binding {
     }
 
     /// Fills the already gathered cell values into the reader's scratch.
+    /// The integrator's composed gather of a cell program's inputs (the
+    /// staging path's coming change) takes these pairs in place of
+    /// `numeric::Program::fill_extra_at_cells`.
     pub(crate) fn fill_cells(
         &self,
         keep: &[Arc<Values>],
@@ -318,6 +344,11 @@ impl Binding {
                 }
             }
         }
+    }
+
+    /// Whether it reads handed-on values of some span.
+    pub(crate) fn reads_spans(&self) -> bool {
+        self.slots.iter().any(|s| matches!(s.0, Source::Span(_)))
     }
 }
 
