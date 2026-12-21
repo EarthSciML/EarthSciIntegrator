@@ -6,12 +6,15 @@
 //! workspace serial. The results do not depend on it.
 
 use earthsci_integrator::config::RunConfig;
-use earthsci_integrator::forcing::{DataOptions, ForcingTimeline};
-use earthsci_integrator::planned::{load_plan, load_plan_with};
+use earthsci_integrator::forcing::ForcingTimeline;
+use earthsci_integrator::planned::load_plan;
 use earthsci_integrator::schedule::RunSpec;
+#[cfg(feature = "esio")]
+use earthsci_integrator::{forcing::DataOptions, planned::load_plan_with};
 use earthsci_integrator_planner::astdiff::AstDiffBands;
 use earthsci_integrator_planner::{plan, Options};
 use serde_json::{json, Value};
+#[cfg(feature = "esio")]
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -24,6 +27,7 @@ fn fixtures() -> PathBuf {
     repo().join("tests/conformance/plans/fixtures")
 }
 
+#[cfg(feature = "esio")]
 fn copy_dir(from: &Path, to: &Path) {
     std::fs::create_dir_all(to).unwrap();
     for e in std::fs::read_dir(from).unwrap() {
@@ -71,6 +75,7 @@ fn check_budget(timeline: &ForcingTimeline, threads: usize, what: &str) -> (usiz
 /// vector-Jacobian product documents): the gradient at one and at three
 /// threads, bit for bit, with the budget reaching every document.
 #[test]
+#[cfg(feature = "esio")]
 fn adjoint_documents_share_the_run_budget() {
     let fx = fixtures().join("reseact_mini");
     let work = Path::new(env!("CARGO_TARGET_TMPDIR")).join("document_threads");
@@ -288,6 +293,18 @@ fn switching_and_shifted_documents_share_the_run_budget() {
         assert!(n >= derived + 2, "{n} programs for {derived} documents");
         assert!(made > 0, "no whole-domain evaluation on the budget");
         results.push((g.functional.to_bits(), bits(&g.p), bits(&g.u0)));
+        if threads > 1 {
+            // A new schedule using the same problem starts at one thread
+            // even after the first run built threaded workspaces.
+            let reused = RunSpec::<f64>::with_problem(spec.problem, &rcrun, lp.tspan, None)
+                .unwrap_or_else(|e| panic!("reused run spec: {e}"));
+            assert_eq!(timeline.document_threads().get(), 1);
+            let rerun = reused.forward(&u0, &p).unwrap();
+            assert_eq!(
+                bits(&rerun.outputs.last().unwrap().1),
+                bits(&run.outputs.last().unwrap().1),
+            );
+        }
     }
     assert!(
         results[0] == results[1],

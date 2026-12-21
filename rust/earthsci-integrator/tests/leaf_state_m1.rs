@@ -376,7 +376,6 @@ fn push_relax() -> ToyProblem<f64> {
         switching: Default::default(),
         handed: Default::default(),
         shapes: Default::default(),
-        document_threads: Default::default(),
     }
 }
 
@@ -493,7 +492,6 @@ fn a_block_structure_short_of_the_model_state_is_refused() {
         switching: Default::default(),
         handed: Default::default(),
         shapes: Default::default(),
-        document_threads: Default::default(),
     };
     let rc = |leaf: Value| rc_model("short", leaf, 0.25, None);
     match RunSpec::with_problem(
@@ -652,7 +650,6 @@ fn a_short_block_structure_runs_in_a_leaf_that_writes_every_dof() {
         switching: Default::default(),
         handed: Default::default(),
         shapes: Default::default(),
-        document_threads: Default::default(),
     };
     let r = rc_model(
         "short",
@@ -741,7 +738,6 @@ fn a_block_leaf_structure_short_of_the_leaf_state_is_refused() {
         switching: Default::default(),
         handed: Default::default(),
         shapes: Default::default(),
-        document_threads: Default::default(),
     };
     let r = rc_model(
         "overshort",

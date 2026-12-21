@@ -2790,6 +2790,39 @@ mod tests {
     /// change of the shared budget replaces the pooled ones (D270).
     #[test]
     fn threaded_document_evaluation_is_bitwise_serial() {
+        #[cfg(target_os = "linux")]
+        {
+            const CHILD: &str = "ESI_TEST_DOCUMENT_THREAD_WORKERS";
+            if std::env::var_os(CHILD).is_none() {
+                // EarthSciAST's pool is process-wide and starts workers on
+                // first dispatch. Isolate this test from other evaluations.
+                let (_, module) = module_path!().split_once("::").unwrap();
+                let test = format!("{module}::threaded_document_evaluation_is_bitwise_serial");
+                let output = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", &test, "--nocapture"])
+                    .env(CHILD, "1")
+                    .env("RAYON_NUM_THREADS", "4")
+                    .output()
+                    .unwrap();
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                assert!(
+                    output.status.success() && stdout.contains("1 passed"),
+                    "{stdout}\n{stderr}"
+                );
+                return;
+            }
+        }
+
+        #[cfg(target_os = "linux")]
+        fn tape_workers() -> usize {
+            std::fs::read_dir("/proc/self/task")
+                .unwrap()
+                .filter_map(|task| std::fs::read_to_string(task.ok()?.path().join("comm")).ok())
+                .filter(|name| name.starts_with("earthsci-tape-"))
+                .count()
+        }
+
         let (serial, dofs) = threaded_test_program();
         assert_eq!(serial.document_threads().get(), 1);
         let budget = DocumentThreads::new(4);
@@ -2806,6 +2839,10 @@ mod tests {
             let u = states(seed);
             let t = 0.3 * seed as f64;
             let want = serial.eval(&dofs, &u, t, &forcing).unwrap();
+            #[cfg(target_os = "linux")]
+            if seed == 0 {
+                assert_eq!(tape_workers(), 0, "serial evaluation started tape workers");
+            }
             let got = threaded.eval(&dofs, &u, t, &forcing).unwrap();
             assert!(want.iter().any(|&v| v != 0.0));
             assert_eq!(
@@ -2816,6 +2853,11 @@ mod tests {
         }
         assert_eq!(serial.pooled_workspace_threads(), [1]);
         assert_eq!(threaded.pooled_workspace_threads(), [4]);
+        #[cfg(target_os = "linux")]
+        assert!(
+            tape_workers() > 0,
+            "threaded evaluation never dispatched work"
+        );
         // Concurrent evaluations: each takes its own workspace, and at most
         // one of them splits at a time (EarthSciAST's pool); all give the
         // serial values.

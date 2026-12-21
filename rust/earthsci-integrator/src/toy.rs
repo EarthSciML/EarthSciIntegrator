@@ -56,11 +56,6 @@ pub struct ToyProblem<T: Scalar> {
     /// hand-written toys. An adjoint functional's `where` selects cells by
     /// these names (spec/run-config.md §7.2).
     pub shapes: std::collections::BTreeMap<String, Vec<String>>,
-    /// The thread budget of the whole-domain evaluations of a plan's
-    /// documents (spec/partitioning.md §4, D270), which their programs
-    /// share and [`crate::schedule::RunSpec::set_threads`] sets; the toys'
-    /// operators read none.
-    pub document_threads: earthsci_integrator_planner::numeric::DocumentThreads,
 }
 
 impl<T: Scalar> ToyProblem<T> {
@@ -98,7 +93,6 @@ pub fn toy_problem<T: Scalar>(model: &str) -> Result<ToyProblem<T>, Error> {
             switching: Default::default(),
             handed: Default::default(),
             shapes: Default::default(),
-            document_threads: Default::default(),
         },
         "van_der_pol/nonstiff" | "van_der_pol/stiff" => {
             let stiff = name.ends_with("stiff") && !name.ends_with("nonstiff");
@@ -120,7 +114,6 @@ pub fn toy_problem<T: Scalar>(model: &str) -> Result<ToyProblem<T>, Error> {
                 switching: Default::default(),
                 handed: Default::default(),
                 shapes: Default::default(),
-                document_threads: Default::default(),
             }
         }
         "robertson" => ToyProblem {
@@ -141,7 +134,6 @@ pub fn toy_problem<T: Scalar>(model: &str) -> Result<ToyProblem<T>, Error> {
             switching: Default::default(),
             handed: Default::default(),
             shapes: Default::default(),
-            document_threads: Default::default(),
         },
         "photostationary_cells" => {
             let nc = PHOTO_NCELLS;
@@ -181,7 +173,6 @@ pub fn toy_problem<T: Scalar>(model: &str) -> Result<ToyProblem<T>, Error> {
                 switching: Default::default(),
                 handed: Default::default(),
                 shapes: Default::default(),
-                document_threads: Default::default(),
             }
         }
         "advection_reaction" => {
@@ -217,7 +208,6 @@ pub fn toy_problem<T: Scalar>(model: &str) -> Result<ToyProblem<T>, Error> {
                 switching: Default::default(),
                 handed: Default::default(),
                 shapes: Default::default(),
-                document_threads: Default::default(),
             }
         }
         "source_decay_map" => ToyProblem {
@@ -238,7 +228,6 @@ pub fn toy_problem<T: Scalar>(model: &str) -> Result<ToyProblem<T>, Error> {
             switching: Default::default(),
             handed: Default::default(),
             shapes: Default::default(),
-            document_threads: Default::default(),
         },
         _ => {
             return Err(Error::Config(format!(
