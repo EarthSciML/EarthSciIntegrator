@@ -29,11 +29,14 @@ using Test
     @test haskey(dv["data_sources"], "esm_integrator_kept")
     @test dv["models"]["Params"]["variables"]["k"]["type"] == "parameter"
     @test dv["models"]["Params"]["variables"]["g"]["type"] == "unknown"
+    du_jac = JSON.parsefile(joinpath(shared, "derived", "du.jacobian.esm"))
+    @test du_jac["models"]["Params"]["variables"]["m"]["update"]["source"] == "esm_integrator_kept"
 
     # Every output of a run with parameters `set` changed by name, after a
     # run with the plan's own; a third run with those repeats the first.
     function outputs(dir, set)
         run, pp = MP.build_plan_run(dir)
+        jac = getfield(pp.prob.operators["du"], :jac)
         p0 = copy(run.p)
         MP.forward!(run)
         @test run.retcode == "Success"
@@ -48,6 +51,9 @@ using Test
         run.p = p0
         MP.forward!(run)
         @test run.outputs == first
+        if dir == shared
+            @test jac isa MP.DeferredBuild && jac.value === nothing
+        end
         isempty(set) && @test got == first
         return got
     end
@@ -65,6 +71,107 @@ using Test
     out = mktempdir()
     MP.write_plan(empty_plan, out)
     @test !haskey(MP.plan_problem(out).plan, "kept")
+end
+
+@testset "derivative documents read kept observeds (D267)" begin
+    MP = EarthSciIntegrator
+    fx = joinpath(PFIX, "kept_observeds")
+    backend = MP.DiffBackend()
+    # The pass's check: an intermediate of a parameter observed is refused.
+    doc(name) = Dict(
+        "models" => Dict(
+            "Fit" => Dict(
+                "variables" =>
+                    Dict("k" => Dict("type" => "unknown"), name => Dict("type" => "unknown"))
+            )
+        )
+    )
+    params = Set(["Fit.k"])
+    variables = Dict("Fit.k" => nothing, "Fit.h" => nothing)
+    @test_throws ErrorException MP.kept_no_derivative(doc("_du_k_1"), variables, params)
+    @test_throws ErrorException MP.kept_no_derivative(doc("_df_k_2"), variables, params)
+    @test MP.kept_no_derivative(doc("_du_h_1"), variables, params) === nothing
+    @test MP.kept_no_derivative(doc("h"), variables, params) === nothing
+    variables["Fit._du_k_1"] = nothing
+    @test MP.kept_no_derivative(doc("_du_k_1"), variables, params) === nothing
+
+    # The differentiated RHS can generate a name used by an unrelated model operator.
+    ref(n) = Dict("op" => "apply_operator", "args" => [], "name" => n, "bindings" => Dict())
+    definition(body) = Dict{String, Any}("params" => [], "body" => body)
+    registry = MP.OperatorRefs(
+        Dict{String, Any}(
+            "law.d_x" => definition(ref("unrelated")),
+            "unrelated" => definition(42),
+            "helper" => definition(2),
+        )
+    )
+    own = Dict("law.d_x" => definition(ref("helper")))
+    models = Dict("JacobianEval" => Dict{String, Any}("equations" => [Dict("lhs" => "J_1", "rhs" => ref("law.d_x"))]))
+    MP.attach_operators!(models, registry, own)
+    @test models["JacobianEval"]["operators"] == merge(own, Dict("helper" => definition(2)))
+
+    # The names a document declares as fed from the kept document, and the
+    # observeds it still defines.
+    function kept_reads(path)
+        d = JSON.parsefile(path)
+        fed, defined = String[], String[]
+        for (m, model) in d["models"]
+            for (n, v) in model["variables"]
+                u = get(v, "update", nothing)
+                u isa AbstractDict && get(u, "source", nothing) == "esm_integrator_kept" &&
+                    push!(fed, "$m.$n")
+            end
+            for e in get(model, "equations", [])
+                e["lhs"] isa AbstractString && push!(defined, e["lhs"])
+            end
+        end
+        return sort(fed), defined
+    end
+
+    # The fixture as written: Met.T is fed from data that change in time,
+    # so Fit.h is not kept.
+    out = mktempdir()
+    MP.write_plan(MP.plan(joinpath(fx, "derivatives.run.json"); backend), out)
+    @test JSON.parsefile(joinpath(out, "plan.json"))["kept"] == ["Fit.k"]
+    for d in ("du.rhs.esm", "du.jacobian.esm", "du.time_derivative.esm")
+        fed, defined = kept_reads(joinpath(out, "derived", d))
+        @test fed == ["Fit.k"]
+        @test !("Fit.k" in defined)
+    end
+    for d in ("du.rhs.esm", "du.jacobian.esm")
+        @test "Fit.h" in kept_reads(joinpath(out, "derived", d))[2]
+    end
+
+    # With Met.T a constant parameter the run needs no data; the plans with
+    # and without the pass give the same bits.
+    model = JSON.parsefile(joinpath(fx, "derivatives.esm"))
+    model["models"]["Met"]["variables"]["T"] = Dict("type" => "parameter", "default" => 280.0)
+    delete!(model, "data_sources")
+    config = JSON.parsefile(joinpath(fx, "derivatives.run.json"))
+    config["step"] = Dict("dt" => 0.25)
+    function run(on)
+        dir = mktempdir()
+        open(io -> JSON.print(io, model), joinpath(dir, "model.esm"), "w")
+        c = copy(config)
+        c["model"] = "model.esm"
+        c["passes"] = Dict("kept_observeds" => on)
+        open(io -> JSON.print(io, c), joinpath(dir, "case.run.json"), "w")
+        plan = joinpath(dir, "plan")
+        MP.write_plan(MP.plan(joinpath(dir, "case.run.json"); backend), plan)
+        r, _ = MP.build_plan_run(plan)
+        MP.forward!(r)
+        @test r.retcode == "Success"
+        return plan, r.outputs
+    end
+    (p_on, with), (_, without) = run(true), run(false)
+    @test JSON.parsefile(joinpath(p_on, "plan.json"))["kept"] == ["Fit.h", "Fit.k"]
+    for d in ("du.jacobian.esm", "du.time_derivative.esm")
+        fed, defined = kept_reads(joinpath(p_on, "derived", d))
+        @test "Fit.k" in fed
+        @test !("Fit.k" in defined) && !("Fit.h" in defined)
+    end
+    @test length(with) > 1
+    @test isequal(with, without)
 end
 
 struct KeptParameterReads <: AbstractVector{Float64}
@@ -187,8 +294,8 @@ end
 end
 
 # The restricted Jacobian (spec/plan.md §6.2, D257) drops the `U.u` column
-# but still computes `Params.m` for the `V.v` coefficient. The right-hand
-# side reads `Params.m` as data when the pass is enabled. The Rust
+# but still needs `Params.m` for the `V.v` coefficient. With the pass it
+# reads `Params.m` as data, as the right-hand side does (D267). The Rust
 # counterpart is `a_restricted_jacobian_reads_a_kept_observed`.
 @testset "a restricted Jacobian reads a kept observed (D250, D257)" begin
     MP = EarthSciIntegrator
@@ -219,8 +326,10 @@ end
         @test isfile(joinpath(derived, "dv.split_jacobian.esm"))
         @test !isfile(joinpath(derived, "dv.jacobian.esm"))
         split = read(joinpath(derived, "dv.split_jacobian.esm"), String)
-        @test !occursin("esm_integrator_kept", split)
-        @test JSON.parse(split)["models"]["Params"]["variables"]["m"]["type"] == "unknown"
+        # D267: the restricted Jacobian reads Params.m from the kept document too.
+        @test occursin("esm_integrator_kept", split) == on
+        @test JSON.parse(split)["models"]["Params"]["variables"]["m"]["type"] ==
+            (on ? "parameter" : "unknown")
         @test occursin("esm_integrator_kept", read(joinpath(derived, "dv.rhs.esm"), String)) == on
         run, _ = MP.build_plan_run(out)
         MP.forward!(run; history = true)

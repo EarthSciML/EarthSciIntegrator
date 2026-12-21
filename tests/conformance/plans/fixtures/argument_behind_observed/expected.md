@@ -21,5 +21,5 @@ It covers the bands behind an observed argument (spec/plan.md §5.2.2, D227). Bo
 - **Forcing.** `forcing` `{"Col.P": {"source": "Faces", "file_variable": "P", "cadence": "const", "records_per_sample": 1, "shape": ["lon", "lev_nodes"]}}`; `opc` and `opd` have `forcing` `["Col.P"]`.
 - **Partition.** `ranks` and `tiles` `[1, 1]`; `halo` `{"lon": 0}`; `shards` `{"root.0": 1, "root.1": 1, "root.2": 1, "root.3": 1}`.
 - **Validation.** `rhs_sum`; `non_empty` for `opc`, `opd`, `ope` and `opf`, all passed.
-- **Derived documents.** `rhs` and `jacobian` for every operator; `opc`'s RHS carries `divz` and `pick`, and `opd`'s and `opf`'s carry `divz`. D250 evaluates `Col.E` in `derived/kept.esm`, which carries `divz`. The `ope` RHS carries `pick` and reads the kept `Col.E`.
+- **Derived documents.** `rhs` and `jacobian` for every operator; `opc`'s RHS carries `divz` and `pick`, and `opd`'s and `opf`'s carry `divz`. D250 evaluates `Col.E` in `derived/kept.esm`, which carries `divz`. The `ope` RHS carries `pick` and reads the kept `Col.E`, and so does the `ope` Jacobian (D267).
 - **Warnings**: none.

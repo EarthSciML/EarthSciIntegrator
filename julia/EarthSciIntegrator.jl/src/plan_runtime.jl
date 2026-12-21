@@ -3559,13 +3559,15 @@ end
 # signature. More general documents fall back to the normal eager builder.
 function deferable_jacobian(flat, r, bands)
     ext(v) = Int[Int(flat.index_sets[x].size) for x in something(v.shape, String[])]
+    fed = Set(fed_parameters(flat))
     params = Dict(s.name => s.default for s in EarthSciAST.parameters(r.prog))
     for (n, v) in flat.parameters
+        n in fed && continue
         isempty(ext(v)) || continue
         v.default isa Real && haskey(params, n) && isequal(Float64(v.default), params[n]) || return false
     end
     slots = Dict(s.name => s.shape for s in EarthSciAST.forcing_slots(r.prog))
-    for n in fed_parameters(flat)
+    for n in fed
         get(slots, n, nothing) == ext(flat.parameters[n]) || return false
     end
     states = Dict(b.name => collect(Int, b.shape) for b in EarthSciAST.state_layout(r.prog))
