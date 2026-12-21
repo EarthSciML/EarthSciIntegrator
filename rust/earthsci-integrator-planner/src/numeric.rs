@@ -637,6 +637,9 @@ struct LaneBatch {
     /// Per lane `u` element the program reads: (lane element, canonical
     /// state index).
     reads: Vec<(u32, u32)>,
+    /// (Lane element, scratch state slot) for inputs outside the canonical
+    /// state, including cell-local handed and invariant values.
+    staged_reads: Vec<(u32, u32)>,
     /// Every lane `u` element a block is gathered into, as (program slot,
     /// lane element), ascending in the slot: where a state the canonical
     /// order does not hold (`extra`) goes.
@@ -1247,8 +1250,11 @@ impl Program {
                     &mut s.du,
                     &mut s.ws,
                     |lu, _| {
-                        // As `fill_cells` stages them: the canonical state's
-                        // values, then the states `extra` over them.
+                        // Keep the cell-local values already set in scratch,
+                        // then apply the canonical state and extra slices.
+                        for &(dst, slot) in &b.staged_reads {
+                            lu[dst as usize] = s.u[slot as usize];
+                        }
                         for &(dst, src) in &b.reads {
                             lu[dst as usize] = u(src as usize);
                         }
@@ -1332,6 +1338,7 @@ impl Program {
                 return None;
             }
             let mut reads = Vec::new();
+            let mut staged_reads = Vec::new();
             let mut by_slot = Vec::new();
             for (dst, &slot) in slots.u.iter().enumerate() {
                 if slot == usize::MAX {
@@ -1340,12 +1347,15 @@ impl Program {
                 by_slot.push((slot as u32, dst as u32));
                 if let Some(&src) = read_of.get(slot).filter(|&&src| src != u32::MAX) {
                     reads.push((dst as u32, src));
+                } else {
+                    staged_reads.push((dst as u32, slot as u32));
                 }
             }
             by_slot.sort_unstable();
             batches.push(LaneBatch {
                 cells: at..end,
                 reads,
+                staged_reads,
                 by_slot,
             });
             at = end;
