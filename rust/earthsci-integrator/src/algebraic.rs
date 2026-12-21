@@ -2621,7 +2621,8 @@ fn attempt<T: Scalar>(
                 };
                 prepare(&mut s);
                 // Each group's step length (D172): the first of 1, 1/2, …,
-                // 2^-10 that decreases its own merit, else 2^-10.
+                // 2^-10 that decreases its own merit, else the first of the
+                // step's breakpoints that does (D270), else 2^-10.
                 let mut alpha = vec![1.0; ng];
                 // D256: per element, the iterate of the last trial that
                 // evaluated it, with its unscaled and scaled G.
@@ -2639,6 +2640,31 @@ fn attempt<T: Scalar>(
                         out.iter().map(|x| 0.5 * x).collect()
                     };
                     let phi = half_sq(&rr);
+                    // Each group's merit at the trial `zt`, evaluated at the
+                    // groups `deciding` selects (blockwise: only those; each
+                    // one's values at its last trial are kept in `seen` for
+                    // the iterate it takes).
+                    let merit = |ev: &mut Evals,
+                                 seen: &mut (Vec<f64>, Vec<f64>, Vec<f64>),
+                                 zt: &[f64],
+                                 deciding: &[bool]|
+                     -> Vec<f64> {
+                        if blockwise {
+                            let raw = g_at(ev, zt, &|b| deciding[b]);
+                            let mut gt = g.clone();
+                            for i in 0..nz {
+                                if deciding[grp[i]] {
+                                    gt[i] = raw[i] * d[i];
+                                    seen.0[i] = zt[i];
+                                    seen.1[i] = raw[i];
+                                    seen.2[i] = gt[i];
+                                }
+                            }
+                            half_sq(&reform(zt, &gt, l, h))
+                        } else {
+                            half_sq(&reform(zt, &gs(ev, zt, p), l, h))
+                        }
+                    };
                     // D256: a block that has converged takes no trial.
                     let mut done: Vec<bool> = on.iter().map(|&o| !o).collect();
                     let mut shifted = None;
@@ -2686,25 +2712,8 @@ fn attempt<T: Scalar>(
                                 trial(i, ai * step[i])
                             })
                             .collect();
-                        let pt = if blockwise {
-                            // The trial at the blocks still deciding; each
-                            // block's values at its last trial are kept for
-                            // the iterate it takes.
-                            let undecided: Vec<bool> = done.iter().map(|&x| !x).collect();
-                            let raw = g_at(ev, &zt, &|b| undecided[b]);
-                            let mut gt = g.clone();
-                            for i in 0..nz {
-                                if undecided[grp[i]] {
-                                    gt[i] = raw[i] * d[i];
-                                    seen.0[i] = zt[i];
-                                    seen.1[i] = raw[i];
-                                    seen.2[i] = gt[i];
-                                }
-                            }
-                            half_sq(&reform(&zt, &gt, l, h))
-                        } else {
-                            half_sq(&reform(&zt, &gs(ev, &zt, p), l, h))
-                        };
+                        let undecided: Vec<bool> = done.iter().map(|&x| !x).collect();
+                        let pt = merit(ev, &mut seen, &zt, &undecided);
                         for k in 0..ng {
                             if !done[k] && pt[k] <= (1.0 - 1e-4 * aj) * phi[k] {
                                 alpha[k] = aj;
@@ -2722,9 +2731,65 @@ fn attempt<T: Scalar>(
                             }
                         }
                     }
+                    // D270: a group the ladder left undecided tries the
+                    // breakpoints of its projected path Π(z + α s): the
+                    // lengths α in (2^-10, 1) at which a free unknown
+                    // reaches its bound along s, nearest first, at most
+                    // TRIALS of them, each by the ladder's test. The path's
+                    // merit has a kink at each and can fall there although
+                    // its slope at 0 is flat (a valley whose root is on a
+                    // face). A group the ladder decided takes no trial, so
+                    // its iterates are unchanged.
+                    let smallest = 2f64.powi(-(TRIALS - 1));
+                    let mut breaks: Vec<Vec<f64>> = vec![Vec::new(); ng];
+                    for i in 0..nz {
+                        if done[grp[i]] || held[i] || s[i] == 0.0 {
+                            continue;
+                        }
+                        let t = if s[i] > 0.0 {
+                            (h[i] - z[i]) / s[i]
+                        } else {
+                            (l[i] - z[i]) / s[i]
+                        };
+                        if t > smallest && t < 1.0 {
+                            breaks[grp[i]].push(t);
+                        }
+                    }
+                    for v in breaks.iter_mut() {
+                        v.sort_by(f64::total_cmp);
+                        v.dedup();
+                        v.truncate(TRIALS as usize);
+                    }
+                    for j in 0..TRIALS as usize {
+                        let trying: Vec<bool> =
+                            (0..ng).map(|k| !done[k] && j < breaks[k].len()).collect();
+                        if !trying.contains(&true) {
+                            break;
+                        }
+                        let zt: Vec<f64> = (0..nz)
+                            .map(|i| {
+                                let k = grp[i];
+                                let ai = if done[k] {
+                                    alpha[k]
+                                } else if trying[k] {
+                                    breaks[k][j]
+                                } else {
+                                    0.0
+                                };
+                                trial(i, ai * s[i])
+                            })
+                            .collect();
+                        let pt = merit(ev, &mut seen, &zt, &trying);
+                        for k in 0..ng {
+                            if trying[k] && pt[k] <= (1.0 - 1e-4 * breaks[k][j]) * phi[k] {
+                                alpha[k] = breaks[k][j];
+                                done[k] = true;
+                            }
+                        }
+                    }
                     for k in 0..ng {
                         if !done[k] {
-                            alpha[k] = 2f64.powi(-10);
+                            alpha[k] = smallest;
                         }
                     }
                 }

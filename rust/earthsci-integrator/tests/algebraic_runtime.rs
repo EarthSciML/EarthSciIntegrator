@@ -686,6 +686,106 @@ fn newton_shift_keeps_the_solution() {
     assert!(close(&a, &b, 1e-12), "{a:?} vs {b:?}");
 }
 
+/// D270's valley, a toy of a MOSAIC MESA cell rich in sulfate: two salts a
+/// (letovicite) and b (ammonium bisulfate) in [0, 1] whose rates depend
+/// almost only on one combination of them, g_i = α_i (0.5 − (0.3 a + b)) −
+/// K_i − 10⁻³ z_i with α = (4.62, 1) and K = (0.3, 0). The Jacobian's rows
+/// are nearly proportional, so the shifted Newton step runs along the
+/// near-null direction, on which the merit is flat; the root, a = 0 and
+/// b = 0.5 / 1.001, is on the face where a is absent. On the halving ladder
+/// alone the iteration creeps along the valley at the forced 2^-10 and takes
+/// 152 iterations; the breakpoint where a reaches 0 crosses it at once.
+fn valley(name: &str, maxiter: usize) -> Result<(ForwardRun<f64>, Dofs), Error> {
+    run_variant("adjoint_box", "newton", name, |model, cfg| {
+        let e = |k: usize| json!({"op": "index", "args": ["z", k]});
+        let at = |v: &str| json!({"op": "index", "args": [v, "i"]});
+        let u = json!({"op": "+", "args": [{"op": "*", "args": [0.3, e(1)]}, e(2)]});
+        let g = json!({"op": "-", "args": [
+            {"op": "-", "args": [
+                {"op": "*", "args": [at("alpha"), {"op": "-", "args": [0.5, u]}]},
+                at("K")]},
+            {"op": "*", "args": [0.001, at("z")]}]});
+        *model = json!({
+            "esm": "2.1.0",
+            "metadata": {"name": "valley", "description": "D270: two salts with nearly proportional rates, the root on a face"},
+            "index_sets": {"salt": {"kind": "interval", "size": 2}},
+            "models": {"Box": {
+                "variables": {
+                    "z": {"type": "unknown", "shape": ["salt"], "default": 0.1, "lb": 0.0, "ub": 1.0},
+                    "K": {"type": "parameter", "shape": ["salt"], "default": [0.3, 0.0]},
+                    "alpha": {"type": "parameter", "shape": ["salt"], "default": [4.62, 1.0]}
+                },
+                "equations": [
+                    // The equation is -g ~ 0, so its residual 0 - (-g) is the rate g.
+                    {"lhs": {"op": "faq", "output_idx": ["i"], "args": [],
+                        "ranges": {"i": {"from": "salt"}},
+                        "expr": {"op": "-", "args": [g]}}, "rhs": 0.0}
+                ]
+            }},
+            "solver": {"time_span": {"start": 0, "end": 1}}
+        });
+        cfg.as_object_mut().unwrap().remove("adjoint");
+        cfg["schedule"]["method"] = json!({
+            "newton": {"shift": 1.0}, "linesearch": "backtracking",
+            "converged": {"residual": 1e-12}, "maxiter": maxiter
+        });
+    })
+}
+
+/// D270: a search the halving ladder leaves undecided tries the step's
+/// breakpoints, and the one where letovicite reaches its face is taken. The
+/// iterates are pinned bit for bit, as the Julia runtime's test pins them.
+#[test]
+fn line_search_breakpoints_cross_a_flat_valley() {
+    let (run, lp) = valley("valley", 50).unwrap_or_else(|e| panic!("{e}"));
+    let TapeRecord::Solve {
+        iterations,
+        recover,
+        ..
+    } = solve_record(&run.tape)
+    else {
+        unreachable!()
+    };
+    assert!(recover.is_empty());
+    let z = at_end(&run, &lp, "Box.z");
+    assert_eq!(z[0], 0.0);
+    assert!((z[1] - 0.5 / 1.001).abs() <= 1e-12, "{z:?}");
+    assert_eq!(
+        (*iterations, z[1].to_bits()),
+        (VALLEY_ITERATIONS, VALLEY_B_BITS),
+        "{:e}",
+        z[1]
+    );
+}
+
+const VALLEY_ITERATIONS: usize = 6;
+const VALLEY_B_BITS: u64 = 4602669820971593224;
+
+/// D270: a search the halving ladder decides takes no breakpoint trial, so
+/// its iterates are those it took before the breakpoints, bit for bit (the
+/// values are pinned from the runtime before D270).
+#[test]
+fn line_search_satisfied_by_the_ladder_is_unchanged() {
+    let (run, lp) =
+        degenerate_triple("degenerate_triple_unchanged", json!({"shift": 1.0})).unwrap();
+    let z: Vec<u64> = at_end(&run, &lp, "Box.z")
+        .iter()
+        .map(|x| x.to_bits())
+        .collect();
+    let TapeRecord::Solve { iterations, .. } = solve_record(&run.tape) else {
+        unreachable!()
+    };
+    assert_eq!(
+        (*iterations, z),
+        (TRIPLE_ITERATIONS, TRIPLE_BITS.to_vec()),
+        "{:?}",
+        at_end(&run, &lp, "Box.z")
+    );
+}
+
+const TRIPLE_ITERATIONS: usize = 5;
+const TRIPLE_BITS: [u64; 3] = [0, 0, 4599976659396225696];
+
 #[test]
 fn newton_shift_with_inexact_is_refused() {
     let config = variant_config(

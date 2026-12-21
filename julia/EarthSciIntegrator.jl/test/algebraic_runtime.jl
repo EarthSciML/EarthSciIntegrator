@@ -44,6 +44,12 @@ function _run_case(fixture, case)
 end
 
 _end(run, pp, v) = run.outputs[end][2][AR.layout_dofs(pp, [v])]
+
+# D270's pinned iterates, the same in the Rust runtime's tests.
+const VALLEY_ITERATIONS = 6
+const VALLEY_B_BITS = 0x3fdff7d0f16c2e08
+const TRIPLE_ITERATIONS = 5
+const TRIPLE_BITS = UInt64[0, 0, 0x3fd6666666666aa0]
 _solve_record(run) = only(r for r in run.tape.records if r isa AR.SolveRecord)
 
 
@@ -1032,6 +1038,81 @@ end
             @test rec.iterations <= 12
             @test all(abs.(_end(run, pp, "Box.z") .- [0.0, 0.0, 0.35]) .<= 1.0e-12)
         end
+        # D270: a search the halving ladder decides takes no breakpoint
+        # trial, so its iterates are those it took before the breakpoints,
+        # bit for bit (the values are pinned from the runtime before D270,
+        # as the Rust runtime's test pins them).
+        run, pp = triple(Dict{String, Any}("shift" => 1.0))
+        @test reinterpret.(UInt64, _end(run, pp, "Box.z")) == TRIPLE_BITS
+        @test _solve_record(run).iterations == TRIPLE_ITERATIONS
+    end
+    # D270's valley, a toy of a MOSAIC MESA cell rich in sulfate: two salts a
+    # (letovicite) and b (ammonium bisulfate) in [0, 1] whose rates depend
+    # almost only on one combination of them, g_i = α_i (0.5 - (0.3 a + b)) -
+    # K_i - 1e-3 z_i with α = (4.62, 1) and K = (0.3, 0). The shifted Newton
+    # step runs along the near-null direction, on which the merit is flat;
+    # the root, a = 0 and b = 0.5 / 1.001, is on the face where a is absent.
+    # The halving ladder alone creeps at the forced 2^-10 (152 iterations);
+    # the breakpoint where a reaches 0 crosses the valley at once. The
+    # iterates are pinned bit for bit, as the Rust runtime's test pins them.
+    @testset "line search breakpoints cross a flat valley" begin
+        e(k) = Dict("op" => "index", "args" => ["z", k])
+        at(v) = Dict("op" => "index", "args" => [v, "i"])
+        u = Dict("op" => "+", "args" => [Dict("op" => "*", "args" => [0.3, e(1)]), e(2)])
+        g = Dict(
+            "op" => "-", "args" => [
+                Dict(
+                    "op" => "-", "args" => [
+                        Dict("op" => "*", "args" => [at("alpha"), Dict("op" => "-", "args" => [0.5, u])]),
+                        at("K"),
+                    ]
+                ),
+                Dict("op" => "*", "args" => [0.001, at("z")]),
+            ]
+        )
+        model = Dict(
+            "esm" => "2.1.0", "metadata" => Dict("name" => "valley", "description" => "D270: two salts with nearly proportional rates, the root on a face"),
+            "index_sets" => Dict("salt" => Dict("kind" => "interval", "size" => 2)),
+            "models" => Dict(
+                "Box" => Dict(
+                    "variables" => Dict(
+                        "z" => Dict("type" => "unknown", "shape" => ["salt"], "default" => 0.1, "lb" => 0.0, "ub" => 1.0),
+                        "K" => Dict("type" => "parameter", "shape" => ["salt"], "default" => [0.3, 0.0]),
+                        "alpha" => Dict("type" => "parameter", "shape" => ["salt"], "default" => [4.62, 1.0]),
+                    ),
+                    "equations" => [
+                        # The equation is -g ~ 0, so its residual 0 - (-g) is the rate g.
+                        Dict(
+                            "lhs" => Dict(
+                                "op" => "faq", "output_idx" => ["i"], "args" => [],
+                                "ranges" => Dict("i" => Dict("from" => "salt")), "expr" => Dict("op" => "-", "args" => [g])
+                            ), "rhs" => 0.0
+                        ),
+                    ]
+                )
+            ),
+            "solver" => Dict("time_span" => Dict("start" => 0, "end" => 1))
+        )
+        dir = mktempdir()
+        write(joinpath(dir, "model.esm"), JSON.json(model))
+        rc = JSON.parsefile(joinpath(PFIX, "adjoint_box", "newton.run.json"))
+        delete!(rc, "adjoint")
+        rc["schedule"]["method"] = Dict(
+            "newton" => Dict("shift" => 1.0), "linesearch" => "backtracking", "converged" => Dict("residual" => 1.0e-12), "maxiter" => 50
+        )
+        write(joinpath(dir, "valley.run.json"), JSON.json(rc))
+        out = mktempdir()
+        AR.write_plan(AR.plan(joinpath(dir, "valley.run.json")), out)
+        run, pp = AR.build_plan_run(out)
+        AR.forward!(run; history = true)
+        @test run.retcode == "Success"
+        rec = _solve_record(run)
+        @test isempty(rec.recover)
+        @test rec.iterations == VALLEY_ITERATIONS
+        z = _end(run, pp, "Box.z")
+        @test z[1] == 0.0
+        @test abs(z[2] - 0.5 / 1.001) <= 1.0e-12
+        @test reinterpret(UInt64, z[2]) == VALLEY_B_BITS
     end
     # D235: on a nonsingular problem the shift changes the iterates but not
     # the solution beyond the tolerance; with inexact it is refused.
