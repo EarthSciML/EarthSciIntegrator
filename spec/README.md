@@ -25,12 +25,12 @@ Chapters still to come: linear and nonlinear solvers beyond what methods.md stat
 
 ## Upstream versions
 
-The implementations use these sibling releases. Conformance tier 0 pins the EarthSciAST Python binding to `earthsci-ast==0.21.0`.
+The implementations use these sibling releases. Conformance tier 0 pins the EarthSciAST Python binding to `earthsci-ast==0.22.0`.
 
 | Package | Version | Used for |
 |---|---|---|
-| EarthSciAST (Julia, Rust, Python bindings) | 0.21 (0.21.1 or later in the 0.21 series), esm format 2.6.0 | loading, flattening with per-term provenance (U2), the reaction lowering of esm-libraries-spec §4.6.2 and the lifted states' index sets, `solver.external` (U1), `solver.time_span` and `resolve_time_span` (U16), right-hand-side kernels, the public reentrant right-hand side `rhs_program` (U4), the optimization-pass switches and records (`passes`, `optimization_passes`, `PassRecord`; D249), the clock accessors `time_origin` and `timestamp_to_seconds`, Rust's `initial_state` |
-| EarthSciASTDiff (Julia, Rust) | 0.9.3 | band models, structure-only band lists (`jacobian_bands(...; coefficients = false)`, Rust `jacobian_structure_view`), structure classes, the evaluation document with subtree sharing (the Jacobian document, spec/plan.md §6.2), the block factorization plan (`plan_factorization`, `serialize_plan`), Rust's `sysview_flat`, `stable_json` (spec/plan.md §0.2) |
+| EarthSciAST (Julia, Rust, Python bindings) | 0.22, esm format 2.6.0 | loading, flattening with per-term provenance (U2), the reaction lowering of esm-libraries-spec §4.6.2 and the lifted states' index sets, `solver.external` (U1), `solver.time_span` and `resolve_time_span` (U16), right-hand-side kernels, the public reentrant right-hand side `rhs_program` (U4), the optimization-pass switches and records (`passes`, `optimization_passes`, `PassRecord`; D249), the clock accessors `time_origin` and `timestamp_to_seconds`, Rust's `initial_state` |
+| EarthSciASTDiff (Julia, Rust) | 0.9.5 | band models, structure-only band lists (`jacobian_bands(...; coefficients = false)`, Rust `jacobian_structure_view`), structure classes, the evaluation document with subtree sharing (the Jacobian document, spec/plan.md §6.2), the block factorization plan (`plan_factorization`, `serialize_plan`), Rust's `sysview_flat`, `stable_json` (spec/plan.md §0.2) |
 
 ## Conventions
 

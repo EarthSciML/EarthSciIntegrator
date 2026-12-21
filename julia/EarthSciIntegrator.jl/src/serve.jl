@@ -3,6 +3,10 @@
 # from run-time slots (every one, or those the host names), and each run takes
 # its own initial states, scalar parameters and array parameters.
 
+# The builder fills unset slots after evaluating the initial conditions.
+# Keep their bits distinct from a computed NaN until request validation.
+const SERVE_UNSET = reinterpret(Float64, 0x7ff8000000000001)
+
 """
     PlanServer
 
@@ -46,7 +50,9 @@ function PlanServer(
         url_overrides = Dict{String, String}(), array_parameters = nothing, passes = nothing
     )
     named = array_parameters === nothing ? nothing : Set{String}(String(x) for x in array_parameters)
-    run, pp = build_plan_run(dir; threads, model, cache_root, url_overrides, array_parameters = something(named, true), passes)
+    run, pp = build_plan_run(
+        dir; threads, model, cache_root, url_overrides, array_parameters = something(named, true), passes, initial_fill = SERVE_UNSET
+    )
     run.planned_output === nothing || throw(UnsupportedError("serve mode does not support plans with Zarr output sinks"))
     plan = pp.plan
     names = schedule_operators(plan["schedule"])
@@ -99,7 +105,7 @@ function build_served_initial_problem(s::PlanServer, file)
     # so it can rewrite it before flattening.
     input = get(s.pp.builds.switches, "projection_pushdown", false) ? file : EarthSciAST.flatten(file)
     return build_problem(
-        s.pp.builds, input, s.run.tspan; fill = NaN, compiler = :native, program_build = true,
+        s.pp.builds, input, s.run.tspan; fill = SERVE_UNSET, compiler = :native, program_build = true,
         runtime_array_parameters = runtime_arrays_for(s.pp.array_slots, s.initial_flat, nothing), note = false
     )
 end
@@ -113,8 +119,12 @@ of them, directly or through the equations it reads, that is the loaded
 initial state, which the run's own states then replace; otherwise the
 document is built again with the defaults edited.
 """
-function initial_with_defaults(s::PlanServer, defaults::AbstractDict)
-    (isempty(defaults) || !ic_reads(s.initial_flat, Set{String}(keys(defaults)))) && return copy(s.u0)
+function initial_with_defaults(s::PlanServer, defaults::AbstractDict, given)
+    if isempty(defaults) || !ic_reads(s.initial_flat, Set{String}(keys(defaults)))
+        u = copy(s.u0)
+        validate_serve_initial!(s, u, given)
+        return u
+    end
     s.initial_json === nothing && (s.initial_json = JSON.parsefile(s.initial_path))
     doc = deepcopy(s.initial_json)
     for (name, value) in defaults
@@ -129,22 +139,32 @@ function initial_with_defaults(s::PlanServer, defaults::AbstractDict)
         (haskey(var, "default") || get(var, "type", "") in ("unknown", "state", "parameter")) && (var["default"] = value)
     end
     file = EarthSciAST.load_string(JSON.json(doc); base_path = dirname(abspath(s.initial_path)))
+    layout = s.pp.layout
     if s.pp.forcing !== nothing && ic_reads(s.initial_flat, Set{String}(keys(s.pp.plan["forcing"])))
-        return data_initial_state(file, s.pp.forcing, s.run.tspan, s.pp.layout, s.pp.builds)
+        u = data_initial_state(file, s.pp.forcing, s.run.tspan, layout, s.pp.builds; fill = SERVE_UNSET)
+        validate_serve_initial!(s, u, given)
+        return u
     end
     prob = build_served_initial_problem(s, file)
-    u = initial_state_in_layout(prob.u0, prob.var_map, s.pp.layout) do n
+    u = initial_state_in_layout(prob.u0, prob.var_map, layout) do n
         throw(ConfigError("$(basename(s.initial_path)) with the run's defaults has no state element $n"))
     end
-    # EarthSciAST may return NaN for an invalid IC with run-supplied defaults.
-    # Keep NaN placeholders for states whose initial values the plan leaves unset.
-    for i in eachindex(u, s.u0)
-        if isnan(u[i]) && !isnan(s.u0[i])
-            throw(ConfigError("$(basename(s.initial_path)): initial condition for $(s.pp.layout.names[i]) evaluated to NaN"))
-        end
-    end
+    validate_serve_initial!(s, u, given)
     note_build!(s.pp.builds, "initial state", problem_records(prob))
     return u
+end
+
+function validate_serve_initial!(s::PlanServer, u, given)
+    all(isfinite, u) && return
+    for (name, dofs) in s.dofs
+        haskey(given, name) && continue
+        for i in dofs
+            isfinite(u[i]) && continue
+            u[i] === SERVE_UNSET || throw(ConfigError("non-finite initial value for $(s.pp.layout.names[i])"))
+            u[i] = NaN
+        end
+    end
+    return nothing
 end
 
 """
@@ -219,7 +239,7 @@ function serve_run!(s::PlanServer, values::AbstractDict)
     end
     defaults = merge(s.array_defaults, Dict{String, Any}(String(k) => v for (k, v) in values))
     t0 = time()
-    u = initial_with_defaults(s, defaults)
+    u = initial_with_defaults(s, defaults, given)
     s.initial_seconds = time() - t0
     for (name, x) in given
         u[s.dofs[name]] = x

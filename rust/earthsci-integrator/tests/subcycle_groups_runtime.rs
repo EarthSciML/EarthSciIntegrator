@@ -6,6 +6,7 @@
 
 use earthsci_integrator::leaf::stop_rule;
 use earthsci_integrator::planned::{load_plan, CellScope};
+use earthsci_integrator::profile;
 use earthsci_integrator::schedule::{ForwardRun, GroupRun, RunSpec, SNode};
 use earthsci_integrator::tape::TapeRecord;
 use earthsci_integrator_planner::astdiff::AstDiffBands;
@@ -754,23 +755,27 @@ fn groups_as_lanes_match_groups_alone() {
         vars["c"]["default"] = json!((0..n).map(|i| 0.25 + 0.1 * i as f64).collect::<Vec<_>>());
         vars["s"]["default"] = json!((0..n).map(|i| 1.0 + 2.0 * i as f64).collect::<Vec<_>>());
         let path = write_inputs(&format!("lanes_{case}"), rc, model);
-        let (alone, _) = try_run_lanes(&path, &scratch(&["lanes", case, "alone"]), 1, Some(1));
+        let (alone, spec) = try_run_lanes(&path, &scratch(&["lanes", case, "alone"]), 1, Some(1));
         let alone = alone.unwrap_or_else(|e| panic!("{case}: {e}"));
-        for threads in [1, 16] {
-            for lanes in [1, 3, 8, 64] {
-                let (r, _) = try_run_lanes(
-                    &path,
-                    &scratch(&["lanes", case, &format!("{lanes}x{threads}")]),
-                    threads,
-                    Some(lanes),
-                );
-                let r = r.unwrap_or_else(|e| panic!("{case}, {lanes} lanes: {e}"));
-                assert_bitwise(
-                    &alone,
-                    &r,
-                    &format!("{case}, {lanes} lanes, {threads} threads"),
-                );
-            }
+        // Thread and lane counts are run-time settings on the loaded plan.
+        let u0 = spec.u0();
+        let variants: &[(usize, usize)] = if case == "tolerance_whole" {
+            let subcycles = grouped_subcycles(&spec.schedule.root);
+            assert_eq!(subcycles.len(), 1, "{case}");
+            assert_eq!(subcycles[0].len(), 1, "{case}");
+            // Both limits are capped at one group.
+            &[(16, 64)]
+        } else {
+            &[(1, 3), (1, 8), (1, 64), (16, 1), (16, 3), (16, 8), (16, 64)]
+        };
+        for &(threads, lanes) in variants {
+            spec.set_threads(threads);
+            spec.set_lanes(lanes);
+            let what = format!("{case}, {lanes} lanes, {threads} threads");
+            let run = spec
+                .forward_with_history(&u0, &spec.problem.p)
+                .unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert_bitwise(&alone, &run, &what);
         }
     }
     let (calls, lanes) = (
@@ -781,6 +786,66 @@ fn groups_as_lanes_match_groups_alone() {
         lanes > calls,
         "no lane-program call served more than one group ({calls} calls, {lanes} lanes)"
     );
+}
+
+/// Reuse the loaded plan while varying its run-time executor settings.
+fn check_lockstep_variants(spec: &RunSpec<f64>, alone: &ForwardRun<f64>, case: &str, group: &str) {
+    static PROFILE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let u0 = spec.u0();
+    let path = format!("{}/{group}", spec.schedule.root.id());
+    // Each fixture has a distinct group id, so concurrent runs of other
+    // fixtures cannot contribute to this row of the process-wide profile.
+    let rounds = || {
+        profile::report()["subcycles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["path"] == path)
+            .map(|row| row["rounds"].as_u64().unwrap())
+    };
+    // With 20 groups and 16 threads, the per-thread cap is two groups,
+    // so lane limits of 3, 8 and 64 all give the same batch sizes. Use
+    // one such limit to exercise both threaded fallback and threading
+    // with lock-step enabled. On one thread, vary the width to exercise
+    // fallback, partial batches and a single batch.
+    for (threads, lanes, min) in [
+        (1, 3, None),
+        (1, 8, None),
+        (1, 64, None),
+        (16, 64, None),
+        (1, 3, Some(2)),
+        (1, 8, Some(2)),
+        (16, 64, Some(2)),
+    ] {
+        if let Some(n) = min {
+            spec.set_min_lockstep_lanes(n);
+        }
+        spec.set_threads(threads);
+        spec.set_lanes(lanes);
+        let what = format!("{case}, {lanes} lanes, {threads} threads, minimum {min:?}");
+        let forward = || spec.forward_with_history(&u0, &spec.problem.p);
+        let run = if threads > 1 {
+            let _profile = PROFILE.lock().unwrap_or_else(|e| e.into_inner());
+            let before = rounds().unwrap_or(0);
+            let enabled = profile::enabled();
+            profile::set_enabled(true);
+            let run = forward();
+            profile::set_enabled(enabled);
+            let after = rounds().unwrap_or_else(|| panic!("{what}: missing group profile"));
+            assert_eq!(
+                after > before,
+                min.is_some(),
+                "{what}: lock-step rounds in this run: {}",
+                after - before
+            );
+            run
+        } else {
+            forward()
+        }
+        .unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_bitwise(alone, &run, &what);
+        assert_group_local(spec, &what);
+    }
 }
 
 /// D231, spec/partitioning.md §3.1 rule 5: a group whose integration
@@ -997,7 +1062,7 @@ fn lockstep_inputs(test: &str, r: &[f64], alg: &str, control: Value, limit: Valu
         "operators": {"chem": {"select": {"components": "Box"}}},
         "step": {"dt": 4},
         "schedule": {"sequence": [{
-            "id": "groups",
+            "id": test,
             "subcycle": {
                 "leaf": "chem",
                 "alg": alg,
@@ -1040,7 +1105,7 @@ fn leaf_counts(run: &ForwardRun<f64>) -> Vec<(u64, u64)> {
 /// same stages together on one thread with its own time, step size,
 /// controller and decisions, its evaluations served together in
 /// lane-program calls; the run is that of every group alone, bit for bit,
-/// at every batch size and thread count (spec/partitioning.md §3.1, §3.5),
+/// across batch sizes and thread counts (spec/partitioning.md §3.1, §3.5),
 /// with KPP's controller (D222) and the default one, under one limit for
 /// every group and under a limit of each group's own (so that lanes start
 /// their substeps at different times).
@@ -1064,7 +1129,8 @@ fn lockstep_lanes_match_groups_alone() {
     ];
     let served = earthsci_integrator::lanes::ROUND_LANES_SERVED.load(Relaxed);
     for (case, alg, control, limit) in cases {
-        let path = lockstep_inputs(&format!("lockstep_{case}"), &r, alg, control, limit);
+        let group = format!("lockstep_{case}");
+        let path = lockstep_inputs(&group, &r, alg, control, limit);
         let (alone, spec) = try_run_batches(
             &path,
             &scratch(&["lockstep", case, "alone"]),
@@ -1094,27 +1160,7 @@ fn lockstep_lanes_match_groups_alone() {
         }
         let subcycles = grouped_subcycles(&spec.schedule.root);
         assert_eq!(subcycles.len(), 1, "{case}");
-        for threads in [1, 16] {
-            for lanes in [1, 3, 8, 64] {
-                // The smallest batches too (a minimum of 2), and the
-                // default minimum, under which batches of fewer than 8
-                // groups run their groups alone.
-                for min in [Some(2), None] {
-                    let (run, run_spec) = try_run_lockstep(
-                        &path,
-                        &scratch(&["lockstep", case, &format!("{lanes}x{threads}x{min:?}")]),
-                        threads,
-                        Some(lanes),
-                        false,
-                        min,
-                    );
-                    let run = run.unwrap_or_else(|e| panic!("{case}, {lanes} lanes: {e}"));
-                    let what = format!("{case}, {lanes} lanes, {threads} threads, minimum {min:?}");
-                    assert_bitwise(&alone, &run, &what);
-                    assert_group_local(&run_spec, &what);
-                }
-            }
-        }
+        check_lockstep_variants(&spec, &alone, case, &group);
     }
     assert!(
         earthsci_integrator::lanes::ROUND_LANES_SERVED.load(Relaxed) > served,
@@ -1375,7 +1421,7 @@ fn node_inputs(test: &str, n: usize, solve: Value, wrap: impl Fn(Value) -> Value
         },
         "step": {"dt": 1},
         "schedule": {"sequence": [{
-            "id": "groups",
+            "id": test,
             "subcycle": wrap(child),
             "group": ["cell"],
             "limits": [{"name": "lim", "expr": {"op": "/", "args": [0.3, "Salt.r"]}}],
@@ -1446,7 +1492,7 @@ fn newton_solve() -> Value {
 /// an explicit leaf and a solve (relaxation or Newton's method), with and
 /// without the map as a leading node and with the leaf in a fixed
 /// subcycle, runs as lanes of lock-step batches of nodes; the run is that
-/// of every group alone, bit for bit, at every batch size and thread count,
+/// of every group alone, bit for bit, across batch sizes and thread counts,
 /// and the groups do share calls.
 #[test]
 fn lockstep_nodes_match_groups_alone() {
@@ -1468,7 +1514,8 @@ fn lockstep_nodes_match_groups_alone() {
         ("newton_invariant", newton_solve(), &same, false),
     ];
     for (case, solve, wrap, after) in cases {
-        let path = node_inputs(&format!("nodes_{case}"), 20, solve, wrap);
+        let group = format!("nodes_{case}");
+        let path = node_inputs(&group, 20, solve, wrap);
         if after {
             let mut rc: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
             rc["schedule"]["sequence"][0]["after"] = json!("take");
@@ -1517,23 +1564,8 @@ fn lockstep_nodes_match_groups_alone() {
         );
         assert_eq!(grouped_subcycles(&spec.schedule.root).len(), 1, "{case}");
         let case_served = earthsci_integrator::lanes::NODE_LANES_SERVED.load(Relaxed);
-        for threads in [1, 16] {
-            for lanes in [1, 3, 8, 64] {
-                for min in [Some(2), None] {
-                    let (run, run_spec) = try_run_nodes(
-                        &path,
-                        &scratch(&["nodes", case, &format!("{lanes}x{threads}x{min:?}")]),
-                        threads,
-                        Some(lanes),
-                        min,
-                    );
-                    let run = run.unwrap_or_else(|e| panic!("{case}, {lanes} lanes: {e}"));
-                    let what = format!("{case}, {lanes} lanes, {threads} threads, minimum {min:?}");
-                    assert_bitwise(&alone, &run, &what);
-                    assert_group_local(&run_spec, &what);
-                }
-            }
-        }
+        spec.set_lockstep_nodes(true);
+        check_lockstep_variants(&spec, &alone, case, &group);
         let n = earthsci_integrator::lanes::NODE_LANES_SERVED.load(Relaxed) - case_served;
         eprintln!("{case}: {n} evaluations served by node rounds");
         assert!(n > 0, "{case}: no node round served an evaluation");
