@@ -56,7 +56,8 @@ end
                 )
             )
             @test run.retcode == "Success"
-            J, ū0, p̄ = gradient(run)
+            grad = gradient(run)
+            J, ū0, p̄ = grad
             r1 = forward!(build_case(c1))
             J1, ū1, p̄1 = gradient(r1)
             @test isapprox(J, J1; rtol)
@@ -70,16 +71,26 @@ end
                 @test isapprox(p̄[k], p̄1[k1]; rtol, atol = 1.0e-12 * maximum(abs, p̄1))
             end
             for chk in c1["checks"]
-                chk["check"] in ("dot_product", "fd_gradient", "replay") || continue
-                o = CHECKS[chk["check"]](c1, run, chk)
+                name = chk["check"]
+                if name in ("dot_product", "fd_gradient")
+                    CHECKS[name](c1, run, chk, grad)
+                elseif name == "replay"
+                    check_replay(c1, run, chk)
+                else
+                    continue
+                end
                 @test last(OUTCOMES).passed
             end
         end
     end
 end
 
+# Three macro steps around the hourly forcing record at 82800 s exercise
+# the split, the forcing change, and replay from intermediate checkpoints.
+const M4_RESEACT_TSPAN = (82500.0, 83400.0)
+
 # reseact_mini (spec/toy-problems.md §5.1): the planner fixture
-# reseact_mini/adjoint_params over [79200, 84600] s, a data-fed TRBDF2
+# reseact_mini/adjoint_params, a data-fed TRBDF2
 # chemistry leaf after an SSPRK43 transport leaf. The exact dot product
 # (dual numbers through documents that read data), bitwise replay, and
 # frozen-tape central differences with respect to u0 and the parameters
@@ -92,8 +103,9 @@ end
     cfg = joinpath(dir, "adjoint_params.run.json")
     write(cfg, JSON.json(rc))
     pd = joinpath(dir, "plan")
-    write_plan(plan(cfg; tspan = [79200.0, 84600.0]), pd)
+    write_plan(plan(cfg; tspan = M4_RESEACT_TSPAN), pd)
     pp = plan_problem(pd)
+    @test 82800.0 in pp.forcing.epochs
     # Not `Mini.dtrec`: the record interval sets where the blend weight
     # frac(t/dtrec) returns to 0, and moving that point off the fixed forcing
     # epoch boundary puts a jump in the frozen-tape map. Not `Mini.omega`:
@@ -115,14 +127,10 @@ end
     )
     @test run.retcode == "Success"
     case = Dict{String, Any}("id" => "m4.reseact_mini.adjoint_params")
-    for chk in (
-            Dict{String, Any}("check" => "dot_product", "rtol" => 1.0e-12),
-            Dict{String, Any}("check" => "replay"),
-            Dict{String, Any}("check" => "fd_gradient", "rtol" => 1.0e-6, "epsilons" => [1.0e-4, 1.0e-5, 1.0e-6]),
-        )
-        CHECKS[chk["check"]](case, run, chk)
-        @test last(OUTCOMES).passed
-    end
+    grad = gradient(run)
+    check_dot_product(case, run, Dict("rtol" => 1.0e-12), grad)
+    check_replay(case, run, Dict())
+    check_fd_gradient(case, run, Dict("rtol" => 1.0e-6, "epsilons" => [1.0e-4, 1.0e-5, 1.0e-6]), grad)
 end
 
 # A gridded field (M4): reseact_mini with its NO source scaled by the
@@ -140,8 +148,9 @@ end
     cfg = joinpath(dir, "adjoint_fields.run.json")
     write(cfg, JSON.json(rc))
     pd = joinpath(dir, "plan")
-    write_plan(plan(cfg; tspan = [79200.0, 84600.0]), pd)
+    write_plan(plan(cfg; tspan = M4_RESEACT_TSPAN), pd)
     pp = plan_problem(pd; fields = ["Mini.escale"])
+    @test 82800.0 in pp.forcing.epochs
     fieldidx = findall(n -> startswith(n, "Mini.escale["), pp.prob.pnames)
     @test length(fieldidx) == 24
     adj = Dict{String, Any}(
@@ -158,7 +167,8 @@ end
     )
     @test run.retcode == "Success"
     @test sort(run.wrt_p) == sort(vcat(findfirst(==("Mini.e0"), run.prob.pnames), findfirst(==("Mini.k0"), run.prob.pnames), fieldidx))
-    _, _, p̄ = gradient(run)
+    grad = gradient(run)
+    _, _, p̄ = grad
     ke0 = findfirst(==("Mini.e0"), run.prob.pnames)
     @test isapprox(sum(p̄[fieldidx]), run.p[ke0] * p̄[ke0]; rtol = 1.0e-10)
     # The field's gradient varies over the grid (the photolysis phase is
@@ -166,12 +176,9 @@ end
     @test length(unique(round.(p̄[fieldidx]; sigdigits = 8))) > 1
     case = Dict{String, Any}("id" => "m4.reseact_mini.adjoint_fields")
     pmask = [!startswith(n, "Mini.escale[") for n in run.prob.pnames]
-    check_dot_product(case, run, Dict{String, Any}("check" => "dot_product", "rtol" => 1.0e-12); pmask)
-    @test last(OUTCOMES).passed
-    for chk in (Dict{String, Any}("check" => "replay"), Dict{String, Any}("check" => "fd_gradient", "rtol" => 1.0e-6, "epsilons" => [1.0e-4, 1.0e-5, 1.0e-6]))
-        CHECKS[chk["check"]](case, run, chk)
-        @test last(OUTCOMES).passed
-    end
+    check_dot_product(case, run, Dict("rtol" => 1.0e-12), grad; pmask)
+    check_replay(case, run, Dict())
+    check_fd_gradient(case, run, Dict("rtol" => 1.0e-6, "epsilons" => [1.0e-4, 1.0e-5, 1.0e-6]), grad)
 end
 
 # A gridded field on a toy (planner fixture field_source): u_i' = -k u_i +
@@ -179,14 +186,14 @@ end
 # e^{-2k})/k; the source is linear in e·s_i, so Σ_i s_i ∂J/∂s_i = e ∂J/∂e.
 @testset "M4: toy gridded field" begin
     fx = joinpath(PFIX, "field_source")
-    dir = mktempdir()
-    pd = joinpath(dir, "plan")
-    write_plan(plan(joinpath(fx, "auto.run.json")), pd)
+    # The planner fixture suite regenerates this plan and checks its bytes.
+    pd = joinpath(fx, "auto.golden")
     rc = JSON.parsefile(joinpath(fx, "auto.run.json"))
     run, _ = build_plan_run(pd; adjoint = rc["adjoint"])
     forward!(run)
     @test run.retcode == "Success"
-    _, _, p̄ = gradient(run)
+    grad = gradient(run)
+    _, _, p̄ = grad
     at(n) = findfirst(==(n), run.prob.pnames)
     k, e = run.p[at("Box.k")], run.p[at("Box.e")]
     for i in 1:4
@@ -195,12 +202,9 @@ end
     @test isapprox(sum(p̄[at("Box.s[$i]")] for i in 1:4), e * p̄[at("Box.e")]; rtol = 1.0e-12)
     case = Dict{String, Any}("id" => "m4.field_source")
     pmask = [!startswith(n, "Box.s[") for n in run.prob.pnames]
-    check_dot_product(case, run, Dict{String, Any}("check" => "dot_product", "rtol" => 1.0e-12); pmask)
-    @test last(OUTCOMES).passed
-    for chk in (Dict{String, Any}("check" => "replay"), Dict{String, Any}("check" => "fd_gradient", "rtol" => 1.0e-6, "epsilons" => [1.0e-3, 1.0e-4, 1.0e-5]))
-        CHECKS[chk["check"]](case, run, chk)
-        @test last(OUTCOMES).passed
-    end
+    check_dot_product(case, run, Dict("rtol" => 1.0e-12), grad; pmask)
+    check_replay(case, run, Dict())
+    check_fd_gradient(case, run, Dict("rtol" => 1.0e-6, "epsilons" => [1.0e-3, 1.0e-4, 1.0e-5]), grad)
 end
 
 # The dot product's parameter directions are those of `wrt` only. Planned with
