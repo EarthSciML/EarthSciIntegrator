@@ -147,7 +147,7 @@ end
         defaults = Dict{String, Any}("M.a" => [3, 5], "M.k" => 1)
         edited_prob = ESI.build_served_initial_problem(s, ESI.edited_initial_file(s, defaults))
         from_edit = ESI.initial_state_in_layout(n -> error(n), edited_prob.u0, edited_prob.var_map, s.pp.layout)
-        @test reinterpret(UInt64, ESI.initial_with_defaults(s, defaults)) == reinterpret(UInt64, from_edit)
+        @test reinterpret(UInt64, ESI.initial_with_defaults(s, defaults, Dict())) == reinterpret(UInt64, from_edit)
         # A projection pushdown miss still uses the prepared initial document.
         selection = ESI.NAMED_ARRAY_SLOTS ? ["M.a"] : nothing
         pd = ESI.PlanServer(plan; array_parameters = selection, passes = "projection_pushdown=on")
@@ -254,8 +254,9 @@ end
             s = ESI.PlanServer(planned(dir, 2.0, [1.0, 2.0]; doc))
             @test Set(keys(s.unset_initial)) == Set(["M.z", "M.w"])
             values = Dict{String, Any}("M.k" => 4.0, "M.z" => [5.0, 6.0])
-            u = ESI.initial_with_defaults(s, values)
-            @test all(isnan, u[s.dofs["M.w"]])
+            u = ESI.initial_with_defaults(s, values, Dict("M.z" => values["M.z"]))
+            @test all(x -> x === NaN, u[s.dofs["M.w"]])
+            @test_throws "no starting value for M.w" ESI.serve_run!(s, values)
             values["M.w"] = [7.0, 8.0]
             run = ESI.serve_run!(s, values)
             @test run.u0[s.dofs["M.z"]] == [5.0, 6.0]
@@ -363,6 +364,7 @@ end
     if ESI.NAMED_ARRAY_SLOTS
         server = ESI.PlanServer(plan; array_parameters = String[])
         @test haskey(server.pp.array_extents, "Box.growth")
+        @test ESI.increment_range(server.pp.prob.pnames, "Box.growth", 4) !== nothing
         @test_throws r"Box\.growth is an array parameter the plan was not loaded to set" ESI.serve_run!(server, values)
         @test_throws ESI.ConfigError ESI.serve_run!(server, Dict("Box.growth[1]" => 0.5))
         @test isempty(server.array_defaults)
@@ -376,9 +378,9 @@ end
     selection = ESI.NAMED_ARRAY_SLOTS ? ["Box.zmax"] : nothing
     server = ESI.PlanServer(plan; array_parameters = selection)
     invariant = server.pp.invariants["box"]
-    # EarthSciAST's Boolean fallback gives both declared arrays runtime slots.
-    expected_slots = selection === nothing ? ["Box.b", "Box.zmax"] : selection
-    @test [a for (_, a) in invariant.F.resid.array_inputs.stored] == [server.pp.arrays[name] for name in expected_slots]
+    # EarthSciAST's Boolean mode keeps both declared array parameters in slots.
+    expected = selection === nothing ? ["Box.b", "Box.zmax"] : selection
+    @test [a for (_, a) in invariant.F.resid.array_inputs.stored] == [server.pp.arrays[name] for name in expected]
     z = ESI.layout_dofs(server.pp, ["Box.z"])
     for cap in (0.125, 0.25)
         run = ESI.serve_run!(server, Dict("Box.zmax" => [cap, 10.0]))
@@ -432,8 +434,8 @@ end
                     "equations" => [
                         Dict(
                             "lhs" => Dict("op" => "ic", "args" => ["x"]),
-                            # The test's scale = -1 gives `asin(-2)`, which throws
-                            # in Julia (binding-defined, esm-spec §4.2).
+                            # At scale = -1, asin(-2) throws in Julia.
+                            # At scale = -0.25, asin is defined and sqrt returns NaN.
                             "rhs" => Dict(
                                 "op" => "*", "args" => [
                                     Dict("op" => "sqrt", "args" => ["scale"]),
@@ -475,16 +477,18 @@ end
         @test_throws ESI.ConfigError ESI.serve_run!(s, Dict("M.x" => [[7]]))
         # The shape is valid, but evaluating the IC fails with this scale.
         builds = ESI.pass_summary(s.pp).builds
-        @test_throws r"RHS must const-fold to a scalar|initial condition for M\.x evaluated to NaN" ESI.serve_run!(
+        @test_throws "RHS must const-fold to a scalar" ESI.serve_run!(
             s, Dict{String, Any}("M.scale" => -1, "M.tab" => 2 .* tab)
         )
         @test isempty(s.pp.pending_baked_defaults)
         summary = ESI.pass_summary(s.pp)
         @test summary.builds == builds + length(pending)
         @test only(r for r in summary.passes if r.name == "interning" && r.backend === :native).builds == 0
+        @test_throws "non-finite initial value for M.x" ESI.serve_run!(s, Dict{String, Any}("M.scale" => -0.25, "M.tab" => 2 .* tab))
         @test ESI.serve_run!(s, Dict("M.scale" => 4.0)).u == [22.0]
         @test isempty(s.pp.pending_baked_defaults)
         @test s.array_defaults["M.tab"] == tab
+        @test ESI.serve_run!(s, Dict("M.scale" => -0.25, "M.x" => 7.0)).u == [5.75]
         # Reusing the caller's nested buffers must not change the retained
         # array, which both initialization and the RHS read on the next run.
         tab[1][1] = 99
@@ -492,6 +496,17 @@ end
         run = ESI.serve_run!(s, Dict())
         @test run.u0 == [1.0]
         @test run.u == [6.0]
+
+        # A state with no starting value still gets the D229 diagnostic.
+        m = doc["models"]["M"]
+        delete!(m["variables"]["x"], "default")
+        popfirst!(m["equations"])
+        write(joinpath(dir, "model.esm"), JSON.json(doc))
+        unset_plan = joinpath(dir, "unset_plan")
+        ESI.write_plan(ESI.plan(rc), unset_plan)
+        unset = ESI.PlanServer(unset_plan)
+        @test_throws "no starting value for M.x (D229)" ESI.serve_run!(unset, Dict("M.tab" => [[1, 2, 3], [4, 5, 6]]))
+        @test ESI.serve_run!(unset, Dict("M.x" => 7.0)).u0 == [7.0]
     end
 end
 
@@ -598,5 +613,20 @@ end
         @test s.u0 == [1.0, 1.25, 1.5, 1.0]
         @test ESI.serve_run!(s, Dict("Decay.bias" => 2.0)).u0 == [1.0, 1.25, 1.5, 2.0]
         @test ESI.serve_run!(s, Dict()).u0 == s.u0
+
+        # The default s[2] is 1.0, but the provider supplies 1.25.
+        decay["variables"]["tab"] = Dict("type" => "parameter", "shape" => ["x"], "default" => [1, 2, 3])
+        decay["equations"][end - 1]["rhs"] = Dict(
+            "op" => "sqrt", "args" => [Dict("op" => "-", "args" => [1.125, Dict("op" => "index", "args" => ["Decay.s", 2])])]
+        )
+        decay["equations"][end]["rhs"] = Dict("op" => "index", "args" => ["Decay.tab", 1])
+        write(model, JSON.json(doc))
+        plan_dir = joinpath(dir, "nan_plan")
+        ESI.write_plan(ESI.plan(rc; tspan = [79200, 82800]), plan_dir)
+        selection = ESI.NAMED_ARRAY_SLOTS ? ["Decay.tab"] : nothing
+        s = ESI.PlanServer(plan_dir; model, array_parameters = selection)
+        @test_throws "non-finite initial value for Decay.v" ESI.serve_run!(s, Dict("Decay.tab" => [4, 5, 6]))
+        run = ESI.serve_run!(s, Dict("Decay.v" => 2.0))
+        @test run.u[only(s.dofs["Decay.v"])] == 3602.0
     end
 end
