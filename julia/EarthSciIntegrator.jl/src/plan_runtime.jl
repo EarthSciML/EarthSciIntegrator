@@ -2194,9 +2194,9 @@ holds the axis. A state with levels is in the columns' bands, its other axes
 inside each level; one without is in the columns' borders. The leaf's other
 DOFs, which only its frozen operators write (D145), are decoupled. The
 half-bandwidths are the largest distances below and above the diagonal, in
-the layout's local indices (level-major, or variable-major for a column
-without a border when narrower), of the band points of `jac_ops`, the operators
-whose Jacobian the method forms, inside the bands. Their points from a
+the layout's local indices (level-major, variable-major, or element-major,
+D230 and D268), of the band points of `jac_ops`, the operators whose
+Jacobian the method forms, inside the bands. Their points from a
 column's row into a decoupled DOF are the couplings. A point that couples two
 columns gives `DenseStructure()` (that leaf cannot be `banded`).
 """
