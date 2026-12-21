@@ -303,6 +303,7 @@ impl Slice {
             switching: Default::default(),
             handed: Default::default(),
             shapes: Default::default(),
+            document_threads: Default::default(),
         }
     }
 
@@ -4149,6 +4150,7 @@ fn hold_first_refuses_legacy_operator_with_held_inputs() {
         switching: Default::default(),
         handed: Default::default(),
         shapes: Default::default(),
+        document_threads: Default::default(),
     };
     let mut config = rc(
         json!({"split_explicit": {

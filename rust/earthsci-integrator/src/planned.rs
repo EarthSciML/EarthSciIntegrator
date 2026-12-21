@@ -2083,7 +2083,9 @@ impl Document {
             .collect::<Result<Vec<_>, _>>()?;
         // §8.4.1: every forcing slot is a data-fed parameter of the plan or
         // a kept observed (spec/plan.md §6.12).
-        let prog = Program::from_program(prog, dofs)?;
+        // D270: its whole-domain evaluations on the run's thread budget.
+        let prog = Program::from_program(prog, dofs)?
+            .with_document_threads(timeline.document_threads().clone());
         let kept = timeline.kept();
         if let Some(slot) = prog.program().forcing_slots().iter().find(|s| {
             s.kind != SlotKind::ArrayParameter
@@ -6136,6 +6138,7 @@ fn load_plan_from<T: Scalar>(
         switching,
         handed,
         shapes: m.shapes,
+        document_threads: timeline.document_threads().clone(),
     };
 
     // The run config of the resolved schedule and step (spec/plan.md §7.1,

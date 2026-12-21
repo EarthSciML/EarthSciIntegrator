@@ -479,6 +479,7 @@ fn reused_singular_ros2_half_step_retries_with_a_fresh_jacobian() {
         switching: Default::default(),
         handed: Default::default(),
         shapes: Default::default(),
+        document_threads: Default::default(),
     };
     let config = RunConfig::from_value(&json!({
         "esm_integrator": "0.1.0", "model": "toy:dt_bound_rate", "step": {"dt": 1.0},

@@ -6916,13 +6916,19 @@ impl<T: Scalar> RunSpec<T> {
     /// The number of executor threads a `dt_scope` `cell` or `shard` leaf
     /// integrates its units on (spec/partitioning.md §4, D99): a run-time
     /// option, which changes no result. Default 1. On `wasm32`, which has
-    /// no threads, it is always 1 (D248).
+    /// no threads, it is always 1 (D248). It is also the thread budget of
+    /// every whole-domain evaluation of a plan's documents (D270): each
+    /// such evaluation may split across up to `threads` threads, the
+    /// calling thread included, with the serial result bit for bit. The
+    /// budget is the loaded problem's, so every run of it shares the last
+    /// value set.
     pub fn set_threads(&self, threads: usize) {
         let threads = if cfg!(target_arch = "wasm32") {
             1
         } else {
             threads
         };
+        self.problem.document_threads.set(threads);
         // D208: and the threads a grouped subcycle's groups run on.
         self.schedule
             .group_threads

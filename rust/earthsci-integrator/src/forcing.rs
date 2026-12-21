@@ -23,7 +23,7 @@
 use earthsci_ast::esio_provider::{providers_from_document_with, DocumentProviderOptions};
 use earthsci_ast::provider::{DataProvider, ForcingBuffer, RefreshExecutor};
 use earthsci_ast::{forcing_from_sample, ForcingSet, ForcingSlot};
-use earthsci_integrator_planner::numeric::{Forcing, Program};
+use earthsci_integrator_planner::numeric::{DocumentThreads, Forcing, Program};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -529,6 +529,11 @@ pub struct ForcingTimeline {
     inputs: Arc<ArrayInputsRegistry>,
     /// The plan's kept document (spec/plan.md §6.12, D250), once built.
     kept: Arc<std::sync::OnceLock<Arc<crate::planned::Kept>>>,
+    /// The thread budget of the whole-domain evaluations of the plan's
+    /// documents, shared by their programs (spec/partitioning.md §4,
+    /// D270); the run's executor thread count sets it
+    /// ([`crate::schedule::RunSpec::set_threads`]).
+    threads: DocumentThreads,
 }
 
 /// The programs of a plan's documents, and the array parameters a solve
@@ -594,7 +599,27 @@ impl ForcingTimeline {
             at_boundary: vec![Forcing::empty()],
             inputs: Arc::default(),
             kept: Arc::default(),
+            threads: DocumentThreads::default(),
         }
+    }
+
+    /// The thread budget of the whole-domain evaluations of the plan's
+    /// documents (D270), which every program of the plan's documents
+    /// shares.
+    pub fn document_threads(&self) -> &DocumentThreads {
+        &self.threads
+    }
+
+    /// Tests only: the programs of the plan's documents still alive.
+    #[doc(hidden)]
+    pub fn document_programs(&self) -> Vec<Arc<Program>> {
+        self.inputs
+            .programs
+            .lock()
+            .expect("array inputs")
+            .iter()
+            .filter_map(std::sync::Weak::upgrade)
+            .collect()
     }
 
     /// The plan's kept document (spec/plan.md §6.12), once it is built.
@@ -814,6 +839,7 @@ impl ForcingTimeline {
             at_boundary,
             inputs: Arc::default(),
             kept: Arc::default(),
+            threads: DocumentThreads::default(),
         }
     }
 

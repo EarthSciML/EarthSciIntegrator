@@ -121,6 +121,7 @@ fn custom_block_jacobian_keeps_dense_storage_with_a_reduction() {
         switching: Default::default(),
         handed: Default::default(),
         shapes: Default::default(),
+        document_threads: Default::default(),
     };
     let config = rc(
         "toy:block_decay",
