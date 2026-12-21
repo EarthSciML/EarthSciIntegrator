@@ -15,22 +15,72 @@ A workspace of a [`PlanDocument`](@ref) for one caller: EarthSciAST's, the
 slot, output and parameter buffers, and the auxiliary buffer and forcing set
 the program's `rhs!` is given. Nothing a call writes is shared between
 callers.
+
+It also keeps the inputs of its last whole-domain evaluation, whose output
+`du` still holds: the slots `last` and parameters `lastP` it was made at
+(allocated at the first whole-domain evaluation),
+its time and the epoch of its forcing set. An evaluation at the same inputs,
+bit for bit, takes that output instead of running the program again
+([`evaluate`](@ref)), as the Rust runtime's `Program::eval_packed` does.
 """
-struct DocWorkspace{W}
-    ws::W
+mutable struct DocWorkspace{W}
+    const ws::W
     U::Vector{Float64}
-    du::Vector{Float64}
-    P::Vector{Float64}
-    aux::Vector{Float64}
-    fs::EarthSciAST.ForcingSet
+    const du::Vector{Float64}
+    const P::Vector{Float64}
+    const aux::Vector{Float64}
+    const fs::EarthSciAST.ForcingSet
+    last::Union{Nothing, Vector{Float64}}
+    lastP::Union{Nothing, Vector{Float64}}
+    valid::Bool
+    t::UInt64
+    epoch::UInt64
 end
 
 """A new workspace for program `prog`, with `nslots` slots and `npar` parameters."""
 DocWorkspace(prog, nslots::Integer, npar::Integer, threads::Int = 1) = DocWorkspace(
     applicable(EarthSciAST.rhs_workspace, prog, threads) ?
         EarthSciAST.rhs_workspace(prog, threads) : EarthSciAST.rhs_workspace(prog), zeros(nslots), zeros(nslots), zeros(npar),
-    zeros(EarthSciAST.tile_layout(prog).n_aux), EarthSciAST.default_forcing_set(prog)
+    zeros(EarthSciAST.tile_layout(prog).n_aux), EarthSciAST.default_forcing_set(prog),
+    nothing, nothing, false, UInt64(0), UInt64(0)
 )
+
+"""Whether the equally sized memo buffers `a` and `b` hold the same values bit for bit (`-0.0` and `0.0` differ; a NaN equals only the same NaN)."""
+same_memo_bits(a::Vector{Float64}, b::Vector{Float64}) =
+    GC.@preserve a b ccall(:memcmp, Cint, (Ptr{Cvoid}, Ptr{Cvoid}, Csize_t), a, b, sizeof(a)) == 0
+
+"""
+    same_inputs!(w, t, set) -> Bool
+
+Whether the slots `w.U` and parameters `w.P` just filled, the time `t` and
+the forcing set `set` are those of the workspace's last whole-domain
+evaluation, bit for bit and by the set's epoch (which a change of a run-time
+array parameter, a stored array or an invariant value moves, as each gives a
+new set). The whole slot buffer is compared, not only the blocks the program
+reads, as Julia's EarthSciAST has no counterpart of the Rust `state_reads()`
+to take that set from. Either way `w` then records them as the last inputs:
+the slot buffers are exchanged, so the next call fills the older one.
+"""
+function same_inputs!(w::DocWorkspace, t::Float64, set)
+    if w.last === nothing
+        # The memo compares equal-length pairs. Swapping the state buffers
+        # preserves their lengths, and neither parameter buffer is resized.
+        last = similar(w.U)
+        w.lastP = similar(w.P)
+        w.last = last
+    end
+    U, lastU, lastP = w.U, w.last::Vector{Float64}, w.lastP::Vector{Float64}
+    same = w.valid && w.t == reinterpret(UInt64, t) && w.epoch == set.epoch &&
+        same_memo_bits(U, lastU) && same_memo_bits(w.P, lastP)
+    w.U, w.last = lastU, U
+    if !same
+        w.valid = false
+        copyto!(lastP, w.P)
+        w.t = reinterpret(UInt64, t)
+        w.epoch = set.epoch
+    end
+    return same
+end
 
 """
 One evaluation of the kept document (D250, D261): the bits of the scalar
@@ -971,6 +1021,8 @@ function evaluate(f, d::PlanDocument, u, p, t, fs = nothing, shifts = (); at_cel
     w = _acquire(d)
     try
         U, P = w.U, w.P
+        # An evaluation at cells leaves the output of no whole-domain one.
+        gc === nothing || (w.valid = false)
         if gc === nothing
             fill!(U, 0.0)
             layout = model_to_layout === nothing ? eachindex(d.perm) : model_to_layout
@@ -1008,7 +1060,11 @@ function evaluate(f, d::PlanDocument, u, p, t, fs = nothing, shifts = (); at_cel
         end
         set = with_array_inputs(d.array_inputs, fs === nothing ? w.fs : fs, p)
         if gc === nothing
-            EarthSciAST.rhs!(w.du, d.prog, w.ws, U, w.aux, P, Float64(t), set)
+            # Inputs of the last evaluation, bit for bit: its output serves.
+            if !same_inputs!(w, Float64(t), set)
+                EarthSciAST.rhs!(w.du, d.prog, w.ws, U, w.aux, P, Float64(t), set)
+                w.valid = true
+            end
         else
             group_cells_rhs!(gc, w.du, U, w.aux, P, Float64(t), set)
         end
