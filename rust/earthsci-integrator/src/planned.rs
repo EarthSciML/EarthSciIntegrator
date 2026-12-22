@@ -835,12 +835,19 @@ struct ScopeShared {
     buffers: Option<BindingBuffers>,
     /// Each array parameter range of the vector read so far, and its
     /// values: immutable, shared by every set built in the scope.
-    fields: Mutex<Vec<(Range<usize>, Arc<[f64]>)>>,
+    fields: Mutex<Vec<ScopeField>>,
     /// The forcing sets built in the scope, by the array inputs' id: the
     /// base forcing's id, the array parameters' epoch and the set, the
     /// most recent last, at most [`SCOPED_SETS`].
-    sets: Mutex<HashMap<u64, Vec<(u64, u64, ForcingSet)>>>,
+    sets: Mutex<HashMap<u64, Vec<KeptSet>>>,
 }
+
+/// A range of a scope's vector and its values.
+type ScopeField = (Range<usize>, Arc<[f64]>);
+
+/// A forcing set kept in a scope: the base forcing's id, the array
+/// parameters' epoch and the set.
+type KeptSet = (u64, u64, ForcingSet);
 
 impl ScopeShared {
     /// The values of the range `r` of the scope's vector, of which `p` is
