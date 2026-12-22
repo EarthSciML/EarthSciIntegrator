@@ -175,8 +175,11 @@ impl ArraySlots {
                 let mut selected: BTreeSet<_> = names.intersection(declared).cloned().collect();
                 if !fields.is_empty() {
                     selected.extend(
-                        declared.iter()
-                            .filter(|name| fields.iter().any(|pat| crate::schedule::glob(pat, name)))
+                        declared
+                            .iter()
+                            .filter(|name| {
+                                fields.iter().any(|pat| crate::schedule::glob(pat, name))
+                            })
                             .cloned(),
                     );
                 }
@@ -683,6 +686,56 @@ pub(crate) enum ParamSource {
 /// length)` and the plan document's output length (spec/methods.md §16.2).
 type Remap = (Vec<(usize, usize, usize)>, usize);
 
+/// Counts of the work that is proportional to the parameter vector or to a
+/// gridded field held in it: whole copies of the parameter vector for step
+/// bindings, copies of a field's elements into a forcing buffer, and
+/// comparisons of a field's elements with a kept buffer. Each is counted
+/// where that work is done, so the count costs nothing beside it. Tests
+/// check that none of them grows with the number of groups of a grouped
+/// subcycle.
+#[doc(hidden)]
+pub mod field_work {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    pub(crate) static PARAMETER_VECTORS: AtomicU64 = AtomicU64::new(0);
+    pub(crate) static FIELD_COPIES: AtomicU64 = AtomicU64::new(0);
+    pub(crate) static FIELD_COMPARISONS: AtomicU64 = AtomicU64::new(0);
+
+    /// The counts since the process started.
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    pub struct Counts {
+        /// Whole copies of the parameter vector made for step bindings.
+        pub parameter_vectors: u64,
+        /// Copies of a field's elements out of the parameter vector.
+        pub field_copies: u64,
+        /// Comparisons of a field's elements with a kept buffer.
+        pub field_comparisons: u64,
+    }
+
+    impl Counts {
+        /// The work done since `earlier`.
+        pub fn since(self, earlier: Counts) -> Counts {
+            Counts {
+                parameter_vectors: self.parameter_vectors - earlier.parameter_vectors,
+                field_copies: self.field_copies - earlier.field_copies,
+                field_comparisons: self.field_comparisons - earlier.field_comparisons,
+            }
+        }
+    }
+
+    pub fn counts() -> Counts {
+        Counts {
+            parameter_vectors: PARAMETER_VECTORS.load(Relaxed),
+            field_copies: FIELD_COPIES.load(Relaxed),
+            field_comparisons: FIELD_COMPARISONS.load(Relaxed),
+        }
+    }
+
+    pub(crate) fn count(c: &AtomicU64) {
+        c.fetch_add(1, Relaxed);
+    }
+}
+
 /// A document's scheduled array parameters, with a reusable forcing set.
 pub(crate) struct ArrayInputs {
     slots: Vec<(usize, Range<usize>)>,
@@ -711,14 +764,22 @@ struct ScopedSet {
 }
 
 /// The parameter scopes live on a thread: each parameter vector's address,
-/// length and id. And the forcing set each array inputs last built under
-/// one, by its reader index.
+/// length and id. And the forcing sets each array inputs last took under
+/// them on this thread, by its reader index, the most recent last: a copy
+/// of what the scope holds for every thread ([`ScopeShared`]), so that a
+/// hit takes no lock.
 #[derive(Default)]
 struct ParamScopes {
     live: Vec<LiveParams>,
     bound: HashMap<(usize, usize), BoundParams>,
-    sets: Vec<Option<ScopedSet>>,
+    sets: Vec<Vec<ScopedSet>>,
 }
+
+/// How many forcing sets a thread, and a scope, keeps per array inputs: a
+/// macro step that ends at a forcing refresh takes two base forcings (its
+/// stages before the refresh and its last stage at it), which must not
+/// evict each other.
+const SCOPED_SETS: usize = 4;
 
 thread_local! {
     static PARAMS: RefCell<ParamScopes> = RefCell::new(ParamScopes::default());
@@ -749,14 +810,75 @@ pub(crate) struct ParamScope<'p> {
 struct LiveParams {
     at: (usize, usize),
     id: u64,
-    /// Contiguous parameter buffers for binding step sizes. Each idle
-    /// buffer holds the original values of the scope's immutable slice.
-    buffers: Option<Arc<BindingBuffers>>,
+    /// What the scope holds for every thread it is entered on; `None`
+    /// for a scope of a problem with no array parameter.
+    shared: Option<Arc<ScopeShared>>,
     #[cfg(debug_assertions)]
     origin: Arc<std::sync::atomic::AtomicBool>,
 }
 
 type BindingBuffers = Mutex<Vec<Vec<f64>>>;
+
+/// What a parameter scope holds for every thread it is entered on, its
+/// copies by [`ParamContext`] included. While the scope lives its vector
+/// cannot change, so a gridded field read from it (spec/adjoint.md §6.3,
+/// D279) is copied out of it once, and a forcing set built at it is built
+/// once per base forcing, whichever thread, group or step binding asks
+/// first: an evaluation at a cell then does no work proportional to the
+/// field. None of it depends on the base forcing but the sets.
+#[derive(Default)]
+#[cfg_attr(test, derive(Debug))]
+struct ScopeShared {
+    /// Contiguous parameter buffers for binding step sizes, when the scope
+    /// was entered with them. Each idle buffer holds the original values
+    /// of the scope's vector.
+    buffers: Option<BindingBuffers>,
+    /// Each array parameter range of the vector read so far, and its
+    /// values: immutable, shared by every set built in the scope.
+    fields: Mutex<Vec<(Range<usize>, Arc<[f64]>)>>,
+    /// The forcing sets built in the scope, by the array inputs' id: the
+    /// base forcing's id, the array parameters' epoch and the set, the
+    /// most recent last, at most [`SCOPED_SETS`].
+    sets: Mutex<HashMap<u64, Vec<(u64, u64, ForcingSet)>>>,
+}
+
+impl ScopeShared {
+    /// The values of the range `r` of the scope's vector, of which `p` is
+    /// the vector or a bound copy that agrees with it on `r`.
+    fn field(&self, p: &[f64], r: &Range<usize>) -> Arc<[f64]> {
+        let mut fields = self.fields.lock().expect("scope fields");
+        if let Some((_, values)) = fields.iter().find(|(q, _)| q == r) {
+            return Arc::clone(values);
+        }
+        field_work::count(&field_work::FIELD_COPIES);
+        let values: Arc<[f64]> = Arc::from(&p[r.clone()]);
+        fields.push((r.clone(), Arc::clone(&values)));
+        values
+    }
+
+    fn set(&self, inputs: u64, forcing: u64, arrays: u64) -> Option<ForcingSet> {
+        let sets = self.sets.lock().expect("scope forcing sets");
+        sets.get(&inputs)?
+            .iter()
+            .find(|e| (e.0, e.1) == (forcing, arrays))
+            .map(|e| e.2.clone())
+    }
+
+    /// Keeps `set`, unless another thread kept one for the same key first:
+    /// then that one, so that every thread takes one epoch.
+    fn keep(&self, inputs: u64, forcing: u64, arrays: u64, set: ForcingSet) -> ForcingSet {
+        let mut sets = self.sets.lock().expect("scope forcing sets");
+        let kept = sets.entry(inputs).or_default();
+        if let Some(e) = kept.iter().find(|e| (e.0, e.1) == (forcing, arrays)) {
+            return e.2.clone();
+        }
+        if kept.len() == SCOPED_SETS {
+            kept.remove(0);
+        }
+        kept.push((forcing, arrays, set.clone()));
+        set
+    }
+}
 
 impl PartialEq for LiveParams {
     fn eq(&self, o: &Self) -> bool {
@@ -774,20 +896,33 @@ impl PartialEq for LiveParams {
 pub(crate) struct ParamContext(Vec<LiveParams>);
 
 impl<'p> ParamScope<'p> {
-    /// The scope of the parameters `p`.
+    /// The scope of the parameters `p`, sharing its fields and forcing
+    /// sets but no binding buffers.
     pub(crate) fn enter(p: &'p [f64]) -> ParamScope<'p> {
-        Self::enter_with_binding_buffers(p, false)
+        Self::enter_sharing(p, Some(ScopeShared::default()))
     }
 
-    /// Reuse contiguous binding buffers when `p` includes array parameters.
-    pub(crate) fn enter_with_binding_buffers(p: &'p [f64], reuse: bool) -> ParamScope<'p> {
+    /// The scope of the parameters `p` of a problem with array parameters
+    /// (`arrays`): its threads share its binding buffers, fields and forcing
+    /// sets ([`ScopeShared`]). Without, the scope holds none of them.
+    pub(crate) fn enter_with_binding_buffers(p: &'p [f64], arrays: bool) -> ParamScope<'p> {
+        Self::enter_sharing(
+            p,
+            arrays.then(|| ScopeShared {
+                buffers: Some(BindingBuffers::default()),
+                ..Default::default()
+            }),
+        )
+    }
+
+    fn enter_sharing(p: &'p [f64], shared: Option<ScopeShared>) -> ParamScope<'p> {
         #[cfg(debug_assertions)]
         let origin = Arc::new(std::sync::atomic::AtomicBool::new(true));
         ParamScope::push(
             vec![LiveParams {
                 at: (p.as_ptr() as usize, p.len()),
                 id: NEXT_PARAMS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-                buffers: reuse.then(Arc::default),
+                shared: shared.map(Arc::new),
                 #[cfg(debug_assertions)]
                 origin: Arc::clone(&origin),
             }],
@@ -815,7 +950,11 @@ impl<'p> ParamScope<'p> {
     }
 
     pub(crate) fn has_binding_buffers(p: &[f64]) -> bool {
-        PARAMS.with(|c| live_params(&c.borrow(), p).is_some_and(|e| e.buffers.is_some()))
+        PARAMS.with(|c| {
+            live_params(&c.borrow(), p)
+                .and_then(|e| e.shared.as_ref())
+                .is_some_and(|s| s.buffers.is_some())
+        })
     }
 }
 
@@ -866,6 +1005,7 @@ fn live_params<'a>(c: &'a ParamScopes, p: &[f64]) -> Option<&'a LiveParams> {
     Some(e)
 }
 
+#[cfg(test)]
 fn param_scope(c: &ParamScopes, p: &[f64]) -> Option<u64> {
     Some(live_params(c, p)?.id)
 }
@@ -882,7 +1022,8 @@ struct BoundParams {
 /// Returning a buffer restores just the entries that were bound.
 pub(crate) struct BoundParamBuffer {
     values: Vec<f64>,
-    pool: Option<Arc<BindingBuffers>>,
+    /// The scope whose binding buffers it came from and returns to.
+    pool: Option<Arc<ScopeShared>>,
     // A checked-out buffer is registered on its calling thread.
     _thread: std::marker::PhantomData<Rc<()>>,
 }
@@ -899,12 +1040,16 @@ impl BoundParamBuffer {
         let scope = PARAMS.with(|c| {
             let c = c.borrow();
             let live = live_params(&c, p)?;
-            Some((live.id, live.buffers.clone()?))
+            let shared = live.shared.as_ref().filter(|s| s.buffers.is_some())?;
+            Some((live.id, Arc::clone(shared)))
         });
-        let pool = scope.as_ref().map(|(_, pool)| pool);
-        let values = pool
-            .and_then(|pool| pool.lock().expect("parameter buffers").pop())
-            .unwrap_or_else(|| p.to_vec());
+        let values = scope
+            .as_ref()
+            .and_then(|(_, s)| s.buffers.as_ref()?.lock().expect("parameter buffers").pop())
+            .unwrap_or_else(|| {
+                field_work::count(&field_work::PARAMETER_VECTORS);
+                p.to_vec()
+            });
         if let Some((source, _)) = &scope {
             PARAMS.with(|c| {
                 c.borrow_mut().bound.insert(
@@ -942,7 +1087,10 @@ impl Drop for BoundParamBuffer {
             for (i, x) in bound.restore {
                 self.values[i] = x;
             }
-            pool.lock()
+            pool.buffers
+                .as_ref()
+                .expect("a scope with binding buffers")
+                .lock()
                 .expect("parameter buffers")
                 .push(std::mem::take(&mut self.values));
         }
@@ -1562,7 +1710,13 @@ impl ArrayInputs {
         self.forcing_set_scoped(prog, forcing, p)
     }
 
-    fn bound_scope(&self, c: &ParamScopes, p: &[f64]) -> Option<u64> {
+    /// The scope of `p`: its own, or that of the vector a step binding's
+    /// buffer `p` was copied from, when the entries bound are none that
+    /// the document's array parameters or kept observeds read.
+    fn scope_of<'c>(&self, c: &'c ParamScopes, p: &[f64]) -> Option<&'c LiveParams> {
+        if let Some(live) = live_params(c, p) {
+            return Some(live);
+        }
         let at = (p.as_ptr() as usize, p.len());
         let bound = c.bound.get(&at)?;
         let changed = bound.restore.iter().any(|&(i, _)| {
@@ -1573,11 +1727,14 @@ impl ArrayInputs {
                         .any(|&(start, len)| (start..start + len).contains(&i))
                 })
         });
-        (!changed && c.live.iter().any(|e| e.id == bound.source)).then_some(bound.source)
+        if changed {
+            return None;
+        }
+        c.live.iter().rev().find(|e| e.id == bound.source)
     }
 
     /// The forcing set: under a parameter scope of `p` the set built first
-    /// is taken again (D260).
+    /// is taken again (D260), on any thread the scope is entered on.
     fn forcing_set_scoped(
         &self,
         prog: &Program,
@@ -1587,45 +1744,60 @@ impl ArrayInputs {
         if prog.program().forcing_slots().is_empty() {
             return prog.forcing_set(forcing);
         }
-        // A scoped leaf's set is its scope's (below).
-        let scoped =
-            !self.slots.is_empty() && SCOPED_ARRAY_INPUTS.with(|scope| scope.borrow().is_some());
-        let key = (!scoped)
-            .then(|| {
-                PARAMS.with(|c| {
-                    let c = c.borrow();
-                    let params = param_scope(&c, p).or_else(|| self.bound_scope(&c, p))?;
-                    let arrays = self.versions.epoch();
-                    let hit = c
-                        .sets
-                        .get(self.reader)
-                        .and_then(Option::as_ref)
-                        .filter(|e| {
-                            (e.inputs, e.params, e.forcing, e.arrays)
-                                == (self.id, params, forcing.id(), arrays)
-                        });
-                    Some(match hit {
-                        Some(e) => Err(e.set.clone()),
-                        None => Ok((params, arrays)),
-                    })
-                })
+        // A scoped leaf's set is its scope's (in `build`).
+        if !self.slots.is_empty() && SCOPED_ARRAY_INPUTS.with(|scope| scope.borrow().is_some()) {
+            let shared = PARAMS.with(|c| {
+                self.scope_of(&c.borrow(), p)
+                    .and_then(|live| live.shared.clone())
+            });
+            return self.build(prog, forcing, p, shared.as_deref());
+        }
+        let arrays = self.versions.epoch();
+        let key = |params| (self.id, params, forcing.id(), arrays);
+        let found = PARAMS.with(|c| {
+            let c = c.borrow();
+            let live = self.scope_of(&c, p)?;
+            let hit = c.sets.get(self.reader).and_then(|kept| {
+                kept.iter()
+                    .rev()
+                    .find(|e| (e.inputs, e.params, e.forcing, e.arrays) == key(live.id))
+                    .map(|e| e.set.clone())
+            });
+            Some(match hit {
+                Some(set) => Err(set),
+                None => Ok((live.id, live.shared.clone())),
             })
-            .flatten();
-        let (params, arrays) = match key {
+        });
+        let (params, shared) = match found {
             Some(Err(set)) => return Ok(set),
             Some(Ok(k)) => k,
-            None => return self.build(prog, forcing, p),
+            None => return self.build(prog, forcing, p, None),
         };
-        let set = self.build(prog, forcing, p)?;
+        let set = match shared.as_deref().filter(|_| !self.slots.is_empty()) {
+            Some(shared) => match shared.set(self.id, forcing.id(), arrays) {
+                Some(set) => set,
+                None => {
+                    // Built without the lock: a kept document's evaluation
+                    // takes forcing sets of its own in the same scope.
+                    let set = self.build(prog, forcing, p, Some(shared))?;
+                    shared.keep(self.id, forcing.id(), arrays, set)
+                }
+            },
+            None => self.build(prog, forcing, p, None)?,
+        };
         PARAMS.with(|c| {
             let mut c = c.borrow_mut();
             if c.live.is_empty() {
                 return;
             }
             if c.sets.len() <= self.reader {
-                c.sets.resize_with(self.reader + 1, || None);
+                c.sets.resize_with(self.reader + 1, Vec::new);
             }
-            c.sets[self.reader] = Some(ScopedSet {
+            let kept = &mut c.sets[self.reader];
+            if kept.len() == SCOPED_SETS {
+                kept.remove(0);
+            }
+            kept.push(ScopedSet {
                 inputs: self.id,
                 params,
                 forcing: forcing.id(),
@@ -1636,7 +1808,16 @@ impl ArrayInputs {
         Ok(set)
     }
 
-    fn build(&self, prog: &Program, forcing: &Forcing, p: &[f64]) -> Result<ForcingSet, String> {
+    /// The set from the base forcing `forcing` with the array parameters'
+    /// slots from `p`: the fields of the parameter scope `shared`, or, with
+    /// none, copied from `p` unless they equal the set kept last.
+    fn build(
+        &self,
+        prog: &Program,
+        forcing: &Forcing,
+        p: &[f64],
+        shared: Option<&ScopeShared>,
+    ) -> Result<ForcingSet, String> {
         let base = match &self.kept {
             Some(k) => prog.forcing_set(&*k.extend(forcing, p)?)?,
             None => prog.forcing_set(forcing)?,
@@ -1650,14 +1831,18 @@ impl ArrayInputs {
             if let Some(fs) = sets.get(&epoch) {
                 return Ok(fs.clone());
             }
-            let fs = self.fill(base, p)?;
+            let fs = self.fill(base, p, shared)?;
             sets.insert(epoch, fs.clone());
             return Ok(fs);
+        }
+        if shared.is_some() {
+            return self.fill(base, p, shared);
         }
         let mut cache = self.cache.lock().expect("array inputs");
         if let Some((epoch, fs)) = &*cache {
             if *epoch == base.epoch()
                 && self.slots.iter().all(|(slot, r)| {
+                    field_work::count(&field_work::FIELD_COMPARISONS);
                     fs.buffer(*slot)
                         .iter()
                         .zip(&p[r.clone()])
@@ -1668,16 +1853,26 @@ impl ArrayInputs {
             }
         }
         let epoch = base.epoch();
-        let fs = self.fill(base, p)?;
+        let fs = self.fill(base, p, None)?;
         *cache = Some((epoch, fs.clone()));
         Ok(fs)
     }
 
-    fn fill(&self, mut fs: ForcingSet, p: &[f64]) -> Result<ForcingSet, String> {
+    fn fill(
+        &self,
+        mut fs: ForcingSet,
+        p: &[f64],
+        shared: Option<&ScopeShared>,
+    ) -> Result<ForcingSet, String> {
         for (slot, r) in &self.slots {
-            fs = fs
-                .replace(*slot, Arc::from(&p[r.clone()]))
-                .map_err(|e| e.to_string())?;
+            let values = match shared {
+                Some(shared) => shared.field(p, r),
+                None => {
+                    field_work::count(&field_work::FIELD_COPIES);
+                    Arc::from(&p[r.clone()])
+                }
+            };
+            fs = fs.replace(*slot, values).map_err(|e| e.to_string())?;
         }
         Ok(fs)
     }
@@ -8952,7 +9147,10 @@ mod tests {
             RuntimeArrayParameters::named(["M.a", "M.b", "M.S.c"])
         );
         assert_eq!(ArraySlots::None.with(&incr, &[]), ArraySlots::All);
-        assert_eq!(ArraySlots::None.with(&BTreeSet::new(), &[]), ArraySlots::None);
+        assert_eq!(
+            ArraySlots::None.with(&BTreeSet::new(), &[]),
+            ArraySlots::None
+        );
     }
 
     thread_local! {
@@ -9224,7 +9422,7 @@ mod tests {
 
         assert_eq!(
             size_of::<LiveParams>(),
-            size_of::<((usize, usize), u64, Option<Arc<BindingBuffers>>)>()
+            size_of::<((usize, usize), u64, Option<Arc<ScopeShared>>)>()
         );
         assert_eq!(size_of::<ParamScope<'_>>(), size_of::<Vec<LiveParams>>());
     }
@@ -9332,7 +9530,7 @@ mod tests {
             assert_eq!(switched.buffer(0), [3.0, 4.0]);
             PARAMS.with(|c| {
                 let c = c.borrow();
-                let cached = c.sets[inputs.reader].as_ref().unwrap();
+                let cached = c.sets[inputs.reader].last().unwrap();
                 assert_eq!(cached.set.epoch(), switched.epoch());
             });
         }
