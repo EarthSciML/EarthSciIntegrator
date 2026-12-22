@@ -1412,8 +1412,10 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
             s[correct] .= b[correct]
             s .*= ω
             # Each group's step length (D172): the first of 1, 1/2, …, 2^-10
-            # that decreases its own merit, else 2^-10.
+            # that decreases its own merit, else the first of the step's
+            # breakpoints that does (D271), else 2^-10.
             α = ones(ng)
+            minimum_eval = nothing
             if m.linesearch === :backtracking
                 φ = half_sq(r)
                 # D256: a block that has converged takes no trial.
@@ -1442,6 +1444,9 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
                     a = 2.0^-(j % trials)
                     zt = Float64[trial(z, i, (done[grp[i]] ? α[grp[i]] : a) * step[i]) for i in eachindex(z)]
                     gt = G(zt)
+                    if j == trials - 1
+                        minimum_eval = (evals.z, evals.g, evals.vals)
+                    end
                     if blockwise
                         decided = done[grp]
                         gt[decided] .= g[decided]
@@ -1459,11 +1464,54 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
                     accepted = done[grp]
                     s[accepted] .= step[accepted]
                 end
-                α[.!done] .= 2.0^-10
+                if !all(done)
+                    # D271: a group the ladder left undecided tries the
+                    # breakpoints of its projected path Π(z + α s): the lengths α
+                    # in (2^-10, 1) at which a free unknown reaches its bound
+                    # along s, nearest first, at most `trials` of them, each by
+                    # the ladder's test. A group the ladder decided takes no
+                    # trial, so its iterates are unchanged.
+                    smallest = 2.0^-(trials - 1)
+                    breaks = [Float64[] for _ in 1:ng]
+                    for i in eachindex(z)
+                        (done[grp[i]] || held[i] || s[i] == 0) && continue
+                        a = s[i] > 0 ? (h[i] - z[i]) / s[i] : (l[i] - z[i]) / s[i]
+                        smallest < a < 1 || continue
+                        v = breaks[grp[i]]
+                        j = searchsortedfirst(v, a)
+                        (j > trials || (j <= length(v) && v[j] == a)) && continue
+                        length(v) == trials && pop!(v)
+                        insert!(v, j, a)
+                    end
+                    for j in 1:trials
+                        trying = Bool[!done[k] && j <= length(breaks[k]) for k in 1:ng]
+                        any(trying) || break
+                        zt = Float64[
+                            trial(z, i, (done[grp[i]] ? α[grp[i]] : trying[grp[i]] ? breaks[grp[i]][j] : 0.0) * s[i])
+                                for i in eachindex(z)
+                        ]
+                        gt = G(zt)
+                        if blockwise
+                            idle = .!trying[grp]
+                            gt[idle] .= g[idle]
+                        end
+                        pt = half_sq(_R(zt, gt, l, h))
+                        for k in 1:ng
+                            if trying[k] && pt[k] <= (1 - 1.0e-4 * breaks[k][j]) * φ[k]
+                                α[k] = breaks[k][j]
+                                done[k] = true
+                            end
+                        end
+                    end
+                    α[.!done] .= smallest
+                end
             end
             z = Float64[trial(z, i, α[grp[i]] * s[i]) for i in eachindex(z)]
             nb_prev = blockwise ? gmax(r) : nothing
-            # D245: at the last trial's iterate, that trial's G.
+            # D245: reuse a trial's G at the iterate it evaluated.
+            if minimum_eval !== nothing && !_evals_at(evals, z) && _same_values(minimum_eval[1], z)
+                evals.z, evals.g, evals.vals = minimum_eval
+            end
             gz = G(z)
             if blockwise
                 # D256: a stopped block keeps its values.
