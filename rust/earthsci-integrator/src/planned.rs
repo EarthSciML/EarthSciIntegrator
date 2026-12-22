@@ -427,18 +427,27 @@ impl<'a> PlanDocs<'a> {
         held: &[String],
         cell_sets: &[Vec<String>],
     ) -> Result<(RhsProgram, bool, BuiltCells), String> {
-        if !cell_sets.is_empty() {
+        let mut doc = self.parse(rel).map(Arc::unwrap_or_clone);
+        let promoted = doc.as_mut().is_ok_and(|doc| promote_held_arrays(doc, held));
+        let original = if cell_sets.is_empty() {
+            None
+        } else {
             let (_, prog) = self.build_program(rel, tspan)?;
+            // The compiler can read formats that the JSON promotion pass
+            // cannot. Keep probing those documents for cell programs.
+            if doc.is_ok() && !promoted {
+                return Ok((prog, false, Vec::new()));
+            }
             let cells = cell_programs(&prog, cell_sets);
             if !cells.is_empty() {
                 return Ok((prog, false, cells));
             }
-        }
-        let mut doc = Arc::unwrap_or_clone(self.parse(rel)?);
-        if !promote_held_arrays(&mut doc, held) {
-            return self
-                .build_json(&doc, rel, tspan)
-                .map(|(_, p)| (p, false, Vec::new()));
+            Some(prog)
+        };
+        let doc = doc?;
+        if !promoted {
+            let (_, prog) = self.build_json(&doc, rel, tspan)?;
+            return Ok((prog, false, Vec::new()));
         }
         // The held arrays are slots, beside what the plan's array slots
         // name; a plan without named slots keeps every array parameter in
@@ -471,8 +480,11 @@ impl<'a> PlanDocs<'a> {
         }
         // An input unsupported as a slot still has its original state
         // representation. Keep the original compiler's validation and errors.
-        self.build_program(rel, tspan)
-            .map(|(_, p)| (p, false, Vec::new()))
+        let prog = match original {
+            Some(prog) => prog,
+            None => self.build_program(rel, tspan)?.1,
+        };
+        Ok((prog, false, Vec::new()))
     }
 
     /// Build a document whose program and forcing slots share its parse.
@@ -4497,13 +4509,47 @@ fn add_operator(out: &mut Vec<(String, Role)>, name: &str, role: Role) {
     }
 }
 
-/// The operators a schedule node uses, in tree order (depth first), each once,
-/// with how the node uses it. A leaf's own operators precede its frozen ones.
-fn schedule_operators(node: &Value, out: &mut Vec<(String, Role)>) {
+/// The schedule's operators in order of first use, with their roles and the
+/// distinct group scopes (D196) in which each operator is advanced.
+fn schedule_operators(
+    node: &Value,
+    out: &mut Vec<(String, Role)>,
+) -> HashMap<String, Vec<Vec<String>>> {
+    let mut grouped: HashMap<String, Vec<Vec<String>>> = HashMap::new();
+    visit_schedule_operators(node, &mut Vec::new(), &mut |name, role, groups| {
+        add_operator(out, name, role);
+        if role != Role::Frozen && !groups.is_empty() {
+            let sets = grouped.entry(name.to_owned()).or_default();
+            for group in groups {
+                if !sets.contains(group) {
+                    sets.push(group.clone());
+                }
+            }
+        }
+    });
+    grouped
+}
+
+/// Visit uses in tree order, with each leaf's own operators before its frozen ones.
+fn visit_schedule_operators(
+    node: &Value,
+    groups: &mut Vec<Vec<String>>,
+    visit: &mut impl FnMut(&str, Role, &[Vec<String>]),
+) {
     match node {
         Value::Object(o) => {
             for (k, v) in o {
                 let role = match k.as_str() {
+                    "subcycle" => {
+                        let sets: Option<Vec<String>> = node["group"].as_array().and_then(|a| {
+                            a.iter().map(|s| s.as_str().map(str::to_owned)).collect()
+                        });
+                        let depth = groups.len();
+                        groups.extend(sets);
+                        visit_schedule_operators(v, groups, visit);
+                        groups.truncate(depth);
+                        continue;
+                    }
                     // A split_explicit node's body holds its slow and fast
                     // operators (D175), its scalar ones (D178) and its
                     // last stage's (D181).
@@ -4527,7 +4573,7 @@ fn schedule_operators(node: &Value, out: &mut Vec<(String, Role)>) {
                     "implicit_after" => {
                         for e in v.as_array().into_iter().flatten() {
                             if let Some(name) = e["op"].as_str() {
-                                add_operator(out, name, Role::Term);
+                                visit(name, Role::Term, groups);
                             }
                         }
                         continue;
@@ -4535,64 +4581,32 @@ fn schedule_operators(node: &Value, out: &mut Vec<(String, Role)>) {
                     _ => None,
                 };
                 match (role, v) {
-                    (Some(r), Value::String(s)) => add_operator(out, s, r),
+                    (Some(r), Value::String(s)) => visit(s, r, groups),
                     (Some(r), Value::Array(a)) if a.iter().all(Value::is_string) => {
                         for x in a {
-                            add_operator(out, x.as_str().expect("a string"), r);
+                            visit(x.as_str().expect("a string"), r, groups);
                         }
                     }
-                    _ => schedule_operators(v, out),
+                    _ => visit_schedule_operators(v, groups, visit),
                 }
             }
             // A leaf's frozen operators (D145): names, or every entries.
             for e in node["frozen"].as_array().into_iter().flatten() {
                 let name = e.as_str().or_else(|| e["every"].as_str());
                 if let Some(name) = name {
-                    add_operator(out, name, Role::Frozen);
+                    visit(name, Role::Frozen, groups);
                 }
             }
             // A split_explicit node's first-stage frozen operators (D186).
             for e in node["frozen_first"].as_array().into_iter().flatten() {
                 if let Some(name) = e.as_str() {
-                    add_operator(out, name, Role::Frozen);
+                    visit(name, Role::Frozen, groups);
                 }
             }
         }
-        Value::Array(a) => a.iter().for_each(|v| schedule_operators(v, out)),
-        _ => {}
-    }
-}
-
-/// The index sets of the grouped subcycles (`group`, D196) that advance the
-/// operator `name` somewhere inside them: the cell scopes its documents are
-/// evaluated in, each at a group's cells.
-fn grouped_sets(node: &Value, name: &str) -> Vec<Vec<String>> {
-    let mut out: Vec<Vec<String>> = Vec::new();
-    grouped_sets_into(node, name, &mut out);
-    out
-}
-
-fn grouped_sets_into(node: &Value, name: &str, out: &mut Vec<Vec<String>>) {
-    match node {
-        Value::Object(o) => {
-            if let (Some(child), Some(group)) =
-                (o.get("subcycle"), o.get("group").and_then(Value::as_array))
-            {
-                let mut inside = Vec::new();
-                schedule_operators(child, &mut inside);
-                let sets: Option<Vec<String>> = group
-                    .iter()
-                    .map(|s| s.as_str().map(str::to_string))
-                    .collect();
-                if let Some(sets) = sets {
-                    if inside.iter().any(|(o, _)| o == name) && !out.contains(&sets) {
-                        out.push(sets);
-                    }
-                }
-            }
-            o.values().for_each(|v| grouped_sets_into(v, name, out));
-        }
-        Value::Array(a) => a.iter().for_each(|v| grouped_sets_into(v, name, out)),
+        Value::Array(a) => a
+            .iter()
+            .for_each(|v| visit_schedule_operators(v, groups, visit)),
         _ => {}
     }
 }
@@ -4850,7 +4864,7 @@ fn load_plan_from<T: Scalar>(
         }
     }
     let mut names = Vec::new();
-    schedule_operators(&plan["schedule"], &mut names);
+    let grouped = schedule_operators(&plan["schedule"], &mut names);
     // A plan with no right-hand-side or residual document has the state
     // document instead (spec/plan.md §6.11, D226).
     let state_path = plan["derived"]
@@ -5084,9 +5098,9 @@ fn load_plan_from<T: Scalar>(
         });
         let (jac_prog, held_arrays, jac_cells) = match &jac_path {
             Some(jp) if split_path.is_some() && !held_names.is_empty() && !resampled => {
-                let cell_sets = grouped_sets(&plan["schedule"], name);
+                let cell_sets = grouped.get(name).map(Vec::as_slice).unwrap_or_default();
                 let (prog, promoted, cells) = files
-                    .build_split_jacobian(jp, tspan, &held_names, &cell_sets)
+                    .build_split_jacobian(jp, tspan, &held_names, cell_sets)
                     .map_err(|e| refuse(name, jp, e))?;
                 (Some(prog), promoted, cells)
             }
@@ -9504,12 +9518,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn split_jacobian_promotes_stage_held_nested_arrays() {
-        use crate::schedule::RunSpec;
-        use earthsci_integrator_planner::astdiff::AstDiffBands;
-        use earthsci_integrator_planner::{plan_in_memory, Options};
-
+    fn split_held_model() -> (Vec<u8>, &'static str) {
         let state = json!({"type":"unknown","shape":["x"],"default":1.0});
         let dt = |name| json!({"op":"D","args":[name],"wrt":"t"});
         let ix = |name| json!({"op":"index","args":[name,"i"]});
@@ -9536,7 +9545,16 @@ mod tests {
                 }}
             }
         });
-        let model = serde_json::to_vec(&model).unwrap();
+        (serde_json::to_vec(&model).unwrap(), held)
+    }
+
+    #[test]
+    fn split_jacobian_promotes_stage_held_nested_arrays() {
+        use crate::schedule::RunSpec;
+        use earthsci_integrator_planner::astdiff::AstDiffBands;
+        use earthsci_integrator_planner::{plan_in_memory, Options};
+
+        let (model, held) = split_held_model();
         for policy in ["hold", "lag", "carry"] {
             let mut config = json!({
                 "esm_integrator":"0.1.0","model":"model.esm","axes":{"horizontal":["x"]},
@@ -9583,11 +9601,77 @@ mod tests {
                         .unwrap();
                 spec.set_threads(threads);
                 let run = spec.forward(&spec.u0(), &spec.problem.p).unwrap();
+                let fast = spec.problem.operator("fast").unwrap();
+                let fast = fast
+                    .as_any()
+                    .unwrap()
+                    .downcast_ref::<PlannedOperator>()
+                    .unwrap();
+                let jac = fast.jacobian.as_ref().unwrap();
+                assert!(jac.prog.pooled_workspace_threads().contains(&threads));
                 let end = &run.outputs.last().unwrap().1;
                 ends.push(end.iter().map(|x| x.to_bits()).collect::<Vec<_>>());
             }
             assert_eq!(ends[0], ends[1], "the held slots at three threads");
         }
+    }
+
+    #[test]
+    fn grouped_held_split_jacobian_keeps_prebuilt_cells() {
+        use crate::schedule::RunSpec;
+        use earthsci_integrator_planner::astdiff::AstDiffBands;
+        use earthsci_integrator_planner::{plan_in_memory, Options};
+
+        let (model, held) = split_held_model();
+        let config = json!({
+            "esm_integrator":"0.1.0","model":"model.esm","axes":{"horizontal":["x"]},
+            "operators":{"fast":{"select":{"components":"Fast"}},
+                         "slow":{"select":{"components":"Slow"}}},
+            "schedule":{"sequence":[
+                {"subcycle":{"leaf":"fast","alg":"ROS2","dt":"step","linsolve":"dense_lu"},
+                 "group":["x"],"tolerance":{"reltol":1e-4,"abstol":1e-8,"hold":[held]}},
+                {"leaf":"slow","alg":"ForwardEuler","dt":"step"}
+            ]},
+            "step":{"dt":0.1}
+        });
+        let planned = plan_in_memory(
+            "case.run.json",
+            &serde_json::to_vec(&config).unwrap(),
+            &model,
+            &Options::default(),
+            &AstDiffBands,
+        )
+        .unwrap();
+        let files = planned.files().unwrap();
+        assert!(files.contains_key("derived/fast.split_jacobian.esm"));
+        let loaded = load_plan_files::<f64>(&files).unwrap();
+        let fast = loaded.problem.operator("fast").unwrap();
+        let fast = fast
+            .as_any()
+            .unwrap()
+            .downcast_ref::<PlannedOperator>()
+            .unwrap();
+        let jac = fast.jacobian.as_ref().unwrap();
+        assert!(matches!(jac.held, Some((_, HeldBinding::State(_)))));
+        let cells = {
+            let built = jac.at_cells.lock().unwrap();
+            let [(sets, Some(cells))] = built.as_slice() else {
+                panic!("expected a prebuilt Jacobian cell program");
+            };
+            assert_eq!(sets.as_ref(), ["x"]);
+            cells.clone()
+        };
+        let spec =
+            RunSpec::with_problem(loaded.problem, &loaded.run_config, loaded.tspan, None).unwrap();
+        let run = spec.forward(&spec.u0(), &spec.problem.p).unwrap();
+        let (u, q) = run.final_state().split_at(2);
+        let want_u = 0.98 + 0.02 * (-0.1_f64).exp();
+        assert!(u.iter().all(|&u| (u - want_u).abs() < 1e-4), "{u:?}");
+        assert!(q.iter().all(|&q| (q - 0.9604).abs() < 1e-14), "{q:?}");
+        assert!(
+            !cells.pool.lock().unwrap().is_empty()
+                || cells.lanes.get().is_some_and(Option::is_some)
+        );
     }
 
     /// D277: a split Jacobian advanced inside a grouped subcycle, whose
@@ -9639,18 +9723,56 @@ mod tests {
         assert!(other && none.is_empty());
     }
 
+    #[test]
+    fn grouped_split_jacobian_with_scalar_hold_builds_once() {
+        let doc = json!({
+            "esm":"1.1.0","metadata":{"name":"scalar-held-jacobian"},
+            "index_sets":{"x":{"kind":"interval","size":2}},
+            "models":{"M":{
+                "variables":{
+                    "h":{"type":"unknown","default":0.0},
+                    "j":{"type":"unknown","shape":["x"],"default":0.0}
+                },
+                "equations":[
+                    {"lhs":{"op":"D","wrt":"t","args":["M.h"]},"rhs":0.0},
+                    {"lhs":{"op":"D","wrt":"t","args":["M.j"]},
+                     "rhs":{"op":"faq","args":[],"output_idx":["i"],"ranges":{"i":[1,2]},"expr":"M.h"}}
+                ]
+            }}
+        });
+        let files = BTreeMap::from([("jac.esm".into(), serde_json::to_vec(&doc).unwrap())]);
+        let builds = test_builds();
+        let files = PlanDocs::new(
+            PlanFiles::Memory(&files, &ArraySlots::All),
+            builds.clone(),
+            BTreeSet::new(),
+        );
+        let (program, promoted, _) = files
+            .build_split_jacobian("jac.esm", (0.0, 1.0), &["M.h".into()], &[vec!["y".into()]])
+            .unwrap();
+        assert!(!promoted);
+        assert!(program.state_layout().iter().any(|b| b.name == "M.h"));
+        assert_eq!(builds.tally().builds().len(), 1);
+    }
+
     /// The sets of the grouped subcycles that advance an operator.
     #[test]
-    fn grouped_sets_of_an_operator() {
+    fn grouped_sets_of_all_operators() {
         let sched = json!({"sequence": [
             {"leaf": "a"},
-            {"subcycle": {"sequence": [{"leaf": ["b", "c"]}, {"map": "d"}]},
+            {"subcycle": {"sequence": [
+                {"leaf": ["b", "c"], "frozen": ["a", "b", {"every": "f"}]},
+                {"subcycle": {"map": "d"}, "group": ["lon", "lat"]}
+             ]},
              "group": ["lev"], "id": "s"},
+            {"subcycle": {"leaf": "b"}, "group": ["lev"]},
             {"subcycle": {"leaf": "a"}, "n": 2}
         ]});
-        assert_eq!(grouped_sets(&sched, "b"), vec![vec!["lev".to_string()]]);
-        assert_eq!(grouped_sets(&sched, "d"), vec![vec!["lev".to_string()]]);
-        assert!(grouped_sets(&sched, "a").is_empty());
+        let grouped = schedule_operators(&sched, &mut Vec::new());
+        assert_eq!(grouped.len(), 3);
+        assert_eq!(grouped["b"], [vec!["lev"]]);
+        assert_eq!(grouped["c"], [vec!["lev"]]);
+        assert_eq!(grouped["d"], [vec!["lev"], vec!["lon", "lat"]]);
     }
 
     /// D277: the two representations of a held state give the same bits at
