@@ -406,15 +406,31 @@ impl<'a> PlanDocs<'a> {
         }
     }
 
-    /// In a split Jacobian, a shaped held state is a read-only input between
-    /// samples. Give the compiler those inputs as runtime slots so
-    /// their expressions can be evaluated once per forcing epoch.
+    /// A split Jacobian's program, and whether its shaped held states are
+    /// run-time array slots (D277).
+    ///
+    /// Evaluated over the whole domain, a shaped held state is a read-only
+    /// input between samples: as a run-time slot, the expressions that read
+    /// only it are evaluated once per forcing epoch (pull request #182).
+    /// Evaluated through a cell program, inside a subcycle whose `group`
+    /// names `cell_sets` (D196), the program is evaluated at the group's
+    /// cells, where that reuse does not happen and every read of a slot at
+    /// the cell is a gather of its own: there the held states stay states,
+    /// read like the model's own as lane inputs, and this is the path, not a
+    /// fallback. The two representations give the same bits.
     fn build_split_jacobian(
         &self,
         rel: &str,
         tspan: (f64, f64),
         held: &[String],
+        cell_sets: &[Vec<String>],
     ) -> Result<(RhsProgram, bool), String> {
+        if !cell_sets.is_empty() {
+            let (_, prog) = self.build_program(rel, tspan)?;
+            if has_cell_program(&prog, cell_sets) {
+                return Ok((prog, false));
+            }
+        }
         let mut doc = Arc::unwrap_or_clone(self.parse(rel)?);
         if !promote_held_arrays(&mut doc, held) {
             return self.build_json(&doc, rel, tspan).map(|(_, p)| (p, false));
@@ -1657,6 +1673,17 @@ pub(crate) fn cell_scope_sets() -> Option<Arc<[String]>> {
 /// The current scope's sets and cells, if any.
 fn cell_scope() -> Option<Scope> {
     CELL_SCOPE.with(|c| c.borrow().clone())
+}
+
+/// Whether `prog` has a cell program over one of `cell_sets`, as a
+/// [`Document`] inside a cell scope of those sets builds it.
+fn has_cell_program(prog: &RhsProgram, cell_sets: &[Vec<String>]) -> bool {
+    let dofs = Dofs::from_shapes([]);
+    Program::from_program(prog.clone(), &dofs).is_ok_and(|p| {
+        cell_sets
+            .iter()
+            .any(|sets| p.cell_program(sets, 1).is_some())
+    })
 }
 
 /// Recognize the planner's shaped, zero-rate held placeholders. Leave any
@@ -4504,6 +4531,40 @@ fn schedule_operators(node: &Value, out: &mut Vec<(String, Role)>) {
     }
 }
 
+/// The index sets of the grouped subcycles (`group`, D196) that advance the
+/// operator `name` somewhere inside them: the cell scopes its documents are
+/// evaluated in, each at a group's cells.
+fn grouped_sets(node: &Value, name: &str) -> Vec<Vec<String>> {
+    let mut out: Vec<Vec<String>> = Vec::new();
+    grouped_sets_into(node, name, &mut out);
+    out
+}
+
+fn grouped_sets_into(node: &Value, name: &str, out: &mut Vec<Vec<String>>) {
+    match node {
+        Value::Object(o) => {
+            if let (Some(child), Some(group)) =
+                (o.get("subcycle"), o.get("group").and_then(Value::as_array))
+            {
+                let mut inside = Vec::new();
+                schedule_operators(child, &mut inside);
+                let sets: Option<Vec<String>> = group
+                    .iter()
+                    .map(|s| s.as_str().map(str::to_string))
+                    .collect();
+                if let Some(sets) = sets {
+                    if inside.iter().any(|(o, _)| o == name) && !out.contains(&sets) {
+                        out.push(sets);
+                    }
+                }
+            }
+            o.values().for_each(|v| grouped_sets_into(v, name, out));
+        }
+        Value::Array(a) => a.iter().for_each(|v| grouped_sets_into(v, name, out)),
+        _ => {}
+    }
+}
+
 /// Reads the plan directory `dir` and builds every operator its schedule
 /// names (operator-interface.md §8). A plan with `forcing` needs the data
 /// options' model: see [`load_plan_with`].
@@ -4988,8 +5049,9 @@ fn load_plan_from<T: Scalar>(
         });
         let (jac_prog, held_arrays) = match &jac_path {
             Some(jp) if split_path.is_some() && !held_names.is_empty() && !resampled => {
+                let cell_sets = grouped_sets(&plan["schedule"], name);
                 let (prog, promoted) = files
-                    .build_split_jacobian(jp, tspan, &held_names)
+                    .build_split_jacobian(jp, tspan, &held_names, &cell_sets)
                     .map_err(|e| refuse(name, jp, e))?;
                 (Some(prog), promoted)
             }
@@ -9471,6 +9533,167 @@ mod tests {
         }
     }
 
+    /// D277: a split Jacobian advanced inside a grouped subcycle, whose
+    /// document has a cell program over the group's sets, keeps its held
+    /// states as states; one advanced over the whole domain gets them as
+    /// run-time array slots (pull request #182).
+    #[test]
+    fn held_split_jacobian_representation_follows_evaluation() {
+        let a = json!({"type":"unknown","shape":["x"],"default":0.0});
+        let zero = json!({"op":"makearray","args":[],"regions":[[[1,2]]],"values":[0.0]});
+        let dt = |name| json!({"op":"D","wrt":"t","args":[name]});
+        let ix = |name| json!({"op":"index","args":[name,"i"]});
+        let faq = |expr| json!({"op":"faq","args":[],"output_idx":["i"],"ranges":{"i":[1,2]},"expr":expr});
+        let doc = json!({
+            "esm":"1.1.0","metadata":{"name":"split-jacobian"},
+            "index_sets":{"x":{"kind":"interval","size":2}},
+            "models":{"M":{
+                "variables":{"h":a,"u":a,"j":a,
+                    "k":{"type":"parameter","default":1.0}},
+                "equations":[
+                    {"lhs":dt("M.h"),"rhs":zero},{"lhs":dt("M.u"),"rhs":zero},
+                    {"lhs":dt("M.j"),"rhs":faq(json!({"op":"*","args":[ix("h"),ix("u"),"k"]}))}
+                ]}}
+        });
+        let files = BTreeMap::from([("jac.esm".into(), serde_json::to_vec(&doc).unwrap())]);
+        let files = PlanDocs::new(
+            PlanFiles::Memory(&files, &ArraySlots::All),
+            test_builds(),
+            BTreeSet::new(),
+        );
+        let names = vec!["M.h".to_owned()];
+        let (_, whole) = files
+            .build_split_jacobian("jac.esm", (0.0, 4.0), &names, &[])
+            .unwrap();
+        assert!(whole, "over the whole domain the held state is a slot");
+        let (prog, promoted) = files
+            .build_split_jacobian("jac.esm", (0.0, 4.0), &names, &[vec!["x".to_owned()]])
+            .unwrap();
+        assert!(!promoted, "at a group's cells the held state stays a state");
+        assert!(prog.state_layout().iter().any(|b| b.name == "M.h"));
+        // A group over sets the document has no cell program over leaves it
+        // evaluated over the whole domain inside the scope: the slot again.
+        let (_, other) = files
+            .build_split_jacobian("jac.esm", (0.0, 4.0), &names, &[vec!["y".to_owned()]])
+            .unwrap();
+        assert!(other);
+    }
+
+    /// The sets of the grouped subcycles that advance an operator.
+    #[test]
+    fn grouped_sets_of_an_operator() {
+        let sched = json!({"sequence": [
+            {"leaf": "a"},
+            {"subcycle": {"sequence": [{"leaf": ["b", "c"]}, {"map": "d"}]},
+             "group": ["lev"], "id": "s"},
+            {"subcycle": {"leaf": "a"}, "n": 2}
+        ]});
+        assert_eq!(grouped_sets(&sched, "b"), vec![vec!["lev".to_string()]]);
+        assert_eq!(grouped_sets(&sched, "d"), vec![vec!["lev".to_string()]]);
+        assert!(grouped_sets(&sched, "a").is_empty());
+    }
+
+    /// D277: the two representations of a held state give the same bits at
+    /// the cells of a cell scope, so where each applies can move.
+    #[test]
+    fn held_split_jacobian_representations_agree_at_cells() {
+        use crate::forcing::StepHolds;
+        let a = json!({"type":"unknown","shape":["x"],"default":0.0});
+        let zero = json!({"op":"makearray","args":[],"regions":[[[1,3]]],"values":[0.0]});
+        let dt = |name| json!({"op":"D","wrt":"t","args":[name]});
+        let ix = |name| json!({"op":"index","args":[name,"i"]});
+        let faq = |expr| json!({"op":"faq","args":[],"output_idx":["i"],"ranges":{"i":[1,3]},"expr":expr});
+        // The held state is read twice per cell, inside a select and in a
+        // product, as the mass-transfer Jacobian reads its regime flags.
+        let doc = json!({
+            "esm":"1.1.0","metadata":{"name":"split-jacobian"},
+            "index_sets":{"x":{"kind":"interval","size":3}},
+            "models":{"M":{
+                "variables":{"h":a,"u":a,"j":a,
+                    "k":{"type":"parameter","default":1.5}},
+                "equations":[
+                    {"lhs":dt("M.h"),"rhs":zero},{"lhs":dt("M.u"),"rhs":zero},
+                    {"lhs":dt("M.j"),"rhs":faq(json!({"op":"ifelse","args":[
+                        {"op":">","args":[ix("h"),0.5]},
+                        {"op":"*","args":[ix("h"),ix("u"),"k"]},
+                        {"op":"/","args":[ix("u"),{"op":"+","args":[ix("h"),3.0]}]}]}))}
+                ]}}
+        });
+        let files = BTreeMap::from([("jac.esm".into(), serde_json::to_vec(&doc).unwrap())]);
+        let files = PlanDocs::new(
+            PlanFiles::Memory(&files, &ArraySlots::All),
+            test_builds(),
+            BTreeSet::new(),
+        );
+        let names = vec!["M.h".to_owned()];
+        let (array, promoted) = files
+            .build_split_jacobian("jac.esm", (0.0, 4.0), &names, &[])
+            .unwrap();
+        assert!(promoted);
+        let (state, kept) = files
+            .build_split_jacobian("jac.esm", (0.0, 4.0), &names, &[vec!["x".to_owned()]])
+            .unwrap();
+        assert!(!kept);
+        let dofs = Dofs::from_shapes([("M.u".to_owned(), vec![3])]);
+        let params = vec!["M.k".into()];
+        let make_doc = |prog| {
+            Document::new(
+                prog,
+                &dofs,
+                &params,
+                &BTreeMap::new(),
+                Arc::new(ForcingTimeline::empty(0.0)),
+            )
+            .unwrap()
+        };
+        let mut slot_doc = make_doc(array);
+        let mut state_doc = make_doc(state.clone());
+        let held = [0.25, 0.75, 2.0];
+        let h = Arc::new(HeldState {
+            names,
+            values: make_doc(state),
+            slots: vec![(0, 3)],
+            initial: vec![held.to_vec()],
+            lag: None,
+            averaged: None,
+            step_start: None,
+        });
+        let slot = slot_doc
+            .prog
+            .program()
+            .forcing_slots()
+            .iter()
+            .position(|s| s.name == "M.h")
+            .unwrap();
+        slot_doc.held = Some((h.clone(), HeldBinding::Array(vec![slot])));
+        state_doc.held = Some((
+            h.clone(),
+            HeldBinding::State(h.offsets_in(&state_doc.prog).unwrap()),
+        ));
+        let holds = StepHolds::default();
+        let _step = StepScope::enter(None, Some(&holds));
+        holds.set(Arc::as_ptr(&h) as usize, Some(vec![held.to_vec()].into()));
+        let (s0, _) = state_doc.prog.block_range("M.j").unwrap();
+        let (a0, _) = slot_doc.prog.block_range("M.j").unwrap();
+        let sets: Arc<[String]> = Arc::from(["x".to_owned()]);
+        assert!(state_doc.has_cells_over(&sets) && slot_doc.has_cells_over(&sets));
+        for u in [[1.0, -2.0, 3.5], [0.1, 7.0, -0.3]] {
+            for cell in 1..=3_i32 {
+                let _scope = CellScope::enter(sets.clone(), Arc::from([cell]));
+                let k = cell as usize - 1;
+                let at_state: f64 = state_doc.eval(&u, &[1.5], 0.5, |v| v[s0 + k]).unwrap();
+                let at_slot: f64 = slot_doc.eval(&u, &[1.5], 0.5, |v| v[a0 + k]).unwrap();
+                assert_eq!(at_state.to_bits(), at_slot.to_bits(), "cell {cell}");
+                let want = if held[k] > 0.5 {
+                    held[k] * u[k] * 1.5
+                } else {
+                    u[k] / (held[k] + 3.0)
+                };
+                assert_eq!(at_state.to_bits(), want.to_bits(), "cell {cell}");
+            }
+        }
+    }
+
     #[test]
     fn held_split_jacobian_array_epochs() {
         use crate::forcing::StepHolds;
@@ -9500,7 +9723,7 @@ mod tests {
         );
         let names = vec!["M.h".to_owned()];
         let (array, promoted) = files
-            .build_split_jacobian("jac.esm", (0.0, 4.0), &names)
+            .build_split_jacobian("jac.esm", (0.0, 4.0), &names, &[])
             .unwrap();
         assert!(promoted);
         let dofs = Dofs::from_shapes([("M.u".to_owned(), vec![2])]);
