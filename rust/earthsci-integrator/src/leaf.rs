@@ -411,12 +411,7 @@ fn take_trial_factor<T: Scalar>(
     }
 }
 
-fn put_trial_factor<T: Scalar>(
-    leaf: usize,
-    pair: u64,
-    k: usize,
-    lu: (LinearSolver<T>, f64, f64),
-) {
+fn put_trial_factor<T: Scalar>(leaf: usize, pair: u64, k: usize, lu: (LinearSolver<T>, f64, f64)) {
     JAC_REUSE.with(|cache| {
         let mut cache = cache.borrow_mut();
         let entries = cache
