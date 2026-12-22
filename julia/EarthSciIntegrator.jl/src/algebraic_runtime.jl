@@ -588,10 +588,11 @@ _state_owned(u) = u isa Vector{Float64} && get(task_local_storage(), :esi_group_
 """
 `f(x)`, with `x` the model state `u` with the unknowns `dofs` set to `z`: in
 a group that owns `u` (D278), `u` itself, its unknowns put back after the
-call; elsewhere a new state. `f` keeps nothing of `x` after it returns.
+call; elsewhere a copy, optionally already provided in `scratch`. `f` keeps
+nothing of `x` after it returns.
 """
-function with_z(f, u, dofs, z)
-    _state_owned(u) || return f(_with_z(u, dofs, z))
+function with_z(f, u, dofs, z; scratch = nothing)
+    _state_owned(u) || return f(scratch === nothing ? _with_z(u, dofs, z) : _place_z!(scratch, dofs, z))
     saved = u[dofs]
     try
         _place_z!(u, dofs, z)
@@ -1738,8 +1739,7 @@ function relax_attempt(ops, info::AlgebraicInfo, F, u, z0, p, t, m::SolveMethod,
     # The observeds at a snapped iterate (step 2), read only in the blocks
     # still taking passes; `vals` keeps step 1's.
     svals = nothing
-    # The iterate's model state, copied on the first partial-cell pass and
-    # reused on subsequent passes.
+    # Outside an owned state, reuse one copy across partial-cell passes.
     xz = nothing
     on = cells === nothing ? nothing : falses(size(cells.cells, 2))
     for k in 1:m.maxiter
@@ -1759,13 +1759,16 @@ function relax_attempt(ops, info::AlgebraicInfo, F, u, z0, p, t, m::SolveMethod,
         if act === nothing
             k > 1 && ((vals, g) = eval_both!(evals, ops, F, dofs, u, z, p, t))
         else
-            xz === nothing && (xz = Float64.(u))
-            x = _place_z!(xz, dofs, z)
-            if both_at_cells
-                relax_both!(g, vals, cells, x, p, t, act)
-            else
-                k > 1 && relax_frozen!(vals, cells, x, p, t, act)
-                relax_residual!(g, cells, x, p, t, act)
+            xz === nothing && !_state_owned(u) && (xz = Float64.(u))
+            let g = g, vals = vals
+                with_z(u, dofs, z; scratch = xz) do x
+                    if both_at_cells
+                        relax_both!(g, vals, cells, x, p, t, act)
+                    else
+                        k > 1 && relax_frozen!(vals, cells, x, p, t, act)
+                        relax_residual!(g, cells, x, p, t, act)
+                    end
+                end
             end
         end
         # The rate: G, zero where it points out of the box at a bound.
@@ -1782,7 +1785,11 @@ function relax_attempt(ops, info::AlgebraicInfo, F, u, z0, p, t, m::SolveMethod,
                 svals = eval_frozen!(evals, ops, F, dofs, u, z, p, t; observeds_only = true)
             else
                 svals === nothing && (svals = deepcopy(vals))
-                relax_frozen!(svals, cells, _place_z!(xz, dofs, z), p, t, act)
+                let svals = svals
+                    with_z(u, dofs, z; scratch = xz) do x
+                        relax_frozen!(svals, cells, x, p, t, act)
+                    end
+                end
             end
         end
         cs = snapped ? svals : vals

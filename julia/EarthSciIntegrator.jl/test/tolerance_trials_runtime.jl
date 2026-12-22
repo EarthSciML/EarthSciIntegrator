@@ -66,6 +66,78 @@ _tt_substeps(run) = sum(sum(r.groups) for r in run.tape.records if r isa TT.Subc
     @test err isa TT.ConfigError && occursin("W-method", err.msg)
 end
 
+@testset "A trial Jacobian depends on earlier leaves' writes" begin
+    c, model = _tt_config("hold"), _tt_model()
+    sub = only(c["schedule"]["sequence"])
+    delete!(sub["tolerance"], "hold")
+    leaf = only(sub["subcycle"]["sequence"])
+    leaf["leaf"] = "decay"
+    sub["subcycle"]["sequence"] = [
+        Dict("leaf" => "rise", "alg" => "ForwardEuler", "dt" => "step"), leaf,
+    ]
+    c["operators"] = Dict(
+        "rise" => Dict("select" => Dict("variables" => "Box.x")),
+        "decay" => Dict("select" => Dict("variables" => "Box.y")),
+    )
+    eqs = model["models"]["Box"]["equations"]
+    eqs[2]["rhs"]["expr"] = 1.0
+    eqs[3]["rhs"]["expr"]["args"][2]["args"][1] = "x"
+    # The whole step and the first half start the decay leaf from the same
+    # y and time, but the rise leaf leaves a different x for each Jacobian.
+    plain, _, _ = _tt_run(c, model)
+    sub["tolerance"]["reuse_jacobian"] = true
+    reused, _, _ = _tt_run(c, model)
+    @test plain.retcode == reused.retcode == "Success"
+    @test reinterpret(UInt64, plain.u) == reinterpret(UInt64, reused.u)
+    @test _tt_substeps(plain) == _tt_substeps(reused)
+end
+
+@testset "A mixed map in a tolerance trial reads the pre-map state" begin
+    model = Dict(
+        "esm" => "2.1.0",
+        "metadata" => Dict("name" => "mixed_map"),
+        "solver" => Dict("time_span" => Dict("start" => 0, "end" => 1)),
+        "models" => Dict("Box" => Dict(
+            "variables" => Dict(
+                "x" => Dict("type" => "unknown", "default" => 2.0),
+                "y" => Dict("type" => "unknown", "default" => 0.0),
+                "next" => Dict("type" => "unknown"),
+                "previous" => Dict("type" => "unknown"),
+                "p" => Dict("type" => "parameter", "default" => 0.0),
+            ),
+            "equations" => [
+                Dict("lhs" => Dict("op" => "D", "args" => ["x"], "wrt" => "t"), "rhs" => 0.0),
+                Dict("lhs" => Dict("op" => "D", "args" => ["y"], "wrt" => "t"), "rhs" => "p"),
+                Dict("lhs" => "next", "rhs" => Dict("op" => "+", "args" => Any["x", 1])),
+                Dict("lhs" => "previous", "rhs" => "x"),
+            ],
+        )),
+    )
+    c = Dict(
+        "esm_integrator" => string(TT.SPEC_VERSION),
+        "operators" => Dict(
+            "read" => Dict("select" => Dict("variables" => "Box.y")),
+            "update" => Dict("map" => Dict("Box.x" => "Box.next", "Box.p" => "Box.previous")),
+        ),
+        "step" => Dict("dt" => 1),
+        "schedule" => Dict(
+            "subcycle" => Dict("sequence" => [
+                Dict("leaf" => "read", "alg" => "ForwardEuler", "dt" => "step"),
+                Dict("map" => "update"),
+            ]),
+            "limits" => [Dict("max" => 1.0)],
+            "resolution" => "none",
+            "tolerance" => Dict("reltol" => 1.0, "abstol" => 1.0),
+        ),
+    )
+    run, pp, _ = _tt_run(c, model)
+    @test run.retcode == "Success"
+    maps = count(r -> r isa TT.MapRecord, run.tape.records)
+    @test maps > 0
+    @test only(_tt_values(run, pp, "Box.x")) == 2 + maps
+    @test run.pcur[findfirst(==("Box.p"), run.prob.pnames)] == 1 + maps
+end
+
 @testset "A retry matches the held sample used by the Jacobian" begin
     input = TT.HeldInputs(["phase"], nothing, nothing, nothing, nothing, nothing)
     u, p, t = [1.0], [2.0], 0.0

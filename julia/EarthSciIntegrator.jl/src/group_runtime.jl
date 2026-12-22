@@ -324,26 +324,26 @@ function place_targets(ctx, u, dofs, x)
 end
 
 """
-    group_bound_params(ctx, id, p, bindings, Δleaf, Δnode, Δmacro) -> p′
+    group_bound_params(ctx, id, p, bindings, Δleaf, Δnode, Δmacro; step = false) -> p′
 
-[`apply_bindings`](@ref) for leaf `id` run by a group (D278): one vector per
-leaf, subcycle invocation and task, copied from `p` once and then given its
-bound entries at each invocation, instead of a copy of the whole parameter
-vector per invocation (the parameter vector holds per-cell arrays, so that
-copy grows with the cells too). No document is evaluated at the vector while
-its entries are set, so D261's convention holds; and it is never a macro
-step's scoped vector, so every lookup at it compares the parameters.
+[`apply_bindings`](@ref) for node `id` run by a group (D278). Each task
+copies `p` into a buffer for the node and updates its bound entries across
+the groups of the subcycle. A leaf has a separate step buffer because it
+can read the invocation parameters during an attempt. Bound buffers are
+updated between evaluations and are never a macro step's scoped vector
+(D261).
 Outside a group, or before a subcycle has set up its vectors, it is
 `apply_bindings`.
 """
-function group_bound_params(ctx, id, p, bindings, Δleaf, Δnode, Δmacro)
+function group_bound_params(ctx, id, p, bindings, Δleaf, Δnode, Δmacro; step = false)
     isempty(bindings) && return p
     vecs = group_owned(ctx) ? get(task_local_storage(), :esi_group_params, nothing) : nothing
     vecs === nothing && return apply_bindings(p, bindings, Δleaf, Δnode, Δmacro)
-    src, q = get(vecs, id, (nothing, nothing))
+    key = (id, step)
+    src, q = get(vecs, key, (nothing, nothing))
     if src !== p || eltype(q) !== eltype(p)
         q = copy(p)
-        vecs[id] = (p, q)
+        vecs[key] = (p, q)
     end
     for (i, kind) in bindings
         q[i] = kind === :leaf ? Δleaf : kind === :node ? Δnode : Δmacro
@@ -823,7 +823,7 @@ function advance!(run::Run, ctx::ExecCtx, node::GroupedSubcycleNode, u, ta::Floa
         # bound parameter vectors.
         u = copy(u)
         counts = Int[]
-        task_local_storage(:esi_group_params, Dict{String, Tuple{Any, Any}}()) do
+        task_local_storage(:esi_group_params, Dict{Tuple{String, Bool}, Tuple{Any, Any}}()) do
             for γ in eachindex(node.children)
                 gctx = ExecCtx(ctx.k, ctx.Δmacro, ctx.occ, ForwardMode(mode.tape, node.controllers[γ]), ctx.increment_params, ctx.sample, ctx.min_map_time)
                 u, n = _run_group(run, gctx, node, γ, u, ta, tb; profiled)
@@ -875,8 +875,8 @@ The groups of `node` over `[ta, tb]` on `node.threads` tasks (D239, Rust's
 D208 and D216): the tasks take the groups from a shared counter, costliest
 first by each group's wall time in the invocation before, the groups each
 task runs sharing one copy of the start state `u` (D278), each group's
-written elements put back after its run, with its own counters, parameters and tape
-and the occurrence counters at the subcycle's start. The results are merged
+written elements put back after its run, with shared read-only parameters,
+its own counters and tape, and the occurrence counters at the subcycle's start. The results are merged
 in group order, so the run is bit for bit the run with the groups one after
 another: each group's written elements, its statistics, its tape records
 with each invocation path's occurrence number continued from the groups
@@ -911,7 +911,7 @@ function _advance_groups_threaded!(run, ctx, node::GroupedSubcycleNode, u, ta, t
             # elements there, which are put back after its run, so the next
             # group starts from the invocation's values as with a copy each.
             ut = copy(u)
-            tls[:esi_group_params] = Dict{String, Tuple{Any, Any}}()
+            tls[:esi_group_params] = Dict{Tuple{String, Bool}, Tuple{Any, Any}}()
             while true
                 i = Threads.atomic_add!(next, 1)
                 i > G && break
@@ -989,12 +989,11 @@ function _advance_groups_threaded!(run, ctx, node::GroupedSubcycleNode, u, ta, t
     return out, counts
 end
 
-"""A group's own run on a thread (D239): `run` with zero counters, no pending outputs and its own copy of the current parameters (and, set by the caller, its own tape)."""
+"""A group's own run on a thread (D239): `run` with zero counters, no pending outputs and shared read-only parameters (and, set by the caller, its own tape)."""
 function _group_run(run::Run)
     g = Run((getfield(run, f) for f in fieldnames(Run))...)
     g.accepted, g.rejected, g.nf, g.q = 0, 0, 0, 0.0
     g.pending_outputs = similar(run.pending_outputs, 0)
-    g.pcur = _pcopy(run)
     return g
 end
 
@@ -1084,9 +1083,8 @@ function _first_pair(run, ctx, child, u, p, a, hmax, tol, order)
     tolD = Tolerances(tol.reltol, tol.abstol[D], at(tol.dofs))
     return with_held_inputs() do
         evals = map(leaves) do leaf
-            nb = filter(b -> b.second !== :leaf, leaf.bindings)
-            lb = filter(b -> b.second === :leaf, leaf.bindings)
-            pl = apply_bindings(apply_bindings(p, nb, 0.0, hmax, ctx.Δmacro), lb, hmax, 0.0, 0.0)
+            step = any(b -> b.second === :leaf, leaf.bindings)
+            pl = group_bound_params(ctx, leaf.id, p, leaf.bindings, hmax, hmax, ctx.Δmacro; step)
             bound = with_background(leaf, u)
             S = leaf.state
             x = S === nothing ? copy(u) : u[S.dofs]
@@ -1180,7 +1178,7 @@ function _group_tolerance!(run, ctx, node::GroupedSubcycleNode, γ, u, ta, tb, p
     try
         while a != tb
             cancelled() && return nothing
-            node.reuse_jacobian && task_local_storage(:esi_jac_reuse, TrialJacobians(a))
+            node.reuse_jacobian && task_local_storage(:esi_jac_reuse, TrialJacobians(a, W))
             if carried === nothing
                 n0 = length(tape.records)
                 r0, history = _lead(run, ctx, node, child, at(us), a)
@@ -1204,7 +1202,8 @@ function _group_tolerance!(run, ctx, node::GroupedSubcycleNode, γ, u, ta, tb, p
             h = min(hhat, Lv, tb - a)
             saved = Dict(k => copy(v) for (k, v) in ctrls)
             held = [copy(f.held) for f in frozen]
-            occ, pcur = copy(ctx.occ), _pcopy(run)
+            # Parameter maps replace the current vector, so rollback can retain it.
+            occ, pcur = copy(ctx.occ), run.pcur
             summary = (run.accepted, run.rejected, run.nf, run.q)
             outputs = length(run.pending_outputs)
             function restore_trial!()
@@ -1216,7 +1215,7 @@ function _group_tolerance!(run, ctx, node::GroupedSubcycleNode, γ, u, ta, tb, p
                     copyto!(f.held, v)
                     fill!(f.pending, nothing)
                 end
-                run.pcur = pcur === nothing ? nothing : copy(pcur)
+                run.pcur = pcur
                 return nothing
             end
             # Nothing of a trial remains: rejected, crossed, or a location iterate.
@@ -1264,7 +1263,7 @@ function _group_tolerance!(run, ctx, node::GroupedSubcycleNode, γ, u, ta, tb, p
                     y1, p1 = nothing, nothing
                     if event === nothing || probe
                         y1 = take(_rest(run, scratch_ctx(), node, child, history, at(y), a, b))
-                        probe && (p1 = _pcopy(run))
+                        probe && (p1 = run.pcur)
                         restore_trial!()
                     end
                     # y₂, two substeps over [a, m] and [m, b], on the tape.
@@ -1292,7 +1291,7 @@ function _group_tolerance!(run, ctx, node::GroupedSubcycleNode, γ, u, ta, tb, p
                         rb1 = locate_eval(loc, yb1, _params(run, ctx.mode), b)
                         discard_trial!()
                         any(locate_changed(loc, masks, regime, rb1)) ?
-                            with_trial_jacobians(node.reuse_jacobian, a) do
+                            with_trial_jacobians(node.reuse_jacobian, a, W) do
                                 _probe_quarters(run, scratch_ctx(), node, child, loc, masks, regime, at(y), history, a, b, preset, take)
                         end : nothing
                     catch err
@@ -1320,7 +1319,7 @@ function _group_tolerance!(run, ctx, node::GroupedSubcycleNode, γ, u, ta, tb, p
                         # it.
                         # What the leading nodes at b change besides the state,
                         # to drop their run when no trial follows.
-                        occ_b, p_b = copy(ctx.occ), _pcopy(run)
+                        occ_b, p_b = copy(ctx.occ), run.pcur
                         summary_b, outputs_b = (run.accepted, run.rejected, run.nf, run.q), length(run.pending_outputs)
                         rb0 = length(tape.records)
                         rb_state, hb = _lead(run, ctx, node, child, at(y2), b)
@@ -1378,7 +1377,7 @@ function _group_tolerance!(run, ctx, node::GroupedSubcycleNode, γ, u, ta, tb, p
                             truncate_tape!(tape, rb0)
                             empty!(ctx.occ)
                             merge!(ctx.occ, occ_b)
-                            run.pcur = p_b === nothing ? nothing : copy(p_b)
+                            run.pcur = p_b
                             run.accepted, run.rejected, run.nf, run.q = summary_b
                             resize!(run.pending_outputs, outputs_b)
                             us = y2
