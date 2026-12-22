@@ -776,7 +776,7 @@ function _advance!(
     path = next_path!(ctx, node.id)
     nb = filter(b -> b.second !== :leaf, node.bindings)
     params = _params(run, ctx)
-    pinv = apply_bindings(params, nb, 0.0, tb - ta, ctx.Δmacro)
+    pinv = group_bound_params(ctx, node.id, params, nb, 0.0, tb - ta, ctx.Δmacro)
     stops = _stops(run, node, ta, tb, isroot)
     mode = ctx.mode
     end_value = needs_end_value(node, isroot)
@@ -857,7 +857,7 @@ end
 function advance!(run::Run, ctx::ExecCtx, node::MapNode, u, ta::Float64, tb::Float64)
     path = next_path!(ctx, node.id)
     Δ = tb - ta
-    p = apply_bindings(_params(run, ctx), node.bindings, Δ, Δ, ctx.Δmacro)
+    p = group_bound_params(ctx, node.id, _params(run, ctx), node.bindings, Δ, Δ, ctx.Δmacro)
     mode = ctx.mode
     if mode isa ForwardMode
         t = max(ta, ctx.min_map_time)

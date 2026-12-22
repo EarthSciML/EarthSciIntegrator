@@ -324,6 +324,34 @@ function place_targets(ctx, u, dofs, x)
 end
 
 """
+    group_bound_params(ctx, id, p, bindings, Δleaf, Δnode, Δmacro) -> p′
+
+[`apply_bindings`](@ref) for leaf `id` run by a group (D278): one vector per
+leaf, subcycle invocation and task, copied from `p` once and then given its
+bound entries at each invocation, instead of a copy of the whole parameter
+vector per invocation (the parameter vector holds per-cell arrays, so that
+copy grows with the cells too). No document is evaluated at the vector while
+its entries are set, so D261's convention holds; and it is never a macro
+step's scoped vector, so every lookup at it compares the parameters.
+Outside a group, or before a subcycle has set up its vectors, it is
+`apply_bindings`.
+"""
+function group_bound_params(ctx, id, p, bindings, Δleaf, Δnode, Δmacro)
+    isempty(bindings) && return p
+    vecs = group_owned(ctx) ? get(task_local_storage(), :esi_group_params, nothing) : nothing
+    vecs === nothing && return apply_bindings(p, bindings, Δleaf, Δnode, Δmacro)
+    src, q = get(vecs, id, (nothing, nothing))
+    if src !== p || eltype(q) !== eltype(p)
+        q = copy(p)
+        vecs[id] = (p, q)
+    end
+    for (i, kind) in bindings
+        q[i] = kind === :leaf ? Δleaf : kind === :node ? Δnode : Δmacro
+    end
+    return q
+end
+
+"""
 When set, every node a group runs is checked to have written only its
 targets (D278): after the node, each element outside them is compared bit
 for bit with its value before. For the tests; off otherwise.
@@ -791,13 +819,16 @@ function advance!(run::Run, ctx::ExecCtx, node::GroupedSubcycleNode, u, ta::Floa
         u, counts = _advance_groups_threaded!(run, ctx, node, u, ta, tb; profiled)
     else
         # D278: the groups own one copy of the invocation's state, which
-        # their nodes write their targets into.
+        # their nodes write their targets into, and share their leaves'
+        # bound parameter vectors.
         u = copy(u)
         counts = Int[]
-        for γ in eachindex(node.children)
-            gctx = ExecCtx(ctx.k, ctx.Δmacro, ctx.occ, ForwardMode(mode.tape, node.controllers[γ]), ctx.increment_params, ctx.sample, ctx.min_map_time)
-            u, n = _run_group(run, gctx, node, γ, u, ta, tb; profiled)
-            push!(counts, n)
+        task_local_storage(:esi_group_params, Dict{String, Tuple{Any, Any}}()) do
+            for γ in eachindex(node.children)
+                gctx = ExecCtx(ctx.k, ctx.Δmacro, ctx.occ, ForwardMode(mode.tape, node.controllers[γ]), ctx.increment_params, ctx.sample, ctx.min_map_time)
+                u, n = _run_group(run, gctx, node, γ, u, ta, tb; profiled)
+                push!(counts, n)
+            end
         end
     end
     push!(mode.tape, SubcycleRecord(path, ta, tb - ta, sum(counts), counts))
@@ -880,6 +911,7 @@ function _advance_groups_threaded!(run, ctx, node::GroupedSubcycleNode, u, ta, t
             # elements there, which are put back after its run, so the next
             # group starts from the invocation's values as with a copy each.
             ut = copy(u)
+            tls[:esi_group_params] = Dict{String, Tuple{Any, Any}}()
             while true
                 i = Threads.atomic_add!(next, 1)
                 i > G && break
