@@ -58,7 +58,7 @@ The chemistry leaf `chem` gives `TRBDF2`, `jacobian` `symbolic`, `control.dt_sco
 
 The model is `../../../toys/reseact_mini_fields.esm` (spec/toy-problems.md §5.1 with the NO source scaled by the emission-scale field `Mini.escale[lon, lat]`, default 1); the schedule as `adjoint_params`, with `wrt` `["u0", "params:*", "fields:Mini.escale"]` (M4, gridded fields).
 
-- **Derived documents**: as `adjoint_params`. The chemistry's `vjp` product has an output `_vjp_Mini_escale` over `[lon, lat]`, the field's cotangent; a runtime built with the field as an input (Julia `plan_problem(...; fields = ["Mini.escale"])`) accumulates it per element. The plan itself does not say which array parameters are fields: `fields:` is matched against the model's array parameters (spec/plan.md §7.6).
+- **Derived documents**: as `adjoint_params`. The chemistry's `vjp` product has an output `_vjp_Mini_escale` over `[lon, lat]`, the field's cotangent; a runtime built with the field as an input (Julia `plan_problem(...; fields = ["Mini.escale"])`, Rust `DataOptions::fields`) accumulates it per element. The plan itself does not say which array parameters are fields: `fields:` is matched against the model's array parameters (spec/plan.md §7.6).
 
 ## adjoint_rosenbrock
 
