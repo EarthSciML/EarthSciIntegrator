@@ -497,8 +497,9 @@ end
             @test ForwardDiff.value(value) ≈ -2k rtol = 1.0e-12
             @test sw === SW.op_switching(op)
             @test sw.rhs.d.threads == op.rhs.threads == expected_threads
-            @test sw.jac.d.threads == sw.time.d.threads == 1
-            @test sw.g.threads == 1
+            # Every whole-domain document takes the plan's worker budget.
+            @test sw.jac.d.threads == sw.time.d.threads == expected_threads
+            @test sw.g.threads == expected_threads
         end
     end
 
@@ -528,7 +529,7 @@ end
     @testset "the adjoint holds each step's mode (D254)" begin
         @isdefined(RESULTS_DIR) || include("conformance.jl")
         adj = Dict{String, Any}("functional" => Dict{String, Any}("mean" => "M.x", "over" => "final"), "wrt" => ["u0", "params:M.*"])
-        function adjoint_run(case, alg, model = nothing; remove_plan = false)
+        function adjoint_run(case, alg, model = nothing; remove_plan = false, threads = 1)
             out = _switch_plan(
                 case, alg, rc -> begin
                     rc["adjoint"] = adj
@@ -540,7 +541,7 @@ end
                     model === nothing || (rc["model_json"] = model)
                 end
             )
-            run, _ = SW.build_plan_run(out; adjoint = adj)
+            run, _ = SW.build_plan_run(out; adjoint = adj, threads)
             remove_plan && rm(out; recursive = true)
             SW.forward!(run)
             @test run.retcode == "Success"
@@ -562,8 +563,17 @@ end
             ]
         )
         for alg in ("TRBDF2", "Rodas4")
-            run = adjoint_run("cross", alg, model)
+            run = adjoint_run("cross", alg, model; threads = 2)
             J, ū0, p̄ = SW.gradient(run)
+            if alg == "Rodas4"
+                op = only(values(run.prob.operators))
+                sw = SW.built_switching(op)
+                expected_threads = applicable(SW.EarthSciAST.rhs_workspace, op.rhs.prog, 2) ? min(2, Threads.nthreads()) : 1
+                for kind in ("vjp", "hess_p")
+                    product, _ = sw.products[kind].value
+                    @test product.doc.threads == expected_threads
+                end
+            end
             a = run.p[at(run, "M.a")]
             @test isapprox(J, exp(-1325a); rtol = 1.0e-5)
             @test isapprox(p̄[at(run, "M.a")], -1325 * J; rtol = 1.0e-5)

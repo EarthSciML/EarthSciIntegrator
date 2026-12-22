@@ -62,9 +62,13 @@ using Test
             write(joinpath(dir, "case.run.json"), JSON.json(c))
             out = joinpath(dir, "plan")
             MP.write_plan(MP.plan(joinpath(dir, "case.run.json")), out)
-            run, pp = MP.build_plan_run(out; model = joinpath(dir, "model.esm"))
+            run, pp = MP.build_plan_run(out; model = joinpath(dir, "model.esm"), threads = 2)
             MP.forward!(run; history = true)
             invs = [inv for inv in values(something(pp.invariants, Dict()))]
+            for inv in invs
+                d = inv.F.resid
+                @test d.threads == (applicable(MP.EarthSciAST.rhs_workspace, d.prog, 2) ? min(2, Threads.nthreads()) : 1)
+            end
             (get(JSON.parsefile(joinpath(out, "plan.json"))["operators"][operator], "invariant", nothing), run, sum((i.evaluations for i in invs); init = 0))
         end
     end

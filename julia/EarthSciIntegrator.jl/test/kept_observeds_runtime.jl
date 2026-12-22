@@ -35,7 +35,11 @@ using Test
     # Every output of a run with parameters `set` changed by name, after a
     # run with the plan's own; a third run with those repeats the first.
     function outputs(dir, set)
-        run, pp = MP.build_plan_run(dir)
+        run, pp = MP.build_plan_run(dir; threads = 2)
+        if dir == shared
+            d = pp.kept.F.resid
+            @test d.threads == (applicable(MP.EarthSciAST.rhs_workspace, d.prog, 2) ? min(2, Threads.nthreads()) : 1)
+        end
         jac = getfield(pp.prob.operators["du"], :jac)
         p0 = copy(run.p)
         MP.forward!(run)

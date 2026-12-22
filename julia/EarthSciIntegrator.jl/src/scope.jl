@@ -1234,6 +1234,8 @@ function _scoped_forward(
         params = param_context()
         function worker(k)
             tids[k] = Threads.threadid()
+            # A lane evaluation can still need a whole-domain kept value.
+            task_local_storage(:esi_executor_task, true)
             return enter_param_context(params) do
                 task_local_storage(() -> work(k), :esi_profile_layout, layout)
             end

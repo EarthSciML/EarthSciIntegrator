@@ -24,7 +24,11 @@ using Test
     end
     run_config(case) = JSON.parsefile(joinpath(fx, "$case.run.json"))
     function outputs(dir)
-        run, _ = MP.build_plan_run(dir)
+        run, pp = MP.build_plan_run(dir; threads = 2)
+        if dir == on
+            d = only(pp.prob.handed[2]).resid
+            @test d.threads == (applicable(MP.EarthSciAST.rhs_workspace, d.prog, 2) ? min(2, Threads.nthreads()) : 1)
+        end
         MP.forward!(run)
         @test run.retcode == "Success"
         first = deepcopy(run.outputs)
