@@ -3753,13 +3753,37 @@ fn put_own<T: Scalar>(u: &mut [T], writes: &[usize], own: &[T]) {
     }
 }
 
+/// The macro-step parameters, shared with trial snapshots and group
+/// scopes once a map has replaced the initial slice.
+#[derive(Clone)]
+enum ExecParams<'a> {
+    Borrowed(&'a [f64]),
+    Owned(Arc<Vec<f64>>),
+}
+
+impl std::ops::Deref for ExecParams<'_> {
+    type Target = [f64];
+
+    fn deref(&self) -> &[f64] {
+        match self {
+            Self::Borrowed(p) => p,
+            Self::Owned(p) => p,
+        }
+    }
+}
+
+fn has_array_parameters(names: &[String]) -> bool {
+    // Planned array elements follow the scalar parameters in p.
+    names.last().is_some_and(|n| n.ends_with(']'))
+}
+
 /// What a group run on its own copy of the state takes from the run of its
 /// grouped subcycle ([`ExecSeed::exec`]).
 struct ExecSeed<'a, T: Scalar> {
     sched: &'a Schedule<T>,
     problem: &'a ToyProblem<T>,
     initial_defaults: Option<&'a [T]>,
-    p: &'a std::borrow::Cow<'a, [f64]>,
+    p: &'a [f64],
     macro_index: usize,
     macro_dt: f64,
     tight_newton: bool,
@@ -3781,7 +3805,7 @@ impl<'a, T: Scalar> ExecSeed<'a, T> {
             sched: self.sched,
             problem: self.problem,
             initial_defaults: self.initial_defaults,
-            p: self.p.clone(),
+            p: ExecParams::Borrowed(self.p),
             macro_index: self.macro_index,
             macro_dt: self.macro_dt,
             persist,
@@ -3814,7 +3838,7 @@ struct Exec<'a, 's, T: Scalar> {
     initial_defaults: Option<&'a [T]>,
     /// The parameters, owned once a map with parameter targets has run in
     /// this macro step (D146).
-    p: std::borrow::Cow<'a, [f64]>,
+    p: ExecParams<'a>,
     macro_index: usize,
     macro_dt: f64,
     persist: &'a mut [LeafPersist],
@@ -4941,7 +4965,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         order: u32,
     ) -> f64 {
         let sched = self.sched;
-        let p = self.p.as_ref();
+        let p = &self.p;
         let u0: Vec<T> = gr.err.iter().map(|&j| u[j]).collect();
         // Every leaf's calls over `u` itself, which they leave as they find
         // it: each sees `u` with its own state at its DOFs.
@@ -5078,7 +5102,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         // group's result holds only its own values.
         let profile = crate::profile::context();
         // D260: every thread below is started in a `std::thread::scope` of
-        // this call, which ends before the macro step's parameter scope.
+        // this call, which ends before the parameter scope.
         let params = crate::planned::ParamScope::context();
         let run_one = |g: usize, uu: &mut Vec<T>, pp: &mut Vec<LeafPersist>| {
             // Work is ordered by cost, so a later slot can still name an
@@ -5584,7 +5608,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                     let mut pn = self.p.to_vec();
                     m.op.apply_params(&mut pn, u, p, t, dt);
                     check_fixed_parameters(self.problem, &pn)?;
-                    self.p = std::borrow::Cow::Owned(pn);
+                    self.p = ExecParams::Owned(Arc::new(pn));
                 }
                 if let Some(adj) = &mut self.adj {
                     adj.push(AdjRecord::Map {
@@ -5993,6 +6017,19 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                     1
                 };
                 let _profile = crate::profile::group(id, groups.len());
+                // Keep the post-map vector alive even if a serial group
+                // replaces its parameters. Unchanged macro-step parameters
+                // already have a scope.
+                let p = self.p.clone();
+                let _params = match &p {
+                    ExecParams::Owned(p)
+                        if has_array_parameters(&self.problem.param_names)
+                            && !crate::planned::ParamScope::has_binding_buffers(p) =>
+                    {
+                        Some(crate::planned::ParamScope::enter_with_binding_buffers(p, true))
+                    }
+                    _ => None,
+                };
                 let counts = if (threads > 1 || lanes > 1) && concurrent {
                     self.groups_parallel(
                         groups,
@@ -7681,18 +7718,13 @@ impl<T: Scalar> RunSpec<T> {
             crate::profile::macro_steps(1);
         }
         // D260: the documents' forcing sets at `p`, built once per step.
-        // Planned array elements follow the scalar parameters in `p`.
-        let array_parameters = self
-            .problem
-            .param_names
-            .last()
-            .is_some_and(|n| n.ends_with(']'));
+        let array_parameters = has_array_parameters(&self.problem.param_names);
         let _params = crate::planned::ParamScope::enter_with_binding_buffers(p, array_parameters);
         let mut ex = Exec {
             sched: &self.schedule,
             problem: &self.problem,
             initial_defaults,
-            p: std::borrow::Cow::Borrowed(p),
+            p: ExecParams::Borrowed(p),
             macro_index: k,
             macro_dt: delta,
             persist,
@@ -7781,8 +7813,8 @@ impl<T: Scalar> RunSpec<T> {
             integral: ex.integral,
             lead_step,
             p: match ex.p {
-                std::borrow::Cow::Owned(v) => Some(v),
-                std::borrow::Cow::Borrowed(_) => None,
+                ExecParams::Owned(v) => Some(Arc::unwrap_or_clone(v)),
+                ExecParams::Borrowed(_) => None,
             },
         })
     }
@@ -7842,6 +7874,105 @@ pub(crate) fn glob(pat: &str, s: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grouped_subcycles_scope_parameters_written_by_a_map() {
+        use crate::forcing::DataOptions;
+        use crate::planned::{load_plan_files_with, ParamScope};
+        use earthsci_integrator_planner::{astdiff::AstDiffBands, plan_in_memory, Options};
+
+        struct ScopedLimit(usize);
+        impl crate::algebraic::FrozenEval for ScopedLimit {
+            fn values(&self, _: &[f64], p: &[f64], _: f64) -> Result<Vec<Vec<f64>>, String> {
+                assert_eq!(p[self.0], 0.25, "the map's parameter value");
+                assert!(
+                    ParamScope::has_binding_buffers(p),
+                    "the group's parameter pool"
+                );
+                Ok(vec![vec![1.0]])
+            }
+            fn has_jacobian(&self) -> bool {
+                false
+            }
+            fn jacobian(
+                &self,
+                _: &[f64],
+                _: &[f64],
+                _: f64,
+            ) -> Result<crate::algebraic::Entries, String> {
+                unreachable!()
+            }
+            fn jacobian_at(
+                &self,
+                _: &[f64],
+                _: &[Vec<f64>],
+                _: &[f64],
+                _: f64,
+            ) -> Result<crate::algebraic::Entries, String> {
+                unreachable!()
+            }
+            fn names(&self) -> &[String] {
+                &[]
+            }
+        }
+
+        let config = serde_json::json!({
+            "esm_integrator": "0.1.0", "model": "model.esm",
+            "operators": {
+                "source": {"select": {"components": "Box"}},
+                "update": {"map": {"Box.k": "Box.new_k"}}
+            },
+            "step": {"dt": 2},
+            "schedule": {"sequence": [
+                {"map": "update"},
+                {"group": ["cell"], "limits": [{"max": 1}], "resolution": "none",
+                 "subcycle": {"leaf": "source", "alg": "ForwardEuler", "dt": "step",
+                              "bind_dt": {"Box.e": "leaf"}}}
+            ]}
+        });
+        let mut model: serde_json::Value = serde_json::from_slice(include_bytes!(
+            "../../../tests/conformance/plans/fixtures/field_source/model.esm"
+        ))
+        .unwrap();
+        model["models"]["Box"]["variables"]["new_k"] = serde_json::json!({"type": "unknown"});
+        model["models"]["Box"]["equations"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({"lhs": "new_k", "rhs": {"op": "*", "args": [0.5, "k"]}}));
+        let plan = plan_in_memory(
+            "field-group.run.json",
+            &serde_json::to_vec(&config).unwrap(),
+            &serde_json::to_vec(&model).unwrap(),
+            &Options::default(),
+            &AstDiffBands,
+        )
+        .unwrap();
+        let loaded = load_plan_files_with::<f64>(
+            &plan.files().unwrap(),
+            &DataOptions {
+                fields: vec!["Box.s".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut spec =
+            RunSpec::with_problem(loaded.problem, &loaded.run_config, loaded.tspan, None).unwrap();
+        let k = spec
+            .problem
+            .param_names
+            .iter()
+            .position(|n| n == "Box.k")
+            .unwrap();
+        spec.schedule.limits[0].entries = vec![LimitEntry::Observed(
+            "probe".into(),
+            Arc::new(ScopedLimit(k)),
+        )];
+        for threads in [1, 2] {
+            spec.set_threads(threads);
+            let run = spec.forward(&spec.u0(), &spec.problem.p).unwrap();
+            assert_eq!(run.outputs.last().unwrap().1, [2.3125, 2.75, 3.1875, 3.625]);
+        }
+    }
 
     #[test]
     fn leaf_abstol_validates_entries_outside_the_leaf() {

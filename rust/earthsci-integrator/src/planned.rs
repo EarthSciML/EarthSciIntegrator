@@ -716,6 +716,7 @@ struct ScopedSet {
 #[derive(Default)]
 struct ParamScopes {
     live: Vec<LiveParams>,
+    bound: HashMap<(usize, usize), BoundParams>,
     sets: Vec<Option<ScopedSet>>,
 }
 
@@ -812,6 +813,10 @@ impl<'p> ParamScope<'p> {
     pub(crate) fn context() -> ParamContext {
         ParamContext(PARAMS.with(|c| c.borrow().live.clone()))
     }
+
+    pub(crate) fn has_binding_buffers(p: &[f64]) -> bool {
+        PARAMS.with(|c| live_params(&c.borrow(), p).is_some_and(|e| e.buffers.is_some()))
+    }
 }
 
 impl ParamContext {
@@ -865,13 +870,21 @@ fn param_scope(c: &ParamScopes, p: &[f64]) -> Option<u64> {
     Some(live_params(c, p)?.id)
 }
 
+/// A checked-out binding buffer shares its source's forcing sets for
+/// documents whose forcing inputs do not read the bound entries.
+struct BoundParams {
+    source: u64,
+    restore: Vec<(usize, f64)>,
+}
+
 /// A contiguous buffer for operators that take a parameter slice. Within
 /// a parameter scope, only simultaneous bindings need separate copies.
-/// Returning a buffer restores just the scalar entries that were bound.
+/// Returning a buffer restores just the entries that were bound.
 pub(crate) struct BoundParamBuffer {
     values: Vec<f64>,
     pool: Option<Arc<BindingBuffers>>,
-    restore: Vec<(usize, f64)>,
+    // A checked-out buffer is registered on its calling thread.
+    _thread: std::marker::PhantomData<Rc<()>>,
 }
 
 impl BoundParamBuffer {
@@ -880,23 +893,33 @@ impl BoundParamBuffer {
             return Self {
                 values: Vec::new(),
                 pool: None,
-                restore: Vec::new(),
+                _thread: std::marker::PhantomData,
             };
         }
-        let pool = PARAMS.with(|c| live_params(&c.borrow(), p)?.buffers.clone());
+        let scope = PARAMS.with(|c| {
+            let c = c.borrow();
+            let live = live_params(&c, p)?;
+            Some((live.id, live.buffers.clone()?))
+        });
+        let pool = scope.as_ref().map(|(_, pool)| pool);
         let values = pool
-            .as_ref()
             .and_then(|pool| pool.lock().expect("parameter buffers").pop())
             .unwrap_or_else(|| p.to_vec());
-        let restore = if pool.is_some() {
-            binds.iter().map(|&(i, _)| (i, p[i])).collect()
-        } else {
-            Vec::new()
-        };
+        if let Some((source, _)) = &scope {
+            PARAMS.with(|c| {
+                c.borrow_mut().bound.insert(
+                    (values.as_ptr() as usize, values.len()),
+                    BoundParams {
+                        source: *source,
+                        restore: binds.iter().map(|&(i, _)| (i, p[i])).collect(),
+                    },
+                );
+            });
+        }
         Self {
             values,
-            pool,
-            restore,
+            pool: scope.map(|(_, pool)| pool),
+            _thread: std::marker::PhantomData,
         }
     }
 
@@ -904,6 +927,7 @@ impl BoundParamBuffer {
         &self.values
     }
 
+    /// Only the entries declared in `binds` at checkout may be written.
     pub(crate) fn as_mut_slice(&mut self) -> &mut [f64] {
         &mut self.values
     }
@@ -912,7 +936,10 @@ impl BoundParamBuffer {
 impl Drop for BoundParamBuffer {
     fn drop(&mut self) {
         if let Some(pool) = &self.pool {
-            for &(i, x) in &self.restore {
+            let at = (self.values.as_ptr() as usize, self.values.len());
+            let bound =
+                PARAMS.with(|c| c.borrow_mut().bound.remove(&at).expect("bound parameters"));
+            for (i, x) in bound.restore {
                 self.values[i] = x;
             }
             pool.lock()
@@ -1535,6 +1562,20 @@ impl ArrayInputs {
         self.forcing_set_scoped(prog, forcing, p)
     }
 
+    fn bound_scope(&self, c: &ParamScopes, p: &[f64]) -> Option<u64> {
+        let at = (p.as_ptr() as usize, p.len());
+        let bound = c.bound.get(&at)?;
+        let changed = bound.restore.iter().any(|&(i, _)| {
+            self.slots.iter().any(|(_, r)| r.contains(&i))
+                || self.kept.as_ref().is_some_and(|k| {
+                    k.watch_runs
+                        .iter()
+                        .any(|&(start, len)| (start..start + len).contains(&i))
+                })
+        });
+        (!changed && c.live.iter().any(|e| e.id == bound.source)).then_some(bound.source)
+    }
+
     /// The forcing set: under a parameter scope of `p` the set built first
     /// is taken again (D260).
     fn forcing_set_scoped(
@@ -1553,7 +1594,7 @@ impl ArrayInputs {
             .then(|| {
                 PARAMS.with(|c| {
                     let c = c.borrow();
-                    let params = param_scope(&c, p)?;
+                    let params = param_scope(&c, p).or_else(|| self.bound_scope(&c, p))?;
                     let arrays = self.versions.epoch();
                     let hit = c
                         .sets
@@ -9296,6 +9337,40 @@ mod tests {
             });
         }
         assert!(PARAMS.with(|c| c.borrow().sets.is_empty()));
+    }
+
+    #[test]
+    fn scalar_step_bindings_share_the_scoped_field_forcing_set() {
+        use crate::leaf::BindKind;
+
+        let prog = array_forcing_program(true);
+        let timeline = ForcingTimeline::empty(0.0);
+        timeline.register(&prog);
+        let names = ["M.dt".into(), "M.a[1]".into(), "M.a[2]".into()];
+        let inputs = ArrayInputs::new(prog.program(), &names, None, timeline.array_versions());
+        let p = [-1.0, 3.0, 4.0];
+        let base = timeline.at(0.0);
+        let _scope = ParamScope::enter_with_binding_buffers(&p, true);
+        let mut first = BoundParamBuffer::new(&p, &[(0, BindKind::Leaf)]);
+        first.as_mut_slice()[0] = 0.25;
+        let initial = inputs.forcing_set(&prog, base, first.as_slice()).unwrap();
+        assert_eq!(initial.buffer(0), [3.0, 4.0]);
+        // Discard the value-comparing cache so a hit must come from the scope.
+        inputs.cache.lock().unwrap().take();
+        let mut second = BoundParamBuffer::new(&p, &[(0, BindKind::Leaf)]);
+        second.as_mut_slice()[0] = 0.5;
+        assert_eq!(second.as_slice()[0], 0.5);
+        let reused = inputs.forcing_set(&prog, base, second.as_slice()).unwrap();
+        assert_eq!(reused.epoch(), initial.epoch());
+
+        let mut field = BoundParamBuffer::new(&p, &[(1, BindKind::Leaf)]);
+        field.as_mut_slice()[1] = 0.5;
+        let changed = inputs.forcing_set(&prog, base, field.as_slice()).unwrap();
+        assert_eq!(changed.buffer(0), [0.5, 4.0]);
+        assert_eq!(
+            inputs.forcing_set(&prog, base, &p).unwrap().epoch(),
+            initial.epoch()
+        );
     }
 
     /// A host that names its run-time array parameters sets them through
