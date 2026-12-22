@@ -268,7 +268,7 @@ mutable struct GroupedSubcycleNode <: Node
     resolution::Any
     after::Int
     tol::Union{Nothing, Tuple{Float64, Vector{Float64}}}
-    reuse_jacobian::Bool             # tolerance.reuse_jacobian (D219)
+    reuse_jacobian::Symbol           # tolerance.reuse_jacobian: :off, :start (D219) or :trial (D273)
     hold::Vector{String}
     locate::Any                      # a GroupLocate, or nothing
     order::Int
@@ -381,11 +381,11 @@ function build_grouped_subcycle(spec::AbstractDict, prob::ToyProblem, id::String
         end
         hold = String.(get(t, "hold", Any[]))
         rj = get(t, "reuse_jacobian", false)
-        rj isa Bool || throw(ConfigError("subcycle $id: tolerance.reuse_jacobian $rj"))
-        reuse = rj
+        reuse = jacobian_reuse_mode(rj)
+        reuse === nothing && throw(ConfigError("subcycle $id: tolerance.reuse_jacobian $rj"))
         # D219: a Jacobian reused over a trial's start point keeps the order
         # of a W-method only.
-        if reuse
+        if reuse !== :off
             for l in allnodes(kids[1])
                 l isa LeafNode && l.method isa RosenbrockMethod || continue
                 l.method.tab.name in W_METHODS || throw(
@@ -1029,7 +1029,7 @@ function _group_tolerance!(run, ctx, node::GroupedSubcycleNode, γ, u, ta, tb, p
     try
         while a != tb
             cancelled() && return nothing
-            node.reuse_jacobian && task_local_storage(:esi_jac_reuse, TrialJacobians(a))
+            node.reuse_jacobian === :off || task_local_storage(:esi_jac_reuse, TrialJacobians(a, node.reuse_jacobian === :trial))
             if carried === nothing
                 n0 = length(tape.records)
                 y, history = _lead(run, ctx, node, child, u, a)
@@ -1115,13 +1115,15 @@ function _group_tolerance!(run, ctx, node::GroupedSubcycleNode, γ, u, ta, tb, p
                         probe && (p1 = _pcopy(run))
                         restore_trial!()
                     end
-                    # y₂, two substeps over [a, m] and [m, b], on the tape.
-                    ym = _rest(run, ctx, node, child, history, y, a, m)
+                    # y₂, two substeps over [a, m] and [m, b], on the tape;
+                    # under D273 the second half takes the first's factors.
+                    roles, pair = node.reuse_jacobian === :trial, new_pair()
+                    ym = with_trial_role(() -> _rest(run, ctx, node, child, history, y, a, m), roles, :first, pair)
                     nm = length(tape.records)
                     ym, hist2 = _lead(run, ctx, node, child, ym, m)
                     nlead2 = length(tape.records)
                     rmid = tested ? locate_eval(loc, ym, _params(run, ctx.mode), m) : nothing
-                    y2 = _rest(run, ctx, node, child, hist2, ym, m, b)
+                    y2 = with_trial_role(() -> _rest(run, ctx, node, child, hist2, ym, m, b), roles, :second, pair)
                     y1, p1, y2, nm, nlead2, rmid
                 end
                 # Near a switch at the trial's start, the regime labels can
@@ -1261,7 +1263,7 @@ function _group_tolerance!(run, ctx, node::GroupedSubcycleNode, γ, u, ta, tb, p
         end
     finally
         _profile_group_count(profiled, γ, (n, rejected, trials))
-        node.reuse_jacobian && task_local_storage(:esi_jac_reuse, outer_reuse)
+        node.reuse_jacobian === :off || task_local_storage(:esi_jac_reuse, outer_reuse)
     end
     return u, n
 end
@@ -1355,12 +1357,13 @@ function _locate_regime(run, ctx, node, child, loc, masks, mon, ra, rm, rb, y, h
         bx, mx = a + x, a + x / 2
         scratch = ExecCtx(ctx.k, ctx.Δmacro, copy(ctx.occ), ForwardMode(Tape(), ctrls), ctx.increment_params, nothing, ctx.min_map_time)
         half_pair = with_trial_holds(node.hold, preset) do
-            ym = _rest(run, scratch, node, child, history, y, a, mx)
+            roles, pair = node.reuse_jacobian === :trial, new_pair()
+            ym = with_trial_role(() -> _rest(run, scratch, node, child, history, y, a, mx), roles, :first, pair)
             cancelled() && return nothing
             ym, hm = _lead(run, scratch, node, child, ym, mx)
             rmx = locate_eval(loc, ym, _params(run, ctx.mode), mx)
             cancelled() && return nothing
-            _rest(run, scratch, node, child, hm, ym, mx, bx), rmx
+            with_trial_role(() -> _rest(run, scratch, node, child, hm, ym, mx, bx), roles, :second, pair), rmx
         end
         if half_pair === nothing || cancelled()
             discard_trial!()

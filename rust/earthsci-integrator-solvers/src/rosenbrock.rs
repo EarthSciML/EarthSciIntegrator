@@ -474,9 +474,31 @@ impl Rosenbrock {
         end_value: bool,
     ) -> RosOutcome {
         w.has_fend = false;
-        let Some(sigma) = self.factor_w(w, jac, un, t, h) else {
+        if self.factor_w(w, jac, un, t, h).is_none() {
             return RosOutcome::Singular;
-        };
+        }
+        self.step_factored(w, f, ft, un, t, h, f0, norm, end_value)
+    }
+
+    /// Like [`Self::step_with_end_value`], with `w.lu` already holding the
+    /// factors of `Ŵ = σI − Ĵ` for this step: `σ = 1/(h·γ)` and `Ĵ` the
+    /// caller's approximation of `J` (a W-method's, spec/methods.md §18.3,
+    /// D273), so `J` is neither formed nor factored here.
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_factored<T: Scalar>(
+        &self,
+        w: &mut RosWork<T>,
+        f: &mut RhsFn<'_, T>,
+        ft: Option<&mut RhsFn<'_, T>>,
+        un: &[T],
+        t: f64,
+        h: f64,
+        f0: Option<&[T]>,
+        norm: Option<&mut NormFn<'_, T>>,
+        end_value: bool,
+    ) -> RosOutcome {
+        w.has_fend = false;
+        let sigma = 1.0 / (h * self.w_gamma());
         let has_ft = match ft {
             Some(ftf) => {
                 ftf(&mut w.ft, un, t);

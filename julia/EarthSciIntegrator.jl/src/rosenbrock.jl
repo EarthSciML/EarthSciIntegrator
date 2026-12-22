@@ -190,22 +190,73 @@ end
 """
 The Jacobians of the trials from one start point of a grouped subcycle with
 `tolerance.reuse_jacobian` (D219): per leaf, the first formed at the start
-(kept through the second half, for the retries) and the most recent.
+(kept through the second half, for the retries) and the most recent. With
+`"trial"` (D273, `trial`), every step of the trial uses the start's, and
+`factors` keeps per leaf the factors of W the first run of a pair formed, by
+the pair and the step's index in the run, until the second run takes them.
 """
 struct TrialJacobians
     start::Float64
+    trial::Bool
     leaves::Dict{String, Vector{Union{Nothing, JacAt}}}
+    factors::Dict{String, Dict{Tuple{Int, Int}, Any}}
 end
-TrialJacobians(start::Float64) = TrialJacobians(start, Dict{String, Vector{Union{Nothing, JacAt}}}())
+TrialJacobians(start::Float64, trial::Bool = false) =
+    TrialJacobians(start, trial, Dict{String, Vector{Union{Nothing, JacAt}}}(), Dict{String, Dict{Tuple{Int, Int}, Any}}())
+
+const _NEXT_PAIR = Threads.Atomic{Int}(0)
+
+"""A new pair of runs for [`with_trial_role`](@ref) (D273)."""
+new_pair() = Threads.atomic_add!(_NEXT_PAIR, 1)
+
+"""
+The process's counts of W factorizations under `reuse_jacobian: "trial"`
+(D273): by the first run of a pair, taken by the second, and formed by the
+second (its first run's step failed or took fewer steps).
+"""
+const TRIAL_FACTOR_STATS = (Threads.Atomic{Int}(0), Threads.Atomic{Int}(0), Threads.Atomic{Int}(0))
+
+"""
+`f()` as the first (`role = :first`) or the second (`:second`) run of the
+pair `pair` of a trial under `reuse_jacobian: "trial"` when `on` (D273): the
+second run's steps take the factors of the first's step of the same index.
+"""
+function with_trial_role(f, on::Bool, role::Symbol, pair::Int)
+    on || return f()
+    outer = get(task_local_storage(), :esi_trial_role, nothing)
+    task_local_storage(:esi_trial_role, (role, pair, Dict{String, Int}()))
+    try
+        return f()
+    finally
+        task_local_storage(:esi_trial_role, outer)
+    end
+end
+
+"""The run's role, its pair and the index of the leaf `id`'s step in it; `nothing` outside a pair."""
+function _trial_role_step(id)
+    r = get(task_local_storage(), :esi_trial_role, nothing)
+    r === nothing && return nothing
+    role, pair, steps = r
+    k = get(steps, id, 0)
+    steps[id] = k + 1
+    return role, pair, k
+end
+
+"""
+`tolerance.reuse_jacobian`'s value as a mode: `false` → `:off`, `true` →
+`:start` (D219), `"trial"` → `:trial` (D273); `nothing` for another value.
+"""
+jacobian_reuse_mode(v) = v === false ? :off : v === true ? :start : v == "trial" ? :trial : nothing
+
 
 """The process's counts of Rosenbrock Jacobians in trials that reuse them (D219): formed, reused."""
 const JAC_REUSE_STATS = (Threads.Atomic{Int}(0), Threads.Atomic{Int}(0))
 
-"""`f()` with a fresh Jacobian cache from `start` when `on` (a locate probe's trials, D219), the caller's restored after."""
-function with_trial_jacobians(f, on::Bool, start::Float64)
-    on || return f()
+"""`f()` with a fresh Jacobian cache from `start` unless `mode` is `:off` (a locate probe's trials, D219), the caller's restored after."""
+function with_trial_jacobians(f, mode::Symbol, start::Float64)
+    mode === :off && return f()
     outer = get(task_local_storage(), :esi_jac_reuse, nothing)
-    task_local_storage(:esi_jac_reuse, TrialJacobians(start))
+    task_local_storage(:esi_jac_reuse, TrialJacobians(start, mode === :trial))
     try
         return f()
     finally
@@ -290,6 +341,12 @@ function rosenbrock_linearization(m::RosenbrockMethod, ctx::RosenbrockContext, u
     J = fresh()
     # D219: within a grouped trial, a Jacobian formed at the same point.
     reuse = _trial_reuse(u)
+    # D273: every step of the trial uses the start's Jacobian and the
+    # factors from it for a step of its size.
+    if reuse !== nothing && reuse[1].trial
+        out = _trial_linearization(m, ctx, reuse, u, p, t, h, workspace)
+        out === nothing || return out
+    end
     cached = reuse === nothing ? nothing : _trial_jacobian(reuse, u, t)
     if cached === nothing
         jac!(ctx.ops, J, u, p, t)
@@ -324,6 +381,47 @@ function rosenbrock_linearization(m::RosenbrockMethod, ctx::RosenbrockContext, u
         F = factor(J)
     end
     return J, ft, F
+end
+
+"""
+D273: `(J, ft, F)` from the leaf's Jacobian at the trial start; the second
+run of a pair takes the factors of W of the first's step of the same index,
+formed with its step size. `nothing` when the leaf has no Jacobian at the
+start yet or W is singular with it (the step then forms its own, D219). The
+kept factors own their storage, never a workspace's.
+"""
+function _trial_linearization(m::RosenbrockMethod, ctx::RosenbrockContext, reuse, u, p, t, h, workspace)
+    cache, (id, _, _), _ = reuse
+    entry = get(cache.leaves, id, nothing)
+    start = entry === nothing ? nothing : entry[1]
+    start === nothing && return nothing
+    T = promote_type(eltype(u), eltype(p))
+    N = length(u)
+    kept = get!(() -> Dict{Tuple{Int, Int}, Any}(), cache.factors, id)
+    role = _trial_role_step(id)
+    F = role !== nothing && role[1] === :second ? pop!(kept, (role[2], role[3]), nothing) : nothing
+    if F === nothing
+        α = m.form === :rosenbrock23 ? inv(h * m.d[1]) : inv(h * m.gamma)
+        _profile_leaf_count(:factorizations)
+        F = factor_W(start.J, α, ctx.ls; mass = ctx.mass)
+        issuccess_lu(F) || return nothing
+        if role !== nothing && role[1] === :first
+            kept[(role[2], role[3])] = F
+            Threads.atomic_add!(TRIAL_FACTOR_STATS[1], 1)
+        elseif role !== nothing
+            Threads.atomic_add!(TRIAL_FACTOR_STATS[3], 1)
+        end
+    else
+        Threads.atomic_add!(TRIAL_FACTOR_STATS[2], 1)
+    end
+    _profile_leaf_count(:jacobian_reuses)
+    Threads.atomic_add!(JAC_REUSE_STATS[2], 1)
+    ft = nothing
+    if forms_ft(m, ctx)
+        ft = fill!(stage_buffer(workspace, :ft, T, N), zero(T))
+        ft!(ctx.ops, ft, u, p, t)
+    end
+    return start.J, ft, F
 end
 
 _stage_violation(ctx::RosenbrockContext, U) = any(j -> U[j] < 0, ctx.check_stages)

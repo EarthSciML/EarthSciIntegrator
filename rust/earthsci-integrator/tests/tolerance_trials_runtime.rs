@@ -102,6 +102,40 @@ fn hold_is_planned_as_a_held_input() {
     assert_eq!(p["operators"]["dyn"]["held"], json!(["Box.on"]));
 }
 
+/// `tolerance.reuse_jacobian: "trial"` (D273) is planned as given, and a
+/// runtime refuses other values.
+#[test]
+fn trial_jacobian_is_planned_as_given() {
+    let (mut rc, model) = inputs("hold");
+    let tol = &mut rc["schedule"]["sequence"][0]["tolerance"];
+    tol["reuse_jacobian"] = json!("trial");
+    let dir = scratch(&["trial_planned"]);
+    let path = write_inputs(&dir.join("src"), rc, &model);
+    let out = dir.join("plan");
+    let _ = std::fs::remove_dir_all(&out);
+    plan(&path, &Options::default(), &AstDiffBands)
+        .and_then(|p| p.write(&out))
+        .unwrap();
+    let mut p: Value =
+        serde_json::from_slice(&std::fs::read(out.join("plan.json")).unwrap()).unwrap();
+    let sub = &p["schedule"]["sequence"][0]["tolerance"];
+    assert_eq!(sub["reuse_jacobian"], json!("trial"), "{sub}");
+    assert!(load_plan::<f64>(&out)
+        .and_then(|lp| RunSpec::<f64>::with_problem(lp.problem, &lp.run_config, lp.tspan, None))
+        .is_ok());
+    // Another value is refused.
+    p["schedule"]["sequence"][0]["tolerance"]["reuse_jacobian"] = json!("start");
+    std::fs::write(out.join("plan.json"), serde_json::to_vec(&p).unwrap()).unwrap();
+    let err = load_plan::<f64>(&out)
+        .and_then(|lp| RunSpec::<f64>::with_problem(lp.problem, &lp.run_config, lp.tspan, None))
+        .err()
+        .expect("reuse_jacobian \"start\": expected a refusal");
+    assert!(
+        err.to_string().contains("tolerance.reuse_jacobian"),
+        "{err}"
+    );
+}
+
 /// A hold entry that is not an observed, or that no leaf of the child
 /// reads, is refused at the entry (rule 23).
 #[test]

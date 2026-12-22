@@ -69,7 +69,7 @@ end
 @testset "A retry matches the held sample used by the Jacobian" begin
     input = TT.HeldInputs(["phase"], nothing, nothing, nothing, nothing, nothing)
     u, p, t = [1.0], [2.0], 0.0
-    TT.with_trial_jacobians(true, t) do
+    TT.with_trial_jacobians(:start, t) do
         task_local_storage(:esi_jac_leaf, ("ros", u, p)) do
             sample(phase) = begin
                 values = task_local_storage(:esi_held_inputs)
@@ -103,7 +103,7 @@ end
     run = TT.build_run(config; tspan = (0.0, 1.0))
     background = copy(run.u0)
     ctx = TT.ExecCtx(1, 1.0, Dict{String, Int}(), TT.ForwardMode(run.tape, run.controllers))
-    TT.with_trial_jacobians(true, 0.0) do
+    TT.with_trial_jacobians(:start, 0.0) do
         TT.advance!(run, ctx, run.root, background, 0.0, 1.0)
         cache = task_local_storage(:esi_jac_reuse)
         at = first(cache.leaves[run.root.id])
@@ -571,6 +571,46 @@ _tj_config(max, reltol) = Dict(
         # truncation error.
         first === nothing && (first = x)
         @test all(abs.(x .- first) .<= 2.0e-9)
+    end
+end
+
+@testset "the trial's Jacobian (D273)" begin
+    c = _tj_config(0.5, 1.0e-3)
+    plain, pp, _ = _tt_run(c, _tj_model())
+    x0 = _tt_values(plain, pp, "Box.x")
+    # D273: every step of a trial on its start's Jacobian, and the second
+    # half of a trial or of a location iterate on the first half's factors:
+    # a trial factors once for its whole substep and once for its halves, an
+    # iterate once. The leaf's Jacobian is constant, so only the first
+    # half's step size in the second half's W moves the result.
+    tol = c["schedule"]["sequence"][1]["tolerance"]
+    tol["reuse_jacobian"] = true
+    f0 = TT.JAC_REUSE_STATS[1][]
+    _tt_run(c, _tj_model())
+    formed_start = TT.JAC_REUSE_STATS[1][] - f0
+    tol["reuse_jacobian"] = "trial"
+    f0, l0 = TT.JAC_REUSE_STATS[1][], TT.locate_stats()[1]
+    s0 = map(x -> x[], TT.TRIAL_FACTOR_STATS)
+    run, pp, p = _tt_run(c, _tj_model())
+    first, taken, own = map(x -> x[], TT.TRIAL_FACTOR_STATS) .- s0
+    @test first > 0
+    @test (taken, own) == (first, 0)
+    @test p["schedule"]["sequence"][1]["tolerance"]["reuse_jacobian"] == "trial"
+    @test TT.JAC_REUSE_STATS[1][] - f0 < formed_start
+    @test TT.locate_stats()[1] - l0 == 2
+    @test all(abs.(_tt_values(run, pp, "Box.x") .- x0) .<= 1.0e-12)
+    @test _tt_values(run, pp, "Box.z") == [0.0, 0.0]
+    # Other values are refused.
+    for (key, value) in (("reuse_jacobian", "start"),)
+        bad = deepcopy(c)
+        bad["schedule"]["sequence"][1]["tolerance"][key] = value
+        err = try
+            _tt_run(bad, _tj_model())
+            nothing
+        catch e
+            e
+        end
+        @test err !== nothing
     end
 end
 
