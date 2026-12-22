@@ -704,6 +704,9 @@ struct ScopedSet {
 struct ParamScopes {
     live: Vec<LiveParams>,
     sets: Vec<Option<ScopedSet>>,
+    /// Copies of the vectors of live scopes, by scope id, that no
+    /// [`BoundParams`] holds now: each equal to its vector.
+    copies: Vec<(u64, Vec<f64>)>,
 }
 
 thread_local! {
@@ -735,13 +738,16 @@ pub(crate) struct ParamScope<'p> {
 struct LiveParams {
     at: (usize, usize),
     id: u64,
+    /// For the copy a [`BoundParams`] holds: the entries it binds, the only
+    /// ones that may differ from the scope's vector.
+    bound: Arc<[usize]>,
     #[cfg(debug_assertions)]
     origin: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl PartialEq for LiveParams {
     fn eq(&self, o: &Self) -> bool {
-        let same = (self.at, self.id) == (o.at, o.id);
+        let same = (self.at, self.id, &self.bound) == (o.at, o.id, &o.bound);
         #[cfg(debug_assertions)]
         let same = same && Arc::ptr_eq(&self.origin, &o.origin);
         same
@@ -763,6 +769,7 @@ impl<'p> ParamScope<'p> {
             vec![LiveParams {
                 at: (p.as_ptr() as usize, p.len()),
                 id: NEXT_PARAMS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+                bound: Arc::from([]),
                 #[cfg(debug_assertions)]
                 origin: Arc::clone(&origin),
             }],
@@ -820,13 +827,114 @@ impl Drop for ParamScope<'_> {
             }
             if c.live.is_empty() {
                 c.sets.clear();
+                c.copies.clear();
             }
         });
     }
 }
 
-/// The id of the live parameter scope of `p` on this thread, if any.
-fn param_scope(c: &ParamScopes, p: &[f64]) -> Option<u64> {
+/// A parameter vector with some entries bound to a leaf's step sizes
+/// (`bind_dt`): a copy whose other entries are the vector's.
+///
+/// Under a parameter scope the copy is one the scope's earlier leaves left,
+/// so that a leaf invocation in a subcycle's group copies nothing the length
+/// of the domain, and a document that reads none of the bound entries finds
+/// the forcing set it built for the vector itself. The holder writes the
+/// bound entries only; they are put back when it is dropped, before the next
+/// holder can take the copy. It stays on its thread, whose scopes name it.
+pub(crate) struct BoundParams {
+    buf: Vec<f64>,
+    /// The live entry of the copy, and the vector's values at its bound
+    /// entries; `None` outside a parameter scope.
+    scoped: Option<(LiveParams, Vec<f64>)>,
+    _thread: std::marker::PhantomData<*const ()>,
+}
+
+impl BoundParams {
+    /// `p` to be bound at the entries `bound`; empty when there are none.
+    pub(crate) fn new(p: &[f64], bound: impl Iterator<Item = usize>) -> Self {
+        let bound: Arc<[usize]> = bound.collect();
+        if bound.is_empty() {
+            return BoundParams {
+                buf: Vec::new(),
+                scoped: None,
+                _thread: std::marker::PhantomData,
+            };
+        }
+        PARAMS.with(|c| {
+            let mut c = c.borrow_mut();
+            // A copy of a copy would be bound at both holders' entries.
+            let Some(of) = param_scope(&c, p).filter(|e| e.bound.is_empty()).cloned() else {
+                return BoundParams {
+                    buf: p.to_vec(),
+                    scoped: None,
+                    _thread: std::marker::PhantomData,
+                };
+            };
+            let kept = c.copies.iter().position(|(id, _)| *id == of.id);
+            let buf = match kept {
+                Some(i) => c.copies.swap_remove(i).1,
+                None => {
+                    crate::profile::domain_copy(
+                        "a scope's parameters, for its bound leaves",
+                        p.len(),
+                    );
+                    p.to_vec()
+                }
+            };
+            let start = bound.iter().map(|&i| p[i]).collect();
+            let live = LiveParams {
+                at: (buf.as_ptr() as usize, buf.len()),
+                bound,
+                ..of
+            };
+            c.live.push(live.clone());
+            BoundParams {
+                buf,
+                scoped: Some((live, start)),
+                _thread: std::marker::PhantomData,
+            }
+        })
+    }
+}
+
+impl std::ops::Deref for BoundParams {
+    type Target = [f64];
+    fn deref(&self) -> &[f64] {
+        &self.buf
+    }
+}
+
+impl std::ops::DerefMut for BoundParams {
+    fn deref_mut(&mut self) -> &mut [f64] {
+        &mut self.buf
+    }
+}
+
+impl Drop for BoundParams {
+    fn drop(&mut self) {
+        let Some((live, start)) = self.scoped.take() else {
+            return;
+        };
+        let mut buf = std::mem::take(&mut self.buf);
+        for (&i, &v) in live.bound.iter().zip(&start) {
+            buf[i] = v;
+        }
+        PARAMS.with(|c| {
+            let mut c = c.borrow_mut();
+            if let Some(i) = c.live.iter().rposition(|x| *x == live) {
+                c.live.remove(i);
+            }
+            // Kept only while the vector it copies lives.
+            if c.live.iter().any(|e| e.id == live.id) {
+                c.copies.push((live.id, buf));
+            }
+        });
+    }
+}
+
+/// The live parameter scope of `p` on this thread, if any.
+fn param_scope<'c>(c: &'c ParamScopes, p: &[f64]) -> Option<&'c LiveParams> {
     let at = (p.as_ptr() as usize, p.len());
     let e = c.live.iter().rev().find(|e| e.at == at)?;
     #[cfg(debug_assertions)]
@@ -834,7 +942,7 @@ fn param_scope(c: &ParamScopes, p: &[f64]) -> Option<u64> {
         e.origin.load(std::sync::atomic::Ordering::Acquire),
         "a parameter scope entered on a thread that outlived the scope it copies"
     );
-    Some(e.id)
+    Some(e)
 }
 
 /// A base forcing's id, the generation of the kept values, and that forcing
@@ -1468,7 +1576,11 @@ impl ArrayInputs {
             .then(|| {
                 PARAMS.with(|c| {
                     let c = c.borrow();
-                    let params = param_scope(&c, p)?;
+                    let scope = param_scope(&c, p)?;
+                    if scope.bound.iter().any(|&i| self.reads(i)) {
+                        return None;
+                    }
+                    let params = scope.id;
                     let arrays = self.versions.epoch();
                     let hit = c
                         .sets
@@ -1510,7 +1622,21 @@ impl ArrayInputs {
         Ok(set)
     }
 
+    /// Whether the set depends on the parameter `i`.
+    fn reads(&self, i: usize) -> bool {
+        self.slots.iter().any(|(_, r)| r.contains(&i))
+            || self.kept.as_ref().is_some_and(|k| {
+                let mut runs = k.watch_runs.iter();
+                runs.any(|&(first, n)| (first..first + n).contains(&i))
+            })
+    }
+
     fn build(&self, prog: &Program, forcing: &Forcing, p: &[f64]) -> Result<ForcingSet, String> {
+        // Once per document and parameter scope, not per group.
+        crate::profile::domain_copy(
+            "array parameters compared or copied",
+            self.slots.iter().map(|(_, r)| r.len()).sum(),
+        );
         let base = match &self.kept {
             Some(k) => prog.forcing_set(&*k.extend(forcing, p)?)?,
             None => prog.forcing_set(forcing)?,
@@ -1998,6 +2124,7 @@ impl HeldState {
 
     /// Evaluates the held observeds at `(u, p, t)`.
     fn sample<T: Scalar>(&self, u: &[T], p: &[f64], t: f64) -> Result<Vec<Vec<f64>>, String> {
+        crate::profile::domain_copy("held inputs", self.slots.iter().map(|s| s.1).sum());
         self.values.eval(u, p, t, |du| {
             self.slots
                 .iter()
@@ -9019,7 +9146,10 @@ mod tests {
     fn release_parameter_scopes_have_no_liveness_storage() {
         use std::mem::size_of;
 
-        assert_eq!(size_of::<LiveParams>(), size_of::<((usize, usize), u64)>());
+        assert_eq!(
+            size_of::<LiveParams>(),
+            size_of::<((usize, usize), u64, Arc<[usize]>)>()
+        );
         assert_eq!(size_of::<ParamScope<'_>>(), size_of::<Vec<LiveParams>>());
     }
 
@@ -9033,12 +9163,12 @@ mod tests {
         drop(scope);
         // As on a thread that outlived the scope: the copy is still there.
         let _entered = context.enter();
-        PARAMS.with(|c| param_scope(&c.borrow(), &p));
+        PARAMS.with(|c| param_scope(&c.borrow(), &p).map(|e| e.id));
     }
 
     #[test]
     fn parameter_scopes_name_a_vector_only_while_held() {
-        let id = |x: &[f64]| PARAMS.with(|c| param_scope(&c.borrow(), x));
+        let id = |x: &[f64]| PARAMS.with(|c| param_scope(&c.borrow(), x).map(|e| e.id));
         let p = vec![1.0, 2.0];
         let q = p.clone();
         assert_eq!(id(&p), None);
@@ -10490,3 +10620,56 @@ mod xla_lowering {
 
 #[cfg(feature = "xla")]
 pub(crate) use xla_lowering::{held_offsets, map_lowering};
+
+#[cfg(test)]
+mod bound_params {
+    use super::*;
+
+    /// A leaf's bound entries never reach the scope's vector or the next
+    /// leaf's copy, and two leaves at once have a copy each.
+    #[test]
+    fn a_bound_copy_is_put_back_before_it_is_taken_again() {
+        let p = [1.0, 2.0, 3.0];
+        let scope = ParamScope::enter(&p);
+        let mut a = BoundParams::new(&p, [1].into_iter());
+        let mut b = BoundParams::new(&p, [2].into_iter());
+        a[1] = 20.0;
+        b[2] = 30.0;
+        assert_eq!(
+            (&a[..], &b[..]),
+            (&[1.0, 20.0, 3.0][..], &[1.0, 2.0, 30.0][..])
+        );
+        let at = a.as_ptr();
+        drop(a);
+        let c = BoundParams::new(&p, [0].into_iter());
+        assert_eq!(c.as_ptr(), at, "the copy is taken again");
+        assert_eq!(c[..], p);
+        drop((b, c));
+        // Another scope's vector never takes this one's copies.
+        let q = [4.0, 5.0, 6.0];
+        let inner = ParamScope::enter(&q);
+        assert_eq!(BoundParams::new(&q, [0].into_iter())[..], q);
+        drop(inner);
+        drop(scope);
+        PARAMS.with(|c| {
+            let c = c.borrow();
+            assert!(c.live.is_empty() && c.copies.is_empty());
+        });
+        assert_eq!(BoundParams::new(&p, [1].into_iter())[..], p);
+        assert!(BoundParams::new(&p, [].into_iter()).is_empty());
+    }
+
+    /// The copy is known as the scope's parameters, with the entries bound.
+    #[test]
+    fn a_bound_copy_is_found_by_its_scope() {
+        let p = [1.0, 2.0];
+        let _scope = ParamScope::enter(&p);
+        let a = BoundParams::new(&p, [1].into_iter());
+        PARAMS.with(|c| {
+            let c = c.borrow();
+            let (own, copy) = (param_scope(&c, &p).unwrap(), param_scope(&c, &a).unwrap());
+            assert_eq!(own.id, copy.id);
+            assert_eq!((&own.bound[..], &copy.bound[..]), (&[][..], &[1][..]));
+        });
+    }
+}
