@@ -468,7 +468,7 @@ function build_grouped_subcycle(spec::AbstractDict, prob::ToyProblem, id::String
         push!(errdofs, d)
         push!(skipdofs, Int[])
     end
-    tol, hold, locate, reuse = nothing, String[], nothing, false
+    tol, hold, locate, reuse = nothing, String[], nothing, :off
     if haskey(spec, "tolerance")
         t = spec["tolerance"]
         reltol = Float64(get(t, "reltol", 1.0e-3))
