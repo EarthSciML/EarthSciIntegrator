@@ -214,7 +214,13 @@ The process's counts of W factorizations under `reuse_jacobian: "trial"`
 (D273): by the first run of a pair, taken by the second, and formed by the
 second (its first run's step failed or took fewer steps).
 """
-const TRIAL_FACTOR_STATS = (Threads.Atomic{Int}(0), Threads.Atomic{Int}(0), Threads.Atomic{Int}(0))
+const TRIAL_FACTOR_STATS = (Threads.Atomic{Int}(0), Threads.Atomic{Int}(0), Threads.Atomic{Int}(0), Threads.Atomic{Int}(0), Threads.Atomic{Int}(0))
+
+# D273: whether a step from `t` of size `h` may take the factors formed for a
+# step from `tf` of size `hf`: the sizes agree to the rounding of the times
+# they are computed from, 2ε·max(|t| + |h|, |tf| + |hf|) (the halves of
+# [a, b], m − a and b − m, differ by twice the rounding of m), and nothing else.
+_same_trial_step_size(t, h, tf, hf) = abs(h - hf) <= 2 * eps(Float64) * max(abs(t) + abs(h), abs(tf) + abs(hf))
 
 """
 `f()` as the first (`role = :first`) or the second (`:second`) run of the
@@ -385,8 +391,9 @@ end
 
 """
 D273: `(J, ft, F)` from the leaf's Jacobian at the trial start; the second
-run of a pair takes the factors of W of the first's step of the same index,
-formed with its step size. `nothing` when the leaf has no Jacobian at the
+run of a pair takes the factors of W of the first's step of the same index
+when they were formed for a step of its size (`_same_trial_step_size`), and
+factors its own otherwise. `nothing` when the leaf has no Jacobian at the
 start yet or W is singular with it (the step then forms its own, D219). The
 kept factors own their storage, never a workspace's.
 """
@@ -399,14 +406,24 @@ function _trial_linearization(m::RosenbrockMethod, ctx::RosenbrockContext, reuse
     N = length(u)
     kept = get!(() -> Dict{Tuple{Int, Int}, Any}(), cache.factors, id)
     role = _trial_role_step(id)
-    F = role !== nothing && role[1] === :second ? pop!(kept, (role[2], role[3]), nothing) : nothing
+    F = nothing
+    if role !== nothing && role[1] === :second
+        got = pop!(kept, (role[2], role[3]), nothing)
+        if got !== nothing
+            if _same_trial_step_size(t, h, got[3], got[2])
+                F = got[1]
+            else
+                Threads.atomic_add!(TRIAL_FACTOR_STATS[4], 1)
+            end
+        end
+    end
     if F === nothing
         α = m.form === :rosenbrock23 ? inv(h * m.d[1]) : inv(h * m.gamma)
         _profile_leaf_count(:factorizations)
         F = factor_W(start.J, α, ctx.ls; mass = ctx.mass)
         issuccess_lu(F) || return nothing
         if role !== nothing && role[1] === :first
-            kept[(role[2], role[3])] = F
+            kept[(role[2], role[3])] = (F, h, t)
             Threads.atomic_add!(TRIAL_FACTOR_STATS[1], 1)
         elseif role !== nothing
             Threads.atomic_add!(TRIAL_FACTOR_STATS[3], 1)

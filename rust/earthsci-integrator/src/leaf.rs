@@ -168,9 +168,10 @@ struct LeafJacobians<T> {
     start: Option<Rc<JacAt<T>>>,
     recent: Option<Rc<JacAt<T>>>,
     /// `reuse_jacobian: "trial"` (D273): the factors of `σI − J` the
-    /// first run of a pair formed, by the pair and the step's index in the
-    /// run, until the second run takes them.
-    factors: HashMap<(u64, usize), LinearSolver<T>>,
+    /// first run of a pair formed, with the start and size of the step
+    /// they were formed for, by the pair and the step's index in the run,
+    /// until the second run takes them.
+    factors: HashMap<(u64, usize), (LinearSolver<T>, f64, f64)>,
 }
 
 impl<T> Default for LeafJacobians<T> {
@@ -306,17 +307,42 @@ static JAC_REUSE_STATS: [std::sync::atomic::AtomicU64; 2] = [
 /// The process's counts of `W` factorizations under `reuse_jacobian:
 /// "trial"` (D273): by the first run of a pair, taken by the second, and
 /// formed by the second (its first run's step failed or took fewer steps).
-static TRIAL_FACTOR_STATS: [std::sync::atomic::AtomicU64; 3] = [
+static TRIAL_FACTOR_STATS: [std::sync::atomic::AtomicU64; 5] = [
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
     std::sync::atomic::AtomicU64::new(0),
     std::sync::atomic::AtomicU64::new(0),
     std::sync::atomic::AtomicU64::new(0),
 ];
+
+/// D273: whether a step from `t` of size `h` may take the factors formed
+/// for a step from `tf` of size `hf`: the sizes agree to the rounding of
+/// the times they are computed from. The halves of `[a, b]` are
+/// `m − a` and `b − m` with `m = fl(a + fl(b − a)/2)`; both differences are
+/// exact (Sterbenz) away from `t = 0`, so they differ by twice the rounding
+/// of `m`, at most `2u|m|` with `u = ε/2`; a run of more than one step
+/// sizes each step as a difference of times as well. The bound is
+/// `2ε·max(|t| + |h|, |tf| + |hf|)`, which admits that and nothing else:
+/// a step cut by an interior stop, or a different count of steps in the
+/// two runs, factors its own.
+pub(crate) fn same_trial_step_size(t: f64, h: f64, tf: f64, hf: f64) -> bool {
+    let scale = (t.abs() + h.abs()).max(tf.abs() + hf.abs());
+    (h - hf).abs() <= 2.0 * f64::EPSILON * scale
+}
 
 /// [`TRIAL_FACTOR_STATS`]: (first runs' factorizations, taken by second
 /// runs, second runs' own).
 pub fn trial_factor_stats() -> (u64, u64, u64) {
     let l = |k: usize| TRIAL_FACTOR_STATS[k].load(std::sync::atomic::Ordering::Relaxed);
     (l(0), l(1), l(2))
+}
+
+/// [`TRIAL_FACTOR_STATS`]: (second runs' steps whose first-run factors were
+/// for another size, steps on a reused matrix that left a non-finite state
+/// and were taken again with their own Jacobian and factors).
+pub fn trial_factor_refusals() -> (u64, u64) {
+    let l = |k: usize| TRIAL_FACTOR_STATS[k].load(std::sync::atomic::Ordering::Relaxed);
+    (l(3), l(4))
 }
 
 /// [`JAC_REUSE_STATS`]: (formed, reused).
@@ -363,16 +389,34 @@ fn trial_mode<T: Scalar>() -> bool {
 }
 
 /// Under D273, takes the factors the first run of `pair` formed at its
-/// step `k`.
-fn take_trial_factor<T: Scalar>(leaf: usize, pair: u64, k: usize) -> Option<LinearSolver<T>> {
-    JAC_REUSE.with(|cache| {
+/// step `k`, when they were formed for a step of the size of this one from
+/// `t` of size `h` ([`same_trial_step_size`]); otherwise drops them.
+fn take_trial_factor<T: Scalar>(
+    leaf: usize,
+    pair: u64,
+    k: usize,
+    t: f64,
+    h: f64,
+) -> Option<LinearSolver<T>> {
+    let (lu, hf, tf) = JAC_REUSE.with(|cache| {
         let mut cache = cache.borrow_mut();
         let entries = cache.as_mut()?.downcast_mut::<TrialJacobians<T>>()?;
         entries.leaves.get_mut(&leaf)?.factors.remove(&(pair, k))
-    })
+    })?;
+    if same_trial_step_size(t, h, tf, hf) {
+        Some(lu)
+    } else {
+        crate::lanes::count(&TRIAL_FACTOR_STATS[3], 1);
+        None
+    }
 }
 
-fn put_trial_factor<T: Scalar>(leaf: usize, pair: u64, k: usize, lu: LinearSolver<T>) {
+fn put_trial_factor<T: Scalar>(
+    leaf: usize,
+    pair: u64,
+    k: usize,
+    lu: (LinearSolver<T>, f64, f64),
+) {
     JAC_REUSE.with(|cache| {
         let mut cache = cache.borrow_mut();
         let entries = cache
@@ -2128,7 +2172,7 @@ impl<T: Scalar> LeafSpec<T> {
                         let role = trial_role_step(leaf);
                         let start = trial_start_jacobian::<T>(leaf);
                         if let Some((TrialRole::Second(pair), k)) = role {
-                            if let Some(lu) = take_trial_factor::<T>(leaf, pair, k) {
+                            if let Some(lu) = take_trial_factor::<T>(leaf, pair, k, t, h) {
                                 crate::lanes::count(&TRIAL_FACTOR_STATS[1], 1);
                                 w.lu = lu;
                                 let out = m.step_factored(
@@ -2171,7 +2215,7 @@ impl<T: Scalar> LeafSpec<T> {
                         match role {
                             Some((TrialRole::First(pair), k)) => {
                                 crate::lanes::count(&TRIAL_FACTOR_STATS[0], 1);
-                                put_trial_factor(leaf, pair, k, w.lu.clone());
+                                put_trial_factor(leaf, pair, k, (w.lu.clone(), h, t));
                             }
                             Some((TrialRole::Second(_), _)) => {
                                 crate::lanes::count(&TRIAL_FACTOR_STATS[2], 1);
@@ -3665,6 +3709,31 @@ mod tests {
     use crate::planned::load_plan;
     use crate::schedule::RunSpec;
     use std::path::Path;
+
+    /// D273: a second run takes the first's factors only for a step of the
+    /// size they were formed for, to the rounding of the times; a step of
+    /// another size (one cut by an interior stop) factors its own.
+    #[test]
+    fn trial_factors_are_taken_only_for_the_same_step_size() {
+        use earthsci_integrator_solvers::linalg::{LinearSolver, LinsolveKind, Structure};
+        let leaf = 7;
+        let _scope = JacReuseScope::enter::<f64>(0.0, JacobianReuse::Trial);
+        let lu = || LinearSolver::<f64>::new(LinsolveKind::DenseLu, Structure::Dense, 2).unwrap();
+        let (refused, _) = trial_factor_refusals();
+        // Halves of 5e-14 at t near 6.45 differ by one unit in the last
+        // place of t, a relative 1.7 %; they are the same step size.
+        let (a, b) = (6.451634615631_f64, 6.451634615631_f64 + 1.0569e-13);
+        let m = a + (b - a) / 2.0;
+        let (h1, h2) = (m - a, b - m);
+        assert_ne!(h1, h2);
+        put_trial_factor::<f64>(leaf, 1, 0, (lu(), h1, a));
+        assert!(take_trial_factor::<f64>(leaf, 1, 0, m, h2).is_some());
+        put_trial_factor::<f64>(leaf, 1, 1, (lu(), h1, a));
+        assert!(take_trial_factor::<f64>(leaf, 1, 1, m, h1 / 2.0).is_none());
+        // Dropped, not kept for a later step.
+        assert!(take_trial_factor::<f64>(leaf, 1, 1, m, h1).is_none());
+        assert!(trial_factor_refusals().0 > refused);
+    }
 
     #[test]
     fn trial_jacobian_start_survives_midpoint_evaluations() {

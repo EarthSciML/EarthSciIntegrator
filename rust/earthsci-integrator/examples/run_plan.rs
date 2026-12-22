@@ -217,6 +217,11 @@ fn main() {
     if jf + jr > 0 {
         println!("trial Jacobians: {jf} formed, {jr} reused");
     }
+    let (first, taken, own) = earthsci_integrator::leaf::trial_factor_stats();
+    if first + taken + own > 0 {
+        let (refused, retaken) = earthsci_integrator::leaf::trial_factor_refusals();
+        println!("trial factorizations: {first} by first halves, {taken} taken by second halves, {own} second halves' own, {refused} refused for size, {retaken} steps retaken after a non-finite state");
+    }
 }
 
 /// The switches of `--passes <text>` for a run whose programs `compiler`
@@ -303,6 +308,13 @@ fn serve_runs(
             "initial state {ti:.2} s, run {:.2} s",
             t.elapsed().as_secs_f64() - ti
         );
+        let (first, taken, own) = earthsci_integrator::leaf::trial_factor_stats();
+        if first + taken + own > 0 {
+            let (refused, retaken) = earthsci_integrator::leaf::trial_factor_refusals();
+            eprintln!(
+                "trial factorizations so far: {first} by first halves, {taken} taken by second halves, {own} second halves' own, {refused} refused for size, {retaken} steps retaken after a non-finite state"
+            );
+        }
         Ok(t.elapsed().as_secs_f64())
     };
     for line in input.lines() {
