@@ -1,10 +1,13 @@
 # Sparse leaf Jacobians and pivoted LU. A column stores only its diagonal,
 # assembled band points, and (during factorization) elimination fill.
 
-struct SparseBlockJacobian{T, S <: Union{BlockDiagonalStructure, CellBlockStructure}} <: JacobianStorage
+mutable struct SparseBlockJacobian{T, S <: Union{BlockDiagonalStructure, CellBlockStructure}} <: JacobianStorage
     structure::S
     columns::Vector{Dict{Int, T}}
+    order::Union{Nothing, SparseBlockOrder}
 end
+
+SparseBlockJacobian(s, columns) = SparseBlockJacobian(s, columns, nothing)
 
 function SparseBlockJacobian{T}(s, n) where {T}
     return SparseBlockJacobian(s, [Dict(i => zero(T)) for i in 1:n])
@@ -17,6 +20,7 @@ _same_block(s::CellBlockStructure, i, j) = first(s.of[i]) == first(s.of[j])
     _same_block(J.structure, i, j) ||
         throw(ArgumentError("sparse Jacobian entry ($i, $j) crosses cell blocks"))
     col = J.columns[j]
+    J.order !== nothing && !haskey(col, i) && (J.order = nothing)
     col[i] = get(col, i, zero(T)) + v
     return J
 end
@@ -24,10 +28,13 @@ end
 _entry(J::SparseBlockJacobian{T}, i, j) where {T} = get(J.columns[j], i, zero(T))
 _eltype(::SparseBlockJacobian{T}) where {T} = T
 
-function form_W(J::SparseBlockJacobian{T}, α, mass = nothing) where {T}
+function form_W(J::SparseBlockJacobian{T}, α, mass = nothing; order_cache = nothing) where {T}
     W = SparseBlockJacobian{promote_type(T, typeof(α))}(J.structure, length(J.columns))
     for (j, col) in enumerate(J.columns), (i, v) in col
         W.columns[j][i] = i == j && (mass === nothing || !mass[i]) ? α - v : -v
+    end
+    if order_cache !== nothing
+        W.order = sparse_block_order(order_cache, W.columns)
     end
     return W
 end
@@ -50,7 +57,7 @@ struct SparseBlockLU{T, R}
     elim::Vector{Int}
 end
 
-_copy_W(W::SparseBlockJacobian) = SparseBlockJacobian(W.structure, copy.(W.columns))
+_copy_W(W::SparseBlockJacobian, order = W.order) = SparseBlockJacobian(W.structure, copy.(W.columns), order)
 _finite_factors(F::SparseBlockLU) = all(_finite_solve_value, F.diag)
 
 """
@@ -58,22 +65,46 @@ D276: the order of elimination of the places of the pattern `columns`: those
 whose row or column holds the diagonal alone (cell blocks never share an
 entry, so this is each block's), in leaf order, then the others.
 """
-function elimination_order(columns)
+function SparseBlockOrder(columns)
     n = length(columns)
-    rows = zeros(Int, n)
-    for col in columns, i in keys(col)
-        rows[i] += 1
+    row_columns = [Int[] for _ in 1:n]
+    for (j, col) in enumerate(columns), i in keys(col)
+        push!(row_columns[i], j)
     end
-    single(a) = (has = haskey(columns[a], a); length(columns[a]) == has || rows[a] == has)
+    sizes = length.(columns)
+    single(a) = (has = haskey(columns[a], a); sizes[a] == has || length(row_columns[a]) == has)
     lone = [single(a) for a in 1:n]
-    return [findall(lone); findall(!, lone)]
+    elim = [findall(lone); findall(!, lone)]
+    return SparseBlockOrder(sizes, row_columns, elim, invperm(elim))
+end
+
+function matches_order(order::SparseBlockOrder, columns)
+    length(order.column_sizes) == length(columns) || return false
+    for (j, col) in enumerate(columns)
+        length(col) == order.column_sizes[j] || return false
+    end
+    for (i, js) in enumerate(order.row_columns), j in js
+        haskey(columns[j], i) || return false
+    end
+    return true
+end
+
+function sparse_block_order(cache::SparseBlockOrderCache, columns)
+    return lock(cache.lock) do
+        order = cache.order
+        if order === nothing || !matches_order(order, columns)
+            order = cache.order = SparseBlockOrder(columns)
+        end
+        return order
+    end
 end
 
 function lu_factor(W::SparseBlockJacobian{T}, pivot_rows::Bool; equilibrate = true) where {T}
     columns = W.columns
     n = length(columns)
-    elim = elimination_order(columns)
-    rank = invperm(elim)
+    order = W.order === nothing ? SparseBlockOrder(columns) : W.order
+    W.order = nothing  # elimination changes the stored pattern of W
+    elim, rank = order.elim, order.rank
     # Row equilibration (D194, linsolve.jl).
     R = _scale_float(T)
     rs = ones(R, n)
@@ -84,11 +115,8 @@ function lu_factor(W::SparseBlockJacobian{T}, pivot_rows::Bool; equilibrate = tr
         end
         map!(x -> _row_scale(R, x), rs, amax)
     end
-    original = all(isone, rs) ? nothing : (_copy_W(W), pivot_rows)
-    row_columns = [Int[] for _ in 1:n]
-    for (j, col) in enumerate(columns), i in keys(col)
-        push!(row_columns[i], j)
-    end
+    original = all(isone, rs) ? nothing : (_copy_W(W, order), pivot_rows)
+    row_columns = copy.(order.row_columns)
     # By position in the order of elimination: the row there, and a row's.
     perm, position = copy(elim), copy(rank)
     diag = Vector{T}(undef, n)
@@ -200,4 +228,5 @@ lu_solve(F::SparseBlockLU, b::AbstractVector) = _solve_with_retry(_solve_scaled,
 lu_solve_transpose(F::SparseBlockLU, b::AbstractVector) = _solve_with_retry(_solve_transpose_scaled, F, b)
 
 issuccess_lu(F::SparseBlockLU) = F.ok
-factor_W(J::SparseBlockJacobian, α, ls::LinsolveSpec; mass = nothing) = lu_factor(form_W(J, α, mass), ls.pivot)
+factor_W(J::SparseBlockJacobian, α, ls::LinsolveSpec; mass = nothing) =
+    lu_factor(form_W(J, α, mass; order_cache = ls.sparse_order), ls.pivot)

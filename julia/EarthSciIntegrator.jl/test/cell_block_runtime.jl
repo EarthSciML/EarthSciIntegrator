@@ -493,3 +493,30 @@ end
         @test CB.lu_solve_transpose(F, transpose(A) * x0) ≈ x0 rtol = 1.0e-12
     end
 end
+
+@testset "sparse block LU reuses the order of a stored pattern" begin
+    s = CB.BlockDiagonalStructure(1, 3)
+    ls = CB.LinsolveSpec(:sparse_block_lu, true)
+    function jac(v, other = 1)
+        J = CB.SparseBlockJacobian{Float64}(s, 3)
+        CB.addentry!(J, 2, other, v)
+        CB.addentry!(J, other, 2, v)
+        return J
+    end
+
+    F = CB.factor_W(jac(1.0), 4.0, ls)
+    G = CB.factor_W(jac(0.0), 4.0, ls)
+    @test CB.issuccess_lu(F) && CB.issuccess_lu(G)
+    @test G.elim === F.elim
+    @test G.elim == [3, 1, 2]
+    @test G.original !== nothing
+    W, pivot = G.original
+    H = CB.lu_factor(CB._copy_W(W), pivot; equilibrate = false)
+    @test H.elim === G.elim
+    @test CB.lu_solve(G, [4.0, 8.0, 12.0]) == [1.0, 2.0, 3.0]
+
+    # The stored counts are the same, but the coupling moves.
+    K = CB.factor_W(jac(1.0, 3), 4.0, ls)
+    @test CB.issuccess_lu(K)
+    @test K.elim == [1, 2, 3]
+end

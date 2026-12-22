@@ -51,6 +51,8 @@ impl<T> PreparedScatter<'_, T> {
     }
 }
 
+type ColumnSlots = Vec<HashMap<usize, usize>>;
+
 /// Sparse storage for independent blocks, with dense storage for small
 /// layouts, sparse columns for large layouts, or slots from a certified
 /// pattern shared by all lanes.
@@ -64,7 +66,7 @@ pub struct SparseBlockMatrix<T> {
     /// from the start and an entry added once stays stored after `clear`.
     stored: Vec<bool>,
     /// For large layouts, the stored rows and their offsets for each column.
-    columns: Option<Vec<HashMap<usize, usize>>>,
+    columns: Option<Arc<ColumnSlots>>,
     pub(crate) data: Vec<T>,
     /// Off-pattern entries within a reduced block become negative zero after -J.
     implicit_zero: T,
@@ -121,7 +123,7 @@ impl<T: Scalar> SparseBlockMatrix<T> {
             blocks,
             layout: Some(layout),
             stored: Vec::new(),
-            columns: Some((0..n).map(|i| HashMap::from([(i, i)])).collect()),
+            columns: Some(Arc::new((0..n).map(|i| HashMap::from([(i, i)])).collect())),
             data: vec![T::zero(); n],
             implicit_zero: T::zero(),
         }
@@ -271,11 +273,14 @@ impl<T: Scalar> SparseBlockMatrix<T> {
             "sparse Jacobian entry ({row}, {col}) crosses cell blocks"
         );
         let k = if let Some(columns) = &mut self.columns {
-            *columns[col].entry(row).or_insert_with(|| {
+            if let Some(&slot) = columns[col].get(&row) {
+                slot
+            } else {
                 let slot = self.data.len();
+                Arc::make_mut(columns)[col].insert(row, slot);
                 self.data.push(T::zero());
                 slot
-            })
+            }
         } else {
             let layout = self.layout.as_ref().expect("block storage");
             let k = layout.offset(row, col).expect("an entry within its block");
@@ -290,11 +295,20 @@ impl<T: Scalar> SparseBlockMatrix<T> {
 
     /// Accumulate the restriction of another matrix to the independent blocks.
     pub fn add_block_entries(&mut self, entry: impl Fn(usize, usize) -> T) {
+        let reduced = self.reduction().is_some();
+        self.add_structural_block_entries(|r, c| {
+            let value = entry(r, c);
+            (reduced || value != T::zero()).then_some(value)
+        });
+    }
+
+    /// Accumulate entries of a structural pattern restricted to the independent
+    /// blocks. `Some` marks a stored entry even when its value is zero.
+    pub fn add_structural_block_entries(&mut self, entry: impl Fn(usize, usize) -> Option<T>) {
         let blocks = self.blocks.clone();
         let n = self.n();
         let mut put = |r, c| {
-            let value = entry(r, c);
-            if value != T::zero() {
+            if let Some(value) = entry(r, c) {
                 self.add(r, c, value);
             }
         };
@@ -320,7 +334,8 @@ impl<T: Scalar> SparseBlockMatrix<T> {
                 for (slot, &k) in pattern.entries().iter().enumerate() {
                     let (row, col) = (k / width * ncells, k % width * ncells);
                     for lane in 0..ncells {
-                        self.data[slot * ncells + lane] += entry(row + lane, col + lane);
+                        self.data[slot * ncells + lane] +=
+                            entry(row + lane, col + lane).unwrap_or_else(T::zero);
                     }
                 }
             }
@@ -328,21 +343,29 @@ impl<T: Scalar> SparseBlockMatrix<T> {
     }
 
     pub(crate) fn get(&self, row: usize, col: usize) -> T {
-        if let Some((ncells, pattern, zero)) = self.reduction() {
+        self.get_stored(row, col)
+            .unwrap_or_else(|| match self.reduction() {
+                Some((ncells, _, zero)) if row % ncells == col % ncells => zero,
+                _ => T::zero(),
+            })
+    }
+
+    pub(crate) fn get_stored(&self, row: usize, col: usize) -> Option<T> {
+        if let Some((ncells, pattern, _)) = self.reduction() {
             if row % ncells != col % ncells {
-                return T::zero();
+                return None;
             }
             return pattern
                 .entry_slot(row / ncells, col / ncells)
-                .map_or(zero, |slot| self.data[slot * ncells + row % ncells]);
+                .map(|slot| self.data[slot * ncells + row % ncells]);
         }
         if let Some(columns) = &self.columns {
-            return columns[col].get(&row).map_or(T::zero(), |&k| self.data[k]);
+            return columns[col].get(&row).map(|&k| self.data[k]);
         }
         let layout = self.layout.as_ref().expect("block storage");
         match layout.offset(row, col) {
-            Ok(k) if self.stored[k] => self.data[k],
-            _ => T::zero(),
+            Ok(k) if self.stored[k] => Some(self.data[k]),
+            _ => None,
         }
     }
 
@@ -408,13 +431,50 @@ pub struct SparseBlockLu<T> {
     live: Vec<bool>,
     /// The blocks' orders of elimination (D276), from the pattern
     /// `orders_of`; and the places in that order, block after block, which
-    /// the solves follow (empty for column storage).
+    /// the solves follow.
     orders: Vec<BlockOrder>,
     orders_of: Vec<bool>,
+    column_order: Option<ColumnOrder>,
     elim: Vec<usize>,
     /// Tests: the sparse elimination where the dense kernel would run.
     #[cfg(test)]
     no_dense: bool,
+}
+
+/// D276 order for a large layout. Column slots are shared by J and W and
+/// copied on structural changes, so their identity also identifies the order.
+#[derive(Debug, Clone)]
+struct ColumnOrder {
+    slots: Arc<ColumnSlots>,
+    seq: Vec<usize>,
+    rank: Vec<usize>,
+    reordered: bool,
+}
+
+impl ColumnOrder {
+    fn new(slots: &Arc<ColumnSlots>) -> Self {
+        let n = slots.len();
+        let mut row_count = vec![0; n];
+        for col in slots.iter() {
+            for &r in col.keys() {
+                row_count[r] += 1;
+            }
+        }
+        // Column storage always includes every diagonal.
+        let single = |a: usize| slots[a].len() == 1 || row_count[a] == 1;
+        let mut seq: Vec<_> = (0..n).filter(|&a| single(a)).collect();
+        seq.extend((0..n).filter(|&a| !single(a)));
+        let mut rank = vec![0; n];
+        for (e, &a) in seq.iter().enumerate() {
+            rank[a] = e;
+        }
+        Self {
+            slots: Arc::clone(slots),
+            reordered: seq.iter().copied().ne(0..n),
+            seq,
+            rank,
+        }
+    }
 }
 
 /// A block's order of elimination, fixed by its pattern alone (D276): its
@@ -485,6 +545,7 @@ impl<T: Scalar> SparseBlockLu<T> {
             live: Vec::new(),
             orders: Vec::new(),
             orders_of: Vec::new(),
+            column_order: None,
             elim: Vec::new(),
             #[cfg(test)]
             no_dense: false,
@@ -526,7 +587,7 @@ impl<T: Scalar> SparseBlockLu<T> {
         if equilibrate {
             let mut amax = vec![RowRange::default(); n];
             if let Some(columns) = &matrix.columns {
-                for col in columns {
+                for col in columns.iter() {
                     for (&r, &k) in col {
                         amax[r].add(matrix.data[k]);
                     }
@@ -559,7 +620,13 @@ impl<T: Scalar> SparseBlockLu<T> {
             return self.factor_sparse_columns(columns, &matrix.data, scaled);
         }
         // D276: the blocks' orders, from the pattern alone.
-        if self.orders_of != matrix.stored || self.orders.len() != layout.blocks().len() {
+        if self.orders_of != matrix.stored
+            || !self
+                .orders
+                .iter()
+                .map(|o| o.order.len())
+                .eq(layout.blocks().iter().map(Vec::len))
+        {
             self.orders = layout
                 .blocks()
                 .iter()
@@ -786,7 +853,7 @@ impl<T: Scalar> SparseBlockLu<T> {
                     return false;
                 }
                 d[c * r + rr] = multiple;
-                if value != T::zero() {
+                if multiple != T::zero() {
                     lower.push((rowid[rr], multiple));
                 }
             }
@@ -808,49 +875,41 @@ impl<T: Scalar> SparseBlockLu<T> {
     /// Factor the assembled entries, adding storage only when fill occurs.
     fn factor_sparse_columns(
         &mut self,
-        entries: &[HashMap<usize, usize>],
+        entries: &Arc<ColumnSlots>,
         data: &[T],
         scaled: bool,
     ) -> bool {
-        // D276: the places whose row or column holds the diagonal alone
-        // first, each group in leaf order; the elimination runs on the
-        // matrix permuted to that order, rows and columns alike, and its
-        // factors are mapped back to the places.
-        let n = entries.len();
-        let mut row_count = vec![0usize; n];
-        for col in entries {
-            for &r in col.keys() {
-                row_count[r] += 1;
-            }
+        if !self
+            .column_order
+            .as_ref()
+            .is_some_and(|order| Arc::ptr_eq(&order.slots, entries))
+        {
+            self.column_order = Some(ColumnOrder::new(entries));
         }
-        let single = |a: usize| {
-            let only = |count: usize, has: bool| count == usize::from(has);
-            only(entries[a].len(), entries[a].contains_key(&a))
-                || only(row_count[a], entries[a].contains_key(&a))
-        };
-        let mut seq: Vec<usize> = (0..n).filter(|&a| single(a)).collect();
-        seq.extend((0..n).filter(|&a| !single(a)));
-        let mut rank = vec![0; n];
-        for (e, &a) in seq.iter().enumerate() {
-            rank[a] = e;
+        let ColumnOrder {
+            seq,
+            rank,
+            reordered,
+            ..
+        } = self.column_order.as_ref().unwrap();
+        if *reordered {
+            self.elim.extend_from_slice(seq);
         }
-        let mut columns: Vec<HashMap<usize, T>> = seq
+        let mut row_columns = vec![Vec::new(); entries.len()];
+        let mut columns: Vec<HashMap<usize, T>> = entries
             .iter()
-            .map(|&a| {
-                entries[a]
-                    .iter()
-                    .map(|(&r, &i)| (rank[r], data[i] * self.rs[r]))
+            .enumerate()
+            .map(|(j, col)| {
+                col.iter()
+                    .map(|(&r, &i)| {
+                        row_columns[r].push(j);
+                        (r, data[i] * self.rs[r])
+                    })
                     .collect()
             })
             .collect();
-        let mut row_columns = vec![Vec::new(); entries.len()];
-        for (j, col) in columns.iter().enumerate() {
-            for &i in col.keys() {
-                row_columns[i].push(j);
-            }
-        }
-        let mut position = self.perm.clone();
-        for k in 0..entries.len() {
+        let mut position = rank.clone();
+        for (e, &k) in seq.iter().enumerate() {
             // Remove the pivot row from all trailing columns, so only rows
             // still eligible for pivoting remain in the next column.
             let mut col = std::mem::take(&mut columns[k]);
@@ -868,7 +927,7 @@ impl<T: Scalar> SparseBlockLu<T> {
                 return false;
             }
             let displaced = self.perm[k];
-            self.perm.swap(k, position[pivot]);
+            self.perm.swap(k, seq[position[pivot]]);
             position.swap(pivot, displaced);
             let diagonal = col.remove(&pivot).expect("nonzero pivot");
             self.diag[k] = diagonal;
@@ -878,7 +937,7 @@ impl<T: Scalar> SparseBlockLu<T> {
             let upper = &mut self.upper[k];
             upper.clear();
             for &j in &row_columns[pivot] {
-                if j > k {
+                if rank[j] > e {
                     let entry = columns[j].remove(&pivot).expect("row entry");
                     if !entry.to_f64().is_finite() {
                         return false;
@@ -886,7 +945,7 @@ impl<T: Scalar> SparseBlockLu<T> {
                     upper.push((j, entry));
                 }
             }
-            upper.sort_unstable_by_key(|&(j, _)| j);
+            upper.sort_unstable_by_key(|&(j, _)| rank[j]);
 
             let lower = &mut self.lower[k];
             lower.clear();
@@ -915,31 +974,9 @@ impl<T: Scalar> SparseBlockLu<T> {
         }
         for col in &mut self.lower {
             for (i, _) in col.iter_mut() {
-                *i = position[*i];
+                *i = seq[position[*i]];
             }
             col.sort_unstable_by_key(|&(i, _)| i);
-        }
-        if seq.iter().enumerate().any(|(e, &a)| e != a) {
-            // Back to the places, in the order of elimination.
-            let perm = std::mem::take(&mut self.perm);
-            let diag = std::mem::take(&mut self.diag);
-            let lower = std::mem::take(&mut self.lower);
-            let upper = std::mem::take(&mut self.upper);
-            self.perm = vec![0; n];
-            self.diag = vec![T::zero(); n];
-            self.lower = vec![Vec::new(); n];
-            self.upper = vec![Vec::new(); n];
-            for (e, (((p, d), l), u)) in
-                perm.into_iter().zip(diag).zip(lower).zip(upper).enumerate()
-            {
-                let a = seq[e];
-                self.perm[a] = seq[p];
-                self.diag[a] = d;
-                self.lower[a] = l.into_iter().map(|(i, v)| (seq[i], v)).collect();
-                self.lower[a].sort_unstable_by_key(|&(i, _)| i);
-                self.upper[a] = u.into_iter().map(|(j, v)| (seq[j], v)).collect();
-            }
-            self.elim = seq;
         }
         true
     }
@@ -1412,6 +1449,120 @@ mod tests {
         }
     }
 
+    #[test]
+    fn order_cache_distinguishes_block_widths() {
+        let mut lu = SparseBlockLu::<f64>::new();
+        for widths in [[1, 4, 4], [2, 2, 5]] {
+            let mut start = 0;
+            let blocks = widths
+                .into_iter()
+                .map(|width| {
+                    let block = (start..start + width).collect();
+                    start += width;
+                    block
+                })
+                .collect();
+            let layout = Arc::new(CellBlockLayout::new(9, blocks).unwrap());
+            let mut a = SparseBlockMatrix::mixed(layout);
+            a.add_block_entries(|r, c| if r == c { 8.0 } else { 1.0 });
+            assert!(lu.factor(&a));
+            assert!(lu.orders.iter().map(|o| o.order.len()).eq(widths));
+            let mut rhs = widths
+                .into_iter()
+                .flat_map(|width| std::iter::repeat_n(7.0 + width as f64, width))
+                .collect::<Vec<_>>();
+            lu.solve(&mut rhs);
+            assert!(rhs.iter().all(|x| (x - 1.0).abs() < 1e-14));
+        }
+    }
+
+    #[test]
+    fn column_storage_reuses_order_and_factors() {
+        let layout = Arc::new(CellBlockLayout::new(4, vec![vec![0, 1, 2, 3]]).unwrap());
+        let mut dense = SparseBlockMatrix::<f64>::mixed(Arc::clone(&layout));
+        // Force column storage to compare both paths on the same small block.
+        let mut jac = SparseBlockMatrix::with_sparse_columns(Blocks::Mixed(layout.clone()), layout);
+        for (r, c, v) in [
+            (0, 0, 1.0),
+            (1, 0, 5.0),
+            (2, 0, 1.0),
+            (1, 1, 4.0),
+            (2, 1, 1.0),
+            (1, 2, 1.0),
+            (2, 2, 3.0),
+            (3, 3, 2.0),
+            (3, 1, 1.0),
+            (3, 2, 1.0),
+        ] {
+            jac.add(r, c, v);
+            dense.add(r, c, -v);
+        }
+        let mut w = jac.clone();
+        w.shift(&jac, 0.0, None);
+        let mut lu = SparseBlockLu::new();
+        let mut reference = SparseBlockLu::new();
+        assert!(reference.factor_impl(&dense, false));
+        assert!(lu.factor_impl(&w, false));
+        assert_eq!(lu.elim, [0, 3, 1, 2]);
+        assert_eq!(lu.perm, reference.perm);
+        assert_eq!(lu.diag, reference.diag);
+        assert_eq!(lu.lower, reference.lower);
+        assert_eq!(lu.upper, reference.upper);
+        for solve in [SparseBlockLu::solve, SparseBlockLu::solve_t] {
+            let (mut x, mut y) = ([1.0, -2.0, 0.5, 3.0], [1.0, -2.0, 0.5, 3.0]);
+            solve(&lu, &mut x);
+            solve(&reference, &mut y);
+            assert_eq!(x.map(f64::to_bits), y.map(f64::to_bits));
+        }
+        assert!(!lu.lower[0].is_empty() && !lu.upper[0].is_empty());
+        let buffers = (lu.lower[0].as_ptr(), lu.upper[0].as_ptr());
+        let order = lu.column_order.as_ref().unwrap().seq.as_ptr();
+        jac.add(1, 0, 1.0);
+        w.shift(&jac, 0.0, None);
+        assert!(lu.factor_impl(&w, false));
+        assert_eq!(buffers, (lu.lower[0].as_ptr(), lu.upper[0].as_ptr()));
+        assert_eq!(order, lu.column_order.as_ref().unwrap().seq.as_ptr());
+
+        jac.add(0, 1, 0.0);
+        w.shift(&jac, 0.0, None);
+        assert!(lu.factor_impl(&w, false));
+        assert_eq!(lu.elim, [3, 0, 1, 2]);
+    }
+
+    #[test]
+    fn dense_kernel_omits_multipliers_that_underflow() {
+        let n = 151;
+        let mut a = SparseBlockMatrix::<f32>::uniform(1, n);
+        for c in 0..n {
+            for r in 0..n {
+                let value = if r == c {
+                    if c == n - 2 {
+                        4.0
+                    } else {
+                        1.0
+                    }
+                } else if r + 1 == c && r < n - 2 {
+                    0.5
+                } else if r == n - 1 && c == 0 {
+                    1.0
+                } else {
+                    0.0
+                };
+                a.add(r, c, value);
+            }
+        }
+        // Successive half-size updates create a value of magnitude 2^-149
+        // in the last row, then the penultimate pivot divides it by four.
+        let mut dense = SparseBlockLu::new();
+        let mut sparse = SparseBlockLu::new();
+        sparse.no_dense = true;
+        assert!(dense.factor_impl(&a, false));
+        assert!(dense.orders[0].dense);
+        assert!(sparse.factor_impl(&a, false));
+        assert_eq!(dense.lower, sparse.lower);
+        assert!(dense.lower[n - 2].is_empty());
+    }
+
     /// D276: on blocks above the threshold, the dense kernel and the
     /// sparse elimination in the same order give the same factors, exact
     /// zeros left out of both, so the same solves bit for bit.
@@ -1425,8 +1576,13 @@ mod tests {
             seed
         };
         let mut dense_blocks = 0;
-        for trial in 0..24 {
-            let m = 32 + (next() % 40) as usize;
+        for trial in 0..25 {
+            let handoff = trial == 0;
+            let m = if handoff {
+                34
+            } else {
+                32 + (next() % 40) as usize
+            };
             let ncells = 1 + (next() % 3) as usize;
             let n = m * ncells;
             let blocks: Vec<Vec<usize>> = (0..ncells)
@@ -1439,6 +1595,21 @@ mod tests {
             let density = 3 + next() % 4;
             let lone: Vec<bool> = (0..m).map(|_| next() % 5 == 0).collect();
             for b in &blocks {
+                if handoff {
+                    // Place 1 has only its diagonal in its row. It pivots on
+                    // row 0, whose upper entries update the dense remainder.
+                    for (r, &dr) in b.iter().enumerate() {
+                        for (c, &dc) in b.iter().enumerate() {
+                            match (r, c) {
+                                (1, 1) => a.add(dr, dc, 1.0),
+                                (1, _) => {}
+                                (0, 1) => a.add(dr, dc, 5.0),
+                                _ => a.add(dr, dc, if r == c { 4.0 } else { 0.125 }),
+                            }
+                        }
+                    }
+                    continue;
+                }
                 for (r, &dr) in b.iter().enumerate() {
                     for (c, &dc) in b.iter().enumerate() {
                         let keep = r == c || (!lone[r] && !lone[c] && next() % density != 0);
@@ -1458,6 +1629,14 @@ mod tests {
             sparse.no_dense = true;
             let ok = dense.factor(&a);
             assert_eq!(ok, sparse.factor(&a), "trial {trial}");
+            if handoff {
+                assert!(ok);
+                assert!(dense.orders.iter().all(|o| o.dense && o.single == 1));
+                for b in &blocks {
+                    assert_eq!(dense.perm[b[1]], b[0]);
+                    assert!(!dense.lower[b[1]].is_empty() && !dense.upper[b[1]].is_empty());
+                }
+            }
             if !ok {
                 continue;
             }
