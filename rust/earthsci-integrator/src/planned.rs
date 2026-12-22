@@ -417,23 +417,28 @@ impl<'a> PlanDocs<'a> {
     /// cells, where that reuse does not happen and every read of a slot at
     /// the cell is a gather of its own: there the held states stay states,
     /// read like the model's own as lane inputs, and this is the path, not a
-    /// fallback. The two representations give the same bits.
+    /// fallback. The two representations give the same bits. The cell
+    /// programs built to decide are returned, for the document to keep
+    /// (`Document::adopt_cells`), so that none is built twice.
     fn build_split_jacobian(
         &self,
         rel: &str,
         tspan: (f64, f64),
         held: &[String],
         cell_sets: &[Vec<String>],
-    ) -> Result<(RhsProgram, bool), String> {
+    ) -> Result<(RhsProgram, bool, BuiltCells), String> {
         if !cell_sets.is_empty() {
             let (_, prog) = self.build_program(rel, tspan)?;
-            if has_cell_program(&prog, cell_sets) {
-                return Ok((prog, false));
+            let cells = cell_programs(&prog, cell_sets);
+            if !cells.is_empty() {
+                return Ok((prog, false, cells));
             }
         }
         let mut doc = Arc::unwrap_or_clone(self.parse(rel)?);
         if !promote_held_arrays(&mut doc, held) {
-            return self.build_json(&doc, rel, tspan).map(|(_, p)| (p, false));
+            return self
+                .build_json(&doc, rel, tspan)
+                .map(|(_, p)| (p, false, Vec::new()));
         }
         // The held arrays are slots, beside what the plan's array slots
         // name; a plan without named slots keeps every array parameter in
@@ -461,12 +466,13 @@ impl<'a> PlanDocs<'a> {
                     .iter()
                     .any(|s| s.kind == SlotKind::ArrayParameter && &s.name == name)
             }) {
-                return Ok((prog, true));
+                return Ok((prog, true, Vec::new()));
             }
         }
         // An input unsupported as a slot still has its original state
         // representation. Keep the original compiler's validation and errors.
-        self.build_program(rel, tspan).map(|(_, p)| (p, false))
+        self.build_program(rel, tspan)
+            .map(|(_, p)| (p, false, Vec::new()))
     }
 
     /// Build a document whose program and forcing slots share its parse.
@@ -1616,6 +1622,18 @@ pub(crate) struct ScopeCells {
     lanes: std::sync::OnceLock<Option<Arc<crate::lanes::CellLanes>>>,
 }
 
+impl ScopeCells {
+    fn new(cp: CellProgram, sets: Arc<[String]>) -> Arc<Self> {
+        Arc::new(ScopeCells {
+            cp,
+            pool: Mutex::new(Vec::new()),
+            sets,
+            writes: Mutex::new(HashMap::new()),
+            lanes: std::sync::OnceLock::new(),
+        })
+    }
+}
+
 /// Runs `(canonical start, program offset, length)` of written fields.
 type WriteRuns = Arc<[(usize, usize, usize)]>;
 
@@ -1675,15 +1693,24 @@ fn cell_scope() -> Option<Scope> {
     CELL_SCOPE.with(|c| c.borrow().clone())
 }
 
-/// Whether `prog` has a cell program over one of `cell_sets`, as a
-/// [`Document`] inside a cell scope of those sets builds it.
-fn has_cell_program(prog: &RhsProgram, cell_sets: &[Vec<String>]) -> bool {
+/// Cell programs built for a document before it is, by the sets they are
+/// over.
+type BuiltCells = Vec<(Vec<String>, CellProgram)>;
+
+/// `prog`'s cell programs over those of `cell_sets` it has one over, built
+/// as a [`Document`] inside a cell scope of the sets builds them.
+fn cell_programs(prog: &RhsProgram, cell_sets: &[Vec<String>]) -> BuiltCells {
     let dofs = Dofs::from_shapes([]);
-    Program::from_program(prog.clone(), &dofs).is_ok_and(|p| {
-        cell_sets
-            .iter()
-            .any(|sets| p.cell_program(sets, 1).is_some())
-    })
+    let Ok(p) = Program::from_program(prog.clone(), &dofs) else {
+        return Vec::new();
+    };
+    cell_sets
+        .iter()
+        .filter_map(|sets| {
+            p.cell_program(sets, SCOPE_CELL_CAPACITY)
+                .map(|cp| (sets.clone(), cp))
+        })
+        .collect()
 }
 
 /// Recognize the planner's shaped, zero-rate held placeholders. Leave any
@@ -2198,17 +2225,22 @@ impl Document {
         let c = self
             .prog
             .cell_program(&sets, SCOPE_CELL_CAPACITY)
-            .map(|cp| {
-                Arc::new(ScopeCells {
-                    cp,
-                    pool: Mutex::new(Vec::new()),
-                    sets: Arc::clone(&sets),
-                    writes: Mutex::new(HashMap::new()),
-                    lanes: std::sync::OnceLock::new(),
-                })
-            });
+            .map(|cp| ScopeCells::new(cp, Arc::clone(&sets)));
         built.push((sets, c.clone()));
         c
+    }
+
+    /// Keeps cell programs already built from this document's program
+    /// ([`cell_programs`]), as [`Self::cells_over`] would build them.
+    fn adopt_cells(&self, cells: BuiltCells) {
+        let mut built = self.at_cells.lock().expect("cell programs");
+        for (sets, cp) in cells {
+            if built.iter().all(|(s, _)| s[..] != sets[..]) {
+                let sets: Arc<[String]> = Arc::from(sets);
+                let c = ScopeCells::new(cp, Arc::clone(&sets));
+                built.push((sets, Some(c)));
+            }
+        }
     }
 
     /// Inside a [`CellScope`] where this document is evaluated at the
@@ -4919,6 +4951,9 @@ fn load_plan_from<T: Scalar>(
         rhs_prog: RhsProgram,
         jac_prog: Option<RhsProgram>,
         held_arrays: bool,
+        /// The split Jacobian's cell programs built to choose its held
+        /// states' representation (D277).
+        jac_cells: BuiltCells,
         time_path: Option<String>,
         time_prog: Option<RhsProgram>,
         /// The switching surfaces of a term operator's right-hand-side
@@ -5047,13 +5082,13 @@ fn load_plan_from<T: Scalar>(
                 .as_array()
                 .is_some_and(|names| !names.is_empty())
         });
-        let (jac_prog, held_arrays) = match &jac_path {
+        let (jac_prog, held_arrays, jac_cells) = match &jac_path {
             Some(jp) if split_path.is_some() && !held_names.is_empty() && !resampled => {
                 let cell_sets = grouped_sets(&plan["schedule"], name);
-                let (prog, promoted) = files
+                let (prog, promoted, cells) = files
                     .build_split_jacobian(jp, tspan, &held_names, &cell_sets)
                     .map_err(|e| refuse(name, jp, e))?;
-                (Some(prog), promoted)
+                (Some(prog), promoted, cells)
             }
             Some(jp) => (
                 Some(
@@ -5063,8 +5098,9 @@ fn load_plan_from<T: Scalar>(
                         .1,
                 ),
                 false,
+                Vec::new(),
             ),
-            None => (None, false),
+            None => (None, false, Vec::new()),
         };
         // §6.14: a reader's handed states are its own, not the model's; an
         // operator something differentiates never reads them.
@@ -5178,6 +5214,7 @@ fn load_plan_from<T: Scalar>(
             rhs_prog,
             jac_prog,
             held_arrays,
+            jac_cells,
             time_path,
             time_prog,
             sites,
@@ -5699,6 +5736,7 @@ fn load_plan_from<T: Scalar>(
             }
         };
         let (rhs_prog, jac_prog, time_prog) = (b.rhs_prog, b.jac_prog, b.time_prog);
+        let jac_cells = b.jac_cells;
         let mut rhs = Document::reading(
             rhs_prog,
             &m.dofs,
@@ -5718,6 +5756,7 @@ fn load_plan_from<T: Scalar>(
                 let mut d = Document::new(jp, &m.dofs, &m.params, &forcing, timeline.clone())
                     .map_err(|e| refuse(name, path, e))?;
                 d.label = profile_name(path);
+                d.adopt_cells(jac_cells);
                 d
             }),
             _ => None,
@@ -9580,21 +9619,24 @@ mod tests {
             BTreeSet::new(),
         );
         let names = vec!["M.h".to_owned()];
-        let (_, whole) = files
+        let (_, whole, _) = files
             .build_split_jacobian("jac.esm", (0.0, 4.0), &names, &[])
             .unwrap();
         assert!(whole, "over the whole domain the held state is a slot");
-        let (prog, promoted) = files
+        let (prog, promoted, cells) = files
             .build_split_jacobian("jac.esm", (0.0, 4.0), &names, &[vec!["x".to_owned()]])
             .unwrap();
         assert!(!promoted, "at a group's cells the held state stays a state");
+        // The cell program built to decide is handed on, not built again.
+        assert_eq!(cells.len(), 1);
+        assert_eq!(cells[0].0, ["x"]);
         assert!(prog.state_layout().iter().any(|b| b.name == "M.h"));
         // A group over sets the document has no cell program over leaves it
         // evaluated over the whole domain inside the scope: the slot again.
-        let (_, other) = files
+        let (_, other, none) = files
             .build_split_jacobian("jac.esm", (0.0, 4.0), &names, &[vec!["y".to_owned()]])
             .unwrap();
-        assert!(other);
+        assert!(other && none.is_empty());
     }
 
     /// The sets of the grouped subcycles that advance an operator.
@@ -9644,11 +9686,11 @@ mod tests {
             BTreeSet::new(),
         );
         let names = vec!["M.h".to_owned()];
-        let (array, promoted) = files
+        let (array, promoted, _) = files
             .build_split_jacobian("jac.esm", (0.0, 4.0), &names, &[])
             .unwrap();
         assert!(promoted);
-        let (state, kept) = files
+        let (state, kept, _) = files
             .build_split_jacobian("jac.esm", (0.0, 4.0), &names, &[vec!["x".to_owned()]])
             .unwrap();
         assert!(!kept);
@@ -9740,7 +9782,7 @@ mod tests {
             BTreeSet::new(),
         );
         let names = vec!["M.h".to_owned()];
-        let (array, promoted) = files
+        let (array, promoted, _) = files
             .build_split_jacobian("jac.esm", (0.0, 4.0), &names, &[])
             .unwrap();
         assert!(promoted);
