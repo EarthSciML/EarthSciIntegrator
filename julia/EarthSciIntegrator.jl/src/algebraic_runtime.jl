@@ -567,6 +567,7 @@ SolveOutcome(z, ok, it, rec, lower, upper, degenerate) =
 
 """`G(z)`: the residuals of `ops` at the model state `u` with its unknowns `dofs` set to `z` (§15.1)."""
 function residual_at(ops, dofs, u, z, p, t)
+    _state_owned(u) && return _owned_residual_at(ops, dofs, u, z, p, t)
     x = copy(u)
     x[dofs] = z
     out = zeros(length(u))
@@ -574,6 +575,65 @@ function residual_at(ops, dofs, u, z, p, t)
         rhs!(op, out, x, p, t)
     end
     return out[dofs]
+end
+
+"""
+Whether `u` is the model state a group owns (D278): inside a group, in
+forward mode, a solve evaluates at the state itself with its unknowns set
+for the length of each evaluation ([`with_z`](@ref)), rather than at a copy
+of the whole state per evaluation.
+"""
+_state_owned(u) = u isa Vector{Float64} && get(task_local_storage(), :esi_group_owned, false)::Bool
+
+"""
+`f(x)`, with `x` the model state `u` with the unknowns `dofs` set to `z`: in
+a group that owns `u` (D278), `u` itself, its unknowns put back after the
+call; elsewhere a new state. `f` keeps nothing of `x` after it returns.
+"""
+function with_z(f, u, dofs, z)
+    _state_owned(u) || return f(_with_z(u, dofs, z))
+    saved = u[dofs]
+    try
+        _place_z!(u, dofs, z)
+        return f(u)
+    finally
+        _place_z!(u, dofs, saved)
+    end
+end
+
+# A task's residual accumulator over the model state, kept zero between
+# evaluations: an evaluation clears the rows its operators wrote, or the
+# whole buffer when an operator does not list them.
+const _RESIDUAL_OUT = :esi_group_residual_out
+_written_rows(op::PlannedOperator) = op.writes
+_written_rows(o::LeafOperator) = o.writes
+_written_rows(op) = nothing
+
+function _owned_residual_at(ops, dofs, u, z, p, t)
+    tls = task_local_storage()
+    out = get(tls, _RESIDUAL_OUT, nothing)::Union{Nothing, Vector{Float64}}
+    if out === nothing || length(out) != length(u)
+        out = zeros(length(u))
+        tls[_RESIDUAL_OUT] = out
+    end
+    try
+        with_z(u, dofs, z) do x
+            for op in ops
+                rhs!(op, out, x, p, t)
+            end
+        end
+        return out[dofs]
+    finally
+        if all(op -> _written_rows(op) !== nothing, ops)
+            for op in ops
+                @inbounds for i in _written_rows(op)
+                    out[i] = 0.0
+                end
+            end
+        else
+            fill!(out, 0.0)
+        end
+    end
 end
 
 """
@@ -637,8 +697,9 @@ end
 """The frozen observeds at `z`, from the invocation's last evaluation when it was at `z` and `p`, keeping `G` when the frozen residual document gives it (D245)."""
 function eval_frozen!(E::SolveEvals, ops, F, dofs, u, z, p, t; observeds_only = false)
     _evals_have_frozen(E, z) && return deepcopy(E.vals)
-    x = _with_z(u, dofs, z)
-    vals, g = !observeds_only && _one_document(ops, F, p) ? frozen_values_with_residual(F, x, p, t, dofs) : (frozen_values(F, x, p, t), nothing)
+    vals, g = with_z(u, dofs, z) do x
+        !observeds_only && _one_document(ops, F, p) ? frozen_values_with_residual(F, x, p, t, dofs) : (frozen_values(F, x, p, t), nothing)
+    end
     _evals_keep!(E, z, g, deepcopy(vals))
     return vals
 end
@@ -713,9 +774,17 @@ end
 
 """`G_z` over the unknowns, as entries `(row, col) => value` by position."""
 function residual_jacobian(ops, dofs, u, z, p, t)
+    J = EntryJacobian(Dict(d => i for (i, d) in enumerate(dofs)), Dict{Tuple{Int, Int}, Float64}())
+    if _state_owned(u)
+        with_z(u, dofs, z) do x
+            for op in ops
+                jac!(op, J, x, p, t)
+            end
+        end
+        return J.A
+    end
     x = copy(u)
     x[dofs] = z
-    J = EntryJacobian(Dict(d => i for (i, d) in enumerate(dofs)), Dict{Tuple{Int, Int}, Float64}())
     for op in ops
         jac!(op, J, x, p, t)
     end
@@ -1282,17 +1351,17 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
         # unknowns with the frozen observeds held.
         gk, rk = g, r
         if m.kind === :picard && !isempty(frelax)
-            x = _with_z(u, dofs, z)
-            ov = jac_observeds(z, x)
-            ob = deepcopy(ov)
-            if obar !== nothing
-                for (i, w) in frelax
-                    ob[i] = w .* ov[i] .+ (1 - w) .* obar[i]
+            prev_obar = obar
+            A, Ao, obar = with_z(u, dofs, z) do x
+                ov = jac_observeds(z, x)
+                ob = deepcopy(ov)
+                if prev_obar !== nothing
+                    for (i, w) in frelax
+                        ob[i] = w .* ov[i] .+ (1 - w) .* prev_obar[i]
+                    end
                 end
+                frozen_jacobian(F, x, length(z), p, t; vals = ob), frozen_jacobian(F, x, length(z), p, t; vals = ov), ob
             end
-            obar = ob
-            A = frozen_jacobian(F, x, length(z), p, t; vals = ob)
-            Ao = frozen_jacobian(F, x, length(z), p, t; vals = ov)
             _profile_solve_count(:jacobians, 2)
             sh = zeros(length(z))
             for ((rw, c), v) in A
@@ -1329,8 +1398,9 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
         else
             _profile_solve_count(:jacobians)
             if m.kind === :picard
-                x = _with_z(u, dofs, z)
-                A = frozen_jacobian(F, x, length(z), p, t; vals = jac_observeds(z, x))
+                A = with_z(u, dofs, z) do x
+                    frozen_jacobian(F, x, length(z), p, t; vals = jac_observeds(z, x))
+                end
             else
                 A = residual_jacobian(ops, dofs, u, z, p, t)
             end
@@ -2108,7 +2178,9 @@ function advance!(run::Run, ctx::ExecCtx, node::SolveNode, u, ta::Float64, tb::F
     path = next_path!(ctx, node.id)
     mode = ctx.mode
     info = node.info
-    out = copy(u)
+    # A group's solve writes into the state the group owns (D278), after the
+    # solve has read `u`.
+    out = node_output(ctx, u)
     if mode isa ForwardMode
         p = _params(run, ctx)
         init = run.u0[info.dofs]
@@ -2214,7 +2286,8 @@ the run with `InitialFailure`.
 function dae_initialize(run::Run, ctx::ExecCtx, node::LeafNode, u, ta::Float64)
     d = node.dae
     p = _params(run, ctx)
-    uf = Float64.(u)
+    # A group's state is read, not copied (D278); the replay's trace keeps a copy.
+    uf = eltype(u) === Float64 && group_owned(ctx) ? u : Float64.(u)
     z0 = uf[d.info.dofs]
     o = _profile_in_solve(node.id) do
         run_solve(d.ops, d.info, uf, p, ta, d.init, z0, run.u0[d.info.dofs], run.prob.pnames; id = node.id)
@@ -2232,7 +2305,7 @@ function dae_initialize(run::Run, ctx::ExecCtx, node::LeafNode, u, ta::Float64)
             z = replay_held(d.ops, d.info, uf, z, Float64.(p), ta, falses(nz), falses(nz))
         end
     end
-    out = copy(u)
+    out = node_output(ctx, u)
     out[d.info.dofs] = z
     return out
 end

@@ -766,7 +766,7 @@ function advance!(run::Run, ctx::ExecCtx, node::LeafNode, u, ta::Float64, tb::Fl
         t, xi = run.pending_outputs[i]
         run.pending_outputs[i] = (t, _scatter(S, u, xi))
     end
-    return _scatter(S, u, x)
+    return place_targets(ctx, u, S.dofs, x)
 end
 
 function _advance!(
@@ -862,7 +862,9 @@ function advance!(run::Run, ctx::ExecCtx, node::MapNode, u, ta::Float64, tb::Flo
     if mode isa ForwardMode
         t = max(ta, ctx.min_map_time)
         mask = Vector{Bool}(undef, mask_length(node.op, length(u)))
-        out = copy(u)               # entries the map does not write stay as they were
+        # Entries the map does not write stay as they were; a group's map
+        # writes into the state the group owns (D278).
+        out = node_output(ctx, u)
         apply!(node.op, out, mask, u, p, t, Δ)
         # D146: parameter targets, from the same pre-map state.
         if !isempty(param_writes(node.op))
