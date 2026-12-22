@@ -22,6 +22,10 @@ snapshot() {
   fi
 }
 
+matches_project() {
+  [[ "$1" == "$2"* ]]
+}
+
 case "$1" in
   key)
     # An unpinned registry can resolve new versions on each run. Within a
@@ -75,14 +79,25 @@ case "$1" in
   snapshot)
     snapshot "$2" | LC_ALL=C sort
     ;;
-  changed)
+  registry)
+    if [[ "$3" == fresh && "$GITHUB_EVENT_NAME" == pull_request ]]; then
+      # Force a registry download while keeping restored packages and images.
+      rm -rf -- "$2/registries"
+    fi
+    # A cached-registry job has no work when the matching depot is missing.
+    if [[ "$3" == fresh ]] || matches_project "$4" "$5"; then
+      printf 'JULIA_CI_REGISTRY=%s\n' "$3"
+    fi
+    ;;
+  should-save)
     additions=$(LC_ALL=C comm -13 "$2" "$3")
-    if [[ -n "$additions" ]]; then
-      echo 'changed=true'
+    # Seed a project-specific cache even when a broad restore was fully warm.
+    if [[ -n "$additions" ]] || ! matches_project "$4" "$5"; then
+      echo 'save=true'
     fi
     ;;
   *)
-    echo "Usage: $0 {key MONTH|prepare DEPOT WRITE MATCHED_KEY|snapshot DEPOT|changed BEFORE AFTER}" >&2
+    echo "Usage: $0 {key MONTH|prepare DEPOT WRITE MATCHED_KEY|snapshot DEPOT|registry DEPOT MODE MATCHED_KEY PROJECT_PREFIX|should-save BEFORE AFTER MATCHED_KEY PROJECT_PREFIX}" >&2
     exit 2
     ;;
 esac
