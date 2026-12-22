@@ -12,7 +12,7 @@ publish = false
 
 # Match the EarthSciAST revision in rust/Cargo.toml.
 [patch.crates-io]
-earthsci-ast = { git = "https://github.com/EarthSciML/EarthSciAST.git", rev = "ce0eb242a4e76ed42ff8e2b580977cb7e0626f2c" }
+earthsci-ast = { git = "https://github.com/EarthSciML/EarthSciAST.git", rev = "a2f7420e2e58beb8aa333b7202d1c0b211b7ec64" }
 
 [dependencies]
 earthsci-integrator = { path = "../../../../rust/earthsci-integrator" }

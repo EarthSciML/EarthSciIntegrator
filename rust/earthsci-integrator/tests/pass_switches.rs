@@ -53,9 +53,11 @@ fn simplification_preserves_the_shape_of_a_reshaped_conditional() {
     let mut rhs: Value = serde_json::from_slice(&files[path]).unwrap();
     // The two-cell condition supplies the element count for the reshape.
     // Multiplying by its values leaves the original RHS and Jacobian valid.
+    // The factor of one is a rewrite the pass makes, so its record shows
+    // whether it ran.
     let expr = &mut rhs["models"]["M"]["equations"][0]["rhs"]["expr"];
     *expr = json!({
-        "op": "*", "args": [expr.take(), {
+        "op": "*", "args": [expr.take(), 1, {
             "op": "index", "args": [{
                 "op": "reshape", "shape": [2, 1], "args": [{
                     "op": "ifelse", "args": [{"op": ">", "args": ["M.u", 0]}, 1, 1]
@@ -65,9 +67,25 @@ fn simplification_preserves_the_shape_of_a_reshaped_conditional() {
     });
     files.insert(path.to_string(), serde_json::to_vec(&rhs).unwrap());
 
-    for switch in ["simplification=off", "simplification=on"] {
+    for (switch, on) in [("simplification=off", false), ("simplification=on", true)] {
         let loaded = load_plan_files_with::<f64>(&files, &with_passes(switch))
             .unwrap_or_else(|err| panic!("{switch}: {err}"));
+        let builds = loaded.passes.builds();
+        let build = builds
+            .iter()
+            .find(|b| b.label == path)
+            .unwrap_or_else(|| panic!("{switch}: no build of {path}"));
+        let record = build
+            .records
+            .iter()
+            .find(|r| r.name == "simplification")
+            .unwrap_or_else(|| panic!("{switch}: no simplification record"));
+        assert_eq!(record.ran, on, "{switch}");
+        if on {
+            assert!(record.fired > 0, "{switch}: fired {}", record.fired);
+        } else {
+            assert_eq!(record.fired, 0, "{switch}");
+        }
         assert_eq!(end_state(loaded), expected, "{switch}");
     }
 }

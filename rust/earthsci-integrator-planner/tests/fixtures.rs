@@ -1094,25 +1094,19 @@ fn rhs_sum_catches_broken_splits() {
         .iter()
         .position(|(_, d)| d.to_string().contains("\"lhs\":\""))
         .expect("a document defining an observed");
-    let mut doc = docs[k].1.clone();
-    let mut dropped = false;
-    for c in doc["models"].as_object_mut().unwrap().values_mut() {
-        let eqs = c["equations"].as_array_mut().unwrap();
-        if let Some(i) = eqs.iter().position(|e| e["lhs"].is_string()) {
-            if !dropped {
-                eqs.remove(i);
-                dropped = true;
-            }
-        }
-    }
-    assert!(dropped);
-    let views: Vec<FlatView> = docs
+    let mut views: Vec<FlatView> = docs
         .iter()
-        .enumerate()
-        .map(|(j, (_, d))| {
-            FlatView::of_document(if j == k { doc.clone() } else { d.clone() }).unwrap()
-        })
+        .map(|(_, d)| FlatView::of_document(d.clone()).unwrap())
         .collect();
+    // EarthSciAST's flatten refuses a document whose observed has no
+    // equation (esm-spec §4.9.4), so the definition is dropped from the
+    // flattened system, which is what the sum reads.
+    let eqs = &mut views[k].flat.equations;
+    let i = eqs
+        .iter()
+        .position(|e| matches!(e.lhs, earthsci_ast::Expr::Variable(_)))
+        .expect("an observed's equation");
+    eqs.remove(i);
     let refs: Vec<(&str, &earthsci_ast::FlattenedSystem)> = docs
         .iter()
         .zip(&views)
