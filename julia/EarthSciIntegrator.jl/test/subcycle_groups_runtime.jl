@@ -248,11 +248,43 @@ end
     store.spans[1] = full
     try
         SG.fill_handed!(U, reader, blocks, group.cells, 1:1)
-        slots = only(reader.handed)[3]
+        slots = only(reader.handed).slots
         @test isnan(U[slots[1]])
         @test U[slots[2]] == full[1][2]
     finally
         delete!(store.spans, 1)
+    end
+end
+
+@testset "whole-domain handed reads avoid per-cell allocations" begin
+    n = 1024
+    state = Dict("type" => "unknown", "shape" => ["cell"], "default" => 0.0)
+    rate(name, rhs) = Dict("lhs" => Dict("op" => "D", "args" => [name], "wrt" => "t"), "rhs" => rhs)
+    doc = Dict(
+        "esm" => "2.4.0", "metadata" => Dict("name" => "group-handed"),
+        "index_sets" => Dict("cell" => Dict("kind" => "interval", "size" => n)),
+        "models" => Dict(
+            "Z" => Dict("variables" => Dict("x" => state), "equations" => [rate("Z.x", 0.0)]),
+            "FrozenEval" => Dict("variables" => Dict("frozen_1" => state), "equations" => [rate("FrozenEval.frozen_1", "Z.x")])
+        )
+    )
+    raw = SG.build_plan_document("handed.esm", "handed", (0.0, 1.0); builds = SG.PassBuilds(), json = JSON.json(doc))
+    layout = SG.canonical_layout(raw; skip = ["FrozenEval.frozen_1"])
+    producer = SG.observed_eval("handed", "handed", raw, layout, String[])
+    full = SG.frozen_values(producer, collect(1.0:n), Float64[], 0.0)
+    reader = SG.with_handed(producer.observeds, [(1, 1, "FrozenEval.frozen_1")], "cell reader")
+    blocks = SG.cell_read_blocks(reader, ["cell"])
+    cells = reshape(collect(Int32(2):Int32(2):Int32(n)), 1, :)
+    active = axes(cells, 2)
+    U = fill(NaN, reader.nslots)
+    store = SG.HandedStore()
+    store.spans[1] = full
+    task_local_storage(:esi_handed, store) do
+        SG.fill_handed!(U, reader, blocks, cells, active)
+        # Allow fixed call overhead, well below one boxed value per active cell.
+        @test (@allocated SG.fill_handed!(U, reader, blocks, cells, active)) < 1024
+        slots = SG.block_slots(reader.slots, "FrozenEval.frozen_1")
+        @test U[slots[2:2:n]] == only(full)[2:2:n]
     end
 end
 
