@@ -97,7 +97,7 @@ using LinearAlgebra: Bidiagonal, I
         for mode in ("implicit", "explicit")
             body["fast_alg"] = Dict("forward_backward" => Dict("vertical" => mode, "epssm" => epssm))
             write(input, JSON.json(config))
-            draft = plan(input)
+            draft = plan(input; validate = mode == "implicit" ? "full" : nothing)
             data = plan_dict(draft)
             @test !haskey(data["derived"], "derived/S.jacobian.esm")
             @test !haskey(data["derived"], "derived/Fu.jacobian.esm")
@@ -115,8 +115,7 @@ using LinearAlgebra: Bidiagonal, I
                 fields = keys(JSON.parse(bytes)["models"]["JacobianEval"]["variables"])
                 @test length(fields) == count(b -> b["col"] == "Fp.p", fp_bands)
                 # §8.1: the numerical band check holds Fu.u at its sample.
-                full = plan(input; validate = "full")
-                @test full.ctx.backend.report["band_model"]["Fp"] <= 1.0e-10
+                @test draft.ctx.backend.report["band_model"]["Fp"] <= 1.0e-10
             end
             # D151, D175: a split node's frozen operator is classified frozen,
             # the operators it advances split_explicit (as Rust's planner does).

@@ -472,6 +472,13 @@ const EXPECTED_FLAGS = Dict(
 
 const PLAN_FILES = String[]
 
+function round_trip_document!(cache, bytes)
+    return get!(cache, bytes) do
+        parsed = EarthSciAST.load_string(bytes)
+        (parsed, EarthSciAST.serialize_esm_file(parsed))
+    end
+end
+
 @testset "planner on EarthSciASTDiff" begin
     @testset "sampled states (§5.5.1)" begin
         r = EarthSciIntegrator.splitmix_unit
@@ -614,7 +621,15 @@ const PLAN_FILES = String[]
         "pointwise_chemistry/auto", "reseact_shaped/named", "toy_advection_reaction/strang", "toy_robertson/rodas4",
     )
     fixture_drafts = Dict{String, EarthSciIntegrator.PlanDraft}()
+    round_trip_documents = Dict{String, Tuple{EarthSciAST.EsmFile, Dict{String, Any}}}()
+    round_trip_builds = Dict{Any, EarthSciIntegrator.BuiltDocument}()
+    previous_fixture = ""
     @testset "fixture $fixture/$case" for (fixture, case) in cases
+        if fixture != previous_fixture
+            empty!(round_trip_documents)
+            empty!(round_trip_builds)
+            previous_fixture = fixture
+        end
         key = "$fixture/$case"
         # `validate = "full"` (D188): the band-value files need ForwardDiff's
         # values, which only the numerical checks compute.
@@ -796,17 +811,21 @@ const PLAN_FILES = String[]
                 docs = Any[(a.rhs, rb, Vector{Int}[])]
                 o in fonly || push!(docs, (a.jac, EarthSciIntegrator.jac_built!(b, ctx, ctx.ops[o]), jfields))
                 for (dd, built, fields) in docs
-                    parsed = EarthSciAST.load_string(dd.bytes)
-                    @test EarthSciAST.serialize_esm_file(parsed) == EarthSciAST.serialize_esm_file(dd.file)
+                    parsed, serialized = round_trip_document!(round_trip_documents, dd.bytes)
+                    @test serialized == EarthSciAST.serialize_esm_file(dd.file)
                     # §6.14: the pass of handed-on observeds rewrites a
                     # reader's right-hand side after the planner's last build
                     # of it (its handed observeds become states).
                     dd === a.rhs && any(h -> haskey(h["readers"], "derived/$o.rhs.esm"), get(p, "handed", Any[])) && continue
                     # A held operator's builds keep its held states' slots and
                     # take the values held at the last sampled state (§5.4.1).
-                    B = EarthSciIntegrator.build_document(
-                        parsed, L, ctx.time; fields, probes = EarthSciIntegrator.held_probes(ctx, ctx.ops[o])
-                    )
+                    probes = EarthSciIntegrator.held_probes(ctx, ctx.ops[o])
+                    # Solver variants can produce the same wire document with
+                    # the same build inputs. Share the text-loaded build and
+                    # compare it with each variant's own planner build.
+                    B = get!(round_trip_builds, (dd.bytes, L.names, ctx.time, fields, probes)) do
+                        EarthSciIntegrator.build_document(parsed, L, ctx.time; fields, probes)
+                    end
                     B.held[] = built.held[]
                     @test B.perm == built.perm && B.fields == built.fields && B.nslots == built.nslots
                     @test B.u0 == built.u0 && B.pvec == built.pvec
@@ -996,7 +1015,10 @@ const PLAN_FILES = String[]
         @test set > 0
         dd = EarthSciIntegrator.DerivedDocument(doc)
         @test occursin("1267650600228229401496703205376", dd.bytes)
-        @test EarthSciAST.serialize_esm_file(dd.file) == EarthSciAST.serialize_esm_file(EarthSciAST.load_string(dd.bytes))
+        cache = Dict{String, Tuple{EarthSciAST.EsmFile, Dict{String, Any}}}()
+        round_trip = round_trip_document!(cache, dd.bytes)
+        @test round_trip[2] == EarthSciAST.serialize_esm_file(dd.file)
+        @test round_trip_document!(cache, dd.bytes) === round_trip
     end
 
     # The 18 scalar unknowns per cell block exceed the automatic threshold.
