@@ -47,21 +47,22 @@ december="$prefix-2026-12"
 january="$prefix-2027-01"
 
 for month in 2026-12 2027-01; do
-  expected=$(printf 'key=%s-%s-123-1\nwrite=true\nrestore-keys<<EOF\n%s-%s-\n%s-%s-\n%s-%s-\nEOF\n' \
-    "$prefix" "$month" "$prefix" "$month" "$native" "$month" "$legacy" "$month")
+  expected=$(printf 'key=%s-%s-projects-123-1\nproject-prefix=%s-%s-projects-\nwrite=true\nrestore-keys<<EOF\n%s-%s-\n%s-%s-\n%s-%s-\nEOF\n' \
+    "$prefix" "$month" "$prefix" "$month" "$prefix" "$month" "$native" "$month" "$legacy" "$month")
   test "$(bash "$script" key "$month")" = "$expected"
 done
 edited=$(PROJECTS=edited bash "$script" key 2027-01)
-test "$edited" = "${expected/-projects-/-edited-}"
+test "$edited" = "${expected//-projects-/-edited-}"
 release=$(GITHUB_WORKFLOW_REF="$GITHUB_REPOSITORY/.github/workflows/release-register.yml@$GITHUB_REF" \
   bash "$script" key 2027-01)
 manual=$(GITHUB_EVENT_NAME=workflow_dispatch bash "$script" key 2027-01)
 pr=$(GITHUB_EVENT_NAME=pull_request bash "$script" key 2027-01)
-expected=$(printf 'key=%s-123-1\nrestore-keys<<EOF\n%s-\n%s-2027-01-\n%s-2027-01-\n%s-\n%s-2026-12-\n%s-2026-12-\nEOF\n' \
-  "$january" "$january" "$native" "$legacy" "$december" "$native" "$legacy")
-test "$release" = "$expected"
-test "$manual" = "$expected"
-test "$pr" = "$expected"
+header=$(printf 'key=%s-projects-123-1\nproject-prefix=%s-projects-\nrestore-keys<<EOF' "$january" "$january")
+fallback=$(printf '%s-\n%s-2027-01-\n%s-2027-01-\n%s-\n%s-2026-12-\n%s-2026-12-\nEOF' \
+  "$january" "$native" "$legacy" "$december" "$native" "$legacy")
+test "$release" = "$header"$'\n'"$fallback"
+test "$manual" = "$header"$'\n'"$fallback"
+test "$pr" = "$header"$'\n'"$january-projects-"$'\n'"$fallback"
 
 # Keep the default CPU target only when reading a restored native depot.
 for matched_key in "$native-2027-01-123-1" "$legacy-2026-12-123-1"; do
@@ -78,7 +79,7 @@ for matched_key in "$native-2027-01-123-1" "$legacy-2026-12-123-1"; do
   touch "$cache"
 done
 
-for matched_key in "$january-123-1" "$december-123-1" ''; do
+for matched_key in "$january-projects-123-1" "$january-123-1" "$december-123-1" ''; do
   for write in '' true; do
     result=$(bash "$script" prepare "$depot" "$write" "$matched_key")
     test "$result" = 'JULIA_CPU_TARGET=generic'

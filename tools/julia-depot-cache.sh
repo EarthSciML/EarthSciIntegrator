@@ -35,7 +35,11 @@ case "$1" in
     native="integrator-julia-v3-$platform"
     legacy="integrator-julia-v2-$platform-$PROJECTS"
     prefix="$base-$2"
-    printf 'key=%s-%s-%s\n' "$prefix" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
+    # A project-specific suffix identifies depots whose registry has already
+    # resolved both projects successfully. The broader restore prefix still
+    # lets dependency edits reuse compatible images.
+    project_prefix="$prefix-$PROJECTS-"
+    printf 'key=%s%s-%s\nproject-prefix=%s\n' "$project_prefix" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$project_prefix"
     # Bootstrap the portable depot with sources and artifacts from older keys.
     restore_keys="$prefix-"$'\n'"$native-$2-"$'\n'"$legacy-$2-"
 
@@ -48,6 +52,9 @@ case "$1" in
       # fresh one. Keep the writer scoped to the current month for pruning.
       previous_month=$(date -u -d "$2-01 -1 month" +%Y-%m)
       restore_keys+=$'\n'"$base-$previous_month-"$'\n'"$native-$previous_month-"$'\n'"$legacy-$previous_month-"
+      if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+        restore_keys="$project_prefix"$'\n'"$restore_keys"
+      fi
     fi
     printf 'restore-keys<<EOF\n%s\nEOF\n' "$restore_keys"
     ;;
