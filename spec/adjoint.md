@@ -579,13 +579,16 @@ The tangent side uses the same stage values and the same exact-stage linearizati
 
 Sources of the tangent:
 - **Julia:** forward sensitivities with `dt_tangents = false` (§2.3).
-- **Rust:** none in v1. Rust has no forward sensitivities (D36) and does not write a tangent-linear step per family. Rust adjoints are gated instead by the finite-difference test (§7.2) and by agreement with Julia's gradient at tolerance (§7.5, conformance tier 3) (D44). The exact dot-product gate of M4 is Julia's.
+- **Rust:** none in v1. Rust has no forward sensitivities (D36) and does not write a tangent-linear step per family. Rust adjoints are gated instead by agreement with Julia's gradient at tolerance (§7.5, conformance tier 3) (D44, D272). The exact dot-product gate of M4 is Julia's.
 
 The same identity is checked for the composition over one macro step and over a whole run, through the combinators of §5.
+For the whole run, Julia evaluates `functional_value` on the Dual replay to obtain the directional derivative of $\mathcal{J}$ independently of the adjoint's objective seed. The mismatch uses this scalar as the single term on the left.
 
 ### 7.2 Finite differences on the frozen tape
 
 Check the directional derivative $\langle \nabla \mathcal{J}, (\delta u_0, \delta p, \delta F)\rangle$ against central differences of $\Phi_{\text{tape}}$, at several step sizes $\epsilon$. A pass shows the $O(\epsilon^2)$ trend down to the roundoff floor.
+
+This check is a conformance check on small fixtures (`fd_gradient`, spec/toy-problems.md §2.1), not part of an adjoint gate (D272). The dot product of §7.1 compares the adjoint with an exact tangent of the same map to $10^{-12}$, and Rust's gradient is compared with Julia's (§7.5); central differences check the same derivative less precisely, at the cost of two replays per $\epsilon$.
 
 The frozen-tape replay:
 - holds $(t_n, h_n)$, every mask, branch and firing, and the epoch map at their recorded values;
