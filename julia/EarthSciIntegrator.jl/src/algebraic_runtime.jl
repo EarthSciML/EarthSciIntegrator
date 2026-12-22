@@ -1836,7 +1836,7 @@ evaluation `f` makes (spec/operator-interface.md §8.8).
 """
 function with_invariants(f, ops, info::AlgebraicInfo, u, p, t)
     invs = InvariantDoc[]
-    reads(d) = d isa PlanDocument && d.handed !== nothing ? (x[1] for x in d.handed if x[1] isa InvariantDoc) : ()
+    reads(d) = d isa PlanDocument && d.handed !== nothing ? (x.source for x in d.handed if x.source isa InvariantDoc) : ()
     for op in ops
         op isa PlannedOperator && append!(invs, reads(op.rhs))
     end

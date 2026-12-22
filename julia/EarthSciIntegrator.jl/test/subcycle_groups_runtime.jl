@@ -248,7 +248,7 @@ end
     store.spans[1] = full
     try
         SG.fill_handed!(U, reader, blocks, group.cells, 1:1)
-        slots = only(reader.handed)[3]
+        slots = only(reader.handed).slots
         @test isnan(U[slots[1]])
         @test U[slots[2]] == full[1][2]
     finally
