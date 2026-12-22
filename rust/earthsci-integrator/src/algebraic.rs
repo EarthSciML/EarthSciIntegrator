@@ -1595,6 +1595,36 @@ fn same_bits(a: &[f64], b: &[f64]) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
 }
 
+/// Keep the smallest distinct eligible lengths in increasing order.
+fn keep_breakpoint(lengths: &mut Vec<f64>, length: f64, limit: usize) {
+    if let Err(i) = lengths.binary_search_by(|x| x.total_cmp(&length)) {
+        if i < limit {
+            if lengths.len() == limit {
+                lengths.pop();
+            }
+            lengths.insert(i, length);
+        }
+    }
+}
+
+#[cfg(test)]
+mod breakpoint_tests {
+    use super::keep_breakpoint;
+
+    #[test]
+    fn keeps_only_the_first_eleven_distinct_breakpoints() {
+        let mut lengths = Vec::new();
+        for i in (1..=20).rev().chain(1..=20) {
+            keep_breakpoint(&mut lengths, f64::from(i) / 32.0, 11);
+            assert!(lengths.len() <= 11);
+        }
+        assert_eq!(
+            lengths,
+            (1..=11).map(|i| f64::from(i) / 32.0).collect::<Vec<_>>()
+        );
+    }
+}
+
 /// The last whole-domain evaluation of a solve invocation (spec/methods.md
 /// §15.10, D245): the unknowns and parameters it was made at, and what it
 /// gave, `G`, the frozen observeds or both.
@@ -2627,15 +2657,17 @@ fn attempt<T: Scalar>(
                 };
                 prepare(&mut s);
                 // Each group's step length (D172): the first of 1, 1/2, …,
-                // 2^-10 that decreases its own merit, else 2^-10.
+                // 2^-10 that decreases its own merit, else the first of the
+                // step's breakpoints that does (D271), else 2^-10.
                 let mut alpha = vec![1.0; ng];
-                // D256: per element, the iterate of the last trial that
-                // evaluated it, with its unscaled and scaled G.
+                // D256: per element, the retained trial's iterate and its
+                // unscaled and scaled G.
                 let mut seen = if blockwise {
                     (vec![f64::NAN; nz], vec![0.0; nz], vec![0.0; nz])
                 } else {
                     (Vec::new(), Vec::new(), Vec::new())
                 };
+                let mut minimum_eval = None;
                 if m.backtracking {
                     let half_sq = |v: &[f64]| -> Vec<f64> {
                         let mut out = vec![0.0; ng];
@@ -2645,10 +2677,63 @@ fn attempt<T: Scalar>(
                         out.iter().map(|x| 0.5 * x).collect()
                     };
                     let phi = half_sq(&rr);
+                    // Only independent blocks can keep their residuals from
+                    // different trials. Keep the original ladder's residual
+                    // until a later trial is accepted.
+                    let mut evaluate_trial =
+                        |ev: &mut Evals,
+                         zt: &[f64],
+                         deciding: &[bool],
+                         done: &mut [bool],
+                         alpha: &mut [f64],
+                         length: &dyn Fn(usize) -> f64,
+                         original: bool| {
+                            let mut remember = |i: usize, raw: f64, scaled: f64| {
+                                seen.0[i] = zt[i];
+                                seen.1[i] = raw;
+                                seen.2[i] = scaled;
+                            };
+                            let (gt, raw) = if blockwise {
+                                let raw = g_at(ev, zt, &|b| deciding[b]);
+                                let mut gt = g.clone();
+                                for i in 0..nz {
+                                    if deciding[grp[i]] {
+                                        gt[i] = raw[i] * d[i];
+                                        if original {
+                                            remember(i, raw[i], gt[i]);
+                                        }
+                                    }
+                                }
+                                (gt, raw)
+                            } else {
+                                // Save the original minimum only when a later
+                                // trial would replace it in the whole-domain cache.
+                                if !original && minimum_eval.is_none() && ev.at(zt, p).is_none() {
+                                    minimum_eval = ev.last.take();
+                                }
+                                (gs(ev, zt, p), Vec::new())
+                            };
+                            let pt = half_sq(&reform(zt, &gt, l, h));
+                            for k in 0..ng {
+                                if !deciding[k] {
+                                    continue;
+                                }
+                                let a = length(k);
+                                if pt[k] <= (1.0 - 1e-4 * a) * phi[k] {
+                                    alpha[k] = a;
+                                    done[k] = true;
+                                    if blockwise && !original {
+                                        for &i in &bl.blocks[k] {
+                                            remember(i, raw[i], gt[i]);
+                                        }
+                                    }
+                                }
+                            }
+                        };
                     // D256: a block that has converged takes no trial.
                     let mut done: Vec<bool> = on.iter().map(|&o| !o).collect();
                     let mut shifted = None;
-                    const TRIALS: i32 = 11;
+                    const TRIALS: usize = 11;
                     for j in 0..2 * TRIALS {
                         if j == TRIALS {
                             let mut retry = false;
@@ -2685,38 +2770,23 @@ fn attempt<T: Scalar>(
                             }
                         }
                         let step = shifted.as_deref().unwrap_or(&s);
-                        let aj = 2f64.powi(-(j % TRIALS));
+                        let aj = 2f64.powi(-((j % TRIALS) as i32));
                         let zt: Vec<f64> = (0..nz)
                             .map(|i| {
                                 let ai = if done[grp[i]] { alpha[grp[i]] } else { aj };
                                 trial(i, ai * step[i])
                             })
                             .collect();
-                        let pt = if blockwise {
-                            // The trial at the blocks still deciding; each
-                            // block's values at its last trial are kept for
-                            // the iterate it takes.
-                            let undecided: Vec<bool> = done.iter().map(|&x| !x).collect();
-                            let raw = g_at(ev, &zt, &|b| undecided[b]);
-                            let mut gt = g.clone();
-                            for i in 0..nz {
-                                if undecided[grp[i]] {
-                                    gt[i] = raw[i] * d[i];
-                                    seen.0[i] = zt[i];
-                                    seen.1[i] = raw[i];
-                                    seen.2[i] = gt[i];
-                                }
-                            }
-                            half_sq(&reform(&zt, &gt, l, h))
-                        } else {
-                            half_sq(&reform(&zt, &gs(ev, &zt, p), l, h))
-                        };
-                        for k in 0..ng {
-                            if !done[k] && pt[k] <= (1.0 - 1e-4 * aj) * phi[k] {
-                                alpha[k] = aj;
-                                done[k] = true;
-                            }
-                        }
+                        let undecided: Vec<bool> = done.iter().map(|&x| !x).collect();
+                        evaluate_trial(
+                            ev,
+                            &zt,
+                            &undecided,
+                            &mut done,
+                            &mut alpha,
+                            &|_| aj,
+                            j < TRIALS,
+                        );
                         if done.iter().all(|&x| x) {
                             break;
                         }
@@ -2728,18 +2798,78 @@ fn attempt<T: Scalar>(
                             }
                         }
                     }
-                    for k in 0..ng {
-                        if !done[k] {
-                            alpha[k] = 2f64.powi(-10);
+                    // D271: a group the ladder left undecided tries the
+                    // breakpoints of its projected path Π(z + α s): the
+                    // lengths α in (2^-10, 1) at which a free unknown
+                    // reaches its bound along s, nearest first, at most
+                    // TRIALS of them, each by the ladder's test. The path's
+                    // merit has a kink at each and can fall there although
+                    // its slope at 0 is flat (a valley whose root is on a
+                    // face). A group the ladder decided takes no trial, so
+                    // its iterates are unchanged.
+                    if done.contains(&false) {
+                        let smallest = 2f64.powi(-((TRIALS - 1) as i32));
+                        let mut breaks: Vec<Vec<f64>> = vec![Vec::new(); ng];
+                        for i in 0..nz {
+                            if done[grp[i]] || held[i] || s[i] == 0.0 {
+                                continue;
+                            }
+                            let t = if s[i] > 0.0 {
+                                (h[i] - z[i]) / s[i]
+                            } else {
+                                (l[i] - z[i]) / s[i]
+                            };
+                            if t > smallest && t < 1.0 {
+                                keep_breakpoint(&mut breaks[grp[i]], t, TRIALS);
+                            }
+                        }
+                        for j in 0..TRIALS {
+                            let trying: Vec<bool> =
+                                (0..ng).map(|k| !done[k] && j < breaks[k].len()).collect();
+                            if !trying.contains(&true) {
+                                break;
+                            }
+                            let zt: Vec<f64> = (0..nz)
+                                .map(|i| {
+                                    let k = grp[i];
+                                    let ai = if done[k] {
+                                        alpha[k]
+                                    } else if trying[k] {
+                                        breaks[k][j]
+                                    } else {
+                                        0.0
+                                    };
+                                    trial(i, ai * s[i])
+                                })
+                                .collect();
+                            evaluate_trial(
+                                ev,
+                                &zt,
+                                &trying,
+                                &mut done,
+                                &mut alpha,
+                                &|k| breaks[k][j],
+                                false,
+                            );
+                        }
+                        for k in 0..ng {
+                            if !done[k] {
+                                alpha[k] = smallest;
+                            }
                         }
                     }
                 }
                 z = (0..nz).map(|i| trial(i, alpha[grp[i]] * s[i])).collect();
+                if let Some(saved) = minimum_eval {
+                    if same_bits(&saved.z, &z) && ev.at(&z, p).is_none() {
+                        ev.last = Some(saved);
+                    }
+                }
                 let nb_prev = if blockwise { gmax(&rr) } else { Vec::new() };
                 if blockwise {
-                    // D256: a block's G at its new iterate is its last
-                    // trial's when that trial was at the iterate (D245);
-                    // the others are evaluated together.
+                    // D256: reuse each block's retained G when the trial
+                    // was at the new iterate (D245). Evaluate the others
+                    // together.
                     let mut taken = vec![false; ng];
                     for (b, t) in taken.iter_mut().enumerate() {
                         *t = on[b]

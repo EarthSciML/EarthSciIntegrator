@@ -44,8 +44,87 @@ function _run_case(fixture, case)
 end
 
 _end(run, pp, v) = run.outputs[end][2][AR.layout_dofs(pp, [v])]
+
+# D271's pinned iterates, the same in the Rust runtime's tests.
+const VALLEY_ITERATIONS = 6
+const VALLEY_B_BITS = 0x3fdff7d0f16c2e08
+const TRIPLE_ITERATIONS = 5
+const TRIPLE_BITS = UInt64[0, 0, 0x3fd6666666666aa0]
 _solve_record(run) = only(r for r in run.tape.records if r isa AR.SolveRecord)
 
+
+struct RecordedBreakpointOperator{F, J} <: AR.AbstractOperator
+    residual::F
+    jacobian::J
+    calls::Vector{Tuple{Vector{Float64}, Float64}}
+end
+RecordedBreakpointOperator(f, j) = RecordedBreakpointOperator(f, j, Tuple{Vector{Float64}, Float64}[])
+
+function AR.rhs!(op::RecordedBreakpointOperator, out, z, p, t)
+    push!(op.calls, (copy(z), t))
+    out .+= op.residual(z, t)
+    return nothing
+end
+
+function AR.jac!(op::RecordedBreakpointOperator, out, z, p, t)
+    for (i, j, v) in op.jacobian(z, t)
+        AR.addentry!(out, i, j, v)
+    end
+    return nothing
+end
+
+@testset "projected breakpoint trials" begin
+    function attempt(op, z, lower, upper, blocks; newton = Dict(), maxiter = 50, time = 0.0)
+        n = length(z)
+        info = AR.AlgebraicInfo(
+            collect(1:n), fill("z", n), Any[(:const, v) for v in lower], Any[(:const, v) for v in upper],
+            nothing, blocks, nothing, Dict("z" => [n]), Any[], Any[], nothing, nothing, true
+        )
+        method = AR.SolveMethod(
+            Dict(
+                "newton" => newton, "linsolve" => Dict("block_lu" => Dict()), "step_scope" => "block",
+                "linesearch" => "backtracking", "converged" => Dict("residual" => 1.0e-12), "maxiter" => maxiter
+            ), "breakpoints"
+        )
+        return AR.solve_attempt([op], info, z, z, Float64[], time, method, lower, upper, 1.0)
+    end
+
+    @testset "rejected breakpoint keeps the invocation time and minimum residual" begin
+        # The Newton step points toward the lower bound, but the curvature
+        # rejects the whole ladder and the breakpoint at that bound.
+        op = RecordedBreakpointOperator(
+            (z, t) -> [t / 8 + (z[1] - 0.5) + 4096 * (z[1] - 0.5)^2],
+            (z, t) -> [(1, 1, 1 + 8192 * (z[1] - 0.5))]
+        )
+        z, ok, n = attempt(op, [0.5], [0.4], [1.0], [[1]]; time = 2.0, maxiter = 1)
+        @test !ok && n == 1
+        @test z == [0.5 - 0.25 / 1024]
+        @test first(op.calls[end]) == [0.4]
+        @test all(call -> last(call) == 2.0, op.calls)
+        @test count(call -> first(call) == z, op.calls) == 1
+    end
+
+    @testset "independent ladder and valley blocks match standalone solves" begin
+        function valley(z, t)
+            v = 0.5 - (0.3 * z[1] + z[2])
+            return [4.62 * v - 0.3 - 0.001 * z[1], v - 0.001 * z[2]]
+        end
+        valley_jac(z, t) = [(1, 1, -4.62 * 0.3 - 0.001), (1, 2, -4.62), (2, 1, -0.3), (2, 2, -1.001)]
+        ladder(z, t) = [0.75 - z[end]]
+        ladder_jac(z, t) = [(length(z), length(z), -1.0)]
+        combined = RecordedBreakpointOperator((z, t) -> vcat(valley(z, t), ladder(z, t)), (z, t) -> vcat(valley_jac(z, t), ladder_jac(z, t)))
+        function solve(op, blocks, n)
+            return attempt(op, fill(0.1, n), zeros(n), ones(n), blocks; newton = Dict("shift" => 1.0))
+        end
+        a, oka, na = solve(RecordedBreakpointOperator(valley, valley_jac), [[1, 2]], 2)
+        b, okb, nb = solve(RecordedBreakpointOperator(ladder, ladder_jac), [[1]], 1)
+        z, ok, n = solve(combined, [[1, 2], [3]], 3)
+        @test oka && okb && ok
+        @test reinterpret(UInt64, z) == reinterpret(UInt64, vcat(a, b))
+        @test na == VALLEY_ITERATIONS
+        @test n == max(na, nb)
+    end
+end
 
 """Run the fixture's checked plan with its run config's `adjoint`."""
 function _adjoint_run(fixture, case)
@@ -1029,6 +1108,82 @@ end
             @test rec.iterations <= 12
             @test all(abs.(_end(run, pp, "Box.z") .- [0.0, 0.0, 0.35]) .<= 1.0e-12)
         end
+        # D271: a search the halving ladder decides takes no breakpoint
+        # trial, so its iterates are those it took before the breakpoints,
+        # bit for bit (the values are pinned from the runtime before D271,
+        # as the Rust runtime's test pins them).
+        run, pp = triple(Dict{String, Any}("shift" => 1.0))
+        @test reinterpret.(UInt64, _end(run, pp, "Box.z")) == TRIPLE_BITS
+        @test _solve_record(run).iterations == TRIPLE_ITERATIONS
+    end
+    # D271's valley, a toy of a MOSAIC MESA cell rich in sulfate: two salts a
+    # (letovicite) and b (ammonium bisulfate) in [0, 1] whose rates depend
+    # almost only on one combination of them, g_i = α_i (0.5 - (0.3 a + b)) -
+    # K_i - 1e-3 z_i with α = (4.62, 1) and K = (0.3, 0). The shifted Newton
+    # step runs along the near-null direction, on which the merit is flat;
+    # the root, a = 0 and b = 0.5 / 1.001, is on the face where a is absent.
+    # The halving ladder alone creeps at the forced 2^-10 and does not
+    # converge in 50 iterations; the breakpoint where a reaches 0 crosses the
+    # valley at once. The iterates are pinned bit for bit, as the Rust
+    # runtime's test pins them.
+    @testset "line search breakpoints cross a flat valley" begin
+        e(k) = Dict("op" => "index", "args" => ["z", k])
+        at(v) = Dict("op" => "index", "args" => [v, "i"])
+        u = Dict("op" => "+", "args" => [Dict("op" => "*", "args" => [0.3, e(1)]), e(2)])
+        g = Dict(
+            "op" => "-", "args" => [
+                Dict(
+                    "op" => "-", "args" => [
+                        Dict("op" => "*", "args" => [at("alpha"), Dict("op" => "-", "args" => [0.5, u])]),
+                        at("K"),
+                    ]
+                ),
+                Dict("op" => "*", "args" => [0.001, at("z")]),
+            ]
+        )
+        model = Dict(
+            "esm" => "2.1.0", "metadata" => Dict("name" => "valley", "description" => "D271: two salts with nearly proportional rates, the root on a face"),
+            "index_sets" => Dict("salt" => Dict("kind" => "interval", "size" => 2)),
+            "models" => Dict(
+                "Box" => Dict(
+                    "variables" => Dict(
+                        "z" => Dict("type" => "unknown", "shape" => ["salt"], "default" => 0.1, "lb" => 0.0, "ub" => 1.0),
+                        "K" => Dict("type" => "parameter", "shape" => ["salt"], "default" => [0.3, 0.0]),
+                        "alpha" => Dict("type" => "parameter", "shape" => ["salt"], "default" => [4.62, 1.0]),
+                    ),
+                    "equations" => [
+                        # The equation is -g ~ 0, so its residual 0 - (-g) is the rate g.
+                        Dict(
+                            "lhs" => Dict(
+                                "op" => "faq", "output_idx" => ["i"], "args" => [],
+                                "ranges" => Dict("i" => Dict("from" => "salt")), "expr" => Dict("op" => "-", "args" => [g])
+                            ), "rhs" => 0.0
+                        ),
+                    ]
+                )
+            ),
+            "solver" => Dict("time_span" => Dict("start" => 0, "end" => 1))
+        )
+        dir = mktempdir()
+        write(joinpath(dir, "model.esm"), JSON.json(model))
+        rc = JSON.parsefile(joinpath(PFIX, "adjoint_box", "newton.run.json"))
+        delete!(rc, "adjoint")
+        rc["schedule"]["method"] = Dict(
+            "newton" => Dict("shift" => 1.0), "linesearch" => "backtracking", "converged" => Dict("residual" => 1.0e-12), "maxiter" => 50
+        )
+        write(joinpath(dir, "valley.run.json"), JSON.json(rc))
+        out = mktempdir()
+        AR.write_plan(AR.plan(joinpath(dir, "valley.run.json")), out)
+        run, pp = AR.build_plan_run(out)
+        AR.forward!(run; history = true)
+        @test run.retcode == "Success"
+        rec = _solve_record(run)
+        @test isempty(rec.recover)
+        @test rec.iterations == VALLEY_ITERATIONS
+        z = _end(run, pp, "Box.z")
+        @test z[1] == 0.0
+        @test abs(z[2] - 0.5 / 1.001) <= 1.0e-12
+        @test reinterpret(UInt64, z[2]) == VALLEY_B_BITS
     end
     # D235: on a nonsingular problem the shift changes the iterates but not
     # the solution beyond the tolerance; with inexact it is refused.

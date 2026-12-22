@@ -686,6 +686,246 @@ fn newton_shift_keeps_the_solution() {
     assert!(close(&a, &b, 1e-12), "{a:?} vs {b:?}");
 }
 
+/// D271's valley, a toy of a MOSAIC MESA cell rich in sulfate: two salts a
+/// (letovicite) and b (ammonium bisulfate) in [0, 1] whose rates depend
+/// almost only on one combination of them, g_i = α_i (0.5 − (0.3 a + b)) −
+/// K_i − 10⁻³ z_i with α = (4.62, 1) and K = (0.3, 0). The Jacobian's rows
+/// are nearly proportional, so the shifted Newton step runs along the
+/// near-null direction, on which the merit is flat; the root, a = 0 and
+/// b = 0.5 / 1.001, is on the face where a is absent. On the halving ladder
+/// alone the iteration creeps along the valley at the forced 2^-10 and does
+/// not converge in 50 iterations; the breakpoint where a reaches 0 crosses it
+/// at once.
+fn valley(name: &str, cells: &[bool]) -> Result<(ForwardRun<f64>, Dofs), Error> {
+    run_variant("adjoint_box", "newton", name, |model, cfg| {
+        let index = |v: &str, salt: Value| {
+            if cells.is_empty() {
+                json!({"op": "index", "args": [v, salt]})
+            } else {
+                json!({"op": "index", "args": [v, "c", salt]})
+            }
+        };
+        let e = |k: usize| index("z", json!(k));
+        let at = |v: &str| index(v, json!("i"));
+        let decay = if cells.is_empty() {
+            json!(0.001)
+        } else {
+            json!({"op": "index", "args": ["decay", "c"]})
+        };
+        let u = json!({"op": "+", "args": [{"op": "*", "args": [0.3, e(1)]}, e(2)]});
+        let g = json!({"op": "-", "args": [
+            {"op": "-", "args": [
+                {"op": "*", "args": [at("alpha"), {"op": "-", "args": [0.5, u]}]},
+                at("K")]},
+            {"op": "*", "args": [decay, at("z")]}]});
+        *model = json!({
+            "esm": "2.1.0",
+            "metadata": {"name": "valley", "description": "D271: two salts with nearly proportional rates, the root on a face"},
+            "index_sets": {"salt": {"kind": "interval", "size": 2}},
+            "models": {"Box": {
+                "variables": {
+                    "z": {"type": "unknown", "shape": ["salt"], "default": 0.1, "lb": 0.0, "ub": 1.0},
+                    "K": {"type": "parameter", "shape": ["salt"], "default": [0.3, 0.0]},
+                    "alpha": {"type": "parameter", "shape": ["salt"], "default": [4.62, 1.0]}
+                },
+                "equations": [
+                    // The equation is -g ~ 0, so its residual 0 - (-g) is the rate g.
+                    {"lhs": {"op": "faq", "output_idx": ["i"], "args": [],
+                        "ranges": {"i": {"from": "salt"}},
+                        "expr": {"op": "-", "args": [g]}}, "rhs": 0.0}
+                ]
+            }},
+            "solver": {"time_span": {"start": 0, "end": 1}}
+        });
+        cfg.as_object_mut().unwrap().remove("adjoint");
+        cfg["schedule"]["method"] = json!({
+            "newton": {"shift": 1.0}, "linesearch": "backtracking",
+            "converged": {"residual": 1e-12}, "maxiter": 50
+        });
+        if !cells.is_empty() {
+            model["index_sets"]["cell"] = json!({"kind": "interval", "size": cells.len()});
+            let b = &mut model["models"]["Box"];
+            for v in ["z", "K", "alpha"] {
+                b["variables"][v]["shape"] = json!(["cell", "salt"]);
+            }
+            // The other cell has two linear residuals and takes ladder steps.
+            b["variables"]["K"]["default"] = json!(cells
+                .iter()
+                .map(|&valley| if valley { [0.3, 0.0] } else { [-0.25, -0.75] })
+                .collect::<Vec<_>>());
+            b["variables"]["alpha"]["default"] = json!(cells
+                .iter()
+                .map(|&valley| if valley { [4.62, 1.0] } else { [0.0, 0.0] })
+                .collect::<Vec<_>>());
+            b["variables"]["decay"] = json!({"type": "parameter", "shape": ["cell"],
+                "default": cells.iter().map(|&valley| if valley { 0.001 } else { 1.0 }).collect::<Vec<_>>()});
+            let eq = &mut b["equations"][0]["lhs"];
+            eq["output_idx"] = json!(["c", "i"]);
+            eq["ranges"]["c"] = json!({"from": "cell"});
+            cfg["axes"] = json!({"horizontal": ["cell"]});
+            cfg["schedule"]["method"]["step_scope"] = json!("block");
+        }
+    })
+}
+
+/// D271: a search the halving ladder leaves undecided tries the step's
+/// breakpoints, and the one where letovicite reaches its face is taken. The
+/// iterates are pinned bit for bit, as the Julia runtime's test pins them.
+#[test]
+fn line_search_breakpoints_cross_a_flat_valley() {
+    let (run, lp) = valley("valley", &[]).unwrap_or_else(|e| panic!("{e}"));
+    let TapeRecord::Solve {
+        iterations,
+        recover,
+        ..
+    } = solve_record(&run.tape)
+    else {
+        unreachable!()
+    };
+    assert!(recover.is_empty());
+    let z = at_end(&run, &lp, "Box.z");
+    assert_eq!(z[0], 0.0);
+    assert!((z[1] - 0.5 / 1.001).abs() <= 1e-12, "{z:?}");
+    assert_eq!(
+        (*iterations, z[1].to_bits()),
+        (VALLEY_ITERATIONS, VALLEY_B_BITS),
+        "{:e}",
+        z[1]
+    );
+}
+
+#[test]
+fn line_search_breakpoints_preserve_ladder_blocks() {
+    let (mixed, dofs) = valley("valley_mixed_blocks", &[true, false]).unwrap();
+    let mixed_z = at_end(&mixed, &dofs, "Box.z");
+    let mut iterations = 0;
+    for (cell, (name, is_valley)) in [("valley_only", true), ("ladder_only", false)]
+        .into_iter()
+        .enumerate()
+    {
+        let (single, dofs) = valley(name, &[is_valley]).unwrap();
+        let z = at_end(&single, &dofs, "Box.z");
+        for salt in 0..2 {
+            assert_eq!(mixed_z[cell + 2 * salt].to_bits(), z[salt].to_bits());
+        }
+        let TapeRecord::Solve { iterations: n, .. } = solve_record(&single.tape) else {
+            unreachable!()
+        };
+        iterations = iterations.max(*n);
+    }
+    let TapeRecord::Solve { iterations: n, .. } = solve_record(&mixed.tape) else {
+        unreachable!()
+    };
+    assert_eq!(*n, iterations);
+}
+
+#[test]
+fn line_search_reuses_the_minimum_after_a_rejected_breakpoint() {
+    use earthsci_integrator::algebraic::{AlgebraicInfo, Bound, SolveMethod};
+    use earthsci_integrator::operator::{MatrixStorage, Operator, Structure};
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Default)]
+    struct CurvedResidual(Mutex<Vec<f64>>);
+    impl Operator<f64> for CurvedResidual {
+        fn name(&self) -> &str {
+            "curved"
+        }
+        fn structure(&self) -> Structure {
+            Structure::Dense
+        }
+        fn depends_on_t(&self) -> bool {
+            false
+        }
+        fn linear_in_u(&self) -> bool {
+            false
+        }
+        fn writes(&self) -> Vec<usize> {
+            vec![0]
+        }
+        fn rhs(&self, out: &mut [f64], u: &[f64], _: &[f64], _: f64) {
+            self.0.lock().unwrap().push(u[0]);
+            let x = u[0] - 0.5;
+            out[0] += 0.25 + x + 4096.0 * x * x;
+        }
+        fn jac(&self, out: &mut MatrixStorage<f64>, u: &[f64], _: &[f64], _: f64) {
+            out.add(0, 0, 1.0 + 8192.0 * (u[0] - 0.5));
+        }
+        fn jvp_u(&self, _: &mut [f64], _: &[f64], _: &[f64], _: f64, _: &[f64]) {
+            unreachable!()
+        }
+        fn vjp_u(&self, _: &mut [f64], _: &[f64], _: &[f64], _: f64, _: &[f64]) {
+            unreachable!()
+        }
+    }
+
+    let op = Arc::new(CurvedResidual::default());
+    let info = AlgebraicInfo {
+        dofs: vec![0],
+        names: vec!["z".into()],
+        lower: vec![Some(Bound::Const(0.4))],
+        upper: vec![Some(Bound::Const(1.0))],
+        frozen: None,
+        blocks: None,
+        doc: None,
+        extents: BTreeMap::new(),
+        vjp: vec![],
+        fvjp: vec![],
+        relax_cells: None,
+        block_cells: None,
+        elems: None,
+    };
+    let m = SolveMethod::from_json(
+        &json!({"newton": {}, "linesearch": "backtracking", "maxiter": 1}),
+        "curved",
+    )
+    .unwrap();
+    let u = [0.5];
+    let ops: [Arc<dyn Operator<f64>>; 1] = [op.clone()];
+    let r = Residual {
+        ops: &ops,
+        dofs: &info.dofs,
+        u: &u,
+        t: 0.0,
+        team: None,
+    };
+    let result = run_solve(&r, &info, &[], &[], &m, &u, &u, "curved").unwrap();
+    let minimum = 0.5 - 0.25 / 1024.0;
+    assert!(!result.ok);
+    assert_eq!(result.z, [minimum]);
+    let calls = op.0.lock().unwrap();
+    assert_eq!(calls.last(), Some(&0.4));
+    assert_eq!(calls.iter().filter(|&&z| z == minimum).count(), 1);
+}
+
+const VALLEY_ITERATIONS: usize = 6;
+const VALLEY_B_BITS: u64 = 4602669820971593224;
+
+/// D271: a search the halving ladder decides takes no breakpoint trial, so
+/// its iterates are those it took before the breakpoints, bit for bit (the
+/// values are pinned from the runtime before D271).
+#[test]
+fn line_search_satisfied_by_the_ladder_is_unchanged() {
+    let (run, lp) =
+        degenerate_triple("degenerate_triple_unchanged", json!({"shift": 1.0})).unwrap();
+    let z: Vec<u64> = at_end(&run, &lp, "Box.z")
+        .iter()
+        .map(|x| x.to_bits())
+        .collect();
+    let TapeRecord::Solve { iterations, .. } = solve_record(&run.tape) else {
+        unreachable!()
+    };
+    assert_eq!(
+        (*iterations, z),
+        (TRIPLE_ITERATIONS, TRIPLE_BITS.to_vec()),
+        "{:?}",
+        at_end(&run, &lp, "Box.z")
+    );
+}
+
+const TRIPLE_ITERATIONS: usize = 5;
+const TRIPLE_BITS: [u64; 3] = [0, 0, 4599976659396225696];
+
 #[test]
 fn newton_shift_with_inexact_is_refused() {
     let config = variant_config(
