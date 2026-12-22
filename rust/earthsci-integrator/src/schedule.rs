@@ -6026,7 +6026,9 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                         if has_array_parameters(&self.problem.param_names)
                             && !crate::planned::ParamScope::has_binding_buffers(p) =>
                     {
-                        Some(crate::planned::ParamScope::enter_with_binding_buffers(p, true))
+                        Some(crate::planned::ParamScope::enter_with_binding_buffers(
+                            p, true,
+                        ))
                     }
                     _ => None,
                 };

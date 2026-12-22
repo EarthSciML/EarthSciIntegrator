@@ -875,7 +875,10 @@ fn gridded_field_cannot_also_be_a_host_array() {
     let err = load_plan_with_array_inputs::<f64, _>(&fixture, &data, ["Box.s"])
         .err()
         .expect("the same field cannot be bound through p and the host setter");
-    assert!(err.to_string().contains("field Box.s is held in p"), "{err}");
+    assert!(
+        err.to_string().contains("field Box.s is held in p"),
+        "{err}"
+    );
 }
 
 #[test]

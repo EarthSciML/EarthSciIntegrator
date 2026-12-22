@@ -175,8 +175,11 @@ impl ArraySlots {
                 let mut selected: BTreeSet<_> = names.intersection(declared).cloned().collect();
                 if !fields.is_empty() {
                     selected.extend(
-                        declared.iter()
-                            .filter(|name| fields.iter().any(|pat| crate::schedule::glob(pat, name)))
+                        declared
+                            .iter()
+                            .filter(|name| {
+                                fields.iter().any(|pat| crate::schedule::glob(pat, name))
+                            })
                             .cloned(),
                     );
                 }
@@ -8952,7 +8955,10 @@ mod tests {
             RuntimeArrayParameters::named(["M.a", "M.b", "M.S.c"])
         );
         assert_eq!(ArraySlots::None.with(&incr, &[]), ArraySlots::All);
-        assert_eq!(ArraySlots::None.with(&BTreeSet::new(), &[]), ArraySlots::None);
+        assert_eq!(
+            ArraySlots::None.with(&BTreeSet::new(), &[]),
+            ArraySlots::None
+        );
     }
 
     thread_local! {
