@@ -1104,8 +1104,11 @@ function with_background(l::LeafNode, u)
     # subcycle (D196) binds `u` itself: its groups run one after another and
     # nothing changes `u` during the invocation but its operators' calls,
     # which put back what they write ([`with_full_state`](@ref)), so the
-    # whole model state is not copied for each invocation.
-    ub = get(task_local_storage(), :esi_group_cells, nothing) === nothing ? copy(u) : u
+    # whole model state is not copied for each invocation. A group's leaf
+    # writes the state its group owns only after its run (D278).
+    tls = task_local_storage()
+    in_group = get(tls, :esi_group_cells, nothing) !== nothing || get(tls, :esi_group_owned, false)::Bool
+    ub = in_group ? u : copy(u)
     # Without IMEX parts each operator of the sum is rebound as it comes: an
     # `IdDict` keyed by the operators would hash each one, and hashing an
     # immutable operator walks every immutable it holds, its documents'
