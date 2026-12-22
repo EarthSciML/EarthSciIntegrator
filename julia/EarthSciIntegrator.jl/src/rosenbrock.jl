@@ -197,12 +197,13 @@ the pair and the step's index in the run, until the second run takes them.
 """
 struct TrialJacobians
     start::Float64
+    writes::Union{Nothing, Vector{Int}}  # mutable entries of the invocation's background
     trial::Bool
     leaves::Dict{String, Vector{Union{Nothing, JacAt}}}
     factors::Dict{String, Dict{Tuple{Int, Int}, Any}}
 end
-TrialJacobians(start::Float64, trial::Bool = false) =
-    TrialJacobians(start, trial, Dict{String, Vector{Union{Nothing, JacAt}}}(), Dict{String, Dict{Tuple{Int, Int}, Any}}())
+TrialJacobians(start::Float64, writes = nothing, trial::Bool = false) =
+    TrialJacobians(start, writes, trial, Dict{String, Vector{Union{Nothing, JacAt}}}(), Dict{String, Dict{Tuple{Int, Int}, Any}}())
 
 const _NEXT_PAIR = Threads.Atomic{Int}(0)
 
@@ -259,10 +260,10 @@ jacobian_reuse_mode(v) = v === false ? :off : v === true ? :start : v == "trial"
 const JAC_REUSE_STATS = (Threads.Atomic{Int}(0), Threads.Atomic{Int}(0))
 
 """`f()` with a fresh Jacobian cache from `start` unless `mode` is `:off` (a locate probe's trials, D219), the caller's restored after."""
-function with_trial_jacobians(f, mode::Symbol, start::Float64)
+function with_trial_jacobians(f, mode::Symbol, start::Float64, writes = nothing)
     mode === :off && return f()
     outer = get(task_local_storage(), :esi_jac_reuse, nothing)
-    task_local_storage(:esi_jac_reuse, TrialJacobians(start, mode === :trial))
+    task_local_storage(:esi_jac_reuse, TrialJacobians(start, writes, mode === :trial))
     try
         return f()
     finally

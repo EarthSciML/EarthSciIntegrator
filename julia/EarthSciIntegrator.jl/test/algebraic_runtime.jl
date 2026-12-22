@@ -592,8 +592,18 @@ end
                 (6, [8.986666666666666, 0.0, 9.933, 2.881127485005571], 6),
             )
             dir = mktempdir()
-            cp(joinpath(PFIX, "box_relax_group", "model.esm"), joinpath(dir, "model.esm"))
+            model = JSON.parsefile(joinpath(PFIX, "box_relax_group", "model.esm"))
             rc = JSON.parsefile(joinpath(PFIX, "box_relax_group", "grouped.run.json"))
+            if maxiter == 80
+                # A large state outside the solve makes a full copy visible.
+                rc["axes"] = Dict("horizontal" => ["cell", "salt"])
+                model["index_sets"]["extra"] = Dict("kind" => "interval", "size" => 1 << 14)
+                model["models"]["Extra"] = Dict(
+                    "variables" => Dict("x" => Dict("type" => "unknown", "shape" => ["extra"], "default" => 0.0)),
+                    "equations" => [Dict("lhs" => Dict("op" => "D", "args" => ["x"], "wrt" => "t"), "rhs" => 0.0)],
+                )
+            end
+            write(joinpath(dir, "model.esm"), JSON.json(model))
             rc["schedule"]["method"]["maxiter"] = maxiter
             maxiter == 80 || (rc["schedule"]["method"]["on_maxiter"] = "accept")
             path = joinpath(dir, "grouped.run.json")
@@ -612,6 +622,19 @@ end
             @test (o.ok, o.iterations) == (w.ok, w.iterations) == (true, iters)
             @test isapprox(o.z, want; atol = 1.0e-12)
             node.cells === nothing && continue
+            if maxiter == 80
+                # Several passes run only cell 2.
+                @test length(u) >= 1 << 14
+                start = copy(u)
+                task_local_storage(:esi_group_owned, true) do
+                    solve() = AR.run_solve(node.ops, node.info, u, run.p, 0.0, node.method, init, init, pp.prob.pnames; cells = node.cells)
+                    owned = solve()
+                    @test owned.z == o.z
+                    @test owned.iterations == o.iterations
+                    @test u == start
+                    @test (@allocated solve()) < sizeof(u)
+                end
+            end
             # An evaluation at a cell reads the model state at that cell's
             # elements only, and writes the values at that cell only, the
             # values of the evaluation at every cell.

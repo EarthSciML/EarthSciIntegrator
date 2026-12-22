@@ -104,6 +104,11 @@ end
 
 """Advance one schedule node, timing it during a profiled forward execution."""
 @inline function advance_node!(run, ctx, node, u, ta::Float64, tb::Float64)
+    GROUP_WRITE_CHECK[] && group_owned(ctx) && return _checked_group_advance!(run, ctx, node, u, ta, tb)
+    return _advance_node_profiled!(run, ctx, node, u, ta, tb)
+end
+
+@inline function _advance_node_profiled!(run, ctx, node, u, ta::Float64, tb::Float64)
     layout = _profile_context()
     layout === nothing && return advance!(run, ctx, node, u, ta, tb)
     return _profiled_advance!(layout, run, ctx, node, u, ta, tb)

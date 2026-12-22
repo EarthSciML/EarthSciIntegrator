@@ -313,7 +313,7 @@ using LinearAlgebra: I
         u, p = [2.0], [1.0e200, 3.0]
         own = E.rosenbrock_stages(m, ctx, u, p, 0.0, 0.5)
         @test all(isfinite, own.u1)
-        cache = E.TrialJacobians(0.0, true)
+        cache = E.TrialJacobians(0.0, nothing, true)
         cache.leaves["leaf"] = [E.JacAt(Float64[], u, 0.0, p, nothing, E.DenseJacobian(zeros(1, 1))), nothing]
         retaken = E.TRIAL_FACTOR_STATS[5][]
         got = task_local_storage(:esi_jac_reuse, cache) do

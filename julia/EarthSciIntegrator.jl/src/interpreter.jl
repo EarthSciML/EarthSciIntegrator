@@ -766,7 +766,7 @@ function advance!(run::Run, ctx::ExecCtx, node::LeafNode, u, ta::Float64, tb::Fl
         t, xi = run.pending_outputs[i]
         run.pending_outputs[i] = (t, _scatter(S, u, xi))
     end
-    return _scatter(S, u, x)
+    return place_targets(ctx, u, S.dofs, x)
 end
 
 function _advance!(
@@ -776,7 +776,7 @@ function _advance!(
     path = next_path!(ctx, node.id)
     nb = filter(b -> b.second !== :leaf, node.bindings)
     params = _params(run, ctx)
-    pinv = apply_bindings(params, nb, 0.0, tb - ta, ctx.Δmacro)
+    pinv = group_bound_params(ctx, node.id, params, nb, 0.0, tb - ta, ctx.Δmacro)
     stops = _stops(run, node, ta, tb, isroot)
     mode = ctx.mode
     end_value = needs_end_value(node, isroot)
@@ -804,17 +804,19 @@ function _advance!(
     end
     if mode isa ForwardMode
         cs = get!(() -> ControllerState(node.tab.controller), mode.controllers, node.id)
-        # D219: in a grouped trial that reuses Jacobians, the leaf's point
-        # outside its steps: its background and its unbound parameters.
-        # Schedule nodes return new states and replace parameter vectors
-        # when applying maps, increments or bindings.
+        step_params = length(nb) < length(node.bindings) && group_owned(ctx) ?
+            (h -> group_bound_params(ctx, node.id, params, node.bindings, h, tb - ta, ctx.Δmacro; step = true)) : nothing
         run_leaf() = _profile_in_leaf(node.id) do
-            leaf_forward(node, cs, u, pinv, ta, tb, path, ctx.Δmacro, stops; sample = ctx.sample, end_value)
+            leaf_forward(node, cs, u, pinv, ta, tb, path, ctx.Δmacro, stops; sample = ctx.sample, end_value, step_params)
         end
-        out = node.method isa RosenbrockMethod && haskey(task_local_storage(), :esi_jac_reuse) &&
-            task_local_storage(:esi_jac_reuse) !== nothing ?
-            task_local_storage(run_leaf, :esi_jac_leaf, (node.id, model, params)) :
+        # D219: take the background entries the trial can change before
+        # running the leaf. Parameter maps replace the unbound vector.
+        out = if node.method isa RosenbrockMethod && (jac = get(task_local_storage(), :esi_jac_reuse, nothing)) !== nothing
+            background = jac.writes === nothing ? model : model[jac.writes]
+            task_local_storage(run_leaf, :esi_jac_leaf, (node.id, background, params))
+        else
             run_leaf()
+        end
         push!(mode.tape, out.record)
         profile_count(node.id, :steps, out.record.accepted)
         profile_count(node.id, :rejected, out.record.rejected)
@@ -857,15 +859,18 @@ end
 function advance!(run::Run, ctx::ExecCtx, node::MapNode, u, ta::Float64, tb::Float64)
     path = next_path!(ctx, node.id)
     Δ = tb - ta
-    p = apply_bindings(_params(run, ctx), node.bindings, Δ, Δ, ctx.Δmacro)
+    p = group_bound_params(ctx, node.id, _params(run, ctx), node.bindings, Δ, Δ, ctx.Δmacro)
     mode = ctx.mode
     if mode isa ForwardMode
         t = max(ta, ctx.min_map_time)
         mask = Vector{Bool}(undef, mask_length(node.op, length(u)))
-        out = copy(u)               # entries the map does not write stay as they were
+        # Entries the map does not write stay as they were; a group's map
+        # writes into the state the group owns (D278).
+        writes_params = !isempty(param_writes(node.op))
+        # D146: both sets of targets read the pre-map state.
+        out = writes_params ? copy(u) : node_output(ctx, u)
         apply!(node.op, out, mask, u, p, t, Δ)
-        # D146: parameter targets, from the same pre-map state.
-        if !isempty(param_writes(node.op))
+        if writes_params
             pn = copy(_params(run, mode))
             apply_params!(node.op, pn, u, p, t, Δ)
             run.pcur = pn
