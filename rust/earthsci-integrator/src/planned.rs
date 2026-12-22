@@ -9467,6 +9467,7 @@ mod tests {
 
     #[test]
     fn split_jacobian_promotes_stage_held_nested_arrays() {
+        use crate::schedule::RunSpec;
         use earthsci_integrator_planner::astdiff::AstDiffBands;
         use earthsci_integrator_planner::{plan_in_memory, Options};
 
@@ -9530,6 +9531,23 @@ mod tests {
                 policy == "hold",
                 "{policy}"
             );
+            if policy != "hold" {
+                continue;
+            }
+            // D277 leaves this whole-domain case on #182's slots, and the run
+            // with them is the same at one thread and at three (D270).
+            let mut ends = Vec::new();
+            for threads in [1, 3] {
+                let loaded = load_plan_files::<f64>(&files).unwrap();
+                let spec =
+                    RunSpec::with_problem(loaded.problem, &loaded.run_config, loaded.tspan, None)
+                        .unwrap();
+                spec.set_threads(threads);
+                let run = spec.forward(&spec.u0(), &spec.problem.p).unwrap();
+                let end = &run.outputs.last().unwrap().1;
+                ends.push(end.iter().map(|x| x.to_bits()).collect::<Vec<_>>());
+            }
+            assert_eq!(ends[0], ends[1], "the held slots at three threads");
         }
     }
 
