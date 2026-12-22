@@ -112,7 +112,7 @@ fn public_residual_literal_matches_scheduled_solve() {
     let r = Residual {
         ops: &solve.ops,
         dofs: &solve.info.dofs,
-        u: &u,
+        u: (&u).into(),
         t: spec.tspan.0,
         team: None,
     };
@@ -885,7 +885,7 @@ fn line_search_reuses_the_minimum_after_a_rejected_breakpoint() {
     let r = Residual {
         ops: &ops,
         dofs: &info.dofs,
-        u: &u,
+        u: (&u[..]).into(),
         t: 0.0,
         team: None,
     };
@@ -998,7 +998,7 @@ fn ptc_dt_min_crosses_a_plateau() {
     let residual = Residual {
         ops: &solve.ops,
         dofs: &solve.info.dofs,
-        u: &u0,
+        u: (&u0).into(),
         t: 0.0,
         team: None,
     };
@@ -1207,7 +1207,7 @@ fn relax_at_cells_and_whole(spec: &RunSpec<f64>) -> (Vec<f64>, usize, bool) {
     let r = Residual {
         ops: &s.ops,
         dofs: &s.info.dofs,
-        u: &u0,
+        u: (&u0).into(),
         t: 0.0,
         team: None,
     };
@@ -1480,7 +1480,7 @@ fn node_dot(
     wrt_p: &[bool],
 ) -> f64 {
     let mut seed = 0x9e37_79b9_7f4a_7c15u64;
-    let n = r.u.len();
+    let n = r.state_f64(z).len();
     let du: Vec<f64> = (0..n).map(|_| rnd(&mut seed)).collect();
     let dp: Vec<f64> = wrt_p
         .iter()
@@ -1572,7 +1572,7 @@ fn solve_adjoint_toys() {
         let r = Residual {
             ops: &s.ops,
             dofs: &s.info.dofs,
-            u: &u0,
+            u: (&u0).into(),
             t: *t,
             team: None,
         };
@@ -1693,7 +1693,7 @@ fn dae_adjoint_robertson() {
         let r = Residual {
             ops: &d.ops,
             dofs: &d.info.dofs,
-            u: &u0,
+            u: (&u0).into(),
             t: 0.0,
             team: None,
         };
@@ -1814,9 +1814,10 @@ impl earthsci_integrator::algebraic::RelaxCells for CountingCells {
         t: f64,
         cells: &[usize],
         vals: &mut [Vec<f64>],
+        held: Option<&earthsci_integrator::algebraic::HeldElements>,
     ) -> Result<(), String> {
         bump(&self.n.cells_frozen);
-        self.inner.frozen(x, p, t, cells, vals)
+        self.inner.frozen(x, p, t, cells, vals, held)
     }
     fn gives_residual(&self) -> bool {
         self.inner.gives_residual()
@@ -1829,13 +1830,14 @@ impl earthsci_integrator::algebraic::RelaxCells for CountingCells {
         cells: &[usize],
         g: &mut [f64],
         vals: &mut [Vec<f64>],
+        held: Option<&earthsci_integrator::algebraic::HeldElements>,
     ) -> Result<(), String> {
         if self.inner.gives_residual() {
             bump(&self.n.cells_both);
-            return self.inner.both(x, p, t, cells, g, vals);
+            return self.inner.both(x, p, t, cells, g, vals, held);
         }
         // Through the counted calls.
-        self.frozen(x, p, t, cells, vals)?;
+        self.frozen(x, p, t, cells, vals, held)?;
         self.residual(x, p, t, cells, g);
         Ok(())
     }
@@ -1873,7 +1875,7 @@ fn counted_solve(
     let r = Residual {
         ops: &s.ops,
         dofs: &s.info.dofs,
-        u: &u0,
+        u: (&u0).into(),
         t: 0.0,
         team: None,
     };
@@ -2139,7 +2141,7 @@ fn section_blocks_converge_on_their_own() {
             let r = Residual {
                 ops: &s.ops,
                 dofs: &s.info.dofs,
-                u: &u0,
+                u: (&u0).into(),
                 t: 0.0,
                 team: None,
             };

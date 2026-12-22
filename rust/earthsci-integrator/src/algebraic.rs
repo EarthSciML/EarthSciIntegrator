@@ -132,6 +132,30 @@ pub trait FrozenEval: Send + Sync {
         let _ = dofs;
         Ok((self.values(x, p, t)?, None))
     }
+    /// Inside a cell scope where these documents are evaluated at the
+    /// scope's cells: the elements of each frozen observed an evaluation
+    /// gives there. `None` where an evaluation gives every element.
+    fn held_elements(&self) -> Option<Arc<HeldElements>> {
+        None
+    }
+    /// The frozen observeds at the elements `held`
+    /// ([`held_elements`](Self::held_elements)) and at the model state read
+    /// through `x`, with `G` at the model DOFs `residual` when they are
+    /// given and the frozen residual document gives it, as
+    /// [`values_with_residual`](Self::values_with_residual) gives them: bit
+    /// for bit the elements of the whole-domain values, with nothing the
+    /// length of the domain formed.
+    fn values_held(
+        &self,
+        held: &HeldElements,
+        x: &dyn Fn(usize) -> f64,
+        residual: Option<&[usize]>,
+        p: &[f64],
+        t: f64,
+    ) -> Result<ValuesWithResidual, String> {
+        let _ = (held, x, residual, p, t);
+        Err("the frozen documents have no evaluation at a group's elements".into())
+    }
     /// The evaluation of a `relax` node's residual (the operator `residual`,
     /// as [`crate::operator::Operator::as_any`] gives it) and of these
     /// frozen observeds at some of the cells of the index sets `sets`
@@ -151,6 +175,63 @@ pub trait FrozenEval: Send + Sync {
     }
 }
 
+/// The elements of each frozen observed that a solve in a subcycle's group
+/// holds: those at the group's cells. The solve keeps its frozen observeds
+/// at these only, in this order, so what it holds has the size of the group
+/// and not of the domain (spec/methods.md §18.5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeldElements {
+    /// The scope's cells these are the elements of.
+    pub cells: Arc<[i32]>,
+    /// Each frozen observed's number of elements over the whole domain.
+    pub sizes: Vec<usize>,
+    /// Per frozen observed, the elements held, ascending.
+    pub elements: Vec<Vec<usize>>,
+}
+
+impl HeldElements {
+    /// Where the element `e` of the frozen observed `k` is held.
+    pub(crate) fn position(&self, k: usize, e: usize) -> Option<usize> {
+        self.elements[k].binary_search(&e).ok()
+    }
+}
+
+/// The frozen observeds a solve holds, by name and element: every element,
+/// or those [`HeldElements`] lists.
+struct FrozenValues<'a> {
+    names: &'a [String],
+    vals: &'a [Vec<f64>],
+    held: Option<&'a HeldElements>,
+}
+
+impl FrozenValues<'_> {
+    fn find(&self, name: &str) -> Option<usize> {
+        self.names.iter().position(|n| n == name)
+    }
+
+    /// The number of elements of the observed `k` over the whole domain.
+    fn size(&self, k: usize) -> usize {
+        self.held.map_or(self.vals[k].len(), |h| h.sizes[k])
+    }
+
+    /// Its element `e`, or its only one.
+    fn at(&self, k: usize, e: usize) -> f64 {
+        let e = if self.size(k) == 1 { 0 } else { e };
+        match self.held {
+            None => self.vals[k][e],
+            Some(h) => {
+                let at = h.position(k, e).unwrap_or_else(|| {
+                    panic!(
+                        "element {e} of the frozen observed {} is outside the solve's group",
+                        self.names[k]
+                    )
+                });
+                self.vals[k][at]
+            }
+        }
+    }
+}
+
 /// A `relax` node's residual and frozen observeds evaluated at a list of
 /// cells (spec/methods.md §15.9, D190): each value at an unknown on a listed
 /// cell equal bit for bit to the whole-domain evaluation's. A pass evaluates
@@ -166,8 +247,10 @@ pub trait RelaxCells: Send + Sync {
     /// operator does.
     fn residual(&self, x: &[f64], p: &[f64], t: f64, cells: &[usize], g: &mut [f64]);
     /// The frozen observeds at `x`, written into `vals` (each column-major,
-    /// in the frozen documents' order) at each element on the cells
-    /// `cells`; the other elements are left as they were.
+    /// in the frozen documents' order, every element or those `held` lists)
+    /// at each element on the cells `cells`; the other elements are left as
+    /// they were.
+    #[allow(clippy::too_many_arguments)]
     fn frozen(
         &self,
         x: &[f64],
@@ -175,6 +258,7 @@ pub trait RelaxCells: Send + Sync {
         t: f64,
         cells: &[usize],
         vals: &mut [Vec<f64>],
+        held: Option<&HeldElements>,
     ) -> Result<(), String>;
     /// Whether [`both`](Self::both) evaluates one document: the frozen
     /// residual document gives the residual (D245).
@@ -194,8 +278,9 @@ pub trait RelaxCells: Send + Sync {
         cells: &[usize],
         g: &mut [f64],
         vals: &mut [Vec<f64>],
+        held: Option<&HeldElements>,
     ) -> Result<(), String> {
-        self.frozen(x, p, t, cells, vals)?;
+        self.frozen(x, p, t, cells, vals, held)?;
         self.residual(x, p, t, cells, g);
         Ok(())
     }
@@ -306,18 +391,23 @@ impl AlgebraicInfo {
     /// The bounds at the parameters `p` and the frozen observeds' values
     /// `obs` (`±∞` for an unbounded side).
     pub fn values(&self, p: &[f64], obs: &Observed) -> (Vec<f64>, Vec<f64>) {
+        self.values_by(p, &|name, e| {
+            let o = &obs[name];
+            if o.len() == 1 {
+                o[0]
+            } else {
+                o[e]
+            }
+        })
+    }
+
+    /// [`values`](Self::values) with an observed's element read by `obs`.
+    fn values_by(&self, p: &[f64], obs: &dyn Fn(&str, usize) -> f64) -> (Vec<f64>, Vec<f64>) {
         let v = |b: &Option<Bound>, inf: f64| match b {
             None => inf,
             Some(Bound::Const(x)) => *x,
             Some(Bound::Param(i)) => p[*i],
-            Some(Bound::Obs(name, e)) => {
-                let o = &obs[name];
-                if o.len() == 1 {
-                    o[0]
-                } else {
-                    o[*e]
-                }
-            }
+            Some(Bound::Obs(name, e)) => obs(name, *e),
         };
         (
             self.lower.iter().map(|b| v(b, f64::NEG_INFINITY)).collect(),
@@ -413,6 +503,23 @@ impl AlgebraicInfo {
         obs: &Observed,
         id: &str,
     ) -> Result<Vec<f64>, Error> {
+        let size = |name: &str| obs.get(name).map(Vec::len);
+        let at = |name: &str, e: usize| obs[name][e];
+        self.scale_by(m, p, pnames, &size, &at, id)
+    }
+
+    /// [`scale`](Self::scale) with an observed's number of elements (`None`
+    /// for a name that is no observed) and its elements read by `size` and
+    /// `at`.
+    fn scale_by(
+        &self,
+        m: &SolveMethod,
+        p: &[f64],
+        pnames: &[String],
+        size: &dyn Fn(&str) -> Option<usize>,
+        at: &dyn Fn(&str, usize) -> f64,
+        id: &str,
+    ) -> Result<Vec<f64>, Error> {
         let mut d = vec![1.0; self.dofs.len()];
         if m.scale.is_empty() {
             return Ok(d);
@@ -432,37 +539,42 @@ impl AlgebraicInfo {
             } else {
                 count
             };
-            let vals: Vec<f64> = if let Some(x) = v.as_f64() {
-                vec![x; n]
-            } else {
-                let name = v.as_str().unwrap_or_default();
-                if let Some(k) = pnames.iter().position(|q| q == name) {
-                    vec![p[k]; n]
-                } else if let Some(o) = obs.get(name) {
-                    if o.len() == 1 {
-                        vec![o[0]; n]
-                    } else {
-                        o.clone()
-                    }
-                } else if let Some(range) = increment_range(pnames, name, n) {
-                    p[range].to_vec()
-                } else {
-                    let doc = self.doc.as_ref().ok_or_else(|| {
-                        Error::Config(format!(
-                            "solve node {id}: the scale {name} of {z} has no value"
-                        ))
-                    })?;
-                    array_default(doc, name, &self.extents[z]).map_err(Error::Config)?
+            // Only the elements the solve has are read, so that a group's
+            // scales take nothing the length of the domain.
+            let mut set = |len: usize, value: &dyn Fn(usize) -> f64| -> Result<(), Error> {
+                if len != n {
+                    return Err(Error::Config(format!(
+                        "solve node {id}: the scale {v} of {z} has {len} elements, {z} {n}"
+                    )));
                 }
+                for i in f..f + count {
+                    d[i] = value(elems[i]);
+                }
+                Ok(())
             };
-            if vals.len() != n {
-                return Err(Error::Config(format!(
-                    "solve node {id}: the scale {v} of {z} has {} elements, {z} {n}",
-                    vals.len()
-                )));
+            if let Some(x) = v.as_f64() {
+                set(n, &|_| x)?;
+                continue;
             }
-            for i in f..f + count {
-                d[i] = vals[elems[i]];
+            let name = v.as_str().unwrap_or_default();
+            if let Some(k) = pnames.iter().position(|q| q == name) {
+                set(n, &|_| p[k])?;
+            } else if let Some(len) = size(name) {
+                if len == 1 {
+                    set(n, &|_| at(name, 0))?;
+                } else {
+                    set(len, &|e| at(name, e))?;
+                }
+            } else if let Some(range) = increment_range(pnames, name, n) {
+                set(range.len(), &|e| p[range.start + e])?;
+            } else {
+                let doc = self.doc.as_ref().ok_or_else(|| {
+                    Error::Config(format!(
+                        "solve node {id}: the scale {name} of {z} has no value"
+                    ))
+                })?;
+                let vals = array_default(doc, name, &self.extents[z]).map_err(Error::Config)?;
+                set(vals.len(), &|e| vals[e])?;
             }
         }
         if let Some(bad) = d.iter().position(|x| !(x.is_finite() && *x > 0.0)) {
@@ -1322,6 +1434,83 @@ pub struct SolveOutcome {
     /// order: each observed's elements (column-major) at the iterate each
     /// block's last pass started from; empty without `last_pass`.
     pub last_pass: Vec<Vec<f64>>,
+    /// The elements `last_pass` gives of each target's observed, ascending,
+    /// when the solve held only its group's ([`HeldElements`]); `None` when
+    /// it gives every element.
+    pub last_pass_elements: Option<Vec<Vec<usize>>>,
+}
+
+impl SolveOutcome {
+    /// The element `e` of the `k`th `last_pass` target's observed, when the
+    /// solve gives it.
+    pub(crate) fn last_pass_at(&self, k: usize, e: usize) -> Option<f64> {
+        let at = match &self.last_pass_elements {
+            Some(held) => held.get(k)?.binary_search(&e).ok()?,
+            None => e,
+        };
+        self.last_pass.get(k)?.get(at).copied()
+    }
+}
+
+/// The model state a residual problem is solved on.
+pub enum SolveState<'a, T: Scalar> {
+    /// Its values in f64: every evaluation forms the state from them.
+    Values(&'a [f64]),
+    /// The state itself: an evaluation writes its unknowns into it and
+    /// forms nothing the length of the state. No other element changes, and
+    /// the caller restores the unknowns' start values when the solve is
+    /// done ([`InPlace`]).
+    InPlace(&'a InPlace<'a, T>),
+}
+
+impl<'a, T: Scalar> From<&'a [f64]> for SolveState<'a, T> {
+    fn from(u: &'a [f64]) -> Self {
+        SolveState::Values(u)
+    }
+}
+
+impl<'a, T: Scalar> From<&'a Vec<f64>> for SolveState<'a, T> {
+    fn from(u: &'a Vec<f64>) -> Self {
+        SolveState::Values(u)
+    }
+}
+
+/// A model state a solve evaluates in place, and what makes that safe.
+///
+/// Between the solve's entry and its end the unknowns' elements of `model`
+/// hold trial values. So nothing the solve keeps from before an evaluation
+/// may refer to them: its warm start, initial values and frozen observeds
+/// are its own copies, of its unknowns' and its group's size, and the
+/// `RefCell` refuses a borrow held from one evaluation into the next. The
+/// caller restores the start values whatever the solve returns, an error
+/// and a stopped lane's return included.
+pub struct InPlace<'a, T: Scalar> {
+    model: std::cell::RefCell<&'a mut [T]>,
+    /// Where the residual operators' output is taken from.
+    outputs: &'a OutputPool<T>,
+    dofs: &'a [usize],
+    start: Vec<T>,
+}
+
+impl<'a, T: Scalar> InPlace<'a, T> {
+    /// The state `model`, whose elements `dofs` a solve will write.
+    pub(crate) fn new(model: &'a mut [T], dofs: &'a [usize], outputs: &'a OutputPool<T>) -> Self {
+        let start = dofs.iter().map(|&d| model[d]).collect();
+        InPlace {
+            model: std::cell::RefCell::new(model),
+            outputs,
+            dofs,
+            start,
+        }
+    }
+
+    /// Writes the start values back at the unknowns.
+    pub(crate) fn restore(&self) {
+        let mut model = self.model.borrow_mut();
+        for (&d, &v) in self.dofs.iter().zip(&self.start) {
+            model[d] = v;
+        }
+    }
 }
 
 /// The residual problem: the operators on the model state `u` with the
@@ -1329,7 +1518,7 @@ pub struct SolveOutcome {
 pub struct Residual<'a, T: Scalar> {
     pub ops: &'a [Arc<dyn Operator<T>>],
     pub dofs: &'a [usize],
-    pub u: &'a [f64],
+    pub u: SolveState<'a, T>,
     pub t: f64,
     /// Evaluate `G` and `G_z` on threads, a part of the cells each (D217).
     pub team: Option<Team<'a>>,
@@ -1476,16 +1665,41 @@ impl Team<'_> {
 
 impl<T: Scalar> Residual<'_, T> {
     pub fn state(&self, z: &[f64]) -> Vec<T> {
-        let mut x: Vec<T> = self.u.iter().map(|&v| T::from_f64(v)).collect();
+        let mut x: Vec<T> = match &self.u {
+            SolveState::Values(u) => u.iter().map(|&v| T::from_f64(v)).collect(),
+            SolveState::InPlace(at) => at.model.borrow().to_vec(),
+        };
+        crate::profile::domain_copy("a solve's state", x.len());
         for (&d, &v) in self.dofs.iter().zip(z) {
             x[d] = T::from_f64(v);
         }
         x
     }
 
+    /// `f` of the model state with the unknowns set to `z`: in place where
+    /// the state is solved on in place, else formed.
+    fn at_state<R>(&self, z: &[f64], f: impl FnOnce(&[T]) -> R) -> R {
+        match &self.u {
+            SolveState::Values(_) => f(&self.state(z)),
+            SolveState::InPlace(at) => {
+                {
+                    let mut x = at.model.borrow_mut();
+                    for (&d, &v) in self.dofs.iter().zip(z) {
+                        x[d] = T::from_f64(v);
+                    }
+                }
+                f(&at.model.borrow())
+            }
+        }
+    }
+
     /// The model state with the unknowns set to `z`, in f64.
     pub fn state_f64(&self, z: &[f64]) -> Vec<f64> {
-        let mut x = self.u.to_vec();
+        let mut x: Vec<f64> = match &self.u {
+            SolveState::Values(u) => u.to_vec(),
+            SolveState::InPlace(at) => at.model.borrow().iter().map(|v| v.to_f64()).collect(),
+        };
+        crate::profile::domain_copy("a solve's state", x.len());
         for (&d, &v) in self.dofs.iter().zip(z) {
             x[d] = v;
         }
@@ -1496,12 +1710,16 @@ impl<T: Scalar> Residual<'_, T> {
     /// only the unknowns change. For other scalars the residual can round
     /// every entry in place, so restore the fixed entries before reuse.
     fn state_f64_into(&self, z: &[f64], x: &mut Vec<f64>) {
-        if x.len() != self.u.len() {
+        let SolveState::Values(u) = &self.u else {
+            *x = self.state_f64(z);
+            return;
+        };
+        if x.len() != u.len() {
             *x = self.state_f64(z);
             return;
         }
         if T::NAME != "f64" {
-            x.copy_from_slice(self.u);
+            x.copy_from_slice(u);
         }
         for (&d, &v) in self.dofs.iter().zip(z) {
             x[d] = v;
@@ -1509,20 +1727,46 @@ impl<T: Scalar> Residual<'_, T> {
     }
 
     fn enter_invariants(&self, p: &[f64]) -> Result<Option<crate::planned::InvariantGuard>, Error> {
-        crate::planned::enter_invariants(self.ops, self.u, p, self.t)
-            .map_err(|e| Error::Run(format!("solve: the invariant documents: {e}")))
+        match &self.u {
+            SolveState::Values(u) => {
+                crate::planned::enter_invariants(self.ops, &|j| u[j], p, self.t)
+            }
+            SolveState::InPlace(at) => {
+                let u = at.model.borrow();
+                crate::planned::enter_invariants(self.ops, &|j| u[j].to_f64(), p, self.t)
+            }
+        }
+        .map_err(|e| Error::Run(format!("solve: the invariant documents: {e}")))
     }
 
     /// `G(z)` (§15.1).
     pub fn g(&self, z: &[f64], p: &[f64]) -> Vec<f64> {
+        if let (SolveState::InPlace(at), None) = (&self.u, self.team) {
+            // The operators add into their rows, and only the unknowns' are
+            // read: only those need start at zero.
+            return self.at_state(z, |x| {
+                let mut out = at.outputs.take();
+                out.resize(x.len(), T::zero());
+                for &d in self.dofs {
+                    out[d] = T::zero();
+                }
+                for op in self.ops {
+                    op.rhs(&mut out, x, p, self.t);
+                }
+                let g = self.dofs.iter().map(|&d| out[d].to_f64()).collect();
+                at.outputs.give(out);
+                g
+            });
+        }
         let x = self.state(z);
         if let Some(team) = self.team {
+            let (ops, t) = (self.ops, self.t);
             // D217: each part's elements from an evaluation at its cells.
             let mut g = vec![0.0; z.len()];
             for (pos, vals) in team.run(|_, _, dofs| {
                 let mut out = vec![T::zero(); x.len()];
-                for op in self.ops {
-                    op.rhs(&mut out, &x, p, self.t);
+                for op in ops {
+                    op.rhs(&mut out, &x, p, t);
                 }
                 dofs.iter().map(|&d| out[d].to_f64()).collect::<Vec<f64>>()
             }) {
@@ -1562,31 +1806,82 @@ impl<T: Scalar> Residual<'_, T> {
         }
     }
 
+    /// The frozen observeds at the cells `active` into `vals`, held at
+    /// `held`, and `G` there into `g` when it is given, at the unknowns `z`.
+    /// A state solved on in place is read where it is; else `x` holds it.
+    #[allow(clippy::too_many_arguments)]
+    fn at_cells(
+        &self,
+        c: &dyn RelaxCells,
+        z: &[f64],
+        x: &mut Vec<f64>,
+        p: &[f64],
+        active: &[usize],
+        g: Option<&mut [f64]>,
+        vals: &mut [Vec<f64>],
+        held: Option<&HeldElements>,
+    ) -> Result<(), String> {
+        let t = self.t;
+        let one = T::NAME == "f64" && c.gives_residual();
+        if matches!(self.u, SolveState::InPlace(_)) && T::NAME == "f64" {
+            return self.at_state(z, |x| {
+                let x = crate::planned::as_f64s(x).expect("an f64 state");
+                match g {
+                    Some(g) if one => c.both(x, p, t, active, g, vals, held),
+                    g => {
+                        c.frozen(x, p, t, active, vals, held)?;
+                        if let Some(g) = g {
+                            c.residual(x, p, t, active, g);
+                        }
+                        Ok(())
+                    }
+                }
+            });
+        }
+        self.state_f64_into(z, x);
+        match g {
+            Some(g) if one => c.both(x, p, t, active, g, vals, held),
+            g => {
+                c.frozen(x, p, t, active, vals, held)?;
+                if let Some(g) = g {
+                    self.g_at_cells(c, x, p, active, g);
+                }
+                Ok(())
+            }
+        }
+    }
+
     /// `G_z` over the unknowns, by position (the unknowns' DOFs ascending).
     pub fn gz(&self, z: &[f64], p: &[f64]) -> Entries {
         self.gz_with_entries(z, p, None)
     }
 
     fn gz_with_entries(&self, z: &[f64], p: &[f64], entries: Option<&SolveEntries>) -> Entries {
+        if self.team.is_none() {
+            let mut a = Entries::new();
+            let kept = entries.map(|e| &e.whole[..]);
+            self.at_state(z, |x| {
+                add_entries(self.ops, kept, self.dofs, x, p, self.t, &mut a)
+            });
+            return a;
+        }
         let x = self.state(z);
         if let Some(team) = self.team {
+            let (ops, t) = (self.ops, self.t);
             // D217: each part's block of entries from an evaluation at its
             // cells, the part's own positions renumbered.
             let mut a = Entries::new();
             for (pos, part) in team.run(|k, _, dofs| {
                 let mut a = Entries::new();
                 let kept = entries.map(|e| e.part(team.threads, k));
-                add_entries(self.ops, kept.as_deref(), dofs, &x, p, self.t, &mut a);
+                add_entries(ops, kept.as_deref(), dofs, &x, p, t, &mut a);
                 a
             }) {
                 a.extend(part.into_iter().map(|((r, c), v)| ((pos[r], pos[c]), v)));
             }
             return a;
         }
-        let mut a = Entries::new();
-        let kept = entries.map(|e| &e.whole[..]);
-        add_entries(self.ops, kept, self.dofs, &x, p, self.t, &mut a);
-        a
+        unreachable!("evaluated above without a team")
     }
 }
 
@@ -1631,10 +1926,16 @@ mod breakpoint_tests {
 #[derive(Clone)]
 struct LastEval {
     z: Vec<f64>,
-    p: Vec<f64>,
+    /// The parameters' version ([`Evals::version`]).
+    version: u64,
     g: Option<Vec<f64>>,
-    vals: Option<Vec<Vec<f64>>>,
+    vals: Option<Values>,
 }
+
+/// The frozen observeds of one evaluation, shared by all that hold them: a
+/// holder that writes some of them (an evaluation at cells) takes its own
+/// first, so no write reaches another holder.
+type Values = Arc<Vec<Vec<f64>>>;
 
 /// A solve invocation's whole-domain evaluations of `G` and of the frozen
 /// observeds (spec/methods.md §15.10, D245): an evaluation at the unknowns
@@ -1643,32 +1944,44 @@ struct LastEval {
 #[derive(Default, Clone)]
 struct Evals {
     last: Option<LastEval>,
+    /// Counts the changes `recover` made to the invocation's parameters
+    /// (§15.7), which nothing else changes while it runs: an evaluation is
+    /// at the current parameters exactly when it was made at this version.
+    version: u64,
+    /// The elements the frozen observeds are held at, in a group.
+    held: Option<Arc<HeldElements>>,
 }
 
 impl Evals {
-    fn profile_frozen_eval(&self, counter: crate::profile::Counter, z: &[f64], p: &[f64]) {
-        if crate::profile::enabled() && !self.has_vals(z, p) {
+    /// `recover` changed the parameters.
+    fn parameters_changed(&mut self) {
+        self.version += 1;
+    }
+
+    fn profile_frozen_eval(&self, counter: crate::profile::Counter, z: &[f64]) {
+        if crate::profile::enabled() && !self.has_vals(z) {
             crate::profile::solve_count(counter, 1);
         }
     }
 
-    /// The last evaluation, when it was at `z` and `p`.
-    fn at(&mut self, z: &[f64], p: &[f64]) -> Option<&mut LastEval> {
+    /// The last evaluation, when it was at `z` and the current parameters.
+    fn at(&mut self, z: &[f64]) -> Option<&mut LastEval> {
+        let version = self.version;
         self.last
             .as_mut()
-            .filter(|e| same_bits(&e.z, z) && same_bits(&e.p, p))
+            .filter(|e| e.version == version && same_bits(&e.z, z))
     }
 
-    fn has_vals(&self, z: &[f64], p: &[f64]) -> bool {
+    fn has_vals(&self, z: &[f64]) -> bool {
         self.last
             .as_ref()
-            .is_some_and(|e| e.vals.is_some() && same_bits(&e.z, z) && same_bits(&e.p, p))
+            .is_some_and(|e| e.vals.is_some() && e.version == self.version && same_bits(&e.z, z))
     }
 
-    /// Records what an evaluation at `z` and `p` gave, beside what the
-    /// last evaluation gave there.
-    fn keep(&mut self, z: &[f64], p: &[f64], g: Option<Vec<f64>>, vals: Option<Vec<Vec<f64>>>) {
-        match self.at(z, p) {
+    /// Records what an evaluation at `z` and the current parameters gave,
+    /// beside what the last evaluation gave there.
+    fn keep(&mut self, z: &[f64], g: Option<Vec<f64>>, vals: Option<Values>) {
+        match self.at(z) {
             Some(e) => {
                 if e.g.is_none() {
                     e.g = g;
@@ -1680,7 +1993,7 @@ impl Evals {
             None => {
                 self.last = Some(LastEval {
                     z: z.to_vec(),
-                    p: p.to_vec(),
+                    version: self.version,
                     g,
                     vals,
                 })
@@ -1690,11 +2003,11 @@ impl Evals {
 
     /// `G(z)`.
     fn g<T: Scalar>(&mut self, r: &Residual<'_, T>, z: &[f64], p: &[f64]) -> Vec<f64> {
-        if let Some(g) = self.at(z, p).and_then(|e| e.g.clone()) {
+        if let Some(g) = self.at(z).and_then(|e| e.g.clone()) {
             return g;
         }
         let g = r.g(z, p);
-        self.keep(z, p, Some(g.clone()), None);
+        self.keep(z, Some(g.clone()), None);
         g
     }
 
@@ -1706,16 +2019,28 @@ impl Evals {
         f: &dyn FrozenEval,
         z: &[f64],
         p: &[f64],
-    ) -> Result<Vec<Vec<f64>>, String> {
-        if let Some(v) = self.at(z, p).and_then(|e| e.vals.clone()) {
+    ) -> Result<Values, String> {
+        if let Some(v) = self.at(z).and_then(|e| e.vals.clone()) {
             return Ok(v);
         }
-        let (v, g) = if one_document(r, f) {
+        let (v, g) = if let Some(held) = &self.held {
+            let residual = one_document(r, f).then_some(r.dofs);
+            match &r.u {
+                SolveState::InPlace(_) => r.at_state(z, |x| {
+                    f.values_held(held, &|j| x[j].to_f64(), residual, p, r.t)
+                })?,
+                SolveState::Values(_) => {
+                    let x = r.state_f64(z);
+                    f.values_held(held, &|j| x[j], residual, p, r.t)?
+                }
+            }
+        } else if one_document(r, f) {
             f.values_with_residual(&r.state_f64(z), p, r.t, r.dofs)?
         } else {
             (f.values(&r.state_f64(z), p, r.t)?, None)
         };
-        self.keep(z, p, g, Some(v.clone()));
+        let v = Arc::new(v);
+        self.keep(z, g, Some(Arc::clone(&v)));
         Ok(v)
     }
 
@@ -1728,7 +2053,7 @@ impl Evals {
         f: &dyn FrozenEval,
         z: &[f64],
         p: &[f64],
-    ) -> Result<(Vec<Vec<f64>>, Vec<f64>), String> {
+    ) -> Result<(Values, Vec<f64>), String> {
         let v = self.vals(r, f, z, p)?;
         Ok((v, self.g(r, z, p)))
     }
@@ -2276,7 +2601,11 @@ fn attempt<T: Scalar>(
         let (Some(f), Some(i)) = (fz, m.rel_change) else {
             return Ok(vec![]);
         };
-        let mut values = ev.vals(r, f, z, p).map_err(fail)?.swap_remove(i);
+        let mut values = ev.vals(r, f, z, p).map_err(fail)?[i].clone();
+        if ev.held.is_some() {
+            // The group's elements already.
+            return Ok(values);
+        }
         if let Some(active) = &active {
             // Keep the array indexing used by the l1_by norm.
             for (x, &in_group) in values.iter_mut().zip(active) {
@@ -2299,7 +2628,7 @@ fn attempt<T: Scalar>(
         return Ok((z, true, 0));
     }
     if fz.is_some() && m.rel_change.is_some() {
-        ev.profile_frozen_eval(crate::profile::Counter::StartEvaluations, &z, p);
+        ev.profile_frozen_eval(crate::profile::Counter::StartEvaluations, &z);
     }
     let mut o = observed(ev, &z)?;
     // The step's groups (D172): the linsolve's blocks under `step_scope`
@@ -2708,7 +3037,7 @@ fn attempt<T: Scalar>(
                             } else {
                                 // Save the original minimum only when a later
                                 // trial would replace it in the whole-domain cache.
-                                if !original && minimum_eval.is_none() && ev.at(zt, p).is_none() {
+                                if !original && minimum_eval.is_none() && ev.at(zt).is_none() {
                                     minimum_eval = ev.last.take();
                                 }
                                 (gs(ev, zt, p), Vec::new())
@@ -2861,7 +3190,7 @@ fn attempt<T: Scalar>(
                 }
                 z = (0..nz).map(|i| trial(i, alpha[grp[i]] * s[i])).collect();
                 if let Some(saved) = minimum_eval {
-                    if same_bits(&saved.z, &z) && ev.at(&z, p).is_none() {
+                    if same_bits(&saved.z, &z) && ev.at(&z).is_none() {
                         ev.last = Some(saved);
                     }
                 }
@@ -2946,7 +3275,7 @@ fn attempt<T: Scalar>(
             }
             if on.iter().all(|&x| !x) {
                 // §15.10: G at the solution is each block's last evaluation.
-                ev.keep(&z, p, Some(graw), None);
+                ev.keep(&z, Some(graw), None);
                 return Ok((z, true, k));
             }
         } else if m.rel_change.is_none() {
@@ -2981,6 +3310,7 @@ fn relax_slots(
     names: &[String],
     part: &BTreeMap<String, String>,
     sizes: &[usize],
+    held: Option<&HeldElements>,
 ) -> Result<Vec<Option<(usize, usize)>>, Error> {
     let unknowns = bl.names;
     let mut out = Vec::with_capacity(unknowns.len());
@@ -3008,6 +3338,15 @@ fn relax_slots(
                     "solve: the relax observed {o} of {z} has {size} elements, expected 1 or {count}"
                 )));
             }
+        };
+        // Where the solve holds the element, in a group.
+        let e = match held {
+            None => e,
+            Some(h) => h.position(k, e).ok_or_else(|| {
+                Error::Config(format!(
+                    "solve: the element {e} of the relax observed {o} of {z} lies outside the solve's group"
+                ))
+            })?,
         };
         out.push(Some((k, e)));
     }
@@ -3044,9 +3383,14 @@ fn relax_attempt<T: Scalar>(
     let mut z = proj(z0, l, h);
     // Step 1 of the first pass, over the whole domain: the invocation's
     // evaluation at the warm start when the projection changed nothing.
-    ev.profile_frozen_eval(crate::profile::Counter::StartEvaluations, &z, p);
+    ev.profile_frozen_eval(crate::profile::Counter::StartEvaluations, &z);
     let (mut vals, mut g) = ev.both(r, f, &z, p).map_err(fail)?;
-    let sizes: Vec<usize> = vals.iter().map(Vec::len).collect();
+    let held = ev.held.clone();
+    let held = held.as_deref();
+    let sizes: Vec<usize> = match held {
+        Some(h) => h.sizes.clone(),
+        None => vals.iter().map(Vec::len).collect(),
+    };
     // D221: the frozen observed of each `last_pass` target, and the iterate
     // each block's last pass started from (before its snaps).
     let reported: Vec<usize> = rx
@@ -3061,10 +3405,10 @@ fn relax_attempt<T: Scalar>(
         })
         .collect::<Result<_, _>>()?;
     let mut z_start = z.clone();
-    let cap = relax_slots(bl, names, &rx.capacity, &sizes)?;
-    let meas = relax_slots(bl, names, &rx.measure, &sizes)?;
-    let snap = relax_slots(bl, names, &rx.snap, &sizes)?;
-    let stop = relax_slots(bl, names, &rx.stop, &sizes)?;
+    let cap = relax_slots(bl, names, &rx.capacity, &sizes, held)?;
+    let meas = relax_slots(bl, names, &rx.measure, &sizes, held)?;
+    let snap = relax_slots(bl, names, &rx.snap, &sizes, held)?;
+    let stop = relax_slots(bl, names, &rx.stop, &sizes, held)?;
     let at = |vals: &[Vec<f64>], s: Option<(usize, usize)>| s.map(|(k, e)| vals[k][e]);
     let tol = if m.tol.is_finite() { m.tol } else { 0.0 };
     let nb = bl.blocks.len();
@@ -3086,7 +3430,7 @@ fn relax_attempt<T: Scalar>(
     let mut a_old = vec![0.0f64; nz];
     // The observeds at a snapped iterate (step 2), read only in the blocks
     // still taking passes; `vals` keeps step 1's.
-    let mut snapped_vals: Vec<Vec<f64>> = Vec::new();
+    let mut snapped_vals: Values = Values::default();
     let mut active: Vec<usize> = Vec::new();
     // D252: a lane of a lock-step batch resumes at the pass where its last
     // run stopped, with what the passes before it left.
@@ -3113,7 +3457,6 @@ fn relax_attempt<T: Scalar>(
         top: None,
         effect_checkpoint: 0,
     };
-    let both_at_cells = T::NAME == "f64" && bl.cells.is_some_and(|c| c.gives_residual());
     // The model state at the current unknowns for the evaluations at cells.
     let mut xbuf: Vec<f64> = Vec::new();
     // The `last_pass` observeds at `z_start`.
@@ -3131,7 +3474,7 @@ fn relax_attempt<T: Scalar>(
             return Ok(());
         }
         // One more evaluation of the frozen documents.
-        ev.profile_frozen_eval(crate::profile::Counter::ObservedEvaluations, z_start, p);
+        ev.profile_frozen_eval(crate::profile::Counter::ObservedEvaluations, z_start);
         let vals = ev.vals(r, f, z_start, p).map_err(fail)?;
         out.extend(reported.iter().map(|&k| vals[k].clone()));
         Ok(())
@@ -3179,14 +3522,9 @@ fn relax_attempt<T: Scalar>(
         };
         match at_cells {
             Some(c) => {
-                r.state_f64_into(&z, &mut xbuf);
-                if both_at_cells {
-                    c.both(&xbuf, p, r.t, &active, &mut g, &mut vals)
-                        .map_err(fail)?;
-                } else {
-                    c.frozen(&xbuf, p, r.t, &active, &mut vals).map_err(fail)?;
-                    r.g_at_cells(c, &mut xbuf, p, &active, &mut g);
-                }
+                let vals = &mut Arc::make_mut(&mut vals)[..];
+                r.at_cells(c, &z, &mut xbuf, p, &active, Some(&mut g), vals, held)
+                    .map_err(fail)?;
             }
             None if k > 1 => (vals, g) = ev.both(r, f, &z, p).map_err(fail)?,
             None => {}
@@ -3228,8 +3566,8 @@ fn relax_attempt<T: Scalar>(
                     if snapped_vals.is_empty() {
                         snapped_vals = vals.clone();
                     }
-                    r.state_f64_into(&z, &mut xbuf);
-                    c.frozen(&xbuf, p, r.t, &active, &mut snapped_vals)
+                    let vals = &mut Arc::make_mut(&mut snapped_vals)[..];
+                    r.at_cells(c, &z, &mut xbuf, p, &active, None, vals, held)
                         .map_err(fail)?
                 }
                 None => snapped_vals = ev.vals(r, f, &z, p).map_err(fail)?,
@@ -3311,13 +3649,13 @@ fn relax_attempt<T: Scalar>(
 struct RelaxPass {
     k: usize,
     z: Vec<f64>,
-    vals: Vec<Vec<f64>>,
+    vals: Values,
     g: Vec<f64>,
     z_start: Vec<f64>,
     stopped: Vec<bool>,
     phi_old: Vec<f64>,
     a_old: Vec<f64>,
-    snapped_vals: Vec<Vec<f64>>,
+    snapped_vals: Values,
     ev: Evals,
 }
 
@@ -3340,6 +3678,18 @@ impl<S: 'static> Drop for SaveAtStop<S> {
 
 /// A solve's lower and upper bounds and scales, per unknown DOF.
 type BoxScale = (Vec<f64>, Vec<f64>, Vec<f64>);
+
+/// The elements a solve holds its frozen observeds at: its group's, when it
+/// runs in a subcycle's group whose cells its frozen documents are evaluated
+/// at. A solve on a team's threads needs the observeds whole and holds every
+/// element.
+fn held_of<T: Scalar>(r: &Residual<'_, T>, info: &AlgebraicInfo) -> Option<Arc<HeldElements>> {
+    let Frozen(f) = info.frozen.as_ref()?;
+    if r.team.is_some() {
+        return None;
+    }
+    f.held_elements()
+}
 
 /// A solve with its `recover` ladder (§15.7) and, at convergence, the
 /// active set (spec/run-config.md §4.10).
@@ -3376,23 +3726,37 @@ pub(crate) fn run_solve_with_entries<T: Scalar>(
     // D245: the invocation's whole-domain evaluations; the one at the warm
     // start serves an attempt's first iterate when projecting it onto the
     // box changes nothing.
-    let mut evals = Evals::default();
+    let mut evals = Evals {
+        held: held_of(r, info),
+        ..Evals::default()
+    };
     // D251: the invariant observeds of the operators' documents, once per
     // invocation, at the state the invocation holds.
     let _invariants = r.enter_invariants(p)?;
     let bounds = |pv: &[f64], evals: &mut Evals| -> Result<BoxScale, Error> {
-        let obs: Observed = match &info.frozen {
+        let vals = match &info.frozen {
             Some(Frozen(f)) => {
-                evals.profile_frozen_eval(crate::profile::Counter::StartEvaluations, warm, pv);
-                let vals = evals
+                evals.profile_frozen_eval(crate::profile::Counter::StartEvaluations, warm);
+                evals
                     .vals(r, f.as_ref(), warm, pv)
-                    .map_err(|e| Error::Run(format!("solve: the frozen documents: {e}")))?;
-                f.names().iter().cloned().zip(vals).collect()
+                    .map_err(|e| Error::Run(format!("solve: the frozen documents: {e}")))?
             }
-            None => Observed::new(),
+            None => Values::default(),
         };
-        let (l, h) = info.values(pv, &obs);
-        let d = info.scale(m, pv, pnames, &obs, id)?;
+        let obs = FrozenValues {
+            names: info.frozen.as_ref().map_or(&[], |Frozen(f)| f.names()),
+            vals: &vals,
+            held: evals.held.as_deref(),
+        };
+        let at = |name: &str, e: usize| {
+            let k = obs
+                .find(name)
+                .unwrap_or_else(|| panic!("{name} is not a frozen observed"));
+            obs.at(k, e)
+        };
+        let size = |name: &str| obs.find(name).map(|k| obs.size(k));
+        let (l, h) = info.values_by(pv, &at);
+        let d = info.scale_by(m, pv, pnames, &size, &at, id)?;
         if let Some(i) = (0..l.len()).find(|&i| l[i] > h[i]) {
             return Err(Error::Run(format!(
                 "solve: the lower bound of {} exceeds its upper bound",
@@ -3432,7 +3796,8 @@ pub(crate) fn run_solve_with_entries<T: Scalar>(
         &mut last,
         ev,
     )?;
-    let mut pp = p.to_vec();
+    // Copied only when an action scales a parameter.
+    let mut pp = std::borrow::Cow::Borrowed(p);
     for a in &m.recover {
         if ok {
             break;
@@ -3473,7 +3838,8 @@ pub(crate) fn run_solve_with_entries<T: Scalar>(
                     if ok {
                         break;
                     }
-                    pp[i] *= by;
+                    pp.to_mut()[i] *= by;
+                    ev.parameters_changed();
                     (l, h, d) = bounds(&pp, ev)?;
                     actions.push("scale_param".to_string());
                     (z, ok, it) = attempt(
@@ -3548,7 +3914,7 @@ pub(crate) fn run_solve_with_entries<T: Scalar>(
     // `last_pass` observeds are at its solution.
     if let (true, true, Some(rx), Some(f)) = (ok, last.is_empty(), m.relax.as_ref(), fz) {
         if !rx.last_pass.is_empty() {
-            ev.profile_frozen_eval(crate::profile::Counter::ObservedEvaluations, &z, &pp);
+            ev.profile_frozen_eval(crate::profile::Counter::ObservedEvaluations, &z);
             let vals = ev
                 .vals(r, f, &z, &pp)
                 .map_err(|e| Error::Run(format!("solve: the frozen documents: {e}")))?;
@@ -3598,6 +3964,16 @@ pub(crate) fn run_solve_with_entries<T: Scalar>(
             }
         }
     }
+    let last_pass_elements = match (&evals.held, m.relax.as_ref(), fz) {
+        (Some(h), Some(rx), Some(f)) if ok => Some(
+            rx.last_pass
+                .values()
+                .filter_map(|o| f.names().iter().position(|x| x == o))
+                .map(|k| h.elements[k].clone())
+                .collect(),
+        ),
+        _ => None,
+    };
     Ok(SolveOutcome {
         z,
         ok,
@@ -3607,6 +3983,7 @@ pub(crate) fn run_solve_with_entries<T: Scalar>(
         upper,
         degenerate,
         last_pass: if ok { last } else { Vec::new() },
+        last_pass_elements,
     })
 }
 
@@ -3655,6 +4032,30 @@ pub struct SolveSpec<T: Scalar> {
     /// Its Jacobian's entries among the unknowns, found at the first
     /// evaluation and kept.
     pub entries: SolveEntries,
+}
+
+/// Buffers for the output of residuals evaluated on a state in place
+/// ([`InPlace`]), each the length of the state, shared by every solve of a
+/// schedule: as many as threads solve at once, and none until a solve
+/// evaluates its residual operator.
+pub(crate) struct OutputPool<T>(std::sync::Mutex<Vec<Vec<T>>>);
+
+impl<T> Default for OutputPool<T> {
+    fn default() -> Self {
+        OutputPool(std::sync::Mutex::new(Vec::new()))
+    }
+}
+
+impl<T> OutputPool<T> {
+    fn take(&self) -> Vec<T> {
+        let mut kept = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        kept.pop().unwrap_or_default()
+    }
+
+    fn give(&self, out: Vec<T>) {
+        let mut kept = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        kept.push(out);
+    }
 }
 
 impl SolveTeam {
@@ -4139,6 +4540,7 @@ mod relax_cell_tests {
             _: f64,
             _: &[usize],
             _: &mut [Vec<f64>],
+            _: Option<&super::HeldElements>,
         ) -> Result<(), String> {
             unreachable!()
         }
@@ -4150,7 +4552,7 @@ mod relax_cell_tests {
         let r = Residual::<f32> {
             ops: &[],
             dofs: &[0, 2],
-            u: &[0.0, 2.0 + eps / 4.0, 0.0],
+            u: crate::algebraic::SolveState::Values(&[0.0, 2.0 + eps / 4.0, 0.0]),
             t: 0.0,
             team: None,
         };
@@ -4194,6 +4596,7 @@ mod relax_cell_tests {
             _: f64,
             cells: &[usize],
             _: &mut [Vec<f64>],
+            _: Option<&super::HeldElements>,
         ) -> Result<(), String> {
             assert_eq!(cells, &[0]);
             assert_eq!(x[2].to_bits(), FIXED.to_bits());
@@ -4252,7 +4655,7 @@ mod relax_cell_tests {
         let r = Residual::<f32> {
             ops: &[Arc::new(crate::toy::Source)],
             dofs: &[0, 1],
-            u: &[0.0, 0.0, FIXED],
+            u: crate::algebraic::SolveState::Values(&[0.0, 0.0, FIXED]),
             t: 0.0,
             team: None,
         };
@@ -4341,6 +4744,7 @@ pub fn restrict_info(
         Frozen(Arc::new(RestrictedFrozen {
             inner: Arc::clone(f),
             new_of: new_of.clone(),
+            held: std::sync::OnceLock::new(),
         }) as Arc<dyn FrozenEval>)
     });
     let pick = |v: &[Option<Bound>]| pos.iter().map(|&i| v[i].clone()).collect();
@@ -4366,6 +4770,8 @@ pub fn restrict_info(
 struct RestrictedFrozen {
     inner: Arc<dyn FrozenEval>,
     new_of: Vec<Option<usize>>,
+    /// The elements held at the group's cells, found by its first solve.
+    held: std::sync::OnceLock<Arc<HeldElements>>,
 }
 
 impl RestrictedFrozen {
@@ -4408,6 +4814,28 @@ impl FrozenEval for RestrictedFrozen {
 
     fn convergence_elements(&self, observed: usize) -> Option<Vec<bool>> {
         self.inner.convergence_elements(observed)
+    }
+
+    fn held_elements(&self) -> Option<Arc<HeldElements>> {
+        if let Some(h) = self.held.get() {
+            if crate::planned::scope_is(&h.cells) {
+                return Some(Arc::clone(h));
+            }
+        }
+        let h = self.inner.held_elements()?;
+        let _ = self.held.set(Arc::clone(&h));
+        Some(h)
+    }
+
+    fn values_held(
+        &self,
+        held: &HeldElements,
+        x: &dyn Fn(usize) -> f64,
+        residual: Option<&[usize]>,
+        p: &[f64],
+        t: f64,
+    ) -> Result<ValuesWithResidual, String> {
+        self.inner.values_held(held, x, residual, p, t)
     }
 
     fn has_jacobian(&self) -> bool {
@@ -4455,5 +4883,85 @@ impl FrozenEval for RestrictedFrozen {
         sets: &[String],
     ) -> Result<Option<Arc<dyn RelaxCells>>, String> {
         self.inner.relax_cells(residual, dofs, names, elems, sets)
+    }
+}
+
+/// What a solve holds by reference while its evaluations write (the state in
+/// place, the shared frozen observeds, the parameters' version): each test
+/// fails if a write reaches a value held from before it.
+#[cfg(test)]
+mod held_references {
+    use super::*;
+
+    #[test]
+    fn a_write_into_a_holders_values_leaves_the_kept_evaluation() {
+        let mut ev = Evals::default();
+        ev.keep(&[1.0], None, Some(Arc::new(vec![vec![1.0, 2.0]])));
+        let mut taken = ev.at(&[1.0]).unwrap().vals.clone().unwrap();
+        // As a pass at cells writes its cells' elements.
+        Arc::make_mut(&mut taken)[0][1] = 9.0;
+        assert_eq!(
+            **ev.at(&[1.0]).unwrap().vals.as_ref().unwrap(),
+            [vec![1.0, 2.0]]
+        );
+        assert_eq!(*taken, [vec![1.0, 9.0]]);
+    }
+
+    #[test]
+    fn changed_parameters_are_not_served_the_evaluation_before() {
+        let mut ev = Evals::default();
+        ev.keep(&[1.0], Some(vec![3.0]), Some(Values::default()));
+        assert!(ev.has_vals(&[1.0]) && !ev.has_vals(&[2.0]));
+        // -0.0 and 0.0 are different iterates.
+        assert!(!ev.has_vals(&[-1.0]));
+        ev.parameters_changed();
+        assert!(!ev.has_vals(&[1.0]));
+        assert!(ev.at(&[1.0]).is_none());
+        // What is kept now replaces it.
+        ev.keep(&[1.0], Some(vec![4.0]), None);
+        assert_eq!(ev.at(&[1.0]).unwrap().g, Some(vec![4.0]));
+        assert!(!ev.has_vals(&[1.0]));
+    }
+
+    #[test]
+    fn a_state_in_place_changes_only_at_the_unknowns_and_is_restored() {
+        let outputs = OutputPool::default();
+        let mut model = vec![1.0, 2.0, 3.0, 4.0];
+        let at = InPlace::new(&mut model, &[1, 3], &outputs);
+        let r = Residual::<f64> {
+            ops: &[],
+            dofs: &[1, 3],
+            u: SolveState::InPlace(&at),
+            t: 0.0,
+            team: None,
+        };
+        r.at_state(&[20.0, 40.0], |x| assert_eq!(x, [1.0, 20.0, 3.0, 40.0]));
+        // A second evaluation sees its own unknowns only.
+        r.at_state(&[21.0, 41.0], |x| assert_eq!(x, [1.0, 21.0, 3.0, 41.0]));
+        assert_eq!(r.state_f64(&[5.0, 6.0]), [1.0, 5.0, 3.0, 6.0]);
+        // The residual starts at zero at the unknowns whatever the shared
+        // buffer held.
+        outputs.give(vec![7.0; 4]);
+        assert_eq!(r.g(&[21.0, 41.0], &[]), [0.0, 0.0]);
+        at.restore();
+        assert_eq!(model, [1.0, 2.0, 3.0, 4.0]);
+    }
+
+    #[test]
+    #[should_panic(expected = "outside the solve's group")]
+    fn an_element_outside_the_group_is_refused() {
+        let held = HeldElements {
+            cells: Arc::from([2]),
+            sizes: vec![3],
+            elements: vec![vec![1]],
+        };
+        let (names, vals) = (["o".to_string()], [vec![5.0]]);
+        let v = FrozenValues {
+            names: &names,
+            vals: &vals,
+            held: Some(&held),
+        };
+        assert_eq!((v.size(0), v.at(0, 1)), (3, 5.0));
+        v.at(0, 0);
     }
 }

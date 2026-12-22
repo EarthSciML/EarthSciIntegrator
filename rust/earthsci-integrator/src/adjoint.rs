@@ -150,7 +150,7 @@ impl<T: Scalar> RunSpec<T> {
                         let r = crate::algebraic::Residual {
                             ops: &s.ops,
                             dofs: &s.info.dofs,
-                            u: u_before,
+                            u: u_before.into(),
                             t: *t,
                             team: None,
                         };
@@ -183,7 +183,7 @@ impl<T: Scalar> RunSpec<T> {
                         let r = crate::algebraic::Residual {
                             ops: &d.ops,
                             dofs: &d.info.dofs,
-                            u: u_before,
+                            u: u_before.into(),
                             t: *t,
                             team: None,
                         };

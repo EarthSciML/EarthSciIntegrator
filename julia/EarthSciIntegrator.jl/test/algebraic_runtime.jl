@@ -545,6 +545,27 @@ end
         @test isapprox(_end(run, pp, "Salt.E"), [8.986666666666666, 0.0, 9.933]; atol = 1.0e-12)
         @test isapprox(_end(run, pp, "Salt.W"), [0.8, 0.995, 0.67]; atol = 1.0e-12)
     end
+    @testset "box_relax_last in a grouped subcycle: a record holds its group's last_pass values" begin
+        # One cell per group: each solve's record holds its own cell's value
+        # and no other's (spec/tape.md §2).
+        mktempdir() do dir
+            fixture = joinpath(PFIX, "box_relax_last")
+            cp(joinpath(fixture, "model.esm"), joinpath(dir, "model.esm"))
+            rc = JSON.parsefile(joinpath(fixture, "last.run.json"))
+            rc["schedule"] = Dict("subcycle" => rc["schedule"], "group" => ["cell"], "limits" => [Dict("max" => 1)])
+            path = joinpath(dir, "run.json")
+            write(path, JSON.json(rc))
+            out = joinpath(dir, "plan")
+            mkpath(out)
+            AR.write_plan(AR.plan(path), out)
+            run, pp = AR.build_plan_run(out)
+            AR.forward!(run; history = true)
+            w = _end(run, pp, "Salt.W")
+            @test isapprox(w, [10.0 - 6.0232220185800935, 0.995, 10.0 - 9.933]; atol = 1.0e-12)
+            records = [r for r in run.tape.records if r isa AR.SolveRecord]
+            @test [r.last_pass for r in records] == [[x] for x in w]
+        end
+    end
     @testset "box_relax_group: relax grouped by index sets (D174)" begin
         # E[cell, salt], column-major. Grouped by cell, salt 2 of cell 1
         # reaching 98% solid (pass 4) stops salt 1 of cell 1 too; cell 2

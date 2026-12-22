@@ -6,7 +6,8 @@
 //! the adjoint and the frozen-tape finite differences.
 
 use crate::algebraic::{
-    run_solve, run_solve_with_entries, DaeSpec, Recover, Residual, SolveMethod, SolveSpec,
+    run_solve, run_solve_with_entries, DaeSpec, InPlace, OutputPool, Recover, Residual,
+    SolveMethod, SolveSpec, SolveState,
 };
 use crate::config::{increment_element, parse_duration, Control, LeafNode, Node, RunConfig};
 use crate::forcing::TrialHoldScope;
@@ -905,6 +906,9 @@ pub struct Schedule<T: Scalar> {
     /// subcycle to run in lock-step batches (D232): a run-time option,
     /// which changes no result.
     group_min_lockstep: std::sync::atomic::AtomicUsize,
+    /// The residual outputs of the solves in groups, which work on the
+    /// model state in place.
+    solve_outputs: OutputPool<T>,
     /// While building a grouped subcycle's child at a group (D196): the
     /// group's DOFs, to which its leaves, solves and maps are restricted.
     restrict: Option<Arc<BTreeSet<usize>>>,
@@ -967,6 +971,7 @@ impl<T: Scalar> Schedule<T> {
             splits: Vec::new(),
             split_hold_first: Vec::new(),
             group_threads: std::sync::atomic::AtomicUsize::new(1),
+            solve_outputs: OutputPool::default(),
             group_lanes: std::sync::atomic::AtomicUsize::new(DEFAULT_GROUP_LANES),
             group_pooled: std::sync::atomic::AtomicBool::new(false),
             group_nodes: std::sync::atomic::AtomicBool::new(false),
@@ -5396,7 +5401,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                     let r = Residual {
                         ops: &d.ops,
                         dofs: &d.info.dofs,
-                        u: &uf,
+                        u: (&uf).into(),
                         t: t0,
                         team: None,
                     };
@@ -5664,7 +5669,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                             let r = Residual {
                                 ops: &s.ops,
                                 dofs: &s.info.dofs,
-                                u: &uf,
+                                u: (&uf).into(),
                                 t: t0,
                                 team: None,
                             };
@@ -5686,12 +5691,17 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                         return Err(Error::Run(format!("replay: {path} is not a solve record")))
                     }
                     None => {
-                        let uf: Vec<f64> = u.iter().map(|x| x.to_f64()).collect();
                         let initial = self.solve_initial(&s.info.dofs, &s.initial);
                         let warm = if s.warm_initial {
                             Cow::Borrowed(initial.as_ref())
                         } else {
-                            Cow::Owned(s.info.dofs.iter().map(|&j| uf[j]).collect::<Vec<_>>())
+                            Cow::Owned(
+                                s.info
+                                    .dofs
+                                    .iter()
+                                    .map(|&j| u[j].to_f64())
+                                    .collect::<Vec<_>>(),
+                            )
                         };
                         // D217: on the run's threads, outside any cell
                         // scope of a subcycle's group.
@@ -5704,10 +5714,25 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                             .as_ref()
                             .filter(|_| threads > 1 && !crate::planned::in_cell_scope())
                             .map(|team| crate::algebraic::Team { team, threads });
+                        // In a group the solve works on the model state
+                        // itself, so that a cell's solve costs the same
+                        // whatever the size of the domain.
+                        let in_place = T::NAME == "f64" && crate::planned::in_cell_scope();
+                        let uf: Vec<f64> = if in_place {
+                            Vec::new()
+                        } else {
+                            u.iter().map(|x| x.to_f64()).collect()
+                        };
+                        let in_place = in_place.then(|| {
+                            InPlace::new(&mut *u, &s.info.dofs, &self.sched.solve_outputs)
+                        });
                         let r = Residual {
                             ops: &s.ops,
                             dofs: &s.info.dofs,
-                            u: &uf,
+                            u: match &in_place {
+                                Some(at) => SolveState::InPlace(at),
+                                None => SolveState::Values(&uf),
+                            },
                             t: t0,
                             team,
                         };
@@ -5721,7 +5746,11 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                             &warm,
                             &initial,
                             id,
-                        )?;
+                        );
+                        if let Some(at) = &in_place {
+                            at.restore();
+                        }
+                        let o = o?;
                         if !o.ok {
                             return Err(self.invocation_error(
                                 id,
@@ -5731,7 +5760,21 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                             ));
                         }
                         let active = crate::algebraic::active_sets(&s.info, &o);
-                        let last_pass: Vec<f64> = o.last_pass.concat();
+                        // Each target's values at the elements the node
+                        // writes (spec/tape.md §2): its group's.
+                        let mut last_pass = Vec::new();
+                        for (k, (_, pairs)) in s.last_pass.iter().enumerate() {
+                            for &(e, _) in pairs {
+                                last_pass.push(o.last_pass_at(k, e).ok_or_else(|| {
+                                    self.invocation_error(
+                                        id,
+                                        &path,
+                                        format!("solve node {id} ("),
+                                        "): the relax last_pass values are shorter than its targets",
+                                    )
+                                })?);
+                            }
+                        }
                         self.tape_out.push(TapeRecord::Solve {
                             path: path.clone(),
                             t: t0,
@@ -5770,21 +5813,17 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 }
                 // D221: each `last_pass` target from its observed at the
                 // iterate each block's last pass started from.
-                let mut off = 0;
-                for (n, pairs) in &s.last_pass {
-                    let n = *n;
-                    if off + n > last_pass.len() {
-                        return Err(self.invocation_error(
-                            id,
-                            &path,
-                            format!("solve node {id} ("),
-                            "): the relax last_pass values are shorter than its targets",
-                        ));
-                    }
-                    for &(e, j) in pairs {
-                        u[j] = T::from_f64(last_pass[off + e]);
-                    }
-                    off += n;
+                let targets = || s.last_pass.iter().flat_map(|(_, pairs)| pairs);
+                if last_pass.len() != targets().count() {
+                    return Err(self.invocation_error(
+                        id,
+                        &path,
+                        format!("solve node {id} ("),
+                        "): the relax last_pass values are not one per element of its targets",
+                    ));
+                }
+                for (&(_, j), &v) in targets().zip(&last_pass) {
+                    u[j] = T::from_f64(v);
                 }
             }
             SNode::Strang { children, .. } => {
