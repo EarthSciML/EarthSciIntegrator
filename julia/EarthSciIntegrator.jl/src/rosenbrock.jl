@@ -194,18 +194,19 @@ The Jacobians of the trials from one start point of a grouped subcycle with
 """
 struct TrialJacobians
     start::Float64
+    writes::Union{Nothing, Vector{Int}}  # mutable entries of the invocation's background
     leaves::Dict{String, Vector{Union{Nothing, JacAt}}}
 end
-TrialJacobians(start::Float64) = TrialJacobians(start, Dict{String, Vector{Union{Nothing, JacAt}}}())
+TrialJacobians(start::Float64, writes = nothing) = TrialJacobians(start, writes, Dict{String, Vector{Union{Nothing, JacAt}}}())
 
 """The process's counts of Rosenbrock Jacobians in trials that reuse them (D219): formed, reused."""
 const JAC_REUSE_STATS = (Threads.Atomic{Int}(0), Threads.Atomic{Int}(0))
 
 """`f()` with a fresh Jacobian cache from `start` when `on` (a locate probe's trials, D219), the caller's restored after."""
-function with_trial_jacobians(f, on::Bool, start::Float64)
+function with_trial_jacobians(f, on::Bool, start::Float64, writes = nothing)
     on || return f()
     outer = get(task_local_storage(), :esi_jac_reuse, nothing)
-    task_local_storage(:esi_jac_reuse, TrialJacobians(start))
+    task_local_storage(:esi_jac_reuse, TrialJacobians(start, writes))
     try
         return f()
     finally

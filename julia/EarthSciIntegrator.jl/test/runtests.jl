@@ -16,6 +16,9 @@ using Test
 # Every lookup that relies on a parameter vector not being written in place
 # checks it (D261).
 check_parameter_scopes!(true)
+# Every node a group of a grouped subcycle runs writes only its targets into
+# the state the group owns (D278): checked after each such node.
+EarthSciIntegrator.GROUP_WRITE_CHECK[] = true
 
 const FIXTURES = joinpath(@__DIR__, "..", "..", "..", "tests", "conformance", "run-configs", "valid")
 
@@ -523,6 +526,7 @@ const FIXTURES = joinpath(@__DIR__, "..", "..", "..", "tests", "conformance", "r
             "map_limit_runtime.jl",
             "subcycle_groups_runtime.jl",
             "tolerance_trials_runtime.jl",
+            "group_state_scaling_runtime.jl",
             "profile_runtime.jl",
             "pure_outputs_runtime.jl",
             "m2.jl",
