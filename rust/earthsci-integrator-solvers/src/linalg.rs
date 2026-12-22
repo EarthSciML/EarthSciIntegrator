@@ -965,16 +965,25 @@ impl<T: Scalar> MatrixStorage<T> {
 
     /// The entry at state indices `(row, col)` (zero off the blocks).
     pub fn get(&self, row: usize, col: usize) -> T {
+        if let MatrixStorage::SparseBlock(a) = self {
+            return a.get(row, col);
+        }
+        self.get_stored(row, col).unwrap_or_else(T::zero)
+    }
+
+    /// The entry at state indices `(row, col)` if it belongs to the storage
+    /// pattern, including stored zeros.
+    pub fn get_stored(&self, row: usize, col: usize) -> Option<T> {
         match self {
-            MatrixStorage::SparseBlock(a) => a.get(row, col),
-            MatrixStorage::Dense { n, data } => data[col * *n + row],
+            MatrixStorage::SparseBlock(a) => a.get_stored(row, col),
+            MatrixStorage::Dense { n, data } => Some(data[col * *n + row]),
             MatrixStorage::BlockDiagonal { ncells, n, data } => {
                 let (i, c) = (row / *ncells, row % *ncells);
                 let (j, c2) = (col / *ncells, col % *ncells);
                 if c != c2 {
-                    T::zero()
+                    None
                 } else {
-                    data[(i * *n + j) * *ncells + c]
+                    Some(data[(i * *n + j) * *ncells + c])
                 }
             }
             MatrixStorage::StaticBlock {
@@ -985,21 +994,15 @@ impl<T: Scalar> MatrixStorage<T> {
                 let (i, c) = (row / *ncells, row % *ncells);
                 let (j, c2) = (col / *ncells, col % *ncells);
                 if c != c2 {
-                    T::zero()
+                    None
                 } else {
-                    pattern
-                        .slot(i, j)
-                        .map_or(T::zero(), |slot| data[slot * *ncells + c])
+                    pattern.slot(i, j).map(|slot| data[slot * *ncells + c])
                 }
             }
-            MatrixStorage::Banded { layout, data } => match layout.offset(row, col) {
-                Ok(k) => data[k],
-                Err(_) => T::zero(),
-            },
-            MatrixStorage::CellBlock { layout, data } => match layout.offset(row, col) {
-                Ok(k) => data[k],
-                Err(_) => T::zero(),
-            },
+            MatrixStorage::Banded { layout, data } => layout.offset(row, col).ok().map(|k| data[k]),
+            MatrixStorage::CellBlock { layout, data } => {
+                layout.offset(row, col).ok().map(|k| data[k])
+            }
         }
     }
 

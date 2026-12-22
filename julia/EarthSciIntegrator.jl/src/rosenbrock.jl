@@ -325,6 +325,7 @@ _jac_snapshot(J) = deepcopy(J)
 _jac_copy!(J::DenseJacobian, S::DenseJacobian) = copyto!(J.A, S.A)
 _jac_copy!(J::Union{BlockJacobian, StaticBlockJacobian, BandedJacobian, CellBlockJacobian}, S) = copyto!(J.data, S.data)
 function _jac_copy!(J::SparseBlockJacobian, S::SparseBlockJacobian)
+    J.order = nothing
     for (d, c) in zip(J.columns, S.columns)
         empty!(d)
         merge!(d, c)
