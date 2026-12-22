@@ -686,7 +686,7 @@ fn newton_shift_keeps_the_solution() {
     assert!(close(&a, &b, 1e-12), "{a:?} vs {b:?}");
 }
 
-/// D270's valley, a toy of a MOSAIC MESA cell rich in sulfate: two salts a
+/// D271's valley, a toy of a MOSAIC MESA cell rich in sulfate: two salts a
 /// (letovicite) and b (ammonium bisulfate) in [0, 1] whose rates depend
 /// almost only on one combination of them, g_i = α_i (0.5 − (0.3 a + b)) −
 /// K_i − 10⁻³ z_i with α = (4.62, 1) and K = (0.3, 0). The Jacobian's rows
@@ -720,7 +720,7 @@ fn valley(name: &str, cells: &[bool]) -> Result<(ForwardRun<f64>, Dofs), Error> 
             {"op": "*", "args": [decay, at("z")]}]});
         *model = json!({
             "esm": "2.1.0",
-            "metadata": {"name": "valley", "description": "D270: two salts with nearly proportional rates, the root on a face"},
+            "metadata": {"name": "valley", "description": "D271: two salts with nearly proportional rates, the root on a face"},
             "index_sets": {"salt": {"kind": "interval", "size": 2}},
             "models": {"Box": {
                 "variables": {
@@ -768,7 +768,7 @@ fn valley(name: &str, cells: &[bool]) -> Result<(ForwardRun<f64>, Dofs), Error> 
     })
 }
 
-/// D270: a search the halving ladder leaves undecided tries the step's
+/// D271: a search the halving ladder leaves undecided tries the step's
 /// breakpoints, and the one where letovicite reaches its face is taken. The
 /// iterates are pinned bit for bit, as the Julia runtime's test pins them.
 #[test]
@@ -901,9 +901,9 @@ fn line_search_reuses_the_minimum_after_a_rejected_breakpoint() {
 const VALLEY_ITERATIONS: usize = 6;
 const VALLEY_B_BITS: u64 = 4602669820971593224;
 
-/// D270: a search the halving ladder decides takes no breakpoint trial, so
+/// D271: a search the halving ladder decides takes no breakpoint trial, so
 /// its iterates are those it took before the breakpoints, bit for bit (the
-/// values are pinned from the runtime before D270).
+/// values are pinned from the runtime before D271).
 #[test]
 fn line_search_satisfied_by_the_ladder_is_unchanged() {
     let (run, lp) =

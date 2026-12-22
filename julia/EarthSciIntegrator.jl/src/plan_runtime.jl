@@ -455,6 +455,7 @@ struct PlanDocument
     u0::Vector{Float64}
     threads::Int
     pool::Vector{DocWorkspace}
+    serial_pool::Vector{DocWorkspace}
     lock::ReentrantLock
     # A held operator's document (spec/plan.md §5.4.1, D165): per held
     # observed, the slots of its state, and the held inputs whose values
@@ -509,7 +510,7 @@ end
 """`d` with another `path` (the plan directory's own, for a document a cache built for another plan), `perm`, `pidx`, `array_inputs`, `held`, `handed`, `fpidx` or `builds` (that plan's)."""
 _with(d::PlanDocument; path = d.path, perm = d.perm, pidx = d.pidx, array_inputs = d.array_inputs, held = d.held, handed = d.handed, fpidx = d.fpidx, builds = d.builds) =
     PlanDocument(
-    String(path), d.prog, d.nslots, perm, pidx, array_inputs, d.slots, d.u0, d.threads, d.pool, d.lock, held, handed,
+    String(path), d.prog, d.nslots, perm, pidx, array_inputs, d.slots, d.u0, d.threads, d.pool, d.serial_pool, d.lock, held, handed,
     d.f!, d.prob, d.flat, d.source, d.projection_prepared, d.load_builds, d.baked, d.fpnames, fpidx, d.dataprob, builds,
     perm === d.perm ? d.cell_bindings : empty(d.cell_bindings), d.cell_blocks
 )
@@ -890,7 +891,7 @@ function build_flat_document(
         keep = keep || ic_reads(flat, structural)
     end
     return PlanDocument(
-        String(path), prog, nslots, Int[], Int[], ArrayInputs(), slots, Float64.(u0), threads, DocWorkspace[w], ReentrantLock(), nothing, nothing,
+        String(path), prog, nslots, Int[], Int[], ArrayInputs(), slots, Float64.(u0), threads, DocWorkspace[w], DocWorkspace[], ReentrantLock(), nothing, nothing,
         prob.f!, prob, keep ? flat : nothing, source, projection_prepared, load_builds, baked, fpnames, Int[], Ref{Any}(nothing), builds,
         Tuple{Union{Nothing, Vector{Int}}, Vector{Int}}[], Dict{Vector{String}, Union{Nothing, Vector{CellReadBlock}}}()
     )
@@ -964,14 +965,14 @@ function bind_document(d::PlanDocument, L::DofLayout, pnames::Vector{String}, op
     return invariant === nothing ? r : with_invariant_states(r, invariant)
 end
 
-function _acquire(d::PlanDocument)::DocWorkspace
+function _acquire(d::PlanDocument, pool = d.pool)::DocWorkspace
     w = lock(d.lock) do
-        isempty(d.pool) ? nothing : pop!(d.pool)
+        isempty(pool) ? nothing : pop!(pool)
     end
     w === nothing || return w
-    return DocWorkspace(d.prog, d.nslots, length(d.pidx), d.threads)
+    return DocWorkspace(d.prog, d.nslots, length(d.pidx), pool === d.pool ? d.threads : 1)
 end
-_release(d::PlanDocument, w::DocWorkspace) = lock(() -> push!(d.pool, w), d.lock)
+_release(d::PlanDocument, w::DocWorkspace, pool = d.pool) = lock(() -> push!(pool, w), d.lock)
 
 function _check_f64(u, p)
     (eltype(u) <: Float64 && eltype(p) <: Float64) || throw(
@@ -1018,8 +1019,12 @@ function evaluate(f, d::PlanDocument, u, p, t, fs = nothing, shifts = (); at_cel
     # A group of a subcycle (D196) evaluates a document only at its
     # cells (spec/methods.md §18.5), when the document has a cell program.
     gc = at_cells ? group_cell_program(d) : nothing
+    # Concurrent executors already share the worker budget. Use a serial
+    # workspace if one needs a whole-domain evaluation.
+    pool = gc === nothing && d.threads > 1 && get(task_local_storage(), :esi_executor_task, false) === true ?
+        d.serial_pool : d.pool
     profiled = _profile_document_start()
-    w = _acquire(d)
+    w = _acquire(d, pool)
     try
         U, P = w.U, w.P
         # An evaluation at cells leaves the output of no whole-domain one.
@@ -1085,7 +1090,7 @@ function evaluate(f, d::PlanDocument, u, p, t, fs = nothing, shifts = (); at_cel
         # whole-domain bounds scan so only the callback's indices are read.
         return f(@inbounds view(w.du, remap))
     finally
-        _release(d, w)
+        _release(d, w, pool)
         _profile_document_stop(profiled, d.path, gc === nothing ? :domain : :cells, gc === nothing ? 0 : size(gc.cells, 2))
     end
 end
@@ -1347,6 +1352,34 @@ function Base.iterate(x::DeferredPoints)
 end
 function Base.iterate(::DeferredPoints, (v, i))
     return i > length(v) ? nothing : (v[i], (v, i + 1))
+end
+
+"""The vector of a point list, built at its first use when deferred."""
+point_vector(x::Vector) = x
+point_vector(x::DeferredPoints) = resolve(x.data)
+
+# The band products' loops. An operator's point list is typed as a union of a
+# vector and a deferred list, so a loop over the field itself is not inferred
+# and boxes every entry; these take the vector. `k` is a point's index in the
+# band values: its position for an operator's points, its first entry for a
+# leaf's.
+function _band_jvp!(out, vals, pts::Vector{NTuple{3, Int}}, v, ::Val{leaf}) where {leaf}
+    @inbounds for (i, (k, r, c)) in enumerate(pts)
+        out[r] += vals[leaf ? k : i] * v[c]
+    end
+    return out
+end
+function _band_vjp!(out, vals, pts::Vector{NTuple{3, Int}}, w, ::Val{leaf}) where {leaf}
+    @inbounds for (i, (k, r, c)) in enumerate(pts)
+        out[c] += vals[leaf ? k : i] * w[r]
+    end
+    return out
+end
+function _band_entries!(out, vals, pts::Vector{NTuple{3, Int}})
+    for (k, r, c) in pts
+        addentry!(out, r, c, vals[k])
+    end
+    return out
 end
 
 """
@@ -1897,21 +1930,13 @@ function jac!(op::PlannedOperator, out, u, p, t)
 end
 
 function jvp_u!(op::PlannedOperator, out, u, p, t, v)
-    return with_band_values(op, u, p, t) do vals
-        @inbounds for (k, (_, r, c)) in enumerate(op.points)
-            out[r] += vals[k] * v[c]
-        end
-        out
-    end
+    pts = point_vector(op.points)
+    return with_band_values(vals -> _band_jvp!(out, vals, pts, v, Val(false)), op, u, p, t)
 end
 
 function vjp_u!(op::PlannedOperator, out, u, p, t, w)
-    return with_band_values(op, u, p, t) do vals
-        @inbounds for (k, (_, r, c)) in enumerate(op.points)
-            out[c] += vals[k] * w[r]
-        end
-        out
-    end
+    pts = point_vector(op.points)
+    return with_band_values(vals -> _band_vjp!(out, vals, pts, w, Val(false)), op, u, p, t)
 end
 
 # ---------------------------------------------------------------------------
@@ -2031,24 +2056,16 @@ function rhs!(o::LeafOperator, out, x, p, t)
 end
 
 function jac!(o::LeafOperator, out, x, p, t)
+    pts = point_vector(o.points)
     return with_full_state(o, x) do u
-        with_band_values(o.op, u, p, t) do vals
-            for (k, r, c) in o.points
-                addentry!(out, r, c, vals[k])
-            end
-            out
-        end
+        with_band_values(vals -> _band_entries!(out, vals, pts), o.op, u, p, t)
     end
 end
 
 function jvp_u!(o::LeafOperator, out, x, p, t, v)
+    pts = point_vector(o.points)
     return with_full_state(o, x) do u
-        with_band_values(o.op, u, p, t) do vals
-            @inbounds for (k, r, c) in o.points
-                out[r] += vals[k] * v[c]
-            end
-            out
-        end
+        with_band_values(vals -> _band_jvp!(out, vals, pts, v, Val(true)), o.op, u, p, t)
     end
 end
 
@@ -2070,13 +2087,9 @@ function ft!(o::LeafOperator, out, x, p, t)
 end
 
 function vjp_u!(o::LeafOperator, out, x, p, t, w)
+    pts = point_vector(o.points)
     return with_full_state(o, x) do u
-        with_band_values(o.op, u, p, t) do vals
-            @inbounds for (k, r, c) in o.points
-                out[c] += vals[k] * w[r]
-            end
-            out
-        end
+        with_band_values(vals -> _band_vjp!(out, vals, pts, w, Val(true)), o.op, u, p, t)
     end
 end
 
@@ -2461,8 +2474,9 @@ Jacobian source is checked at setup and native compilation is deferred until
 first use. Set `eager_jacobians = true` to validate native Jacobian builds
 during setup. `cache`, a dictionary, reuses eagerly built documents across
 plans with the same effective worker budget. `threads` bounds the workers of
-full-domain RHS workspaces when EarthSciAST supports threaded workspaces.
-Otherwise the effective budget is one.
+every whole-domain document workspace (the right-hand side, Jacobian,
+time-derivative, switching and adjoint-product documents) when EarthSciAST
+supports threaded workspaces. Otherwise the effective budget is one.
 
 A plan with `forcing` reads data (§8.4): its model, at `model` (default: its
 `inputs.model.path` relative to `dir`) and checked against the plan's hash,
@@ -2515,7 +2529,7 @@ function plan_problem(
     )
     threads >= 1 || throw(ConfigError("threads = $threads: at least one executor thread"))
     builds = PassBuilds(passes)
-    rhs_workers = hasmethod(EarthSciAST.rhs_workspace, Tuple{EarthSciAST.RhsProgram, Int}) ?
+    doc_workers = hasmethod(EarthSciAST.rhs_workspace, Tuple{EarthSciAST.RhsProgram, Int}) ?
         Int(min(threads, Threads.nthreads())) : 1
     VersionNumber(plan["esm_integrator"]) == SPEC_VERSION ||
         throw(ConfigError("plan is for spec $(plan["esm_integrator"]); this implementation implements $SPEC_VERSION"))
@@ -2602,7 +2616,7 @@ function plan_problem(
     # Each derived document or observeds-only selection is built once (§8.1).
     function build_doc(op, kind, observeds_only)
         path, h, bytes = checked_path(op, kind)
-        workers = kind == "rhs" ? rhs_workers : 1
+        workers = doc_workers
         entry = get(plan["operators"], op, nothing)
         observeds_only = observeds_only ||
             (kind == "frozen_residual" && get(entry, "frozen_gives_residual", false) === true && haskey(entry, "forcing"))
@@ -2739,7 +2753,7 @@ function plan_problem(
                 return nothing
             end
             # Built now, from the document the check loaded.
-            return docs[(n, kind, false)] = build_plan_document(path, n, tspan; builds, parsed, arrays = slots)
+            return docs[(n, kind, false)] = build_plan_document(path, n, tspan; builds, parsed, arrays = slots, threads = doc_workers)
         end
         return doc(n, kind)
     end
@@ -2764,7 +2778,7 @@ function plan_problem(
             throw(ConfigError("the plan has kept observeds and no kept document $KEPT_DOCUMENT"))
         kept_path, _, kept_bytes = checked_rel(KEPT_DOCUMENT, "the kept document")
         # Among `docs`, so that its baked parameters are checked as the others'.
-        docs[("kept", "kept", false)] = build_plan_document(kept_path, "kept", tspan; builds, json = String(kept_bytes), arrays = slots)
+        docs[("kept", "kept", false)] = build_plan_document(kept_path, "kept", tspan; builds, json = String(kept_bytes), arrays = slots, threads = doc_workers)
     end
     # §6.13 (D251): each solved operator's invariant document, built as a
     # map document.
@@ -2775,14 +2789,14 @@ function plan_problem(
         haskey(plan["derived"], rel) && plan["derived"][rel]["kind"] == "invariant" ||
             throw(ConfigError("operator '$o' has invariant observeds and no invariant document $rel"))
         path, _, _ = checked_rel(rel, "the invariant document of '$o'")
-        invariant_docs[o] = docs[(o, "invariant", false)] = build_plan_document(path, "invariant", tspan; builds, arrays = slots)
+        invariant_docs[o] = docs[(o, "invariant", false)] = build_plan_document(path, "invariant", tspan; builds, arrays = slots, threads = doc_workers)
     end
     # §6.14 (D262): include handed documents in parameter discovery and the
     # served-plan checks, like the other documents that produce observeds.
     handed_docs = map(hspans) do h
         get!(docs, (h.document, "handed", false)) do
             path, _, bytes = checked_rel(h.document, "the handed document")
-            build_plan_document(path, h.node, tspan; builds, json = String(bytes), arrays = slots)
+            build_plan_document(path, h.node, tspan; builds, json = String(bytes), arrays = slots, threads = doc_workers)
         end
     end
     # A held operator's documents hold its held observeds as states beside
@@ -2986,7 +3000,7 @@ function plan_problem(
                 x = with_shifts(JSON.parse(source), mine; reductions = true)
                 x === nothing && return :plain
                 raw = with_plan_document_error(joinpath(dir, "derived/$n.$kind.esm"), n) do
-                    build_plan_document(joinpath(dir, "derived/$n.$kind.esm"), n, tspan; builds, json = JSON.json(x), arrays = slots)
+                    build_plan_document(joinpath(dir, "derived/$n.$kind.esm"), n, tspan; builds, json = JSON.json(x), arrays = slots, threads = doc_workers)
                 end
                 P = kind == "vjp" ? param_product(n, kind, entry, L, pnames, (_, _) -> raw) : hvp_product(n, kind, entry, L, pnames, (_, _) -> raw)
                 shifts = NTuple{3, Int}[
@@ -3008,7 +3022,7 @@ function plan_problem(
         return DeferredBuild{SwitchingDocs}() do
             with_plan_inputs(kv, store, invs) do
                 json = JSON.parse(rhs_src)
-                g = bj(switching_document(json, mine), "rhs")
+                g = bj(switching_document(json, mine), "rhs"; threads = r.threads)
                 gsites = NTuple{3, Int}[(sites[k][2], first_slot(g, cell1(function_name(k), s)), site_cells(s)) for (k, s) in mine]
                 srhs = shifted(json, "rhs", r)
                 jac_kind = restricted ? "split_jacobian" : "jacobian"
@@ -3064,7 +3078,7 @@ function plan_problem(
         jac_path = j === nothing ? "" : j.path
         if haskey(deferred, n)
             jac_path, src = deferred[n]
-            j = deferred_document(jac_path, src, n, tspan, L, pnames, builds)
+            j = deferred_document(jac_path, src, n, tspan, L, pnames, builds, doc_workers)
         end
         restricted = endswith(jac_path, ".split_jacobian.esm")
         # Use the current operator's parse for switching and for its column
@@ -3693,11 +3707,11 @@ function deferable_jacobian(flat, r, bands)
     return true
 end
 
-function deferred_document(path, src, name, tspan, layout, pnames, builds::PassBuilds)
+function deferred_document(path, src, name, tspan, layout, pnames, builds::PassBuilds, threads::Int = 1)
     kv, store, invs = current_kept(), current_store(), current_invariant_docs()
     return DeferredBuild{PlanDocument}() do
         with_plan_inputs(kv, store, invs) do
-            bind_document(build_plan_document(path, name, tspan; builds, json = src), layout, pnames, name)
+            bind_document(build_plan_document(path, name, tspan; builds, json = src, threads), layout, pnames, name)
         end
     end
 end

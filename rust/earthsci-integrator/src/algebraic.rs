@@ -37,6 +37,12 @@ pub type ValuesWithResidual = (Vec<Vec<f64>>, Option<Vec<f64>>);
 /// An algebraic operator's frozen documents (spec/plan.md §6.5), evaluated
 /// at a model state `x`.
 pub trait FrozenEval: Send + Sync {
+    /// A planned evaluator's whole-domain document budget (D270).
+    #[doc(hidden)]
+    fn document_threads(&self) -> Option<&earthsci_integrator_planner::numeric::DocumentThreads> {
+        None
+    }
+
     /// The forcing refresh boundaries when used as a step-limit evaluator.
     fn forcing_refresh_times(&self) -> &[f64] {
         &[]
@@ -2652,7 +2658,7 @@ fn attempt<T: Scalar>(
                 prepare(&mut s);
                 // Each group's step length (D172): the first of 1, 1/2, …,
                 // 2^-10 that decreases its own merit, else the first of the
-                // step's breakpoints that does (D270), else 2^-10.
+                // step's breakpoints that does (D271), else 2^-10.
                 let mut alpha = vec![1.0; ng];
                 // D256: per element, the retained trial's iterate and its
                 // unscaled and scaled G.
@@ -2792,7 +2798,7 @@ fn attempt<T: Scalar>(
                             }
                         }
                     }
-                    // D270: a group the ladder left undecided tries the
+                    // D271: a group the ladder left undecided tries the
                     // breakpoints of its projected path Π(z + α s): the
                     // lengths α in (2^-10, 1) at which a free unknown
                     // reaches its bound along s, nearest first, at most

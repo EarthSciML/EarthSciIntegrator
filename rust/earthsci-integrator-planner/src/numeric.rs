@@ -13,7 +13,7 @@ use earthsci_ast::{
 };
 use earthsci_astdiff::{JacEntry, RIdx};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// The blocks of `map` (canonical start, program offset, length) clipped to
@@ -606,6 +606,8 @@ fn problem_initial_state(prob: &earthsci_ast::EsmProblem, dofs: &Dofs) -> Result
 /// is `f(u, p, t)` at the `t` beside it when `valid`.
 struct Scratch {
     ws: RhsWorkspace,
+    /// The thread budget `ws` was made with ([`DocumentThreads`]).
+    threads: usize,
     u: Vec<f64>,
     p: Vec<f64>,
     du: Vec<f64>,
@@ -723,12 +725,53 @@ struct ForcingSets {
     default_bufs: Vec<Option<Arc<[f64]>>>,
 }
 
+/// The threads one whole-domain evaluation of a [`Program`] may run on,
+/// the calling thread included: a handle that the programs of one loaded
+/// plan share, so that the run's thread setting reaches all of them
+/// (spec/partitioning.md §4, D270). Clones share the value. The
+/// default, and every value below 2, is 1: the program's workspaces run
+/// serially (EarthSciAST's `new_workspace`). Above 1 they are EarthSciAST's
+/// threaded workspaces (`new_workspace_threaded`), whose results are the
+/// serial ones bit for bit, so the budget changes no result. Evaluations at
+/// cells, in groups or in lanes ([`Program::cell_program`]) are always
+/// serial: they get their parallelism from the executor threads.
+#[derive(Clone, Debug, Default)]
+pub struct DocumentThreads(Arc<AtomicUsize>);
+
+impl DocumentThreads {
+    /// A budget of `threads` (values below 2 are 1).
+    pub fn new(threads: usize) -> DocumentThreads {
+        let d = DocumentThreads::default();
+        d.set(threads);
+        d
+    }
+
+    /// Sets the budget of every program sharing this handle. A program's
+    /// workspaces made under another budget are replaced as it takes them.
+    pub fn set(&self, threads: usize) {
+        self.0.store(threads.max(1), Ordering::Relaxed);
+    }
+
+    /// The budget, at least 1.
+    pub fn get(&self) -> usize {
+        self.0.load(Ordering::Relaxed).max(1)
+    }
+
+    /// Whether `self` and `other` are the same handle.
+    pub fn same(&self, other: &DocumentThreads) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
 /// A document's right-hand side, compiled by EarthSciAST (`rhs_program`),
 /// with the permutation between its own state layout and the canonical
 /// order. It may be evaluated from several threads at once: each takes a
-/// workspace from a pool (an `RhsWorkspace` is not `Sync`).
+/// workspace from a pool (an `RhsWorkspace` is not `Sync`). Its
+/// whole-domain evaluations run on up to its [`DocumentThreads`] budget.
 pub struct Program {
     prog: RhsProgram,
+    /// The thread budget of its whole-domain workspaces.
+    threads: DocumentThreads,
     /// The parameters at their defaults, in the program's order.
     p: Vec<f64>,
     forcing: ForcingSet,
@@ -891,7 +934,33 @@ impl Program {
             observed: None,
             pool: Mutex::new(Vec::new()),
             read_of: OnceLock::new(),
+            threads: DocumentThreads::default(),
         })
+    }
+
+    /// This program with its whole-domain evaluations on the budget
+    /// `threads` ([`DocumentThreads`]) in place of its own (serial) one.
+    pub fn with_document_threads(mut self, threads: DocumentThreads) -> Program {
+        self.threads = threads;
+        self.pool.get_mut().expect("workspace pool").clear();
+        self
+    }
+
+    /// The thread budget of this program's whole-domain evaluations.
+    pub fn document_threads(&self) -> &DocumentThreads {
+        &self.threads
+    }
+
+    /// Tests only: the thread budgets of the workspaces in this program's
+    /// pool, which its whole-domain evaluations made.
+    #[doc(hidden)]
+    pub fn pooled_workspace_threads(&self) -> Vec<usize> {
+        self.pool
+            .lock()
+            .expect("workspace pool")
+            .iter()
+            .map(|s| s.threads)
+            .collect()
     }
 
     /// [`Program::new`] of the document `doc` with every observed of its
@@ -1740,15 +1809,27 @@ impl Program {
         extra: &[(usize, &[f64])],
         g: impl FnOnce(&[f64]) -> R,
     ) -> Result<R, String> {
-        let popped = self.pool.lock().expect("workspace pool").pop();
+        let threads = self.threads.get();
+        // A workspace made under another budget is dropped, and one made
+        // for this budget in its place.
+        let popped = self
+            .pool
+            .lock()
+            .expect("workspace pool")
+            .pop()
+            .filter(|s| s.threads == threads);
         let mut s = popped.unwrap_or_else(|| {
             let n = self.prog.n_states();
-            let mut ws = self.prog.new_workspace();
+            let mut ws = match std::num::NonZeroUsize::new(threads) {
+                Some(t) if t.get() > 1 => self.prog.new_workspace_threaded(t),
+                _ => self.prog.new_workspace(),
+            };
             // `du` is this scratch's own, zero when allocated, and only the
             // program writes it: the rows it never writes stay zero.
             ws.set_keep_unwritten(true);
             Scratch {
                 ws,
+                threads,
                 u: vec![0.0; n],
                 p: vec![0.0; self.p.len()],
                 du: vec![0.0; n],
@@ -2671,6 +2752,142 @@ mod tests {
         let sets = prog.sets.lock().unwrap();
         assert!(sets.default_bufs[b].is_none());
         assert!(sets.default_bufs[s].is_none());
+    }
+
+    /// A whole-domain program large enough for EarthSciAST to split its
+    /// instructions across threads: two coupled states over 20,000 cells.
+    fn threaded_test_program() -> (Program, Dofs) {
+        let n = 20_000;
+        let doc = serde_json::json!({
+            "esm": "2.4.0", "metadata": {"name": "document-threads"},
+            "index_sets": {"cell": {"kind": "interval", "size": n}},
+            "models": {"M": {
+                "variables": {
+                    "x": {"type": "unknown", "shape": ["cell"], "default": 0.5},
+                    "y": {"type": "unknown", "shape": ["cell"], "default": 0.25},
+                    "k": {"type": "parameter", "default": 1.5}
+                },
+                "equations": [
+                    {"lhs": {"op": "D", "args": ["x"], "wrt": "t"},
+                     "rhs": {"op": "-", "args": [
+                        {"op": "sin", "args": [{"op": "*", "args": ["x", "y", "t"]}]},
+                        {"op": "*", "args": ["k", "x", {"op": "exp", "args": [{"op": "-", "args": ["y"]}]}]}]}},
+                    {"lhs": {"op": "D", "args": ["y"], "wrt": "t"},
+                     "rhs": {"op": "/", "args": [
+                        {"op": "*", "args": ["k", "x", "x"]},
+                        {"op": "+", "args": [1.0, {"op": "*", "args": ["y", "y"]}]}]}}
+                ]
+            }}
+        });
+        let dofs = Dofs::from_shapes([("M.x".into(), vec![n]), ("M.y".into(), vec![n])]);
+        let prog = Program::new(&doc, (0.0, 1.0), &dofs).unwrap();
+        (prog, dofs)
+    }
+
+    /// A program's whole-domain evaluations on a thread budget give the
+    /// serial program's values bit for bit, on workspaces made for that
+    /// budget; a budget of 1 (the default) keeps serial workspaces, and a
+    /// change of the shared budget replaces the pooled ones (D270).
+    #[test]
+    fn threaded_document_evaluation_is_bitwise_serial() {
+        #[cfg(target_os = "linux")]
+        {
+            const CHILD: &str = "ESI_TEST_DOCUMENT_THREAD_WORKERS";
+            if std::env::var_os(CHILD).is_none() {
+                // EarthSciAST's pool is process-wide and starts workers on
+                // first dispatch. Isolate this test from other evaluations.
+                let (_, module) = module_path!().split_once("::").unwrap();
+                let test = format!("{module}::threaded_document_evaluation_is_bitwise_serial");
+                let output = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", &test, "--nocapture"])
+                    .env(CHILD, "1")
+                    .env("RAYON_NUM_THREADS", "4")
+                    .output()
+                    .unwrap();
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                assert!(
+                    output.status.success() && stdout.contains("1 passed"),
+                    "{stdout}\n{stderr}"
+                );
+                return;
+            }
+        }
+
+        #[cfg(target_os = "linux")]
+        fn tape_workers() -> usize {
+            std::fs::read_dir("/proc/self/task")
+                .unwrap()
+                .filter_map(|task| std::fs::read_to_string(task.ok()?.path().join("comm")).ok())
+                .filter(|name| name.starts_with("earthsci-tape-"))
+                .count()
+        }
+
+        let (serial, dofs) = threaded_test_program();
+        assert_eq!(serial.document_threads().get(), 1);
+        let budget = DocumentThreads::new(4);
+        let (threaded, _) = threaded_test_program();
+        let threaded = threaded.with_document_threads(budget.clone());
+        assert!(threaded.document_threads().same(&budget));
+        let states = |seed: u64| -> Vec<f64> {
+            (0..dofs.n)
+                .map(|j| 0.1 + splitmix(seed.wrapping_mul(1_000_003) ^ j as u64))
+                .collect()
+        };
+        let forcing = Forcing::empty();
+        for seed in 0..4 {
+            let u = states(seed);
+            let t = 0.3 * seed as f64;
+            let want = serial.eval(&dofs, &u, t, &forcing).unwrap();
+            #[cfg(target_os = "linux")]
+            if seed == 0 {
+                assert_eq!(tape_workers(), 0, "serial evaluation started tape workers");
+            }
+            let got = threaded.eval(&dofs, &u, t, &forcing).unwrap();
+            assert!(want.iter().any(|&v| v != 0.0));
+            assert_eq!(
+                want.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "seed {seed}"
+            );
+        }
+        assert_eq!(serial.pooled_workspace_threads(), [1]);
+        assert_eq!(threaded.pooled_workspace_threads(), [4]);
+        #[cfg(target_os = "linux")]
+        assert!(
+            tape_workers() > 0,
+            "threaded evaluation never dispatched work"
+        );
+        // Concurrent evaluations: each takes its own workspace, and at most
+        // one of them splits at a time (EarthSciAST's pool); all give the
+        // serial values.
+        let u = states(9);
+        let want = serial.eval(&dofs, &u, 0.7, &forcing).unwrap();
+        std::thread::scope(|s| {
+            let hs: Vec<_> = (0..3)
+                .map(|_| s.spawn(|| threaded.eval(&dofs, &u, 0.7, &forcing).unwrap()))
+                .collect();
+            for h in hs {
+                let got = h.join().unwrap();
+                assert!(want
+                    .iter()
+                    .zip(&got)
+                    .all(|(a, b)| a.to_bits() == b.to_bits()));
+            }
+        });
+        assert!(threaded.pooled_workspace_threads().iter().all(|&t| t == 4));
+        // Back to one thread: the next evaluation replaces the workspace it
+        // takes with a serial one, with the same values.
+        budget.set(1);
+        let got = threaded.eval(&dofs, &u, 0.9, &forcing).unwrap();
+        let want = serial.eval(&dofs, &u, 0.9, &forcing).unwrap();
+        assert!(want
+            .iter()
+            .zip(&got)
+            .all(|(a, b)| a.to_bits() == b.to_bits()));
+        assert!(threaded.pooled_workspace_threads().contains(&1));
+        budget.set(0);
+        assert_eq!(budget.get(), 1, "a budget below 1 is 1");
     }
 
     fn cell_test_program() -> Program {

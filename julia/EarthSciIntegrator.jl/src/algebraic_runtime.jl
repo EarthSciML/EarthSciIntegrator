@@ -1413,7 +1413,7 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
             s .*= ω
             # Each group's step length (D172): the first of 1, 1/2, …, 2^-10
             # that decreases its own merit, else the first of the step's
-            # breakpoints that does (D270), else 2^-10.
+            # breakpoints that does (D271), else 2^-10.
             α = ones(ng)
             minimum_eval = nothing
             if m.linesearch === :backtracking
@@ -1465,7 +1465,7 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
                     s[accepted] .= step[accepted]
                 end
                 if !all(done)
-                    # D270: a group the ladder left undecided tries the
+                    # D271: a group the ladder left undecided tries the
                     # breakpoints of its projected path Π(z + α s): the lengths α
                     # in (2^-10, 1) at which a free unknown reaches its bound
                     # along s, nearest first, at most `trials` of them, each by
