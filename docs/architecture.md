@@ -559,12 +559,14 @@ Julia additionally has AD on the RHS as a fallback for primitives, through Diffe
   - Halo contributions are summed into the owning rank, in a fixed order, before writing.
 - Field and forcing gradients stream to EarthSciIO sinks (U12).
 
-**Validation gates.**
-- Dot-product identity per leaf step.
-- FD on the frozen tape.
+**Validation gates.** See the M4 acceptance criteria in §14 and [D272](decisions.md#decisions).
+
+- Julia's dot-product identity per leaf step, per macro step and over the whole run.
 - Hand adjoint against the Enzyme-on-step oracle (Julia).
 - Bitwise replay.
 - Julia ↔ Rust gradient agreement at tolerance.
+
+Frozen-tape finite differences (`fd_gradient`) are a conformance check on small fixtures (spec/adjoint.md §7.2).
 
 ## 11. Output and restart
 

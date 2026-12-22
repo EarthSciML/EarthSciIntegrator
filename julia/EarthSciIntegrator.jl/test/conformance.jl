@@ -261,20 +261,36 @@ function dot_product_mismatches(id, run, grad; pmask = trues(length(run.p)))
     # The whole run: the frozen-tape tangent of J against the gradient.
     δu, δp = direction(rng, run.u0), direction(rng, run.p) .* pmask
     δp[run.bound_params] .= 0
-    _, outs, qd = replay(run, dual(run.u0, δu), dual(run.p, δp))
+    # Evaluate the objective itself on the Dual replay, independently of the
+    # reverse pass's functional weights.
+    J = functional_value(run, replay(run, dual(run.u0, δu), dual(run.p, δp))...)
+    δJ = ForwardDiff.partials(J)[1]
     _, ū0, p̄ = grad
-    # The left side's terms: the tangent of each point term's DOFs times its weight.
-    F = run.functional
-    if F.over === :time
-        λ1, δu1 = [1.0], [ForwardDiff.partials(qd)[1]]
-    else
-        w = EarthSciIntegrator.phi_gradient(F, length(run.u0))
-        finals = F.over === :final ? [last(outs)] : [o for o in outs if o[1] > run.tspan[1]]
-        λ1 = reduce(vcat, [w for _ in finals])
-        δu1 = reduce(vcat, [partials(u) for (_, u) in finals])
-    end
-    whole = dot_mismatch(λ1, δu1, ū0, δu, p̄, δp, active_params)
+    whole = dot_mismatch([1.0], [δJ], ū0, δu, p̄, δp, active_params)
     return (; worst_step, worst_macro, whole, nsteps, worst_info)
+end
+
+@testset "whole-run dot product differentiates the final O3 mean" begin
+    cfg = Dict{String, Any}(
+        "esm_integrator" => string(SPEC_VERSION),
+        "model" => "toy:photostationary_cells",
+        "schedule" => Dict("leaf" => "photochemistry", "alg" => "Tsit5", "dt" => 10.0),
+        "step" => Dict("dt" => 60.0),
+        "adjoint" => Dict(
+            "functional" => Dict("mean" => "O3", "over" => "final"),
+            "wrt" => ["u0", "params:numeric"]
+        )
+    )
+    # Save only an earlier state. The final mean uses the end of the replay.
+    prob = EarthSciIntegrator.photostationary_cells(4)
+    run = forward!(build_run(cfg; prob, tspan = (0.0, 120.0), saveat = [60.0]); history = true)
+    @test run.retcode == "Success"
+    J, ū0, p̄ = gradient(run)
+    id, rtol = "photostationary_cells.final_mean", 1.0e-12
+    @test dot_product_mismatches(id, run, (J, ū0, p̄)).whole <= rtol
+    # A sum seed would multiply both cotangents by the number of cells.
+    n = length(run.functional.dofs)
+    @test dot_product_mismatches(id, run, (J, n .* ū0, n .* p̄)).whole > rtol
 end
 
 function check_dot_product(case, run, chk, grad = gradient(run); pmask = trues(length(run.p)))

@@ -582,6 +582,7 @@ Sources of the tangent:
 - **Rust:** none in v1. Rust has no forward sensitivities (D36) and does not write a tangent-linear step per family. Rust adjoints are gated instead by agreement with Julia's gradient at tolerance (§7.5, conformance tier 3) (D44, D272). The exact dot-product gate of M4 is Julia's.
 
 The same identity is checked for the composition over one macro step and over a whole run, through the combinators of §5.
+For the whole run, Julia evaluates `functional_value` on the Dual replay to obtain the directional derivative of $\mathcal{J}$ independently of the adjoint's objective seed. The mismatch uses this scalar as the single term on the left.
 
 ### 7.2 Finite differences on the frozen tape
 
