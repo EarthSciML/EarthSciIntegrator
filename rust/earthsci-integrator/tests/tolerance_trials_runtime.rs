@@ -526,3 +526,92 @@ fn reused_singular_ros2_half_step_retries_with_a_fresh_jacobian() {
     let out = spec.forward(&spec.u0(), &spec.problem.p).unwrap();
     assert_eq!(out.outputs.last().unwrap().1, [1.0]);
 }
+
+#[test]
+fn a_reused_matrix_that_leaves_a_non_finite_state_is_retaken() {
+    use earthsci_integrator::config::RunConfig;
+    use earthsci_integrator::leaf::trial_factor_refusals;
+    use earthsci_integrator::operator::{Call, MatrixStorage, Operator, Structure};
+    use earthsci_integrator::toy::ToyProblem;
+    use std::sync::Arc;
+
+    // D273: the first trial has the size 1e-4 (the first-pair estimate of a
+    // rate of 0 over the interval 1). The rate is 0 for its whole substep and
+    // 1e200 for its halves, so the trial start's Jacobian (0) gives the first
+    // half a stage of 1e200 and a second one of 1e400. With its own Jacobian
+    // the half goes to the steady state 1.
+    fn rate(p: &[f64]) -> f64 {
+        if p[0] > 0.75e-4 {
+            0.0
+        } else {
+            1e200
+        }
+    }
+    struct Relax;
+    impl Operator<f64> for Relax {
+        fn name(&self) -> &str {
+            "relax"
+        }
+        fn structure(&self) -> Structure {
+            Structure::Dense
+        }
+        fn depends_on_t(&self) -> bool {
+            false
+        }
+        fn linear_in_u(&self) -> bool {
+            true
+        }
+        fn writes(&self) -> Vec<usize> {
+            vec![0]
+        }
+        fn provides(&self, call: Call) -> bool {
+            matches!(call, Call::Rhs | Call::Jac | Call::JvpU | Call::VjpU)
+        }
+        fn rhs(&self, out: &mut [f64], u: &[f64], p: &[f64], _: f64) {
+            out[0] -= rate(p) * (u[0] - 1.0);
+        }
+        fn jac(&self, out: &mut MatrixStorage<f64>, _: &[f64], p: &[f64], _: f64) {
+            out.add(0, 0, -rate(p));
+        }
+        fn jvp_u(&self, out: &mut [f64], _: &[f64], p: &[f64], _: f64, v: &[f64]) {
+            out[0] -= rate(p) * v[0];
+        }
+        fn vjp_u(&self, out: &mut [f64], u: &[f64], p: &[f64], t: f64, v: &[f64]) {
+            self.jvp_u(out, u, p, t, v);
+        }
+    }
+
+    let problem = ToyProblem {
+        name: "relax".into(),
+        n: 1,
+        param_names: vec!["h".into()],
+        p: vec![1.0],
+        u0: vec![2.0],
+        tspan: (0.0, 1.0),
+        variables: vec!["x".into()],
+        cells: None,
+        operators: vec![Arc::new(Relax)],
+        maps: vec![],
+        invariants: vec![],
+        extents: Default::default(),
+        algebraic: Default::default(),
+        limits: Default::default(),
+        switching: Default::default(),
+        handed: Default::default(),
+        shapes: Default::default(),
+    };
+    let config = RunConfig::from_value(&json!({
+        "esm_integrator": "0.1.0", "model": "toy:relax", "step": {"dt": 1.0},
+        "schedule": {
+            "subcycle": {"leaf": "relax", "alg": "ROS2", "dt": "step", "bind_dt": {"h": "leaf"}},
+            "tolerance": {"reltol": 1e-4, "abstol": 1e-8, "reuse_jacobian": "trial"}
+        }
+    }))
+    .unwrap();
+    let spec = RunSpec::with_problem(problem, &config, (0.0, 1.0), None).unwrap();
+    let (_, retaken) = trial_factor_refusals();
+    let out = spec.forward(&spec.u0(), &spec.problem.p).unwrap();
+    let x = out.outputs.last().unwrap().1[0];
+    assert!((x - 1.0).abs() < 1e-8, "x {x}");
+    assert!(trial_factor_refusals().1 > retaken);
+}
