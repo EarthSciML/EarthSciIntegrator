@@ -153,20 +153,21 @@ so nothing reads the value. A property of the plan, fixed when it is loaded.
 needs_end_value(leaf::LeafNode, isroot::Bool) = isroot || !(leaf.dt === :step || leaf.dt === :accumulated)
 
 """
-    leaf_forward(leaf, cs, u, p, ta, tb, path, Δmacro, stops; sample, end_value) -> LeafOutcome
+    leaf_forward(leaf, cs, u, p, ta, tb, path, Δmacro, stops; sample, end_value, step_params) -> LeafOutcome
 
 Advance `leaf` over `[ta, tb]` from `u` with its controller (state `cs`,
 persistent across invocations). `stops` are the stops inside the interval,
 sorted, ending with `tb` (spec/methods.md §10). `p` already has the `node` and
-`macro` bindings applied; the `leaf` binding is applied per step.
+`macro` bindings applied. When supplied, `step_params(h)` provides the
+parameters with the leaf step binding for an attempt of size `h`.
 """
 function leaf_forward(
         leaf::LeafNode, cs::ControllerState, u0::Vector{Float64}, p, ta::Float64, tb::Float64,
-        path::String, Δmacro::Float64, stops::Vector{Float64}; sample = nothing, end_value::Bool = true
+        path::String, Δmacro::Float64, stops::Vector{Float64}; sample = nothing, end_value::Bool = true, step_params = nothing
     )
     held = any(holds, leaf.ops.ops)
     function advance(workspace)
-        integrate() = _leaf_forward(leaf, cs, u0, p, ta, tb, path, Δmacro, stops, held, workspace, sample, end_value)
+        integrate() = _leaf_forward(leaf, cs, u0, p, ta, tb, path, Δmacro, stops, held, workspace, sample, end_value, step_params)
         return held ? with_held_inputs(integrate) : integrate()
     end
     m = leaf.method
@@ -176,7 +177,7 @@ function leaf_forward(
     return advance(nothing)
 end
 
-function _leaf_forward(leaf, cs, u0, p, ta, tb, path, Δmacro, stops, held, workspace, sample, end_value::Bool = true)
+function _leaf_forward(leaf, cs, u0, p, ta, tb, path, Δmacro, stops, held, workspace, sample, end_value::Bool, step_params)
     tab = leaf.tab
     adaptive = is_adaptive(leaf)
     cc = tab.controller
@@ -198,7 +199,7 @@ function _leaf_forward(leaf, cs, u0, p, ta, tb, path, Δmacro, stops, held, work
     fsal_h = NaN
     lb = filter(b -> b.second === :leaf, leaf.bindings)
     leaf_bound = !isempty(lb)
-    pstep(h) = apply_bindings(p, lb, h, 0.0, 0.0)
+    pstep(h) = step_params === nothing ? apply_bindings(p, lb, h, 0.0, 0.0) : step_params(h)
     reuse_stage = !held && !has_frozen(leaf.ops)
     # Switching surfaces (spec/methods.md §16): the leaf's mode, its
     # operators in that mode, and the monitors at the current state.
