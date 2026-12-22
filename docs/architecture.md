@@ -559,12 +559,14 @@ Julia additionally has AD on the RHS as a fallback for primitives, through Diffe
   - Halo contributions are summed into the owning rank, in a fixed order, before writing.
 - Field and forcing gradients stream to EarthSciIO sinks (U12).
 
-**Validation gates.**
-- Dot-product identity per leaf step.
-- FD on the frozen tape.
+**Validation gates.** See the M4 acceptance criteria in §14 and [D272](decisions.md#decisions).
+
+- Julia's dot-product identity per leaf step, per macro step and over the whole run.
 - Hand adjoint against the Enzyme-on-step oracle (Julia).
 - Bitwise replay.
 - Julia ↔ Rust gradient agreement at tolerance.
+
+Frozen-tape finite differences (`fd_gradient`) are a conformance check on small fixtures (spec/adjoint.md §7.2).
 
 ## 11. Output and restart
 
@@ -643,7 +645,7 @@ RFC drafts for every ask are in [`rfcs/`](rfcs/). Needed-by dates reflect what t
 | M1 | Core in both languages: ERK/SSP, Rosenbrock, SDIRK; PI control; `leaf`/`sequence`/`strang`/`subcycle`/`map`; batched block LU; tape; method adjoints. Julia on the SciMLBase interfaces (D33) with Krylov.jl and NonlinearSolve.jl (D32). | Conformance tiers 2–3 on toy problems, including the `ReverseDiffAdjoint` oracle per family |
 | M2 | Planner v1: provenance, locality, DOF sets, band models, strategy rules, plan goldens; data-fed parameters planned and supplied, with every esm data-source feature through EarthSciAST and EarthSciIO providers and forcing epochs on one rank (D87) | Tier 1 on reseact-shaped fixtures; the M2 end-to-end cases, the data cases `data_decay`, `data_monthly` and `data_points` included (spec/toy-problems.md §4) |
 | M3 | reseact forward, shared memory: shards, lane pools (per-cell dt), dynamic re-sharding, epochs at reseact's scale (forcing slices per lane; the epoch mechanism itself is M2's, D87); time-derivative documents for Rosenbrock leaves (D102); specified in [`../spec/partitioning.md`](../spec/partitioning.md) | 24 h of CONUS reseact with the prototype's schedule and methods: the Rust run agrees with the Julia reference run (`dt_scope: global`) by the `cross_language` rule to $10^{-9}$ where the two take the same steps, and where they take different steps each is compared with a tight-tolerance Julia truth run, Rust passing if its error is at most twice Julia's (D108, spec/partitioning.md §9.5), and each implementation's **solve time** with `dt_scope: cell` is **at most 2,182 s**, the prototype's recorded native solve time (8 threads, same node type; build time reported, not gated); `dt_scope: cell` bitwise invariant to shard and thread count. Agreement with the prototype itself is reported, not gated (D96) |
-| M4 | reseact adjoint: params, then u0, gridded emissions, forcing (needs U7, U8, U9 and, in Rust, U12); forward sensitivities with dt tangents in Julia (D36) | On reseact, 48 h of CONUS with `global` chemistry (D129): Julia's exact dot product against the frozen-tape forward-sensitivity tangent (D40), frozen-tape finite differences on a sample of parameters, bitwise replay, and Rust agreeing with Julia to 1e-9 where steps agree, by D108's rule where they do not (D44). The prototype's 48 h gradient is reported, not gated (D129 amends D16) |
+| M4 | reseact adjoint: params, then u0, gridded emissions, forcing (needs U7, U8, U9 and, in Rust, U12); forward sensitivities with dt tangents in Julia (D36) | On reseact, 48 h of CONUS with `global` chemistry (D129): Julia's exact dot product against the frozen-tape forward-sensitivity tangent (D40), bitwise replay, and Rust agreeing with Julia to 1e-9 where steps agree, by D108's rule where they do not (D44, D272). The prototype's 48 h gradient is reported, not gated (D129 amends D16) |
 | M4b | eqice on shared memory (D37): `solve` nodes (Newton–Krylov, Picard, PTC, bounded per D95), index-1 DAEs (D122), IMEX columns, PISM limits, maps; maps and limits as derived documents (D132), U9's `column_block` | Test F (31×31×61) against the C++ dumps |
 | M5 | MPI: ranks, halo exchange, deterministic reductions, distributed I/O; multi-rank conformance in CI | reseact at 2×2.5° and 0.25° |
 | M5g | Julia XLA GPU: kernel-layer lowering, one program per leaf step, lane pools at fixed capacity, in-node multi-GPU via XLA collectives, device checkpoints | reseact forward and adjoint on GPU match CPU to tolerance, in two configurations (D28): f64 state, and mixed (f32 transport state, 16-bit W, chemistry on CPU). Bitwise run-to-run on one device |
