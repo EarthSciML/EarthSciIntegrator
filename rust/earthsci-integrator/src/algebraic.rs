@@ -37,6 +37,12 @@ pub type ValuesWithResidual = (Vec<Vec<f64>>, Option<Vec<f64>>);
 /// An algebraic operator's frozen documents (spec/plan.md §6.5), evaluated
 /// at a model state `x`.
 pub trait FrozenEval: Send + Sync {
+    /// A planned evaluator's whole-domain document budget (D270).
+    #[doc(hidden)]
+    fn document_threads(&self) -> Option<&earthsci_integrator_planner::numeric::DocumentThreads> {
+        None
+    }
+
     /// The forcing refresh boundaries when used as a step-limit evaluator.
     fn forcing_refresh_times(&self) -> &[f64] {
         &[]

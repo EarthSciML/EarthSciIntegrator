@@ -34,7 +34,8 @@ use earthsci_ast::{
     RuntimeArrayParameters, SlotKind, TermOrigin,
 };
 use earthsci_integrator_planner::numeric::{
-    band_field, band_operators, band_scatter, CellProgram, CellScratch, Dofs, Forcing, Program,
+    band_field, band_operators, band_scatter, CellProgram, CellScratch, DocumentThreads, Dofs,
+    Forcing, Program,
 };
 use earthsci_integrator_solvers::linalg::{
     CellBlockLayout, ColumnAxis, ColumnLayout, ColumnVar, PreparedScatter, ReducedScatter,
@@ -2083,7 +2084,9 @@ impl Document {
             .collect::<Result<Vec<_>, _>>()?;
         // §8.4.1: every forcing slot is a data-fed parameter of the plan or
         // a kept observed (spec/plan.md §6.12).
-        let prog = Program::from_program(prog, dofs)?;
+        // D270: its whole-domain evaluations on the run's thread budget.
+        let prog = Program::from_program(prog, dofs)?
+            .with_document_threads(timeline.document_threads().clone());
         let kept = timeline.kept();
         if let Some(slot) = prog.program().forcing_slots().iter().find(|s| {
             s.kind != SlotKind::ArrayParameter
@@ -4198,6 +4201,40 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
                 out.add(r, c, T::from_f64(f64::NAN));
             }
         }
+    }
+}
+
+/// Sets the budget on the timelines carried by the problem's planned
+/// evaluators. The timeline also supplies the budget for documents built
+/// on first use.
+pub(crate) fn set_document_threads<T: Scalar>(problem: &ToyProblem<T>, threads: usize) {
+    let operators = problem
+        .operators
+        .iter()
+        .filter_map(|op| op.as_any()?.downcast_ref::<PlannedOperator>())
+        .map(|op| op.rhs.timeline.document_threads());
+    let maps = problem
+        .maps
+        .iter()
+        .filter_map(|op| PlannedMap::of(op.as_ref()))
+        .map(|op| op.frozen.resid.timeline.document_threads());
+    let frozen = problem
+        .limits
+        .values()
+        .chain(problem.switching.values())
+        .chain(
+            problem
+                .algebraic
+                .values()
+                .filter_map(|info| info.frozen.as_ref().map(|frozen| &frozen.0)),
+        )
+        .filter_map(|eval| eval.document_threads());
+    let handed = problem
+        .handed
+        .iter()
+        .map(|h| h.eval.resid.timeline.document_threads());
+    for budget in operators.chain(maps).chain(frozen).chain(handed) {
+        budget.set(threads);
     }
 }
 
@@ -7355,6 +7392,10 @@ impl PlannedRelaxCells {
 }
 
 impl crate::algebraic::FrozenEval for PlannedFrozen {
+    fn document_threads(&self) -> Option<&DocumentThreads> {
+        Some(self.resid.timeline.document_threads())
+    }
+
     fn at_cells(&self) -> bool {
         let d = self.observeds.as_ref().unwrap_or(&self.resid);
         d.held.is_none() && d.remap.is_none() && d.shifts.is_empty() && d.scope_cells().is_some()

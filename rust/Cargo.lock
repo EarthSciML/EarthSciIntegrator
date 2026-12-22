@@ -717,7 +717,7 @@ checksum = "e1d926b4d407d372f141f93bb444696142c29d32962ccbd3531117cf3aa0bfa9"
 [[package]]
 name = "earthsci-ast"
 version = "0.22.0"
-source = "git+https://github.com/EarthSciML/EarthSciAST.git?rev=38902183ce8e8d1ec664d7879f1d1027eaea5ca4#38902183ce8e8d1ec664d7879f1d1027eaea5ca4"
+source = "git+https://github.com/EarthSciML/EarthSciAST.git?rev=9e1b16dac568f05c59db9ee5eeaee655d3741090#9e1b16dac568f05c59db9ee5eeaee655d3741090"
 dependencies = [
  "diffsol",
  "earthsciio",
