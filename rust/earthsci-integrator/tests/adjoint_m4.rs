@@ -805,3 +805,121 @@ fn toy_gridded_field() {
         .expect("Box.k is no field");
     assert!(err.to_string().contains("Box.k"), "{err}");
 }
+
+fn plan_field_source(rc: &Value, model: &Value) -> std::collections::BTreeMap<String, Vec<u8>> {
+    earthsci_integrator_planner::plan_in_memory(
+        "field_source.run.json",
+        &serde_json::to_vec(rc).unwrap(),
+        &serde_json::to_vec(model).unwrap(),
+        &Options::default(),
+        &AstDiffBands,
+    )
+    .unwrap()
+    .files()
+    .unwrap()
+}
+
+fn field_source_inputs() -> (Value, Value) {
+    let fixture = repo().join("tests/conformance/plans/fixtures/field_source");
+    let read = |name| serde_json::from_slice(&std::fs::read(fixture.join(name)).unwrap()).unwrap();
+    (read("auto.run.json"), read("model.esm"))
+}
+
+#[test]
+fn gridded_field_requires_parameter_products_and_coverage() {
+    use earthsci_integrator::forcing::DataOptions;
+    use earthsci_integrator::planned::load_plan_files_with;
+    use serde_json::json;
+
+    let (mut rc, model) = field_source_inputs();
+    let mut adjoint = rc.as_object_mut().unwrap().remove("adjoint").unwrap();
+    let data = DataOptions {
+        fields: vec!["Box.s".into()],
+        ..Default::default()
+    };
+    for (products, message) in [
+        (Value::Null, "does not provide vjp_p"),
+        (
+            json!({"functional": adjoint["functional"], "wrt": ["params:Box.e"]}),
+            r#"parameter "Box.s[1]" is outside the plan's adjoint parameter axis"#,
+        ),
+    ] {
+        if !products.is_null() {
+            rc["adjoint"] = products;
+        }
+        let files = plan_field_source(&rc, &model);
+        let lp = load_plan_files_with::<f64>(&files, &data).unwrap();
+        adjoint["wrt"] = json!(["fields:Box.s"]);
+        let config = RunConfig::from_value(&json!({
+            "esm_integrator": rc["esm_integrator"], "model": "model.esm",
+            "schedule": lp.run_config.schedule, "step": rc["step"], "adjoint": adjoint,
+        }))
+        .unwrap();
+        let err = RunSpec::with_problem(lp.problem, &config, lp.tspan, None)
+            .err()
+            .expect("a field-only adjoint needs compiled products for its field");
+        assert!(err.to_string().contains(message), "{err}");
+    }
+}
+
+#[test]
+fn gridded_field_cannot_also_be_a_host_array() {
+    use earthsci_integrator::forcing::DataOptions;
+    use earthsci_integrator::planned::load_plan_with_array_inputs;
+
+    let fixture = repo().join("tests/conformance/plans/fixtures/field_source/auto.golden");
+    let data = DataOptions {
+        fields: vec!["Box.*".into()],
+        ..Default::default()
+    };
+    let err = load_plan_with_array_inputs::<f64, _>(&fixture, &data, ["Box.s"])
+        .err()
+        .expect("the same field cannot be bound through p and the host setter");
+    assert!(err.to_string().contains("field Box.s is held in p"), "{err}");
+}
+
+#[test]
+fn gridded_field_rosenbrock_parameter_products() {
+    use earthsci_integrator::forcing::DataOptions;
+    use earthsci_integrator::planned::load_plan_files_with;
+    use serde_json::json;
+
+    // f_i = s_i (3t - u_i), so both J and f_t depend on each s_i.
+    let (mut rc, mut model) = field_source_inputs();
+    model["models"]["Box"]["variables"]["s"]["default"] = json!([0.75, 1.0, 1.25, 1.5]);
+    model["models"]["Box"]["equations"][0]["rhs"]["expr"] = json!({
+        "op": "*", "args": [
+            {"op": "index", "args": ["s", "i"]},
+            {"op": "-", "args": [
+                {"op": "*", "args": [3.0, "t"]}, {"op": "index", "args": ["u", "i"]}
+            ]}
+        ]
+    });
+    rc["step"]["dt"] = json!(0.5);
+    rc["schedule"]["alg"] = json!("Rodas4");
+    rc["schedule"]["dt"] = json!("step");
+    rc["adjoint"]["wrt"] = json!(["fields:Box.s"]);
+    let files = plan_field_source(&rc, &model);
+    for product in ["hess_p", "ft_vjp_p"] {
+        assert!(files.contains_key(&format!("derived/source.{product}.esm")));
+    }
+    let data = DataOptions {
+        fields: vec!["Box.s".into()],
+        ..Default::default()
+    };
+    let lp = load_plan_files_with::<f64>(&files, &data).unwrap();
+    let config = RunConfig::from_value(&json!({
+        "esm_integrator": rc["esm_integrator"], "model": "model.esm",
+        "schedule": lp.run_config.schedule, "step": rc["step"], "adjoint": rc["adjoint"],
+    }))
+    .unwrap();
+    let spec = RunSpec::with_problem(lp.problem, &config, lp.tspan, None).unwrap();
+    assert_eq!(spec.wrt_p.iter().filter(|&&selected| selected).count(), 4);
+    let p = &spec.problem.p;
+    let run = spec.forward(&spec.u0(), p).unwrap();
+    let g = spec.gradient(&run, p).unwrap();
+    pass(
+        check_fd(&spec, &run, &g, 1e-7, &[1e-4, 1e-5]),
+        "Rodas4 gridded field frozen-tape differences",
+    );
+}

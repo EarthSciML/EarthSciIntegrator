@@ -6395,10 +6395,11 @@ impl<T: Scalar> RunSpec<T> {
         // what a refusal names.
         let needs = Needs {
             adjoint: rc.adjoint.is_some(),
-            wrt_p: rc
-                .adjoint
-                .as_ref()
-                .is_some_and(|a| a.wrt.iter().any(|w| w.starts_with("params:"))),
+            wrt_p: rc.adjoint.as_ref().is_some_and(|a| {
+                a.wrt
+                    .iter()
+                    .any(|w| w.starts_with("params:") || w.starts_with("fields:"))
+            }),
         };
         let mut schedule = Schedule::from_value(&rc.schedule, &problem, needs)?;
         if needs.adjoint && !every_nodes(&schedule.root).is_empty() {

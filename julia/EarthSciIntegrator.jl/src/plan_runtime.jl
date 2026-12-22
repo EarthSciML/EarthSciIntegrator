@@ -382,15 +382,18 @@ end
 # `fs` with the array parameters' slots (unless `arrays` is false) and the
 # kept observeds' slots replaced: one set built for the document's program,
 # sharing `fs`'s other buffers.
-function fill_array_inputs(inputs, fs, p, kept = nothing; arrays = true)
-    n_arrays = arrays ? length(inputs.slots) + length(inputs.stored) : 0
+function fill_array_inputs(inputs, fs, p, kept = nothing; arrays = true, parameter_slots = inputs.slots)
+    n_arrays = arrays ? length(parameter_slots) + length(inputs.stored) : 0
     n_replacements = n_arrays + length(inputs.kept_slots)
     n_replacements == 0 && return fs
     # Replacement keeps the base set's slots. Use the program's slots when
     # building from a different layout.
     if n_replacements == 1 && fs.slots === EarthSciAST.forcing_slots(inputs.prog)
         if n_arrays == 1
-            isempty(inputs.slots) || return EarthSciAST.replace_forcing(fs, only(inputs.slots)[1], p[only(inputs.slots)[2]])
+            if !isempty(parameter_slots)
+                i, r = only(parameter_slots)
+                return EarthSciAST.replace_forcing(fs, i, p[r])
+            end
             i, a = only(inputs.stored)
             return EarthSciAST.replace_forcing(fs, i, a.values)
         end
@@ -399,7 +402,7 @@ function fill_array_inputs(inputs, fs, p, kept = nothing; arrays = true)
     end
     bufs = Vector{Any}(fs.bufs)
     if arrays
-        for (i, r) in inputs.slots
+        for (i, r) in parameter_slots
             bufs[i] = p[r]
         end
         for (i, a) in inputs.stored
@@ -1017,14 +1020,19 @@ function evaluate(f, d::PlanDocument, u, p, t, fs = nothing, shifts = (); at_cel
             UnsupportedError("$(basename(d.path)): dual numbers through handed-on or solve-invariant values are not implemented (spec/plan.md §6.13, §6.14)")
         )
         # A gridded field (spec/adjoint.md §6.3) enters as `p`'s own
-        # elements, dual numbers that carry its direction (D279); its slot,
-        # like every other, gets its values.
+        # elements, dual numbers that carry its direction (D279). Only
+        # arrays still read through live buffers need their slots filled.
         fields = Tuple{String, UnitRange{Int}}[]
         if !isempty(d.array_inputs.slots) || !isempty(d.array_inputs.stored)
-            fs = fill_array_inputs(d.array_inputs, fs === nothing ? EarthSciAST.default_forcing_set(d.prog) : fs, map(primal, p))
-            eltype(p) <: Float64 || for (i, r) in d.array_inputs.slots
-                push!(fields, (fs.slots[i].name, r))
+            fs === nothing && (fs = EarthSciAST.default_forcing_set(d.prog))
+            parameter_slots = d.array_inputs.slots
+            if !(eltype(p) <: Float64)
+                for (i, r) in parameter_slots
+                    push!(fields, (fs.slots[i].name, r))
+                end
+                parameter_slots = ()
             end
+            fs = fill_array_inputs(d.array_inputs, fs, p; parameter_slots)
         end
         remap === nothing && return evaluate_generic(f, d, u, p, t, fs, shifts; fields)
         return evaluate_generic(du -> f(du[remap]), d, u, p, t, fs, shifts; fields)

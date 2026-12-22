@@ -141,8 +141,9 @@ pub(crate) enum ArraySlots {
     /// Every shaped parameter with a value and no `update`.
     All,
     /// The named ones: those the host sets between runs, and those the
-    /// integrator binds itself (increment parameters, held arrays).
-    Named(BTreeSet<String>),
+    /// integrator binds itself (increment parameters, held arrays, and
+    /// gradient fields matched by the patterns).
+    Named(BTreeSet<String>, Vec<String>),
 }
 
 /// [`ArraySlots::None`], for a plan whose documents bake every array
@@ -150,14 +151,17 @@ pub(crate) enum ArraySlots {
 static NO_ARRAY_SLOTS: ArraySlots = ArraySlots::None;
 
 impl ArraySlots {
-    /// These slots and the array parameters in `extra`, which the
-    /// integrator binds itself. With internal bindings, the loaders without
+    /// These slots plus the integrator's own names and field patterns.
+    /// With internal bindings, the loaders without
     /// an array names argument keep all arrays in slots.
-    fn with(&self, extra: &BTreeSet<String>) -> ArraySlots {
+    fn with(&self, extra: &BTreeSet<String>, fields: &[String]) -> ArraySlots {
         match self {
-            _ if extra.is_empty() => self.clone(),
+            _ if extra.is_empty() && fields.is_empty() => self.clone(),
             ArraySlots::None | ArraySlots::All => ArraySlots::All,
-            ArraySlots::Named(names) => ArraySlots::Named(names.union(extra).cloned().collect()),
+            ArraySlots::Named(names, patterns) => ArraySlots::Named(
+                names.union(extra).cloned().collect(),
+                patterns.iter().chain(fields).cloned().collect(),
+            ),
         }
     }
 
@@ -167,8 +171,16 @@ impl ArraySlots {
         match self {
             ArraySlots::None => RuntimeArrayParameters::None,
             ArraySlots::All => RuntimeArrayParameters::All,
-            ArraySlots::Named(names) => {
-                RuntimeArrayParameters::Named(names.intersection(declared).cloned().collect())
+            ArraySlots::Named(names, fields) => {
+                let mut selected: BTreeSet<_> = names.intersection(declared).cloned().collect();
+                if !fields.is_empty() {
+                    selected.extend(
+                        declared.iter()
+                            .filter(|name| fields.iter().any(|pat| crate::schedule::glob(pat, name)))
+                            .cloned(),
+                    );
+                }
+                RuntimeArrayParameters::Named(selected)
             }
         }
     }
@@ -320,7 +332,7 @@ impl<'a> PlanDocs<'a> {
     /// recording what it declares under named slots.
     fn slots_for(&self, doc: &Value) -> RuntimeArrayParameters {
         match self.src.slots() {
-            ArraySlots::Named(_) => self.slots_for_declared(declared_array_parameters(doc)),
+            ArraySlots::Named(..) => self.slots_for_declared(declared_array_parameters(doc)),
             slots => slots.for_declared(&BTreeSet::new()),
         }
     }
@@ -328,7 +340,7 @@ impl<'a> PlanDocs<'a> {
     /// [`Self::slots_for`] of a document's text.
     fn slots_for_text(&self, rel: &str, text: &str) -> Result<RuntimeArrayParameters, String> {
         match self.src.slots() {
-            ArraySlots::Named(_) => Ok(self.slots_for_declared(
+            ArraySlots::Named(..) => Ok(self.slots_for_declared(
                 declared_array_parameters_of_text(text).map_err(|e| format!("{rel}: {e}"))?,
             )),
             slots => Ok(slots.for_declared(&BTreeSet::new())),
@@ -390,7 +402,7 @@ impl<'a> PlanDocs<'a> {
                 // Under named slots the names a document declares are read
                 // from its declarations alone; EarthSciAST parses it.
                 let arrays = match slots {
-                    ArraySlots::Named(_) => self.slots_for_text(rel, &self.src.read(rel)?)?,
+                    ArraySlots::Named(..) => self.slots_for_text(rel, &self.src.read(rel)?)?,
                     slots => slots.for_declared(&BTreeSet::new()),
                 };
                 build_input(
@@ -453,9 +465,10 @@ impl<'a> PlanDocs<'a> {
         // name; a plan without named slots keeps every array parameter in
         // one, as before (D265).
         let arrays = match self.src.slots() {
-            ArraySlots::Named(names) => {
+            slots @ ArraySlots::Named(..) => {
                 let declared = declared_array_parameters(&doc);
-                let r = ArraySlots::Named(names.iter().chain(held).cloned().collect())
+                let r = slots
+                    .with(&held.iter().cloned().collect(), &[])
                     .for_declared(&declared);
                 self.declared.borrow_mut().extend(declared);
                 r
@@ -3129,10 +3142,13 @@ impl PlannedOperator {
     /// The first requested parameter that the compiled VJP omits, if any.
     pub(crate) fn missing_parameter_column(&self, wrt: &[bool]) -> Option<usize> {
         let vjp = self.vjp.as_ref()?;
-        let columns: BTreeSet<usize> = vjp.out.iter().map(|&(k, _)| k).collect();
+        let mut covered = vec![false; wrt.len()];
+        for &(k, _) in &vjp.out {
+            covered[k] = true;
+        }
         wrt.iter()
-            .enumerate()
-            .find_map(|(k, &selected)| (selected && !columns.contains(&k)).then_some(k))
+            .zip(covered)
+            .position(|(&selected, covered)| selected && !covered)
     }
 
     /// The stage pairs as f64 vectors.
@@ -4646,7 +4662,10 @@ pub fn load_plan_with_array_inputs<T: Scalar, S: AsRef<str>>(
 
 /// The array slots of the host's `names` (D265).
 fn named_slots<S: AsRef<str>>(names: impl IntoIterator<Item = S>) -> ArraySlots {
-    ArraySlots::Named(names.into_iter().map(|n| n.as_ref().to_string()).collect())
+    ArraySlots::Named(
+        names.into_iter().map(|n| n.as_ref().to_string()).collect(),
+        Vec::new(),
+    )
 }
 
 /// Marks the names a solve method's `scale` gives anywhere in `node` as
@@ -4720,13 +4739,10 @@ struct GradientFields {
     exact: Vec<String>,
     /// Every name and pattern (`*` matches any characters).
     patterns: Vec<String>,
-    /// The parameters of the plan's operators (their `reads`) that match.
-    names: BTreeSet<String>,
 }
 
 impl GradientFields {
     fn new(
-        plan: &Value,
         data: &DataOptions,
         output: Option<&earthsci_integrator_planner::output::Output>,
     ) -> Self {
@@ -4747,25 +4763,7 @@ impl GradientFields {
             .filter(|f| !f.contains('*'))
             .cloned()
             .collect();
-        let mut out = Self {
-            exact,
-            patterns,
-            names: BTreeSet::new(),
-        };
-        if !out.patterns.is_empty() {
-            let reads = plan["operators"]
-                .as_object()
-                .into_iter()
-                .flatten()
-                .flat_map(|(_, e)| e["reads"].as_array().into_iter().flatten())
-                .filter_map(Value::as_str);
-            let names: BTreeSet<String> = reads
-                .filter(|x| out.matches(x))
-                .map(str::to_string)
-                .collect();
-            out.names = names;
-        }
-        out
+        Self { exact, patterns }
     }
 
     fn matches(&self, name: &str) -> bool {
@@ -4839,11 +4837,11 @@ fn load_plan_from<T: Scalar>(
         ));
     }
     // The gridded fields a run differentiates (spec/adjoint.md §6.3, D279).
-    let fields = GradientFields::new(&plan, data, output.as_ref());
+    let fields = GradientFields::new(data, output.as_ref());
     // The increment parameters are slots: the schedule sets them (D218). So
     // are the gridded fields: the parameter vector holds them.
     let host_slots = src.slots();
-    let array_slots = host_slots.with(&increment_params.union(&fields.names).cloned().collect());
+    let array_slots = host_slots.with(&increment_params, &fields.patterns);
     let src = src.with_slots(&array_slots);
     // §6.12 (D250): the kept observeds and their document.
     let kept_names: Vec<String> = plan
@@ -5328,7 +5326,7 @@ fn load_plan_from<T: Scalar>(
     // The map and limit documents' programs, built before the forcing
     // timeline so that a data-fed parameter only they read (a map's source,
     // spec/plan.md §4.1, D193) has its slot, and so its records.
-    let mut limit_programs = BTreeMap::new();
+    let mut aux_programs = BTreeMap::new();
     for ((name, kind), path) in &docs {
         if kind != "limit" && kind != "map" && kind != "switching" {
             continue;
@@ -5336,13 +5334,13 @@ fn load_plan_from<T: Scalar>(
         let prog = files
             .build_slot_program(path, tspan, &forcing, &mut slots)
             .map_err(|e| refuse(name, path, e))?;
-        limit_programs.insert(path.as_str(), prog);
+        aux_programs.insert(path.as_str(), prog);
     }
     for h in &handed_specs {
         let prog = files
             .build_slot_program(&h.document, tspan, &forcing, &mut slots)
             .map_err(|e| refuse(&h.node, &h.document, e))?;
-        limit_programs.insert(h.document.as_str(), prog);
+        aux_programs.insert(h.document.as_str(), prog);
     }
     let mut invariant_programs = BTreeMap::new();
     for (op, (_, path)) in &invariant_docs {
@@ -5351,6 +5349,21 @@ fn load_plan_from<T: Scalar>(
             .map_err(|e| refuse(op, path, e))?;
         invariant_programs.insert(path.as_str(), prog);
     }
+    if !fields.patterns.is_empty() {
+        // A field can be read only by the frozen observeds of an algebraic operator.
+        for b in &built {
+            if plan["operators"][&b.name]["kind"].as_str() != Some("algebraic") {
+                continue;
+            }
+            if let Some(path) = docs.get(&(b.name.clone(), "frozen_residual".to_string())) {
+                let (_, prog) = files
+                    .build_program(path, tspan)
+                    .map_err(|e| refuse(&b.name, path, e))?;
+                aux_programs.insert(path.as_str(), prog);
+            }
+        }
+    }
+    let mut state_program = None;
     let mut m = match (model, &state_path) {
         (Some(m), _) => m,
         (None, Some(path)) => {
@@ -5367,7 +5380,9 @@ fn load_plan_from<T: Scalar>(
             register_forcing_slots(&prog, &index_set_sizes(&doc), &forcing, &files.kept, &mut slots)
                 .map_err(what)?;
             let this = program_dofs(&prog, |n| n == anchor);
-            new_model(path, &prob, &prog, this, index_set_sizes(&doc)).map_err(what)?
+            let model = new_model(path, &prob, &prog, this, index_set_sizes(&doc)).map_err(what)?;
+            state_program = Some(prog);
+            model
         }
         (None, None) => {
             return Err(cfg(
@@ -5379,10 +5394,28 @@ fn load_plan_from<T: Scalar>(
     // parameter `x[k]` (column-major) after the scalar ones, at the value of
     // the documents' default, as an increment parameter is held; every
     // document that reads the field reads it from `p`.
+    let kept_program = kept_path
+        .as_ref()
+        .map(|path| {
+            let what = |e: String| cfg(format!("the kept document {path}: {e}"));
+            files.doc(path).map_err(what)?;
+            files.build_program(path, tspan).map_err(what)
+        })
+        .transpose()?;
     let mut field_values: BTreeMap<String, Vec<f64>> = BTreeMap::new();
-    for b in &built {
-        let progs = [Some(&b.rhs_prog), b.jac_prog.as_ref(), b.time_prog.as_ref()];
-        for prog in progs.into_iter().flatten() {
+    if !fields.patterns.is_empty() {
+        let programs = built.iter().flat_map(|b| {
+            [Some(&b.rhs_prog), b.jac_prog.as_ref(), b.time_prog.as_ref()]
+                .into_iter()
+                .flatten()
+        });
+        for prog in programs
+            .chain(state_program.as_ref())
+            .chain(sample_programs.values())
+            .chain(aux_programs.values())
+            .chain(invariant_programs.values())
+            .chain(kept_program.as_ref().map(|(_, prog)| prog))
+        {
             let defaults = prog.default_forcing();
             for (i, slot) in prog.forcing_slots().iter().enumerate() {
                 if slot.kind == SlotKind::ArrayParameter
@@ -5398,6 +5431,13 @@ fn load_plan_from<T: Scalar>(
         }
     }
     fields.check(&field_values, &forcing).map_err(cfg)?;
+    if let ArraySlots::Named(names, _) = host_slots {
+        if let Some(name) = names.iter().find(|name| field_values.contains_key(*name)) {
+            return Err(cfg(format!(
+                "field {name} is held in p: update its parameter range in p instead of using set_array_parameter"
+            )));
+        }
+    }
     for (x, values) in field_values {
         if increment_range(&m.params, &x, values.len()).is_none() {
             m.params
@@ -5468,7 +5508,7 @@ fn load_plan_from<T: Scalar>(
             .collect::<Vec<_>>()
     };
     // §6.12 (D250): the kept document, before every document that reads it.
-    if let Some(path) = &kept_path {
+    if let (Some(path), Some((prob, prog))) = (&kept_path, kept_program) {
         let what = |e: String| cfg(format!("the kept document {path}: {e}"));
         // The names its equations read: the parameters a kept value can
         // depend on are among them.
@@ -5490,7 +5530,6 @@ fn load_plan_from<T: Scalar>(
         {
             equations(c.1, &mut reads);
         }
-        let (prob, prog) = files.build_program(path, tspan).map_err(what)?;
         let baked = baked_parameters(&prob, &prog).map_err(what)?;
         let fixed = fixed_parameters(&baked, path);
         files.forget(path);
@@ -5646,7 +5685,7 @@ fn load_plan_from<T: Scalar>(
                 &info.dofs,
                 rp,
                 jp,
-                None,
+                aux_programs.remove(rp.as_str()),
                 &[],
                 invariants.get(&b.name),
             )?;
@@ -6250,7 +6289,7 @@ fn load_plan_from<T: Scalar>(
             &[],
             path,
             None,
-            limit_programs.remove(path.as_str()),
+            aux_programs.remove(path.as_str()),
             readers.get(path.as_str()).map_or(&[][..], Vec::as_slice),
             None,
         )?;
@@ -6340,7 +6379,7 @@ fn load_plan_from<T: Scalar>(
             &[],
             &h.document,
             None,
-            limit_programs.remove(h.document.as_str()),
+            aux_programs.remove(h.document.as_str()),
             &[],
             None,
         )?;
@@ -6450,7 +6489,7 @@ fn load_plan_from<T: Scalar>(
     run_config.compiler = files.builds.compiler;
     // D265: every array parameter the host named is one a document declares,
     // and a run may set only those, even when internal bindings need slots.
-    if let ArraySlots::Named(names) = host_slots {
+    if let ArraySlots::Named(names, _) = host_slots {
         let declared = files.declared.borrow();
         let missing: Vec<&str> = names
             .iter()
@@ -8794,11 +8833,11 @@ mod tests {
         // one, as before.
         let incr: BTreeSet<String> = ["M.b".to_string()].into();
         assert_eq!(
-            named.with(&incr).for_declared(&want),
+            named.with(&incr, &[]).for_declared(&want),
             RuntimeArrayParameters::named(["M.a", "M.b", "M.S.c"])
         );
-        assert_eq!(ArraySlots::None.with(&incr), ArraySlots::All);
-        assert_eq!(ArraySlots::None.with(&BTreeSet::new()), ArraySlots::None);
+        assert_eq!(ArraySlots::None.with(&incr, &[]), ArraySlots::All);
+        assert_eq!(ArraySlots::None.with(&BTreeSet::new(), &[]), ArraySlots::None);
     }
 
     thread_local! {
@@ -9260,6 +9299,45 @@ mod tests {
         };
         assert_eq!(values(false), 0.5);
         assert!(values(true) > 0.5);
+    }
+
+    #[test]
+    fn gridded_field_used_only_by_invariant_reads_from_p() {
+        use earthsci_integrator_planner::astdiff::AstDiffBands;
+        use earthsci_integrator_planner::{plan_in_memory, Options};
+
+        let plan = plan_in_memory(
+            "state_bound.run.json",
+            include_bytes!(
+                "../../../tests/conformance/plans/fixtures/box_state_bound/state_bound.run.json"
+            ),
+            include_bytes!("../../../tests/conformance/plans/fixtures/box_state_bound/model.esm"),
+            &Options::default(),
+            &AstDiffBands,
+        )
+        .unwrap();
+        let data = DataOptions {
+            fields: vec!["Box.zmax".into()],
+            ..Default::default()
+        };
+        let loaded = load_plan_files_with_array_inputs_and_options::<f64, _>(
+            &plan.files().unwrap(),
+            &data,
+            ["Box.b"],
+        )
+        .unwrap();
+        let problem = &loaded.problem;
+        let range = increment_range(&problem.param_names, "Box.zmax", 2).unwrap();
+        let mut p = problem.p.clone();
+        assert_eq!(p[range.clone()], [0.25, 10.0]);
+        p[range].copy_from_slice(&[0.125, 20.0]);
+        let spec = crate::schedule::RunSpec::with_problem(
+            loaded.problem, &loaded.run_config, loaded.tspan, None,
+        )
+        .unwrap();
+        let run = spec.forward(&spec.u0(), &p).unwrap();
+        let z = loaded.state_dofs["Box.z"][0];
+        assert_eq!(run.outputs.last().unwrap().1[z], 0.125);
     }
 
     #[test]

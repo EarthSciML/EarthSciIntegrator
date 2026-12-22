@@ -348,6 +348,7 @@ fn leaf_adjoint_steps<T: Scalar>(
         leaf.set_step(st.t, st.h);
         // Evaluations read the recorded switching shifts after the parameters.
         // Only the original parameters receive cotangents.
+        let _params = crate::planned::ParamScope::enter(&st.p);
         let np = pbar.len();
         let pc = match &leaf.method {
             LeafMethod::Erk(m) => erk_adjoint_step_with_param_count(leaf, m, st, l, np),
@@ -933,6 +934,60 @@ fn sum_ascending(pcs: Vec<Option<Vec<f64>>>, np: usize) -> Vec<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gridded_field_reverse_stages_share_a_parameter_scope() {
+        use crate::operator::{Operator, Structure};
+        use crate::planned::{ParamContext, ParamScope};
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Default)]
+        struct ScopeProbe(Mutex<Vec<ParamContext>>);
+
+        impl Operator<f64> for ScopeProbe {
+            fn name(&self) -> &str {
+                "probe"
+            }
+            fn structure(&self) -> Structure {
+                Structure::Dense
+            }
+            fn depends_on_t(&self) -> bool {
+                false
+            }
+            fn linear_in_u(&self) -> bool {
+                true
+            }
+            fn writes(&self) -> Vec<usize> {
+                vec![0]
+            }
+            fn rhs(&self, _: &mut [f64], _: &[f64], _: &[f64], _: f64) {}
+            fn jvp_u(&self, _: &mut [f64], _: &[f64], _: &[f64], _: f64, _: &[f64]) {}
+            fn vjp_u(&self, _: &mut [f64], _: &[f64], _: &[f64], _: f64, _: &[f64]) {
+                self.0.lock().unwrap().push(ParamScope::context());
+            }
+        }
+
+        let probe = Arc::new(ScopeProbe::default());
+        let mut problem = crate::toy::toy_problem::<f64>("toy:forced_decay").unwrap();
+        problem.operators = vec![probe.clone()];
+        let rc = crate::config::RunConfig::from_value(&serde_json::json!({
+            "esm_integrator": crate::SPEC_VERSION,
+            "model": "toy:forced_decay",
+            "schedule": {"leaf": "probe", "alg": "RK4", "dt": "step"},
+            "step": {"dt": 1},
+            "adjoint": {"functional": {"sum": "u", "over": "final"}, "wrt": ["u0"]},
+        }))
+        .unwrap();
+        let spec = RunSpec::with_problem(problem, &rc, (0.0, 1.0), None).unwrap();
+        let p = &spec.problem.p;
+        let run = spec.forward(&spec.u0(), p).unwrap();
+        spec.gradient(&run, p).unwrap();
+        let stages = probe.0.lock().unwrap();
+        assert!(stages.len() > 1);
+        assert_ne!(stages[0], ParamContext::default());
+        assert!(stages.iter().all(|scope| *scope == stages[0]));
+        assert_eq!(ParamScope::context(), ParamContext::default());
+    }
 
     /// `u₀ ← a·u₀·u₁` on a two-DOF state; `u₁` passes through.
     struct Product;
