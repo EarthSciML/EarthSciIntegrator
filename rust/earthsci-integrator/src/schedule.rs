@@ -4428,7 +4428,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
             self.check_stop()?;
             // Keep this start's Jacobians through retries and the locator,
             // then discard them when an accepted pair moves the start.
-            let _reuse = (tol.reuse_jacobian != crate::leaf::JacobianReuse::Off)
+            let reuse = (tol.reuse_jacobian != crate::leaf::JacobianReuse::Off)
                 .then(|| crate::leaf::JacReuseScope::enter::<T>(a, tol.reuse_jacobian));
             let (history, r0, r1, regime) = match carried.take() {
                 Some((history, r0, r1, regime)) => (history, r0, r1, Some(regime)),
@@ -4553,14 +4553,9 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 // One substep over [a, b], compared with and then
                 // discarded. For events, compare on the pre-switch side,
                 // then take only the two halves over the event interval.
-                // D273: the whole substep's steps factor their own `W`, and
-                // the second half's take the first half's factors.
-                let roles = tol.reuse_jacobian == crate::leaf::JacobianReuse::Trial;
                 let (y1, p1) = if event.is_none() || probe {
                     put_own(u, writes, &y);
-                    let role = crate::leaf::trial_role(roles, crate::leaf::TrialRole::Own);
                     tr!(self.rest(&gr.child, after, &mut history.clone(), u, a, b));
-                    drop(role);
                     let y1 = own(u);
                     let p1 = probe.then(|| self.p.clone());
                     restore(self, mark);
@@ -4568,10 +4563,10 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 } else {
                     (None, None)
                 };
-                // Two over [a, m] and [m, b].
+                // Two over [a, m] and [m, b]. D273: the second's steps take
+                // the first's factors.
                 put_own(u, writes, &y);
-                let pair = crate::leaf::new_pair();
-                let role = crate::leaf::trial_role(roles, crate::leaf::TrialRole::First(pair));
+                let role = reuse.as_ref().and_then(|r| r.first_run::<T>());
                 tr!(self.rest(&gr.child, after, &mut history.clone(), u, a, m));
                 drop(role);
                 let rm = self.tape_out.len();
@@ -4585,7 +4580,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 // The midpoint's leading records belong to the second half.
                 let rm1 = self.tape_out.len();
                 self.stamp_solves(rm..rm1, b - m);
-                let role = crate::leaf::trial_role(roles, crate::leaf::TrialRole::Second(pair));
+                let role = reuse.as_ref().and_then(|r| r.second_run::<T>());
                 tr!(self.rest(&gr.child, after, &mut hm, u, m, b));
                 drop(role);
                 let y2 = own(u);
@@ -4697,7 +4692,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                                 &history,
                                 a,
                                 b,
-                                roles,
+                                reuse.as_ref(),
                                 &|| hold_scope(),
                                 &restore,
                                 mark,
@@ -4851,7 +4846,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         history: &[Vec<f64>],
         a: f64,
         b: f64,
-        roles: bool,
+        reuse: Option<&crate::leaf::JacReuseScope>,
         scope: &dyn Fn() -> Option<TrialHoldScope>,
         restore: &dyn Fn(&mut Self, usize),
         mark: usize,
@@ -4873,13 +4868,12 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
             let (bx, mx) = (a + x, a + x / 2.0);
             let trial = scope();
             put_own(u, writes, y);
-            let pair = crate::leaf::new_pair();
-            let role = crate::leaf::trial_role(roles, crate::leaf::TrialRole::First(pair));
+            let role = reuse.and_then(|r| r.first_run::<T>());
             self.rest(&gr.child, after, &mut history.to_vec(), u, a, mx)?;
             drop(role);
             let mut hm = self.lead(&gr.child, after, u, mx)?;
             let rmx = l.eval(u, &self.p, mx)?;
-            let role = crate::leaf::trial_role(roles, crate::leaf::TrialRole::Second(pair));
+            let role = reuse.and_then(|r| r.second_run::<T>());
             self.rest(&gr.child, after, &mut hm, u, mx, bx)?;
             drop(role);
             drop(trial);
@@ -4923,12 +4917,11 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 let (bx, mx) = (a + x, a + x / 2.0);
                 let trial = scope();
                 put_own(u, writes, y);
-                let pair = crate::leaf::new_pair();
-                let role = crate::leaf::trial_role(roles, crate::leaf::TrialRole::First(pair));
+                let role = reuse.and_then(|r| r.first_run::<T>());
                 self.rest(&gr.child, after, &mut history.to_vec(), u, a, mx)?;
                 drop(role);
                 let mut hm = self.lead(&gr.child, after, u, mx)?;
-                let role = crate::leaf::trial_role(roles, crate::leaf::TrialRole::Second(pair));
+                let role = reuse.and_then(|r| r.second_run::<T>());
                 self.rest(&gr.child, after, &mut hm, u, mx, bx)?;
                 drop(role);
                 drop(trial);

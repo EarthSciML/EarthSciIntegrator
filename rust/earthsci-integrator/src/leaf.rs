@@ -184,12 +184,19 @@ impl<T> Default for LeafJacobians<T> {
     }
 }
 
+/// The state of a [`JacReuseScope`]: everything a grouped trial's leaves
+/// reuse, by the leaf's node id, and dropped with the scope.
 struct TrialJacobians<T> {
     start: u64,
     /// `reuse_jacobian: "trial"` (D273): every step of the trial uses the
     /// start's Jacobian, and steps of one size its factors.
     trial: bool,
-    leaves: HashMap<usize, LeafJacobians<T>>,
+    leaves: HashMap<String, LeafJacobians<T>>,
+    /// The place in a pair of the run in progress (D273), the steps each
+    /// leaf has taken in it, and the pairs begun in this scope.
+    role: TrialRole,
+    steps: HashMap<String, usize>,
+    pairs: u64,
 }
 
 /// How a grouped subcycle's Rosenbrock leaves reuse Jacobians over a trial
@@ -211,60 +218,10 @@ pub enum JacobianReuse {
 /// whose second run's steps take the factors of the first's steps of the
 /// same index.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum TrialRole {
+enum TrialRole {
     Own,
     First(u64),
     Second(u64),
-}
-
-thread_local! {
-    /// The role of the run in progress and the steps each leaf has taken
-    /// in it.
-    static TRIAL_ROLE: RefCell<Option<(TrialRole, HashMap<usize, usize>)>> =
-        const { RefCell::new(None) };
-    static NEXT_PAIR: Cell<u64> = const { Cell::new(0) };
-}
-
-/// A new pair of runs for [`TrialRole::First`] and [`TrialRole::Second`].
-pub(crate) fn new_pair() -> u64 {
-    NEXT_PAIR.with(|c| {
-        let k = c.get();
-        c.set(k + 1);
-        k
-    })
-}
-
-/// Sets the role of the runs while it lives (D273), the caller's restored
-/// after.
-pub(crate) struct TrialRoleScope(Option<(TrialRole, HashMap<usize, usize>)>);
-
-impl TrialRoleScope {
-    pub(crate) fn enter(role: TrialRole) -> Self {
-        TrialRoleScope(TRIAL_ROLE.with(|c| c.replace(Some((role, HashMap::new())))))
-    }
-}
-
-impl Drop for TrialRoleScope {
-    fn drop(&mut self) {
-        let prev = self.0.take();
-        TRIAL_ROLE.with(|c| *c.borrow_mut() = prev);
-    }
-}
-
-/// [`TrialRoleScope::enter`] when `on` (`reuse_jacobian: "trial"`).
-pub(crate) fn trial_role(on: bool, role: TrialRole) -> Option<TrialRoleScope> {
-    on.then(|| TrialRoleScope::enter(role))
-}
-
-/// The role of the run in progress and the index of this leaf's step in it.
-fn trial_role_step(leaf: usize) -> Option<(TrialRole, usize)> {
-    TRIAL_ROLE.with(|c| {
-        let mut c = c.borrow_mut();
-        let (role, steps) = c.as_mut()?;
-        let k = steps.entry(leaf).or_insert(0);
-        *k += 1;
-        Some((*role, *k - 1))
-    })
 }
 
 thread_local! {
@@ -285,8 +242,25 @@ impl JacReuseScope {
                 start: start.to_bits(),
                 trial: mode == JacobianReuse::Trial,
                 leaves: HashMap::new(),
+                role: TrialRole::Own,
+                steps: HashMap::new(),
+                pairs: 0,
             })))
         }))
+    }
+
+    /// Under D273, the first run of a new pair while the guard lives.
+    /// `None` under the other modes. The scope must be the current one.
+    pub(crate) fn first_run<T: Scalar>(&self) -> Option<TrialRunScope<T>> {
+        TrialRunScope::enter(|c| {
+            c.pairs += 1;
+            TrialRole::First(c.pairs)
+        })
+    }
+
+    /// Under D273, the second run of the pair begun last.
+    pub(crate) fn second_run<T: Scalar>(&self) -> Option<TrialRunScope<T>> {
+        TrialRunScope::enter(|c| TrialRole::Second(c.pairs))
     }
 }
 
@@ -294,6 +268,36 @@ impl Drop for JacReuseScope {
     fn drop(&mut self) {
         let prev = self.0.take();
         JAC_REUSE.with(|c| *c.borrow_mut() = prev);
+    }
+}
+
+/// The current [`JacReuseScope`]'s state under D273; `None` without a scope
+/// or under another mode.
+fn with_trial<T: Scalar, R>(f: impl FnOnce(&mut TrialJacobians<T>) -> R) -> Option<R> {
+    JAC_REUSE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        let c = cache.as_mut()?.downcast_mut::<TrialJacobians<T>>()?;
+        c.trial.then(|| f(c))
+    })
+}
+
+/// A run of a pair (D273): the scope's runs are outside a pair again when it
+/// drops.
+pub(crate) struct TrialRunScope<T: Scalar>(std::marker::PhantomData<T>);
+
+impl<T: Scalar> TrialRunScope<T> {
+    fn enter(role: impl FnOnce(&mut TrialJacobians<T>) -> TrialRole) -> Option<Self> {
+        with_trial::<T, _>(|c| {
+            c.role = role(c);
+            c.steps.clear();
+        })
+        .map(|()| TrialRunScope(std::marker::PhantomData))
+    }
+}
+
+impl<T: Scalar> Drop for TrialRunScope<T> {
+    fn drop(&mut self) {
+        with_trial::<T, _>(|c| c.role = TrialRole::Own);
     }
 }
 
@@ -351,11 +355,11 @@ pub fn jacobian_reuse_stats() -> (u64, u64) {
     (l(0), l(1))
 }
 
-fn trial_jacobian<T: Scalar>(leaf: usize, u: &[T], t: f64, p: &[f64]) -> Option<Rc<JacAt<T>>> {
+fn trial_jacobian<T: Scalar>(leaf: &str, u: &[T], t: f64, p: &[f64]) -> Option<Rc<JacAt<T>>> {
     JAC_REUSE.with(|cache| {
         let cache = cache.borrow();
         let entries = cache.as_ref()?.downcast_ref::<TrialJacobians<T>>()?;
-        let entry = entries.leaves.get(&leaf)?;
+        let entry = entries.leaves.get(leaf)?;
         entry
             .start
             .iter()
@@ -366,25 +370,20 @@ fn trial_jacobian<T: Scalar>(leaf: usize, u: &[T], t: f64, p: &[f64]) -> Option<
 }
 
 /// Under D273, the leaf's Jacobian at the trial start, when formed.
-fn trial_start_jacobian<T: Scalar>(leaf: usize) -> Option<Rc<JacAt<T>>> {
-    JAC_REUSE.with(|cache| {
-        let cache = cache.borrow();
-        let entries = cache.as_ref()?.downcast_ref::<TrialJacobians<T>>()?;
-        if !entries.trial {
-            return None;
-        }
-        entries.leaves.get(&leaf)?.start.clone()
-    })
+fn trial_start_jacobian<T: Scalar>(leaf: &str) -> Option<Rc<JacAt<T>>> {
+    with_trial::<T, _>(|c| c.leaves.get(leaf)?.start.clone()).flatten()
 }
 
-/// Under D273, whether the trial's steps use the start's Jacobian.
-fn trial_mode<T: Scalar>() -> bool {
-    JAC_REUSE.with(|cache| {
-        cache
-            .borrow()
-            .as_ref()
-            .and_then(|c| c.downcast_ref::<TrialJacobians<T>>())
-            .is_some_and(|c| c.trial)
+/// Under D273, the role of the run in progress and the index of this leaf's
+/// step in it.
+fn trial_role_step<T: Scalar>(leaf: &str) -> Option<(TrialRole, usize)> {
+    with_trial::<T, _>(|c| {
+        if let Some(k) = c.steps.get_mut(leaf) {
+            *k += 1;
+            return (c.role, *k);
+        }
+        c.steps.insert(leaf.to_owned(), 0);
+        (c.role, 0)
     })
 }
 
@@ -392,17 +391,14 @@ fn trial_mode<T: Scalar>() -> bool {
 /// step `k`, when they were formed for a step of the size of this one from
 /// `t` of size `h` ([`same_trial_step_size`]); otherwise drops them.
 fn take_trial_factor<T: Scalar>(
-    leaf: usize,
+    leaf: &str,
     pair: u64,
     k: usize,
     t: f64,
     h: f64,
 ) -> Option<LinearSolver<T>> {
-    let (lu, hf, tf) = JAC_REUSE.with(|cache| {
-        let mut cache = cache.borrow_mut();
-        let entries = cache.as_mut()?.downcast_mut::<TrialJacobians<T>>()?;
-        entries.leaves.get_mut(&leaf)?.factors.remove(&(pair, k))
-    })?;
+    let (lu, hf, tf) =
+        with_trial::<T, _>(|c| c.leaves.get_mut(leaf)?.factors.remove(&(pair, k))).flatten()?;
     if same_trial_step_size(t, h, tf, hf) {
         Some(lu)
     } else {
@@ -411,30 +407,24 @@ fn take_trial_factor<T: Scalar>(
     }
 }
 
-fn put_trial_factor<T: Scalar>(leaf: usize, pair: u64, k: usize, lu: (LinearSolver<T>, f64, f64)) {
-    JAC_REUSE.with(|cache| {
-        let mut cache = cache.borrow_mut();
-        let entries = cache
-            .as_mut()
-            .and_then(|c| c.downcast_mut::<TrialJacobians<T>>())
-            .expect("the grouped trial has a Jacobian cache");
-        entries
-            .leaves
-            .entry(leaf)
+fn put_trial_factor<T: Scalar>(leaf: &str, pair: u64, k: usize, lu: (LinearSolver<T>, f64, f64)) {
+    with_trial::<T, _>(|c| {
+        c.leaves
+            .entry(leaf.to_owned())
             .or_default()
             .factors
-            .insert((pair, k), lu);
-    })
+            .insert((pair, k), lu)
+    });
 }
 
-fn save_trial_jacobian<T: Scalar>(leaf: usize, u: &[T], t: f64, p: &[f64], jac: &MatrixStorage<T>) {
+fn save_trial_jacobian<T: Scalar>(leaf: &str, u: &[T], t: f64, p: &[f64], jac: &MatrixStorage<T>) {
     JAC_REUSE.with(|cache| {
         let mut cache = cache.borrow_mut();
         let entries = cache
             .as_mut()
             .and_then(|c| c.downcast_mut::<TrialJacobians<T>>())
             .expect("the grouped trial has a Jacobian cache");
-        let entry = entries.leaves.entry(leaf).or_default();
+        let entry = entries.leaves.entry(leaf.to_owned()).or_default();
         let at = Rc::new(JacAt {
             u: u.iter().map(|x| x.to_bits_u64()).collect(),
             t: t.to_bits(),
@@ -2099,7 +2089,8 @@ impl<T: Scalar> LeafSpec<T> {
                 }
                 (LeafMethod::Ros(m, _), MethodWork::Ros(w)) => {
                     let reuse = if m.fsal { reuse } else { None };
-                    let leaf = std::ptr::from_ref(self) as usize;
+                    let leaf = self.id.as_str();
+                    let trial = trial_reuse && with_trial::<T, _>(|_| ()).is_some();
                     let mut step = |w: &mut RosWork<T>, allow_cached| {
                         let use_cache = trial_reuse && allow_cached;
                         let mut reused = false;
@@ -2146,7 +2137,7 @@ impl<T: Scalar> LeafSpec<T> {
                         let norm: Option<&mut NormFn<'_, T>> =
                             if want_err { Some(&mut norm) } else { None };
                         let f0 = reuse.map(|_| fsal);
-                        if !(use_cache && trial_mode::<T>()) {
+                        if !(use_cache && trial) {
                             let out = m.step_with_end_value(
                                 w,
                                 &mut f,
@@ -2164,7 +2155,7 @@ impl<T: Scalar> LeafSpec<T> {
                         // D273: the trial start's Jacobian; the second run
                         // of a pair takes the factors of the first's step
                         // of the same index, formed with its step size.
-                        let role = trial_role_step(leaf);
+                        let role = trial_role_step::<T>(leaf);
                         let start = trial_start_jacobian::<T>(leaf);
                         if let Some((TrialRole::Second(pair), k)) = role {
                             if let Some(lu) = take_trial_factor::<T>(leaf, pair, k, t, h) {
@@ -2226,11 +2217,7 @@ impl<T: Scalar> LeafSpec<T> {
                         // No stages have run. Retry with this step's exact
                         // Jacobian, leaving the cached start intact.
                         o = step(w, false).0;
-                    } else if reused
-                        && trial_reuse
-                        && trial_mode::<T>()
-                        && w.unew.iter().any(|x| !x.to_f64().is_finite())
-                    {
+                    } else if reused && trial && w.unew.iter().any(|x| !x.to_f64().is_finite()) {
                         // D273: a step on a reused Jacobian or reused factors
                         // that leaves a non-finite state is taken again with
                         // this step's own Jacobian and factors.
@@ -3721,7 +3708,7 @@ mod tests {
     #[test]
     fn trial_factors_are_taken_only_for_the_same_step_size() {
         use earthsci_integrator_solvers::linalg::{LinearSolver, LinsolveKind, Structure};
-        let leaf = 7;
+        let leaf = "astem";
         let _scope = JacReuseScope::enter::<f64>(0.0, JacobianReuse::Trial);
         let lu = || LinearSolver::<f64>::new(LinsolveKind::DenseLu, Structure::Dense, 2).unwrap();
         let (refused, _) = trial_factor_refusals();
@@ -3742,7 +3729,7 @@ mod tests {
 
     #[test]
     fn trial_jacobian_start_survives_midpoint_evaluations() {
-        let leaf = 1;
+        let leaf = "leaf";
         let t = 0.0;
         let u = [1.0, 2.0];
         let p = [3.0];
