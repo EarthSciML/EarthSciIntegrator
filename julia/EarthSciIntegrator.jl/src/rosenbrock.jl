@@ -453,6 +453,28 @@ number of f evaluations, and whether W was singular or a stage state violated
 same as last, evaluated at `tk1`) or `nothing`.
 """
 function rosenbrock_stages(m::RosenbrockMethod, ctx::RosenbrockContext, u, p, t, h, k1 = nothing; tk1 = t, workspace = nothing)
+    st = _rosenbrock_stages(m, ctx, u, p, t, h, k1; tk1, workspace)
+    # D273: a step on the trial start's Jacobian or on taken factors that
+    # leaves a non-finite state is taken again with its own Jacobian and
+    # factors.
+    if st.u1 !== nothing && !all(isfinite, st.u1)
+        reuse = _trial_reuse(u)
+        if reuse !== nothing && reuse[1].trial
+            Threads.atomic_add!(TRIAL_FACTOR_STATS[5], 1)
+            tls = task_local_storage()
+            saved = tls[:esi_jac_reuse]
+            tls[:esi_jac_reuse] = nothing
+            try
+                st = _rosenbrock_stages(m, ctx, u, p, t, h, k1; tk1, workspace)
+            finally
+                tls[:esi_jac_reuse] = saved
+            end
+        end
+    end
+    return st
+end
+
+function _rosenbrock_stages(m::RosenbrockMethod, ctx::RosenbrockContext, u, p, t, h, k1 = nothing; tk1 = t, workspace = nothing)
     T = promote_type(eltype(u), eltype(p))
     J, ft, F = rosenbrock_linearization(m, ctx, u, p, t, h, workspace)
     N = length(u)

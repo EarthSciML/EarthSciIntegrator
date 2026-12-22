@@ -2231,6 +2231,16 @@ impl<T: Scalar> LeafSpec<T> {
                         // No stages have run. Retry with this step's exact
                         // Jacobian, leaving the cached start intact.
                         o = step(w, false).0;
+                    } else if reused
+                        && trial_reuse
+                        && trial_mode::<T>()
+                        && w.unew.iter().any(|x| !x.to_f64().is_finite())
+                    {
+                        // D273: a step on a reused Jacobian or reused factors
+                        // that leaves a non-finite state is taken again with
+                        // this step's own Jacobian and factors.
+                        crate::lanes::count(&TRIAL_FACTOR_STATS[4], 1);
+                        o = step(w, false).0;
                     }
                     let tk1 = reuse.map_or(t, |c| c.0);
                     match o {
