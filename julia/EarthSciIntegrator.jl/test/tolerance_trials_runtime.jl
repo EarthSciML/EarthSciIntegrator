@@ -97,21 +97,23 @@ end
         "esm" => "2.1.0",
         "metadata" => Dict("name" => "mixed_map"),
         "solver" => Dict("time_span" => Dict("start" => 0, "end" => 1)),
-        "models" => Dict("Box" => Dict(
-            "variables" => Dict(
-                "x" => Dict("type" => "unknown", "default" => 2.0),
-                "y" => Dict("type" => "unknown", "default" => 0.0),
-                "next" => Dict("type" => "unknown"),
-                "previous" => Dict("type" => "unknown"),
-                "p" => Dict("type" => "parameter", "default" => 0.0),
-            ),
-            "equations" => [
-                Dict("lhs" => Dict("op" => "D", "args" => ["x"], "wrt" => "t"), "rhs" => 0.0),
-                Dict("lhs" => Dict("op" => "D", "args" => ["y"], "wrt" => "t"), "rhs" => "p"),
-                Dict("lhs" => "next", "rhs" => Dict("op" => "+", "args" => Any["x", 1])),
-                Dict("lhs" => "previous", "rhs" => "x"),
-            ],
-        )),
+        "models" => Dict(
+            "Box" => Dict(
+                "variables" => Dict(
+                    "x" => Dict("type" => "unknown", "default" => 2.0),
+                    "y" => Dict("type" => "unknown", "default" => 0.0),
+                    "next" => Dict("type" => "unknown"),
+                    "previous" => Dict("type" => "unknown"),
+                    "p" => Dict("type" => "parameter", "default" => 0.0),
+                ),
+                "equations" => [
+                    Dict("lhs" => Dict("op" => "D", "args" => ["x"], "wrt" => "t"), "rhs" => 0.0),
+                    Dict("lhs" => Dict("op" => "D", "args" => ["y"], "wrt" => "t"), "rhs" => "p"),
+                    Dict("lhs" => "next", "rhs" => Dict("op" => "+", "args" => Any["x", 1])),
+                    Dict("lhs" => "previous", "rhs" => "x"),
+                ],
+            )
+        ),
     )
     c = Dict(
         "esm_integrator" => string(TT.SPEC_VERSION),
@@ -121,10 +123,12 @@ end
         ),
         "step" => Dict("dt" => 1),
         "schedule" => Dict(
-            "subcycle" => Dict("sequence" => [
-                Dict("leaf" => "read", "alg" => "ForwardEuler", "dt" => "step"),
-                Dict("map" => "update"),
-            ]),
+            "subcycle" => Dict(
+                "sequence" => [
+                    Dict("leaf" => "read", "alg" => "ForwardEuler", "dt" => "step"),
+                    Dict("map" => "update"),
+                ]
+            ),
             "limits" => [Dict("max" => 1.0)],
             "resolution" => "none",
             "tolerance" => Dict("reltol" => 1.0, "abstol" => 1.0),

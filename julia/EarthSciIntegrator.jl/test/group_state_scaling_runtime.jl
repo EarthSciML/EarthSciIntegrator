@@ -74,9 +74,11 @@ function _gss_bound_plan(n, samples, tolerance)
         delete!(v, name)
     end
     eq = box["equations"][2]
-    eq["rhs"]["expr"] = Dict("op" => "*", "args" => [
-        "m", Dict("op" => "+", "args" => ["dn", "dl"]),
-    ])
+    eq["rhs"]["expr"] = Dict(
+        "op" => "*", "args" => [
+            "m", Dict("op" => "+", "args" => ["dn", "dl"]),
+        ]
+    )
     box["equations"] = [eq, Dict("lhs" => "start_rate", "rhs" => Dict("op" => "index", "args" => Any["table", 1]))]
     sub = first(config["schedule"]["sequence"])
     leaf = last(sub["subcycle"]["sequence"])
