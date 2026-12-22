@@ -471,3 +471,25 @@ end
         @test _largest_relative_difference(statik, dense) <= (iszero(theta) ? 0 : 1.0e-10)
     end
 end
+
+@testset "sparse block LU eliminates single-entry places first (D276)" begin
+    # Place 1's row holds the diagonal alone, place 4's column too; as in
+    # rust/earthsci-integrator-solvers/src/sparse_block.rs's test.
+    for scale in (1.0, 1.0e3)
+        W = CB.SparseBlockJacobian{Float64}(CB.BlockDiagonalStructure(1, 4), 4)
+        A = zeros(4, 4)
+        for (r, c, v) in (
+                (1, 1, 1.0), (2, 1, 5.0 * scale), (3, 1, 1.0), (2, 2, 4.0), (3, 2, 1.0),
+                (2, 3, 1.0), (3, 3, 3.0), (4, 4, 2.0), (4, 2, 1.0), (4, 3, 1.0),
+            )
+            CB.addentry!(W, r, c, v)
+            A[r, c] += v
+        end
+        F = CB.lu_factor(CB._copy_W(W), true)
+        @test CB.issuccess_lu(F)
+        @test F.elim == [1, 4, 2, 3]
+        x0 = [1.0, -2.0, 0.5, 3.0]
+        @test CB.lu_solve(F, A * x0) ≈ x0 rtol = 1.0e-12
+        @test CB.lu_solve_transpose(F, transpose(A) * x0) ≈ x0 rtol = 1.0e-12
+    end
+end
