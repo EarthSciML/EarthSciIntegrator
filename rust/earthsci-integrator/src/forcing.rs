@@ -470,6 +470,15 @@ pub struct DataOptions {
     /// ([`crate::passes::check`]). Not the planner's passes, which the run
     /// config switches (spec/run-config.md §7.6).
     pub passes: earthsci_ast::PassSwitches,
+    /// The gridded fields a run of the plan differentiates (spec/adjoint.md
+    /// §6.3, D279): array parameters, each a name or a pattern (`*` matches
+    /// any characters) as `fields:` in `adjoint.wrt` writes it. The plan's
+    /// own adjoint's `fields:` are added. Each is read from a run-time slot
+    /// and held in the problem's parameter vector, one parameter `x[k]` per
+    /// element in column-major order, so that `fields:` in a run's `wrt`
+    /// finds it. A name that no document reads as an array parameter, or
+    /// that is data-fed, is refused.
+    pub fields: Vec<String>,
 }
 
 /// One data-fed parameter of the plan's `forcing` (spec/plan.md §3).

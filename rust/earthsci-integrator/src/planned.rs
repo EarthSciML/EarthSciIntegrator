@@ -4710,6 +4710,94 @@ pub fn load_plan_files_with_array_inputs_and_options<T: Scalar, S: AsRef<str>>(
     load_plan_from(PlanFiles::Memory(files, &slots), data)
 }
 
+/// The gridded fields a run differentiates (spec/adjoint.md §6.3, D279):
+/// the array parameters [`DataOptions::fields`] names or matches, and those
+/// the `fields:` patterns of the plan's own adjoint (its `output.adjoint`)
+/// match. The plan does not say which array parameters are fields
+/// (spec/plan.md §7.6): the loader is told.
+struct GradientFields {
+    /// The names given without a `*`, each of which must be a field.
+    exact: Vec<String>,
+    /// Every name and pattern (`*` matches any characters).
+    patterns: Vec<String>,
+    /// The parameters of the plan's operators (their `reads`) that match.
+    names: BTreeSet<String>,
+}
+
+impl GradientFields {
+    fn new(
+        plan: &Value,
+        data: &DataOptions,
+        output: Option<&earthsci_integrator_planner::output::Output>,
+    ) -> Self {
+        let mut patterns = data.fields.clone();
+        let wrt = output
+            .and_then(|o| o.adjoint.as_ref())
+            .and_then(|a| a["wrt"].as_array());
+        patterns.extend(
+            wrt.into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .filter_map(|w| w.strip_prefix("fields:"))
+                .map(str::to_string),
+        );
+        let exact = data
+            .fields
+            .iter()
+            .filter(|f| !f.contains('*'))
+            .cloned()
+            .collect();
+        let mut out = Self {
+            exact,
+            patterns,
+            names: BTreeSet::new(),
+        };
+        if !out.patterns.is_empty() {
+            let reads = plan["operators"]
+                .as_object()
+                .into_iter()
+                .flatten()
+                .flat_map(|(_, e)| e["reads"].as_array().into_iter().flatten())
+                .filter_map(Value::as_str);
+            let names: BTreeSet<String> = reads
+                .filter(|x| out.matches(x))
+                .map(str::to_string)
+                .collect();
+            out.names = names;
+        }
+        out
+    }
+
+    fn matches(&self, name: &str) -> bool {
+        self.patterns
+            .iter()
+            .any(|pat| crate::schedule::glob(pat, name))
+    }
+
+    /// Refuses a field named exactly that is data-fed, or that no document
+    /// reads as an array parameter; `found` are the fields the documents
+    /// read.
+    fn check(
+        &self,
+        found: &BTreeMap<String, Vec<f64>>,
+        forcing: &BTreeMap<String, PlanForcing>,
+    ) -> Result<(), String> {
+        for x in &self.exact {
+            if forcing.contains_key(x) {
+                return Err(format!(
+                    "field {x} is data-fed: its gradient is the forcing stage's"
+                ));
+            }
+            if !found.contains_key(x) {
+                return Err(format!(
+                    "field {x}: no derived document reads it as an array parameter"
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 fn load_plan_from<T: Scalar>(
     src: PlanFiles<'_>,
     data: &DataOptions,
@@ -4750,9 +4838,12 @@ fn load_plan_from<T: Scalar>(
             "the adjoint through uses_increment is not implemented".into(),
         ));
     }
-    // The increment parameters are slots: the schedule sets them (D218).
+    // The gridded fields a run differentiates (spec/adjoint.md §6.3, D279).
+    let fields = GradientFields::new(&plan, data, output.as_ref());
+    // The increment parameters are slots: the schedule sets them (D218). So
+    // are the gridded fields: the parameter vector holds them.
     let host_slots = src.slots();
-    let array_slots = host_slots.with(&increment_params);
+    let array_slots = host_slots.with(&increment_params.union(&fields.names).cloned().collect());
     let src = src.with_slots(&array_slots);
     // §6.12 (D250): the kept observeds and their document.
     let kept_names: Vec<String> = plan
@@ -5284,6 +5375,36 @@ fn load_plan_from<T: Scalar>(
             ))
         }
     };
+    // The gridded fields (spec/adjoint.md §6.3, D279): each element a
+    // parameter `x[k]` (column-major) after the scalar ones, at the value of
+    // the documents' default, as an increment parameter is held; every
+    // document that reads the field reads it from `p`.
+    let mut field_values: BTreeMap<String, Vec<f64>> = BTreeMap::new();
+    for b in &built {
+        let progs = [Some(&b.rhs_prog), b.jac_prog.as_ref(), b.time_prog.as_ref()];
+        for prog in progs.into_iter().flatten() {
+            let defaults = prog.default_forcing();
+            for (i, slot) in prog.forcing_slots().iter().enumerate() {
+                if slot.kind == SlotKind::ArrayParameter
+                    && fields.matches(&slot.name)
+                    && !forcing.contains_key(&slot.name)
+                    && !increment_params.contains(&slot.name)
+                {
+                    field_values
+                        .entry(slot.name.clone())
+                        .or_insert_with(|| defaults.buffer(i).to_vec());
+                }
+            }
+        }
+    }
+    fields.check(&field_values, &forcing).map_err(cfg)?;
+    for (x, values) in field_values {
+        if increment_range(&m.params, &x, values.len()).is_none() {
+            m.params
+                .extend((0..values.len()).map(|j| increment_element(&x, j)));
+            m.p.extend(values);
+        }
+    }
 
     // The data (§8.4): the plan's model, its providers, the forcing epochs
     // and, when an `ic` equation reads data, the initial state at t0.
@@ -7791,6 +7912,25 @@ fn shifted_product_builder(
     }))
 }
 
+/// The `(parameter index, output slot)` pairs of parameter `pn`'s output
+/// block `(offset, length)` in a product's program: a scalar's one, and a
+/// gridded field's one per element, its parameters `pn[k]` in column-major
+/// order (spec/adjoint.md §6.3, D279). An array parameter the run does not
+/// differentiate is a constant of the run and has none.
+fn parameter_outputs(
+    params: &[String],
+    pn: &str,
+    (off, len): (usize, usize),
+) -> Vec<(usize, usize)> {
+    if let Some(k) = params.iter().position(|q| q == pn) {
+        return vec![(k, off)];
+    }
+    match increment_range(params, pn, len) {
+        Some(r) => r.enumerate().map(|(e, k)| (k, off + e)).collect(),
+        None => vec![],
+    }
+}
+
 impl PlannedHvp {
     #[allow(clippy::too_many_arguments)]
     fn load(
@@ -7885,7 +8025,7 @@ impl PlannedHvp {
         let mut out = vec![];
         for (c, v) in io["hvp"].as_object().into_iter().flatten() {
             let x = var(v.as_str().unwrap_or_default())?;
-            let (off, _) = doc
+            let (off, len) = doc
                 .prog
                 .block_range(&x)
                 .ok_or_else(|| refuse(name, path, format!("no block {x}")))?;
@@ -7893,10 +8033,9 @@ impl PlannedHvp {
                 for (e, d) in r.enumerate() {
                     out.push((d, off + e));
                 }
-            } else if let Some(k) = params.iter().position(|q| q == c) {
-                out.push((k, off));
+            } else {
+                out.extend(parameter_outputs(params, c, (off, len)));
             }
-            // An array parameter is a constant of a planned run (M4).
         }
         Ok(PlannedHvp {
             doc,
@@ -8086,16 +8225,12 @@ impl PlannedProduct {
         }
         let mut out = vec![];
         for (pn, v) in io["vjp"].as_object().into_iter().flatten() {
-            // An array parameter is a constant of a planned run (M4).
-            let Some(k) = params.iter().position(|q| q == pn) else {
-                continue;
-            };
             let x = var(v.as_str().unwrap_or_default())?;
-            let (off, _) = doc
+            let block = doc
                 .prog
                 .block_range(&x)
                 .ok_or_else(|| refuse(name, path, format!("no block {x}")))?;
-            out.push((k, off));
+            out.extend(parameter_outputs(params, pn, block));
         }
         Ok(PlannedProduct {
             doc,

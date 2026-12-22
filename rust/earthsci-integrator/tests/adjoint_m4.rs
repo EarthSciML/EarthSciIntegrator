@@ -12,6 +12,7 @@ use earthsci_integrator::schedule::RunSpec;
 use earthsci_integrator_planner::astdiff::AstDiffBands;
 use earthsci_integrator_planner::{plan, Options};
 use serde_json::Value;
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 fn repo() -> PathBuf {
@@ -561,4 +562,246 @@ fn rosenbrock_second_order_products() {
             &format!("{fixture}/{case} replay"),
         );
     }
+}
+
+/// The gradient of a run as JSON by parameter name, for the comparison with
+/// Julia's.
+fn gradient_json(spec: &RunSpec<f64>, g: &earthsci_integrator::adjoint::Gradient) -> Value {
+    let named: serde_json::Map<String, Value> = spec
+        .problem
+        .param_names
+        .iter()
+        .zip(&g.p)
+        .map(|(n, v)| (n.clone(), Value::from(*v)))
+        .collect();
+    serde_json::json!({"J": g.functional, "p": named, "u0": g.u0})
+}
+
+/// A gridded field (spec/adjoint.md §6.3, D279): reseact_mini with its NO
+/// source scaled by the emission-scale field `Mini.escale[lon, lat]` (the
+/// planner fixture `reseact_mini/adjoint_fields`), loaded with the field
+/// held in the parameter vector, over the three macro steps around the
+/// hourly forcing record at 82800 s that Julia's test takes. With escale ≡ 1
+/// the source is e0·escale[i,j]·max(0, 2 - k), so Σ_ij ∂J/∂escale[i,j] =
+/// e0 ∂J/∂e0 up to roundoff. Frozen-tape central differences (the field's
+/// elements among the directions) and bitwise replay; the gradient is
+/// written for the comparison with Julia's.
+#[test]
+fn reseact_mini_emission_scale_field() {
+    use earthsci_integrator::forcing::DataOptions;
+    use earthsci_integrator::planned::load_plan_with;
+    let fx = repo().join("tests/conformance/plans/fixtures/reseact_mini");
+    let mut rc: Value =
+        serde_json::from_str(&std::fs::read_to_string(fx.join("adjoint_fields.run.json")).unwrap())
+            .unwrap();
+    let model = fx
+        .join(rc["model"].as_str().unwrap())
+        .canonicalize()
+        .unwrap();
+    rc["model"] = Value::from(model.to_string_lossy().to_string());
+    let work = Path::new(env!("CARGO_TARGET_TMPDIR")).join("adjoint_m4");
+    std::fs::create_dir_all(&work).unwrap();
+    let rcpath = work.join("reseact_mini.adjoint_fields.run.json");
+    std::fs::write(&rcpath, rc.to_string()).unwrap();
+    let dir = work.join("reseact_mini.adjoint_fields");
+    let _ = std::fs::remove_dir_all(&dir);
+    let tspan = (82500.0, 83400.0);
+    let opts = Options {
+        time: Some(serde_json::json!({"start": tspan.0, "end": tspan.1})),
+        ..Options::default()
+    };
+    plan(&rcpath, &opts, &AstDiffBands)
+        .and_then(|p| p.write(&dir))
+        .unwrap_or_else(|e| panic!("plan: {e}"));
+    let mut data = DataOptions {
+        model: Some(model.clone()),
+        cache_dir: Some(work.join("esio-cache")),
+        ..Default::default()
+    };
+    // Without the field, the documents bake it in and a run cannot take
+    // its gradient.
+    let lp = load_plan_with::<f64>(&dir, &data).unwrap_or_else(|e| panic!("load: {e}"));
+    assert!(!lp.problem.param_names.iter().any(|n| n.contains('[')));
+    let pj: Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("plan.json")).unwrap()).unwrap();
+    let mut adj = rc["adjoint"].clone();
+    adj["wrt"] = serde_json::json!([
+        "u0",
+        "params:Mini.e0",
+        "params:Mini.k0",
+        "fields:Mini.escale"
+    ]);
+    let rcrun = RunConfig::from_value(&serde_json::json!({
+        "esm_integrator": "0.1.0", "model": "model.esm",
+        "schedule": pj["schedule"], "step": pj["step"], "adjoint": adj,
+    }))
+    .unwrap();
+    let err = RunSpec::<f64>::with_problem_and_tstops(
+        lp.problem,
+        &rcrun,
+        tspan,
+        None,
+        lp.timeline.refresh_times(),
+    )
+    .err()
+    .expect("fields:Mini.escale of a plan loaded without the field");
+    assert!(err.to_string().contains("matches no field"), "{err}");
+
+    data.fields = vec!["Mini.escale".into()];
+    let lp = load_plan_with::<f64>(&dir, &data).unwrap_or_else(|e| panic!("load: {e}"));
+    assert!(lp.timeline.refresh_times().contains(&82800.0));
+    let names = &lp.problem.param_names;
+    let field: Vec<usize> = (0..names.len())
+        .filter(|&k| names[k].starts_with("Mini.escale["))
+        .collect();
+    assert_eq!(field.len(), 24);
+    let spec = RunSpec::<f64>::with_problem_and_tstops(
+        lp.problem,
+        &rcrun,
+        tspan,
+        None,
+        lp.timeline.refresh_times(),
+    )
+    .unwrap_or_else(|e| panic!("run spec: {e}"));
+    let at = |n: &str| {
+        spec.problem
+            .param_names
+            .iter()
+            .position(|x| x == n)
+            .unwrap()
+    };
+    let (ke0, kk0) = (at("Mini.e0"), at("Mini.k0"));
+    let mut wrt: Vec<usize> = field.clone();
+    wrt.extend([ke0, kk0]);
+    wrt.sort_unstable();
+    let selected: Vec<usize> = (0..spec.problem.p.len())
+        .filter(|&k| spec.wrt_p[k])
+        .collect();
+    assert_eq!(selected, wrt);
+    let (u0, p) = (spec.u0(), spec.problem.p.clone());
+    let run = spec
+        .forward(&u0, &p)
+        .unwrap_or_else(|e| panic!("forward: {e}"));
+    let g = spec.gradient(&run, &p).unwrap();
+    let doc = gradient_json(&spec, &g);
+    println!("J = {:.17e}, p̄ = {}", g.functional, doc["p"]);
+    std::fs::write(
+        work.join("reseact_mini.adjoint_fields.gradient.json"),
+        doc.to_string(),
+    )
+    .unwrap();
+    assert!(g.p.iter().all(|x| x.is_finite()));
+    let total: f64 = field.iter().map(|&k| g.p[k]).sum();
+    assert!(
+        close(total, p[ke0] * g.p[ke0], 1e-10),
+        "Σ ∂J/∂escale = {total}, e0 ∂J/∂e0 = {}",
+        p[ke0] * g.p[ke0]
+    );
+    // The field's gradient varies over the grid (the photolysis phase is
+    // per longitude).
+    let distinct: BTreeSet<String> = field.iter().map(|&k| format!("{:.7e}", g.p[k])).collect();
+    assert!(distinct.len() > 1, "{distinct:?}");
+    pass(
+        check_fd(&spec, &run, &g, 1e-6, &[1e-4, 1e-5, 1e-6]),
+        "reseact_mini field fd",
+    );
+    pass(
+        check_replay(&spec, &run, &u0, &p),
+        "reseact_mini field replay",
+    );
+}
+
+/// A gridded field on a toy (the planner fixture `field_source`): u_i' =
+/// -k u_i + e s_i c_i, c_i = 1 + (i-1)/4, J = Σ_i u_i(2), so ∂J/∂s_i = e c_i
+/// (1 - e^{-2k})/k; the source is linear in e·s_i, so Σ_i s_i ∂J/∂s_i =
+/// e ∂J/∂e. The field is the one the run config's `fields:` names, given
+/// to the loader. Central differences and bitwise replay, as Julia's test.
+#[test]
+fn toy_gridded_field() {
+    use earthsci_integrator::forcing::DataOptions;
+    use earthsci_integrator::planned::load_plan_with;
+    let fx = repo().join("tests/conformance/plans/fixtures/field_source");
+    let work = Path::new(env!("CARGO_TARGET_TMPDIR")).join("adjoint_m4_fields");
+    let dir = work.join("field_source.auto");
+    let _ = std::fs::remove_dir_all(&dir);
+    copy_dir(&fx.join("auto.golden"), &dir);
+    let rc: Value =
+        serde_json::from_str(&std::fs::read_to_string(fx.join("auto.run.json")).unwrap()).unwrap();
+    let fields: Vec<String> = rc["adjoint"]["wrt"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|w| w.as_str()?.strip_prefix("fields:").map(str::to_string))
+        .collect();
+    assert_eq!(fields, ["Box.s"]);
+    let data = DataOptions {
+        fields,
+        ..Default::default()
+    };
+    let lp = load_plan_with::<f64>(&dir, &data).unwrap_or_else(|e| panic!("load: {e}"));
+    let pj: Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("plan.json")).unwrap()).unwrap();
+    let rcrun = RunConfig::from_value(&serde_json::json!({
+        "esm_integrator": "0.1.0", "model": "model.esm",
+        "schedule": pj["schedule"], "step": pj["step"], "adjoint": rc["adjoint"],
+    }))
+    .unwrap();
+    let spec = RunSpec::<f64>::with_problem(lp.problem, &rcrun, lp.tspan, None)
+        .unwrap_or_else(|e| panic!("run spec: {e}"));
+    let at = |n: &str| {
+        spec.problem
+            .param_names
+            .iter()
+            .position(|x| x == n)
+            .unwrap_or_else(|| panic!("no parameter {n}: {:?}", spec.problem.param_names))
+    };
+    let (u0, p) = (spec.u0(), spec.problem.p.clone());
+    let run = spec
+        .forward(&u0, &p)
+        .unwrap_or_else(|e| panic!("forward: {e}"));
+    let g = spec.gradient(&run, &p).unwrap();
+    let doc = gradient_json(&spec, &g);
+    println!("field_source: J = {:.17e}, p̄ = {}", g.functional, doc["p"]);
+    std::fs::write(work.join("field_source.gradient.json"), doc.to_string()).unwrap();
+    let (k, e) = (p[at("Box.k")], p[at("Box.e")]);
+    let mut total = 0.0;
+    for i in 1..=4 {
+        let s = g.p[at(&format!("Box.s[{i}]"))];
+        let c = 1.0 + (i as f64 - 1.0) / 4.0;
+        let exact = e * c * (1.0 - (-2.0 * k).exp()) / k;
+        assert!(close(s, exact, 1e-8), "∂J/∂s[{i}] = {s}, exactly {exact}");
+        total += s;
+    }
+    assert!(
+        close(total, e * g.p[at("Box.e")], 1e-12),
+        "Σ ∂J/∂s = {total}, e ∂J/∂e = {}",
+        e * g.p[at("Box.e")]
+    );
+    pass(
+        check_fd(&spec, &run, &g, 1e-6, &[1e-3, 1e-4, 1e-5]),
+        "field_source fd",
+    );
+    pass(check_replay(&spec, &run, &u0, &p), "field_source replay");
+
+    // Forcing gradients stay refused; a field named exactly must be one.
+    let mut adj = rc["adjoint"].clone();
+    adj["wrt"] = serde_json::json!(["u0", "forcing:Box.*"]);
+    let rcf = RunConfig::from_value(&serde_json::json!({
+        "esm_integrator": "0.1.0", "model": "model.esm",
+        "schedule": pj["schedule"], "step": pj["step"], "adjoint": adj,
+    }))
+    .unwrap();
+    let lp = load_plan_with::<f64>(&dir, &data).unwrap();
+    assert!(matches!(
+        RunSpec::<f64>::with_problem(lp.problem, &rcf, lp.tspan, None),
+        Err(earthsci_integrator::Error::Unimplemented(_))
+    ));
+    let bad = DataOptions {
+        fields: vec!["Box.k".into()],
+        ..Default::default()
+    };
+    let err = load_plan_with::<f64>(&dir, &bad)
+        .err()
+        .expect("Box.k is no field");
+    assert!(err.to_string().contains("Box.k"), "{err}");
 }

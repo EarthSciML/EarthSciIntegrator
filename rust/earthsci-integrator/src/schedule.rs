@@ -6468,9 +6468,13 @@ impl<T: Scalar> RunSpec<T> {
                 } else if let Some(pat) = w.strip_prefix("params:") {
                     // A name refers to one parameter, refused when bound
                     // (run-config §8 rule 11); a pattern skips bound ones.
+                    // A gridded field's elements (`x[k]`) are `fields:`'s.
                     let is_pattern = pat == "numeric" || pat.contains('*');
                     let mut any = false;
                     for (i, name) in problem.param_names.iter().enumerate() {
+                        if name.contains('[') {
+                            continue;
+                        }
                         if pat == "numeric" || glob(pat, name) {
                             if bound[i] {
                                 if !is_pattern {
@@ -6487,9 +6491,29 @@ impl<T: Scalar> RunSpec<T> {
                     if !any {
                         return Err(Error::Config(format!("wrt {w:?} matches nothing")));
                     }
+                } else if let Some(pat) = w.strip_prefix("fields:") {
+                    // A gridded field (spec/adjoint.md §6.3, D279): its
+                    // elements, which a planned problem holds as parameters
+                    // `x[k]` when it was loaded with the field
+                    // (`DataOptions::fields`).
+                    let mut any = false;
+                    for (i, name) in problem.param_names.iter().enumerate() {
+                        let Some((field, _)) = name.split_once('[') else {
+                            continue;
+                        };
+                        if glob(pat, field) && !bound[i] {
+                            wrt_p[i] = true;
+                            any = true;
+                        }
+                    }
+                    if !any {
+                        return Err(Error::Config(format!(
+                            "wrt {w:?} matches no field of the problem (a planned problem holds a field when loaded with it, DataOptions::fields)"
+                        )));
+                    }
                 } else {
                     return Err(Error::Unimplemented(format!(
-                        "wrt {w:?}: gridded fields and forcing arrive at M3-M4"
+                        "wrt {w:?}: forcing gradients are not implemented (spec/adjoint.md §6.3)"
                     )));
                 }
             }
@@ -7794,7 +7818,7 @@ pub fn macro_bounds(t0: f64, tf: f64, dt: f64, tstops: &[f64]) -> (Vec<f64>, Vec
 }
 
 /// `*` matches any characters, including dots (run-config §7.2).
-fn glob(pat: &str, s: &str) -> bool {
+pub(crate) fn glob(pat: &str, s: &str) -> bool {
     match pat.find('*') {
         None => pat == s,
         Some(i) => {
