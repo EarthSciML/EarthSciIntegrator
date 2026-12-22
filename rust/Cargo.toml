@@ -21,8 +21,9 @@ repository = "https://github.com/EarthSciML/EarthSciIntegrator"
 earthsci-integrator-solvers = { path = "earthsci-integrator-solvers", version = "0.10.0" }
 earthsci-integrator-planner = { path = "earthsci-integrator-planner", version = "0.10.0" }
 
-# Pin EarthSciAST PR #1125 for threaded RHS workspaces.
+# Pin the merge of EarthSciAST PR #1125 (threaded RHS workspaces)
+# until a release carries it.
 # Use one revision across the workspace, including EarthSciASTDiff.
 [patch.crates-io]
-earthsci-ast = { git = "https://github.com/EarthSciML/EarthSciAST.git", rev = "9e1b16dac568f05c59db9ee5eeaee655d3741090" }
+earthsci-ast = { git = "https://github.com/EarthSciML/EarthSciAST.git", rev = "65f8d152099e16b1a7c430f04d4acde614269061" }
 
