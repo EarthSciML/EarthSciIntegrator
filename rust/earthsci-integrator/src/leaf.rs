@@ -7,7 +7,7 @@
 
 use crate::forcing::{StageHoldScope, StepHolds, StepScope, StepSpan};
 use crate::operator::{Call, JacOverScratch, MatrixStorage, MuPair, Operator, Structure};
-use crate::planned::{BlockOffsets, ColumnPoints, PlannedOperator};
+use crate::planned::{BlockOffsets, BoundParamBuffer, ColumnPoints, PlannedOperator};
 use crate::tape::{LeafPersist, Retcode};
 use crate::{Error, Scalar};
 use earthsci_integrator_solvers::controller::{Controller, ControllerKind, Decision};
@@ -862,7 +862,7 @@ impl<T: Scalar> LeafSpec<T> {
     pub(crate) fn estimate_rhs<'a>(
         &'a self,
         model: &'a RefCell<&'a mut [T]>,
-        p: &[f64],
+        p: &'a [f64],
         t: f64,
         h: f64,
         macro_dt: f64,
@@ -881,8 +881,8 @@ impl<T: Scalar> LeafSpec<T> {
             macro_step: 0,
             reuse_factor: None,
         };
-        let mut buf = p.to_vec();
-        let params = self.params(p, &mut buf, h, &call).to_vec();
+        let mut buf = BoundParamBuffer::new(p, &self.binds);
+        let params = self.params(p, buf.as_mut_slice(), h, &call);
         let b = self.bound_over(model);
         b.set_step(t, h);
         let held = RefCell::new(HeldFrozen {
@@ -890,8 +890,8 @@ impl<T: Scalar> LeafSpec<T> {
             pending: Vec::new(),
         });
         let x = self.gather(&model.borrow());
-        b.freeze(&x, &params, t, h, &held);
-        EstimateRhs { b, params, model }
+        b.freeze(&x, params, t, h, &held);
+        EstimateRhs { b, p, buf, model }
     }
 
     /// The length of the model-sized buffers the leaf keeps between
@@ -1822,12 +1822,8 @@ impl<T: Scalar> LeafSpec<T> {
             t1,
             next: 0,
         };
-        // Bound parameters are written into a copy of p (none when nothing is bound).
-        let mut pbuf: Vec<f64> = if self.binds.is_empty() {
-            Vec::new()
-        } else {
-            call.p.to_vec()
-        };
+        let mut params = BoundParamBuffer::new(call.p, &self.binds);
+        let pbuf = params.as_mut_slice();
         // spec/methods.md §3.3: the stored first-same-as-last value, in `fsal`,
         // is valid while `cache` holds the time it was evaluated at and the
         // size of the step that bound its parameters. It is invalid at entry
@@ -2090,7 +2086,7 @@ impl<T: Scalar> LeafSpec<T> {
                     }
                     None
                 } else {
-                    let a = take(w, &mut pbuf, fsal, cache, u, t, h, false);
+                    let a = take(w, pbuf, fsal, cache, u, t, h, false);
                     if a.singular {
                         return Err(Error::Run(format!(
                             "replay: leaf {}: W is singular on recorded step {i}",
@@ -2119,7 +2115,7 @@ impl<T: Scalar> LeafSpec<T> {
                     call,
                     &mut out,
                     (w, fsal),
-                    &mut pbuf,
+                    pbuf,
                     &mut cache,
                     u,
                     step,
@@ -2172,7 +2168,7 @@ impl<T: Scalar> LeafSpec<T> {
                 None if kpp_rule => fix(dtmin.max(1e-5), t0),
                 None => {
                     // The build refuses a "leaf" binding here (spec/methods.md §9).
-                    let pb = self.params(call.p, &mut pbuf, 0.0, call);
+                    let pb = self.params(call.p, pbuf, 0.0, call);
                     let inp = InitDtInput {
                         u0: u,
                         t0,
@@ -2270,7 +2266,7 @@ impl<T: Scalar> LeafSpec<T> {
                     call,
                     &mut out,
                     (w, fsal),
-                    &mut pbuf,
+                    pbuf,
                     &mut cache,
                     u,
                     step,
@@ -2288,7 +2284,7 @@ impl<T: Scalar> LeafSpec<T> {
                 newton_fail,
             } = {
                 self.begin_attempt();
-                take(w, &mut pbuf, fsal, cache, u, t, h, adaptive)
+                take(w, pbuf, fsal, cache, u, t, h, adaptive)
             };
             self.end_attempt(e);
             let violation = !singular
@@ -2317,7 +2313,7 @@ impl<T: Scalar> LeafSpec<T> {
                         // ends there.
                         let s = sw.expect("checked");
                         let (lo, hi) = self.locate(s, &mon, call.p, h, t, |x| {
-                            let a = take(w, &mut pbuf, fsal, cache, u, t, x, false);
+                            let a = take(w, pbuf, fsal, cache, u, t, x, false);
                             (!a.singular && !a.newton_fail).then(|| w.unew().to_vec())
                         });
                         event = Some((t, lo, hi));
@@ -2382,7 +2378,7 @@ impl<T: Scalar> LeafSpec<T> {
                 call,
                 &mut out,
                 (w, fsal),
-                &mut pbuf,
+                pbuf,
                 &mut cache,
                 u,
                 step,
@@ -2587,7 +2583,8 @@ pub struct Bound<'a, T: Scalar> {
 /// ([`LeafSpec::estimate_rhs`]).
 pub(crate) struct EstimateRhs<'a, T: Scalar> {
     b: Bound<'a, T>,
-    params: Vec<f64>,
+    p: &'a [f64],
+    buf: BoundParamBuffer,
     model: &'a RefCell<&'a mut [T]>,
 }
 
@@ -2605,7 +2602,12 @@ impl<T: Scalar> EstimateRhs<'_, T> {
                 .collect()
         };
         let mut f = vec![T::zero(); xl.len()];
-        self.b.rhs(&mut f, &xl, &self.params, t);
+        let p = if leaf.binds.is_empty() {
+            self.p
+        } else {
+            self.buf.as_slice()
+        };
+        self.b.rhs(&mut f, &xl, p, t);
         for (&j, &v) in leaf.dofs.iter().zip(&f) {
             if let Ok(i) = err.binary_search(&j) {
                 out[i] += v;

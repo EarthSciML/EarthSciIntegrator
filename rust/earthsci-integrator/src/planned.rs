@@ -748,9 +748,14 @@ pub(crate) struct ParamScope<'p> {
 struct LiveParams {
     at: (usize, usize),
     id: u64,
+    /// Contiguous parameter buffers for binding step sizes. Each idle
+    /// buffer holds the original values of the scope's immutable slice.
+    buffers: Option<Arc<BindingBuffers>>,
     #[cfg(debug_assertions)]
     origin: Arc<std::sync::atomic::AtomicBool>,
 }
+
+type BindingBuffers = Mutex<Vec<Vec<f64>>>;
 
 impl PartialEq for LiveParams {
     fn eq(&self, o: &Self) -> bool {
@@ -770,12 +775,18 @@ pub(crate) struct ParamContext(Vec<LiveParams>);
 impl<'p> ParamScope<'p> {
     /// The scope of the parameters `p`.
     pub(crate) fn enter(p: &'p [f64]) -> ParamScope<'p> {
+        Self::enter_with_binding_buffers(p, false)
+    }
+
+    /// Reuse contiguous binding buffers when `p` includes array parameters.
+    pub(crate) fn enter_with_binding_buffers(p: &'p [f64], reuse: bool) -> ParamScope<'p> {
         #[cfg(debug_assertions)]
         let origin = Arc::new(std::sync::atomic::AtomicBool::new(true));
         ParamScope::push(
             vec![LiveParams {
                 at: (p.as_ptr() as usize, p.len()),
                 id: NEXT_PARAMS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+                buffers: reuse.then(Arc::default),
                 #[cfg(debug_assertions)]
                 origin: Arc::clone(&origin),
             }],
@@ -838,8 +849,8 @@ impl Drop for ParamScope<'_> {
     }
 }
 
-/// The id of the live parameter scope of `p` on this thread, if any.
-fn param_scope(c: &ParamScopes, p: &[f64]) -> Option<u64> {
+/// The live parameter scope of `p` on this thread, if any.
+fn live_params<'a>(c: &'a ParamScopes, p: &[f64]) -> Option<&'a LiveParams> {
     let at = (p.as_ptr() as usize, p.len());
     let e = c.live.iter().rev().find(|e| e.at == at)?;
     #[cfg(debug_assertions)]
@@ -847,7 +858,68 @@ fn param_scope(c: &ParamScopes, p: &[f64]) -> Option<u64> {
         e.origin.load(std::sync::atomic::Ordering::Acquire),
         "a parameter scope entered on a thread that outlived the scope it copies"
     );
-    Some(e.id)
+    Some(e)
+}
+
+fn param_scope(c: &ParamScopes, p: &[f64]) -> Option<u64> {
+    Some(live_params(c, p)?.id)
+}
+
+/// A contiguous buffer for operators that take a parameter slice. Within
+/// a parameter scope, only simultaneous bindings need separate copies.
+/// Returning a buffer restores just the scalar entries that were bound.
+pub(crate) struct BoundParamBuffer {
+    values: Vec<f64>,
+    pool: Option<Arc<BindingBuffers>>,
+    restore: Vec<(usize, f64)>,
+}
+
+impl BoundParamBuffer {
+    pub(crate) fn new(p: &[f64], binds: &[(usize, crate::leaf::BindKind)]) -> Self {
+        if binds.is_empty() {
+            return Self {
+                values: Vec::new(),
+                pool: None,
+                restore: Vec::new(),
+            };
+        }
+        let pool = PARAMS.with(|c| live_params(&c.borrow(), p)?.buffers.clone());
+        let values = pool
+            .as_ref()
+            .and_then(|pool| pool.lock().expect("parameter buffers").pop())
+            .unwrap_or_else(|| p.to_vec());
+        let restore = if pool.is_some() {
+            binds.iter().map(|&(i, _)| (i, p[i])).collect()
+        } else {
+            Vec::new()
+        };
+        Self {
+            values,
+            pool,
+            restore,
+        }
+    }
+
+    pub(crate) fn as_slice(&self) -> &[f64] {
+        &self.values
+    }
+
+    pub(crate) fn as_mut_slice(&mut self) -> &mut [f64] {
+        &mut self.values
+    }
+}
+
+impl Drop for BoundParamBuffer {
+    fn drop(&mut self) {
+        if let Some(pool) = &self.pool {
+            for &(i, x) in &self.restore {
+                self.values[i] = x;
+            }
+            pool.lock()
+                .expect("parameter buffers")
+                .push(std::mem::take(&mut self.values));
+        }
+    }
 }
 
 /// A base forcing's id, the generation of the kept values, and that forcing
@@ -5438,6 +5510,7 @@ fn load_plan_from<T: Scalar>(
             )));
         }
     }
+    let parameter_fields = field_values.keys().cloned().collect();
     for (x, values) in field_values {
         if increment_range(&m.params, &x, values.len()).is_none() {
             m.params
@@ -5495,6 +5568,7 @@ fn load_plan_from<T: Scalar>(
         }
         Arc::new(timeline)
     };
+    timeline.register_parameter_fields(parameter_fields);
     // A solve's scales are read from its residual document's defaults
     // (spec/methods.md §15.1), not from the run-time slots.
     fix_scales(&plan["schedule"], &timeline);
@@ -9074,11 +9148,43 @@ mod tests {
     }
 
     #[test]
+    fn step_size_bindings_reuse_the_parameter_buffer_across_groups() {
+        use crate::leaf::BindKind;
+
+        let mut p = vec![3.0; 4097];
+        p[0] = -1.0;
+        let _scope = ParamScope::enter_with_binding_buffers(&p, true);
+        let binds = [(0, BindKind::Leaf)];
+        let mut first = BoundParamBuffer::new(&p, &binds);
+        let address = first.as_slice().as_ptr() as usize;
+        first.as_mut_slice()[0] = 0.25;
+        drop(first);
+
+        let context = ParamScope::context();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let _scope = context.enter();
+                let mut second = BoundParamBuffer::new(&p, &binds);
+                assert_eq!(second.as_slice().as_ptr() as usize, address);
+                assert_eq!(second.as_slice(), p);
+                second.as_mut_slice()[0] = 0.5;
+                assert_eq!(second.as_slice()[0], 0.5);
+            })
+            .join()
+            .unwrap();
+        });
+        assert_eq!(p[0], -1.0);
+    }
+
+    #[test]
     #[cfg(not(debug_assertions))]
     fn release_parameter_scopes_have_no_liveness_storage() {
         use std::mem::size_of;
 
-        assert_eq!(size_of::<LiveParams>(), size_of::<((usize, usize), u64)>());
+        assert_eq!(
+            size_of::<LiveParams>(),
+            size_of::<((usize, usize), u64, Option<Arc<BindingBuffers>>)>()
+        );
         assert_eq!(size_of::<ParamScope<'_>>(), size_of::<Vec<LiveParams>>());
     }
 
@@ -9320,19 +9426,27 @@ mod tests {
             fields: vec!["Box.zmax".into()],
             ..Default::default()
         };
-        let loaded = load_plan_files_with_array_inputs_and_options::<f64, _>(
-            &plan.files().unwrap(),
-            &data,
-            ["Box.b"],
-        )
-        .unwrap();
+        let files = plan.files().unwrap();
+        let loaded = load_plan_files_with::<f64>(&files, &data).unwrap();
+        let named =
+            load_plan_files_with_array_inputs_and_options::<f64, _>(&files, &data, ["Box.b"])
+                .unwrap();
+        for timeline in [&loaded.timeline, &named.timeline] {
+            let err = timeline
+                .set_array_parameter("Box.zmax", &[0.125, 20.0])
+                .unwrap_err();
+            assert!(err.contains("update its parameter range in p"), "{err}");
+        }
         let problem = &loaded.problem;
         let range = increment_range(&problem.param_names, "Box.zmax", 2).unwrap();
         let mut p = problem.p.clone();
         assert_eq!(p[range.clone()], [0.25, 10.0]);
         p[range].copy_from_slice(&[0.125, 20.0]);
         let spec = crate::schedule::RunSpec::with_problem(
-            loaded.problem, &loaded.run_config, loaded.tspan, None,
+            loaded.problem,
+            &loaded.run_config,
+            loaded.tspan,
+            None,
         )
         .unwrap();
         let run = spec.forward(&spec.u0(), &p).unwrap();

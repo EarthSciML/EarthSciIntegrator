@@ -551,6 +551,8 @@ pub struct ForcingTimeline {
 struct ArrayInputsRegistry {
     programs: std::sync::Mutex<Vec<std::sync::Weak<Program>>>,
     fixed: std::sync::Mutex<BTreeMap<String, String>>,
+    /// Fields whose values are supplied through ranges in `p`.
+    fields: std::sync::OnceLock<BTreeSet<String>>,
     /// Each array parameter set so far: a version that changes when its
     /// values change, bit for bit, and the values (D250: the kept values
     /// are evaluated again only when what they read changes).
@@ -681,6 +683,10 @@ impl ForcingTimeline {
         let _ = self.inputs.named.set((names, declared));
     }
 
+    pub(crate) fn register_parameter_fields(&self, fields: BTreeSet<String>) {
+        let _ = self.inputs.fields.set(fields);
+    }
+
     /// Sets the values of the array parameter `name`, column-major, for
     /// every later evaluation of the plan's documents, in place of its
     /// `default` (D218): the run-time option to run a loaded plan again
@@ -693,7 +699,8 @@ impl ForcingTimeline {
     /// (D265). Returns the number
     /// of the documents' programs that read it; setting one that a solve
     /// read when the plan was loaded (a bound or a scale) is an error, as is
-    /// a value of the wrong length.
+    /// a value of the wrong length. Update a field held in `p` through its
+    /// parameter range instead.
     pub fn set_array_parameter(&self, name: &str, values: &[f64]) -> Result<usize, String> {
         let Some(update) = self.prepare_array_parameter(name, values)? else {
             return Ok(0);
@@ -708,6 +715,16 @@ impl ForcingTimeline {
         name: &'a str,
         values: &[f64],
     ) -> Result<Option<ArrayParameterUpdate<'a>>, String> {
+        if self
+            .inputs
+            .fields
+            .get()
+            .is_some_and(|fields| fields.contains(name))
+        {
+            return Err(format!(
+                "field {name} is held in p: update its parameter range in p instead of using set_array_parameter"
+            ));
+        }
         if let Some((names, declared)) = self.inputs.named.get() {
             if !names.contains(name) && declared.contains(name) {
                 return Err(format!(

@@ -4941,7 +4941,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         order: u32,
     ) -> f64 {
         let sched = self.sched;
-        let p = self.p.clone();
+        let p = self.p.as_ref();
         let u0: Vec<T> = gr.err.iter().map(|&j| u[j]).collect();
         // Every leaf's calls over `u` itself, which they leave as they find
         // it: each sees `u` with its own state at its DOFs.
@@ -4949,7 +4949,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         let evals: Vec<_> = gr
             .leaves
             .iter()
-            .map(|&k| sched.leaves[k].estimate_rhs(&model, &p, a, hmax, self.macro_dt))
+            .map(|&k| sched.leaves[k].estimate_rhs(&model, p, a, hmax, self.macro_dt))
             .collect();
         let tol = Tolerances::new(gr.abstol.clone(), reltol);
         let inp = InitDtInput {
@@ -7681,7 +7681,13 @@ impl<T: Scalar> RunSpec<T> {
             crate::profile::macro_steps(1);
         }
         // D260: the documents' forcing sets at `p`, built once per step.
-        let _params = crate::planned::ParamScope::enter(p);
+        // Planned array elements follow the scalar parameters in `p`.
+        let array_parameters = self
+            .problem
+            .param_names
+            .last()
+            .is_some_and(|n| n.ends_with(']'));
+        let _params = crate::planned::ParamScope::enter_with_binding_buffers(p, array_parameters);
         let mut ex = Exec {
             sched: &self.schedule,
             problem: &self.problem,
