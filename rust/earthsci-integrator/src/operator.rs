@@ -86,7 +86,9 @@ pub fn add_restricted<T: crate::Scalar>(
     d: &[usize],
 ) {
     match out {
-        MatrixStorage::SparseBlock(a) => a.add_block_entries(|r, c| m.get(d[r], d[c])),
+        MatrixStorage::SparseBlock(a) => {
+            a.add_structural_block_entries(|r, c| m.get_stored(d[r], d[c]));
+        }
         MatrixStorage::Dense { n, .. } => {
             let n = *n;
             for b in 0..n {
@@ -671,4 +673,34 @@ pub trait MapOperator<T: Scalar>: Send + Sync {
         v_u: &[T],
         v_p: &[f64],
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use earthsci_integrator_solvers::{
+        linalg::CellBlockLayout, rosenbrock::Rosenbrock, tableau::tableau,
+    };
+    use std::sync::Arc;
+
+    #[test]
+    fn sparse_restriction_keeps_structural_zeros() {
+        let ros = Rosenbrock::from_tableau(tableau("Rodas4").unwrap()).unwrap();
+        let layout = Arc::new(CellBlockLayout::new(3, vec![vec![0, 1, 2]]).unwrap());
+        let mut fresh = ros.sparse_block_workspace::<f64>(layout.clone()).jac;
+        let mut reused = ros.sparse_block_workspace::<f64>(layout).jac;
+        let mut model = MatrixStorage::zeros(Structure::BlockDiagonal { ncells: 2, n: 2 }, 4);
+        let dofs = [0, 1, 2];
+
+        model.add(0, 2, 1.0);
+        add_restricted(&mut reused, &model, &dofs);
+        reused.clear();
+        model.clear();
+        add_restricted(&mut reused, &model, &dofs);
+        add_restricted(&mut fresh, &model, &dofs);
+
+        assert_eq!(fresh, reused);
+        assert_eq!(fresh.get_stored(0, 2), Some(0.0));
+        assert_eq!(fresh.get_stored(0, 1), None);
+    }
 }

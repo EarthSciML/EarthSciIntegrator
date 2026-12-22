@@ -167,6 +167,18 @@ mutable struct InvariantDoc
     readers::Vector{Any}
 end
 InvariantDoc(op, names) = InvariantDoc(String(op), String.(names), Dict(String(x) => i for (i, x) in enumerate(names)), nothing, nothing, EpochSetRef(), 0, Any[])
+
+"""
+One handed state a document reads (spec/plan.md §6.13, §6.14): its source
+(the key of a span of handed-on values, or the invariant document of the
+solve it is read in), the position of its value among the source's
+observeds, and its slots in the document.
+"""
+struct HandedRead
+    source::Union{Int, InvariantDoc}
+    idx::Int
+    slots::Vector{Int}
+end
 # The plan's invariant documents by operator, while the plan loads.
 current_invariant_docs() = get(task_local_storage(), :esi_invariant_docs, nothing)
 """The invariant observeds of operator `op`, which its readers declare as states of their own (§6.13, D269)."""
@@ -465,7 +477,7 @@ struct PlanDocument
     # state, its span, the position of its value among the span's
     # observeds and its slots, which [`evaluate`](@ref) fills; `nothing`
     # otherwise.
-    handed::Any
+    handed::Union{Nothing, Vector{HandedRead}}
     # The problem's own right-hand side `f!(du, u, p, t)` (EarthSciAST's
     # native compiled function, generic over the element type), its
     # parameter names in its `p` order, and each one's index in the model's
@@ -3240,7 +3252,8 @@ function plan_problem(
     # as a map or limit document is, and every reader's handed states of
     # their lengths.
     hdocs = Any[observed_eval(h.node, "handed", d, L, pnames) for (h, d) in zip(hspans, handed_docs)]
-    for (rel, d) in bound_readers, (key, idx, sl) in d.handed
+    for (rel, d) in bound_readers, h in d.handed
+        key, idx, sl = h.source, h.idx, h.slots
         want = length(hdocs[key].fdofs[idx])
         length(sl) == want || throw(
             ConfigError("$rel: its handed state for $(hspans[key].observeds[idx]) has $(length(sl)) elements, the handed value $want")
@@ -3255,7 +3268,7 @@ function plan_problem(
         name, length(L.names), u0, p, pnames, tspan, ops, maps, variables,
         Function[], nothing, false, algebraic, limits, switching, dims,
         isempty(hspans) ? nothing :
-            (hspans, hdocs, [PlanDocument[d for d in values(bound_readers) if any(x -> x[1] == key, d.handed)] for key in eachindex(hspans)])
+            (hspans, hdocs, [PlanDocument[d for d in values(bound_readers) if any(x -> x.source == key, d.handed)] for key in eachindex(hspans)])
     )
     baked_defaults = Dict{String, Float64}()
     pending_baked_defaults = Tuple{PlanDocument, Set{String}}[]

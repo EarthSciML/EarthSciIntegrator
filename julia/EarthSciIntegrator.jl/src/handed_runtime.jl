@@ -214,7 +214,7 @@ function with_handed(d::PlanDocument, states, opname)
         r = block_slots(d.slots, q)
         r === nothing &&
             throw(ConfigError("operator '$opname': the plan's handed lists $q for $(basename(d.path)), and it declares no state $q"))
-        (key, idx, collect(r))
+        HandedRead(key, idx, collect(r))
     end
     return _with(d; handed = slots)
 end
@@ -226,10 +226,10 @@ from the values of the solve the task is in. `d` unchanged when it declares
 none.
 """
 function with_invariant_states(d::PlanDocument, inv)
-    states = Any[]
+    states = HandedRead[]
     for (idx, q) in enumerate(inv.names)
         r = block_slots(d.slots, q)
-        r === nothing || push!(states, (inv, idx, collect(r)))
+        r === nothing || push!(states, HandedRead(inv, idx, collect(r)))
     end
     isempty(states) && return d
     any(r -> r.pool === d.pool, inv.readers) || push!(inv.readers, d)
@@ -242,7 +242,7 @@ function invariant_values(inv, path)
     vals = scope === nothing ? nothing : get(scope, inv, nothing)
     vals === nothing &&
         error("$(basename(path)): it reads the invariant observeds of operator $(inv.op) outside a solve (spec/plan.md §6.13)")
-    return vals
+    return vals::HandedValues
 end
 
 """
@@ -253,7 +253,8 @@ cells, copy only the slots the cell program reads there.
 """
 function fill_handed!(U, d, blocks = nothing, cells = nothing, act = nothing)
     s = handed_store()
-    for (key, idx, sl) in d.handed
+    for h in d.handed
+        key, idx, sl = h.source, h.idx, h.slots
         vals = if key isa Integer
             v = get(s.spans, key, nothing)
             v === nothing &&

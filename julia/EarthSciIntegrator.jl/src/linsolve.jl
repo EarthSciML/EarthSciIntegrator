@@ -37,6 +37,19 @@
 #   first; a transposed solve scales its result by `D` last. The scales are
 #   powers of two, so the scaling is exact.
 
+# D276 order and adjacency for one stored pattern, shared by factorizations.
+struct SparseBlockOrder
+    column_sizes::Vector{Int}
+    row_columns::Vector{Vector{Int}}
+    elim::Vector{Int}
+    rank::Vector{Int}
+end
+
+mutable struct SparseBlockOrderCache
+    lock::ReentrantLock
+    order::Union{Nothing, SparseBlockOrder}
+end
+
 """Which linear solver a leaf uses for W, and its options."""
 struct LinsolveSpec
     kind::Symbol      # :dense_lu, :block_lu, :sparse_block_lu, :static_block_lu or :banded
@@ -44,7 +57,10 @@ struct LinsolveSpec
     # `static_block_lu`'s block pattern (D246), set when the leaf is built
     # ([`static_block_pattern`](@ref)); `nothing` for the other solvers.
     pattern::Union{Nothing, StaticBlockPattern}
+    sparse_order::Union{Nothing, SparseBlockOrderCache}
 end
+LinsolveSpec(kind::Symbol, pivot::Bool, pattern) =
+    LinsolveSpec(kind, pivot, pattern, kind === :sparse_block_lu ? SparseBlockOrderCache(ReentrantLock(), nothing) : nothing)
 LinsolveSpec(kind::Symbol, pivot::Bool) = LinsolveSpec(kind, pivot, nothing)
 
 """

@@ -471,3 +471,52 @@ end
         @test _largest_relative_difference(statik, dense) <= (iszero(theta) ? 0 : 1.0e-10)
     end
 end
+
+@testset "sparse block LU eliminates single-entry places first (D276)" begin
+    # Place 1's row holds the diagonal alone, place 4's column too; as in
+    # rust/earthsci-integrator-solvers/src/sparse_block.rs's test.
+    for scale in (1.0, 1.0e3)
+        W = CB.SparseBlockJacobian{Float64}(CB.BlockDiagonalStructure(1, 4), 4)
+        A = zeros(4, 4)
+        for (r, c, v) in (
+                (1, 1, 1.0), (2, 1, 5.0 * scale), (3, 1, 1.0), (2, 2, 4.0), (3, 2, 1.0),
+                (2, 3, 1.0), (3, 3, 3.0), (4, 4, 2.0), (4, 2, 1.0), (4, 3, 1.0),
+            )
+            CB.addentry!(W, r, c, v)
+            A[r, c] += v
+        end
+        F = CB.lu_factor(CB._copy_W(W), true)
+        @test CB.issuccess_lu(F)
+        @test F.elim == [1, 4, 2, 3]
+        x0 = [1.0, -2.0, 0.5, 3.0]
+        @test CB.lu_solve(F, A * x0) ≈ x0 rtol = 1.0e-12
+        @test CB.lu_solve_transpose(F, transpose(A) * x0) ≈ x0 rtol = 1.0e-12
+    end
+end
+
+@testset "sparse block LU reuses the order of a stored pattern" begin
+    s = CB.BlockDiagonalStructure(1, 3)
+    ls = CB.LinsolveSpec(:sparse_block_lu, true)
+    function jac(v, other = 1)
+        J = CB.SparseBlockJacobian{Float64}(s, 3)
+        CB.addentry!(J, 2, other, v)
+        CB.addentry!(J, other, 2, v)
+        return J
+    end
+
+    F = CB.factor_W(jac(1.0), 4.0, ls)
+    G = CB.factor_W(jac(0.0), 4.0, ls)
+    @test CB.issuccess_lu(F) && CB.issuccess_lu(G)
+    @test G.elim === F.elim
+    @test G.elim == [3, 1, 2]
+    @test G.original !== nothing
+    W, pivot = G.original
+    H = CB.lu_factor(CB._copy_W(W), pivot; equilibrate = false)
+    @test H.elim === G.elim
+    @test CB.lu_solve(G, [4.0, 8.0, 12.0]) == [1.0, 2.0, 3.0]
+
+    # The stored counts are the same, but the coupling moves.
+    K = CB.factor_W(jac(1.0, 3), 4.0, ls)
+    @test CB.issuccess_lu(K)
+    @test K.elim == [1, 2, 3]
+end
