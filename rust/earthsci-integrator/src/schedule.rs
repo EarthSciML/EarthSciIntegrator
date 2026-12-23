@@ -220,6 +220,10 @@ pub struct GroupLocate {
     pub located: Arc<[String]>,
     /// Per switching function, its located observed's position.
     pub of: Vec<usize>,
+    /// Whether a leaf of the running group reads a held input beyond it: it
+    /// then takes the located regimes there too, so the document is
+    /// evaluated over the whole domain (D283).
+    whole: bool,
 }
 
 impl std::fmt::Debug for GroupLocate {
@@ -243,6 +247,10 @@ impl GroupLocate {
     /// The document at the model state `u`.
     fn eval<T: Scalar>(&self, u: &[T], p: &[f64], t: f64) -> Result<Regime, Error> {
         let read = |j: usize| u[j].to_f64();
+        if crate::planned::in_cell_scope() {
+            crate::profile::group_sample(crate::profile::Sample::SwitchingValues, self.whole);
+        }
+        let _scope = self.whole.then(crate::planned::whole_domain);
         let values = self
             .doc
             .values_by(&read, u.len(), p, t)
@@ -1489,6 +1497,7 @@ impl<T: Scalar> Schedule<T> {
                         doc,
                         located: Arc::from(located),
                         of,
+                        whole: false,
                     })
                 };
                 // D213: the states the plan leaves out of the error
@@ -4387,7 +4396,15 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         }
         let reltol = tol.reltol;
         let expo = 1.0 / (f64::from(tol.order) + 1.0);
-        let loc = tol.locate.as_ref();
+        let loc = tol.locate.as_ref().map(|l| {
+            let leaves = gr.leaves.iter().map(|&k| &self.sched.leaves[k]);
+            let mut ops = leaves.flat_map(|l| l.ops.iter().chain(&l.frozen));
+            GroupLocate {
+                whole: ops.any(|o| !o.held_in_group()),
+                ..l.clone()
+            }
+        });
+        let loc = loc.as_ref();
         // D212: the group's elements of the switching document's entries.
         // Elements found repeating a switch (a sliding surface) leave them
         // for the rest of the invocation.
