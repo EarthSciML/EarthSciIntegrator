@@ -550,18 +550,23 @@ program that has none). The groups share the programs and their workspaces.
 struct CellPrograms
     sets::Vector{String}
     progs::IdDict{Any, Union{Nothing, SharedCellProgram}}
+    # Literal reads, by reader's held-state slots, shared across groups.
+    held_positions::IdDict{Vector{Vector{Int}}, Union{Nothing, Vector{Vector{Int}}}}
     lock::ReentrantLock
 end
-CellPrograms(sets) = CellPrograms(sets, IdDict{Any, Union{Nothing, SharedCellProgram}}(), ReentrantLock())
+CellPrograms(sets) = CellPrograms(
+    sets, IdDict{Any, Union{Nothing, SharedCellProgram}}(),
+    IdDict{Vector{Vector{Int}}, Union{Nothing, Vector{Vector{Int}}}}(), ReentrantLock()
+)
 
 """
     GroupCellProgram
 
-A program at one group's cell ([`group_cell_program`](@ref)): the shared
-[`SharedCellProgram`](@ref), the group sets, the group's cell (its index on
-each group set) and, per binding of the program's state buffer, the slots
-the cell program reads at the cell, each with the canonical DOF that fills
-it ([`group_cell_slots`](@ref)). The slots are found at the group's first
+A program at the cells a group evaluates ([`group_cell_program`](@ref)):
+the shared [`SharedCellProgram`](@ref), the group sets, the cell coordinates
+and, per binding of the program's state buffer, the slots the cell program
+reads there, each with the canonical DOF that fills it
+([`group_cell_slots`](@ref)). The slots are found at the group's first
 evaluation with the binding and kept by the group, which runs on one task at
 a time and reads them without a lock.
 """
@@ -575,15 +580,16 @@ end
 """
     GroupHeld
 
-A held-input set sampled at one group's cell (D281): per held observed, the
-elements of its values that are the group's (`nothing` for all of them) and
-their DOFs in the held-values document, and per document that reads the
-sample, where each value goes ([`group_held_reads`](@ref)). A sample holds
-these elements only, so its size does not depend on the number of groups.
+A held-input set sampled for one group (D281): the producer at the cells
+the readers need, per held observed the sampled positions (`nothing` for all
+of them) and their DOFs, and where each cell program reads these values
+([`group_held_reads`](@ref)).
 """
 struct GroupHeld
+    producer::GroupCellProgram
     elements::Vector{Union{Nothing, Vector{Int}}}
     dofs::Vector{Vector{Int}}
+    fixed_reads::Bool
     reads::Vector{Tuple{Any, Vector{Tuple{Int, Int}}, Vector{NTuple{3, Int}}}}
 end
 
@@ -767,24 +773,126 @@ end
 
 """
 How the current group samples the held inputs `h` ([`GroupHeld`](@ref)), found
-at its first sample; `nothing` for a sample of every element: outside a
-group, or when the producer or a reader needs a whole-domain evaluation.
+at its first sample; `nothing` for a sample of every element when the producer
+cannot evaluate at cells or a whole-domain reader needs unrestricted access.
 """
 function group_held(h::HeldInputs)
     gc = get(task_local_storage(), :esi_group_cells, nothing)
     gc === nothing && return nothing
     return get!(gc.held, h) do
         F = h.values
-        (F isa FrozenDocs && group_cell_program(F.resid) !== nothing) || return nothing
-        # Rule 23 permits cross-cell reads of held values that do not depend
-        # on another group's writes. A whole-domain reader can use any slot.
-        all(d -> group_cell_program(d) !== nothing, h.readers) || return nothing
-        elements = Union{Nothing, Vector{Int}}[
-            isempty(ds) ? nothing : _group_elements(h, F, k) for (k, ds) in enumerate(F.fdofs)
-        ]
+        F isa FrozenDocs || return nothing
+        producer = group_cell_program(F.observeds)
+        producer === nothing && return nothing
+        fixed_reads = any(r -> group_cell_program(r[1]) === nothing, h.readers)
+        if !fixed_reads
+            elements = Union{Nothing, Vector{Int}}[
+                isempty(ds) ? nothing : _group_elements(h, F, k) for (k, ds) in enumerate(F.fdofs)
+            ]
+        else
+            selection = group_held_selection(gc.programs, producer, h, F)
+            selection === nothing && return nothing
+            producer, elements = selection
+        end
         dofs = Vector{Int}[e === nothing ? ds : ds[e] for (e, ds) in zip(elements, F.fdofs)]
-        return GroupHeld(elements, dofs, Tuple{Any, Vector{Tuple{Int, Int}}, Vector{NTuple{3, Int}}}[])
+        return GroupHeld(producer, elements, dofs, fixed_reads, Tuple{Any, Vector{Tuple{Int, Int}}, Vector{NTuple{3, Int}}}[])
     end
+end
+
+"""Positions of held states read only through literal indices, or `nothing` if any read is unrestricted."""
+function fixed_held_positions(d, names, slots)
+    layout = EarthSciAST.tile_layout(d.prog)
+    blocks = Dict(b.name => b for b in layout.u)
+    active = Dict(n => i for (i, n) in enumerate(names) if !isempty(slots[i]))
+    positions = [Int[] for _ in names]
+    seen = Base.IdSet{OpExpr}()
+    function visit(e)
+        e isa VarExpr && return !haskey(active, e.name)
+        e isa OpExpr || return true
+        e in seen && return true
+        push!(seen, e)
+        haskey(active, e.wrt) && return false
+        children = EarthSciAST.child_exprs(e)
+        if e.op == "index" && length(e.args) > 1 && e.args[1] isa VarExpr && length(children) == length(e.args)
+            n = e.args[1].name
+            i = get(active, n, 0)
+            if i != 0
+                block = get(blocks, n, nothing)
+                block === nothing && return false
+                storage = block.storage
+                subs = @view e.args[2:end]
+                length(subs) == length(storage) || return false
+                all(a isa IntExpr && a.value in r for (a, r) in zip(subs, storage)) || return false
+                ij = Tuple(a.value - first(r) + 1 for (a, r) in zip(subs, storage))
+                push!(positions[i], LinearIndices(Tuple(length.(storage)))[ij...])
+                return true
+            end
+        end
+        return all(visit, children)
+    end
+    for eq in d.prog.flat.equations
+        # A derivative target writes its declared state. Other left-hand
+        # sides can be expressions in a residual and may read held states.
+        lhs = eq.lhs
+        if !(lhs isa OpExpr && lhs.op == "D" && length(lhs.args) == 1 && only(lhs.args) isa VarExpr)
+            visit(lhs) || return nothing
+        end
+        visit(eq.rhs) || return nothing
+    end
+    foreach(unique!, positions)
+    return positions
+end
+
+"""Select cells for the group's readers, including fixed cross-cell reads allowed by Rule 23."""
+function group_held_selection(cps, producer, h, F)
+    length(h.names) == length(F.fdofs) || return nothing
+    elements = [Int[] for _ in h.names]
+    for (d, slots) in h.readers
+        all(isempty(sl) || length(sl) == length(ds) for (sl, ds) in zip(slots, F.fdofs)) || return nothing
+        positions = lock(cps.lock) do
+            get!(cps.held_positions, slots) do
+                fixed_held_positions(d, h.names, slots)
+            end
+        end
+        if positions === nothing
+            reader = group_cell_program(d)
+            reader === nothing && return nothing
+            cell_slots = group_cell_slots(reader, d)
+            for (i, sl) in enumerate(slots)
+                isempty(sl) && continue
+                lo = first(sl)
+                for (s, _) in cell_slots_in(cell_slots, lo, last(sl))
+                    push!(elements[i], s - lo + 1)
+                end
+            end
+        else
+            foreach(append!, elements, positions)
+        end
+    end
+    coordinates = Vector{Int32}[]
+    for (i, positions) in enumerate(elements)
+        isempty(positions) && continue
+        sort!(unique!(positions))
+        block = observed_block(F, i)
+        block === nothing && return nothing
+        axes = [findfirst(==(s), block.sets) for s in producer.sets]
+        any(isnothing, axes) && return nothing
+        for at in positions
+            push!(coordinates, Int32[
+                first(block.storage[a]) + ((at - 1) ÷ block.strides[a]) % length(block.storage[a])
+                for a in axes
+            ])
+        end
+    end
+    unique!(coordinates)
+    if length(coordinates) != 1 || only(coordinates) != vec(producer.cells)
+        cells = Matrix{Int32}(undef, length(producer.sets), length(coordinates))
+        for (i, cell) in enumerate(coordinates)
+            cells[:, i] = cell
+        end
+        producer = GroupCellProgram(producer.shared, producer.sets, cells, empty(producer.slots))
+    end
+    return producer, convert(Vector{Union{Nothing, Vector{Int}}}, elements)
 end
 function _group_elements(h, F, k)
     elements = group_observed_elements(F, k)
@@ -810,8 +918,12 @@ function group_held_reads(g::GroupHeld, slots, cell_slots)
         for (s, _) in cell_slots_in(cell_slots, lo, last(sl))
             at = s - lo + 1
             k = e === nothing ? at : searchsortedfirst(e, at)
-            (e === nothing || (k <= length(e) && e[k] == at)) ||
+            if e !== nothing && (k > length(e) || e[k] != at)
+                # Cell programs also fill declared held states with zero
+                # derivative. A literal-only reader may never read them.
+                g.fixed_reads && continue
                 error("a document at a group's cell reads element $at of a held input, which is not the group's")
+            end
             push!(reads, (s, i, k))
         end
     end
@@ -823,6 +935,17 @@ end
 function _fill_group_held!(U, reads::Vector{NTuple{3, Int}}, vals::Vector{Vector{Float64}})
     @inbounds for (s, i, k) in reads
         U[s] = vals[i][k]
+    end
+    return U
+end
+
+"""Fill the sampled positions in a whole-domain reader's held states."""
+function _fill_group_held!(U, g::GroupHeld, slots, vals)
+    for (sl, elements, v) in zip(slots, g.elements, vals)
+        isempty(sl) && continue
+        for (at, value) in zip(elements === nothing ? eachindex(v) : elements, v)
+            U[sl[at]] = value
+        end
     end
     return U
 end
@@ -859,8 +982,9 @@ function group_cell_slots(gc::GroupCellProgram, d::PlanDocument, model_to_layout
     end
     canonical = canonical_of_slots(d, model_to_layout)
     slots = Tuple{Int, Int}[]
-    for b in cell_read_blocks(d, gc.sets)::Vector{CellReadBlock}
-        shift = cell_read_shift(b, gc.cells, 1)
+    blocks = cell_read_blocks(d, gc.sets)::Vector{CellReadBlock}
+    for c in axes(gc.cells, 2), b in blocks
+        shift = cell_read_shift(b, gc.cells, c)
         for base in b.slots
             s = base + shift
             push!(slots, (s, canonical[s]))
