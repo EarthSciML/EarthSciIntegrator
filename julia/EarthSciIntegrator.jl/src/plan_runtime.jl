@@ -38,7 +38,7 @@ mutable struct DocWorkspace{W}
 end
 
 """A new workspace for program `prog`, with `nslots` slots and `npar` parameters."""
-DocWorkspace(prog, nslots::Integer, npar::Integer, threads::Int = 1) = DocWorkspace(
+DocWorkspace(@nospecialize(prog), nslots::Integer, npar::Integer, threads::Int = 1) = DocWorkspace(
     applicable(EarthSciAST.rhs_workspace, prog, threads) ?
         EarthSciAST.rhs_workspace(prog, threads) : EarthSciAST.rhs_workspace(prog), zeros(nslots), zeros(nslots), zeros(npar),
     zeros(EarthSciAST.tile_layout(prog).n_aux), EarthSciAST.default_forcing_set(prog),
@@ -521,6 +521,21 @@ struct PlanDocument
     # model-to-layout binding, and the block geometry on the cell sets.
     cell_bindings::Vector{Tuple{Union{Nothing, Vector{Int}}, Vector{Int}}}
     cell_blocks::Dict{Vector{String}, Union{Nothing, Vector{CellReadBlock}}}
+
+    # The fields in order. The default constructor would be compiled for the
+    # program's and the Problem's types, again for each document.
+    function PlanDocument(
+            path, @nospecialize(prog), nslots, perm, pidx, array_inputs, slots, u0, threads, pool,
+            serial_pool, lock, held, handed, @nospecialize(f!), @nospecialize(prob), flat, source,
+            projection_prepared, load_builds, baked, fpnames, fpidx, dataprob, builds, cell_bindings,
+            cell_blocks
+        )
+        return new(
+            path, prog, nslots, perm, pidx, array_inputs, slots, u0, threads, pool, serial_pool, lock,
+            held, handed, f!, prob, flat, source, projection_prepared, load_builds, baked, fpnames,
+            fpidx, dataprob, builds, cell_bindings, cell_blocks
+        )
+    end
 end
 
 """`d` with another `path` (the plan directory's own, for a document a cache built for another plan), `perm`, `pidx`, `array_inputs`, `held`, `handed`, `fpidx` or `builds` (that plan's)."""
@@ -583,7 +598,7 @@ function with_held(d::PlanDocument, h::HeldInputs, opname; names = h.names)
 end
 
 """The [`DocSlots`](@ref) of program `prog`."""
-function program_slots(prog)
+function program_slots(@nospecialize(prog))
     blocks = Dict{String, Tuple{Int, Vector{Int}}}()
     order = String[]
     n = 0
@@ -830,7 +845,9 @@ function build_flat_document(
     input = source === nothing ? flat : source
     rel = plan_relpath(path)
     projection_prepared = projection_fired !== nothing
-    program_record(prog) = projection_prepared ? prog => projection_fired : prog
+    # Labels a program without a method or a `Pair` of the program's type.
+    program_record(label, @nospecialize(prog)) =
+        Pair{String, Any}(label, projection_prepared ? ProjectedProgram(prog, projection_fired) : prog)
     prob, prog, u0, load_builds = with_plan_document_error(path, opname) do
         array_slots = runtime_arrays_for(arrays, flat, source)
         build_program(src; u0 = nothing) = build_problem(
@@ -858,11 +875,11 @@ function build_flat_document(
             Dict(String(k) => Int(v) for (k, v) in pp.var_map) == Dict(String(k) => Int(v) for (k, v) in full.var_map) ||
                 error("its two builds lay out the states differently")
             prog = EarthSciAST.rhs_program(pp)
-            pp, prog, full.u0, Pair{String, Any}[rel * " (initial state)" => problem_records(full), rel => program_record(prog)]
+            pp, prog, full.u0, Pair{String, Any}[rel * " (initial state)" => problem_records(full), program_record(rel, prog)]
         else
             prob = selected_prob === nothing ? build_program(input) : selected_prob
             prog = EarthSciAST.rhs_program(prob)
-            prob, prog, prob.u0, Pair{String, Any}[rel => program_record(prog)]
+            prob, prog, prob.u0, Pair{String, Any}[program_record(rel, prog)]
         end
     end
     for (label, x) in load_builds
