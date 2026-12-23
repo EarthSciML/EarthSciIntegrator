@@ -6187,6 +6187,9 @@ pub struct RunSpec<T: Scalar> {
     pub wrt_u0: bool,
     /// Per parameter: whether its gradient is requested.
     pub wrt_p: Vec<bool>,
+    /// The data-fed parameters whose gradients are requested
+    /// (`forcing:` entries of `wrt`, D283), ascending.
+    pub wrt_forcing: Vec<String>,
     /// Whether a forward run keeps its history: a checkpoint at every
     /// macro-step boundary and the whole tape (spec/tape.md §4), which a
     /// replay or the adjoint needs. Default `false`. Adjoint runs and
@@ -6505,6 +6508,7 @@ impl<T: Scalar> RunSpec<T> {
 
         // Adjoint settings.
         let mut wrt_u0 = false;
+        let mut wrt_forcing: Vec<String> = Vec::new();
         let mut wrt_p = vec![false; problem.p.len()];
         let mut functional = None;
         // Output times: exactly `saveat`, default the end alone; the end is
@@ -6583,12 +6587,25 @@ impl<T: Scalar> RunSpec<T> {
                             "wrt {w:?} matches no field of the problem (a planned problem holds a field when loaded with it, DataOptions::fields)"
                         )));
                     }
+                } else if let Some(pat) = w.strip_prefix("forcing:") {
+                    // A data-fed parameter some operator reads (spec/adjoint.md
+                    // §6.3, D283): its gradient per provider record.
+                    let read = crate::planned::forcing_read(&schedule);
+                    let hit: Vec<&String> = read.iter().filter(|n| glob(pat, n)).collect();
+                    if hit.is_empty() {
+                        return Err(Error::Config(format!(
+                            "wrt {w:?} matches no data-fed parameter the run reads"
+                        )));
+                    }
+                    wrt_forcing.extend(hit.into_iter().cloned());
                 } else {
-                    return Err(Error::Unimplemented(format!(
-                        "wrt {w:?}: forcing gradients are not implemented (spec/adjoint.md §6.3)"
+                    return Err(Error::Config(format!(
+                        "wrt {w:?} is not u0, params:, fields: or forcing: (spec/run-config.md §8)"
                     )));
                 }
             }
+            wrt_forcing.sort();
+            wrt_forcing.dedup();
             if wrt_p.iter().any(|&selected| selected) {
                 for leaf in &schedule.leaves {
                     for op in &leaf.ops {
@@ -6947,6 +6964,7 @@ impl<T: Scalar> RunSpec<T> {
             functional,
             wrt_u0,
             wrt_p,
+            wrt_forcing,
             history: false,
             record_recoveries: false,
             checkpoint_dir: None,
@@ -7455,6 +7473,11 @@ impl<T: Scalar> RunSpec<T> {
             rhs_calls: counts[2],
             integral: 0.0,
         };
+        // D283: a forcing gradient's epochs and the records each buffer
+        // holds, recorded before the first invocation (spec/tape.md §2).
+        if !self.wrt_forcing.is_empty() {
+            out.tape.epochs = self.forcing_epochs()?;
+        }
         out.save_checkpoint(initial, true)?;
         let index = tape.map(|tp| tp.index());
         // A replay with limits holds the macro steps recorded on the tape.
@@ -7604,6 +7627,7 @@ impl<T: Scalar> RunSpec<T> {
             } else {
                 let (a, r) = Tape {
                     records: mo.records,
+                    epochs: Vec::new(),
                 }
                 .step_counts();
                 out.accepted += a;

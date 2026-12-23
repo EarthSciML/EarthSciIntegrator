@@ -1,0 +1,201 @@
+//! Gradients with respect to forcing data (spec/adjoint.md §6.3, D283):
+//! reseact_mini's two-record surface temperature `Mini.TS`, planned by the
+//! Rust planner from the planner fixtures, run, and differentiated per
+//! provider record. The records are the hourly ones whose blend the run
+//! reads, the tape records them, the gradients are written for the
+//! comparison with Julia's, and, with Zarr output, the stores hold the
+//! in-memory gradients bit for bit.
+//!
+//! The record times come from EarthSciAST's `DataProvider::sample_times`,
+//! which only the `sample-record-times` feature uses.
+#![cfg(feature = "sample-record-times")]
+
+use earthsci_integrator::config::RunConfig;
+use earthsci_integrator::forcing::DataOptions;
+use earthsci_integrator::planned::load_plan_with;
+use earthsci_integrator::schedule::RunSpec;
+use earthsci_integrator::tape::Tape;
+use earthsci_integrator_planner::astdiff::AstDiffBands;
+use earthsci_integrator_planner::{plan, Options};
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+
+fn repo() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+const TSPAN: (f64, f64) = (82500.0, 83400.0);
+
+/// Plans fixture `case` of reseact_mini (with `output` as `adjoint.output`
+/// when given) into `work`, loads it with its data, runs it forward and
+/// takes its gradient.
+fn forcing_run(
+    work: &Path,
+    case: &str,
+    output: Option<&Path>,
+) -> (
+    RunSpec<f64>,
+    earthsci_integrator::adjoint::Gradient,
+    Tape,
+    Value,
+) {
+    let fx = repo().join("tests/conformance/plans/fixtures/reseact_mini");
+    let mut rc: Value = serde_json::from_str(
+        &std::fs::read_to_string(fx.join(format!("{case}.run.json"))).unwrap(),
+    )
+    .unwrap();
+    let model = fx
+        .join(rc["model"].as_str().unwrap())
+        .canonicalize()
+        .unwrap();
+    rc["model"] = Value::from(model.to_string_lossy().to_string());
+    let tag = if output.is_some() { "files" } else { "memory" };
+    if let Some(out) = output {
+        rc["adjoint"]["output"] = serde_json::json!({"path": out.to_string_lossy()});
+    }
+    let rcpath = work.join(format!("{case}.{tag}.run.json"));
+    std::fs::write(&rcpath, rc.to_string()).unwrap();
+    let dir = work.join(format!("{case}.{tag}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    let opts = Options {
+        time: Some(serde_json::json!({"start": TSPAN.0, "end": TSPAN.1})),
+        ..Options::default()
+    };
+    plan(&rcpath, &opts, &AstDiffBands)
+        .and_then(|p| p.write(&dir))
+        .unwrap_or_else(|e| panic!("{case}: plan: {e}"));
+    let data = DataOptions {
+        model: Some(model),
+        cache_dir: Some(work.join("esio-cache")),
+        ..Default::default()
+    };
+    let lp = load_plan_with::<f64>(&dir, &data).unwrap_or_else(|e| panic!("{case}: load: {e}"));
+    let pj: Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("plan.json")).unwrap()).unwrap();
+    let mut adj = rc["adjoint"].clone();
+    adj.as_object_mut().unwrap().remove("output");
+    let rcrun = RunConfig::from_value(&serde_json::json!({
+        "esm_integrator": "0.1.0", "model": "model.esm",
+        "schedule": pj["schedule"], "step": pj["step"], "adjoint": adj,
+    }))
+    .unwrap();
+    let spec = RunSpec::<f64>::with_problem_and_tstops(
+        lp.problem,
+        &rcrun,
+        TSPAN,
+        None,
+        lp.timeline.refresh_times(),
+    )
+    .unwrap_or_else(|e| panic!("{case}: run spec: {e}"));
+    assert!(spec.wrt_forcing.contains(&"Mini.TS".to_string()));
+    let (u0, p) = (spec.u0(), spec.problem.p.clone());
+    let run = spec
+        .forward(&u0, &p)
+        .unwrap_or_else(|e| panic!("{case}: forward: {e}"));
+    let g = spec
+        .gradient(&run, &p)
+        .unwrap_or_else(|e| panic!("{case}: gradient: {e}"));
+    (spec, g, run.tape.clone(), pj)
+}
+
+#[test]
+fn reseact_mini_surface_temperature_records() {
+    let work = Path::new(env!("CARGO_TARGET_TMPDIR")).join("forcing_adjoint");
+    std::fs::create_dir_all(&work).unwrap();
+    for case in ["adjoint_forcing", "adjoint_forcing_rosenbrock"] {
+        let (spec, g, tape, _) = forcing_run(&work, case, None);
+        let recs = &g.forcing["Mini.TS"];
+        let times: Vec<f64> = recs.iter().map(|r| r.0).collect();
+        // The blend of 22:00–23:00 at t₀ = 22:55 and 23:00–24:00 after the
+        // 23:00 refresh: three hourly records.
+        assert_eq!(times, [79200.0, 82800.0, 86400.0], "{case}");
+        for (t, v) in recs {
+            assert_eq!(v.len(), 24, "{case}: record {t}");
+            assert!(v.iter().all(|x| x.is_finite()), "{case}: record {t}");
+        }
+        assert!(
+            recs.iter().any(|(_, v)| v.iter().any(|&x| x != 0.0)),
+            "{case}: every record is zero"
+        );
+        // The tape records the epochs, and they read back.
+        assert!(!tape.epochs.is_empty(), "{case}");
+        assert_eq!(tape.epochs[0].t, TSPAN.0);
+        assert_eq!(tape.epochs[0].records["Mini.TS"], [79200.0, 82800.0]);
+        let back = Tape::from_jsonl(&tape.to_jsonl()).unwrap();
+        assert_eq!(back.epochs, tape.epochs);
+        // For the comparison with Julia's (tools: compare_forcing.jl).
+        let doc = serde_json::json!({
+            "J": g.functional,
+            "u0": g.u0,
+            "p": spec.problem.param_names.iter().zip(&g.p)
+                .map(|(n, v)| (n.clone(), Value::from(*v)))
+                .collect::<serde_json::Map<_, _>>(),
+            "forcing": g.forcing.iter().map(|(n, recs)| {
+                (n.clone(), Value::from(recs.iter().map(|(t, v)| serde_json::json!({"t": t, "values": v})).collect::<Vec<_>>()))
+            }).collect::<serde_json::Map<_, _>>(),
+        });
+        let out = std::env::var_os("FORCING_COMPARE_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| work.clone());
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::write(out.join(format!("rust.{case}.json")), doc.to_string()).unwrap();
+    }
+}
+
+/// The stores of `adjoint.output` hold the in-memory gradients bit for bit,
+/// and an existing store is refused.
+#[cfg(feature = "zarr-output")]
+#[test]
+fn reseact_mini_gradient_stores() {
+    use earthsciio::{read_output_manifest, read_record, Region, TypedVec};
+    use std::sync::Arc;
+    use zarrs::filesystem::FilesystemStore;
+    let work = Path::new(env!("CARGO_TARGET_TMPDIR")).join("forcing_adjoint_stores");
+    let _ = std::fs::remove_dir_all(&work);
+    std::fs::create_dir_all(&work).unwrap();
+    let out = work.join("grads");
+    let (_, files, _, pj) = forcing_run(&work, "adjoint_forcing", Some(&out));
+    assert!(files.forcing.is_empty());
+    let (_, mem, _, _) = forcing_run(&work, "adjoint_forcing", None);
+    let go = &pj["gradient_output"];
+    let stores = go["stores"].as_object().unwrap();
+    assert_eq!(stores.len(), 1);
+    let (_, st) = stores.iter().next().unwrap();
+    let path = Path::new(go["path"].as_str().unwrap()).join(st["path"].as_str().unwrap());
+    let store = Arc::new(FilesystemStore::new(&path).unwrap());
+    let manifest = read_output_manifest(store.as_ref()).unwrap();
+    let recs = &mem.forcing["Mini.TS"];
+    assert_eq!(manifest["n_records"].as_u64().unwrap() as usize, recs.len());
+    let meta: Value = serde_json::from_str(
+        &std::fs::read_to_string(path.join("Mini.TS").join("zarr.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(meta["attributes"]["absent_record_fill"], "NaN");
+    assert_eq!(meta["attributes"]["model_variable"], "Mini.TS");
+    assert_eq!(meta["attributes"]["records_per_sample"], 2);
+    let shape: Vec<usize> = meta["shape"].as_array().unwrap()[1..]
+        .iter()
+        .map(|x| x.as_u64().unwrap() as usize)
+        .collect();
+    for (i, (t, v)) in recs.iter().enumerate() {
+        let time = read_record(store.clone(), "time", i as u64, &Region::default()).unwrap();
+        assert!(matches!(time, TypedVec::F64(x) if x == [*t]));
+        let TypedVec::F64(data) =
+            read_record(store.clone(), "Mini.TS", i as u64, &Region::default()).unwrap()
+        else {
+            panic!("a float64 record")
+        };
+        // The file is row-major over the record's index sets; the memory
+        // result column-major.
+        let col: Vec<f64> = ndarray::ArrayViewD::from_shape(ndarray::IxDyn(&shape), &data)
+            .unwrap()
+            .t()
+            .iter()
+            .copied()
+            .collect();
+        assert!(
+            col.iter().zip(v).all(|(a, b)| a.to_bits() == b.to_bits()),
+            "record {t}"
+        );
+    }
+}

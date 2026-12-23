@@ -6,7 +6,9 @@
 //! step loop below (landing on stops, control, domain, return codes).
 
 use crate::forcing::{StageHoldScope, StepHolds, StepScope, StepSpan};
-use crate::operator::{Call, JacOverScratch, MatrixStorage, MuPair, Operator, Structure};
+use crate::operator::{
+    Call, ForcingKind, JacOverScratch, MatrixStorage, MuPair, Operator, Structure,
+};
 use crate::planned::{BlockOffsets, BoundParamBuffer, ColumnPoints, PlannedOperator};
 use crate::tape::{LeafPersist, Retcode};
 use crate::{Error, Scalar};
@@ -1125,6 +1127,12 @@ impl<T: Scalar> LeafSpec<T> {
     /// Whether every operator provides `vjp_p`, so parameter cotangents are formed.
     pub fn has_vjp_p(&self) -> bool {
         self.ops.iter().all(|o| o.provides(Call::VjpP))
+    }
+
+    /// Whether a forcing gradient is being taken that some operator adds
+    /// to (D283): the parameter-product calls are then made for it.
+    pub fn forcing_active(&self) -> bool {
+        self.ops.iter().any(|o| o.forcing_active())
     }
 
     /// Whether operator `k` is in `part` (every operator outside IMEX Euler).
@@ -3358,7 +3366,12 @@ impl<T: Scalar> Bound<'_, T> {
     pub fn vjp_p_part(&self, part: Part, out: &mut [f64], u: &[T], p: &[f64], t: f64, w: &[T]) {
         self.model(u, &[w], |uu, x| {
             for op in self.leaf.part_ops(part) {
-                op.vjp_p(out, uu, p, t, x[0]);
+                if op.provides(Call::VjpP) {
+                    op.vjp_p(out, uu, p, t, x[0]);
+                }
+                if op.forcing_active() {
+                    op.forcing_cotangent(ForcingKind::Vjp, uu, p, t, x);
+                }
             }
         })
     }
@@ -3402,7 +3415,12 @@ impl<T: Scalar> Bound<'_, T> {
         self.model(u, &Self::flat(mu), |uu, x| {
             let mu = Self::pairs(x);
             for op in self.leaf.part_ops(part) {
-                op.hess_p(out, uu, p, t, &mu);
+                if op.provides(Call::HessP) {
+                    op.hess_p(out, uu, p, t, &mu);
+                }
+                if op.forcing_active() {
+                    op.forcing_cotangent(ForcingKind::Hess, uu, p, t, x);
+                }
             }
         })
     }
@@ -3449,7 +3467,12 @@ impl<T: Scalar> Bound<'_, T> {
     pub fn ft_vjp_p(&self, out: &mut [f64], u: &[T], p: &[f64], t: f64, nu: &[T]) {
         self.model(u, &[nu], |uu, x| {
             for op in self.leaf.ops.iter().filter(|o| o.depends_on_t()) {
-                op.ft_vjp_p(out, uu, p, t, x[0]);
+                if op.provides(Call::FtVjpP) {
+                    op.ft_vjp_p(out, uu, p, t, x[0]);
+                }
+                if op.forcing_active() {
+                    op.forcing_cotangent(ForcingKind::Ft, uu, p, t, x);
+                }
             }
         })
     }

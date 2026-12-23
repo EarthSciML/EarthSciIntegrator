@@ -927,6 +927,7 @@ pub fn check_resume<T: crate::Scalar>(
         }
         let (acc, rej) = Tape {
             records: tail.to_vec(),
+            epochs: Vec::new(),
         }
         .step_counts();
         if (r.accepted, r.rejected) != (acc, rej) {

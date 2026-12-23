@@ -59,6 +59,10 @@ default = ["esio"]
 # data directory. Off, a plan with `forcing` is refused when it is loaded,
 # and the crate has no dependency that cannot build for wasm32.
 esio = ["dep:earthsciio", "earthsci-ast/esio"]
+# Gradients with respect to forcing data (D283) label each record with its
+# time through EarthSciAST's `DataProvider::sample_times`, which a released
+# EarthSciAST does not have yet. Off, such a gradient is refused.
+sample-record-times = ["esio"]
 # The whole-step XLA backend ([`xla_step`]): EarthSciAST's `xla` compiler and
 # its emission fragments, and the `xla` crate the step program is built with.
 xla = ["dep:xla", "earthsci-ast/xla"]

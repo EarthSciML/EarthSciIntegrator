@@ -27,6 +27,11 @@ pub struct Gradient {
     pub u0: Vec<f64>,
     /// `∂J/∂p` (zero for parameters not in `wrt`).
     pub p: Vec<f64>,
+    /// The gradients with respect to the data-fed parameters of `wrt`'s
+    /// `forcing:` entries (spec/adjoint.md §6.3, D283), per provider
+    /// record; empty without such entries or when they are written to the
+    /// stores of `adjoint.output`.
+    pub forcing: crate::forcing_adjoint::ForcingGradient,
 }
 
 impl<T: Scalar> RunSpec<T> {
@@ -76,6 +81,18 @@ impl<T: Scalar> RunSpec<T> {
                     }
                 }
             }
+        };
+        // D283: the forcing gradient's accumulators, until the pass ends.
+        let forcing = if self.wrt_forcing.is_empty() {
+            None
+        } else {
+            let reg = crate::planned::forcing_registry(&self.schedule).ok_or_else(|| {
+                Error::Config(
+                    "the run's wrt has forcing: entries, but no operator reads data".into(),
+                )
+            })?;
+            let bounds = reg_bounds(&self.schedule)?;
+            Some(reg.start(&self.wrt_forcing, &bounds, &run.tape.epochs)?)
         };
         let mut t1 = run.checkpoints.last().expect("a run has checkpoints").t;
         for k in (0..ncp - 1).rev() {
@@ -207,9 +224,20 @@ impl<T: Scalar> RunSpec<T> {
                     }
                 }
             }
+            // The records no earlier step can reach are complete.
+            if let Some(g) = &forcing {
+                g.adjoint.complete(t1)?;
+            }
             t1 = cp.t;
         }
         add_obs(&mut lam, self.tspan.0);
+        let forcing = match forcing {
+            Some(g) => {
+                g.adjoint.complete(f64::NEG_INFINITY)?;
+                g.adjoint.finish()?
+            }
+            None => Default::default(),
+        };
         let u0 = if self.wrt_u0 { lam } else { vec![0.0; n] };
         let pg = pbar
             .iter()
@@ -220,8 +248,29 @@ impl<T: Scalar> RunSpec<T> {
             functional,
             u0,
             p: pg,
+            forcing,
         })
     }
+}
+
+impl<T: Scalar> RunSpec<T> {
+    /// The forcing epochs of a run whose gradient is taken with respect to
+    /// forcing data, as the tape records them (spec/tape.md §2, D283).
+    pub(crate) fn forcing_epochs(&self) -> Result<Vec<crate::tape::EpochRecord>, Error> {
+        let reg = crate::planned::forcing_registry(&self.schedule).ok_or_else(|| {
+            Error::Config("the run's wrt has forcing: entries, but no operator reads data".into())
+        })?;
+        let bounds = reg_bounds(&self.schedule)?;
+        reg.epochs(&self.wrt_forcing, &bounds)
+    }
+}
+
+/// The forcing epochs' starts of the plan the schedule's operators come
+/// from.
+fn reg_bounds<T: Scalar>(schedule: &crate::schedule::Schedule<T>) -> Result<Vec<f64>, Error> {
+    crate::planned::forcing_timeline(schedule)
+        .map(|tl| tl.boundaries().to_vec())
+        .ok_or_else(|| Error::Config("no operator reads data".into()))
 }
 
 fn accumulate(pbar: &mut [f64], contrib: &[f64], bound: &[bool]) {
@@ -429,6 +478,11 @@ fn erk_adjoint_step_with_param_count<T: Scalar>(
     let n = lam.len();
     let (t, h) = (st.t, st.h);
     let s = m.stages;
+    // The parameter products are also called for a forcing gradient
+    // (D283); the parameter cotangent is kept only when every operator
+    // forms it.
+    let with_p = leaf.has_vjp_p();
+    let with_pf = with_p || leaf.forcing_active();
     match &m.form {
         ErkForm::Butcher { a, b, c } => {
             let mut sigma: Vec<Option<Vec<T>>> = vec![None; s];
@@ -457,7 +511,7 @@ fn erk_adjoint_step_with_param_count<T: Scalar>(
                 // The integral term: q_{n+1} = q_n + Σ_i (h b_i) ψ(U_i), q̄ = 1.
                 add_psi_grad(&mut si, leaf, h * b[i]);
                 let mut pc = vec![0.0; np];
-                if leaf.has_vjp_p() {
+                if with_pf {
                     leaf.vjp_p(&mut pc, &st.y[i], p, ti, &kappa);
                 }
                 sigma[i] = Some(si);
@@ -469,7 +523,7 @@ fn erk_adjoint_step_with_param_count<T: Scalar>(
                     *a += x;
                 }
             }
-            sum_ascending(pcs, np)
+            kept_p(sum_ascending(pcs, np), with_p)
         }
         ErkForm::ShuOsher { alpha, beta, c } => {
             // ū^(s) = λ_{n+1}; for j = s−1 … 0, every ū^(i), i > j, is complete:
@@ -507,7 +561,7 @@ fn erk_adjoint_step_with_param_count<T: Scalar>(
                         *a += x;
                     }
                     let mut pc = vec![0.0; np];
-                    if leaf.has_vjp_p() {
+                    if with_pf {
                         leaf.vjp_p(&mut pc, &st.y[j], p, tj, &vj);
                     }
                     pcs[j] = Some(pc);
@@ -515,7 +569,7 @@ fn erk_adjoint_step_with_param_count<T: Scalar>(
                 ubar[j] = aj;
             }
             lam.copy_from_slice(&ubar[0]);
-            sum_ascending(pcs, np)
+            kept_p(sum_ascending(pcs, np), with_p)
         }
     }
 }
@@ -587,7 +641,8 @@ fn ros_adjoint_step_with_param_count<T: Scalar>(
         ))
     })?;
     let forms_ft = leaf.forms_ft();
-    let with_p = ros_has_p_adjoint(leaf, forms_ft);
+    let p_formed = ros_has_p_adjoint(leaf, forms_ft);
+    let with_p = p_formed || leaf.forcing_active();
     let mut pc = vec![0.0; np];
     match &m.form {
         RosForm::Transformed {
@@ -727,7 +782,7 @@ fn ros_adjoint_step_with_param_count<T: Scalar>(
             }
         }
     }
-    Ok(pc)
+    Ok(kept_p(pc, p_formed))
 }
 
 /// Refactors `M = σI − J_part(u, t)` for an implicit leaf's adjoint
@@ -801,7 +856,8 @@ fn imp_adjoint_step_with_param_count<T: Scalar>(
 ) -> Result<Vec<f64>, Error> {
     let n = lam.len();
     let (t, h) = (st.t, st.h);
-    let with_p = leaf.has_vjp_p();
+    let p_formed = leaf.has_vjp_p();
+    let with_p = p_formed || leaf.forcing_active();
     let mut pc = vec![0.0; np];
     match &m.form {
         ImplicitForm::Sdirk {
@@ -933,13 +989,29 @@ fn imp_adjoint_step_with_param_count<T: Scalar>(
                 .enumerate()
                 .filter(|(k, _)| leaf.imex_implicit.get(*k).copied().unwrap_or(true))
                 .all(|(_, o)| o.provides(Call::HessP));
-            if with_p && implicit_hess_p {
-                leaf.vjp_p(&mut pc, un, p, t, &mu);
-                leaf.hess_p_part(Part::Implicit, &mut pc, un, p, t, &pairs);
+            let keep = p_formed && implicit_hess_p;
+            if keep || leaf.forcing_active() {
+                let mut pi = vec![0.0; np];
+                leaf.vjp_p(&mut pi, un, p, t, &mu);
+                leaf.hess_p_part(Part::Implicit, &mut pi, un, p, t, &pairs);
+                if keep {
+                    for (a, x) in pc.iter_mut().zip(pi) {
+                        *a += x;
+                    }
+                }
             }
         }
     }
-    Ok(pc)
+    Ok(kept_p(pc, p_formed))
+}
+
+/// `pc` when the step forms the parameter cotangent, else zeros: the
+/// parameter products may be called for a forcing gradient alone (D283).
+fn kept_p(mut pc: Vec<f64>, formed: bool) -> Vec<f64> {
+    if !formed {
+        pc.iter_mut().for_each(|x| *x = 0.0);
+    }
+    pc
 }
 
 fn sum_ascending(pcs: Vec<Option<Vec<f64>>>, np: usize) -> Vec<f64> {

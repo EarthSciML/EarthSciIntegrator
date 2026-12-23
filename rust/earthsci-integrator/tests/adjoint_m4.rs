@@ -783,7 +783,8 @@ fn toy_gridded_field() {
     );
     pass(check_replay(&spec, &run, &u0, &p), "field_source replay");
 
-    // Forcing gradients stay refused; a field named exactly must be one.
+    // A forcing: entry must match a data-fed parameter the run reads (the
+    // model has none); a field named exactly must be one.
     let mut adj = rc["adjoint"].clone();
     adj["wrt"] = serde_json::json!(["u0", "forcing:Box.*"]);
     let rcf = RunConfig::from_value(&serde_json::json!({
@@ -794,7 +795,7 @@ fn toy_gridded_field() {
     let lp = load_plan_with::<f64>(&dir, &data).unwrap();
     assert!(matches!(
         RunSpec::<f64>::with_problem(lp.problem, &rcf, lp.tspan, None),
-        Err(earthsci_integrator::Error::Unimplemented(_))
+        Err(earthsci_integrator::Error::Config(e)) if e.contains("matches no data-fed parameter")
     ));
     let bad = DataOptions {
         fields: vec!["Box.k".into()],
