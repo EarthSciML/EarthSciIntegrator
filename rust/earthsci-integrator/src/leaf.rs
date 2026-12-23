@@ -867,7 +867,7 @@ impl<T: Scalar> LeafSpec<T> {
     pub(crate) fn estimate_rhs<'a>(
         &'a self,
         model: &'a RefCell<&'a mut [T]>,
-        p: &[f64],
+        p: &'a [f64],
         t: f64,
         h: f64,
         macro_dt: f64,
@@ -886,8 +886,8 @@ impl<T: Scalar> LeafSpec<T> {
             macro_step: 0,
             reuse_factor: None,
         };
-        let mut buf = p.to_vec();
-        let params = self.params(p, &mut buf, h, &call).to_vec();
+        let mut bound = self.bound_params(p);
+        let params = self.params(p, &mut bound, h, &call);
         let b = self.bound_over(model);
         b.set_step(t, h);
         let held = RefCell::new(HeldFrozen {
@@ -895,8 +895,8 @@ impl<T: Scalar> LeafSpec<T> {
             pending: Vec::new(),
         });
         let x = self.gather(&model.borrow());
-        b.freeze(&x, &params, t, h, &held);
-        EstimateRhs { b, params, model }
+        b.freeze(&x, params, t, h, &held);
+        EstimateRhs { b, p, bound, model }
     }
 
     /// The length of the model-sized buffers the leaf keeps between
@@ -2588,7 +2588,9 @@ pub struct Bound<'a, T: Scalar> {
 /// ([`LeafSpec::estimate_rhs`]).
 pub(crate) struct EstimateRhs<'a, T: Scalar> {
     b: Bound<'a, T>,
-    params: Vec<f64>,
+    p: &'a [f64],
+    /// `p` with the leaf's parameters bound; empty when it binds none.
+    bound: crate::planned::BoundParams,
     model: &'a RefCell<&'a mut [T]>,
 }
 
@@ -2606,7 +2608,12 @@ impl<T: Scalar> EstimateRhs<'_, T> {
                 .collect()
         };
         let mut f = vec![T::zero(); xl.len()];
-        self.b.rhs(&mut f, &xl, &self.params, t);
+        let params = if self.bound.is_empty() {
+            self.p
+        } else {
+            &self.bound
+        };
+        self.b.rhs(&mut f, &xl, params, t);
         for (&j, &v) in leaf.dofs.iter().zip(&f) {
             if let Ok(i) = err.binary_search(&j) {
                 out[i] += v;

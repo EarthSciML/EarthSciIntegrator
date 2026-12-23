@@ -27,18 +27,19 @@ fn next() -> Value {
     json!({"op": "min", "args": [{"op": "+", "args": ["i", 1]}, 4]})
 }
 
-/// Four boxes, `x' = rate`, with the observeds `observeds` (name, shape,
+/// Boxes, one per element of `c`, `x' = rate`, with the observeds `observeds` (name, shape,
 /// definition) and the parameter `c`, one group per cell.
 fn inputs(
     case: &str,
     rate: Value,
     observeds: &[(&str, Value, Value)],
-    c: [f64; 4],
+    c: &[f64],
     subcycle: Value,
 ) -> PathBuf {
     let mut variables = json!({
-        "x": {"type": "unknown", "shape": ["cell"], "default": [1.0, 2.0, 3.0, 4.0]},
-        "c": {"type": "parameter", "shape": ["cell"], "default": c}
+        "x": {"type": "unknown", "shape": ["cell"], "default": (1..=c.len()).map(|i| i as f64).collect::<Vec<_>>()},
+        "c": {"type": "parameter", "shape": ["cell"], "default": c},
+        "h": {"type": "parameter", "default": 0.25}
     });
     let mut equations =
         vec![json!({"lhs": {"op": "D", "args": ["x"], "wrt": "t"}, "rhs": faq(rate)})];
@@ -49,7 +50,7 @@ fn inputs(
     let model = json!({
         "esm": "1.3.0",
         "metadata": {"name": "held_outside_group"},
-        "index_sets": {"cell": {"kind": "interval", "size": 4}},
+        "index_sets": {"cell": {"kind": "interval", "size": c.len()}},
         "models": {"Box": {"variables": variables, "equations": equations}},
         "solver": {"time_span": {"start": 0, "end": 2}}
     });
@@ -171,7 +172,7 @@ fn a_leaf_holds_its_inputs_at_every_element_it_reads() {
         "next",
         minus_x(ix("H", next())),
         std::slice::from_ref(&h),
-        C,
+        &C,
         euler(json!(["Box.H"])),
     );
     check(case, &run(case, &dir, true), |i, t| {
@@ -183,7 +184,7 @@ fn a_leaf_holds_its_inputs_at_every_element_it_reads() {
     let case = "own cell and a scalar";
     let g = ("G", json!([]), growth.clone());
     let rate = minus_x(json!({"op": "*", "args": [ix("H", here()), "G"]}));
-    let dir = inputs("own", rate, &[h, g], C, euler(json!(["Box.H", "Box.G"])));
+    let dir = inputs("own", rate, &[h, g], &C, euler(json!(["Box.H", "Box.G"])));
     check(case, &run(case, &dir, true), |i, t| {
         C[i] * (1.0 + t) * (1.0 + t)
     });
@@ -204,12 +205,12 @@ fn a_leaf_holds_its_inputs_at_every_element_it_reads() {
         )
     };
     let of = |i: Value| minus_x(ix("on", i));
-    let far = inputs("regime", of(next()), &[on(here())], C, trials.clone());
+    let far = inputs("regime", of(next()), &[on(here())], &C, trials.clone());
     let own = inputs(
         "regime_own",
         of(here()),
         &[on(here())],
-        [C[1], C[2], C[3], C[3]],
+        &[C[1], C[2], C[3], C[3]],
         trials,
     );
     let (far, own) = (
@@ -226,4 +227,28 @@ fn a_leaf_holds_its_inputs_at_every_element_it_reads() {
             .collect()
     };
     assert_eq!(end(&far), end(&own), "the next cell's regime");
+
+    // A leaf that binds its step size and reads an array parameter: the
+    // array parameters are compared or copied as often for eight groups as
+    // for four, the estimate of a group's first trial size included.
+    let bound = |c: &[f64]| {
+        let trials = json!({
+            "subcycle": {"leaf": "relax", "alg": "ROS2", "dt": "step", "linsolve": "dense_lu",
+                "bind_dt": {"Box.h": "leaf"}, "control": {"dt_scope": "global"}},
+            "tolerance": {"reltol": 1e-4, "abstol": 1e-8}
+        });
+        let rate = json!({"op": "*", "args": [minus_x(ix("c", here())),
+            {"op": "+", "args": [1.0, "h"]}]});
+        let dir = inputs(&format!("bound{}", c.len()), rate, &[], c, trials);
+        let spec = load("bound", &dir);
+        profile::reset();
+        profile::set_enabled(true);
+        spec.forward(&spec.u0(), &spec.problem.p).unwrap();
+        profile::set_enabled(false);
+        let copies = profile::domain_copies();
+        copies.iter().map(|&(w, n, _)| (w, n)).collect::<Vec<_>>()
+    };
+    let (four, eight) = (bound(&[0.5; 4]), bound(&[0.5; 8]));
+    assert!(!four.is_empty());
+    assert_eq!(four, eight, "domain-sized copies by the number of groups");
 }
