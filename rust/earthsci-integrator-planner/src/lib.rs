@@ -31,6 +31,7 @@
 pub mod algebraic;
 pub mod astdiff;
 pub mod axes;
+mod build_time;
 #[cfg(not(target_arch = "wasm32"))]
 mod cache;
 pub mod derived;

@@ -6,7 +6,8 @@
 //! the adjoint and the frozen-tape finite differences.
 
 use crate::algebraic::{
-    run_solve, run_solve_with_entries, DaeSpec, Recover, Residual, SolveMethod, SolveSpec,
+    run_solve, run_solve_with_entries, DaeSpec, InPlace, OutputPool, Recover, Residual,
+    ScaleInputs, SolveMethod, SolveResidual, SolveSpec, SolveState,
 };
 use crate::config::{increment_element, parse_duration, Control, LeafNode, Node, RunConfig};
 use crate::forcing::TrialHoldScope;
@@ -906,11 +907,16 @@ pub struct Schedule<T: Scalar> {
     /// subcycle to run in lock-step batches (D232): a run-time option,
     /// which changes no result.
     group_min_lockstep: std::sync::atomic::AtomicUsize,
+    /// The residual outputs of the solves in groups, which work on the
+    /// model state in place.
+    solve_outputs: OutputPool<T>,
     /// While building a grouped subcycle's child at a group (D196): the
     /// group's DOFs, to which its leaves, solves and maps are restricted.
     restrict: Option<Arc<BTreeSet<usize>>>,
     // Build-time interning of projected patterns across subcycle groups.
     static_patterns: StaticBlockPatterns,
+    // Shared scale sources while building the groups.
+    scale_inputs: ScaleInputs,
     /// The plan's handed-on observeds' spans (spec/plan.md §6.14, D262).
     pub(crate) handed: crate::handed::HandedSchedule,
 }
@@ -968,12 +974,14 @@ impl<T: Scalar> Schedule<T> {
             splits: Vec::new(),
             split_hold_first: Vec::new(),
             group_threads: std::sync::atomic::AtomicUsize::new(1),
+            solve_outputs: OutputPool::default(),
             group_lanes: std::sync::atomic::AtomicUsize::new(DEFAULT_GROUP_LANES),
             group_pooled: std::sync::atomic::AtomicBool::new(false),
             group_nodes: std::sync::atomic::AtomicBool::new(false),
             group_min_lockstep: std::sync::atomic::AtomicUsize::new(DEFAULT_MIN_LOCKSTEP_LANES),
             restrict: None,
             static_patterns: BTreeMap::new(),
+            scale_inputs: ScaleInputs::default(),
             handed: Default::default(),
         };
         if needs.adjoint {
@@ -988,6 +996,7 @@ impl<T: Scalar> Schedule<T> {
         let root = s.build_node(node, "root", pb, needs, false, &hold_first)?;
         s.root = root;
         s.static_patterns.clear();
+        s.scale_inputs = ScaleInputs::default();
         let mut ids = std::collections::HashSet::new();
         check_ids(&s.root, &mut ids)?;
         // §6.14 (D262): the spans, by the ids of their sequences' children.
@@ -1152,7 +1161,16 @@ impl<T: Scalar> Schedule<T> {
                     ));
                 }
                 let ops = vec![op];
-                let entries = crate::algebraic::SolveEntries::new(ops.len());
+                let mut entries = crate::algebraic::SolveEntries::new(ops.len());
+                if self.restrict.is_some() && !method.scale.is_empty() {
+                    entries.resolve_scales(
+                        &mut self.scale_inputs,
+                        &info,
+                        &method,
+                        &pb.param_names,
+                        &id,
+                    );
+                }
                 // D217: a pointwise solve outside a subcycle's group may be
                 // evaluated on threads, a part of its cells each.
                 let team = self
@@ -5742,12 +5760,17 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                         return Err(Error::Run(format!("replay: {path} is not a solve record")))
                     }
                     None => {
-                        let uf: Vec<f64> = u.iter().map(|x| x.to_f64()).collect();
                         let initial = self.solve_initial(&s.info.dofs, &s.initial);
                         let warm = if s.warm_initial {
                             Cow::Borrowed(initial.as_ref())
                         } else {
-                            Cow::Owned(s.info.dofs.iter().map(|&j| uf[j]).collect::<Vec<_>>())
+                            Cow::Owned(
+                                s.info
+                                    .dofs
+                                    .iter()
+                                    .map(|&j| u[j].to_f64())
+                                    .collect::<Vec<_>>(),
+                            )
                         };
                         // D217: on the run's threads, outside any cell
                         // scope of a subcycle's group.
@@ -5760,10 +5783,25 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                             .as_ref()
                             .filter(|_| threads > 1 && !crate::planned::in_cell_scope())
                             .map(|team| crate::algebraic::Team { team, threads });
-                        let r = Residual {
+                        // In a group the solve works on the model state
+                        // itself, so that a cell's solve costs the same
+                        // whatever the size of the domain.
+                        let in_place = crate::planned::in_cell_scope();
+                        let uf: Vec<f64> = if in_place {
+                            Vec::new()
+                        } else {
+                            u.iter().map(|x| x.to_f64()).collect()
+                        };
+                        let in_place = in_place.then(|| {
+                            InPlace::new(&mut *u, &s.info.dofs, &self.sched.solve_outputs)
+                        });
+                        let r = SolveResidual {
                             ops: &s.ops,
                             dofs: &s.info.dofs,
-                            u: &uf,
+                            u: match &in_place {
+                                Some(at) => SolveState::InPlace(at),
+                                None => SolveState::Values(&uf),
+                            },
                             t: t0,
                             team,
                         };
@@ -5777,7 +5815,11 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                             &warm,
                             &initial,
                             id,
-                        )?;
+                        );
+                        if let Some(at) = &in_place {
+                            at.restore();
+                        }
+                        let o = o?;
                         if !o.ok {
                             return Err(self.invocation_error(
                                 id,
@@ -5787,7 +5829,21 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                             ));
                         }
                         let active = crate::algebraic::active_sets(&s.info, &o);
-                        let last_pass: Vec<f64> = o.last_pass.concat();
+                        // Each target's values at the elements the node
+                        // writes (spec/tape.md §2): its group's.
+                        let mut last_pass = Vec::new();
+                        for (k, (_, pairs)) in s.last_pass.iter().enumerate() {
+                            for &(e, _) in pairs {
+                                last_pass.push(o.last_pass_at(k, e).ok_or_else(|| {
+                                    self.invocation_error(
+                                        id,
+                                        &path,
+                                        format!("solve node {id} ("),
+                                        "): the relax last_pass values are shorter than its targets",
+                                    )
+                                })?);
+                            }
+                        }
                         self.tape_out.push(TapeRecord::Solve {
                             path: path.clone(),
                             t: t0,
@@ -5826,21 +5882,17 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 }
                 // D221: each `last_pass` target from its observed at the
                 // iterate each block's last pass started from.
-                let mut off = 0;
-                for (n, pairs) in &s.last_pass {
-                    let n = *n;
-                    if off + n > last_pass.len() {
-                        return Err(self.invocation_error(
-                            id,
-                            &path,
-                            format!("solve node {id} ("),
-                            "): the relax last_pass values are shorter than its targets",
-                        ));
-                    }
-                    for &(e, j) in pairs {
-                        u[j] = T::from_f64(last_pass[off + e]);
-                    }
-                    off += n;
+                let targets = || s.last_pass.iter().flat_map(|(_, pairs)| pairs);
+                if last_pass.len() != targets().count() {
+                    return Err(self.invocation_error(
+                        id,
+                        &path,
+                        format!("solve node {id} ("),
+                        "): the relax last_pass values are not one per element of its targets",
+                    ));
+                }
+                for (&(_, j), &v) in targets().zip(&last_pass) {
+                    u[j] = T::from_f64(v);
                 }
             }
             SNode::Strang { children, .. } => {
@@ -6054,12 +6106,10 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 // already have a scope.
                 let p = self.p.clone();
                 let _params = match &p {
-                    ExecParams::Owned(p)
-                        if has_array_parameters(&self.problem.param_names)
-                            && !crate::planned::ParamScope::has_binding_buffers(p) =>
-                    {
+                    ExecParams::Owned(p) if !crate::planned::ParamScope::has_binding_buffers(p) => {
                         Some(crate::planned::ParamScope::enter_with_binding_buffers(
-                            p, true,
+                            p,
+                            has_array_parameters(&self.problem.param_names),
                         ))
                     }
                     _ => None,
@@ -8041,30 +8091,34 @@ mod tests {
             &AstDiffBands,
         )
         .unwrap();
-        let loaded = load_plan_files_with::<f64>(
-            &plan.files().unwrap(),
-            &DataOptions {
-                fields: vec!["Box.s".into()],
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        let mut spec =
-            RunSpec::with_problem(loaded.problem, &loaded.run_config, loaded.tspan, None).unwrap();
-        let k = spec
-            .problem
-            .param_names
-            .iter()
-            .position(|n| n == "Box.k")
+        let files = plan.files().unwrap();
+        for fields in [vec![], vec!["Box.s".into()]] {
+            let loaded = load_plan_files_with::<f64>(
+                &files,
+                &DataOptions {
+                    fields,
+                    ..Default::default()
+                },
+            )
             .unwrap();
-        spec.schedule.limits[0].entries = vec![LimitEntry::Observed(
-            "probe".into(),
-            Arc::new(ScopedLimit(k)),
-        )];
-        for threads in [1, 2] {
-            spec.set_threads(threads);
-            let run = spec.forward(&spec.u0(), &spec.problem.p).unwrap();
-            assert_eq!(run.outputs.last().unwrap().1, [2.3125, 2.75, 3.1875, 3.625]);
+            let mut spec =
+                RunSpec::with_problem(loaded.problem, &loaded.run_config, loaded.tspan, None)
+                    .unwrap();
+            let k = spec
+                .problem
+                .param_names
+                .iter()
+                .position(|n| n == "Box.k")
+                .unwrap();
+            spec.schedule.limits[0].entries = vec![LimitEntry::Observed(
+                "probe".into(),
+                Arc::new(ScopedLimit(k)),
+            )];
+            for threads in [1, 2] {
+                spec.set_threads(threads);
+                let run = spec.forward(&spec.u0(), &spec.problem.p).unwrap();
+                assert_eq!(run.outputs.last().unwrap().1, [2.3125, 2.75, 3.1875, 3.625]);
+            }
         }
     }
 

@@ -889,6 +889,11 @@ impl<T: Scalar> LeafSpec<T> {
         buf
     }
 
+    /// The buffer [`params`](Self::params) binds this leaf's parameters in.
+    pub(crate) fn bound_params(&self, p: &[f64]) -> BoundParamBuffer {
+        BoundParamBuffer::new(p, self.binds.iter().map(|&(i, _)| i))
+    }
+
     /// A bound invocation for the right-hand-side evaluations of a grouped
     /// subcycle's first-pair estimate (spec/methods.md §18.3, D211): over a
     /// step from `t` of size `h`, with the leaf's held inputs and frozen
@@ -917,7 +922,7 @@ impl<T: Scalar> LeafSpec<T> {
             macro_step: 0,
             reuse_factor: None,
         };
-        let mut buf = BoundParamBuffer::new(p, &self.binds);
+        let mut buf = self.bound_params(p);
         let params = self.params(p, buf.as_mut_slice(), h, &call);
         let b = self.bound_over(model);
         b.set_step(t, h);
@@ -1893,7 +1898,7 @@ impl<T: Scalar> LeafSpec<T> {
             t1,
             next: 0,
         };
-        let mut params = BoundParamBuffer::new(call.p, &self.binds);
+        let mut params = self.bound_params(call.p);
         let pbuf = params.as_mut_slice();
         // spec/methods.md §3.3: the stored first-same-as-last value, in `fsal`,
         // is valid while `cache` holds the time it was evaluated at and the
