@@ -10,9 +10,9 @@
 //! `strang` and `subcycle` is that reversal (§5.2–§5.4); `bind_dt`
 //! parameters are tape constants and get no cotangent (§5.8).
 
-use crate::leaf::{Bound, LeafMethod, LeafSpec, LeafWork, StepData};
+use crate::leaf::{Bound, CompactStepData, LeafMethod, LeafSpec, LeafWork, StepData, StepRecord};
 use crate::operator::{Call, MapOperator, MatrixStorage, MuPair};
-use crate::schedule::{AdjRecord, ForwardRun, RunSpec};
+use crate::schedule::{AdjRecord, CompactAdjRecord, ForwardRun, RunSpec};
 use crate::{Error, Scalar};
 use earthsci_integrator_solvers::erk::{ErkForm, ExplicitRk};
 use earthsci_integrator_solvers::implicit::{Implicit, ImplicitForm, ImplicitWork, Part};
@@ -50,6 +50,7 @@ impl<T: Scalar> RunSpec<T> {
     /// frozen-tape map of `run` (spec/adjoint.md §2.2).
     pub fn gradient(&self, run: &ForwardRun<T>, p: &[f64]) -> Result<Gradient, Error> {
         let _profile = crate::profile::enter(None);
+        let _step_params = crate::planned::StepParamsRelease;
         let f = self
             .functional
             .as_ref()
@@ -88,7 +89,7 @@ impl<T: Scalar> RunSpec<T> {
             let mut persist = cp.leaves;
             let mut every = cp.every;
             let mut recs = Vec::new();
-            self.macro_step(
+            self.macro_step_compact(
                 k,
                 &mut u,
                 &mut persist,
@@ -102,7 +103,7 @@ impl<T: Scalar> RunSpec<T> {
             )?;
             for rec in recs.iter().rev() {
                 match rec {
-                    AdjRecord::Leaf {
+                    CompactAdjRecord::Leaf {
                         leaf,
                         steps,
                         background,
@@ -114,13 +115,13 @@ impl<T: Scalar> RunSpec<T> {
                         // advance (spec/adjoint.md §2.1).
                         l.psi_const_adjoint(&mut lam, *span);
                     }
-                    AdjRecord::Map {
+                    CompactAdjRecord::Other(AdjRecord::Map {
                         map,
                         u_before,
                         t,
                         dt,
                         mask,
-                    } => {
+                    }) => {
                         let m = &self.schedule.maps[*map];
                         map_adjoint(
                             m.op.as_ref(),
@@ -134,14 +135,14 @@ impl<T: Scalar> RunSpec<T> {
                             mask,
                         );
                     }
-                    AdjRecord::Solve {
+                    CompactAdjRecord::Other(AdjRecord::Solve {
                         solve,
                         u_before,
                         t,
                         z,
                         active,
                         recover,
-                    } => {
+                    }) => {
                         // spec/adjoint.md §4.6 (D127).
                         let s = &self.schedule.solves[*solve];
                         let (held, up) = crate::algebraic::held_set(&s.info, active);
@@ -168,12 +169,12 @@ impl<T: Scalar> RunSpec<T> {
                         )?;
                         accumulate(&mut pbar, &pc, &bound);
                     }
-                    AdjRecord::DaeInit {
+                    CompactAdjRecord::Other(AdjRecord::DaeInit {
                         leaf,
                         u_before,
                         t,
                         z,
-                    } => {
+                    }) => {
                         // The consistent initialization (spec/adjoint.md §5.10).
                         let d = self.schedule.leaves[*leaf]
                             .dae
@@ -200,6 +201,9 @@ impl<T: Scalar> RunSpec<T> {
                             None,
                         )?;
                         accumulate(&mut pbar, &pc, &bound);
+                    }
+                    CompactAdjRecord::Other(AdjRecord::Leaf { .. }) => {
+                        unreachable!("the scheduled adjoint records compact leaf steps");
                     }
                 }
             }
@@ -267,7 +271,7 @@ fn map_adjoint<T: Scalar>(
 /// checks) none of its operators reads them.
 fn leaf_adjoint<T: Scalar>(
     leaf: &LeafSpec<T>,
-    steps: &[StepData<T>],
+    steps: &[CompactStepData<T>],
     background: Option<&[T]>,
     lam: &mut [f64],
     pbar: &mut [f64],
@@ -325,12 +329,13 @@ fn leaf_adjoint<T: Scalar>(
 
 fn leaf_adjoint_steps<T: Scalar>(
     leaf: &Bound<'_, T>,
-    steps: &[StepData<T>],
+    steps: &[CompactStepData<T>],
     l: &mut [T],
     pbar: &mut [f64],
     bound: &[bool],
     lw: &mut LeafWork<T>,
 ) -> Result<(), Error> {
+    let mut scope: Option<(&crate::planned::HeldParams, crate::planned::ParamScope<'_>)> = None;
     for st in steps.iter().rev() {
         // The clip after the step: λ ← m ⊙ λ, zero on the clipped DOFs (§5.7).
         if let Some(clipped) = &st.clip {
@@ -348,18 +353,32 @@ fn leaf_adjoint_steps<T: Scalar>(
         leaf.set_step(st.t, st.h);
         // Evaluations read the recorded switching shifts after the parameters.
         // Only the original parameters receive cotangents.
+        // One scope per held vector: the steps of an invocation, and of
+        // every group of a macro step, share it (D279).
+        if !scope
+            .as_ref()
+            .is_some_and(|(held, _)| std::ptr::eq(*held, st.p.held()))
+        {
+            drop(scope.take());
+            scope = Some((
+                st.p.held(),
+                crate::planned::ParamScope::enter_held(st.p.held_arc()),
+            ));
+        }
         let np = pbar.len();
-        let pc = match &leaf.method {
-            LeafMethod::Erk(m) => erk_adjoint_step_with_param_count(leaf, m, st, l, np),
-            LeafMethod::Ros(m, _) => {
-                let w = lw.ros().expect("a Rosenbrock leaf's workspace");
-                ros_adjoint_step_with_param_count(leaf, m, w, st, l, np)?
-            }
-            LeafMethod::Imp(m, _) => {
-                let w = lw.imp().expect("an implicit leaf's workspace");
-                imp_adjoint_step_with_param_count(leaf, m, w, st, l, np)?
-            }
-        };
+        let pc = st.p.with(|p| -> Result<Vec<f64>, Error> {
+            Ok(match &leaf.method {
+                LeafMethod::Erk(m) => erk_adjoint_step_with_param_count(leaf, m, st, p, l, np),
+                LeafMethod::Ros(m, _) => {
+                    let w = lw.ros().expect("a Rosenbrock leaf's workspace");
+                    ros_adjoint_step_with_param_count(leaf, m, w, st, p, l, np)?
+                }
+                LeafMethod::Imp(m, _) => {
+                    let w = lw.imp().expect("an implicit leaf's workspace");
+                    imp_adjoint_step_with_param_count(leaf, m, w, st, p, l, np)?
+                }
+            })
+        })?;
         accumulate(pbar, &pc, bound);
     }
     Ok(())
@@ -396,18 +415,19 @@ pub fn erk_adjoint_step<T: Scalar>(
     st: &StepData<T>,
     lam: &mut [T],
 ) -> Vec<f64> {
-    erk_adjoint_step_with_param_count(leaf, m, st, lam, st.p.len())
+    erk_adjoint_step_with_param_count(leaf, m, st, &st.p, lam, st.p.len())
 }
 
 fn erk_adjoint_step_with_param_count<T: Scalar>(
     leaf: &Bound<'_, T>,
     m: &ExplicitRk,
-    st: &StepData<T>,
+    st: &StepRecord<T, impl Sized>,
+    p: &[f64],
     lam: &mut [T],
     np: usize,
 ) -> Vec<f64> {
     let n = lam.len();
-    let (t, h, p) = (st.t, st.h, st.p.as_slice());
+    let (t, h) = (st.t, st.h);
     let s = m.stages;
     match &m.form {
         ErkForm::Butcher { a, b, c } => {
@@ -544,19 +564,20 @@ pub fn ros_adjoint_step<T: Scalar>(
     st: &StepData<T>,
     lam: &mut [T],
 ) -> Result<Vec<f64>, Error> {
-    ros_adjoint_step_with_param_count(leaf, m, w, st, lam, st.p.len())
+    ros_adjoint_step_with_param_count(leaf, m, w, st, &st.p, lam, st.p.len())
 }
 
 fn ros_adjoint_step_with_param_count<T: Scalar>(
     leaf: &Bound<'_, T>,
     m: &Rosenbrock,
     w: &mut RosWork<T>,
-    st: &StepData<T>,
+    st: &StepRecord<T, impl Sized>,
+    p: &[f64],
     lam: &mut [T],
     np: usize,
 ) -> Result<Vec<f64>, Error> {
     let n = lam.len();
-    let (t, h, p) = (st.t, st.h, st.p.as_slice());
+    let (t, h) = (st.t, st.h);
     let un = &st.y[0];
     let mut jac = |o: &mut MatrixStorage<T>, uu: &[T], tt: f64| leaf.jac(o, uu, p, tt);
     let sigma = m.factor_w(w, &mut jac, un, t, h).ok_or_else(|| {
@@ -766,19 +787,20 @@ pub fn imp_adjoint_step<T: Scalar>(
     st: &StepData<T>,
     lam: &mut [T],
 ) -> Result<Vec<f64>, Error> {
-    imp_adjoint_step_with_param_count(leaf, m, w, st, lam, st.p.len())
+    imp_adjoint_step_with_param_count(leaf, m, w, st, &st.p, lam, st.p.len())
 }
 
 fn imp_adjoint_step_with_param_count<T: Scalar>(
     leaf: &Bound<'_, T>,
     m: &Implicit,
     w: &mut ImplicitWork<T>,
-    st: &StepData<T>,
+    st: &StepRecord<T, impl Sized>,
+    p: &[f64],
     lam: &mut [T],
     np: usize,
 ) -> Result<Vec<f64>, Error> {
     let n = lam.len();
-    let (t, h, p) = (st.t, st.h, st.p.as_slice());
+    let (t, h) = (st.t, st.h);
     let with_p = leaf.has_vjp_p();
     let mut pc = vec![0.0; np];
     match &m.form {
@@ -933,6 +955,60 @@ fn sum_ascending(pcs: Vec<Option<Vec<f64>>>, np: usize) -> Vec<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gridded_field_reverse_stages_share_a_parameter_scope() {
+        use crate::operator::{Operator, Structure};
+        use crate::planned::{ParamContext, ParamScope};
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Default)]
+        struct ScopeProbe(Mutex<Vec<ParamContext>>);
+
+        impl Operator<f64> for ScopeProbe {
+            fn name(&self) -> &str {
+                "probe"
+            }
+            fn structure(&self) -> Structure {
+                Structure::Dense
+            }
+            fn depends_on_t(&self) -> bool {
+                false
+            }
+            fn linear_in_u(&self) -> bool {
+                true
+            }
+            fn writes(&self) -> Vec<usize> {
+                vec![0]
+            }
+            fn rhs(&self, _: &mut [f64], _: &[f64], _: &[f64], _: f64) {}
+            fn jvp_u(&self, _: &mut [f64], _: &[f64], _: &[f64], _: f64, _: &[f64]) {}
+            fn vjp_u(&self, _: &mut [f64], _: &[f64], _: &[f64], _: f64, _: &[f64]) {
+                self.0.lock().unwrap().push(ParamScope::context());
+            }
+        }
+
+        let probe = Arc::new(ScopeProbe::default());
+        let mut problem = crate::toy::toy_problem::<f64>("toy:forced_decay").unwrap();
+        problem.operators = vec![probe.clone()];
+        let rc = crate::config::RunConfig::from_value(&serde_json::json!({
+            "esm_integrator": crate::SPEC_VERSION,
+            "model": "toy:forced_decay",
+            "schedule": {"leaf": "probe", "alg": "RK4", "dt": "step"},
+            "step": {"dt": 1},
+            "adjoint": {"functional": {"sum": "u", "over": "final"}, "wrt": ["u0"]},
+        }))
+        .unwrap();
+        let spec = RunSpec::with_problem(problem, &rc, (0.0, 1.0), None).unwrap();
+        let p = &spec.problem.p;
+        let run = spec.forward(&spec.u0(), p).unwrap();
+        spec.gradient(&run, p).unwrap();
+        let stages = probe.0.lock().unwrap();
+        assert!(stages.len() > 1);
+        assert_ne!(stages[0], ParamContext::default());
+        assert!(stages.iter().all(|scope| *scope == stages[0]));
+        assert_eq!(ParamScope::context(), ParamContext::default());
+    }
 
     /// `u₀ ← a·u₀·u₁` on a two-DOF state; `u₁` passes through.
     struct Product;
