@@ -93,7 +93,7 @@ fn load(case: &str, dir: &Path, arrays: &[&str]) -> RunSpec<f64> {
 /// The run's outputs and substeps, the same with whatever is left at the
 /// elements an evaluation at cells does not specify, on one thread and on
 /// several; `whole` when it samples over the whole domain.
-fn run(case: &str, dir: &Path, whole: bool, full_copy: bool) -> ForwardRun<f64> {
+fn run(case: &str, dir: &Path, whole: bool) -> ForwardRun<f64> {
     let spec = load(case, dir, &[]);
     let bits = |r: &ForwardRun<f64>| -> Vec<Vec<u64>> {
         r.outputs
@@ -128,11 +128,12 @@ fn run(case: &str, dir: &Path, whole: bool, full_copy: bool) -> ForwardRun<f64> 
     for (_, counts) in samples.as_object().unwrap() {
         assert_scope(case, counts, whole);
     }
-    // A domain evaluation needs complete held arrays for subscripts.
+    // Held inputs are copied at the domain's length only where a reader is
+    // evaluated over the whole domain; switching values never are.
     let copied = profile::domain_copies();
     assert_eq!(
         copied.iter().any(|(w, ..)| w.starts_with("held")),
-        full_copy,
+        whole,
         "{case}: {copied:?}"
     );
     assert!(
@@ -193,7 +194,7 @@ fn a_leaf_holds_its_inputs_at_every_element_it_reads() {
         &C,
         euler(json!(["Box.H"])),
     );
-    check(case, &run(case, &dir, true, false), |i, t| {
+    check(case, &run(case, &dir, true), |i, t| {
         C[usize::min(i + 1, 3)] * (1.0 + t)
     });
     // Its own cell, with an input that has no cell: EarthSciAST has no
@@ -208,10 +209,11 @@ fn a_leaf_holds_its_inputs_at_every_element_it_reads() {
         &C,
         euler(json!(["Box.H", "Box.G"])),
     );
-    check(case, &run(case, &dir, true, false), |i, t| {
+    check(case, &run(case, &dir, true), |i, t| {
         C[i] * (1.0 + t) * (1.0 + t)
     });
-
+    // The same two leaves with eight cells. Evaluated over the whole domain,
+    // they have their held inputs sampled there whole (D283).
     for (case, rate, held, freeze) in [
         (
             "next8",
@@ -226,7 +228,7 @@ fn a_leaf_holds_its_inputs_at_every_element_it_reads() {
         assert_scope(case, &samples["held_inputs"], true);
         let copies = profile::domain_copies();
         assert!(
-            copies.iter().all(|(w, ..)| !w.starts_with("held")),
+            copies.iter().any(|(w, ..)| w.starts_with("held")),
             "{case}: {copies:?}"
         );
     }
@@ -246,7 +248,7 @@ fn a_leaf_holds_its_inputs_at_every_element_it_reads() {
         let rate = minus_x(json!({"op": "*", "args": [ix("c", ix("K", at)), "G"]}));
         let held = [k.clone(), g.clone()];
         let dir = inputs(case, rate, &held, &C, euler(json!(["Box.K", "Box.G"])));
-        check(case, &run(case, &dir, true, true), |i, t| {
+        check(case, &run(case, &dir, true), |i, t| {
             C[if usize::min(i + shift, 3) >= 2 { 3 } else { 1 }] * (1.0 + t)
         });
     }
@@ -282,8 +284,8 @@ fn a_leaf_holds_its_inputs_at_every_element_it_reads() {
         trials.clone(),
     );
     let (far_run, own_run) = (
-        run("next cell's regime", &far, true, false),
-        run("own regime", &own, false, false),
+        run("next cell's regime", &far, true),
+        run("own regime", &own, false),
     );
     let end = |r: &ForwardRun<f64>| -> Vec<u64> {
         r.outputs
@@ -312,7 +314,7 @@ fn a_leaf_holds_its_inputs_at_every_element_it_reads() {
         };
         let rate = minus_x(ix("c", ix("on", at)));
         let dir = inputs(case, rate, std::slice::from_ref(&table), &C, trials.clone());
-        run(case, &dir, whole, whole)
+        run(case, &dir, whole)
     });
     assert_eq!(
         end(&far),
