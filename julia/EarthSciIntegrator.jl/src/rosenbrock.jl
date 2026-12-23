@@ -519,9 +519,9 @@ function _rosenbrock_stages(m::RosenbrockMethod, ctx::RosenbrockContext, u, p, t
         u1 = convert(Vector{T}, copy(u))
         _addto!(u1, h, kk2)
         return (;
-            singular = false, violation, nf, J, ft, F, U = [convert(Vector{T}, u), U2], fv = [f0, f1],
-            k = [kk1, kk2], u1,
-        ), reused
+                singular = false, violation, nf, J, ft, F, U = [convert(Vector{T}, u), U2], fv = [f0, f1],
+                k = [kk1, kk2], u1,
+            ), reused
     end
     s = m.s
     U = Vector{Vector{T}}(undef, s)
