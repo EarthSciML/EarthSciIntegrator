@@ -110,6 +110,16 @@
       "$ref": "run-config.schema.json#/$defs/backend"
     },
     "checkpoint_schedule": {"$ref": "#/$defs/checkpointSchedule"},
+    "initial_condition": {
+      "description": "The initial condition's products (spec/plan.md §6.15, D284): present when an ic equation reads a parameter, field or data-fed parameter of adjoint.wrt. vjp is the io of derived/initial-condition.vjp.esm (the parameters and fields it reads), vjp_forcing of derived/initial-condition.vjp_forcing.esm (the data-fed parameters it reads).",
+      "type": "object",
+      "minProperties": 1,
+      "additionalProperties": false,
+      "properties": {
+        "vjp": {"$ref": "#/$defs/productIo"},
+        "vjp_forcing": {"$ref": "#/$defs/productIo"}
+      }
+    },
     "gradient_output": {
       "description": "Where the forcing gradients are written (spec/plan.md §7.6, spec/run-config.md §7.2, D283). Present exactly when the run config has adjoint.output.",
       "type": "object",
@@ -171,8 +181,8 @@
         "type": "object",
         "required": ["kind", "sha256"],
         "additionalProperties": false,
-        "description": "Every document but the state document (spec/plan.md §6.11, D226) and the kept document (§6.12, D250), which belong to no operator, names its operator.",
-        "if": {"properties": {"kind": {"enum": ["state", "kept", "handed"]}}},
+        "description": "Every document but the state document (spec/plan.md §6.11, D226), the kept and handed documents (§6.12, §6.14) and the initial-condition documents (§6.15, D284), which belong to no operator, names its operator.",
+        "if": {"properties": {"kind": {"enum": ["state", "kept", "handed", "initial", "initial_vjp", "initial_vjp_forcing"]}}},
         "then": {"not": {"required": ["operator"]}},
         "else": {"required": ["operator"]},
         "properties": {
@@ -296,7 +306,7 @@
     "derivedKind": {
       "enum": [
         "rhs", "jacobian", "split_jacobian", "time_derivative", "frozen_jacobian", "vjp", "second_order", "param_jacobian", "forcing_jacobian",
-        "residual", "frozen_residual", "frozen_vjp", "hess_u", "hess_p", "ft_vjp_u", "ft_vjp_p", "vjp_forcing", "hess_forcing", "ft_vjp_forcing", "map", "limit", "condition", "held", "lagged", "averaged", "step_start", "switching", "state", "kept", "invariant", "handed"
+        "residual", "frozen_residual", "frozen_vjp", "hess_u", "hess_p", "ft_vjp_u", "ft_vjp_p", "vjp_forcing", "hess_forcing", "ft_vjp_forcing", "map", "limit", "condition", "held", "lagged", "averaged", "step_start", "switching", "state", "kept", "invariant", "handed", "initial", "initial_vjp", "initial_vjp_forcing"
       ]
     },
     "mapOperatorPlan": {
