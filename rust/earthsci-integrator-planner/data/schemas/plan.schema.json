@@ -110,6 +110,28 @@
       "$ref": "run-config.schema.json#/$defs/backend"
     },
     "checkpoint_schedule": {"$ref": "#/$defs/checkpointSchedule"},
+    "gradient_output": {
+      "description": "Where the forcing gradients are written (spec/plan.md §7.6, spec/run-config.md §7.2, D283). Present exactly when the run config has adjoint.output.",
+      "type": "object",
+      "required": ["path", "stores", "time_units"],
+      "additionalProperties": false,
+      "properties": {
+        "path": {"type": "string"},
+        "time_units": {"type": "string"},
+        "stores": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "required": ["path", "parameters"],
+            "additionalProperties": false,
+            "properties": {
+              "path": {"type": "string"},
+              "parameters": {"type": "array", "minItems": 1, "items": {"$ref": "run-config.schema.json#/$defs/qualifiedName"}}
+            }
+          }
+        }
+      }
+    },
     "kept": {
       "description": "The kept observeds (spec/plan.md §6.12, D250), in code-point order: the derived/kept.esm document evaluates them, and every derived document that declares one as a parameter fed from the data source esm_integrator_kept reads its value from there. Absent when nothing is kept.",
       "type": "array",
@@ -274,7 +296,7 @@
     "derivedKind": {
       "enum": [
         "rhs", "jacobian", "split_jacobian", "time_derivative", "frozen_jacobian", "vjp", "second_order", "param_jacobian", "forcing_jacobian",
-        "residual", "frozen_residual", "frozen_vjp", "hess_u", "hess_p", "ft_vjp_u", "ft_vjp_p", "map", "limit", "condition", "held", "lagged", "averaged", "step_start", "switching", "state", "kept", "invariant", "handed"
+        "residual", "frozen_residual", "frozen_vjp", "hess_u", "hess_p", "ft_vjp_u", "ft_vjp_p", "vjp_forcing", "hess_forcing", "ft_vjp_forcing", "map", "limit", "condition", "held", "lagged", "averaged", "step_start", "switching", "state", "kept", "invariant", "handed"
       ]
     },
     "mapOperatorPlan": {
@@ -393,6 +415,9 @@
         "hess_p": {"$ref": "#/$defs/hvpIo", "description": "The inputs and outputs of the operator's hess_p document (spec/plan.md §6.6, M4): a Rosenbrock leaf advances it and the run config's adjoint.wrt names a parameter."},
         "ft_vjp_u": {"$ref": "#/$defs/hvpIo", "description": "The inputs and outputs of the operator's ft_vjp_u document (spec/plan.md §6.6, M4): it has a time-derivative document and the run config has adjoint."},
         "ft_vjp_p": {"$ref": "#/$defs/hvpIo", "description": "The inputs and outputs of the operator's ft_vjp_p document (spec/plan.md §6.6, M4): it has a time-derivative document and the run config's adjoint.wrt names a parameter."},
+        "vjp_forcing": {"$ref": "#/$defs/productIo", "description": "The inputs and outputs of the operator's vjp_forcing document (spec/plan.md §6.6, D283): a forcing: entry of adjoint.wrt matches a data-fed parameter it reads."},
+        "hess_forcing": {"$ref": "#/$defs/hvpIo", "description": "The inputs and outputs of the operator's hess_forcing document (spec/plan.md §6.6, D283): as vjp_forcing, and a Rosenbrock leaf advances it."},
+        "ft_vjp_forcing": {"$ref": "#/$defs/hvpIo", "description": "The inputs and outputs of the operator's ft_vjp_forcing document (spec/plan.md §6.6, D283): as hess_forcing, and it has a time-derivative document."},
         "frozen_vjp": {"$ref": "#/$defs/productIo", "description": "The inputs and outputs of the operator's frozen_vjp document (spec/plan.md §6.6, D127). Present only when a bound references a state-free observed and the run config has adjoint."},
         "frozen_bands": {
           "description": "The frozen Jacobian document's band list (spec/plan.md §6.5, D124), as structure.bands is written.",

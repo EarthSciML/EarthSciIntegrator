@@ -113,10 +113,11 @@
     "gradient_output": {
       "description": "Where the forcing gradients are written (spec/plan.md §7.6, spec/run-config.md §7.2, D283). Present exactly when the run config has adjoint.output.",
       "type": "object",
-      "required": ["path", "stores"],
+      "required": ["path", "stores", "time_units"],
       "additionalProperties": false,
       "properties": {
         "path": {"type": "string"},
+        "time_units": {"type": "string"},
         "stores": {
           "type": "object",
           "additionalProperties": {

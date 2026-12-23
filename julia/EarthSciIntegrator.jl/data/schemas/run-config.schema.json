@@ -978,6 +978,13 @@
             "schedule": {"enum": ["all", "revolve", "multilevel"]},
             "snapshots": {"type": "integer", "minimum": 1}
           }
+        },
+        "output": {
+          "description": "Where the forcing gradients go: Zarr stores under path, one per data source (spec/run-config.md §7.2, D283). Without it they are returned in memory.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["path"],
+          "properties": {"path": {"type": "string", "minLength": 1}}
         }
       }
     },
