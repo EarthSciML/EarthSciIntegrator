@@ -162,7 +162,7 @@ pub struct GroupRun {
     pub writes: Option<Vec<usize>>,
     /// The parameters the child's sequences set to an increment
     /// (`uses_increment`) for one node's call, ascending: with `writes`, the
-    /// only ones that can differ between two calls in the group (D286). Empty
+    /// only ones that can differ between two calls in the group (D289). Empty
     /// with `group`, which allows none (spec/run-config.md §4.8).
     pub(crate) increments: Vec<usize>,
     /// The wall time of the group's last invocation on threads, in
@@ -4552,7 +4552,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         let err_at: Vec<usize> = gr.err.iter().map(|&j| at(j)).collect();
         let skipped_at: Vec<usize> = gr.skipped.iter().map(|&j| at(j)).collect();
         let own = |u: &[T]| -> Vec<T> { writes.iter().map(|&j| u[j]).collect() };
-        // D286: what a kept Jacobian's key holds of the state and the
+        // D289: what a kept Jacobian's key holds of the state and the
         // parameters. A child that may write anywhere may change them all.
         let varies = tol.reuse_jacobian.then(|| {
             Rc::new(crate::leaf::GroupVaries {

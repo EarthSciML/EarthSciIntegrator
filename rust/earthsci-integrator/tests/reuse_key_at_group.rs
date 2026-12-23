@@ -1,5 +1,5 @@
 //! What the key of a kept Jacobian holds in a grouped subcycle's group
-//! (`tolerance.reuse_jacobian`, spec/methods.md §18.3, D219, D286): the
+//! (`tolerance.reuse_jacobian`, spec/methods.md §18.3, D219, D289): the
 //! elements the group's nodes write and the parameters its sequences set or
 //! its maps write. One test, because the counts are the process's.
 
@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
 /// The two ways a parameter changes inside a subcycle, both refused with
-/// `group`: the key then holds no parameter (D286).
+/// `group`: the key then holds no parameter (D289).
 const NOT_IN_GROUPS: [&str; 2] = ["increment", "parameter"];
 
 /// The end state's bits, the Jacobians formed and reused, and the copies of

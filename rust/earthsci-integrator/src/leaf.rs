@@ -145,7 +145,7 @@ impl LeafMethod {
 }
 
 /// What can differ between two leaf calls of one grouped subcycle's group,
-/// besides the time and the held inputs (D286): everything else in the model
+/// besides the time and the held inputs (D289): everything else in the model
 /// state and the parameters is a constant of the group's invocation
 /// (spec/methods.md §18.4), so a key that leaves it out decides the same.
 pub(crate) struct GroupVaries {
@@ -158,7 +158,7 @@ pub(crate) struct GroupVaries {
 
 /// A Jacobian and where it was formed, compared bit for bit: the state and
 /// the unbound parameters at the scope's [`GroupVaries`], the time and the
-/// held inputs (D219, D284, D286).
+/// held inputs (D219, D284, D289).
 struct JacAt<T> {
     u: Vec<u64>,
     t: u64,
