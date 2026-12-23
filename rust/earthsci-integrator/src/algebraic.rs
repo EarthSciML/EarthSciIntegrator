@@ -1666,6 +1666,8 @@ pub(crate) struct InPlace<'a, T: Scalar> {
     outputs: &'a OutputPool<T>,
     dofs: &'a [usize],
     start: Vec<T>,
+    /// Trial positions for the frozen reader, built only if it needs them.
+    trial_positions: std::cell::OnceCell<HashMap<usize, usize>>,
 }
 
 impl<'a, T: Scalar> InPlace<'a, T> {
@@ -1677,6 +1679,7 @@ impl<'a, T: Scalar> InPlace<'a, T> {
             outputs,
             dofs,
             start,
+            trial_positions: std::cell::OnceCell::new(),
         }
     }
 
@@ -1744,6 +1747,8 @@ impl<T: Scalar> Residual<'_, T> {
 pub struct SolveEntries {
     whole: Vec<crate::operator::EntrySelection>,
     scales: Option<ResolvedScales>,
+    /// Compact slices for this node's fixed convergence norm and group.
+    group_slices: std::sync::OnceLock<(Arc<HeldElements>, Arc<SliceBuckets>)>,
     /// By (threads, part).
     parts: Mutex<HashMap<(usize, usize), PartEntries>>,
 }
@@ -1758,6 +1763,27 @@ impl SolveEntries {
             whole: (0..n).map(|_| Default::default()).collect(),
             parts: Mutex::default(),
             scales: None,
+            group_slices: std::sync::OnceLock::new(),
+        }
+    }
+
+    fn group_slices(
+        &self,
+        held: &Arc<HeldElements>,
+        observed: usize,
+        norm: (usize, usize),
+    ) -> Arc<SliceBuckets> {
+        let (cached_held, slices) = self.group_slices.get_or_init(|| {
+            (
+                Arc::clone(held),
+                Arc::new(SliceBuckets::new(&held.elements[observed], norm)),
+            )
+        });
+        if Arc::ptr_eq(cached_held, held) {
+            Arc::clone(slices)
+        } else {
+            // The held elements can differ when the node runs in another scope.
+            Arc::new(SliceBuckets::new(&held.elements[observed], norm))
         }
     }
 
@@ -1930,10 +1956,13 @@ impl<T: Scalar> SolveResidual<'_, T> {
                 self.at_state(z, |x| f(&|j| x[j].to_f64()))
             }
             SolveState::InPlace(at) => {
+                let positions = at
+                    .trial_positions
+                    .get_or_init(|| at.dofs.iter().enumerate().map(|(i, &j)| (j, i)).collect());
                 let x = at.model.borrow();
-                f(&|j| match self.dofs.binary_search(&j) {
-                    Ok(i) if i < z.len() => z[i],
-                    _ => x[j].to_f64(),
+                f(&|j| match positions.get(&j).and_then(|&i| z.get(i)) {
+                    Some(&value) => value,
+                    None => x[j].to_f64(),
                 })
             }
         }
@@ -2222,9 +2251,29 @@ struct Evals {
     version: u64,
     /// The elements the frozen observeds are held at, in a group.
     held: Option<Arc<HeldElements>>,
+    slice_buckets: Option<Arc<SliceBuckets>>,
+    slice_sums: Vec<(f64, f64)>,
 }
 
 impl Evals {
+    fn rel_met(
+        &mut self,
+        entries: Option<&SolveEntries>,
+        m: &SolveMethod,
+        o: &[f64],
+        prev: &[f64],
+    ) -> bool {
+        if let (Some(held), Some(observed), Some(norm)) = (&self.held, m.rel_change, m.rel_norm) {
+            let slices = self.slice_buckets.get_or_insert_with(|| match entries {
+                Some(entries) => entries.group_slices(held, observed, norm),
+                None => Arc::new(SliceBuckets::new(&held.elements[observed], norm)),
+            });
+            slices.rel_met(o, prev, m.rel_tol, &mut self.slice_sums)
+        } else {
+            rel_met(o, prev, m.rel_tol, m.rel_norm)
+        }
+    }
+
     /// `recover` changed the parameters.
     fn parameters_changed(&mut self) {
         self.version += 1;
@@ -2797,30 +2846,12 @@ fn frozen_of<'a>(
 /// `converged.rel_change` (§15.2): `‖O_k − O_{k-1}‖ ≤ tol ‖O_k‖`, the
 /// 2-norm over O's elements, or under an `l1_by` norm `(stride, count)`
 /// (D137) the 2-norm over the slices of each slice's 1-norm.
-fn rel_met(
-    o: &[f64],
-    prev: &[f64],
-    tol: f64,
-    norm: Option<(usize, usize)>,
-    elements: Option<&[usize]>,
-) -> bool {
+fn rel_met(o: &[f64], prev: &[f64], tol: f64, norm: Option<(usize, usize)>) -> bool {
     let Some((stride, count)) = norm else {
         let d: f64 = o.iter().zip(prev).map(|(a, b)| (a - b) * (a - b)).sum();
         let n: f64 = o.iter().map(|a| a * a).sum();
         return d.sqrt() <= tol * n.sqrt();
     };
-    if let Some(elements) = elements {
-        // Only occupied slices, in the same summation order as the full norm.
-        let mut slices = BTreeMap::<usize, (f64, f64)>::new();
-        for (&e, (x, y)) in elements.iter().zip(o.iter().zip(prev)) {
-            let (d, a) = slices.entry((e / stride) % count).or_default();
-            *d += (x - y).abs();
-            *a += x.abs();
-        }
-        let d = slices.values().map(|(d, _)| d * d).sum::<f64>().sqrt();
-        let a = slices.values().map(|(_, a)| a * a).sum::<f64>().sqrt();
-        return d <= tol * a;
-    }
     let mut d = vec![0.0; count];
     let mut a = vec![0.0; count];
     for (i, (x, y)) in o.iter().zip(prev).enumerate() {
@@ -2830,6 +2861,44 @@ fn rel_met(
     }
     let n2 = |v: &[f64]| v.iter().map(|x| x * x).sum::<f64>().sqrt();
     n2(&d) <= tol * n2(&a)
+}
+
+/// A grouped `l1_by` norm's bucket per held element, numbered in global
+/// slice order with empty slices omitted.
+struct SliceBuckets {
+    indices: Vec<usize>,
+    count: usize,
+}
+
+impl SliceBuckets {
+    fn new(elements: &[usize], (stride, count): (usize, usize)) -> Self {
+        let mut indices: Vec<_> = elements.iter().map(|&e| (e / stride) % count).collect();
+        let mut slices = indices.clone();
+        slices.sort_unstable();
+        slices.dedup();
+        for i in &mut indices {
+            *i = slices
+                .binary_search(i)
+                .expect("the slice of a held element");
+        }
+        Self {
+            indices,
+            count: slices.len(),
+        }
+    }
+
+    fn rel_met(&self, o: &[f64], prev: &[f64], tol: f64, sums: &mut Vec<(f64, f64)>) -> bool {
+        sums.resize(self.count, (0.0, 0.0));
+        sums.fill((0.0, 0.0));
+        for (&i, (x, y)) in self.indices.iter().zip(o.iter().zip(prev)) {
+            let (d, a) = &mut sums[i];
+            *d += (x - y).abs();
+            *a += x.abs();
+        }
+        let d = sums.iter().map(|(d, _)| d * d).sum::<f64>().sqrt();
+        let a = sums.iter().map(|(_, a)| a * a).sum::<f64>().sqrt();
+        d <= tol * a
+    }
 }
 
 /// The least contraction of `‖R‖∞` per iteration for which `newton.chord`
@@ -2877,11 +2946,7 @@ fn attempt<T: Scalar>(
         trial <= l[i] || trial >= h[i]
     };
     let held = ev.held.clone();
-    let elements = held
-        .as_ref()
-        .zip(m.rel_change)
-        .map(|(h, i)| h.elements[i].as_slice());
-    let active = if elements.is_none() {
+    let active = if held.is_none() {
         fz.zip(m.rel_change)
             .and_then(|(f, i)| f.convergence_elements(i))
     } else {
@@ -3592,7 +3657,7 @@ fn attempt<T: Scalar>(
             }
         } else {
             let onew = observed(ev, &z)?;
-            let met = conv(&z, &g) <= m.tol && rel_met(&onew, &o, m.rel_tol, m.rel_norm, elements);
+            let met = conv(&z, &g) <= m.tol && ev.rel_met(entries, m, &onew, &o);
             o = onew;
             if met {
                 return Ok((z, true, k));
@@ -4803,7 +4868,8 @@ pub(crate) fn replay_held_with_entries<T: Scalar>(
 
 #[cfg(test)]
 mod rel_norm_tests {
-    use super::rel_met;
+    use super::{rel_met, Evals, HeldElements, SolveEntries, SolveMethod};
+    use std::sync::Arc;
 
     #[test]
     fn l1_by_slices() {
@@ -4813,15 +4879,50 @@ mod rel_norm_tests {
         let o = [1.0, 2.0, 3.0, 4.0];
         let prev = [-2.0, -2.0, 3.0, 4.0];
         let r = 7.0 / 58f64.sqrt();
-        assert!(rel_met(&o, &prev, r * 1.000001, Some((2, 2)), None));
-        assert!(!rel_met(&o, &prev, r * 0.999999, Some((2, 2)), None));
+        assert!(rel_met(&o, &prev, r * 1.000001, Some((2, 2))));
+        assert!(!rel_met(&o, &prev, r * 0.999999, Some((2, 2))));
         let r2 = 5.0 / 30f64.sqrt();
-        assert!(rel_met(&o, &prev, r2 * 1.000001, None, None));
-        assert!(!rel_met(&o, &prev, r2 * 0.999999, None, None));
+        assert!(rel_met(&o, &prev, r2 * 1.000001, None));
+        assert!(!rel_met(&o, &prev, r2 * 0.999999, None));
         // stride 1, count 2: slices (0, 2 | 1, 3), change 1-norms (3, 4).
         let r = 5.0 / (16f64 + 36.0).sqrt();
-        assert!(rel_met(&o, &prev, r * 1.000001, Some((1, 2)), None));
-        assert!(!rel_met(&o, &prev, r * 0.999999, Some((1, 2)), None));
+        assert!(rel_met(&o, &prev, r * 1.000001, Some((1, 2))));
+        assert!(!rel_met(&o, &prev, r * 0.999999, Some((1, 2))));
+    }
+
+    #[test]
+    fn grouped_l1_by_reuses_buckets_in_global_slice_order() {
+        let entries = SolveEntries::new(0);
+        let held = Arc::new(HeldElements {
+            cells: Arc::from([1]),
+            sizes: vec![16],
+            // Global slices (3, 0, 2, 3), with slice 1 unoccupied.
+            elements: vec![vec![6, 9, 12, 15]],
+        });
+        let mut m = SolveMethod::default_initialize();
+        m.rel_change = Some(0);
+        m.rel_norm = Some((2, 4));
+        m.rel_tol = 0.5;
+        let mut ev = Evals {
+            held: Some(Arc::clone(&held)),
+            ..Evals::default()
+        };
+        let o = [1.0, 2.0, 3.0, 4.0];
+        assert!(!ev.rel_met(Some(&entries), &m, &o, &[0.0; 4]));
+        let layout = Arc::clone(ev.slice_buckets.as_ref().unwrap());
+        assert_eq!(layout.indices, [2, 0, 1, 2]);
+        assert_eq!(ev.slice_sums, [(2.0, 2.0), (3.0, 3.0), (5.0, 5.0)]);
+        let buffer = ev.slice_sums.as_ptr();
+        assert!(ev.rel_met(Some(&entries), &m, &o, &o));
+        assert_eq!(ev.slice_sums.as_ptr(), buffer);
+        assert_eq!(ev.slice_sums, [(0.0, 2.0), (0.0, 3.0), (0.0, 5.0)]);
+
+        let mut next = Evals {
+            held: Some(held),
+            ..Evals::default()
+        };
+        assert!(next.rel_met(Some(&entries), &m, &o, &o));
+        assert!(Arc::ptr_eq(next.slice_buckets.as_ref().unwrap(), &layout));
     }
 }
 
@@ -5308,6 +5409,38 @@ mod held_references {
         });
         at.restore();
         assert_eq!(model, [1.0, 2.0]);
+    }
+
+    #[test]
+    fn in_place_f32_frozen_reader_reuses_sparse_trial_positions() {
+        let mut model = [1.0f32; 257];
+        let outputs = OutputPool::default();
+        let dofs = [2, 130, 256];
+        let at = InPlace::new(&mut model, &dofs, &outputs);
+        let r = SolveResidual {
+            ops: &[],
+            dofs: &dofs,
+            u: SolveState::InPlace(&at),
+            t: 0.0,
+            team: None,
+        };
+        assert!(at.trial_positions.get().is_none());
+        let precise = 3.0 + f64::from(f32::EPSILON) / 4.0;
+        r.read_state(&[4.0, precise, 5.0], |read| {
+            assert_eq!(
+                [read(256), read(130), read(129), read(2)],
+                [5.0, precise, 1.0, 4.0]
+            );
+        });
+        let positions = at.trial_positions.get().unwrap();
+        assert_eq!(positions.len(), dofs.len());
+        r.read_state(&[6.0, 7.0], |read| {
+            assert_eq!(
+                [read(256), read(130), read(129), read(2)],
+                [1.0, 7.0, 1.0, 6.0]
+            );
+        });
+        assert!(std::ptr::eq(at.trial_positions.get().unwrap(), positions));
     }
 
     #[test]
