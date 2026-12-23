@@ -151,7 +151,7 @@ end
 
     # So a request whose group's held element is the kept Jacobian's reuses
     # it after the other group ran, and one whose element differs does not.
-    SG.with_trial_jacobians(true, 0.0) do
+    SG.with_trial_jacobians(:start, 0.0) do
         task_local_storage(:esi_jac_leaf, ("ros", u, p)) do
             function reuse(x)
                 in_group(2) do
