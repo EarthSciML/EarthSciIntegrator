@@ -80,8 +80,12 @@ step's record follows the invocations of its step.
 struct Tape
     records::Vector{TapeRecord}
     index::Dict{String, Int}
+    # The forcing epochs of a run whose gradient is taken with respect to
+    # forcing data (spec/tape.md §2, D283): per epoch its start and, per
+    # matched discrete data-fed parameter, the times of its buffer's records.
+    epochs::Vector{Pair{Float64, Dict{String, Vector{Float64}}}}
 end
-Tape() = Tape(TapeRecord[], Dict{String, Int}())
+Tape() = Tape(TapeRecord[], Dict{String, Int}(), Pair{Float64, Dict{String, Vector{Float64}}}[])
 
 function Base.push!(tape::Tape, r::TapeRecord)
     key = r isa MacroRecord ? "macro:" * r.path : r.path
@@ -151,6 +155,13 @@ _jline(io::IO, r::MacroRecord) = print(
 
 """Write a tape as JSON Lines, one object per invocation in execution order."""
 function write_tape(io::IO, tape::Tape)
+    if !isempty(tape.epochs)
+        ep = map(tape.epochs) do (t, recs)
+            rs = join((_jstr(n) * ": [" * join(_jnum.(recs[n]), ", ") * "]" for n in sort!(collect(keys(recs)))), ", ")
+            "{\"t\": " * _jnum(t) * ", \"records\": {" * rs * "}}"
+        end
+        print(io, "{\"path\": \"epochs\", \"node\": \"epochs\", \"epochs\": [", join(ep, ", "), "]}\n")
+    end
     for r in tape.records
         _jline(io, r)
         print(io, "\n")
@@ -169,7 +180,11 @@ function read_tape(io::IO)
         isempty(strip(line)) && continue
         d = JSON.parse(line)
         node = d["node"]
-        if node == "leaf"
+        if node == "epochs"
+            for e in d["epochs"]
+                push!(tape.epochs, _f(e["t"]) => Dict{String, Vector{Float64}}(String(n) => Float64[_f(x) for x in v] for (n, v) in e["records"]))
+            end
+        elseif node == "leaf"
             steps = NTuple{2, Float64}[(_f(s[1]), _f(s[2])) for s in d["steps"]]
             clips = Pair{Int, Vector{Int}}[Int(c[1]) => Int.(c[2]) for c in get(d, "clips", [])]
             rec = LeafRecord(

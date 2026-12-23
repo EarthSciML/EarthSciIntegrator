@@ -1159,6 +1159,8 @@ function _forward_run!(run::Run, checkpoints, io, keep_history)
         end
     end
     run.tape = Tape()
+    # D283: a forcing gradient's epochs, before the first invocation.
+    isempty(run.wrt_forcing) || record_forcing_epochs!(run.tape, run)
     run.checkpoints = checkpoints
     run.outputs = [(run.tspan[1], copy(run.u0))]
     run.accepted = run.rejected = run.nf = 0

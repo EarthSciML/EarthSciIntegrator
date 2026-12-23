@@ -188,7 +188,9 @@ const FORCING_TSPAN = [81000, 91800]   # 22:30 to 01:30: records partly used at 
         run.gradient_output = nothing
         grad = gradient(run)
         F̄ = grad[4]
-        @test first.(F̄["Decay.s"]) == [79200.0, 86400.0, 93600.0]
+        # Decay.s takes one record per sample, every two hours: the one in
+        # effect at t₀ (22:00) and the one from 00:00.
+        @test first.(F̄["Decay.s"]) == [79200.0, 86400.0]
         for n in keys(F̄)
             @test same_bits(files[n], F̄[n])
         end
@@ -215,6 +217,20 @@ const FORCING_TSPAN = [81000, 91800]   # 22:30 to 01:30: records partly used at 
         @test collect(keys(F̄)) == ["Mini.TS"]
         @test first.(F̄["Mini.TS"]) == [79200.0, 82800.0, 86400.0]
         @test all(r -> length(r[2]) == 24, F̄["Mini.TS"])
+        # The tape records the epochs (spec/tape.md §2), and they read back.
+        @test first(run.tape.epochs) == (M4_RESEACT_TSPAN[1] => Dict("Mini.TS" => [79200.0, 82800.0]))
+        @test EarthSciIntegrator.read_tape(EarthSciIntegrator.tape_string(run.tape)).epochs == run.tape.epochs
         @test forcing_dot_mismatch("m4.reseact_mini.$fx", run, grad) <= 1.0e-11
+        # For the comparison with Rust's.
+        cmp = get(ENV, "FORCING_COMPARE_DIR", "")
+        if !isempty(cmp)
+            J, ū0, p̄, _ = grad
+            doc = Dict(
+                "J" => J, "u0" => ū0, "p" => Dict(zip(run.prob.pnames, p̄)),
+                "forcing" => Dict(n => [Dict("t" => t, "values" => v) for (t, v) in recs] for (n, recs) in F̄)
+            )
+            mkpath(cmp)
+            write(joinpath(cmp, "julia.$fx.json"), JSON.json(doc; allownan = true))
+        end
     end
 end

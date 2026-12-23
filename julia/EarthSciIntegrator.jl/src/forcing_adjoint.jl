@@ -397,12 +397,33 @@ function problem_forcing(prob)
     return nothing
 end
 
+"""
+The tape's forcing epochs (spec/tape.md §2): per epoch its start and the
+record times of each matched discrete parameter's buffer.
+"""
+function forcing_epochs(F::ForcingRuntime, names)
+    return [
+        F.epochs[k] => Dict{String, Vector{Float64}}(n => epoch_record_times(F, n, k) for n in names if n in F.discrete)
+            for k in eachindex(F.epochs)
+    ]
+end
+
+function record_forcing_epochs!(tape::Tape, run)
+    F = problem_forcing(run.prob)
+    F === nothing && throw(ConfigError("the run's wrt has forcing: entries, but no operator reads data"))
+    append!(tape.epochs, forcing_epochs(F, run.wrt_forcing))
+    return tape
+end
+
 """Start the forcing gradient of a reverse pass over `run`: its accumulators, set on the run's data layer, and its stores when it writes them."""
 function start_forcing_adjoint(run)
     F = problem_forcing(run.prob)
     F === nothing && throw(ConfigError("the run's wrt has forcing: entries, but no operator reads data"))
     F.adjoint === nothing || error("a forcing gradient is already being taken on this run's data layer")
     A = ForcingAdjoint(F, run.wrt_forcing)
+    # The reverse pass takes the records the forward run recorded.
+    forcing_epochs(F, run.wrt_forcing) == run.tape.epochs ||
+        throw(ConfigError("forcing gradient: the tape's forcing epochs are not the records the data gives now (spec/tape.md §2)"))
     run.gradient_output === nothing || (A.sink = gradient_sink(run.gradient_output, A))
     F.adjoint = A
     return A
