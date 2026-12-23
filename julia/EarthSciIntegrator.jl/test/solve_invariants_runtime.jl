@@ -58,7 +58,7 @@ using Test
             dir = mktempdir()
             write(joinpath(dir, "model.esm"), JSON.json(doc))
             c = deepcopy(cfg)
-            on === nothing || (c["passes"] = Dict("solve_invariants" => on))
+            on === nothing || (c["passes"] = merge(get(c, "passes", Dict()), Dict("solve_invariants" => on)))
             write(joinpath(dir, "case.run.json"), JSON.json(c))
             out = joinpath(dir, "plan")
             MP.write_plan(MP.plan(joinpath(dir, "case.run.json")), out)
@@ -94,6 +94,49 @@ using Test
     @test any(r -> "method" in r, recovers(r1))
     @test recovers(r1) == recovers(r0)
     @test r1.outputs == r0.outputs
+
+    # D280: with the pass of kept observeds off, an observed of parameters is
+    # invariant, and one the residual reads as a join key or as a subscript
+    # under a join keeps its definition there. `V.flux` reads `V.cap`, which a
+    # recovery scales, so it is not itself invariant. The Rust counterpart is
+    # `build_time_reads_are_not_invariant`.
+    @testset "build-time reads are not invariant" begin
+        doc = JSON.parsefile(joinpath(PFIX, "kept_observeds", "build_time.esm"))
+        at(x) = Dict("op" => "index", "args" => Any[x, "j"])
+        V = doc["models"]["V"]
+        V["variables"]["cap"] = Dict("type" => "parameter", "default" => 1.0)
+        source = V["equations"][1]["rhs"]
+        source["expr"] = op("*", "cap", source["expr"])
+        V["equations"][3] = Dict(
+            "lhs" => Dict(
+                "op" => "faq", "args" => Any[], "output_idx" => ["j"], "ranges" => Dict("j" => Dict("from" => "tgt")),
+                "expr" => op("-", op("+", op("*", at("Grid.rate"), at("v")), op("^", at("v"), 3)), at("flux"))
+            ),
+            "rhs" => 0.0
+        )
+        cfg = Dict(
+            "esm_integrator" => "0.1.0", "model" => "model.esm",
+            "passes" => Dict("kept_observeds" => false),
+            "operators" => Dict("du" => Dict("select" => Dict("components" => "U")), "eq" => Dict("select" => Dict("variables" => ["V.v"]))),
+            "step" => Dict("dt" => 0.25),
+            "schedule" => Dict(
+                "sequence" => Any[
+                    Dict("leaf" => "du", "alg" => "ForwardEuler", "dt" => "step", "control" => Dict("dt_scope" => "global")),
+                    Dict(
+                        "solve" => "eq", "unknowns" => ["V.v"],
+                        "method" => Dict(
+                            "newton" => Dict(), "converged" => Dict("residual" => 1.0e-12), "maxiter" => 50,
+                            "recover" => Any[Dict("scale_param" => "V.cap", "by" => 0.5, "max" => 1)]
+                        )
+                    ),
+                ]
+            )
+        )
+        (i1, b1, _), (i0, b0, _) = both(cfg, doc)
+        @test i1 == ["Grid.factor", "Grid.rate", "Grid.raw"] && i0 === nothing
+        @test b1.outputs == b0.outputs
+        @test length(b1.outputs) > 1
+    end
 
     @testset "invariant reads served array overrides" begin
         served = deepcopy(model)

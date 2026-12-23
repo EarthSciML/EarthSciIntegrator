@@ -10,6 +10,7 @@
 //! stay references: a document's definitions are removed or kept whole, and
 //! its `operators` blocks are written again from what it still references.
 
+use crate::build_time::{Kind, Positions};
 use crate::model::{defined_observed, differentiated, ModelInfo};
 use crate::operator_refs::for_each_read_string;
 use serde_json::{json, Map, Value};
@@ -270,48 +271,185 @@ pub(crate) fn declaration_mut<'a>(models: &'a mut Value, name: &str) -> Option<&
         .get_mut(local)
 }
 
-/// The parameter observeds of `doc` that it reads outside their own
+/// Every equation of `doc` as JSON, in the order [`equations`] lists them.
+fn equation_values(doc: &Value) -> Vec<&Value> {
+    fn walk<'a>(c: &'a Value, out: &mut Vec<&'a Value>) {
+        let eqs = c.get("equations").and_then(Value::as_array);
+        out.extend(eqs.into_iter().flatten());
+        let subs = c.get("subsystems").and_then(Value::as_object);
+        subs.into_iter()
+            .flat_map(|s| s.values())
+            .for_each(|s| walk(s, out));
+    }
+    let mut out = Vec::new();
+    let models = doc.get("models").and_then(Value::as_object);
+    models
+        .into_iter()
+        .flat_map(|m| m.values())
+        .for_each(|m| walk(m, &mut out));
+    out
+}
+
+/// Whether the build of a document cannot know the value of `n` as a
+/// subscript (§6.12): `t`, a state, a data-fed parameter, a scalar
+/// parameter (a run may set it), an observed the document does not define,
+/// or a name whose definitions there read one.
+fn varies(
+    info: &ModelInfo,
+    by_name: &BTreeMap<&str, Vec<&Equation>>,
+    n: &str,
+    memo: &mut BTreeMap<String, bool>,
+) -> bool {
+    if let Some(&v) = memo.get(n) {
+        return v;
+    }
+    memo.insert(n.to_string(), false);
+    let v = if let Some(defs) = by_name.get(n) {
+        defs.iter()
+            .flat_map(|e| e.reads.iter())
+            .any(|r| varies(info, by_name, r, memo))
+    } else if let Some(p) = info.flat.parameters.get(n) {
+        info.data_fed.contains_key(n) || p.shape.as_ref().is_none_or(Vec::is_empty)
+    } else {
+        n == "t" || info.is_state(n) || info.is_observed(n)
+    };
+    memo.insert(n.to_string(), v);
+    v
+}
+
+/// Those of `params` whose definitions in `eqs` read `n`, directly or
+/// through one another.
+fn readers(eqs: &[Equation], params: &BTreeSet<String>, n: &str) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    let mut stack = vec![n];
+    while let Some(n) = stack.pop() {
+        for e in eqs.iter().filter(|e| e.reads.contains(n)) {
+            let Some(d) = e.defines.as_ref().filter(|d| params.contains(*d)) else {
+                continue;
+            };
+            if out.insert(d.clone()) {
+                stack.push(d);
+            }
+        }
+    }
+    out
+}
+
+/// The observeds `params` of `doc` that it reads outside their own
 /// definitions (the frontier, §6.12): read by a state equation or by the
-/// definition of an observed that is not a parameter observed, and not
-/// reached from an `ic` equation through the definitions `doc` holds.
-pub(crate) fn frontier(doc: &Value, params: &BTreeSet<String>) -> BTreeSet<String> {
+/// definition of an observed that is not one of `params`, and reached,
+/// through the definitions `doc` holds, neither from an `ic` equation nor
+/// from a build-time position (D280, [`crate::build_time`]) of an equation
+/// the document keeps, nor from one of `params` that reads a computed
+/// envelope factor at such a position ([`Kind::Envelope`]).
+pub(crate) fn frontier(
+    info: &ModelInfo,
+    doc: &Value,
+    params: &BTreeSet<String>,
+) -> BTreeSet<String> {
     let mut eqs = Vec::new();
     if let Some(models) = doc.get("models").and_then(Value::as_object) {
         for (k, m) in models {
             equations(m, &mut vec![k.clone()], &mut eqs);
         }
     }
+    let values = equation_values(doc);
     let defined: BTreeSet<&str> = eqs
         .iter()
         .filter_map(|e| e.defines.as_deref())
         .filter(|o| params.contains(*o))
         .collect();
-    // The observeds an `ic` equation reaches keep their definitions.
     let mut by_name: BTreeMap<&str, Vec<&Equation>> = BTreeMap::new();
     for e in &eqs {
         if let Some(d) = &e.defines {
             by_name.entry(d).or_default().push(e);
         }
     }
-    let mut protected: BTreeSet<&str> = BTreeSet::new();
-    let mut todo: Vec<&str> = eqs
+    // The names some definition gives other than as an array written out.
+    let computed: BTreeSet<&str> = eqs
+        .iter()
+        .zip(&values)
+        .filter(|(_, v)| v["rhs"]["op"] != "const")
+        .filter_map(|(e, _)| e.defines.as_deref())
+        .collect();
+    let mut positions = Positions::new(doc);
+    let mut read: Vec<bool> = vec![false; eqs.len()];
+    let mut known = BTreeMap::new();
+    // What an `ic` equation or a build-time position reaches keeps its
+    // definitions.
+    let mut protected: BTreeSet<String> = BTreeSet::new();
+    let mut todo: Vec<String> = eqs
         .iter()
         .filter(|e| e.is_ic)
-        .flat_map(|e| e.reads.iter().map(String::as_str))
+        .flat_map(|e| e.reads.iter().cloned())
         .collect();
-    while let Some(n) = todo.pop() {
-        if protected.insert(n) {
-            for e in by_name.get(n).into_iter().flatten() {
-                todo.extend(e.reads.iter().map(String::as_str));
+    loop {
+        while let Some(n) = todo.pop() {
+            if !protected.contains(&n) {
+                for e in by_name.get(n.as_str()).into_iter().flatten() {
+                    todo.extend(e.reads.iter().cloned());
+                }
+                protected.insert(n);
             }
         }
+        let out: BTreeSet<String> = eqs
+            .iter()
+            .filter(|e| !e.is_ic && e.defines.as_deref().is_none_or(|d| !params.contains(d)))
+            .flat_map(|e| e.reads.iter())
+            .filter(|s| defined.contains(s.as_str()) && !protected.contains(s.as_str()))
+            .cloned()
+            .collect();
+        if out.is_empty() {
+            return out;
+        }
+        // The equations the document keeps when it reads `out` as data: those
+        // that define no observed, and the definitions they reach. A position
+        // in a definition that goes with `out` holds nothing back.
+        let root = |e: &Equation| e.defines.as_deref().is_none_or(|d| !info.is_observed(d));
+        let mut reached: BTreeSet<&str> = BTreeSet::new();
+        let mut walk: Vec<&str> = eqs
+            .iter()
+            .filter(|e| root(e))
+            .flat_map(|e| e.reads.iter().map(String::as_str))
+            .collect();
+        while let Some(n) = walk.pop() {
+            if out.contains(n) || !reached.insert(n) {
+                continue;
+            }
+            for e in by_name.get(n).into_iter().flatten() {
+                walk.extend(e.reads.iter().map(String::as_str));
+            }
+        }
+        for (i, e) in eqs.iter().enumerate() {
+            let kept = root(e) || e.defines.as_deref().is_some_and(|d| reached.contains(d));
+            if !kept || std::mem::replace(&mut read[i], true) {
+                continue;
+            }
+            for p in positions.of(values[i]) {
+                let mut names = p.names.iter();
+                let held = match p.kind {
+                    Kind::Envelope | Kind::Key => true,
+                    Kind::Gated => !names.any(|n| varies(info, &by_name, n, &mut known)),
+                    Kind::Subscript => false,
+                };
+                if !held {
+                    continue;
+                }
+                for n in p.names {
+                    if p.kind == Kind::Envelope && computed.contains(n.as_str()) {
+                        todo.extend(readers(&eqs, params, &n));
+                    }
+                    if by_name.contains_key(n.as_str()) {
+                        todo.push(n);
+                    }
+                }
+            }
+        }
+        todo.retain(|n| !protected.contains(n));
+        if todo.is_empty() {
+            return out;
+        }
     }
-    eqs.iter()
-        .filter(|e| !e.is_ic && e.defines.as_deref().is_none_or(|d| !params.contains(d)))
-        .flat_map(|e| e.reads.iter())
-        .filter(|s| defined.contains(s.as_str()) && !protected.contains(s.as_str()))
-        .cloned()
-        .collect()
 }
 
 /// A derivative document's intermediates (`<scope>._du_<observed>_<k>`,
@@ -584,7 +722,7 @@ pub fn apply(
         if let Some(rhs) = d.derivative_rhs {
             no_kept_derivative(&doc, rhs, &params)?;
         }
-        let f = frontier(&doc, &params);
+        let f = frontier(info, &doc, &params);
         if !f.is_empty() {
             parsed.push((i, doc, f));
         }

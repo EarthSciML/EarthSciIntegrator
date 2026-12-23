@@ -430,3 +430,34 @@ fn an_observed_of_time_varying_data_is_not_kept() {
         );
     }
 }
+
+/// D280: an observed of parameters that a document reads as build-time data
+/// (an overlap envelope factor through two operator references, a join key,
+/// a subscript under a join) keeps its definitions there, with what they
+/// read and, for a computed envelope factor, the observeds that read it. It
+/// is still kept for the document that reads it as a value.
+#[test]
+fn build_time_reads_keep_their_definitions() {
+    let model = derivatives_fixture("build_time.esm");
+    let runs = both(
+        "build_time",
+        &model,
+        &derivatives_fixture("build_time.run.json"),
+    );
+    assert_eq!(runs[0].0, json!(["Grid.rate", "Grid.raw"]));
+    assert_eq!(runs[1].0, Value::Null);
+    let derived = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("kept_observeds_runtime/build_time_true/plan/derived");
+    let (fed, defined) = kept_reads(&derived.join("du.rhs.esm"));
+    assert_eq!(fed, ["Grid.rate"]);
+    for n in ["raw", "px", "py", "west", "south", "east", "north", "area"] {
+        assert!(defined.contains(&format!("Grid.{n}")), "{n}: {defined:?}");
+    }
+    let (fed, defined) = kept_reads(&derived.join("dv.rhs.esm"));
+    assert_eq!(fed, ["Grid.rate", "Grid.raw"]);
+    for n in ["key_src", "key_tgt", "pos"] {
+        assert!(defined.contains(&format!("Grid.{n}")), "{n}: {defined:?}");
+    }
+    assert_eq!(runs[0].1.outputs, runs[1].1.outputs);
+    assert!(runs[0].1.outputs.len() > 1);
+}

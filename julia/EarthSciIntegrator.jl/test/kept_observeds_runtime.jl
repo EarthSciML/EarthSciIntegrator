@@ -633,3 +633,39 @@ end
         MP.check_parameter_scopes!(checks)
     end
 end
+
+# D280: an observed of parameters that a document reads as build-time data (an
+# overlap envelope factor through two operator references, a join key, a
+# subscript under a join) keeps its definitions there, with what they read
+# and, for a computed envelope factor, the observeds that read it. It is still
+# kept for the document that reads it as a value. The Rust counterpart is
+# `build_time_reads_keep_their_definitions`.
+@testset "build-time reads keep their definitions (D280)" begin
+    MP = EarthSciIntegrator
+    fx = joinpath(PFIX, "kept_observeds")
+    cfg = JSON.parsefile(joinpath(fx, "build_time.run.json"))
+    runs = map((true, false)) do on
+        dir = mktempdir()
+        cp(joinpath(fx, "build_time.esm"), joinpath(dir, "build_time.esm"))
+        cfg["passes"] = Dict("kept_observeds" => on)
+        write(joinpath(dir, "case.run.json"), JSON.json(cfg))
+        out = joinpath(dir, "plan")
+        MP.write_plan(MP.plan(joinpath(dir, "case.run.json")), out)
+        run, _ = MP.build_plan_run(out)
+        MP.forward!(run)
+        @test run.retcode == "Success"
+        (get(JSON.parsefile(joinpath(out, "plan.json")), "kept", nothing), run, joinpath(out, "derived"))
+    end
+    @test runs[1][1] == ["Grid.rate", "Grid.raw"] && runs[2][1] === nothing
+    kind(doc, n) = JSON.parsefile(joinpath(runs[1][3], doc))["models"]["Grid"]["variables"][n]["type"]
+    for n in ("raw", "px", "py", "west", "south", "east", "north", "area")
+        @test kind("du.rhs.esm", n) == "unknown"
+    end
+    @test kind("du.rhs.esm", "rate") == "parameter"
+    for n in ("key_src", "key_tgt", "pos")
+        @test kind("dv.rhs.esm", n) == "unknown"
+    end
+    @test kind("dv.rhs.esm", "raw") == "parameter"
+    @test runs[1][2].outputs == runs[2][2].outputs
+    @test length(runs[1][2].outputs) > 1
+end

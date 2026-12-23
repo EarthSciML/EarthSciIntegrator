@@ -206,30 +206,122 @@ function _kept_component(models, path)
     return c
 end
 
-"""The frontier of `doc` (§6.12): the parameter observeds it reads outside their own definitions, not reached from an `ic` equation."""
-function kept_frontier(doc, params::Set{String})
+"""Every equation of `doc` as JSON, in the order [`_kept_equations`](@ref) lists them."""
+function _kept_equation_values(doc)
+    out = Any[]
+    function walk(c)
+        append!(out, get(c, "equations", Any[]))
+        foreach(walk, values(get(c, "subsystems", Dict{String, Any}())))
+        return nothing
+    end
+    foreach(walk, values(get(doc, "models", Dict{String, Any}())))
+    return out
+end
+
+"""
+Whether the build of a document cannot know the value of `n` as a subscript
+(§6.12): `t`, a state, a data-fed parameter, a scalar parameter (a run may
+set it), an observed the document does not define, or a name whose
+definitions there (`by_name`) read one.
+"""
+function _build_varies(m::PlanModel, by_name, n::String, memo::Dict{String, Bool})
+    haskey(memo, n) && return memo[n]
+    memo[n] = false
+    flat = m.flat
+    return memo[n] = if haskey(by_name, n)
+        any(r -> _build_varies(m, by_name, r, memo), Iterators.flatten(e.reads for e in by_name[n]))
+    elseif haskey(flat.parameters, n)
+        s = flat.parameters[n].shape
+        haskey(m.forcing, n) || s === nothing || isempty(s)
+    else
+        n == "t" || haskey(flat.state_variables, n) || haskey(flat.observed_variables, n)
+    end
+end
+
+"""Add to `out` those of `params` whose definitions in `eqs` read `n`, directly or through one another."""
+function _param_readers!(out, eqs, params, n::String)
+    seen = Set{String}()
+    stack = [n]
+    while !isempty(stack)
+        n = pop!(stack)
+        for e in eqs
+            (e.defines !== nothing && e.defines in params && n in e.reads && !(e.defines in seen)) || continue
+            push!(seen, e.defines)
+            push!(stack, e.defines)
+        end
+    end
+    return union!(out, seen)
+end
+
+"""
+The frontier of `doc` (§6.12): the observeds `params` it reads outside their
+own definitions, reached, through the definitions it holds, neither from an
+`ic` equation nor from a build-time position (D280,
+[`BuildTimePositions`](@ref)) of an equation it keeps, nor from one of
+`params` that reads a computed envelope factor at such a position.
+"""
+function kept_frontier(m::PlanModel, doc, params::Set{String})
     eqs = _kept_equations(doc)
+    eq_values = _kept_equation_values(doc)
     defined = Set{String}(e.defines for e in eqs if e.defines !== nothing && e.defines in params)
     by_name = Dict{String, Vector{_KeptEquation}}()
     for e in eqs
         e.defines === nothing || push!(get!(by_name, e.defines, _KeptEquation[]), e)
     end
-    protected = Set{String}()
-    stack = String[s for e in eqs if e.is_ic for s in e.reads]
-    while !isempty(stack)
-        n = pop!(stack)
-        n in protected && continue
-        push!(protected, n)
-        for e in get(by_name, n, _KeptEquation[])
-            append!(stack, collect(e.reads))
+    # The names reached from `roots` through the definitions, not past `stop`.
+    function reach!(seen, roots, stop = ())
+        stack = collect(String, roots)
+        while !isempty(stack)
+            n = pop!(stack)
+            (n in stop || n in seen) && continue
+            push!(seen, n)
+            for e in get(by_name, n, _KeptEquation[])
+                append!(stack, e.reads)
+            end
         end
+        return seen
     end
+    # The names some definition gives other than as an array written out.
+    computed = Set{String}(
+        e.defines for (e, v) in zip(eqs, eq_values)
+            if e.defines !== nothing && !(v["rhs"] isa AbstractDict && get(v["rhs"], "op", nothing) == "const")
+    )
+    positions = BuildTimePositions(doc)
+    done = falses(length(eqs))
+    known = Dict{String, Bool}()
+    # What an `ic` equation or a build-time position reaches keeps its
+    # definitions.
+    protected = reach!(Set{String}(), (s for e in eqs if e.is_ic for s in e.reads))
+    isroot(e) = e.defines === nothing || !haskey(m.flat.observed_variables, e.defines)
     out = Set{String}()
-    for e in eqs
-        (e.is_ic || (e.defines !== nothing && e.defines in params)) && continue
-        for s in e.reads
-            s in defined && !(s in protected) && push!(out, s)
+    while true
+        empty!(out)
+        for e in eqs
+            (e.is_ic || (e.defines !== nothing && e.defines in params)) && continue
+            for s in e.reads
+                s in defined && !(s in protected) && push!(out, s)
+            end
         end
+        isempty(out) && break
+        # The equations the document keeps when it reads `out` as data: those
+        # that define no observed, and the definitions they reach. A position
+        # in a definition that goes with `out` holds nothing back.
+        reached = reach!(Set{String}(), (s for e in eqs if isroot(e) for s in e.reads), out)
+        seeds = Set{String}()
+        for (i, e) in enumerate(eqs)
+            (done[i] || !(isroot(e) || e.defines in reached)) && continue
+            done[i] = true
+            for (kind, names) in build_time_positions(positions, eq_values[i])
+                kind === :subscript && continue
+                kind === :gated && any(n -> _build_varies(m, by_name, n, known), names) && continue
+                union!(seeds, (n for n in names if haskey(by_name, n)))
+                kind === :envelope || continue
+                foreach(n -> n in computed && _param_readers!(seeds, eqs, params, n), names)
+            end
+        end
+        setdiff!(seeds, protected)
+        isempty(seeds) && break
+        reach!(protected, seeds)
     end
     return out
 end
@@ -358,7 +450,7 @@ function keep_observeds!(b::DiffBackend, ctx, derived::AbstractDict, schedule, s
     for (path, kind, get_doc, set_doc) in docs
         doc = JSON.parse(get_doc().bytes)
         kind in KEPT_DERIVATIVE && kept_no_derivative(doc, b.ops[derived[path]["operator"]].sv.variables, params)
-        f = kept_frontier(doc, params)
+        f = kept_frontier(m, doc, params)
         isempty(f) || push!(parsed, (path, doc, f, set_doc))
     end
     isempty(parsed) && return nothing

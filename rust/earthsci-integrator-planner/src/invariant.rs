@@ -281,7 +281,7 @@ pub fn apply(
             continue;
         }
         let doc: Value = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
-        let f = frontier(&doc, candidates);
+        let f = frontier(info, &doc, candidates);
         if !f.is_empty() {
             parsed.push((i, doc, f));
         }
