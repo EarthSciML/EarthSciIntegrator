@@ -237,6 +237,29 @@ end
         end
     end
 
+    # A mixed read falls back to a whole sample when the own-cell read
+    # has fewer axes than the output.
+    mixed = deepcopy(reader)
+    mixed["index_sets"]["bin"] = Dict("kind" => "interval", "size" => 2)
+    z = mixed["models"]["Z"]
+    z["variables"]["x"] = merge(state, Dict("shape" => ["cell", "bin"]))
+    z["equations"][1]["rhs"] = Dict(
+        "op" => "faq", "args" => [], "output_idx" => ["i", "j"],
+        "ranges" => Dict("i" => Dict("from" => "cell"), "j" => Dict("from" => "bin")),
+        "expr" => Dict("op" => "-", "args" => [
+            Dict("op" => "index", "args" => ["Z.h", "i"]),
+            Dict("op" => "index", "args" => Any["Z.h", 1]),
+        ])
+    )
+    md = SG.build_plan_document("mixed.esm", "reader", (0.0, 1.0); builds = SG.PassBuilds(), json = JSON.json(mixed))
+    mh = SG.HeldInputs(["Z.h"], F, nothing, SG.EpochSetRef(), nothing, nothing)
+    m = SG.with_held(SG.bind_document(md, SG.canonical_layout(md; skip = ["Z.h"]), String[], "reader"), mh, "reader")
+    in_group(1) do
+        @test SG.group_cell_program(F.observeds) !== nothing
+        @test SG.group_cell_program(m) === nothing
+        @test SG.held_values(mh, u, p, 0.0) == [u]
+    end
+
     # A scalar held output requires whole-domain sampling, even though the
     # switching document still writes only the group's cell.
     whole = deepcopy(doc)
