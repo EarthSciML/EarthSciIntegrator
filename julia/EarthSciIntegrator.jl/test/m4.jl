@@ -180,6 +180,21 @@ end
     check_dot_product(case, run, Dict("rtol" => 1.0e-12), grad)
     check_replay(case, run, Dict())
     check_fd_gradient(case, run, Dict("rtol" => 1.0e-6, "epsilons" => [1.0e-4, 1.0e-5, 1.0e-6]), grad)
+    # Every entry outside wrt is NaN, scalar and gridded alike (spec/adjoint.md
+    # §6.1): the field held but not in wrt, and k0.
+    adj2 = Dict{String, Any}("functional" => rc["adjoint"]["functional"], "wrt" => ["u0", "params:Mini.e0"])
+    run2 = forward!(
+        build_run(
+            Dict{String, Any}(
+                "esm_integrator" => pp.plan["esm_integrator"], "schedule" => pp.plan["schedule"],
+                "step" => pp.plan["step"], "adjoint" => adj2
+            ); tspan = pp.prob.tspan, prob = pp.prob
+        )
+    )
+    _, _, p̄2 = gradient(run2)
+    @test run2.wrt_p == [ke0]
+    @test all(i -> i == ke0 ? isfinite(p̄2[i]) : isnan(p̄2[i]), eachindex(p̄2))
+    @test isapprox(p̄2[ke0], p̄[ke0]; rtol = 1.0e-12)
 end
 
 # A gridded field on a toy (planner fixture field_source): u_i' = -k u_i +

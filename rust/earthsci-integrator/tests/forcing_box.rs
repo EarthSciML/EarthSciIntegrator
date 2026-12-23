@@ -115,8 +115,9 @@ fn write_compare(work: &Path, name: &str, r: &Ran) {
     let doc = json!({
         "J": r.g.functional,
         "u0": r.g.u0,
-        "p": r.spec.problem.param_names.iter().zip(&r.g.p)
-            .map(|(n, v)| (n.clone(), Value::from(*v)))
+        "p": r.spec.problem.param_names.iter().zip(&r.g.p).zip(&r.spec.wrt_p)
+            .filter(|(_, &w)| w)
+            .map(|((n, v), _)| (n.clone(), Value::from(*v)))
             .collect::<serde_json::Map<_, _>>(),
         "forcing": r.g.forcing.iter().map(|(n, recs)| {
             (n.clone(), Value::from(recs.iter().map(|(t, v)| json!({"t": t, "values": v})).collect::<Vec<_>>()))

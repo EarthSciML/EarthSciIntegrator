@@ -166,7 +166,7 @@ const FORCING_TSPAN = [81000, 91800]   # 22:30 to 01:30: records partly used at 
         if !isempty(cmp)
             J, ū0, p̄, F̄ = grad
             out = Dict(
-                "J" => J, "u0" => ū0, "p" => Dict(zip(run.prob.pnames, p̄)),
+                "J" => J, "u0" => ū0, "p" => Dict(run.prob.pnames[i] => p̄[i] for i in run.wrt_p),
                 "forcing" => Dict(n => [Dict("t" => t, "values" => v) for (t, v) in recs] for (n, recs) in F̄)
             )
             mkpath(cmp)
@@ -258,7 +258,7 @@ const FORCING_TSPAN = [81000, 91800]   # 22:30 to 01:30: records partly used at 
         if !isempty(cmp)
             J, ū0, p̄, _ = grad
             doc = Dict(
-                "J" => J, "u0" => ū0, "p" => Dict(zip(run.prob.pnames, p̄)),
+                "J" => J, "u0" => ū0, "p" => Dict(run.prob.pnames[i] => p̄[i] for i in run.wrt_p),
                 "forcing" => Dict(n => [Dict("t" => t, "values" => v) for (t, v) in recs] for (n, recs) in F̄)
             )
             mkpath(cmp)
@@ -308,7 +308,7 @@ const FORCING_TSPAN = [81000, 91800]   # 22:30 to 01:30: records partly used at 
         cmp = get(ENV, "FORCING_COMPARE_DIR", "")
         if !isempty(cmp)
             doc = Dict(
-                "J" => J, "u0" => ū0, "p" => Dict(zip(pn, p̄)),
+                "J" => J, "u0" => ū0, "p" => Dict(pn[i] => p̄[i] for i in run.wrt_p),
                 "forcing" => Dict(n => [Dict("t" => t, "values" => v) for (t, v) in recs] for (n, recs) in F̄)
             )
             mkpath(cmp)
@@ -350,7 +350,7 @@ const FORCING_TSPAN = [81000, 91800]   # 22:30 to 01:30: records partly used at 
         cmp = get(ENV, "FORCING_COMPARE_DIR", "")
         if !isempty(cmp)
             out = Dict(
-                "J" => J, "u0" => ū0, "p" => Dict(zip(run.prob.pnames, p̄)),
+                "J" => J, "u0" => ū0, "p" => Dict(run.prob.pnames[i] => p̄[i] for i in run.wrt_p),
                 "forcing" => Dict(n => [Dict("t" => t, "values" => v) for (t, v) in recs] for (n, recs) in F̄)
             )
             mkpath(cmp)
@@ -428,7 +428,7 @@ const FORCING_TSPAN = [81000, 91800]   # 22:30 to 01:30: records partly used at 
         cmp = get(ENV, "FORCING_COMPARE_DIR", "")
         if !isempty(cmp)
             out = Dict(
-                "J" => J, "u0" => ū0, "p" => Dict(zip(run.prob.pnames, p̄)),
+                "J" => J, "u0" => ū0, "p" => Dict(run.prob.pnames[i] => p̄[i] for i in run.wrt_p),
                 "forcing" => Dict(n => [Dict("t" => t, "values" => v) for (t, v) in rs] for (n, rs) in F̄)
             )
             mkpath(cmp)

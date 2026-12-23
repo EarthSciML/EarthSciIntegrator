@@ -144,8 +144,9 @@ fn compare_doc(spec: &RunSpec<f64>, g: &earthsci_integrator::adjoint::Gradient) 
     serde_json::json!({
         "J": g.functional,
         "u0": g.u0,
-        "p": spec.problem.param_names.iter().zip(&g.p)
-            .map(|(n, v)| (n.clone(), Value::from(*v)))
+        "p": spec.problem.param_names.iter().zip(&g.p).zip(&spec.wrt_p)
+            .filter(|(_, &w)| w)
+            .map(|((n, v), _)| (n.clone(), Value::from(*v)))
             .collect::<serde_json::Map<_, _>>(),
         "forcing": g.forcing.iter().map(|(n, recs)| {
             (n.clone(), Value::from(recs.iter().map(|(t, v)| serde_json::json!({"t": t, "values": v})).collect::<Vec<_>>()))

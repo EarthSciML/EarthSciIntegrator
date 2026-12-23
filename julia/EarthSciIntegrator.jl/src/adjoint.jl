@@ -126,11 +126,8 @@ end
 
 The discrete adjoint gradient of the run's functional on the frozen tape
 (spec/adjoint.md §2.2): `ū₀ = λ(t₀)` (§6.2) and `p̄` over every parameter,
-with bind_dt-bound parameters set to zero (§5.8). An entry of `p̄` is NaN
-when some leaf's operators do not provide the parameter calls its adjoint
-needs (planned operators at M2, operator-interface.md §8.3); [`build_run`](@ref)
-refuses such a run when `wrt` names a parameter, so only entries outside
-`wrt` can be NaN. Needs [`forward!`](@ref) first. Point terms are added on reaching their output times (§2.1).
+with NaN for every parameter `wrt` does not match, bind_dt-bound ones
+included (§6.1, §5.8). Needs [`forward!`](@ref) first. Point terms are added on reaching their output times (§2.1).
 """
 function gradient(run::Run)
     return task_local_storage(:esi_profile_layout, nothing) do
@@ -172,8 +169,12 @@ function _gradient(run::Run)
     finally
         A === nothing || (A.F.adjoint = nothing)
     end
-    for i in run.bound_params
-        p̄[i] = 0.0
+    # A parameter `wrt` does not match, bind_dt-bound ones included, has the
+    # entry NaN (spec/adjoint.md §6.1).
+    inwrt = falses(P)
+    inwrt[run.wrt_p] .= true
+    for i in 1:P
+        inwrt[i] || (p̄[i] = NaN)
     end
     J = functional_value(run, run.u, run.outputs)
     A === nothing && return J, λ, p̄

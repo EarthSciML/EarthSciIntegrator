@@ -527,6 +527,7 @@ A gradient with respect to a parameter also needs the term operators' parameter 
 - $\bar p$ accumulates every term above that names $f_p$, $g_p$, a map's $\partial M/\partial p$ or $\nabla_p \varphi$, and the initial condition's term of §6.2.
 - Scalar parameters reduce over shards and ranks in the fixed order of §6.4.
 - Inactive parameters (planner classification, decisions §1.1) are never accumulated.
+- **Parameters outside `wrt`.** The gradient holds an entry for every parameter, scalar and gridded alike (a gridded field has one entry per cell). The entry of a parameter that `wrt` does not match is NaN in both runtimes, even where the reverse pass could have computed a value for it, so that a value nobody asked for is never read as a derivative. A parameter bound by `bind_dt` is never matched (§5.8: a name is refused, a pattern skips it), so its entry is NaN too. Result files list only the entries of `wrt` (spec/toy-problems.md §3), and a check that weights the gradient by a direction (§7.2) sums over the entries of `wrt` only.
 
 ### 6.2 Initial state
 

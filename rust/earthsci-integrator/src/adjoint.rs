@@ -25,7 +25,8 @@ pub struct Gradient {
     pub functional: f64,
     /// `∂J/∂u0` (all zero unless `u0` is in `wrt`).
     pub u0: Vec<f64>,
-    /// `∂J/∂p` (zero for parameters not in `wrt`).
+    /// `∂J/∂p`, NaN for parameters `wrt` does not match (spec/adjoint.md
+    /// §6.1).
     pub p: Vec<f64>,
     /// The gradients with respect to the data-fed parameters of `wrt`'s
     /// `forcing:` entries (spec/adjoint.md §6.3, D283), per provider
@@ -259,7 +260,7 @@ impl<T: Scalar> RunSpec<T> {
         let pg = pbar
             .iter()
             .zip(&self.wrt_p)
-            .map(|(&g, &w)| if w { g } else { 0.0 })
+            .map(|(&g, &w)| if w { g } else { f64::NAN })
             .collect();
         Ok(Gradient {
             functional,
