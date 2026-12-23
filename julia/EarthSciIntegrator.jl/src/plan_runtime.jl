@@ -474,7 +474,8 @@ struct PlanDocument
     lock::ReentrantLock
     # A held operator's document (spec/plan.md §5.4.1, D165): per held
     # observed, the slots of its state, and the held inputs whose values
-    # [`evaluate`](@ref) writes there; `nothing` otherwise.
+    # [`evaluate`](@ref) writes there, and whether group samples exclude this
+    # document (D288). `nothing` for a document without a binding.
     held::Any
     # A reader of handed-on values (spec/plan.md §6.14, D262): per handed
     # state, its span, the position of its value among the span's
@@ -555,12 +556,9 @@ mutable struct HeldInputs
     initial::Union{Nothing, Vector{Vector{Float64}}}
     split::Union{Nothing, SplitSamples}
     readers::Vector{Tuple{PlanDocument, Vector{Vector{Int}}}}
-    # The held slots of the documents no leaf's method evaluates (D288): a
-    # group's sample does not cover what they read.
-    unread::Vector{Vector{Vector{Int}}}
 end
 HeldInputs(names, values, forcing, fs, initial, split) =
-    HeldInputs(names, values, forcing, fs, initial, split, Tuple{PlanDocument, Vector{Vector{Int}}}[], Vector{Vector{Int}}[])
+    HeldInputs(names, values, forcing, fs, initial, split, Tuple{PlanDocument, Vector{Vector{Int}}}[])
 
 """Run a leaf invocation with its own held inputs, restoring any enclosing scope."""
 with_held_inputs(f) = task_local_storage(f, :esi_held_inputs, IdDict{HeldInputs, Vector{Vector{Float64}}}())
@@ -585,10 +583,9 @@ function with_held(d::PlanDocument, h::HeldInputs, opname; names = h.names, eval
             throw(ConfigError("operator '$opname': $(basename(d.path)) lays out its held state $o other than its program"))
         collect(r)
     end
-    if any(!isempty, slots)
-        evaluated ? push!(h.readers, (d, slots)) : push!(h.unread, slots)
-    end
-    return _with(d; held = (slots, h))
+    reads = any(!isempty, slots)
+    reads && evaluated && push!(h.readers, (d, slots))
+    return _with(d; held = (slots, h, reads && !evaluated))
 end
 
 """The [`DocSlots`](@ref) of program `prog`."""
@@ -1083,13 +1080,13 @@ function evaluate(f, d::PlanDocument, u, p, t, fs = nothing, shifts = (); at_cel
         end
         if d.held !== nothing
             # §5.4.1: the held states from the values held at the step's start.
-            slots, h = d.held
+            slots, h, unread = d.held
             vals = current_held(h)
             vals === nothing &&
                 error("$(basename(d.path)): its held inputs were not evaluated at the start of a step (spec/plan.md §5.4.1)")
             # Group samples can be compact even for a whole-domain reader.
             sample = vals === h.initial ? nothing : group_held(h)
-            sample !== nothing && any(s -> s === slots, h.unread) &&
+            sample !== nothing && unread &&
                 error("$(basename(d.path)): evaluated in a group, though its leaf's method was taken not to evaluate it (spec/methods.md §18.5)")
             if sample !== nothing && cell_slots === nothing
                 _fill_group_held!(U, sample, slots, vals)

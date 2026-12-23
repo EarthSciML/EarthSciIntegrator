@@ -605,11 +605,13 @@ struct GroupCells
     # task at a time, so it reads this without the shared lock, which groups
     # on threads (D239) would otherwise take at every evaluation.
     memo::IdDict{Any, Union{Nothing, GroupCellProgram}}
+    # Whole-domain evaluations already reported by this group, by document path.
+    reported::Dict{String, String}
     # How the group samples each held-input set (`group_held`).
     held::IdDict{HeldInputs, Union{Nothing, GroupHeld}}
 end
 GroupCells(programs::CellPrograms, cells::Matrix{Int32}) = GroupCells(
-    programs, cells, IdDict{Any, Union{Nothing, GroupCellProgram}}(),
+    programs, cells, IdDict{Any, Union{Nothing, GroupCellProgram}}(), Dict{String, String}(),
     IdDict{HeldInputs, Union{Nothing, GroupHeld}}()
 )
 
@@ -673,7 +675,10 @@ time for each document of the subcycle (spec/methods.md §18.5, D288).
 function group_refusal(d::PlanDocument)
     gc = get(task_local_storage(), :esi_group_cells, nothing)
     gc === nothing && return nothing
-    cps = (gc::GroupCells).programs
+    reported = (gc::GroupCells).reported
+    cached = get(reported, d.path, nothing)
+    cached === nothing || return cached
+    cps = gc.programs
     name = _profile_name(d.path)
     reason, first_time = lock(cps.lock) do
         why = get(cps.refusals, d.pool, "its values are used beyond the group's cells, or a document used with it has no evaluation there")
@@ -682,6 +687,7 @@ function group_refusal(d::PlanDocument)
         why, !seen
     end
     first_time && @warn "$name is evaluated over the whole domain in every group of a subcycle over $(join(cps.sets, ", ")): $reason"
+    reported[d.path] = reason
     return reason
 end
 

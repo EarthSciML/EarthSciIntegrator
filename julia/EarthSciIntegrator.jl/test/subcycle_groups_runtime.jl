@@ -406,6 +406,26 @@ end
     end
 end
 
+@testset "held readers across a schedule (D288)" begin
+    leaves = Any[
+        Dict("leaf" => "zero", "alg" => "Theta", "theta" => 0),
+        Dict("leaf" => "shared", "alg" => "Theta", "theta" => 0.5),
+        Dict("leaf" => "shared", "alg" => "ForwardEuler"),
+        Dict("leaf" => ["slow", "fast"], "alg" => "IMEXEuler",
+            "imex" => Dict("explicit" => ["slow"], "implicit" => ["fast"]))
+    ]
+    root = SG.build_snode(Dict("sequence" => leaves), "root", "/schedule", false)
+    docs = SG.evaluated_documents(root)
+    @test docs.jacobian == Set(["shared", "fast"])
+    @test isempty(docs.time)
+
+    at(x) = Dict("op" => "index", "args" => Any[x, "i"])
+    rate = Dict("op" => "*", "args" => Any["t", Dict("op" => "*", "args" => Any[at("H"), at("x")])])
+    pp = SG.plan_problem(_sg_next_cell(; rate, alg = "ROS2"))
+    op = only(SG.values_of_held(pp.prob))
+    @test any(d.path == op.time.path for (d, _) in op.held.readers)
+end
+
 @testset "a document the leaf's method never evaluates is not a reader (D288)" begin
     index(x, i) = Dict("op" => "index", "args" => Any[x, i])
     """Replace each `H[i]` below `x` by `H[min(i + 1, 4)]`; the number replaced."""
@@ -444,12 +464,30 @@ end
         @test run.retcode == "Success"
         docs = SG.profile_report()["documents"]
         SG.profile_reset!()
-        return only(SG.values_of_held(pp.prob)).held, docs, _sg_values(run, pp, "Box.x")
+        op = only(SG.values_of_held(pp.prob))
+        if alg == "ForwardEuler"
+            scope = SG.GroupCells(SG.CellPrograms(["cell"]), reshape(Int32[2], 1, 1))
+            task_local_storage(:esi_group_cells, scope) do
+                SG.with_held_inputs() do
+                    vals = SG.held_values(op.held, run.u0, pp.prob.p, 0.0)
+                    @test length(only(vals)) == 1
+                    task_local_storage(:esi_held_inputs)[op.held] = vals
+                    @test_logs (:warn, r"relax.jacobian") begin
+                        @test_throws "taken not to evaluate it" SG.evaluate(identity, op.jac, run.u0, pp.prob.p, 0.0)
+                    end
+                    # A repeat uses the group's reason without consulting shared state.
+                    empty!(scope.programs.reported)
+                    @test SG.group_refusal(op.jac) == scope.reported[op.jac.path]
+                    @test isempty(scope.programs.reported)
+                end
+            end
+        end
+        return op, docs, _sg_values(run, pp, "Box.x")
     end
     inside(docs) = [d["document"] for d in docs if haskey(d, "in_groups")]
-    held, docs, x = @test_logs min_level = Base.CoreLogging.Warn profiled("ForwardEuler"; shift = true)
-    @test [basename(d.path) for (d, _) in held.readers] == ["relax.rhs.esm"]
-    @test length(held.unread) == 1
+    op, docs, x = @test_logs min_level = Base.CoreLogging.Warn profiled("ForwardEuler"; shift = true)
+    @test [basename(d.path) for (d, _) in op.held.readers] == ["relax.rhs.esm"]
+    @test last(op.jac.held)
     @test isempty(inside(docs))
     @test any(d -> d["document"] == "relax.held" && d["at"] == "cells", docs)
     @test !any(d -> d["document"] == "relax.jacobian", docs)
@@ -462,11 +500,11 @@ end
     # A method that evaluates the Jacobian (ROS2, which takes a wrong one
     # without iterating on it) reads what it reads, and each
     # document evaluated over the whole domain in a group is reported.
-    held, docs, _ = profiled("ROS2"; shift = false)
-    @test Set(basename(d.path) for (d, _) in held.readers) == Set(["relax.rhs.esm", "relax.jacobian.esm"])
-    @test isempty(held.unread)
+    op, docs, _ = profiled("ROS2"; shift = false)
+    @test Set(basename(d.path) for (d, _) in op.held.readers) == Set(["relax.rhs.esm", "relax.jacobian.esm"])
+    @test !last(op.jac.held)
     @test isempty(inside(docs))
-    held, docs, _ = @test_logs (:warn, r"relax.jacobian is evaluated over the whole domain in every group") match_mode = :any min_level =
+    op, docs, _ = @test_logs (:warn, r"relax.jacobian is evaluated over the whole domain in every group") match_mode = :any min_level =
         Base.CoreLogging.Warn profiled("ROS2"; shift = true)
     @test "relax.jacobian" in inside(docs)
     row = only(d for d in docs if d["document"] == "relax.jacobian" && d["at"] == "domain")
