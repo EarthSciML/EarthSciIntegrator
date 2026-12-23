@@ -193,7 +193,7 @@ function solve_invariants!(b::DiffBackend, ctx, derived::AbstractDict, schedule,
         parsed = Any[]
         for (path, get_doc, set_doc) in docs
             doc = JSON.parse(get_doc().bytes)
-            f = kept_frontier(doc, candidates)
+            f = kept_frontier(m, doc, candidates)
             isempty(f) || push!(parsed, (path, doc, f, set_doc))
         end
         isempty(parsed) && continue

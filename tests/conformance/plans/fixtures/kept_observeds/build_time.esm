@@ -1,0 +1,977 @@
+{
+  "esm": "2.4.0",
+  "metadata": {
+    "name": "kept_observeds_build_time",
+    "description": "Planner fixture of the kept observeds at build-time positions (spec/plan.md §6.12, D280). Every observed of Grid but Grid.factor and Grid.next_strength is a parameter observed; the map sets Grid.strength, which Grid.factor reads. U.flux regrids U.source through two nested operator references whose body has an overlap join on Grid.px, …, Grid.north. V.flux gathers V.source at Grid.pos under a join on the key columns Grid.key_src and Grid.key_tgt."
+  },
+  "index_sets": {
+    "src": {
+      "kind": "interval",
+      "size": 6
+    },
+    "tgt": {
+      "kind": "interval",
+      "size": 3
+    },
+    "quad": {
+      "kind": "interval",
+      "size": 2
+    }
+  },
+  "models": {
+    "Grid": {
+      "variables": {
+        "scale": {
+          "type": "parameter",
+          "default": 1.0
+        },
+        "raw": {
+          "type": "unknown",
+          "shape": [
+            "src"
+          ]
+        },
+        "px": {
+          "type": "unknown",
+          "shape": [
+            "src"
+          ]
+        },
+        "py": {
+          "type": "unknown",
+          "shape": [
+            "src"
+          ]
+        },
+        "west": {
+          "type": "unknown",
+          "shape": [
+            "tgt"
+          ]
+        },
+        "south": {
+          "type": "unknown",
+          "shape": [
+            "tgt"
+          ]
+        },
+        "east": {
+          "type": "unknown",
+          "shape": [
+            "tgt"
+          ]
+        },
+        "north": {
+          "type": "unknown",
+          "shape": [
+            "tgt"
+          ]
+        },
+        "key_src": {
+          "type": "unknown",
+          "shape": [
+            "src"
+          ]
+        },
+        "key_tgt": {
+          "type": "unknown",
+          "shape": [
+            "tgt"
+          ]
+        },
+        "rate": {
+          "type": "unknown",
+          "shape": [
+            "tgt"
+          ]
+        },
+        "strength": {
+          "type": "parameter",
+          "default": 1.0
+        },
+        "factor": {
+          "type": "unknown"
+        },
+        "next_strength": {
+          "type": "unknown"
+        },
+        "pos": {
+          "type": "unknown",
+          "shape": [
+            "src"
+          ]
+        },
+        "area": {
+          "type": "unknown",
+          "shape": [
+            "src",
+            "tgt"
+          ]
+        }
+      },
+      "operators": {
+        "cell_weights": {
+          "params": [
+            "x",
+            "y",
+            "w",
+            "s",
+            "e",
+            "n"
+          ],
+          "body": {
+            "op": "faq",
+            "args": [
+              "x",
+              "y",
+              "w",
+              "s",
+              "e",
+              "n"
+            ],
+            "output_idx": [
+              "i",
+              "j"
+            ],
+            "ranges": {
+              "i": {
+                "from": "src"
+              },
+              "j": {
+                "from": "tgt"
+              }
+            },
+            "expr": {
+              "op": "faq",
+              "args": [
+                "x",
+                "w"
+              ],
+              "output_idx": [],
+              "ranges": {
+                "q": {
+                  "from": "quad"
+                }
+              },
+              "expr": {
+                "op": "*",
+                "args": [
+                  0.5,
+                  {
+                    "op": "+",
+                    "args": [
+                      1.0,
+                      {
+                        "op": "*",
+                        "args": [
+                          0.1,
+                          "q",
+                          {
+                            "op": "-",
+                            "args": [
+                              {
+                                "op": "index",
+                                "args": [
+                                  "x",
+                                  "i"
+                                ]
+                              },
+                              {
+                                "op": "index",
+                                "args": [
+                                  "w",
+                                  "j"
+                                ]
+                              }
+                            ]
+                          }
+                        ]
+                      }
+                    ]
+                  }
+                ]
+              },
+              "semiring": "sum_product"
+            },
+            "semiring": "sum_product",
+            "join": [
+              {
+                "overlap": {
+                  "src_env": [
+                    "x",
+                    "y"
+                  ],
+                  "tgt_env": [
+                    "w",
+                    "s",
+                    "e",
+                    "n"
+                  ],
+                  "eps": 1e-09
+                }
+              }
+            ]
+          }
+        }
+      },
+      "equations": [
+        {
+          "lhs": "raw",
+          "rhs": {
+            "op": "faq",
+            "args": [],
+            "output_idx": [
+              "i"
+            ],
+            "ranges": {
+              "i": {
+                "from": "src"
+              }
+            },
+            "expr": {
+              "op": "*",
+              "args": [
+                "scale",
+                {
+                  "op": "-",
+                  "args": [
+                    "i",
+                    0.5
+                  ]
+                }
+              ]
+            }
+          }
+        },
+        {
+          "lhs": "px",
+          "rhs": {
+            "op": "faq",
+            "args": [],
+            "output_idx": [
+              "i"
+            ],
+            "ranges": {
+              "i": {
+                "from": "src"
+              }
+            },
+            "expr": {
+              "op": "+",
+              "args": [
+                {
+                  "op": "index",
+                  "args": [
+                    "raw",
+                    "i"
+                  ]
+                },
+                0.0
+              ]
+            }
+          }
+        },
+        {
+          "lhs": "py",
+          "rhs": {
+            "op": "faq",
+            "args": [],
+            "output_idx": [
+              "i"
+            ],
+            "ranges": {
+              "i": {
+                "from": "src"
+              }
+            },
+            "expr": {
+              "op": "*",
+              "args": [
+                "scale",
+                0.5
+              ]
+            }
+          }
+        },
+        {
+          "lhs": "west",
+          "rhs": {
+            "op": "faq",
+            "args": [],
+            "output_idx": [
+              "j"
+            ],
+            "ranges": {
+              "j": {
+                "from": "tgt"
+              }
+            },
+            "expr": {
+              "op": "*",
+              "args": [
+                "scale",
+                {
+                  "op": "*",
+                  "args": [
+                    2,
+                    {
+                      "op": "-",
+                      "args": [
+                        "j",
+                        1
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        },
+        {
+          "lhs": "south",
+          "rhs": {
+            "op": "faq",
+            "args": [],
+            "output_idx": [
+              "j"
+            ],
+            "ranges": {
+              "j": {
+                "from": "tgt"
+              }
+            },
+            "expr": {
+              "op": "*",
+              "args": [
+                "scale",
+                0.0
+              ]
+            }
+          }
+        },
+        {
+          "lhs": "east",
+          "rhs": {
+            "op": "faq",
+            "args": [],
+            "output_idx": [
+              "j"
+            ],
+            "ranges": {
+              "j": {
+                "from": "tgt"
+              }
+            },
+            "expr": {
+              "op": "*",
+              "args": [
+                "scale",
+                {
+                  "op": "*",
+                  "args": [
+                    2,
+                    "j"
+                  ]
+                }
+              ]
+            }
+          }
+        },
+        {
+          "lhs": "north",
+          "rhs": {
+            "op": "faq",
+            "args": [],
+            "output_idx": [
+              "j"
+            ],
+            "ranges": {
+              "j": {
+                "from": "tgt"
+              }
+            },
+            "expr": {
+              "op": "*",
+              "args": [
+                "scale",
+                1.0
+              ]
+            }
+          }
+        },
+        {
+          "lhs": "key_src",
+          "rhs": {
+            "op": "faq",
+            "args": [],
+            "output_idx": [
+              "i"
+            ],
+            "ranges": {
+              "i": {
+                "from": "src"
+              }
+            },
+            "expr": {
+              "op": "ceil",
+              "args": [
+                {
+                  "op": "/",
+                  "args": [
+                    "i",
+                    2
+                  ]
+                }
+              ]
+            }
+          }
+        },
+        {
+          "lhs": "key_tgt",
+          "rhs": {
+            "op": "faq",
+            "args": [],
+            "output_idx": [
+              "j"
+            ],
+            "ranges": {
+              "j": {
+                "from": "tgt"
+              }
+            },
+            "expr": {
+              "op": "+",
+              "args": [
+                "j",
+                0
+              ]
+            }
+          }
+        },
+        {
+          "lhs": "rate",
+          "rhs": {
+            "op": "faq",
+            "args": [],
+            "output_idx": [
+              "j"
+            ],
+            "ranges": {
+              "j": {
+                "from": "tgt"
+              }
+            },
+            "expr": {
+              "op": "*",
+              "args": [
+                "scale",
+                {
+                  "op": "+",
+                  "args": [
+                    0.1,
+                    {
+                      "op": "*",
+                      "args": [
+                        0.05,
+                        "j"
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        },
+        {
+          "lhs": "factor",
+          "rhs": {
+            "op": "+",
+            "args": [
+              1.0,
+              {
+                "op": "*",
+                "args": [
+                  0.1,
+                  "strength"
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "lhs": "next_strength",
+          "rhs": {
+            "op": "+",
+            "args": [
+              1.0,
+              {
+                "op": "*",
+                "args": [
+                  0.1,
+                  {
+                    "op": "index",
+                    "args": [
+                      "U.u",
+                      1
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "lhs": "pos",
+          "rhs": {
+            "op": "const",
+            "args": [],
+            "value": [
+              1,
+              1,
+              2,
+              4,
+              5,
+              6
+            ]
+          }
+        },
+        {
+          "lhs": "area",
+          "rhs": {
+            "op": "apply_operator",
+            "args": [],
+            "name": "cell_weights",
+            "bindings": {
+              "x": "px",
+              "y": "py",
+              "w": "west",
+              "s": "south",
+              "e": "east",
+              "n": "north"
+            }
+          }
+        }
+      ]
+    },
+    "U": {
+      "variables": {
+        "u": {
+          "type": "unknown",
+          "shape": [
+            "tgt"
+          ],
+          "default": 1.0
+        },
+        "source": {
+          "type": "unknown",
+          "shape": [
+            "src"
+          ]
+        },
+        "flux": {
+          "type": "unknown",
+          "shape": [
+            "tgt"
+          ]
+        }
+      },
+      "operators": {
+        "gated_sum": {
+          "params": [
+            "a",
+            "f",
+            "x",
+            "y",
+            "w",
+            "s",
+            "e",
+            "n"
+          ],
+          "body": {
+            "op": "faq",
+            "args": [
+              "a",
+              "f",
+              "x",
+              "y",
+              "w",
+              "s",
+              "e",
+              "n"
+            ],
+            "output_idx": [
+              "j"
+            ],
+            "ranges": {
+              "i": {
+                "from": "src"
+              },
+              "j": {
+                "from": "tgt"
+              }
+            },
+            "expr": {
+              "op": "*",
+              "args": [
+                {
+                  "op": "index",
+                  "args": [
+                    "a",
+                    "i",
+                    "j"
+                  ]
+                },
+                {
+                  "op": "index",
+                  "args": [
+                    "f",
+                    "i"
+                  ]
+                }
+              ]
+            },
+            "semiring": "sum_product",
+            "join": [
+              {
+                "overlap": {
+                  "src_env": [
+                    "x",
+                    "y"
+                  ],
+                  "tgt_env": [
+                    "w",
+                    "s",
+                    "e",
+                    "n"
+                  ],
+                  "eps": 1e-09
+                }
+              }
+            ]
+          }
+        },
+        "regrid": {
+          "params": [
+            "area",
+            "field",
+            "at_px",
+            "at_py",
+            "at_west",
+            "at_south",
+            "at_east",
+            "at_north"
+          ],
+          "body": {
+            "op": "apply_operator",
+            "args": [],
+            "name": "gated_sum",
+            "bindings": {
+              "a": "area",
+              "f": "field",
+              "x": "at_px",
+              "y": "at_py",
+              "w": "at_west",
+              "s": "at_south",
+              "e": "at_east",
+              "n": "at_north"
+            }
+          }
+        }
+      },
+      "equations": [
+        {
+          "lhs": "source",
+          "rhs": {
+            "op": "faq",
+            "args": [],
+            "output_idx": [
+              "i"
+            ],
+            "ranges": {
+              "i": {
+                "from": "src"
+              }
+            },
+            "expr": {
+              "op": "*",
+              "args": [
+                {
+                  "op": "index",
+                  "args": [
+                    "Grid.raw",
+                    "i"
+                  ]
+                },
+                "Grid.factor"
+              ]
+            }
+          }
+        },
+        {
+          "lhs": "flux",
+          "rhs": {
+            "op": "apply_operator",
+            "args": [],
+            "name": "regrid",
+            "bindings": {
+              "area": "Grid.area",
+              "field": "source",
+              "at_px": "Grid.px",
+              "at_py": "Grid.py",
+              "at_west": "Grid.west",
+              "at_south": "Grid.south",
+              "at_east": "Grid.east",
+              "at_north": "Grid.north"
+            }
+          }
+        },
+        {
+          "lhs": {
+            "op": "faq",
+            "args": [],
+            "output_idx": [
+              "j"
+            ],
+            "ranges": {
+              "j": {
+                "from": "tgt"
+              }
+            },
+            "expr": {
+              "op": "D",
+              "args": [
+                {
+                  "op": "index",
+                  "args": [
+                    "u",
+                    "j"
+                  ]
+                }
+              ],
+              "wrt": "t"
+            }
+          },
+          "rhs": {
+            "op": "faq",
+            "args": [],
+            "output_idx": [
+              "j"
+            ],
+            "ranges": {
+              "j": {
+                "from": "tgt"
+              }
+            },
+            "expr": {
+              "op": "-",
+              "args": [
+                {
+                  "op": "index",
+                  "args": [
+                    "flux",
+                    "j"
+                  ]
+                },
+                {
+                  "op": "*",
+                  "args": [
+                    {
+                      "op": "index",
+                      "args": [
+                        "Grid.rate",
+                        "j"
+                      ]
+                    },
+                    {
+                      "op": "index",
+                      "args": [
+                        "u",
+                        "j"
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "V": {
+      "variables": {
+        "v": {
+          "type": "unknown",
+          "shape": [
+            "tgt"
+          ],
+          "default": 2.0
+        },
+        "source": {
+          "type": "unknown",
+          "shape": [
+            "src"
+          ]
+        },
+        "flux": {
+          "type": "unknown",
+          "shape": [
+            "tgt"
+          ]
+        }
+      },
+      "equations": [
+        {
+          "lhs": "source",
+          "rhs": {
+            "op": "faq",
+            "args": [],
+            "output_idx": [
+              "i"
+            ],
+            "ranges": {
+              "i": {
+                "from": "src"
+              }
+            },
+            "expr": {
+              "op": "*",
+              "args": [
+                {
+                  "op": "index",
+                  "args": [
+                    "Grid.raw",
+                    "i"
+                  ]
+                },
+                "Grid.factor"
+              ]
+            }
+          }
+        },
+        {
+          "lhs": "flux",
+          "rhs": {
+            "op": "faq",
+            "args": [
+              "source",
+              "Grid.pos",
+              "Grid.key_src",
+              "Grid.key_tgt"
+            ],
+            "output_idx": [
+              "j"
+            ],
+            "ranges": {
+              "i": {
+                "from": "src"
+              },
+              "j": {
+                "from": "tgt"
+              }
+            },
+            "expr": {
+              "op": "index",
+              "args": [
+                "source",
+                {
+                  "op": "index",
+                  "args": [
+                    "Grid.pos",
+                    "i"
+                  ]
+                }
+              ]
+            },
+            "semiring": "sum_product",
+            "join": [
+              {
+                "on": [
+                  [
+                    "Grid.key_src",
+                    "Grid.key_tgt"
+                  ]
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "lhs": {
+            "op": "faq",
+            "args": [],
+            "output_idx": [
+              "j"
+            ],
+            "ranges": {
+              "j": {
+                "from": "tgt"
+              }
+            },
+            "expr": {
+              "op": "D",
+              "args": [
+                {
+                  "op": "index",
+                  "args": [
+                    "v",
+                    "j"
+                  ]
+                }
+              ],
+              "wrt": "t"
+            }
+          },
+          "rhs": {
+            "op": "faq",
+            "args": [],
+            "output_idx": [
+              "j"
+            ],
+            "ranges": {
+              "j": {
+                "from": "tgt"
+              }
+            },
+            "expr": {
+              "op": "-",
+              "args": [
+                {
+                  "op": "index",
+                  "args": [
+                    "flux",
+                    "j"
+                  ]
+                },
+                {
+                  "op": "*",
+                  "args": [
+                    {
+                      "op": "index",
+                      "args": [
+                        "Grid.rate",
+                        "j"
+                      ]
+                    },
+                    {
+                      "op": "index",
+                      "args": [
+                        "v",
+                        "j"
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        }
+      ]
+    }
+  },
+  "solver": {
+    "time_span": {
+      "start": 0,
+      "end": 2
+    }
+  }
+}

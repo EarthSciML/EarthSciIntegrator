@@ -8,6 +8,7 @@ use earthsci_ast::{PassLevel, PassSwitchError, PassSwitches};
 use earthsci_integrator::forcing::DataOptions;
 use earthsci_integrator::planned::{load_plan_files_with, load_plan_with, LoadedPlan};
 use earthsci_integrator::schedule::RunSpec;
+use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -28,6 +29,65 @@ fn end_state(lp: LoadedPlan<f64>) -> Vec<u64> {
     let spec = RunSpec::with_problem(lp.problem, &lp.run_config, lp.tspan, None).unwrap();
     let run = spec.forward(&spec.u0(), &spec.problem.p).unwrap();
     run.final_state().iter().map(|x| x.to_bits()).collect()
+}
+
+#[test]
+fn simplification_preserves_the_shape_of_a_reshaped_conditional() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/conformance/plans/fixtures/nested_default/auto.golden");
+    let mut files = BTreeMap::new();
+    for rel in [
+        "plan.json",
+        "derived/default_pointwise.rhs.esm",
+        "derived/default_pointwise.jacobian.esm",
+    ] {
+        files.insert(rel.to_string(), std::fs::read(dir.join(rel)).unwrap());
+    }
+    // The reshape reads a whole array, so run the leaf over the whole domain.
+    let mut plan: Value = serde_json::from_slice(&files["plan.json"]).unwrap();
+    plan["schedule"]["control"]["dt_scope"] = json!("global");
+    files.insert("plan.json".to_string(), serde_json::to_vec(&plan).unwrap());
+    let expected = end_state(load_plan_files_with::<f64>(&files, &DataOptions::default()).unwrap());
+
+    let path = "derived/default_pointwise.rhs.esm";
+    let mut rhs: Value = serde_json::from_slice(&files[path]).unwrap();
+    // The two-cell condition supplies the element count for the reshape.
+    // Multiplying by its values leaves the original RHS and Jacobian valid.
+    // The factor of one is a rewrite the pass makes, so its record shows
+    // whether it ran.
+    let expr = &mut rhs["models"]["M"]["equations"][0]["rhs"]["expr"];
+    *expr = json!({
+        "op": "*", "args": [expr.take(), 1, {
+            "op": "index", "args": [{
+                "op": "reshape", "shape": [2, 1], "args": [{
+                    "op": "ifelse", "args": [{"op": ">", "args": ["M.u", 0]}, 1, 1]
+                }]
+            }, "i", 1]
+        }]
+    });
+    files.insert(path.to_string(), serde_json::to_vec(&rhs).unwrap());
+
+    for (switch, on) in [("simplification=off", false), ("simplification=on", true)] {
+        let loaded = load_plan_files_with::<f64>(&files, &with_passes(switch))
+            .unwrap_or_else(|err| panic!("{switch}: {err}"));
+        let builds = loaded.passes.builds();
+        let build = builds
+            .iter()
+            .find(|b| b.label == path)
+            .unwrap_or_else(|| panic!("{switch}: no build of {path}"));
+        let record = build
+            .records
+            .iter()
+            .find(|r| r.name == "simplification")
+            .unwrap_or_else(|| panic!("{switch}: no simplification record"));
+        assert_eq!(record.ran, on, "{switch}");
+        if on {
+            assert!(record.fired > 0, "{switch}: fired {}", record.fired);
+        } else {
+            assert_eq!(record.fired, 0, "{switch}");
+        }
+        assert_eq!(end_state(loaded), expected, "{switch}");
+    }
 }
 
 /// A plan loaded with `fuse` off builds every document without it: each

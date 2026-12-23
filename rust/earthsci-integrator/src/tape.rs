@@ -106,7 +106,8 @@ pub enum TapeRecord {
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         active: BTreeMap<String, ActiveSet>,
         /// A relax method's `last_pass` observeds (D221): each target's
-        /// observed, all its elements, in the targets' code-point order.
+        /// observed at the elements the node sets (in a subcycle's group
+        /// the group's, else all), in the targets' code-point order.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         last_pass: Vec<f64>,
     },

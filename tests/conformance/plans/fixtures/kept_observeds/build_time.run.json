@@ -1,0 +1,51 @@
+{
+  "esm_integrator": "0.1.0",
+  "description": "D280: two leaves whose documents read parameter observeds as overlap envelopes, join keys and a gated subscript, which stay defined there, and as values, which are kept.",
+  "model": "build_time.esm",
+  "operators": {
+    "du": {
+      "select": {
+        "components": "U"
+      }
+    },
+    "dv": {
+      "select": {
+        "components": "V"
+      }
+    },
+    "lag": {
+      "map": {
+        "Grid.strength": "Grid.next_strength"
+      }
+    }
+  },
+  "step": {
+    "dt": 0.25
+  },
+  "schedule": {
+    "sequence": [
+      {
+        "leaf": "du",
+        "alg": "Rosenbrock23",
+        "jacobian": "symbolic",
+        "linsolve": "dense_lu",
+        "control": {
+          "reltol": 1e-06,
+          "abstol": 1e-09,
+          "dt_scope": "global"
+        }
+      },
+      {
+        "leaf": "dv",
+        "alg": "ForwardEuler",
+        "dt": "step",
+        "control": {
+          "dt_scope": "global"
+        }
+      },
+      {
+        "map": "lag"
+      }
+    ]
+  }
+}
