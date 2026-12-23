@@ -555,6 +555,25 @@ end
     @test all(why -> occursin(why, row["reason"]), alone)
     # Another group of the subcycle has the same reasons and warns no more.
     @test_logs (@test [refused(d, group(cps, 3)) for d in (first_, second)] == alone)
+
+    # The general reason, which a program without a refusal gets, hides no
+    # refusal recorded after it: neither the program's own, at its first
+    # evaluation at cells, nor that of another program of the path.
+    general(d, scope) = task_local_storage(() -> SG.group_refusal(d), :esi_group_cells, scope)
+    source = read(joinpath(_sg_next_cell(; held = false, rate = rate("i")), "derived", "relax.rhs.esm"), String)
+    json = SG.build_plan_document(first_.path, "relax", (0.0, 1.0); builds = SG.PassBuilds(), json = source)
+    own = SG.bind_document(json, pp.layout, pp.prob.pnames, "relax")
+    cps = SG.CellPrograms(["cell"])
+    scope = group(cps, 2)
+    logs, reasons = Test.collect_test_logs() do
+        early = general(second, scope)
+        [early, refused(second, scope), refused(own, scope), refused(first_, scope), general(own, scope)]
+    end
+    @test cps.progs[own.pool] isa SG.SharedCellProgram && !haskey(cps.refusals, own.pool)
+    @test !(reasons[1] in alone)
+    @test reasons == [reasons[1], alone[2], reasons[1], alone[1], reasons[1]]
+    @test [count(l -> occursin(why, l.message), logs) for why in (reasons[1], alone...)] == [1, 1, 1]
+    @test length(logs) == 3
 end
 
 @testset "a grouped leaf samples cross-cell held forcing at the trial start" begin
