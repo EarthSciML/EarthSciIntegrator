@@ -426,6 +426,80 @@ function _leaf_forward(leaf, cs, u0, p, ta, tb, path, Δmacro, stops, held, work
 end
 
 """
+    StepParams(p, pp, bindings, shifts)
+
+The parameters a recorded step's evaluations saw (spec/adjoint.md §3, D279):
+the invocation's vector `p`, held by every step without a copy, the entries
+the step bound (`pp` at the `bindings`' indices, D132), and the switching
+shifts of the mode it was taken in, after `p` (spec/methods.md §16.7, D254).
+It is indexed as that vector; [`with_step_params`](@ref) hands it on as one.
+`StepParams(q)` holds a whole vector `q`.
+"""
+struct StepParams{T, P <: AbstractVector} <: AbstractVector{T}
+    p::P
+    bound::Vector{Pair{Int, T}}
+    shifts::Vector{Float64}
+end
+
+function StepParams(p::AbstractVector, pp::AbstractVector, bindings, shifts::Vector{Float64})
+    T = eltype(pp)
+    bound = Pair{Int, T}[i => pp[i] for (i, _) in bindings]
+    return StepParams{T, typeof(p)}(p, bound, shifts)
+end
+
+StepParams(q::AbstractVector) = StepParams{eltype(q), typeof(q)}(q, Pair{Int, eltype(q)}[], Float64[])
+
+Base.size(s::StepParams) = (length(s.p) + length(s.shifts),)
+
+function Base.getindex(s::StepParams{T}, i::Int) where {T}
+    n = length(s.p)
+    i > n && return convert(T, s.shifts[i - n])
+    for k in reverse(eachindex(s.bound))
+        first(s.bound[k]) == i && return last(s.bound[k])
+    end
+    return convert(T, s.p[i])
+end
+
+const STEP_PARAMS_KEY = :EarthSciIntegrator_step_params
+
+"""
+    with_step_params(f, s::StepParams)
+
+`f` of the step's parameters as one vector: `s.p` itself when the step bound
+nothing and holds no shifts, else a buffer of the task's that holds `s.p`
+(copied when it starts holding another vector) with the step's own entries
+written, and put back after `f`. So a reverse pass copies `p` once, not once
+per step or per group (D279).
+"""
+function with_step_params(f, s::StepParams{T}) where {T}
+    isempty(s.bound) && isempty(s.shifts) && return f(s.p)
+    tls = task_local_storage()
+    held = get(tls, STEP_PARAMS_KEY, nothing)
+    if held === nothing || held[1] !== s.p || !(held[2] isa Vector{T})
+        held = (s.p, Vector{T}(s.p))
+        tls[STEP_PARAMS_KEY] = held
+    end
+    buf = held[2]
+    n = length(s.p)
+    resize!(buf, n + length(s.shifts))
+    for k in eachindex(s.shifts)
+        buf[n + k] = s.shifts[k]
+    end
+    for (i, x) in s.bound
+        buf[i] = x
+    end
+    try
+        return f(buf)
+    finally
+        for (i, _) in s.bound
+            buf[i] = s.p[i]
+        end
+    end
+end
+
+with_step_params(f, q::AbstractVector) = f(q)
+
+"""
     leaf_replay(leaf, u, p, rec, stops; states=nothing, seeds=nothing) -> u
 
 Re-execute a leaf invocation with the step sequence of its tape record
@@ -461,7 +535,7 @@ function _leaf_replay(leaf, u0, p, rec, stops, held; states, visit, qacc, qheld)
     # adjoint's steps record the parameters with the mode's shifts, and a
     # sliding step, which combines both sides, is refused.
     sw = leaf_switching(leaf, p)
-    differentiating = states !== nothing || !(eltype(u) <: Float64 && eltype(p) <: Float64)
+    differentiating = states !== nothing || eltype(u) <: ForwardDiff.Dual || eltype(p) <: ForwardDiff.Dual
     _primal(x) = eltype(x) <: Float64 ? x : map(primal, x)
     if sw !== nothing
         mon = sw_begin!(sw, _primal(u), _primal(p), rec.t, rec.dt)
@@ -483,11 +557,18 @@ function _leaf_replay(leaf, u0, p, rec, stops, held; states, visit, qacc, qheld)
         pp = apply_bindings(p, lb, h, 0.0, 0.0)
         mask = get(clipmap, n - 1, nothing)    # 0-based clipped DOFs of this step
         tk1 = (reuse_stage && tk1_next !== nothing && (!leaf_bound || hprev == h)) ? tk1_next : t
-        if sw !== nothing && differentiating
-            px = held_parameters(sw, _primal(pp))
-            states === nothing || push!(states, (copy(u), t, h, px, mask, tnew, tk1))
-        else
-            states === nothing || push!(states, (copy(u), t, h, pp, mask, tnew, tk1))
+        if states !== nothing
+            # The step's parameters as the invocation's `p`, shared, with its
+            # own entries (D279): no copy of `p` per step.
+            sp = if sw !== nothing && differentiating
+                eltype(p) <: Float64 ? StepParams(p, pp, lb, held_shifts(sw, length(pp))) :
+                    StepParams(held_parameters(sw, _primal(pp)))
+            else
+                StepParams(p, pp, lb, Float64[])
+            end
+            push!(states, (copy(u), t, h, sp, mask, tnew, tk1))
+        elseif sw !== nothing && differentiating
+            check_differentiable_mode(sw)
         end
         if isstop && h < eps(abs(t))
             tk1_next = nothing
@@ -555,6 +636,8 @@ generic over element types; the frozen-tape step map `Φₙ` of spec/adjoint.md 
 Its evaluations take `t` as the step's start (§8.4.1, [`with_step_start`](@ref)).
 """
 function leaf_step(leaf::LeafNode, u, p, t, h, mask, tk1 = t; withq::Bool = false, sw = nothing)
+    # A recorded step's parameters, as one vector.
+    p isa StepParams && return with_step_params(q -> leaf_step(leaf, u, q, t, h, mask, tk1; withq, sw), p)
     return with_step_start(() -> _leaf_step(leaf, u, p, t, h, mask, tk1, withq, sw), t)
 end
 
@@ -606,6 +689,8 @@ so they take the forcing buffers the forward step took (spec/operator-interface.
 number of parameters before the recorded shifts in `p`.
 """
 function leaf_step_adjoint(leaf::LeafNode, u, p, t, h, mask, λ, skipped::Bool = false, tk1 = t; np = length(p))
+    # A recorded step's parameters, as one vector.
+    p isa StepParams && return with_step_params(q -> leaf_step_adjoint(leaf, u, q, t, h, mask, λ, skipped, tk1; np), p)
     return with_step_start(() -> _leaf_step_adjoint(leaf, u, p, t, h, mask, λ, skipped, tk1, np), t)
 end
 
