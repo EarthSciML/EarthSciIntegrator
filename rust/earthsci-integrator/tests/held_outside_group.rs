@@ -158,6 +158,19 @@ fn assert_scope(case: &str, counts: &Value, whole: bool) {
     assert_eq!((group > 0, domain > 0), (!whole, whole), "{case}: {counts}");
 }
 
+// Each cell samples once per Euler step, copying each binding separately.
+fn assert_held_copies(case: &str, cells: u64, bindings: u64) {
+    let samples = 8 * cells;
+    // One cell array and, for the two-binding fixture, one scalar.
+    let bytes = samples * (cells + bindings - 1) * 8;
+    let copies = profile::domain_copies();
+    assert_eq!(
+        copies.iter().find(|(w, ..)| *w == "held inputs"),
+        Some(&("held inputs", samples * bindings, bytes)),
+        "{case}: {copies:?}"
+    );
+}
+
 /// Eight forward Euler steps of 0.25 of `x' = target(i, t) - x`, by hand.
 fn check(case: &str, run: &ForwardRun<f64>, target: impl Fn(usize, f64) -> f64) {
     let mut x = [1.0, 2.0, 3.0, 4.0];
@@ -197,6 +210,7 @@ fn a_leaf_holds_its_inputs_at_every_element_it_reads() {
     check(case, &run(case, &dir, true), |i, t| {
         C[usize::min(i + 1, 3)] * (1.0 + t)
     });
+    assert_held_copies(case, 4, 1);
     // Its own cell, with an input that has no cell: EarthSciAST has no
     // evaluation at cells of a rule that reads one.
     let case = "own cell and a scalar";
@@ -212,6 +226,7 @@ fn a_leaf_holds_its_inputs_at_every_element_it_reads() {
     check(case, &run(case, &dir, true), |i, t| {
         C[i] * (1.0 + t) * (1.0 + t)
     });
+    assert_held_copies(case, 4, 2);
     // The same two leaves with eight cells. Evaluated over the whole domain,
     // they have their held inputs sampled there whole (D283).
     for (case, rate, held, freeze) in [
@@ -226,11 +241,7 @@ fn a_leaf_holds_its_inputs_at_every_element_it_reads() {
         let dir = inputs(case, rate, &held, &[0.5; 8], euler(freeze));
         let samples = group_samples(&load(case, &dir, &[]));
         assert_scope(case, &samples["held_inputs"], true);
-        let copies = profile::domain_copies();
-        assert!(
-            copies.iter().any(|(w, ..)| w.starts_with("held")),
-            "{case}: {copies:?}"
-        );
+        assert_held_copies(case, 8, held.len() as u64);
     }
 
     // A held input that is a subscript, in a leaf evaluated over the whole
