@@ -8,20 +8,24 @@ use earthsci_integrator::planned::load_plan;
 use earthsci_integrator::profile;
 use earthsci_integrator::schedule::RunSpec;
 use earthsci_integrator_planner::astdiff::AstDiffBands;
-use earthsci_integrator_planner::{plan, Options};
+use earthsci_integrator_planner::{plan, Options, PlanError};
 use serde_json::{json, Value};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+/// The two ways a parameter changes inside a subcycle, both refused with
+/// `group`: the key then holds no parameter (D286).
+const NOT_IN_GROUPS: [&str; 2] = ["increment", "parameter"];
 
 /// The end state's bits, the Jacobians formed and reused, and the copies of
 /// the domain's length made for keys: how many and their bytes.
 type Outcome = (Vec<u64>, (u64, u64), (u64, u64));
 
 /// `x[i]' = -(c[i] + <by>) x[i]` over `n` boxes by a Rosenbrock leaf after
-/// the nodes `before` of the subcycle's child, one group per box in the cases
-/// that allow it. Other variables: `y' = 1 - 1`, its terms two operators;
+/// the nodes `before` of the subcycle's child, one group per box with
+/// `group`. Other variables: `y' = 1 - 1`, its terms two operators;
 /// `far[i]' = 1`, advanced outside the subcycle; `w[i]`, constant between
 /// maps; and the parameters `dy` and `r`. `h` is the length of a map's node.
-fn run(case: &str, by: Value, before: &Value, n: usize, reuse: bool) -> Outcome {
+fn inputs(case: &str, by: Value, before: &Value, n: usize, reuse: bool, group: bool) -> PathBuf {
     let ix = |v: &str| json!({"op": "index", "args": [v, "i"]});
     let faq = |expr: Value| {
         json!({"op": "faq", "args": [], "output_idx": ["i"],
@@ -96,8 +100,7 @@ fn run(case: &str, by: Value, before: &Value, n: usize, reuse: bool) -> Outcome 
         ]}
     });
     let nodes = config["schedule"]["sequence"].as_array_mut().unwrap();
-    // With `group`, neither an increment nor a parameter target is allowed.
-    if !matches!(case, "increment" | "parameter") {
+    if group {
         nodes[1]["group"] = json!(["cell"]);
     }
     if case != "increment" {
@@ -106,11 +109,18 @@ fn run(case: &str, by: Value, before: &Value, n: usize, reuse: bool) -> Outcome 
     }
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
         .join("reuse_key_at_group")
-        .join(format!("{case}-{n}-{reuse}"));
+        .join(format!("{case}-{n}-{reuse}-{group}"));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("model.esm"), serde_json::to_vec(&model).unwrap()).unwrap();
     std::fs::write(dir.join("run.json"), serde_json::to_vec(&config).unwrap()).unwrap();
+    dir
+}
+
+/// Plans and runs [`inputs`], one group per box where that is allowed.
+fn run(case: &str, by: Value, before: &Value, n: usize, reuse: bool) -> Outcome {
+    let group = !NOT_IN_GROUPS.contains(&case);
+    let dir = inputs(case, by, before, n, reuse, group);
     let out = dir.join("plan");
     plan(&dir.join("run.json"), &Options::default(), &AstDiffBands)
         .and_then(|p| p.write(&out))
@@ -159,6 +169,14 @@ fn the_key_holds_what_can_differ_in_the_group_and_no_more() {
         ("parameter", json!("r"), json!([{"map": "set"}])),
     ];
     for (case, by, before) in changing {
+        if NOT_IN_GROUPS.contains(&case) {
+            let dir = inputs(case, by.clone(), &before, 4, true, true);
+            let planned = plan(&dir.join("run.json"), &Options::default(), &AstDiffBands);
+            let Err(PlanError::Refused(refusal)) = planned else {
+                panic!("{case}: allowed with `group`: {:?}", planned.err());
+            };
+            assert_eq!(refusal.code, "subcycle_group_invalid", "{case}");
+        }
         let (without, ..) = run(case, by.clone(), &before, 4, false);
         let (with, (formed, reused), _) = run(case, by, &before, 4, true);
         println!("{case}: {formed} formed, {reused} reused");

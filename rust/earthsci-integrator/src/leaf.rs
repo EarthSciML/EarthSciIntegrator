@@ -165,6 +165,10 @@ struct JacAt<T> {
     p: Vec<u64>,
     /// [`Bound::held_key`].
     held: Vec<u64>,
+    /// The whole state and parameters, to check in debug builds that what
+    /// the key leaves out is the same wherever it matches.
+    #[cfg(debug_assertions)]
+    whole: (Vec<u64>, Vec<u64>),
     matrix: MatrixStorage<T>,
 }
 
@@ -235,21 +239,26 @@ fn trial_jacobian<T: Scalar>(
         let entries = cache.as_ref()?.downcast_ref::<TrialJacobians<T>>()?;
         let entry = entries.leaves.get(&leaf)?;
         let GroupVaries { state, params } = &*entries.varies;
-        entry
-            .start
-            .iter()
-            .chain(&entry.recent)
-            .find(|jac| {
-                jac.t == t.to_bits()
-                    && held_matches(&jac.held)
-                    && jac
-                        .u
-                        .iter()
-                        .zip(state)
-                        .all(|(&a, &j)| a == u[j].to_bits_u64())
-                    && jac.p.iter().zip(params).all(|(&a, &j)| a == p[j].to_bits())
-            })
-            .cloned()
+        let found = entry.start.iter().chain(&entry.recent).find(|jac| {
+            jac.t == t.to_bits()
+                && held_matches(&jac.held)
+                && jac
+                    .u
+                    .iter()
+                    .zip(state)
+                    .all(|(&a, &j)| a == u[j].to_bits_u64())
+                && jac.p.iter().zip(params).all(|(&a, &j)| a == p[j].to_bits())
+        });
+        #[cfg(debug_assertions)]
+        if let Some(jac) = found {
+            let (state, params) = &jac.whole;
+            assert!(
+                state.iter().copied().eq(u.iter().map(|x| x.to_bits_u64()))
+                    && params.iter().copied().eq(p.iter().map(|x| x.to_bits())),
+                "a kept Jacobian's key matches where the state or a parameter outside it differs"
+            );
+        }
+        found.cloned()
     })
 }
 
@@ -279,6 +288,11 @@ fn save_trial_jacobian<T: Scalar>(
             t: t.to_bits(),
             p: params.iter().map(|&j| p[j].to_bits()).collect(),
             held,
+            #[cfg(debug_assertions)]
+            whole: (
+                u.iter().map(|x| x.to_bits_u64()).collect(),
+                p.iter().map(|x| x.to_bits()).collect(),
+            ),
             matrix: jac.clone(),
         });
         if at.t == entries.start && entry.start.is_none() {
