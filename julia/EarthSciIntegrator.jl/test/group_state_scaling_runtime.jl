@@ -161,26 +161,27 @@ function _gss_held_bytes_per_trial(n, reads)
     for v in values(box["variables"])
         haskey(v, "default") && v["default"] isa Vector && (v["default"] = fill(first(v["default"]), n))
     end
-    mixed = reads in (:mixed, :mixed_jacobian, :mixed_operator)
+    singleton = reads === :singleton_jacobian
+    jacobian = reads === :mixed_jacobian || singleton
+    mixed = reads === :mixed || jacobian || reads === :mixed_operator
     if reads !== :local
         # Use the same cross-cell forcing as the grouped runtime test.
         box["variables"]["on"]["units"] = "s"
         on, x, y = box["equations"][1:3]
-        k = Dict("op" => "index", "args" => ["k", "i"])
+        at(name, i, j = "j") = Dict("op" => "index", "args" => (singleton ? Any[name, i, j] : Any[name, i]))
+        k = at("k", "i")
         # With a constant held forcing, the scalar operator has an exact
         # solution independent of each group's adaptive step sizes.
         on["rhs"]["expr"] = reads === :mixed_operator ? k : Dict("op" => "+", "args" => Any["t", k])
-        fixed = Dict("op" => "index", "args" => Any["on", 1])
-        own = Dict("op" => "index", "args" => Any["on", "i"])
+        fixed = at("on", 1, 1)
+        own = at("on", "i")
         if mixed
             box["variables"]["k"]["default"] = repeat([2.0, 3.0], n ÷ 2)
         end
         tendency = mixed ? Dict("op" => "-", "args" => [own, fixed]) : fixed
-        if reads === :mixed_jacobian
+        if jacobian
             box["variables"]["x"]["default"] = 1.0
-            tendency = Dict(
-                "op" => "*", "args" => [Dict("op" => "index", "args" => ["x", "i"]), tendency]
-            )
+            tendency = Dict("op" => "*", "args" => [at("x", "i"), tendency])
         elseif reads in (:operator, :mixed_operator)
             box["operators"] = Dict("twice" => Dict(
                 "params" => ["s"], "body" => Dict("op" => "*", "args" => Any[2.0, "s"])
@@ -193,6 +194,19 @@ function _gss_held_bytes_per_trial(n, reads)
         end
         x["rhs"]["expr"] = tendency
         y["rhs"]["expr"] = 0.0
+        if singleton
+            model["index_sets"]["layer"] = Dict("kind" => "interval", "size" => 1)
+            box["equations"] = [on, x, y]
+            delete!(box["variables"], "xr")
+            for name in ("on", "x", "y", "k")
+                push!(box["variables"][name]["shape"], "layer")
+            end
+            box["variables"]["k"]["default"] = [[v] for v in box["variables"]["k"]["default"]]
+            for eq in box["equations"]
+                push!(eq["rhs"]["output_idx"], "j")
+                eq["rhs"]["ranges"]["j"] = Dict("from" => "layer")
+            end
+        end
     end
     dir = mktempdir()
     write(joinpath(dir, "model.esm"), JSON.json(model))
@@ -222,7 +236,7 @@ function _gss_held_bytes_per_trial(n, reads)
     if mixed
         x = run.u[GSS.variable_dofs(pp.prob, "Box.x")]
         odd, even = @view(x[1:2:end]), @view(x[2:2:end])
-        if reads === :mixed_jacobian
+        if jacobian
             @test all(==(1.0), odd)
             @test all(v -> isapprox(v, exp(2); rtol = 0.002), even)
         elseif reads === :mixed_operator
@@ -242,7 +256,7 @@ end
     GSS.GROUP_WRITE_CHECK[] = false
     try
         n = 256
-        for reads in (:local, :fixed, :mixed, :operator, :mixed_jacobian, :mixed_operator)
+        for reads in (:local, :fixed, :mixed, :operator, :mixed_jacobian, :mixed_operator, :singleton_jacobian)
             @testset "$reads held reads" begin
                 first_small, small, k1 = _gss_held_bytes_per_trial(n, reads)
                 first_large, large, k4 = _gss_held_bytes_per_trial(4n, reads)

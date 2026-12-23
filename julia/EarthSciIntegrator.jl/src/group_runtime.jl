@@ -824,6 +824,8 @@ function held_read_positions(d, names, slots, sets, F)
         bounds === nothing || return range == bounds
         return range isa EarthSciAST.IndexSetRef && range.from == set && isempty(range.of)
     end
+    aligned_subscript(a, idx::String) = a isa VarExpr && a.name == idx
+    aligned_subscript(a, idx::Int) = a isa IntExpr && a.value == idx
     safe_arithmetic(op) = op in ("+", "-", "*")
     function safe_scalar_body(body, bindings)
         body isa Real && return true
@@ -860,7 +862,7 @@ function held_read_positions(d, names, slots, sets, F)
                     return true
                 end
                 if target !== nothing && block.sets == target.sets && storage == target.storage &&
-                        all(a isa VarExpr && a.name == idx for (a, idx) in zip(subs, indices))
+                        all(aligned_subscript(a, idx) for (a, idx) in zip(subs, indices))
                     source = observed_block(F, i)
                     source !== nothing && source.sets == block.sets && source.storage == storage || return false
                     local_reads[i] = true
@@ -886,13 +888,24 @@ function held_read_positions(d, names, slots, sets, F)
     function visit_output(e, target, region = nothing)
         if e isa OpExpr && e.op == "faq" && e.output_idx !== nothing && e.ranges !== nothing &&
                 e.expr_body !== nothing && EarthSciAST.child_exprs(e) == [e.expr_body] &&
-                length(e.output_idx) == length(target.sets) &&
-                (region === nothing || (length(e.ranges) == length(e.output_idx) && e.reduce === nothing && e.semiring === nothing)) &&
-                all(aligned_range(e.ranges, idx, set, region === nothing ? nothing : region[axis])
-                    for (axis, (idx, set)) in enumerate(zip(e.output_idx, target.sets)))
+                (region === nothing || (length(e.ranges) == length(e.output_idx) && e.reduce === nothing && e.semiring === nothing))
+            axes = eachindex(target.sets)
+            if region !== nothing && length(e.output_idx) != length(axes)
+                # Reduced-rank bands omit singleton region axes and use
+                # their coordinates as literals in the coefficient.
+                axes = findall(b -> first(b) != last(b), region)
+            end
+            length(e.output_idx) == length(axes) || return visit(e)
+            all(aligned_range(e.ranges, idx, target.sets[axis], region === nothing ? nothing : region[axis])
+                for (idx, axis) in zip(e.output_idx, axes)) || return visit(e)
             plain(e) || return false
+            indices = e.output_idx
+            if length(axes) != length(target.sets)
+                indices = Union{String, Int}[first(b) for b in region]
+                indices[axes] = e.output_idx
+            end
             empty!(local_seen)
-            return visit(e.expr_body, target, e.output_idx)
+            return visit(e.expr_body, target, indices)
         end
         return visit(e)
     end
