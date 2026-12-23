@@ -144,18 +144,21 @@ impl LeafMethod {
     }
 }
 
-/// A Jacobian and the full model state, time and unbound parameters at
-/// which it was formed, compared bit for bit (D219).
+/// A Jacobian and the full model state, time, unbound parameters and held
+/// inputs at which it was formed, compared bit for bit (D219, D284).
 struct JacAt<T> {
     u: Vec<u64>,
     t: u64,
     p: Vec<u64>,
+    /// [`Bound::held_key`].
+    held: Vec<u64>,
     matrix: MatrixStorage<T>,
 }
 
 impl<T: Scalar> JacAt<T> {
-    fn matches(&self, u: &[T], t: f64, p: &[f64]) -> bool {
+    fn matches(&self, u: &[T], t: f64, p: &[f64], held: &[u64]) -> bool {
         self.t == t.to_bits()
+            && self.held == held
             && self.u.len() == u.len()
             && self.p.len() == p.len()
             && self.u.iter().zip(u).all(|(&a, b)| a == b.to_bits_u64())
@@ -216,7 +219,13 @@ pub fn jacobian_reuse_stats() -> (u64, u64) {
     (l(0), l(1))
 }
 
-fn trial_jacobian<T: Scalar>(leaf: usize, u: &[T], t: f64, p: &[f64]) -> Option<Rc<JacAt<T>>> {
+fn trial_jacobian<T: Scalar>(
+    leaf: usize,
+    u: &[T],
+    t: f64,
+    p: &[f64],
+    held: &[u64],
+) -> Option<Rc<JacAt<T>>> {
     JAC_REUSE.with(|cache| {
         let cache = cache.borrow();
         let entries = cache.as_ref()?.downcast_ref::<TrialJacobians<T>>()?;
@@ -225,12 +234,19 @@ fn trial_jacobian<T: Scalar>(leaf: usize, u: &[T], t: f64, p: &[f64]) -> Option<
             .start
             .iter()
             .chain(&entry.recent)
-            .find(|jac| jac.matches(u, t, p))
+            .find(|jac| jac.matches(u, t, p, held))
             .cloned()
     })
 }
 
-fn save_trial_jacobian<T: Scalar>(leaf: usize, u: &[T], t: f64, p: &[f64], jac: &MatrixStorage<T>) {
+fn save_trial_jacobian<T: Scalar>(
+    leaf: usize,
+    u: &[T],
+    t: f64,
+    p: &[f64],
+    held: Vec<u64>,
+    jac: &MatrixStorage<T>,
+) {
     JAC_REUSE.with(|cache| {
         let mut cache = cache.borrow_mut();
         let entries = cache
@@ -242,6 +258,7 @@ fn save_trial_jacobian<T: Scalar>(leaf: usize, u: &[T], t: f64, p: &[f64], jac: 
             u: u.iter().map(|x| x.to_bits_u64()).collect(),
             t: t.to_bits(),
             p: p.iter().map(|x| x.to_bits()).collect(),
+            held,
             matrix: jac.clone(),
         });
         if at.t == entries.start && entry.start.is_none() {
@@ -1907,10 +1924,11 @@ impl<T: Scalar> LeafSpec<T> {
                         let use_cache = trial_reuse && allow_cached;
                         let mut reused = false;
                         let mut jac = |o: &mut MatrixStorage<T>, uu: &[T], tt: f64| {
-                            if use_cache {
+                            let held = if use_cache { b.held_key() } else { None };
+                            if let Some(held) = &held {
                                 let mut cached = None;
                                 b.model(uu, &[], |state, _| {
-                                    cached = trial_jacobian(leaf, state, tt, call.p);
+                                    cached = trial_jacobian(leaf, state, tt, call.p, held);
                                 });
                                 if let Some(cached) = cached {
                                     o.clone_from(&cached.matrix);
@@ -1932,9 +1950,9 @@ impl<T: Scalar> LeafSpec<T> {
                             if trial_reuse {
                                 crate::lanes::count(&JAC_REUSE_STATS[0], 1);
                             }
-                            if use_cache {
+                            if let Some(held) = held {
                                 b.model(uu, &[], |state, _| {
-                                    save_trial_jacobian(leaf, state, tt, call.p, o);
+                                    save_trial_jacobian(leaf, state, tt, call.p, held, o);
                                 });
                             }
                         };
@@ -2964,6 +2982,16 @@ impl<T: Scalar> Bound<'_, T> {
         }
     }
 
+    /// The bits of the held inputs [`Bound::hold_inputs`] took, in the
+    /// operators' order, for the key of a kept Jacobian (D284); `None` when
+    /// an operator's are not known.
+    fn held_key(&self) -> Option<Vec<u64>> {
+        let _scope = self.scope();
+        let mut key = Vec::new();
+        let mut ops = self.leaf.ops.iter().chain(self.leaf.frozen.iter());
+        ops.all(|op| op.held_key(&mut key)).then_some(key)
+    }
+
     /// The frozen operators' sum over the leaf's DOFs, or an empty vector
     /// when the leaf has none.
     pub fn frozen_sum(&self) -> Vec<T> {
@@ -3455,18 +3483,20 @@ mod tests {
         let scope = JacReuseScope::enter::<f64>(t);
         let mut start = MatrixStorage::zeros(Structure::Dense, 1);
         start.add(0, 0, 2.0);
-        save_trial_jacobian(leaf, &u, t, &p, &start);
+        save_trial_jacobian(leaf, &u, t, &p, vec![5], &start);
 
         let midpoint = MatrixStorage::zeros(Structure::Dense, 1);
         for m in [0.5, 0.25, 0.125] {
-            save_trial_jacobian(leaf, &u, m, &p, &midpoint);
-            assert_eq!(trial_jacobian(leaf, &u, t, &p).unwrap().matrix, start);
+            save_trial_jacobian(leaf, &u, m, &p, vec![5], &midpoint);
+            assert_eq!(trial_jacobian(leaf, &u, t, &p, &[5]).unwrap().matrix, start);
         }
-        // A different model background or unbound parameter is a different start.
-        assert!(trial_jacobian(leaf, &[1.0, 4.0], t, &p).is_none());
-        assert!(trial_jacobian(leaf, &u, t, &[4.0]).is_none());
+        // A different model background, unbound parameter or held input is a
+        // different start.
+        assert!(trial_jacobian(leaf, &[1.0, 4.0], t, &p, &[5]).is_none());
+        assert!(trial_jacobian(leaf, &u, t, &[4.0], &[5]).is_none());
+        assert!(trial_jacobian(leaf, &u, t, &p, &[6]).is_none());
         drop(scope);
-        assert!(trial_jacobian(leaf, &u, t, &p).is_none());
+        assert!(trial_jacobian(leaf, &u, t, &p, &[5]).is_none());
     }
 
     #[test]

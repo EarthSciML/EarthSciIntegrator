@@ -2001,6 +2001,33 @@ impl HeldState {
         })
     }
 
+    /// Appends the bits of the held values `held` at the elements
+    /// [`HeldState::sample`] specifies: the scope's cells' where it evaluates
+    /// there, all of them elsewhere. `false` when the layout does not tell
+    /// which those are.
+    fn key(&self, held: &[Vec<f64>], key: &mut Vec<u64>) -> bool {
+        if self.values.scope_cells().is_none() {
+            key.extend(held.iter().flatten().map(|x| x.to_bits()));
+            return true;
+        }
+        // The held values one after another, as a canonical state.
+        let mut starts = Vec::with_capacity(self.slots.len());
+        let mut n = 0;
+        for &(off, len) in &self.slots {
+            starts.push((n, off, len));
+            n += len;
+        }
+        let Some(cells) = self.values.scoped_write_runs(&starts) else {
+            return false;
+        };
+        for &(start, _, len) in cells.iter().flat_map(|runs| runs.iter()) {
+            let k = starts.partition_point(|&(s, _, _)| s <= start) - 1;
+            let at = start - starts[k].0;
+            key.extend(held[k][at..at + len].iter().map(|x| x.to_bits()));
+        }
+        true
+    }
+
     /// Where each held observed's state is in the program `prog`.
     fn offsets_in(&self, prog: &Program) -> Result<Vec<usize>, String> {
         self.names
@@ -4052,6 +4079,14 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
                 self.record("step-start-values", e);
                 store.set(id, None);
             }
+        }
+    }
+    fn held_key(&self, key: &mut Vec<u64>) -> bool {
+        let Some(h) = &self.held else { return true };
+        let id = Arc::as_ptr(h) as usize;
+        match StepScope::holds().and_then(|holds| holds.get(id)) {
+            Some(held) => h.key(&held, key),
+            None => false,
         }
     }
     fn hold_first_inputs(&self) -> Option<&[String]> {
