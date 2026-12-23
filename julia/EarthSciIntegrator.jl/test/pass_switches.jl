@@ -171,7 +171,7 @@ using Test
     @testset "what builds a document is not compiled for its program's type" begin
         end_state()
         PerDocument = Union{EarthSciAST.RhsProgram, EarthSciAST.EsmProblem}
-        for f in (ESI.note_build!, ESI.program_slots, ESI.PlanDocument)
+        for f in (ESI.note_build!, ESI.program_slots, ESI.PlanDocument, ESI.DocWorkspace)
             compiled = [Base.unwrap_unionall(s.specTypes) for m in methods(f) for s in Base.specializations(m)]
             @test !isempty(compiled)
             @test !any(c -> any(T -> T isa Type && T !== Union{} && T <: PerDocument, c.parameters), compiled)
