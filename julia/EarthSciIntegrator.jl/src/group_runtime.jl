@@ -550,13 +550,13 @@ program that has none). The groups share the programs and their workspaces.
 struct CellPrograms
     sets::Vector{String}
     progs::IdDict{Any, Union{Nothing, SharedCellProgram}}
-    # Literal reads, by reader's held-state slots, shared across groups.
-    held_positions::IdDict{Vector{Vector{Int}}, Union{Nothing, Vector{Vector{Int}}}}
+    # Literal positions and flags for group-local reads, shared across groups.
+    held_positions::IdDict{Vector{Vector{Int}}, Union{Nothing, Tuple{Vector{Vector{Int}}, BitVector}}}
     lock::ReentrantLock
 end
 CellPrograms(sets) = CellPrograms(
     sets, IdDict{Any, Union{Nothing, SharedCellProgram}}(),
-    IdDict{Vector{Vector{Int}}, Union{Nothing, Vector{Vector{Int}}}}(), ReentrantLock()
+    IdDict{Vector{Vector{Int}}, Union{Nothing, Tuple{Vector{Vector{Int}}, BitVector}}}(), ReentrantLock()
 )
 
 """
@@ -589,7 +589,7 @@ struct GroupHeld
     producer::GroupCellProgram
     elements::Vector{Union{Nothing, Vector{Int}}}
     dofs::Vector{Vector{Int}}
-    fixed_reads::Bool
+    whole_reader::Bool
     reads::Vector{Tuple{Any, Vector{Tuple{Int, Int}}, Vector{NTuple{3, Int}}}}
 end
 
@@ -784,8 +784,8 @@ function group_held(h::HeldInputs)
         F isa FrozenDocs || return nothing
         producer = group_cell_program(F.observeds)
         producer === nothing && return nothing
-        fixed_reads = any(r -> group_cell_program(r[1]) === nothing, h.readers)
-        if !fixed_reads
+        whole_reader = any(r -> group_cell_program(r[1]) === nothing, h.readers)
+        if !whole_reader
             elements = Union{Nothing, Vector{Int}}[
                 isempty(ds) ? nothing : _group_elements(h, F, k) for (k, ds) in enumerate(F.fdofs)
             ]
@@ -795,31 +795,44 @@ function group_held(h::HeldInputs)
             producer, elements = selection
         end
         dofs = Vector{Int}[e === nothing ? ds : ds[e] for (e, ds) in zip(elements, F.fdofs)]
-        return GroupHeld(producer, elements, dofs, fixed_reads, Tuple{Any, Vector{Tuple{Int, Int}}, Vector{NTuple{3, Int}}}[])
+        return GroupHeld(producer, elements, dofs, whole_reader, Tuple{Any, Vector{Tuple{Int, Int}}, Vector{NTuple{3, Int}}}[])
     end
 end
 
 """
-The positions of the held states `names` that document `d` reads, when every
-read is seen to be at literal indices; `nothing` for a document with any
-other read, or with one this walk cannot see: a referenced operator's body
-reads names of its caller, and a ragged or derived index set and a node's
-non-expression fields can name a variable. The sample is then whole (D281).
+The literal positions and group-local reads of the held states in `d`.
+Return `nothing` when the walk cannot account for every read (D281).
 """
-function fixed_held_positions(d, names, slots)
+function held_read_positions(d, names, slots, sets, F)
     layout = EarthSciAST.tile_layout(d.prog)
     blocks = Dict(b.name => b for b in layout.u)
     active = Dict(n => i for (i, n) in enumerate(names) if !isempty(slots[i]))
     positions = [Int[] for _ in names]
+    local_reads = falses(length(names))
     seen = Base.IdSet{OpExpr}()
+    local_seen = Base.IdSet{OpExpr}()
+    flat = d.prog.flat
     names_held(x) = x isa AbstractString ? haskey(active, x) : x isa AbstractVector{<:AbstractString} && any(names_held, x)
-    all(s -> s.kind in ("interval", "categorical"), values(d.prog.flat.index_sets)) || return nothing
-    function visit(e)
+    all(s -> s.kind in ("interval", "categorical"), values(flat.index_sets)) || return nothing
+    # Flatten closes operator bodies over their explicit bindings
+    # (spec/plan.md §6.1.5). It skips unmaterialized rewrite rules, which
+    # may also be referenced transitively.
+    closed_registry = all(def -> haskey(def, "body") && !haskey(def, "match"), values(flat.template_registry))
+    function aligned_range(ranges, idx, set)
+        idx isa String || return false
+        range = get(ranges, idx, nothing)
+        return range isa EarthSciAST.IndexSetRef && range.from == set && isempty(range.of)
+    end
+    function visit(e, target = nothing, indices = nothing)
         e isa VarExpr && return !haskey(active, e.name)
         e isa OpExpr || return true
-        e in seen && return true
-        push!(seen, e)
-        e.op in ("apply_operator", "apply_expression_template") && return false
+        visited = target === nothing ? seen : local_seen
+        e in visited && return true
+        push!(visited, e)
+        e.op == "apply_expression_template" && return false
+        if e.op == "apply_operator"
+            closed_registry && e.name !== nothing && haskey(flat.template_registry, e.name) || return false
+        end
         e.join === nothing || return false
         any(f -> names_held(getfield(e, f)), fieldnames(OpExpr)) && return false
         children = EarthSciAST.child_exprs(e)
@@ -832,25 +845,55 @@ function fixed_held_positions(d, names, slots)
                 storage = block.storage
                 subs = @view e.args[2:end]
                 length(subs) == length(storage) || return false
-                all(a isa IntExpr && a.value in r for (a, r) in zip(subs, storage)) || return false
-                ij = Tuple(a.value - first(r) + 1 for (a, r) in zip(subs, storage))
-                push!(positions[i], LinearIndices(Tuple(length.(storage)))[ij...])
-                return true
+                if all(a isa IntExpr && a.value in r for (a, r) in zip(subs, storage))
+                    ij = Tuple(a.value - first(r) + 1 for (a, r) in zip(subs, storage))
+                    push!(positions[i], LinearIndices(Tuple(length.(storage)))[ij...])
+                    return true
+                end
+                if target !== nothing && block.sets == target.sets && storage == target.storage &&
+                        all(a isa VarExpr && a.name == idx for (a, idx) in zip(subs, indices))
+                    source = observed_block(F, i)
+                    source !== nothing && source.sets == block.sets && source.storage == storage || return false
+                    local_reads[i] = true
+                    return true
+                end
+                return false
             end
+        end
+        # The whole-domain reader still computes other groups' outputs with
+        # unsampled slots. Allow local reads through arithmetic that cannot
+        # throw on those Float64 values, with no intervening index binders.
+        if target !== nothing && e.op in ("+", "-", "*") && length(children) == length(e.args) &&
+                e.output_idx === nothing && e.ranges === nothing && e.int_var === nothing
+            return all(c -> visit(c, target, indices), children)
         end
         return all(visit, children)
     end
-    for eq in d.prog.flat.equations
+    for eq in flat.equations
         # A derivative target writes its declared state. Other left-hand
         # sides can be expressions in a residual and may read held states.
         lhs = eq.lhs
-        if !(lhs isa OpExpr && lhs.op == "D" && length(lhs.args) == 1 && only(lhs.args) isa VarExpr)
+        derivative = lhs isa OpExpr && lhs.op == "D" && length(lhs.args) == 1 && only(lhs.args) isa VarExpr
+        if !derivative
             visit(lhs) || return nothing
         end
-        visit(eq.rhs) || return nothing
+        rhs = eq.rhs
+        target = derivative ? get(blocks, only(lhs.args).name, nothing) : nothing
+        if target !== nothing && all(s -> count(==(s), target.sets) == 1, sets) && rhs isa OpExpr && rhs.op == "faq" &&
+                rhs.output_idx !== nothing && rhs.ranges !== nothing && rhs.expr_body !== nothing &&
+                EarthSciAST.child_exprs(rhs) == [rhs.expr_body] &&
+                length(rhs.output_idx) == length(target.sets) &&
+                all(aligned_range(rhs.ranges, idx, set) for (idx, set) in zip(rhs.output_idx, target.sets))
+            # Only the aligned derivative's output body is local.
+            rhs.join === nothing && !any(f -> names_held(getfield(rhs, f)), fieldnames(OpExpr)) || return nothing
+            empty!(local_seen)
+            visit(rhs.expr_body, target, rhs.output_idx) || return nothing
+        else
+            visit(rhs) || return nothing
+        end
     end
     foreach(unique!, positions)
-    return positions
+    return positions, local_reads
 end
 
 """Select cells for the group's readers, including fixed cross-cell reads allowed by Rule 23."""
@@ -859,12 +902,12 @@ function group_held_selection(cps, producer, h, F)
     elements = [Int[] for _ in h.names]
     for (d, slots) in h.readers
         all(isempty(sl) || length(sl) == length(ds) for (sl, ds) in zip(slots, F.fdofs)) || return nothing
-        positions = lock(cps.lock) do
+        reads = lock(cps.lock) do
             get!(cps.held_positions, slots) do
-                fixed_held_positions(d, h.names, slots)
+                held_read_positions(d, h.names, slots, cps.sets, F)
             end
         end
-        if positions === nothing
+        if reads === nothing
             reader = group_cell_program(d)
             reader === nothing && return nothing
             cell_slots = group_cell_slots(reader, d)
@@ -876,7 +919,14 @@ function group_held_selection(cps, producer, h, F)
                 end
             end
         else
+            positions, local_reads = reads
             foreach(append!, elements, positions)
+            for i in eachindex(local_reads)
+                local_reads[i] || continue
+                local_elements = group_observed_elements(F, i)
+                local_elements === nothing && return nothing
+                append!(elements[i], local_elements)
+            end
         end
     end
     coordinates = Vector{Int32}[]
@@ -933,7 +983,7 @@ function group_held_reads(g::GroupHeld, slots, cell_slots)
             if e !== nothing && (k > length(e) || e[k] != at)
                 # Cell programs also fill declared held states with zero
                 # derivative. A literal-only reader may never read them.
-                g.fixed_reads && continue
+                g.whole_reader && continue
                 error("a document at a group's cell reads element $at of a held input, which is not the group's")
             end
             push!(reads, (s, i, k))

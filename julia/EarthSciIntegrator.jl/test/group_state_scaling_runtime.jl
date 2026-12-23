@@ -152,7 +152,7 @@ function _gss_first_held_samples(h, u, p, scopes)
 end
 
 """toy_regime_switch's `hold` case: bytes per first sample and substep, and the substep count."""
-function _gss_held_bytes_per_trial(n; fixed_index = false)
+function _gss_held_bytes_per_trial(n, reads)
     fix = joinpath(PFIX, "toy_regime_switch")
     config = JSON.parsefile(joinpath(fix, "hold.run.json"))
     model = JSON.parsefile(joinpath(fix, config["model"]))
@@ -161,12 +161,25 @@ function _gss_held_bytes_per_trial(n; fixed_index = false)
     for v in values(box["variables"])
         haskey(v, "default") && v["default"] isa Vector && (v["default"] = fill(first(v["default"]), n))
     end
-    if fixed_index
+    if reads !== :local
         # Use the same cross-cell forcing as the grouped runtime test.
         box["variables"]["on"]["units"] = "s"
         on, x, y = box["equations"][1:3]
         on["rhs"]["expr"] = Dict("op" => "+", "args" => Any["t", Dict("op" => "index", "args" => ["k", "i"])])
-        x["rhs"]["expr"] = Dict("op" => "index", "args" => Any["on", 1])
+        fixed = Dict("op" => "index", "args" => Any["on", 1])
+        x["rhs"]["expr"] = fixed
+        if reads === :mixed
+            box["variables"]["k"]["default"] = repeat([2.0, 3.0], n ÷ 2)
+            own = Dict("op" => "index", "args" => Any["on", "i"])
+            x["rhs"]["expr"] = Dict("op" => "-", "args" => [own, fixed])
+        elseif reads === :operator
+            box["operators"] = Dict("twice" => Dict(
+                "params" => ["s"], "body" => Dict("op" => "*", "args" => Any[2.0, "s"])
+            ))
+            x["rhs"]["expr"] = Dict(
+                "op" => "apply_operator", "args" => [], "name" => "twice", "bindings" => Dict("s" => fixed)
+            )
+        end
         y["rhs"]["expr"] = 0.0
     end
     dir = mktempdir()
@@ -187,13 +200,18 @@ function _gss_held_bytes_per_trial(n; fixed_index = false)
     _gss_first_held_samples(h, u, p, [GSS.GroupCells(cps, first(cells))])
     scopes = [GSS.GroupCells(cps, cell) for cell in cells]
     first_bytes = @allocated _gss_first_held_samples(h, u, p, scopes)
-    if fixed_index
+    if reads !== :local
         task_local_storage(:esi_group_cells, last(scopes)) do
-            @test GSS.held_values(h, u, p, 0.0) == [[2.0]]
+            @test GSS.held_values(h, u, p, 0.0) == (reads === :mixed ? [[2.0, 3.0]] : [[2.0]])
         end
     end
     bytes = @allocated GSS.forward!(run; history = true)
     @test run.retcode == "Success"
+    if reads === :mixed
+        x = run.u[GSS.variable_dofs(pp.prob, "Box.x")]
+        @test all(iszero, @view x[1:2:end])
+        @test all(v -> v ≈ 2.0, @view x[2:2:end])
+    end
     k = sum(sum(r.groups) for r in run.tape.records if r isa GSS.SubcycleRecord)
     return first_bytes / n, bytes / k, k
 end
@@ -203,10 +221,10 @@ end
     GSS.GROUP_WRITE_CHECK[] = false
     try
         n = 256
-        for fixed_index in (false, true)
-            @testset "fixed held index = $fixed_index" begin
-                first_small, small, k1 = _gss_held_bytes_per_trial(n; fixed_index)
-                first_large, large, k4 = _gss_held_bytes_per_trial(4n; fixed_index)
+        for reads in (:local, :fixed, :mixed, :operator)
+            @testset "$reads held reads" begin
+                first_small, small, k1 = _gss_held_bytes_per_trial(n, reads)
+                first_large, large, k4 = _gss_held_bytes_per_trial(4n, reads)
                 @test k4 == 4 * k1
                 # A field-sized Bool mask would add 768 bytes to each first sample.
                 @test first_large <= first_small + 256

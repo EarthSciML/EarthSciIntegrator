@@ -209,16 +209,18 @@ end
         @test rhs(SG.held_values(h, u, p, 0.0)) == u
     end
 
-    # Such a reader's sample is narrower only when each of its reads is seen
-    # to be at literal indices. A referenced operator's body reads names of
-    # its caller, so with a reference the sample is whole.
+    # A literal bound to a closed operator needs just its referenced cell.
+    # A captured array requires the whole sample when flatten binds it.
     second = Dict("op" => "index", "args" => Any["Z.h", 2])
     call = Dict("op" => "apply_operator", "args" => [], "name" => "second", "bindings" => Dict("s" => 1.0))
+    closed = merge(call, Dict("bindings" => Dict("s" => second)))
     both = Dict("op" => "+", "args" => Any[Dict("op" => "index", "args" => Any["Z.h", 1]), call])
-    for (rhs2, sampled, value) in ((second, [[3.0]], 3.0), (call, [u], 3.0), (both, [u], 5.0))
+    for (rhs2, body, sampled, value) in (
+            (second, "s", [[3.0]], 3.0), (closed, "s", [[3.0]], 6.0), (call, second, [u], 6.0), (both, second, [u], 8.0),
+        )
         fixed = deepcopy(reader)
         z = fixed["models"]["Z"]
-        z["operators"] = Dict("second" => Dict("params" => ["s"], "body" => Dict("op" => "*", "args" => Any["s", second])))
+        z["operators"] = Dict("second" => Dict("params" => ["s"], "body" => Dict("op" => "*", "args" => Any[2.0, body])))
         z["equations"][1]["rhs"] = Dict(
             "op" => "faq", "args" => [], "output_idx" => ["i"], "ranges" => Dict("i" => Dict("from" => "cell")), "expr" => rhs2
         )
@@ -261,11 +263,15 @@ struct _SGLeftovers
     d::Any
     left::Float64
     samples::Threads.Atomic{Int}
+    threaded_samples::Threads.Atomic{Int}
 end
 function SG.forcing_set_for(f::_SGLeftovers, prog, t::Real, cache::SG.EpochSetRef)
     Threads.atomic_add!(f.samples, 1)
+    if get(task_local_storage(), :esi_group_threaded, false)
+        Threads.atomic_add!(f.threaded_samples, 1)
+    end
     lock(f.d.lock) do
-        for w in f.d.pool
+        for w in Iterators.flatten((f.d.pool, f.d.serial_pool))
             fill!(w.du, f.left)
             w.valid = false
         end
@@ -334,17 +340,21 @@ end
     function outcomes(out, threads, left = nothing)
         pp = SG.plan_problem(out; threads)
         seen = Threads.Atomic{Int}(0)
+        threaded = Threads.Atomic{Int}(0)
         for op in SG.values_of_held(pp.prob)
-            left === nothing || (op.held.forcing = _SGLeftovers(op.held.values.resid, left, seen))
+            left === nothing || (op.held.forcing = _SGLeftovers(op.held.values.resid, left, seen, threaded))
         end
         cfg = Dict(k => pp.plan[k] for k in ("esm_integrator", "schedule", "step"))
         xs = map(1:2) do _
-            run = SG.build_run(cfg; prob = pp.prob, tspan = pp.prob.tspan)
+            run = SG.build_run(cfg; prob = pp.prob, tspan = pp.prob.tspan, threads)
             SG.forward!(run; history = true)
             @test run.retcode == "Success"
             _sg_values(run, pp, "Box.x")
         end
-        left === nothing || @test seen[] > 0
+        if left !== nothing
+            @test seen[] > 0
+            @test (threaded[] > 0) == (threads > 1)
+        end
         return xs
     end
     # Forward Euler by hand: x <- 0.75 x + 0.25 H(t) at t = 0, 0.25, ..., 1.75.
