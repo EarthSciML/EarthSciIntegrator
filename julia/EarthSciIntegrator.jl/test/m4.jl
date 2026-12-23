@@ -138,9 +138,9 @@ end
 # emission-scale field Mini.escale[lon, lat] (planner fixture
 # reseact_mini/adjoint_fields), the problem built with the field as an input.
 # With escale ≡ 1 the source is e0·escale[i,j]·max(0, 2 - k), so
-# Σ_ij ∂J/∂escale[i,j] = e0 ∂J/∂e0 exactly (up to roundoff). Central
-# differences on the field elements and e0, bitwise replay, and the exact dot
-# product with the field's directions zero (its dual tangent is not carried).
+# Σ_ij ∂J/∂escale[i,j] = e0 ∂J/∂e0 exactly (up to roundoff). The exact dot
+# product, with directions in the field's elements too (D279), bitwise replay,
+# and central differences on the field elements and e0.
 @testset "M4: reseact_mini emission-scale field" begin
     fx = joinpath(PFIX, "reseact_mini")
     rc = JSON.parsefile(joinpath(fx, "adjoint_fields.run.json"))
@@ -177,8 +177,7 @@ end
     # per longitude).
     @test length(unique(round.(p̄[fieldidx]; sigdigits = 8))) > 1
     case = Dict{String, Any}("id" => "m4.reseact_mini.adjoint_fields")
-    pmask = [!startswith(n, "Mini.escale[") for n in run.prob.pnames]
-    check_dot_product(case, run, Dict("rtol" => 1.0e-12), grad; pmask)
+    check_dot_product(case, run, Dict("rtol" => 1.0e-12), grad)
     check_replay(case, run, Dict())
     check_fd_gradient(case, run, Dict("rtol" => 1.0e-6, "epsilons" => [1.0e-4, 1.0e-5, 1.0e-6]), grad)
 end
@@ -203,8 +202,7 @@ end
     end
     @test isapprox(sum(p̄[at("Box.s[$i]")] for i in 1:4), e * p̄[at("Box.e")]; rtol = 1.0e-12)
     case = Dict{String, Any}("id" => "m4.field_source")
-    pmask = [!startswith(n, "Box.s[") for n in run.prob.pnames]
-    check_dot_product(case, run, Dict("rtol" => 1.0e-12), grad; pmask)
+    check_dot_product(case, run, Dict("rtol" => 1.0e-12), grad)
     check_replay(case, run, Dict())
     check_fd_gradient(case, run, Dict("rtol" => 1.0e-6, "epsilons" => [1.0e-3, 1.0e-4, 1.0e-5]), grad)
 end
@@ -285,6 +283,10 @@ end
         du0 = [1.0, 0.0, 0.0, 0.0]
         u, _, _ = replay(run, dual(run.u0, du0), run.p)
         @test partials(u) ≈ du0
-        @test_throws EarthSciIntegrator.UnsupportedError replay(run, run.u0, dual(run.p, du0))
+        # A direction in the field s carries through its live buffer (D279):
+        # u' = s, so ∂u(2)/∂s₁ = 2 in the first cell; and u(0) = log(s - 1)
+        # is the initial state, which replay takes as given.
+        u, _, _ = replay(run, run.u0, dual(run.p, du0))
+        @test partials(u) ≈ 2 .* du0
     end
 end

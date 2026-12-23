@@ -842,7 +842,7 @@ pub(crate) fn invoke_sampled<T: Scalar>(
                         .unwrap()
                         .accept(i, t, x, call.stops, &units, &leaf.dofs)
                 };
-                unit.invoke_sampled(&mut x, &mut p, call, Some(&mut visit))
+                unit.invoke_sampled(&mut x, &mut p, call, Some(&mut visit), None)
             } else {
                 unit.invoke(&mut x, &mut p, call)
             };

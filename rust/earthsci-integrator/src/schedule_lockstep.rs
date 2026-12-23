@@ -205,7 +205,7 @@ pub(super) fn batch<'m, T: Scalar>(
                     ex.persist[0].clone(),
                     // The run's vector itself when the lane's is it (D260).
                     if ex.p.as_ptr() == seed.p.as_ptr() && ex.p.len() == seed.p.len() {
-                        std::borrow::Cow::Borrowed(&seed.p[..])
+                        std::borrow::Cow::Borrowed(seed.p)
                     } else {
                         std::borrow::Cow::Owned(ex.p.to_vec())
                     },
@@ -399,7 +399,7 @@ struct NodeLaneState {
 struct Before<'a> {
     tape: usize,
     occ: HashMap<String, usize>,
-    p: std::borrow::Cow<'a, [f64]>,
+    p: ExecParams<'a>,
     rhs_calls: u64,
     integral: f64,
     stop_states: usize,

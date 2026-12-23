@@ -382,15 +382,18 @@ end
 # `fs` with the array parameters' slots (unless `arrays` is false) and the
 # kept observeds' slots replaced: one set built for the document's program,
 # sharing `fs`'s other buffers.
-function fill_array_inputs(inputs, fs, p, kept = nothing; arrays = true)
-    n_arrays = arrays ? length(inputs.slots) + length(inputs.stored) : 0
+function fill_array_inputs(inputs, fs, p, kept = nothing; arrays = true, parameter_slots = inputs.slots)
+    n_arrays = arrays ? length(parameter_slots) + length(inputs.stored) : 0
     n_replacements = n_arrays + length(inputs.kept_slots)
     n_replacements == 0 && return fs
     # Replacement keeps the base set's slots. Use the program's slots when
     # building from a different layout.
     if n_replacements == 1 && fs.slots === EarthSciAST.forcing_slots(inputs.prog)
         if n_arrays == 1
-            isempty(inputs.slots) || return EarthSciAST.replace_forcing(fs, only(inputs.slots)[1], p[only(inputs.slots)[2]])
+            if !isempty(parameter_slots)
+                i, r = only(parameter_slots)
+                return EarthSciAST.replace_forcing(fs, i, p[r])
+            end
             i, a = only(inputs.stored)
             return EarthSciAST.replace_forcing(fs, i, a.values)
         end
@@ -399,7 +402,7 @@ function fill_array_inputs(inputs, fs, p, kept = nothing; arrays = true)
     end
     bufs = Vector{Any}(fs.bufs)
     if arrays
-        for (i, r) in inputs.slots
+        for (i, r) in parameter_slots
             bufs[i] = p[r]
         end
         for (i, a) in inputs.stored
@@ -508,7 +511,8 @@ struct PlanDocument
     fpnames::Vector{Symbol}
     fpidx::Vector{Int}
     # The problem built again with a live buffer per forcing slot
-    # (`param_arrays`), on the first dual evaluation with forcing.
+    # (`param_arrays`), on the first dual evaluation with forcing; one build
+    # per set of gridded fields that carry tangents, as states (D279).
     dataprob::Base.RefValue{Any}
     # The plan's builds: the run's pass switches, which that later build
     # takes too, and the tally it adds to (D249).
@@ -550,7 +554,10 @@ mutable struct HeldInputs
     fs::Any                          # its `EpochSetRef`
     initial::Union{Nothing, Vector{Vector{Float64}}}
     split::Union{Nothing, SplitSamples}
+    readers::Vector{Tuple{PlanDocument, Vector{Vector{Int}}}}
 end
+HeldInputs(names, values, forcing, fs, initial, split) =
+    HeldInputs(names, values, forcing, fs, initial, split, Tuple{PlanDocument, Vector{Vector{Int}}}[])
 
 """Run a leaf invocation with its own held inputs, restoring any enclosing scope."""
 with_held_inputs(f) = task_local_storage(f, :esi_held_inputs, IdDict{HeldInputs, Vector{Vector{Float64}}}())
@@ -571,6 +578,7 @@ function with_held(d::PlanDocument, h::HeldInputs, opname; names = h.names)
             throw(ConfigError("operator '$opname': $(basename(d.path)) lays out its held state $o other than its program"))
         collect(r)
     end
+    any(!isempty, slots) && push!(h.readers, (d, slots))
     return _with(d; held = (slots, h))
 end
 
@@ -1006,7 +1014,7 @@ state slots are zero. Use the model parameters `p` and the forcing set
 `fs` (the program's default set when `nothing`), then call `f(du)` on
 the program's output in its own slot order and return what `f` returns.
 """
-function evaluate(f, d::PlanDocument, u, p, t, fs = nothing, shifts = (); at_cells = true, model_to_layout = nothing, remap = nothing)
+function evaluate(f, d::PlanDocument, u, p, t, fs = nothing, shifts = (); at_cells = true, cell_program = nothing, model_to_layout = nothing, remap = nothing)
     if !(eltype(u) <: Float64 && eltype(p) <: Float64)
         # Dual numbers (forward sensitivities, M4): the problem's own `f!`.
         d.held === nothing || throw(
@@ -1015,22 +1023,28 @@ function evaluate(f, d::PlanDocument, u, p, t, fs = nothing, shifts = (); at_cel
         d.handed === nothing || throw(
             UnsupportedError("$(basename(d.path)): dual numbers through handed-on or solve-invariant values are not implemented (spec/plan.md §6.13, §6.14)")
         )
+        # A gridded field (spec/adjoint.md §6.3) enters as `p`'s own
+        # elements, dual numbers that carry its direction (D279). Only
+        # arrays still read through live buffers need their slots filled.
+        fields = Tuple{String, UnitRange{Int}}[]
         if !isempty(d.array_inputs.slots) || !isempty(d.array_inputs.stored)
-            for (_, r) in d.array_inputs.slots, k in r
-                pk = p[k]
-                if pk isa ForwardDiff.Dual && !all(iszero, ForwardDiff.partials(pk))
-                    throw(UnsupportedError("$(basename(d.path)): dual tangents in gridded fields are not implemented"))
+            fs === nothing && (fs = EarthSciAST.default_forcing_set(d.prog))
+            parameter_slots = d.array_inputs.slots
+            if !(eltype(p) <: Float64)
+                for (i, r) in parameter_slots
+                    push!(fields, (fs.slots[i].name, r))
                 end
+                parameter_slots = ()
             end
-            fs = fill_array_inputs(d.array_inputs, fs === nothing ? EarthSciAST.default_forcing_set(d.prog) : fs, map(primal, p))
+            fs = fill_array_inputs(d.array_inputs, fs, p; parameter_slots)
         end
-        remap === nothing && return evaluate_generic(f, d, u, p, t, fs, shifts)
-        return evaluate_generic(du -> f(du[remap]), d, u, p, t, fs, shifts)
+        remap === nothing && return evaluate_generic(f, d, u, p, t, fs, shifts; fields)
+        return evaluate_generic(du -> f(du[remap]), d, u, p, t, fs, shifts; fields)
     end
     _check_f64(u, p)
     # A group of a subcycle (D196) evaluates a document only at its
     # cells (spec/methods.md §18.5), when the document has a cell program.
-    gc = at_cells ? group_cell_program(d) : nothing
+    gc = cell_program === nothing && at_cells ? group_cell_program(d) : cell_program
     # Concurrent executors already share the worker budget. Use a serial
     # workspace if one needs a whole-domain evaluation.
     pool = gc === nothing && d.threads > 1 && get(task_local_storage(), :esi_executor_task, false) === true ?
@@ -1063,7 +1077,13 @@ function evaluate(f, d::PlanDocument, u, p, t, fs = nothing, shifts = (); at_cel
             vals = current_held(h)
             vals === nothing &&
                 error("$(basename(d.path)): its held inputs were not evaluated at the start of a step (spec/plan.md §5.4.1)")
-            if cell_slots === nothing
+            # Group samples can be compact even for a whole-domain reader.
+            sample = vals === h.initial ? nothing : group_held(h)
+            if sample !== nothing && cell_slots === nothing
+                _fill_group_held!(U, sample, slots, vals)
+            elseif sample !== nothing
+                _fill_group_held!(U, group_held_reads(sample, slots, cell_slots), vals)
+            elseif cell_slots === nothing
                 for (sl, v) in zip(slots, vals)
                     isempty(sl) || (U[sl] .= v)
                 end
@@ -1167,37 +1187,59 @@ end
 ParamProduct(doc, n, src, lam, out) = ParamProduct(doc, n, src, lam, out, NTuple{3, Int}[])
 
 """
-    evaluate_generic(f, d, u, p, t, fs)
+    evaluate_generic(f, d, u, p, t, fs; fields = ())
 
 [`evaluate`](@ref) with states or parameters of another element type (dual
 numbers, for forward sensitivities; spec/adjoint.md §2.3, D36), through the
 document's problem function, EarthSciAST's native `f!`, which is generic over
 the element type where the program is not. Every slot but the canonical
 states is zero, as in `evaluate`. A nonempty forcing set `fs` is written
-into the live buffers that `f!` reads. The document's lock serializes
-these calls to the shared problem.
+into the live buffers that `f!` reads. The document's lock serializes these
+calls to the shared problem.
+
+`fields` are `(name, range)` of the gridded fields (array parameters held in
+`p` at `range`, spec/adjoint.md §6.3) whose elements carry tangents. A live
+buffer holds Float64 only (EarthSciAST's `param_arrays`), so the problem that
+takes them is built from the document with each such field declared a state
+of zero rate, set from its elements of `p` in each call: its tangents then
+enter as the states' do (D279). One build is kept per set of such fields.
 """
-function evaluate_generic(f, d::PlanDocument, u, p, t, fs = nothing, shifts = ())
+function evaluate_generic(f, d::PlanDocument, u, p, t, fs = nothing, shifts = (); fields = ())
     (fs === nothing || isempty(fs.slots)) && return _evaluate_generic(f, d, u, p, t, d.f!, d.fpnames, d.fpidx, shifts)
+    key = sort!(String[x for (x, _) in fields])
     return lock(d.lock) do
-        if d.dataprob[] === nothing
-            arrays = Dict{String, Any}(s.name => reshape(copy(b), Tuple(s.shape)) for (s, b) in zip(fs.slots, fs.bufs))
+        built = d.dataprob[]
+        if built === nothing
+            built = d.dataprob[] = Dict{Vector{String}, Any}()
+        end
+        entry = get(built, key, nothing)
+        if entry === nothing
+            states = Set(key)
+            arrays = Dict{String, Any}(
+                s.name => reshape(copy(b), Tuple(s.shape)) for (s, b) in zip(fs.slots, fs.bufs) if !(s.name in states)
+            )
             # Initialization already ran when the plan was built. Replay supplies
             # the state explicitly, including at a later forcing epoch.
             input, ic_u0 = without_ic(d.flat, d.prob; source = d.source)
+            isempty(key) || (input = with_field_states(input, key))
+            label = plan_relpath(d.path) * (isempty(key) ? " (dual numbers)" : " (dual numbers, fields as states)")
             prob = build_problem(
                 d.builds, input, d.prob.tspan; compiler = :native, param_arrays = arrays, u0 = ic_u0,
-                label = plan_relpath(d.path) * " (dual numbers)", projection_prepared = d.projection_prepared
+                label, projection_prepared = d.projection_prepared
             )
-            Dict(String(k) => Int(v) for (k, v) in prob.var_map) == Dict(String(k) => Int(v) for (k, v) in d.prob.var_map) ||
-                error("$(basename(d.path)): its build with live forcing buffers lays out the states differently")
+            layout = isempty(key) ? nothing : FieldStateLayout(d, prob.var_map, [(s.name, Tuple(s.shape)) for s in fs.slots if s.name in states])
+            isempty(key) && (
+                Dict(String(k) => Int(v) for (k, v) in prob.var_map) == Dict(String(k) => Int(v) for (k, v) in d.prob.var_map) ||
+                    error("$(basename(d.path)): its build with live forcing buffers lays out the states differently")
+            )
             at = Dict(n => i for (i, n) in enumerate(d.fpnames))
             names = prob.p isa NamedTuple ? collect(Symbol, keys(prob.p)) : Symbol[]
-            d.dataprob[] = (prob, names, Int[at[n] for n in names])
+            entry = built[key] = (prob, names, Int[at[n] for n in names], layout)
         end
-        prob, names, indices = d.dataprob[]
+        prob, names, indices, layout = entry
         bufs = prob.param_buffers
         for (s, b) in zip(fs.slots, fs.bufs)
+            layout !== nothing && haskey(layout.fields, s.name) && continue
             haskey(bufs, s.name) || throw(
                 UnsupportedError("$(basename(d.path)): its problem has no live forcing buffer $(s.name) for dual numbers")
             )
@@ -1205,7 +1247,8 @@ function evaluate_generic(f, d::PlanDocument, u, p, t, fs = nothing, shifts = ()
         end
         EarthSciAST.notify_forcing_refresh!(prob)
         prob.dm.materialize!()
-        _evaluate_generic(f, d, u, p, t, prob.f!, names, view(d.fpidx, indices), shifts)
+        layout === nothing && return _evaluate_generic(f, d, u, p, t, prob.f!, names, view(d.fpidx, indices), shifts)
+        return _evaluate_fields_as_states(f, d, u, p, t, prob.f!, names, view(d.fpidx, indices), shifts, layout, fields)
     end
 end
 
@@ -1224,6 +1267,111 @@ function _evaluate_generic(f, d::PlanDocument, u, p, t, fun!, fpnames, fpidx, sh
     du = zeros(T, d.nslots)
     fun!(du, U, P, t)
     return f(du)
+end
+
+"""
+    FieldStateLayout(d, var_map, fields)
+
+The states of a build of document `d` in which the gridded fields `fields`
+(`(name, extents)`) are states ([`with_field_states`](@ref)), laid out as
+`var_map` says: `slot[j]` is the slot of `d`'s own slot `j`, and
+`fields[name][k]` the slot of the field's element `k` (column-major).
+"""
+struct FieldStateLayout
+    n::Int
+    slot::Vector{Int}
+    fields::Dict{String, Vector{Int}}
+end
+
+function FieldStateLayout(d::PlanDocument, var_map, fields)
+    at = Dict(String(k) => Int(v) for (k, v) in var_map)
+    slot = zeros(Int, d.nslots)
+    for (k, v) in d.prob.var_map
+        s = get(at, String(k), nothing)
+        s === nothing && error("$(basename(d.path)): its build with fields as states has no state $k")
+        slot[Int(v)] = s
+    end
+    out = Dict{String, Vector{Int}}()
+    for (x, ext) in fields
+        lin = LinearIndices(ext)
+        slots = zeros(Int, prod(ext; init = 1))
+        for (k, v) in at
+            startswith(k, x * "[") && endswith(k, "]") || continue
+            idx = Tuple(parse.(Int, split(k[(length(x) + 2):(end - 1)], ',')))
+            length(idx) == length(ext) || error("$(basename(d.path)): the state $k does not index the field $x of extents $ext")
+            slots[lin[idx...]] = v
+        end
+        any(iszero, slots) && error("$(basename(d.path)): its build with fields as states does not hold every element of $x")
+        out[x] = slots
+    end
+    length(at) == d.nslots + sum(length, values(out); init = 0) ||
+        error("$(basename(d.path)): its build with fields as states has states other than the document's and the fields'")
+    return FieldStateLayout(length(at), slot, out)
+end
+
+# `_evaluate_generic` in a build whose fields are states: each field's
+# elements of `p` (and their tangents) set its states.
+function _evaluate_fields_as_states(f, d::PlanDocument, u, p, t, fun!, fpnames, fpidx, shifts, L::FieldStateLayout, fields)
+    T = promote_type(eltype(u), eltype(p), Float64)
+    U = zeros(T, L.n)
+    @inbounds for i in eachindex(d.perm)
+        U[L.slot[d.perm[i]]] = u[i]
+    end
+    for (slot, at, n) in shifts, c in 0:(n - 1)
+        U[L.slot[slot + c]] = T(primal(get(p, at + c, 0.0)))
+    end
+    for (x, r) in fields
+        U[L.fields[x]] .= view(p, r)
+    end
+    P = isempty(fpnames) ? nothing : NamedTuple{Tuple(fpnames)}(Tuple(T(p[k]) for k in fpidx))
+    du = zeros(T, L.n)
+    fun!(du, U, P, t)
+    return f(du[L.slot])
+end
+
+"""
+    with_field_states(input, names)
+
+The document `input` (a flattened system, a [`SelectedSource`](@ref), or a
+document EarthSciAST flattens) with each array parameter of `names` declared
+a state with its shape, default and units and the equation `D(x) = 0`: the
+build that carries a gridded field's tangents through the states, since a
+live buffer holds Float64 only (D279). Only its right-hand side is called;
+the rate of the field's states is never read.
+"""
+with_field_states(flat::EarthSciAST.FlattenedSystem, names) = _with_field_states(flat, names)
+with_field_states(s::SelectedSource, names) = SelectedSource(s.doc, sys -> _with_field_states(s.select(sys), names))
+with_field_states(doc, names) = SelectedSource(doc, sys -> _with_field_states(sys, names))
+
+function _with_field_states(flat::EarthSciAST.FlattenedSystem, names)
+    params = copy(flat.parameters)
+    states = copy(flat.state_variables)
+    eqs = copy(flat.equations)
+    contribs = copy(flat.equation_contributions)
+    for x in names
+        v = get(params, x, nothing)
+        v === nothing && throw(ConfigError("the gridded field $x is not a parameter of the document"))
+        shape = something(v.shape, String[])
+        isempty(shape) && throw(ConfigError("the gridded field $x has no shape"))
+        delete!(params, x)
+        states[x] = EarthSciAST.ModelVariable(
+            EarthSciAST.UnknownVariable; default = v.default, units = v.units, shape = shape, description = v.description
+        )
+        idx = ["_field_$k" for k in eachindex(shape)]
+        lhs = EarthSciAST.expression_from_json(Dict{String, Any}("op" => "D", "args" => Any[x], "wrt" => "t"))
+        rhs = EarthSciAST.expression_from_json(
+            Dict{String, Any}(
+                "op" => "faq", "args" => Any[], "output_idx" => idx, "expr" => 0.0,
+                "ranges" => Dict{String, Any}(i => Dict{String, Any}("from" => sh) for (i, sh) in zip(idx, shape))
+            )
+        )
+        eq = EarthSciAST.Equation(lhs, rhs)
+        push!(eqs, eq)
+        # Its one contribution, with no origin (as EarthSciAST gives an
+        # equation a caller builds).
+        push!(contribs, only(EarthSciAST.FlattenedSystem(; equations = [eq], lifted_shapes = flat.lifted_shapes).equation_contributions))
+    end
+    return EarthSciAST.FlattenedSystem(flat; parameters = params, state_variables = states, equations = eqs, equation_contributions = contribs)
 end
 
 """
@@ -1514,6 +1662,12 @@ function hold!(op::PlannedOperator, u, p, t)
     return nothing
 end
 
+"""A located regime's values and the elements the switching document evaluated (`nothing` for all)."""
+struct LocatedPreset
+    values::Vector{Float64}
+    elements::Union{Nothing, Vector{Int}}
+end
+
 """
 A step-doubling trial's held observeds (spec/methods.md §18.3, D209): the
 names `tolerance.hold` gives, and per held-input set the values it took at
@@ -1523,14 +1677,14 @@ trial's start (D212), by name, held in place of a first sample.
 struct TrialHolds
     names::Set{String}
     values::IdDict{HeldInputs, Vector{Vector{Float64}}}
-    preset::Dict{String, Vector{Float64}}
+    preset::Dict{String, LocatedPreset}
 end
 
 """
 Run `f` as one step-doubling trial holding the observeds `names` (D209),
 those of `preset` at the values given there (spec/methods.md §18.6, D212).
 """
-with_trial_holds(f, names, preset = Dict{String, Vector{Float64}}()) = isempty(names) ? f() :
+with_trial_holds(f, names, preset = Dict{String, LocatedPreset}()) = isempty(names) ? f() :
     task_local_storage(f, :esi_trial_holds, TrialHolds(Set{String}(names), IdDict{HeldInputs, Vector{Vector{Float64}}}(), preset))
 
 """
@@ -1544,14 +1698,29 @@ function trial_held(sample, h::HeldInputs)
     kept = get(tr.values, h, nothing)
     if kept === nothing
         v = sample()
-        # D212: the located regimes take the subcycle's values.
+        # D212: use the located values where the switching document
+        # evaluated them and keep the fresh sample everywhere else.
+        g = group_held(h)
         for (i, o) in enumerate(h.names)
-            pv = get(tr.preset, o, nothing)
-            pv === nothing && continue
-            length(pv) == length(v[i]) || error(
-                "the located regime $o has $(length(pv)) values in the switching document and $(length(v[i])) as a held input"
+            preset = get(tr.preset, o, nothing)
+            preset === nothing && continue
+            pv, valid = preset.values, preset.elements
+            n = g === nothing ? length(v[i]) : length(h.values.fdofs[i])
+            length(pv) == n || error(
+                "the located regime $o has $(length(pv)) values in the switching document and $n as a held input"
             )
-            v[i] = copy(pv)
+            e = g === nothing ? nothing : g.elements[i]
+            if valid === nothing || valid == e
+                v[i] = e === nothing ? copy(pv) : pv[e]
+            elseif e === nothing
+                for k in valid
+                    v[i][k] = pv[k]
+                end
+            else
+                for (j, k) in enumerate(e)
+                    (valid === nothing || insorted(k, valid)) && (v[i][j] = pv[k])
+                end
+            end
         end
         tr.values[h] = [copy(x) for x in v]
         return v
@@ -1564,9 +1733,20 @@ function trial_held(sample, h::HeldInputs)
     return v
 end
 
+"""
+The values of `h`'s held observeds at `(u, p, t)`; use a compact sample
+when the producer can evaluate at the cells needed by the group's readers.
+`F` is another document of the same inputs (split_explicit's `prior`,
+which no group runs).
+"""
 function held_values(h::HeldInputs, u, p, t, F = h.values)
+    g = F === h.values ? group_held(h) : nothing
+    dofs = g === nothing ? F.fdofs : g.dofs
     fs = h.forcing === nothing ? nothing : forcing_set_for(h.forcing, F.resid.prog, Float64(t), h.fs)
-    return evaluate_frozen(du -> _frozen_slots(du, F.resid.perm, F.fdofs), F, u, p, t, fs)
+    return evaluate_frozen(
+        du -> _frozen_slots(du, F.resid.perm, dofs), F, u, p, t, fs;
+        at_cells = F !== h.values, cell_program = g === nothing ? nothing : g.producer
+    )
 end
 
 """

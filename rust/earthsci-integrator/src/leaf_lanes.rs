@@ -54,7 +54,7 @@ pub(crate) struct LaneLeaf<'a, T: Scalar> {
     /// The parameters: the run's own vector, borrowed, so that the
     /// documents find their forcing sets by its parameter scope (D260).
     p: std::borrow::Cow<'a, [f64]>,
-    pbuf: crate::planned::BoundParams,
+    pbuf: BoundParamBuffer,
     args: CallArgs,
     t0: f64,
     t1: f64,
@@ -250,7 +250,7 @@ impl<'a, T: Scalar> LaneLeaf<'a, T> {
                 None if self.kpp_rule => fix_dt(dtmin.max(1e-5), t0, dtmin, dtmax),
                 None => {
                     let call = self.args.call(&self.p);
-                    let pb = leaf.params(&self.p, &mut self.pbuf, 0.0, &call);
+                    let pb = leaf.params(&self.p, self.pbuf.as_mut_slice(), 0.0, &call);
                     let inp = InitDtInput {
                         u0: &self.x,
                         t0,
@@ -341,8 +341,9 @@ impl<'a, T: Scalar> LaneLeaf<'a, T> {
         leaf.accept(
             &call,
             &mut self.out,
+            &mut None,
             (w, fsal),
-            &mut self.pbuf,
+            self.pbuf.as_mut_slice(),
             &mut self.cache,
             &mut self.x,
             step,
@@ -369,7 +370,9 @@ impl<'a, T: Scalar> LaneLeaf<'a, T> {
     pub(crate) fn freeze(&mut self) {
         let c = self.cur();
         let call = self.args.call(&self.p);
-        let pb = self.leaf.params(&self.p, &mut self.pbuf, c.h, &call);
+        let pb = self
+            .leaf
+            .params(&self.p, self.pbuf.as_mut_slice(), c.h, &call);
         self.b.set_step(c.t, c.h);
         self.b.freeze(&self.x, pb, c.t, c.h, &self.held);
     }
@@ -385,7 +388,7 @@ impl<'a, T: Scalar> LaneLeaf<'a, T> {
         if self.leaf.binds.is_empty() {
             &self.p
         } else {
-            &self.pbuf
+            self.pbuf.as_slice()
         }
     }
 
