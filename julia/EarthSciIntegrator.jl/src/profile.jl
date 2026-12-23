@@ -30,7 +30,7 @@ mutable struct _ProfileDoc
     served::Int
     seconds::Float64
     in_groups::Int                    # of `evaluations`, those over the whole domain inside a group
-    reason::Union{Nothing, String}    # why (D288)
+    reasons::Vector{String}           # why, each reason once (D288)
 end
 
 struct _ProfileLayout
@@ -176,11 +176,14 @@ end
     dt = (time_ns() - t0) / 1.0e9
     name = _profile_name(path)
     lock(_PROFILE_LOCK) do
-        d = get!(() -> _ProfileDoc(0, 0, 0.0, 0, nothing), _PROFILE[].documents, (name, at))
+        d = get!(() -> _ProfileDoc(0, 0, 0.0, 0, String[]), _PROFILE[].documents, (name, at))
         d.evaluations += 1
         d.served += served
         d.seconds += dt
-        whole === nothing || (d.in_groups += 1; d.reason = whole)
+        if whole !== nothing
+            d.in_groups += 1
+            whole in d.reasons || push!(d.reasons, whole)
+        end
     end
     return nothing
 end
@@ -332,7 +335,7 @@ function _profile_report(t::_ProfileTable)
             "document" => name, "at" => atname[at], "evaluations" => d.evaluations,
             "served" => d.served, "seconds" => d.seconds,
         )
-        d.in_groups > 0 && (row["in_groups"] = d.in_groups; row["reason"] = d.reason)
+        d.in_groups > 0 && (row["in_groups"] = d.in_groups; row["reason"] = join(d.reasons, "; "))
         push!(documents, row)
     end
     return OrderedDict{String, Any}(

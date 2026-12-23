@@ -552,15 +552,16 @@ struct CellPrograms
     progs::IdDict{Any, Union{Nothing, SharedCellProgram}}
     # Literal positions and flags for group-local reads, shared across groups.
     held_positions::IdDict{Vector{Vector{Int}}, Union{Nothing, Tuple{Vector{Vector{Int}}, BitVector}}}
-    # Why a program has no cell program, and the documents reported for it.
+    # Why a program has no cell program, and what was warned of: a document's
+    # name and a reason (a document and its shifted form share the name).
     refusals::IdDict{Any, String}
-    reported::Set{String}
+    reported::Set{Tuple{String, String}}
     lock::ReentrantLock
 end
 CellPrograms(sets) = CellPrograms(
     sets, IdDict{Any, Union{Nothing, SharedCellProgram}}(),
     IdDict{Vector{Vector{Int}}, Union{Nothing, Tuple{Vector{Vector{Int}}, BitVector}}}(),
-    IdDict{Any, String}(), Set{String}(), ReentrantLock()
+    IdDict{Any, String}(), Set{Tuple{String, String}}(), ReentrantLock()
 )
 
 """
@@ -605,13 +606,14 @@ struct GroupCells
     # task at a time, so it reads this without the shared lock, which groups
     # on threads (D239) would otherwise take at every evaluation.
     memo::IdDict{Any, Union{Nothing, GroupCellProgram}}
-    # Whole-domain evaluations already reported by this group, by document path.
-    reported::Dict{String, String}
+    # Why a program evaluated over the whole domain was refused at the group's
+    # cell, once reported; by program, as `memo`.
+    reported::IdDict{Any, String}
     # How the group samples each held-input set (`group_held`).
     held::IdDict{HeldInputs, Union{Nothing, GroupHeld}}
 end
 GroupCells(programs::CellPrograms, cells::Matrix{Int32}) = GroupCells(
-    programs, cells, IdDict{Any, Union{Nothing, GroupCellProgram}}(), Dict{String, String}(),
+    programs, cells, IdDict{Any, Union{Nothing, GroupCellProgram}}(), IdDict{Any, String}(),
     IdDict{HeldInputs, Union{Nothing, GroupHeld}}()
 )
 
@@ -670,24 +672,28 @@ end
 """
 Why document `d`, about to be evaluated over the whole domain, is not
 evaluated at the group's cells; `nothing` outside a group. Warns the first
-time for each document of the subcycle (spec/methods.md §18.5, D288).
+time for each document of the subcycle and reason (spec/methods.md §18.5,
+D288).
 """
 function group_refusal(d::PlanDocument)
     gc = get(task_local_storage(), :esi_group_cells, nothing)
     gc === nothing && return nothing
     reported = (gc::GroupCells).reported
-    cached = get(reported, d.path, nothing)
+    cached = get(reported, d.pool, nothing)
     cached === nothing || return cached
     cps = gc.programs
     name = _profile_name(d.path)
-    reason, first_time = lock(cps.lock) do
-        why = get(cps.refusals, d.pool, "its values are used beyond the group's cells, or a document used with it has no evaluation there")
-        seen = name in cps.reported
-        seen || push!(cps.reported, name)
-        why, !seen
+    refused, reason, first_time = lock(cps.lock) do
+        refused = haskey(cps.refusals, d.pool)
+        why = refused ? cps.refusals[d.pool] :
+            "its values are used beyond the group's cells, or a document used with it has no evaluation there"
+        seen = (name, why) in cps.reported
+        seen || push!(cps.reported, (name, why))
+        refused, why, !seen
     end
     first_time && @warn "$name is evaluated over the whole domain in every group of a subcycle over $(join(cps.sets, ", ")): $reason"
-    reported[d.path] = reason
+    # Without a refusal the program may still get one, at its first evaluation at cells.
+    refused && (reported[d.pool] = reason)
     return reason
 end
 

@@ -411,8 +411,10 @@ end
         Dict("leaf" => "zero", "alg" => "Theta", "theta" => 0),
         Dict("leaf" => "shared", "alg" => "Theta", "theta" => 0.5),
         Dict("leaf" => "shared", "alg" => "ForwardEuler"),
-        Dict("leaf" => ["slow", "fast"], "alg" => "IMEXEuler",
-            "imex" => Dict("explicit" => ["slow"], "implicit" => ["fast"]))
+        Dict(
+            "leaf" => ["slow", "fast"], "alg" => "IMEXEuler",
+            "imex" => Dict("explicit" => ["slow"], "implicit" => ["fast"])
+        ),
     ]
     root = SG.build_snode(Dict("sequence" => leaves), "root", "/schedule", false)
     docs = SG.evaluated_documents(root)
@@ -477,7 +479,7 @@ end
                     end
                     # A repeat uses the group's reason without consulting shared state.
                     empty!(scope.programs.reported)
-                    @test SG.group_refusal(op.jac) == scope.reported[op.jac.path]
+                    @test SG.group_refusal(op.jac) == scope.reported[op.jac.pool]
                     @test isempty(scope.programs.reported)
                 end
             end
@@ -510,6 +512,49 @@ end
     row = only(d for d in docs if d["document"] == "relax.jacobian" && d["at"] == "domain")
     @test row["in_groups"] == row["evaluations"] > 0
     @test !isempty(row["reason"])
+end
+
+@testset "each program of a document's name is reported with its own reason (D288)" begin
+    # A document and its form with switching shifts are two programs of one
+    # path. Here one reads `H` at the next cell, the other at the cell before,
+    # so neither has an evaluation at a group's cell, for different reads.
+    at(x, i = "i") = Dict("op" => "index", "args" => Any[x, i])
+    next = Dict("op" => "min", "args" => Any[Dict("op" => "+", "args" => Any["i", 1]), 4])
+    before = Dict("op" => "max", "args" => Any[Dict("op" => "-", "args" => Any["i", 1]), 1])
+    rate(i) = Dict("op" => "*", "args" => Any[at("H", i), at("x")])
+    out = _sg_next_cell(; held = false, rate = rate(next))
+    source = read(joinpath(_sg_next_cell(; held = false, rate = rate(before)), "derived", "relax.rhs.esm"), String)
+    run, pp = SG.build_plan_run(out)
+    op = only(op for op in values(pp.prob.operators) if op isa SG.PlannedOperator)
+    first_ = op.rhs
+    json = SG.build_plan_document(first_.path, "relax", (0.0, 1.0); builds = SG.PassBuilds(), json = source)
+    second = SG.bind_document(json, pp.layout, pp.prob.pnames, "relax")
+    @test second.path == first_.path && second.pool !== first_.pool
+    group(cps, g) = SG.GroupCells(cps, reshape(Int32[g], 1, 1))
+    refused(d, scope) = task_local_storage(:esi_group_cells, scope) do
+        SG.evaluate(identity, d, run.u0, pp.prob.p, 0.0)
+        SG.group_refusal(d)
+    end
+    alone = [refused(d, group(SG.CellPrograms(["cell"]), 2)) for d in (first_, second)]
+    @test alone[1] != alone[2]
+    cps = SG.CellPrograms(["cell"])
+    scope = group(cps, 2)
+    SG.profile_reset!()
+    SG.profile_enable!()
+    logs, together = Test.collect_test_logs() do
+        SG._profile_forward(run) do
+            [refused(d, scope) for d in (first_, second, first_, second)]
+        end
+    end
+    SG.profile_enable!(false)
+    row = only(d for d in SG.profile_report()["documents"] if d["document"] == "relax.rhs")
+    SG.profile_reset!()
+    @test together == [alone; alone]
+    @test [any(l -> occursin(why, l.message), logs) for why in alone] == [true, true]
+    @test length(logs) == 2
+    @test all(why -> occursin(why, row["reason"]), alone)
+    # Another group of the subcycle has the same reasons and warns no more.
+    @test_logs (@test [refused(d, group(cps, 3)) for d in (first_, second)] == alone)
 end
 
 @testset "a grouped leaf samples cross-cell held forcing at the trial start" begin
