@@ -1724,12 +1724,14 @@ function initial_condition!(b, ctx, derived, wrt_params, wrt_forcing)
         end
         drop_ic!(doc["models"])
         default_states!(doc["models"])
+        boxes = box_outputs!(doc, [String(k) => String(v) for (k, v) in io.vjp])
         d = DerivedDocument(doc)
         b.observed_docs[INITIAL_VJP_FORCING_DOCUMENT] = d
         derived[INITIAL_VJP_FORCING_DOCUMENT] = Dict{String, Any}("kind" => "initial_vjp_forcing", "sha256" => sha(d))
         ios["vjp_forcing"] = Dict{String, Any}(
             "lam" => Dict{String, Any}(String(k) => String(v) for (k, v) in io.lam),
             "vjp" => Dict{String, Any}(String(k) => String(v) for (k, v) in io.vjp),
+            "boxes" => boxes,
         )
     end
     b.observed_docs[INITIAL_DOCUMENT] = src
@@ -1754,10 +1756,13 @@ function forcing_products!(b, ctx, op, forcing)
     doc, io = EarthSciASTDiff.vjp_document(diff_flat(src.flat); wrt = :forcing, forcing, data_sources = src.file.data_sources)
     drop_ic!(doc["models"])
     default_states!(doc["models"])
+    # §6.6 (D283): each forcing output over its box.
+    boxes = box_outputs!(doc, [String(k) => String(v) for (k, v) in io.vjp])
     push!(docs, ("vjp_forcing", DerivedDocument(doc)))
     ios["vjp_forcing"] = Dict{String, Any}(
         "lam" => Dict{String, Any}(String(k) => String(v) for (k, v) in io.lam),
         "vjp" => Dict{String, Any}(String(k) => String(v) for (k, v) in io.vjp),
+        "boxes" => boxes,
     )
     b.products[op.name] = (docs, ios)
     return nothing
@@ -1816,8 +1821,10 @@ function second_order_documents!(b, ctx, op, stages::Int, timed::Bool, wrt_param
         end
         drop_ic!(doc["models"])
         default_states!(doc["models"])
+        boxes = wrt[2] === :forcing ? box_outputs!(doc, [String(k) => String(v) for (k, v) in io.hvp]) : nothing
         push!(docs, (kind, DerivedDocument(doc)))
         ios[kind] = Dict{String, Any}("mu" => Any[sd(m) for m in io.mu], "w" => Any[sd(w) for w in io.w], "hvp" => sd(io.hvp))
+        boxes === nothing || (ios[kind]["boxes"] = boxes)
     end
     isempty(docs) || (b.products[op.name] = (docs, ios))
     return nothing

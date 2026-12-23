@@ -78,11 +78,14 @@ function initial_cotangent!(p̄, A, run, ū0)
         fs = _fs(I, FP.doc.prog, t0)
         evaluate(FP.doc, U, p, t0, fs) do du
             perm = FP.doc.perm
-            for (n, off, len) in FP.outs
+            for (n, off, len, bx) in FP.outs
                 insorted(n, A.names) || continue
-                len == prod(A.F.shapes[n]; init = 1) ||
-                    throw(ConfigError("the initial condition's forcing product's output for $n has $len elements, not its buffer's $(prod(A.F.shapes[n]; init = 1))"))
-                accumulate_forcing!(A, n, t0, du, perm, off, 1.0)
+                try
+                    accumulate_forcing!(A, n, t0, du, perm, off, 1.0, len, bx)
+                catch e
+                    e isa ConfigError || rethrow()
+                    throw(ConfigError("the initial condition's " * e.msg))
+                end
             end
         end
     end

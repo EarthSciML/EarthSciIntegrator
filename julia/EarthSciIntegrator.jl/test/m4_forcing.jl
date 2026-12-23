@@ -97,7 +97,7 @@ function read_gradient_stores(root, go, F)
         end
         for n in st["parameters"]
             node = EarthSciIntegrator.stream_node(n)
-            if !(n in F.discrete)
+            if EarthSciIntegrator.epoch_record_times(F, n, 1) == [EarthSciIntegrator.CONST_RECORD]
                 out[n] = [(NaN, vec(EarthSciIO.read_static(path, node)))]
                 continue
             end
@@ -356,5 +356,101 @@ const FORCING_TSPAN = [81000, 91800]   # 22:30 to 01:30: records partly used at 
             mkpath(cmp)
             write(joinpath(cmp, "julia.initial_condition.ic_only.json"), JSON.json(out; allownan = true))
         end
+    end
+
+    # The boxes of forcing products (spec/plan.md §6.6, D283): operator a
+    # reads Met.F at cells 3-5, b at the grid's last cells 10-12, c through a
+    # wrapped index (the whole grid); the records keep the data's shape,
+    # zero at the cells no operator reads (6-9).
+    function box_model(; n = 12, wrapped = true)
+        fxd = joinpath(PFIX, "forcing_box")
+        doc = JSON.parsefile(joinpath(fxd, "model.esm"))
+        for src in values(doc["data_sources"])
+            d, f = splitdir(src["source"]["url_template"])
+            src["source"]["url_template"] = joinpath(normpath(joinpath(fxd, d)), replace(f, "field12_" => "field$(n)_"))
+        end
+        doc["index_sets"]["gx"]["size"] = n
+        if !wrapped
+            delete!(doc["models"], "C")
+            e = doc["models"]["A"]["equations"][1]["rhs"]["values"][1]["expr"]["args"][2]["args"][2]
+            @test e["op"] == "+"
+            doc["models"]["A"]["equations"][1]["rhs"]["values"][1]["expr"]["args"][2]["args"][2] =
+                Dict("op" => "index", "args" => Any["B.b", "i"])
+        end
+        return doc
+    end
+    function box_run(case, doc; ops = ("a", "b", "c"))
+        fxd = joinpath(PFIX, "forcing_box")
+        dir = mktempdir()
+        write(joinpath(dir, "model.esm"), JSON.json(doc))
+        rc = JSON.parsefile(joinpath(fxd, "$case.run.json"))
+        rc["model"] = joinpath(dir, "model.esm")
+        for o in collect(keys(rc["operators"]))
+            o in ops || delete!(rc["operators"], o)
+        end
+        filter!(o -> o in ops, rc["schedule"]["sequence"][1]["leaf"])
+        cfg = joinpath(dir, "run.json")
+        write(cfg, JSON.json(rc))
+        pd = joinpath(dir, "plan")
+        write_plan(plan(cfg; tspan = (79200.0, 90000.0)), pd)
+        run, pp = build_plan_run(pd; adjoint = rc["adjoint"])
+        forward!(run)
+        @test run.retcode == "Success"
+        return run, JSON.parsefile(joinpath(pd, "plan.json"))
+    end
+    @testset "boxes at the grid's edge and unbounded, $case" for case in ("tsit5", "rosenbrock")
+        run, pj = box_run(case, box_model())
+        want = Dict(
+            "a" => Dict("offset" => [0, 2], "shape" => [2, 3]),
+            "b" => Dict("offset" => [0, 9], "shape" => [2, 3]),
+            "c" => Dict("offset" => [0, 0], "shape" => [2, 12]),
+        )
+        for (op, b) in want
+            @test pj["operators"][op]["vjp_forcing"]["boxes"]["Met.F"] == b
+        end
+        if case == "rosenbrock"
+            for (op, b) in want, kind in ("hess_forcing", "ft_vjp_forcing")
+                @test pj["operators"][op][kind]["boxes"]["Met.F"] == b
+            end
+        end
+        grad = gradient(run)
+        J, ū0, p̄, F̄ = grad
+        recs = F̄["Met.F"]
+        @test !isempty(recs)
+        for (t, v) in recs
+            @test length(v) == 12
+            @test all(iszero, v[6:9])
+        end
+        for cells in (3:5, 10:12, 1:2)
+            @test any(r -> any(!iszero, r[2][cells]), recs)
+        end
+        @test forcing_dot_mismatch("box.$case", run, grad) <= 1.0e-11
+        cmp = get(ENV, "FORCING_COMPARE_DIR", "")
+        if !isempty(cmp)
+            out = Dict(
+                "J" => J, "u0" => ū0, "p" => Dict(zip(run.prob.pnames, p̄)),
+                "forcing" => Dict(n => [Dict("t" => t, "values" => v) for (t, v) in rs] for (n, rs) in F̄)
+            )
+            mkpath(cmp)
+            write(joinpath(cmp, "julia.forcing_box.$case.json"), JSON.json(out; allownan = true))
+        end
+    end
+    # The elements a reverse pass adds into the records, per output, are its
+    # box's (2 records x 3 cells), not the data grid's: the same on a grid of
+    # 12 cells as on one of 48.
+    @testset "work per call does not grow with the data grid" begin
+        seen = Tuple{Int, Int}[]
+        for n in (12, 48)
+            run, _ = box_run("tsit5", box_model(; n, wrapped = false); ops = ("a", "b"))
+            o0, e0 = EarthSciIntegrator.forcing_work()
+            grad = gradient(run)
+            o1, e1 = EarthSciIntegrator.forcing_work()
+            outs, elems = o1 - o0, e1 - e0
+            @test outs > 0
+            @test elems == 6 * outs
+            @test length(grad[4]["Met.F"][1][2]) == n
+            push!(seen, (outs, elems))
+        end
+        @test seen[1] == seen[2]
     end
 end

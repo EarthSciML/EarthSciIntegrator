@@ -11,8 +11,10 @@ An operator's forcing product document (`vjp_forcing`, `hess_forcing` or
 an [`HvpProduct`](@ref) is: `src` the slot DOFs of the model DOFs, `mu[i]` and
 `w[i]` the DOFs of stage pair `i`'s inputs (a `vjp_forcing` document has one
 pair, its cotangent input in `mu[1]` and no `w`), and `outs` each matched
-parameter's output, `(name, offset, length)`: its buffer's elements, record
-axis included, at output DOFs `offset + 1 … offset + length`.
+parameter's output, `(name, offset, length, box)`: the elements of its box
+of the buffer (record axis included, spec/plan.md §6.6) at output DOFs
+`offset + 1 … offset + length`, `box` the plan entry's `(offset, shape)`
+or `nothing` for the whole buffer.
 """
 struct ForcingProduct
     doc::Any
@@ -20,7 +22,7 @@ struct ForcingProduct
     src::Vector{Int}
     mu::Vector{Vector{Int}}
     w::Vector{Vector{Int}}
-    outs::Vector{Tuple{String, Int, Int}}
+    outs::Vector{Tuple{String, Int, Int, Union{Nothing, Tuple{Vector{Int}, Vector{Int}}}}}
     fs::EpochSetRef
     # The switching shifts of its shifted form (spec/methods.md §16.7, D254):
     # `(slot, p index, cells)`, empty for the plan's own document.
@@ -55,10 +57,15 @@ function forcing_product(name, kind, entry, L::DofLayout, pnames, doc)
     io = entry[kind]
     mu, w, outkey = kind == "vjp_forcing" ? ([inputs(io["lam"])], [Int[]], "vjp") :
         ([inputs(m) for m in io["mu"]], [inputs(m) for m in io["w"]], "hvp")
-    outs = Tuple{String, Int, Int}[]
+    outs = Tuple{String, Int, Int, Union{Nothing, Tuple{Vector{Int}, Vector{Int}}}}[]
+    boxes = get(io, "boxes", Dict{String, Any}())
     for pn in sort!(collect(String, keys(io[outkey])))
         x = var(String(io[outkey][pn]))
-        push!(outs, (pn, Lv.offset[x], prod(Lv.extents[x]; init = 1)))
+        len = prod(Lv.extents[x]; init = 1)
+        bx = haskey(boxes, pn) ? (Int[Int(o) for o in boxes[pn]["offset"]], Int[Int(o) for o in boxes[pn]["shape"]]) : nothing
+        bx === nothing || prod(bx[2]; init = 1) == len ||
+            bad("has an output for $pn of $len elements, not its box's $(prod(bx[2]; init = 1))")
+        push!(outs, (pn, Lv.offset[x], len, bx))
     end
     return ForcingProduct(d, length(Lv.names), src, mu, w, outs, EpochSetRef())
 end
@@ -88,10 +95,12 @@ const CONST_RECORD = -Inf
 """
 The anchors, in model time, of the records parameter `n`'s buffer of epoch
 `k` holds, in record-axis order (spec/operator-interface.md §8.4.6): EarthSciAST's
-`provider_sample_times` of its provider at the epoch's start.
+`provider_sample_times` of its provider at the epoch's start. A provider
+that reports none (a `const` source) gives `[CONST_RECORD]`, whose time is
+NaN; a discrete source that does not refresh during the run still reports
+its record's anchor.
 """
 function epoch_record_times(F::ForcingRuntime, n::String, k::Int)
-    n in F.discrete || return [CONST_RECORD]
     isdefined(EarthSciAST, :provider_sample_times) ||
         throw(UnsupportedError("forcing gradients need EarthSciAST's provider_sample_times, which the EarthSciAST in use does not have"))
     ts = try
@@ -100,6 +109,7 @@ function epoch_record_times(F::ForcingRuntime, n::String, k::Int)
         e isa InterruptException && rethrow()
         throw(ConfigError("data-fed parameter $n: reading its record times at model time $(F.epochs[k]) s failed: " * sprint(showerror, e)))
     end
+    isempty(ts) && return [CONST_RECORD]
     length(ts) == F.records[n] ||
         throw(ConfigError("data-fed parameter $n: its sample at model time $(F.epochs[k]) s holds $(length(ts)) records, not $(F.records[n])"))
     return ts
@@ -135,12 +145,38 @@ forcing_scale() = get(task_local_storage(), FORCING_SCALE_KEY, 1.0)::Float64
 with_forcing_scale(f, s::Float64) = task_local_storage(f, FORCING_SCALE_KEY, s * forcing_scale())
 
 """
-Adds the slot cotangent of parameter `n` (its buffer, record axis
-included, at `du[perm[off + e]]`) of a call at `t` into the records of the epoch whose buffer the
-call took (spec/operator-interface.md §8.4.1, §8.4.6), times `scale`.
+The forcing products' work (spec/plan.md §6.6, D283): outputs added into
+records (one per matched parameter per call) and their elements (each
+output's box).
 """
-function accumulate_forcing!(A::ForcingAdjoint, n::String, t, du, perm, off::Int, scale::Float64)
+const FORCING_WORK = (outputs = Threads.Atomic{Int}(0), elements = Threads.Atomic{Int}(0))
+
+"""`(outputs, elements)` added into forcing records so far (see [`FORCING_WORK`](@ref))."""
+forcing_work() = (FORCING_WORK.outputs[], FORCING_WORK.elements[])
+
+"""
+Adds the slot cotangent of parameter `n` of a call at `t`, its `len`
+elements at `du[perm[off + e]]`, into the records of the epoch whose buffer
+the call took (spec/operator-interface.md §8.4.1, §8.4.6), times `scale`:
+the elements of the box `bx` (`(offset, shape)` over the declared shape,
+record axis included, spec/plan.md §6.6), or of the whole buffer when `bx`
+is `nothing`. The buffer's elements outside the box are not touched.
+"""
+function accumulate_forcing!(A::ForcingAdjoint, n::String, t, du, perm, off::Int, scale::Float64, len::Int = prod(A.F.shapes[n]; init = 1), bx = nothing)
     F = A.F
+    full = F.shapes[n]
+    total = prod(full; init = 1)
+    whole = bx === nothing || (all(iszero, bx[1]) && bx[2] == full)
+    if whole
+        len == total || throw(ConfigError("its forcing product's output for $n has $len elements, not its buffer's $total"))
+    else
+        (length(bx[2]) == length(full) && all(bx[1] .+ bx[2] .<= full)) ||
+            throw(ConfigError("the box of $n's output (offset $(bx[1]), shape $(bx[2])) is not inside its buffer's shape $full"))
+        len == prod(bx[2]; init = 1) || throw(ConfigError("its forcing product's output for $n has $len elements, not its box's $(prod(bx[2]; init = 1))"))
+    end
+    Threads.atomic_add!(FORCING_WORK.outputs, 1)
+    Threads.atomic_add!(FORCING_WORK.elements, len)
+    whole || return _accumulate_box!(A, n, t, du, perm, off, scale, bx)
     ks, kt = forcing_key(F, t)
     R = F.records[n]
     k = R == 2 ? kt : ks
@@ -157,6 +193,50 @@ function accumulate_forcing!(A::ForcingAdjoint, n::String, t, du, perm, off::Int
             else
                 @inbounds for s in 1:m
                     acc[s] += scale * du[perm[off + (s - 1) * R + r]]
+                end
+            end
+        end
+    end
+    return nothing
+end
+
+function _accumulate_box!(A::ForcingAdjoint, n::String, t, du, perm, off::Int, scale::Float64, bx)
+    F = A.F
+    ks, kt = forcing_key(F, t)
+    R = F.records[n]
+    k = R == 2 ? kt : ks
+    ts = A.anchors[(n, k)]
+    m = record_length(F, n)
+    full = F.shapes[n]
+    offset, shape = bx
+    nd = length(full)
+    stride = ones(Int, nd)
+    for d in 2:nd
+        stride[d] = stride[d - 1] * full[d - 1]
+    end
+    base = sum(offset[d] * stride[d] for d in 1:nd; init = 0)
+    len = prod(shape; init = 1)
+    lock(A.lock) do
+        accs = A.acc[n]
+        for r in 1:R
+            acc = get!(() -> zeros(m), accs, ts[r])
+            # Walk the box column-major, its first dimension innermost; `e`
+            # is the buffer element (0-based) of box element `l`.
+            i = zeros(Int, nd)
+            e = base
+            for l in 1:len
+                if e % R == r - 1
+                    x = du[perm[off + l]]
+                    acc[e ÷ R + 1] += scale == 1.0 ? x : scale * x
+                end
+                d = 1
+                while d <= nd
+                    i[d] += 1
+                    e += stride[d]
+                    i[d] < shape[d] && break
+                    e -= stride[d] * shape[d]
+                    i[d] = 0
+                    d += 1
                 end
             end
         end
@@ -219,11 +299,14 @@ function forcing_cotangent!(op::PlannedOperator, kind::Symbol, u, p, t, x)
     scale = forcing_scale()
     evaluate(FP.doc, U, p, t, fs, FP.shifts) do du
         perm = FP.doc.perm
-        for (n, off, len) in FP.outs
+        for (n, off, len, bx) in FP.outs
             insorted(n, A.names) || continue
-            len == prod(A.F.shapes[n]; init = 1) ||
-                throw(ConfigError("operator $(op.name): its forcing product's output for $n has $len elements, not its buffer's $(prod(A.F.shapes[n]; init = 1))"))
-            accumulate_forcing!(A, n, t, du, perm, off, scale)
+            try
+                accumulate_forcing!(A, n, t, du, perm, off, scale, len, bx)
+            catch e
+                e isa ConfigError || rethrow()
+                throw(ConfigError("operator $(op.name): " * e.msg))
+            end
         end
     end
     return nothing
@@ -318,7 +401,7 @@ function gradient_sink(go::AbstractDict, A::ForcingAdjoint)
         isempty(params) && continue
         given = Dict(n => Set(a for a in keys(A.first[n]) if a != CONST_RECORD) for n in params)
         times = sort!(collect(union(Float64[], values(given)...)))
-        statics = Set(n for n in params if !(n in F.discrete))
+        statics = Set(n for n in params if A.anchors[(n, 1)] == [CONST_RECORD])
         nodes = Dict(n => stream_node(n) for n in params)
         shapes = Dict(n => (F.records[n] == 2 ? F.shapes[n][2:end] : F.shapes[n]) for n in params)
         dimnames = Dict(n => (F.records[n] == 2 ? dims[n][2:end] : dims[n]) for n in params)
@@ -412,7 +495,7 @@ record times of each matched discrete parameter's buffer.
 """
 function forcing_epochs(F::ForcingRuntime, names)
     return [
-        F.epochs[k] => Dict{String, Vector{Float64}}(n => epoch_record_times(F, n, k) for n in names if n in F.discrete)
+        F.epochs[k] => Dict{String, Vector{Float64}}(n => ts for (n, ts) in ((n, epoch_record_times(F, n, k)) for n in names) if ts != [CONST_RECORD])
             for k in eachindex(F.epochs)
     ]
 end

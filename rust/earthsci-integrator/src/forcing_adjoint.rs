@@ -205,6 +205,46 @@ impl Drop for ForcingAdjointGuard {
     }
 }
 
+/// A forcing product output's box in its parameter's buffer (spec/plan.md
+/// §6.6, D283): the 0-based offset and the extent along each dimension of
+/// the declared shape, record axis included.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ForcingBox {
+    pub(crate) offset: Vec<usize>,
+    pub(crate) shape: Vec<usize>,
+}
+
+impl ForcingBox {
+    /// The box of a plan entry's `boxes` member, `None` when the entry has
+    /// none (the output is over the whole buffer).
+    pub(crate) fn from_entry(v: &Value) -> Result<Option<ForcingBox>, String> {
+        if v.is_null() {
+            return Ok(None);
+        }
+        let list = |k: &str| -> Result<Vec<usize>, String> {
+            v[k].as_array()
+                .ok_or_else(|| format!("no {k}"))?
+                .iter()
+                .map(|x| {
+                    x.as_u64()
+                        .map(|x| x as usize)
+                        .ok_or_else(|| format!("{k} {x}"))
+                })
+                .collect()
+        };
+        let (offset, shape) = (list("offset")?, list("shape")?);
+        if offset.len() != shape.len() {
+            return Err("offset and shape of different lengths".into());
+        }
+        Ok(Some(ForcingBox { offset, shape }))
+    }
+
+    /// Its number of elements.
+    pub(crate) fn len(&self) -> usize {
+        self.shape.iter().product()
+    }
+}
+
 /// The forcing gradient of one reverse pass (spec/adjoint.md §6.3).
 pub struct ForcingAdjoint {
     /// The matched parameters, ascending.
@@ -241,21 +281,95 @@ impl ForcingAdjoint {
         self.shapes[name].iter().product()
     }
 
-    /// Adds the slot cotangent `du` of parameter `name` (its buffer, record
-    /// axis included) of a call that took epoch `k`'s buffer into that
-    /// epoch's records (spec/operator-interface.md §8.4.6).
-    pub(crate) fn add(&self, name: &str, k: usize, du: &[f64]) {
+    /// Adds the slot cotangent `du` of parameter `name` of a call that took
+    /// epoch `k`'s buffer into that epoch's records
+    /// (spec/operator-interface.md §8.4.6): `du` is the output over `bx`, a
+    /// box of the buffer (record axis included, spec/plan.md §6.6), or
+    /// over the whole buffer when `bx` is `None`. The buffer's elements
+    /// outside the box are not touched.
+    pub(crate) fn add(
+        &self,
+        name: &str,
+        k: usize,
+        du: &[f64],
+        bx: Option<&ForcingBox>,
+    ) -> Result<(), String> {
         let r = self.records[name];
-        let m = du.len() / r;
+        let full = &self.shapes[name];
+        let total: usize = full.iter().product();
+        let m = total / r;
+        // The buffer element (column-major over the declared shape) of each
+        // of `du`'s elements.
+        let whole = bx.is_none_or(|b| b.offset.iter().all(|&o| o == 0) && &b.shape == full);
+        if whole {
+            if du.len() != total {
+                return Err(format!("{} elements, not its buffer's {total}", du.len()));
+            }
+        } else {
+            let b = bx.expect("a box");
+            if b.shape.len() != full.len()
+                || b.offset
+                    .iter()
+                    .zip(&b.shape)
+                    .zip(full)
+                    .any(|((o, n), f)| o + n > *f)
+            {
+                return Err(format!(
+                    "its box (offset {:?}, shape {:?}) is not inside its buffer's shape {full:?}",
+                    b.offset, b.shape
+                ));
+            }
+            if du.len() != b.len() {
+                return Err(format!("{} elements, not its box's {}", du.len(), b.len()));
+            }
+        }
+        crate::planned::field_work::add(&crate::planned::field_work::FORCING_OUTPUTS, 1);
+        crate::planned::field_work::add(&crate::planned::field_work::FORCING_ELEMENTS, du.len());
         let ts = &self.anchors[name][k];
         let mut st = self.state.lock().expect("forcing adjoint");
         let accs = st.acc.entry(name.to_string()).or_default();
+        if whole {
+            for (j, &a) in ts.iter().enumerate() {
+                let acc = accs.entry(Key(a)).or_insert_with(|| vec![0.0; m]);
+                for (s, x) in acc.iter_mut().enumerate() {
+                    *x += du[s * r + j];
+                }
+            }
+            return Ok(());
+        }
+        let b = bx.expect("a box");
+        let mut stride = vec![1usize; full.len()];
+        for d in 1..full.len() {
+            stride[d] = stride[d - 1] * full[d - 1];
+        }
+        let base: usize = b.offset.iter().zip(&stride).map(|(o, s)| o * s).sum();
         for (j, &a) in ts.iter().enumerate() {
             let acc = accs.entry(Key(a)).or_insert_with(|| vec![0.0; m]);
-            for (s, x) in acc.iter_mut().enumerate() {
-                *x += du[s * r + j];
+            // Walk the box column-major, its first dimension innermost.
+            let mut i = vec![0usize; full.len()];
+            let mut e = base;
+            for &x in du {
+                if e % r == j {
+                    acc[e / r] += x;
+                }
+                // Next box position.
+                let mut d = 0;
+                loop {
+                    if d == i.len() {
+                        break;
+                    }
+                    i[d] += 1;
+                    e += stride[d];
+                    if i[d] < b.shape[d] {
+                        break;
+                    }
+                    e -= stride[d] * b.shape[d];
+                    i[d] = 0;
+                    d += 1;
+                }
             }
         }
+        Ok(())
     }
 
     /// Records the first failure of a call; the gradient then fails.

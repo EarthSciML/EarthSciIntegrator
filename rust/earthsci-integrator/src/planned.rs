@@ -700,6 +700,8 @@ pub mod field_work {
     pub(crate) static FIELD_COPIES: AtomicU64 = AtomicU64::new(0);
     pub(crate) static FIELD_COMPARISONS: AtomicU64 = AtomicU64::new(0);
     pub(crate) static TAPED_PARAMETER_BYTES: AtomicU64 = AtomicU64::new(0);
+    pub(crate) static FORCING_OUTPUTS: AtomicU64 = AtomicU64::new(0);
+    pub(crate) static FORCING_ELEMENTS: AtomicU64 = AtomicU64::new(0);
 
     pub fn set_enabled(on: bool) {
         ENABLED.store(on, Relaxed);
@@ -717,6 +719,11 @@ pub mod field_work {
         /// Bytes of parameter values an adjoint's tape holds: each held
         /// vector once, and each step's own entries.
         pub taped_parameter_bytes: u64,
+        /// Forcing product outputs added into records: one per matched
+        /// parameter per call (spec/plan.md §6.6, D283).
+        pub forcing_outputs: u64,
+        /// Elements of those outputs added: each output's box.
+        pub forcing_elements: u64,
     }
 
     impl Counts {
@@ -727,6 +734,8 @@ pub mod field_work {
                 field_copies: self.field_copies - earlier.field_copies,
                 field_comparisons: self.field_comparisons - earlier.field_comparisons,
                 taped_parameter_bytes: self.taped_parameter_bytes - earlier.taped_parameter_bytes,
+                forcing_outputs: self.forcing_outputs - earlier.forcing_outputs,
+                forcing_elements: self.forcing_elements - earlier.forcing_elements,
             }
         }
     }
@@ -737,6 +746,8 @@ pub mod field_work {
             field_copies: FIELD_COPIES.load(Relaxed),
             field_comparisons: FIELD_COMPARISONS.load(Relaxed),
             taped_parameter_bytes: TAPED_PARAMETER_BYTES.load(Relaxed),
+            forcing_outputs: FORCING_OUTPUTS.load(Relaxed),
+            forcing_elements: FORCING_ELEMENTS.load(Relaxed),
         }
     }
 
@@ -3797,7 +3808,7 @@ impl InitialProducts {
             };
             // A first-order product: its cotangent input is the one stage
             // pair's `μ`, as for an operator's `vjp_forcing`.
-            let io = serde_json::json!({"mu": [io["lam"]], "w": [{}], "hvp": io["vjp"]});
+            let io = serde_json::json!({"mu": [io["lam"]], "w": [{}], "hvp": io["vjp"], "boxes": io["boxes"]});
             PlannedHvp::load(
                 files,
                 tspan,
@@ -3839,19 +3850,19 @@ impl InitialProducts {
         if let (Some(h), Some(a)) = (&self.forcing, a) {
             let mut bad = None;
             h.eval_pairs(u0, p, t0, &pairs, |du| {
-                for (n, off, len) in &h.fout {
+                for (n, off, len, bx) in &h.fout {
                     if !a.wants(n) {
                         continue;
                     }
-                    if *len != a.buffer_len(n) {
-                        bad = Some(format!(
-                            "its output for {n} has {len} elements, not its buffer's {}",
-                            a.buffer_len(n)
-                        ));
-                        continue;
-                    }
                     let two = tl.adjoint.records.get(n) == Some(&2);
-                    a.add(n, tl.epoch_taken(two, t0), &du[*off..off + len]);
+                    if let Err(e) = a.add(
+                        n,
+                        tl.epoch_taken(two, t0),
+                        &du[*off..off + len],
+                        bx.as_ref(),
+                    ) {
+                        bad = Some(format!("its output for {n}: {e}"));
+                    }
                 }
             })
             .map_err(fail)?;
@@ -3868,7 +3879,7 @@ impl InitialProducts {
     pub(crate) fn forcing_names(&self) -> impl Iterator<Item = &str> {
         self.forcing
             .iter()
-            .flat_map(|h| h.fout.iter().map(|(n, _, _)| n.as_str()))
+            .flat_map(|h| h.fout.iter().map(|(n, _, _, _)| n.as_str()))
     }
 }
 
@@ -5011,20 +5022,18 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
             ForcingKind::Hess => x.chunks(2).map(|c| (f(c[0]), f(c[1]))).collect(),
         };
         let r = h.eval_pairs(&f(u), p, t, &pairs, |du| {
-            for (n, off, len) in &h.fout {
+            for (n, off, len, bx) in &h.fout {
                 if !a.wants(n) {
                     continue;
                 }
-                if *len != a.buffer_len(n) {
-                    a.fail(format!(
-                        "operator {}: its forcing product's output for {n} has {len} elements, not its buffer's {}",
-                        self.name,
-                        a.buffer_len(n)
-                    ));
-                    continue;
-                }
                 let two = tl.adjoint.records.get(n) == Some(&2);
-                a.add(n, tl.epoch_taken(two, t), &du[*off..off + len]);
+                if let Err(e) = a.add(n, tl.epoch_taken(two, t), &du[*off..off + len], bx.as_ref())
+                {
+                    a.fail(format!(
+                        "operator {}: its forcing product's output for {n}: {e}",
+                        self.name
+                    ));
+                }
             }
         });
         if let Err(e) = r {
@@ -8974,9 +8983,14 @@ pub(crate) struct PlannedHvp {
     /// Each output: (model DOF or parameter index, its slot).
     out: Vec<(usize, usize)>,
     /// A forcing product's outputs (spec/plan.md §6.6, D283): each matched
-    /// data-fed parameter's buffer, record axis included, as `(name,
-    /// offset, length)` in the program's output.
-    pub(crate) fout: Vec<(String, usize, usize)>,
+    /// data-fed parameter's box of its buffer, record axis included, as
+    /// `(name, offset, length, box)` in the program's output.
+    pub(crate) fout: Vec<(
+        String,
+        usize,
+        usize,
+        Option<crate::forcing_adjoint::ForcingBox>,
+    )>,
 }
 
 /// What a shifted product is built from (spec/methods.md §16.7, D254).
@@ -8998,7 +9012,7 @@ struct ShiftedProductSpec {
 /// stage pair's `μ`; any other product's io as it is.
 fn forcing_io(kind: &str, io: &Value) -> Value {
     if kind == "vjp_forcing" {
-        serde_json::json!({"mu": [io["lam"]], "w": [{}], "hvp": io["vjp"]})
+        serde_json::json!({"mu": [io["lam"]], "w": [{}], "hvp": io["vjp"], "boxes": io["boxes"]})
     } else {
         io.clone()
     }
@@ -9202,7 +9216,19 @@ impl PlannedHvp {
                     out.push((d, off + e));
                 }
             } else if forcing.contains_key(c) {
-                fout.push((c.clone(), off, len));
+                let bx = crate::forcing_adjoint::ForcingBox::from_entry(&io["boxes"][c])
+                    .map_err(|e| refuse(name, path, format!("the box of {c}: {e}")))?;
+                if bx.as_ref().is_some_and(|b| b.len() != len) {
+                    return Err(refuse(
+                        name,
+                        path,
+                        format!(
+                            "its output for {c} has {len} elements, not its box's {}",
+                            bx.as_ref().map_or(0, |b| b.len())
+                        ),
+                    ));
+                }
+                fout.push((c.clone(), off, len, bx));
             } else {
                 out.extend(parameter_outputs(params, c, (off, len)));
             }

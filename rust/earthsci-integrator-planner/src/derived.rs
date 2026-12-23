@@ -866,7 +866,14 @@ fn product(
     let map = |m: &earthsci_astdiff::IoMap| -> Value {
         Value::Object(m.iter().map(|(k, v)| (k.clone(), json!(v))).collect())
     };
-    Ok((doc, json!({"lam": map(&io.lam), "vjp": map(&io.vjp)})))
+    let mut entry = json!({"lam": map(&io.lam), "vjp": map(&io.vjp)});
+    if forcing.is_some() {
+        // §6.6 (D283): each forcing output over its box.
+        let outs: Vec<(String, String)> =
+            io.vjp.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        entry["boxes"] = crate::forcing_box::box_outputs(&mut doc, &outs)?;
+    }
+    Ok((doc, entry))
 }
 
 /// §6.6 (M4): EarthSciASTDiff's second-order product document (`hvp`,
@@ -912,14 +919,19 @@ pub fn hvp_product(
     let map = |m: &earthsci_astdiff::IoMap| -> Value {
         Value::Object(m.iter().map(|(k, v)| (k.clone(), json!(v))).collect())
     };
-    Ok((
-        out,
-        json!({
-            "mu": io.mu.iter().map(map).collect::<Vec<_>>(),
-            "w": io.w.iter().map(map).collect::<Vec<_>>(),
-            "hvp": map(&io.hvp),
-        }),
-    ))
+    let mut entry = json!({
+        "mu": io.mu.iter().map(map).collect::<Vec<_>>(),
+        "w": io.w.iter().map(map).collect::<Vec<_>>(),
+        "hvp": map(&io.hvp),
+    });
+    if wrt.1 == earthsci_astdiff::Wrt::Forcing {
+        // §6.6 (D283): each forcing output over its box.
+        let outs: Vec<(String, String)> =
+            io.hvp.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        entry["boxes"] =
+            crate::forcing_box::box_outputs(&mut out, &outs).map_err(|e| e.to_string())?;
+    }
+    Ok((out, entry))
 }
 
 /// Gives every state of `models` without a `default` the `default` `1.0`

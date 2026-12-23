@@ -91,6 +91,36 @@ def write_decay(root):
 
 
 # --------------------------------------------------------------------------
+# data_box: an hourly field on grids of 12 and 48 cells, for the boxes of
+# forcing products (spec/plan.md §6.6, D283; plan fixture forcing_box).
+
+BOX_GRIDS = (12, 48)
+
+
+def B(h, x):
+    """B_{h,x} = 1e-4 (1 + x/8 + (h mod 5)/4), hour h from the origin, cell x = 0, 1, ..."""
+    return 1.0e-4 * (1.0 + x / 8.0 + (h % 5) / 4.0)
+
+
+def write_box(root):
+    d = root / "data" / "data_box"
+    d.mkdir(parents=True, exist_ok=True)
+    for n in BOX_GRIDS:
+        for day in (1, 2):
+            with Dataset(d / f"field{n}_201601{day:02d}.nc", "w", format="NETCDF4") as nc:
+                nc.createDimension("time", 24)
+                nc.createDimension("x", n)
+                tv = nc.createVariable("time", "f8", ("time",))
+                tv.units = "hours since 2016-01-01 00:00:00"
+                tv.calendar = "standard"
+                hours = [24 * (day - 1) + k for k in range(24)]
+                tv[:] = np.array(hours, dtype=float)
+                fv = nc.createVariable("F", "f8", ("time", "x"))
+                fv.units = "s-1"
+                fv[:, :] = np.array([[B(h, x) for x in range(n)] for h in hours])
+
+
+# --------------------------------------------------------------------------
 # data_monthly (§4.5)
 
 MONTH_STARTS = [
@@ -430,6 +460,7 @@ def references():
 
 def write_all(root, refdir):
     write_decay(root)
+    write_box(root)
     write_monthly(root)
     write_points(root)
     write_reseact_mini(root)

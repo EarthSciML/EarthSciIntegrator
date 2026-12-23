@@ -290,7 +290,21 @@
       "additionalProperties": false,
       "properties": {
         "lam": {"type": "object", "additionalProperties": {"type": "string"}},
-        "vjp": {"type": "object", "additionalProperties": {"type": "string"}}
+        "vjp": {"type": "object", "additionalProperties": {"type": "string"}},
+        "boxes": {"$ref": "#/$defs/forcingBoxes"}
+      }
+    },
+    "forcingBoxes": {
+      "description": "A forcing product's boxes (spec/plan.md §6.6, D283): per output's data-fed parameter, the 0-based offset and the extent, along each dimension of its declared shape (record axis included), of the box its output is written over. Present exactly on a forcing product's entry (vjp_forcing, hess_forcing, ft_vjp_forcing, and the initial condition's vjp_forcing).",
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "required": ["offset", "shape"],
+        "additionalProperties": false,
+        "properties": {
+          "offset": {"type": "array", "items": {"type": "integer", "minimum": 0}},
+          "shape": {"type": "array", "items": {"type": "integer", "minimum": 1}}
+        }
       }
     },
     "hvpIo": {
@@ -300,7 +314,8 @@
       "properties": {
         "mu": {"type": "array", "items": {"type": "object", "additionalProperties": {"type": "string"}}},
         "w": {"type": "array", "items": {"type": "object", "additionalProperties": {"type": "string"}}},
-        "hvp": {"type": "object", "additionalProperties": {"type": "string"}}
+        "hvp": {"type": "object", "additionalProperties": {"type": "string"}},
+        "boxes": {"$ref": "#/$defs/forcingBoxes"}
       }
     },
     "derivedKind": {
