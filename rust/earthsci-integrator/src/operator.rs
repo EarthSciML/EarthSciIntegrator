@@ -456,6 +456,13 @@ pub trait Operator<T: Scalar>: Send + Sync {
     /// the calls that follow; a no-op without held inputs. A leaf calls it
     /// at the start of each of its steps, before its frozen operators.
     fn hold(&self, _u: &[T], _p: &[f64], _t: f64) {}
+    /// Whether, in the calling thread's cell scope, everything that reads
+    /// the operator's held inputs reads them at the scope's cells only, so
+    /// that evaluating them there is enough (spec/methods.md §18.5). True
+    /// of an operator without held inputs.
+    fn held_in_group(&self) -> bool {
+        !self.holds()
+    }
     /// The held input names, when the operator supports `hold_first` (D197).
     /// Return all held input names and implement [`Self::zero_held`] to opt
     /// into this policy. Operators that do not hold inputs need neither hook.
