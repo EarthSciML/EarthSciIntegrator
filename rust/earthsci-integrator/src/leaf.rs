@@ -7,7 +7,7 @@
 
 use crate::forcing::{StageHoldScope, StepHolds, StepScope, StepSpan};
 use crate::operator::{Call, JacOverScratch, MatrixStorage, MuPair, Operator, Structure};
-use crate::planned::{BlockOffsets, ColumnPoints, PlannedOperator};
+use crate::planned::{BlockOffsets, BoundParamBuffer, ColumnPoints, PlannedOperator};
 use crate::tape::{LeafPersist, Retcode};
 use crate::{Error, Scalar};
 use earthsci_integrator_solvers::controller::{Controller, ControllerKind, Decision};
@@ -144,23 +144,15 @@ impl LeafMethod {
     }
 }
 
-/// A Jacobian and the full model state, time and unbound parameters at
-/// which it was formed, compared bit for bit (D219).
+/// A Jacobian and the full model state, time, unbound parameters and held
+/// inputs at which it was formed, compared bit for bit (D219, D284).
 struct JacAt<T> {
     u: Vec<u64>,
     t: u64,
     p: Vec<u64>,
+    /// [`Bound::held_key`].
+    held: Vec<u64>,
     matrix: MatrixStorage<T>,
-}
-
-impl<T: Scalar> JacAt<T> {
-    fn matches(&self, u: &[T], t: f64, p: &[f64]) -> bool {
-        self.t == t.to_bits()
-            && self.u.len() == u.len()
-            && self.p.len() == p.len()
-            && self.u.iter().zip(u).all(|(&a, b)| a == b.to_bits_u64())
-            && self.p.iter().zip(p).all(|(&a, b)| a == b.to_bits())
-    }
 }
 
 struct LeafJacobians<T> {
@@ -364,7 +356,13 @@ pub fn jacobian_reuse_stats() -> (u64, u64) {
     (l(0), l(1))
 }
 
-fn trial_jacobian<T: Scalar>(leaf: &str, u: &[T], t: f64, p: &[f64]) -> Option<Rc<JacAt<T>>> {
+fn trial_jacobian<T: Scalar>(
+    leaf: &str,
+    u: &[T],
+    t: f64,
+    p: &[f64],
+    mut held_matches: impl FnMut(&[u64]) -> bool,
+) -> Option<Rc<JacAt<T>>> {
     JAC_REUSE.with(|cache| {
         let cache = cache.borrow();
         let entries = cache.as_ref()?.downcast_ref::<TrialJacobians<T>>()?;
@@ -373,7 +371,15 @@ fn trial_jacobian<T: Scalar>(leaf: &str, u: &[T], t: f64, p: &[f64]) -> Option<R
             .start
             .iter()
             .chain(&entry.recent)
-            .find(|jac| jac.matches(u, t, p))
+            .find(|jac| {
+                // A scoped held-key miss can skip the full model-state scan.
+                jac.t == t.to_bits()
+                    && jac.u.len() == u.len()
+                    && jac.p.len() == p.len()
+                    && held_matches(&jac.held)
+                    && jac.u.iter().zip(u).all(|(&a, b)| a == b.to_bits_u64())
+                    && jac.p.iter().zip(p).all(|(&a, b)| a == b.to_bits())
+            })
             .cloned()
     })
 }
@@ -434,7 +440,14 @@ fn put_trial_factor<T: Scalar>(leaf: &str, pair: u64, k: usize, lu: (LinearSolve
     });
 }
 
-fn save_trial_jacobian<T: Scalar>(leaf: &str, u: &[T], t: f64, p: &[f64], jac: &MatrixStorage<T>) {
+fn save_trial_jacobian<T: Scalar>(
+    leaf: &str,
+    u: &[T],
+    t: f64,
+    p: &[f64],
+    held: Vec<u64>,
+    jac: &MatrixStorage<T>,
+) {
     JAC_REUSE.with(|cache| {
         let mut cache = cache.borrow_mut();
         let entries = cache
@@ -446,6 +459,7 @@ fn save_trial_jacobian<T: Scalar>(leaf: &str, u: &[T], t: f64, p: &[f64], jac: &
             u: u.iter().map(|x| x.to_bits_u64()).collect(),
             t: t.to_bits(),
             p: p.iter().map(|x| x.to_bits()).collect(),
+            held,
             matrix: jac.clone(),
         });
         if at.t == entries.start && entry.start.is_none() {
@@ -817,28 +831,62 @@ struct Attempt {
     newton_fail: bool,
 }
 
-/// One accepted step as the adjoint needs it.
-#[derive(Debug, Clone)]
-pub struct StepData<T> {
-    pub t: f64,
-    pub h: f64,
-    /// Parameters the step's evaluations saw (bound parameters set).
-    pub p: Vec<f64>,
-    /// Stage states: Butcher `U_i`; Shu–Osher `u^(j)`, `j = 0..s`;
-    /// Rosenbrock `U_i` (`U_1 = u_n`); SDIRK the converged `Z_i`; θ-method
-    /// and IMEX Euler `[u_n, u_{n+1}]`.
-    pub y: Vec<Vec<T>>,
-    /// Rosenbrock stage increments `k_i`; implicit stage unknowns `z_i`
-    /// (linearized IMEX Euler: its increment); empty for explicit methods.
-    pub k: Vec<Vec<T>>,
-    /// The DOFs the clip after the step zeroed, if it clipped.
-    pub clip: Option<Vec<usize>>,
-    /// The time the first stage was evaluated at: `t_n`, or `t_{n−1} + h_{n−1}`
-    /// when it was the stored first-same-as-last value (spec/methods.md §3.3).
-    pub tk1: f64,
-    /// A stop step shorter than eps(|t|), accepted without computing it
-    /// (spec/methods.md §10): the identity.
-    pub skipped: bool,
+mod step_record {
+    /// One accepted step as the adjoint needs it.
+    #[derive(Debug, Clone)]
+    pub struct StepRecord<T, P> {
+        pub t: f64,
+        pub h: f64,
+        /// Parameters the step's evaluations saw, including bindings and switching shifts.
+        pub p: P,
+        /// Stage states: Butcher `U_i`; Shu–Osher `u^(j)`, `j = 0..s`;
+        /// Rosenbrock `U_i` (`U_1 = u_n`); SDIRK the converged `Z_i`; θ-method
+        /// and IMEX Euler `[u_n, u_{n+1}]`.
+        pub y: Vec<Vec<T>>,
+        /// Rosenbrock stage increments `k_i`; implicit stage unknowns `z_i`
+        /// (linearized IMEX Euler: its increment); empty for explicit methods.
+        pub k: Vec<Vec<T>>,
+        /// The DOFs the clip after the step zeroed, if it clipped.
+        pub clip: Option<Vec<usize>>,
+        /// The time the first stage was evaluated at: `t_n`, or `t_{n−1} + h_{n−1}`
+        /// when it was the stored first-same-as-last value (spec/methods.md §3.3).
+        pub tk1: f64,
+        /// A stop step shorter than eps(|t|), accepted without computing it
+        /// (spec/methods.md §10): the identity.
+        pub skipped: bool,
+    }
+}
+
+pub(crate) use step_record::StepRecord;
+
+/// One accepted step with its full parameter vector.
+pub type StepData<T> = StepRecord<T, Vec<f64>>;
+
+pub(crate) type CompactStepData<T> = StepRecord<T, crate::planned::StepParams>;
+
+impl<T> CompactStepData<T> {
+    pub(crate) fn into_full(self) -> StepData<T> {
+        let StepRecord {
+            t,
+            h,
+            p,
+            y,
+            k,
+            clip,
+            tk1,
+            skipped,
+        } = self;
+        StepData {
+            t,
+            h,
+            p: p.into_vec(),
+            y,
+            k,
+            clip,
+            tk1,
+            skipped,
+        }
+    }
 }
 
 /// The recorded steps and clip masks of a leaf invocation.
@@ -1057,6 +1105,11 @@ impl<T: Scalar> LeafSpec<T> {
         buf
     }
 
+    /// The buffer [`params`](Self::params) binds this leaf's parameters in.
+    pub(crate) fn bound_params(&self, p: &[f64]) -> BoundParamBuffer {
+        BoundParamBuffer::new(p, self.binds.iter().map(|&(i, _)| i))
+    }
+
     /// A bound invocation for the right-hand-side evaluations of a grouped
     /// subcycle's first-pair estimate (spec/methods.md §18.3, D211): over a
     /// step from `t` of size `h`, with the leaf's held inputs and frozen
@@ -1066,7 +1119,7 @@ impl<T: Scalar> LeafSpec<T> {
     pub(crate) fn estimate_rhs<'a>(
         &'a self,
         model: &'a RefCell<&'a mut [T]>,
-        p: &[f64],
+        p: &'a [f64],
         t: f64,
         h: f64,
         macro_dt: f64,
@@ -1085,8 +1138,8 @@ impl<T: Scalar> LeafSpec<T> {
             macro_step: 0,
             reuse_factor: None,
         };
-        let mut buf = p.to_vec();
-        let params = self.params(p, &mut buf, h, &call).to_vec();
+        let mut buf = self.bound_params(p);
+        let params = self.params(p, buf.as_mut_slice(), h, &call);
         let b = self.bound_over(model);
         b.set_step(t, h);
         let held = RefCell::new(HeldFrozen {
@@ -1094,8 +1147,8 @@ impl<T: Scalar> LeafSpec<T> {
             pending: Vec::new(),
         });
         let x = self.gather(&model.borrow());
-        b.freeze(&x, &params, t, h, &held);
-        EstimateRhs { b, params, model }
+        b.freeze(&x, params, t, h, &held);
+        EstimateRhs { b, p, buf, model }
     }
 
     /// The length of the model-sized buffers the leaf keeps between
@@ -1532,6 +1585,7 @@ impl<T: Scalar> LeafSpec<T> {
         &self,
         call: &LeafCall<'_>,
         out: &mut LeafOutcome<T>,
+        compact_steps: &mut Option<&mut Vec<CompactStepData<T>>>,
         lw: (&mut MethodWork<T>, &mut Vec<T>),
         pbuf: &mut [f64],
         cache: &mut Option<(f64, f64)>,
@@ -1550,26 +1604,47 @@ impl<T: Scalar> LeafSpec<T> {
         } = s;
         let skipped = tk1.is_none();
         if call.record_stages {
-            let p = self.params(call.p, pbuf, h, call);
+            let bp = self.params(call.p, pbuf, h, call);
             // A leaf with switching surfaces: the step's parameters with the
             // shifts of the mode it was taken in, which the adjoint's
             // products hold (spec/methods.md §16.7, D254).
-            let p = match sw {
+            let shifts = match sw {
                 Some(sw) => sw
-                    .held_parameters(p)
+                    .held_shifts(bp.len())
                     .map_err(|e| Error::Unimplemented(format!("leaf {}: {e}", self.id)))?,
-                None => p.to_vec(),
+                None => Vec::new(),
             };
-            out.stage_data.push(StepData {
-                t,
-                h,
-                p,
-                y: if skipped { Vec::new() } else { w.y().to_vec() },
-                k: if skipped { Vec::new() } else { w.k().to_vec() },
-                clip: clip.clone(),
-                tk1: tk1.unwrap_or(t),
-                skipped,
-            });
+            let y = if skipped { Vec::new() } else { w.y().to_vec() };
+            let k = if skipped { Vec::new() } else { w.k().to_vec() };
+            let tk1 = tk1.unwrap_or(t);
+            if let Some(steps) = compact_steps {
+                let bound = self.binds.iter().map(|&(i, _)| (i, bp[i])).collect();
+                let p = crate::planned::StepParams::new(call.p, bound, shifts);
+                steps.push(StepRecord {
+                    t,
+                    h,
+                    p,
+                    y,
+                    k,
+                    clip: clip.clone(),
+                    tk1,
+                    skipped,
+                });
+            } else {
+                let mut p = Vec::with_capacity(bp.len() + shifts.len());
+                p.extend_from_slice(bp);
+                p.extend(shifts);
+                out.stage_data.push(StepData {
+                    t,
+                    h,
+                    p,
+                    y,
+                    k,
+                    clip: clip.clone(),
+                    tk1,
+                    skipped,
+                });
+            }
         }
         if skipped {
             // Nothing is computed; the stored first-same-as-last value is
@@ -1692,7 +1767,7 @@ impl<T: Scalar> LeafSpec<T> {
         persist: &mut LeafPersist,
         call: &LeafCall<'_>,
     ) -> Result<LeafOutcome<T>, Error> {
-        self.invoke_sampled(u, persist, call, None)
+        self.invoke_sampled(u, persist, call, None, None)
     }
 
     pub(crate) fn invoke_sampled(
@@ -1701,16 +1776,17 @@ impl<T: Scalar> LeafSpec<T> {
         persist: &mut LeafPersist,
         call: &LeafCall<'_>,
         sample: Option<&mut StopSample<'_, T>>,
+        compact_steps: Option<&mut Vec<CompactStepData<T>>>,
     ) -> Result<LeafOutcome<T>, Error> {
         if let Some(plan) = &self.scope {
             return crate::scope::invoke_sampled(self, plan, u, persist, call, sample);
         }
         if !crate::profile::active() {
-            return self.invoke_global_sampled(u, persist, call, None, sample);
+            return self.invoke_global_sampled(u, persist, call, None, sample, compact_steps);
         }
         // Scoped units reach this branch on the executor that factors their matrices.
         let factored = earthsci_integrator_solvers::counters::factorizations();
-        let out = self.invoke_global_sampled(u, persist, call, None, sample)?;
+        let out = self.invoke_global_sampled(u, persist, call, None, sample, compact_steps)?;
         crate::profile::count(
             &self.id,
             crate::profile::Counter::Factorizations,
@@ -1728,7 +1804,7 @@ impl<T: Scalar> LeafSpec<T> {
         call: &LeafCall<'_>,
         stage_constant: Option<&[T]>,
     ) -> Result<LeafOutcome<T>, Error> {
-        self.invoke_global_sampled(u, persist, call, stage_constant, None)
+        self.invoke_global_sampled(u, persist, call, stage_constant, None, None)
     }
 
     pub(crate) fn invoke_global_sampled(
@@ -1738,6 +1814,7 @@ impl<T: Scalar> LeafSpec<T> {
         call: &LeafCall<'_>,
         stage_constant: Option<&[T]>,
         sample: Option<&mut StopSample<'_, T>>,
+        compact_steps: Option<&mut Vec<CompactStepData<T>>>,
     ) -> Result<LeafOutcome<T>, Error> {
         if !self.is_partial() {
             let bg: &[T] = &[];
@@ -1751,6 +1828,7 @@ impl<T: Scalar> LeafSpec<T> {
                 call,
                 stage_constant,
                 sample,
+                compact_steps,
             );
             self.put_work(w);
             return out;
@@ -1782,6 +1860,7 @@ impl<T: Scalar> LeafSpec<T> {
                 call,
                 stage_constant,
                 Some(&mut scatter),
+                compact_steps,
             )
         } else if call.record_stages {
             self.invoke_with(
@@ -1792,6 +1871,7 @@ impl<T: Scalar> LeafSpec<T> {
                 call,
                 stage_constant,
                 None,
+                compact_steps,
             )
         } else {
             // The calls write their leaf states into `u` itself, which
@@ -1808,6 +1888,7 @@ impl<T: Scalar> LeafSpec<T> {
                 call,
                 stage_constant,
                 None,
+                compact_steps,
             );
             if out.is_err() {
                 put_runs(u, &w.runs, &x0);
@@ -1983,6 +2064,7 @@ impl<T: Scalar> LeafSpec<T> {
         call: &LeafCall<'_>,
         stage_constant: Option<&[T]>,
         mut sample: Option<&mut StopSample<'_, T>>,
+        mut compact_steps: Option<&mut Vec<CompactStepData<T>>>,
     ) -> Result<LeafOutcome<T>, Error> {
         let LeafWork { m: w, fsal, .. } = lw;
         let mut b = match background {
@@ -2026,12 +2108,8 @@ impl<T: Scalar> LeafSpec<T> {
             t1,
             next: 0,
         };
-        // Bound parameters are written into a copy of p (none when nothing is bound).
-        let mut pbuf: Vec<f64> = if self.binds.is_empty() {
-            Vec::new()
-        } else {
-            call.p.to_vec()
-        };
+        let mut params = self.bound_params(call.p);
+        let pbuf = params.as_mut_slice();
         // spec/methods.md §3.3: the stored first-same-as-last value, in `fsal`,
         // is valid while `cache` holds the time it was evaluated at and the
         // size of the step that bound its parameters. It is invalid at entry
@@ -2116,7 +2194,9 @@ impl<T: Scalar> LeafSpec<T> {
                             if match_point {
                                 let mut cached = None;
                                 b.model(uu, &[], |state, _| {
-                                    cached = trial_jacobian(leaf, state, tt, call.p);
+                                    cached = trial_jacobian(leaf, state, tt, call.p, |held| {
+                                        b.held_key_matches(held)
+                                    });
                                 });
                                 if let Some(cached) = cached {
                                     o.clone_from(&cached.matrix);
@@ -2139,9 +2219,11 @@ impl<T: Scalar> LeafSpec<T> {
                                 crate::lanes::count(&JAC_REUSE_STATS[0], 1);
                             }
                             if match_point {
-                                b.model(uu, &[], |state, _| {
-                                    save_trial_jacobian(leaf, state, tt, call.p, o);
-                                });
+                                if let Some(held) = b.held_key() {
+                                    b.model(uu, &[], |state, _| {
+                                        save_trial_jacobian(leaf, state, tt, call.p, held, o);
+                                    });
+                                }
                             }
                         };
                         let mut ftf = |o: &mut [T], uu: &[T], tt: f64| match sw {
@@ -2365,7 +2447,7 @@ impl<T: Scalar> LeafSpec<T> {
                     }
                     None
                 } else {
-                    let a = take(w, &mut pbuf, fsal, cache, u, t, h, false);
+                    let a = take(w, pbuf, fsal, cache, u, t, h, false);
                     if a.singular {
                         return Err(Error::Run(format!(
                             "replay: leaf {}: W is singular on recorded step {i}",
@@ -2393,8 +2475,9 @@ impl<T: Scalar> LeafSpec<T> {
                 self.accept(
                     call,
                     &mut out,
+                    &mut compact_steps,
                     (w, fsal),
-                    &mut pbuf,
+                    pbuf,
                     &mut cache,
                     u,
                     step,
@@ -2447,7 +2530,7 @@ impl<T: Scalar> LeafSpec<T> {
                 None if kpp_rule => fix(dtmin.max(1e-5), t0),
                 None => {
                     // The build refuses a "leaf" binding here (spec/methods.md §9).
-                    let pb = self.params(call.p, &mut pbuf, 0.0, call);
+                    let pb = self.params(call.p, pbuf, 0.0, call);
                     let inp = InitDtInput {
                         u0: u,
                         t0,
@@ -2544,8 +2627,9 @@ impl<T: Scalar> LeafSpec<T> {
                 self.accept(
                     call,
                     &mut out,
+                    &mut compact_steps,
                     (w, fsal),
-                    &mut pbuf,
+                    pbuf,
                     &mut cache,
                     u,
                     step,
@@ -2563,7 +2647,7 @@ impl<T: Scalar> LeafSpec<T> {
                 newton_fail,
             } = {
                 self.begin_attempt();
-                take(w, &mut pbuf, fsal, cache, u, t, h, adaptive)
+                take(w, pbuf, fsal, cache, u, t, h, adaptive)
             };
             self.end_attempt(e);
             let violation = !singular
@@ -2592,7 +2676,7 @@ impl<T: Scalar> LeafSpec<T> {
                         // ends there.
                         let s = sw.expect("checked");
                         let (lo, hi) = self.locate(s, &mon, call.p, h, t, |x| {
-                            let a = take(w, &mut pbuf, fsal, cache, u, t, x, false);
+                            let a = take(w, pbuf, fsal, cache, u, t, x, false);
                             (!a.singular && !a.newton_fail).then(|| w.unew().to_vec())
                         });
                         event = Some((t, lo, hi));
@@ -2656,8 +2740,9 @@ impl<T: Scalar> LeafSpec<T> {
             self.accept(
                 call,
                 &mut out,
+                &mut compact_steps,
                 (w, fsal),
-                &mut pbuf,
+                pbuf,
                 &mut cache,
                 u,
                 step,
@@ -2862,7 +2947,8 @@ pub struct Bound<'a, T: Scalar> {
 /// ([`LeafSpec::estimate_rhs`]).
 pub(crate) struct EstimateRhs<'a, T: Scalar> {
     b: Bound<'a, T>,
-    params: Vec<f64>,
+    p: &'a [f64],
+    buf: BoundParamBuffer,
     model: &'a RefCell<&'a mut [T]>,
 }
 
@@ -2880,7 +2966,12 @@ impl<T: Scalar> EstimateRhs<'_, T> {
                 .collect()
         };
         let mut f = vec![T::zero(); xl.len()];
-        self.b.rhs(&mut f, &xl, &self.params, t);
+        let p = if leaf.binds.is_empty() {
+            self.p
+        } else {
+            self.buf.as_slice()
+        };
+        self.b.rhs(&mut f, &xl, p, t);
         for (&j, &v) in leaf.dofs.iter().zip(&f) {
             if let Ok(i) = err.binary_search(&j) {
                 out[i] += v;
@@ -3237,6 +3328,38 @@ impl<T: Scalar> Bound<'_, T> {
                 self.model(u, &[], |uu, _| op.hold(uu, p, t));
             }
         }
+    }
+
+    /// The bits of the held inputs [`Bound::hold_inputs`] took, in the
+    /// operators' order, for the key of a kept Jacobian (D284); `None` when
+    /// an operator's are not known.
+    fn held_key(&self) -> Option<Vec<u64>> {
+        let _scope = self.scope();
+        let mut key = Vec::new();
+        self.visit_held_key(&mut |slice| {
+            key.extend(slice.iter().map(|x| x.to_bits()));
+            true
+        })
+        .then_some(key)
+    }
+
+    // Called inside the step scope entered by model().
+    fn held_key_matches(&self, mut key: &[u64]) -> bool {
+        self.visit_held_key(&mut |slice| {
+            let Some((bits, rest)) = key.split_at_checked(slice.len()) else {
+                return false;
+            };
+            key = rest;
+            slice.iter().zip(bits).all(|(x, &b)| x.to_bits() == b)
+        }) && key.is_empty()
+    }
+
+    fn visit_held_key(&self, visit: &mut dyn FnMut(&[f64]) -> bool) -> bool {
+        self.leaf
+            .ops
+            .iter()
+            .chain(&self.leaf.frozen)
+            .all(|op| op.visit_held_key(visit))
     }
 
     /// The frozen operators' sum over the leaf's DOFs, or an empty vector
@@ -3773,7 +3896,7 @@ mod tests {
             &MatrixStorage::<f64>::zeros(Structure::Dense, 1),
         );
         assert_eq!(*trial_start_jacobian::<f64>("leaf").unwrap(), jac);
-        assert!(trial_jacobian("leaf", &[1.0], 0.0, &[]).is_none());
+        assert!(trial_jacobian("leaf", &[1.0], 0.0, &[], |_| true).is_none());
     }
 
     #[test]
@@ -3785,18 +3908,41 @@ mod tests {
         let scope = JacReuseScope::enter::<f64>(t, JacobianReuse::Start);
         let mut start = MatrixStorage::zeros(Structure::Dense, 1);
         start.add(0, 0, 2.0);
-        save_trial_jacobian(leaf, &u, t, &p, &start);
+        save_trial_jacobian(leaf, &u, t, &p, vec![5], &start);
 
         let midpoint = MatrixStorage::zeros(Structure::Dense, 1);
         for m in [0.5, 0.25, 0.125] {
-            save_trial_jacobian(leaf, &u, m, &p, &midpoint);
-            assert_eq!(trial_jacobian(leaf, &u, t, &p).unwrap().matrix, start);
+            save_trial_jacobian(leaf, &u, m, &p, vec![5], &midpoint);
+            assert_eq!(
+                trial_jacobian(leaf, &u, t, &p, |held| held == [5])
+                    .unwrap()
+                    .matrix,
+                start
+            );
         }
-        // A different model background or unbound parameter is a different start.
-        assert!(trial_jacobian(leaf, &[1.0, 4.0], t, &p).is_none());
-        assert!(trial_jacobian(leaf, &u, t, &[4.0]).is_none());
+        // A different model background, unbound parameter or held input is a
+        // different start.
+        assert!(trial_jacobian(leaf, &[1.0, 4.0], t, &p, |held| held == [5]).is_none());
+        assert!(trial_jacobian(leaf, &u, t, &[4.0], |held| held == [5]).is_none());
+        assert!(trial_jacobian(leaf, &u, t, &p, |held| held == [6]).is_none());
         drop(scope);
-        assert!(trial_jacobian(leaf, &u, t, &p).is_none());
+        assert!(trial_jacobian(leaf, &u, t, &p, |held| held == [5]).is_none());
+    }
+
+    #[test]
+    fn trial_jacobian_checks_held_before_state_bits() {
+        let _scope = JacReuseScope::enter::<f64>(0.0, JacobianReuse::Start);
+        let jac = MatrixStorage::zeros(Structure::Dense, 1);
+        save_trial_jacobian("leaf", &[1.0, 2.0], 0.0, &[], vec![5], &jac);
+
+        // A state mismatch would short-circuit a lookup that checks state first.
+        let mut checked_held = false;
+        let cached = trial_jacobian("leaf", &[1.0, 3.0], 0.0, &[], |held| {
+            checked_held = true;
+            held == [6]
+        });
+        assert!(checked_held);
+        assert!(cached.is_none());
     }
 
     #[test]

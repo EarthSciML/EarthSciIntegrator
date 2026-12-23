@@ -113,7 +113,7 @@ fn run_case(
     std::fs::write(dir.join("model.esm"), serde_json::to_vec(model).unwrap()).unwrap();
     let mut rc = config.clone();
     rc["model"] = json!("model.esm");
-    rc["passes"] = json!({"solve_invariants": on});
+    rc["passes"]["solve_invariants"] = json!(on);
     std::fs::write(dir.join("case.run.json"), serde_json::to_vec(&rc).unwrap()).unwrap();
     plan(
         &dir.join("case.run.json"),
@@ -691,4 +691,58 @@ fn xla_compiler_reads_invariant_observeds() {
             }
         }
     }
+}
+
+/// D280: with the pass of kept observeds off, an observed of parameters is
+/// invariant, and one the residual reads as a join key or as a subscript
+/// under a join keeps its definition there. `V.flux` reads `V.cap`, which a
+/// recovery scales, so it is not itself invariant.
+#[test]
+fn build_time_reads_are_not_invariant() {
+    let fx = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/conformance/plans/fixtures/kept_observeds/build_time.esm");
+    let mut m: Value = serde_json::from_slice(&std::fs::read(fx).unwrap()).unwrap();
+    let at = |x: &str, i: &str| json!({"op": "index", "args": [x, i]});
+    let op = |o: &str, a: Vec<Value>| json!({"op": o, "args": a});
+    let v = &mut m["models"]["V"];
+    v["variables"]["cap"] = json!({"type": "parameter", "default": 1.0});
+    let source = v["equations"][0]["rhs"]["expr"].take();
+    v["equations"][0]["rhs"]["expr"] = op("*", vec![json!("cap"), source]);
+    let balance = op(
+        "-",
+        vec![
+            op(
+                "+",
+                vec![
+                    op("*", vec![at("Grid.rate", "j"), at("v", "j")]),
+                    op("^", vec![at("v", "j"), json!(3)]),
+                ],
+            ),
+            at("flux", "j"),
+        ],
+    );
+    v["equations"][2] = json!({
+        "lhs": {"op": "faq", "args": [], "output_idx": ["j"], "ranges": {"j": {"from": "tgt"}}, "expr": balance},
+        "rhs": 0.0
+    });
+    let config = json!({
+        "esm_integrator": "0.1.0",
+        "passes": {"kept_observeds": false},
+        "operators": {"du": {"select": {"components": "U"}}, "eq": {"select": {"variables": ["V.v"]}}},
+        "step": {"dt": 0.25},
+        "schedule": {"sequence": [
+            {"leaf": "du", "alg": "ForwardEuler", "dt": "step", "control": {"dt_scope": "global"}},
+            {"solve": "eq", "unknowns": ["V.v"], "method": {
+                "newton": {}, "converged": {"residual": 1e-12}, "maxiter": 50,
+                "recover": [{"scale_param": "V.cap", "by": 0.5, "max": 1}]}}
+        ]}
+    });
+    let runs = both("build_time", &m, &config);
+    assert_eq!(
+        runs[0].0["invariant"],
+        json!(["Grid.factor", "Grid.rate", "Grid.raw"])
+    );
+    assert!(runs[1].0.get("invariant").is_none());
+    assert_eq!(runs[0].1.outputs, runs[1].1.outputs);
+    assert!(runs[0].1.outputs.len() > 1);
 }

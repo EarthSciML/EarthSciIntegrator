@@ -15,7 +15,7 @@
 
 use serde_json::{json, Map, Value};
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -97,8 +97,37 @@ pub fn set_enabled(on: bool) {
     STATE.store(if on { 2 } else { 1 }, Ordering::Relaxed);
 }
 
+/// Copies the length of the domain made while a group's work ran in its
+/// cell scope, by what was copied: how many, and their eight-byte elements.
+static DOMAIN_COPIES: Mutex<BTreeMap<&'static str, [u64; 2]>> = Mutex::new(BTreeMap::new());
+
+/// Counts a copy of `n` elements, the length of the domain, when it is made
+/// inside a group's cell scope: a group's work has no need of one, and one
+/// makes a cell's cost grow with the domain (spec/methods.md §18.5).
+#[inline]
+pub(crate) fn domain_copy(what: &'static str, n: usize) {
+    if enabled() && crate::planned::in_cell_scope() {
+        let mut copies = DOMAIN_COPIES.lock().unwrap_or_else(|e| e.into_inner());
+        let c = copies.entry(what).or_default();
+        c[0] += 1;
+        c[1] += n as u64;
+    }
+}
+
+/// The copies [`domain_copy`] counted since the last [`reset`]: what, how
+/// many and their bytes.
+#[doc(hidden)]
+pub fn domain_copies() -> Vec<(&'static str, u64, u64)> {
+    let copies = DOMAIN_COPIES.lock().unwrap_or_else(|e| e.into_inner());
+    copies.iter().map(|(&w, c)| (w, c[0], 8 * c[1])).collect()
+}
+
 /// Forgets everything counted so far.
 pub fn reset() {
+    DOMAIN_COPIES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
     *table() = Table::default();
 }
 
@@ -240,6 +269,16 @@ struct Table {
     xla_step_runs: u64,
     macro_steps: u64,
     run_seconds: f64,
+    /// Samples taken inside a group, by [`Sample`]: at its cells, and over
+    /// the whole domain.
+    group_samples: [[u64; 2]; 2],
+}
+
+/// What a group samples and holds (spec/methods.md §18.5).
+#[derive(Clone, Copy)]
+pub(crate) enum Sample {
+    HeldInputs,
+    SwitchingValues,
 }
 
 fn table() -> std::sync::MutexGuard<'static, Table> {
@@ -338,6 +377,14 @@ pub(crate) fn run(lowered: bool) -> Option<Span<'static>> {
 pub(crate) fn macro_steps(n: usize) {
     if enabled() {
         table().macro_steps += n as u64;
+    }
+}
+
+/// Counts a sample taken inside a group according to the producer's
+/// evaluation scope (D283).
+pub(crate) fn group_sample(what: Sample, whole: bool) {
+    if enabled() {
+        table().group_samples[what as usize][usize::from(whole)] += 1;
     }
 }
 
@@ -693,6 +740,16 @@ pub fn report() -> Value {
     if t.xla_step_runs > 0 {
         run.insert("xla_step_runs".into(), json!(t.xla_step_runs));
     }
+    let names = ["held_inputs", "switching_values"];
+    let samples: Map<String, Value> = names
+        .iter()
+        .zip(t.group_samples)
+        .filter(|(_, [group, domain])| group + domain > 0)
+        .map(|(n, [group, domain])| (n.to_string(), json!({"group": group, "domain": domain})))
+        .collect();
+    if !samples.is_empty() {
+        run.insert("group_samples".into(), Value::Object(samples));
+    }
     json!({
         "format": "earthsci-integrator profile",
         "version": FORMAT_VERSION,
@@ -737,6 +794,14 @@ pub fn format_table(r: &Value) -> String {
         let _ = writeln!(
             o,
             "  {n} xla_step runs included in totals only (detailed counters unavailable)"
+        );
+    }
+    for (what, n) in run["group_samples"].as_object().into_iter().flatten() {
+        let _ = writeln!(
+            o,
+            "  {what} sampled inside groups: {} at the group's cells, {} over the whole domain",
+            u(&n["group"]),
+            u(&n["domain"])
         );
     }
     let nodes = r["nodes"].as_array().cloned().unwrap_or_default();

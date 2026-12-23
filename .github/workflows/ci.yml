@@ -18,7 +18,23 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Holds a pull request's CI until a reviewer of the `pr-ci` environment
+  # (normally codebot, once it has reviewed the commit) approves the run.
+  # On other events it passes at once. Don't skip it there instead: a skipped job
+  # also skips all jobs after it that don't override `if`, so CI on main and
+  # releases would silently shrink.
+  approve:
+    name: CI approval (CI)
+    runs-on: ubuntu-latest
+    permissions: {}
+    environment:
+      name: ${{ github.event_name == 'pull_request' && 'pr-ci' || '' }}   # only pull requests wait
+      deployment: false
+    steps:
+      - run: echo "CI approved"
+
   schemas:
+    needs: approve
     name: Schemas and fixtures (conformance tier 0)
     runs-on: ubuntu-latest
     steps:
@@ -56,23 +72,25 @@ jobs:
           fi
 
   julia:
-    name: Julia ${{ matrix.version }}
+    needs: approve
+    name: Julia ${{ matrix.version }}${{ matrix.registry == 'cached' && ' (cached registry)' || '' }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
         version: ["1.10", "1"]
+        registry: ${{ fromJSON(github.event_name == 'pull_request' && '["fresh", "cached"]' || '["fresh"]') }}
     steps:
       - uses: actions/checkout@v7
       - name: Test Julia depot cache logic
-        if: matrix.version == '1.10'
+        if: matrix.version == '1.10' && matrix.registry == 'fresh'
         run: bash tests/ci/julia-depot-cache.sh
       - uses: julia-actions/setup-julia@v3
         id: julia
         with:
           version: ${{ matrix.version }}
       - name: Check the EarthSciAST compatibility floor
-        if: matrix.version == '1.10'
+        if: matrix.version == '1.10' && matrix.registry == 'fresh'
         run: julia --startup-file=no tests/ci/julia-compat.jl
       - name: Julia cache key
         id: julia-cache-key
@@ -91,12 +109,16 @@ jobs:
             ~/.julia/compiled
             ~/.julia/scratchspaces
           key: ${{ steps.julia-cache-key.outputs.key }}
-          restore-keys: ${{ steps.julia-cache-key.outputs.restore-keys }}
-      - name: Prepare Julia package images
+          restore-keys: ${{ matrix.registry == 'cached' && steps.julia-cache-key.outputs.project-prefix || steps.julia-cache-key.outputs.restore-keys }}
+      - name: Prepare Julia depot
         env:
           CACHE_WRITE: ${{ steps.julia-cache-key.outputs.write }}
           CACHE_MATCHED_KEY: ${{ steps.julia-cache.outputs.cache-matched-key }}
-        run: bash tools/julia-depot-cache.sh prepare ~/.julia "$CACHE_WRITE" "$CACHE_MATCHED_KEY" >> "$GITHUB_ENV"
+          CACHE_PROJECT_PREFIX: ${{ steps.julia-cache-key.outputs.project-prefix }}
+          REGISTRY_MODE: ${{ matrix.registry }}
+        run: |
+          bash tools/julia-depot-cache.sh prepare ~/.julia "$CACHE_WRITE" "$CACHE_MATCHED_KEY" >> "$GITHUB_ENV"
+          bash tools/julia-depot-cache.sh registry ~/.julia "$REGISTRY_MODE" "$CACHE_MATCHED_KEY" "$CACHE_PROJECT_PREFIX" >> "$GITHUB_ENV"
       - name: Snapshot the restored depot
         id: julia-depot-before
         if: steps.julia-cache-key.outputs.write == 'true'
@@ -104,10 +126,13 @@ jobs:
       # The tests validate the result files they write against
       # spec/schemas/result.schema.json with Python's jsonschema.
       - uses: actions/setup-python@v7
+        if: env.JULIA_CI_REGISTRY != ''
         with:
           python-version: "3.12"
-      - run: pip install "jsonschema>=4.18"
+      - if: env.JULIA_CI_REGISTRY != ''
+        run: pip install "jsonschema>=4.18"
       - name: Test
+        if: env.JULIA_CI_REGISTRY != ''
         # Test-only dependencies (OrdinaryDiffEq, SciMLSensitivity, Zygote)
         # live in julia/EarthSciIntegrator.jl/test/Project.toml. Four threads,
         # so the M3 invariance variants with 2 to 4 executor threads run them
@@ -115,27 +140,36 @@ jobs:
         # Use a lighter optimization level for the tests' generated code.
         # Julia can reuse dependency package images compiled at higher levels.
         # Keep EarthSciAST's default workload to reuse restored package images.
-        run: julia --project=julia/EarthSciIntegrator.jl -e 'using Pkg; @info "Julia runner CPU" Sys.CPU_NAME; Pkg.test(julia_args=`-O1`)'
+        run: |
+          julia --project=julia/EarthSciIntegrator.jl -e '
+            using Pkg
+            @info "Julia runner CPU" Sys.CPU_NAME
+            if ENV["JULIA_CI_REGISTRY"] == "cached"
+                @info "Resolving against the registry from the matching main CI depot"
+                Pkg.instantiate(; update_registry=false, allow_autoprecomp=false)
+            end
+            Pkg.test(julia_args=`-O1`)'
         env:
           JULIA_NUM_THREADS: "4"
           # Limit the compiled variants stored for each package.
           JULIA_MAX_NUM_PRECOMPILE_FILES: "3"
-      - name: Did the run precompile or install anything?
-        id: julia-depot-changed
-        if: ${{ !cancelled() && steps.julia-depot-before.outcome == 'success' }}
+      - name: Check whether to save the Julia depot
+        id: julia-depot-save
+        if: steps.julia-depot-before.outcome == 'success'
+        env:
+          CACHE_MATCHED_KEY: ${{ steps.julia-cache.outputs.cache-matched-key }}
+          CACHE_PROJECT_PREFIX: ${{ steps.julia-cache-key.outputs.project-prefix }}
         run: |
           bash tools/julia-depot-cache.sh snapshot ~/.julia > "$RUNNER_TEMP/julia-depot.after"
-          bash tools/julia-depot-cache.sh changed "$RUNNER_TEMP/julia-depot.before" "$RUNNER_TEMP/julia-depot.after" >> "$GITHUB_OUTPUT"
+          bash tools/julia-depot-cache.sh should-save "$RUNNER_TEMP/julia-depot.before" "$RUNNER_TEMP/julia-depot.after" "$CACHE_MATCHED_KEY" "$CACHE_PROJECT_PREFIX" >> "$GITHUB_OUTPUT"
       - name: Save Julia depot
-        if: >-
-          ${{ !cancelled() && steps.julia-depot-before.outcome == 'success' &&
-          steps.julia-depot-changed.outputs.changed == 'true' }}
+        if: steps.julia-depot-save.outputs.save == 'true'
         uses: actions/cache/save@v6
         with:
           path: *julia-depot
           key: ${{ steps.julia-cache-key.outputs.key }}
       - name: Upload conformance result files
-        if: always()
+        if: always() && matrix.registry == 'fresh'
         uses: actions/upload-artifact@v7
         with:
           name: julia-m1-results-${{ matrix.version }}
@@ -143,6 +177,7 @@ jobs:
           if-no-files-found: ignore
 
   rust:
+    needs: approve
     name: Rust
     runs-on: ubuntu-latest
     env:
@@ -209,6 +244,7 @@ jobs:
   # lowered run must equal the host's bit for bit (tests/xla_step_m1.rs,
   # `strict`), and as the runner's CPU allows, within their tolerance.
   rust-xla:
+    needs: approve
     name: Rust (whole-step XLA)
     runs-on: ubuntu-latest
     timeout-minutes: 90
