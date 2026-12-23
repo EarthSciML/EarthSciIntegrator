@@ -12,6 +12,7 @@ pub mod codes {
     pub const UNSUPPORTED_PARAMETER_UPDATE: &str = "unsupported_parameter_update";
     pub const UNSUPPORTED_FORCING: &str = "unsupported_forcing";
     pub const UNSUPPORTED_FORCING_ADJOINT: &str = "unsupported_forcing_adjoint";
+    pub const UNSUPPORTED_IC_ADJOINT: &str = "unsupported_ic_adjoint";
     pub const UNSUPPORTED_INDEX_SET: &str = "unsupported_index_set";
     pub const UNSUPPORTED_MAP_PARAMETER_TARGET: &str = "unsupported_map_parameter_target";
     pub const MAP_PARAMETER_TARGET_INVALID: &str = "map_parameter_target_invalid";

@@ -354,7 +354,11 @@ pub fn ic_reads(flat: &FlattenedSystem) -> BTreeSet<String> {
 /// The names the expressions `roots` and the observeds `observeds` read,
 /// directly or through observed definitions, transitively; the observeds
 /// themselves included.
-pub fn reads_through(flat: &FlattenedSystem, roots: &[&Expr], observeds: &[String]) -> BTreeSet<String> {
+pub fn reads_through(
+    flat: &FlattenedSystem,
+    roots: &[&Expr],
+    observeds: &[String],
+) -> BTreeSet<String> {
     let defs: BTreeMap<&str, &Expr> = flat
         .equations
         .iter()

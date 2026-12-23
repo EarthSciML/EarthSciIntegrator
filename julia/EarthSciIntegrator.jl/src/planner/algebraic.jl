@@ -1562,7 +1562,7 @@ end
 spec/plan.md §7.6, spec/run-config.md §8 rule 11 (D283): refuses a data-fed
 parameter of `forcing` (a `forcing:` entry's match) that a reader without a
 forcing product reads, as the author's schedule or equations call for it:
-an `ic` equation, an algebraic operator's residual (a `solve` node's), or an
+an algebraic operator's residual (a `solve` node's), or an
 operator's held-values document (held inputs of the author's splitting,
 §5.4.1). The optimization passes that move a reader into another document
 (kept, handed) do not run with `adjoint`, so they never decide this. The
@@ -1572,10 +1572,6 @@ function check_forcing_readers(ctx, forcing)
     isempty(forcing) && return nothing
     m = ctx.model
     readers = Tuple{String, String}[]
-    ic = ic_read_names(m.flat)
-    for f in forcing
-        f in ic && push!(readers, (f, "an ic equation"))
-    end
     for name in sort!(collect(keys(ctx.ops)))
         op = ctx.ops[name]
         is_algebraic(op) || continue
@@ -1598,6 +1594,130 @@ function check_forcing_readers(ctx, forcing)
         "unsupported_forcing_adjoint", at,
         "$param is read by $reader, which has no forcing product: its gradient is not implemented (spec/adjoint.md §6.3)"
     )
+end
+
+const INITIAL_DOCUMENT = "derived/initial-condition.rhs.esm"
+const INITIAL_VJP_DOCUMENT = "derived/initial-condition.vjp.esm"
+const INITIAL_VJP_FORCING_DOCUMENT = "derived/initial-condition.vjp_forcing.esm"
+
+"""
+    initial_document(m, rhs) -> Dict
+
+§6.15 (D284): the initial-condition document of the right-hand-side document
+`rhs`, the same document with each state's equation `D(x)` set to its `ic`
+expression, or to its zero right-hand side when it has none, and no `ic`
+equations. Evaluated at ``t_0``, its right-hand side is the initial state the
+`ic` equations give, so its products with respect to the parameters and the
+data-fed parameters are those of the initial state.
+"""
+function initial_document(m::PlanModel, rhs::AbstractDict)
+    doc = deepcopy(rhs)
+    for model in values(doc["models"])
+        _initial_model!(m, model)
+    end
+    return doc
+end
+
+_lhs_op(e) = (l = e["lhs"]; l isa AbstractDict ? get(l, "op", nothing) : nothing)
+
+function _initial_model!(m::PlanModel, model)
+    eqs = get(model, "equations", nothing)
+    if eqs !== nothing
+        ics = Dict{String, Any}()
+        for e in eqs
+            _lhs_op(e) == "ic" || continue
+            x = e["lhs"]["args"][1]
+            x isa AbstractString || error("the initial-condition document: an ic equation of an element ($(e["lhs"]))")
+            ics[String(x)] = e["rhs"]
+        end
+        filter!(e -> _lhs_op(e) != "ic", eqs)
+        for e in eqs
+            _lhs_op(e) == "D" || continue
+            x = String(e["lhs"]["args"][1])
+            e["rhs"] = haskey(ics, x) ? ics[x] : zero_rhs(m, x)
+        end
+    end
+    for s in values(get(model, "subsystems", Dict{String, Any}()))
+        _initial_model!(m, s)
+    end
+    return model
+end
+
+"""
+    initial_condition!(b, ctx, derived, wrt_params, wrt_forcing)
+
+§6.15 (D284): when an `ic` equation reads (through observeds, as D280
+follows build-time reads) a parameter, field or data-fed parameter of
+`adjoint.wrt`, the initial-condition document, built from the first
+right-hand-side operator's document, and its `vjp` products on the
+parameters axis (the parameters and fields it reads) and on the forcing axis
+(the data-fed parameters it reads), with the plan's `initial_condition`
+entry. A plan whose `ic` equations read nothing of `wrt` gets none. An `ic`
+equation that reads a state whose own `ic` equation reads something of `wrt`
+is refused (`unsupported_ic_adjoint`).
+"""
+function initial_condition!(b, ctx, derived, wrt_params, wrt_forcing)
+    m = ctx.model
+    ic_all = ic_read_names(m.flat)
+    params = String[p for p in wrt_params if p in ic_all]
+    forcing = String[f for f in wrt_forcing if f in ic_all]
+    isempty(params) && isempty(forcing) && return nothing
+    wanted = vcat(params, forcing)
+    per = Dict{String, Set{String}}(String(x) => reads_from(m.flat, ASTExpr[e]) for (x, e) in m.flat.field_ics)
+    for x in sort!(collect(keys(per))), y in sort!(collect(per[x]))
+        (y == x || !haskey(per, y)) && continue
+        i = findfirst(in(per[y]), wanted)
+        i === nothing && continue
+        refuse(
+            "unsupported_ic_adjoint", "/adjoint/wrt",
+            "$(wanted[i]) is read by the ic equation of $y, whose initial value the ic equation of $x reads: the gradient through the initial condition is not implemented for it (spec/adjoint.md §6.2)"
+        )
+    end
+    # The first right-hand-side operator's document, or, with none, the
+    # right-hand-side document of no terms (as the state document, §6.11).
+    names = sort!(collect(keys(ctx.ops)))
+    k = findfirst(o -> !is_algebraic(ctx.ops[o]), names)
+    name = k === nothing ? "state" : names[k]
+    rhs = k === nothing ? rhs_document(m, "state", Term[]) : artifacts!(b, ctx, ctx.ops[name]).rhs.doc
+    src = DerivedDocument(initial_document(m, rhs))
+    failed(w, e) = refuse(
+        "unsupported_ic_adjoint", "/adjoint/wrt",
+        "$w is read by an ic equation, whose product could not be built from operator $name's document: " * sprint(showerror, e)
+    )
+    sha(d) = bytes2hex(sha256(Vector{UInt8}(d.bytes)))
+    ios = Dict{String, Any}()
+    if !isempty(params)
+        d, io = try
+            parameter_product(src; parameters = params)
+        catch e
+            e isa PlannerRefusal && rethrow()
+            failed(params[1], e)
+        end
+        b.observed_docs[INITIAL_VJP_DOCUMENT] = d
+        derived[INITIAL_VJP_DOCUMENT] = Dict{String, Any}("kind" => "initial_vjp", "sha256" => sha(d))
+        ios["vjp"] = io
+    end
+    if !isempty(forcing)
+        doc, io = try
+            EarthSciASTDiff.vjp_document(diff_flat(src.flat); wrt = :forcing, forcing, data_sources = src.file.data_sources)
+        catch e
+            e isa PlannerRefusal && rethrow()
+            failed(forcing[1], e)
+        end
+        drop_ic!(doc["models"])
+        default_states!(doc["models"])
+        d = DerivedDocument(doc)
+        b.observed_docs[INITIAL_VJP_FORCING_DOCUMENT] = d
+        derived[INITIAL_VJP_FORCING_DOCUMENT] = Dict{String, Any}("kind" => "initial_vjp_forcing", "sha256" => sha(d))
+        ios["vjp_forcing"] = Dict{String, Any}(
+            "lam" => Dict{String, Any}(String(k) => String(v) for (k, v) in io.lam),
+            "vjp" => Dict{String, Any}(String(k) => String(v) for (k, v) in io.vjp),
+        )
+    end
+    b.observed_docs[INITIAL_DOCUMENT] = src
+    derived[INITIAL_DOCUMENT] = Dict{String, Any}("kind" => "initial", "sha256" => sha(src))
+    b.initial_condition = ios
+    return nothing
 end
 
 """

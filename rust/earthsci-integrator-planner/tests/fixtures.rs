@@ -44,6 +44,8 @@ const CASES: &[(&str, &str)] = &[
     ("reseact_mini", "adjoint_fields"),
     ("reseact_mini", "adjoint_forcing"),
     ("reseact_mini", "adjoint_forcing_rosenbrock"),
+    ("initial_condition", "auto"),
+    ("initial_condition", "fields_only"),
     ("reseact_mini", "adjoint_params"),
     ("reseact_mini", "adjoint_rosenbrock"),
     ("reseact_mini", "cell"),

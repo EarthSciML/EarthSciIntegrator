@@ -103,10 +103,6 @@
     "code": "operator_not_advanced",
     "at": "/schedule"
   },
-  "forcing-adjoint-ic": {
-    "code": "unsupported_forcing_adjoint",
-    "at": "/adjoint/wrt/1"
-  },
   "forcing-records-invalid": {
     "code": "forcing_records_invalid",
     "at": "/model"
@@ -122,6 +118,10 @@
   "freeze-not-observed": {
     "code": "freeze_invalid",
     "at": "/schedule/freeze/0"
+  },
+  "ic-adjoint-chain": {
+    "code": "unsupported_ic_adjoint",
+    "at": "/adjoint/wrt"
   },
   "limit-expr-array-faq": {
     "code": "limit_expr_invalid",

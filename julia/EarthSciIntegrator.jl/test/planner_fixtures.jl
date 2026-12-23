@@ -687,7 +687,7 @@ end
         # §6.6: parameter products, and the second-order products of an
         # operator a Rosenbrock leaf advances (M4, D130).
         product_kinds(o) = Tuple(
-            k for k in ("vjp", "frozen_vjp", "hess_u", "hess_p", "ft_vjp_u", "ft_vjp_p") if haskey(p["operators"][o], k)
+            k for k in ("vjp", "frozen_vjp", "hess_u", "hess_p", "ft_vjp_u", "ft_vjp_p", "vjp_forcing", "hess_forcing", "ft_vjp_forcing") if haskey(p["operators"][o], k)
         )
         # A time-derivative document (§6.7, D102) for each operator with structure.time_bands.
         time_kinds(o) = haskey(p["operators"][o]["structure"], "time_bands") ? ("time_derivative",) : ()
@@ -726,7 +726,13 @@ end
                 # §6.12 (D250): the kept document, exactly when the plan keeps observeds.
                 haskey(p, "kept") ? ["derived/kept.esm"] : String[],
                 # §6.14 (D262): a handed document per span.
-                String[h["document"] for h in get(p, "handed", Any[])]
+                String[h["document"] for h in get(p, "handed", Any[])],
+                # §6.15 (D284): the initial-condition documents.
+                haskey(p, "initial_condition") ?
+                    vcat(
+                        ["derived/initial-condition.rhs.esm"],
+                        ["derived/initial-condition.$k.esm" for k in ("vjp", "vjp_forcing") if haskey(p["initial_condition"], k)]
+                    ) : String[]
             )
         )
         # Products exist only with `adjoint`; a frozen residual's only for an
@@ -737,7 +743,7 @@ end
             algebraic = p["operators"][o]["kind"] == "algebraic"
             k == "frozen_vjp" && @test algebraic
             k == "vjp" && !algebraic && @test EarthSciIntegrator.wrt_names_parameters(JSON.parsefile(joinpath(PFIX, fixture, "$case.run.json")))
-            k in ("hess_u", "hess_p", "ft_vjp_u", "ft_vjp_p") && @test !algebraic
+            k in ("hess_u", "hess_p", "ft_vjp_u", "ft_vjp_p", "vjp_forcing", "hess_forcing", "ft_vjp_forcing") && @test !algebraic
         end
         for (path, x) in p["derived"]
             bytes = read(joinpath(dir, path))
@@ -762,15 +768,23 @@ end
                 # §6.13 (D269): the invariant document defines the observeds
                 # its operator's entry lists, which its readers declare as states.
                 x["kind"] == "invariant" && @test !isempty(p["operators"][x["operator"]]["invariant"])
-            elseif x["kind"] in ("vjp", "frozen_vjp")
+            elseif x["kind"] == "initial"
+                # §6.15 (D284): a right-hand-side document whose state
+                # equations are the ic expressions, belonging to no operator.
+                @test !haskey(x, "operator")
+                @test doc["esm"] == "2.6.0"
+                @test !occursin("\"op\":\"ic\"", String(copy(bytes)))
+            elseif x["kind"] in ("vjp", "frozen_vjp", "vjp_forcing", "initial_vjp", "initial_vjp_forcing")
                 # EarthSciASTDiff's product document (§6.6): its inputs and
                 # outputs are the plan entry's, declared in `VjpEval`.
                 @test doc["esm"] == "1.1.0" && doc["metadata"] == Dict("name" => "VjpEval")
                 @test !occursin("\"op\":\"ic\"", String(copy(bytes)))
-                io = p["operators"][x["operator"]][x["kind"]]
+                io = startswith(x["kind"], "initial_") ? p["initial_condition"][x["kind"][(length("initial_") + 1):end]] :
+                    p["operators"][x["operator"]][x["kind"]]
+                startswith(x["kind"], "initial_") && @test !haskey(x, "operator")
                 vvars = keys(doc["models"]["VjpEval"]["variables"])
                 @test all(v -> v in vvars, values(io["lam"])) && all(v -> v in vvars, values(io["vjp"]))
-            elseif x["kind"] in ("hess_u", "hess_p", "ft_vjp_u", "ft_vjp_p")
+            elseif x["kind"] in ("hess_u", "hess_p", "ft_vjp_u", "ft_vjp_p", "hess_forcing", "ft_vjp_forcing")
                 # EarthSciASTDiff's second-order product document (§6.6, D130):
                 # its stage inputs and outputs are the plan entry's, in `HvpEval`.
                 @test doc["esm"] == "1.1.0" && doc["metadata"] == Dict("name" => "HvpEval")

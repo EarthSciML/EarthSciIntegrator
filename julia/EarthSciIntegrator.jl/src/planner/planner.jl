@@ -400,6 +400,8 @@ function plan_dict(d::PlanDraft)
     fj === nothing || (out["forcing"] = fj)
     haskey(ctx.config, "adjoint") && (out["checkpoint_schedule"] = Dict{String, Any}("kind" => "all", "macro_steps" => 0))
     d.gradient_output === nothing || (out["gradient_output"] = d.gradient_output)
+    # §6.15 (D284): the initial condition's products.
+    ctx.backend isa DiffBackend && ctx.backend.initial_condition !== nothing && (out["initial_condition"] = ctx.backend.initial_condition)
     return out
 end
 

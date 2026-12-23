@@ -176,6 +176,9 @@ pub struct Planned {
     /// `gradient_output` (§7.6, D283), when the run config has
     /// `adjoint.output`.
     pub gradient_output: Option<Value>,
+    /// `initial_condition` (§6.15, D284), when an `ic` equation reads
+    /// something of `adjoint.wrt`.
+    pub initial_condition: Option<Value>,
     /// §7.7.
     pub inputs: Value,
     /// §5.5.4: each leaf's reference step, by node id.
@@ -1411,6 +1414,7 @@ fn plan_read(
         precision,
         checkpoint_schedule,
         gradient_output,
+        initial_condition: None,
         inputs,
         reference_steps,
         stiffness,
@@ -1504,9 +1508,9 @@ fn plan_read(
         }
         let view = astdiff::FlatView::of_document(doc.clone())
             .map_err(|m| internal(format!("operator {name}: {m}")))?;
-        let sv = view.sysview().map_err(|e| {
-            internal(format!("operator {name}: {}", astdiff::astdiff_message(e)))
-        })?;
+        let sv = view
+            .sysview()
+            .map_err(|e| internal(format!("operator {name}: {}", astdiff::astdiff_message(e))))?;
         let (d, io) = derived::forcing_product(&sv, &forcing)?;
         frozen_docs
             .entry(name.clone())
@@ -1554,7 +1558,10 @@ fn plan_read(
             if !forcing.is_empty() {
                 want.push((
                     "hess_forcing",
-                    (earthsci_astdiff::Wrt::States, earthsci_astdiff::Wrt::Forcing),
+                    (
+                        earthsci_astdiff::Wrt::States,
+                        earthsci_astdiff::Wrt::Forcing,
+                    ),
                     stages,
                 ));
             }
@@ -1590,11 +1597,10 @@ fn plan_read(
                         format!("EarthSciASTDiff refused operator {name}'s {kind} product: {m}"),
                     )
                 };
-                let (d, io) =
-                    derived::hvp_product(doc, wrt, n, Some(&wrt_params), {
-                        (wrt.1 == earthsci_astdiff::Wrt::Forcing).then_some(forcing.as_slice())
-                    })
-                    .map_err(failed)?;
+                let (d, io) = derived::hvp_product(doc, wrt, n, Some(&wrt_params), {
+                    (wrt.1 == earthsci_astdiff::Wrt::Forcing).then_some(forcing.as_slice())
+                })
+                .map_err(failed)?;
                 frozen_docs
                     .entry(name.clone())
                     .or_default()
@@ -1607,6 +1613,9 @@ fn plan_read(
             }
         }
     }
+    // §6.15 (D284): the initial condition's products, when an `ic` equation
+    // reads a parameter, field or data-fed parameter of `adjoint.wrt`.
+    initial_condition(&mut planned, &rhs_docs, &wrt_params, &wrt_forcing)?;
     for (name, doc) in &rhs_docs {
         planned.documents.insert(
             name.clone(),
@@ -2862,6 +2871,9 @@ impl Planned {
         if let Some(g) = &self.gradient_output {
             out.insert("gradient_output".into(), g.clone());
         }
+        if let Some(ic) = &self.initial_condition {
+            out.insert("initial_condition".into(), ic.clone());
+        }
         if let Some(kept) = &self.kept {
             out.insert("kept".into(), json!(kept));
         }
@@ -3241,19 +3253,154 @@ fn remove_stale_derived(
 /// another document (kept, handed) do not run with `adjoint`, so they
 /// never decide this. The pointer is the first `wrt` entry that matches
 /// the parameter.
+/// The derived documents of the initial condition (§6.15, D284).
+pub const INITIAL_DOCUMENT: &str = "derived/initial-condition.rhs.esm";
+pub const INITIAL_VJP_DOCUMENT: &str = "derived/initial-condition.vjp.esm";
+pub const INITIAL_VJP_FORCING_DOCUMENT: &str = "derived/initial-condition.vjp_forcing.esm";
+
+/// §6.15 (D284): when an `ic` equation reads (through observeds, as D280
+/// follows build-time reads) a parameter, field or data-fed parameter of
+/// `adjoint.wrt`, the initial-condition document, built from the first
+/// right-hand-side operator's document, and its `vjp` products on the
+/// parameters axis (the parameters and fields it reads) and on the forcing
+/// axis (the data-fed parameters it reads), with the plan's
+/// `initial_condition` entry. A plan whose `ic` equations read nothing of
+/// `wrt` gets none, so it is unchanged. An `ic` equation that reads a state
+/// whose own `ic` equation reads something of `wrt` is refused
+/// (`unsupported_ic_adjoint`): its initial value's dependence would pass
+/// through that state.
+fn initial_condition(
+    planned: &mut Planned,
+    rhs_docs: &BTreeMap<String, Value>,
+    wrt_params: &[String],
+    wrt_forcing: &[String],
+) -> Result<()> {
+    let info = &planned.model;
+    let ic_all = crate::model::ic_reads(&info.flat);
+    let params: Vec<String> = wrt_params
+        .iter()
+        .filter(|p| ic_all.contains(*p))
+        .cloned()
+        .collect();
+    let forcing: Vec<String> = wrt_forcing
+        .iter()
+        .filter(|p| ic_all.contains(*p))
+        .cloned()
+        .collect();
+    if params.is_empty() && forcing.is_empty() {
+        return Ok(());
+    }
+    // Per state with an `ic` equation, what it reads.
+    let per: BTreeMap<String, BTreeSet<String>> = info
+        .flat
+        .field_ics
+        .iter()
+        .map(|(x, e)| {
+            (
+                x.clone(),
+                crate::model::reads_through(&info.flat, &[e], &[]),
+            )
+        })
+        .collect();
+    let wanted = |r: &BTreeSet<String>| -> Option<String> {
+        params
+            .iter()
+            .chain(&forcing)
+            .find(|p| r.contains(*p))
+            .cloned()
+    };
+    for (x, r) in &per {
+        for y in r.iter().filter(|y| *y != x) {
+            if let Some(w) = per.get(y).and_then(wanted) {
+                return Err(refuse(
+                    codes::UNSUPPORTED_IC_ADJOINT,
+                    "/adjoint/wrt",
+                    format!(
+                        "{w} is read by the ic equation of {y}, whose initial value the ic equation of {x} reads: the gradient through the initial condition is not implemented for it (spec/adjoint.md §6.2)"
+                    ),
+                ));
+            }
+        }
+    }
+    // The first right-hand-side operator's document, or, with none, the
+    // right-hand-side document of no terms (as the state document, §6.11).
+    let empty;
+    let (name, rhs) = match rhs_docs
+        .iter()
+        .find(|(n, _)| !planned.operators[*n].is_algebraic())
+    {
+        Some((n, d)) => (n.as_str(), d),
+        None => {
+            empty = derived::rhs_document(info, "state", &[]);
+            ("state", &empty)
+        }
+    };
+    let doc = derived::initial_document(info, rhs)?;
+    let failed = |w: &str, m: String| {
+        refuse(
+            codes::UNSUPPORTED_IC_ADJOINT,
+            "/adjoint/wrt",
+            format!("{w} is read by an ic equation, whose product could not be built from operator {name}'s document: {m}"),
+        )
+    };
+    let first = params
+        .iter()
+        .chain(&forcing)
+        .next()
+        .cloned()
+        .unwrap_or_default();
+    let view = astdiff::FlatView::of_document(doc.clone()).map_err(|m| failed(&first, m))?;
+    let sysview = || {
+        view.sysview()
+            .map_err(|e| failed(&first, astdiff::astdiff_message(e)))
+    };
+    let mut entry = Map::new();
+    if !params.is_empty() {
+        let (d, io) = derived::parameter_product(&sysview()?.with_parameters(Some(&params)))
+            .map_err(|e| failed(&params[0], e.to_string()))?;
+        planned.observed_docs.push((
+            INITIAL_VJP_DOCUMENT.to_string(),
+            "initial_vjp",
+            String::new(),
+            derived::to_bytes(&d),
+        ));
+        entry.insert("vjp".into(), io);
+    }
+    if !forcing.is_empty() {
+        let (d, io) = derived::forcing_product(&sysview()?, &forcing)
+            .map_err(|e| failed(&forcing[0], e.to_string()))?;
+        planned.observed_docs.push((
+            INITIAL_VJP_FORCING_DOCUMENT.to_string(),
+            "initial_vjp_forcing",
+            String::new(),
+            derived::to_bytes(&d),
+        ));
+        entry.insert("vjp_forcing".into(), io);
+    }
+    planned.observed_docs.push((
+        INITIAL_DOCUMENT.to_string(),
+        "initial",
+        String::new(),
+        derived::to_bytes(&doc),
+    ));
+    planned.initial_condition = Some(Value::Object(entry));
+    Ok(())
+}
+
 fn forcing_readers(planned: &Planned, forcing: &[String]) -> Result<()> {
     let info = &planned.model;
     let mut readers: Vec<(String, String)> = Vec::new();
-    let ic = crate::model::ic_reads(&info.flat);
-    for f in forcing {
-        if ic.contains(f) {
-            readers.push((f.clone(), "an ic equation".into()));
-        }
-    }
     for (name, op) in &planned.operators {
         if op.is_algebraic() {
-            for f in op.forcing.iter().filter(|f| forcing.binary_search(f).is_ok()) {
-                readers.push((f.clone(), format!("the residual of algebraic operator {name}")));
+            for f in op
+                .forcing
+                .iter()
+                .filter(|f| forcing.binary_search(f).is_ok())
+            {
+                readers.push((
+                    f.clone(),
+                    format!("the residual of algebraic operator {name}"),
+                ));
             }
         }
     }

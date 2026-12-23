@@ -1,0 +1,38 @@
+{
+  "esm_integrator": "0.1.0",
+  "description": "As auto, with u0 and the field g alone: the initial condition's product on the parameters axis only (D284).",
+  "model": "model.esm",
+  "operators": {
+    "decay": {
+      "select": {
+        "components": "Decay"
+      }
+    }
+  },
+  "schedule": {
+    "leaf": "decay",
+    "alg": "Tsit5",
+    "control": {
+      "reltol": 1e-08,
+      "abstol": 1e-12,
+      "dt_scope": "global"
+    }
+  },
+  "step": {
+    "dt": 3600,
+    "hit": [
+      "forcing_refresh",
+      "output"
+    ]
+  },
+  "adjoint": {
+    "functional": {
+      "sum": "Decay.u",
+      "over": "final"
+    },
+    "wrt": [
+      "u0",
+      "fields:Decay.g"
+    ]
+  }
+}

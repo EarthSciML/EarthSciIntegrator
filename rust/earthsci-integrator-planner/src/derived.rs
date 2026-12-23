@@ -155,6 +155,50 @@ fn fold<'a>(terms: impl IntoIterator<Item = &'a Expr>) -> Option<Value> {
     }
 }
 
+/// §6.15 (D284): the initial-condition document of the right-hand-side
+/// document `rhs`, the same document with each state's equation `D(x)`
+/// set to its `ic` expression, or to its zero right-hand side when it has
+/// none, and no `ic` equations. Evaluated at $t_0$, its right-hand side is
+/// the initial state the `ic` equations give, so its products with respect
+/// to the parameters and the data-fed parameters are those of the initial
+/// state.
+pub fn initial_document(info: &ModelInfo, rhs: &Value) -> Result<Value> {
+    let mut doc = rhs.clone();
+    if let Some(Value::Object(models)) = doc.get_mut("models") {
+        for m in models.values_mut() {
+            initial_model(info, m)?;
+        }
+    }
+    Ok(doc)
+}
+
+fn initial_model(info: &ModelInfo, model: &mut Value) -> Result<()> {
+    let is = |e: &Value, op: &str| e["lhs"]["op"] == op;
+    if let Some(Value::Array(eqs)) = model.get_mut("equations") {
+        let mut ics = BTreeMap::new();
+        for e in eqs.iter().filter(|e| is(e, "ic")) {
+            let x = e["lhs"]["args"][0].as_str().ok_or_else(|| {
+                PlanError::Internal(format!(
+                    "the initial-condition document: an ic equation of an element ({})",
+                    e["lhs"]
+                ))
+            })?;
+            ics.insert(x.to_string(), e["rhs"].clone());
+        }
+        eqs.retain(|e| !is(e, "ic"));
+        for e in eqs.iter_mut().filter(|e| is(e, "D")) {
+            let x = e["lhs"]["args"][0].as_str().unwrap_or_default().to_string();
+            e["rhs"] = ics.get(&x).cloned().unwrap_or_else(|| zero(info, &x));
+        }
+    }
+    if let Some(Value::Object(subs)) = model.get_mut("subsystems") {
+        for s in subs.values_mut() {
+            initial_model(info, s)?;
+        }
+    }
+    Ok(())
+}
+
 /// A state equation's left-hand side, `D(x)` on the whole state.
 fn d_of(x: &str) -> Value {
     json!({"op": "D", "args": [x], "wrt": "t"})
@@ -777,8 +821,7 @@ fn product(
         forcing,
         ..Default::default()
     };
-    let (mut doc, io) = earthsci_astdiff::vjp_document_view(sv, wrt, &opts)
-    .map_err(msg)?;
+    let (mut doc, io) = earthsci_astdiff::vjp_document_view(sv, wrt, &opts).map_err(msg)?;
     let Some(Value::Object(models)) = doc.get_mut("models") else {
         return Err(PlanError::Internal("vjp_document wrote no models".into()));
     };

@@ -185,13 +185,16 @@ mutable struct DiffBackend <: PlanBackend
     handed::Union{Nothing, Vector{Any}}
     # Each solved operator's invariant observeds (spec/plan.md §6.13, D251).
     invariant::Dict{String, Vector{String}}
+    # The plan's `initial_condition` (spec/plan.md §6.15, D284), when an
+    # `ic` equation reads something of `adjoint.wrt`.
+    initial_condition::Union{Nothing, Dict{String, Any}}
 end
 DiffBackend(; validate::AbstractString = "structural") = DiffBackend(
     nothing, Dict{String, OperatorArtifacts}(), nothing, nothing, nothing, nothing, Dict{String, Any}(), Dict{String, Any}(),
     Dict{String, Any}(),
     Dict{String, Vector{Tuple{String, Any}}}(), Dict{String, Vector{Dict{String, Any}}}(), Dict{String, Any}(),
     Dict{String, Tuple{Vector{Tuple{String, Any}}, Dict{String, Any}}}(), Dict{String, Any}(), check_validate(validate), nothing, nothing,
-    Dict{String, Vector{String}}()
+    Dict{String, Vector{String}}(), nothing
 )
 
 """
@@ -1386,6 +1389,9 @@ function derived_and_validation(b::DiffBackend, ctx, schedule = nothing; validat
             )
         end
     end
+    # §6.15 (D284): the initial condition's products.
+    b.initial_condition = nothing
+    initial_condition!(b, ctx, derived, wrt_params, wrt_forcing)
     # §6.8 (D132): each map operator's document, of its sources in target
     # order, and each observed step limit's.
     for (kind, o, obs) in vcat(
