@@ -15,7 +15,7 @@
 
 use serde_json::{json, Map, Value};
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -97,8 +97,37 @@ pub fn set_enabled(on: bool) {
     STATE.store(if on { 2 } else { 1 }, Ordering::Relaxed);
 }
 
+/// Copies the length of the domain made while a group's work ran in its
+/// cell scope, by what was copied: how many, and their eight-byte elements.
+static DOMAIN_COPIES: Mutex<BTreeMap<&'static str, [u64; 2]>> = Mutex::new(BTreeMap::new());
+
+/// Counts a copy of `n` elements, the length of the domain, when it is made
+/// inside a group's cell scope: a group's work has no need of one, and one
+/// makes a cell's cost grow with the domain (spec/methods.md §18.5).
+#[inline]
+pub(crate) fn domain_copy(what: &'static str, n: usize) {
+    if enabled() && crate::planned::in_cell_scope() {
+        let mut copies = DOMAIN_COPIES.lock().unwrap_or_else(|e| e.into_inner());
+        let c = copies.entry(what).or_default();
+        c[0] += 1;
+        c[1] += n as u64;
+    }
+}
+
+/// The copies [`domain_copy`] counted since the last [`reset`]: what, how
+/// many and their bytes.
+#[doc(hidden)]
+pub fn domain_copies() -> Vec<(&'static str, u64, u64)> {
+    let copies = DOMAIN_COPIES.lock().unwrap_or_else(|e| e.into_inner());
+    copies.iter().map(|(&w, c)| (w, c[0], 8 * c[1])).collect()
+}
+
 /// Forgets everything counted so far.
 pub fn reset() {
+    DOMAIN_COPIES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
     *table() = Table::default();
 }
 

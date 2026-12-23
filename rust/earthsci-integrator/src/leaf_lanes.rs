@@ -180,7 +180,7 @@ impl<'a, T: Scalar> LaneLeaf<'a, T> {
             held: std::mem::take(&mut persist.held),
             pending: Vec::new(),
         });
-        let pbuf = BoundParamBuffer::new(&p, &leaf.binds);
+        let pbuf = leaf.bound_params(&p);
         let delta = t1 - t0;
         let mut lane = LaneLeaf {
             leaf,

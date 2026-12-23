@@ -798,6 +798,8 @@ struct ParamScopes {
     live: Vec<LiveParams>,
     bound: HashMap<(usize, usize), BoundParams>,
     sets: Vec<Vec<ScopedSet>>,
+    /// Idle binding buffers for scopes without array parameters, by scope id.
+    copies: Vec<(u64, Vec<f64>)>,
 }
 
 /// How many forcing sets a thread, and a scope, keeps per array inputs: a
@@ -1086,8 +1088,7 @@ impl PartialEq for LiveParams {
 pub(crate) struct ParamContext(Vec<LiveParams>);
 
 impl<'p> ParamScope<'p> {
-    /// The scope of the parameters `p`, sharing its fields and forcing
-    /// sets but no binding buffers.
+    /// The scope of the parameters `p`, with thread-local binding buffers.
     #[cfg(test)]
     pub(crate) fn enter(p: &'p [f64]) -> ParamScope<'p> {
         Self::enter_sharing(p, Some(ScopeShared::default()))
@@ -1123,7 +1124,8 @@ impl<'p> ParamScope<'p> {
 
     /// The scope of the parameters `p`: its threads share what it holds
     /// ([`ScopeShared`]), and, for a problem with array parameters
-    /// (`arrays`), its binding buffers. Without array parameters a document
+    /// (`arrays`), its binding buffers. Otherwise each thread keeps its own
+    /// binding buffers. Without array parameters a document
     /// has no field and the scope's forcing sets are not used; an adjoint's
     /// tape still holds the vector once for the scope's steps.
     pub(crate) fn enter_with_binding_buffers(p: &'p [f64], arrays: bool) -> ParamScope<'p> {
@@ -1171,11 +1173,7 @@ impl<'p> ParamScope<'p> {
     }
 
     pub(crate) fn has_binding_buffers(p: &[f64]) -> bool {
-        PARAMS.with(|c| {
-            live_params(&c.borrow(), p)
-                .and_then(|e| e.shared.as_ref())
-                .is_some_and(|s| s.buffers.is_some())
-        })
+        PARAMS.with(|c| live_params(&c.borrow(), p).is_some())
     }
 }
 
@@ -1207,8 +1205,12 @@ impl Drop for ParamScope<'_> {
                     c.live.remove(i);
                 }
             }
-            if c.live.is_empty() {
-                c.sets.clear();
+            let ParamScopes {
+                live, copies, sets, ..
+            } = &mut *c;
+            copies.retain(|(id, _)| live.iter().any(|e| e.id == *id));
+            if live.is_empty() {
+                sets.clear();
             }
         });
     }
@@ -1226,11 +1228,6 @@ fn live_params<'a>(c: &'a ParamScopes, p: &[f64]) -> Option<&'a LiveParams> {
     Some(e)
 }
 
-#[cfg(test)]
-fn param_scope(c: &ParamScopes, p: &[f64]) -> Option<u64> {
-    Some(live_params(c, p)?.id)
-}
-
 /// A checked-out binding buffer shares its source's forcing sets for
 /// documents whose forcing inputs do not read the bound entries.
 struct BoundParams {
@@ -1238,53 +1235,79 @@ struct BoundParams {
     restore: Vec<(usize, f64)>,
 }
 
+/// Where an idle buffer is kept. Scalar-only scopes reuse copies on the
+/// calling thread, while array scopes also share them with fresh workers.
+enum BindingPool {
+    Local(u64),
+    Shared(Arc<ScopeShared>),
+}
+
 /// A contiguous buffer for operators that take a parameter slice. Within
 /// a parameter scope, only simultaneous bindings need separate copies.
 /// Returning a buffer restores just the entries that were bound.
 pub(crate) struct BoundParamBuffer {
     values: Vec<f64>,
-    /// The scope whose binding buffers it came from and returns to.
-    pool: Option<Arc<ScopeShared>>,
+    pool: Option<BindingPool>,
     // A checked-out buffer is registered on its calling thread.
     _thread: std::marker::PhantomData<Rc<()>>,
 }
 
 impl BoundParamBuffer {
-    pub(crate) fn new(p: &[f64], binds: &[(usize, crate::leaf::BindKind)]) -> Self {
-        if binds.is_empty() {
+    pub(crate) fn new(p: &[f64], bound: impl Iterator<Item = usize>) -> Self {
+        let mut bound = bound.peekable();
+        if bound.peek().is_none() {
             return Self {
                 values: Vec::new(),
                 pool: None,
                 _thread: std::marker::PhantomData,
             };
         }
-        let scope = PARAMS.with(|c| {
-            let c = c.borrow();
-            let live = live_params(&c, p)?;
-            let shared = live.shared.as_ref().filter(|s| s.buffers.is_some())?;
-            Some((live.id, Arc::clone(shared)))
-        });
-        let values = scope
-            .as_ref()
-            .and_then(|(_, s)| s.buffers.as_ref()?.lock().expect("parameter buffers").pop())
-            .unwrap_or_else(|| {
+        let (values, pool) = PARAMS.with(|c| {
+            let mut c = c.borrow_mut();
+            let scope = live_params(&c, p).map(|live| {
+                let pool = match &live.shared {
+                    Some(shared) if shared.buffers.is_some() => {
+                        BindingPool::Shared(Arc::clone(shared))
+                    }
+                    _ => BindingPool::Local(live.id),
+                };
+                (live.id, pool)
+            });
+            let idle = match &scope {
+                Some((_, BindingPool::Shared(shared))) => shared
+                    .buffers
+                    .as_ref()
+                    .unwrap()
+                    .lock()
+                    .expect("parameter buffers")
+                    .pop(),
+                Some((id, BindingPool::Local(_))) => c
+                    .copies
+                    .iter()
+                    .position(|(source, _)| source == id)
+                    .map(|i| c.copies.swap_remove(i).1),
+                None => None,
+            };
+            let values = idle.unwrap_or_else(|| {
+                crate::profile::domain_copy("a scope's parameters, for its bound leaves", p.len());
                 field_work::count(&field_work::PARAMETER_VECTORS);
                 p.to_vec()
             });
-        if let Some((source, _)) = &scope {
-            PARAMS.with(|c| {
-                c.borrow_mut().bound.insert(
+            let pool = scope.map(|(source, pool)| {
+                c.bound.insert(
                     (values.as_ptr() as usize, values.len()),
                     BoundParams {
-                        source: *source,
-                        restore: binds.iter().map(|&(i, _)| (i, p[i])).collect(),
+                        source,
+                        restore: bound.map(|i| (i, p[i])).collect(),
                     },
                 );
+                pool
             });
-        }
+            (values, pool)
+        });
         Self {
             values,
-            pool: scope.map(|(_, pool)| pool),
+            pool,
             _thread: std::marker::PhantomData,
         }
     }
@@ -1293,7 +1316,7 @@ impl BoundParamBuffer {
         &self.values
     }
 
-    /// Only the entries declared in `binds` at checkout may be written.
+    /// Only the entries declared at checkout may be written.
     pub(crate) fn as_mut_slice(&mut self) -> &mut [f64] {
         &mut self.values
     }
@@ -1301,20 +1324,31 @@ impl BoundParamBuffer {
 
 impl Drop for BoundParamBuffer {
     fn drop(&mut self) {
-        if let Some(pool) = &self.pool {
-            let at = (self.values.as_ptr() as usize, self.values.len());
-            let bound =
-                PARAMS.with(|c| c.borrow_mut().bound.remove(&at).expect("bound parameters"));
+        let Some(pool) = &self.pool else {
+            return;
+        };
+        let at = (self.values.as_ptr() as usize, self.values.len());
+        PARAMS.with(|c| {
+            let mut c = c.borrow_mut();
+            let bound = c.bound.remove(&at).expect("bound parameters");
             for (i, x) in bound.restore {
                 self.values[i] = x;
             }
-            pool.buffers
-                .as_ref()
-                .expect("a scope with binding buffers")
-                .lock()
-                .expect("parameter buffers")
-                .push(std::mem::take(&mut self.values));
-        }
+            let values = std::mem::take(&mut self.values);
+            match pool {
+                BindingPool::Shared(pool) => pool
+                    .buffers
+                    .as_ref()
+                    .unwrap()
+                    .lock()
+                    .expect("parameter buffers")
+                    .push(values),
+                BindingPool::Local(id) if c.live.iter().any(|e| e.id == *id) => {
+                    c.copies.push((*id, values));
+                }
+                BindingPool::Local(_) => {}
+            }
+        });
     }
 }
 
@@ -1793,7 +1827,7 @@ pub(crate) fn invariant_values(id: usize, f64_state: bool) -> Option<Arc<crate::
 /// they do not read either.
 pub(crate) fn enter_invariants<T: Scalar>(
     ops: &[Arc<dyn crate::operator::Operator<T>>],
-    x: &[f64],
+    x: &dyn Fn(usize) -> f64,
     p: &[f64],
     t: f64,
 ) -> Result<Option<InvariantGuard>, String> {
@@ -1819,7 +1853,7 @@ pub(crate) fn enter_invariants<T: Scalar>(
 /// [`enter_invariants`] of the invariant documents `invs`.
 fn enter_invariant_docs<T: Scalar>(
     invs: &[&Arc<Invariant>],
-    x: &[f64],
+    x: &dyn Fn(usize) -> f64,
     p: &[f64],
     t: f64,
 ) -> Result<Option<InvariantGuard>, String> {
@@ -1844,13 +1878,13 @@ fn enter_invariant_docs<T: Scalar>(
     for &inv in invs {
         let id = inv.id();
         let mut vals = spare(id, false);
-        let at_cells = inv.values_into(&|j| T::from_f64(x[j]).to_f64(), p, t, &mut vals)?;
+        let at_cells = inv.values_into(&|j| T::from_f64(x(j)).to_f64(), p, t, &mut vals)?;
         let values = Arc::new(crate::handed::Values { vals, at_cells });
         let values_f64 = if T::NAME == "f64" {
             None
         } else {
             let mut vals = spare(id, true);
-            let at_cells = inv.values_into(&|j| x[j], p, t, &mut vals)?;
+            let at_cells = inv.values_into(x, p, t, &mut vals)?;
             Some(Arc::new(crate::handed::Values { vals, at_cells }))
         };
         entries.retain(|e| e.id != id);
@@ -2053,6 +2087,10 @@ impl ArrayInputs {
             if let Some(fs) = sets.get(&epoch) {
                 return Ok(fs.clone());
             }
+            crate::profile::domain_copy(
+                "array parameters compared or copied",
+                self.slots.iter().map(|(_, r)| r.len()).sum(),
+            );
             let fields = shared.map(|s| self.fields(s, p));
             let fs = self.fill(base, p, fields.as_deref())?;
             sets.insert(epoch, fs.clone());
@@ -2068,6 +2106,10 @@ impl ArrayInputs {
         p: &[f64],
         shared: Option<&ScopeShared>,
     ) -> Result<ForcingSet, String> {
+        crate::profile::domain_copy(
+            "array parameters compared or copied",
+            self.slots.iter().map(|(_, r)| r.len()).sum(),
+        );
         let mut cache = self.cache.lock().expect("array inputs");
         if let Some(kept) = &*cache {
             if kept.base_epoch == base.epoch()
@@ -2260,6 +2302,11 @@ impl Drop for CellScope {
 /// Whether the calling thread is in a [`CellScope`] of some cells.
 pub(crate) fn in_cell_scope() -> bool {
     CELL_SCOPE.with(|c| c.borrow().is_some())
+}
+
+/// Whether the current scope is of the cells `cells`.
+pub(crate) fn scope_is(cells: &[i32]) -> bool {
+    CELL_SCOPE.with(|c| c.borrow().as_ref().is_some_and(|(_, at)| at[..] == *cells))
 }
 
 /// The current scope's sets, if any.
@@ -2560,6 +2607,7 @@ impl HeldState {
 
     /// Evaluates the held observeds at `(u, p, t)`.
     fn sample<T: Scalar>(&self, u: &[T], p: &[f64], t: f64) -> Result<Vec<Vec<f64>>, String> {
+        crate::profile::domain_copy("held inputs", self.slots.iter().map(|s| s.1).sum());
         self.values.eval(u, p, t, |du| {
             self.slots
                 .iter()
@@ -2585,7 +2633,7 @@ impl HeldState {
 }
 
 /// `u` as `f64` values when `T` is `f64`.
-fn as_f64s<T: Scalar>(u: &[T]) -> Option<&[f64]> {
+pub(crate) fn as_f64s<T: Scalar>(u: &[T]) -> Option<&[f64]> {
     if std::any::TypeId::of::<T>() == std::any::TypeId::of::<f64>() {
         // SAFETY: `T` is `f64`.
         Some(unsafe { std::slice::from_raw_parts(u.as_ptr().cast::<f64>(), u.len()) })
@@ -2786,6 +2834,15 @@ impl Document {
     fn scope_cells(&self) -> Option<ResolvedScope> {
         let (sets, cells) = cell_scope()?;
         self.cells_over(&sets).map(|c| (c, cells))
+    }
+
+    /// Whether an evaluation here is at the current scope's cells and reads
+    /// the state only there ([`Document::eval_by`]).
+    fn plain_at_cells(&self) -> bool {
+        self.held.is_none()
+            && self.remap.is_none()
+            && self.shifts.is_empty()
+            && self.scope_cells().is_some()
     }
 
     /// Whether the document has an evaluation at cells of `sets` (built
@@ -6123,7 +6180,7 @@ fn load_plan_from<T: Scalar>(
         PlanFiles::Dir(dir, _) => (dir.join(&m.path), None),
         PlanFiles::Memory(files, _) => (
             std::path::PathBuf::from(&m.path),
-            files.get(&m.path).map(|b| Arc::from(&b[..])),
+            files.get(&m.path).map(|b| Arc::from(b.as_slice())),
         ),
     };
     let initial = Some(InitialStates {
@@ -6644,7 +6701,7 @@ fn load_plan_from<T: Scalar>(
         // §6.13 (D251): an operator's residual document is checked with
         // its invariant observeds at the initial state.
         let _invariants = match invariants.get(name) {
-            Some(inv) => enter_invariant_docs::<f64>(&[inv], &m.u0, &m.p, tspan.0)
+            Some(inv) => enter_invariant_docs::<f64>(&[inv], &|j| m.u0[j], &m.p, tspan.0)
                 .map_err(|e| refuse(name, rhs_path, format!("at the initial state: {e}")))?,
             None => None,
         };
@@ -7216,7 +7273,7 @@ pub(crate) struct PlannedFrozen {
     fdofs: Vec<Vec<usize>>,
     fslots: Vec<Vec<usize>>,
     /// The frozen Jacobian's band points among the unknowns: (output slot,
-    /// row position, column position).
+    /// row position, column position), sorted by row.
     points: Vec<(usize, usize, usize)>,
     /// When the document also gives the residual (the plan entry's
     /// `frozen_gives_residual`, spec/plan.md §6.5, D245): each model DOF's
@@ -7527,6 +7584,8 @@ impl PlannedFrozen {
                 ),
             ));
         }
+        // Preserve the accumulation order of bands that contribute to the same entry.
+        points.sort_by_key(|&(_, row, _)| row);
         Ok(PlannedFrozen {
             names,
             resid,
@@ -7584,6 +7643,7 @@ impl PlannedFrozen {
     /// The frozen layout's state at the model state `x`, its frozen states
     /// zero, into `uf`.
     fn state_into(&self, x: &[f64], uf: &mut Vec<f64>) {
+        crate::profile::domain_copy("a frozen document's state", self.nf);
         uf.clear();
         uf.resize(self.nf, 0.0);
         for (i, &j) in self.tolf.iter().enumerate() {
@@ -8140,24 +8200,7 @@ impl crate::algebraic::RelaxCells for PlannedRelaxCells {
     }
 
     fn residual(&self, x: &[f64], p: &[f64], t: f64, cells: &[usize], g: &mut [f64]) {
-        let flat = self.listed(cells);
-        let done = self.resid.eval(
-            |j| x[j],
-            p,
-            t,
-            &flat,
-            |du| {
-                for i in self.unknowns_on(cells) {
-                    // As the residual operator accumulates its rows.
-                    g[i] = 0.0 + du[self.r_off[i]];
-                }
-            },
-        );
-        if done.is_err() {
-            for i in self.unknowns_on(cells) {
-                g[i] = f64::NAN;
-            }
-        }
+        self.residual_by(&|j| x[j], p, t, cells, g);
     }
 
     fn frozen(
@@ -8167,11 +8210,27 @@ impl crate::algebraic::RelaxCells for PlannedRelaxCells {
         t: f64,
         cells: &[usize],
         vals: &mut [Vec<f64>],
+        held: Option<&crate::algebraic::HeldElements>,
     ) -> Result<(), String> {
-        let flat = self.listed(cells);
-        let read = |j| read_frozen_state(&self.fromf, j, |i| x[i]);
-        self.frozen
-            .eval(read, p, t, &flat, |du| self.write_frozen(du, cells, vals))
+        self.frozen_by(&|j| x[j], p, t, cells, vals, held)
+    }
+
+    fn eval_cells_by(
+        &self,
+        x: &dyn Fn(usize) -> f64,
+        rounded: &dyn Fn(usize) -> f64,
+        p: &[f64],
+        t: f64,
+        cells: &[usize],
+        g: Option<&mut [f64]>,
+        vals: &mut [Vec<f64>],
+        held: Option<&crate::algebraic::HeldElements>,
+    ) -> Option<Result<(), String>> {
+        Some(self.frozen_by(x, p, t, cells, vals, held).map(|()| {
+            if let Some(g) = g {
+                self.residual_by(rounded, p, t, cells, g);
+            }
+        }))
     }
 
     fn gives_residual(&self) -> bool {
@@ -8186,12 +8245,13 @@ impl crate::algebraic::RelaxCells for PlannedRelaxCells {
         cells: &[usize],
         g: &mut [f64],
         vals: &mut [Vec<f64>],
+        held: Option<&crate::algebraic::HeldElements>,
     ) -> Result<(), String> {
         if let Some((doc, offsets)) = &self.combined {
             let flat = self.listed(cells);
             let read = |j| read_frozen_state(&self.fromf, j, |i| x[i]);
             let done = doc.eval(read, p, t, &flat, |du| {
-                self.write_frozen(du, cells, vals);
+                self.write_frozen(du, cells, vals, held);
                 for i in self.unknowns_on(cells) {
                     g[i] = 0.0 + du[offsets[i]];
                 }
@@ -8202,20 +8262,66 @@ impl crate::algebraic::RelaxCells for PlannedRelaxCells {
         }
         // The standalone residual turns evaluation faults into NaNs so the
         // solve can recover. A fault in the observeds still propagates.
-        self.frozen(x, p, t, cells, vals)?;
+        self.frozen(x, p, t, cells, vals, held)?;
         self.residual(x, p, t, cells, g);
         Ok(())
     }
 }
 
 impl PlannedRelaxCells {
+    fn residual_by(
+        &self,
+        x: &dyn Fn(usize) -> f64,
+        p: &[f64],
+        t: f64,
+        cells: &[usize],
+        g: &mut [f64],
+    ) {
+        let flat = self.listed(cells);
+        let done = self.resid.eval(x, p, t, &flat, |du| {
+            for i in self.unknowns_on(cells) {
+                // As the residual operator accumulates its rows.
+                g[i] = 0.0 + du[self.r_off[i]];
+            }
+        });
+        if done.is_err() {
+            for i in self.unknowns_on(cells) {
+                g[i] = f64::NAN;
+            }
+        }
+    }
+
+    fn frozen_by(
+        &self,
+        x: &dyn Fn(usize) -> f64,
+        p: &[f64],
+        t: f64,
+        cells: &[usize],
+        vals: &mut [Vec<f64>],
+        held: Option<&crate::algebraic::HeldElements>,
+    ) -> Result<(), String> {
+        let flat = self.listed(cells);
+        let read = |j| read_frozen_state(&self.fromf, j, x);
+        self.frozen.eval(read, p, t, &flat, |du| {
+            self.write_frozen(du, cells, vals, held)
+        })
+    }
+
     /// The frozen observeds from the frozen residual document's output
-    /// `du`, into `vals` at each element on the cells `cells`.
-    fn write_frozen(&self, du: &[f64], cells: &[usize], vals: &mut [Vec<f64>]) {
+    /// `du`, into `vals`, held at `held`, at each element on the cells
+    /// `cells`. An element not held is one no solve here reads.
+    fn write_frozen(
+        &self,
+        du: &[f64],
+        cells: &[usize],
+        vals: &mut [Vec<f64>],
+        held: Option<&crate::algebraic::HeldElements>,
+    ) {
         for &c in cells {
             for &(m, e, off) in &self.frozen_at[c] {
-                if let Some(v) = vals.get_mut(m) {
-                    v[e] = du[off];
+                let at = held.map_or(Some(e), |h| h.position(m, e));
+                if let (Some(v), Some(at)) = (vals.get_mut(m), at) {
+                    v[at] = du[off];
                 }
             }
         }
@@ -8228,8 +8334,87 @@ impl crate::algebraic::FrozenEval for PlannedFrozen {
     }
 
     fn at_cells(&self) -> bool {
-        let d = self.observeds.as_ref().unwrap_or(&self.resid);
-        d.held.is_none() && d.remap.is_none() && d.shifts.is_empty() && d.scope_cells().is_some()
+        self.observeds
+            .as_ref()
+            .unwrap_or(&self.resid)
+            .plain_at_cells()
+    }
+
+    fn held_elements(&self) -> Option<Arc<crate::algebraic::HeldElements>> {
+        if !crate::algebraic::FrozenEval::at_cells(self) || !self.resid.plain_at_cells() {
+            return None;
+        }
+        let (sets, cells) = cell_scope()?;
+        let doc = self.observeds.as_ref().unwrap_or(&self.resid);
+        let d = sets.len().max(1);
+        let sizes: Vec<usize> = self.fslots.iter().map(Vec::len).collect();
+        let elements = match self.cell_elements(&sets) {
+            Some(by) => {
+                let mut out = vec![Vec::new(); sizes.len()];
+                for cell in cells.chunks_exact(d) {
+                    for &(m, e) in by.get(cell).map_or(&[][..], Vec::as_slice) {
+                        out[m].push(e);
+                    }
+                }
+                for v in &mut out {
+                    v.sort_unstable();
+                    v.dedup();
+                }
+                out
+            }
+            // Some observed does not carry every one of the sets: that one
+            // is held whole.
+            None => sizes
+                .iter()
+                .enumerate()
+                .map(|(m, &n)| {
+                    let name = earthsci_integrator_planner::algebraic::frozen_state(m + 1);
+                    match block_cells(&doc.prog, &name, &sets) {
+                        Some(at) if at.len() == n => (0..n)
+                            .filter(|&e| cells.chunks_exact(d).any(|c| c == &at[e][..]))
+                            .collect(),
+                        _ => (0..n).collect(),
+                    }
+                })
+                .collect(),
+        };
+        Some(Arc::new(crate::algebraic::HeldElements {
+            cells,
+            sizes,
+            elements,
+        }))
+    }
+
+    fn values_held(
+        &self,
+        held: &crate::algebraic::HeldElements,
+        x: &dyn Fn(usize) -> f64,
+        residual: Option<&[usize]>,
+        p: &[f64],
+        t: f64,
+    ) -> Result<crate::algebraic::ValuesWithResidual, String> {
+        let gather = |du: &[f64]| -> Vec<Vec<f64>> {
+            held.elements
+                .iter()
+                .zip(&self.fslots)
+                .map(|(es, slots)| es.iter().map(|&e| du[slots[e]]).collect())
+                .collect()
+        };
+        if let (Some(dofs), Some(gs)) = (residual, &self.gslots) {
+            let read = |j| read_frozen_state(&self.fromf, j, x);
+            let out = self
+                .resid
+                .eval_by(read, self.nf, &self.scratch, p, t, |du| {
+                    // As the residual operator accumulates its rows.
+                    let g = dofs.iter().map(|&d| 0.0 + du[gs[d]]).collect();
+                    (gather(du), Some(g))
+                });
+            // As `values_with_residual`: the observeds alone may succeed.
+            if out.is_ok() {
+                return out;
+            }
+        }
+        Ok((self.eval_by(x, p, t, gather)?, None))
     }
 
     fn fixed_parameters(&self) -> &[(usize, f64, String)] {
@@ -8247,6 +8432,10 @@ impl crate::algebraic::FrozenEval for PlannedFrozen {
     fn values(&self, x: &[f64], p: &[f64], t: f64) -> Result<Vec<Vec<f64>>, String> {
         let mut uf = std::mem::take(&mut *self.scratch.lock().unwrap_or_else(|e| e.into_inner()));
         self.state_into(x, &mut uf);
+        crate::profile::domain_copy(
+            "whole frozen observeds",
+            self.fslots.iter().map(Vec::len).sum(),
+        );
         let doc = self.observeds.as_ref().unwrap_or(&self.resid);
         let out = doc.eval(&uf, p, t, |du| {
             self.fslots
@@ -8274,6 +8463,10 @@ impl crate::algebraic::FrozenEval for PlannedFrozen {
         };
         let mut uf = std::mem::take(&mut *self.scratch.lock().unwrap_or_else(|e| e.into_inner()));
         self.state_into(x, &mut uf);
+        crate::profile::domain_copy(
+            "whole frozen observeds",
+            self.fslots.iter().map(Vec::len).sum(),
+        );
         let out = self.resid.eval(&uf, p, t, |du| {
             let vals = self
                 .fslots
@@ -8370,6 +8563,61 @@ impl crate::algebraic::FrozenEval for PlannedFrozen {
         };
         Ok(PlannedRelaxCells::new(op, self, dofs, names, elems, sets)?
             .map(|c| Arc::new(c) as Arc<dyn crate::algebraic::RelaxCells>))
+    }
+
+    fn select_jacobian(
+        &self,
+        positions: &[usize],
+        new_of: &[Option<usize>],
+    ) -> Option<Vec<(usize, usize, usize)>> {
+        self.jac.as_ref()?;
+        Some(
+            positions
+                .iter()
+                .enumerate()
+                .flat_map(|(row, &old)| {
+                    let start = self.points.partition_point(|&(_, r, _)| r < old);
+                    self.points[start..]
+                        .iter()
+                        .take_while(move |&&(_, r, _)| r == old)
+                        .filter_map(move |&(s, _, c)| Some((s, row, new_of[c]?)))
+                })
+                .collect(),
+        )
+    }
+
+    fn jacobian_at_cells(&self) -> bool {
+        self.jac.as_ref().is_some_and(Document::plain_at_cells)
+    }
+
+    fn jacobian_selected(
+        &self,
+        x: &dyn Fn(usize) -> f64,
+        held: &crate::algebraic::HeldElements,
+        frozen: &[Vec<f64>],
+        p: &[f64],
+        t: f64,
+        points: &[(usize, usize, usize)],
+    ) -> Result<crate::algebraic::Entries, String> {
+        let jac = self.jac.as_ref().ok_or("no frozen Jacobian document")?;
+        let held_dofs: HashMap<_, _> = held
+            .elements
+            .iter()
+            .zip(&self.fdofs)
+            .zip(frozen)
+            .flat_map(|((es, ds), vals)| es.iter().zip(vals).map(|(&e, &v)| (ds[e], v)))
+            .collect();
+        let read = |j| match self.fromf[j] {
+            usize::MAX => held_dofs.get(&j).copied().unwrap_or(0.0),
+            i => x(i),
+        };
+        jac.eval_by(read, self.nf, &self.scratch, p, t, |du| {
+            let mut a = crate::algebraic::Entries::new();
+            for &(s, r, c) in points {
+                *a.entry((r, c)).or_insert(0.0) += du[s];
+            }
+            a
+        })
     }
 
     fn jacobian(&self, x: &[f64], p: &[f64], t: f64) -> Result<crate::algebraic::Entries, String> {
@@ -9621,9 +9869,11 @@ mod tests {
             let x = [2.0, 3.0, 5.0, 7.0];
             let mut vals = [vec![-1.0; 4]];
             let mut g = [-1.0; 2];
-            group.both(&x, &[], 0.0, &[1], &mut g, &mut vals).unwrap();
+            group
+                .both(&x, &[], 0.0, &[1], &mut g, &mut vals, None)
+                .unwrap();
             assert_eq!(g, [-1.0, x[dofs[1]]]);
-            group.frozen(&x, &[], 0.0, &[0], &mut vals).unwrap();
+            group.frozen(&x, &[], 0.0, &[0], &mut vals, None).unwrap();
             let mut expected = vec![-1.0; 4];
             for j in dofs {
                 expected[j] = x[j];
@@ -9634,13 +9884,11 @@ mod tests {
 
     #[test]
     fn step_size_bindings_reuse_the_parameter_buffer_across_groups() {
-        use crate::leaf::BindKind;
-
         let mut p = vec![3.0; 4097];
         p[0] = -1.0;
         let _scope = ParamScope::enter_with_binding_buffers(&p, true);
-        let binds = [(0, BindKind::Leaf)];
-        let mut first = BoundParamBuffer::new(&p, &binds);
+        let binds = [0];
+        let mut first = BoundParamBuffer::new(&p, binds.into_iter());
         let address = first.as_slice().as_ptr() as usize;
         first.as_mut_slice()[0] = 0.25;
         drop(first);
@@ -9649,7 +9897,7 @@ mod tests {
         std::thread::scope(|s| {
             s.spawn(|| {
                 let _scope = context.enter();
-                let mut second = BoundParamBuffer::new(&p, &binds);
+                let mut second = BoundParamBuffer::new(&p, binds.into_iter());
                 assert_eq!(second.as_slice().as_ptr() as usize, address);
                 assert_eq!(second.as_slice(), p);
                 second.as_mut_slice()[0] = 0.5;
@@ -9683,12 +9931,12 @@ mod tests {
         drop(scope);
         // As on a thread that outlived the scope: the copy is still there.
         let _entered = context.enter();
-        PARAMS.with(|c| param_scope(&c.borrow(), &p));
+        PARAMS.with(|c| live_params(&c.borrow(), &p).map(|e| e.id));
     }
 
     #[test]
     fn parameter_scopes_name_a_vector_only_while_held() {
-        let id = |x: &[f64]| PARAMS.with(|c| param_scope(&c.borrow(), x));
+        let id = |x: &[f64]| PARAMS.with(|c| live_params(&c.borrow(), x).map(|e| e.id));
         let p = vec![1.0, 2.0];
         let q = p.clone();
         assert_eq!(id(&p), None);
@@ -9803,8 +10051,6 @@ mod tests {
 
     #[test]
     fn scalar_step_bindings_share_the_scoped_field_forcing_set() {
-        use crate::leaf::BindKind;
-
         let prog = array_forcing_program(true);
         let timeline = ForcingTimeline::empty(0.0);
         timeline.register(&prog);
@@ -9813,19 +10059,19 @@ mod tests {
         let p = [-1.0, 3.0, 4.0];
         let base = timeline.at(0.0);
         let _scope = ParamScope::enter_with_binding_buffers(&p, true);
-        let mut first = BoundParamBuffer::new(&p, &[(0, BindKind::Leaf)]);
+        let mut first = BoundParamBuffer::new(&p, [0].into_iter());
         first.as_mut_slice()[0] = 0.25;
         let initial = inputs.forcing_set(&prog, base, first.as_slice()).unwrap();
         assert_eq!(initial.buffer(0), [3.0, 4.0]);
         // Discard the value-comparing cache so a hit must come from the scope.
         inputs.cache.lock().unwrap().take();
-        let mut second = BoundParamBuffer::new(&p, &[(0, BindKind::Leaf)]);
+        let mut second = BoundParamBuffer::new(&p, [0].into_iter());
         second.as_mut_slice()[0] = 0.5;
         assert_eq!(second.as_slice()[0], 0.5);
         let reused = inputs.forcing_set(&prog, base, second.as_slice()).unwrap();
         assert_eq!(reused.epoch(), initial.epoch());
 
-        let mut field = BoundParamBuffer::new(&p, &[(1, BindKind::Leaf)]);
+        let mut field = BoundParamBuffer::new(&p, [1].into_iter());
         field.as_mut_slice()[1] = 0.5;
         let changed = inputs.forcing_set(&prog, base, field.as_slice()).unwrap();
         assert_eq!(changed.buffer(0), [0.5, 4.0]);
@@ -9911,7 +10157,7 @@ mod tests {
         let _params = ParamScope::enter(p);
         let mut x = problem.u0.clone();
         let eval = |x: &[f64], expected: &[f64]| {
-            let _solve = enter_invariant_docs::<f64>(&[inv], x, p, 0.0)
+            let _solve = enter_invariant_docs::<f64>(&[inv], &|j| x[j], p, 0.0)
                 .unwrap()
                 .unwrap();
             assert_eq!(reader.values(x, p, 0.0).unwrap(), [expected.to_vec()]);
@@ -9930,7 +10176,7 @@ mod tests {
         // Read through the solve's scalar type for the residual and retain
         // the original precision in the frozen document.
         x[loaded.state_dofs["Box.x"][0]] = 1.0 + f64::from(f32::EPSILON) / 2.0;
-        let _solve = enter_invariant_docs::<f32>(&[inv], &x, p, 0.0)
+        let _solve = enter_invariant_docs::<f32>(&[inv], &|j| x[j], p, 0.0)
             .unwrap()
             .unwrap();
         let values = |f64_state| {
@@ -11239,3 +11485,60 @@ mod xla_lowering {
 
 #[cfg(feature = "xla")]
 pub(crate) use xla_lowering::{held_offsets, map_lowering};
+
+#[cfg(test)]
+mod bound_params {
+    use super::*;
+
+    /// A leaf's bound entries never reach the scope's vector or the next
+    /// leaf's copy, and two leaves at once have a copy each.
+    #[test]
+    fn a_bound_copy_is_put_back_before_it_is_taken_again() {
+        let p = [1.0, 2.0, 3.0];
+        let scope = ParamScope::enter(&p);
+        let mut a = BoundParamBuffer::new(&p, [1].into_iter());
+        let mut b = BoundParamBuffer::new(&p, [2].into_iter());
+        a.as_mut_slice()[1] = 20.0;
+        b.as_mut_slice()[2] = 30.0;
+        assert_eq!(
+            (a.as_slice(), b.as_slice()),
+            (&[1.0, 20.0, 3.0][..], &[1.0, 2.0, 30.0][..])
+        );
+        let at = a.as_slice().as_ptr();
+        drop(a);
+        let c = BoundParamBuffer::new(&p, [0].into_iter());
+        assert_eq!(c.as_slice().as_ptr(), at, "the copy is taken again");
+        assert_eq!(c.as_slice(), p);
+        drop((b, c));
+        // Another scope's vector never takes this one's copies.
+        let q = [4.0, 5.0, 6.0];
+        let inner = ParamScope::enter(&q);
+        assert_eq!(BoundParamBuffer::new(&q, [0].into_iter()).as_slice(), q);
+        drop(inner);
+        drop(scope);
+        PARAMS.with(|c| {
+            let c = c.borrow();
+            assert!(c.live.is_empty() && c.copies.is_empty());
+        });
+        assert_eq!(BoundParamBuffer::new(&p, [1].into_iter()).as_slice(), p);
+        assert!(BoundParamBuffer::new(&p, [].into_iter())
+            .as_slice()
+            .is_empty());
+    }
+
+    /// The copy is known as the scope's parameters, with the entries bound.
+    #[test]
+    fn a_bound_copy_is_found_by_its_scope() {
+        let p = [1.0, 2.0];
+        let _scope = ParamScope::enter(&p);
+        let a = BoundParamBuffer::new(&p, [1].into_iter());
+        PARAMS.with(|c| {
+            let c = c.borrow();
+            let own = live_params(&c, &p).unwrap();
+            let values = a.as_slice();
+            let copy = &c.bound[&(values.as_ptr() as usize, values.len())];
+            assert_eq!(own.id, copy.source);
+            assert_eq!(copy.restore, [(1, 2.0)]);
+        });
+    }
+}
