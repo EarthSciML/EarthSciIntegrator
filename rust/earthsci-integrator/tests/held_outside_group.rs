@@ -455,4 +455,52 @@ fn a_leaf_holds_its_inputs_at_every_element_it_reads() {
     let arrays = "array parameters compared or copied";
     assert!(four.iter().all(|&(what, _)| what != arrays), "{four:?}");
     assert_eq!(four, eight, "domain-sized copies by the number of groups");
+
+    // A located regime of another group's cell that a leaf reads switches
+    // inside a trial (#383). c is the time each cell's regime turns on, so
+    // only cell 2's does before the end, t = 2, at 0.125: a cell that reads
+    // it grows by 1.875. H is held and read, and adds nothing.
+    let on = (
+        "on",
+        json!(["cell"]),
+        faq(json!({"op": "ifelse", "args": [{"op": ">", "args": ["t", ix("c", here())]}, 1, 0]})),
+    );
+    let h = (
+        "H",
+        json!(["cell"]),
+        faq(json!({"op": "*", "args": [ix("c", here()), 1e-3]})),
+    );
+    let trials = json!({
+        "subcycle": {"leaf": "relax", "alg": "ROS2", "dt": "step", "linsolve": "dense_lu",
+            "control": {"dt_scope": "global"}},
+        "tolerance": {"reltol": 1e-4, "abstol": 1e-8,
+            "hold": ["Box.on", "Box.H"], "locate": ["Box.on"]}
+    });
+    let after_next = json!({"op": "min", "args": [{"op": "+", "args": ["i", 2]}, 4]});
+    for (case, regime, held, readers) in [
+        ("on next", next(4), here(), &[1][..]),
+        ("on next but one", after_next, here(), &[]),
+        ("on own, H next", here(), next(4), &[2]),
+        ("on at cell 2", json!(2), here(), &[1, 2, 3, 4]),
+        ("both own", here(), here(), &[2]),
+    ] {
+        let rate = json!({"op": "+", "args": [ix("on", regime),
+            {"op": "*", "args": [0.0, ix("H", held)]}]});
+        let observeds = [on.clone(), h.clone()];
+        let dir = inputs(
+            case,
+            rate,
+            &observeds,
+            &[10.0, 0.125, 10.0, 10.0],
+            trials.clone(),
+        );
+        let spec = load(case, &dir, &[]);
+        let run = spec.forward(&spec.u0(), &spec.problem.p).unwrap();
+        let end = &run.outputs.last().unwrap().1;
+        for (i, x) in (1..).zip(end) {
+            let grown = if readers.contains(&i) { 1.875 } else { 0.0 };
+            let right = f64::from(i) + grown;
+            assert!((x - right).abs() < 1e-6, "{case}, cell {i}: {end:?}");
+        }
+    }
 }

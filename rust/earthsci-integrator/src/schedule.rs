@@ -4567,7 +4567,6 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 whole: false,
                 held: l.doc.switching_elements(),
             };
-            let own = active.held.clone();
             for op in ops.filter(|o| !o.held_in_group()) {
                 active.whole = true;
                 if !op.visit_held_reads(&mut |name, reads| active.include_reads(name, reads)) {
@@ -4575,18 +4574,9 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                     break;
                 }
             }
-            let mut masks = active.masks();
-            // Pin neighboring reads too, but only the group's own elements
-            // participate in crossing detection (D212).
-            if let (Some(h), Some(own)) = (&active.held, own) {
-                for (m, es) in h.elements.iter().enumerate() {
-                    let local = &own.elements[m];
-                    if es.len() != local.len() {
-                        masks[m] =
-                            Some(es.iter().map(|e| local.binary_search(e).is_ok()).collect());
-                    }
-                }
-            }
+            // A neighbour's regime that a leaf reads is compared as the group's own
+            // are, so its switch ends a trial too (#383).
+            let masks = active.masks();
             (active, masks)
         });
         let (loc, masks) = loc.unzip();
