@@ -81,6 +81,32 @@ function forcing_dot_mismatch(id, run, grad)
     return abs(δJ - rhs) / max(abs(δJ), scale, floatmin())
 end
 
+"""The allocations of a repeated call of each parameter, second-order and forcing product of the run's planned operators."""
+function product_allocations(run)
+    ESI = EarthSciIntegrator
+    F = ESI.problem_forcing(run.prob)
+    F.adjoint = ESI.ForcingAdjoint(F, run.wrt_forcing)
+    u, p, t = run.u0, run.p, run.tspan[1]
+    v, op̄, ou = ones(length(u)), zeros(length(p)), zeros(length(u))
+    counts = Dict{String, Int}()
+    note(f, name) = (f(); counts[name] = @allocations f())
+    for (name, op) in run.prob.operators
+        op isa ESI.PlannedOperator || continue
+        op.vjp === nothing || note(() -> ESI.vjp_p!(op, op̄, u, p, t, v), "$name.vjp_p")
+        for kind in keys(op.hvp)
+            pairs = startswith(kind, "ft") ? [(v, 1.0)] : [(v, v)]
+            note(() -> ESI._hvp!(op, kind, endswith(kind, "_u") ? ou : op̄, u, p, t, pairs), "$name.$kind")
+        end
+        for (kind, doc) in ESI.FORCING_KINDS
+            haskey(op.fprod, doc) || continue
+            x = kind === :hess ? [(v, v)] : v
+            note(() -> ESI.forcing_cotangent!(op, kind, u, p, t, x), "$name.$doc")
+        end
+    end
+    F.adjoint = nothing
+    return counts
+end
+
 """The forcing gradients of the stores under `root` (spec/run-config.md §7.2), as `F̄` holds them."""
 function read_gradient_stores(root, go, F)
     out = Dict{String, Vector{Tuple{Float64, Vector{Float64}}}}()
@@ -253,6 +279,10 @@ const FORCING_TSPAN = [81000, 91800]   # 22:30 to 01:30: records partly used at 
         @test first(run.tape.epochs) == (M4_RESEACT_TSPAN[1] => Dict("Mini.TS" => [79200.0, 82800.0]))
         @test EarthSciIntegrator.read_tape(EarthSciIntegrator.tape_string(run.tape)).epochs == run.tape.epochs
         @test forcing_dot_mismatch("m4.reseact_mini.$fx", run, grad) <= 1.0e-11
+        # A product call reuses its buffers, and none of its loops over the
+        # DOFs and the records' elements allocates: the count stays below one
+        # allocation per DOF.
+        @test all(<(length(run.u0) ÷ 2), values(product_allocations(run)))
         # For the comparison with Rust's.
         cmp = get(ENV, "FORCING_COMPARE_DIR", "")
         if !isempty(cmp)

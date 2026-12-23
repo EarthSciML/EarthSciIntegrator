@@ -2323,14 +2323,15 @@ end
 """Adds `g_pᵀ w` (or the frozen residual's, or a right-hand side's `f_pᵀ w`) to `p̄`: product `P` at the source state `x` with cotangent `w` per source DOF, with the forcing set `fs` for a document that reads data."""
 function product!(P::ParamProduct, p̄, x, p, t, w, fs = nothing)
     isempty(P.out) && return p̄
-    U = zeros(P.n)
-    U[P.src] = x
-    for j in eachindex(w)
-        (P.lam[j] > 0 && w[j] != 0) && (U[P.lam[j]] = w[j])
-    end
-    evaluate(P.doc, U, p, t, fs, P.shifts) do du
-        for (k, o) in P.out
-            p̄[k] += du[P.doc.perm[o]]
+    with_zeros(P.scratch, P.n) do U
+        U[P.src] = x
+        for j in eachindex(w)
+            (P.lam[j] > 0 && w[j] != 0) && (U[P.lam[j]] = w[j])
+        end
+        evaluate(P.doc, U, p, t, fs, P.shifts) do du
+            for (k, o) in P.out
+                p̄[k] += du[P.doc.perm[o]]
+            end
         end
     end
     return p̄
