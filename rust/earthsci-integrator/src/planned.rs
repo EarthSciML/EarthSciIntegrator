@@ -2656,6 +2656,7 @@ impl HeldState {
     fn group_elements(
         &self,
         reach: Option<&[Option<HeldReads>]>,
+        sampling: bool,
     ) -> Option<crate::forcing::GroupElements> {
         let (sets, cells) = cell_scope()?;
         if let Some(reach) = reach {
@@ -2665,13 +2666,13 @@ impl HeldState {
                     out.push(Some(vec![0]));
                     continue;
                 }
-                let Some(reads) = reads.as_ref() else {
+                let Some(reads) = reads.as_ref().filter(|r| !sampling || r.arithmetic) else {
                     out.push(None);
                     continue;
                 };
                 let mut es = Vec::new();
                 for cell in cells.chunks_exact(sets.len()) {
-                    es.extend(reads.get(cell).into_iter().flatten().copied());
+                    es.extend(reads.by.get(cell).into_iter().flatten().copied());
                 }
                 out.push(Some(es));
             }
@@ -2723,24 +2724,17 @@ impl HeldState {
         Some(Arc::new(out))
     }
 
-    /// The held observeds at `(u, p, t)`, evaluated at `scope` or over the
-    /// whole domain: in a cell scope at its elements, and all of them for a
-    /// `whole` sample, whose readers are evaluated over the whole domain.
-    /// There another cell's undefined value would be read, and can fault, as
-    /// one used as a subscript does (spec/methods.md §18.5, D283).
+    /// Evaluate domain producers in full, but copy only the group's reads
+    /// where other rows can safely discard their arithmetic results.
     fn sample_held<T: Scalar>(
         &self,
         u: &[T],
         p: &[f64],
         t: f64,
         scope: Option<ResolvedScope>,
-        whole: bool,
+        reach: Option<&[Option<HeldReads>]>,
     ) -> Result<crate::forcing::HeldSampled, String> {
-        let at = if whole {
-            None
-        } else {
-            self.group_elements(None)
-        };
+        let at = self.group_elements(reach, true);
         // Count the copies before a whole sample leaves the group.
         if crate::profile::enabled() {
             for (k, &(_, len)) in self.slots.iter().enumerate() {
@@ -2749,7 +2743,7 @@ impl HeldState {
                 }
             }
         }
-        let _domain = whole.then(whole_domain);
+        let _domain = reach.is_some().then(whole_domain);
         let mut buf = self.pool.take(self.slots.iter().map(|s| s.1));
         self.values.eval_resolved_scope(u, p, t, scope, |du| {
             for (k, (to, &(off, len))) in buf.vals.iter_mut().zip(&self.slots).enumerate() {
@@ -3902,7 +3896,12 @@ pub struct PlannedOperator {
 
 /// Elements of one binding read by each output cell. Unknown subscripts
 /// leave just that binding whole.
-type HeldReads = HashMap<Vec<i32>, Vec<usize>>;
+struct HeldReads {
+    by: HashMap<Vec<i32>, Vec<usize>>,
+    // Other uses (especially subscripts) may fault even in discarded
+    // rows. Keep their reach for pinning, but supply valid values everywhere.
+    arithmetic: bool,
+}
 
 fn held_reads(
     readers: &[&RhsProgram],
@@ -3914,7 +3913,12 @@ fn held_reads(
 
     // Only direct indexed reads in a derivative's output coordinates.
     // A nested rule can bind its own indices, so don't descend into it.
-    fn accesses<'a>(x: &'a Expr, name: &str, out: &mut Vec<&'a [Expr]>) -> Option<()> {
+    fn accesses<'a>(
+        x: &'a Expr,
+        name: &str,
+        out: &mut Vec<&'a [Expr]>,
+        arithmetic: &mut bool,
+    ) -> Option<()> {
         if !contains(x, name) {
             return Some(());
         }
@@ -3926,12 +3930,14 @@ fn held_reads(
         if op.any_child(&mut |v| !op.args.iter().any(|a| std::ptr::eq(a, v)) && contains(v, name)) {
             return None;
         }
+        *arithmetic &= matches!(op.op.as_str(), "+" | "-" | "*" | "/");
         for a in &op.args {
-            accesses(a, name, out)?;
+            accesses(a, name, out, arithmetic)?;
         }
         Some(())
     }
-    let mut by = HeldReads::new();
+    let mut by = HashMap::<Vec<i32>, Vec<usize>>::new();
+    let mut arithmetic = true;
     for prog in readers {
         for eq in &prog.flattened().equations {
             if !contains(&eq.rhs, name) {
@@ -3961,7 +3967,7 @@ fn held_reads(
                 .map(|s| row.sets.iter().position(|v| v == s))
                 .collect::<Option<Vec<_>>>()?;
             let mut reads = Vec::new();
-            accesses(body, name, &mut reads)?;
+            accesses(body, name, &mut reads, &mut arithmetic)?;
             for x in reads.iter().flat_map(|args| args.iter()) {
                 if !earthsci_ast::free_variables(x)
                     .iter()
@@ -3999,7 +4005,7 @@ fn held_reads(
         v.sort_unstable();
         v.dedup();
     }
-    (!by.is_empty()).then_some(by)
+    (!by.is_empty()).then_some(HeldReads { by, arithmetic })
 }
 
 enum HeldScope {
@@ -4996,7 +5002,7 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
             return false;
         };
         let h = self.held.as_ref().unwrap();
-        let reads = h.group_elements(Some(reach)).unwrap();
+        let reads = h.group_elements(Some(reach), false).unwrap();
         for (name, es) in h.names.iter().zip(reads.iter()) {
             visit(name, es.as_deref());
         }
@@ -5047,7 +5053,7 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
             // there too (D283).
             let sample = || {
                 let Some((sets, cells)) = cell_scope() else {
-                    return h.sample_held(u, p, t, None, false);
+                    return h.sample_held(u, p, t, None, None);
                 };
                 let external;
                 let scope = match self.held_cells.iter().find(|(s, _)| s[..] == sets[..]) {
@@ -5058,17 +5064,17 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
                         &external
                     }
                 };
-                let (at_cells, whole) = match scope {
+                let (at_cells, reach) = match scope {
                     HeldScope::Group(program) => {
-                        (program.clone().map(|program| (program, cells)), false)
+                        (program.clone().map(|program| (program, cells)), None)
                     }
-                    HeldScope::Domain(_) => (None, true),
+                    HeldScope::Domain(reads) => (None, Some(reads.as_slice())),
                 };
                 crate::profile::group_sample(
                     crate::profile::Sample::HeldInputs,
                     at_cells.is_none(),
                 );
-                h.sample_held(u, p, t, at_cells, whole)
+                h.sample_held(u, p, t, at_cells, reach)
             };
             let current = match TrialHoldScope::take(id, &h.names, sample) {
                 Ok(values) => Some(values),
