@@ -162,7 +162,7 @@ function _gradient(run::Run)
             # The records the reverse pass has passed are complete (§6.3).
             A === nothing || complete_records!(A, run.bounds[k + 1])
         end
-        # §6.2 (D284): through the initial condition, when the run's initial
+        # §6.2 (D287): through the initial condition, when the run's initial
         # state is the one its `ic` equations give.
         starts_from_ic(run) && initial_cotangent!(p̄, A, run, λ)
         A === nothing || complete_records!(A, -Inf)
@@ -178,7 +178,7 @@ function _gradient(run::Run)
     end
     J = functional_value(run, run.u, run.outputs)
     A === nothing && return J, λ, p̄
-    # The forcing gradients (D283): in memory, or written to the stores.
+    # The forcing gradients (D286): in memory, or written to the stores.
     if A.sink === nothing
         return J, λ, p̄, forcing_result(A)
     end

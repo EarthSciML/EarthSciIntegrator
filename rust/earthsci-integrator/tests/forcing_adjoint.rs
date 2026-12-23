@@ -1,4 +1,4 @@
-//! Gradients with respect to forcing data (spec/adjoint.md §6.3, D283):
+//! Gradients with respect to forcing data (spec/adjoint.md §6.3, D286):
 //! reseact_mini's two-record surface temperature `Mini.TS`, planned by the
 //! Rust planner from the planner fixtures, run, and differentiated per
 //! provider record. The records are the hourly ones whose blend the run
@@ -6,7 +6,7 @@
 //! comparison with Julia's, and, with Zarr output, the stores hold the
 //! in-memory gradients bit for bit. The `initial_condition` fixture's
 //! `ic` equation reads a parameter, a field and data, whose gradients then
-//! include the initial condition's part (spec/adjoint.md §6.2, D284).
+//! include the initial condition's part (spec/adjoint.md §6.2, D287).
 //!
 //! The record times come from EarthSciAST's `DataProvider::sample_times`,
 //! which only the `sample-record-times` feature uses.
@@ -192,7 +192,7 @@ fn reseact_mini_surface_temperature_records() {
     }
 }
 
-/// spec/adjoint.md §6.2 (D284): `ic(u) = c s + g + 1e4 F_k[1]` reads the
+/// spec/adjoint.md §6.2 (D287): `ic(u) = c s + g + 1e4 F_k[1]` reads the
 /// scalar parameter `Decay.c`, the field `Decay.g` and both data-fed
 /// parameters; the gradients include the initial condition's part, except
 /// from a caller's parameters, which the run takes as given.
@@ -318,7 +318,7 @@ fn switching_surfaces_take_shifted_forcing_products() {
     }
 }
 
-/// Data that only an `ic` equation reads (D284): the initial_condition
+/// Data that only an `ic` equation reads (D287): the initial_condition
 /// fixture with the right-hand side's `s` replaced by 1, so only
 /// `ic(u) = c s + g + 1e4 F_k[1]` reads `s`. `forcing:` in `wrt` takes it,
 /// and its one record's gradient is `c ū0`, the initial condition's term

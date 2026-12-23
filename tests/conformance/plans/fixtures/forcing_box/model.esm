@@ -2,7 +2,7 @@
   "esm": "1.3.0",
   "metadata": {
     "name": "forcing_box",
-    "description": "Boxes of forcing products (spec/plan.md \u00a76.6, D283): three decays reading an hourly two-record field Met.F on a grid of 12 cells, A at cells 3-5 (i + 2), B at the grid's last cells 10-12 (i + 9), and C at cells 12, 1, 2 through an index that wraps around the grid (ifelse(i + 11 > 12, i - 1, i + 11)), whose box cannot be bounded. A also gains 0.1 (b + c), so the functional, the sum of A.a, reads all three."
+    "description": "Boxes of forcing products (spec/plan.md \u00a76.6, D286): three decays reading an hourly two-record field Met.F on a grid of 12 cells, A at cells 3-5 (i + 2), B at the grid's last cells 10-12 (i + 9), and C at cells 12, 1, 2 through an index that wraps around the grid (ifelse(i + 11 > 12, i - 1, i + 11)), whose box cannot be bounded. A also gains 0.1 (b + c), so the functional, the sum of A.a, reads all three."
   },
   "domain": {
     "temporal": {

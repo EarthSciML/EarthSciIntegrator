@@ -720,7 +720,7 @@ pub mod field_work {
         /// vector once, and each step's own entries.
         pub taped_parameter_bytes: u64,
         /// Forcing product outputs added into records: one per matched
-        /// parameter per call (spec/plan.md §6.6, D283).
+        /// parameter per call (spec/plan.md §6.6, D286).
         pub forcing_outputs: u64,
         /// Elements of those outputs added: each output's box.
         pub forcing_elements: u64,
@@ -3766,7 +3766,7 @@ pub struct PlannedOperator {
     /// `ft_vjp_p`; spec/plan.md §6.6, D130), those the plan gives.
     pub(crate) hvp: BTreeMap<String, PlannedHvp>,
     /// The forcing products by kind (`vjp_forcing`, `hess_forcing`,
-    /// `ft_vjp_forcing`; spec/plan.md §6.6, D283), those the plan gives.
+    /// `ft_vjp_forcing`; spec/plan.md §6.6, D286), those the plan gives.
     pub(crate) fprod: BTreeMap<String, PlannedHvp>,
     /// Canonical columns read, including bands without an executable field.
     reads: Vec<usize>,
@@ -3795,7 +3795,7 @@ pub struct PlannedOperator {
 }
 
 /// The forcing gradient state of the plan a schedule's planned operators
-/// come from (D283), when one of them reads data.
+/// come from (D286), when one of them reads data.
 pub(crate) fn forcing_registry<T: Scalar>(
     schedule: &crate::schedule::Schedule<T>,
 ) -> Option<Arc<crate::forcing_adjoint::ForcingAdjointRegistry>> {
@@ -3808,7 +3808,7 @@ pub(crate) fn forcing_registry<T: Scalar>(
         .find(|r| !r.records.is_empty())
 }
 
-/// The initial condition's products (spec/plan.md §6.15, D284): the
+/// The initial condition's products (spec/plan.md §6.15, D287): the
 /// products of the initial state the `ic` equations give, with respect to
 /// the parameters and fields (`vjp`) and the data-fed parameters
 /// (`vjp_forcing`) they read.
@@ -3928,7 +3928,7 @@ pub(crate) fn forcing_timeline<T: Scalar>(
 }
 
 /// The data-fed parameters the schedule's leaves' planned operators read,
-/// and those the initial condition's forcing product `ic` takes (D284),
+/// and those the initial condition's forcing product `ic` takes (D287),
 /// ascending.
 pub(crate) fn forcing_read<T: Scalar>(
     schedule: &crate::schedule::Schedule<T>,
@@ -6436,7 +6436,7 @@ fn load_plan_from<T: Scalar>(
         }
         let md = ModelData::load(model_path).map_err(cfg)?;
         // Data that only an `ic` equation reads has no operator slot; the
-        // initial condition's forcing product (D284) takes its buffer at
+        // initial condition's forcing product (D287) takes its buffer at
         // t0, so it is read as the plan declares it.
         if let Some(outs) = plan["initial_condition"]["vjp_forcing"]["vjp"].as_object() {
             let doc = files
@@ -6497,11 +6497,11 @@ fn load_plan_from<T: Scalar>(
         Arc::new(timeline)
     };
     timeline.register_parameter_fields(parameter_fields);
-    // D283: where a forcing gradient is written, when the run config asks.
+    // D286: where a forcing gradient is written, when the run config asks.
     if let Some(go) = plan.get("gradient_output").filter(|v| !v.is_null()) {
         let _ = timeline.adjoint.gradient_output.set(go.clone());
     }
-    // D284: the initial condition's products, when an `ic` equation reads
+    // D287: the initial condition's products, when an `ic` equation reads
     // something of the gradient.
     let ic_products = match plan.get("initial_condition").filter(|v| !v.is_null()) {
         Some(entry) => Some(Arc::new(InitialProducts::load(
@@ -7204,7 +7204,7 @@ fn load_plan_from<T: Scalar>(
                 op.hvp.insert(kind.to_string(), h);
             }
         }
-        // §6.6 (D283): the forcing products the plan gives. A first-order
+        // §6.6 (D286): the forcing products the plan gives. A first-order
         // one has its cotangent input as the one stage pair's `μ`.
         for kind in ["vjp_forcing", "hess_forcing", "ft_vjp_forcing"] {
             if let Some(path) = docs.get(&(name.clone(), kind.to_string())) {
@@ -9099,7 +9099,7 @@ pub(crate) struct PlannedHvp {
     time: bool,
     /// Each output: (model DOF or parameter index, its slot).
     out: Vec<(usize, usize)>,
-    /// A forcing product's outputs (spec/plan.md §6.6, D283): each matched
+    /// A forcing product's outputs (spec/plan.md §6.6, D286): each matched
     /// data-fed parameter's box of its buffer, record axis included, as
     /// `(name, offset, length, box)` in the program's output.
     pub(crate) fout: Vec<(
@@ -9125,7 +9125,7 @@ struct ShiftedProductSpec {
 }
 
 /// A product's plan-entry io as [`PlannedHvp`] reads it: a `vjp_forcing`
-/// product (spec/plan.md §6.6, D283) has its cotangent input as the one
+/// product (spec/plan.md §6.6, D286) has its cotangent input as the one
 /// stage pair's `μ`; any other product's io as it is.
 fn forcing_io(kind: &str, io: &Value) -> Value {
     if kind == "vjp_forcing" {

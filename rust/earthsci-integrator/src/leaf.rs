@@ -1135,7 +1135,7 @@ impl<T: Scalar> LeafSpec<T> {
     }
 
     /// Whether a forcing gradient is being taken that some operator adds
-    /// to (D283): the parameter-product calls are then made for it.
+    /// to (D286): the parameter-product calls are then made for it.
     pub fn forcing_active(&self) -> bool {
         self.ops.iter().any(|o| o.forcing_active())
     }

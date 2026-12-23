@@ -185,7 +185,7 @@ mutable struct DiffBackend <: PlanBackend
     handed::Union{Nothing, Vector{Any}}
     # Each solved operator's invariant observeds (spec/plan.md §6.13, D251).
     invariant::Dict{String, Vector{String}}
-    # The plan's `initial_condition` (spec/plan.md §6.15, D284), when an
+    # The plan's `initial_condition` (spec/plan.md §6.15, D287), when an
     # `ic` equation reads something of `adjoint.wrt`.
     initial_condition::Union{Nothing, Dict{String, Any}}
 end
@@ -1342,7 +1342,7 @@ function derived_and_validation(b::DiffBackend, ctx, schedule = nothing; validat
         union!(split_jac, intersect(split_only, implicit_fast))
     end
     wrt_params = wrt_parameter_list(ctx, root)
-    # §7.6 (D283): the data-fed parameters a `forcing:` entry matches, and the
+    # §7.6 (D286): the data-fed parameters a `forcing:` entry matches, and the
     # refusal of a reader without a forcing product.
     wrt_forcing = wrt_forcing_list(ctx)
     check_forcing_readers(ctx, wrt_forcing)
@@ -1375,7 +1375,7 @@ function derived_and_validation(b::DiffBackend, ctx, schedule = nothing; validat
         end
         is_algebraic(op) && append!(docs, frozen_documents!(b, ctx, op))
         product_documents!(b, ctx, op, wrt_params)
-        # §6.6 (D283): the forcing product.
+        # §6.6 (D286): the forcing product.
         is_algebraic(op) || forcing_products!(b, ctx, op, op_forcing(op))
         # §6.6 (M4): the second-order products of an operator a Rosenbrock leaf advances.
         is_algebraic(op) || !haskey(rstages, o) || second_order_documents!(b, ctx, op, rstages[o], o in timed, wrt_params, op_forcing(op))
@@ -1389,7 +1389,7 @@ function derived_and_validation(b::DiffBackend, ctx, schedule = nothing; validat
             )
         end
     end
-    # §6.15 (D284): the initial condition's products.
+    # §6.15 (D287): the initial condition's products.
     b.initial_condition = nothing
     initial_condition!(b, ctx, derived, wrt_params, wrt_forcing)
     # §6.8 (D132): each map operator's document, of its sources in target

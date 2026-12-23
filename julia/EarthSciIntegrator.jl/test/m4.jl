@@ -293,7 +293,7 @@ end
         @test run.retcode == "Success"
         # u(2) = u(0) + 2s with u(0) = log(s - 1) from the ic equation: the
         # gradient includes the initial condition's part, 1/(s - 1) = 0.5
-        # (spec/adjoint.md §6.2, D284).
+        # (spec/adjoint.md §6.2, D287).
         @test last(gradient(run)) ≈ fill(2.5, 4)
 
         # Prepared runs keep the checked source for the native Dual evaluator.
@@ -303,7 +303,7 @@ end
         @test partials(u) ≈ du0
         # A direction in the field s carries through its live buffer (D279):
         # u' = s, so ∂u(2)/∂s₁ = 2 in the first cell, and through the initial
-        # state, u(0) = log(s - 1), 0.5 more (D284).
+        # state, u(0) = log(s - 1), 0.5 more (D287).
         u, _, _ = replay(run, run.u0, dual(run.p, du0))
         @test partials(u) ≈ 2.5 .* du0
         # From a caller's initial state the run takes it as given.

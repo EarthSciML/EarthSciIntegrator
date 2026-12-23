@@ -1,4 +1,4 @@
-# M4: gradients with respect to forcing data (spec/adjoint.md §6.3, D283):
+# M4: gradients with respect to forcing data (spec/adjoint.md §6.3, D286):
 # per provider record, on the data's own grid, in memory or written to Zarr
 # stores (spec/run-config.md §7.2). Each case checks the whole-run dot
 # product with directions in the records (§7.1): the frozen-tape tangent,
@@ -296,7 +296,7 @@ const FORCING_TSPAN = [81000, 91800]   # 22:30 to 01:30: records partly used at 
         end
     end
 
-    # spec/adjoint.md §6.2 (D284): ic(u) = c s + g + 1e4 F_k[1] reads a scalar
+    # spec/adjoint.md §6.2 (D287): ic(u) = c s + g + 1e4 F_k[1] reads a scalar
     # parameter, a field and both data-fed parameters; the record of F_k in
     # effect at t₀ is read by the initial condition and the first epoch's steps.
     @testset "through the initial condition, $fx" for fx in ("auto", "fields_only")
@@ -346,7 +346,7 @@ const FORCING_TSPAN = [81000, 91800]   # 22:30 to 01:30: records partly used at 
         end
     end
 
-    # Data that only an `ic` equation reads (D284): the right-hand side's `s`
+    # Data that only an `ic` equation reads (D287): the right-hand side's `s`
     # replaced by 1, so only ic(u) = c s + g + 1e4 F_k[1] reads `s`. Its one
     # record's gradient is c ū0, the initial condition's term alone.
     @testset "data only the initial condition reads" begin
@@ -388,7 +388,7 @@ const FORCING_TSPAN = [81000, 91800]   # 22:30 to 01:30: records partly used at 
         end
     end
 
-    # The boxes of forcing products (spec/plan.md §6.6, D283): operator a
+    # The boxes of forcing products (spec/plan.md §6.6, D286): operator a
     # reads Met.F at cells 3-5, b at the grid's last cells 10-12, c through a
     # wrapped index (the whole grid); the records keep the data's shape,
     # zero at the cells no operator reads (6-9).

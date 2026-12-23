@@ -81,7 +81,7 @@ struct Tape
     records::Vector{TapeRecord}
     index::Dict{String, Int}
     # The forcing epochs of a run whose gradient is taken with respect to
-    # forcing data (spec/tape.md §2, D283): per epoch its start and, per
+    # forcing data (spec/tape.md §2, D286): per epoch its start and, per
     # matched discrete data-fed parameter, the times of its buffer's records.
     epochs::Vector{Pair{Float64, Dict{String, Vector{Float64}}}}
 end

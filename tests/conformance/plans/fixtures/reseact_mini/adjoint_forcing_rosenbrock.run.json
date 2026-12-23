@@ -1,6 +1,6 @@
 {
   "esm_integrator": "0.1.0",
-  "description": "Rosenbrock23 chemistry at dt_scope global with an adjoint with respect to u0, every scalar parameter and the forcing Mini.TS (M4, D130, D283): the chemistry gets vjp, hess_u, hess_p, ft_vjp_u and ft_vjp_p, and vjp_forcing, hess_forcing and ft_vjp_forcing; the transport its vjp only.",
+  "description": "Rosenbrock23 chemistry at dt_scope global with an adjoint with respect to u0, every scalar parameter and the forcing Mini.TS (M4, D130, D286): the chemistry gets vjp, hess_u, hess_p, ft_vjp_u and ft_vjp_p, and vjp_forcing, hess_forcing and ft_vjp_forcing; the transport its vjp only.",
   "model": "../../../toys/reseact_mini.esm",
   "axes": {
     "horizontal": [

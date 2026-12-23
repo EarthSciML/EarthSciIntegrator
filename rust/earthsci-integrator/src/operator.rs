@@ -242,7 +242,7 @@ impl Call {
 pub type MuPair<'a, T> = (&'a [T], &'a [T]);
 
 /// Which forcing product a forcing cotangent comes from (spec/plan.md §6.6,
-/// D283): the first-order one (`vjp_forcing`, one input `w`), the
+/// D286): the first-order one (`vjp_forcing`, one input `w`), the
 /// second-order one (`hess_forcing`, the stage pairs), or the time
 /// derivative's (`ft_vjp_forcing`, one input `ν`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -637,7 +637,7 @@ pub trait Operator<T: Scalar>: Send + Sync {
     fn ft_vjp_p(&self, out: &mut [f64], u: &[T], p: &[f64], t: f64, nu: &[T]) {
         unimplemented!("{}: ft_vjp_p", self.name())
     }
-    /// Whether a forcing gradient is being taken (D283) that this operator
+    /// Whether a forcing gradient is being taken (D286) that this operator
     /// may add to: one of the parameter-product calls is then followed by
     /// [`forcing_cotangent`](Operator::forcing_cotangent).
     fn forcing_active(&self) -> bool {

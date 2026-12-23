@@ -1,4 +1,4 @@
-# The box of a forcing product's output (spec/plan.md §6.6, D283): the part
+# The box of a forcing product's output (spec/plan.md §6.6, D286): the part
 # of a data-fed parameter's buffer an operator can write its cotangent in, so
 # a forcing product is written, and a runtime adds it, over that box rather
 # than over the whole data grid. The Rust planner's `forcing_box.rs` is the
@@ -319,7 +319,7 @@ end
 """
     box_outputs!(doc, outputs) -> Dict
 
-§6.6 (D283): writes each forcing output of the product document `doc` over
+§6.6 (D286): writes each forcing output of the product document `doc` over
 its box, `outputs` its `parameter => output variable` pairs, and returns the
 plan entry's `boxes`.
 """

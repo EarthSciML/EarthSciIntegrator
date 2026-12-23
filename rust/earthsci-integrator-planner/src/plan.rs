@@ -173,10 +173,10 @@ pub struct Planned {
     pub precision: Value,
     /// §7.6: present exactly when the run config has `adjoint`.
     pub checkpoint_schedule: Option<Value>,
-    /// `gradient_output` (§7.6, D283), when the run config has
+    /// `gradient_output` (§7.6, D286), when the run config has
     /// `adjoint.output`.
     pub gradient_output: Option<Value>,
-    /// `initial_condition` (§6.15, D284), when an `ic` equation reads
+    /// `initial_condition` (§6.15, D287), when an `ic` equation reads
     /// something of `adjoint.wrt`.
     pub initial_condition: Option<Value>,
     /// §7.7.
@@ -1452,7 +1452,7 @@ fn plan_read(
     }
 
     // Pass 6: the derived documents.
-    // §7.6 (D283): the data-fed parameters a `forcing:` entry matches, and
+    // §7.6 (D286): the data-fed parameters a `forcing:` entry matches, and
     // the refusal of a reader the author's schedule or equations call for
     // that has no forcing product.
     let wrt_forcing = settings::wrt_forcing_list(&planned.run_config, &planned.model);
@@ -1488,7 +1488,7 @@ fn plan_read(
             planned.products.insert(name.clone(), ios);
         }
     }
-    // §6.6 (D283): a right-hand-side operator's forcing product, when a
+    // §6.6 (D286): a right-hand-side operator's forcing product, when a
     // `forcing:` entry matches a data-fed parameter it reads.
     let op_forcing = |name: &str| -> Vec<String> {
         planned.operators[name]
@@ -1613,7 +1613,7 @@ fn plan_read(
             }
         }
     }
-    // §6.15 (D284): the initial condition's products, when an `ic` equation
+    // §6.15 (D287): the initial condition's products, when an `ic` equation
     // reads a parameter, field or data-fed parameter of `adjoint.wrt`.
     initial_condition(&mut planned, &rhs_docs, &wrt_params, &wrt_forcing)?;
     for (name, doc) in &rhs_docs {
@@ -3244,7 +3244,7 @@ fn remove_stale_derived(
     Ok(())
 }
 
-/// §7.6, spec/run-config.md §8 rule 11 (D283): refuses a data-fed parameter
+/// §7.6, spec/run-config.md §8 rule 11 (D286): refuses a data-fed parameter
 /// `forcing` (a `forcing:` entry's match) that a reader without a forcing
 /// product reads, as the author's schedule or equations call for it: an
 /// `ic` equation, an algebraic operator's residual (a `solve` node's), or
@@ -3253,12 +3253,12 @@ fn remove_stale_derived(
 /// another document (kept, handed) do not run with `adjoint`, so they
 /// never decide this. The pointer is the first `wrt` entry that matches
 /// the parameter.
-/// The derived documents of the initial condition (§6.15, D284).
+/// The derived documents of the initial condition (§6.15, D287).
 pub const INITIAL_DOCUMENT: &str = "derived/initial-condition.rhs.esm";
 pub const INITIAL_VJP_DOCUMENT: &str = "derived/initial-condition.vjp.esm";
 pub const INITIAL_VJP_FORCING_DOCUMENT: &str = "derived/initial-condition.vjp_forcing.esm";
 
-/// §6.15 (D284): when an `ic` equation reads (through observeds, as D280
+/// §6.15 (D287): when an `ic` equation reads (through observeds, as D280
 /// follows build-time reads) a parameter, field or data-fed parameter of
 /// `adjoint.wrt`, the initial-condition document, built from the first
 /// right-hand-side operator's document, and its `vjp` products on the

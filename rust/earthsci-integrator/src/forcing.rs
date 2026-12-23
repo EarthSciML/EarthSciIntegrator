@@ -543,7 +543,7 @@ pub struct ForcingTimeline {
     /// D270); the run's executor thread count sets it
     /// ([`crate::schedule::RunSpec::set_threads`]).
     threads: DocumentThreads,
-    /// The forcing gradient state (D283).
+    /// The forcing gradient state (D286).
     pub(crate) adjoint: Arc<crate::forcing_adjoint::ForcingAdjointRegistry>,
 }
 
@@ -1154,7 +1154,7 @@ impl ModelData {
         Ok(tl)
     }
 
-    /// Reads, when a forcing gradient starts (D283), the record times of
+    /// Reads, when a forcing gradient starts (D286), the record times of
     /// each matched parameter's buffer at each epoch start, from a fresh
     /// set of its providers, and its declared index sets and units.
     fn record_info(

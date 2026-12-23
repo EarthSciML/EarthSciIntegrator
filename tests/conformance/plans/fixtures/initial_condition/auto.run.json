@@ -1,6 +1,6 @@
 {
   "esm_integrator": "0.1.0",
-  "description": "Gradients through the initial condition (D284): ic(u) = c s + g + 1e4 F_k[1] reads the scalar parameter c, the field g and the data-fed parameters s (const) and F_k (two records, hourly), each of which the right-hand side also reads but g.",
+  "description": "Gradients through the initial condition (D287): ic(u) = c s + g + 1e4 F_k[1] reads the scalar parameter c, the field g and the data-fed parameters s (const) and F_k (two records, hourly), each of which the right-hand side also reads but g.",
   "model": "model.esm",
   "operators": {
     "decay": {

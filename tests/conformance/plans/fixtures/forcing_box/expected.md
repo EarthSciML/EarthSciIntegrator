@@ -4,7 +4,7 @@ The model (`model.esm`): an hourly two-record field `Met.F[rec, gx]` on a grid o
 
 ## tsit5
 
-One `Tsit5` leaf advances operators `a`, `b` and `c` (a single leaf, since `A` reads `B` and `C`). Each operator gets `<op>.vjp_forcing.esm` (spec/plan.md §6.6), its output `_vjp_Met_F` written over its box (§6.6, D283), and its plan entry's `boxes`:
+One `Tsit5` leaf advances operators `a`, `b` and `c` (a single leaf, since `A` reads `B` and `C`). Each operator gets `<op>.vjp_forcing.esm` (spec/plan.md §6.6), its output `_vjp_Met_F` written over its box (§6.6, D286), and its plan entry's `boxes`:
 
 - `a`: `{"offset": [0, 2], "shape": [2, 3]}`: both records, cells 3–5; the output's second dimension is the new index set `_vjp_Met_F_d2` of size 3.
 - `b`: `{"offset": [0, 9], "shape": [2, 3]}`: cells 10–12, at the edge of the grid.

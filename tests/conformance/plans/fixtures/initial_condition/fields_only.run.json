@@ -1,6 +1,6 @@
 {
   "esm_integrator": "0.1.0",
-  "description": "As auto, with u0 and the field g alone: the initial condition's product on the parameters axis only (D284).",
+  "description": "As auto, with u0 and the field g alone: the initial condition's product on the parameters axis only (D287).",
   "model": "model.esm",
   "operators": {
     "decay": {

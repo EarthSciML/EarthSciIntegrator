@@ -727,7 +727,7 @@ end
                 haskey(p, "kept") ? ["derived/kept.esm"] : String[],
                 # §6.14 (D262): a handed document per span.
                 String[h["document"] for h in get(p, "handed", Any[])],
-                # §6.15 (D284): the initial-condition documents.
+                # §6.15 (D287): the initial-condition documents.
                 haskey(p, "initial_condition") ?
                     vcat(
                         ["derived/initial-condition.rhs.esm"],
@@ -769,7 +769,7 @@ end
                 # its operator's entry lists, which its readers declare as states.
                 x["kind"] == "invariant" && @test !isempty(p["operators"][x["operator"]]["invariant"])
             elseif x["kind"] == "initial"
-                # §6.15 (D284): a right-hand-side document whose state
+                # §6.15 (D287): a right-hand-side document whose state
                 # equations are the ic expressions, belonging to no operator.
                 @test !haskey(x, "operator")
                 @test doc["esm"] == "2.6.0"

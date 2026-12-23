@@ -1,4 +1,4 @@
-# Gradients with respect to forcing data (spec/adjoint.md §6.3, D283;
+# Gradients with respect to forcing data (spec/adjoint.md §6.3, D286;
 # spec/operator-interface.md §8.4.6): the forcing products of the planned
 # operators, the per-record accumulators of the reverse pass, the records'
 # completion, and the in-memory and Zarr results.
@@ -146,7 +146,7 @@ forcing_scale() = get(task_local_storage(), FORCING_SCALE_KEY, 1.0)::Float64
 with_forcing_scale(f, s::Float64) = task_local_storage(f, FORCING_SCALE_KEY, s * forcing_scale())
 
 """
-The forcing products' work (spec/plan.md §6.6, D283): outputs added into
+The forcing products' work (spec/plan.md §6.6, D286): outputs added into
 records (one per matched parameter per call) and their elements (each
 output's box).
 """
@@ -520,7 +520,7 @@ function start_forcing_adjoint(run)
 end
 
 # ---------------------------------------------------------------------------
-# Directions in forcing records (spec/adjoint.md §7.1, D283)
+# Directions in forcing records (spec/adjoint.md §7.1, D286)
 
 const FORCING_TANGENT_KEY = :esi_forcing_tangent
 

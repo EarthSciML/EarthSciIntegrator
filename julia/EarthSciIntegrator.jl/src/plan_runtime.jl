@@ -554,7 +554,10 @@ mutable struct HeldInputs
     fs::Any                          # its `EpochSetRef`
     initial::Union{Nothing, Vector{Vector{Float64}}}
     split::Union{Nothing, SplitSamples}
+    readers::Vector{Tuple{PlanDocument, Vector{Vector{Int}}}}
 end
+HeldInputs(names, values, forcing, fs, initial, split) =
+    HeldInputs(names, values, forcing, fs, initial, split, Tuple{PlanDocument, Vector{Vector{Int}}}[])
 
 """Run a leaf invocation with its own held inputs, restoring any enclosing scope."""
 with_held_inputs(f) = task_local_storage(f, :esi_held_inputs, IdDict{HeldInputs, Vector{Vector{Float64}}}())
@@ -575,6 +578,7 @@ function with_held(d::PlanDocument, h::HeldInputs, opname; names = h.names)
             throw(ConfigError("operator '$opname': $(basename(d.path)) lays out its held state $o other than its program"))
         collect(r)
     end
+    any(!isempty, slots) && push!(h.readers, (d, slots))
     return _with(d; held = (slots, h))
 end
 
@@ -1010,7 +1014,7 @@ state slots are zero. Use the model parameters `p` and the forcing set
 `fs` (the program's default set when `nothing`), then call `f(du)` on
 the program's output in its own slot order and return what `f` returns.
 """
-function evaluate(f, d::PlanDocument, u, p, t, fs = nothing, shifts = (); at_cells = true, model_to_layout = nothing, remap = nothing)
+function evaluate(f, d::PlanDocument, u, p, t, fs = nothing, shifts = (); at_cells = true, cell_program = nothing, model_to_layout = nothing, remap = nothing)
     if !(eltype(u) <: Float64 && eltype(p) <: Float64)
         # Dual numbers (forward sensitivities, M4): the problem's own `f!`.
         d.held === nothing || throw(
@@ -1034,7 +1038,7 @@ function evaluate(f, d::PlanDocument, u, p, t, fs = nothing, shifts = (); at_cel
             end
             fs = fill_array_inputs(d.array_inputs, fs, p; parameter_slots)
         end
-        # Directions in forcing records (spec/adjoint.md §7.1, D283): the
+        # Directions in forcing records (spec/adjoint.md §7.1, D286): the
         # data-fed buffers they move enter as a gridded field's do.
         fs === nothing || forcing_tangent_fields!(fields, fs, t, promote_type(eltype(u), eltype(p)))
         remap === nothing && return evaluate_generic(f, d, u, p, t, fs, shifts; fields)
@@ -1043,7 +1047,7 @@ function evaluate(f, d::PlanDocument, u, p, t, fs = nothing, shifts = (); at_cel
     _check_f64(u, p)
     # A group of a subcycle (D196) evaluates a document only at its
     # cells (spec/methods.md §18.5), when the document has a cell program.
-    gc = at_cells ? group_cell_program(d) : nothing
+    gc = cell_program === nothing && at_cells ? group_cell_program(d) : cell_program
     # Concurrent executors already share the worker budget. Use a serial
     # workspace if one needs a whole-domain evaluation.
     pool = gc === nothing && d.threads > 1 && get(task_local_storage(), :esi_executor_task, false) === true ?
@@ -1076,7 +1080,13 @@ function evaluate(f, d::PlanDocument, u, p, t, fs = nothing, shifts = (); at_cel
             vals = current_held(h)
             vals === nothing &&
                 error("$(basename(d.path)): its held inputs were not evaluated at the start of a step (spec/plan.md §5.4.1)")
-            if cell_slots === nothing
+            # Group samples can be compact even for a whole-domain reader.
+            sample = vals === h.initial ? nothing : group_held(h)
+            if sample !== nothing && cell_slots === nothing
+                _fill_group_held!(U, sample, slots, vals)
+            elseif sample !== nothing
+                _fill_group_held!(U, group_held_reads(sample, slots, cell_slots), vals)
+            elseif cell_slots === nothing
                 for (sl, v) in zip(slots, vals)
                     isempty(sl) || (U[sl] .= v)
                 end
@@ -1682,7 +1692,7 @@ struct PlannedOperator{R <: PlanDocument, J <: Union{Nothing, PlanDocument, Defe
     # use: a solve's `G_z` visits only the points in its unknowns' rows.
     by_row::DeferredBuild{Vector{Tuple{Int, Int}}}
     # The forcing products by kind (`vjp_forcing`, `hess_forcing`,
-    # `ft_vjp_forcing`; spec/plan.md §6.6, D283), those the plan gives.
+    # `ft_vjp_forcing`; spec/plan.md §6.6, D286), those the plan gives.
     fprod::Dict{String, Any}
 end
 
@@ -1703,6 +1713,12 @@ function hold!(op::PlannedOperator, u, p, t)
     return nothing
 end
 
+"""A located regime's values and the elements the switching document evaluated (`nothing` for all)."""
+struct LocatedPreset
+    values::Vector{Float64}
+    elements::Union{Nothing, Vector{Int}}
+end
+
 """
 A step-doubling trial's held observeds (spec/methods.md §18.3, D209): the
 names `tolerance.hold` gives, and per held-input set the values it took at
@@ -1712,14 +1728,14 @@ trial's start (D212), by name, held in place of a first sample.
 struct TrialHolds
     names::Set{String}
     values::IdDict{HeldInputs, Vector{Vector{Float64}}}
-    preset::Dict{String, Vector{Float64}}
+    preset::Dict{String, LocatedPreset}
 end
 
 """
 Run `f` as one step-doubling trial holding the observeds `names` (D209),
 those of `preset` at the values given there (spec/methods.md §18.6, D212).
 """
-with_trial_holds(f, names, preset = Dict{String, Vector{Float64}}()) = isempty(names) ? f() :
+with_trial_holds(f, names, preset = Dict{String, LocatedPreset}()) = isempty(names) ? f() :
     task_local_storage(f, :esi_trial_holds, TrialHolds(Set{String}(names), IdDict{HeldInputs, Vector{Vector{Float64}}}(), preset))
 
 """
@@ -1733,14 +1749,29 @@ function trial_held(sample, h::HeldInputs)
     kept = get(tr.values, h, nothing)
     if kept === nothing
         v = sample()
-        # D212: the located regimes take the subcycle's values.
+        # D212: use the located values where the switching document
+        # evaluated them and keep the fresh sample everywhere else.
+        g = group_held(h)
         for (i, o) in enumerate(h.names)
-            pv = get(tr.preset, o, nothing)
-            pv === nothing && continue
-            length(pv) == length(v[i]) || error(
-                "the located regime $o has $(length(pv)) values in the switching document and $(length(v[i])) as a held input"
+            preset = get(tr.preset, o, nothing)
+            preset === nothing && continue
+            pv, valid = preset.values, preset.elements
+            n = g === nothing ? length(v[i]) : length(h.values.fdofs[i])
+            length(pv) == n || error(
+                "the located regime $o has $(length(pv)) values in the switching document and $n as a held input"
             )
-            v[i] = copy(pv)
+            e = g === nothing ? nothing : g.elements[i]
+            if valid === nothing || valid == e
+                v[i] = e === nothing ? copy(pv) : pv[e]
+            elseif e === nothing
+                for k in valid
+                    v[i][k] = pv[k]
+                end
+            else
+                for (j, k) in enumerate(e)
+                    (valid === nothing || insorted(k, valid)) && (v[i][j] = pv[k])
+                end
+            end
         end
         tr.values[h] = [copy(x) for x in v]
         return v
@@ -1753,9 +1784,20 @@ function trial_held(sample, h::HeldInputs)
     return v
 end
 
+"""
+The values of `h`'s held observeds at `(u, p, t)`; use a compact sample
+when the producer can evaluate at the cells needed by the group's readers.
+`F` is another document of the same inputs (split_explicit's `prior`,
+which no group runs).
+"""
 function held_values(h::HeldInputs, u, p, t, F = h.values)
+    g = F === h.values ? group_held(h) : nothing
+    dofs = g === nothing ? F.fdofs : g.dofs
     fs = h.forcing === nothing ? nothing : forcing_set_for(h.forcing, F.resid.prog, Float64(t), h.fs)
-    return evaluate_frozen(du -> _frozen_slots(du, F.resid.perm, F.fdofs), F, u, p, t, fs)
+    return evaluate_frozen(
+        du -> _frozen_slots(du, F.resid.perm, dofs), F, u, p, t, fs;
+        at_cells = F !== h.values, cell_program = g === nothing ? nothing : g.producer
+    )
 end
 
 """
@@ -3127,7 +3169,7 @@ function plan_problem(
         end
         state_doc === nothing || check_slots("state", state_doc, true)
         # Data that only an `ic` equation reads has no operator slot; the
-        # initial condition's forcing product (D284) takes its buffer at t0.
+        # initial condition's forcing product (D287) takes its buffer at t0.
         ic_forcing = get(get(get(plan, "initial_condition", Dict()), "vjp_forcing", Dict()), "vjp", Dict())
         for name in keys(ic_forcing)
             haskey(shapes, name) || throw(
@@ -3340,7 +3382,7 @@ function plan_problem(
         hv = Dict{String, HvpProduct}(
             k => hvp_product(n, k, entry, L, pnames, doc) for k in ("hess_u", "hess_p", "ft_vjp_u", "ft_vjp_p") if haskey(entry, k)
         )
-        # D283: its forcing products.
+        # D286: its forcing products.
         fp = Dict{String, Any}(
             k => forcing_product(n, k, entry, L, pnames, doc) for k in values(FORCING_KINDS) if haskey(entry, k)
         )
@@ -3472,7 +3514,7 @@ function plan_problem(
             ConfigError("plan.json: handed lists the reader $rel, which is not a right-hand-side, map or limit document the plan runs")
         )
     end
-    # D284: the initial condition's products, when the plan gives them.
+    # D287: the initial condition's products, when the plan gives them.
     initial = haskey(plan, "initial_condition") ? initial_products(plan["initial_condition"], L, pnames, doc, F) : nothing
     prob = ToyProblem(
         name, length(L.names), u0, p, pnames, tspan, ops, maps, variables,
@@ -4146,7 +4188,7 @@ function build_plan_run(
     haskey(plan, "backend") && (config["backend"] = plan["backend"])  # run-config §7.5, D202
     output = planned_output(plan, pp.layout, prob.tspan)
     run = build_run(config; tspan = prob.tspan, saveat, prob, partition = get(plan, "partition", nothing), threads, whole_state, planned_output = output)
-    # The forcing gradients' stores (spec/run-config.md §7.2, D283): an
+    # The forcing gradients' stores (spec/run-config.md §7.2, D286): an
     # existing one is refused here.
     go = get(plan, "gradient_output", nothing)
     if go !== nothing && !isempty(run.wrt_forcing)

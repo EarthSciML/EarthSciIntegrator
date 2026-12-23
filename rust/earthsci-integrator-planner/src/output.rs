@@ -425,7 +425,7 @@ pub(crate) fn resolve_restart(
     Ok(Some(Restart { path, times, from }))
 }
 
-/// §7.6 (D283): the plan's `gradient_output`, present exactly when the run
+/// §7.6 (D286): the plan's `gradient_output`, present exactly when the run
 /// config has `adjoint.output`: its directory, resolved against the run
 /// config's directory as a sink's path is, and one store per data source
 /// of the parameters a `forcing:` entry matches (spec/run-config.md §7.2).

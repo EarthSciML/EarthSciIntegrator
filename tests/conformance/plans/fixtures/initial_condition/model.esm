@@ -2,7 +2,7 @@
   "esm": "1.3.0",
   "metadata": {
     "name": "initial_condition",
-    "description": "data_decay_ic with an initial condition that reads a scalar parameter c, a field g and both data-fed parameters (D284): ic(u[i]) = c s[i] + g[i] + 1e4 F_k[1, i], so the record of the rate in effect at t0 is read by the initial condition and by the first epoch's steps."
+    "description": "data_decay_ic with an initial condition that reads a scalar parameter c, a field g and both data-fed parameters (D287): ic(u[i]) = c s[i] + g[i] + 1e4 F_k[1, i], so the record of the rate in effect at t0 is read by the initial condition and by the first epoch's steps."
   },
   "domain": {
     "temporal": {

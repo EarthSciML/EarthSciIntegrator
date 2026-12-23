@@ -1,4 +1,4 @@
-//! The box of a forcing product's output (spec/plan.md §6.6, D283): the
+//! The box of a forcing product's output (spec/plan.md §6.6, D286): the
 //! part of a data-fed parameter's buffer an operator can write its
 //! cotangent in, so a forcing product is written, and a runtime adds it,
 //! over that box rather than over the whole data grid.
