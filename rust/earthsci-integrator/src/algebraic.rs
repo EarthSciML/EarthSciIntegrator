@@ -13,6 +13,8 @@ use std::collections::{BTreeMap, HashMap};
 
 /// A Jacobian over a solve's unknowns: `(row, column)` positions to values.
 pub type Entries = BTreeMap<(usize, usize), f64>;
+/// A residual's Jacobian at the values of its frozen observeds.
+type JacobianAt<'a> = dyn Fn(&[Vec<f64>]) -> Result<Entries, String> + 'a;
 use std::sync::{Arc, Mutex};
 
 /// Where a bound's value comes from (spec/plan.md §5.9.7).
@@ -3163,35 +3165,34 @@ fn attempt<T: Scalar>(
         let mut shift: Option<Vec<f64>> = None;
         let mut a = match (m.kind, fz) {
             (MethodKind::Picard, Some(f)) => {
-                let mut form = |values: Vec<Vec<f64>>,
-                                jac: &dyn Fn(&[Vec<f64>]) -> Result<Entries, String>|
-                 -> Result<Entries, String> {
-                    if frelax.is_empty() {
-                        crate::profile::solve_count(crate::profile::Counter::Jacobians, 1);
-                        return jac(&values);
-                    }
-                    let mut ob = values.clone();
-                    if let Some(prev) = &obar {
-                        for &(i, w) in frelax {
-                            for (e, (a, b)) in values[i].iter().zip(&prev[i]).enumerate() {
-                                ob[i][e] = w * a + (1.0 - w) * b;
+                let mut form =
+                    |values: Vec<Vec<f64>>, jac: &JacobianAt| -> Result<Entries, String> {
+                        if frelax.is_empty() {
+                            crate::profile::solve_count(crate::profile::Counter::Jacobians, 1);
+                            return jac(&values);
+                        }
+                        let mut ob = values.clone();
+                        if let Some(prev) = &obar {
+                            for &(i, w) in frelax {
+                                for (e, (a, b)) in values[i].iter().zip(&prev[i]).enumerate() {
+                                    ob[i][e] = w * a + (1.0 - w) * b;
+                                }
                             }
                         }
-                    }
-                    let jo = jac(&values)?;
-                    let jb = jac(&ob)?;
-                    crate::profile::solve_count(crate::profile::Counter::Jacobians, 2);
-                    let mut sh = vec![0.0; nz];
-                    for (&(row, col), v) in &jb {
-                        sh[row] += v * z[col];
-                    }
-                    for (&(row, col), v) in &jo {
-                        sh[row] -= v * z[col];
-                    }
-                    shift = Some(sh);
-                    obar = Some(ob);
-                    Ok(jb)
-                };
+                        let jo = jac(&values)?;
+                        let jb = jac(&ob)?;
+                        crate::profile::solve_count(crate::profile::Counter::Jacobians, 2);
+                        let mut sh = vec![0.0; nz];
+                        for (&(row, col), v) in &jb {
+                            sh[row] += v * z[col];
+                        }
+                        for (&(row, col), v) in &jo {
+                            sh[row] -= v * z[col];
+                        }
+                        shift = Some(sh);
+                        obar = Some(ob);
+                        Ok(jb)
+                    };
                 if let Some(held) = picard_cells {
                     r.read_state(&z, |x| {
                         let (values, _) = f.values_held(held, x, None, p, r.t)?;
