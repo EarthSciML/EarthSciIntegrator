@@ -11,14 +11,22 @@
 # Environment: CARGO (default `cargo`), CARGO_TARGET_DIR, CARGO_PROFILE
 # (default `release`; `dev` for a quick unoptimized build), CARGO_FLAGS (extra
 # arguments to `cargo build`, for example `--config <file>` to build with
-# other EarthSciAST sources), NODE (default `node`), RUSTFLAGS (for example
-# `-C target-feature=+simd128`).
+# other EarthSciAST sources), NODE (default `node`), RUSTFLAGS, WASM_SIMD.
+#
+# The module is built with WebAssembly's 128-bit vectors (`simd128`).
+# WASM_SIMD=0 builds it without the target feature. Either module needs a host
+# with WebAssembly SIMD, because dependencies hold vector code of their own.
+# The flag is appended to RUSTFLAGS here, not set in a cargo config file,
+# because a RUSTFLAGS in the environment replaces a config file's.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
 target=${CARGO_TARGET_DIR:-$root/rust/target}
 profile=${CARGO_PROFILE:-release}
 out=$profile
 [ "$profile" = dev ] && out=debug
+if [ "${WASM_SIMD:-1}" != 0 ]; then
+    export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-C target-feature=+simd128"
+fi
 # shellcheck disable=SC2086
 ${CARGO:-cargo} build --profile "$profile" --manifest-path "$root/rust/Cargo.toml" -p earthsci-integrator \
     --no-default-features --target wasm32-unknown-unknown --example wasm_replay ${CARGO_FLAGS:-}
