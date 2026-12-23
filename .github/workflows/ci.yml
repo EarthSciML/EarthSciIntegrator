@@ -18,7 +18,23 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Holds a pull request's CI until a reviewer of the `pr-ci` environment
+  # (normally codebot, once it has reviewed the commit) approves the run.
+  # On other events it passes at once. Don't skip it there instead: a skipped job
+  # also skips all jobs after it that don't override `if`, so CI on main and
+  # releases would silently shrink.
+  approve:
+    name: CI approval (CI)
+    runs-on: ubuntu-latest
+    permissions: {}
+    environment:
+      name: ${{ github.event_name == 'pull_request' && 'pr-ci' || '' }}   # only pull requests wait
+      deployment: false
+    steps:
+      - run: echo "CI approved"
+
   schemas:
+    needs: approve
     name: Schemas and fixtures (conformance tier 0)
     runs-on: ubuntu-latest
     steps:
@@ -56,6 +72,7 @@ jobs:
           fi
 
   julia:
+    needs: approve
     name: Julia ${{ matrix.version }}${{ matrix.registry == 'cached' && ' (cached registry)' || '' }}
     runs-on: ubuntu-latest
     strategy:
@@ -160,6 +177,7 @@ jobs:
           if-no-files-found: ignore
 
   rust:
+    needs: approve
     name: Rust
     runs-on: ubuntu-latest
     env:
@@ -226,6 +244,7 @@ jobs:
   # lowered run must equal the host's bit for bit (tests/xla_step_m1.rs,
   # `strict`), and as the runner's CPU allows, within their tolerance.
   rust-xla:
+    needs: approve
     name: Rust (whole-step XLA)
     runs-on: ubuntu-latest
     timeout-minutes: 90
