@@ -161,25 +161,37 @@ function _gss_held_bytes_per_trial(n, reads)
     for v in values(box["variables"])
         haskey(v, "default") && v["default"] isa Vector && (v["default"] = fill(first(v["default"]), n))
     end
+    mixed = reads in (:mixed, :mixed_jacobian, :mixed_operator)
     if reads !== :local
         # Use the same cross-cell forcing as the grouped runtime test.
         box["variables"]["on"]["units"] = "s"
         on, x, y = box["equations"][1:3]
-        on["rhs"]["expr"] = Dict("op" => "+", "args" => Any["t", Dict("op" => "index", "args" => ["k", "i"])])
+        k = Dict("op" => "index", "args" => ["k", "i"])
+        # With a constant held forcing, the scalar operator has an exact
+        # solution independent of each group's adaptive step sizes.
+        on["rhs"]["expr"] = reads === :mixed_operator ? k : Dict("op" => "+", "args" => Any["t", k])
         fixed = Dict("op" => "index", "args" => Any["on", 1])
-        x["rhs"]["expr"] = fixed
-        if reads === :mixed
+        own = Dict("op" => "index", "args" => Any["on", "i"])
+        if mixed
             box["variables"]["k"]["default"] = repeat([2.0, 3.0], n ÷ 2)
-            own = Dict("op" => "index", "args" => Any["on", "i"])
-            x["rhs"]["expr"] = Dict("op" => "-", "args" => [own, fixed])
-        elseif reads === :operator
+        end
+        tendency = mixed ? Dict("op" => "-", "args" => [own, fixed]) : fixed
+        if reads === :mixed_jacobian
+            box["variables"]["x"]["default"] = 1.0
+            tendency = Dict(
+                "op" => "*", "args" => [Dict("op" => "index", "args" => ["x", "i"]), tendency]
+            )
+        elseif reads in (:operator, :mixed_operator)
             box["operators"] = Dict("twice" => Dict(
                 "params" => ["s"], "body" => Dict("op" => "*", "args" => Any[2.0, "s"])
             ))
-            x["rhs"]["expr"] = Dict(
-                "op" => "apply_operator", "args" => [], "name" => "twice", "bindings" => Dict("s" => fixed)
+            arg = mixed ? own : fixed
+            call = Dict(
+                "op" => "apply_operator", "args" => [], "name" => "twice", "bindings" => Dict("s" => arg)
             )
+            tendency = mixed ? Dict("op" => "-", "args" => [call, fixed]) : call
         end
+        x["rhs"]["expr"] = tendency
         y["rhs"]["expr"] = 0.0
     end
     dir = mktempdir()
@@ -202,15 +214,24 @@ function _gss_held_bytes_per_trial(n, reads)
     first_bytes = @allocated _gss_first_held_samples(h, u, p, scopes)
     if reads !== :local
         task_local_storage(:esi_group_cells, last(scopes)) do
-            @test GSS.held_values(h, u, p, 0.0) == (reads === :mixed ? [[2.0, 3.0]] : [[2.0]])
+            @test GSS.held_values(h, u, p, 0.0) == (mixed ? [[2.0, 3.0]] : [[2.0]])
         end
     end
     bytes = @allocated GSS.forward!(run; history = true)
     @test run.retcode == "Success"
-    if reads === :mixed
+    if mixed
         x = run.u[GSS.variable_dofs(pp.prob, "Box.x")]
-        @test all(iszero, @view x[1:2:end])
-        @test all(v -> v ≈ 2.0, @view x[2:2:end])
+        odd, even = @view(x[1:2:end]), @view(x[2:2:end])
+        if reads === :mixed_jacobian
+            @test all(==(1.0), odd)
+            @test all(v -> isapprox(v, exp(2); rtol = 0.002), even)
+        elseif reads === :mixed_operator
+            @test all(v -> v ≈ 4.0, odd)
+            @test all(v -> v ≈ 8.0, even)
+        else
+            @test all(iszero, odd)
+            @test all(v -> v ≈ 2.0, even)
+        end
     end
     k = sum(sum(r.groups) for r in run.tape.records if r isa GSS.SubcycleRecord)
     return first_bytes / n, bytes / k, k
@@ -221,7 +242,7 @@ end
     GSS.GROUP_WRITE_CHECK[] = false
     try
         n = 256
-        for reads in (:local, :fixed, :mixed, :operator)
+        for reads in (:local, :fixed, :mixed, :operator, :mixed_jacobian, :mixed_operator)
             @testset "$reads held reads" begin
                 first_small, small, k1 = _gss_held_bytes_per_trial(n, reads)
                 first_large, large, k4 = _gss_held_bytes_per_trial(4n, reads)

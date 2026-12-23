@@ -818,11 +818,21 @@ function held_read_positions(d, names, slots, sets, F)
     # (spec/plan.md §6.1.5). It skips unmaterialized rewrite rules, which
     # may also be referenced transitively.
     closed_registry = all(def -> haskey(def, "body") && !haskey(def, "match"), values(flat.template_registry))
-    function aligned_range(ranges, idx, set)
+    function aligned_range(ranges, idx, set, bounds)
         idx isa String || return false
         range = get(ranges, idx, nothing)
+        bounds === nothing || return range == bounds
         return range isa EarthSciAST.IndexSetRef && range.from == set && isempty(range.of)
     end
+    safe_arithmetic(op) = op in ("+", "-", "*")
+    function safe_scalar_body(body, bindings)
+        body isa Real && return true
+        body isa AbstractString && return haskey(bindings, body)
+        body isa AbstractDict && length(body) == 2 && safe_arithmetic(get(body, "op", nothing)) || return false
+        args = get(body, "args", nothing)
+        return args isa AbstractVector && all(a -> safe_scalar_body(a, bindings), args)
+    end
+    plain(e) = e.join === nothing && !any(f -> names_held(getfield(e, f)), fieldnames(OpExpr))
     function visit(e, target = nothing, indices = nothing)
         e isa VarExpr && return !haskey(active, e.name)
         e isa OpExpr || return true
@@ -833,8 +843,7 @@ function held_read_positions(d, names, slots, sets, F)
         if e.op == "apply_operator"
             closed_registry && e.name !== nothing && haskey(flat.template_registry, e.name) || return false
         end
-        e.join === nothing || return false
-        any(f -> names_held(getfield(e, f)), fieldnames(OpExpr)) && return false
+        plain(e) || return false
         children = EarthSciAST.child_exprs(e)
         if e.op == "index" && length(e.args) > 1 && e.args[1] isa VarExpr && length(children) == length(e.args)
             n = e.args[1].name
@@ -863,11 +872,46 @@ function held_read_positions(d, names, slots, sets, F)
         # The whole-domain reader still computes other groups' outputs with
         # unsampled slots. Allow local reads through arithmetic that cannot
         # throw on those Float64 values, with no intervening index binders.
-        if target !== nothing && e.op in ("+", "-", "*") && length(children) == length(e.args) &&
+        if target !== nothing && e.op == "apply_operator" && isempty(e.args) && e.bindings !== nothing &&
+                length(children) == length(e.bindings) && e.output_idx === nothing && e.ranges === nothing &&
+                e.int_var === nothing && safe_scalar_body(flat.template_registry[e.name]["body"], e.bindings)
+            return all(c -> visit(c, target, indices), children)
+        end
+        if target !== nothing && safe_arithmetic(e.op) && length(children) == length(e.args) &&
                 e.output_idx === nothing && e.ranges === nothing && e.int_var === nothing
             return all(c -> visit(c, target, indices), children)
         end
         return all(visit, children)
+    end
+    function visit_output(e, target, region = nothing)
+        if e isa OpExpr && e.op == "faq" && e.output_idx !== nothing && e.ranges !== nothing &&
+                e.expr_body !== nothing && EarthSciAST.child_exprs(e) == [e.expr_body] &&
+                length(e.output_idx) == length(target.sets) &&
+                (region === nothing || (length(e.ranges) == length(e.output_idx) && e.reduce === nothing && e.semiring === nothing)) &&
+                all(aligned_range(e.ranges, idx, set, region === nothing ? nothing : region[axis])
+                    for (axis, (idx, set)) in enumerate(zip(e.output_idx, target.sets)))
+            plain(e) || return false
+            empty!(local_seen)
+            return visit(e.expr_body, target, e.output_idx)
+        end
+        return visit(e)
+    end
+    function visit_derivative(e, target)
+        if e isa OpExpr && e.op == "makearray" && e.output_idx === nothing &&
+                e.regions !== nothing && e.values !== nothing && length(e.regions) == length(e.values) &&
+                EarthSciAST.child_exprs(e) == e.values
+            plain(e) || return false
+            # Jacobian bands place each densely ranged faq into its region by
+            # position. Equal bounds put the loop index at the output cell.
+            for (region, value) in zip(e.regions, e.values)
+                aligned = length(region) == length(target.storage) &&
+                    all(first(r) == 1 && length(b) == 2 && all(x -> x isa Int && x in r, b)
+                        for (b, r) in zip(region, target.storage))
+                (aligned ? visit_output(value, target, region) : visit(value)) || return false
+            end
+            return true
+        end
+        return visit_output(e, target)
     end
     for eq in flat.equations
         # A derivative target writes its declared state. Other left-hand
@@ -879,15 +923,8 @@ function held_read_positions(d, names, slots, sets, F)
         end
         rhs = eq.rhs
         target = derivative ? get(blocks, only(lhs.args).name, nothing) : nothing
-        if target !== nothing && all(s -> count(==(s), target.sets) == 1, sets) && rhs isa OpExpr && rhs.op == "faq" &&
-                rhs.output_idx !== nothing && rhs.ranges !== nothing && rhs.expr_body !== nothing &&
-                EarthSciAST.child_exprs(rhs) == [rhs.expr_body] &&
-                length(rhs.output_idx) == length(target.sets) &&
-                all(aligned_range(rhs.ranges, idx, set) for (idx, set) in zip(rhs.output_idx, target.sets))
-            # Only the aligned derivative's output body is local.
-            rhs.join === nothing && !any(f -> names_held(getfield(rhs, f)), fieldnames(OpExpr)) || return nothing
-            empty!(local_seen)
-            visit(rhs.expr_body, target, rhs.output_idx) || return nothing
+        if target !== nothing && all(s -> count(==(s), target.sets) == 1, sets)
+            visit_derivative(rhs, target) || return nothing
         else
             visit(rhs) || return nothing
         end
