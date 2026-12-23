@@ -441,6 +441,12 @@ pub trait Operator<T: Scalar>: Send + Sync {
     fn held_in_group(&self) -> bool {
         !self.holds()
     }
+    /// Additional elements read in this group by binding, or None for
+    /// an unresolved read. Called when held_in_group is false. Return
+    /// false if the bindings themselves are unknown.
+    fn visit_held_reads(&self, _visit: &mut dyn FnMut(&str, Option<&[usize]>)) -> bool {
+        false
+    }
     /// The held input names, when the operator supports `hold_first` (D197).
     /// Return all held input names and implement [`Self::zero_held`] to opt
     /// into this policy. Operators that do not hold inputs need neither hook.

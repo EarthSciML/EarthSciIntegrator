@@ -254,8 +254,21 @@ impl Clone for Regime {
 impl Regime {
     /// Counts a copy of the first `n` entries, when they are held whole.
     fn copied(&self, what: &'static str, n: usize) {
-        if self.held.is_none() {
-            crate::profile::domain_copy(what, self.values[..n].iter().map(Vec::len).sum());
+        if !crate::profile::enabled() {
+            return;
+        }
+        let mut count = 0;
+        for (k, v) in self.values[..n].iter().enumerate() {
+            if self
+                .held
+                .as_ref()
+                .is_none_or(|h| v.len() > 1 && v.len() == h.sizes[k])
+            {
+                count += v.len();
+            }
+        }
+        if count > 0 {
+            crate::profile::domain_copy(what, count);
         }
     }
 }
@@ -281,6 +294,30 @@ impl<'a> std::ops::Deref for ActiveGroupLocate<'a> {
 }
 
 impl ActiveGroupLocate<'_> {
+    /// Include each read in the regime and its matching switching functions.
+    fn include_reads(&mut self, name: &str, reads: Option<&[usize]>) {
+        let Some(k) = self.locate.located.iter().position(|n| n == name) else {
+            return;
+        };
+        let Some(held) = &mut self.held else { return };
+        let h = Arc::make_mut(held);
+        let n = self.locate.located.len();
+        for (m, es) in h.elements.iter_mut().enumerate() {
+            let owner = if m < n { m } else { self.locate.of[m - n] };
+            if owner != k || es.len() == h.sizes[m] {
+                continue;
+            }
+            match reads {
+                Some(r) if h.sizes[m] == h.sizes[k] && r.iter().all(|&e| e < h.sizes[m]) => {
+                    es.extend_from_slice(r);
+                    es.sort_unstable();
+                    es.dedup();
+                }
+                _ => *es = (0..h.sizes[m]).collect(),
+            }
+        }
+    }
+
     /// The document at the model state `u`.
     fn eval<T: Scalar>(&self, u: &[T], p: &[f64], t: f64) -> Result<Regime, Error> {
         let read = |j: usize| u[j].to_f64();
@@ -4527,19 +4564,37 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         let expo = 1.0 / (f64::from(tol.order) + 1.0);
         let loc = tol.locate.as_ref().map(|l| {
             let leaves = gr.leaves.iter().map(|&k| &self.sched.leaves[k]);
-            let mut ops = leaves.flat_map(|l| l.ops.iter().chain(&l.frozen));
-            let whole = ops.any(|o| !o.held_in_group());
-            ActiveGroupLocate {
+            let ops = leaves.flat_map(|l| l.ops.iter().chain(&l.frozen));
+            let mut active = ActiveGroupLocate {
                 locate: l,
-                whole,
-                held: (!whole).then(|| l.doc.switching_elements()).flatten(),
+                whole: false,
+                held: l.doc.switching_elements(),
+            };
+            let own = active.held.clone();
+            for op in ops.filter(|o| !o.held_in_group()) {
+                active.whole = true;
+                if !op.visit_held_reads(&mut |name, reads| active.include_reads(name, reads)) {
+                    active.held = None;
+                    break;
+                }
             }
+            let mut masks = active.masks();
+            // Pin neighboring reads too, but only the group's own elements
+            // participate in crossing detection (D212).
+            if let (Some(h), Some(own)) = (&active.held, own) {
+                for (m, es) in h.elements.iter().enumerate() {
+                    let local = &own.elements[m];
+                    if es.len() != local.len() {
+                        masks[m] =
+                            Some(es.iter().map(|e| local.binary_search(e).is_ok()).collect());
+                    }
+                }
+            }
+            (active, masks)
         });
+        let (loc, masks) = loc.unzip();
         let loc = loc.as_ref();
-        // D212: the group's elements of the switching document's entries.
-        // Elements found repeating a switch (a sliding surface) leave them
-        // for the rest of the invocation.
-        let mut masks = loc.map(|l| l.masks()).unwrap_or_default();
+        let mut masks = masks.unwrap_or_default();
         // The trials run in `u` itself and keep only the group's values,
         // at the DOFs its child writes (every DOF when it may write
         // anywhere): each starts from the trial's start values there, and

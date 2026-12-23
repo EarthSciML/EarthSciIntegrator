@@ -127,15 +127,13 @@ fn run(case: &str, dir: &Path, whole: bool) -> ForwardRun<f64> {
     for (_, counts) in samples.as_object().unwrap() {
         assert_scope(case, counts, whole);
     }
-    // Only a reader of another cell's regime needs full switching values.
     let copied = profile::domain_copies();
     assert!(
         copied.iter().all(|(w, ..)| !w.starts_with("held")),
         "{case}: {copied:?}"
     );
-    assert_eq!(
-        copied.iter().any(|(w, ..)| w.starts_with("switching")),
-        whole && samples.get("switching_values").is_some(),
+    assert!(
+        copied.iter().all(|(w, ..)| !w.starts_with("switching")),
         "{case}: {copied:?}"
     );
     first.unwrap()
@@ -277,6 +275,19 @@ fn a_leaf_holds_its_inputs_at_every_element_it_reads() {
             .collect()
     };
     assert_eq!(end(&far_run), end(&own_run), "the next cell's regime");
+
+    let dir = inputs(
+        "regime8",
+        of(next(8)),
+        &[on(here())],
+        &[0.5; 8],
+        trials.clone(),
+    );
+    let samples = group_samples(&load("regime8", &dir, &[]));
+    assert_scope("regime8", &samples["switching_values"], true);
+    assert!(profile::domain_copies()
+        .iter()
+        .all(|(w, ..)| !w.starts_with("switching")));
 
     // The leaf reads its own on[i]. Only the producer reads a neighboring
     // state, so both producer documents fall back to whole-domain evaluation.

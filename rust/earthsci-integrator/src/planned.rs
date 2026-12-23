@@ -4978,6 +4978,22 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
             None => self.held_readers_at_cells(sets.as_deref()),
         }
     }
+    fn visit_held_reads(&self, visit: &mut dyn FnMut(&str, Option<&[usize]>)) -> bool {
+        let Some(sets) = cell_scope_sets() else {
+            return false;
+        };
+        let Some((_, HeldScope::Domain(reach))) =
+            self.held_cells.iter().find(|(s, _)| s[..] == sets[..])
+        else {
+            return false;
+        };
+        let h = self.held.as_ref().unwrap();
+        let reads = h.group_elements(Some(reach)).unwrap();
+        for (name, es) in h.names.iter().zip(reads.iter()) {
+            visit(name, es.as_deref());
+        }
+        true
+    }
     fn zero_held(&self, names: &[String]) -> Result<(), Error> {
         let Some(h) = &self.held else { return Ok(()) };
         if !h.names.iter().any(|o| names.contains(o)) {
