@@ -174,7 +174,7 @@ end
 
     # A located regime's values are given over the whole domain.
     in_group(2) do
-        SG.with_trial_holds(["Z.h"], Dict("Z.h" => [8.0, 9.0])) do
+        SG.with_trial_holds(["Z.h"], Dict("Z.h" => SG.LocatedPreset([8.0, 9.0], nothing))) do
             @test SG.trial_held(() -> SG.held_values(h, u, p, 0.0), h) == [[9.0]]
             @test SG.trial_held(() -> error("sampled twice"), h) == [[9.0]]
         end
@@ -203,19 +203,29 @@ end
         # Outside a leaf's scope the held values are the start's.
         @test SG.evaluate(du -> du[d.perm], d, u, p, 0.0)[2] == 0.25
     end
-    # When a document that reads the sample has no cell program, it may read
-    # another cell: the sample is every element, all evaluated, and a located
-    # regime's values are taken at the group's elements only, as the
-    # switching document may have been evaluated there only.
-    whole = SG.GroupCells(cps, reshape(Int32[2], 1, 1))
-    whole.memo[d.pool] = nothing
-    task_local_storage(:esi_group_cells, whole) do
-        fill!(only(F.resid.pool).du, NaN)
-        only(F.resid.pool).valid = false
-        @test SG.held_values(h, u, p, 0.0) == [u]
-        @test rhs([u]) == u
-        SG.with_trial_holds(["Z.h"], Dict("Z.h" => [NaN, 9.0])) do
-            @test SG.trial_held(() -> SG.held_values(h, u, p, 0.0), h) == [[2.0, 9.0]]
+    whole_scope = SG.GroupCells(cps, scopes[2].cells)
+    whole_scope.memo[d.pool] = nothing
+    task_local_storage(:esi_group_cells, whole_scope) do
+        @test rhs(SG.held_values(h, u, p, 0.0)) == u
+    end
+
+    # A scalar held output requires whole-domain sampling, even though the
+    # switching document still writes only the group's cell.
+    whole = deepcopy(doc)
+    frozen = whole["models"]["FrozenEval"]
+    frozen["variables"]["frozen_2"] = Dict("type" => "unknown", "default" => 0.0)
+    push!(frozen["equations"], rate("FrozenEval.frozen_2", 6.0))
+    whole_raw = SG.build_plan_document("whole-held.esm", "held", (0.0, 1.0); builds = SG.PassBuilds(), json = JSON.json(whole))
+    whole_values = SG.observed_eval("held", "held", whole_raw, SG.canonical_layout(raw; skip = ["FrozenEval.frozen_1"]), String[])
+    whole_h = SG.HeldInputs(["Z.h", "Z.scalar"], whole_values, nothing, SG.EpochSetRef(), nothing, nothing)
+    loc = SG.GroupLocate(F, ["Z.h"], Int[])
+    sample(1, [71.0, 3.0])
+    in_group(2) do
+        @test SG.group_cell_program(whole_values.resid) === nothing
+        regime = SG.locate_eval(loc, [2.0, 9.0], p, 0.0)
+        @test regime == [[71.0, 9.0]]
+        SG.with_trial_holds(whole_h.names, SG.locate_presets(loc, regime)) do
+            @test SG.trial_held(() -> SG.held_values(whole_h, u, p, 0.0), whole_h) == [[2.0, 9.0], [6.0]]
         end
     end
 end
@@ -332,6 +342,32 @@ end
             @test reinterpret(UInt64, r) == reinterpret(UInt64, free)
         end
     end
+end
+
+@testset "a grouped leaf samples cross-cell held forcing at the trial start" begin
+    fix = joinpath(PFIX, "toy_regime_switch")
+    config = JSON.parsefile(joinpath(fix, "hold.run.json"))
+    model = JSON.parsefile(joinpath(fix, config["model"]))
+    box = model["models"]["Box"]
+    box["variables"]["x"]["default"] = [0.0, 0.0]
+    box["variables"]["k"]["default"] = [1.0, 2.0]
+    box["variables"]["on"]["units"] = "s"
+    on, x, y = box["equations"][1:3]
+    on["rhs"]["expr"] = Dict("op" => "+", "args" => Any["t", Dict("op" => "index", "args" => ["k", "i"])])
+    x["rhs"]["expr"] = Dict("op" => "index", "args" => Any["on", 1])
+    y["rhs"]["expr"] = 0.0
+    run, pp = _sg_run(config, model)
+    @test run.retcode == "Success"
+    op = only(SG.values_of_held(pp.prob))
+    @test op.held.names == ["Box.on"]
+    scope = SG.GroupCells(SG.CellPrograms(["cell"]), reshape(Int32[2], 1, 1))
+    task_local_storage(:esi_group_cells, scope) do
+        @test SG.group_cell_program(op.held.values.resid) !== nothing
+        @test SG.group_cell_program(op.rhs) === nothing
+    end
+    x1, x2 = _sg_values(run, pp, "Box.x")
+    @test x1 > 2.0   # Holding the initial forcing for the whole run would give 2.
+    @test x2 == x1
 end
 
 @testset "documents with held values or switching shifts at group cells" begin

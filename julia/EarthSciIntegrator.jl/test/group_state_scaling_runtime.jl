@@ -142,7 +142,16 @@ end
     end
 end
 
-"""toy_regime_switch's `hold` case over `n` equal cells: bytes a forward run allocates per substep, and the substeps."""
+function _gss_first_held_samples(h, u, p, scopes)
+    for scope in scopes
+        task_local_storage(:esi_group_cells, scope) do
+            GSS.held_values(h, u, p, 0.0)
+        end
+    end
+    return
+end
+
+"""toy_regime_switch's `hold` case: bytes per first sample and substep, and the substep count."""
 function _gss_held_bytes_per_trial(n)
     fix = joinpath(PFIX, "toy_regime_switch")
     config = JSON.parsefile(joinpath(fix, "hold.run.json"))
@@ -161,11 +170,18 @@ function _gss_held_bytes_per_trial(n)
     GSS.write_plan(GSS.plan(joinpath(dir, "run.json")), out)
     GSS.forward!(first(GSS.build_plan_run(out)))   # compiles
     run, pp = GSS.build_plan_run(out)
-    @test only(GSS.values_of_held(pp.prob)).held.names == ["Box.on"]
+    h = only(GSS.values_of_held(pp.prob)).held
+    @test h.names == ["Box.on"]
+    cps = GSS.CellPrograms(["cell"])
+    cells = GSS.group_cells([n])
+    u, p = pp.prob.u0, pp.prob.p
+    _gss_first_held_samples(h, u, p, [GSS.GroupCells(cps, first(cells))])
+    scopes = [GSS.GroupCells(cps, cell) for cell in cells]
+    first_bytes = @allocated _gss_first_held_samples(h, u, p, scopes)
     bytes = @allocated GSS.forward!(run; history = true)
     @test run.retcode == "Success"
     k = sum(sum(r.groups) for r in run.tape.records if r isa GSS.SubcycleRecord)
-    return bytes / k, k
+    return first_bytes / n, bytes / k, k
 end
 
 @testset "a group's trial with a held input allocates independently of the cells (D281)" begin
@@ -173,9 +189,11 @@ end
     GSS.GROUP_WRITE_CHECK[] = false
     try
         n = 256
-        small, k1 = _gss_held_bytes_per_trial(n)
-        large, k4 = _gss_held_bytes_per_trial(4n)
+        first_small, small, k1 = _gss_held_bytes_per_trial(n)
+        first_large, large, k4 = _gss_held_bytes_per_trial(4n)
         @test k4 == 4 * k1
+        # A field-sized Bool mask would add 768 bytes to each first sample.
+        @test first_large <= first_small + 256
         @test large <= 1.05 * small
     finally
         GSS.GROUP_WRITE_CHECK[] = check

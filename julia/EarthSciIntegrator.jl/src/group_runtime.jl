@@ -719,41 +719,66 @@ function canonical_of_slots(d::PlanDocument, model_to_layout)::Vector{Int}
     end
 end
 
-"""The slots of a solve's convergence observed that belong to the current group."""
+function observed_block(F::FrozenDocs, observed::Int)
+    slot = F.resid.perm[first(F.fdofs[observed])]
+    for block in EarthSciAST.tile_layout(F.resid.prog).u
+        block.base == slot && return block
+    end
+    return nothing
+end
+
+"""A mask of the convergence observed's elements that belong to the current group."""
 function group_convergence_elements(F::FrozenDocs, observed::Int)
     gc = get(task_local_storage(), :esi_group_cells, nothing)
     gc === nothing && return nothing
-    slots = F.fdofs[observed]
-    slot = F.resid.perm[first(slots)]
-    for block in EarthSciAST.tile_layout(F.resid.prog).u
-        block.base == slot || continue
-        stride = 1
-        axes = Tuple{Int, Int, Int, Int}[]
-        for (set, range) in zip(block.sets, block.storage)
-            i = findfirst(==(set), gc.programs.sets)
-            i === nothing || push!(axes, (stride, length(range), first(range), gc.cells[i]))
-            stride *= length(range)
-        end
-        isempty(axes) && return nothing
-        return [all(a -> a[3] + (e ÷ a[1]) % a[2] == a[4], axes) for e in 0:(length(slots) - 1)]
+    block = observed_block(F, observed)
+    block === nothing && return nothing
+    axes = Tuple{Int, Int, Int, Int}[]
+    for (set, range, stride) in zip(block.sets, block.storage, block.strides)
+        i = findfirst(==(set), gc.programs.sets)
+        i === nothing || push!(axes, (stride, length(range), first(range), gc.cells[i]))
     end
-    return nothing
+    isempty(axes) && return nothing
+    return [all(a -> a[3] + (e ÷ a[1]) % a[2] == a[4], axes) for e in 0:(length(F.fdofs[observed]) - 1)]
+end
+
+"""The one-based positions of an observed's elements at the current group's coordinates."""
+function group_observed_elements(F::FrozenDocs, observed::Int)
+    gc = get(task_local_storage(), :esi_group_cells, nothing)
+    gc === nothing && return nothing
+    block = observed_block(F, observed)
+    block === nothing && return nothing
+    any(in(gc.programs.sets), block.sets) || return nothing
+    elements = Int[1]
+    shift = 0
+    for (set, range, stride) in zip(block.sets, block.storage, block.strides)
+        axis = findfirst(==(set), gc.programs.sets)
+        if axis === nothing
+            elements = Int[e + j * stride for j in 0:(length(range) - 1) for e in elements]
+        else
+            coord = gc.cells[axis]
+            coord in range || return Int[]
+            shift += (coord - first(range)) * stride
+        end
+    end
+    elements .+= shift
+    return elements
 end
 
 """
 How the current group samples the held inputs `h` ([`GroupHeld`](@ref)), found
 at its first sample; `nothing` for a sample of every element: outside a
-group, or when the held-values document or a document that reads the held
-inputs has no cell program over the sets. Such a reader may read another
-cell's values, so the sample is evaluated over the whole domain (D281), as a
-handed document's is.
+group, or when the producer or a reader needs a whole-domain evaluation.
 """
 function group_held(h::HeldInputs)
     gc = get(task_local_storage(), :esi_group_cells, nothing)
     gc === nothing && return nothing
     return get!(gc.held, h) do
         F = h.values
-        (F isa FrozenDocs && all(d -> group_cell_program(d) !== nothing, (F.resid, h.readers...))) || return nothing
+        (F isa FrozenDocs && group_cell_program(F.resid) !== nothing) || return nothing
+        # Rule 23 permits cross-cell reads of held values that do not depend
+        # on another group's writes. A whole-domain reader can use any slot.
+        all(d -> group_cell_program(d) !== nothing, h.readers) || return nothing
         elements = Union{Nothing, Vector{Int}}[
             isempty(ds) ? nothing : _group_elements(h, F, k) for (k, ds) in enumerate(F.fdofs)
         ]
@@ -762,10 +787,10 @@ function group_held(h::HeldInputs)
     end
 end
 function _group_elements(h, F, k)
-    mask = group_convergence_elements(F, k)
+    elements = group_observed_elements(F, k)
     # A whole sample here would hold what other groups left in the workspace.
-    mask === nothing && error("the held observed $(h.names[k]) has a cell program and no elements of the group's own")
-    return findall(mask)
+    elements === nothing && error("the held observed $(h.names[k]) has a cell program and no elements of the group's own")
+    return elements
 end
 
 """
@@ -1312,12 +1337,7 @@ function _group_tolerance!(run, ctx, node::GroupedSubcycleNode, γ, u, ta, tb, p
             scratch_ctx() = ExecCtx(ctx.k, ctx.Δmacro, copy(occ), ForwardMode(Tape(), ctrls), ctx.increment_params, nothing, ctx.min_map_time)
             # D212: every leaf holds the located regimes at their values at the
             # trial's start.
-            preset = Dict{String, Vector{Float64}}()
-            if loc !== nothing
-                for (k, o) in enumerate(loc.located)
-                    preset[o] = copy(regime[k])
-                end
-            end
+            preset = loc === nothing ? Dict{String, LocatedPreset}() : locate_presets(loc, regime)
             rejected_end = nothing
             # Verify the error just before the switch before taking the event
             # pair across it.
@@ -1810,6 +1830,16 @@ function locate_eval(l::GroupLocate, u, p, t)
         "switching document: $(length(v)) entries for $(length(l.located)) regimes and $(length(l.of)) switching functions"
     )
     return v
+end
+
+"""The located regimes at the trial start, with the positions the switching document evaluated."""
+function locate_presets(l::GroupLocate, regime)
+    F = l.doc isa PlannedLimit ? l.doc.values : l.doc
+    at_cells = group_cell_program(F.observeds) !== nothing
+    return Dict(
+        o => LocatedPreset(regime[k], at_cells ? group_observed_elements(F, k) : nothing)
+            for (k, o) in enumerate(l.located)
+    )
 end
 
 """Each entry's elements at the running group's cells (spec/methods.md §18.5): `nothing` for all of them."""
