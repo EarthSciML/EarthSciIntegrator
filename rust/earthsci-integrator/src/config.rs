@@ -831,6 +831,15 @@ pub(crate) fn increment_range(
 ) -> Option<std::ops::Range<usize>> {
     let first = increment_element(name, 0);
     let start = names.iter().position(|n| n == &first)?;
+    increment_range_at(names, name, len, start)
+}
+
+pub(crate) fn increment_range_at(
+    names: &[String],
+    name: &str,
+    len: usize,
+    start: usize,
+) -> Option<std::ops::Range<usize>> {
     let end = start + len;
     let last = increment_element(name, len.checked_sub(1)?);
     let next = increment_element(name, len);
