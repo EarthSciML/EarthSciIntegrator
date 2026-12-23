@@ -75,7 +75,11 @@ using Test
     solves(run) = [r for r in run.tape.records if r isa MP.SolveRecord]
     recovers(run) = [r.recover for r in solves(run)]
     roots(run) = [r.z for r in solves(run)]
-    (k1, r1, n1), (k0, r0, n0) = both(config(Dict("newton" => Dict(), "converged" => Dict("residual" => 1.0e-13), "maxiter" => 50)))
+    # The Newton reference also checks the default when the pass is omitted.
+    (k1, r1, n1), (k0, r0, n0) = both(
+        config(Dict("newton" => Dict(), "converged" => Dict("residual" => 1.0e-13), "maxiter" => 50));
+        switches = (true, nothing)
+    )
     @test k1 == ["Box.q", "Box.s"] && k0 === nothing
     @test r1.outputs == r0.outputs
     @test length(recovers(r1)) == 4 && n1 == 4 && n0 == 0
@@ -121,16 +125,13 @@ using Test
         end
     end
 
-    @testset "opt-in default" begin
-        k, _, n = only(both(config(Dict("newton" => Dict())); switches = (nothing,)))
-        @test k === nothing && n == 0
-    end
-
     @testset "grouped invariants only produce at cells" begin
         cfg = config(Dict("newton" => Dict()))
         seq = cfg["schedule"]["sequence"]
         seq[2] = Dict("subcycle" => seq[2], "group" => ["k"], "limits" => [Dict("max" => 0.25)])
-        for n in (4, 8), local_read in (true, false)
+        # Two sizes check evaluation counts for the cell-local path. A single
+        # multi-cell grid is enough to make q[1] nonlocal.
+        for (n, local_read) in ((4, true), (8, true), (4, false))
             grouped = deepcopy(model)
             grouped["index_sets"]["k"]["size"] = n
             box = grouped["models"]["Box"]
