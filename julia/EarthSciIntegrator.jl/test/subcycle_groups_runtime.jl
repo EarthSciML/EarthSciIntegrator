@@ -119,6 +119,95 @@ end
     end
 end
 
+@testset "a group's held sample is its own elements (D281)" begin
+    state = Dict("type" => "unknown", "shape" => ["cell"], "default" => 0.0)
+    rate(name, rhs) = Dict("lhs" => Dict("op" => "D", "args" => [name], "wrt" => "t"), "rhs" => rhs)
+    doc = Dict(
+        "esm" => "2.4.0", "metadata" => Dict("name" => "group-held"),
+        "index_sets" => Dict("cell" => Dict("kind" => "interval", "size" => 2)),
+        "models" => Dict(
+            "Z" => Dict("variables" => Dict("x" => state), "equations" => [rate("Z.x", 0.0)]),
+            "FrozenEval" => Dict("variables" => Dict("frozen_1" => state), "equations" => [rate("FrozenEval.frozen_1", "Z.x")])
+        )
+    )
+    raw = SG.build_plan_document("held.esm", "held", (0.0, 1.0); builds = SG.PassBuilds(), json = JSON.json(doc))
+    F = SG.observed_eval("held", "held", raw, SG.canonical_layout(raw; skip = ["FrozenEval.frozen_1"]), String[])
+    h = SG.HeldInputs(["Z.h"], F, nothing, SG.EpochSetRef(), nothing, nothing)
+    cps = SG.CellPrograms(["cell"])
+    scopes = [SG.GroupCells(cps, reshape(Int32[c], 1, 1)) for c in 1:2]
+    in_group(f, c) = task_local_storage(f, :esi_group_cells, scopes[c])
+    sample(c, x) = in_group(() -> SG.held_values(h, x, Float64[], 0.0), c)
+
+    # Both groups use the document's one workspace. A group's sample is its
+    # own element, whatever the other left in the workspace.
+    u, p = [2.0, 3.0], Float64[]
+    for left in (5.0, 7.0)
+        @test sample(1, [left, 3.0]) == [[left]]
+        @test sample(2, u) == [[3.0]]
+        @test length(F.resid.pool) == 1
+        @test only(F.resid.pool).du[F.resid.perm[only(F.fdofs)]] == [left, 3.0]
+    end
+    @test SG.held_values(h, u, p, 0.0) == [u]
+
+    # So a request whose group's held element is the kept Jacobian's reuses
+    # it after the other group ran, and one whose element differs does not.
+    SG.with_trial_jacobians(true, 0.0) do
+        task_local_storage(:esi_jac_leaf, ("ros", u, p)) do
+            function reuse(x)
+                in_group(2) do
+                    SG.with_held_inputs() do
+                        task_local_storage(:esi_held_inputs)[h] = SG.held_values(h, x, p, 0.0)
+                        SG._trial_reuse(u)
+                    end
+                end
+            end
+            found(r) = in_group(() -> SG._trial_jacobian(r, u, 0.0), 2) !== nothing
+            sample(1, [5.0, 3.0])
+            in_group(2) do
+                SG._save_trial_jacobian!(reuse(u), u, 0.0, SG.DenseJacobian(ones(1, 1)))
+            end
+            sample(1, [7.0, 3.0])
+            @test found(reuse(u))
+            @test !found(reuse([2.0, 4.0]))
+        end
+    end
+
+    # A located regime's values are given over the whole domain.
+    in_group(2) do
+        SG.with_trial_holds(["Z.h"], Dict("Z.h" => [8.0, 9.0])) do
+            @test SG.trial_held(() -> SG.held_values(h, u, p, 0.0), h) == [[9.0]]
+            @test SG.trial_held(() -> error("sampled twice"), h) == [[9.0]]
+        end
+    end
+
+    # A document that reads the sample: at its cell when it has a cell
+    # program, else over the whole domain with the start's other elements.
+    zero = Dict("op" => "makearray", "args" => [], "regions" => [[[1, 2]]], "values" => [0.0])
+    reader = Dict(
+        "esm" => "2.4.0", "metadata" => Dict("name" => "group-held-reader"),
+        "index_sets" => doc["index_sets"],
+        "models" => Dict(
+            "Z" => Dict("variables" => Dict("x" => state, "h" => state), "equations" => [rate("Z.x", "Z.h"), rate("Z.h", zero)])
+        )
+    )
+    rd = SG.build_plan_document("reader.esm", "reader", (0.0, 1.0); builds = SG.PassBuilds(), json = JSON.json(reader))
+    d = SG.with_held(SG.bind_document(rd, SG.canonical_layout(rd; skip = ["Z.h"]), String[], "reader"), h, "reader")
+    h.initial = [[0.5, 0.25]]
+    rhs(vals) = SG.with_held_inputs() do
+        task_local_storage(:esi_held_inputs)[h] = vals
+        SG.evaluate(du -> du[d.perm], d, u, p, 0.0)
+    end
+    in_group(2) do
+        @test SG.group_cell_program(d) !== nothing
+        @test rhs([[3.0]])[2] == 3.0
+        @test rhs([[4.0]])[2] == 4.0
+        # Outside a leaf's scope the held values are the start's.
+        @test SG.evaluate(du -> du[d.perm], d, u, p, 0.0)[2] == 0.25
+        scopes[2].memo[d.pool] = nothing
+        @test rhs([[3.0]]) == [0.5, 3.0]
+    end
+end
+
 @testset "documents with held values or switching shifts at group cells" begin
     state = Dict("type" => "unknown", "shape" => ["cell", "level"], "default" => 0.0)
     rate(name, expr) = Dict("lhs" => Dict("op" => "D", "args" => [name], "wrt" => "t"), "rhs" => expr)

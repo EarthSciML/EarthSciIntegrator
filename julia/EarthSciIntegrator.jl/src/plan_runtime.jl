@@ -1063,7 +1063,16 @@ function evaluate(f, d::PlanDocument, u, p, t, fs = nothing, shifts = (); at_cel
             vals = current_held(h)
             vals === nothing &&
                 error("$(basename(d.path)): its held inputs were not evaluated at the start of a step (spec/plan.md §5.4.1)")
-            if cell_slots === nothing
+            # A group's own sample holds the group's elements only (D281); the
+            # values at the run's start hold every element.
+            sample = vals === h.initial ? nothing : group_held(h)
+            if sample !== nothing
+                if cell_slots === nothing
+                    _fill_group_held!(U, sample, slots, vals, h.initial)
+                else
+                    _fill_group_held!(U, group_held_reads(sample, slots, cell_slots), vals)
+                end
+            elseif cell_slots === nothing
                 for (sl, v) in zip(slots, vals)
                     isempty(sl) || (U[sl] .= v)
                 end
@@ -1544,14 +1553,18 @@ function trial_held(sample, h::HeldInputs)
     kept = get(tr.values, h, nothing)
     if kept === nothing
         v = sample()
-        # D212: the located regimes take the subcycle's values.
+        # D212: the located regimes take the subcycle's values, in a group
+        # those of its elements (D281).
+        g = group_held(h)
         for (i, o) in enumerate(h.names)
             pv = get(tr.preset, o, nothing)
             pv === nothing && continue
-            length(pv) == length(v[i]) || error(
-                "the located regime $o has $(length(pv)) values in the switching document and $(length(v[i])) as a held input"
+            n = g === nothing ? length(v[i]) : length(h.values.fdofs[i])
+            length(pv) == n || error(
+                "the located regime $o has $(length(pv)) values in the switching document and $n as a held input"
             )
-            v[i] = copy(pv)
+            e = g === nothing ? nothing : g.elements[i]
+            v[i] = e === nothing ? copy(pv) : pv[e]
         end
         tr.values[h] = [copy(x) for x in v]
         return v
@@ -1564,9 +1577,17 @@ function trial_held(sample, h::HeldInputs)
     return v
 end
 
+"""
+The values of `h`'s held observeds at `(u, p, t)`; inside a group those of
+its elements only (D281), as the rest of the document's output is what the
+groups before it left in the workspace. `F` is another document of the same
+inputs (split_explicit's `prior`, which no group runs).
+"""
 function held_values(h::HeldInputs, u, p, t, F = h.values)
+    g = F === h.values ? group_held(h) : nothing
+    dofs = g === nothing ? F.fdofs : g.dofs
     fs = h.forcing === nothing ? nothing : forcing_set_for(h.forcing, F.resid.prog, Float64(t), h.fs)
-    return evaluate_frozen(du -> _frozen_slots(du, F.resid.perm, F.fdofs), F, u, p, t, fs)
+    return evaluate_frozen(du -> _frozen_slots(du, F.resid.perm, dofs), F, u, p, t, fs)
 end
 
 """

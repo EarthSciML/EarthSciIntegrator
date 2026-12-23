@@ -572,6 +572,21 @@ struct GroupCellProgram
     slots::Vector{Tuple{Vector{Int}, Union{Nothing, Vector{Int}}, Vector{Tuple{Int, Int}}}}
 end
 
+"""
+    GroupHeld
+
+A held-input set sampled at one group's cell (D281): per held observed, the
+elements of its values that are the group's (`nothing` for all of them) and
+their DOFs in the held-values document, and per document that reads the
+sample, where each value goes ([`group_held_reads`](@ref)). A sample holds
+these elements only, so its size does not depend on the number of groups.
+"""
+struct GroupHeld
+    elements::Vector{Union{Nothing, Vector{Int}}}
+    dofs::Vector{Vector{Int}}
+    reads::Vector{Tuple{Any, Vector{Tuple{Int, Int}}, Vector{NTuple{3, Int}}}}
+end
+
 """One group's cells: the shared [`CellPrograms`](@ref) and the group's one cell, its index on each group set."""
 struct GroupCells
     programs::CellPrograms
@@ -580,9 +595,13 @@ struct GroupCells
     # task at a time, so it reads this without the shared lock, which groups
     # on threads (D239) would otherwise take at every evaluation.
     memo::IdDict{Any, Union{Nothing, GroupCellProgram}}
+    # How the group samples each held-input set (`group_held`).
+    held::IdDict{HeldInputs, Union{Nothing, GroupHeld}}
 end
-GroupCells(programs::CellPrograms, cells::Matrix{Int32}) =
-    GroupCells(programs, cells, IdDict{Any, Union{Nothing, GroupCellProgram}}())
+GroupCells(programs::CellPrograms, cells::Matrix{Int32}) = GroupCells(
+    programs, cells, IdDict{Any, Union{Nothing, GroupCellProgram}}(),
+    IdDict{HeldInputs, Union{Nothing, GroupHeld}}()
+)
 
 """
     group_cell_program(d::PlanDocument) -> Union{Nothing, GroupCellProgram}
@@ -719,6 +738,84 @@ function group_convergence_elements(F::FrozenDocs, observed::Int)
         return [all(a -> a[3] + (e ÷ a[1]) % a[2] == a[4], axes) for e in 0:(length(slots) - 1)]
     end
     return nothing
+end
+
+"""
+How the current group samples the held inputs `h` ([`GroupHeld`](@ref)), found
+at its first sample; `nothing` for a sample of every element: outside a
+group, or when the held-values document has no cell program over the sets.
+"""
+function group_held(h::HeldInputs)
+    gc = get(task_local_storage(), :esi_group_cells, nothing)
+    gc === nothing && return nothing
+    return get!(gc.held, h) do
+        F = h.values
+        (F isa FrozenDocs && group_cell_program(F.resid) !== nothing) || return nothing
+        elements = Union{Nothing, Vector{Int}}[
+            isempty(ds) ? nothing : _group_elements(h, F, k) for (k, ds) in enumerate(F.fdofs)
+        ]
+        dofs = Vector{Int}[e === nothing ? ds : ds[e] for (e, ds) in zip(elements, F.fdofs)]
+        return GroupHeld(elements, dofs, Tuple{Any, Vector{Tuple{Int, Int}}, Vector{NTuple{3, Int}}}[])
+    end
+end
+function _group_elements(h, F, k)
+    mask = group_convergence_elements(F, k)
+    # A whole sample here would hold what other groups left in the workspace.
+    mask === nothing && error("the held observed $(h.names[k]) has a cell program and no elements of the group's own")
+    return findall(mask)
+end
+
+"""
+The held states a cell program fills from a group's sample: `(slot, observed,
+position)`, for a document whose held states are at `slots` and which reads
+`cell_slots` at the group's cell. Found at the document's first call in the
+group.
+"""
+function group_held_reads(g::GroupHeld, slots, cell_slots)
+    for (s, c, reads) in g.reads
+        (s === slots && c === cell_slots) && return reads
+    end
+    reads = NTuple{3, Int}[]
+    for (i, sl) in enumerate(slots)
+        isempty(sl) && continue
+        lo, e = first(sl), g.elements[i]
+        for (s, _) in cell_slots_in(cell_slots, lo, last(sl))
+            at = s - lo + 1
+            k = e === nothing ? at : searchsortedfirst(e, at)
+            (e === nothing || (k <= length(e) && e[k] == at)) ||
+                error("a document at a group's cell reads element $at of a held input, which is not the group's")
+            push!(reads, (s, i, k))
+        end
+    end
+    push!(g.reads, (slots, cell_slots, reads))
+    return reads
+end
+
+"""Fill the held states a cell program reads from the group's sample `vals`."""
+function _fill_group_held!(U, reads::Vector{NTuple{3, Int}}, vals::Vector{Vector{Float64}})
+    @inbounds for (s, i, k) in reads
+        U[s] = vals[i][k]
+    end
+    return U
+end
+
+"""
+Fill a whole-domain evaluation's held states inside a group: the group's
+elements from its sample `vals`, the others, which reach none of the group's
+values (spec/methods.md §18.1), from the run's start.
+"""
+function _fill_group_held!(U, g::GroupHeld, slots, vals, initial)
+    for (i, sl) in enumerate(slots)
+        isempty(sl) && continue
+        e = g.elements[i]
+        if e === nothing
+            U[sl] .= vals[i]
+        else
+            U[sl] .= initial[i]
+            U[view(sl, e)] .= vals[i]
+        end
+    end
+    return U
 end
 
 """The cell program of [`group_cell_program`](@ref) evaluated at its cell into `du`, from whole-domain buffers."""

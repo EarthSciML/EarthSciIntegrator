@@ -141,3 +141,43 @@ end
         GSS.GROUP_WRITE_CHECK[] = check
     end
 end
+
+"""toy_regime_switch's `hold` case over `n` equal cells: bytes a forward run allocates per substep, and the substeps."""
+function _gss_held_bytes_per_trial(n)
+    fix = joinpath(PFIX, "toy_regime_switch")
+    config = JSON.parsefile(joinpath(fix, "hold.run.json"))
+    model = JSON.parsefile(joinpath(fix, config["model"]))
+    model["index_sets"]["cell"]["size"] = n
+    for v in values(model["models"]["Box"]["variables"])
+        haskey(v, "default") && v["default"] isa Vector && (v["default"] = fill(first(v["default"]), n))
+    end
+    dir = mktempdir()
+    write(joinpath(dir, "model.esm"), JSON.json(model))
+    config["model"] = "model.esm"
+    config["schedule"]["sequence"][1]["tolerance"]["reuse_jacobian"] = true
+    write(joinpath(dir, "run.json"), JSON.json(config))
+    out = joinpath(dir, "plan")
+    mkpath(out)
+    GSS.write_plan(GSS.plan(joinpath(dir, "run.json")), out)
+    GSS.forward!(first(GSS.build_plan_run(out)))   # compiles
+    run, pp = GSS.build_plan_run(out)
+    @test only(GSS.values_of_held(pp.prob)).held.names == ["Box.on"]
+    bytes = @allocated GSS.forward!(run; history = true)
+    @test run.retcode == "Success"
+    k = sum(sum(r.groups) for r in run.tape.records if r isa GSS.SubcycleRecord)
+    return bytes / k, k
+end
+
+@testset "a group's trial with a held input allocates independently of the cells (D281)" begin
+    check = GSS.GROUP_WRITE_CHECK[]
+    GSS.GROUP_WRITE_CHECK[] = false
+    try
+        n = 256
+        small, k1 = _gss_held_bytes_per_trial(n)
+        large, k4 = _gss_held_bytes_per_trial(4n)
+        @test k4 == 4 * k1
+        @test large <= 1.05 * small
+    finally
+        GSS.GROUP_WRITE_CHECK[] = check
+    end
+end
