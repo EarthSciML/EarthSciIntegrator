@@ -5,7 +5,7 @@
 
 use earthsci_integrator::planned::{load_plan, set_unspecified};
 use earthsci_integrator::profile;
-use earthsci_integrator::schedule::{ForwardRun, RunSpec};
+use earthsci_integrator::schedule::{ForwardRun, GroupLocate, RunSpec, SNode};
 use earthsci_integrator_planner::astdiff::AstDiffBands;
 use earthsci_integrator_planner::{plan, Options};
 use serde_json::{json, Value};
@@ -118,17 +118,27 @@ fn run(case: &str, dir: &Path, whole: bool) -> ForwardRun<f64> {
         }
     }
     set_unspecified(0.0);
-    // Where the samples were taken: all at the group, or none.
-    profile::reset();
-    profile::set_enabled(true);
-    spec.forward(&spec.u0(), &spec.problem.p).unwrap();
-    profile::set_enabled(false);
-    let run = profile::report()["run"].clone();
-    for (_, n) in run["group_samples"].as_object().expect("held samples") {
-        let (group, domain) = (n["group"].as_u64().unwrap(), n["domain"].as_u64().unwrap());
-        assert_eq!((group > 0, domain > 0), (!whole, whole), "{case}: {run}");
+    let samples = group_samples(&spec);
+    assert!(samples.as_object().is_some_and(|s| !s.is_empty()));
+    for (_, counts) in samples.as_object().unwrap() {
+        assert_scope(case, counts, whole);
     }
     first.unwrap()
+}
+
+fn group_samples(spec: &RunSpec<f64>) -> Value {
+    profile::reset();
+    profile::set_enabled(true);
+    let result = spec.forward(&spec.u0(), &spec.problem.p);
+    profile::set_enabled(false);
+    result.unwrap();
+    profile::report()["run"]["group_samples"].clone()
+}
+
+fn assert_scope(case: &str, counts: &Value, whole: bool) {
+    let group = counts["group"].as_u64().unwrap();
+    let domain = counts["domain"].as_u64().unwrap();
+    assert_eq!((group > 0, domain > 0), (!whole, whole), "{case}: {counts}");
 }
 
 /// Eight forward Euler steps of 0.25 of `x' = target(i, t) - x`, by hand.
@@ -203,9 +213,9 @@ fn a_leaf_holds_its_inputs_at_every_element_it_reads() {
         of(here()),
         &[on(here())],
         [C[1], C[2], C[3], C[3]],
-        trials,
+        trials.clone(),
     );
-    let (far, own) = (
+    let (far_run, own_run) = (
         run("next cell's regime", &far, true),
         run("own regime", &own, false),
     );
@@ -218,5 +228,55 @@ fn a_leaf_holds_its_inputs_at_every_element_it_reads() {
             .map(|x| x.to_bits())
             .collect()
     };
-    assert_eq!(end(&far), end(&own), "the next cell's regime");
+    assert_eq!(end(&far_run), end(&own_run), "the next cell's regime");
+
+    // The leaf reads its own on[i]. Only the producer reads a neighboring
+    // state, so both producer documents fall back to whole-domain evaluation.
+    let above = json!({"op": ">", "args": [ix("Source.y", next()), 10.0]});
+    let remote_producer = (
+        "on",
+        json!(["cell"]),
+        faq(json!({"op": "ifelse", "args": [above, 1, 0]})),
+    );
+    let dir = inputs("remote_producer", of(here()), &[remote_producer], C, trials);
+    let model_path = dir.join("model.esm");
+    let mut model: Value = serde_json::from_slice(&std::fs::read(&model_path).unwrap()).unwrap();
+    model["models"]["Source"] = json!({
+        "variables": {"y": {"type": "unknown", "shape": ["cell"], "default": 1.0}},
+        "equations": [{"lhs": {"op": "D", "args": ["y"], "wrt": "t"}, "rhs": faq(json!(1.0))}]
+    });
+    std::fs::write(model_path, serde_json::to_vec(&model).unwrap()).unwrap();
+    let config_path = dir.join("run.json");
+    let mut config: Value = serde_json::from_slice(&std::fs::read(&config_path).unwrap()).unwrap();
+    config["operators"]["source"] = json!({"select": {"components": "Source"}});
+    config["schedule"]["sequence"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"leaf": "source", "alg": "ForwardEuler", "dt": "step"}));
+    std::fs::write(config_path, serde_json::to_vec(&config).unwrap()).unwrap();
+
+    let spec = load("remote producer", &dir);
+    let SNode::Sequence { children, .. } = &spec.schedule.root else {
+        panic!("expected a sequence");
+    };
+    let SNode::GroupedSubcycle {
+        tolerance: Some(tol),
+        ..
+    } = &children[0]
+    else {
+        panic!("expected a grouped subcycle under tolerance");
+    };
+    let locate = tol.locate.as_ref().unwrap();
+    let _ = GroupLocate {
+        doc: locate.doc.clone(),
+        located: locate.located.clone(),
+        of: locate.of.clone(),
+    };
+    let samples = group_samples(&spec);
+    assert_scope("held producer fallback", &samples["held_inputs"], true);
+    assert_scope(
+        "switching producer fallback",
+        &samples["switching_values"],
+        true,
+    );
 }
