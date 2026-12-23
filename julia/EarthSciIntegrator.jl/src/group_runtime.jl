@@ -552,11 +552,15 @@ struct CellPrograms
     progs::IdDict{Any, Union{Nothing, SharedCellProgram}}
     # Literal positions and flags for group-local reads, shared across groups.
     held_positions::IdDict{Vector{Vector{Int}}, Union{Nothing, Tuple{Vector{Vector{Int}}, BitVector}}}
+    # Why a program has no cell program, and the documents reported for it.
+    refusals::IdDict{Any, String}
+    reported::Set{String}
     lock::ReentrantLock
 end
 CellPrograms(sets) = CellPrograms(
     sets, IdDict{Any, Union{Nothing, SharedCellProgram}}(),
-    IdDict{Vector{Vector{Int}}, Union{Nothing, Tuple{Vector{Vector{Int}}, BitVector}}}(), ReentrantLock()
+    IdDict{Vector{Vector{Int}}, Union{Nothing, Tuple{Vector{Vector{Int}}, BitVector}}}(),
+    IdDict{Any, String}(), Set{String}(), ReentrantLock()
 )
 
 """
@@ -639,7 +643,10 @@ function _group_cell_program(gc::GroupCells, prog, key)
         get!(cps.progs, key) do
             # EarthSciAST's cell copy keeps one stride per group set and
             # would read or write the wrong slot if that set repeats.
-            repeats_cell_set(EarthSciAST.tile_layout(prog), cps.sets) && return nothing
+            if repeats_cell_set(EarthSciAST.tile_layout(prog), cps.sets)
+                cps.refusals[key] = "a state carries a group set more than once"
+                return nothing
+            end
             try
                 # A group evaluates its one cell per call. A lane program
                 # whose lane arrays pad a call to its whole chunk would
@@ -647,6 +654,7 @@ function _group_cell_program(gc::GroupCells, prog, key)
                 SharedCellProgram(EarthSciAST.cell_program(prog, cps.sets; chunk = 1), Any[], cps.lock)
             catch err
                 err isa EarthSciAST.EarthSciASTError || rethrow()
+                cps.refusals[key] = sprint(showerror, err)
                 nothing
             end
         end
@@ -655,6 +663,26 @@ function _group_cell_program(gc::GroupCells, prog, key)
         GroupCellProgram(shared, cps.sets, gc.cells, Tuple{Vector{Int}, Union{Nothing, Vector{Int}}, Vector{Tuple{Int, Int}}}[])
     gc.memo[key] = out
     return out
+end
+
+"""
+Why document `d`, about to be evaluated over the whole domain, is not
+evaluated at the group's cells; `nothing` outside a group. Warns the first
+time for each document of the subcycle (spec/methods.md §18.5, D288).
+"""
+function group_refusal(d::PlanDocument)
+    gc = get(task_local_storage(), :esi_group_cells, nothing)
+    gc === nothing && return nothing
+    cps = (gc::GroupCells).programs
+    name = _profile_name(d.path)
+    reason, first_time = lock(cps.lock) do
+        why = get(cps.refusals, d.pool, "its values are used beyond the group's cells, or a document used with it has no evaluation there")
+        seen = name in cps.reported
+        seen || push!(cps.reported, name)
+        why, !seen
+    end
+    first_time && @warn "$name is evaluated over the whole domain in every group of a subcycle over $(join(cps.sets, ", ")): $reason"
+    return reason
 end
 
 """Whether a state or auxiliary block of the tile layout `layout` carries one of the cell sets `sets` more than once."""

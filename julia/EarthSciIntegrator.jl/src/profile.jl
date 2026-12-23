@@ -29,6 +29,8 @@ mutable struct _ProfileDoc
     evaluations::Int
     served::Int
     seconds::Float64
+    in_groups::Int                    # of `evaluations`, those over the whole domain inside a group
+    reason::Union{Nothing, String}    # why (D288)
 end
 
 struct _ProfileLayout
@@ -168,16 +170,17 @@ end
 """The start of a document evaluation: its clock reading, `nothing` when the profile is off."""
 @inline _profile_document_start() = _profile_active() ? time_ns() : nothing
 
-"""Count the evaluation started at `t0` of the document at `path` at `at` (`:domain` or `:cells`) serving `served` cells."""
-@inline _profile_document_stop(::Nothing, path, at, served) = nothing
-@noinline function _profile_document_stop(t0::UInt64, path, at::Symbol, served::Integer)
+"""Count the evaluation started at `t0` of the document at `path` at `at` (`:domain` or `:cells`) serving `served` cells; `whole` says why one inside a group covers the whole domain."""
+@inline _profile_document_stop(::Nothing, path, at, served, whole = nothing) = nothing
+@noinline function _profile_document_stop(t0::UInt64, path, at::Symbol, served::Integer, whole = nothing)
     dt = (time_ns() - t0) / 1.0e9
     name = _profile_name(path)
     lock(_PROFILE_LOCK) do
-        d = get!(() -> _ProfileDoc(0, 0, 0.0), _PROFILE[].documents, (name, at))
+        d = get!(() -> _ProfileDoc(0, 0, 0.0, 0, nothing), _PROFILE[].documents, (name, at))
         d.evaluations += 1
         d.served += served
         d.seconds += dt
+        whole === nothing || (d.in_groups += 1; d.reason = whole)
     end
     return nothing
 end
@@ -325,12 +328,12 @@ function _profile_report(t::_ProfileTable)
     documents = Any[]
     atname = Dict(:domain => "domain", :cells => "cells", :lanes => "lanes", :lane_build => "lane build")
     for ((name, at), d) in sort!(collect(t.documents); by = x -> (x[1][1], findfirst(==(x[1][2]), (:domain, :cells, :lanes, :lane_build))))
-        push!(
-            documents, OrderedDict{String, Any}(
-                "document" => name, "at" => atname[at], "evaluations" => d.evaluations,
-                "served" => d.served, "seconds" => d.seconds,
-            )
+        row = OrderedDict{String, Any}(
+            "document" => name, "at" => atname[at], "evaluations" => d.evaluations,
+            "served" => d.served, "seconds" => d.seconds,
         )
+        d.in_groups > 0 && (row["in_groups"] = d.in_groups; row["reason"] = d.reason)
+        push!(documents, row)
     end
     return OrderedDict{String, Any}(
         "format" => "earthsci-integrator profile",
@@ -465,6 +468,7 @@ function profile_table(io::IO = stderr, r = profile_report())
                 io, "  ", rpad(d["document"], 36), " ", rpad(d["at"], 10), " ", lpad(n, 11), " ", lpad(d["served"], 10), " ",
                 lpad(s === nothing ? "-" : _fixed(f(s), 3), 11), " ", lpad(s === nothing ? "-" : _fixed(1.0e3 * f(s) / max(n, 1), 4), 12)
             )
+            haskey(d, "in_groups") && println(io, "    ", d["in_groups"], " inside groups: ", d["reason"])
         end
     end
     return nothing

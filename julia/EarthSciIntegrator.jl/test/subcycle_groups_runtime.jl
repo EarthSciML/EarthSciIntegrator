@@ -307,9 +307,10 @@ end
 """
 Four cells whose `x` relaxes at rate 1 to the held observed `H` of the next
 cell (the last cell's to its own). `H = c (1 + t)`, or with `drive` `c q`,
-where a leaf before the subcycle raises `q` by 1 a step.
+where a leaf before the subcycle raises `q` by 1 a step. `rate` replaces the
+right-hand side of `x`, and `alg` is the fixed-step leaf's method.
 """
-function _sg_next_cell(; held = true, drive = false, tolerance = false)
+function _sg_next_cell(; held = true, drive = false, tolerance = false, rate = nothing, alg = "ForwardEuler")
     op(o, a...) = Dict{String, Any}("op" => o, "args" => Any[a...])
     at(x, i = "i") = op("index", x, i)
     faq(e) = merge(op("faq"), Dict("output_idx" => ["i"], "ranges" => Dict("i" => Dict("from" => "cell")), "expr" => e))
@@ -320,11 +321,11 @@ function _sg_next_cell(; held = true, drive = false, tolerance = false)
         "c" => cells("parameter"; default = [0.5, 0.7, 0.9, 1.1])
     )
     equations = Any[
-        Dict("lhs" => ddt("x"), "rhs" => faq(op("-", at("H", op("min", op("+", "i", 1), 4)), at("x")))),
+        Dict("lhs" => ddt("x"), "rhs" => faq(rate === nothing ? op("-", at("H", op("min", op("+", "i", 1), 4)), at("x")) : rate)),
         Dict("lhs" => "H", "rhs" => faq(op("*", at("c"), drive ? at("q") : op("+", 1, "t")))),
     ]
     fixed = Dict("dt_scope" => "global")
-    leaf = Dict{String, Any}("leaf" => "relax", "alg" => "ForwardEuler", "dt" => "step", "control" => fixed)
+    leaf = Dict{String, Any}("leaf" => "relax", "alg" => alg, "dt" => "step", "control" => fixed)
     sub = Dict{String, Any}(
         "id" => "groups", "subcycle" => leaf, "group" => ["cell"], "limits" => Any[Dict("max" => 0.25)], "resolution" => "none"
     )
@@ -403,6 +404,74 @@ end
             @test reinterpret(UInt64, r) == reinterpret(UInt64, free)
         end
     end
+end
+
+@testset "a document the leaf's method never evaluates is not a reader (D288)" begin
+    index(x, i) = Dict("op" => "index", "args" => Any[x, i])
+    """Replace each `H[i]` below `x` by `H[min(i + 1, 4)]`; the number replaced."""
+    function shift_reads!(x, name)
+        x isa AbstractVector && return sum(y -> shift_reads!(y, name), x; init = 0)
+        x isa AbstractDict || return 0
+        if get(x, "op", nothing) == "index" && x["args"][1] == name && x["args"][2] isa AbstractString
+            x["args"][2] = Dict("op" => "min", "args" => Any[Dict("op" => "+", "args" => Any[x["args"][2], 1]), 4])
+            return 1
+        end
+        return sum(y -> shift_reads!(y, name), values(x); init = 0)
+    end
+    # x' = H x at each cell, H held; the Jacobian document is H, and is made
+    # to read the next cell's, which no evaluation at a group's cell allows.
+    rate = Dict("op" => "*", "args" => Any[index("H", "i"), index("x", "i")])
+    function profiled(alg; shift)
+        out = _sg_next_cell(; rate, alg)
+        path = joinpath(out, "derived", "relax.jacobian.esm")
+        if shift
+            doc = JSON.parsefile(path)
+            held = only(JSON.parsefile(joinpath(out, "plan.json"))["operators"]["relax"]["held"])
+            @test shift_reads!(doc, held) + shift_reads!(doc, "H") > 0
+            write(path, JSON.json(doc))
+            plan = JSON.parsefile(joinpath(out, "plan.json"))
+            plan["derived"]["derived/relax.jacobian.esm"]["sha256"] = bytes2hex(SG.sha256(read(path)))
+            write(joinpath(out, "plan.json"), JSON.json(plan))
+        end
+        run, pp = SG.build_plan_run(out)
+        SG.profile_reset!()
+        SG.profile_enable!()
+        try
+            SG.forward!(run; history = true)
+        finally
+            SG.profile_enable!(false)
+        end
+        @test run.retcode == "Success"
+        docs = SG.profile_report()["documents"]
+        SG.profile_reset!()
+        return only(SG.values_of_held(pp.prob)).held, docs, _sg_values(run, pp, "Box.x")
+    end
+    inside(docs) = [d["document"] for d in docs if haskey(d, "in_groups")]
+    held, docs, x = @test_logs min_level = Base.CoreLogging.Warn profiled("ForwardEuler"; shift = true)
+    @test [basename(d.path) for (d, _) in held.readers] == ["relax.rhs.esm"]
+    @test length(held.unread) == 1
+    @test isempty(inside(docs))
+    @test any(d -> d["document"] == "relax.held" && d["at"] == "cells", docs)
+    @test !any(d -> d["document"] == "relax.jacobian", docs)
+    want = [1.0, 2.0, 3.0, 4.0]
+    for t in 0:0.25:1.75
+        want .*= 1 .+ 0.25 .* [0.5, 0.7, 0.9, 1.1] .* (1 + t)
+    end
+    @test x ≈ want rtol = 1.0e-12
+
+    # A method that evaluates the Jacobian (ROS2, which takes a wrong one
+    # without iterating on it) reads what it reads, and each
+    # document evaluated over the whole domain in a group is reported.
+    held, docs, _ = profiled("ROS2"; shift = false)
+    @test Set(basename(d.path) for (d, _) in held.readers) == Set(["relax.rhs.esm", "relax.jacobian.esm"])
+    @test isempty(held.unread)
+    @test isempty(inside(docs))
+    held, docs, _ = @test_logs (:warn, r"relax.jacobian is evaluated over the whole domain in every group") match_mode = :any min_level =
+        Base.CoreLogging.Warn profiled("ROS2"; shift = true)
+    @test "relax.jacobian" in inside(docs)
+    row = only(d for d in docs if d["document"] == "relax.jacobian" && d["at"] == "domain")
+    @test row["in_groups"] == row["evaluations"] > 0
+    @test !isempty(row["reason"])
 end
 
 @testset "a grouped leaf samples cross-cell held forcing at the trial start" begin
