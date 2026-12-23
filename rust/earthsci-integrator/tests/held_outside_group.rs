@@ -3,7 +3,8 @@
 //! evaluation at the group's cells leaves elsewhere changes nothing. One
 //! test, because what is left there is set for the process.
 
-use earthsci_integrator::planned::{load_plan, set_unspecified};
+use earthsci_integrator::forcing::DataOptions;
+use earthsci_integrator::planned::{load_plan_with_array_inputs, set_unspecified};
 use earthsci_integrator::profile;
 use earthsci_integrator::schedule::{ForwardRun, RunSpec};
 use earthsci_integrator_planner::astdiff::AstDiffBands;
@@ -76,12 +77,14 @@ fn inputs(
     dir
 }
 
-fn load(case: &str, dir: &Path) -> RunSpec<f64> {
+/// The plan of `dir`, the array parameters `arrays` read from run-time slots.
+fn load(case: &str, dir: &Path, arrays: &[&str]) -> RunSpec<f64> {
     let out = dir.join("plan");
     plan(&dir.join("run.json"), &Options::default(), &AstDiffBands)
         .and_then(|p| p.write(&out))
         .unwrap_or_else(|e| panic!("{case}: plan: {e}"));
-    let lp = load_plan::<f64>(&out).unwrap_or_else(|e| panic!("{case}: load: {e}"));
+    let lp = load_plan_with_array_inputs::<f64, _>(&out, &DataOptions::default(), arrays)
+        .unwrap_or_else(|e| panic!("{case}: load: {e}"));
     RunSpec::with_problem(lp.problem, &lp.run_config, lp.tspan, None)
         .unwrap_or_else(|e| panic!("{case}: run spec: {e}"))
 }
@@ -90,7 +93,7 @@ fn load(case: &str, dir: &Path) -> RunSpec<f64> {
 /// elements an evaluation at cells does not specify, on one thread and on
 /// several; `whole` when it samples over the whole domain.
 fn run(case: &str, dir: &Path, whole: bool) -> ForwardRun<f64> {
-    let spec = load(case, dir);
+    let spec = load(case, dir, &[]);
     let bits = |r: &ForwardRun<f64>| -> Vec<Vec<u64>> {
         r.outputs
             .iter()
@@ -240,7 +243,7 @@ fn a_leaf_holds_its_inputs_at_every_element_it_reads() {
         let rate = json!({"op": "*", "args": [minus_x(ix("c", here())),
             {"op": "+", "args": [1.0, "h"]}]});
         let dir = inputs(&format!("bound{}", c.len()), rate, &[], c, trials);
-        let spec = load("bound", &dir);
+        let spec = load("bound", &dir, &["Box.c"]);
         profile::reset();
         profile::set_enabled(true);
         spec.forward(&spec.u0(), &spec.problem.p).unwrap();
@@ -249,6 +252,7 @@ fn a_leaf_holds_its_inputs_at_every_element_it_reads() {
         copies.iter().map(|&(w, n, _)| (w, n)).collect::<Vec<_>>()
     };
     let (four, eight) = (bound(&[0.5; 4]), bound(&[0.5; 8]));
-    assert!(!four.is_empty());
+    let arrays = "array parameters compared or copied";
+    assert!(four.iter().any(|&(what, _)| what == arrays), "{four:?}");
     assert_eq!(four, eight, "domain-sized copies by the number of groups");
 }
