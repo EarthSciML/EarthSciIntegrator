@@ -4,7 +4,9 @@
 //! provider record. The records are the hourly ones whose blend the run
 //! reads, the tape records them, the gradients are written for the
 //! comparison with Julia's, and, with Zarr output, the stores hold the
-//! in-memory gradients bit for bit.
+//! in-memory gradients bit for bit. The `initial_condition` fixture's
+//! `ic` equation reads a parameter, a field and data, whose gradients then
+//! include the initial condition's part (spec/adjoint.md §6.2, D284).
 //!
 //! The record times come from EarthSciAST's `DataProvider::sample_times`,
 //! which only the `sample-record-times` feature uses.
@@ -26,20 +28,35 @@ fn repo() -> PathBuf {
 
 const TSPAN: (f64, f64) = (82500.0, 83400.0);
 
-/// Plans fixture `case` of reseact_mini (with `output` as `adjoint.output`
-/// when given) into `work`, loads it with its data, runs it forward and
-/// takes its gradient.
-fn forcing_run(
-    work: &Path,
-    case: &str,
-    output: Option<&Path>,
-) -> (
+type Ran = (
     RunSpec<f64>,
     earthsci_integrator::adjoint::Gradient,
     Tape,
     Value,
-) {
-    let fx = repo().join("tests/conformance/plans/fixtures/reseact_mini");
+);
+
+/// Plans fixture `case` of reseact_mini (with `output` as `adjoint.output`
+/// when given) into `work`, loads it with its data, runs it forward and
+/// takes its gradient.
+fn forcing_run(work: &Path, case: &str, output: Option<&Path>) -> Ran {
+    let r = fixture_run(work, "reseact_mini", case, TSPAN, output, |_, p| p);
+    assert!(r.0.wrt_forcing.contains(&"Mini.TS".to_string()));
+    r
+}
+
+/// [`forcing_run`] of fixture `fixture`, over `tspan`, with the parameters
+/// `params` gives from the run spec and the plan's.
+fn fixture_run(
+    work: &Path,
+    fixture: &str,
+    case: &str,
+    tspan: (f64, f64),
+    output: Option<&Path>,
+    params: impl Fn(&RunSpec<f64>, Vec<f64>) -> Vec<f64>,
+) -> Ran {
+    let fx = repo()
+        .join("tests/conformance/plans/fixtures")
+        .join(fixture);
     let mut rc: Value = serde_json::from_str(
         &std::fs::read_to_string(fx.join(format!("{case}.run.json"))).unwrap(),
     )
@@ -53,20 +70,28 @@ fn forcing_run(
     if let Some(out) = output {
         rc["adjoint"]["output"] = serde_json::json!({"path": out.to_string_lossy()});
     }
-    let rcpath = work.join(format!("{case}.{tag}.run.json"));
+    let rcpath = work.join(format!("{fixture}.{case}.{tag}.run.json"));
     std::fs::write(&rcpath, rc.to_string()).unwrap();
-    let dir = work.join(format!("{case}.{tag}"));
+    let dir = work.join(format!("{fixture}.{case}.{tag}"));
     let _ = std::fs::remove_dir_all(&dir);
     let opts = Options {
-        time: Some(serde_json::json!({"start": TSPAN.0, "end": TSPAN.1})),
+        time: Some(serde_json::json!({"start": tspan.0, "end": tspan.1})),
         ..Options::default()
     };
     plan(&rcpath, &opts, &AstDiffBands)
         .and_then(|p| p.write(&dir))
         .unwrap_or_else(|e| panic!("{case}: plan: {e}"));
+    // The fields `wrt` names, held in the problem's parameters.
+    let fields: Vec<String> = rc["adjoint"]["wrt"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|w| w.as_str()?.strip_prefix("fields:").map(String::from))
+        .collect();
     let data = DataOptions {
         model: Some(model),
         cache_dir: Some(work.join("esio-cache")),
+        fields,
         ..Default::default()
     };
     let lp = load_plan_with::<f64>(&dir, &data).unwrap_or_else(|e| panic!("{case}: load: {e}"));
@@ -82,13 +107,13 @@ fn forcing_run(
     let spec = RunSpec::<f64>::with_problem_and_tstops(
         lp.problem,
         &rcrun,
-        TSPAN,
+        tspan,
         None,
         lp.timeline.refresh_times(),
     )
     .unwrap_or_else(|e| panic!("{case}: run spec: {e}"));
-    assert!(spec.wrt_forcing.contains(&"Mini.TS".to_string()));
-    let (u0, p) = (spec.u0(), spec.problem.p.clone());
+    let u0 = spec.u0();
+    let p = params(&spec, spec.problem.p.clone());
     let run = spec
         .forward(&u0, &p)
         .unwrap_or_else(|e| panic!("{case}: forward: {e}"));
@@ -96,6 +121,28 @@ fn forcing_run(
         .gradient(&run, &p)
         .unwrap_or_else(|e| panic!("{case}: gradient: {e}"));
     (spec, g, run.tape.clone(), pj)
+}
+
+/// The comparison document of gradient `g` (tools/compare_forcing.py).
+fn compare_doc(spec: &RunSpec<f64>, g: &earthsci_integrator::adjoint::Gradient) -> Value {
+    serde_json::json!({
+        "J": g.functional,
+        "u0": g.u0,
+        "p": spec.problem.param_names.iter().zip(&g.p)
+            .map(|(n, v)| (n.clone(), Value::from(*v)))
+            .collect::<serde_json::Map<_, _>>(),
+        "forcing": g.forcing.iter().map(|(n, recs)| {
+            (n.clone(), Value::from(recs.iter().map(|(t, v)| serde_json::json!({"t": t, "values": v})).collect::<Vec<_>>()))
+        }).collect::<serde_json::Map<_, _>>(),
+    })
+}
+
+fn write_compare(work: &Path, name: &str, doc: &Value) {
+    let out = std::env::var_os("FORCING_COMPARE_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| work.to_path_buf());
+    std::fs::create_dir_all(&out).unwrap();
+    std::fs::write(out.join(format!("rust.{name}.json")), doc.to_string()).unwrap();
 }
 
 #[test]
@@ -123,22 +170,79 @@ fn reseact_mini_surface_temperature_records() {
         assert_eq!(tape.epochs[0].records["Mini.TS"], [79200.0, 82800.0]);
         let back = Tape::from_jsonl(&tape.to_jsonl()).unwrap();
         assert_eq!(back.epochs, tape.epochs);
-        // For the comparison with Julia's (tools: compare_forcing.jl).
-        let doc = serde_json::json!({
-            "J": g.functional,
-            "u0": g.u0,
-            "p": spec.problem.param_names.iter().zip(&g.p)
-                .map(|(n, v)| (n.clone(), Value::from(*v)))
-                .collect::<serde_json::Map<_, _>>(),
-            "forcing": g.forcing.iter().map(|(n, recs)| {
-                (n.clone(), Value::from(recs.iter().map(|(t, v)| serde_json::json!({"t": t, "values": v})).collect::<Vec<_>>()))
-            }).collect::<serde_json::Map<_, _>>(),
-        });
-        let out = std::env::var_os("FORCING_COMPARE_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| work.clone());
-        std::fs::create_dir_all(&out).unwrap();
-        std::fs::write(out.join(format!("rust.{case}.json")), doc.to_string()).unwrap();
+        // For the comparison with Julia's (tools/compare_forcing.py).
+        write_compare(&work, case, &compare_doc(&spec, &g));
+    }
+}
+
+/// spec/adjoint.md §6.2 (D284): `ic(u) = c s + g + 1e4 F_k[1]` reads the
+/// scalar parameter `Decay.c`, the field `Decay.g` and both data-fed
+/// parameters; the gradients include the initial condition's part, except
+/// from a caller's parameters, which the run takes as given.
+#[test]
+fn initial_condition_reads_the_gradient() {
+    let work = Path::new(env!("CARGO_TARGET_TMPDIR")).join("forcing_adjoint_ic");
+    std::fs::create_dir_all(&work).unwrap();
+    const IC_TSPAN: (f64, f64) = (81000.0, 91800.0);
+    for case in ["auto", "fields_only"] {
+        let (spec, g, _, pj) =
+            fixture_run(&work, "initial_condition", case, IC_TSPAN, None, |_, p| p);
+        assert!(pj["initial_condition"]["vjp"].is_object(), "{case}");
+        assert!(spec.problem.initial_condition.is_some(), "{case}");
+        let at = |n: &str| {
+            spec.problem
+                .param_names
+                .iter()
+                .position(|x| x == n)
+                .unwrap()
+        };
+        let field: Vec<f64> = (1..=3).map(|i| g.p[at(&format!("Decay.g[{i}]"))]).collect();
+        // ∂u₀/∂g = I: the field's gradient is the initial state's.
+        for (a, b) in field.iter().zip(&g.u0) {
+            assert!(
+                (a - b).abs() <= 1e-14 * b.abs(),
+                "{case}: {field:?} against {:?}",
+                g.u0
+            );
+        }
+        if case == "auto" {
+            let times: Vec<f64> = g.forcing["Decay.F_k"].iter().map(|r| r.0).collect();
+            assert_eq!(times, [79200.0, 82800.0, 86400.0, 90000.0, 93600.0]);
+            assert!(g.p[at("Decay.c")] != 0.0);
+        } else {
+            assert!(g.forcing.is_empty());
+        }
+        write_compare(
+            &work,
+            &format!("initial_condition.{case}"),
+            &compare_doc(&spec, &g),
+        );
+        // From a caller's parameters the run takes its initial state as
+        // given: the field, which only the ic equation reads, gets nothing.
+        let (spec, g, _, _) = fixture_run(
+            &work,
+            "initial_condition",
+            case,
+            IC_TSPAN,
+            None,
+            |s, mut p| {
+                let k = s
+                    .problem
+                    .param_names
+                    .iter()
+                    .position(|x| x == "Decay.g[1]")
+                    .unwrap();
+                p[k] += 1e-3;
+                p
+            },
+        );
+        let k = spec
+            .problem
+            .param_names
+            .iter()
+            .position(|x| x == "Decay.g[1]")
+            .unwrap();
+        assert_eq!(g.p[k], 0.0, "{case}: from a caller's parameters");
     }
 }
 

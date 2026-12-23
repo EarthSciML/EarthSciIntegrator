@@ -233,4 +233,54 @@ const FORCING_TSPAN = [81000, 91800]   # 22:30 to 01:30: records partly used at 
             write(joinpath(cmp, "julia.$fx.json"), JSON.json(doc; allownan = true))
         end
     end
+
+    # spec/adjoint.md §6.2 (D284): ic(u) = c s + g + 1e4 F_k[1] reads a scalar
+    # parameter, a field and both data-fed parameters; the record of F_k in
+    # effect at t₀ is read by the initial condition and the first epoch's steps.
+    @testset "through the initial condition, $fx" for fx in ("auto", "fields_only")
+        fxd = joinpath(PFIX, "initial_condition")
+        rc = JSON.parsefile(joinpath(fxd, "$fx.run.json"))
+        rc["model"] = normpath(joinpath(fxd, rc["model"]))
+        dir = mktempdir()
+        cfg = joinpath(dir, "$fx.run.json")
+        write(cfg, JSON.json(rc))
+        pd = joinpath(dir, "plan")
+        write_plan(plan(cfg; tspan = FORCING_TSPAN), pd)
+        run, pp = build_plan_run(pd; adjoint = rc["adjoint"])
+        @test run.prob.initial !== nothing
+        @test EarthSciIntegrator.starts_from_ic(run)
+        forward!(run)
+        @test run.retcode == "Success"
+        grad = gradient(run)
+        J, ū0, p̄ = grad
+        pn = run.prob.pnames
+        g = [findfirst(==("Decay.g[$i]"), pn) for i in 1:3]
+        # ∂u₀/∂g = I: the field's gradient is the initial state's.
+        @test p̄[g] ≈ ū0 rtol = 1.0e-14
+        F̄ = length(grad) == 4 ? grad[4] : Dict{String, Vector{Tuple{Float64, Vector{Float64}}}}()
+        if fx == "auto"
+            # The record in effect at t₀ (22:00) gains 1e4 ū₀ from the initial
+            # condition, on its own record-axis element (F_k[1]).
+            @test first.(F̄["Decay.F_k"]) == [79200.0, 82800.0, 86400.0, 90000.0, 93600.0]
+            @test forcing_dot_mismatch("ic.$fx", run, grad) <= 1.0e-11
+        else
+            @test length(grad) == 3
+            rng = Random.MersenneTwister(7)
+            δp = zeros(length(run.p))
+            δp[run.wrt_p] .= direction(rng, run.p[run.wrt_p])
+            δu = direction(rng, run.u0)
+            δJ = ForwardDiff.partials(functional_value(run, replay(run, dual(run.u0, δu), dual(run.p, δp))...))[1]
+            rhs = dot(ū0, δu) + dot(p̄[run.wrt_p], δp[run.wrt_p])
+            @test abs(δJ - rhs) <= 1.0e-11 * max(abs(δJ), abs(rhs))
+        end
+        cmp = get(ENV, "FORCING_COMPARE_DIR", "")
+        if !isempty(cmp)
+            doc = Dict(
+                "J" => J, "u0" => ū0, "p" => Dict(zip(pn, p̄)),
+                "forcing" => Dict(n => [Dict("t" => t, "values" => v) for (t, v) in recs] for (n, recs) in F̄)
+            )
+            mkpath(cmp)
+            write(joinpath(cmp, "julia.initial_condition.$fx.json"), JSON.json(doc; allownan = true))
+        end
+    end
 end

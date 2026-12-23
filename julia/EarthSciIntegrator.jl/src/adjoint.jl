@@ -165,6 +165,9 @@ function _gradient(run::Run)
             # The records the reverse pass has passed are complete (§6.3).
             A === nothing || complete_records!(A, run.bounds[k + 1])
         end
+        # §6.2 (D284): through the initial condition, when the run's initial
+        # state is the one its `ic` equations give.
+        starts_from_ic(run) && initial_cotangent!(p̄, A, run, λ)
         A === nothing || complete_records!(A, -Inf)
     finally
         A === nothing || (A.F.adjoint = nothing)

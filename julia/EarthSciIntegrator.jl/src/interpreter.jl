@@ -1397,7 +1397,9 @@ function replay(run::Run, u0 = run.u0, p = run.p; tape::Tape = run.tape)
         throw(ReplayMismatchError("replay requires a recorded tape"))
     end
     T = promote_type(eltype(u0), eltype(p))
-    u = convert(Vector{T}, copy(u0))
+    # spec/adjoint.md §6.2 (D284): from the plan's `ic` equations, the
+    # initial state moves with the parameters and data they read.
+    u = convert(Vector{T}, copy(initial_tangent(run, u0, p)))
     pp = convert(Vector{T}, copy(p))
     outputs = Tuple{Float64, Vector{T}}[]
     times = run.output_times

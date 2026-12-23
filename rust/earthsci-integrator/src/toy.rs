@@ -56,6 +56,10 @@ pub struct ToyProblem<T: Scalar> {
     /// hand-written toys. An adjoint functional's `where` selects cells by
     /// these names (spec/run-config.md §7.2).
     pub shapes: std::collections::BTreeMap<String, Vec<String>>,
+    /// A plan's initial-condition products (spec/plan.md §6.15, D284),
+    /// when an `ic` equation reads something of the gradient; `None` for
+    /// the toys.
+    pub initial_condition: Option<Arc<crate::planned::InitialProducts>>,
 }
 
 impl<T: Scalar> ToyProblem<T> {
@@ -93,6 +97,7 @@ pub fn toy_problem<T: Scalar>(model: &str) -> Result<ToyProblem<T>, Error> {
             switching: Default::default(),
             handed: Default::default(),
             shapes: Default::default(),
+            initial_condition: None,
         },
         "van_der_pol/nonstiff" | "van_der_pol/stiff" => {
             let stiff = name.ends_with("stiff") && !name.ends_with("nonstiff");
@@ -114,6 +119,7 @@ pub fn toy_problem<T: Scalar>(model: &str) -> Result<ToyProblem<T>, Error> {
                 switching: Default::default(),
                 handed: Default::default(),
                 shapes: Default::default(),
+                initial_condition: None,
             }
         }
         "robertson" => ToyProblem {
@@ -134,6 +140,7 @@ pub fn toy_problem<T: Scalar>(model: &str) -> Result<ToyProblem<T>, Error> {
             switching: Default::default(),
             handed: Default::default(),
             shapes: Default::default(),
+            initial_condition: None,
         },
         "photostationary_cells" => {
             let nc = PHOTO_NCELLS;
@@ -173,6 +180,7 @@ pub fn toy_problem<T: Scalar>(model: &str) -> Result<ToyProblem<T>, Error> {
                 switching: Default::default(),
                 handed: Default::default(),
                 shapes: Default::default(),
+                initial_condition: None,
             }
         }
         "advection_reaction" => {
@@ -208,6 +216,7 @@ pub fn toy_problem<T: Scalar>(model: &str) -> Result<ToyProblem<T>, Error> {
                 switching: Default::default(),
                 handed: Default::default(),
                 shapes: Default::default(),
+                initial_condition: None,
             }
         }
         "source_decay_map" => ToyProblem {
@@ -228,6 +237,7 @@ pub fn toy_problem<T: Scalar>(model: &str) -> Result<ToyProblem<T>, Error> {
             switching: Default::default(),
             handed: Default::default(),
             shapes: Default::default(),
+            initial_condition: None,
         },
         _ => {
             return Err(Error::Config(format!(

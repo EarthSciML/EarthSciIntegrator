@@ -3412,11 +3412,14 @@ function plan_problem(
             ConfigError("plan.json: handed lists the reader $rel, which is not a right-hand-side, map or limit document the plan runs")
         )
     end
+    # D284: the initial condition's products, when the plan gives them.
+    initial = haskey(plan, "initial_condition") ? initial_products(plan["initial_condition"], L, pnames, doc, F) : nothing
     prob = ToyProblem(
         name, length(L.names), u0, p, pnames, tspan, ops, maps, variables,
         Function[], nothing, false, algebraic, limits, switching, dims,
         isempty(hspans) ? nothing :
-            (hspans, hdocs, [PlanDocument[d for d in values(bound_readers) if any(x -> x.source == key, d.handed)] for key in eachindex(hspans)])
+            (hspans, hdocs, [PlanDocument[d for d in values(bound_readers) if any(x -> x.source == key, d.handed)] for key in eachindex(hspans)]),
+        initial
     )
     baked_defaults = Dict{String, Float64}()
     pending_baked_defaults = Tuple{PlanDocument, Set{String}}[]

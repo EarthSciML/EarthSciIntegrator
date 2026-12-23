@@ -231,6 +231,23 @@ impl<T: Scalar> RunSpec<T> {
             t1 = cp.t;
         }
         add_obs(&mut lam, self.tspan.0);
+        // spec/adjoint.md §6.2 (D284): through the initial condition, when
+        // the run's initial state is the one its `ic` equations give.
+        if let Some(ic) = self.problem.initial_condition.clone() {
+            if self.starts_from_ic(run, p)? {
+                let mut pc = vec![0.0; p.len()];
+                let u0: Vec<f64> = self.problem.u0.clone();
+                ic.add(
+                    &mut pc,
+                    forcing.as_ref().map(|g| g.adjoint.as_ref()),
+                    &u0,
+                    p,
+                    self.tspan.0,
+                    &lam,
+                )?;
+                accumulate(&mut pbar, &pc, &bound);
+            }
+        }
         let forcing = match forcing {
             Some(g) => {
                 g.adjoint.complete(f64::NEG_INFINITY)?;
@@ -254,6 +271,26 @@ impl<T: Scalar> RunSpec<T> {
 }
 
 impl<T: Scalar> RunSpec<T> {
+    /// Whether `run` started from the initial state the plan's `ic`
+    /// equations give (spec/adjoint.md §6.2, D284): at the plan's `t0`,
+    /// from its initial state and with its parameters, bit for bit. A run
+    /// from a caller's initial state or parameters takes that state as
+    /// given, so its gradient has no term through the initial condition.
+    /// (An adjoint run never resumes from a restart file.)
+    pub(crate) fn starts_from_ic(&self, run: &ForwardRun<T>, p: &[f64]) -> Result<bool, Error> {
+        let cp = run.checkpoint(0)?;
+        let same = |a: f64, b: f64| a.to_bits() == b.to_bits();
+        Ok(same(cp.t, self.problem.tspan.0)
+            && p.len() == self.problem.p.len()
+            && p.iter().zip(&self.problem.p).all(|(&a, &b)| same(a, b))
+            && cp.u.len() == self.problem.u0.len()
+            && cp
+                .u
+                .iter()
+                .zip(&self.problem.u0)
+                .all(|(a, &b)| same(a.to_f64(), T::from_f64(b).to_f64())))
+    }
+
     /// The forcing epochs of a run whose gradient is taken with respect to
     /// forcing data, as the tape records them (spec/tape.md §2, D283).
     pub(crate) fn forcing_epochs(&self) -> Result<Vec<crate::tape::EpochRecord>, Error> {

@@ -3709,6 +3709,103 @@ pub(crate) fn forcing_registry<T: Scalar>(
         .find(|r| !r.records.is_empty())
 }
 
+/// The initial condition's products (spec/plan.md §6.15, D284): the
+/// products of the initial state the `ic` equations give, with respect to
+/// the parameters and fields (`vjp`) and the data-fed parameters
+/// (`vjp_forcing`) they read.
+pub struct InitialProducts {
+    pub(crate) vjp: Option<PlannedHvp>,
+    pub(crate) forcing: Option<PlannedHvp>,
+    timeline: Arc<ForcingTimeline>,
+}
+
+impl InitialProducts {
+    pub(crate) const DOCUMENT_VJP: &'static str = "derived/initial-condition.vjp.esm";
+    pub(crate) const DOCUMENT_VJP_FORCING: &'static str =
+        "derived/initial-condition.vjp_forcing.esm";
+
+    #[allow(clippy::too_many_arguments)]
+    fn load(
+        files: &PlanDocs<'_>,
+        tspan: (f64, f64),
+        entry: &Value,
+        dofs: &Dofs,
+        params: &[String],
+        forcing: &BTreeMap<String, PlanForcing>,
+        timeline: &Arc<ForcingTimeline>,
+    ) -> Result<Self, Error> {
+        let one = |kind: &str, path: &str| -> Result<Option<PlannedHvp>, Error> {
+            let Some(io) = entry.get(kind) else {
+                return Ok(None);
+            };
+            // A first-order product: its cotangent input is the one stage
+            // pair's `μ`, as for an operator's `vjp_forcing`.
+            let io = serde_json::json!({"mu": [io["lam"]], "w": [{}], "hvp": io["vjp"]});
+            PlannedHvp::load(
+                files,
+                tspan,
+                "initial condition",
+                &io,
+                dofs,
+                params,
+                forcing,
+                timeline,
+                path,
+            )
+            .map(Some)
+        };
+        Ok(Self {
+            vjp: one("vjp", Self::DOCUMENT_VJP)?,
+            forcing: one("vjp_forcing", Self::DOCUMENT_VJP_FORCING)?,
+            timeline: timeline.clone(),
+        })
+    }
+
+    /// `ū0ᵀ ∂u0/∂θ` at the initial state `u0`, parameters `p` and time
+    /// `t0`: added into `pbar` (the parameters and fields), and into the
+    /// forcing gradient `a` at the epoch taken at `t0`.
+    pub(crate) fn add(
+        &self,
+        pbar: &mut [f64],
+        a: Option<&crate::forcing_adjoint::ForcingAdjoint>,
+        u0: &[f64],
+        p: &[f64],
+        t0: f64,
+        u0bar: &[f64],
+    ) -> Result<(), Error> {
+        let tl = &self.timeline;
+        let pairs = [(u0bar.to_vec(), Vec::new())];
+        let fail = |e: String| Error::Run(format!("the initial condition's product: {e}"));
+        if let Some(h) = &self.vjp {
+            h.add(pbar, u0, p, t0, &pairs).map_err(fail)?;
+        }
+        if let (Some(h), Some(a)) = (&self.forcing, a) {
+            let mut bad = None;
+            h.eval_pairs(u0, p, t0, &pairs, |du| {
+                for (n, off, len) in &h.fout {
+                    if !a.wants(n) {
+                        continue;
+                    }
+                    if *len != a.buffer_len(n) {
+                        bad = Some(format!(
+                            "its output for {n} has {len} elements, not its buffer's {}",
+                            a.buffer_len(n)
+                        ));
+                        continue;
+                    }
+                    let two = tl.adjoint.records.get(n) == Some(&2);
+                    a.add(n, tl.epoch_taken(two, t0), &du[*off..off + len]);
+                }
+            })
+            .map_err(fail)?;
+            if let Some(b) = bad {
+                return Err(fail(b));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// The forcing epochs of the plan a schedule's planned operators come from.
 pub(crate) fn forcing_timeline<T: Scalar>(
     schedule: &crate::schedule::Schedule<T>,
@@ -6167,6 +6264,14 @@ fn load_plan_from<T: Scalar>(
     if let Some(go) = plan.get("gradient_output").filter(|v| !v.is_null()) {
         let _ = timeline.adjoint.gradient_output.set(go.clone());
     }
+    // D284: the initial condition's products, when an `ic` equation reads
+    // something of the gradient.
+    let ic_products = match plan.get("initial_condition").filter(|v| !v.is_null()) {
+        Some(entry) => Some(Arc::new(InitialProducts::load(
+            &files, tspan, entry, &m.dofs, &m.params, &forcing, &timeline,
+        )?)),
+        None => None,
+    };
     // A solve's scales are read from its residual document's defaults
     // (spec/methods.md §15.1), not from the run-time slots.
     fix_scales(&plan["schedule"], &timeline);
@@ -7146,6 +7251,7 @@ fn load_plan_from<T: Scalar>(
         switching,
         handed,
         shapes: m.shapes,
+        initial_condition: ic_products,
     };
 
     // The run config of the resolved schedule and step (spec/plan.md §7.1,
