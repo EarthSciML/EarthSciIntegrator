@@ -237,7 +237,7 @@ fn a_groups_solve_copies_nothing_the_length_of_the_domain() {
             m["scale"] = json!({"Picard.z": "Picard.c"});
         },
     );
-    let faces = grouped::<f64>(
+    let mut faces = grouped::<f64>(
         "faces",
         ("toy_picard_roots", "l1_by_face"),
         |_| {},
@@ -245,16 +245,21 @@ fn a_groups_solve_copies_nothing_the_length_of_the_domain() {
             m["converged"]["tol"] = json!(0.145);
         },
     );
-    let run = faces
-        .forward_with_history(&faces.u0(), &faces.problem.p)
-        .unwrap();
-    let first = run.tape.records.iter().find_map(|r| match r {
-        TapeRecord::Solve { iterations, .. } => Some(*iterations),
-        _ => None,
-    });
+    let face_u0 = faces.u0();
+    let first_iterations = |spec: &RunSpec<f64>| {
+        spec.forward_with_history(&face_u0, &spec.problem.p)
+            .unwrap()
+            .tape
+            .records
+            .iter()
+            .find_map(|r| match r {
+                TapeRecord::Solve { iterations, .. } => Some(*iterations),
+                _ => None,
+            })
+    };
     // The first cell starts with ν = [1, 1] and reaches [1.0625, 1.25].
     // Its relative change across the two faces exceeds 0.145 on pass one.
-    assert_eq!(first, Some(2));
+    assert_eq!(first_iterations(&faces), Some(2));
     for s in &bins.schedule.solves {
         let cells = s.info.relax_cells.as_ref().expect("evaluated at cells");
         assert_eq!(cells.0.n_cells(), BINS);
@@ -305,4 +310,11 @@ fn a_groups_solve_copies_nothing_the_length_of_the_domain() {
             .forward(&bins_f32.u0(), &bins_f32.problem.p)
             .unwrap();
     });
+
+    // The same first pass reduces both faces into a single cell slice, for
+    // a relative change of 0.3125 / 2.3125, below the tolerance.
+    for s in &mut faces.schedule.solves {
+        s.method.rel_norm = Some((1, 2));
+    }
+    assert_eq!(first_iterations(&faces), Some(1), "rerun with l1_by cell");
 }

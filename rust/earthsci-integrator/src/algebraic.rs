@@ -1747,14 +1747,21 @@ impl<T: Scalar> Residual<'_, T> {
 pub struct SolveEntries {
     whole: Vec<crate::operator::EntrySelection>,
     scales: Option<ResolvedScales>,
-    /// Compact slices for this node's fixed convergence norm and group.
-    group_slices: std::sync::OnceLock<(Arc<HeldElements>, Arc<SliceBuckets>)>,
+    /// Compact slices for the last group and convergence norm used here.
+    group_slices: Mutex<Option<CachedSliceBuckets>>,
     /// By (threads, part).
     parts: Mutex<HashMap<(usize, usize), PartEntries>>,
 }
 
 /// A team part's selections, one per operator.
 type PartEntries = Arc<[crate::operator::EntrySelection]>;
+
+struct CachedSliceBuckets {
+    held: Arc<HeldElements>,
+    observed: usize,
+    norm: (usize, usize),
+    buckets: Arc<SliceBuckets>,
+}
 
 impl SolveEntries {
     /// Empty selections for `n` operators.
@@ -1763,7 +1770,7 @@ impl SolveEntries {
             whole: (0..n).map(|_| Default::default()).collect(),
             parts: Mutex::default(),
             scales: None,
-            group_slices: std::sync::OnceLock::new(),
+            group_slices: Mutex::default(),
         }
     }
 
@@ -1773,18 +1780,20 @@ impl SolveEntries {
         observed: usize,
         norm: (usize, usize),
     ) -> Arc<SliceBuckets> {
-        let (cached_held, slices) = self.group_slices.get_or_init(|| {
-            (
-                Arc::clone(held),
-                Arc::new(SliceBuckets::new(&held.elements[observed], norm)),
-            )
-        });
-        if Arc::ptr_eq(cached_held, held) {
-            Arc::clone(slices)
-        } else {
-            // The held elements can differ when the node runs in another scope.
-            Arc::new(SliceBuckets::new(&held.elements[observed], norm))
+        let mut cached = self.group_slices.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(layout) = cached.as_ref().filter(|layout| {
+            Arc::ptr_eq(&layout.held, held) && layout.observed == observed && layout.norm == norm
+        }) {
+            return Arc::clone(&layout.buckets);
         }
+        let buckets = Arc::new(SliceBuckets::new(&held.elements[observed], norm));
+        *cached = Some(CachedSliceBuckets {
+            held: Arc::clone(held),
+            observed,
+            norm,
+            buckets: Arc::clone(&buckets),
+        });
+        buckets
     }
 
     pub(crate) fn resolve_scales(
@@ -2872,18 +2881,69 @@ struct SliceBuckets {
 
 impl SliceBuckets {
     fn new(elements: &[usize], (stride, count): (usize, usize)) -> Self {
-        let mut indices: Vec<_> = elements.iter().map(|&e| (e / stride) % count).collect();
-        let mut slices = indices.clone();
-        slices.sort_unstable();
-        slices.dedup();
-        for i in &mut indices {
-            *i = slices
-                .binary_search(i)
-                .expect("the slice of a held element");
+        const SMALL_GROUP: usize = 32;
+        let positions = elements
+            .iter()
+            .enumerate()
+            .map(|(position, &e)| ((e / stride) % count, position));
+        // Bound the comparison sort and keep tiny groups' scratch on the stack.
+        let mut small = [(0, 0); SMALL_GROUP];
+        let mut large;
+        let by_slice: &[(usize, usize)] = if elements.len() <= SMALL_GROUP {
+            let small = &mut small[..elements.len()];
+            for (entry, pair) in small.iter_mut().zip(positions) {
+                *entry = pair;
+            }
+            small.sort_unstable_by_key(|&(slice, _)| slice);
+            small
+        } else {
+            large = positions.collect::<Vec<_>>();
+            if !large.is_sorted_by_key(|&(slice, _)| slice) {
+                Self::radix_sort(&mut large);
+            }
+            &large
+        };
+        let mut indices = vec![0; by_slice.len()];
+        let mut previous = None;
+        let mut occupied = 0;
+        for &(slice, position) in by_slice {
+            if previous != Some(slice) {
+                occupied += 1;
+                previous = Some(slice);
+            }
+            indices[position] = occupied - 1;
         }
         Self {
             indices,
-            count: slices.len(),
+            count: occupied,
+        }
+    }
+
+    /// Stable counting passes starting with the low byte sort sparse slice
+    /// IDs in linear time with a fixed-size count table.
+    fn radix_sort(by_slice: &mut Vec<(usize, usize)>) {
+        const RADIX: usize = 256;
+        let max_slice = by_slice.iter().map(|&(slice, _)| slice).max().unwrap();
+        let bits = usize::BITS - max_slice.leading_zeros();
+        let mut scratch = vec![(0, 0); by_slice.len()];
+        for shift in (0..bits).step_by(8) {
+            let digit = |slice| (slice >> shift) & (RADIX - 1);
+            let mut offsets = [0; RADIX];
+            for &(slice, _) in by_slice.iter() {
+                offsets[digit(slice)] += 1;
+            }
+            let mut start = 0;
+            for offset in &mut offsets {
+                let len = *offset;
+                *offset = start;
+                start += len;
+            }
+            for &entry in by_slice.iter() {
+                let offset = &mut offsets[digit(entry.0)];
+                scratch[*offset] = entry;
+                *offset += 1;
+            }
+            std::mem::swap(by_slice, &mut scratch);
         }
     }
 
@@ -4868,7 +4928,7 @@ pub(crate) fn replay_held_with_entries<T: Scalar>(
 
 #[cfg(test)]
 mod rel_norm_tests {
-    use super::{rel_met, Evals, HeldElements, SolveEntries, SolveMethod};
+    use super::{rel_met, Evals, HeldElements, SliceBuckets, SolveEntries, SolveMethod};
     use std::sync::Arc;
 
     #[test]
@@ -4888,6 +4948,24 @@ mod rel_norm_tests {
         let r = 5.0 / (16f64 + 36.0).sqrt();
         assert!(rel_met(&o, &prev, r * 1.000001, Some((1, 2))));
         assert!(!rel_met(&o, &prev, r * 0.999999, Some((1, 2))));
+    }
+
+    #[test]
+    fn grouped_l1_by_compacts_many_sparse_slices() {
+        const SLICES: usize = 1024;
+        let ordered: Vec<_> = (0..SLICES).collect();
+        let mixed: Vec<_> = (0..SLICES)
+            .step_by(2)
+            .chain((1..SLICES).step_by(2).rev())
+            .chain([0, SLICES - 1])
+            .collect();
+        for expected in [ordered, mixed] {
+            // Sparse slice IDs spanning several radix digits, at stride 2.
+            let elements: Vec<_> = expected.iter().map(|&i| 2 * (257 * i + 1)).collect();
+            let buckets = SliceBuckets::new(&elements, (2, 257 * SLICES));
+            assert_eq!(buckets.count, SLICES);
+            assert_eq!(buckets.indices, expected);
+        }
     }
 
     #[test]
