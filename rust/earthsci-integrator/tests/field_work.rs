@@ -3,7 +3,7 @@
 //! number of groups: one group per cell, step bindings (`bind_dt`), a
 //! post-map parameter vector, pooled lanes, and a macro step that ends at a
 //! forcing refresh, whose last stages read the other forcing set. The
-//! counts are the process's, so this file holds one test.
+//! counts are the process's, so the tests take turns ([`SERIAL`]).
 //!
 //! The data are the monthly inventory files of the `data_monthly` toy
 //! (spec/toy-problems.md §4.5); the refresh is at 2016-02-01.
@@ -11,6 +11,7 @@
 // These models read data, which needs EarthSciIO (the `esio` feature).
 #![cfg(feature = "esio")]
 
+use earthsci_integrator::config::RunConfig;
 use earthsci_integrator::forcing::DataOptions;
 use earthsci_integrator::planned::field_work::{counts, Counts};
 use earthsci_integrator::planned::load_plan_with;
@@ -20,8 +21,12 @@ use earthsci_integrator_planner::{plan, Options};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
+/// The counts are the process's: one test counts at a time.
+static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 const DAY: f64 = 86400.0;
 const HOUR: f64 = 3600.0;
+const STEP: f64 = 300.0;
 
 fn inventory_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -92,8 +97,8 @@ fn model(n: usize, map: bool) -> Value {
 /// A run of `n` cells, one group per cell, of the leaf `alg` with `e` bound
 /// to the leaf's step; with `map`, after a map that writes `k`. Two macro
 /// steps of an hour, the second ending at the refresh.
-fn run(n: usize, alg: &str, map: bool) -> RunSpec<f64> {
-    let name = format!("field_work_{n}_{alg}_{map}");
+fn run(n: usize, alg: &str, map: bool, adjoint: bool) -> RunSpec<f64> {
+    let name = format!("field_work_{n}_{alg}_{map}_{adjoint}");
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("field_work");
     std::fs::create_dir_all(&dir).unwrap();
     let model_path = dir.join(format!("{name}.esm"));
@@ -103,18 +108,28 @@ fn run(n: usize, alg: &str, map: bool) -> RunSpec<f64> {
         "subcycle": {"leaf": "source", "alg": alg, "dt": "step", "bind_dt": {"Box.e": "leaf"}},
     });
     let mut operators = json!({"source": {"select": {"components": "Box"}}});
-    let schedule = if map {
+    let schedule = if adjoint {
+        // A grouped subcycle has no adjoint: the leaf over every cell, in
+        // steps of five minutes, twelve per macro step.
+        json!({"leaf": "source", "alg": alg, "dt": STEP, "bind_dt": {"Box.e": "leaf"}})
+    } else if map {
         operators["update"] = json!({"map": {"Box.k": "Box.new_k"}});
         json!({"sequence": [{"map": "update"}, group]})
     } else {
         group
     };
-    let rc = json!({
+    let mut rc = json!({
         "esm_integrator": "0.1.0", "model": format!("{name}.esm"),
         "operators": operators,
         "schedule": schedule,
         "step": {"dt": HOUR, "hit": ["forcing_refresh"]},
     });
+    if adjoint {
+        rc["adjoint"] = json!({
+            "functional": {"sum": "Box.u", "over": "final"},
+            "wrt": ["u0", "params:Box.k", "fields:Box.s"],
+        });
+    }
     let rc_path = dir.join(format!("{name}.run.json"));
     std::fs::write(&rc_path, serde_json::to_vec(&rc).unwrap()).unwrap();
     let plan_dir = dir.join(format!("{name}.plan"));
@@ -144,7 +159,19 @@ fn run(n: usize, alg: &str, map: bool) -> RunSpec<f64> {
         n,
         "the field is held in p"
     );
-    RunSpec::with_problem(lp.problem, &lp.run_config, tspan, None).unwrap()
+    if !adjoint {
+        return RunSpec::with_problem(lp.problem, &lp.run_config, tspan, None).unwrap();
+    }
+    // The plan's resolved schedule and step, with the run's adjoint.
+    let pj: Value =
+        serde_json::from_slice(&std::fs::read(plan_dir.join("plan.json")).unwrap()).unwrap();
+    let rc = RunConfig::from_value(&json!({
+        "esm_integrator": "0.1.0", "model": "model.esm",
+        "schedule": pj["schedule"], "step": pj["step"], "adjoint": rc["adjoint"],
+    }))
+    .unwrap();
+    let refresh = lp.timeline.refresh_times();
+    RunSpec::with_problem_and_tstops(lp.problem, &rc, tspan, None, refresh).unwrap()
 }
 
 /// How the groups run.
@@ -166,6 +193,7 @@ const MACRO_STEPS: u64 = 2;
 
 #[test]
 fn field_work_does_not_grow_with_the_number_of_groups() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let cases = [("RK4", false), ("ForwardEuler", true)];
     let modes = [Mode::Serial, Mode::Threads, Mode::Lockstep, Mode::Pooled];
     let sizes = [16, 64, 256];
@@ -174,7 +202,7 @@ fn field_work_does_not_grow_with_the_number_of_groups() {
         for mode in modes {
             let mut per_size: Vec<(usize, Counts)> = Vec::new();
             for n in sizes {
-                let spec = run(n, alg, map);
+                let spec = run(n, alg, map, false);
                 spec.set_lanes(LANES);
                 match mode {
                     Mode::Serial => spec.set_threads(1),
@@ -225,4 +253,57 @@ fn field_work_does_not_grow_with_the_number_of_groups() {
         }
     }
     assert!(failed.is_empty(), "work grows with the groups: {failed:#?}");
+}
+
+/// The adjoint of an RK4 leaf over every cell, with its step size bound
+/// (a grouped subcycle has no adjoint): its tape holds the parameter vector
+/// once per macro step and, per step, only the bound step size, and its
+/// reverse pass reads them without copying the vector per step (D279). So
+/// the copies of the vector do not grow with the steps or the cells, and
+/// the taped parameter bytes are one vector per macro step.
+#[test]
+fn adjoint_tape_holds_the_parameter_vector_once_per_macro_step() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let steps = (MACRO_STEPS as f64 * HOUR / STEP) as u64;
+    let mut per_size: Vec<(usize, Counts)> = Vec::new();
+    for n in [16, 64, 256] {
+        let spec = run(n, "RK4", false, true);
+        let p = spec.problem.p.clone();
+        let before = counts();
+        let started = std::time::Instant::now();
+        let out = spec.forward(&spec.u0(), &p).unwrap();
+        let g = spec.gradient(&out, &p).unwrap();
+        let seconds = started.elapsed().as_secs_f64();
+        let work = counts().since(before);
+        assert!(g.p.iter().all(|x| x.is_finite()));
+        let bits =
+            g.p.iter()
+                .chain(&g.u0)
+                .fold(0xcbf2_9ce4_8422_2325u64, |h, x| {
+                    (h ^ x.to_bits()).wrapping_mul(0x0000_0100_0000_01b3)
+                });
+        eprintln!(
+            "adjoint RK4 cells={n} steps={steps}: parameter vectors {}, field copies {}, \
+             field comparisons {}, taped parameter bytes {} ({seconds:.3} s, gradient {bits:016x})",
+            work.parameter_vectors,
+            work.field_copies,
+            work.field_comparisons,
+            work.taped_parameter_bytes
+        );
+        // Per macro step: the step-binding buffer of the forward run and of
+        // the gradient's replay, the vector the tape holds, and the reverse
+        // pass's buffer for its bound steps.
+        let vector = (8 * p.len()) as u64;
+        let bound = 16 * steps;
+        if work.parameter_vectors > 4 * MACRO_STEPS
+            || work.field_comparisons != 0
+            || work.taped_parameter_bytes > MACRO_STEPS * vector + bound
+        {
+            per_size.push((n, work));
+        }
+    }
+    assert!(
+        per_size.is_empty(),
+        "the tape grows with the steps: {per_size:?}"
+    );
 }

@@ -700,6 +700,7 @@ pub mod field_work {
     pub(crate) static PARAMETER_VECTORS: AtomicU64 = AtomicU64::new(0);
     pub(crate) static FIELD_COPIES: AtomicU64 = AtomicU64::new(0);
     pub(crate) static FIELD_COMPARISONS: AtomicU64 = AtomicU64::new(0);
+    pub(crate) static TAPED_PARAMETER_BYTES: AtomicU64 = AtomicU64::new(0);
 
     /// The counts since the process started.
     #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -710,6 +711,9 @@ pub mod field_work {
         pub field_copies: u64,
         /// Comparisons of a field's elements with a kept buffer.
         pub field_comparisons: u64,
+        /// Bytes of parameter values an adjoint's tape holds: each held
+        /// vector once, and each step's own entries.
+        pub taped_parameter_bytes: u64,
     }
 
     impl Counts {
@@ -719,6 +723,7 @@ pub mod field_work {
                 parameter_vectors: self.parameter_vectors - earlier.parameter_vectors,
                 field_copies: self.field_copies - earlier.field_copies,
                 field_comparisons: self.field_comparisons - earlier.field_comparisons,
+                taped_parameter_bytes: self.taped_parameter_bytes - earlier.taped_parameter_bytes,
             }
         }
     }
@@ -728,11 +733,16 @@ pub mod field_work {
             parameter_vectors: PARAMETER_VECTORS.load(Relaxed),
             field_copies: FIELD_COPIES.load(Relaxed),
             field_comparisons: FIELD_COMPARISONS.load(Relaxed),
+            taped_parameter_bytes: TAPED_PARAMETER_BYTES.load(Relaxed),
         }
     }
 
     pub(crate) fn count(c: &AtomicU64) {
         c.fetch_add(1, Relaxed);
+    }
+
+    pub(crate) fn add(c: &AtomicU64, n: usize) {
+        c.fetch_add(n as u64, Relaxed);
     }
 }
 
@@ -833,9 +843,8 @@ struct ScopeShared {
     /// was entered with them. Each idle buffer holds the original values
     /// of the scope's vector.
     buffers: Option<BindingBuffers>,
-    /// Each array parameter range of the vector read so far, and its
-    /// values: immutable, shared by every set built in the scope.
-    fields: Mutex<Vec<ScopeField>>,
+    /// The vector's values and array parameter ranges, held once.
+    held: Arc<HeldParams>,
     /// The forcing sets built in the scope, by the array inputs' id: the
     /// base forcing's id, the array parameters' epoch and the set, the
     /// most recent last, at most [`SCOPED_SETS`].
@@ -849,9 +858,41 @@ type ScopeField = (Range<usize>, Arc<[f64]>);
 /// parameters' epoch and the set.
 type KeptSet = (u64, u64, ForcingSet);
 
-impl ScopeShared {
-    /// The values of the range `r` of the scope's vector, of which `p` is
-    /// the vector or a bound copy that agrees with it on `r`.
+/// A parameter vector held once for every reader of a scope and for an
+/// adjoint's tape (spec/adjoint.md §6.3, D279): its values, copied out of
+/// the scope's vector the first time a tape records a step at it, and each
+/// array parameter range read so far, copied out once. Immutable once
+/// copied, so the reverse pass reads what the forward steps read.
+#[derive(Default, Debug)]
+pub struct HeldParams {
+    values: std::sync::OnceLock<Arc<[f64]>>,
+    fields: Mutex<Vec<ScopeField>>,
+}
+
+impl HeldParams {
+    /// The vector `p` held as it is.
+    fn of(p: &[f64]) -> Arc<HeldParams> {
+        let held = HeldParams::default();
+        held.values(p);
+        Arc::new(held)
+    }
+
+    /// The held values, copied from the scope's vector `p` the first time.
+    fn values(&self, p: &[f64]) -> &Arc<[f64]> {
+        self.values.get_or_init(|| {
+            field_work::count(&field_work::PARAMETER_VECTORS);
+            field_work::add(&field_work::TAPED_PARAMETER_BYTES, std::mem::size_of_val(p));
+            Arc::from(p)
+        })
+    }
+
+    /// The held values (a held vector on a tape has them).
+    pub(crate) fn as_slice(&self) -> &[f64] {
+        self.values.get().expect("held parameter values")
+    }
+
+    /// The values of the range `r` of the vector, of which `p` is the
+    /// vector or a bound copy that agrees with it on `r`.
     fn field(&self, p: &[f64], r: &Range<usize>) -> Arc<[f64]> {
         let mut fields = self.fields.lock().expect("scope fields");
         if let Some((_, values)) = fields.iter().find(|(q, _)| q == r) {
@@ -862,7 +903,139 @@ impl ScopeShared {
         fields.push((r.clone(), Arc::clone(&values)));
         values
     }
+}
 
+/// The parameters a recorded step's evaluations saw (spec/adjoint.md §3):
+/// the invocation's vector, held once for every step and group of its
+/// scope, the entries the step bound (its step size, D132), and the
+/// switching shifts of the mode it was taken in, after the vector
+/// (spec/methods.md §16.7, D254).
+#[derive(Debug, Clone)]
+pub struct StepParams {
+    held: Arc<HeldParams>,
+    bound: Vec<(usize, f64)>,
+    shifts: Vec<f64>,
+}
+
+impl StepParams {
+    /// The parameters of a step at the invocation's vector `p`, with the
+    /// bound entries `bound` and the shifts `shifts`.
+    pub(crate) fn new(p: &[f64], bound: Vec<(usize, f64)>, shifts: Vec<f64>) -> StepParams {
+        field_work::add(
+            &field_work::TAPED_PARAMETER_BYTES,
+            std::mem::size_of_val(bound.as_slice()) + std::mem::size_of_val(shifts.as_slice()),
+        );
+        StepParams {
+            held: ParamScope::held(p),
+            bound,
+            shifts,
+        }
+    }
+
+    /// The held vector the step's parameters start from.
+    pub(crate) fn held(&self) -> &HeldParams {
+        &self.held
+    }
+
+    pub(crate) fn held_arc(&self) -> &Arc<HeldParams> {
+        &self.held
+    }
+
+    /// The number of parameters, shifts included.
+    pub fn len(&self) -> usize {
+        self.held.as_slice().len() + self.shifts.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// The parameters as one vector.
+    pub fn to_vec(&self) -> Vec<f64> {
+        let mut p = Vec::with_capacity(self.len());
+        self.write(&mut p);
+        p
+    }
+
+    /// Writes the parameters into `p`, whose first entries hold the vector
+    /// except where the last step written into it bound or shifted.
+    fn write(&self, p: &mut Vec<f64>) {
+        let base = self.held.as_slice();
+        if p.len() < base.len() {
+            p.clear();
+            p.extend_from_slice(base);
+        }
+        p.truncate(base.len());
+        p.extend_from_slice(&self.shifts);
+        for &(i, x) in &self.bound {
+            p[i] = x;
+        }
+    }
+
+    /// Calls `f` with the step's parameters. Inside the parameter scope of
+    /// its held vector ([`ParamScope::enter_held`]) they are the held
+    /// vector itself, or a buffer of the thread's that holds the vector
+    /// (copied when it starts holding another) with the step's own entries
+    /// written, which the scope takes as a step binding of the vector.
+    pub(crate) fn with<R>(&self, f: impl FnOnce(&[f64]) -> R) -> R {
+        let base = self.held.as_slice();
+        if self.bound.is_empty() && self.shifts.is_empty() {
+            return f(base);
+        }
+        let (mut held, mut buf) = STEP_PARAMS
+            .with(|b| b.borrow_mut().take())
+            .unwrap_or_default();
+        if !held.as_ref().is_some_and(|h| Arc::ptr_eq(h, &self.held)) {
+            field_work::count(&field_work::PARAMETER_VECTORS);
+            buf.clear();
+            buf.extend_from_slice(base);
+            held = Some(Arc::clone(&self.held));
+        }
+        self.write(&mut buf);
+        let at = (buf.as_ptr() as usize, buf.len());
+        let registered = PARAMS.with(|c| {
+            let mut c = c.borrow_mut();
+            let source = live_params(&c, base)?.id;
+            c.bound.insert(
+                at,
+                BoundParams {
+                    source,
+                    restore: self.bound.iter().map(|&(i, _)| (i, base[i])).collect(),
+                },
+            );
+            Some(())
+        });
+        let out = f(&buf);
+        if registered.is_some() {
+            PARAMS.with(|c| c.borrow_mut().bound.remove(&at));
+        }
+        for &(i, _) in &self.bound {
+            buf[i] = base[i];
+        }
+        STEP_PARAMS.with(|b| *b.borrow_mut() = Some((held, buf)));
+        out
+    }
+}
+
+/// A thread's buffer for recorded steps' parameters ([`StepParams::with`]):
+/// the held vector it holds, and the buffer.
+type StepParamsBuffer = (Option<Arc<HeldParams>>, Vec<f64>);
+
+thread_local! {
+    static STEP_PARAMS: RefCell<Option<StepParamsBuffer>> = const { RefCell::new(None) };
+}
+
+/// Drops the calling thread's buffer for recorded steps' parameters when
+/// a reverse pass ends.
+pub(crate) struct StepParamsRelease;
+
+impl Drop for StepParamsRelease {
+    fn drop(&mut self) {
+        STEP_PARAMS.with(|b| b.borrow_mut().take());
+    }
+}
+
+impl ScopeShared {
     fn set(&self, inputs: u64, forcing: u64, arrays: u64) -> Option<ForcingSet> {
         let sets = self.sets.lock().expect("scope forcing sets");
         sets.get(&inputs)?
@@ -905,8 +1078,37 @@ pub(crate) struct ParamContext(Vec<LiveParams>);
 impl<'p> ParamScope<'p> {
     /// The scope of the parameters `p`, sharing its fields and forcing
     /// sets but no binding buffers.
+    #[cfg(test)]
     pub(crate) fn enter(p: &'p [f64]) -> ParamScope<'p> {
         Self::enter_sharing(p, Some(ScopeShared::default()))
+    }
+
+    /// The scope of a held vector's values, for a reverse pass over steps
+    /// recorded at it: its fields are those the forward steps read.
+    pub(crate) fn enter_held(held: &'p Arc<HeldParams>) -> ParamScope<'p> {
+        Self::enter_sharing(
+            held.as_slice(),
+            Some(ScopeShared {
+                held: Arc::clone(held),
+                ..Default::default()
+            }),
+        )
+    }
+
+    /// The vector `p` held for a tape: its scope's, copied out of it once,
+    /// or, outside a scope that shares it, a copy of its own.
+    pub(crate) fn held(p: &[f64]) -> Arc<HeldParams> {
+        let held = PARAMS.with(|c| {
+            let c = c.borrow();
+            Some(Arc::clone(&live_params(&c, p)?.shared.as_ref()?.held))
+        });
+        match held {
+            Some(held) => {
+                held.values(p);
+                held
+            }
+            None => HeldParams::of(p),
+        }
     }
 
     /// The scope of the parameters `p` of a problem with array parameters
@@ -1873,7 +2075,7 @@ impl ArrayInputs {
     ) -> Result<ForcingSet, String> {
         for (slot, r) in &self.slots {
             let values = match shared {
-                Some(shared) => shared.field(p, r),
+                Some(shared) => shared.held.field(p, r),
                 None => {
                     field_work::count(&field_work::FIELD_COPIES);
                     Arc::from(&p[r.clone()])

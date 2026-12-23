@@ -752,6 +752,21 @@ function _ext(s::SwitchState, p, mode::SwMode)
 end
 
 """
+The shifts [`held_parameters`](@ref) holds after `n` parameters: its entries
+from `n + 1` on.
+"""
+function held_shifts(s::SwitchState, n::Int)
+    isempty(s.mode.sliding) || throw(
+        UnsupportedError("the adjoint and tangent of a step sliding on a switching surface (spec/methods.md §16.7)")
+    )
+    q = zeros(Float64, max(s.np, n) - n)
+    for (i, k) in enumerate(s.ks)
+        q[k] = s.mode.side[i] < 0 ? Inf : -Inf
+    end
+    return q
+end
+
+"""
 The parameters of a step taken in the leaf's current mode (§16.2): `p` with
 the shifts that hold each surface on its side. A sliding mode has no such
 vector: its step combines both sides (§16.5), and its adjoint and tangent are

@@ -618,8 +618,9 @@ struct Attempt {
 pub struct StepData<T> {
     pub t: f64,
     pub h: f64,
-    /// Parameters the step's evaluations saw (bound parameters set).
-    pub p: Vec<f64>,
+    /// Parameters the step's evaluations saw: the invocation's, held once
+    /// for every step, with the step's bound entries and switching shifts.
+    pub p: crate::planned::StepParams,
     /// Stage states: Butcher `U_i`; Shu–Osher `u^(j)`, `j = 0..s`;
     /// Rosenbrock `U_i` (`U_1 = u_n`); SDIRK the converged `Z_i`; θ-method
     /// and IMEX Euler `[u_n, u_{n+1}]`.
@@ -1346,16 +1347,18 @@ impl<T: Scalar> LeafSpec<T> {
         } = s;
         let skipped = tk1.is_none();
         if call.record_stages {
-            let p = self.params(call.p, pbuf, h, call);
+            let bp = self.params(call.p, pbuf, h, call);
+            let bound = self.binds.iter().map(|&(i, _)| (i, bp[i])).collect();
             // A leaf with switching surfaces: the step's parameters with the
             // shifts of the mode it was taken in, which the adjoint's
             // products hold (spec/methods.md §16.7, D254).
-            let p = match sw {
+            let shifts = match sw {
                 Some(sw) => sw
-                    .held_parameters(p)
+                    .held_shifts(bp.len())
                     .map_err(|e| Error::Unimplemented(format!("leaf {}: {e}", self.id)))?,
-                None => p.to_vec(),
+                None => Vec::new(),
             };
+            let p = crate::planned::StepParams::new(call.p, bound, shifts);
             out.stage_data.push(StepData {
                 t,
                 h,
