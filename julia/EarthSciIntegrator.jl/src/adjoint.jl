@@ -122,6 +122,7 @@ end
 
 """
     gradient(run) -> (J, ū₀, p̄)
+    gradient(run) -> (J, ū₀, p̄, F̄)      # with `forcing:` entries in wrt
 
 The discrete adjoint gradient of the run's functional on the frozen tape
 (spec/adjoint.md §2.2): `ū₀ = λ(t₀)` (§6.2) and `p̄` over every parameter,
@@ -154,15 +155,29 @@ function _gradient(run::Run)
     λ = zeros(N)
     p̄ = zeros(P)
     K = length(run.bounds) - 1
-    for k in (K - 1):-1:0
-        tb = run.bounds[k + 2]
-        haskey(seeds, tb) && (λ = λ .+ seeds[tb])
-        λ, pk = macro_adjoint(run, k, λ; seeds)
-        p̄ .+= pk
+    A = isempty(run.wrt_forcing) ? nothing : start_forcing_adjoint(run)
+    try
+        for k in (K - 1):-1:0
+            tb = run.bounds[k + 2]
+            haskey(seeds, tb) && (λ = λ .+ seeds[tb])
+            λ, pk = macro_adjoint(run, k, λ; seeds)
+            p̄ .+= pk
+            # The records the reverse pass has passed are complete (§6.3).
+            A === nothing || complete_records!(A, run.bounds[k + 1])
+        end
+        A === nothing || complete_records!(A, -Inf)
+    finally
+        A === nothing || (A.F.adjoint = nothing)
     end
     for i in run.bound_params
         p̄[i] = 0.0
     end
     J = functional_value(run, run.u, run.outputs)
-    return J, λ, p̄
+    A === nothing && return J, λ, p̄
+    # The forcing gradients (D283): in memory, or written to the stores.
+    if A.sink === nothing
+        return J, λ, p̄, forcing_result(A)
+    end
+    close_gradient_sink!(A.sink)
+    return J, λ, p̄, Dict{String, Vector{Tuple{Float64, Vector{Float64}}}}()
 end

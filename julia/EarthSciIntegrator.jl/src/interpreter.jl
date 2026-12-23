@@ -86,6 +86,11 @@ mutable struct Run
     # A plan's handed-on observeds' spans on `root` (spec/plan.md §6.14,
     # D262), or `nothing`.
     handed::Any
+    # The data-fed parameters `forcing:` entries of `wrt` match (spec/adjoint.md
+    # §6.3, D283), and the plan's `gradient_output` (spec/plan.md §7.6) when
+    # their gradients go to Zarr stores, else `nothing`.
+    wrt_forcing::Vector{String}
+    gradient_output::Any
 end
 
 """
@@ -396,6 +401,7 @@ function build_run(
     functional = nothing
     wrt_u0 = false
     wrt_p = Int[]
+    wrt_forcing = String[]
     bound = Int[]
     for n in nodes
         (n isa LeafNode || n isa MapNode) || continue
@@ -489,11 +495,20 @@ function build_run(
                 sel = [i for (i, n) in enumerate(prob.pnames) if occursin('[', n) && occursin(pat, first(split(n, '[')))]
                 isempty(sel) && throw(ConfigError("wrt '$w' matches no field of the problem (a planned problem holds a field when built with it)"))
                 append!(wrt_p, sel)
+            elseif startswith(w, "forcing:")
+                # Data-fed parameters (spec/adjoint.md §6.3, D283): those some
+                # planned operator reads, differentiated per provider record.
+                F = problem_forcing(prob)
+                pat = _glob(w[9:end])
+                sel = F === nothing ? String[] : [n for n in F.names if occursin(pat, n)]
+                isempty(sel) && throw(ConfigError("wrt '$w' matches no data-fed parameter the run reads"))
+                append!(wrt_forcing, sel)
             else
-                throw(UnsupportedError("wrt '$w': only u0, params and fields are implemented in this stage"))
+                throw(UnsupportedError("wrt '$w': only u0, params, fields and forcing are implemented in this stage"))
             end
         end
         sort!(unique!(wrt_p))
+        sort!(unique!(wrt_forcing))
         # operator-interface.md §3: vjp_p is required when an adjoint is taken
         # with respect to p; a Rosenbrock adjoint needs hess_u, and hess_p with
         # respect to p, and ft_vjp_u, ft_vjp_p for operators that depend on t
@@ -538,7 +553,8 @@ function build_run(
         Tuple{Float64, Vector{Float64}}[], Tuple{Float64, Vector{Float64}}[], planned_output, 0.0,
         Float64[], 0, 0, 0, "Default", "", 0.0, limits,
         Dict{String, Float64}(), Dict{String, Float64}[], nothing,
-        prob.handed === nothing ? nothing : handed_runtime(prob.handed[1], prob.handed[2], prob.handed[3], root)
+        prob.handed === nothing ? nothing : handed_runtime(prob.handed[1], prob.handed[2], prob.handed[3], root),
+        wrt_forcing, nothing
     )
 end
 

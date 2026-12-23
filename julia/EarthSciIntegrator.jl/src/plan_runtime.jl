@@ -1022,18 +1022,21 @@ function evaluate(f, d::PlanDocument, u, p, t, fs = nothing, shifts = (); at_cel
         # A gridded field (spec/adjoint.md §6.3) enters as `p`'s own
         # elements, dual numbers that carry its direction (D279). Only
         # arrays still read through live buffers need their slots filled.
-        fields = Tuple{String, UnitRange{Int}}[]
+        fields = Tuple{String, AbstractVector}[]
         if !isempty(d.array_inputs.slots) || !isempty(d.array_inputs.stored)
             fs === nothing && (fs = EarthSciAST.default_forcing_set(d.prog))
             parameter_slots = d.array_inputs.slots
             if !(eltype(p) <: Float64)
                 for (i, r) in parameter_slots
-                    push!(fields, (fs.slots[i].name, r))
+                    push!(fields, (fs.slots[i].name, view(p, r)))
                 end
                 parameter_slots = ()
             end
             fs = fill_array_inputs(d.array_inputs, fs, p; parameter_slots)
         end
+        # Directions in forcing records (spec/adjoint.md §7.1, D283): the
+        # data-fed buffers they move enter as a gridded field's do.
+        fs === nothing || forcing_tangent_fields!(fields, fs, t, promote_type(eltype(u), eltype(p)))
         remap === nothing && return evaluate_generic(f, d, u, p, t, fs, shifts; fields)
         return evaluate_generic(du -> f(du[remap]), d, u, p, t, fs, shifts; fields)
     end
@@ -1310,8 +1313,8 @@ function _evaluate_fields_as_states(f, d::PlanDocument, u, p, t, fun!, fpnames, 
     for (slot, at, n) in shifts, c in 0:(n - 1)
         U[L.slot[slot + c]] = T(primal(get(p, at + c, 0.0)))
     end
-    for (x, r) in fields
-        U[L.fields[x]] .= view(p, r)
+    for (x, v) in fields
+        U[L.fields[x]] .= v
     end
     P = isempty(fpnames) ? nothing : NamedTuple{Tuple(fpnames)}(Tuple(T(p[k]) for k in fpidx))
     du = zeros(T, L.n)
@@ -1633,6 +1636,9 @@ struct PlannedOperator{R <: PlanDocument, J <: Union{Nothing, PlanDocument, Defe
     # The points by row, `(row, index in points)` ascending, built at first
     # use: a solve's `G_z` visits only the points in its unknowns' rows.
     by_row::DeferredBuild{Vector{Tuple{Int, Int}}}
+    # The forcing products by kind (`vjp_forcing`, `hess_forcing`,
+    # `ft_vjp_forcing`; spec/plan.md §6.6, D283), those the plan gives.
+    fprod::Dict{String, Any}
 end
 
 # Callers inspecting the public Jacobian document get the same PlanDocument
@@ -3274,9 +3280,13 @@ function plan_problem(
         hv = Dict{String, HvpProduct}(
             k => hvp_product(n, k, entry, L, pnames, doc) for k in ("hess_u", "hess_p", "ft_vjp_u", "ft_vjp_p") if haskey(entry, k)
         )
+        # D283: its forcing products.
+        fp = Dict{String, Any}(
+            k => forcing_product(n, k, entry, L, pnames, doc) for k in values(FORCING_KINDS) if haskey(entry, k)
+        )
         op = planned_operator(
             n, entry, L, r, j, tdoc, sw; nparams = length(pnames),
-            docjson = column ? rhsjson : nothing, held, unlocated, shapes, vjp = vj, hvp = hv, restricted
+            docjson = column ? rhsjson : nothing, held, unlocated, shapes, vjp = vj, hvp = hv, restricted, fprod = fp
         )
         held === nothing || (held.initial = held_values(held, u0, p, tspan[1]))
         if haskey(plan["operators"][n], "forcing") || (held !== nothing && held.forcing !== nothing)
@@ -3773,7 +3783,7 @@ _with_forcing(op::PlannedOperator, F) = PlannedOperator(
     op.name, op.writes, op.structure, op.depends_on_t, op.linear_in_u, op.rhs, getfield(op, :jac), op.points, op.cache,
     op.layout, op.blockable, F, EpochSetRef(), EpochSetRef(), op.bandpts, op.time, op.time_points, op.time_rows, EpochSetRef(),
     op.class, op.column, op.sw, op.nparams, op.held, op.unlocated, op.cellblock, op.vjp, EpochSetRef(), op.hvp,
-    op.unscattered_reads, op.restricted_jacobian, op.block_order, op.by_row
+    op.unscattered_reads, op.restricted_jacobian, op.block_order, op.by_row, op.fprod
 )
 
 """
@@ -3871,7 +3881,7 @@ end
 function planned_operator(
         name, entry, L::DofLayout, r::PlanDocument, j::Union{Nothing, PlanDocument, DeferredBuild{PlanDocument}}, time = nothing, sw = nothing;
         nparams::Int, docjson = nothing, held = nothing, unlocated = false, shapes = nothing,
-        vjp = nothing, hvp = Dict{String, HvpProduct}(), restricted = false
+        vjp = nothing, hvp = Dict{String, HvpProduct}(), restricted = false, fprod = Dict{String, Any}()
     )
     st = entry["structure"]
     column = nothing
@@ -3944,7 +3954,7 @@ function planned_operator(
         BandCache(), L, _blockable(entry), nothing, EpochSetRef(), EpochSetRef(),
         bandpts, time, tpoints, trows, EpochSetRef(), String(get(entry["locality"], "class", "")), column, sw,
         nparams, held, unlocated, cellblock, vjp, EpochSetRef(), hvp, unscattered, restricted, _block_order(entry),
-        DeferredBuild{Vector{Tuple{Int, Int}}}(() -> points_by_row(points))
+        DeferredBuild{Vector{Tuple{Int, Int}}}(() -> points_by_row(points)), fprod
     )
 end
 
@@ -4072,7 +4082,18 @@ function build_plan_run(
     adjoint === nothing || (config["adjoint"] = adjoint)
     haskey(plan, "backend") && (config["backend"] = plan["backend"])  # run-config §7.5, D202
     output = planned_output(plan, pp.layout, prob.tspan)
-    return build_run(config; tspan = prob.tspan, saveat, prob, partition = get(plan, "partition", nothing), threads, whole_state, planned_output = output), pp
+    run = build_run(config; tspan = prob.tspan, saveat, prob, partition = get(plan, "partition", nothing), threads, whole_state, planned_output = output)
+    # The forcing gradients' stores (spec/run-config.md §7.2, D283): an
+    # existing one is refused here.
+    go = get(plan, "gradient_output", nothing)
+    if go !== nothing && !isempty(run.wrt_forcing)
+        for st in values(go["stores"])
+            path = joinpath(String(go["path"]), String(st["path"]))
+            ispath(path) && throw(ConfigError("forcing gradient store $path exists (spec/run-config.md §7.2)"))
+        end
+        run.gradient_output = go
+    end
+    return run, pp
 end
 
 """

@@ -1,0 +1,220 @@
+# M4: gradients with respect to forcing data (spec/adjoint.md §6.3, D283):
+# per provider record, on the data's own grid, in memory or written to Zarr
+# stores (spec/run-config.md §7.2). Each case checks the whole-run dot
+# product with directions in the records (§7.1): the frozen-tape tangent,
+# which dual numbers give through the planned documents with each matched
+# parameter's buffer a state of the document (D279), against
+# ū₀·δu + p̄·δp + Σ F̄·δF.
+
+using EarthSciIntegrator: plan, write_plan, build_plan_run, forward!, gradient, replay, functional_value
+import EarthSciIO
+
+@isdefined(REPO) || include("paths.jl")
+@isdefined(M2_PLANS) || (const M2_PLANS = joinpath(get(ENV, "EARTHSCIINTEGRATOR_RESULTS", joinpath(@__DIR__, "results")), "m2-plans"))
+if !@isdefined(direction)
+    direction(rng, x) = [randn(rng) * (iszero(v) ? 1.0 : abs(v)) for v in x]
+    dual(x, dx) = [ForwardDiff.Dual{:tangent}(a, b) for (a, b) in zip(x, dx)]
+end
+# The data cases' helpers (m2_data.jl), when it has not run.
+if !@isdefined(plan_data_case)
+    function plan_data_case(id, rc, tspan)
+        mkpath(joinpath(M2_PLANS, "m2"))
+        isdir(joinpath(M2_PLANS, "toys")) || cp(joinpath(REPO, "tests", "conformance", "toys"), joinpath(M2_PLANS, "toys"))
+        cfg = joinpath(M2_PLANS, "m2", "$id.json")
+        write(cfg, JSON.json(rc))
+        dir = joinpath(M2_PLANS, id)
+        write_plan(plan(cfg; tspan), dir)
+        return dir
+    end
+    decay_config(model) = Dict(
+        "esm_integrator" => "0.1.0", "model" => "../toys/$model",
+        "operators" => Dict("decay" => Dict("select" => Dict("components" => "Decay"))),
+        "schedule" => Dict("leaf" => "decay", "alg" => "Tsit5", "control" => Dict("reltol" => 1.0e-8, "abstol" => 1.0e-12, "dt_scope" => "global")),
+        "step" => Dict("dt" => 14400, "hit" => ["forcing_refresh", "output"])
+    )
+    function write_toy(name, doc)
+        isdir(joinpath(M2_PLANS, "toys")) || cp(joinpath(REPO, "tests", "conformance", "toys"), joinpath(M2_PLANS, "toys"))
+        write(joinpath(M2_PLANS, "toys", name), JSON.json(doc))
+        return name
+    end
+    toy_doc(name) = JSON.parsefile(joinpath(REPO, "tests", "conformance", "toys", name))
+end
+@isdefined(M4_RESEACT_TSPAN) || (const M4_RESEACT_TSPAN = (82500.0, 83400.0))
+
+"""Plan `rc` (a Dict) as case `id`, beside the copied toys, and build its run with the run config's adjoint."""
+function forcing_case(id, rc, tspan)
+    dir = plan_data_case(id, rc, tspan)
+    adj = Dict{String, Any}(k => v for (k, v) in rc["adjoint"] if k != "output")
+    run, pp = build_plan_run(dir; adjoint = adj)
+    forward!(run)
+    @test run.retcode == "Success"
+    return run, pp, dir
+end
+
+"""
+The whole-run dot-product mismatch (spec/adjoint.md §7.1) with random
+directions in u₀, the parameters of `wrt` and the records `F̄` holds.
+"""
+function forcing_dot_mismatch(id, run, grad)
+    rng = Random.MersenneTwister(hash(id))
+    _, ū0, p̄, F̄ = grad
+    F = EarthSciIntegrator.problem_forcing(run.prob)
+    δu = run.wrt_u0 ? direction(rng, run.u0) : zeros(length(run.u0))
+    δp = zeros(length(run.p))
+    δp[run.wrt_p] .= direction(rng, run.p[run.wrt_p])
+    δF = Dict{String, Dict{Float64, Vector{Float64}}}()
+    rhs = dot(ū0, δu) + dot(p̄[run.wrt_p], δp[run.wrt_p])
+    scale = sum(abs, ū0 .* δu) + sum(abs, p̄[run.wrt_p] .* δp[run.wrt_p])
+    for n in sort!(collect(keys(F̄)))
+        δF[n] = Dict{Float64, Vector{Float64}}()
+        for (a, v) in F̄[n]
+            d = randn(rng, length(v))
+            δF[n][isnan(a) ? EarthSciIntegrator.CONST_RECORD : a] = d
+            rhs += dot(v, d)
+            scale += sum(abs, v .* d)
+        end
+    end
+    J = EarthSciIntegrator.with_forcing_tangent(F, δF) do
+        functional_value(run, replay(run, dual(run.u0, δu), dual(run.p, δp))...)
+    end
+    δJ = ForwardDiff.partials(J)[1]
+    return abs(δJ - rhs) / max(abs(δJ), scale, floatmin())
+end
+
+"""The forcing gradients of the stores under `root` (spec/run-config.md §7.2), as `F̄` holds them."""
+function read_gradient_stores(root, go, F)
+    out = Dict{String, Vector{Tuple{Float64, Vector{Float64}}}}()
+    for st in values(go["stores"])
+        path = joinpath(root, st["path"])
+        m = EarthSciIO.read_output_manifest(path)
+        entries = m["records"]["entries"]
+        @test all(e -> e["committed"], entries)
+        times = Float64[e["t"] for e in entries]
+        @test issorted(times)
+        @test m["time_mode"]["kind"] == "indexed"
+        for v in m["vars"]
+            @test v["attrs"]["absent_record_fill"] == "NaN" && haskey(v["attrs"], "per_unit_of") && haskey(v["attrs"], "records_per_sample")
+        end
+        for n in st["parameters"]
+            node = EarthSciIntegrator.stream_node(n)
+            if !(n in F.discrete)
+                out[n] = [(NaN, vec(EarthSciIO.read_static(path, node)))]
+                continue
+            end
+            recs = Tuple{Float64, Vector{Float64}}[]
+            for (i, t) in enumerate(times)
+                v = vec(EarthSciIO.read_record(path, node, i - 1))
+                all(isnan, v) || push!(recs, (t, v))
+            end
+            out[n] = recs
+        end
+    end
+    return out
+end
+
+same_bits(a, b) = length(a) == length(b) && all(((x, y),) -> isequal(x[1], y[1]) && reinterpret(UInt64, x[2]) == reinterpret(UInt64, y[2]), zip(a, b))
+
+const FORCING_TSPAN = [81000, 91800]   # 22:30 to 01:30: records partly used at both ends
+
+@testset "M4: forcing gradients" begin
+    adjoint_decay(wrt) = Dict{String, Any}("functional" => Dict("sum" => "Decay.u", "over" => "final"), "wrt" => wrt)
+    function decay_rc(model, alg; wrt = ["u0", "forcing:Decay.*"], output = nothing)
+        rc = decay_config(model)
+        rc["schedule"]["alg"] = alg
+        rc["step"]["dt"] = 3600
+        rc["adjoint"] = adjoint_decay(wrt)
+        output === nothing || (rc["adjoint"]["output"] = Dict("path" => output))
+        return rc
+    end
+
+    @testset "two-record blend, $alg" for alg in ("Tsit5", "Rosenbrock23", "TRBDF2")
+        run, pp, _ = forcing_case("forcing.decay.$alg", decay_rc("data_decay.esm", alg), FORCING_TSPAN)
+        grad = gradient(run)
+        @test length(grad) == 4
+        F̄ = grad[4]
+        @test sort(collect(keys(F̄))) == ["Decay.F_k", "Decay.s"]
+        # Each hour from 22:00 (before t₀) to 02:00 (after t_f); the scale's one record.
+        @test first.(F̄["Decay.F_k"]) == [79200.0, 82800.0, 86400.0, 90000.0, 93600.0]
+        @test all(r -> length(r[2]) == 3, F̄["Decay.F_k"])
+        @test length(F̄["Decay.s"]) == 1 && isnan(F̄["Decay.s"][1][1])
+        # u' = -s F u: every record lowers J.
+        @test all(r -> all(<(0), r[2]), F̄["Decay.F_k"])
+        r = forcing_dot_mismatch("forcing.decay.$alg", run, grad)
+        @test r <= 1.0e-11
+    end
+
+    @testset "one-record field: monthly emissions after a unit conversion" begin
+        rc = Dict(
+            "esm_integrator" => "0.1.0", "model" => "../toys/data_monthly.esm",
+            "operators" => Dict("emis" => Dict("select" => Dict("components" => "Emis"))),
+            "schedule" => Dict("leaf" => "emis", "alg" => "Tsit5", "control" => Dict("reltol" => 1.0e-8, "abstol" => 1.0e-12, "dt_scope" => "global")),
+            "step" => Dict("dt" => 4320000, "hit" => ["forcing_refresh", "output"]),
+            "adjoint" => Dict("functional" => Dict("sum" => "Emis.c", "over" => "final"), "wrt" => ["u0", "forcing:*"])
+        )
+        tspan = [1641600, 5961600]
+        run, pp, _ = forcing_case("forcing.monthly", rc, tspan)
+        _, ū0, _, F̄ = gradient(run)
+        @test ū0 ≈ ones(3)
+        (n, recs), = collect(F̄)
+        # c' = E: J = Σc(t_f) gains, per unit of each month's E (as the model
+        # receives it, after the conversion), the seconds the run spends in
+        # that month: 20 January – 1 February, February 2016, 1 – 11 March.
+        @test first.(recs) == [0.0, 2678400.0, 5184000.0]
+        for ((_, v), dt) in zip(recs, (2678400.0 - 1641600.0, 5184000.0 - 2678400.0, 5961600.0 - 5184000.0))
+            @test v ≈ fill(dt, 3) rtol = 1.0e-12
+        end
+        @test forcing_dot_mismatch("forcing.monthly", run, (0.0, ū0, Float64[], F̄)) <= 1.0e-12
+    end
+
+    @testset "inputs with different cadences, written to Zarr stores" begin
+        doc = toy_doc("data_decay.esm")
+        scale = deepcopy(doc["data_sources"]["Rate"])
+        scale["temporal"]["frequency"] = "PT2H"
+        scale["temporal"]["records_per_file"] = 12
+        doc["data_sources"]["Scale"] = scale
+        doc["models"]["Decay"]["variables"]["s"]["update"]["from"]["file_variable"] = "K"
+        model = write_toy("data_decay_forcing_cadences.esm", doc)
+        out = joinpath(M2_PLANS, "forcing.cadences.grads")
+        rm(out; force = true, recursive = true)
+        run, pp, dir = forcing_case("forcing.cadences", decay_rc(model, "Tsit5"; output = out), FORCING_TSPAN)
+        go = JSON.parsefile(joinpath(dir, "plan.json"))["gradient_output"]
+        @test sort(collect(keys(go["stores"]))) == ["Rate", "Scale"]
+        @test run.gradient_output !== nothing
+        g = gradient(run)
+        @test isempty(g[4])
+        F = EarthSciIntegrator.problem_forcing(run.prob)
+        files = read_gradient_stores(go["path"], go, F)
+        # The same run's gradients in memory, bit for bit.
+        run.gradient_output = nothing
+        grad = gradient(run)
+        F̄ = grad[4]
+        @test first.(F̄["Decay.s"]) == [79200.0, 86400.0, 93600.0]
+        for n in keys(F̄)
+            @test same_bits(files[n], F̄[n])
+        end
+        @test forcing_dot_mismatch("forcing.cadences", run, grad) <= 1.0e-11
+        # An existing store is refused when the run is built.
+        adj = Dict{String, Any}(k => v for (k, v) in JSON.parsefile(joinpath(M2_PLANS, "m2", "forcing.cadences.json"))["adjoint"] if k != "output")
+        @test_throws ConfigError build_plan_run(dir; adjoint = adj)
+    end
+
+    @testset "reseact_mini, $fx" for fx in ("adjoint_forcing", "adjoint_forcing_rosenbrock")
+        fxd = joinpath(PFIX, "reseact_mini")
+        rc = JSON.parsefile(joinpath(fxd, "$fx.run.json"))
+        rc["model"] = normpath(joinpath(fxd, rc["model"]))
+        dir = mktempdir()
+        cfg = joinpath(dir, "$fx.run.json")
+        write(cfg, JSON.json(rc))
+        pd = joinpath(dir, "plan")
+        write_plan(plan(cfg; tspan = M4_RESEACT_TSPAN), pd)
+        run, pp = build_plan_run(pd; adjoint = rc["adjoint"])
+        forward!(run)
+        @test run.retcode == "Success"
+        grad = gradient(run)
+        F̄ = grad[4]
+        @test collect(keys(F̄)) == ["Mini.TS"]
+        @test first.(F̄["Mini.TS"]) == [79200.0, 82800.0, 86400.0]
+        @test all(r -> length(r[2]) == 24, F̄["Mini.TS"])
+        @test forcing_dot_mismatch("m4.reseact_mini.$fx", run, grad) <= 1.0e-11
+    end
+end
