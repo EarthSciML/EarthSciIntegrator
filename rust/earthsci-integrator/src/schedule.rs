@@ -7,7 +7,7 @@
 
 use crate::algebraic::{
     run_solve, run_solve_with_entries, DaeSpec, InPlace, OutputPool, Recover, Residual,
-    SolveMethod, SolveSpec, SolveState,
+    ScaleInputs, SolveMethod, SolveResidual, SolveSpec, SolveState,
 };
 use crate::config::{increment_element, parse_duration, Control, LeafNode, Node, RunConfig};
 use crate::forcing::TrialHoldScope;
@@ -914,6 +914,8 @@ pub struct Schedule<T: Scalar> {
     restrict: Option<Arc<BTreeSet<usize>>>,
     // Build-time interning of projected patterns across subcycle groups.
     static_patterns: StaticBlockPatterns,
+    // Shared scale sources while building the groups.
+    scale_inputs: ScaleInputs,
     /// The plan's handed-on observeds' spans (spec/plan.md §6.14, D262).
     pub(crate) handed: crate::handed::HandedSchedule,
 }
@@ -978,6 +980,7 @@ impl<T: Scalar> Schedule<T> {
             group_min_lockstep: std::sync::atomic::AtomicUsize::new(DEFAULT_MIN_LOCKSTEP_LANES),
             restrict: None,
             static_patterns: BTreeMap::new(),
+            scale_inputs: ScaleInputs::default(),
             handed: Default::default(),
         };
         if needs.adjoint {
@@ -992,6 +995,7 @@ impl<T: Scalar> Schedule<T> {
         let root = s.build_node(node, "root", pb, needs, false, &hold_first)?;
         s.root = root;
         s.static_patterns.clear();
+        s.scale_inputs = ScaleInputs::default();
         let mut ids = std::collections::HashSet::new();
         check_ids(&s.root, &mut ids)?;
         // §6.14 (D262): the spans, by the ids of their sequences' children.
@@ -1156,7 +1160,16 @@ impl<T: Scalar> Schedule<T> {
                     ));
                 }
                 let ops = vec![op];
-                let entries = crate::algebraic::SolveEntries::new(ops.len());
+                let mut entries = crate::algebraic::SolveEntries::new(ops.len());
+                if self.restrict.is_some() && !method.scale.is_empty() {
+                    entries.resolve_scales(
+                        &mut self.scale_inputs,
+                        &info,
+                        &method,
+                        &pb.param_names,
+                        &id,
+                    );
+                }
                 // D217: a pointwise solve outside a subcycle's group may be
                 // evaluated on threads, a part of its cells each.
                 let team = self
@@ -5401,7 +5414,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                     let r = Residual {
                         ops: &d.ops,
                         dofs: &d.info.dofs,
-                        u: (&uf).into(),
+                        u: &uf,
                         t: t0,
                         team: None,
                     };
@@ -5669,7 +5682,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                             let r = Residual {
                                 ops: &s.ops,
                                 dofs: &s.info.dofs,
-                                u: (&uf).into(),
+                                u: &uf,
                                 t: t0,
                                 team: None,
                             };
@@ -5717,7 +5730,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                         // In a group the solve works on the model state
                         // itself, so that a cell's solve costs the same
                         // whatever the size of the domain.
-                        let in_place = T::NAME == "f64" && crate::planned::in_cell_scope();
+                        let in_place = crate::planned::in_cell_scope();
                         let uf: Vec<f64> = if in_place {
                             Vec::new()
                         } else {
@@ -5726,7 +5739,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                         let in_place = in_place.then(|| {
                             InPlace::new(&mut *u, &s.info.dofs, &self.sched.solve_outputs)
                         });
-                        let r = Residual {
+                        let r = SolveResidual {
                             ops: &s.ops,
                             dofs: &s.info.dofs,
                             u: match &in_place {

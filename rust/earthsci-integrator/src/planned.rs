@@ -6641,7 +6641,7 @@ pub(crate) struct PlannedFrozen {
     fdofs: Vec<Vec<usize>>,
     fslots: Vec<Vec<usize>>,
     /// The frozen Jacobian's band points among the unknowns: (output slot,
-    /// row position, column position).
+    /// row position, column position), sorted by row.
     points: Vec<(usize, usize, usize)>,
     /// When the document also gives the residual (the plan entry's
     /// `frozen_gives_residual`, spec/plan.md §6.5, D245): each model DOF's
@@ -6952,6 +6952,8 @@ impl PlannedFrozen {
                 ),
             ));
         }
+        // Preserve the accumulation order of bands that contribute to the same entry.
+        points.sort_by_key(|&(_, row, _)| row);
         Ok(PlannedFrozen {
             names,
             resid,
@@ -7566,24 +7568,7 @@ impl crate::algebraic::RelaxCells for PlannedRelaxCells {
     }
 
     fn residual(&self, x: &[f64], p: &[f64], t: f64, cells: &[usize], g: &mut [f64]) {
-        let flat = self.listed(cells);
-        let done = self.resid.eval(
-            |j| x[j],
-            p,
-            t,
-            &flat,
-            |du| {
-                for i in self.unknowns_on(cells) {
-                    // As the residual operator accumulates its rows.
-                    g[i] = 0.0 + du[self.r_off[i]];
-                }
-            },
-        );
-        if done.is_err() {
-            for i in self.unknowns_on(cells) {
-                g[i] = f64::NAN;
-            }
-        }
+        self.residual_by(&|j| x[j], p, t, cells, g);
     }
 
     fn frozen(
@@ -7595,11 +7580,25 @@ impl crate::algebraic::RelaxCells for PlannedRelaxCells {
         vals: &mut [Vec<f64>],
         held: Option<&crate::algebraic::HeldElements>,
     ) -> Result<(), String> {
-        let flat = self.listed(cells);
-        let read = |j| read_frozen_state(&self.fromf, j, |i| x[i]);
-        self.frozen.eval(read, p, t, &flat, |du| {
-            self.write_frozen(du, cells, vals, held)
-        })
+        self.frozen_by(&|j| x[j], p, t, cells, vals, held)
+    }
+
+    fn eval_cells_by(
+        &self,
+        x: &dyn Fn(usize) -> f64,
+        rounded: &dyn Fn(usize) -> f64,
+        p: &[f64],
+        t: f64,
+        cells: &[usize],
+        g: Option<&mut [f64]>,
+        vals: &mut [Vec<f64>],
+        held: Option<&crate::algebraic::HeldElements>,
+    ) -> Option<Result<(), String>> {
+        Some(self.frozen_by(x, p, t, cells, vals, held).map(|()| {
+            if let Some(g) = g {
+                self.residual_by(rounded, p, t, cells, g);
+            }
+        }))
     }
 
     fn gives_residual(&self) -> bool {
@@ -7638,6 +7637,44 @@ impl crate::algebraic::RelaxCells for PlannedRelaxCells {
 }
 
 impl PlannedRelaxCells {
+    fn residual_by(
+        &self,
+        x: &dyn Fn(usize) -> f64,
+        p: &[f64],
+        t: f64,
+        cells: &[usize],
+        g: &mut [f64],
+    ) {
+        let flat = self.listed(cells);
+        let done = self.resid.eval(x, p, t, &flat, |du| {
+            for i in self.unknowns_on(cells) {
+                // As the residual operator accumulates its rows.
+                g[i] = 0.0 + du[self.r_off[i]];
+            }
+        });
+        if done.is_err() {
+            for i in self.unknowns_on(cells) {
+                g[i] = f64::NAN;
+            }
+        }
+    }
+
+    fn frozen_by(
+        &self,
+        x: &dyn Fn(usize) -> f64,
+        p: &[f64],
+        t: f64,
+        cells: &[usize],
+        vals: &mut [Vec<f64>],
+        held: Option<&crate::algebraic::HeldElements>,
+    ) -> Result<(), String> {
+        let flat = self.listed(cells);
+        let read = |j| read_frozen_state(&self.fromf, j, x);
+        self.frozen.eval(read, p, t, &flat, |du| {
+            self.write_frozen(du, cells, vals, held)
+        })
+    }
+
     /// The frozen observeds from the frozen residual document's output
     /// `du`, into `vals`, held at `held`, at each element on the cells
     /// `cells`. An element not held is one no solve here reads.
@@ -7894,6 +7931,61 @@ impl crate::algebraic::FrozenEval for PlannedFrozen {
         };
         Ok(PlannedRelaxCells::new(op, self, dofs, names, elems, sets)?
             .map(|c| Arc::new(c) as Arc<dyn crate::algebraic::RelaxCells>))
+    }
+
+    fn select_jacobian(
+        &self,
+        positions: &[usize],
+        new_of: &[Option<usize>],
+    ) -> Option<Vec<(usize, usize, usize)>> {
+        self.jac.as_ref()?;
+        Some(
+            positions
+                .iter()
+                .enumerate()
+                .flat_map(|(row, &old)| {
+                    let start = self.points.partition_point(|&(_, r, _)| r < old);
+                    self.points[start..]
+                        .iter()
+                        .take_while(move |&&(_, r, _)| r == old)
+                        .filter_map(move |&(s, _, c)| Some((s, row, new_of[c]?)))
+                })
+                .collect(),
+        )
+    }
+
+    fn jacobian_at_cells(&self) -> bool {
+        self.jac.as_ref().is_some_and(Document::plain_at_cells)
+    }
+
+    fn jacobian_selected(
+        &self,
+        x: &dyn Fn(usize) -> f64,
+        held: &crate::algebraic::HeldElements,
+        frozen: &[Vec<f64>],
+        p: &[f64],
+        t: f64,
+        points: &[(usize, usize, usize)],
+    ) -> Result<crate::algebraic::Entries, String> {
+        let jac = self.jac.as_ref().ok_or("no frozen Jacobian document")?;
+        let held_dofs: HashMap<_, _> = held
+            .elements
+            .iter()
+            .zip(&self.fdofs)
+            .zip(frozen)
+            .flat_map(|((es, ds), vals)| es.iter().zip(vals).map(|(&e, &v)| (ds[e], v)))
+            .collect();
+        let read = |j| match self.fromf[j] {
+            usize::MAX => held_dofs.get(&j).copied().unwrap_or(0.0),
+            i => x(i),
+        };
+        jac.eval_by(read, self.nf, &self.scratch, p, t, |du| {
+            let mut a = crate::algebraic::Entries::new();
+            for &(s, r, c) in points {
+                *a.entry((r, c)).or_insert(0.0) += du[s];
+            }
+            a
+        })
     }
 
     fn jacobian(&self, x: &[f64], p: &[f64], t: f64) -> Result<crate::algebraic::Entries, String> {
@@ -9261,6 +9353,36 @@ mod tests {
             });
         }
         assert!(PARAMS.with(|c| c.borrow().sets.is_empty()));
+    }
+
+    #[test]
+    fn scoped_forcing_sets_use_bound_parameters_only_when_read() {
+        let prog = array_forcing_program(true);
+        let timeline = ForcingTimeline::empty(0.0);
+        timeline.register(&prog);
+        let names = ["dt", "M.a[1]", "M.a[2]"].map(str::to_owned);
+        let inputs = ArrayInputs::new(prog.program(), &names, None, timeline.array_versions());
+        let p = [0.0, 1.0, 2.0];
+        let base = timeline.at(0.0);
+        let _scope = ParamScope::enter(&p);
+        let initial = inputs.forcing_set(&prog, base, &p).unwrap();
+        assert_eq!(initial.buffer(0), [1.0, 2.0]);
+
+        // Force any path that misses the scope to build a fresh set.
+        *inputs.cache.lock().unwrap() = None;
+        let mut unrelated = BoundParams::new(&p, [0].into_iter());
+        unrelated[0] = 0.5;
+        let reused = inputs.forcing_set(&prog, base, &unrelated).unwrap();
+        assert_eq!(reused.epoch(), initial.epoch());
+
+        let mut bound = BoundParams::new(&p, [1].into_iter());
+        bound[1] = 3.0;
+        let updated = inputs.forcing_set(&prog, base, &bound).unwrap();
+        assert_eq!(updated.buffer(0), [3.0, 2.0]);
+        assert_ne!(updated.epoch(), initial.epoch());
+        let original = inputs.forcing_set(&prog, base, &p).unwrap();
+        assert_eq!(original.epoch(), initial.epoch());
+        assert_eq!(original.buffer(0), [1.0, 2.0]);
     }
 
     /// A host that names its run-time array parameters sets them through

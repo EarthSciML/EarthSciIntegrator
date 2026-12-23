@@ -112,7 +112,7 @@ fn public_residual_literal_matches_scheduled_solve() {
     let r = Residual {
         ops: &solve.ops,
         dofs: &solve.info.dofs,
-        u: (&u).into(),
+        u: &u,
         t: spec.tspan.0,
         team: None,
     };
@@ -885,7 +885,7 @@ fn line_search_reuses_the_minimum_after_a_rejected_breakpoint() {
     let r = Residual {
         ops: &ops,
         dofs: &info.dofs,
-        u: (&u[..]).into(),
+        u: &u[..],
         t: 0.0,
         team: None,
     };
@@ -998,7 +998,7 @@ fn ptc_dt_min_crosses_a_plateau() {
     let residual = Residual {
         ops: &solve.ops,
         dofs: &solve.info.dofs,
-        u: (&u0).into(),
+        u: &u0,
         t: 0.0,
         team: None,
     };
@@ -1207,7 +1207,7 @@ fn relax_at_cells_and_whole(spec: &RunSpec<f64>) -> (Vec<f64>, usize, bool) {
     let r = Residual {
         ops: &s.ops,
         dofs: &s.info.dofs,
-        u: (&u0).into(),
+        u: &u0,
         t: 0.0,
         team: None,
     };
@@ -1572,7 +1572,7 @@ fn solve_adjoint_toys() {
         let r = Residual {
             ops: &s.ops,
             dofs: &s.info.dofs,
-            u: (&u0).into(),
+            u: &u0,
             t: *t,
             team: None,
         };
@@ -1693,7 +1693,7 @@ fn dae_adjoint_robertson() {
         let r = Residual {
             ops: &d.ops,
             dofs: &d.info.dofs,
-            u: (&u0).into(),
+            u: &u0,
             t: 0.0,
             team: None,
         };
@@ -1875,7 +1875,7 @@ fn counted_solve(
     let r = Residual {
         ops: &s.ops,
         dofs: &s.info.dofs,
-        u: (&u0).into(),
+        u: &u0,
         t: 0.0,
         team: None,
     };
@@ -2141,7 +2141,7 @@ fn section_blocks_converge_on_their_own() {
             let r = Residual {
                 ops: &s.ops,
                 dofs: &s.info.dofs,
-                u: (&u0).into(),
+                u: &u0,
                 t: 0.0,
                 team: None,
             };

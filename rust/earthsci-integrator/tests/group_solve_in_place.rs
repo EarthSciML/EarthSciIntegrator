@@ -12,6 +12,7 @@ use earthsci_integrator::planned::load_plan;
 use earthsci_integrator::profile;
 use earthsci_integrator::schedule::RunSpec;
 use earthsci_integrator::tape::TapeRecord;
+use earthsci_integrator::Scalar;
 use earthsci_integrator_planner::astdiff::AstDiffBands;
 use earthsci_integrator_planner::{plan, Options};
 use serde_json::{json, Value};
@@ -19,12 +20,12 @@ use std::path::Path;
 
 /// The solve of the fixture's run config `case` in a grouped subcycle, one
 /// cell per group, with its method changed by `change`.
-fn grouped(
+fn grouped<T: Scalar>(
     name: &str,
     (fixture, case): (&str, &str),
     shape: impl FnOnce(&mut Value),
     change: impl FnOnce(&mut Value),
-) -> RunSpec<f64> {
+) -> RunSpec<T> {
     let from = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/conformance/plans/fixtures")
         .join(fixture);
@@ -33,13 +34,15 @@ fn grouped(
         .join(name);
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let mut model: Value =
-        serde_json::from_slice(&std::fs::read(from.join("model.esm")).unwrap()).unwrap();
-    shape(&mut model);
-    std::fs::write(dir.join("model.esm"), serde_json::to_vec(&model).unwrap()).unwrap();
     let mut rc: Value =
         serde_json::from_slice(&std::fs::read(from.join(format!("{case}.run.json"))).unwrap())
             .unwrap();
+    let mut model: Value =
+        serde_json::from_slice(&std::fs::read(from.join(rc["model"].as_str().unwrap())).unwrap())
+            .unwrap();
+    shape(&mut model);
+    rc["model"] = json!("model.esm");
+    std::fs::write(dir.join("model.esm"), serde_json::to_vec(&model).unwrap()).unwrap();
     rc["axes"] = json!({"horizontal": [], "vertical": "cell"});
     change(&mut rc["schedule"]["method"]);
     rc["schedule"] = json!({
@@ -53,8 +56,8 @@ fn grouped(
     plan(&path, &Options::default(), &AstDiffBands)
         .and_then(|p| p.write(&out))
         .unwrap();
-    let lp = load_plan::<f64>(&out).unwrap();
-    RunSpec::<f64>::with_problem(lp.problem, &lp.run_config, lp.tspan, None).unwrap()
+    let lp = load_plan::<T>(&out).unwrap();
+    RunSpec::<T>::with_problem(lp.problem, &lp.run_config, lp.tspan, None).unwrap()
 }
 
 const BINS: usize = 8;
@@ -131,9 +134,10 @@ fn bits(v: &[f64]) -> Vec<u64> {
 /// Runs `spec` and checks each group's record against the same group's solve
 /// over a copied state outside any cell scope, which evaluates the documents
 /// over the whole domain and holds every element.
-fn agrees_with_whole_domain_solves(spec: &RunSpec<f64>, recovered: &[&[&str]]) {
+fn agrees_with_whole_domain_solves<T: Scalar>(spec: &RunSpec<T>, recovered: &[&[&str]]) {
     let (u0, p) = (spec.u0(), &spec.problem.p);
     let run = spec.forward_with_history(&u0, p).unwrap();
+    let uf: Vec<_> = u0.iter().map(|x| x.to_f64()).collect();
     let records: Vec<_> = run
         .tape
         .records
@@ -157,10 +161,12 @@ fn agrees_with_whole_domain_solves(spec: &RunSpec<f64>, recovered: &[&[&str]]) {
         let r = Residual {
             ops: &s.ops,
             dofs: &s.info.dofs,
-            u: (&u0).into(),
+            u: &uf,
             t: 0.0,
             team: None,
         };
+        fn require_sync(_: &impl Sync) {}
+        require_sync(&r);
         let whole = run_solve(
             &r, &s.info, p, &s.pnames, &s.method, &s.initial, &s.initial, &s.id,
         )
@@ -188,12 +194,20 @@ fn agrees_with_whole_domain_solves(spec: &RunSpec<f64>, recovered: &[&[&str]]) {
     let threaded = spec.forward(&u0, p).unwrap();
     spec.set_threads(1);
     assert_eq!(run.outputs, threaded.outputs);
+
+    spec.set_lanes(4);
+    spec.set_lockstep_nodes(true);
+    spec.set_min_lockstep_lanes(2);
+    let lanes = spec.forward_with_history(&u0, p).unwrap();
+    spec.set_lanes(1);
+    spec.set_lockstep_nodes(false);
+    assert_eq!(run.outputs, lanes.outputs);
 }
 
 #[test]
 fn a_groups_solve_copies_nothing_the_length_of_the_domain() {
     let last = ("box_relax_last", "last");
-    let relax = grouped("relax", last, |_| {}, |_| {});
+    let relax = grouped::<f64>("relax", last, |_| {}, |_| {});
     // Two passes do not converge cells 1 and 3; the ladder goes back to the
     // initial values and then to the warm start, which the trial iterates
     // written into the state must not have changed.
@@ -204,14 +218,43 @@ fn a_groups_solve_copies_nothing_the_length_of_the_domain() {
             {"method": {"newton": {}, "maxiter": 50}}
         ]);
     };
-    let recovering = grouped("recover", last, |_| {}, recover);
+    let recovering = grouped::<f64>("recover", last, |_| {}, recover);
     // The shape of the aerosol column's solve: a pass after some bins have
     // stopped evaluates the others alone, into the values the group holds.
-    let bins = grouped("bins", ("box_relax_group", "grouped"), with_bins, |m| {
+    let bin_method = |m: &mut Value| {
         m["relax"]["group"] = json!(["cell", "bin"]);
         m["relax"]["last_pass"] = json!({"Salt.W": "Salt.w"});
         m["on_maxiter"] = json!("accept");
+    };
+    let bin_case = ("box_relax_group", "grouped");
+    let bins = grouped::<f64>("bins", bin_case, with_bins, bin_method);
+    let bins_f32 = grouped::<f32>("bins_f32", bin_case, with_bins, bin_method);
+    let stiff = grouped::<f64>(
+        "stiff",
+        ("toy_picard_roots", "underrelax_frozen"),
+        |_| {},
+        |m| {
+            m["scale"] = json!({"Picard.z": "Picard.c"});
+        },
+    );
+    let faces = grouped::<f64>(
+        "faces",
+        ("toy_picard_roots", "l1_by_face"),
+        |_| {},
+        |m| {
+            m["converged"]["tol"] = json!(0.145);
+        },
+    );
+    let run = faces
+        .forward_with_history(&faces.u0(), &faces.problem.p)
+        .unwrap();
+    let first = run.tape.records.iter().find_map(|r| match r {
+        TapeRecord::Solve { iterations, .. } => Some(*iterations),
+        _ => None,
     });
+    // The first cell starts with ν = [1, 1] and reaches [1.0625, 1.25].
+    // Its relative change across the two faces exceeds 0.145 on pass one.
+    assert_eq!(first, Some(2));
     for s in &bins.schedule.solves {
         let cells = s.info.relax_cells.as_ref().expect("evaluated at cells");
         assert_eq!(cells.0.n_cells(), BINS);
@@ -222,16 +265,18 @@ fn a_groups_solve_copies_nothing_the_length_of_the_domain() {
     agrees_with_whole_domain_solves(&recovering, &[ladder, &[], ladder]);
     agrees_with_whole_domain_solves(&bins, &[&[], &[]]);
 
-    for (name, spec) in [("relax", &relax), ("recover", &recovering), ("bins", &bins)] {
+    agrees_with_whole_domain_solves(&bins_f32, &[&[], &[]]);
+    agrees_with_whole_domain_solves(&stiff, &[&["underrelax_frozen"][..]; 4]);
+
+    let check = |name, run: &dyn Fn()| {
         profile::reset();
         profile::set_enabled(true);
-        let run = spec.forward(&spec.u0(), &spec.problem.p);
+        run();
         profile::set_enabled(false);
-        run.unwrap();
         let solves = profile::report()["solves"].as_array().map_or(0, Vec::len);
         assert!(solves > 0, "{name}: the profile saw the solves");
         assert_eq!(profile::domain_copies(), [], "{name}");
-        if name == "bins" {
+        if matches!(name, "bins" | "bins_f32") {
             let report = profile::report();
             let sum = |key: &str| -> u64 {
                 let solves = report["solves"].as_array().unwrap();
@@ -243,5 +288,21 @@ fn a_groups_solve_copies_nothing_the_length_of_the_domain() {
                 "some passes take fewer than all bins: {blocks} in {passes}"
             );
         }
+    };
+    for (name, spec) in [
+        ("relax", &relax),
+        ("recover", &recovering),
+        ("bins", &bins),
+        ("stiff", &stiff),
+        ("faces", &faces),
+    ] {
+        check(name, &|| {
+            spec.forward(&spec.u0(), &spec.problem.p).unwrap();
+        });
     }
+    check("bins_f32", &|| {
+        bins_f32
+            .forward(&bins_f32.u0(), &bins_f32.problem.p)
+            .unwrap();
+    });
 }
