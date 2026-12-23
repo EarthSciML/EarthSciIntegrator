@@ -4,24 +4,32 @@
 //! post-map parameter vector, pooled lanes, and a macro step that ends at a
 //! forcing refresh, whose last stages read the other forcing set. The
 //! counts are the process's, so this file holds one test.
+//! The RK4 case uses a Float32 model and field.
 //!
 //! The data are the monthly inventory files of the `data_monthly` toy
-//! (spec/toy-problems.md §4.5); the refresh is at 2016-02-01.
+//! (spec/toy-problems.md §4.5), read as two-record brackets so the
+//! first record changes at the refresh boundary on 2016-02-01.
 
 // These models read data, which needs EarthSciIO (the `esio` feature).
 #![cfg(feature = "esio")]
 
 use earthsci_integrator::forcing::DataOptions;
-use earthsci_integrator::planned::field_work::{counts, Counts};
+use earthsci_integrator::lanes::NODE_LANES_SERVED;
+use earthsci_integrator::planned::field_work::{counts, set_enabled, Counts};
 use earthsci_integrator::planned::load_plan_with;
 use earthsci_integrator::schedule::RunSpec;
+use earthsci_integrator::threads_started;
 use earthsci_integrator_planner::astdiff::AstDiffBands;
 use earthsci_integrator_planner::{plan, Options};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering::Relaxed;
 
 const DAY: f64 = 86400.0;
 const HOUR: f64 = 3600.0;
+const LEAF_STEP: f64 = HOUR / 2.0;
+// Keep the January-to-February change visible beside the bound value of e.
+const INVENTORY_SCALE: f64 = 1e12;
 
 fn inventory_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -31,7 +39,7 @@ fn inventory_dir() -> PathBuf {
 }
 
 /// `n` cells of `u_i' = -k u_i + s_i (e + E_1)`, with the field `s` and the
-/// monthly inventory's rate `E`; with `map`, a map sets `k` from `new_k`
+/// monthly inventory's first record `E`; with `map`, a map sets `k` from `new_k`
 /// first, so the group runs at a parameter vector of its own.
 fn model(n: usize, map: bool) -> Value {
     let ix = |v: &str, i: Value| json!({"op": "index", "args": [v, i]});
@@ -40,6 +48,7 @@ fn model(n: usize, map: bool) -> Value {
         "domain": {"temporal": {"reference_time": "2016-01-01T00:00:00Z"}},
         "index_sets": {
             "cell": {"kind": "interval", "size": n},
+            "rec": {"kind": "interval", "size": 2, "records": true},
             "x": {"kind": "interval", "size": 3},
         },
         "data_sources": {"Inventory": {
@@ -58,10 +67,10 @@ fn model(n: usize, map: bool) -> Value {
                 "e": {"type": "parameter", "units": "1/s", "default": 1e-5},
                 "s": {"type": "parameter", "units": "1", "shape": ["cell"], "default": 1.0},
                 "E": {
-                    "type": "parameter", "units": "1/s", "shape": ["x"], "default": 1e-11,
+                    "type": "parameter", "units": "1/s", "shape": ["rec", "x"], "default": 1e-11,
                     "update": {"kind": "data", "source": "Inventory", "from": {
                         "file_variable": "E_day",
-                        "unit_conversion": {"op": "/", "args": [1.0, 86400.0]},
+                        "unit_conversion": {"op": "/", "args": [INVENTORY_SCALE, DAY]},
                         "select": {"axes": [{"range": {"start": 1, "stop": 4}}]},
                     }},
                 },
@@ -73,11 +82,14 @@ fn model(n: usize, map: bool) -> Value {
                         "expr": {"op": "+", "args": [
                             {"op": "*", "args": [-1, "k", ix("u", json!("i"))]},
                             {"op": "*", "args": [ix("s", json!("i")),
-                                {"op": "+", "args": ["e", ix("E", json!(1))]}]},
+                                {"op": "+", "args": ["e", {"op": "index", "args": ["E", 1, 1]}]}]},
                         ]}},
             }],
         }},
     });
+    if !map {
+        doc["domain"]["element_type"] = json!("Float32");
+    }
     if map {
         let b = &mut doc["models"]["Box"];
         b["variables"]["new_k"] = json!({"type": "unknown", "units": "1/s"});
@@ -91,7 +103,7 @@ fn model(n: usize, map: bool) -> Value {
 
 /// A run of `n` cells, one group per cell, of the leaf `alg` with `e` bound
 /// to the leaf's step; with `map`, after a map that writes `k`. Two macro
-/// steps of an hour, the second ending at the refresh.
+/// steps of an hour with two substeps each, the second ending at the refresh.
 fn run(n: usize, alg: &str, map: bool) -> RunSpec<f64> {
     let name = format!("field_work_{n}_{alg}_{map}");
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("field_work");
@@ -99,7 +111,7 @@ fn run(n: usize, alg: &str, map: bool) -> RunSpec<f64> {
     let model_path = dir.join(format!("{name}.esm"));
     std::fs::write(&model_path, serde_json::to_vec(&model(n, map)).unwrap()).unwrap();
     let group = json!({
-        "group": ["cell"], "limits": [{"max": 1}], "resolution": "none",
+        "group": ["cell"], "limits": [{"max": LEAF_STEP}], "resolution": "none",
         "subcycle": {"leaf": "source", "alg": alg, "dt": "step", "bind_dt": {"Box.e": "leaf"}},
     });
     let mut operators = json!({"source": {"select": {"components": "Box"}}});
@@ -135,6 +147,16 @@ fn run(n: usize, alg: &str, map: bool) -> RunSpec<f64> {
     };
     let lp = load_plan_with::<f64>(&plan_dir, &data).unwrap();
     assert_eq!(lp.timeline.refresh_times(), [tspan.1]);
+    if !map {
+        assert!(lp.timeline.document_programs().iter().any(|prog| {
+            prog.program().precision().is_f32()
+                && prog
+                    .program()
+                    .forcing_slots()
+                    .iter()
+                    .any(|s| s.name == "Box.s")
+        }));
+    }
     assert_eq!(
         lp.problem
             .param_names
@@ -164,8 +186,50 @@ const THREADS: usize = 4;
 const LANES: usize = 4;
 const MACRO_STEPS: u64 = 2;
 
+fn field_value(cell: usize) -> f64 {
+    0.75 + (cell + 1) as f64 / 1000.0
+}
+
+fn reference(cell: usize, map: bool) -> f64 {
+    // make_data.py writes E(m, i) = 1e-6 * (m + i) per day.
+    // E[1, 1] reads file cell 2 of the bracket's first record.
+    let january = (INVENTORY_SCALE / DAY) * 3e-6;
+    let february = (INVENTORY_SCALE / DAY) * 4e-6;
+    let mut u = 1.0;
+    let mut k = 1e-4;
+    let s = if map {
+        field_value(cell)
+    } else {
+        f64::from(field_value(cell) as f32)
+    };
+    for step in 0..MACRO_STEPS {
+        if map {
+            k *= 0.5;
+        }
+        let rhs = |v, inventory| -k * v + s * (LEAF_STEP + inventory);
+        for substep in 0..2 {
+            let a = rhs(u, january);
+            if map {
+                u += LEAF_STEP * a;
+            } else {
+                let b = rhs(u + LEAF_STEP / 2.0 * a, january);
+                let c = rhs(u + LEAF_STEP / 2.0 * b, january);
+                let final_forcing = if step == MACRO_STEPS - 1 && substep == 1 {
+                    february
+                } else {
+                    january
+                };
+                let d = rhs(u + LEAF_STEP * c, final_forcing);
+                u += LEAF_STEP / 6.0 * (a + 2.0 * b + 2.0 * c + d);
+            }
+        }
+    }
+    u
+}
+
 #[test]
 fn field_work_does_not_grow_with_the_number_of_groups() {
+    set_enabled(true);
     let cases = [("RK4", false), ("ForwardEuler", true)];
     let modes = [Mode::Serial, Mode::Threads, Mode::Lockstep, Mode::Pooled];
     let sizes = [16, 64, 256];
@@ -182,6 +246,8 @@ fn field_work_does_not_grow_with_the_number_of_groups() {
                     Mode::Lockstep => {
                         spec.set_threads(THREADS);
                         spec.set_pooled_lanes(true);
+                        spec.set_min_lockstep_lanes(2);
+                        spec.set_lockstep_nodes(true);
                     }
                     Mode::Pooled => {
                         spec.set_threads(THREADS);
@@ -189,34 +255,43 @@ fn field_work_does_not_grow_with_the_number_of_groups() {
                         spec.set_min_lockstep_lanes(usize::MAX);
                     }
                 }
+                let mut p = spec.problem.p.clone();
+                let start = p.len() - n;
+                for (cell, value) in p[start..].iter_mut().enumerate() {
+                    *value = field_value(cell);
+                }
                 let before = counts();
-                let started = std::time::Instant::now();
-                let out = spec.forward(&spec.u0(), &spec.problem.p).unwrap();
-                let seconds = started.elapsed().as_secs_f64();
+                let node_lanes_before = NODE_LANES_SERVED.load(Relaxed);
+                let threads_before = threads_started();
+                let out = spec.forward(&spec.u0(), &p).unwrap();
                 let work = counts().since(before);
-                assert!(out.final_state().iter().all(|x| x.is_finite()));
-                // FNV-1a of the final state's bits, to compare runs.
-                let bits = out
-                    .final_state()
-                    .iter()
-                    .fold(0xcbf2_9ce4_8422_2325u64, |h, x| {
-                        (h ^ x.to_bits()).wrapping_mul(0x0000_0100_0000_01b3)
-                    });
-                eprintln!(
-                    "{alg} map={map} {mode:?} cells={n}: parameter vectors {}, \
-                     field copies {}, field comparisons {} ({seconds:.3} s, state {bits:016x})",
-                    work.parameter_vectors, work.field_copies, work.field_comparisons
-                );
+                if matches!(mode, Mode::Lockstep) {
+                    assert!(
+                        NODE_LANES_SERVED.load(Relaxed) > node_lanes_before,
+                        "{alg}, {n} cells"
+                    );
+                } else if matches!(mode, Mode::Pooled) {
+                    assert!(threads_started() - threads_before >= n);
+                }
+                assert_eq!(out.final_state().len(), n);
+                let rtol = if map { 1e-12 } else { 2e-6 };
+                for (cell, &actual) in out.final_state().iter().enumerate() {
+                    let expected = reference(cell, map);
+                    assert!(
+                        (actual - expected).abs() <= rtol * expected.abs(),
+                        "{alg} {mode:?}, {n} cells, cell {cell}: {actual} != {expected}"
+                    );
+                }
                 per_size.push((n, work));
             }
-            // A field is copied out of each macro step's vector once and
-            // never compared; a step binding's copy of the vector is taken
-            // once per binding active at the same time, at most one per lane
-            // of each thread, in each macro step.
+            // Field work is bounded by scopes and forcing refreshes. A
+            // step binding's copy of p is taken once per active binding,
+            // at most one per lane of each thread, in each macro step.
             let (_, first) = per_size[0];
             let grows = per_size.iter().any(|(_, w)| {
                 w.field_copies != first.field_copies
-                    || w.field_comparisons != 0
+                    || w.field_comparisons != first.field_comparisons
+                    || w.field_comparisons > 2 * MACRO_STEPS
                     || w.parameter_vectors > MACRO_STEPS * (THREADS * LANES) as u64
             });
             if grows {
