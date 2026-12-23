@@ -1609,11 +1609,29 @@ expression, or to its zero right-hand side when it has none, and no `ic`
 equations. Evaluated at ``t_0``, its right-hand side is the initial state the
 `ic` equations give, so its products with respect to the parameters and the
 data-fed parameters are those of the initial state.
+
+The data-fed parameters the `ic` equations read are declared with their
+`data` rule, with their sources' stubs (§6.3), even when no term of the
+operator reads them: the document reads them, as the initial state does.
 """
 function initial_document(m::PlanModel, rhs::AbstractDict)
     doc = deepcopy(rhs)
     for model in values(doc["models"])
         _initial_model!(m, model)
+    end
+    fed = sort!(String[n for n in ic_read_names(m.flat) if haskey(m.forcing, n)])
+    for n in fed
+        vars = component_model!(doc["models"], component_of(n))["variables"]
+        haskey(vars, last_segment(n)) ||
+            error("the initial-condition document: no declaration of $n, which an ic equation reads")
+        vars[last_segment(n)]["update"] = forcing_update(m, n)
+    end
+    stubs = forcing_stubs(m, fed)
+    if stubs !== nothing
+        sources = get!(doc, "data_sources", Dict{String, Any}())
+        for (k, v) in stubs
+            haskey(sources, k) || (sources[k] = v)
+        end
     end
     return doc
 end

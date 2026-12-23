@@ -317,6 +317,78 @@ fn switching_surfaces_take_shifted_forcing_products() {
     }
 }
 
+/// Data that only an `ic` equation reads (D284): the initial_condition
+/// fixture with the right-hand side's `s` replaced by 1, so only
+/// `ic(u) = c s + g + 1e4 F_k[1]` reads `s`. `forcing:` in `wrt` takes it,
+/// and its one record's gradient is `c ū0`, the initial condition's term
+/// alone.
+#[test]
+fn data_only_the_initial_condition_reads() {
+    let work = Path::new(env!("CARGO_TARGET_TMPDIR")).join("forcing_adjoint_ic_only");
+    std::fs::create_dir_all(&work).unwrap();
+    let fx = repo().join("tests/conformance/plans/fixtures/initial_condition");
+    let mut doc: Value =
+        serde_json::from_str(&std::fs::read_to_string(fx.join("model.esm")).unwrap()).unwrap();
+    for src in doc["data_sources"].as_object_mut().unwrap().values_mut() {
+        let u = src["source"]["url_template"].as_str().unwrap();
+        // The template's directory: its file name is a pattern.
+        let (dir, file) = u.rsplit_once('/').unwrap();
+        let dir = fx.join(dir).canonicalize().unwrap();
+        src["source"]["url_template"] = Value::from(format!("{}/{file}", dir.display()));
+    }
+    let eq = &mut doc["models"]["Decay"]["equations"][1]["rhs"]["values"][0]["expr"]["args"][0];
+    assert_eq!(
+        eq["args"][0],
+        serde_json::json!({"op": "index", "args": ["Decay.s", "i"]})
+    );
+    eq["args"][0] = Value::from(1.0);
+    let model = work.join("model.esm");
+    std::fs::write(&model, doc.to_string()).unwrap();
+    let mut rc: Value =
+        serde_json::from_str(&std::fs::read_to_string(fx.join("auto.run.json")).unwrap()).unwrap();
+    rc["model"] = Value::from(model.to_string_lossy().to_string());
+    rc["adjoint"]["wrt"] = serde_json::json!(["u0", "params:Decay.c", "forcing:Decay.s"]);
+    let (spec, g, _, _) = plan_run(
+        &work,
+        "initial_condition",
+        "ic_only",
+        rc,
+        model,
+        (81000.0, 91800.0),
+        None,
+        |_, p| p,
+    );
+    let c = spec.problem.p[spec
+        .problem
+        .param_names
+        .iter()
+        .position(|x| x == "Decay.c")
+        .unwrap()];
+    // The initial-condition document reads `s` as data (§6.15), as the
+    // initial state does, though no operator reads it.
+    let initial: Value = serde_json::from_str(
+        &std::fs::read_to_string(
+            work.join("initial_condition.ic_only.memory/derived/initial-condition.rhs.esm"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        initial["models"]["Decay"]["variables"]["s"]["update"]["source"],
+        "Scale"
+    );
+    assert!(initial["data_sources"].get("Scale").is_some());
+    let recs = &g.forcing["Decay.s"];
+    assert_eq!(recs.len(), 1);
+    for (got, u0bar) in recs[0].1.iter().zip(&g.u0) {
+        assert!(
+            (got - c * u0bar).abs() <= 1e-14 * (c * u0bar).abs(),
+            "{recs:?}"
+        );
+    }
+    write_compare(&work, "initial_condition.ic_only", &compare_doc(&spec, &g));
+}
+
 /// The stores of `adjoint.output` hold the in-memory gradients bit for bit,
 /// and an existing store is refused.
 #[cfg(feature = "zarr-output")]

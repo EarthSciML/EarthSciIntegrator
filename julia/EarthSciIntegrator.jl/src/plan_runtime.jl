@@ -3079,6 +3079,15 @@ function plan_problem(
             check_slots(n, d, true)
         end
         state_doc === nothing || check_slots("state", state_doc, true)
+        # Data that only an `ic` equation reads has no operator slot; the
+        # initial condition's forcing product (D284) takes its buffer at t0.
+        ic_forcing = get(get(get(plan, "initial_condition", Dict()), "vjp_forcing", Dict()), "vjp", Dict())
+        for name in keys(ic_forcing)
+            haskey(shapes, name) || throw(
+                ConfigError("the initial condition's forcing product names $name, which is not in the plan's forcing")
+            )
+            push!(readers, String(name))
+        end
         root = cache_root === nothing ? joinpath(dir, "data-cache") : String(cache_root)
         F = forcing_runtime(mfile, plan, tspan, sort!(collect(readers)); cache_root = root, url_overrides, flat = mflat)
         for (n, d) in invariant_docs

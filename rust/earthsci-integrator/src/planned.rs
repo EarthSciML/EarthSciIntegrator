@@ -3863,6 +3863,15 @@ impl InitialProducts {
     }
 }
 
+impl InitialProducts {
+    /// The data-fed parameters its forcing product writes a cotangent for.
+    pub(crate) fn forcing_names(&self) -> impl Iterator<Item = &str> {
+        self.forcing
+            .iter()
+            .flat_map(|h| h.fout.iter().map(|(n, _, _)| n.as_str()))
+    }
+}
+
 /// The forcing epochs of the plan a schedule's planned operators come from.
 pub(crate) fn forcing_timeline<T: Scalar>(
     schedule: &crate::schedule::Schedule<T>,
@@ -3877,9 +3886,18 @@ pub(crate) fn forcing_timeline<T: Scalar>(
 }
 
 /// The data-fed parameters the schedule's leaves' planned operators read,
+/// and those the initial condition's forcing product `ic` takes (D284),
 /// ascending.
-pub(crate) fn forcing_read<T: Scalar>(schedule: &crate::schedule::Schedule<T>) -> Vec<String> {
-    let mut out = BTreeSet::new();
+pub(crate) fn forcing_read<T: Scalar>(
+    schedule: &crate::schedule::Schedule<T>,
+    ic: Option<&InitialProducts>,
+) -> Vec<String> {
+    let mut out: BTreeSet<String> = ic
+        .into_iter()
+        .flat_map(|ic| ic.forcing_names())
+        .filter(|n| ic.is_some_and(|ic| ic.timeline.adjoint.records.contains_key(*n)))
+        .map(String::from)
+        .collect();
     for o in schedule.leaves.iter().flat_map(|l| l.ops.iter()) {
         if let Some(o) = o.as_any().and_then(|o| o.downcast_ref::<PlannedOperator>()) {
             let records = &o.rhs.timeline.adjoint.records;
@@ -6304,6 +6322,45 @@ fn load_plan_from<T: Scalar>(
             )));
         }
         let md = ModelData::load(model_path).map_err(cfg)?;
+        // Data that only an `ic` equation reads has no operator slot; the
+        // initial condition's forcing product (D284) takes its buffer at
+        // t0, so it is read as the plan declares it.
+        if let Some(outs) = plan["initial_condition"]["vjp_forcing"]["vjp"].as_object() {
+            let doc = files
+                .doc(InitialProducts::DOCUMENT_VJP_FORCING)
+                .map_err(|e| cfg(format!("{}: {e}", InitialProducts::DOCUMENT_VJP_FORCING)))?;
+            let sizes = index_set_sizes(&doc);
+            for name in outs.keys() {
+                if slots.contains_key(name) {
+                    continue;
+                }
+                let planned = forcing.get(name).ok_or_else(|| {
+                    cfg(format!(
+                        "the initial condition's forcing product names {name}, which is not in the plan's forcing"
+                    ))
+                })?;
+                let shape: Option<Vec<usize>> = planned
+                    .shape
+                    .iter()
+                    .map(|x| sizes.get(x).copied())
+                    .collect();
+                let shape = shape.ok_or_else(|| {
+                    cfg(format!(
+                        "{}: {name}'s shape {:?} names an index set the document does not declare",
+                        InitialProducts::DOCUMENT_VJP_FORCING,
+                        planned.shape
+                    ))
+                })?;
+                slots.insert(
+                    name.clone(),
+                    earthsci_ast::ForcingSlot {
+                        name: name.clone(),
+                        shape,
+                        kind: SlotKind::Forcing,
+                    },
+                );
+            }
+        }
         let read: BTreeMap<String, PlanForcing> = forcing
             .iter()
             .filter(|(n, _)| slots.contains_key(*n))

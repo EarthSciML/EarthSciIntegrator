@@ -6640,7 +6640,10 @@ impl<T: Scalar> RunSpec<T> {
                 } else if let Some(pat) = w.strip_prefix("forcing:") {
                     // A data-fed parameter some operator reads (spec/adjoint.md
                     // §6.3, D283): its gradient per provider record.
-                    let read = crate::planned::forcing_read(&schedule);
+                    let read = crate::planned::forcing_read(
+                        &schedule,
+                        problem.initial_condition.as_deref(),
+                    );
                     let hit: Vec<&String> = read.iter().filter(|n| glob(pat, n)).collect();
                     if hit.is_empty() {
                         return Err(Error::Config(format!(

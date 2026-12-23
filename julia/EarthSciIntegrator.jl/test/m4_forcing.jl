@@ -315,4 +315,46 @@ const FORCING_TSPAN = [81000, 91800]   # 22:30 to 01:30: records partly used at 
             write(joinpath(cmp, "julia.initial_condition.$fx.json"), JSON.json(doc; allownan = true))
         end
     end
+
+    # Data that only an `ic` equation reads (D284): the right-hand side's `s`
+    # replaced by 1, so only ic(u) = c s + g + 1e4 F_k[1] reads `s`. Its one
+    # record's gradient is c ū0, the initial condition's term alone.
+    @testset "data only the initial condition reads" begin
+        fxd = joinpath(PFIX, "initial_condition")
+        doc = JSON.parsefile(joinpath(fxd, "model.esm"))
+        for src in values(doc["data_sources"])
+            d, f = splitdir(src["source"]["url_template"])
+            src["source"]["url_template"] = joinpath(normpath(joinpath(fxd, d)), f)
+        end
+        prod = doc["models"]["Decay"]["equations"][2]["rhs"]["values"][1]["expr"]["args"][1]
+        @test prod["args"][1] == Dict("op" => "index", "args" => Any["Decay.s", "i"])
+        prod["args"][1] = 1.0
+        dir = mktempdir()
+        write(joinpath(dir, "model.esm"), JSON.json(doc))
+        rc = JSON.parsefile(joinpath(fxd, "auto.run.json"))
+        rc["model"] = joinpath(dir, "model.esm")
+        rc["adjoint"]["wrt"] = Any["u0", "params:Decay.c", "forcing:Decay.s"]
+        cfg = joinpath(dir, "ic_only.run.json")
+        write(cfg, JSON.json(rc))
+        pd = joinpath(dir, "plan")
+        write_plan(plan(cfg; tspan = FORCING_TSPAN), pd)
+        run, pp = build_plan_run(pd; adjoint = rc["adjoint"])
+        forward!(run)
+        @test run.retcode == "Success"
+        grad = gradient(run)
+        J, ū0, p̄, F̄ = grad
+        c = run.p[findfirst(==("Decay.c"), run.prob.pnames)]
+        @test length(F̄["Decay.s"]) == 1
+        @test last(only(F̄["Decay.s"])) ≈ c .* ū0 rtol = 1.0e-14
+        @test forcing_dot_mismatch("ic.only", run, grad) <= 1.0e-11
+        cmp = get(ENV, "FORCING_COMPARE_DIR", "")
+        if !isempty(cmp)
+            out = Dict(
+                "J" => J, "u0" => ū0, "p" => Dict(zip(run.prob.pnames, p̄)),
+                "forcing" => Dict(n => [Dict("t" => t, "values" => v) for (t, v) in recs] for (n, recs) in F̄)
+            )
+            mkpath(cmp)
+            write(joinpath(cmp, "julia.initial_condition.ic_only.json"), JSON.json(out; allownan = true))
+        end
+    end
 end

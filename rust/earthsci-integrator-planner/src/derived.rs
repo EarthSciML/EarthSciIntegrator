@@ -162,11 +162,47 @@ fn fold<'a>(terms: impl IntoIterator<Item = &'a Expr>) -> Option<Value> {
 /// the initial state the `ic` equations give, so its products with respect
 /// to the parameters and the data-fed parameters are those of the initial
 /// state.
+///
+/// The data-fed parameters the `ic` equations read are declared with their
+/// `data` rule, with their sources' stubs (§6.3), even when no term of the
+/// operator reads them: the document reads them, as the initial state does.
 pub fn initial_document(info: &ModelInfo, rhs: &Value) -> Result<Value> {
     let mut doc = rhs.clone();
+    let fed: BTreeSet<String> = crate::model::ic_reads(&info.flat)
+        .into_iter()
+        .filter(|p| info.data_fed.contains_key(p))
+        .collect();
     if let Some(Value::Object(models)) = doc.get_mut("models") {
         for m in models.values_mut() {
             initial_model(info, m)?;
+        }
+        for p in &fed {
+            let d = &info.data_fed[p];
+            let parts: Vec<&str> = p.split('.').collect();
+            let decl = declaration_mut(models, &parts).ok_or_else(|| {
+                PlanError::Internal(format!(
+                    "the initial-condition document: no declaration of {p}, which an ic equation reads"
+                ))
+            })?;
+            decl["update"] = json!({
+                "kind": "data",
+                "source": d.source,
+                "from": {"file_variable": d.file_variable},
+            });
+        }
+    }
+    if let Some(Value::Object(stubs)) = data_sources_stub(info, &fed) {
+        let out = doc
+            .as_object_mut()
+            .ok_or_else(|| {
+                PlanError::Internal("the initial-condition document is not an object".into())
+            })?
+            .entry("data_sources")
+            .or_insert_with(|| json!({}));
+        if let Value::Object(out) = out {
+            for (k, v) in stubs {
+                out.entry(k).or_insert(v);
+            }
         }
     }
     Ok(doc)
