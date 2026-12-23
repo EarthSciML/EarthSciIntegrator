@@ -1305,7 +1305,7 @@ impl Invariant {
         vals: &mut crate::handed::Buffers,
     ) -> Result<bool, String> {
         let whole = cell_scope_sets().is_some_and(|sets| !self.readers_at_cells(&sets));
-        let _scope = whole.then(|| CellScope::enter(Arc::from([]), Arc::from([])));
+        let _scope = whole.then(whole_domain);
         self.eval.handed_values_into(x, p, t, vals)
     }
 }
@@ -1831,9 +1831,29 @@ pub(crate) fn cell_scope_sets() -> Option<Arc<[String]>> {
     CELL_SCOPE.with(|c| c.borrow().as_ref().map(|(s, _)| s.clone()))
 }
 
+/// Whether the calling thread evaluates at the cells of a group's sets.
+pub(crate) fn in_group() -> bool {
+    cell_scope().is_some_and(|(sets, _)| !sets.is_empty())
+}
+
 /// The current scope's sets and cells, if any.
 fn cell_scope() -> Option<Scope> {
     CELL_SCOPE.with(|c| c.borrow().clone())
+}
+
+/// Until it is dropped, the calling thread's evaluations are over the whole
+/// domain, for a reader in a cell scope that reads beyond its cells.
+pub(crate) fn whole_domain() -> CellScope {
+    CellScope::enter(Arc::from([]), Arc::from([]))
+}
+
+static UNSPECIFIED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// For tests: what an evaluation at cells leaves at the elements of its
+/// result it does not specify, from now on (0.0: whatever was there).
+#[doc(hidden)]
+pub fn set_unspecified(value: f64) {
+    UNSPECIFIED.store(value.to_bits(), std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Cell programs built for a document before it is, by the sets they are
@@ -2497,6 +2517,10 @@ impl Document {
         }
         let popped = sc.pool.lock().expect("cell pool").pop();
         let mut s = popped.unwrap_or_else(|| self.prog.cell_scratch(&sc.cp));
+        let left = UNSPECIFIED.load(std::sync::atomic::Ordering::Relaxed);
+        if left != 0 {
+            s.fill_result(f64::from_bits(left));
+        }
         self.handed.fill_cells(keep, &mut s);
         // A lane of a lock-step batch (D232) evaluates in rounds: its one
         // cell's evaluation is collected, served with the other lanes' in
@@ -4198,6 +4222,18 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
     fn hold_first_inputs(&self) -> Option<&[String]> {
         self.held.as_ref().map(|h| h.names.as_slice())
     }
+    fn held_in_group(&self) -> bool {
+        // A cell program reads a state at its own cells only
+        // (`Program::cell_runs`); a held array input it may read anywhere.
+        let at_cells = |d: &Document| match &d.held {
+            None => true,
+            Some((_, HeldBinding::State(_))) => d.scope_cells().is_some(),
+            Some((_, HeldBinding::Array(_))) => false,
+        };
+        at_cells(&self.rhs)
+            && self.jacobian.as_ref().is_none_or(at_cells)
+            && self.time.as_ref().is_none_or(|t| at_cells(&t.0))
+    }
     fn zero_held(&self, names: &[String]) -> Result<(), Error> {
         let Some(h) = &self.held else { return Ok(()) };
         if !h.names.iter().any(|o| names.contains(o)) {
@@ -4239,7 +4275,17 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
             let id = Arc::as_ptr(h) as usize;
             // D209: inside a step-doubling trial, the entries its
             // subcycle's hold names keep the trial's first values.
-            let current = match TrialHoldScope::take(id, &h.names, || h.sample(u, p, t)) {
+            // A reader beyond the running group's cells needs the values
+            // there too (D283).
+            let sample = || {
+                let whole = in_group() && !Operator::<T>::held_in_group(self);
+                if in_group() {
+                    crate::profile::group_sample(crate::profile::Sample::HeldInputs, whole);
+                }
+                let _scope = whole.then(whole_domain);
+                h.sample(u, p, t)
+            };
+            let current = match TrialHoldScope::take(id, &h.names, sample) {
                 Ok(values) => Some(values),
                 Err(e) => {
                     self.record("held-values", e);
@@ -9044,6 +9090,60 @@ mod tests {
         let selected = entries_at_cells(&all, &index, &cells).unwrap();
         assert!(SCANNED_SCOPED_ENTRIES.get());
         assert_eq!(selected.as_ref(), &all[..64]);
+    }
+
+    /// `Operator::held_in_group` takes a document with an evaluation at the
+    /// group's cells to read its states there only (D283): a rule that reads
+    /// a state at another cell has none.
+    #[test]
+    fn a_rule_reading_another_cell_has_no_evaluation_at_cells() {
+        let i = || json!("i");
+        let next = json!({"op": "min", "args": [{"op": "+", "args": ["i", 1]}, 4]});
+        let lag = json!({"op": "ifelse", "args": [{"op": ">", "args": ["i", 1]},
+            {"op": "index", "args": ["h", {"op": "-", "args": ["i", 1]}]}, 0.0]});
+        let h = |at: Value| json!({"op": "index", "args": ["h", at]});
+        for (what, read, at_cells) in [
+            ("its own", h(i()), true),
+            ("the next", h(next), false),
+            ("the one before", lag, false),
+            ("a fixed one", h(json!(2)), false),
+        ] {
+            let source = json!({
+                "esm": "2.4.0", "metadata": {"name": "other-cell"},
+                "index_sets": {"cell": {"kind": "interval", "size": 4}},
+                "models": {"Z": {
+                    "variables": {
+                        "x": {"type": "unknown", "shape": ["cell"], "default": 0.0},
+                        "h": {"type": "unknown", "shape": ["cell"], "default": 1.0}
+                    },
+                    "equations": [
+                        {"lhs": {"op": "D", "args": ["h"], "wrt": "t"}, "rhs": 0.0},
+                        {"lhs": {"op": "D", "args": ["x"], "wrt": "t"},
+                         "rhs": {"op": "faq", "args": [], "output_idx": ["i"],
+                                 "ranges": {"i": {"from": "cell"}}, "expr": read}}
+                    ]
+                }}
+            });
+            let (_, prog) = build_input(
+                "other-cell.esm",
+                ProblemInput::Json(&source),
+                (0.0, 1.0),
+                RuntimeArrayParameters::None,
+                None,
+                &test_builds(),
+            )
+            .unwrap();
+            let doc = Document::new(
+                prog,
+                &Dofs::from_shapes([("Z.h".into(), vec![4]), ("Z.x".into(), vec![4])]),
+                &[],
+                &BTreeMap::new(),
+                Arc::new(ForcingTimeline::empty(0.0)),
+            )
+            .unwrap();
+            let _scope = CellScope::enter(Arc::from(["cell".into()]), Arc::from([1]));
+            assert_eq!(doc.scope_cells().is_some(), at_cells, "{what}");
+        }
     }
 
     #[test]
