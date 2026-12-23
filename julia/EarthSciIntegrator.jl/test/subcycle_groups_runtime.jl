@@ -209,6 +209,32 @@ end
         @test rhs(SG.held_values(h, u, p, 0.0)) == u
     end
 
+    # Such a reader's sample is narrower only when each of its reads is seen
+    # to be at literal indices. A referenced operator's body reads names of
+    # its caller, so with a reference the sample is whole.
+    second = Dict("op" => "index", "args" => Any["Z.h", 2])
+    call = Dict("op" => "apply_operator", "args" => [], "name" => "second", "bindings" => Dict("s" => 1.0))
+    both = Dict("op" => "+", "args" => Any[Dict("op" => "index", "args" => Any["Z.h", 1]), call])
+    for (rhs2, sampled, value) in ((second, [[3.0]], 3.0), (call, [u], 3.0), (both, [u], 5.0))
+        fixed = deepcopy(reader)
+        z = fixed["models"]["Z"]
+        z["operators"] = Dict("second" => Dict("params" => ["s"], "body" => Dict("op" => "*", "args" => Any["s", second])))
+        z["equations"][1]["rhs"] = Dict(
+            "op" => "faq", "args" => [], "output_idx" => ["i"], "ranges" => Dict("i" => Dict("from" => "cell")), "expr" => rhs2
+        )
+        fd = SG.build_plan_document("fixed.esm", "reader", (0.0, 1.0); builds = SG.PassBuilds(), json = JSON.json(fixed))
+        fh = SG.HeldInputs(["Z.h"], F, nothing, SG.EpochSetRef(), [[0.5, 0.25]], nothing)
+        b = SG.with_held(SG.bind_document(fd, SG.canonical_layout(fd; skip = ["Z.h"]), String[], "reader"), fh, "reader")
+        in_group(1) do
+            @test SG.group_cell_program(b) === nothing
+            @test SG.held_values(fh, u, p, 0.0) == sampled
+            SG.with_held_inputs() do
+                task_local_storage(:esi_held_inputs)[fh] = SG.held_values(fh, u, p, 0.0)
+                @test SG.evaluate(du -> du[b.perm], b, u, p, 0.0) == [value, value]
+            end
+        end
+    end
+
     # A scalar held output requires whole-domain sampling, even though the
     # switching document still writes only the group's cell.
     whole = deepcopy(doc)

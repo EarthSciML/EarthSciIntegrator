@@ -799,19 +799,29 @@ function group_held(h::HeldInputs)
     end
 end
 
-"""Positions of held states read only through literal indices, or `nothing` if any read is unrestricted."""
+"""
+The positions of the held states `names` that document `d` reads, when every
+read is seen to be at literal indices; `nothing` for a document with any
+other read, or with one this walk cannot see: a referenced operator's body
+reads names of its caller, and a ragged or derived index set and a node's
+non-expression fields can name a variable. The sample is then whole (D281).
+"""
 function fixed_held_positions(d, names, slots)
     layout = EarthSciAST.tile_layout(d.prog)
     blocks = Dict(b.name => b for b in layout.u)
     active = Dict(n => i for (i, n) in enumerate(names) if !isempty(slots[i]))
     positions = [Int[] for _ in names]
     seen = Base.IdSet{OpExpr}()
+    names_held(x) = x isa AbstractString ? haskey(active, x) : x isa AbstractVector{<:AbstractString} && any(names_held, x)
+    all(s -> s.kind in ("interval", "categorical"), values(d.prog.flat.index_sets)) || return nothing
     function visit(e)
         e isa VarExpr && return !haskey(active, e.name)
         e isa OpExpr || return true
         e in seen && return true
         push!(seen, e)
-        haskey(active, e.wrt) && return false
+        e.op in ("apply_operator", "apply_expression_template") && return false
+        e.join === nothing || return false
+        any(f -> names_held(getfield(e, f)), fieldnames(OpExpr)) && return false
         children = EarthSciAST.child_exprs(e)
         if e.op == "index" && length(e.args) > 1 && e.args[1] isa VarExpr && length(children) == length(e.args)
             n = e.args[1].name
@@ -878,10 +888,12 @@ function group_held_selection(cps, producer, h, F)
         axes = [findfirst(==(s), block.sets) for s in producer.sets]
         any(isnothing, axes) && return nothing
         for at in positions
-            push!(coordinates, Int32[
-                first(block.storage[a]) + ((at - 1) ÷ block.strides[a]) % length(block.storage[a])
-                for a in axes
-            ])
+            push!(
+                coordinates, Int32[
+                    first(block.storage[a]) + ((at - 1) ÷ block.strides[a]) % length(block.storage[a])
+                        for a in axes
+                ]
+            )
         end
     end
     unique!(coordinates)
