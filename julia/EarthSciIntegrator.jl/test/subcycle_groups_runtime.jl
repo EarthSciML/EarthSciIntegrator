@@ -180,8 +180,7 @@ end
         end
     end
 
-    # A document that reads the sample: at its cell when it has a cell
-    # program, else over the whole domain with the start's other elements.
+    # A document that reads the sample at its cell takes the group's element.
     zero = Dict("op" => "makearray", "args" => [], "regions" => [[[1, 2]]], "values" => [0.0])
     reader = Dict(
         "esm" => "2.4.0", "metadata" => Dict("name" => "group-held-reader"),
@@ -203,8 +202,135 @@ end
         @test rhs([[4.0]])[2] == 4.0
         # Outside a leaf's scope the held values are the start's.
         @test SG.evaluate(du -> du[d.perm], d, u, p, 0.0)[2] == 0.25
-        scopes[2].memo[d.pool] = nothing
-        @test rhs([[3.0]]) == [0.5, 3.0]
+    end
+    # When a document that reads the sample has no cell program, it may read
+    # another cell: the sample is every element, all evaluated, and a located
+    # regime's values are taken at the group's elements only, as the
+    # switching document may have been evaluated there only.
+    whole = SG.GroupCells(cps, reshape(Int32[2], 1, 1))
+    whole.memo[d.pool] = nothing
+    task_local_storage(:esi_group_cells, whole) do
+        fill!(only(F.resid.pool).du, NaN)
+        only(F.resid.pool).valid = false
+        @test SG.held_values(h, u, p, 0.0) == [u]
+        @test rhs([u]) == u
+        SG.with_trial_holds(["Z.h"], Dict("Z.h" => [NaN, 9.0])) do
+            @test SG.trial_held(() -> SG.held_values(h, u, p, 0.0), h) == [[2.0, 9.0]]
+        end
+    end
+end
+
+"""A held sample's forcing that leaves `left` in the held document's workspaces before each sample, as other groups' samples do."""
+struct _SGLeftovers
+    d::Any
+    left::Float64
+    samples::Threads.Atomic{Int}
+end
+function SG.forcing_set_for(f::_SGLeftovers, prog, t::Real, cache::SG.EpochSetRef)
+    Threads.atomic_add!(f.samples, 1)
+    lock(f.d.lock) do
+        for w in f.d.pool
+            fill!(w.du, f.left)
+            w.valid = false
+        end
+    end
+    return nothing
+end
+
+"""
+Four cells whose `x` relaxes at rate 1 to the held observed `H` of the next
+cell (the last cell's to its own). `H = c (1 + t)`, or with `drive` `c q`,
+where a leaf before the subcycle raises `q` by 1 a step.
+"""
+function _sg_next_cell(; held = true, drive = false, tolerance = false)
+    op(o, a...) = Dict{String, Any}("op" => o, "args" => Any[a...])
+    at(x, i = "i") = op("index", x, i)
+    faq(e) = merge(op("faq"), Dict("output_idx" => ["i"], "ranges" => Dict("i" => Dict("from" => "cell")), "expr" => e))
+    ddt(x) = merge(op("D", x), Dict("wrt" => "t"))
+    cells(type; kw...) = merge(Dict{String, Any}("type" => type, "shape" => ["cell"]), Dict{String, Any}(String(k) => v for (k, v) in kw))
+    variables = Dict{String, Any}(
+        "x" => cells("unknown"; default = [1.0, 2.0, 3.0, 4.0]), "H" => cells("unknown"),
+        "c" => cells("parameter"; default = [0.5, 0.7, 0.9, 1.1])
+    )
+    equations = Any[
+        Dict("lhs" => ddt("x"), "rhs" => faq(op("-", at("H", op("min", op("+", "i", 1), 4)), at("x")))),
+        Dict("lhs" => "H", "rhs" => faq(op("*", at("c"), drive ? at("q") : op("+", 1, "t")))),
+    ]
+    fixed = Dict("dt_scope" => "global")
+    leaf = Dict{String, Any}("leaf" => "relax", "alg" => "ForwardEuler", "dt" => "step", "control" => fixed)
+    sub = Dict{String, Any}(
+        "id" => "groups", "subcycle" => leaf, "group" => ["cell"], "limits" => Any[Dict("max" => 0.25)], "resolution" => "none"
+    )
+    if tolerance
+        merge!(leaf, Dict("alg" => "ROS2", "linsolve" => "dense_lu"))
+        sub["tolerance"] = Dict{String, Any}("reltol" => 1.0e-4, "abstol" => 1.0e-8, "reuse_jacobian" => true)
+        held && (sub["tolerance"]["hold"] = ["Box.H"])
+    elseif held
+        leaf["freeze"] = ["Box.H"]
+    end
+    sequence = Any[sub]
+    operators = Dict{String, Any}("relax" => Dict("select" => Dict("variables" => "Box.x")))
+    if drive
+        variables["q"] = cells("unknown"; default = 1.0)
+        push!(equations, Dict("lhs" => ddt("q"), "rhs" => faq(1.0)))
+        operators["drive"] = Dict("select" => Dict("variables" => "Box.q"))
+        pushfirst!(sequence, Dict("leaf" => "drive", "alg" => "ForwardEuler", "dt" => "step", "control" => fixed))
+    end
+    model = Dict(
+        "esm" => "2.1.0", "metadata" => Dict("name" => "next_cell", "description" => "a leaf that reads the next cell's held input"),
+        "index_sets" => Dict("cell" => Dict("kind" => "interval", "size" => 4)),
+        "models" => Dict("Box" => Dict("variables" => variables, "equations" => equations)),
+        "solver" => Dict("time_span" => Dict("start" => 0, "end" => 2))
+    )
+    config = Dict(
+        "esm_integrator" => "0.1.0", "description" => "a held input read at the next cell",
+        "operators" => operators, "step" => Dict("dt" => 1), "schedule" => Dict("sequence" => sequence)
+    )
+    rc = _sg_inputs(config, model)
+    out = joinpath(dirname(rc), "plan")
+    mkpath(out)
+    SG.write_plan(SG.plan(rc), out)
+    return out
+end
+
+@testset "a leaf in a group that reads a held input at the next cell (D281)" begin
+    """`x` after each of two runs of one loaded plan, with `left` in the held document's workspaces."""
+    function outcomes(out, threads, left = nothing)
+        pp = SG.plan_problem(out; threads)
+        seen = Threads.Atomic{Int}(0)
+        for op in SG.values_of_held(pp.prob)
+            left === nothing || (op.held.forcing = _SGLeftovers(op.held.values.resid, left, seen))
+        end
+        cfg = Dict(k => pp.plan[k] for k in ("esm_integrator", "schedule", "step"))
+        xs = map(1:2) do _
+            run = SG.build_run(cfg; prob = pp.prob, tspan = pp.prob.tspan)
+            SG.forward!(run; history = true)
+            @test run.retcode == "Success"
+            _sg_values(run, pp, "Box.x")
+        end
+        left === nothing || @test seen[] > 0
+        return xs
+    end
+    # Forward Euler by hand: x <- 0.75 x + 0.25 H(t) at t = 0, 0.25, ..., 1.75.
+    x, c = [1.0, 2.0, 3.0, 4.0], [0.7, 0.9, 1.1, 1.1]
+    for t in 0:0.25:1.75
+        x = 0.75 .* x .+ 0.25 .* c .* (1 + t)
+    end
+    @test x ≈ [1.5001129150390624, 2.0002258300781253, 2.5003387451171877, 2.60045166015625] atol = 1.0e-12
+    limits = _sg_next_cell()
+    first_bits = reinterpret(UInt64, first(outcomes(limits, 1)))
+    # The steps the tolerance chooses need no value by hand: `H` is fixed
+    # during the subcycle, so holding it changes no bit.
+    trials = _sg_next_cell(; drive = true, tolerance = true)
+    free = first(outcomes(_sg_next_cell(; drive = true, tolerance = true, held = false), 1))
+    for threads in (1, 4), left in (nothing, NaN, 1.0e300, -3.5)
+        for r in outcomes(limits, threads, left)
+            @test r ≈ x atol = 1.0e-12
+            @test reinterpret(UInt64, r) == first_bits
+        end
+        for r in outcomes(trials, threads, left)
+            @test reinterpret(UInt64, r) == reinterpret(UInt64, free)
+        end
     end
 end
 

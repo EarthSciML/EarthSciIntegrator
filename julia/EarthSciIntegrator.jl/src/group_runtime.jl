@@ -743,14 +743,17 @@ end
 """
 How the current group samples the held inputs `h` ([`GroupHeld`](@ref)), found
 at its first sample; `nothing` for a sample of every element: outside a
-group, or when the held-values document has no cell program over the sets.
+group, or when the held-values document or a document that reads the held
+inputs has no cell program over the sets. Such a reader may read another
+cell's values, so the sample is evaluated over the whole domain (D281), as a
+handed document's is.
 """
 function group_held(h::HeldInputs)
     gc = get(task_local_storage(), :esi_group_cells, nothing)
     gc === nothing && return nothing
     return get!(gc.held, h) do
         F = h.values
-        (F isa FrozenDocs && group_cell_program(F.resid) !== nothing) || return nothing
+        (F isa FrozenDocs && all(d -> group_cell_program(d) !== nothing, (F.resid, h.readers...))) || return nothing
         elements = Union{Nothing, Vector{Int}}[
             isempty(ds) ? nothing : _group_elements(h, F, k) for (k, ds) in enumerate(F.fdofs)
         ]
@@ -795,25 +798,6 @@ end
 function _fill_group_held!(U, reads::Vector{NTuple{3, Int}}, vals::Vector{Vector{Float64}})
     @inbounds for (s, i, k) in reads
         U[s] = vals[i][k]
-    end
-    return U
-end
-
-"""
-Fill a whole-domain evaluation's held states inside a group: the group's
-elements from its sample `vals`, the others, which reach none of the group's
-values (spec/methods.md §18.1), from the run's start.
-"""
-function _fill_group_held!(U, g::GroupHeld, slots, vals, initial)
-    for (i, sl) in enumerate(slots)
-        isempty(sl) && continue
-        e = g.elements[i]
-        if e === nothing
-            U[sl] .= vals[i]
-        else
-            U[sl] .= initial[i]
-            U[view(sl, e)] .= vals[i]
-        end
     end
     return U
 end

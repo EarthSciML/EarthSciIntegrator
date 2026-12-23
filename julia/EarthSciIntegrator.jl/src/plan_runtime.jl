@@ -550,7 +550,9 @@ mutable struct HeldInputs
     fs::Any                          # its `EpochSetRef`
     initial::Union{Nothing, Vector{Vector{Float64}}}
     split::Union{Nothing, SplitSamples}
+    readers::Vector{PlanDocument}    # the documents that read them (`with_held`)
 end
+HeldInputs(names, values, forcing, fs, initial, split) = HeldInputs(names, values, forcing, fs, initial, split, PlanDocument[])
 
 """Run a leaf invocation with its own held inputs, restoring any enclosing scope."""
 with_held_inputs(f) = task_local_storage(f, :esi_held_inputs, IdDict{HeldInputs, Vector{Vector{Float64}}}())
@@ -571,7 +573,9 @@ function with_held(d::PlanDocument, h::HeldInputs, opname; names = h.names)
             throw(ConfigError("operator '$opname': $(basename(d.path)) lays out its held state $o other than its program"))
         collect(r)
     end
-    return _with(d; held = (slots, h))
+    r = _with(d; held = (slots, h))
+    push!(h.readers, r)
+    return r
 end
 
 """The [`DocSlots`](@ref) of program `prog`."""
@@ -1067,11 +1071,9 @@ function evaluate(f, d::PlanDocument, u, p, t, fs = nothing, shifts = (); at_cel
             # values at the run's start hold every element.
             sample = vals === h.initial ? nothing : group_held(h)
             if sample !== nothing
-                if cell_slots === nothing
-                    _fill_group_held!(U, sample, slots, vals, h.initial)
-                else
-                    _fill_group_held!(U, group_held_reads(sample, slots, cell_slots), vals)
-                end
+                cell_slots === nothing &&
+                    error("$(basename(d.path)): its held inputs were sampled at a group's cells, and it is evaluated over the whole domain (spec/methods.md §18.5)")
+                _fill_group_held!(U, group_held_reads(sample, slots, cell_slots), vals)
             elseif cell_slots === nothing
                 for (sl, v) in zip(slots, vals)
                     isempty(sl) || (U[sl] .= v)
@@ -1563,8 +1565,15 @@ function trial_held(sample, h::HeldInputs)
             length(pv) == n || error(
                 "the located regime $o has $(length(pv)) values in the switching document and $n as a held input"
             )
-            e = g === nothing ? nothing : g.elements[i]
-            v[i] = e === nothing ? copy(pv) : pv[e]
+            if g !== nothing
+                e = g.elements[i]
+                v[i] = e === nothing ? copy(pv) : pv[e]
+                continue
+            end
+            # A whole sample inside a group: the switching document may have
+            # been evaluated at the group's cells only.
+            mask = group_convergence_elements(h.values, i)
+            v[i] = mask === nothing ? copy(pv) : ifelse.(mask, pv, v[i])
         end
         tr.values[h] = [copy(x) for x in v]
         return v
@@ -1580,14 +1589,17 @@ end
 """
 The values of `h`'s held observeds at `(u, p, t)`; inside a group those of
 its elements only (D281), as the rest of the document's output is what the
-groups before it left in the workspace. `F` is another document of the same
+groups before it left in the workspace, or, when a reader is evaluated over
+the whole domain ([`group_held`](@ref)), every element, all evaluated. `F` is another document of the same
 inputs (split_explicit's `prior`, which no group runs).
 """
 function held_values(h::HeldInputs, u, p, t, F = h.values)
     g = F === h.values ? group_held(h) : nothing
     dofs = g === nothing ? F.fdofs : g.dofs
     fs = h.forcing === nothing ? nothing : forcing_set_for(h.forcing, F.resid.prog, Float64(t), h.fs)
-    return evaluate_frozen(du -> _frozen_slots(du, F.resid.perm, dofs), F, u, p, t, fs)
+    sample() = evaluate_frozen(du -> _frozen_slots(du, F.resid.perm, dofs), F, u, p, t, fs)
+    g === nothing || return sample()
+    return task_local_storage(sample, :esi_group_cells, nothing)
 end
 
 """
