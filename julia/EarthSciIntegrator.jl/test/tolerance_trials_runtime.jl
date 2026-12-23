@@ -66,6 +66,59 @@ _tt_substeps(run) = sum(sum(r.groups) for r in run.tape.records if r isa TT.Subc
     @test err isa TT.ConfigError && occursin("W-method", err.msg)
 end
 
+"""
+A held sample's forcing that leaves `left()` in the output of the held
+document's pooled workspaces before each sample, as groups running on other
+threads do between two samples of this one.
+"""
+struct _TTLeftovers
+    d::Any
+    left::Any
+    samples::Base.RefValue{Int}
+end
+function TT.forcing_set_for(f::_TTLeftovers, prog, t::Real, cache::TT.EpochSetRef)
+    f.samples[] += 1
+    foreach(w -> fill!(w.du, f.left()), f.d.pool)
+    return nothing
+end
+
+@testset "What other groups leave in a workspace changes no result (D281)" begin
+    # y's Jacobian depends on the step size bound to dn, so a Jacobian kept
+    # from a longer trial has not the bits of the step's own, and the result
+    # shows which steps reused one.
+    c, model = _tt_config("hold"), _tt_model()
+    box = model["models"]["Box"]
+    box["variables"]["dn"] = Dict("type" => "parameter", "default" => 0.0)
+    eq = only(e for e in box["equations"] if e["lhs"] isa AbstractDict && e["lhs"]["args"] == ["y"])
+    rate = eq["rhs"]["expr"]
+    push!(rate["args"], Dict("op" => "+", "args" => Any[1.0, Dict("op" => "*", "args" => Any[4.0, "dn"])]))
+    sub = only(c["schedule"]["sequence"])
+    only(sub["subcycle"]["sequence"])["bind_dt"] = Dict("Box.dn" => "leaf")
+    function outcome(reuse, left = nothing)
+        sub["tolerance"]["reuse_jacobian"] = reuse
+        rc = _tt_inputs(c, model)
+        out = joinpath(dirname(rc), "plan")
+        mkpath(out)
+        TT.write_plan(TT.plan(rc), out)
+        run, pp = TT.build_plan_run(out)
+        h = only(TT.values_of_held(pp.prob)).held
+        @test h.names == ["Box.on"]
+        seen = Ref(0)
+        left === nothing || (h.forcing = _TTLeftovers(h.values.resid, left, seen))
+        before = (TT.JAC_REUSE_STATS[1][], TT.JAC_REUSE_STATS[2][])
+        TT.forward!(run; history = true)
+        @test run.retcode == "Success"
+        left === nothing || @test seen[] > 0
+        return reinterpret(UInt64, run.u), (TT.JAC_REUSE_STATS[1][], TT.JAC_REUSE_STATS[2][]) .- before
+    end
+    n = Ref(0.0)
+    u, counts = outcome(true)
+    @test counts[2] > 0
+    @test u != first(outcome(false))
+    @test outcome(true, () -> 0.0) == (u, counts)
+    @test outcome(true, () -> (n[] += 1.0)) == (u, counts)
+end
+
 @testset "A trial Jacobian depends on earlier leaves' writes" begin
     c, model = _tt_config("hold"), _tt_model()
     sub = only(c["schedule"]["sequence"])
