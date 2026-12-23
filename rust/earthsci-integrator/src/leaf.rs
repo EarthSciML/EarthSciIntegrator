@@ -7,7 +7,7 @@
 
 use crate::forcing::{StageHoldScope, StepHolds, StepScope, StepSpan};
 use crate::operator::{Call, JacOverScratch, MatrixStorage, MuPair, Operator, Structure};
-use crate::planned::{BlockOffsets, ColumnPoints, PlannedOperator};
+use crate::planned::{BlockOffsets, BoundParamBuffer, ColumnPoints, PlannedOperator};
 use crate::tape::{LeafPersist, Retcode};
 use crate::{Error, Scalar};
 use earthsci_integrator_solvers::controller::{Controller, ControllerKind, Decision};
@@ -613,28 +613,62 @@ struct Attempt {
     newton_fail: bool,
 }
 
-/// One accepted step as the adjoint needs it.
-#[derive(Debug, Clone)]
-pub struct StepData<T> {
-    pub t: f64,
-    pub h: f64,
-    /// Parameters the step's evaluations saw (bound parameters set).
-    pub p: Vec<f64>,
-    /// Stage states: Butcher `U_i`; Shu–Osher `u^(j)`, `j = 0..s`;
-    /// Rosenbrock `U_i` (`U_1 = u_n`); SDIRK the converged `Z_i`; θ-method
-    /// and IMEX Euler `[u_n, u_{n+1}]`.
-    pub y: Vec<Vec<T>>,
-    /// Rosenbrock stage increments `k_i`; implicit stage unknowns `z_i`
-    /// (linearized IMEX Euler: its increment); empty for explicit methods.
-    pub k: Vec<Vec<T>>,
-    /// The DOFs the clip after the step zeroed, if it clipped.
-    pub clip: Option<Vec<usize>>,
-    /// The time the first stage was evaluated at: `t_n`, or `t_{n−1} + h_{n−1}`
-    /// when it was the stored first-same-as-last value (spec/methods.md §3.3).
-    pub tk1: f64,
-    /// A stop step shorter than eps(|t|), accepted without computing it
-    /// (spec/methods.md §10): the identity.
-    pub skipped: bool,
+mod step_record {
+    /// One accepted step as the adjoint needs it.
+    #[derive(Debug, Clone)]
+    pub struct StepRecord<T, P> {
+        pub t: f64,
+        pub h: f64,
+        /// Parameters the step's evaluations saw, including bindings and switching shifts.
+        pub p: P,
+        /// Stage states: Butcher `U_i`; Shu–Osher `u^(j)`, `j = 0..s`;
+        /// Rosenbrock `U_i` (`U_1 = u_n`); SDIRK the converged `Z_i`; θ-method
+        /// and IMEX Euler `[u_n, u_{n+1}]`.
+        pub y: Vec<Vec<T>>,
+        /// Rosenbrock stage increments `k_i`; implicit stage unknowns `z_i`
+        /// (linearized IMEX Euler: its increment); empty for explicit methods.
+        pub k: Vec<Vec<T>>,
+        /// The DOFs the clip after the step zeroed, if it clipped.
+        pub clip: Option<Vec<usize>>,
+        /// The time the first stage was evaluated at: `t_n`, or `t_{n−1} + h_{n−1}`
+        /// when it was the stored first-same-as-last value (spec/methods.md §3.3).
+        pub tk1: f64,
+        /// A stop step shorter than eps(|t|), accepted without computing it
+        /// (spec/methods.md §10): the identity.
+        pub skipped: bool,
+    }
+}
+
+pub(crate) use step_record::StepRecord;
+
+/// One accepted step with its full parameter vector.
+pub type StepData<T> = StepRecord<T, Vec<f64>>;
+
+pub(crate) type CompactStepData<T> = StepRecord<T, crate::planned::StepParams>;
+
+impl<T> CompactStepData<T> {
+    pub(crate) fn into_full(self) -> StepData<T> {
+        let StepRecord {
+            t,
+            h,
+            p,
+            y,
+            k,
+            clip,
+            tk1,
+            skipped,
+        } = self;
+        StepData {
+            t,
+            h,
+            p: p.into_vec(),
+            y,
+            k,
+            clip,
+            tk1,
+            skipped,
+        }
+    }
 }
 
 /// The recorded steps and clip masks of a leaf invocation.
@@ -854,8 +888,8 @@ impl<T: Scalar> LeafSpec<T> {
     }
 
     /// The buffer [`params`](Self::params) binds this leaf's parameters in.
-    pub(crate) fn bound_params(&self, p: &[f64]) -> crate::planned::BoundParams {
-        crate::planned::BoundParams::new(p, self.binds.iter().map(|b| b.0))
+    pub(crate) fn bound_params(&self, p: &[f64]) -> BoundParamBuffer {
+        BoundParamBuffer::new(p, self.binds.iter().map(|&(i, _)| i))
     }
 
     /// A bound invocation for the right-hand-side evaluations of a grouped
@@ -867,7 +901,7 @@ impl<T: Scalar> LeafSpec<T> {
     pub(crate) fn estimate_rhs<'a>(
         &'a self,
         model: &'a RefCell<&'a mut [T]>,
-        p: &[f64],
+        p: &'a [f64],
         t: f64,
         h: f64,
         macro_dt: f64,
@@ -886,8 +920,8 @@ impl<T: Scalar> LeafSpec<T> {
             macro_step: 0,
             reuse_factor: None,
         };
-        let mut buf = p.to_vec();
-        let params = self.params(p, &mut buf, h, &call).to_vec();
+        let mut buf = self.bound_params(p);
+        let params = self.params(p, buf.as_mut_slice(), h, &call);
         let b = self.bound_over(model);
         b.set_step(t, h);
         let held = RefCell::new(HeldFrozen {
@@ -895,8 +929,8 @@ impl<T: Scalar> LeafSpec<T> {
             pending: Vec::new(),
         });
         let x = self.gather(&model.borrow());
-        b.freeze(&x, &params, t, h, &held);
-        EstimateRhs { b, params, model }
+        b.freeze(&x, params, t, h, &held);
+        EstimateRhs { b, p, buf, model }
     }
 
     /// The length of the model-sized buffers the leaf keeps between
@@ -1333,6 +1367,7 @@ impl<T: Scalar> LeafSpec<T> {
         &self,
         call: &LeafCall<'_>,
         out: &mut LeafOutcome<T>,
+        compact_steps: &mut Option<&mut Vec<CompactStepData<T>>>,
         lw: (&mut MethodWork<T>, &mut Vec<T>),
         pbuf: &mut [f64],
         cache: &mut Option<(f64, f64)>,
@@ -1351,26 +1386,47 @@ impl<T: Scalar> LeafSpec<T> {
         } = s;
         let skipped = tk1.is_none();
         if call.record_stages {
-            let p = self.params(call.p, pbuf, h, call);
+            let bp = self.params(call.p, pbuf, h, call);
             // A leaf with switching surfaces: the step's parameters with the
             // shifts of the mode it was taken in, which the adjoint's
             // products hold (spec/methods.md §16.7, D254).
-            let p = match sw {
+            let shifts = match sw {
                 Some(sw) => sw
-                    .held_parameters(p)
+                    .held_shifts(bp.len())
                     .map_err(|e| Error::Unimplemented(format!("leaf {}: {e}", self.id)))?,
-                None => p.to_vec(),
+                None => Vec::new(),
             };
-            out.stage_data.push(StepData {
-                t,
-                h,
-                p,
-                y: if skipped { Vec::new() } else { w.y().to_vec() },
-                k: if skipped { Vec::new() } else { w.k().to_vec() },
-                clip: clip.clone(),
-                tk1: tk1.unwrap_or(t),
-                skipped,
-            });
+            let y = if skipped { Vec::new() } else { w.y().to_vec() };
+            let k = if skipped { Vec::new() } else { w.k().to_vec() };
+            let tk1 = tk1.unwrap_or(t);
+            if let Some(steps) = compact_steps {
+                let bound = self.binds.iter().map(|&(i, _)| (i, bp[i])).collect();
+                let p = crate::planned::StepParams::new(call.p, bound, shifts);
+                steps.push(StepRecord {
+                    t,
+                    h,
+                    p,
+                    y,
+                    k,
+                    clip: clip.clone(),
+                    tk1,
+                    skipped,
+                });
+            } else {
+                let mut p = Vec::with_capacity(bp.len() + shifts.len());
+                p.extend_from_slice(bp);
+                p.extend(shifts);
+                out.stage_data.push(StepData {
+                    t,
+                    h,
+                    p,
+                    y,
+                    k,
+                    clip: clip.clone(),
+                    tk1,
+                    skipped,
+                });
+            }
         }
         if skipped {
             // Nothing is computed; the stored first-same-as-last value is
@@ -1493,7 +1549,7 @@ impl<T: Scalar> LeafSpec<T> {
         persist: &mut LeafPersist,
         call: &LeafCall<'_>,
     ) -> Result<LeafOutcome<T>, Error> {
-        self.invoke_sampled(u, persist, call, None)
+        self.invoke_sampled(u, persist, call, None, None)
     }
 
     pub(crate) fn invoke_sampled(
@@ -1502,16 +1558,17 @@ impl<T: Scalar> LeafSpec<T> {
         persist: &mut LeafPersist,
         call: &LeafCall<'_>,
         sample: Option<&mut StopSample<'_, T>>,
+        compact_steps: Option<&mut Vec<CompactStepData<T>>>,
     ) -> Result<LeafOutcome<T>, Error> {
         if let Some(plan) = &self.scope {
             return crate::scope::invoke_sampled(self, plan, u, persist, call, sample);
         }
         if !crate::profile::active() {
-            return self.invoke_global_sampled(u, persist, call, None, sample);
+            return self.invoke_global_sampled(u, persist, call, None, sample, compact_steps);
         }
         // Scoped units reach this branch on the executor that factors their matrices.
         let factored = earthsci_integrator_solvers::counters::factorizations();
-        let out = self.invoke_global_sampled(u, persist, call, None, sample)?;
+        let out = self.invoke_global_sampled(u, persist, call, None, sample, compact_steps)?;
         crate::profile::count(
             &self.id,
             crate::profile::Counter::Factorizations,
@@ -1529,7 +1586,7 @@ impl<T: Scalar> LeafSpec<T> {
         call: &LeafCall<'_>,
         stage_constant: Option<&[T]>,
     ) -> Result<LeafOutcome<T>, Error> {
-        self.invoke_global_sampled(u, persist, call, stage_constant, None)
+        self.invoke_global_sampled(u, persist, call, stage_constant, None, None)
     }
 
     pub(crate) fn invoke_global_sampled(
@@ -1539,6 +1596,7 @@ impl<T: Scalar> LeafSpec<T> {
         call: &LeafCall<'_>,
         stage_constant: Option<&[T]>,
         sample: Option<&mut StopSample<'_, T>>,
+        compact_steps: Option<&mut Vec<CompactStepData<T>>>,
     ) -> Result<LeafOutcome<T>, Error> {
         if !self.is_partial() {
             let bg: &[T] = &[];
@@ -1552,6 +1610,7 @@ impl<T: Scalar> LeafSpec<T> {
                 call,
                 stage_constant,
                 sample,
+                compact_steps,
             );
             self.put_work(w);
             return out;
@@ -1583,6 +1642,7 @@ impl<T: Scalar> LeafSpec<T> {
                 call,
                 stage_constant,
                 Some(&mut scatter),
+                compact_steps,
             )
         } else if call.record_stages {
             self.invoke_with(
@@ -1593,6 +1653,7 @@ impl<T: Scalar> LeafSpec<T> {
                 call,
                 stage_constant,
                 None,
+                compact_steps,
             )
         } else {
             // The calls write their leaf states into `u` itself, which
@@ -1609,6 +1670,7 @@ impl<T: Scalar> LeafSpec<T> {
                 call,
                 stage_constant,
                 None,
+                compact_steps,
             );
             if out.is_err() {
                 put_runs(u, &w.runs, &x0);
@@ -1784,6 +1846,7 @@ impl<T: Scalar> LeafSpec<T> {
         call: &LeafCall<'_>,
         stage_constant: Option<&[T]>,
         mut sample: Option<&mut StopSample<'_, T>>,
+        mut compact_steps: Option<&mut Vec<CompactStepData<T>>>,
     ) -> Result<LeafOutcome<T>, Error> {
         let LeafWork { m: w, fsal, .. } = lw;
         let mut b = match background {
@@ -1827,8 +1890,8 @@ impl<T: Scalar> LeafSpec<T> {
             t1,
             next: 0,
         };
-        // Bound parameters are written into a copy of p (none when nothing is bound).
-        let mut pbuf = self.bound_params(call.p);
+        let mut params = self.bound_params(call.p);
+        let pbuf = params.as_mut_slice();
         // spec/methods.md §3.3: the stored first-same-as-last value, in `fsal`,
         // is valid while `cache` holds the time it was evaluated at and the
         // size of the step that bound its parameters. It is invalid at entry
@@ -2091,7 +2154,7 @@ impl<T: Scalar> LeafSpec<T> {
                     }
                     None
                 } else {
-                    let a = take(w, &mut pbuf, fsal, cache, u, t, h, false);
+                    let a = take(w, pbuf, fsal, cache, u, t, h, false);
                     if a.singular {
                         return Err(Error::Run(format!(
                             "replay: leaf {}: W is singular on recorded step {i}",
@@ -2119,8 +2182,9 @@ impl<T: Scalar> LeafSpec<T> {
                 self.accept(
                     call,
                     &mut out,
+                    &mut compact_steps,
                     (w, fsal),
-                    &mut pbuf,
+                    pbuf,
                     &mut cache,
                     u,
                     step,
@@ -2173,7 +2237,7 @@ impl<T: Scalar> LeafSpec<T> {
                 None if kpp_rule => fix(dtmin.max(1e-5), t0),
                 None => {
                     // The build refuses a "leaf" binding here (spec/methods.md §9).
-                    let pb = self.params(call.p, &mut pbuf, 0.0, call);
+                    let pb = self.params(call.p, pbuf, 0.0, call);
                     let inp = InitDtInput {
                         u0: u,
                         t0,
@@ -2270,8 +2334,9 @@ impl<T: Scalar> LeafSpec<T> {
                 self.accept(
                     call,
                     &mut out,
+                    &mut compact_steps,
                     (w, fsal),
-                    &mut pbuf,
+                    pbuf,
                     &mut cache,
                     u,
                     step,
@@ -2289,7 +2354,7 @@ impl<T: Scalar> LeafSpec<T> {
                 newton_fail,
             } = {
                 self.begin_attempt();
-                take(w, &mut pbuf, fsal, cache, u, t, h, adaptive)
+                take(w, pbuf, fsal, cache, u, t, h, adaptive)
             };
             self.end_attempt(e);
             let violation = !singular
@@ -2318,7 +2383,7 @@ impl<T: Scalar> LeafSpec<T> {
                         // ends there.
                         let s = sw.expect("checked");
                         let (lo, hi) = self.locate(s, &mon, call.p, h, t, |x| {
-                            let a = take(w, &mut pbuf, fsal, cache, u, t, x, false);
+                            let a = take(w, pbuf, fsal, cache, u, t, x, false);
                             (!a.singular && !a.newton_fail).then(|| w.unew().to_vec())
                         });
                         event = Some((t, lo, hi));
@@ -2382,8 +2447,9 @@ impl<T: Scalar> LeafSpec<T> {
             self.accept(
                 call,
                 &mut out,
+                &mut compact_steps,
                 (w, fsal),
-                &mut pbuf,
+                pbuf,
                 &mut cache,
                 u,
                 step,
@@ -2588,7 +2654,8 @@ pub struct Bound<'a, T: Scalar> {
 /// ([`LeafSpec::estimate_rhs`]).
 pub(crate) struct EstimateRhs<'a, T: Scalar> {
     b: Bound<'a, T>,
-    params: Vec<f64>,
+    p: &'a [f64],
+    buf: BoundParamBuffer,
     model: &'a RefCell<&'a mut [T]>,
 }
 
@@ -2606,7 +2673,12 @@ impl<T: Scalar> EstimateRhs<'_, T> {
                 .collect()
         };
         let mut f = vec![T::zero(); xl.len()];
-        self.b.rhs(&mut f, &xl, &self.params, t);
+        let p = if leaf.binds.is_empty() {
+            self.p
+        } else {
+            self.buf.as_slice()
+        };
+        self.b.rhs(&mut f, &xl, p, t);
         for (&j, &v) in leaf.dofs.iter().zip(&f) {
             if let Ok(i) = err.binary_search(&j) {
                 out[i] += v;

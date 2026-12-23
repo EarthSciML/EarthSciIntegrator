@@ -1161,6 +1161,27 @@ impl<'b, 'a, T: Scalar> Switched<'b, 'a, T> {
         Ok(self.ext(p, &mode))
     }
 
+    /// The shifts [`Self::held_parameters`] holds after the `n` parameters:
+    /// its entries from `n` on.
+    pub fn held_shifts(&self, n: usize) -> Result<Vec<f64>, String> {
+        let mode = self.mode.borrow();
+        if !mode.sliding.is_empty() {
+            return Err(
+                "the adjoint of a step sliding on a switching surface (spec/methods.md §16.7)"
+                    .into(),
+            );
+        }
+        let mut q = vec![0.0; self.np.max(n) - n];
+        for (i, &k) in self.ks.iter().enumerate() {
+            q[k] = if mode.side[i] < 0 {
+                f64::INFINITY
+            } else {
+                f64::NEG_INFINITY
+            };
+        }
+        Ok(q)
+    }
+
     /// `p` with the shifts of the sides of `mode` (sliding surfaces are
     /// held too: a sliding field is made of held ones).
     fn ext(&self, p: &[f64], mode: &Mode) -> Vec<f64> {
