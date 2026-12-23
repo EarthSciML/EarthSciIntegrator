@@ -48,17 +48,25 @@ fn config(max: f64, reltol: f64) -> Value {
     })
 }
 
+fn fixture(model: &str) -> Value {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/conformance/toys")
+        .join(model);
+    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+}
+
 fn run(test: &str, rc: &Value, model: &str) -> (ForwardRun<f64>, RunSpec<f64>) {
+    run_model(test, rc, &fixture(model))
+}
+
+fn run_model(test: &str, rc: &Value, model: &Value) -> (ForwardRun<f64>, RunSpec<f64>) {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
         .join("regime_jump")
         .join(test);
     let _ = std::fs::remove_dir_all(&dir);
     let src = dir.join("src");
     std::fs::create_dir_all(&src).unwrap();
-    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/conformance/toys")
-        .join(model);
-    std::fs::copy(fixture, src.join("model.esm")).unwrap();
+    std::fs::write(src.join("model.esm"), serde_json::to_vec(model).unwrap()).unwrap();
     std::fs::write(src.join("run.json"), serde_json::to_vec(rc).unwrap()).unwrap();
     let out = dir.join("plan");
     plan(&src.join("run.json"), &Options::default(), &AstDiffBands)
@@ -190,6 +198,7 @@ fn a_map_that_jumps_at_the_switch() {
 
     event_error_is_controlled_after_a_cancelling_trial();
     whole_substep_past_the_switch_at_the_pre_switch_check();
+    quarter_probe_keeps_the_trial_jacobian();
 }
 
 /// D223: with Forward Euler, which decays faster than the solution, the
@@ -218,6 +227,37 @@ fn whole_substep_past_the_switch_at_the_pre_switch_check() {
             );
         }
     }
+}
+
+fn quarter_probe_keeps_the_trial_jacobian() {
+    use earthsci_integrator::leaf::jacobian_reuse_stats;
+    use earthsci_integrator::tape::TapeRecord;
+
+    let mut model = fixture("regime_jump.esm");
+    let bx = &mut model["models"]["Box"];
+    bx["variables"]["h"] = json!({"type": "parameter", "default": 0.0});
+    // Multiply the decay rate by 1 + h so the coarse probe crosses first
+    // and its Jacobian differs from the one a quarter would form.
+    bx["equations"][2]["rhs"]["expr"]["args"][0] = json!({"op": "-", "args": [-1, "h"]});
+    let mut rc = config(0.5, 1e-3);
+    rc["schedule"]["sequence"][0]["subcycle"]["sequence"][0]["bind_dt"] = json!({"Box.h": "leaf"});
+    rc["schedule"]["sequence"][0]["tolerance"]["reuse_jacobian"] = json!("trial");
+    let (formed, _) = jacobian_reuse_stats();
+    let (out, spec) = run_model("trial_quarter_probe", &rc, &model);
+    let substeps: usize = out
+        .tape
+        .records
+        .iter()
+        .filter_map(|record| match record {
+            TapeRecord::Subcycle {
+                groups: Some(groups),
+                ..
+            } => Some(groups.iter().sum::<usize>()),
+            _ => None,
+        })
+        .sum();
+    assert_eq!(last(&out, &spec, "Box.z"), [0.0, 0.0]);
+    assert_eq!(2 * (jacobian_reuse_stats().0 - formed), substeps as u64);
 }
 
 fn event_error_is_controlled_after_a_cancelling_trial() {

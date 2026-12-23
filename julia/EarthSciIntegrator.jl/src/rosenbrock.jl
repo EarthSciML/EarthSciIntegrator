@@ -193,7 +193,7 @@ The Jacobians of the trials from one start point of a grouped subcycle with
 (kept through the second half, for the retries) and the most recent. With
 `"trial"` (D273, `trial`), every step of the trial uses the start's, and
 `factors` keeps per leaf the factors of W the first run of a pair formed, by
-the pair and the step's index in the run, until the second run takes them.
+the pair and the step's index in the run, until the second run ends.
 """
 struct TrialJacobians
     start::Float64
@@ -230,11 +230,18 @@ second run's steps take the factors of the first's step of the same index.
 """
 function with_trial_role(f, on::Bool, role::Symbol, pair::Int)
     on || return f()
-    outer = get(task_local_storage(), :esi_trial_role, nothing)
+    tls = task_local_storage()
+    outer = get(tls, :esi_trial_role, nothing)
+    cache = get(tls, :esi_jac_reuse, nothing)
     task_local_storage(:esi_trial_role, (role, pair, Dict{String, Int}()))
     try
         return f()
     finally
+        if role === :second && cache !== nothing
+            for kept in values(cache.factors)
+                isempty(kept) || filter!(entry -> first(entry.first) != pair, kept)
+            end
+        end
         task_local_storage(:esi_trial_role, outer)
     end
 end
@@ -259,16 +266,12 @@ jacobian_reuse_mode(v) = v === false ? :off : v === true ? :start : v == "trial"
 """The process's counts of Rosenbrock Jacobians in trials that reuse them (D219): formed, reused."""
 const JAC_REUSE_STATS = (Threads.Atomic{Int}(0), Threads.Atomic{Int}(0))
 
-"""`f()` with a fresh Jacobian cache from `start` unless `mode` is `:off` (a locate probe's trials, D219), the caller's restored after."""
+"""Run a locate probe with a fresh point cache (D219) or the enclosing trial matrix (D273)."""
 function with_trial_jacobians(f, mode::Symbol, start::Float64, writes = nothing)
     mode === :off && return f()
-    outer = get(task_local_storage(), :esi_jac_reuse, nothing)
-    task_local_storage(:esi_jac_reuse, TrialJacobians(start, writes, mode === :trial))
-    try
-        return f()
-    finally
-        task_local_storage(:esi_jac_reuse, outer)
-    end
+    # A probe's quarters each factor their own matrix, even inside another pair.
+    mode === :trial && return task_local_storage(f, :esi_trial_role, nothing)
+    return task_local_storage(f, :esi_jac_reuse, TrialJacobians(start, writes))
 end
 
 _same_bits(a::AbstractVector, b::AbstractVector) =
@@ -341,6 +344,11 @@ J(uₙ) and f_t(uₙ) at `(u, p, t)` and the factors of Ŵ (spec/methods.md §4.
 `ft` is `nothing` when it is not formed.
 """
 function rosenbrock_linearization(m::RosenbrockMethod, ctx::RosenbrockContext, u, p, t, h, workspace = nothing)
+    J, ft, F, _ = _rosenbrock_linearization(m, ctx, u, p, t, h, workspace)
+    return J, ft, F
+end
+
+function _rosenbrock_linearization(m, ctx, u, p, t, h, workspace)
     T = promote_type(eltype(u), eltype(p))
     N = length(u)
     # Operators add their entries into J. A workspace's is cleared even after
@@ -353,7 +361,7 @@ function rosenbrock_linearization(m::RosenbrockMethod, ctx::RosenbrockContext, u
     # factors from it for a step of its size.
     if reuse !== nothing && reuse[1].trial
         out = _trial_linearization(m, ctx, reuse, u, p, t, h, workspace)
-        out === nothing || return out
+        out === nothing || return (out..., true)
     end
     cached = reuse === nothing ? nothing : _trial_jacobian(reuse, u, t)
     if cached === nothing
@@ -387,8 +395,9 @@ function rosenbrock_linearization(m::RosenbrockMethod, ctx::RosenbrockContext, u
         _save_trial_jacobian!(reuse, u, t, J)
         Threads.atomic_add!(JAC_REUSE_STATS[1], 1)
         F = factor(J)
+        cached = nothing
     end
-    return J, ft, F
+    return J, ft, F, cached !== nothing && reuse[1].trial
 end
 
 """
@@ -406,11 +415,11 @@ function _trial_linearization(m::RosenbrockMethod, ctx::RosenbrockContext, reuse
     start === nothing && return nothing
     T = promote_type(eltype(u), eltype(p))
     N = length(u)
-    kept = get!(() -> Dict{Tuple{Int, Int}, Any}(), cache.factors, id)
     role = _trial_role_step(id)
     F = nothing
     if role !== nothing && role[1] === :second
-        got = pop!(kept, (role[2], role[3]), nothing)
+        kept = get(cache.factors, id, nothing)
+        got = kept === nothing ? nothing : pop!(kept, (role[2], role[3]), nothing)
         if got !== nothing
             if _same_trial_step_size(t, h, got[3], got[2])
                 F = got[1]
@@ -425,6 +434,7 @@ function _trial_linearization(m::RosenbrockMethod, ctx::RosenbrockContext, reuse
         F = factor_W(start.J, α, ctx.ls; mass = ctx.mass)
         issuccess_lu(F) || return nothing
         if role !== nothing && role[1] === :first
+            kept = get!(() -> Dict{Tuple{Int, Int}, Any}(), cache.factors, id)
             kept[(role[2], role[3])] = (F, h, t)
             Threads.atomic_add!(TRIAL_FACTOR_STATS[1], 1)
         elseif role !== nothing
@@ -455,34 +465,25 @@ number of f evaluations, and whether W was singular or a stage state violated
 same as last, evaluated at `tk1`) or `nothing`.
 """
 function rosenbrock_stages(m::RosenbrockMethod, ctx::RosenbrockContext, u, p, t, h, k1 = nothing; tk1 = t, workspace = nothing)
-    st = _rosenbrock_stages(m, ctx, u, p, t, h, k1; tk1, workspace)
-    # D273: a step on the trial start's Jacobian or on taken factors that
-    # leaves a non-finite state is taken again with its own Jacobian and
-    # factors.
-    if st.u1 !== nothing && !all(isfinite, st.u1)
-        reuse = _trial_reuse(u)
-        if reuse !== nothing && reuse[1].trial
-            Threads.atomic_add!(TRIAL_FACTOR_STATS[5], 1)
-            tls = task_local_storage()
-            saved = tls[:esi_jac_reuse]
-            tls[:esi_jac_reuse] = nothing
-            try
-                st = _rosenbrock_stages(m, ctx, u, p, t, h, k1; tk1, workspace)
-            finally
-                tls[:esi_jac_reuse] = saved
-            end
+    st, reused = _rosenbrock_stages(m, ctx, u, p, t, h, k1; tk1, workspace)
+    # D273: retake a non-finite step that used the trial matrix or its factors.
+    if reused && st.u1 !== nothing && !all(isfinite, st.u1)
+        Threads.atomic_add!(TRIAL_FACTOR_STATS[5], 1)
+        retake, _ = task_local_storage(:esi_jac_reuse, nothing) do
+            _rosenbrock_stages(m, ctx, u, p, t, h, k1; tk1, workspace)
         end
+        return merge(retake, (; nf = st.nf + retake.nf))
     end
     return st
 end
 
 function _rosenbrock_stages(m::RosenbrockMethod, ctx::RosenbrockContext, u, p, t, h, k1 = nothing; tk1 = t, workspace = nothing)
     T = promote_type(eltype(u), eltype(p))
-    J, ft, F = rosenbrock_linearization(m, ctx, u, p, t, h, workspace)
+    J, ft, F, reused = _rosenbrock_linearization(m, ctx, u, p, t, h, workspace)
     N = length(u)
     nf = 0
     if !issuccess_lu(F)
-        return (; singular = true, violation = false, nf, J, ft, F, U = nothing, fv = nothing, k = nothing, u1 = nothing)
+        return (; singular = true, violation = false, nf, J, ft, F, U = nothing, fv = nothing, k = nothing, u1 = nothing), reused
     end
     violation = false
     if m.form === :rosenbrock23
@@ -520,7 +521,7 @@ function _rosenbrock_stages(m::RosenbrockMethod, ctx::RosenbrockContext, u, p, t
         return (;
             singular = false, violation, nf, J, ft, F, U = [convert(Vector{T}, u), U2], fv = [f0, f1],
             k = [kk1, kk2], u1,
-        )
+        ), reused
     end
     s = m.s
     U = Vector{Vector{T}}(undef, s)
@@ -560,7 +561,7 @@ function _rosenbrock_stages(m::RosenbrockMethod, ctx::RosenbrockContext, u, p, t
     for i in 1:s
         m.b[i] == 0 || _addto!(u1, m.b[i], k[i])
     end
-    return (; singular = false, violation, nf, J, ft, F, U, fv, k, u1)
+    return (; singular = false, violation, nf, J, ft, F, U, fv, k, u1), reused
 end
 
 # Dispatch on the stage data before doing the per-element error arithmetic.

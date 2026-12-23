@@ -711,6 +711,23 @@ end
     end
 end
 
+@testset "the quarter probe keeps the trial Jacobian" begin
+    model = _tj_model()
+    box = model["models"]["Box"]
+    box["variables"]["h"] = Dict("type" => "parameter", "default" => 0.0)
+    # Multiply the decay rate by 1 + h so the coarse probe crosses first
+    # and its Jacobian differs from the one a quarter would form.
+    box["equations"][3]["rhs"]["expr"]["args"][1] = Dict("op" => "-", "args" => [-1, "h"])
+    rc = _tj_config(0.5, 1.0e-3)
+    sub = rc["schedule"]["sequence"][1]
+    sub["subcycle"]["sequence"][1]["bind_dt"] = Dict("Box.h" => "leaf")
+    sub["tolerance"]["reuse_jacobian"] = "trial"
+    formed = TT.JAC_REUSE_STATS[1][]
+    run, pp, _ = _tt_run(rc, model)
+    @test _tt_values(run, pp, "Box.z") == [0.0, 0.0]
+    @test TT.JAC_REUSE_STATS[1][] - formed == _tt_substeps(run) ÷ 2
+end
+
 # toy_regime_fold (spec/toy-problems.md §1.21, D228), as
 # rust/earthsci-integrator/tests/regime_fold.rs tests it: `path`'s comparison
 # reads the regime `code`, so its switching function jumps where `x` crosses

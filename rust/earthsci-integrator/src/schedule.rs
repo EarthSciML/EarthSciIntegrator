@@ -178,11 +178,21 @@ pub struct GroupTolerance {
     /// Which held inputs of each held operator `hold` names and which
     /// located regime each is, found once for all its trials.
     pub(crate) masks: Arc<crate::forcing::HoldMasks>,
-    /// `tolerance.reuse_jacobian`: `true` (D219), the child's Rosenbrock
-    /// leaves form their Jacobian once per start point of the trials;
-    /// `"trial"` (D273), every step of a trial uses the start's and the
-    /// steps of one size share its factorization.
-    pub reuse_jacobian: crate::leaf::JacobianReuse,
+    /// Whether the child's Rosenbrock leaves reuse Jacobians in grouped trials.
+    pub reuse_jacobian: bool,
+    trial_jacobian: bool,
+}
+
+impl GroupTolerance {
+    /// The configured reuse mode (spec/methods.md §18.3).
+    pub fn jacobian_reuse_mode(&self) -> crate::leaf::JacobianReuse {
+        use crate::leaf::JacobianReuse;
+        match (self.reuse_jacobian, self.trial_jacobian) {
+            (false, _) => JacobianReuse::Off,
+            (true, false) => JacobianReuse::Start,
+            (true, true) => JacobianReuse::Trial,
+        }
+    }
 }
 
 /// The Rosenbrock methods whose order holds with any Jacobian
@@ -1600,7 +1610,8 @@ impl<T: Scalar> Schedule<T> {
                     masks: Arc::new(crate::forcing::HoldMasks::new(hold.clone(), located)),
                     hold,
                     locate,
-                    reuse_jacobian,
+                    reuse_jacobian: reuse_jacobian != crate::leaf::JacobianReuse::Off,
+                    trial_jacobian: reuse_jacobian == crate::leaf::JacobianReuse::Trial,
                     order,
                 }
             },
@@ -4428,8 +4439,10 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
             self.check_stop()?;
             // Keep this start's Jacobians through retries and the locator,
             // then discard them when an accepted pair moves the start.
-            let reuse = (tol.reuse_jacobian != crate::leaf::JacobianReuse::Off)
-                .then(|| crate::leaf::JacReuseScope::enter::<T>(a, tol.reuse_jacobian));
+            let reuse_mode = tol.jacobian_reuse_mode();
+            let reuse = tol
+                .reuse_jacobian
+                .then(|| crate::leaf::JacReuseScope::enter::<T>(a, reuse_mode));
             let (history, r0, r1, regime) = match carried.take() {
                 Some((history, r0, r1, regime)) => (history, r0, r1, Some(regime)),
                 None => {
@@ -4603,10 +4616,10 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                             .is_ok_and(|rb| l.changed(&masks, ra, &rb).iter().any(|&c| c))
                         {
                             let counts = (self.rhs_calls, self.integral, self.stop_states.len());
-                            let _reuse = (tol.reuse_jacobian != crate::leaf::JacobianReuse::Off)
-                                .then(|| {
-                                    crate::leaf::JacReuseScope::enter::<T>(a, tol.reuse_jacobian)
-                                });
+                            // D219 uses a separate point cache for the probe.
+                            // D273 keeps the trial's matrix, with no pair role.
+                            let _reuse = (reuse_mode == crate::leaf::JacobianReuse::Start)
+                                .then(|| crate::leaf::JacReuseScope::enter::<T>(a, reuse_mode));
                             let quarters = self.probe_quarters(
                                 &gr.child,
                                 after,

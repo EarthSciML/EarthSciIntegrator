@@ -167,10 +167,11 @@ struct LeafJacobians<T> {
     // The second half must not evict the trial start used by retries.
     start: Option<Rc<JacAt<T>>>,
     recent: Option<Rc<JacAt<T>>>,
+    trial_start: Option<Rc<MatrixStorage<T>>>,
     /// `reuse_jacobian: "trial"` (D273): the factors of `σI − J` the
     /// first run of a pair formed, with the start and size of the step
     /// they were formed for, by the pair and the step's index in the run,
-    /// until the second run takes them.
+    /// until the second run takes them or ends.
     factors: HashMap<(u64, usize), (LinearSolver<T>, f64, f64)>,
 }
 
@@ -179,6 +180,7 @@ impl<T> Default for LeafJacobians<T> {
         LeafJacobians {
             start: None,
             recent: None,
+            trial_start: None,
             factors: HashMap::new(),
         }
     }
@@ -297,7 +299,14 @@ impl<T: Scalar> TrialRunScope<T> {
 
 impl<T: Scalar> Drop for TrialRunScope<T> {
     fn drop(&mut self) {
-        with_trial::<T, _>(|c| c.role = TrialRole::Own);
+        with_trial::<T, _>(|c| {
+            if let TrialRole::Second(pair) = c.role {
+                for leaf in c.leaves.values_mut() {
+                    leaf.factors.retain(|&(p, _), _| p != pair);
+                }
+            }
+            c.role = TrialRole::Own;
+        });
     }
 }
 
@@ -370,8 +379,16 @@ fn trial_jacobian<T: Scalar>(leaf: &str, u: &[T], t: f64, p: &[f64]) -> Option<R
 }
 
 /// Under D273, the leaf's Jacobian at the trial start, when formed.
-fn trial_start_jacobian<T: Scalar>(leaf: &str) -> Option<Rc<JacAt<T>>> {
-    with_trial::<T, _>(|c| c.leaves.get(leaf)?.start.clone()).flatten()
+fn trial_start_jacobian<T: Scalar>(leaf: &str) -> Option<Rc<MatrixStorage<T>>> {
+    with_trial::<T, _>(|c| c.leaves.get(leaf)?.trial_start.clone()).flatten()
+}
+
+fn save_trial_start_jacobian<T: Scalar>(leaf: &str, t: f64, jac: &MatrixStorage<T>) {
+    with_trial::<T, _>(|c| {
+        if t.to_bits() == c.start {
+            c.leaves.entry(leaf.to_owned()).or_default().trial_start = Some(Rc::new(jac.clone()));
+        }
+    });
 }
 
 /// Under D273, the role of the run in progress and the index of this leaf's
@@ -2093,9 +2110,10 @@ impl<T: Scalar> LeafSpec<T> {
                     let trial = trial_reuse && with_trial::<T, _>(|_| ()).is_some();
                     let mut step = |w: &mut RosWork<T>, allow_cached| {
                         let use_cache = trial_reuse && allow_cached;
+                        let match_point = use_cache && !trial;
                         let mut reused = false;
                         let mut jac = |o: &mut MatrixStorage<T>, uu: &[T], tt: f64| {
-                            if use_cache {
+                            if match_point {
                                 let mut cached = None;
                                 b.model(uu, &[], |state, _| {
                                     cached = trial_jacobian(leaf, state, tt, call.p);
@@ -2120,7 +2138,7 @@ impl<T: Scalar> LeafSpec<T> {
                             if trial_reuse {
                                 crate::lanes::count(&JAC_REUSE_STATS[0], 1);
                             }
-                            if use_cache {
+                            if match_point {
                                 b.model(uu, &[], |state, _| {
                                     save_trial_jacobian(leaf, state, tt, call.p, o);
                                 });
@@ -2160,7 +2178,7 @@ impl<T: Scalar> LeafSpec<T> {
                         if let Some((TrialRole::Second(pair), k)) = role {
                             if let Some(lu) = take_trial_factor::<T>(leaf, pair, k, t, h) {
                                 crate::lanes::count(&TRIAL_FACTOR_STATS[1], 1);
-                                w.lu = lu;
+                                w.reuse_trial_factors(lu);
                                 let out = m.step_factored(
                                     w,
                                     &mut f,
@@ -2182,7 +2200,7 @@ impl<T: Scalar> LeafSpec<T> {
                             }
                         }
                         if let Some(start) = &start {
-                            w.jac.clone_from(&start.matrix);
+                            w.jac.clone_from(start);
                             reused = true;
                             crate::profile::count(
                                 &self.id,
@@ -2192,24 +2210,25 @@ impl<T: Scalar> LeafSpec<T> {
                             crate::lanes::count(&JAC_REUSE_STATS[1], 1);
                         } else {
                             jac(&mut w.jac, u, t);
+                            save_trial_start_jacobian(leaf, t, &w.jac);
                         }
                         if m.factor_formed(w, h).is_none() {
                             return (RosOutcome::Singular, reused);
                         }
                         // The first run of a pair keeps its factors for the
                         // second's step of the same index.
+                        let out =
+                            m.step_factored(w, &mut f, ft, u, t, h, f0, norm, self.ros_end_value);
                         match role {
                             Some((TrialRole::First(pair), k)) => {
                                 crate::lanes::count(&TRIAL_FACTOR_STATS[0], 1);
-                                put_trial_factor(leaf, pair, k, (w.lu.clone(), h, t));
+                                put_trial_factor(leaf, pair, k, (w.take_trial_factors(), h, t));
                             }
                             Some((TrialRole::Second(_), _)) => {
                                 crate::lanes::count(&TRIAL_FACTOR_STATS[2], 1);
                             }
                             _ => {}
                         }
-                        let out =
-                            m.step_factored(w, &mut f, ft, u, t, h, f0, norm, self.ros_end_value);
                         (out, reused)
                     };
                     let (mut o, reused) = step(w, true);
@@ -3725,6 +3744,36 @@ mod tests {
         // Dropped, not kept for a later step.
         assert!(take_trial_factor::<f64>(leaf, 1, 1, m, h1).is_none());
         assert!(trial_factor_refusals().0 > refused);
+    }
+
+    #[test]
+    fn second_run_releases_unmatched_trial_factors() {
+        let scope = JacReuseScope::enter::<f64>(0.0, JacobianReuse::Trial);
+        let first = scope.first_run::<f64>().unwrap();
+        for k in 0..2 {
+            let lu = LinearSolver::<f64>::new(LinsolveKind::DenseLu, Structure::Dense, 2).unwrap();
+            put_trial_factor("leaf", 1, k, (lu, 0.25, k as f64 * 0.25));
+        }
+        drop(first);
+        let second = scope.second_run::<f64>().unwrap();
+        assert!(take_trial_factor::<f64>("leaf", 1, 0, 0.5, 0.25).is_some());
+        drop(second);
+        assert!(take_trial_factor::<f64>("leaf", 1, 1, 0.75, 0.25).is_none());
+    }
+
+    #[test]
+    fn trial_start_cache_stores_only_the_matrix() {
+        let _scope = JacReuseScope::enter::<f64>(0.0, JacobianReuse::Trial);
+        let mut jac = MatrixStorage::zeros(Structure::Dense, 1);
+        jac.add(0, 0, 2.0);
+        save_trial_start_jacobian("leaf", 0.0, &jac);
+        save_trial_start_jacobian(
+            "leaf",
+            0.5,
+            &MatrixStorage::<f64>::zeros(Structure::Dense, 1),
+        );
+        assert_eq!(*trial_start_jacobian::<f64>("leaf").unwrap(), jac);
+        assert!(trial_jacobian("leaf", &[1.0], 0.0, &[]).is_none());
     }
 
     #[test]

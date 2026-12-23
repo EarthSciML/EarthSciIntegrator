@@ -120,9 +120,30 @@ fn trial_jacobian_is_planned_as_given() {
         serde_json::from_slice(&std::fs::read(out.join("plan.json")).unwrap()).unwrap();
     let sub = &p["schedule"]["sequence"][0]["tolerance"];
     assert_eq!(sub["reuse_jacobian"], json!("trial"), "{sub}");
-    assert!(load_plan::<f64>(&out)
-        .and_then(|lp| RunSpec::<f64>::with_problem(lp.problem, &lp.run_config, lp.tspan, None))
-        .is_ok());
+    use earthsci_integrator::leaf::JacobianReuse;
+    for (value, enabled, mode) in [
+        (json!("trial"), true, JacobianReuse::Trial),
+        (json!(true), true, JacobianReuse::Start),
+        (json!(false), false, JacobianReuse::Off),
+    ] {
+        p["schedule"]["sequence"][0]["tolerance"]["reuse_jacobian"] = value;
+        std::fs::write(out.join("plan.json"), serde_json::to_vec(&p).unwrap()).unwrap();
+        let lp = load_plan::<f64>(&out).unwrap();
+        let spec = RunSpec::with_problem(lp.problem, &lp.run_config, lp.tspan, None).unwrap();
+        let SNode::Sequence { children, .. } = &spec.schedule.root else {
+            panic!("expected a sequence");
+        };
+        let SNode::GroupedSubcycle {
+            tolerance: Some(tol),
+            ..
+        } = &children[0]
+        else {
+            panic!("expected a grouped subcycle with tolerance");
+        };
+        let flag: bool = tol.reuse_jacobian;
+        assert_eq!(flag, enabled);
+        assert_eq!(tol.jacobian_reuse_mode(), mode);
+    }
     // Another value is refused.
     p["schedule"]["sequence"][0]["tolerance"]["reuse_jacobian"] = json!("start");
     std::fs::write(out.join("plan.json"), serde_json::to_vec(&p).unwrap()).unwrap();
