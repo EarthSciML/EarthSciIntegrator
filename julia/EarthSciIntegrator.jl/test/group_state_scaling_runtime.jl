@@ -141,3 +141,134 @@ end
         GSS.GROUP_WRITE_CHECK[] = check
     end
 end
+
+function _gss_first_held_samples(h, u, p, scopes)
+    for scope in scopes
+        task_local_storage(:esi_group_cells, scope) do
+            GSS.held_values(h, u, p, 0.0)
+        end
+    end
+    return
+end
+
+"""toy_regime_switch's `hold` case: bytes per first sample and substep, and the substep count."""
+function _gss_held_bytes_per_trial(n, reads)
+    fix = joinpath(PFIX, "toy_regime_switch")
+    config = JSON.parsefile(joinpath(fix, "hold.run.json"))
+    model = JSON.parsefile(joinpath(fix, config["model"]))
+    model["index_sets"]["cell"]["size"] = n
+    box = model["models"]["Box"]
+    for v in values(box["variables"])
+        haskey(v, "default") && v["default"] isa Vector && (v["default"] = fill(first(v["default"]), n))
+    end
+    singleton = reads === :singleton_jacobian
+    jacobian = reads === :mixed_jacobian || singleton
+    mixed = reads === :mixed || jacobian || reads === :mixed_operator
+    if reads !== :local
+        # Use the same cross-cell forcing as the grouped runtime test.
+        box["variables"]["on"]["units"] = "s"
+        on, x, y = box["equations"][1:3]
+        at(name, i, j = "j") = Dict("op" => "index", "args" => (singleton ? Any[name, i, j] : Any[name, i]))
+        k = at("k", "i")
+        # With a constant held forcing, the scalar operator has an exact
+        # solution independent of each group's adaptive step sizes.
+        on["rhs"]["expr"] = reads === :mixed_operator ? k : Dict("op" => "+", "args" => Any["t", k])
+        fixed = at("on", 1, 1)
+        own = at("on", "i")
+        if mixed
+            box["variables"]["k"]["default"] = repeat([2.0, 3.0], n ÷ 2)
+        end
+        tendency = mixed ? Dict("op" => "-", "args" => [own, fixed]) : fixed
+        if jacobian
+            box["variables"]["x"]["default"] = 1.0
+            tendency = Dict("op" => "*", "args" => [at("x", "i"), tendency])
+        elseif reads in (:operator, :mixed_operator)
+            box["operators"] = Dict(
+                "twice" => Dict(
+                    "params" => ["s"], "body" => Dict("op" => "*", "args" => Any[2.0, "s"])
+                )
+            )
+            arg = mixed ? own : fixed
+            call = Dict(
+                "op" => "apply_operator", "args" => [], "name" => "twice", "bindings" => Dict("s" => arg)
+            )
+            tendency = mixed ? Dict("op" => "-", "args" => [call, fixed]) : call
+        end
+        x["rhs"]["expr"] = tendency
+        y["rhs"]["expr"] = 0.0
+        if singleton
+            model["index_sets"]["layer"] = Dict("kind" => "interval", "size" => 1)
+            box["equations"] = [on, x, y]
+            delete!(box["variables"], "xr")
+            for name in ("on", "x", "y", "k")
+                push!(box["variables"][name]["shape"], "layer")
+            end
+            box["variables"]["k"]["default"] = [[v] for v in box["variables"]["k"]["default"]]
+            for eq in box["equations"]
+                push!(eq["rhs"]["output_idx"], "j")
+                eq["rhs"]["ranges"]["j"] = Dict("from" => "layer")
+            end
+        end
+    end
+    dir = mktempdir()
+    write(joinpath(dir, "model.esm"), JSON.json(model))
+    config["model"] = "model.esm"
+    config["schedule"]["sequence"][1]["tolerance"]["reuse_jacobian"] = true
+    write(joinpath(dir, "run.json"), JSON.json(config))
+    out = joinpath(dir, "plan")
+    mkpath(out)
+    GSS.write_plan(GSS.plan(joinpath(dir, "run.json")), out)
+    GSS.forward!(first(GSS.build_plan_run(out)))   # compiles
+    run, pp = GSS.build_plan_run(out)
+    h = only(GSS.values_of_held(pp.prob)).held
+    @test h.names == ["Box.on"]
+    cps = GSS.CellPrograms(["cell"])
+    cells = GSS.group_cells([n])
+    u, p = pp.prob.u0, pp.prob.p
+    _gss_first_held_samples(h, u, p, [GSS.GroupCells(cps, first(cells))])
+    scopes = [GSS.GroupCells(cps, cell) for cell in cells]
+    first_bytes = @allocated _gss_first_held_samples(h, u, p, scopes)
+    if reads !== :local
+        task_local_storage(:esi_group_cells, last(scopes)) do
+            @test GSS.held_values(h, u, p, 0.0) == (mixed ? [[2.0, 3.0]] : [[2.0]])
+        end
+    end
+    bytes = @allocated GSS.forward!(run; history = true)
+    @test run.retcode == "Success"
+    if mixed
+        x = run.u[GSS.variable_dofs(pp.prob, "Box.x")]
+        odd, even = @view(x[1:2:end]), @view(x[2:2:end])
+        if jacobian
+            @test all(==(1.0), odd)
+            @test all(v -> isapprox(v, exp(2); rtol = 0.002), even)
+        elseif reads === :mixed_operator
+            @test all(v -> v ≈ 4.0, odd)
+            @test all(v -> v ≈ 8.0, even)
+        else
+            @test all(iszero, odd)
+            @test all(v -> v ≈ 2.0, even)
+        end
+    end
+    k = sum(sum(r.groups) for r in run.tape.records if r isa GSS.SubcycleRecord)
+    return first_bytes / n, bytes / k, k
+end
+
+@testset "a group's trial with a held input allocates independently of the cells (D281)" begin
+    check = GSS.GROUP_WRITE_CHECK[]
+    GSS.GROUP_WRITE_CHECK[] = false
+    try
+        n = 256
+        for reads in (:local, :fixed, :mixed, :operator, :mixed_jacobian, :mixed_operator, :singleton_jacobian)
+            @testset "$reads held reads" begin
+                first_small, small, k1 = _gss_held_bytes_per_trial(n, reads)
+                first_large, large, k4 = _gss_held_bytes_per_trial(4n, reads)
+                @test k4 == 4 * k1
+                # A field-sized Bool mask would add 768 bytes to each first sample.
+                @test first_large <= first_small + 256
+                @test large <= 1.05 * small
+            end
+        end
+    finally
+        GSS.GROUP_WRITE_CHECK[] = check
+    end
+end
