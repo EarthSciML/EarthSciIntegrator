@@ -470,6 +470,15 @@ pub struct DataOptions {
     /// ([`crate::passes::check`]). Not the planner's passes, which the run
     /// config switches (spec/run-config.md §7.6).
     pub passes: earthsci_ast::PassSwitches,
+    /// The gridded fields a run of the plan differentiates (spec/adjoint.md
+    /// §6.3, D279): array parameters, each a name or a pattern (`*` matches
+    /// any characters) as `fields:` in `adjoint.wrt` writes it. The plan's
+    /// own adjoint's `fields:` are added. Each is read from a run-time slot
+    /// and held in the problem's parameter vector, one parameter `x[k]` per
+    /// element in column-major order, so that `fields:` in a run's `wrt`
+    /// finds it. A name that no document reads as an array parameter, or
+    /// that is data-fed, is refused.
+    pub fields: Vec<String>,
 }
 
 /// One data-fed parameter of the plan's `forcing` (spec/plan.md §3).
@@ -542,6 +551,8 @@ pub struct ForcingTimeline {
 struct ArrayInputsRegistry {
     programs: std::sync::Mutex<Vec<std::sync::Weak<Program>>>,
     fixed: std::sync::Mutex<BTreeMap<String, String>>,
+    /// Fields whose values are supplied through ranges in `p`.
+    fields: std::sync::OnceLock<BTreeSet<String>>,
     /// Each array parameter set so far: a version that changes when its
     /// values change, bit for bit, and the values (D250: the kept values
     /// are evaluated again only when what they read changes).
@@ -672,6 +683,10 @@ impl ForcingTimeline {
         let _ = self.inputs.named.set((names, declared));
     }
 
+    pub(crate) fn register_parameter_fields(&self, fields: BTreeSet<String>) {
+        let _ = self.inputs.fields.set(fields);
+    }
+
     /// Sets the values of the array parameter `name`, column-major, for
     /// every later evaluation of the plan's documents, in place of its
     /// `default` (D218): the run-time option to run a loaded plan again
@@ -684,7 +699,8 @@ impl ForcingTimeline {
     /// (D265). Returns the number
     /// of the documents' programs that read it; setting one that a solve
     /// read when the plan was loaded (a bound or a scale) is an error, as is
-    /// a value of the wrong length.
+    /// a value of the wrong length. Update a field held in `p` through its
+    /// parameter range instead.
     pub fn set_array_parameter(&self, name: &str, values: &[f64]) -> Result<usize, String> {
         let Some(update) = self.prepare_array_parameter(name, values)? else {
             return Ok(0);
@@ -699,6 +715,16 @@ impl ForcingTimeline {
         name: &'a str,
         values: &[f64],
     ) -> Result<Option<ArrayParameterUpdate<'a>>, String> {
+        if self
+            .inputs
+            .fields
+            .get()
+            .is_some_and(|fields| fields.contains(name))
+        {
+            return Err(format!(
+                "field {name} is held in p: update its parameter range in p instead of using set_array_parameter"
+            ));
+        }
         if let Some((names, declared)) = self.inputs.named.get() {
             if !names.contains(name) && declared.contains(name) {
                 return Err(format!(

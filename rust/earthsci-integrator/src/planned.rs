@@ -141,8 +141,9 @@ pub(crate) enum ArraySlots {
     /// Every shaped parameter with a value and no `update`.
     All,
     /// The named ones: those the host sets between runs, and those the
-    /// integrator binds itself (increment parameters, held arrays).
-    Named(BTreeSet<String>),
+    /// integrator binds itself (increment parameters, held arrays, and
+    /// gradient fields matched by the patterns).
+    Named(BTreeSet<String>, Vec<String>),
 }
 
 /// [`ArraySlots::None`], for a plan whose documents bake every array
@@ -150,14 +151,17 @@ pub(crate) enum ArraySlots {
 static NO_ARRAY_SLOTS: ArraySlots = ArraySlots::None;
 
 impl ArraySlots {
-    /// These slots and the array parameters in `extra`, which the
-    /// integrator binds itself. With internal bindings, the loaders without
+    /// These slots plus the integrator's own names and field patterns.
+    /// With internal bindings, the loaders without
     /// an array names argument keep all arrays in slots.
-    fn with(&self, extra: &BTreeSet<String>) -> ArraySlots {
+    fn with(&self, extra: &BTreeSet<String>, fields: &[String]) -> ArraySlots {
         match self {
-            _ if extra.is_empty() => self.clone(),
+            _ if extra.is_empty() && fields.is_empty() => self.clone(),
             ArraySlots::None | ArraySlots::All => ArraySlots::All,
-            ArraySlots::Named(names) => ArraySlots::Named(names.union(extra).cloned().collect()),
+            ArraySlots::Named(names, patterns) => ArraySlots::Named(
+                names.union(extra).cloned().collect(),
+                patterns.iter().chain(fields).cloned().collect(),
+            ),
         }
     }
 
@@ -167,8 +171,19 @@ impl ArraySlots {
         match self {
             ArraySlots::None => RuntimeArrayParameters::None,
             ArraySlots::All => RuntimeArrayParameters::All,
-            ArraySlots::Named(names) => {
-                RuntimeArrayParameters::Named(names.intersection(declared).cloned().collect())
+            ArraySlots::Named(names, fields) => {
+                let mut selected: BTreeSet<_> = names.intersection(declared).cloned().collect();
+                if !fields.is_empty() {
+                    selected.extend(
+                        declared
+                            .iter()
+                            .filter(|name| {
+                                fields.iter().any(|pat| crate::schedule::glob(pat, name))
+                            })
+                            .cloned(),
+                    );
+                }
+                RuntimeArrayParameters::Named(selected)
             }
         }
     }
@@ -320,7 +335,7 @@ impl<'a> PlanDocs<'a> {
     /// recording what it declares under named slots.
     fn slots_for(&self, doc: &Value) -> RuntimeArrayParameters {
         match self.src.slots() {
-            ArraySlots::Named(_) => self.slots_for_declared(declared_array_parameters(doc)),
+            ArraySlots::Named(..) => self.slots_for_declared(declared_array_parameters(doc)),
             slots => slots.for_declared(&BTreeSet::new()),
         }
     }
@@ -328,7 +343,7 @@ impl<'a> PlanDocs<'a> {
     /// [`Self::slots_for`] of a document's text.
     fn slots_for_text(&self, rel: &str, text: &str) -> Result<RuntimeArrayParameters, String> {
         match self.src.slots() {
-            ArraySlots::Named(_) => Ok(self.slots_for_declared(
+            ArraySlots::Named(..) => Ok(self.slots_for_declared(
                 declared_array_parameters_of_text(text).map_err(|e| format!("{rel}: {e}"))?,
             )),
             slots => Ok(slots.for_declared(&BTreeSet::new())),
@@ -390,7 +405,7 @@ impl<'a> PlanDocs<'a> {
                 // Under named slots the names a document declares are read
                 // from its declarations alone; EarthSciAST parses it.
                 let arrays = match slots {
-                    ArraySlots::Named(_) => self.slots_for_text(rel, &self.src.read(rel)?)?,
+                    ArraySlots::Named(..) => self.slots_for_text(rel, &self.src.read(rel)?)?,
                     slots => slots.for_declared(&BTreeSet::new()),
                 };
                 build_input(
@@ -453,9 +468,10 @@ impl<'a> PlanDocs<'a> {
         // name; a plan without named slots keeps every array parameter in
         // one, as before (D265).
         let arrays = match self.src.slots() {
-            ArraySlots::Named(names) => {
+            slots @ ArraySlots::Named(..) => {
                 let declared = declared_array_parameters(&doc);
-                let r = ArraySlots::Named(names.iter().chain(held).cloned().collect())
+                let r = slots
+                    .with(&held.iter().cloned().collect(), &[])
                     .for_declared(&declared);
                 self.declared.borrow_mut().extend(declared);
                 r
@@ -670,10 +686,77 @@ pub(crate) enum ParamSource {
 /// length)` and the plan document's output length (spec/methods.md §16.2).
 type Remap = (Vec<(usize, usize, usize)>, usize);
 
+/// Counts of the work that is proportional to the parameter vector or to a
+/// gridded field held in it: whole copies of the parameter vector for step
+/// bindings, copies of a field's elements into a forcing buffer, and
+/// comparisons of a field's elements with a kept buffer. Tests opt in to
+/// these process-wide counters.
+#[doc(hidden)]
+pub mod field_work {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+
+    static ENABLED: AtomicBool = AtomicBool::new(false);
+    pub(crate) static PARAMETER_VECTORS: AtomicU64 = AtomicU64::new(0);
+    pub(crate) static FIELD_COPIES: AtomicU64 = AtomicU64::new(0);
+    pub(crate) static FIELD_COMPARISONS: AtomicU64 = AtomicU64::new(0);
+    pub(crate) static TAPED_PARAMETER_BYTES: AtomicU64 = AtomicU64::new(0);
+
+    pub fn set_enabled(on: bool) {
+        ENABLED.store(on, Relaxed);
+    }
+
+    /// The work counted while instrumentation was enabled.
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    pub struct Counts {
+        /// Whole copies of the parameter vector made for step bindings.
+        pub parameter_vectors: u64,
+        /// Copies of a field's elements out of the parameter vector.
+        pub field_copies: u64,
+        /// Comparisons of a field's elements with a kept buffer.
+        pub field_comparisons: u64,
+        /// Bytes of parameter values an adjoint's tape holds: each held
+        /// vector once, and each step's own entries.
+        pub taped_parameter_bytes: u64,
+    }
+
+    impl Counts {
+        /// The work done since `earlier`.
+        pub fn since(self, earlier: Counts) -> Counts {
+            Counts {
+                parameter_vectors: self.parameter_vectors - earlier.parameter_vectors,
+                field_copies: self.field_copies - earlier.field_copies,
+                field_comparisons: self.field_comparisons - earlier.field_comparisons,
+                taped_parameter_bytes: self.taped_parameter_bytes - earlier.taped_parameter_bytes,
+            }
+        }
+    }
+
+    pub fn counts() -> Counts {
+        Counts {
+            parameter_vectors: PARAMETER_VECTORS.load(Relaxed),
+            field_copies: FIELD_COPIES.load(Relaxed),
+            field_comparisons: FIELD_COMPARISONS.load(Relaxed),
+            taped_parameter_bytes: TAPED_PARAMETER_BYTES.load(Relaxed),
+        }
+    }
+
+    pub(crate) fn count(c: &AtomicU64) {
+        if ENABLED.load(Relaxed) {
+            c.fetch_add(1, Relaxed);
+        }
+    }
+
+    pub(crate) fn add(c: &AtomicU64, n: usize) {
+        if ENABLED.load(Relaxed) {
+            c.fetch_add(n as u64, Relaxed);
+        }
+    }
+}
+
 /// A document's scheduled array parameters, with a reusable forcing set.
 pub(crate) struct ArrayInputs {
     slots: Vec<(usize, Range<usize>)>,
-    cache: Mutex<Option<(u64, ForcingSet)>>,
+    cache: Mutex<Option<CachedArraySet>>,
     /// The kept observeds' values, when the document reads some from the
     /// kept document (spec/plan.md §6.12, D250).
     kept: Option<Arc<Kept>>,
@@ -684,6 +767,14 @@ pub(crate) struct ArrayInputs {
     /// other array inputs of the process has.
     reader: usize,
     id: u64,
+}
+
+struct CachedArraySet {
+    base_epoch: u64,
+    set: ForcingSet,
+    /// The scope's original field values, in slot order. A Float32 slot's
+    /// forcing buffer can differ from the values in `p`.
+    fields: Option<Vec<Arc<[f64]>>>,
 }
 
 /// A forcing set built under a parameter scope: the array inputs it is
@@ -698,16 +789,24 @@ struct ScopedSet {
 }
 
 /// The parameter scopes live on a thread: each parameter vector's address,
-/// length and id. And the forcing set each array inputs last built under
-/// one, by its reader index.
+/// length and id. And the forcing sets each array inputs last took under
+/// them on this thread, by its reader index, the most recent last: a copy
+/// of what the scope holds for every thread ([`ScopeShared`]), so that a
+/// hit takes no lock.
 #[derive(Default)]
 struct ParamScopes {
     live: Vec<LiveParams>,
-    sets: Vec<Option<ScopedSet>>,
-    /// Copies of the vectors of live scopes, by scope id, that no
-    /// [`BoundParams`] holds now: each equal to its vector.
+    bound: HashMap<(usize, usize), BoundParams>,
+    sets: Vec<Vec<ScopedSet>>,
+    /// Idle binding buffers for scopes without array parameters, by scope id.
     copies: Vec<(u64, Vec<f64>)>,
 }
+
+/// How many forcing sets a thread, and a scope, keeps per array inputs: a
+/// macro step that ends at a forcing refresh takes two base forcings (its
+/// stages before the refresh and its last stage at it), which must not
+/// evict each other.
+const SCOPED_SETS: usize = 4;
 
 thread_local! {
     static PARAMS: RefCell<ParamScopes> = RefCell::new(ParamScopes::default());
@@ -738,16 +837,244 @@ pub(crate) struct ParamScope<'p> {
 struct LiveParams {
     at: (usize, usize),
     id: u64,
-    /// For the copy a [`BoundParams`] holds: the entries it binds, the only
-    /// ones that may differ from the scope's vector.
-    bound: Arc<[usize]>,
+    /// What the scope holds for every thread it is entered on.
+    shared: Option<Arc<ScopeShared>>,
     #[cfg(debug_assertions)]
     origin: Arc<std::sync::atomic::AtomicBool>,
 }
 
+type BindingBuffers = Mutex<Vec<Vec<f64>>>;
+
+/// What a parameter scope holds for every thread it is entered on, its
+/// copies by [`ParamContext`] included. While the scope lives its vector
+/// cannot change, so a gridded field read from it (spec/adjoint.md §6.3,
+/// D279) is copied out of it at most once. Each base forcing's set is
+/// shared, whichever thread, group or step binding asks first. An
+/// evaluation at a cell then does no work proportional to the field.
+#[derive(Default)]
+#[cfg_attr(test, derive(Debug))]
+struct ScopeShared {
+    /// Contiguous parameter buffers for binding step sizes, when the scope
+    /// was entered with them. Each idle buffer holds the original values
+    /// of the scope's vector.
+    buffers: Option<BindingBuffers>,
+    /// The vector's values and array parameter ranges, held once.
+    held: Arc<HeldParams>,
+    /// The forcing sets built in the scope, by the array inputs' id: the
+    /// base forcing's id, the array parameters' epoch and the set, the
+    /// most recent last, at most [`SCOPED_SETS`].
+    sets: Mutex<HashMap<u64, Vec<KeptSet>>>,
+}
+
+/// A range of a scope's vector and its values.
+type ScopeField = (Range<usize>, Arc<[f64]>);
+
+/// A forcing set kept in a scope: the base forcing's id, the array
+/// parameters' epoch and the set.
+type KeptSet = (u64, u64, ForcingSet);
+
+/// A parameter vector held once for every reader of a scope and for an
+/// adjoint's tape (spec/adjoint.md §6.3, D279): its values, copied out of
+/// the scope's vector the first time a tape records a step at it, and each
+/// array parameter range read so far, copied out once. Immutable once
+/// copied, so the reverse pass reads what the forward steps read.
+#[derive(Default, Debug)]
+pub struct HeldParams {
+    values: std::sync::OnceLock<Arc<[f64]>>,
+    fields: Mutex<Vec<ScopeField>>,
+}
+
+impl HeldParams {
+    /// The vector `p` held as it is.
+    fn of(p: &[f64]) -> Arc<HeldParams> {
+        let held = HeldParams::default();
+        held.values(p);
+        Arc::new(held)
+    }
+
+    /// The held values, copied from the scope's vector `p` the first time.
+    fn values(&self, p: &[f64]) -> &Arc<[f64]> {
+        self.values.get_or_init(|| {
+            field_work::count(&field_work::PARAMETER_VECTORS);
+            field_work::add(&field_work::TAPED_PARAMETER_BYTES, std::mem::size_of_val(p));
+            Arc::from(p)
+        })
+    }
+
+    /// The held values (a held vector on a tape has them).
+    pub(crate) fn as_slice(&self) -> &[f64] {
+        self.values.get().expect("held parameter values")
+    }
+
+    /// The values of the range `r` of the vector, of which `p` is the
+    /// vector or a bound copy that agrees with it on `r`.
+    fn field(&self, p: &[f64], r: &Range<usize>) -> Arc<[f64]> {
+        let mut fields = self.fields.lock().expect("scope fields");
+        if let Some((_, values)) = fields.iter().find(|(q, _)| q == r) {
+            return Arc::clone(values);
+        }
+        field_work::count(&field_work::FIELD_COPIES);
+        let values: Arc<[f64]> = Arc::from(&p[r.clone()]);
+        fields.push((r.clone(), Arc::clone(&values)));
+        values
+    }
+}
+
+/// The parameters a recorded step's evaluations saw (spec/adjoint.md §3):
+/// the invocation's vector, held once for every step and group of its
+/// scope, the entries the step bound (its step size, D132), and the
+/// switching shifts of the mode it was taken in, after the vector
+/// (spec/methods.md §16.7, D254).
+#[derive(Debug, Clone)]
+pub(crate) struct StepParams {
+    held: Arc<HeldParams>,
+    bound: Vec<(usize, f64)>,
+    shifts: Vec<f64>,
+}
+
+impl StepParams {
+    /// The parameters of a step at the invocation's vector `p`, with the
+    /// bound entries `bound` and the shifts `shifts`.
+    pub(crate) fn new(p: &[f64], bound: Vec<(usize, f64)>, shifts: Vec<f64>) -> StepParams {
+        field_work::add(
+            &field_work::TAPED_PARAMETER_BYTES,
+            std::mem::size_of_val(bound.as_slice()) + std::mem::size_of_val(shifts.as_slice()),
+        );
+        StepParams {
+            held: ParamScope::held(p),
+            bound,
+            shifts,
+        }
+    }
+
+    /// The held vector the step's parameters start from.
+    pub(crate) fn held(&self) -> &HeldParams {
+        &self.held
+    }
+
+    pub(crate) fn held_arc(&self) -> &Arc<HeldParams> {
+        &self.held
+    }
+
+    pub(crate) fn into_vec(self) -> Vec<f64> {
+        let mut p = Vec::with_capacity(self.held.as_slice().len() + self.shifts.len());
+        self.write(&mut p);
+        p
+    }
+
+    /// Writes the parameters into `p`, whose first entries hold the vector
+    /// except where the last step written into it bound or shifted.
+    fn write(&self, p: &mut Vec<f64>) {
+        let base = self.held.as_slice();
+        if p.len() < base.len() {
+            p.clear();
+            p.extend_from_slice(base);
+        }
+        p.truncate(base.len());
+        p.extend_from_slice(&self.shifts);
+        for &(i, x) in &self.bound {
+            p[i] = x;
+        }
+    }
+
+    /// Calls `f` with the step's parameters. Inside the parameter scope of
+    /// its held vector ([`ParamScope::enter_held`]) they are the held
+    /// vector itself, or a buffer of the thread's that holds the vector
+    /// (copied when it starts holding another) with the step's own entries
+    /// written, which the scope takes as a step binding of the vector.
+    pub(crate) fn with<R>(&self, f: impl FnOnce(&[f64]) -> R) -> R {
+        let base = self.held.as_slice();
+        if self.bound.is_empty() && self.shifts.is_empty() {
+            return f(base);
+        }
+        let (mut held, mut buf) = STEP_PARAMS
+            .with(|b| b.borrow_mut().take())
+            .unwrap_or_default();
+        if !held.as_ref().is_some_and(|h| Arc::ptr_eq(h, &self.held)) {
+            field_work::count(&field_work::PARAMETER_VECTORS);
+            buf.clear();
+            buf.extend_from_slice(base);
+            held = Some(Arc::clone(&self.held));
+        }
+        self.write(&mut buf);
+        let at = (buf.as_ptr() as usize, buf.len());
+        let registered = PARAMS.with(|c| {
+            let mut c = c.borrow_mut();
+            let source = live_params(&c, base)?.id;
+            c.bound.insert(
+                at,
+                BoundParams {
+                    source,
+                    restore: self.bound.iter().map(|&(i, _)| (i, base[i])).collect(),
+                },
+            );
+            Some(())
+        });
+        let out = f(&buf);
+        if registered.is_some() {
+            PARAMS.with(|c| c.borrow_mut().bound.remove(&at));
+        }
+        for &(i, _) in &self.bound {
+            buf[i] = base[i];
+        }
+        STEP_PARAMS.with(|b| *b.borrow_mut() = Some((held, buf)));
+        out
+    }
+}
+
+/// A thread's buffer for recorded steps' parameters ([`StepParams::with`]):
+/// the held vector it holds, and the buffer.
+type StepParamsBuffer = (Option<Arc<HeldParams>>, Vec<f64>);
+
+thread_local! {
+    static STEP_PARAMS: RefCell<Option<StepParamsBuffer>> = const { RefCell::new(None) };
+}
+
+/// Drops the calling thread's buffer for recorded steps' parameters when
+/// a reverse pass ends.
+pub(crate) struct StepParamsRelease;
+
+impl Drop for StepParamsRelease {
+    fn drop(&mut self) {
+        STEP_PARAMS.with(|b| b.borrow_mut().take());
+    }
+}
+
+impl ScopeShared {
+    fn set(&self, inputs: u64, forcing: u64, arrays: u64) -> Option<ForcingSet> {
+        let sets = self.sets.lock().expect("scope forcing sets");
+        sets.get(&inputs)?
+            .iter()
+            .find(|e| (e.0, e.1) == (forcing, arrays))
+            .map(|e| e.2.clone())
+    }
+
+    /// Fills a set once for the key, after the caller has resolved its base
+    /// forcing and any kept observeds (which can read sets in this scope).
+    fn get_or_fill(
+        &self,
+        inputs: u64,
+        forcing: u64,
+        arrays: u64,
+        fill: impl FnOnce() -> Result<ForcingSet, String>,
+    ) -> Result<ForcingSet, String> {
+        let mut sets = self.sets.lock().expect("scope forcing sets");
+        let kept = sets.entry(inputs).or_default();
+        if let Some(e) = kept.iter().find(|e| (e.0, e.1) == (forcing, arrays)) {
+            return Ok(e.2.clone());
+        }
+        let set = fill()?;
+        if kept.len() == SCOPED_SETS {
+            kept.remove(0);
+        }
+        kept.push((forcing, arrays, set.clone()));
+        Ok(set)
+    }
+}
+
 impl PartialEq for LiveParams {
     fn eq(&self, o: &Self) -> bool {
-        let same = (self.at, self.id, &self.bound) == (o.at, o.id, &o.bound);
+        let same = (self.at, self.id) == (o.at, o.id);
         #[cfg(debug_assertions)]
         let same = same && Arc::ptr_eq(&self.origin, &o.origin);
         same
@@ -761,15 +1088,64 @@ impl PartialEq for LiveParams {
 pub(crate) struct ParamContext(Vec<LiveParams>);
 
 impl<'p> ParamScope<'p> {
-    /// The scope of the parameters `p`.
+    /// The scope of the parameters `p`, with thread-local binding buffers.
+    #[cfg(test)]
     pub(crate) fn enter(p: &'p [f64]) -> ParamScope<'p> {
+        Self::enter_sharing(p, Some(ScopeShared::default()))
+    }
+
+    /// The scope of a held vector's values, for a reverse pass over steps
+    /// recorded at it: its fields are those the forward steps read.
+    pub(crate) fn enter_held(held: &'p Arc<HeldParams>) -> ParamScope<'p> {
+        Self::enter_sharing(
+            held.as_slice(),
+            Some(ScopeShared {
+                held: Arc::clone(held),
+                ..Default::default()
+            }),
+        )
+    }
+
+    /// The vector `p` held for a tape: its scope's, copied out of it once,
+    /// or, outside a scope that shares it, a copy of its own.
+    pub(crate) fn held(p: &[f64]) -> Arc<HeldParams> {
+        let held = PARAMS.with(|c| {
+            let c = c.borrow();
+            Some(Arc::clone(&live_params(&c, p)?.shared.as_ref()?.held))
+        });
+        match held {
+            Some(held) => {
+                held.values(p);
+                held
+            }
+            None => HeldParams::of(p),
+        }
+    }
+
+    /// The scope of the parameters `p`: its threads share what it holds
+    /// ([`ScopeShared`]), and, for a problem with array parameters
+    /// (`arrays`), its binding buffers. Otherwise each thread keeps its own
+    /// binding buffers. Without array parameters a document
+    /// has no field and the scope's forcing sets are not used; an adjoint's
+    /// tape still holds the vector once for the scope's steps.
+    pub(crate) fn enter_with_binding_buffers(p: &'p [f64], arrays: bool) -> ParamScope<'p> {
+        Self::enter_sharing(
+            p,
+            Some(ScopeShared {
+                buffers: arrays.then(BindingBuffers::default),
+                ..Default::default()
+            }),
+        )
+    }
+
+    fn enter_sharing(p: &'p [f64], shared: Option<ScopeShared>) -> ParamScope<'p> {
         #[cfg(debug_assertions)]
         let origin = Arc::new(std::sync::atomic::AtomicBool::new(true));
         ParamScope::push(
             vec![LiveParams {
                 at: (p.as_ptr() as usize, p.len()),
                 id: NEXT_PARAMS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-                bound: Arc::from([]),
+                shared: shared.map(Arc::new),
                 #[cfg(debug_assertions)]
                 origin: Arc::clone(&origin),
             }],
@@ -794,6 +1170,10 @@ impl<'p> ParamScope<'p> {
     /// The calling thread's live scopes.
     pub(crate) fn context() -> ParamContext {
         ParamContext(PARAMS.with(|c| c.borrow().live.clone()))
+    }
+
+    pub(crate) fn has_binding_buffers(p: &[f64]) -> bool {
+        PARAMS.with(|c| live_params(&c.borrow(), p).is_some())
     }
 }
 
@@ -825,116 +1205,19 @@ impl Drop for ParamScope<'_> {
                     c.live.remove(i);
                 }
             }
-            if c.live.is_empty() {
-                c.sets.clear();
-                c.copies.clear();
-            }
-        });
-    }
-}
-
-/// A parameter vector with some entries bound to a leaf's step sizes
-/// (`bind_dt`): a copy whose other entries are the vector's.
-///
-/// Under a parameter scope the copy is one the scope's earlier leaves left,
-/// so that a leaf invocation in a subcycle's group copies nothing the length
-/// of the domain, and a document that reads none of the bound entries finds
-/// the forcing set it built for the vector itself. The holder writes the
-/// bound entries only; they are put back when it is dropped, before the next
-/// holder can take the copy. It stays on its thread, whose scopes name it.
-pub(crate) struct BoundParams {
-    buf: Vec<f64>,
-    /// The live entry of the copy, and the vector's values at its bound
-    /// entries; `None` outside a parameter scope.
-    scoped: Option<(LiveParams, Vec<f64>)>,
-    _thread: std::marker::PhantomData<*const ()>,
-}
-
-impl BoundParams {
-    /// `p` to be bound at the entries `bound`; empty when there are none.
-    pub(crate) fn new(p: &[f64], bound: impl Iterator<Item = usize>) -> Self {
-        let bound: Arc<[usize]> = bound.collect();
-        if bound.is_empty() {
-            return BoundParams {
-                buf: Vec::new(),
-                scoped: None,
-                _thread: std::marker::PhantomData,
-            };
-        }
-        PARAMS.with(|c| {
-            let mut c = c.borrow_mut();
-            // A copy of a copy would be bound at both holders' entries.
-            let Some(of) = param_scope(&c, p).filter(|e| e.bound.is_empty()).cloned() else {
-                return BoundParams {
-                    buf: p.to_vec(),
-                    scoped: None,
-                    _thread: std::marker::PhantomData,
-                };
-            };
-            let kept = c.copies.iter().position(|(id, _)| *id == of.id);
-            let buf = match kept {
-                Some(i) => c.copies.swap_remove(i).1,
-                None => {
-                    crate::profile::domain_copy(
-                        "a scope's parameters, for its bound leaves",
-                        p.len(),
-                    );
-                    p.to_vec()
-                }
-            };
-            let start = bound.iter().map(|&i| p[i]).collect();
-            let live = LiveParams {
-                at: (buf.as_ptr() as usize, buf.len()),
-                bound,
-                ..of
-            };
-            c.live.push(live.clone());
-            BoundParams {
-                buf,
-                scoped: Some((live, start)),
-                _thread: std::marker::PhantomData,
-            }
-        })
-    }
-}
-
-impl std::ops::Deref for BoundParams {
-    type Target = [f64];
-    fn deref(&self) -> &[f64] {
-        &self.buf
-    }
-}
-
-impl std::ops::DerefMut for BoundParams {
-    fn deref_mut(&mut self) -> &mut [f64] {
-        &mut self.buf
-    }
-}
-
-impl Drop for BoundParams {
-    fn drop(&mut self) {
-        let Some((live, start)) = self.scoped.take() else {
-            return;
-        };
-        let mut buf = std::mem::take(&mut self.buf);
-        for (&i, &v) in live.bound.iter().zip(&start) {
-            buf[i] = v;
-        }
-        PARAMS.with(|c| {
-            let mut c = c.borrow_mut();
-            if let Some(i) = c.live.iter().rposition(|x| *x == live) {
-                c.live.remove(i);
-            }
-            // Kept only while the vector it copies lives.
-            if c.live.iter().any(|e| e.id == live.id) {
-                c.copies.push((live.id, buf));
+            let ParamScopes {
+                live, copies, sets, ..
+            } = &mut *c;
+            copies.retain(|(id, _)| live.iter().any(|e| e.id == *id));
+            if live.is_empty() {
+                sets.clear();
             }
         });
     }
 }
 
 /// The live parameter scope of `p` on this thread, if any.
-fn param_scope<'c>(c: &'c ParamScopes, p: &[f64]) -> Option<&'c LiveParams> {
+fn live_params<'a>(c: &'a ParamScopes, p: &[f64]) -> Option<&'a LiveParams> {
     let at = (p.as_ptr() as usize, p.len());
     let e = c.live.iter().rev().find(|e| e.at == at)?;
     #[cfg(debug_assertions)]
@@ -943,6 +1226,130 @@ fn param_scope<'c>(c: &'c ParamScopes, p: &[f64]) -> Option<&'c LiveParams> {
         "a parameter scope entered on a thread that outlived the scope it copies"
     );
     Some(e)
+}
+
+/// A checked-out binding buffer shares its source's forcing sets for
+/// documents whose forcing inputs do not read the bound entries.
+struct BoundParams {
+    source: u64,
+    restore: Vec<(usize, f64)>,
+}
+
+/// Where an idle buffer is kept. Scalar-only scopes reuse copies on the
+/// calling thread, while array scopes also share them with fresh workers.
+enum BindingPool {
+    Local(u64),
+    Shared(Arc<ScopeShared>),
+}
+
+/// A contiguous buffer for operators that take a parameter slice. Within
+/// a parameter scope, only simultaneous bindings need separate copies.
+/// Returning a buffer restores just the entries that were bound.
+pub(crate) struct BoundParamBuffer {
+    values: Vec<f64>,
+    pool: Option<BindingPool>,
+    // A checked-out buffer is registered on its calling thread.
+    _thread: std::marker::PhantomData<Rc<()>>,
+}
+
+impl BoundParamBuffer {
+    pub(crate) fn new(p: &[f64], bound: impl Iterator<Item = usize>) -> Self {
+        let mut bound = bound.peekable();
+        if bound.peek().is_none() {
+            return Self {
+                values: Vec::new(),
+                pool: None,
+                _thread: std::marker::PhantomData,
+            };
+        }
+        let (values, pool) = PARAMS.with(|c| {
+            let mut c = c.borrow_mut();
+            let scope = live_params(&c, p).map(|live| {
+                let pool = match &live.shared {
+                    Some(shared) if shared.buffers.is_some() => {
+                        BindingPool::Shared(Arc::clone(shared))
+                    }
+                    _ => BindingPool::Local(live.id),
+                };
+                (live.id, pool)
+            });
+            let idle = match &scope {
+                Some((_, BindingPool::Shared(shared))) => shared
+                    .buffers
+                    .as_ref()
+                    .unwrap()
+                    .lock()
+                    .expect("parameter buffers")
+                    .pop(),
+                Some((id, BindingPool::Local(_))) => c
+                    .copies
+                    .iter()
+                    .position(|(source, _)| source == id)
+                    .map(|i| c.copies.swap_remove(i).1),
+                None => None,
+            };
+            let values = idle.unwrap_or_else(|| {
+                crate::profile::domain_copy("a scope's parameters, for its bound leaves", p.len());
+                field_work::count(&field_work::PARAMETER_VECTORS);
+                p.to_vec()
+            });
+            let pool = scope.map(|(source, pool)| {
+                c.bound.insert(
+                    (values.as_ptr() as usize, values.len()),
+                    BoundParams {
+                        source,
+                        restore: bound.map(|i| (i, p[i])).collect(),
+                    },
+                );
+                pool
+            });
+            (values, pool)
+        });
+        Self {
+            values,
+            pool,
+            _thread: std::marker::PhantomData,
+        }
+    }
+
+    pub(crate) fn as_slice(&self) -> &[f64] {
+        &self.values
+    }
+
+    /// Only the entries declared at checkout may be written.
+    pub(crate) fn as_mut_slice(&mut self) -> &mut [f64] {
+        &mut self.values
+    }
+}
+
+impl Drop for BoundParamBuffer {
+    fn drop(&mut self) {
+        let Some(pool) = &self.pool else {
+            return;
+        };
+        let at = (self.values.as_ptr() as usize, self.values.len());
+        PARAMS.with(|c| {
+            let mut c = c.borrow_mut();
+            let bound = c.bound.remove(&at).expect("bound parameters");
+            for (i, x) in bound.restore {
+                self.values[i] = x;
+            }
+            let values = std::mem::take(&mut self.values);
+            match pool {
+                BindingPool::Shared(pool) => pool
+                    .buffers
+                    .as_ref()
+                    .unwrap()
+                    .lock()
+                    .expect("parameter buffers")
+                    .push(values),
+                BindingPool::Local(id) if c.live.iter().any(|e| e.id == *id) => {
+                    c.copies.push((*id, values));
+                }
+                BindingPool::Local(_) => {}
+            }
+        });
+    }
 }
 
 /// A base forcing's id, the generation of the kept values, and that forcing
@@ -1558,8 +1965,31 @@ impl ArrayInputs {
         self.forcing_set_scoped(prog, forcing, p)
     }
 
+    /// The scope of `p`: its own, or that of the vector a step binding's
+    /// buffer `p` was copied from, when the entries bound are none that
+    /// the document's array parameters or kept observeds read.
+    fn scope_of<'c>(&self, c: &'c ParamScopes, p: &[f64]) -> Option<&'c LiveParams> {
+        if let Some(live) = live_params(c, p) {
+            return Some(live);
+        }
+        let at = (p.as_ptr() as usize, p.len());
+        let bound = c.bound.get(&at)?;
+        let changed = bound.restore.iter().any(|&(i, _)| {
+            self.slots.iter().any(|(_, r)| r.contains(&i))
+                || self.kept.as_ref().is_some_and(|k| {
+                    k.watch_runs
+                        .iter()
+                        .any(|&(start, len)| (start..start + len).contains(&i))
+                })
+        });
+        if changed {
+            return None;
+        }
+        c.live.iter().rev().find(|e| e.id == bound.source)
+    }
+
     /// The forcing set: under a parameter scope of `p` the set built first
-    /// is taken again (D260).
+    /// is taken again (D260), on any thread the scope is entered on.
     fn forcing_set_scoped(
         &self,
         prog: &Program,
@@ -1569,49 +1999,60 @@ impl ArrayInputs {
         if prog.program().forcing_slots().is_empty() {
             return prog.forcing_set(forcing);
         }
-        // A scoped leaf's set is its scope's (below).
-        let scoped =
-            !self.slots.is_empty() && SCOPED_ARRAY_INPUTS.with(|scope| scope.borrow().is_some());
-        let key = (!scoped)
-            .then(|| {
-                PARAMS.with(|c| {
-                    let c = c.borrow();
-                    let scope = param_scope(&c, p)?;
-                    if scope.bound.iter().any(|&i| self.reads(i)) {
-                        return None;
-                    }
-                    let params = scope.id;
-                    let arrays = self.versions.epoch();
-                    let hit = c
-                        .sets
-                        .get(self.reader)
-                        .and_then(Option::as_ref)
-                        .filter(|e| {
-                            (e.inputs, e.params, e.forcing, e.arrays)
-                                == (self.id, params, forcing.id(), arrays)
-                        });
-                    Some(match hit {
-                        Some(e) => Err(e.set.clone()),
-                        None => Ok((params, arrays)),
-                    })
-                })
+        // A scoped leaf's set is its scope's (in `build`).
+        if !self.slots.is_empty() && SCOPED_ARRAY_INPUTS.with(|scope| scope.borrow().is_some()) {
+            let shared = PARAMS.with(|c| {
+                self.scope_of(&c.borrow(), p)
+                    .and_then(|live| live.shared.clone())
+            });
+            return self.build(prog, forcing, p, shared.as_deref());
+        }
+        let arrays = self.versions.epoch();
+        let key = |params| (self.id, params, forcing.id(), arrays);
+        let found = PARAMS.with(|c| {
+            let c = c.borrow();
+            let live = self.scope_of(&c, p)?;
+            let hit = c.sets.get(self.reader).and_then(|kept| {
+                kept.iter()
+                    .rev()
+                    .find(|e| (e.inputs, e.params, e.forcing, e.arrays) == key(live.id))
+                    .map(|e| e.set.clone())
+            });
+            Some(match hit {
+                Some(set) => Err(set),
+                None => Ok((live.id, live.shared.clone())),
             })
-            .flatten();
-        let (params, arrays) = match key {
+        });
+        let (params, shared) = match found {
             Some(Err(set)) => return Ok(set),
             Some(Ok(k)) => k,
-            None => return self.build(prog, forcing, p),
+            None => return self.build(prog, forcing, p, None),
         };
-        let set = self.build(prog, forcing, p)?;
+        let set = match shared.as_deref().filter(|_| !self.slots.is_empty()) {
+            Some(shared) => match shared.set(self.id, forcing.id(), arrays) {
+                Some(set) => set,
+                None => {
+                    let base = self.base(prog, forcing, p)?;
+                    shared.get_or_fill(self.id, forcing.id(), arrays, || {
+                        self.cached_fill(base, p, Some(shared))
+                    })?
+                }
+            },
+            None => self.build(prog, forcing, p, None)?,
+        };
         PARAMS.with(|c| {
             let mut c = c.borrow_mut();
             if c.live.is_empty() {
                 return;
             }
             if c.sets.len() <= self.reader {
-                c.sets.resize_with(self.reader + 1, || None);
+                c.sets.resize_with(self.reader + 1, Vec::new);
             }
-            c.sets[self.reader] = Some(ScopedSet {
+            let kept = &mut c.sets[self.reader];
+            if kept.len() == SCOPED_SETS {
+                kept.remove(0);
+            }
+            kept.push(ScopedSet {
                 inputs: self.id,
                 params,
                 forcing: forcing.id(),
@@ -1622,25 +2063,21 @@ impl ArrayInputs {
         Ok(set)
     }
 
-    /// Whether the set depends on the parameter `i`.
-    fn reads(&self, i: usize) -> bool {
-        self.slots.iter().any(|(_, r)| r.contains(&i))
-            || self.kept.as_ref().is_some_and(|k| {
-                let mut runs = k.watch_runs.iter();
-                runs.any(|&(first, n)| (first..first + n).contains(&i))
-            })
+    fn base(&self, prog: &Program, forcing: &Forcing, p: &[f64]) -> Result<ForcingSet, String> {
+        match &self.kept {
+            Some(k) => prog.forcing_set(&*k.extend(forcing, p)?),
+            None => prog.forcing_set(forcing),
+        }
     }
 
-    fn build(&self, prog: &Program, forcing: &Forcing, p: &[f64]) -> Result<ForcingSet, String> {
-        // Once per document and parameter scope, not per group.
-        crate::profile::domain_copy(
-            "array parameters compared or copied",
-            self.slots.iter().map(|(_, r)| r.len()).sum(),
-        );
-        let base = match &self.kept {
-            Some(k) => prog.forcing_set(&*k.extend(forcing, p)?)?,
-            None => prog.forcing_set(forcing)?,
-        };
+    fn build(
+        &self,
+        prog: &Program,
+        forcing: &Forcing,
+        p: &[f64],
+        shared: Option<&ScopeShared>,
+    ) -> Result<ForcingSet, String> {
+        let base = self.base(prog, forcing, p)?;
         if self.slots.is_empty() {
             return Ok(base);
         }
@@ -1650,34 +2087,80 @@ impl ArrayInputs {
             if let Some(fs) = sets.get(&epoch) {
                 return Ok(fs.clone());
             }
-            let fs = self.fill(base, p)?;
+            crate::profile::domain_copy(
+                "array parameters compared or copied",
+                self.slots.iter().map(|(_, r)| r.len()).sum(),
+            );
+            let fields = shared.map(|s| self.fields(s, p));
+            let fs = self.fill(base, p, fields.as_deref())?;
             sets.insert(epoch, fs.clone());
             return Ok(fs);
         }
+        self.cached_fill(base, p, shared)
+    }
+
+    /// Reuse the last epoch across scopes when the base and fields agree.
+    fn cached_fill(
+        &self,
+        base: ForcingSet,
+        p: &[f64],
+        shared: Option<&ScopeShared>,
+    ) -> Result<ForcingSet, String> {
+        crate::profile::domain_copy(
+            "array parameters compared or copied",
+            self.slots.iter().map(|(_, r)| r.len()).sum(),
+        );
         let mut cache = self.cache.lock().expect("array inputs");
-        if let Some((epoch, fs)) = &*cache {
-            if *epoch == base.epoch()
-                && self.slots.iter().all(|(slot, r)| {
-                    fs.buffer(*slot)
+        if let Some(kept) = &*cache {
+            if kept.base_epoch == base.epoch()
+                && self.slots.iter().enumerate().all(|(i, (slot, r))| {
+                    let values = match &kept.fields {
+                        Some(fields) => &fields[i],
+                        None => kept.set.buffer(*slot),
+                    };
+                    field_work::count(&field_work::FIELD_COMPARISONS);
+                    values
                         .iter()
                         .zip(&p[r.clone()])
                         .all(|(a, b)| a.to_bits() == b.to_bits())
                 })
             {
-                return Ok(fs.clone());
+                return Ok(kept.set.clone());
             }
         }
         let epoch = base.epoch();
-        let fs = self.fill(base, p)?;
-        *cache = Some((epoch, fs.clone()));
-        Ok(fs)
+        let fields = shared.map(|s| self.fields(s, p));
+        let set = self.fill(base, p, fields.as_deref())?;
+        *cache = Some(CachedArraySet {
+            base_epoch: epoch,
+            set: set.clone(),
+            fields,
+        });
+        Ok(set)
     }
 
-    fn fill(&self, mut fs: ForcingSet, p: &[f64]) -> Result<ForcingSet, String> {
-        for (slot, r) in &self.slots {
-            fs = fs
-                .replace(*slot, Arc::from(&p[r.clone()]))
-                .map_err(|e| e.to_string())?;
+    fn fields(&self, shared: &ScopeShared, p: &[f64]) -> Vec<Arc<[f64]>> {
+        self.slots
+            .iter()
+            .map(|(_, r)| shared.held.field(p, r))
+            .collect()
+    }
+
+    fn fill(
+        &self,
+        mut fs: ForcingSet,
+        p: &[f64],
+        fields: Option<&[Arc<[f64]>]>,
+    ) -> Result<ForcingSet, String> {
+        for (i, (slot, r)) in self.slots.iter().enumerate() {
+            let values = match fields {
+                Some(fields) => Arc::clone(&fields[i]),
+                None => {
+                    field_work::count(&field_work::FIELD_COPIES);
+                    Arc::from(&p[r.clone()])
+                }
+            };
+            fs = fs.replace(*slot, values).map_err(|e| e.to_string())?;
         }
         Ok(fs)
     }
@@ -3270,10 +3753,13 @@ impl PlannedOperator {
     /// The first requested parameter that the compiled VJP omits, if any.
     pub(crate) fn missing_parameter_column(&self, wrt: &[bool]) -> Option<usize> {
         let vjp = self.vjp.as_ref()?;
-        let columns: BTreeSet<usize> = vjp.out.iter().map(|&(k, _)| k).collect();
+        let mut covered = vec![false; wrt.len()];
+        for &(k, _) in &vjp.out {
+            covered[k] = true;
+        }
         wrt.iter()
-            .enumerate()
-            .find_map(|(k, &selected)| (selected && !columns.contains(&k)).then_some(k))
+            .zip(covered)
+            .position(|(&selected, covered)| selected && !covered)
     }
 
     /// The stage pairs as f64 vectors.
@@ -4787,7 +5273,10 @@ pub fn load_plan_with_array_inputs<T: Scalar, S: AsRef<str>>(
 
 /// The array slots of the host's `names` (D265).
 fn named_slots<S: AsRef<str>>(names: impl IntoIterator<Item = S>) -> ArraySlots {
-    ArraySlots::Named(names.into_iter().map(|n| n.as_ref().to_string()).collect())
+    ArraySlots::Named(
+        names.into_iter().map(|n| n.as_ref().to_string()).collect(),
+        Vec::new(),
+    )
 }
 
 /// Marks the names a solve method's `scale` gives anywhere in `node` as
@@ -4851,6 +5340,73 @@ pub fn load_plan_files_with_array_inputs_and_options<T: Scalar, S: AsRef<str>>(
     load_plan_from(PlanFiles::Memory(files, &slots), data)
 }
 
+/// The gridded fields a run differentiates (spec/adjoint.md §6.3, D279):
+/// the array parameters [`DataOptions::fields`] names or matches, and those
+/// the `fields:` patterns of the plan's own adjoint (its `output.adjoint`)
+/// match. The plan does not say which array parameters are fields
+/// (spec/plan.md §7.6): the loader is told.
+struct GradientFields {
+    /// The names given without a `*`, each of which must be a field.
+    exact: Vec<String>,
+    /// Every name and pattern (`*` matches any characters).
+    patterns: Vec<String>,
+}
+
+impl GradientFields {
+    fn new(
+        data: &DataOptions,
+        output: Option<&earthsci_integrator_planner::output::Output>,
+    ) -> Self {
+        let mut patterns = data.fields.clone();
+        let wrt = output
+            .and_then(|o| o.adjoint.as_ref())
+            .and_then(|a| a["wrt"].as_array());
+        patterns.extend(
+            wrt.into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .filter_map(|w| w.strip_prefix("fields:"))
+                .map(str::to_string),
+        );
+        let exact = data
+            .fields
+            .iter()
+            .filter(|f| !f.contains('*'))
+            .cloned()
+            .collect();
+        Self { exact, patterns }
+    }
+
+    fn matches(&self, name: &str) -> bool {
+        self.patterns
+            .iter()
+            .any(|pat| crate::schedule::glob(pat, name))
+    }
+
+    /// Refuses a field named exactly that is data-fed, or that no document
+    /// reads as an array parameter; `found` are the fields the documents
+    /// read.
+    fn check(
+        &self,
+        found: &BTreeMap<String, Vec<f64>>,
+        forcing: &BTreeMap<String, PlanForcing>,
+    ) -> Result<(), String> {
+        for x in &self.exact {
+            if forcing.contains_key(x) {
+                return Err(format!(
+                    "field {x} is data-fed: its gradient is the forcing stage's"
+                ));
+            }
+            if !found.contains_key(x) {
+                return Err(format!(
+                    "field {x}: no derived document reads it as an array parameter"
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 fn load_plan_from<T: Scalar>(
     src: PlanFiles<'_>,
     data: &DataOptions,
@@ -4891,9 +5447,12 @@ fn load_plan_from<T: Scalar>(
             "the adjoint through uses_increment is not implemented".into(),
         ));
     }
-    // The increment parameters are slots: the schedule sets them (D218).
+    // The gridded fields a run differentiates (spec/adjoint.md §6.3, D279).
+    let fields = GradientFields::new(data, output.as_ref());
+    // The increment parameters are slots: the schedule sets them (D218). So
+    // are the gridded fields: the parameter vector holds them.
     let host_slots = src.slots();
-    let array_slots = host_slots.with(&increment_params);
+    let array_slots = host_slots.with(&increment_params, &fields.patterns);
     let src = src.with_slots(&array_slots);
     // §6.12 (D250): the kept observeds and their document.
     let kept_names: Vec<String> = plan
@@ -5378,7 +5937,7 @@ fn load_plan_from<T: Scalar>(
     // The map and limit documents' programs, built before the forcing
     // timeline so that a data-fed parameter only they read (a map's source,
     // spec/plan.md §4.1, D193) has its slot, and so its records.
-    let mut limit_programs = BTreeMap::new();
+    let mut aux_programs = BTreeMap::new();
     for ((name, kind), path) in &docs {
         if kind != "limit" && kind != "map" && kind != "switching" {
             continue;
@@ -5386,13 +5945,13 @@ fn load_plan_from<T: Scalar>(
         let prog = files
             .build_slot_program(path, tspan, &forcing, &mut slots)
             .map_err(|e| refuse(name, path, e))?;
-        limit_programs.insert(path.as_str(), prog);
+        aux_programs.insert(path.as_str(), prog);
     }
     for h in &handed_specs {
         let prog = files
             .build_slot_program(&h.document, tspan, &forcing, &mut slots)
             .map_err(|e| refuse(&h.node, &h.document, e))?;
-        limit_programs.insert(h.document.as_str(), prog);
+        aux_programs.insert(h.document.as_str(), prog);
     }
     let mut invariant_programs = BTreeMap::new();
     for (op, (_, path)) in &invariant_docs {
@@ -5401,6 +5960,21 @@ fn load_plan_from<T: Scalar>(
             .map_err(|e| refuse(op, path, e))?;
         invariant_programs.insert(path.as_str(), prog);
     }
+    if !fields.patterns.is_empty() {
+        // A field can be read only by the frozen observeds of an algebraic operator.
+        for b in &built {
+            if plan["operators"][&b.name]["kind"].as_str() != Some("algebraic") {
+                continue;
+            }
+            if let Some(path) = docs.get(&(b.name.clone(), "frozen_residual".to_string())) {
+                let (_, prog) = files
+                    .build_program(path, tspan)
+                    .map_err(|e| refuse(&b.name, path, e))?;
+                aux_programs.insert(path.as_str(), prog);
+            }
+        }
+    }
+    let mut state_program = None;
     let mut m = match (model, &state_path) {
         (Some(m), _) => m,
         (None, Some(path)) => {
@@ -5417,7 +5991,9 @@ fn load_plan_from<T: Scalar>(
             register_forcing_slots(&prog, &index_set_sizes(&doc), &forcing, &files.kept, &mut slots)
                 .map_err(what)?;
             let this = program_dofs(&prog, |n| n == anchor);
-            new_model(path, &prob, &prog, this, index_set_sizes(&doc)).map_err(what)?
+            let model = new_model(path, &prob, &prog, this, index_set_sizes(&doc)).map_err(what)?;
+            state_program = Some(prog);
+            model
         }
         (None, None) => {
             return Err(cfg(
@@ -5425,6 +6001,62 @@ fn load_plan_from<T: Scalar>(
             ))
         }
     };
+    // The gridded fields (spec/adjoint.md §6.3, D279): each element a
+    // parameter `x[k]` (column-major) after the scalar ones, at the value of
+    // the documents' default, as an increment parameter is held; every
+    // document that reads the field reads it from `p`.
+    let kept_program = kept_path
+        .as_ref()
+        .map(|path| {
+            let what = |e: String| cfg(format!("the kept document {path}: {e}"));
+            files.doc(path).map_err(what)?;
+            files.build_program(path, tspan).map_err(what)
+        })
+        .transpose()?;
+    let mut field_values: BTreeMap<String, Vec<f64>> = BTreeMap::new();
+    if !fields.patterns.is_empty() {
+        let programs = built.iter().flat_map(|b| {
+            [Some(&b.rhs_prog), b.jac_prog.as_ref(), b.time_prog.as_ref()]
+                .into_iter()
+                .flatten()
+        });
+        for prog in programs
+            .chain(state_program.as_ref())
+            .chain(sample_programs.values())
+            .chain(aux_programs.values())
+            .chain(invariant_programs.values())
+            .chain(kept_program.as_ref().map(|(_, prog)| prog))
+        {
+            let defaults = prog.default_forcing();
+            for (i, slot) in prog.forcing_slots().iter().enumerate() {
+                if slot.kind == SlotKind::ArrayParameter
+                    && fields.matches(&slot.name)
+                    && !forcing.contains_key(&slot.name)
+                    && !increment_params.contains(&slot.name)
+                {
+                    field_values
+                        .entry(slot.name.clone())
+                        .or_insert_with(|| defaults.buffer(i).to_vec());
+                }
+            }
+        }
+    }
+    fields.check(&field_values, &forcing).map_err(cfg)?;
+    if let ArraySlots::Named(names, _) = host_slots {
+        if let Some(name) = names.iter().find(|name| field_values.contains_key(*name)) {
+            return Err(cfg(format!(
+                "field {name} is held in p: update its parameter range in p instead of using set_array_parameter"
+            )));
+        }
+    }
+    let parameter_fields = field_values.keys().cloned().collect();
+    for (x, values) in field_values {
+        if increment_range(&m.params, &x, values.len()).is_none() {
+            m.params
+                .extend((0..values.len()).map(|j| increment_element(&x, j)));
+            m.p.extend(values);
+        }
+    }
 
     // The data (§8.4): the plan's model, its providers, the forcing epochs
     // and, when an `ic` equation reads data, the initial state at t0.
@@ -5475,6 +6107,7 @@ fn load_plan_from<T: Scalar>(
         }
         Arc::new(timeline)
     };
+    timeline.register_parameter_fields(parameter_fields);
     // A solve's scales are read from its residual document's defaults
     // (spec/methods.md §15.1), not from the run-time slots.
     fix_scales(&plan["schedule"], &timeline);
@@ -5488,7 +6121,7 @@ fn load_plan_from<T: Scalar>(
             .collect::<Vec<_>>()
     };
     // §6.12 (D250): the kept document, before every document that reads it.
-    if let Some(path) = &kept_path {
+    if let (Some(path), Some((prob, prog))) = (&kept_path, kept_program) {
         let what = |e: String| cfg(format!("the kept document {path}: {e}"));
         // The names its equations read: the parameters a kept value can
         // depend on are among them.
@@ -5510,7 +6143,6 @@ fn load_plan_from<T: Scalar>(
         {
             equations(c.1, &mut reads);
         }
-        let (prob, prog) = files.build_program(path, tspan).map_err(what)?;
         let baked = baked_parameters(&prob, &prog).map_err(what)?;
         let fixed = fixed_parameters(&baked, path);
         files.forget(path);
@@ -5548,7 +6180,7 @@ fn load_plan_from<T: Scalar>(
         PlanFiles::Dir(dir, _) => (dir.join(&m.path), None),
         PlanFiles::Memory(files, _) => (
             std::path::PathBuf::from(&m.path),
-            files.get(&m.path).map(|b| Arc::from(&b[..])),
+            files.get(&m.path).map(|b| Arc::from(b.as_slice())),
         ),
     };
     let initial = Some(InitialStates {
@@ -5666,7 +6298,7 @@ fn load_plan_from<T: Scalar>(
                 &info.dofs,
                 rp,
                 jp,
-                None,
+                aux_programs.remove(rp.as_str()),
                 &[],
                 invariants.get(&b.name),
             )?;
@@ -6270,7 +6902,7 @@ fn load_plan_from<T: Scalar>(
             &[],
             path,
             None,
-            limit_programs.remove(path.as_str()),
+            aux_programs.remove(path.as_str()),
             readers.get(path.as_str()).map_or(&[][..], Vec::as_slice),
             None,
         )?;
@@ -6360,7 +6992,7 @@ fn load_plan_from<T: Scalar>(
             &[],
             &h.document,
             None,
-            limit_programs.remove(h.document.as_str()),
+            aux_programs.remove(h.document.as_str()),
             &[],
             None,
         )?;
@@ -6470,7 +7102,7 @@ fn load_plan_from<T: Scalar>(
     run_config.compiler = files.builds.compiler;
     // D265: every array parameter the host named is one a document declares,
     // and a run may set only those, even when internal bindings need slots.
-    if let ArraySlots::Named(names) = host_slots {
+    if let ArraySlots::Named(names, _) = host_slots {
         let declared = files.declared.borrow();
         let missing: Vec<&str> = names
             .iter()
@@ -8123,6 +8755,25 @@ fn shifted_product_builder(
     }))
 }
 
+/// The `(parameter index, output slot)` pairs of parameter `pn`'s output
+/// block `(offset, length)` in a product's program: a scalar's one, and a
+/// gridded field's one per element, its parameters `pn[k]` in column-major
+/// order (spec/adjoint.md §6.3, D279). An array parameter the run does not
+/// differentiate is a constant of the run and has none.
+fn parameter_outputs(
+    params: &[String],
+    pn: &str,
+    (off, len): (usize, usize),
+) -> Vec<(usize, usize)> {
+    if let Some(k) = params.iter().position(|q| q == pn) {
+        return vec![(k, off)];
+    }
+    match increment_range(params, pn, len) {
+        Some(r) => r.enumerate().map(|(e, k)| (k, off + e)).collect(),
+        None => vec![],
+    }
+}
+
 impl PlannedHvp {
     #[allow(clippy::too_many_arguments)]
     fn load(
@@ -8217,7 +8868,7 @@ impl PlannedHvp {
         let mut out = vec![];
         for (c, v) in io["hvp"].as_object().into_iter().flatten() {
             let x = var(v.as_str().unwrap_or_default())?;
-            let (off, _) = doc
+            let (off, len) = doc
                 .prog
                 .block_range(&x)
                 .ok_or_else(|| refuse(name, path, format!("no block {x}")))?;
@@ -8225,10 +8876,9 @@ impl PlannedHvp {
                 for (e, d) in r.enumerate() {
                     out.push((d, off + e));
                 }
-            } else if let Some(k) = params.iter().position(|q| q == c) {
-                out.push((k, off));
+            } else {
+                out.extend(parameter_outputs(params, c, (off, len)));
             }
-            // An array parameter is a constant of a planned run (M4).
         }
         Ok(PlannedHvp {
             doc,
@@ -8418,16 +9068,12 @@ impl PlannedProduct {
         }
         let mut out = vec![];
         for (pn, v) in io["vjp"].as_object().into_iter().flatten() {
-            // An array parameter is a constant of a planned run (M4).
-            let Some(k) = params.iter().position(|q| q == pn) else {
-                continue;
-            };
             let x = var(v.as_str().unwrap_or_default())?;
-            let (off, _) = doc
+            let block = doc
                 .prog
                 .block_range(&x)
                 .ok_or_else(|| refuse(name, path, format!("no block {x}")))?;
-            out.push((k, off));
+            out.extend(parameter_outputs(params, pn, block));
         }
         Ok(PlannedProduct {
             doc,
@@ -8991,11 +9637,14 @@ mod tests {
         // one, as before.
         let incr: BTreeSet<String> = ["M.b".to_string()].into();
         assert_eq!(
-            named.with(&incr).for_declared(&want),
+            named.with(&incr, &[]).for_declared(&want),
             RuntimeArrayParameters::named(["M.a", "M.b", "M.S.c"])
         );
-        assert_eq!(ArraySlots::None.with(&incr), ArraySlots::All);
-        assert_eq!(ArraySlots::None.with(&BTreeSet::new()), ArraySlots::None);
+        assert_eq!(ArraySlots::None.with(&incr, &[]), ArraySlots::All);
+        assert_eq!(
+            ArraySlots::None.with(&BTreeSet::new(), &[]),
+            ArraySlots::None
+        );
     }
 
     thread_local! {
@@ -9234,13 +9883,40 @@ mod tests {
     }
 
     #[test]
+    fn step_size_bindings_reuse_the_parameter_buffer_across_groups() {
+        let mut p = vec![3.0; 4097];
+        p[0] = -1.0;
+        let _scope = ParamScope::enter_with_binding_buffers(&p, true);
+        let binds = [0];
+        let mut first = BoundParamBuffer::new(&p, binds.into_iter());
+        let address = first.as_slice().as_ptr() as usize;
+        first.as_mut_slice()[0] = 0.25;
+        drop(first);
+
+        let context = ParamScope::context();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let _scope = context.enter();
+                let mut second = BoundParamBuffer::new(&p, binds.into_iter());
+                assert_eq!(second.as_slice().as_ptr() as usize, address);
+                assert_eq!(second.as_slice(), p);
+                second.as_mut_slice()[0] = 0.5;
+                assert_eq!(second.as_slice()[0], 0.5);
+            })
+            .join()
+            .unwrap();
+        });
+        assert_eq!(p[0], -1.0);
+    }
+
+    #[test]
     #[cfg(not(debug_assertions))]
     fn release_parameter_scopes_have_no_liveness_storage() {
         use std::mem::size_of;
 
         assert_eq!(
             size_of::<LiveParams>(),
-            size_of::<((usize, usize), u64, Arc<[usize]>)>()
+            size_of::<((usize, usize), u64, Option<Arc<ScopeShared>>)>()
         );
         assert_eq!(size_of::<ParamScope<'_>>(), size_of::<Vec<LiveParams>>());
     }
@@ -9255,12 +9931,12 @@ mod tests {
         drop(scope);
         // As on a thread that outlived the scope: the copy is still there.
         let _entered = context.enter();
-        PARAMS.with(|c| param_scope(&c.borrow(), &p).map(|e| e.id));
+        PARAMS.with(|c| live_params(&c.borrow(), &p).map(|e| e.id));
     }
 
     #[test]
     fn parameter_scopes_name_a_vector_only_while_held() {
-        let id = |x: &[f64]| PARAMS.with(|c| param_scope(&c.borrow(), x).map(|e| e.id));
+        let id = |x: &[f64]| PARAMS.with(|c| live_params(&c.borrow(), x).map(|e| e.id));
         let p = vec![1.0, 2.0];
         let q = p.clone();
         assert_eq!(id(&p), None);
@@ -9348,7 +10024,7 @@ mod tests {
             assert_eq!(switched.buffer(0), [3.0, 4.0]);
             PARAMS.with(|c| {
                 let c = c.borrow();
-                let cached = c.sets[inputs.reader].as_ref().unwrap();
+                let cached = c.sets[inputs.reader].last().unwrap();
                 assert_eq!(cached.set.epoch(), switched.epoch());
             });
         }
@@ -9356,33 +10032,53 @@ mod tests {
     }
 
     #[test]
-    fn scoped_forcing_sets_use_bound_parameters_only_when_read() {
+    fn unchanged_fields_reuse_the_forcing_epoch_across_scopes() {
+        let prog = array_forcing_program(true);
+        let timeline = ForcingTimeline::empty(0.0);
+        let names = ["M.a[1]".into(), "M.a[2]".into()];
+        let inputs = ArrayInputs::new(prog.program(), &names, None, timeline.array_versions());
+        let base = timeline.at(0.0);
+        let set = |p: &[f64]| {
+            let _scope = ParamScope::enter(p);
+            inputs.forcing_set(&prog, base, p).unwrap()
+        };
+        let initial = set(&[3.0, 4.0]);
+        assert_eq!(set(&[3.0, 4.0]).epoch(), initial.epoch());
+        let changed = set(&[3.0, 5.0]);
+        assert_ne!(changed.epoch(), initial.epoch());
+        assert_eq!(changed.buffer(0), [3.0, 5.0]);
+    }
+
+    #[test]
+    fn scalar_step_bindings_share_the_scoped_field_forcing_set() {
         let prog = array_forcing_program(true);
         let timeline = ForcingTimeline::empty(0.0);
         timeline.register(&prog);
-        let names = ["dt", "M.a[1]", "M.a[2]"].map(str::to_owned);
+        let names = ["M.dt".into(), "M.a[1]".into(), "M.a[2]".into()];
         let inputs = ArrayInputs::new(prog.program(), &names, None, timeline.array_versions());
-        let p = [0.0, 1.0, 2.0];
+        let p = [-1.0, 3.0, 4.0];
         let base = timeline.at(0.0);
-        let _scope = ParamScope::enter(&p);
-        let initial = inputs.forcing_set(&prog, base, &p).unwrap();
-        assert_eq!(initial.buffer(0), [1.0, 2.0]);
-
-        // Force any path that misses the scope to build a fresh set.
-        *inputs.cache.lock().unwrap() = None;
-        let mut unrelated = BoundParams::new(&p, [0].into_iter());
-        unrelated[0] = 0.5;
-        let reused = inputs.forcing_set(&prog, base, &unrelated).unwrap();
+        let _scope = ParamScope::enter_with_binding_buffers(&p, true);
+        let mut first = BoundParamBuffer::new(&p, [0].into_iter());
+        first.as_mut_slice()[0] = 0.25;
+        let initial = inputs.forcing_set(&prog, base, first.as_slice()).unwrap();
+        assert_eq!(initial.buffer(0), [3.0, 4.0]);
+        // Discard the value-comparing cache so a hit must come from the scope.
+        inputs.cache.lock().unwrap().take();
+        let mut second = BoundParamBuffer::new(&p, [0].into_iter());
+        second.as_mut_slice()[0] = 0.5;
+        assert_eq!(second.as_slice()[0], 0.5);
+        let reused = inputs.forcing_set(&prog, base, second.as_slice()).unwrap();
         assert_eq!(reused.epoch(), initial.epoch());
 
-        let mut bound = BoundParams::new(&p, [1].into_iter());
-        bound[1] = 3.0;
-        let updated = inputs.forcing_set(&prog, base, &bound).unwrap();
-        assert_eq!(updated.buffer(0), [3.0, 2.0]);
-        assert_ne!(updated.epoch(), initial.epoch());
-        let original = inputs.forcing_set(&prog, base, &p).unwrap();
-        assert_eq!(original.epoch(), initial.epoch());
-        assert_eq!(original.buffer(0), [1.0, 2.0]);
+        let mut field = BoundParamBuffer::new(&p, [1].into_iter());
+        field.as_mut_slice()[1] = 0.5;
+        let changed = inputs.forcing_set(&prog, base, field.as_slice()).unwrap();
+        assert_eq!(changed.buffer(0), [0.5, 4.0]);
+        assert_eq!(
+            inputs.forcing_set(&prog, base, &p).unwrap().epoch(),
+            initial.epoch()
+        );
     }
 
     /// A host that names its run-time array parameters sets them through
@@ -9492,6 +10188,53 @@ mod tests {
         };
         assert_eq!(values(false), 0.5);
         assert!(values(true) > 0.5);
+    }
+
+    #[test]
+    fn gridded_field_used_only_by_invariant_reads_from_p() {
+        use earthsci_integrator_planner::astdiff::AstDiffBands;
+        use earthsci_integrator_planner::{plan_in_memory, Options};
+
+        let plan = plan_in_memory(
+            "state_bound.run.json",
+            include_bytes!(
+                "../../../tests/conformance/plans/fixtures/box_state_bound/state_bound.run.json"
+            ),
+            include_bytes!("../../../tests/conformance/plans/fixtures/box_state_bound/model.esm"),
+            &Options::default(),
+            &AstDiffBands,
+        )
+        .unwrap();
+        let data = DataOptions {
+            fields: vec!["Box.zmax".into()],
+            ..Default::default()
+        };
+        let files = plan.files().unwrap();
+        let loaded = load_plan_files_with::<f64>(&files, &data).unwrap();
+        let named =
+            load_plan_files_with_array_inputs_and_options::<f64, _>(&files, &data, ["Box.b"])
+                .unwrap();
+        for timeline in [&loaded.timeline, &named.timeline] {
+            let err = timeline
+                .set_array_parameter("Box.zmax", &[0.125, 20.0])
+                .unwrap_err();
+            assert!(err.contains("update its parameter range in p"), "{err}");
+        }
+        let problem = &loaded.problem;
+        let range = increment_range(&problem.param_names, "Box.zmax", 2).unwrap();
+        let mut p = problem.p.clone();
+        assert_eq!(p[range.clone()], [0.25, 10.0]);
+        p[range].copy_from_slice(&[0.125, 20.0]);
+        let spec = crate::schedule::RunSpec::with_problem(
+            loaded.problem,
+            &loaded.run_config,
+            loaded.tspan,
+            None,
+        )
+        .unwrap();
+        let run = spec.forward(&spec.u0(), &p).unwrap();
+        let z = loaded.state_dofs["Box.z"][0];
+        assert_eq!(run.outputs.last().unwrap().1[z], 0.125);
     }
 
     #[test]
@@ -10753,32 +11496,34 @@ mod bound_params {
     fn a_bound_copy_is_put_back_before_it_is_taken_again() {
         let p = [1.0, 2.0, 3.0];
         let scope = ParamScope::enter(&p);
-        let mut a = BoundParams::new(&p, [1].into_iter());
-        let mut b = BoundParams::new(&p, [2].into_iter());
-        a[1] = 20.0;
-        b[2] = 30.0;
+        let mut a = BoundParamBuffer::new(&p, [1].into_iter());
+        let mut b = BoundParamBuffer::new(&p, [2].into_iter());
+        a.as_mut_slice()[1] = 20.0;
+        b.as_mut_slice()[2] = 30.0;
         assert_eq!(
-            (&a[..], &b[..]),
+            (a.as_slice(), b.as_slice()),
             (&[1.0, 20.0, 3.0][..], &[1.0, 2.0, 30.0][..])
         );
-        let at = a.as_ptr();
+        let at = a.as_slice().as_ptr();
         drop(a);
-        let c = BoundParams::new(&p, [0].into_iter());
-        assert_eq!(c.as_ptr(), at, "the copy is taken again");
-        assert_eq!(c[..], p);
+        let c = BoundParamBuffer::new(&p, [0].into_iter());
+        assert_eq!(c.as_slice().as_ptr(), at, "the copy is taken again");
+        assert_eq!(c.as_slice(), p);
         drop((b, c));
         // Another scope's vector never takes this one's copies.
         let q = [4.0, 5.0, 6.0];
         let inner = ParamScope::enter(&q);
-        assert_eq!(BoundParams::new(&q, [0].into_iter())[..], q);
+        assert_eq!(BoundParamBuffer::new(&q, [0].into_iter()).as_slice(), q);
         drop(inner);
         drop(scope);
         PARAMS.with(|c| {
             let c = c.borrow();
             assert!(c.live.is_empty() && c.copies.is_empty());
         });
-        assert_eq!(BoundParams::new(&p, [1].into_iter())[..], p);
-        assert!(BoundParams::new(&p, [].into_iter()).is_empty());
+        assert_eq!(BoundParamBuffer::new(&p, [1].into_iter()).as_slice(), p);
+        assert!(BoundParamBuffer::new(&p, [].into_iter())
+            .as_slice()
+            .is_empty());
     }
 
     /// The copy is known as the scope's parameters, with the entries bound.
@@ -10786,12 +11531,14 @@ mod bound_params {
     fn a_bound_copy_is_found_by_its_scope() {
         let p = [1.0, 2.0];
         let _scope = ParamScope::enter(&p);
-        let a = BoundParams::new(&p, [1].into_iter());
+        let a = BoundParamBuffer::new(&p, [1].into_iter());
         PARAMS.with(|c| {
             let c = c.borrow();
-            let (own, copy) = (param_scope(&c, &p).unwrap(), param_scope(&c, &a).unwrap());
-            assert_eq!(own.id, copy.id);
-            assert_eq!((&own.bound[..], &copy.bound[..]), (&[][..], &[1][..]));
+            let own = live_params(&c, &p).unwrap();
+            let values = a.as_slice();
+            let copy = &c.bound[&(values.as_ptr() as usize, values.len())];
+            assert_eq!(own.id, copy.source);
+            assert_eq!(copy.restore, [(1, 2.0)]);
         });
     }
 }

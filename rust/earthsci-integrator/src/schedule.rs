@@ -12,7 +12,8 @@ use crate::algebraic::{
 use crate::config::{increment_element, parse_duration, Control, LeafNode, Node, RunConfig};
 use crate::forcing::TrialHoldScope;
 use crate::leaf::{
-    landing_tol, stop_rule, BindKind, DomainSpec, DtMode, LeafCall, LeafMethod, LeafSpec, StepData,
+    landing_tol, stop_rule, BindKind, CompactStepData, DomainSpec, DtMode, LeafCall, LeafMethod,
+    LeafSpec, StepData,
 };
 use crate::operator::{ColumnVariables, MapOperator, Operator, Structure};
 use crate::restart::{RestartFile, RestartFrom, RestartSpec, SinkPosition};
@@ -3727,6 +3728,35 @@ pub enum AdjRecord<T> {
     },
 }
 
+pub(crate) enum CompactAdjRecord<T> {
+    Leaf {
+        leaf: usize,
+        steps: Vec<CompactStepData<T>>,
+        background: Option<Vec<T>>,
+        span: f64,
+    },
+    Other(AdjRecord<T>),
+}
+
+impl<T> CompactAdjRecord<T> {
+    fn into_full(self) -> AdjRecord<T> {
+        match self {
+            Self::Leaf {
+                leaf,
+                steps,
+                background,
+                span,
+            } => AdjRecord::Leaf {
+                leaf,
+                steps: steps.into_iter().map(CompactStepData::into_full).collect(),
+                background,
+                span,
+            },
+            Self::Other(record) => record,
+        }
+    }
+}
+
 /// Executes the schedule over one macro step.
 #[path = "schedule_lockstep.rs"]
 mod lockstep;
@@ -3771,13 +3801,37 @@ fn put_own<T: Scalar>(u: &mut [T], writes: &[usize], own: &[T]) {
     }
 }
 
+/// The macro-step parameters, shared with trial snapshots and group
+/// scopes once a map has replaced the initial slice.
+#[derive(Clone)]
+enum ExecParams<'a> {
+    Borrowed(&'a [f64]),
+    Owned(Arc<Vec<f64>>),
+}
+
+impl std::ops::Deref for ExecParams<'_> {
+    type Target = [f64];
+
+    fn deref(&self) -> &[f64] {
+        match self {
+            Self::Borrowed(p) => p,
+            Self::Owned(p) => p,
+        }
+    }
+}
+
+fn has_array_parameters(names: &[String]) -> bool {
+    // Planned array elements follow the scalar parameters in p.
+    names.last().is_some_and(|n| n.ends_with(']'))
+}
+
 /// What a group run on its own copy of the state takes from the run of its
 /// grouped subcycle ([`ExecSeed::exec`]).
 struct ExecSeed<'a, T: Scalar> {
     sched: &'a Schedule<T>,
     problem: &'a ToyProblem<T>,
     initial_defaults: Option<&'a [T]>,
-    p: &'a std::borrow::Cow<'a, [f64]>,
+    p: &'a [f64],
     macro_index: usize,
     macro_dt: f64,
     tight_newton: bool,
@@ -3799,7 +3853,7 @@ impl<'a, T: Scalar> ExecSeed<'a, T> {
             sched: self.sched,
             problem: self.problem,
             initial_defaults: self.initial_defaults,
-            p: self.p.clone(),
+            p: ExecParams::Borrowed(self.p),
             macro_index: self.macro_index,
             macro_dt: self.macro_dt,
             persist,
@@ -3832,7 +3886,7 @@ struct Exec<'a, 's, T: Scalar> {
     initial_defaults: Option<&'a [T]>,
     /// The parameters, owned once a map with parameter targets has run in
     /// this macro step (D146).
-    p: std::borrow::Cow<'a, [f64]>,
+    p: ExecParams<'a>,
     macro_index: usize,
     macro_dt: f64,
     persist: &'a mut [LeafPersist],
@@ -3840,7 +3894,7 @@ struct Exec<'a, 's, T: Scalar> {
     persist_start: usize,
     replay: Option<&'a HashMap<&'a str, &'a TapeRecord>>,
     tape_out: Vec<TapeRecord>,
-    adj: Option<Vec<AdjRecord<T>>>,
+    adj: Option<Vec<CompactAdjRecord<T>>>,
     /// Output times strictly inside this macro step, for a root leaf.
     stops: Vec<f64>,
     /// The forcing refresh times among `stops`: a root leaf's step that
@@ -4959,7 +5013,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         order: u32,
     ) -> f64 {
         let sched = self.sched;
-        let p = self.p.clone();
+        let p = &self.p;
         let u0: Vec<T> = gr.err.iter().map(|&j| u[j]).collect();
         // Every leaf's calls over `u` itself, which they leave as they find
         // it: each sees `u` with its own state at its DOFs.
@@ -4967,7 +5021,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         let evals: Vec<_> = gr
             .leaves
             .iter()
-            .map(|&k| sched.leaves[k].estimate_rhs(&model, &p, a, hmax, self.macro_dt))
+            .map(|&k| sched.leaves[k].estimate_rhs(&model, p, a, hmax, self.macro_dt))
             .collect();
         let tol = Tolerances::new(gr.abstol.clone(), reltol);
         let inp = InitDtInput {
@@ -5096,7 +5150,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         // group's result holds only its own values.
         let profile = crate::profile::context();
         // D260: every thread below is started in a `std::thread::scope` of
-        // this call, which ends before the macro step's parameter scope.
+        // this call, which ends before the parameter scope.
         let params = crate::planned::ParamScope::context();
         let run_one = |g: usize, uu: &mut Vec<T>, pp: &mut Vec<LeafPersist>| {
             // Work is ordered by cost, so a later slot can still name an
@@ -5434,12 +5488,12 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                             // Its reverse is a §4.6 solve at the invocation's
                             // start, after the leaf's steps (spec/adjoint.md
                             // §5.10, D127).
-                            adj.push(AdjRecord::DaeInit {
+                            adj.push(CompactAdjRecord::Other(AdjRecord::DaeInit {
                                 leaf: *idx,
                                 u_before: uf.clone(),
                                 t: t0,
                                 z: z.clone(),
-                            });
+                            }));
                         } else if self.tight_newton {
                             let nz = z.len();
                             z = crate::algebraic::replay_held(
@@ -5511,12 +5565,14 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                     None
                 };
                 let persist = &mut self.persist[*idx - self.persist_start];
-                let out = leaf.invoke_sampled(u, persist, &call, sample)?;
+                let mut steps = Vec::new();
+                let compact_steps = call.record_stages.then_some(&mut steps);
+                let out = leaf.invoke_sampled(u, persist, &call, sample, compact_steps)?;
                 self.leaf_record(*idx, path, t0, delta, &out, replayed_rejected)?;
                 if let Some(adj) = &mut self.adj {
-                    adj.push(AdjRecord::Leaf {
+                    adj.push(CompactAdjRecord::Leaf {
                         leaf: *idx,
-                        steps: out.stage_data,
+                        steps,
                         background: out.background,
                         span: t1 - t0,
                     });
@@ -5602,16 +5658,16 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                     let mut pn = self.p.to_vec();
                     m.op.apply_params(&mut pn, u, p, t, dt);
                     check_fixed_parameters(self.problem, &pn)?;
-                    self.p = std::borrow::Cow::Owned(pn);
+                    self.p = ExecParams::Owned(Arc::new(pn));
                 }
                 if let Some(adj) = &mut self.adj {
-                    adj.push(AdjRecord::Map {
+                    adj.push(CompactAdjRecord::Other(AdjRecord::Map {
                         map: *idx,
                         u_before: u.to_vec(),
                         t,
                         dt,
                         mask: mask.clone(),
-                    });
+                    }));
                 }
                 if local_map.is_some() {
                     for (&j, &value) in m.writes.iter().zip(&out) {
@@ -5665,14 +5721,14 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                     }) => {
                         let uf: Vec<f64> = u.iter().map(|x| x.to_f64()).collect();
                         let z = if let Some(adj) = &mut self.adj {
-                            adj.push(AdjRecord::Solve {
+                            adj.push(CompactAdjRecord::Other(AdjRecord::Solve {
                                 solve: *idx,
                                 u_before: uf,
                                 t: t0,
                                 z: z.clone(),
                                 active: active.clone(),
                                 recover: recover.clone(),
-                            });
+                            }));
                             z.clone()
                         } else if self.tight_newton {
                             let (held, up) = crate::algebraic::held_set(&s.info, active);
@@ -6045,6 +6101,19 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                     1
                 };
                 let _profile = crate::profile::group(id, groups.len());
+                // Keep the post-map vector alive even if a serial group
+                // replaces its parameters. Unchanged macro-step parameters
+                // already have a scope.
+                let p = self.p.clone();
+                let _params = match &p {
+                    ExecParams::Owned(p) if !crate::planned::ParamScope::has_binding_buffers(p) => {
+                        Some(crate::planned::ParamScope::enter_with_binding_buffers(
+                            p,
+                            has_array_parameters(&self.problem.param_names),
+                        ))
+                    }
+                    _ => None,
+                };
                 let counts = if (threads > 1 || lanes > 1) && concurrent {
                     self.groups_parallel(
                         groups,
@@ -6447,10 +6516,11 @@ impl<T: Scalar> RunSpec<T> {
         // what a refusal names.
         let needs = Needs {
             adjoint: rc.adjoint.is_some(),
-            wrt_p: rc
-                .adjoint
-                .as_ref()
-                .is_some_and(|a| a.wrt.iter().any(|w| w.starts_with("params:"))),
+            wrt_p: rc.adjoint.as_ref().is_some_and(|a| {
+                a.wrt
+                    .iter()
+                    .any(|w| w.starts_with("params:") || w.starts_with("fields:"))
+            }),
         };
         let mut schedule = Schedule::from_value(&rc.schedule, &problem, needs)?;
         if needs.adjoint && !every_nodes(&schedule.root).is_empty() {
@@ -6520,9 +6590,13 @@ impl<T: Scalar> RunSpec<T> {
                 } else if let Some(pat) = w.strip_prefix("params:") {
                     // A name refers to one parameter, refused when bound
                     // (run-config §8 rule 11); a pattern skips bound ones.
+                    // A gridded field's elements (`x[k]`) are `fields:`'s.
                     let is_pattern = pat == "numeric" || pat.contains('*');
                     let mut any = false;
                     for (i, name) in problem.param_names.iter().enumerate() {
+                        if name.contains('[') {
+                            continue;
+                        }
                         if pat == "numeric" || glob(pat, name) {
                             if bound[i] {
                                 if !is_pattern {
@@ -6539,9 +6613,29 @@ impl<T: Scalar> RunSpec<T> {
                     if !any {
                         return Err(Error::Config(format!("wrt {w:?} matches nothing")));
                     }
+                } else if let Some(pat) = w.strip_prefix("fields:") {
+                    // A gridded field (spec/adjoint.md §6.3, D279): its
+                    // elements, which a planned problem holds as parameters
+                    // `x[k]` when it was loaded with the field
+                    // (`DataOptions::fields`).
+                    let mut any = false;
+                    for (i, name) in problem.param_names.iter().enumerate() {
+                        let Some((field, _)) = name.split_once('[') else {
+                            continue;
+                        };
+                        if glob(pat, field) && !bound[i] {
+                            wrt_p[i] = true;
+                            any = true;
+                        }
+                    }
+                    if !any {
+                        return Err(Error::Config(format!(
+                            "wrt {w:?} matches no field of the problem (a planned problem holds a field when loaded with it, DataOptions::fields)"
+                        )));
+                    }
                 } else {
                     return Err(Error::Unimplemented(format!(
-                        "wrt {w:?}: gridded fields and forcing arrive at M3-M4"
+                        "wrt {w:?}: forcing gradients are not implemented (spec/adjoint.md §6.3)"
                     )));
                 }
             }
@@ -7662,6 +7756,42 @@ impl<T: Scalar> RunSpec<T> {
         adj: Option<&mut Vec<AdjRecord<T>>>,
         every: &mut HashMap<String, f64>,
     ) -> Result<MacroOut<T>, Error> {
+        let mut compact = adj.as_ref().map(|_| Vec::new());
+        let out = self.macro_step_compact(
+            k,
+            u,
+            persist,
+            p,
+            t0,
+            t1,
+            delta,
+            replay,
+            compact.as_mut(),
+            every,
+        )?;
+        if let (Some(adj), Some(compact)) = (adj, compact) {
+            *adj = compact
+                .into_iter()
+                .map(CompactAdjRecord::into_full)
+                .collect();
+        }
+        Ok(out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn macro_step_compact(
+        &self,
+        k: usize,
+        u: &mut [T],
+        persist: &mut [LeafPersist],
+        p: &[f64],
+        t0: f64,
+        t1: f64,
+        delta: f64,
+        replay: Option<&HashMap<&str, &TapeRecord>>,
+        adj: Option<&mut Vec<CompactAdjRecord<T>>>,
+        every: &mut HashMap<String, f64>,
+    ) -> Result<MacroOut<T>, Error> {
         let _profile = crate::profile::enter(None);
         check_fixed_parameters(&self.problem, p)?;
         self.macro_step_with(
@@ -7689,7 +7819,7 @@ impl<T: Scalar> RunSpec<T> {
         p: &[f64],
         (t0, t1, delta): (f64, f64, f64),
         replay: Option<&HashMap<&str, &TapeRecord>>,
-        adj: Option<&mut Vec<AdjRecord<T>>>,
+        adj: Option<&mut Vec<CompactAdjRecord<T>>>,
         tight_newton: bool,
         every: Option<&mut HashMap<String, f64>>,
         lead: Option<(usize, f64)>,
@@ -7708,12 +7838,13 @@ impl<T: Scalar> RunSpec<T> {
             crate::profile::macro_steps(1);
         }
         // D260: the documents' forcing sets at `p`, built once per step.
-        let _params = crate::planned::ParamScope::enter(p);
+        let array_parameters = has_array_parameters(&self.problem.param_names);
+        let _params = crate::planned::ParamScope::enter_with_binding_buffers(p, array_parameters);
         let mut ex = Exec {
             sched: &self.schedule,
             problem: &self.problem,
             initial_defaults,
-            p: std::borrow::Cow::Borrowed(p),
+            p: ExecParams::Borrowed(p),
             macro_index: k,
             macro_dt: delta,
             persist,
@@ -7802,8 +7933,8 @@ impl<T: Scalar> RunSpec<T> {
             integral: ex.integral,
             lead_step,
             p: match ex.p {
-                std::borrow::Cow::Owned(v) => Some(v),
-                std::borrow::Cow::Borrowed(_) => None,
+                ExecParams::Owned(v) => Some(Arc::unwrap_or_clone(v)),
+                ExecParams::Borrowed(_) => None,
             },
         })
     }
@@ -7846,7 +7977,7 @@ pub fn macro_bounds(t0: f64, tf: f64, dt: f64, tstops: &[f64]) -> (Vec<f64>, Vec
 }
 
 /// `*` matches any characters, including dots (run-config §7.2).
-fn glob(pat: &str, s: &str) -> bool {
+pub(crate) fn glob(pat: &str, s: &str) -> bool {
     match pat.find('*') {
         None => pat == s,
         Some(i) => {
@@ -7863,6 +7994,109 @@ fn glob(pat: &str, s: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grouped_subcycles_scope_parameters_written_by_a_map() {
+        use crate::forcing::DataOptions;
+        use crate::planned::{load_plan_files_with, ParamScope};
+        use earthsci_integrator_planner::{astdiff::AstDiffBands, plan_in_memory, Options};
+
+        struct ScopedLimit(usize);
+        impl crate::algebraic::FrozenEval for ScopedLimit {
+            fn values(&self, _: &[f64], p: &[f64], _: f64) -> Result<Vec<Vec<f64>>, String> {
+                assert_eq!(p[self.0], 0.25, "the map's parameter value");
+                assert!(
+                    ParamScope::has_binding_buffers(p),
+                    "the group's parameter pool"
+                );
+                Ok(vec![vec![1.0]])
+            }
+            fn has_jacobian(&self) -> bool {
+                false
+            }
+            fn jacobian(
+                &self,
+                _: &[f64],
+                _: &[f64],
+                _: f64,
+            ) -> Result<crate::algebraic::Entries, String> {
+                unreachable!()
+            }
+            fn jacobian_at(
+                &self,
+                _: &[f64],
+                _: &[Vec<f64>],
+                _: &[f64],
+                _: f64,
+            ) -> Result<crate::algebraic::Entries, String> {
+                unreachable!()
+            }
+            fn names(&self) -> &[String] {
+                &[]
+            }
+        }
+
+        let config = serde_json::json!({
+            "esm_integrator": "0.1.0", "model": "model.esm",
+            "operators": {
+                "source": {"select": {"components": "Box"}},
+                "update": {"map": {"Box.k": "Box.new_k"}}
+            },
+            "step": {"dt": 2},
+            "schedule": {"sequence": [
+                {"map": "update"},
+                {"group": ["cell"], "limits": [{"max": 1}], "resolution": "none",
+                 "subcycle": {"leaf": "source", "alg": "ForwardEuler", "dt": "step",
+                              "bind_dt": {"Box.e": "leaf"}}}
+            ]}
+        });
+        let mut model: serde_json::Value = serde_json::from_slice(include_bytes!(
+            "../../../tests/conformance/plans/fixtures/field_source/model.esm"
+        ))
+        .unwrap();
+        model["models"]["Box"]["variables"]["new_k"] = serde_json::json!({"type": "unknown"});
+        model["models"]["Box"]["equations"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({"lhs": "new_k", "rhs": {"op": "*", "args": [0.5, "k"]}}));
+        let plan = plan_in_memory(
+            "field-group.run.json",
+            &serde_json::to_vec(&config).unwrap(),
+            &serde_json::to_vec(&model).unwrap(),
+            &Options::default(),
+            &AstDiffBands,
+        )
+        .unwrap();
+        let files = plan.files().unwrap();
+        for fields in [vec![], vec!["Box.s".into()]] {
+            let loaded = load_plan_files_with::<f64>(
+                &files,
+                &DataOptions {
+                    fields,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let mut spec =
+                RunSpec::with_problem(loaded.problem, &loaded.run_config, loaded.tspan, None)
+                    .unwrap();
+            let k = spec
+                .problem
+                .param_names
+                .iter()
+                .position(|n| n == "Box.k")
+                .unwrap();
+            spec.schedule.limits[0].entries = vec![LimitEntry::Observed(
+                "probe".into(),
+                Arc::new(ScopedLimit(k)),
+            )];
+            for threads in [1, 2] {
+                spec.set_threads(threads);
+                let run = spec.forward(&spec.u0(), &spec.problem.p).unwrap();
+                assert_eq!(run.outputs.last().unwrap().1, [2.3125, 2.75, 3.1875, 3.625]);
+            }
+        }
+    }
 
     #[test]
     fn leaf_abstol_validates_entries_outside_the_leaf() {
