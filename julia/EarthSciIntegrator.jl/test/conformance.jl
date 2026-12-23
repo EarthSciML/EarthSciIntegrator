@@ -190,17 +190,15 @@ end
 # The parameter directions are those of `wrt` (`run.wrt_p`), as in
 # `check_fd_gradient`: p̄ is the derivative with respect to those parameters,
 # and an operator need not form the rest (spec/adjoint.md §7.1; a planned
-# problem writes parameter documents for `wrt` only). `pmask` zeroes the
-# directions it is false for besides: the tangent of a planned problem's
-# gridded field is not carried by its dual numbers (M4).
-function dot_product_mismatches(id, run, grad; pmask = trues(length(run.p)))
+# problem writes parameter documents for `wrt` only). A gridded field's
+# elements are parameters like the others (D279).
+function dot_product_mismatches(id, run, grad)
     rng = Random.MersenneTwister(hash(id))
     worst_step, worst_macro, nsteps = 0.0, 0.0, 0
     worst_info = ""
     P = length(run.p)
-    inwrt = falses(P)
-    inwrt[run.wrt_p] .= true
-    pmask = pmask .& inwrt
+    pmask = falses(P)
+    pmask[run.wrt_p] .= true
     active_params = findall(pmask)
     for k in 0:(length(run.bounds) - 2)
         trace = Any[]
@@ -293,9 +291,9 @@ end
     @test dot_product_mismatches(id, run, (J, n .* ū0, n .* p̄)).whole > rtol
 end
 
-function check_dot_product(case, run, chk, grad = gradient(run); pmask = trues(length(run.p)))
+function check_dot_product(case, run, chk, grad = gradient(run))
     id = case["id"]
-    (; worst_step, worst_macro, whole, nsteps, worst_info) = dot_product_mismatches(id, run, grad; pmask)
+    (; worst_step, worst_macro, whole, nsteps, worst_info) = dot_product_mismatches(id, run, grad)
     worst = max(worst_step, worst_macro, whole)
     return record!(
         id, "dot_product", worst <= chk["rtol"],

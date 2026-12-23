@@ -80,3 +80,24 @@ end
         @test first.(ForwardDiff.partials.(u)) ≈ decay .+ source
     end
 end
+
+struct CountedFieldParameters{T} <: AbstractVector{T}
+    values::Vector{T}
+    reads::Vector{Int}
+end
+Base.size(p::CountedFieldParameters) = size(p.values)
+function Base.getindex(p::CountedFieldParameters, i::Int)
+    p.reads[i] += 1
+    return p.values[i]
+end
+
+@testset "Dual field elements are read once as states" begin
+    fixture = joinpath(PFIX, "field_source")
+    adjoint = JSON.parsefile(joinpath(fixture, "auto.run.json"))["adjoint"]
+    run, pp = build_plan_run(joinpath(fixture, "auto.golden"); adjoint)
+    d = pp.prob.operators["source"].rhs
+    _, field = only(d.array_inputs.slots)
+    p = CountedFieldParameters(ForwardDiff.Dual.(run.p, 1.0), zeros(Int, length(run.p)))
+    EarthSciIntegrator.evaluate(copy, d, run.u0, p, 0.0)
+    @test p.reads[field] == ones(Int, length(field))
+end
