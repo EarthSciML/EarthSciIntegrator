@@ -155,16 +155,6 @@ struct JacAt<T> {
     matrix: MatrixStorage<T>,
 }
 
-impl<T: Scalar> JacAt<T> {
-    fn matches(&self, u: &[T], t: f64, p: &[f64]) -> bool {
-        self.t == t.to_bits()
-            && self.u.len() == u.len()
-            && self.p.len() == p.len()
-            && self.u.iter().zip(u).all(|(&a, b)| a == b.to_bits_u64())
-            && self.p.iter().zip(p).all(|(&a, b)| a == b.to_bits())
-    }
-}
-
 #[derive(Default)]
 struct LeafJacobians<T> {
     // The second half must not evict the trial start used by retries.
@@ -233,7 +223,15 @@ fn trial_jacobian<T: Scalar>(
             .start
             .iter()
             .chain(&entry.recent)
-            .find(|jac| jac.matches(u, t, p) && held_matches(&jac.held))
+            .find(|jac| {
+                // A scoped held-key miss can skip the full model-state scan.
+                jac.t == t.to_bits()
+                    && jac.u.len() == u.len()
+                    && jac.p.len() == p.len()
+                    && held_matches(&jac.held)
+                    && jac.u.iter().zip(u).all(|(&a, b)| a == b.to_bits_u64())
+                    && jac.p.iter().zip(p).all(|(&a, b)| a == b.to_bits())
+            })
             .cloned()
     })
 }
@@ -3522,11 +3520,27 @@ mod tests {
         }
         // A different model background, unbound parameter or held input is a
         // different start.
-        assert!(trial_jacobian(leaf, &[1.0, 4.0], t, &p, |_| panic!("state differs")).is_none());
-        assert!(trial_jacobian(leaf, &u, t, &[4.0], |_| panic!("parameters differ")).is_none());
+        assert!(trial_jacobian(leaf, &[1.0, 4.0], t, &p, |held| held == [5]).is_none());
+        assert!(trial_jacobian(leaf, &u, t, &[4.0], |held| held == [5]).is_none());
         assert!(trial_jacobian(leaf, &u, t, &p, |held| held == [6]).is_none());
         drop(scope);
         assert!(trial_jacobian(leaf, &u, t, &p, |held| held == [5]).is_none());
+    }
+
+    #[test]
+    fn trial_jacobian_checks_held_before_state_bits() {
+        let _scope = JacReuseScope::enter::<f64>(0.0);
+        let jac = MatrixStorage::zeros(Structure::Dense, 1);
+        save_trial_jacobian(1, &[1.0, 2.0], 0.0, &[], vec![5], &jac);
+
+        // A state mismatch would short-circuit a lookup that checks state first.
+        let mut checked_held = false;
+        let cached = trial_jacobian(1, &[1.0, 3.0], 0.0, &[], |held| {
+            checked_held = true;
+            held == [6]
+        });
+        assert!(checked_held);
+        assert!(cached.is_none());
     }
 
     #[test]
