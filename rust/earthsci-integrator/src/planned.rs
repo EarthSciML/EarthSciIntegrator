@@ -1831,11 +1831,6 @@ pub(crate) fn cell_scope_sets() -> Option<Arc<[String]>> {
     CELL_SCOPE.with(|c| c.borrow().as_ref().map(|(s, _)| s.clone()))
 }
 
-/// Whether the calling thread evaluates at the cells of a group's sets.
-pub(crate) fn in_group() -> bool {
-    cell_scope().is_some_and(|(sets, _)| !sets.is_empty())
-}
-
 /// The current scope's sets and cells, if any.
 fn cell_scope() -> Option<Scope> {
     CELL_SCOPE.with(|c| c.borrow().clone())
@@ -1849,8 +1844,15 @@ pub(crate) fn whole_domain() -> CellScope {
 
 static UNSPECIFIED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// What [`set_unspecified`] asks for.
+pub(crate) fn unspecified() -> Option<f64> {
+    let left = UNSPECIFIED.load(std::sync::atomic::Ordering::Relaxed);
+    (left != 0).then(|| f64::from_bits(left))
+}
+
 /// For tests: what an evaluation at cells leaves at the elements of its
-/// result it does not specify, from now on (0.0: whatever was there).
+/// result it does not specify, and a group's held sample at those it does
+/// not define, from now on (0.0: whatever was there).
 #[doc(hidden)]
 pub fn set_unspecified(value: f64) {
     UNSPECIFIED.store(value.to_bits(), std::sync::atomic::Ordering::Relaxed);
@@ -1954,11 +1956,22 @@ pub(crate) struct HeldState {
     /// Each held observed's block in the held-values document's program.
     slots: Vec<(usize, usize)>,
     initial: Vec<Vec<f64>>,
+    /// What it lends its groups' samples, and each cell's elements of the
+    /// held inputs by cell sets, found at the first sample in a group.
+    pool: Arc<crate::forcing::HeldPool>,
+    cell_elements: Mutex<Vec<(Vec<String>, Arc<HeldCells>)>>,
     /// A `split_explicit` fast operator's lagged observeds (D177).
     lag: Option<LagState>,
     /// The held inputs of a split scalar operator, by sampling policy.
     averaged: Option<HeldSample>,
     step_start: Option<HeldSample>,
+}
+
+/// Per held input, whether it carries every set; and, by cell, the elements
+/// there of those that do.
+struct HeldCells {
+    carries: Vec<bool>,
+    by: HashMap<Vec<i32>, crate::forcing::GroupElements>,
 }
 
 /// One scalar sampling policy. New mixed-policy plans give each group its own
@@ -2056,6 +2069,8 @@ impl HeldState {
             values,
             slots,
             initial: Vec::new(),
+            pool: Arc::default(),
+            cell_elements: Mutex::default(),
             lag: None,
             averaged: None,
             step_start: None,
@@ -2151,6 +2166,79 @@ impl HeldState {
                 .map(|&(off, len)| du[off..off + len].to_vec())
                 .collect()
         })
+    }
+
+    /// The elements of the held inputs at the running group's cells; `None`
+    /// outside a group.
+    fn group_elements(&self) -> Option<crate::forcing::GroupElements> {
+        let (sets, cells) = cell_scope()?;
+        let mut built = self.cell_elements.lock().unwrap_or_else(|e| e.into_inner());
+        let at = match built.iter().find(|(s, _)| s[..] == sets[..]) {
+            Some((_, at)) => Arc::clone(at),
+            None => {
+                let n = self.slots.len();
+                let mut carries = vec![false; n];
+                let mut by: HashMap<Vec<i32>, Vec<Option<Vec<usize>>>> = HashMap::new();
+                for (k, &(_, len)) in self.slots.iter().enumerate() {
+                    let name = earthsci_integrator_planner::algebraic::frozen_state(k + 1);
+                    let at = block_cells(&self.values.prog, &name, &sets);
+                    let Some(at) = at.filter(|at| at.len() == len) else {
+                        continue;
+                    };
+                    carries[k] = true;
+                    for (e, cell) in at.into_iter().enumerate() {
+                        by.entry(cell).or_insert_with(|| vec![None; n])[k]
+                            .get_or_insert_with(Vec::new)
+                            .push(e);
+                    }
+                }
+                let by = by.into_iter().map(|(c, v)| (c, Arc::new(v))).collect();
+                let at = Arc::new(HeldCells { carries, by });
+                built.push((sets.to_vec(), Arc::clone(&at)));
+                at
+            }
+        };
+        drop(built);
+        if let (true, Some(one)) = (cells.len() == sets.len(), at.by.get(&cells[..])) {
+            return Some(Arc::clone(one));
+        }
+        // Several cells: all of theirs.
+        let mut out: Vec<Option<Vec<usize>>> =
+            at.carries.iter().map(|&c| c.then(Vec::new)).collect();
+        for cell in cells.chunks_exact(sets.len()) {
+            for (to, from) in out
+                .iter_mut()
+                .zip(at.by.get(cell).into_iter().flat_map(|v| v.iter()))
+            {
+                if let (Some(to), Some(from)) = (to, from) {
+                    to.extend_from_slice(from);
+                }
+            }
+        }
+        Some(Arc::new(out))
+    }
+
+    /// The held observeds at `(u, p, t)`, in a cell scope at its elements.
+    fn sample_held<T: Scalar>(
+        &self,
+        u: &[T],
+        p: &[f64],
+        t: f64,
+    ) -> Result<crate::forcing::HeldSampled, String> {
+        let at = self.group_elements();
+        let mut buf = self.pool.take(self.slots.iter().map(|s| s.1));
+        self.values.eval(u, p, t, |du| {
+            for (k, (to, &(off, len))) in buf.vals.iter_mut().zip(&self.slots).enumerate() {
+                match at.as_ref().and_then(|at| at[k].as_ref()) {
+                    Some(es) => es.iter().for_each(|&e| to[e] = du[off + e]),
+                    None => {
+                        crate::profile::domain_copy("held inputs", len);
+                        to.copy_from_slice(&du[off..off + len]);
+                    }
+                }
+            }
+        })?;
+        Ok(crate::forcing::HeldSampled { buf, at })
     }
 
     /// Where each held observed's state is in the program `prog`.
@@ -2517,9 +2605,8 @@ impl Document {
         }
         let popped = sc.pool.lock().expect("cell pool").pop();
         let mut s = popped.unwrap_or_else(|| self.prog.cell_scratch(&sc.cp));
-        let left = UNSPECIFIED.load(std::sync::atomic::Ordering::Relaxed);
-        if left != 0 {
-            s.fill_result(f64::from_bits(left));
+        if let Some(left) = unspecified() {
+            s.fill_result(left);
         }
         self.handed.fill_cells(keep, &mut s);
         // A lane of a lock-step batch (D232) evaluates in rounds: its one
@@ -4073,10 +4160,7 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
         // drop theirs, and otherwise a copy.
         let mut next = cur;
         holds.set(id, None);
-        if Rc::get_mut(&mut next).is_none() {
-            next = next.to_vec().into();
-        }
-        let slots = Rc::get_mut(&mut next).expect("the held values are unshared");
+        let slots = next.unshared();
         for (j, &(i, (_, len), is_carried)) in l.lagged.iter().enumerate() {
             let v = &mut slots[i];
             match (is_carried, carried.as_ref()) {
@@ -4278,12 +4362,15 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
             // A reader beyond the running group's cells needs the values
             // there too (D283).
             let sample = || {
-                let whole = in_group() && !Operator::<T>::held_in_group(self);
-                if in_group() {
+                let whole = in_cell_scope() && !Operator::<T>::held_in_group(self);
+                if in_cell_scope() {
                     crate::profile::group_sample(crate::profile::Sample::HeldInputs, whole);
                 }
+                if whole {
+                    crate::profile::domain_copy("held inputs", h.slots.iter().map(|s| s.1).sum());
+                }
                 let _scope = whole.then(whole_domain);
-                h.sample(u, p, t)
+                h.sample_held(u, p, t)
             };
             let current = match TrialHoldScope::take(id, &h.names, sample) {
                 Ok(values) => Some(values),
@@ -10303,6 +10390,8 @@ mod tests {
             values: make_doc(state),
             slots: vec![(0, 3)],
             initial: vec![held.to_vec()],
+            pool: Arc::default(),
+            cell_elements: Mutex::default(),
             lag: None,
             averaged: None,
             step_start: None,
@@ -10396,6 +10485,8 @@ mod tests {
             values: make_doc(original),
             slots: vec![(0, 2)],
             initial: init.clone(),
+            pool: Arc::default(),
+            cell_elements: Mutex::default(),
             lag: None,
             averaged: None,
             step_start: None,

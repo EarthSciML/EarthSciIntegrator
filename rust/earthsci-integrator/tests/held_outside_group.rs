@@ -128,6 +128,13 @@ fn run(case: &str, dir: &Path, whole: bool) -> ForwardRun<f64> {
         let (group, domain) = (n["group"].as_u64().unwrap(), n["domain"].as_u64().unwrap());
         assert_eq!((group > 0, domain > 0), (!whole, whole), "{case}: {run}");
     }
+    // What was copied at the domain's length: nothing where every reader is
+    // at the group.
+    let copied = profile::domain_copies();
+    let copied = copied
+        .iter()
+        .any(|(w, ..)| w.starts_with("held") || w.starts_with("switching"));
+    assert_eq!(copied, whole, "{case}: {:?}", profile::domain_copies());
     first.unwrap()
 }
 

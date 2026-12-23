@@ -225,6 +225,9 @@ pub struct GroupLocate {
     /// then takes the located regimes there too, so the document is
     /// evaluated over the whole domain (D283).
     whole: bool,
+    /// The running group's elements of the entries, the only ones a
+    /// [`Regime`] then holds.
+    held: Option<Arc<crate::algebraic::HeldElements>>,
 }
 
 impl std::fmt::Debug for GroupLocate {
@@ -239,23 +242,44 @@ impl std::fmt::Debug for GroupLocate {
 /// The values of a switching document at one state (spec/methods.md
 /// §18.6), with the elements of each entry that belong to the running
 /// group.
-#[derive(Clone)]
 struct Regime {
     values: Vec<Vec<f64>>,
+    held: Option<Arc<crate::algebraic::HeldElements>>,
+}
+
+impl Clone for Regime {
+    fn clone(&self) -> Self {
+        self.copied("switching values cloned", self.values.len());
+        Regime {
+            values: self.values.clone(),
+            held: self.held.clone(),
+        }
+    }
+}
+
+impl Regime {
+    /// Counts a copy of the first `n` entries, when they are held whole.
+    fn copied(&self, what: &'static str, n: usize) {
+        if self.held.is_none() {
+            crate::profile::domain_copy(what, self.values[..n].iter().map(Vec::len).sum());
+        }
+    }
 }
 
 impl GroupLocate {
     /// The document at the model state `u`.
     fn eval<T: Scalar>(&self, u: &[T], p: &[f64], t: f64) -> Result<Regime, Error> {
         let read = |j: usize| u[j].to_f64();
-        if crate::planned::in_group() {
+        if crate::planned::in_cell_scope() {
             crate::profile::group_sample(crate::profile::Sample::SwitchingValues, self.whole);
         }
-        let _scope = self.whole.then(crate::planned::whole_domain);
-        let values = self
-            .doc
-            .values_by(&read, u.len(), p, t)
-            .map_err(|m| Error::Run(format!("switching document: {m}")))?;
+        let scope = self.whole.then(crate::planned::whole_domain);
+        let values = match &self.held {
+            Some(h) => self.doc.values_held(h, &read, None, p, t).map(|v| v.0),
+            None => self.doc.values_by(&read, u.len(), p, t),
+        }
+        .map_err(|m| Error::Run(format!("switching document: {m}")))?;
+        drop(scope);
         if values.len() != self.located.len() + self.of.len() {
             return Err(Error::Run(format!(
                 "switching document: {} entries for {} regimes and {} switching functions",
@@ -264,14 +288,22 @@ impl GroupLocate {
                 self.of.len()
             )));
         }
-        Ok(Regime { values })
+        let regime = Regime {
+            values,
+            held: self.held.clone(),
+        };
+        regime.copied("switching values gathered", regime.values.len());
+        Ok(regime)
     }
 
     /// Each entry's elements at the running group's cells (spec/methods.md
-    /// §18.5): `None` for all of them.
+    /// §18.5): `None` for all of those held.
     fn masks(&self) -> Vec<Option<Vec<bool>>> {
         (0..self.located.len() + self.of.len())
-            .map(|m| self.doc.convergence_elements(m))
+            .map(|m| match &self.held {
+                Some(h) if h.elements[m].len() < h.sizes[m] => None,
+                _ => self.doc.convergence_elements(m),
+            })
             .collect()
     }
 
@@ -322,8 +354,17 @@ impl GroupLocate {
                 }
                 drop(k, e, len);
                 for (j, &o) in self.of.iter().enumerate() {
-                    if o == k && a.values[l + j].len() == len {
-                        drop(l + j, e, len);
+                    if o != k {
+                        continue;
+                    }
+                    match &self.held {
+                        None if a.values[l + j].len() == len => drop(l + j, e, len),
+                        Some(h) if h.sizes[l + j] == h.sizes[k] => {
+                            if let Some(at) = h.position(l + j, h.elements[k][e]) {
+                                drop(l + j, at, h.elements[l + j].len());
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -1516,6 +1557,7 @@ impl<T: Scalar> Schedule<T> {
                         located: Arc::from(located),
                         of,
                         whole: false,
+                        held: None,
                     })
                 };
                 // D213: the states the plan leaves out of the error
@@ -4417,8 +4459,10 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         let loc = tol.locate.as_ref().map(|l| {
             let leaves = gr.leaves.iter().map(|&k| &self.sched.leaves[k]);
             let mut ops = leaves.flat_map(|l| l.ops.iter().chain(&l.frozen));
+            let whole = ops.any(|o| !o.held_in_group());
             GroupLocate {
-                whole: ops.any(|o| !o.held_in_group()),
+                whole,
+                held: (!whole).then(|| l.doc.held_elements()).flatten(),
                 ..l.clone()
             }
         });
@@ -4513,9 +4557,16 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
             };
             // D212: every leaf holds the located regimes at their values
             // at the trial's start.
-            let preset: Arc<[Vec<f64>]> = match (loc, &regime) {
-                (Some(l), Some(r)) => r.values[..l.located.len()].iter().cloned().collect(),
-                _ => Arc::from([]),
+            let preset: Arc<crate::forcing::Preset> = match (loc, &regime) {
+                (Some(l), Some(r)) => {
+                    let n = l.located.len();
+                    r.copied("switching values pinned for a trial", n);
+                    Arc::new(crate::forcing::Preset {
+                        values: r.values[..n].to_vec(),
+                        held: r.held.clone(),
+                    })
+                }
+                _ => Arc::default(),
             };
             let hold_scope = || {
                 (!tol.hold.is_empty())
@@ -8048,6 +8099,7 @@ mod tests {
     fn a_continuous_crossing_does_not_hide_a_jump_in_the_same_bracket() {
         let regime = |a, b, c| Regime {
             values: vec![vec![a], vec![b], vec![c]],
+            held: None,
         };
         let ra = regime(0.5, 0.25, 0.75);
         let rb = regime(-0.5, -0.25, -0.25);
