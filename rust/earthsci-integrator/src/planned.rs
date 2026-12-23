@@ -689,20 +689,23 @@ type Remap = (Vec<(usize, usize, usize)>, usize);
 /// Counts of the work that is proportional to the parameter vector or to a
 /// gridded field held in it: whole copies of the parameter vector for step
 /// bindings, copies of a field's elements into a forcing buffer, and
-/// comparisons of a field's elements with a kept buffer. Each is counted
-/// where that work is done, so the count costs nothing beside it. Tests
-/// check that none of them grows with the number of groups of a grouped
-/// subcycle.
+/// comparisons of a field's elements with a kept buffer. Tests opt in to
+/// these process-wide counters.
 #[doc(hidden)]
 pub mod field_work {
-    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
+    static ENABLED: AtomicBool = AtomicBool::new(false);
     pub(crate) static PARAMETER_VECTORS: AtomicU64 = AtomicU64::new(0);
     pub(crate) static FIELD_COPIES: AtomicU64 = AtomicU64::new(0);
     pub(crate) static FIELD_COMPARISONS: AtomicU64 = AtomicU64::new(0);
     pub(crate) static TAPED_PARAMETER_BYTES: AtomicU64 = AtomicU64::new(0);
 
-    /// The counts since the process started.
+    pub fn set_enabled(on: bool) {
+        ENABLED.store(on, Relaxed);
+    }
+
+    /// The work counted while instrumentation was enabled.
     #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
     pub struct Counts {
         /// Whole copies of the parameter vector made for step bindings.
@@ -738,18 +741,22 @@ pub mod field_work {
     }
 
     pub(crate) fn count(c: &AtomicU64) {
-        c.fetch_add(1, Relaxed);
+        if ENABLED.load(Relaxed) {
+            c.fetch_add(1, Relaxed);
+        }
     }
 
     pub(crate) fn add(c: &AtomicU64, n: usize) {
-        c.fetch_add(n as u64, Relaxed);
+        if ENABLED.load(Relaxed) {
+            c.fetch_add(n as u64, Relaxed);
+        }
     }
 }
 
 /// A document's scheduled array parameters, with a reusable forcing set.
 pub(crate) struct ArrayInputs {
     slots: Vec<(usize, Range<usize>)>,
-    cache: Mutex<Option<(u64, ForcingSet)>>,
+    cache: Mutex<Option<CachedArraySet>>,
     /// The kept observeds' values, when the document reads some from the
     /// kept document (spec/plan.md §6.12, D250).
     kept: Option<Arc<Kept>>,
@@ -760,6 +767,14 @@ pub(crate) struct ArrayInputs {
     /// other array inputs of the process has.
     reader: usize,
     id: u64,
+}
+
+struct CachedArraySet {
+    base_epoch: u64,
+    set: ForcingSet,
+    /// The scope's original field values, in slot order. A Float32 slot's
+    /// forcing buffer can differ from the values in `p`.
+    fields: Option<Vec<Arc<[f64]>>>,
 }
 
 /// A forcing set built under a parameter scope: the array inputs it is
@@ -831,10 +846,9 @@ type BindingBuffers = Mutex<Vec<Vec<f64>>>;
 /// What a parameter scope holds for every thread it is entered on, its
 /// copies by [`ParamContext`] included. While the scope lives its vector
 /// cannot change, so a gridded field read from it (spec/adjoint.md §6.3,
-/// D279) is copied out of it once, and a forcing set built at it is built
-/// once per base forcing, whichever thread, group or step binding asks
-/// first: an evaluation at a cell then does no work proportional to the
-/// field. None of it depends on the base forcing but the sets.
+/// D279) is copied out of it at most once. Each base forcing's set is
+/// shared, whichever thread, group or step binding asks first. An
+/// evaluation at a cell then does no work proportional to the field.
 #[derive(Default)]
 #[cfg_attr(test, derive(Debug))]
 struct ScopeShared {
@@ -1043,19 +1057,26 @@ impl ScopeShared {
             .map(|e| e.2.clone())
     }
 
-    /// Keeps `set`, unless another thread kept one for the same key first:
-    /// then that one, so that every thread takes one epoch.
-    fn keep(&self, inputs: u64, forcing: u64, arrays: u64, set: ForcingSet) -> ForcingSet {
+    /// Fills a set once for the key, after the caller has resolved its base
+    /// forcing and any kept observeds (which can read sets in this scope).
+    fn get_or_fill(
+        &self,
+        inputs: u64,
+        forcing: u64,
+        arrays: u64,
+        fill: impl FnOnce() -> Result<ForcingSet, String>,
+    ) -> Result<ForcingSet, String> {
         let mut sets = self.sets.lock().expect("scope forcing sets");
         let kept = sets.entry(inputs).or_default();
         if let Some(e) = kept.iter().find(|e| (e.0, e.1) == (forcing, arrays)) {
-            return e.2.clone();
+            return Ok(e.2.clone());
         }
+        let set = fill()?;
         if kept.len() == SCOPED_SETS {
             kept.remove(0);
         }
         kept.push((forcing, arrays, set.clone()));
-        set
+        Ok(set)
     }
 }
 
@@ -1987,10 +2008,10 @@ impl ArrayInputs {
             Some(shared) => match shared.set(self.id, forcing.id(), arrays) {
                 Some(set) => set,
                 None => {
-                    // Built without the lock: a kept document's evaluation
-                    // takes forcing sets of its own in the same scope.
-                    let set = self.build(prog, forcing, p, Some(shared))?;
-                    shared.keep(self.id, forcing.id(), arrays, set)
+                    let base = self.base(prog, forcing, p)?;
+                    shared.get_or_fill(self.id, forcing.id(), arrays, || {
+                        self.cached_fill(base, p, Some(shared))
+                    })?
                 }
             },
             None => self.build(prog, forcing, p, None)?,
@@ -2018,9 +2039,13 @@ impl ArrayInputs {
         Ok(set)
     }
 
-    /// The set from the base forcing `forcing` with the array parameters'
-    /// slots from `p`: the fields of the parameter scope `shared`, or, with
-    /// none, copied from `p` unless they equal the set kept last.
+    fn base(&self, prog: &Program, forcing: &Forcing, p: &[f64]) -> Result<ForcingSet, String> {
+        match &self.kept {
+            Some(k) => prog.forcing_set(&*k.extend(forcing, p)?),
+            None => prog.forcing_set(forcing),
+        }
+    }
+
     fn build(
         &self,
         prog: &Program,
@@ -2028,10 +2053,7 @@ impl ArrayInputs {
         p: &[f64],
         shared: Option<&ScopeShared>,
     ) -> Result<ForcingSet, String> {
-        let base = match &self.kept {
-            Some(k) => prog.forcing_set(&*k.extend(forcing, p)?)?,
-            None => prog.forcing_set(forcing)?,
-        };
+        let base = self.base(prog, forcing, p)?;
         if self.slots.is_empty() {
             return Ok(base);
         }
@@ -2041,42 +2063,66 @@ impl ArrayInputs {
             if let Some(fs) = sets.get(&epoch) {
                 return Ok(fs.clone());
             }
-            let fs = self.fill(base, p, shared)?;
+            let fields = shared.map(|s| self.fields(s, p));
+            let fs = self.fill(base, p, fields.as_deref())?;
             sets.insert(epoch, fs.clone());
             return Ok(fs);
         }
-        if shared.is_some() {
-            return self.fill(base, p, shared);
-        }
+        self.cached_fill(base, p, shared)
+    }
+
+    /// Reuse the last epoch across scopes when the base and fields agree.
+    fn cached_fill(
+        &self,
+        base: ForcingSet,
+        p: &[f64],
+        shared: Option<&ScopeShared>,
+    ) -> Result<ForcingSet, String> {
         let mut cache = self.cache.lock().expect("array inputs");
-        if let Some((epoch, fs)) = &*cache {
-            if *epoch == base.epoch()
-                && self.slots.iter().all(|(slot, r)| {
+        if let Some(kept) = &*cache {
+            if kept.base_epoch == base.epoch()
+                && self.slots.iter().enumerate().all(|(i, (slot, r))| {
+                    let values = match &kept.fields {
+                        Some(fields) => &fields[i],
+                        None => kept.set.buffer(*slot),
+                    };
                     field_work::count(&field_work::FIELD_COMPARISONS);
-                    fs.buffer(*slot)
+                    values
                         .iter()
                         .zip(&p[r.clone()])
                         .all(|(a, b)| a.to_bits() == b.to_bits())
                 })
             {
-                return Ok(fs.clone());
+                return Ok(kept.set.clone());
             }
         }
         let epoch = base.epoch();
-        let fs = self.fill(base, p, None)?;
-        *cache = Some((epoch, fs.clone()));
-        Ok(fs)
+        let fields = shared.map(|s| self.fields(s, p));
+        let set = self.fill(base, p, fields.as_deref())?;
+        *cache = Some(CachedArraySet {
+            base_epoch: epoch,
+            set: set.clone(),
+            fields,
+        });
+        Ok(set)
+    }
+
+    fn fields(&self, shared: &ScopeShared, p: &[f64]) -> Vec<Arc<[f64]>> {
+        self.slots
+            .iter()
+            .map(|(_, r)| shared.held.field(p, r))
+            .collect()
     }
 
     fn fill(
         &self,
         mut fs: ForcingSet,
         p: &[f64],
-        shared: Option<&ScopeShared>,
+        fields: Option<&[Arc<[f64]>]>,
     ) -> Result<ForcingSet, String> {
-        for (slot, r) in &self.slots {
-            let values = match shared {
-                Some(shared) => shared.held.field(p, r),
+        for (i, (slot, r)) in self.slots.iter().enumerate() {
+            let values = match fields {
+                Some(fields) => Arc::clone(&fields[i]),
                 None => {
                     field_work::count(&field_work::FIELD_COPIES);
                     Arc::from(&p[r.clone()])
@@ -9745,6 +9791,24 @@ mod tests {
             });
         }
         assert!(PARAMS.with(|c| c.borrow().sets.is_empty()));
+    }
+
+    #[test]
+    fn unchanged_fields_reuse_the_forcing_epoch_across_scopes() {
+        let prog = array_forcing_program(true);
+        let timeline = ForcingTimeline::empty(0.0);
+        let names = ["M.a[1]".into(), "M.a[2]".into()];
+        let inputs = ArrayInputs::new(prog.program(), &names, None, timeline.array_versions());
+        let base = timeline.at(0.0);
+        let set = |p: &[f64]| {
+            let _scope = ParamScope::enter(p);
+            inputs.forcing_set(&prog, base, p).unwrap()
+        };
+        let initial = set(&[3.0, 4.0]);
+        assert_eq!(set(&[3.0, 4.0]).epoch(), initial.epoch());
+        let changed = set(&[3.0, 5.0]);
+        assert_ne!(changed.epoch(), initial.epoch());
+        assert_eq!(changed.buffer(0), [3.0, 5.0]);
     }
 
     #[test]
