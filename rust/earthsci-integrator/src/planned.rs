@@ -924,7 +924,7 @@ impl HeldParams {
 /// switching shifts of the mode it was taken in, after the vector
 /// (spec/methods.md §16.7, D254).
 #[derive(Debug, Clone)]
-pub struct StepParams {
+pub(crate) struct StepParams {
     held: Arc<HeldParams>,
     bound: Vec<(usize, f64)>,
     shifts: Vec<f64>,
@@ -954,18 +954,8 @@ impl StepParams {
         &self.held
     }
 
-    /// The number of parameters, shifts included.
-    pub fn len(&self) -> usize {
-        self.held.as_slice().len() + self.shifts.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
-    /// The parameters as one vector.
-    pub fn to_vec(&self) -> Vec<f64> {
-        let mut p = Vec::with_capacity(self.len());
+    pub(crate) fn into_vec(self) -> Vec<f64> {
+        let mut p = Vec::with_capacity(self.held.as_slice().len() + self.shifts.len());
         self.write(&mut p);
         p
     }

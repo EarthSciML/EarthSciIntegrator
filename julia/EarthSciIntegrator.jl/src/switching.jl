@@ -751,14 +751,19 @@ function _ext(s::SwitchState, p, mode::SwMode)
     return q
 end
 
+function check_differentiable_mode(s::SwitchState)
+    isempty(s.mode.sliding) || throw(
+        UnsupportedError("the adjoint and tangent of a step sliding on a switching surface (spec/methods.md §16.7)")
+    )
+    return nothing
+end
+
 """
 The shifts [`held_parameters`](@ref) holds after `n` parameters: its entries
 from `n + 1` on.
 """
 function held_shifts(s::SwitchState, n::Int)
-    isempty(s.mode.sliding) || throw(
-        UnsupportedError("the adjoint and tangent of a step sliding on a switching surface (spec/methods.md §16.7)")
-    )
+    check_differentiable_mode(s)
     q = zeros(Float64, max(s.np, n) - n)
     for (i, k) in enumerate(s.ks)
         q[k] = s.mode.side[i] < 0 ? Inf : -Inf
@@ -773,9 +778,7 @@ vector: its step combines both sides (§16.5), and its adjoint and tangent are
 not implemented (§16.7).
 """
 function held_parameters(s::SwitchState, p)
-    isempty(s.mode.sliding) || throw(
-        UnsupportedError("the adjoint and tangent of a step sliding on a switching surface (spec/methods.md §16.7)")
-    )
+    check_differentiable_mode(s)
     return _ext(s, p, s.mode)
 end
 

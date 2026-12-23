@@ -11,7 +11,8 @@ use crate::algebraic::{
 use crate::config::{increment_element, parse_duration, Control, LeafNode, Node, RunConfig};
 use crate::forcing::TrialHoldScope;
 use crate::leaf::{
-    landing_tol, stop_rule, BindKind, DomainSpec, DtMode, LeafCall, LeafMethod, LeafSpec, StepData,
+    landing_tol, stop_rule, BindKind, CompactStepData, DomainSpec, DtMode, LeafCall, LeafMethod,
+    LeafSpec, StepData,
 };
 use crate::operator::{ColumnVariables, MapOperator, Operator, Structure};
 use crate::restart::{RestartFile, RestartFrom, RestartSpec, SinkPosition};
@@ -3709,6 +3710,35 @@ pub enum AdjRecord<T> {
     },
 }
 
+pub(crate) enum CompactAdjRecord<T> {
+    Leaf {
+        leaf: usize,
+        steps: Vec<CompactStepData<T>>,
+        background: Option<Vec<T>>,
+        span: f64,
+    },
+    Other(AdjRecord<T>),
+}
+
+impl<T> CompactAdjRecord<T> {
+    fn into_full(self) -> AdjRecord<T> {
+        match self {
+            Self::Leaf {
+                leaf,
+                steps,
+                background,
+                span,
+            } => AdjRecord::Leaf {
+                leaf,
+                steps: steps.into_iter().map(CompactStepData::into_full).collect(),
+                background,
+                span,
+            },
+            Self::Other(record) => record,
+        }
+    }
+}
+
 /// Executes the schedule over one macro step.
 #[path = "schedule_lockstep.rs"]
 mod lockstep;
@@ -3846,7 +3876,7 @@ struct Exec<'a, 's, T: Scalar> {
     persist_start: usize,
     replay: Option<&'a HashMap<&'a str, &'a TapeRecord>>,
     tape_out: Vec<TapeRecord>,
-    adj: Option<Vec<AdjRecord<T>>>,
+    adj: Option<Vec<CompactAdjRecord<T>>>,
     /// Output times strictly inside this macro step, for a root leaf.
     stops: Vec<f64>,
     /// The forcing refresh times among `stops`: a root leaf's step that
@@ -5440,12 +5470,12 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                             // Its reverse is a §4.6 solve at the invocation's
                             // start, after the leaf's steps (spec/adjoint.md
                             // §5.10, D127).
-                            adj.push(AdjRecord::DaeInit {
+                            adj.push(CompactAdjRecord::Other(AdjRecord::DaeInit {
                                 leaf: *idx,
                                 u_before: uf.clone(),
                                 t: t0,
                                 z: z.clone(),
-                            });
+                            }));
                         } else if self.tight_newton {
                             let nz = z.len();
                             z = crate::algebraic::replay_held(
@@ -5517,12 +5547,14 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                     None
                 };
                 let persist = &mut self.persist[*idx - self.persist_start];
-                let out = leaf.invoke_sampled(u, persist, &call, sample)?;
+                let mut steps = Vec::new();
+                let compact_steps = call.record_stages.then_some(&mut steps);
+                let out = leaf.invoke_sampled(u, persist, &call, sample, compact_steps)?;
                 self.leaf_record(*idx, path, t0, delta, &out, replayed_rejected)?;
                 if let Some(adj) = &mut self.adj {
-                    adj.push(AdjRecord::Leaf {
+                    adj.push(CompactAdjRecord::Leaf {
                         leaf: *idx,
-                        steps: out.stage_data,
+                        steps,
                         background: out.background,
                         span: t1 - t0,
                     });
@@ -5611,13 +5643,13 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                     self.p = ExecParams::Owned(Arc::new(pn));
                 }
                 if let Some(adj) = &mut self.adj {
-                    adj.push(AdjRecord::Map {
+                    adj.push(CompactAdjRecord::Other(AdjRecord::Map {
                         map: *idx,
                         u_before: u.to_vec(),
                         t,
                         dt,
                         mask: mask.clone(),
-                    });
+                    }));
                 }
                 if local_map.is_some() {
                     for (&j, &value) in m.writes.iter().zip(&out) {
@@ -5671,14 +5703,14 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                     }) => {
                         let uf: Vec<f64> = u.iter().map(|x| x.to_f64()).collect();
                         let z = if let Some(adj) = &mut self.adj {
-                            adj.push(AdjRecord::Solve {
+                            adj.push(CompactAdjRecord::Other(AdjRecord::Solve {
                                 solve: *idx,
                                 u_before: uf,
                                 t: t0,
                                 z: z.clone(),
                                 active: active.clone(),
                                 recover: recover.clone(),
-                            });
+                            }));
                             z.clone()
                         } else if self.tight_newton {
                             let (held, up) = crate::algebraic::held_set(&s.info, active);
@@ -7674,6 +7706,42 @@ impl<T: Scalar> RunSpec<T> {
         adj: Option<&mut Vec<AdjRecord<T>>>,
         every: &mut HashMap<String, f64>,
     ) -> Result<MacroOut<T>, Error> {
+        let mut compact = adj.as_ref().map(|_| Vec::new());
+        let out = self.macro_step_compact(
+            k,
+            u,
+            persist,
+            p,
+            t0,
+            t1,
+            delta,
+            replay,
+            compact.as_mut(),
+            every,
+        )?;
+        if let (Some(adj), Some(compact)) = (adj, compact) {
+            *adj = compact
+                .into_iter()
+                .map(CompactAdjRecord::into_full)
+                .collect();
+        }
+        Ok(out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn macro_step_compact(
+        &self,
+        k: usize,
+        u: &mut [T],
+        persist: &mut [LeafPersist],
+        p: &[f64],
+        t0: f64,
+        t1: f64,
+        delta: f64,
+        replay: Option<&HashMap<&str, &TapeRecord>>,
+        adj: Option<&mut Vec<CompactAdjRecord<T>>>,
+        every: &mut HashMap<String, f64>,
+    ) -> Result<MacroOut<T>, Error> {
         let _profile = crate::profile::enter(None);
         check_fixed_parameters(&self.problem, p)?;
         self.macro_step_with(
@@ -7701,7 +7769,7 @@ impl<T: Scalar> RunSpec<T> {
         p: &[f64],
         (t0, t1, delta): (f64, f64, f64),
         replay: Option<&HashMap<&str, &TapeRecord>>,
-        adj: Option<&mut Vec<AdjRecord<T>>>,
+        adj: Option<&mut Vec<CompactAdjRecord<T>>>,
         tight_newton: bool,
         every: Option<&mut HashMap<String, f64>>,
         lead: Option<(usize, f64)>,

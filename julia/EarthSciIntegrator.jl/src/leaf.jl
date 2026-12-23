@@ -567,6 +567,8 @@ function _leaf_replay(leaf, u0, p, rec, stops, held; states, visit, qacc, qheld)
                 StepParams(p, pp, lb, Float64[])
             end
             push!(states, (copy(u), t, h, sp, mask, tnew, tk1))
+        elseif sw !== nothing && differentiating
+            check_differentiable_mode(sw)
         end
         if isstop && h < eps(abs(t))
             tk1_next = nothing

@@ -654,5 +654,9 @@ end
             e
         end
         @test err isa SW.UnsupportedError && occursin("sliding", err.msg)
+        k = length(run.bounds) - 2
+        u = ForwardDiff.Dual.(run.checkpoints[k + 1].u, 1.0)
+        p = ForwardDiff.Dual.(run.p, 0.0)
+        @test_throws SW.UnsupportedError SW.replay_macro(run, k, u, p)
     end
 end

@@ -10,9 +10,9 @@
 //! `strang` and `subcycle` is that reversal (§5.2–§5.4); `bind_dt`
 //! parameters are tape constants and get no cotangent (§5.8).
 
-use crate::leaf::{Bound, LeafMethod, LeafSpec, LeafWork, StepData};
+use crate::leaf::{Bound, CompactStepData, LeafMethod, LeafSpec, LeafWork, StepData, StepRecord};
 use crate::operator::{Call, MapOperator, MatrixStorage, MuPair};
-use crate::schedule::{AdjRecord, ForwardRun, RunSpec};
+use crate::schedule::{AdjRecord, CompactAdjRecord, ForwardRun, RunSpec};
 use crate::{Error, Scalar};
 use earthsci_integrator_solvers::erk::{ErkForm, ExplicitRk};
 use earthsci_integrator_solvers::implicit::{Implicit, ImplicitForm, ImplicitWork, Part};
@@ -89,7 +89,7 @@ impl<T: Scalar> RunSpec<T> {
             let mut persist = cp.leaves;
             let mut every = cp.every;
             let mut recs = Vec::new();
-            self.macro_step(
+            self.macro_step_compact(
                 k,
                 &mut u,
                 &mut persist,
@@ -103,7 +103,7 @@ impl<T: Scalar> RunSpec<T> {
             )?;
             for rec in recs.iter().rev() {
                 match rec {
-                    AdjRecord::Leaf {
+                    CompactAdjRecord::Leaf {
                         leaf,
                         steps,
                         background,
@@ -115,13 +115,13 @@ impl<T: Scalar> RunSpec<T> {
                         // advance (spec/adjoint.md §2.1).
                         l.psi_const_adjoint(&mut lam, *span);
                     }
-                    AdjRecord::Map {
+                    CompactAdjRecord::Other(AdjRecord::Map {
                         map,
                         u_before,
                         t,
                         dt,
                         mask,
-                    } => {
+                    }) => {
                         let m = &self.schedule.maps[*map];
                         map_adjoint(
                             m.op.as_ref(),
@@ -135,14 +135,14 @@ impl<T: Scalar> RunSpec<T> {
                             mask,
                         );
                     }
-                    AdjRecord::Solve {
+                    CompactAdjRecord::Other(AdjRecord::Solve {
                         solve,
                         u_before,
                         t,
                         z,
                         active,
                         recover,
-                    } => {
+                    }) => {
                         // spec/adjoint.md §4.6 (D127).
                         let s = &self.schedule.solves[*solve];
                         let (held, up) = crate::algebraic::held_set(&s.info, active);
@@ -169,12 +169,12 @@ impl<T: Scalar> RunSpec<T> {
                         )?;
                         accumulate(&mut pbar, &pc, &bound);
                     }
-                    AdjRecord::DaeInit {
+                    CompactAdjRecord::Other(AdjRecord::DaeInit {
                         leaf,
                         u_before,
                         t,
                         z,
-                    } => {
+                    }) => {
                         // The consistent initialization (spec/adjoint.md §5.10).
                         let d = self.schedule.leaves[*leaf]
                             .dae
@@ -201,6 +201,9 @@ impl<T: Scalar> RunSpec<T> {
                             None,
                         )?;
                         accumulate(&mut pbar, &pc, &bound);
+                    }
+                    CompactAdjRecord::Other(AdjRecord::Leaf { .. }) => {
+                        unreachable!("the scheduled adjoint records compact leaf steps");
                     }
                 }
             }
@@ -268,7 +271,7 @@ fn map_adjoint<T: Scalar>(
 /// checks) none of its operators reads them.
 fn leaf_adjoint<T: Scalar>(
     leaf: &LeafSpec<T>,
-    steps: &[StepData<T>],
+    steps: &[CompactStepData<T>],
     background: Option<&[T]>,
     lam: &mut [f64],
     pbar: &mut [f64],
@@ -326,7 +329,7 @@ fn leaf_adjoint<T: Scalar>(
 
 fn leaf_adjoint_steps<T: Scalar>(
     leaf: &Bound<'_, T>,
-    steps: &[StepData<T>],
+    steps: &[CompactStepData<T>],
     l: &mut [T],
     pbar: &mut [f64],
     bound: &[bool],
@@ -412,14 +415,13 @@ pub fn erk_adjoint_step<T: Scalar>(
     st: &StepData<T>,
     lam: &mut [T],
 ) -> Vec<f64> {
-    let p = st.p.to_vec();
-    erk_adjoint_step_with_param_count(leaf, m, st, &p, lam, p.len())
+    erk_adjoint_step_with_param_count(leaf, m, st, &st.p, lam, st.p.len())
 }
 
 fn erk_adjoint_step_with_param_count<T: Scalar>(
     leaf: &Bound<'_, T>,
     m: &ExplicitRk,
-    st: &StepData<T>,
+    st: &StepRecord<T, impl Sized>,
     p: &[f64],
     lam: &mut [T],
     np: usize,
@@ -562,15 +564,14 @@ pub fn ros_adjoint_step<T: Scalar>(
     st: &StepData<T>,
     lam: &mut [T],
 ) -> Result<Vec<f64>, Error> {
-    let p = st.p.to_vec();
-    ros_adjoint_step_with_param_count(leaf, m, w, st, &p, lam, p.len())
+    ros_adjoint_step_with_param_count(leaf, m, w, st, &st.p, lam, st.p.len())
 }
 
 fn ros_adjoint_step_with_param_count<T: Scalar>(
     leaf: &Bound<'_, T>,
     m: &Rosenbrock,
     w: &mut RosWork<T>,
-    st: &StepData<T>,
+    st: &StepRecord<T, impl Sized>,
     p: &[f64],
     lam: &mut [T],
     np: usize,
@@ -786,15 +787,14 @@ pub fn imp_adjoint_step<T: Scalar>(
     st: &StepData<T>,
     lam: &mut [T],
 ) -> Result<Vec<f64>, Error> {
-    let p = st.p.to_vec();
-    imp_adjoint_step_with_param_count(leaf, m, w, st, &p, lam, p.len())
+    imp_adjoint_step_with_param_count(leaf, m, w, st, &st.p, lam, st.p.len())
 }
 
 fn imp_adjoint_step_with_param_count<T: Scalar>(
     leaf: &Bound<'_, T>,
     m: &Implicit,
     w: &mut ImplicitWork<T>,
-    st: &StepData<T>,
+    st: &StepRecord<T, impl Sized>,
     p: &[f64],
     lam: &mut [T],
     np: usize,

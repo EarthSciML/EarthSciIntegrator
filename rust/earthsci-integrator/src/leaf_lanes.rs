@@ -341,6 +341,7 @@ impl<'a, T: Scalar> LaneLeaf<'a, T> {
         leaf.accept(
             &call,
             &mut self.out,
+            &mut None,
             (w, fsal),
             self.pbuf.as_mut_slice(),
             &mut self.cache,

@@ -17,9 +17,11 @@
 use earthsci_integrator::config::RunConfig;
 use earthsci_integrator::forcing::DataOptions;
 use earthsci_integrator::lanes::NODE_LANES_SERVED;
+use earthsci_integrator::leaf::{LeafCall, StepData};
 use earthsci_integrator::planned::field_work::{counts, set_enabled, Counts};
 use earthsci_integrator::planned::load_plan_with;
-use earthsci_integrator::schedule::RunSpec;
+use earthsci_integrator::schedule::{AdjRecord, RunSpec};
+use earthsci_integrator::tape::TapeRecord;
 use earthsci_integrator::threads_started;
 use earthsci_integrator_planner::astdiff::AstDiffBands;
 use earthsci_integrator_planner::{plan, Options};
@@ -34,7 +36,7 @@ const DAY: f64 = 86400.0;
 const HOUR: f64 = 3600.0;
 const LEAF_STEP: f64 = HOUR / 2.0;
 /// The adjoint case's leaf step.
-const STEP: f64 = 300.0;
+const STEP: f64 = 320.0;
 // Keep the January-to-February change visible beside the bound value of e.
 const INVENTORY_SCALE: f64 = 1e12;
 
@@ -225,11 +227,17 @@ fn field_value(cell: usize) -> f64 {
     0.75 + (cell + 1) as f64 / 1000.0
 }
 
-fn reference(cell: usize, map: bool) -> f64 {
+fn inventory() -> (f64, f64) {
     // make_data.py writes E(m, i) = 1e-6 * (m + i) per day.
     // E[1, 1] reads file cell 2 of the bracket's first record.
-    let january = (INVENTORY_SCALE / DAY) * 3e-6;
-    let february = (INVENTORY_SCALE / DAY) * 4e-6;
+    (
+        (INVENTORY_SCALE / DAY) * 3e-6,
+        (INVENTORY_SCALE / DAY) * 4e-6,
+    )
+}
+
+fn reference(cell: usize, map: bool) -> f64 {
+    let (january, february) = inventory();
     let mut u = 1.0;
     let mut k = 1e-4;
     let s = if map {
@@ -260,6 +268,22 @@ fn reference(cell: usize, map: bool) -> f64 {
         }
     }
     u
+}
+
+/// Forward sensitivity of one cell to its field element on the frozen tape.
+/// Differentiating the linear RHS gives v' = -k v + h + E, with v(0) = 0.
+fn reference_field_cotangent(steps: &[[f64; 2]], k: f64, refresh: f64) -> f64 {
+    let (january, february) = inventory();
+    let mut v = 0.0;
+    for &[t, h] in steps {
+        let rhs = |v, inventory| -k * v + h + inventory;
+        let a = rhs(v, january);
+        let b = rhs(v + h / 2.0 * a, january);
+        let c = rhs(v + h / 2.0 * b, january);
+        let d = rhs(v + h * c, if t + h == refresh { february } else { january });
+        v += h / 6.0 * (a + 2.0 * b + 2.0 * c + d);
+    }
+    v
 }
 
 #[test]
@@ -348,7 +372,6 @@ fn field_work_does_not_grow_with_the_number_of_groups() {
 fn adjoint_tape_holds_the_parameter_vector_once_per_macro_step() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     set_enabled(true);
-    let steps = (MACRO_STEPS as f64 * HOUR / STEP) as u64;
     let mut per_size: Vec<(usize, Counts)> = Vec::new();
     for n in [16, 64, 256] {
         let spec = run(n, "RK4", false, true);
@@ -360,15 +383,36 @@ fn adjoint_tape_holds_the_parameter_vector_once_per_macro_step() {
         let seconds = started.elapsed().as_secs_f64();
         let work = counts().since(before);
         assert!(g.p.iter().all(|x| x.is_finite()));
-        let bits =
-            g.p.iter()
-                .chain(&g.u0)
-                .fold(0xcbf2_9ce4_8422_2325u64, |h, x| {
-                    (h ^ x.to_bits()).wrapping_mul(0x0000_0100_0000_01b3)
-                });
+        let steps: Vec<_> = out
+            .tape
+            .records
+            .iter()
+            .filter_map(|rec| match rec {
+                TapeRecord::Leaf { steps, .. } => Some(steps.as_slice()),
+                _ => None,
+            })
+            .flatten()
+            .copied()
+            .collect();
+        assert!(steps.iter().any(|&[_, h]| h == STEP));
+        assert!(steps.iter().any(|&[_, h]| h < STEP));
+        let k = spec
+            .problem
+            .param_names
+            .iter()
+            .position(|name| name == "Box.k")
+            .unwrap();
+        let expected = reference_field_cotangent(&steps, p[k], spec.tspan.1);
+        for (cell, &actual) in g.p[p.len() - n..].iter().enumerate() {
+            assert!(
+                (actual - expected).abs() <= 1e-12 * expected.abs(),
+                "{n} cells, cell {cell}: field cotangent {actual} != {expected}"
+            );
+        }
         eprintln!(
-            "adjoint RK4 cells={n} steps={steps}: parameter vectors {}, field copies {}, \
-             field comparisons {}, taped parameter bytes {} ({seconds:.3} s, gradient {bits:016x})",
+            "adjoint RK4 cells={n} steps={}: parameter vectors {}, field copies {}, \
+             field comparisons {}, taped parameter bytes {} ({seconds:.3} s)",
+            steps.len(),
             work.parameter_vectors,
             work.field_copies,
             work.field_comparisons,
@@ -380,7 +424,7 @@ fn adjoint_tape_holds_the_parameter_vector_once_per_macro_step() {
         // A scope compares the field with the last forcing set's, at most
         // once per macro step of the forward run and of the replay.
         let vector = (8 * p.len()) as u64;
-        let bound = 16 * steps;
+        let bound = 16 * steps.len() as u64;
         if work.parameter_vectors > 4 * MACRO_STEPS
             || work.field_comparisons > 2 * MACRO_STEPS
             || work.taped_parameter_bytes > MACRO_STEPS * vector + bound
@@ -392,4 +436,67 @@ fn adjoint_tape_holds_the_parameter_vector_once_per_macro_step() {
         per_size.is_empty(),
         "the tape grows with the steps: {per_size:?}"
     );
+}
+
+#[test]
+fn public_leaf_steps_expose_owned_parameter_vectors() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let spec = run(16, "RK4", false, true);
+    let leaf = &spec.schedule.leaves[0];
+    let p = &spec.problem.p;
+    let t0 = spec.tspan.0;
+    let call = LeafCall {
+        p,
+        t0,
+        t1: t0 + HOUR,
+        delta: HOUR,
+        macro_dt: HOUR,
+        stops: &[],
+        no_reuse: &[],
+        replay: None,
+        record_stages: true,
+        tight_newton: false,
+        macro_step: 0,
+        reuse_factor: None,
+    };
+    let out = leaf
+        .invoke(&mut spec.u0(), &mut leaf.initial_persist(), &call)
+        .unwrap();
+    assert!(!out.stage_data.is_empty());
+    let mut records = Vec::new();
+    spec.macro_step(
+        0,
+        &mut spec.u0(),
+        &mut [leaf.initial_persist()],
+        p,
+        t0,
+        t0 + HOUR,
+        HOUR,
+        None,
+        Some(&mut records),
+        &mut Default::default(),
+    )
+    .unwrap();
+    let [AdjRecord::Leaf { steps, .. }] = records.as_slice() else {
+        panic!("expected one leaf record");
+    };
+    assert_eq!(steps.len(), out.stage_data.len());
+    let e = spec
+        .problem
+        .param_names
+        .iter()
+        .position(|name| name == "Box.e")
+        .unwrap();
+    for (step, recorded) in out.stage_data.into_iter().zip(steps) {
+        let params: &[f64] = &step.p;
+        let mut expected = p.clone();
+        expected[e] = step.h;
+        assert_eq!(params, expected.as_slice());
+        assert_eq!(params, recorded.p.as_slice());
+        let owned: StepData<f64> = StepData {
+            p: expected,
+            ..step
+        };
+        assert_eq!(owned.p[e], owned.h);
+    }
 }
