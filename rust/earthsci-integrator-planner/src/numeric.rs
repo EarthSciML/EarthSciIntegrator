@@ -704,6 +704,13 @@ pub struct CellScratch {
 }
 
 impl CellScratch {
+    /// For tests: sets every element of the result, those an evaluation at
+    /// cells leaves unspecified ([`Program::eval_cells_with`]) among them.
+    #[doc(hidden)]
+    pub fn fill_result(&mut self, value: f64) {
+        self.du.fill(value);
+    }
+
     /// Sets an element of an extra state already gathered at the cells.
     /// The regular state map and extra slices must leave this element alone.
     pub fn set_extra_element(&mut self, offset: usize, value: f64) {

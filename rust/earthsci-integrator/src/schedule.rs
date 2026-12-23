@@ -241,10 +241,30 @@ struct Regime {
     values: Vec<Vec<f64>>,
 }
 
-impl GroupLocate {
+struct ActiveGroupLocate<'a> {
+    locate: &'a GroupLocate,
+    whole: bool,
+}
+
+impl<'a> std::ops::Deref for ActiveGroupLocate<'a> {
+    type Target = GroupLocate;
+
+    fn deref(&self) -> &Self::Target {
+        self.locate
+    }
+}
+
+impl ActiveGroupLocate<'_> {
     /// The document at the model state `u`.
     fn eval<T: Scalar>(&self, u: &[T], p: &[f64], t: f64) -> Result<Regime, Error> {
         let read = |j: usize| u[j].to_f64();
+        if crate::profile::enabled() && crate::planned::in_cell_scope() {
+            crate::profile::group_sample(
+                crate::profile::Sample::SwitchingValues,
+                self.whole || !self.doc.at_cells(),
+            );
+        }
+        let _scope = self.whole.then(crate::planned::whole_domain);
         let values = self
             .doc
             .values_by(&read, u.len(), p, t)
@@ -259,7 +279,9 @@ impl GroupLocate {
         }
         Ok(Regime { values })
     }
+}
 
+impl GroupLocate {
     /// Each entry's elements at the running group's cells (spec/methods.md
     /// §18.5): `None` for all of them.
     fn masks(&self) -> Vec<Option<Vec<bool>>> {
@@ -4459,11 +4481,19 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         }
         let reltol = tol.reltol;
         let expo = 1.0 / (f64::from(tol.order) + 1.0);
-        let loc = tol.locate.as_ref();
+        let loc = tol.locate.as_ref().map(|l| {
+            let leaves = gr.leaves.iter().map(|&k| &self.sched.leaves[k]);
+            let mut ops = leaves.flat_map(|l| l.ops.iter().chain(&l.frozen));
+            ActiveGroupLocate {
+                locate: l,
+                whole: ops.any(|o| !o.held_in_group()),
+            }
+        });
+        let loc = loc.as_ref();
         // D212: the group's elements of the switching document's entries.
         // Elements found repeating a switch (a sliding surface) leave them
         // for the rest of the invocation.
-        let mut masks = loc.map(GroupLocate::masks).unwrap_or_default();
+        let mut masks = loc.map(|l| l.masks()).unwrap_or_default();
         // The trials run in `u` itself and keep only the group's values,
         // at the DOFs its child writes (every DOF when it may write
         // anywhere): each starts from the trial's start values there, and
@@ -4838,7 +4868,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         &mut self,
         child: &SNode,
         after: usize,
-        locate: &GroupLocate,
+        locate: &ActiveGroupLocate<'_>,
         masks: &[Option<Vec<bool>>],
         regime: &Regime,
         (u, writes, y): (&mut [T], &[usize], &[T]),
@@ -4897,7 +4927,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         &mut self,
         gr: &GroupRun,
         after: usize,
-        l: &GroupLocate,
+        l: &ActiveGroupLocate<'_>,
         masks: &[Option<Vec<bool>>],
         mon: &[(usize, usize, f64)],
         ra: &Regime,

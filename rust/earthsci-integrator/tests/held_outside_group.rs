@@ -1,0 +1,290 @@
+//! Held inputs a group's leaf reads at another group's cell (spec/methods.md
+//! §18.5, D283): the leaf holds them at every element it reads, and what an
+//! evaluation at the group's cells leaves elsewhere changes nothing. One
+//! test, because what is left there is set for the process.
+
+use earthsci_integrator::planned::{load_plan, set_unspecified};
+use earthsci_integrator::profile;
+use earthsci_integrator::schedule::{ForwardRun, GroupLocate, RunSpec, SNode};
+use earthsci_integrator_planner::astdiff::AstDiffBands;
+use earthsci_integrator_planner::{plan, Options};
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+
+const C: [f64; 4] = [0.5, 0.7, 0.9, 1.1];
+
+fn faq(expr: Value) -> Value {
+    json!({"op": "faq", "args": [], "output_idx": ["i"],
+        "ranges": {"i": {"from": "cell"}}, "expr": expr})
+}
+
+fn ix(v: &str, i: Value) -> Value {
+    json!({"op": "index", "args": [v, i]})
+}
+
+/// The next cell, the last one's own.
+fn next() -> Value {
+    json!({"op": "min", "args": [{"op": "+", "args": ["i", 1]}, 4]})
+}
+
+/// Four boxes, `x' = rate`, with the observeds `observeds` (name, shape,
+/// definition) and the parameter `c`, one group per cell.
+fn inputs(
+    case: &str,
+    rate: Value,
+    observeds: &[(&str, Value, Value)],
+    c: [f64; 4],
+    subcycle: Value,
+) -> PathBuf {
+    let mut variables = json!({
+        "x": {"type": "unknown", "shape": ["cell"], "default": [1.0, 2.0, 3.0, 4.0]},
+        "c": {"type": "parameter", "shape": ["cell"], "default": c}
+    });
+    let mut equations =
+        vec![json!({"lhs": {"op": "D", "args": ["x"], "wrt": "t"}, "rhs": faq(rate)})];
+    for (name, shape, rhs) in observeds {
+        variables[name] = json!({"type": "unknown", "shape": shape, "description": "a held input"});
+        equations.push(json!({"lhs": name, "rhs": rhs}));
+    }
+    let model = json!({
+        "esm": "1.3.0",
+        "metadata": {"name": "held_outside_group"},
+        "index_sets": {"cell": {"kind": "interval", "size": 4}},
+        "models": {"Box": {"variables": variables, "equations": equations}},
+        "solver": {"time_span": {"start": 0, "end": 2}}
+    });
+    let mut node =
+        json!({"id": "groups", "group": ["cell"], "limits": [{"max": 0.25}], "resolution": "none"});
+    node.as_object_mut()
+        .unwrap()
+        .extend(subcycle.as_object().unwrap().clone());
+    let rc = json!({
+        "esm_integrator": "0.1.0",
+        "model": "model.esm",
+        "operators": {"relax": {"select": {"components": "Box"}}},
+        "step": {"dt": 1},
+        "schedule": {"sequence": [node]}
+    });
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("held_outside_group")
+        .join(case);
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("model.esm"), serde_json::to_vec(&model).unwrap()).unwrap();
+    std::fs::write(dir.join("run.json"), serde_json::to_vec(&rc).unwrap()).unwrap();
+    dir
+}
+
+fn load(case: &str, dir: &Path) -> RunSpec<f64> {
+    let out = dir.join("plan");
+    plan(&dir.join("run.json"), &Options::default(), &AstDiffBands)
+        .and_then(|p| p.write(&out))
+        .unwrap_or_else(|e| panic!("{case}: plan: {e}"));
+    let lp = load_plan::<f64>(&out).unwrap_or_else(|e| panic!("{case}: load: {e}"));
+    RunSpec::with_problem(lp.problem, &lp.run_config, lp.tspan, None)
+        .unwrap_or_else(|e| panic!("{case}: run spec: {e}"))
+}
+
+/// The run's outputs and substeps, the same with whatever is left at the
+/// elements an evaluation at cells does not specify, on one thread and on
+/// several; `whole` when it samples over the whole domain.
+fn run(case: &str, dir: &Path, whole: bool) -> ForwardRun<f64> {
+    let spec = load(case, dir);
+    let bits = |r: &ForwardRun<f64>| -> Vec<Vec<u64>> {
+        r.outputs
+            .iter()
+            .map(|(t, u)| std::iter::once(t).chain(u).map(|x| x.to_bits()).collect())
+            .collect()
+    };
+    let mut first: Option<ForwardRun<f64>> = None;
+    for left in [0.0, f64::NAN, 1e300, -3.5, 0.0] {
+        set_unspecified(left);
+        for threads in [1, 2, 4] {
+            spec.set_threads(threads);
+            let what = format!("{case}, {left} left outside, {threads} threads");
+            let r = spec
+                .forward_with_history(&spec.u0(), &spec.problem.p)
+                .unwrap_or_else(|e| panic!("{what}: {e}"));
+            let Some(f) = &first else {
+                first = Some(r);
+                continue;
+            };
+            assert_eq!(bits(f), bits(&r), "{what}: outputs");
+            assert_eq!(
+                format!("{:?}", f.tape.records),
+                format!("{:?}", r.tape.records),
+                "{what}: records"
+            );
+        }
+    }
+    set_unspecified(0.0);
+    let samples = group_samples(&spec);
+    assert!(samples.as_object().is_some_and(|s| !s.is_empty()));
+    for (_, counts) in samples.as_object().unwrap() {
+        assert_scope(case, counts, whole);
+    }
+    first.unwrap()
+}
+
+fn group_samples(spec: &RunSpec<f64>) -> Value {
+    profile::reset();
+    profile::set_enabled(true);
+    let result = spec.forward(&spec.u0(), &spec.problem.p);
+    profile::set_enabled(false);
+    result.unwrap();
+    profile::report()["run"]["group_samples"].clone()
+}
+
+fn assert_scope(case: &str, counts: &Value, whole: bool) {
+    let group = counts["group"].as_u64().unwrap();
+    let domain = counts["domain"].as_u64().unwrap();
+    assert_eq!((group > 0, domain > 0), (!whole, whole), "{case}: {counts}");
+}
+
+/// Eight forward Euler steps of 0.25 of `x' = target(i, t) - x`, by hand.
+fn check(case: &str, run: &ForwardRun<f64>, target: impl Fn(usize, f64) -> f64) {
+    let mut x = [1.0, 2.0, 3.0, 4.0];
+    for k in 0..8 {
+        let t = 0.25 * f64::from(k);
+        x = std::array::from_fn(|i| x[i] + 0.25 * (target(i, t) - x[i]));
+    }
+    let end = &run.outputs.last().unwrap().1;
+    for (a, b) in end.iter().zip(x) {
+        assert!((a - b).abs() < 1e-12, "{case}: {end:?}, by hand {x:?}");
+    }
+}
+
+#[test]
+fn a_leaf_holds_its_inputs_at_every_element_it_reads() {
+    let here = || json!("i");
+    let minus_x = |a: Value| json!({"op": "-", "args": [a, ix("x", here())]});
+    let growth = json!({"op": "+", "args": [1.0, "t"]});
+    let h = (
+        "H",
+        json!(["cell"]),
+        faq(json!({"op": "*", "args": [ix("c", here()), growth]})),
+    );
+    let euler = |freeze: Value| {
+        json!({"subcycle": {"leaf": "relax", "alg": "ForwardEuler", "dt": "step",
+            "freeze": freeze, "control": {"dt_scope": "global"}}})
+    };
+
+    let case = "next cell";
+    let dir = inputs(
+        "next",
+        minus_x(ix("H", next())),
+        std::slice::from_ref(&h),
+        C,
+        euler(json!(["Box.H"])),
+    );
+    check(case, &run(case, &dir, true), |i, t| {
+        C[usize::min(i + 1, 3)] * (1.0 + t)
+    });
+    let samples = profile::report()["run"]["group_samples"]["held_inputs"]["domain"]
+        .as_u64()
+        .unwrap();
+    assert!(profile::domain_copies().contains(&(
+        "held inputs",
+        samples,
+        samples * C.len() as u64 * 8,
+    )));
+
+    // Its own cell, with an input that has no cell: EarthSciAST has no
+    // evaluation at cells of a rule that reads one.
+    let case = "own cell and a scalar";
+    let g = ("G", json!([]), growth.clone());
+    let rate = minus_x(json!({"op": "*", "args": [ix("H", here()), "G"]}));
+    let dir = inputs("own", rate, &[h, g], C, euler(json!(["Box.H", "Box.G"])));
+    check(case, &run(case, &dir, true), |i, t| {
+        C[i] * (1.0 + t) * (1.0 + t)
+    });
+
+    // A located regime of the next cell: the run of the model whose own
+    // regime is that one.
+    let trials = json!({
+        "subcycle": {"leaf": "relax", "alg": "ROS2", "dt": "step", "linsolve": "dense_lu",
+            "control": {"dt_scope": "global"}},
+        "tolerance": {"reltol": 1e-4, "abstol": 1e-8, "hold": ["Box.on"], "locate": ["Box.on"]}
+    });
+    let on = |i: Value| {
+        let above = json!({"op": ">", "args": [ix("c", i), 0.8]});
+        (
+            "on",
+            json!(["cell"]),
+            faq(json!({"op": "ifelse", "args": [above, 1, 0]})),
+        )
+    };
+    let of = |i: Value| minus_x(ix("on", i));
+    let far = inputs("regime", of(next()), &[on(here())], C, trials.clone());
+    let own = inputs(
+        "regime_own",
+        of(here()),
+        &[on(here())],
+        [C[1], C[2], C[3], C[3]],
+        trials.clone(),
+    );
+    let (far_run, own_run) = (
+        run("next cell's regime", &far, true),
+        run("own regime", &own, false),
+    );
+    let end = |r: &ForwardRun<f64>| -> Vec<u64> {
+        r.outputs
+            .last()
+            .unwrap()
+            .1
+            .iter()
+            .map(|x| x.to_bits())
+            .collect()
+    };
+    assert_eq!(end(&far_run), end(&own_run), "the next cell's regime");
+
+    // The leaf reads its own on[i]. Only the producer reads a neighboring
+    // state, so both producer documents fall back to whole-domain evaluation.
+    let above = json!({"op": ">", "args": [ix("Source.y", next()), 10.0]});
+    let remote_producer = (
+        "on",
+        json!(["cell"]),
+        faq(json!({"op": "ifelse", "args": [above, 1, 0]})),
+    );
+    let dir = inputs("remote_producer", of(here()), &[remote_producer], C, trials);
+    let model_path = dir.join("model.esm");
+    let mut model: Value = serde_json::from_slice(&std::fs::read(&model_path).unwrap()).unwrap();
+    model["models"]["Source"] = json!({
+        "variables": {"y": {"type": "unknown", "shape": ["cell"], "default": 1.0}},
+        "equations": [{"lhs": {"op": "D", "args": ["y"], "wrt": "t"}, "rhs": faq(json!(1.0))}]
+    });
+    std::fs::write(model_path, serde_json::to_vec(&model).unwrap()).unwrap();
+    let config_path = dir.join("run.json");
+    let mut config: Value = serde_json::from_slice(&std::fs::read(&config_path).unwrap()).unwrap();
+    config["operators"]["source"] = json!({"select": {"components": "Source"}});
+    config["schedule"]["sequence"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"leaf": "source", "alg": "ForwardEuler", "dt": "step"}));
+    std::fs::write(config_path, serde_json::to_vec(&config).unwrap()).unwrap();
+
+    let spec = load("remote producer", &dir);
+    let SNode::Sequence { children, .. } = &spec.schedule.root else {
+        panic!("expected a sequence");
+    };
+    let SNode::GroupedSubcycle {
+        tolerance: Some(tol),
+        ..
+    } = &children[0]
+    else {
+        panic!("expected a grouped subcycle under tolerance");
+    };
+    let locate = tol.locate.as_ref().unwrap();
+    let _ = GroupLocate {
+        doc: locate.doc.clone(),
+        located: locate.located.clone(),
+        of: locate.of.clone(),
+    };
+    let samples = group_samples(&spec);
+    assert_scope("held producer fallback", &samples["held_inputs"], true);
+    assert_scope(
+        "switching producer fallback",
+        &samples["switching_values"],
+        true,
+    );
+}
