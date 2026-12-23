@@ -535,7 +535,7 @@ function _leaf_replay(leaf, u0, p, rec, stops, held; states, visit, qacc, qheld)
     # adjoint's steps record the parameters with the mode's shifts, and a
     # sliding step, which combines both sides, is refused.
     sw = leaf_switching(leaf, p)
-    differentiating = states !== nothing || !(eltype(u) <: Float64 && eltype(p) <: Float64)
+    differentiating = states !== nothing || eltype(u) <: ForwardDiff.Dual || eltype(p) <: ForwardDiff.Dual
     _primal(x) = eltype(x) <: Float64 ? x : map(primal, x)
     if sw !== nothing
         mon = sw_begin!(sw, _primal(u), _primal(p), rec.t, rec.dt)
