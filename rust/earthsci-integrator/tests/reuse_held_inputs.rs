@@ -93,7 +93,10 @@ fn a_kept_jacobian_serves_only_the_held_inputs_it_was_formed_with() {
         .map(|(a, b)| (f64::from_bits(*a) / f64::from_bits(*b) - 1.0).abs())
         .fold(0.0, f64::max);
     assert_eq!(with, without, "largest relative difference {largest:e}");
-    assert!(formed > 0 && reused == 0, "{formed} formed, {reused} reused");
+    assert!(
+        formed > 0 && reused == 0,
+        "{formed} formed, {reused} reused"
+    );
 
     // The held rate depends on the group's state at the step's start: the
     // whole step's Jacobian serves the first half, however the groups are
