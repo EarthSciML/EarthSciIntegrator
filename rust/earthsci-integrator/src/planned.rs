@@ -820,8 +820,7 @@ pub(crate) struct ParamScope<'p> {
 struct LiveParams {
     at: (usize, usize),
     id: u64,
-    /// What the scope holds for every thread it is entered on; `None`
-    /// for a scope of a problem with no array parameter.
+    /// What the scope holds for every thread it is entered on.
     shared: Option<Arc<ScopeShared>>,
     #[cfg(debug_assertions)]
     origin: Arc<std::sync::atomic::AtomicBool>,
@@ -1111,14 +1110,16 @@ impl<'p> ParamScope<'p> {
         }
     }
 
-    /// The scope of the parameters `p` of a problem with array parameters
-    /// (`arrays`): its threads share its binding buffers, fields and forcing
-    /// sets ([`ScopeShared`]). Without, the scope holds none of them.
+    /// The scope of the parameters `p`: its threads share what it holds
+    /// ([`ScopeShared`]), and, for a problem with array parameters
+    /// (`arrays`), its binding buffers. Without array parameters a document
+    /// has no field and the scope's forcing sets are not used; an adjoint's
+    /// tape still holds the vector once for the scope's steps.
     pub(crate) fn enter_with_binding_buffers(p: &'p [f64], arrays: bool) -> ParamScope<'p> {
         Self::enter_sharing(
             p,
-            arrays.then(|| ScopeShared {
-                buffers: Some(BindingBuffers::default()),
+            Some(ScopeShared {
+                buffers: arrays.then(BindingBuffers::default),
                 ..Default::default()
             }),
         )
