@@ -221,13 +221,6 @@ pub struct GroupLocate {
     pub located: Arc<[String]>,
     /// Per switching function, its located observed's position.
     pub of: Vec<usize>,
-    /// Whether a leaf of the running group reads a held input beyond it: it
-    /// then takes the located regimes there too, so the document is
-    /// evaluated over the whole domain (D283).
-    whole: bool,
-    /// The running group's elements of the entries, the only ones a
-    /// [`Regime`] then holds.
-    held: Option<Arc<crate::algebraic::HeldElements>>,
 }
 
 impl std::fmt::Debug for GroupLocate {
@@ -266,12 +259,36 @@ impl Regime {
     }
 }
 
-impl GroupLocate {
+/// [`GroupLocate`] for one running group.
+struct ActiveGroupLocate<'a> {
+    locate: &'a GroupLocate,
+    /// Whether a leaf of the running group reads a held input beyond it: it
+    /// then takes the located regimes there too, so the document is
+    /// evaluated over the whole domain (D283).
+    whole: bool,
+    /// The running group's elements of the entries, the only ones a
+    /// [`Regime`] then holds.
+    held: Option<Arc<crate::algebraic::HeldElements>>,
+}
+
+impl<'a> std::ops::Deref for ActiveGroupLocate<'a> {
+    type Target = GroupLocate;
+
+    fn deref(&self) -> &Self::Target {
+        self.locate
+    }
+}
+
+impl ActiveGroupLocate<'_> {
     /// The document at the model state `u`.
     fn eval<T: Scalar>(&self, u: &[T], p: &[f64], t: f64) -> Result<Regime, Error> {
         let read = |j: usize| u[j].to_f64();
-        if crate::planned::in_cell_scope() {
-            crate::profile::group_sample(crate::profile::Sample::SwitchingValues, self.whole);
+        if crate::profile::enabled() && crate::planned::in_cell_scope() {
+            let at_cells = self.held.is_some() || self.doc.at_cells();
+            crate::profile::group_sample(
+                crate::profile::Sample::SwitchingValues,
+                self.whole || !at_cells,
+            );
         }
         let scope = self.whole.then(crate::planned::whole_domain);
         let values = match &self.held {
@@ -1556,8 +1573,6 @@ impl<T: Scalar> Schedule<T> {
                         doc,
                         located: Arc::from(located),
                         of,
-                        whole: false,
-                        held: None,
                     })
                 };
                 // D213: the states the plan leaves out of the error
@@ -4460,17 +4475,17 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
             let leaves = gr.leaves.iter().map(|&k| &self.sched.leaves[k]);
             let mut ops = leaves.flat_map(|l| l.ops.iter().chain(&l.frozen));
             let whole = ops.any(|o| !o.held_in_group());
-            GroupLocate {
+            ActiveGroupLocate {
+                locate: l,
                 whole,
                 held: (!whole).then(|| l.doc.held_elements()).flatten(),
-                ..l.clone()
             }
         });
         let loc = loc.as_ref();
         // D212: the group's elements of the switching document's entries.
         // Elements found repeating a switch (a sliding surface) leave them
         // for the rest of the invocation.
-        let mut masks = loc.map(GroupLocate::masks).unwrap_or_default();
+        let mut masks = loc.map(|l| l.masks()).unwrap_or_default();
         // The trials run in `u` itself and keep only the group's values,
         // at the DOFs its child writes (every DOF when it may write
         // anywhere): each starts from the trial's start values there, and
@@ -4852,7 +4867,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         &mut self,
         child: &SNode,
         after: usize,
-        locate: &GroupLocate,
+        locate: &ActiveGroupLocate<'_>,
         masks: &[Option<Vec<bool>>],
         regime: &Regime,
         (u, writes, y): (&mut [T], &[usize], &[T]),
@@ -4911,7 +4926,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         &mut self,
         gr: &GroupRun,
         after: usize,
-        l: &GroupLocate,
+        l: &ActiveGroupLocate<'_>,
         masks: &[Option<Vec<bool>>],
         mon: &[(usize, usize, f64)],
         ra: &Regime,

@@ -2217,16 +2217,18 @@ impl HeldState {
         Some(Arc::new(out))
     }
 
-    /// The held observeds at `(u, p, t)`, in a cell scope at its elements.
+    /// The held observeds at `(u, p, t)`, in a cell scope at its elements,
+    /// evaluated at `scope` or over the whole domain.
     fn sample_held<T: Scalar>(
         &self,
         u: &[T],
         p: &[f64],
         t: f64,
+        scope: Option<ResolvedScope>,
     ) -> Result<crate::forcing::HeldSampled, String> {
         let at = self.group_elements();
         let mut buf = self.pool.take(self.slots.iter().map(|s| s.1));
-        self.values.eval(u, p, t, |du| {
+        self.values.eval_resolved_scope(u, p, t, scope, |du| {
             for (k, (to, &(off, len))) in buf.vals.iter_mut().zip(&self.slots).enumerate() {
                 match at.as_ref().and_then(|at| at[k].as_ref()) {
                     Some(es) => es.iter().for_each(|&e| to[e] = du[off + e]),
@@ -3365,6 +3367,8 @@ pub struct PlannedOperator {
     pub(crate) switching: Option<Switching>,
     /// Its held inputs (spec/plan.md §5.4.1, D165), `None` without any.
     held: Option<Arc<HeldState>>,
+    /// The held producer's scope, resolved once for the plan's group sets.
+    held_cells: Vec<(Vec<String>, HeldScope)>,
     /// Whether its document has switching surfaces that are not located
     /// because it has held inputs.
     unlocated: bool,
@@ -3376,7 +3380,35 @@ pub struct PlannedOperator {
     fixed: Vec<(usize, f64, String)>,
 }
 
+enum HeldScope {
+    /// The readers are group-local. The producer may still lack a cell program.
+    Group(Option<Arc<ScopeCells>>),
+    /// A reader requires values beyond the group's cells.
+    Domain,
+}
+
 impl PlannedOperator {
+    fn held_readers_at_cells(&self, sets: Option<&[String]>) -> bool {
+        // A cell program reads a state only at its own cells. A held array
+        // parameter may be read anywhere.
+        let at_cells = |d: &Document| match &d.held {
+            None => true,
+            Some((_, HeldBinding::State(_))) => sets.is_some_and(|sets| d.has_cells_over(sets)),
+            Some((_, HeldBinding::Array(_))) => false,
+        };
+        at_cells(&self.rhs)
+            && self.jacobian.as_ref().is_none_or(at_cells)
+            && self.time.as_ref().is_none_or(|t| at_cells(&t.0))
+    }
+
+    fn held_scope(&self, held: &HeldState, sets: &[String]) -> HeldScope {
+        if self.held_readers_at_cells(Some(sets)) {
+            HeldScope::Group(held.values.cells_over(sets))
+        } else {
+            HeldScope::Domain
+        }
+    }
+
     /// The first requested parameter that the compiled VJP omits, if any.
     pub(crate) fn missing_parameter_column(&self, wrt: &[bool]) -> Option<usize> {
         let vjp = self.vjp.as_ref()?;
@@ -4306,16 +4338,14 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
         self.held.as_ref().map(|h| h.names.as_slice())
     }
     fn held_in_group(&self) -> bool {
-        // A cell program reads a state at its own cells only
-        // (`Program::cell_runs`); a held array input it may read anywhere.
-        let at_cells = |d: &Document| match &d.held {
-            None => true,
-            Some((_, HeldBinding::State(_))) => d.scope_cells().is_some(),
-            Some((_, HeldBinding::Array(_))) => false,
-        };
-        at_cells(&self.rhs)
-            && self.jacobian.as_ref().is_none_or(at_cells)
-            && self.time.as_ref().is_none_or(|t| at_cells(&t.0))
+        let sets = cell_scope_sets();
+        let resolved = sets
+            .as_ref()
+            .and_then(|sets| self.held_cells.iter().find(|(s, _)| s[..] == sets[..]));
+        match resolved {
+            Some((_, scope)) => matches!(scope, HeldScope::Group(_)),
+            None => self.held_readers_at_cells(sets.as_deref()),
+        }
     }
     fn zero_held(&self, names: &[String]) -> Result<(), Error> {
         let Some(h) = &self.held else { return Ok(()) };
@@ -4361,15 +4391,32 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
             // A reader beyond the running group's cells needs the values
             // there too (D283).
             let sample = || {
-                let whole = in_cell_scope() && !Operator::<T>::held_in_group(self);
-                if in_cell_scope() {
-                    crate::profile::group_sample(crate::profile::Sample::HeldInputs, whole);
-                }
-                if whole {
-                    crate::profile::domain_copy("held inputs", h.slots.iter().map(|s| s.1).sum());
-                }
-                let _scope = whole.then(whole_domain);
-                h.sample_held(u, p, t)
+                let Some((sets, cells)) = cell_scope() else {
+                    return h.sample_held(u, p, t, None);
+                };
+                let external;
+                let scope = match self.held_cells.iter().find(|(s, _)| s[..] == sets[..]) {
+                    Some((_, scope)) => scope,
+                    // An externally entered CellScope may use other sets.
+                    None => {
+                        external = self.held_scope(h, &sets);
+                        &external
+                    }
+                };
+                let at_cells = match scope {
+                    HeldScope::Group(program) => program.clone().map(|program| (program, cells)),
+                    HeldScope::Domain => {
+                        let n = h.slots.iter().map(|s| s.1).sum();
+                        crate::profile::domain_copy("held inputs", n);
+                        None
+                    }
+                };
+                crate::profile::group_sample(
+                    crate::profile::Sample::HeldInputs,
+                    at_cells.is_none(),
+                );
+                let _scope = matches!(scope, HeldScope::Domain).then(whole_domain);
+                h.sample_held(u, p, t, at_cells)
             };
             let current = match TrialHoldScope::take(id, &h.names, sample) {
                 Ok(values) => Some(values),
@@ -4784,15 +4831,22 @@ fn add_operator(out: &mut Vec<(String, Role)>, name: &str, role: Role) {
 
 /// The schedule's operators in order of first use, with their roles and the
 /// distinct group scopes (D196) in which each operator is advanced.
+/// Frozen uses are tracked separately from advances.
 fn schedule_operators(
     node: &Value,
     out: &mut Vec<(String, Role)>,
+    frozen_groups: &mut HashMap<String, Vec<Vec<String>>>,
 ) -> HashMap<String, Vec<Vec<String>>> {
     let mut grouped: HashMap<String, Vec<Vec<String>>> = HashMap::new();
     visit_schedule_operators(node, &mut Vec::new(), &mut |name, role, groups| {
         add_operator(out, name, role);
-        if role != Role::Frozen && !groups.is_empty() {
-            let sets = grouped.entry(name.to_owned()).or_default();
+        if !groups.is_empty() {
+            let map = if role == Role::Frozen {
+                &mut *frozen_groups
+            } else {
+                &mut grouped
+            };
+            let sets = map.entry(name.to_owned()).or_default();
             for group in groups {
                 if !sets.contains(group) {
                     sets.push(group.clone());
@@ -5137,7 +5191,8 @@ fn load_plan_from<T: Scalar>(
         }
     }
     let mut names = Vec::new();
-    let grouped = schedule_operators(&plan["schedule"], &mut names);
+    let mut frozen_groups = HashMap::new();
+    let grouped = schedule_operators(&plan["schedule"], &mut names, &mut frozen_groups);
     // A plan with no right-hand-side or residual document has the state
     // document instead (spec/plan.md §6.11, D226).
     let state_path = plan["derived"]
@@ -6270,6 +6325,19 @@ fn load_plan_from<T: Scalar>(
             held,
             unlocated.contains(name),
         )?;
+        if let Some(held) = &op.held {
+            for sets in grouped
+                .get(name)
+                .into_iter()
+                .chain(frozen_groups.get(name))
+                .flatten()
+            {
+                if !op.held_cells.iter().any(|(s, _)| s == sets) {
+                    op.held_cells
+                        .push((sets.clone(), op.held_scope(held, sets)));
+                }
+            }
+        }
         op.vjp = vjp;
         op.invariant = invariants.get(name).cloned();
         let rhs_path = b.rhs_path;
@@ -9013,6 +9081,7 @@ fn build_operator(
         hvp: BTreeMap::new(),
         switching,
         held,
+        held_cells: Vec::new(),
         unlocated,
         acc: Mutex::new(Vec::new()),
         fault: Arc::new(Mutex::new(None)),
@@ -9854,7 +9923,7 @@ mod tests {
             {"leaf": "advection", "frozen": ["kinetics"]}
         ]});
         let mut out = Vec::new();
-        schedule_operators(&sched, &mut out);
+        schedule_operators(&sched, &mut out, &mut HashMap::new());
         assert_eq!(
             out,
             [
@@ -10204,6 +10273,10 @@ mod tests {
             .unwrap()
             .downcast_ref::<PlannedOperator>()
             .unwrap();
+        let [(sets, HeldScope::Group(Some(_)))] = fast.held_cells.as_slice() else {
+            panic!("expected a resolved held producer cell program at plan load");
+        };
+        assert_eq!(sets, &["x"]);
         let jac = fast.jacobian.as_ref().unwrap();
         assert!(matches!(jac.held, Some((_, HeldBinding::State(_)))));
         let cells = {
@@ -10321,8 +10394,11 @@ mod tests {
             {"subcycle": {"leaf": "b"}, "group": ["lev"]},
             {"subcycle": {"leaf": "a"}, "n": 2}
         ]});
-        let grouped = schedule_operators(&sched, &mut Vec::new());
+        let mut frozen = HashMap::new();
+        let grouped = schedule_operators(&sched, &mut Vec::new(), &mut frozen);
         assert_eq!(grouped.len(), 3);
+        assert_eq!(frozen["a"], [vec!["lev"]]);
+        assert_eq!(frozen["f"], [vec!["lev"]]);
         assert_eq!(grouped["b"], [vec!["lev"]]);
         assert_eq!(grouped["c"], [vec!["lev"]]);
         assert_eq!(grouped["d"], [vec!["lev"], vec!["lon", "lat"]]);

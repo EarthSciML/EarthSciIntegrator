@@ -380,8 +380,8 @@ pub(crate) fn macro_steps(n: usize) {
     }
 }
 
-/// Counts a sample taken inside a group, over the whole domain when a
-/// document that reads it has no evaluation at the group's cells (D283).
+/// Counts a sample taken inside a group according to the producer's
+/// evaluation scope (D283).
 pub(crate) fn group_sample(what: Sample, whole: bool) {
     if enabled() {
         table().group_samples[what as usize][usize::from(whole)] += 1;
