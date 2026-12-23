@@ -863,7 +863,7 @@ end
 #
 # Each call also adds the operators' forcing cotangents into the run's record
 # accumulators when the run takes a forcing gradient (spec/adjoint.md §6.3,
-# D283), whatever the sum forms for p.
+# D286), whatever the sum forms for p.
 for (call, name, kind) in ((:vjp_p!, :vjp_p, :vjp), (:hess_p!, :hess_p, :hess))
     @eval function $call(s::OperatorSum, out, u, p, t, x)
         for op in s.ops
@@ -891,7 +891,7 @@ end
     forcing_active(op) -> Bool
 
 Whether a reverse pass takes a forcing gradient through operator `op` now
-(spec/adjoint.md §6.3, D283): then [`forcing_cotangent!`](@ref) adds its
+(spec/adjoint.md §6.3, D286): then [`forcing_cotangent!`](@ref) adds its
 forcing cotangents. A hand-written operator reads no data.
 """
 forcing_active(op) = false
@@ -902,7 +902,7 @@ forcing_active(op) = false
 Adds the forcing cotangent of operator `op`'s call `kind` (`:vjp` with the
 cotangent `x`, `:hess` with the stage pairs `x`, `:ft` with the time
 cotangent `x`) at the state `u` into the run's record accumulators
-(spec/adjoint.md §6.3, D283).
+(spec/adjoint.md §6.3, D286).
 """
 forcing_cotangent!(op, kind, u, p, t, x) = nothing
 

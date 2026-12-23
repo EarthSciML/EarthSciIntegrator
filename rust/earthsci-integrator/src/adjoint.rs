@@ -29,7 +29,7 @@ pub struct Gradient {
     /// §6.1).
     pub p: Vec<f64>,
     /// The gradients with respect to the data-fed parameters of `wrt`'s
-    /// `forcing:` entries (spec/adjoint.md §6.3, D283), per provider
+    /// `forcing:` entries (spec/adjoint.md §6.3, D286), per provider
     /// record; empty without such entries or when they are written to the
     /// stores of `adjoint.output`.
     pub forcing: crate::forcing_adjoint::ForcingGradient,
@@ -83,7 +83,7 @@ impl<T: Scalar> RunSpec<T> {
                 }
             }
         };
-        // D283: the forcing gradient's accumulators, until the pass ends.
+        // D286: the forcing gradient's accumulators, until the pass ends.
         let forcing = if self.wrt_forcing.is_empty() {
             None
         } else {
@@ -232,7 +232,7 @@ impl<T: Scalar> RunSpec<T> {
             t1 = cp.t;
         }
         add_obs(&mut lam, self.tspan.0);
-        // spec/adjoint.md §6.2 (D284): through the initial condition, when
+        // spec/adjoint.md §6.2 (D287): through the initial condition, when
         // the run's initial state is the one its `ic` equations give.
         if let Some(ic) = self.problem.initial_condition.clone() {
             if self.starts_from_ic(run, p)? {
@@ -273,7 +273,7 @@ impl<T: Scalar> RunSpec<T> {
 
 impl<T: Scalar> RunSpec<T> {
     /// Whether `run` started from the initial state the plan's `ic`
-    /// equations give (spec/adjoint.md §6.2, D284): at the plan's `t0`,
+    /// equations give (spec/adjoint.md §6.2, D287): at the plan's `t0`,
     /// from its initial state and with its parameters, bit for bit. A run
     /// from a caller's initial state or parameters takes that state as
     /// given, so its gradient has no term through the initial condition.
@@ -293,7 +293,7 @@ impl<T: Scalar> RunSpec<T> {
     }
 
     /// The forcing epochs of a run whose gradient is taken with respect to
-    /// forcing data, as the tape records them (spec/tape.md §2, D283).
+    /// forcing data, as the tape records them (spec/tape.md §2, D286).
     pub(crate) fn forcing_epochs(&self) -> Result<Vec<crate::tape::EpochRecord>, Error> {
         let reg = crate::planned::forcing_registry(&self.schedule).ok_or_else(|| {
             Error::Config("the run's wrt has forcing: entries, but no operator reads data".into())
@@ -517,7 +517,7 @@ fn erk_adjoint_step_with_param_count<T: Scalar>(
     let (t, h) = (st.t, st.h);
     let s = m.stages;
     // The parameter products are also called for a forcing gradient
-    // (D283); the parameter cotangent is kept only when every operator
+    // (D286); the parameter cotangent is kept only when every operator
     // forms it.
     let with_p = leaf.has_vjp_p();
     let with_pf = with_p || leaf.forcing_active();
@@ -1044,7 +1044,7 @@ fn imp_adjoint_step_with_param_count<T: Scalar>(
 }
 
 /// `pc` when the step forms the parameter cotangent, else zeros: the
-/// parameter products may be called for a forcing gradient alone (D283).
+/// parameter products may be called for a forcing gradient alone (D286).
 fn kept_p(mut pc: Vec<f64>, formed: bool) -> Vec<f64> {
     if !formed {
         pc.iter_mut().for_each(|x| *x = 0.0);

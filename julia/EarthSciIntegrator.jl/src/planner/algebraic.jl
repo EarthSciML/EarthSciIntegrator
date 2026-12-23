@@ -1541,7 +1541,7 @@ end
 
 """
 The data-fed parameters a `forcing:` entry of `adjoint.wrt` matches (§6.6,
-§7.6, D283), in code-point order: the used ones, those of the plan's
+§7.6, D286), in code-point order: the used ones, those of the plan's
 `forcing`.
 """
 function wrt_forcing_list(ctx)
@@ -1559,7 +1559,7 @@ end
 """
     check_forcing_readers(ctx, forcing)
 
-spec/plan.md §7.6, spec/run-config.md §8 rule 11 (D283): refuses a data-fed
+spec/plan.md §7.6, spec/run-config.md §8 rule 11 (D286): refuses a data-fed
 parameter of `forcing` (a `forcing:` entry's match) that a reader without a
 forcing product reads, as the author's schedule or equations call for it:
 an algebraic operator's residual (a `solve` node's), or an
@@ -1603,7 +1603,7 @@ const INITIAL_VJP_FORCING_DOCUMENT = "derived/initial-condition.vjp_forcing.esm"
 """
     initial_document(m, rhs) -> Dict
 
-§6.15 (D284): the initial-condition document of the right-hand-side document
+§6.15 (D287): the initial-condition document of the right-hand-side document
 `rhs`, the same document with each state's equation `D(x)` set to its `ic`
 expression, or to its zero right-hand side when it has none, and no `ic`
 equations. Evaluated at ``t_0``, its right-hand side is the initial state the
@@ -1664,7 +1664,7 @@ end
 """
     initial_condition!(b, ctx, derived, wrt_params, wrt_forcing)
 
-§6.15 (D284): when an `ic` equation reads (through observeds, as D280
+§6.15 (D287): when an `ic` equation reads (through observeds, as D280
 follows build-time reads) a parameter, field or data-fed parameter of
 `adjoint.wrt`, the initial-condition document, built from the first
 right-hand-side operator's document, and its `vjp` products on the
@@ -1743,7 +1743,7 @@ end
 """
     forcing_products!(b, ctx, op, forcing)
 
-§6.6 (D283): a right-hand-side operator's `vjp_forcing` document, the `vjp`
+§6.6 (D286): a right-hand-side operator's `vjp_forcing` document, the `vjp`
 product on EarthSciASTDiff's forcing axis of its right-hand-side document,
 the axis the matched data-fed parameters `forcing` (code-point order) it
 reads, added to its products.
@@ -1756,7 +1756,7 @@ function forcing_products!(b, ctx, op, forcing)
     doc, io = EarthSciASTDiff.vjp_document(diff_flat(src.flat); wrt = :forcing, forcing, data_sources = src.file.data_sources)
     drop_ic!(doc["models"])
     default_states!(doc["models"])
-    # §6.6 (D283): each forcing output over its box.
+    # §6.6 (D286): each forcing output over its box.
     boxes = box_outputs!(doc, [String(k) => String(v) for (k, v) in io.vjp])
     push!(docs, ("vjp_forcing", DerivedDocument(doc)))
     ios["vjp_forcing"] = Dict{String, Any}(

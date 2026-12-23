@@ -545,7 +545,7 @@ function one_stage_adjoint(m::Union{ThetaMethod, IMEXEulerMethod}, ctx::Implicit
         ψ === nothing || _addto!(s, 1.0, ψ.w)
         _addto!(λn, cE, s)
         pg = zeros(P)
-        # The forcing cotangents take the same factors (D283).
+        # The forcing cotangents take the same factors (D286).
         with_forcing_scale(Float64(cE)) do
             vjp_p!(g, pg, u, p, t, ω)
         end

@@ -156,7 +156,7 @@ end
 """
     resolve_gradient_output(ctx) -> Union{Nothing, Dict}
 
-The plan's `gradient_output` (spec/plan.md §7.6, D283), present exactly when
+The plan's `gradient_output` (spec/plan.md §7.6, D286), present exactly when
 the run config has `adjoint.output`: its directory, resolved against the run
 config's directory as a sink's path is, and one store per data source of the
 parameters a `forcing:` entry matches (spec/run-config.md §7.2).

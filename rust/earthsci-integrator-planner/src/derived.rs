@@ -155,7 +155,7 @@ fn fold<'a>(terms: impl IntoIterator<Item = &'a Expr>) -> Option<Value> {
     }
 }
 
-/// §6.15 (D284): the initial-condition document of the right-hand-side
+/// §6.15 (D287): the initial-condition document of the right-hand-side
 /// document `rhs`, the same document with each state's equation `D(x)`
 /// set to its `ic` expression, or to its zero right-hand side when it has
 /// none, and no `ic` equations. Evaluated at $t_0$, its right-hand side is
@@ -838,7 +838,7 @@ pub fn parameter_product(sv: &SysView) -> Result<(Value, Value)> {
     product(sv, earthsci_astdiff::Wrt::Parameters, None)
 }
 
-/// §6.6 (D283): EarthSciASTDiff's `vjp` product on the forcing axis of the
+/// §6.6 (D286): EarthSciASTDiff's `vjp` product on the forcing axis of the
 /// view `sv` of a right-hand-side document, the axis the data-fed
 /// parameters `forcing` (code-point order), written as
 /// [`parameter_product`] writes its document.
@@ -868,7 +868,7 @@ fn product(
     };
     let mut entry = json!({"lam": map(&io.lam), "vjp": map(&io.vjp)});
     if forcing.is_some() {
-        // §6.6 (D283): each forcing output over its box.
+        // §6.6 (D286): each forcing output over its box.
         let outs: Vec<(String, String)> =
             io.vjp.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
         entry["boxes"] = crate::forcing_box::box_outputs(&mut doc, &outs)?;
@@ -925,7 +925,7 @@ pub fn hvp_product(
         "hvp": map(&io.hvp),
     });
     if wrt.1 == earthsci_astdiff::Wrt::Forcing {
-        // §6.6 (D283): each forcing output over its box.
+        // §6.6 (D286): each forcing output over its box.
         let outs: Vec<(String, String)> =
             io.hvp.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
         entry["boxes"] =

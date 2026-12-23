@@ -383,11 +383,11 @@ mod num_pairs {
 pub struct Tape {
     pub records: Vec<TapeRecord>,
     /// The forcing epochs of a run whose gradient is taken with respect to
-    /// forcing data (spec/tape.md §2, D283), ascending; empty otherwise.
+    /// forcing data (spec/tape.md §2, D286), ascending; empty otherwise.
     pub epochs: Vec<EpochRecord>,
 }
 
-/// One forcing epoch on the tape (spec/tape.md §2, D283): its start and,
+/// One forcing epoch on the tape (spec/tape.md §2, D286): its start and,
 /// per matched discrete data-fed parameter, the times (model seconds) of
 /// the records its buffer holds, in record-axis order.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

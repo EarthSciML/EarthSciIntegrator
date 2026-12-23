@@ -87,7 +87,7 @@ mutable struct Run
     # D262), or `nothing`.
     handed::Any
     # The data-fed parameters `forcing:` entries of `wrt` match (spec/adjoint.md
-    # §6.3, D283), and the plan's `gradient_output` (spec/plan.md §7.6) when
+    # §6.3, D286), and the plan's `gradient_output` (spec/plan.md §7.6) when
     # their gradients go to Zarr stores, else `nothing`.
     wrt_forcing::Vector{String}
     gradient_output::Any
@@ -496,7 +496,7 @@ function build_run(
                 isempty(sel) && throw(ConfigError("wrt '$w' matches no field of the problem (a planned problem holds a field when built with it)"))
                 append!(wrt_p, sel)
             elseif startswith(w, "forcing:")
-                # Data-fed parameters (spec/adjoint.md §6.3, D283): those some
+                # Data-fed parameters (spec/adjoint.md §6.3, D286): those some
                 # planned operator reads, differentiated per provider record.
                 F = problem_forcing(prob)
                 pat = _glob(w[9:end])
@@ -1159,7 +1159,7 @@ function _forward_run!(run::Run, checkpoints, io, keep_history)
         end
     end
     run.tape = Tape()
-    # D283: a forcing gradient's epochs, before the first invocation.
+    # D286: a forcing gradient's epochs, before the first invocation.
     isempty(run.wrt_forcing) || record_forcing_epochs!(run.tape, run)
     run.checkpoints = checkpoints
     run.outputs = [(run.tspan[1], copy(run.u0))]
@@ -1397,7 +1397,7 @@ function replay(run::Run, u0 = run.u0, p = run.p; tape::Tape = run.tape)
         throw(ReplayMismatchError("replay requires a recorded tape"))
     end
     T = promote_type(eltype(u0), eltype(p))
-    # spec/adjoint.md §6.2 (D284): from the plan's `ic` equations, the
+    # spec/adjoint.md §6.2 (D287): from the plan's `ic` equations, the
     # initial state moves with the parameters and data they read.
     u = convert(Vector{T}, copy(initial_tangent(run, u0, p)))
     pp = convert(Vector{T}, copy(p))

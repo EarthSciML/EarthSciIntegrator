@@ -1,4 +1,4 @@
-//! The boxes of forcing products (spec/plan.md §6.6, D283): the planner
+//! The boxes of forcing products (spec/plan.md §6.6, D286): the planner
 //! writes each forcing output over the box of the buffer the operator can
 //! write, and the runtime adds it there. The `forcing_box` fixture reads an
 //! hourly field at cells 3–5 (operator `a`), at the grid's last cells

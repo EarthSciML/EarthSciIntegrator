@@ -111,7 +111,7 @@
     },
     "checkpoint_schedule": {"$ref": "#/$defs/checkpointSchedule"},
     "initial_condition": {
-      "description": "The initial condition's products (spec/plan.md §6.15, D284): present when an ic equation reads a parameter, field or data-fed parameter of adjoint.wrt. vjp is the io of derived/initial-condition.vjp.esm (the parameters and fields it reads), vjp_forcing of derived/initial-condition.vjp_forcing.esm (the data-fed parameters it reads).",
+      "description": "The initial condition's products (spec/plan.md §6.15, D287): present when an ic equation reads a parameter, field or data-fed parameter of adjoint.wrt. vjp is the io of derived/initial-condition.vjp.esm (the parameters and fields it reads), vjp_forcing of derived/initial-condition.vjp_forcing.esm (the data-fed parameters it reads).",
       "type": "object",
       "minProperties": 1,
       "additionalProperties": false,
@@ -121,7 +121,7 @@
       }
     },
     "gradient_output": {
-      "description": "Where the forcing gradients are written (spec/plan.md §7.6, spec/run-config.md §7.2, D283). Present exactly when the run config has adjoint.output.",
+      "description": "Where the forcing gradients are written (spec/plan.md §7.6, spec/run-config.md §7.2, D286). Present exactly when the run config has adjoint.output.",
       "type": "object",
       "required": ["path", "stores", "time_units"],
       "additionalProperties": false,
@@ -181,7 +181,7 @@
         "type": "object",
         "required": ["kind", "sha256"],
         "additionalProperties": false,
-        "description": "Every document but the state document (spec/plan.md §6.11, D226), the kept and handed documents (§6.12, §6.14) and the initial-condition documents (§6.15, D284), which belong to no operator, names its operator.",
+        "description": "Every document but the state document (spec/plan.md §6.11, D226), the kept and handed documents (§6.12, §6.14) and the initial-condition documents (§6.15, D287), which belong to no operator, names its operator.",
         "if": {"properties": {"kind": {"enum": ["state", "kept", "handed", "initial", "initial_vjp", "initial_vjp_forcing"]}}},
         "then": {"not": {"required": ["operator"]}},
         "else": {"required": ["operator"]},
@@ -425,9 +425,9 @@
         "hess_p": {"$ref": "#/$defs/hvpIo", "description": "The inputs and outputs of the operator's hess_p document (spec/plan.md §6.6, M4): a Rosenbrock leaf advances it and the run config's adjoint.wrt names a parameter."},
         "ft_vjp_u": {"$ref": "#/$defs/hvpIo", "description": "The inputs and outputs of the operator's ft_vjp_u document (spec/plan.md §6.6, M4): it has a time-derivative document and the run config has adjoint."},
         "ft_vjp_p": {"$ref": "#/$defs/hvpIo", "description": "The inputs and outputs of the operator's ft_vjp_p document (spec/plan.md §6.6, M4): it has a time-derivative document and the run config's adjoint.wrt names a parameter."},
-        "vjp_forcing": {"$ref": "#/$defs/productIo", "description": "The inputs and outputs of the operator's vjp_forcing document (spec/plan.md §6.6, D283): a forcing: entry of adjoint.wrt matches a data-fed parameter it reads."},
-        "hess_forcing": {"$ref": "#/$defs/hvpIo", "description": "The inputs and outputs of the operator's hess_forcing document (spec/plan.md §6.6, D283): as vjp_forcing, and a Rosenbrock leaf advances it."},
-        "ft_vjp_forcing": {"$ref": "#/$defs/hvpIo", "description": "The inputs and outputs of the operator's ft_vjp_forcing document (spec/plan.md §6.6, D283): as hess_forcing, and it has a time-derivative document."},
+        "vjp_forcing": {"$ref": "#/$defs/productIo", "description": "The inputs and outputs of the operator's vjp_forcing document (spec/plan.md §6.6, D286): a forcing: entry of adjoint.wrt matches a data-fed parameter it reads."},
+        "hess_forcing": {"$ref": "#/$defs/hvpIo", "description": "The inputs and outputs of the operator's hess_forcing document (spec/plan.md §6.6, D286): as vjp_forcing, and a Rosenbrock leaf advances it."},
+        "ft_vjp_forcing": {"$ref": "#/$defs/hvpIo", "description": "The inputs and outputs of the operator's ft_vjp_forcing document (spec/plan.md §6.6, D286): as hess_forcing, and it has a time-derivative document."},
         "frozen_vjp": {"$ref": "#/$defs/productIo", "description": "The inputs and outputs of the operator's frozen_vjp document (spec/plan.md §6.6, D127). Present only when a bound references a state-free observed and the run config has adjoint."},
         "frozen_bands": {
           "description": "The frozen Jacobian document's band list (spec/plan.md §6.5, D124), as structure.bands is written.",

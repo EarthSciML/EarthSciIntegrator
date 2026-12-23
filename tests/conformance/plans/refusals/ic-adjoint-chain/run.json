@@ -1,6 +1,6 @@
 {
   "esm_integrator": "0.1.0",
-  "description": "An adjoint with respect to k, which the ic equation of y reads and, through y's initial value, the ic equation of x: a chain of initial values has no initial-condition product (spec/adjoint.md §6.2, D284).",
+  "description": "An adjoint with respect to k, which the ic equation of y reads and, through y's initial value, the ic equation of x: a chain of initial values has no initial-condition product (spec/adjoint.md §6.2, D287).",
   "model": "model.esm",
   "operators": {"decay": {"select": {"components": "Box"}}},
   "schedule": {"leaf": "decay", "alg": "Tsit5", "control": {"reltol": 1e-08, "abstol": 1e-12, "dt_scope": "global"}},

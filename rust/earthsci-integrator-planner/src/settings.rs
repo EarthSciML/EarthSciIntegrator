@@ -519,7 +519,7 @@ pub fn wrt_parameter_list(rc: &RunConfig, info: &ModelInfo, root: &Node) -> Vec<
 }
 
 /// The data-fed parameters a `forcing:` entry of `adjoint.wrt` matches
-/// (§6.6, §7.6, D283), in code-point order: the used ones, those of the
+/// (§6.6, §7.6, D286), in code-point order: the used ones, those of the
 /// plan's `forcing`.
 pub fn wrt_forcing_list(rc: &RunConfig, info: &ModelInfo) -> Vec<String> {
     let mut out = std::collections::BTreeSet::new();

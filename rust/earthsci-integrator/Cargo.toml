@@ -59,7 +59,7 @@ default = ["esio"]
 # data directory. Off, a plan with `forcing` is refused when it is loaded,
 # and the crate has no dependency that cannot build for wasm32.
 esio = ["dep:earthsciio", "earthsci-ast/esio"]
-# Gradients with respect to forcing data (D283) label each record with its
+# Gradients with respect to forcing data (D286) label each record with its
 # time through EarthSciAST's `DataProvider::sample_times`, which a released
 # EarthSciAST does not have yet. Off, such a gradient is refused.
 sample-record-times = ["esio"]

@@ -7,7 +7,7 @@ The model (`model.esm`): `data_decay_ic` (spec/toy-problems.md §4.4) with a sca
 One `Tsit5` leaf, an adjoint with respect to `u0`, `params:Decay.c`, `fields:Decay.g` and `forcing:Decay.*`.
 
 - **Operator products** as for any adjoint plan: `decay.vjp.esm` on the parameters axis (`Decay.c`, `Decay.g`; the right-hand side reads neither, so their outputs are zero) and `decay.vjp_forcing.esm` on the forcing axis (`Decay.F_k`, `Decay.s`).
-- **The initial condition** (spec/plan.md §6.15, D284): since the `ic` equation reads `Decay.c`, `Decay.g`, `Decay.F_k` and `Decay.s`, the plan has `derived/initial-condition.rhs.esm` (kind `initial`: `decay.rhs.esm` with `D(Decay.u)` set to the `ic` expression and no `ic` equation), `derived/initial-condition.vjp.esm` (kind `initial_vjp`, outputs for `Decay.c` and `Decay.g`) and `derived/initial-condition.vjp_forcing.esm` (kind `initial_vjp_forcing`, outputs for `Decay.F_k` and `Decay.s`), none with an operator, and `initial_condition` with `vjp` and `vjp_forcing`, each `lam` `{"Decay.u": …}`.
+- **The initial condition** (spec/plan.md §6.15, D287): since the `ic` equation reads `Decay.c`, `Decay.g`, `Decay.F_k` and `Decay.s`, the plan has `derived/initial-condition.rhs.esm` (kind `initial`: `decay.rhs.esm` with `D(Decay.u)` set to the `ic` expression and no `ic` equation), `derived/initial-condition.vjp.esm` (kind `initial_vjp`, outputs for `Decay.c` and `Decay.g`) and `derived/initial-condition.vjp_forcing.esm` (kind `initial_vjp_forcing`, outputs for `Decay.F_k` and `Decay.s`), none with an operator, and `initial_condition` with `vjp` and `vjp_forcing`, each `lam` `{"Decay.u": …}`.
 
 ## fields_only
 

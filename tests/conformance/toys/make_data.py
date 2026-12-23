@@ -92,7 +92,7 @@ def write_decay(root):
 
 # --------------------------------------------------------------------------
 # data_box: an hourly field on grids of 12 and 48 cells, for the boxes of
-# forcing products (spec/plan.md §6.6, D283; plan fixture forcing_box).
+# forcing products (spec/plan.md §6.6, D286; plan fixture forcing_box).
 
 BOX_GRIDS = (12, 48)
 

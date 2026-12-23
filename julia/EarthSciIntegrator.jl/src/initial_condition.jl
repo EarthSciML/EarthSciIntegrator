@@ -1,4 +1,4 @@
-# Gradients through the initial condition (spec/adjoint.md §6.2, D284): when
+# Gradients through the initial condition (spec/adjoint.md §6.2, D287): when
 # a model's `ic` equations read a parameter, field or data-fed parameter of
 # the gradient, the run's initial state depends on it, and the gradient with
 # respect to it includes ū₀ᵀ ∂u₀/∂θ. The plan gives the products of the
@@ -39,7 +39,7 @@ _fs(I::InitialProducts, prog, t) = I.F === nothing ? nothing : forcing_set_for(I
     starts_from_ic(run, u0 = run.u0, p = run.p)
 
 Whether a run from `u0` with parameters `p` starts from the initial state its
-plan's `ic` equations give (spec/adjoint.md §6.2, D284): the plan gives
+plan's `ic` equations give (spec/adjoint.md §6.2, D287): the plan gives
 initial-condition products, and `u0` and `p` are the plan's initial state and
 parameters, value for value, bit for bit. A run from a caller's initial state
 or parameters takes that state as given: its gradient has no term through the

@@ -1034,7 +1034,7 @@ function evaluate(f, d::PlanDocument, u, p, t, fs = nothing, shifts = (); at_cel
             end
             fs = fill_array_inputs(d.array_inputs, fs, p; parameter_slots)
         end
-        # Directions in forcing records (spec/adjoint.md §7.1, D283): the
+        # Directions in forcing records (spec/adjoint.md §7.1, D286): the
         # data-fed buffers they move enter as a gridded field's do.
         fs === nothing || forcing_tangent_fields!(fields, fs, t, promote_type(eltype(u), eltype(p)))
         remap === nothing && return evaluate_generic(f, d, u, p, t, fs, shifts; fields)
@@ -1637,7 +1637,7 @@ struct PlannedOperator{R <: PlanDocument, J <: Union{Nothing, PlanDocument, Defe
     # use: a solve's `G_z` visits only the points in its unknowns' rows.
     by_row::DeferredBuild{Vector{Tuple{Int, Int}}}
     # The forcing products by kind (`vjp_forcing`, `hess_forcing`,
-    # `ft_vjp_forcing`; spec/plan.md §6.6, D283), those the plan gives.
+    # `ft_vjp_forcing`; spec/plan.md §6.6, D286), those the plan gives.
     fprod::Dict{String, Any}
 end
 
@@ -3080,7 +3080,7 @@ function plan_problem(
         end
         state_doc === nothing || check_slots("state", state_doc, true)
         # Data that only an `ic` equation reads has no operator slot; the
-        # initial condition's forcing product (D284) takes its buffer at t0.
+        # initial condition's forcing product (D287) takes its buffer at t0.
         ic_forcing = get(get(get(plan, "initial_condition", Dict()), "vjp_forcing", Dict()), "vjp", Dict())
         for name in keys(ic_forcing)
             haskey(shapes, name) || throw(
@@ -3293,7 +3293,7 @@ function plan_problem(
         hv = Dict{String, HvpProduct}(
             k => hvp_product(n, k, entry, L, pnames, doc) for k in ("hess_u", "hess_p", "ft_vjp_u", "ft_vjp_p") if haskey(entry, k)
         )
-        # D283: its forcing products.
+        # D286: its forcing products.
         fp = Dict{String, Any}(
             k => forcing_product(n, k, entry, L, pnames, doc) for k in values(FORCING_KINDS) if haskey(entry, k)
         )
@@ -3425,7 +3425,7 @@ function plan_problem(
             ConfigError("plan.json: handed lists the reader $rel, which is not a right-hand-side, map or limit document the plan runs")
         )
     end
-    # D284: the initial condition's products, when the plan gives them.
+    # D287: the initial condition's products, when the plan gives them.
     initial = haskey(plan, "initial_condition") ? initial_products(plan["initial_condition"], L, pnames, doc, F) : nothing
     prob = ToyProblem(
         name, length(L.names), u0, p, pnames, tspan, ops, maps, variables,
@@ -4099,7 +4099,7 @@ function build_plan_run(
     haskey(plan, "backend") && (config["backend"] = plan["backend"])  # run-config §7.5, D202
     output = planned_output(plan, pp.layout, prob.tspan)
     run = build_run(config; tspan = prob.tspan, saveat, prob, partition = get(plan, "partition", nothing), threads, whole_state, planned_output = output)
-    # The forcing gradients' stores (spec/run-config.md §7.2, D283): an
+    # The forcing gradients' stores (spec/run-config.md §7.2, D286): an
     # existing one is refused here.
     go = get(plan, "gradient_output", nothing)
     if go !== nothing && !isempty(run.wrt_forcing)

@@ -56,7 +56,7 @@ pub struct ToyProblem<T: Scalar> {
     /// hand-written toys. An adjoint functional's `where` selects cells by
     /// these names (spec/run-config.md §7.2).
     pub shapes: std::collections::BTreeMap<String, Vec<String>>,
-    /// A plan's initial-condition products (spec/plan.md §6.15, D284),
+    /// A plan's initial-condition products (spec/plan.md §6.15, D287),
     /// when an `ic` equation reads something of the gradient; `None` for
     /// the toys.
     pub initial_condition: Option<Arc<crate::planned::InitialProducts>>,

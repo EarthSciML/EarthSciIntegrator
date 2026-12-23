@@ -6268,7 +6268,7 @@ pub struct RunSpec<T: Scalar> {
     /// Per parameter: whether its gradient is requested.
     pub wrt_p: Vec<bool>,
     /// The data-fed parameters whose gradients are requested
-    /// (`forcing:` entries of `wrt`, D283), ascending.
+    /// (`forcing:` entries of `wrt`, D286), ascending.
     pub wrt_forcing: Vec<String>,
     /// Whether a forward run keeps its history: a checkpoint at every
     /// macro-step boundary and the whole tape (spec/tape.md §4), which a
@@ -6669,7 +6669,7 @@ impl<T: Scalar> RunSpec<T> {
                     }
                 } else if let Some(pat) = w.strip_prefix("forcing:") {
                     // A data-fed parameter some operator reads (spec/adjoint.md
-                    // §6.3, D283): its gradient per provider record.
+                    // §6.3, D286): its gradient per provider record.
                     let read = crate::planned::forcing_read(
                         &schedule,
                         problem.initial_condition.as_deref(),
@@ -7556,7 +7556,7 @@ impl<T: Scalar> RunSpec<T> {
             rhs_calls: counts[2],
             integral: 0.0,
         };
-        // D283: a forcing gradient's epochs and the records each buffer
+        // D286: a forcing gradient's epochs and the records each buffer
         // holds, recorded before the first invocation (spec/tape.md §2).
         if !self.wrt_forcing.is_empty() {
             out.tape.epochs = self.forcing_epochs()?;

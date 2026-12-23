@@ -1,4 +1,4 @@
-//! Gradients with respect to forcing data (spec/adjoint.md §6.3, D283;
+//! Gradients with respect to forcing data (spec/adjoint.md §6.3, D286;
 //! spec/operator-interface.md §8.4.6): the per-record accumulators of a
 //! reverse pass, the records' completion, and the in-memory and Zarr
 //! results.
@@ -58,7 +58,7 @@ pub(crate) struct RecordInfo {
 pub(crate) type RecordInfoFn =
     dyn Fn(&[String], &[f64]) -> Result<RecordInfo, String> + Send + Sync;
 
-/// A plan's forcing gradient state (D283): what the run's data layer knows
+/// A plan's forcing gradient state (D286): what the run's data layer knows
 /// of each data-fed parameter, the plan's `gradient_output`, and the
 /// gradient being taken, if one is.
 #[derive(Default)]
@@ -206,7 +206,7 @@ impl Drop for ForcingAdjointGuard {
 }
 
 /// A forcing product output's box in its parameter's buffer (spec/plan.md
-/// §6.6, D283): the 0-based offset and the extent along each dimension of
+/// §6.6, D286): the 0-based offset and the extent along each dimension of
 /// the declared shape, record axis included.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ForcingBox {
