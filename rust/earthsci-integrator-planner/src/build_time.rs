@@ -20,8 +20,8 @@
 //!
 //! An operator reference is read through its definition: a position of the
 //! body that names a parameter of the definition is a position of what the
-//! reference binds to it. Nothing is expanded, and each definition's
-//! positions are found once.
+//! reference binds to it. Bindings also inherit joins around parameter uses
+//! in the body. Nothing is expanded, and each body is scanned once.
 
 use crate::operator_refs::{for_each_read_string, is_reference};
 use serde_json::{Map, Value};
@@ -56,7 +56,13 @@ pub(crate) enum Kind {
 /// memoized by name.
 pub(crate) struct Positions<'a> {
     operators: BTreeMap<&'a str, &'a Value>,
-    memo: BTreeMap<String, Arc<BTreeSet<Position>>>,
+    memo: BTreeMap<String, Arc<Definition>>,
+}
+
+#[derive(Default)]
+struct Definition {
+    positions: BTreeSet<Position>,
+    gated_params: BTreeSet<String>,
 }
 
 fn strings(v: Option<&Value>) -> impl Iterator<Item = &str> {
@@ -84,28 +90,31 @@ impl<'a> Positions<'a> {
 
     /// The positions of the expression `x`.
     pub(crate) fn of(&mut self, x: &Value) -> BTreeSet<Position> {
-        let mut out = BTreeSet::new();
-        self.walk(x, false, &mut Vec::new(), &mut out);
-        out
+        let mut out = Definition::default();
+        self.walk(x, false, &mut Vec::new(), &BTreeSet::new(), &mut out);
+        out.positions
     }
 
     /// The positions of definition `name`'s body that read its parameters,
     /// each with the parameters it reads.
-    fn of_definition(&mut self, name: &str) -> Arc<BTreeSet<Position>> {
+    fn of_definition(&mut self, name: &str) -> Arc<Definition> {
         if let Some(p) = self.memo.get(name) {
             return p.clone();
         }
         self.memo.insert(name.to_string(), Arc::default());
-        let mut out = BTreeSet::new();
+        let mut out = Definition::default();
         if let Some(d) = self.operators.get(name).copied() {
             let params: BTreeSet<&str> = strings(d.get("params")).collect();
             if let Some(body) = d.get("body") {
-                for mut p in self.of(body) {
-                    p.names.retain(|n| params.contains(n.as_str()));
-                    if !p.names.is_empty() {
-                        out.insert(p);
-                    }
-                }
+                self.walk(body, false, &mut Vec::new(), &params, &mut out);
+                out.positions = out
+                    .positions
+                    .into_iter()
+                    .filter_map(|mut p| {
+                        p.names.retain(|n| params.contains(n.as_str()));
+                        (!p.names.is_empty()).then_some(p)
+                    })
+                    .collect();
             }
         }
         let out = Arc::new(out);
@@ -130,14 +139,20 @@ impl<'a> Positions<'a> {
         x: &Value,
         mut gated: bool,
         bound: &mut Vec<String>,
-        out: &mut BTreeSet<Position>,
+        params: &BTreeSet<&str>,
+        out: &mut Definition,
     ) {
         match x {
-            Value::Array(a) => a.iter().for_each(|v| self.walk(v, gated, bound, out)),
+            Value::String(s) if gated && params.contains(s.as_str()) && !bound.contains(s) => {
+                out.gated_params.insert(s.clone());
+            }
+            Value::Array(a) => a
+                .iter()
+                .for_each(|v| self.walk(v, gated, bound, params, out)),
             Value::Object(m) => {
                 let depth = bound.len();
                 if is_reference(m) {
-                    self.reference(m, gated, bound, out);
+                    self.reference(m, gated, bound, params, out);
                 } else if m.get("op").and_then(Value::as_str) == Some("faq") {
                     bound.extend(strings(m.get("output_idx")).map(str::to_string));
                     if let Some(r) = m.get("ranges").and_then(Value::as_object) {
@@ -151,7 +166,7 @@ impl<'a> Positions<'a> {
                     for c in clauses.into_iter().flatten() {
                         for (k, kind) in [("on", Kind::Key), ("overlap", Kind::Envelope)] {
                             for n in c.get(k).map(|v| Self::reads(v, own)).unwrap_or_default() {
-                                out.insert(Position {
+                                out.positions.insert(Position {
                                     kind,
                                     names: [n].into(),
                                 });
@@ -161,16 +176,23 @@ impl<'a> Positions<'a> {
                 } else if m.get("op").and_then(Value::as_str) == Some("index") {
                     let args = m.get("args").and_then(Value::as_array);
                     for s in args.into_iter().flatten().skip(1) {
-                        out.insert(Position {
+                        out.positions.insert(Position {
                             kind: if gated { Kind::Gated } else { Kind::Subscript },
                             names: Self::reads(s, bound),
                         });
                     }
                 }
+                let no_params = BTreeSet::new();
                 for (k, v) in m {
-                    if k != "join" {
-                        self.walk(v, gated, bound, out);
+                    if k == "join" || (k == "bindings" && is_reference(m)) {
+                        continue;
                     }
+                    // Only expression children can contain parameter uses.
+                    let params = match k.as_str() {
+                        "args" | "lower" | "upper" | "expr" | "filter" | "values" | "key" => params,
+                        _ => &no_params,
+                    };
+                    self.walk(v, gated, bound, params, out);
                 }
                 bound.truncate(depth);
             }
@@ -183,26 +205,40 @@ impl<'a> Positions<'a> {
         &mut self,
         m: &Map<String, Value>,
         gated: bool,
-        bound: &[String],
-        out: &mut BTreeSet<Position>,
+        bound: &mut Vec<String>,
+        params: &BTreeSet<&str>,
+        out: &mut Definition,
     ) {
         let Some(name) = m.get("name").and_then(Value::as_str) else {
             return;
         };
-        for p in self.of_definition(name).iter() {
+        let definition = self.of_definition(name);
+        let Some(bindings) = m.get("bindings").and_then(Value::as_object) else {
+            return;
+        };
+        for p in &definition.positions {
             let names = p
                 .names
                 .iter()
-                .filter_map(|n| m.get("bindings")?.get(n))
+                .filter_map(|n| bindings.get(n))
                 .flat_map(|b| Self::reads(b, bound))
                 .collect();
-            out.insert(Position {
+            out.positions.insert(Position {
                 kind: match p.kind {
                     Kind::Subscript if gated => Kind::Gated,
                     k => k,
                 },
                 names,
             });
+        }
+        for (param, binding) in bindings {
+            self.walk(
+                binding,
+                gated || definition.gated_params.contains(param),
+                bound,
+                params,
+                out,
+            );
         }
     }
 }

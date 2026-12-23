@@ -317,22 +317,39 @@ fn varies(
     v
 }
 
-/// Those of `params` whose definitions in `eqs` read `n`, directly or
-/// through one another.
-fn readers(eqs: &[Equation], params: &BTreeSet<String>, n: &str) -> BTreeSet<String> {
-    let mut out = BTreeSet::new();
+/// Index the definitions of parameter observeds by the names they read.
+fn readers<'a>(eqs: &'a [Equation], params: &BTreeSet<String>) -> BTreeMap<&'a str, Vec<&'a str>> {
+    let mut index = BTreeMap::<&str, Vec<&str>>::new();
+    for e in eqs {
+        if let Some(d) = e.defines.as_deref().filter(|d| params.contains(*d)) {
+            for r in &e.reads {
+                index.entry(r).or_default().push(d);
+            }
+        }
+    }
+    index
+}
+
+/// Protect the parameter observeds that read `n`, directly or through one
+/// another. Share `seen` across envelopes and frontier rounds.
+fn protect_readers<'a>(
+    readers: &BTreeMap<&'a str, Vec<&'a str>>,
+    seen: &mut BTreeSet<&'a str>,
+    n: &'a str,
+    todo: &mut Vec<String>,
+) {
+    if !seen.insert(n) {
+        return;
+    }
     let mut stack = vec![n];
     while let Some(n) = stack.pop() {
-        for e in eqs.iter().filter(|e| e.reads.contains(n)) {
-            let Some(d) = e.defines.as_ref().filter(|d| params.contains(*d)) else {
-                continue;
-            };
-            if out.insert(d.clone()) {
+        for &d in readers.get(n).into_iter().flatten() {
+            if seen.insert(d) {
+                todo.push(d.to_string());
                 stack.push(d);
             }
         }
     }
-    out
 }
 
 /// The observeds `params` of `doc` that it reads outside their own
@@ -375,6 +392,8 @@ pub(crate) fn frontier(
     let mut positions = Positions::new(doc);
     let mut read: Vec<bool> = vec![false; eqs.len()];
     let mut known = BTreeMap::new();
+    let mut by_read = None;
+    let mut readers_seen = BTreeSet::new();
     // What an `ic` equation or a build-time position reaches keeps its
     // definitions.
     let mut protected: BTreeSet<String> = BTreeSet::new();
@@ -436,8 +455,15 @@ pub(crate) fn frontier(
                     continue;
                 }
                 for n in p.names {
-                    if p.kind == Kind::Envelope && computed.contains(n.as_str()) {
-                        todo.extend(readers(&eqs, params, &n));
+                    if p.kind == Kind::Envelope {
+                        if let Some(&envelope) = computed.get(n.as_str()) {
+                            protect_readers(
+                                by_read.get_or_insert_with(|| readers(&eqs, params)),
+                                &mut readers_seen,
+                                envelope,
+                                &mut todo,
+                            );
+                        }
                     }
                     if by_name.contains_key(n.as_str()) {
                         todo.push(n);
@@ -776,6 +802,31 @@ pub fn apply(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn computed_envelopes_share_the_reverse_walk() {
+        let doc = json!({"equations": [
+            {"lhs": "M.area", "rhs": {"op": "+", "args": ["M.src", "M.tgt"]}},
+            {"lhs": "M.weights", "rhs": "M.area"},
+            {"lhs": "M.flux", "rhs": "M.weights"},
+            {"lhs": "M.other", "rhs": "M.flux"}
+        ]});
+        let mut eqs = Vec::new();
+        equations(&doc, &mut vec!["M".to_string()], &mut eqs);
+        let params = ["M.area", "M.weights", "M.other"]
+            .map(str::to_string)
+            .into();
+        let index = readers(&eqs, &params);
+        let mut seen = BTreeSet::new();
+        let mut todo = Vec::new();
+        protect_readers(&index, &mut seen, "M.src", &mut todo);
+        assert_eq!(todo, ["M.area", "M.weights"]);
+        todo.clear();
+        // A later frontier round can discover another envelope with the same readers.
+        protect_readers(&index, &mut seen, "M.tgt", &mut todo);
+        protect_readers(&index, &mut seen, "M.src", &mut todo);
+        assert!(todo.is_empty());
+    }
 
     /// An intermediate of a parameter observed in a derivative document is
     /// refused; one of an observed that is not a parameter observed, and a

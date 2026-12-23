@@ -461,3 +461,33 @@ fn build_time_reads_keep_their_definitions() {
     assert_eq!(runs[0].1.outputs, runs[1].1.outputs);
     assert!(runs[0].1.outputs.len() > 1);
 }
+
+#[test]
+fn build_time_subscript_in_operator_binding() {
+    let mut model = derivatives_fixture("build_time.esm");
+    let v = &mut model["models"]["V"];
+    let rhs = &mut v["equations"][1]["rhs"];
+    let gather = std::mem::replace(&mut rhs["expr"], json!("sample"));
+    rhs["args"] = json!(["sample", "src_key", "tgt_key"]);
+    rhs["join"] = json!([{"on": [["src_key", "tgt_key"]]}]);
+    let body = std::mem::replace(
+        rhs,
+        json!({"op": "apply_operator", "args": [], "name": "gather_sum",
+            "bindings": {"sample": gather, "src_key": "Grid.key_src", "tgt_key": "Grid.key_tgt"}}),
+    );
+    v["operators"]["gather_sum"] = json!({"defines": "gather_sum",
+        "params": ["sample", "src_key", "tgt_key"], "body": body});
+
+    let runs = both(
+        "build_time_binding",
+        &model,
+        &derivatives_fixture("build_time.run.json"),
+    );
+    assert_eq!(runs[0].0, json!(["Grid.rate", "Grid.raw"]));
+    let rhs = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("kept_observeds_runtime/build_time_binding_true/plan/derived/dv.rhs.esm");
+    let (fed, defined) = kept_reads(&rhs);
+    assert_eq!(fed, ["Grid.rate", "Grid.raw"]);
+    assert!(defined.iter().any(|n| n == "Grid.pos"));
+    assert_eq!(runs[0].1.outputs, runs[1].1.outputs);
+}

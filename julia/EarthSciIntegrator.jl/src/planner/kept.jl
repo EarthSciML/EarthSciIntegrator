@@ -238,19 +238,33 @@ function _build_varies(m::PlanModel, by_name, n::String, memo::Dict{String, Bool
     end
 end
 
-"""Add to `out` those of `params` whose definitions in `eqs` read `n`, directly or through one another."""
-function _param_readers!(out, eqs, params, n::String)
-    seen = Set{String}()
+"""Index the definitions of parameter observeds by the names they read."""
+function _param_reader_index(eqs, params)
+    index = Dict{String, Vector{String}}()
+    for e in eqs
+        (e.defines !== nothing && e.defines in params) || continue
+        for r in e.reads
+            push!(get!(Vector{String}, index, r), e.defines)
+        end
+    end
+    return index
+end
+
+"""Add the readers of `n` to `out`, sharing `seen` across envelopes and frontier rounds."""
+function _param_readers!(out, by_read, seen, n::String)
+    n in seen && return out
+    push!(seen, n)
     stack = [n]
     while !isempty(stack)
         n = pop!(stack)
-        for e in eqs
-            (e.defines !== nothing && e.defines in params && n in e.reads && !(e.defines in seen)) || continue
-            push!(seen, e.defines)
-            push!(stack, e.defines)
+        for d in get(by_read, n, ())
+            d in seen && continue
+            push!(seen, d)
+            push!(out, d)
+            push!(stack, d)
         end
     end
-    return union!(out, seen)
+    return out
 end
 
 """
@@ -289,6 +303,8 @@ function kept_frontier(m::PlanModel, doc, params::Set{String})
     positions = BuildTimePositions(doc)
     done = falses(length(eqs))
     known = Dict{String, Bool}()
+    by_read = nothing
+    readers_seen = Set{String}()
     # What an `ic` equation or a build-time position reaches keeps its
     # definitions.
     protected = reach!(Set{String}(), (s for e in eqs if e.is_ic for s in e.reads))
@@ -316,7 +332,11 @@ function kept_frontier(m::PlanModel, doc, params::Set{String})
                 kind === :gated && any(n -> _build_varies(m, by_name, n, known), names) && continue
                 union!(seeds, (n for n in names if haskey(by_name, n)))
                 kind === :envelope || continue
-                foreach(n -> n in computed && _param_readers!(seeds, eqs, params, n), names)
+                for n in names
+                    n in computed || continue
+                    by_read === nothing && (by_read = _param_reader_index(eqs, params))
+                    _param_readers!(seeds, by_read, readers_seen, n)
+                end
             end
         end
         setdiff!(seeds, protected)
