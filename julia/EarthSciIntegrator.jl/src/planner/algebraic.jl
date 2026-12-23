@@ -1540,6 +1540,92 @@ function parameter_product(src; parameters = nothing)
 end
 
 """
+The data-fed parameters a `forcing:` entry of `adjoint.wrt` matches (§6.6,
+§7.6, D283), in code-point order: the used ones, those of the plan's
+`forcing`.
+"""
+function wrt_forcing_list(ctx)
+    haskey(ctx.config, "adjoint") || return String[]
+    fed = used_forcing(ctx.model)
+    out = Set{String}()
+    for w in ctx.config["adjoint"]["wrt"]
+        startswith(String(w), "forcing:") || continue
+        pat = String(w)[(length("forcing:") + 1):end]
+        union!(out, [p for p in fed if glob_match(pat, p)])
+    end
+    return sort!(collect(out))
+end
+
+"""
+    check_forcing_readers(ctx, forcing)
+
+spec/plan.md §7.6, spec/run-config.md §8 rule 11 (D283): refuses a data-fed
+parameter of `forcing` (a `forcing:` entry's match) that a reader without a
+forcing product reads, as the author's schedule or equations call for it:
+an `ic` equation, an algebraic operator's residual (a `solve` node's), or an
+operator's held-values document (held inputs of the author's splitting,
+§5.4.1). The optimization passes that move a reader into another document
+(kept, handed) do not run with `adjoint`, so they never decide this. The
+pointer is the first `wrt` entry that matches the parameter.
+"""
+function check_forcing_readers(ctx, forcing)
+    isempty(forcing) && return nothing
+    m = ctx.model
+    readers = Tuple{String, String}[]
+    ic = ic_read_names(m.flat)
+    for f in forcing
+        f in ic && push!(readers, (f, "an ic equation"))
+    end
+    for name in sort!(collect(keys(ctx.ops)))
+        op = ctx.ops[name]
+        is_algebraic(op) || continue
+        for f in forcing_among(m, op.reads)
+            f in forcing && push!(readers, (f, "the residual of algebraic operator $name"))
+        end
+    end
+    for name in sort!(collect(keys(ctx.held)))
+        reads = Set(observed_closure(m, ctx.held[name]))
+        for f in forcing
+            f in reads && push!(readers, (f, "the held inputs of operator $name"))
+        end
+    end
+    isempty(readers) && return nothing
+    param, reader = minimum(readers)
+    ws = ctx.config["adjoint"]["wrt"]
+    i = findfirst(w -> startswith(String(w), "forcing:") && glob_match(String(w)[(length("forcing:") + 1):end], param), ws)
+    at = i === nothing ? "/adjoint/wrt" : jptr("/adjoint/wrt", i - 1)
+    return refuse(
+        "unsupported_forcing_adjoint", at,
+        "$param is read by $reader, which has no forcing product: its gradient is not implemented (spec/adjoint.md §6.3)"
+    )
+end
+
+"""
+    forcing_products!(b, ctx, op, forcing)
+
+§6.6 (D283): a right-hand-side operator's `vjp_forcing` document, the `vjp`
+product on EarthSciASTDiff's forcing axis of its right-hand-side document,
+the axis the matched data-fed parameters `forcing` (code-point order) it
+reads, added to its products.
+"""
+function forcing_products!(b, ctx, op, forcing)
+    (is_algebraic(op) || isempty(forcing)) && return nothing
+    docs, ios = haskey(b.products, op.name) ? b.products[op.name] : (Tuple{String, Any}[], Dict{String, Any}())
+    any(d -> first(d) == "vjp_forcing", docs) && return nothing
+    src = artifacts!(b, ctx, op).rhs
+    doc, io = EarthSciASTDiff.vjp_document(diff_flat(src.flat); wrt = :forcing, forcing, data_sources = src.file.data_sources)
+    drop_ic!(doc["models"])
+    default_states!(doc["models"])
+    push!(docs, ("vjp_forcing", DerivedDocument(doc)))
+    ios["vjp_forcing"] = Dict{String, Any}(
+        "lam" => Dict{String, Any}(String(k) => String(v) for (k, v) in io.lam),
+        "vjp" => Dict{String, Any}(String(k) => String(v) for (k, v) in io.vjp),
+    )
+    b.products[op.name] = (docs, ios)
+    return nothing
+end
+
+"""
 Whether the run config's `adjoint.wrt` names a parameter: an entry with the
 prefix `params:` or `fields:` (§6.6, M4).
 """
@@ -1563,7 +1649,7 @@ its right-hand-side document, added to its parameter products:
 Each entry's io: `mu` and `w`, one object per stage pair (each state, or `t`,
 to its input), and `hvp`, each column of the second axis to its output.
 """
-function second_order_documents!(b, ctx, op, stages::Int, timed::Bool, wrt_params)
+function second_order_documents!(b, ctx, op, stages::Int, timed::Bool, wrt_params, forcing = String[])
     haskey(ctx.config, "adjoint") || return nothing
     docs, ios = haskey(b.products, op.name) ? b.products[op.name] : (Tuple{String, Any}[], Dict{String, Any}())
     src = artifacts!(b, ctx, op).rhs
@@ -1571,9 +1657,11 @@ function second_order_documents!(b, ctx, op, stages::Int, timed::Bool, wrt_param
     want = Tuple{String, Tuple{Symbol, Symbol}, Int}[]
     op.structure["linear_in_u"] || push!(want, ("hess_u", (:states, :states), stages))
     wp && push!(want, ("hess_p", (:states, :parameters), stages))
+    isempty(forcing) || push!(want, ("hess_forcing", (:states, :forcing), stages))
     if timed
         push!(want, ("ft_vjp_u", (:time, :states), 1))
         wp && push!(want, ("ft_vjp_p", (:time, :parameters), 1))
+        isempty(forcing) || push!(want, ("ft_vjp_forcing", (:time, :forcing), 1))
     end
     sd(x) = Dict{String, Any}(String(k) => String(v) for (k, v) in x)
     for (kind, wrt, n) in want
@@ -1581,7 +1669,8 @@ function second_order_documents!(b, ctx, op, stages::Int, timed::Bool, wrt_param
         doc, io = try
             EarthSciASTDiff.hvp_document(
                 diff_flat(src.flat); stages = n, wrt, data_sources = src.file.data_sources,
-                parameters = wrt[2] === :parameters ? wrt_params : nothing
+                parameters = wrt[2] === :parameters ? wrt_params : nothing,
+                forcing = wrt[2] === :forcing ? forcing : nothing
             )
         catch e
             e isa PlannerRefusal && rethrow()

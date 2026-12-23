@@ -173,6 +173,9 @@ pub struct Planned {
     pub precision: Value,
     /// §7.6: present exactly when the run config has `adjoint`.
     pub checkpoint_schedule: Option<Value>,
+    /// `gradient_output` (§7.6, D283), when the run config has
+    /// `adjoint.output`.
+    pub gradient_output: Option<Value>,
     /// §7.7.
     pub inputs: Value,
     /// §5.5.4: each leaf's reference step, by node id.
@@ -1254,6 +1257,7 @@ fn plan_read(
     let given_algs = given_algs(&root);
     let precision = settings::precision(&rc, &info, &ops, &root, &given_algs)?;
     let checkpoint_schedule = settings::checkpoint(&rc, &info, &root)?;
+    let gradient_output = crate::output::gradient_output(&rc, &info)?;
 
     // Pass 5: stiffness, rules 1–3, then rule 4.
     let reference_steps = schedule::reference_steps(&root, &rc, &info, interval)?;
@@ -1406,6 +1410,7 @@ fn plan_read(
         partition,
         precision,
         checkpoint_schedule,
+        gradient_output,
         inputs,
         reference_steps,
         stiffness,
@@ -1443,6 +1448,13 @@ fn plan_read(
     }
 
     // Pass 6: the derived documents.
+    // §7.6 (D283): the data-fed parameters a `forcing:` entry matches, and
+    // the refusal of a reader the author's schedule or equations call for
+    // that has no forcing product.
+    let wrt_forcing = settings::wrt_forcing_list(&planned.run_config, &planned.model);
+    if !wrt_forcing.is_empty() {
+        forcing_readers(&planned, &wrt_forcing)?;
+    }
     // §6.6 (M4): a right-hand-side operator's parameter product, when the
     // run config's `adjoint.wrt` names a parameter.
     let wp = wrt_names_parameters(&planned.run_config);
@@ -1471,6 +1483,40 @@ fn plan_read(
             ios.insert("vjp".into(), io);
             planned.products.insert(name.clone(), ios);
         }
+    }
+    // §6.6 (D283): a right-hand-side operator's forcing product, when a
+    // `forcing:` entry matches a data-fed parameter it reads.
+    let op_forcing = |name: &str| -> Vec<String> {
+        planned.operators[name]
+            .forcing
+            .iter()
+            .filter(|f| wrt_forcing.binary_search(f).is_ok())
+            .cloned()
+            .collect()
+    };
+    for (name, doc) in &rhs_docs {
+        if planned.operators[name].is_algebraic() {
+            continue;
+        }
+        let forcing = op_forcing(name);
+        if forcing.is_empty() {
+            continue;
+        }
+        let view = astdiff::FlatView::of_document(doc.clone())
+            .map_err(|m| internal(format!("operator {name}: {m}")))?;
+        let sv = view.sysview().map_err(|e| {
+            internal(format!("operator {name}: {}", astdiff::astdiff_message(e)))
+        })?;
+        let (d, io) = derived::forcing_product(&sv, &forcing)?;
+        frozen_docs
+            .entry(name.clone())
+            .or_default()
+            .push(("vjp_forcing", derived::to_bytes(&d)));
+        planned
+            .products
+            .entry(name.clone())
+            .or_default()
+            .insert("vjp_forcing".into(), io);
     }
     // §6.6 (M4): the second-order products of an operator a Rosenbrock leaf
     // advances, when the run config has `adjoint`.
@@ -1504,6 +1550,14 @@ fn plan_read(
                     stages,
                 ));
             }
+            let forcing = op_forcing(&name);
+            if !forcing.is_empty() {
+                want.push((
+                    "hess_forcing",
+                    (earthsci_astdiff::Wrt::States, earthsci_astdiff::Wrt::Forcing),
+                    stages,
+                ));
+            }
             if time_docs.contains_key(&name) {
                 want.push((
                     "ft_vjp_u",
@@ -1520,6 +1574,13 @@ fn plan_read(
                         1,
                     ));
                 }
+                if !forcing.is_empty() {
+                    want.push((
+                        "ft_vjp_forcing",
+                        (earthsci_astdiff::Wrt::Time, earthsci_astdiff::Wrt::Forcing),
+                        1,
+                    ));
+                }
             }
             for (kind, wrt, n) in want {
                 let failed = |m: String| {
@@ -1530,7 +1591,10 @@ fn plan_read(
                     )
                 };
                 let (d, io) =
-                    derived::hvp_product(doc, wrt, n, Some(&wrt_params)).map_err(failed)?;
+                    derived::hvp_product(doc, wrt, n, Some(&wrt_params), {
+                        (wrt.1 == earthsci_astdiff::Wrt::Forcing).then_some(forcing.as_slice())
+                    })
+                    .map_err(failed)?;
                 frozen_docs
                     .entry(name.clone())
                     .or_default()
@@ -2795,6 +2859,9 @@ impl Planned {
         if let Some(c) = &self.checkpoint_schedule {
             out.insert("checkpoint_schedule".into(), c.clone());
         }
+        if let Some(g) = &self.gradient_output {
+            out.insert("gradient_output".into(), g.clone());
+        }
         if let Some(kept) = &self.kept {
             out.insert("kept".into(), json!(kept));
         }
@@ -3163,4 +3230,60 @@ fn remove_stale_derived(
         }
     }
     Ok(())
+}
+
+/// §7.6, spec/run-config.md §8 rule 11 (D283): refuses a data-fed parameter
+/// `forcing` (a `forcing:` entry's match) that a reader without a forcing
+/// product reads, as the author's schedule or equations call for it: an
+/// `ic` equation, an algebraic operator's residual (a `solve` node's), or
+/// an operator's held-values document (held inputs of the author's
+/// splitting, §5.4.1). The optimization passes that move a reader into
+/// another document (kept, handed) do not run with `adjoint`, so they
+/// never decide this. The pointer is the first `wrt` entry that matches
+/// the parameter.
+fn forcing_readers(planned: &Planned, forcing: &[String]) -> Result<()> {
+    let info = &planned.model;
+    let mut readers: Vec<(String, String)> = Vec::new();
+    let ic = crate::model::ic_reads(&info.flat);
+    for f in forcing {
+        if ic.contains(f) {
+            readers.push((f.clone(), "an ic equation".into()));
+        }
+    }
+    for (name, op) in &planned.operators {
+        if op.is_algebraic() {
+            for f in op.forcing.iter().filter(|f| forcing.binary_search(f).is_ok()) {
+                readers.push((f.clone(), format!("the residual of algebraic operator {name}")));
+            }
+        }
+    }
+    for (name, held) in &planned.held {
+        let reads = crate::model::reads_through(&info.flat, &[], held);
+        for f in forcing.iter().filter(|f| reads.contains(*f)) {
+            readers.push((f.clone(), format!("the held inputs of operator {name}")));
+        }
+    }
+    let Some((param, reader)) = readers.into_iter().min() else {
+        return Ok(());
+    };
+    let at = planned
+        .run_config
+        .at("/adjoint/wrt")
+        .and_then(Value::as_array)
+        .and_then(|ws| {
+            ws.iter().position(|w| {
+                w.as_str()
+                    .and_then(|w| w.strip_prefix("forcing:"))
+                    .is_some_and(|p| settings::glob(p, &param))
+            })
+        })
+        .map(|i| format!("/adjoint/wrt/{i}"))
+        .unwrap_or_else(|| "/adjoint/wrt".into());
+    Err(refuse(
+        codes::UNSUPPORTED_FORCING_ADJOINT,
+        at,
+        format!(
+            "{param} is read by {reader}, which has no forcing product: its gradient is not implemented (spec/adjoint.md §6.3)"
+        ),
+    ))
 }

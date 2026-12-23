@@ -1339,6 +1339,11 @@ function derived_and_validation(b::DiffBackend, ctx, schedule = nothing; validat
         union!(split_jac, intersect(split_only, implicit_fast))
     end
     wrt_params = wrt_parameter_list(ctx, root)
+    # §7.6 (D283): the data-fed parameters a `forcing:` entry matches, and the
+    # refusal of a reader without a forcing product.
+    wrt_forcing = wrt_forcing_list(ctx)
+    check_forcing_readers(ctx, wrt_forcing)
+    op_forcing(op) = [f for f in operator_forcing_reads(m, op, get(ctx.held, op.name, nothing)) if insorted(f, wrt_forcing)]
     derived = Dict{String, Any}()
     for o in names
         op = ctx.ops[o]
@@ -1367,8 +1372,10 @@ function derived_and_validation(b::DiffBackend, ctx, schedule = nothing; validat
         end
         is_algebraic(op) && append!(docs, frozen_documents!(b, ctx, op))
         product_documents!(b, ctx, op, wrt_params)
+        # §6.6 (D283): the forcing product.
+        is_algebraic(op) || forcing_products!(b, ctx, op, op_forcing(op))
         # §6.6 (M4): the second-order products of an operator a Rosenbrock leaf advances.
-        is_algebraic(op) || !haskey(rstages, o) || second_order_documents!(b, ctx, op, rstages[o], o in timed, wrt_params)
+        is_algebraic(op) || !haskey(rstages, o) || second_order_documents!(b, ctx, op, rstages[o], o in timed, wrt_params, op_forcing(op))
         haskey(b.products, o) && append!(docs, first(b.products[o]))
         for (kind, d) in docs
             # SHA's `sha256(::String)` re-hashes the whole string for every

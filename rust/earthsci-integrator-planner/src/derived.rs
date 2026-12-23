@@ -755,13 +755,29 @@ pub fn jacobian_document(sv: &SysView, entries: &[JacEntry]) -> Result<Value> {
 /// same document: the reverse sweep through the observed graph, with use
 /// nodes for operator references.
 pub fn parameter_product(sv: &SysView) -> Result<(Value, Value)> {
+    product(sv, earthsci_astdiff::Wrt::Parameters, None)
+}
+
+/// §6.6 (D283): EarthSciASTDiff's `vjp` product on the forcing axis of the
+/// view `sv` of a right-hand-side document, the axis the data-fed
+/// parameters `forcing` (code-point order), written as
+/// [`parameter_product`] writes its document.
+pub fn forcing_product(sv: &SysView, forcing: &[String]) -> Result<(Value, Value)> {
+    product(sv, earthsci_astdiff::Wrt::Forcing, Some(forcing))
+}
+
+fn product(
+    sv: &SysView,
+    wrt: earthsci_astdiff::Wrt,
+    forcing: Option<&[String]>,
+) -> Result<(Value, Value)> {
     let msg =
         |e: earthsci_astdiff::BandError| PlanError::Internal(format!("vjp_document: {}", e.0));
-    let (mut doc, io) = earthsci_astdiff::vjp_document_view(
-        sv,
-        earthsci_astdiff::Wrt::Parameters,
-        &earthsci_astdiff::ProductOptions::default(),
-    )
+    let opts = earthsci_astdiff::ProductOptions {
+        forcing,
+        ..Default::default()
+    };
+    let (mut doc, io) = earthsci_astdiff::vjp_document_view(sv, wrt, &opts)
     .map_err(msg)?;
     let Some(Value::Object(models)) = doc.get_mut("models") else {
         return Err(PlanError::Internal("vjp_document wrote no models".into()));
@@ -784,6 +800,7 @@ pub fn hvp_product(
     wrt: (earthsci_astdiff::Wrt, earthsci_astdiff::Wrt),
     stages: usize,
     parameters: Option<&[String]>,
+    forcing: Option<&[String]>,
 ) -> std::result::Result<(Value, Value), String> {
     let view = crate::astdiff::FlatView::of_document(doc.clone())?;
     let sv = view.sysview().map_err(|e| e.0)?;
@@ -802,7 +819,10 @@ pub fn hvp_product(
         wrt,
         stages,
         earthsci_astdiff::HvpForm::Contract,
-        &earthsci_astdiff::ProductOptions::default(),
+        &earthsci_astdiff::ProductOptions {
+            forcing,
+            ..Default::default()
+        },
     )
     .map_err(|e| e.0)?;
     let Some(Value::Object(models)) = out.get_mut("models") else {

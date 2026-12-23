@@ -42,6 +42,8 @@ const CASES: &[(&str, &str)] = &[
     ("toy_robertson", "adjoint_rodas4"),
     ("field_source", "auto"),
     ("reseact_mini", "adjoint_fields"),
+    ("reseact_mini", "adjoint_forcing"),
+    ("reseact_mini", "adjoint_forcing_rosenbrock"),
     ("reseact_mini", "adjoint_params"),
     ("reseact_mini", "adjoint_rosenbrock"),
     ("reseact_mini", "cell"),

@@ -434,7 +434,7 @@ pub fn precision(
 }
 
 /// `*` matches any characters, dots included; everything else literally.
-fn glob(pattern: &str, name: &str) -> bool {
+pub(crate) fn glob(pattern: &str, name: &str) -> bool {
     let parts: Vec<&str> = pattern.split('*').collect();
     if parts.len() == 1 {
         return pattern == name;
@@ -515,6 +515,25 @@ pub fn wrt_parameter_list(rc: &RunConfig, info: &ModelInfo, root: &Node) -> Vec<
         }
     }
     out.retain(|p| !bound.contains(p));
+    out.into_iter().collect()
+}
+
+/// The data-fed parameters a `forcing:` entry of `adjoint.wrt` matches
+/// (§6.6, §7.6, D283), in code-point order: the used ones, those of the
+/// plan's `forcing`.
+pub fn wrt_forcing_list(rc: &RunConfig, info: &ModelInfo) -> Vec<String> {
+    let mut out = std::collections::BTreeSet::new();
+    for w in rc
+        .at("/adjoint/wrt")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+    {
+        if let Some(p) = w.strip_prefix("forcing:") {
+            out.extend(info.used.iter().filter(|k| glob(p, k)).cloned());
+        }
+    }
     out.into_iter().collect()
 }
 
