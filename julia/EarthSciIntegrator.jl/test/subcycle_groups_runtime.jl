@@ -669,6 +669,10 @@ end
     cps.progs[shifted.pool] = nothing
     task_local_storage(:esi_group_cells, SG.GroupCells(cps, reshape(Int32[2], 1, 1))) do
         @test SG.switching_cells(sw) === nothing
+        reason = SG.group_refusal(g)
+        empty!(cps.reported)
+        @test SG.group_refusal(g) == reason
+        @test isempty(cps.reported)
         @test SG.evaluate_kind(copy, op, :rhs, u, p, 0.0) == full
     end
 

@@ -606,8 +606,7 @@ struct GroupCells
     # task at a time, so it reads this without the shared lock, which groups
     # on threads (D239) would otherwise take at every evaluation.
     memo::IdDict{Any, Union{Nothing, GroupCellProgram}}
-    # Why a program evaluated over the whole domain was refused at the group's
-    # cell, once reported; by program, as `memo`.
+    # Reasons for whole-domain evaluation, by program as in `memo`.
     reported::IdDict{Any, String}
     # How the group samples each held-input set (`group_held`).
     held::IdDict{HeldInputs, Union{Nothing, GroupHeld}}
@@ -692,8 +691,8 @@ function group_refusal(d::PlanDocument)
         refused, why, !seen
     end
     first_time && @warn "$name is evaluated over the whole domain in every group of a subcycle over $(join(cps.sets, ", ")): $reason"
-    # Without a refusal the program may still get one, at its first evaluation at cells.
-    refused && (reported[d.pool] = reason)
+    # A generic reason is stable only once the cell program has been built.
+    (refused || get(gc.memo, d.pool, nothing) !== nothing) && (reported[d.pool] = reason)
     return reason
 end
 
