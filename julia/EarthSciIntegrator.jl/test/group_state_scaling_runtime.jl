@@ -183,9 +183,11 @@ function _gss_held_bytes_per_trial(n, reads)
             box["variables"]["x"]["default"] = 1.0
             tendency = Dict("op" => "*", "args" => [at("x", "i"), tendency])
         elseif reads in (:operator, :mixed_operator)
-            box["operators"] = Dict("twice" => Dict(
-                "params" => ["s"], "body" => Dict("op" => "*", "args" => Any[2.0, "s"])
-            ))
+            box["operators"] = Dict(
+                "twice" => Dict(
+                    "params" => ["s"], "body" => Dict("op" => "*", "args" => Any[2.0, "s"])
+                )
+            )
             arg = mixed ? own : fixed
             call = Dict(
                 "op" => "apply_operator", "args" => [], "name" => "twice", "bindings" => Dict("s" => arg)

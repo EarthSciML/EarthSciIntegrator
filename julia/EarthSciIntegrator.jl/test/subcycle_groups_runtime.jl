@@ -246,10 +246,12 @@ end
     z["equations"][1]["rhs"] = Dict(
         "op" => "faq", "args" => [], "output_idx" => ["i", "j"],
         "ranges" => Dict("i" => Dict("from" => "cell"), "j" => Dict("from" => "bin")),
-        "expr" => Dict("op" => "-", "args" => [
-            Dict("op" => "index", "args" => ["Z.h", "i"]),
-            Dict("op" => "index", "args" => Any["Z.h", 1]),
-        ])
+        "expr" => Dict(
+            "op" => "-", "args" => [
+                Dict("op" => "index", "args" => ["Z.h", "i"]),
+                Dict("op" => "index", "args" => Any["Z.h", 1]),
+            ]
+        )
     )
     md = SG.build_plan_document("mixed.esm", "reader", (0.0, 1.0); builds = SG.PassBuilds(), json = JSON.json(mixed))
     mh = SG.HeldInputs(["Z.h"], F, nothing, SG.EpochSetRef(), nothing, nothing)

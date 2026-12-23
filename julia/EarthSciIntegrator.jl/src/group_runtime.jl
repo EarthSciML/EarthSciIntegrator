@@ -896,8 +896,10 @@ function held_read_positions(d, names, slots, sets, F)
                 axes = findall(b -> first(b) != last(b), region)
             end
             length(e.output_idx) == length(axes) || return visit(e)
-            all(aligned_range(e.ranges, idx, target.sets[axis], region === nothing ? nothing : region[axis])
-                for (idx, axis) in zip(e.output_idx, axes)) || return visit(e)
+            all(
+                aligned_range(e.ranges, idx, target.sets[axis], region === nothing ? nothing : region[axis])
+                    for (idx, axis) in zip(e.output_idx, axes)
+            ) || return visit(e)
             plain(e) || return false
             indices = e.output_idx
             if length(axes) != length(target.sets)
@@ -918,8 +920,10 @@ function held_read_positions(d, names, slots, sets, F)
             # position. Equal bounds put the loop index at the output cell.
             for (region, value) in zip(e.regions, e.values)
                 aligned = length(region) == length(target.storage) &&
-                    all(first(r) == 1 && length(b) == 2 && all(x -> x isa Int && x in r, b)
-                        for (b, r) in zip(region, target.storage))
+                    all(
+                    first(r) == 1 && length(b) == 2 && all(x -> x isa Int && x in r, b)
+                        for (b, r) in zip(region, target.storage)
+                )
                 (aligned ? visit_output(value, target, region) : visit(value)) || return false
             end
             return true
