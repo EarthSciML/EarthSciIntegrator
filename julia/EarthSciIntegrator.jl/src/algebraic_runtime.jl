@@ -2104,8 +2104,9 @@ struct SolveRecord <: TapeRecord
     iterations::Int
     recover::Vector{String}
     active::Dict{String, NTuple{3, Vector{Int}}}
-    # A relax method's `last_pass` observeds (D221): each target's observed,
-    # all its elements, in the targets' code-point order.
+    # A relax method's `last_pass` observeds (D221): each target's observed at
+    # the elements the node sets (in a subcycle's group the group's, else
+    # all), in the targets' code-point order.
     last_pass::Vector{Float64}
 end
 SolveRecord(path, t, dt, z, iterations, recover, active) =
@@ -2196,7 +2197,9 @@ function advance!(run::Run, ctx::ExecCtx, node::SolveNode, u, ta::Float64, tb::F
             run_solve(node.ops, info, u, p, ta, node.method, warm, init, run.prob.pnames; id = node.id, cells = node.cells)
         end
         o.ok || throw(RunFailure("SolveFailure", "solve node $(node.id) ($path) did not converge at t = $ta"))
-        lp = reduce(vcat, o.last_pass; init = Float64[])
+        # Each target's values at the elements the node writes (spec/tape.md
+        # §2), a subcycle's group's only.
+        lp = Float64[v[e] for ((_, pairs), v) in zip(node.last_pass, o.last_pass) for (e, _) in pairs]
         push!(mode.tape, SolveRecord(path, ta, tb - ta, o.z, o.iterations, o.recover, active_sets(info, o), lp))
         out[info.dofs] = o.z
         _write_last_pass!(out, node, lp, path)
@@ -2219,16 +2222,13 @@ function advance!(run::Run, ctx::ExecCtx, node::SolveNode, u, ta::Float64, tb::F
     return out
 end
 
-"""D221: each `last_pass` target of `node` from its observed's values `lp` (the targets' observeds concatenated)."""
+"""D221: each `last_pass` target of `node` from its observed's values `lp`, one per element the node writes, target after target."""
 function _write_last_pass!(out, node::SolveNode, lp, path)
-    off = 0
-    for (n, pairs) in node.last_pass
-        off + n <= length(lp) ||
-            throw(RunFailure("SolveFailure", "solve node $(node.id) ($path): the relax last_pass values are shorter than its targets"))
-        for (e, j) in pairs
-            out[j] = lp[off + e]
-        end
-        off += n
+    sum(length(pairs) for (_, pairs) in node.last_pass; init = 0) == length(lp) ||
+        throw(RunFailure("SolveFailure", "solve node $(node.id) ($path): the relax last_pass values are not one per element of its targets"))
+    k = 0
+    for (_, pairs) in node.last_pass, (_, j) in pairs
+        out[j] = lp[k += 1]
     end
     return out
 end

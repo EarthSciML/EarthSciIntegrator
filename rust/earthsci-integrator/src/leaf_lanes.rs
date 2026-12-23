@@ -54,7 +54,7 @@ pub(crate) struct LaneLeaf<'a, T: Scalar> {
     /// The parameters: the run's own vector, borrowed, so that the
     /// documents find their forcing sets by its parameter scope (D260).
     p: std::borrow::Cow<'a, [f64]>,
-    pbuf: Vec<f64>,
+    pbuf: crate::planned::BoundParams,
     args: CallArgs,
     t0: f64,
     t1: f64,
@@ -180,11 +180,7 @@ impl<'a, T: Scalar> LaneLeaf<'a, T> {
             held: std::mem::take(&mut persist.held),
             pending: Vec::new(),
         });
-        let pbuf = if leaf.binds.is_empty() {
-            Vec::new()
-        } else {
-            p.to_vec()
-        };
+        let pbuf = leaf.bound_params(&p);
         let delta = t1 - t0;
         let mut lane = LaneLeaf {
             leaf,
