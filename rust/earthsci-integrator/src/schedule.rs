@@ -294,27 +294,24 @@ impl<'a> std::ops::Deref for ActiveGroupLocate<'a> {
 }
 
 impl ActiveGroupLocate<'_> {
-    /// Include each read in the regime and its matching switching functions.
+    /// Only regimes are pinned for readers. Switching functions stay at the group's cells.
     fn include_reads(&mut self, name: &str, reads: Option<&[usize]>) {
         let Some(k) = self.locate.located.iter().position(|n| n == name) else {
             return;
         };
         let Some(held) = &mut self.held else { return };
         let h = Arc::make_mut(held);
-        let n = self.locate.located.len();
-        for (m, es) in h.elements.iter_mut().enumerate() {
-            let owner = if m < n { m } else { self.locate.of[m - n] };
-            if owner != k || es.len() == h.sizes[m] {
-                continue;
+        let es = &mut h.elements[k];
+        if es.len() == h.sizes[k] {
+            return;
+        }
+        match reads {
+            Some(r) if r.iter().all(|&e| e < h.sizes[k]) => {
+                es.extend_from_slice(r);
+                es.sort_unstable();
+                es.dedup();
             }
-            match reads {
-                Some(r) if h.sizes[m] == h.sizes[k] && r.iter().all(|&e| e < h.sizes[m]) => {
-                    es.extend_from_slice(r);
-                    es.sort_unstable();
-                    es.dedup();
-                }
-                _ => *es = (0..h.sizes[m]).collect(),
-            }
+            _ => *es = (0..h.sizes[k]).collect(),
         }
     }
 

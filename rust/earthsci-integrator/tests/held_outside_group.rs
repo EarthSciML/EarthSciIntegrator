@@ -51,7 +51,8 @@ fn inputs(
     let model = json!({
         "esm": "1.3.0",
         "metadata": {"name": "held_outside_group"},
-        "index_sets": {"cell": {"kind": "interval", "size": c.len()}},
+        "index_sets": {"cell": {"kind": "interval", "size": c.len()},
+            "level": {"kind": "interval", "size": 2}},
         "models": {"Box": {"variables": variables, "equations": equations}},
         "solver": {"time_span": {"start": 0, "end": 2}}
     });
@@ -288,6 +289,30 @@ fn a_leaf_holds_its_inputs_at_every_element_it_reads() {
     assert!(profile::domain_copies()
         .iter()
         .all(|(w, ..)| !w.starts_with("switching")));
+
+    // Reducing over levels gives one regime but two switching values per
+    // cell. Reading the next regime must not copy every cell's switches.
+    for n in [4, 8] {
+        let case = format!("reduced{n}");
+        let above = json!({"op": ">", "args": [{"op": "+", "args": [ix("c", here()), "t"]}, "j"]});
+        let reduced = json!({"op": "faq", "args": [], "output_idx": ["i"], "reduce": "+",
+            "ranges": {"i": {"from": "cell"}, "j": {"from": "level"}},
+            "expr": {"op": "ifelse", "args": [above, 1, 0]}});
+        let dir = inputs(
+            &case,
+            of(next(n)),
+            &[("on", json!(["cell"]), reduced)],
+            &vec![1.5; n],
+            trials.clone(),
+        );
+        let samples = group_samples(&load(&case, &dir, &[]));
+        assert_scope(&case, &samples["switching_values"], true);
+        let copies = profile::domain_copies();
+        assert!(
+            copies.iter().all(|(w, ..)| !w.starts_with("switching")),
+            "{case}: {copies:?}"
+        );
+    }
 
     // The leaf reads its own on[i]. Only the producer reads a neighboring
     // state, so both producer documents fall back to whole-domain evaluation.
