@@ -158,11 +158,11 @@ parameters the document's buffer is filled from `x` through `F.tolf` and no
 frozen-layout state is built ([`evaluate`](@ref)'s `model_to_layout`), so an
 evaluation at a group's cells moves only those cells' elements.
 """
-function evaluate_frozen(f, F::FrozenDocs, x, p, t, fs = nothing; at_cells = true, document = F.observeds)
+function evaluate_frozen(f, F::FrozenDocs, x, p, t, fs = nothing; at_cells = true, cell_program = nothing, document = F.observeds)
     if eltype(x) === Float64 && eltype(p) === Float64
         length(x) == length(F.tolf) ||
             throw(DimensionMismatch("the model state has $(length(x)) values for $(length(F.tolf)) model DOFs"))
-        return evaluate(f, document, x, p, t, fs; model_to_layout = F.tolf, at_cells)
+        return evaluate(f, document, x, p, t, fs; model_to_layout = F.tolf, at_cells, cell_program)
     end
     return evaluate(f, document, frozen_state_vector(F, x), p, t, fs; at_cells)
 end
