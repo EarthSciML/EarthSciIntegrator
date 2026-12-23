@@ -55,16 +55,18 @@ fn run(case: &str, by: Value, reuse: bool, threads: usize) -> (Vec<u64>, (u64, u
     });
     let bx = &mut model["models"]["Box"];
     let leaf = &mut config["schedule"]["sequence"][0]["subcycle"];
-    if case == "two fields" {
-        bx["variables"]["x"]["default"] = json!([1.0]);
-        bx["variables"]["c"]["default"] = json!([0.5]);
+    if case.starts_with("two fields") {
         bx["variables"]["extra"] = json!({"type": "unknown", "shape": ["cell"]});
         bx["equations"].as_array_mut().unwrap().push(json!({
-            "lhs": "extra", "rhs": faq(json!("h"))
+            "lhs": "extra", "rhs": faq(if by == 0 { json!("h") } else { json!(1) })
         }));
         bx["equations"][0]["rhs"]["expr"]["args"][1] =
             json!({"op": "+", "args": [ix("k"), ix("extra")]});
-        model["index_sets"]["cell"]["size"] = json!(1);
+        if case == "two fields, one cell" {
+            bx["variables"]["x"]["default"] = json!([1.0]);
+            bx["variables"]["c"]["default"] = json!([0.5]);
+            model["index_sets"]["cell"]["size"] = json!(1);
+        }
         leaf["freeze"] = json!(["Box.k", "Box.extra"]);
     } else if case == "whole domain" {
         bx["variables"]["q"] =
@@ -81,6 +83,13 @@ fn run(case: &str, by: Value, reuse: bool, threads: usize) -> (Vec<u64>, (u64, u
                 0,
                 json!({"leaf": "keep", "alg": "ForwardEuler", "dt": "step"}),
             );
+    }
+    if case == "next cell" {
+        let bx = &mut model["models"]["Box"];
+        bx["variables"]["w"] =
+            json!({"type": "parameter", "shape": ["cell"], "default": [0.0, 1.0, 0.0, 1.0]});
+        let next = json!({"op": "min", "args": [{"op": "+", "args": ["i", 1]}, 4]});
+        bx["equations"][0]["rhs"]["expr"]["args"][1] = json!({"op": "index", "args": ["k", next]});
     }
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
         .join("reuse_held_inputs")
@@ -140,15 +149,20 @@ fn a_kept_jacobian_serves_only_the_held_inputs_it_was_formed_with() {
         assert_eq!(run("state", state(), true, 4), (with.clone(), counts));
     }
 
-    // The two single-element held fields are adjacent in the program layout.
-    // The second field changes between the whole step and first half.
-    let (without, _) = run("two fields", json!(0), false, 1);
-    let (with, (formed, reused)) = run("two fields", json!(0), true, 1);
-    assert_eq!(with, without);
-    assert!(
-        formed > 0 && reused == 0,
-        "{formed} formed, {reused} reused"
-    );
+    // Two held fields, of which only one, each in turn, changes between the
+    // whole step and the first half. With one cell they are adjacent in the
+    // program's layout.
+    for case in ["two fields", "two fields, one cell"] {
+        for by in [json!(0), json!("h")] {
+            let (without, _) = run(case, by.clone(), false, 1);
+            let (with, (formed, reused)) = run(case, by, true, 1);
+            assert_eq!(with, without, "{case}");
+            assert!(
+                formed > 0 && reused == 0,
+                "{case}: {formed} formed, {reused} reused"
+            );
+        }
+    }
 
     // Reading cell 1 of immutable q for every group forces a whole-domain
     // held sample. Form a new Jacobian even when the sample is unchanged.
@@ -160,4 +174,18 @@ fn a_kept_jacobian_serves_only_the_held_inputs_it_was_formed_with() {
         formed > 0 && reused == 0,
         "{formed} formed, {reused} reused"
     );
+
+    // Each group reads the next cell's rate, which depends on the step size
+    // at cells 2 and 4 only: at groups 1 and 3 the group's own rate is the
+    // same in both steps and the one the leaf reads is not.
+    let odd = || json!({"op": "*", "args": ["h", {"op": "index", "args": ["w", "i"]}]});
+    let (without, _) = run("next cell", odd(), false, 1);
+    for threads in [1, 4] {
+        let (with, (formed, reused)) = run("next cell", odd(), true, threads);
+        assert_eq!(with, without);
+        assert!(
+            formed > 0 && reused == 0,
+            "{formed} formed, {reused} reused"
+        );
+    }
 }

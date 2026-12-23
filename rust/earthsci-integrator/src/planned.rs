@@ -4785,6 +4785,11 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
     }
     fn visit_held_key(&self, visit: &mut dyn FnMut(&[f64]) -> bool) -> bool {
         let Some(h) = &self.held else { return true };
+        // A reader beyond the group's cells needs a whole-domain sample
+        // (D283): no key, so the leaf forms its Jacobian.
+        if cell_scope_sets().is_some() && !<Self as Operator<T>>::held_in_group(self) {
+            return false;
+        }
         let id = Arc::as_ptr(h) as usize;
         match StepScope::holds().and_then(|holds| holds.get(id)) {
             Some(held) => h.visit_key(&held, visit),
