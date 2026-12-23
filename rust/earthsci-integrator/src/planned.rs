@@ -4415,6 +4415,8 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
                     crate::profile::Sample::HeldInputs,
                     at_cells.is_none(),
                 );
+                // `sample_held` takes the active scope's elements: a sample
+                // over the whole domain leaves the group's scope.
                 let _scope = matches!(scope, HeldScope::Domain).then(whole_domain);
                 h.sample_held(u, p, t, at_cells)
             };

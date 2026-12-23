@@ -191,6 +191,14 @@ fn a_leaf_holds_its_inputs_at_every_element_it_reads() {
     check(case, &run(case, &dir, true), |i, t| {
         C[usize::min(i + 1, 3)] * (1.0 + t)
     });
+    let samples = profile::report()["run"]["group_samples"]["held_inputs"]["domain"]
+        .as_u64()
+        .unwrap();
+    assert!(profile::domain_copies().contains(&(
+        "held inputs",
+        samples,
+        samples * C.len() as u64 * 8,
+    )));
 
     // Its own cell, with an input that has no cell: EarthSciAST has no
     // evaluation at cells of a rule that reads one.
