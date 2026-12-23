@@ -81,7 +81,7 @@ function forcing_dot_mismatch(id, run, grad)
     return abs(δJ - rhs) / max(abs(δJ), scale, floatmin())
 end
 
-"""The allocations of a repeated call of each parameter, second-order and forcing product of the run's planned operators."""
+"""The allocations of a repeated call of each parameter, second-order and forcing product of the run's planned operators, and of the calls of a leaf bound to each."""
 function product_allocations(run)
     ESI = EarthSciIntegrator
     F = ESI.problem_forcing(run.prob)
@@ -102,6 +102,12 @@ function product_allocations(run)
             x = kind === :hess ? [(v, v)] : v
             note(() -> ESI.forcing_cotangent!(op, kind, u, p, t, x), "$name.$doc")
         end
+        ops, leaf = ESI.bind_planned_leaf([op], run.prob, name)
+        o = ESI.with_background(only(ops), u)
+        x, w = u[leaf.dofs], ones(length(leaf.dofs))
+        note(() -> ESI.rhs!(o, similar(x), x, p, t), "$name leaf rhs")
+        note(() -> ESI.vjp_u!(o, similar(x), x, p, t, w), "$name leaf vjp_u")
+        op.vjp === nothing || note(() -> ESI.vjp_p!(o, op̄, x, p, t, w), "$name leaf vjp_p")
     end
     F.adjoint = nothing
     return counts

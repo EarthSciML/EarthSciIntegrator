@@ -2269,7 +2269,7 @@ function with_full_state(f, o::LeafOperator, x)
         end
     end
     pool, lk = o.pool, o.lock
-    borrowed = lock(() -> isempty(pool) ? nothing : pop!(pool), lk)
+    borrowed = lock(() -> isempty(pool) ? nothing : pop!(pool), lk)::Union{Nothing, Vector{Float64}}
     full = borrowed === nothing ? similar(o.background) : borrowed
     try
         place!(copyto!(full, o.background), o.leaf.dofs, x)
