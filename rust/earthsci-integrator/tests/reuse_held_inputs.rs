@@ -19,7 +19,7 @@ fn run(case: &str, by: Value, reuse: bool, threads: usize) -> (Vec<u64>, (u64, u
         json!({"op": "faq", "args": [], "output_idx": ["i"],
             "ranges": {"i": {"from": "cell"}}, "expr": expr})
     };
-    let model = json!({
+    let mut model = json!({
         "esm": "1.3.0",
         "metadata": {"name": "reuse_held_inputs"},
         "index_sets": {"cell": {"kind": "interval", "size": 4}},
@@ -39,7 +39,7 @@ fn run(case: &str, by: Value, reuse: bool, threads: usize) -> (Vec<u64>, (u64, u
         }},
         "solver": {"time_span": {"start": 0, "end": 2}}
     });
-    let config = json!({
+    let mut config = json!({
         "esm_integrator": "0.1.0",
         "model": "model.esm",
         "operators": {"decay": {"select": {"components": "Box"}}},
@@ -53,6 +53,35 @@ fn run(case: &str, by: Value, reuse: bool, threads: usize) -> (Vec<u64>, (u64, u
             "tolerance": {"reltol": 1e-6, "abstol": 1e-9, "reuse_jacobian": reuse}
         }]}
     });
+    let bx = &mut model["models"]["Box"];
+    let leaf = &mut config["schedule"]["sequence"][0]["subcycle"];
+    if case == "two fields" {
+        bx["variables"]["x"]["default"] = json!([1.0]);
+        bx["variables"]["c"]["default"] = json!([0.5]);
+        bx["variables"]["extra"] = json!({"type": "unknown", "shape": ["cell"]});
+        bx["equations"].as_array_mut().unwrap().push(json!({
+            "lhs": "extra", "rhs": faq(json!("h"))
+        }));
+        bx["equations"][0]["rhs"]["expr"]["args"][1] =
+            json!({"op": "+", "args": [ix("k"), ix("extra")]});
+        model["index_sets"]["cell"]["size"] = json!(1);
+        leaf["freeze"] = json!(["Box.k", "Box.extra"]);
+    } else if case == "whole domain" {
+        bx["variables"]["q"] =
+            json!({"type": "unknown", "shape": ["cell"], "default": [1.0, 2.0, 3.0, 4.0]});
+        bx["equations"].as_array_mut().unwrap().push(json!({
+            "lhs": {"op": "D", "args": ["q"], "wrt": "t"}, "rhs": faq(json!(0))
+        }));
+        config["operators"]["decay"]["select"] = json!({"variables": "Box.x"});
+        config["operators"]["keep"] = json!({"select": {"variables": "Box.q"}});
+        config["schedule"]["sequence"]
+            .as_array_mut()
+            .unwrap()
+            .insert(
+                0,
+                json!({"leaf": "keep", "alg": "ForwardEuler", "dt": "step"}),
+            );
+    }
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
         .join("reuse_held_inputs")
         .join(format!("{case}-{reuse}-{threads}"));
@@ -110,4 +139,25 @@ fn a_kept_jacobian_serves_only_the_held_inputs_it_was_formed_with() {
     for _ in 0..5 {
         assert_eq!(run("state", state(), true, 4), (with.clone(), counts));
     }
+
+    // The two single-element held fields are adjacent in the program layout.
+    // The second field changes between the whole step and first half.
+    let (without, _) = run("two fields", json!(0), false, 1);
+    let (with, (formed, reused)) = run("two fields", json!(0), true, 1);
+    assert_eq!(with, without);
+    assert!(
+        formed > 0 && reused == 0,
+        "{formed} formed, {reused} reused"
+    );
+
+    // Reading cell 1 of immutable q for every group forces a whole-domain
+    // held sample. Form a new Jacobian even when the sample is unchanged.
+    let nonlocal = || json!({"op": "index", "args": ["q", 1]});
+    let (without, _) = run("whole domain", nonlocal(), false, 1);
+    let (with, (formed, reused)) = run("whole domain", nonlocal(), true, 1);
+    assert_eq!(with, without);
+    assert!(
+        formed > 0 && reused == 0,
+        "{formed} formed, {reused} reused"
+    );
 }

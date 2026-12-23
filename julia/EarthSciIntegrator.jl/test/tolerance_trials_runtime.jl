@@ -50,11 +50,24 @@ _tt_substeps(run) = sum(sum(r.groups) for r in run.tape.records if r isa TT.Subc
     plain, pp, _ = _tt_run(c)
     c["schedule"]["sequence"][1]["tolerance"]["reuse_jacobian"] = true
     formed, reused = TT.JAC_REUSE_STATS[1][], TT.JAC_REUSE_STATS[2][]
-    run, _, _ = _tt_run(c)
+    run, plan, _ = _tt_run(c)
     @test run.u == plain.u
     @test _tt_substeps(run) == _tt_substeps(plain)
     @test TT.JAC_REUSE_STATS[1][] > formed
     @test TT.JAC_REUSE_STATS[2][] > reused
+    # A pooled output can retain different values at cells this group
+    # did not sample. Its own held value still has to match bit for bit.
+    input = plan.prob.operators["dyn"].held
+    group = only(run.root.children).cells[1]
+    held = IdDict(input => [[0.0, 1.0]])
+    other_cell = IdDict(input => [[0.0, 2.0]])
+    this_cell = IdDict(input => [[-0.0, 1.0]])
+    task_local_storage(:esi_group_cells, group) do
+        @test TT._same_trial_holds(held, other_cell)
+        @test !TT._same_trial_holds(held, this_cell)
+    end
+    @test !TT._same_trial_holds(held, other_cell)
+
     # A Rosenbrock leaf that is no W-method is refused.
     c["schedule"]["sequence"][1]["subcycle"]["sequence"][1]["alg"] = "Rodas4"
     err = try

@@ -222,7 +222,31 @@ function _same_trial_holds(a, b)
     (a === nothing || b === nothing || length(a) != length(b)) && return false
     return all(a) do (input, x)
         y = get(b, input, nothing)
-        y !== nothing && length(x) == length(y) && all(i -> _same_bits(x[i], y[i]), eachindex(x))
+        y !== nothing && length(x) == length(y) && _same_held_sample(input, x, y)
+    end
+end
+
+# Only the group's slots are defined in a cell evaluation's pooled output.
+function _same_held_sample(input, x, y)
+    F = input.values::Union{Nothing, FrozenDocs}
+    gc = F === nothing ? nothing : group_cell_program(F.observeds)
+    gc === nothing && return all(i -> _same_bits(x[i], y[i]), eachindex(x))
+    blocks = cell_read_blocks(F.observeds, gc.sets)::Vector{CellReadBlock}
+    return all(eachindex(x)) do i
+        length(x[i]) == length(y[i]) || return false
+        isempty(F.fdofs[i]) && return true
+        base = F.resid.perm[first(F.fdofs[i])]
+        k = findfirst(b -> b.base == base, blocks)
+        k === nothing && return true  # This field has no slots over the group sets.
+        b = blocks[k]
+        return all(axes(gc.cells, 2)) do cell
+            shift = cell_read_shift(b, gc.cells, cell) - base + 1
+            a, c = x[i], y[i]
+            return all(b.slots) do s
+                j = s + shift
+                checkbounds(Bool, a, j) && reinterpret(UInt64, a[j]) == reinterpret(UInt64, c[j])
+            end
+        end
     end
 end
 

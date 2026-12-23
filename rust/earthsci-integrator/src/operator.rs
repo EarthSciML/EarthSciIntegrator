@@ -434,12 +434,9 @@ pub trait Operator<T: Scalar>: Send + Sync {
     /// the calls that follow; a no-op without held inputs. A leaf calls it
     /// at the start of each of its steps, before its frozen operators.
     fn hold(&self, _u: &[T], _p: &[f64], _t: f64) {}
-    /// Appends the bits of the held inputs the calls that follow read, for
-    /// the key of a kept Jacobian (spec/methods.md §18.3, D219, D284): in a
-    /// cell scope only the elements at its cells, since what a sample holds
-    /// elsewhere is unspecified. `false` when they are not known, and then
-    /// no Jacobian is kept or reused.
-    fn held_key(&self, _key: &mut Vec<u64>) -> bool {
+    /// Visits the held slices used to key a kept Jacobian (D219, D284).
+    /// Returns false if the inputs cannot be keyed or the visitor stops.
+    fn visit_held_key(&self, _visit: &mut dyn FnMut(&[f64]) -> bool) -> bool {
         !self.holds()
     }
     /// The held input names, when the operator supports `hold_first` (D197).

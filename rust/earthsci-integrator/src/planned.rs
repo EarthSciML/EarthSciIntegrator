@@ -1933,6 +1933,8 @@ pub(crate) struct HeldState {
     values: Document,
     /// Each held observed's block in the held-values document's program.
     slots: Vec<(usize, usize)>,
+    /// Held fields in the key layout, with a gap between fields.
+    key_writes: Vec<(usize, usize, usize)>,
     initial: Vec<Vec<f64>>,
     /// A `split_explicit` fast operator's lagged observeds (D177).
     lag: Option<LagState>,
@@ -2022,7 +2024,7 @@ impl HeldState {
         p: &[f64],
         t: f64,
     ) -> Result<HeldState, String> {
-        let slots = (1..=names.len())
+        let slots: Vec<_> = (1..=names.len())
             .map(|k| {
                 let x = earthsci_integrator_planner::algebraic::frozen_state(k);
                 values
@@ -2031,10 +2033,22 @@ impl HeldState {
                     .ok_or_else(|| format!("its held-values document has no {x}"))
             })
             .collect::<Result<_, _>>()?;
+        // Separate fields by a gap in the key layout so cell_runs cannot
+        // merge adjacent ranges belonging to different held vectors.
+        let mut start = 0;
+        let key_writes = slots
+            .iter()
+            .map(|&(off, len)| {
+                let entry = (start, off, len);
+                start += len + 1;
+                entry
+            })
+            .collect();
         let mut state = HeldState {
             names,
             values,
             slots,
+            key_writes,
             initial: Vec::new(),
             lag: None,
             averaged: None,
@@ -2133,31 +2147,25 @@ impl HeldState {
         })
     }
 
-    /// Appends the bits of the held values `held` at the elements
-    /// [`HeldState::sample`] specifies: the scope's cells' where it evaluates
-    /// there, all of them elsewhere. `false` when the layout does not tell
-    /// which those are.
-    fn key(&self, held: &[Vec<f64>], key: &mut Vec<u64>) -> bool {
-        if self.values.scope_cells().is_none() {
-            key.extend(held.iter().flatten().map(|x| x.to_bits()));
-            return true;
-        }
-        // The held values one after another, as a canonical state.
-        let mut starts = Vec::with_capacity(self.slots.len());
-        let mut n = 0;
-        for &(off, len) in &self.slots {
-            starts.push((n, off, len));
-            n += len;
-        }
-        let Some(cells) = self.values.scoped_write_runs(&starts) else {
+    /// Visits just the defined held slices, stopping when the visitor
+    /// returns false. A group's whole-domain sample is too large to key.
+    fn visit_key(&self, held: &[Vec<f64>], visit: &mut dyn FnMut(&[f64]) -> bool) -> bool {
+        let Some((sets, cells)) = cell_scope() else {
+            return held.iter().all(|v| visit(v));
+        };
+        let Some(sc) = self.values.cells_over(&sets) else {
             return false;
         };
-        for &(start, _, len) in cells.iter().flat_map(|runs| runs.iter()) {
-            let k = starts.partition_point(|&(s, _, _)| s <= start) - 1;
-            let at = start - starts[k].0;
-            key.extend(held[k][at..at + len].iter().map(|x| x.to_bits()));
-        }
-        true
+        let mut cell_runs = self.values.cell_write_runs(&sc, &cells, &self.key_writes);
+        cell_runs.all(|runs| {
+            runs.is_some_and(|runs| {
+                runs.iter().all(|&(start, _, len)| {
+                    let k = self.key_writes.partition_point(|&(s, _, _)| s <= start) - 1;
+                    let at = start - self.key_writes[k].0;
+                    visit(&held[k][at..at + len])
+                })
+            })
+        })
     }
 
     /// Where each held observed's state is in the program `prog`.
@@ -2434,15 +2442,24 @@ impl Document {
             return None;
         }
         let (sc, cells) = self.scope_cells()?;
+        self.cell_write_runs(&sc, &cells, writes).collect()
+    }
+
+    fn cell_write_runs<'a>(
+        &'a self,
+        sc: &'a ScopeCells,
+        cells: &'a [i32],
+        writes: &'a [(usize, usize, usize)],
+    ) -> impl Iterator<Item = Option<WriteRuns>> + 'a {
         let d = sc.sets.len();
-        let mut map = sc.writes.lock().expect("write runs");
         // Repeated cells overwrite the same output rows in the cell program.
         // Add each row once, and skip the set lookup for a single cell.
         let mut seen = HashSet::new();
         cells
             .chunks_exact(d)
-            .filter(|&cell| cells.len() <= d || seen.insert(cell))
-            .map(|cell| {
+            .filter(move |&cell| cells.len() <= d || seen.insert(cell))
+            .map(move |cell| {
+                let mut map = sc.writes.lock().expect("write runs");
                 if let Some(r) = map.get(cell) {
                     return r.clone();
                 }
@@ -2451,7 +2468,6 @@ impl Document {
                 map.insert(cell.to_vec(), r.clone());
                 r
             })
-            .collect()
     }
 
     /// The document's lane programs over the scope's sets, when they serve
@@ -4222,11 +4238,11 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
             }
         }
     }
-    fn held_key(&self, key: &mut Vec<u64>) -> bool {
+    fn visit_held_key(&self, visit: &mut dyn FnMut(&[f64]) -> bool) -> bool {
         let Some(h) = &self.held else { return true };
         let id = Arc::as_ptr(h) as usize;
         match StepScope::holds().and_then(|holds| holds.get(id)) {
-            Some(held) => h.key(&held, key),
+            Some(held) => h.visit_key(&held, visit),
             None => false,
         }
     }
@@ -10237,6 +10253,7 @@ mod tests {
             names,
             values: make_doc(state),
             slots: vec![(0, 3)],
+            key_writes: vec![(0, 0, 3)],
             initial: vec![held.to_vec()],
             lag: None,
             averaged: None,
@@ -10330,6 +10347,7 @@ mod tests {
             names,
             values: make_doc(original),
             slots: vec![(0, 2)],
+            key_writes: vec![(0, 0, 2)],
             initial: init.clone(),
             lag: None,
             averaged: None,
