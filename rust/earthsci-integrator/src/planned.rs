@@ -2723,18 +2723,25 @@ impl HeldState {
         Some(Arc::new(out))
     }
 
-    /// The held observeds at `(u, p, t)`, in a cell scope at its elements,
-    /// evaluated at `scope` or over the whole domain.
+    /// The held observeds at `(u, p, t)`, evaluated at `scope` or over the
+    /// whole domain: in a cell scope at its elements, and all of them for a
+    /// `whole` sample, whose readers are evaluated over the whole domain.
+    /// There another cell's undefined value would be read, and can fault, as
+    /// one used as a subscript does (spec/methods.md §18.5, D283).
     fn sample_held<T: Scalar>(
         &self,
         u: &[T],
         p: &[f64],
         t: f64,
         scope: Option<ResolvedScope>,
-        reach: Option<&[Option<HeldReads>]>,
+        whole: bool,
     ) -> Result<crate::forcing::HeldSampled, String> {
-        let at = self.group_elements(reach);
-        // Resolve the gather before leaving the group for a nonlocal reader.
+        let at = if whole {
+            None
+        } else {
+            self.group_elements(None)
+        };
+        // Count the copies before a whole sample leaves the group.
         if crate::profile::enabled() {
             for (k, &(_, len)) in self.slots.iter().enumerate() {
                 if at.as_ref().is_none_or(|a| a[k].is_none()) {
@@ -2742,7 +2749,7 @@ impl HeldState {
                 }
             }
         }
-        let _domain = reach.is_some().then(whole_domain);
+        let _domain = whole.then(whole_domain);
         let mut buf = self.pool.take(self.slots.iter().map(|s| s.1));
         self.values.eval_resolved_scope(u, p, t, scope, |du| {
             for (k, (to, &(off, len))) in buf.vals.iter_mut().zip(&self.slots).enumerate() {
@@ -3998,8 +4005,9 @@ fn held_reads(
 enum HeldScope {
     /// The readers are group-local. The producer may still lack a cell program.
     Group(Option<Arc<ScopeCells>>),
-    /// Evaluate the producer over the domain, gathering the elements each
-    /// binding reads (all of them for an unresolved binding).
+    /// A reader is evaluated over the domain, so its held inputs are sampled
+    /// there. With the elements each binding's reads at a cell take (`None`
+    /// for an unresolved one), which select the located regimes to pin.
     Domain(Vec<Option<HeldReads>>),
 }
 
@@ -5039,7 +5047,7 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
             // there too (D283).
             let sample = || {
                 let Some((sets, cells)) = cell_scope() else {
-                    return h.sample_held(u, p, t, None, None);
+                    return h.sample_held(u, p, t, None, false);
                 };
                 let external;
                 let scope = match self.held_cells.iter().find(|(s, _)| s[..] == sets[..]) {
@@ -5050,17 +5058,17 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
                         &external
                     }
                 };
-                let (at_cells, reach) = match scope {
+                let (at_cells, whole) = match scope {
                     HeldScope::Group(program) => {
-                        (program.clone().map(|program| (program, cells)), None)
+                        (program.clone().map(|program| (program, cells)), false)
                     }
-                    HeldScope::Domain(reach) => (None, Some(reach.as_slice())),
+                    HeldScope::Domain(_) => (None, true),
                 };
                 crate::profile::group_sample(
                     crate::profile::Sample::HeldInputs,
                     at_cells.is_none(),
                 );
-                h.sample_held(u, p, t, at_cells, reach)
+                h.sample_held(u, p, t, at_cells, whole)
             };
             let current = match TrialHoldScope::take(id, &h.names, sample) {
                 Ok(values) => Some(values),

@@ -128,9 +128,12 @@ fn run(case: &str, dir: &Path, whole: bool) -> ForwardRun<f64> {
     for (_, counts) in samples.as_object().unwrap() {
         assert_scope(case, counts, whole);
     }
+    // Held inputs are copied at the domain's length only where a reader is
+    // evaluated over the whole domain; switching values never are.
     let copied = profile::domain_copies();
-    assert!(
-        copied.iter().all(|(w, ..)| !w.starts_with("held")),
+    assert_eq!(
+        copied.iter().any(|(w, ..)| w.starts_with("held")),
+        whole,
         "{case}: {copied:?}"
     );
     assert!(
@@ -201,7 +204,7 @@ fn a_leaf_holds_its_inputs_at_every_element_it_reads() {
     let rate = minus_x(json!({"op": "*", "args": [ix("H", here()), "G"]}));
     let dir = inputs(
         "own",
-        rate.clone(),
+        rate,
         &[h.clone(), g.clone()],
         &C,
         euler(json!(["Box.H", "Box.G"])),
@@ -210,26 +213,24 @@ fn a_leaf_holds_its_inputs_at_every_element_it_reads() {
         C[i] * (1.0 + t) * (1.0 + t)
     });
 
-    // Doubling the groups still gathers no full held arrays.
-    let neighbor = next(8);
-    for (case, rate, held, freeze) in [
-        (
-            "next8",
-            minus_x(ix("H", neighbor)),
-            vec![h.clone()],
-            json!(["Box.H"]),
-        ),
-        ("own8", rate, vec![h, g], json!(["Box.H", "Box.G"])),
+    // A held input that is a subscript, in a leaf evaluated over the whole
+    // domain (it reads a scalar too): the other cells' subscripts are
+    // evaluated with it, and an undefined one is out of range.
+    let k = (
+        "K",
+        json!(["cell"]),
+        faq(json!({"op": "ifelse", "args": [{"op": ">", "args": ["i", 2]}, 4, 2]})),
+    );
+    for (case, at, shift) in [
+        ("subscript", here(), 0),
+        ("subscript of the next cell", next(C.len()), 1),
     ] {
-        let dir = inputs(case, rate, &held, &[0.5; 8], euler(freeze));
-        let samples = group_samples(&load(case, &dir, &[]));
-        assert_eq!(samples["held_inputs"]["domain"], 64);
-        assert!(
-            profile::domain_copies()
-                .iter()
-                .all(|(w, ..)| !w.starts_with("held")),
-            "{case}"
-        );
+        let rate = minus_x(json!({"op": "*", "args": [ix("c", ix("K", at)), "G"]}));
+        let held = [k.clone(), g.clone()];
+        let dir = inputs(case, rate, &held, &C, euler(json!(["Box.K", "Box.G"])));
+        check(case, &run(case, &dir, true), |i, t| {
+            C[if usize::min(i + shift, 3) >= 2 { 3 } else { 1 }] * (1.0 + t)
+        });
     }
 
     // A located regime of the next cell: the run of the model whose own
@@ -276,6 +277,30 @@ fn a_leaf_holds_its_inputs_at_every_element_it_reads() {
             .collect()
     };
     assert_eq!(end(&far_run), end(&own_run), "the next cell's regime");
+
+    // The same regime in every cell, as a subscript. Pinned only where a
+    // group reads it, it still needs a valid value everywhere else.
+    let table = (
+        "on",
+        json!(["cell"]),
+        faq(json!({"op": "ifelse", "args": [{"op": ">", "args": ["t", 0.7]}, 4, 2]})),
+    );
+    let [far, own] = [next(C.len()), here()].map(|at| {
+        let whole = at != here();
+        let case = if whole {
+            "regime subscript"
+        } else {
+            "own regime subscript"
+        };
+        let rate = minus_x(ix("c", ix("on", at)));
+        let dir = inputs(case, rate, std::slice::from_ref(&table), &C, trials.clone());
+        run(case, &dir, whole)
+    });
+    assert_eq!(
+        end(&far),
+        end(&own),
+        "the next cell's regime as a subscript"
+    );
 
     let dir = inputs(
         "regime8",
