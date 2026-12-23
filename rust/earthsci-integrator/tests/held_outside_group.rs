@@ -305,9 +305,10 @@ fn a_leaf_holds_its_inputs_at_every_element_it_reads() {
         true,
     );
 
-    // A leaf that binds its step size and reads an array parameter: the
-    // array parameters are compared or copied as often for eight groups as
-    // for four, the estimate of a group's first trial size included.
+    // A leaf that binds its step size and reads an array parameter: no group
+    // compares or copies the array parameters, the estimate of its first
+    // trial size included, and the buffers the leaves bind their parameters
+    // in are as many for eight groups as for four.
     let bound = |c: &[f64]| {
         let trials = json!({
             "subcycle": {"leaf": "relax", "alg": "ROS2", "dt": "step", "linsolve": "dense_lu",
@@ -327,6 +328,6 @@ fn a_leaf_holds_its_inputs_at_every_element_it_reads() {
     };
     let (four, eight) = (bound(&[0.5; 4]), bound(&[0.5; 8]));
     let arrays = "array parameters compared or copied";
-    assert!(four.iter().any(|&(what, _)| what == arrays), "{four:?}");
+    assert!(four.iter().all(|&(what, _)| what != arrays), "{four:?}");
     assert_eq!(four, eight, "domain-sized copies by the number of groups");
 }
