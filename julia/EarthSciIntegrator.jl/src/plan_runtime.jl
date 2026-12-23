@@ -3158,11 +3158,15 @@ function plan_problem(
                 raw = with_plan_document_error(joinpath(dir, "derived/$n.$kind.esm"), n) do
                     build_plan_document(joinpath(dir, "derived/$n.$kind.esm"), n, tspan; builds, json = JSON.json(x), arrays = slots, threads = doc_workers)
                 end
-                P = kind == "vjp" ? param_product(n, kind, entry, L, pnames, (_, _) -> raw) : hvp_product(n, kind, entry, L, pnames, (_, _) -> raw)
+                forcing = kind in values(FORCING_KINDS)
+                P = kind == "vjp" ? param_product(n, kind, entry, L, pnames, (_, _) -> raw) :
+                    forcing ? forcing_product(n, kind, entry, L, pnames, (_, _) -> raw) :
+                    hvp_product(n, kind, entry, L, pnames, (_, _) -> raw)
                 shifts = NTuple{3, Int}[
                     (first_slot(P.doc, cell1(shift_name(k), s)), length(pnames) + sites[k][2], site_cells(s)) for (k, s) in mine
                 ]
                 P = kind == "vjp" ? ParamProduct(P.doc, P.n, P.src, P.lam, P.out, shifts) :
+                    forcing ? ForcingProduct(P.doc, P.n, P.src, P.mu, P.w, P.outs, EpochSetRef(), shifts) :
                     HvpProduct(P.doc, P.n, P.src, P.mu, P.w, P.out, EpochSetRef(), shifts)
                 return (P, EpochSetRef())
             end
@@ -3170,7 +3174,7 @@ function plan_problem(
         # Keep the checked sources with the loaded plan and build their shifted
         # forms only when the adjoint needs them (§6.6, D254).
         products = Dict{String, Any}()
-        for kind in ("vjp", "hess_u", "hess_p", "ft_vjp_u", "ft_vjp_p")
+        for kind in ("vjp", "hess_u", "hess_p", "ft_vjp_u", "ft_vjp_p", "vjp_forcing", "hess_forcing", "ft_vjp_forcing")
             haskey(entry, kind) || continue
             product_src = String(last(checked_path(n, kind)))
             products[kind] = LazyProduct(() -> shifted_product_build(kind, product_src))

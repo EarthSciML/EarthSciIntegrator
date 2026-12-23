@@ -4901,7 +4901,7 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
         let Some(a) = tl.adjoint.current() else {
             return;
         };
-        let Some(h) = self.fprod.get(kind.document()) else {
+        let Some(mut h) = self.fprod.get(kind.document()) else {
             // The planner gives a product to every operator that reads a
             // matched parameter (spec/plan.md §6.6).
             if self
@@ -4919,6 +4919,16 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
             }
             return;
         };
+        // A step in a mode of its switching surfaces takes the product in
+        // its shifted form (spec/methods.md §16.7, D254), as `vjp_p` does.
+        match self.shifted_product(kind.document(), p) {
+            Ok(Some(ShiftedKind::Hvp(s))) => h = s,
+            Ok(_) => {}
+            Err(e) => {
+                a.fail(format!("operator {}: {e}", self.name));
+                return;
+            }
+        }
         let f = |v: &[T]| -> Vec<f64> { v.iter().map(|y| y.to_f64()).collect() };
         let pairs: Vec<(Vec<f64>, Vec<f64>)> = match kind {
             ForcingKind::Vjp => vec![(f(x[0]), vec![])],
@@ -6958,22 +6968,7 @@ fn load_plan_from<T: Scalar>(
         // one has its cotangent input as the one stage pair's `μ`.
         for kind in ["vjp_forcing", "hess_forcing", "ft_vjp_forcing"] {
             if let Some(path) = docs.get(&(name.clone(), kind.to_string())) {
-                if op.switching.is_some() {
-                    return Err(refuse(
-                        name,
-                        path,
-                        "the forcing products of an operator with switching surfaces are not implemented (D283)",
-                    ));
-                }
-                let io = if kind == "vjp_forcing" {
-                    serde_json::json!({
-                        "mu": [entry[kind]["lam"]],
-                        "w": [{}],
-                        "hvp": entry[kind]["vjp"],
-                    })
-                } else {
-                    entry[kind].clone()
-                };
+                let io = forcing_io(kind, &entry[kind]);
                 let h = PlannedHvp::load(
                     &files, tspan, name, &io, &m.dofs, &m.params, &forcing, &timeline, path,
                 )?;
@@ -6985,7 +6980,16 @@ fn load_plan_from<T: Scalar>(
             op.fixed.extend_from_slice(&kept.fixed);
         }
         if let (Some(sw), Some((mine, shifts))) = (op.switching.as_mut(), product_shifts) {
-            for kind in ["vjp", "hess_u", "hess_p", "ft_vjp_u", "ft_vjp_p"] {
+            for kind in [
+                "vjp",
+                "hess_u",
+                "hess_p",
+                "ft_vjp_u",
+                "ft_vjp_p",
+                "vjp_forcing",
+                "hess_forcing",
+                "ft_vjp_forcing",
+            ] {
                 let Some(path) = docs.get(&(name.clone(), kind.to_string())) else {
                     continue;
                 };
@@ -6995,7 +6999,7 @@ fn load_plan_from<T: Scalar>(
                     ShiftedProductSpec {
                         name: name.clone(),
                         kind: kind.to_string(),
-                        io: entry[kind].clone(),
+                        io: forcing_io(kind, &entry[kind]),
                         dofs: m.dofs.clone(),
                         params: m.params.clone(),
                         forcing: forcing.clone(),
@@ -8682,6 +8686,17 @@ struct ShiftedProductSpec {
     path: String,
     sites: Vec<(usize, crate::switching::Site)>,
     shifts: Vec<(String, usize, usize)>,
+}
+
+/// A product's plan-entry io as [`PlannedHvp`] reads it: a `vjp_forcing`
+/// product (spec/plan.md §6.6, D283) has its cotangent input as the one
+/// stage pair's `μ`; any other product's io as it is.
+fn forcing_io(kind: &str, io: &Value) -> Value {
+    if kind == "vjp_forcing" {
+        serde_json::json!({"mu": [io["lam"]], "w": [{}], "hvp": io["vjp"]})
+    } else {
+        io.clone()
+    }
 }
 
 /// The build of operator `spec.name`'s product `spec.kind` in its shifted

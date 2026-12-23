@@ -143,6 +143,38 @@ const FORCING_TSPAN = [81000, 91800]   # 22:30 to 01:30: records partly used at 
         @test r <= 1.0e-11
     end
 
+    # An operator with switching surfaces: u' = -s F u (1 + 2 [u < 0.6]) per
+    # cell, a crossing each cell locates. The step that ends on the surface
+    # takes its mode's shifted products (spec/methods.md §16.7, D254), the
+    # forcing products too.
+    @testset "switching surfaces, $alg" for alg in ("Tsit5", "Rosenbrock23")
+        doc = toy_doc("data_decay.esm")
+        eq = doc["models"]["Decay"]["equations"][2]["rhs"]["values"][1]
+        ui = Dict("op" => "index", "args" => Any["Decay.u", "i"])
+        mode = Dict("op" => "ifelse", "args" => Any[Dict("op" => "<", "args" => Any[ui, 0.6]), 3, 1])
+        eq["expr"] = Dict("op" => "*", "args" => Any[mode, eq["expr"]])
+        model = write_toy("data_decay_switching.esm", doc)
+        run, pp, _ = forcing_case("forcing.switching.$alg", decay_rc(model, alg), FORCING_TSPAN)
+        op = only(o for o in values(run.prob.operators) if o isa EarthSciIntegrator.PlannedOperator)
+        sw = EarthSciIntegrator.built_switching(op)
+        @test sw !== nothing
+        grad = gradient(run)
+        # The located steps took the shifted forcing product.
+        @test sw.products["vjp_forcing"].value !== nothing
+        @test forcing_dot_mismatch("forcing.switching.$alg", run, grad) <= 1.0e-11
+        cmp = get(ENV, "FORCING_COMPARE_DIR", "")
+        if !isempty(cmp)
+            J, ū0, p̄, F̄ = grad
+            out = Dict(
+                "J" => J, "u0" => ū0, "p" => Dict(zip(run.prob.pnames, p̄)),
+                "forcing" => Dict(n => [Dict("t" => t, "values" => v) for (t, v) in recs] for (n, recs) in F̄)
+            )
+            mkpath(cmp)
+            write(joinpath(cmp, "julia.switching.$alg.json"), JSON.json(out; allownan = true))
+            cp(joinpath(M2_PLANS, "toys", model), joinpath(cmp, model); force = true)
+        end
+    end
+
     @testset "one-record field: monthly emissions after a unit conversion" begin
         rc = Dict(
             "esm_integrator" => "0.1.0", "model" => "../toys/data_monthly.esm",

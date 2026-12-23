@@ -66,6 +66,22 @@ fn fixture_run(
         .canonicalize()
         .unwrap();
     rc["model"] = Value::from(model.to_string_lossy().to_string());
+    plan_run(work, fixture, case, rc, model, tspan, output, params)
+}
+
+/// Plans run config `rc` (its model at `model`) into `work`, loads it with
+/// its data, runs it forward and takes its gradient, as [`fixture_run`].
+#[allow(clippy::too_many_arguments)]
+fn plan_run(
+    work: &Path,
+    fixture: &str,
+    case: &str,
+    mut rc: Value,
+    model: PathBuf,
+    tspan: (f64, f64),
+    output: Option<&Path>,
+    params: impl Fn(&RunSpec<f64>, Vec<f64>) -> Vec<f64>,
+) -> Ran {
     let tag = if output.is_some() { "files" } else { "memory" };
     if let Some(out) = output {
         rc["adjoint"]["output"] = serde_json::json!({"path": out.to_string_lossy()});
@@ -243,6 +259,61 @@ fn initial_condition_reads_the_gradient() {
             .position(|x| x == "Decay.g[1]")
             .unwrap();
         assert_eq!(g.p[k], 0.0, "{case}: from a caller's parameters");
+    }
+}
+
+/// An operator with switching surfaces, `u' = -s F u (1 + 2 [u < 0.6])` per
+/// cell on data_decay: the step that ends on a surface takes its mode's
+/// shifted forcing products (spec/methods.md §16.7, D254). The gradients
+/// are written for the comparison with Julia's.
+#[test]
+fn switching_surfaces_take_shifted_forcing_products() {
+    let work = Path::new(env!("CARGO_TARGET_TMPDIR")).join("forcing_adjoint_switching");
+    std::fs::create_dir_all(&work).unwrap();
+    let toys = repo()
+        .join("tests/conformance/toys")
+        .canonicalize()
+        .unwrap();
+    let mut doc: Value =
+        serde_json::from_str(&std::fs::read_to_string(toys.join("data_decay.esm")).unwrap())
+            .unwrap();
+    for src in doc["data_sources"].as_object_mut().unwrap().values_mut() {
+        let u = src["source"]["url_template"].as_str().unwrap();
+        src["source"]["url_template"] = Value::from(toys.join(u).to_string_lossy().to_string());
+    }
+    let eq = &mut doc["models"]["Decay"]["equations"][1]["rhs"]["values"][0];
+    let mode = serde_json::json!({"op": "ifelse", "args": [
+        {"op": "<", "args": [{"op": "index", "args": ["Decay.u", "i"]}, 0.6]}, 3, 1]});
+    eq["expr"] = serde_json::json!({"op": "*", "args": [mode, eq["expr"].clone()]});
+    let model = work.join("data_decay_switching.esm");
+    std::fs::write(&model, doc.to_string()).unwrap();
+    for alg in ["Tsit5", "Rosenbrock23"] {
+        let rc = serde_json::json!({
+            "esm_integrator": "0.1.0", "model": model.to_string_lossy(),
+            "operators": {"decay": {"select": {"components": "Decay"}}},
+            "schedule": {"leaf": "decay", "alg": alg,
+                "control": {"reltol": 1e-8, "abstol": 1e-12, "dt_scope": "global"}},
+            "step": {"dt": 3600, "hit": ["forcing_refresh", "output"]},
+            "adjoint": {"functional": {"sum": "Decay.u", "over": "final"},
+                "wrt": ["u0", "forcing:Decay.*"]},
+        });
+        let (spec, g, _, _) = plan_run(
+            &work,
+            "switching",
+            alg,
+            rc,
+            model.clone(),
+            (81000.0, 91800.0),
+            None,
+            |_, p| p,
+        );
+        let times: Vec<f64> = g.forcing["Decay.F_k"].iter().map(|r| r.0).collect();
+        assert_eq!(
+            times,
+            [79200.0, 82800.0, 86400.0, 90000.0, 93600.0],
+            "{alg}"
+        );
+        write_compare(&work, &format!("switching.{alg}"), &compare_doc(&spec, &g));
     }
 }
 

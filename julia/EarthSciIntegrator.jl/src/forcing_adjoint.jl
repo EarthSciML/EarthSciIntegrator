@@ -22,7 +22,11 @@ struct ForcingProduct
     w::Vector{Vector{Int}}
     outs::Vector{Tuple{String, Int, Int}}
     fs::EpochSetRef
+    # The switching shifts of its shifted form (spec/methods.md §16.7, D254):
+    # `(slot, p index, cells)`, empty for the plan's own document.
+    shifts::Vector{NTuple{3, Int}}
 end
+ForcingProduct(doc, n, src, mu, w, outs, fs) = ForcingProduct(doc, n, src, mu, w, outs, fs, NTuple{3, Int}[])
 
 """The [`ForcingProduct`](@ref) of operator `name`'s document `kind`, by the plan entry's input and output names."""
 function forcing_product(name, kind, entry, L::DofLayout, pnames, doc)
@@ -189,6 +193,11 @@ function forcing_cotangent!(op::PlannedOperator, kind::Symbol, u, p, t, x)
         )
         return nothing
     end
+    # A step in a mode of its switching surfaces takes the product in its
+    # shifted form (spec/methods.md §16.7, D254), as `vjp_p!` does.
+    ref = FP.fs
+    S = shifted_product(op, FORCING_KINDS[kind], p)
+    S === nothing || ((FP, ref) = S)
     pairs = kind === :vjp ? ((x, nothing),) : kind === :ft ? ((x, 1.0),) : x
     length(pairs) <= length(FP.mu) ||
         throw(UnsupportedError("a forcing product of $(length(FP.mu)) stages called with $(length(pairs)) pairs"))
@@ -206,9 +215,9 @@ function forcing_cotangent!(op::PlannedOperator, kind::Symbol, u, p, t, x)
             end
         end
     end
-    fs = forcing_set_for(F, FP.doc.prog, t, FP.fs)
+    fs = forcing_set_for(F, FP.doc.prog, t, ref)
     scale = forcing_scale()
-    evaluate(FP.doc, U, p, t, fs) do du
+    evaluate(FP.doc, U, p, t, fs, FP.shifts) do du
         perm = FP.doc.perm
         for (n, off, len) in FP.outs
             insorted(n, A.names) || continue
