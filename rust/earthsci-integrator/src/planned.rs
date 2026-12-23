@@ -2653,8 +2653,30 @@ impl HeldState {
 
     /// The elements of the held inputs at the running group's cells; `None`
     /// outside a group.
-    fn group_elements(&self) -> Option<crate::forcing::GroupElements> {
+    fn group_elements(
+        &self,
+        reach: Option<&[Option<HeldReads>]>,
+    ) -> Option<crate::forcing::GroupElements> {
         let (sets, cells) = cell_scope()?;
+        if let Some(reach) = reach {
+            let mut out = Vec::with_capacity(reach.len());
+            for (k, reads) in reach.iter().enumerate() {
+                if self.slots[k].1 == 1 {
+                    out.push(Some(vec![0]));
+                    continue;
+                }
+                let Some(reads) = reads.as_ref() else {
+                    out.push(None);
+                    continue;
+                };
+                let mut es = Vec::new();
+                for cell in cells.chunks_exact(sets.len()) {
+                    es.extend(reads.get(cell).into_iter().flatten().copied());
+                }
+                out.push(Some(es));
+            }
+            return Some(Arc::new(out));
+        }
         let mut built = self.cell_elements.lock().unwrap_or_else(|e| e.into_inner());
         let at = match built.iter().find(|(s, _)| s[..] == sets[..]) {
             Some((_, at)) => Arc::clone(at),
@@ -2709,17 +2731,24 @@ impl HeldState {
         p: &[f64],
         t: f64,
         scope: Option<ResolvedScope>,
+        reach: Option<&[Option<HeldReads>]>,
     ) -> Result<crate::forcing::HeldSampled, String> {
-        let at = self.group_elements();
+        let at = self.group_elements(reach);
+        // Resolve the gather before leaving the group for a nonlocal reader.
+        if crate::profile::enabled() {
+            for (k, &(_, len)) in self.slots.iter().enumerate() {
+                if at.as_ref().is_none_or(|a| a[k].is_none()) {
+                    crate::profile::domain_copy("held inputs", len);
+                }
+            }
+        }
+        let _domain = reach.is_some().then(whole_domain);
         let mut buf = self.pool.take(self.slots.iter().map(|s| s.1));
         self.values.eval_resolved_scope(u, p, t, scope, |du| {
             for (k, (to, &(off, len))) in buf.vals.iter_mut().zip(&self.slots).enumerate() {
                 match at.as_ref().and_then(|at| at[k].as_ref()) {
                     Some(es) => es.iter().for_each(|&e| to[e] = du[off + e]),
-                    None => {
-                        crate::profile::domain_copy("held inputs", len);
-                        to.copy_from_slice(&du[off..off + len]);
-                    }
+                    None => to.copy_from_slice(&du[off..off + len]),
                 }
             }
         })?;
@@ -3864,11 +3893,114 @@ pub struct PlannedOperator {
     fixed: Vec<(usize, f64, String)>,
 }
 
+/// Elements of one binding read by each output cell. Unknown subscripts
+/// leave just that binding whole.
+type HeldReads = HashMap<Vec<i32>, Vec<usize>>;
+
+fn held_reads(
+    readers: &[&RhsProgram],
+    name: &str,
+    len: usize,
+    sets: &[String],
+) -> Option<HeldReads> {
+    use earthsci_ast::{contains, Expr};
+
+    // Only direct indexed reads in a derivative's output coordinates.
+    // A nested rule can bind its own indices, so don't descend into it.
+    fn accesses<'a>(x: &'a Expr, name: &str, out: &mut Vec<&'a [Expr]>) -> Option<()> {
+        if !contains(x, name) {
+            return Some(());
+        }
+        let Expr::Operator(op) = x else { return None };
+        if op.op == "index" && matches!(op.args.first(), Some(Expr::Variable(v)) if v == name) {
+            out.push(&op.args[1..]);
+            return Some(());
+        }
+        if op.any_child(&mut |v| !op.args.iter().any(|a| std::ptr::eq(a, v)) && contains(v, name)) {
+            return None;
+        }
+        for a in &op.args {
+            accesses(a, name, out)?;
+        }
+        Some(())
+    }
+    let mut by = HeldReads::new();
+    for prog in readers {
+        for eq in &prog.flattened().equations {
+            if !contains(&eq.rhs, name) {
+                continue;
+            }
+            let (Expr::Operator(lhs), Expr::Operator(rhs)) = (&eq.lhs, &eq.rhs) else {
+                return None;
+            };
+            let [Expr::Variable(output)] = lhs.args.as_slice() else {
+                return None;
+            };
+            let body = rhs.expr.as_deref()?;
+            if lhs.op != "D"
+                || rhs.op != "faq"
+                || rhs.any_child(&mut |v| !std::ptr::eq(v, body) && contains(v, name))
+            {
+                return None;
+            }
+            let row = prog.layout().block(output)?;
+            let col = prog.layout().block(name)?;
+            let vars = rhs.output_idx.as_ref()?;
+            if vars.len() != row.sets.len() || col.len() != len {
+                return None;
+            }
+            let axes = sets
+                .iter()
+                .map(|s| row.sets.iter().position(|v| v == s))
+                .collect::<Option<Vec<_>>>()?;
+            let mut reads = Vec::new();
+            accesses(body, name, &mut reads)?;
+            for x in reads.iter().flat_map(|args| args.iter()) {
+                if !earthsci_ast::free_variables(x)
+                    .iter()
+                    .all(|v| vars.contains(v))
+                {
+                    return None;
+                }
+            }
+            for cell in earthsci_integrator_planner::numeric::cells(&row.storage) {
+                let key: Vec<_> = axes.iter().map(|&d| cell[d] as i32).collect();
+                let bindings = vars
+                    .iter()
+                    .cloned()
+                    .zip(cell.iter().map(|&c| c as f64))
+                    .collect();
+                for args in &reads {
+                    if args.len() != col.sets.len() {
+                        return None;
+                    }
+                    let at = args
+                        .iter()
+                        .map(|x| {
+                            let v = earthsci_ast::evaluate(x, &bindings).ok()?;
+                            (v.fract() == 0.0).then_some(v as i64)
+                        })
+                        .collect::<Option<Vec<_>>>()?;
+                    by.entry(key.clone())
+                        .or_default()
+                        .push(col.slot(&at)? - col.base);
+                }
+            }
+        }
+    }
+    for v in by.values_mut() {
+        v.sort_unstable();
+        v.dedup();
+    }
+    (!by.is_empty()).then_some(by)
+}
+
 enum HeldScope {
     /// The readers are group-local. The producer may still lack a cell program.
     Group(Option<Arc<ScopeCells>>),
-    /// A reader requires values beyond the group's cells.
-    Domain,
+    /// Evaluate the producer over the domain, gathering the elements each
+    /// binding reads (all of them for an unresolved binding).
+    Domain(Vec<Option<HeldReads>>),
 }
 
 impl PlannedOperator {
@@ -3889,7 +4021,19 @@ impl PlannedOperator {
         if self.held_readers_at_cells(Some(sets)) {
             HeldScope::Group(held.values.cells_over(sets))
         } else {
-            HeldScope::Domain
+            let readers: Vec<_> = std::iter::once(&self.rhs)
+                .chain(self.jacobian.iter())
+                .chain(self.time.iter().map(|t| &t.0))
+                .filter(|d| d.held.is_some())
+                .map(|d| d.prog.program())
+                .collect();
+            HeldScope::Domain(
+                held.names
+                    .iter()
+                    .zip(&held.slots)
+                    .map(|(name, &(_, len))| held_reads(&readers, name, len, sets))
+                    .collect(),
+            )
         }
     }
 
@@ -4879,7 +5023,7 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
             // there too (D283).
             let sample = || {
                 let Some((sets, cells)) = cell_scope() else {
-                    return h.sample_held(u, p, t, None);
+                    return h.sample_held(u, p, t, None, None);
                 };
                 let external;
                 let scope = match self.held_cells.iter().find(|(s, _)| s[..] == sets[..]) {
@@ -4890,22 +5034,17 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
                         &external
                     }
                 };
-                let at_cells = match scope {
-                    HeldScope::Group(program) => program.clone().map(|program| (program, cells)),
-                    HeldScope::Domain => {
-                        let n = h.slots.iter().map(|s| s.1).sum();
-                        crate::profile::domain_copy("held inputs", n);
-                        None
+                let (at_cells, reach) = match scope {
+                    HeldScope::Group(program) => {
+                        (program.clone().map(|program| (program, cells)), None)
                     }
+                    HeldScope::Domain(reach) => (None, Some(reach.as_slice())),
                 };
                 crate::profile::group_sample(
                     crate::profile::Sample::HeldInputs,
                     at_cells.is_none(),
                 );
-                // `sample_held` takes the active scope's elements: a sample
-                // over the whole domain leaves the group's scope.
-                let _scope = matches!(scope, HeldScope::Domain).then(whole_domain);
-                h.sample_held(u, p, t, at_cells)
+                h.sample_held(u, p, t, at_cells, reach)
             };
             let current = match TrialHoldScope::take(id, &h.names, sample) {
                 Ok(values) => Some(values),
@@ -8547,6 +8686,10 @@ impl crate::algebraic::FrozenEval for PlannedFrozen {
         if !crate::algebraic::FrozenEval::at_cells(self) || !self.resid.plain_at_cells() {
             return None;
         }
+        crate::algebraic::FrozenEval::switching_elements(self)
+    }
+
+    fn switching_elements(&self) -> Option<Arc<crate::algebraic::HeldElements>> {
         let (sets, cells) = cell_scope()?;
         let doc = self.observeds.as_ref().unwrap_or(&self.resid);
         let d = sets.len().max(1);

@@ -24,8 +24,8 @@ fn ix(v: &str, i: Value) -> Value {
 }
 
 /// The next cell, the last one's own.
-fn next() -> Value {
-    json!({"op": "min", "args": [{"op": "+", "args": ["i", 1]}, 4]})
+fn next(n: usize) -> Value {
+    json!({"op": "min", "args": [{"op": "+", "args": ["i", 1]}, n]})
 }
 
 /// Boxes, one per element of `c`, `x' = rate`, with the observeds `observeds` (name, shape,
@@ -127,13 +127,17 @@ fn run(case: &str, dir: &Path, whole: bool) -> ForwardRun<f64> {
     for (_, counts) in samples.as_object().unwrap() {
         assert_scope(case, counts, whole);
     }
-    // What was copied at the domain's length: nothing where every reader is
-    // at the group.
+    // Only a reader of another cell's regime needs full switching values.
     let copied = profile::domain_copies();
-    let copied = copied
-        .iter()
-        .any(|(w, ..)| w.starts_with("held") || w.starts_with("switching"));
-    assert_eq!(copied, whole, "{case}: {:?}", profile::domain_copies());
+    assert!(
+        copied.iter().all(|(w, ..)| !w.starts_with("held")),
+        "{case}: {copied:?}"
+    );
+    assert_eq!(
+        copied.iter().any(|(w, ..)| w.starts_with("switching")),
+        whole && samples.get("switching_values").is_some(),
+        "{case}: {copied:?}"
+    );
     first.unwrap()
 }
 
@@ -183,7 +187,7 @@ fn a_leaf_holds_its_inputs_at_every_element_it_reads() {
     let case = "next cell";
     let dir = inputs(
         "next",
-        minus_x(ix("H", next())),
+        minus_x(ix("H", next(C.len()))),
         std::slice::from_ref(&h),
         &C,
         euler(json!(["Box.H"])),
@@ -191,24 +195,43 @@ fn a_leaf_holds_its_inputs_at_every_element_it_reads() {
     check(case, &run(case, &dir, true), |i, t| {
         C[usize::min(i + 1, 3)] * (1.0 + t)
     });
-    let samples = profile::report()["run"]["group_samples"]["held_inputs"]["domain"]
-        .as_u64()
-        .unwrap();
-    assert!(profile::domain_copies().contains(&(
-        "held inputs",
-        samples,
-        samples * C.len() as u64 * 8,
-    )));
-
     // Its own cell, with an input that has no cell: EarthSciAST has no
     // evaluation at cells of a rule that reads one.
     let case = "own cell and a scalar";
     let g = ("G", json!([]), growth.clone());
     let rate = minus_x(json!({"op": "*", "args": [ix("H", here()), "G"]}));
-    let dir = inputs("own", rate, &[h, g], &C, euler(json!(["Box.H", "Box.G"])));
+    let dir = inputs(
+        "own",
+        rate.clone(),
+        &[h.clone(), g.clone()],
+        &C,
+        euler(json!(["Box.H", "Box.G"])),
+    );
     check(case, &run(case, &dir, true), |i, t| {
         C[i] * (1.0 + t) * (1.0 + t)
     });
+
+    // Doubling the groups still gathers no full held arrays.
+    let neighbor = next(8);
+    for (case, rate, held, freeze) in [
+        (
+            "next8",
+            minus_x(ix("H", neighbor)),
+            vec![h.clone()],
+            json!(["Box.H"]),
+        ),
+        ("own8", rate, vec![h, g], json!(["Box.H", "Box.G"])),
+    ] {
+        let dir = inputs(case, rate, &held, &[0.5; 8], euler(freeze));
+        let samples = group_samples(&load(case, &dir, &[]));
+        assert_eq!(samples["held_inputs"]["domain"], 64);
+        assert!(
+            profile::domain_copies()
+                .iter()
+                .all(|(w, ..)| !w.starts_with("held")),
+            "{case}"
+        );
+    }
 
     // A located regime of the next cell: the run of the model whose own
     // regime is that one.
@@ -226,7 +249,13 @@ fn a_leaf_holds_its_inputs_at_every_element_it_reads() {
         )
     };
     let of = |i: Value| minus_x(ix("on", i));
-    let far = inputs("regime", of(next()), &[on(here())], &C, trials.clone());
+    let far = inputs(
+        "regime",
+        of(next(C.len())),
+        &[on(here())],
+        &C,
+        trials.clone(),
+    );
     let own = inputs(
         "regime_own",
         of(here()),
@@ -251,7 +280,7 @@ fn a_leaf_holds_its_inputs_at_every_element_it_reads() {
 
     // The leaf reads its own on[i]. Only the producer reads a neighboring
     // state, so both producer documents fall back to whole-domain evaluation.
-    let above = json!({"op": ">", "args": [ix("Source.y", next()), 10.0]});
+    let above = json!({"op": ">", "args": [ix("Source.y", next(C.len())), 10.0]});
     let remote_producer = (
         "on",
         json!(["cell"]),
@@ -304,6 +333,10 @@ fn a_leaf_holds_its_inputs_at_every_element_it_reads() {
         &samples["switching_values"],
         true,
     );
+
+    assert!(profile::domain_copies()
+        .iter()
+        .all(|(w, ..)| !w.starts_with("switching")));
 
     // A leaf that binds its step size and reads an array parameter: no group
     // compares or copies the array parameters, the estimate of its first

@@ -285,7 +285,7 @@ impl ActiveGroupLocate<'_> {
     fn eval<T: Scalar>(&self, u: &[T], p: &[f64], t: f64) -> Result<Regime, Error> {
         let read = |j: usize| u[j].to_f64();
         if crate::profile::enabled() && crate::planned::in_cell_scope() {
-            let at_cells = self.held.is_some() || self.doc.at_cells();
+            let at_cells = self.doc.at_cells();
             crate::profile::group_sample(
                 crate::profile::Sample::SwitchingValues,
                 self.whole || !at_cells,
@@ -4532,7 +4532,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
             ActiveGroupLocate {
                 locate: l,
                 whole,
-                held: (!whole).then(|| l.doc.held_elements()).flatten(),
+                held: (!whole).then(|| l.doc.switching_elements()).flatten(),
             }
         });
         let loc = loc.as_ref();
@@ -8078,46 +8078,83 @@ pub(crate) fn glob(pat: &str, s: &str) -> bool {
 mod tests {
     use super::*;
 
+    use crate::planned::ParamScope;
+    struct ScopedLimit(usize);
+    impl crate::algebraic::FrozenEval for ScopedLimit {
+        fn values(&self, _: &[f64], p: &[f64], _: f64) -> Result<Vec<Vec<f64>>, String> {
+            assert_eq!(p[self.0], 0.25, "the map's parameter value");
+            assert!(
+                ParamScope::has_binding_buffers(p),
+                "the group's parameter pool"
+            );
+            Ok(vec![vec![1.0]])
+        }
+        fn has_jacobian(&self) -> bool {
+            false
+        }
+        fn jacobian(
+            &self,
+            _: &[f64],
+            _: &[f64],
+            _: f64,
+        ) -> Result<crate::algebraic::Entries, String> {
+            unreachable!()
+        }
+        fn jacobian_at(
+            &self,
+            _: &[f64],
+            _: &[Vec<f64>],
+            _: &[f64],
+            _: f64,
+        ) -> Result<crate::algebraic::Entries, String> {
+            unreachable!()
+        }
+        fn names(&self) -> &[String] {
+            &[]
+        }
+    }
+
+    #[test]
+    fn repeated_switch_masks_only_the_matching_global_element() {
+        let locate = GroupLocate {
+            doc: Arc::new(ScopedLimit(0)),
+            located: Arc::from(["on".to_string()]),
+            of: vec![0],
+        };
+        let held = Arc::new(crate::algebraic::HeldElements {
+            cells: Arc::from([2]),
+            sizes: vec![6, 6],
+            elements: vec![vec![3, 4], vec![2, 3, 4]],
+        });
+        let active = ActiveGroupLocate {
+            locate: &locate,
+            whole: false,
+            held: Some(held.clone()),
+        };
+        let regime = |on, sign| Regime {
+            values: vec![on, vec![sign; 3]],
+            held: Some(held.clone()),
+        };
+        let pre = regime(vec![0., 0.], -1.);
+        let post = regime(vec![1., 0.], 1.);
+        let end = regime(vec![0., 1.], -1.);
+        let masks = active.without_repeats(&active.masks(), (&pre, &post), &post, &end);
+        assert_eq!(
+            masks,
+            [Some(vec![false, true]), Some(vec![true, false, true])]
+        );
+        let changed = active.changed(&masks, &post, &end);
+        assert_eq!(
+            active.monitors(&masks, &changed, &post, &end),
+            [(1, 0, 1.), (1, 2, 1.)]
+        );
+    }
+
     #[test]
     fn grouped_subcycles_scope_parameters_written_by_a_map() {
         use crate::forcing::DataOptions;
-        use crate::planned::{load_plan_files_with, ParamScope};
+        use crate::planned::load_plan_files_with;
         use earthsci_integrator_planner::{astdiff::AstDiffBands, plan_in_memory, Options};
-
-        struct ScopedLimit(usize);
-        impl crate::algebraic::FrozenEval for ScopedLimit {
-            fn values(&self, _: &[f64], p: &[f64], _: f64) -> Result<Vec<Vec<f64>>, String> {
-                assert_eq!(p[self.0], 0.25, "the map's parameter value");
-                assert!(
-                    ParamScope::has_binding_buffers(p),
-                    "the group's parameter pool"
-                );
-                Ok(vec![vec![1.0]])
-            }
-            fn has_jacobian(&self) -> bool {
-                false
-            }
-            fn jacobian(
-                &self,
-                _: &[f64],
-                _: &[f64],
-                _: f64,
-            ) -> Result<crate::algebraic::Entries, String> {
-                unreachable!()
-            }
-            fn jacobian_at(
-                &self,
-                _: &[f64],
-                _: &[Vec<f64>],
-                _: &[f64],
-                _: f64,
-            ) -> Result<crate::algebraic::Entries, String> {
-                unreachable!()
-            }
-            fn names(&self) -> &[String] {
-                &[]
-            }
-        }
 
         let config = serde_json::json!({
             "esm_integrator": "0.1.0", "model": "model.esm",
