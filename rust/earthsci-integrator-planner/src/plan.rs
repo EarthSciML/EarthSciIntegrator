@@ -2550,12 +2550,12 @@ impl Planned {
         Ok(out)
     }
 
-    /// The operators §6.7 gives a time-derivative document: those whose
-    /// `structure.depends_on_t` is true that a `leaf` or `coupled` node
-    /// whose resolved method is a Rosenbrock method advances (not through
-    /// its `frozen` entries alone), in code-point order (D102). The walk is
-    /// the schedule's: `sequence` and `strang` children, the `subcycle` and
-    /// `every` child.
+    /// The operators a Rosenbrock leaf (or `coupled` node) advances, each
+    /// with the largest stage count of those methods (§6.6, M4).
+    pub fn rosenbrock_stages(&self) -> BTreeMap<String, usize> {
+        self.stage_counts(false)
+    }
+
     /// The operators whose reverse step takes second-order products
     /// (§6.6, M4): those a Rosenbrock leaf (or `coupled` node) advances,
     /// with the method's stage count, and those a linearized implicit step
@@ -2564,6 +2564,10 @@ impl Planned {
     /// node with it, the operators of its implicit part). Each has the
     /// largest count.
     pub fn second_order_stages(&self) -> BTreeMap<String, usize> {
+        self.stage_counts(true)
+    }
+
+    fn stage_counts(&self, include_linearized: bool) -> BTreeMap<String, usize> {
         let mut out = BTreeMap::new();
         fn list(ops: Option<&Value>) -> Vec<String> {
             match ops {
@@ -2575,14 +2579,14 @@ impl Planned {
                 _ => vec![],
             }
         }
-        fn walk(n: &Value, out: &mut BTreeMap<String, usize>) {
+        fn walk(n: &Value, include_linearized: bool, out: &mut BTreeMap<String, usize>) {
             for k in ["leaf", "coupled"] {
                 let Some(ops) = n.get(k) else { continue };
                 let Some(alg) = n.get("alg").and_then(Value::as_str) else {
                     continue;
                 };
-                let linearized =
-                    n.get("implicit_solve").and_then(Value::as_str) == Some("linearized");
+                let linearized = include_linearized
+                    && n.get("implicit_solve").and_then(Value::as_str) == Some("linearized");
                 let (names, stages) = if matches!(strategy::family(alg), Some(Family::Rosenbrock)) {
                     let Some(tab) = earthsci_integrator_solvers::tableau::tableau(alg) else {
                         continue;
@@ -2602,19 +2606,25 @@ impl Planned {
             }
             for k in ["sequence", "strang"] {
                 for c in n.get(k).and_then(Value::as_array).into_iter().flatten() {
-                    walk(c, out);
+                    walk(c, include_linearized, out);
                 }
             }
             for k in ["subcycle", "every"] {
                 if let Some(c) = n.get(k) {
-                    walk(c, out);
+                    walk(c, include_linearized, out);
                 }
             }
         }
-        walk(&self.resolved_schedule, &mut out);
+        walk(&self.resolved_schedule, include_linearized, &mut out);
         out
     }
 
+    /// The operators §6.7 gives a time-derivative document: those whose
+    /// `structure.depends_on_t` is true that a `leaf` or `coupled` node
+    /// whose resolved method is a Rosenbrock method advances (not through
+    /// its `frozen` entries alone), in code-point order (D102). The walk is
+    /// the schedule's: `sequence` and `strang` children, the `subcycle` and
+    /// `every` child.
     pub fn rosenbrock_time_operators(&self) -> Vec<String> {
         let mut out = BTreeSet::new();
         fn walk(n: &Value, out: &mut Vec<(String, Vec<String>)>) {

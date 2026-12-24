@@ -273,6 +273,17 @@ fn planned_with(fixture: &str, case: &str, validate: Validate) -> Planned {
         .unwrap_or_else(|e| panic!("{fixture}/{case}: {e}"))
 }
 
+#[test]
+fn rosenbrock_stages_exclude_linearized_steps() {
+    let ros = planned("forcing_box", "rosenbrock");
+    assert!(ros.rosenbrock_stages().contains_key("a"));
+    assert_eq!(ros.rosenbrock_stages(), ros.second_order_stages());
+
+    let be = planned("forcing_box", "backward_euler_linearized");
+    assert!(be.rosenbrock_stages().is_empty());
+    assert_eq!(be.second_order_stages()["a"], 1);
+}
+
 fn plan_observed_shape_variant(
     fixture: &str,
     case: &str,

@@ -178,7 +178,7 @@ impl ForcingAdjointRegistry {
                 .collect(),
             anchors: info.anchors,
             state: Mutex::new(State {
-                acc: BTreeMap::new(),
+                acc: names.iter().map(|n| (n.clone(), BTreeMap::new())).collect(),
                 pending,
                 done: names.iter().map(|n| (n.clone(), Vec::new())).collect(),
                 error: None,
@@ -341,7 +341,7 @@ impl ForcingAdjoint {
         crate::planned::field_work::add(&crate::planned::field_work::FORCING_ELEMENTS, du.len());
         let ts = &self.anchors[name][k];
         let mut st = self.state.lock().expect("forcing adjoint");
-        let accs = st.acc.entry(name.to_string()).or_default();
+        let accs = st.acc.get_mut(name).expect("a matched parameter");
         for (j, &a) in ts.iter().enumerate() {
             let acc = accs.entry(Key(a)).or_insert_with(|| vec![0.0; m]);
             match bx {
@@ -780,4 +780,27 @@ mod zarr_sink {
             Ok(())
         }
     }
+}
+
+#[test]
+fn forcing_accumulators_are_initialized_before_add() {
+    let registry = Arc::new(ForcingAdjointRegistry {
+        records: BTreeMap::from([("temp".into(), 1)]),
+        shapes: BTreeMap::from([("temp".into(), vec![1])]),
+        info: Some(Arc::new(|_, _| {
+            Ok(RecordInfo {
+                anchors: BTreeMap::from([("temp".into(), vec![vec![0.0]])]),
+                meta: BTreeMap::new(),
+            })
+        })),
+        ..Default::default()
+    });
+    let names = ["temp".into()];
+    let epochs = registry.epochs(&names, &[0.0]).unwrap();
+    let guard = registry.start(&names, &[0.0], &epochs).unwrap();
+    let adj = &guard.adjoint;
+    assert!(adj.state.lock().unwrap().acc["temp"].is_empty());
+    adj.add("temp", 0, &[2.0], None);
+    adj.add("temp", 0, &[3.0], None);
+    assert_eq!(adj.state.lock().unwrap().acc["temp"][&Key(0.0)], [5.0]);
 }
