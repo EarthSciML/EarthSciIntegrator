@@ -14,7 +14,7 @@ using TOML
 @isdefined(REPO) || include("paths.jl")
 const CASES_FILE = joinpath(REPO, "tests", "conformance", "m1", "cases.json")
 const REFERENCE_DIR = joinpath(REPO, "tests", "conformance", "m1", "reference")
-const RESULTS_DIR = get(ENV, "EARTHSCIINTEGRATOR_RESULTS", joinpath(@__DIR__, "results"))
+const RESULTS_DIR = results_dir()
 
 @testset "M1 reference generator declares its Verner dependency" begin
     deps = TOML.parsefile(joinpath(REFERENCE_DIR, "Project.toml"))["deps"]
