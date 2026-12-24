@@ -84,6 +84,23 @@ fn run(case: &str, by: Value, reuse: bool, threads: usize) -> (Vec<u64>, (u64, u
                 json!({"leaf": "keep", "alg": "ForwardEuler", "dt": "step"}),
             );
     }
+    if case.starts_with("two levels") {
+        // Two rates per cell, of which the leaf reads the first; the one at
+        // the level `case` names depends on the step size.
+        let on = if case.ends_with("read") {
+            [1.0, 0.0]
+        } else {
+            [0.0, 1.0]
+        };
+        model["index_sets"]["level"] = json!({"kind": "interval", "size": 2});
+        let bx = &mut model["models"]["Box"];
+        bx["variables"]["k"]["shape"] = json!(["cell", "level"]);
+        bx["variables"]["w"] = json!({"type": "parameter", "shape": ["level"], "default": on});
+        bx["equations"][0]["rhs"]["expr"]["args"][1] =
+            json!({"op": "index", "args": ["k", "i", 1]});
+        bx["equations"][1]["rhs"]["output_idx"] = json!(["i", "l"]);
+        bx["equations"][1]["rhs"]["ranges"]["l"] = json!({"from": "level"});
+    }
     if case == "next cell" {
         let bx = &mut model["models"]["Box"];
         bx["variables"]["w"] =
@@ -187,5 +204,21 @@ fn a_kept_jacobian_serves_only_the_held_inputs_it_was_formed_with() {
             formed > 0 && reused == 0,
             "{formed} formed, {reused} reused"
         );
+    }
+
+    // Of its cell's two rates the leaf reads one: the sample is defined there
+    // alone (§18.5), so the other's change refuses no Jacobian (D290).
+    let by_level = || json!({"op": "*", "args": ["h", {"op": "index", "args": ["w", "l"]}]});
+    for (case, reuses) in [("two levels, other", true), ("two levels, read", false)] {
+        let (without, _) = run(case, by_level(), false, 1);
+        for threads in [1, 4] {
+            let (with, (formed, reused)) = run(case, by_level(), true, threads);
+            println!("{case}, {threads} threads: {formed} formed, {reused} reused");
+            assert_eq!(with, without, "{case}");
+            assert!(
+                formed > 0 && (reused > 0) == reuses,
+                "{case}: {formed} formed, {reused} reused"
+            );
+        }
     }
 }
