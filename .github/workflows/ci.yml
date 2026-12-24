@@ -154,6 +154,8 @@ jobs:
           JULIA_NUM_THREADS: "4"
           # Limit the compiled variants stored for each package.
           JULIA_MAX_NUM_PRECOMPILE_FILES: "3"
+          # The directory uploaded below for the comparison with Rust.
+          EARTHSCIINTEGRATOR_RESULTS: ${{ github.workspace }}/julia/EarthSciIntegrator.jl/test/results
       - name: Check whether to save the Julia depot
         id: julia-depot-save
         if: steps.julia-depot-before.outcome == 'success'

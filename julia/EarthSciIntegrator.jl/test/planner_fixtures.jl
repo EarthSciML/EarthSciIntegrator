@@ -1276,8 +1276,8 @@ end
         # flattened system, which is what the sum reads (as in Rust).
         r = :no_edit
         for o in names
-            flat = E.DerivedDocument(b.ops[o].rhs.doc).flat
-            i = findfirst(eq -> eq.lhs isa EarthSciAST.VarExpr, flat.equations)
+            flat = E.DerivedDocument(deepcopy(b.ops[o].rhs.doc)).flat
+            i = findfirst(eq -> E.defined_name(eq.lhs) !== nothing, flat.equations)
             i === nothing && continue
             deleteat!(flat.equations, i)
             ds = Any[(x == o ? (x, flat) : (x, b.ops[x].rhs.flat)) for x in names]
@@ -1369,8 +1369,8 @@ end
         ctx = EarthSciIntegrator.plan_context(inp, b)
         m = ctx.model
         terms = EarthSciIntegrator.build_terms(m)
-        # §4.1, as planning marks them: the documents declare the used
-        # data-fed parameters only.
+        # As in `plan()` (§4.1), mark used forcing before building documents.
+        # Only marked data-fed parameters are declared.
         EarthSciIntegrator.mark_used_forcing!(m, terms)
         probe = EarthSciIntegrator.probe_band_dicts(b, ctx, terms)
         # The probe itself succeeds, so planning does not split it.
@@ -1572,7 +1572,8 @@ end
                 EarthSciIntegrator.check_reserved_names(inp.file)
                 c = EarthSciIntegrator.plan_context(inp, b)
                 ts = EarthSciIntegrator.build_terms(c.model)
-                EarthSciIntegrator.mark_used_forcing!(c.model, ts)   # §4.1, as planning does
+                # Match the forcing setup in `plan()` (§4.1).
+                EarthSciIntegrator.mark_used_forcing!(c.model, ts)
                 c, ts
             catch e
                 e isa PlannerRefusal || rethrow()
