@@ -263,6 +263,13 @@ fn an_adaptive_leaf_keeps_its_groups_step_control() {
     let (both, spec) = run(&path, &path.with_file_name("plan"));
     let (x, taken) = (last(&both, &spec, "Box.x"), steps(&both));
     assert_eq!(taken.len(), 8, "two groups in four macro steps");
+    // With one substep per macro step, an ungrouped run gives an independent
+    // reference for the PI error history carried across macro steps.
+    let mut reference = rc;
+    reference["schedule"]["sequence"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("group");
     for g in 0..2 {
         let mut cell = model.clone();
         cell["index_sets"]["cell"]["size"] = 1.into();
@@ -270,7 +277,7 @@ fn an_adaptive_leaf_keeps_its_groups_step_control() {
         for p in ["c", "s"] {
             vars[p]["default"] = json!([vars[p]["default"][g].clone()]);
         }
-        let path = write_inputs(&format!("{test}_{g}"), rc.clone(), cell);
+        let path = write_inputs(&format!("{test}_{g}"), reference.clone(), cell);
         let (one, ospec) = run(&path, &path.with_file_name("plan"));
         let own: Vec<_> = taken.iter().skip(g).step_by(2).cloned().collect();
         assert_eq!(steps(&one), own, "cell {}", g + 1);

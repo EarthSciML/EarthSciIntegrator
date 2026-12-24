@@ -894,6 +894,9 @@ end
         @test run.retcode == "Success"
         taken = steps(run)
         @test length(taken) == 8   # two groups in four macro steps
+        # With one substep per macro step, an ungrouped run gives an independent
+        # reference for the PI error history carried across macro steps.
+        delete!(node, "group")
         for g in 1:2
             one, opp = _sg_run(config, _sg_cell_model(g))
             own = taken[g:2:end]
