@@ -15,7 +15,7 @@ use crate::leaf::{
     landing_tol, stop_rule, BindKind, CompactStepData, DomainSpec, DtMode, LeafCall, LeafMethod,
     LeafSpec, StepData,
 };
-use crate::operator::{ColumnVariables, MapOperator, Operator, Structure};
+use crate::operator::{Call, ColumnVariables, MapOperator, Operator, Structure};
 use crate::restart::{RestartFile, RestartFrom, RestartSpec, SinkPosition};
 use crate::tape::{Checkpoint, FileCheckpoints, LeafPersist, Retcode, Tape, TapeRecord};
 use crate::toy::ToyProblem;
@@ -276,13 +276,14 @@ impl Regime {
 /// [`GroupLocate`] for one running group.
 struct ActiveGroupLocate<'a> {
     locate: &'a GroupLocate,
-    /// Whether a leaf of the running group reads a held input beyond it: it
-    /// then takes the located regimes there too, so the document is
-    /// evaluated over the whole domain (D283).
-    whole: bool,
-    /// The running group's elements of the entries, the only ones a
-    /// [`Regime`] then holds.
+    /// The elements of the regimes that the group's leaves read, whatever
+    /// cells they are at, and of their switching functions: the only ones a
+    /// [`Regime`] holds, and those a crossing is found at (spec/methods.md
+    /// §18.6). `None` for a document that cannot say.
     held: Option<Arc<crate::algebraic::HeldElements>>,
+    /// Whether the document is evaluated at `held`'s cells, and not over
+    /// the whole domain.
+    at_cells: bool,
 }
 
 impl<'a> std::ops::Deref for ActiveGroupLocate<'a> {
@@ -294,24 +295,38 @@ impl<'a> std::ops::Deref for ActiveGroupLocate<'a> {
 }
 
 impl ActiveGroupLocate<'_> {
-    /// Only regimes are pinned for readers. Switching functions stay at the group's cells.
-    fn include_reads(&mut self, name: &str, reads: Option<&[usize]>) {
-        let Some(k) = self.locate.located.iter().position(|n| n == name) else {
-            return;
-        };
-        let Some(held) = &mut self.held else { return };
-        let h = Arc::make_mut(held);
-        let es = &mut h.elements[k];
-        if es.len() == h.sizes[k] {
-            return;
-        }
-        match reads {
-            Some(r) if r.iter().all(|&e| e < h.sizes[k]) => {
-                es.extend_from_slice(r);
-                es.sort_unstable();
-                es.dedup();
+    /// `locate` for the group that runs in the calling thread's cell scope
+    /// with the leaves `leaves`.
+    fn new<'a, T: Scalar>(
+        locate: &'a GroupLocate,
+        leaves: impl Iterator<Item = &'a LeafSpec<T>>,
+    ) -> ActiveGroupLocate<'a> {
+        let mut reads: Vec<Option<Vec<usize>>> = vec![Some(Vec::new()); locate.located.len()];
+        for l in leaves {
+            for (op, calls) in l.ops.iter().chain(&l.frozen).zip(&l.calls) {
+                let known = op.held_reads(calls, &mut |name, es| {
+                    let Some(k) = locate.located.iter().position(|n| n == name) else {
+                        return;
+                    };
+                    match (&mut reads[k], es) {
+                        (Some(to), Some(es)) => to.extend_from_slice(es),
+                        (to, _) => *to = None,
+                    }
+                });
+                if !known {
+                    reads.fill(None);
+                }
             }
-            _ => *es = (0..h.sizes[k]).collect(),
+        }
+        for es in reads.iter_mut().flatten() {
+            es.sort_unstable();
+            es.dedup();
+        }
+        let (held, at_cells) = locate.doc.regime_elements(&reads, &locate.of).unzip();
+        ActiveGroupLocate {
+            locate,
+            held,
+            at_cells: at_cells.unwrap_or(false),
         }
     }
 
@@ -319,13 +334,14 @@ impl ActiveGroupLocate<'_> {
     fn eval<T: Scalar>(&self, u: &[T], p: &[f64], t: f64) -> Result<Regime, Error> {
         let read = |j: usize| u[j].to_f64();
         if crate::profile::enabled() && crate::planned::in_cell_scope() {
-            let at_cells = self.doc.at_cells();
-            crate::profile::group_sample(
-                crate::profile::Sample::SwitchingValues,
-                self.whole || !at_cells,
-            );
+            crate::profile::group_sample(crate::profile::Sample::SwitchingValues, !self.at_cells);
         }
-        let scope = self.whole.then(crate::planned::whole_domain);
+        let scope = match (&self.held, crate::planned::cell_scope_sets()) {
+            (Some(h), Some(sets)) if self.at_cells => {
+                crate::planned::CellScope::enter(sets, h.cells.clone())
+            }
+            _ => crate::planned::whole_domain(),
+        };
         let values = match &self.held {
             Some(h) => self.doc.values_held(h, &read, None, p, t).map(|v| v.0),
             None => self.doc.values_by(&read, u.len(), p, t),
@@ -348,15 +364,10 @@ impl ActiveGroupLocate<'_> {
         Ok(regime)
     }
 
-    /// Each entry's elements at the running group's cells (spec/methods.md
-    /// §18.5): `None` for all of those held.
+    /// The elements of each entry a crossing is found at: `None` for all of
+    /// those held.
     fn masks(&self) -> Vec<Option<Vec<bool>>> {
-        (0..self.located.len() + self.of.len())
-            .map(|m| match &self.held {
-                Some(h) if h.elements[m].len() < h.sizes[m] => None,
-                _ => self.doc.convergence_elements(m),
-            })
-            .collect()
+        vec![None; self.located.len() + self.of.len()]
     }
 
     /// The located observeds whose values differ between `a` and `b` at the
@@ -1639,6 +1650,7 @@ impl<T: Scalar> Schedule<T> {
             self.restrict = None;
             let child = built?;
             let leaves: Vec<usize> = (first_leaf..self.leaves.len()).collect();
+            self.share_calls(first_leaf, &sets);
             let mut err: Vec<usize> = leaves
                 .iter()
                 .flat_map(|&k| self.leaves[k].dofs.iter().copied())
@@ -1755,6 +1767,36 @@ impl<T: Scalar> Schedule<T> {
             return 1;
         }
         l.method.order().max(1)
+    }
+
+    /// Gives every leaf from `first` on, those of one group's child, the
+    /// calls that any of them makes of an operator with held inputs, and
+    /// prepares those for the groups' sets.
+    fn share_calls(&mut self, first: usize, sets: &[String]) {
+        let ops = |l: &LeafSpec<T>| -> Vec<_> { l.ops.iter().chain(&l.frozen).cloned().collect() };
+        let id = |op: &Arc<dyn Operator<T>>| Arc::as_ptr(op).cast::<()>();
+        let mut of: HashMap<*const (), Vec<Call>> = HashMap::new();
+        for l in &self.leaves[first..] {
+            for (op, calls) in ops(l).iter().zip(&l.calls).filter(|(op, _)| op.holds()) {
+                let all = of.entry(id(op)).or_default();
+                all.extend(
+                    calls
+                        .iter()
+                        .filter(|c| !all.contains(c))
+                        .collect::<Vec<_>>(),
+                );
+            }
+        }
+        for l in &mut self.leaves[first..] {
+            for (op, calls) in ops(l).iter().zip(&mut l.calls) {
+                if let Some(all) = of.get(&id(op)) {
+                    calls.clone_from(all);
+                    if !sets.is_empty() {
+                        op.prepare_held(sets, all);
+                    }
+                }
+            }
+        }
     }
 
     /// The DOFs a grouped subcycle's child at a group writes (D208), or
@@ -2315,6 +2357,7 @@ fn build_leaf_at<T: Scalar>(
         }
     };
     // Calls the method and its adjoint need (operator-interface.md §3).
+    let mut all_calls = Vec::with_capacity(ops.len());
     for (k, op) in ops.iter().enumerate() {
         // An IMEX Euler leaf's explicit-part operators never enter W.
         let in_w = imex_implicit.get(k).copied().unwrap_or(true);
@@ -2341,6 +2384,7 @@ fn build_leaf_at<T: Scalar>(
                 )));
             }
         }
+        all_calls.push(calls);
     }
 
     // The structure before dense_lu stores it dense: a scoped leaf's cells.
@@ -2546,6 +2590,8 @@ fn build_leaf_at<T: Scalar>(
             "leaf {id}: frozen operators on a cell or shard scoped leaf are not implemented (D145)"
         )));
     }
+    // A frozen operator adds its right-hand side only.
+    all_calls.extend(frozen.iter().map(|_| vec![Call::Rhs]));
     Ok(LeafSpec {
         id: id.to_string(),
         ops,
@@ -2571,6 +2617,7 @@ fn build_leaf_at<T: Scalar>(
         integrand: None,
         integrand_const: Vec::new(),
         imex_implicit,
+        calls: all_calls,
         work: Default::default(),
         bound_work: Default::default(),
         scope,
@@ -4561,21 +4608,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         let expo = 1.0 / (f64::from(tol.order) + 1.0);
         let loc = tol.locate.as_ref().map(|l| {
             let leaves = gr.leaves.iter().map(|&k| &self.sched.leaves[k]);
-            let ops = leaves.flat_map(|l| l.ops.iter().chain(&l.frozen));
-            let mut active = ActiveGroupLocate {
-                locate: l,
-                whole: false,
-                held: l.doc.switching_elements(),
-            };
-            for op in ops.filter(|o| !o.held_in_group()) {
-                active.whole = true;
-                if !op.visit_held_reads(&mut |name, reads| active.include_reads(name, reads)) {
-                    active.held = None;
-                    break;
-                }
-            }
-            // A neighbour's regime that a leaf reads is compared as the group's own
-            // are, so its switch ends a trial too (#383).
+            let active = ActiveGroupLocate::new(l, leaves);
             let masks = active.masks();
             (active, masks)
         });
@@ -8170,8 +8203,8 @@ mod tests {
         });
         let active = ActiveGroupLocate {
             locate: &locate,
-            whole: false,
             held: Some(held.clone()),
+            at_cells: true,
         };
         let regime = |on, sign| Regime {
             values: vec![on, vec![sign; 3]],

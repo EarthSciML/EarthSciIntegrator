@@ -3,14 +3,18 @@
 //! evaluation at the group's cells leaves elsewhere changes nothing. One
 //! test, because what is left there is set for the process.
 
+use earthsci_integrator::algebraic::{Entries, FrozenEval, HeldElements, ValuesWithResidual};
 use earthsci_integrator::forcing::DataOptions;
 use earthsci_integrator::planned::{load_plan_with_array_inputs, set_unspecified};
 use earthsci_integrator::profile;
-use earthsci_integrator::schedule::{ForwardRun, GroupLocate, RunSpec, SNode};
+use earthsci_integrator::schedule::{locate_stats, ForwardRun, GroupLocate, RunSpec, SNode};
 use earthsci_integrator_planner::astdiff::AstDiffBands;
 use earthsci_integrator_planner::{plan, Options};
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::thread::ThreadId;
 
 const C: [f64; 4] = [0.5, 0.7, 0.9, 1.1];
 
@@ -92,7 +96,7 @@ fn load(case: &str, dir: &Path, arrays: &[&str]) -> RunSpec<f64> {
 
 /// The run's outputs and substeps, the same with whatever is left at the
 /// elements an evaluation at cells does not specify, on one thread and on
-/// several; `whole` when it samples over the whole domain.
+/// several; `whole` when it samples held inputs over the whole domain.
 fn run(case: &str, dir: &Path, whole: bool) -> ForwardRun<f64> {
     let spec = load(case, dir, &[]);
     let bits = |r: &ForwardRun<f64>| -> Vec<Vec<u64>> {
@@ -125,8 +129,9 @@ fn run(case: &str, dir: &Path, whole: bool) -> ForwardRun<f64> {
     set_unspecified(0.0);
     let samples = group_samples(&spec);
     assert!(samples.as_object().is_some_and(|s| !s.is_empty()));
-    for (_, counts) in samples.as_object().unwrap() {
-        assert_scope(case, counts, whole);
+    // A regime is evaluated at the cells whose regimes the group reads.
+    for (what, counts) in samples.as_object().unwrap() {
+        assert_scope(case, counts, whole && what == "held_inputs");
     }
     // Held inputs are copied at the domain's length only where a reader is
     // evaluated over the whole domain; switching values never are.
@@ -341,7 +346,7 @@ fn a_leaf_holds_its_inputs_at_every_element_it_reads() {
         trials.clone(),
     );
     let samples = group_samples(&load("regime8", &dir, &[]));
-    assert_scope("regime8", &samples["switching_values"], true);
+    assert_scope("regime8", &samples["switching_values"], false);
     assert!(profile::domain_copies()
         .iter()
         .all(|(w, ..)| !w.starts_with("switching")));
@@ -362,7 +367,7 @@ fn a_leaf_holds_its_inputs_at_every_element_it_reads() {
             trials.clone(),
         );
         let samples = group_samples(&load(&case, &dir, &[]));
-        assert_scope(&case, &samples["switching_values"], true);
+        assert_scope(&case, &samples["switching_values"], false);
         let copies = profile::domain_copies();
         assert!(
             copies.iter().all(|(w, ..)| !w.starts_with("switching")),
@@ -477,14 +482,21 @@ fn a_leaf_holds_its_inputs_at_every_element_it_reads() {
             "hold": ["Box.on", "Box.H"], "locate": ["Box.on"]}
     });
     let after_next = json!({"op": "min", "args": [{"op": "+", "args": ["i", 2]}, 4]});
-    for (case, regime, held, readers) in [
-        ("on next", next(4), here(), &[1][..]),
-        ("on next but one", after_next, here(), &[]),
-        ("on own, H next", here(), next(4), &[2]),
-        ("on at cell 2", json!(2), here(), &[1, 2, 3, 4]),
-        ("both own", here(), here(), &[2]),
+    let read = |i: Value| ix("on", i);
+    // On which cells' regimes each cell's rate depends: `readers` see cell
+    // 2's switch, and `split` have their trial ended by it. Both arms of a
+    // branch count as read, so a switch in the one not taken splits too.
+    let branch = json!({"op": "ifelse", "args":
+        [{"op": "<", "args": ["t", 10.0]}, read(here()), read(json!(2))]});
+    for (case, regime, held, readers, split) in [
+        ("on next", read(next(4)), here(), &[1][..], 1),
+        ("on next but one", read(after_next), here(), &[], 0),
+        ("on own, H next", read(here()), next(4), &[2], 1),
+        ("on at cell 2", read(json!(2)), here(), &[1, 2, 3, 4], 4),
+        ("both own", read(here()), here(), &[2], 1),
+        ("arm not taken", branch, here(), &[2], 4),
     ] {
-        let rate = json!({"op": "+", "args": [ix("on", regime),
+        let rate = json!({"op": "+", "args": [regime,
             {"op": "*", "args": [0.0, ix("H", held)]}]});
         let observeds = [on.clone(), h.clone()];
         let dir = inputs(
@@ -494,13 +506,89 @@ fn a_leaf_holds_its_inputs_at_every_element_it_reads() {
             &[10.0, 0.125, 10.0, 10.0],
             trials.clone(),
         );
-        let spec = load(case, &dir, &[]);
-        let run = spec.forward(&spec.u0(), &spec.problem.p).unwrap();
-        let end = &run.outputs.last().unwrap().1;
-        for (i, x) in (1..).zip(end) {
-            let grown = if readers.contains(&i) { 1.875 } else { 0.0 };
-            let right = f64::from(i) + grown;
-            assert!((x - right).abs() < 1e-6, "{case}, cell {i}: {end:?}");
+        let mut spec = load(case, &dir, &[]);
+        let ran = record_threads(&mut spec);
+        for threads in [1, 4] {
+            spec.set_threads(threads);
+            ran.lock().unwrap().clear();
+            let before = locate_stats().0;
+            let run = spec.forward(&spec.u0(), &spec.problem.p).unwrap();
+            assert_eq!(locate_stats().0 - before, split, "{case}: trials located");
+            let ran = ran.lock().unwrap().len();
+            assert_eq!(ran > 1, threads > 1, "{case}: groups ran on {ran} threads");
+            let end = &run.outputs.last().unwrap().1;
+            for (i, x) in (1..).zip(end) {
+                let grown = if readers.contains(&i) { 1.875 } else { 0.0 };
+                let right = f64::from(i) + grown;
+                assert!((x - right).abs() < 1e-6, "{case}, cell {i}: {end:?}");
+            }
         }
+        let samples = group_samples(&spec);
+        assert_scope(case, &samples["switching_values"], false);
     }
+}
+
+/// The threads that evaluate a switching document, each evaluation long
+/// enough for the other threads to take a group.
+struct Recorded {
+    doc: Arc<dyn FrozenEval>,
+    ran: Arc<Mutex<HashSet<ThreadId>>>,
+}
+
+impl FrozenEval for Recorded {
+    fn values(&self, x: &[f64], p: &[f64], t: f64) -> Result<Vec<Vec<f64>>, String> {
+        self.doc.values(x, p, t)
+    }
+    fn values_held(
+        &self,
+        held: &HeldElements,
+        x: &dyn Fn(usize) -> f64,
+        residual: Option<&[usize]>,
+        p: &[f64],
+        t: f64,
+    ) -> Result<ValuesWithResidual, String> {
+        self.ran.lock().unwrap().insert(std::thread::current().id());
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        self.doc.values_held(held, x, residual, p, t)
+    }
+    fn regime_elements(
+        &self,
+        reads: &[Option<Vec<usize>>],
+        of: &[usize],
+    ) -> Option<(Arc<HeldElements>, bool)> {
+        self.doc.regime_elements(reads, of)
+    }
+    fn has_jacobian(&self) -> bool {
+        false
+    }
+    fn jacobian(&self, _: &[f64], _: &[f64], _: f64) -> Result<Entries, String> {
+        unreachable!()
+    }
+    fn jacobian_at(&self, _: &[f64], _: &[Vec<f64>], _: &[f64], _: f64) -> Result<Entries, String> {
+        unreachable!()
+    }
+    fn names(&self) -> &[String] {
+        self.doc.names()
+    }
+}
+
+/// Records the threads that run the groups of the schedule's first node.
+fn record_threads(spec: &mut RunSpec<f64>) -> Arc<Mutex<HashSet<ThreadId>>> {
+    let ran: Arc<Mutex<HashSet<ThreadId>>> = Arc::default();
+    let SNode::Sequence { children, .. } = &mut spec.schedule.root else {
+        panic!("expected a sequence");
+    };
+    let SNode::GroupedSubcycle {
+        tolerance: Some(tol),
+        ..
+    } = &mut children[0]
+    else {
+        panic!("expected a grouped subcycle under tolerance");
+    };
+    let locate = tol.locate.as_mut().unwrap();
+    locate.doc = Arc::new(Recorded {
+        doc: locate.doc.clone(),
+        ran: ran.clone(),
+    });
+    ran
 }
