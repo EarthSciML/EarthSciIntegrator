@@ -337,12 +337,7 @@ function forcing_cotangent!(op::PlannedOperator, kind::Symbol, u, p, t, x)
         perm = FP.doc.perm
         for (n, off, len, bx) in FP.outs
             insorted(n, A.names) || continue
-            try
-                accumulate_forcing!(A, n, t, du, perm, off, scale, len, bx)
-            catch e
-                e isa ConfigError || rethrow()
-                throw(ConfigError("operator $(op.name): " * e.msg))
-            end
+            accumulate_forcing!(A, n, t, du, perm, off, scale, len, bx)
         end
     end
     return nothing

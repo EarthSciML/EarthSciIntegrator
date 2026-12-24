@@ -80,12 +80,7 @@ function initial_cotangent!(p̄, A, run, ū0)
             perm = FP.doc.perm
             for (n, off, len, bx) in FP.outs
                 insorted(n, A.names) || continue
-                try
-                    accumulate_forcing!(A, n, t0, du, perm, off, 1.0, len, bx)
-                catch e
-                    e isa ConfigError || rethrow()
-                    throw(ConfigError("the initial condition's " * e.msg))
-                end
+                accumulate_forcing!(A, n, t0, du, perm, off, 1.0, len, bx)
             end
         end
     end
