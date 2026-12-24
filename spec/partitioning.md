@@ -70,7 +70,7 @@ Under `cell` the result of a cell is a function of its own inputs (§2.3). Under
 
 1. **No arithmetic across lanes.** No operation reads two lanes of a batch, except to copy, and no lane's arithmetic depends on another lane's values or on which lanes are active. Reductions across cells (§5) are taken outside the batch, in their specified order.
 2. **The same instructions in every lane.** Every operation over a batch runs at the batch's full capacity. A remainder smaller than the capacity is **padded**: the inactive lanes hold a copy of an active lane's inputs (or any finite valid inputs) and their outputs are discarded. There is **no scalar tail**: a runtime never finishes the last lanes of a batch with different code, which could round differently (a scalar `exp` beside a vector one, say).
-3. **Fixed contraction.** Whether a multiply and an add are fused is fixed by the code, never chosen per lane or per call: neither implementation contracts into fused multiply-adds unless the spec says so (spec/methods.md §3.1, §7), and neither builds lane kernels with options that let the compiler contract (Julia `@fastmath`, `muladd`; Rust `mul_add` or fast-math intrinsics).
+3. **Fixed contraction.** Whether a multiply and an add are fused is fixed by the code, never chosen per lane or per call: neither implementation contracts into fused multiply-adds unless the spec says so (spec/methods.md §3.1, §7), and neither builds lane kernels with options that let the compiler contract (Julia `@fastmath`, `muladd`; Rust `mul_add` or fast-math intrinsics). For a device stepper see spec/device.md §6.3 and §7.
 4. **Kernels are lane-exact.** The right-hand-side, Jacobian and time-derivative programs evaluated over lanes give each lane the whole-domain program's value at its cell, bit for bit. EarthSciAST's lane programs promise this for every lane, every capacity and every padding (U3, API_SPEC §5.8); a runtime relies on it and its tests check it (§9.3).
 
 Rules 1–4 make the result of every lane independent of its batch, so lane capacity, padding and grouping never change a value. Rule 5 does the same for failures:
@@ -115,7 +115,7 @@ Every operator is reentrant (spec/operator-interface.md §1, U4): one operator o
 
 ## 5. Ordered reductions (D10)
 
-Every floating-point sum over more than one cell has one order, fixed by the spec, whatever the executors:
+Every floating-point sum over more than one cell has one order, fixed by the spec, whatever the executors (a device stepper's norms have the two orders of spec/device.md §6.2):
 
 | Reduction | Order |
 |---|---|
