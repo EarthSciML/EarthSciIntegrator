@@ -1,16 +1,33 @@
 //! What the key of a kept Jacobian holds in a grouped subcycle's group
 //! (`tolerance.reuse_jacobian`, spec/methods.md §18.3, D219, D289): the
 //! elements the group's nodes write and the parameters its sequences set or
-//! its maps write. One test, because the counts are the process's.
+//! its maps write. One test runs models because the counts are process-wide.
 
 use earthsci_integrator::leaf::jacobian_reuse_stats;
 use earthsci_integrator::planned::load_plan;
 use earthsci_integrator::profile;
-use earthsci_integrator::schedule::RunSpec;
+use earthsci_integrator::schedule::{GroupRun, RunSpec, SNode};
 use earthsci_integrator_planner::astdiff::AstDiffBands;
 use earthsci_integrator_planner::{plan, Options, PlanError};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
+
+#[test]
+fn group_run_can_be_constructed_outside_the_crate() {
+    let _ = GroupRun {
+        child: SNode::Leaf {
+            id: "x".into(),
+            idx: 0,
+        },
+        cells: vec![1].into(),
+        err: vec![0],
+        abstol: vec![],
+        skipped: vec![],
+        leaves: vec![0],
+        writes: Some(vec![0]),
+        cost: Default::default(),
+    };
+}
 
 /// The two ways a parameter changes inside a subcycle, both refused with
 /// `group`: the key then holds no parameter (D289).
@@ -136,6 +153,10 @@ fn run(case: &str, by: Value, before: &Value, n: usize, reuse: bool) -> Outcome 
         .unwrap_or_else(|e| panic!("{case}: {e}"));
     profile::set_enabled(false);
     let to = jacobian_reuse_stats();
+    if case == "constant" && reuse {
+        // Each formation copies just this cell's x and no parameters.
+        assert_eq!(profile::jacobian_key_elements(), to.0 - from.0, "{n} boxes");
+    }
     let copies = profile::domain_copies()
         .into_iter()
         .find(|c| c.0 == "a kept Jacobian's key")

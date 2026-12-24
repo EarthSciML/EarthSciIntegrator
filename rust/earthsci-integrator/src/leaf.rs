@@ -165,9 +165,9 @@ struct JacAt<T> {
     p: Vec<u64>,
     /// [`Bound::held_key`].
     held: Vec<u64>,
-    /// The whole state and parameters, to check in debug builds that what
+    /// The whole state and parameters, to check in unit tests that what
     /// the key leaves out is the same wherever it matches.
-    #[cfg(debug_assertions)]
+    #[cfg(test)]
     whole: (Vec<u64>, Vec<u64>),
     matrix: MatrixStorage<T>,
 }
@@ -249,7 +249,7 @@ fn trial_jacobian<T: Scalar>(
                     .all(|(&a, &j)| a == u[j].to_bits_u64())
                 && jac.p.iter().zip(params).all(|(&a, &j)| a == p[j].to_bits())
         });
-        #[cfg(debug_assertions)]
+        #[cfg(test)]
         if let Some(jac) = found {
             let (state, params) = &jac.whole;
             assert!(
@@ -277,24 +277,25 @@ fn save_trial_jacobian<T: Scalar>(
             .and_then(|c| c.downcast_mut::<TrialJacobians<T>>())
             .expect("the grouped trial has a Jacobian cache");
         let GroupVaries { state, params } = &*entries.varies;
-        for (key, whole) in [(state.len(), u.len()), (params.len(), p.len())] {
-            if key == whole && whole > 0 {
-                crate::profile::domain_copy("a kept Jacobian's key", whole);
-            }
-        }
         let entry = entries.leaves.entry(leaf).or_default();
         let at = Rc::new(JacAt {
             u: state.iter().map(|&j| u[j].to_bits_u64()).collect(),
             t: t.to_bits(),
             p: params.iter().map(|&j| p[j].to_bits()).collect(),
             held,
-            #[cfg(debug_assertions)]
+            #[cfg(test)]
             whole: (
                 u.iter().map(|x| x.to_bits_u64()).collect(),
                 p.iter().map(|x| x.to_bits()).collect(),
             ),
             matrix: jac.clone(),
         });
+        for (key, whole) in [(at.u.len(), u.len()), (at.p.len(), p.len())] {
+            if key == whole && whole > 0 {
+                crate::profile::domain_copy("a kept Jacobian's key", whole);
+            }
+        }
+        crate::profile::record_jacobian_key(at.u.len() + at.p.len());
         if at.t == entries.start && entry.start.is_none() {
             entry.start = Some(Rc::clone(&at));
         }
@@ -3638,6 +3639,19 @@ mod tests {
         assert!(trial_jacobian(leaf, &u, t, &p, |held| held == [6]).is_none());
         drop(scope);
         assert!(trial_jacobian(leaf, &u, t, &p, |held| held == [5]).is_none());
+    }
+
+    #[test]
+    #[should_panic(expected = "outside it differs")]
+    fn trial_jacobian_checks_omitted_state_in_unit_tests() {
+        let varies = Rc::new(GroupVaries {
+            state: vec![0],
+            params: vec![],
+        });
+        let _scope = JacReuseScope::enter::<f64>(0.0, varies);
+        let jac = MatrixStorage::zeros(Structure::Dense, 1);
+        save_trial_jacobian(1, &[1.0, 2.0], 0.0, &[], vec![], &jac);
+        let _ = trial_jacobian(1, &[1.0, 3.0], 0.0, &[], |_| true);
     }
 
     #[test]

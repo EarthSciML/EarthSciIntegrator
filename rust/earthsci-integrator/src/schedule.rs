@@ -160,11 +160,6 @@ pub struct GroupRun {
     /// restriction, an `every`, a `split_explicit`, a scoped leaf, a leaf
     /// with an integrand): such a subcycle's groups run one after another.
     pub writes: Option<Vec<usize>>,
-    /// The parameters the child's sequences set to an increment
-    /// (`uses_increment`) for one node's call, ascending: with `writes`, the
-    /// only ones that can differ between two calls in the group (D289). Empty
-    /// with `group`, which allows none (spec/run-config.md §4.8).
-    pub(crate) increments: Vec<usize>,
     /// The wall time of the group's last invocation on threads, in
     /// nanoseconds (0 before the first): the threads take the costliest
     /// groups first (D216). A schedule's run time only, never a result.
@@ -1623,7 +1618,6 @@ impl<T: Scalar> Schedule<T> {
                 err.iter().map(|&j| abstol[j]).collect()
             };
             let writes = self.group_writes(&child);
-            let increments = increment_params(&child);
             groups.push(GroupRun {
                 child,
                 cells: Arc::from(cells[g].clone()),
@@ -1632,7 +1626,6 @@ impl<T: Scalar> Schedule<T> {
                 skipped,
                 leaves,
                 writes,
-                increments,
                 cost: Arc::default(),
             });
         }
@@ -4558,7 +4551,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
             Rc::new(crate::leaf::GroupVaries {
                 state: writes.to_vec(),
                 params: match gr.writes {
-                    Some(_) => gr.increments.clone(),
+                    Some(_) => increment_params(&gr.child),
                     None => (0..self.p.len()).collect(),
                 },
             })
