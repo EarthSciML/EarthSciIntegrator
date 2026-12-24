@@ -845,11 +845,13 @@ end
     @test located == 2
     @test _tt_values(run, pp, "Box.z") == [0.0, 0.0]
     @test formed == _tt_substeps(run) ÷ 2
-    # Every trial and every location iterate, the one past a jump included, is
-    # a pair of halves, whose second half takes the first's factors. Every
-    # trial but the one that crosses a located switch also takes the whole
-    # substep. What is left is the two probes' eight quarters: each factors its
-    # own matrix, and each uses the Jacobian its accepted pair formed.
+    # Every trial and every location iterate is a pair of halves, whose second
+    # half takes the first's factors. Where the switching function jumps, the
+    # location takes one more pair, just past the switch, to see the regime
+    # there (D228); it is counted as a jump, not an iterate. Every trial but the
+    # one that crosses a located switch also takes the whole substep. What is
+    # left is the two probes' eight quarters: each factors its own matrix, and
+    # each uses the Jacobian its accepted pair formed.
     @test (taken, own) == (pairs, 0)
     wholes = pairs - iterates - jumps - located
     @test factored == pairs + wholes + 8

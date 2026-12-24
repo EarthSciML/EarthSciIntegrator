@@ -268,12 +268,14 @@ fn quarter_probe_keeps_the_trial_jacobian() {
         })
         .sum();
     assert_eq!(last(&out, &spec, "Box.z"), [0.0, 0.0]);
-    // Every trial and every location iterate, the one past a jump
-    // included, is a pair of halves, whose second half takes the first's
-    // factors. Every trial but the one that crosses a located switch also
-    // takes the whole substep. What is left is the two probes' eight
-    // quarters: each factors its own matrix, and each uses the Jacobian its
-    // accepted pair formed.
+    // Every trial and every location iterate is a pair of halves, whose
+    // second half takes the first's factors. Where the switching function
+    // jumps, the location takes one more pair, just past the switch, to see
+    // the regime there (D228); it is counted as a jump, not an iterate.
+    // Every trial but the one that crosses a located switch also takes the
+    // whole substep. What is left is the two probes' eight quarters: each
+    // factors its own matrix, and each uses the Jacobian its accepted pair
+    // formed.
     let after = trial_factor_stats();
     let pairs = after.0 - first;
     assert_eq!((after.1 - taken, after.2 - own), (pairs, 0));
