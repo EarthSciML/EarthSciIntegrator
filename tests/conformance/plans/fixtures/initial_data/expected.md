@@ -4,7 +4,7 @@ The model (`model.esm`): a state `Store.u[x]` (3 cells, `default` 1) with `D(Sto
 
 All cases: `operators` `{}`; `schedule` `{"id": "root", "sequence": []}`; `step` `{"dt": 3600, "hit": []}`; `forcing` `{"Store.s": {"cadence": "const", "file_variable": "S", "records_per_sample": 1, "shape": ["x"], "source": "Scale"}}` (the `ic` equation makes `Store.s` used, spec/plan.md §4.1); `derived/state.esm` (kind `state`) and the initial-condition documents (spec/plan.md §6.15, D287): `initial-condition.rhs.esm` (kind `initial`, declaring `Store.s` as data) and the products below.
 
-Runs (spec/adjoint.md §6.2, D290): the initial state is $c\,s\,g$ = (1, 1.25, 1.5) with the provider's $s$, and $J = 3.75$; $\partial J/\partial c = \sum s\,g = 1.875$, $\partial J/\partial g_i = c\,s_i$ = (2, 2.5, 3) and $\partial J/\partial s_i = c\,g_i = 1$, each with the provider's $s$ whichever of them `wrt` names (with the declared default $s = 1$ they would be 1.5 and (2, 2, 2)).
+Runs (spec/adjoint.md §6.2, D291): the initial state is $c\,s\,g$ = (1, 1.25, 1.5) with the provider's $s$, and $J = 3.75$; $\partial J/\partial c = \sum s\,g = 1.875$, $\partial J/\partial g_i = c\,s_i$ = (2, 2.5, 3) and $\partial J/\partial s_i = c\,g_i = 1$, each with the provider's $s$ whichever of them `wrt` names (with the declared default $s = 1$ they would be 1.5 and (2, 2, 2)).
 
 ## all
 
