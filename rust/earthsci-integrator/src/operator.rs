@@ -440,6 +440,13 @@ pub trait Operator<T: Scalar>: Send + Sync {
     fn hold_for(&self, _calls: &[Call], u: &[T], p: &[f64], t: f64) {
         self.hold(u, p, t);
     }
+    /// Visits the held slices the rows of `calls` read, to key a kept
+    /// Jacobian (D219, D284): in a cell scope the elements the sample is
+    /// defined at. Returns false if the inputs cannot be keyed or the visitor
+    /// stops.
+    fn visit_held_key(&self, _calls: &[Call], _visit: &mut dyn FnMut(&[f64]) -> bool) -> bool {
+        !self.holds()
+    }
     /// The elements of each held input that the rows of `calls` at the
     /// calling thread's cell scope read, by name; `None` for every element.
     /// False when the operator cannot say.

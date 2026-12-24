@@ -2954,15 +2954,24 @@ impl Document {
             return None;
         }
         let (sc, cells) = self.scope_cells()?;
+        self.cell_write_runs(&sc, &cells, writes).collect()
+    }
+
+    fn cell_write_runs<'a>(
+        &'a self,
+        sc: &'a ScopeCells,
+        cells: &'a [i32],
+        writes: &'a [(usize, usize, usize)],
+    ) -> impl Iterator<Item = Option<WriteRuns>> + 'a {
         let d = sc.sets.len();
-        let mut map = sc.writes.lock().expect("write runs");
         // Repeated cells overwrite the same output rows in the cell program.
         // Add each row once, and skip the set lookup for a single cell.
         let mut seen = HashSet::new();
         cells
             .chunks_exact(d)
-            .filter(|&cell| cells.len() <= d || seen.insert(cell))
-            .map(|cell| {
+            .filter(move |&cell| cells.len() <= d || seen.insert(cell))
+            .map(move |cell| {
+                let mut map = sc.writes.lock().expect("write runs");
                 if let Some(r) = map.get(cell) {
                     return r.clone();
                 }
@@ -2971,7 +2980,6 @@ impl Document {
                 map.insert(cell.to_vec(), r.clone());
                 r
             })
-            .collect()
     }
 
     /// The document's lane programs over the scope's sets, when they serve
@@ -4882,6 +4890,29 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
                 store.set(id, None);
             }
         }
+    }
+    fn visit_held_key(&self, calls: &[Call], visit: &mut dyn FnMut(&[f64]) -> bool) -> bool {
+        let Some(h) = &self.held else { return true };
+        let id = Arc::as_ptr(h) as usize;
+        let Some(held) = StepScope::holds().and_then(|holds| holds.get(id)) else {
+            return false;
+        };
+        let Some((sets, cells)) = cell_scope() else {
+            return held.iter().all(|v| visit(v));
+        };
+        // A leaf evaluated over the whole domain holds a whole-domain sample
+        // (D283): no key, so it forms its Jacobian.
+        let scope = self.held_scope(h, &sets, held_calls(calls));
+        if scope.whole {
+            return false;
+        }
+        // Elsewhere the sample is unspecified (D281).
+        let group = scope.group(h, &cells);
+        let mut inputs = held.iter().zip(group.elements.iter());
+        inputs.all(|(v, elements)| match elements {
+            Some(es) => es.iter().all(|&e| visit(&v[e..=e])),
+            None => visit(v),
+        })
     }
     fn hold_first_inputs(&self) -> Option<&[String]> {
         self.held.as_ref().map(|h| h.names.as_slice())
