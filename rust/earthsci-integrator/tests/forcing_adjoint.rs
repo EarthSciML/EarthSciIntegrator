@@ -406,7 +406,11 @@ fn linearized_implicit_steps_take_second_order_forcing_products() {
                 let op = &pj["operators"]["decay"];
                 assert!(op["hess_forcing"].is_object(), "{case}");
                 // One stage pair: a linearized step is one stage.
-                assert_eq!(op["hess_forcing"]["mu"].as_array().map(Vec::len), Some(1), "{case}");
+                assert_eq!(
+                    op["hess_forcing"]["mu"].as_array().map(Vec::len),
+                    Some(1),
+                    "{case}"
+                );
                 assert_eq!(op["hess_u"].is_object(), nonlinear, "{case}");
                 assert_eq!(op["hess_p"].is_object(), k == 2, "{case}");
                 assert!(op["ft_vjp_forcing"].is_null(), "{case}");
@@ -582,7 +586,6 @@ fn data_only_the_initial_condition_reads() {
     assert!(!tape.epochs.is_empty());
     assert_eq!(grad.forcing["Decay.s"][0].1, vec![c; 3]);
 }
-
 
 /// The planner fixture `initial_data` (D226, D287): no operator, and
 /// `ic(u[i]) = c s[i] g[i]` with `s` fed by data (1, 1.25, 1.5; default
