@@ -181,6 +181,11 @@ pub trait FrozenEval: Send + Sync {
     fn held_elements(&self) -> Option<Arc<HeldElements>> {
         None
     }
+    /// Elements needed for a group's switching values, even when producing
+    /// them requires evaluating the whole document.
+    fn switching_elements(&self) -> Option<Arc<HeldElements>> {
+        self.held_elements()
+    }
     /// The frozen observeds at the elements `held`
     /// ([`held_elements`](Self::held_elements)) and at the model state read
     /// through `x`, with `G` at the model DOFs `residual` when they are
