@@ -237,14 +237,53 @@ impl std::fmt::Debug for GroupLocate {
 /// The values of a switching document at one state (spec/methods.md
 /// §18.6), with the elements of each entry that belong to the running
 /// group.
-#[derive(Clone)]
 struct Regime {
     values: Vec<Vec<f64>>,
+    held: Option<Arc<crate::algebraic::HeldElements>>,
 }
 
+impl Clone for Regime {
+    fn clone(&self) -> Self {
+        self.copied("switching values cloned", self.values.len());
+        Regime {
+            values: self.values.clone(),
+            held: self.held.clone(),
+        }
+    }
+}
+
+impl Regime {
+    /// Counts a copy of the first `n` entries, when they are held whole.
+    fn copied(&self, what: &'static str, n: usize) {
+        if !crate::profile::enabled() {
+            return;
+        }
+        let mut count = 0;
+        for (k, v) in self.values[..n].iter().enumerate() {
+            if self
+                .held
+                .as_ref()
+                .is_none_or(|h| v.len() > 1 && v.len() == h.sizes[k])
+            {
+                count += v.len();
+            }
+        }
+        if count > 0 {
+            crate::profile::domain_copy(what, count);
+        }
+    }
+}
+
+/// [`GroupLocate`] for one running group.
 struct ActiveGroupLocate<'a> {
     locate: &'a GroupLocate,
+    /// Whether a leaf of the running group reads a held input beyond it: it
+    /// then takes the located regimes there too, so the document is
+    /// evaluated over the whole domain (D283).
     whole: bool,
+    /// The running group's elements of the entries, the only ones a
+    /// [`Regime`] then holds.
+    held: Option<Arc<crate::algebraic::HeldElements>>,
 }
 
 impl<'a> std::ops::Deref for ActiveGroupLocate<'a> {
@@ -256,20 +295,44 @@ impl<'a> std::ops::Deref for ActiveGroupLocate<'a> {
 }
 
 impl ActiveGroupLocate<'_> {
+    /// Only regimes are pinned for readers. Switching functions stay at the group's cells.
+    fn include_reads(&mut self, name: &str, reads: Option<&[usize]>) {
+        let Some(k) = self.locate.located.iter().position(|n| n == name) else {
+            return;
+        };
+        let Some(held) = &mut self.held else { return };
+        let h = Arc::make_mut(held);
+        let es = &mut h.elements[k];
+        if es.len() == h.sizes[k] {
+            return;
+        }
+        match reads {
+            Some(r) if r.iter().all(|&e| e < h.sizes[k]) => {
+                es.extend_from_slice(r);
+                es.sort_unstable();
+                es.dedup();
+            }
+            _ => *es = (0..h.sizes[k]).collect(),
+        }
+    }
+
     /// The document at the model state `u`.
     fn eval<T: Scalar>(&self, u: &[T], p: &[f64], t: f64) -> Result<Regime, Error> {
         let read = |j: usize| u[j].to_f64();
         if crate::profile::enabled() && crate::planned::in_cell_scope() {
+            let at_cells = self.doc.at_cells();
             crate::profile::group_sample(
                 crate::profile::Sample::SwitchingValues,
-                self.whole || !self.doc.at_cells(),
+                self.whole || !at_cells,
             );
         }
-        let _scope = self.whole.then(crate::planned::whole_domain);
-        let values = self
-            .doc
-            .values_by(&read, u.len(), p, t)
-            .map_err(|m| Error::Run(format!("switching document: {m}")))?;
+        let scope = self.whole.then(crate::planned::whole_domain);
+        let values = match &self.held {
+            Some(h) => self.doc.values_held(h, &read, None, p, t).map(|v| v.0),
+            None => self.doc.values_by(&read, u.len(), p, t),
+        }
+        .map_err(|m| Error::Run(format!("switching document: {m}")))?;
+        drop(scope);
         if values.len() != self.located.len() + self.of.len() {
             return Err(Error::Run(format!(
                 "switching document: {} entries for {} regimes and {} switching functions",
@@ -278,16 +341,22 @@ impl ActiveGroupLocate<'_> {
                 self.of.len()
             )));
         }
-        Ok(Regime { values })
+        let regime = Regime {
+            values,
+            held: self.held.clone(),
+        };
+        regime.copied("switching values gathered", regime.values.len());
+        Ok(regime)
     }
-}
 
-impl GroupLocate {
     /// Each entry's elements at the running group's cells (spec/methods.md
-    /// §18.5): `None` for all of them.
+    /// §18.5): `None` for all of those held.
     fn masks(&self) -> Vec<Option<Vec<bool>>> {
         (0..self.located.len() + self.of.len())
-            .map(|m| self.doc.convergence_elements(m))
+            .map(|m| match &self.held {
+                Some(h) if h.elements[m].len() < h.sizes[m] => None,
+                _ => self.doc.convergence_elements(m),
+            })
             .collect()
     }
 
@@ -338,8 +407,17 @@ impl GroupLocate {
                 }
                 drop(k, e, len);
                 for (j, &o) in self.of.iter().enumerate() {
-                    if o == k && a.values[l + j].len() == len {
-                        drop(l + j, e, len);
+                    if o != k {
+                        continue;
+                    }
+                    match &self.held {
+                        None if a.values[l + j].len() == len => drop(l + j, e, len),
+                        Some(h) if h.sizes[l + j] == h.sizes[k] => {
+                            if let Some(at) = h.position(l + j, h.elements[k][e]) {
+                                drop(l + j, at, h.elements[l + j].len());
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -4517,17 +4595,37 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         let expo = 1.0 / (f64::from(tol.order) + 1.0);
         let loc = tol.locate.as_ref().map(|l| {
             let leaves = gr.leaves.iter().map(|&k| &self.sched.leaves[k]);
-            let mut ops = leaves.flat_map(|l| l.ops.iter().chain(&l.frozen));
-            ActiveGroupLocate {
+            let ops = leaves.flat_map(|l| l.ops.iter().chain(&l.frozen));
+            let mut active = ActiveGroupLocate {
                 locate: l,
-                whole: ops.any(|o| !o.held_in_group()),
+                whole: false,
+                held: l.doc.switching_elements(),
+            };
+            let own = active.held.clone();
+            for op in ops.filter(|o| !o.held_in_group()) {
+                active.whole = true;
+                if !op.visit_held_reads(&mut |name, reads| active.include_reads(name, reads)) {
+                    active.held = None;
+                    break;
+                }
             }
+            let mut masks = active.masks();
+            // Pin neighboring reads too, but only the group's own elements
+            // participate in crossing detection (D212).
+            if let (Some(h), Some(own)) = (&active.held, own) {
+                for (m, es) in h.elements.iter().enumerate() {
+                    let local = &own.elements[m];
+                    if es.len() != local.len() {
+                        masks[m] =
+                            Some(es.iter().map(|e| local.binary_search(e).is_ok()).collect());
+                    }
+                }
+            }
+            (active, masks)
         });
+        let (loc, masks) = loc.unzip();
         let loc = loc.as_ref();
-        // D212: the group's elements of the switching document's entries.
-        // Elements found repeating a switch (a sliding surface) leave them
-        // for the rest of the invocation.
-        let mut masks = loc.map(|l| l.masks()).unwrap_or_default();
+        let mut masks = masks.unwrap_or_default();
         // The trials run in `u` itself and keep only the group's values,
         // at the DOFs its child writes (every DOF when it may write
         // anywhere): each starts from the trial's start values there, and
@@ -4628,9 +4726,16 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
             };
             // D212: every leaf holds the located regimes at their values
             // at the trial's start.
-            let preset: Arc<[Vec<f64>]> = match (loc, &regime) {
-                (Some(l), Some(r)) => r.values[..l.located.len()].iter().cloned().collect(),
-                _ => Arc::from([]),
+            let preset: Arc<crate::forcing::Preset> = match (loc, &regime) {
+                (Some(l), Some(r)) => {
+                    let n = l.located.len();
+                    r.copied("switching values pinned for a trial", n);
+                    Arc::new(crate::forcing::Preset {
+                        values: r.values[..n].to_vec(),
+                        held: r.held.clone(),
+                    })
+                }
+                _ => Arc::default(),
             };
             let hold_scope = || {
                 (!tol.hold.is_empty())
@@ -8071,46 +8176,83 @@ pub(crate) fn glob(pat: &str, s: &str) -> bool {
 mod tests {
     use super::*;
 
+    use crate::planned::ParamScope;
+    struct ScopedLimit(usize);
+    impl crate::algebraic::FrozenEval for ScopedLimit {
+        fn values(&self, _: &[f64], p: &[f64], _: f64) -> Result<Vec<Vec<f64>>, String> {
+            assert_eq!(p[self.0], 0.25, "the map's parameter value");
+            assert!(
+                ParamScope::has_binding_buffers(p),
+                "the group's parameter pool"
+            );
+            Ok(vec![vec![1.0]])
+        }
+        fn has_jacobian(&self) -> bool {
+            false
+        }
+        fn jacobian(
+            &self,
+            _: &[f64],
+            _: &[f64],
+            _: f64,
+        ) -> Result<crate::algebraic::Entries, String> {
+            unreachable!()
+        }
+        fn jacobian_at(
+            &self,
+            _: &[f64],
+            _: &[Vec<f64>],
+            _: &[f64],
+            _: f64,
+        ) -> Result<crate::algebraic::Entries, String> {
+            unreachable!()
+        }
+        fn names(&self) -> &[String] {
+            &[]
+        }
+    }
+
+    #[test]
+    fn repeated_switch_masks_only_the_matching_global_element() {
+        let locate = GroupLocate {
+            doc: Arc::new(ScopedLimit(0)),
+            located: Arc::from(["on".to_string()]),
+            of: vec![0],
+        };
+        let held = Arc::new(crate::algebraic::HeldElements {
+            cells: Arc::from([2]),
+            sizes: vec![6, 6],
+            elements: vec![vec![3, 4], vec![2, 3, 4]],
+        });
+        let active = ActiveGroupLocate {
+            locate: &locate,
+            whole: false,
+            held: Some(held.clone()),
+        };
+        let regime = |on, sign| Regime {
+            values: vec![on, vec![sign; 3]],
+            held: Some(held.clone()),
+        };
+        let pre = regime(vec![0., 0.], -1.);
+        let post = regime(vec![1., 0.], 1.);
+        let end = regime(vec![0., 1.], -1.);
+        let masks = active.without_repeats(&active.masks(), (&pre, &post), &post, &end);
+        assert_eq!(
+            masks,
+            [Some(vec![false, true]), Some(vec![true, false, true])]
+        );
+        let changed = active.changed(&masks, &post, &end);
+        assert_eq!(
+            active.monitors(&masks, &changed, &post, &end),
+            [(1, 0, 1.), (1, 2, 1.)]
+        );
+    }
+
     #[test]
     fn grouped_subcycles_scope_parameters_written_by_a_map() {
         use crate::forcing::DataOptions;
-        use crate::planned::{load_plan_files_with, ParamScope};
+        use crate::planned::load_plan_files_with;
         use earthsci_integrator_planner::{astdiff::AstDiffBands, plan_in_memory, Options};
-
-        struct ScopedLimit(usize);
-        impl crate::algebraic::FrozenEval for ScopedLimit {
-            fn values(&self, _: &[f64], p: &[f64], _: f64) -> Result<Vec<Vec<f64>>, String> {
-                assert_eq!(p[self.0], 0.25, "the map's parameter value");
-                assert!(
-                    ParamScope::has_binding_buffers(p),
-                    "the group's parameter pool"
-                );
-                Ok(vec![vec![1.0]])
-            }
-            fn has_jacobian(&self) -> bool {
-                false
-            }
-            fn jacobian(
-                &self,
-                _: &[f64],
-                _: &[f64],
-                _: f64,
-            ) -> Result<crate::algebraic::Entries, String> {
-                unreachable!()
-            }
-            fn jacobian_at(
-                &self,
-                _: &[f64],
-                _: &[Vec<f64>],
-                _: &[f64],
-                _: f64,
-            ) -> Result<crate::algebraic::Entries, String> {
-                unreachable!()
-            }
-            fn names(&self) -> &[String] {
-                &[]
-            }
-        }
 
         let config = serde_json::json!({
             "esm_integrator": "0.1.0", "model": "model.esm",
@@ -8341,6 +8483,7 @@ mod tests {
     fn a_continuous_crossing_does_not_hide_a_jump_in_the_same_bracket() {
         let regime = |a, b, c| Regime {
             values: vec![vec![a], vec![b], vec![c]],
+            held: None,
         };
         let ra = regime(0.5, 0.25, 0.75);
         let rb = regime(-0.5, -0.25, -0.25);

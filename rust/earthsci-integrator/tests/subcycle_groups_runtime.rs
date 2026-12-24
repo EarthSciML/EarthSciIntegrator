@@ -1580,6 +1580,54 @@ fn lockstep_nodes_match_groups_alone() {
     );
 }
 
+/// Inside a group, a held sample is defined where its leaf reads it
+/// (spec/methods.md §18.5, D283): with the leaf's inflow held, whatever the
+/// sample holds at the other groups' elements, the run is the same bit for
+/// bit, every group alone and as lanes of lock-step batches, whose requests
+/// are compared by value, on one thread and on several.
+#[test]
+fn lockstep_nodes_ignore_what_a_held_sample_holds_outside_the_group() {
+    use earthsci_integrator::planned::set_unspecified;
+    let group = "nodes_held";
+    let path = node_inputs(group, 20, relax_solve(80), |mut c: Value| {
+        c["sequence"][1]["freeze"] = json!(["Salt.Q"]);
+        c
+    });
+    let model_path = path.with_file_name("model.esm");
+    let mut model: Value = serde_json::from_slice(&std::fs::read(&model_path).unwrap()).unwrap();
+    let salt = &mut model["models"]["Salt"];
+    salt["variables"]["Q"] = json!({"type": "unknown", "shape": ["cell", "salt"],
+        "description": "the inflow"});
+    let equations = salt["equations"].as_array_mut().unwrap();
+    let inflow = equations[0]["rhs"].clone();
+    let mut read = inflow.clone();
+    read["expr"] = json!({"op": "index", "args": ["Q", "i", "j"]});
+    equations[0]["rhs"] = read;
+    equations.push(json!({"lhs": "Q", "rhs": inflow}));
+    std::fs::write(&model_path, serde_json::to_vec(&model).unwrap()).unwrap();
+
+    for left in [f64::NAN, 1e300, -3.5] {
+        set_unspecified(0.0);
+        let (alone, spec) = try_run_batches(&path, &scratch(&["nodes", "held"]), 1, Some(1), false);
+        let alone = alone.unwrap_or_else(|e| panic!("held: {e}"));
+        set_unspecified(left);
+        spec.set_lockstep_nodes(false);
+        for threads in [1, 4] {
+            spec.set_threads(threads);
+            let run = spec
+                .forward_with_history(&spec.u0(), &spec.problem.p)
+                .unwrap_or_else(|e| panic!("leftovers {left}, {threads} threads: {e}"));
+            assert_bitwise(
+                &alone,
+                &run,
+                &format!("leftovers {left}, {threads} threads"),
+            );
+        }
+        spec.set_lockstep_nodes(true);
+        check_lockstep_variants(&spec, &alone, &format!("held, leftovers {left}"), group);
+    }
+}
+
 /// D252, spec/partitioning.md §3.1 rule 5: a group whose solve fails (a
 /// relaxation allowed too few passes) ends its lane alone, and the run of
 /// lock-step batches of nodes returns the error of the run of every group
