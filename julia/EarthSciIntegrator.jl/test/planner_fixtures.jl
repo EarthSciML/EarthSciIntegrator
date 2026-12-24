@@ -1285,19 +1285,16 @@ end
         @test failed(edited(eq -> eq["lhs"] isa AbstractString && (eq["rhs"] = Dict{String, Any}("op" => "*", "args" => Any[2, eq["rhs"]]); true)))
         @test failed(edited(eq -> eq["lhs"] isa AbstractDict && eq["lhs"]["op"] == "ic" && (eq["rhs"] = Dict{String, Any}("op" => "*", "args" => Any[2, eq["rhs"]]); true)))
         # An observed the document declares with its definition dropped.
+        # EarthSciAST's flatten refuses a document whose observed has no
+        # equation (esm-spec §4.9.4), so the definition is dropped from the
+        # flattened system, which is what the sum reads (as in Rust).
         r = :no_edit
         for o in names
-            doc = deepcopy(b.ops[o].rhs.doc)
-            hit = false
-            for c in values(doc["models"])
-                i = findfirst(eq -> eq["lhs"] isa AbstractString, c["equations"])
-                i === nothing && continue
-                deleteat!(c["equations"], i)
-                hit = true
-                break
-            end
-            hit || continue
-            ds = Any[(x == o ? (x, E.DerivedDocument(doc).flat) : (x, b.ops[x].rhs.flat)) for x in names]
+            flat = E.DerivedDocument(b.ops[o].rhs.doc).flat
+            i = findfirst(eq -> eq.lhs isa EarthSciAST.VarExpr, flat.equations)
+            i === nothing && continue
+            deleteat!(flat.equations, i)
+            ds = Any[(x == o ? (x, flat) : (x, b.ops[x].rhs.flat)) for x in names]
             r = refusal(() -> E.rhs_sum_check(ctx.model, ds))
             break
         end
@@ -1386,6 +1383,9 @@ end
         ctx = EarthSciIntegrator.plan_context(inp, b)
         m = ctx.model
         terms = EarthSciIntegrator.build_terms(m)
+        # §4.1, as planning marks them: the documents declare the used
+        # data-fed parameters only.
+        EarthSciIntegrator.mark_used_forcing!(m, terms)
         probe = EarthSciIntegrator.probe_band_dicts(b, ctx, terms)
         # The probe itself succeeds, so planning does not split it.
         @test probe !== nothing
@@ -1585,7 +1585,9 @@ end
                 EarthSciIntegrator.check_scope(inp.flat, inp.file)
                 EarthSciIntegrator.check_reserved_names(inp.file)
                 c = EarthSciIntegrator.plan_context(inp, b)
-                c, EarthSciIntegrator.build_terms(c.model)
+                ts = EarthSciIntegrator.build_terms(c.model)
+                EarthSciIntegrator.mark_used_forcing!(c.model, ts)   # §4.1, as planning does
+                c, ts
             catch e
                 e isa PlannerRefusal || rethrow()
                 continue        # refused before pass 2
