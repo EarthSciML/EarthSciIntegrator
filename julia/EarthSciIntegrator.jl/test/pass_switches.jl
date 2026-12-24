@@ -166,6 +166,18 @@ using Test
         end
     end
 
+    # A program's type spells out its document's expressions, so a method
+    # compiled for that type is compiled again for each document.
+    @testset "what builds a document is not compiled for its program's type" begin
+        end_state()
+        PerDocument = Union{EarthSciAST.RhsProgram, EarthSciAST.EsmProblem}
+        for f in (ESI.note_build!, ESI.program_slots, ESI.PlanDocument, ESI.DocWorkspace)
+            compiled = [Base.unwrap_unionall(s.specTypes) for m in methods(f) for s in Base.specializations(m)]
+            @test !isempty(compiled)
+            @test !any(c -> any(T -> T isa Type && T !== Union{} && T <: PerDocument, c.parameters), compiled)
+        end
+    end
+
     # Every Problem the runtime builds goes through `build_problem`, which
     # sets the switches: no other runtime source calls `esm_problem` (the
     # planner builds at plan time, with EarthSciAST's defaults).
