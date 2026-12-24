@@ -200,7 +200,10 @@ impl<T> Default for LeafJacobians<T> {
 /// reuse, by the leaf's node id, and dropped with the scope.
 struct TrialJacobians<T> {
     start: u64,
-    varies: Rc<GroupVaries>,
+    /// What a kept Jacobian's key compares under `reuse_jacobian: true`.
+    /// `None` under `"trial"`, which finds its Jacobian without a key:
+    /// without a list no point matches, and none is kept.
+    varies: Option<Rc<GroupVaries>>,
     /// `reuse_jacobian: "trial"` (D273): every step of the trial uses the
     /// start's Jacobian, and steps of one size its factors.
     trial: bool,
@@ -258,7 +261,7 @@ impl JacReuseScope {
             c.replace(Some(Box::new(TrialJacobians::<T> {
                 start: start.to_bits(),
                 trial: mode == JacobianReuse::Trial,
-                varies,
+                varies: (mode == JacobianReuse::Start).then_some(varies),
                 leaves: HashMap::new(),
                 role: TrialRole::Own,
                 steps: HashMap::new(),
@@ -391,7 +394,7 @@ fn trial_jacobian<T: Scalar>(
         let cache = cache.borrow();
         let entries = cache.as_ref()?.downcast_ref::<TrialJacobians<T>>()?;
         let entry = entries.leaves.get(leaf)?;
-        let GroupVaries { state, params } = &*entries.varies;
+        let GroupVaries { state, params } = entries.varies.as_deref()?;
         let found = entry.start.iter().chain(&entry.recent).find(|jac| {
             jac.t == t.to_bits()
                 && held_matches(&jac.held)
@@ -485,7 +488,10 @@ fn save_trial_jacobian<T: Scalar>(
             .as_mut()
             .and_then(|c| c.downcast_mut::<TrialJacobians<T>>())
             .expect("the grouped trial has a Jacobian cache");
-        let GroupVaries { state, params } = &*entries.varies;
+        let Some(varies) = entries.varies.as_deref() else {
+            return;
+        };
+        let GroupVaries { state, params } = varies;
         let entry = entries.leaves.entry(leaf.to_owned()).or_default();
         let at = Rc::new(JacAt {
             u: state.iter().map(|&j| u[j].to_bits_u64()).collect(),
@@ -3974,6 +3980,28 @@ mod tests {
         assert!(trial_jacobian(leaf, &u, t, &p, |held| held == [6]).is_none());
         drop(scope);
         assert!(trial_jacobian(leaf, &u, t, &p, |held| held == [5]).is_none());
+    }
+
+    #[test]
+    fn a_cache_without_a_key_list_matches_no_point() {
+        let _scope = JacReuseScope::enter::<f64>(0.0, JacobianReuse::Trial, Rc::default());
+        let jac = MatrixStorage::zeros(Structure::Dense, 1);
+        save_trial_jacobian("leaf", &[1.0], 0.0, &[], vec![], &jac);
+        assert!(trial_jacobian("leaf", &[1.0], 0.0, &[], |_| true).is_none());
+        // Nor does one kept by other means: put it there directly.
+        let at = JacAt {
+            u: vec![],
+            t: 0.0f64.to_bits(),
+            p: vec![],
+            held: vec![],
+            whole: (vec![1.0f64.to_bits()], vec![]),
+            matrix: jac,
+        };
+        with_trial::<f64, _>(|c| {
+            c.leaves.entry("leaf".to_owned()).or_default().recent = Some(Rc::new(at));
+        })
+        .unwrap();
+        assert!(trial_jacobian("leaf", &[1.0], 0.0, &[], |_| true).is_none());
     }
 
     #[test]
