@@ -1736,7 +1736,7 @@ function trial_held(sample, h::HeldInputs)
                 "the located regime $o has $(length(pv)) values in the switching document and $n as a held input"
             )
             e = g === nothing ? nothing : g.elements[i]
-            if valid === nothing
+            if valid === nothing || valid == e
                 v[i] = e === nothing ? copy(pv) : pv[e]
             elseif e === nothing
                 for k in valid
