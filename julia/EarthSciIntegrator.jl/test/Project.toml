@@ -26,6 +26,8 @@ EarthSciASTDiff = "=0.9.5"
 EarthSciIO = "0.5"
 OrdinaryDiffEqSDIRK = "2"
 SciMLBase = "3"
+# SciMLBase 3.63.5 calls the three-argument Zygote.pair missing in 0.7.24.
+Zygote = "=0.7.22"
 
 [sources]
 EarthSciIntegrator = {path = ".."}

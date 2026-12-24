@@ -144,14 +144,31 @@ impl LeafMethod {
     }
 }
 
-/// A Jacobian and the full model state, time, unbound parameters and held
-/// inputs at which it was formed, compared bit for bit (D219, D284).
+/// What can differ between two leaf calls of one grouped subcycle's group,
+/// besides the time and the held inputs (D289): everything else in the model
+/// state and the parameters is a constant of the group's invocation
+/// (spec/methods.md §18.4), so a key that leaves it out decides the same.
+pub(crate) struct GroupVaries {
+    /// The model state's DOFs the group's nodes write.
+    pub(crate) state: Vec<usize>,
+    /// The unbound parameters its nodes write or its sequences set to an
+    /// increment.
+    pub(crate) params: Vec<usize>,
+}
+
+/// A Jacobian and where it was formed, compared bit for bit: the state and
+/// the unbound parameters at the scope's [`GroupVaries`], the time and the
+/// held inputs (D219, D284, D289).
 struct JacAt<T> {
     u: Vec<u64>,
     t: u64,
     p: Vec<u64>,
     /// [`Bound::held_key`].
     held: Vec<u64>,
+    /// The whole state and parameters, to check in unit tests that what
+    /// the key leaves out is the same wherever it matches.
+    #[cfg(test)]
+    whole: (Vec<u64>, Vec<u64>),
     matrix: MatrixStorage<T>,
 }
 
@@ -164,6 +181,7 @@ struct LeafJacobians<T> {
 
 struct TrialJacobians<T> {
     start: u64,
+    varies: Rc<GroupVaries>,
     leaves: HashMap<usize, LeafJacobians<T>>,
 }
 
@@ -178,10 +196,11 @@ thread_local! {
 pub(crate) struct JacReuseScope(Option<Box<dyn Any>>);
 
 impl JacReuseScope {
-    pub(crate) fn enter<T: Scalar>(start: f64) -> Self {
+    pub(crate) fn enter<T: Scalar>(start: f64, varies: Rc<GroupVaries>) -> Self {
         JacReuseScope(JAC_REUSE.with(|c| {
             c.replace(Some(Box::new(TrialJacobians::<T> {
                 start: start.to_bits(),
+                varies,
                 leaves: HashMap::new(),
             })))
         }))
@@ -219,20 +238,27 @@ fn trial_jacobian<T: Scalar>(
         let cache = cache.borrow();
         let entries = cache.as_ref()?.downcast_ref::<TrialJacobians<T>>()?;
         let entry = entries.leaves.get(&leaf)?;
-        entry
-            .start
-            .iter()
-            .chain(&entry.recent)
-            .find(|jac| {
-                // A scoped held-key miss can skip the full model-state scan.
-                jac.t == t.to_bits()
-                    && jac.u.len() == u.len()
-                    && jac.p.len() == p.len()
-                    && held_matches(&jac.held)
-                    && jac.u.iter().zip(u).all(|(&a, b)| a == b.to_bits_u64())
-                    && jac.p.iter().zip(p).all(|(&a, b)| a == b.to_bits())
-            })
-            .cloned()
+        let GroupVaries { state, params } = &*entries.varies;
+        let found = entry.start.iter().chain(&entry.recent).find(|jac| {
+            jac.t == t.to_bits()
+                && held_matches(&jac.held)
+                && jac
+                    .u
+                    .iter()
+                    .zip(state)
+                    .all(|(&a, &j)| a == u[j].to_bits_u64())
+                && jac.p.iter().zip(params).all(|(&a, &j)| a == p[j].to_bits())
+        });
+        #[cfg(test)]
+        if let Some(jac) = found {
+            let (state, params) = &jac.whole;
+            assert!(
+                state.iter().copied().eq(u.iter().map(|x| x.to_bits_u64()))
+                    && params.iter().copied().eq(p.iter().map(|x| x.to_bits())),
+                "a kept Jacobian's key matches where the state or a parameter outside it differs"
+            );
+        }
+        found.cloned()
     })
 }
 
@@ -250,14 +276,26 @@ fn save_trial_jacobian<T: Scalar>(
             .as_mut()
             .and_then(|c| c.downcast_mut::<TrialJacobians<T>>())
             .expect("the grouped trial has a Jacobian cache");
+        let GroupVaries { state, params } = &*entries.varies;
         let entry = entries.leaves.entry(leaf).or_default();
         let at = Rc::new(JacAt {
-            u: u.iter().map(|x| x.to_bits_u64()).collect(),
+            u: state.iter().map(|&j| u[j].to_bits_u64()).collect(),
             t: t.to_bits(),
-            p: p.iter().map(|x| x.to_bits()).collect(),
+            p: params.iter().map(|&j| p[j].to_bits()).collect(),
             held,
+            #[cfg(test)]
+            whole: (
+                u.iter().map(|x| x.to_bits_u64()).collect(),
+                p.iter().map(|x| x.to_bits()).collect(),
+            ),
             matrix: jac.clone(),
         });
+        for (key, whole) in [(at.u.len(), u.len()), (at.p.len(), p.len())] {
+            if key == whole && whole > 0 {
+                crate::profile::domain_copy("a kept Jacobian's key", whole);
+            }
+        }
+        crate::profile::record_jacobian_key(at.u.len() + at.p.len());
         if at.t == entries.start && entry.start.is_none() {
             entry.start = Some(Rc::clone(&at));
         }
@@ -3575,7 +3613,11 @@ mod tests {
         let t = 0.0;
         let u = [1.0, 2.0];
         let p = [3.0];
-        let scope = JacReuseScope::enter::<f64>(t);
+        let varies = Rc::new(GroupVaries {
+            state: vec![1],
+            params: vec![0],
+        });
+        let scope = JacReuseScope::enter::<f64>(t, varies);
         let mut start = MatrixStorage::zeros(Structure::Dense, 1);
         start.add(0, 0, 2.0);
         save_trial_jacobian(leaf, &u, t, &p, vec![5], &start);
@@ -3590,8 +3632,8 @@ mod tests {
                 start
             );
         }
-        // A different model background, unbound parameter or held input is a
-        // different start.
+        // A different state or unbound parameter where the group's can
+        // differ, or a different held input, is a different start.
         assert!(trial_jacobian(leaf, &[1.0, 4.0], t, &p, |held| held == [5]).is_none());
         assert!(trial_jacobian(leaf, &u, t, &[4.0], |held| held == [5]).is_none());
         assert!(trial_jacobian(leaf, &u, t, &p, |held| held == [6]).is_none());
@@ -3600,8 +3642,25 @@ mod tests {
     }
 
     #[test]
+    #[should_panic(expected = "outside it differs")]
+    fn trial_jacobian_checks_omitted_state_in_unit_tests() {
+        let varies = Rc::new(GroupVaries {
+            state: vec![0],
+            params: vec![],
+        });
+        let _scope = JacReuseScope::enter::<f64>(0.0, varies);
+        let jac = MatrixStorage::zeros(Structure::Dense, 1);
+        save_trial_jacobian(1, &[1.0, 2.0], 0.0, &[], vec![], &jac);
+        let _ = trial_jacobian(1, &[1.0, 3.0], 0.0, &[], |_| true);
+    }
+
+    #[test]
     fn trial_jacobian_checks_held_before_state_bits() {
-        let _scope = JacReuseScope::enter::<f64>(0.0);
+        let varies = Rc::new(GroupVaries {
+            state: vec![0, 1],
+            params: vec![],
+        });
+        let _scope = JacReuseScope::enter::<f64>(0.0, varies);
         let jac = MatrixStorage::zeros(Structure::Dense, 1);
         save_trial_jacobian(1, &[1.0, 2.0], 0.0, &[], vec![5], &jac);
 
