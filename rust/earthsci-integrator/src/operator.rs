@@ -434,6 +434,11 @@ pub trait Operator<T: Scalar>: Send + Sync {
     /// the calls that follow; a no-op without held inputs. A leaf calls it
     /// at the start of each of its steps, before its frozen operators.
     fn hold(&self, _u: &[T], _p: &[f64], _t: f64) {}
+    /// Visits the held slices used to key a kept Jacobian (D219, D284).
+    /// Returns false if the inputs cannot be keyed or the visitor stops.
+    fn visit_held_key(&self, _visit: &mut dyn FnMut(&[f64]) -> bool) -> bool {
+        !self.holds()
+    }
     /// Whether, in the calling thread's cell scope, everything that reads
     /// the operator's held inputs reads them at the scope's cells only, so
     /// that evaluating them there is enough (spec/methods.md §18.5). True
