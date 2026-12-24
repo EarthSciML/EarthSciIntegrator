@@ -329,9 +329,7 @@ end
 §6.2: the Jacobian document of an operator whose right-hand-side document,
 loaded and flattened, is `rhs` and whose bands are `entries` (pass 4's,
 §5.4): EarthSciASTDiff's evaluation document of `rhs` for those bands, with
-subtree sharing on (`cse = true`, `cse_min_nodes = 12`; D90), its band
-fields `J_k` and the shared subtrees' observeds in the model `JacobianEval`,
-without its `ic` equations.
+band fields `J_k` in the model `JacobianEval`, without its `ic` equations.
 
 The bands are passed to `evaluation_document`, which uses them as given
 rather than computing them again (EarthSciASTDiff#64), as the Rust planner
@@ -342,7 +340,7 @@ number form by [`document_bytes`](@ref) (§2.2).
 """
 function jacobian_document(rhs::EarthSciAST.FlattenedSystem, entries::AbstractVector; data_sources = nothing)
     doc, fields = EarthSciASTDiff.evaluation_document(
-        diff_flat(rhs), collect(EarthSciASTDiff.JacEntry, entries); cse = true, cse_min_nodes = 12, data_sources
+        diff_flat(rhs), collect(EarthSciASTDiff.JacEntry, entries); data_sources
     )
     fields == ["J_$k" for k in eachindex(entries)] || error(
         "EarthSciASTDiff's evaluation document has band fields $fields, " *
