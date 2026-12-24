@@ -875,6 +875,36 @@ end
             end
         end
     end
+    # An adaptive leaf in a group sizes its steps from its own cell's error,
+    # and the step size and error it carries into the next macro step are its
+    # own too: over several macro steps each cell takes the steps, and has the
+    # bits, of a model of that cell alone.
+    @testset "an adaptive leaf keeps its group's step control" begin
+        config = JSON.parsefile(joinpath(SG_FIX, "limits.run.json"))
+        config["step"]["dt"] = 0.25
+        node = _sg_subcycle(config)
+        node["limits"] = Any[Dict("max" => 0.25)]
+        delete!(node, "after")
+        node["subcycle"]["sequence"][2] = Dict(
+            "id" => "x_decay", "leaf" => "decay", "alg" => "KPP_Rodas3", "linsolve" => "dense_lu",
+            "control" => Dict("reltol" => 1.0e-3, "abstol" => 1.0e-9, "dt0" => 0.01, "dt_scope" => "global")
+        )
+        steps(run) = [r.steps for r in run.tape.records if r isa SG.LeafRecord && occursin("x_decay", r.path)]
+        run, pp = _sg_run(config, _sg_model())
+        @test run.retcode == "Success"
+        taken = steps(run)
+        @test length(taken) == 8   # two groups in four macro steps
+        for g in 1:2
+            one, opp = _sg_run(config, _sg_cell_model(g))
+            own = taken[g:2:end]
+            @test steps(one) == own
+            # The first macro step starts from dt0, the second from the size
+            # the first one left.
+            @test abs(own[2][1][2] / own[1][1][2] - 1) > 0.2
+            @test _sg_values(run, pp, "Box.x")[g] === only(_sg_values(one, opp, "Box.x"))
+        end
+        @test taken[1] != taken[2]   # the cells need different steps
+    end
     @testset "tolerance without group" begin
         config = JSON.parsefile(joinpath(SG_FIX, "tolerance_whole.run.json"))
         run, pp = _sg_run(config, _sg_model())
