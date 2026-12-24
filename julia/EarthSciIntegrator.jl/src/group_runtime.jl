@@ -552,11 +552,16 @@ struct CellPrograms
     progs::IdDict{Any, Union{Nothing, SharedCellProgram}}
     # Literal positions and flags for group-local reads, shared across groups.
     held_positions::IdDict{Vector{Vector{Int}}, Union{Nothing, Tuple{Vector{Vector{Int}}, BitVector}}}
+    # Why a program has no cell program, and what was warned of: a document's
+    # name and a reason (a document and its shifted form share the name).
+    refusals::IdDict{Any, String}
+    reported::Set{Tuple{String, String}}
     lock::ReentrantLock
 end
 CellPrograms(sets) = CellPrograms(
     sets, IdDict{Any, Union{Nothing, SharedCellProgram}}(),
-    IdDict{Vector{Vector{Int}}, Union{Nothing, Tuple{Vector{Vector{Int}}, BitVector}}}(), ReentrantLock()
+    IdDict{Vector{Vector{Int}}, Union{Nothing, Tuple{Vector{Vector{Int}}, BitVector}}}(),
+    IdDict{Any, String}(), Set{Tuple{String, String}}(), ReentrantLock()
 )
 
 """
@@ -601,11 +606,13 @@ struct GroupCells
     # task at a time, so it reads this without the shared lock, which groups
     # on threads (D239) would otherwise take at every evaluation.
     memo::IdDict{Any, Union{Nothing, GroupCellProgram}}
+    # Reasons for whole-domain evaluation, by program as in `memo`.
+    reported::IdDict{Any, String}
     # How the group samples each held-input set (`group_held`).
     held::IdDict{HeldInputs, Union{Nothing, GroupHeld}}
 end
 GroupCells(programs::CellPrograms, cells::Matrix{Int32}) = GroupCells(
-    programs, cells, IdDict{Any, Union{Nothing, GroupCellProgram}}(),
+    programs, cells, IdDict{Any, Union{Nothing, GroupCellProgram}}(), IdDict{Any, String}(),
     IdDict{HeldInputs, Union{Nothing, GroupHeld}}()
 )
 
@@ -639,7 +646,10 @@ function _group_cell_program(gc::GroupCells, prog, key)
         get!(cps.progs, key) do
             # EarthSciAST's cell copy keeps one stride per group set and
             # would read or write the wrong slot if that set repeats.
-            repeats_cell_set(EarthSciAST.tile_layout(prog), cps.sets) && return nothing
+            if repeats_cell_set(EarthSciAST.tile_layout(prog), cps.sets)
+                cps.refusals[key] = "a state carries a group set more than once"
+                return nothing
+            end
             try
                 # A group evaluates its one cell per call. A lane program
                 # whose lane arrays pad a call to its whole chunk would
@@ -647,6 +657,7 @@ function _group_cell_program(gc::GroupCells, prog, key)
                 SharedCellProgram(EarthSciAST.cell_program(prog, cps.sets; chunk = 1), Any[], cps.lock)
             catch err
                 err isa EarthSciAST.EarthSciASTError || rethrow()
+                cps.refusals[key] = sprint(showerror, err)
                 nothing
             end
         end
@@ -655,6 +666,34 @@ function _group_cell_program(gc::GroupCells, prog, key)
         GroupCellProgram(shared, cps.sets, gc.cells, Tuple{Vector{Int}, Union{Nothing, Vector{Int}}, Vector{Tuple{Int, Int}}}[])
     gc.memo[key] = out
     return out
+end
+
+"""
+Why document `d`, about to be evaluated over the whole domain, is not
+evaluated at the group's cells; `nothing` outside a group. Warns the first
+time for each document of the subcycle and reason (spec/methods.md §18.5,
+D288).
+"""
+function group_refusal(d::PlanDocument)
+    gc = get(task_local_storage(), :esi_group_cells, nothing)
+    gc === nothing && return nothing
+    reported = (gc::GroupCells).reported
+    cached = get(reported, d.pool, nothing)
+    cached === nothing || return cached
+    cps = gc.programs
+    name = _profile_name(d.path)
+    refused, reason, first_time = lock(cps.lock) do
+        refused = haskey(cps.refusals, d.pool)
+        why = refused ? cps.refusals[d.pool] :
+            "its values are used beyond the group's cells, or a document used with it has no evaluation there"
+        seen = (name, why) in cps.reported
+        seen || push!(cps.reported, (name, why))
+        refused, why, !seen
+    end
+    first_time && @warn "$name is evaluated over the whole domain in every group of a subcycle over $(join(cps.sets, ", ")): $reason"
+    # A generic reason is stable only once the cell program has been built.
+    (refused || get(gc.memo, d.pool, nothing) !== nothing) && (reported[d.pool] = reason)
+    return reason
 end
 
 """Whether a state or auxiliary block of the tile layout `layout` carries one of the cell sets `sets` more than once."""

@@ -1273,7 +1273,7 @@ end
         # An observed the document declares with its definition dropped.
         # EarthSciAST's flatten refuses a document whose observed has no
         # equation (esm-spec §4.9.4), so the definition is dropped from the
-        # flattened system, which is what the sum reads.
+        # flattened system, which is what the sum reads (as in Rust).
         r = :no_edit
         for o in names
             flat = E.DerivedDocument(deepcopy(b.ops[o].rhs.doc)).flat
@@ -1369,7 +1369,8 @@ end
         ctx = EarthSciIntegrator.plan_context(inp, b)
         m = ctx.model
         terms = EarthSciIntegrator.build_terms(m)
-        # The order `plan()` uses: a document declares only the data-fed parameters marked used.
+        # As in `plan()` (§4.1), mark used forcing before building documents.
+        # Only marked data-fed parameters are declared.
         EarthSciIntegrator.mark_used_forcing!(m, terms)
         probe = EarthSciIntegrator.probe_band_dicts(b, ctx, terms)
         # The probe itself succeeds, so planning does not split it.
@@ -1571,7 +1572,7 @@ end
                 EarthSciIntegrator.check_reserved_names(inp.file)
                 c = EarthSciIntegrator.plan_context(inp, b)
                 ts = EarthSciIntegrator.build_terms(c.model)
-                # The order `plan()` uses: a document declares only the data-fed parameters marked used.
+                # Match the forcing setup in `plan()` (§4.1).
                 EarthSciIntegrator.mark_used_forcing!(c.model, ts)
                 c, ts
             catch e
