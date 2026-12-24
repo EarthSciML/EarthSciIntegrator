@@ -494,6 +494,7 @@ const FIXTURES = joinpath(@__DIR__, "..", "..", "..", "tests", "conformance", "r
     for file in (
             "test_operators.jl",
             "oracle.jl",
+            "results_dir.jl",
             "conformance.jl",
             "rosenbrock.jl",
             "forward_workspaces.jl",
