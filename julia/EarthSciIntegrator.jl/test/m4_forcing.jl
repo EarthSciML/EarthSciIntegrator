@@ -136,11 +136,29 @@ const FORCING_TSPAN = [81000, 91800]   # 22:30 to 01:30: records partly used at 
         # Each hour from 22:00 (before t₀) to 02:00 (after t_f); the scale's one record.
         @test first.(F̄["Decay.F_k"]) == [79200.0, 82800.0, 86400.0, 90000.0, 93600.0]
         @test all(r -> length(r[2]) == 3, F̄["Decay.F_k"])
+        if alg == "Tsit5"
+            A = EarthSciIntegrator.ForcingAdjoint(EarthSciIntegrator.problem_forcing(run.prob), ["Decay.F_k"])
+            complete(t) = EarthSciIntegrator.complete_records!(A, t)["Decay.F_k"]
+            @test isempty(complete(90000.0))
+            @test complete(86400.0) == [93600.0]
+            @test isempty(complete(86400.0))
+            @test complete(-Inf) == [90000.0, 86400.0, 82800.0, 79200.0]
+        end
         @test length(F̄["Decay.s"]) == 1 && isnan(F̄["Decay.s"][1][1])
         # u' = -s F u: every record lowers J.
         @test all(r -> all(<(0), r[2]), F̄["Decay.F_k"])
         r = forcing_dot_mismatch("forcing.decay.$alg", run, grad)
         @test r <= 1.0e-11
+    end
+
+    @testset "linearized forcing only, $alg" for alg in ("BackwardEuler", "IMEXEuler")
+        rc = decay_rc("data_decay.esm", alg; wrt = ["forcing:Decay.*"])
+        rc["step"]["dt"] = 1800
+        rc["schedule"]["dt"] = "step"
+        rc["schedule"]["implicit_solve"] = "linearized"
+        alg == "IMEXEuler" && (rc["schedule"]["imex"] = Dict("implicit" => ["decay"]))
+        run, _, _ = forcing_case("forcing.linearized.$alg", rc, FORCING_TSPAN)
+        @test forcing_dot_mismatch(alg, run, gradient(run)) <= 1.0e-11
     end
 
     # An operator with switching surfaces: u' = -s F u (1 + 2 [u < 0.6]) per
@@ -347,6 +365,24 @@ const FORCING_TSPAN = [81000, 91800]   # 22:30 to 01:30: records partly used at 
         @test length(F̄["Decay.s"]) == 1
         @test last(only(F̄["Decay.s"])) ≈ c .* ū0 rtol = 1.0e-14
         @test forcing_dot_mismatch("ic.only", run, grad) <= 1.0e-11
+
+        # Replace the remaining rate data in the RHS with a constant rate.
+        prod["args"][2] = Dict("op" => "/", "args" => Any[1.0, "Decay.dtrec"])
+        write(rc["model"], JSON.json(doc))
+        for wrt in (["forcing:Decay.s"], ["params:Decay.c"])
+            rc["adjoint"]["wrt"] = wrt
+            write(cfg, JSON.json(rc))
+            path = mktempdir()
+            write_plan(plan(cfg; tspan = FORCING_TSPAN), path)
+            only_ic, _ = build_plan_run(path; adjoint = rc["adjoint"])
+            forward!(only_ic)
+            result = gradient(only_ic)
+            if startswith(only(wrt), "forcing:")
+                @test last(only(result[4]["Decay.s"])) ≈ c .* result[2]
+            else
+                @test result[3][only(only_ic.wrt_p)] ≈ dot(result[2], [1.0, 1.25, 1.5])
+            end
+        end
         cmp = get(ENV, "FORCING_COMPARE_DIR", "")
         if !isempty(cmp)
             out = Dict(
@@ -356,6 +392,15 @@ const FORCING_TSPAN = [81000, 91800]   # 22:30 to 01:30: records partly used at 
             mkpath(cmp)
             write(joinpath(cmp, "julia.initial_condition.ic_only.json"), JSON.json(out; allownan = true))
         end
+    end
+
+    @testset "validate forcing boxes at binding" begin
+        box = Dict("offset" => [1, 2], "shape" => [1, 3])
+        layout = EarthSciIntegrator.forcing_box(box, [2, 5], 3, error)
+        @test layout.base == 5
+        @test layout.jumps == [(1, 1), (3, 4)]
+        @test_throws ErrorException EarthSciIntegrator.forcing_box(box, [2, 4], 3, error)
+        @test_throws ErrorException EarthSciIntegrator.forcing_box(nothing, [2, 5], 3, error)
     end
 
     # The boxes of forcing products (spec/plan.md §6.6, D286): operator a

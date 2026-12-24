@@ -3121,14 +3121,9 @@ function plan_problem(
             check_slots(n, d, true)
         end
         state_doc === nothing || check_slots("state", state_doc, true)
-        # Data that only an `ic` equation reads has no operator slot; the
-        # initial condition's forcing product (D287) takes its buffer at t0.
-        ic_forcing = get(get(get(plan, "initial_condition", Dict()), "vjp_forcing", Dict()), "vjp", Dict())
-        for name in keys(ic_forcing)
-            haskey(shapes, name) || throw(
-                ConfigError("the initial condition's forcing product names $name, which is not in the plan's forcing")
-            )
-            push!(readers, String(name))
+        # IC products can read data even when differentiating only parameters.
+        if haskey(plan, "initial_condition")
+            union!(readers, intersect(ic_read_names(mflat), keys(shapes)))
         end
         root = cache_root === nothing ? joinpath(dir, "data-cache") : String(cache_root)
         F = forcing_runtime(mfile, plan, tspan, sort!(collect(readers)); cache_root = root, url_overrides, flat = mflat)
@@ -3211,7 +3206,7 @@ function plan_problem(
                 end
                 forcing = kind in values(FORCING_KINDS)
                 P = kind == "vjp" ? param_product(n, kind, entry, L, pnames, (_, _) -> raw) :
-                    forcing ? forcing_product(n, kind, entry, L, pnames, (_, _) -> raw) :
+                    forcing ? forcing_product(n, kind, entry, L, pnames, (_, _) -> raw, F) :
                     hvp_product(n, kind, entry, L, pnames, (_, _) -> raw)
                 shifts = NTuple{3, Int}[
                     (first_slot(P.doc, cell1(shift_name(k), s)), length(pnames) + sites[k][2], site_cells(s)) for (k, s) in mine
@@ -3337,7 +3332,7 @@ function plan_problem(
         )
         # D286: its forcing products.
         fp = Dict{String, Any}(
-            k => forcing_product(n, k, entry, L, pnames, doc) for k in values(FORCING_KINDS) if haskey(entry, k)
+            k => forcing_product(n, k, entry, L, pnames, doc, F) for k in values(FORCING_KINDS) if haskey(entry, k)
         )
         op = planned_operator(
             n, entry, L, r, j, tdoc, sw; nparams = length(pnames),

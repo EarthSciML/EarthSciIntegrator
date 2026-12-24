@@ -1298,8 +1298,7 @@ function rosenbrock_time_operators(ctx, schedule)
 end
 
 """
-The operators that a Rosenbrock leaf (or `coupled` node) of the resolved
-schedule advances, each with the largest stage count of those methods.
+Stage pairs needed by Rosenbrock and linearized implicit adjoints.
 """
 function rosenbrock_stages(ctx, schedule)
     out = Dict{String, Int}()
@@ -1307,9 +1306,11 @@ function rosenbrock_stages(ctx, schedule)
         for k in ("leaf", "coupled")
             haskey(n, k) || continue
             tab = TABLEAUS[n["alg"]]
-            tab.family === :rosenbrock || continue
-            for o in _as_list(n[k])
-                out[String(o)] = max(get(out, String(o), 0), tab.stages)
+            linearized = get(n, "implicit_solve", "") == "linearized"
+            linearized || tab.family === :rosenbrock || continue
+            ops = n["alg"] == "IMEXEuler" ? n["imex"]["implicit"] : n[k]
+            for o in _as_list(ops)
+                out[String(o)] = max(get(out, String(o), 0), linearized ? 1 : tab.stages)
             end
         end
         for k in ("sequence", "strang"), c in get(n, k, Any[])

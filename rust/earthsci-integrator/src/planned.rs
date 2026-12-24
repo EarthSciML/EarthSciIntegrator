@@ -3794,20 +3794,6 @@ pub struct PlannedOperator {
     fixed: Vec<(usize, f64, String)>,
 }
 
-/// The forcing gradient state of the plan a schedule's planned operators
-/// come from (D286), when one of them reads data.
-pub(crate) fn forcing_registry<T: Scalar>(
-    schedule: &crate::schedule::Schedule<T>,
-) -> Option<Arc<crate::forcing_adjoint::ForcingAdjointRegistry>> {
-    schedule
-        .leaves
-        .iter()
-        .flat_map(|l| l.ops.iter())
-        .filter_map(|o| o.as_any()?.downcast_ref::<PlannedOperator>())
-        .map(|o| o.rhs.timeline.adjoint.clone())
-        .find(|r| !r.records.is_empty())
-}
-
 /// The initial condition's products (spec/plan.md §6.15, D287): the
 /// products of the initial state the `ic` equations give, with respect to
 /// the parameters and fields (`vjp`) and the data-fed parameters
@@ -3879,27 +3865,21 @@ impl InitialProducts {
             h.add(pbar, u0, p, t0, &pairs).map_err(fail)?;
         }
         if let (Some(h), Some(a)) = (&self.forcing, a) {
-            let mut bad = None;
             h.eval_pairs(u0, p, t0, &pairs, |du| {
                 for (n, off, len, bx) in &h.fout {
                     if !a.wants(n) {
                         continue;
                     }
                     let two = tl.adjoint.records.get(n) == Some(&2);
-                    if let Err(e) = a.add(
+                    a.add(
                         n,
                         tl.epoch_taken(two, t0),
                         &du[*off..off + len],
                         bx.as_ref(),
-                    ) {
-                        bad = Some(format!("its output for {n}: {e}"));
-                    }
+                    );
                 }
             })
             .map_err(fail)?;
-            if let Some(b) = bad {
-                return Err(fail(b));
-            }
         }
         Ok(())
     }
@@ -3914,17 +3894,22 @@ impl InitialProducts {
     }
 }
 
-/// The forcing epochs of the plan a schedule's planned operators come from.
+/// The plan timeline shared by the operators and initial condition.
 pub(crate) fn forcing_timeline<T: Scalar>(
     schedule: &crate::schedule::Schedule<T>,
-) -> Option<Arc<ForcingTimeline>> {
+    initial: Option<&InitialProducts>,
+) -> Result<Arc<ForcingTimeline>, Error> {
     schedule
         .leaves
         .iter()
         .flat_map(|l| l.ops.iter())
         .filter_map(|o| o.as_any()?.downcast_ref::<PlannedOperator>())
         .map(|o| o.rhs.timeline.clone())
+        .chain(initial.map(|ic| ic.timeline.clone()))
         .find(|tl| !tl.adjoint.records.is_empty())
+        .ok_or_else(|| Error::Config(
+            "the run's wrt has forcing: entries, but no operator or initial condition reads data".into(),
+        ))
 }
 
 /// The data-fed parameters the schedule's leaves' planned operators read,
@@ -5123,13 +5108,7 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
                     continue;
                 }
                 let two = tl.adjoint.records.get(n) == Some(&2);
-                if let Err(e) = a.add(n, tl.epoch_taken(two, t), &du[*off..off + len], bx.as_ref())
-                {
-                    a.fail(format!(
-                        "operator {}: its forcing product's output for {n}: {e}",
-                        self.name
-                    ));
-                }
+                a.add(n, tl.epoch_taken(two, t), &du[*off..off + len], bx.as_ref());
             }
         });
         if let Err(e) = r {
@@ -6435,33 +6414,22 @@ fn load_plan_from<T: Scalar>(
             )));
         }
         let md = ModelData::load(model_path).map_err(cfg)?;
-        // Data that only an `ic` equation reads has no operator slot; the
-        // initial condition's forcing product (D287) takes its buffer at
-        // t0, so it is read as the plan declares it.
-        if let Some(outs) = plan["initial_condition"]["vjp_forcing"]["vjp"].as_object() {
-            let doc = files
-                .doc(InitialProducts::DOCUMENT_VJP_FORCING)
-                .map_err(|e| cfg(format!("{}: {e}", InitialProducts::DOCUMENT_VJP_FORCING)))?;
-            let sizes = index_set_sizes(&doc);
-            for name in outs.keys() {
+        // IC products can read data even when differentiating only parameters.
+        if plan.get("initial_condition").is_some_and(|v| !v.is_null()) {
+            for name in m.ic_reads.iter().filter(|n| forcing.contains_key(*n)) {
                 if slots.contains_key(name) {
                     continue;
                 }
-                let planned = forcing.get(name).ok_or_else(|| {
-                    cfg(format!(
-                        "the initial condition's forcing product names {name}, which is not in the plan's forcing"
-                    ))
-                })?;
+                let planned = &forcing[name];
                 let shape: Option<Vec<usize>> = planned
                     .shape
                     .iter()
-                    .map(|x| sizes.get(x).copied())
+                    .map(|x| m.sizes.get(x).copied())
                     .collect();
                 let shape = shape.ok_or_else(|| {
                     cfg(format!(
                         "{}: {name}'s shape {:?} names an index set the document does not declare",
-                        InitialProducts::DOCUMENT_VJP_FORCING,
-                        planned.shape
+                        m.path, planned.shape
                     ))
                 })?;
                 slots.insert(
@@ -9333,18 +9301,12 @@ impl PlannedHvp {
                     out.push((d, off + e));
                 }
             } else if forcing.contains_key(c) {
-                let bx = crate::forcing_adjoint::ForcingBox::from_entry(&io["boxes"][c])
+                let full =
+                    timeline.adjoint.shapes.get(c).ok_or_else(|| {
+                        refuse(name, path, format!("missing forcing shape for {c}"))
+                    })?;
+                let bx = crate::forcing_adjoint::ForcingBox::from_entry(&io["boxes"][c], full, len)
                     .map_err(|e| refuse(name, path, format!("the box of {c}: {e}")))?;
-                if bx.as_ref().is_some_and(|b| b.len() != len) {
-                    return Err(refuse(
-                        name,
-                        path,
-                        format!(
-                            "its output for {c} has {len} elements, not its box's {}",
-                            bx.as_ref().map_or(0, |b| b.len())
-                        ),
-                    ));
-                }
                 fout.push((c.clone(), off, len, bx));
             } else {
                 out.extend(parameter_outputs(params, c, (off, len)));

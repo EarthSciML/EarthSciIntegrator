@@ -27,7 +27,7 @@ const INITIAL_CONDITION = "initial-condition"
 function initial_products(entry, L::DofLayout, pnames, doc, F)
     d = bind_document(doc(INITIAL_CONDITION, "rhs"), L, pnames, INITIAL_CONDITION)
     vj = haskey(entry, "vjp") ? param_product(INITIAL_CONDITION, "vjp", entry, L, pnames, doc) : nothing
-    fp = haskey(entry, "vjp_forcing") ? forcing_product(INITIAL_CONDITION, "vjp_forcing", entry, L, pnames, doc) : nothing
+    fp = haskey(entry, "vjp_forcing") ? forcing_product(INITIAL_CONDITION, "vjp_forcing", entry, L, pnames, doc, F) : nothing
     fp === nothing || F !== nothing ||
         throw(ConfigError("plan.json: initial_condition has vjp_forcing, but the plan reads no data"))
     return InitialProducts(d, vj, fp, F, EpochSetRef())
@@ -80,12 +80,7 @@ function initial_cotangent!(p̄, A, run, ū0)
             perm = FP.doc.perm
             for (n, off, len, bx) in FP.outs
                 insorted(n, A.names) || continue
-                try
-                    accumulate_forcing!(A, n, t0, du, perm, off, 1.0, len, bx)
-                catch e
-                    e isa ConfigError || rethrow()
-                    throw(ConfigError("the initial condition's " * e.msg))
-                end
+                accumulate_forcing!(A, n, t0, du, perm, off, 1.0, len, bx)
             end
         end
     end

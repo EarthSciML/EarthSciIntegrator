@@ -263,6 +263,46 @@ fn initial_condition_reads_the_gradient() {
     }
 }
 
+#[test]
+fn linearized_forcing_only() {
+    let work = Path::new(env!("CARGO_TARGET_TMPDIR")).join("forcing_linearized");
+    std::fs::create_dir_all(&work).unwrap();
+    let fx = repo().join("tests/conformance/plans/fixtures/initial_condition");
+    let model = fx.join("model.esm").canonicalize().unwrap();
+    for alg in ["BackwardEuler", "IMEXEuler"] {
+        let mut rc: Value =
+            serde_json::from_str(&std::fs::read_to_string(fx.join("auto.run.json")).unwrap())
+                .unwrap();
+        rc["model"] = Value::from(model.to_string_lossy().to_string());
+        rc["schedule"]["alg"] = Value::from(alg);
+        rc["step"]["dt"] = Value::from(300);
+        rc["schedule"]["dt"] = Value::from("step");
+        rc["schedule"]["implicit_solve"] = Value::from("linearized");
+        if alg == "IMEXEuler" {
+            rc["schedule"]["imex"] = serde_json::json!({"implicit": ["decay"]});
+        }
+        rc["adjoint"]["wrt"] = serde_json::json!(["forcing:Decay.s"]);
+        let (_, grad, _, plan) = plan_run(
+            &work,
+            "linearized",
+            alg,
+            rc,
+            model.clone(),
+            TSPAN,
+            None,
+            |_, p| p,
+        );
+        assert_eq!(
+            plan["operators"]["decay"]["hess_forcing"]["mu"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(grad.forcing["Decay.s"][0].1.iter().all(|v| v.is_finite()));
+    }
+}
+
 /// An operator with switching surfaces, `u' = -s F u (1 + 2 [u < 0.6])` per
 /// cell on data_decay: the step that ends on a surface takes its mode's
 /// shifted forcing products (spec/methods.md §16.7, D254). The gradients
@@ -353,8 +393,8 @@ fn data_only_the_initial_condition_reads() {
         &work,
         "initial_condition",
         "ic_only",
-        rc,
-        model,
+        rc.clone(),
+        model.clone(),
         (81000.0, 91800.0),
         None,
         |_, p| p,
@@ -388,6 +428,50 @@ fn data_only_the_initial_condition_reads() {
         );
     }
     write_compare(&work, "initial_condition.ic_only", &compare_doc(&spec, &g));
+
+    // The parameter product still needs Scale's samples, even without a forcing output.
+    rc["adjoint"]["wrt"] = serde_json::json!(["params:Decay.c"]);
+    let (params, grad, _, _) = plan_run(
+        &work,
+        "initial_condition",
+        "params_only",
+        rc.clone(),
+        model.clone(),
+        (81000.0, 91800.0),
+        None,
+        |_, p| p,
+    );
+    let k = params
+        .problem
+        .param_names
+        .iter()
+        .position(|n| n == "Decay.c")
+        .unwrap();
+    let expected: f64 = g.u0.iter().zip([1.0, 1.25, 1.5]).map(|(a, s)| a * s).sum();
+    assert!((grad.p[k] - expected).abs() <= 1e-14 * expected.abs());
+
+    // With no evolution equations the IC owns the run's only timeline.
+    let decay = &mut doc["models"]["Decay"];
+    decay["equations"][1]["rhs"] = Value::from(0);
+    let empty = work.join("empty.esm");
+    std::fs::write(&empty, doc.to_string()).unwrap();
+    rc["model"] = Value::from(empty.to_string_lossy().to_string());
+    rc.as_object_mut().unwrap().remove("operators");
+    rc["step"]["dt"] = Value::from(1800);
+    rc["schedule"] = serde_json::json!({"sequence": []});
+    rc["adjoint"]["wrt"] = serde_json::json!(["forcing:Decay.s"]);
+    let (_, grad, tape, _) = plan_run(
+        &work,
+        "initial_condition",
+        "empty",
+        rc,
+        empty,
+        (81000.0, 91800.0),
+        None,
+        |_, p| p,
+    );
+    assert!(!tape.epochs.is_empty());
+    assert_eq!(grad.forcing["Decay.s"][0].1, vec![c; 3]);
 }
 
 /// The stores of `adjoint.output` hold the in-memory gradients bit for bit,

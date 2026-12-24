@@ -3,6 +3,33 @@
 # operators, the per-record accumulators of the reverse pass, the records'
 # completion, and the in-memory and Zarr results.
 
+struct ForcingBox
+    base::Int
+    # After each multiple of the prefix volume, skip the unused cells.
+    jumps::Vector{Tuple{Int, Int}}
+end
+
+function forcing_box(box, full, len, bad)
+    if box === nothing
+        len == prod(full; init = 1) || bad("has $len elements, not its buffer's $(prod(full; init = 1))")
+        return nothing
+    end
+    offset, shape = Int.(box["offset"]), Int.(box["shape"])
+    length(offset) == length(shape) == length(full) &&
+        all(d -> 0 <= offset[d] <= full[d] && 0 <= shape[d] <= full[d] - offset[d], eachindex(full)) ||
+        bad("has a box (offset $offset, shape $shape) outside its buffer's shape $full")
+    base, stride, volume = 0, 1, 1
+    jumps = Tuple{Int, Int}[]
+    for d in eachindex(full)
+        base += offset[d] * stride
+        volume *= shape[d]
+        shape[d] == full[d] || push!(jumps, (volume, (full[d] - shape[d]) * stride))
+        stride *= full[d]
+    end
+    len == volume || bad("has $len elements, not its box's $volume")
+    return isempty(jumps) ? nothing : ForcingBox(base, jumps)
+end
+
 """
     ForcingProduct
 
@@ -13,7 +40,7 @@ an [`HvpProduct`](@ref) is: `src` the slot DOFs of the model DOFs, `mu[i]` and
 pair, its cotangent input in `mu[1]` and no `w`), and `outs` each matched
 parameter's output, `(name, offset, length, box)`: the elements of its box
 of the buffer (record axis included, spec/plan.md §6.6) at output DOFs
-`offset + 1 … offset + length`, `box` the plan entry's `(offset, shape)`
+`offset + 1 … offset + length`, `box` the bound layout
 or `nothing` for the whole buffer.
 """
 struct ForcingProduct
@@ -22,7 +49,7 @@ struct ForcingProduct
     src::Vector{Int}
     mu::Vector{Vector{Int}}
     w::Vector{Vector{Int}}
-    outs::Vector{Tuple{String, Int, Int, Union{Nothing, Tuple{Vector{Int}, Vector{Int}}}}}
+    outs::Vector{Tuple{String, Int, Int, Union{Nothing, ForcingBox}}}
     fs::EpochSetRef
     # The switching shifts of its shifted form (spec/methods.md §16.7, D254):
     # `(slot, p index, cells)`, empty for the plan's own document.
@@ -31,7 +58,7 @@ end
 ForcingProduct(doc, n, src, mu, w, outs, fs) = ForcingProduct(doc, n, src, mu, w, outs, fs, NTuple{3, Int}[])
 
 """The [`ForcingProduct`](@ref) of operator `name`'s document `kind`, by the plan entry's input and output names."""
-function forcing_product(name, kind, entry, L::DofLayout, pnames, doc)
+function forcing_product(name, kind, entry, L::DofLayout, pnames, doc, F)
     d = doc(name, kind)
     Lv = canonical_layout(d)
     d = bind_document(d, Lv, pnames, name)
@@ -57,14 +84,13 @@ function forcing_product(name, kind, entry, L::DofLayout, pnames, doc)
     io = entry[kind]
     mu, w, outkey = kind == "vjp_forcing" ? ([inputs(io["lam"])], [Int[]], "vjp") :
         ([inputs(m) for m in io["mu"]], [inputs(m) for m in io["w"]], "hvp")
-    outs = Tuple{String, Int, Int, Union{Nothing, Tuple{Vector{Int}, Vector{Int}}}}[]
+    outs = Tuple{String, Int, Int, Union{Nothing, ForcingBox}}[]
     boxes = get(io, "boxes", Dict{String, Any}())
     for pn in sort!(collect(String, keys(io[outkey])))
         x = var(String(io[outkey][pn]))
         len = prod(Lv.extents[x]; init = 1)
-        bx = haskey(boxes, pn) ? (Int[Int(o) for o in boxes[pn]["offset"]], Int[Int(o) for o in boxes[pn]["shape"]]) : nothing
-        bx === nothing || prod(bx[2]; init = 1) == len ||
-            bad("has an output for $pn of $len elements, not its box's $(prod(bx[2]; init = 1))")
+        F !== nothing && haskey(F.shapes, pn) || bad("has no forcing shape for $pn")
+        bx = forcing_box(get(boxes, pn, nothing), F.shapes[pn], len, msg -> bad("output for $pn $msg"))
         push!(outs, (pn, Lv.offset[x], len, bx))
     end
     return ForcingProduct(d, length(Lv.names), src, mu, w, outs, EpochSetRef())
@@ -83,7 +109,7 @@ mutable struct ForcingAdjoint
     F::ForcingRuntime
     names::Vector{String}
     acc::Dict{String, Dict{Float64, Vector{Float64}}}
-    first::Dict{String, Dict{Float64, Float64}}
+    pending::Dict{String, Vector{Tuple{Float64, Float64}}}
     anchors::Dict{Tuple{String, Int}, Vector{Float64}}
     done::Dict{String, Vector{Tuple{Float64, Vector{Float64}}}}
     sink::Any
@@ -117,23 +143,24 @@ end
 
 function ForcingAdjoint(F::ForcingRuntime, names::Vector{String}, sink = nothing)
     A = ForcingAdjoint(
-        F, names, Dict(n => Dict{Float64, Vector{Float64}}() for n in names), Dict{String, Dict{Float64, Float64}}(),
+        F, names, Dict(n => Dict{Float64, Vector{Float64}}() for n in names), Dict{String, Vector{Tuple{Float64, Float64}}}(),
         Dict{Tuple{String, Int}, Vector{Float64}}(), Dict(n => Tuple{Float64, Vector{Float64}}[] for n in names), sink, ReentrantLock()
     )
     for n in names
-        f = A.first[n] = Dict{Float64, Float64}()
+        f = Dict{Float64, Float64}()
         for k in eachindex(F.epochs)
             ts = A.anchors[(n, k)] = epoch_record_times(F, n, k)
             for a in ts
                 f[a] = min(get(f, a, Inf), F.epochs[k])
             end
         end
+        A.pending[n] = sort!([(t, a) for (a, t) in f])
     end
     return A
 end
 
 """The records of parameter `n` the run's epochs give it, ascending."""
-given_records(A::ForcingAdjoint, n) = sort!(collect(keys(A.first[n])))
+given_records(A::ForcingAdjoint, n) = sort!(last.(A.pending[n]))
 
 """Elements per record of parameter `n`'s buffer."""
 record_length(F::ForcingRuntime, n) = prod(F.shapes[n]; init = 1) ÷ F.records[n]
@@ -158,25 +185,15 @@ forcing_work() = (FORCING_WORK.outputs[], FORCING_WORK.elements[])
 Adds the slot cotangent of parameter `n` of a call at `t`, its `len`
 elements at `du[perm[off + e]]`, into the records of the epoch whose buffer
 the call took (spec/operator-interface.md §8.4.1, §8.4.6), times `scale`:
-the elements of the box `bx` (`(offset, shape)` over the declared shape,
+the elements of the bound box `bx` (over the declared shape,
 record axis included, spec/plan.md §6.6), or of the whole buffer when `bx`
 is `nothing`. The buffer's elements outside the box are not touched.
 """
 function accumulate_forcing!(A::ForcingAdjoint, n::String, t, du, perm, off::Int, scale::Float64, len::Int = prod(A.F.shapes[n]; init = 1), bx = nothing)
     F = A.F
-    full = F.shapes[n]
-    total = prod(full; init = 1)
-    whole = bx === nothing || (all(iszero, bx[1]) && bx[2] == full)
-    if whole
-        len == total || throw(ConfigError("its forcing product's output for $n has $len elements, not its buffer's $total"))
-    else
-        (length(bx[2]) == length(full) && all(bx[1] .+ bx[2] .<= full)) ||
-            throw(ConfigError("the box of $n's output (offset $(bx[1]), shape $(bx[2])) is not inside its buffer's shape $full"))
-        len == prod(bx[2]; init = 1) || throw(ConfigError("its forcing product's output for $n has $len elements, not its box's $(prod(bx[2]; init = 1))"))
-    end
     Threads.atomic_add!(FORCING_WORK.outputs, 1)
     Threads.atomic_add!(FORCING_WORK.elements, len)
-    whole || return _accumulate_box!(A, n, t, du, perm, off, scale, bx)
+    bx === nothing || return _accumulate_box!(A, n, t, du, perm, off, scale, len, bx)
     ks, kt = forcing_key(F, t)
     R = F.records[n]
     k = R == 2 ? kt : ks
@@ -200,43 +217,29 @@ function accumulate_forcing!(A::ForcingAdjoint, n::String, t, du, perm, off::Int
     return nothing
 end
 
-function _accumulate_box!(A::ForcingAdjoint, n::String, t, du, perm, off::Int, scale::Float64, bx)
+function _accumulate_box!(A::ForcingAdjoint, n::String, t, du, perm, off::Int, scale::Float64, len, bx)
     F = A.F
     ks, kt = forcing_key(F, t)
     R = F.records[n]
     k = R == 2 ? kt : ks
     ts = A.anchors[(n, k)]
     m = record_length(F, n)
-    full = F.shapes[n]
-    offset, shape = bx
-    nd = length(full)
-    stride = ones(Int, nd)
-    for d in 2:nd
-        stride[d] = stride[d - 1] * full[d - 1]
-    end
-    base = sum(offset[d] * stride[d] for d in 1:nd; init = 0)
-    len = prod(shape; init = 1)
     lock(A.lock) do
         accs = A.acc[n]
         for r in 1:R
             acc = get!(() -> zeros(m), accs, ts[r])
             # Walk the box column-major, its first dimension innermost; `e`
             # is the buffer element (0-based) of box element `l`.
-            i = zeros(Int, nd)
-            e = base
+            e = bx.base
             for l in 1:len
                 if e % R == r - 1
                     x = du[perm[off + l]]
                     acc[e ÷ R + 1] += scale == 1.0 ? x : scale * x
                 end
-                d = 1
-                while d <= nd
-                    i[d] += 1
-                    e += stride[d]
-                    i[d] < shape[d] && break
-                    e -= stride[d] * shape[d]
-                    i[d] = 0
-                    d += 1
+                e += 1
+                for (period, skip) in bx.jumps
+                    l % period == 0 || break
+                    e += skip
                 end
             end
         end
@@ -301,12 +304,7 @@ function forcing_cotangent!(op::PlannedOperator, kind::Symbol, u, p, t, x)
         perm = FP.doc.perm
         for (n, off, len, bx) in FP.outs
             insorted(n, A.names) || continue
-            try
-                accumulate_forcing!(A, n, t, du, perm, off, scale, len, bx)
-            catch e
-                e isa ConfigError || rethrow()
-                throw(ConfigError("operator $(op.name): " * e.msg))
-            end
+            accumulate_forcing!(A, n, t, du, perm, off, scale, len, bx)
         end
     end
     return nothing
@@ -328,15 +326,18 @@ every record.
 function complete_records!(A::ForcingAdjoint, T::Float64)
     ready = Dict{String, Vector{Float64}}()
     for n in A.names
-        f = A.first[n]
-        ts = sort!([a for (a, B) in f if B > T || T == -Inf]; rev = true)
+        pending = A.pending[n]
+        ts = Float64[]
+        while !isempty(pending) && (T == -Inf || first(last(pending)) > T)
+            push!(ts, last(pop!(pending)))
+        end
+        sort!(ts; rev = true)
         ready[n] = ts
         m = record_length(A.F, n)
         for a in ts
             v = lock(A.lock) do
                 pop!(A.acc[n], a, nothing)
             end
-            delete!(f, a)
             push!(A.done[n], (a, v === nothing ? zeros(m) : v))
         end
     end
@@ -399,7 +400,7 @@ function gradient_sink(go::AbstractDict, A::ForcingAdjoint)
         ispath(path) && throw(ConfigError("forcing gradient store $path exists (spec/run-config.md §7.2)"))
         params = sort!(String[String(x) for x in st["parameters"] if String(x) in A.names])
         isempty(params) && continue
-        given = Dict(n => Set(a for a in keys(A.first[n]) if a != CONST_RECORD) for n in params)
+        given = Dict(n => Set(a for (_, a) in A.pending[n] if a != CONST_RECORD) for n in params)
         times = sort!(collect(union(Float64[], values(given)...)))
         statics = Set(n for n in params if A.anchors[(n, 1)] == [CONST_RECORD])
         nodes = Dict(n => stream_node(n) for n in params)
@@ -486,7 +487,7 @@ function problem_forcing(prob)
     for op in values(prob.operators)
         op isa PlannedOperator && op.forcing !== nothing && return op.forcing
     end
-    return nothing
+    return prob.initial === nothing ? nothing : prob.initial.F
 end
 
 """

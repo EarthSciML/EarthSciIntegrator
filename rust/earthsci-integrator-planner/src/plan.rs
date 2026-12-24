@@ -1522,7 +1522,7 @@ fn plan_read(
             .or_default()
             .insert("vjp_forcing".into(), io);
     }
-    // §6.6 (M4): the second-order products of an operator a Rosenbrock leaf
+    // §6.6 (M4): the second-order products of an operator a Rosenbrock or linearized leaf
     // advances, when the run config has `adjoint`.
     if planned.run_config.at("/adjoint").is_some() {
         for (name, stages) in planned.rosenbrock_stages() {
@@ -2549,14 +2549,7 @@ impl Planned {
         Ok(out)
     }
 
-    /// The operators §6.7 gives a time-derivative document: those whose
-    /// `structure.depends_on_t` is true that a `leaf` or `coupled` node
-    /// whose resolved method is a Rosenbrock method advances (not through
-    /// its `frozen` entries alone), in code-point order (D102). The walk is
-    /// the schedule's: `sequence` and `strang` children, the `subcycle` and
-    /// `every` child.
-    /// The operators a Rosenbrock leaf (or `coupled` node) advances, each
-    /// with the largest stage count of those methods (§6.6, M4).
+    /// Stage pairs needed by Rosenbrock and linearized implicit adjoints.
     pub fn rosenbrock_stages(&self) -> BTreeMap<String, usize> {
         let mut out = BTreeMap::new();
         fn walk(n: &Value, out: &mut BTreeMap<String, usize>) {
@@ -2565,11 +2558,20 @@ impl Planned {
                 let Some(alg) = n.get("alg").and_then(Value::as_str) else {
                     continue;
                 };
-                if !matches!(strategy::family(alg), Some(Family::Rosenbrock)) {
+                let stages = if n["implicit_solve"] == "linearized" {
+                    1
+                } else if matches!(strategy::family(alg), Some(Family::Rosenbrock)) {
+                    let Some(tab) = earthsci_integrator_solvers::tableau::tableau(alg) else {
+                        continue;
+                    };
+                    tab.stages
+                } else {
                     continue;
-                }
-                let Some(tab) = earthsci_integrator_solvers::tableau::tableau(alg) else {
-                    continue;
+                };
+                let ops = if alg == "IMEXEuler" {
+                    &n["imex"]["implicit"]
+                } else {
+                    ops
                 };
                 let names: Vec<String> = match ops {
                     Value::String(s) => vec![s.clone()],
@@ -2581,7 +2583,7 @@ impl Planned {
                 };
                 for o in names {
                     let e = out.entry(o).or_insert(0);
-                    *e = (*e).max(tab.stages);
+                    *e = (*e).max(stages);
                 }
             }
             for k in ["sequence", "strang"] {
