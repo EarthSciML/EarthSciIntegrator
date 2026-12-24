@@ -33,6 +33,7 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
 
 /// The default number of a grouped subcycle's groups run as lanes of one
@@ -456,6 +457,39 @@ fn either(mut a: Vec<bool>, b: &[bool]) -> Vec<bool> {
 pub struct SequenceIncrements {
     capture: Vec<Vec<usize>>,
     read: Vec<Vec<(usize, usize, usize)>>,
+}
+
+/// The parameters the sequences in `node` set to an increment, ascending.
+fn increment_params(node: &SNode) -> Vec<usize> {
+    fn walk(node: &SNode, out: &mut Vec<usize>) {
+        match node {
+            SNode::Leaf { .. }
+            | SNode::Map { .. }
+            | SNode::Solve { .. }
+            | SNode::SplitExplicit { .. } => {}
+            SNode::Sequence {
+                children,
+                increments,
+                ..
+            } => {
+                let read = increments.iter().flat_map(|i| i.read.iter().flatten());
+                out.extend(read.map(|&(param, ..)| param));
+                children.iter().for_each(|c| walk(c, out));
+            }
+            SNode::Strang { children, .. } => children.iter().for_each(|c| walk(c, out)),
+            SNode::Subcycle { child, .. }
+            | SNode::AdaptiveSubcycle { child, .. }
+            | SNode::Every { child, .. } => walk(child, out),
+            SNode::GroupedSubcycle { groups, .. } => {
+                groups.iter().for_each(|g| walk(&g.child, out));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(node, &mut out);
+    out.sort_unstable();
+    out.dedup();
+    out
 }
 
 impl SequenceIncrements {
@@ -4511,6 +4545,22 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         let err_at: Vec<usize> = gr.err.iter().map(|&j| at(j)).collect();
         let skipped_at: Vec<usize> = gr.skipped.iter().map(|&j| at(j)).collect();
         let own = |u: &[T]| -> Vec<T> { writes.iter().map(|&j| u[j]).collect() };
+        // D289: what a kept Jacobian's key holds of the state and the
+        // parameters. A child that may write anywhere may change them all.
+        let varies = tol.reuse_jacobian.then(|| {
+            Rc::new(crate::leaf::GroupVaries {
+                state: writes.to_vec(),
+                params: match gr.writes {
+                    Some(_) => increment_params(&gr.child),
+                    None => (0..self.p.len()).collect(),
+                },
+            })
+        });
+        let keep_jacobians = |a: f64| {
+            varies
+                .clone()
+                .map(|v| crate::leaf::JacReuseScope::enter::<T>(a, v))
+        };
         let mut a = t0;
         let mut progress = crate::profile::GroupProgress::new(g);
         let mut proposal = f64::NAN;
@@ -4525,9 +4575,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
             self.check_stop()?;
             // Keep this start's Jacobians through retries and the locator,
             // then discard them when an accepted pair moves the start.
-            let _reuse = tol
-                .reuse_jacobian
-                .then(|| crate::leaf::JacReuseScope::enter::<T>(a));
+            let _reuse = keep_jacobians(a);
             let (history, r0, r1, regime) = match carried.take() {
                 Some((history, r0, r1, regime)) => (history, r0, r1, Some(regime)),
                 None => {
@@ -4696,9 +4744,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                             .is_ok_and(|rb| l.changed(&masks, ra, &rb).iter().any(|&c| c))
                         {
                             let counts = (self.rhs_calls, self.integral, self.stop_states.len());
-                            let _reuse = tol
-                                .reuse_jacobian
-                                .then(|| crate::leaf::JacReuseScope::enter::<T>(a));
+                            let _reuse = keep_jacobians(a);
                             let quarters = self.probe_quarters(
                                 &gr.child,
                                 after,
