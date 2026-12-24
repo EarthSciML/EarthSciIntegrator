@@ -144,8 +144,8 @@ function frozen_state_vector(F::FrozenDocs, x)
 end
 
 """The values of the frozen observeds `O_m` at the model state `x` (spec/plan.md §6.5), each column-major."""
-function frozen_values(F::FrozenDocs, x, p, t, fs = nothing; at_cells = true)
-    return evaluate_frozen(du -> _frozen_slots(du, F.observeds.perm, F.fdofs), F, x, p, t, fs; at_cells)
+function frozen_values(F::FrozenDocs, x, p, t, fs = nothing; at_cells = true, cell_program = nothing)
+    return evaluate_frozen(du -> _frozen_slots(du, F.observeds.perm, F.fdofs), F, x, p, t, fs; at_cells, cell_program)
 end
 
 """
@@ -196,9 +196,9 @@ struct PlannedLimit
     cache::EpochSetRef
 end
 
-function frozen_values(l::PlannedLimit, u, p, t)
+function frozen_values(l::PlannedLimit, u, p, t; kw...)
     fs = forcing_set_for(l.forcing, l.values.resid.prog, t, l.cache)
-    return frozen_values(l.values, u, p, t, fs)
+    return frozen_values(l.values, u, p, t, fs; kw...)
 end
 forcing_epochs(l::PlannedLimit) = discrete_epochs(l.forcing)
 

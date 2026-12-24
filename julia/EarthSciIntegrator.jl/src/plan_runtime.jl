@@ -1101,13 +1101,13 @@ function evaluate(f, d::PlanDocument, u, p, t, fs = nothing, shifts = (); at_cel
             vals = current_held(h)
             vals === nothing &&
                 error("$(basename(d.path)): its held inputs were not evaluated at the start of a step (spec/plan.md §5.4.1)")
-            # Group samples can be compact even for a whole-domain reader.
+            # A group's sample at cells holds only the elements read there.
             sample = vals === h.initial ? nothing : group_held(h)
             sample !== nothing && unread &&
                 error("$(basename(d.path)): evaluated in a group, though its leaf's method was taken not to evaluate it (spec/methods.md §18.5)")
-            if sample !== nothing && cell_slots === nothing
-                _fill_group_held!(U, sample, slots, vals)
-            elseif sample !== nothing
+            sample !== nothing && cell_slots === nothing &&
+                error("$(basename(d.path)): evaluated over the whole domain with held inputs sampled at a group's cells (spec/methods.md §18.5)")
+            if sample !== nothing
                 _fill_group_held!(U, group_held_reads(sample, slots, cell_slots), vals)
             elseif cell_slots === nothing
                 for (sl, v) in zip(slots, vals)
@@ -1688,7 +1688,7 @@ function hold!(op::PlannedOperator, u, p, t)
     return nothing
 end
 
-"""A located regime's values and the elements the switching document evaluated (`nothing` for all)."""
+"""A located regime's values and the elements the group reads, the only ones defined (`nothing` for all)."""
 struct LocatedPreset
     values::Vector{Float64}
     elements::Union{Nothing, Vector{Int}}
@@ -1724,8 +1724,8 @@ function trial_held(sample, h::HeldInputs)
     kept = get(tr.values, h, nothing)
     if kept === nothing
         v = sample()
-        # D212: use the located values where the switching document
-        # evaluated them and keep the fresh sample everywhere else.
+        # D212: use the located values where the group reads them and keep
+        # the fresh sample everywhere else.
         g = group_held(h)
         for (i, o) in enumerate(h.names)
             preset = get(tr.preset, o, nothing)
@@ -1736,7 +1736,7 @@ function trial_held(sample, h::HeldInputs)
                 "the located regime $o has $(length(pv)) values in the switching document and $n as a held input"
             )
             e = g === nothing ? nothing : g.elements[i]
-            if valid === nothing || valid == e
+            if valid === nothing
                 v[i] = e === nothing ? copy(pv) : pv[e]
             elseif e === nothing
                 for k in valid
@@ -1744,7 +1744,7 @@ function trial_held(sample, h::HeldInputs)
                 end
             else
                 for (j, k) in enumerate(e)
-                    (valid === nothing || insorted(k, valid)) && (v[i][j] = pv[k])
+                    insorted(k, valid) && (v[i][j] = pv[k])
                 end
             end
         end
@@ -1760,8 +1760,9 @@ function trial_held(sample, h::HeldInputs)
 end
 
 """
-The values of `h`'s held observeds at `(u, p, t)`; use a compact sample
-when the producer can evaluate at the cells needed by the group's readers.
+The values of `h`'s held observeds at `(u, p, t)`: in a group, only the
+elements its leaves read, unless they are evaluated over the whole domain
+([`group_held`](@ref)).
 `F` is another document of the same inputs (split_explicit's `prior`,
 which no group runs).
 """
