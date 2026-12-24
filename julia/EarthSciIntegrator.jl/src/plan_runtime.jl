@@ -474,7 +474,8 @@ struct PlanDocument
     lock::ReentrantLock
     # A held operator's document (spec/plan.md §5.4.1, D165): per held
     # observed, the slots of its state, and the held inputs whose values
-    # [`evaluate`](@ref) writes there; `nothing` otherwise.
+    # [`evaluate`](@ref) writes there, and whether group samples exclude this
+    # document (D288). `nothing` for a document without a binding.
     held::Any
     # A reader of handed-on values (spec/plan.md §6.14, D262): per handed
     # state, its span, the position of its value among the span's
@@ -582,8 +583,12 @@ function current_held(h::HeldInputs)
     return values === nothing ? h.initial : get(values, h, nothing)
 end
 
-"""`d` with the held states of `h` (§5.4.1): each held observed's slots in `d`."""
-function with_held(d::PlanDocument, h::HeldInputs, opname; names = h.names)
+"""
+`d` with the held states of `h` (§5.4.1): each held observed's slots in `d`.
+`d` counts as a reader of `h` unless no leaf's method evaluates it
+(`evaluated = false`, spec/methods.md §18.5, D288).
+"""
+function with_held(d::PlanDocument, h::HeldInputs, opname; names = h.names, evaluated = true)
     blocks = Dict{String, Vector{Int}}(String(b.name) => collect(Int, b.shape) for b in EarthSciAST.state_layout(d.prog))
     slots = map(h.names) do o
         o in names || return Int[]
@@ -593,8 +598,9 @@ function with_held(d::PlanDocument, h::HeldInputs, opname; names = h.names)
             throw(ConfigError("operator '$opname': $(basename(d.path)) lays out its held state $o other than its program"))
         collect(r)
     end
-    any(!isempty, slots) && push!(h.readers, (d, slots))
-    return _with(d; held = (slots, h))
+    reads = any(!isempty, slots)
+    reads && evaluated && push!(h.readers, (d, slots))
+    return _with(d; held = (slots, h, reads && !evaluated))
 end
 
 """The [`DocSlots`](@ref) of program `prog`."""
@@ -1062,6 +1068,7 @@ function evaluate(f, d::PlanDocument, u, p, t, fs = nothing, shifts = (); at_cel
     # A group of a subcycle (D196) evaluates a document only at its
     # cells (spec/methods.md §18.5), when the document has a cell program.
     gc = cell_program === nothing && at_cells ? group_cell_program(d) : cell_program
+    whole = gc === nothing ? group_refusal(d) : nothing
     # Concurrent executors already share the worker budget. Use a serial
     # workspace if one needs a whole-domain evaluation.
     pool = gc === nothing && d.threads > 1 && get(task_local_storage(), :esi_executor_task, false) === true ?
@@ -1090,12 +1097,14 @@ function evaluate(f, d::PlanDocument, u, p, t, fs = nothing, shifts = (); at_cel
         end
         if d.held !== nothing
             # §5.4.1: the held states from the values held at the step's start.
-            slots, h = d.held
+            slots, h, unread = d.held
             vals = current_held(h)
             vals === nothing &&
                 error("$(basename(d.path)): its held inputs were not evaluated at the start of a step (spec/plan.md §5.4.1)")
             # Group samples can be compact even for a whole-domain reader.
             sample = vals === h.initial ? nothing : group_held(h)
+            sample !== nothing && unread &&
+                error("$(basename(d.path)): evaluated in a group, though its leaf's method was taken not to evaluate it (spec/methods.md §18.5)")
             if sample !== nothing && cell_slots === nothing
                 _fill_group_held!(U, sample, slots, vals)
             elseif sample !== nothing
@@ -1140,7 +1149,7 @@ function evaluate(f, d::PlanDocument, u, p, t, fs = nothing, shifts = (); at_cel
         return f(@inbounds view(w.du, remap))
     finally
         _release(d, w, pool)
-        _profile_document_stop(profiled, d.path, gc === nothing ? :domain : :cells, gc === nothing ? 0 : size(gc.cells, 2))
+        _profile_document_stop(profiled, d.path, gc === nothing ? :domain : :cells, gc === nothing ? 0 : size(gc.cells, 2), whole)
     end
 end
 
@@ -2914,6 +2923,7 @@ function plan_problem(
         end
     end
     fonly = frozen_only(root)
+    evaluated = evaluated_documents(root)
     split_only, implicit_split = split_jacobian_uses(
         root, name -> begin
             entry = plan["operators"][name]
@@ -3281,8 +3291,8 @@ function plan_problem(
                 held.split = split_sample_policy(held, plan["operators"][n], n, observed, L, pnames)
             end
             r = with_held(r, held, n)
-            j === nothing || (j = with_held(j, held, n))
-            tdoc === nothing || (tdoc = with_held(tdoc, held, n))
+            j === nothing || (j = with_held(j, held, n; evaluated = n in evaluated.jacobian))
+            tdoc === nothing || (tdoc = with_held(tdoc, held, n; evaluated = n in evaluated.time))
         end
         jac_path = j === nothing ? "" : j.path
         if haskey(deferred, n)
@@ -3869,6 +3879,31 @@ function initial_state_in_layout(missing, u0::Vector{Float64}, vm, L::DofLayout)
 end
 
 bitwise_same(a, b) = length(a) == length(b) && all(i -> reinterpret(UInt64, a[i]) == reinterpret(UInt64, b[i]), eachindex(a))
+
+"""
+The operators whose Jacobian document, and whose time-derivative document,
+the method of some node of the schedule may evaluate (spec/methods.md §18.5,
+D288). An explicit method and the Theta method at θ = 0 evaluate neither, an
+IMEX step only the implicit part's Jacobian, and only a Rosenbrock method the
+time derivative. Any other node counts as evaluating both.
+"""
+function evaluated_documents(root)
+    jacobian, time = Set{String}(), Set{String}()
+    for node in allnodes(root)
+        names = first.(operator_refs(node))
+        tab = node.kind == "leaf" ? get(TABLEAUS, get(node.spec, "alg", ""), nothing) : nothing
+        if tab === nothing
+            union!(jacobian, names)
+            union!(time, names)
+            continue
+        end
+        explicit = tab.family === :explicit_rk || (tab.family === :theta && get(node.spec, "theta", nothing) == 0)
+        implicit = tab.family === :imex && haskey(node.spec, "imex") ? _names_in(get(node.spec["imex"], "implicit", nothing)) : names
+        explicit || union!(jacobian, implicit)
+        tab.family === :rosenbrock && union!(time, names)
+    end
+    return (; jacobian, time)
+end
 
 # All uses must be ordinary, globally advanced explicit leaves. Other schedule
 # nodes, local lane programs and shifted switching documents build eagerly.
