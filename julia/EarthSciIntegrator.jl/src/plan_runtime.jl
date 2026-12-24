@@ -38,7 +38,7 @@ mutable struct DocWorkspace{W}
 end
 
 """A new workspace for program `prog`, with `nslots` slots and `npar` parameters."""
-DocWorkspace(prog, nslots::Integer, npar::Integer, threads::Int = 1) = DocWorkspace(
+DocWorkspace(@nospecialize(prog), nslots::Integer, npar::Integer, threads::Int = 1) = DocWorkspace(
     applicable(EarthSciAST.rhs_workspace, prog, threads) ?
         EarthSciAST.rhs_workspace(prog, threads) : EarthSciAST.rhs_workspace(prog), zeros(nslots), zeros(nslots), zeros(npar),
     zeros(EarthSciAST.tile_layout(prog).n_aux), EarthSciAST.default_forcing_set(prog),
@@ -474,7 +474,8 @@ struct PlanDocument
     lock::ReentrantLock
     # A held operator's document (spec/plan.md §5.4.1, D165): per held
     # observed, the slots of its state, and the held inputs whose values
-    # [`evaluate`](@ref) writes there; `nothing` otherwise.
+    # [`evaluate`](@ref) writes there, and whether group samples exclude this
+    # document (D288). `nothing` for a document without a binding.
     held::Any
     # A reader of handed-on values (spec/plan.md §6.14, D262): per handed
     # state, its span, the position of its value among the span's
@@ -521,6 +522,21 @@ struct PlanDocument
     # model-to-layout binding, and the block geometry on the cell sets.
     cell_bindings::Vector{Tuple{Union{Nothing, Vector{Int}}, Vector{Int}}}
     cell_blocks::Dict{Vector{String}, Union{Nothing, Vector{CellReadBlock}}}
+
+    # The fields in order. The default constructor would be compiled for the
+    # program's and the Problem's types, again for each document.
+    function PlanDocument(
+            path, @nospecialize(prog), nslots, perm, pidx, array_inputs, slots, u0, threads, pool,
+            serial_pool, lock, held, handed, @nospecialize(f!), @nospecialize(prob), flat, source,
+            projection_prepared, load_builds, baked, fpnames, fpidx, dataprob, builds, cell_bindings,
+            cell_blocks
+        )
+        return new(
+            path, prog, nslots, perm, pidx, array_inputs, slots, u0, threads, pool, serial_pool, lock,
+            held, handed, f!, prob, flat, source, projection_prepared, load_builds, baked, fpnames,
+            fpidx, dataprob, builds, cell_bindings, cell_blocks
+        )
+    end
 end
 
 """`d` with another `path` (the plan directory's own, for a document a cache built for another plan), `perm`, `pidx`, `array_inputs`, `held`, `handed`, `fpidx` or `builds` (that plan's)."""
@@ -554,7 +570,10 @@ mutable struct HeldInputs
     fs::Any                          # its `EpochSetRef`
     initial::Union{Nothing, Vector{Vector{Float64}}}
     split::Union{Nothing, SplitSamples}
+    readers::Vector{Tuple{PlanDocument, Vector{Vector{Int}}}}
 end
+HeldInputs(names, values, forcing, fs, initial, split) =
+    HeldInputs(names, values, forcing, fs, initial, split, Tuple{PlanDocument, Vector{Vector{Int}}}[])
 
 """Run a leaf invocation with its own held inputs, restoring any enclosing scope."""
 with_held_inputs(f) = task_local_storage(f, :esi_held_inputs, IdDict{HeldInputs, Vector{Vector{Float64}}}())
@@ -564,8 +583,12 @@ function current_held(h::HeldInputs)
     return values === nothing ? h.initial : get(values, h, nothing)
 end
 
-"""`d` with the held states of `h` (§5.4.1): each held observed's slots in `d`."""
-function with_held(d::PlanDocument, h::HeldInputs, opname; names = h.names)
+"""
+`d` with the held states of `h` (§5.4.1): each held observed's slots in `d`.
+`d` counts as a reader of `h` unless no leaf's method evaluates it
+(`evaluated = false`, spec/methods.md §18.5, D288).
+"""
+function with_held(d::PlanDocument, h::HeldInputs, opname; names = h.names, evaluated = true)
     blocks = Dict{String, Vector{Int}}(String(b.name) => collect(Int, b.shape) for b in EarthSciAST.state_layout(d.prog))
     slots = map(h.names) do o
         o in names || return Int[]
@@ -575,11 +598,13 @@ function with_held(d::PlanDocument, h::HeldInputs, opname; names = h.names)
             throw(ConfigError("operator '$opname': $(basename(d.path)) lays out its held state $o other than its program"))
         collect(r)
     end
-    return _with(d; held = (slots, h))
+    reads = any(!isempty, slots)
+    reads && evaluated && push!(h.readers, (d, slots))
+    return _with(d; held = (slots, h, reads && !evaluated))
 end
 
 """The [`DocSlots`](@ref) of program `prog`."""
-function program_slots(prog)
+function program_slots(@nospecialize(prog))
     blocks = Dict{String, Tuple{Int, Vector{Int}}}()
     order = String[]
     n = 0
@@ -826,7 +851,9 @@ function build_flat_document(
     input = source === nothing ? flat : source
     rel = plan_relpath(path)
     projection_prepared = projection_fired !== nothing
-    program_record(prog) = projection_prepared ? prog => projection_fired : prog
+    # Labels a program without a method or a `Pair` of the program's type.
+    program_record(label, @nospecialize(prog)) =
+        Pair{String, Any}(label, projection_prepared ? ProjectedProgram(prog, projection_fired) : prog)
     prob, prog, u0, load_builds = with_plan_document_error(path, opname) do
         array_slots = runtime_arrays_for(arrays, flat, source)
         build_program(src; u0 = nothing) = build_problem(
@@ -854,11 +881,11 @@ function build_flat_document(
             Dict(String(k) => Int(v) for (k, v) in pp.var_map) == Dict(String(k) => Int(v) for (k, v) in full.var_map) ||
                 error("its two builds lay out the states differently")
             prog = EarthSciAST.rhs_program(pp)
-            pp, prog, full.u0, Pair{String, Any}[rel * " (initial state)" => problem_records(full), rel => program_record(prog)]
+            pp, prog, full.u0, Pair{String, Any}[rel * " (initial state)" => problem_records(full), program_record(rel, prog)]
         else
             prob = selected_prob === nothing ? build_program(input) : selected_prob
             prog = EarthSciAST.rhs_program(prob)
-            prob, prog, prob.u0, Pair{String, Any}[rel => program_record(prog)]
+            prob, prog, prob.u0, Pair{String, Any}[program_record(rel, prog)]
         end
     end
     for (label, x) in load_builds
@@ -1010,7 +1037,7 @@ state slots are zero. Use the model parameters `p` and the forcing set
 `fs` (the program's default set when `nothing`), then call `f(du)` on
 the program's output in its own slot order and return what `f` returns.
 """
-function evaluate(f, d::PlanDocument, u, p, t, fs = nothing, shifts = (); at_cells = true, model_to_layout = nothing, remap = nothing)
+function evaluate(f, d::PlanDocument, u, p, t, fs = nothing, shifts = (); at_cells = true, cell_program = nothing, model_to_layout = nothing, remap = nothing)
     if !(eltype(u) <: Float64 && eltype(p) <: Float64)
         # Dual numbers (forward sensitivities, M4): the problem's own `f!`.
         d.held === nothing || throw(
@@ -1040,7 +1067,8 @@ function evaluate(f, d::PlanDocument, u, p, t, fs = nothing, shifts = (); at_cel
     _check_f64(u, p)
     # A group of a subcycle (D196) evaluates a document only at its
     # cells (spec/methods.md §18.5), when the document has a cell program.
-    gc = at_cells ? group_cell_program(d) : nothing
+    gc = cell_program === nothing && at_cells ? group_cell_program(d) : cell_program
+    whole = gc === nothing ? group_refusal(d) : nothing
     # Concurrent executors already share the worker budget. Use a serial
     # workspace if one needs a whole-domain evaluation.
     pool = gc === nothing && d.threads > 1 && get(task_local_storage(), :esi_executor_task, false) === true ?
@@ -1069,11 +1097,19 @@ function evaluate(f, d::PlanDocument, u, p, t, fs = nothing, shifts = (); at_cel
         end
         if d.held !== nothing
             # §5.4.1: the held states from the values held at the step's start.
-            slots, h = d.held
+            slots, h, unread = d.held
             vals = current_held(h)
             vals === nothing &&
                 error("$(basename(d.path)): its held inputs were not evaluated at the start of a step (spec/plan.md §5.4.1)")
-            if cell_slots === nothing
+            # Group samples can be compact even for a whole-domain reader.
+            sample = vals === h.initial ? nothing : group_held(h)
+            sample !== nothing && unread &&
+                error("$(basename(d.path)): evaluated in a group, though its leaf's method was taken not to evaluate it (spec/methods.md §18.5)")
+            if sample !== nothing && cell_slots === nothing
+                _fill_group_held!(U, sample, slots, vals)
+            elseif sample !== nothing
+                _fill_group_held!(U, group_held_reads(sample, slots, cell_slots), vals)
+            elseif cell_slots === nothing
                 for (sl, v) in zip(slots, vals)
                     isempty(sl) || (U[sl] .= v)
                 end
@@ -1113,7 +1149,7 @@ function evaluate(f, d::PlanDocument, u, p, t, fs = nothing, shifts = (); at_cel
         return f(@inbounds view(w.du, remap))
     finally
         _release(d, w, pool)
-        _profile_document_stop(profiled, d.path, gc === nothing ? :domain : :cells, gc === nothing ? 0 : size(gc.cells, 2))
+        _profile_document_stop(profiled, d.path, gc === nothing ? :domain : :cells, gc === nothing ? 0 : size(gc.cells, 2), whole)
     end
 end
 
@@ -1652,6 +1688,12 @@ function hold!(op::PlannedOperator, u, p, t)
     return nothing
 end
 
+"""A located regime's values and the elements the switching document evaluated (`nothing` for all)."""
+struct LocatedPreset
+    values::Vector{Float64}
+    elements::Union{Nothing, Vector{Int}}
+end
+
 """
 A step-doubling trial's held observeds (spec/methods.md §18.3, D209): the
 names `tolerance.hold` gives, and per held-input set the values it took at
@@ -1661,14 +1703,14 @@ trial's start (D212), by name, held in place of a first sample.
 struct TrialHolds
     names::Set{String}
     values::IdDict{HeldInputs, Vector{Vector{Float64}}}
-    preset::Dict{String, Vector{Float64}}
+    preset::Dict{String, LocatedPreset}
 end
 
 """
 Run `f` as one step-doubling trial holding the observeds `names` (D209),
 those of `preset` at the values given there (spec/methods.md §18.6, D212).
 """
-with_trial_holds(f, names, preset = Dict{String, Vector{Float64}}()) = isempty(names) ? f() :
+with_trial_holds(f, names, preset = Dict{String, LocatedPreset}()) = isempty(names) ? f() :
     task_local_storage(f, :esi_trial_holds, TrialHolds(Set{String}(names), IdDict{HeldInputs, Vector{Vector{Float64}}}(), preset))
 
 """
@@ -1682,14 +1724,29 @@ function trial_held(sample, h::HeldInputs)
     kept = get(tr.values, h, nothing)
     if kept === nothing
         v = sample()
-        # D212: the located regimes take the subcycle's values.
+        # D212: use the located values where the switching document
+        # evaluated them and keep the fresh sample everywhere else.
+        g = group_held(h)
         for (i, o) in enumerate(h.names)
-            pv = get(tr.preset, o, nothing)
-            pv === nothing && continue
-            length(pv) == length(v[i]) || error(
-                "the located regime $o has $(length(pv)) values in the switching document and $(length(v[i])) as a held input"
+            preset = get(tr.preset, o, nothing)
+            preset === nothing && continue
+            pv, valid = preset.values, preset.elements
+            n = g === nothing ? length(v[i]) : length(h.values.fdofs[i])
+            length(pv) == n || error(
+                "the located regime $o has $(length(pv)) values in the switching document and $n as a held input"
             )
-            v[i] = copy(pv)
+            e = g === nothing ? nothing : g.elements[i]
+            if valid === nothing || valid == e
+                v[i] = e === nothing ? copy(pv) : pv[e]
+            elseif e === nothing
+                for k in valid
+                    v[i][k] = pv[k]
+                end
+            else
+                for (j, k) in enumerate(e)
+                    (valid === nothing || insorted(k, valid)) && (v[i][j] = pv[k])
+                end
+            end
         end
         tr.values[h] = [copy(x) for x in v]
         return v
@@ -1702,9 +1759,20 @@ function trial_held(sample, h::HeldInputs)
     return v
 end
 
+"""
+The values of `h`'s held observeds at `(u, p, t)`; use a compact sample
+when the producer can evaluate at the cells needed by the group's readers.
+`F` is another document of the same inputs (split_explicit's `prior`,
+which no group runs).
+"""
 function held_values(h::HeldInputs, u, p, t, F = h.values)
+    g = F === h.values ? group_held(h) : nothing
+    dofs = g === nothing ? F.fdofs : g.dofs
     fs = h.forcing === nothing ? nothing : forcing_set_for(h.forcing, F.resid.prog, Float64(t), h.fs)
-    return evaluate_frozen(du -> _frozen_slots(du, F.resid.perm, F.fdofs), F, u, p, t, fs)
+    return evaluate_frozen(
+        du -> _frozen_slots(du, F.resid.perm, dofs), F, u, p, t, fs;
+        at_cells = F !== h.values, cell_program = g === nothing ? nothing : g.producer
+    )
 end
 
 """
@@ -2855,6 +2923,7 @@ function plan_problem(
         end
     end
     fonly = frozen_only(root)
+    evaluated = evaluated_documents(root)
     split_only, implicit_split = split_jacobian_uses(
         root, name -> begin
             entry = plan["operators"][name]
@@ -3222,8 +3291,8 @@ function plan_problem(
                 held.split = split_sample_policy(held, plan["operators"][n], n, observed, L, pnames)
             end
             r = with_held(r, held, n)
-            j === nothing || (j = with_held(j, held, n))
-            tdoc === nothing || (tdoc = with_held(tdoc, held, n))
+            j === nothing || (j = with_held(j, held, n; evaluated = n in evaluated.jacobian))
+            tdoc === nothing || (tdoc = with_held(tdoc, held, n; evaluated = n in evaluated.time))
         end
         jac_path = j === nothing ? "" : j.path
         if haskey(deferred, n)
@@ -3810,6 +3879,31 @@ function initial_state_in_layout(missing, u0::Vector{Float64}, vm, L::DofLayout)
 end
 
 bitwise_same(a, b) = length(a) == length(b) && all(i -> reinterpret(UInt64, a[i]) == reinterpret(UInt64, b[i]), eachindex(a))
+
+"""
+The operators whose Jacobian document, and whose time-derivative document,
+the method of some node of the schedule may evaluate (spec/methods.md §18.5,
+D288). An explicit method and the Theta method at θ = 0 evaluate neither, an
+IMEX step only the implicit part's Jacobian, and only a Rosenbrock method the
+time derivative. Any other node counts as evaluating both.
+"""
+function evaluated_documents(root)
+    jacobian, time = Set{String}(), Set{String}()
+    for node in allnodes(root)
+        names = first.(operator_refs(node))
+        tab = node.kind == "leaf" ? get(TABLEAUS, get(node.spec, "alg", ""), nothing) : nothing
+        if tab === nothing
+            union!(jacobian, names)
+            union!(time, names)
+            continue
+        end
+        explicit = tab.family === :explicit_rk || (tab.family === :theta && get(node.spec, "theta", nothing) == 0)
+        implicit = tab.family === :imex && haskey(node.spec, "imex") ? _names_in(get(node.spec["imex"], "implicit", nothing)) : names
+        explicit || union!(jacobian, implicit)
+        tab.family === :rosenbrock && union!(time, names)
+    end
+    return (; jacobian, time)
+end
 
 # All uses must be ordinary, globally advanced explicit leaves. Other schedule
 # nodes, local lane programs and shifted switching documents build eagerly.

@@ -66,6 +66,109 @@ _tt_substeps(run) = sum(sum(r.groups) for r in run.tape.records if r isa TT.Subc
     @test err isa TT.ConfigError && occursin("W-method", err.msg)
 end
 
+"""
+A held sample's forcing that leaves `left()` in the output of the held
+document's pooled workspaces before each sample, as groups running on other
+threads do between two samples of this one.
+"""
+struct _TTLeftovers
+    d::Any
+    left::Any
+    samples::Base.RefValue{Int}
+end
+function TT.forcing_set_for(f::_TTLeftovers, prog, t::Real, cache::TT.EpochSetRef)
+    f.samples[] += 1
+    foreach(w -> fill!(w.du, f.left()), f.d.pool)
+    return nothing
+end
+
+@testset "What other groups leave in a workspace changes no result (D281)" begin
+    # y's Jacobian depends on the step size bound to dn, so a Jacobian kept
+    # from a longer trial has not the bits of the step's own, and the result
+    # shows which steps reused one.
+    c, model = _tt_config("hold"), _tt_model()
+    box = model["models"]["Box"]
+    box["variables"]["dn"] = Dict("type" => "parameter", "default" => 0.0)
+    eq = only(e for e in box["equations"] if e["lhs"] isa AbstractDict && e["lhs"]["args"] == ["y"])
+    rate = eq["rhs"]["expr"]
+    push!(rate["args"], Dict("op" => "+", "args" => Any[1.0, Dict("op" => "*", "args" => Any[4.0, "dn"])]))
+    sub = only(c["schedule"]["sequence"])
+    only(sub["subcycle"]["sequence"])["bind_dt"] = Dict("Box.dn" => "leaf")
+    function outcome(reuse, left = nothing)
+        sub["tolerance"]["reuse_jacobian"] = reuse
+        rc = _tt_inputs(c, model)
+        out = joinpath(dirname(rc), "plan")
+        mkpath(out)
+        TT.write_plan(TT.plan(rc), out)
+        run, pp = TT.build_plan_run(out)
+        h = only(TT.values_of_held(pp.prob)).held
+        @test h.names == ["Box.on"]
+        seen = Ref(0)
+        left === nothing || (h.forcing = _TTLeftovers(h.values.resid, left, seen))
+        before = (TT.JAC_REUSE_STATS[1][], TT.JAC_REUSE_STATS[2][])
+        TT.forward!(run; history = true)
+        @test run.retcode == "Success"
+        left === nothing || @test seen[] > 0
+        return reinterpret(UInt64, run.u), (TT.JAC_REUSE_STATS[1][], TT.JAC_REUSE_STATS[2][]) .- before
+    end
+    n = Ref(0.0)
+    u, counts = outcome(true)
+    @test counts[2] > 0
+    @test u != first(outcome(false))
+    @test outcome(true, () -> 0.0) == (u, counts)
+    @test outcome(true, () -> (n[] += 1.0)) == (u, counts)
+end
+
+@testset "A group's compact sample serves for reuse (D281)" begin
+    # Each cell is a group and the leaf reads the held regime at its own cell,
+    # so a sample holds the group's element alone. A key that looks for that
+    # element at its position in the whole domain finds none for the second
+    # cell and refuses its kept Jacobians (95 reused instead of 334).
+    c = _tt_config("hold")
+    sub = only(c["schedule"]["sequence"])
+    delete!(sub["tolerance"], "hold")
+    only(sub["subcycle"]["sequence"])["freeze"] = ["Box.on"]
+    plain, _, _ = _tt_run(c)
+    sub["tolerance"]["reuse_jacobian"] = true
+    before = map(getindex, TT.JAC_REUSE_STATS)
+    run, _, _ = _tt_run(c)
+    formed, reused = map(getindex, TT.JAC_REUSE_STATS) .- before
+    @test formed + reused == 993
+    @test reused >= 334
+    @test reinterpret(UInt64, run.u) == reinterpret(UInt64, plain.u)
+end
+
+@testset "A kept Jacobian is not reused when another cell's held value it reads changed (D281)" begin
+    # `y' = -c[next] y` with the rate `c = 1 + d dn` held and `d = (0, 4)`;
+    # `dn` is the leaf's step size. A trial's whole step and its first half
+    # start from the same state and time, so only the held rate of cell 2
+    # tells their Jacobians apart. Cell 1 reads it from another group, and its
+    # own rate never changes: a key of the group's own elements would take the
+    # wrong Jacobian there.
+    op(o, a...) = Dict{String, Any}("op" => o, "args" => Any[a...])
+    at(x, i = "i") = op("index", x, i)
+    faq(e) = merge(op("faq"), Dict("output_idx" => ["i"], "ranges" => Dict("i" => Dict("from" => "cell")), "expr" => e))
+    c, model = _tt_config("hold"), _tt_model()
+    box = model["models"]["Box"]
+    box["variables"]["dn"] = Dict("type" => "parameter", "default" => 0.0)
+    box["variables"]["d"] = Dict("type" => "parameter", "shape" => ["cell"], "default" => [0.0, 4.0])
+    box["variables"]["c"] = Dict("type" => "unknown", "shape" => ["cell"])
+    eq = only(e for e in box["equations"] if e["lhs"] isa AbstractDict && e["lhs"]["args"] == ["y"])
+    eq["rhs"] = faq(op("*", -1, at("c", op("min", op("+", "i", 1), 2)), at("y")))
+    push!(box["equations"], Dict("lhs" => "c", "rhs" => faq(op("+", 1.0, op("*", at("d"), "dn")))))
+    sub = only(c["schedule"]["sequence"])
+    delete!(sub["tolerance"], "hold")
+    merge!(only(sub["subcycle"]["sequence"]), Dict("freeze" => ["Box.c", "Box.on"], "bind_dt" => Dict("Box.dn" => "leaf")))
+    plain, _, _ = _tt_run(c, model)
+    sub["tolerance"]["reuse_jacobian"] = true
+    before = map(getindex, TT.JAC_REUSE_STATS)
+    run, _, _ = _tt_run(c, model)
+    formed, reused = map(getindex, TT.JAC_REUSE_STATS) .- before
+    @test formed > 0
+    @test reused == 0
+    @test reinterpret(UInt64, run.u) == reinterpret(UInt64, plain.u)
+end
+
 @testset "A trial Jacobian depends on earlier leaves' writes" begin
     c, model = _tt_config("hold"), _tt_model()
     sub = only(c["schedule"]["sequence"])

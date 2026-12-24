@@ -18,7 +18,23 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Holds a pull request's CI until a reviewer of the `pr-ci` environment
+  # (normally codebot, once it has reviewed the commit) approves the run.
+  # On other events it passes at once. Don't skip it there instead: a skipped job
+  # also skips all jobs after it that don't override `if`, so CI on main and
+  # releases would silently shrink.
+  approve:
+    name: CI approval (CI)
+    runs-on: ubuntu-latest
+    permissions: {}
+    environment:
+      name: ${{ github.event_name == 'pull_request' && 'pr-ci' || '' }}   # only pull requests wait
+      deployment: false
+    steps:
+      - run: echo "CI approved"
+
   schemas:
+    needs: approve
     name: Schemas and fixtures (conformance tier 0)
     runs-on: ubuntu-latest
     steps:
@@ -56,6 +72,7 @@ jobs:
           fi
 
   julia:
+    needs: approve
     name: Julia ${{ matrix.version }}${{ matrix.registry == 'cached' && ' (cached registry)' || '' }}
     runs-on: ubuntu-latest
     strategy:
@@ -120,8 +137,9 @@ jobs:
         # live in julia/EarthSciIntegrator.jl/test/Project.toml. Four threads,
         # so the M3 invariance variants with 2 to 4 executor threads run them
         # in parallel (spec/partitioning.md §9.1); the tests check that they do.
-        # Use a lighter optimization level for the tests' generated code.
-        # Julia can reuse dependency package images compiled at higher levels.
+        # Operator and algebraic tests spend most of their time compiling
+        # new specializations. Use -O0 only in the test process, which can
+        # still reuse dependency package images built at higher levels.
         # Keep EarthSciAST's default workload to reuse restored package images.
         run: |
           julia --project=julia/EarthSciIntegrator.jl -e '
@@ -131,7 +149,7 @@ jobs:
                 @info "Resolving against the registry from the matching main CI depot"
                 Pkg.instantiate(; update_registry=false, allow_autoprecomp=false)
             end
-            Pkg.test(julia_args=`-O1`)'
+            Pkg.test(julia_args=`-O0`)'
         env:
           JULIA_NUM_THREADS: "4"
           # Limit the compiled variants stored for each package.
@@ -160,6 +178,7 @@ jobs:
           if-no-files-found: ignore
 
   rust:
+    needs: approve
     name: Rust
     runs-on: ubuntu-latest
     env:
@@ -175,6 +194,10 @@ jobs:
         with:
           workspaces: rust
       # rustfmt and clippy run in lint.yml, on a pinned toolchain.
+      - name: Check that the planner and earthsci-ast share jsonschema
+        run: |
+          cargo tree --manifest-path rust/Cargo.toml --locked -p earthsci-integrator-planner --prefix none |
+            awk '$1 == "jsonschema" { versions[$2] = 1 } END { exit length(versions) != 1 }'
       # The M2 end-to-end cases (spec/toy-problems.md §4) run in
       # earthsci-integrator's conformance_m2 test: each is planned, built
       # from its plan and checked with toy_equivalence.
@@ -226,6 +249,7 @@ jobs:
   # lowered run must equal the host's bit for bit (tests/xla_step_m1.rs,
   # `strict`), and as the runner's CPU allows, within their tolerance.
   rust-xla:
+    needs: approve
     name: Rust (whole-step XLA)
     runs-on: ubuntu-latest
     timeout-minutes: 90

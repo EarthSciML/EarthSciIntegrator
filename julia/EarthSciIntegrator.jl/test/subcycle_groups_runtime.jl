@@ -119,6 +119,489 @@ end
     end
 end
 
+@testset "a group's held sample is its own elements (D281)" begin
+    state = Dict("type" => "unknown", "shape" => ["cell"], "default" => 0.0)
+    rate(name, rhs) = Dict("lhs" => Dict("op" => "D", "args" => [name], "wrt" => "t"), "rhs" => rhs)
+    doc = Dict(
+        "esm" => "2.4.0", "metadata" => Dict("name" => "group-held"),
+        "index_sets" => Dict("cell" => Dict("kind" => "interval", "size" => 2)),
+        "models" => Dict(
+            "Z" => Dict("variables" => Dict("x" => state), "equations" => [rate("Z.x", 0.0)]),
+            "FrozenEval" => Dict("variables" => Dict("frozen_1" => state), "equations" => [rate("FrozenEval.frozen_1", "Z.x")])
+        )
+    )
+    raw = SG.build_plan_document("held.esm", "held", (0.0, 1.0); builds = SG.PassBuilds(), json = JSON.json(doc))
+    F = SG.observed_eval("held", "held", raw, SG.canonical_layout(raw; skip = ["FrozenEval.frozen_1"]), String[])
+    h = SG.HeldInputs(["Z.h"], F, nothing, SG.EpochSetRef(), nothing, nothing)
+    cps = SG.CellPrograms(["cell"])
+    scopes = [SG.GroupCells(cps, reshape(Int32[c], 1, 1)) for c in 1:2]
+    in_group(f, c) = task_local_storage(f, :esi_group_cells, scopes[c])
+    sample(c, x) = in_group(() -> SG.held_values(h, x, Float64[], 0.0), c)
+
+    # Both groups use the document's one workspace. A group's sample is its
+    # own element, whatever the other left in the workspace.
+    u, p = [2.0, 3.0], Float64[]
+    for left in (5.0, 7.0)
+        @test sample(1, [left, 3.0]) == [[left]]
+        @test sample(2, u) == [[3.0]]
+        @test length(F.resid.pool) == 1
+        @test only(F.resid.pool).du[F.resid.perm[only(F.fdofs)]] == [left, 3.0]
+    end
+    @test SG.held_values(h, u, p, 0.0) == [u]
+
+    # So a request whose group's held element is the kept Jacobian's reuses
+    # it after the other group ran, and one whose element differs does not.
+    SG.with_trial_jacobians(true, 0.0) do
+        task_local_storage(:esi_jac_leaf, ("ros", u, p)) do
+            function reuse(x)
+                in_group(2) do
+                    SG.with_held_inputs() do
+                        task_local_storage(:esi_held_inputs)[h] = SG.held_values(h, x, p, 0.0)
+                        SG._trial_reuse(u)
+                    end
+                end
+            end
+            found(r) = in_group(() -> SG._trial_jacobian(r, u, 0.0), 2) !== nothing
+            sample(1, [5.0, 3.0])
+            in_group(2) do
+                SG._save_trial_jacobian!(reuse(u), u, 0.0, SG.DenseJacobian(ones(1, 1)))
+            end
+            sample(1, [7.0, 3.0])
+            @test found(reuse(u))
+            @test !found(reuse([2.0, 4.0]))
+        end
+    end
+
+    # A located regime's values are given over the whole domain.
+    in_group(2) do
+        SG.with_trial_holds(["Z.h"], Dict("Z.h" => SG.LocatedPreset([8.0, 9.0], nothing))) do
+            @test SG.trial_held(() -> SG.held_values(h, u, p, 0.0), h) == [[9.0]]
+            @test SG.trial_held(() -> error("sampled twice"), h) == [[9.0]]
+        end
+    end
+
+    # A document that reads the sample at its cell takes the group's element.
+    zero = Dict("op" => "makearray", "args" => [], "regions" => [[[1, 2]]], "values" => [0.0])
+    reader = Dict(
+        "esm" => "2.4.0", "metadata" => Dict("name" => "group-held-reader"),
+        "index_sets" => doc["index_sets"],
+        "models" => Dict(
+            "Z" => Dict("variables" => Dict("x" => state, "h" => state), "equations" => [rate("Z.x", "Z.h"), rate("Z.h", zero)])
+        )
+    )
+    rd = SG.build_plan_document("reader.esm", "reader", (0.0, 1.0); builds = SG.PassBuilds(), json = JSON.json(reader))
+    d = SG.with_held(SG.bind_document(rd, SG.canonical_layout(rd; skip = ["Z.h"]), String[], "reader"), h, "reader")
+    h.initial = [[0.5, 0.25]]
+    rhs(vals) = SG.with_held_inputs() do
+        task_local_storage(:esi_held_inputs)[h] = vals
+        SG.evaluate(du -> du[d.perm], d, u, p, 0.0)
+    end
+    in_group(2) do
+        @test SG.group_cell_program(d) !== nothing
+        @test rhs([[3.0]])[2] == 3.0
+        @test rhs([[4.0]])[2] == 4.0
+        # Outside a leaf's scope the held values are the start's.
+        @test SG.evaluate(du -> du[d.perm], d, u, p, 0.0)[2] == 0.25
+    end
+    whole_scope = SG.GroupCells(cps, scopes[2].cells)
+    whole_scope.memo[d.pool] = nothing
+    task_local_storage(:esi_group_cells, whole_scope) do
+        @test rhs(SG.held_values(h, u, p, 0.0)) == u
+    end
+
+    # A literal bound to a closed operator needs just its referenced cell.
+    # A captured array requires the whole sample when flatten binds it.
+    second = Dict("op" => "index", "args" => Any["Z.h", 2])
+    call = Dict("op" => "apply_operator", "args" => [], "name" => "second", "bindings" => Dict("s" => 1.0))
+    closed = merge(call, Dict("bindings" => Dict("s" => second)))
+    both = Dict("op" => "+", "args" => Any[Dict("op" => "index", "args" => Any["Z.h", 1]), call])
+    for (rhs2, body, sampled, value) in (
+            (second, "s", [[3.0]], 3.0), (closed, "s", [[3.0]], 6.0), (call, second, [u], 6.0), (both, second, [u], 8.0),
+        )
+        fixed = deepcopy(reader)
+        z = fixed["models"]["Z"]
+        z["operators"] = Dict("second" => Dict("params" => ["s"], "body" => Dict("op" => "*", "args" => Any[2.0, body])))
+        z["equations"][1]["rhs"] = Dict(
+            "op" => "faq", "args" => [], "output_idx" => ["i"], "ranges" => Dict("i" => Dict("from" => "cell")), "expr" => rhs2
+        )
+        fd = SG.build_plan_document("fixed.esm", "reader", (0.0, 1.0); builds = SG.PassBuilds(), json = JSON.json(fixed))
+        fh = SG.HeldInputs(["Z.h"], F, nothing, SG.EpochSetRef(), [[0.5, 0.25]], nothing)
+        b = SG.with_held(SG.bind_document(fd, SG.canonical_layout(fd; skip = ["Z.h"]), String[], "reader"), fh, "reader")
+        in_group(1) do
+            @test SG.group_cell_program(b) === nothing
+            @test SG.held_values(fh, u, p, 0.0) == sampled
+            SG.with_held_inputs() do
+                task_local_storage(:esi_held_inputs)[fh] = SG.held_values(fh, u, p, 0.0)
+                @test SG.evaluate(du -> du[b.perm], b, u, p, 0.0) == [value, value]
+            end
+        end
+    end
+
+    # A mixed read falls back to a whole sample when the own-cell read
+    # has fewer axes than the output.
+    mixed = deepcopy(reader)
+    mixed["index_sets"]["bin"] = Dict("kind" => "interval", "size" => 2)
+    z = mixed["models"]["Z"]
+    z["variables"]["x"] = merge(state, Dict("shape" => ["cell", "bin"]))
+    z["equations"][1]["rhs"] = Dict(
+        "op" => "faq", "args" => [], "output_idx" => ["i", "j"],
+        "ranges" => Dict("i" => Dict("from" => "cell"), "j" => Dict("from" => "bin")),
+        "expr" => Dict(
+            "op" => "-", "args" => [
+                Dict("op" => "index", "args" => ["Z.h", "i"]),
+                Dict("op" => "index", "args" => Any["Z.h", 1]),
+            ]
+        )
+    )
+    md = SG.build_plan_document("mixed.esm", "reader", (0.0, 1.0); builds = SG.PassBuilds(), json = JSON.json(mixed))
+    mh = SG.HeldInputs(["Z.h"], F, nothing, SG.EpochSetRef(), nothing, nothing)
+    m = SG.with_held(SG.bind_document(md, SG.canonical_layout(md; skip = ["Z.h"]), String[], "reader"), mh, "reader")
+    in_group(1) do
+        @test SG.group_cell_program(F.observeds) !== nothing
+        @test SG.group_cell_program(m) === nothing
+        @test SG.held_values(mh, u, p, 0.0) == [u]
+    end
+
+    # A scalar held output requires whole-domain sampling, even though the
+    # switching document still writes only the group's cell.
+    whole = deepcopy(doc)
+    frozen = whole["models"]["FrozenEval"]
+    frozen["variables"]["frozen_2"] = Dict("type" => "unknown", "default" => 0.0)
+    push!(frozen["equations"], rate("FrozenEval.frozen_2", 6.0))
+    whole_raw = SG.build_plan_document("whole-held.esm", "held", (0.0, 1.0); builds = SG.PassBuilds(), json = JSON.json(whole))
+    whole_values = SG.observed_eval("held", "held", whole_raw, SG.canonical_layout(raw; skip = ["FrozenEval.frozen_1"]), String[])
+    whole_h = SG.HeldInputs(["Z.h", "Z.scalar"], whole_values, nothing, SG.EpochSetRef(), nothing, nothing)
+    loc = SG.GroupLocate(F, ["Z.h"], Int[])
+    sample(1, [71.0, 3.0])
+    in_group(2) do
+        @test SG.group_cell_program(whole_values.resid) === nothing
+        regime = SG.locate_eval(loc, [2.0, 9.0], p, 0.0)
+        @test regime == [[71.0, 9.0]]
+        SG.with_trial_holds(whole_h.names, SG.locate_presets(loc, regime)) do
+            @test SG.trial_held(() -> SG.held_values(whole_h, u, p, 0.0), whole_h) == [[2.0, 9.0], [6.0]]
+        end
+    end
+end
+
+"""A held sample's forcing that leaves `left` in the held document's workspaces before each sample, as other groups' samples do."""
+struct _SGLeftovers
+    d::Any
+    left::Float64
+    samples::Threads.Atomic{Int}
+    threaded_samples::Threads.Atomic{Int}
+end
+function SG.forcing_set_for(f::_SGLeftovers, prog, t::Real, cache::SG.EpochSetRef)
+    Threads.atomic_add!(f.samples, 1)
+    if get(task_local_storage(), :esi_group_threaded, false)
+        Threads.atomic_add!(f.threaded_samples, 1)
+    end
+    lock(f.d.lock) do
+        for w in Iterators.flatten((f.d.pool, f.d.serial_pool))
+            fill!(w.du, f.left)
+            w.valid = false
+        end
+    end
+    return nothing
+end
+
+"""
+Four cells whose `x` relaxes at rate 1 to the held observed `H` of the next
+cell (the last cell's to its own). `H = c (1 + t)`, or with `drive` `c q`,
+where a leaf before the subcycle raises `q` by 1 a step. `rate` replaces the
+right-hand side of `x`, and `alg` is the fixed-step leaf's method.
+"""
+function _sg_next_cell(; held = true, drive = false, tolerance = false, rate = nothing, alg = "ForwardEuler")
+    op(o, a...) = Dict{String, Any}("op" => o, "args" => Any[a...])
+    at(x, i = "i") = op("index", x, i)
+    faq(e) = merge(op("faq"), Dict("output_idx" => ["i"], "ranges" => Dict("i" => Dict("from" => "cell")), "expr" => e))
+    ddt(x) = merge(op("D", x), Dict("wrt" => "t"))
+    cells(type; kw...) = merge(Dict{String, Any}("type" => type, "shape" => ["cell"]), Dict{String, Any}(String(k) => v for (k, v) in kw))
+    variables = Dict{String, Any}(
+        "x" => cells("unknown"; default = [1.0, 2.0, 3.0, 4.0]), "H" => cells("unknown"),
+        "c" => cells("parameter"; default = [0.5, 0.7, 0.9, 1.1])
+    )
+    equations = Any[
+        Dict("lhs" => ddt("x"), "rhs" => faq(rate === nothing ? op("-", at("H", op("min", op("+", "i", 1), 4)), at("x")) : rate)),
+        Dict("lhs" => "H", "rhs" => faq(op("*", at("c"), drive ? at("q") : op("+", 1, "t")))),
+    ]
+    fixed = Dict("dt_scope" => "global")
+    leaf = Dict{String, Any}("leaf" => "relax", "alg" => alg, "dt" => "step", "control" => fixed)
+    sub = Dict{String, Any}(
+        "id" => "groups", "subcycle" => leaf, "group" => ["cell"], "limits" => Any[Dict("max" => 0.25)], "resolution" => "none"
+    )
+    if tolerance
+        merge!(leaf, Dict("alg" => "ROS2", "linsolve" => "dense_lu"))
+        sub["tolerance"] = Dict{String, Any}("reltol" => 1.0e-4, "abstol" => 1.0e-8, "reuse_jacobian" => true)
+        held && (sub["tolerance"]["hold"] = ["Box.H"])
+    elseif held
+        leaf["freeze"] = ["Box.H"]
+    end
+    sequence = Any[sub]
+    operators = Dict{String, Any}("relax" => Dict("select" => Dict("variables" => "Box.x")))
+    if drive
+        variables["q"] = cells("unknown"; default = 1.0)
+        push!(equations, Dict("lhs" => ddt("q"), "rhs" => faq(1.0)))
+        operators["drive"] = Dict("select" => Dict("variables" => "Box.q"))
+        pushfirst!(sequence, Dict("leaf" => "drive", "alg" => "ForwardEuler", "dt" => "step", "control" => fixed))
+    end
+    model = Dict(
+        "esm" => "2.1.0", "metadata" => Dict("name" => "next_cell", "description" => "a leaf that reads the next cell's held input"),
+        "index_sets" => Dict("cell" => Dict("kind" => "interval", "size" => 4)),
+        "models" => Dict("Box" => Dict("variables" => variables, "equations" => equations)),
+        "solver" => Dict("time_span" => Dict("start" => 0, "end" => 2))
+    )
+    config = Dict(
+        "esm_integrator" => "0.1.0", "description" => "a held input read at the next cell",
+        "operators" => operators, "step" => Dict("dt" => 1), "schedule" => Dict("sequence" => sequence)
+    )
+    rc = _sg_inputs(config, model)
+    out = joinpath(dirname(rc), "plan")
+    mkpath(out)
+    SG.write_plan(SG.plan(rc), out)
+    return out
+end
+
+@testset "a leaf in a group that reads a held input at the next cell (D281)" begin
+    """`x` after each of two runs of one loaded plan, with `left` in the held document's workspaces."""
+    function outcomes(out, threads, left = nothing)
+        pp = SG.plan_problem(out; threads)
+        seen = Threads.Atomic{Int}(0)
+        threaded = Threads.Atomic{Int}(0)
+        for op in SG.values_of_held(pp.prob)
+            left === nothing || (op.held.forcing = _SGLeftovers(op.held.values.resid, left, seen, threaded))
+        end
+        cfg = Dict(k => pp.plan[k] for k in ("esm_integrator", "schedule", "step"))
+        xs = map(1:2) do _
+            run = SG.build_run(cfg; prob = pp.prob, tspan = pp.prob.tspan, threads)
+            SG.forward!(run; history = true)
+            @test run.retcode == "Success"
+            _sg_values(run, pp, "Box.x")
+        end
+        if left !== nothing
+            @test seen[] > 0
+            @test (threaded[] > 0) == (threads > 1)
+        end
+        return xs
+    end
+    # Forward Euler by hand: x <- 0.75 x + 0.25 H(t) at t = 0, 0.25, ..., 1.75.
+    x, c = [1.0, 2.0, 3.0, 4.0], [0.7, 0.9, 1.1, 1.1]
+    for t in 0:0.25:1.75
+        x = 0.75 .* x .+ 0.25 .* c .* (1 + t)
+    end
+    @test x ≈ [1.5001129150390624, 2.0002258300781253, 2.5003387451171877, 2.60045166015625] atol = 1.0e-12
+    limits = _sg_next_cell()
+    first_bits = reinterpret(UInt64, first(outcomes(limits, 1)))
+    # The steps the tolerance chooses need no value by hand: `H` is fixed
+    # during the subcycle, so holding it changes no bit.
+    trials = _sg_next_cell(; drive = true, tolerance = true)
+    free = first(outcomes(_sg_next_cell(; drive = true, tolerance = true, held = false), 1))
+    for threads in (1, 4), left in (nothing, NaN, 1.0e300, -3.5)
+        for r in outcomes(limits, threads, left)
+            @test r ≈ x atol = 1.0e-12
+            @test reinterpret(UInt64, r) == first_bits
+        end
+        for r in outcomes(trials, threads, left)
+            @test reinterpret(UInt64, r) == reinterpret(UInt64, free)
+        end
+    end
+end
+
+@testset "held readers across a schedule (D288)" begin
+    leaves = Any[
+        Dict("leaf" => "zero", "alg" => "Theta", "theta" => 0),
+        Dict("leaf" => "shared", "alg" => "Theta", "theta" => 0.5),
+        Dict("leaf" => "shared", "alg" => "ForwardEuler"),
+        Dict(
+            "leaf" => ["slow", "fast"], "alg" => "IMEXEuler",
+            "imex" => Dict("explicit" => ["slow"], "implicit" => ["fast"])
+        ),
+    ]
+    root = SG.build_snode(Dict("sequence" => leaves), "root", "/schedule", false)
+    docs = SG.evaluated_documents(root)
+    @test docs.jacobian == Set(["shared", "fast"])
+    @test isempty(docs.time)
+
+    at(x) = Dict("op" => "index", "args" => Any[x, "i"])
+    rate = Dict("op" => "*", "args" => Any["t", Dict("op" => "*", "args" => Any[at("H"), at("x")])])
+    pp = SG.plan_problem(_sg_next_cell(; rate, alg = "ROS2"))
+    op = only(SG.values_of_held(pp.prob))
+    @test any(d.path == op.time.path for (d, _) in op.held.readers)
+end
+
+@testset "a document the leaf's method never evaluates is not a reader (D288)" begin
+    index(x, i) = Dict("op" => "index", "args" => Any[x, i])
+    """Replace each `H[i]` below `x` by `H[min(i + 1, 4)]`; the number replaced."""
+    function shift_reads!(x, name)
+        x isa AbstractVector && return sum(y -> shift_reads!(y, name), x; init = 0)
+        x isa AbstractDict || return 0
+        if get(x, "op", nothing) == "index" && x["args"][1] == name && x["args"][2] isa AbstractString
+            x["args"][2] = Dict("op" => "min", "args" => Any[Dict("op" => "+", "args" => Any[x["args"][2], 1]), 4])
+            return 1
+        end
+        return sum(y -> shift_reads!(y, name), values(x); init = 0)
+    end
+    # x' = H x at each cell, H held; the Jacobian document is H, and is made
+    # to read the next cell's, which no evaluation at a group's cell allows.
+    rate = Dict("op" => "*", "args" => Any[index("H", "i"), index("x", "i")])
+    function profiled(alg; shift)
+        out = _sg_next_cell(; rate, alg)
+        path = joinpath(out, "derived", "relax.jacobian.esm")
+        if shift
+            doc = JSON.parsefile(path)
+            held = only(JSON.parsefile(joinpath(out, "plan.json"))["operators"]["relax"]["held"])
+            @test shift_reads!(doc, held) + shift_reads!(doc, "H") > 0
+            write(path, JSON.json(doc))
+            plan = JSON.parsefile(joinpath(out, "plan.json"))
+            plan["derived"]["derived/relax.jacobian.esm"]["sha256"] = bytes2hex(SG.sha256(read(path)))
+            write(joinpath(out, "plan.json"), JSON.json(plan))
+        end
+        run, pp = SG.build_plan_run(out)
+        SG.profile_reset!()
+        SG.profile_enable!()
+        try
+            SG.forward!(run; history = true)
+        finally
+            SG.profile_enable!(false)
+        end
+        @test run.retcode == "Success"
+        docs = SG.profile_report()["documents"]
+        SG.profile_reset!()
+        op = only(SG.values_of_held(pp.prob))
+        if alg == "ForwardEuler"
+            scope = SG.GroupCells(SG.CellPrograms(["cell"]), reshape(Int32[2], 1, 1))
+            task_local_storage(:esi_group_cells, scope) do
+                SG.with_held_inputs() do
+                    vals = SG.held_values(op.held, run.u0, pp.prob.p, 0.0)
+                    @test length(only(vals)) == 1
+                    task_local_storage(:esi_held_inputs)[op.held] = vals
+                    @test_logs (:warn, r"relax.jacobian") begin
+                        @test_throws "taken not to evaluate it" SG.evaluate(identity, op.jac, run.u0, pp.prob.p, 0.0)
+                    end
+                    # A repeat uses the group's reason without consulting shared state.
+                    empty!(scope.programs.reported)
+                    @test SG.group_refusal(op.jac) == scope.reported[op.jac.pool]
+                    @test isempty(scope.programs.reported)
+                end
+            end
+        end
+        return op, docs, _sg_values(run, pp, "Box.x")
+    end
+    inside(docs) = [d["document"] for d in docs if haskey(d, "in_groups")]
+    op, docs, x = @test_logs min_level = Base.CoreLogging.Warn profiled("ForwardEuler"; shift = true)
+    @test [basename(d.path) for (d, _) in op.held.readers] == ["relax.rhs.esm"]
+    @test last(op.jac.held)
+    @test isempty(inside(docs))
+    @test any(d -> d["document"] == "relax.held" && d["at"] == "cells", docs)
+    @test !any(d -> d["document"] == "relax.jacobian", docs)
+    want = [1.0, 2.0, 3.0, 4.0]
+    for t in 0:0.25:1.75
+        want .*= 1 .+ 0.25 .* [0.5, 0.7, 0.9, 1.1] .* (1 + t)
+    end
+    @test x ≈ want rtol = 1.0e-12
+
+    # A method that evaluates the Jacobian (ROS2, which takes a wrong one
+    # without iterating on it) reads what it reads, and each
+    # document evaluated over the whole domain in a group is reported.
+    op, docs, _ = profiled("ROS2"; shift = false)
+    @test Set(basename(d.path) for (d, _) in op.held.readers) == Set(["relax.rhs.esm", "relax.jacobian.esm"])
+    @test !last(op.jac.held)
+    @test isempty(inside(docs))
+    op, docs, _ = @test_logs (:warn, r"relax.jacobian is evaluated over the whole domain in every group") match_mode = :any min_level =
+        Base.CoreLogging.Warn profiled("ROS2"; shift = true)
+    @test "relax.jacobian" in inside(docs)
+    row = only(d for d in docs if d["document"] == "relax.jacobian" && d["at"] == "domain")
+    @test row["in_groups"] == row["evaluations"] > 0
+    @test !isempty(row["reason"])
+end
+
+@testset "each program of a document's name is reported with its own reason (D288)" begin
+    # A document and its form with switching shifts are two programs of one
+    # path. Here one reads `H` at the next cell, the other at the cell before,
+    # so neither has an evaluation at a group's cell, for different reads.
+    at(x, i = "i") = Dict("op" => "index", "args" => Any[x, i])
+    next = Dict("op" => "min", "args" => Any[Dict("op" => "+", "args" => Any["i", 1]), 4])
+    before = Dict("op" => "max", "args" => Any[Dict("op" => "-", "args" => Any["i", 1]), 1])
+    rate(i) = Dict("op" => "*", "args" => Any[at("H", i), at("x")])
+    out = _sg_next_cell(; held = false, rate = rate(next))
+    source = read(joinpath(_sg_next_cell(; held = false, rate = rate(before)), "derived", "relax.rhs.esm"), String)
+    run, pp = SG.build_plan_run(out)
+    op = only(op for op in values(pp.prob.operators) if op isa SG.PlannedOperator)
+    first_ = op.rhs
+    json = SG.build_plan_document(first_.path, "relax", (0.0, 1.0); builds = SG.PassBuilds(), json = source)
+    second = SG.bind_document(json, pp.layout, pp.prob.pnames, "relax")
+    @test second.path == first_.path && second.pool !== first_.pool
+    group(cps, g) = SG.GroupCells(cps, reshape(Int32[g], 1, 1))
+    refused(d, scope) = task_local_storage(:esi_group_cells, scope) do
+        SG.evaluate(identity, d, run.u0, pp.prob.p, 0.0)
+        SG.group_refusal(d)
+    end
+    alone = [refused(d, group(SG.CellPrograms(["cell"]), 2)) for d in (first_, second)]
+    @test alone[1] != alone[2]
+    cps = SG.CellPrograms(["cell"])
+    scope = group(cps, 2)
+    SG.profile_reset!()
+    SG.profile_enable!()
+    logs, together = Test.collect_test_logs() do
+        SG._profile_forward(run) do
+            [refused(d, scope) for d in (first_, second, first_, second)]
+        end
+    end
+    SG.profile_enable!(false)
+    row = only(d for d in SG.profile_report()["documents"] if d["document"] == "relax.rhs")
+    SG.profile_reset!()
+    @test together == [alone; alone]
+    @test [any(l -> occursin(why, l.message), logs) for why in alone] == [true, true]
+    @test length(logs) == 2
+    @test all(why -> occursin(why, row["reason"]), alone)
+    # Another group of the subcycle has the same reasons and warns no more.
+    @test_logs (@test [refused(d, group(cps, 3)) for d in (first_, second)] == alone)
+
+    # The general reason, which a program without a refusal gets, hides no
+    # refusal recorded after it: neither the program's own, at its first
+    # evaluation at cells, nor that of another program of the path.
+    general(d, scope) = task_local_storage(() -> SG.group_refusal(d), :esi_group_cells, scope)
+    source = read(joinpath(_sg_next_cell(; held = false, rate = rate("i")), "derived", "relax.rhs.esm"), String)
+    json = SG.build_plan_document(first_.path, "relax", (0.0, 1.0); builds = SG.PassBuilds(), json = source)
+    own = SG.bind_document(json, pp.layout, pp.prob.pnames, "relax")
+    cps = SG.CellPrograms(["cell"])
+    scope = group(cps, 2)
+    logs, reasons = Test.collect_test_logs() do
+        early = general(second, scope)
+        [early, refused(second, scope), refused(own, scope), refused(first_, scope), general(own, scope)]
+    end
+    @test cps.progs[own.pool] isa SG.SharedCellProgram && !haskey(cps.refusals, own.pool)
+    @test !(reasons[1] in alone)
+    @test reasons == [reasons[1], alone[2], reasons[1], alone[1], reasons[1]]
+    @test [count(l -> occursin(why, l.message), logs) for why in (reasons[1], alone...)] == [1, 1, 1]
+    @test length(logs) == 3
+end
+
+@testset "a grouped leaf samples cross-cell held forcing at the trial start" begin
+    fix = joinpath(PFIX, "toy_regime_switch")
+    config = JSON.parsefile(joinpath(fix, "hold.run.json"))
+    model = JSON.parsefile(joinpath(fix, config["model"]))
+    box = model["models"]["Box"]
+    box["variables"]["x"]["default"] = [0.0, 0.0]
+    box["variables"]["k"]["default"] = [1.0, 2.0]
+    box["variables"]["on"]["units"] = "s"
+    on, x, y = box["equations"][1:3]
+    on["rhs"]["expr"] = Dict("op" => "+", "args" => Any["t", Dict("op" => "index", "args" => ["k", "i"])])
+    x["rhs"]["expr"] = Dict("op" => "index", "args" => Any["on", 1])
+    y["rhs"]["expr"] = 0.0
+    run, pp = _sg_run(config, model)
+    @test run.retcode == "Success"
+    op = only(SG.values_of_held(pp.prob))
+    @test op.held.names == ["Box.on"]
+    scope = SG.GroupCells(SG.CellPrograms(["cell"]), reshape(Int32[2], 1, 1))
+    task_local_storage(:esi_group_cells, scope) do
+        @test SG.group_cell_program(op.held.values.resid) !== nothing
+        @test SG.group_cell_program(op.rhs) === nothing
+    end
+    x1, x2 = _sg_values(run, pp, "Box.x")
+    @test x1 > 2.0   # Holding the initial forcing for the whole run would give 2.
+    @test x2 == x1
+end
+
 @testset "documents with held values or switching shifts at group cells" begin
     state = Dict("type" => "unknown", "shape" => ["cell", "level"], "default" => 0.0)
     rate(name, expr) = Dict("lhs" => Dict("op" => "D", "args" => [name], "wrt" => "t"), "rhs" => expr)
@@ -205,6 +688,10 @@ end
     cps.progs[shifted.pool] = nothing
     task_local_storage(:esi_group_cells, SG.GroupCells(cps, reshape(Int32[2], 1, 1))) do
         @test SG.switching_cells(sw) === nothing
+        reason = SG.group_refusal(g)
+        empty!(cps.reported)
+        @test SG.group_refusal(g) == reason
+        @test isempty(cps.reported)
         @test SG.evaluate_kind(copy, op, :rhs, u, p, 0.0) == full
     end
 
