@@ -4900,14 +4900,17 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
         let Some((sets, cells)) = cell_scope() else {
             return held.iter().all(|v| visit(v));
         };
-        // A leaf evaluated over the whole domain holds a whole-domain sample
-        // (D283): no key, so it forms its Jacobian.
+        // No key, so the leaf forms its Jacobian, where the sample is taken
+        // over the whole domain or at another group's cell too (D283, D284).
         let scope = self.held_scope(h, &sets, held_calls(calls));
         if scope.whole {
             return false;
         }
-        // Elsewhere the sample is unspecified (D281).
         let group = scope.group(h, &cells);
+        if group.scope.as_ref().is_none_or(|(_, at)| *at != cells) {
+            return false;
+        }
+        // Where the leaf reads nothing the sample is unspecified (D281).
         let mut inputs = held.iter().zip(group.elements.iter());
         inputs.all(|(v, elements)| match elements {
             Some(es) => es.iter().all(|&e| visit(&v[e..=e])),
