@@ -14,7 +14,16 @@ using TOML
 @isdefined(REPO) || include("paths.jl")
 const CASES_FILE = joinpath(REPO, "tests", "conformance", "m1", "cases.json")
 const REFERENCE_DIR = joinpath(REPO, "tests", "conformance", "m1", "reference")
-const RESULTS_DIR = get(ENV, "EARTHSCIINTEGRATOR_RESULTS", joinpath(@__DIR__, "results"))
+# A new directory for each run, removed when Julia exits, so no run reads what
+# another wrote (m3.jl reuses a plan it finds, whichever EarthSciAST wrote it).
+# EARTHSCIINTEGRATOR_RESULTS names a directory to use instead;
+# EARTHSCIINTEGRATOR_KEEP_RESULTS=1 keeps the new one and prints its path.
+const RESULTS_DIR = get(ENV, "EARTHSCIINTEGRATOR_RESULTS") do
+    keep = get(ENV, "EARTHSCIINTEGRATOR_KEEP_RESULTS", "") == "1"
+    dir = mktempdir(; prefix = "earthsciintegrator-results-", cleanup = !keep)
+    keep && println("Test results are kept in ", dir)
+    return dir
+end
 
 @testset "M1 reference generator declares its Verner dependency" begin
     deps = TOML.parsefile(joinpath(REFERENCE_DIR, "Project.toml"))["deps"]

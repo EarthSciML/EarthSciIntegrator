@@ -1,7 +1,8 @@
 # Run with `julia --project=julia/EarthSciIntegrator.jl -e 'using Pkg; Pkg.test()'`
 # from the repository root. Test-only dependencies are in test/Project.toml.
-# Result files and tapes of the conformance cases are written to test/results/
-# (or $EARTHSCIINTEGRATOR_RESULTS).
+# Result files, tapes and plans are written to a new temporary directory, which
+# is removed at the end (EARTHSCIINTEGRATOR_KEEP_RESULTS=1 keeps it and prints
+# its path), or to $EARTHSCIINTEGRATOR_RESULTS when that is set.
 
 using EarthSciIntegrator
 using EarthSciIntegrator: TABLEAUS, ControllerState, Tolerances, error_norm, controller_factor!, controller_accept!,
