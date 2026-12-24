@@ -3810,16 +3810,6 @@ pub struct PlannedOperator {
     fixed: Vec<(usize, f64, String)>,
 }
 
-/// The forcing gradient state of the plan a schedule's planned operators
-/// and initial condition `ic` come from (D286, D287), when one of them
-/// reads data.
-pub(crate) fn forcing_registry<T: Scalar>(
-    schedule: &crate::schedule::Schedule<T>,
-    ic: Option<&InitialProducts>,
-) -> Option<Arc<crate::forcing_adjoint::ForcingAdjointRegistry>> {
-    forcing_timeline(schedule, ic).map(|tl| tl.adjoint.clone())
-}
-
 /// The initial condition's products (spec/plan.md §6.15, D287): the
 /// products of the initial state the `ic` equations give, with respect to
 /// the parameters and fields (`vjp`) and the data-fed parameters
@@ -3831,7 +3821,6 @@ pub struct InitialProducts {
 }
 
 impl InitialProducts {
-    pub(crate) const DOCUMENT_RHS: &'static str = "derived/initial-condition.rhs.esm";
     pub(crate) const DOCUMENT_VJP: &'static str = "derived/initial-condition.vjp.esm";
     pub(crate) const DOCUMENT_VJP_FORCING: &'static str =
         "derived/initial-condition.vjp_forcing.esm";
@@ -3892,27 +3881,21 @@ impl InitialProducts {
             h.add(pbar, u0, p, t0, &pairs).map_err(fail)?;
         }
         if let (Some(h), Some(a)) = (&self.forcing, a) {
-            let mut bad = None;
             h.eval_pairs(u0, p, t0, &pairs, |du| {
                 for (n, off, len, bx) in &h.fout {
                     if !a.wants(n) {
                         continue;
                     }
                     let two = tl.adjoint.records.get(n) == Some(&2);
-                    if let Err(e) = a.add(
+                    a.add(
                         n,
                         tl.epoch_taken(two, t0),
                         &du[*off..off + len],
                         bx.as_ref(),
-                    ) {
-                        bad = Some(format!("its output for {n}: {e}"));
-                    }
+                    );
                 }
             })
             .map_err(fail)?;
-            if let Some(b) = bad {
-                return Err(fail(b));
-            }
         }
         Ok(())
     }
@@ -3934,7 +3917,7 @@ impl InitialProducts {
 pub(crate) fn forcing_timeline<T: Scalar>(
     schedule: &crate::schedule::Schedule<T>,
     ic: Option<&InitialProducts>,
-) -> Option<Arc<ForcingTimeline>> {
+) -> Result<Arc<ForcingTimeline>, Error> {
     schedule
         .leaves
         .iter()
@@ -3943,6 +3926,12 @@ pub(crate) fn forcing_timeline<T: Scalar>(
         .map(|o| o.rhs.timeline.clone())
         .chain(ic.map(|ic| ic.timeline.clone()))
         .find(|tl| !tl.adjoint.records.is_empty())
+        .ok_or_else(|| {
+            Error::Config(
+                "the run's wrt has forcing: entries, but no operator or initial condition reads data"
+                    .into(),
+            )
+        })
 }
 
 /// The data-fed parameters the schedule's leaves' planned operators read,
@@ -5175,13 +5164,7 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
                     continue;
                 }
                 let two = tl.adjoint.records.get(n) == Some(&2);
-                if let Err(e) = a.add(n, tl.epoch_taken(two, t), &du[*off..off + len], bx.as_ref())
-                {
-                    a.fail(format!(
-                        "operator {}: its forcing product's output for {n}: {e}",
-                        self.name
-                    ));
-                }
+                a.add(n, tl.epoch_taken(two, t), &du[*off..off + len], bx.as_ref());
             }
         });
         if let Err(e) = r {
@@ -6489,44 +6472,24 @@ fn load_plan_from<T: Scalar>(
         let md = ModelData::load(model_path).map_err(cfg)?;
         // Data that only an `ic` equation reads has no operator slot; the
         // initial condition's documents (D287) take its buffer at t0: every
-        // data-fed parameter the initial-condition document declares as
-        // data, whichever products the plan gives, so a parameter product
-        // reads the provider's values and not the declared defaults.
+        // data-fed parameter the `ic` equations read, whichever products the
+        // plan gives, so a parameter product reads the provider's values and
+        // not the declared defaults.
         if plan.get("initial_condition").is_some_and(|v| !v.is_null()) {
-            const DOC: &str = InitialProducts::DOCUMENT_RHS;
-            let doc = files.doc(DOC).map_err(|e| cfg(format!("{DOC}: {e}")))?;
-            let declared = declared_data(&doc);
-            for name in plan["initial_condition"]["vjp_forcing"]["vjp"]
-                .as_object()
-                .into_iter()
-                .flatten()
-                .map(|(k, _)| k)
-            {
-                if !declared.contains(name) {
-                    return Err(cfg(format!(
-                        "the initial condition's forcing product names {name}, which {DOC} does not declare as data"
-                    )));
-                }
-            }
-            let sizes = index_set_sizes(&doc);
-            for name in &declared {
+            for name in m.ic_reads.iter().filter(|n| forcing.contains_key(*n)) {
                 if slots.contains_key(name) {
                     continue;
                 }
-                let planned = forcing.get(name).ok_or_else(|| {
-                    cfg(format!(
-                        "{DOC} declares {name} as data, which is not in the plan's forcing"
-                    ))
-                })?;
+                let planned = &forcing[name];
                 let shape: Option<Vec<usize>> = planned
                     .shape
                     .iter()
-                    .map(|x| sizes.get(x).copied())
+                    .map(|x| m.sizes.get(x).copied())
                     .collect();
                 let shape = shape.ok_or_else(|| {
                     cfg(format!(
-                        "{DOC}: {name}'s shape {:?} names an index set the document does not declare",
-                        planned.shape
+                        "{}: {name}'s shape {:?} names an index set the document does not declare",
+                        m.path, planned.shape
                     ))
                 })?;
                 slots.insert(
@@ -7717,26 +7680,6 @@ fn register_forcing_slots(
 
 /// The sizes of a derived document's index sets (spec/plan.md §6.1: every
 /// one an interval).
-/// The flattened names of the parameters a derived document declares as
-/// data (`update.kind` `"data"`), in its models and their subsystems.
-fn declared_data(doc: &Value) -> BTreeSet<String> {
-    fn walk(prefix: &str, m: &Value, out: &mut BTreeSet<String>) {
-        for (v, d) in m["variables"].as_object().into_iter().flatten() {
-            if d["update"]["kind"].as_str() == Some("data") {
-                out.insert(format!("{prefix}.{v}"));
-            }
-        }
-        for (k, sub) in m["subsystems"].as_object().into_iter().flatten() {
-            walk(&format!("{prefix}.{k}"), sub, out);
-        }
-    }
-    let mut out = BTreeSet::new();
-    for (k, m) in doc["models"].as_object().into_iter().flatten() {
-        walk(k, m, &mut out);
-    }
-    out
-}
-
 fn index_set_sizes(doc: &Value) -> BTreeMap<String, usize> {
     doc["index_sets"]
         .as_object()
@@ -9426,7 +9369,7 @@ impl PlannedHvp {
                         format!("an output for {c}, which the plan's data does not read"),
                     )
                 })?;
-                let bx = crate::forcing_adjoint::ForcingBox::bind(&io["boxes"][c], full, len)
+                let bx = crate::forcing_adjoint::ForcingBox::from_entry(&io["boxes"][c], full, len)
                     .map_err(|e| refuse(name, path, format!("its output for {c}: {e}")))?;
                 fout.push((c.clone(), off, len, bx));
             } else {

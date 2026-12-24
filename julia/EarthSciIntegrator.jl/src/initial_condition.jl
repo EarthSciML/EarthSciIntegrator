@@ -23,30 +23,6 @@ struct InitialProducts
 end
 
 const INITIAL_CONDITION = "initial-condition"
-const INITIAL_CONDITION_DOCUMENT = "derived/$INITIAL_CONDITION.rhs.esm"
-
-"""
-The flattened names of the parameters a derived document (`doc`, parsed)
-declares as data (`update.kind` `"data"`), in its models and their
-subsystems.
-"""
-function declared_data(doc)
-    out = Set{String}()
-    function walk(prefix, m)
-        for (v, d) in get(m, "variables", Dict())
-            u = get(d, "update", nothing)
-            u isa AbstractDict && get(u, "kind", nothing) == "data" && push!(out, prefix * "." * v)
-        end
-        for (k, sub) in get(m, "subsystems", Dict())
-            walk(prefix * "." * k, sub)
-        end
-        return
-    end
-    for (k, m) in get(doc, "models", Dict())
-        walk(k, m)
-    end
-    return out
-end
 
 function initial_products(entry, L::DofLayout, pnames, doc, F)
     d = bind_document(doc(INITIAL_CONDITION, "rhs"), L, pnames, INITIAL_CONDITION)

@@ -7,14 +7,45 @@
     ForcingBox
 
 A forcing output's box in its parameter's buffer (spec/plan.md §6.6, D286),
-checked when its product is bound: `elems` the buffer element (0-based,
-column-major over the declared shape, record axis included) of each of the
-box's elements, in the output's order.
+laid out when its product is bound: `base` the buffer element (0-based,
+column-major over the declared shape, record axis included) of the box's
+first element, and `jumps` the `(period, skip)` of each dimension the box
+does not span, first dimension first: after each `period` box elements the
+next buffer element is `skip` further on.
 """
 struct ForcingBox
-    offset::Vector{Int}
-    shape::Vector{Int}
-    elems::Vector{Int}
+    base::Int
+    jumps::Vector{Tuple{Int, Int}}
+end
+
+"""
+    forcing_box(box, full, len, bad) -> Union{ForcingBox, Nothing}
+
+The layout of an output of `len` elements for a parameter whose buffer has
+the declared shape `full`: the plan entry's box `box` (`offset` and
+`shape`), checked to lie inside the buffer and to have `len` elements;
+`nothing` for the whole buffer (no box, or a box that spans it), checked
+to have `len` elements. `bad` reports a failed check.
+"""
+function forcing_box(box, full, len, bad)
+    if box === nothing
+        len == prod(full; init = 1) || bad("has $len elements, not its buffer's $(prod(full; init = 1))")
+        return nothing
+    end
+    offset, shape = Int.(box["offset"]), Int.(box["shape"])
+    length(offset) == length(shape) == length(full) &&
+        all(d -> 0 <= offset[d] <= full[d] && 0 <= shape[d] <= full[d] - offset[d], eachindex(full)) ||
+        bad("has a box (offset $offset, shape $shape) outside its buffer's shape $full")
+    base, stride, volume = 0, 1, 1
+    jumps = Tuple{Int, Int}[]
+    for d in eachindex(full)
+        base += offset[d] * stride
+        volume *= shape[d]
+        shape[d] == full[d] || push!(jumps, (volume, (full[d] - shape[d]) * stride))
+        stride *= full[d]
+    end
+    len == volume || bad("has $len elements, not its box's $volume")
+    return isempty(jumps) ? nothing : ForcingBox(base, jumps)
 end
 
 """
@@ -44,49 +75,6 @@ struct ForcingProduct
     shifts::Vector{NTuple{3, Int}}
 end
 ForcingProduct(doc, n, src, mu, w, outs, fs) = ForcingProduct(doc, n, src, mu, w, outs, fs, NTuple{3, Int}[])
-
-"""
-The layout of an output of `len` elements for a parameter whose buffer has
-the declared shape `full`: the plan entry's box `bx` (`(offset, shape)`),
-checked to lie inside the buffer and to have `len` elements, as a
-[`ForcingBox`](@ref); `nothing` for the whole buffer (no box, or a box that
-is the whole buffer), checked to have `len` elements. `bad` reports a
-failed check.
-"""
-function forcing_box(bad, pn, bx, full::Vector{Int}, len::Int)
-    total = prod(full; init = 1)
-    if bx === nothing
-        len == total || bad("has an output for $pn of $len elements, not its buffer's $total")
-        return nothing
-    end
-    offset, shape = bx
-    (length(shape) == length(full) && all(d -> offset[d] + shape[d] <= full[d], eachindex(full))) ||
-        bad("has a box for $pn (offset $offset, shape $shape) that is not inside its buffer's shape $full")
-    len == prod(shape; init = 1) || bad("has an output for $pn of $len elements, not its box's $(prod(shape; init = 1))")
-    all(iszero, offset) && shape == full && return nothing
-    nd = length(full)
-    stride = ones(Int, nd)
-    for d in 2:nd
-        stride[d] = stride[d - 1] * full[d - 1]
-    end
-    # Walk the box column-major, its first dimension innermost.
-    e = sum(offset[d] * stride[d] for d in 1:nd; init = 0)
-    i = zeros(Int, nd)
-    elems = Vector{Int}(undef, len)
-    for l in 1:len
-        elems[l] = e
-        d = 1
-        while d <= nd
-            i[d] += 1
-            e += stride[d]
-            i[d] < shape[d] && break
-            e -= stride[d] * shape[d]
-            i[d] = 0
-            d += 1
-        end
-    end
-    return ForcingBox(offset, shape, elems)
-end
 
 """
 The [`ForcingProduct`](@ref) of operator `name`'s document `kind`, by the plan
@@ -124,9 +112,9 @@ function forcing_product(name, kind, entry, L::DofLayout, pnames, doc, F)
     for pn in sort!(collect(String, keys(io[outkey])))
         x = var(String(io[outkey][pn]))
         len = prod(Lv.extents[x]; init = 1)
-        bx = haskey(boxes, pn) ? (Int[Int(o) for o in boxes[pn]["offset"]], Int[Int(o) for o in boxes[pn]["shape"]]) : nothing
         (F !== nothing && haskey(F.shapes, pn)) || bad("has an output for $pn, which the plan's data does not read")
-        push!(outs, (pn, Lv.offset[x], len, forcing_box(bad, pn, bx, F.shapes[pn], len)))
+        bx = forcing_box(get(boxes, pn, nothing), F.shapes[pn], len, msg -> bad("output for $pn $msg"))
+        push!(outs, (pn, Lv.offset[x], len, bx))
     end
     return ForcingProduct(d, length(Lv.names), src, mu, w, outs, EpochSetRef())
 end
@@ -144,7 +132,6 @@ mutable struct ForcingAdjoint
     F::ForcingRuntime
     names::Vector{String}
     acc::Dict{String, Dict{Float64, Vector{Float64}}}
-    first::Dict{String, Dict{Float64, Float64}}
     # Per parameter, the records not yet complete as `(earliest epoch start,
     # anchor)`, ascending: the reverse pass completes them from the end, so a
     # completion looks at the records it completes and at most one more.
@@ -182,12 +169,11 @@ end
 
 function ForcingAdjoint(F::ForcingRuntime, names::Vector{String}, sink = nothing)
     A = ForcingAdjoint(
-        F, names, Dict(n => Dict{Float64, Vector{Float64}}() for n in names), Dict{String, Dict{Float64, Float64}}(),
-        Dict{String, Vector{Tuple{Float64, Float64}}}(),
+        F, names, Dict(n => Dict{Float64, Vector{Float64}}() for n in names), Dict{String, Vector{Tuple{Float64, Float64}}}(),
         Dict{Tuple{String, Int}, Vector{Float64}}(), Dict(n => Tuple{Float64, Vector{Float64}}[] for n in names), sink, ReentrantLock()
     )
     for n in names
-        f = A.first[n] = Dict{Float64, Float64}()
+        f = Dict{Float64, Float64}()
         for k in eachindex(F.epochs)
             ts = A.anchors[(n, k)] = epoch_record_times(F, n, k)
             for a in ts
@@ -198,9 +184,6 @@ function ForcingAdjoint(F::ForcingRuntime, names::Vector{String}, sink = nothing
     end
     return A
 end
-
-"""The records of parameter `n` the run's epochs give it, ascending."""
-given_records(A::ForcingAdjoint, n) = sort!(collect(keys(A.first[n])))
 
 """Elements per record of parameter `n`'s buffer."""
 record_length(F::ForcingRuntime, n) = prod(F.shapes[n]; init = 1) ÷ F.records[n]
@@ -257,7 +240,7 @@ function accumulate_forcing!(A::ForcingAdjoint, n::String, t, du, perm, off::Int
             if bx === nothing
                 _add_whole!(acc, du, perm, off, scale, m, R, r)
             else
-                _add_box!(acc, du, perm, off, scale, bx.elems, R, r)
+                _add_box!(acc, du, perm, off, scale, len, bx, R, r)
             end
         end
     finally
@@ -279,12 +262,19 @@ function _add_whole!(acc, du, perm, off, scale, m, R, r)
     return nothing
 end
 
-function _add_box!(acc, du, perm, off, scale, elems, R, r)
-    @inbounds for l in eachindex(elems)
-        e = elems[l]
+# Walks the box column-major, its first dimension innermost; `e` is the
+# buffer element (0-based) of box element `l`.
+function _add_box!(acc, du, perm, off, scale, len, bx::ForcingBox, R, r)
+    e = bx.base
+    @inbounds for l in 1:len
         if e % R == r - 1
             x = du[perm[off + l]]
             acc[e ÷ R + 1] += scale == 1.0 ? x : scale * x
+        end
+        e += 1
+        for (period, skip) in bx.jumps
+            l % period == 0 || break
+            e += skip
         end
     end
     return nothing
@@ -388,7 +378,6 @@ function complete_records!(A::ForcingAdjoint, T::Float64)
     ready = Dict{String, Vector{Float64}}()
     Threads.atomic_add!(FORCING_WORK.completions, 1)
     for n in A.names
-        f = A.first[n]
         q = A.pending[n]
         ts = Float64[]
         while !isempty(q)
@@ -405,7 +394,6 @@ function complete_records!(A::ForcingAdjoint, T::Float64)
             v = lock(A.lock) do
                 pop!(A.acc[n], a, nothing)
             end
-            delete!(f, a)
             push!(A.done[n], (a, v === nothing ? zeros(m) : v))
         end
     end
@@ -468,7 +456,7 @@ function gradient_sink(go::AbstractDict, A::ForcingAdjoint)
         ispath(path) && throw(ConfigError("forcing gradient store $path exists (spec/run-config.md §7.2)"))
         params = sort!(String[String(x) for x in st["parameters"] if String(x) in A.names])
         isempty(params) && continue
-        given = Dict(n => Set(a for a in keys(A.first[n]) if a != CONST_RECORD) for n in params)
+        given = Dict(n => Set(a for (_, a) in A.pending[n] if a != CONST_RECORD) for n in params)
         times = sort!(collect(union(Float64[], values(given)...)))
         statics = Set(n for n in params if A.anchors[(n, 1)] == [CONST_RECORD])
         nodes = Dict(n => stream_node(n) for n in params)

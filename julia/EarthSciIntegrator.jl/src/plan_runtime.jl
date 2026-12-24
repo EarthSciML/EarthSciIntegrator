@@ -3150,23 +3150,11 @@ function plan_problem(
         state_doc === nothing || check_slots("state", state_doc, true)
         # Data that only an `ic` equation reads has no operator slot; the
         # initial condition's documents (D287) take its buffer at t0: every
-        # data-fed parameter the initial-condition document declares as
-        # data, whichever products the plan gives, so a parameter product
-        # reads the provider's values and not the declared defaults.
+        # data-fed parameter the `ic` equations read, as planning finds them,
+        # whichever products the plan gives, so a parameter product reads the
+        # provider's values and not the declared defaults.
         if haskey(plan, "initial_condition")
-            _, _, icbytes = checked_rel(INITIAL_CONDITION_DOCUMENT, "the initial condition")
-            ic_forcing = sort!(collect(declared_data(JSON.parse(String(icbytes)))))
-            for name in get(get(plan["initial_condition"], "vjp_forcing", Dict()), "vjp", Dict()) |> keys
-                name in ic_forcing || throw(
-                    ConfigError("the initial condition's forcing product names $name, which $INITIAL_CONDITION_DOCUMENT does not declare as data")
-                )
-            end
-            for name in ic_forcing
-                haskey(shapes, name) || throw(
-                    ConfigError("$INITIAL_CONDITION_DOCUMENT declares $name as data, which is not in the plan's forcing")
-                )
-                push!(readers, name)
-            end
+            union!(readers, intersect(ic_read_names(mflat), keys(shapes)))
         end
         root = cache_root === nothing ? joinpath(dir, "data-cache") : String(cache_root)
         F = forcing_runtime(mfile, plan, tspan, sort!(collect(readers)); cache_root = root, url_overrides, flat = mflat)

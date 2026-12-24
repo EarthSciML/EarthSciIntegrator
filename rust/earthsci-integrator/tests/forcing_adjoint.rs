@@ -322,7 +322,8 @@ fn switching_surfaces_take_shifted_forcing_products() {
 /// implicit step (spec/adjoint.md §4.2 with one stage, D166, D43): its
 /// reverse step takes the operator's second-order products, the forcing
 /// one too, with a parameter in `wrt` `hess_p`, and for `u' = -s F u²`
-/// `hess_u`. Each case is planned
+/// `hess_u`. The forcing gradient matches a central difference of the
+/// forward run, so it fails without the forcing Hessian. Each case is planned
 /// by the Rust planner, run and differentiated; the plan has the forcing
 /// Hessian and every record's gradient lowers `J`.
 #[test]
@@ -340,6 +341,16 @@ fn linearized_implicit_steps_take_second_order_forcing_products() {
         let u = src["source"]["url_template"].as_str().unwrap();
         src["source"]["url_template"] = Value::from(toys.join(u).to_string_lossy().to_string());
     }
+    // The rate is the records' blend plus a parameter b, 0: since the
+    // blend's weights sum to 1, b moves every record by the same amount,
+    // so dJ/db, by central differences of the forward run, is the sum of
+    // every record's gradient.
+    doc["models"]["Decay"]["variables"]["b"] =
+        serde_json::json!({"type": "parameter", "units": "1/s", "default": 0.0});
+    let prod = &mut doc["models"]["Decay"]["equations"][1]["rhs"]["values"][0]["expr"]["args"][0];
+    let blend = prod["args"][1].clone();
+    assert_eq!(blend["op"], "+");
+    prod["args"][1] = serde_json::json!({"op": "+", "args": [blend, "Decay.b"]});
     let linear = work.join("data_decay.esm");
     std::fs::write(&linear, doc.to_string()).unwrap();
     // u' = -s F u²: not linear in the state, so also hess_u.
@@ -370,18 +381,32 @@ fn linearized_implicit_steps_take_second_order_forcing_products() {
                     "adjoint": {"functional": {"sum": "Decay.u", "over": "final"}, "wrt": wrt},
                 });
                 let case = format!("{alg}.{k}.{}", if nonlinear { "square" } else { "linear" });
-                let (_, g, _, pj) = plan_run(
-                    &work,
-                    "linearized",
-                    &case,
-                    rc,
-                    model.clone(),
-                    (81000.0, 91800.0),
-                    None,
-                    |_, p| p,
-                );
+                let run = |tag: &str, db: f64| {
+                    plan_run(
+                        &work,
+                        "linearized",
+                        &format!("{case}{tag}"),
+                        rc.clone(),
+                        model.clone(),
+                        (81000.0, 91800.0),
+                        None,
+                        move |spec, mut p| {
+                            let ib = spec
+                                .problem
+                                .param_names
+                                .iter()
+                                .position(|n| n == "Decay.b")
+                                .unwrap();
+                            p[ib] += db;
+                            p
+                        },
+                    )
+                };
+                let (_, g, _, pj) = run("", 0.0);
                 let op = &pj["operators"]["decay"];
                 assert!(op["hess_forcing"].is_object(), "{case}");
+                // One stage pair: a linearized step is one stage.
+                assert_eq!(op["hess_forcing"]["mu"].as_array().map(Vec::len), Some(1), "{case}");
                 assert_eq!(op["hess_u"].is_object(), nonlinear, "{case}");
                 assert_eq!(op["hess_p"].is_object(), k == 2, "{case}");
                 assert!(op["ft_vjp_forcing"].is_null(), "{case}");
@@ -395,6 +420,16 @@ fn linearized_implicit_steps_take_second_order_forcing_products() {
                 assert!(
                     recs.iter().all(|r| r.1.iter().all(|&x| x < 0.0)),
                     "{case}: {recs:?}"
+                );
+                // The forcing gradient against the directional derivative.
+                let eps = 1e-8;
+                let jp = run(".plus", eps).1.functional;
+                let jm = run(".minus", -eps).1.functional;
+                let fd = (jp - jm) / (2.0 * eps);
+                let adj: f64 = recs.iter().flat_map(|r| r.1.iter()).sum();
+                assert!(
+                    (adj - fd).abs() <= 1e-6 * fd.abs(),
+                    "{case}: records' sum {adj} against central difference {fd}"
                 );
             }
         }
@@ -436,8 +471,8 @@ fn data_only_the_initial_condition_reads() {
         &work,
         "initial_condition",
         "ic_only",
-        rc,
-        model,
+        rc.clone(),
+        model.clone(),
         (81000.0, 91800.0),
         None,
         |_, p| p,
@@ -474,17 +509,13 @@ fn data_only_the_initial_condition_reads() {
     // The same run with respect to c alone: no forcing product reads s, and
     // ∂u0/∂c is still s as the provider gives it, (1, 1.25, 1.5), not its
     // declared default 1.
-    let mut rc: Value =
-        serde_json::from_str(&std::fs::read_to_string(fx.join("auto.run.json")).unwrap()).unwrap();
-    let model = work.join("model.esm");
-    rc["model"] = Value::from(model.to_string_lossy().to_string());
     rc["adjoint"]["wrt"] = serde_json::json!(["u0", "params:Decay.c"]);
     let (spec2, g2, _, _) = plan_run(
         &work,
         "initial_condition",
         "ic_only_params",
-        rc,
-        model,
+        rc.clone(),
+        model.clone(),
         (81000.0, 91800.0),
         None,
         |_, p| p,
@@ -505,7 +536,53 @@ fn data_only_the_initial_condition_reads() {
         g2.p[ic]
     );
     assert!((g2.p[ic] - g.p[ic]).abs() <= 1e-14 * want.abs());
+
+    // With respect to c alone, as the review's case: the parameter product
+    // still needs Scale's samples, though no forcing output reads them.
+    rc["adjoint"]["wrt"] = serde_json::json!(["params:Decay.c"]);
+    let (params, grad, _, _) = plan_run(
+        &work,
+        "initial_condition",
+        "params_only",
+        rc.clone(),
+        model.clone(),
+        (81000.0, 91800.0),
+        None,
+        |_, p| p,
+    );
+    let k = params
+        .problem
+        .param_names
+        .iter()
+        .position(|n| n == "Decay.c")
+        .unwrap();
+    let expected: f64 = g.u0.iter().zip([1.0, 1.25, 1.5]).map(|(a, s)| a * s).sum();
+    assert!((grad.p[k] - expected).abs() <= 1e-14 * expected.abs());
+
+    // With no evolution equations the IC owns the run's only timeline.
+    let decay = &mut doc["models"]["Decay"];
+    decay["equations"][1]["rhs"] = Value::from(0);
+    let empty = work.join("empty.esm");
+    std::fs::write(&empty, doc.to_string()).unwrap();
+    rc["model"] = Value::from(empty.to_string_lossy().to_string());
+    rc.as_object_mut().unwrap().remove("operators");
+    rc["step"]["dt"] = Value::from(1800);
+    rc["schedule"] = serde_json::json!({"sequence": []});
+    rc["adjoint"]["wrt"] = serde_json::json!(["forcing:Decay.s"]);
+    let (_, grad, tape, _) = plan_run(
+        &work,
+        "initial_condition",
+        "empty",
+        rc,
+        empty,
+        (81000.0, 91800.0),
+        None,
+        |_, p| p,
+    );
+    assert!(!tape.epochs.is_empty());
+    assert_eq!(grad.forcing["Decay.s"][0].1, vec![c; 3]);
 }
+
 
 /// The planner fixture `initial_data` (D226, D287): no operator, and
 /// `ic(u[i]) = c s[i] g[i]` with `s` fed by data (1, 1.25, 1.5; default
