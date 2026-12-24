@@ -12,7 +12,7 @@
 //! holds one test.
 
 use earthsci_integrator::planned::load_plan;
-use earthsci_integrator::schedule::{locate_stats, ForwardRun, RunSpec};
+use earthsci_integrator::schedule::{locate_stats, located_jumps, ForwardRun, RunSpec};
 use earthsci_integrator_planner::astdiff::AstDiffBands;
 use earthsci_integrator_planner::{plan, Options};
 use serde_json::{json, Value};
@@ -230,8 +230,9 @@ fn whole_substep_past_the_switch_at_the_pre_switch_check() {
 }
 
 fn quarter_probe_keeps_the_trial_jacobian() {
-    use earthsci_integrator::leaf::jacobian_reuse_stats;
+    use earthsci_integrator::leaf::{jacobian_reuse_stats, trial_factor_stats};
     use earthsci_integrator::tape::TapeRecord;
+    use earthsci_integrator_solvers::counters::factorizations;
 
     let mut model = fixture("regime_jump.esm");
     let bx = &mut model["models"]["Box"];
@@ -242,12 +243,18 @@ fn quarter_probe_keeps_the_trial_jacobian() {
     let mut rc = config(0.5, 1e-3);
     rc["schedule"]["sequence"][0]["subcycle"]["sequence"][0]["bind_dt"] = json!({"Box.h": "leaf"});
     rc["schedule"]["sequence"][0]["tolerance"]["reuse_jacobian"] = json!("trial");
-    let (formed, _) = jacobian_reuse_stats();
-    let (located, _, _) = locate_stats();
+    let (formed, reused) = jacobian_reuse_stats();
+    let (located, _, iterates) = locate_stats();
+    let jumps = located_jumps();
+    let (first, taken, own) = trial_factor_stats();
+    let factored = factorizations();
     let (out, spec) = run_model("trial_quarter_probe", &rc, &model);
+    let factored = factorizations() - factored;
+    let located = locate_stats().0 - located;
+    let iterates = locate_stats().2 - iterates + located_jumps() - jumps;
     // One per cell: without the probe the jump rejects trial after trial
     // and 71 are located.
-    assert_eq!(locate_stats().0 - located, 2);
+    assert_eq!(located, 2);
     let substeps: usize = out
         .tape
         .records
@@ -261,6 +268,22 @@ fn quarter_probe_keeps_the_trial_jacobian() {
         })
         .sum();
     assert_eq!(last(&out, &spec, "Box.z"), [0.0, 0.0]);
+    // Every trial and every location iterate, the one past a jump
+    // included, is a pair of halves, whose second half takes the first's
+    // factors. Every trial but the one that crosses a located switch also
+    // takes the whole substep. What is left is the two probes' eight
+    // quarters: each factors its own matrix, and each uses the Jacobian its
+    // accepted pair formed.
+    let after = trial_factor_stats();
+    let pairs = after.0 - first;
+    assert_eq!((after.1 - taken, after.2 - own), (pairs, 0));
+    let wholes = pairs - iterates - located;
+    assert_eq!(factored, pairs + wholes + 8);
+    let steps = 2 * pairs + wholes + 8;
+    assert_eq!(
+        jacobian_reuse_stats().1 - reused,
+        steps - substeps as u64 / 2
+    );
     assert_eq!(2 * (jacobian_reuse_stats().0 - formed), substeps as u64);
 }
 

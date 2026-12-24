@@ -825,14 +825,35 @@ end
     sub = rc["schedule"]["sequence"][1]
     sub["subcycle"]["sequence"][1]["bind_dt"] = Dict("Box.h" => "leaf")
     sub["tolerance"]["reuse_jacobian"] = "trial"
-    formed = TT.JAC_REUSE_STATS[1][]
-    located = TT.locate_stats()[1]
-    run, pp, _ = _tt_run(rc, model)
+    jacobians = map(x -> x[], TT.JAC_REUSE_STATS)
+    factors = map(x -> x[], TT.TRIAL_FACTOR_STATS)
+    locations = (TT.locate_stats()..., TT.located_jumps())
+    was_enabled = profile_enabled()
+    profile_reset!()
+    profile_enable!()
+    run, pp, _ = try
+        _tt_run(rc, model)
+    finally
+        profile_enable!(was_enabled)
+    end
+    factored = sum(l["factorizations"] for l in profile_report()["leaves"])
+    formed, reused = map(x -> x[], TT.JAC_REUSE_STATS) .- jacobians
+    pairs, taken, own = map(x -> x[], TT.TRIAL_FACTOR_STATS) .- factors
+    located, _, iterates, jumps = (TT.locate_stats()..., TT.located_jumps()) .- locations
     # One per cell: without the probe the jump rejects trial after trial and
     # 71 are located.
-    @test TT.locate_stats()[1] - located == 2
+    @test located == 2
     @test _tt_values(run, pp, "Box.z") == [0.0, 0.0]
-    @test TT.JAC_REUSE_STATS[1][] - formed == _tt_substeps(run) ÷ 2
+    @test formed == _tt_substeps(run) ÷ 2
+    # Every trial and every location iterate, the one past a jump included, is
+    # a pair of halves, whose second half takes the first's factors. Every
+    # trial but the one that crosses a located switch also takes the whole
+    # substep. What is left is the two probes' eight quarters: each factors its
+    # own matrix, and each uses the Jacobian its accepted pair formed.
+    @test (taken, own) == (pairs, 0)
+    wholes = pairs - iterates - jumps - located
+    @test factored == pairs + wholes + 8
+    @test reused == 2 * pairs + wholes + 8 - _tt_substeps(run) ÷ 2
 end
 
 # toy_regime_fold (spec/toy-problems.md §1.21, D228), as
