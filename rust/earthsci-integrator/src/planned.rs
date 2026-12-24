@@ -4891,7 +4891,7 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
             }
         }
     }
-    fn visit_held_key(&self, calls: &[Call], visit: &mut dyn FnMut(&[f64]) -> bool) -> bool {
+    fn visit_held_key_for(&self, calls: &[Call], visit: &mut dyn FnMut(&[f64]) -> bool) -> bool {
         let Some(h) = &self.held else { return true };
         let id = Arc::as_ptr(h) as usize;
         let Some(held) = StepScope::holds().and_then(|holds| holds.get(id)) else {
@@ -5405,6 +5405,18 @@ fn add_operator(out: &mut Vec<(String, Role)>, name: &str, role: Role) {
     }
 }
 
+// Leave invalid leaves to schedule validation and prepare conservatively.
+fn uses_jacobian(node: &Value, name: &str) -> bool {
+    let Some(tab) = node["alg"].as_str().and_then(tableau) else {
+        return true;
+    };
+    if tab.family != Family::Imex {
+        return crate::schedule::has_w_matrix(tab.family, node["theta"].as_f64());
+    }
+    crate::schedule::imex_parts(node.get("imex"), "")
+        .map_or(true, |(implicit, _)| implicit.iter().any(|n| n == name))
+}
+
 /// The schedule's operators in order of first use, with their roles and the
 /// distinct group scopes (D196) in which a leaf may evaluate each one's
 /// Jacobian: neither an explicit leaf nor one it is frozen in does.
@@ -5415,9 +5427,7 @@ fn schedule_operators(
     let mut grouped: HashMap<String, Vec<Vec<String>>> = HashMap::new();
     visit_schedule_operators(node, &mut Vec::new(), &mut |name, role, node, groups| {
         add_operator(out, name, role);
-        let tableau = node["alg"].as_str().and_then(tableau);
-        let explicit = tableau.is_some_and(|t| t.family == Family::ExplicitRk);
-        if role != Role::Frozen && !explicit && !groups.is_empty() {
+        if role != Role::Frozen && !groups.is_empty() && uses_jacobian(node, name) {
             let sets = grouped.entry(name.to_owned()).or_default();
             for group in groups {
                 if !sets.contains(group) {
@@ -7557,21 +7567,22 @@ pub(crate) struct PlannedFrozen {
     scratch: Mutex<Vec<f64>>,
     /// Per cell sets, each frozen observed's elements by cell, built once
     /// ([`PlannedFrozen::cell_elements`]).
-    cell_elements: Mutex<Vec<(Vec<String>, CellElementsOf)>>,
+    cell_elements: Mutex<Vec<(Vec<String>, Arc<CellElements>)>>,
     /// The inverse, by element, found at the first located trial.
     element_cells: Mutex<Vec<(Vec<String>, ElementCells)>>,
 }
 
 /// Per cell (its indices on some cell sets), each frozen observed's
 /// elements there: `(observed, element)`.
-type CellElements = HashMap<Vec<i32>, Vec<(usize, usize)>>;
+#[derive(Default)]
+struct CellElements {
+    by_cell: HashMap<Vec<i32>, Vec<(usize, usize)>>,
+    whole: Vec<usize>,
+}
 
 /// Per frozen observed, the cell of each element; `None` for one that lacks
 /// one of the sets.
 type ElementCells = Arc<Vec<Option<Vec<Vec<i32>>>>>;
-
-/// [`CellElements`] over some cell sets, `None` when they cannot be found.
-type CellElementsOf = Option<Arc<CellElements>>;
 
 fn read_frozen_state(fromf: &[usize], j: usize, x: impl FnOnce(usize) -> f64) -> f64 {
     match fromf[j] {
@@ -7614,7 +7625,10 @@ impl PlannedFrozen {
 
         let at_cells = crate::algebraic::FrozenEval::at_cells(self);
         let at = if at_cells { cell_scope() } else { None };
-        let by = at.as_ref().and_then(|(sets, _)| self.cell_elements(sets));
+        let by = at
+            .as_ref()
+            .map(|(sets, _)| self.cell_elements(sets))
+            .filter(|by| by.whole.is_empty());
         self.eval_by(x, p, t, |du| match (&at, &by) {
             (Some((sets, cells)), Some(by)) => {
                 if !matches!(vals, Buffers::Cells(_)) {
@@ -7628,7 +7642,7 @@ impl PlannedFrozen {
                     v.clear();
                 }
                 for cell in cells.chunks_exact(sets.len().max(1)) {
-                    for &(m, e) in by.get(cell).map_or(&[][..], Vec::as_slice) {
+                    for &(m, e) in by.by_cell.get(cell).map_or(&[][..], Vec::as_slice) {
                         active[m].push((e, du[self.fslots[m][e]]));
                     }
                 }
@@ -7889,32 +7903,26 @@ impl PlannedFrozen {
         })
     }
 
-    /// Each frozen observed's elements by cell of `sets`, built once; `None`
-    /// when some frozen observed's state does not carry every one of the
-    /// sets (its values are then gathered whole).
-    fn cell_elements(&self, sets: &[String]) -> Option<Arc<CellElements>> {
+    /// Each frozen observed's elements by cell of `sets`, built once.
+    fn cell_elements(&self, sets: &[String]) -> Arc<CellElements> {
         let mut built = self.cell_elements.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((_, c)) = built.iter().find(|(s, _)| s[..] == sets[..]) {
             return c.clone();
         }
         let doc = self.observeds.as_ref().unwrap_or(&self.resid);
-        let mut by: CellElements = HashMap::new();
-        let mut ok = true;
+        let mut by = CellElements::default();
         for (m, slots) in self.fslots.iter().enumerate() {
             let name = earthsci_integrator_planner::algebraic::frozen_state(m + 1);
             match block_cells(&doc.prog, &name, sets) {
                 Some(coords) if coords.len() == slots.len() => {
                     for (e, c) in coords.into_iter().enumerate() {
-                        by.entry(c).or_default().push((m, e));
+                        by.by_cell.entry(c).or_default().push((m, e));
                     }
                 }
-                _ => {
-                    ok = false;
-                    break;
-                }
+                _ => by.whole.push(m),
             }
         }
-        let c = ok.then(|| Arc::new(by));
+        let c = Arc::new(by);
         built.push((sets.to_vec(), c.clone()));
         c
     }
@@ -7922,39 +7930,21 @@ impl PlannedFrozen {
     /// The elements of each frozen observed at the scope's cells.
     fn elements_at_cells(&self) -> Option<Arc<crate::algebraic::HeldElements>> {
         let (sets, cells) = cell_scope()?;
-        let doc = self.observeds.as_ref().unwrap_or(&self.resid);
-        let d = sets.len().max(1);
         let sizes: Vec<usize> = self.fslots.iter().map(Vec::len).collect();
-        let elements = match self.cell_elements(&sets) {
-            Some(by) => {
-                let mut out = vec![Vec::new(); sizes.len()];
-                for cell in cells.chunks_exact(d) {
-                    for &(m, e) in by.get(cell).map_or(&[][..], Vec::as_slice) {
-                        out[m].push(e);
-                    }
-                }
-                for v in &mut out {
-                    v.sort_unstable();
-                    v.dedup();
-                }
-                out
+        let by = self.cell_elements(&sets);
+        let mut elements = vec![Vec::new(); sizes.len()];
+        for cell in cells.chunks_exact(sets.len().max(1)) {
+            for &(m, e) in by.by_cell.get(cell).into_iter().flatten() {
+                elements[m].push(e);
             }
-            // Some observed does not carry every one of the sets: that one
-            // is held whole.
-            None => sizes
-                .iter()
-                .enumerate()
-                .map(|(m, &n)| {
-                    let name = earthsci_integrator_planner::algebraic::frozen_state(m + 1);
-                    match block_cells(&doc.prog, &name, &sets) {
-                        Some(at) if at.len() == n => (0..n)
-                            .filter(|&e| cells.chunks_exact(d).any(|c| c == &at[e][..]))
-                            .collect(),
-                        _ => (0..n).collect(),
-                    }
-                })
-                .collect(),
-        };
+        }
+        for v in &mut elements {
+            v.sort_unstable();
+            v.dedup();
+        }
+        for &m in &by.whole {
+            elements[m] = (0..sizes[m]).collect();
+        }
         Some(Arc::new(crate::algebraic::HeldElements {
             cells,
             sizes,
@@ -8714,15 +8704,14 @@ impl crate::algebraic::FrozenEval for PlannedFrozen {
         let cells = with_cells(&cells, sets.len(), needed);
         // The elements of the entry `m` at the cells `on`.
         let on_cells = |m: usize, on: &HashSet<&[i32]>| -> Vec<usize> {
-            let mut es: Vec<usize> = match (&by, &at[m]) {
-                (Some(by), _) => on
+            let mut es: Vec<usize> = match &at[m] {
+                Some(_) => on
                     .iter()
-                    .flat_map(|c| by.get(*c).into_iter().flatten())
+                    .flat_map(|c| by.by_cell.get(*c).into_iter().flatten())
                     .filter(|x| x.0 == m)
                     .map(|x| x.1)
                     .collect(),
-                (None, Some(at)) => (0..sizes[m]).filter(|&e| on.contains(&at[e][..])).collect(),
-                (None, None) => (0..sizes[m]).collect(),
+                None => (0..sizes[m]).collect(),
             };
             es.sort_unstable();
             es
@@ -10678,16 +10667,14 @@ mod tests {
         assert!(PARAMS.with(|c| c.borrow().sets.is_empty()));
     }
 
-    #[test]
-    fn unscoped_limit_reuses_frozen_layout_scratch() {
-        use crate::algebraic::FrozenEval;
+    fn limit_fixture(n: usize, scalar: bool) -> PlannedFrozen {
         use earthsci_integrator_planner::derived::FROZEN_COMPONENT;
 
         let state = json!({"type": "unknown", "shape": ["cell"], "default": 0.0});
         let rate = |name: &str, rhs: Value| json!({"lhs": {"op": "D", "args": [name], "wrt": "t"}, "rhs": rhs});
-        let doc = json!({
+        let mut doc = json!({
             "esm": "2.4.0", "metadata": {"name": "limit-scratch"},
-            "index_sets": {"cell": {"kind": "interval", "size": 2}},
+            "index_sets": {"cell": {"kind": "interval", "size": n}},
             "models": {
                 "Z": {"variables": {"x": state}, "equations": [rate("Z.x", json!(0.0))]},
                 (FROZEN_COMPONENT): {
@@ -10696,18 +10683,28 @@ mod tests {
                 }
             }
         });
+        let mut names = vec!["limit"];
+        if scalar {
+            let model = &mut doc["models"][FROZEN_COMPONENT];
+            model["variables"]["frozen_2"] = json!({"type":"unknown","default":0.0});
+            model["equations"]
+                .as_array_mut()
+                .unwrap()
+                .push(rate(&format!("{FROZEN_COMPONENT}.frozen_2"), json!(1.0)));
+            names.push("scalar");
+        }
         let source = BTreeMap::from([("limit.esm".into(), serde_json::to_vec(&doc).unwrap())]);
         let files = PlanDocs::new(
             PlanFiles::Memory(&source, &NO_ARRAY_SLOTS),
             test_builds(),
             BTreeSet::new(),
         );
-        let layout = Dofs::from_shapes([("Z.x".into(), vec![2])]);
-        let frozen = PlannedFrozen::load(
+        let layout = Dofs::from_shapes([("Z.x".into(), vec![n])]);
+        PlannedFrozen::load(
             &files,
             (0.0, 1.0),
             "limit",
-            &json!({"frozen": ["limit"]}),
+            &json!({"frozen": names}),
             &layout,
             &[],
             &BTreeMap::new(),
@@ -10719,8 +10716,32 @@ mod tests {
             &[],
             None,
         )
-        .unwrap();
+        .unwrap()
+    }
 
+    #[test]
+    fn mixed_switching_reuses_cell_index_for_singleton_groups() {
+        use crate::algebraic::{FrozenEval, RegimeReads};
+        let n = 128;
+        let frozen = limit_fixture(n, true);
+        let sets: Arc<[String]> = Arc::from(["cell".into()]);
+        let index = frozen.cell_elements(&sets);
+        assert_eq!(index.whole, [1]);
+        assert_eq!(index.by_cell.len(), n);
+        for i in 0..n {
+            let _scope = CellScope::enter(sets.clone(), Arc::from([i as i32 + 1]));
+            let (held, _) = frozen
+                .regime_elements(&[RegimeReads::NotHeld, RegimeReads::NotHeld], &[])
+                .unwrap();
+            assert_eq!(held.elements, [vec![i], vec![0]]);
+            assert!(Arc::ptr_eq(&index, &frozen.cell_elements(&sets)));
+        }
+    }
+
+    #[test]
+    fn unscoped_limit_reuses_frozen_layout_scratch() {
+        use crate::algebraic::FrozenEval;
+        let frozen = limit_fixture(2, false);
         *frozen.scratch.lock().unwrap() = vec![f64::NAN; frozen.nf];
         let ptr = frozen.scratch.lock().unwrap().as_ptr();
         for x in [[2.0, 3.0], [5.0, 7.0]] {
@@ -11232,6 +11253,15 @@ mod tests {
         use earthsci_integrator_planner::astdiff::AstDiffBands;
         use earthsci_integrator_planner::{plan_in_memory, Options};
 
+        for leaf in [
+            json!({"leaf":"fast","alg":"Theta","theta":0.0}),
+            json!({"coupled":["fast","slow"],"alg":"IMEXEuler","imex":{"implicit":"slow"}}),
+        ] {
+            let grouped =
+                schedule_operators(&json!({"subcycle":leaf,"group":["x"]}), &mut Vec::new());
+            assert!(!grouped.contains_key("fast"));
+            assert_eq!(grouped.contains_key("slow"), leaf["alg"] == "IMEXEuler");
+        }
         let (model, held) = split_held_model();
         let config = json!({
             "esm_integrator":"0.1.0","model":"model.esm","axes":{"horizontal":["x"]},

@@ -2178,7 +2178,7 @@ fn build_leaf_at<T: Scalar>(
     } else {
         Vec::new()
     };
-    let has_w = !(tab.family == Family::Theta && l.theta == Some(0.0));
+    let has_w = has_w_matrix(tab.family, l.theta);
     let in_w = |k: usize| has_w && imex_implicit.get(k).copied().unwrap_or(true);
     let mut method = match tab.family {
         Family::ExplicitRk => {
@@ -3324,16 +3324,15 @@ pub(crate) fn leaf_structure(model: Structure, dofs: &[usize], n_model: usize) -
     }
 }
 
-/// IMEX Euler's partition (run-config §4.5): per operator of the leaf, in
-/// declared order, whether it is implicit. Entries are operator names;
-/// `explicit` omitted means every term not listed as implicit. Every term
-/// must land in exactly one part. The toy problems' operators carry no
-/// locality, so locality names are not accepted.
-fn imex_partition(
+pub(crate) fn has_w_matrix(family: Family, theta: Option<f64>) -> bool {
+    family != Family::ExplicitRk && !(family == Family::Theta && theta == Some(0.0))
+}
+
+/// Operator lists shared by plan preparation and leaf validation.
+pub(crate) fn imex_parts(
     v: Option<&serde_json::Value>,
-    names: &[String],
     id: &str,
-) -> Result<Vec<bool>, Error> {
+) -> Result<(Vec<String>, Option<Vec<String>>), Error> {
     use serde_json::Value;
     let Some(Value::Object(m)) = v else {
         return Err(Error::Config(format!(
@@ -3371,6 +3370,20 @@ fn imex_partition(
         ))
     })?;
     let explicit = list("explicit")?;
+    Ok((implicit, explicit))
+}
+
+/// IMEX Euler's partition (run-config §4.5): per operator of the leaf, in
+/// declared order, whether it is implicit. Entries are operator names;
+/// `explicit` omitted means every term not listed as implicit. Every term
+/// must land in exactly one part. The toy problems' operators carry no
+/// locality, so locality names are not accepted.
+fn imex_partition(
+    v: Option<&serde_json::Value>,
+    names: &[String],
+    id: &str,
+) -> Result<Vec<bool>, Error> {
+    let (implicit, explicit) = imex_parts(v, id)?;
     for nm in implicit.iter().chain(explicit.iter().flatten()) {
         if !names.contains(nm) {
             return Err(Error::Config(format!(

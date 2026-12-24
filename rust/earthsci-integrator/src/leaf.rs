@@ -3087,7 +3087,7 @@ impl<T: Scalar> Bound<'_, T> {
     fn visit_held_key(&self, visit: &mut dyn FnMut(&[f64]) -> bool) -> bool {
         let mut ops = self.leaf.ops.iter().chain(&self.leaf.frozen);
         let mut calls = self.leaf.calls.iter();
-        ops.all(|op| op.visit_held_key(calls.next().map_or(&[], |c| c), visit))
+        ops.all(|op| op.visit_held_key_for(calls.next().map_or(&[], |c| c), visit))
     }
 
     /// The frozen operators' sum over the leaf's DOFs, or an empty vector

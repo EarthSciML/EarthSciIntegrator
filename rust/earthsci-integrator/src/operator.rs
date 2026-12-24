@@ -440,12 +440,25 @@ pub trait Operator<T: Scalar>: Send + Sync {
     fn hold_for(&self, _calls: &[Call], u: &[T], p: &[f64], t: f64) {
         self.hold(u, p, t);
     }
+    #[deprecated(note = "use visit_held_key_for")]
+    fn visit_held_key(&self, _visit: &mut dyn FnMut(&[f64]) -> bool) -> bool {
+        !self.holds()
+    }
+    #[deprecated(note = "use held_reads")]
+    fn held_in_group(&self) -> bool {
+        !self.holds()
+    }
+    #[deprecated(note = "use held_reads")]
+    fn visit_held_reads(&self, _visit: &mut dyn FnMut(&str, Option<&[usize]>)) -> bool {
+        false
+    }
     /// Visits the held slices the rows of `calls` read, to key a kept
     /// Jacobian (D219, D284): in a cell scope the elements the sample is
     /// defined at. Returns false if the inputs cannot be keyed or the visitor
     /// stops.
-    fn visit_held_key(&self, _calls: &[Call], _visit: &mut dyn FnMut(&[f64]) -> bool) -> bool {
-        !self.holds()
+    #[allow(deprecated)]
+    fn visit_held_key_for(&self, _calls: &[Call], visit: &mut dyn FnMut(&[f64]) -> bool) -> bool {
+        self.visit_held_key(visit)
     }
     /// The elements of each held input that the rows of `calls` at the
     /// calling thread's cell scope read, by name; `None` for every element.
@@ -704,6 +717,49 @@ mod tests {
         linalg::CellBlockLayout, rosenbrock::Rosenbrock, tableau::tableau,
     };
     use std::sync::Arc;
+
+    #[test]
+    fn legacy_held_hooks_key_call_aware_visits() {
+        struct Legacy;
+        impl Operator<f64> for Legacy {
+            fn name(&self) -> &str {
+                "legacy"
+            }
+            fn structure(&self) -> Structure {
+                Structure::Dense
+            }
+            fn depends_on_t(&self) -> bool {
+                false
+            }
+            fn linear_in_u(&self) -> bool {
+                true
+            }
+            fn writes(&self) -> Vec<usize> {
+                vec![]
+            }
+            fn rhs(&self, _: &mut [f64], _: &[f64], _: &[f64], _: f64) {}
+            fn jvp_u(&self, _: &mut [f64], _: &[f64], _: &[f64], _: f64, _: &[f64]) {}
+            fn vjp_u(&self, _: &mut [f64], _: &[f64], _: &[f64], _: f64, _: &[f64]) {}
+            fn holds(&self) -> bool {
+                true
+            }
+            fn visit_held_key(&self, visit: &mut dyn FnMut(&[f64]) -> bool) -> bool {
+                visit(&[3.0])
+            }
+            fn held_in_group(&self) -> bool {
+                true
+            }
+            fn visit_held_reads(&self, _: &mut dyn FnMut(&str, Option<&[usize]>)) -> bool {
+                false
+            }
+        }
+        let mut key = Vec::new();
+        assert!(Legacy.visit_held_key_for(&[Call::Jac], &mut |v| {
+            key.extend_from_slice(v);
+            true
+        }));
+        assert_eq!(key, [3.0]);
+    }
 
     #[test]
     fn sparse_restriction_keeps_structural_zeros() {
