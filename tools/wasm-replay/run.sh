@@ -27,14 +27,16 @@ out=$profile
 [ "$profile" = dev ] && out=debug
 simd=()
 if [ "${WASM_SIMD:-1}" != 0 ]; then
-    if [ -v RUSTFLAGS ]; then
+    if [ -n "${RUSTFLAGS+x}" ]; then
         export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-C target-feature=+simd128"
     else
         simd=(--config 'target."cfg(target_arch = \"wasm32\")".rustflags=["-C","target-feature=+simd128"]')
     fi
 fi
+# An empty array is an unset variable to `set -u` before Bash 4.4.
 # shellcheck disable=SC2086
 ${CARGO:-cargo} build --profile "$profile" --manifest-path "$root/rust/Cargo.toml" -p earthsci-integrator \
-    --no-default-features --target wasm32-unknown-unknown --example wasm_replay ${CARGO_FLAGS:-} "${simd[@]}"
+    --no-default-features --target wasm32-unknown-unknown --example wasm_replay ${CARGO_FLAGS:-} \
+    ${simd[@]+"${simd[@]}"}
 exec "${NODE:-node}" "$root/tools/wasm-replay/replay.mjs" \
     "$target/wasm32-unknown-unknown/$out/examples/wasm_replay.wasm" "$@"
