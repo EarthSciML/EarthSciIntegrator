@@ -559,7 +559,11 @@ function set_step_start!(t)
 end
 
 """The start of the step being evaluated, or `t` itself outside one."""
-step_start(t) = something(get(task_local_storage(), :esi_step_start, nothing), Float64(t))::Float64
+function step_start(t)
+    # No dynamic call on the task-local value: it would box `t`.
+    s = get(task_local_storage(), :esi_step_start, nothing)
+    return s === nothing ? Float64(t) : s::Float64
+end
 
 """
     with_step_start(f, t)

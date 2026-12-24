@@ -153,18 +153,29 @@ const FORCING_TSPAN = [81000, 91800]   # 22:30 to 01:30: records partly used at 
 
     # Linearized implicit steps (spec/adjoint.md §4.2 with one stage, D166,
     # D43): their reverse step takes the operator's second-order products,
-    # the forcing one too, though u' = -s F u is linear in the state; and
-    # with a parameter in `wrt`, hess_p.
-    @testset "linearized implicit step, $alg, $wrt" for alg in ("BackwardEuler", "IMEXEuler"),
-            wrt in (["u0", "forcing:Decay.*"], ["forcing:Decay.F_k"], ["u0", "params:Decay.dtrec", "forcing:Decay.*"])
-        rc = decay_rc("data_decay.esm", alg; wrt)
+    # the forcing one too, though u' = -s F u is linear in the state; with
+    # a parameter in `wrt`, hess_p; and for u' = -s F u², hess_u.
+    @testset "linearized implicit step, $alg, $wrt, $model" for alg in ("BackwardEuler", "IMEXEuler"),
+            wrt in (["u0", "forcing:Decay.*"], ["forcing:Decay.F_k"], ["u0", "params:Decay.dtrec", "forcing:Decay.*"]),
+            model in ("data_decay.esm", "data_decay_square.esm")
+        if model == "data_decay_square.esm"
+            doc = toy_doc("data_decay.esm")
+            prod = doc["models"]["Decay"]["equations"][2]["rhs"]["values"][1]["expr"]["args"][1]
+            @test prod["op"] == "*" && last(prod["args"]) == Dict("op" => "index", "args" => Any["Decay.u", "i"])
+            push!(prod["args"], Dict("op" => "index", "args" => Any["Decay.u", "i"]))
+            write_toy(model, doc)
+        end
+        rc = decay_rc(model, alg; wrt)
         rc["schedule"]["dt"] = 900
         rc["schedule"]["implicit_solve"] = "linearized"
         alg == "IMEXEuler" && (rc["schedule"]["imex"] = Dict("implicit" => ["decay"]))
-        id = "forcing.decay.$alg.linearized.$(length(wrt))"
+        id = "forcing.$(first(splitext(model))).$alg.linearized.$(length(wrt))"
         run, pp, dir = forcing_case(id, rc, FORCING_TSPAN)
         pj = JSON.parsefile(joinpath(dir, "plan.json"))
         @test haskey(pj["operators"]["decay"], "hess_forcing")
+        @test haskey(pj["operators"]["decay"], "hess_u") == (model == "data_decay_square.esm")
+        @test haskey(pj["operators"]["decay"], "hess_p") == ("params:Decay.dtrec" in wrt)
+        @test !haskey(pj["operators"]["decay"], "ft_vjp_forcing")
         grad = gradient(run)
         F̄ = grad[4]
         @test first.(F̄["Decay.F_k"]) == [79200.0, 82800.0, 86400.0, 90000.0, 93600.0]

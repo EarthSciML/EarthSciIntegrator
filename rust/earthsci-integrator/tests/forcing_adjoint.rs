@@ -321,7 +321,8 @@ fn switching_surfaces_take_shifted_forcing_products() {
 /// data_decay (`u' = -s F u`, linear in the state) on a linearized
 /// implicit step (spec/adjoint.md §4.2 with one stage, D166, D43): its
 /// reverse step takes the operator's second-order products, the forcing
-/// one too, and with a parameter in `wrt`, `hess_p`. Each case is planned
+/// one too, with a parameter in `wrt` `hess_p`, and for `u' = -s F u²`
+/// `hess_u`. Each case is planned
 /// by the Rust planner, run and differentiated; the plan has the forcing
 /// Hessian and every record's gradient lowers `J`.
 #[test]
@@ -339,8 +340,15 @@ fn linearized_implicit_steps_take_second_order_forcing_products() {
         let u = src["source"]["url_template"].as_str().unwrap();
         src["source"]["url_template"] = Value::from(toys.join(u).to_string_lossy().to_string());
     }
-    let model = work.join("data_decay.esm");
-    std::fs::write(&model, doc.to_string()).unwrap();
+    let linear = work.join("data_decay.esm");
+    std::fs::write(&linear, doc.to_string()).unwrap();
+    // u' = -s F u²: not linear in the state, so also hess_u.
+    let prod = &mut doc["models"]["Decay"]["equations"][1]["rhs"]["values"][0]["expr"]["args"][0];
+    let u = serde_json::json!({"op": "index", "args": ["Decay.u", "i"]});
+    assert_eq!(prod["args"].as_array().unwrap().last(), Some(&u));
+    prod["args"].as_array_mut().unwrap().push(u);
+    let square = work.join("data_decay_square.esm");
+    std::fs::write(&square, doc.to_string()).unwrap();
     let wrts = [
         serde_json::json!(["u0", "forcing:Decay.*"]),
         serde_json::json!(["forcing:Decay.F_k"]),
@@ -348,44 +356,47 @@ fn linearized_implicit_steps_take_second_order_forcing_products() {
     ];
     for alg in ["BackwardEuler", "IMEXEuler"] {
         for (k, wrt) in wrts.iter().enumerate() {
-            let mut schedule = serde_json::json!({"leaf": "decay", "alg": alg, "dt": 900,
-                "implicit_solve": "linearized", "control": {"dt_scope": "global"}});
-            if alg == "IMEXEuler" {
-                schedule["imex"] = serde_json::json!({"implicit": ["decay"]});
+            for (model, nonlinear) in [(&linear, false), (&square, true)] {
+                let mut schedule = serde_json::json!({"leaf": "decay", "alg": alg, "dt": 900,
+                    "implicit_solve": "linearized", "control": {"dt_scope": "global"}});
+                if alg == "IMEXEuler" {
+                    schedule["imex"] = serde_json::json!({"implicit": ["decay"]});
+                }
+                let rc = serde_json::json!({
+                    "esm_integrator": "0.1.0", "model": model.to_string_lossy(),
+                    "operators": {"decay": {"select": {"components": "Decay"}}},
+                    "schedule": schedule,
+                    "step": {"dt": 3600, "hit": ["forcing_refresh", "output"]},
+                    "adjoint": {"functional": {"sum": "Decay.u", "over": "final"}, "wrt": wrt},
+                });
+                let case = format!("{alg}.{k}.{}", if nonlinear { "square" } else { "linear" });
+                let (_, g, _, pj) = plan_run(
+                    &work,
+                    "linearized",
+                    &case,
+                    rc,
+                    model.clone(),
+                    (81000.0, 91800.0),
+                    None,
+                    |_, p| p,
+                );
+                let op = &pj["operators"]["decay"];
+                assert!(op["hess_forcing"].is_object(), "{case}");
+                assert_eq!(op["hess_u"].is_object(), nonlinear, "{case}");
+                assert_eq!(op["hess_p"].is_object(), k == 2, "{case}");
+                assert!(op["ft_vjp_forcing"].is_null(), "{case}");
+                let recs = &g.forcing["Decay.F_k"];
+                let times: Vec<f64> = recs.iter().map(|r| r.0).collect();
+                assert_eq!(
+                    times,
+                    [79200.0, 82800.0, 86400.0, 90000.0, 93600.0],
+                    "{case}"
+                );
+                assert!(
+                    recs.iter().all(|r| r.1.iter().all(|&x| x < 0.0)),
+                    "{case}: {recs:?}"
+                );
             }
-            let rc = serde_json::json!({
-                "esm_integrator": "0.1.0", "model": model.to_string_lossy(),
-                "operators": {"decay": {"select": {"components": "Decay"}}},
-                "schedule": schedule,
-                "step": {"dt": 3600, "hit": ["forcing_refresh", "output"]},
-                "adjoint": {"functional": {"sum": "Decay.u", "over": "final"}, "wrt": wrt},
-            });
-            let case = format!("{alg}.{k}");
-            let (_, g, _, pj) = plan_run(
-                &work,
-                "linearized",
-                &case,
-                rc,
-                model.clone(),
-                (81000.0, 91800.0),
-                None,
-                |_, p| p,
-            );
-            assert!(
-                pj["operators"]["decay"]["hess_forcing"].is_object(),
-                "{case}"
-            );
-            let recs = &g.forcing["Decay.F_k"];
-            let times: Vec<f64> = recs.iter().map(|r| r.0).collect();
-            assert_eq!(
-                times,
-                [79200.0, 82800.0, 86400.0, 90000.0, 93600.0],
-                "{case}"
-            );
-            assert!(
-                recs.iter().all(|r| r.1.iter().all(|&x| x < 0.0)),
-                "{case}: {recs:?}"
-            );
         }
     }
 }
