@@ -10741,10 +10741,11 @@ mod tests {
                 .regime_elements(&[RegimeReads::NotHeld, RegimeReads::NotHeld], &[0])
                 .unwrap();
             assert_eq!(held.elements, [vec![i], vec![0], vec![i]]);
+            let other = (i + 1) % n;
             let (held, _) = frozen
-                .regime_elements(&[RegimeReads::At(vec![i]), RegimeReads::NotHeld], &[0])
+                .regime_elements(&[RegimeReads::At(vec![other]), RegimeReads::NotHeld], &[0])
                 .unwrap();
-            assert_eq!(held.elements, [vec![i], vec![0], vec![i]]);
+            assert_eq!(held.elements, [vec![other], vec![0], vec![other]]);
             assert!(Arc::ptr_eq(&index, &frozen.cell_elements(&sets)));
         }
     }
