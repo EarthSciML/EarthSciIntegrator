@@ -194,6 +194,10 @@ jobs:
         with:
           workspaces: rust
       # rustfmt and clippy run in lint.yml, on a pinned toolchain.
+      - name: Check that the planner and earthsci-ast share jsonschema
+        run: |
+          cargo tree --manifest-path rust/Cargo.toml --locked -p earthsci-integrator-planner --prefix none |
+            awk '$1 == "jsonschema" { versions[$2] = 1 } END { exit length(versions) != 1 }'
       # The M2 end-to-end cases (spec/toy-problems.md §4) run in
       # earthsci-integrator's conformance_m2 test: each is planned, built
       # from its plan and checked with toy_equivalence.
