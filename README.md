@@ -91,6 +91,11 @@ Both test suites write conformance result files. CI then compares the Julia resu
 (conformance tier 3), using
 [`tests/conformance/m1/compare_results.py`](tests/conformance/m1/compare_results.py).
 
+The Julia tests write their results and plans to a new temporary directory for each run and remove it at the
+end. Set `EARTHSCIINTEGRATOR_KEEP_RESULTS=1` to keep it and print its path, or `EARTHSCIINTEGRATOR_RESULTS` to
+an absolute path to write there instead. A directory you name is used as it is: the tests reuse the plans they
+find in it, so give each EarthSciAST version and each concurrent run its own.
+
 The method tableaus live in `spec/tableaus/`. Each package keeps its own copy, because a released package
 cannot reach `spec/`. After changing a tableau, run `tools/sync-package-data.sh` to refresh the copies.
 
