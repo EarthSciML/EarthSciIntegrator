@@ -181,29 +181,18 @@ pub trait FrozenEval: Send + Sync {
     fn held_elements(&self) -> Option<Arc<HeldElements>> {
         None
     }
-    #[deprecated(note = "use regime_elements")]
-    fn switching_elements(&self) -> Option<Arc<HeldElements>> {
-        self.held_elements()
-    }
     /// In a cell scope, for a switching document whose first `reads.len()`
     /// entries are located regimes and whose entry `reads.len() + j` is a
     /// switching function of the regime `of[j]`: the elements of the
     /// regimes that `reads` asks for and of their switching functions at
     /// the same cells. `cells` of the result are the cells to evaluate the
     /// document at; the flag is false where it is evaluated whole.
-    #[allow(deprecated)]
     fn regime_elements(
         &self,
-        reads: &[RegimeReads],
+        _reads: &[RegimeReads],
         _of: &[usize],
     ) -> Option<(Arc<HeldElements>, bool)> {
-        // The legacy selection covers the current group only.
-        if reads.iter().all(|r| matches!(r, RegimeReads::NotHeld)) {
-            self.switching_elements()
-                .map(|held| (held, self.at_cells()))
-        } else {
-            None
-        }
+        None
     }
     /// The frozen observeds at the elements `held`
     /// ([`held_elements`](Self::held_elements)) and at the model state read

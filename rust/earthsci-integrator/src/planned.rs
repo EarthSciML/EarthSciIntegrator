@@ -4891,7 +4891,7 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
             }
         }
     }
-    fn visit_held_key_for(&self, calls: &[Call], visit: &mut dyn FnMut(&[f64]) -> bool) -> bool {
+    fn visit_held_key(&self, calls: &[Call], visit: &mut dyn FnMut(&[f64]) -> bool) -> bool {
         let Some(h) = &self.held else { return true };
         let id = Arc::as_ptr(h) as usize;
         let Some(held) = StepScope::holds().and_then(|holds| holds.get(id)) else {
@@ -10692,6 +10692,13 @@ mod tests {
                 .unwrap()
                 .push(rate(&format!("{FROZEN_COMPONENT}.frozen_2"), json!(1.0)));
             names.push("scalar");
+            model["variables"]["frozen_3"] = state.clone();
+            let each = model["equations"][0]["rhs"].clone();
+            model["equations"]
+                .as_array_mut()
+                .unwrap()
+                .push(rate(&format!("{FROZEN_COMPONENT}.frozen_3"), each));
+            names.push("switch");
         }
         let source = BTreeMap::from([("limit.esm".into(), serde_json::to_vec(&doc).unwrap())]);
         let files = PlanDocs::new(
@@ -10731,9 +10738,13 @@ mod tests {
         for i in 0..n {
             let _scope = CellScope::enter(sets.clone(), Arc::from([i as i32 + 1]));
             let (held, _) = frozen
-                .regime_elements(&[RegimeReads::NotHeld, RegimeReads::NotHeld], &[])
+                .regime_elements(&[RegimeReads::NotHeld, RegimeReads::NotHeld], &[0])
                 .unwrap();
-            assert_eq!(held.elements, [vec![i], vec![0]]);
+            assert_eq!(held.elements, [vec![i], vec![0], vec![i]]);
+            let (held, _) = frozen
+                .regime_elements(&[RegimeReads::At(vec![i]), RegimeReads::NotHeld], &[0])
+                .unwrap();
+            assert_eq!(held.elements, [vec![i], vec![0], vec![i]]);
             assert!(Arc::ptr_eq(&index, &frozen.cell_elements(&sets)));
         }
     }
