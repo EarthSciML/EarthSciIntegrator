@@ -184,12 +184,12 @@ pub trait FrozenEval: Send + Sync {
     /// In a cell scope, for a switching document whose first `reads.len()`
     /// entries are located regimes and whose entry `reads.len() + j` is a
     /// switching function of the regime `of[j]`: the elements of the
-    /// regimes in `reads` (`None`: all) and of their switching functions at
+    /// regimes that `reads` asks for and of their switching functions at
     /// the same cells. `cells` of the result are the cells to evaluate the
     /// document at; the flag is false where it is evaluated whole.
     fn regime_elements(
         &self,
-        _reads: &[Option<Vec<usize>>],
+        _reads: &[RegimeReads],
         _of: &[usize],
     ) -> Option<(Arc<HeldElements>, bool)> {
         None
@@ -229,6 +229,18 @@ pub trait FrozenEval: Send + Sync {
         let _ = (residual, dofs, names, elems, sets);
         Ok(None)
     }
+}
+
+/// What a group's leaves read of a located regime (spec/methods.md §18.6).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RegimeReads {
+    /// These elements, ascending, as a held input.
+    At(Vec<usize>),
+    /// Every element, or it is not known which.
+    Every,
+    /// No leaf holds it: they read it only through the definitions of held
+    /// regimes (D228).
+    NotHeld,
 }
 
 /// The elements of each frozen observed that a solve in a subcycle's group

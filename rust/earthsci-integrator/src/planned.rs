@@ -8654,9 +8654,10 @@ impl crate::algebraic::FrozenEval for PlannedFrozen {
 
     fn regime_elements(
         &self,
-        reads: &[Option<Vec<usize>>],
+        reads: &[crate::algebraic::RegimeReads],
         of: &[usize],
     ) -> Option<(Arc<crate::algebraic::HeldElements>, bool)> {
+        use crate::algebraic::RegimeReads;
         let (sets, cells) = cell_scope()?;
         let sizes: Vec<usize> = self.fslots.iter().map(Vec::len).collect();
         if sizes.len() != reads.len() + of.len() {
@@ -8664,49 +8665,56 @@ impl crate::algebraic::FrozenEval for PlannedFrozen {
         }
         let at = self.element_cells(&sets);
         let by = self.cell_elements(&sets);
-        let mut elements: Vec<Vec<usize>> = Vec::with_capacity(sizes.len());
         let mut needed: Vec<&[i32]> = Vec::new();
         let mut every = false;
-        for (k, es) in reads.iter().enumerate() {
-            match es {
-                Some(es) if es.iter().all(|&e| e < sizes[k]) => {
-                    if let Some(at) = &at[k] {
-                        needed.extend(es.iter().map(|&e| &at[e][..]));
-                    }
-                    elements.push(es.clone());
+        for (k, read) in reads.iter().enumerate() {
+            match (read, &at[k]) {
+                (RegimeReads::At(es), Some(at)) if es.iter().all(|&e| e < sizes[k]) => {
+                    needed.extend(es.iter().map(|&e| &at[e][..]));
                 }
-                _ => {
-                    every |= at[k].is_some();
-                    elements.push((0..sizes[k]).collect());
-                }
+                (RegimeReads::NotHeld, _) | (_, None) => {}
+                _ => every = true,
             }
+        }
+        // The group's cells and those at which it reads a held regime.
+        let cells = with_cells(&cells, sets.len(), needed);
+        // The elements of the entry `m` at the cells `on`.
+        let on_cells = |m: usize, on: &HashSet<&[i32]>| -> Vec<usize> {
+            let mut es: Vec<usize> = match (&by, &at[m]) {
+                (Some(by), _) => on
+                    .iter()
+                    .flat_map(|c| by.get(*c).into_iter().flatten())
+                    .filter(|x| x.0 == m)
+                    .map(|x| x.1)
+                    .collect(),
+                (None, Some(at)) => (0..sizes[m]).filter(|&e| on.contains(&at[e][..])).collect(),
+                (None, None) => (0..sizes[m]).collect(),
+            };
+            es.sort_unstable();
+            es
+        };
+        let all: HashSet<&[i32]> = cells.chunks_exact(sets.len()).collect();
+        let mut elements: Vec<Vec<usize>> = Vec::with_capacity(sizes.len());
+        for (k, read) in reads.iter().enumerate() {
+            elements.push(match read {
+                RegimeReads::At(es) if es.iter().all(|&e| e < sizes[k]) => es.clone(),
+                // What the held regimes' definitions read of it is at the
+                // cells of the held regimes that the group reads.
+                RegimeReads::NotHeld if !every => on_cells(k, &all),
+                _ => (0..sizes[k]).collect(),
+            });
         }
         for (j, &k) in of.iter().enumerate() {
             let m = reads.len() + j;
-            elements.push(match (&reads[k], &at[k], &at[m], &by) {
-                (Some(_), Some(at_k), Some(_), Some(by)) => {
-                    let on: HashSet<&[i32]> = elements[k].iter().map(|&e| &at_k[e][..]).collect();
-                    let mut es: Vec<usize> = on
-                        .into_iter()
-                        .flat_map(|c| by.get(c).into_iter().flatten())
-                        .filter(|x| x.0 == m)
-                        .map(|x| x.1)
-                        .collect();
-                    es.sort_unstable();
-                    es
-                }
-                (Some(_), Some(at_k), Some(at_m), None) => {
-                    let on: HashSet<&[i32]> = elements[k].iter().map(|&e| &at_k[e][..]).collect();
-                    (0..sizes[m])
-                        .filter(|&e| on.contains(&at_m[e][..]))
-                        .collect()
+            elements.push(match &at[k] {
+                Some(at) if elements[k].len() < sizes[k] => {
+                    on_cells(m, &elements[k].iter().map(|&e| &at[e][..]).collect())
                 }
                 _ => (0..sizes[m]).collect(),
             });
         }
         // Only the document's own cell program gives values at cells.
         let at_cells = !every && crate::algebraic::FrozenEval::at_cells(self);
-        let cells = with_cells(&cells, sets.len(), needed);
         let held = crate::algebraic::HeldElements {
             cells,
             sizes,

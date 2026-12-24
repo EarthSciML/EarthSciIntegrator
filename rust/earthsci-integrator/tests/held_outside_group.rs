@@ -3,7 +3,9 @@
 //! evaluation at the group's cells leaves elsewhere changes nothing. One
 //! test, because what is left there is set for the process.
 
-use earthsci_integrator::algebraic::{Entries, FrozenEval, HeldElements, ValuesWithResidual};
+use earthsci_integrator::algebraic::{
+    Entries, FrozenEval, HeldElements, RegimeReads, ValuesWithResidual,
+};
 use earthsci_integrator::forcing::DataOptions;
 use earthsci_integrator::planned::{load_plan_with_array_inputs, set_unspecified};
 use earthsci_integrator::profile;
@@ -526,6 +528,44 @@ fn a_leaf_holds_its_inputs_at_every_element_it_reads() {
         let samples = group_samples(&spec);
         assert_scope(case, &samples["switching_values"], false);
     }
+
+    // A regime that only a held regime's definition reads is located without
+    // being held (D228): at the group's cells and at those whose held
+    // regimes it reads. Its switch ends the trial even where, above a
+    // threshold of 5, the held regime never changes.
+    let flag = ("flag", json!(["cell"]), on.2.clone());
+    for (case, at, threshold, reader, split) in [
+        ("flag own", here(), 0.5, 2, 1),
+        ("flag next", next(4), 0.5, 1, 2),
+        ("flag own, held regime unchanged", here(), 5.0, 0, 1),
+        ("flag next, held regime unchanged", next(4), 5.0, 0, 2),
+    ] {
+        let mut trials = trials.clone();
+        trials["tolerance"]["hold"] = json!(["Box.on"]);
+        trials["tolerance"]["locate"] = json!(["Box.on", "Box.flag"]);
+        let above = json!({"op": ">", "args": [ix("flag", here()), threshold]});
+        let through = (
+            "on",
+            json!(["cell"]),
+            faq(json!({"op": "ifelse", "args": [above, 1, 0]})),
+        );
+        let dir = inputs(
+            case,
+            read(at),
+            &[flag.clone(), through],
+            &[10.0, 0.125, 10.0, 10.0],
+            trials,
+        );
+        let spec = load(case, &dir, &[]);
+        let before = locate_stats().0;
+        let run = spec.forward(&spec.u0(), &spec.problem.p).unwrap();
+        assert_eq!(locate_stats().0 - before, split, "{case}: trials located");
+        let end = &run.outputs.last().unwrap().1;
+        for (i, x) in (1..).zip(end) {
+            let right = f64::from(i) + if i == reader { 1.875 } else { 0.0 };
+            assert!((x - right).abs() < 1e-6, "{case}, cell {i}: {end:?}");
+        }
+    }
 }
 
 /// The threads that evaluate a switching document, each evaluation long
@@ -553,7 +593,7 @@ impl FrozenEval for Recorded {
     }
     fn regime_elements(
         &self,
-        reads: &[Option<Vec<usize>>],
+        reads: &[RegimeReads],
         of: &[usize],
     ) -> Option<(Arc<HeldElements>, bool)> {
         self.doc.regime_elements(reads, of)

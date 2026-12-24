@@ -301,7 +301,8 @@ impl ActiveGroupLocate<'_> {
         locate: &'a GroupLocate,
         leaves: impl Iterator<Item = &'a LeafSpec<T>>,
     ) -> ActiveGroupLocate<'a> {
-        let mut reads: Vec<Option<Vec<usize>>> = vec![Some(Vec::new()); locate.located.len()];
+        use crate::algebraic::RegimeReads;
+        let mut reads = vec![RegimeReads::NotHeld; locate.located.len()];
         for l in leaves {
             for (op, calls) in l.ops.iter().chain(&l.frozen).zip(&l.calls) {
                 let known = op.held_reads(calls, &mut |name, es| {
@@ -309,18 +310,21 @@ impl ActiveGroupLocate<'_> {
                         return;
                     };
                     match (&mut reads[k], es) {
-                        (Some(to), Some(es)) => to.extend_from_slice(es),
-                        (to, _) => *to = None,
+                        (RegimeReads::At(to), Some(es)) => to.extend_from_slice(es),
+                        (to @ RegimeReads::NotHeld, Some(es)) => *to = RegimeReads::At(es.to_vec()),
+                        (to, _) => *to = RegimeReads::Every,
                     }
                 });
                 if !known {
-                    reads.fill(None);
+                    reads.fill(RegimeReads::Every);
                 }
             }
         }
-        for es in reads.iter_mut().flatten() {
-            es.sort_unstable();
-            es.dedup();
+        for es in &mut reads {
+            if let RegimeReads::At(es) = es {
+                es.sort_unstable();
+                es.dedup();
+            }
         }
         let (held, at_cells) = locate.doc.regime_elements(&reads, &locate.of).unzip();
         ActiveGroupLocate {
