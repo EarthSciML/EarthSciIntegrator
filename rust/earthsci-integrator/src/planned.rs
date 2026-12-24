@@ -702,6 +702,9 @@ pub mod field_work {
     pub(crate) static TAPED_PARAMETER_BYTES: AtomicU64 = AtomicU64::new(0);
     pub(crate) static FORCING_OUTPUTS: AtomicU64 = AtomicU64::new(0);
     pub(crate) static FORCING_ELEMENTS: AtomicU64 = AtomicU64::new(0);
+    pub(crate) static FORCING_BOX_CHECKS: AtomicU64 = AtomicU64::new(0);
+    pub(crate) static FORCING_COMPLETIONS: AtomicU64 = AtomicU64::new(0);
+    pub(crate) static FORCING_RECORD_CHECKS: AtomicU64 = AtomicU64::new(0);
 
     pub fn set_enabled(on: bool) {
         ENABLED.store(on, Relaxed);
@@ -724,6 +727,13 @@ pub mod field_work {
         pub forcing_outputs: u64,
         /// Elements of those outputs added: each output's box.
         pub forcing_elements: u64,
+        /// Checks of a forcing output's box against its buffer.
+        pub forcing_box_checks: u64,
+        /// Completions of forcing records the reverse pass made (one after
+        /// each reverse step and one at its end, spec/adjoint.md §6.3).
+        pub forcing_completions: u64,
+        /// Records compared with the reverse pass's time by completions.
+        pub forcing_record_checks: u64,
     }
 
     impl Counts {
@@ -736,6 +746,9 @@ pub mod field_work {
                 taped_parameter_bytes: self.taped_parameter_bytes - earlier.taped_parameter_bytes,
                 forcing_outputs: self.forcing_outputs - earlier.forcing_outputs,
                 forcing_elements: self.forcing_elements - earlier.forcing_elements,
+                forcing_box_checks: self.forcing_box_checks - earlier.forcing_box_checks,
+                forcing_completions: self.forcing_completions - earlier.forcing_completions,
+                forcing_record_checks: self.forcing_record_checks - earlier.forcing_record_checks,
             }
         }
     }
@@ -748,6 +761,9 @@ pub mod field_work {
             taped_parameter_bytes: TAPED_PARAMETER_BYTES.load(Relaxed),
             forcing_outputs: FORCING_OUTPUTS.load(Relaxed),
             forcing_elements: FORCING_ELEMENTS.load(Relaxed),
+            forcing_box_checks: FORCING_BOX_CHECKS.load(Relaxed),
+            forcing_completions: FORCING_COMPLETIONS.load(Relaxed),
+            forcing_record_checks: FORCING_RECORD_CHECKS.load(Relaxed),
         }
     }
 
@@ -3795,17 +3811,13 @@ pub struct PlannedOperator {
 }
 
 /// The forcing gradient state of the plan a schedule's planned operators
-/// come from (D286), when one of them reads data.
+/// and initial condition `ic` come from (D286, D287), when one of them
+/// reads data.
 pub(crate) fn forcing_registry<T: Scalar>(
     schedule: &crate::schedule::Schedule<T>,
+    ic: Option<&InitialProducts>,
 ) -> Option<Arc<crate::forcing_adjoint::ForcingAdjointRegistry>> {
-    schedule
-        .leaves
-        .iter()
-        .flat_map(|l| l.ops.iter())
-        .filter_map(|o| o.as_any()?.downcast_ref::<PlannedOperator>())
-        .map(|o| o.rhs.timeline.adjoint.clone())
-        .find(|r| !r.records.is_empty())
+    forcing_timeline(schedule, ic).map(|tl| tl.adjoint.clone())
 }
 
 /// The initial condition's products (spec/plan.md §6.15, D287): the
@@ -3819,6 +3831,7 @@ pub struct InitialProducts {
 }
 
 impl InitialProducts {
+    pub(crate) const DOCUMENT_RHS: &'static str = "derived/initial-condition.rhs.esm";
     pub(crate) const DOCUMENT_VJP: &'static str = "derived/initial-condition.vjp.esm";
     pub(crate) const DOCUMENT_VJP_FORCING: &'static str =
         "derived/initial-condition.vjp_forcing.esm";
@@ -3914,9 +3927,13 @@ impl InitialProducts {
     }
 }
 
-/// The forcing epochs of the plan a schedule's planned operators come from.
+/// The forcing epochs of the plan a schedule's planned operators come
+/// from, or, when none of them reads data, its initial condition `ic`
+/// (D287: data that only the `ic` equations read, also with no operator
+/// at all).
 pub(crate) fn forcing_timeline<T: Scalar>(
     schedule: &crate::schedule::Schedule<T>,
+    ic: Option<&InitialProducts>,
 ) -> Option<Arc<ForcingTimeline>> {
     schedule
         .leaves
@@ -3924,6 +3941,7 @@ pub(crate) fn forcing_timeline<T: Scalar>(
         .flat_map(|l| l.ops.iter())
         .filter_map(|o| o.as_any()?.downcast_ref::<PlannedOperator>())
         .map(|o| o.rhs.timeline.clone())
+        .chain(ic.map(|ic| ic.timeline.clone()))
         .find(|tl| !tl.adjoint.records.is_empty())
 }
 
@@ -3980,6 +3998,40 @@ impl PlannedOperator {
         } else {
             HeldScope::Domain
         }
+    }
+
+    /// The first forcing product (D286) the adjoint of `method` needs that
+    /// this operator lacks, when its right-hand side reads a parameter of
+    /// the forcing gradient `wrt_forcing` (sorted): the forcing products
+    /// mirror the parameter products of [`LeafMethod::adjoint_calls`]
+    /// (`vjp_p` → `vjp_forcing`, `hess_p` → `hess_forcing`, `ft_vjp_p` →
+    /// `ft_vjp_forcing`), `in_w` whether the operator enters the leaf's
+    /// `W`.
+    pub(crate) fn missing_forcing_product(
+        &self,
+        method: &crate::leaf::LeafMethod,
+        in_w: bool,
+        wrt_forcing: &[String],
+    ) -> Option<&'static str> {
+        if !self
+            .rhs
+            .prog
+            .forcing_slot_names()
+            .iter()
+            .any(|n| wrt_forcing.binary_search_by(|w| w.as_str().cmp(n)).is_ok())
+        {
+            return None;
+        }
+        method
+            .adjoint_calls(true, self.depends_on_t, self.linear_in_u, in_w)
+            .into_iter()
+            .filter_map(|c| match c {
+                Call::VjpP => Some("vjp_forcing"),
+                Call::HessP => Some("hess_forcing"),
+                Call::FtVjpP => Some("ft_vjp_forcing"),
+                _ => None,
+            })
+            .find(|k| !self.fprod.contains_key(*k))
     }
 
     /// The first requested parameter that the compiled VJP omits, if any.
@@ -6436,20 +6488,34 @@ fn load_plan_from<T: Scalar>(
         }
         let md = ModelData::load(model_path).map_err(cfg)?;
         // Data that only an `ic` equation reads has no operator slot; the
-        // initial condition's forcing product (D287) takes its buffer at
-        // t0, so it is read as the plan declares it.
-        if let Some(outs) = plan["initial_condition"]["vjp_forcing"]["vjp"].as_object() {
-            let doc = files
-                .doc(InitialProducts::DOCUMENT_VJP_FORCING)
-                .map_err(|e| cfg(format!("{}: {e}", InitialProducts::DOCUMENT_VJP_FORCING)))?;
+        // initial condition's documents (D287) take its buffer at t0: every
+        // data-fed parameter the initial-condition document declares as
+        // data, whichever products the plan gives, so a parameter product
+        // reads the provider's values and not the declared defaults.
+        if plan.get("initial_condition").is_some_and(|v| !v.is_null()) {
+            const DOC: &str = InitialProducts::DOCUMENT_RHS;
+            let doc = files.doc(DOC).map_err(|e| cfg(format!("{DOC}: {e}")))?;
+            let declared = declared_data(&doc);
+            for name in plan["initial_condition"]["vjp_forcing"]["vjp"]
+                .as_object()
+                .into_iter()
+                .flatten()
+                .map(|(k, _)| k)
+            {
+                if !declared.contains(name) {
+                    return Err(cfg(format!(
+                        "the initial condition's forcing product names {name}, which {DOC} does not declare as data"
+                    )));
+                }
+            }
             let sizes = index_set_sizes(&doc);
-            for name in outs.keys() {
+            for name in &declared {
                 if slots.contains_key(name) {
                     continue;
                 }
                 let planned = forcing.get(name).ok_or_else(|| {
                     cfg(format!(
-                        "the initial condition's forcing product names {name}, which is not in the plan's forcing"
+                        "{DOC} declares {name} as data, which is not in the plan's forcing"
                     ))
                 })?;
                 let shape: Option<Vec<usize>> = planned
@@ -6459,8 +6525,7 @@ fn load_plan_from<T: Scalar>(
                     .collect();
                 let shape = shape.ok_or_else(|| {
                     cfg(format!(
-                        "{}: {name}'s shape {:?} names an index set the document does not declare",
-                        InitialProducts::DOCUMENT_VJP_FORCING,
+                        "{DOC}: {name}'s shape {:?} names an index set the document does not declare",
                         planned.shape
                     ))
                 })?;
@@ -7652,6 +7717,26 @@ fn register_forcing_slots(
 
 /// The sizes of a derived document's index sets (spec/plan.md §6.1: every
 /// one an interval).
+/// The flattened names of the parameters a derived document declares as
+/// data (`update.kind` `"data"`), in its models and their subsystems.
+fn declared_data(doc: &Value) -> BTreeSet<String> {
+    fn walk(prefix: &str, m: &Value, out: &mut BTreeSet<String>) {
+        for (v, d) in m["variables"].as_object().into_iter().flatten() {
+            if d["update"]["kind"].as_str() == Some("data") {
+                out.insert(format!("{prefix}.{v}"));
+            }
+        }
+        for (k, sub) in m["subsystems"].as_object().into_iter().flatten() {
+            walk(&format!("{prefix}.{k}"), sub, out);
+        }
+    }
+    let mut out = BTreeSet::new();
+    for (k, m) in doc["models"].as_object().into_iter().flatten() {
+        walk(k, m, &mut out);
+    }
+    out
+}
+
 fn index_set_sizes(doc: &Value) -> BTreeMap<String, usize> {
     doc["index_sets"]
         .as_object()
@@ -9333,18 +9418,16 @@ impl PlannedHvp {
                     out.push((d, off + e));
                 }
             } else if forcing.contains_key(c) {
-                let bx = crate::forcing_adjoint::ForcingBox::from_entry(&io["boxes"][c])
-                    .map_err(|e| refuse(name, path, format!("the box of {c}: {e}")))?;
-                if bx.as_ref().is_some_and(|b| b.len() != len) {
-                    return Err(refuse(
+                // Its layout in the buffer, checked once here (D286).
+                let full = timeline.adjoint.shapes.get(c).ok_or_else(|| {
+                    refuse(
                         name,
                         path,
-                        format!(
-                            "its output for {c} has {len} elements, not its box's {}",
-                            bx.as_ref().map_or(0, |b| b.len())
-                        ),
-                    ));
-                }
+                        format!("an output for {c}, which the plan's data does not read"),
+                    )
+                })?;
+                let bx = crate::forcing_adjoint::ForcingBox::bind(&io["boxes"][c], full, len)
+                    .map_err(|e| refuse(name, path, format!("its output for {c}: {e}")))?;
                 fout.push((c.clone(), off, len, bx));
             } else {
                 out.extend(parameter_outputs(params, c, (off, len)));

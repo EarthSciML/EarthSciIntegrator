@@ -520,22 +520,31 @@ function build_run(
             need = isempty(wrt_p) ? [:vjp_u] : [:vjp_u, :vjp_p]
             # hess_u is zero for an operator linear in u, and is not called
             # for it (operator-interface.md §3).
-            if leaf.method isa IMEXEulerMethod && leaf.method.linearized && (leaf.imex === nothing || op in leaf.imex[2].ops)
-                # The linearized step's adjoint is a one-stage Rosenbrock adjoint (D43).
+            # The linearized step's adjoint is a one-stage Rosenbrock adjoint (D43).
+            linearized = leaf.method isa IMEXEulerMethod && leaf.method.linearized && (leaf.imex === nothing || op in leaf.imex[2].ops)
+            timed = leaf.method isa RosenbrockMethod && leaf.method.uses_ft && depends_on_t(op)
+            if linearized || leaf.method isa RosenbrockMethod
                 linear_in_u(op) || push!(need, :hess_u)
                 isempty(wrt_p) || push!(need, :hess_p)
             end
-            if leaf.method isa RosenbrockMethod
-                linear_in_u(op) || push!(need, :hess_u)
-                isempty(wrt_p) || push!(need, :hess_p)
-                if leaf.method.uses_ft && depends_on_t(op)
-                    push!(need, :ft_vjp_u)
-                    isempty(wrt_p) || push!(need, :ft_vjp_p)
-                end
+            if timed
+                push!(need, :ft_vjp_u)
+                isempty(wrt_p) || push!(need, :ft_vjp_p)
             end
             for call in need
                 provides(op, call) ||
                     throw(ConfigError("operator '$(opname(op))' of leaf $(leaf.id) does not provide $call, which the adjoint needs"))
+            end
+            # D286: the forcing products mirror the parameter products for an
+            # operator that reads a parameter of the forcing gradient.
+            if !isempty(wrt_forcing)
+                fneed = ["vjp_forcing"]
+                (linearized || leaf.method isa RosenbrockMethod) && push!(fneed, "hess_forcing")
+                timed && push!(fneed, "ft_vjp_forcing")
+                k = missing_forcing_product(op, fneed, wrt_forcing)
+                k === nothing || throw(
+                    ConfigError("operator '$(opname(op))' of leaf $(leaf.id) reads a parameter of the forcing gradient and does not provide $k, which the adjoint needs")
+                )
             end
             if !isempty(wrt_p)
                 missing = missing_parameter_column(op, wrt_p)

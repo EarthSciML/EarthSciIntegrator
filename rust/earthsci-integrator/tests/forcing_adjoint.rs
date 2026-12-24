@@ -318,6 +318,78 @@ fn switching_surfaces_take_shifted_forcing_products() {
     }
 }
 
+/// data_decay (`u' = -s F u`, linear in the state) on a linearized
+/// implicit step (spec/adjoint.md §4.2 with one stage, D166, D43): its
+/// reverse step takes the operator's second-order products, the forcing
+/// one too, and with a parameter in `wrt`, `hess_p`. Each case is planned
+/// by the Rust planner, run and differentiated; the plan has the forcing
+/// Hessian and every record's gradient lowers `J`.
+#[test]
+fn linearized_implicit_steps_take_second_order_forcing_products() {
+    let work = Path::new(env!("CARGO_TARGET_TMPDIR")).join("forcing_adjoint_linearized");
+    std::fs::create_dir_all(&work).unwrap();
+    let toys = repo()
+        .join("tests/conformance/toys")
+        .canonicalize()
+        .unwrap();
+    let mut doc: Value =
+        serde_json::from_str(&std::fs::read_to_string(toys.join("data_decay.esm")).unwrap())
+            .unwrap();
+    for src in doc["data_sources"].as_object_mut().unwrap().values_mut() {
+        let u = src["source"]["url_template"].as_str().unwrap();
+        src["source"]["url_template"] = Value::from(toys.join(u).to_string_lossy().to_string());
+    }
+    let model = work.join("data_decay.esm");
+    std::fs::write(&model, doc.to_string()).unwrap();
+    let wrts = [
+        serde_json::json!(["u0", "forcing:Decay.*"]),
+        serde_json::json!(["forcing:Decay.F_k"]),
+        serde_json::json!(["u0", "params:Decay.dtrec", "forcing:Decay.*"]),
+    ];
+    for alg in ["BackwardEuler", "IMEXEuler"] {
+        for (k, wrt) in wrts.iter().enumerate() {
+            let mut schedule = serde_json::json!({"leaf": "decay", "alg": alg, "dt": 900,
+                "implicit_solve": "linearized", "control": {"dt_scope": "global"}});
+            if alg == "IMEXEuler" {
+                schedule["imex"] = serde_json::json!({"implicit": ["decay"]});
+            }
+            let rc = serde_json::json!({
+                "esm_integrator": "0.1.0", "model": model.to_string_lossy(),
+                "operators": {"decay": {"select": {"components": "Decay"}}},
+                "schedule": schedule,
+                "step": {"dt": 3600, "hit": ["forcing_refresh", "output"]},
+                "adjoint": {"functional": {"sum": "Decay.u", "over": "final"}, "wrt": wrt},
+            });
+            let case = format!("{alg}.{k}");
+            let (_, g, _, pj) = plan_run(
+                &work,
+                "linearized",
+                &case,
+                rc,
+                model.clone(),
+                (81000.0, 91800.0),
+                None,
+                |_, p| p,
+            );
+            assert!(
+                pj["operators"]["decay"]["hess_forcing"].is_object(),
+                "{case}"
+            );
+            let recs = &g.forcing["Decay.F_k"];
+            let times: Vec<f64> = recs.iter().map(|r| r.0).collect();
+            assert_eq!(
+                times,
+                [79200.0, 82800.0, 86400.0, 90000.0, 93600.0],
+                "{case}"
+            );
+            assert!(
+                recs.iter().all(|r| r.1.iter().all(|&x| x < 0.0)),
+                "{case}: {recs:?}"
+            );
+        }
+    }
+}
+
 /// Data that only an `ic` equation reads (D287): the initial_condition
 /// fixture with the right-hand side's `s` replaced by 1, so only
 /// `ic(u) = c s + g + 1e4 F_k[1]` reads `s`. `forcing:` in `wrt` takes it,
@@ -388,6 +460,112 @@ fn data_only_the_initial_condition_reads() {
         );
     }
     write_compare(&work, "initial_condition.ic_only", &compare_doc(&spec, &g));
+    // The same run with respect to c alone: no forcing product reads s, and
+    // ∂u0/∂c is still s as the provider gives it, (1, 1.25, 1.5), not its
+    // declared default 1.
+    let mut rc: Value =
+        serde_json::from_str(&std::fs::read_to_string(fx.join("auto.run.json")).unwrap()).unwrap();
+    let model = work.join("model.esm");
+    rc["model"] = Value::from(model.to_string_lossy().to_string());
+    rc["adjoint"]["wrt"] = serde_json::json!(["u0", "params:Decay.c"]);
+    let (spec2, g2, _, _) = plan_run(
+        &work,
+        "initial_condition",
+        "ic_only_params",
+        rc,
+        model,
+        (81000.0, 91800.0),
+        None,
+        |_, p| p,
+    );
+    assert_eq!(spec2.u0(), spec.u0());
+    assert_eq!(g2.functional, g.functional);
+    assert_eq!(g2.u0, g.u0);
+    let ic = spec
+        .problem
+        .param_names
+        .iter()
+        .position(|x| x == "Decay.c")
+        .unwrap();
+    let want: f64 = [1.0, 1.25, 1.5].iter().zip(&g.u0).map(|(s, u)| s * u).sum();
+    assert!(
+        (g2.p[ic] - want).abs() <= 1e-14 * want.abs(),
+        "{} against {want}",
+        g2.p[ic]
+    );
+    assert!((g2.p[ic] - g.p[ic]).abs() <= 1e-14 * want.abs());
+}
+
+/// The planner fixture `initial_data` (D226, D287): no operator, and
+/// `ic(u[i]) = c s[i] g[i]` with `s` fed by data (1, 1.25, 1.5; default
+/// 1), `c` = 2, `g` = 0.5. `J = Σ u(t_f) = Σ c s g`, so `∂J/∂c = Σ s g =
+/// 1.875`, `∂J/∂g = c s` and `∂J/∂s = c g`, each with the provider's `s`,
+/// whichever of them `wrt` names. The gradients are written for the
+/// comparison with Julia's.
+#[test]
+fn initial_data_without_operators() {
+    let work = Path::new(env!("CARGO_TARGET_TMPDIR")).join("forcing_adjoint_initial_data");
+    std::fs::create_dir_all(&work).unwrap();
+    let (s, c, gv) = ([1.0, 1.25, 1.5], 2.0, 0.5);
+    let close = |a: f64, b: f64| (a - b).abs() <= 1e-15 * b.abs().max(1.0);
+    for case in ["all", "params_only", "fields_only"] {
+        let (spec, g, _, _) =
+            fixture_run(&work, "initial_data", case, (0.0, 3600.0), None, |_, p| p);
+        let u0 = spec.u0();
+        assert_eq!(u0.len(), 3, "{case}");
+        for (x, si) in u0.iter().zip(&s) {
+            assert!(close(*x, c * si * gv), "{case}: u0 {u0:?}");
+        }
+        let want_j: f64 = s.iter().map(|x| c * x * gv).sum();
+        assert!(close(g.functional, want_j), "{case}: J {}", g.functional);
+        let at = |n: &str| {
+            spec.problem
+                .param_names
+                .iter()
+                .position(|x| x == n)
+                .unwrap()
+        };
+        let names: Vec<String> = serde_json::from_str::<Value>(
+            &std::fs::read_to_string(
+                repo()
+                    .join("tests/conformance/plans/fixtures/initial_data")
+                    .join(format!("{case}.run.json")),
+            )
+            .unwrap(),
+        )
+        .unwrap()["adjoint"]["wrt"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x.as_str().unwrap().to_string())
+            .collect();
+        if names.iter().any(|x| x == "params:Store.c") {
+            let want: f64 = s.iter().map(|x| x * gv).sum();
+            assert!(
+                close(g.p[at("Store.c")], want),
+                "{case}: {}",
+                g.p[at("Store.c")]
+            );
+        }
+        if names.iter().any(|x| x == "fields:Store.g") {
+            for (i, si) in s.iter().enumerate() {
+                let got = g.p[at(&format!("Store.g[{}]", i + 1))];
+                assert!(close(got, c * si), "{case}: g[{}] {got}", i + 1);
+            }
+        }
+        if names.iter().any(|x| x == "forcing:Store.s") {
+            let recs = &g.forcing["Store.s"];
+            assert_eq!(recs.len(), 1, "{case}");
+            for &x in &recs[0].1 {
+                assert!(close(x, c * gv), "{case}: {recs:?}");
+            }
+        }
+        write_compare(
+            &work,
+            &format!("initial_data.{case}"),
+            &compare_doc(&spec, &g),
+        );
+    }
 }
 
 /// The stores of `adjoint.output` hold the in-memory gradients bit for bit,

@@ -1298,18 +1298,32 @@ function rosenbrock_time_operators(ctx, schedule)
 end
 
 """
-The operators that a Rosenbrock leaf (or `coupled` node) of the resolved
-schedule advances, each with the largest stage count of those methods.
+The operators whose reverse step takes second-order products (spec/plan.md
+§6.6): those a Rosenbrock leaf (or `coupled` node) of the resolved schedule
+advances, with the method's stage count, and those a linearized implicit
+step advances, one stage (spec/adjoint.md §4.5: a `BackwardEuler` node with
+`implicit_solve: "linearized"`, every operator; an `IMEXEuler` node with it,
+the operators of its implicit part). Each has the largest count.
 """
-function rosenbrock_stages(ctx, schedule)
+function second_order_stages(ctx, schedule)
     out = Dict{String, Int}()
     function walk(n)
         for k in ("leaf", "coupled")
             haskey(n, k) || continue
-            tab = TABLEAUS[n["alg"]]
-            tab.family === :rosenbrock || continue
-            for o in _as_list(n[k])
-                out[String(o)] = max(get(out, String(o), 0), tab.stages)
+            alg = n["alg"]
+            tab = TABLEAUS[alg]
+            linearized = get(n, "implicit_solve", "converged") == "linearized"
+            ops, stages = if tab.family === :rosenbrock
+                _as_list(n[k]), tab.stages
+            elseif alg == "BackwardEuler" && linearized
+                _as_list(n[k]), 1
+            elseif alg == "IMEXEuler" && linearized
+                _as_list(n["imex"]["implicit"]), 1
+            else
+                continue
+            end
+            for o in ops
+                out[String(o)] = max(get(out, String(o), 0), stages)
             end
         end
         for k in ("sequence", "strang"), c in get(n, k, Any[])
@@ -1329,7 +1343,7 @@ function derived_and_validation(b::DiffBackend, ctx, schedule = nothing; validat
     m = ctx.model
     names = sort!(collect(keys(ctx.ops)))
     timed = schedule === nothing ? Set{String}() : rosenbrock_time_operators(ctx, schedule)
-    rstages = schedule === nothing ? Dict{String, Int}() : rosenbrock_stages(ctx, schedule)
+    rstages = schedule === nothing ? Dict{String, Int}() : second_order_stages(ctx, schedule)
     # Frozen tendencies and split operators evaluated explicitly need no Jacobian.
     rhs_only = Set{String}()
     # §6.2: an operator only implicit split fast stages differentiate, with

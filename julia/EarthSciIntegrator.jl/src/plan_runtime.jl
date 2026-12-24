@@ -3122,13 +3122,24 @@ function plan_problem(
         end
         state_doc === nothing || check_slots("state", state_doc, true)
         # Data that only an `ic` equation reads has no operator slot; the
-        # initial condition's forcing product (D287) takes its buffer at t0.
-        ic_forcing = get(get(get(plan, "initial_condition", Dict()), "vjp_forcing", Dict()), "vjp", Dict())
-        for name in keys(ic_forcing)
-            haskey(shapes, name) || throw(
-                ConfigError("the initial condition's forcing product names $name, which is not in the plan's forcing")
-            )
-            push!(readers, String(name))
+        # initial condition's documents (D287) take its buffer at t0: every
+        # data-fed parameter the initial-condition document declares as
+        # data, whichever products the plan gives, so a parameter product
+        # reads the provider's values and not the declared defaults.
+        if haskey(plan, "initial_condition")
+            _, _, icbytes = checked_rel(INITIAL_CONDITION_DOCUMENT, "the initial condition")
+            ic_forcing = sort!(collect(declared_data(JSON.parse(String(icbytes)))))
+            for name in get(get(plan["initial_condition"], "vjp_forcing", Dict()), "vjp", Dict()) |> keys
+                name in ic_forcing || throw(
+                    ConfigError("the initial condition's forcing product names $name, which $INITIAL_CONDITION_DOCUMENT does not declare as data")
+                )
+            end
+            for name in ic_forcing
+                haskey(shapes, name) || throw(
+                    ConfigError("$INITIAL_CONDITION_DOCUMENT declares $name as data, which is not in the plan's forcing")
+                )
+                push!(readers, name)
+            end
         end
         root = cache_root === nothing ? joinpath(dir, "data-cache") : String(cache_root)
         F = forcing_runtime(mfile, plan, tspan, sort!(collect(readers)); cache_root = root, url_overrides, flat = mflat)
@@ -3211,7 +3222,7 @@ function plan_problem(
                 end
                 forcing = kind in values(FORCING_KINDS)
                 P = kind == "vjp" ? param_product(n, kind, entry, L, pnames, (_, _) -> raw) :
-                    forcing ? forcing_product(n, kind, entry, L, pnames, (_, _) -> raw) :
+                    forcing ? forcing_product(n, kind, entry, L, pnames, (_, _) -> raw, F) :
                     hvp_product(n, kind, entry, L, pnames, (_, _) -> raw)
                 shifts = NTuple{3, Int}[
                     (first_slot(P.doc, cell1(shift_name(k), s)), length(pnames) + sites[k][2], site_cells(s)) for (k, s) in mine
@@ -3337,7 +3348,7 @@ function plan_problem(
         )
         # D286: its forcing products.
         fp = Dict{String, Any}(
-            k => forcing_product(n, k, entry, L, pnames, doc) for k in values(FORCING_KINDS) if haskey(entry, k)
+            k => forcing_product(n, k, entry, L, pnames, doc, F) for k in values(FORCING_KINDS) if haskey(entry, k)
         )
         op = planned_operator(
             n, entry, L, r, j, tdoc, sw; nparams = length(pnames),

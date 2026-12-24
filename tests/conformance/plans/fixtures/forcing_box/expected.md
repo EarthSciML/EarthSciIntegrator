@@ -13,3 +13,11 @@ One `Tsit5` leaf advances operators `a`, `b` and `c` (a single leaf, since `A` r
 ## rosenbrock
 
 As `tsit5` with the leaf advanced by `Rosenbrock23`: each operator also gets `<op>.hess_forcing.esm` and, since its right-hand side reads `t` through `Met.w`, `<op>.ft_vjp_forcing.esm`, each with the box of its `vjp_forcing` (`_hvp_Met_F` over `_hvp_Met_F_d2` for `a` and `b`; the whole grid for `c`).
+
+## backward_euler_linearized
+
+As `tsit5` with the leaf advanced by `BackwardEuler` with `implicit_solve: "linearized"` and `dt` 900: the linearized step's reverse step is spec/adjoint.md §4.2 with one stage, so each operator also gets `<op>.hess_forcing.esm` with one stage pair (`mu` `[{…_mu1_…}]`, `w` `[{…_w1_…}]`) and the box of its `vjp_forcing`, though each right-hand side is linear in the state (spec/plan.md §6.6). There is no `ft_vjp_forcing` (nor `ft_vjp_u`): that step takes no time derivative. The right-hand sides read no parameter of `wrt` and are linear in the state, so there is no `hess_p` or `hess_u`.
+
+## imex_linearized
+
+As `tsit5` with the leaf advanced by `IMEXEuler`, `imex` `{"implicit": ["a", "b"]}`, `implicit_solve: "linearized"` and `dt` 900: `a` and `b`, in the implicit part, get `hess_forcing` as in `backward_euler_linearized`; `c`, in the explicit part, gets none.

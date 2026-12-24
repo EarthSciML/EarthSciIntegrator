@@ -58,11 +58,18 @@ struct Ran {
     spec: RunSpec<f64>,
     g: earthsci_integrator::adjoint::Gradient,
     plan: Value,
+    /// The work counted while the gradient was taken.
+    work: earthsci_integrator::planned::field_work::Counts,
 }
 
 /// Plans `rc` on `model` into `work/<tag>`, loads it with its data, runs it
 /// forward and takes its gradient.
-fn run(work: &Path, tag: &str, model: &Value, mut rc: Value) -> Ran {
+fn run(work: &Path, tag: &str, model: &Value, rc: Value) -> Ran {
+    run_over(work, tag, model, rc, TSPAN)
+}
+
+/// [`run`] over `tspan`.
+fn run_over(work: &Path, tag: &str, model: &Value, mut rc: Value, tspan: (f64, f64)) -> Ran {
     let dir = work.join(tag);
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -73,7 +80,7 @@ fn run(work: &Path, tag: &str, model: &Value, mut rc: Value) -> Ran {
     std::fs::write(&rcpath, rc.to_string()).unwrap();
     let pdir = dir.join("plan");
     let opts = Options {
-        time: Some(json!({"start": TSPAN.0, "end": TSPAN.1})),
+        time: Some(json!({"start": tspan.0, "end": tspan.1})),
         ..Options::default()
     };
     plan(&rcpath, &opts, &AstDiffBands)
@@ -95,7 +102,7 @@ fn run(work: &Path, tag: &str, model: &Value, mut rc: Value) -> Ran {
     let spec = RunSpec::<f64>::with_problem_and_tstops(
         lp.problem,
         &rcrun,
-        TSPAN,
+        tspan,
         None,
         lp.timeline.refresh_times(),
     )
@@ -105,10 +112,17 @@ fn run(work: &Path, tag: &str, model: &Value, mut rc: Value) -> Ran {
     let fw = spec
         .forward(&u0, &p)
         .unwrap_or_else(|e| panic!("{tag}: forward: {e}"));
+    let before = counts();
     let g = spec
         .gradient(&fw, &p)
         .unwrap_or_else(|e| panic!("{tag}: gradient: {e}"));
-    Ran { spec, g, plan: pj }
+    let work = counts().since(before);
+    Ran {
+        spec,
+        g,
+        plan: pj,
+        work,
+    }
 }
 
 fn write_compare(work: &Path, name: &str, r: &Ran) {
@@ -220,4 +234,63 @@ fn work_per_call_does_not_grow_with_the_grid() {
     }
     set_enabled(false);
     assert_eq!(seen[0], seen[1]);
+}
+
+/// A forcing output's box is checked and laid out once, when its product
+/// is bound (spec/plan.md §6.6): the reverse pass adds outputs into the
+/// records without checking a box again.
+#[test]
+fn boxes_are_checked_when_bound() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let work = Path::new(env!("CARGO_TARGET_TMPDIR")).join("forcing_box_bound");
+    std::fs::create_dir_all(&work).unwrap();
+    set_enabled(true);
+    let r = run(&work, "tsit5", &model(), rc("tsit5"));
+    set_enabled(false);
+    assert!(r.work.forcing_outputs > 0, "{:?}", r.work);
+    assert_eq!(r.work.forcing_box_checks, 0, "{:?}", r.work);
+}
+
+/// The records complete as the reverse pass passes their earliest epoch
+/// (spec/adjoint.md §6.3): over 46 hours of data_decay, 47 records, each
+/// record is compared with the pass's time once when it completes and
+/// each completion compares at most one record that is not yet complete,
+/// so the comparisons are at most the records plus the completions, not
+/// the unfinished records at every completion.
+#[test]
+fn records_complete_without_rescanning() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let work = Path::new(env!("CARGO_TARGET_TMPDIR")).join("forcing_complete");
+    std::fs::create_dir_all(&work).unwrap();
+    let toys = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/conformance/toys")
+        .canonicalize()
+        .unwrap();
+    let mut doc: Value =
+        serde_json::from_str(&std::fs::read_to_string(toys.join("data_decay.esm")).unwrap())
+            .unwrap();
+    for src in doc["data_sources"].as_object_mut().unwrap().values_mut() {
+        let u = src["source"]["url_template"].as_str().unwrap();
+        src["source"]["url_template"] = Value::from(toys.join(u).to_string_lossy().to_string());
+    }
+    let rc = json!({
+        "esm_integrator": "0.1.0", "model": "model.esm",
+        "operators": {"decay": {"select": {"components": "Decay"}}},
+        "schedule": {"leaf": "decay", "alg": "Tsit5",
+            "control": {"reltol": 1e-8, "abstol": 1e-12, "dt_scope": "global"}},
+        "step": {"dt": 3600, "hit": ["forcing_refresh", "output"]},
+        "adjoint": {"functional": {"sum": "Decay.u", "over": "final"},
+            "wrt": ["forcing:Decay.F_k"]},
+    });
+    set_enabled(true);
+    let r = run_over(&work, "long", &doc, rc, (3600.0, 165600.0));
+    set_enabled(false);
+    let records = r.g.forcing["Decay.F_k"].len() as u64;
+    assert_eq!(records, 47);
+    assert!(r.work.forcing_completions >= 46, "{:?}", r.work);
+    assert!(
+        r.work.forcing_record_checks <= records + r.work.forcing_completions,
+        "{:?}",
+        r.work
+    );
 }

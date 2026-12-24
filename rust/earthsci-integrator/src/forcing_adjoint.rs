@@ -158,6 +158,17 @@ impl ForcingAdjointRegistry {
                 }
             }
         }
+        // The order in which the reverse pass completes them: by the start
+        // of the earliest epoch that holds each, then by time, consumed
+        // from the end.
+        let pending = first
+            .iter()
+            .map(|(n, f)| {
+                let mut v: Vec<(f64, Key)> = f.iter().map(|(&a, &b)| (b, a)).collect();
+                v.sort_by(|x, y| x.0.total_cmp(&y.0).then(x.1.cmp(&y.1)));
+                (n.clone(), v)
+            })
+            .collect();
         let a = ForcingAdjoint {
             names: names.to_vec(),
             records: names.iter().map(|n| (n.clone(), self.records[n])).collect(),
@@ -169,6 +180,7 @@ impl ForcingAdjointRegistry {
             state: Mutex::new(State {
                 acc: BTreeMap::new(),
                 first,
+                pending,
                 done: names.iter().map(|n| (n.clone(), Vec::new())).collect(),
                 error: None,
                 sink: None,
@@ -205,19 +217,94 @@ impl Drop for ForcingAdjointGuard {
     }
 }
 
+/// A box's 0-based offset and its extent along each dimension.
+type OffsetShape = (Vec<usize>, Vec<usize>);
+
 /// A forcing product output's box in its parameter's buffer (spec/plan.md
 /// §6.6, D286): the 0-based offset and the extent along each dimension of
 /// the declared shape, record axis included.
+/// Checked against the buffer's declared shape when its product is bound
+/// ([`ForcingBox::bind`]), with the buffer element of each of the box's
+/// elements, so a call adds its output without checking the box again.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ForcingBox {
     pub(crate) offset: Vec<usize>,
     pub(crate) shape: Vec<usize>,
+    /// The buffer element (0-based, column-major over the declared shape)
+    /// of each of the box's elements, in the output's order.
+    elems: Vec<usize>,
 }
 
 impl ForcingBox {
-    /// The box of a plan entry's `boxes` member, `None` when the entry has
-    /// none (the output is over the whole buffer).
-    pub(crate) fn from_entry(v: &Value) -> Result<Option<ForcingBox>, String> {
+    /// The output layout of a product's output of `len` elements for a
+    /// parameter whose buffer has the declared shape `full` (record axis
+    /// included): the box of the plan entry's `boxes` member `v`, checked
+    /// to lie inside the buffer and to have `len` elements; `None` for the
+    /// whole buffer (no box, or a box that is the whole buffer), checked to
+    /// have `len` elements.
+    pub(crate) fn bind(
+        v: &Value,
+        full: &[usize],
+        len: usize,
+    ) -> Result<Option<ForcingBox>, String> {
+        crate::planned::field_work::count(&crate::planned::field_work::FORCING_BOX_CHECKS);
+        let total: usize = full.iter().product();
+        let Some((offset, shape)) = Self::from_entry(v)? else {
+            if len != total {
+                return Err(format!("{len} elements, not its buffer's {total}"));
+            }
+            return Ok(None);
+        };
+        if shape.len() != full.len()
+            || offset
+                .iter()
+                .zip(&shape)
+                .zip(full)
+                .any(|((o, n), f)| o + n > *f)
+        {
+            return Err(format!(
+                "its box (offset {offset:?}, shape {shape:?}) is not inside its buffer's shape {full:?}"
+            ));
+        }
+        let n: usize = shape.iter().product();
+        if len != n {
+            return Err(format!("{len} elements, not its box's {n}"));
+        }
+        if offset.iter().all(|&o| o == 0) && shape == full {
+            return Ok(None);
+        }
+        let mut stride = vec![1usize; full.len()];
+        for d in 1..full.len() {
+            stride[d] = stride[d - 1] * full[d - 1];
+        }
+        // Walk the box column-major, its first dimension innermost.
+        let mut e: usize = offset.iter().zip(&stride).map(|(o, s)| o * s).sum();
+        let mut i = vec![0usize; full.len()];
+        let mut elems = Vec::with_capacity(n);
+        for _ in 0..n {
+            elems.push(e);
+            let mut d = 0;
+            while d < i.len() {
+                i[d] += 1;
+                e += stride[d];
+                if i[d] < shape[d] {
+                    break;
+                }
+                e -= stride[d] * shape[d];
+                i[d] = 0;
+                d += 1;
+            }
+        }
+        Ok(Some(ForcingBox {
+            offset,
+            shape,
+            elems,
+        }))
+    }
+
+    /// The offset and shape of a plan entry's `boxes` member, `None` when
+    /// the entry has none (the output is over the whole buffer).
+    fn from_entry(v: &Value) -> Result<Option<OffsetShape>, String> {
         if v.is_null() {
             return Ok(None);
         }
@@ -236,12 +323,12 @@ impl ForcingBox {
         if offset.len() != shape.len() {
             return Err("offset and shape of different lengths".into());
         }
-        Ok(Some(ForcingBox { offset, shape }))
+        Ok(Some((offset, shape)))
     }
 
     /// Its number of elements.
     pub(crate) fn len(&self) -> usize {
-        self.shape.iter().product()
+        self.elems.len()
     }
 }
 
@@ -261,6 +348,10 @@ struct State {
     /// Per parameter, the records not yet complete, each with the start of
     /// the earliest epoch that holds it.
     first: BTreeMap<String, BTreeMap<Key, f64>>,
+    /// Per parameter, the same records as `(earliest epoch start, time)`,
+    /// ascending: the reverse pass completes them from the end, so a
+    /// completion looks at the records it completes and at most one more.
+    pending: BTreeMap<String, Vec<(f64, Key)>>,
     /// Per parameter, the records completed and not yet written.
     done: BTreeMap<String, Vec<(f64, Vec<f64>)>>,
     /// The first error of a call (an operator's product failed).
@@ -284,9 +375,9 @@ impl ForcingAdjoint {
     /// Adds the slot cotangent `du` of parameter `name` of a call that took
     /// epoch `k`'s buffer into that epoch's records
     /// (spec/operator-interface.md §8.4.6): `du` is the output over `bx`, a
-    /// box of the buffer (record axis included, spec/plan.md §6.6), or
-    /// over the whole buffer when `bx` is `None`. The buffer's elements
-    /// outside the box are not touched.
+    /// box of the buffer (record axis included, spec/plan.md §6.6) checked
+    /// when its product was bound, or over the whole buffer when `bx` is
+    /// `None`. The buffer's elements outside the box are not touched.
     pub(crate) fn add(
         &self,
         name: &str,
@@ -295,77 +386,30 @@ impl ForcingAdjoint {
         bx: Option<&ForcingBox>,
     ) -> Result<(), String> {
         let r = self.records[name];
-        let full = &self.shapes[name];
-        let total: usize = full.iter().product();
-        let m = total / r;
-        // The buffer element (column-major over the declared shape) of each
-        // of `du`'s elements.
-        let whole = bx.is_none_or(|b| b.offset.iter().all(|&o| o == 0) && &b.shape == full);
-        if whole {
-            if du.len() != total {
-                return Err(format!("{} elements, not its buffer's {total}", du.len()));
-            }
-        } else {
-            let b = bx.expect("a box");
-            if b.shape.len() != full.len()
-                || b.offset
-                    .iter()
-                    .zip(&b.shape)
-                    .zip(full)
-                    .any(|((o, n), f)| o + n > *f)
-            {
-                return Err(format!(
-                    "its box (offset {:?}, shape {:?}) is not inside its buffer's shape {full:?}",
-                    b.offset, b.shape
-                ));
-            }
-            if du.len() != b.len() {
-                return Err(format!("{} elements, not its box's {}", du.len(), b.len()));
-            }
+        let m = self.buffer_len(name) / r;
+        let want = bx.map_or(m * r, ForcingBox::len);
+        if du.len() != want {
+            return Err(format!("{} elements, not its layout's {want}", du.len()));
         }
         crate::planned::field_work::add(&crate::planned::field_work::FORCING_OUTPUTS, 1);
         crate::planned::field_work::add(&crate::planned::field_work::FORCING_ELEMENTS, du.len());
         let ts = &self.anchors[name][k];
         let mut st = self.state.lock().expect("forcing adjoint");
         let accs = st.acc.entry(name.to_string()).or_default();
-        if whole {
-            for (j, &a) in ts.iter().enumerate() {
-                let acc = accs.entry(Key(a)).or_insert_with(|| vec![0.0; m]);
-                for (s, x) in acc.iter_mut().enumerate() {
-                    *x += du[s * r + j];
-                }
-            }
-            return Ok(());
-        }
-        let b = bx.expect("a box");
-        let mut stride = vec![1usize; full.len()];
-        for d in 1..full.len() {
-            stride[d] = stride[d - 1] * full[d - 1];
-        }
-        let base: usize = b.offset.iter().zip(&stride).map(|(o, s)| o * s).sum();
         for (j, &a) in ts.iter().enumerate() {
             let acc = accs.entry(Key(a)).or_insert_with(|| vec![0.0; m]);
-            // Walk the box column-major, its first dimension innermost.
-            let mut i = vec![0usize; full.len()];
-            let mut e = base;
-            for &x in du {
-                if e % r == j {
-                    acc[e / r] += x;
+            match bx {
+                None => {
+                    for (s, x) in acc.iter_mut().enumerate() {
+                        *x += du[s * r + j];
+                    }
                 }
-                // Next box position.
-                let mut d = 0;
-                loop {
-                    if d == i.len() {
-                        break;
+                Some(b) => {
+                    for (&x, &e) in du.iter().zip(&b.elems) {
+                        if e % r == j {
+                            acc[e / r] += x;
+                        }
                     }
-                    i[d] += 1;
-                    e += stride[d];
-                    if i[d] < b.shape[d] {
-                        break;
-                    }
-                    e -= stride[d] * b.shape[d];
-                    i[d] = 0;
-                    d += 1;
                 }
             }
         }
@@ -391,15 +435,24 @@ impl ForcingAdjoint {
             return Err(Error::Run(format!("forcing gradient: {e}")));
         }
         let st = &mut *st;
+        crate::planned::field_work::count(&crate::planned::field_work::FORCING_COMPLETIONS);
         for n in &self.names {
             let m = self.buffer_len(n) / self.records[n];
             let f = st.first.get_mut(n).expect("a matched parameter");
-            let ready: Vec<Key> = f
-                .iter()
-                .filter(|(_, &b)| t == f64::NEG_INFINITY || b > t)
-                .map(|(&a, _)| a)
-                .rev()
-                .collect();
+            let q = st.pending.get_mut(n).expect("a matched parameter");
+            let mut ready: Vec<Key> = Vec::new();
+            while let Some(&(b, a)) = q.last() {
+                crate::planned::field_work::count(
+                    &crate::planned::field_work::FORCING_RECORD_CHECKS,
+                );
+                if !(t == f64::NEG_INFINITY || b > t) {
+                    break;
+                }
+                q.pop();
+                ready.push(a);
+            }
+            // Each parameter's in descending time.
+            ready.sort_by(|x, y| y.cmp(x));
             for a in ready {
                 f.remove(&a);
                 let v = st

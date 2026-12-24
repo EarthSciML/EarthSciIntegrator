@@ -6705,6 +6705,25 @@ impl<T: Scalar> RunSpec<T> {
                     }
                 }
             }
+            if !wrt_forcing.is_empty() {
+                for leaf in &schedule.leaves {
+                    for (k, op) in leaf.ops.iter().enumerate() {
+                        let in_w = leaf.imex_implicit.get(k).copied().unwrap_or(true);
+                        let missing = op
+                            .as_any()
+                            .and_then(|op| op.downcast_ref::<crate::planned::PlannedOperator>())
+                            .and_then(|op| {
+                                op.missing_forcing_product(&leaf.method, in_w, &wrt_forcing)
+                            });
+                        if let Some(kind) = missing {
+                            return Err(Error::Config(format!(
+                                "leaf {}: operator {} reads a parameter of the forcing gradient and does not provide {kind}, which the adjoint needs",
+                                leaf.id, op.name()
+                            )));
+                        }
+                    }
+                }
+            }
             let f = &adj.functional;
             let (name, mean) = match (&f.sum, &f.mean) {
                 (Some(s), None) => (s, false),
