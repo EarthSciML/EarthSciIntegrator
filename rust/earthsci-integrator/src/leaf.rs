@@ -3987,8 +3987,8 @@ mod tests {
         let _scope = JacReuseScope::enter::<f64>(0.0, JacobianReuse::Trial, Rc::default());
         let jac = MatrixStorage::zeros(Structure::Dense, 1);
         save_trial_jacobian("leaf", &[1.0], 0.0, &[], vec![], &jac);
-        assert!(trial_jacobian("leaf", &[1.0], 0.0, &[], |_| true).is_none());
-        // Nor does one kept by other means: put it there directly.
+        assert!(with_trial::<f64, _>(|c| c.leaves.is_empty()).unwrap());
+        // Check lookup independently by inserting an entry directly.
         let at = JacAt {
             u: vec![],
             t: 0.0f64.to_bits(),
