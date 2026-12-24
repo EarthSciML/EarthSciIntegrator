@@ -243,7 +243,11 @@ fn quarter_probe_keeps_the_trial_jacobian() {
     rc["schedule"]["sequence"][0]["subcycle"]["sequence"][0]["bind_dt"] = json!({"Box.h": "leaf"});
     rc["schedule"]["sequence"][0]["tolerance"]["reuse_jacobian"] = json!("trial");
     let (formed, _) = jacobian_reuse_stats();
+    let (located, _, _) = locate_stats();
     let (out, spec) = run_model("trial_quarter_probe", &rc, &model);
+    // One per cell: without the probe the jump rejects trial after trial
+    // and 71 are located.
+    assert_eq!(locate_stats().0 - located, 2);
     let substeps: usize = out
         .tape
         .records

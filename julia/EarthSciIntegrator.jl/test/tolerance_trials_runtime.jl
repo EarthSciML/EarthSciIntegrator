@@ -826,7 +826,11 @@ end
     sub["subcycle"]["sequence"][1]["bind_dt"] = Dict("Box.h" => "leaf")
     sub["tolerance"]["reuse_jacobian"] = "trial"
     formed = TT.JAC_REUSE_STATS[1][]
+    located = TT.locate_stats()[1]
     run, pp, _ = _tt_run(rc, model)
+    # One per cell: without the probe the jump rejects trial after trial and
+    # 71 are located.
+    @test TT.locate_stats()[1] - located == 2
     @test _tt_values(run, pp, "Box.z") == [0.0, 0.0]
     @test TT.JAC_REUSE_STATS[1][] - formed == _tt_substeps(run) ÷ 2
 end
