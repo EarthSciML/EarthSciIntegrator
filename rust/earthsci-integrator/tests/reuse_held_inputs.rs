@@ -211,14 +211,13 @@ fn a_kept_jacobian_serves_only_the_held_inputs_it_was_formed_with() {
     let by_level = || json!({"op": "*", "args": ["h", {"op": "index", "args": ["w", "l"]}]});
     for (case, reuses) in [("two levels, other", true), ("two levels, read", false)] {
         let (without, _) = run(case, by_level(), false, 1);
-        for threads in [1, 4] {
-            let (with, (formed, reused)) = run(case, by_level(), true, threads);
-            println!("{case}, {threads} threads: {formed} formed, {reused} reused");
-            assert_eq!(with, without, "{case}");
-            assert!(
-                formed > 0 && (reused > 0) == reuses,
-                "{case}: {formed} formed, {reused} reused"
-            );
-        }
+        let (with, counts) = run(case, by_level(), true, 1);
+        println!("{case}: {counts:?}");
+        assert_eq!(with, without, "{case}");
+        assert!(
+            counts.0 > 0 && (counts.1 > 0) == reuses,
+            "{case}: {counts:?}"
+        );
+        assert_eq!(run(case, by_level(), true, 4), (with, counts), "{case}");
     }
 }
