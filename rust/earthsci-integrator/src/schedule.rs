@@ -471,6 +471,19 @@ pub struct SequenceIncrements {
     read: Vec<Vec<(usize, usize, usize)>>,
 }
 
+/// Trial reuse keeps a scope but never compares evaluation points.
+fn group_varies(
+    mode: crate::leaf::JacobianReuse,
+    point_key: impl FnOnce() -> crate::leaf::GroupVaries,
+) -> Option<Rc<crate::leaf::GroupVaries>> {
+    use crate::leaf::JacobianReuse;
+    match mode {
+        JacobianReuse::Off => None,
+        JacobianReuse::Start => Some(Rc::new(point_key())),
+        JacobianReuse::Trial => Some(Rc::default()),
+    }
+}
+
 /// The parameters the sequences in `node` set to an increment, ascending.
 fn increment_params(node: &SNode) -> Vec<usize> {
     fn walk(node: &SNode, out: &mut Vec<usize>) {
@@ -4564,14 +4577,12 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         // D289: what a kept Jacobian's key holds of the state and the
         // parameters. A child that may write anywhere may change them all.
         let reuse_mode = tol.jacobian_reuse_mode();
-        let varies = tol.reuse_jacobian.then(|| {
-            Rc::new(crate::leaf::GroupVaries {
-                state: writes.to_vec(),
-                params: match gr.writes {
-                    Some(_) => increment_params(&gr.child),
-                    None => (0..self.p.len()).collect(),
-                },
-            })
+        let varies = group_varies(reuse_mode, || crate::leaf::GroupVaries {
+            state: writes.to_vec(),
+            params: match gr.writes {
+                Some(_) => increment_params(&gr.child),
+                None => (0..self.p.len()).collect(),
+            },
         });
         let keep_jacobians = |a: f64| {
             varies
@@ -8106,6 +8117,15 @@ pub(crate) fn glob(pat: &str, s: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trial_reuse_skips_point_key_construction() {
+        let varies = group_varies(crate::leaf::JacobianReuse::Trial, || {
+            panic!("trial reuse should not build a point key")
+        })
+        .unwrap();
+        assert!(varies.state.is_empty() && varies.params.is_empty());
+    }
 
     #[test]
     fn grouped_subcycles_scope_parameters_written_by_a_map() {
