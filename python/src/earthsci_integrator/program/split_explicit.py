@@ -36,7 +36,6 @@ from ..kernels.newton import NewtonOptions
 from ..numerics import call_operator, protected
 from ..operators.interface import (
     DocumentFault,
-    Forcing,
     Operator,
     SamplingOperator,
     no_document_fault,
@@ -275,9 +274,7 @@ class _SplitExplicit:
     def advance(
         self, carry: Carry, local: Local, interval: Interval, inputs: SegmentInputs
     ) -> tuple[Carry, Local]:
-        if inputs.forcing.current:
-            raise UnsupportedError("operators that read data", self.node.id)
-        step = _Step(self, carry, interval, inputs.buffers)
+        step = _Step(self, carry, interval, inputs.stage_forcing)
         u, held, tally = step.take()
         usable = tally.goes_on
         number = self.context.leaf_numbers[self.node.id]
@@ -299,7 +296,7 @@ class _Step:
     """One step of a node, from the state in the carry over an interval."""
 
     def __init__(
-        self, parts: _SplitExplicit, carry: Carry, interval: Interval, forcing: Forcing
+        self, parts: _SplitExplicit, carry: Carry, interval: Interval, forcing: ForcingEpochs
     ) -> None:
         self.parts, self.node = parts, parts.node
         self.carry, self.interval, self.forcing = carry, interval, forcing
@@ -360,7 +357,7 @@ class _Step:
         members = list(members)
         for member, own in zip(members, values or [{}] * len(members), strict=True):
             made = call_operator(
-                member.given(own).rhs, u, self.bound(member.sizes, h), t, self.forcing
+                member.given(own).rhs, u, self.bound(member.sizes, h), *self.forcing.at(t)
             )
             total = total.at[member.states].add(made.value)
             fault = first_failed(fault, made.fault)
@@ -388,7 +385,7 @@ class _Step:
                 continue
             operator = cast(SamplingOperator, member.given(held[i] if held else {}))
             made = call_operator(
-                operator.sample, names, u, self.bound(member.sizes, h), t, self.forcing
+                operator.sample, names, u, self.bound(member.sizes, h), *self.forcing.at(t)
             )
             tally = self.checked(tally, made.fault)
             found.append({name: made.values[name] for name in names})
@@ -423,7 +420,8 @@ class _Step:
         held = list(self.carry.held)
 
         def evaluated(member: _Member) -> tuple[jax.Array, DocumentFault]:
-            made = call_operator(member.operator.rhs, y0, self.carry.p, interval.t0, self.forcing)
+            forcing = self.forcing.at_start
+            made = call_operator(member.operator.rhs, y0, self.carry.p, interval.t0, forcing)
             return made.value, made.fault
 
         entry: FrozenOperator
@@ -504,9 +502,10 @@ class _Step:
             y = y + size * finish
         tally = self.finite(tally, y[parts.every_state])
 
+        end_of_stage, forcing = self.forcing.at(t0 + size)
         for operator, sizes in parts.maps:
             made = call_operator(
-                operator.apply, y, self.bound(sizes, size), t0 + size, size, self.forcing
+                operator.apply, y, self.bound(sizes, size), end_of_stage, size, forcing
             )
             y = y.at[as_index(operator.writes)].set(made.value)
             tally = self.finite(self.checked(tally, made.fault), made.value)
@@ -611,7 +610,7 @@ class _Taking:
             states=member.states,
             model=y,
             parameters=lambda h: self.step.bound(member.sizes, h),
-            forcing=ForcingEpochs(self.step.forcing),
+            forcing=self.step.forcing,
             added=added,
         )
 
