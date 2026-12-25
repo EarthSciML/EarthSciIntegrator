@@ -952,11 +952,6 @@ _NOT_SUPPORTED: tuple[
     (SplitExplicitNode, "the split_explicit node", lambda node, _: True),
     (
         LeafNode,
-        "alg {0.alg!r}",
-        lambda leaf, _: tableau(leaf.alg).family not in ("explicit_rk", "rosenbrock"),
-    ),
-    (
-        LeafNode,
         "jacobian {0.jacobian!r}",
         lambda leaf, _: leaf.linsolve is not None and leaf.jacobian != "symbolic",
     ),
@@ -976,11 +971,11 @@ _NOT_SUPPORTED: tuple[
     (LeafNode, "the leaf option freeze", lambda leaf, _: bool(leaf.freeze)),
     (
         LeafNode,
-        "domain.check_stages of an explicit method",
+        "domain.check_stages of a method that is not a Rosenbrock method",
         lambda leaf, _: (
             bool(leaf.domain.nonnegative)
             and leaf.domain.check_stages
-            and tableau(leaf.alg).family == "explicit_rk"
+            and tableau(leaf.alg).family != "rosenbrock"
         ),
     ),
     (

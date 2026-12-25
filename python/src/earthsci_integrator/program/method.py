@@ -5,8 +5,9 @@ what it costs. A new family of methods adds a class like `ExplicitMethod` and a 
 `step_method`, and the loops stay as they are.
 """
 
-from collections.abc import Callable
-from dataclasses import dataclass
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, replace
+from itertools import compress
 from typing import Any, NamedTuple, Protocol
 
 import jax
@@ -22,7 +23,17 @@ from ..kernels.explicit import (
     rk4_residuals,
     shu_osher_step,
 )
+from ..kernels.implicit import (
+    ImplicitResult,
+    PreviousStep,
+    imex_euler_step,
+    linearized_step,
+    sdirk_step,
+    theta_step,
+)
 from ..kernels.linearized import Work
+from ..kernels.newton import NewtonOptions
+from ..kernels.norms import Tolerances, error_norm
 from ..kernels.rosenbrock import rosenbrock_step
 from ..numerics import call_operator
 from ..operators.interface import (
@@ -57,6 +68,14 @@ class Equations:
     def place(self, u: jax.Array) -> jax.Array:
         """Return the model state with the leaf's states `u` in it."""
         return self.model.at[self.states].set(u)
+
+    def only(self, chosen: Sequence[bool]) -> "Equations":
+        """Return the equations with those operators for which `chosen` holds, in order."""
+        return replace(
+            self,
+            operators=tuple(compress(self.operators, chosen)),
+            parts=tuple(compress(self.parts, chosen)),
+        )
 
     def rhs(self, h: jax.Array) -> RightHandSide:
         """Return the right-hand side, the sum of the operators, during a step of size `h`."""
@@ -98,6 +117,12 @@ class StepResult(NamedTuple):
     stages: jax.Array | None = None
     """[stages, states]: the stage states that `domain.check_stages` applies to. `None` for
     a method that has none."""
+    least_error: jax.Array | None = None
+    """f64: a bound that the step's error is not below, for a method that cannot estimate
+    the error of every step."""
+    if_clipped: Carried | None = None
+    """What the next step is given if this one is accepted and the leaf clips its state.
+    `None` stands for what `StepMethod.start` returns."""
 
 
 class StepMethod(Protocol):
@@ -120,8 +145,13 @@ class StepMethod(Protocol):
         """Attempt a step of size `h` from the state `u` at `t`."""
 
 
-def step_method(node: LeafNode, context: BuildContext, positions: np.ndarray) -> StepMethod:
-    """Return the method of a leaf that advances the states at `positions`."""
+def step_method(
+    node: LeafNode, context: BuildContext, positions: np.ndarray, tolerances: Tolerances
+) -> StepMethod:
+    """Return the method of a leaf that advances the states at `positions`.
+
+    The implicit methods read the `tolerances` of those states at fixed steps too.
+    """
     options = StepSettings(
         table=tableau(node.alg),
         estimates=node.is_adaptive,
@@ -130,6 +160,10 @@ def step_method(node: LeafNode, context: BuildContext, positions: np.ndarray) ->
     )
     if options.table.family == "rosenbrock":
         return RosenbrockMethod(options, build_linearization(node, context, positions))
+    if options.table.form == "sdirk" and node.implicit_solve == "converged":
+        return SdirkMethod(options, build_linearization(node, context, positions), tolerances)
+    if options.table.family in ("sdirk", "theta", "imex"):
+        return _one_stage_method(node, context, positions, tolerances)
     return ExplicitMethod(options)
 
 
@@ -298,6 +332,131 @@ class RosenbrockMethod:
             # it was accepted.
             stages=result.stages[1:],
         )
+
+
+@dataclass(frozen=True)
+class SdirkMethod:
+    """A singly diagonally implicit Runge-Kutta method.
+
+    Every attempt forms one Jacobian and factors one matrix, before its first stage.
+    """
+
+    settings: StepSettings
+    linearization: Linearization
+    tolerances: Tolerances
+
+    def start(self, u: jax.Array) -> PreviousStep:
+        """Return a previous step that is not known."""
+        return PreviousStep(jnp.bool_(False), jnp.zeros_like(u), jnp.float64(0.0))
+
+    def step(
+        self, equations: Equations, u: jax.Array, t: jax.Array, h: jax.Array, carried: PreviousStep
+    ) -> StepResult:
+        """Attempt a step of size `h` from the state `u` at `t`."""
+        settings = self.settings
+        made = sdirk_step(
+            settings.table,
+            equations.rhs(h),
+            self.linearization.at_step(equations.place, equations.parameters(h), equations.forcing),
+            u,
+            t,
+            h,
+            _newton(self.tolerances, adaptive=settings.estimates),
+            want_error=settings.estimates,
+            previous=carried,
+        )
+        least_error = None
+        if settings.estimates and settings.table.error_estimate == "divided_difference":
+            # The first step of an invocation has nothing to estimate from (spec/methods.md §5.5).
+            least_error = jnp.where(carried.known, 0.0, 1.0)
+        follows = PreviousStep(jnp.bool_(True), u, t)
+        return _of_implicit(made, u, follows, carried)._replace(
+            least_error=least_error, if_clipped=follows
+        )
+
+
+@dataclass(frozen=True)
+class OneStageMethod:
+    """The theta method, implicit-explicit Euler, or a linearized step.
+
+    These take fixed steps and keep nothing from one step to the next.
+    """
+
+    linearization: Linearization | None
+    """That of the implicit part. `None` if there is none, which is at `theta` 0."""
+    tolerances: Tolerances
+    theta: float
+    """The weight of the implicit part, which is 1 for Euler's methods."""
+    linearized: bool
+    implicit: tuple[bool, ...] | None
+    """For each of the leaf's operators, whether it is in the implicit part of
+    implicit-explicit Euler. `None` for the methods with one part."""
+
+    def start(self, u: jax.Array) -> tuple[()]:
+        """Return nothing."""
+        return ()
+
+    def step(
+        self, equations: Equations, u: jax.Array, t: jax.Array, h: jax.Array, carried: tuple[()]
+    ) -> StepResult:
+        """Take a step of size `h` from the state `u` at `t`."""
+        explicit, implicit = None, equations.rhs(h)
+        if self.implicit is not None and not all(self.implicit):
+            explicit = equations.only([not chosen for chosen in self.implicit]).rhs(h)
+            implicit = equations.only(self.implicit).rhs(h)
+        newton = _newton(self.tolerances, adaptive=False)
+        linear = None
+        if self.linearization is not None:
+            linear = self.linearization.at_step(
+                equations.place, equations.parameters(h), equations.forcing
+            )
+        if linear is None:
+            made = theta_step(0.0, implicit, None, u, t, h, newton)
+        elif self.linearized:
+            parts = (implicit,) if explicit is None else (explicit, implicit)
+            made = linearized_step(parts, linear, u, t, h, self.theta)
+        elif self.implicit is not None:
+            made = imex_euler_step(explicit, implicit, linear, u, t, h, newton)
+        else:
+            made = theta_step(self.theta, implicit, linear, u, t, h, newton)
+        return _of_implicit(made, u, (), ())
+
+
+def _one_stage_method(
+    node: LeafNode, context: BuildContext, positions: np.ndarray, tolerances: Tolerances
+) -> OneStageMethod:
+    theta = 1.0 if node.theta is None else node.theta
+    names = node.operators if node.imex is None else node.imex.implicit
+    return OneStageMethod(
+        linearization=(
+            None if theta == 0.0 else build_linearization(node, context, positions, names)
+        ),
+        tolerances=tolerances,
+        theta=theta,
+        linearized=node.implicit_solve == "linearized",
+        implicit=None if node.imex is None else tuple(name in names for name in node.operators),
+    )
+
+
+def _newton(tolerances: Tolerances, adaptive: bool) -> NewtonOptions:
+    """Return the options of a leaf's Newton iterations, which use its error norm."""
+    return NewtonOptions(
+        lambda increment, u, stage: error_norm(increment, u, stage, tolerances), adaptive
+    )
+
+
+def _of_implicit(
+    made: ImplicitResult, u: jax.Array, carried: Carried, if_rejected: Carried
+) -> StepResult:
+    return StepResult(
+        u=made.u,
+        error=_no_estimates(u) if made.error is None else made.error[None],
+        failure=made.failure,
+        fault=made.fault,
+        carried=carried,
+        if_rejected=if_rejected,
+        work=made.work,
+    )
 
 
 def _no_estimates(u: jax.Array) -> jax.Array:

@@ -46,16 +46,27 @@ class LeafCarry(NamedTuple):
     """The cells of each shard, under a `dt_scope` of `shard` only."""
 
 
+COUNTED_BY_HOST = ("explicit_rk", "rosenbrock")
+"""The families of methods whose work at fixed steps follows from the steps alone. The program
+counts that of the others, whose Newton iterations depend on the state."""
+
+
 class Counts(NamedTuple):
     """The work done, per leaf. Each is int64[leaves], indexed by `leaf_numbers`.
 
-    A leaf that reads its steps from a table counts nothing here: the host counts its
-    work from the table.
+    A leaf that reads its steps from a table counts no steps here, because the host counts
+    them, and its work only if the host cannot tell it from the table (`COUNTED_BY_HOST`).
     """
 
     accepted: jax.Array
     rejected: jax.Array
     work: Work
+
+    def with_work(self, leaf: int, work: Work) -> "Counts":
+        """Return the counts with the work of some step attempts of a leaf added."""
+        return self._replace(
+            work=jax.tree.map(lambda total, more: total.at[leaf].add(more), self.work, work)
+        )
 
 
 class Carry(NamedTuple):

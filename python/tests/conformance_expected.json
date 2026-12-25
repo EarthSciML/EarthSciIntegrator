@@ -35,38 +35,24 @@
       "advection_reaction.strang.gradient",
       "forced_decay.Rodas5P.fixed",
       "van_der_pol.stiff.Rodas5P.adaptive",
-      "robertson.Rodas5P.adaptive"
+      "robertson.Rodas5P.adaptive",
+      "forced_decay.BackwardEuler.fixed",
+      "forced_decay.TRBDF2.fixed",
+      "van_der_pol.stiff.TRBDF2.adaptive",
+      "robertson.TRBDF2.adaptive",
+      "forced_decay.SDIRK2.fixed",
+      "forced_decay.Kvaerno3.fixed",
+      "forced_decay.Kvaerno3.gradient",
+      "forced_decay.Kvaerno4.fixed",
+      "van_der_pol.stiff.Kvaerno4.adaptive",
+      "robertson.Kvaerno4.adaptive",
+      "photostationary_cells.Kvaerno4.adaptive",
+      "forced_decay.IMEXEuler.fixed",
+      "forced_decay.IMEXEuler.gradient",
+      "forced_decay.Theta.fixed",
+      "forced_decay.Theta.gradient"
     ],
     "skipped": {
-      "alg 'BackwardEuler'": [
-        "forced_decay.BackwardEuler.fixed"
-      ],
-      "alg 'TRBDF2'": [
-        "forced_decay.TRBDF2.fixed",
-        "van_der_pol.stiff.TRBDF2.adaptive",
-        "robertson.TRBDF2.adaptive"
-      ],
-      "alg 'SDIRK2'": [
-        "forced_decay.SDIRK2.fixed"
-      ],
-      "alg 'Kvaerno3'": [
-        "forced_decay.Kvaerno3.fixed",
-        "forced_decay.Kvaerno3.gradient"
-      ],
-      "alg 'Kvaerno4'": [
-        "forced_decay.Kvaerno4.fixed",
-        "van_der_pol.stiff.Kvaerno4.adaptive",
-        "robertson.Kvaerno4.adaptive",
-        "photostationary_cells.Kvaerno4.adaptive"
-      ],
-      "alg 'IMEXEuler'": [
-        "forced_decay.IMEXEuler.fixed",
-        "forced_decay.IMEXEuler.gradient"
-      ],
-      "alg 'Theta'": [
-        "forced_decay.Theta.fixed",
-        "forced_decay.Theta.gradient"
-      ],
       "the subcycle node": [
         "advection_reaction.subcycle.fixed"
       ]
