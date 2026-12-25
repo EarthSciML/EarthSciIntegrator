@@ -14,6 +14,18 @@ use std::path::Path;
 /// by)` held for each step of the leaf: the end state's bits and the
 /// Jacobians formed and reused. `h` is the leaf's step size.
 fn run(case: &str, by: Value, reuse: bool, threads: usize) -> (Vec<u64>, (u64, u64)) {
+    run_at(case, by, json!(reuse), 1e-6, threads)
+}
+
+/// [`run`] with any `reuse_jacobian`, at the relative tolerance `reltol` and
+/// a thousandth of it as the absolute one.
+fn run_at(
+    case: &str,
+    by: Value,
+    reuse: Value,
+    reltol: f64,
+    threads: usize,
+) -> (Vec<u64>, (u64, u64)) {
     let ix = |v: &str| json!({"op": "index", "args": [v, "i"]});
     let faq = |expr: Value| {
         json!({"op": "faq", "args": [], "output_idx": ["i"],
@@ -50,7 +62,7 @@ fn run(case: &str, by: Value, reuse: bool, threads: usize) -> (Vec<u64>, (u64, u
                 "freeze": ["Box.k"], "bind_dt": {"Box.h": "leaf"},
                 "control": {"dt_scope": "global"}},
             "group": ["cell"],
-            "tolerance": {"reltol": 1e-6, "abstol": 1e-9, "reuse_jacobian": reuse}
+            "tolerance": {"reltol": reltol, "abstol": reltol * 1e-3, "reuse_jacobian": reuse}
         }]}
     });
     let bx = &mut model["models"]["Box"];
@@ -84,6 +96,23 @@ fn run(case: &str, by: Value, reuse: bool, threads: usize) -> (Vec<u64>, (u64, u
                 json!({"leaf": "keep", "alg": "ForwardEuler", "dt": "step"}),
             );
     }
+    if case.starts_with("two levels") {
+        // Two rates per cell, of which the leaf reads the first; the one at
+        // the level `case` names depends on the step size.
+        let on = if case.ends_with("read") {
+            [1.0, 0.0]
+        } else {
+            [0.0, 1.0]
+        };
+        model["index_sets"]["level"] = json!({"kind": "interval", "size": 2});
+        let bx = &mut model["models"]["Box"];
+        bx["variables"]["k"]["shape"] = json!(["cell", "level"]);
+        bx["variables"]["w"] = json!({"type": "parameter", "shape": ["level"], "default": on});
+        bx["equations"][0]["rhs"]["expr"]["args"][1] =
+            json!({"op": "index", "args": ["k", "i", 1]});
+        bx["equations"][1]["rhs"]["output_idx"] = json!(["i", "l"]);
+        bx["equations"][1]["rhs"]["ranges"]["l"] = json!({"from": "level"});
+    }
     if case == "next cell" {
         let bx = &mut model["models"]["Box"];
         bx["variables"]["w"] =
@@ -93,7 +122,7 @@ fn run(case: &str, by: Value, reuse: bool, threads: usize) -> (Vec<u64>, (u64, u
     }
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
         .join("reuse_held_inputs")
-        .join(format!("{case}-{reuse}-{threads}"));
+        .join(format!("{case}-{reuse}-{reltol}-{threads}").replace('"', ""));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("model.esm"), serde_json::to_vec(&model).unwrap()).unwrap();
@@ -187,5 +216,43 @@ fn a_kept_jacobian_serves_only_the_held_inputs_it_was_formed_with() {
             formed > 0 && reused == 0,
             "{formed} formed, {reused} reused"
         );
+    }
+
+    // There `true` forms every Jacobian, while "trial" (D273) still uses the
+    // one of the trial's start, an approximation: its result is within the
+    // tolerance of the others' and nears it faster than the tolerance falls.
+    let mut distances = Vec::new();
+    for reltol in [1e-6, 1e-8] {
+        let at = |reuse: Value| run_at("next cell", odd(), reuse, reltol, 1);
+        let (none, _) = at(json!(false));
+        let (same_point, (_, reused)) = at(json!(true));
+        assert_eq!(same_point, none);
+        assert_eq!(reused, 0);
+        let (trial, (formed, reused)) = at(json!("trial"));
+        assert!(reused > formed, "{formed} formed, {reused} reused");
+        let distance = none
+            .iter()
+            .zip(&trial)
+            .map(|(a, b)| (f64::from_bits(*a) / f64::from_bits(*b) - 1.0).abs())
+            .fold(0.0, f64::max);
+        println!("trial at {reltol:e}: {distance:e}, {formed} formed, {reused} reused");
+        assert!(distance <= reltol, "{distance:e} at {reltol:e}");
+        distances.push(distance);
+    }
+    assert!(distances[1] / 1e-8 < distances[0] / 1e-6, "{distances:?}");
+
+    // Of its cell's two rates the leaf reads one: the sample is defined there
+    // alone (§18.5), so the other's change refuses no Jacobian (D290).
+    let by_level = || json!({"op": "*", "args": ["h", {"op": "index", "args": ["w", "l"]}]});
+    for (case, reuses) in [("two levels, other", true), ("two levels, read", false)] {
+        let (without, _) = run(case, by_level(), false, 1);
+        let (with, counts) = run(case, by_level(), true, 1);
+        println!("{case}: {counts:?}");
+        assert_eq!(with, without, "{case}");
+        assert!(
+            counts.0 > 0 && (counts.1 > 0) == reuses,
+            "{case}: {counts:?}"
+        );
+        assert_eq!(run(case, by_level(), true, 4), (with, counts), "{case}");
     }
 }
