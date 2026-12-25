@@ -58,6 +58,16 @@ fn the_runtime_decides_on_every_entry_of_the_format() {
 }
 
 #[test]
+fn a_non_object_plan_is_refused_before_checking_the_version() {
+    let files = BTreeMap::from([("plan.json".into(), b"[]".to_vec())]);
+    let message = error(&files).unwrap();
+    assert!(
+        message.contains("plan.json is not a JSON object"),
+        "{message}"
+    );
+}
+
+#[test]
 fn an_entry_it_does_not_know_is_refused_by_name() {
     let plan = files(&repo(
         "tests/conformance/plans/fixtures/no_operators/auto.golden",

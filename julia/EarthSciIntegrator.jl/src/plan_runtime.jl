@@ -2775,10 +2775,15 @@ function plan_problem(dir::AbstractString; kwargs...)
         String(o) => InvariantDoc(o, e["invariant"]) for (o, e) in plan["operators"] if e isa AbstractDict && haskey(e, "invariant")
     )
     # Bind documents against the same store that will hold served arrays.
-    return with_plan_inputs(() -> plan_problem(dir, plan, kv; kwargs...), kv, ArrayStore(), invs)
+    return with_plan_inputs(() -> build_plan_problem(dir, plan, kv; kwargs...), kv, ArrayStore(), invs)
 end
 
-function plan_problem(
+function plan_problem(dir::AbstractString, plan::AbstractDict, kv::Union{Nothing, KeptValues}; kwargs...)
+    check_plan_entries(plan)
+    return build_plan_problem(dir, plan, kv; kwargs...)
+end
+
+function build_plan_problem(
         dir::AbstractString, plan::AbstractDict, kv::Union{Nothing, KeptValues}; cache::Union{Nothing, AbstractDict} = nothing,
         model::Union{Nothing, AbstractString} = nothing,
         cache_root::Union{Nothing, AbstractString} = nothing, url_overrides::AbstractDict = Dict{String, String}(),

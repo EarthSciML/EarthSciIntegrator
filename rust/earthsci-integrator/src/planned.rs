@@ -5714,10 +5714,7 @@ pub const PLAN_ENTRIES: [&str; 17] = [
 
 /// Refuses a plan with a top-level entry this runtime does not know, naming
 /// the first in code-point order.
-fn check_plan_entries(plan: &Value) -> Result<(), Error> {
-    let Some(entries) = plan.as_object() else {
-        return Err(Error::Config("plan.json is not a JSON object".into()));
-    };
+fn check_plan_entries(entries: &serde_json::Map<String, Value>) -> Result<(), Error> {
     let unknown = entries
         .keys()
         .filter(|k| !PLAN_ENTRIES.contains(&k.as_str()))
@@ -5737,6 +5734,9 @@ fn load_plan_from<T: Scalar>(
     let cfg = |m: String| Error::Config(m);
     let text = src.read("plan.json").map_err(cfg)?;
     let plan: Value = serde_json::from_str(&text).map_err(|e| cfg(format!("plan.json: {e}")))?;
+    let Some(entries) = plan.as_object() else {
+        return Err(Error::Config("plan.json is not a JSON object".into()));
+    };
     if plan["esm_integrator"].as_str() != Some(crate::SPEC_VERSION) {
         return Err(cfg(format!(
             "plan.json: esm_integrator {} is not {}",
@@ -5744,7 +5744,7 @@ fn load_plan_from<T: Scalar>(
             crate::SPEC_VERSION
         )));
     }
-    check_plan_entries(&plan)?;
+    check_plan_entries(entries)?;
     let tspan = match (plan["time"]["start"].as_f64(), plan["time"]["end"].as_f64()) {
         (Some(a), Some(b)) => (a, b),
         _ => return Err(cfg("plan.json: no time interval".into())),
