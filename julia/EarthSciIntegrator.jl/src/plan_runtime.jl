@@ -2752,7 +2752,8 @@ function plan_problem(
     VersionNumber(plan["esm_integrator"]) == SPEC_VERSION ||
         throw(ConfigError("plan is for spec $(plan["esm_integrator"]); this implementation implements $SPEC_VERSION"))
     tspan = (Float64(plan["time"]["start"]), Float64(plan["time"]["end"]))
-    for (node, roles) in plan["precision"], (role, v) in roles
+    # §7.5 (D307): the first by node, then role.
+    for (node, roles) in sort!(collect(plan["precision"]); by = first), (role, v) in sort!(collect(roles); by = first)
         v == "f64" || throw(UnsupportedError("precision $role = $v on node $node: plans are executed in f64 only in this stage"))
     end
     schedule = plan["schedule"]

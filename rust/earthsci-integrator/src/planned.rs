@@ -5689,6 +5689,27 @@ impl GradientFields {
     }
 }
 
+/// Refuses a plan with a precision role this runtime does not implement
+/// (spec/plan.md §7.5, D307), naming the first by node, then role.
+fn check_plan_precision(plan: &Value) -> Result<(), Error> {
+    let nodes: BTreeMap<_, _> = plan["precision"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .collect();
+    for (node, roles) in nodes {
+        let roles: BTreeMap<_, _> = roles.as_object().into_iter().flatten().collect();
+        if let Some((role, v)) = roles.into_iter().find(|(_, v)| *v != "f64") {
+            let v = v.as_str().map_or_else(|| v.to_string(), str::to_string);
+            return Err(Error::Unimplemented(format!(
+                "precision {role} = {v} on node {node}: {}",
+                crate::F64_ONLY
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn load_plan_from<T: Scalar>(
     src: PlanFiles<'_>,
     data: &DataOptions,
@@ -5703,6 +5724,7 @@ fn load_plan_from<T: Scalar>(
             crate::SPEC_VERSION
         )));
     }
+    check_plan_precision(&plan)?;
     let tspan = match (plan["time"]["start"].as_f64(), plan["time"]["end"].as_f64()) {
         (Some(a), Some(b)) => (a, b),
         _ => return Err(cfg("plan.json: no time interval".into())),

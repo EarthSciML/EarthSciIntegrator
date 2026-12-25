@@ -1,0 +1,34 @@
+{
+  "esm_integrator": "0.1.0",
+  "description": "Every role f64: both runtimes run it.",
+  "model": "../../../toys/photostationary_cells.esm",
+  "operators": {
+    "photochemistry": {
+      "select": {
+        "components": "Photo"
+      }
+    }
+  },
+  "step": {
+    "dt": 600
+  },
+  "schedule": {
+    "leaf": "photochemistry",
+    "alg": "Kvaerno4",
+    "jacobian": "symbolic",
+    "control": {
+      "reltol": 1e-06,
+      "abstol": 1e-06,
+      "dt_scope": "global"
+    }
+  },
+  "precision": {
+    "default": {
+      "state": "f64",
+      "rhs": "f64",
+      "jacobian": "f64",
+      "factors": "f64",
+      "tables": "f64"
+    }
+  }
+}
