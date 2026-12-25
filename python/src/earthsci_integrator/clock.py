@@ -33,7 +33,6 @@ from .time_arithmetic import (
     landing_tolerance,
     macro_bound,
     midpoint,
-    stage_time,
     stop_rule,
     substep_bounds,
 )
@@ -99,8 +98,6 @@ class LeafSteps:
     """f64: its size, as recorded on the tape."""
     computed: np.ndarray
     """bool: false for a stop step too short to compute, whose table row has size 0."""
-    stage_t: np.ndarray
-    """f64[steps, stages]: the time of each stage."""
     output: np.ndarray
     """int64: the position in `RunSpec.output_times` of the output that falls on the end
     of the step, inside a macro step, or -1."""
@@ -364,7 +361,6 @@ def _leaf_steps(
         # is the whole schedule gets here, so its ends increase over the run.
         output[np.searchsorted(end, outputs[wanted])] = wanted
     steps = np.bincount(invocation, minlength=t0.size)
-    c = np.array(tableau(node.alg).c or ())
     return LeafSteps(
         node=node.id,
         macro=macro,
@@ -376,7 +372,6 @@ def _leaf_steps(
         t=t,
         h=h,
         computed=computed,
-        stage_t=stage_time(np, t[:, None], c, h[:, None]),
         output=output,
     )
 
@@ -430,7 +425,6 @@ def segment_inputs(
             steps=_padded(leaf.steps[calls], invocations + 1, 0, np.int32),
             t=_padded(leaf.t[steps], rows + 1, bounds[last]),
             h=_padded(np.where(leaf.computed, leaf.h, 0.0)[steps], rows + 1, 0.0),
-            stage_t=_padded(leaf.stage_t[steps], rows + 1, bounds[last]),
             sample=_padded(_slots(leaf.output[steps] >= 0), rows + 1, -1, np.int32),
         )
 
@@ -476,11 +470,11 @@ def fixed_step_rhs_calls(clock: RunClock, context: BuildContext, macro_count: in
     for leaf in clock.leaves:
         node = nodes[leaf.node]
         tab = tableau(node.alg)
-        if tab.family != "explicit_rk":
+        if tab.family not in ("explicit_rk", "rosenbrock"):
             raise UnsupportedError(f"counting the evaluations of alg {node.alg!r}", node.id)
         _, steps = leaf.within(0, macro_count)
         computed, h = leaf.computed[steps], leaf.h[steps]
-        total = tab.stages * np.count_nonzero(computed)
+        total = (tab.stages - sum(tab.repeated_stages)) * np.count_nonzero(computed)
         if tab.first_same_as_last:
             if tab.A is None or tab.A[-1] != tab.b:
                 # The end of the step is no stage, so its evaluation is one more. A leaf
@@ -497,3 +491,19 @@ def fixed_step_rhs_calls(clock: RunClock, context: BuildContext, macro_count: in
             total -= np.count_nonzero(reused)
         calls += int(total)
     return calls
+
+
+def fixed_step_factorizations(clock: RunClock, context: BuildContext, macro_count: int) -> int:
+    """Return the matrices factored in the first `macro_count` macro steps.
+
+    A Rosenbrock method factors one in each step it computes, from a Jacobian formed for it,
+    so this is the number of Jacobians too. An explicit method factors none.
+    """
+    algs = {
+        node.id: node.alg for node in walk(context.config.schedule) if isinstance(node, StepOptions)
+    }
+    return sum(
+        int(np.count_nonzero(leaf.computed[leaf.within(0, macro_count)[1]]))
+        for leaf in clock.leaves
+        if tableau(algs[leaf.node]).family == "rosenbrock"
+    )

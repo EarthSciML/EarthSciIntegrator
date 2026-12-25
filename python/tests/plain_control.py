@@ -12,6 +12,7 @@ import numpy as np
 
 from earthsci_integrator.tableau import tableau
 from hand_built import plain_step
+from plain_rosenbrock import plain_step as plain_rosenbrock_step
 
 
 def plain_norm(e, u, new, abstol, reltol, counted=None):
@@ -152,9 +153,12 @@ class PlainRun:
 
 def plain_adaptive(
     alg, f, u, t0, stops, *, controller="PI", abstol=1e-6, reltol=1e-3, dt0=None, dtmax=None,
-    clip=False, nonnegative=False,
+    clip=False, nonnegative=False, jac=None, ft=None,
 ):  # fmt: skip
-    """Integrate from `t0` to the last of `stops`, landing on each, with `dtmin` 0."""
+    """Integrate from `t0` to the last of `stops`, landing on each, with `dtmin` 0.
+
+    A Rosenbrock method reads the derivatives `jac(u, t)` and `ft(u, t)`.
+    """
     tab = tableau(alg)
     abstol = np.broadcast_to(abstol, u.shape)
     control = PlainController(controller, tab)
@@ -179,9 +183,19 @@ def plain_adaptive(
         if not previous_accepted and h <= math.ulp(abs(t)):
             run.code = "Unstable"
             return run
-        new, error, k = plain_step(tab, f, u, t, h)
-        run.rhs += tab.stages - (first is not None)
-        last = k[-1]
+        if tab.family == "rosenbrock":
+            try:
+                step = plain_rosenbrock_step(tab, f, jac, ft, u, t, h)
+            except np.linalg.LinAlgError:  # no factors, so no stage is evaluated
+                size, previous_accepted, rejected = control.reject(2.0, h), False, rejected + 1
+                continue
+            new, error, last = step.u, step.error, step.last_f
+            run.rhs += tab.stages - sum(tab.repeated_stages)
+            run.rhs += tab.first_same_as_last - (first is not None)
+        else:
+            new, error, k = plain_step(tab, f, u, t, h)
+            run.rhs += tab.stages - (first is not None)
+            last = k[-1]
         if tab.first_same_as_last and alg in ("Heun", "RK4"):
             last = f(new, t + h)
             run.rhs += 1

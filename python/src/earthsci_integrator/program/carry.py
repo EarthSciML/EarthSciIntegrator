@@ -57,12 +57,6 @@ class Counts(NamedTuple):
     rejected: jax.Array
     work: Work
 
-    def with_work(self, leaf: int, work: Work) -> "Counts":
-        """Return the counts with the work of some step attempts of a leaf added."""
-        return self._replace(
-            work=jax.tree.map(lambda total, more: total.at[leaf].add(more), self.work, work)
-        )
-
 
 class Carry(NamedTuple):
     """Everything a segment passes from one macro step to the next, and returns.
@@ -112,8 +106,6 @@ class StepTable(NamedTuple):
     h: jax.Array
     """f64[R]: its size. A size of 0 marks a stop step that the leaf must accept without
     computing it, leaving the state unchanged (spec/methods.md §10)."""
-    stage_t: jax.Array
-    """f64[R, stages]: the time of each stage."""
     sample: jax.Array
     """int32[R]: the slot of `Records.samples` for the state after this step, or -1."""
 

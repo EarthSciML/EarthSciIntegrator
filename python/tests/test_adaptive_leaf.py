@@ -18,6 +18,7 @@ import pytest
 from earthsci_integrator import Capacities, ConfigError, UnsupportedError, run
 from earthsci_integrator.clock import build_clock, segment_inputs
 from earthsci_integrator.host.tape import LeafRecord
+from earthsci_integrator.operators.interface import ok
 from earthsci_integrator.program import leaf as leaf_module
 from earthsci_integrator.program import method
 from earthsci_integrator.program.carry import initial_carry
@@ -25,11 +26,19 @@ from earthsci_integrator.program.context import build_context
 from earthsci_integrator.program.nodes import build_node
 from earthsci_integrator.program.segment import build_segment, compile_segment
 from earthsci_integrator.program.status import ReturnCode
-from earthsci_integrator.schedule import Control, Domain, MacroStep, SequenceNode, StrangNode
-from earthsci_integrator.tableau import tableau
+from earthsci_integrator.schedule import (
+    Control,
+    Domain,
+    LinsolveSpec,
+    MacroStep,
+    SequenceNode,
+    StrangNode,
+)
+from earthsci_integrator.tableau import tableau, tableau_names
 from exact_operators import small_problem
 from hand_built import Formula, leaf, plain_step, with_operators
 from plain_control import plain_adaptive
+from plain_rosenbrock import plain_step as plain_step_of_rosenbrock
 from plain_run import spec_of
 
 STATE_RTOL = 1e-12
@@ -249,6 +258,122 @@ def test_a_slope_that_depends_on_the_step_size_is_used_at_that_size_only():
     for t, h in steps:
         u = plain_step(tableau("BS3"), lambda x, _, h=h: -h * x, u, t, h)[0]
     np.testing.assert_allclose(result.states[-1], u, rtol=1e-12)
+
+
+# The Rosenbrock methods
+
+ROSENBROCK = [name for name in tableau_names() if tableau(name).family == "rosenbrock"]
+
+
+def oscillator_jac(xp, u, t):
+    rows = [[0.0 * t, 1.0 + 0.0 * t], [-16.0 * u[0] * u[1] - 1.0, 8.0 * (1.0 - u[0] * u[0])]]
+    return xp.stack([xp.stack(row) for row in rows])
+
+
+def oscillator_ft(xp, u, t):
+    return xp.stack([0.0 * t, 0.25 + 0.0 * t])
+
+
+OSCILLATOR = {
+    "jac": lambda u, t: oscillator_jac(np, u, t),
+    "ft": lambda u, t: oscillator_ft(np, u, t),
+}
+
+
+def linearly_implicit(formula, jac, ft, alg, **options):
+    """Return a problem and a leaf as `adaptive` does, with the derivatives of `formula`."""
+    problem, node = adaptive(formula, alg, **options)
+    operator = problem.operators["f"]
+    operator.jac = lambda u, p, t, forcing: ok(jac(jnp, u, t))
+    operator.ft = lambda u, p, t, forcing: ok(ft(jnp, u, t))
+    return problem, replace(node, linsolve=LinsolveSpec(kind="dense_lu"))
+
+
+@pytest.mark.parametrize("form", ["unrolled", "loop"])
+@pytest.mark.parametrize("alg", ROSENBROCK)
+def test_every_rosenbrock_method_follows_the_plain_integration(alg, form):
+    control = {"reltol": 1e-3, "abstol": 1e-5, "dt0": 0.3}
+    problem, node = linearly_implicit(oscillator, oscillator_jac, oscillator_ft, alg, **control)
+    result = solve(problem, node, history=True, compile_size=form)
+    expected = plain(oscillator, alg, **OSCILLATOR, **control)
+    assert expected.rejected > 0
+    assert_follows(result, expected)
+    attempts = result.accepted + result.rejected
+    assert (result.jacobians, result.factorizations) == (attempts, attempts)
+
+
+@pytest.mark.parametrize("controller", ["I", "PID", "KPP"])
+def test_every_controller_serves_a_rosenbrock_method(controller):
+    control = {"reltol": 1e-4, "abstol": 1e-6, "dt0": 0.3, "controller": controller}
+    alg = "KPP_Rodas3"
+    problem, node = linearly_implicit(oscillator, oscillator_jac, oscillator_ft, alg, **control)
+    expected = plain(oscillator, alg, **OSCILLATOR, **control)
+    assert expected.rejected > 0
+    assert_follows(solve(problem, node, history=True), expected)
+
+
+@pytest.mark.parametrize("alg", ["Rosenbrock23", "Rodas4"])
+@pytest.mark.parametrize("controller", ["PI", "I", "PID"])
+def test_a_singular_matrix_rejects_the_step(alg, controller):
+    """The first attempt meets one, and the next size is that of an error of 2."""
+    tab = tableau(alg)
+    rate = 1.0 / (0.25 * (tab.d if alg == "Rosenbrock23" else tab.gamma))
+
+    def growing(xp, u, t):
+        return rate * u
+
+    def jac(xp, u, t):
+        return rate * xp.eye(2)
+
+    def ft(xp, u, t):
+        return xp.zeros(2)
+
+    control = {"dt0": 0.25, "dtmax": 0.25, "controller": controller}
+    problem, node = linearly_implicit(growing, jac, ft, alg, **control)
+    result = solve(problem, node, (0.0, 0.25), history=True)
+    derivatives = {"jac": lambda u, t: jac(np, u, t), "ft": lambda u, t: ft(np, u, t)}
+    expected = plain(growing, alg, [0.25], **derivatives, **control)
+    attempts = result.accepted + result.rejected
+    assert expected.rejected == attempts - len(expected.steps)
+    assert len(expected.errors) < attempts  # the singular attempt has no error
+    assert_follows(result, expected)
+    assert result.factorizations == attempts
+
+
+@pytest.mark.parametrize("dt", [None, 1.0])
+def test_the_stages_of_a_rosenbrock_method_are_checked_on_request(dt):
+    """Rodas4 decays a state to a small positive value through a negative stage."""
+
+    def decaying(xp, u, t):
+        return -6.0 * u
+
+    def jac(xp, u, t):
+        return -6.0 * xp.eye(2)
+
+    def ft(xp, u, t):
+        return xp.zeros(2)
+
+    step = plain_step_of_rosenbrock(
+        tableau("Rodas4"),
+        lambda u, t: decaying(np, u, t),
+        lambda u, t: jac(np, u, t),
+        None,
+        np.ones(2),
+        0.0,
+        1.0,
+    )
+    assert (step.u > 0.0).all()
+    assert np.min(step.stages) < 0.0
+
+    loose = {"dt0": 1.0, "reltol": 10.0, "abstol": 10.0} if dt is None else {}
+    problem, node = linearly_implicit(decaying, jac, ft, "Rodas4", u0=[1.0, 1.0], **loose)
+    codes = {}
+    for check in (False, True):
+        domain = Domain(nonnegative="all", check_stages=check)
+        result = solve(problem, replace(node, dt=dt, domain=domain), (0.0, 1.0), dt=1.0)
+        codes[check] = (result.retcode, result.rejected > 0)
+    assert codes[False] == ("Success", False)
+    assert codes[True] == (("Success", True) if dt is None else ("DomainViolation", False))
 
 
 # KPP's rule
@@ -497,7 +622,7 @@ class Halving:
 
 
 def test_the_loop_serves_any_method(monkeypatch):
-    monkeypatch.setattr(leaf_module, "step_method", lambda node, context: Halving())
+    monkeypatch.setattr(leaf_module, "step_method", lambda node, context, positions: Halving())
     problem, node = adaptive(draining, dt0=0.3, dtmax=0.3)
     result = solve(problem, node, (0.0, 0.375), history=True)
     steps, _ = leaf_steps(result)

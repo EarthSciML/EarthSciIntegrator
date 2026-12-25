@@ -13,7 +13,6 @@ import numpy as np
 import pytest
 
 from earthsci_integrator.errors import ConfigError, UnsupportedError
-from earthsci_integrator.kernels.linearized import Work
 from earthsci_integrator.operators.interface import (
     BlockDiagonalLayout,
     DenseLayout,
@@ -21,7 +20,6 @@ from earthsci_integrator.operators.interface import (
     no_document_fault,
 )
 from earthsci_integrator.problem import Problem, StateLayout
-from earthsci_integrator.program.carry import initial_carry
 from earthsci_integrator.program.linearization import build_linearization
 from earthsci_integrator.schedule import LinsolveSpec
 from exact_operators import cell_problem
@@ -301,13 +299,3 @@ def test_program_size_does_not_depend_on_the_number_of_cells(rng):
         return jax.jit(solved).lower(problem.u0, problem.p).as_text().count("\n")
 
     assert lines(3) == lines(300)
-
-
-def test_work_is_counted_for_its_leaf():
-    problem = cell_problem()
-    context = context_of(problem, leaf("only", "reaction"))
-    counts = initial_carry(context, problem.u0, problem.p, 0.0).counts
-    work = Work(rhs=jnp.int64(6), jacobians=jnp.int64(1), factorizations=jnp.int64(2))
-    counts = counts.with_work(0, work).with_work(0, work)
-    assert [int(count[0]) for count in counts.work[:3]] == [12, 2, 4]
-    assert (counts.accepted[0], counts.rejected[0]) == (0, 0)

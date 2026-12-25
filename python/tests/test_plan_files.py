@@ -114,11 +114,18 @@ def test_what_can_run_and_what_stops_the_rest(directory):
     def runs(node):
         match node:
             case LeafNode():
-                extras = node.frozen or node.freeze or node.domain.nonnegative
+                clips = node.domain.on_violation == "clip" and not node.is_adaptive
+                stages = node.domain.check_stages and tableau(node.alg).family == "explicit_rk"
+                bounded = node.domain.nonnegative and (clips or stages)
+                extras = node.frozen or node.freeze or bounded
                 scoped = node.is_adaptive and node.control.dt_scope != "global"
-                explicit = tableau(node.alg).family == "explicit_rk"
+                family = tableau(node.alg).family
+                direct = node.linsolve is None or (
+                    node.linsolve.kind in ("dense_lu", "block_lu") and node.jacobian == "symbolic"
+                )
+                built = family == "explicit_rk" or (family == "rosenbrock" and direct)
                 double = config.precision[node.id] == PrecisionRoles()
-                return explicit and double and not scoped and not extras
+                return built and double and not scoped and not extras
             case SequenceNode() | StrangNode() | MapNode():
                 return True
             case _:

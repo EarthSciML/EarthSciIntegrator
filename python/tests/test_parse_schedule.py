@@ -71,6 +71,7 @@ from earthsci_integrator.schedule import (
     UnderrelaxFrozen,
     walk,
 )
+from earthsci_integrator.tableau import tableau
 from hand_built import Formula, context_of
 
 CONFORMANCE = Path(__file__).parents[2] / "tests" / "conformance"
@@ -847,13 +848,16 @@ STREAMED = Output(
     sinks=(OutputSink(path="p", group="", times=(1.0,), axes={}, variables={}),),
 )
 
+ROSENBROCK = {"leaf": "a", "alg": "Rodas4", "dt": 1}
+
 NOT_IMPLEMENTED = [
     ("the coupled node", CoupledNode(id="n", operators=("a",), alg="Rodas4")),
     ("the subcycle node", SubcycleNode(id="n", child=parse_node(LEAF), n=2)),
     ("the every node", EveryNode(id="n", child=parse_node(LEAF), period=1.0)),
     ("the solve node", method_of(NEWTON)),
     ("the split_explicit node", parse_node({"split_explicit": SPLIT})),
-    ("alg 'Rodas4'", parse_node({"leaf": "a", "alg": "Rodas4"})),
+    ("jacobian 'fd'", parse_node({**ROSENBROCK, "jacobian": "fd"})),
+    ("linsolve 'banded'", parse_node({**ROSENBROCK, "linsolve": "banded"})),
     ("alg 'BackwardEuler'", parse_node({"leaf": "a", "alg": "BackwardEuler", "dt": 1})),
     (
         "dt_scope 'cell' of a leaf that chooses its own steps",
@@ -935,16 +939,19 @@ def test_the_table_agrees_with_run_on_the_settings(construct, settings):
     first = "a leaf whose interval depends on the state" if "step" in settings else construct
     assert error.value.construct == first
     # A node comes before the settings, and the first node before the second.
-    schedule = {"sequence": [LEAF, {"id": "n", "leaf": "a", "alg": "Rodas4"}, SOLVE]}
-    with pytest.raises(UnsupportedError, match=r"alg 'Rodas4'.*'n'"):
+    schedule = {"sequence": [LEAF, {"id": "n", "leaf": "a", "alg": "TRBDF2"}, SOLVE]}
+    with pytest.raises(UnsupportedError, match=r"alg 'TRBDF2'.*'n'"):
         require_supported(replace(config, schedule=parse_node(schedule)))
 
 
-def explicit(raw):
-    """Whether a conformance case has explicit methods and no substeps."""
+FAMILIES = ("explicit_rk", "rosenbrock")
+
+
+def supported(raw):
+    """Whether a conformance case has no Newton iteration and no substeps."""
     if "sequence" in raw or "strang" in raw:
-        return all(explicit(child) for child in raw.get("sequence", raw.get("strang")))
-    return "map" in raw or ("leaf" in raw and "jacobian" not in raw)
+        return all(supported(child) for child in raw.get("sequence", raw.get("strang")))
+    return "map" in raw or ("leaf" in raw and tableau(raw["alg"]).family in FAMILIES)
 
 
 @pytest.mark.parametrize("name", CASES)
@@ -955,13 +962,14 @@ def test_the_conformance_cases_of_hand_written_problems(name):
         schedule=parse_node(raw["schedule"]),
         step=MacroStep(dt=float(raw["step"]["dt"])),
     )
-    if explicit(raw["schedule"]):
+    if supported(raw["schedule"]):
         require_supported(config)
         return
     first = next(
         node
         for node in walk(config.schedule)
-        if isinstance(node, SubcycleNode) or (isinstance(node, LeafNode) and node.linsolve)
+        if isinstance(node, SubcycleNode)
+        or (isinstance(node, LeafNode) and tableau(node.alg).family not in FAMILIES)
     )
     with pytest.raises(UnsupportedError) as error:
         require_supported(config)
@@ -972,7 +980,9 @@ def test_the_conformance_cases_of_hand_written_problems(name):
         assert error.value.construct == f"alg {first.alg!r}"
 
 
-def test_the_explicit_cases_are_all_here():
-    supported = [name for name, case in CASES.items() if explicit(case["run_config"]["schedule"])]
-    # Nine methods on the decay problem and its gradient, five runs of the oscillator, one map.
-    assert len(supported) == 16
+def test_the_supported_cases_are_all_here():
+    names = [name for name, case in CASES.items() if supported(case["run_config"]["schedule"])]
+    # On the decay problem nine explicit and six Rosenbrock methods and two gradients, on the
+    # oscillator five nonstiff and three stiff runs, three of Robertson's problem, two of the
+    # photostationary cells, four split runs of advection and reaction, and one map.
+    assert len(names) == 35

@@ -32,7 +32,6 @@ from earthsci_integrator.schedule import (
     StrangNode,
     SubcycleNode,
 )
-from earthsci_integrator.tableau import tableau
 from exact_operators import cell_problem, small_problem
 from hand_built import leaf
 from plain_run import plain_steps, plain_walk, spec_of
@@ -174,8 +173,6 @@ def test_nested_leaves_take_the_steps_of_a_plain_walk():
     assert [steps.node for steps in clock.leaves] == list(context.table_numbers)
     for node, _, _ in plain_walk(NESTED, 0.0, 1.0):
         steps = by_name[node.id]
-        c = np.array(tableau(node.alg).c)
-        np.testing.assert_allclose(steps.stage_t, steps.t[:, None] + steps.h[:, None] * c)
         assert steps.computed.all()
 
 
@@ -312,10 +309,9 @@ def check_segment(clock, inputs, first, count):
         in_segment = np.repeat(mine, leaf_steps.steps)
         np.testing.assert_array_equal(table.t[:rows], leaf_steps.t[in_segment])
         np.testing.assert_array_equal(table.h[:rows], leaf_steps.h[in_segment])
-        np.testing.assert_array_equal(table.stage_t[:rows], leaf_steps.stage_t[in_segment])
         # Both cursors, after the last invocation too, point at an entry of the table.
         assert calls < table.steps.size
-        assert rows < table.t.size == table.h.size == table.sample.size == len(table.stage_t)
+        assert rows < table.t.size == table.h.size == table.sample.size
 
 
 def test_samples_are_numbered_from_the_start_of_the_segment():
