@@ -6,6 +6,7 @@ import numpy as np
 from earthsci_integrator.operators.interface import MapEvaluation, no_document_fault, ok
 from earthsci_integrator.problem import Problem, StateLayout
 from earthsci_integrator.schedule import (
+    AlternateMethod,
     Control,
     Domain,
     FrozenOperator,
@@ -13,6 +14,7 @@ from earthsci_integrator.schedule import (
     LinsolveSpec,
     MacroStep,
     MapNode,
+    Newton,
     SequenceNode,
     StrangNode,
     SubcycleNode,
@@ -20,12 +22,14 @@ from earthsci_integrator.schedule import (
 from exact_operators import cell_problem, small_problem
 from hand_built import Formula, leaf, with_operators
 from plain_run import spec_of
+from solve_schedules import coupled_problem, schedule
 from test_split_explicit import BOTH_SIZES, LINEARIZED, fluid, split
 
 CELLS = 5
 TIGHT = Control(reltol=1e-6, abstol=1e-8)
 DENSE = LinsolveSpec(kind="dense_lu")
 BLOCKS = LinsolveSpec(kind="block_lu")
+SAFE = AlternateMethod(iteration=Newton(), linesearch="backtracking", maxiter=50)
 CLIPS = Domain(nonnegative="all", on_violation="clip")
 IMPLICIT = ("BackwardEuler", "TRBDF2", "Kvaerno3", "Kvaerno4")
 
@@ -130,7 +134,14 @@ def _split_run(**options):
     return calm, sequence(node, warm), 0.1, (0.5,)
 
 
+def _solving():
+    """Two leaves around a solve that needs its recovery action in some macro steps."""
+    problem = coupled_problem()
+    return problem, schedule(problem, maxiter=3, recover=(SAFE,)), 0.1, ()
+
+
 RUNS = {
+    "a solve": _solving,
     "explicit, fixed": lambda: (cell_problem(CELLS), sequence(transport(dt=0.03)), 0.1, ()),
     "explicit, chosen": lambda: (
         cell_problem(CELLS),
