@@ -793,6 +793,13 @@ impl ForcingTimeline {
             .or_insert(why);
     }
 
+    /// Why the array parameter `name` was read when the plan was loaded, if
+    /// it was.
+    pub(crate) fn fixed(&self, name: &str) -> Option<String> {
+        let fixed = self.inputs.fixed.lock().expect("array inputs");
+        fixed.get(name).cloned()
+    }
+
     /// Records the host's allowed array inputs and the declared array
     /// parameters, for reporting attempts to set one the host did not name.
     pub(crate) fn name_array_inputs(&self, names: BTreeSet<String>, declared: BTreeSet<String>) {

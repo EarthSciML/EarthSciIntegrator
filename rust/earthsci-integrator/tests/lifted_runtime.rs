@@ -1,0 +1,287 @@
+//! Runs of a lifted plan (spec/plan.md §7.8): every cell has the bits of the
+//! column planned and run alone with that cell's parameters.
+
+use earthsci_integrator::forcing::DataOptions;
+use earthsci_integrator::lifted::{load_lifted_plan_files, LiftedSpec};
+use earthsci_integrator::planned::load_plan_files;
+use earthsci_integrator::schedule::RunSpec;
+use earthsci_integrator_planner::astdiff::AstDiffBands;
+use earthsci_integrator_planner::{plan, Options};
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::path::Path;
+
+fn op(name: &str, args: Value) -> Value {
+    json!({"op": name, "args": args})
+}
+
+fn d(x: &str) -> Value {
+    json!({"op": "D", "args": [x], "wrt": "t"})
+}
+
+/// A column of three levels: a stiff loss whose rate is an observed of
+/// parameters (kept), mixing along `lev`, an unknown solved at every macro
+/// step, and an initial value that reads a parameter.
+fn column(values: &[(&str, Value)]) -> Value {
+    let read = |k: Value| op("index", json!(["q", k]));
+    let below = json!({"op": "ifelse", "args": [
+        op("==", json!(["k", 1])),
+        read(json!("k")),
+        read(op("max", json!([op("-", json!(["k", 1])), 1])))
+    ]});
+    let mixing = json!({
+        "op": "faq", "args": ["q"], "output_idx": ["k"], "ranges": {"k": {"from": "lev"}},
+        "expr": op("*", json!(["mix", op("-", json!([below, read(json!("k"))]))]))
+    });
+    let w = op("index", json!(["w", "k"]));
+    let mut doc = json!({
+        "esm": "2.6.0", "metadata": {"name": "Column"},
+        "index_sets": {"lev": {"kind": "interval", "size": 3}},
+        "models": {"Column": {
+            "variables": {
+                "T": {"type": "unknown", "shape": ["lev"], "default": 1.0},
+                "q": {"type": "unknown", "shape": ["lev"], "default": 0.5},
+                "w": {"type": "unknown", "shape": ["lev"], "default": 1.0},
+                "rate": {"type": "parameter", "default": 2.0},
+                "flux": {"type": "parameter", "default": 0.25},
+                "start": {"type": "parameter", "default": 0.5},
+                "profile": {"type": "parameter", "shape": ["lev"], "default": [0.1, 0.2, 0.3]},
+                "mix": {"type": "parameter", "default": 0.125},
+                "scaled": {"type": "unknown", "shape": ["lev"]}
+            },
+            "equations": [
+                {"lhs": "scaled", "rhs": op("*", json!([op("exp", json!(["rate"])), "profile"]))},
+                {"lhs": d("T"), "rhs": op("+", json!([
+                    op("*", json!([op("-", json!(["scaled"])), "T", "T"])), "flux", "w"
+                ]))},
+                {"lhs": d("q"), "rhs": op("+", json!([mixing, "profile"]))},
+                {"lhs": 0.0, "rhs": {
+                    "op": "faq", "args": ["w"], "output_idx": ["k"], "ranges": {"k": {"from": "lev"}},
+                    "expr": op("-", json!([op("*", json!([w, w, w])), op("+", json!(["rate", "flux"]))]))
+                }},
+                {"lhs": {"op": "ic", "args": ["q"]}, "rhs": op("*", json!(["start", "profile"]))}
+            ]
+        }}
+    });
+    for (name, value) in values {
+        doc["models"]["Column"]["variables"][*name]["default"] = value.clone();
+    }
+    doc
+}
+
+const X: usize = 3;
+const Y: usize = 2;
+
+/// The value a surface supplies at the cell `(x, y)`: `flux` spans four
+/// orders of magnitude, so the cells' adaptive steps differ.
+fn flux(x: usize, y: usize) -> f64 {
+    0.01 * 7.0f64.powi((x + X * y) as i32)
+}
+
+fn profile(x: usize, y: usize, k: usize) -> f64 {
+    0.1 + 0.07 * x as f64 + 0.3 * y as f64 + 0.01 * (k * k) as f64
+}
+
+fn start(x: usize) -> f64 {
+    0.4 + 0.1 * x as f64
+}
+
+const RATE: f64 = 1.75;
+
+/// The column lifted over `x` and `y`, a surface supplying `flux` and
+/// `profile` per cell, `start` per cell and `rate` once.
+fn host() -> Value {
+    let grid = |f: &dyn Fn(usize, usize) -> Value| -> Value {
+        (0..X)
+            .map(|x| (0..Y).map(|y| f(x, y)).collect::<Value>())
+            .collect()
+    };
+    let levels = |x, y| (0..3).map(|k| json!(profile(x, y, k))).collect::<Value>();
+    let map = |from: &str, to: &str| json!({"type": "variable_map", "from": from, "to": to, "transform": "param_to_var"});
+    json!({
+        "esm": "2.6.0", "metadata": {"name": "Host"},
+        "index_sets": {
+            "lev": {"kind": "interval", "size": 3},
+            "x": {"kind": "interval", "size": X}, "y": {"kind": "interval", "size": Y}
+        },
+        "models": {
+            "Column": {"ref": "./column.esm", "model": "Column", "lift_over": ["x", "y"]},
+            "Surface": {
+                "variables": {
+                    "flux": {"type": "parameter", "shape": ["x", "y"], "default": grid(&|x, y| json!(flux(x, y)))},
+                    "half": {"type": "parameter", "shape": ["x", "y", "lev"], "default": grid(&levels)},
+                    "start": {"type": "parameter", "shape": ["x", "y"], "default": grid(&|x, _| json!(start(x)))},
+                    "rate": {"type": "parameter", "default": RATE}
+                },
+                "equations": []
+            }
+        },
+        "coupling": [
+            map("Surface.flux", "Column.flux"), map("Surface.half", "Column.profile"),
+            map("Surface.start", "Column.start"), map("Surface.rate", "Column.rate")
+        ]
+    })
+}
+
+fn run_config(lifted: bool) -> Value {
+    let mut rc = json!({
+        "esm_integrator": "0.1.0", "model": "host.esm",
+        "time": {"start": 0, "duration": 1},
+        "axes": {"vertical": "lev"},
+        "operators": {
+            "chem": {"select": {"variables": "Column.T"}},
+            "mixing": {"select": {"variables": "Column.q"}},
+            "balance": {"select": {"variables": "Column.w"}}
+        },
+        "schedule": {"sequence": [
+            {"solve": "balance", "unknowns": ["Column.w"], "method": {"newton": {}, "converged": {"residual": 1e-12}, "maxiter": 50}},
+            {"leaf": "chem", "alg": "Rodas4", "control": {"dt0": 0.01, "abstol": 1e-8, "reltol": 1e-8}},
+            {"leaf": "mixing", "alg": "SSPRK33", "dt": 0.05}
+        ]},
+        "step": {"dt": 0.25}
+    });
+    if lifted {
+        rc["esm_integrator"] = json!("0.2.0");
+        rc["lifts"] = json!("recorded");
+    }
+    rc
+}
+
+fn planned(case: &str, column: &Value, host: &Value, rc: &Value) -> BTreeMap<String, Vec<u8>> {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("lifted-runtime")
+        .join(case);
+    std::fs::create_dir_all(&dir).unwrap();
+    for (name, v) in [("column.esm", column), ("host.esm", host), ("run.json", rc)] {
+        std::fs::write(dir.join(name), serde_json::to_vec(v).unwrap()).unwrap();
+    }
+    plan(&dir.join("run.json"), &Options::default(), &AstDiffBands)
+        .unwrap_or_else(|e| panic!("{case}: {e}"))
+        .files()
+        .unwrap()
+}
+
+fn lifted_files(case: &str) -> BTreeMap<String, Vec<u8>> {
+    planned(case, &column(&[]), &host(), &run_config(true))
+}
+
+const SAVE: [f64; 2] = [0.5, 1.0];
+
+#[test]
+fn every_cell_has_the_bits_of_the_column_alone() {
+    let plan =
+        load_lifted_plan_files::<f64>(&lifted_files("run"), &DataOptions::default()).unwrap();
+    let spec = LiftedSpec::new(plan, Some(&SAVE)).unwrap();
+    assert_eq!(spec.cells(), X * Y);
+    let run = spec.forward().unwrap();
+    let times: Vec<f64> = run.outputs.iter().map(|(t, _)| *t).collect();
+    assert_eq!(times, [0.0, 0.5, 1.0]);
+
+    let mut accepted = Vec::new();
+    for (c, (x, y)) in (0..Y).flat_map(|y| (0..X).map(move |x| (x, y))).enumerate() {
+        let levels: Vec<f64> = (0..3).map(|k| profile(x, y, k)).collect();
+        let mut alone = host();
+        let column = column(&[
+            ("flux", json!(flux(x, y))),
+            ("profile", json!(levels)),
+            ("start", json!(start(x))),
+            ("rate", json!(RATE)),
+        ]);
+        let models = alone["models"].as_object_mut().unwrap();
+        models.remove("Surface");
+        models["Column"]
+            .as_object_mut()
+            .unwrap()
+            .remove("lift_over");
+        alone["coupling"] = json!([]);
+        let files = planned(&format!("alone-{c}"), &column, &alone, &run_config(false));
+        let lp = load_plan_files::<f64>(&files).unwrap();
+        let one = RunSpec::with_problem(lp.problem, &lp.run_config, lp.tspan, Some(&SAVE)).unwrap();
+        let want = one.forward(&one.u0(), &one.problem.p).unwrap();
+        assert_eq!(want.outputs.len(), run.outputs.len());
+        for ((t, whole), (_, u)) in run.outputs.iter().zip(&want.outputs) {
+            for (name, (start, ext)) in &one.problem.extents {
+                let n: usize = ext.iter().product();
+                let (at, extents) = spec.field(name).unwrap();
+                assert_eq!(extents, [&[X, Y], ext.as_slice()].concat());
+                let field = &whole[at];
+                for e in 0..n {
+                    assert_eq!(
+                        field[e * X * Y + c].to_bits(),
+                        u[start + e].to_bits(),
+                        "{name}[{e}] at x = {x}, y = {y}, t = {t}"
+                    );
+                }
+            }
+        }
+        accepted.push(want.accepted);
+    }
+    // The cells took steps of their own.
+    assert_eq!(run.accepted, accepted.iter().sum::<u64>());
+    assert!(accepted.iter().any(|a| *a != accepted[0]), "{accepted:?}");
+}
+
+/// A lifted plan is not run as one column, and an ordinary one has no lift.
+#[test]
+fn each_loader_refuses_the_other_plans() {
+    let files = lifted_files("refused");
+    let e = load_plan_files::<f64>(&files).err().unwrap().to_string();
+    assert!(e.contains("one cell of a lifted component"), "{e}");
+    let mut one = host();
+    one["models"]["Column"]
+        .as_object_mut()
+        .unwrap()
+        .remove("lift_over");
+    one["models"].as_object_mut().unwrap().remove("Surface");
+    one["coupling"] = json!([]);
+    let plain = planned("plain", &column(&[]), &one, &run_config(false));
+    let options = DataOptions::default();
+    let e = load_lifted_plan_files::<f64>(&plain, &options)
+        .err()
+        .unwrap();
+    assert!(e.to_string().contains("no entry lifts"), "{e}");
+
+    // An entry of a form this runtime does not know is refused, not passed over.
+    let edited = |edit: &dyn Fn(&mut Value)| {
+        let mut plan: Value = serde_json::from_slice(&files["plan.json"]).unwrap();
+        edit(&mut plan["lifts"][0]);
+        let mut files = files.clone();
+        files.insert("plan.json".into(), serde_json::to_vec(&plan).unwrap());
+        let e = load_lifted_plan_files::<f64>(&files, &options).err();
+        e.unwrap().to_string()
+    };
+    let e = edited(&|l| l["inputs"]["evaluated"] = json!("step"));
+    assert!(e.contains("\"step\""), "{e}");
+    let e = edited(&|l| l["order"] = json!("any"));
+    assert!(e.contains("order"), "{e}");
+    let e = edited(&|l| l["axes"][0]["size"] = json!(4));
+    assert!(e.contains("lift axes"), "{e}");
+}
+
+/// A solve reads the array its scale names when the plan is loaded, so it
+/// cannot be one value per cell.
+#[test]
+fn a_scale_supplied_per_cell_is_refused() {
+    let mut rc = run_config(true);
+    rc["schedule"]["sequence"][0]["method"]["scale"] = json!({"Column.w": "Column.profile"});
+    let files = planned("scale", &column(&[]), &host(), &rc);
+    let e = load_lifted_plan_files::<f64>(&files, &DataOptions::default())
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(
+        e.contains("Column.profile") && e.contains("the scale of Column.w"),
+        "{e}"
+    );
+}
+
+/// An error in one cell says which.
+#[test]
+fn a_failure_names_its_cell() {
+    let mut host = host();
+    host["models"]["Surface"]["variables"]["flux"]["default"][1][1] = json!(1e300);
+    let files = planned("failure", &column(&[]), &host, &run_config(true));
+    let plan = load_lifted_plan_files::<f64>(&files, &DataOptions::default()).unwrap();
+    let e = LiftedSpec::new(plan, None).unwrap().forward().unwrap_err();
+    assert!(e.to_string().contains("Column at x = 2, y = 2: "), "{e}");
+}

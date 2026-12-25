@@ -1,0 +1,480 @@
+//! Runs of a lifted plan (spec/plan.md §7.8): the plan describes one cell of
+//! the lift, and the run holds one such cell for every combination of indices
+//! on the lift axes. The cell's documents are built once. Each macro step then
+//! runs the whole schedule for one cell after another, each cell with its own
+//! state, parameters and solver memory (what a checkpoint of the cell alone
+//! holds), so a cell has the bits of the plan run for it alone.
+
+use crate::config::{increment_element, increment_range};
+use crate::forcing::DataOptions;
+use crate::planned::{InitialStates, LiftedFiles, LoadedPlan};
+use crate::schedule::{check_fixed_parameters, RunSpec};
+use crate::tape::{Checkpoint, Tape};
+use crate::{Error, Scalar};
+use serde::Deserialize;
+use serde_json::{Map, Value};
+use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
+
+/// One lift axis and its extent.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Axis {
+    pub index_set: String,
+    pub size: usize,
+}
+
+/// Where a parameter of the cell takes its values from.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Input {
+    per_cell: bool,
+    /// The state of the inputs document that holds them.
+    value: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Inputs {
+    document: String,
+    evaluated: String,
+    parameters: BTreeMap<String, Input>,
+}
+
+/// An entry of the plan's `lifts`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Lift {
+    axes: Vec<Axis>,
+    components: Vec<String>,
+    inputs: Option<Inputs>,
+}
+
+/// A loaded lifted plan: its one cell, and what each cell starts from.
+pub struct LiftedPlan<T: Scalar> {
+    /// The plan of one cell, at the parameters' defaults.
+    pub cell: LoadedPlan<T>,
+    /// The lift axes, the first fastest in the order of the cells.
+    pub axes: Vec<Axis>,
+    /// The lifted components, in document order.
+    pub components: Vec<String>,
+    /// Each cell's parameters, in the order of the cell's `param_names`.
+    pub p: Vec<Vec<f64>>,
+    /// Each cell's initial state, in canonical order.
+    pub u0: Vec<Vec<f64>>,
+}
+
+/// Loads the lifted plan in the directory `dir`.
+pub fn load_lifted_plan<T: Scalar>(dir: &Path, data: &DataOptions) -> Result<LiftedPlan<T>, Error> {
+    load(LiftedFiles::Dir(dir), data)
+}
+
+/// [`load_lifted_plan`] of a plan held in memory, its files by their paths
+/// relative to the plan directory.
+pub fn load_lifted_plan_files<T: Scalar>(
+    files: &BTreeMap<String, Vec<u8>>,
+    data: &DataOptions,
+) -> Result<LiftedPlan<T>, Error> {
+    load(LiftedFiles::Memory(files), data)
+}
+
+/// Whether the plan in the directory `dir` is a lifted one.
+pub fn is_lifted(dir: &Path) -> Result<bool, Error> {
+    Ok(LiftedFiles::Dir(dir).plan()?.get("lifts").is_some())
+}
+
+/// The values of one parameter of the cell: its own shape, and one value of
+/// that shape for the run or one per cell, the cells fastest.
+struct Values {
+    per_cell: bool,
+    shape: Vec<usize>,
+    values: Vec<f64>,
+}
+
+impl Values {
+    /// The parameter's values at the cell `c` of `cells`, column-major.
+    fn at(&self, c: usize, cells: usize) -> impl Iterator<Item = f64> + '_ {
+        let (first, step) = if self.per_cell { (c, cells) } else { (0, 1) };
+        self.values.iter().copied().skip(first).step_by(step)
+    }
+}
+
+fn load<T: Scalar>(files: LiftedFiles<'_>, data: &DataOptions) -> Result<LiftedPlan<T>, Error> {
+    let cfg = |m: String| Error::Config(m);
+    let plan = files.plan()?;
+    let entries: Vec<Lift> = match plan.get("lifts") {
+        Some(v) => {
+            serde_json::from_value(v.clone()).map_err(|e| cfg(format!("plan.json: lifts: {e}")))?
+        }
+        None => return Err(cfg("plan.json: the plan has no entry lifts".into())),
+    };
+    let [lift] = <[Lift; 1]>::try_from(entries)
+        .map_err(|e| cfg(format!("plan.json: {} entries of lifts, not one", e.len())))?;
+    let cells: usize = lift.axes.iter().map(|a| a.size).product();
+    if lift.axes.is_empty() || cells == 0 {
+        return Err(cfg("plan.json: lifts names no cell".into()));
+    }
+    let tspan = match (plan["time"]["start"].as_f64(), plan["time"]["end"].as_f64()) {
+        (Some(a), Some(b)) => (a, b),
+        _ => return Err(cfg("plan.json: no time interval".into())),
+    };
+    let inputs = match &lift.inputs {
+        Some(inputs) => evaluate(files, inputs, &lift.axes, data, tspan)?,
+        None => BTreeMap::new(),
+    };
+    let arrays: Vec<String> = inputs
+        .iter()
+        .filter(|(_, v)| !v.shape.is_empty())
+        .map(|(name, _)| name.clone())
+        .collect();
+    let cell: LoadedPlan<T> = files.cell(data, &arrays)?;
+    if !cell.timeline.refresh_times().is_empty() || plan.get("forcing").is_some() {
+        return Err(Error::Unimplemented(
+            "a lifted component fed by data (spec/plan.md §7.8)".into(),
+        ));
+    }
+    let p = parameters(&cell, &inputs, cells)?;
+    let u0 = initial_states(&cell, &inputs, cells)?;
+    Ok(LiftedPlan {
+        cell,
+        axes: lift.axes,
+        components: lift.components,
+        p,
+        u0,
+    })
+}
+
+/// The values of the cell's supplied parameters, evaluated once.
+fn evaluate(
+    files: LiftedFiles<'_>,
+    inputs: &Inputs,
+    axes: &[Axis],
+    data: &DataOptions,
+    tspan: (f64, f64),
+) -> Result<BTreeMap<String, Values>, Error> {
+    let cfg = |m: String| Error::Config(format!("{}: {m}", inputs.document));
+    if inputs.evaluated != "start" {
+        return Err(cfg(format!(
+            "it is evaluated {:?}, which this runtime does not know",
+            inputs.evaluated
+        )));
+    }
+    let mut states = files.evaluate(&inputs.document, data, tspan)?;
+    let lead: Vec<usize> = axes.iter().map(|a| a.size).collect();
+    let mut out = BTreeMap::new();
+    for (name, input) in &inputs.parameters {
+        let (mut shape, values) = states
+            .remove(&input.value)
+            .ok_or_else(|| cfg(format!("it has no state {} for {name}", input.value)))?;
+        if input.per_cell {
+            if !shape.starts_with(&lead) {
+                return Err(cfg(format!(
+                    "{} has the extents {shape:?}, which do not start with the lift axes' {lead:?}",
+                    input.value
+                )));
+            }
+            shape.drain(..lead.len());
+        }
+        out.insert(
+            name.clone(),
+            Values {
+                per_cell: input.per_cell,
+                shape,
+                values,
+            },
+        );
+    }
+    Ok(out)
+}
+
+/// Every cell's parameters: the plan's, with the supplied ones at the cell.
+fn parameters<T: Scalar>(
+    cell: &LoadedPlan<T>,
+    inputs: &BTreeMap<String, Values>,
+    cells: usize,
+) -> Result<Vec<Vec<f64>>, Error> {
+    let names = &cell.problem.param_names;
+    let mut out = vec![cell.problem.p.clone(); cells];
+    for (name, value) in inputs {
+        if let Some(why) = cell
+            .timeline
+            .fixed(name)
+            .filter(|_| !value.shape.is_empty())
+        {
+            return Err(Error::Unimplemented(format!(
+                "{name} is supplied per cell of the lift, and {why} reads its default when the plan is loaded"
+            )));
+        }
+        let n = value.shape.iter().product();
+        let range = if value.shape.is_empty() {
+            let i = names.iter().position(|x| x == name).ok_or_else(|| {
+                Error::Config(format!(
+                    "plan.json: lifts supplies {name}, which is no parameter of the cell"
+                ))
+            })?;
+            i..i + 1
+        } else if names.contains(&increment_element(name, 0)) {
+            increment_range(names, name, n).ok_or_else(|| {
+                Error::Config(format!(
+                    "plan.json: lifts supplies {name} with {n} elements, not the parameter's"
+                ))
+            })?
+        } else {
+            // No document of the cell reads the array.
+            continue;
+        };
+        for (c, p) in out.iter_mut().enumerate() {
+            for (slot, x) in p[range.clone()].iter_mut().zip(value.at(c, cells)) {
+                *slot = x;
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Every cell's initial state: the plan's, or where an `ic` equation reads a
+/// supplied parameter the one EarthSciAST gives with the cell's values, built
+/// once for each distinct set of them.
+fn initial_states<T: Scalar>(
+    cell: &LoadedPlan<T>,
+    inputs: &BTreeMap<String, Values>,
+    cells: usize,
+) -> Result<Vec<Vec<f64>>, Error> {
+    let own = || Ok(vec![cell.problem.u0.clone(); cells]);
+    let Some(initial) = &cell.initial else {
+        return own();
+    };
+    let read: Vec<(&String, &Values)> = inputs
+        .iter()
+        .filter(|(name, _)| initial.ic_reads.contains(*name))
+        .collect();
+    if read.is_empty() {
+        return own();
+    }
+    let mut built: HashMap<Vec<u64>, Vec<f64>> = HashMap::new();
+    (0..cells)
+        .map(|c| {
+            let key = read
+                .iter()
+                .flat_map(|(_, v)| v.at(c, cells).map(f64::to_bits))
+                .collect();
+            if let Some(u) = built.get(&key) {
+                return Ok(u.clone());
+            }
+            let u = initial_state(initial, &read, c, cells)?;
+            built.insert(key, u.clone());
+            Ok(u)
+        })
+        .collect()
+}
+
+fn initial_state(
+    initial: &InitialStates,
+    read: &[(&String, &Values)],
+    c: usize,
+    cells: usize,
+) -> Result<Vec<f64>, Error> {
+    let defaults: Map<String, Value> = read
+        .iter()
+        .map(|(name, v)| {
+            let x: Vec<f64> = v.at(c, cells).collect();
+            ((*name).clone(), nested(&x, &v.shape, 0, 1))
+        })
+        .collect();
+    initial.with_defaults(&defaults)
+}
+
+/// Column-major values as a document writes a `default`: nested arrays, the
+/// first index outermost.
+fn nested(x: &[f64], shape: &[usize], at: usize, stride: usize) -> Value {
+    match shape {
+        [] => Value::from(x[at]),
+        [n, rest @ ..] => (0..*n)
+            .map(|i| nested(x, rest, at + i * stride, stride * n))
+            .collect(),
+    }
+}
+
+/// A run of a lifted plan. Its run-time options (threads, lanes) are those of
+/// [`spec`](Self::spec), one cell's run.
+pub struct LiftedSpec<T: Scalar> {
+    pub spec: RunSpec<T>,
+    axes: Vec<Axis>,
+    components: Vec<String>,
+    p: Vec<Vec<f64>>,
+    u0: Vec<Vec<T>>,
+}
+
+/// The result of a run of a lifted plan.
+#[derive(Debug, Clone)]
+pub struct LiftedRun<T> {
+    /// `(t, u)` at each output time, `u` the whole field: element `d` of the
+    /// cell's canonical order at cell `c` of `n` is `u[d * n + c]`. Every
+    /// state is then column-major over the lift axes followed by its own
+    /// (spec/plan.md §7.8).
+    pub outputs: Vec<(f64, Vec<T>)>,
+    /// Accepted and rejected steps and right-hand-side calls, summed over the
+    /// cells.
+    pub accepted: u64,
+    pub rejected: u64,
+    pub rhs_calls: u64,
+}
+
+impl<T: Scalar> LiftedSpec<T> {
+    /// The run of the loaded plan, with outputs at `saveat` as
+    /// [`RunSpec::with_problem`] takes them.
+    pub fn new(plan: LiftedPlan<T>, saveat: Option<&[f64]>) -> Result<Self, Error> {
+        let cell = plan.cell;
+        let spec = RunSpec::with_problem(cell.problem, &cell.run_config, cell.tspan, saveat)?;
+        for (what, present) in [
+            ("step.limits", spec.limits.is_some()),
+            ("output sinks", spec.planned_output.is_some()),
+            ("restart files", spec.restart.is_some()),
+            ("an adjoint", spec.functional.is_some()),
+            (
+                "the xla_step backend",
+                spec.backend == crate::xla_step::StepBackend::XlaStep,
+            ),
+        ] {
+            if present {
+                return Err(Error::Unimplemented(format!(
+                    "{what} in a run of a lifted plan (spec/plan.md §7.8)"
+                )));
+            }
+        }
+        let out = LiftedSpec {
+            spec,
+            axes: plan.axes,
+            components: plan.components,
+            u0: plan
+                .u0
+                .iter()
+                .map(|u| u.iter().map(|&x| T::from_f64(x)).collect())
+                .collect(),
+            p: plan.p,
+        };
+        for (c, (u, p)) in out.u0.iter().zip(&out.p).enumerate() {
+            check_fixed_parameters(&out.spec.problem, p)
+                .and_then(|()| out.spec.check_initial_state(u))
+                .map_err(|e| out.at_cell(c, e))?;
+        }
+        Ok(out)
+    }
+
+    /// The number of cells of the lift.
+    pub fn cells(&self) -> usize {
+        self.p.len()
+    }
+
+    /// The elements of the state `name` in a run's whole field, and its
+    /// extents, the lift axes first; `None` for a name that is no state.
+    pub fn field(&self, name: &str) -> Option<(std::ops::Range<usize>, Vec<usize>)> {
+        let (start, own) = self.spec.problem.extents.get(name)?;
+        let (n, cells) = (own.iter().product::<usize>(), self.cells());
+        let extents = self.axes.iter().map(|a| a.size).chain(own.iter().copied());
+        Some((start * cells..(start + n) * cells, extents.collect()))
+    }
+
+    /// `e`, saying in which cell it arose (indices from 1).
+    fn at_cell(&self, c: usize, e: Error) -> Error {
+        let mut rest = c;
+        let at: Vec<String> = self
+            .axes
+            .iter()
+            .map(|a| {
+                let i = rest % a.size;
+                rest /= a.size;
+                format!("{} = {}", a.index_set, i + 1)
+            })
+            .collect();
+        let at = format!("{} at {}", self.components.join(", "), at.join(", "));
+        match e {
+            Error::Config(m) => Error::Config(format!("{at}: {m}")),
+            Error::Run(m) => Error::Run(format!("{at}: {m}")),
+            Error::Unimplemented(m) => Error::Unimplemented(format!("{at}: {m}")),
+        }
+    }
+
+    /// Runs every cell forward from its initial state.
+    pub fn forward(&self) -> Result<LiftedRun<T>, Error> {
+        let (spec, cells) = (&self.spec, self.cells());
+        let t0 = spec.tspan.0;
+        let mut now: Vec<Checkpoint<T>> = self
+            .u0
+            .iter()
+            .zip(&self.p)
+            .map(|(u, p)| Checkpoint {
+                macro_index: 0,
+                t: t0,
+                u: u.clone(),
+                leaves: spec.schedule.initial_persist(),
+                p: p.clone(),
+                every: HashMap::new(),
+            })
+            .collect();
+        let mut out = LiftedRun {
+            outputs: Vec::new(),
+            accepted: 0,
+            rejected: 0,
+            rhs_calls: 0,
+        };
+        let mut save = |t: f64, c: usize, u: &[T]| {
+            // The cells reach a time one after another; its field is there
+            // once the first has.
+            let i = match out.outputs.binary_search_by(|(x, _)| x.total_cmp(&t)) {
+                Ok(i) => i,
+                Err(i) => {
+                    let field = vec![T::from_f64(f64::NAN); u.len() * cells];
+                    out.outputs.insert(i, (t, field));
+                    i
+                }
+            };
+            for (d, x) in u.iter().enumerate() {
+                out.outputs[i].1[d * cells + c] = *x;
+            }
+        };
+        for (c, u) in self.u0.iter().enumerate() {
+            save(t0, c, u);
+        }
+        let wanted = |t: f64| spec.output_times.iter().any(|x| x.to_bits() == t.to_bits());
+        for (k, ends) in spec.bounds.windows(2).enumerate() {
+            let (ta, tb) = (ends[0], ends[1]);
+            for (c, cell) in now.iter_mut().enumerate() {
+                let step = spec
+                    .macro_step_with(
+                        k,
+                        &mut cell.u,
+                        &mut cell.leaves,
+                        &cell.p,
+                        (ta, tb, tb - ta),
+                        None,
+                        None,
+                        false,
+                        Some(&mut cell.every),
+                        None,
+                        None,
+                        // The cell's own guesses, as in a run of it alone.
+                        Some(&self.u0[c]),
+                    )
+                    .map_err(|e| self.at_cell(c, e))?;
+                if let Some(p) = step.p {
+                    cell.p = p;
+                }
+                let (accepted, rejected) = Tape {
+                    records: step.records,
+                }
+                .step_counts();
+                out.accepted += accepted;
+                out.rejected += rejected;
+                out.rhs_calls += step.rhs_calls;
+                for (t, u) in &step.stop_states {
+                    save(*t, c, u);
+                }
+                if wanted(tb) {
+                    save(tb, c, &cell.u);
+                }
+            }
+        }
+        Ok(out)
+    }
+}
