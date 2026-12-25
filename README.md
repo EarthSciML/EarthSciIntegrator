@@ -69,6 +69,7 @@ programs run in CI.
 | [`spec/`](spec/) | The normative specification: run config, planner and plan, methods and controllers, operator interface, tape, adjoint, toy problems, JSON Schemas, and method tableaus as data |
 | [`julia/EarthSciIntegrator.jl`](julia/EarthSciIntegrator.jl) | The Julia package |
 | [`rust/`](rust/) | The Rust crates: `earthsci-integrator` (core), `-planner`, `-solvers`, `-mpi` |
+| [`python/`](python/) | The Python package, a runtime for one device on JAX (under construction) |
 | [`tests/conformance/`](tests/conformance/) | The shared conformance suite: schema fixtures, planner fixtures and goldens, and the M1/M2 cases |
 | [`docs/`](docs/) | [Architecture](docs/architecture.md), [decisions and tradeoffs](docs/decisions.md), the [requirements survey](docs/survey.md), and [RFCs](docs/rfcs/) for changes needed in sibling repositories |
 | [`tools/`](tools/) | Scripts for goldens, tableau extraction and syncing package data |
@@ -85,10 +86,16 @@ julia --project=julia/EarthSciIntegrator.jl -e 'using Pkg; Pkg.test()'
 
 # Rust
 cargo test --manifest-path rust/Cargo.toml --workspace
+
+# Python (3.12+)
+pip install -e "./python[test,dev]"
+export JAX_ENABLE_X64=1
+(cd python && python -m pytest -q -n auto)
+python -m earthsci_integrator.conformance run --suite m1 --out build/python-results
 ```
 
-Both test suites write conformance result files. CI then compares the Julia results with the Rust results
-(conformance tier 3), using
+The Julia and Rust test suites and the Python conformance runner write conformance result files. CI then
+compares the results of each two of them (conformance tier 3), using
 [`tests/conformance/m1/compare_results.py`](tests/conformance/m1/compare_results.py).
 
 The Julia tests write their results and plans to a new temporary directory for each run and remove it at the
