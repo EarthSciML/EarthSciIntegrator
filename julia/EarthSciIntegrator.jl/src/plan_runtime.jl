@@ -1669,9 +1669,9 @@ struct PlannedOperator{R <: PlanDocument, J <: Union{Nothing, PlanDocument, Defe
     # order (`ordering`), else empty: `static_block_lu` eliminates a leaf's
     # blocks in it (D246).
     block_order::Vector{String}
-    # The points by row, `(row, index in points)` ascending, built at first
+    # Point indices grouped by row in band order, built at first
     # use: a solve's `G_z` visits only the points in its unknowns' rows.
-    by_row::DeferredBuild{Vector{Tuple{Int, Int}}}
+    by_row::DeferredBuild{Tuple{Vector{Int}, Vector{Int}}}
     # The forcing products by kind (`vjp_forcing`, `hess_forcing`,
     # `ft_vjp_forcing`; spec/plan.md §6.6, D286), those the plan gives.
     fprod::Dict{String, Any}
@@ -2141,8 +2141,28 @@ function _band_gather!(vals::Vector{Float64}, du::AbstractVector{Float64}, pts::
     return vals
 end
 
-"""The band points `points` by row: `(row, index in points)`, ascending."""
-points_by_row(points) = sort!(Tuple{Int, Int}[(r, k) for (k, (_, r, _)) in enumerate(points)])
+"""Row offsets and band point indices in each row, in band order."""
+function points_by_row(points, n)
+    pts = point_vector(points)
+    offsets = zeros(Int, n + 1)
+    for (_, r, _) in pts
+        offsets[r] += 1
+    end
+    # Convert exclusive ends to starts while filling each row backwards.
+    offsets[1] += 1
+    cumsum!(offsets, offsets)
+    indices = Vector{Int}(undef, length(pts))
+    for k in reverse(eachindex(pts))
+        r = pts[k][2]
+        offsets[r] -= 1
+        indices[offsets[r]] = k
+    end
+    return offsets, indices
+end
+
+function row_points((offsets, indices), r)
+    return view(indices, offsets[r]:(offsets[r + 1] - 1))
+end
 
 function jac!(op::PlannedOperator, out, u, p, t)
     return with_band_values(op, u, p, t) do vals
@@ -2392,22 +2412,22 @@ function bind_planned_leaf(ops, prob, id; nown = length(ops), jac_indices = 1:no
     L = first(ops).layout
     # A leaf restricted to a group of a subcycle (D196) holds some elements
     # of its variables: a variable is the leaf's when any of its DOFs is.
-    vars = [x for x in sort!(collect(keys(L.offset))) if any(d -> loc[d] > 0, _var_dofs(L, x))]
+    held = dofs_by_variable(L, leaf.dofs)
     # An operator with a block but a column or stencil locality (D224) keeps
     # its column storage unless a block solver asks for the blocks: a
     # `banded` leaf of such operators factors its columns as before.
     st = if all(o -> o.blockable, ops) && (block_solver !== nothing || all(o -> o.class == "pointwise", ops))
-        block_structure(L, vars, loc)
+        block_structure(L, held, leaf.dofs)
     else
         column_structure(ops[1:nown], ops[jac_indices], L, loc, length(leaf.dofs))
     end
     # A column leaf keeps its banded storage (a split leaf factors it banded).
     if interleave && length(ops) == 1 && !(st isa ColumnStructure) && (st isa DenseStructure || only(ops).class != "pointwise")
-        ib = interleaved_blocks(loc, only(ops).points, length(leaf.dofs))
+        ib = interleaved_blocks(only(ops), loc, leaf.dofs)
         ib === nothing || (st = ib)
     end
     if block_solver !== nothing && !(st isa BlockDiagonalStructure)
-        cb = cell_block_structure(ops[jac_indices], L, loc, vars, length(leaf.dofs))
+        cb = cell_block_structure(ops[jac_indices], L, loc, held, leaf.dofs)
         cb isa CellBlockStructure || throw(
             ConfigError("leaf $id: $block_solver needs block_diagonal or cell_block storage (operator-interface.md §8.3): $cb")
         )
@@ -2416,11 +2436,64 @@ function bind_planned_leaf(ops, prob, id; nown = length(ops), jac_indices = 1:no
     bg = prob.u0
     bound = map(ops) do o
         # A restricted operator's points in another group's rows are dropped.
-        project() = NTuple{3, Int}[(k, loc[r], loc[c]) for (k, (_, r, c)) in enumerate(o.points) if loc[c] > 0 && loc[r] > 0]
+        project() = leaf_points(o, loc, leaf.dofs)
         pts = o.points isa DeferredPoints ? DeferredPoints{3}(project) : project()
         LeafOperator(o, leaf, loc[o.writes], pts, st, bg, Vector{Float64}[], ReentrantLock())
     end
     return AbstractOperator[bound...], leaf
+end
+
+"""
+    dofs_by_variable(L, dofs) -> Vector{Tuple{String, UnitRange{Int}}}
+
+The state variables of layout `L` that hold any of the model DOFs `dofs`
+(ascending), in name order, each with the positions in `dofs` of its own. The
+cost depends on `dofs` and the number of variables, not on their extents: a
+leaf restricted to a group (D196) is bound once per group.
+"""
+function dofs_by_variable(L::DofLayout, dofs)
+    out = Tuple{String, UnitRange{Int}}[]
+    for x in sort!(collect(keys(L.offset)))
+        r = _var_dofs(L, x)
+        at = searchsortedfirst(dofs, first(r)):searchsortedlast(dofs, last(r))
+        isempty(at) || push!(out, (x, at))
+    end
+    return out
+end
+
+"""
+    leaf_points(op, loc, dofs) -> Vector{NTuple{3, Int}}
+
+The Jacobian points of the planned operator `op` between two DOFs of a leaf,
+as `(k, row, col)`: `k` the point's index in the operator's points, ascending,
+and the leaf's row and column. `dofs` are the leaf's model DOFs, ascending,
+and `loc` the leaf index of each model DOF, 0 outside the leaf. A leaf that
+holds a small part of the model reads the points in its own rows only.
+"""
+leaf_points(op::PlannedOperator, loc, dofs) = _leaf_points(op, point_vector(op.points), loc, dofs)
+function _leaf_points(op, pts::Vector{NTuple{3, Int}}, loc, dofs)
+    # Row lookup also costs a sort into band order. Estimate its logarithmic
+    # factor from the leaf size for a fixed number of bands per row.
+    row_cost = max(2, ndigits(length(dofs); base = 2))
+    ks = leaf_point_indices(op, pts, loc, dofs; row_cost)
+    out = NTuple{3, Int}[]
+    for k in ks
+        _, r, c = pts[k]
+        lr = loc[r]
+        lr > 0 || continue
+        lc = loc[c]
+        lc > 0 && push!(out, (k, lr, lc))
+    end
+    return ks isa AbstractUnitRange ? out : sort!(out)
+end
+
+# Storage checks can visit the candidate points without collecting or sorting them.
+function leaf_point_indices(op, pts, loc, dofs; row_cost = 2)
+    if row_cost * length(dofs) >= length(loc) || length(dofs) >= length(pts)
+        return eachindex(pts)
+    end
+    by_row = resolve(op.by_row)
+    return (k for r in dofs for k in row_points(by_row, r))
 end
 
 """
@@ -2449,11 +2522,22 @@ function interleaved_blocks(loc, points, n)
 end
 
 """
-    cell_block_structure(jac_ops, L, loc, vars, n) -> CellBlockStructure or String
+[`interleaved_blocks`](@ref) of a leaf of the model DOFs `dofs` for its one
+operator `op`, reading the points in the leaf's own rows ([`leaf_points`](@ref)).
+"""
+function interleaved_blocks(op::PlannedOperator, loc, dofs)
+    points = point_vector(op.points)
+    ks = leaf_point_indices(op, points, loc, dofs)
+    return interleaved_blocks(loc, (points[k] for k in ks), length(dofs))
+end
+
+"""
+    cell_block_structure(jac_ops, L, loc, held, dofs) -> CellBlockStructure or String
 
 The `cell_block` storage (spec/operator-interface.md §4, §8.3, D179) of a
-leaf of `n` DOFs whose state variables are `vars` (`loc` the leaf index of
-each model DOF, 0 outside the leaf), or why it has none. Every operator of
+leaf of the model DOFs `dofs` with the state variables `held`
+([`dofs_by_variable`](@ref); `loc` the leaf index of each model DOF, 0
+outside the leaf), or why it has none. Every operator of
 `jac_ops`, those whose Jacobian the method forms, is pointwise with
 `structure.block`; those of `cell_block` class name the same cell axes, and
 there is at least one; every state variable of the leaf is whole and holds
@@ -2466,7 +2550,7 @@ cell blocks.
 A leaf reads the states' shapes and resolves deferred Jacobian band points
 for this storage when its solver is `block_lu` or `sparse_block_lu`.
 """
-function cell_block_structure(jac_ops, L::DofLayout, loc, vars, n)
+function cell_block_structure(jac_ops, L::DofLayout, loc, held, dofs)
     isempty(jac_ops) && return "the method forms no operator's Jacobian"
     axes = nothing
     for o in jac_ops
@@ -2479,14 +2563,13 @@ function cell_block_structure(jac_ops, L::DofLayout, loc, vars, n)
     axes === nothing && return "no operator has a cell_block structure"
     shapes = state_shapes(last(first(jac_ops).cellblock))
     why = "a state variable of the leaf is not whole or does not hold each cell axis $axes at one dimension with the same extents"
+    n = length(dofs)
     cell = zeros(Int, n)
     cext = nothing
-    for x in vars
+    # A leaf restricted to a group (D196) holds some of a variable's elements;
+    # each is put in its cell's block. Only the leaf's own elements are read.
+    for (x, own) in held
         o0, ext = L.offset[x], L.extents[x]
-        r = (o0 + 1):(o0 + prod(ext; init = 1))
-        # A leaf restricted to a group (D196) holds some of a variable's
-        # elements; each is put in its cell's block.
-        any(d -> loc[d] > 0, r) || return why
         sh = shapes[x]
         at = Int[]
         for a in axes
@@ -2497,25 +2580,47 @@ function cell_block_structure(jac_ops, L::DofLayout, loc, vars, n)
         e = ext[at]
         cext === nothing && (cext = e)
         cext == e || return why
-        for (f, c) in enumerate(cells(ext))
-            loc[o0 + f] > 0 || continue
-            cell[loc[o0 + f]] = 1 + sum((c[at[i]] - 1) * prod(ext[at[1:(i - 1)]]; init = 1) for i in eachindex(at); init = 0)
+        view(cell, own) .= 1
+        for (i, d) in enumerate(at)
+            before = prod(ext[1:(d - 1)]; init = 1)     # elements per index of the axis
+            stride = prod(e[1:(i - 1)]; init = 1)       # cells per index of the axis
+            for q in own
+                cell[q] += (dofs[q] - o0 - 1) ÷ before % ext[d] * stride
+            end
         end
     end
     any(==(0), cell) && return why
-    blocks = [Int[] for _ in 1:maximum(cell)]
-    for (d, c) in enumerate(cell)
-        push!(blocks[c], d)
-    end
-    filter!(!isempty, blocks)
+    blocks = cell_blocks(cell, sort!(unique(cell)))
     s = cell_block_layout(n, blocks)
     s isa CellBlockStructure || return s
-    for o in jac_ops, (_, r, c) in o.points
-        (loc[r] > 0 && loc[c] > 0) || continue
-        kr, kc = first(s.of[loc[r]]), first(s.of[loc[c]])
-        kr == kc || return "operator $(opname(o)): entry ($(loc[r]), $(loc[c])) couples cell blocks $kr and $kc"
+    for o in jac_ops
+        pts = point_vector(o.points)
+        # Row order may differ from band order. Report the first bad band point.
+        bad = nothing
+        for k in leaf_point_indices(o, pts, loc, dofs)
+            _, row, col = pts[k]
+            r, c = loc[row], loc[col]
+            (r > 0 && c > 0) || continue
+            kr, kc = first(s.of[r]), first(s.of[c])
+            if kr != kc && (bad === nothing || k < first(bad))
+                bad = (k, r, c, kr, kc)
+            end
+        end
+        if bad !== nothing
+            _, r, c, kr, kc = bad
+            return "operator $(opname(o)): entry ($r, $c) couples cell blocks $kr and $kc"
+        end
     end
     return s
+end
+
+function cell_blocks(cell, ids)
+    index = Dict(c => i for (i, c) in enumerate(ids))
+    blocks = [Int[] for _ in eachindex(ids)]
+    for (d, c) in enumerate(cell)
+        push!(blocks[index[c]], d)
+    end
+    return blocks
 end
 
 """
@@ -2697,7 +2802,9 @@ const PLAN_ENTRIES = (
     "derived",
     "esm_integrator",
     "forcing",
+    "gradient_output",
     "handed",
+    "initial_condition",
     "inputs",
     "kept",
     "operators",
@@ -4106,7 +4213,7 @@ function planned_operator(
         BandCache(), L, _blockable(entry), nothing, EpochSetRef(), EpochSetRef(),
         bandpts, time, tpoints, trows, EpochSetRef(), String(get(entry["locality"], "class", "")), column, sw,
         nparams, held, unlocated, cellblock, vjp, EpochSetRef(), hvp, unscattered, restricted, _block_order(entry),
-        DeferredBuild{Vector{Tuple{Int, Int}}}(() -> points_by_row(points)), fprod
+        DeferredBuild{Tuple{Vector{Int}, Vector{Int}}}(() -> points_by_row(points, length(L.names))), fprod
     )
 end
 
@@ -4175,19 +4282,19 @@ end
 _var_dofs(L::DofLayout, x) = (L.offset[x] + 1):(L.offset[x] + prod(L.extents[x]; init = 1))
 
 """
-[`block_structure`](@ref) of a leaf whose state is `loc` (each DOF's leaf
-index, 0 outside it): over whole variables as there, and over a group's
-elements of them (D196) when every variable has the same extents and holds
-the same elements, `ncells` their number.
+[`block_structure`](@ref) of a leaf of the model DOFs `dofs` with the state
+variables `held` ([`dofs_by_variable`](@ref)): over whole variables as there,
+and over a group's elements of them (D196) when every variable has the same
+extents and holds the same elements, `ncells` their number.
 """
-function block_structure(L::DofLayout, vars, loc)
-    all(x -> all(d -> loc[d] > 0, _var_dofs(L, x)), vars) && return block_structure(L, vars)
-    isempty(vars) && return DenseStructure()
-    exts = [L.extents[x] for x in vars]
-    all(==(first(exts)), exts) || return DenseStructure()
-    held = [findall(d -> loc[d] > 0, _var_dofs(L, x)) for x in vars]
-    all(==(first(held)), held) || return DenseStructure()
-    return BlockDiagonalStructure(length(first(held)), length(vars))
+function block_structure(L::DofLayout, held, dofs)
+    all(((x, at),) -> length(at) == length(_var_dofs(L, x)), held) && return block_structure(L, first.(held))
+    x1, at1 = first(held)
+    all(((x, _),) -> L.extents[x] == L.extents[x1], held) || return DenseStructure()
+    elements(x, at) = (dofs[q] - L.offset[x] for q in at)
+    all(((x, at),) -> length(at) == length(at1) && all(splat(==), zip(elements(x, at), elements(x1, at1))), held) ||
+        return DenseStructure()
+    return BlockDiagonalStructure(length(at1), length(held))
 end
 
 plan_adjoint(plan, adjoint) = adjoint === nothing ? get(get(plan, "output", Dict()), "adjoint", nothing) : adjoint
