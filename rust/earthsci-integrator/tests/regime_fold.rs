@@ -1,14 +1,14 @@
 //! A located switch at a jump (spec/methods.md §18.6, D228) on
 //! toy_regime_fold (spec/toy-problems.md §1.21): `path`'s comparison reads
 //! the regime `code`, so its switching function jumps where `x` crosses
-//! `xc`, and `late` switches within a location tolerance of it. The probe
-//! past the jump can see both switches, giving `x = t` across trial sizes.
+//! `xc`, and `late` switches within a location tolerance of it. The run past
+//! the switch (D303) sees both, giving `x = t` across trial sizes.
 //! A separated threshold stays inactive if the first switch stalls `x`.
-//! The counts are the process's (`locate_stats`, `located_jumps`), so the
+//! The counts are the process's (`locate_stats`, `located_margins`), so the
 //! runs are in one test.
 
 use earthsci_integrator::planned::load_plan;
-use earthsci_integrator::schedule::{locate_stats, located_jumps, ForwardRun, RunSpec};
+use earthsci_integrator::schedule::{locate_stats, located_margins, ForwardRun, RunSpec};
 use earthsci_integrator_planner::astdiff::AstDiffBands;
 use earthsci_integrator_planner::{plan, Options};
 use serde_json::{json, Value};
@@ -86,13 +86,13 @@ fn last(run: &ForwardRun<f64>, spec: &RunSpec<f64>, name: &str) -> Vec<f64> {
 }
 
 #[test]
-fn a_switch_at_a_jump_takes_the_regime_past_it() {
+fn a_switch_takes_the_regime_past_it() {
     let mut bad = Vec::new();
     let mut model = fixture_model();
     for (i, &max) in [0.5, 0.37, 0.23].iter().enumerate() {
         for reltol in [1e-3f64, 1e-4] {
             let test = format!("max{i}_rel{}", -reltol.log10().round() as i32);
-            let ((l0, _, _), j0) = (locate_stats(), located_jumps());
+            let ((l0, _, _), j0) = (locate_stats(), located_margins());
             let rc = config(
                 max,
                 reltol,
@@ -100,7 +100,7 @@ fn a_switch_at_a_jump_takes_the_regime_past_it() {
                 &["Box.path", "Box.late"],
             );
             let (out, spec) = run(&test, &rc, &model);
-            let ((l1, _, _), j1) = (locate_stats(), located_jumps());
+            let ((l1, _, _), j1) = (locate_stats(), located_margins());
             let x = last(&out, &spec, "Box.x");
             for (c, &xi) in x.iter().enumerate() {
                 if (xi - T).abs() > 1e-9 {
@@ -109,7 +109,7 @@ fn a_switch_at_a_jump_takes_the_regime_past_it() {
             }
             if l1 - l0 != 2 || j1 - j0 != 2 {
                 bad.push(format!(
-                    "{test}: {} located switches, {} at a jump, for two cells",
+                    "{test}: {} located switches, {} runs past them, for two cells",
                     l1 - l0,
                     j1 - j0
                 ));
@@ -119,8 +119,8 @@ fn a_switch_at_a_jump_takes_the_regime_past_it() {
     assert!(bad.is_empty(), "{}", bad.join("\n"));
 
     // In this variant the first switch stops x. The wider threshold gap
-    // fits inside the old jump probe, but x never gets there under the
-    // new regime.
+    // lies past the margin (D303), and x never gets there under the new
+    // regime.
     let variables = &mut model["models"]["Box"]["variables"];
     variables["eps"]["default"] = json!(1e-8);
     variables["rate_drop"]["default"] = json!(1.0);
@@ -135,7 +135,8 @@ fn a_switch_at_a_jump_takes_the_regime_past_it() {
     let x = last(&out, &spec, "Box.x");
     assert_eq!(x.len(), 2);
     for (&xi, xc) in x.iter().zip([0.7, 1.4]) {
-        assert!((xi - xc).abs() < 1e-9, "x {xi} vs {xc}");
+        // Past `xc` by the margin (D303), 1e-8 of the trial.
+        assert!((xi - xc).abs() < 1e-8, "x {xi} vs {xc}");
     }
 }
 

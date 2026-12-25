@@ -480,7 +480,7 @@ end
     m = _tl_model()
     m["models"]["Box"]["variables"]["y"]["default"] = 0.5
     run, pp, _ = _tt_run(_tl_config("locate"), m)
-    @test all(abs.(_tt_values(run, pp, "Box.x") .- [5.0, 7.0]) .<= 1.0e-8)
+    @test all(abs.(_tt_values(run, pp, "Box.x") .- [5.0, 7.0]) .<= 3.0e-8)
     ex = 0.5 .* exp.(-4 .* k)
     @test all(abs.(_tt_values(run, pp, "Box.y") .- ex) .<= 1.0e-2 .* ex .+ 1.0e-7)
 
@@ -504,7 +504,7 @@ end
     t["hold"] = ["Box.fast", "Box.on", "Box.slow"]
     t["locate"] = ["Box.on", "Box.fast", "Box.slow"]
     run, pp, _ = _tt_run(c, m)
-    @test all(abs.(_tt_values(run, pp, "Box.x") .- [5.0, 7.0]) .<= 1.0e-8)
+    @test all(abs.(_tt_values(run, pp, "Box.x") .- [5.0, 7.0]) .<= 3.0e-8)
     ex = 0.5 .* exp.(-3 .* k .* (2.0 .- log(2.0) ./ k))
     @test all(abs.(_tt_values(run, pp, "Box.y") .- ex) .<= 1.0e-2 .* ex .+ 1.0e-7)
 end
@@ -827,7 +827,7 @@ end
     sub["tolerance"]["reuse_jacobian"] = "trial"
     jacobians = map(x -> x[], TT.JAC_REUSE_STATS)
     factors = map(x -> x[], TT.TRIAL_FACTOR_STATS)
-    locations = (TT.locate_stats()..., TT.located_jumps())
+    locations = (TT.locate_stats()..., TT.located_margins())
     was_enabled = profile_enabled()
     profile_reset!()
     profile_enable!()
@@ -839,21 +839,21 @@ end
     factored = sum(l["factorizations"] for l in profile_report()["leaves"])
     formed, reused = map(x -> x[], TT.JAC_REUSE_STATS) .- jacobians
     pairs, taken, own = map(x -> x[], TT.TRIAL_FACTOR_STATS) .- factors
-    located, _, iterates, jumps = (TT.locate_stats()..., TT.located_jumps()) .- locations
+    located, _, iterates, margins = (TT.locate_stats()..., TT.located_margins()) .- locations
     # One per cell: without the probe the jump rejects trial after trial and
     # 71 are located.
     @test located == 2
     @test _tt_values(run, pp, "Box.z") == [0.0, 0.0]
     @test formed == _tt_substeps(run) ÷ 2
     # Every trial and every location iterate is a pair of halves, whose second
-    # half takes the first's factors. Where the switching function jumps, the
-    # location takes one more pair, just past the switch, to see the regime
-    # there (D228); it is counted as a jump, not an iterate. Every trial but the
+    # half takes the first's factors. A location takes one more pair, just past
+    # the switch, where its event trial ends (D303); it is counted apart from
+    # the iterates. Every trial but the
     # one that crosses a located switch also takes the whole substep. What is
     # left is the two probes' eight quarters: each factors its own matrix, and
     # each uses the Jacobian its accepted pair formed.
     @test (taken, own) == (pairs, 0)
-    wholes = pairs - iterates - jumps - located
+    wholes = pairs - iterates - margins - located
     @test factored == pairs + wholes + 8
     @test reused == 2 * pairs + wholes + 8 - _tt_substeps(run) ÷ 2
 end
@@ -861,8 +861,8 @@ end
 # toy_regime_fold (spec/toy-problems.md §1.21, D228), as
 # rust/earthsci-integrator/tests/regime_fold.rs tests it: `path`'s comparison
 # reads the regime `code`, so its switching function jumps where `x` crosses
-# `xc`, and `late` switches within a location tolerance of it. The probe
-# past the jump can see both switches, giving `x = t` across trial sizes.
+# `xc`, and `late` switches within a location tolerance of it. The run
+# past the switch (D303) sees both, giving `x = t` across trial sizes.
 _tf_model() = JSON.parsefile(joinpath(REPO, "tests", "conformance", "toys", "regime_fold.esm"))
 _tf_config(max, reltol, hold, locate) = Dict(
     "esm_integrator" => "0.1.0",
@@ -886,12 +886,12 @@ _tf_config(max, reltol, hold, locate) = Dict(
     ),
 )
 
-@testset "a switch at a jump takes the regime past it" begin
+@testset "a switch takes the regime past it" begin
     for max in (0.5, 0.37, 0.23), reltol in (1.0e-3, 1.0e-4)
-        l0, j0 = TT.locate_stats()[1], TT.located_jumps()
+        l0, j0 = TT.locate_stats()[1], TT.located_margins()
         run, pp, _ = _tt_run(_tf_config(max, reltol, ["Box.path", "Box.late"], ["Box.path", "Box.late"]), _tf_model())
         @test TT.locate_stats()[1] - l0 == 2
-        @test TT.located_jumps() - j0 == 2
+        @test TT.located_margins() - j0 == 2
         @test all(abs.(_tt_values(run, pp, "Box.x") .- 2.0) .<= 1.0e-9)
     end
 end
@@ -904,7 +904,8 @@ end
     vars["xc"]["default"] = [0.7, 1.4]
     rc = _tf_config(0.37, 1.0e-4, ["Box.path", "Box.late"], ["Box.path", "Box.late"])
     run, pp, _ = _tt_run(rc, model)
-    @test _tt_values(run, pp, "Box.x") ≈ [0.7, 1.4] atol = 1.0e-9 rtol = 0
+    # Past `xc` by the margin (D303), 1e-8 of the trial.
+    @test _tt_values(run, pp, "Box.x") ≈ [0.7, 1.4] atol = 1.0e-8 rtol = 0
 end
 
 @testset "a located regime that only held ones read need not be held" begin
@@ -997,4 +998,33 @@ end
     schedule["tolerance"]["abstol"] = 0.1
     run, pp, _ = _tt_run(rc, fixture("regime_event_probe_solve"))
     @test abs(only(_tt_values(run, pp, "Box.z")) - 0.011895671726826151) < 1.0e-8
+end
+
+# rust/earthsci-integrator/tests/regime_jump.rs tests the same (D303).
+@testset "an amount at its limit after a switch" begin
+    function at_limit(toy, states, flags)
+        rc = Dict(
+            "esm_integrator" => "0.1.0",
+            "model" => "model.esm",
+            "operators" => Dict("dyn" => Dict("select" => Dict("variables" => states))),
+            "step" => Dict("dt" => 0.1),
+            "schedule" => Dict{String, Any}(
+                "id" => "trials",
+                "subcycle" => Dict("leaf" => "dyn", "alg" => "ROS2", "dt" => "step", "linsolve" => "dense_lu"),
+                "limits" => [Dict("max" => 0.05)],
+                "tolerance" => Dict("reltol" => 1.0e-6, "abstol" => 1.0e-8, "hold" => flags, "locate" => flags),
+            ),
+        )
+        before = TT.locate_stats()[1]
+        run, pp, _ = _tt_run(rc, JSON.parsefile(joinpath(REPO, "tests", "conformance", "toys", toy)))
+        return only(_tt_values(run, pp, "Box.s")), only(_tt_values(run, pp, "Box.r")), TT.locate_stats()[1] - before
+    end
+    s, r, located = at_limit("regime_used_up.esm", ["Box.s", "Box.z", "Box.q", "Box.r"], ["Box.on", "Box.late"])
+    @test abs(s - (0.01 + 0.01 * (1.0e-5 * 0.08 - 0.08^2 / 2))) < 1.0e-8
+    @test abs(r - 0.04) < 1.0e-9
+    @test located == 2
+    s, r, located = at_limit("regime_two_tests.esm", ["Box.s", "Box.r"], ["Box.dry", "Box.on"])
+    @test abs(s - 0.01) < 1.0e-9
+    @test abs(r - 0.08) < 1.0e-8
+    @test located == 1
 end

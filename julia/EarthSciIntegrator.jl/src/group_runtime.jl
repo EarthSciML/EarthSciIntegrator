@@ -1837,6 +1837,13 @@ function _probe_quarters(run, scratch, node, child, loc, masks, regime, y, histo
 end
 
 """
+The location share of spec/methods.md §18.6: the share of a trial that bounds
+the location tolerance ([`location_tol`](@ref)) and that an event trial ends
+past its located switch (D303).
+"""
+const LOCATION_SHARE = 1.0e-8
+
+"""
     location_tol(a, b) -> Float64
 
 The location tolerance of a trial from `a` to `b` (spec/methods.md §18.6):
@@ -1846,21 +1853,21 @@ at most `1e-8` of the trial; otherwise `1e-8` of the trial, but no finer than
 """
 function location_tol(a, b)
     e = eps(max(abs(a), abs(b)))
-    return max(min(100 * e, 1.0e-8 * (b - a)), 4 * e)
+    return max(min(100 * e, LOCATION_SHARE * (b - a)), 4 * e)
 end
 
 """
 The process's counts of located switches (spec/methods.md §18.6): trials
 that crossed and were located, those of them at a sliding surface (taken
-held), and location iterates.
+held), location iterates, and the runs past a located switch (D303).
 """
 const LOCATE_STATS = [Threads.Atomic{Int}(0) for _ in 1:4]
 
 """`(located, sliding, iterates)`: [`LOCATE_STATS`](@ref)'s counts."""
 locate_stats() = (LOCATE_STATS[1][], LOCATE_STATS[2][], LOCATE_STATS[3][])
 
-"""The locations at a jump (D228): [`LOCATE_STATS`](@ref)'s fourth count."""
-located_jumps() = LOCATE_STATS[4][]
+"""The runs past a located switch (D303): [`LOCATE_STATS`](@ref)'s fourth count."""
+located_margins() = LOCATE_STATS[4][]
 
 """
     _locate_regime(...) -> (lo, hi, rhi) or nothing on cancellation
@@ -1875,10 +1882,12 @@ state in the state the group owns, D278; their `history`) off the tape under the
 holds, evaluates the switching document after the leading nodes at its
 midpoint and at its end, and is discarded. `SwitchLocator` picks the
 iterates from `φ` over the monitors `mon` (the trial's at its midpoint `rm`
-and end `rb`), the bracket kept by whether the regime changed. `rhi` is the
-regime at the end of the `hi` iterate (`rb` while none switched), or, at a
-jump ([`at_jump`](@ref), D228), the regime at the end of an iterate
-`tol` past `hi` when that has switched. A bracket still wider than the
+and end `rb`), the bracket kept by whether the regime changed. One more run,
+[`LOCATION_SHARE`](@ref) of the trial past the bracket, then resolves the
+switches that rounding splits at its end (D303): when its end has switched,
+`hi` and `rhi` are its size and the regime there; otherwise they are the
+bracket's end and the regime of the iterate there (`rb` while none
+switched). A bracket still wider than the
 tolerance after the locator's 200 iterates ends the run with
 `LocationFailure` (spec/methods.md §12).
 """
@@ -1886,8 +1895,6 @@ function _locate_regime(run, ctx, node, child, loc, masks, mon, ra, rm, rb, ysta
     tol = location_tol(a, b)
     sl = SwitchLocator(b - a, tol, located_phi(mon, ra), run_phi(mon, rm, rb), !isempty(mon))
     rhi = rb
-    # The end regime of the latest unswitched iterate (`ra` at size 0).
-    rlo = ra
     # The regimes at the midpoint and the end of the iterate of size x.
     function iterate(x)
         bx, mx = a + x, a + x / 2
@@ -1923,11 +1930,7 @@ function _locate_regime(run, ctx, node, child, loc, masks, mon, ra, rm, rb, ysta
         # D215: switched at its midpoint or its end.
         switched = any(locate_changed(loc, masks, ra, rmx)) || any(locate_changed(loc, masks, ra, r))
         locator_update!(sl, x, switched, run_phi(mon, rmx, r))
-        if switched
-            rhi = r
-        else
-            rlo = r
-        end
+        switched && (rhi = r)
     end
     lo, hi = sl.lo[1], sl.hi[1]
     hi - lo > tol && throw(
@@ -1936,48 +1939,24 @@ function _locate_regime(run, ctx, node, child, loc, masks, mon, ra, rm, rb, ysta
             "subcycle $(node.id): the switch of a trial from t = $a to $b is bracketed in ($(a + lo), $(a + hi)] after $(locator_iterates(sl)) iterates, wider than $tol (spec/methods.md §18.6)"
         )
     )
-    # Resolve roundoff-scale differences at a jump. Keep the probe within
-    # a location tolerance of the switched endpoint so the next trial
-    # still locates later events on the new trajectory.
+    # D303: at `hi` rounding decides which of the switches of one quantity
+    # have switched. Past it by the margin all have, and the event trial
+    # ends there.
     h = b - a
-    if at_jump(mon, ra, rb, rlo, rhi, sqrt(tol / h))
-        x = hi + tol
-        past = rb
-        if x < h
-            cancelled() && return nothing
-            regimes = iterate(x)
-            regimes === nothing && return nothing
-            past = regimes[2]
-        end
+    x = hi + max(LOCATION_SHARE * h, tol)
+    past = rb
+    if x < h
+        cancelled() && return nothing
         Threads.atomic_add!(LOCATE_STATS[4], 1)
-        # Past the jump in the start's regime: no switch beyond the band,
-        # and the switched iterate's regime stands.
-        any(locate_changed(loc, masks, ra, past)) && (rhi = past)
+        regimes = iterate(x)
+        regimes === nothing && return nothing
+        past = regimes[2]
+    else
+        x = h
     end
+    any(locate_changed(loc, masks, ra, past)) && return lo, x, past
+    # Back in the start's regime there: the switched iterate stands.
     return lo, hi, rhi
-end
-
-"""
-    at_jump(mon, ra, rb, rlo, rhi, ρ) -> Bool
-
-Whether a location's bracket is at a jump (spec/methods.md §18.6, D228).
-A monitor brackets a jump when it changes sign across the bracket and
-`|g_lo| + |g_hi| > ρ (|g_a| + |g_b|)`. A bracket containing both kinds of
-crossing is a jump. When there is no bracketed crossing, keep the jump
-fallback for monitored events.
-"""
-function at_jump(mon, ra, rb, rlo, rhi, ρ)
-    continuous = false
-    for (m, e, s) in mon
-        gl, gh = rlo[m][e], rhi[m][e]
-        if s * gl > 0.0 && s * gh <= 0.0
-            magnitude = abs(gl) + abs(gh)
-            bound = ρ * (abs(ra[m][e]) + abs(rb[m][e]))
-            magnitude > bound && return true
-            continuous |= magnitude <= bound
-        end
-    end
-    return !isempty(mon) && !continuous
 end
 
 """
