@@ -946,7 +946,9 @@ _NOT_SUPPORTED: tuple[
 ] = (
     # What it is about, its name in an error (`{0}` is the node), and whether it is there.
     (CoupledNode, "the coupled node", lambda node, _: True),
-    (SubcycleNode, "the subcycle node", lambda node, _: True),
+    (SubcycleNode, "a subcycle with limits", lambda node, _: bool(node.limits)),
+    (SubcycleNode, "a subcycle with tolerance", lambda node, _: node.tolerance is not None),
+    (SubcycleNode, "a subcycle with group", lambda node, _: bool(node.group)),
     (EveryNode, "the every node", lambda node, _: True),
     (SolveNode, "the solve node", lambda node, _: True),
     (SplitExplicitNode, "the split_explicit node", lambda node, _: True),

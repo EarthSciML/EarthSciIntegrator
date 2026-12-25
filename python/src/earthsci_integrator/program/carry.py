@@ -102,7 +102,9 @@ class Carry(NamedTuple):
 
 
 class StepTable(NamedTuple):
-    """The steps of one leaf in one segment, computed by the host.
+    """The steps of one leaf, or the substeps of one `subcycle` node, in one segment.
+
+    The host computes them.
 
     There is one entry of `steps` per invocation and one row of the other arrays per
     step, both in execution order. The leaf reads them through its two cursors in
@@ -150,7 +152,7 @@ class SegmentInputs(NamedTuple):
     macro_t1: jax.Array
     """f64[M]: its end."""
     tables: tuple[StepTable, ...]
-    """Indexed by `table_numbers`."""
+    """Those of the leaves, indexed by `table_numbers`, then those of `subcycle_numbers`."""
     fires: jax.Array
     """bool[M, `every` nodes]: whether each fires. Read only under a fixed macro step."""
     stops: jax.Array
@@ -233,7 +235,9 @@ def initial_carry(
         fired=jnp.full(len(context.every_numbers), t0, jnp.float64),
         warm=(),
         integrals=jnp.zeros(0, jnp.float64),
-        cursors=jnp.zeros((len(context.table_numbers), 2), jnp.int32),
+        cursors=jnp.zeros(
+            (len(context.table_numbers) + len(context.subcycle_numbers), 2), jnp.int32
+        ),
         invocations=jnp.zeros(leaves, jnp.int32),
         counts=Counts(
             accepted=jnp.zeros(leaves, jnp.int64),

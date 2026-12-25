@@ -72,13 +72,15 @@ class Visit:
 
 @dataclass(frozen=True, kw_only=True, eq=False)
 class LeafSteps:
-    """Every step of one leaf in a run, in execution order.
+    """Every step of one leaf in a run, or every substep of one `subcycle` node.
+
+    They are in execution order.
 
     The first group of arrays has one entry per invocation, the second one per step.
     """
 
     node: str
-    """The leaf's id."""
+    """The id of the leaf or the `subcycle` node."""
     macro: np.ndarray
     """int64: the macro step of each invocation."""
     occurrence: np.ndarray
@@ -120,6 +122,8 @@ class RunClock:
     """bool: whether an output inside a macro step falls on each stop."""
     leaves: tuple[LeafSteps, ...]
     """Indexed by `BuildContext.table_numbers`."""
+    subcycles: tuple[LeafSteps, ...]
+    """Indexed by `BuildContext.subcycle_numbers`."""
     fires: np.ndarray
     """bool[macro steps, `every` nodes]."""
     output_steps: np.ndarray
@@ -287,11 +291,15 @@ def build_clock(spec: RunSpec, context: BuildContext) -> RunClock:
         for node in walk(root)
         if isinstance(node, StepOptions) and node.id in context.table_numbers
     }
+    subcycles = {
+        node.id: _substeps(node, visits) for node in walk(root) if isinstance(node, SubcycleNode)
+    }
     return RunClock(
         macro=macro,
         stops=np.where(boundary < 0, stops, macro.bounds[boundary]),
         stop_is_output=(boundary < 0) & np.isin(stops, spec.output_times),
         leaves=tuple(leaves[node_id] for node_id in context.table_numbers),
+        subcycles=tuple(subcycles[node_id] for node_id in context.subcycle_numbers),
         fires=fires,
         output_steps=np.where(
             output_inside, np.searchsorted(macro.bounds, spec.output_times), on_boundary
@@ -314,6 +322,44 @@ def _macro_steps(spec: RunSpec, stops: np.ndarray) -> MacroSteps:
     return MacroSteps(bounds=np.array([t0, tf]), reasons=("tstop",))
 
 
+def invocations(
+    node_id: str, visits: tuple[Visit, ...]
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return the macro step, the start and the end of each invocation of a node, in order."""
+    own = [visit for visit in visits if visit.node.id == node_id]
+    macro = np.concatenate([visit.macro for visit in own])
+    order = np.argsort(macro, kind="stable")
+    t0 = np.concatenate([visit.t0 for visit in own])[order]
+    t1 = np.concatenate([visit.t1 for visit in own])[order]
+    return macro[order], t0, t1
+
+
+def _substeps(node: SubcycleNode, visits: tuple[Visit, ...]) -> LeafSteps:
+    """Return the substeps of a `subcycle` node of `n` equal ones."""
+    assert node.n is not None
+    macro, t0, t1 = invocations(node.id, visits)
+    start, end = substep_bounds(np, t0[:, None], t1[:, None], node.n, np.arange(node.n))
+    t = start.ravel()
+    return LeafSteps(
+        node=node.id,
+        macro=macro,
+        occurrence=_occurrences(macro),
+        t0=t0,
+        t1=t1,
+        steps=np.full(macro.size, node.n),
+        first_step=node.n * np.arange(macro.size + 1),
+        t=t,
+        h=(end - start).ravel(),
+        computed=np.ones(t.size, bool),
+        output=np.full(t.size, -1),
+    )
+
+
+def _occurrences(macro: np.ndarray) -> np.ndarray:
+    """Return how many invocations come before each one in the same macro step."""
+    return np.arange(macro.size) - np.searchsorted(macro, macro)
+
+
 def _takes_one_step(node: StepOptions) -> bool:
     """Whether every invocation of a leaf is one step (spec/run-config.md §4.2)."""
     return node.dt in ("step", "accumulated")
@@ -327,12 +373,7 @@ def _leaf_steps(
     `inside` holds the stops inside macro steps, and `outputs` the output times there,
     with NaN in place of the others.
     """
-    own = [visit for visit in visits if visit.node is node]
-    macro = np.concatenate([visit.macro for visit in own])
-    order = np.argsort(macro, kind="stable")
-    macro = macro[order]
-    t0 = np.concatenate([visit.t0 for visit in own])[order]
-    t1 = np.concatenate([visit.t1 for visit in own])[order]
+    macro, t0, t1 = invocations(node.id, visits)
     size = np.full(t0.size, node.dt) if isinstance(node.dt, int | float) else t1 - t0
 
     # Each round takes the next step of every invocation that has not reached its end.
@@ -364,7 +405,7 @@ def _leaf_steps(
     return LeafSteps(
         node=node.id,
         macro=macro,
-        occurrence=np.arange(macro.size) - np.searchsorted(macro, macro),
+        occurrence=_occurrences(macro),
         t0=t0,
         t1=t1,
         steps=steps,
@@ -380,19 +421,19 @@ def _leaf_steps(
 def _table_sizes(clock: RunClock, capacity: int) -> tuple[tuple[tuple[int, int], ...], int]:
     """Return the most entries that any `capacity` macro steps in a row need.
 
-    They are the invocations and the steps of each leaf, and the number of stops.
+    They are the invocations and the steps of each table, and the number of stops.
     """
     first = np.arange(clock.macro.count)
     last = np.minimum(first + capacity, clock.macro.count)
-    leaves = []
-    for leaf in clock.leaves:
+    tables = []
+    for leaf in (*clock.leaves, *clock.subcycles):
         start, end = (np.searchsorted(leaf.macro, k) for k in (first, last))
         steps = leaf.first_step[end] - leaf.first_step[start]
-        leaves.append((int((end - start).max()), int(steps.max())))
+        tables.append((int((end - start).max()), int(steps.max())))
     start, end = (
         np.searchsorted(clock.stops, clock.macro.bounds[k], side="right") for k in (first, last)
     )
-    return tuple(leaves), int((end - start).max())
+    return tuple(tables), int((end - start).max())
 
 
 def segment_inputs(
@@ -414,7 +455,7 @@ def segment_inputs(
     if not (0 < count <= capacity and 0 <= first <= clock.macro.count - count):
         raise ValueError(f"{count} macro steps from number {first}, at most {capacity}")
     last = first + count
-    leaf_sizes, stop_size = _table_sizes(clock, capacity)
+    table_sizes, stop_size = _table_sizes(clock, capacity)
     bounds = clock.macro.bounds
     in_segment = (clock.stops > bounds[first]) & (clock.stops <= bounds[last])
     stops = clock.stops[in_segment]
@@ -434,7 +475,8 @@ def segment_inputs(
         macro_t0=_padded(bounds[first:last], capacity, bounds[last]),
         macro_t1=_padded(bounds[first + 1 : last + 1], capacity, bounds[last]),
         tables=tuple(
-            table(leaf, *sizes) for leaf, sizes in zip(clock.leaves, leaf_sizes, strict=True)
+            table(leaf, *sizes)
+            for leaf, sizes in zip((*clock.leaves, *clock.subcycles), table_sizes, strict=True)
         ),
         fires=_padded(clock.fires[first:last], capacity, False, bool),
         stops=_padded(stops, stop_size + 1, bounds[last]),

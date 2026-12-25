@@ -36,7 +36,9 @@ class BuildContext:
     leaf_numbers: Mapping[str, int]
     """`leaf` and `coupled` nodes: the entries of `Counts`."""
     table_numbers: Mapping[str, int]
-    """Those whose steps the host computes: the entries of `SegmentInputs.tables`."""
+    """Those whose steps the host computes: the first entries of `SegmentInputs.tables`."""
+    subcycle_numbers: Mapping[str, int]
+    """`subcycle` nodes of `n` equal substeps, whose tables follow those of the leaves."""
     adaptive_numbers: Mapping[str, int]
     """Those that choose their steps from an error estimate: the entries of `Carry.leaves`."""
     solve_numbers: Mapping[str, int]
@@ -50,14 +52,17 @@ def build_context(spec: RunSpec) -> BuildContext:
     root = spec.config.schedule
     nodes = tuple(walk(root))
     leaves = [node for node in nodes if isinstance(node, StepOptions)]
-    in_tables = _with_host_times(root, spec.config.step.dt is not None)
+    timed = _with_host_times(root, spec.config.step.dt is not None)
     return BuildContext(
         problem=spec.problem,
         config=spec.config,
         options=spec.options,
         node_numbers=_number(node.id for node in nodes),
         leaf_numbers=_number(leaf.id for leaf in leaves),
-        table_numbers=_number(leaf.id for leaf in leaves if leaf.id in in_tables),
+        table_numbers=_number(leaf.id for leaf in leaves if leaf.id in timed),
+        subcycle_numbers=_number(
+            node.id for node in nodes if isinstance(node, SubcycleNode) and node.id in timed
+        ),
         adaptive_numbers=_number(leaf.id for leaf in leaves if leaf.is_adaptive),
         solve_numbers=_number(node.id for node in nodes if isinstance(node, SolveNode)),
         every_numbers=_number(node.id for node in nodes if isinstance(node, EveryNode)),
@@ -69,12 +74,14 @@ def _number(ids: Iterable[str]) -> dict[str, int]:
 
 
 def _with_host_times(node: ScheduleNode, interval_known: bool) -> frozenset[str]:
-    """Return the ids of the leaves whose steps do not depend on the state.
+    """Return the ids of the leaves and `subcycle` nodes whose steps do not depend on the state.
 
     `interval_known` says whether the host can compute the node's intervals.
     """
     if isinstance(node, StepOptions):
         return frozenset({node.id} if interval_known and not node.is_adaptive else ())
+    own: frozenset[str] = frozenset()
     if isinstance(node, SubcycleNode):
         interval_known = interval_known and node.n is not None
-    return frozenset().union(*(_with_host_times(child, interval_known) for child in children(node)))
+        own = frozenset({node.id} if interval_known else ())
+    return own.union(*(_with_host_times(child, interval_known) for child in children(node)))

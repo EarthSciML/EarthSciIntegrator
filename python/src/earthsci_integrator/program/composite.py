@@ -9,6 +9,7 @@ import numpy as np
 from jax import lax
 from jax.extend.core import Jaxpr, subjaxprs
 
+from ..errors import UnsupportedError
 from ..numerics import call_operator
 from ..operators.interface import Forcing
 from ..schedule import (
@@ -18,6 +19,7 @@ from ..schedule import (
     SolveNode,
     StepOptions,
     StrangNode,
+    SubcycleNode,
     walk,
 )
 from ..time_arithmetic import midpoint
@@ -108,6 +110,45 @@ def build_strang(node: StrangNode, context: BuildContext) -> NodeFunction:
         parts = jax.tree.map(lambda *times: jnp.stack(times), *(part for _, part in visits))
         (carry, local), _ = lax.scan(visit, (carry, local), (children, parts))
         return carry, local
+
+    return advance
+
+
+def build_subcycle(node: SubcycleNode, context: BuildContext) -> NodeFunction:
+    """Return the function of a `subcycle` node with `n` equal substeps.
+
+    The substeps are the iterations of one device loop, so the program does not grow with
+    `n`. They start at the times of the node's table, each ends where the next one starts,
+    and the last ends at the end of the node's interval.
+    """
+    refused = {
+        "a subcycle with limits": bool(node.limits),
+        "a subcycle with tolerance": node.tolerance is not None,
+        "a subcycle with group": bool(node.group),
+        "a subcycle whose interval depends on the state": node.id not in context.subcycle_numbers,
+    }
+    for construct, present in refused.items():
+        if present:
+            raise UnsupportedError(construct, node.id)
+    n = node.n
+    assert n is not None  # such a node is numbered
+    function = nodes.build_node(node.child, context)
+    table_number = len(context.table_numbers) + context.subcycle_numbers[node.id]
+
+    def advance(
+        carry: Carry, local: Local, interval: Interval, inputs: SegmentInputs
+    ) -> tuple[Carry, Local]:
+        starts = inputs.tables[table_number].t
+        first = carry.cursors[table_number, 1]
+
+        def substep(i: jax.Array, state: tuple[Carry, Local]) -> tuple[Carry, Local]:
+            row = first + i
+            end = jnp.where(i == n - 1, interval.t1, starts[row + 1])
+            return function(*state, make_interval(starts[row], end, interval.macro_dt), inputs)
+
+        used = jnp.array([1, n], jnp.int32)
+        carry = carry._replace(cursors=carry.cursors.at[table_number].add(used))
+        return lax.fori_loop(0, n, substep, (carry, local))
 
     return advance
 
