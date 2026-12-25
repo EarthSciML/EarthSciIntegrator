@@ -382,7 +382,11 @@ fn adjoint_tape_holds_the_parameter_vector_once_per_macro_step() {
         let g = spec.gradient(&out, &p).unwrap();
         let seconds = started.elapsed().as_secs_f64();
         let work = counts().since(before);
-        assert!(g.p.iter().all(|x| x.is_finite()));
+        assert!(g
+            .p
+            .iter()
+            .zip(&spec.wrt_p)
+            .all(|(x, &w)| !w || x.is_finite()));
         let steps: Vec<_> = out
             .tape
             .records

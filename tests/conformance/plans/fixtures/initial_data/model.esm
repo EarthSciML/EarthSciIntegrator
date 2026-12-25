@@ -1,0 +1,130 @@
+{
+  "esm": "1.3.0",
+  "metadata": {
+    "name": "initial_data",
+    "description": "Data that only the initial condition reads, and no operator (D226, D287): D(u) = 0 and ic(u[i]) = c s[i] g[i], with s fed by a static data source whose values (1, 1.25, 1.5) differ from its default 1, a scalar parameter c and a field g."
+  },
+  "domain": {
+    "temporal": {
+      "reference_time": "2016-01-01T00:00:00Z"
+    }
+  },
+  "index_sets": {
+    "x": {
+      "kind": "interval",
+      "size": 3
+    }
+  },
+  "data_sources": {
+    "Scale": {
+      "kind": "static",
+      "source": {
+        "url_template": "../../../toys/data/data_decay/scale.nc"
+      },
+      "metadata": {
+        "esio_format": "netcdf"
+      }
+    }
+  },
+  "models": {
+    "Store": {
+      "variables": {
+        "u": {
+          "type": "unknown",
+          "units": "1",
+          "shape": [
+            "x"
+          ],
+          "default": 1.0
+        },
+        "s": {
+          "type": "parameter",
+          "units": "1",
+          "shape": [
+            "x"
+          ],
+          "default": 1.0,
+          "update": {
+            "kind": "data",
+            "source": "Scale",
+            "from": {
+              "file_variable": "S"
+            }
+          }
+        },
+        "c": {
+          "type": "parameter",
+          "units": "1",
+          "default": 2.0
+        },
+        "g": {
+          "type": "parameter",
+          "units": "1",
+          "shape": [
+            "x"
+          ],
+          "default": 0.5
+        }
+      },
+      "equations": [
+        {
+          "lhs": {
+            "op": "D",
+            "args": [
+              "u"
+            ],
+            "wrt": "t"
+          },
+          "rhs": 0
+        },
+        {
+          "lhs": {
+            "op": "ic",
+            "args": [
+              "u"
+            ]
+          },
+          "rhs": {
+            "op": "faq",
+            "args": [],
+            "output_idx": [
+              "i"
+            ],
+            "ranges": {
+              "i": [
+                1,
+                3
+              ]
+            },
+            "expr": {
+              "op": "*",
+              "args": [
+                "Store.c",
+                {
+                  "op": "index",
+                  "args": [
+                    "Store.s",
+                    "i"
+                  ]
+                },
+                {
+                  "op": "index",
+                  "args": [
+                    "Store.g",
+                    "i"
+                  ]
+                }
+              ]
+            }
+          }
+        }
+      ]
+    }
+  },
+  "solver": {
+    "time_span": {
+      "start": 0.0,
+      "end": 3600.0
+    }
+  }
+}

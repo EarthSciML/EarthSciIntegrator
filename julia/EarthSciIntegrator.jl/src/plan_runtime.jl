@@ -1049,18 +1049,21 @@ function evaluate(f, d::PlanDocument, u, p, t, fs = nothing, shifts = (); at_cel
         # A gridded field (spec/adjoint.md §6.3) enters as `p`'s own
         # elements, dual numbers that carry its direction (D279). Only
         # arrays still read through live buffers need their slots filled.
-        fields = Tuple{String, UnitRange{Int}}[]
+        fields = Tuple{String, AbstractVector}[]
         if !isempty(d.array_inputs.slots) || !isempty(d.array_inputs.stored)
             fs === nothing && (fs = EarthSciAST.default_forcing_set(d.prog))
             parameter_slots = d.array_inputs.slots
             if !(eltype(p) <: Float64)
                 for (i, r) in parameter_slots
-                    push!(fields, (fs.slots[i].name, r))
+                    push!(fields, (fs.slots[i].name, view(p, r)))
                 end
                 parameter_slots = ()
             end
             fs = fill_array_inputs(d.array_inputs, fs, p; parameter_slots)
         end
+        # Directions in forcing records (spec/adjoint.md §7.1, D286): the
+        # data-fed buffers they move enter as a gridded field's do.
+        fs === nothing || forcing_tangent_fields!(fields, fs, t, promote_type(eltype(u), eltype(p)))
         remap === nothing && return evaluate_generic(f, d, u, p, t, fs, shifts; fields)
         return evaluate_generic(du -> f(du[remap]), d, u, p, t, fs, shifts; fields)
     end
@@ -1346,8 +1349,8 @@ function _evaluate_fields_as_states(f, d::PlanDocument, u, p, t, fun!, fpnames, 
     for (slot, at, n) in shifts, c in 0:(n - 1)
         U[L.slot[slot + c]] = T(primal(get(p, at + c, 0.0)))
     end
-    for (x, r) in fields
-        U[L.fields[x]] .= view(p, r)
+    for (x, v) in fields
+        U[L.fields[x]] .= v
     end
     P = isempty(fpnames) ? nothing : NamedTuple{Tuple(fpnames)}(Tuple(T(p[k]) for k in fpidx))
     du = zeros(T, L.n)
@@ -1669,6 +1672,9 @@ struct PlannedOperator{R <: PlanDocument, J <: Union{Nothing, PlanDocument, Defe
     # Point indices grouped by row in band order, built at first
     # use: a solve's `G_z` visits only the points in its unknowns' rows.
     by_row::DeferredBuild{Tuple{Vector{Int}, Vector{Int}}}
+    # The forcing products by kind (`vjp_forcing`, `hess_forcing`,
+    # `ft_vjp_forcing`; spec/plan.md §6.6, D286), those the plan gives.
+    fprod::Dict{String, Any}
 end
 
 # Callers inspecting the public Jacobian document get the same PlanDocument
@@ -2786,6 +2792,45 @@ function increment_parameters(node, out = Set{String}())
 end
 
 """
+The top-level entries of a plan this runtime knows (spec/plan.md §3), in
+code-point order. A plan with another one is refused (D305): what the entry
+asks for would otherwise be left out without a word.
+"""
+const PLAN_ENTRIES = (
+    "backend",
+    "checkpoint_schedule",
+    "derived",
+    "esm_integrator",
+    "forcing",
+    "handed",
+    "inputs",
+    "kept",
+    "operators",
+    "output",
+    "partition",
+    "precision",
+    "restart",
+    "schedule",
+    "step",
+    "time",
+    "validation",
+)
+
+"""
+Refuses a plan of another spec version, then one with a top-level entry this
+runtime does not know, naming the first in code-point order.
+"""
+function check_plan_entries(plan)
+    plan isa AbstractDict || throw(ConfigError("plan.json is not a JSON object"))
+    VersionNumber(get(plan, "esm_integrator", "0")) == SPEC_VERSION ||
+        throw(ConfigError("plan is for spec $(get(plan, "esm_integrator", "(none)")); this implementation implements $SPEC_VERSION"))
+    unknown = sort!([String(k) for k in keys(plan) if !(k in PLAN_ENTRIES)])
+    isempty(unknown) ||
+        throw(ConfigError("plan_entry_unknown: plan.json has the top-level entry `$(first(unknown))`, which this runtime does not know"))
+    return nothing
+end
+
+"""
     plan_problem(dir; cache = nothing, threads = 1, eager_jacobians = false, fields = String[], adjoint = nothing, array_parameters = false, passes = nothing) -> PlanProblem
 
 Build every operator the resolved schedule of the plan in `dir` names, from
@@ -2831,6 +2876,7 @@ build's pass records.
 """
 function plan_problem(dir::AbstractString; kwargs...)
     plan = JSON.parsefile(joinpath(dir, "plan.json"))
+    check_plan_entries(plan)
     # The plan's kept observeds (spec/plan.md §6.12): every document bound
     # while the plan loads reads them from one evaluator.
     kv = haskey(plan, "kept") ? KeptValues(plan["kept"]) : nothing
@@ -2840,10 +2886,15 @@ function plan_problem(dir::AbstractString; kwargs...)
         String(o) => InvariantDoc(o, e["invariant"]) for (o, e) in plan["operators"] if e isa AbstractDict && haskey(e, "invariant")
     )
     # Bind documents against the same store that will hold served arrays.
-    return with_plan_inputs(() -> plan_problem(dir, plan, kv; kwargs...), kv, ArrayStore(), invs)
+    return with_plan_inputs(() -> build_plan_problem(dir, plan, kv; kwargs...), kv, ArrayStore(), invs)
 end
 
-function plan_problem(
+function plan_problem(dir::AbstractString, plan::AbstractDict, kv::Union{Nothing, KeptValues}; kwargs...)
+    check_plan_entries(plan)
+    return build_plan_problem(dir, plan, kv; kwargs...)
+end
+
+function build_plan_problem(
         dir::AbstractString, plan::AbstractDict, kv::Union{Nothing, KeptValues}; cache::Union{Nothing, AbstractDict} = nothing,
         model::Union{Nothing, AbstractString} = nothing,
         cache_root::Union{Nothing, AbstractString} = nothing, url_overrides::AbstractDict = Dict{String, String}(),
@@ -2854,8 +2905,6 @@ function plan_problem(
     builds = PassBuilds(passes)
     doc_workers = hasmethod(EarthSciAST.rhs_workspace, Tuple{EarthSciAST.RhsProgram, Int}) ?
         Int(min(threads, Threads.nthreads())) : 1
-    VersionNumber(plan["esm_integrator"]) == SPEC_VERSION ||
-        throw(ConfigError("plan is for spec $(plan["esm_integrator"]); this implementation implements $SPEC_VERSION"))
     tspan = (Float64(plan["time"]["start"]), Float64(plan["time"]["end"]))
     for (node, roles) in plan["precision"], (role, v) in roles
         v == "f64" || throw(UnsupportedError("precision $role = $v on node $node: plans are executed in f64 only in this stage"))
@@ -3247,6 +3296,14 @@ function plan_problem(
             check_slots(n, d, true)
         end
         state_doc === nothing || check_slots("state", state_doc, true)
+        # Data that only an `ic` equation reads has no operator slot; the
+        # initial condition's documents (D287) take its buffer at t0: every
+        # data-fed parameter the `ic` equations read, as planning finds them,
+        # whichever products the plan gives, so a parameter product reads the
+        # provider's values and not the declared defaults.
+        if haskey(plan, "initial_condition")
+            union!(readers, intersect(ic_read_names(mflat), keys(shapes)))
+        end
         root = cache_root === nothing ? joinpath(dir, "data-cache") : String(cache_root)
         F = forcing_runtime(mfile, plan, tspan, sort!(collect(readers)); cache_root = root, url_overrides, flat = mflat)
         for (n, d) in invariant_docs
@@ -3326,11 +3383,15 @@ function plan_problem(
                 raw = with_plan_document_error(joinpath(dir, "derived/$n.$kind.esm"), n) do
                     build_plan_document(joinpath(dir, "derived/$n.$kind.esm"), n, tspan; builds, json = JSON.json(x), arrays = slots, threads = doc_workers)
                 end
-                P = kind == "vjp" ? param_product(n, kind, entry, L, pnames, (_, _) -> raw) : hvp_product(n, kind, entry, L, pnames, (_, _) -> raw)
+                forcing = kind in values(FORCING_KINDS)
+                P = kind == "vjp" ? param_product(n, kind, entry, L, pnames, (_, _) -> raw) :
+                    forcing ? forcing_product(n, kind, entry, L, pnames, (_, _) -> raw, F) :
+                    hvp_product(n, kind, entry, L, pnames, (_, _) -> raw)
                 shifts = NTuple{3, Int}[
                     (first_slot(P.doc, cell1(shift_name(k), s)), length(pnames) + sites[k][2], site_cells(s)) for (k, s) in mine
                 ]
                 P = kind == "vjp" ? ParamProduct(P.doc, P.n, P.src, P.lam, P.out, shifts) :
+                    forcing ? ForcingProduct(P.doc, P.n, P.src, P.mu, P.w, P.outs, EpochSetRef(), shifts) :
                     HvpProduct(P.doc, P.n, P.src, P.mu, P.w, P.out, EpochSetRef(), shifts)
                 return (P, EpochSetRef())
             end
@@ -3338,7 +3399,7 @@ function plan_problem(
         # Keep the checked sources with the loaded plan and build their shifted
         # forms only when the adjoint needs them (§6.6, D254).
         products = Dict{String, Any}()
-        for kind in ("vjp", "hess_u", "hess_p", "ft_vjp_u", "ft_vjp_p")
+        for kind in ("vjp", "hess_u", "hess_p", "ft_vjp_u", "ft_vjp_p", "vjp_forcing", "hess_forcing", "ft_vjp_forcing")
             haskey(entry, kind) || continue
             product_src = String(last(checked_path(n, kind)))
             products[kind] = LazyProduct(() -> shifted_product_build(kind, product_src))
@@ -3448,9 +3509,13 @@ function plan_problem(
         hv = Dict{String, HvpProduct}(
             k => hvp_product(n, k, entry, L, pnames, doc) for k in ("hess_u", "hess_p", "ft_vjp_u", "ft_vjp_p") if haskey(entry, k)
         )
+        # D286: its forcing products.
+        fp = Dict{String, Any}(
+            k => forcing_product(n, k, entry, L, pnames, doc, F) for k in values(FORCING_KINDS) if haskey(entry, k)
+        )
         op = planned_operator(
             n, entry, L, r, j, tdoc, sw; nparams = length(pnames),
-            docjson = column ? rhsjson : nothing, held, unlocated, shapes, vjp = vj, hvp = hv, restricted
+            docjson = column ? rhsjson : nothing, held, unlocated, shapes, vjp = vj, hvp = hv, restricted, fprod = fp
         )
         held === nothing || (held.initial = held_values(held, u0, p, tspan[1]))
         if haskey(plan["operators"][n], "forcing") || (held !== nothing && held.forcing !== nothing)
@@ -3576,11 +3641,14 @@ function plan_problem(
             ConfigError("plan.json: handed lists the reader $rel, which is not a right-hand-side, map or limit document the plan runs")
         )
     end
+    # D287: the initial condition's products, when the plan gives them.
+    initial = haskey(plan, "initial_condition") ? initial_products(plan["initial_condition"], L, pnames, doc, F) : nothing
     prob = ToyProblem(
         name, length(L.names), u0, p, pnames, tspan, ops, maps, variables,
         Function[], nothing, false, algebraic, limits, switching, dims,
         isempty(hspans) ? nothing :
-            (hspans, hdocs, [PlanDocument[d for d in values(bound_readers) if any(x -> x.source == key, d.handed)] for key in eachindex(hspans)])
+            (hspans, hdocs, [PlanDocument[d for d in values(bound_readers) if any(x -> x.source == key, d.handed)] for key in eachindex(hspans)]),
+        initial
     )
     baked_defaults = Dict{String, Float64}()
     pending_baked_defaults = Tuple{PlanDocument, Set{String}}[]
@@ -3947,7 +4015,7 @@ _with_forcing(op::PlannedOperator, F) = PlannedOperator(
     op.name, op.writes, op.structure, op.depends_on_t, op.linear_in_u, op.rhs, getfield(op, :jac), op.points, op.cache,
     op.layout, op.blockable, F, EpochSetRef(), EpochSetRef(), op.bandpts, op.time, op.time_points, op.time_rows, EpochSetRef(),
     op.class, op.column, op.sw, op.nparams, op.held, op.unlocated, op.cellblock, op.vjp, EpochSetRef(), op.hvp,
-    op.unscattered_reads, op.restricted_jacobian, op.block_order, op.by_row
+    op.unscattered_reads, op.restricted_jacobian, op.block_order, op.by_row, op.fprod
 )
 
 """
@@ -4070,7 +4138,7 @@ end
 function planned_operator(
         name, entry, L::DofLayout, r::PlanDocument, j::Union{Nothing, PlanDocument, DeferredBuild{PlanDocument}}, time = nothing, sw = nothing;
         nparams::Int, docjson = nothing, held = nothing, unlocated = false, shapes = nothing,
-        vjp = nothing, hvp = Dict{String, HvpProduct}(), restricted = false
+        vjp = nothing, hvp = Dict{String, HvpProduct}(), restricted = false, fprod = Dict{String, Any}()
     )
     st = entry["structure"]
     column = nothing
@@ -4143,7 +4211,7 @@ function planned_operator(
         BandCache(), L, _blockable(entry), nothing, EpochSetRef(), EpochSetRef(),
         bandpts, time, tpoints, trows, EpochSetRef(), String(get(entry["locality"], "class", "")), column, sw,
         nparams, held, unlocated, cellblock, vjp, EpochSetRef(), hvp, unscattered, restricted, _block_order(entry),
-        DeferredBuild{Tuple{Vector{Int}, Vector{Int}}}(() -> points_by_row(points, length(L.names)))
+        DeferredBuild{Tuple{Vector{Int}, Vector{Int}}}(() -> points_by_row(points, length(L.names))), fprod
     )
 end
 
@@ -4271,7 +4339,18 @@ function build_plan_run(
     adjoint === nothing || (config["adjoint"] = adjoint)
     haskey(plan, "backend") && (config["backend"] = plan["backend"])  # run-config §7.5, D202
     output = planned_output(plan, pp.layout, prob.tspan)
-    return build_run(config; tspan = prob.tspan, saveat, prob, partition = get(plan, "partition", nothing), threads, whole_state, planned_output = output), pp
+    run = build_run(config; tspan = prob.tspan, saveat, prob, partition = get(plan, "partition", nothing), threads, whole_state, planned_output = output)
+    # The forcing gradients' stores (spec/run-config.md §7.2, D286): an
+    # existing one is refused here.
+    go = get(plan, "gradient_output", nothing)
+    if go !== nothing && !isempty(run.wrt_forcing)
+        for st in values(go["stores"])
+            path = joinpath(String(go["path"]), String(st["path"]))
+            ispath(path) && throw(ConfigError("forcing gradient store $path exists (spec/run-config.md §7.2)"))
+        end
+        run.gradient_output = go
+    end
+    return run, pp
 end
 
 """
