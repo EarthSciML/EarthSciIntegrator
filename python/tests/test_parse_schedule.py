@@ -783,6 +783,11 @@ def test_the_macro_step_can_follow_a_leading_solve():
     [
         ("schedule 'auto'", "auto", {}),
         ("alg 'auto'", {"leaf": "a"}, {}),
+        (
+            "operators",
+            LEAF,
+            {"operators": {"a": {"select": {"components": "a"}, "bind_dt": {"tau": "macro"}}}},
+        ),
         ("output", LEAF, {"output": {"saveat": 1}}),
         ("restart", LEAF, {"restart": {"path": "r"}}),
         (

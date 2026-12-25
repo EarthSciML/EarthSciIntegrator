@@ -422,7 +422,8 @@ fn bind_dt_parameters_are_tape_constants() {
     let s = spec(&r, (0.0, 2.0), None);
     let fwd = s.forward(&s.u0(), &s.problem.p).unwrap();
     let g = s.gradient(&fwd, &s.problem.p).unwrap();
-    assert_eq!(g.p[1], 0.0);
+    // Bound, so outside wrt: NaN (spec/adjoint.md §6.1).
+    assert!(g.p[1].is_nan());
     let plain = rc(
         "toy:forced_decay",
         json!({"leaf": "decay", "alg": "Heun", "dt": 0.1}),

@@ -227,7 +227,7 @@ def test_definition(name):
     assert problem.tspan == tspan
     # NumPy's sine and the C library's may differ in the last bit.
     np.testing.assert_allclose(problem.u0, u0, rtol=2 * EPS)
-    assert len(problem.invariants) == invariants
+    assert problem.invariant_values(problem.u0).size == invariants
 
 
 @pytest.mark.parametrize("name", TOY_PROBLEMS)
@@ -239,9 +239,21 @@ def test_invariants(name, rng):
         for key, operator in problem.operators.items():
             tendency[operator.writes] += operator.rhs(jnp.asarray(u), p, t, ()).value
             scale[operator.writes] += sums(FORMULAS[key][0](u, problem.p, t))[1]
-        for weights in problem.invariants:
-            # The tendencies cancel to the rounding of their own terms and of their sum.
-            assert abs(weights @ tendency) <= u.size * EPS * (weights @ scale)
+        # The tendencies cancel to the rounding of their own terms and of their sum.
+        assert np.all(
+            abs(problem.invariant_values(tendency))
+            <= u.size * EPS * problem.invariant_values(scale)
+        )
+
+
+def test_photochemistry_invariants_match_the_weight_vectors(rng):
+    problem = toy_problem("photostationary_cells")
+    states = rng.normal(size=(4, problem.u0.size))
+    one = np.eye(16)
+    zero = np.zeros_like(one)
+    weights = np.block([[one, one, zero], [one, zero, one]])
+    assert callable(problem.invariants)
+    np.testing.assert_array_equal(problem.invariant_values(states), states @ weights.T)
 
 
 @pytest.mark.parametrize("name", ["brusselator", "van_der_pol", "robertson/stiff", ""])

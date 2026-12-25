@@ -196,16 +196,7 @@ pub(crate) fn resolve(rc: &RunConfig, model: &ModelInfo, iv: Interval) -> Result
         }
         None => vec![iv.end],
     };
-    let origin = model
-        .file
-        .domain
-        .as_ref()
-        .and_then(|d| d.temporal.as_ref())
-        .and_then(|t| t.get("reference_time").or_else(|| t.get("start")))
-        .and_then(Value::as_str)
-        .unwrap_or("1970-01-01T00:00:00Z");
-    earthsci_ast::time_origin(&model.file)
-        .map_err(|e| refuse(codes::TIME_ORIGIN_INVALID, "/model", e.to_string()))?;
+    let origin = time_origin_text(model)?;
 
     let grid = |name: &str| {
         model.shapes[name]
@@ -432,4 +423,70 @@ pub(crate) fn resolve_restart(
         Some(f) => Some(local("/restart/from", f)?.to_string_lossy().into_owned()),
     };
     Ok(Some(Restart { path, times, from }))
+}
+
+/// §7.6 (D286): the plan's `gradient_output`, present exactly when the run
+/// config has `adjoint.output`: its directory, resolved against the run
+/// config's directory as a sink's path is, and one store per data source
+/// of the parameters a `forcing:` entry matches (spec/run-config.md §7.2).
+/// `adjoint.output` without a `forcing:` entry is `run_config_invalid`.
+/// The model's time origin as output streams name it (`seconds since <origin>`,
+/// §7.3): `domain.temporal.reference_time`, else `start`, else the POSIX epoch;
+/// an origin EarthSciAST cannot read is `time_origin_invalid`.
+fn time_origin_text(model: &ModelInfo) -> Result<&str> {
+    let origin = model
+        .file
+        .domain
+        .as_ref()
+        .and_then(|d| d.temporal.as_ref())
+        .and_then(|t| t.get("reference_time").or_else(|| t.get("start")))
+        .and_then(Value::as_str)
+        .unwrap_or("1970-01-01T00:00:00Z");
+    earthsci_ast::time_origin(&model.file)
+        .map_err(|e| refuse(codes::TIME_ORIGIN_INVALID, "/model", e.to_string()))?;
+    Ok(origin)
+}
+
+pub fn gradient_output(rc: &RunConfig, info: &ModelInfo) -> Result<Option<serde_json::Value>> {
+    let Some(o) = rc.at("/adjoint/output") else {
+        return Ok(None);
+    };
+    let at = "/adjoint/output/path";
+    let invalid = |msg: String| refuse(codes::RUN_CONFIG_INVALID, at, msg);
+    let forcing = crate::settings::wrt_forcing_list(rc, info);
+    if forcing.is_empty() {
+        return Err(refuse(
+            codes::RUN_CONFIG_INVALID,
+            "/adjoint/output",
+            "adjoint.output names where forcing gradients go, but adjoint.wrt has no forcing: entry that matches a data-fed parameter".to_string(),
+        ));
+    }
+    let path = o["path"].as_str().expect("validated path");
+    if path.contains("://") || path.contains('\0') {
+        return Err(invalid("expected a local filesystem path".into()));
+    }
+    let path = local_path(&rc.dir().join(path)).map_err(|e| invalid(e.to_string()))?;
+    let mut stores: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for f in forcing {
+        stores
+            .entry(info.data_fed[&f].source.clone())
+            .or_default()
+            .push(f);
+    }
+    let stores: serde_json::Map<String, serde_json::Value> = stores
+        .into_iter()
+        .map(|(source, parameters)| {
+            let store = format!("{source}.zarr");
+            (
+                source,
+                serde_json::json!({"path": store, "parameters": parameters}),
+            )
+        })
+        .collect();
+    let origin = time_origin_text(info)?;
+    Ok(Some(serde_json::json!({
+        "path": path.to_string_lossy(),
+        "stores": stores,
+        "time_units": format!("seconds since {origin}"),
+    })))
 }

@@ -140,8 +140,9 @@ def _refuse_unsupported(spec: RunSpec) -> None:
 
 
 def _vector(name: str, given: np.ndarray | None, default: np.ndarray) -> np.ndarray:
-    """Return the caller's vector, or a default of the same shape and element type."""
-    vector = np.array(default if given is None else given, dtype=default.dtype)
+    """Return the caller's vector, or its default, with the shape checked."""
+    dtype = np.float64 if name == "p" else default.dtype
+    vector = np.array(default if given is None else given, dtype=dtype)
     if vector.shape != default.shape:
         raise ConfigError(f"{name} has shape {vector.shape}, and the problem's has {default.shape}")
     return vector
@@ -256,10 +257,10 @@ def advance(
             carry = carry._replace(records=jax.device_put(larger, options.device))
             program = None
         if completed and done == stop:
-            due = clock.output_steps == stop
-            if np.any(due):
-                inside = int(np.count_nonzero(due & clock.output_inside))
-                at_end = int(np.count_nonzero(due)) - inside
+            first, last = np.searchsorted(clock.output_steps, [stop, stop + 1])
+            if first < last:
+                inside = int(np.count_nonzero(clock.output_inside[first:last]))
+                at_end = int(last - first) - inside
                 states.append(
                     np.asarray(_due_states(carry.records.samples, carry.u, inside, at_end))
                 )
