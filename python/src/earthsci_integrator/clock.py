@@ -448,7 +448,9 @@ def _evaluated_from_the_start(node: ScheduleNode, problem: Problem) -> list[Any]
             maps = [problem.maps.get(name) for name in node.stage_map]
             return [*(problem.operators.get(name) for name in node.operators), *maps]
         case SolveNode():
-            return [problem.operators.get(node.operator)]
+            equations = problem.algebraic.get(node.operator)
+            others = equations.evaluated if equations is not None else ()
+            return [problem.operators.get(node.operator), *others]
         case SubcycleNode():
             limits = [limit for limit in node.limits if not isinstance(limit, MaximumLimit)]
             return [problem.limits.get(limit.source) for limit in limits]

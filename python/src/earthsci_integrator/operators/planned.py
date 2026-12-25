@@ -352,6 +352,11 @@ class PlannedObserveds:
     """The observeds that a solve does not change, column-major."""
 
     @property
+    def buffers(self) -> frozenset[int]:
+        """The numbers of the forcing buffers it reads, those for `frozen` included."""
+        return self.sampler.buffers | (self.frozen.buffers if self.frozen else frozenset())
+
+    @property
     def sizes(self) -> Mapping[str, int]:
         blocks = self.sampler.document.blocks
         return {name: blocks[own][1] for name, own in self.sampler.outputs.items()}
