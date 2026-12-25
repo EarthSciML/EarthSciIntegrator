@@ -1087,8 +1087,9 @@ pub struct Schedule<T: Scalar> {
     /// While building a grouped subcycle's child at a group (D196): the
     /// group's DOFs, to which its leaves, solves and maps are restricted.
     restrict: Option<Arc<BTreeSet<usize>>>,
-    /// The parameter names, one copy for every solve.
+    /// The parameter names shared by all solves and DAE leaves.
     pnames: Arc<[String]>,
+    restrictions: BTreeMap<String, crate::algebraic::RestrictionIndex>,
     // Build-time interning of projected patterns across subcycle groups.
     static_patterns: StaticBlockPatterns,
     // Shared scale sources while building the groups.
@@ -1156,6 +1157,7 @@ impl<T: Scalar> Schedule<T> {
             group_nodes: std::sync::atomic::AtomicBool::new(false),
             group_min_lockstep: std::sync::atomic::AtomicUsize::new(DEFAULT_MIN_LOCKSTEP_LANES),
             restrict: None,
+            restrictions: BTreeMap::new(),
             pnames: Arc::from(pb.param_names.as_slice()),
             static_patterns: BTreeMap::new(),
             scale_inputs: ScaleInputs::default(),
@@ -1173,6 +1175,7 @@ impl<T: Scalar> Schedule<T> {
         let root = s.build_node(node, "root", pb, needs, false, &hold_first)?;
         s.root = root;
         s.static_patterns.clear();
+        s.restrictions.clear();
         s.scale_inputs = ScaleInputs::default();
         let mut ids = std::collections::HashSet::new();
         check_ids(&s.root, &mut ids)?;
@@ -1248,7 +1251,7 @@ impl<T: Scalar> Schedule<T> {
             Node::SplitExplicit(se) => {
                 let id = id_or(&se.id);
                 let names = hold_first.get(path).cloned().unwrap_or_default();
-                let spec = build_split(se, &id, pb, needs, &names)?;
+                let spec = build_split(se, &id, pb, needs, &names, &self.pnames)?;
                 self.splits.push(spec);
                 self.split_hold_first.push(names);
                 SNode::SplitExplicit {
@@ -1262,7 +1265,7 @@ impl<T: Scalar> Schedule<T> {
                 let op = pb.operator(name).ok_or_else(|| {
                     Error::Config(format!("solve node {id}: no operator named {name:?}"))
                 })?;
-                let info = pb.algebraic.get(name).cloned().ok_or_else(|| {
+                let info = pb.algebraic.get(name).ok_or_else(|| {
                     Error::Config(format!(
                         "solve node {id}: {name:?} is not an algebraic operator"
                     ))
@@ -1278,9 +1281,13 @@ impl<T: Scalar> Schedule<T> {
                 }
                 // At a group (D196): the group's elements of its unknowns.
                 let info = match &self.restrict {
-                    Some(r) => crate::algebraic::restrict_info(&info, r)
+                    Some(r) => self
+                        .restrictions
+                        .entry(name.to_owned())
+                        .or_insert_with(|| crate::algebraic::RestrictionIndex::new(info))
+                        .restrict(info, r)
                         .map_err(|e| Error::Config(format!("solve node {id}: {e}")))?,
-                    None => info,
+                    None => info.clone(),
                 };
                 let initial = info.dofs.iter().map(|&d| pb.u0[d]).collect();
                 let method = SolveMethod::from_json(&spec["method"], &id)?;
@@ -1330,13 +1337,14 @@ impl<T: Scalar> Schedule<T> {
                         ))
                     })?;
                     let n: usize = ext.iter().product();
-                    last_pass.push((
-                        n,
-                        (0..n)
-                            .map(|e| (e, first + e))
-                            .filter(|(_, j)| self.restrict.as_ref().is_none_or(|r| r.contains(j)))
+                    let targets = match &self.restrict {
+                        Some(r) => r
+                            .range(*first..first + n)
+                            .map(|&j| (j - first, j))
                             .collect(),
-                    ));
+                        None => (0..n).map(|e| (e, first + e)).collect(),
+                    };
+                    last_pass.push((n, targets));
                 }
                 let ops = vec![op];
                 let mut entries = crate::algebraic::SolveEntries::new(ops.len());
@@ -2046,18 +2054,7 @@ fn variable_dofs<T: Scalar>(pb: &ToyProblem<T>, name: &str) -> Result<Vec<usize>
     Ok(v)
 }
 
-fn build_leaf<T: Scalar>(
-    l: &LeafNode,
-    id: &str,
-    pb: &ToyProblem<T>,
-    needs: Needs,
-) -> Result<LeafSpec<T>, Error> {
-    let pnames = Arc::from(pb.param_names.as_slice());
-    build_leaf_at(l, id, pb, needs, true, None, &mut BTreeMap::new(), &pnames)
-}
-
-/// [`build_leaf`] restricted, at a subcycle's group (D196), to the DOFs
-/// `restrict`.
+/// Builds a leaf, optionally restricted to a subcycle group's DOFs (D196).
 #[allow(clippy::too_many_arguments)]
 fn build_leaf_at<T: Scalar>(
     l: &LeafNode,
@@ -2735,6 +2732,7 @@ fn build_split<T: Scalar>(
     pb: &ToyProblem<T>,
     needs: Needs,
     hold_first: &[String],
+    pnames: &Arc<[String]>,
 ) -> Result<crate::split::SplitSpec<T>, Error> {
     use serde_json::json;
     if needs.adjoint {
@@ -2753,14 +2751,25 @@ fn build_split<T: Scalar>(
             "split_explicit {id}: slow and fast each name at least one operator"
         )));
     }
-    let leaf_node = |v: serde_json::Value| -> Result<LeafNode, Error> {
-        serde_json::from_value(v).map_err(|e| Error::Config(format!("split_explicit {id}: {e}")))
+    let build_leaf = |v: serde_json::Value, leaf_id: &str| {
+        let leaf = serde_json::from_value(v)
+            .map_err(|e| Error::Config(format!("split_explicit {id}: {e}")))?;
+        build_leaf_at(
+            &leaf,
+            leaf_id,
+            pb,
+            needs,
+            true,
+            None,
+            &mut BTreeMap::new(),
+            pnames,
+        )
     };
     let mut slow_v = json!({"leaf": se.slow, "alg": "ForwardEuler", "dt": "step"});
     if let Some(f) = &se.frozen {
         slow_v["frozen"] = f.clone();
     }
-    let slow = build_leaf(&leaf_node(slow_v)?, &format!("{id}.slow"), pb, needs)?;
+    let slow = build_leaf(slow_v, &format!("{id}.slow"))?;
     let theta = 0.5 * (1.0 + se.epssm);
     let mut fast = Vec::new();
     // The θ of each fast operator's step: 0 for a forward step (D185 reads
@@ -2802,7 +2811,7 @@ fn build_split<T: Scalar>(
             fast_theta.push(0.0);
             json!({"leaf": name, "alg": "ForwardEuler", "dt": "step"})
         };
-        let mut leaf = build_leaf(&leaf_node(v)?, &format!("{id}.fast.{name}"), pb, needs)?;
+        let mut leaf = build_leaf(v, &format!("{id}.fast.{name}"))?;
         // D199: a forward substep makes one right-hand-side call. Every
         // substep carries the stage's slow tendency, so no later step could
         // reuse ForwardEuler's first-same-as-last value f(u_{n+1}).
@@ -2844,12 +2853,7 @@ fn build_split<T: Scalar>(
             }
         }
         let v = json!({"leaf": names, "alg": "ForwardEuler", "dt": "step"});
-        Ok(Some(build_leaf(
-            &leaf_node(v)?,
-            &format!("{id}.{part}"),
-            pb,
-            needs,
-        )?))
+        Ok(Some(build_leaf(v, &format!("{id}.{part}"))?))
     };
     let scalar = build_scalar(&se.scalar, "scalar")?;
     let scalar_last = build_scalar(&se.scalar_last, "scalar_last")?;
@@ -2888,12 +2892,7 @@ fn build_split<T: Scalar>(
             )));
         }
         let v = json!({"leaf": se.finish_last, "alg": "ForwardEuler", "dt": "step"});
-        Some(build_leaf(
-            &leaf_node(v)?,
-            &format!("{id}.finish_last"),
-            pb,
-            needs,
-        )?)
+        Some(build_leaf(v, &format!("{id}.finish_last"))?)
     };
     if let Some(fl) = &finish_last {
         if let Some(op) = fl
@@ -2944,7 +2943,7 @@ fn build_split<T: Scalar>(
             )));
         }
         let v = json!({"leaf": se.frozen_first, "alg": "ForwardEuler", "dt": "step"});
-        let leaf = build_leaf(&leaf_node(v)?, &format!("{id}.frozen_first"), pb, needs)?;
+        let leaf = build_leaf(v, &format!("{id}.frozen_first"))?;
         if let Some(op) = leaf
             .ops
             .iter()
@@ -3120,12 +3119,7 @@ fn build_split<T: Scalar>(
         if let Some(bindings) = se.implicit_after_bind_dt.get(name) {
             v["bind_dt"] = json!(bindings);
         }
-        let leaf = build_leaf(
-            &leaf_node(v)?,
-            &format!("{id}.implicit_after.{name}"),
-            pb,
-            needs,
-        )?;
+        let leaf = build_leaf(v, &format!("{id}.implicit_after.{name}"))?;
         implicit_after.push(crate::split::ImplicitAfterSpec {
             after: fi,
             leaf,
