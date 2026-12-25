@@ -30,7 +30,7 @@ use crate::toy::ToyProblem;
 use crate::{Error, Scalar};
 use earthsci_ast::operator_refs::OperatorRegistry;
 use earthsci_ast::{
-    Compiler, ForcingSet, ProblemInput, ProblemOptions, RhsProgram, RhsSelection,
+    Compiler, ElementReads, ForcingSet, ProblemInput, ProblemOptions, RhsProgram, RhsSelection,
     RuntimeArrayParameters, SlotKind, TermOrigin,
 };
 use earthsci_integrator_planner::numeric::{
@@ -41,6 +41,7 @@ use earthsci_integrator_solvers::linalg::{
     CellBlockLayout, ColumnAxis, ColumnLayout, ColumnVar, PreparedScatter, ReducedScatter,
     SparseBlockMatrix,
 };
+use earthsci_integrator_solvers::tableau::{tableau, Family};
 use serde_json::{json, Value};
 use std::borrow::Cow;
 use std::cell::RefCell;
@@ -2465,25 +2466,14 @@ pub(crate) struct HeldState {
     values: Document,
     /// Each held observed's block in the held-values document's program.
     slots: Vec<(usize, usize)>,
-    /// Held fields in the key layout, with a gap between fields.
-    key_writes: Vec<(usize, usize, usize)>,
     initial: Vec<Vec<f64>>,
-    /// What it lends its groups' samples, and each cell's elements of the
-    /// held inputs by cell sets, found at the first sample in a group.
+    /// What it lends its groups' samples.
     pool: Arc<crate::forcing::HeldPool>,
-    cell_elements: Mutex<Vec<(Vec<String>, Arc<HeldCells>)>>,
     /// A `split_explicit` fast operator's lagged observeds (D177).
     lag: Option<LagState>,
     /// The held inputs of a split scalar operator, by sampling policy.
     averaged: Option<HeldSample>,
     step_start: Option<HeldSample>,
-}
-
-/// Per held input, whether it carries every set; and, by cell, the elements
-/// there of those that do.
-struct HeldCells {
-    carries: Vec<bool>,
-    by: HashMap<Vec<i32>, crate::forcing::GroupElements>,
 }
 
 /// One scalar sampling policy. New mixed-policy plans give each group its own
@@ -2567,7 +2557,7 @@ impl HeldState {
         p: &[f64],
         t: f64,
     ) -> Result<HeldState, String> {
-        let slots: Vec<_> = (1..=names.len())
+        let slots = (1..=names.len())
             .map(|k| {
                 let x = earthsci_integrator_planner::algebraic::frozen_state(k);
                 values
@@ -2576,25 +2566,12 @@ impl HeldState {
                     .ok_or_else(|| format!("its held-values document has no {x}"))
             })
             .collect::<Result<_, _>>()?;
-        // Separate fields by a gap in the key layout so cell_runs cannot
-        // merge adjacent ranges belonging to different held vectors.
-        let mut start = 0;
-        let key_writes = slots
-            .iter()
-            .map(|&(off, len)| {
-                let entry = (start, off, len);
-                start += len + 1;
-                entry
-            })
-            .collect();
         let mut state = HeldState {
             names,
             values,
             slots,
-            key_writes,
             initial: Vec::new(),
             pool: Arc::default(),
-            cell_elements: Mutex::default(),
             lag: None,
             averaged: None,
             step_start: None,
@@ -2692,96 +2669,19 @@ impl HeldState {
         })
     }
 
-    /// The elements of the held inputs at the running group's cells; `None`
-    /// outside a group.
-    fn group_elements(
-        &self,
-        reach: Option<&[Option<HeldReads>]>,
-    ) -> Option<crate::forcing::GroupElements> {
-        let (sets, cells) = cell_scope()?;
-        if let Some(reach) = reach {
-            let mut out = Vec::with_capacity(reach.len());
-            for (k, reads) in reach.iter().enumerate() {
-                if self.slots[k].1 == 1 {
-                    out.push(Some(vec![0]));
-                    continue;
-                }
-                let Some(reads) = reads.as_ref() else {
-                    out.push(None);
-                    continue;
-                };
-                let mut es = Vec::new();
-                for cell in cells.chunks_exact(sets.len()) {
-                    es.extend(reads.get(cell).into_iter().flatten().copied());
-                }
-                out.push(Some(es));
-            }
-            return Some(Arc::new(out));
-        }
-        let mut built = self.cell_elements.lock().unwrap_or_else(|e| e.into_inner());
-        let at = match built.iter().find(|(s, _)| s[..] == sets[..]) {
-            Some((_, at)) => Arc::clone(at),
-            None => {
-                let n = self.slots.len();
-                let mut carries = vec![false; n];
-                let mut by: HashMap<Vec<i32>, Vec<Option<Vec<usize>>>> = HashMap::new();
-                for (k, &(_, len)) in self.slots.iter().enumerate() {
-                    let name = earthsci_integrator_planner::algebraic::frozen_state(k + 1);
-                    let at = block_cells(&self.values.prog, &name, &sets);
-                    let Some(at) = at.filter(|at| at.len() == len) else {
-                        continue;
-                    };
-                    carries[k] = true;
-                    for (e, cell) in at.into_iter().enumerate() {
-                        by.entry(cell).or_insert_with(|| vec![None; n])[k]
-                            .get_or_insert_with(Vec::new)
-                            .push(e);
-                    }
-                }
-                let by = by.into_iter().map(|(c, v)| (c, Arc::new(v))).collect();
-                let at = Arc::new(HeldCells { carries, by });
-                built.push((sets.to_vec(), Arc::clone(&at)));
-                at
-            }
-        };
-        drop(built);
-        if let (true, Some(one)) = (cells.len() == sets.len(), at.by.get(&cells[..])) {
-            return Some(Arc::clone(one));
-        }
-        // Several cells: all of theirs.
-        let mut out: Vec<Option<Vec<usize>>> =
-            at.carries.iter().map(|&c| c.then(Vec::new)).collect();
-        for cell in cells.chunks_exact(sets.len()) {
-            for (to, from) in out
-                .iter_mut()
-                .zip(at.by.get(cell).into_iter().flat_map(|v| v.iter()))
-            {
-                if let (Some(to), Some(from)) = (to, from) {
-                    to.extend_from_slice(from);
-                }
-            }
-        }
-        Some(Arc::new(out))
-    }
-
-    /// The held observeds at `(u, p, t)`, evaluated at `scope` or over the
-    /// whole domain: in a cell scope at its elements, and all of them for a
-    /// `whole` sample, whose readers are evaluated over the whole domain.
-    /// There another cell's undefined value would be read, and can fault, as
-    /// one used as a subscript does (spec/methods.md §18.5, D283).
+    /// The held observeds at `(u, p, t)`: with `group`, at the elements and
+    /// the cells it gives; without, over the whole domain, for readers that
+    /// are evaluated there. There another cell's undefined value would be
+    /// read, and can fault, as one used as a subscript does
+    /// (spec/methods.md §18.5, D283).
     fn sample_held<T: Scalar>(
         &self,
         u: &[T],
         p: &[f64],
         t: f64,
-        scope: Option<ResolvedScope>,
-        whole: bool,
+        group: Option<&GroupReads>,
     ) -> Result<crate::forcing::HeldSampled, String> {
-        let at = if whole {
-            None
-        } else {
-            self.group_elements(None)
-        };
+        let at = group.map(|g| Arc::clone(&g.elements));
         // Count the copies before a whole sample leaves the group.
         if crate::profile::enabled() {
             for (k, &(_, len)) in self.slots.iter().enumerate() {
@@ -2790,7 +2690,11 @@ impl HeldState {
                 }
             }
         }
-        let _domain = whole.then(whole_domain);
+        let scope = group.and_then(|g| g.scope.clone());
+        let _scope = match &scope {
+            Some((sc, cells)) => CellScope::enter(Arc::clone(&sc.sets), Arc::clone(cells)),
+            None => whole_domain(),
+        };
         let mut buf = self.pool.take(self.slots.iter().map(|s| s.1));
         self.values.eval_resolved_scope(u, p, t, scope, |du| {
             for (k, (to, &(off, len))) in buf.vals.iter_mut().zip(&self.slots).enumerate() {
@@ -2801,27 +2705,6 @@ impl HeldState {
             }
         })?;
         Ok(crate::forcing::HeldSampled { buf, at })
-    }
-
-    /// Visits just the defined held slices, stopping when the visitor
-    /// returns false. A group's whole-domain sample is too large to key.
-    fn visit_key(&self, held: &[Vec<f64>], visit: &mut dyn FnMut(&[f64]) -> bool) -> bool {
-        let Some((sets, cells)) = cell_scope() else {
-            return held.iter().all(|v| visit(v));
-        };
-        let Some(sc) = self.values.cells_over(&sets) else {
-            return false;
-        };
-        let mut cell_runs = self.values.cell_write_runs(&sc, &cells, &self.key_writes);
-        cell_runs.all(|runs| {
-            runs.is_some_and(|runs| {
-                runs.iter().all(|&(start, _, len)| {
-                    let k = self.key_writes.partition_point(|&(s, _, _)| s <= start) - 1;
-                    let at = start - self.key_writes[k].0;
-                    visit(&held[k][at..at + len])
-                })
-            })
-        })
     }
 
     /// Where each held observed's state is in the program `prog`.
@@ -3960,8 +3843,9 @@ pub struct PlannedOperator {
     pub(crate) switching: Option<Switching>,
     /// Its held inputs (spec/plan.md §5.4.1, D165), `None` without any.
     held: Option<Arc<HeldState>>,
-    /// The held producer's scope, resolved once for the plan's group sets.
-    held_cells: Vec<(Vec<String>, HeldScope)>,
+    /// What its documents read of the held inputs in a group, by the
+    /// group's sets and the calls its leaves make.
+    held_scopes: std::sync::RwLock<Vec<Arc<HeldScope>>>,
     /// Whether its document has switching surfaces that are not located
     /// because it has held inputs.
     unlocated: bool,
@@ -4123,149 +4007,140 @@ pub(crate) fn forcing_read<T: Scalar>(
     out.into_iter().collect()
 }
 
-/// Elements of one binding read by each output cell. Unknown subscripts
-/// leave just that binding whole.
-type HeldReads = HashMap<Vec<i32>, Vec<usize>>;
+/// Which documents a leaf evaluates beside the right-hand side: the
+/// Jacobian and the time derivative.
+type HeldCalls = (bool, bool);
 
-fn held_reads(
-    readers: &[&RhsProgram],
-    name: &str,
-    len: usize,
-    sets: &[String],
-) -> Option<HeldReads> {
-    use earthsci_ast::{contains, Expr};
-
-    // Only direct indexed reads in a derivative's output coordinates.
-    // A nested rule can bind its own indices, so don't descend into it.
-    fn accesses<'a>(x: &'a Expr, name: &str, out: &mut Vec<&'a [Expr]>) -> Option<()> {
-        if !contains(x, name) {
-            return Some(());
-        }
-        let Expr::Operator(op) = x else { return None };
-        if op.op == "index" && matches!(op.args.first(), Some(Expr::Variable(v)) if v == name) {
-            out.push(&op.args[1..]);
-            return Some(());
-        }
-        if op.any_child(&mut |v| !op.args.iter().any(|a| std::ptr::eq(a, v)) && contains(v, name)) {
-            return None;
-        }
-        for a in &op.args {
-            accesses(a, name, out)?;
-        }
-        Some(())
-    }
-    let mut by = HeldReads::new();
-    for prog in readers {
-        for eq in &prog.flattened().equations {
-            if !contains(&eq.rhs, name) {
-                continue;
-            }
-            let (Expr::Operator(lhs), Expr::Operator(rhs)) = (&eq.lhs, &eq.rhs) else {
-                return None;
-            };
-            let [Expr::Variable(output)] = lhs.args.as_slice() else {
-                return None;
-            };
-            let body = rhs.expr.as_deref()?;
-            if lhs.op != "D"
-                || rhs.op != "faq"
-                || rhs.any_child(&mut |v| !std::ptr::eq(v, body) && contains(v, name))
-            {
-                return None;
-            }
-            let row = prog.layout().block(output)?;
-            let col = prog.layout().block(name)?;
-            let vars = rhs.output_idx.as_ref()?;
-            if vars.len() != row.sets.len() || col.len() != len {
-                return None;
-            }
-            let axes = sets
-                .iter()
-                .map(|s| row.sets.iter().position(|v| v == s))
-                .collect::<Option<Vec<_>>>()?;
-            let mut reads = Vec::new();
-            accesses(body, name, &mut reads)?;
-            for x in reads.iter().flat_map(|args| args.iter()) {
-                if !earthsci_ast::free_variables(x)
-                    .iter()
-                    .all(|v| vars.contains(v))
-                {
-                    return None;
-                }
-            }
-            for cell in earthsci_integrator_planner::numeric::cells(&row.storage) {
-                let key: Vec<_> = axes.iter().map(|&d| cell[d] as i32).collect();
-                let bindings = vars
-                    .iter()
-                    .cloned()
-                    .zip(cell.iter().map(|&c| c as f64))
-                    .collect();
-                for args in &reads {
-                    if args.len() != col.sets.len() {
-                        return None;
-                    }
-                    let at = args
-                        .iter()
-                        .map(|x| {
-                            let v = earthsci_ast::evaluate(x, &bindings).ok()?;
-                            (v.fract() == 0.0).then_some(v as i64)
-                        })
-                        .collect::<Option<Vec<_>>>()?;
-                    by.entry(key.clone())
-                        .or_default()
-                        .push(col.slot(&at)? - col.base);
-                }
-            }
-        }
-    }
-    for v in by.values_mut() {
-        v.sort_unstable();
-        v.dedup();
-    }
-    (!by.is_empty()).then_some(by)
+fn held_calls(calls: &[Call]) -> HeldCalls {
+    (calls.contains(&Call::Jac), calls.contains(&Call::Ft))
 }
 
-enum HeldScope {
-    /// The readers are group-local. The producer may still lack a cell program.
-    Group(Option<Arc<ScopeCells>>),
-    /// A reader is evaluated over the domain, so its held inputs are sampled
-    /// there. With the elements each binding's reads at a cell take (`None`
-    /// for an unresolved one), which select the located regimes to pin.
-    Domain(Vec<Option<HeldReads>>),
+/// What the documents some calls evaluate read of an operator's held inputs
+/// in the groups of some sets (spec/methods.md §18.5).
+struct HeldScope {
+    sets: Vec<String>,
+    calls: HeldCalls,
+    /// Per evaluated document with held inputs, its reads of them; `None`
+    /// for one that has no report.
+    reads: Vec<Option<ElementReads>>,
+    /// Whether one of the documents is evaluated over the whole domain.
+    /// Its held inputs are then sampled there.
+    whole: bool,
+    /// The held-values document's evaluation at cells of the sets.
+    values: Option<Arc<ScopeCells>>,
+    /// Per held input, the cell of each element; `None` when it lacks a set.
+    cells: Vec<Option<Vec<Vec<i32>>>>,
+    /// By the group's cells.
+    groups: std::sync::RwLock<HashMap<Arc<[i32]>, Arc<GroupReads>>>,
+}
+
+/// The elements a group's documents read of each held input, and the
+/// held-values document's evaluation at their cells (`None`: it is
+/// evaluated over the whole domain).
+struct GroupReads {
+    elements: crate::forcing::GroupElements,
+    scope: Option<ResolvedScope>,
+}
+
+impl HeldScope {
+    /// The reads of the group at `cells`.
+    fn group(&self, held: &HeldState, cells: &Arc<[i32]>) -> Arc<GroupReads> {
+        if let Some(g) = self.groups.read().expect("held reads").get(cells) {
+            return Arc::clone(g);
+        }
+        let mut elements: Vec<Option<Vec<usize>>> = vec![Some(Vec::new()); held.names.len()];
+        for reads in &self.reads {
+            let Some(reads) = reads else {
+                elements.fill(None);
+                break;
+            };
+            for (name, read) in reads.at_cells(&self.sets, cells) {
+                let k = held.names.iter().position(|n| *n == name);
+                let to = &mut elements[k.expect("a held input")];
+                match (to.as_mut(), read.at) {
+                    (Some(to), Some(at)) => to.extend(at),
+                    _ => *to = None,
+                }
+            }
+        }
+        for es in elements.iter_mut().flatten() {
+            es.sort_unstable();
+            es.dedup();
+        }
+        let scope = self.values.as_ref().and_then(|values| {
+            let mut at = Vec::new();
+            for (es, of) in elements.iter().zip(&self.cells) {
+                // An input without one of the sets has its value at every cell.
+                if let Some(of) = of {
+                    at.extend(es.as_ref()?.iter().map(|&e| &of[e][..]));
+                }
+            }
+            Some((Arc::clone(values), with_cells(cells, self.sets.len(), at)))
+        });
+        let g = Arc::new(GroupReads {
+            elements: Arc::new(elements),
+            scope,
+        });
+        let mut groups = self.groups.write().expect("held reads");
+        Arc::clone(groups.entry(Arc::clone(cells)).or_insert(g))
+    }
+}
+
+/// The cells `cells` over `d` sets and those of `more` not among them.
+fn with_cells<'a>(
+    cells: &Arc<[i32]>,
+    d: usize,
+    more: impl IntoIterator<Item = &'a [i32]>,
+) -> Arc<[i32]> {
+    let own: HashSet<&[i32]> = cells.chunks_exact(d).collect();
+    let more: std::collections::BTreeSet<&[i32]> =
+        more.into_iter().filter(|c| !own.contains(c)).collect();
+    if more.is_empty() {
+        return Arc::clone(cells);
+    }
+    let more = more.into_iter().flatten();
+    cells.iter().chain(more).copied().collect()
 }
 
 impl PlannedOperator {
-    fn held_readers_at_cells(&self, sets: Option<&[String]>) -> bool {
-        // A cell program reads a state only at its own cells. A held array
-        // parameter may be read anywhere.
-        let at_cells = |d: &Document| match &d.held {
-            None => true,
-            Some((_, HeldBinding::State(_))) => sets.is_some_and(|sets| d.has_cells_over(sets)),
-            Some((_, HeldBinding::Array(_))) => false,
+    /// What `calls` read of the held inputs in a group of `sets`, found once.
+    fn held_scope(&self, held: &HeldState, sets: &[String], calls: HeldCalls) -> Arc<HeldScope> {
+        let find = |scopes: &[Arc<HeldScope>]| {
+            let same = |s: &&Arc<HeldScope>| s.calls == calls && s.sets[..] == *sets;
+            scopes.iter().find(same).cloned()
         };
-        at_cells(&self.rhs)
-            && self.jacobian.as_ref().is_none_or(at_cells)
-            && self.time.as_ref().is_none_or(|t| at_cells(&t.0))
-    }
-
-    fn held_scope(&self, held: &HeldState, sets: &[String]) -> HeldScope {
-        if self.held_readers_at_cells(Some(sets)) {
-            HeldScope::Group(held.values.cells_over(sets))
-        } else {
-            let readers: Vec<_> = std::iter::once(&self.rhs)
-                .chain(self.jacobian.iter())
-                .chain(self.time.iter().map(|t| &t.0))
-                .filter(|d| d.held.is_some())
-                .map(|d| d.prog.program())
-                .collect();
-            HeldScope::Domain(
-                held.names
-                    .iter()
-                    .zip(&held.slots)
-                    .map(|(name, &(_, len))| held_reads(&readers, name, len, sets))
-                    .collect(),
-            )
+        if let Some(s) = find(&self.held_scopes.read().expect("held scopes")) {
+            return s;
         }
+        let mut scopes = self.held_scopes.write().expect("held scopes");
+        if let Some(s) = find(&scopes) {
+            return s;
+        }
+        let docs: Vec<&Document> = std::iter::once(&self.rhs)
+            .chain(self.jacobian.iter().filter(|_| calls.0))
+            .chain(self.time.iter().map(|t| &t.0).filter(|_| calls.1))
+            .filter(|d| d.held.is_some())
+            .collect();
+        let reads = docs.iter().map(|d| {
+            let mut reads = d.prog.program().element_reads().ok()?;
+            reads.reads.retain(|r| held.names.contains(&r.variable));
+            Some(reads)
+        });
+        let cells = held.slots.iter().enumerate().map(|(k, &(_, len))| {
+            let name = earthsci_integrator_planner::algebraic::frozen_state(k + 1);
+            block_cells(&held.values.prog, &name, sets).filter(|at| at.len() == len)
+        });
+        let s = Arc::new(HeldScope {
+            sets: sets.to_vec(),
+            calls,
+            reads: reads.collect(),
+            whole: !docs.iter().all(|d| d.has_cells_over(sets)),
+            values: held.values.cells_over(sets),
+            cells: cells.collect(),
+            groups: Default::default(),
+        });
+        scopes.push(Arc::clone(&s));
+        s
     }
 
     /// The first forcing product (D286) the adjoint of `method` needs that
@@ -5230,47 +5105,52 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
             }
         }
     }
-    fn visit_held_key(&self, visit: &mut dyn FnMut(&[f64]) -> bool) -> bool {
+    fn visit_held_key(&self, calls: &[Call], visit: &mut dyn FnMut(&[f64]) -> bool) -> bool {
         let Some(h) = &self.held else { return true };
-        // A reader beyond the group's cells needs a whole-domain sample
-        // (D283): no key, so the leaf forms its Jacobian.
-        if cell_scope_sets().is_some() && !<Self as Operator<T>>::held_in_group(self) {
+        let id = Arc::as_ptr(h) as usize;
+        let Some(held) = StepScope::holds().and_then(|holds| holds.get(id)) else {
+            return false;
+        };
+        let Some((sets, cells)) = cell_scope() else {
+            return held.iter().all(|v| visit(v));
+        };
+        // No key, so the leaf forms its Jacobian, where the sample is taken
+        // over the whole domain or at another group's cell too (D283, D284).
+        let scope = self.held_scope(h, &sets, held_calls(calls));
+        if scope.whole {
             return false;
         }
-        let id = Arc::as_ptr(h) as usize;
-        match StepScope::holds().and_then(|holds| holds.get(id)) {
-            Some(held) => h.visit_key(&held, visit),
-            None => false,
+        let group = scope.group(h, &cells);
+        if group.scope.as_ref().is_none_or(|(_, at)| *at != cells) {
+            return false;
         }
+        // Where the leaf reads nothing the sample is unspecified (D281).
+        let mut inputs = held.iter().zip(group.elements.iter());
+        inputs.all(|(v, elements)| match elements {
+            Some(es) => es.iter().all(|&e| visit(&v[e..=e])),
+            None => visit(v),
+        })
     }
     fn hold_first_inputs(&self) -> Option<&[String]> {
         self.held.as_ref().map(|h| h.names.as_slice())
     }
-    fn held_in_group(&self) -> bool {
-        let sets = cell_scope_sets();
-        let resolved = sets
-            .as_ref()
-            .and_then(|sets| self.held_cells.iter().find(|(s, _)| s[..] == sets[..]));
-        match resolved {
-            Some((_, scope)) => matches!(scope, HeldScope::Group(_)),
-            None => self.held_readers_at_cells(sets.as_deref()),
-        }
-    }
-    fn visit_held_reads(&self, visit: &mut dyn FnMut(&str, Option<&[usize]>)) -> bool {
-        let Some(sets) = cell_scope_sets() else {
+    fn held_reads(&self, calls: &[Call], visit: &mut dyn FnMut(&str, Option<&[usize]>)) -> bool {
+        let Some(h) = &self.held else { return true };
+        let Some((sets, cells)) = cell_scope() else {
             return false;
         };
-        let Some((_, HeldScope::Domain(reach))) =
-            self.held_cells.iter().find(|(s, _)| s[..] == sets[..])
-        else {
-            return false;
-        };
-        let h = self.held.as_ref().unwrap();
-        let reads = h.group_elements(Some(reach)).unwrap();
-        for (name, es) in h.names.iter().zip(reads.iter()) {
+        let g = self
+            .held_scope(h, &sets, held_calls(calls))
+            .group(h, &cells);
+        for (name, es) in h.names.iter().zip(g.elements.iter()) {
             visit(name, es.as_deref());
         }
         true
+    }
+    fn prepare_held(&self, sets: &[String], calls: &[Call]) {
+        if let Some(h) = &self.held {
+            self.held_scope(h, sets, held_calls(calls));
+        }
     }
     fn zero_held(&self, names: &[String]) -> Result<(), Error> {
         let Some(h) = &self.held else { return Ok(()) };
@@ -5309,36 +5189,24 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
         Ok(())
     }
     fn hold(&self, u: &[T], p: &[f64], t: f64) {
+        self.hold_for(&[Call::Rhs, Call::Jac, Call::Ft], u, p, t);
+    }
+    fn hold_for(&self, calls: &[Call], u: &[T], p: &[f64], t: f64) {
         if let (Some(h), Some(holds)) = (&self.held, StepScope::holds()) {
             let id = Arc::as_ptr(h) as usize;
             // D209: inside a step-doubling trial, the entries its
             // subcycle's hold names keep the trial's first values.
-            // A reader beyond the running group's cells needs the values
-            // there too (D283).
             let sample = || {
                 let Some((sets, cells)) = cell_scope() else {
-                    return h.sample_held(u, p, t, None, false);
+                    return h.sample_held(u, p, t, None);
                 };
-                let external;
-                let scope = match self.held_cells.iter().find(|(s, _)| s[..] == sets[..]) {
-                    Some((_, scope)) => scope,
-                    // An externally entered CellScope may use other sets.
-                    None => {
-                        external = self.held_scope(h, &sets);
-                        &external
-                    }
-                };
-                let (at_cells, whole) = match scope {
-                    HeldScope::Group(program) => {
-                        (program.clone().map(|program| (program, cells)), false)
-                    }
-                    HeldScope::Domain(_) => (None, true),
-                };
+                let scope = self.held_scope(h, &sets, held_calls(calls));
+                let group = (!scope.whole).then(|| scope.group(h, &cells));
                 crate::profile::group_sample(
                     crate::profile::Sample::HeldInputs,
-                    at_cells.is_none(),
+                    group.as_ref().is_none_or(|g| g.scope.is_none()),
                 );
-                h.sample_held(u, p, t, at_cells, whole)
+                h.sample_held(u, p, t, group.as_deref())
             };
             let current = match TrialHoldScope::take(id, &h.names, sample) {
                 Ok(values) => Some(values),
@@ -5818,24 +5686,30 @@ fn add_operator(out: &mut Vec<(String, Role)>, name: &str, role: Role) {
     }
 }
 
+// Leave invalid leaves to schedule validation and prepare conservatively.
+fn uses_jacobian(node: &Value, name: &str) -> bool {
+    let Some(tab) = node["alg"].as_str().and_then(tableau) else {
+        return true;
+    };
+    if tab.family != Family::Imex {
+        return crate::schedule::has_w_matrix(tab.family, node["theta"].as_f64());
+    }
+    crate::schedule::imex_parts(node.get("imex"), "")
+        .map_or(true, |(implicit, _)| implicit.iter().any(|n| n == name))
+}
+
 /// The schedule's operators in order of first use, with their roles and the
-/// distinct group scopes (D196) in which each operator is advanced.
-/// Frozen uses are tracked separately from advances.
+/// distinct group scopes (D196) in which a leaf may evaluate each one's
+/// Jacobian: neither an explicit leaf nor one it is frozen in does.
 fn schedule_operators(
     node: &Value,
     out: &mut Vec<(String, Role)>,
-    frozen_groups: &mut HashMap<String, Vec<Vec<String>>>,
 ) -> HashMap<String, Vec<Vec<String>>> {
     let mut grouped: HashMap<String, Vec<Vec<String>>> = HashMap::new();
-    visit_schedule_operators(node, &mut Vec::new(), &mut |name, role, groups| {
+    visit_schedule_operators(node, &mut Vec::new(), &mut |name, role, node, groups| {
         add_operator(out, name, role);
-        if !groups.is_empty() {
-            let map = if role == Role::Frozen {
-                &mut *frozen_groups
-            } else {
-                &mut grouped
-            };
-            let sets = map.entry(name.to_owned()).or_default();
+        if role != Role::Frozen && !groups.is_empty() && uses_jacobian(node, name) {
+            let sets = grouped.entry(name.to_owned()).or_default();
             for group in groups {
                 if !sets.contains(group) {
                     sets.push(group.clone());
@@ -5850,7 +5724,7 @@ fn schedule_operators(
 fn visit_schedule_operators(
     node: &Value,
     groups: &mut Vec<Vec<String>>,
-    visit: &mut impl FnMut(&str, Role, &[Vec<String>]),
+    visit: &mut impl FnMut(&str, Role, &Value, &[Vec<String>]),
 ) {
     match node {
         Value::Object(o) => {
@@ -5889,7 +5763,7 @@ fn visit_schedule_operators(
                     "implicit_after" => {
                         for e in v.as_array().into_iter().flatten() {
                             if let Some(name) = e["op"].as_str() {
-                                visit(name, Role::Term, groups);
+                                visit(name, Role::Term, node, groups);
                             }
                         }
                         continue;
@@ -5897,10 +5771,10 @@ fn visit_schedule_operators(
                     _ => None,
                 };
                 match (role, v) {
-                    (Some(r), Value::String(s)) => visit(s, r, groups),
+                    (Some(r), Value::String(s)) => visit(s, r, node, groups),
                     (Some(r), Value::Array(a)) if a.iter().all(Value::is_string) => {
                         for x in a {
-                            visit(x.as_str().expect("a string"), r, groups);
+                            visit(x.as_str().expect("a string"), r, node, groups);
                         }
                     }
                     _ => visit_schedule_operators(v, groups, visit),
@@ -5910,13 +5784,13 @@ fn visit_schedule_operators(
             for e in node["frozen"].as_array().into_iter().flatten() {
                 let name = e.as_str().or_else(|| e["every"].as_str());
                 if let Some(name) = name {
-                    visit(name, Role::Frozen, groups);
+                    visit(name, Role::Frozen, node, groups);
                 }
             }
             // A split_explicit node's first-stage frozen operators (D186).
             for e in node["frozen_first"].as_array().into_iter().flatten() {
                 if let Some(name) = e.as_str() {
-                    visit(name, Role::Frozen, groups);
+                    visit(name, Role::Frozen, node, groups);
                 }
             }
         }
@@ -6253,8 +6127,7 @@ fn load_plan_from<T: Scalar>(
         }
     }
     let mut names = Vec::new();
-    let mut frozen_groups = HashMap::new();
-    let grouped = schedule_operators(&plan["schedule"], &mut names, &mut frozen_groups);
+    let grouped = schedule_operators(&plan["schedule"], &mut names);
     // A plan with no right-hand-side or residual document has the state
     // document instead (spec/plan.md §6.11, D226).
     let state_path = plan["derived"]
@@ -7504,19 +7377,6 @@ fn load_plan_from<T: Scalar>(
             held,
             unlocated.contains(name),
         )?;
-        if let Some(held) = &op.held {
-            for sets in grouped
-                .get(name)
-                .into_iter()
-                .chain(frozen_groups.get(name))
-                .flatten()
-            {
-                if !op.held_cells.iter().any(|(s, _)| s == sets) {
-                    op.held_cells
-                        .push((sets.clone(), op.held_scope(held, sets)));
-                }
-            }
-        }
         op.vjp = vjp;
         op.invariant = invariants.get(name).cloned();
         let rhs_path = b.rhs_path;
@@ -8053,15 +7913,22 @@ pub(crate) struct PlannedFrozen {
     scratch: Mutex<Vec<f64>>,
     /// Per cell sets, each frozen observed's elements by cell, built once
     /// ([`PlannedFrozen::cell_elements`]).
-    cell_elements: Mutex<Vec<(Vec<String>, CellElementsOf)>>,
+    cell_elements: Mutex<Vec<(Vec<String>, Arc<CellElements>)>>,
+    /// The inverse, by element, found at the first located trial.
+    element_cells: Mutex<Vec<(Vec<String>, ElementCells)>>,
 }
 
 /// Per cell (its indices on some cell sets), each frozen observed's
 /// elements there: `(observed, element)`.
-type CellElements = HashMap<Vec<i32>, Vec<(usize, usize)>>;
+#[derive(Default)]
+struct CellElements {
+    by_cell: HashMap<Vec<i32>, Vec<(usize, usize)>>,
+    whole: Vec<usize>,
+}
 
-/// [`CellElements`] over some cell sets, `None` when they cannot be found.
-type CellElementsOf = Option<Arc<CellElements>>;
+/// Per frozen observed, the cell of each element; `None` for one that lacks
+/// one of the sets.
+type ElementCells = Arc<Vec<Option<Vec<Vec<i32>>>>>;
 
 fn read_frozen_state(fromf: &[usize], j: usize, x: impl FnOnce(usize) -> f64) -> f64 {
     match fromf[j] {
@@ -8104,7 +7971,10 @@ impl PlannedFrozen {
 
         let at_cells = crate::algebraic::FrozenEval::at_cells(self);
         let at = if at_cells { cell_scope() } else { None };
-        let by = at.as_ref().and_then(|(sets, _)| self.cell_elements(sets));
+        let by = at
+            .as_ref()
+            .map(|(sets, _)| self.cell_elements(sets))
+            .filter(|by| by.whole.is_empty());
         self.eval_by(x, p, t, |du| match (&at, &by) {
             (Some((sets, cells)), Some(by)) => {
                 if !matches!(vals, Buffers::Cells(_)) {
@@ -8118,7 +7988,7 @@ impl PlannedFrozen {
                     v.clear();
                 }
                 for cell in cells.chunks_exact(sets.len().max(1)) {
-                    for &(m, e) in by.get(cell).map_or(&[][..], Vec::as_slice) {
+                    for &(m, e) in by.by_cell.get(cell).map_or(&[][..], Vec::as_slice) {
                         active[m].push((e, du[self.fslots[m][e]]));
                     }
                 }
@@ -8375,36 +8245,73 @@ impl PlannedFrozen {
             layout: lf,
             scratch: Mutex::new(Vec::new()),
             cell_elements: Mutex::new(Vec::new()),
+            element_cells: Mutex::new(Vec::new()),
         })
     }
 
-    /// Each frozen observed's elements by cell of `sets`, built once; `None`
-    /// when some frozen observed's state does not carry every one of the
-    /// sets (its values are then gathered whole).
-    fn cell_elements(&self, sets: &[String]) -> Option<Arc<CellElements>> {
+    /// Each frozen observed's elements by cell of `sets`, built once.
+    fn cell_elements(&self, sets: &[String]) -> Arc<CellElements> {
         let mut built = self.cell_elements.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((_, c)) = built.iter().find(|(s, _)| s[..] == sets[..]) {
             return c.clone();
         }
         let doc = self.observeds.as_ref().unwrap_or(&self.resid);
-        let mut by: CellElements = HashMap::new();
-        let mut ok = true;
+        let mut by = CellElements::default();
         for (m, slots) in self.fslots.iter().enumerate() {
             let name = earthsci_integrator_planner::algebraic::frozen_state(m + 1);
             match block_cells(&doc.prog, &name, sets) {
                 Some(coords) if coords.len() == slots.len() => {
                     for (e, c) in coords.into_iter().enumerate() {
-                        by.entry(c).or_default().push((m, e));
+                        by.by_cell.entry(c).or_default().push((m, e));
                     }
                 }
-                _ => {
-                    ok = false;
-                    break;
-                }
+                _ => by.whole.push(m),
             }
         }
-        let c = ok.then(|| Arc::new(by));
+        let c = Arc::new(by);
         built.push((sets.to_vec(), c.clone()));
+        c
+    }
+
+    /// The elements of each frozen observed at the scope's cells.
+    fn elements_at_cells(&self) -> Option<Arc<crate::algebraic::HeldElements>> {
+        let (sets, cells) = cell_scope()?;
+        let sizes: Vec<usize> = self.fslots.iter().map(Vec::len).collect();
+        let by = self.cell_elements(&sets);
+        let mut elements = vec![Vec::new(); sizes.len()];
+        for cell in cells.chunks_exact(sets.len().max(1)) {
+            for &(m, e) in by.by_cell.get(cell).into_iter().flatten() {
+                elements[m].push(e);
+            }
+        }
+        for v in &mut elements {
+            v.sort_unstable();
+            v.dedup();
+        }
+        for &m in &by.whole {
+            elements[m] = (0..sizes[m]).collect();
+        }
+        Some(Arc::new(crate::algebraic::HeldElements {
+            cells,
+            sizes,
+            elements,
+        }))
+    }
+
+    /// Per frozen observed, the cell of each element over `sets`, built
+    /// once; `None` for one that lacks a set.
+    fn element_cells(&self, sets: &[String]) -> ElementCells {
+        let mut built = self.element_cells.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, c)) = built.iter().find(|(s, _)| s[..] == sets[..]) {
+            return Arc::clone(c);
+        }
+        let doc = self.observeds.as_ref().unwrap_or(&self.resid);
+        let cells = self.fslots.iter().enumerate().map(|(m, slots)| {
+            let name = earthsci_integrator_planner::algebraic::frozen_state(m + 1);
+            block_cells(&doc.prog, &name, sets).filter(|at| at.len() == slots.len())
+        });
+        let c: ElementCells = Arc::new(cells.collect());
+        built.push((sets.to_vec(), Arc::clone(&c)));
         c
     }
 
@@ -9112,49 +9019,77 @@ impl crate::algebraic::FrozenEval for PlannedFrozen {
         if !crate::algebraic::FrozenEval::at_cells(self) || !self.resid.plain_at_cells() {
             return None;
         }
-        crate::algebraic::FrozenEval::switching_elements(self)
+        self.elements_at_cells()
     }
 
-    fn switching_elements(&self) -> Option<Arc<crate::algebraic::HeldElements>> {
+    fn regime_elements(
+        &self,
+        reads: &[crate::algebraic::RegimeReads],
+        of: &[usize],
+    ) -> Option<(Arc<crate::algebraic::HeldElements>, bool)> {
+        use crate::algebraic::RegimeReads;
         let (sets, cells) = cell_scope()?;
-        let doc = self.observeds.as_ref().unwrap_or(&self.resid);
-        let d = sets.len().max(1);
         let sizes: Vec<usize> = self.fslots.iter().map(Vec::len).collect();
-        let elements = match self.cell_elements(&sets) {
-            Some(by) => {
-                let mut out = vec![Vec::new(); sizes.len()];
-                for cell in cells.chunks_exact(d) {
-                    for &(m, e) in by.get(cell).map_or(&[][..], Vec::as_slice) {
-                        out[m].push(e);
-                    }
+        if sizes.len() != reads.len() + of.len() {
+            return None;
+        }
+        let at = self.element_cells(&sets);
+        let by = self.cell_elements(&sets);
+        let mut needed: Vec<&[i32]> = Vec::new();
+        let mut every = false;
+        for (k, read) in reads.iter().enumerate() {
+            match (read, &at[k]) {
+                (RegimeReads::At(es), Some(at)) if es.iter().all(|&e| e < sizes[k]) => {
+                    needed.extend(es.iter().map(|&e| &at[e][..]));
                 }
-                for v in &mut out {
-                    v.sort_unstable();
-                    v.dedup();
-                }
-                out
+                (RegimeReads::NotHeld, _) | (_, None) => {}
+                _ => every = true,
             }
-            // Some observed does not carry every one of the sets: that one
-            // is held whole.
-            None => sizes
-                .iter()
-                .enumerate()
-                .map(|(m, &n)| {
-                    let name = earthsci_integrator_planner::algebraic::frozen_state(m + 1);
-                    match block_cells(&doc.prog, &name, &sets) {
-                        Some(at) if at.len() == n => (0..n)
-                            .filter(|&e| cells.chunks_exact(d).any(|c| c == &at[e][..]))
-                            .collect(),
-                        _ => (0..n).collect(),
-                    }
-                })
-                .collect(),
+        }
+        // The group's cells and those at which it reads a held regime.
+        let cells = with_cells(&cells, sets.len(), needed);
+        // The elements of the entry `m` at the cells `on`.
+        let on_cells = |m: usize, on: &HashSet<&[i32]>| -> Vec<usize> {
+            let mut es: Vec<usize> = match &at[m] {
+                Some(_) => on
+                    .iter()
+                    .flat_map(|c| by.by_cell.get(*c).into_iter().flatten())
+                    .filter(|x| x.0 == m)
+                    .map(|x| x.1)
+                    .collect(),
+                None => (0..sizes[m]).collect(),
+            };
+            es.sort_unstable();
+            es
         };
-        Some(Arc::new(crate::algebraic::HeldElements {
+        let all: HashSet<&[i32]> = cells.chunks_exact(sets.len()).collect();
+        let mut elements: Vec<Vec<usize>> = Vec::with_capacity(sizes.len());
+        for (k, read) in reads.iter().enumerate() {
+            elements.push(match read {
+                RegimeReads::At(es) if es.iter().all(|&e| e < sizes[k]) => es.clone(),
+                // What the held regimes' definitions read of it is at the
+                // cells of the held regimes that the group reads.
+                RegimeReads::NotHeld if !every => on_cells(k, &all),
+                _ => (0..sizes[k]).collect(),
+            });
+        }
+        for (j, &k) in of.iter().enumerate() {
+            let m = reads.len() + j;
+            elements.push(match &at[k] {
+                Some(at) if elements[k].len() < sizes[k] => {
+                    on_cells(m, &elements[k].iter().map(|&e| &at[e][..]).collect())
+                }
+                _ => (0..sizes[m]).collect(),
+            });
+        }
+        // Only the document's own cell program gives values at cells.
+        let at_cells = !every && crate::algebraic::FrozenEval::at_cells(self);
+        let held = crate::algebraic::HeldElements {
             cells,
             sizes,
             elements,
-        }))
+        };
+        Some((Arc::new(held), at_cells))
     }
 
     fn values_held(
@@ -10347,7 +10282,7 @@ fn build_operator(
         fprod: BTreeMap::new(),
         switching,
         held,
-        held_cells: Vec::new(),
+        held_scopes: Default::default(),
         unlocated,
         acc: Mutex::new(Vec::new()),
         fault: Arc::new(Mutex::new(None)),
@@ -11126,16 +11061,14 @@ mod tests {
         assert!(PARAMS.with(|c| c.borrow().sets.is_empty()));
     }
 
-    #[test]
-    fn unscoped_limit_reuses_frozen_layout_scratch() {
-        use crate::algebraic::FrozenEval;
+    fn limit_fixture(n: usize, scalar: bool) -> PlannedFrozen {
         use earthsci_integrator_planner::derived::FROZEN_COMPONENT;
 
         let state = json!({"type": "unknown", "shape": ["cell"], "default": 0.0});
         let rate = |name: &str, rhs: Value| json!({"lhs": {"op": "D", "args": [name], "wrt": "t"}, "rhs": rhs});
-        let doc = json!({
+        let mut doc = json!({
             "esm": "2.4.0", "metadata": {"name": "limit-scratch"},
-            "index_sets": {"cell": {"kind": "interval", "size": 2}},
+            "index_sets": {"cell": {"kind": "interval", "size": n}},
             "models": {
                 "Z": {"variables": {"x": state}, "equations": [rate("Z.x", json!(0.0))]},
                 (FROZEN_COMPONENT): {
@@ -11144,18 +11077,35 @@ mod tests {
                 }
             }
         });
+        let mut names = vec!["limit"];
+        if scalar {
+            let model = &mut doc["models"][FROZEN_COMPONENT];
+            model["variables"]["frozen_2"] = json!({"type":"unknown","default":0.0});
+            model["equations"]
+                .as_array_mut()
+                .unwrap()
+                .push(rate(&format!("{FROZEN_COMPONENT}.frozen_2"), json!(1.0)));
+            names.push("scalar");
+            model["variables"]["frozen_3"] = state.clone();
+            let each = model["equations"][0]["rhs"].clone();
+            model["equations"]
+                .as_array_mut()
+                .unwrap()
+                .push(rate(&format!("{FROZEN_COMPONENT}.frozen_3"), each));
+            names.push("switch");
+        }
         let source = BTreeMap::from([("limit.esm".into(), serde_json::to_vec(&doc).unwrap())]);
         let files = PlanDocs::new(
             PlanFiles::Memory(&source, &NO_ARRAY_SLOTS),
             test_builds(),
             BTreeSet::new(),
         );
-        let layout = Dofs::from_shapes([("Z.x".into(), vec![2])]);
-        let frozen = PlannedFrozen::load(
+        let layout = Dofs::from_shapes([("Z.x".into(), vec![n])]);
+        PlannedFrozen::load(
             &files,
             (0.0, 1.0),
             "limit",
-            &json!({"frozen": ["limit"]}),
+            &json!({"frozen": names}),
             &layout,
             &[],
             &BTreeMap::new(),
@@ -11167,8 +11117,37 @@ mod tests {
             &[],
             None,
         )
-        .unwrap();
+        .unwrap()
+    }
 
+    #[test]
+    fn mixed_switching_reuses_cell_index_for_singleton_groups() {
+        use crate::algebraic::{FrozenEval, RegimeReads};
+        let n = 128;
+        let frozen = limit_fixture(n, true);
+        let sets: Arc<[String]> = Arc::from(["cell".into()]);
+        let index = frozen.cell_elements(&sets);
+        assert_eq!(index.whole, [1]);
+        assert_eq!(index.by_cell.len(), n);
+        for i in 0..n {
+            let _scope = CellScope::enter(sets.clone(), Arc::from([i as i32 + 1]));
+            let (held, _) = frozen
+                .regime_elements(&[RegimeReads::NotHeld, RegimeReads::NotHeld], &[0])
+                .unwrap();
+            assert_eq!(held.elements, [vec![i], vec![0], vec![i]]);
+            let other = (i + 1) % n;
+            let (held, _) = frozen
+                .regime_elements(&[RegimeReads::At(vec![other]), RegimeReads::NotHeld], &[0])
+                .unwrap();
+            assert_eq!(held.elements, [vec![other], vec![0], vec![other]]);
+            assert!(Arc::ptr_eq(&index, &frozen.cell_elements(&sets)));
+        }
+    }
+
+    #[test]
+    fn unscoped_limit_reuses_frozen_layout_scratch() {
+        use crate::algebraic::FrozenEval;
+        let frozen = limit_fixture(2, false);
         *frozen.scratch.lock().unwrap() = vec![f64::NAN; frozen.nf];
         let ptr = frozen.scratch.lock().unwrap().as_ptr();
         for x in [[2.0, 3.0], [5.0, 7.0]] {
@@ -11286,7 +11265,7 @@ mod tests {
             {"leaf": "advection", "frozen": ["kinetics"]}
         ]});
         let mut out = Vec::new();
-        schedule_operators(&sched, &mut out, &mut HashMap::new());
+        schedule_operators(&sched, &mut out);
         assert_eq!(
             out,
             [
@@ -11636,10 +11615,6 @@ mod tests {
             .unwrap()
             .downcast_ref::<PlannedOperator>()
             .unwrap();
-        let [(sets, HeldScope::Group(Some(_)))] = fast.held_cells.as_slice() else {
-            panic!("expected a resolved held producer cell program at plan load");
-        };
-        assert_eq!(sets, &["x"]);
         let jac = fast.jacobian.as_ref().unwrap();
         assert!(matches!(jac.held, Some((_, HeldBinding::State(_)))));
         let cells = {
@@ -11652,6 +11627,19 @@ mod tests {
         };
         let spec =
             RunSpec::with_problem(loaded.problem, &loaded.run_config, loaded.tspan, None).unwrap();
+        let fast = spec.problem.operator("fast").unwrap();
+        let fast: &PlannedOperator = fast.as_any().unwrap().downcast_ref().unwrap();
+        {
+            let scopes = fast.held_scopes.read().unwrap();
+            let [scope] = scopes.as_slice() else {
+                panic!("expected one held scope, resolved before the run");
+            };
+            assert_eq!(
+                (&scope.sets[..], scope.calls),
+                (&["x".to_string()][..], (true, false))
+            );
+            assert!(!scope.whole && scope.values.is_some());
+        }
         let run = spec.forward(&spec.u0(), &spec.problem.p).unwrap();
         let (u, q) = run.final_state().split_at(2);
         let want_u = 0.98 + 0.02 * (-0.1_f64).exp();
@@ -11661,6 +11649,56 @@ mod tests {
             !cells.pool.lock().unwrap().is_empty()
                 || cells.lanes.get().is_some_and(Option::is_some)
         );
+    }
+
+    /// The Jacobian of an operator that only explicit leaves advance is no
+    /// reader of its held inputs, and no cell program of it is built.
+    #[test]
+    fn grouped_explicit_leaf_leaves_its_jacobian_alone() {
+        use crate::schedule::RunSpec;
+        use earthsci_integrator_planner::astdiff::AstDiffBands;
+        use earthsci_integrator_planner::{plan_in_memory, Options};
+
+        for leaf in [
+            json!({"leaf":"fast","alg":"Theta","theta":0.0}),
+            json!({"coupled":["fast","slow"],"alg":"IMEXEuler","imex":{"implicit":"slow"}}),
+        ] {
+            let grouped =
+                schedule_operators(&json!({"subcycle":leaf,"group":["x"]}), &mut Vec::new());
+            assert!(!grouped.contains_key("fast"));
+            assert_eq!(grouped.contains_key("slow"), leaf["alg"] == "IMEXEuler");
+        }
+        let (model, held) = split_held_model();
+        let config = json!({
+            "esm_integrator":"0.1.0","model":"model.esm","axes":{"horizontal":["x"]},
+            "operators":{"fast":{"select":{"components":"Fast"}},
+                         "slow":{"select":{"components":"Slow"}}},
+            "schedule":{"sequence":[
+                {"subcycle":{"leaf":"fast","alg":"ForwardEuler","dt":"step","freeze":[held]},
+                 "group":["x"],"limits":[{"max":0.05}],"resolution":"none"},
+                {"leaf":"slow","alg":"ForwardEuler","dt":"step"}
+            ]},
+            "step":{"dt":0.1}
+        });
+        let planned = plan_in_memory(
+            "case.run.json",
+            &serde_json::to_vec(&config).unwrap(),
+            &model,
+            &Options::default(),
+            &AstDiffBands,
+        )
+        .unwrap();
+        let loaded = load_plan_files::<f64>(&planned.files().unwrap()).unwrap();
+        let spec =
+            RunSpec::with_problem(loaded.problem, &loaded.run_config, loaded.tspan, None).unwrap();
+        spec.forward(&spec.u0(), &spec.problem.p).unwrap();
+        let fast = spec.problem.operator("fast").unwrap();
+        let fast: &PlannedOperator = fast.as_any().unwrap().downcast_ref().unwrap();
+        let scopes = fast.held_scopes.read().unwrap();
+        let calls: Vec<_> = scopes.iter().map(|s| (s.calls, s.whole)).collect();
+        assert_eq!(calls, [((false, false), false)]);
+        let jac = fast.jacobian.as_ref().expect("a Jacobian document");
+        assert!(jac.at_cells.lock().unwrap().is_empty());
     }
 
     /// D277: a split Jacobian advanced inside a grouped subcycle, whose
@@ -11744,7 +11782,7 @@ mod tests {
         assert_eq!(builds.tally().builds().len(), 1);
     }
 
-    /// The sets of the grouped subcycles that advance an operator.
+    /// The sets of the grouped subcycles that may evaluate its Jacobian.
     #[test]
     fn grouped_sets_of_all_operators() {
         let sched = json!({"sequence": [
@@ -11754,14 +11792,12 @@ mod tests {
                 {"subcycle": {"map": "d"}, "group": ["lon", "lat"]}
              ]},
              "group": ["lev"], "id": "s"},
-            {"subcycle": {"leaf": "b"}, "group": ["lev"]},
+            {"subcycle": {"leaf": "b", "alg": "ROS2"}, "group": ["lev"]},
+            {"subcycle": {"leaf": "e", "alg": "ForwardEuler"}, "group": ["lev"]},
             {"subcycle": {"leaf": "a"}, "n": 2}
         ]});
-        let mut frozen = HashMap::new();
-        let grouped = schedule_operators(&sched, &mut Vec::new(), &mut frozen);
+        let grouped = schedule_operators(&sched, &mut Vec::new());
         assert_eq!(grouped.len(), 3);
-        assert_eq!(frozen["a"], [vec!["lev"]]);
-        assert_eq!(frozen["f"], [vec!["lev"]]);
         assert_eq!(grouped["b"], [vec!["lev"]]);
         assert_eq!(grouped["c"], [vec!["lev"]]);
         assert_eq!(grouped["d"], [vec!["lev"], vec!["lon", "lat"]]);
@@ -11827,10 +11863,8 @@ mod tests {
             names,
             values: make_doc(state),
             slots: vec![(0, 3)],
-            key_writes: vec![(0, 0, 3)],
             initial: vec![held.to_vec()],
             pool: Arc::default(),
-            cell_elements: Mutex::default(),
             lag: None,
             averaged: None,
             step_start: None,
@@ -11923,10 +11957,8 @@ mod tests {
             names,
             values: make_doc(original),
             slots: vec![(0, 2)],
-            key_writes: vec![(0, 0, 2)],
             initial: init.clone(),
             pool: Arc::default(),
-            cell_elements: Mutex::default(),
             lag: None,
             averaged: None,
             step_start: None,
