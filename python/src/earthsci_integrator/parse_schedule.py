@@ -28,6 +28,7 @@ from .problem import Problem, RunOptions, RunSpec, StateLayout
 from .program.integrands import UNSUPPORTED as UNSUPPORTED_INTEGRALS
 from .program.integrands import integrates
 from .program.linearization import automatic_linsolve
+from .program.solve_attempts import UNSUPPORTED_OPTIONS
 from .program.split_rules import check_lists, check_operators
 from .schedule import (
     Adjoint,
@@ -824,13 +825,16 @@ def _check_names(root: ScheduleNode, problem: Problem) -> None:
     for node in walk(root):
         if isinstance(node, SplitExplicitNode):
             check_operators(node, problem)
-        if not isinstance(node, StepOptions | MapNode):
+        if not isinstance(node, StepOptions | MapNode | SolveNode):
             continue
         where = f"schedule node {node.id!r}"
         parameters = {*node.bind_dt, *(name for use in node.uses_increment for name in use.states)}
         named_states = {name for use in node.uses_increment for name in use.states.values()}
         if isinstance(node, MapNode):
             operators, known = {node.operator}, problem.maps.keys()
+        elif isinstance(node, SolveNode):
+            operators, known = {node.operator}, problem.algebraic.keys()
+            named_states.update(node.unknowns, (state for state, _ in node.last_pass))
         else:
             operators, known = {*node.operators}, problem.operators.keys()
             operators.update(entry.operator for entry in node.frozen)
@@ -940,6 +944,11 @@ def _low_precision(node: LeafNode | SplitExplicitNode, config: RunConfig) -> boo
 type _Item = Any
 """A node of the schedule, or the whole `RunConfig`."""
 
+
+def _applies(test: Callable[[SolveNode], bool]) -> Callable[[_Item, RunConfig], bool]:
+    return lambda node, _: test(node)
+
+
 _NOT_SUPPORTED: tuple[
     tuple[type | tuple[type, ...], str, Callable[[_Item, RunConfig], bool]], ...
 ] = (
@@ -949,7 +958,7 @@ _NOT_SUPPORTED: tuple[
     (SubcycleNode, "a subcycle with tolerance", lambda node, _: node.tolerance is not None),
     (SubcycleNode, "a subcycle with group", lambda node, _: bool(node.group)),
     (EveryNode, "the every node", lambda node, _: True),
-    (SolveNode, "the solve node", lambda node, _: True),
+    *((SolveNode, construct, _applies(test)) for construct, test in UNSUPPORTED_OPTIONS),
     (
         LeafNode,
         "jacobian {0.jacobian!r}",

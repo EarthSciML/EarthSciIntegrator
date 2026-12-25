@@ -21,10 +21,7 @@ from earthsci_integrator.schedule import (
     IncrementBinding,
     MapNode,
     MaximumLimit,
-    Newton,
-    NonlinearMethod,
     SequenceNode,
-    SolveNode,
     StrangNode,
     SubcycleNode,
 )
@@ -310,12 +307,6 @@ def test_compile_size_decides_how_often_a_strang_node_traces_a_child(monkeypatch
             "subcycle",
         ),
         (EveryNode(id="node", child=leaf("x", "quadratic"), period=2.0), "every"),
-        (
-            SolveNode(
-                id="node", operator="z", unknowns=(), method=NonlinearMethod(iteration=Newton())
-            ),
-            "solve",
-        ),
     ],
 )
 def test_a_node_that_is_not_implemented_is_named(node, construct):
