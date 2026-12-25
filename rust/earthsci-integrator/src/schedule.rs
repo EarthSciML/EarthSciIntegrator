@@ -1087,6 +1087,8 @@ pub struct Schedule<T: Scalar> {
     /// While building a grouped subcycle's child at a group (D196): the
     /// group's DOFs, to which its leaves, solves and maps are restricted.
     restrict: Option<Arc<BTreeSet<usize>>>,
+    /// The parameter names, one copy for every solve.
+    pnames: Arc<[String]>,
     // Build-time interning of projected patterns across subcycle groups.
     static_patterns: StaticBlockPatterns,
     // Shared scale sources while building the groups.
@@ -1154,6 +1156,7 @@ impl<T: Scalar> Schedule<T> {
             group_nodes: std::sync::atomic::AtomicBool::new(false),
             group_min_lockstep: std::sync::atomic::AtomicUsize::new(DEFAULT_MIN_LOCKSTEP_LANES),
             restrict: None,
+            pnames: Arc::from(pb.param_names.as_slice()),
             static_patterns: BTreeMap::new(),
             scale_inputs: ScaleInputs::default(),
             handed: Default::default(),
@@ -1234,6 +1237,7 @@ impl<T: Scalar> Schedule<T> {
                     path == "root",
                     self.restrict.as_deref(),
                     &mut self.static_patterns,
+                    &self.pnames,
                 )?;
                 self.leaves.push(spec);
                 SNode::Leaf {
@@ -1356,7 +1360,7 @@ impl<T: Scalar> Schedule<T> {
                     id: id.clone(),
                     ops,
                     initial,
-                    pnames: pb.param_names.clone(),
+                    pnames: Arc::clone(&self.pnames),
                     info,
                     method,
                     warm_initial: warm == "initial",
@@ -2048,11 +2052,13 @@ fn build_leaf<T: Scalar>(
     pb: &ToyProblem<T>,
     needs: Needs,
 ) -> Result<LeafSpec<T>, Error> {
-    build_leaf_at(l, id, pb, needs, true, None, &mut BTreeMap::new())
+    let pnames = Arc::from(pb.param_names.as_slice());
+    build_leaf_at(l, id, pb, needs, true, None, &mut BTreeMap::new(), &pnames)
 }
 
 /// [`build_leaf`] restricted, at a subcycle's group (D196), to the DOFs
 /// `restrict`.
+#[allow(clippy::too_many_arguments)]
 fn build_leaf_at<T: Scalar>(
     l: &LeafNode,
     id: &str,
@@ -2061,6 +2067,7 @@ fn build_leaf_at<T: Scalar>(
     keep_end_value: bool,
     restrict: Option<&BTreeSet<usize>>,
     static_patterns: &mut StaticBlockPatterns,
+    pnames: &Arc<[String]>,
 ) -> Result<LeafSpec<T>, Error> {
     let names = l
         .leaf
@@ -2598,7 +2605,7 @@ fn build_leaf_at<T: Scalar>(
         };
         Some(DaeSpec {
             initial: info.dofs.iter().map(|&d| pb.u0[d]).collect(),
-            pnames: pb.param_names.clone(),
+            pnames: Arc::clone(pnames),
             mass: dofs.iter().map(|d| zset.contains(d)).collect(),
             ops: alg.iter().filter_map(|n| pb.operator(n)).collect(),
             info,

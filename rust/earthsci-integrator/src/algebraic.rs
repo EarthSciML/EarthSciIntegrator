@@ -4488,7 +4488,7 @@ pub struct SolveSpec<T: Scalar> {
     /// `revert_warm_start`).
     pub initial: Vec<f64>,
     /// The parameter names (`recover` `scale_param`).
-    pub pnames: Vec<String>,
+    pub pnames: Arc<[String]>,
     /// A relax method's `last_pass` targets (D221), in its order: each
     /// target's element count and the (element, DOF) pairs the node
     /// writes, at a subcycle's group (D196) only the group's.
@@ -4593,7 +4593,7 @@ pub struct DaeSpec<T: Scalar> {
     pub info: AlgebraicInfo,
     pub init: SolveMethod,
     pub initial: Vec<f64>,
-    pub pnames: Vec<String>,
+    pub pnames: Arc<[String]>,
 }
 
 // ---------------------------------------------------------------------------
@@ -5267,7 +5267,7 @@ pub fn restrict_info(
         Frozen(Arc::new(RestrictedFrozen {
             inner: Arc::clone(f),
             points: f.select_jacobian(&pos, &new_of),
-            new_of: new_of.clone(),
+            pos: pos.clone(),
             held: std::sync::OnceLock::new(),
         }) as Arc<dyn FrozenEval>)
     });
@@ -5289,11 +5289,12 @@ pub fn restrict_info(
     })
 }
 
-/// Frozen documents whose Jacobian is over a group's unknowns: the
-/// positions `new_of` maps (entries at other positions dropped).
+/// Frozen documents whose Jacobian is over a group's unknowns: those at the
+/// positions `pos` (entries at other positions dropped).
 struct RestrictedFrozen {
     inner: Arc<dyn FrozenEval>,
-    new_of: Vec<Option<usize>>,
+    /// Ascending; as long as the group, not as the domain.
+    pos: Vec<usize>,
     points: Option<Vec<(usize, usize, usize)>>,
     /// The elements held at the group's cells, found by its first solve.
     held: std::sync::OnceLock<Arc<HeldElements>>,
@@ -5301,8 +5302,9 @@ struct RestrictedFrozen {
 
 impl RestrictedFrozen {
     fn renumber(&self, a: Entries) -> Entries {
+        let new = |i| self.pos.binary_search(&i).ok();
         a.into_iter()
-            .filter_map(|((r, c), v)| Some(((self.new_of[r]?, self.new_of[c]?), v)))
+            .filter_map(|((r, c), v)| Some(((new(r)?, new(c)?), v)))
             .collect()
     }
 }
