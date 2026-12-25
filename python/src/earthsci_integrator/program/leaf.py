@@ -100,7 +100,7 @@ class _System:
         self, carry: Carry, local: Local, interval: Interval, inputs: SegmentInputs
     ) -> Equations:
         """Return the leaf's equations during one invocation."""
-        forcing = inputs.forcing.current
+        forcing = inputs.buffers
         return Equations(
             operators=self.operators,
             parts=tuple(

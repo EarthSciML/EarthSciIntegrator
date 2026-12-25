@@ -7,10 +7,13 @@ is built, and every part of the runtime takes them from here.
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from functools import cached_property
+from typing import cast
 
 import jax
+import jax.numpy as jnp
 import numpy as np
 
+from ..operators.interface import MapOperator, ReadingMap
 from ..problem import Problem, RunOptions, RunSpec
 from ..schedule import (
     EveryNode,
@@ -65,6 +68,27 @@ class BuildContext:
         writes = [self.problem.operators[name].writes for name in node.operators]
         return np.unique(np.concatenate(writes))
 
+    @property
+    def buffer_shapes(self) -> tuple[jax.ShapeDtypeStruct, ...]:
+        """The shape of each of `SegmentInputs.buffers`."""
+        kept = self.problem.kept
+        shapes = [data.shape for data in self.problem.forcing]
+        shapes += [] if kept is None else [(size,) for size in kept.sizes.values()]
+        return tuple(jax.ShapeDtypeStruct(shape, np.float64) for shape in shapes)
+
+    def ready_map(self, name: str) -> MapOperator:
+        """Return a map operator that can be traced to learn the shape or size of a call.
+
+        The observeds that a `sequence` hands on to it are zero.
+        """
+        zeros = {
+            own: jnp.zeros(handed.sizes[observed])
+            for handed in self.problem.handed
+            for own, observed in handed.readers.get(name, {}).items()
+        }
+        operator = self.problem.maps[name]
+        return cast(ReadingMap, operator).given(zeros) if zeros else operator
+
     @cached_property
     def decisions(self) -> Mapping[str, int]:
         """The number of decisions of each map that takes any, by id.
@@ -74,9 +98,10 @@ class BuildContext:
         if not self.options.history:
             return {}
         problem, t = self.problem, jax.ShapeDtypeStruct((), np.float64)
+        forcing = self.buffer_shapes
         sizes = {
             node.id: jax.eval_shape(
-                problem.maps[node.operator].apply, problem.u0, problem.p, t, t, ()
+                self.ready_map(node.operator).apply, problem.u0, problem.p, t, t, forcing
             ).mask.size
             for node in walk(self.config.schedule)
             if isinstance(node, MapNode)

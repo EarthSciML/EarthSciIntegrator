@@ -1,7 +1,8 @@
 """The nodes that run other nodes, and the map node."""
 
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from itertools import chain
+from typing import cast
 
 import jax
 import jax.numpy as jnp
@@ -11,7 +12,7 @@ from jax.extend.core import Jaxpr, subjaxprs
 
 from ..errors import UnsupportedError
 from ..numerics import call_operator
-from ..operators.interface import Forcing
+from ..operators.interface import DocumentFault, Forcing, ReadingMap
 from ..schedule import (
     MapNode,
     ScheduleNode,
@@ -51,20 +52,50 @@ def build_sequence(node: SequenceNode, context: BuildContext) -> NodeFunction:
         for child in node.children
     ]
 
+    groups = [handed for handed in context.problem.handed if handed.node == node.id]
+
     def advance(
         carry: Carry, local: Local, interval: Interval, inputs: SegmentInputs
     ) -> tuple[Carry, Local]:
         states = [carry.u]  # before the first child and after each
-        for function, sources in zip(functions, reads, strict=True):
+        values: dict[int, Mapping[str, jax.Array]] = {}  # of each group that has begun
+        for k, (child, function) in enumerate(zip(node.children, functions, strict=True)):
             increments = tuple(
                 state_changes(states[source], states[source + 1], positions)
-                for source, positions in sources
+                for source, positions in reads[k]
             )
-            carry, _ = function(carry, local._replace(increments=increments), interval, inputs)
+            handed: dict[str, jax.Array] = {}
+            for number, group in enumerate(groups):
+                if group.first == k:
+                    samples = call_operator(
+                        group.sample, carry.u, carry.p, interval.t0, inputs.buffers
+                    )
+                    values[number] = samples.values
+                    carry = _checked(
+                        carry, samples.fault, context.node_numbers[child.id], interval.t0
+                    )
+                if isinstance(child, MapNode) and group.first <= k <= group.last:
+                    names = group.readers.get(child.operator, {})
+                    handed |= {own: values[number][name] for own, name in names.items()}
+            shared = local._replace(increments=increments, handed=handed)
+            carry, _ = function(carry, shared, interval, inputs)
             states.append(carry.u)
         return carry, local
 
     return advance
+
+
+def _checked(carry: Carry, fault: DocumentFault, node: int, t: jax.Array) -> Carry:
+    """Return `carry` with a failed check of a document that a node evaluated at `t`."""
+    status = first_document_fault(
+        carry.status,
+        fault,
+        node=node,
+        macro_index=carry.clock.macro_index,
+        macro_t=carry.clock.t,
+        node_t=t,
+    )
+    return carry._replace(status=status)
 
 
 def build_strang(node: StrangNode, context: BuildContext) -> NodeFunction:
@@ -91,7 +122,7 @@ def build_strang(node: StrangNode, context: BuildContext) -> NodeFunction:
         ]
         once = compile_size == "loop" or (
             compile_size == "auto"
-            and _has_large_operator(node.children[:-1], context, carry, inputs.forcing.current)
+            and _has_large_operator(node.children[:-1], context, carry, inputs.buffers)
         )
         if not once:
             for child, part in visits:
@@ -171,23 +202,17 @@ def build_map(node: MapNode, context: BuildContext) -> NodeFunction:
     def advance(
         carry: Carry, local: Local, interval: Interval, inputs: SegmentInputs
     ) -> tuple[Carry, Local]:
+        ready = cast(ReadingMap, operator).given(local.handed) if local.handed else operator
         result = call_operator(
-            operator.apply,
+            ready.apply,
             carry.u,
             bind(carry.p, local, interval, interval.dt),
             interval.t0,
             interval.dt,
-            inputs.forcing.current,
+            inputs.buffers,
         )
-        status = first_document_fault(
-            carry.status,
-            result.fault,
-            node=node_number,
-            macro_index=carry.clock.macro_index,
-            macro_t=carry.clock.t,
-            node_t=interval.t0,
-        )
-        usable = status.code == ReturnCode.Success
+        carry = _checked(carry, result.fault, node_number, interval.t0)
+        usable = carry.status.code == ReturnCode.Success
 
         def assign(old: jax.Array, where: slice | np.ndarray, value: jax.Array) -> jax.Array:
             return old.at[where].set(jnp.where(usable, value, old[where]))
@@ -195,7 +220,6 @@ def build_map(node: MapNode, context: BuildContext) -> NodeFunction:
         assigned = carry._replace(
             u=assign(carry.u, writes, result.value),
             p=assign(carry.p, param_writes, result.parameters),
-            status=status,
         )
         if decides is not None:
             assigned = assigned._replace(
@@ -219,7 +243,7 @@ def _has_large_operator(
                 for name in node.operators
             )
         elif isinstance(node, MapNode):
-            sizes = (_operations(problem.maps[node.operator].apply, u, p, t, t, forcing),)
+            sizes = (_operations(context.ready_map(node.operator).apply, u, p, t, t, forcing),)
         if any(size > _LARGE_OPERATOR for size in sizes):
             return True
     return False
