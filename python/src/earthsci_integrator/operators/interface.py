@@ -9,6 +9,7 @@ Every call takes the whole model state `u` in canonical order, the parameter vec
 the time `t` in seconds and the forcing buffers.
 """
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Literal, NamedTuple, Protocol
 
@@ -177,6 +178,36 @@ class Operator(Protocol):
 
     def ft(self, u: jax.Array, p: jax.Array, t: jax.Array, forcing: Forcing) -> Evaluation:
         """Return the partial time derivative of the tendency of each state in `writes`."""
+
+
+class Samples(NamedTuple):
+    """The values of some observeds, by name."""
+
+    values: Mapping[str, jax.Array]
+    fault: DocumentFault
+
+
+class SamplingOperator(Operator, Protocol):
+    """An operator that can be given the values of observeds it reads.
+
+    A `split_explicit` node evaluates these at other states or times than the rest of the
+    operator (spec/operator-interface.md §8.6). To the operator they are then constants, so
+    its Jacobian has no part from them. Its `reads` and `layout` leave out what it reads
+    only through the observeds it is given.
+    """
+
+    @property
+    def observeds(self) -> tuple[str, ...]:
+        """The names of the observeds it can be given."""
+
+    def sample(
+        self, names: tuple[str, ...], u: jax.Array, p: jax.Array, t: jax.Array, forcing: Forcing
+    ) -> Samples:
+        """Return the values of the named observeds at a state."""
+
+    def given(self, values: Mapping[str, jax.Array]) -> "SamplingOperator":
+        """Return the operator that reads these values in place of the observeds. Its
+        `sample` reads them too."""
 
 
 class MapOperator(Protocol):
