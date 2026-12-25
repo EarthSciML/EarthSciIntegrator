@@ -74,6 +74,6 @@ fn a_loaded_plan_holds_no_workspace_of_its_checks() {
         let [loaded, first, second] = workspaces(cells, false);
         assert_eq!(loaded, 0, "{cells} cells, no groups");
         assert!(first > 0, "a run keeps the workspaces it makes");
-        assert_eq!(first, second, "and the next run uses them");
+        assert_eq!(first, second, "the next run leaves the pool size unchanged");
     }
 }
