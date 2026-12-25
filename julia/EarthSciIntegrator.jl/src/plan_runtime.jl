@@ -454,74 +454,76 @@ checks the problem's `var_map` and `u0` agree with. Workspaces
 ([`DocWorkspace`](@ref), everything a call writes) are kept in a pool, one per
 concurrent caller, so one document serves every thread, and every plan that
 shares it through a cache.
+Keep the document behind a reference so products and operator closures
+do not copy all its fields when boxed. The field bindings stay constant.
 """
-struct PlanDocument
-    path::String
+mutable struct PlanDocument
+    const path::String
     # EarthSciAST's program, untyped: its type names the model's generated
     # function, and as a type parameter it made every function the
     # document reaches compile again for each model. `rhs!` and the other
     # calls into the program dispatch at run time, once per evaluation.
-    prog::Any
-    nslots::Int
-    perm::Vector{Int}
-    pidx::Vector{Int}
-    array_inputs::ArrayInputs
-    slots::DocSlots
-    u0::Vector{Float64}
-    threads::Int
-    pool::Vector{DocWorkspace}
-    serial_pool::Vector{DocWorkspace}
-    lock::ReentrantLock
+    const prog::Any
+    const nslots::Int
+    const perm::Vector{Int}
+    const pidx::Vector{Int}
+    const array_inputs::ArrayInputs
+    const slots::DocSlots
+    const u0::Vector{Float64}
+    const threads::Int
+    const pool::Vector{DocWorkspace}
+    const serial_pool::Vector{DocWorkspace}
+    const lock::ReentrantLock
     # A held operator's document (spec/plan.md §5.4.1, D165): per held
     # observed, the slots of its state, and the held inputs whose values
     # [`evaluate`](@ref) writes there, and whether group samples exclude this
     # document (D288). `nothing` for a document without a binding.
-    held::Any
+    const held::Any
     # A reader of handed-on values (spec/plan.md §6.14, D262): per handed
     # state, its span, the position of its value among the span's
     # observeds and its slots, which [`evaluate`](@ref) fills; `nothing`
     # otherwise.
-    handed::Union{Nothing, Vector{HandedRead}}
+    const handed::Union{Nothing, Vector{HandedRead}}
     # The problem's own right-hand side `f!(du, u, p, t)` (EarthSciAST's
     # native compiled function, generic over the element type), its
     # parameter names in its `p` order, and each one's index in the model's
     # parameters (`fpidx`, bound with `perm`): the evaluation of dual numbers
     # for forward sensitivities (spec/adjoint.md §2.3, D36), which the
     # program does not take.
-    f!::Any
-    prob::Any
+    const f!::Any
+    const prob::Any
     # Source of this build, kept only where a later call rebuilds from it: a
     # dual evaluator with live buffers for data, or the IC-free rebuild that
     # classifies a served run's baked parameters (D229).
-    flat::Union{Nothing, EarthSciAST.FlattenedSystem}
+    const flat::Union{Nothing, EarthSciAST.FlattenedSystem}
     # With projection pushdown on, the document before flattening, which a
     # rebuild takes instead of `flat` (the pass rewrites it before it is
     # flattened); `nothing` otherwise (D249).
-    source::Union{Nothing, EarthSciAST.EsmFile, SelectedSource}
+    const source::Union{Nothing, EarthSciAST.EsmFile, SelectedSource}
     # A flattened frozen-observeds selection whose source already ran the
     # document pass in the runtime (an EarthSciAST without `select_flat`).
     # Later rebuilds lower from the same selection.
-    projection_prepared::Bool
+    const projection_prepared::Bool
     # The builds the load made for this document (its program, and the
     # Problem of its initial state when that is built apart), noted again in
     # the builds of another plan a cache hands the document to (D249).
-    load_builds::Vector{Pair{String, Any}}
+    const load_builds::Vector{Pair{String, Any}}
     # In a build with runtime array parameters, the Float64 default of each
     # parameter its kernel bakes in (`:structural` or `:const_folded`, D229).
-    baked::Dict{String, Float64}
-    fpnames::Vector{Symbol}
-    fpidx::Vector{Int}
+    const baked::Dict{String, Float64}
+    const fpnames::Vector{Symbol}
+    const fpidx::Vector{Int}
     # The problem built again with a live buffer per forcing slot
     # (`param_arrays`), on the first dual evaluation with forcing; one build
     # per set of gridded fields that carry tangents, as states (D279).
-    dataprob::Base.RefValue{Any}
+    const dataprob::Base.RefValue{Any}
     # The plan's builds: the run's pass switches, which that later build
     # takes too, and the tally it adds to (D249).
-    builds::PassBuilds
+    const builds::PassBuilds
     # Shared by solves restricted to groups. The inverse depends on the
     # model-to-layout binding, and the block geometry on the cell sets.
-    cell_bindings::Vector{Tuple{Union{Nothing, Vector{Int}}, Vector{Int}}}
-    cell_blocks::Dict{Vector{String}, Union{Nothing, Vector{CellReadBlock}}}
+    const cell_bindings::Vector{Tuple{Union{Nothing, Vector{Int}}, Vector{Int}}}
+    const cell_blocks::Dict{Vector{String}, Union{Nothing, Vector{CellReadBlock}}}
 
     # The fields in order. The default constructor would be compiled for the
     # program's and the Problem's types, again for each document.
@@ -1223,7 +1225,16 @@ function with_zeros(f, s::ScratchVectors, n::Int, k::Int)
         lock(() -> append!(s.free, vs), s.lock)
     end
 end
-with_zeros(f, s::ScratchVectors, n::Int) = with_zeros(vs -> f(only(vs)), s, n, 1)
+function with_zeros(f, s::ScratchVectors, n::Int)
+    v = lock(s.lock) do
+        isempty(s.free) ? Float64[] : pop!(s.free)
+    end
+    try
+        return f(fill!(resize!(v, n), 0.0))
+    finally
+        lock(() -> push!(s.free, v), s.lock)
+    end
+end
 
 """Writes `v[j]` to the DOF `dofs[j]` of a product's input vector `U`, where it has one."""
 function place_inputs!(U::Vector{Float64}, dofs::Vector{Int}, v)
@@ -2737,6 +2748,47 @@ function increment_parameters(node, out = Set{String}())
 end
 
 """
+The top-level entries of a plan this runtime knows (spec/plan.md §3), in
+code-point order. A plan with another one is refused (D305): what the entry
+asks for would otherwise be left out without a word.
+"""
+const PLAN_ENTRIES = (
+    "backend",
+    "checkpoint_schedule",
+    "derived",
+    "esm_integrator",
+    "forcing",
+    "gradient_output",
+    "handed",
+    "initial_condition",
+    "inputs",
+    "kept",
+    "operators",
+    "output",
+    "partition",
+    "precision",
+    "restart",
+    "schedule",
+    "step",
+    "time",
+    "validation",
+)
+
+"""
+Refuses a plan of another spec version, then one with a top-level entry this
+runtime does not know, naming the first in code-point order.
+"""
+function check_plan_entries(plan)
+    plan isa AbstractDict || throw(ConfigError("plan.json is not a JSON object"))
+    VersionNumber(get(plan, "esm_integrator", "0")) == SPEC_VERSION ||
+        throw(ConfigError("plan is for spec $(get(plan, "esm_integrator", "(none)")); this implementation implements $SPEC_VERSION"))
+    unknown = sort!([String(k) for k in keys(plan) if !(k in PLAN_ENTRIES)])
+    isempty(unknown) ||
+        throw(ConfigError("plan_entry_unknown: plan.json has the top-level entry `$(first(unknown))`, which this runtime does not know"))
+    return nothing
+end
+
+"""
     plan_problem(dir; cache = nothing, threads = 1, eager_jacobians = false, fields = String[], adjoint = nothing, array_parameters = false, passes = nothing) -> PlanProblem
 
 Build every operator the resolved schedule of the plan in `dir` names, from
@@ -2782,6 +2834,7 @@ build's pass records.
 """
 function plan_problem(dir::AbstractString; kwargs...)
     plan = JSON.parsefile(joinpath(dir, "plan.json"))
+    check_plan_entries(plan)
     # The plan's kept observeds (spec/plan.md §6.12): every document bound
     # while the plan loads reads them from one evaluator.
     kv = haskey(plan, "kept") ? KeptValues(plan["kept"]) : nothing
@@ -2791,10 +2844,15 @@ function plan_problem(dir::AbstractString; kwargs...)
         String(o) => InvariantDoc(o, e["invariant"]) for (o, e) in plan["operators"] if e isa AbstractDict && haskey(e, "invariant")
     )
     # Bind documents against the same store that will hold served arrays.
-    return with_plan_inputs(() -> plan_problem(dir, plan, kv; kwargs...), kv, ArrayStore(), invs)
+    return with_plan_inputs(() -> build_plan_problem(dir, plan, kv; kwargs...), kv, ArrayStore(), invs)
 end
 
-function plan_problem(
+function plan_problem(dir::AbstractString, plan::AbstractDict, kv::Union{Nothing, KeptValues}; kwargs...)
+    check_plan_entries(plan)
+    return build_plan_problem(dir, plan, kv; kwargs...)
+end
+
+function build_plan_problem(
         dir::AbstractString, plan::AbstractDict, kv::Union{Nothing, KeptValues}; cache::Union{Nothing, AbstractDict} = nothing,
         model::Union{Nothing, AbstractString} = nothing,
         cache_root::Union{Nothing, AbstractString} = nothing, url_overrides::AbstractDict = Dict{String, String}(),
@@ -2805,8 +2863,6 @@ function plan_problem(
     builds = PassBuilds(passes)
     doc_workers = hasmethod(EarthSciAST.rhs_workspace, Tuple{EarthSciAST.RhsProgram, Int}) ?
         Int(min(threads, Threads.nthreads())) : 1
-    VersionNumber(plan["esm_integrator"]) == SPEC_VERSION ||
-        throw(ConfigError("plan is for spec $(plan["esm_integrator"]); this implementation implements $SPEC_VERSION"))
     tspan = (Float64(plan["time"]["start"]), Float64(plan["time"]["end"]))
     for (node, roles) in plan["precision"], (role, v) in roles
         v == "f64" || throw(UnsupportedError("precision $role = $v on node $node: plans are executed in f64 only in this stage"))

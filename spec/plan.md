@@ -107,6 +107,8 @@ A derived document is a JSON object built as §6 describes and written as EarthS
 | `derived` | Every derived document, by path, with its kind, operator and hash. |
 | `validation` | The checks of pass 8 that ran (§8). A plan is written only when every check passes, so each entry records `passed: true`; measured errors go to `plan.report.json`. |
 
+A runtime MUST refuse a plan whose top level has an entry it does not know (D305), before it builds anything. The error carries the code `plan_entry_unknown` and names the entry. The version is checked first.
+
 ## 4. Reading the inputs
 
 The planner runs these steps in order and stops at the first refusal. A refusal names its code (spec/planner-errors.json), the offending run-config key as a JSON pointer (or the model location), and a message. Only the code and pointer are conformance-tested. For a refusal whose cause has no run-config key of its own, spec/planner-errors.json gives the pointer in the code's description (D79).
