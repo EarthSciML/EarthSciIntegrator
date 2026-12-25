@@ -309,5 +309,5 @@ def test_work_is_counted_for_its_leaf():
     counts = initial_carry(context, problem.u0, problem.p, 0.0).counts
     work = Work(rhs=jnp.int64(6), jacobians=jnp.int64(1), factorizations=jnp.int64(2))
     counts = counts.with_work(0, work).with_work(0, work)
-    assert [int(count[0]) for count in counts.work] == [12, 2, 4]
+    assert [int(count[0]) for count in counts.work[:3]] == [12, 2, 4]
     assert (counts.accepted[0], counts.rejected[0]) == (0, 0)

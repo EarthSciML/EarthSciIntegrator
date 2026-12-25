@@ -48,8 +48,12 @@ class Work(NamedTuple):
 
     rhs: jax.Array
     """Evaluations of the leaf's right-hand side."""
-    jacobians: jax.Array
+    jacobians: jax.Array | int = 0
     """Jacobians formed, each the sum over the leaf's operators."""
-    factorizations: jax.Array
+    factorizations: jax.Array | int = 0
     """Matrices factored. A retry without row scaling is not another one, and the blocks
     of all cells together are one."""
+    newton_solves: jax.Array | int = 0
+    """Stage equations given to Newton's method."""
+    newton_iterations: jax.Array | int = 0
+    """Its iterations, each with one solve and one evaluation, which `rhs` counts too."""
