@@ -1,6 +1,6 @@
 """What is integrated, and the options of a run."""
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
@@ -83,6 +83,12 @@ class Problem:
     """Weight vectors whose dot products with the state a run conserves."""
     documents: tuple[str, ...] = ()
     """The name of each document, indexed by the number a `DocumentFault` carries."""
+    explain_check: Callable[[int, int, np.ndarray], str] | None = None
+    """From the document, check and details of a `DocumentFault` to its message."""
+    fixed_parameters: Mapping[str, float] = field(default_factory=dict)
+    """The parameters whose values the operators hold as constants. A run cannot change them."""
+    forcing: tuple[np.ndarray, ...] = ()
+    """The buffer of each data-fed parameter, for data that is the same during the whole run."""
 
     def __post_init__(self) -> None:
         if self.u0.shape != (self.layout.size,):

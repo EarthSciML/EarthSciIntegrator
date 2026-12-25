@@ -81,6 +81,7 @@ def run(
     problem = spec.problem
     start = _vector("u0", u0, problem.u0)
     parameters = _vector("p", p, problem.p)
+    _refuse_fixed_parameters(problem, parameters)
     context = build_context(spec)
     root = build_node(spec.config.schedule, context)
     if spec.options.history:
@@ -147,6 +148,17 @@ def _vector(name: str, given: np.ndarray | None, default: np.ndarray) -> np.ndar
     return vector
 
 
+def _refuse_fixed_parameters(problem: Problem, p: np.ndarray) -> None:
+    """Raise `ConfigError` for a value other than the one the operators were built with."""
+    for name, value in problem.fixed_parameters.items():
+        given = p[problem.param_names.index(name)]
+        if given != value:
+            raise ConfigError(
+                f"the parameter {name!r} is {given}, and it cannot change from the {value} "
+                "that the operators of the plan were built with"
+            )
+
+
 @dataclass(frozen=True, kw_only=True, eq=False)
 class Trajectory:
     """What the run loop collected."""
@@ -207,6 +219,7 @@ def advance(
     program = None
     compilations = 0
     done = 0
+    forcing = jax.device_put(context.problem.forcing, options.device)
     states = [np.empty((0, u0.size), u0.dtype)]
     checkpoints = [_checkpoint(carry)]
     drained = [_drain(carry, np.zeros(3, int))]
@@ -215,7 +228,15 @@ def advance(
         stop = int(stops[np.searchsorted(stops, done, side="right")])
         count = min(stop - done, macro_steps)
         inputs = jax.device_put(
-            segment_inputs(clock, context, done, count, capacity=macro_steps), options.device
+            segment_inputs(
+                clock,
+                context,
+                done,
+                count,
+                capacity=macro_steps,
+                forcing=(forcing, forcing),
+            ),
+            options.device,
         )
         if program is None:
             program = compile_segment(
@@ -341,11 +362,15 @@ def describe_failure(status: Status, context: BuildContext) -> Failure:
     document = None
     what = code
     if status.check >= 0:
-        document = _document_name(context.problem, int(status.document))
+        problem, number = context.problem, int(status.document)
+        document = _document_name(problem, number)
+        details = np.asarray(status.details)
         what = (
             f"check {int(status.check)} of document {document!r} failed at element "
-            f"{int(status.element)} (subscripts {np.asarray(status.details).tolist()})"
+            f"{int(status.element)} (subscripts {details.tolist()})"
         )
+        if problem.explain_check is not None:
+            what += ": " + problem.explain_check(number, int(status.check), details)
     where = f"schedule node {node!r}" + ("" if unit is None else f", unit {unit}")
     return Failure(
         code=code,

@@ -83,8 +83,6 @@ class _System:
     ) -> Equations:
         """Return the leaf's equations during one invocation."""
         forcing = inputs.forcing.current
-        if forcing:
-            raise UnsupportedError("operators that read data", self.node)
         return Equations(
             operators=self.operators,
             parts=tuple(
