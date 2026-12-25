@@ -18,7 +18,7 @@ import pytest
 
 from earthsci_integrator import RunOptions, UnsupportedError, load_plan, replay, run
 from earthsci_integrator.operators.sites import Sites, discover, shift_name, with_shifts
-from made_plans import at, derivative_of, document, op, unknown
+from made_plans import at, derivative_of, document, op, structure, unknown, write_plan
 from planner import PLANNER, needs_compiler, needs_planner
 
 pytestmark = needs_compiler
@@ -178,6 +178,20 @@ def test_a_frozen_operator_is_evaluated_as_written(tmp_path):
     names = ("M.x", "M.y", "M.c", "M.n", "F.d")
     final = [result.final_state[positions(name)].item() for name in names]
     np.testing.assert_allclose(final, [2, 2, 0, 2, 2], rtol=0, atol=1e-12)
+
+
+def test_held_inputs_and_surfaces_are_refused_together_on_a_leaf_that_locates(tmp_path):
+    rate = op("ifelse", op("<", "M.x", 0.5), "M.h", 0.0)
+    model = {
+        "variables": {"x": unknown(0.0), "h": unknown(1.0)},
+        "equations": [derivative_of("M.x", rate), derivative_of("M.h", 0.0)],
+    }
+    entry = {"writes": ["M.x"], "held": ["M.h"], "structure": structure()}
+    documents = {("a", "rhs"): document({"M": model})}
+    write_plan(tmp_path / "plan", documents, {"a": entry}, {"alg": "Tsit5"})
+    with pytest.raises(UnsupportedError, match="held inputs and switching surfaces") as error:
+        load_plan(tmp_path / "plan")
+    assert error.value.node == "root"
 
 
 # Documents

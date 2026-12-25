@@ -31,6 +31,7 @@ from ..operators.interface import (
 from ..schedule import StepOptions
 from ..tableau import tableau
 from ..time_arithmetic import landing_tolerance, stop_rule
+from .bindings import as_index
 from .context import BuildContext
 from .linearization import Linearization
 from .method import Equations, StepResult
@@ -130,7 +131,7 @@ class Switching:
     """int64: the number of each surface in the problem."""
     total: int
     """The surfaces of the problem, each with a shift after the parameters."""
-    operators: tuple[tuple[int, np.ndarray], ...]
+    operators: tuple[tuple[int, slice | np.ndarray], ...]
     """The number of each of the leaf's operators that has surfaces, and their places here."""
     zero_side: np.ndarray
     state_free: np.ndarray
@@ -158,7 +159,7 @@ class Switching:
             own = np.searchsorted(slots, surfaces.slots)
             zero_side[own] = surfaces.zero_side
             state_free[own] &= surfaces.state_free
-            places.append((number, own))
+            places.append((number, as_index(own)))
         return cls(
             slots=slots,
             total=context.problem.surfaces,
@@ -179,8 +180,9 @@ class Switching:
 
     def held(self, p: jax.Array, side: jax.Array) -> jax.Array:
         """Return the parameters with the shifts that hold each surface on its side."""
-        shifts = jnp.zeros(self.total, p.dtype)
-        shifts = shifts.at[self.slots].set(jnp.where(side < 0, jnp.inf, -jnp.inf))
+        shifts = jnp.where(side < 0, jnp.inf, -jnp.inf).astype(p.dtype)
+        if self.count < self.total:
+            shifts = jnp.zeros(self.total, p.dtype).at[as_index(self.slots)].set(shifts)
         return jnp.concatenate([p, shifts])
 
 
@@ -830,9 +832,12 @@ class Watcher:
             made = self.located.after(equations, mode, watch.monitors, end, u, t)
             return *made[:2], made[2]._replace(fault=first_failed(fault, made[2].fault))
 
+        # Most steps cross nothing, and then nothing large goes through the branches.
+        reaches = advances & (clipped | jnp.any(crossed(watch.monitors, ending.monitors)))
         now, monitors, hindrance = lax.cond(
-            advances, decided, lambda: (mode, watch.monitors, Hindrance.none())
+            reaches, decided, lambda: (mode, ending.monitors, Hindrance.none())
         )
+        monitors = jnp.where(advances, monitors, watch.monitors)
         bracket = _where(advances, Bracket.none(), ending.bracket)
         return Watch(now, monitors, bracket, ending.added), ~_same(now, mode), hindrance
 
