@@ -12,7 +12,7 @@
 //! holds one test.
 
 use earthsci_integrator::planned::load_plan;
-use earthsci_integrator::schedule::{locate_stats, located_jumps, ForwardRun, RunSpec};
+use earthsci_integrator::schedule::{locate_stats, located_margins, ForwardRun, RunSpec};
 use earthsci_integrator_planner::astdiff::AstDiffBands;
 use earthsci_integrator_planner::{plan, Options};
 use serde_json::{json, Value};
@@ -199,6 +199,7 @@ fn a_map_that_jumps_at_the_switch() {
     event_error_is_controlled_after_a_cancelling_trial();
     whole_substep_past_the_switch_at_the_pre_switch_check();
     quarter_probe_keeps_the_trial_jacobian();
+    an_amount_at_its_limit_after_a_switch();
 }
 
 /// D223: with Forward Euler, which decays faster than the solution, the
@@ -245,13 +246,13 @@ fn quarter_probe_keeps_the_trial_jacobian() {
     rc["schedule"]["sequence"][0]["tolerance"]["reuse_jacobian"] = json!("trial");
     let (formed, reused) = jacobian_reuse_stats();
     let (located, _, iterates) = locate_stats();
-    let jumps = located_jumps();
+    let jumps = located_margins();
     let (first, taken, own) = trial_factor_stats();
     let factored = factorizations();
     let (out, spec) = run_model("trial_quarter_probe", &rc, &model);
     let factored = factorizations() - factored;
     let located = locate_stats().0 - located;
-    let iterates = locate_stats().2 - iterates + located_jumps() - jumps;
+    let iterates = locate_stats().2 - iterates + located_margins() - jumps;
     // One per cell: without the probe the jump rejects trial after trial
     // and 71 are located.
     assert_eq!(located, 2);
@@ -269,9 +270,9 @@ fn quarter_probe_keeps_the_trial_jacobian() {
         .sum();
     assert_eq!(last(&out, &spec, "Box.z"), [0.0, 0.0]);
     // Every trial and every location iterate is a pair of halves, whose
-    // second half takes the first's factors. Where the switching function
-    // jumps, the location takes one more pair, just past the switch, to see
-    // the regime there (D228); it is counted as a jump, not an iterate.
+    // second half takes the first's factors. A location takes one more
+    // pair, just past the switch, where its event trial ends (D303); it is
+    // counted apart from the iterates.
     // Every trial but the one that crosses a located switch also takes the
     // whole substep. What is left is the two probes' eight quarters: each
     // factors its own matrix, and each uses the Jacobian its accepted pair
@@ -332,4 +333,66 @@ fn event_error_is_controlled_after_a_cancelling_trial() {
     let (out, spec) = run("loose_probe_solve", &rc, "regime_event_probe_solve.esm");
     let z = last(&out, &spec, "Box.z")[0];
     assert!((z - 0.011895671726826151).abs() < 1e-8, "z = {z}");
+}
+
+/// D303: the event trial ends a margin past the switch, where rounding no
+/// longer decides which regimes have switched. In `regime_used_up` the
+/// amount rises above its threshold by 5e-13 after the switch, which points
+/// tried while `late` is located would show as a switch back. In
+/// `regime_two_tests` a second test of the same limit switches 1e-12 after
+/// the first, and between them `on` is 1; held from there, it lets `s` fall
+/// for the whole next trial.
+fn an_amount_at_its_limit_after_a_switch() {
+    let end = |test: &str, model: &str, states: Value, flags: Value| {
+        let rc = json!({
+            "esm_integrator": "0.1.0",
+            "model": "model.esm",
+            "operators": {"dyn": {"select": {"variables": states}}},
+            "step": {"dt": 0.1},
+            "schedule": {"id": "trials",
+                "subcycle": {"leaf": "dyn", "alg": "ROS2", "dt": "step", "linsolve": "dense_lu"},
+                "limits": [{"max": 0.05}],
+                "tolerance": {"reltol": 1e-6, "abstol": 1e-8, "hold": flags, "locate": flags}}
+        });
+        let (l0, _, _) = locate_stats();
+        let (out, spec) = run(test, &rc, model);
+        let located = locate_stats().0 - l0;
+        let (s, r) = (last(&out, &spec, "Box.s")[0], last(&out, &spec, "Box.r")[0]);
+        (s, r, located)
+    };
+    let (s, r, located) = end(
+        "used_up",
+        "regime_used_up.esm",
+        json!(["Box.s", "Box.z", "Box.q", "Box.r"]),
+        json!(["Box.on", "Box.late"]),
+    );
+    let exact = 0.01 + 0.01 * (1e-5 * 0.08 - 0.08 * 0.08 / 2.0);
+    assert!(
+        (s - exact).abs() < 1e-8 && (r - 0.04).abs() < 1e-9 && located == 2,
+        "used_up: s = {s} vs {exact}, r = {r}, {located} located switches"
+    );
+    let (s, r, located) = end(
+        "two_tests",
+        "regime_two_tests.esm",
+        json!(["Box.s", "Box.r"]),
+        json!(["Box.dry", "Box.on"]),
+    );
+    assert!(
+        (s - 0.01).abs() < 1e-9 && (r - 0.08).abs() < 1e-8 && located == 1,
+        "two_tests: s = {s} vs 0.01, r = {r}, {located} located switches"
+    );
+
+    // The first midpoint catches the pulse, but the margin misses it.
+    // At hi the pulse is on, and its immediate reversal is held for the
+    // next 0.05 trial. Advancing past it would give r = 0.
+    let (_, r, located) = end(
+        "pulse",
+        "regime_pulse.esm",
+        json!(["Box.s", "Box.r"]),
+        json!(["Box.on"]),
+    );
+    assert!(
+        (r - 0.05).abs() < 1e-12 && located == 1,
+        "r = {r}, {located} switches"
+    );
 }

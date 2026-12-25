@@ -31,14 +31,7 @@ function resolve_plan_output(ctx)
     grid(name) = Set(get(faces, a, a) for a in get(model.shapes, name, String[]))
     grids = unique(filter(!isempty, grid.(states)))
     isempty(grids) && push!(grids, Set{String}())
-    temporal = model.file.domain === nothing ? nothing : model.file.domain.temporal
-    origin = temporal === nothing ? "1970-01-01T00:00:00Z" :
-        get(temporal, "reference_time", get(temporal, "start", "1970-01-01T00:00:00Z"))
-    try
-        EarthSciAST.time_origin(model.file)
-    catch err
-        refuse("time_origin_invalid", "/model", sprint(showerror, err))
-    end
+    origin = time_origin_text(model)
     coords = something(model.file.coordinates, Dict())
     resolved = map(enumerate(sinks)) do (i, sink)
         at = jptr("/output/sinks", i - 1)
@@ -141,4 +134,53 @@ function resolve_plan_restart(ctx)
         out["from"] = r["from"] == "latest" ? "latest" : local_path("/restart/from", r["from"])
     end
     return out
+end
+
+"""
+The model's time origin as output streams name it (`seconds since <origin>`,
+spec/plan.md §7.3): `domain.temporal.reference_time`, else `start`, else the
+POSIX epoch; an origin EarthSciAST cannot read is `time_origin_invalid`.
+"""
+function time_origin_text(model)
+    temporal = model.file.domain === nothing ? nothing : model.file.domain.temporal
+    origin = temporal === nothing ? "1970-01-01T00:00:00Z" :
+        get(temporal, "reference_time", get(temporal, "start", "1970-01-01T00:00:00Z"))
+    try
+        EarthSciAST.time_origin(model.file)
+    catch err
+        refuse("time_origin_invalid", "/model", sprint(showerror, err))
+    end
+    return origin
+end
+
+"""
+    resolve_gradient_output(ctx) -> Union{Nothing, Dict}
+
+The plan's `gradient_output` (spec/plan.md §7.6, D286), present exactly when
+the run config has `adjoint.output`: its directory, resolved against the run
+config's directory as a sink's path is, and one store per data source of the
+parameters a `forcing:` entry matches (spec/run-config.md §7.2).
+`adjoint.output` without a `forcing:` entry is `run_config_invalid`.
+"""
+function resolve_gradient_output(ctx)
+    adj = get(ctx.config, "adjoint", nothing)
+    (adj === nothing || !haskey(adj, "output")) && return nothing
+    forcing = wrt_forcing_list(ctx)
+    isempty(forcing) && refuse(
+        "run_config_invalid", "/adjoint/output",
+        "adjoint.output names where forcing gradients go, but adjoint.wrt has no forcing: entry that matches a data-fed parameter"
+    )
+    p = String(adj["output"]["path"])
+    (occursin("://", p) || occursin('\0', p)) && refuse("run_config_invalid", "/adjoint/output/path", "expected a local filesystem path")
+    stores = Dict{String, Vector{String}}()
+    for f in forcing
+        push!(get!(stores, ctx.model.forcing[f].source, String[]), f)
+    end
+    return Dict{String, Any}(
+        "path" => output_path(joinpath(dirname(ctx.inputs.config_path), p)),
+        "stores" => Dict{String, Any}(
+            s => Dict{String, Any}("path" => "$s.zarr", "parameters" => Any[ps...]) for (s, ps) in stores
+        ),
+        "time_units" => "seconds since $(time_origin_text(ctx.model))",
+    )
 end

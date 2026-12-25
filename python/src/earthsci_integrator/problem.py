@@ -93,8 +93,8 @@ class Problem:
     maps: Mapping[str, MapOperator] = field(default_factory=dict)
     limits: Mapping[str, StepLimitValue] = field(default_factory=dict)
     """The step limits that `limits` entries name, by observed or by the entry's own name."""
-    invariants: tuple[np.ndarray, ...] = ()
-    """Weight vectors whose dot products with the state a run conserves."""
+    invariants: tuple[np.ndarray, ...] | Callable[[np.ndarray], np.ndarray] = ()
+    """Weight vectors or a function evaluating conserved quantities along the last axis."""
     documents: tuple[str, ...] = ()
     """The name of each document, indexed by the number a `DocumentFault` carries."""
     explain_check: Callable[[int, int, np.ndarray], str] | None = None
@@ -111,6 +111,12 @@ class Problem:
     """The switching surfaces of all the operators, two that share one counting it once."""
     explain_surface: Callable[[int], str] | None = None
     """From the number of a surface, counted from 0, to what is compared there."""
+
+    def invariant_values(self, u: np.ndarray) -> np.ndarray:
+        """Evaluate the invariants of one state or a batch of states."""
+        if callable(self.invariants):
+            return self.invariants(u)
+        return u @ np.asarray(self.invariants).reshape(len(self.invariants), self.layout.size).T
 
     def __post_init__(self) -> None:
         if self.u0.shape != (self.layout.size,):
