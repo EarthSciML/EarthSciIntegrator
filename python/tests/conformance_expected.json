@@ -15,14 +15,27 @@
       "van_der_pol.nonstiff.Tsit5.fixed",
       "van_der_pol.nonstiff.BS3.fixed",
       "van_der_pol.nonstiff.RK4.fixed",
+      "van_der_pol.nonstiff.Tsit5.adaptive",
       "source_decay_map.sequence.fixed",
       "forced_decay.Rosenbrock23.fixed",
+      "van_der_pol.stiff.Rosenbrock23.adaptive",
+      "robertson.Rosenbrock23.adaptive",
+      "photostationary_cells.Rosenbrock23.adaptive",
       "forced_decay.ROS2.fixed",
       "forced_decay.ROS3P.fixed",
       "forced_decay.Rodas3.fixed",
       "forced_decay.Rodas4.fixed",
       "forced_decay.Rodas4.gradient",
-      "forced_decay.Rodas5P.fixed"
+      "van_der_pol.stiff.Rodas4.adaptive",
+      "robertson.Rodas4.adaptive",
+      "photostationary_cells.Rodas4.adaptive",
+      "advection_reaction.lie.order",
+      "advection_reaction.lie.gradient",
+      "advection_reaction.strang.order",
+      "advection_reaction.strang.gradient",
+      "forced_decay.Rodas5P.fixed",
+      "van_der_pol.stiff.Rodas5P.adaptive",
+      "robertson.Rodas5P.adaptive"
     ],
     "skipped": {
       "alg 'BackwardEuler'": [
@@ -53,21 +66,6 @@
       "alg 'Theta'": [
         "forced_decay.Theta.fixed",
         "forced_decay.Theta.gradient"
-      ],
-      "a leaf that chooses its own steps": [
-        "van_der_pol.nonstiff.Tsit5.adaptive",
-        "advection_reaction.lie.order",
-        "advection_reaction.lie.gradient",
-        "advection_reaction.strang.order",
-        "advection_reaction.strang.gradient",
-        "van_der_pol.stiff.Rosenbrock23.adaptive",
-        "robertson.Rosenbrock23.adaptive",
-        "photostationary_cells.Rosenbrock23.adaptive",
-        "van_der_pol.stiff.Rodas4.adaptive",
-        "robertson.Rodas4.adaptive",
-        "photostationary_cells.Rodas4.adaptive",
-        "van_der_pol.stiff.Rodas5P.adaptive",
-        "robertson.Rodas5P.adaptive"
       ],
       "the subcycle node": [
         "advection_reaction.subcycle.fixed"

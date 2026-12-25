@@ -859,10 +859,20 @@ NOT_IMPLEMENTED = [
     ("jacobian 'fd'", parse_node({**ROSENBROCK, "jacobian": "fd"})),
     ("linsolve 'banded'", parse_node({**ROSENBROCK, "linsolve": "banded"})),
     ("alg 'BackwardEuler'", parse_node({"leaf": "a", "alg": "BackwardEuler", "dt": 1})),
-    ("a leaf that chooses its own steps", parse_node({"leaf": "a", "alg": "Tsit5"})),
+    (
+        "dt_scope 'cell' of a leaf that chooses its own steps",
+        parse_node({"leaf": "a", "alg": "Tsit5", "control": {"dt_scope": "cell"}}),
+    ),
     ("the leaf option frozen", parse_node({**LEAF, "frozen": ["b"]})),
     ("the leaf option freeze", parse_node({**LEAF, "freeze": ["o"]})),
-    ("the leaf option domain", parse_node({**LEAF, "domain": {"nonnegative": "all"}})),
+    (
+        "domain.check_stages of an explicit method",
+        parse_node({**LEAF, "domain": {"nonnegative": "all", "check_stages": True}}),
+    ),
+    (
+        "clipping to the domain at a fixed step",
+        parse_node({**LEAF, "domain": {"nonnegative": "all", "on_violation": "clip"}}),
+    ),
 ]
 
 
@@ -937,13 +947,11 @@ def test_the_table_agrees_with_run_on_the_settings(construct, settings):
 FAMILIES = ("explicit_rk", "rosenbrock")
 
 
-def fixed_and_linear(raw):
-    """Whether a conformance case takes fixed steps, with no Newton iteration and no substeps."""
+def supported(raw):
+    """Whether a conformance case has no Newton iteration and no substeps."""
     if "sequence" in raw or "strang" in raw:
-        return all(fixed_and_linear(child) for child in raw.get("sequence", raw.get("strang")))
-    return "map" in raw or (
-        "leaf" in raw and "dt" in raw and tableau(raw["alg"]).family in FAMILIES
-    )
+        return all(supported(child) for child in raw.get("sequence", raw.get("strang")))
+    return "map" in raw or ("leaf" in raw and tableau(raw["alg"]).family in FAMILIES)
 
 
 @pytest.mark.parametrize("name", CASES)
@@ -954,33 +962,27 @@ def test_the_conformance_cases_of_hand_written_problems(name):
         schedule=parse_node(raw["schedule"]),
         step=MacroStep(dt=float(raw["step"]["dt"])),
     )
-    if fixed_and_linear(raw["schedule"]):
+    if supported(raw["schedule"]):
         require_supported(config)
         return
     first = next(
         node
         for node in walk(config.schedule)
         if isinstance(node, SubcycleNode)
-        or (
-            isinstance(node, LeafNode)
-            and (node.is_adaptive or tableau(node.alg).family not in FAMILIES)
-        )
+        or (isinstance(node, LeafNode) and tableau(node.alg).family not in FAMILIES)
     )
     with pytest.raises(UnsupportedError) as error:
         require_supported(config)
     assert error.value.node == first.id
     if isinstance(first, SubcycleNode):
         assert error.value.construct == "the subcycle node"
-    elif tableau(first.alg).family not in FAMILIES:
-        assert error.value.construct == f"alg {first.alg!r}"
     else:
-        assert error.value.construct == "a leaf that chooses its own steps"
+        assert error.value.construct == f"alg {first.alg!r}"
 
 
-def test_the_fixed_step_cases_are_all_here():
-    supported = [
-        name for name, case in CASES.items() if fixed_and_linear(case["run_config"]["schedule"])
-    ]
-    # On the decay problem nine explicit and six Rosenbrock methods and two gradients, four
-    # methods on the oscillator, and one map.
-    assert len(supported) == 22
+def test_the_supported_cases_are_all_here():
+    names = [name for name, case in CASES.items() if supported(case["run_config"]["schedule"])]
+    # On the decay problem nine explicit and six Rosenbrock methods and two gradients, on the
+    # oscillator five nonstiff and three stiff runs, three of Robertson's problem, two of the
+    # photostationary cells, four split runs of advection and reaction, and one map.
+    assert len(names) == 35

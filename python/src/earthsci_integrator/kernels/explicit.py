@@ -165,15 +165,18 @@ def rk4_residuals(
     k1: jax.Array,
     t: jax.Array,
     h: jax.Array,
+    end: Evaluation | None = None,
 ) -> Evaluation:
     """Return the residual at each point of `tab.residual_control.sigma`.
 
-    The value has a leading axis over the points. The error of the step is the largest
-    norm of the residuals times `tab.residual_control.scale` (spec/methods.md §3.2).
+    `end` is the evaluation at `u_new` and `t + h`, when it is already known. The value has
+    a leading axis over the points. The error of the step is the largest norm of the
+    residuals times `tab.residual_control.scale` (spec/methods.md §3.2).
     """
     if tab.residual_control is None:
         raise UnsupportedError(f"the residual error estimate for alg {tab.name!r}")
-    end = f(u_new, t + h)
+    if end is None:
+        end = f(u_new, t + h)
     fault = end.fault
     size = h.astype(u.dtype)
     hk1, hk5 = size * k1, size * end.value

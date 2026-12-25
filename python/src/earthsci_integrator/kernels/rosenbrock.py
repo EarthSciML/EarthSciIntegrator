@@ -14,7 +14,7 @@ import jax.numpy as jnp
 from jax import lax
 
 from ..errors import UnsupportedError
-from ..operators.interface import DocumentFault, no_document_fault
+from ..operators.interface import DocumentFault, Evaluation, no_document_fault
 from ..tableau import Tableau
 from ..time_arithmetic import stage_time
 from .explicit import RightHandSide, first_failed
@@ -65,13 +65,13 @@ def rosenbrock_step(
     t: jax.Array,
     h: jax.Array,
     *,
-    first: jax.Array | None = None,
+    first: Evaluation | None = None,
     want_error: bool = False,
     stage_loop: bool = False,
 ) -> RosenbrockResult:
     """Take one step of size `h` from the state `u` at the time `t`.
 
-    `first` is the right-hand side at `u` and `t` when it is already known. Only a method
+    `first` is the evaluation at `u` and `t` when it is already made. Only a method
     whose table has `first_same_as_last` takes it. With `stage_loop` the stages of the
     transformed form are the iterations of one device loop, which compiles the right-hand
     side and the solve once whatever the number of stages. Rosenbrock23 has no such form.
@@ -190,7 +190,7 @@ def _rosenbrock23(
     t: jax.Array,
     h: jax.Array,
     ft: jax.Array | None,
-    first: jax.Array | None,
+    first: Evaluation | None,
     want_error: bool,
 ) -> _Stages:
     """Take the two stages of Rosenbrock23, and the third solve for its error estimate.
@@ -202,11 +202,8 @@ def _rosenbrock23(
     size = h * tab.d
     sigma = 1.0 / size
     time_term = [] if ft is None else [size * ft]
-    fault = no_document_fault()
-    if first is None:
-        evaluation = f(u, t)
-        first, fault = evaluation.value, evaluation.fault
-    k1 = solve(add_up([first, *time_term])) * sigma
+    f0, fault = f(u, t) if first is None else first
+    k1 = solve(add_up([f0, *time_term])) * sigma
     middle = u + (h / 2.0) * k1
     evaluation = f(middle, t + h / 2.0)
     f1, fault = evaluation.value, first_failed(fault, evaluation.fault)
@@ -216,7 +213,7 @@ def _rosenbrock23(
     if want_error:
         end = f(new, t + h)
         last_f, fault = end.value, first_failed(fault, end.fault)
-        third = (last_f - tab.c32 * (k2 - f1)) - 2.0 * (k1 - first)
+        third = (last_f - tab.c32 * (k2 - f1)) - 2.0 * (k1 - f0)
         k3 = solve(add_up([third, *time_term])) * sigma
         error = (h / 6.0) * ((k1 - 2.0 * k2) + k3)
     return _Stages(new, error, last_f, jnp.stack([u, middle]), fault)

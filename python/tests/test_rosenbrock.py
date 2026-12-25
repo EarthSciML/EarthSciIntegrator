@@ -1,14 +1,13 @@
 """The Rosenbrock methods, one step at a time, and the fixed-step leaf that takes them.
 
 The expected steps are written in NumPy from the formulas of spec/methods.md §4, with
-`numpy.linalg.solve` in place of the runtime's own factorization. The two solve the same
+`numpy.linalg.solve` in place of the runtime's own factorization (`plain_rosenbrock`). The two solve the same
 systems by different arithmetic, so they agree to the rounding of a solution, which grows
 with the condition number of the matrix sigma I - J. `step_tolerance` allows that for each
 stage, relative to the largest number in the step.
 """
 
 from functools import partial
-from types import SimpleNamespace
 
 import jax
 import jax.numpy as jnp
@@ -22,7 +21,7 @@ from earthsci_integrator.kernels.linear import make_solver
 from earthsci_integrator.kernels.linearized import Linearized
 from earthsci_integrator.kernels.rosenbrock import rosenbrock_step
 from earthsci_integrator.numerics import call_operator
-from earthsci_integrator.operators.interface import DenseLayout, Evaluation, ok
+from earthsci_integrator.operators.interface import DenseLayout, Evaluation, no_document_fault, ok
 from earthsci_integrator.program.carry import initial_carry, make_interval
 from earthsci_integrator.program.status import ReturnCode
 from earthsci_integrator.schedule import LinsolveSpec
@@ -41,7 +40,7 @@ from hand_built import (
     step_table,
     with_operators,
 )
-from plain_linear import rounding
+from plain_rosenbrock import plain_step
 
 METHODS = tuple(name for name in tableau_names() if tableau(name).family == "rosenbrock")
 DENSE, BLOCK = LinsolveSpec(kind="dense_lu"), LinsolveSpec(kind="block_lu")
@@ -50,55 +49,7 @@ methods = pytest.mark.parametrize("alg", METHODS)
 forms = pytest.mark.parametrize("form", FORMS)
 
 
-# The step in plain NumPy
-
-
-def plain_step(tab, f, jac, ft, u, t, h):
-    """Take one step. `jac` returns a whole matrix, and `ft` is `None` for no such term.
-
-    Returns the new state, the error estimate, the stage states, the tolerance to compare
-    them at, and the right-hand side at the new state for Rosenbrock23.
-    """
-    identity, zero = np.eye(u.size), np.zeros(u.size)
-    slope_t = zero if ft is None else ft(u, t)
-    if tab.form == "rosenbrock23":
-        d = tab.d
-        w = identity - h * d * jac(u, t)
-        f0 = f(u, t)
-        k1 = np.linalg.solve(w, f0 + h * d * slope_t)
-        middle = u + h / 2 * k1
-        f1 = f(middle, t + h / 2)
-        k2 = np.linalg.solve(w, f1 - k1) + k1
-        new = u + h * k2
-        f2 = f(new, t + h)
-        k3 = np.linalg.solve(w, f2 - tab.c32 * (k2 - f1) - 2 * (k1 - f0) + h * d * slope_t)
-        error = h / 6 * (k1 - 2 * k2 + k3)
-        return SimpleNamespace(
-            u=new,
-            error=error,
-            stages=[u, middle],
-            last_f=f2,
-            atol=step_tolerance(tab, w, u, h * k1, h * k2, h * tab.c32 * k2),
-        )
-    w = identity / (h * tab.gamma) - jac(u, t)
-    stages, k = [], []
-    for i in range(tab.stages):
-        state = u + sum((tab.A[i][j] * k[j] for j in range(i)), zero)
-        coupled = sum((tab.C[i][j] / h * k[j] for j in range(i)), zero)
-        slope = f(state, t + tab.c[i] * h)
-        stages.append(state)
-        k.append(np.linalg.solve(w, slope + h * tab.d[i] * slope_t + coupled))
-    return SimpleNamespace(
-        u=u + sum(b * x for b, x in zip(tab.b, k, strict=True)),
-        error=sum(b * x for b, x in zip(tab.btilde, k, strict=True)),
-        stages=stages,
-        last_f=None,
-        atol=step_tolerance(tab, w, u, *k),
-    )
-
-
-def step_tolerance(tab, w, *values):
-    return tab.stages * rounding(w) * max(np.max(np.abs(value)) for value in values)
+# The operators in plain NumPy
 
 
 def whole_jacobian(operator, p):
@@ -252,7 +203,14 @@ def test_a_known_first_stage_is_not_evaluated_again():
         return evaluation._replace(value=jnp.where(time == t, jnp.nan, evaluation.value))
 
     result = take_step(
-        "Rosenbrock23", not_at_the_start, linear, u, t, h, first=jnp.asarray(known), want_error=True
+        "Rosenbrock23",
+        not_at_the_start,
+        linear,
+        u,
+        t,
+        h,
+        first=Evaluation(jnp.asarray(known), no_document_fault()),
+        want_error=True,
     )
     expected = plain_step(tableau("Rosenbrock23"), *of_operator(operator, p), u, t, h)
     np.testing.assert_allclose(result.u, expected.u, rtol=0, atol=expected.atol)
@@ -389,7 +347,7 @@ def test_a_singular_matrix_ends_a_fixed_step_leaf(alg):
     operator = growth(lambda t: jnp.where(t == 0.5, 1.0 / (0.25 * gamma), 0.0))
     problem = with_operators(small_problem(), operator)
     node = leaf("only", "growth", alg=alg, linsolve=DENSE)
-    carry = run(problem, node, [table(alg, [equal_steps(0.0, 1.0, 4)])])
+    carry = run(problem, node, [step_table([equal_steps(0.0, 1.0, 4)])])
     assert (carry.status.code, carry.status.node_t) == (ReturnCode.Unstable, 0.5)
     assert np.isfinite(carry.u).all()
 
@@ -424,11 +382,6 @@ def test_a_method_of_another_family_is_refused():
 # The fixed-step leaf
 
 
-def table(alg, invocations):
-    """Return a step table. Rosenbrock23 has no `c`, and no method here reads stage times."""
-    return step_table("ForwardEuler", invocations)
-
-
 @methods
 @forms
 def test_many_steps_of_a_leaf_follow_the_plain_steps(alg, form):
@@ -440,7 +393,7 @@ def test_many_steps_of_a_leaf_follow_the_plain_steps(alg, form):
     advection, reaction = (problem.operators[name] for name in ("advection", "reaction"))
     steps = equal_steps(0.0, 1.0, 5)
     node = leaf("only", "advection", "reaction", alg=alg, linsolve=DENSE)
-    carry = run(problem, node, [table(alg, [steps])], compile_size=form)
+    carry = run(problem, node, [step_table([steps])], compile_size=form)
 
     def f(u, t):
         value = reaction.values(np, u, problem.p, t)
@@ -467,7 +420,7 @@ def test_program_size_does_not_depend_on_steps_or_cells(alg):
         problem = cell_problem(cells)
         context = context_of(problem, leaf("only", "reaction", alg=alg, linsolve=BLOCK))
         carry = initial_carry(context, problem.u0, problem.p, 0.0)
-        inputs = inputs_of([table(alg, [equal_steps(0.0, 1.0, steps)])])
+        inputs = inputs_of([step_table([equal_steps(0.0, 1.0, steps)])])
         whole = make_interval(jnp.float64(0.0), jnp.float64(1.0))
         return compiled(context).lower(carry, inputs, whole).as_text().count("\n")
 

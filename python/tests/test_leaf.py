@@ -52,7 +52,7 @@ def test_each_invocation_takes_its_own_steps():
     invocations = [equal_steps(0.0, 0.5, 3), equal_steps(0.5, 0.75, 1), equal_steps(0.75, 2.0, 4)]
     context = context_of(problem, leaf("only", "quadratic", alg="BS3"))
     advance = compiled(context)
-    inputs = inputs_of([step_table("BS3", invocations)])
+    inputs = inputs_of([step_table(invocations)])
     carry = initial_carry(context, problem.u0, problem.p, 0.0)
     u, rows = problem.u0, 0
     for i, steps in enumerate(invocations):
@@ -71,7 +71,7 @@ def test_a_leaf_adds_its_operators_and_leaves_other_states_alone():
     steps = equal_steps(0.0, 1.0, 4)
     p = problem.p
 
-    carry = run(problem, leaf("only", "advection"), [step_table("SSPRK33", [steps])])
+    carry = run(problem, leaf("only", "advection"), [step_table([steps])])
     alone = plain_steps(
         "SSPRK33", lambda a, t: advection.values(np, a, p, t), problem.u0[:5], steps
     )
@@ -83,7 +83,7 @@ def test_a_leaf_adds_its_operators_and_leaves_other_states_alone():
         value[:5] += advection.values(np, u, p, t)
         return value
 
-    carry = run(problem, leaf("only", "advection", "reaction"), [step_table("SSPRK33", [steps])])
+    carry = run(problem, leaf("only", "advection", "reaction"), [step_table([steps])])
     np.testing.assert_allclose(
         carry.u, plain_steps("SSPRK33", both, problem.u0, steps), rtol=4 * RTOL
     )
@@ -92,7 +92,7 @@ def test_a_leaf_adds_its_operators_and_leaves_other_states_alone():
 def test_a_leaf_can_write_states_that_are_apart():
     decay = Formula("decay", [0, 2], lambda u, p, t: -u[jnp.array([0, 2])] * u[1])
     problem = with_operators(cell_problem(2), decay)
-    carry = run(problem, leaf("only", "decay"), [step_table("SSPRK33", [[(0.0, 0.5)]])])
+    carry = run(problem, leaf("only", "decay"), [step_table([[(0.0, 0.5)]])])
     u = problem.u0
     expected = plain_step(tableau("SSPRK33"), lambda x, t: -x * u[1], u[[0, 2]], 0.0, 0.5)[0]
     np.testing.assert_allclose(carry.u[jnp.array([0, 2])], expected, rtol=RTOL)
@@ -107,8 +107,8 @@ def test_a_row_of_size_zero_is_taken_without_computing():
     problem = with_operators(small_problem(), broken_late)
     node = leaf("only", "broken_late", alg="ForwardEuler")
     rows = [(0.0, 0.5), (0.5, 0.5), (1.0, 0.0)]
-    with_it = run(problem, node, [step_table("ForwardEuler", [rows], [-1, -1, 0])], samples=1)
-    without = run(problem, node, [step_table("ForwardEuler", [rows[:2]])], samples=1)
+    with_it = run(problem, node, [step_table([rows], [-1, -1, 0])], samples=1)
+    without = run(problem, node, [step_table([rows[:2]])], samples=1)
     assert with_it.status.code == ReturnCode.Success
     np.testing.assert_allclose(with_it.u, without.u, rtol=RTOL)
     np.testing.assert_array_equal(with_it.cursors, [[1, 3]])
@@ -120,7 +120,7 @@ def test_samples_go_to_the_slots_the_table_names():
     problem = cell_problem(3)
     advection = problem.operators["advection"]
     steps = equal_steps(0.0, 1.0, 5)
-    table = step_table("Heun", [steps], [-1, 0, -1, 1, -1])
+    table = step_table([steps], [-1, 0, -1, 1, -1])
     carry = run(problem, leaf("only", "advection", alg="Heun"), [table], samples=3)
 
     def after(n):
@@ -145,7 +145,7 @@ def test_an_infinite_state_ends_the_leaf_at_its_step(compile_size):
     context = context_of(problem, node, compile_size)
     carry = initial_carry(context, problem.u0, problem.p, 0.0, samples=4)
     carry = carry._replace(clock=carry.clock._replace(macro_index=jnp.int64(6)))
-    table = step_table("ForwardEuler", [equal_steps(0.0, 1.0, 4)], [0, 1, 2, 3])
+    table = step_table([equal_steps(0.0, 1.0, 4)], [0, 1, 2, 3])
     carry = compiled(context)(carry, inputs_of([table]), WHOLE)
     status = carry.status
     assert (status.code, status.node) == (ReturnCode.Unstable, 0)
@@ -163,7 +163,7 @@ def test_a_failed_check_comes_before_the_state_it_spoils():
     )
     problem = with_operators(small_problem(), checked)
     node = leaf("only", "quadratic", "checked", alg="ForwardEuler")
-    carry = run(problem, node, [step_table("ForwardEuler", [equal_steps(0.0, 1.0, 4)])])
+    carry = run(problem, node, [step_table([equal_steps(0.0, 1.0, 4)])])
     status = carry.status
     assert (status.code, status.node_t) == (ReturnCode.Failure, 0.5)
     assert (status.document, status.check, status.element) == (1, 4, 7)
@@ -171,7 +171,7 @@ def test_a_failed_check_comes_before_the_state_it_spoils():
 
 def test_more_steps_than_maxiters():
     problem = small_problem()
-    table = step_table("Heun", [equal_steps(0.0, 1.0, 4)])
+    table = step_table([equal_steps(0.0, 1.0, 4)])
 
     def status(maxiters):
         control = Control(maxiters=maxiters)
@@ -186,7 +186,7 @@ def test_a_leaf_after_a_fault_takes_no_steps():
     context = context_of(problem, leaf("only", "quadratic", alg="Heun"))
     carry = initial_carry(context, problem.u0, problem.p, 0.0)
     failed = carry.status._replace(code=jnp.int32(ReturnCode.DtNaN), node=jnp.int32(5))
-    inputs = inputs_of([step_table("Heun", [equal_steps(0.0, 1.0, 4)])])
+    inputs = inputs_of([step_table([equal_steps(0.0, 1.0, 4)])])
     carry = compiled(context)(carry._replace(status=failed), inputs, WHOLE)
     np.testing.assert_array_equal(carry.u, problem.u0)
     assert (carry.status.code, carry.status.node) == (ReturnCode.DtNaN, 5)
@@ -201,7 +201,7 @@ def test_one_program_serves_tables_of_one_shape():
     ends = []
     for invocations in ([rows[:1], rows[1:]], [rows[:3], rows[3:]]):
         carry = initial_carry(context, problem.u0, problem.p, 0.0)
-        inputs = inputs_of([step_table("ForwardEuler", invocations)])
+        inputs = inputs_of([step_table(invocations)])
         ends.append((invocations[0], advance(carry, inputs, WHOLE).u))
     assert counted.traces == 1
     for steps, u in ends:
@@ -214,7 +214,7 @@ def test_program_size_does_not_depend_on_steps_or_cells():
         problem = cell_problem(cells)
         context = context_of(problem, leaf("only", "advection", "reaction"))
         carry = initial_carry(context, problem.u0, problem.p, 0.0)
-        inputs = inputs_of([step_table("SSPRK33", [equal_steps(0.0, 1.0, steps)])])
+        inputs = inputs_of([step_table([equal_steps(0.0, 1.0, steps)])])
         return compiled(context).lower(carry, inputs, WHOLE).as_text().count("\n")
 
     assert lines(4, 2) == lines(400, 2) == lines(4, 300)
@@ -230,7 +230,7 @@ def test_parameters_bound_to_a_step_size():
         node = leaf("only", "sizes", alg="ForwardEuler", bind_dt={"p0": "leaf", "p1": kind})
         context = context_of(problem, node)
         carry = initial_carry(context, np.zeros(2), problem.p, 1.0)
-        carry = compiled(context)(carry, inputs_of([step_table("ForwardEuler", [rows])]), interval)
+        carry = compiled(context)(carry, inputs_of([step_table([rows])]), interval)
         np.testing.assert_allclose(carry.u, [0.25**2 + 0.5**2, size * 0.75], rtol=2 * RTOL)
         np.testing.assert_array_equal(carry.p, problem.p)
 
@@ -240,10 +240,11 @@ def test_parameters_bound_to_a_step_size():
     [
         ({"alg": "TRBDF2"}, "TRBDF2"),
         ({"alg": "Theta"}, "Theta"),
-        ({"alg": "Tsit5", "dt": None}, "chooses its own steps"),
+        ({"alg": "Tsit5", "dt": None, "control": Control(dt_scope="cell")}, "dt_scope 'cell'"),
         ({"frozen": (FrozenOperator("quadratic"),)}, "frozen"),
         ({"freeze": ("rate",)}, "freeze"),
-        ({"domain": Domain(nonnegative="all")}, "domain"),
+        ({"domain": Domain(nonnegative="all", on_violation="clip")}, "clipping"),
+        ({"domain": Domain(nonnegative="all", check_stages=True)}, "check_stages"),
     ],
 )
 def test_what_a_leaf_does_not_support(options, construct):
@@ -262,7 +263,7 @@ def test_other_precisions_and_data_are_refused():
     compiled(context_of(problem, node, precision={"default": PrecisionRoles()}))
 
     context = context_of(problem, node)
-    inputs = inputs_of([step_table("SSPRK33", [[(0.0, 1.0)]])])
+    inputs = inputs_of([step_table([[(0.0, 1.0)]])])
     data = (jnp.zeros(3),)
     inputs = inputs._replace(forcing=inputs.forcing._replace(current=data, following=data))
     with pytest.raises(UnsupportedError, match="data"):

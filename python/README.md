@@ -5,7 +5,8 @@ The Python runtime of [EarthSciIntegrator](../README.md). It runs the schedule o
 the state stays on the device, and Python acts only at outputs, forcing updates and other stops.
 
 **Status:** under construction. The hand-written toy problems of
-[`spec/toy-problems.md`](../spec/toy-problems.md) run under fixed-step schedules of explicit methods and maps.
+[`spec/toy-problems.md`](../spec/toy-problems.md) run under schedules of explicit and Rosenbrock methods, at
+fixed steps or steps they choose from an error estimate, and maps.
 A construct that is not implemented yet raises `UnsupportedError`, which names it.
 
 ## Requirements

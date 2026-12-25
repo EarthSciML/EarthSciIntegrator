@@ -967,10 +967,31 @@ _NOT_SUPPORTED: tuple[
             leaf.linsolve is not None and leaf.linsolve.kind not in ("dense_lu", "block_lu")
         ),
     ),
-    (LeafNode, "a leaf that chooses its own steps", lambda leaf, _: leaf.is_adaptive),
+    (
+        LeafNode,
+        "dt_scope {0.control.dt_scope!r} of a leaf that chooses its own steps",
+        lambda leaf, _: leaf.is_adaptive and leaf.control.dt_scope != "global",
+    ),
     (LeafNode, "the leaf option frozen", lambda leaf, _: bool(leaf.frozen)),
     (LeafNode, "the leaf option freeze", lambda leaf, _: bool(leaf.freeze)),
-    (LeafNode, "the leaf option domain", lambda leaf, _: bool(leaf.domain.nonnegative)),
+    (
+        LeafNode,
+        "domain.check_stages of an explicit method",
+        lambda leaf, _: (
+            bool(leaf.domain.nonnegative)
+            and leaf.domain.check_stages
+            and tableau(leaf.alg).family == "explicit_rk"
+        ),
+    ),
+    (
+        LeafNode,
+        "clipping to the domain at a fixed step",
+        lambda leaf, _: (
+            bool(leaf.domain.nonnegative)
+            and leaf.domain.on_violation == "clip"
+            and not leaf.is_adaptive
+        ),
+    ),
     (LeafNode, "a precision other than f64", _low_precision),
     (RunConfig, "step.limits", lambda config, _: bool(config.step.limits)),
     (RunConfig, "restart files", lambda config, _: config.restart is not None),

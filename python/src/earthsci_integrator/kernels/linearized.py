@@ -1,4 +1,5 @@
-"""What the linearly implicit and the implicit methods read besides the right-hand side."""
+"""What the linearly implicit and the implicit methods read besides the right-hand side, and
+the work that every method counts."""
 
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -44,12 +45,15 @@ class Linearized:
 
 
 class Work(NamedTuple):
-    """The work of one step attempt, as spec/profile.md §3.2 counts it. Each is int64."""
+    """The work of one step attempt, or its total, as spec/profile.md §3.2 counts it.
+
+    Every field is an int64 count. A method leaves out what it never does.
+    """
 
     rhs: jax.Array
     """Evaluations of the leaf's right-hand side."""
-    jacobians: jax.Array
+    jacobians: jax.Array | int = 0
     """Jacobians formed, each the sum over the leaf's operators."""
-    factorizations: jax.Array
+    factorizations: jax.Array | int = 0
     """Matrices factored. A retry without row scaling is not another one, and the blocks
     of all cells together are one."""

@@ -34,11 +34,17 @@ from ..program.records import (
 from ..program.segment import build_segment, compile_segment
 from ..program.status import ReturnCode, Status
 from .results import Checkpoint, Failure, ForwardRun, LeafCheckpoint
-from .tape import Tape, fixed_step_tape, require_tape
+from .tape import Tape, make_tape, require_tape
 
 _MOST_MACRO_STEPS = 1024
 """The macro steps one call takes at most, when `Capacities.macro_steps` does not say. It
 bounds the memory of the step tables. A call costs little beside so many macro steps."""
+
+_LEAST_STEP_RECORDS = 4096
+_STEP_RECORDS_PER_MACRO_STEP = 16
+"""The step records one call keeps, when `Capacities.accepted_steps` does not say: the first
+number, or the second for each macro step if that is more. A buffer that fills up costs one
+more call, and only a macro step that needs more than the whole buffer a compilation."""
 
 
 def run(
@@ -86,7 +92,9 @@ def run(
     status = jax.device_get(carry.status)
     failure = None if status.code == ReturnCode.Success else describe_failure(status, context)
     reached = trajectory.states.shape[0]
+    # The host counts the steps from tables, and the program the steps it chooses.
     factored = fixed_step_factorizations(clock, context, done)
+    work = carry.counts.work
     tables = sum(leaf.within(0, done)[1].stop for leaf in clock.leaves)
     return ForwardRun(
         times=np.concatenate([[spec.tspan[0]], spec.output_times[:reached]]),
@@ -97,10 +105,10 @@ def run(
         final_state=trajectory.checkpoints[-1].u,
         accepted=int(tables + np.sum(carry.counts.accepted)),
         rejected=int(np.sum(carry.counts.rejected)),
-        rhs_calls=int(fixed_step_rhs_calls(clock, context, done) + np.sum(carry.counts.rhs)),
-        jacobians=int(factored + np.sum(carry.counts.jacobians)),
-        factorizations=int(factored + np.sum(carry.counts.factorizations)),
-        tape=fixed_step_tape(clock, context, done) if spec.options.history else None,
+        rhs_calls=int(fixed_step_rhs_calls(clock, context, done) + np.sum(work.rhs)),
+        jacobians=int(factored + np.sum(work.jacobians)),
+        factorizations=int(factored + np.sum(work.factorizations)),
+        tape=(make_tape(clock, context, done, trajectory.steps) if spec.options.history else None),
         checkpoints=trajectory.checkpoints,
         recoveries=(),
         integral=None,
@@ -150,9 +158,9 @@ class Trajectory:
     checkpoints: tuple[Checkpoint, ...]
     steps: StepRecords
     """Every step record of the run, in execution order, as NumPy arrays. `invocation`
-    still counts from the start of the call that made the record."""
+    counts from the start of the run."""
     recoveries: RecoveryRecords
-    """Every record of a recovered solve, likewise."""
+    """Every record of a recovered solve, in execution order."""
     carry: Carry
     """What the last call returned."""
     compilations: int
@@ -178,7 +186,9 @@ def advance(
     # A stop ends every macro step that has samples, so one macro step's are enough.
     samples = np.bincount(clock.output_steps[clock.output_inside], minlength=1).max()
     sizes = np.array([0, 0, samples])
-    sizes[STEPS] = capacities.accepted_steps or 0
+    if context.adaptive_numbers:
+        sizes[STEPS] = max(_LEAST_STEP_RECORDS, _STEP_RECORDS_PER_MACRO_STEP * macro_steps)
+    sizes[STEPS] = capacities.accepted_steps or sizes[STEPS]
     sizes[RECOVERIES] = capacities.recoveries or 0
 
     def buffers() -> dict[str, int]:
@@ -200,6 +210,7 @@ def advance(
     states = [np.empty((0, u0.size), u0.dtype)]
     checkpoints = [_checkpoint(carry)]
     drained = [_drain(carry, np.zeros(3, int))]
+    invocations = np.zeros(len(context.leaf_numbers), np.int64)  # of each leaf, before a call
     while done < total:
         stop = int(stops[np.searchsorted(stops, done, side="right")])
         count = min(stop - done, macro_steps)
@@ -226,7 +237,11 @@ def advance(
             ),
         )
         done += int(completed)
-        drained.append(_drain(carry, fill))
+        steps, recoveries = _drain(carry, fill)
+        if context.adaptive_numbers:
+            steps = steps._replace(invocation=steps.invocation + invocations[steps.leaf])
+            invocations += np.asarray(carry.invocations)
+        drained.append((steps, recoveries))
         if code != ReturnCode.Success:
             break
         if full and completed == 0:
