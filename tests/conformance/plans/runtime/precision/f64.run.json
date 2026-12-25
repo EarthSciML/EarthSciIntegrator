@@ -1,7 +1,7 @@
 {
   "esm_integrator": "0.1.0",
   "description": "Every role f64: both runtimes run it.",
-  "model": "../../../toys/photostationary_cells.esm",
+  "model": "model.esm",
   "operators": {
     "photochemistry": {
       "select": {

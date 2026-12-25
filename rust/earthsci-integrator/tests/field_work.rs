@@ -25,6 +25,7 @@ use earthsci_integrator::tape::TapeRecord;
 use earthsci_integrator::threads_started;
 use earthsci_integrator_planner::astdiff::AstDiffBands;
 use earthsci_integrator_planner::{plan, Options};
+use earthsci_integrator_solvers::Scalar;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering::Relaxed;
@@ -116,7 +117,7 @@ fn model(n: usize, map: bool, f32: bool) -> Value {
 /// steps of an hour with two substeps each, the second ending at the refresh.
 /// With `adjoint`, the leaf over every cell instead (a grouped subcycle has
 /// no adjoint), in Float64, with the gradient of the final `u`'s sum.
-fn run(n: usize, alg: &str, map: bool, adjoint: bool) -> RunSpec<f64> {
+fn run<T: Scalar>(n: usize, alg: &str, map: bool, adjoint: bool) -> RunSpec<T> {
     let name = format!("field_work_{n}_{alg}_{map}_{adjoint}");
     let f32 = !map && !adjoint;
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("field_work");
@@ -170,7 +171,7 @@ fn run(n: usize, alg: &str, map: bool, adjoint: bool) -> RunSpec<f64> {
         fields: vec!["Box.s".into()],
         ..Default::default()
     };
-    let lp = load_plan_with::<f64>(&plan_dir, &data).unwrap();
+    let lp = load_plan_with::<T>(&plan_dir, &data).unwrap();
     assert_eq!(lp.timeline.refresh_times(), [tspan.1]);
     if f32 {
         assert!(lp.timeline.document_programs().iter().any(|prog| {
@@ -290,15 +291,22 @@ fn reference_field_cotangent(steps: &[[f64; 2]], k: f64, refresh: f64) -> f64 {
 fn field_work_does_not_grow_with_the_number_of_groups() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     set_enabled(true);
-    let cases = [("RK4", false), ("ForwardEuler", true)];
+    // The Float32 model is loaded as f32: as f64 it is refused (D307).
+    let mut failed = grows::<f32>(&[("RK4", false)]);
+    failed.extend(grows::<f64>(&[("ForwardEuler", true)]));
+    assert!(failed.is_empty(), "work grows with the groups: {failed:#?}");
+}
+
+/// The cases and modes whose field work grows with the number of groups.
+fn grows<T: Scalar>(cases: &[(&str, bool)]) -> Vec<String> {
     let modes = [Mode::Serial, Mode::Threads, Mode::Lockstep, Mode::Pooled];
     let sizes = [16, 64, 256];
     let mut failed = Vec::new();
-    for (alg, map) in cases {
+    for &(alg, map) in cases {
         for mode in modes {
             let mut per_size: Vec<(usize, Counts)> = Vec::new();
             for n in sizes {
-                let spec = run(n, alg, map, false);
+                let spec = run::<T>(n, alg, map, false);
                 spec.set_lanes(LANES);
                 match mode {
                     Mode::Serial => spec.set_threads(1),
@@ -336,7 +344,7 @@ fn field_work_does_not_grow_with_the_number_of_groups() {
                 assert_eq!(out.final_state().len(), n);
                 let rtol = if map { 1e-12 } else { 2e-6 };
                 for (cell, &actual) in out.final_state().iter().enumerate() {
-                    let expected = reference(cell, map);
+                    let (actual, expected) = (actual.to_f64(), reference(cell, map));
                     assert!(
                         (actual - expected).abs() <= rtol * expected.abs(),
                         "{alg} {mode:?}, {n} cells, cell {cell}: {actual} != {expected}"
@@ -359,7 +367,7 @@ fn field_work_does_not_grow_with_the_number_of_groups() {
             }
         }
     }
-    assert!(failed.is_empty(), "work grows with the groups: {failed:#?}");
+    failed
 }
 
 /// The adjoint of an RK4 leaf over every cell, with its step size bound
@@ -374,7 +382,7 @@ fn adjoint_tape_holds_the_parameter_vector_once_per_macro_step() {
     set_enabled(true);
     let mut per_size: Vec<(usize, Counts)> = Vec::new();
     for n in [16, 64, 256] {
-        let spec = run(n, "RK4", false, true);
+        let spec = run::<f64>(n, "RK4", false, true);
         let p = spec.problem.p.clone();
         let before = counts();
         let started = std::time::Instant::now();
@@ -441,7 +449,7 @@ fn adjoint_tape_holds_the_parameter_vector_once_per_macro_step() {
 #[test]
 fn public_leaf_steps_expose_owned_parameter_vectors() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    let spec = run(16, "RK4", false, true);
+    let spec = run::<f64>(16, "RK4", false, true);
     let leaf = &spec.schedule.leaves[0];
     let p = &spec.problem.p;
     let t0 = spec.tspan.0;

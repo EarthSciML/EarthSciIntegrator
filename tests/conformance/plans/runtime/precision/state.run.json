@@ -1,7 +1,7 @@
 {
   "esm_integrator": "0.1.0",
   "description": "State and right-hand side in f32, and so the Jacobian and factors: refused at the load, spec/plan.md §7.5.",
-  "model": "../../../toys/photostationary_cells.esm",
+  "model": "model.esm",
   "operators": {
     "photochemistry": {
       "select": {
