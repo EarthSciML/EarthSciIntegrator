@@ -395,6 +395,119 @@ def test_a_split_explicit_step_that_reads_data(tmp_path):
     np.testing.assert_allclose(result.final_state, y, rtol=1e-12)
 
 
+@pytest.mark.parametrize("method", ["newton", "picard"])
+def test_a_solve_that_reads_data(method, tmp_path):
+    """`z` follows `u` by an equation whose coefficient, right side and bound read the data. The
+    bound and the right side read no unknown, so a document of their own computes them once.
+
+    A solve and the leaf after it take the records of the start of the macro step.
+    """
+    t0, tf, step = 22 * HOUR, 26 * HOUR, 0.5 * HOUR
+    write_files(tmp_path)
+    document = {**model(), "esm": "2.1.0"}  # the first with bounds
+    whole = document["models"]["M"]
+
+    def over_x(expression):
+        return op("faq", output_idx=["i"], ranges={"i": [1, CELLS]}, expr=expression)
+
+    def at(name, *first):
+        return op("index", name, *first, "i")
+
+    def large(expression):
+        return op("*", 1e4, expression)
+
+    hours = op("/", "t", "hour")
+    weight = op("-", hours, op("floor", hours))
+    blended = op("+", at("F", 1), op("*", weight, op("-", at("F", 2), at("F", 1))))
+    unknown = {"type": "unknown", "shape": ["x"]}
+    bound = {"ub": "cap"} if method == "newton" else {}
+    whole["variables"] |= {
+        "z": {**unknown, "default": 0.0, **bound},
+        "slope": unknown,
+        "pushed": unknown,
+        "cap": unknown,
+    }
+    tendency = whole["equations"][0]["rhs"]
+    tendency["expr"] = op("+", tendency["expr"], op("*", 1e-5, at("z")))
+    whole["equations"] += [
+        {"lhs": over_x(op("-", op("*", at("slope"), at("z")), at("pushed"))), "rhs": 0.0},
+        {
+            "lhs": "slope",
+            "rhs": over_x(op("+", large(blended), op("*", 0.05, op("*", at("z"), at("z"))))),
+        },
+        {
+            "lhs": "pushed",
+            "rhs": over_x(op("+", op("*", large(blended), at("u")), large(at("G")))),
+        },
+        {"lhs": "cap", "rhs": over_x(op("+", 0.8, large(at("G"))))},
+    ]
+    (tmp_path / "model.esm").write_text(json.dumps(document))
+    solve = {
+        "id": "balance",
+        "solve": "balance",
+        "unknowns": ["M.z"],
+        "method": {
+            method: {"freeze": ["M.slope"]} if method == "picard" else {},
+            "converged": {"residual": 1e-14},
+            "maxiter": 60,
+        },
+    }
+    config = {
+        "esm_integrator": "0.1.0",
+        "model": str(tmp_path / "model.esm"),
+        "passes": {"solve_invariants": True},
+        "operators": {
+            "decay": {"select": {"locality": "pointwise"}},
+            "balance": {"select": {"terms": ["M.residual[1]"]}},
+        },
+        "schedule": {
+            "sequence": [solve, {"id": "main", "leaf": "decay", "alg": "SSPRK33", "dt": "step"}]
+        },
+        "step": {"dt": step, "hit": ["forcing_refresh", "output"]},
+        "time": {"start": t0, "end": tf},
+    }
+    plan = load_plan(
+        plan_of(tmp_path, config),
+        data=DataOptions(model=tmp_path / "model.esm"),
+        options=RunOptions(history=True),
+    )
+    problem = plan.spec.problem
+    equations = problem.algebraic["balance"]
+    assert equations.invariant is not None
+    names = [buffer.name for buffer in problem.forcing]
+    parts = [problem.operators["balance"], *equations.evaluated]
+    assert {names[i] for part in parts for i in part.buffers} == {"M.F", "M.G"}
+    result = run(plan)
+    assert result.succeeded, result.failure
+
+    def rate_of(t):
+        hour = int(np.floor(t / HOUR))
+        return rate(hour) + (t / HOUR - hour) * (rate(hour + 1) - rate(hour))
+
+    u, z, bounded = np.ones(CELLS), np.zeros(CELLS), []
+    for k in range(round((tf - t0) / step)):
+        t = t0 + k * step
+        now, added = 1e4 * rate_of(t), gain(int(t // (2 * HOUR)))
+        for _ in range(60):
+            # The unbounded root of a rising function is cut off at the bound.
+            z = z + (now * u + 1e4 * added - (now + 0.05 * z * z) * z) / (now + 0.15 * z * z)
+        if method == "newton":
+            bounded += (z > 0.8 + 1e4 * added).tolist()
+            z = np.minimum(z, 0.8 + 1e4 * added)
+
+        def slope(t, u, z=z, added=added):
+            return -0.8 * rate_of(t) * u + added + 1e-5 * z
+
+        first = u + step * slope(t, u)
+        second = 0.75 * u + 0.25 * (first + step * slope(t + step, first))
+        u = u / 3 + 2 / 3 * (second + step * slope(t + step / 2, second))
+    np.testing.assert_allclose(result.final_state, np.concatenate([u, z]), rtol=1e-12)
+    assert set(bounded) == ({True, False} if method == "newton" else set())
+    again = replay(plan, result.tape)
+    assert again.tape == result.tape
+    np.testing.assert_allclose(again.states, result.states, rtol=1e-13)
+
+
 @pytest.mark.parametrize("nodes", ["leaf", "every"])
 def test_a_step_limit_that_reads_data(nodes, tmp_path):
     """Only the limit reads the gain, whose changes are stops all the same. Each macro step has
