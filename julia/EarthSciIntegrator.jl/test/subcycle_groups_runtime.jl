@@ -516,19 +516,26 @@ end
 
 @testset "each program of a document's name is reported with its own reason (D288)" begin
     # A document and its form with switching shifts are two programs of one
-    # path. Here one reads `H` at the next cell, the other at the cell before,
-    # so neither has an evaluation at a group's cell, for different reads.
+    # path. Here one reads the state `x` at the next cell, the other at the
+    # cell before, so neither has an evaluation at a group's cell, for
+    # different reads. The planner refuses such a leaf in a group (D196), so
+    # each is the document of a leaf that reads its own cell, edited.
     at(x, i = "i") = Dict("op" => "index", "args" => Any[x, i])
     next = Dict("op" => "min", "args" => Any[Dict("op" => "+", "args" => Any["i", 1]), 4])
     before = Dict("op" => "max", "args" => Any[Dict("op" => "-", "args" => Any["i", 1]), 1])
-    rate(i) = Dict("op" => "*", "args" => Any[at("H", i), at("x")])
-    out = _sg_next_cell(; held = false, rate = rate(next))
-    source = read(joinpath(_sg_next_cell(; held = false, rate = rate(before)), "derived", "relax.rhs.esm"), String)
+    out = _sg_next_cell(; held = false, rate = Dict("op" => "*", "args" => Any[at("H"), at("x")]))
+    source = read(joinpath(out, "derived", "relax.rhs.esm"), String)
     run, pp = SG.build_plan_run(out)
     op = only(op for op in values(pp.prob.operators) if op isa SG.PlannedOperator)
-    first_ = op.rhs
-    json = SG.build_plan_document(first_.path, "relax", (0.0, 1.0); builds = SG.PassBuilds(), json = source)
-    second = SG.bind_document(json, pp.layout, pp.prob.pnames, "relax")
+    own_read = "[\"Box.x\",\"i\"]"
+    @test count(own_read, source) == 1
+    function program(i)
+        json = SG.build_plan_document(
+            op.rhs.path, "relax", (0.0, 1.0); builds = SG.PassBuilds(), json = replace(source, own_read => "[\"Box.x\",$(JSON.json(i))]")
+        )
+        return SG.bind_document(json, pp.layout, pp.prob.pnames, "relax")
+    end
+    first_, second = program(next), program(before)
     @test second.path == first_.path && second.pool !== first_.pool
     group(cps, g) = SG.GroupCells(cps, reshape(Int32[g], 1, 1))
     refused(d, scope) = task_local_storage(:esi_group_cells, scope) do
@@ -560,9 +567,7 @@ end
     # refusal recorded after it: neither the program's own, at its first
     # evaluation at cells, nor that of another program of the path.
     general(d, scope) = task_local_storage(() -> SG.group_refusal(d), :esi_group_cells, scope)
-    source = read(joinpath(_sg_next_cell(; held = false, rate = rate("i")), "derived", "relax.rhs.esm"), String)
-    json = SG.build_plan_document(first_.path, "relax", (0.0, 1.0); builds = SG.PassBuilds(), json = source)
-    own = SG.bind_document(json, pp.layout, pp.prob.pnames, "relax")
+    own = program("i")
     cps = SG.CellPrograms(["cell"])
     scope = group(cps, 2)
     logs, reasons = Test.collect_test_logs() do
