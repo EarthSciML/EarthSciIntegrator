@@ -109,7 +109,13 @@ Julia's forward sensitivities push `Dual` numbers through the state, stages, err
   - This tangent is the exact linearization of $\Phi_{\text{tape}}$. **The M4 dot-product gate (adjoint against forward-sensitivity tangent) uses this mode.**
 - **`dt_tangents = true` (adaptive map).** This mode keeps reseact's forward-sensitivity lane. It is validated against finite differences of the adaptive map. It is never compared with the adjoint by a dot product.
 
-The default is `dt_tangents = false`, since it differentiates the map the adjoint does (D303). The call is Julia's `sensitivities` ([`operator-interface.md`](operator-interface.md) §9). It takes `dt_tangents = false` only so far, and refuses `true`.
+The default is `dt_tangents = false`, since it differentiates the map the adjoint does (D303). The call is Julia's `sensitivities` ([`operator-interface.md`](operator-interface.md) §9). 
+
+**How `dt_tangents = true` runs.** The tape holds accepted steps only, but a step's size depends on the rejected attempts before it. So each adaptive leaf takes its step loop again in dual numbers, from the run's start and with a controller of its own, rejected attempts included.
+- Every decision (accept or reject, stop step, clip, a dead band or bound of the controller) is taken on the values. The accepted steps keep the recorded values of $t_n$ and $h_n$, and the replay fails if its steps, rejections or clips are not the recorded ones.
+- $h_n$ and $t_n$ carry tangents, from the first step's estimate on (methods.md §9). A stop step ends at a fixed time $t_s$, so $dh_n = -dt_n$.
+- A bound or dead band that is active gives the step no tangent of its own. A zero error norm has none either.
+- Macro steps, and substeps of a fixed number, do not move. A run is refused when another step size depends on the state (`step.limits` or a subcycle's `limits` that name a limit, a grouped subcycle), or when an adaptive leaf uses an implicit method other than Rosenbrock, is an index-1 DAE, or has switching surfaces, whose located times would move too.
 
 Both modes are decided (D40). A `Dual` whose value type is f64 satisfies D13's "error norms are always f64" (D41), so with `dt_tangents = true` the partials flow through the norm into the controller; with `dt_tangents = false` they are stripped before it.
 

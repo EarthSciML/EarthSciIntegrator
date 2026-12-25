@@ -1,6 +1,6 @@
 # Forward sensitivities (spec/adjoint.md §2.3, spec/operator-interface.md §9):
 # the tangents of a run's states and functional along a few directions, by
-# replaying the frozen tape with dual numbers.
+# replaying the tape with dual numbers.
 
 struct SensitivityTag end
 
@@ -33,8 +33,8 @@ InputDirection(run::Run, name) =
     sensitivities(run; wrt = String[], directions = [], chunk = 8, dt_tangents = false) -> Sensitivities
 
 The derivatives of the run's states and functional with respect to a few
-inputs, with every step size, mask and branch held as the run recorded it
-(spec/adjoint.md §2.2): the exact linearization of the map
+inputs. By default every step size, mask and branch is held as the run
+recorded it (spec/adjoint.md §2.2): the exact linearization of the map
 [`gradient`](@ref) differentiates. `run` needs [`forward!`](@ref) with its
 history kept.
 
@@ -51,13 +51,23 @@ history kept.
 
 A run that starts from its plan's `ic` equations moves its initial state with
 what they read (spec/adjoint.md §6.2). A parameter bound by `bind_dt` cannot
-be asked for. `dt_tangents = true`, where step sizes depend on the inputs too,
-is not implemented.
+be asked for.
+
+With `dt_tangents = true` the adaptive leaves' step sizes depend on the inputs
+too (spec/adjoint.md §2.3): the derivative of what a run with its own
+controller gives, for the same accept and reject decisions. It is not the
+derivative `gradient` takes. The leaves' rejected steps are taken again. It
+needs explicit or Rosenbrock methods on the adaptive leaves, no switching
+surfaces in them, and no other step size that depends on the state; any other
+run is refused.
 """
 function sensitivities(run::Run; wrt = String[], directions = [], chunk::Integer = 8, dt_tangents::Bool = false)
-    dt_tangents && throw(UnsupportedError("sensitivities with dt_tangents = true (step sizes that depend on the inputs, spec/adjoint.md §2.3) are not implemented"))
     chunk >= 1 || throw(ArgumentError("chunk must be at least 1, got $chunk"))
     run.retcode == "Success" || error("sensitivities need a successful forward run (retcode $(run.retcode))")
+    for (id, ops) in frozen_operators(run)
+        isempty(ops) || throw(UnsupportedError("sensitivities of a run with frozen tendencies (leaf $id) are not implemented"))
+    end
+    dt_tangents && check_moving_steps(run)
     dirs = InputDirection[]
     for i in sensitivity_parameters(run, wrt)
         d = InputDirection(run, run.prob.pnames[i])
@@ -78,7 +88,7 @@ function sensitivities(run::Run; wrt = String[], directions = [], chunk::Integer
     dJ = run.functional === nothing ? nothing : zeros(length(dirs))
     for from in 1:width:length(dirs)
         part = view(dirs, from:min(from + width - 1, length(dirs)))
-        u0, outputs, J = tangent_replay(run, part, Val(width))
+        u0, outputs, J = tangent_replay(run, part, Val(width), dt_tangents)
         if isempty(times)
             append!(times, [run.tspan[1]; first.(outputs)])
             append!(states, [zeros(length(run.u0), length(dirs)) for _ in times])
@@ -93,6 +103,27 @@ function sensitivities(run::Run; wrt = String[], directions = [], chunk::Integer
     return Sensitivities(names, times, states, dJ)
 end
 
+"""Refuse a run some of whose step sizes depend on the inputs in a way `dt_tangents = true` does not follow."""
+function check_moving_steps(run::Run)
+    bad(what) = throw(UnsupportedError("sensitivities with dt_tangents = true: $what (spec/adjoint.md §2.3)"))
+    moves(L) = L !== nothing && any(e -> e isa String, L.entries)
+    moves(run.limits) && bad("the size of the macro steps depends on the state (step.limits), which is not implemented")
+    for n in allnodes(run.root)
+        if n isa AdaptiveSubcycleNode && moves(n.limits)
+            bad("the size of subcycle $(n.id)'s substeps depends on the state (limits), which is not implemented")
+        elseif n isa GroupedSubcycleNode
+            bad("the grouped subcycle $(n.id) is not implemented")
+        elseif n isa LeafNode && is_adaptive(n)
+            n.method isa Union{ButcherERK, ShuOsherERK, RosenbrockMethod} ||
+                bad("adaptive leaf $(n.id) uses $(n.tab.name); only explicit and Rosenbrock methods are implemented")
+            n.dae === nothing || bad("adaptive leaf $(n.id) is an index-1 DAE, which is not implemented")
+            leaf_switching(n, run.p) === nothing ||
+                bad("adaptive leaf $(n.id) locates switching surfaces, whose times would move too, which is not implemented")
+        end
+    end
+    return nothing
+end
+
 tangent_of(x::ForwardDiff.Dual, q) = Float64(ForwardDiff.partials(x)[q])
 tangent_of(::Real, q) = 0.0
 
@@ -101,14 +132,15 @@ pairs_of(d) = d isa AbstractDict || d isa NamedTuple ? pairs(d) : d
 
 """
 Replay `run` along `dirs`, at most `W` of them: the initial state, the
-outputs and the functional (`nothing` without one), in dual numbers.
+outputs and the functional (`nothing` without one), in dual numbers. The
+adaptive leaves' step sizes carry tangents when `moving`.
 """
-function tangent_replay(run::Run, dirs, ::Val{W}) where {W}
+function tangent_replay(run::Run, dirs, ::Val{W}, moving::Bool = false) where {W}
     dual(x, along) = [
         ForwardDiff.Dual{SensitivityTag}(x[i], ntuple(q -> q <= length(dirs) ? along(dirs[q])[i] : 0.0, Val(W))) for i in eachindex(x)
     ]
     u0, p = dual(run.u0, d -> d.u0), dual(run.p, d -> d.p)
-    go() = (start = initial_tangent(run, u0, p); (start, replay(run, u0, p)...))
+    go() = (start = initial_tangent(run, u0, p); (start, replay(run, u0, p; moving)...))
     F = problem_forcing(run.prob)
     start, u, outputs, q = all(d -> isempty(d.forcing), dirs) ? go() :
         with_forcing_tangent(go, F, [d.forcing for d in dirs])

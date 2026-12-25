@@ -676,6 +676,8 @@ Replay mode: step sequences and masks from `tape`, parameters `p` (any
 element type); with `trace`, every leaf and map invocation is recorded for the
 reverse pass (a leaf's entry also holds the per-step states of
 [`leaf_replay`](@ref)); `visit(t, u)` is called after every replayed leaf step.
+With `controllers`, by leaf id, an adaptive leaf's step sizes move with the
+inputs ([`moving_leaf`](@ref), spec/adjoint.md §2.3).
 """
 struct ReplayMode{P, V}
     tape::Tape
@@ -683,8 +685,9 @@ struct ReplayMode{P, V}
     trace::Union{Nothing, Vector{Any}}
     visit::V
     qacc::Any        # a Ref accumulating the integrated functional q, or nothing
+    controllers::Any # Dict{String, StepController{T}}, or nothing with the recorded step sizes held
 end
-ReplayMode(tape, p, trace, visit) = ReplayMode(tape, p, trace, visit, nothing)
+ReplayMode(tape, p, trace, visit, qacc = nothing) = ReplayMode(tape, p, trace, visit, qacc, nothing)
 
 function next_path!(ctx::ExecCtx, id::String)
     occ = get(ctx.occ, id, 0)
@@ -787,7 +790,7 @@ function advance!(run::Run, ctx::ExecCtx, node::LeafNode, u, ta::Float64, tb::Fl
         # the one it is itself stored in).
         outer = mode.visit
         visit = outer === nothing ? nothing : (t, x) -> outer(t, _scatter(S, u, x))
-        mode = ReplayMode(mode.tape, mode.p, mode.trace, visit, mode.qacc)
+        mode = ReplayMode(mode.tape, mode.p, mode.trace, visit, mode.qacc, mode.controllers)
     end
     sample = if ctx.sample === nothing || node !== run.root
         nothing
@@ -873,6 +876,9 @@ function _advance!(
         return out.u
     else
         rec = tape_record(mode.tape, path, LeafRecord, ta, tb)
+        if mode.controllers !== nothing && is_adaptive(node)
+            return moving_leaf(node, mode.controllers, u, pinv, rec, tb, path, ctx.Δmacro, stops; visit = mode.visit, end_value, qacc = mode.qacc, qheld)
+        end
         mode.trace === nothing && return leaf_replay(node, u, pinv, rec, stops; visit = mode.visit, qacc = mode.qacc, qheld)
         # The per-step states the reverse pass needs are recorded on this replay.
         states = []
@@ -1379,19 +1385,19 @@ Replay macro step `k` from state `u` with parameters `p` (any element types)
 using the tape's step sequences and masks (spec/tape.md §3). The tape's macro
 record `k` must have the run's boundaries, `t` and `dt` bitwise.
 """
-function replay_macro(run::Run, k::Integer, u, p; tape::Tape = run.tape, trace = nothing, visit = nothing, qacc = nothing, split_history = true)
+function replay_macro(run::Run, k::Integer, u, p; tape::Tape = run.tape, trace = nothing, visit = nothing, qacc = nothing, split_history = true, controllers = nothing)
     return task_local_storage(:esi_profile_layout, nothing) do
-        _replay_macro(run, k, u, p, tape, trace, visit, qacc, split_history)
+        _replay_macro(run, k, u, p, tape, trace, visit, qacc, split_history, controllers)
     end
 end
 
-function _replay_macro(run, k, u, p, tape, trace, visit, qacc, split_history)
+function _replay_macro(run, k, u, p, tape, trace, visit, qacc, split_history, controllers)
     isempty(tape.records) && throw(ReplayMismatchError("replaying a macro step requires a recorded tape"))
     check_unscoped(run)
     ta, tb = run.bounds[k + 1], run.bounds[k + 2]
     tape_record(tape, "macro:$k", MacroRecord, ta, tb)
     isempty(run.every_at) || (run.every_last = copy(run.every_at[k + 1]))
-    ctx = ExecCtx(k, tb - ta, Dict{String, Int}(), ReplayMode(tape, p, trace, visit, qacc))
+    ctx = ExecCtx(k, tb - ta, Dict{String, Int}(), ReplayMode(tape, p, trace, visit, qacc, controllers))
     if split_history
         frozen = split_frozen_operators(run)
         if !isempty(frozen)
@@ -1408,14 +1414,15 @@ function _replay_macro(run, k, u, p, tape, trace, visit, qacc, split_history)
 end
 
 """
-    replay(run, u0=run.u0, p=run.p; tape=run.tape) -> (u_final, outputs, q)
+    replay(run, u0=run.u0, p=run.p; tape=run.tape, moving=false) -> (u_final, outputs, q)
 
 Replay the whole run on the frozen tape (spec/adjoint.md §2.2), generic over
 the element types of `u0` and `p`. `outputs` holds the state at every output
 time, in order; `q` is the integrated functional of a functional over time
-(`nothing` otherwise).
+(`nothing` otherwise). With `moving`, the adaptive leaves' step sizes carry
+the tangents of `u0` and `p` (spec/adjoint.md §2.3, `dt_tangents = true`).
 """
-function replay(run::Run, u0 = run.u0, p = run.p; tape::Tape = run.tape)
+function replay(run::Run, u0 = run.u0, p = run.p; tape::Tape = run.tape, moving::Bool = false)
     check_initial_state(run.prob, u0)
     K = length(run.bounds) - 1
     if isempty(tape.records) && (K > 0 || run.tspan[1] != run.tspan[2])
@@ -1426,6 +1433,7 @@ function replay(run::Run, u0 = run.u0, p = run.p; tape::Tape = run.tape)
     # initial state moves with the parameters and data they read.
     u = convert(Vector{T}, copy(initial_tangent(run, u0, p)))
     pp = convert(Vector{T}, copy(p))
+    controllers = moving ? Dict{String, StepController{T}}() : nothing
     outputs = Tuple{Float64, Vector{T}}[]
     times = run.output_times
     if run.planned_output !== nothing && run.functional !== nothing && run.functional.over === :saveat
@@ -1443,7 +1451,7 @@ function replay(run::Run, u0 = run.u0, p = run.p; tape::Tape = run.tape)
     run.every_last = Dict{String, Float64}()
     try
         for k in 0:(K - 1)
-            u = replay_macro(run, k, u, pp; tape, visit, qacc, split_history = false)
+            u = replay_macro(run, k, u, pp; tape, visit, qacc, split_history = false, controllers)
             tb = run.bounds[k + 2]
             tb in times && push!(outputs, (tb, copy(u)))
         end

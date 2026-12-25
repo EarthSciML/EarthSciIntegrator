@@ -1,7 +1,9 @@
 # M4: forward sensitivities (spec/adjoint.md §2.3, spec/operator-interface.md
-# §9) on the frozen tape. The functional's derivative along each tangent is
+# §9). On the frozen tape the functional's derivative along each tangent is
 # the gradient's dot product with its direction (§7.1), and the tangents do not
-# depend on how many one replay carries.
+# depend on how many one replay carries. With step sizes that move they are
+# the derivatives of what the run with its controller gives, which central
+# differences check (§2.3).
 
 using EarthSciIntegrator: plan, write_plan, build_plan_run, build_run, forward!, gradient, sensitivities
 
@@ -56,6 +58,92 @@ same_tangents(S, R) = S.names == R.names && S.times == R.times && S.states == R.
         S = sensitivities(run; wrt = ["params:numeric"])
         @test S.functional === nothing
         @test S.states == sensitivities(toy_run("Tsit5"); wrt = ["params:numeric"]).states
+    end
+
+    """
+    The largest difference of `S.states[end]`'s column `q`, times `scale`,
+    from the fourth-order central difference of the end state of `rerun(s)`,
+    `s` the signed step along the tangent, relative to the column's largest
+    entry; the best of `steps`. Rounding in the error estimates, which cancel,
+    rules out smaller steps. A larger one can cross a bound or dead band of
+    the controller, where the step size has a kink or a jump.
+    """
+    function difference(S, q, rerun; scale = 1.0, steps = (1.0e-5, 1.0e-4, 1.0e-3))
+        x = scale .* S.states[end][:, q]
+        return minimum(steps) do s
+            fd = (8 .* (rerun(s) .- rerun(-s)) .- (rerun(2s) .- rerun(-2s))) ./ 12s
+            maximum(abs, fd .- x) / maximum(abs, x)
+        end
+    end
+
+    @testset "moving steps, $alg, $controller" for (alg, controller) in (
+            ("BS3", "PI"), ("BS3", "I"), ("BS3", "PID"), ("SSPRK43", "PI"), ("Rosenbrock23", "PI"), ("Rosenbrock23", "I"),
+            ("Rosenbrock23", "PID"), ("Rodas3", "PI"), ("KPP_Rodas3", "KPP"),
+        )
+        # `dt0` too large: the first attempts are rejected, and the sizes after
+        # them depend on their error estimates. Without it the first step is
+        # estimated, and moves too.
+        for dt0 in (nothing, 50.0)
+            control = Dict{String, Any}("reltol" => 1.0e-5, "abstol" => 1.0e-8, "controller" => controller)
+            dt0 === nothing || (control["dt0"] = dt0)
+            cfg = Dict{String, Any}(
+                "esm_integrator" => string(EarthSciIntegrator.SPEC_VERSION), "model" => "toy:photostationary_cells",
+                "schedule" => Dict("leaf" => "photochemistry", "alg" => alg, "control" => control), "step" => Dict("dt" => 60.0),
+                "adjoint" => Dict("functional" => Dict("mean" => "O3", "over" => "final"), "wrt" => ["u0", "params:numeric"])
+            )
+            function toy(q = 0, s = 0.0)
+                r = build_run(cfg; prob = EarthSciIntegrator.photostationary_cells(4), tspan = (0.0, 120.0), saveat = [90.0, 120.0])
+                q == 0 || (r.p[q] *= 1 + s)
+                return forward!(r; history = true)
+            end
+            run = toy()
+            dt0 === nothing || @test run.rejected > 0
+            wrt = ["params:numeric"]
+            S = sensitivities(run; wrt, dt_tangents = true)
+            frozen = sensitivities(run; wrt)
+            @test S.names == frozen.names && S.times == frozen.times == [0.0, 90.0, 120.0]
+            for q in eachindex(S.names)
+                @test difference(S, q, s -> toy(q, s).u; scale = run.p[q]) <= 1.0e-7
+            end
+            @test S.states[end] != frozen.states[end]
+            dofs = run.functional.dofs
+            @test S.functional ≈ vec(sum(S.states[end][dofs, :]; dims = 1)) ./ length(dofs) rtol = 1.0e-13
+            @test same_tangents(sensitivities(run; wrt, dt_tangents = true, chunk = 1), S)
+        end
+    end
+
+    @testset "moving steps with fixed sizes are the frozen ones" begin
+        for alg in ("Tsit5", "TRBDF2")
+            run = toy_run(alg)
+            @test same_tangents(sensitivities(run; wrt = ["params:numeric"], dt_tangents = true), sensitivities(run; wrt = ["params:numeric"]))
+        end
+    end
+
+    # A planned run with reseact's methods: an explicit transport leaf, then a
+    # Rosenbrock chemistry leaf, each with its own state and controller.
+    @testset "moving steps of a planned run" begin
+        fxd = joinpath(PFIX, "reseact_mini")
+        rc = JSON.parsefile(joinpath(fxd, "adjoint_forcing_rosenbrock.run.json"))
+        rc["model"] = normpath(joinpath(fxd, rc["model"]))
+        dir = mktempdir()
+        cfg = joinpath(dir, "run.json")
+        write(cfg, JSON.json(rc))
+        write_plan(plan(cfg; tspan = (82500.0, 83400.0)), joinpath(dir, "plan"))
+        run, _ = build_plan_run(joinpath(dir, "plan"); adjoint = rc["adjoint"])
+        forward!(run; history = true)
+        counts = (run.accepted, run.rejected)
+        u0 = copy(run.u0)
+        directions = ["state" => (; u0 = abs.(u0) .* randn(Random.MersenneTwister(7), length(u0)))]
+        S = sensitivities(run; directions, dt_tangents = true)
+        same_steps = true
+        function rerun(s)
+            run.u0 .= u0 .+ s .* S.states[1][:, 1]
+            forward!(run; history = true)
+            same_steps &= (run.accepted, run.rejected) == counts
+            return copy(run.u)
+        end
+        @test difference(S, 1, rerun; steps = (1.0e-7, 1.0e-6)) <= 1.0e-5
+        @test same_steps
     end
 
     # Every kind of input of a planned run, which starts from its `ic`
@@ -129,7 +217,15 @@ same_tangents(S, R) = S.names == R.names && S.times == R.times && S.states == R.
         refuses("names an input")
         refuses("initial state, $(length(run.u0)) values"; wrt = ["u0"])
         refuses("matches nothing"; wrt = ["params:nope"])
-        refuses("dt_tangents"; wrt = ["params:numeric"], dt_tangents = true)
+        # Step sizes that `dt_tangents = true` does not follow.
+        cfg = Dict{String, Any}(
+            "esm_integrator" => string(EarthSciIntegrator.SPEC_VERSION), "model" => "toy:photostationary_cells",
+            "schedule" => Dict("leaf" => "photochemistry", "alg" => "TRBDF2", "control" => Dict("reltol" => 1.0e-4, "abstol" => 1.0e-8)),
+            "step" => Dict("dt" => 60.0)
+        )
+        implicit = forward!(build_run(cfg; prob = EarthSciIntegrator.photostationary_cells(4), tspan = (0.0, 60.0)); history = true)
+        @test_throws "only explicit and Rosenbrock" sensitivities(implicit; wrt = ["params:numeric"], dt_tangents = true)
+        @test sensitivities(implicit; wrt = ["params:numeric"]).names == implicit.prob.pnames
         refuses("chunk"; wrt = ["params:numeric"], chunk = 0)
         refuses("same name"; directions = ["a" => (; u0 = run.u0), "a" => (; u0 = run.u0)])
         refuses("not the state's"; directions = ["a" => (; u0 = [1.0])])

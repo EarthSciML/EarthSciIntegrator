@@ -1044,7 +1044,7 @@ A scoped leaf invocation's result: the leaf's state at its end, its tape
 record, the right-hand-side evaluations and the leaf's states at the
 interior stops.
 """
-const ScopedOutcome = LeafOutcome
+const ScopedOutcome = LeafOutcome{Float64}
 
 """Make resident every forcing set the invocation over `[ta, tb]` can take (spec/partitioning.md §7, D101)."""
 function make_resident!(leaf::LeafNode, ta, tb)
@@ -1157,7 +1157,7 @@ function _scoped_forward(
     nnmask = falses(n * nc)
     nnmask[leaf.nonnegative] .= true
     # Each executor writes its own slot. The merge runs after every executor joins.
-    results = Vector{Union{UnitFailure, Tuple{LeafOutcome, ControllerState, Union{Nothing, Vector{Float64}}}}}(undef, length(units))
+    results = Vector{Union{UnitFailure, Tuple{ScopedOutcome, ControllerState, Union{Nothing, Vector{Float64}}}}}(undef, length(units))
     next = Threads.Atomic{Int}(1)
     nt = clamp(s.threads, 1, max(length(units), 1))
     # Under `cell` with lane programs, each executor runs a lane pool of
