@@ -1,0 +1,57 @@
+{
+  "esm_integrator": "0.1.0",
+  "description": "As tsit5, with the leaf advanced by Rosenbrock23, so each operator also gets hess_forcing and ft_vjp_forcing (the right-hand sides read t through Met.w).",
+  "model": "model.esm",
+  "operators": {
+    "a": {
+      "select": {
+        "components": "A"
+      }
+    },
+    "b": {
+      "select": {
+        "components": "B"
+      }
+    },
+    "c": {
+      "select": {
+        "components": "C"
+      }
+    }
+  },
+  "schedule": {
+    "sequence": [
+      {
+        "leaf": [
+          "a",
+          "b",
+          "c"
+        ],
+        "alg": "Rosenbrock23",
+        "control": {
+          "reltol": 1e-08,
+          "abstol": 1e-12,
+          "dt_scope": "global"
+        },
+        "jacobian": "symbolic"
+      }
+    ]
+  },
+  "step": {
+    "dt": 3600,
+    "hit": [
+      "forcing_refresh",
+      "output"
+    ]
+  },
+  "adjoint": {
+    "functional": {
+      "sum": "A.a",
+      "over": "final"
+    },
+    "wrt": [
+      "u0",
+      "forcing:Met.F"
+    ]
+  }
+}
