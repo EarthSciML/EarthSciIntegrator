@@ -1,12 +1,14 @@
 """What a run returns, and its result file."""
 
+import json
 from collections.abc import Sequence
 from dataclasses import dataclass
 from os import PathLike
+from pathlib import Path
 
 import numpy as np
 
-from ..errors import UnsupportedError
+from ..errors import RunError
 from .tape import Tape
 
 
@@ -104,6 +106,20 @@ class ForwardRun:
 def write_result(run: ForwardRun, case: str, path: str | PathLike[str]) -> None:
     """Write a successful run as a result file (spec/toy-problems.md §3).
 
-    `case` is the conformance case's id. The producer is `"python"`.
+    `case` is the conformance case's id. The producer is `"python"`. Raises `RunError` for
+    a run that failed.
     """
-    raise UnsupportedError("writing a result file")
+    if not run.succeeded:
+        raise RunError(f"case {case!r} ended with {run.retcode}, so it has no result file")
+    result = {
+        "case": case,
+        "producer": "python",
+        "t": run.times.tolist(),
+        "u": run.states.tolist(),
+        "stats": {
+            "accepted": run.accepted,
+            "rejected": run.rejected,
+            "rhs_calls": run.rhs_calls,
+        },
+    }
+    Path(path).write_text(json.dumps(result, allow_nan=False) + "\n", encoding="utf-8")
