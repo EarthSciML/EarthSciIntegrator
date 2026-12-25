@@ -74,8 +74,11 @@ class MatrixLayout(Protocol):
     """
 
     @property
-    def structure(self) -> Literal["dense", "block_diagonal", "cell_block", "column"]:
-        """The structure's name in the specification."""
+    def structure(
+        self,
+    ) -> Literal["dense", "block_diagonal", "sparse_block", "cell_block", "column"]:
+        """The structure's name in the specification. `sparse_block` is this runtime's own
+        name for block-diagonal storage without the entries that are always zero."""
 
     @property
     def positions(self) -> np.ndarray:
@@ -91,6 +94,9 @@ class DenseLayout:
     """No structure: entry (row, column) of an array of N by N."""
 
     positions: np.ndarray
+    pattern: tuple[np.ndarray, np.ndarray] | None = None
+    """The rows and the columns of the entries that may be nonzero off the diagonal, if they
+    are known. A solver may then eliminate only those."""
     structure: Literal["dense"] = field(default="dense", init=False)
 
     @property
@@ -114,6 +120,29 @@ class BlockDiagonalLayout:
     @property
     def shape(self) -> tuple[int, int, int]:
         return (self.block_size, self.block_size, self.cells)
+
+
+@dataclass(frozen=True, eq=False)
+class SparseBlockLayout:
+    """The blocks of a `BlockDiagonalLayout` without the entries that are always zero.
+
+    The array is indexed (entry, cell). Every cell has the same entries, and each only once.
+    """
+
+    positions: np.ndarray
+    cells: int
+    rows: np.ndarray
+    columns: np.ndarray
+    """The place of each entry in the block."""
+    structure: Literal["sparse_block"] = field(default="sparse_block", init=False)
+
+    @property
+    def block_size(self) -> int:
+        return self.positions.size // self.cells
+
+    @property
+    def shape(self) -> tuple[int, int]:
+        return (self.rows.size, self.cells)
 
 
 class Operator(Protocol):
