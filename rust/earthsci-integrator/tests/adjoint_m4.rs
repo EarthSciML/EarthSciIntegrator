@@ -433,20 +433,14 @@ fn reseact_mini_parameter_gradient() {
         .unwrap_or_else(|e| panic!("forward: {e}"));
     let g = spec.gradient(&run, &p).unwrap();
     println!("J = {:.17e}, accepted {}", g.functional, run.accepted);
-    let named: serde_json::Map<String, Value> = spec
-        .problem
-        .param_names
-        .iter()
-        .zip(&g.p)
-        .map(|(n, v)| (n.clone(), Value::from(*v)))
-        .collect();
-    println!("p̄ = {}", Value::Object(named.clone()));
+    let doc = gradient_json(&spec, &g);
+    println!("p̄ = {}", doc["p"]);
     std::fs::write(
         work.join("reseact_mini.adjoint_params.gradient.json"),
-        serde_json::json!({"J": g.functional, "p": named, "u0": g.u0}).to_string(),
+        doc.to_string(),
     )
     .unwrap();
-    assert!(g.p.iter().all(|x| x.is_finite()));
+    assert_wrt_entries(&spec, &g);
     pass(
         check_fd(&spec, &run, &g, 1e-6, &[1e-4, 1e-5, 1e-6]),
         "reseact_mini fd",
@@ -552,7 +546,7 @@ fn rosenbrock_second_order_products() {
                 .zip(&g.p)
                 .collect::<Vec<_>>()
         );
-        assert!(g.p.iter().all(|x| x.is_finite()));
+        assert_wrt_entries(&spec, &g);
         pass(
             check_fd(&spec, &run, &g, 1e-6, &[1e-4, 1e-5, 1e-6]),
             &format!("{fixture}/{case} fd"),
@@ -572,9 +566,22 @@ fn gradient_json(spec: &RunSpec<f64>, g: &earthsci_integrator::adjoint::Gradient
         .param_names
         .iter()
         .zip(&g.p)
-        .map(|(n, v)| (n.clone(), Value::from(*v)))
+        .zip(&spec.wrt_p)
+        .filter(|(_, &w)| w)
+        .map(|((n, v), _)| (n.clone(), Value::from(*v)))
         .collect();
     serde_json::json!({"J": g.functional, "p": named, "u0": g.u0})
+}
+
+/// The entries of `wrt` are finite, every other entry is NaN
+/// (spec/adjoint.md §6.1).
+fn assert_wrt_entries(spec: &RunSpec<f64>, g: &earthsci_integrator::adjoint::Gradient) {
+    for ((n, &v), &w) in spec.problem.param_names.iter().zip(&g.p).zip(&spec.wrt_p) {
+        assert!(
+            if w { v.is_finite() } else { v.is_nan() },
+            "{n}: {v} (in wrt: {w})"
+        );
+    }
 }
 
 /// A gridded field (spec/adjoint.md §6.3, D279): reseact_mini with its NO
@@ -690,7 +697,7 @@ fn reseact_mini_emission_scale_field() {
         doc.to_string(),
     )
     .unwrap();
-    assert!(g.p.iter().all(|x| x.is_finite()));
+    assert_wrt_entries(&spec, &g);
     let total: f64 = field.iter().map(|&k| g.p[k]).sum();
     assert!(
         close(total, p[ke0] * g.p[ke0], 1e-10),
@@ -708,6 +715,36 @@ fn reseact_mini_emission_scale_field() {
     pass(
         check_replay(&spec, &run, &u0, &p),
         "reseact_mini field replay",
+    );
+
+    // The field held but not in wrt: its entries are NaN, as a scalar's
+    // outside wrt (spec/adjoint.md §6.1).
+    let lp = load_plan_with::<f64>(&dir, &data).unwrap_or_else(|e| panic!("load: {e}"));
+    let mut adj = rc["adjoint"].clone();
+    adj["wrt"] = serde_json::json!(["u0", "params:Mini.e0"]);
+    let rcrun = RunConfig::from_value(&serde_json::json!({
+        "esm_integrator": "0.1.0", "model": "model.esm",
+        "schedule": pj["schedule"], "step": pj["step"], "adjoint": adj,
+    }))
+    .unwrap();
+    let spec2 = RunSpec::<f64>::with_problem_and_tstops(
+        lp.problem,
+        &rcrun,
+        tspan,
+        None,
+        lp.timeline.refresh_times(),
+    )
+    .unwrap_or_else(|e| panic!("run spec: {e}"));
+    let run2 = spec2.forward(&u0, &p).unwrap();
+    let g2 = spec2.gradient(&run2, &p).unwrap();
+    assert_wrt_entries(&spec2, &g2);
+    assert!(field.iter().all(|&k| g2.p[k].is_nan()));
+    assert!(g2.p[kk0].is_nan());
+    assert!(
+        close(g2.p[ke0], g.p[ke0], 1e-12),
+        "{} {}",
+        g2.p[ke0],
+        g.p[ke0]
     );
 }
 
@@ -783,7 +820,8 @@ fn toy_gridded_field() {
     );
     pass(check_replay(&spec, &run, &u0, &p), "field_source replay");
 
-    // Forcing gradients stay refused; a field named exactly must be one.
+    // A forcing: entry must match a data-fed parameter the run reads (the
+    // model has none); a field named exactly must be one.
     let mut adj = rc["adjoint"].clone();
     adj["wrt"] = serde_json::json!(["u0", "forcing:Box.*"]);
     let rcf = RunConfig::from_value(&serde_json::json!({
@@ -794,7 +832,7 @@ fn toy_gridded_field() {
     let lp = load_plan_with::<f64>(&dir, &data).unwrap();
     assert!(matches!(
         RunSpec::<f64>::with_problem(lp.problem, &rcf, lp.tspan, None),
-        Err(earthsci_integrator::Error::Unimplemented(_))
+        Err(earthsci_integrator::Error::Config(e)) if e.contains("matches no data-fed parameter")
     ));
     let bad = DataOptions {
         fields: vec!["Box.k".into()],

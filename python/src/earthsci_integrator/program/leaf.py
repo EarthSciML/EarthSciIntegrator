@@ -366,16 +366,17 @@ def _with_given_steps(node: LeafNode, context: BuildContext, system: LeafSystem)
             if table is None:
                 stuck = end <= t
                 status = first_fault(status, stuck, code=ReturnCode.DtLessThanMin, **where)
-                records = append_step(
-                    records,
-                    StepRecords(
-                        leaf=jnp.int32(leaf_number),
-                        invocation=carry.invocations[leaf_number],
-                        t=t,
-                        h=h,
-                        rejected=jnp.int32(0),
-                    ),
-                )
+                if context.options.history:
+                    records = append_step(
+                        records,
+                        StepRecords(
+                            leaf=jnp.int32(leaf_number),
+                            invocation=carry.invocations[leaf_number],
+                            t=t,
+                            h=h,
+                            rejected=jnp.int32(0),
+                        ),
+                    )
             else:
                 slot = table.sample[row]
                 records = lax.cond(
@@ -502,7 +503,7 @@ def _with_chosen_steps(node: LeafNode, context: BuildContext, system: LeafSystem
 
     Each iteration of its loop is one step attempt, and accepting it is a selection. The
     leaf lands on the end of its interval and, when it is the whole schedule, on every stop
-    of the segment. It records each accepted step.
+    of the segment. With history enabled it records each accepted step.
     """
     control, domain = node.control, node.domain
     controller = Controller.of(control.controller, tableau(node.alg))
@@ -679,13 +680,6 @@ def _with_chosen_steps(node: LeafNode, context: BuildContext, system: LeafSystem
                 u = jnp.where(states_clipped, 0.0, u)
             u = jnp.where(accepted, u, lane.u)
 
-            row = StepRecords(
-                leaf=jnp.int32(leaf_number),
-                invocation=carry.invocations[leaf_number],
-                t=lane.t,
-                h=h,
-                rejected=lane.rejected_since,
-            )
             records = lane.records
             if states_clipped is not None and context.options.history:
                 records = lax.cond(
@@ -696,12 +690,20 @@ def _with_chosen_steps(node: LeafNode, context: BuildContext, system: LeafSystem
                     lambda records: records,
                     records,
                 )
-            records = lax.cond(
-                advances,
-                lambda records: append_step(records, row),
-                lambda records: records,
-                records,
-            )
+            if context.options.history:
+                row = StepRecords(
+                    leaf=jnp.int32(leaf_number),
+                    invocation=carry.invocations[leaf_number],
+                    t=lane.t,
+                    h=h,
+                    rejected=lane.rejected_since,
+                )
+                records = lax.cond(
+                    advances,
+                    lambda records: append_step(records, row),
+                    lambda records: records,
+                    records,
+                )
             if is_root:
                 slot = inputs.stop_sample[lane.next_stop]
                 records = lax.cond(

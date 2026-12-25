@@ -741,11 +741,8 @@ function entry_point_indices(op, pts, pos)
     by_row = resolve(op.by_row)
     ks = Int[]
     for r in keys(pos)
-        lo = searchsortedfirst(by_row, (r, 0))
-        while lo <= length(by_row) && by_row[lo][1] == r
-            k = by_row[lo][2]
+        for k in row_points(by_row, r)
             haskey(pos, pts[k][3]) && push!(ks, k)
-            lo += 1
         end
     end
     return sort!(ks)

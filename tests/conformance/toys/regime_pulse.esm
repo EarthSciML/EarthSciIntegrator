@@ -1,0 +1,22 @@
+{
+  "esm": "2.4.0",
+  "metadata": {
+    "name": "regime_pulse",
+    "description": "The clock s = 1 + t triggers a pulse 2e-10 wide at the first trial midpoint, shorter than the 5e-10 location margin. r integrates the held pulse."
+  },
+  "solver": {"time_span": {"start": 0, "end": 0.1}},
+  "models": {
+    "Box": {
+      "variables": {
+        "s": {"type": "unknown", "default": 1},
+        "r": {"type": "unknown", "default": 0},
+        "on": {"type": "unknown"}
+      },
+      "equations": [
+        {"lhs": "on", "rhs": {"op": "ifelse", "args": [{"op": "<", "args": [{"op": "abs", "args": [{"op": "-", "args": ["s", 1.025]}]}, 1e-10]}, 1, 0]}},
+        {"lhs": {"op": "D", "args": ["s"], "wrt": "t"}, "rhs": 1},
+        {"lhs": {"op": "D", "args": ["r"], "wrt": "t"}, "rhs": "on"}
+      ]
+    }
+  }
+}

@@ -8,6 +8,7 @@ import pytest
 
 from earthsci_integrator import run
 from earthsci_integrator.host import driver
+from earthsci_integrator.problem import Capacities
 from earthsci_integrator.program import subcycle
 from earthsci_integrator.schedule import SubcycleNode, SubcycleTolerance
 from interval_problem import CHOSEN, FROZEN, leaf_of
@@ -51,8 +52,13 @@ def test_nothing_moves_to_or_from_the_host_during_a_call(monkeypatch, whole):
 
 
 def test_a_run_without_a_history_ends_in_the_same_state(whole):
-    """Its program keeps fewer checkpoints and may round in its own way: 1e-13 relative."""
-    result = run(replace(SPEC, options=replace(SPEC.options, history=False)))
+    """Its program keeps fewer checkpoints and may round in its own way: 1e-13 relative.
+
+    It records no steps either, so a buffer for one is enough.
+    """
+    options = replace(SPEC.options, history=False, capacities=Capacities(accepted_steps=1))
+    result = run(replace(SPEC, options=options))
+    assert result.compilations == 1
     assert result.tape is None and len(result.checkpoints) == 2
     np.testing.assert_allclose(result.states, whole.states, rtol=1e-13)
     assert (result.accepted, result.rejected) == (whole.accepted, whole.rejected)
