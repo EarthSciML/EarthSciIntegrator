@@ -166,6 +166,7 @@ def build_map(node: MapNode, context: BuildContext) -> NodeFunction:
     writes, param_writes = as_index(operator.writes), as_index(operator.param_writes)
     bind = bind_parameters(node, context)
     node_number = context.node_numbers[node.id]
+    number = context.map_numbers.get(node.id)
     decides = list(context.decisions).index(node.id) if node.id in context.decisions else None
 
     def advance(
@@ -179,6 +180,14 @@ def build_map(node: MapNode, context: BuildContext) -> NodeFunction:
             interval.dt,
             inputs.forcing.current,
         )
+        if number is not None:
+            place = context.map_cursors + number, 0
+            kept = carry.records.kept
+            assert kept is not None  # such a replay has it
+            kept = kept.with_state(number, carry.cursors[place], carry.u)
+            carry = carry._replace(
+                cursors=carry.cursors.at[place].add(1), records=carry.records._replace(kept=kept)
+            )
         status = first_document_fault(
             carry.status,
             result.fault,

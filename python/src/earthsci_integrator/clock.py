@@ -430,7 +430,7 @@ def _leaf_steps(
 
 
 @lru_cache(maxsize=1)
-def _table_sizes(clock: RunClock, capacity: int) -> tuple[tuple[tuple[int, int, int], ...], int]:
+def table_sizes(clock: RunClock, capacity: int) -> tuple[tuple[tuple[int, int, int], ...], int]:
     """Return the most entries that any `capacity` macro steps in a row need.
 
     They are the invocations, the steps and the clipping steps of each table, and the number
@@ -476,7 +476,7 @@ def segment_inputs(
     if not (0 < count <= capacity and 0 <= first <= clock.macro.count - count):
         raise ValueError(f"{count} macro steps from number {first}, at most {capacity}")
     last = first + count
-    table_sizes, stop_size = _table_sizes(clock, capacity)
+    sizes_of_tables, stop_size = table_sizes(clock, capacity)
     bounds = clock.macro.bounds
     in_segment = (clock.stops > bounds[first]) & (clock.stops <= bounds[last])
     stops = clock.stops[in_segment]
@@ -504,7 +504,7 @@ def segment_inputs(
         macro_t1=_padded(bounds[first + 1 : last + 1], capacity, bounds[last]),
         tables=tuple(
             table(leaf, *sizes)
-            for leaf, sizes in zip((*clock.leaves, *clock.subcycles), table_sizes, strict=True)
+            for leaf, sizes in zip((*clock.leaves, *clock.subcycles), sizes_of_tables, strict=True)
         ),
         fires=_padded(clock.fires[first:last], capacity, False, bool),
         stops=_padded(stops, stop_size + 1, bounds[last]),
