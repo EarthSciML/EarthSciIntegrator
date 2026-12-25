@@ -78,18 +78,25 @@ def substep_bounds(xp: ModuleType, t0: Time, t1: Time, n: int, i: int | Time) ->
     The last substep ends at `t1` exactly.
     """
     size = (t1 - t0) / n
-    return t0 + i * size, xp.where(i == n - 1, t1, t0 + (i + 1) * size)
+    return t0 + _unfused(xp, i * size), xp.where(i == n - 1, t1, t0 + _unfused(xp, (i + 1) * size))
 
 
 def fires_in(xp: ModuleType, period: float, phase: float, t0: Time, t1: Time) -> Time:
     """Return whether a time `phase + k * period`, with `k >= 0`, lies in [t0, t1)."""
     # The division can be off by one, so the times around the one it gives are tried too.
     k = xp.maximum(xp.floor((t0 - phase) / period) + xp.arange(-1, 3), 0.0)
-    since = k * period
-    # The choice changes nothing, but it keeps a compiler from fusing the product and the sum
-    # into one rounding, which would move some firings by one unit in the last place.
-    times = phase + xp.where(xp.isfinite(since), since, xp.inf)
+    times = phase + _unfused(xp, k * period)
     return xp.any((times >= t0) & (times < t1))
+
+
+def _unfused(xp: ModuleType, product: Time) -> Time:
+    """Return `product`, or infinity if it is not finite.
+
+    The choice changes nothing, but it keeps a compiler from fusing a product and the sum it is
+    a term of into one rounding, which would move some times by one unit in the last place. The
+    host and the program compute these times each for itself, and must agree on them.
+    """
+    return xp.where(xp.isfinite(product), product, xp.inf)
 
 
 def macro_bound(xp: ModuleType, t0: Time, dt: Time, k: int | Time) -> Time:

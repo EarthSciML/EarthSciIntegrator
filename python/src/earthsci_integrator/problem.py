@@ -9,7 +9,13 @@ import jax
 import numpy as np
 
 from .errors import ConfigError
-from .operators.interface import HandedObserveds, KeptObserveds, MapOperator, Operator
+from .operators.interface import (
+    HandedObserveds,
+    KeptObserveds,
+    MapOperator,
+    Operator,
+    StepLimitValue,
+)
 from .schedule import RunConfig
 
 
@@ -79,6 +85,8 @@ class Problem:
     tspan: tuple[float, float]
     operators: Mapping[str, Operator]
     maps: Mapping[str, MapOperator] = field(default_factory=dict)
+    limits: Mapping[str, StepLimitValue] = field(default_factory=dict)
+    """The step limits that `limits` entries name, by observed or by the entry's own name."""
     invariants: tuple[np.ndarray, ...] = ()
     """Weight vectors whose dot products with the state a run conserves."""
     documents: tuple[str, ...] = ()
@@ -121,6 +129,9 @@ class Capacities:
     """Macro steps one program call can take."""
     accepted_steps: int | None = None
     """Step records one program call can keep."""
+    intervals: int | None = None
+    """Records of macro steps and substeps, those that limits or a tolerance choose, that one
+    program call can keep."""
     recoveries: int | None = None
     """Records of recovered solves one program call can keep."""
     checkpoints: int | None = None

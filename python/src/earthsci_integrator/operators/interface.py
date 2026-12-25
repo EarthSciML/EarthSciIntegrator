@@ -505,6 +505,13 @@ class AdjointOperator(Operator, Protocol):
         """Return the gradient of the same product with respect to the parameters."""
 
 
+class StepLimitValue(Protocol):
+    """A step limit whose value depends on the state (spec/run-config.md §3.4)."""
+
+    def value(self, u: jax.Array, p: jax.Array, t: jax.Array, forcing: Forcing) -> Evaluation:
+        """Return the largest admissible step in seconds, an array of one element."""
+
+
 class MapOperator(Protocol):
     """A map operator: new values for states and parameters."""
 
