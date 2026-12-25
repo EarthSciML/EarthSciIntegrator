@@ -42,7 +42,11 @@ struct ToyProblem
     # `HandedRuntime` (handed_runtime.jl) once the schedule is built, or
     # their entries and documents before; `nothing` for a problem without.
     handed::Any
+    # A plan's initial-condition products (spec/plan.md §6.15, D287): its
+    # `InitialProducts` (initial_condition.jl), or `nothing`.
+    initial::Any
 end
+ToyProblem(args::Vararg{Any, 17}) = ToyProblem(args..., nothing)
 const _NoDims = Dict{String, Vector{Pair{String, Int}}}
 ToyProblem(args::Vararg{Any, 12}) = ToyProblem(args..., Dict{String, Any}(), Dict{String, Any}(), Dict{String, Any}(), _NoDims())
 ToyProblem(args::Vararg{Any, 13}) = ToyProblem(args..., Dict{String, Any}(), Dict{String, Any}(), _NoDims())

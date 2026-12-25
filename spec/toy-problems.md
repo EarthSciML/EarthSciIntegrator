@@ -271,6 +271,7 @@ The values in this example are illustrative:
 - `producer` is `julia`, `rust`, or `reference` (a high-accuracy OrdinaryDiffEq solve, for cases without an exact solution).
 - `t` is $t_0$ followed by the case's output times: the times of the case's `saveat` list that lie in $(t_0, t_f]$, in increasing order and each once, or $t_f$ alone when the case has no `saveat`. A listed $t_0$ is not repeated, a listed time outside $[t_0, t_f]$ is dropped, and $t_f$ is not added to a list that omits it; so `saveat` `[0, 1, 2]` with `tspan` `[0, 2]` gives `t` = `[0, 1, 2]`. `u` holds the full state at each of them, in the layout of §1. Numbers are written in shortest round-trip form.
 - `functional` and `gradient` are present for gradient cases only.
+- `gradient.u0` is present when `wrt` has `u0`, and `gradient.p` holds the entries of the parameters `wrt` matches, in parameter order, when there are any (spec/adjoint.md §6.1: the others are NaN, which JSON cannot hold).
 - `stats.accepted` and `stats.rejected` sum over all leaves and macro steps.
 
 Result files under `tests/conformance/m1/reference/` are checked in. They are produced by a Julia script with OrdinaryDiffEq (`Rodas5P` for stiff and `Vern9` for non-stiff problems, `reltol = abstol = 1e-13`); for `advection_reaction` the reference integrates the unsplit sum of both operators, so `order` checks measure the splitting error. The script and the files arrive with the Julia M1 implementation. Julia and Rust results are produced by CI and compared there, not checked in.
