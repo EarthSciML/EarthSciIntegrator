@@ -42,8 +42,15 @@ mutable struct ForcingRuntime
     order::Vector{Int}
     lock::ReentrantLock
     report::Vector{Tuple{Float64, String}}   # what was read: (model time sampled at, parameter)
+    # Each name's declared dimensions and units (spec/run-config.md §7.2's
+    # forcing gradient stores), and the reverse pass's forcing accumulators
+    # (`ForcingAdjoint`, D286) while one takes a forcing gradient.
+    meta::Dict{String, Tuple{Vector{String}, String}}
+    adjoint::Any
 end
 
+ForcingRuntime(names, shapes, providers, discrete, records, epochs, const_bufs, cache, intervals, order, lock, report) =
+    ForcingRuntime(names, shapes, providers, discrete, records, epochs, const_bufs, cache, intervals, order, lock, report, Dict{String, Tuple{Vector{String}, String}}(), nothing)
 ForcingRuntime(names, shapes, providers, discrete, records, epochs, const_bufs, cache, order, lock, report) =
     ForcingRuntime(names, shapes, providers, discrete, records, epochs, const_bufs, cache, Dict{String, ProviderInterval}(), order, lock, report)
 
@@ -193,6 +200,9 @@ EarthSciAST.provider_is_const(p::ShiftedProvider) = EarthSciAST.provider_is_cons
 EarthSciAST.provider_supports_selection(p::ShiftedProvider) = EarthSciAST.provider_supports_selection(p.inner)
 EarthSciAST.provider_gate_spec(p::ShiftedProvider) = EarthSciAST.provider_gate_spec(p.inner)
 EarthSciAST.provider_extent_metaparameter(p::ShiftedProvider) = EarthSciAST.provider_extent_metaparameter(p.inner)
+# The anchors of a sample's records (spec/operator-interface.md §8.4.6).
+EarthSciAST.provider_sample_times(p::ShiftedProvider, t::Real) =
+    Float64[τ + p.shift for τ in EarthSciAST.provider_sample_times(p.inner, t - p.shift)]
 EarthSciAST.provider_sample(p::ShiftedProvider, t::Real; selection = nothing) = selection === nothing ?
     EarthSciAST.provider_sample(p.inner, t - p.shift) :
     EarthSciAST.provider_sample(p.inner, t - p.shift; selection)
@@ -311,6 +321,11 @@ function forcing_runtime(
         sort(readers), Dict(n => shapes[n] for n in readers), providers, discrete, records, epochs,
         Dict{String, Vector{Float64}}(), Dict{Int, Dict{String, Vector{Float64}}}(), intervals, Int[], ReentrantLock(), Tuple{Float64, String}[]
     )
+    for n in readers
+        v = get(flat.parameters, n, nothing)
+        u = v === nothing || v.units === nothing ? "" : String(v.units)
+        F.meta[n] = (String[String(x) for x in pf[n]["shape"]], u)
+    end
     for n in readers
         n in discrete || (F.const_bufs[n] = sample_buffer(F, n, t0))
     end

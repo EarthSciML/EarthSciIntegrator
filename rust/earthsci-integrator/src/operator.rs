@@ -241,6 +241,28 @@ impl Call {
 /// A pair `(μ_i, w_i)` of the second-order calls.
 pub type MuPair<'a, T> = (&'a [T], &'a [T]);
 
+/// Which forcing product a forcing cotangent comes from (spec/plan.md §6.6,
+/// D286): the first-order one (`vjp_forcing`, one input `w`), the
+/// second-order one (`hess_forcing`, the stage pairs), or the time
+/// derivative's (`ft_vjp_forcing`, one input `ν`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForcingKind {
+    Vjp,
+    Hess,
+    Ft,
+}
+
+impl ForcingKind {
+    /// The plan's document kind.
+    pub fn document(self) -> &'static str {
+        match self {
+            ForcingKind::Vjp => "vjp_forcing",
+            ForcingKind::Hess => "hess_forcing",
+            ForcingKind::Ft => "ft_vjp_forcing",
+        }
+    }
+}
+
 /// An additive term operator `f_k(u, p, t)` (§1, §3).
 ///
 /// `rhs`, `jvp_u` and `vjp_u` are required. The others have default bodies
@@ -629,6 +651,20 @@ pub trait Operator<T: Scalar>: Send + Sync {
     /// `out += ∇_p (νᵀ ∂f_k/∂t)`.
     fn ft_vjp_p(&self, out: &mut [f64], u: &[T], p: &[f64], t: f64, nu: &[T]) {
         unimplemented!("{}: ft_vjp_p", self.name())
+    }
+    /// Whether a forcing gradient is being taken (D286) that this operator
+    /// may add to: one of the parameter-product calls is then followed by
+    /// [`forcing_cotangent`](Operator::forcing_cotangent).
+    fn forcing_active(&self) -> bool {
+        false
+    }
+    /// Adds the operator's cotangents with respect to the data-fed
+    /// parameters of the forcing gradient being taken, from its `kind`
+    /// product at `u` (the model state): `x` is `[w]` for
+    /// [`ForcingKind::Vjp`], `[ν]` for [`ForcingKind::Ft`] and the stage
+    /// pairs `[μ_1, w_1, μ_2, w_2, …]` for [`ForcingKind::Hess`].
+    fn forcing_cotangent(&self, kind: ForcingKind, u: &[T], p: &[f64], t: f64, x: &[&[T]]) {
+        let _ = (kind, u, p, t, x);
     }
 }
 

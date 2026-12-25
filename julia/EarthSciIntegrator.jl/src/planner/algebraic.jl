@@ -1540,6 +1540,235 @@ function parameter_product(src; parameters = nothing)
 end
 
 """
+The data-fed parameters a `forcing:` entry of `adjoint.wrt` matches (§6.6,
+§7.6, D286), in code-point order: the used ones, those of the plan's
+`forcing`.
+"""
+function wrt_forcing_list(ctx)
+    haskey(ctx.config, "adjoint") || return String[]
+    fed = used_forcing(ctx.model)
+    out = Set{String}()
+    for w in ctx.config["adjoint"]["wrt"]
+        startswith(String(w), "forcing:") || continue
+        pat = String(w)[(length("forcing:") + 1):end]
+        union!(out, [p for p in fed if glob_match(pat, p)])
+    end
+    return sort!(collect(out))
+end
+
+"""
+    check_forcing_readers(ctx, forcing)
+
+spec/plan.md §7.6, spec/run-config.md §8 rule 11 (D286): refuses a data-fed
+parameter of `forcing` (a `forcing:` entry's match) that a reader without a
+forcing product reads, as the author's schedule or equations call for it:
+an algebraic operator's residual (a `solve` node's), or an
+operator's held-values document (held inputs of the author's splitting,
+§5.4.1). The optimization passes that move a reader into another document
+(kept, handed) do not run with `adjoint`, so they never decide this. The
+pointer is the first `wrt` entry that matches the parameter.
+"""
+function check_forcing_readers(ctx, forcing)
+    isempty(forcing) && return nothing
+    m = ctx.model
+    readers = Tuple{String, String}[]
+    for name in sort!(collect(keys(ctx.ops)))
+        op = ctx.ops[name]
+        is_algebraic(op) || continue
+        for f in forcing_among(m, op.reads)
+            f in forcing && push!(readers, (f, "the residual of algebraic operator $name"))
+        end
+    end
+    for name in sort!(collect(keys(ctx.held)))
+        reads = Set(observed_closure(m, ctx.held[name]))
+        for f in forcing
+            f in reads && push!(readers, (f, "the held inputs of operator $name"))
+        end
+    end
+    isempty(readers) && return nothing
+    param, reader = minimum(readers)
+    ws = ctx.config["adjoint"]["wrt"]
+    i = findfirst(w -> startswith(String(w), "forcing:") && glob_match(String(w)[(length("forcing:") + 1):end], param), ws)
+    at = i === nothing ? "/adjoint/wrt" : jptr("/adjoint/wrt", i - 1)
+    return refuse(
+        "unsupported_forcing_adjoint", at,
+        "$param is read by $reader, which has no forcing product: its gradient is not implemented (spec/adjoint.md §6.3)"
+    )
+end
+
+const INITIAL_DOCUMENT = "derived/initial-condition.rhs.esm"
+const INITIAL_VJP_DOCUMENT = "derived/initial-condition.vjp.esm"
+const INITIAL_VJP_FORCING_DOCUMENT = "derived/initial-condition.vjp_forcing.esm"
+
+"""
+    initial_document(m, rhs) -> Dict
+
+§6.15 (D287): the initial-condition document of the right-hand-side document
+`rhs`, the same document with each state's equation `D(x)` set to its `ic`
+expression, or to its zero right-hand side when it has none, and no `ic`
+equations. Evaluated at ``t_0``, its right-hand side is the initial state the
+`ic` equations give, so its products with respect to the parameters and the
+data-fed parameters are those of the initial state.
+
+The data-fed parameters the `ic` equations read are declared with their
+`data` rule, with their sources' stubs (§6.3), even when no term of the
+operator reads them: the document reads them, as the initial state does.
+"""
+function initial_document(m::PlanModel, rhs::AbstractDict)
+    doc = deepcopy(rhs)
+    for model in values(doc["models"])
+        _initial_model!(m, model)
+    end
+    fed = sort!(String[n for n in ic_read_names(m.flat) if haskey(m.forcing, n)])
+    for n in fed
+        vars = component_model!(doc["models"], component_of(n))["variables"]
+        haskey(vars, last_segment(n)) ||
+            error("the initial-condition document: no declaration of $n, which an ic equation reads")
+        vars[last_segment(n)]["update"] = forcing_update(m, n)
+    end
+    stubs = forcing_stubs(m, fed)
+    if stubs !== nothing
+        sources = get!(doc, "data_sources", Dict{String, Any}())
+        for (k, v) in stubs
+            haskey(sources, k) || (sources[k] = v)
+        end
+    end
+    return doc
+end
+
+_lhs_op(e) = (l = e["lhs"]; l isa AbstractDict ? get(l, "op", nothing) : nothing)
+
+function _initial_model!(m::PlanModel, model)
+    eqs = get(model, "equations", nothing)
+    if eqs !== nothing
+        ics = Dict{String, Any}()
+        for e in eqs
+            _lhs_op(e) == "ic" || continue
+            x = e["lhs"]["args"][1]
+            x isa AbstractString || error("the initial-condition document: an ic equation of an element ($(e["lhs"]))")
+            ics[String(x)] = e["rhs"]
+        end
+        filter!(e -> _lhs_op(e) != "ic", eqs)
+        for e in eqs
+            _lhs_op(e) == "D" || continue
+            x = String(e["lhs"]["args"][1])
+            e["rhs"] = haskey(ics, x) ? ics[x] : zero_rhs(m, x)
+        end
+    end
+    for s in values(get(model, "subsystems", Dict{String, Any}()))
+        _initial_model!(m, s)
+    end
+    return model
+end
+
+"""
+    initial_condition!(b, ctx, derived, wrt_params, wrt_forcing)
+
+§6.15 (D287): when an `ic` equation reads (through observeds, as D280
+follows build-time reads) a parameter, field or data-fed parameter of
+`adjoint.wrt`, the initial-condition document, built from the first
+right-hand-side operator's document, and its `vjp` products on the
+parameters axis (the parameters and fields it reads) and on the forcing axis
+(the data-fed parameters it reads), with the plan's `initial_condition`
+entry. A plan whose `ic` equations read nothing of `wrt` gets none. An `ic`
+equation that reads a state whose own `ic` equation reads something of `wrt`
+is refused (`unsupported_ic_adjoint`).
+"""
+function initial_condition!(b, ctx, derived, wrt_params, wrt_forcing)
+    m = ctx.model
+    ic_all = ic_read_names(m.flat)
+    params = String[p for p in wrt_params if p in ic_all]
+    forcing = String[f for f in wrt_forcing if f in ic_all]
+    isempty(params) && isempty(forcing) && return nothing
+    wanted = vcat(params, forcing)
+    per = Dict{String, Set{String}}(String(x) => reads_from(m.flat, ASTExpr[e]) for (x, e) in m.flat.field_ics)
+    for x in sort!(collect(keys(per))), y in sort!(collect(per[x]))
+        (y == x || !haskey(per, y)) && continue
+        i = findfirst(in(per[y]), wanted)
+        i === nothing && continue
+        refuse(
+            "unsupported_ic_adjoint", "/adjoint/wrt",
+            "$(wanted[i]) is read by the ic equation of $y, whose initial value the ic equation of $x reads: the gradient through the initial condition is not implemented for it (spec/adjoint.md §6.2)"
+        )
+    end
+    # The first right-hand-side operator's document, or, with none, the
+    # right-hand-side document of no terms (as the state document, §6.11).
+    names = sort!(collect(keys(ctx.ops)))
+    k = findfirst(o -> !is_algebraic(ctx.ops[o]), names)
+    name = k === nothing ? "state" : names[k]
+    rhs = k === nothing ? rhs_document(m, "state", Term[]) : artifacts!(b, ctx, ctx.ops[name]).rhs.doc
+    src = DerivedDocument(initial_document(m, rhs))
+    failed(w, e) = refuse(
+        "unsupported_ic_adjoint", "/adjoint/wrt",
+        "$w is read by an ic equation, whose product could not be built from operator $name's document: " * sprint(showerror, e)
+    )
+    sha(d) = bytes2hex(sha256(Vector{UInt8}(d.bytes)))
+    ios = Dict{String, Any}()
+    if !isempty(params)
+        d, io = try
+            parameter_product(src; parameters = params)
+        catch e
+            e isa PlannerRefusal && rethrow()
+            failed(params[1], e)
+        end
+        b.observed_docs[INITIAL_VJP_DOCUMENT] = d
+        derived[INITIAL_VJP_DOCUMENT] = Dict{String, Any}("kind" => "initial_vjp", "sha256" => sha(d))
+        ios["vjp"] = io
+    end
+    if !isempty(forcing)
+        doc, io = try
+            EarthSciASTDiff.vjp_document(diff_flat(src.flat); wrt = :forcing, forcing, data_sources = src.file.data_sources)
+        catch e
+            e isa PlannerRefusal && rethrow()
+            failed(forcing[1], e)
+        end
+        drop_ic!(doc["models"])
+        default_states!(doc["models"])
+        boxes = box_outputs!(doc, [String(k) => String(v) for (k, v) in io.vjp])
+        d = DerivedDocument(doc)
+        b.observed_docs[INITIAL_VJP_FORCING_DOCUMENT] = d
+        derived[INITIAL_VJP_FORCING_DOCUMENT] = Dict{String, Any}("kind" => "initial_vjp_forcing", "sha256" => sha(d))
+        ios["vjp_forcing"] = Dict{String, Any}(
+            "lam" => Dict{String, Any}(String(k) => String(v) for (k, v) in io.lam),
+            "vjp" => Dict{String, Any}(String(k) => String(v) for (k, v) in io.vjp),
+            "boxes" => boxes,
+        )
+    end
+    b.observed_docs[INITIAL_DOCUMENT] = src
+    derived[INITIAL_DOCUMENT] = Dict{String, Any}("kind" => "initial", "sha256" => sha(src))
+    b.initial_condition = ios
+    return nothing
+end
+
+"""
+    forcing_products!(b, ctx, op, forcing)
+
+§6.6 (D286): a right-hand-side operator's `vjp_forcing` document, the `vjp`
+product on EarthSciASTDiff's forcing axis of its right-hand-side document,
+the axis the matched data-fed parameters `forcing` (code-point order) it
+reads, added to its products.
+"""
+function forcing_products!(b, ctx, op, forcing)
+    (is_algebraic(op) || isempty(forcing)) && return nothing
+    docs, ios = haskey(b.products, op.name) ? b.products[op.name] : (Tuple{String, Any}[], Dict{String, Any}())
+    any(d -> first(d) == "vjp_forcing", docs) && return nothing
+    src = artifacts!(b, ctx, op).rhs
+    doc, io = EarthSciASTDiff.vjp_document(diff_flat(src.flat); wrt = :forcing, forcing, data_sources = src.file.data_sources)
+    drop_ic!(doc["models"])
+    default_states!(doc["models"])
+    # §6.6 (D286): each forcing output over its box.
+    boxes = box_outputs!(doc, [String(k) => String(v) for (k, v) in io.vjp])
+    push!(docs, ("vjp_forcing", DerivedDocument(doc)))
+    ios["vjp_forcing"] = Dict{String, Any}(
+        "lam" => Dict{String, Any}(String(k) => String(v) for (k, v) in io.lam),
+        "vjp" => Dict{String, Any}(String(k) => String(v) for (k, v) in io.vjp),
+        "boxes" => boxes,
+    )
+    b.products[op.name] = (docs, ios)
+    return nothing
+end
+
+"""
 Whether the run config's `adjoint.wrt` names a parameter: an entry with the
 prefix `params:` or `fields:` (§6.6, M4).
 """
@@ -1550,8 +1779,8 @@ wrt_names_parameters(config) = haskey(config, "adjoint") &&
     second_order_documents!(b, ctx, op, stages, timed, wrt_params)
 
 The second-order products of a right-hand-side operator that a Rosenbrock
-leaf advances, when the run config has `adjoint` (§6.6, M4; spec/adjoint.md
-§4.2): EarthSciASTDiff's `hvp` product documents (esm-jacobian-spec §9.4) of
+leaf or a linearized implicit step advances, when the run config has
+`adjoint` (§6.6, M4; spec/adjoint.md §4.2, §4.5): EarthSciASTDiff's `hvp` product documents (esm-jacobian-spec §9.4) of
 its right-hand-side document, added to its parameter products:
 - `hess_u`, pair `["states", "states"]` with `stages` stage pairs, unless the
   operator is linear in u (its `hess_u` is zero);
@@ -1563,7 +1792,7 @@ its right-hand-side document, added to its parameter products:
 Each entry's io: `mu` and `w`, one object per stage pair (each state, or `t`,
 to its input), and `hvp`, each column of the second axis to its output.
 """
-function second_order_documents!(b, ctx, op, stages::Int, timed::Bool, wrt_params)
+function second_order_documents!(b, ctx, op, stages::Int, timed::Bool, wrt_params, forcing = String[])
     haskey(ctx.config, "adjoint") || return nothing
     docs, ios = haskey(b.products, op.name) ? b.products[op.name] : (Tuple{String, Any}[], Dict{String, Any}())
     src = artifacts!(b, ctx, op).rhs
@@ -1571,9 +1800,11 @@ function second_order_documents!(b, ctx, op, stages::Int, timed::Bool, wrt_param
     want = Tuple{String, Tuple{Symbol, Symbol}, Int}[]
     op.structure["linear_in_u"] || push!(want, ("hess_u", (:states, :states), stages))
     wp && push!(want, ("hess_p", (:states, :parameters), stages))
+    isempty(forcing) || push!(want, ("hess_forcing", (:states, :forcing), stages))
     if timed
         push!(want, ("ft_vjp_u", (:time, :states), 1))
         wp && push!(want, ("ft_vjp_p", (:time, :parameters), 1))
+        isempty(forcing) || push!(want, ("ft_vjp_forcing", (:time, :forcing), 1))
     end
     sd(x) = Dict{String, Any}(String(k) => String(v) for (k, v) in x)
     for (kind, wrt, n) in want
@@ -1581,7 +1812,8 @@ function second_order_documents!(b, ctx, op, stages::Int, timed::Bool, wrt_param
         doc, io = try
             EarthSciASTDiff.hvp_document(
                 diff_flat(src.flat); stages = n, wrt, data_sources = src.file.data_sources,
-                parameters = wrt[2] === :parameters ? wrt_params : nothing
+                parameters = wrt[2] === :parameters ? wrt_params : nothing,
+                forcing = wrt[2] === :forcing ? forcing : nothing
             )
         catch e
             e isa PlannerRefusal && rethrow()
@@ -1589,8 +1821,10 @@ function second_order_documents!(b, ctx, op, stages::Int, timed::Bool, wrt_param
         end
         drop_ic!(doc["models"])
         default_states!(doc["models"])
+        boxes = wrt[2] === :forcing ? box_outputs!(doc, [String(k) => String(v) for (k, v) in io.hvp]) : nothing
         push!(docs, (kind, DerivedDocument(doc)))
         ios[kind] = Dict{String, Any}("mu" => Any[sd(m) for m in io.mu], "w" => Any[sd(w) for w in io.w], "hvp" => sd(io.hvp))
+        boxes === nothing || (ios[kind]["boxes"] = boxes)
     end
     isempty(docs) || (b.products[op.name] = (docs, ios))
     return nothing

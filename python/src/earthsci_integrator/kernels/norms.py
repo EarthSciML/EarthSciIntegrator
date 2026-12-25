@@ -46,4 +46,4 @@ def error_norm(
     size = jnp.maximum(jnp.abs(u), jnp.abs(u_new))
     norm = rms_norm(error / (tolerances.abstol + tolerances.reltol * size), tolerances.counted)
     finite = jnp.isfinite(error) & jnp.isfinite(u_new)
-    return jnp.where(jnp.any(tolerances.watched & ~finite), jnp.nan, norm)
+    return jnp.where(jnp.any((tolerances.counted | tolerances.watched) & ~finite), jnp.nan, norm)
