@@ -8,6 +8,7 @@ import pytest
 
 from earthsci_integrator import run
 from earthsci_integrator.host import driver
+from earthsci_integrator.program import subcycle
 from earthsci_integrator.schedule import SubcycleNode, SubcycleTolerance
 from interval_problem import CHOSEN, FROZEN, leaf_of
 from test_chosen_intervals import COURANT, LIMITED, RELAX, every, sequence, spec_with
@@ -62,3 +63,13 @@ def test_the_same_program_repeats_the_run_bit_for_bit(whole):
     result = run(SPEC)
     assert result.tape == whole.tape
     np.testing.assert_array_equal(result.states, whole.states)
+
+
+@pytest.mark.parametrize("node", NODE.children[:2], ids=lambda node: node.id)
+@pytest.mark.parametrize("most", [1, 3])
+def test_an_invocation_with_too_many_substeps_ends_the_run(node, most, monkeypatch):
+    """The state is that before the macro step, never that of the substeps so far."""
+    monkeypatch.setattr(subcycle, "MOST_SUBSTEPS", most)
+    result = run(spec_with(sequence(node), dt=0.5, outputs=[0.5]))
+    assert (result.retcode, result.failure.node) == ("MaxIters", node.id)
+    np.testing.assert_array_equal(result.final_state, SPEC.problem.u0)

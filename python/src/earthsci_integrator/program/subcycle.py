@@ -185,7 +185,8 @@ def _with_doubled_substeps(
             made = doubling.accepted_pair(
                 carry, size, local, passed, t, most, interval, inputs, MOST_SUBSTEPS - taken
             )
-            return Substeps(made.carry, made.end, taken + made.trials, made.proposal)
+            reached = jnp.where(made.accepted, made.end, t)
+            return Substeps(made.carry, reached, taken + made.trials, made.proposal)
 
         start = Substeps(carry, interval.t0, jnp.int32(0), jnp.float64(jnp.nan))
         return run_substeps(pair, start, interval.t1, limits), local
