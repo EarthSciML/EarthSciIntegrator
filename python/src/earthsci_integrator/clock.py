@@ -408,7 +408,8 @@ def segment_inputs(
     last = first + count
     leaf_sizes, stop_size = _table_sizes(clock, capacity)
     bounds = clock.macro.bounds
-    stops = clock.stops[(clock.stops > bounds[first]) & (clock.stops <= bounds[last])]
+    start, end = np.searchsorted(clock.stops, bounds[[first, last]], side="right")
+    stops = clock.stops[start:end]
 
     def table(leaf: LeafSteps, invocations: int, rows: int) -> StepTable:
         calls, steps = leaf.within(first, last)
@@ -416,7 +417,7 @@ def segment_inputs(
         return StepTable(
             steps=_padded(leaf.steps[calls], invocations + 1, 0, np.int32),
             t=_padded(leaf.t[steps], rows + 1, bounds[last]),
-            h=_padded(np.where(leaf.computed, leaf.h, 0.0)[steps], rows + 1, 0.0),
+            h=_padded(np.where(leaf.computed[steps], leaf.h[steps], 0.0), rows + 1, 0.0),
             stage_t=_padded(leaf.stage_t[steps], rows + 1, bounds[last]),
             sample=_padded(np.where(sampled, np.cumsum(sampled) - 1, -1), rows + 1, -1, np.int32),
         )

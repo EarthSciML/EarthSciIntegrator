@@ -155,8 +155,8 @@ def _invariant(case: Case, result: ResultFile, rtol: float) -> CheckResult:
     problem = toy_problem(case.run_config["model"])
     if not problem.invariants:
         raise ValueError(f"case {case.id!r}: {problem.name} has no invariants")
-    values = result.u @ np.array(problem.invariants).T
-    start = problem.u0 @ np.array(problem.invariants).T
+    values = problem.invariant_values(result.u)
+    start = problem.invariant_values(problem.u0)
     drift = float(np.max(np.abs(values - start) / np.abs(start)))
     return _within(case, "invariant", drift, rtol, "largest relative drift")
 
