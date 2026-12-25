@@ -1,0 +1,28 @@
+{
+  "esm": "2.4.0",
+  "metadata": {
+    "name": "regime_used_up",
+    "description": "An amount s that is used up at the threshold 0.01 and then barely moves, while the flag late, which has no switching function, switches soon after."
+  },
+  "solver": {"time_span": {"start": 0, "end": 0.1}},
+  "models": {
+    "Box": {
+      "variables": {
+        "s": {"type": "unknown", "default": 0.012},
+        "z": {"type": "unknown", "default": 0},
+        "q": {"type": "unknown", "default": 0.94},
+        "r": {"type": "unknown", "default": 0},
+        "on": {"type": "unknown"},
+        "late": {"type": "unknown"}
+      },
+      "equations": [
+        {"lhs": "on", "rhs": {"op": "ifelse", "args": [{"op": ">", "args": ["s", 0.01]}, 1, 0]}},
+        {"lhs": "late", "rhs": {"op": "ifelse", "args": [{"op": "==", "args": [{"op": "floor", "args": ["q"]}, 0]}, 0, 1]}},
+        {"lhs": {"op": "D", "args": ["s"], "wrt": "t"}, "rhs": {"op": "ifelse", "args": [{"op": ">", "args": ["on", 0.5]}, -0.1, {"op": "*", "args": [0.01, {"op": "-", "args": [1e-5, "z"]}]}]}},
+        {"lhs": {"op": "D", "args": ["z"], "wrt": "t"}, "rhs": {"op": "-", "args": [1, "on"]}},
+        {"lhs": {"op": "D", "args": ["q"], "wrt": "t"}, "rhs": 1},
+        {"lhs": {"op": "D", "args": ["r"], "wrt": "t"}, "rhs": "late"}
+      ]
+    }
+  }
+}

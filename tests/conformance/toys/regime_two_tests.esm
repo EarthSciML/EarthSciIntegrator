@@ -1,0 +1,24 @@
+{
+  "esm": "2.4.0",
+  "metadata": {
+    "name": "regime_two_tests",
+    "description": "An amount s that falls to its limit, where two tests of the limit, written differently, switch 1e-12 apart: dry, and on, which lets s fall further only while dry and above the limit."
+  },
+  "solver": {"time_span": {"start": 0, "end": 0.1}},
+  "models": {
+    "Box": {
+      "variables": {
+        "s": {"type": "unknown", "default": 0.012},
+        "r": {"type": "unknown", "default": 0},
+        "dry": {"type": "unknown"},
+        "on": {"type": "unknown"}
+      },
+      "equations": [
+        {"lhs": "dry", "rhs": {"op": "ifelse", "args": [{"op": ">", "args": ["s", 0.01]}, 0, 1]}},
+        {"lhs": "on", "rhs": {"op": "ifelse", "args": [{"op": "and", "args": [{"op": "<=", "args": ["s", 0.01]}, {"op": ">", "args": [{"op": "*", "args": [100, "s"]}, 0.9999999999]}]}, 1, 0]}},
+        {"lhs": {"op": "D", "args": ["s"], "wrt": "t"}, "rhs": {"op": "ifelse", "args": [{"op": ">", "args": ["dry", 0.5]}, {"op": "*", "args": [-0.1, "on"]}, -0.1]}},
+        {"lhs": {"op": "D", "args": ["r"], "wrt": "t"}, "rhs": "dry"}
+      ]
+    }
+  }
+}
