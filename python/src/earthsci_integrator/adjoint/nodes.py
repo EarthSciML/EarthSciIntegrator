@@ -19,6 +19,7 @@ from ..numerics import call_operator
 from ..operators.interface import AdjointMapOperator, no_document_fault
 from ..program.bindings import as_index
 from ..program.carry import Interval, SegmentInputs, make_interval
+from ..program.composite import compiles_children_once, run_visits, strang_visits
 from ..program.context import BuildContext
 from ..program.records import Kept
 from ..schedule import (
@@ -34,8 +35,8 @@ from ..schedule import (
     StrangNode,
     SubcycleNode,
 )
-from ..time_arithmetic import midpoint
-from .steps import AdjointEquations, Cotangents, adjoint_method, adjoint_operators
+from .equations import AdjointEquations, Cotangents
+from .steps import adjoint_method, adjoint_operators
 
 _NOT_IMPLEMENTED = {
     CoupledNode: "coupled",
@@ -118,18 +119,26 @@ def _sequence(node: SequenceNode, context: BuildContext, wants_p: bool) -> Rever
 
 
 def _strang(node: StrangNode, context: BuildContext, wants_p: bool) -> ReverseFunction:
-    *halves, whole = [build_reverse(child, context, wants_p) for child in node.children]
+    functions = [build_reverse(child, context, wants_p) for child in node.children]
 
     def reverse(carry: ReverseCarry, interval: Interval, inputs: ReverseInputs) -> ReverseCarry:
-        middle = midpoint(jnp, interval.t0, interval.t1)
-        first_half = make_interval(interval.t0, middle, interval.macro_dt)
-        second_half = make_interval(middle, interval.t1, interval.macro_dt)
-        for function in halves:
-            carry = function(carry, second_half, inputs)
-        carry = whole(carry, interval, inputs)
-        for function in reversed(halves):
-            carry = function(carry, first_half, inputs)
-        return carry
+        return run_visits(
+            [
+                lambda carry, part, function=function: function(carry, part, inputs)
+                for function in functions
+            ],
+            carry,
+            strang_visits(len(functions), interval)[::-1],
+            # As in the run, though the sizes are those of the right-hand sides.
+            once=compiles_children_once(
+                node,
+                context,
+                context.problem.u0,
+                inputs.p,
+                interval.t0,
+                inputs.segment.buffers,
+            ),
+        )
 
     return reverse
 
@@ -179,11 +188,11 @@ def _map(node: MapNode, context: BuildContext, wants_p: bool) -> ReverseFunction
             inputs.p,
             interval.t0,
             interval.dt,
-            inputs.segment.forcing.current,
+            inputs.segment.buffers,
             jnp.zeros(0, jnp.uint8) if decides is None else inputs.masks[decides][row],
             after.u[writes],
         )
-        before = Cotangents(
+        before = after._replace(
             u=after.u.at[writes].set(0.0) + made.u,
             p=after.p + made.p if wants_p else after.p,
             fault=first_failed(after.fault, made.fault),
@@ -226,7 +235,7 @@ def _leaf(node: LeafNode, context: BuildContext, wants_p: bool) -> ReverseFuncti
             states=states,
             model=jnp.zeros(size, dtype),
             p=inputs.p,
-            forcing=inputs.segment.forcing.current,
+            forcing=inputs.segment.buffers,
             wants_p=wants_p,
             integrand=None if of_leaf is None else jnp.asarray(of_leaf),
         )
@@ -245,7 +254,12 @@ def _leaf(node: LeafNode, context: BuildContext, wants_p: bool) -> ReverseFuncti
                 lambda: method.step(equations, kept, t, h, w),
                 lambda: Cotangents(w, jnp.zeros_like(after.p), no_document_fault()),
             )
-            return Cotangents(made.u, after.p + made.p, first_failed(after.fault, made.fault))
+            return Cotangents(
+                made.u,
+                after.p + made.p,
+                first_failed(after.fault, made.fault),
+                after.singular | made.singular,
+            )
 
         after = carry.cotangents
         own = after._replace(u=after.u[states])

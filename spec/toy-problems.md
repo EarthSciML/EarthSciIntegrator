@@ -242,7 +242,7 @@ The suites check every output at multiples of 5 of every cell against these exac
 | `invariant` | The problem's invariants hold at every output time to `rtol`. | 2 |
 | `exact_discrete` | The end state equals §1's exact discrete solution to `rtol`. | 2 |
 | `reference` | Output states agree with the `reference` result (§3) to `rtol`, relative to the largest magnitude of each state component over the run. | 2 |
-| `dot_product` | spec/adjoint.md §7.1 for every step, with the frozen-tape tangent. Julia only (D44). | 2 |
+| `dot_product` | spec/adjoint.md §7.1 for every step, with the frozen-tape tangent. Julia and Python; Rust has no tangent (D44). | 2 |
 | `fd_gradient` | spec/adjoint.md §7.2, central differences at the listed `epsilons`. | 2 |
 | `reverse_diff` | Agreement with `SciMLSensitivity.ReverseDiffAdjoint` through OrdinaryDiffEq's same method, with the tape's step sequence imposed (spec/adjoint.md §7.3), to `rtol`; on cases too large for a ReverseDiff tape, and for Kvaerno4, through which ReverseDiffAdjoint returns a zero gradient, ForwardDiff through the same solve (§7.3). Julia only. | 2 |
 | `replay` | Replaying from the start with the tape reproduces every accepted step and the end state bitwise (D10). | 2 |
