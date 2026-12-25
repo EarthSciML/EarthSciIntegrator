@@ -24,6 +24,7 @@ from earthsci_integrator import (
     run,
 )
 from earthsci_integrator.forcing import DataBuffer
+from earthsci_integrator.host.tape import MacroRecord
 from earthsci_integrator.operators.interface import MapEvaluation
 from earthsci_integrator.problem import DataOptions, Problem, StateLayout
 from plain_adjoint import differentiating
@@ -392,6 +393,61 @@ def test_a_split_explicit_step_that_reads_data(tmp_path):
         start[0] = t
         y = plain.step(y, t, t + step)
     np.testing.assert_allclose(result.final_state, y, rtol=1e-12)
+
+
+@pytest.mark.parametrize("nodes", ["leaf", "every"])
+def test_a_step_limit_that_reads_data(nodes, tmp_path):
+    """Only the limit reads the gain, whose changes are stops all the same. Each macro step has
+    the limit of the record at its start: 700 s or 1300 s, from gains of 3e-5 and -3e-5.
+
+    An `every` node may catch up across a change when the plan says that the operator of its
+    leaf reads none of the data.
+    """
+    t0, tf = 21 * HOUR, 25 * HOUR
+    write_files(tmp_path)
+    document = model()
+    whole = document["models"]["M"]
+    whole["variables"]["most"] = {"type": "unknown"}
+    whole["variables"]["v"] = {"type": "unknown", "default": 1.0}
+    decay = whole["equations"][0]["rhs"]
+    decay["expr"] = decay["expr"]["args"][0]
+    whole["equations"] += [
+        {"lhs": "most", "rhs": op("-", 1000.0, op("*", 1e7, op("index", "G", 1)))},
+        {"lhs": op("D", "v", wrt="t"), "rhs": op("*", -1e-5, "v")},
+    ]
+    (tmp_path / "model.esm").write_text(json.dumps(document))
+    main = {"id": "main", "leaf": "u", "alg": "SSPRK33", "dt": "step"}
+    slow = {"id": "slow", "leaf": "v", "alg": "SSPRK33", "dt": "step"}
+    schedule = {"leaf": slow, "every": {"every": slow, "period": 1.5 * HOUR}}[nodes]
+    config = {
+        "esm_integrator": "0.1.0",
+        "model": str(tmp_path / "model.esm"),
+        "operators": {name: {"select": {"variables": [f"M.{name}"]}} for name in ("u", "v")},
+        "schedule": {"sequence": [main, schedule]},
+        "step": {"limits": ["M.most"], "hit": ["forcing_refresh"]},
+        "time": {"start": t0, "end": tf},
+    }
+    plan = load_plan(
+        plan_of(tmp_path, config),
+        data=DataOptions(model=tmp_path / "model.esm"),
+        options=RunOptions(history=True),
+    )
+    np.testing.assert_array_equal(plan.spec.forcing_times, HOUR * np.arange(22, 26))
+    result = run(plan)
+    assert result.succeeded
+    macro = [record for record in result.tape.records if isinstance(record, MacroRecord)]
+    # Firings are stops too, and the limit is asked for again after each.
+    firings = {1.5 * HOUR * k for k in range(20)} if nodes == "every" else set()
+    stops = sorted({*(HOUR * np.arange(22, 26)), *(t for t in firings if t0 < t < tf)})
+    t, expected = t0, []
+    while t < tf:
+        limit = 1000.0 - 1e7 * gain(int(t // (2 * HOUR)))[0]
+        stop = next(each for each in stops if each > t)
+        h = min(limit, stop - t)
+        expected.append((t, h))
+        t = stop if h >= stop - t - 1e-6 else t + h
+    np.testing.assert_allclose([(r.t, r.dt) for r in macro], expected, rtol=1e-12)
+    np.testing.assert_array_equal(replay(plan, result.tape).states, result.states)
 
 
 def test_a_cadence_that_is_not_that_of_the_source(tmp_path):

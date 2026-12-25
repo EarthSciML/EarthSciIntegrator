@@ -126,6 +126,24 @@ def test_limited_macro_steps_of_one_leaf():
     compared(spec, plain=plain)
 
 
+def test_data_that_cannot_be_read_under_step_limits():
+    """The host does not know which macro step reaches the change at 0.5, whose rate that step
+    needs. So the run ends at the stop before, and none of the macro steps after it are taken."""
+
+    def gone(number):
+        if number == 1:
+            raise OSError("the disk is gone")
+        return np.array([1.0, 1.4])
+
+    spec, _ = fed_spec(sequence(leaf_of("own", "Heun")), LIMITED)
+    rate, gain = spec.problem.forcing
+    problem = replace(spec.problem, forcing=(replace(rate, read=gone), gain))
+    result = run(replace(spec, problem=problem))
+    assert (result.retcode, result.final_time) == ("Failure", 0.3)
+    assert "'rate' from memory at t = 0.5: the disk is gone" in result.failure.message
+    assert result.failure.macro_step == len(result.checkpoints) - 1
+
+
 @pytest.mark.parametrize("dt", [0.02, None])
 def test_a_limited_subcycle_that_ends_where_data_changes(dt):
     options = {"control": Control(reltol=1e-4, abstol=1e-6)} if dt is None else {}
