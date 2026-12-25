@@ -138,20 +138,17 @@ def test_what_can_run_and_what_stops_the_rest(directory):
     assert error.value.node == (stopped[0] if stopped else None)
 
 
-def test_loading_stops_at_the_operators_of_a_plan_that_can_run():
-    outcomes = set()
+def test_loading_refuses_a_plan_that_cannot_run_before_reading_its_documents():
+    refused = 0
     for directory in GOLDENS:
-        with pytest.raises(UnsupportedError) as error:
-            load_plan(directory)
         try:
             require_supported(load_plan_files(directory).config)
         except UnsupportedError as refusal:
+            with pytest.raises(UnsupportedError) as error:
+                load_plan(directory)
             assert error.value.construct == refusal.construct
-            outcomes.add("refused")
-        else:
-            assert error.value.construct == "building the operators of a plan"
-            outcomes.add("can run")
-    assert outcomes == {"refused", "can run"}
+            refused += 1
+    assert 0 < refused < len(GOLDENS)
 
 
 def first_document(plan):

@@ -252,20 +252,13 @@ def test_what_a_leaf_does_not_support(options, construct):
     assert error.value.node == "only"
 
 
-def test_other_precisions_and_data_are_refused():
+def test_other_precisions_are_refused():
     node = leaf("only", "quadratic")
     problem = small_problem()
     single = context_of(problem, node, precision={"quadratic": PrecisionRoles(rhs="f32")})
     with pytest.raises(UnsupportedError, match="f64"):
         compiled(single)
     compiled(context_of(problem, node, precision={"default": PrecisionRoles()}))
-
-    context = context_of(problem, node)
-    inputs = inputs_of([step_table([[(0.0, 1.0)]])])
-    data = (jnp.zeros(3),)
-    inputs = inputs._replace(forcing=inputs.forcing._replace(current=data, following=data))
-    with pytest.raises(UnsupportedError, match="data"):
-        compiled(context)(initial_carry(context, problem.u0, problem.p, 0.0), inputs, WHOLE)
 
 
 def test_a_leaf_without_a_table_is_refused():

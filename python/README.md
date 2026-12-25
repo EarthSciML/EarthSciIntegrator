@@ -6,7 +6,9 @@ the state stays on the device, and Python acts only at outputs, forcing updates 
 
 **Status:** under construction. The hand-written toy problems of
 [`spec/toy-problems.md`](../spec/toy-problems.md) run under schedules of explicit, Rosenbrock and implicit methods, at
-fixed steps or steps they choose from an error estimate, and maps.
+fixed steps or steps they choose from an error estimate, and maps. So do plans of the same constructs, with data
+that does not change during the run. Running a plan needs the `plan` extra: EarthSciAST, whose `jax` compiler
+builds the operators from the plan's documents, and EarthSciIO, which reads the data.
 A construct that is not implemented yet raises `UnsupportedError`, which names it.
 
 ## Requirements
@@ -34,6 +36,17 @@ lists, and compares what ran with `tests/conformance_expected.json`:
 ```sh
 python -m earthsci_integrator.conformance run --suite m1 --out DIR
 python -m earthsci_integrator.conformance check --suite m1 --out DIR
+```
+
+The cases of suite `m2` run from plans, which the Rust planner makes. The tests of plans find the planner through
+the environment variable `EARTHSCI_PLANNER`, and are skipped without it or without the `plan` extra:
+
+```sh
+cargo build --manifest-path rust/Cargo.toml --release -p earthsci-integrator-planner --example plan_one
+export EARTHSCI_PLANNER=$PWD/rust/target/release/examples/plan_one
+python -m earthsci_integrator.conformance plan --suite m2 --planner $EARTHSCI_PLANNER --plans PLANS
+python -m earthsci_integrator.conformance run --suite m2 --plans PLANS --out DIR
+python -m earthsci_integrator.conformance check --suite m2 --plans PLANS --out DIR
 ```
 
 `src/earthsci_integrator/data/` holds copies of the method tables and schemas in `spec/`. After changing one
