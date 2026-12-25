@@ -671,7 +671,12 @@ def _macro_step(raw: Json, parameters: Mapping[str, float], root: ScheduleNode) 
     )
 
 
-def _adjoint(raw: Json) -> Adjoint:
+def parse_adjoint(raw: Json, planned: Json | None = None) -> Adjoint:
+    """Return the `adjoint` of a run configuration.
+
+    `planned` is the `checkpoint_schedule` of its plan, if it has one, which decides the kind of
+    the schedule. One of 0 macro steps leaves the rest to `raw` (spec/plan.md §7.6).
+    """
     functional = raw["functional"]
     reduction: Literal["mean", "sum"] = "mean" if "mean" in functional else "sum"
     checkpoint = dict(raw.get("checkpoint", {}))
@@ -679,6 +684,10 @@ def _adjoint(raw: Json) -> Adjoint:
         checkpoint["every"] = 1
     if "store" in checkpoint:
         checkpoint["store"] = tuple(checkpoint["store"])
+    if planned is not None and (planned["kind"] != "all" or planned["macro_steps"] > 0):
+        checkpoint["schedule"] = planned["kind"]
+        checkpoint["snapshots"] = planned.get("snapshots")
+        checkpoint["every"] = max(1, planned["macro_steps"])
     return Adjoint(
         functional=Functional(
             reduction=reduction,
@@ -814,7 +823,7 @@ def parse_run_config(raw: Mapping[str, Any], problem: Problem) -> RunConfig:
         precision=(
             _precision(precision, root, (*problem.operators, *problem.maps)) if precision else {}
         ),
-        adjoint=_adjoint(raw["adjoint"]) if "adjoint" in raw else None,
+        adjoint=parse_adjoint(raw["adjoint"]) if "adjoint" in raw else None,
         backend=raw.get("backend", "host"),
     )
 
@@ -885,7 +894,11 @@ def parse_plan(raw: Mapping[str, Any]) -> RunConfig:
         precision={
             node_id: PrecisionRoles(**roles) for node_id, roles in raw.get("precision", {}).items()
         },
-        adjoint=_adjoint(output["adjoint"]) if output and "adjoint" in output else None,
+        adjoint=(
+            parse_adjoint(output["adjoint"], raw.get("checkpoint_schedule"))
+            if output and "adjoint" in output
+            else None
+        ),
         output=_output(output) if output else None,
         restart=(
             Restart(
