@@ -225,6 +225,11 @@ class Domain:
     on_violation: Literal["reject", "clip"] = "reject"
     check_stages: bool = False
 
+    @property
+    def clips(self) -> bool:
+        """Whether a negative state is set to zero."""
+        return bool(self.nonnegative) and self.on_violation == "clip"
+
 
 @dataclass(frozen=True)
 class ImexPartition:
