@@ -123,7 +123,6 @@ def shifted(
 
 SOLVERS = ("dense_lu", "block_lu", "sparse_block_lu", "static_block_lu", "banded", "gmres")
 """The kinds of `linsolve` that `make_solver` knows."""
-DIRECT_SOLVERS = SOLVERS
 
 _PRECONDITIONERS = ("bjacobi_ilu0", "none")
 
