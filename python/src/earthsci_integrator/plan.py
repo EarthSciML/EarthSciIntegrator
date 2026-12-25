@@ -1,13 +1,16 @@
 """Reading a plan directory (spec/plan.md §1 to §3)."""
 
+import hashlib
+import json
 from collections.abc import Mapping
 from dataclasses import dataclass
 from os import PathLike
 from pathlib import Path
 from typing import Any
 
-from .errors import UnsupportedError
+from .errors import ConfigError, UnsupportedError
 from .numerics import require_64_bit
+from .parse_schedule import check_version, parse_plan, require_supported, schema_problem
 from .problem import DataOptions, RunOptions, RunSpec
 from .schedule import RunConfig
 
@@ -56,8 +59,68 @@ def load_plan_files(directory: str | PathLike[str]) -> PlanFiles:
     `esm_integrator` is not `SPEC_VERSION`, when a derived document is missing or its
     bytes do not have the recorded hash, or when the directory holds a derived document
     the plan does not list.
+
+    A plan names the model and the run configuration it was made from by name and hash
+    only, and the directory holds neither, so nothing here compares them.
     """
-    raise UnsupportedError("reading a plan")
+    directory = Path(directory)
+    raw = _read_json(_read_bytes(directory / "plan.json"), "plan.json")
+    if not isinstance(raw, dict):
+        raise ConfigError("plan.json is not a JSON object")
+    check_version(raw)
+    defect = schema_problem(raw, "plan")
+    if defect is not None:
+        raise ConfigError(f"plan.json does not fit its schema: {defect}")
+    time = raw["time"]
+    if not time["start"] < time["end"]:
+        raise ConfigError(f"plan.json: the run interval {time} is empty")
+    documents = {
+        path: _read_document(directory, path, entry) for path, entry in raw["derived"].items()
+    }
+    for file in sorted((directory / "derived").glob("*.esm")):
+        if f"derived/{file.name}" not in documents:
+            raise ConfigError(f"derived/{file.name} is not listed in plan.json")
+    return PlanFiles(
+        directory=directory,
+        raw=raw,
+        config=parse_plan(raw),
+        tspan=(float(time["start"]), float(time["end"])),
+        documents=documents,
+    )
+
+
+def _read_document(directory: Path, path: str, entry: Mapping[str, Any]) -> DerivedDocument:
+    content = _read_bytes(directory / path)
+    found = hashlib.sha256(content).hexdigest()
+    if found != entry["sha256"]:
+        raise ConfigError(
+            f"{path} has changed since the plan was made: its hash is {found}, "
+            f"and plan.json records {entry['sha256']}"
+        )
+    document = _read_json(content, path)
+    if not isinstance(document, dict) or not isinstance(document.get("esm"), str):
+        raise ConfigError(f"{path} does not name the version of the esm format it is written in")
+    return DerivedDocument(
+        path=path,
+        kind=entry["kind"],
+        operator=entry.get("operator"),
+        sha256=found,
+        content=content,
+    )
+
+
+def _read_bytes(path: Path) -> bytes:
+    try:
+        return path.read_bytes()
+    except OSError as error:
+        raise ConfigError(f"cannot read {path} of the plan: {error.strerror}") from error
+
+
+def _read_json(content: bytes, name: str) -> Any:
+    try:
+        return json.loads(content)
+    except ValueError as error:
+        raise ConfigError(f"{name} is not JSON: {error}") from error
 
 
 def load_plan(
@@ -78,4 +141,12 @@ def load_plan(
         The plan uses a construct this runtime does not implement.
     """
     require_64_bit()
-    raise UnsupportedError("loading a plan")
+    files = load_plan_files(directory)
+    require_supported(files.config)
+    data = data or DataOptions()
+    return LoadedPlan(files=files, data=data, spec=_build_spec(files, data, options))
+
+
+def _build_spec(files: PlanFiles, data: DataOptions, options: RunOptions | None) -> RunSpec:
+    """Return the run of a plan, with an operator built from its derived documents."""
+    raise UnsupportedError("building the operators of a plan")
