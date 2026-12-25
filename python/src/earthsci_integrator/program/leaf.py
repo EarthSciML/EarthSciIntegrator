@@ -748,7 +748,7 @@ def _with_chosen_steps(node: LeafNode, context: BuildContext, system: LeafSystem
             if watcher is not None:
                 assert watch is not None and ending is not None
                 watch, changed, hindrance = watcher.settle(
-                    watch, ending, u, reached, advances, clipped
+                    watch, ending, u, reached, advances, clipped if clips else None
                 )
                 status = watcher.recorded(status, hindrance, **where, node_t=reached)
                 changed = changed | clipped

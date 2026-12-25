@@ -219,10 +219,13 @@ class Located:
         """Return how fast each function changes where the state moves in a direction."""
         scale = jnp.maximum(self.span, _LEAST_SCALE * jnp.maximum(jnp.abs(t), 1.0))
         step = _DIFFERENCE * scale
-        change = step.astype(u.dtype) * direction
-        after, fault = self.functions(equations, u + change, t + step)
-        before, failed = self.functions(equations, u - change, t - step)
-        return Evaluation((after - before) / (2.0 * step), first_failed(fault, failed))
+
+        def moved(by: jax.Array) -> Evaluation:
+            return self.functions(equations, u + by.astype(u.dtype) * direction, t + by)
+
+        # A loop, because the program has many rates and a large operator compiles slowly.
+        (after, before), faults = lax.map(moved, jnp.stack([step, -step]))
+        return Evaluation((after - before) / (2.0 * step), _first_of_two(faults))
 
     def slide(
         self, equations: Equations, p: jax.Array, mode: Mode, u: jax.Array, t: jax.Array
@@ -363,7 +366,7 @@ class Located:
                 return made.value[number], first_failed(fault, made.fault)
 
             (below, above), faults = lax.map(rate, jnp.array([-1, 1], jnp.int8))
-            fault = first_failed(*(jax.tree.map(lambda x, i=i: x[i], faults) for i in (0, 1)))
+            fault = _first_of_two(faults)
             slides = (below > 0.0) & (above < 0.0)
             chosen = _side(below, above, otherwise[number])
             side = jnp.where(here & ~slides, chosen, side)
@@ -817,23 +820,29 @@ class Watcher:
         u: jax.Array,
         t: jax.Array,
         advances: jax.Array,
-        clipped: jax.Array,
+        moved: jax.Array | None,
     ) -> tuple[Watch, jax.Array, Hindrance]:
         """Return what to carry after a step, whether its end is in a new mode, and what is in
-        the way there. The step ended at `u` and `t` if the leaf `advances`."""
+        the way there. The step ended at `u` and `t` if the leaf `advances`.
+
+        `moved` is whether the leaf changed the state after the step, `None` if it never does.
+        """
         equations, mode = self._in_step(ending.added), watch.mode
 
         def decided() -> tuple[Mode, jax.Array, Hindrance]:
-            end, fault = lax.cond(
-                clipped,
-                lambda: self.located.monitors(equations, mode, u, t),
-                lambda: Evaluation(ending.monitors, no_document_fault()),
-            )
+            end, fault = ending.monitors, no_document_fault()
+            if moved is not None:
+                end, fault = lax.cond(
+                    moved,
+                    lambda: self.located.monitors(equations, mode, u, t),
+                    lambda: Evaluation(ending.monitors, no_document_fault()),
+                )
             made = self.located.after(equations, mode, watch.monitors, end, u, t)
             return *made[:2], made[2]._replace(fault=first_failed(fault, made[2].fault))
 
         # Most steps cross nothing, and then nothing large goes through the branches.
-        reaches = advances & (clipped | jnp.any(crossed(watch.monitors, ending.monitors)))
+        reaches = jnp.any(crossed(watch.monitors, ending.monitors))
+        reaches = advances & (reaches if moved is None else reaches | moved)
         now, monitors, hindrance = lax.cond(
             reaches, decided, lambda: (mode, ending.monitors, Hindrance.none())
         )
@@ -880,6 +889,12 @@ def _of_step(watch: Watch, added: jax.Array | None, computed: jax.Array) -> jax.
     if added is None or watch.added is None:
         return None
     return jnp.where(computed, added, watch.added)
+
+
+def _first_of_two(faults: DocumentFault) -> DocumentFault:
+    """Return the first failed check of two evaluations, which are stacked."""
+    first, second = (jax.tree.map(lambda x, i=i: x[i], faults) for i in (0, 1))
+    return first_failed(first, second)
 
 
 def _where[T](take: jax.Array, new: T, old: T) -> T:

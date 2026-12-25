@@ -146,8 +146,8 @@ def modes(monkeypatch):
         jax.debug.callback(collect, True, *watch.mode, ordered=True)
         return watch, hindrance
 
-    def settled(self, watch, ending, u, t, advances, clipped):
-        after = settle(self, watch, ending, u, t, advances, clipped)
+    def settled(self, watch, ending, u, t, advances, moved):
+        after = settle(self, watch, ending, u, t, advances, moved)
         jax.debug.callback(collect, advances, *after[0].mode, ordered=True)
         return after
 
