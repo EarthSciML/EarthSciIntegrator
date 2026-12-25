@@ -275,7 +275,7 @@ end
     end
 end
 
-"""A Jacobian document's output that counts its reads."""
+"""A state or Jacobian output that counts its reads."""
 struct GSSCountedOutput <: AbstractVector{Float64}
     values::Vector{Float64}
     reads::Base.RefValue{Int}
@@ -286,6 +286,7 @@ Base.getindex(x::GSSCountedOutput, i::Int) = (x.reads[] += 1; x.values[i])
 @testset "a group's Jacobian reads its own band points" begin
     config = JSON.parsefile(joinpath(GSS_FIX, "limits.run.json"))
     config["schedule"]["sequence"][1]["subcycle"]["sequence"][2]["alg"] = "Rodas4"
+    counts = Tuple{Int, Int}[]
     for n in (8, 32)
         model = JSON.parsefile(joinpath(GSS_FIX, config["model"]))
         model["index_sets"]["cell"]["size"] = n
@@ -327,6 +328,30 @@ Base.getindex(x::GSSCountedOutput, i::Int) = (x.reads[] += 1; x.values[i])
         GSS.jac!(bound, outside, x, run.p, 0.0)
         @test reinterpret(UInt64, inside.A) == reinterpret(UInt64, outside.A)
         @test !iszero(only(inside.A))
+        # Both points are evaluated in this group, but each request gathers one.
+        cells = GSS.GroupCells(groups.cells[1].programs, hcat(groups.cells[1].cells, groups.cells[2].cells))
+        first_leaf = only(l for l in GSS.allnodes(groups.children[1]) if l isa GSS.LeafNode)
+        other = GSS.point_vector(only(first_leaf.ops.ops).points)
+        j = first(only(other))
+        @test j != k
+        expected = GSS.with_band_values(v -> v[j], o.op, u, run.p, 0.0)
+        state = GSSCountedOutput(u, Ref(0))
+        task_local_storage(:esi_group_cells, cells) do
+            GSS.with_band_values(identity, o.op, state, run.p, 0.0; only = pts)
+            miss = state.reads[]
+            o.op.cache.vals[j] = NaN
+            value = GSS.with_band_values(v -> v[j], o.op, state, run.p, 0.0; only = other)
+            @test value == expected
+            state.reads[] = 0
+            fail = _ -> error("unexpected cache miss")
+            @test GSS.with_band_values(v -> v[j], o.op, state, run.p, 0.0, fail; only = other) == value
+            push!(counts, (miss, state.reads[]))
+            @test 0 < state.reads[] < miss
+            i = first(i for (_, i) in o.op.cache.slots if i != 0)
+            u[i] += 1
+            @test GSS.with_band_values(_ -> false, o.op, state, run.p, 0.0, _ -> true; only = other)
+        end
         @test length(o.op.cache.vals) == n
     end
+    @test counts[1] == counts[2]
 end

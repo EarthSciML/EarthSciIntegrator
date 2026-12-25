@@ -1476,6 +1476,8 @@ mutable struct BandCache
     fkey::NTuple{2, Int}
     held::Union{Nothing, Vector{Vector{Float64}}}
     group::Any
+    # Cell programs key u by their input slots, whole-domain programs by all of u.
+    slots::Union{Nothing, Vector{Tuple{Int, Int}}}
     u::Vector{Float64}
     # The parameters: a copy (`pvalid`), or the id of the parameter scope
     # whose vector they were (`pscope`, D261), which needs no copy.
@@ -1488,7 +1490,7 @@ mutable struct BandCache
     # Per executor thread, the caches of groups run on threads (`band_cache`).
     const threads::Vector{BandCache}
 end
-BandCache() = BandCache(false, NaN, (0, 0), nothing, nothing, Float64[], Float64[], false, UInt64(0), Float64[], nothing, ReentrantLock(), BandCache[])
+BandCache() = BandCache(false, NaN, (0, 0), nothing, nothing, nothing, Float64[], Float64[], false, UInt64(0), Float64[], nothing, ReentrantLock(), BandCache[])
 
 """
     band_cache(c::BandCache) -> BandCache
@@ -2106,7 +2108,7 @@ function with_band_values(f, op::PlannedOperator, u, p, t, on_miss = nothing; on
     sc = scope_of(p)
     hit, res = lock(c.lock) do
         c.valid && c.t === tt && c.fkey == fkey && c.held === held && c.group === group && (c.only === nothing || c.only === only) &&
-            bitwise_same(c.u, u) && _band_params_same(c, sc, p) ? (true, f(c.vals)) : (false, nothing)
+            _band_state_same(c.u, u, c.slots) && _band_params_same(c, sc, p) ? (true, f(c.vals)) : (false, nothing)
     end
     hit && return res
     on_miss === nothing || return evaluate_kind(on_miss, op, :jac, u, p, tt)
@@ -2117,7 +2119,8 @@ function with_band_values(f, op::PlannedOperator, u, p, t, on_miss = nothing; on
             c.valid = false
             _band_gather!(c.vals, du, op.points, only)
             c.only = only
-            resize!(c.u, length(u)) .= u
+            c.slots = group === nothing ? nothing : _band_state_slots(op, p)
+            _save_band_state!(c.u, u, c.slots)
             if sc === nothing
                 resize!(c.p, length(p)) .= p
                 c.pvalid, c.pscope = true, UInt64(0)
@@ -2128,6 +2131,30 @@ function with_band_values(f, op::PlannedOperator, u, p, t, on_miss = nothing; on
             f(c.vals)
         end
     end
+end
+
+# Match evaluate_kind's choice of document, including shifted switching inputs.
+function _band_state_slots(op, p)
+    sw = length(p) > op.nparams ? op_switching(op) : nothing
+    d = sw === nothing || sw.jac === nothing ? op.jac : sw.jac.d
+    gc = group_cell_program(d)
+    return gc === nothing ? nothing : group_cell_slots(gc, d)
+end
+
+_save_band_state!(saved, u, ::Nothing) = resize!(saved, length(u)) .= u
+function _save_band_state!(saved, u, slots)
+    resize!(saved, length(slots))
+    for (j, (_, i)) in enumerate(slots)
+        saved[j] = i == 0 ? 0.0 : u[i]
+    end
+end
+
+_band_state_same(saved, u, ::Nothing) = bitwise_same(saved, u)
+function _band_state_same(saved, u, slots)
+    for (j, (_, i)) in enumerate(slots)
+        i == 0 || saved[j] === u[i] || return false
+    end
+    return true
 end
 
 # Whether the band cache `c` holds the values at the parameters `p`: under the
