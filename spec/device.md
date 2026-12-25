@@ -1,8 +1,8 @@
 # Device steppers
 
-**Status:** draft, 2026-12-24 (D292–D300). Normative for any runtime that offers a device stepper (D296). No runtime conforms to it yet: the Python runtime (D292) is planned against it, and Rust's `xla_step` backend predates it and adopts it later (§17 lists where it differs). The Julia runtime has no device stepper. Background: architecture §7.8 and the design note [`../docs/design_whole_step_xla.md`](../docs/design_whole_step_xla.md).
+**Status:** draft, 2026-12-24 (D292–D302). Normative for any runtime that offers a device stepper (D296). No runtime conforms to it yet: the Python runtime (D292) is planned against it, and Rust's `xla_step` backend predates it and adopts it later (§17 lists where it differs). The Julia runtime has no device stepper. Background: architecture §7.8 and the design note [`../docs/design_whole_step_xla.md`](../docs/design_whole_step_xla.md).
 
-A device stepper runs a plan's schedule as compiled programs on one device, an accelerator or the CPU seen through the same compiler. It computes what the other chapters specify: the methods, controllers, combinators and solves are those of [`methods.md`](methods.md), [`run-config.md`](run-config.md) and [`partitioning.md`](partitioning.md), unchanged. This chapter says when the host and the device meet, what a program takes and returns, how failures are handled without a host stepper, and which arithmetic orders a device may use. Only §6 lets a device stepper depart from another chapter's arithmetic, and it names each departure.
+A device stepper runs a plan's schedule as compiled programs on one device, an accelerator or the CPU seen through the same compiler. It computes what the other chapters specify: the methods, controllers, combinators and solves are those of [`methods.md`](methods.md), [`run-config.md`](run-config.md) and [`partitioning.md`](partitioning.md), unchanged. This chapter says when the host and the device meet, what a program takes and returns, how failures are handled without a host stepper, and how closely its results agree with others'. Where another chapter fixes the order or the rounding of an operation, or requires equal bits, §6, §7 and §15 say what holds for a device stepper instead.
 
 ## 1. Scope and terms
 
@@ -17,7 +17,8 @@ A device stepper runs a plan's schedule as compiled programs on one device, an a
 | **carry** | The values a device loop passes from one iteration to the next: state, times, controller state, counters. |
 | **record buffer** | A device array of fixed capacity that a segment fills with tape records (§9). |
 | **status word** | The small fixed-size value a segment returns to say how it ended (§8.3). |
-| **reference-order configuration** | The configuration for bitwise conformance runs: multiply-add contraction off and reductions in the host's order (§6.1). |
+| **reference-order configuration** | An optional configuration with multiply-add contraction off and reductions in the host's order (§6.3). |
+| **the written tolerances** | The tolerances a conformance case, a check or EarthSciAST's fragment contract states for the comparison at hand (§15). |
 
 - **One device per run.** Running one plan on several devices is outside this chapter. Lane index tables and forcing are program inputs (§3.1), so that the cell axis can be divided among devices later without changing what a program is.
 - **What is covered.** Everything a host stepper runs: every method, combinator and solve, the tape, replay, the discrete adjoint, restart and the profile. Forward sensitivities are outside this chapter.
@@ -71,7 +72,7 @@ A segment runs until the first of:
 2. a record buffer is full (§9), or the step data of a fixed-step schedule (§5.1), whose capacity is fixed too, runs out;
 3. a fault with no specified recovery (§8.2).
 
-An early end for reason 2 changes no result: the host drains the buffers, supplies the next step data, and calls the program again from the state it returned, and the run is the one a program of larger capacity gives, bit for bit. Such an end falls only on a macro-step boundary, so a program never has to resume inside a nested schedule:
+An early end for reason 2 loses nothing: the host drains the buffers, supplies the next step data, and calls the program again from the state it returned. The run is the one a program of larger capacity gives, to the written tolerances (§15). Such an end falls only on a macro-step boundary, so a program never has to resume inside a nested schedule:
 
 - A macro step whose records do not fit in what is left of a buffer is rolled back: its work and its records are discarded, and the segment ends at the boundary before it. The next call takes that macro step again, with empty buffers.
 - The host passes step data for whole macro steps only.
@@ -92,68 +93,50 @@ An early end for reason 2 changes no result: the host drains the buffers, suppli
 - **Fixed-step schedules.** Where the sequence of steps does not depend on the state, the host computes every step size, step time, stage time and substep time, by the formulas and in the order spec/run-config.md §5 and spec/methods.md §10, §17 give, in f64, and passes them to the program as data.
 - **Adaptive schedules.** Where a step depends on the state (an adaptive leaf, `limits`, an adaptive `subcycle`), the program computes the times in f64 with the same formulas: the stop rule, the proposal's rounding and the exact landing of spec/methods.md §8.6 and §10 included.
 
-A schedule may hold both kinds. For the same step sequence the two ways give the same times bit for bit when contraction is off.
-
-*Open question 1:* whether time arithmetic computed in the program ($t_n + c_i h$, $t_n + h$, the landing test) must be kept free of contraction in the default configuration too. Recommended: yes. A contracted $t_n + c_i h$ is another number than the host's, and landing and forcing selection compare times.
+A schedule may hold both kinds. The compiler may round a time computed in a program differently from the host's value of the same formula (§6.2), so no decision of a device stepper may depend on the two being equal. Which forcing epoch a call takes, whether an `every` entry fires, whether a step lands on a stop, and which output a state is sampled for MUST be decided by counters, by flags the host passes or the program carries, and by the stop rule's own tolerance (spec/methods.md §10). A step that lands on a stop takes the stop's time as the host passed it, not a sum.
 
 ### 5.2 Loops and unrolling
 
 - The loop over the steps of a segment is a device loop, so that the number of steps is never compiled in (§3.1).
 - A loop whose length depends on values (step attempts, Newton iterations, line-search trials, `recover` attempts, location iterates) is a device loop bounded by the limit the specification gives it.
-- A loop of fixed length (stages, a `split_explicit` node's substeps, pivots, levels) MAY be unrolled or emitted as a device loop. The choice is the runtime's, for compile time and program size. Both forms MUST give the same bits with contraction off.
+- A loop of fixed length (stages, a `split_explicit` node's substeps, pivots, levels) MAY be unrolled or emitted as a device loop. The choice is the runtime's, for compile time and program size. The two forms agree to the written tolerances.
 
 *Informative.* A compiler that fuses operations may recompute a long dependency chain once per consumer. Rust's backend met this in the θ-step's elimination and cuts it into pieces the compiler does not fuse across (D204, D205). Such grouping changes no operation and no order.
 
 ## 6. Arithmetic and reductions
 
-### 6.1 Two configurations
+A device stepper evaluates the formulas of the other chapters in the precision they give. The order of its reductions and the contraction of its arithmetic are its own, within this section.
 
-| | Reference-order configuration | Default configuration |
-|---|---|---|
-| Multiply-add contraction | off | the compiler's choice |
-| Norms (§6.2) | sequential, ascending | fixed balanced tree |
-| Use | bitwise conformance runs (§15) | every other run |
+### 6.1 Reductions
 
-The configuration is a run-time option. Conformance runs that compare bits MUST use the reference-order configuration.
-
-### 6.2 The error norm
-
-The ratios, squares, sum and square root are those of spec/methods.md §7, in f64. The sum of the squares is taken:
-
-- in the reference-order configuration, sequentially over ascending index, as spec/methods.md §7 and spec/partitioning.md §5 say;
-- in the default configuration, as a **fixed balanced tree** over the terms in the same ascending index (architecture §7.8).
-
-This applies to every norm of spec/methods.md §7 that a leaf forms: the error estimate's, the Newton increment's (§5.2 there), the residual estimate's (§3.2 there) and the first step's (§9 there), under every `dt_scope`. The tree's shape MUST depend only on the number of terms $N$ of the norm, never on lane capacity, padding, batch composition or timing. So a norm's value does not depend on how its terms are stored: where a runtime stores them in a longer array, padding and masking add only $+0.0$ terms after the $N$th, and the sum MUST be the one the $N$ terms alone give, bit for bit. The default configuration's tree replaces the sequential order of spec/methods.md §7 and spec/partitioning.md §2.2 and §5 for a device stepper only. A host stepper keeps the sequential order.
-
-*Open question 2:* which balanced tree. Recommended: adjacent pairs, level by level (term $2i$ with term $2i+1$, an odd last term carried up unchanged). The terms are non-negative, so trailing $+0.0$ terms then change nothing, as the shape rule requires.
-
-### 6.3 Contraction
-
-spec/methods.md §3.1 and §7 and spec/partitioning.md §3.1 rule 3 forbid contracting sums into fused multiply-adds. A device stepper meets them in the reference-order configuration. In the default configuration the compiler may contract, so results agree with a host stepper to rounding (§15). The lane rules of §7 hold in both.
-
-### 6.4 Other sums
-
-- Sums over stages, tableau terms and an operator's accumulation keep the order the other chapters give, in both configurations.
+- Each reduction over floating-point values (the norms of spec/methods.md §7, the solvers' norms and dot products, the sums over cells of spec/partitioning.md §5 and spec/adjoint.md §6.4) is taken in a fixed order that depends only on the number of its terms, never on timing. So a program is repeatable (§15). The order is the runtime's own choice, for example a balanced tree, and the runtime documents it. This replaces the sequential orders of those sections for a device stepper only.
+- Padding and masked terms contribute nothing: they enter a sum as zeros, and $N$ in a norm is the number of the unit's own terms.
 - Integer counts, and the minimum or maximum of floating-point values, are exact under any order. A minimum or maximum that must propagate a NaN does so as the rule that uses it says (spec/methods.md §9, for example).
+- A term whose coefficient is zero is skipped, as spec/methods.md §3.1 says, so a non-finite value it would multiply never reaches the sum. That is a rule about values, not about rounding.
 - A reduction inside a document has the order EarthSciAST's fragment contract gives it.
 
-*Open question 3:* whether the default configuration's tree also applies to the solvers' other long sums: the 2-norms of `rel_change` and of the line search's merit, GMRES's dot products (spec/methods.md §15.2, §15.3), and the sums of spec/adjoint.md §6.4. Recommended: yes, with the shape rule of §6.2. The re-sharding signal $R_c$ (spec/partitioning.md §6.2) is a short sum per cell and would keep its stated order.
+### 6.2 Contraction
+
+Whether a multiply and an add are fused is the compiler's choice. The rules of spec/methods.md §3.1 and §7 and spec/partitioning.md §3.1 rule 3 against contraction do not bind a device stepper.
+
+### 6.3 The reference-order configuration (optional)
+
+A runtime MAY offer a configuration with contraction off and every reduction in the host's order, and MAY claim in it bitwise agreement with its own host stepper. Rust's `xla_step` does (D202). No runtime is required to, and no conformance check requires it. Two causes of a remaining difference are known: elementary functions (`exp`, `pow` and so on), whose rounding no chapter fixes, and a device compiler that flushes subnormal numbers to zero (D205).
 
 ## 7. Lanes
 
-Leaves under `dt_scope` `cell` and `shard`, and the groups of a grouped subcycle, run as lock-step batches of lanes. The contract is spec/partitioning.md §2.3–§2.4 and §3, unchanged. On a device it means:
+Leaves under `dt_scope` `cell` and `shard`, and the groups of a grouped subcycle, run as lock-step batches of lanes. The contract is spec/partitioning.md §2.3–§2.4 and §3, except that a device stepper follows this section in place of the rules of §3.1 there:
 
 - **Per-lane control state.** Each lane keeps its own time, step size, controller state (spec/methods.md §8.6), first-same-as-last value, solver iteration state, counts and return code. For a batch of leaves, one iteration of the batch's loop is one step attempt of every active lane; for groups whose child is made of several nodes it is a node round (spec/partitioning.md §3.5). A lane accepts or rejects by a select on its own values, and success of a factorization or a solve is a value per lane.
 - **No arithmetic across lanes.** No reduction runs across lanes, with one exception that no lane's values see: whether any lane is still active, which ends the loop.
-- **Inactive lanes.** A lane that has reached its end or failed is frozen: its state and records keep their values whatever the batch goes on to compute. A frozen or padding lane holds finite valid inputs (rule 2 of spec/partitioning.md §3.1). A failed check, a rejection or a count in one is ignored.
-- **Invariance.** A lane's result is the result of its cell, shard or group run alone, bit for bit, whatever the lane capacity, the padding, the lanes that share its batch, its position and the order of work. This holds in both configurations of §6.1.
-- **Failures.** A lane that fails does not stop the others. The batch runs until every lane has ended, and the invocation's code or error is then the first in canonical order (spec/partitioning.md §2.3). Because checks come back per lane (§4), a failed check fails only its own lane, which is what rule 5 of spec/partitioning.md §3.1 requires, and no call has to be evaluated again lane by lane.
-- **Compaction and refill.** A program MAY, between iterations, scatter retired lanes back, move active lanes together and refill free lanes from the shard's queue. It does so on the device, by gathers over index tables. It MAY instead leave retired lanes frozen until the batch ends. Neither choice changes a result.
+- **Inactive lanes.** A lane that has reached its end or failed is frozen: its state and records keep their values whatever the batch goes on to compute. A frozen or padding lane holds finite valid inputs (as rule 2 of spec/partitioning.md §3.1 asks). A failed check, a rejection or a count in one is ignored.
+- **Agreement.** A lane's result is the result of its cell, shard or group run alone, to rounding, whatever the lane capacity, the padding, the lanes that share its batch, its position and the order of work. It is not promised bit for bit: a compiler may contract, or evaluate some lanes of a batch with other instructions, differently by batch size and position (D298). A rounding difference can change an accept or reject decision, and with it a lane's counts (§15).
+- **Lane programs.** A device stepper relies on EarthSciAST's lane programs agreeing with the whole-domain program at the lane's cell to the fragment contract's tolerance, not bit for bit as rule 4 of spec/partitioning.md §3.1 has it for a host stepper.
+- **Failures.** A lane's failure, counts and return code are its own: they follow from its own values, and no other lane's failure changes them. A lane that fails does not stop the others. The batch runs until every lane has ended, and the invocation's code or error is then the first in canonical order (spec/partitioning.md §2.3). Because checks come back per lane (§4), a failed check fails only its own lane, which is what rule 5 of spec/partitioning.md §3.1 requires, and no call has to be evaluated again lane by lane.
+- **Compaction and refill.** A program MAY, between iterations, scatter retired lanes back, move active lanes together and refill free lanes from the shard's queue. It does so on the device, by gathers over index tables. It MAY instead leave retired lanes frozen until the batch ends. The choices agree to the written tolerances.
 - **Capacity.** The lane capacity is fixed per compiled program. The plan's `lanes`, when present, is the capacity asked for (spec/partitioning.md §10). Otherwise the runtime chooses.
 
-Under `global` the whole leaf shares one controller and its cells are batched only as data: spec/partitioning.md §2.2 holds, with the norm of §6.2.
-
-*Open question 4:* how a runtime guarantees the invariance to capacity in the default configuration. Programs of different capacities are compiled separately, and a compiler that is free to contract, or to evaluate the last lanes of a batch with other instructions, may round them differently. Candidates are a fixed set of capacities whose equality is tested, and contraction off in lane programs.
+Under `global` the whole leaf shares one controller and its cells are batched only as data: spec/partitioning.md §2.2 holds, with the norm's sum as in §6.1.
 
 ## 8. Recovery and faults
 
@@ -174,14 +157,18 @@ Each is taken for the lane or block that needs it, under the condition its secti
 
 ### 8.2 Faults
 
-A **fault** is a failure with no specified recovery left: a return code of spec/methods.md §12 other than `Success`, or a failed fail-closed check of a document. It ends the segment at the last accepted step, with the specification's return code. The host reads the status word, drains the record buffers, and raises the failure as a host stepper does: the same code, naming the node and, under `cell` or `shard`, the unit. A check's failure is an error rather than a code and takes precedence as spec/partitioning.md §2.3 says. The state returned is the one after the last accepted step, never the failed attempt's.
+A **fault** is a failure with no specified recovery left: a return code of spec/methods.md §12 other than `Success`, or a failed fail-closed check of a document. It ends the segment and the run. The host reads the status word, drains the record buffers, and reports the failure with the specification's return code, naming the node and, under `cell` or `shard`, the unit. A check's failure is an error rather than a code and takes precedence as spec/partitioning.md §2.3 says.
 
-*Open question 5:* what state and time a failed run gives back when a leaf fails inside a macro step whose earlier nodes have already advanced the state. The specification is silent: spec/methods.md §12 says only that the code ends the run, naming the leaf and cell, and a result file (spec/toy-problems.md §3) has no failed form. The host runtimes differ:
+**What a failed run returns** (D301). The caller gets:
 
-- **Julia** returns the run with the code and a message naming the node and its invocation path (`run.retcode`, `run.failure`). `run.u` is the state at the start of the macro step that failed, that is after the last completed one, or after the leading nodes of `step.after` when a later part of the step failed. The outputs and tape records collected before the failure are kept as the run's options say. No time is returned as such; the path gives the macro step index. An error that is not a return code (a failed check) is thrown instead, and `run.u` is not set.
-- **Rust** returns an error whose message names the node, the code and the path. It returns no state, time or outputs. Records already streamed to a store stay there.
+- the state and the time after the last completed macro step, or the run's initial state and $t_0$ when none completed. Nothing the failed macro step did is in it, the leading nodes of `step.after` included, so a program keeps the state its current macro step started from;
+- the return code, or the check that failed;
+- the failing node, and the unit under `cell` or `shard`;
+- the time of that node's last accepted step, or the start of its invocation when it accepted none.
 
-Recommended: the state and time after the last completed macro step, which is Julia's state without `step.after`, with the time of the failing node's last accepted step in the status word for the message.
+Outputs written before the failure stay.
+
+*Informative.* The host runtimes differ today, and adopt this rule when they adopt the chapter. Julia returns the run with the code, a message naming the node and its invocation path, and the state at the start of the failed macro step, or after the leading nodes of `step.after` when a later part of the step failed; it gives no time. A failed check is thrown instead, with no state. Rust returns an error whose message names the node, the code and the path, with no state, time or outputs; records already streamed to a store stay there.
 
 ### 8.3 The status word
 
@@ -190,6 +177,7 @@ The program returns one status word per call. It MUST tell the host:
 - how the segment ended: at its stop, early (§3.3) with a full record buffer or no more step data, or with a fault;
 - for a fault, the return code or the kind of check;
 - for a fault, what the error names: the schedule node, the document of a failed check, and the cell, shard, group or element where the section that defines the failure names one;
+- for a fault in a node, the time of its last accepted step (§8.2);
 - the macro step index and time the returned state stands at.
 
 The layout is the runtime's own, and the runtime documents it. No other runtime reads it.
@@ -203,11 +191,11 @@ A runtime that also has a host stepper MAY handle a condition its program does n
 - **Record buffers.** A segment writes what spec/tape.md §2 records into record buffers of fixed capacity: accepted steps, counts, return codes, per-cell and per-shard records, converged unknowns, active sets, `recover` actions, clip and map masks, switching modes, macro-step sizes and reasons. The checkpoints of a run that keeps its history (spec/tape.md §4) are records too. The host drains the buffers at the end of the segment and writes the tape's paths and order (spec/tape.md §1). The form in the buffers is the runtime's own.
 - **A full buffer** ends the segment early, at a macro-step boundary, by the rules of §3.3. No record is lost or overwritten, and the run goes on after the drain.
 - **Rejected steps** leave only their count, as on a host.
-- **Replay** (spec/tape.md §3) is the same schedule with the step sequence as an input in place of the controller. In one configuration on one device it reproduces every accepted state bit for bit.
+- **Replay** (spec/tape.md §3) is the same schedule with the step sequence as an input in place of the controller. It takes the recorded steps and decisions exactly, and reproduces the recorded run's accepted states to the written tolerances, since a replay is usually another compiled program than the forward one. For the same reason a replay does not rerun a controller and compare its counts, as spec/partitioning.md §11 has it for `cell` scope: a device stepper that replays such a leaf keeps each cell's steps in its records. The serialized tape (spec/tape.md §5) still holds the counts only.
 
 ## 10. The adjoint
 
-The discrete adjoint is spec/adjoint.md's, over the frozen tape. A device stepper runs the reverse sweep as device programs too, one call per reversed segment, under the rules of this chapter: the host contact rule, documents as fragments, recorded steps and decisions as inputs, sums in the orders of spec/adjoint.md §6.4 (open question 3 for the default configuration). Its vector–Jacobian products and second-order products are the plan's derivative documents and the per-method steps of spec/adjoint.md §4 and §5, never automatic differentiation of the forward program (§4). The transposed solves use the factors the method's section names.
+The discrete adjoint is spec/adjoint.md's, over the frozen tape. A device stepper runs the reverse sweep as device programs too, one call per reversed segment, under the rules of this chapter: the host contact rule, documents as fragments, recorded steps and decisions as inputs, sums as in §6.1. Its vector–Jacobian products and second-order products are the plan's derivative documents and the per-method steps of spec/adjoint.md §4 and §5, never automatic differentiation of the forward program (§4). The transposed solves use the factors the method's section names.
 
 ## 11. Output, integrands and observed values
 
@@ -218,18 +206,16 @@ The discrete adjoint is spec/adjoint.md's, over the frozen tape. A device steppe
 
 ## 12. Restart
 
-A restart time is a stop at a macro-step boundary. The host downloads the checkpoint contents of spec/tape.md §4 there and writes the file of spec/tape.md §6. A run resumed from it is the rest of the uninterrupted run bit for bit, under the conditions of spec/run-config.md §7.3 and on the same kind of device, in the same configuration (§6.1).
+A restart time is a stop at a macro-step boundary. The host downloads the checkpoint contents of spec/tape.md §4 there and writes the file of spec/tape.md §6. A run resumed from it is the rest of the uninterrupted run bit for bit, under the conditions of spec/run-config.md §7.3 and the condition of §15: the same compiled programs, device and thread count.
 
-A restart file is read by the implementation that wrote it (spec/tape.md §6), a device runtime's included. Beside the fields of spec/tape.md §6, a device runtime's file records the kind of device and the configuration of §6.1. Resuming on another kind of device or in another configuration is refused (`restart_run_mismatch`), as spec/tape.md §6 refuses a file written under another `compiler`: the resumed run would not be the rest of the uninterrupted one bit for bit.
+A restart file is read by the implementation that wrote it (spec/tape.md §6), a device runtime's included. Beside the fields of spec/tape.md §6, a device runtime's file records the kind of device and, in a runtime that offers more than one configuration (§6.3), the configuration. Resuming on another kind of device or in another configuration is refused (`restart_run_mismatch`), as spec/tape.md §6 refuses a file written under another `compiler`. Resuming with another thread count is allowed, and the run then agrees with the uninterrupted one to the written tolerances.
 
 ## 13. The profile
 
 A device stepper reports the run profile of [`profile.md`](profile.md):
 
-- **Counts are exact.** Steps, rejections, Jacobians, factorizations, iterations, trials and substeps are counted in the carry, and mean what spec/profile.md §3 says. The work of padding and frozen lanes, and of results that are not selected (§8.1), is not counted.
-- **Times** are measured where the host can see them, per segment. `run.seconds` is the runs' wall time. The time of a node or a document inside a program is `null` where the runtime cannot measure it. It is never estimated.
-
-*Open question 6:* the profile's format has no place for times per segment, and does not say how the `evaluations` and `served` counts of documents (spec/profile.md §3.5) treat a masked batch. Recommended: add a `segments` section, and count in `served` the active lanes only.
+- **Counts are exact.** Steps, rejections, Jacobians, factorizations, iterations, trials and substeps are counted in the carry, and mean what spec/profile.md §3 says. Counts of batched work count active lanes only: `served` at `lanes` is the active lanes, and a call with none is not an evaluation. The work of padding and frozen lanes, and of results that are not selected (§8.1), is not counted.
+- **Times are per segment.** The report's `segments` section (spec/profile.md §3.6) holds the wall time of each program call, and `run.seconds` the runs'. The time of a node or a document inside a program is `null`. It is never estimated.
 
 ## 14. Configuration
 
@@ -239,26 +225,23 @@ A device stepper reports the run profile of [`profile.md`](profile.md):
 
 ### 14.2 Run-time options
 
-The device is a run-time option of the runtime's API and command line, like the thread count, never a run-config or plan key (D300). So are the capacities of §3.2, the configuration of §6.1, and the choice between loops and unrolling. Unlike the thread count, the device and the configuration can change a result's last bits, as the compiler of a plan's documents does (D237).
+The device is a run-time option of the runtime's API and command line, like the thread count, never a run-config or plan key (D300). So are the capacities of §3.2, the reference-order configuration where a runtime offers it (§6.3), and the choice between loops and unrolling. All of these can change a result's last bits, and on a CPU device so can the thread count, as the compiler of a plan's documents does (D237).
 
-The runtime's output says which device and which configuration a result was computed with, as it does for a measuring run (spec/operator-interface.md §8.1).
+The runtime's output says which device a result was computed on, and in which configuration where it offers more than one, as it does for a measuring run (spec/operator-interface.md §8.1).
 
 ## 15. Reproducibility and agreement
 
-| Comparison | Required | Configuration |
-|---|---|---|
-| Two runs of one program on one device with the same inputs | bitwise | both |
-| Lane capacity, padding, batch composition, lane position, compaction | bitwise | both |
-| Where record buffers or step data cut the run into segments | bitwise | both |
-| A stage loop unrolled or as a device loop | bitwise | contraction off |
-| A device stepper and a host stepper | bitwise expected where the specification fixes the order of the arithmetic | reference-order |
-| A device stepper and any other runtime | the tolerance written in the case (`cross_language`, spec/toy-problems.md §2.1) | default |
+| Comparison | Required |
+|---|---|
+| Two runs of the same compiled program on the same device, with the same thread count and the same inputs | bitwise |
+| A run resumed from a restart file and the uninterrupted run, under that same condition (§12) | bitwise |
+| Everything else: a device stepper against a host stepper or another runtime; two lane capacities, paddings, batch compositions or lane positions; segments of different lengths, or programs with different record-buffer capacities; a loop and its unrolled form; a replay and the recorded run; two kinds of device; two thread counts | the written tolerances |
 
+- For a device stepper this table replaces every other chapter's requirement of equal bits between two results of a run's arithmetic (spec/tape.md §3, spec/partitioning.md §9.1, spec/toy-problems.md §2.1, for example). A conformance check that compares bits compares a device stepper's results at a tolerance written for it.
 - "Bitwise" covers what spec/partitioning.md §9.1 says: states at output times, counts and return codes.
 - A runtime MUST use its compiler's deterministic mode where one exists.
-- In the reference-order configuration, a difference from a host stepper is investigated, not absorbed by a tolerance. Two causes are known and do not count against a runtime: elementary functions (`exp`, `pow` and so on), whose rounding no chapter fixes, and a device compiler that flushes subnormal numbers to zero (D205).
-- In the default configuration a rounding difference in an error estimate can change an accept or reject decision, and every later step. Such cases are compared as step sequences that differ (`rtol_steps_differ`, spec/partitioning.md §9.5).
-- Results on two kinds of device agree to tolerance only.
+- A rounding difference in an error estimate can change an accept or reject decision, and every later step. Such cases are compared as step sequences that differ (`rtol_steps_differ`, spec/partitioning.md §9.5).
+- The optional configuration of §6.3 adds no requirement.
 
 ## 16. Validation
 
@@ -266,13 +249,14 @@ Each construct is checked at every level that applies, from the bottom up:
 
 | Level | Check | Expected |
 |---|---|---|
-| Fragment | A document's fragment inside a caller's program against its stand-alone program, on the same inputs | bitwise, contraction off |
-| Kernel primitive | Each stage sum, norm, factorization and solve against the host's, on random inputs | bitwise in the reference-order configuration |
-| Method | Each method on the toy problems against the host runtimes | bitwise in the reference-order configuration where §15 expects it; the case's tolerance otherwise |
+| Fragment | A document's fragment inside a caller's program against its stand-alone program, on the same inputs | the fragment contract's tolerance |
+| Kernel primitive | Each stage sum, norm, factorization and solve against the host's, on random inputs | a rounding bound written for the primitive |
+| Method | Each method on the toy problems against the host runtimes | the case's tolerance |
 | Schedule node | Each combinator and solve on the conformance cases | as for a method |
 | Model | The EqWeFiC thunderstorm first, then the EqWeFiC chemistry column (D299) | the tolerances of each model's comparison |
-| Determinism | Two runs; lane capacities, paddings and batch compositions; small record buffers against large ones | bitwise |
-| Injected faults | A subscript out of range, a rejected factorization, a Newton cap, a non-finite state, a full record buffer | §8's recovery, or the host's return code |
+| Determinism | The same program run twice; a run resumed from a restart file | bitwise |
+| Invariance | Lane capacities, paddings and batch compositions; small record buffers against large ones; a replay against the recorded run | the written tolerances |
+| Injected faults | A subscript out of range, a rejected factorization, a Newton cap, a non-finite state, a full record buffer | §8's recovery, or the host's return code and what §8.2 returns |
 
 - Tests MAY compare the adjoint with automatic differentiation of a replayed program, as an oracle beside those of spec/adjoint.md §7.
 - Runs on a CPU device gate changes. Runs on an accelerator are made and recorded once per milestone (D299).
@@ -287,16 +271,16 @@ As of 2026-12-24 (D202–D206), Rust's lowered stepper differs from this chapter
 |---|---|
 | §3.3 | When a run between two observed times needs several calls (below), a call ends wherever its count of steps does, which may be inside a macro step, not only at a macro-step boundary. |
 | §3.1, §3.2 | Forcing is not a program input. The values of data with one epoch and of array parameters are packed into the program as constants when it is built, so changing them needs a new program. Data with several epochs is refused. |
-| §8.2, §8.3 | The status word is one number: the index, within the call, of the first entry of the step list (one leaf step, split step or map) that failed, or −1. It carries no return code, node, document or element. The state returned with a fault is the failed entry's, not the last accepted one, and the driver discards it. |
+| §8.2, §8.3 | The status word is one number: the index, within the call, of the first entry of the step list (one leaf step, split step or map) that failed, or −1. It carries no return code, node, document, element or time. The state returned with a fault is the failed entry's, not the last completed macro step's, and the driver discards it. After the host replay a failed run returns the host's error, with no state or time. |
 | §11 | At every observed time the host downloads the whole state, whatever the outputs ask for. |
-| §13 | The profile holds the lowered runs' number, time and macro steps only: no node, document, solve, leaf or subcycle rows, so no counts for them (spec/profile.md §2). |
-| §6.1, §14.2 | The reference-order configuration is no option of the runtime. Contraction is on unless the process sets the compiler's own flag (`XLA_FLAGS=--xla_cpu_max_isa=AVX`), and the lowered step agrees with the host bit for bit only then. |
+| §13 | The profile holds the lowered runs' number, time and macro steps only: no node, document, solve, leaf or subcycle rows, so no counts for them (spec/profile.md §2), and no `segments` section. |
 
 These are choices this chapter permits, not deviations:
 
 - **Host replay.** A call with a fault is replayed on the host stepper from the state it started from, reported and counted (§8.4). The retry without equilibration and the pivoted fallback are taken there rather than in the program.
+- **Bitwise agreement with the host.** The lowered step keeps the host's order, and agrees with it bit for bit when contraction is off, which the process sets with the compiler's own flag (`XLA_FLAGS=--xla_cpu_max_isa=AVX`) (§6.3).
 - **A step capacity.** One call takes at most a fixed number of steps (`ESI_XLA_STEP_KMAX`, default 4096), so a long run between two observed times takes several calls (§3.3).
-- **Refused constructs.** Adaptive and implicit leaves outside a `split_explicit` node's linearized θ-steps, `solve` nodes, subcycles, `every`, `bind_dt` and frozen operators on a leaf, `cell` and `shard` scope, step limits, switching surfaces, integrands, time-varying forcing, the tape and its history, the adjoint, restart files, precisions other than f64, a document's fault scan, and the `split_explicit` options D203 lists. There is therefore no error norm, lane pool, record buffer or restart to compare with §6.2, §7, §9 and §12.
+- **Refused constructs.** Adaptive and implicit leaves outside a `split_explicit` node's linearized θ-steps, `solve` nodes, subcycles, `every`, `bind_dt` and frozen operators on a leaf, `cell` and `shard` scope, step limits, switching surfaces, integrands, time-varying forcing, the tape and its history, the adjoint, restart files, precisions other than f64, a document's fault scan, and the `split_explicit` options D203 lists. There is therefore no error norm, lane pool, record buffer or restart to compare with §6.1, §7, §9 and §12.
 
 ### 17.2 Julia
 
@@ -304,11 +288,4 @@ The Julia runtime has no device stepper and refuses `"xla_step"`. The device pat
 
 ## 18. Open questions
 
-Each is stated, with a recommendation or candidates, where it arises:
-
-1. Contraction of time arithmetic in the default configuration (§5.1).
-2. The shape of the balanced tree (§6.2).
-3. The order of long sums other than the leaf's norms (§6.4).
-4. Guaranteeing lane invariance to capacity in the default configuration (§7).
-5. The state and time a failed run gives back (§8.2).
-6. Segment times and masked batches in the profile (§13).
+None. The questions this chapter's drafts raised are settled in D298, D301 and D302.

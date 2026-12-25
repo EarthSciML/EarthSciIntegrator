@@ -66,11 +66,11 @@ When the schedule's root is a single adaptive `leaf` and `step` has neither `dt`
 
 ### 3.1 What a runtime must preserve
 
-Under `cell` the result of a cell is a function of its own inputs (§2.3). Under `global` and `shard` the value of every stage, Jacobian block, factorization and ratio at a cell is the value the whole-leaf computation gives. A runtime keeps both by these rules:
+Under `cell` the result of a cell is a function of its own inputs (§2.3). Under `global` and `shard` the value of every stage, Jacobian block, factorization and ratio at a cell is the value the whole-leaf computation gives. A host stepper keeps both by these rules; a device stepper follows spec/device.md §7 instead, where a lane agrees to rounding:
 
 1. **No arithmetic across lanes.** No operation reads two lanes of a batch, except to copy, and no lane's arithmetic depends on another lane's values or on which lanes are active. Reductions across cells (§5) are taken outside the batch, in their specified order.
 2. **The same instructions in every lane.** Every operation over a batch runs at the batch's full capacity. A remainder smaller than the capacity is **padded**: the inactive lanes hold a copy of an active lane's inputs (or any finite valid inputs) and their outputs are discarded. There is **no scalar tail**: a runtime never finishes the last lanes of a batch with different code, which could round differently (a scalar `exp` beside a vector one, say).
-3. **Fixed contraction.** Whether a multiply and an add are fused is fixed by the code, never chosen per lane or per call: neither implementation contracts into fused multiply-adds unless the spec says so (spec/methods.md §3.1, §7), and neither builds lane kernels with options that let the compiler contract (Julia `@fastmath`, `muladd`; Rust `mul_add` or fast-math intrinsics). For a device stepper see spec/device.md §6.3 and §7.
+3. **Fixed contraction.** Whether a multiply and an add are fused is fixed by the code, never chosen per lane or per call: neither implementation contracts into fused multiply-adds unless the spec says so (spec/methods.md §3.1, §7), and neither builds lane kernels with options that let the compiler contract (Julia `@fastmath`, `muladd`; Rust `mul_add` or fast-math intrinsics).
 4. **Kernels are lane-exact.** The right-hand-side, Jacobian and time-derivative programs evaluated over lanes give each lane the whole-domain program's value at its cell, bit for bit. EarthSciAST's lane programs promise this for every lane, every capacity and every padding (U3, API_SPEC §5.8); a runtime relies on it and its tests check it (§9.3).
 
 Rules 1–4 make the result of every lane independent of its batch, so lane capacity, padding and grouping never change a value. Rule 5 does the same for failures:
@@ -115,7 +115,7 @@ Every operator is reentrant (spec/operator-interface.md §1, U4): one operator o
 
 ## 5. Ordered reductions (D10)
 
-Every floating-point sum over more than one cell has one order, fixed by the spec, whatever the executors (a device stepper's norms have the two orders of spec/device.md §6.2):
+Every floating-point sum over more than one cell has one order, fixed by the spec, whatever the executors (a device stepper sums in a fixed order of its own, spec/device.md §6.1):
 
 | Reduction | Order |
 |---|---|
@@ -176,7 +176,7 @@ A column leaf is divided into shards of whole columns (§6.1), which need no hal
 
 ### 9.1 What each implementation must show
 
-Within one implementation, on one machine:
+Within one implementation, on one machine (for a device stepper spec/device.md §15 holds instead, and the checks of §9.3 that compare bits compare at a tolerance):
 
 | Scope | Bitwise invariant to |
 |---|---|
@@ -245,7 +245,7 @@ spec/tape.md §2 records, per leaf invocation:
 
 - under `global`: as at M2, the accepted steps `(t_n, h_n)`;
 - under `shard`: per shard in shard order, its cells (when the composition changed since the shard's last record, or on its first), its accepted steps and its counts;
-- under `cell`: per cell, in canonical cell order, its accepted and rejected counts, not its steps (architecture §7.6). A replay re-runs the invocation with the controllers on, from the checkpointed controller states, and checks the counts: under D10 it reproduces every step bitwise.
+- under `cell`: per cell, in canonical cell order, its accepted and rejected counts, not its steps (architecture §7.6). A replay re-runs the invocation with the controllers on, from the checkpointed controller states, and checks the counts: under D10 it reproduces every step bitwise. A device stepper replays recorded steps instead (spec/device.md §9).
 
 In the serialized form (spec/tape.md §5) a `cell` leaf's record carries `"cells": {"accepted": [...], "rejected": [...]}` (arrays in canonical cell order) and an empty `"steps": []`, and a `shard` leaf's carries `"shards": [{"cells": [...], "steps": [...], "accepted": a, "rejected": r}]` (`cells` only when §11 says so). A checkpoint holds each cell's (or shard's) controller state of spec/methods.md §8.6, and, under `shard`, the current composition and the re-sharding signal $R_c$ summed so far in the macro step in progress (§6.2).
 
