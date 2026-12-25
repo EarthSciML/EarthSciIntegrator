@@ -94,6 +94,28 @@ def test_order_check_can_fail(tmp_path):
     assert 1.7 < outcome.measured < 2.3
 
 
+def test_replay_check_can_fail(tmp_path):
+    case = CASES["advection_reaction.subcycle.fixed"]
+    case = replace(case, checks=({"check": "replay"},))
+    runner.run_case(case, tmp_path)
+
+    def outcome():
+        (made,) = check_case(case, tmp_path, "")
+        return made.passed, made.message
+
+    assert outcome()[0]
+    result, tape = (tmp_path / f"{case.id}{end}" for end in (".json", ".tape.jsonl"))
+    states, records = result.read_text(), tape.read_text()
+    raw = json.loads(states)
+    raw["u"][-1][0] = np.nextafter(raw["u"][-1][0], np.inf)  # one bit is enough
+    result.write_text(json.dumps(raw))
+    assert outcome() == (False, "the files are not those of this run")
+    result.write_text(states)
+    tape.write_text(records.replace('"path": "0"', '"path": "7"', 1))
+    passed, message = outcome()
+    assert not passed and "'7'" in message
+
+
 def test_steps_of_an_order_check():
     config = CASES["advection_reaction.subcycle.fixed"].run_config
     leaves = with_step(config, "leaf", 0.25)["schedule"]["sequence"]
