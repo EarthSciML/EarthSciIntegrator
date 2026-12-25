@@ -620,6 +620,8 @@ class Restart:
     times: tuple[float, ...] = ()
     start_from: str | None = None
     """The file to resume, or `"latest"`. Written `from`."""
+    plan_sha256: str | None = None
+    """The identity of the plan, which its restart files carry (spec/tape.md §6)."""
 
 
 @dataclass(frozen=True, kw_only=True)
