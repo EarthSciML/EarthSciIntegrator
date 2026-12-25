@@ -3,7 +3,7 @@
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 import jax
 import numpy as np
@@ -146,6 +146,9 @@ class RunOptions:
     """Whether repeated parts of a schedule are written out or compiled as loops."""
     disable_jit: bool = False
     """Run the same functions without compiling them, for debugging."""
+    correct_stages: Callable[..., Any] | None = None
+    """A `kernels.newton.StageCorrection` for every implicit stage. It is for the checks of a
+    gradient, and a run has none."""
 
 
 @dataclass(frozen=True, kw_only=True)
