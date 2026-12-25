@@ -16,13 +16,16 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from earthsci_integrator import Capacities, ConfigError, RunError, replay, run
+from earthsci_integrator import Capacities, ConfigError, RunError, UnsupportedError, replay, run
+from earthsci_integrator.clock import build_clock
 from earthsci_integrator.host import driver, streams
 from earthsci_integrator.host import run_files as host_files
 from earthsci_integrator.host.restart import file_name, files_in
 from earthsci_integrator.operators.interface import ok
 from earthsci_integrator.output_checks import is_group_name, node_name
+from earthsci_integrator.parts import cut_into_parts
 from earthsci_integrator.problem import Problem, StateLayout
+from earthsci_integrator.program.context import build_context
 from earthsci_integrator.schedule import (
     Control,
     Domain,
@@ -41,8 +44,11 @@ from recorded_runs import assert_same_checkpoints
 from run_files import TIME_UNITS, needs_writer, read_stream, restarting, sink, streamed
 from solve_schedules import coupled_problem
 from solve_schedules import schedule as solves_between_leaves
+from switching_problem import Switching, spec_for
 from test_adjoint_explicit import one_leaf
 from test_forcing import counted
+from test_switching import CELLS, START, crossing, sliding
+from test_switching_forcing import one_record
 
 pytestmark = needs_writer
 
@@ -512,6 +518,78 @@ def test_a_fault_after_a_record_inside_a_macro_step(tmp_path, name):
     times, rows = read_stream(spec.problem, own)
     np.testing.assert_array_equal(times, [0.0, 5.0])
     np.testing.assert_array_equal(rows, [spec.problem.u0, at_five])
+
+
+SURFACES = {
+    "slides at the record": lambda: spec_for(CELLS, START, outputs=[1.0, 2.5, 4.0]),
+    "slides, implicit": lambda: sliding("TRBDF2", outputs=[0.5, 2.0, 4.0]),
+    "crosses between records": lambda: crossing(outputs=[1.0, 3.0, 4.0]),
+    "crosses, Rosenbrock": lambda: crossing("Rodas4", outputs=[1.0, 3.0, 4.0]),
+    "slides, clipped": lambda: sliding(
+        outputs=[0.5, 2.0, 4.0], domain=Domain(nonnegative="all", on_violation="clip")
+    ),
+    "begins on a surface": lambda: spec_for(CELLS, [1.0, *START[1:]], outputs=[0.1, 4.0]),
+}
+
+
+@pytest.mark.parametrize("name", SURFACES)
+def test_a_record_does_not_make_a_leaf_decide_its_mode(tmp_path, modes, name):
+    """The mode between switching surfaces is that of the invocation, which goes on after the
+    record."""
+    spec = SURFACES[name]()
+    own = sink(spec.problem, tmp_path / "out", tuple(spec.output_times[:-1].tolist()))
+    assert run(spec).succeeded
+    jax.effects_barrier()
+    taken = [*modes]
+    modes.clear()
+    assert run(streamed(spec, own)).succeeded
+    jax.effects_barrier()
+    assert len(taken) > 0
+    assert modes == taken
+
+
+@pytest.mark.parametrize("name", SURFACES)
+def test_a_record_changes_nothing_for_a_leaf_with_surfaces(tmp_path, name):
+    spec = SURFACES[name]()
+    own = sink(spec.problem, tmp_path / "out", tuple(spec.output_times[:-1].tolist()))
+    silent, writing = run(spec), run(streamed(spec, own))
+    assert silent.succeeded
+    # The steps end at the crossings, so their times are those of the crossings too.
+    assert repr(writing.tape.records) == repr(silent.tape.records)
+    for count in ("accepted", "rejected", "rhs_calls", "jacobians", "factorizations"):
+        assert getattr(writing, count) == getattr(silent, count), count
+    np.testing.assert_array_equal(writing.states, silent.states)
+    np.testing.assert_array_equal(read_stream(spec.problem, own)[1], silent.states[:-1])
+
+
+def test_a_run_that_cannot_go_on_in_any_mode_keeps_its_records(tmp_path):
+    """A Rosenbrock method cannot slide, as the leaf would from 1 on."""
+    spec = sliding("Rodas4")
+    own = sink(spec.problem, tmp_path / "out", (0.5, 2.0))
+    with pytest.raises(UnsupportedError, match="sliding mode"):
+        run(streamed(spec, own))
+    times, rows = read_stream(spec.problem, own)
+    np.testing.assert_array_equal(times, [0.0, 0.5])
+    # Steps of a constant rate of 1.
+    np.testing.assert_allclose(rows, [[0.0], [0.5]], rtol=1e-14)
+
+
+def test_where_a_mode_goes_on_in_a_macro_step_in_parts(tmp_path):
+    """It is decided again only where data changes that a switching function reads."""
+    level, rate = (one_record([0.0, t], [1.0, 2.0]) for t in (1.3, 2.6))
+
+    def field(xp, u, t, side, level, rate):
+        return xp.where(side < 0, 1.0, -rate)
+
+    operator = Switching(field, lambda xp, u, t, level, rate: u - level, 1, 1, buffers=[0])
+    spec = spec_for(operator, [0.0], forcing=[level, rate], dt=2.0)
+    spec = streamed(spec, sink(spec.problem, tmp_path / "out", (0.5, 3.0)))
+    context = build_context(spec)
+    parts = cut_into_parts(build_clock(spec, context), context)
+    np.testing.assert_array_equal(parts.clock.macro.bounds, [0.0, 0.5, 1.3, 2.0, 2.6, 3.0, 4.0])
+    np.testing.assert_array_equal(parts.rows.continues, [0, 1, 1, 0, 1, 1])
+    np.testing.assert_array_equal(parts.rows.changes, [0, 1, 0, 1, 0, 0])
+    np.testing.assert_array_equal(parts.rows.keeps_mode, [0, 1, 0, 0, 1, 1])
 
 
 def test_a_record_buffer_that_is_too_small_after_a_record(tmp_path):

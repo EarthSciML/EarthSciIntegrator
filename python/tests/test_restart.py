@@ -13,6 +13,7 @@ import subprocess
 from dataclasses import replace
 from pathlib import Path
 
+import jax
 import numpy as np
 import pytest
 
@@ -54,9 +55,12 @@ from run_files import (
     streamed,
 )
 from solve_cases import solve_node
+from switching_problem import spec_for
 from test_chosen_intervals import COURANT, GROWTH, LIMITED, RELAX, every
 from test_forcing import counted
 from test_solve_failures import arctangent, kicked
+from test_switching import CELLS, START, sliding
+from test_switching_forcing import LEVELS, RATES, one_record
 
 pytestmark = needs_writer
 
@@ -266,6 +270,58 @@ def test_a_run_whose_read_failed_goes_on(tmp_path, macro_dt, reached):
     assert (rest.accepted, rest.rhs_calls) == (whole.accepted, whole.rhs_calls)
     for found, wanted in zip(records, expected, strict=True):
         np.testing.assert_array_equal(found, wanted)
+
+
+# Switching surfaces
+
+
+SURFACES = {
+    "one state": (lambda: sliding(dt=0.5, outputs=[4.0]), (0.5, 1.5, 3.0)),
+    "one state, implicit": (lambda: sliding("TRBDF2", dt=0.5, outputs=[4.0]), (1.5, 3.0)),
+    "several, some of which cross": (lambda: spec_for(CELLS, START, dt=0.5), (1.0, 2.5, 3.0)),
+    # The leaf slides at 1.5, and the data changes at 1.7 and 2.6, inside macro steps.
+    "data that the field reads": (
+        lambda: spec_for(
+            RATES, [0.0, 0.3], forcing=[one_record([0.0, 1.7, 2.6], [-0.5, -0.9, 0.4])], dt=0.75
+        ),
+        (1.5, 2.25),
+    ),
+    "data that the functions read": (
+        lambda: spec_for(
+            LEVELS,
+            [0.0, 0.2, 0.9, 1.5],
+            forcing=[one_record([0.0, 1.3, 2.0, 3.1], [1.0, 2.5, 0.9, 0.7])],
+            dt=1.0,
+        ),
+        (1.0, 2.0, 3.0),
+    ),
+}
+
+
+@pytest.mark.parametrize("name", SURFACES)
+def test_a_leaf_with_surfaces_resumes(tmp_path, name):
+    make, times = SURFACES[name]
+    resumed_from_each_file(make(), tmp_path / "files", times)
+
+
+@pytest.mark.parametrize("name", SURFACES)
+def test_the_modes_of_a_resumed_leaf(tmp_path, modes, name):
+    """No file has the mode, because every macro step decides it from what the file has. The
+    modes of the run that goes on are the last of those of the whole run."""
+    make, times = SURFACES[name]
+    spec = make()
+    run(restarting(spec, tmp_path / "files", times))
+    jax.effects_barrier()
+    taken = [*modes]
+    slid = []
+    for file in files_in(tmp_path / "files"):
+        modes.clear()
+        run(restarting(spec, tmp_path / "files", times, str(file)))
+        jax.effects_barrier()
+        assert 0 < len(modes) < len(taken)
+        assert modes == taken[-len(modes) :]
+        slid.append(bool(taken[-len(modes) - 1][1]))
+    assert any(slid)  # it slid up to the time of a file
 
 
 # A run that failed, and plans
