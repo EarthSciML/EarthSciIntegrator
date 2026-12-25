@@ -17,6 +17,7 @@ from ...errors import ConfigError, UnsupportedError
 from ...operators.interface import (
     CellBlockLayout,
     ColumnLayout,
+    DecoupledLayout,
     MatrixLayout,
     SparseBlockLayout,
 )
@@ -29,6 +30,7 @@ from .block_reduction import (
     independent_blocks,
     reduce_blocks,
 )
+from .decoupled import DecoupledSolver
 from .dense import DenseLU
 from .reordered import Reordered
 from .static_block import StaticBlockLU
@@ -36,6 +38,7 @@ from .static_block import StaticBlockLU
 __all__ = [
     "BandedLU",
     "BlockLU",
+    "DecoupledSolver",
     "DenseLU",
     "LinearSolver",
     "ReducedBlockLU",
@@ -77,6 +80,15 @@ def shifted(
     `algebraic` holds (spec/methods.md §14). A diagonal element is `sigma - J[i, i]`,
     rounded once, or `-J[i, i]`, and any other is `-J[i, j]`.
     """
+    if isinstance(layout, DecoupledLayout):
+        inner, diagonal, couplings = layout.parts(jacobian)
+        own = held = None
+        if algebraic is not None:
+            own, held = algebraic[layout.coupled], algebraic[layout.decoupled]
+        diagonal = (sigma if held is None else jnp.where(held, 0.0, sigma)) - diagonal
+        return jnp.concatenate(
+            [shifted(layout.inner, inner, sigma, own).ravel(), diagonal, -couplings]
+        )
     if isinstance(layout, CellBlockLayout):
         own = None if algebraic is None else algebraic[layout.order]
         return shifted(layout.blocks, jacobian, sigma, own)
@@ -117,6 +129,8 @@ def make_solver(
         raise UnsupportedError(f"linsolve {spec.kind!r}", node)
     if spec.refine:
         raise UnsupportedError(f"linsolve {spec.kind!r} with iterative refinement", node)
+    if isinstance(layout, DecoupledLayout):
+        return DecoupledSolver(make_solver(spec, layout.inner, node, elimination), layout)
     where = f" (schedule node {node!r})" if node is not None else ""
     if spec.kind == "banded":
         if not isinstance(layout, ColumnLayout):
