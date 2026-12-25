@@ -1,0 +1,51 @@
+"""What a call of an operator reads of data that changes during a run."""
+
+from typing import NamedTuple
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+
+from ..operators.interface import Forcing
+from ..time_arithmetic import landing_tolerance
+
+
+class ForcingEpochs(NamedTuple):
+    """The data of the epoch that a program call lies in, and of the one that starts at its end.
+
+    No step crosses the start of an epoch, so a call needs no other data. A stage at that very
+    time takes the limit of each parameter from the left: one that brackets the time with two
+    records takes the next epoch's, and one with a single record keeps the current epoch's
+    (spec/operator-interface.md §8.4.1).
+    """
+
+    current: Forcing
+    following: tuple[jax.Array | None, ...] = ()
+    """The next epoch's buffer of each parameter with two records, and `None` for the others.
+    Empty when none has two."""
+    start: jax.Array | np.float64 = np.float64(np.inf)
+    """f64: the time at which the next epoch starts, or infinity if the call ends before it."""
+    kept: Forcing = ()
+    """More buffers, after those of `current`, that never change during a run."""
+
+    @property
+    def at_start(self) -> Forcing:
+        """The buffers of a call at the start of a step or of an interval."""
+        return self.current + self.kept
+
+    def at(self, t: jax.Array) -> tuple[jax.Array, Forcing]:
+        """Return the time of a stage and the buffers it reads.
+
+        A stage of a step that lands on the start of an epoch can miss it by the rounding of
+        `t + c h`. It gets the start itself, so that an operator that blends two records by the
+        time does so on the side whose records it reads.
+        """
+        if all(buffer is None for buffer in self.following):
+            return t, self.at_start
+        # The tolerance is the one by which the step was made to land there.
+        reached = t >= self.start - landing_tolerance(jnp, self.start, self.start)
+        chosen = tuple(
+            now if following is None else jnp.where(reached, following, now)
+            for now, following in zip(self.current, self.following, strict=True)
+        )
+        return jnp.where(reached, self.start, t), chosen + self.kept

@@ -19,6 +19,7 @@ import numpy as np
 
 from ..clock import RunClock, sample_slots
 from ..errors import ConfigError, RunError
+from ..parts import cut_into_parts
 from ..problem import RunSpec
 from ..program.carry import Boundary, Carry
 from ..program.context import BuildContext
@@ -70,11 +71,14 @@ class RunFiles:
         """The work that the run did before it."""
         self._reached = start.t
         self._due: dict[float, list[tuple[int, float, int]]] = defaultdict(list)
-        slots = sample_slots(clock)
-        for number, outputs in enumerate(clock.stream_outputs):
+        self._taken: list[tuple[int, float, tuple[jax.Array, ...]]] = []
+        # A record inside a part of a macro step is at hand only at the end of that part.
+        parts = cut_into_parts(clock, context).clock
+        slots = sample_slots(parts)
+        for number, outputs in enumerate(parts.stream_outputs):
             for output in outputs.tolist():
-                record = number, float(clock.accepted_times[output]), int(slots[output])
-                self._due[float(clock.output_ends[output])].append(record)
+                record = number, float(parts.accepted_times[output]), int(slots[output])
+                self._due[float(parts.output_ends[output])].append(record)
 
     def __enter__(self) -> Self:
         t0 = self.start.t
@@ -108,20 +112,23 @@ class RunFiles:
                 if error is None:
                     raise
 
-    def at_stop(self, t: float, carry: Carry) -> None:
-        """Start to write what is due at the macro-step boundary `t`, which `carry` has reached.
+    def at_stop(self, t: float, carry: Carry, *, completed: bool) -> None:
+        """Take what is due at the stop `t`, which `carry` has reached, and start to write it.
+
+        A stop inside a macro step, which is not `completed` there, is one where data changes.
+        What is taken there is written when the macro step is, and never if it fails.
 
         Waits first if the files of `streams.PENDING_STOPS` stops are unfinished. Raises
         `RunError` if an earlier write failed.
         """
         due = self._due.get(t, ())
-        restart = self._restart is not None and t in self._clock.restart_times
-        if self._writer is None or not (due or restart):
+        restart = completed and self._restart is not None and t in self._clock.restart_times
+        if self._writer is None or not (due or restart or (completed and self._taken)):
             return
-        self._writer.reserve()
-        self._reached = t
+        if completed:
+            self._writer.reserve()
         streams = self._streams.all
-        records = [
+        self._taken += [
             (
                 number,
                 time,
@@ -133,6 +140,10 @@ class RunFiles:
             )
             for number, time, slot in due
         ]
+        if not completed:
+            return
+        self._reached = t
+        records, self._taken = self._taken, []
         point = None
         if restart:
             # Copied, because the next call reuses the memory of the carry.

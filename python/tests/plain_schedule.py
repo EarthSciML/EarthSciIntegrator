@@ -85,18 +85,26 @@ def fires(period, phase, t0, t1):
 
 
 class PlainSchedule:
-    """A run. `limits` has the function `(u, p, t)` of each named step limit."""
+    """A run. `limits` has the function `(u, p, t)` of each named step limit, and `solves` that
+    of each algebraic operator, which returns its unknowns and the iterations it took."""
 
-    def __init__(self, problem, config, *, maps=None, limits=None):
+    def __init__(self, problem, config, *, maps=None, limits=None, solves=None):
         self.problem, self.config = problem, config
-        self.maps, self.limits = maps or {}, limits or {}
+        self.maps, self.limits, self.solves = maps or {}, limits or {}, solves or {}
         self.u, self.p = np.array(problem.u0, dtype=float), np.array(problem.p, dtype=float)
         self.held, self.memory, self.fired = {}, {}, {}
+        self.rejected_trials = 0
         self.records, self.errors = [], []
         self.accepted = self.rejected = self.rhs = 0
         self.floor = -math.inf  # the earliest time at which a map is evaluated
         self.macro = math.nan  # the size of the macro step, once it is known
         self.trial = None  # the values that each leaf holds over a trial
+        self.trials = []
+        """The start, the end and the error of each trial of a subcycle."""
+
+    def reads_at(self, t):
+        """Called with the start of each step, and the time of each map, solve and limit, before
+        what it evaluates. A problem with data that changes takes the data of that time."""
 
     # The run
 
@@ -141,6 +149,7 @@ class PlainSchedule:
         return (min(h, distance) if lands else h), reason, lands
 
     def limit(self, limits, resolution, a):
+        self.reads_at(a)
         least, name = math.inf, None
         for entry in limits:
             if isinstance(entry, MaximumLimit):
@@ -225,8 +234,15 @@ class PlainSchedule:
     def _MapNode(self, node, a, b):
         operator, t = self.maps[node.operator], max(a, self.floor)
         p = self.bound(node, b - a, b - a)
+        self.reads_at(t)
         self.u[operator.writes] = operator.value(self.u.copy(), p, t, b - a)
         self.records.append(PlainRecord(node.id, a, b - a, {"eval_time": t}))
+
+    def _SolveNode(self, node, a, b):
+        self.reads_at(a)
+        z, iterations = self.solves[node.operator](self.u.copy(), self.p, a)
+        self.u[self.problem.operators[node.operator].writes] = z
+        self.records.append(PlainRecord(node.id, a, b - a, {"z": z, "iterations": iterations}))
 
     def _SubcycleNode(self, node, a, b):
         substeps, t = [], a
@@ -299,6 +315,7 @@ class PlainSchedule:
                 error = plain_norm(
                     halves - whole, start[0][writes], halves, abstol, tolerance.reltol, counted
                 )
+                self.trials.append((a, b, error))
                 if math.isfinite(error):
                     self.errors.append(error)
                     q = max(1 / 10, min(1 / 0.2, error ** (1 / (order + 1)) / 0.9))
@@ -309,6 +326,7 @@ class PlainSchedule:
                 if error <= 1:
                     break
                 self._restored(start)
+                self.rejected_trials += 1
                 rejected_end, h = b, min(proposal, most)
             for record in self.records[before:stamped]:
                 record.dt = b - a
@@ -489,6 +507,7 @@ class _Step:
     def begin(self, u, t, h):
         """Evaluate what is held in a step of size `h` from the model state `u` at `t`."""
         run = self.run
+        run.reads_at(t)
         self.p = run.bound(self.leaf, h, self.dt)
         self.given, self.pending = {}, {}
         for name, observeds in self.names.items():
@@ -569,6 +588,7 @@ def assert_same_run(result, plain, *, state_rtol, time_rtol=1e-12):
         LeafRecord,
         MacroRecord,
         MapRecord,
+        SolveRecord,
         SubcycleRecord,
     )
 
@@ -598,6 +618,9 @@ def assert_same_run(result, plain, *, state_rtol, time_rtol=1e-12):
                 assert made.fired == detail["fired"]
                 if made.fired:
                     np.testing.assert_allclose(made.interval, detail["interval"], **close)
+            case SolveRecord():
+                np.testing.assert_allclose(made.z, detail["z"], rtol=state_rtol)
+                assert made.iterations == detail["iterations"]
             case SubcycleRecord():
                 assert made.n == detail["n"]
                 if detail["substeps"]:

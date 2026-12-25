@@ -20,12 +20,13 @@ from ..output_checks import describe
 from ..program.context import BuildContext
 from ..schedule import OutputSink, SplitExplicitNode, StepOptions, walk
 from ..version import SPEC_VERSION
-from .results import Checkpoint, LeafCheckpoint
+from .results import Checkpoint, LeafCheckpoint, SolveCounts
 from .streams import sync
 
 FORMAT = "earthsci-integrator-restart"
 VERSION = 1
 PRODUCER = "python"
+_NO_SOLVES = SolveCounts()
 _NAME = re.compile(r"restart_([0-9]+)\.msgpack")
 
 
@@ -38,9 +39,12 @@ class Counts:
     rhs_calls: int = 0
     jacobians: int = 0
     factorizations: int = 0
+    solves: SolveCounts = _NO_SOLVES
 
     def __add__(self, other: "Counts") -> "Counts":
-        return Counts(**{name: n + getattr(other, name) for name, n in vars(self).items()})
+        own = {name: n + getattr(other, name) for name, n in vars(self).items() if name != "solves"}
+        both = zip(self.solves, other.solves, strict=True)
+        return Counts(**own, solves=SolveCounts(*map(sum, both)))
 
 
 @dataclass(frozen=True, kw_only=True, eq=False)
@@ -124,7 +128,7 @@ def write_file(
 ) -> Path:
     """Write a restart file, which has its name only once it is complete and on the disk."""
     path = directory / file_name(point.checkpoint.macro_index)
-    counts = vars(point.counts)
+    counts = {**vars(point.counts), "solves": point.counts.solves._asdict()}
     content = {
         "format": FORMAT,
         "version": VERSION,
@@ -195,7 +199,10 @@ def read_file(
         theirs, ours = (
             [t for t in each if t <= checkpoint.t] for each in (content["times"], times)
         )
-        counts = Counts(**{name: int(content[name]) for name in vars(Counts())})
+        counts = Counts(
+            **{name: int(content[name]) for name in vars(Counts()) if name != "solves"},
+            solves=SolveCounts(**{k: int(content["solves"][k]) for k in SolveCounts._fields}),
+        )
         records = tuple((s["path"], s["group"], int(s["records"])) for s in content["sinks"])
     except (KeyError, TypeError, ValueError) as error:
         raise refused(f"it is damaged: {error!r}") from error

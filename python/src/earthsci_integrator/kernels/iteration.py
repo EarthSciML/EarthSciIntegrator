@@ -1,0 +1,522 @@
+"""The iterations of a `solve` node: Newton's method, `picard` and `ptc`.
+
+Each repeats a linear solve and a step until the residual is small (spec/methods.md §15.2 to
+§15.5). Where the blocks of the linear system do not depend on each other, each can stop on
+its own, and one that has stopped keeps its iterate while the others go on.
+"""
+
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from typing import Any, NamedTuple
+
+import jax
+import jax.numpy as jnp
+from jax import lax
+
+from ..operators.interface import DocumentFault, Evaluation, FrozenSamples, no_document_fault
+from .algebraic import (
+    AlgebraicSystem,
+    Attempt,
+    Blocks,
+    SolveWork,
+    Start,
+    add_work,
+    more_work,
+    no_work,
+)
+from .explicit import first_failed
+from .line_search import Search, SecondStep, search
+from .linear.rows import by_position, by_row, product, system_matrix
+
+_SLOWEST_CONTRACTION = 0.5
+"""The ratio of successive residual norms above which `chord` forms a new Jacobian."""
+
+
+@dataclass(frozen=True)
+class RelativeChange:
+    """The test on the change of an observed between two iterates."""
+
+    observed: str
+    tolerance: float
+    slices: tuple[int, int] | None = None
+    """The stride and the count of the slices of the norm `l1_by`, or `None` for the 2-norm."""
+
+    def met(self, new: jax.Array, old: jax.Array) -> jax.Array:
+        return self._norm(new - old) <= self.tolerance * self._norm(new)
+
+    def _norm(self, x: jax.Array) -> jax.Array:
+        if self.slices is not None:
+            stride, count = self.slices
+            place = jnp.arange(x.size) // stride % count
+            x = jax.ops.segment_sum(jnp.abs(x), place, count)
+        return jnp.sqrt(jnp.sum(x * x))
+
+
+@dataclass(frozen=True, kw_only=True)
+class Convergence:
+    """When an attempt has converged, and after how many iterations it fails."""
+
+    residual: float
+    """The bound on the residual norm, infinite where it is not tested."""
+    change: RelativeChange | None
+    maxiter: int
+    by_block: bool
+    """Whether each block of the linear system takes a step length of its own, and stops on
+    its own where the blocks are independent."""
+
+
+@dataclass(frozen=True, kw_only=True)
+class NewtonStep:
+    """Newton's method, or `picard`, which takes the Jacobian with some observeds frozen."""
+
+    backtracking: bool = False
+    chord: bool = False
+    shift: float | None = None
+    frozen: tuple[str, ...] = ()
+    """The observeds that `picard` freezes."""
+    relaxes_frozen: bool = False
+    """Whether an attempt of the node relaxes some of them."""
+
+
+@dataclass(frozen=True, kw_only=True)
+class PseudoTimeStep:
+    """Pseudo-transient continuation, `ptc`. `growth` is infinite where it has no cap."""
+
+    dt0: float
+    growth: float
+    dt_min: float
+
+
+class _Iterate(NamedTuple):
+    """What the loop carries."""
+
+    z: jax.Array
+    g: jax.Array
+    """G at `z`."""
+    values: Mapping[str, jax.Array]
+    """The observeds at `z`, where the convergence test reads one."""
+    on: jax.Array
+    """bool[blocks]: those that still iterate."""
+    memory: Any
+    """What the method keeps from one iteration to the next."""
+    iterations: jax.Array
+    failed: jax.Array
+    work: SolveWork
+    fault: DocumentFault
+
+
+class _Step(NamedTuple):
+    """The result of an iteration."""
+
+    z: jax.Array
+    g: jax.Array
+    usable: jax.Array
+    memory: Any
+    work: SolveWork
+    fault: DocumentFault
+
+
+def iterate(
+    system: AlgebraicSystem,
+    method: NewtonStep | PseudoTimeStep,
+    test: Convergence,
+    start: Start,
+) -> Attempt:
+    """Return where the method ends from `start`."""
+    whole = Blocks.whole(start.z.size)
+    groups = system.linear_blocks if test.by_block else whole
+    alone = (
+        test.by_block
+        and system.independent
+        and test.change is None
+        and not (isinstance(method, NewtonStep) and method.frozen)
+    )
+    blocks = groups if alone else whole
+    box, scale = start.box, start.scale
+    solve = _Solve(system, method, start, groups, blocks)
+
+    def unconverged(z: jax.Array, g: jax.Array) -> jax.Array:
+        return ~(blocks.largest(jnp.abs(box.residual(z, g))) <= test.residual)
+
+    def finite(z: jax.Array, g: jax.Array) -> jax.Array:
+        return jnp.all(jnp.isfinite(box.residual(z, scale * g)))
+
+    def keep_going(state: _Iterate) -> jax.Array:
+        return jnp.any(state.on) & ~state.failed & (state.iterations < test.maxiter)
+
+    def advance(state: _Iterate) -> _Iterate:
+        step = solve.step(state)
+        z, g, values, fault = step.z, step.g, state.values, step.fault
+        failed = ~step.usable | ~finite(z, g)
+        on, work = state.on & unconverged(z, g), step.work
+        if test.change is not None:
+            observeds = system.observeds
+            assert observeds is not None
+            name = test.change.observed
+            # A failed iterate has no observeds: nothing is evaluated there.
+            values, sampled = lax.cond(
+                failed,
+                lambda z: (state.values, no_document_fault()),
+                lambda z: _values_and_fault(observeds, z, start.p),
+                z,
+            )
+            work = more_work(work, observeds=~failed)
+            fault = first_failed(fault, sampled)
+            failed |= sampled.check >= 0
+            on = state.on & (unconverged(z, g) | ~test.change.met(values[name], state.values[name]))
+        return _Iterate(
+            z=z,
+            g=g,
+            values=values,
+            on=on,
+            memory=step.memory,
+            iterations=state.iterations + 1,
+            failed=failed,
+            work=add_work(state.work, work),
+            fault=fault,
+        )
+
+    failed = ~finite(start.z, start.g) | (start.fault.check >= 0)
+    on = unconverged(start.z, start.g) if test.change is None else jnp.ones(blocks.count, bool)
+    end = lax.while_loop(
+        keep_going,
+        advance,
+        _Iterate(
+            z=start.z,
+            g=start.g,
+            values=start.values if test.change is not None else {},
+            on=on,
+            memory=solve.memory(),
+            iterations=jnp.int32(0),
+            failed=failed,
+            work=no_work(),
+            fault=start.fault,
+        ),
+    )
+    converged = ~end.failed & ~jnp.any(end.on)
+    return Attempt(
+        z=end.z,
+        g=end.g,
+        converged=converged,
+        iterations=end.iterations,
+        report=(),
+        work=more_work(end.work, iterations=end.iterations),
+        # Trials that a line search left can have failed checks.
+        fault=jax.tree.map(
+            lambda none, own: jnp.where(converged, none, own), no_document_fault(), end.fault
+        ),
+    )
+
+
+def _values_and_fault(
+    observeds: Callable[[jax.Array, jax.Array], FrozenSamples], z: jax.Array, p: jax.Array
+) -> tuple[Mapping[str, jax.Array], DocumentFault]:
+    samples = observeds(z, p)
+    return samples.values, samples.fault
+
+
+class _Chord(NamedTuple):
+    """What `chord` keeps."""
+
+    jacobian: jax.Array
+    renew: jax.Array
+    """bool[blocks]: those that form a new Jacobian in the next iteration."""
+
+
+class _Linear(NamedTuple):
+    """The solution of a linear system whose matrix has a shift."""
+
+    s: jax.Array
+    singular: jax.Array
+    """bool[linear blocks]: those that could not be factored."""
+    usable: jax.Array
+    """Whether every block was factored and every element of `s` is finite."""
+    shift: jax.Array
+    """f64[linear blocks]: the shift that was used."""
+    factorizations: jax.Array
+
+
+@dataclass(frozen=True, eq=False)
+class _Solve:
+    """One attempt of a method."""
+
+    system: AlgebraicSystem
+    method: NewtonStep | PseudoTimeStep
+    start: Start
+    groups: Blocks
+    """The unknowns that take one step length or one pseudo-time step."""
+    blocks: Blocks
+    """Those that stop together."""
+
+    def memory(self) -> Any:
+        """Return what the method keeps, before the first iteration."""
+        method, system = self.method, self.system
+        if isinstance(method, PseudoTimeStep):
+            return jnp.full(self.groups.count, method.dt0)
+        if method.chord:
+            assert system.layout is not None
+            return _Chord(jnp.zeros(system.layout.shape), jnp.ones(self.blocks.count, bool))
+        if method.relaxes_frozen:
+            return {name: self._zeros_of(name) for name in self.start.frozen_factors}
+        return ()
+
+    def _zeros_of(self, name: str) -> jax.Array:
+        assert self.system.observeds is not None
+        shapes = jax.eval_shape(self.system.observeds, self.start.z, self.start.p).values
+        return jnp.zeros(shapes[name].shape, shapes[name].dtype)
+
+    def step(self, state: _Iterate) -> _Step:
+        if isinstance(self.method, PseudoTimeStep):
+            return self._pseudo_time(self.method, state)
+        return self._newton(self.method, state)
+
+    # The methods
+
+    def _pseudo_time(self, method: PseudoTimeStep, state: _Iterate) -> _Step:
+        box, groups, z, delta = self.start.box, self.groups, state.z, state.memory
+        moving = self.blocks.spread(state.on)
+        g = self.start.scale * state.g
+        # A component at a bound stays there while its rate points out of the box.
+        held = ((z <= box.lower) & (g <= 0)) | ((z >= box.upper) & (g >= 0))
+        jacobian = self.system.jacobian(z, self.start.p, {})
+        free = moving & ~held
+        solved = self._solve(
+            jacobian.value, 1.0 / groups.spread(delta), jnp.where(free, g, 0.0), free, moving
+        )
+        s = jnp.where(free, solved.s, 0.0)
+        new = jnp.where(moving, box.project(z + self.start.underrelax * s), z)
+        made = self._residual_after(solved, new)
+        g_new = jnp.where(moving, made.value, state.g)
+
+        before = groups.largest(jnp.abs(box.residual(z, g)))
+        after = groups.largest(jnp.abs(box.residual(new, self.start.scale * g_new)))
+        zero = after == 0
+        growth = jnp.where(
+            zero, method.growth, jnp.minimum(method.growth, before / jnp.where(zero, 1.0, after))
+        )
+        grown = jnp.maximum(delta * growth, method.dt_min)
+        keeps = ~groups.any(moving)
+        if groups.count > 1:
+            # The next solve of a block needs its shift.
+            keeps |= zero & jnp.isinf(method.growth)
+        return _Step(
+            z=new,
+            g=g_new,
+            usable=solved.usable,
+            memory=jnp.where(keeps, delta, grown),
+            work=more_work(
+                no_work(),
+                jacobians=1,
+                residuals=solved.usable,
+                factorizations=solved.factorizations,
+            ),
+            fault=first_failed(jacobian.fault, made.fault),
+        )
+
+    def _newton(self, method: NewtonStep, state: _Iterate) -> _Step:
+        box, scale, p = self.start.box, self.start.scale, self.start.p
+        z, on = state.z, state.on
+        moving = self.blocks.spread(on)
+        jacobian, residual, memory, work, fault = self._jacobian(method, state)
+        g = scale * residual
+        held = box.held(z, g)
+        r = box.residual(z, g)
+        free = moving & ~held
+        b = jnp.where(moving, -r, 0.0)
+
+        blocks = self.system.linear_blocks
+        shift = fallback = jnp.zeros(blocks.count)
+        needed = moving
+        if method.shift is not None:
+            shift, fallback = _shifts(method.shift, r, box.upper - box.lower, blocks)
+            if self.system.block_solve:
+                needed = moving & blocks.spread(blocks.any(b != 0))
+
+        def solve(shift: jax.Array) -> _Linear:
+            solved = self._solve(jacobian, blocks.spread(shift), b, free, needed)
+            # The row of a held unknown is the identity's, so its step is exact.
+            s = self.start.underrelax * jnp.where(free, solved.s, b)
+            return solved._replace(s=s, shift=shift)
+
+        first = solve(shift)
+        if method.shift is not None and self.system.bounded:
+            # A block that is singular without a shift takes the one that it has in reserve.
+            again = first.singular & (fallback != 0)
+            repeated = lax.cond(
+                jnp.any(again) & jnp.all(again | ~first.singular),
+                lambda first: solve(jnp.where(again, fallback, shift)),
+                lambda first: first._replace(factorizations=jnp.int64(0)),
+                first,
+            )
+            first = repeated._replace(factorizations=first.factorizations + repeated.factorizations)
+
+        def second(decided: jax.Array) -> SecondStep:
+            undecided = blocks.any(~self.groups.spread(decided))
+            retry = undecided & (fallback != 0) & (first.shift == 0)
+
+            def shifted(s: jax.Array) -> SecondStep:
+                solved = solve(jnp.where(retry, fallback, first.shift))
+                return SecondStep(solved.s, solved.usable, solved.factorizations)
+
+            return lax.cond(
+                jnp.any(retry),
+                shifted,
+                lambda s: SecondStep(s, jnp.bool_(False), jnp.int64(0)),
+                first.s,
+            )
+
+        work = more_work(work, factorizations=first.factorizations)
+        shortened = jnp.zeros(self.groups.count, bool)
+        if method.backtracking:
+            has_second = method.shift is not None and self.system.bounded
+            found = search(
+                Search(
+                    residual=lambda at: self.system.residual(at, p),
+                    box=box,
+                    scale=scale,
+                    groups=self.groups,
+                    separable=self.groups is self.blocks and self.groups.count > 1,
+                    z=z,
+                    g=state.g,
+                    moving=moving & first.usable,
+                    held=held,
+                ),
+                first.s,
+                second if has_second else None,
+                bounded=self.system.bounded,
+            )
+            new, g_new, shortened = found.z, found.g, found.shortened
+            work = more_work(work, residuals=found.evaluations, factorizations=found.factorizations)
+            fault = first_failed(fault, found.fault)
+        else:
+            new = jnp.where(moving, box.project(z + first.s), z)
+            made = self._residual_after(first, new)
+            g_new = jnp.where(moving, made.value, state.g)
+            work = more_work(work, residuals=first.usable)
+            fault = first_failed(fault, made.fault)
+
+        if method.chord:
+            size = self.blocks.largest
+            r_new = box.residual(new, scale * g_new)
+            slow = size(jnp.abs(r_new)) > _SLOWEST_CONTRACTION * size(jnp.abs(r))
+            changed = self.blocks.any(held != box.held(new, scale * g_new))
+            cut = self.blocks.any(self.groups.spread(shortened))
+            memory = memory._replace(renew=on & (cut | slow | changed))
+        return _Step(new, g_new, first.usable, memory, work, fault)
+
+    def _residual_after(self, solved: _Linear, z: jax.Array) -> Evaluation:
+        """Return G at the end of a step, which is not evaluated if the linear solve failed."""
+        return lax.cond(
+            solved.usable,
+            lambda z: self.system.residual(z, self.start.p),
+            lambda z: Evaluation(jnp.zeros_like(z), no_document_fault()),
+            z,
+        )
+
+    def _jacobian(
+        self, method: NewtonStep, state: _Iterate
+    ) -> tuple[jax.Array, jax.Array, Any, SolveWork, DocumentFault]:
+        """Return the matrix and the residual that a step solves with, both without the scale,
+        and what the method keeps."""
+        system, z, p = self.system, state.z, self.start.p
+        layout = system.layout
+        assert layout is not None
+        work, one = no_work(), jnp.int64(1)
+        if method.chord:
+            kept: _Chord = state.memory
+
+            def form(_: jax.Array) -> tuple[jax.Array, DocumentFault, jax.Array]:
+                made = system.jacobian(z, p, {})
+                renewed = by_row(layout, self.blocks.spread(kept.renew))
+                return jnp.where(renewed, made.value, kept.jacobian), made.fault, one
+
+            jacobian, fault, formed = lax.cond(
+                jnp.any(kept.renew),
+                form,
+                lambda jacobian: (jacobian, no_document_fault(), jnp.int64(0)),
+                kept.jacobian,
+            )
+            work = more_work(work, jacobians=formed)
+            return jacobian, state.g, kept._replace(jacobian=jacobian), work, fault
+        if not method.frozen:
+            made = system.jacobian(z, p, {})
+            return made.value, state.g, state.memory, more_work(work, jacobians=1), made.fault
+
+        assert system.observeds is not None
+        fault = no_document_fault()
+        values = state.values
+        if not values:
+            samples = system.observeds(z, p)
+            values, fault = samples.values, samples.fault
+            work = more_work(work, observeds=1)
+        if not method.relaxes_frozen:
+            made = system.jacobian(z, p, values)
+            work = more_work(work, jacobians=1)
+            return made.value, state.g, (), work, first_failed(fault, made.fault)
+
+        relaxed = {
+            name: jnp.where(
+                state.iterations == 0,
+                values[name],
+                factor * values[name] + (1.0 - factor) * state.memory[name],
+            )
+            for name, factor in self.start.frozen_factors.items()
+        }
+        made = system.jacobian(z, p, {**values, **relaxed})
+        fault = first_failed(fault, made.fault)
+
+        def moved(_: jax.Array) -> tuple[jax.Array, DocumentFault, jax.Array]:
+            exact = system.jacobian(z, p, values)
+            return product(layout, made.value - exact.value, z), exact.fault, one
+
+        # The residual with the relaxed observeds, if it is affine in the unknowns.
+        change, exact_fault, formed = lax.cond(
+            jnp.any(jnp.stack(list(self.start.frozen_factors.values())) != 1.0),
+            moved,
+            lambda z: (jnp.zeros_like(z), no_document_fault(), jnp.int64(0)),
+            z,
+        )
+        work = more_work(work, jacobians=1 + formed)
+        return made.value, state.g + change, relaxed, work, first_failed(fault, exact_fault)
+
+    # The linear system
+
+    def _solve(
+        self,
+        jacobian: jax.Array,
+        shift: jax.Array,
+        b: jax.Array,
+        free: jax.Array,
+        needed: jax.Array,
+    ) -> _Linear:
+        """Solve `(shift I - scale jacobian) s = b` in the rows of the `free` unknowns, and
+        `s = b` in the others. Only the blocks of the `needed` ones have to be solvable."""
+        layout, solver = self.system.layout, self.system.solver
+        assert layout is not None and solver is not None
+        blocks = self.system.linear_blocks
+        needed = blocks.spread(blocks.any(needed))
+        matrix = system_matrix(layout, jacobian, self.start.scale, shift, ~free | ~needed)
+        factors, usable = solver.factor(matrix)
+        s = solver.solve(factors, b)
+        singular = blocks.any(needed & ~by_position(layout, usable))
+        return _Linear(
+            s=jnp.where(needed, s, 0.0),
+            singular=singular,
+            usable=~jnp.any(singular) & jnp.all(jnp.isfinite(s) | ~needed),
+            shift=blocks.largest(shift),
+            factorizations=jnp.any(needed).astype(jnp.int64),
+        )
+
+
+def _shifts(
+    factor: float, r: jax.Array, width: jax.Array, blocks: Blocks
+) -> tuple[jax.Array, jax.Array]:
+    """Return the shift of each block, and the one to use if a step without any fails, which
+    is zero where there is none (spec/methods.md §15.3)."""
+    size = jnp.abs(r)
+    has_box = jnp.isfinite(width) & (width > 0)
+    relative = blocks.largest(jnp.where(has_box, size / jnp.where(has_box, width, 1.0), 0.0))
+    absolute = factor * blocks.largest(size)
+    waits = blocks.any(has_box) & (relative == 0)
+    shift = jnp.where(relative > 0, factor * relative, jnp.where(waits, 0.0, absolute))
+    return shift, jnp.where(waits, absolute, 0.0)

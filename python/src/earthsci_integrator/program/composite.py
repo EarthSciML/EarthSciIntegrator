@@ -2,6 +2,7 @@
 
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from functools import partial
 from itertools import chain
 from typing import NamedTuple, cast
 
@@ -58,6 +59,10 @@ class Passed(NamedTuple):
     """The values of each group of handed-on observeds that has begun, by its number."""
 
 
+type HandedToLimits = Mapping[str, Mapping[str, jax.Array]]
+"""For each step limit that reads handed-on observeds, their values by its own names."""
+
+
 @dataclass(frozen=True, eq=False)
 class _Children:
     """Runs the children of a `sequence` node, some at a time."""
@@ -110,13 +115,8 @@ class _Children:
             )
             handed: dict[str, jax.Array] = {}
             for number, group in enumerate(self.groups):
-                if group.first == k:
-                    samples = call_operator(
-                        group.sample, carry.u, carry.p, interval.t0, inputs.buffers
-                    )
-                    values[number] = samples.values
-                    number_of_child = self.context.node_numbers[child.id]
-                    carry = _checked(carry, samples.fault, number_of_child, interval.t0)
+                if group.first == k and number not in values:
+                    carry, values[number] = self._begin(group, carry, interval.t0, inputs)
                 if isinstance(child, MapNode) and group.first <= k <= group.last:
                     names = group.readers.get(child.operator, {})
                     handed |= {own: values[number][name] for own, name in names.items()}
@@ -124,6 +124,28 @@ class _Children:
             carry, _ = self.functions[k](carry, shared, interval, inputs)
             states.append(carry.u)
         return carry, Passed(tuple(states), values)
+
+    def _begin(
+        self, group: HandedObserveds, carry: Carry, t: jax.Array, inputs: SegmentInputs
+    ) -> tuple[Carry, Mapping[str, jax.Array]]:
+        """Return the values of a group at the entry of its first child."""
+        samples = call_operator(group.sample, carry.u, carry.p, t, inputs.buffers)
+        child = self.context.node_numbers[self.node.children[group.first].id]
+        return _checked(carry, samples.fault, child, t), samples.values
+
+    def before_limits(
+        self, first: int, carry: Carry, passed: Passed, t: jax.Array, inputs: SegmentInputs
+    ) -> tuple[Carry, Passed, HandedToLimits]:
+        """Evaluate the groups that limits read at the entry of child `first`, and return what
+        each limit reads (spec/plan.md §6.14)."""
+        values, read = dict(passed.handed), dict[str, dict[str, jax.Array]]()
+        for number, group in enumerate(self.groups):
+            if group.first == first and group.limit_readers:
+                carry, values[number] = self._begin(group, carry, t, inputs)
+                for limit, names in group.limit_readers.items():
+                    own = {name: values[number][observed] for name, observed in names.items()}
+                    read.setdefault(limit, {}).update(own)
+        return carry, passed._replace(handed=values), read
 
 
 def build_sequence(node: SequenceNode, context: BuildContext) -> NodeFunction:
@@ -152,20 +174,27 @@ class Staged:
     """Runs them at a time."""
     rest: Callable[[Carry, Local, Passed, Interval, SegmentInputs], Carry]
     """Runs what follows them over the interval."""
+    before_limits: Callable[
+        [Carry, Passed, jax.Array, SegmentInputs], tuple[Carry, Passed, HandedToLimits]
+    ]
+    """Evaluates, at a time between the two, what the limits read of what `rest` hands on."""
 
     @classmethod
     def of(cls, node: ScheduleNode, after: str | None, context: BuildContext) -> "Staged":
-        if after is None:
+        if after is None and not _hands_to_limits(node, context):
             function = nodes.build_node(node, context)
             return cls(
                 lambda carry, local, t, inputs: (carry, Passed((), {})),
                 lambda carry, local, passed, interval, inputs: function(
                     carry, local, interval, inputs
                 )[0],
+                lambda carry, passed, t, inputs: (carry, passed, {}),
             )
         assert isinstance(node, SequenceNode)  # checked where the configuration is read
         whole = _Children.of(node, context)
-        first = [child.id for child in node.children].index(after) + 1
+        first = 0
+        if after is not None:
+            first = [child.id for child in node.children].index(after) + 1
 
         def lead(
             carry: Carry, local: Local, t: jax.Array, inputs: SegmentInputs
@@ -179,7 +208,11 @@ class Staged:
             others = range(first, len(node.children))
             return whole.run(others, carry, local, passed, interval, inputs)[0]
 
-        return cls(lead, rest)
+        return cls(lead, rest, partial(whole.before_limits, first))
+
+
+def _hands_to_limits(node: ScheduleNode, context: BuildContext) -> bool:
+    return any(each.node == node.id and each.limit_readers for each in context.problem.handed)
 
 
 def build_root(context: BuildContext) -> NodeFunction:
@@ -213,7 +246,7 @@ def build_limited_step(context: BuildContext) -> MacroStepFunction:
         carry, passed = staged.lead(carry, Local(), t, inputs)
         # The time is one of the stops or lies between two, bit for bit.
         stop = inputs.stops[jnp.searchsorted(inputs.stops, t, side="right")]
-        carry, end = limits.next_end(carry, t, stop, inputs)
+        carry, end = limits.next_end(carry, t, stop, inputs, {})
         interval = make_interval(t, end)
         return staged.rest(carry, Local(), passed, interval, inputs), interval
 
