@@ -23,5 +23,26 @@ class EsmValidationTest(unittest.TestCase):
         self.assertIn("inline_array_shape_mismatch", failures[0])
 
 
+class ResultFilesTest(unittest.TestCase):
+    def check(self, results):
+        """The failures reported for a directory of files, name -> JSON value."""
+        validator = tier0.Draft202012Validator(tier0.load(tier0.SCHEMAS / "result.schema.json"))
+        with tempfile.TemporaryDirectory() as directory:
+            for name, result in results.items():
+                (Path(directory) / name).write_text(json.dumps(result), encoding="utf-8")
+            failures = []
+            checked = tier0.check_results(failures, [Path(directory)], validator)
+        self.assertEqual(checked, len(results))
+        return failures
+
+    def test_every_producer_and_what_is_rejected(self):
+        result = {"case": "a", "t": [0], "u": [[1]], "stats": {"accepted": 0, "rejected": 0}}
+        for producer in ("julia", "rust", "python", "reference"):
+            self.assertEqual(self.check({"a.json": {**result, "producer": producer}}), [])
+        self.assertIn("producer", self.check({"a.json": {**result, "producer": "other"}})[0])
+        self.assertIn("case 'a'", self.check({"b.json": {**result, "producer": "python"}})[0])
+        self.assertIn("no result files", self.check({})[0])
+
+
 if __name__ == "__main__":
     unittest.main()
