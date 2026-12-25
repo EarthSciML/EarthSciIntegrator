@@ -811,11 +811,9 @@ impl ForcingTimeline {
     /// `default` (D218): the run-time option to run a loaded plan again
     /// with other array parameters, as [`crate::schedule::RunSpec::forward`]
     /// takes other scalar parameters and initial states. The documents read
-    /// array parameters from run-time slots only when the plan binds one by
-    /// `uses_increment` or the plan was loaded with
-    /// [`crate::planned::load_plan_with_array_inputs`] naming it; under
-    /// named slots, setting another the documents declare is an error
-    /// (D265). Returns the number
+    /// array parameters from run-time slots only when the plan was loaded with
+    /// [`crate::planned::load_plan_with_array_inputs`] naming them; setting
+    /// another the documents declare is an error (D265, D309). Returns the number
     /// of the documents' programs that read it; setting one that a solve
     /// read when the plan was loaded (a bound or a scale) is an error, as is
     /// a value of the wrong length. Update a field held in `p` through its
