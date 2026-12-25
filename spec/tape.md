@@ -41,7 +41,7 @@ Stage values are **not** on the tape. The adjoint recomputes them by replaying e
 
 ## 3. Replay
 
-Replay re-executes an invocation with the step sequence taken from the tape instead of the controller: the controller is not consulted, and each `h_n` is used as recorded. Under D10 a replay from the same starting state reproduces every stage and every accepted state bitwise. The conformance check `replay` (spec/toy-problems.md §2.1) verifies this.
+Replay re-executes an invocation with the step sequence taken from the tape instead of the controller: the controller is not consulted, and each `h_n` is used as recorded. Under D10 a replay from the same starting state reproduces every stage and every accepted state bitwise (on a device stepper, to tolerance: spec/device.md §9). The conformance check `replay` (spec/toy-problems.md §2.1) verifies this.
 
 *Informative.* Architecture §10 also allows replaying with the controller on, verified by step counts, which is what makes per-cell step sizes cheap to tape at M3. At M1 the recorded sequence is used.
 

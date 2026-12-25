@@ -357,12 +357,14 @@ The run config names no data: where the data is, which records a parameter recei
 
 ### 7.5 `backend`
 
-Which stepper runs the schedule (D202). The value is one of two strings; the default is `"host"`.
+Which of a runtime's steppers runs the schedule (D202). The value is one of two strings; the default is `"host"`. The first two bullets describe a runtime with both steppers, as Rust's is.
 
 - `"host"`: the schedule interpreter runs the steps on the host and evaluates each operator's documents with the compiler the runtime loads them with.
 - `"xla_step"`: the whole step is lowered to one XLA program, which advances the state over a run of steps without returning to the host between them. Every operator's documents must be built with the `xla` compiler. A runtime that does not lower a construct the schedule uses refuses the run, naming the construct (`Unimplemented`); it does not fall back to the host.
 
 The two backends take the same steps with the same methods. Their results agree to rounding, and bitwise when the XLA program does not contract multiply-adds (D202). A lowered step that fails, or whose linear solve the host would take differently than the lowered one (a retry without row equilibration or with pivoted dense LU, D203), is replayed on the host from the state its run of steps started from, so its result or its error is the host's. A fail-closed check a document carries (a read out of range) is a fault of the lowered step in the same way. The planner copies the key into the plan (spec/plan.md §3), so a plan records the stepper it was made for. A runtime that has no lowered stepper accepts `"host"` and refuses `"xla_step"`; the Julia runtime does so at 0.1.0.
+
+A runtime whose only stepper is a device stepper (spec/device.md) accepts both values and runs that stepper for either (D295), its documents built by the compiler its stepper needs. It has no host to replay a step on, so its recoveries are inside its programs (spec/device.md §8), and its results are compared with other runtimes' at the cross-language tolerance.
 
 ### 7.6 `passes`
 

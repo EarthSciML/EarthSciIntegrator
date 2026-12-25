@@ -21,7 +21,7 @@ repository.workspace = true
 # 0.20.1 provides the XLA fragments used by the whole-step backend.
 earthsci-ast = { version = "0.23.0", default-features = false, features = ["solve"] }
 # Reading the plan's band positions (esm-jacobian-spec §4).
-earthsci-astdiff = "0.9.6"
+earthsci-astdiff = "=0.9.6"
 # The planner's canonical order, derived-document evaluation and band
 # scatter (its `numeric` module), shared so that a plan is read the way it
 # was checked.

@@ -437,6 +437,8 @@ Yes, and the design already allows it.
 
 ### 7.8 GPU via XLA (Julia, v1; D15)
 
+*The normative text for device steppers is [`../spec/device.md`](../spec/device.md) (D296); this section keeps the design reasoning.*
+
 **Shape of the GPU path.**
 - Each leaf step (RHS, stages, linear solves, error norm, controller) is lowered to **one XLA program**, traced by Reactant from the same kernel-layer code the native CPU path runs.
 - The RHS and band models come from EarthSciAST's direct StableHLO emitter (U13), so there is no buffer handoff between XLA and CUDA.
