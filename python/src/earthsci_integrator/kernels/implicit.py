@@ -35,6 +35,8 @@ class ImplicitResult(NamedTuple):
     work: Work
     fault: DocumentFault
     """The first check that failed in the step's evaluations, if any."""
+    stages: jax.Array | None = None
+    """[stages, states]: the state of each stage of a singly diagonally implicit method."""
 
 
 class PreviousStep(NamedTuple):
@@ -133,14 +135,17 @@ def sdirk_step(
         raise UnsupportedError(f"alg {tab.name!r} as a singly diagonally implicit method")
     attempt = _Attempt(linear, u, t, h, tab.A[-1][-1])
     z: list[jax.Array] = []
+    states: list[jax.Array] = []
     guess = jnp.zeros_like(u)
     for i in range(tab.stages):
         if i == 0 and tab.explicit_first_stage:
             z.append(h * attempt.evaluate(f, u, t))
+            states.append(u)
             continue
         known = add_up([u, *terms(tab.A[i], 1.0, z)])
         guess = attempt.solve_stage(f, known, stage_time(jnp, t, tab.c[i], h), guess, newton)
         z.append(guess)
+        states.append(known + attempt.gamma * guess)
     new = add_up([u, *terms(tab.b, 1.0, z)])
     error = None
     if want_error and tab.error_estimate == "embedded_smoothed":
@@ -149,7 +154,7 @@ def sdirk_step(
     elif want_error:
         assert previous is not None and tab.divided_difference is not None
         error = _divided_difference(tab.divided_difference, previous, u, new, t, h)
-    return attempt.result(new, error)
+    return attempt.result(new, error)._replace(stages=jnp.stack(states))
 
 
 def _divided_difference(
