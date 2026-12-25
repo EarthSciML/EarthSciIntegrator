@@ -1,23 +1,155 @@
 """Runs conformance cases and reports their checks."""
 
+import argparse
+import json
+from collections import Counter
 from collections.abc import Sequence
 from os import PathLike
+from pathlib import Path
 
-from ..errors import UnsupportedError
-from ..host.results import ForwardRun
-from .cases import Case
+from jsonschema import Draft202012Validator
+
+from ..errors import IntegratorError, RunError, UnsupportedError
+from ..host.driver import run
+from ..host.results import ForwardRun, write_result
+from ..host.tape import write_tape
+from ..problem import RunOptions
+from .cases import Case, Suite, build_case, load_cases, load_expected, skipped_construct
+from .checks import NOT_MADE, check_case
+
+
+def result_paths(case: Case, out: str | PathLike[str]) -> tuple[Path, Path]:
+    """Return the paths of a case's result file and its tape in the directory `out`."""
+    return Path(out) / f"{case.id}.json", Path(out) / f"{case.id}.tape.jsonl"
 
 
 def run_case(case: Case, out: str | PathLike[str]) -> ForwardRun:
-    """Run a case and write `<case id>.json` and its tape to the directory `out`."""
-    raise UnsupportedError("running a conformance case")
+    """Run a case and write `<case id>.json` and its tape to the directory `out`.
+
+    Files that an earlier run left for the case are removed first, so that none is there
+    after a case that is skipped or fails. A run that fails raises `RunError`.
+    """
+    result_path, tape_path = result_paths(case, out)
+    for path in (result_path, tape_path):
+        path.unlink(missing_ok=True)
+    result = run(build_case(case, options=RunOptions(history=True)))
+    if result.failure is not None:
+        raise RunError(result.failure.message)
+    if result.tape is None:
+        raise RunError("the run kept no tape")
+    result_path.parent.mkdir(parents=True, exist_ok=True)
+    write_result(result, case.id, result_path)
+    write_tape(result.tape, tape_path)
+    return result
+
+
+def run_cases(cases: Sequence[Case], out: Path) -> int:
+    """Run cases, print what became of each, and return the exit status."""
+    counts = Counter[str]()
+    for case in cases:
+        try:
+            result = run_case(case, out)
+            outcome, detail = "RAN", f"accepted {result.accepted}, rejected {result.rejected}"
+        except UnsupportedError as error:
+            outcome, detail = "SKIPPED", str(error)
+        except IntegratorError as error:
+            outcome, detail = "FAILED", f"{type(error).__name__}: {error}"
+        counts[outcome] += 1
+        print(f"{outcome:8} {case.id}: {detail}")
+    print(f"\n{counts['RAN']} ran, {counts['SKIPPED']} skipped, {counts['FAILED']} failed")
+    return 1 if counts["FAILED"] else 0
+
+
+def schema_errors(path: Path, schema: Path) -> list[str]:
+    """Return what a result file breaks of the result schema."""
+    validator = Draft202012Validator(json.loads(schema.read_text(encoding="utf-8")))
+    result = json.loads(path.read_text(encoding="utf-8"))
+    return [f"{error.json_path}: {error.message}" for error in validator.iter_errors(result)]
+
+
+def expectation_error(case: Case, expected: dict[str, str | None]) -> str | None:
+    """Return how a case differs from the checked-in list, or `None` if it does not."""
+
+    def described(construct: str | None) -> str:
+        return "runs" if construct is None else f"is skipped for {construct}"
+
+    if case.id not in expected:
+        return "is not in the list of expected cases"
+    now = skipped_construct(case)
+    if now == expected[case.id]:
+        return None
+    return (
+        f"{described(now)}, but the list of expected cases says it {described(expected[case.id])}"
+    )
+
+
+def check_cases(suite: Suite, cases: Sequence[Case], out: Path) -> int:
+    """Check the files of cases, print each check, and return the exit status."""
+    expected = load_expected(suite.expected, suite.name)
+    failed = 0
+
+    def report(passed: bool, case: Case, message: str) -> None:
+        nonlocal failed
+        failed += not passed
+        print(f"{'pass' if passed else 'FAIL'}  {case.id}: {message}")
+
+    for case in cases:
+        if (difference := expectation_error(case, expected)) is not None:
+            report(False, case, difference)
+            continue
+        result_path, tape_path = result_paths(case, out)
+        construct = expected[case.id]
+        if construct is not None:
+            stray = result_path.exists()
+            report(not stray, case, f"skipped for {construct}" + ", but has a result file" * stray)
+            continue
+        if missing := [path.name for path in (result_path, tape_path) if not path.exists()]:
+            report(False, case, f"no {' and no '.join(missing)} in {out}")
+            continue
+        if errors := schema_errors(result_path, suite.result_schema):
+            report(False, case, "; ".join(errors))
+            continue
+        report(True, case, "the result file fits its schema")
+        try:
+            for outcome in check_case(case, out, suite.references):
+                report(outcome.passed, case, f"{outcome.check}: {outcome.message}")
+        except IntegratorError as error:
+            report(False, case, f"{type(error).__name__}: {error}")
+        for check in case.checks:
+            if check["check"] in NOT_MADE:
+                print(f"left  {case.id}: {check['check']}: {NOT_MADE[check['check']]}")
+    print(f"\n{len(cases)} cases, {failed} failures")
+    return 1 if failed else 0
 
 
 def main(arguments: Sequence[str] | None = None) -> int:
     """Run the command line and return its exit status.
 
     `run --suite NAME --out DIR [--only ID ...]` runs cases and writes their files.
-    `check --suite NAME --out DIR [--only ID ...]` makes their checks on those files.
-    Either returns 1 when a case fails.
+    `check --suite NAME --out DIR [--only ID ...]` makes their checks on those files, and
+    compares what runs and what is skipped with the checked-in list. Either returns 1 when
+    a case fails.
     """
-    raise UnsupportedError("the conformance runner")
+    parser = argparse.ArgumentParser(
+        prog="python -m earthsci_integrator.conformance",
+        description="Run the conformance cases, inside a checkout of the repository.",
+    )
+    commands = parser.add_subparsers(dest="command", required=True)
+    for name, text in (
+        ("run", "run cases and write their result files and tapes"),
+        ("check", "check the files that `run` wrote"),
+    ):
+        command = commands.add_parser(name, help=text, description=text)
+        command.add_argument("--suite", choices=["m1"], required=True)
+        command.add_argument("--out", type=Path, required=True, metavar="DIR")
+        command.add_argument("--only", nargs="+", metavar="CASE", help="the ids of some cases")
+    options = parser.parse_args(arguments)
+    suite = Suite.find(options.suite)
+    cases = load_cases(suite.cases)
+    if options.only is not None:
+        if unknown := sorted(set(options.only) - {case.id for case in cases}):
+            parser.error(f"suite {suite.name} has no case {', '.join(unknown)}")
+        cases = tuple(case for case in cases if case.id in options.only)
+    if options.command == "run":
+        return run_cases(cases, options.out)
+    return check_cases(suite, cases, options.out)

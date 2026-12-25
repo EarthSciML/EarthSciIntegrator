@@ -1,10 +1,30 @@
 """The checks a conformance case lists (spec/toy-problems.md §2.1)."""
 
-from dataclasses import dataclass
+import copy
+import json
+import math
+from collections.abc import Mapping
+from dataclasses import dataclass, replace
 from os import PathLike
+from pathlib import Path
+from typing import Any
 
-from ..errors import UnsupportedError
-from .cases import Case
+import numpy as np
+
+from ..errors import RunError
+from ..host.driver import run
+from ..operators.toy import toy_problem
+from .cases import Case, build_case
+
+NOT_MADE = {
+    "oracle": "made by the Julia runtime only",
+    "dot_product": "made by the Julia runtime only",
+    "reverse_diff": "made by the Julia runtime only",
+    "cross_language": "made by tests/conformance/m1/compare_results.py",
+    "replay": "replaying a tape is not supported",
+    "fd_gradient": "the adjoint is not supported",
+}
+"""The checks that `check_case` leaves out, and why."""
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -23,10 +43,146 @@ class CheckResult:
 def check_case(
     case: Case, results: str | PathLike[str], references: str | PathLike[str]
 ) -> tuple[CheckResult, ...]:
-    """Make every check of a case that this runtime makes.
+    """Make every check of a case that is not in `NOT_MADE`.
 
     `results` is the directory `run_case` wrote to, and `references` holds the suite's
-    checked-in reference results. A check that compares runtimes, or that only another
-    runtime makes, is left out.
+    checked-in reference results. An `order` check runs the case again at each of its step
+    sizes.
     """
-    raise UnsupportedError("conformance checks")
+    result = read_result(Path(results) / f"{case.id}.json")
+    outcomes = []
+    for check in case.checks:
+        match check["check"]:
+            case "order":
+                outcomes.append(_order(case, check, Path(references)))
+            case "invariant":
+                outcomes.append(_invariant(case, result, check["rtol"]))
+            case "exact_discrete":
+                outcomes.append(_exact_discrete(case, result, check["rtol"]))
+            case "reference":
+                reference = read_result(Path(references) / f"{case.id}.json")
+                outcomes.append(_reference(case, result, reference, check["rtol"]))
+            case name if name not in NOT_MADE:
+                raise ValueError(f"case {case.id!r}: unknown check {name!r}")
+    return tuple(outcomes)
+
+
+@dataclass(frozen=True, eq=False)
+class ResultFile:
+    """The states of a result file (spec/toy-problems.md §3)."""
+
+    t: np.ndarray
+    u: np.ndarray
+
+
+def read_result(path: Path) -> ResultFile:
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    return ResultFile(np.array(raw["t"], dtype=float), np.array(raw["u"], dtype=float))
+
+
+def _within(case: Case, check: str, measured: float, rtol: float, what: str) -> CheckResult:
+    return CheckResult(
+        case=case.id,
+        check=check,
+        passed=measured <= rtol,  # a NaN fails
+        measured=measured,
+        threshold=rtol,
+        message=f"{what} {measured:.3g} (rtol {rtol:g})",
+    )
+
+
+def forced_decay_exact(u0: float, p: np.ndarray, t: float) -> float:
+    """Return the solution of `forced_decay` at `t` from `u0` at 0."""
+    k, omega = p
+
+    def particular(t: float) -> float:
+        return (k * math.sin(omega * t) - omega * math.cos(omega * t)) / (k**2 + omega**2)
+
+    return (u0 - particular(0.0)) * math.exp(-k * t) + particular(t)
+
+
+def with_step(run_config: Mapping[str, Any], vary: str, dt: float) -> dict[str, Any]:
+    """Return a run configuration with every leaf's step, or the macro step, set to `dt`."""
+    config = copy.deepcopy(dict(run_config))
+    if vary == "macro":
+        config["step"]["dt"] = dt
+        return config
+
+    def set_leaves(node: dict[str, Any]) -> None:
+        if "leaf" in node:
+            node["dt"] = dt
+        for kind in ("sequence", "strang"):
+            for child in node.get(kind, ()):
+                set_leaves(child)
+        for kind in ("subcycle", "every"):
+            if kind in node:
+                set_leaves(node[kind])
+
+    set_leaves(config["schedule"])
+    return config
+
+
+def _order(case: Case, check: Mapping[str, Any], references: Path) -> CheckResult:
+    if check["against"] == "exact":
+        problem = toy_problem(case.run_config["model"])
+        if problem.name != "forced_decay":
+            raise ValueError(f"case {case.id!r}: {problem.name} has no exact solution")
+        end = np.array([forced_decay_exact(problem.u0[0], problem.p, case.tspan[1])])
+    else:
+        end = read_result(references / f"{case.id}.json").u[-1]
+    errors = []
+    for dt in check["dts"]:
+        varied = replace(case, run_config=with_step(case.run_config, check["vary"], dt))
+        result = run(build_case(varied))
+        if result.failure is not None:
+            raise RunError(f"case {case.id!r} with dt {dt}: {result.failure.message}")
+        errors.append(np.max(np.abs(result.final_state - end)))
+    slope = float(np.polyfit(np.log(check["dts"]), np.log(errors), 1)[0])
+    threshold = check["expected"] - 0.3
+    listed = ", ".join(f"{error:.3g}" for error in errors)
+    return CheckResult(
+        case=case.id,
+        check="order",
+        passed=slope >= threshold,
+        measured=slope,
+        threshold=threshold,
+        message=f"observed order {slope:.3f} (at least {threshold:.2f}); errors {listed}",
+    )
+
+
+def _invariant(case: Case, result: ResultFile, rtol: float) -> CheckResult:
+    problem = toy_problem(case.run_config["model"])
+    if not problem.invariants:
+        raise ValueError(f"case {case.id!r}: {problem.name} has no invariants")
+    values = result.u @ np.array(problem.invariants).T
+    start = problem.u0 @ np.array(problem.invariants).T
+    drift = float(np.max(np.abs(values - start) / np.abs(start)))
+    return _within(case, "invariant", drift, rtol, "largest relative drift")
+
+
+def _exact_discrete(case: Case, result: ResultFile, rtol: float) -> CheckResult:
+    problem = toy_problem(case.run_config["model"])
+    if problem.name != "source_decay_map":
+        raise ValueError(f"case {case.id!r}: {problem.name} has no exact discrete solution")
+    (t0, tf), dt = case.tspan, case.run_config["step"]["dt"]
+    (a, r), exact = problem.p, float(problem.u0[0])
+    for _ in range(round((tf - t0) / dt)):
+        exact = (exact + a * dt) * math.exp(-r * dt)
+    error = float(abs(result.u[-1, 0] - exact) / abs(exact))
+    return _within(case, "exact_discrete", error, rtol, "relative error of the end state")
+
+
+def _reference(case: Case, result: ResultFile, reference: ResultFile, rtol: float) -> CheckResult:
+    if not np.array_equal(result.t, reference.t):
+        return CheckResult(
+            case=case.id,
+            check="reference",
+            passed=False,
+            measured=None,
+            threshold=rtol,
+            message=f"output times {result.t.tolist()}, reference {reference.t.tolist()}",
+        )
+    largest = np.max(np.abs(reference.u), axis=0)
+    scale = np.where(largest > 0, largest, 1.0)
+    difference = float(np.max(np.abs(result.u - reference.u) / scale))
+    return _within(case, "reference", difference, rtol, "largest scaled difference")

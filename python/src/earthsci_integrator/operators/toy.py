@@ -30,7 +30,9 @@ def _matrix(rows: Sequence[Sequence[jax.Array | float]], like: jax.Array) -> jax
     """Return the array indexed (row, column, ...) of entries that broadcast to `like`."""
     return jnp.stack(
         [
-            jnp.stack([jnp.broadcast_to(jnp.asarray(entry, like.dtype), like.shape) for entry in row])
+            jnp.stack(
+                [jnp.broadcast_to(jnp.asarray(entry, like.dtype), like.shape) for entry in row]
+            )
             for row in rows
         ]
     )
@@ -114,7 +116,7 @@ class Kinetics(_ToyOperator):
 
     def jac(self, u: jax.Array, p: jax.Array, t: jax.Array, forcing: Forcing) -> Evaluation:
         (_, y2, y3), (k1, k2, k3) = u, p
-        rows = [
+        rows: list[list[jax.Array | float]] = [
             [-k1, k3 * y3, k3 * y2],
             [k1, -k3 * y3 - 2.0 * k2 * y2, -k3 * y2],
             [0.0, 2.0 * k2 * y2, 0.0],
@@ -154,9 +156,7 @@ class Photochemistry(_ToyOperator):
 
     def ft(self, u: jax.Array, p: jax.Array, t: jax.Array, forcing: Forcing) -> Evaluation:
         no2, _, _ = u.reshape(3, -1)
-        return ok(
-            self._tendencies(0.5 * p[0] * jnp.cos(p[2] * t + self.phase) * p[2] * no2)
-        )
+        return ok(self._tendencies(0.5 * p[0] * jnp.cos(p[2] * t + self.phase) * p[2] * no2))
 
 
 class Transport(_ToyOperator):
@@ -211,7 +211,7 @@ class Source(_ToyOperator):
         super().__init__(DenseLayout(np.arange(1)))
 
     def rhs(self, u: jax.Array, p: jax.Array, t: jax.Array, forcing: Forcing) -> Evaluation:
-        return ok(p[:1].astype(u.dtype))
+        return ok(p[:1])
 
     def jac(self, u: jax.Array, p: jax.Array, t: jax.Array, forcing: Forcing) -> Evaluation:
         return ok(jnp.zeros((1, 1), u.dtype))
@@ -238,9 +238,7 @@ class DecayMap:
 def _cell_layout(cells: int, *names: str) -> StateLayout:
     """Return the layout of species over the index set `cell`, one species after another."""
     return StateLayout(
-        tuple(
-            StateVariable(name, i * cells, (cells,), ("cell",)) for i, name in enumerate(names)
-        )
+        tuple(StateVariable(name, i * cells, (cells,), ("cell",)) for i, name in enumerate(names))
     )
 
 
