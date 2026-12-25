@@ -1357,7 +1357,7 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
     trial(z, i, step) = on[grp[i]] ? _mid(l[i], z[i] + step, h[i]) : z[i]
     fresh_b = trues(ng)
     # D310: the Jacobians the subcycle holds, scaled by this solve's `d`.
-    held_blocks = chord && chord_node !== nothing && start_held ? held_chords(chord_node, ng) : nothing
+    held_blocks = chord && chord_node !== nothing && start_held ? held_chords(chord_node, blockwise ? ng : 1) : nothing
     if held_blocks !== nothing
         for (b, J) in enumerate(held_blocks)
             J === nothing && continue
@@ -1406,7 +1406,6 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
             need = Bool[on[b] && (!chord || fresh_b[b]) for b in 1:ng]
             if any(need)
                 _profile_solve_count(:jacobians)
-                chord && Threads.atomic_add!(CHORD_STATS, 1)
                 formed = residual_jacobian(ops, dofs, u, z, p, t)
                 filter!(e -> need[grp[e[1][1]]], formed)
                 chord && chord_node !== nothing && keep_chords!(chord_node, grp, need, formed)
@@ -1435,7 +1434,6 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
             end
         end
         if !blockwise && (!chord || fresh)
-            chord && Threads.atomic_add!(CHORD_STATS, 1)
             chord && chord_node !== nothing && keep_chords!(chord_node, ones(Int, length(z)), trues(1), A)
             for (rc, v) in A
                 A[rc] = v * d[rc[1]]

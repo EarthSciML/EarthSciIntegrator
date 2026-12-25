@@ -266,6 +266,7 @@ mutable struct GroupedSubcycleNode <: Node
     probs::Vector{ToyProblem}
     limits::Vector{LimitSpec}
     resolution::Any
+    keep_chords::Bool
     after::Int
     tol::Union{Nothing, Tuple{Float64, Vector{Float64}}}
     reuse_jacobian::Symbol           # tolerance.reuse_jacobian: :off, :start (D219) or :trial (D273)
@@ -285,6 +286,11 @@ mutable struct GroupedSubcycleNode <: Node
 end
 # The groups' children have the same ids; the tree lists the first group's.
 children(n::GroupedSubcycleNode) = Node[n.children[1]]
+
+# Nested subcycles manage their own Jacobians.
+_needs_chords(n::Node) = any(_needs_chords, children(n))
+_needs_chords(n::SolveNode) = n.method.chord === :subcycle
+_needs_chords(::Union{SubcycleNode, AdaptiveSubcycleNode, GroupedSubcycleNode}) = false
 nodekind(::GroupedSubcycleNode) = "subcycle"
 
 # ---------------------------------------------------------------------------
@@ -524,7 +530,7 @@ function build_grouped_subcycle(spec::AbstractDict, prob::ToyProblem, id::String
     end
     order = _child_order(kids[1], spec["subcycle"], after, hold)
     return GroupedSubcycleNode(
-        id, kids, probs, lims, res, after, tol, reuse, hold, locate, order, errdofs, skipdofs, something(keeps, Vector{Int}[]),
+        id, kids, probs, lims, res, _needs_chords(kids[1]), after, tol, reuse, hold, locate, order, errdofs, skipdofs, something(keeps, Vector{Int}[]),
         [Dict{String, ControllerState}() for _ in 1:ng], gcells, 1, zeros(ng)
     )
 end
@@ -1222,7 +1228,7 @@ end
 
 """Group `γ`'s substeps over `[ta, tb]` at its cells (§18.5): `(u, n)`, or `nothing` if an earlier group failed."""
 function _run_group(run, gctx, node::GroupedSubcycleNode, γ, u, ta, tb, failed = nothing; profiled = nothing)
-    run_γ() = with_kept_chords() do kept
+    run_γ() = with_kept_chords(node.keep_chords) do kept
         node.tol === nothing ? _group_limits!(run, gctx, node, γ, u, ta, tb, profiled, failed, kept) :
             _group_tolerance!(run, gctx, node, γ, u, ta, tb, profiled, failed, kept)
     end

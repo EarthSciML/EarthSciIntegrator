@@ -975,10 +975,10 @@ function advance!(run::Run, ctx::ExecCtx, node::EveryNode, u, ta::Float64, tb::F
 end
 
 function advance!(run::Run, ctx::ExecCtx, node::AdaptiveSubcycleNode, u, ta::Float64, tb::Float64)
-    return with_kept_chords(kept -> _advance_limited!(run, ctx, node, u, ta, tb, kept))
+    return with_kept_chords(kept -> _advance_limited!(run, ctx, node, u, ta, tb, kept), node.keep_chords)
 end
 
-function _advance_limited!(run::Run, ctx::ExecCtx, node::AdaptiveSubcycleNode, u, ta::Float64, tb::Float64, kept::KeptChords)
+function _advance_limited!(run::Run, ctx::ExecCtx, node::AdaptiveSubcycleNode, u, ta::Float64, tb::Float64, kept)
     path = next_path!(ctx, node.id)
     p = _params(run, ctx.mode)
     a, n = ta, 0
@@ -1041,7 +1041,7 @@ end
 function advance!(run::Run, ctx::ExecCtx, node::SubcycleNode, u, ta::Float64, tb::Float64)
     path = next_path!(ctx, node.id)
     δ = (tb - ta) / node.n
-    u = with_kept_chords() do kept
+    u = with_kept_chords(node.keep_chords) do kept
         x = u
         for i in 0:(node.n - 1)
             a = ta + i * δ

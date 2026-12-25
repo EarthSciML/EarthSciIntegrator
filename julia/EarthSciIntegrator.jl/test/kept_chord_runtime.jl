@@ -13,9 +13,12 @@ of 1/2), :adaptive (the same over both cells, each a block of one solve) or
 """
 function _kc_config(kind, chord, stop, maxiter)
     method = Dict{String, Any}("newton" => Dict("chord" => chord), "converged" => Dict("residual" => 1.0e-12), "maxiter" => maxiter)
-    if kind in (:adaptive, :fixed)
+    if kind in (:adaptive, :fixed, :global)
         method["step_scope"] = "block"
         method["linsolve"] = Dict("block_lu" => Dict())
+    end
+    if kind === :global
+        method["converged"] = Dict("residual" => 1.0e-12, "rel_change" => "Box.c", "tol" => 1.0e-8)
     end
     leaf = Dict("leaf" => "dyn", "alg" => "ROS2", "dt" => "step", "linsolve" => "dense_lu", "control" => Dict("dt_scope" => "global"))
     solve = Dict("id" => "alg_solve", "solve" => "alg", "unknowns" => ["Box.z"], "method" => method)
@@ -46,10 +49,18 @@ function _kc_run(kind, chord, stop, maxiter = 20)
     KC.write_plan(KC.plan(joinpath(dir, "run.json")), out)
     run, pp = KC.build_plan_run(out)
     located = KC.LOCATE_STATS[1][]
-    formed = KC.CHORD_STATS[]
-    KC.forward!(run)
+    @test only(run.root.children).keep_chords == (chord == "subcycle")
+    was_enabled = profile_enabled()
+    profile_reset!()
+    profile_enable!()
+    try
+        KC.forward!(run)
+    finally
+        profile_enable!(was_enabled)
+    end
+    formed = sum(s["jacobians"] for s in profile_report()["solves"])
     o = pp.layout.offset["Box.s"]
-    return run.u[(o + 1):(o + 2)], KC.CHORD_STATS[] - formed, KC.LOCATE_STATS[1][] - located
+    return run.u[(o + 1):(o + 2)], formed, KC.LOCATE_STATS[1][] - located
 end
 
 @testset "newton.chord \"subcycle\" (D310)" begin
@@ -58,7 +69,7 @@ end
     # for its 8 substeps; where the two cells are blocks of one solve, one
     # evaluation forms both. In a trial the whole step and each half start
     # from what the trial's start holds, so the first trial forms three.
-    for (kind, per_solve, kept) in ((:trials, nothing, 6), (:limits, 16, 2), (:adaptive, 8, 1), (:fixed, 20, 1))
+    for (kind, per_solve, kept) in ((:trials, nothing, 6), (:limits, 16, 2), (:adaptive, 8, 1), (:global, 8, 1), (:fixed, 20, 1))
         s0, j0, _ = _kc_run(kind, true, 4)
         s, j, _ = _kc_run(kind, "subcycle", 4)
         @test close(s, s0)

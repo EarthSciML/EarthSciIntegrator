@@ -1,8 +1,5 @@
 # The Jacobians `newton.chord: "subcycle"` keeps (spec/methods.md §15.3, D310).
 
-"""The process's count of Jacobians formed under `newton.chord` (D220, D310)."""
-const CHORD_STATS = Threads.Atomic{Int}(0)
-
 """
     KeptChords()
 
@@ -20,6 +17,10 @@ struct KeptChords
 end
 KeptChords() = KeptChords(Dict{String, Vector{Any}}(), Dict{String, Vector{Any}}())
 
+accept_chords!(::Nothing) = nothing
+discard_chords!(::Nothing) = nothing
+clear_chords!(::Nothing) = nothing
+
 function _copy_chords!(to, from)
     empty!(to)
     for (id, blocks) in from
@@ -33,7 +34,8 @@ discard_chords!(k::KeptChords) = _copy_chords!(k.next, k.at)
 clear_chords!(k::KeptChords) = (empty!(k.at); empty!(k.next); nothing)
 
 """`f(kept)` with its own [`KeptChords`](@ref); a subcycle inside another has its own."""
-function with_kept_chords(f)
+function with_kept_chords(f, enabled = true)
+    enabled || return f(nothing)
     kept = KeptChords()
     return task_local_storage(() -> f(kept), :esi_kept_chords, kept)
 end
