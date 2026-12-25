@@ -725,6 +725,7 @@ def _with_chosen_steps(node: LeafNode, context: BuildContext, system: LeafSystem
             )
             accepted = computed & decision.accepted
             rejected = computed & ~decision.accepted
+            advances = accepted | skipped
             reached = jnp.where(lands, stop, lane.t + h)
             # Whether the controller judged the step, and whether the next one starts here too.
             judged, again, ending = computed, rejected, None
@@ -736,7 +737,7 @@ def _with_chosen_steps(node: LeafNode, context: BuildContext, system: LeafSystem
                 status = first_document_fault(status, ending.fault, **where, node_t=lane.t)
                 accepted, rejected = accepted & ~ending.retried, rejected & ~ending.retried
                 judged, again = computed & ~ending.retried, rejected | ending.retried
-            advances = accepted | skipped
+                advances = accepted | skipped
             u, clipped, states_clipped = made.u, jnp.bool_(False), None
             if clips:
                 states_clipped = bounded & (u < 0.0)
