@@ -16,6 +16,7 @@ import pytest
 from earthsci_integrator import run
 from earthsci_integrator.conformance.cases import Suite, build_case, load_cases
 from earthsci_integrator.host.tape import (
+    EveryRecord,
     LeafRecord,
     MacroRecord,
     MapRecord,
@@ -246,6 +247,18 @@ def test_numbers_and_optional_fields_in_the_file(tmp_path):
     assert third["dt"] == "-Infinity"
     again = read_tape(tmp_path / "tape")
     assert repr(again) == repr(tape)
+
+
+def test_chosen_substeps_and_every_nodes_in_the_file(tmp_path):
+    where = {"path": "root/n#0", "t": 0.1, "dt": 0.3}
+    records = (
+        SubcycleRecord(**where, n=2, substeps=((0.1, 0.2, "max"), (0.1 + 0.2, 0.1, "remaining"))),
+        EveryRecord(**where, fired=False),
+        EveryRecord(**where, fired=True, interval=0.7),
+    )
+    path = tmp_path / "tape.jsonl"
+    write_tape(Tape(records), path)
+    assert read_tape(path).records == records
 
 
 @pytest.mark.parametrize("language", ["julia", "rust"])

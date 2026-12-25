@@ -48,6 +48,19 @@ class SubcycleRecord(Invocation):
 
     n: int
     groups: tuple[int, ...] | None = None
+    substeps: tuple[tuple[float, float, str], ...] = ()
+    """The start and the size of each substep that `limits` or `tolerance` chose, and what gave
+    it its size: a limit, or `"remaining"` for the rest of the interval. Under a tolerance it
+    is `"tolerance"`. Empty for a node of equal substeps, whose sizes follow from `n`."""
+
+
+@dataclass(frozen=True, kw_only=True)
+class EveryRecord(Invocation):
+    """An invocation of an `every` node, after the records of its child if it fired."""
+
+    fired: bool
+    interval: float | None = None
+    """The length of the interval that its child ran over, or `None` if it did not run."""
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -86,7 +99,7 @@ class MacroRecord(Invocation):
     reason: str
 
 
-type TapeRecord = LeafRecord | SubcycleRecord | MapRecord | SolveRecord | MacroRecord
+type TapeRecord = LeafRecord | SubcycleRecord | EveryRecord | MapRecord | SolveRecord | MacroRecord
 
 
 @dataclass(frozen=True)
@@ -301,6 +314,7 @@ def _to_json(record: TapeRecord) -> dict[str, Any]:
     names = {
         LeafRecord: "leaf",
         SubcycleRecord: "subcycle",
+        EveryRecord: "every",
         MapRecord: "map",
         SolveRecord: "solve",
         MacroRecord: "macro",
@@ -325,6 +339,12 @@ def _to_json(record: TapeRecord) -> dict[str, Any]:
             raw["n"] = record.n
             if record.groups is not None:
                 raw["groups"] = record.groups
+            if record.substeps:
+                raw["substeps"] = [[_number(t), _number(h), why] for t, h, why in record.substeps]
+        case EveryRecord():
+            raw["fired"] = record.fired
+            if record.interval is not None:
+                raw["interval"] = _number(record.interval)
         case MapRecord():
             raw["mask"] = record.mask
             if record.eval_time is not None:
@@ -367,7 +387,24 @@ def _from_json(raw: Mapping[str, Any]) -> TapeRecord:
         case "subcycle":
             groups = raw.get("groups")
             return SubcycleRecord(
-                path=path, t=t, dt=dt, n=raw["n"], groups=None if groups is None else tuple(groups)
+                path=path,
+                t=t,
+                dt=dt,
+                n=raw["n"],
+                groups=None if groups is None else tuple(groups),
+                substeps=tuple(
+                    (_float(start), _float(size), why)
+                    for start, size, why in raw.get("substeps", ())
+                ),
+            )
+        case "every":
+            interval = raw.get("interval")
+            return EveryRecord(
+                path=path,
+                t=t,
+                dt=dt,
+                fired=raw["fired"],
+                interval=None if interval is None else _float(interval),
             )
         case "map":
             time = raw.get("eval_time")
