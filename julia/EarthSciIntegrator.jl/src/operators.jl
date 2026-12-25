@@ -559,7 +559,11 @@ function set_step_start!(t)
 end
 
 """The start of the step being evaluated, or `t` itself outside one."""
-step_start(t) = something(get(task_local_storage(), :esi_step_start, nothing), Float64(t))::Float64
+function step_start(t)
+    # No dynamic call on the task-local value: it would box `t`.
+    s = get(task_local_storage(), :esi_step_start, nothing)
+    return s === nothing ? Float64(t) : s::Float64
+end
 
 """
     with_step_start(f, t)
@@ -860,8 +864,15 @@ end
 # therefore in an adjoint with respect to u0 only. It writes NaN rather than
 # leaving out the operators that do not provide the call, so that a parameter
 # cotangent it cannot form is never mistaken for one it formed.
-for (call, name) in ((:vjp_p!, :vjp_p), (:hess_p!, :hess_p))
+#
+# Each call also adds the operators' forcing cotangents into the run's record
+# accumulators when the run takes a forcing gradient (spec/adjoint.md §6.3,
+# D286), whatever the sum forms for p.
+for (call, name, kind) in ((:vjp_p!, :vjp_p, :vjp), (:hess_p!, :hess_p, :hess))
     @eval function $call(s::OperatorSum, out, u, p, t, x)
+        for op in s.ops
+            forcing_active(op) && forcing_cotangent!(op, $(QuoteNode(kind)), u, p, t, x)
+        end
         s.forms_p.$name || return fill!(out, NaN)
         for op in s.ops
             $call(op, out, u, p, t, x)
@@ -870,12 +881,34 @@ for (call, name) in ((:vjp_p!, :vjp_p), (:hess_p!, :hess_p))
     end
 end
 function ft_vjp_p!(s::OperatorSum, out, u, p, t, x)
+    for op in s.ops
+        depends_on_t(op) && forcing_active(op) && forcing_cotangent!(op, :ft, u, p, t, x)
+    end
     s.forms_p.ft_vjp_p || return fill!(out, NaN)
     for op in s.ops
         depends_on_t(op) && ft_vjp_p!(op, out, u, p, t, x)
     end
     return out
 end
+
+"""
+    forcing_active(op) -> Bool
+
+Whether a reverse pass takes a forcing gradient through operator `op` now
+(spec/adjoint.md §6.3, D286): then [`forcing_cotangent!`](@ref) adds its
+forcing cotangents. A hand-written operator reads no data.
+"""
+forcing_active(op) = false
+
+"""
+    forcing_cotangent!(op, kind, u, p, t, x)
+
+Adds the forcing cotangent of operator `op`'s call `kind` (`:vjp` with the
+cotangent `x`, `:hess` with the stage pairs `x`, `:ft` with the time
+cotangent `x`) at the state `u` into the run's record accumulators
+(spec/adjoint.md §6.3, D286).
+"""
+forcing_cotangent!(op, kind, u, p, t, x) = nothing
 
 """`f!(out, s, u, p, t)`: overwrite `out` with the leaf's right-hand side."""
 function eval_rhs!(out, s::OperatorSum, u, p, t)

@@ -21,6 +21,7 @@ pub mod conformance;
 pub mod conformance_m2;
 pub mod conformance_m3;
 pub mod forcing;
+pub mod forcing_adjoint;
 pub mod handed;
 pub mod lanes;
 pub mod leaf;
@@ -88,3 +89,7 @@ impl std::fmt::Display for Error {
 }
 
 impl std::error::Error for Error {}
+
+/// What every refusal of another precision says of the runtime
+/// (spec/plan.md §7.5, D307).
+pub(crate) const F64_ONLY: &str = "plans are executed in f64 only in this stage";

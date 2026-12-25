@@ -48,6 +48,7 @@ jobs:
       - run: pip install "jsonschema>=4.18" "earthsci-ast==0.23.0"
       - run: python tests/conformance/validate_schemas.py --require-esm
       - run: python tests/conformance/test_validate_schemas.py
+      - run: python tests/conformance/test_compare_results.py
       - name: M1, M2 and M3 cases are up to date with their generators
         run: |
           python tests/conformance/m1/make_cases.py
@@ -65,8 +66,9 @@ jobs:
       - name: Package data copies match spec/
         run: |
           tools/sync-package-data.sh
-          git add -N julia/EarthSciIntegrator.jl/data rust/*/data
-          if ! git diff --exit-code --stat -- julia/EarthSciIntegrator.jl/data rust/*/data; then
+          copies=(julia/EarthSciIntegrator.jl/data rust/*/data python/src/earthsci_integrator/data)
+          git add -N "${copies[@]}"
+          if ! git diff --exit-code --stat -- "${copies[@]}"; then
             echo "::error::Package data differs from spec/. Run tools/sync-package-data.sh and commit the result."
             exit 1
           fi
@@ -203,7 +205,7 @@ jobs:
       # The M2 end-to-end cases (spec/toy-problems.md §4) run in
       # earthsci-integrator's conformance_m2 test: each is planned, built
       # from its plan and checked with toy_equivalence.
-      - run: cargo test --manifest-path rust/Cargo.toml --workspace
+      - run: cargo test --manifest-path rust/Cargo.toml --workspace --features earthsci-integrator/field-work-test
         env:
           EARTHSCI_RESULTS_DIR: ${{ github.workspace }}/rust-results
           EARTHSCI_M2_RESULTS_DIR: ${{ github.workspace }}/rust-m2-results
@@ -300,9 +302,43 @@ jobs:
       - name: Whole-step XLA tests, within tolerance (the runner's ISA)
         run: cargo test --manifest-path rust/Cargo.toml --locked -p earthsci-integrator --features xla --lib --test xla_step_m1 --test xla_step_m2 --test xla_kept --test handed_observeds_runtime --test solve_invariants_runtime
 
+  python:
+    needs: approve
+    name: Python
+    runs-on: ubuntu-latest
+    env:
+      # Times, parameters and error norms are 64-bit; the package checks this.
+      JAX_ENABLE_X64: "1"
+      JAX_PLATFORMS: cpu
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: pip install -e "./python[test,dev]"
+      - run: ruff check . && ruff format --check .
+      - run: mypy src
+        working-directory: python
+      - run: python -m pytest -q -n auto
+        working-directory: python
+      # Cases that need a construct this runtime lacks are skipped by name;
+      # `check` compares them with python/tests/conformance_expected.json.
+      - name: M1 conformance cases
+        run: |
+          python -m earthsci_integrator.conformance run --suite m1 --out python-results
+          python -m earthsci_integrator.conformance check --suite m1 --out python-results
+          python tests/conformance/validate_schemas.py --results python-results
+      - name: Upload conformance result files
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: python-m1-results
+          path: python-results/
+          if-no-files-found: ignore
+
   cross-language:
     name: Julia ${{ matrix.version }} against Rust (conformance tier 3)
-    needs: [julia, rust]
+    needs: [julia, rust, python]
     # Runs when either suite failed too: a failing case still writes its result.
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
@@ -329,6 +365,18 @@ jobs:
         with:
           name: rust-m1-results
           path: rust-results
+      - uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: python-m1-results
+          path: python-results
       # Every M1 method is implemented in both languages, so a case that
       # either implementation did not run fails the job.
       - run: python tests/conformance/m1/compare_results.py julia-results rust-results --require-both
+      # The Python runtime runs some of the cases and has no adjoint yet.
+      - name: Python against Julia and Rust
+        if: ${{ !cancelled() }}
+        run: >-
+          python tests/conformance/m1/compare_results.py
+          julia=julia-results rust=rust-results python=python-results
+          --without-gradient python

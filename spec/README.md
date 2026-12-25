@@ -2,7 +2,7 @@
 
 **Spec version 0.1.0** (M0 draft, 2026-10-23).
 
-One spec, implemented natively in Julia ([`../julia/EarthSciIntegrator.jl`](../julia/EarthSciIntegrator.jl)) and Rust ([`../rust`](../rust)), checked against each other by a shared conformance suite ([`../tests/conformance`](../tests/conformance)) (D1, D8). A third runtime, in Python on JAX, is planned and does not exist yet (D292). The design and its reasons are in [`../docs/architecture.md`](../docs/architecture.md) and [`../docs/decisions.md`](../docs/decisions.md); this directory holds what implementations must do.
+One spec, implemented natively in Julia ([`../julia/EarthSciIntegrator.jl`](../julia/EarthSciIntegrator.jl)) and Rust ([`../rust`](../rust)), checked against each other by a shared conformance suite ([`../tests/conformance`](../tests/conformance)) (D1, D8). A third runtime, in Python on JAX ([`../python`](../python)), is under construction (D292): it runs the fixed-step explicit conformance cases on the hand-written toy problems and names every construct it cannot run yet. The design and its reasons are in [`../docs/architecture.md`](../docs/architecture.md) and [`../docs/decisions.md`](../docs/decisions.md); this directory holds what implementations must do.
 
 | Chapter | Contents | Status |
 |---|---|---|

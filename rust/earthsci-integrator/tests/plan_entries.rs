@@ -55,7 +55,13 @@ fn the_runtime_decides_on_every_entry_of_the_format() {
         .map(String::as_str)
         .collect();
     entries.sort_unstable();
-    assert_eq!(entries, PLAN_ENTRIES);
+    assert_eq!(
+        entries, PLAN_ENTRIES,
+        "spec/schemas/plan.schema.json (left) and this runtime's PLAN_ENTRIES (right) differ. \
+         A plan with an entry missing from the list is refused (D305): make the runtime read \
+         the entry, or refuse the plans that ask for it, then add it to PLAN_ENTRIES in \
+         src/planned.rs, and do the same in the Julia runtime's src/plan_runtime.jl"
+    );
 }
 
 #[test]
@@ -140,6 +146,11 @@ fn stored_plans_load() {
                 .unwrap_or(dir)
                 .to_string_lossy()
                 .replace('\\', "/");
+            // Its run config asks for f32 factors (D307).
+            if name == "reseact_shaped/named.golden" {
+                assert!(e.contains("precision factors = f32"), "{name}: {e}");
+                continue;
+            }
             let Some((source, diagnostic)) = expected.remove(name.as_str()) else {
                 panic!("{name}: {e}");
             };

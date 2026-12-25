@@ -173,6 +173,12 @@ pub struct Planned {
     pub precision: Value,
     /// §7.6: present exactly when the run config has `adjoint`.
     pub checkpoint_schedule: Option<Value>,
+    /// `gradient_output` (§7.6, D286), when the run config has
+    /// `adjoint.output`.
+    pub gradient_output: Option<Value>,
+    /// `initial_condition` (§6.15, D287), when an `ic` equation reads
+    /// something of `adjoint.wrt`.
+    pub initial_condition: Option<Value>,
     /// §7.7.
     pub inputs: Value,
     /// §5.5.4: each leaf's reference step, by node id.
@@ -1254,6 +1260,7 @@ fn plan_read(
     let given_algs = given_algs(&root);
     let precision = settings::precision(&rc, &info, &ops, &root, &given_algs)?;
     let checkpoint_schedule = settings::checkpoint(&rc, &info, &root)?;
+    let gradient_output = crate::output::gradient_output(&rc, &info)?;
 
     // Pass 5: stiffness, rules 1–3, then rule 4.
     let reference_steps = schedule::reference_steps(&root, &rc, &info, interval)?;
@@ -1406,6 +1413,8 @@ fn plan_read(
         partition,
         precision,
         checkpoint_schedule,
+        gradient_output,
+        initial_condition: None,
         inputs,
         reference_steps,
         stiffness,
@@ -1443,6 +1452,13 @@ fn plan_read(
     }
 
     // Pass 6: the derived documents.
+    // §7.6 (D286): the data-fed parameters a `forcing:` entry matches, and
+    // the refusal of a reader the author's schedule or equations call for
+    // that has no forcing product.
+    let wrt_forcing = settings::wrt_forcing_list(&planned.run_config, &planned.model);
+    if !wrt_forcing.is_empty() {
+        forcing_readers(&planned, &wrt_forcing)?;
+    }
     // §6.6 (M4): a right-hand-side operator's parameter product, when the
     // run config's `adjoint.wrt` names a parameter.
     let wp = wrt_names_parameters(&planned.run_config);
@@ -1472,10 +1488,45 @@ fn plan_read(
             planned.products.insert(name.clone(), ios);
         }
     }
+    // §6.6 (D286): a right-hand-side operator's forcing product, when a
+    // `forcing:` entry matches a data-fed parameter it reads.
+    let op_forcing = |name: &str| -> Vec<String> {
+        planned.operators[name]
+            .forcing
+            .iter()
+            .filter(|f| wrt_forcing.binary_search(f).is_ok())
+            .cloned()
+            .collect()
+    };
+    for (name, doc) in &rhs_docs {
+        if planned.operators[name].is_algebraic() {
+            continue;
+        }
+        let forcing = op_forcing(name);
+        if forcing.is_empty() {
+            continue;
+        }
+        let view = astdiff::FlatView::of_document(doc.clone())
+            .map_err(|m| internal(format!("operator {name}: {m}")))?;
+        let sv = view
+            .sysview()
+            .map_err(|e| internal(format!("operator {name}: {}", astdiff::astdiff_message(e))))?;
+        let (d, io) = derived::forcing_product(&sv, &forcing)?;
+        frozen_docs
+            .entry(name.clone())
+            .or_default()
+            .push(("vjp_forcing", derived::to_bytes(&d)));
+        planned
+            .products
+            .entry(name.clone())
+            .or_default()
+            .insert("vjp_forcing".into(), io);
+    }
     // §6.6 (M4): the second-order products of an operator a Rosenbrock leaf
-    // advances, when the run config has `adjoint`.
+    // or a linearized implicit step advances, when the run config has
+    // `adjoint`.
     if planned.run_config.at("/adjoint").is_some() {
-        for (name, stages) in planned.rosenbrock_stages() {
+        for (name, stages) in planned.second_order_stages() {
             let Some(doc) = rhs_docs.get(&name) else {
                 continue;
             };
@@ -1504,6 +1555,17 @@ fn plan_read(
                     stages,
                 ));
             }
+            let forcing = op_forcing(&name);
+            if !forcing.is_empty() {
+                want.push((
+                    "hess_forcing",
+                    (
+                        earthsci_astdiff::Wrt::States,
+                        earthsci_astdiff::Wrt::Forcing,
+                    ),
+                    stages,
+                ));
+            }
             if time_docs.contains_key(&name) {
                 want.push((
                     "ft_vjp_u",
@@ -1520,6 +1582,13 @@ fn plan_read(
                         1,
                     ));
                 }
+                if !forcing.is_empty() {
+                    want.push((
+                        "ft_vjp_forcing",
+                        (earthsci_astdiff::Wrt::Time, earthsci_astdiff::Wrt::Forcing),
+                        1,
+                    ));
+                }
             }
             for (kind, wrt, n) in want {
                 let failed = |m: String| {
@@ -1529,8 +1598,10 @@ fn plan_read(
                         format!("EarthSciASTDiff refused operator {name}'s {kind} product: {m}"),
                     )
                 };
-                let (d, io) =
-                    derived::hvp_product(doc, wrt, n, Some(&wrt_params)).map_err(failed)?;
+                let (d, io) = derived::hvp_product(doc, wrt, n, Some(&wrt_params), {
+                    (wrt.1 == earthsci_astdiff::Wrt::Forcing).then_some(forcing.as_slice())
+                })
+                .map_err(failed)?;
                 frozen_docs
                     .entry(name.clone())
                     .or_default()
@@ -1543,6 +1614,9 @@ fn plan_read(
             }
         }
     }
+    // §6.15 (D287): the initial condition's products, when an `ic` equation
+    // reads a parameter, field or data-fed parameter of `adjoint.wrt`.
+    initial_condition(&mut planned, &rhs_docs, &wrt_params, &wrt_forcing)?;
     for (name, doc) in &rhs_docs {
         planned.documents.insert(
             name.clone(),
@@ -2476,56 +2550,81 @@ impl Planned {
         Ok(out)
     }
 
+    /// The operators a Rosenbrock leaf (or `coupled` node) advances, each
+    /// with the largest stage count of those methods (§6.6, M4).
+    pub fn rosenbrock_stages(&self) -> BTreeMap<String, usize> {
+        self.stage_counts(false)
+    }
+
+    /// The operators whose reverse step takes second-order products
+    /// (§6.6, M4): those a Rosenbrock leaf (or `coupled` node) advances,
+    /// with the method's stage count, and those a linearized implicit step
+    /// advances, one stage (spec/adjoint.md §4.5: a `BackwardEuler` node
+    /// with `implicit_solve: "linearized"`, every operator; an `IMEXEuler`
+    /// node with it, the operators of its implicit part). Each has the
+    /// largest count.
+    pub fn second_order_stages(&self) -> BTreeMap<String, usize> {
+        self.stage_counts(true)
+    }
+
+    fn stage_counts(&self, include_linearized: bool) -> BTreeMap<String, usize> {
+        let mut out = BTreeMap::new();
+        fn list(ops: Option<&Value>) -> Vec<String> {
+            match ops {
+                Some(Value::String(s)) => vec![s.clone()],
+                Some(Value::Array(a)) => a
+                    .iter()
+                    .filter_map(|x| x.as_str().map(str::to_string))
+                    .collect(),
+                _ => vec![],
+            }
+        }
+        fn walk(n: &Value, include_linearized: bool, out: &mut BTreeMap<String, usize>) {
+            for k in ["leaf", "coupled"] {
+                let Some(ops) = n.get(k) else { continue };
+                let Some(alg) = n.get("alg").and_then(Value::as_str) else {
+                    continue;
+                };
+                let linearized = include_linearized
+                    && n.get("implicit_solve").and_then(Value::as_str) == Some("linearized");
+                let (names, stages) = if matches!(strategy::family(alg), Some(Family::Rosenbrock)) {
+                    let Some(tab) = earthsci_integrator_solvers::tableau::tableau(alg) else {
+                        continue;
+                    };
+                    (list(Some(ops)), tab.stages)
+                } else if alg == "BackwardEuler" && linearized {
+                    (list(Some(ops)), 1)
+                } else if alg == "IMEXEuler" && linearized {
+                    (list(n.pointer("/imex/implicit")), 1)
+                } else {
+                    continue;
+                };
+                for o in names {
+                    let e = out.entry(o).or_insert(0);
+                    *e = (*e).max(stages);
+                }
+            }
+            for k in ["sequence", "strang"] {
+                for c in n.get(k).and_then(Value::as_array).into_iter().flatten() {
+                    walk(c, include_linearized, out);
+                }
+            }
+            for k in ["subcycle", "every"] {
+                if let Some(c) = n.get(k) {
+                    walk(c, include_linearized, out);
+                }
+            }
+        }
+        walk(&self.resolved_schedule, include_linearized, &mut out);
+        out
+    }
+
     /// The operators §6.7 gives a time-derivative document: those whose
     /// `structure.depends_on_t` is true that a `leaf` or `coupled` node
     /// whose resolved method is a Rosenbrock method advances (not through
     /// its `frozen` entries alone), in code-point order (D102). The walk is
     /// the schedule's: `sequence` and `strang` children, the `subcycle` and
     /// `every` child.
-    /// The operators a Rosenbrock leaf (or `coupled` node) advances, each
-    /// with the largest stage count of those methods (§6.6, M4).
-    pub fn rosenbrock_stages(&self) -> BTreeMap<String, usize> {
-        let mut out = BTreeMap::new();
-        fn walk(n: &Value, out: &mut BTreeMap<String, usize>) {
-            for k in ["leaf", "coupled"] {
-                let Some(ops) = n.get(k) else { continue };
-                let Some(alg) = n.get("alg").and_then(Value::as_str) else {
-                    continue;
-                };
-                if !matches!(strategy::family(alg), Some(Family::Rosenbrock)) {
-                    continue;
-                }
-                let Some(tab) = earthsci_integrator_solvers::tableau::tableau(alg) else {
-                    continue;
-                };
-                let names: Vec<String> = match ops {
-                    Value::String(s) => vec![s.clone()],
-                    Value::Array(a) => a
-                        .iter()
-                        .filter_map(|x| x.as_str().map(str::to_string))
-                        .collect(),
-                    _ => vec![],
-                };
-                for o in names {
-                    let e = out.entry(o).or_insert(0);
-                    *e = (*e).max(tab.stages);
-                }
-            }
-            for k in ["sequence", "strang"] {
-                for c in n.get(k).and_then(Value::as_array).into_iter().flatten() {
-                    walk(c, out);
-                }
-            }
-            for k in ["subcycle", "every"] {
-                if let Some(c) = n.get(k) {
-                    walk(c, out);
-                }
-            }
-        }
-        walk(&self.resolved_schedule, &mut out);
-        out
-    }
-
     pub fn rosenbrock_time_operators(&self) -> Vec<String> {
         let mut out = BTreeSet::new();
         fn walk(n: &Value, out: &mut Vec<(String, Vec<String>)>) {
@@ -2794,6 +2893,12 @@ impl Planned {
         }
         if let Some(c) = &self.checkpoint_schedule {
             out.insert("checkpoint_schedule".into(), c.clone());
+        }
+        if let Some(g) = &self.gradient_output {
+            out.insert("gradient_output".into(), g.clone());
+        }
+        if let Some(ic) = &self.initial_condition {
+            out.insert("initial_condition".into(), ic.clone());
         }
         if let Some(kept) = &self.kept {
             out.insert("kept".into(), json!(kept));
@@ -3163,4 +3268,195 @@ fn remove_stale_derived(
         }
     }
     Ok(())
+}
+
+/// §7.6, spec/run-config.md §8 rule 11 (D286): refuses a data-fed parameter
+/// `forcing` (a `forcing:` entry's match) that a reader without a forcing
+/// product reads, as the author's schedule or equations call for it: an
+/// `ic` equation, an algebraic operator's residual (a `solve` node's), or
+/// an operator's held-values document (held inputs of the author's
+/// splitting, §5.4.1). The optimization passes that move a reader into
+/// another document (kept, handed) do not run with `adjoint`, so they
+/// never decide this. The pointer is the first `wrt` entry that matches
+/// the parameter.
+/// The derived documents of the initial condition (§6.15, D287).
+pub const INITIAL_DOCUMENT: &str = "derived/initial-condition.rhs.esm";
+pub const INITIAL_VJP_DOCUMENT: &str = "derived/initial-condition.vjp.esm";
+pub const INITIAL_VJP_FORCING_DOCUMENT: &str = "derived/initial-condition.vjp_forcing.esm";
+
+/// §6.15 (D287): when an `ic` equation reads (through observeds, as D280
+/// follows build-time reads) a parameter, field or data-fed parameter of
+/// `adjoint.wrt`, the initial-condition document, built from the first
+/// right-hand-side operator's document, and its `vjp` products on the
+/// parameters axis (the parameters and fields it reads) and on the forcing
+/// axis (the data-fed parameters it reads), with the plan's
+/// `initial_condition` entry. A plan whose `ic` equations read nothing of
+/// `wrt` gets none, so it is unchanged. An `ic` equation that reads a state
+/// whose own `ic` equation reads something of `wrt` is refused
+/// (`unsupported_ic_adjoint`): its initial value's dependence would pass
+/// through that state.
+fn initial_condition(
+    planned: &mut Planned,
+    rhs_docs: &BTreeMap<String, Value>,
+    wrt_params: &[String],
+    wrt_forcing: &[String],
+) -> Result<()> {
+    let info = &planned.model;
+    let ic_all = crate::model::ic_reads(&info.flat);
+    let params: Vec<String> = wrt_params
+        .iter()
+        .filter(|p| ic_all.contains(*p))
+        .cloned()
+        .collect();
+    let forcing: Vec<String> = wrt_forcing
+        .iter()
+        .filter(|p| ic_all.contains(*p))
+        .cloned()
+        .collect();
+    if params.is_empty() && forcing.is_empty() {
+        return Ok(());
+    }
+    // Per state with an `ic` equation, what it reads.
+    let per: BTreeMap<String, BTreeSet<String>> = info
+        .flat
+        .field_ics
+        .iter()
+        .map(|(x, e)| {
+            (
+                x.clone(),
+                crate::model::reads_through(&info.flat, &[e], &[]),
+            )
+        })
+        .collect();
+    let wanted = |r: &BTreeSet<String>| -> Option<String> {
+        params
+            .iter()
+            .chain(&forcing)
+            .find(|p| r.contains(*p))
+            .cloned()
+    };
+    for (x, r) in &per {
+        for y in r.iter().filter(|y| *y != x) {
+            if let Some(w) = per.get(y).and_then(wanted) {
+                return Err(refuse(
+                    codes::UNSUPPORTED_IC_ADJOINT,
+                    "/adjoint/wrt",
+                    format!(
+                        "{w} is read by the ic equation of {y}, whose initial value the ic equation of {x} reads: the gradient through the initial condition is not implemented for it (spec/adjoint.md §6.2)"
+                    ),
+                ));
+            }
+        }
+    }
+    // The first right-hand-side operator's document, or, with none, the
+    // right-hand-side document of no terms (as the state document, §6.11).
+    let empty;
+    let (name, rhs) = match rhs_docs
+        .iter()
+        .find(|(n, _)| !planned.operators[*n].is_algebraic())
+    {
+        Some((n, d)) => (n.as_str(), d),
+        None => {
+            empty = derived::rhs_document(info, "state", &[]);
+            ("state", &empty)
+        }
+    };
+    let doc = derived::initial_document(info, rhs)?;
+    let failed = |w: &str, m: String| {
+        refuse(
+            codes::UNSUPPORTED_IC_ADJOINT,
+            "/adjoint/wrt",
+            format!("{w} is read by an ic equation, whose product could not be built from operator {name}'s document: {m}"),
+        )
+    };
+    let first = params
+        .iter()
+        .chain(&forcing)
+        .next()
+        .cloned()
+        .unwrap_or_default();
+    let view = astdiff::FlatView::of_document(doc.clone()).map_err(|m| failed(&first, m))?;
+    let sysview = || {
+        view.sysview()
+            .map_err(|e| failed(&first, astdiff::astdiff_message(e)))
+    };
+    let mut entry = Map::new();
+    if !params.is_empty() {
+        let (d, io) = derived::parameter_product(&sysview()?.with_parameters(Some(&params)))
+            .map_err(|e| failed(&params[0], e.to_string()))?;
+        planned.observed_docs.push((
+            INITIAL_VJP_DOCUMENT.to_string(),
+            "initial_vjp",
+            String::new(),
+            derived::to_bytes(&d),
+        ));
+        entry.insert("vjp".into(), io);
+    }
+    if !forcing.is_empty() {
+        let (d, io) = derived::forcing_product(&sysview()?, &forcing)
+            .map_err(|e| failed(&forcing[0], e.to_string()))?;
+        planned.observed_docs.push((
+            INITIAL_VJP_FORCING_DOCUMENT.to_string(),
+            "initial_vjp_forcing",
+            String::new(),
+            derived::to_bytes(&d),
+        ));
+        entry.insert("vjp_forcing".into(), io);
+    }
+    planned.observed_docs.push((
+        INITIAL_DOCUMENT.to_string(),
+        "initial",
+        String::new(),
+        derived::to_bytes(&doc),
+    ));
+    planned.initial_condition = Some(Value::Object(entry));
+    Ok(())
+}
+
+fn forcing_readers(planned: &Planned, forcing: &[String]) -> Result<()> {
+    let info = &planned.model;
+    let mut readers: Vec<(String, String)> = Vec::new();
+    for (name, op) in &planned.operators {
+        if op.is_algebraic() {
+            for f in op
+                .forcing
+                .iter()
+                .filter(|f| forcing.binary_search(f).is_ok())
+            {
+                readers.push((
+                    f.clone(),
+                    format!("the residual of algebraic operator {name}"),
+                ));
+            }
+        }
+    }
+    for (name, held) in &planned.held {
+        let reads = crate::model::reads_through(&info.flat, &[], held);
+        for f in forcing.iter().filter(|f| reads.contains(*f)) {
+            readers.push((f.clone(), format!("the held inputs of operator {name}")));
+        }
+    }
+    let Some((param, reader)) = readers.into_iter().min() else {
+        return Ok(());
+    };
+    let at = planned
+        .run_config
+        .at("/adjoint/wrt")
+        .and_then(Value::as_array)
+        .and_then(|ws| {
+            ws.iter().position(|w| {
+                w.as_str()
+                    .and_then(|w| w.strip_prefix("forcing:"))
+                    .is_some_and(|p| settings::glob(p, &param))
+            })
+        })
+        .map(|i| format!("/adjoint/wrt/{i}"))
+        .unwrap_or_else(|| "/adjoint/wrt".into());
+    Err(refuse(
+        codes::UNSUPPORTED_FORCING_ADJOINT,
+        at,
+        format!(
+            "{param} is read by {reader}, which has no forcing product: its gradient is not implemented (spec/adjoint.md §6.3)"
+        ),
+    ))
 }

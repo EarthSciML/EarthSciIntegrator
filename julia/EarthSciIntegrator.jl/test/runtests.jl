@@ -515,6 +515,7 @@ const FIXTURES = joinpath(@__DIR__, "..", "..", "..", "tests", "conformance", "r
             "pass_switches.jl",
             "operator_bind_dt_runtime.jl",
             "no_operators_runtime.jl",
+            "precision_runtime.jl",
             "plan_entries_runtime.jl",
             "implicit.jl",
             "planner_pure.jl",
@@ -538,6 +539,7 @@ const FIXTURES = joinpath(@__DIR__, "..", "..", "..", "tests", "conformance", "r
             "m3.jl",
             "m4.jl",
             "m4_products.jl",
+            "m4_forcing.jl",
             "switching.jl",
             "mosaic_eqwefic.jl",    # opt-in: EQWEFIC_DIR
         )

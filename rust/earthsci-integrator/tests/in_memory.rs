@@ -76,7 +76,8 @@ fn run(lp: earthsci_integrator::planned::LoadedPlan<f64>) -> Result<Vec<(u64, Ve
 /// directories either, by their paths under the fixtures: each has a step
 /// without `dt` or limits, which the runtime does not run yet (D49), except
 /// `box_state_scale/late_scale`, whose solve fails by design (its scale is
-/// negative at the solve's state, D169).
+/// negative at the solve's state, D169), and `reseact_shaped/named`, which
+/// asks for f32 factors (D307).
 const NOT_RUN_FROM_DISK: &[&str] = &[
     "box_state_scale/late_scale.golden",
     "emission_compose/named.golden",
@@ -85,6 +86,7 @@ const NOT_RUN_FROM_DISK: &[&str] = &[
     "periodic_stencil/auto.golden",
     "pointwise_chemistry/auto.golden",
     "pointwise_chemistry/named.golden",
+    "reseact_shaped/named.golden",
     "unnamed_lift/auto.golden",
 ];
 
