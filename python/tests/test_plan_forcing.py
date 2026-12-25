@@ -14,9 +14,18 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from earthsci_integrator import ConfigError, RunOptions, load_plan, replay, run
+from earthsci_integrator import (
+    ConfigError,
+    RunOptions,
+    UnsupportedError,
+    gradient,
+    load_plan,
+    replay,
+    run,
+)
 from earthsci_integrator.forcing import DataBuffer
 from earthsci_integrator.problem import DataOptions
+from plain_adjoint import differentiating
 from planner import PLANNER, needs_compiler, needs_planner
 
 pytestmark = [
@@ -278,3 +287,10 @@ def test_a_cadence_that_is_not_that_of_the_source(tmp_path):
     path.write_text(json.dumps(raw))
     with pytest.raises(ConfigError, match=r"the cadence of 'M\.G' is 'const'"):
         load_plan(plan, data=DataOptions(model=tmp_path / "model.esm"))
+
+
+def test_the_gradient_of_a_plan_is_refused(tmp_path):
+    """The operators that are made from a plan have no transposed products, with data or without."""
+    spec = differentiating(loaded(tmp_path, (0.0, HOUR)), "M.u")
+    with pytest.raises(UnsupportedError, match="the adjoint of operator 'all', which has no vjp_u"):
+        gradient(spec)

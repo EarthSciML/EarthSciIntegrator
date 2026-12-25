@@ -44,7 +44,7 @@ from forced_problem import (
     record,
 )
 from hand_built import EXPLICIT_METHODS, leaf, plain_step
-from plain_adjoint import differentiating, differs
+from plain_adjoint import differentiating, differs, with_products
 
 RTOL = 1e-13
 DENSE = LinsolveSpec(kind="dense_lu")
@@ -445,6 +445,29 @@ def test_gradients(dt, every, over):
     assert made.functional == pytest.approx(float(value), rel=1e-12)
     assert differs(made.u0, by_u) <= 1e-12
     assert differs(made.p, by_q[None]) <= 1e-12
+
+
+@pytest.mark.parametrize("alg", ["Rosenbrock23", "Rodas4", "TRBDF2", "BackwardEuler"])
+def test_gradients_of_implicit_methods(alg):
+    """Against differences of runs with the same fixed steps.
+
+    The final state is linear in the initial one, so there a difference of 1 has no truncation
+    error. The central difference in `q` has one of 1e-8. The runs solve their stages to about
+    1e-9, so 1e-6 is above every error, and far below the effect of one wrong record.
+    """
+    control = Control(abstol=1e-11, reltol=1e-9)
+    node = leaf("root", "forced", alg=alg, dt=0.1, control=control, linsolve=DENSE)
+    spec = differentiating(forced_run(node, TSPAN, 0.8, OUTPUTS), "u")
+    with_products(spec.problem.operators["forced"])
+    made = gradient(spec)
+
+    def final(u0=spec.problem.u0, q=0.8):
+        return run(replace(spec, problem=replace(spec.problem, u0=u0, p=np.array([q])))).final_state
+
+    # No state depends on another.
+    np.testing.assert_allclose(made.u0, final(spec.problem.u0 + 1.0) - final(), rtol=1e-6)
+    by_q = (final(q=0.8 + 1e-4) - final(q=0.8 - 1e-4)).sum() / 2e-4
+    np.testing.assert_allclose(made.p, [by_q], rtol=1e-6)
 
 
 # What is refused
