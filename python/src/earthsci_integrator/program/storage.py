@@ -4,7 +4,7 @@ Which one a leaf can have follows from its states' index sets and from what its 
 Jacobians join (spec/operator-interface.md §4 and §8.3). It is worked out once, on the host.
 """
 
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from typing import Any, NamedTuple
 
 import numpy as np
@@ -131,6 +131,39 @@ def _number_along(state: StateVariable, axes: Iterable[int]) -> np.ndarray:
 
 
 # Cells
+
+
+def cell_numbers(operator: Operator, states: Sequence[StateVariable]) -> np.ndarray | None:
+    """Return the cell of each element that an operator writes, the elements of `states`.
+
+    The cells are those whose blocks its Jacobian does not join. It is `None` if there are none.
+    """
+    couplings: Couplings | None = getattr(operator, "couplings", None)
+    if couplings is None:
+        layout = operator.layout
+        if not isinstance(layout, BlockDiagonalLayout | SparseBlockLayout):
+            return None
+        return np.arange(layout.positions.size) % layout.cells
+    if (axes := couplings.cell_axes) is None:
+        return None
+    return np.concatenate(
+        [
+            _number_along(state, [state.index_sets.index(axis) for axis in axes])
+            if axes
+            else np.arange(state.size)
+            for state in states
+        ]
+    )
+
+
+def group_numbers(
+    states: Sequence[StateVariable], dimensions: Mapping[str, tuple[int, ...]]
+) -> np.ndarray:
+    """Return the group of each element of `states`. For each state `dimensions` has the
+    positions in its shape, from 1, of the index sets whose combinations are the groups."""
+    return np.concatenate(
+        [_number_along(state, [d - 1 for d in dimensions[state.name]]) for state in states]
+    )
 
 
 def in_cells(
