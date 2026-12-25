@@ -1220,7 +1220,16 @@ function with_zeros(f, s::ScratchVectors, n::Int, k::Int)
         lock(() -> append!(s.free, vs), s.lock)
     end
 end
-with_zeros(f, s::ScratchVectors, n::Int) = with_zeros(vs -> f(only(vs)), s, n, 1)
+function with_zeros(f, s::ScratchVectors, n::Int)
+    v = lock(s.lock) do
+        isempty(s.free) ? Float64[] : pop!(s.free)
+    end
+    try
+        return f(fill!(resize!(v, n), 0.0))
+    finally
+        lock(() -> push!(s.free, v), s.lock)
+    end
+end
 
 """Writes `v[j]` to the DOF `dofs[j]` of a product's input vector `U`, where it has one."""
 function place_inputs!(U::Vector{Float64}, dofs::Vector{Int}, v)

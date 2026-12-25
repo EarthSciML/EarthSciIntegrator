@@ -81,36 +81,55 @@ function forcing_dot_mismatch(id, run, grad)
     return abs(δJ - rhs) / max(abs(δJ), scale, floatmin())
 end
 
-"""The allocations of a repeated call of each parameter, second-order and forcing product of the run's planned operators, and of the calls of a leaf bound to each."""
-function product_allocations(run)
+@testset "single-vector scratch reuse" begin
+    scratch = EarthSciIntegrator.ScratchVectors()
+    EarthSciIntegrator.with_zeros(sum, scratch, 16)
+    @test (@allocated EarthSciIntegrator.with_zeros(sum, scratch, 16)) == 0
+end
+
+"""Check warmed allocations of planned products and their leaf calls."""
+function check_product_allocations(run)
     ESI = EarthSciIntegrator
     F = ESI.problem_forcing(run.prob)
     F.adjoint = ESI.ForcingAdjoint(F, run.wrt_forcing)
     u, p, t = run.u0, run.p, run.tspan[1]
     v, op̄, ou = ones(length(u)), zeros(length(p)), zeros(length(u))
-    counts = Dict{String, Int}()
-    note(f, name) = (f(); counts[name] = @allocations f())
+    function note(f, name)
+        @testset "$name" begin
+            f()
+            # Catch both per-DOF boxing and a single fresh model-sized buffer.
+            @test (@allocations f()) < length(u) ÷ 2
+            @test (@allocated f()) < sizeof(u)
+        end
+    end
     for (name, op) in run.prob.operators
         op isa ESI.PlannedOperator || continue
+        ops, leaf = ESI.bind_planned_leaf([op], run.prob, name)
+        o = ESI.with_background(only(ops), u)
+        x, w = u[leaf.dofs], ones(length(leaf.dofs))
+        ox = zeros(length(x))
         op.vjp === nothing || note(() -> ESI.vjp_p!(op, op̄, u, p, t, v), "$name.vjp_p")
         for kind in keys(op.hvp)
             pairs = startswith(kind, "ft") ? [(v, 1.0)] : [(v, v)]
             note(() -> ESI._hvp!(op, kind, endswith(kind, "_u") ? ou : op̄, u, p, t, pairs), "$name.$kind")
+            call = getfield(ESI, Symbol(kind, "!"))
+            out = endswith(kind, "_u") ? ox : op̄
+            μ = startswith(kind, "ft") ? w : [(w, w)]
+            note(() -> call(o, out, x, p, t, μ), "$name leaf $kind")
         end
         for (kind, doc) in ESI.FORCING_KINDS
             haskey(op.fprod, doc) || continue
-            x = kind === :hess ? [(v, v)] : v
-            note(() -> ESI.forcing_cotangent!(op, kind, u, p, t, x), "$name.$doc")
+            input = kind === :hess ? [(v, v)] : v
+            note(() -> ESI.forcing_cotangent!(op, kind, u, p, t, input), "$name.$doc")
+            leaf_input = kind === :hess ? [(w, w)] : w
+            note(() -> ESI.forcing_cotangent!(o, kind, x, p, t, leaf_input), "$name leaf $doc")
         end
-        ops, leaf = ESI.bind_planned_leaf([op], run.prob, name)
-        o = ESI.with_background(only(ops), u)
-        x, w = u[leaf.dofs], ones(length(leaf.dofs))
-        note(() -> ESI.rhs!(o, similar(x), x, p, t), "$name leaf rhs")
-        note(() -> ESI.vjp_u!(o, similar(x), x, p, t, w), "$name leaf vjp_u")
+        note(() -> ESI.rhs!(o, ox, x, p, t), "$name leaf rhs")
+        note(() -> ESI.vjp_u!(o, ox, x, p, t, w), "$name leaf vjp_u")
         op.vjp === nothing || note(() -> ESI.vjp_p!(o, op̄, x, p, t, w), "$name leaf vjp_p")
     end
     F.adjoint = nothing
-    return counts
+    return nothing
 end
 
 """The forcing gradients of the stores under `root` (spec/run-config.md §7.2), as `F̄` holds them."""
@@ -333,10 +352,7 @@ const FORCING_TSPAN = [81000, 91800]   # 22:30 to 01:30: records partly used at 
         @test first(run.tape.epochs) == (M4_RESEACT_TSPAN[1] => Dict("Mini.TS" => [79200.0, 82800.0]))
         @test EarthSciIntegrator.read_tape(EarthSciIntegrator.tape_string(run.tape)).epochs == run.tape.epochs
         @test forcing_dot_mismatch("m4.reseact_mini.$fx", run, grad) <= 1.0e-11
-        # A product call reuses its buffers, and none of its loops over the
-        # DOFs and the records' elements allocates: the count stays below one
-        # allocation per DOF.
-        @test all(<(length(run.u0) ÷ 2), values(product_allocations(run)))
+        check_product_allocations(run)
         # For the comparison with Rust's.
         cmp = get(ENV, "FORCING_COMPARE_DIR", "")
         if !isempty(cmp)
