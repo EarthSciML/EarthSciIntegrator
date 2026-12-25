@@ -6,7 +6,7 @@ every operator's Jacobian is added into it.
 """
 
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, NamedTuple
 
 import jax
@@ -78,6 +78,11 @@ class Linearization:
                 value = value.at[part].add(evaluation.value)
                 fault = first_failed(fault, evaluation.fault)
         return Evaluation(value, fault)
+
+    def of(self, operator: Operator) -> "Linearization":
+        """Return the same for another form of the one operator, with the same layout."""
+        ((_, add),) = self.entries
+        return replace(self, entries=(_Entry(operator, add),))
 
     def at_step(
         self, place: Callable[[jax.Array], jax.Array], p: jax.Array, forcing: Forcing
