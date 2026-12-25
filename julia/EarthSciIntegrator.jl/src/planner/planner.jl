@@ -352,7 +352,7 @@ function plan_dict(d::PlanDraft)
     d.derived === nothing && throw(PlannerStageError("the derived documents (§6) and validation (§8) need EarthSciASTDiff"))
     derived, validation = d.derived
     out = Dict{String, Any}(
-        "esm_integrator" => String(ctx.config["esm_integrator"]),
+        "esm_integrator" => string(SPEC_VERSION),
         "inputs" => inputs_json(ctx.inputs),
         "time" => Dict{String, Any}("start" => ctx.time[1], "end" => ctx.time[2]),
         "operators" => merge(

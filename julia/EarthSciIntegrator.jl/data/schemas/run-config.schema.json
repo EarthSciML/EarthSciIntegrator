@@ -6,6 +6,16 @@
   "type": "object",
   "required": ["esm_integrator", "model", "schedule"],
   "additionalProperties": false,
+  "allOf": [
+    {
+      "if": {"required": ["esm_integrator"], "properties": {"esm_integrator": {"const": "0.1.0"}}},
+      "then": {"not": {"required": ["lifts"]}}
+    },
+    {
+      "if": {"required": ["esm_integrator"], "properties": {"esm_integrator": {"const": "0.2.0"}}},
+      "then": {"required": ["lifts"]}
+    }
+  ],
   "properties": {
     "esm_integrator": {
       "description": "Version of the integrator spec this document targets (spec/README.md §2).",
@@ -56,6 +66,10 @@
         "kept_observeds": {"description": "The kept observeds (spec/plan.md §6.12, D250): the observeds that depend on parameters only are evaluated once, in one document, and the other documents read them. Default true.", "type": "boolean"},
         "solve_invariants": {"description": "The solve-invariant observeds (spec/plan.md §6.13, D251): the observeds of a solved algebraic operator's residual documents that read none of its unknowns are evaluated once per invocation of a solve node, in one document, and those documents read them. Default false.", "type": "boolean"}
       }
+    },
+    "lifts": {
+      "description": "How a component mounted with lift_over is planned (spec/run-config.md §7.7): \"written\" plans the lifted equations over the whole field, \"recorded\" plans one cell of the lift. A key of 0.2.0, which requires it; 0.1.0 does not have it and plans the written form.",
+      "enum": ["written", "recorded"]
     },
     "adjoint": {"$ref": "#/$defs/adjoint"},
     "output": {"$ref": "#/$defs/output"},

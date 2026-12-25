@@ -42,6 +42,7 @@ pub mod held;
 pub mod invariant;
 pub mod jcs;
 pub mod kept;
+pub mod lift;
 pub mod locality;
 pub mod locate;
 pub mod model;

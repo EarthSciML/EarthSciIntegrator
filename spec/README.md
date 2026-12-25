@@ -1,6 +1,6 @@
 # EarthSciIntegrator specification
 
-**Spec version 0.1.0** (M0 draft, 2026-10-23).
+**Spec version 0.1.0** (M0 draft, 2026-10-23), and **0.2.0**, which is 0.1.0 with recorded lifts (run-config.md §7.7, plan.md §7.8).
 
 One spec, implemented natively in Julia ([`../julia/EarthSciIntegrator.jl`](../julia/EarthSciIntegrator.jl)) and Rust ([`../rust`](../rust)), checked against each other by a shared conformance suite ([`../tests/conformance`](../tests/conformance)) (D1, D8). The design and its reasons are in [`../docs/architecture.md`](../docs/architecture.md) and [`../docs/decisions.md`](../docs/decisions.md); this directory holds what implementations must do.
 

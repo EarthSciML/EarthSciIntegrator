@@ -2749,6 +2749,8 @@ function plan_problem(
     builds = PassBuilds(passes)
     doc_workers = hasmethod(EarthSciAST.rhs_workspace, Tuple{EarthSciAST.RhsProgram, Int}) ?
         Int(min(threads, Threads.nthreads())) : 1
+    haskey(plan, "lifts") &&
+        throw(UnsupportedError("the plan holds one cell of a recorded lift (spec/plan.md §7.8), which this runtime does not run yet (EarthSciML/EarthSciIntegrator#377); the written form (`lifts: \"written\"`) runs"))
     VersionNumber(plan["esm_integrator"]) == SPEC_VERSION ||
         throw(ConfigError("plan is for spec $(plan["esm_integrator"]); this implementation implements $SPEC_VERSION"))
     tspan = (Float64(plan["time"]["start"]), Float64(plan["time"]["end"]))

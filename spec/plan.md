@@ -90,7 +90,7 @@ A derived document is a JSON object built as §6 describes and written as EarthS
 
 | Key | Contents |
 |---|---|
-| `esm_integrator` | The spec version, equal to the run config's. |
+| `esm_integrator` | The version of the plan: `0.2.0` for a plan with `lifts`, `0.1.0` for every other. |
 | `inputs` | The model and run config, by path and hash (§7.7). A plan is stale when either hash changes. |
 | `time` | The run interval in seconds (§7.2, D60, D74). Which source gave it is not recorded. A plan is also stale when the interval resolved for a run differs from this one. |
 | `operators` | Per operator: `kind` (`rhs` at M2); `locality` with its per-axis `radius` for stencils (§5.2); sorted `writes` and `reads` (§5.3), and `forcing`, the data-fed parameters among `reads`, when there are any (§5.3); `terms` (§5.1); `structure` (§5.4); `stiffness` with the source of the classification (§5.5). A map operator's entry is §5.1.5's, and a mapped algebraic operator's §5.9.8's (D200). |
@@ -103,6 +103,7 @@ A derived document is a JSON object built as §6 describes and written as EarthS
 | `backend` | Present exactly when the run config gives `backend`: its value, copied (spec/run-config.md §7.5, D202). |
 | `checkpoint_schedule` | Present exactly when the run config has `adjoint`; a placeholder until M4 (§7.6, D78). |
 | `kept` | Present exactly when §6.12's pass keeps some observed: the kept observeds, by qualified name in code-point order (D250). |
+| `lifts` | Present exactly when the run config has `lifts` `"recorded"`: the lift axes, the lifted components and where a cell's parameters come from (§7.8, D304). |
 | `derived` | Every derived document, by path, with its kind, operator and hash. |
 | `validation` | The checks of pass 8 that ran (§8). A plan is written only when every check passes, so each entry records `passed: true`; measured errors go to `plan.report.json`. |
 
@@ -864,7 +865,57 @@ Present exactly when the run config has `adjoint`: `{"kind": "all", "macro_steps
 ### 7.7 Inputs and derived
 
 - `inputs.model.path` is the run config's `model` string as written; `inputs.run_config.path` is the run config's file name without directories. Hashes are of the files' bytes.
-- `derived` lists `derived/<operator>.rhs.esm` for every term operator and `derived/<operator>.jacobian.esm` for every term operator but one the schedule runs only frozen (§6.2, D151), the documents of §6.4–§6.7 where those sections give them, `derived/<op>.map.esm` for every map operator and `derived/<O>.limit.esm` for every observed step limit (§6.8), `derived/<op>.held.esm` for every operator with held observeds (§6.9), its separate sampling documents if it has both averaged and step-start observeds, `derived/state.esm` when no operator has a right-hand-side or residual document (§6.11), `derived/kept.esm` when the plan has `kept` (§6.12), and each `handed` entry's document (§6.14), each with `kind`, `operator` (for a limit document the observed's qualified name; none for the state, kept and handed documents) and the hash of the bytes written.
+- `derived` lists `derived/<operator>.rhs.esm` for every term operator and `derived/<operator>.jacobian.esm` for every term operator but one the schedule runs only frozen (§6.2, D151), the documents of §6.4–§6.7 where those sections give them, `derived/<op>.map.esm` for every map operator and `derived/<O>.limit.esm` for every observed step limit (§6.8), `derived/<op>.held.esm` for every operator with held observeds (§6.9), its separate sampling documents if it has both averaged and step-start observeds, `derived/state.esm` when no operator has a right-hand-side or residual document (§6.11), `derived/kept.esm` when the plan has `kept` (§6.12), and each `handed` entry's document (§6.14), each with `kind`, `operator` (for a limit document the observed's qualified name; none for the state, kept, handed and lift-inputs documents) and the hash of the bytes written.
+
+### 7.8 Recorded lifts (D304)
+
+With `lifts` `"recorded"` (spec/run-config.md §7.7) the planner reads the model with its lifts recorded and plans **one cell of the lift**: the lifted components as their files write them, with the couplings among them. The plan is `0.2.0` and has the entry `lifts`, a list with exactly one entry:
+
+```json
+"lifts": [{
+  "axes": [{"index_set": "x", "size": 4}, {"index_set": "y", "size": 2}],
+  "components": ["Column"],
+  "inputs": {
+    "document": "derived/lift.1.inputs.esm",
+    "evaluated": "start",
+    "parameters": {
+      "Column.flux": {"per_cell": true, "value": "FrozenEval.frozen_1"},
+      "Column.profile": {"per_cell": false, "value": "FrozenEval.frozen_2"}
+    }
+  }
+}]
+```
+
+- `axes`: the lift axes $H$ in the order of `lift_over`, with their extents. A run holds one cell for every combination of indices on them.
+- `components`: the lifted components, in document order.
+- `inputs`: present exactly when another component supplies a parameter of the cell. `document` is the inputs document, and `parameters` gives, for each such parameter in code-point order, the state of that document that holds its value: one value per cell when `per_cell` is true, one value for every cell otherwise. `evaluated` says when: `"start"`, once, before the initial state. A reader refuses a value of `evaluated` it does not know.
+
+**Everything else in the plan is one cell's.** No other entry, and no derived document but the inputs document, names a lift axis or an extent of one; a count of degrees of freedom counts one cell. A plan made with one, eight or sixty-four cells differs only in `lifts` and in the inputs document (and in the hashes that `inputs` and `derived` record of the files that differ). The derived documents are byte for byte those of the same components mounted without a lift.
+
+**Meaning.** The run gives every cell the result of this plan run for that cell alone, with that cell's parameters.
+- An adaptive leaf of a lifted component controls its error per cell of the lift, and each cell takes its own steps. The same holds of everything else the plan decides from values: the iterations of a solve, the substeps of a subcycle, a method's rejected steps.
+- The plan gives no order in which cells are advanced. A runtime may take them one after another, several at once, or all in one batch of fixed shape in which finished cells are masked; a cell's result depends neither on that choice nor on the other cells. The sizes are fixed when the plan is made; none depends on data.
+
+**Layout of the whole field.** A variable of a cell with shape $S$ has, over the whole field, the shape $H$ followed by $S$, and its elements in column-major order, the first lift axis fastest. This is the shape and the order the written form gives the same variable (esm-spec §4.7, §4 of this chapter). It is the layout of what leaves the lifted components: outputs, restart files, and what a document of another component reads. It is not a rule for how a runtime stores its state.
+
+**The inputs document** `derived/lift.1.inputs.esm`, kind `lift_inputs`, belongs to no operator. It is §6.8's map document over the rest of the model, that is every component that is not lifted: `FrozenEval.frozen_m` holds the $m$-th entry of `parameters`, declared with the parameter's own shape $S$, after $H$ when `per_cell` is true, and `default` 0.0. Its right-hand side is the parameter's source: a source that is a name is read cell by cell, as §6.8 reads an observed; any other source is written as the coupling gives it. No optimization pass rewrites it. The planner itself reads an input at the parameter's `default`, as it reads every parameter a caller may override.
+
+**Not yet taken.** Each of these is refused with `unsupported_lift`, at the pointer given. The unit that removes a line is a sub-issue of EarthSciML/EarthSciIntegrator#264.
+
+| Construct | Pointer | Removed by |
+|---|---|---|
+| A coupling across the lift other than a `variable_map`, or a term over the whole field (transport) | `/model` | L7 (#378) |
+| `step.limits`: the smallest limit over the whole field, a quantity of the whole field | `/step/limits` | L7 (#378) |
+| A state in a component that is not lifted | `/model` | L7 (#378) |
+| A lifted parameter fed by data, or an input whose value reads one | `/model` | L4 (#375), forcing per column |
+| An input whose value reads the time, or a variable of a lifted component | `/model` | L4 (#375), host documents |
+| An input that a node of the schedule sets as well (`bind_dt`, `uses_increment`, a map's target) | `/model` | L4 (#375), host documents |
+| `output`; `restart` | `/output`; `/restart` | L4 (#375), outputs and restart |
+| Components lifted over different lists of axes | `/model` | no unit yet |
+| `adjoint`; `backend` `"xla_step"` | `/adjoint`; `/backend` | no unit yet |
+| Any recorded lift, in the Julia planner and runtime | `/lifts` | L6 (#377) |
+
+A model that mounts no component with `lift_over` has no lift to record and is refused with the same code, at `/lifts`. The run-config pointers are checked before the model is loaded, in the order `/adjoint`, `/backend`, `/output`, `/restart`, `/step/limits`.
 
 ## 8. Pass 8: validation
 

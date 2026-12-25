@@ -79,6 +79,8 @@ pub struct ModelInfo {
     /// right-hand side in that operator's documents, and its definition is
     /// not followed. Empty for the model itself ([`ModelInfo::with_held`]).
     pub held: BTreeSet<String>,
+    /// The recorded lift this model is one cell of (spec/plan.md §7.8).
+    pub lift: Option<std::sync::Arc<crate::lift::Lift>>,
 }
 
 /// A data-fed parameter (spec/plan.md §4.1): what the plan's `forcing`
@@ -742,7 +744,12 @@ fn read_loaded(
     text: Option<String>,
 ) -> Result<ModelInfo> {
     let load_failed = |m: String| refuse(codes::MODEL_LOAD_FAILED, "/model", m);
+    let recorded = crate::lift::recorded(rc);
+    if recorded {
+        crate::lift::check_run_config(rc)?;
+    }
     let loaded = match &text {
+        None if recorded => load_recording(&String::from_utf8_lossy(&bytes), &path),
         None => earthsci_ast::load_path(&path),
         Some(text) => match earthsci_ast::document_json_text(text, &path) {
             Err(e) => Err(e),
@@ -758,16 +765,20 @@ fn read_loaded(
                     "the model refers to the file {r}, and a model planned from memory cannot refer to other files (D149)"
                 )));
                 }
-                // The base EarthSciAST's `load_path` takes: the model's own
-                // directory. Only bundled references remain, which do not read it.
-                let base = path.parent().map(Path::to_path_buf);
-                earthsci_ast::load_string_with_options(
-                    &json,
-                    &earthsci_ast::LoadOptions {
-                        base_path: base,
-                        ..Default::default()
-                    },
-                )
+                if recorded {
+                    load_recording(text, &path)
+                } else {
+                    // The base EarthSciAST's `load_path` takes: the model's own
+                    // directory. Only bundled references remain, which do not read it.
+                    let base = path.parent().map(Path::to_path_buf);
+                    earthsci_ast::load_string_with_options(
+                        &json,
+                        &earthsci_ast::LoadOptions {
+                            base_path: base,
+                            ..Default::default()
+                        },
+                    )
+                }
             }
         },
     };
@@ -777,7 +788,7 @@ fn read_loaded(
         serde_json::from_slice::<serde_json::Value>(&bytes)
             .ok()
             .and_then(|doc| crate::time::model_span_refusal(&doc))
-            .unwrap_or_else(|| load_failed(e.to_string()))
+            .unwrap_or_else(|| crate::lift::refused(e.to_string(), load_failed))
     })?;
     let validation = earthsci_ast::validate(&file);
     if !validation.is_valid {
@@ -795,8 +806,44 @@ fn read_loaded(
     // removed op). Operator references are kept, never expanded: they
     // resolve against the merged registry `flatten` carries
     // (operator_refs.rs).
-    let flat = earthsci_ast::flatten(resolve_parameter_chains(&file)?.as_ref())
-        .map_err(|e| refuse(codes::MODEL_FLATTEN_FAILED, "/model", e.to_string()))?;
+    let flat = earthsci_ast::flatten(resolve_parameter_chains(&file)?.as_ref()).map_err(|e| {
+        crate::lift::refused(e.to_string(), |m| {
+            refuse(codes::MODEL_FLATTEN_FAILED, "/model", m)
+        })
+    })?;
+    if !recorded {
+        return from_flat(rc, path, bytes, file, flat);
+    }
+    let (cell, system, lift) = crate::lift::take_cell(file, flat, |file, flat| {
+        from_flat(rc, path.clone(), bytes.clone(), file, flat)
+    })?;
+    let mut info = from_flat(rc, path, bytes, cell, system)?;
+    info.lift = Some(lift);
+    Ok(info)
+}
+
+/// Loads the document `text` of the file `path`, keeping the lifts of its
+/// mounts recorded instead of written into the components' equations.
+fn load_recording(text: &str, path: &Path) -> std::result::Result<EsmFile, earthsci_ast::EsmError> {
+    let json = earthsci_ast::document_json_text(text, path)?;
+    let document: Value = serde_json::from_str(&json)?;
+    earthsci_ast::load_document_recording_lifts(
+        &document,
+        &earthsci_ast::LoadOptions {
+            base_path: path.parent().map(Path::to_path_buf),
+            ..Default::default()
+        },
+    )
+}
+
+/// Step 6 on: the [`ModelInfo`] of `file`, whose flattening is `flat`.
+fn from_flat(
+    rc: &RunConfig,
+    path: std::path::PathBuf,
+    bytes: Vec<u8>,
+    file: EsmFile,
+    flat: FlattenedSystem,
+) -> Result<ModelInfo> {
     let operators = OperatorRefs::new(&flat.template_registry);
 
     // Step 6.
@@ -972,6 +1019,7 @@ fn read_loaded(
             })
             .unwrap_or_default(),
         held: BTreeSet::new(),
+        lift: None,
     };
     // §4: the solved unknowns are states of the plan (D121).
     info.solved = crate::algebraic::solved_unknowns(&info);

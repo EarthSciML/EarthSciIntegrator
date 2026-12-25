@@ -1833,6 +1833,24 @@ fn plan_read(
     for (_, pass) in PASSES {
         pass(&mut planned, &rhs_docs).map_err(internal)?;
     }
+    // §7.8: the inputs document of a recorded lift. The passes do not
+    // rewrite it: a runtime evaluates it once, before the cells start.
+    if let Some(lift) = planned.model.lift.clone() {
+        lift.check_changeable(&crate::kept::changeable_parameters(
+            &planned.model,
+            &planned.run_config.value,
+            &planned.resolved_schedule,
+            &planned.maps,
+        ))?;
+        if let Some(doc) = lift.inputs_document(&planned.model) {
+            planned.observed_docs.push((
+                crate::lift::INPUTS_DOCUMENT.to_string(),
+                "lift_inputs",
+                String::new(),
+                derived::to_bytes(&doc),
+            ));
+        }
+    }
     planned.report = json!({
         "planner": "earthsci-integrator-planner (Rust)",
         "version": env!("CARGO_PKG_VERSION"),
@@ -2751,13 +2769,12 @@ impl Planned {
     /// The whole `plan.json` (§3).
     pub fn plan_json(&self) -> Value {
         let mut out = Map::new();
-        out.insert(
-            "esm_integrator".into(),
-            self.run_config
-                .at("/esm_integrator")
-                .cloned()
-                .unwrap_or(Value::Null),
-        );
+        // Only a plan of a recorded lift is of the later version (§7.8).
+        let version = match &self.model.lift {
+            Some(_) => crate::runconfig::LIFTS_VERSION,
+            None => crate::runconfig::SPEC_VERSION,
+        };
+        out.insert("esm_integrator".into(), json!(version));
         out.insert("inputs".into(), self.inputs.clone());
         out.insert("time".into(), self.time_json());
         let mut ops: Map<String, Value> = self
@@ -2800,6 +2817,9 @@ impl Planned {
         }
         if let Some(handed) = &self.handed {
             out.insert("handed".into(), json!(handed));
+        }
+        if let Some(lift) = &self.model.lift {
+            out.insert("lifts".into(), lift.to_json());
         }
         out.insert("derived".into(), self.derived_json());
         out.insert("validation".into(), Value::Array(self.validation.clone()));
