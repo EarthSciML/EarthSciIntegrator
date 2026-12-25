@@ -150,7 +150,8 @@ def _with_limited_substeps(
         def substep(state: Substeps) -> Substeps:
             carry, t, taken, _ = state
             carry, passed = staged.lead(carry, local, t, inputs)
-            carry, end = limits.next_end(carry, t, interval.t1, inputs)
+            carry, passed, handed = staged.before_limits(carry, passed, t, inputs)
+            carry, end = limits.next_end(carry, t, interval.t1, inputs, handed)
             part = make_interval(t, end, interval.macro_dt)
             carry = staged.rest(carry, local, passed, part, inputs)
             return Substeps(carry, end, taken + 1)
@@ -174,7 +175,7 @@ def _with_doubled_substeps(
         def pair(state: Substeps) -> Substeps:
             carry, t, taken, proposal = state
             carry, passed = staged.lead(carry, local, t, inputs)
-            carry, least, _ = limits.smallest(carry, t, inputs)
+            carry, least, _ = limits.smallest(carry, t, inputs, {})
             most = jnp.minimum(least, interval.t1 - t)
             carry, size = lax.cond(
                 jnp.isnan(proposal),

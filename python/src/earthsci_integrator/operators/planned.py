@@ -22,6 +22,7 @@ from .interface import (
     DenseLayout,
     Evaluation,
     Forcing,
+    FrozenSamples,
     LeafLayout,
     MapEvaluation,
     Samples,
@@ -61,6 +62,11 @@ class PlannedLimit:
 
     observed: str
     values: Sampler
+    handed: Mapping[str, jax.Array] = field(default_factory=dict)
+    """The observeds that are handed on to it, column-major."""
+
+    def given(self, values: Mapping[str, jax.Array]) -> "PlannedLimit":
+        return replace(self, handed={**self.handed, **values})
 
     @property
     def buffers(self) -> frozenset[int]:
@@ -69,8 +75,8 @@ class PlannedLimit:
 
     def value(self, u: jax.Array, p: jax.Array, t: jax.Array, forcing: Forcing) -> Evaluation:
         """Return the observed, an array of one element."""
-        made = self.values(u, p, t, forcing)
-        return Evaluation(made.values[self.observed], made.fault)
+        made, fault = self.values.document(u, p, t, forcing, self.handed)
+        return Evaluation(self.values.values(made, [self.observed])[self.observed], fault)
 
 
 @dataclass(frozen=True, kw_only=True, eq=False)
@@ -99,6 +105,8 @@ class PlannedOperator:
     samplers: tuple[Sampler, ...] = ()
     values: Mapping[str, jax.Array] = field(default_factory=dict)
     """The observeds it is given, column-major."""
+    own_names: Mapping[str, str] = field(default_factory=dict)
+    """What its documents call an observed that it is given, where they have another name."""
 
     @cached_property
     def observeds(self) -> tuple[str, ...]:
@@ -119,7 +127,8 @@ class PlannedOperator:
     def given(self, values: Mapping[str, jax.Array]) -> "PlannedOperator":
         # A copy keeps the places of the Jacobian's entries, which are found only once.
         operator = copy(self)
-        object.__setattr__(operator, "values", {**self.values, **values})
+        named = {self.own_names.get(name, name): value for name, value in values.items()}
+        object.__setattr__(operator, "values", {**self.values, **named})
         return operator
 
     def sample(
@@ -329,6 +338,34 @@ class PlannedOperator:
         for row, elements in self._time_parts:
             result = result.at[row].add(values[elements])
         return Evaluation(result, fault)
+
+
+@dataclass(frozen=True, kw_only=True, eq=False)
+class PlannedObserveds:
+    """The observeds that a `solve` node reads of an algebraic operator of a plan."""
+
+    sampler: Sampler
+    frozen: PlannedOperator | None
+    unknowns: tuple[str, ...]
+    """The unknowns whose residuals the same document computes, or none if it does not."""
+    values: Mapping[str, jax.Array] = field(default_factory=dict)
+    """The observeds that a solve does not change, column-major."""
+
+    @property
+    def sizes(self) -> Mapping[str, int]:
+        blocks = self.sampler.document.blocks
+        return {name: blocks[own][1] for name, own in self.sampler.outputs.items()}
+
+    def given(self, values: Mapping[str, jax.Array]) -> "PlannedObserveds":
+        return replace(self, values={**self.values, **values})
+
+    def sample(self, u: jax.Array, p: jax.Array, t: jax.Array, forcing: Forcing) -> FrozenSamples:
+        document, outputs = self.sampler.document, self.sampler.outputs
+        # The document can declare the observeds that it computes as states. It reads none.
+        unread = {own: jnp.zeros(document.blocks[own][1], u.dtype) for own in outputs.values()}
+        made = document(u, p, t, forcing, {**unread, **self.values})
+        residual = document.take(made.value, self.unknowns) if self.unknowns else None
+        return FrozenSamples(self.sampler.values(made.value, outputs), residual, made.fault)
 
 
 @dataclass(frozen=True, kw_only=True, eq=False)

@@ -71,7 +71,9 @@ FORMULAS = {
     "reaction": (reaction, ROUNDING),
     "source": (source, ROUNDING),
 }
-OPERATORS = [(name, operator) for name in TOY_PROBLEMS for operator in toy_problem(name).operators]
+TERM_PROBLEMS = [name for name in TOY_PROBLEMS if not toy_problem(name).algebraic]
+"""Those with algebraic unknowns have tests of their own."""
+OPERATORS = [(name, operator) for name in TERM_PROBLEMS for operator in toy_problem(name).operators]
 
 
 def sums(terms):
@@ -217,7 +219,7 @@ DEFINITIONS = {
 }
 
 
-@pytest.mark.parametrize("name", TOY_PROBLEMS)
+@pytest.mark.parametrize("name", TERM_PROBLEMS)
 def test_definition(name):
     states, parameters, tspan, u0, invariants = DEFINITIONS[name]
     problem = toy_problem(f"toy:{name}")
@@ -230,7 +232,7 @@ def test_definition(name):
     assert len(problem.invariants) == invariants
 
 
-@pytest.mark.parametrize("name", TOY_PROBLEMS)
+@pytest.mark.parametrize("name", TERM_PROBLEMS)
 def test_invariants(name, rng):
     problem = toy_problem(name)
     p = jnp.asarray(problem.p)
@@ -248,3 +250,27 @@ def test_invariants(name, rng):
 def test_unknown_problem(name):
     with pytest.raises(ConfigError, match="unknown toy problem"):
         toy_problem(name)
+
+
+# Those with algebraic unknowns
+
+
+@pytest.mark.parametrize("name", [name for name in TOY_PROBLEMS if name not in TERM_PROBLEMS])
+def test_the_derivatives_of_a_residual(name, rng):
+    """Each is the derivative of its value, to the rounding of a few operations: 1e-13."""
+    problem = toy_problem(name)
+    u, p = problem.u0 + rng.uniform(0.1, 0.5, problem.u0.size), problem.p
+    held = {"nu": 1.5 + 0.0 * u} if name.startswith("picard") else {}
+    observeds = [e.observeds.frozen for e in problem.algebraic.values() if e.observeds]
+    for operator in [*problem.operators.values(), *observeds]:
+        layout = operator.layout
+        exact = np.asarray(jax.jacfwd(lambda u, o=operator: o.value(u, p, held))(u))
+        exact = exact[:, operator.writes]
+        made = np.asarray(operator.derivative(u, p, held))
+        if made.ndim == 3:
+            whole = np.zeros(exact.shape)
+            for cell in range(layout.cells):
+                own = np.arange(cell, exact.shape[0], layout.cells)
+                whole[np.ix_(own, own)] = made[:, :, cell]
+            made = whole
+        np.testing.assert_allclose(made, exact, rtol=1e-13, atol=1e-13)

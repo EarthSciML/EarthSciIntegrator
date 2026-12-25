@@ -85,13 +85,15 @@ def fires(period, phase, t0, t1):
 
 
 class PlainSchedule:
-    """A run. `limits` has the function `(u, p, t)` of each named step limit."""
+    """A run. `limits` has the function `(u, p, t)` of each named step limit, and `solves` that
+    of each algebraic operator, which returns its unknowns and the iterations it took."""
 
-    def __init__(self, problem, config, *, maps=None, limits=None):
+    def __init__(self, problem, config, *, maps=None, limits=None, solves=None):
         self.problem, self.config = problem, config
-        self.maps, self.limits = maps or {}, limits or {}
+        self.maps, self.limits, self.solves = maps or {}, limits or {}, solves or {}
         self.u, self.p = np.array(problem.u0, dtype=float), np.array(problem.p, dtype=float)
         self.held, self.memory, self.fired = {}, {}, {}
+        self.rejected_trials = 0
         self.records, self.errors = [], []
         self.accepted = self.rejected = self.rhs = 0
         self.floor = -math.inf  # the earliest time at which a map is evaluated
@@ -236,6 +238,11 @@ class PlainSchedule:
         self.u[operator.writes] = operator.value(self.u.copy(), p, t, b - a)
         self.records.append(PlainRecord(node.id, a, b - a, {"eval_time": t}))
 
+    def _SolveNode(self, node, a, b):
+        z, iterations = self.solves[node.operator](self.u.copy(), self.p, a)
+        self.u[self.problem.operators[node.operator].writes] = z
+        self.records.append(PlainRecord(node.id, a, b - a, {"z": z, "iterations": iterations}))
+
     def _SubcycleNode(self, node, a, b):
         substeps, t = [], a
         if node.tolerance is not None:
@@ -318,6 +325,7 @@ class PlainSchedule:
                 if error <= 1:
                     break
                 self._restored(start)
+                self.rejected_trials += 1
                 rejected_end, h = b, min(proposal, most)
             for record in self.records[before:stamped]:
                 record.dt = b - a
@@ -579,6 +587,7 @@ def assert_same_run(result, plain, *, state_rtol, time_rtol=1e-12):
         LeafRecord,
         MacroRecord,
         MapRecord,
+        SolveRecord,
         SubcycleRecord,
     )
 
@@ -608,6 +617,9 @@ def assert_same_run(result, plain, *, state_rtol, time_rtol=1e-12):
                 assert made.fired == detail["fired"]
                 if made.fired:
                     np.testing.assert_allclose(made.interval, detail["interval"], **close)
+            case SolveRecord():
+                np.testing.assert_allclose(made.z, detail["z"], rtol=state_rtol)
+                assert made.iterations == detail["iterations"]
             case SubcycleRecord():
                 assert made.n == detail["n"]
                 if detail["substeps"]:

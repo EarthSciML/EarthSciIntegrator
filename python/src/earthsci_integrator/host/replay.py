@@ -6,13 +6,20 @@ from itertools import pairwise
 
 import numpy as np
 
-from ..clock import LeafSteps, MacroSteps, RunClock, build_clock, clock_over
+from ..clock import (
+    LeafSteps,
+    MacroSteps,
+    RecordedSolutions,
+    RunClock,
+    build_clock,
+    clock_over,
+)
 from ..errors import ConfigError, ReplayMismatchError
 from ..plan import LoadedPlan
 from ..problem import RunSpec
 from ..program.context import BuildContext, build_context
 from ..program.limits import ChosenBy
-from ..schedule import EveryNode, MapNode, StepOptions, SubcycleNode, walk
+from ..schedule import EveryNode, MapNode, SolveNode, StepOptions, SubcycleNode, walk
 from ..time_arithmetic import eps, landing_tolerance
 from .driver import Stepper, first_checkpoint, spec_of
 from .results import Checkpoint, ForwardRun
@@ -21,6 +28,7 @@ from .tape import (
     LeafRecord,
     MacroRecord,
     MapRecord,
+    SolveRecord,
     SubcycleRecord,
     Tape,
     TapeRecord,
@@ -38,8 +46,9 @@ def replay(
 ) -> ForwardRun:
     """Repeat a run with the steps its tape records in place of the controllers' choices.
 
-    `u0` and `p` are those the recorded run was given. On the same device the states are those
-    of the recorded run, bit for bit. No attempt is rejected, so `rejected` is 0 and
+    `u0` and `p` are those the recorded run was given. A `solve` node takes its
+    solution from the tape and solves nothing. On the same device the states are those of the
+    recorded run, bit for bit. No attempt is rejected, so `rejected` is 0 and
     `rhs_calls` counts the accepted steps alone. A tape that does not fit the schedule raises
     `ReplayMismatchError`, which names the record.
     """
@@ -168,6 +177,7 @@ def recorded_clock(spec: RunSpec, clock: RunClock, context: BuildContext, tape: 
     if context.has_limited_steps:
         macro = _recorded_macro_steps(clock, context, tape)
         clock = clock_over(spec, context, macro, clock.stops)
+    widths = dict(zip(context.solve_numbers, context.solve_widths, strict=True))
     of_node: dict[str, list[tuple[Planned, TapeRecord]]] = defaultdict(list)
     fixed = {leaf.node: leaf for leaf in clock.leaves}
     fired = np.full(len(context.every_numbers), clock.macro.bounds[0])
@@ -211,6 +221,14 @@ def recorded_clock(spec: RunSpec, clock: RunClock, context: BuildContext, tape: 
                 time = record.t if record.eval_time is None else record.eval_time
                 if time != (expected.t if expected.eval_time is None else expected.eval_time):
                     raise _mismatch(record, f"the map is not evaluated at {time}")
+            case SolveRecord() if isinstance(node, SolveNode):
+                if (len(record.z), len(record.last_pass)) != widths[node.id]:
+                    raise _mismatch(
+                        record, "the node has another number of unknowns or of last-pass values"
+                    )
+                actions = len(record.recover)
+                if record.recover != node.recovery_actions[:actions]:
+                    raise _mismatch(record, f"the node does not recover by {record.recover}")
             case LeafRecord() if isinstance(node, StepOptions):
                 _check_counts(record)
                 if (leaf := fixed.get(node.id)) is not None:
@@ -244,6 +262,23 @@ def recorded_clock(spec: RunSpec, clock: RunClock, context: BuildContext, tape: 
         clock,
         leaves=tuple(leaves[node_id] for node_id in numbered),
         subcycles=tuple(subcycles),
+        solutions=tuple(
+            _solutions_of(of_node[node_id], *width) for node_id, width in widths.items()
+        ),
+    )
+
+
+def _solutions_of(
+    made: list[tuple[Planned, TapeRecord]], unknowns: int, elements: int
+) -> RecordedSolutions:
+    """Return the solutions of a node on a tape, of the given widths."""
+    records = [record for _, record in made if isinstance(record, SolveRecord)]
+    return RecordedSolutions(
+        macro=np.array([planned.macro for planned, _ in made], int),
+        z=np.array([record.z for record in records]).reshape(len(records), unknowns),
+        last_pass=np.array([record.last_pass for record in records]).reshape(
+            len(records), elements
+        ),
     )
 
 

@@ -32,14 +32,14 @@ from ..operators.interface import (
     DenseLayout,
     Evaluation,
     Forcing,
+    HoldingOperator,
     MatrixLayout,
     Operator,
-    SamplingOperator,
     SparseBlockLayout,
     no_document_fault,
     places_among,
 )
-from ..schedule import LinsolveSpec, StepOptions
+from ..schedule import LinsolveSpec, SolveNode, StepOptions
 from .bindings import as_index
 from .context import BuildContext
 from .forcing import ForcingEpochs
@@ -108,7 +108,7 @@ class Linearization:
         return replace(
             self,
             entries=tuple(
-                entry._replace(operator=cast(SamplingOperator, operator).given(own))
+                entry._replace(operator=cast(HoldingOperator, operator).given(own))
                 if (own := values.get((operator := entry.operator).name))
                 else entry
                 for entry in self.entries
@@ -215,8 +215,28 @@ def build_linearization(
     )
 
 
+def build_solve_linearization(
+    node: SolveNode, linsolve: LinsolveSpec, context: BuildContext, operator: Operator
+) -> Linearization:
+    """Return the linearization of a `solve` node over the unknowns of `operator`.
+
+    The storage follows from `linsolve` as it does for a leaf.
+    """
+    assert linsolve.kind in SOLVE_LINSOLVES
+    couplings = getattr(operator, "couplings", None)
+    if isinstance(operator.layout, DenseLayout) and couplings and couplings.cell_axes == ():
+        linsolve = LinsolveSpec(kind="dense_lu")  # The states have one cell.
+    layout, _ = _leaf_layout(node, linsolve.kind, context, operator.writes, [operator])
+    solver = make_solver(linsolve, layout, node.id)
+    return Linearization(layout, solver, (_entry(operator, layout, node.id),))
+
+
+SOLVE_LINSOLVES = ("dense_lu", "block_lu", "sparse_block_lu")
+"""The kinds of `linsolve` that a `solve` node can have."""
+
+
 def _leaf_layout(
-    node: StepOptions,
+    node: StepOptions | SolveNode,
     kind: str,
     context: BuildContext,
     positions: np.ndarray,
