@@ -393,7 +393,8 @@ def _refuse_older_data(spec: RunSpec, visits: tuple[Visit, ...], bounds: np.ndar
 
     A step from there would cross the start of an epoch. The specification has no step do so
     (spec/methods.md §10), but lets only a leaf that is the whole schedule land on such a time
-    (§3.3), and does not say what a step that crosses it reads. Maps are evaluated in the macro
+    (§3.3), and does not say what a step that crosses it reads. A solve is evaluated at the start
+    of its interval (§15.1), whose data the device no longer has. Maps are evaluated in the macro
     step, so they are not concerned.
 
     Without visits of a node, it is refused if its `every` node fires after a change at all,
