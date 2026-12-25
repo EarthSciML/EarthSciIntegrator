@@ -14,15 +14,18 @@ from ..errors import ConfigError, UnsupportedError
 from ..problem import Problem, StateLayout
 from ..schedule import (
     MapNode,
+    MaximumLimit,
+    RunConfig,
     ScheduleNode,
     SequenceNode,
     SplitExplicitNode,
     StepOptions,
+    SubcycleNode,
     walk,
 )
 from .documents import BoundDocument, CompiledDocument, compile_document
 from .interface import DocumentFault, Forcing, HandedObserveds, KeptObserveds
-from .planned import PlannedMap, PlannedOperator, Sampler
+from .planned import PlannedLimit, PlannedMap, PlannedOperator, Sampler
 
 if TYPE_CHECKING:
     from ..plan import PlanFiles
@@ -79,6 +82,15 @@ def scheduled_maps(root: ScheduleNode) -> tuple[str, ...]:
     return tuple(names)
 
 
+def scheduled_limits(config: RunConfig) -> tuple[str, ...]:
+    """Return the step limits whose values depend on the state, by the names of their documents."""
+    limits = [*config.step.limits]
+    for node in walk(config.schedule):
+        limits += node.limits if isinstance(node, SubcycleNode) else ()
+    names = [limit.source for limit in limits if not isinstance(limit, MaximumLimit)]
+    return tuple(dict.fromkeys(names))
+
+
 def plan_problem(files: "PlanFiles", data: Mapping[str, np.ndarray]) -> Problem:
     """Build the operators that a plan's schedule names, and the problem they make up.
 
@@ -93,6 +105,7 @@ def plan_problem(files: "PlanFiles", data: Mapping[str, np.ndarray]) -> Problem:
     """
     names = scheduled_operators(files)
     map_names = scheduled_maps(files.config.schedule)
+    limit_names = scheduled_limits(files.config)
     paths = tuple(files.documents)
     data_names = tuple(sorted(files.raw.get("forcing", {})))
     kept_names = tuple(files.raw.get("kept", ()))
@@ -106,6 +119,7 @@ def plan_problem(files: "PlanFiles", data: Mapping[str, np.ndarray]) -> Problem:
 
     right_hand_sides = {name: compiled(_path(files, name, "rhs")) for name in names}
     maps = {name: compiled(_path(files, name, "map")) for name in map_names}
+    limits = {name: compiled(_path(files, name, "limit")) for name in limit_names}
     kept_document = compiled(_KEPT_DOCUMENT) if kept_names else None
     handed_documents = [compiled(entry["document"]) for entry in handing]
     first = right_hand_sides[names[0]]
@@ -119,7 +133,13 @@ def plan_problem(files: "PlanFiles", data: Mapping[str, np.ndarray]) -> Problem:
     u0 = np.concatenate([first.start[variable.name] for variable in layout.variables])
     others = [kept_document] if kept_document is not None else []
     parameters = _parameters(
-        [*right_hand_sides.values(), *maps.values(), *others, *handed_documents]
+        [
+            *right_hand_sides.values(),
+            *maps.values(),
+            *limits.values(),
+            *others,
+            *handed_documents,
+        ]
     )
     for name, document in right_hand_sides.items():
         if _model_shapes(files, name, document) != shapes:
@@ -246,6 +266,12 @@ def plan_problem(files: "PlanFiles", data: Mapping[str, np.ndarray]) -> Problem:
             parameters=tuple(computed.outputs[target] for target in numbers),
         )
 
+    def planned_limit(name: str) -> PlannedLimit:
+        document = limits[name]
+        if (size := prod(document.shapes[f"{_VALUES}.frozen_1"])) != 1:
+            raise ConfigError(f"{document.path} computes {size} elements, not one limit")
+        return PlannedLimit(name, sampler(document.path, [name]))
+
     def handed_on(entry: Mapping[str, Any], document: CompiledDocument) -> HandedObserveds:
         values = sampler(document.path, entry["observeds"])
         map_of = {_path(files, name, "map"): name for name in map_names}
@@ -275,6 +301,7 @@ def plan_problem(files: "PlanFiles", data: Mapping[str, np.ndarray]) -> Problem:
         tspan=files.tspan,
         operators=operators,
         maps=planned_maps,
+        limits={name: planned_limit(name) for name in limit_names},
         documents=paths,
         fixed_parameters=fixed,
         forcing=tuple(data[name] for name in data_names),
