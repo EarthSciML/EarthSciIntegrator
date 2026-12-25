@@ -22,7 +22,10 @@ from referencing import Registry, Resource
 from .durations import parse_duration
 from .errors import ConfigError, UnsupportedError
 from .numerics import require_64_bit
+from .operators.interface import Operator
 from .problem import Problem, RunOptions, RunSpec, StateLayout
+from .program.linearization import automatic_linsolve
+from .program.split_rules import check_lists, check_operators
 from .schedule import (
     Adjoint,
     AlternateMethod,
@@ -193,8 +196,8 @@ class _Reader:
     """The values durations may name."""
     resolution: float | None = None
     """`step.resolution`, the floor of a subcycle that gives none."""
-    block_diagonal: frozenset[str] = frozenset()
-    """The operators whose Jacobian is stored as one block per cell."""
+    operators: Mapping[str, Operator] = field(default_factory=dict)
+    """The problem's operators, whose Jacobians decide about a `linsolve` left out."""
     partitions: Mapping[str, LeafPartition] = field(default_factory=dict)
     """How leaves are divided, by node id or operator name."""
 
@@ -312,22 +315,7 @@ class _Reader:
         }
         bindings = {key: parts[key] for key in parts if key.endswith("bind_dt")}
         fast_alg = ForwardBackward(**parts.get("fast_alg", {}).get("forward_backward", {}))
-        linearized = fast_alg.implicit_solve == "linearized"
-        broken = {
-            "substeps must be even": parts["substeps"] % 2 != 0,
-            "an operator is both slow and fast": set(names["slow"]) & set(names["fast"]),
-            "hold_first names what hold does not": set(names["hold_first"]) - set(names["hold"]),
-            "implicit_solve 'linearized' needs vertical 'implicit'": (
-                linearized and fast_alg.vertical != "implicit"
-            ),
-            "jacobian 'stage' needs implicit_solve 'linearized'": (
-                fast_alg.jacobian == "stage" and not linearized
-            ),
-        }
-        for message, present in broken.items():
-            if present:
-                raise _refusal("split_explicit_invalid", f"schedule node {path!r}", message)
-        return SplitExplicitNode(
+        node = SplitExplicitNode(
             id=node_id,
             substeps=parts["substeps"],
             alg=parts["alg"],
@@ -340,6 +328,8 @@ class _Reader:
             **names,
             **bindings,
         )
+        check_lists(node)
+        return node
 
     # The parts of nodes
 
@@ -438,8 +428,8 @@ class _Reader:
 
     def linsolve(self, raw: str | Json, operators: tuple[str, ...]) -> LinsolveSpec:
         if raw == "auto":
-            blocks = bool(operators) and self.block_diagonal.issuperset(operators)
-            raw = "block_lu" if blocks else "dense_lu"
+            known = [self.operators[name] for name in operators if name in self.operators]
+            return automatic_linsolve(known if len(known) == len(operators) else ())
         kind: Any
         kind, options = (raw, {}) if isinstance(raw, str) else next(iter(raw.items()))
         defaults = {"block_lu": {"pivot": True, "refine": 0}, "sparse_block_lu": {"refine": 0}}
@@ -710,7 +700,7 @@ def _precision(raw: Json, root: ScheduleNode, known: Iterable[str]) -> dict[str,
         )
     resolved = {}
     for node in walk(root):
-        if not isinstance(node, StepOptions):
+        if not isinstance(node, StepOptions | SplitExplicitNode):
             continue
         by_operator: dict[str, str] = {}
         for name in node.operators:
@@ -796,11 +786,7 @@ def parse_run_config(raw: Mapping[str, Any], problem: Problem) -> RunConfig:
             if "resolution" in step
             else None
         ),
-        block_diagonal=frozenset(
-            name
-            for name, operator in problem.operators.items()
-            if operator.layout.structure == "block_diagonal"
-        ),
+        operators=problem.operators,
         partitions={
             name: _partition({"shards": shards})
             for name, shards in raw.get("partition", {}).get("shards", {}).items()
@@ -808,6 +794,14 @@ def parse_run_config(raw: Mapping[str, Any], problem: Problem) -> RunConfig:
     )
     root = reader.tree(raw["schedule"], "root")
     _check_names(root, problem)
+    if "adjoint" in raw:
+        for node in walk(root):
+            if isinstance(node, SplitExplicitNode):
+                raise _refusal(
+                    "unsupported_split_explicit",
+                    f"schedule node {node.id!r}",
+                    "the adjoint of a split_explicit step is not implemented",
+                )
     precision = raw.get("precision", {})
     return RunConfig(
         model=raw["model"],
@@ -822,9 +816,11 @@ def parse_run_config(raw: Mapping[str, Any], problem: Problem) -> RunConfig:
 
 
 def _check_names(root: ScheduleNode, problem: Problem) -> None:
-    """Refuse the names that a leaf, `coupled` or map node gives and the problem lacks."""
+    """Refuse the names that a node gives and the problem lacks."""
     states = {variable.name for variable in problem.layout.variables}
     for node in walk(root):
+        if isinstance(node, SplitExplicitNode):
+            check_operators(node, problem)
         if not isinstance(node, StepOptions | MapNode):
             continue
         where = f"schedule node {node.id!r}"
@@ -931,10 +927,10 @@ def _output(raw: Json) -> Output:
 # What this runtime can run
 
 
-def _low_precision(leaf: LeafNode, config: RunConfig) -> bool:
+def _low_precision(node: LeafNode | SplitExplicitNode, config: RunConfig) -> bool:
     return any(
         config.precision.get(name, PrecisionRoles()) != PrecisionRoles()
-        for name in ("default", leaf.id, *leaf.operators)
+        for name in ("default", node.id, *node.operators)
     )
 
 
@@ -949,7 +945,6 @@ _NOT_SUPPORTED: tuple[
     (SubcycleNode, "the subcycle node", lambda node, _: True),
     (EveryNode, "the every node", lambda node, _: True),
     (SolveNode, "the solve node", lambda node, _: True),
-    (SplitExplicitNode, "the split_explicit node", lambda node, _: True),
     (
         LeafNode,
         "jacobian {0.jacobian!r}",
@@ -987,7 +982,7 @@ _NOT_SUPPORTED: tuple[
             and not leaf.is_adaptive
         ),
     ),
-    (LeafNode, "a precision other than f64", _low_precision),
+    ((LeafNode, SplitExplicitNode), "a precision other than f64", _low_precision),
     (RunConfig, "step.limits", lambda config, _: bool(config.step.limits)),
     (RunConfig, "restart files", lambda config, _: config.restart is not None),
     (RunConfig, "output streams", lambda config, _: bool(config.output and config.output.sinks)),
