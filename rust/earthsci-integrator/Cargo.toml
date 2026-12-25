@@ -51,7 +51,7 @@ tempfile = "3"
 zarrs = { version = "0.23", default-features = false, features = ["filesystem"], optional = true }
 
 [features]
-# Allow the field_work integration test to exercise Float32 internals.
+# Allow integration tests to exercise Float32 internals.
 field-work-test = []
 # Filesystem Zarr v3 output from planned runs.
 zarr-output = ["dep:earthsciio", "dep:zarrs"]
