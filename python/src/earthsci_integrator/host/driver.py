@@ -188,10 +188,10 @@ def advance(
     samples = np.bincount(clock.output_steps[clock.output_inside], minlength=1).max()
     sizes = np.array([0, 0, samples])
     record_steps = options.history and bool(context.adaptive_numbers)
-    if record_steps:
-        sizes[STEPS] = capacities.accepted_steps or max(
-            _LEAST_STEP_RECORDS, _STEP_RECORDS_PER_MACRO_STEP * macro_steps
-        )
+    if capacities.accepted_steps is not None:
+        sizes[STEPS] = capacities.accepted_steps
+    elif record_steps:
+        sizes[STEPS] = max(_LEAST_STEP_RECORDS, _STEP_RECORDS_PER_MACRO_STEP * macro_steps)
     sizes[RECOVERIES] = capacities.recoveries or 0
 
     def buffers() -> dict[str, int]:
