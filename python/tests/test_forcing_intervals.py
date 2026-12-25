@@ -81,13 +81,14 @@ class FedLimit:
 class PlainWithData(PlainSchedule):
     """The plain walk, which tells the data the time of the record to take."""
 
-    def __init__(self, spec, data):
+    def __init__(self, spec, data, **options):
         maps, limits = spec.problem.maps, spec.problem.limits
         super().__init__(
             spec.problem,
             spec.config,
             maps={name: each.plain() for name, each in maps.items()},
             limits={name: each.plain for name, each in limits.items()},
+            **options,
         )
         self.data = data
 

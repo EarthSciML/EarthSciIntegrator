@@ -103,7 +103,7 @@ class PlainSchedule:
         """The start, the end and the error of each trial of a subcycle."""
 
     def reads_at(self, t):
-        """Called with the start of each step, and the time of each map and each limit, before
+        """Called with the start of each step, and the time of each map, solve and limit, before
         what it evaluates. A problem with data that changes takes the data of that time."""
 
     # The run
@@ -239,6 +239,7 @@ class PlainSchedule:
         self.records.append(PlainRecord(node.id, a, b - a, {"eval_time": t}))
 
     def _SolveNode(self, node, a, b):
+        self.reads_at(a)
         z, iterations = self.solves[node.operator](self.u.copy(), self.p, a)
         self.u[self.problem.operators[node.operator].writes] = z
         self.records.append(PlainRecord(node.id, a, b - a, {"z": z, "iterations": iterations}))
