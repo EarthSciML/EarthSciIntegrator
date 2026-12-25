@@ -76,6 +76,7 @@ class ResultFile:
 
 
 def read_result(path: Path) -> ResultFile:
+    """Read the states of a result file that any producer wrote."""
     raw = json.loads(path.read_text(encoding="utf-8"))
     return ResultFile(np.array(raw["t"], dtype=float), np.array(raw["u"], dtype=float))
 
