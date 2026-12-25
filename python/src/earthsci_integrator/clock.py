@@ -14,15 +14,17 @@ from typing import Any
 import numpy as np
 
 from .errors import ConfigError, UnsupportedError
-from .problem import RunSpec
+from .problem import Problem, RunSpec
 from .program.carry import SegmentInputs, StepTable
 from .program.context import BuildContext, visits_per_macro_step
 from .program.forcing import ForcingEpochs
 from .program.step_counts import FixedStepCalls, counted_by_host
 from .schedule import (
     EveryNode,
+    MaximumLimit,
     ScheduleNode,
     SequenceNode,
+    SolveNode,
     SplitExplicitNode,
     StepOptions,
     StrangNode,
@@ -290,8 +292,12 @@ def build_clock(spec: RunSpec, context: BuildContext) -> RunClock:
     """
     stops = stop_times(spec)
     if context.has_limited_steps:
+        _refuse_older_data(spec, (), np.empty(0))
         return _limited_clock(spec, stops)
-    return clock_over(spec, context, _macro_steps(spec, stops), stops)
+    macro = _macro_steps(spec, stops)
+    clock = clock_over(spec, context, macro, stops)
+    _refuse_older_data(spec, schedule_visits(context, macro.bounds), macro.bounds)
+    return clock
 
 
 def _limited_clock(spec: RunSpec, stops: np.ndarray) -> RunClock:
@@ -337,7 +343,6 @@ def clock_over(
     output_inside = on_boundary < 0
     outputs = np.where(output_inside, spec.output_times, np.nan)
     visits = schedule_visits(context, macro.bounds)
-    _refuse_older_data(visits, macro.bounds, spec.forcing_times)
     leaves = {
         node.id: _leaf_steps(node, visits, inside, outputs)
         for node in walk(root)
@@ -363,17 +368,72 @@ def clock_over(
     )
 
 
-def _refuse_older_data(visits: tuple[Visit, ...], bounds: np.ndarray, changes: np.ndarray) -> None:
-    """Refuse a node whose steps begin before the last change of data before its macro step."""
-    for visit in visits:
-        begins, runs = (
-            np.searchsorted(changes, times, side="right")
-            for times in (visit.t0, bounds[visit.macro])
-        )
-        if np.any(begins < runs):
-            raise UnsupportedError(
-                "data that changes in the interval of an every node", visit.node.id
-            )
+def _refuse_older_data(spec: RunSpec, visits: tuple[Visit, ...], bounds: np.ndarray) -> None:
+    """Refuse a node that an `every` node runs from an epoch before that of the macro step.
+
+    A step from there would cross the start of an epoch. spec/methods.md §10 has the leaf land on
+    it, and the other runtimes do not: they step over it, and read different records of data that
+    comes as one. Maps are evaluated in the macro step, so they are not concerned.
+
+    Without visits of a node, it is refused if its `every` node fires after a change at all,
+    because the firing before has most likely ended earlier than the change.
+    """
+    for every in walk(spec.config.schedule):
+        if not isinstance(every, EveryNode):
+            continue
+        fires = firing_times(every, *spec.tspan)
+        for node in walk(every.child):
+            changes = _snapped(_changes_of(node, spec), bounds)
+            if changes.size == 0:
+                continue
+            own = [visit for visit in visits if visit.node.id == node.id]
+            crosses = not own and np.any((fires >= changes[0]) & (fires < spec.tspan[1]))
+            for visit in own:
+                begins, runs = (
+                    np.searchsorted(changes, times, side="right")
+                    for times in (visit.t0, bounds[visit.macro])
+                )
+                crosses |= np.any(begins < runs)
+            if crosses:
+                raise UnsupportedError(
+                    "data that changes in the interval of an every node", node.id
+                )
+
+
+def _changes_of(node: ScheduleNode, spec: RunSpec) -> np.ndarray:
+    """Return the times after the start of a run at which data changes that a node reads.
+
+    It is data that the node reads in steps from the start of its interval, or there. What does
+    not say which buffers it reads is taken to read all of them.
+    """
+    buffers, (t0, tf) = spec.problem.forcing, spec.tspan
+    reads: set[int] = set()
+    for each in _evaluated_from_the_start(node, spec.problem):
+        reads.update(getattr(each, "buffers", range(len(buffers))))
+    times = [buffer.times for number, buffer in enumerate(buffers) if number in reads]
+    changes = np.unique(np.concatenate([np.empty(0), *times]))
+    return changes[(changes > t0) & (changes <= tf)]
+
+
+def _evaluated_from_the_start(node: ScheduleNode, problem: Problem) -> list[Any]:
+    """Return what a node itself evaluates at the start of its interval or in steps from there.
+
+    What the problem does not have is `None`.
+    """
+    match node:
+        case StepOptions():
+            return [problem.operators.get(name) for name in node.evaluated]
+        case SplitExplicitNode():
+            maps = [problem.maps.get(name) for name in node.stage_map]
+            return [*(problem.operators.get(name) for name in node.operators), *maps]
+        case SolveNode():
+            return [problem.operators.get(node.operator)]
+        case SubcycleNode():
+            limits = [limit for limit in node.limits if not isinstance(limit, MaximumLimit)]
+            return [problem.limits.get(limit.source) for limit in limits]
+        case SequenceNode():
+            return [handed.sample for handed in problem.handed if handed.node == node.id]
+    return []
 
 
 def _macro_steps(spec: RunSpec, stops: np.ndarray) -> MacroSteps:
