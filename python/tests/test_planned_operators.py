@@ -20,7 +20,7 @@ from earthsci_integrator import ConfigError, UnsupportedError, load_plan, run
 from earthsci_integrator.clock import build_clock, segment_inputs
 from earthsci_integrator.conformance.cases import Case, Plans, Suite, load_cases
 from earthsci_integrator.operators.bands import read_band
-from earthsci_integrator.operators.interface import BlockDiagonalLayout
+from earthsci_integrator.operators.interface import DenseLayout, SparseBlockLayout
 from earthsci_integrator.operators.plan_problem import plan_problem
 from earthsci_integrator.operators.toy import toy_problem
 from earthsci_integrator.plan import load_plan_files
@@ -48,11 +48,18 @@ def assert_close(value, expected, rtol):
 
 def dense(operator, u, p, t, forcing=()):
     """Return an operator's Jacobian as one matrix over `operator.layout.positions`."""
-    value = np.asarray(operator.jac(u, p, t, forcing).value)
-    if not isinstance(operator.layout, BlockDiagonalLayout):
+    value, layout = np.asarray(operator.jac(u, p, t, forcing).value), operator.layout
+    if isinstance(layout, DenseLayout):
+        if layout.pattern is not None:
+            outside = value - np.diag(np.diag(value))
+            outside[layout.pattern] = 0.0
+            assert not outside.any()
         return value
-    blocks = [[np.diag(entry) for entry in row] for row in value]
-    return np.block(blocks)
+    if isinstance(layout, SparseBlockLayout):
+        blocks = np.zeros((layout.block_size, layout.block_size, layout.cells))
+        blocks[layout.rows, layout.columns] = value
+        value = blocks
+    return np.block([[np.diag(entry) for entry in row] for row in value])
 
 
 def over_the_model(operator, call, arguments):
@@ -197,7 +204,7 @@ def test_states_in_another_order_and_every_kind_of_band(tmp_path, rng):
     problem = load_plan(made_plans.mixed_plan(tmp_path / "plan", ROSENBROCK)).spec.problem
     assert [variable.name for variable in problem.layout.variables] == ["M.a", "M.z", "M.zz"]
     (operator,) = problem.operators.values()
-    assert operator.right_hand_side.states != ((0, problem.u0.size),)
+    assert operator.right_hand_side.written != ((0, problem.u0.size),)
     k, c = problem.p[[problem.param_names.index(name) for name in ("M.k", "M.c")]]
     for u in states(rng, problem.u0):
         a, z, zz = u[:4], u[4], u[5:]
@@ -214,7 +221,7 @@ def test_no_permutation_when_the_orders_agree():
     (operator,) = problem.operators.values()
     arguments = (jnp.asarray(problem.u0), jnp.asarray(problem.p), jnp.float64(0.0), ())
     document = operator.right_hand_side
-    fragment = document.document.program.fragment
+    fragment = document.program.fragment
     alone = jax.make_jaxpr(fragment)(arguments[0], jnp.zeros(0), *arguments[1:])
     whole = jax.make_jaxpr(lambda *x: operator.rhs(*x).value)(*arguments)
 
@@ -359,7 +366,10 @@ def edited(directory, change):
 @pytest.mark.parametrize(
     "change, message",
     [
-        (lambda raw: raw["operators"]["all"].update(held=["M.a"]), "held observeds.*'root'"),
+        (
+            lambda raw: raw["operators"]["all"].update(held=["M.a"]),
+            "observeds held during a step.*'root'",
+        ),
         (lambda raw: raw["operators"]["all"].update(kind="condition"), "kind 'condition'"),
         (lambda raw: raw.update(kept=["M.a"]), "kept observeds"),
     ],
