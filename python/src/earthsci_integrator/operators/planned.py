@@ -1,8 +1,8 @@
 """Operators built from the derived documents of a plan (spec/operator-interface.md §8)."""
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from copy import copy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import cached_property
 from typing import Any
 
@@ -23,6 +23,7 @@ from .interface import (
     Evaluation,
     Forcing,
     LeafLayout,
+    MapEvaluation,
     Samples,
     SparseBlockLayout,
     no_document_fault,
@@ -38,6 +39,15 @@ class Sampler:
     document: BoundDocument
     outputs: Mapping[str, str]
     """For each observed, the state of the document whose derivative is its value."""
+
+    def __call__(self, u: jax.Array, p: jax.Array, t: jax.Array, forcing: Forcing) -> Samples:
+        """Return the values of all of them. The document must read no observeds itself."""
+        made = self.document(u, p, t, forcing)
+        return Samples(self.values(made.value, self.outputs), made.fault)
+
+    def values(self, computed: jax.Array, names: Iterable[str]) -> dict[str, jax.Array]:
+        """Return the values of some of them from what the document computes."""
+        return {name: self.document.take(computed, [self.outputs[name]]) for name in names}
 
 
 @dataclass(frozen=True, kw_only=True, eq=False)
@@ -86,8 +96,7 @@ class PlannedOperator:
             if wanted:
                 made = self._evaluate(sampler.document, u, p, t, forcing)
                 fault = first_failed(fault, made.fault)
-                for name in wanted:
-                    values[name] = sampler.document.take(made.value, [sampler.outputs[name]])
+                values |= sampler.values(made.value, wanted)
         return Samples(values, fault)
 
     def _evaluate(
@@ -118,7 +127,9 @@ class PlannedOperator:
     @cached_property
     def reads(self) -> np.ndarray:
         states = {variable.name: variable for variable in self.model.variables}
-        parts = [states[band.column].offset + np.unique(band.columns) for band in self._bands]
+        # One band at a time: an operator can have thousands, each as large as its states.
+        bands = (read_band(raw, self.model) for raw in self.structure["bands"])
+        parts = [states[band.column].offset + np.unique(band.columns) for band in bands]
         return np.unique(np.concatenate([np.empty(0, np.int64), *parts]))
 
     @property
@@ -135,7 +146,7 @@ class PlannedOperator:
 
         They include states that it reads and that another operator of a leaf advances.
         """
-        columns = {band.column for band in self._bands}
+        columns = {raw["col"] for raw in self.structure["bands"]}
         names = set(self.entry["writes"]) | (columns & self.advanced_with)
         return tuple(variable for variable in self.model.variables if variable.name in names)
 
@@ -195,18 +206,23 @@ class PlannedOperator:
         return SparseBlockLayout(positions, cells, rows, columns)
 
     @cached_property
-    def _bands(self) -> tuple[Band, ...]:
-        return tuple(read_band(raw, self.model) for raw in self.structure["bands"])
+    def _bands(self) -> Mapping[int, Band]:
+        """The bands between coupled states, by their number in the plan, counted from 0."""
+        coupled = {variable.name for variable in self._coupled}
+        return {
+            number: read_band(raw, self.model)
+            for number, raw in enumerate(self.structure["bands"])
+            if raw["col"] in coupled
+        }
 
     @cached_property
     def _entries(self) -> tuple[tuple[int, tuple[np.ndarray, np.ndarray]], ...]:
-        """For each band between coupled states: its number in the plan, counted from 0, and
-        the row and the column of each of its elements."""
+        """For each band between coupled states: its number, and the row and the column of
+        each of its elements."""
         offsets = _offsets(self._coupled)
         return tuple(
             (number, (offsets[band.row][0] + band.rows, offsets[band.column][0] + band.columns))
-            for number, band in enumerate(self._bands)
-            if band.column in offsets
+            for number, band in self._bands.items()
         )
 
     @cached_property
@@ -220,7 +236,7 @@ class PlannedOperator:
                 f"{sorted(set(coupled) - own)}, which a leaf of operator {self.name!r} advances"
             )
         # The document numbers the bands that it has.
-        has = [band.column in own or not self.own_columns_only for band in self._bands]
+        has = [raw["col"] in own or not self.own_columns_only for raw in self.structure["bands"]]
         layout, size = self.layout, self.layout.positions.size
         found = []
         for number, (rows, columns) in self._entries:
@@ -274,6 +290,41 @@ class PlannedOperator:
         for row, elements in self._time_parts:
             result = result.at[row].add(values[elements])
         return Evaluation(result, fault)
+
+
+@dataclass(frozen=True, kw_only=True, eq=False)
+class PlannedMap:
+    """A map operator of a plan.
+
+    Its mask is empty: a planned map is one formula, clipping included, and neither the plan
+    nor the document tells the branches of a formula apart.
+    """
+
+    name: str
+    document: BoundDocument
+    writes: np.ndarray
+    param_writes: np.ndarray
+    states: tuple[str, ...]
+    """The states of the document whose derivatives are the values of `writes`, in order."""
+    parameters: tuple[str, ...]
+    """Those for `param_writes`."""
+    handed: Mapping[str, jax.Array] = field(default_factory=dict)
+    """The observeds that are handed on to it, column-major."""
+
+    def given(self, values: Mapping[str, jax.Array]) -> "PlannedMap":
+        return replace(self, handed={**self.handed, **values})
+
+    def apply(
+        self, u: jax.Array, p: jax.Array, t: jax.Array, dt: jax.Array, forcing: Forcing
+    ) -> MapEvaluation:
+        # The node sets the parameter from which the document reads the size of its step.
+        made, fault = self.document(u, p, t, forcing, self.handed)
+        return MapEvaluation(
+            value=self.document.take(made, self.states),
+            parameters=self.document.take(made, self.parameters),
+            mask=jnp.zeros(0, jnp.uint8),
+            fault=fault,
+        )
 
 
 @dataclass(frozen=True, eq=False)

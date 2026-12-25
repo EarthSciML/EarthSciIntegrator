@@ -9,7 +9,7 @@ Every call takes the whole model state `u` in canonical order, the parameter vec
 the time `t` in seconds and the forcing buffers.
 """
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from functools import cached_property
 from typing import Literal, NamedTuple, Protocol
@@ -21,7 +21,8 @@ import numpy as np
 from ..errors import ConfigError
 
 type Forcing = tuple[jax.Array, ...]
-"""One binary64 buffer per data-fed parameter, in the problem's order. Empty without data."""
+"""One binary64 buffer per data-fed parameter and then one per kept observed, both in the
+problem's order. Empty without either."""
 
 
 class DocumentFault(NamedTuple):
@@ -470,6 +471,46 @@ class MapOperator(Protocol):
 
         `dt` is the length of the map node's interval.
         """
+
+
+class ReadingMap(MapOperator, Protocol):
+    """A map operator that reads observeds which a `sequence` node hands on to it."""
+
+    def given(self, values: Mapping[str, jax.Array]) -> "ReadingMap":
+        """Return the map that reads these values of the observeds, column-major."""
+
+
+@dataclass(frozen=True, eq=False)
+class HandedObserveds:
+    """Observeds that a `sequence` node evaluates once for several children (spec/plan.md §6.14).
+
+    They are evaluated at the entry of child `first`, and the maps that children `first` to
+    `last` apply read them.
+    """
+
+    node: str
+    """The id of the `sequence` node."""
+    first: int
+    last: int
+    sizes: Mapping[str, int]
+    """The observeds and the elements of each."""
+    sample: Callable[[jax.Array, jax.Array, jax.Array, Forcing], Samples]
+    """Evaluates all of them from the state, the parameters, the time and the forcing."""
+    readers: Mapping[str, Mapping[str, str]]
+    """For each map that reads some, from the names it has for them to the names here."""
+
+
+@dataclass(frozen=True, eq=False)
+class KeptObserveds:
+    """Observeds that depend on the parameters alone (spec/operator-interface.md §8.7).
+
+    A run evaluates them once, from its parameters, and passes the values to its program.
+    """
+
+    sizes: Mapping[str, int]
+    """The observeds, in the order of their buffers, and the elements of each."""
+    evaluate: Callable[[jax.Array], tuple[Forcing, DocumentFault]]
+    """The compiled program that computes the buffers, column-major, from the parameters."""
 
 
 class MapProducts(NamedTuple):

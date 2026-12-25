@@ -9,7 +9,7 @@ import jax
 import numpy as np
 
 from .errors import ConfigError
-from .operators.interface import MapOperator, Operator
+from .operators.interface import HandedObserveds, KeptObserveds, MapOperator, Operator
 from .schedule import RunConfig
 
 
@@ -89,6 +89,10 @@ class Problem:
     """The parameters whose values the operators hold as constants. A run cannot change them."""
     forcing: tuple[np.ndarray, ...] = ()
     """The buffer of each data-fed parameter, for data that is the same during the whole run."""
+    kept: KeptObserveds | None = None
+    """What the operators read of the observeds that depend on the parameters alone."""
+    handed: tuple[HandedObserveds, ...] = ()
+    """What `sequence` nodes evaluate for the maps of several of their children."""
 
     def __post_init__(self) -> None:
         if self.u0.shape != (self.layout.size,):
