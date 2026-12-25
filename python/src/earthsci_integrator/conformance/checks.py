@@ -15,7 +15,7 @@ from ..errors import ReplayMismatchError, RunError
 from ..host.driver import run
 from ..host.replay import Spans, replay
 from ..host.results import Checkpoint, ForwardRun
-from ..host.tape import read_tape
+from ..host.tape import LeafRecord, read_tape
 from ..operators.toy import toy_problem
 from ..problem import RunOptions
 from .cases import Case, build_case
@@ -50,7 +50,7 @@ def check_case(
 
     `results` is the directory `run_case` wrote to, and `references` holds the suite's
     checked-in reference results. An `order` check runs the case again at each of its step
-    sizes.
+    sizes, and a `toy_equivalence` check reads the files of the case it names from `results`.
     """
     result = read_result(Path(results) / f"{case.id}.json")
     outcomes = []
@@ -67,6 +67,8 @@ def check_case(
             case "reference":
                 reference = read_result(Path(references) / f"{case.id}.json")
                 outcomes.append(_reference(case, result, reference, check["rtol"]))
+            case "toy_equivalence":
+                outcomes.append(_toy_equivalence(case, check, Path(results)))
             case name if name not in NOT_MADE:
                 raise ValueError(f"case {case.id!r}: unknown check {name!r}")
     return tuple(outcomes)
@@ -176,6 +178,38 @@ def _exact_discrete(case: Case, result: ResultFile, rtol: float) -> CheckResult:
         exact = (exact + a * dt) * math.exp(-r * dt)
     error = float(abs(result.u[-1, 0] - exact) / abs(exact))
     return _within(case, "exact_discrete", error, rtol, "relative error of the end state")
+
+
+def _accepted_steps(tape: Path) -> list[tuple[float, float]]:
+    """Return the start and the size of each accepted step of a run, in order."""
+    records = read_tape(tape).records
+    return [step for record in records if isinstance(record, LeafRecord) for step in record.steps]
+
+
+def _toy_equivalence(case: Case, check: Mapping[str, Any], results: Path) -> CheckResult:
+    """Compare a run from a plan with the run of the same case on hand-written operators."""
+    ids = (case.id, check["against"])
+    made, toy = (read_result(results / f"{name}.json") for name in ids)
+    steps, toy_steps = (_accepted_steps(results / f"{name}.tape.jsonl") for name in ids)
+    rtol = check["rtol"] if steps == toy_steps else check.get("rtol_steps_differ")
+    problem = None
+    if rtol is None:
+        problem = f"the steps differ ({len(steps)} from the plan, {len(toy_steps)} without it)"
+    elif not np.array_equal(made.t, toy.t) or made.u.shape != toy.u.shape:
+        problem = "the output times or the numbers of states differ"
+    if problem is not None or rtol is None:
+        return CheckResult(
+            case=case.id,
+            check="toy_equivalence",
+            passed=False,
+            measured=None,
+            threshold=rtol,
+            message=str(problem),
+        )
+    largest = np.maximum(np.max(np.abs(made.u), axis=0), np.max(np.abs(toy.u), axis=0))
+    difference = float(np.max(np.abs(made.u - toy.u) / np.where(largest > 0, largest, 1.0)))
+    what = "the same steps" if steps == toy_steps else "different steps"
+    return _within(case, "toy_equivalence", difference, rtol, f"{what}, largest scaled difference")
 
 
 def _reference(case: Case, result: ResultFile, reference: ResultFile, rtol: float) -> CheckResult:
