@@ -12,6 +12,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from ..errors import ConfigError
+from ..kernels.linearized import Work
 from ..operators.interface import Forcing
 from ..schedule import StepOptions, walk
 from ..tableau import tableau
@@ -70,6 +71,17 @@ class Counts(NamedTuple):
     accepted: jax.Array
     rejected: jax.Array
     rhs: jax.Array
+    jacobians: jax.Array
+    factorizations: jax.Array
+
+    def with_work(self, leaf: int, work: Work) -> "Counts":
+        """Return the counts with the work of some step attempts of a leaf added."""
+        return self._replace(
+            **{
+                name: getattr(self, name).at[leaf].add(count)
+                for name, count in work._asdict().items()
+            }
+        )
 
 
 class Carry(NamedTuple):
