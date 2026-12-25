@@ -158,6 +158,11 @@ fn stored_plans_load() {
                 .unwrap_or(dir)
                 .to_string_lossy()
                 .replace('\\', "/");
+            // Its run config asks for f32 factors (D307).
+            if name == "reseact_shaped/named.golden" {
+                assert!(e.contains("precision factors = f32"), "{name}: {e}");
+                continue;
+            }
             let Some((source, diagnostic)) = expected.remove(name.as_str()) else {
                 panic!("{name}: {e}");
             };
