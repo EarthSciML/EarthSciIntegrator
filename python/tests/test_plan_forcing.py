@@ -24,8 +24,10 @@ from earthsci_integrator import (
     run,
 )
 from earthsci_integrator.forcing import DataBuffer
-from earthsci_integrator.problem import DataOptions
+from earthsci_integrator.operators.interface import MapEvaluation
+from earthsci_integrator.problem import DataOptions, Problem, StateLayout
 from plain_adjoint import differentiating
+from plain_split import PlainSplit, Term
 from planner import PLANNER, needs_compiler, needs_planner
 
 pytestmark = [
@@ -277,6 +279,119 @@ def test_a_file_that_is_missing_in_the_middle(tmp_path):
     assert result.retcode == "Failure"
     assert "'M.F' from source 'Rate' at t = 86400.0" in result.failure.message
     assert result.final_time == 23 * HOUR
+
+
+def test_a_split_explicit_step_that_reads_data(tmp_path):
+    """`v` takes the small steps, and reads the rate and an observed that is held during a stage.
+    `u` is that of the other plans, and `w` has the end of a stage at which a map reads the data.
+
+    The plain steps read the rate of each call's own time, which is continuous, and the gain of
+    the step's start. The result is that of a few hundred operations a step on numbers near 1.
+    """
+    t0, tf, step = 22 * HOUR, 25 * HOUR, 0.5 * HOUR
+    write_files(tmp_path)
+    document = model()
+    whole = document["models"]["M"]
+
+    def over_x(expression):
+        return op("faq", output_idx=["i"], ranges={"i": [1, CELLS]}, expr=expression)
+
+    def at(name, *first):
+        return op("index", name, *first, "i")
+
+    for name in ("v", "w"):
+        whole["variables"][name] = {"type": "unknown", "shape": ["x"], "default": 1.0}
+    for name in ("damping", "seen"):
+        whole["variables"][name] = {"type": "unknown", "shape": ["x"]}
+    hours = op("/", "t", "hour")
+    weight = op("-", hours, op("floor", hours))
+    blended = op("+", at("F", 1), op("*", weight, op("-", at("F", 2), at("F", 1))))
+    pulled = op("*", -1, at("damping"), at("v"))
+    whole["equations"] += [
+        {
+            "lhs": op("D", "v", wrt="t"),
+            "rhs": over_x(op("+", pulled, op("*", 0.5, blended, at("u")))),
+        },
+        {"lhs": op("D", "w", wrt="t"), "rhs": over_x(op("*", 1e-5, at("w")))},
+        {"lhs": "damping", "rhs": over_x(op("*", blended, at("u")))},
+        {"lhs": "seen", "rhs": over_x(op("+", op("*", 1e4, blended), op("*", 1e4, at("G"))))},
+    ]
+    (tmp_path / "model.esm").write_text(json.dumps(document))
+    config = {
+        "esm_integrator": "0.1.0",
+        "model": str(tmp_path / "model.esm"),
+        "axes": {"horizontal": ["x"]},
+        "operators": {
+            "slow": {"select": {"variables": ["M.u", "M.w"]}},
+            "fast": {"select": {"variables": ["M.v"]}},
+            "see": {"map": {"M.w": "M.seen"}},
+        },
+        "schedule": {
+            "split_explicit": {
+                "alg": "WRF_RK3",
+                "substeps": 4,
+                "fast_alg": {"forward_backward": {"vertical": "implicit", "epssm": 0.1}},
+                "slow": "slow",
+                "fast": ["fast"],
+                "hold": ["M.damping"],
+                "stage_map": ["see"],
+            }
+        },
+        "step": {"dt": step, "hit": ["forcing_refresh", "output"]},
+        "time": {"start": t0, "end": tf},
+    }
+    plan = load_plan(plan_of(tmp_path, config), data=DataOptions(model=tmp_path / "model.esm"))
+    result = run(plan)
+    assert result.retcode == "Success"
+
+    start = [t0]
+    u, v, w = (np.arange(CELLS) + CELLS * i for i in range(3))
+
+    def rate_of(t):
+        hour = int(np.floor(t / HOUR))
+        return rate(hour) + (t / HOUR - hour) * (rate(hour + 1) - rate(hour))
+
+    def gain_of():
+        return gain(int(start[0] // (2 * HOUR)))
+
+    class See:
+        writes, param_writes = w, np.zeros(0, int)
+
+        def apply(self, y, p, t, dt, forcing):
+            return MapEvaluation(1e4 * rate_of(t) + 1e4 * gain_of(), np.zeros(0), None, None)
+
+    observeds = {"M.damping": lambda xp, y, p, t, o: rate_of(t) * y[u]}
+    problem = Problem(
+        name="plain",
+        layout=StateLayout.of(dict.fromkeys(("M.u", "M.v", "M.w"), (CELLS,))),
+        u0=np.ones(3 * CELLS),
+        param_names=(),
+        p=np.zeros(0),
+        tspan=(t0, tf),
+        operators={
+            "slow": Term(
+                "slow",
+                np.concatenate([u, w]),
+                lambda xp, y, p, t, o: xp.concatenate(
+                    [-0.8 * rate_of(t) * y[u] + gain_of(), 1e-5 * y[w]]
+                ),
+            ),
+            "fast": Term(
+                "fast",
+                v,
+                lambda xp, y, p, t, o: 0.5 * rate_of(t) * y[u] - o("M.damping") * y[v],
+                None,
+                observeds,
+                ("M.damping",),
+            ),
+        },
+        maps={"see": See()},
+    )
+    plain, y = PlainSplit(plan.spec.config.schedule, problem), problem.u0
+    for t in np.arange(t0, tf, step):
+        start[0] = t
+        y = plain.step(y, t, t + step)
+    np.testing.assert_allclose(result.final_state, y, rtol=1e-12)
 
 
 def test_a_cadence_that_is_not_that_of_the_source(tmp_path):
