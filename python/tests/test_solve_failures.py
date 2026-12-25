@@ -13,10 +13,12 @@ import pytest
 import plain_solve as plain
 from earthsci_integrator.host.driver import run
 from earthsci_integrator.operators.interface import BlockDiagonalLayout, ok
+from earthsci_integrator.operators.toy_algebraic import ToyObserveds
 from earthsci_integrator.schedule import (
     AlternateMethod,
     Newton,
     PseudoTransient,
+    Relax,
     RevertWarmStart,
     ScaleParameter,
     SequenceNode,
@@ -162,6 +164,61 @@ def test_a_failed_solve_recovers_with_another_method():
     result = solve(problem, iteration=Newton(), maxiter=60, recover=(other,))
     expected = attempts(problem, ([3.0], plain.newton()), ([3.0], plain.pseudo_time(dt0=0.5)))
     assert_recovered(result, *expected, ("method",))
+
+
+def test_another_method_solves_the_blocks_of_the_linear_solver():
+    """A relaxation with a `group` stops each group on its own. The Newton steps that recover
+    from it take the node's `linsolve`, whose blocks are the cells and join the groups."""
+    level = np.array([3.0, 1.0, 2.0, 0.5])
+
+    def value(z, p):
+        a, b = z.reshape(2, 2)
+        x, y = level.reshape(2, 2)
+        return jnp.concatenate([x - a - a**3 - b, y - 2.0 * b + a])
+
+    def derivative(z, p):
+        a, one = z[:2], jnp.ones(2)
+        return jnp.stack([jnp.stack([-1.0 - 3.0 * a**2, -one]), jnp.stack([one, -2.0 * one])])
+
+    problem = algebraic(
+        value,
+        derivative,
+        np.zeros(4),
+        layout=BlockDiagonalLayout(np.arange(4), cells=2, block_size=2),
+        observeds=ToyObserveds(sizes={"room": 4}, values=lambda z, p: {"room": 0.0 * z + 1e-3}),
+    )
+    result = solve(
+        problem,
+        iteration=Relax(capacity={"z": "room"}, group=("i",), group_dims={"z": (1,)}),
+        linsolve=BLOCK,
+        maxiter=3,
+        recover=(AlternateMethod(iteration=Newton(), linesearch="none", maxiter=60),),
+    )
+    equations = equations_of(problem, by_cell=True)
+    z, iterations, _ = plain.solved(equations, np.zeros(4), plain.newton(), **LIMITS)
+    (recovery,) = result.recoveries
+    assert (recovery.actions, recovery.iterations) == (("method",), iterations)
+    close(result.final_state, z)
+
+
+def test_a_residual_beside_a_large_unknown_is_not_lost():
+    """0 = -atan(z - 0.5) from z = 3.5, by Newton's method without a line search or bounds,
+    diverges: |z| more than squares in each iteration, and |G| tends to pi / 2.
+
+    Where |z| is above 2^53 |G|, z + G rounds to z. The residual z - mid(l, z + G, u), evaluated
+    as it is written, is then 0, and a runtime that tests it reports convergence far from the
+    root. The solve must fail, whatever the tolerance.
+    """
+    z, literal = 3.5, np.inf
+    while literal > TOLERANCE:
+        g = -np.arctan(z - 0.5)
+        literal = abs(z - np.minimum(np.maximum(z + g, -np.inf), np.inf))
+        z += g * (1.0 + (z - 0.5) ** 2) if literal > TOLERANCE else 0.0
+    assert abs(z) > 1e16
+    assert abs(g) > 1.57
+    result = solve(arctangent(3.5), iteration=Newton(), maxiter=60)
+    assert result.retcode == "SolveFailure"
+    np.testing.assert_array_equal(result.final_state, [3.5])
 
 
 def test_a_failed_solve_recovers_with_a_scaled_parameter():
