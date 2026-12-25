@@ -1,6 +1,7 @@
 """The problem that a plan describes: its states, parameters, data and operators."""
 
 from collections.abc import Iterable, Iterator, Mapping
+from dataclasses import replace
 from functools import cache
 from typing import TYPE_CHECKING, Any
 
@@ -77,7 +78,12 @@ def plan_problem(files: "PlanFiles", data: Mapping[str, np.ndarray]) -> Problem:
     right_hand_sides = {name: compiled(name, "rhs") for name in names}
     first = right_hand_sides[names[0]]
     shapes = _model_shapes(files, names[0], first)
-    layout = StateLayout.of(shapes)
+    layout = StateLayout(
+        tuple(
+            replace(variable, index_sets=first.index_sets.get(variable.name, ()))
+            for variable in StateLayout.of(shapes).variables
+        )
+    )
     u0 = np.concatenate([first.start[variable.name] for variable in layout.variables])
     parameters = _parameters(right_hand_sides.values())
     for name, document in right_hand_sides.items():
