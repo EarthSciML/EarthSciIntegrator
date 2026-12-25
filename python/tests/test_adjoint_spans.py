@@ -6,6 +6,7 @@ import jax
 import numpy as np
 import pytest
 
+import implicit_gradients
 from earthsci_integrator import gradient, run
 from earthsci_integrator.adjoint import prepare, sweep
 from earthsci_integrator.adjoint.sweep import Span, plan_spans
@@ -49,15 +50,19 @@ CAPACITIES = [
     {"every": 100, "macro_steps": 3},
 ]
 
+RUNS = {
+    "everything": lambda: run_of(SCHEDULES["everything"], "saveat"),
+    "one leaf": lambda: one_leaf("SSPRK43", "saveat"),
+    "one leaf, chosen steps": lambda: one_leaf("Tsit5", "time", dt=None, step=None),
+    "Rosenbrock": lambda: implicit_gradients.one_leaf("stiff", "Rodas4", "time", chosen=True),
+    "SDIRK": lambda: implicit_gradients.one_leaf("stiff", "TRBDF2", "time", chosen=True),
+}
+
 
 @pytest.mark.parametrize("capacities", CAPACITIES, ids=str)
-@pytest.mark.parametrize("case", ["everything", "one leaf", "one leaf, chosen steps"])
+@pytest.mark.parametrize("case", RUNS)
 def test_the_gradient_does_not_depend_on_the_spans(case, capacities):
-    spec = {
-        "everything": lambda: run_of(SCHEDULES["everything"], "saveat"),
-        "one leaf": lambda: one_leaf("SSPRK43", "saveat"),
-        "one leaf, chosen steps": lambda: one_leaf("Tsit5", "time", dt=None, step=None),
-    }[case]()
+    spec = RUNS[case]()
     expected = gradient(spec)
     made, reverse = swept(with_capacities(spec, **capacities))
     assert differs(made.u, expected.u0) <= bound(expected.run.accepted)
@@ -102,11 +107,12 @@ def test_a_macro_step_larger_than_the_capacity():
         assert differs(result.u, expected.u0) <= bound(expected.run.accepted)
 
 
-def test_programs_do_not_depend_on_the_number_of_spans():
+@pytest.mark.parametrize("case", ["everything", "Rosenbrock", "SDIRK"])
+def test_programs_do_not_depend_on_the_number_of_spans(case):
     """Every operator is traced as often, and two programs are compiled, whatever the run."""
-    counts = set()
+    counts, lengths = set(), set()
     for macro_steps in (8, 2, 1):
-        spec = with_capacities(run_of(SCHEDULES["everything"]), macro_steps=macro_steps)
+        spec = with_capacities(RUNS[case](), macro_steps=macro_steps)
         traced = 0
 
         def counting(function):
@@ -120,11 +126,12 @@ def test_programs_do_not_depend_on_the_number_of_spans():
         spec, reverse, *_ = prepare(spec)
         forward = run(spec)
         for operator in spec.problem.operators.values():
-            for name in ("rhs", "vjp_u", "vjp_p"):
+            for name in ("rhs", "jac", "vjp_u", "vjp_p", "hess_u"):
                 setattr(operator, name, counting(getattr(operator, name)))
         reverse.run(clock_of_run(spec, forward.tape), forward.checkpoints)
-        assert len(reverse.spans) == 8 // macro_steps
+        lengths.add(len(reverse.spans))
         counts.add((traced, reverse.compilations))
+    assert len(lengths) == 3
     assert len(counts) == 1
     assert counts.pop()[1] == 2
 

@@ -221,7 +221,7 @@ def stubbed(root, macro_steps=20, **capacities):
     tf = 0.5 * macro_steps
     spec = spec_of(problem, EMPTY, (0.0, tf), 0.5, [2.0, tf], capacities=Capacities(**capacities))
     context = build_context(spec)
-    program = driver.Program(root, context, build_clock(spec, context))
+    program = driver.Program(root, spec, context, build_clock(spec, context))
     start = driver.first_checkpoint(spec, context, None, None)
     return program.advance(start, macro_steps), program
 

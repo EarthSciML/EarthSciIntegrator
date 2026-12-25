@@ -3,6 +3,8 @@
 It follows a tape record by record and shares no code with the runtime but the coefficient
 tables. The operators here get their transposed products from automatic differentiation, so a
 test with them checks the methods and the schedule, not the products.
+
+The steps of the implicit methods are in `plain_transposable`.
 """
 
 import math
@@ -24,26 +26,45 @@ from earthsci_integrator.operators.interface import (
     no_document_fault,
     ok,
 )
-from earthsci_integrator.schedule import Adjoint, CheckpointOptions, Functional, walk
+from earthsci_integrator.schedule import Adjoint, CheckpointOptions, Functional, LeafNode, walk
 from earthsci_integrator.tableau import tableau
 from hand_built import plain_step
+from plain_transposable import ImplicitSteps, Solutions
 
 EPSILONS = (1e-3, 1e-4, 1e-5)
 
 
 def with_products(operator):
-    """Give an operator `vjp_u` and `vjp_p`, which JAX derives from its `rhs`."""
+    """Give an operator every transposed product, which JAX derives from its `rhs`."""
 
-    def product(argument):
-        def vjp(u, p, t, forcing, w):
+    def rhs(u, p, t, forcing):
+        return operator.rhs(u, p, t, forcing).value
+
+    def of_time(u, p, t, forcing):
+        return jax.jvp(lambda t: rhs(u, p, t, forcing), (t,), (jnp.ones_like(t),))[1]
+
+    def transposed(function, argument):
+        def product(u, p, t, forcing, w):
             def value(x):
-                return operator.rhs(*((x, p) if argument == 0 else (u, x)), t, forcing).value
+                return function(*((x, p) if argument == 0 else (u, x)), t, forcing)
 
             return ok(jax.vjp(value, (u, p)[argument])[1](w)[0])
 
-        return vjp
+        return product
 
-    operator.vjp_u, operator.vjp_p = product(0), product(1)
+    def of_jacobian(argument):
+        def product(u, p, t, forcing, mu, v):
+            def value(u, p):
+                rows = jax.vmap(lambda x: jax.jvp(lambda u: rhs(u, p, t, forcing), (u,), (x,))[1])
+                return jnp.sum(mu * rows(v))
+
+            return ok(jax.grad(value, argument)(u, p))
+
+        return product
+
+    operator.vjp_u, operator.vjp_p = transposed(rhs, 0), transposed(rhs, 1)
+    operator.ft_vjp_u, operator.ft_vjp_p = transposed(of_time, 0), transposed(of_time, 1)
+    operator.hess_u, operator.hess_p = of_jacobian(0), of_jacobian(1)
     operator.reads = operator.writes
     return operator
 
@@ -90,15 +111,33 @@ def differentiating(
 
 
 def plain_functional(spec, tape):
-    """Return the functional of the frozen tape as a function of u0 and p."""
+    """Return the functional of the frozen tape as a function of u0 and p.
+
+    It is to be evaluated and differentiated at the problem's own values, because there the
+    implicit stages are linearized: see `plain_transposable.Solutions`.
+    """
+    solutions = Solutions()
+    value = _functional_on(spec, tape, solutions)
+    value(spec.problem.u0, spec.problem.p)
+    solutions.recorded = True
+    return value
+
+
+def _functional_on(spec, tape, solutions):
     problem, functional = spec.problem, spec.config.adjoint.functional
     nodes = {node.id: node for node in walk(spec.config.schedule)}
     weights = np.zeros(problem.u0.size)
     chosen = problem.layout.positions(functional.variable)
     weights[chosen] = 1.0 / chosen.size if functional.reduction == "mean" else 1.0
     integrates = functional.over == "time"
+    steps = {
+        node.id: ImplicitSteps(problem, node, weights * integrates)
+        for node in nodes.values()
+        if isinstance(node, LeafNode) and tableau(node.alg).family != "explicit_rk"
+    }
 
     def value(u, p):
+        stages = solutions.of_a_run()
         y, total = jnp.append(u, 0.0), 0.0  # the last element is the integral
         pending = list(spec.output_times)
 
@@ -131,7 +170,10 @@ def plain_functional(spec, tape):
                 clips = dict(record.clips)
                 own = np.unique([problem.operators[name].writes for name in node.operators])
                 for k, (t, h) in enumerate(record.steps):
-                    y = plain_step(tableau(node.alg), right_hand_side(node), y, t, h)[0]
+                    if node.id in steps:
+                        y = steps[node.id].take(y, p, t, h, stages)
+                    else:
+                        y = plain_step(tableau(node.alg), right_hand_side(node), y, t, h)[0]
                     if k in clips:
                         y = y.at[own[list(clips[k])]].set(0.0)
                     if node is spec.config.schedule:
@@ -147,11 +189,12 @@ def differs(a, b):
     return float(np.max(np.abs(np.asarray(a) - np.asarray(b))) / np.max(np.abs(b)))
 
 
-def assert_gradient_is_right(spec):
+def assert_gradient_is_right(spec, tolerance=1e-12):
     """Check the gradient of a run in three ways, and return it.
 
     The oracle and the adjoint sum the same terms in another order, a few hundred of them, so
-    they agree to 1e-12. That is also the bound of spec/adjoint.md §7.1 on the dot products.
+    they agree to 1e-12, where no linear systems add to that. This is also the bound of
+    spec/adjoint.md §7.1 on the dot products. `tolerance` is the bound for the oracle.
     Central differences have an error of the size of epsilon squared, plus rounding over epsilon,
     so the best of three sizes is within 1e-6.
     """
@@ -159,9 +202,9 @@ def assert_gradient_is_right(spec):
     value = plain_functional(spec, made.run.tape)
     start = made.run.checkpoints[0]
     exact, (by_u, by_p) = jax.value_and_grad(value, (0, 1))(start.u, start.p)
-    assert abs(made.functional - exact) <= 1e-12 * abs(exact)
-    assert differs(made.u0, by_u) <= 1e-12
-    assert differs(made.p, by_p) <= 1e-12
+    assert abs(made.functional - exact) <= tolerance * abs(exact)
+    assert differs(made.u0, by_u) <= tolerance
+    assert differs(made.p, by_p) <= tolerance
     mismatch = dot_product_mismatch(spec, made)
     assert mismatch.macro_step <= 1e-12
     assert mismatch.whole_run <= 1e-12

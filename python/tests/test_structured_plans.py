@@ -24,6 +24,7 @@ from earthsci_integrator.kernels.linear import (
     shifted,
 )
 from earthsci_integrator.program.context import build_context
+from earthsci_integrator.program.forcing import ForcingEpochs
 from earthsci_integrator.program.linearization import build_linearization
 from earthsci_integrator.program.storage import in_cells
 from earthsci_integrator.schedule import LeafNode, LinsolveSpec, walk
@@ -81,7 +82,9 @@ def solve(linearization, problem, b, sigma=20.0):
 
     @jax.jit
     def program(b):
-        linear = linearization.at_step(lambda x: u.at[positions].set(x), jnp.asarray(problem.p), ())
+        linear = linearization.at_step(
+            lambda x: u.at[positions].set(x), jnp.asarray(problem.p), ForcingEpochs(())
+        )
         jacobian = linear.jac(u[positions], jnp.float64(problem.tspan[0])).value
         factors, usable = linear.factor(jacobian, sigma)
         x, y = linear.solve(factors, b), linear.solver.solve_transposed(factors, b)
