@@ -1175,8 +1175,10 @@ fn probe_document_gives_each_terms_bands() {
     use earthsci_integrator_planner::{derived, model, runconfig, terms};
     for (fixture, case) in CASES {
         let rc = runconfig::read(&run_config(fixture, case)).unwrap();
-        let info = model::read(&rc).unwrap();
+        let mut info = model::read(&rc).unwrap();
         let ts = terms::terms(&info).unwrap();
+        // As in `plan` (§4.1): only used data-fed parameters are declared.
+        info.set_used(ts.iter().map(|t| &t.names));
         // The probe itself succeeds: planning does not fall back.
         let probe = testing::probe(&info, &ts)
             .unwrap()
