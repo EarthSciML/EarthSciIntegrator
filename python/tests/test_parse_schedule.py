@@ -855,10 +855,20 @@ NOT_IMPLEMENTED = [
     ("the split_explicit node", parse_node({"split_explicit": SPLIT})),
     ("alg 'Rodas4'", parse_node({"leaf": "a", "alg": "Rodas4"})),
     ("alg 'BackwardEuler'", parse_node({"leaf": "a", "alg": "BackwardEuler", "dt": 1})),
-    ("a leaf that chooses its own steps", parse_node({"leaf": "a", "alg": "Tsit5"})),
+    (
+        "dt_scope 'cell' of a leaf that chooses its own steps",
+        parse_node({"leaf": "a", "alg": "Tsit5", "control": {"dt_scope": "cell"}}),
+    ),
     ("the leaf option frozen", parse_node({**LEAF, "frozen": ["b"]})),
     ("the leaf option freeze", parse_node({**LEAF, "freeze": ["o"]})),
-    ("the leaf option domain", parse_node({**LEAF, "domain": {"nonnegative": "all"}})),
+    (
+        "domain.check_stages of an explicit method",
+        parse_node({**LEAF, "domain": {"nonnegative": "all", "check_stages": True}}),
+    ),
+    (
+        "clipping to the domain at a fixed step",
+        parse_node({**LEAF, "domain": {"nonnegative": "all", "on_violation": "clip"}}),
+    ),
 ]
 
 
@@ -930,11 +940,11 @@ def test_the_table_agrees_with_run_on_the_settings(construct, settings):
         require_supported(replace(config, schedule=parse_node(schedule)))
 
 
-def explicit_and_fixed(raw):
-    """Whether a conformance case takes fixed steps with explicit methods and no substeps."""
+def explicit(raw):
+    """Whether a conformance case has explicit methods and no substeps."""
     if "sequence" in raw or "strang" in raw:
-        return all(explicit_and_fixed(child) for child in raw.get("sequence", raw.get("strang")))
-    return "map" in raw or ("leaf" in raw and "dt" in raw and "jacobian" not in raw)
+        return all(explicit(child) for child in raw.get("sequence", raw.get("strang")))
+    return "map" in raw or ("leaf" in raw and "jacobian" not in raw)
 
 
 @pytest.mark.parametrize("name", CASES)
@@ -945,29 +955,24 @@ def test_the_conformance_cases_of_hand_written_problems(name):
         schedule=parse_node(raw["schedule"]),
         step=MacroStep(dt=float(raw["step"]["dt"])),
     )
-    if explicit_and_fixed(raw["schedule"]):
+    if explicit(raw["schedule"]):
         require_supported(config)
         return
     first = next(
         node
         for node in walk(config.schedule)
-        if isinstance(node, SubcycleNode)
-        or (isinstance(node, LeafNode) and (node.is_adaptive or node.linsolve))
+        if isinstance(node, SubcycleNode) or (isinstance(node, LeafNode) and node.linsolve)
     )
     with pytest.raises(UnsupportedError) as error:
         require_supported(config)
     assert error.value.node == first.id
     if isinstance(first, SubcycleNode):
         assert error.value.construct == "the subcycle node"
-    elif first.linsolve is not None:
-        assert error.value.construct == f"alg {first.alg!r}"
     else:
-        assert error.value.construct == "a leaf that chooses its own steps"
+        assert error.value.construct == f"alg {first.alg!r}"
 
 
-def test_the_fixed_step_explicit_cases_are_all_here():
-    supported = [
-        name for name, case in CASES.items() if explicit_and_fixed(case["run_config"]["schedule"])
-    ]
-    # Nine methods on the decay problem and its gradient, four on the oscillator, one map.
-    assert len(supported) == 15
+def test_the_explicit_cases_are_all_here():
+    supported = [name for name, case in CASES.items() if explicit(case["run_config"]["schedule"])]
+    # Nine methods on the decay problem and its gradient, five runs of the oscillator, one map.
+    assert len(supported) == 16
