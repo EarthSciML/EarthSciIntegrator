@@ -266,6 +266,9 @@ def _with_table_steps(node: LeafNode, context: BuildContext, system: _System) ->
                 lambda records: records,
                 progress.records,
             )
+            if records.kept is not None:
+                kept = records.kept.with_step(table_number, row, made.kept)
+                records = records._replace(kept=kept)
             work = jax.tree.map(jnp.add, progress.work, made.work)
             return _Progress(
                 done=progress.done + 1,

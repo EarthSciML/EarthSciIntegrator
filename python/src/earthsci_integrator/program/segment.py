@@ -1,5 +1,7 @@
 """The segment program: a loop over macro steps."""
 
+from collections.abc import Callable
+
 import jax
 import jax.numpy as jnp
 from jax import lax
@@ -113,15 +115,15 @@ rounded, depends on what else the loop does. Without the pass a step is the same
 in a run and in its replay."""
 
 
-def compile_segment(
-    segment: SegmentProgram,
-    carry: Carry,
-    inputs: SegmentInputs,
+def compile_segment[C, I](
+    segment: Callable[[C, I], C],
+    carry: C,
+    inputs: I,
     *,
     device: jax.Device | None = None,
     disable_jit: bool = False,
-) -> SegmentProgram:
-    """Compile a segment for arguments of these shapes.
+) -> Callable[[C, I], C]:
+    """Compile a segment, of a run or of an adjoint, for arguments of these shapes.
 
     `device` is where the arguments of its calls must be. By default it is JAX's default
     device. The compiled program reuses the memory of the carry it is given, which the
@@ -130,7 +132,7 @@ def compile_segment(
     """
     if disable_jit:
 
-        def uncompiled(carry: Carry, inputs: SegmentInputs) -> Carry:
+        def uncompiled(carry: C, inputs: I) -> C:
             with jax.disable_jit():
                 return segment(carry, inputs)
 
