@@ -19,7 +19,7 @@ from jax import lax
 
 from ..clock import MacroSteps, RunClock, schedule_visits, segment_inputs, table_sizes
 from ..errors import RunError
-from ..host.checkpoints import Checkpoints, boundary_now, carry_from
+from ..host.checkpoints import Checkpoints, boundary_now, carry_from, kept_boundaries
 from ..host.driver import describe_failure
 from ..host.results import Checkpoint
 from ..operators.interface import no_document_fault
@@ -197,7 +197,8 @@ class Sweep:
     def run(self, clock: RunClock, checkpoints: Sequence[Checkpoint]) -> Cotangents:
         """Return the gradient of the functional of a run, as arrays of the host.
 
-        `clock` has the run's times with the steps of every leaf, and `checkpoints` are the run's.
+        `clock` has the run's times with the steps of every leaf, and `checkpoints` are all of
+        the run's.
         """
         self.begin(clock, checkpoints)
         carry = self.cotangents(np.zeros(self.context.problem.u0.size))
@@ -210,12 +211,14 @@ class Sweep:
         times = sweep_clock(clock, self.context)
         self.clock, count = times.clock, times.clock.macro.count
         self._longest = self._longest_span()
-        self._starts = {
-            first: replace(checkpoint, macro_index=first)
-            for checkpoint in checkpoints
-            if (first := int(times.boundaries[checkpoint.macro_index])) < count
+        kept = kept_boundaries(self.context.config, True, clock.macro.count)
+        # Made one at a time when they are needed, because a run can have very many.
+        self._checkpoints = checkpoints
+        self._numbers = {
+            first: number
+            for number, first in enumerate(times.boundaries[np.flatnonzero(kept)[:-1]].tolist())
         }
-        self.spans = plan_spans(np.array(sorted(self._starts)), count, self._longest)
+        self.spans = plan_spans(np.array(list(self._numbers)), count, self._longest)
 
     def cotangents(self, u: np.ndarray) -> ReverseCarry:
         """Return what `take_back` is given, for the cotangent `u` of the model state."""
@@ -263,11 +266,13 @@ class Sweep:
         A span that begins at no checkpoint is first reached from the one before it, which is
         replayed once more when its turn comes.
         """
-        spans, starts = self.spans, self._starts
+        spans, numbers = self.spans, self._numbers
         last = len(spans) - 1
         while last >= 0:
-            begin = next(k for k in range(last, -1, -1) if spans[k].first in starts)
-            reached = {begin: starts[spans[begin].first]}
+            begin = next(k for k in range(last, -1, -1) if spans[k].first in numbers)
+            first = spans[begin].first
+            checkpoint = self._checkpoints[numbers[first]]
+            reached = {begin: replace(checkpoint, macro_index=first)}
             carry = self._at(reached[begin])
             for k in range(begin, last):
                 carry, _ = self._replayed(carry, spans[k])

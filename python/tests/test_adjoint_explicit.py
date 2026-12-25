@@ -43,13 +43,13 @@ from plain_run import spec_of
 from recorded_runs import CLIPS, TIGHT, draining
 
 
-def one_leaf(alg, over, *, dt=0.1, outputs=(0.35, 0.5, 1.0), step=0.25, **options):
+def one_leaf(alg, over, *, dt=0.1, outputs=(0.35, 0.5, 1.0), step=0.25, every=1, **options):
     """Return a run over [0, 1] of the operator `quadratic`, which depends on time."""
     problem = small_problem()
     with_products(problem.operators["quadratic"])
     node = leaf("root", "quadratic", alg=alg, dt=dt, **options)
     spec = spec_of(problem, node, (0.0, 1.0), None, outputs, step=MacroStep(dt=step))
-    return differentiating(spec, "x", over)
+    return differentiating(spec, "x", over, every=every)
 
 
 @pytest.mark.parametrize("over", ["final", "time", "saveat"])
@@ -104,14 +104,14 @@ def test_steps_that_clip(over, alone):
 
 def test_a_step_that_was_not_computed():
     """A step too short to compute leaves the state and the cotangent as they are."""
-    spec, sweep, *_ = prepare(one_leaf("BS3", "final"))
+    spec, sweep, *_ = prepare(one_leaf("BS3", "final", every=100))
     made = gradient(spec)
     clock = clock_of_run(spec, made.run.tape)
     (steps,) = clock.leaves
     computed = steps.computed.copy()
     computed[4] = False
     clock = replace(clock, leaves=(replace(steps, computed=computed),))
-    result = sweep.run(clock, made.run.checkpoints[:1])
+    result = sweep.run(clock, made.run.checkpoints)
 
     records, row = [], 0
     for record in made.run.tape.records:
