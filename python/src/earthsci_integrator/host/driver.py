@@ -41,6 +41,7 @@ from ..program.records import (
 )
 from ..program.segment import compile_segment
 from ..program.status import ReturnCode, Status
+from ..schedule import walk
 from .checkpoints import (
     Checkpoints,
     boundary_now,
@@ -274,13 +275,13 @@ class Program:
         self._checkpoints = 0  # until the size of one is known
         # A stop ends every macro step that has samples, so one macro step's are enough.
         samples = np.bincount(clock.output_steps[clock.output_inside], minlength=1).max()
-        steps = 0
-        if context.recorded_leaves:
-            steps = max(_LEAST_STEP_RECORDS, _STEP_RECORDS_PER_MACRO_STEP * self._most_steps)
+        many = max(_LEAST_STEP_RECORDS, _STEP_RECORDS_PER_MACRO_STEP * self._most_steps)
+        steps = many if context.recorded_leaves else 0
         clips = _CLIP_RECORDS if context.clip_bytes else 0
         intervals = self._most_steps if context.has_limited_steps else 0
-        if context.chosen_subcycles:
-            intervals += max(_LEAST_STEP_RECORDS, _STEP_RECORDS_PER_MACRO_STEP * self._most_steps)
+        repeated = {node.id for each in context.chosen_subcycles for node in walk(each.child)}
+        if repeated:
+            intervals += many
         visits = visits_per_macro_step(context.config.schedule)
         self._rows = np.zeros(MASKS + len(context.decisions), int)
         self._rows[[STEPS, RECOVERIES, SAMPLES, CLIPS, INTERVALS]] = (
@@ -290,7 +291,10 @@ class Program:
             clips,
             capacities.intervals or intervals,
         )
-        self._rows[MASKS:] = [visits[node_id] * self._most_steps for node_id in context.decisions]
+        self._rows[MASKS:] = [
+            many if node_id in repeated else visits[node_id] * self._most_steps
+            for node_id in context.decisions
+        ]
 
     def _sizes(self) -> dict[str, Any]:
         """Return the rows of each record buffer, for `record_buffers`."""

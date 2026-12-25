@@ -62,14 +62,14 @@ def test_a_leaf_of_one_step(alg):
     assert all(reason == "tolerance" for each in substeps_of(result) for _, _, reason in each)
 
 
-@pytest.mark.parametrize("alg", ["Heun", "ROS2", "TRBDF2"])
-def test_rejected_trials_leave_nothing_but_their_work(alg):
+@pytest.mark.parametrize(("alg", "dt"), [("Heun", 0.1), ("ROS2", None), ("TRBDF2", None)])
+def test_rejected_trials_leave_nothing_but_their_work(alg, dt):
     """The rate turns on within an interval, where no trial before could see it."""
     late = HeldTerm(
         "late", np.array([0]), lambda xp, u, p, t, o: -u[:1] * xp.exp(-((t * 9 - 5) ** 4))
     )
     # At tighter tolerances the rounding of the first step sizes grows from step to step.
-    loose = {"dt": None, "control": Control(reltol=1e-3, abstol=1e-4)}
+    loose = {"dt": dt, "control": Control(reltol=1e-3, abstol=1e-4)}
     child = leaf_of(
         "own", alg, "late", "feed", "pulse", frozen=(FrozenOperator("plain", 0.2),), **loose
     )
