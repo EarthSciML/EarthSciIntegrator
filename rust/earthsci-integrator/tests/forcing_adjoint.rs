@@ -7,10 +7,7 @@
 //! in-memory gradients bit for bit. The `initial_condition` fixture's
 //! `ic` equation reads a parameter, a field and data, whose gradients then
 //! include the initial condition's part (spec/adjoint.md §6.2, D287).
-//!
-//! The record times come from EarthSciAST's `DataProvider::sample_times`,
-//! which only the `sample-record-times` feature uses.
-#![cfg(feature = "sample-record-times")]
+#![cfg(feature = "esio")]
 
 use earthsci_integrator::config::RunConfig;
 use earthsci_integrator::forcing::DataOptions;

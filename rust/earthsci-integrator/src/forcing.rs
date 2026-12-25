@@ -1035,16 +1035,8 @@ impl ForcingTimeline {
 /// The times of the records `p`'s sample at `t` holds (EarthSciAST's
 /// `DataProvider::sample_times`, on the provider's clock); empty for a
 /// `const` provider.
-#[cfg(feature = "sample-record-times")]
 fn sample_times(p: &dyn DataProvider, t: f64) -> Result<Vec<f64>, String> {
     p.sample_times(t).map_err(|e| e.to_string())
-}
-
-/// Without EarthSciAST's `DataProvider::sample_times` the record times
-/// cannot be read, so a forcing gradient is refused.
-#[cfg(not(feature = "sample-record-times"))]
-fn sample_times(_: &dyn DataProvider, _: f64) -> Result<Vec<f64>, String> {
-    Err("forcing gradients need EarthSciAST's DataProvider::sample_times, which this build does not have (build with the `sample-record-times` feature and an EarthSciAST that provides it)".into())
 }
 
 /// The plan's model loaded for its data (§8.4.2 item 1).

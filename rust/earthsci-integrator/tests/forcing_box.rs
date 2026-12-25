@@ -5,10 +5,7 @@
 //! 10–12 (`b`) and through a wrapped index (`c`, whose box is the whole
 //! grid); the records keep the data's full shape, zero where no operator
 //! reads. The elements a call adds do not grow with the data grid.
-//!
-//! The record times come from EarthSciAST's `DataProvider::sample_times`,
-//! which only the `sample-record-times` feature uses.
-#![cfg(feature = "sample-record-times")]
+#![cfg(feature = "esio")]
 
 use earthsci_integrator::config::RunConfig;
 use earthsci_integrator::forcing::DataOptions;

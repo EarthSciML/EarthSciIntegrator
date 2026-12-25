@@ -153,10 +153,8 @@ NaN; a discrete source that does not refresh during the run still reports
 its record's anchor.
 """
 function epoch_record_times(F::ForcingRuntime, n::String, k::Int)
-    isdefined(EarthSciAST, :provider_sample_times) ||
-        throw(UnsupportedError("forcing gradients need EarthSciAST's provider_sample_times, which the EarthSciAST in use does not have"))
     ts = try
-        Float64.(getfield(EarthSciAST, :provider_sample_times)(F.providers[n], F.epochs[k]))
+        Float64.(EarthSciAST.provider_sample_times(F.providers[n], F.epochs[k]))
     catch e
         e isa InterruptException && rethrow()
         throw(ConfigError("data-fed parameter $n: reading its record times at model time $(F.epochs[k]) s failed: " * sprint(showerror, e)))
