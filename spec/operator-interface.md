@@ -232,7 +232,7 @@ An algebraic operator whose plan entry has `invariant` (spec/plan.md §6.13) has
 
 Within an invocation only the unknowns change, and the parameters a `scale_param` action names, which no invariant observed reads (spec/plan.md §6.13). The Rust runtime keeps the values in a scope of the calling thread, entered at the start of a solve and on each thread of its team (D217), and fills a reader's states through the per-evaluation state binding of handed values (D262: whole-domain buffers, or the values at a group's cells); the Julia runtime keeps them in a task-local scope and fills them as it fills handed states. A reader's forcing set is not touched: the values are not forcing. A check of a reader at the initial state when the plan is loaded evaluates the invariant document there first. The runtime does not compare invariant values.
 
-## 9. Forward sensitivities (Julia; D36, D40, D303)
+## 9. Forward sensitivities (Julia; D36, D40, D311)
 
 `sensitivities(run; wrt, directions, chunk = 8, dt_tangents = false)` gives the tangents of a run's state and functional along a few directions in its inputs, by replaying the recorded run with dual numbers (§8.3, spec/adjoint.md §2.3). It is a call on a run that has its tape, not a run-config key, and the Rust runtime has none (D36).
 

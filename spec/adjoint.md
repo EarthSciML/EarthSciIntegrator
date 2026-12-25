@@ -109,7 +109,7 @@ Julia's forward sensitivities push `Dual` numbers through the state, stages, err
   - This tangent is the exact linearization of $\Phi_{\text{tape}}$. **The M4 dot-product gate (adjoint against forward-sensitivity tangent) uses this mode.**
 - **`dt_tangents = true` (adaptive map).** This mode keeps reseact's forward-sensitivity lane. It is validated against finite differences of the adaptive map. It is never compared with the adjoint by a dot product.
 
-The default is `dt_tangents = false`, since it differentiates the map the adjoint does (D303). The call is Julia's `sensitivities` ([`operator-interface.md`](operator-interface.md) §9).
+The default is `dt_tangents = false`, since it differentiates the map the adjoint does (D311). The call is Julia's `sensitivities` ([`operator-interface.md`](operator-interface.md) §9).
 
 **How `dt_tangents = true` runs.** The tape holds accepted steps only, but a step's size depends on the rejected attempts before it. So each adaptive leaf takes its step loop again in dual numbers, from the run's start and with a controller of its own, rejected attempts included.
 - Every decision (accept or reject, stop step, clip, a dead band or bound of the controller) is taken on the values. The accepted steps keep the recorded values of $t_n$ and $h_n$, and the replay fails if its steps, rejections or clips are not the recorded ones.
