@@ -1890,24 +1890,20 @@ function _probe_quarters(run, scratch, node, child, loc, masks, regime, y, histo
 end
 
 """
-The location share of spec/methods.md §18.6: the share of a trial that bounds
-the location tolerance ([`location_tol`](@ref)) and that an event trial ends
-past its located switch (D303).
+The location share of spec/methods.md §18.6: the least share of a trial that
+an event trial ends past its located switch (D303).
 """
 const LOCATION_SHARE = 1.0e-8
 
 """
-    location_tol(a, b) -> Float64
+    location_tol(a, b, reltol) -> Float64
 
-The location tolerance of a trial from `a` to `b` (spec/methods.md §18.6):
-`100 eps(T)`, `T = max(|a|, |b|)`, the landing tolerance of §10, where that is
-at most `1e-8` of the trial; otherwise `1e-8` of the trial, but no finer than
-`4 eps(T)`, the resolution of the times there.
+The location tolerance of a trial from `a` to `b` under the subcycle's
+relative tolerance `reltol` (spec/methods.md §18.6, D312): the share `reltol`
+of the trial, but no finer than `4 eps(T)`, `T = max(|a|, |b|)`, the
+resolution of the times there.
 """
-function location_tol(a, b)
-    e = eps(max(abs(a), abs(b)))
-    return max(min(100 * e, LOCATION_SHARE * (b - a)), 4 * e)
-end
+location_tol(a, b, reltol) = max(reltol * (b - a), 4 * eps(max(abs(a), abs(b))))
 
 """
 The process's counts of located switches (spec/methods.md §18.6): trials
@@ -1936,7 +1932,8 @@ holds, evaluates the switching document after the leading nodes at its
 midpoint and at its end, and is discarded. `SwitchLocator` picks the
 iterates from `φ` over the monitors `mon` (the trial's at its midpoint `rm`
 and end `rb`), the bracket kept by whether the regime changed. One more run,
-[`LOCATION_SHARE`](@ref) of the trial past the bracket, then resolves the
+[`LOCATION_SHARE`](@ref) of the trial (the location tolerance, where that is
+more) past the bracket, then resolves the
 switches that rounding splits at its end (D303): when its end has switched,
 `hi` and `rhi` are its size and the regime there; otherwise they are the
 bracket's end and the regime of the iterate there (`rb` while none
@@ -1945,7 +1942,7 @@ tolerance after the locator's 200 iterates ends the run with
 `LocationFailure` (spec/methods.md §12).
 """
 function _locate_regime(run, ctx, node, child, loc, masks, mon, ra, rm, rb, ystart, history, a, b, ctrls, preset, discard_trial!, cancelled)
-    tol = location_tol(a, b)
+    tol = location_tol(a, b, first(node.tol))
     sl = SwitchLocator(b - a, tol, located_phi(mon, ra), run_phi(mon, rm, rb), !isempty(mon))
     rhi = rb
     # Only the bracket search needs the midpoint regime.

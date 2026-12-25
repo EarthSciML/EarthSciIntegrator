@@ -203,9 +203,8 @@ impl GroupTolerance {
 /// (D219, spec/methods.md §18.3).
 const W_METHODS: [&str; 1] = ["ROS2"];
 
-/// The location share of spec/methods.md §18.6: the share of a trial that
-/// bounds the location tolerance ([`location_tol`]) and that an event trial
-/// ends past its located switch (D303).
+/// The location share of spec/methods.md §18.6: the least share of a trial
+/// that an event trial ends past its located switch (D303).
 const LOCATION_SHARE: f64 = 1e-8;
 
 /// The process's counts of located switches (spec/methods.md §18.6,
@@ -490,15 +489,13 @@ impl ActiveGroupLocate<'_> {
     }
 }
 
-/// The location tolerance of a trial from `a` to `b` (spec/methods.md
-/// §18.6): `100 eps(T)`, `T = max(|a|, |b|)`, the landing tolerance of §10,
-/// where that is at most `1e-8` of the trial; otherwise `1e-8` of the trial,
-/// but no finer than `4 eps(T)`, the resolution of the times there. A
-/// trial short next to its time is so located to a fraction of itself, not
-/// to a fixed multiple of the time's resolution.
-pub fn location_tol(a: f64, b: f64) -> f64 {
+/// The location tolerance of a trial from `a` to `b` under the subcycle's
+/// relative tolerance `reltol` (spec/methods.md §18.6, D312): the share
+/// `reltol` of the trial, but no finer than `4 eps(T)`, `T = max(|a|, |b|)`,
+/// the resolution of the times there.
+pub fn location_tol(a: f64, b: f64, reltol: f64) -> f64 {
     let e = earthsci_integrator_solvers::scalar::eps_f64(a.abs().max(b.abs()));
-    (100.0 * e).min(LOCATION_SHARE * (b - a)).max(4.0 * e)
+    (reltol * (b - a)).max(4.0 * e)
 }
 
 /// `φ` of spec/methods.md §18.6: the smallest monitor at a state, `+∞`
@@ -4990,6 +4987,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                                 &history,
                                 a,
                                 b,
+                                reltol,
                                 reuse.as_ref(),
                                 &|| hold_scope(),
                                 &restore,
@@ -5123,7 +5121,8 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
     /// midpoint and at its end, and is discarded (`restore` to `mark`).
     /// [`SwitchLocator`](crate::locate::SwitchLocator) picks the iterates
     /// from `φ` over the monitors `mon` (the trial's at its midpoint `rm`
-    /// and end `rb`). One more run, [`LOCATION_SHARE`] of the trial past
+    /// and end `rb`). One more run, [`LOCATION_SHARE`] of the trial (the
+    /// location tolerance, where that is more) past
     /// `hi`, then resolves the switches that rounding splits at `hi`
     /// (D303). Returns `lo`, the size the event trial takes and the regime
     /// at its end: those of the run past `hi` when its end has switched,
@@ -5145,12 +5144,13 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         history: &[Vec<f64>],
         a: f64,
         b: f64,
+        reltol: f64,
         reuse: Option<&crate::leaf::JacReuseScope>,
         scope: &dyn Fn() -> Option<TrialHoldScope>,
         restore: &dyn Fn(&mut Self, usize),
         mark: usize,
     ) -> Result<(f64, f64, Regime), Error> {
-        let tol = location_tol(a, b);
+        let tol = location_tol(a, b, reltol);
         let mut loc = crate::locate::SwitchLocator::new(
             b - a,
             tol,

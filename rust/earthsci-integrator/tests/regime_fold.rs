@@ -122,7 +122,7 @@ fn a_switch_takes_the_regime_past_it() {
     // lies past the margin (D303), and x never gets there under the new
     // regime.
     let variables = &mut model["models"]["Box"]["variables"];
-    variables["eps"]["default"] = json!(1e-8);
+    variables["eps"]["default"] = json!(1e-3);
     variables["rate_drop"]["default"] = json!(1.0);
     variables["xc"]["default"] = json!([0.7, 1.4]);
     let rc = config(
@@ -135,8 +135,9 @@ fn a_switch_takes_the_regime_past_it() {
     let x = last(&out, &spec, "Box.x");
     assert_eq!(x.len(), 2);
     for (&xi, xc) in x.iter().zip([0.7, 1.4]) {
-        // Past `xc` by the margin (D303), 1e-8 of the trial.
-        assert!((xi - xc).abs() < 1e-8, "x {xi} vs {xc}");
+        // Past `xc` by the bracket and the margin (D312, D303), at most
+        // 2e-4 of the trial.
+        assert!((xi - xc).abs() < 2e-4 * 0.37, "x {xi} vs {xc}");
     }
 }
 
