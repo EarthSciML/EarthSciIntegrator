@@ -957,9 +957,8 @@ _NOT_SUPPORTED: tuple[
     (LeafNode, "the leaf option domain", lambda leaf, _: bool(leaf.domain.nonnegative)),
     (LeafNode, "a precision other than f64", _low_precision),
     (RunConfig, "step.limits", lambda config, _: bool(config.step.limits)),
-    (RunConfig, "step.hit 'events'", lambda config, _: "events" in config.step.hit),
-    (RunConfig, "output streams", lambda config, _: config.output is not None),
-    (RunConfig, "restart", lambda config, _: config.restart is not None),
+    (RunConfig, "restart files", lambda config, _: config.restart is not None),
+    (RunConfig, "output streams", lambda config, _: bool(config.output and config.output.sinks)),
 )
 """Every construct that parses and that the runtime does not implement, in the order in
 which it is looked for. Implementing one means deleting its line. The increment of an array

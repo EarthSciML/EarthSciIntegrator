@@ -16,7 +16,7 @@ import numpy as np
 import pytest
 from jsonschema import Draft202012Validator
 
-from earthsci_integrator import ConfigError, UnsupportedError, build_run
+from earthsci_integrator import ConfigError, UnsupportedError, build_run, run
 from earthsci_integrator.operators.interface import BlockDiagonalLayout
 from earthsci_integrator.parse_schedule import (
     parse_node,
@@ -53,6 +53,7 @@ from earthsci_integrator.schedule import (
     NonlinearMethod,
     ObservedLimit,
     Output,
+    OutputSink,
     Picard,
     PrecisionRoles,
     PseudoTransient,
@@ -830,7 +831,22 @@ def test_a_run_is_built_from_a_run_configuration():
     np.testing.assert_array_equal(spec.output_times, [3.0, 8.0])
 
 
+def test_a_run_configuration_runs():
+    step = {"dt": 1, "hit": ["events", "output"]}
+    result = run(build_run(problem(), config_of({**LEAF, "dt": 0.5}, step=step), saveat=[4, 10]))
+    # Each step of x' = -x halves x, which is exact in binary64.
+    np.testing.assert_array_equal(result.times, [0.0, 4.0, 10.0])
+    np.testing.assert_array_equal(result.states[:, 0], [1.0, 0.5**8, 0.5**20])
+
+
 # What the runtime runs
+
+STREAMED = Output(
+    times=(1.0,),
+    stream_only=False,
+    time_units="s",
+    sinks=(OutputSink(path="p", group="", times=(1.0,), axes={}, variables={}),),
+)
 
 NOT_IMPLEMENTED = [
     ("the coupled node", CoupledNode(id="n", operators=("a",), alg="Rodas4")),
@@ -894,19 +910,21 @@ def test_the_increment_of_an_array_is_not_supported():
     ("construct", "settings"),
     [
         ("step.limits", {"step": MacroStep(limits=(MaximumLimit(1.0),))}),
-        ("step.hit 'events'", {"step": MacroStep(dt=1.0, hit=("events",))}),
-        (
-            "output streams",
-            {"output": Output(times=(1.0,), stream_only=False, time_units="s", sinks=())},
-        ),
-        ("restart", {"restart": Restart(path="r")}),
+        ("restart files", {"restart": Restart(path="r")}),
+        ("output streams", {"output": STREAMED}),
     ],
 )
-def test_settings_that_are_not_supported(construct, settings):
-    config = replace(parse(LEAF), **settings)
+def test_the_table_agrees_with_run_on_the_settings(construct, settings):
+    spec = build_run(problem(), config_of(LEAF))
+    config = replace(spec.config, **settings)
     with pytest.raises(UnsupportedError) as error:
         require_supported(config)
     assert (error.value.construct, error.value.node) == (construct, None)
+    with pytest.raises(UnsupportedError) as error:
+        run(replace(spec, config=config))
+    # Without a macro step known beforehand, `run` names the first leaf it cannot time.
+    first = "a leaf whose interval depends on the state" if "step" in settings else construct
+    assert error.value.construct == first
     # A node comes before the settings, and the first node before the second.
     schedule = {"sequence": [LEAF, {"id": "n", "leaf": "a", "alg": "Rodas4"}, SOLVE]}
     with pytest.raises(UnsupportedError, match=r"alg 'Rodas4'.*'n'"):
