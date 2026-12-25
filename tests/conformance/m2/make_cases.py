@@ -193,7 +193,12 @@ def data_cases():
             [0, 3600],
             [600 * k for k in range(1, 7)],
             ["Src.c"],
-            [{"check": "reference", "rtol": 1e-12}, {"check": "cross_language", "rtol": 1e-10}],
+            [
+                {"check": "reference", "rtol": 1e-12},
+                # The states stay at rtol: the step sequence alone may differ,
+                # as a device stepper's does (spec/device.md §15).
+                {"check": "cross_language", "rtol": 1e-10, "rtol_steps_differ": 1e-10},
+            ],
         ),
     ]
 
