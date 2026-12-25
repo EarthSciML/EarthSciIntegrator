@@ -1,0 +1,280 @@
+"""Plans whose data changes, read from files that are written here.
+
+The model is that of `forced_problem` with hours of 3600 s. The files have a record of the rate
+for each hour, a day to a file, and one of the source for every second hour.
+"""
+
+import json
+import subprocess
+from dataclasses import replace
+from datetime import datetime, timedelta
+from importlib.util import find_spec
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from earthsci_integrator import ConfigError, RunOptions, load_plan, replay, run
+from earthsci_integrator.forcing import DataBuffer
+from earthsci_integrator.problem import DataOptions
+from planner import PLANNER, needs_compiler, needs_planner
+
+pytestmark = [
+    needs_compiler,
+    needs_planner,
+    pytest.mark.skipif(find_spec("earthsciio") is None, reason="earthsciio is not installed"),
+]
+
+CELLS, HOUR = 3, 3600.0
+FIRST_DAY = datetime(2016, 1, 1)
+
+
+def rate(hour):
+    return 1e-4 * (1.0 + 0.5 * np.sin(2.0 * hour) + 0.1 * np.arange(CELLS))
+
+
+def gain(number):
+    return 1e-5 * np.array([3.0, -2.0, 5.0]) * (-1.0) ** number
+
+
+def write_files(directory, days=3):
+    """Write a file of each source for each day."""
+    from netCDF4 import Dataset
+
+    for day in range(days):
+        for name, every, values in (("rate", 1, rate), ("gain", 2, gain)):
+            date = FIRST_DAY + timedelta(days=day)
+            with Dataset(directory / f"{name}_{date:%Y%m%d}.nc", "w") as file:
+                hours = np.arange(24 * day, 24 * (day + 1), every)
+                file.createDimension("time", hours.size)
+                file.createDimension("x", CELLS)
+                time = file.createVariable("time", "f8", ("time",))
+                time.units, time.calendar = "hours since 2016-01-01 00:00:00", "standard"
+                time[:] = hours
+                variable = file.createVariable(name.upper(), "f8", ("time", "x"))
+                variable[:] = np.array([values(hour // every) for hour in hours])
+
+
+def op(name, *args, **options):
+    return {"op": name, "args": list(args), **options}
+
+
+def model(origin="2016-01-01T00:00:00Z", initial=None):
+    """Return the model. `initial` is what the states start from, by default the number 1."""
+
+    def source(name, every):
+        return {
+            "kind": "grid",
+            "source": {"url_template": f"{name}_{{date:%Y%m%d}}.nc"},
+            "temporal": {
+                "start": "2016-01-01T00:00:00Z",
+                "frequency": f"PT{every}H",
+                "file_period": "P1D",
+                "records_per_file": 24 // every,
+                "time_variable": "time",
+            },
+            "metadata": {"esio_format": "netcdf"},
+        }
+
+    def fed(name, source, *shape):
+        update = {"kind": "data", "source": source, "from": {"file_variable": name}}
+        return {"type": "parameter", "shape": list(shape), "default": 1e-4, "update": update}
+
+    def rate_at(number):
+        return op("index", "F", number, "i")
+
+    hours = op("/", "t", "hour")
+    weight = op("-", hours, op("floor", hours))
+    blended = op("+", rate_at(1), op("*", weight, op("-", rate_at(2), rate_at(1))))
+    decay = op("*", -1, "q", blended, op("index", "u", "i"))
+    right = op("+", decay, op("index", "G", "i"))
+    equation = {
+        "lhs": op("D", "u", wrt="t"),
+        "rhs": op("faq", output_idx=["i"], ranges={"i": [1, CELLS]}, expr=right),
+    }
+    initials = [] if initial is None else [{"lhs": op("ic", "u"), "rhs": initial}]
+    document = {
+        "esm": "1.3.0",
+        "metadata": {"name": "forced"},
+        "index_sets": {
+            "x": {"kind": "interval", "size": CELLS},
+            "rec": {"kind": "interval", "size": 2, "records": True},
+        },
+        "data_sources": {"Rate": source("rate", 1), "Gain": source("gain", 2)},
+        "models": {
+            "M": {
+                "variables": {
+                    "u": {"type": "unknown", "shape": ["x"], "default": 1.0},
+                    "F": fed("RATE", "Rate", "rec", "x"),
+                    "G": fed("GAIN", "Gain", "x"),
+                    "q": {"type": "parameter", "default": 0.8},
+                    "hour": {"type": "parameter", "default": HOUR},
+                },
+                "equations": [equation, *initials],
+            }
+        },
+    }
+    if origin is not None:
+        document["domain"] = {"temporal": {"reference_time": origin}}
+    return document
+
+
+def planned(directory, tspan, *, dt=600, step=None, days=3, **options):
+    """Write the model and its files, plan a run of one leaf, and return the plan's path."""
+    write_files(directory, days)
+    (directory / "model.esm").write_text(json.dumps(model(**options)))
+    leaf = {
+        "leaf": "all",
+        "alg": "Tsit5",
+        "control": {"reltol": 1e-8, "abstol": 1e-12, "dt_scope": "global"},
+    }
+    config = {
+        "esm_integrator": "0.1.0",
+        "model": str(directory / "model.esm"),
+        "operators": {"all": {"select": {"components": "M"}}},
+        "schedule": leaf if dt is None else {**leaf, "dt": dt},
+        "step": {"dt": step or tspan[1] - tspan[0], "hit": ["forcing_refresh", "output"]},
+        "time": {"start": tspan[0], "end": tspan[1]},
+    }
+    return plan_of(directory, config)
+
+
+def plan_of(directory, config):
+    (directory / "run.json").write_text(json.dumps(config))
+    made = subprocess.run(
+        [PLANNER, directory / "run.json", directory / "plan"], capture_output=True, text=True
+    )
+    assert made.returncode == 0, made.stderr
+    return directory / "plan"
+
+
+def loaded(directory, tspan, options=None, **settings):
+    plan = planned(directory, tspan, **settings)
+    data = DataOptions(model=directory / "model.esm")
+    return load_plan(plan, data=data, options=options or RunOptions(history=True)).spec
+
+
+def by_hand(t0, tf, origin=0.0):
+    """Return the data of a run as the operators read it, column-major. The model's time zero is
+    `origin` seconds after the first record."""
+
+    def buffer(name, every, value, size, **options):
+        first = np.floor((t0 + origin) / (every * HOUR))
+        numbers = np.arange(first, np.floor((tf + origin) / (every * HOUR)) + 1)
+        return DataBuffer(
+            name=name,
+            times=np.maximum(numbers * every * HOUR - origin, t0),
+            read=lambda number: value(numbers[number]),
+            shape=(size,),
+            **options,
+        )
+
+    def both(hour):
+        return np.stack([rate(hour), rate(hour + 1)], axis=1).ravel()
+
+    return (
+        buffer("M.F", 1, both, 2 * CELLS, records_per_sample=2),
+        buffer("M.G", 2, gain, CELLS),
+    )
+
+
+@pytest.mark.parametrize("dt", [600, None])
+@pytest.mark.parametrize(
+    "origin, t0",
+    [
+        ("2016-01-01T00:00:00Z", 22 * HOUR + 900.0),
+        ("2015-12-31T12:00:00Z", 34 * HOUR),
+        (None, 1451606400.0 + 22 * HOUR),
+    ],
+)
+def test_data_of_files_and_the_same_by_hand(origin, t0, dt, tmp_path):
+    """The run crosses midnight, where a file ends. Both runs are one program with equal
+    arguments, so their results are the same bits."""
+    tspan = (t0, t0 + 4 * HOUR)
+    spec = loaded(tmp_path, tspan, dt=dt, origin=origin)
+    after = {None: -1451606400.0, "2015-12-31T12:00:00Z": -12 * HOUR}.get(origin, 0.0)
+    expected = by_hand(*tspan, after)
+    for ours, theirs in zip(spec.problem.forcing, expected, strict=True):
+        assert (ours.name, ours.records_per_sample) == (theirs.name, theirs.records_per_sample)
+        np.testing.assert_array_equal(ours.times, theirs.times)
+        for number in range(ours.times.size):
+            np.testing.assert_array_equal(ours.value(number), theirs.value(number))
+    made = run(spec)
+    again = run(replace(spec, problem=replace(spec.problem, forcing=expected)))
+    assert made.succeeded
+    assert made.compilations == 1
+    np.testing.assert_array_equal(made.states, again.states)
+    assert made.tape == again.tape
+    np.testing.assert_array_equal(replay(spec, made.tape).states, made.states)
+
+    # An independent integration in small steps. It is good to 1e-9, and the runs' error is
+    # below 1e-7. A record in the wrong place changes the result by 1e-3.
+    u, steps = np.ones(CELLS), 2400
+    h = (tspan[1] - tspan[0]) / steps
+
+    def slope(u, seconds, hour):
+        w = seconds / HOUR - hour
+        blend = rate(hour) + w * (rate(hour + 1) - rate(hour))
+        return -0.8 * blend * u + gain(hour // 2)
+
+    for k in range(steps):
+        start = t0 + after + k * h
+        hour = np.floor(start / HOUR + 1e-9)
+        slopes = [slope(u, start, hour)]
+        for c in (0.5, 0.5, 1.0):
+            slopes.append(slope(u + c * h * slopes[-1], start + c * h, hour))
+        u = u + h / 6 * (slopes[0] + 2 * slopes[1] + 2 * slopes[2] + slopes[3])
+    np.testing.assert_allclose(made.final_state, u, rtol=1e-6)
+
+
+def test_a_state_that_starts_from_data(tmp_path):
+    """Data that only an initial value reads is sampled once, and gives no epochs."""
+    t0 = 22 * HOUR
+    spec = loaded(tmp_path, (t0, t0 + 3 * HOUR), initial="G")
+    np.testing.assert_array_equal(spec.problem.u0, gain(11))
+    result = run(spec)
+    np.testing.assert_array_equal(result.states[0], gain(11))
+
+
+def test_the_toy_that_starts_from_data(tmp_path):
+    """Its rate changes, and its states start from constant data. The tolerance is that of the
+    conformance cases of the same model."""
+    conformance = Path(__file__).parents[2] / "tests" / "conformance"
+    cases = json.loads((conformance / "m2" / "cases.json").read_text())["cases"]
+    case = next(case for case in cases if case["id"] == "m2.data_decay.tsit5")
+    toy = conformance / "toys" / "data_decay_ic.esm"
+    t0, tf = case["tspan"]
+    config = {**case["run_config"], "model": str(toy), "time": {"start": t0, "end": tf}}
+    spec = load_plan(plan_of(tmp_path, config), data=DataOptions(model=toy)).spec
+    result = run(replace(spec, output_times=np.array(case["saveat"], float)))
+    exact = json.loads((conformance / "m2" / "reference" / "data_decay_ic.json").read_text())
+    np.testing.assert_array_equal(result.times, exact["t"])
+    np.testing.assert_array_equal(result.states[0], exact["u"][0])
+    np.testing.assert_allclose(result.states, exact["u"], rtol=1e-6)
+
+
+def test_a_file_that_is_missing_at_the_end(tmp_path):
+    """The run does not start. Its end is the first record of the missing file."""
+    with pytest.raises(ConfigError, match=r"'M\.F' from source 'Rate' at t = 86400\.0"):
+        loaded(tmp_path, (22 * HOUR, 24 * HOUR), days=1)
+
+
+def test_a_file_that_is_missing_in_the_middle(tmp_path):
+    """The run ends before the step that needs its first record. EarthSciIO repeats the record of
+    23:00 in place of its successor in the missing file, so that hour can still be run."""
+    spec = loaded(tmp_path, (22 * HOUR, 49 * HOUR), step=HOUR)
+    (tmp_path / "rate_20160102.nc").unlink()
+    result = run(spec)
+    assert result.retcode == "Failure"
+    assert "'M.F' from source 'Rate' at t = 86400.0" in result.failure.message
+    assert result.final_time == 23 * HOUR
+
+
+def test_a_cadence_that_is_not_that_of_the_source(tmp_path):
+    plan = planned(tmp_path, (0.0, HOUR))
+    path = plan / "plan.json"
+    raw = json.loads(path.read_text())
+    raw["forcing"]["M.G"]["cadence"] = "const"
+    path.write_text(json.dumps(raw))
+    with pytest.raises(ConfigError, match=r"the cadence of 'M\.G' is 'const'"):
+        load_plan(plan, data=DataOptions(model=tmp_path / "model.esm"))
