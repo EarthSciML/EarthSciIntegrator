@@ -41,6 +41,7 @@ class SolveWork(NamedTuple):
 
 
 def no_work() -> SolveWork:
+    """Return the counts of a solve that has evaluated nothing."""
     return SolveWork(*(jnp.int64(0) for _ in SolveWork._fields))
 
 
@@ -192,6 +193,7 @@ class PerUnknown:
 
 
 def add_work(one: SolveWork, other: SolveWork) -> SolveWork:
+    """Return the sum of two counts."""
     return jax.tree.map(jnp.add, one, other)
 
 
