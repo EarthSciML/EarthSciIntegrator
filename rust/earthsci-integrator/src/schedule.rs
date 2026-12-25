@@ -203,10 +203,15 @@ impl GroupTolerance {
 /// (D219, spec/methods.md §18.3).
 const W_METHODS: [&str; 1] = ["ROS2"];
 
+/// The location share of spec/methods.md §18.6: the share of a trial that
+/// bounds the location tolerance ([`location_tol`]) and that an event trial
+/// ends past its located switch (D303).
+const LOCATION_SHARE: f64 = 1e-8;
+
 /// The process's counts of located switches (spec/methods.md §18.6,
 /// D212): trials that crossed and were located, those of them at a
-/// sliding surface (taken held), location iterates, and locations at a
-/// jump (D228).
+/// sliding surface (taken held), location iterates, and the runs past a
+/// located switch (D303).
 static LOCATE_STATS: [std::sync::atomic::AtomicU64; 4] = [
     std::sync::atomic::AtomicU64::new(0),
     std::sync::atomic::AtomicU64::new(0),
@@ -214,8 +219,8 @@ static LOCATE_STATS: [std::sync::atomic::AtomicU64; 4] = [
     std::sync::atomic::AtomicU64::new(0),
 ];
 
-/// [`LOCATE_STATS`]: the locations at a jump (D228).
-pub fn located_jumps() -> u64 {
+/// [`LOCATE_STATS`]: the runs past a located switch (D303).
+pub fn located_margins() -> u64 {
     LOCATE_STATS[3].load(std::sync::atomic::Ordering::Relaxed)
 }
 
@@ -493,7 +498,7 @@ impl ActiveGroupLocate<'_> {
 /// to a fixed multiple of the time's resolution.
 pub fn location_tol(a: f64, b: f64) -> f64 {
     let e = earthsci_integrator_solvers::scalar::eps_f64(a.abs().max(b.abs()));
-    (100.0 * e).min(1e-8 * (b - a)).max(4.0 * e)
+    (100.0 * e).min(LOCATION_SHARE * (b - a)).max(4.0 * e)
 }
 
 /// `φ` of spec/methods.md §18.6: the smallest monitor at a state, `+∞`
@@ -519,34 +524,6 @@ fn run_phi(mon: &[(usize, usize, f64)], rm: &Regime, r: &Regime) -> f64 {
     } else {
         pm.min(pe)
     }
-}
-
-/// Whether a location's bracket is at a jump (spec/methods.md §18.6, D228).
-/// A monitor brackets a jump when it changes sign across the bracket and
-/// `|g_lo| + |g_hi| > ρ (|g_a| + |g_b|)`, with `ρ = sqrt(tol / h)`.
-/// A bracket containing both kinds of crossing is a jump. When there is
-/// no bracketed crossing, keep the jump fallback for monitored events.
-fn at_jump(
-    mon: &[(usize, usize, f64)],
-    ra: &Regime,
-    rb: &Regime,
-    rlo: &Regime,
-    rhi: &Regime,
-    rho: f64,
-) -> bool {
-    let mut continuous = false;
-    for &(m, e, s) in mon {
-        let (gl, gh) = (rlo.values[m][e], rhi.values[m][e]);
-        if s * gl > 0.0 && s * gh <= 0.0 {
-            let magnitude = gl.abs() + gh.abs();
-            let bound = rho * (ra.values[m][e].abs() + rb.values[m][e].abs());
-            if magnitude > bound {
-                return true;
-            }
-            continuous |= magnitude <= bound;
-        }
-    }
-    !mon.is_empty() && !continuous
 }
 
 /// Elementwise `a || b`.
@@ -5146,12 +5123,13 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
     /// midpoint and at its end, and is discarded (`restore` to `mark`).
     /// [`SwitchLocator`](crate::locate::SwitchLocator) picks the iterates
     /// from `φ` over the monitors `mon` (the trial's at its midpoint `rm`
-    /// and end `rb`). Returns the bracket and the regime at the end of the
-    /// `hi` iterate (`rb` when no iterate switched), or, at a jump
-    /// ([`at_jump`], D228), the regime at the end of an iterate `tol` past
-    /// `hi` when that has switched. A bracket still wider
-    /// than the tolerance after 200 iterates ends the run with
-    /// `LocationFailure` (spec/methods.md §12).
+    /// and end `rb`). One more run, [`LOCATION_SHARE`] of the trial past
+    /// `hi`, then resolves the switches that rounding splits at `hi`
+    /// (D303). Returns `lo`, the size the event trial takes and the regime
+    /// at its end: those of the run past `hi` when its end has switched,
+    /// else `hi` and its iterate's (the crossed trial's when no iterate
+    /// switched). A bracket still wider than the tolerance after 200
+    /// iterates ends the run with `LocationFailure` (spec/methods.md §12).
     #[allow(clippy::too_many_arguments)]
     fn locate_regime(
         &mut self,
@@ -5180,35 +5158,38 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
             run_phi(mon, rm, &rb),
             !mon.is_empty(),
         );
-        let rb_far = rb.clone();
-        let mut rhi = rb;
-        // The end regime of the latest unswitched iterate (`ra` at size 0).
-        let mut rlo: Option<Regime> = None;
+        // Only the bracket search needs the midpoint regime.
+        macro_rules! iterate {
+            ($x:expr $(, $midpoint:ident)?) => {{
+                let (bx, mx) = (a + $x, a + $x / 2.0);
+                let trial = scope();
+                put_own(u, writes, y);
+                let role = reuse.and_then(|r| r.first_run::<T>());
+                self.rest(&gr.child, after, &mut history.to_vec(), u, a, mx)?;
+                drop(role);
+                let mut hm = self.lead(&gr.child, after, u, mx)?;
+                $($midpoint = l.eval(u, &self.p, mx)?;)?
+                let role = reuse.and_then(|r| r.second_run::<T>());
+                self.rest(&gr.child, after, &mut hm, u, mx, bx)?;
+                drop(role);
+                drop(trial);
+                self.lead(&gr.child, after, u, bx)?;
+                let r = l.eval(u, &self.p, bx)?;
+                restore(self, mark);
+                r
+            }};
+        }
+        let mut rhi = None;
         while let Some(x) = loc.next() {
             crate::lanes::count(&LOCATE_STATS[2], 1);
-            let (bx, mx) = (a + x, a + x / 2.0);
-            let trial = scope();
-            put_own(u, writes, y);
-            let role = reuse.and_then(|r| r.first_run::<T>());
-            self.rest(&gr.child, after, &mut history.to_vec(), u, a, mx)?;
-            drop(role);
-            let mut hm = self.lead(&gr.child, after, u, mx)?;
-            let rmx = l.eval(u, &self.p, mx)?;
-            let role = reuse.and_then(|r| r.second_run::<T>());
-            self.rest(&gr.child, after, &mut hm, u, mx, bx)?;
-            drop(role);
-            drop(trial);
-            self.lead(&gr.child, after, u, bx)?;
-            let r = l.eval(u, &self.p, bx)?;
-            restore(self, mark);
+            let rmx;
+            let r = iterate!(x, rmx);
             // D215: switched at its midpoint or its end.
             let switched = l.changed(masks, ra, &rmx).iter().any(|&c| c)
                 || l.changed(masks, ra, &r).iter().any(|&c| c);
             loc.update(x, switched, run_phi(mon, &rmx, &r));
             if switched {
-                rhi = r;
-            } else {
-                rlo = Some(r);
+                rhi = Some(r);
             }
         }
         if loc.hi() - loc.lo() > tol {
@@ -5219,46 +5200,22 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 loc.iterates()
             )));
         }
-        // Resolve roundoff-scale differences at a jump. Keep the probe
-        // within a location tolerance of the switched endpoint so the next
-        // trial still locates later events on the new trajectory.
+        // D303: at `hi` rounding decides which of the switches of one
+        // quantity have switched. Past it by the margin all have, and the
+        // event trial ends there.
         let h = b - a;
-        if at_jump(
-            mon,
-            ra,
-            &rb_far,
-            rlo.as_ref().unwrap_or(ra),
-            &rhi,
-            (tol / h).sqrt(),
-        ) {
-            let x = loc.hi() + tol;
-            let past = if x >= h {
-                rb_far
-            } else {
-                let (bx, mx) = (a + x, a + x / 2.0);
-                let trial = scope();
-                put_own(u, writes, y);
-                let role = reuse.and_then(|r| r.first_run::<T>());
-                self.rest(&gr.child, after, &mut history.to_vec(), u, a, mx)?;
-                drop(role);
-                let mut hm = self.lead(&gr.child, after, u, mx)?;
-                let role = reuse.and_then(|r| r.second_run::<T>());
-                self.rest(&gr.child, after, &mut hm, u, mx, bx)?;
-                drop(role);
-                drop(trial);
-                self.lead(&gr.child, after, u, bx)?;
-                let r = l.eval(u, &self.p, bx)?;
-                restore(self, mark);
-                r
-            };
+        let x = loc.hi() + (LOCATION_SHARE * h).max(tol);
+        let (x, past) = if x >= h {
+            (h, rb.clone())
+        } else {
             crate::lanes::count(&LOCATE_STATS[3], 1);
-            // Past the jump in the start's regime: no switch beyond the
-            // band, and the switched iterate's regime stands.
-            if l.changed(masks, ra, &past).iter().any(|&c| c) {
-                rhi = past;
-            }
+            (x, iterate!(x))
+        };
+        if l.changed(masks, ra, &past).iter().any(|&c| c) {
+            return Ok((loc.lo(), x, past));
         }
-        Ok((loc.lo(), loc.hi(), rhi))
+        // Back in the start's regime there: the switched iterate stands.
+        Ok((loc.lo(), loc.hi(), rhi.unwrap_or(rb)))
     }
 
     /// The size of a group's first step-doubling pair (spec/methods.md
@@ -8620,21 +8577,6 @@ mod tests {
             error,
             Error::Run("0/é#1: failure at 0/é#5 while evaluating 0/é#10".to_owned())
         );
-    }
-
-    #[test]
-    fn a_continuous_crossing_does_not_hide_a_jump_in_the_same_bracket() {
-        let regime = |a, b, c| Regime {
-            values: vec![vec![a], vec![b], vec![c]],
-            held: None,
-        };
-        let ra = regime(0.5, 0.25, 0.75);
-        let rb = regime(-0.5, -0.25, -0.25);
-        let rlo = regime(0.5, 1e-10, 0.25);
-        let rhi = regime(-0.5, -1e-10, 0.25);
-        let (jump, crossing, later) = ((0, 0, 1.0), (1, 0, 1.0), (2, 0, 1.0));
-        assert!(at_jump(&[crossing, jump], &ra, &rb, &rlo, &rhi, 1e-6));
-        assert!(!at_jump(&[crossing, later], &ra, &rb, &rlo, &rhi, 1e-6));
     }
 
     #[test]

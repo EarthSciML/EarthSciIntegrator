@@ -10,7 +10,13 @@ using JSON
     ESI = EarthSciIntegrator
     @testset "the runtime decides on every entry of the format" begin
         schema = JSON.parsefile(joinpath(REPO, "spec", "schemas", "plan.schema.json"))
-        @test sort!(collect(String, keys(schema["properties"]))) == collect(ESI.PLAN_ENTRIES)
+        entries = sort!(collect(String, keys(schema["properties"])))
+        entries == collect(ESI.PLAN_ENTRIES) || @error """
+        spec/schemas/plan.schema.json and this runtime's PLAN_ENTRIES differ. A plan with an
+        entry missing from the list is refused (D305): make the runtime read the entry, or
+        refuse the plans that ask for it, then add it to PLAN_ENTRIES in src/plan_runtime.jl,
+        and do the same in the Rust runtime's src/planned.rs.""" differing = symdiff(entries, ESI.PLAN_ENTRIES)
+        @test entries == collect(ESI.PLAN_ENTRIES)
     end
 
     @testset "an entry it does not know is refused by name" begin
