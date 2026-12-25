@@ -12,11 +12,11 @@ import jax.numpy as jnp
 import numpy as np
 
 from ..kernels.controllers import Controller, ControllerState
+from ..kernels.linearized import Work
 from ..operators.interface import Forcing
 from ..schedule import StepOptions, walk
 from ..tableau import tableau
 from .context import BuildContext
-from .method import Work
 from .records import Records, empty_records
 from .status import Status, no_fault
 
@@ -56,6 +56,12 @@ class Counts(NamedTuple):
     accepted: jax.Array
     rejected: jax.Array
     work: Work
+
+    def with_work(self, leaf: int, work: Work) -> "Counts":
+        """Return the counts with the work of some step attempts of a leaf added."""
+        return self._replace(
+            work=jax.tree.map(lambda total, more: total.at[leaf].add(more), self.work, work)
+        )
 
 
 class Carry(NamedTuple):

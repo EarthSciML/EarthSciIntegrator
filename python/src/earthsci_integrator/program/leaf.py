@@ -24,6 +24,7 @@ from ..kernels.controllers import (
     propose,
 )
 from ..kernels.explicit import butcher_step, shu_osher_step
+from ..kernels.linearized import Work
 from ..kernels.norms import Tolerances, error_norm
 from ..numerics import maximum_with_nan
 from ..operators.interface import DocumentFault, Operator, no_document_fault
@@ -33,7 +34,7 @@ from ..time_arithmetic import clamp_step, eps, stop_rule
 from .bindings import ParameterBinding, as_index, bind_parameters
 from .carry import Carry, Interval, LeafCarry, Local, NodeFunction, SegmentInputs
 from .context import BuildContext
-from .method import Carried, Equations, Work, step_method
+from .method import Carried, Equations, step_method
 from .records import Records, StepRecords, append_step, write_sample
 from .status import ReturnCode, Status, first_document_fault, first_fault
 

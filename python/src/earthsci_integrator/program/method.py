@@ -22,6 +22,7 @@ from ..kernels.explicit import (
     rk4_residuals,
     shu_osher_step,
 )
+from ..kernels.linearized import Work
 from ..numerics import call_operator
 from ..operators.interface import (
     DocumentFault,
@@ -69,13 +70,6 @@ class Equations:
             return Evaluation(value, fault)
 
         return rhs
-
-
-class Work(NamedTuple):
-    """The work of one step, or its total. Every field is an int64 count."""
-
-    rhs: jax.Array
-    """Evaluations of the right-hand side."""
 
 
 type Carried = Any
@@ -202,5 +196,5 @@ class ExplicitMethod:
             fault=fault,
             carried=carried if last_f is None else LastSlope(last_f, jnp.bool_(True), h),
             if_rejected=carried,
-            work=Work(rhs=calls),
+            work=Work(calls, jacobians=jnp.int64(0), factorizations=jnp.int64(0)),
         )
