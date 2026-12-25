@@ -3552,11 +3552,12 @@ function build_plan_problem(
         vj = haskey(entry, "vjp") ? Any[param_product(n, "vjp", entry, L, pnames, doc)] : Any[]
         fv = haskey(entry, "frozen_vjp") ?
             Any[param_product(n, "frozen_vjp", entry, canonical_layout(doc(n, "frozen_residual"); skip = invariant_names(n)), pnames, doc)] : Any[]
-        blocks, axes = solve_blocks(n, entry, L, resjson, info)
-        independent = n in block_steps && blocks !== nothing && length(blocks) > 1 && residual_is_cell_local(ops[n], axes)
+        blocks, axes, block_at = solve_blocks(n, entry, L, resjson, info)
+        rhs_cells = n in block_steps && blocks !== nothing && length(blocks) > 1 ? residual_cell_program(ops[n], axes) : nothing
+        independent = rhs_cells !== nothing
         info = AlgebraicInfo(
             info.dofs, info.names, info.lower, info.upper, fz, blocks, resjson, ext, vj, fv,
-            nothing, nothing, independent, isempty(store) ? nothing : store
+            nothing, nothing, independent, isempty(store) ? nothing : store, block_cells(ops[n], axes, block_at, rhs_cells)
         )
         algebraic[n] = info
     end
@@ -3704,7 +3705,7 @@ that identify their cells, or an empty axis list when these are unknown.
 """
 function solve_blocks(name, entry, L::DofLayout, docjson, info)
     st = entry["structure"]
-    haskey(st, "block") || return nothing, String[]
+    haskey(st, "block") || return nothing, String[], Vector{Int}[]
     blk = st["block"]
     cellaxes, elems = if haskey(blk, "elements")
         String.(blk["cell_axes"]), Tuple{String, Vector{Int}}[(String(e[1]), Int.(e[2])) for e in blk["elements"]]
@@ -3737,25 +3738,44 @@ function solve_blocks(name, entry, L::DofLayout, docjson, info)
         end
     end
     k == length(info.dofs) || bad("the unknowns are not those of the plan entry")
-    out = Vector{Int}[groups[key] for key in sort!(collect(keys(groups)); by = reverse)]
+    order = sort!(collect(keys(groups)); by = reverse)
+    out = Vector{Int}[groups[key] for key in order]
     any(g -> any(==(0), g), out) && bad("a cell lacks an element of its block")
     # With block_diagonal the cell axes are the unknowns' common shape.
     axes = cellaxes === nothing ?
         (isempty(shapes) || !allequal(shapes) ? String[] : first(shapes)) : cellaxes
-    return out, axes
+    return out, axes, order
 end
 
-function residual_is_cell_local(op::PlannedOperator, axes)
-    isempty(axes) && return false
-    isdefined(EarthSciAST, :cell_program) || return false
-    (op.sw === nothing && op.held === nothing && op.rhs.held === nothing) || return false
+"""The cell program of `prog` over `axes`, one cell a batch, or `nothing` when it has none."""
+function axes_cell_program(prog, axes)
+    (isempty(axes) || !isdefined(EarthSciAST, :cell_program)) && return nothing
     try
-        EarthSciAST.cell_program(op.rhs.prog, axes; chunk = 1)
-        return true
+        return EarthSciAST.cell_program(prog, axes; chunk = 1)
     catch err
         err isa EarthSciAST.EarthSciASTError || rethrow()
-        return false
+        return nothing
     end
+end
+
+"""The residual document's cell program over a solve's block axes, or `nothing` when a block's residual can depend on more than its cell."""
+function residual_cell_program(op::PlannedOperator, axes)
+    (op.sw === nothing && op.held === nothing && op.rhs.held === nothing) || return nothing
+    return axes_cell_program(op.rhs.prog, axes)
+end
+
+"""
+The [`BlockCells`](@ref) of a solve whose blocks lie at the cells `at` of
+`axes` and whose residual has the cell program `rhs` over them; `nothing`
+without one, or when the Jacobian document has none.
+"""
+function block_cells(op, axes, at, rhs)
+    (rhs === nothing || op.jac === nothing || op.jac.held !== nothing) && return nothing
+    any(d -> repeats_cell_set(EarthSciAST.tile_layout(d.prog), axes), (op.rhs, op.jac)) && return nothing
+    jac = axes_cell_program(op.jac.prog, axes)
+    jac === nothing && return nothing
+    shared(cp) = SharedCellProgram(cp, Any[], ReentrantLock())
+    return BlockCells(axes, Int32[c[r] for r in eachindex(axes), c in at], shared(rhs), shared(jac))
 end
 
 """

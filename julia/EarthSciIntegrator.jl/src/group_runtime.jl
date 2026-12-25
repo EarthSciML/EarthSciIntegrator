@@ -79,14 +79,14 @@ function restrict_infos(info::AlgebraicInfo, group_of, keeps::Vector{Set{Int}})
         push!(sel[γ], i)
         pos[i] = length(sel[γ])
     end
-    blocks = nothing
+    blocks, kept = nothing, [Int[] for _ in 1:n]
     if info.blocks !== nothing
         blocks = [Vector{Int}[] for _ in 1:n]
         last_block = zeros(Int, n)       # the block each group's last one comes from
         for (k, b) in enumerate(info.blocks), i in b
             γ = of[i]
             γ == 0 && continue
-            last_block[γ] == k || (push!(blocks[γ], Int[]); last_block[γ] = k)
+            last_block[γ] == k || (push!(blocks[γ], Int[]); push!(kept[γ], k); last_block[γ] = k)
             push!(last(blocks[γ]), pos[i])
         end
     end
@@ -106,7 +106,8 @@ function restrict_infos(info::AlgebraicInfo, group_of, keeps::Vector{Set{Int}})
         at = sel[γ]
         AlgebraicInfo(
             info.dofs[at], info.names[at], info.lower[at], info.upper[at], Fγ, blocks === nothing ? nothing : blocks[γ], info.doc,
-            info.extents, info.vjp, info.fvjp, offsets[at], keeps[γ], info.independent, info.arrays
+            info.extents, info.vjp, info.fvjp, offsets[at], keeps[γ], info.independent, info.arrays,
+            restrict_block_cells(info.block_cells, kept[γ])
         )
     end
 end

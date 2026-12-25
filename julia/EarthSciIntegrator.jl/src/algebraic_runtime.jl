@@ -40,9 +40,11 @@ struct AlgebraicInfo
     independent::Bool
     # What the solves compute once from the fields above (`InfoMemo`).
     memo::Any
+    # The evaluation at the cells of the blocks (`BlockCells`), or `nothing`.
+    block_cells::Any
 end
-AlgebraicInfo(dofs, names, lower, upper, frozen, blocks, doc, extents, vjp, fvjp, elems, keep, independent::Bool, arrays = nothing) =
-    AlgebraicInfo(dofs, names, lower, upper, frozen, blocks, doc, extents, vjp, fvjp, elems, keep, arrays, independent, InfoMemo())
+AlgebraicInfo(dofs, names, lower, upper, frozen, blocks, doc, extents, vjp, fvjp, elems, keep, independent::Bool, arrays = nothing, block_cells = nothing) =
+    AlgebraicInfo(dofs, names, lower, upper, frozen, blocks, doc, extents, vjp, fvjp, elems, keep, arrays, independent, InfoMemo(), block_cells)
 AlgebraicInfo(dofs, names, lower, upper) = AlgebraicInfo(dofs, names, lower, upper, nothing, nothing)
 AlgebraicInfo(dofs, names, lower, upper, frozen) = AlgebraicInfo(dofs, names, lower, upper, frozen, nothing)
 AlgebraicInfo(dofs, names, lower, upper, frozen, blocks) =
@@ -790,6 +792,122 @@ function residual_jacobian(ops, dofs, u, z, p, t)
 end
 
 """
+    BlockCells
+
+The evaluation of a solve's residual and Jacobian documents at the cells of
+its blocks (D256): the cell axes `sets`, each block's cell (a column of
+`cells`), and the documents' cell programs over the axes, which the groups of
+a subcycle share. `reads` and `entries` hold, per block and found on first
+use under `lock`, the state slots each document's program reads at the
+block's cell and the block's Jacobian entries `(output slot, row, column)`,
+the row and column as positions among the unknowns.
+"""
+struct BlockCells
+    sets::Vector{String}
+    cells::Matrix{Int32}
+    rhs::Any                         # a SharedCellProgram
+    jac::Any                         # a SharedCellProgram
+    reads::NTuple{2, Vector{Union{Nothing, Vector{Tuple{Int, Int}}}}}
+    entries::Vector{Union{Nothing, Vector{NTuple{3, Int}}}}
+    lock::ReentrantLock
+end
+function BlockCells(sets, cells, rhs, jac)
+    n = size(cells, 2)
+    none() = Union{Nothing, Vector{Tuple{Int, Int}}}[nothing for _ in 1:n]
+    return BlockCells(sets, cells, rhs, jac, (none(), none()), Union{Nothing, Vector{NTuple{3, Int}}}[nothing for _ in 1:n], ReentrantLock())
+end
+
+"""The evaluation at the cells of the blocks `sel` alone (positions into `bc`), sharing the programs."""
+restrict_block_cells(::Nothing, sel) = nothing
+restrict_block_cells(bc::BlockCells, sel) = BlockCells(bc.sets, bc.cells[:, sel], bc.rhs, bc.jac)
+
+"""
+The solve's [`BlockCells`](@ref) when an evaluation at the state `u` and the
+parameters `p` can use it, else `nothing`: inside a group that owns its state,
+on Float64 values. Outside a group the documents are evaluated over the whole
+domain.
+"""
+function usable_block_cells(info::AlgebraicInfo, ops, u, p)
+    bc = info.block_cells
+    (bc === nothing || length(ops) != 1 || !_state_owned(u) || eltype(p) !== Float64) && return nothing
+    get(task_local_storage(), :esi_group_cells, nothing) === nothing && return nothing
+    return bc::BlockCells
+end
+
+# `f` of the output of the document `d` (`which`: 1 the residual, 2 the
+# Jacobian) at the state `x`, evaluated at the cells of the blocks `sel` only.
+function _evaluate_blocks(f, bc::BlockCells, op::PlannedOperator, which::Int, sel::Vector{Int}, x, p, t)
+    d = which == 1 ? op.rhs : op.jac
+    slots = Tuple{Int, Int}[]
+    lock(bc.lock) do
+        for b in sel
+            r = bc.reads[which][b]
+            if r === nothing
+                one = GroupCellProgram(which == 1 ? bc.rhs : bc.jac, bc.sets, bc.cells[:, b:b], [])
+                r = bc.reads[which][b] = group_cell_slots(one, d)
+            end
+            append!(slots, r)
+        end
+    end
+    at = GroupCellProgram(which == 1 ? bc.rhs : bc.jac, bc.sets, bc.cells[:, sel], [(d.perm, nothing, slots)])
+    fs = which == 1 ? _doc_forcing(op, d, op.rhs_fs, t) : _doc_forcing(op, d, op.jac_fs, t)
+    return evaluate(f, d, x, p, t, fs; cell_program = at)
+end
+
+"""
+`G(z)` of a solve whose blocks are independent, evaluated at the cells of the
+blocks whose unknowns differ from the invocation's last evaluation; the other
+blocks keep its values (D256, D245).
+"""
+function eval_block_residual!(E::SolveEvals, bc::BlockCells, blocks, ops, dofs, u, z, p, t)
+    if E.z === nothing || E.g === nothing
+        g, sel = zeros(length(z)), collect(eachindex(blocks))
+    else
+        last = E.z
+        g = copy(E.g)
+        sel = Int[b for (b, P) in enumerate(blocks) if any(i -> !isequal(last[i], z[i]), P)]
+    end
+    isempty(sel) && return g
+    op = only(ops)::PlannedOperator
+    perm = op.rhs.perm
+    with_z(u, dofs, z) do x
+        _evaluate_blocks(bc, op, 1, sel, x, p, t) do du
+            for b in sel, i in blocks[b]
+                g[i] = 0.0 + du[perm[dofs[i]]]
+            end
+        end
+    end
+    _evals_keep!(E, z, copy(g), nothing)
+    return g
+end
+
+"""The entries of [`residual_jacobian`](@ref) in the rows of the blocks `sel`, evaluated at their cells only (D256)."""
+function block_residual_jacobian(bc::BlockCells, blocks, sel::Vector{Int}, ops, dofs, u, z, p, t)
+    op = only(ops)::PlannedOperator
+    J = EntryJacobian(Dict{Int, Int}(), Dict{Tuple{Int, Int}, Float64}())
+    entries = lock(bc.lock) do
+        map(sel) do b
+            e = bc.entries[b]
+            e === nothing || return e
+            pos = Dict(dofs[i] => i for i in blocks[b])
+            pts = op.points isa DeferredPoints ? resolve(op.points.data) : op.points
+            return bc.entries[b] = NTuple{3, Int}[
+                (pts[k][1], pos[pts[k][2]], pos[pts[k][3]]) for k in entry_point_indices(op, pts, pos)
+                    if haskey(pos, pts[k][2]) && haskey(pos, pts[k][3])
+            ]
+        end
+    end
+    with_z(u, dofs, z) do x
+        _evaluate_blocks(bc, op, 2, sel, x, p, t) do du
+            for e in entries, (s, r, c) in e
+                add_entry_at_position!(J, r, c, du[s])
+            end
+        end
+    end
+    return J.A
+end
+
+"""
 The blocks of a solve's linear systems (spec/methods.md §15.3): with
 `block_lu`, the plan's blocks (`info.blocks`), else one block of every
 unknown. Each block is a list of positions among the unknowns, `of[i]` the
@@ -1287,7 +1405,13 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
     # The iteration works on the scaled residual D·G (§15.1, D125); the
     # convergence test on the unscaled one. An evaluation at the iterate of
     # the last one takes its values (D245).
-    G(z) = eval_residual!(evals, ops, dofs, u, z, p, t) .* d
+    # D256: only the blocks whose unknowns changed are evaluated, when the
+    # documents have an evaluation at the blocks' cells.
+    bc = converges_per_block(m) && info.independent ? usable_block_cells(info, ops, u, p) : nothing
+    G(z) = (
+        bc === nothing ? eval_residual!(evals, ops, dofs, u, z, p, t) :
+            eval_block_residual!(evals, bc, info.blocks, ops, dofs, u, z, p, t)
+    ) .* d
     conv(z, g) = _ninf(_R(z, g ./ d, l, h))
     active = m.relchange == 0 ? nothing : group_convergence_elements(F, m.relchange)
     jac_observeds(z, x) = m.relchange == 0 ? frozen_values(F, x, p, t) : eval_frozen!(evals, ops, F, dofs, u, z, p, t)
@@ -1377,7 +1501,8 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
             need = Bool[on[b] && (!chord || fresh_b[b]) for b in 1:ng]
             if any(need)
                 _profile_solve_count(:jacobians)
-                formed = residual_jacobian(ops, dofs, u, z, p, t)
+                formed = bc === nothing ? residual_jacobian(ops, dofs, u, z, p, t) :
+                    block_residual_jacobian(bc, info.blocks, findall(need), ops, dofs, u, z, p, t)
                 filter!(e -> need[grp[e[1][1]]], formed)
                 for (rc, v) in formed
                     formed[rc] = v * d[rc[1]]
