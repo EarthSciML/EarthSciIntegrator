@@ -8,7 +8,7 @@ what it costs. A new family of methods adds a class like `ExplicitMethod` and a 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from itertools import compress
-from typing import Any, NamedTuple, Protocol
+from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
 
 import jax
 import jax.numpy as jnp
@@ -52,6 +52,9 @@ from .forcing import ForcingEpochs
 from .linearization import Linearization, build_linearization
 from .step_start import changes_every_step
 
+if TYPE_CHECKING:
+    from .switching import InMode
+
 
 @dataclass(frozen=True, eq=False)
 class Equations:
@@ -74,6 +77,8 @@ class Equations:
     implicit-explicit step it belongs to the explicit part."""
     given: Mapping[str, Mapping[str, jax.Array]] = field(default_factory=dict)
     """The observeds that each of `operators` was given for the step, by its name."""
+    mode: "InMode | None" = None
+    """How the operators are evaluated between their switching surfaces, if they have any."""
 
     def place(self, u: jax.Array) -> jax.Array:
         """Return the model state with the leaf's states `u` in it."""
@@ -90,6 +95,10 @@ class Equations:
     def rhs(self, h: jax.Array) -> RightHandSide:
         """Return the right-hand side, the sum of the operators, during a step of size `h`."""
         p = self.parameters(h)
+        return self.as_written(p) if self.mode is None else self.mode.rhs(self, p)
+
+    def as_written(self, p: jax.Array) -> RightHandSide:
+        """Return the sum of the operators with the parameters `p`."""
 
         def rhs(u: jax.Array, t: jax.Array) -> Evaluation:
             model = self.place(u)
@@ -106,7 +115,10 @@ class Equations:
 
     def linear(self, linearization: Linearization, h: jax.Array) -> Linearized:
         """Return the linearization of the operators during a step of size `h`."""
-        return linearization.at_step(self.place, self.parameters(h), self.forcing, self.given)
+        p = self.parameters(h)
+        if self.mode is not None:
+            return self.mode.linear(self, linearization, p)
+        return linearization.at_step(self.place, p, self.forcing, self.given)
 
 
 type Carried = Any

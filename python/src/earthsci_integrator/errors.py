@@ -16,7 +16,8 @@ class ConfigError(IntegratorError, ValueError):
 class UnsupportedError(IntegratorError, NotImplementedError):
     """A valid construct that this runtime does not implement.
 
-    Raised when a run is loaded or built, never while it is running.
+    Raised when a run is loaded or built. While a run is running it is raised only where the
+    trajectory itself needs the construct, as a sliding mode of a method that cannot slide.
     """
 
     def __init__(self, construct: str, node: str | None = None) -> None:

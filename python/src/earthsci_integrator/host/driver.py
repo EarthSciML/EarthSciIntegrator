@@ -46,6 +46,7 @@ from ..program.records import (
 from ..program.segment import compile_segment
 from ..program.solve_node import describe_invalid
 from ..program.status import ReturnCode, Status
+from ..program.switching import Obstacle, describe_obstacle
 from ..schedule import walk
 from .checkpoints import (
     Checkpoints,
@@ -101,6 +102,12 @@ def run(
     ForwardRun
         The result. A run that fails returns too: `retcode` and `failure` say why, and the
         state is the one after the last completed macro step.
+
+    Raises
+    ------
+    UnsupportedError
+        The run uses a construct that this runtime does not implement, or its trajectory
+        needs one, as a sliding mode of a method that cannot slide.
     """
     spec = spec_of(plan)
     if saveat is not None:
@@ -711,9 +718,18 @@ def _drain(records: Records, fill: np.ndarray) -> _Drained:
 
 
 def describe_failure(status: Status, context: BuildContext) -> Failure:
-    """Return a status word that holds a fault with names in place of numbers."""
+    """Return a status word that holds a fault with names in place of numbers.
+
+    Raises `UnsupportedError` when the fault is that the trajectory needs what this runtime does
+    not implement.
+    """
     code = ReturnCode(int(status.code)).name
     node = list(context.node_numbers)[int(status.node)]
+    if status.code == ReturnCode.Unsupported:
+        obstacle, first, second, _ = status.details.tolist()
+        explain = context.problem.explain_surface or "number {}".format
+        what = describe_obstacle(Obstacle(obstacle), first, second, explain)
+        raise UnsupportedError(f"{what}, met at t = {float(status.node_t)}", node)
     macro_step, time = int(status.macro_index), float(status.node_t)
     unit = int(status.unit) if status.unit >= 0 else None
     document = None
