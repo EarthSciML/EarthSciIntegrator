@@ -122,7 +122,6 @@ def inputs_of(tables=()):
         macro_t0=jnp.zeros(1),
         macro_t1=jnp.ones(1),
         tables=tuple(tables),
-        fires=jnp.zeros((1, 0), bool),
         stops=jnp.full(1, jnp.inf),
         stop_count=jnp.int32(0),
         stop_sample=jnp.full(1, -1, jnp.int32),

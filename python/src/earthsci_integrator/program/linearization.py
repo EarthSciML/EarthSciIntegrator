@@ -5,9 +5,9 @@ matrix is over the leaf's states, in the storage that the leaf's `linsolve` fact
 every operator's Jacobian is added into it.
 """
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
-from typing import Any, NamedTuple
+from typing import Any, NamedTuple, cast
 
 import jax
 import jax.numpy as jnp
@@ -28,11 +28,13 @@ from ..operators.interface import (
     BlockDiagonalLayout,
     CellBlockLayout,
     ColumnLayout,
+    DecoupledLayout,
     DenseLayout,
     Evaluation,
     Forcing,
     MatrixLayout,
     Operator,
+    SamplingOperator,
     SparseBlockLayout,
     no_document_fault,
     places_among,
@@ -47,6 +49,7 @@ from .storage import (
     in_columns,
     sparse_blocks,
     stored_entries,
+    with_decoupled,
 )
 
 
@@ -97,17 +100,37 @@ class Linearization:
             operator = _stored_as(operator, self.layout)
         return replace(self, entries=(_Entry(operator, add),))
 
+    def given(self, values: Mapping[str, Mapping[str, jax.Array]]) -> "Linearization":
+        """Return the same for operators that are given the values of observeds, by operator."""
+        if not values:
+            return self
+        return replace(
+            self,
+            entries=tuple(
+                entry._replace(operator=cast(SamplingOperator, operator).given(own))
+                if (own := values.get((operator := entry.operator).name))
+                else entry
+                for entry in self.entries
+            ),
+        )
+
     def at_step(
-        self, place: Callable[[jax.Array], jax.Array], p: jax.Array, forcing: Forcing
+        self,
+        place: Callable[[jax.Array], jax.Array],
+        p: jax.Array,
+        forcing: Forcing,
+        given: Mapping[str, Mapping[str, jax.Array]] = {},
     ) -> Linearized:
         """Return what a step's kernel takes, as functions of the leaf's states.
 
-        `place` returns the model state with the leaf's states in it.
+        `place` returns the model state with the leaf's states in it, and `given` holds the
+        observeds that the operators are given during the step.
         """
+        own = self.given(given)
         depends_on_t = any(operator.depends_on_t for operator, _ in self.entries)
         return Linearized(
-            jac=lambda u, t: self.jacobian(place(u), p, t, forcing),
-            ft=(lambda u, t: self.time_derivative(place(u), p, t, forcing))
+            jac=lambda u, t: own.jacobian(place(u), p, t, forcing),
+            ft=(lambda u, t: own.time_derivative(place(u), p, t, forcing))
             if depends_on_t
             else None,
             layout=self.layout,
@@ -164,11 +187,26 @@ def build_linearization(
     for operator in chosen:
         if operator.layout.structure not in ("dense", "block_diagonal", "sparse_block"):
             raise UnsupportedError(f"a Jacobian in {operator.layout.structure!r} storage", node.id)
-    if node.linsolve.automatic and node.alg == "Theta" and len(chosen) == 1:
+    # The states that only a frozen operator advances have no entries in their rows.
+    advanced = [context.problem.operators[name].writes for name in node.operators]
+    coupled = np.unique(np.concatenate(advanced)) if advanced else positions
+    if coupled.size == positions.size:
+        coupled = positions
+    if (
+        node.linsolve.automatic
+        and node.alg == "Theta"
+        and len(chosen) == 1
+        and coupled is positions
+    ):
         independent = _by_independent_blocks(chosen[0], positions, node.id)
         if independent is not None:
             return independent
-    layout, elimination = _leaf_layout(node, node.linsolve.kind, context, positions, chosen)
+    kind = node.linsolve.kind
+    if kind == "dense_lu":
+        coupled = positions
+    layout, elimination = _leaf_layout(node, kind, context, coupled, chosen)
+    if coupled is not positions:
+        layout = with_decoupled(cast(Any, layout), positions, chosen)
     return Linearization(
         layout=layout,
         solver=make_solver(node.linsolve, layout, node.id, elimination),
@@ -222,7 +260,7 @@ def _entry(operator: Operator, layout: MatrixLayout, node: str) -> _Entry:
         return _Entry(operator, _adding_at(None))
     if isinstance(layout, DenseLayout | BlockDiagonalLayout):
         return _Entry(operator, _adding_at(_index(operator, layout, node)))
-    assert isinstance(layout, ColumnLayout | CellBlockLayout | SparseBlockLayout)
+    assert isinstance(layout, ColumnLayout | CellBlockLayout | SparseBlockLayout | DecoupledLayout)
     rows, columns, advanced = entries_among(operator, layout.positions)
     read, places = stored_entries(operator.layout)[2][advanced], layout.places(rows, columns)
 

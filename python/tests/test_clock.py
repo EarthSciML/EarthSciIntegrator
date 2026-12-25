@@ -15,12 +15,13 @@ import pytest
 from earthsci_integrator.clock import (
     build_clock,
     fixed_step_rhs_calls,
+    limited_inputs,
     macro_steps,
     next_firing,
     segment_inputs,
     stop_times,
 )
-from earthsci_integrator.errors import ConfigError, UnsupportedError
+from earthsci_integrator.errors import ConfigError
 from earthsci_integrator.program.context import build_context
 from earthsci_integrator.schedule import (
     EveryNode,
@@ -219,11 +220,18 @@ def test_a_step_that_does_not_advance_is_refused():
         clock_of(spec_of(small_problem(), root_leaf(1e-20), (1.0, 2.0), 1.0))
 
 
-def test_a_macro_step_with_limits_is_refused():
+def test_the_stops_of_a_run_whose_macro_steps_limits_choose():
     limited = MacroStep(limits=(MaximumLimit(0.1),))
-    spec = spec_of(small_problem(), root_leaf(None, alg="BS3"), (0.0, 1.0), None, step=limited)
-    with pytest.raises(UnsupportedError, match="limits"):
-        clock_of(spec)
+    child = leaf("only", "quadratic")
+    node = EveryNode(id="slow", child=child, period=0.3, phase=0.1)
+    outputs = [0.25, 0.7, 1.0]
+    clock, _ = clock_of(spec_of(small_problem(), node, (0.1, 1.0), None, outputs, step=limited))
+    # A firing at the start of the run is no stop.
+    expected = [0.25, 0.1 + 0.3, 0.7, 0.1 + 3 * 0.3, 1.0]
+    np.testing.assert_allclose(clock.stops, np.unique(expected), rtol=RTOL)
+    inputs = limited_inputs(clock, 3, 0.25, 0.7, 2, capacity=3)
+    np.testing.assert_array_equal(inputs.stops, [*clock.stops[1:4], np.inf])
+    assert (inputs.until, inputs.macro_count, clock.leaves) == (0.7, 2, ())
 
 
 def test_a_leaf_that_chooses_every_step_has_one_macro_step():
@@ -253,7 +261,6 @@ def test_firing_and_the_interval_since_the_last_firing():
     node = SequenceNode(id="root", children=(leaf("often", "advection"), slow))
     clock, _ = clock_of(spec_of(cell_problem(3), node, (0.0, 1.4), 0.2))
     # Firing times 0, 0.5 and 1 are in the macro steps that start at 0, 0.4 and 1.
-    np.testing.assert_array_equal(clock.fires[:, 0], [1, 0, 1, 0, 0, 1, 0])
     rare = clock.leaves[1]
     np.testing.assert_array_equal(rare.macro, [0, 2, 5])
     np.testing.assert_allclose(rare.t0, [0.0, 0.2, 0.6], rtol=RTOL)
@@ -261,12 +268,12 @@ def test_firing_and_the_interval_since_the_last_firing():
     np.testing.assert_allclose(rare.h, [0.2, 0.4, 0.6], rtol=1e-14)  # differences of times
 
 
-def test_every_twice_in_a_macro_step_is_refused():
+def test_the_host_has_no_steps_below_a_node_that_can_fire_twice_in_a_macro_step():
     slow = EveryNode(id="slow", child=leaf("rare", "advection"), period=0.5)
     node = StrangNode(id="root", children=(slow, leaf("other", "reaction")))
-    with pytest.raises(UnsupportedError) as error:
-        clock_of(spec_of(cell_problem(3), node, (0.0, 1.0), 0.5))
-    assert error.value.node == "slow"
+    clock, context = clock_of(spec_of(cell_problem(3), node, (0.0, 1.0), 0.5))
+    assert context.recorded_leaves == ("rare",)
+    assert [steps.node for steps in clock.leaves] == ["other"]
 
 
 # The inputs of a segment
@@ -300,7 +307,6 @@ def check_segment(clock, inputs, first, count):
     assert inputs.macro_count == count
     np.testing.assert_array_equal(inputs.macro_t0[:count], bounds[first : first + count])
     np.testing.assert_array_equal(inputs.macro_t1[:count], bounds[first + 1 : first + count + 1])
-    np.testing.assert_array_equal(inputs.fires[:count], clock.fires[first : first + count])
     for leaf_steps, table in zip((*clock.leaves, *clock.subcycles), inputs.tables, strict=True):
         mine = (leaf_steps.macro >= first) & (leaf_steps.macro < first + count)
         calls, rows = int(mine.sum()), int(leaf_steps.steps[mine].sum())

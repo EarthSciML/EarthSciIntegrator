@@ -18,6 +18,7 @@ import pytest
 from earthsci_integrator import load_plan, run
 from earthsci_integrator.kernels.linear import (
     BandedLU,
+    DecoupledSolver,
     ReducedBlockLU,
     StaticBlockLU,
     make_solver,
@@ -46,14 +47,13 @@ def objects(value):
 def loaded(directory, name, kind=None):
     """Load a golden plan, with another `linsolve` if `kind` is given.
 
-    Leaves choose one step for all cells and run no operator frozen, whatever the plan says,
-    because this runtime has neither another scope nor frozen operators.
+    Leaves choose one step for all cells, whatever the plan says, because this runtime has no
+    other scope.
     """
     copied = directory / f"{name.replace('/', '-')}-{kind}"
     shutil.copytree(PLANS / "fixtures" / f"{name}.golden", copied)
     raw = json.loads((copied / "plan.json").read_text())
     for each in objects(raw["schedule"]):
-        each.pop("frozen", None)
         if "dt_scope" in each:
             each["dt_scope"] = "global"
         if "linsolve" in each and kind is not None:
@@ -68,10 +68,9 @@ def implicit_leaf(spec):
         for node in walk(spec.config.schedule)
         if isinstance(node, LeafNode) and node.linsolve is not None
     )
-    operators = [spec.problem.operators[name] for name in node.operators]
-    positions = np.unique(np.concatenate([operator.writes for operator in operators]))
+    context = build_context(spec)
     names = node.operators if node.imex is None else node.imex.implicit
-    return build_linearization(node, build_context(spec), positions, names)
+    return build_linearization(node, context, context.positions(node), names)
 
 
 def solve(linearization, problem, b, sigma=20.0):
@@ -117,10 +116,13 @@ CASES = [
 def test_the_solutions_of_a_plans_systems(name, kind, solver, tmp_path, rng):
     spec, dense = loaded(tmp_path, name, kind), loaded(tmp_path, name, "dense_lu")
     linearization = implicit_leaf(spec)
+    own = linearization.solver
+    if isinstance(own, DecoupledSolver):  # some states are advanced by frozen operators alone
+        own = own.solver
     if isinstance(solver, BandedLU):
-        assert linearization.solver.solver == solver
+        assert own.solver == solver
     else:
-        assert isinstance(linearization.solver, solver)
+        assert isinstance(own, solver)
     b = rng.normal(size=linearization.layout.positions.size)
     _, x, y = solve(linearization, spec.problem, b)
     jacobian, _, _ = solve(implicit_leaf(dense), spec.problem, b)

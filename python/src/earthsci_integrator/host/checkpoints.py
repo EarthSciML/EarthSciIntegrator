@@ -28,6 +28,11 @@ def checkpoint_capacity(boundary: Boundary, macro_steps: int) -> int:
     return min(macro_steps, max(1, _MOST_BYTES // size))
 
 
+def checkpoint_interval(config: RunConfig) -> int:
+    """Return the macro steps between two checkpoints of a run that keeps its history."""
+    return config.adjoint.checkpoint.every if config.adjoint is not None else 1
+
+
 def kept_boundaries(config: RunConfig, history: bool, count: int) -> np.ndarray:
     """Return which of the boundaries of `count` macro steps get a checkpoint, as bool.
 
@@ -37,7 +42,7 @@ def kept_boundaries(config: RunConfig, history: bool, count: int) -> np.ndarray:
     """
     kept = np.zeros(count + 1, bool)
     if history:
-        kept[:: config.adjoint.checkpoint.every if config.adjoint is not None else 1] = True
+        kept[:: checkpoint_interval(config)] = True
     kept[[0, -1]] = True
     return kept
 
