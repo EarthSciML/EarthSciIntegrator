@@ -3,6 +3,7 @@
 # configs are the Rust runtime's too (tests/precision_runtime.rs).
 
 using EarthSciIntegrator
+using JSON
 using Test
 @isdefined(REPO) || include("paths.jl")
 
@@ -21,6 +22,15 @@ using Test
             if case == "f64"
                 run, _ = EarthSciIntegrator.build_plan_run(dir)
                 @test all(isfinite, forward!(run).u)
+                # Edit the resolved roles since the planner forbids rhs below state.
+                path = joinpath(dir, "plan.json")
+                original = read(path, String)
+                for role in ("state", "rhs", "jacobian", "factors", "tables")
+                    plan = JSON.parse(original)
+                    plan["precision"]["root"][role] = "f32"
+                    write(path, JSON.json(plan))
+                    @test message(dir) == "precision $role = f32 on node root: $only_f64"
+                end
             else
                 @test message(dir) == "precision factors = f32 on node root: $only_f64"
             end

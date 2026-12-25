@@ -19,7 +19,7 @@ use earthsci_integrator::forcing::DataOptions;
 use earthsci_integrator::lanes::NODE_LANES_SERVED;
 use earthsci_integrator::leaf::{LeafCall, StepData};
 use earthsci_integrator::planned::field_work::{counts, set_enabled, Counts};
-use earthsci_integrator::planned::load_plan_with;
+use earthsci_integrator::planned::{load_field_work_plan, load_plan_with};
 use earthsci_integrator::schedule::{AdjRecord, RunSpec};
 use earthsci_integrator::tape::TapeRecord;
 use earthsci_integrator::threads_started;
@@ -171,7 +171,12 @@ fn run<T: Scalar>(n: usize, alg: &str, map: bool, adjoint: bool) -> RunSpec<T> {
         fields: vec!["Box.s".into()],
         ..Default::default()
     };
-    let lp = load_plan_with::<T>(&plan_dir, &data).unwrap();
+    let lp = if f32 {
+        load_field_work_plan::<T>(&plan_dir, &data)
+    } else {
+        load_plan_with::<T>(&plan_dir, &data)
+    }
+    .unwrap();
     assert_eq!(lp.timeline.refresh_times(), [tspan.1]);
     if f32 {
         assert!(lp.timeline.document_programs().iter().any(|prog| {

@@ -51,6 +51,8 @@ tempfile = "3"
 zarrs = { version = "0.23", default-features = false, features = ["filesystem"], optional = true }
 
 [features]
+# Allow the field_work integration test to exercise Float32 internals.
+field-work-test = []
 # Filesystem Zarr v3 output from planned runs.
 zarr-output = ["dep:earthsciio", "dep:zarrs"]
 default = ["esio"]
@@ -62,6 +64,10 @@ esio = ["dep:earthsciio", "earthsci-ast/esio"]
 # The whole-step XLA backend ([`xla_step`]): EarthSciAST's `xla` compiler and
 # its emission fragments, and the `xla` crate the step program is built with.
 xla = ["dep:xla", "earthsci-ast/xla"]
+
+[[test]]
+name = "field_work"
+required-features = ["esio", "field-work-test"]
 
 [[example]]
 name = "run_plan"

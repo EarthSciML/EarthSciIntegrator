@@ -37,6 +37,38 @@ fn a_plan_in_f64_runs() {
 }
 
 #[test]
+fn f32_loaders_refuse_an_f64_plan() {
+    let files = planned("f64");
+    let dir = tempfile::tempdir().unwrap();
+    for (name, bytes) in &files {
+        let path = dir.path().join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, bytes).unwrap();
+    }
+    let expected = "state scalar f32: plans are executed in f64 only in this stage";
+    assert_eq!(message(load_plan_files::<f32>(&files).err()), expected);
+    assert_eq!(message(load_plan::<f32>(dir.path()).err()), expected);
+}
+
+#[test]
+fn each_precision_role_is_checked_independently() {
+    let mut files = planned("f64");
+    let original: serde_json::Value = serde_json::from_slice(&files["plan.json"]).unwrap();
+    // Edit the resolved roles since the planner forbids rhs below state.
+    for role in ["state", "rhs", "jacobian", "factors", "tables"] {
+        let mut plan = original.clone();
+        plan["precision"]["root"][role] = "f32".into();
+        files.insert("plan.json".into(), serde_json::to_vec(&plan).unwrap());
+        assert_eq!(
+            message(load_plan_files::<f64>(&files).err()),
+            format!(
+                "precision {role} = f32 on node root: plans are executed in f64 only in this stage"
+            )
+        );
+    }
+}
+
+#[test]
 fn a_plan_in_another_precision_is_refused() {
     for case in ["factors", "state"] {
         assert_eq!(
