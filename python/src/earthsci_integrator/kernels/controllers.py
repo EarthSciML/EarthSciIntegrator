@@ -271,10 +271,12 @@ def first_step(
     tolerances: Tolerances,
     dtmin: jax.Array,
     dtmax: jax.Array,
+    small: jax.Array | float = 1e-6,
 ) -> FirstStep:
     """Return the size of the first step from `u` at `t` (spec/methods.md §9).
 
-    `dtmax` must already be no more than the distance to the first stop.
+    `dtmax` must already be no more than the distance to the first stop. `small` is the size
+    of a step about which nothing is known, in seconds.
     """
     counted = tolerances.counted
     scale = tolerances.abstol + jnp.abs(u.astype(jnp.float64)) * tolerances.reltol
@@ -285,7 +287,7 @@ def first_step(
     start = f(u, t)
     d0, d1 = norm(u), norm(start.value)
     least = next_up(jnp, jnp.maximum(dtmin, eps(jnp, t)))
-    small = jnp.maximum(least, 1e-6)
+    small = jnp.maximum(least, small)
     unusable = jnp.any(counted & jnp.isnan(start.value)) | jnp.isnan(d1)
 
     h0 = jnp.minimum(jnp.where((d0 < 1e-5) | (d1 < 1e-5), small, d0 / d1 / 100.0), dtmax)
