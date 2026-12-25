@@ -133,12 +133,15 @@ class PlannedOperator:
         self, document: BoundDocument, u: jax.Array, p: jax.Array, t: jax.Array, forcing: Forcing
     ) -> Evaluation:
         """Evaluate a document with the observeds that this operator is given."""
-        if missing := set(document.observeds) - self.values.keys():
+        self._require_values(document, self.values)
+        return document(u, p, t, forcing, self.values)
+
+    def _require_values(self, document: BoundDocument, values: Mapping[str, jax.Array]) -> None:
+        if missing := set(document.observeds) - values.keys():
             raise ConfigError(
                 f"operator {self.name!r} is evaluated without values of the observeds "
                 f"{sorted(missing)}, which {document.path} takes as held"
             )
-        return document(u, p, t, forcing, self.values)
 
     @property
     def structure(self) -> Mapping[str, Any]:
@@ -250,7 +253,7 @@ class PlannedOperator:
     def _entries(self) -> tuple[tuple[int, tuple[np.ndarray, np.ndarray]], ...]:
         """For each band between coupled states: its number, and the row and the column of
         each of its elements."""
-        offsets = _offsets(self._coupled)
+        offsets = offsets_of(self._coupled)
         return tuple(
             (number, (offsets[band.row][0] + band.rows, offsets[band.column][0] + band.columns))
             for number, band in self._bands.items()
@@ -272,7 +275,7 @@ class PlannedOperator:
         found = []
         for number, (rows, columns) in self._entries:
             raw, band = self.structure["bands"][number], self._bands[number]
-            start = _field(
+            start = derivative_field(
                 self.jacobian, sum(has[: number + 1]), field_size(raw, coupled[band.row])
             )
             elements = band.elements
@@ -292,11 +295,11 @@ class PlannedOperator:
         """For each field of the time derivative: its place in the result and in what the
         document computes."""
         assert self.time_derivative is not None
-        offsets = _offsets(self.written)
+        offsets = offsets_of(self.written)
         parts = []
         for number, band in enumerate(self.structure["time_bands"], start=1):
             offset, size = offsets[band["row"]]
-            start = _field(self.time_derivative, number, size)
+            start = derivative_field(self.time_derivative, number, size)
             parts.append((slice(offset, offset + size), slice(start, start + size)))
         return tuple(parts)
 
@@ -458,7 +461,7 @@ def _positions(states: Sequence[StateVariable]) -> np.ndarray:
     return np.concatenate([np.empty(0, np.int64), *parts])
 
 
-def _offsets(states: Sequence[StateVariable]) -> dict[str, tuple[int, int]]:
+def offsets_of(states: Sequence[StateVariable]) -> dict[str, tuple[int, int]]:
     """Return where each state starts when only these are kept, and its size."""
     offsets, offset = {}, 0
     for state in states:
@@ -467,7 +470,7 @@ def _offsets(states: Sequence[StateVariable]) -> dict[str, tuple[int, int]]:
     return offsets
 
 
-def _field(document: BoundDocument, number: int, size: int) -> int:
+def derivative_field(document: BoundDocument, number: int, size: int) -> int:
     """Return where field `J_<number>` starts in what a derivative document computes."""
     name = f"JacobianEval.J_{number}"
     start, found = document.blocks.get(name, (0, None))
