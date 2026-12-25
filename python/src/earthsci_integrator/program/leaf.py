@@ -18,12 +18,12 @@ from ..errors import UnsupportedError
 from ..kernels.controllers import (
     Controller,
     ControllerState,
+    Failure,
     decide,
     first_step,
     proposal_base,
     propose,
 )
-from ..kernels.explicit import butcher_step, shu_osher_step
 from ..kernels.norms import Tolerances, error_norm
 from ..numerics import maximum_with_nan
 from ..operators.interface import DocumentFault, Operator, no_document_fault
@@ -122,20 +122,31 @@ class _Progress(NamedTuple):
     """int32: the steps taken."""
     u: jax.Array
     """The leaf's states."""
+    carried: Carried
     records: Records
     status: Status
+
+
+class _Taken(NamedTuple):
+    """What one row of the table made of the leaf's states."""
+
+    u: jax.Array
+    carried: Carried
+    fault: DocumentFault
+    sound: jax.Array
+    """bool: whether the method took the step and every state is finite."""
+    violation: jax.Array
+    """bool: whether a state, or a checked stage, is outside the domain."""
 
 
 def _with_table_steps(node: LeafNode, context: BuildContext, system: _System) -> NodeFunction:
     """Return the function of a leaf in `context.table_numbers`.
 
     It takes its steps from its table and advances its cursors, stores the samples the
-    table asks for, and reports a state that is not finite as `ReturnCode.Unstable` and one
-    outside the domain as `ReturnCode.DomainViolation`.
+    table asks for, and reports a state that is not finite, or a step that failed, as
+    `ReturnCode.Unstable` and a state outside the domain as `ReturnCode.DomainViolation`.
     """
-    tab = tableau(node.alg)
-    take_step = butcher_step if tab.form == "butcher" else shu_osher_step
-    stage_loop = context.options.compile_size == "loop"
+    method = step_method(node, context, system.positions)
     table_number = context.table_numbers[node.id]
     node_number = context.node_numbers[node.id]
     max_steps = node.control.maxiters
@@ -157,16 +168,20 @@ def _with_table_steps(node: LeafNode, context: BuildContext, system: _System) ->
             row = first_row + progress.done
             t, h = table.t[row], table.h[row]
 
-            def computed(u: jax.Array) -> tuple[jax.Array, DocumentFault, jax.Array]:
-                result = take_step(
-                    tab, equations.rhs(h), u, table.stage_t[row], h, stage_loop=stage_loop
-                )
-                return result.u, result.fault, result.finite
+            def computed(u: jax.Array) -> _Taken:
+                made = method.step(equations, u, t, h, progress.carried)
+                sound = jnp.all(jnp.isfinite(made.u)) & (made.failure == Failure.NONE)
+                violation = _any_negative(made.u, bounded)
+                if node.domain.check_stages and made.stages is not None:
+                    violation = violation | _any_negative(made.stages, bounded)
+                return _Taken(made.u, made.carried, made.fault, sound, violation)
 
-            def too_short(u: jax.Array) -> tuple[jax.Array, DocumentFault, jax.Array]:
-                return u, no_document_fault(), jnp.bool_(True)
+            def too_short(u: jax.Array) -> _Taken:
+                no, yes = jnp.bool_(False), jnp.bool_(True)
+                return _Taken(u, method.start(u), no_document_fault(), yes, no)
 
-            u, fault, finite = lax.cond(h == 0.0, too_short, computed, progress.u)
+            taken = lax.cond(h == 0.0, too_short, computed, progress.u)
+            u = taken.u
             where: dict[str, Any] = {
                 "node": node_number,
                 "macro_index": carry.clock.macro_index,
@@ -174,11 +189,12 @@ def _with_table_steps(node: LeafNode, context: BuildContext, system: _System) ->
                 "node_t": t,
             }
             # A failed check comes before the code of the step it happened in.
-            status = first_document_fault(progress.status, fault, **where)
-            status = first_fault(status, ~finite, code=ReturnCode.Unstable, **where)
+            status = first_document_fault(progress.status, taken.fault, **where)
+            status = first_fault(status, ~taken.sound, code=ReturnCode.Unstable, **where)
             if bounded.any():
-                violation = (h != 0.0) & _any_negative(u, bounded)
-                status = first_fault(status, violation, code=ReturnCode.DomainViolation, **where)
+                status = first_fault(
+                    status, taken.violation, code=ReturnCode.DomainViolation, **where
+                )
             slot = table.sample[row]
             records = lax.cond(
                 slot >= 0,
@@ -186,9 +202,10 @@ def _with_table_steps(node: LeafNode, context: BuildContext, system: _System) ->
                 lambda records: records,
                 progress.records,
             )
-            return _Progress(progress.done + 1, u, records, status)
+            return _Progress(progress.done + 1, u, taken.carried, records, status)
 
-        start = _Progress(jnp.int32(0), carry.u[equations.states], carry.records, carry.status)
+        u = carry.u[equations.states]
+        start = _Progress(jnp.int32(0), u, method.start(u), carry.records, carry.status)
         end = lax.while_loop(keep_going, step, start)
         status = end.status
         if max_steps is not None:
@@ -253,7 +270,7 @@ def _with_chosen_steps(node: LeafNode, context: BuildContext, system: _System) -
     control, domain = node.control, node.domain
     controller = Controller.of(control.controller, tableau(node.alg))
     tolerances = _tolerances(node, system.positions, context)
-    method = step_method(node, context)
+    method = step_method(node, context, system.positions)
     bounded = _mask_of(domain.nonnegative, system.positions, context)
     clips = domain.on_violation == "clip" and bool(bounded.any())
     is_root = node is context.config.schedule
@@ -512,8 +529,9 @@ def _refuse_unsupported(node: LeafNode, context: BuildContext) -> None:
     takes the same.
     """
     precision, scope = context.config.precision, node.control.dt_scope
+    family = tableau(node.alg).family
     refused = {
-        f"alg {node.alg!r}": tableau(node.alg).family != "explicit_rk",
+        f"alg {node.alg!r}": family not in ("explicit_rk", "rosenbrock"),
         f"dt_scope {scope!r} of a leaf that chooses its own steps": (
             node.is_adaptive and scope != "global"
         ),
@@ -523,7 +541,7 @@ def _refuse_unsupported(node: LeafNode, context: BuildContext) -> None:
         "the leaf option frozen": bool(node.frozen),
         "the leaf option freeze": bool(node.freeze),
         "domain.check_stages of an explicit method": (
-            bool(node.domain.nonnegative) and node.domain.check_stages
+            bool(node.domain.nonnegative) and node.domain.check_stages and family == "explicit_rk"
         ),
         "clipping to the domain at a fixed step": (
             bool(node.domain.nonnegative)

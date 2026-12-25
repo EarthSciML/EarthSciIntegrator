@@ -950,7 +950,23 @@ _NOT_SUPPORTED: tuple[
     (EveryNode, "the every node", lambda node, _: True),
     (SolveNode, "the solve node", lambda node, _: True),
     (SplitExplicitNode, "the split_explicit node", lambda node, _: True),
-    (LeafNode, "alg {0.alg!r}", lambda leaf, _: tableau(leaf.alg).family != "explicit_rk"),
+    (
+        LeafNode,
+        "alg {0.alg!r}",
+        lambda leaf, _: tableau(leaf.alg).family not in ("explicit_rk", "rosenbrock"),
+    ),
+    (
+        LeafNode,
+        "jacobian {0.jacobian!r}",
+        lambda leaf, _: leaf.linsolve is not None and leaf.jacobian != "symbolic",
+    ),
+    (
+        LeafNode,
+        "linsolve {0.linsolve.kind!r}",
+        lambda leaf, _: (
+            leaf.linsolve is not None and leaf.linsolve.kind not in ("dense_lu", "block_lu")
+        ),
+    ),
     (
         LeafNode,
         "dt_scope {0.control.dt_scope!r} of a leaf that chooses its own steps",
@@ -961,7 +977,11 @@ _NOT_SUPPORTED: tuple[
     (
         LeafNode,
         "domain.check_stages of an explicit method",
-        lambda leaf, _: bool(leaf.domain.nonnegative) and leaf.domain.check_stages,
+        lambda leaf, _: (
+            bool(leaf.domain.nonnegative)
+            and leaf.domain.check_stages
+            and tableau(leaf.alg).family == "explicit_rk"
+        ),
     ),
     (
         LeafNode,

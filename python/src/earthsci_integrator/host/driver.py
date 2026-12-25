@@ -9,7 +9,13 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from ..clock import RunClock, build_clock, fixed_step_rhs_calls, segment_inputs
+from ..clock import (
+    RunClock,
+    build_clock,
+    fixed_step_factorizations,
+    fixed_step_rhs_calls,
+    segment_inputs,
+)
 from ..errors import ConfigError, UnsupportedError
 from ..numerics import require_64_bit
 from ..plan import LoadedPlan
@@ -86,6 +92,9 @@ def run(
     status = jax.device_get(carry.status)
     failure = None if status.code == ReturnCode.Success else describe_failure(status, context)
     reached = trajectory.states.shape[0]
+    # The host counts the steps from tables, and the program the steps it chooses.
+    factored = fixed_step_factorizations(clock, context, done)
+    work = carry.counts.work
     tables = sum(leaf.within(0, done)[1].stop for leaf in clock.leaves)
     return ForwardRun(
         times=np.concatenate([[spec.tspan[0]], spec.output_times[:reached]]),
@@ -96,7 +105,9 @@ def run(
         final_state=trajectory.checkpoints[-1].u,
         accepted=int(tables + np.sum(carry.counts.accepted)),
         rejected=int(np.sum(carry.counts.rejected)),
-        rhs_calls=int(fixed_step_rhs_calls(clock, context, done) + np.sum(carry.counts.work.rhs)),
+        rhs_calls=int(fixed_step_rhs_calls(clock, context, done) + np.sum(work.rhs)),
+        jacobians=int(factored + np.sum(work.jacobians)),
+        factorizations=int(factored + np.sum(work.factorizations)),
         tape=(make_tape(clock, context, done, trajectory.steps) if spec.options.history else None),
         checkpoints=trajectory.checkpoints,
         recoveries=(),

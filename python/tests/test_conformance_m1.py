@@ -93,7 +93,7 @@ def test_steps_of_an_order_check():
 
 
 def test_command_line(in_repository, tmp_path, capsys):
-    runs, skipped = "forced_decay.Heun.fixed", "robertson.Rodas4.adaptive"
+    runs, skipped = "forced_decay.Heun.fixed", "advection_reaction.subcycle.fixed"
     arguments = ["--suite", "m1", "--out", str(tmp_path / "out"), "--only", runs, skipped]
 
     assert runner.main(["check", *arguments]) == 1
@@ -103,7 +103,7 @@ def test_command_line(in_repository, tmp_path, capsys):
     output = capsys.readouterr().out
     assert f"RAN      {runs}" in output
     assert f"SKIPPED  {skipped}: " in output
-    assert "alg 'Rodas4'" in output
+    assert "the subcycle node" in output
     assert "1 ran, 1 skipped, 0 failed" in output
 
     assert runner.main(["check", *arguments]) == 0
@@ -133,11 +133,15 @@ def test_a_failed_case_leaves_no_files(in_repository, tmp_path, monkeypatch, cap
 
 
 def test_a_list_that_is_out_of_date():
-    runs, skipped = CASES["forced_decay.Heun.fixed"], CASES["robertson.Rodas4.adaptive"]
+    runs, skipped = (
+        CASES[name] for name in ("forced_decay.Heun.fixed", "advection_reaction.subcycle.fixed")
+    )
     assert runner.expectation_error(runs, EXPECTED) is None
     assert "not in the list" in runner.expectation_error(runs, {})
     assert "runs, but" in runner.expectation_error(runs, {runs.id: "the solve node"})
-    assert "is skipped for alg 'Rodas4'" in runner.expectation_error(skipped, {skipped.id: None})
+    assert "is skipped for the subcycle node" in runner.expectation_error(
+        skipped, {skipped.id: None}
+    )
 
 
 def test_unknown_case_and_no_checkout(in_repository, tmp_path, monkeypatch):

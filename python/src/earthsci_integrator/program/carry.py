@@ -12,11 +12,11 @@ import jax.numpy as jnp
 import numpy as np
 
 from ..kernels.controllers import Controller, ControllerState
+from ..kernels.linearized import Work
 from ..operators.interface import Forcing
 from ..schedule import StepOptions, walk
 from ..tableau import tableau
 from .context import BuildContext
-from .method import Work
 from .records import Records, empty_records
 from .status import Status, no_fault
 
@@ -106,8 +106,6 @@ class StepTable(NamedTuple):
     h: jax.Array
     """f64[R]: its size. A size of 0 marks a stop step that the leaf must accept without
     computing it, leaving the state unchanged (spec/methods.md §10)."""
-    stage_t: jax.Array
-    """f64[R, stages]: the time of each stage."""
     sample: jax.Array
     """int32[R]: the slot of `Records.samples` for the state after this step, or -1."""
 
