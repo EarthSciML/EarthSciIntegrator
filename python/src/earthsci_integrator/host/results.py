@@ -5,7 +5,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from os import PathLike
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 import numpy as np
 
@@ -39,6 +39,22 @@ class Recovery:
     t: float
     iterations: int
     actions: tuple[str, ...]
+
+
+class SolveCounts(NamedTuple):
+    """The work of all `solve` nodes, by the rules of spec/methods.md §15.10.
+
+    An evaluation counts once, whether for the whole domain or for the blocks that need it.
+    """
+
+    attempts: int = 0
+    iterations: int = 0
+    """Those of all attempts, the failed ones included."""
+    residuals: int = 0
+    observeds: int = 0
+    """Evaluations of the documents that give the observeds a solve reads."""
+    jacobians: int = 0
+    factorizations: int = 0
 
 
 @dataclass(frozen=True, kw_only=True, eq=False)
@@ -98,9 +114,11 @@ class ForwardRun:
     checkpoints: Sequence[Checkpoint]
     """The first and last macro-step boundary, or all of them with `history`."""
     recoveries: tuple[Recovery, ...]
+    """The solves that recovered, in execution order. A replay solves nothing and has none."""
     integral: float | None
     """The functional over `time` from the start of the run to `final_time`, if the run
     configuration's `adjoint` has one."""
+    solves: SolveCounts
     compilations: int
     """The segment programs compiled. More than one means a record buffer had to grow."""
 
