@@ -56,18 +56,20 @@ class Suite:
             if suite.cases.is_file():
                 return suite
         raise ConfigError(
-            f"no tests/conformance/{name}/cases.json here or in a parent directory: "
+            f"no conformance suite {name} here or in a parent directory: "
             "run the conformance suite inside a checkout of the repository"
         )
 
     @property
     def cases(self) -> Path:
-        return self.repository / "tests" / "conformance" / self.name / "cases.json"
+        """The file of the suite's cases. Suite `output` has one, the run configuration itself."""
+        name = "zarr.run.json" if self.name == "output" else "cases.json"
+        return self.repository / "tests" / "conformance" / self.name / name
 
     @property
     def references(self) -> Path:
         """The directory of the checked-in reference results."""
-        return self.cases.parent / "reference"
+        return self.cases.parent / ("" if self.name == "output" else "reference")
 
     @property
     def result_schema(self) -> Path:
@@ -120,8 +122,10 @@ class Plans:
 
 
 def load_cases(path: str | PathLike[str]) -> tuple[Case, ...]:
-    """Return the cases of a cases.json, in its order."""
+    """Return the cases of a cases.json, in its order, or the case of suite `output`."""
     document = json.loads(Path(path).read_text(encoding="utf-8"))
+    if "cases" not in document:
+        return (_output_case(document, Path(path).parent),)
     return tuple(
         Case(
             id=raw["id"],
@@ -132,6 +136,21 @@ def load_cases(path: str | PathLike[str]) -> tuple[Case, ...]:
             layout=tuple(raw["layout"]) if "layout" in raw else None,
         )
         for raw in document["cases"]
+    )
+
+
+def _output_case(run_config: Mapping[str, Any], directory: Path) -> Case:
+    """Return the case of a run configuration with output streams, whose states they hold."""
+    model = json.loads((directory / run_config["model"]).read_text(encoding="utf-8"))
+    span = model["solver"]["time_span"]
+    sinks = run_config["output"]["sinks"]
+    return Case(
+        id="output.zarr",
+        run_config=run_config,
+        tspan=(float(span["start"]), float(span["end"])),
+        saveat=None,
+        checks=({"check": "output_streams"},),
+        layout=tuple(name for sink in sinks for name in sink["variables"]),
     )
 
 
