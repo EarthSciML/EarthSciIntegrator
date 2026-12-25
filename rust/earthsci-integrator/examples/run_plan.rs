@@ -44,7 +44,9 @@
 //! A lifted plan (its entry `lifts`, spec/plan.md §7.8) is run for every cell
 //! of the lift. A variable is then the whole field, column-major over the lift
 //! axes followed by the variable's own, on standard output and in the `json`
-//! file. `--history` and `--serve` do not take one.
+//! file. With `--serve` a request is `{"cells": [{name: value, ...}, ...],
+//! "json": <file>}`, the values of every cell, the first lift axis fastest.
+//! `--history` does not take one.
 //!
 //! `--serve` loads the plan once and runs it once per line of standard
 //! input (D218), each line a JSON object `{"values": {name: value, ...},
@@ -65,7 +67,7 @@
 //! `recover` ladder (spec/methods.md §15.7) is reported on standard error.
 
 use earthsci_integrator::forcing::DataOptions;
-use earthsci_integrator::lifted::{is_lifted, load_lifted_plan, LiftedSpec};
+use earthsci_integrator::lifted::{is_lifted, load_lifted_plan_with_array_inputs, LiftedSpec};
 use earthsci_integrator::planned::{load_plan_with, load_plan_with_array_inputs, LoadedPlan};
 use earthsci_integrator::schedule::RunSpec;
 use earthsci_integrator::serve::Server;
@@ -162,15 +164,21 @@ fn main() {
         }
     };
     if is_lifted(&dir).unwrap_or_else(|e| panic!("load: {e}")) {
-        assert!(
-            !serve && !history,
-            "--serve and --history do not take a lifted plan"
-        );
-        let lp = load_lifted_plan::<f64>(&dir, &data).unwrap_or_else(|e| panic!("load: {e}"));
+        assert!(!history, "--history does not take a lifted plan");
+        let lp = load_lifted_plan_with_array_inputs::<f64>(&dir, &data, &array_parameters)
+            .unwrap_or_else(|e| panic!("load: {e}"));
         report_passes(&lp.cell, &data);
         let tally = lp.cell.passes.clone();
-        let spec = LiftedSpec::new(lp, None).unwrap_or_else(|e| panic!("run spec: {e}"));
+        let mut spec = LiftedSpec::new(lp, None).unwrap_or_else(|e| panic!("run spec: {e}"));
         set_options(&spec.spec);
+        if serve {
+            eprintln!("load {:.2} s", t0.elapsed().as_secs_f64());
+            serve_lifted(&mut spec);
+            if pass_summary {
+                eprint!("{}", tally.summary());
+            }
+            return;
+        }
         let tl = t0.elapsed().as_secs_f64();
         let run = spec.forward().unwrap_or_else(|e| panic!("forward: {e}"));
         let total = t0.elapsed().as_secs_f64();
@@ -180,9 +188,8 @@ fn main() {
             println!("{v} = {:?}", &u[field(v)]);
         }
         if let Some(path) = &json_out {
-            let states = spec.spec.problem.extents.keys();
-            let dofs = states.map(|v| (v.clone(), field(v).collect())).collect();
-            write_json(path, &dofs, &run.outputs).unwrap_or_else(|e| panic!("{e}"));
+            std::fs::write(path, spec.states_json(&run.outputs).to_string())
+                .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
         }
         if pass_summary {
             eprint!("{}", tally.summary());
@@ -301,6 +308,35 @@ fn write_json(
 ) -> Result<(), String> {
     let doc = earthsci_integrator::serve::states_json(dofs, outputs);
     std::fs::write(path, doc.to_string()).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// `--serve` of a lifted plan: one run of every cell per request line.
+fn serve_lifted(spec: &mut LiftedSpec<f64>) {
+    for line in std::io::stdin().lock().lines() {
+        let line = line.unwrap_or_else(|e| panic!("stdin: {e}"));
+        if line.trim().is_empty() {
+            continue;
+        }
+        let mut run = || -> Result<f64, String> {
+            let req: serde_json::Value =
+                serde_json::from_str(&line).map_err(|e| format!("request: {e}"))?;
+            spec.set_all(&req["cells"]).map_err(|e| e.to_string())?;
+            let t = Instant::now();
+            let out = spec.forward().map_err(|e| e.to_string())?;
+            let seconds = t.elapsed().as_secs_f64();
+            eprintln!("run {seconds:.2} s");
+            if let Some(path) = req["json"].as_str() {
+                std::fs::write(path, spec.states_json(&out.outputs).to_string())
+                    .map_err(|e| format!("{path}: {e}"))?;
+            }
+            Ok(seconds)
+        };
+        let answer = match run() {
+            Ok(s) => serde_json::json!({"ok": true, "seconds": s}),
+            Err(e) => serde_json::json!({"ok": false, "error": e}),
+        };
+        println!("{answer}");
+    }
 }
 
 /// `--serve` (D218): one run of the loaded plan per request line.

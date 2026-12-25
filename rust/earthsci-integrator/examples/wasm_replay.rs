@@ -16,6 +16,7 @@
 //! prints a message (a panic's, or a solve's recovery).
 
 use earthsci_integrator::forcing::DataOptions;
+use earthsci_integrator::lifted::{load_lifted_plan_files_with_array_inputs, LiftedSpec};
 use earthsci_integrator::planned::load_plan_files_with_array_inputs_and_options;
 use earthsci_integrator::serve::Server;
 use std::cell::RefCell;
@@ -41,6 +42,9 @@ fn log(msg: &str) {
 struct State {
     files: BTreeMap<String, Vec<u8>>,
     server: Option<Server>,
+    /// A lifted plan (spec/plan.md §7.8), whose requests are `{"cells":
+    /// [{...}, ...]}`, as `run_plan --serve` takes them.
+    lifted: Option<LiftedSpec<f64>>,
     prepared: Option<Prepared>,
     answer: Vec<u8>,
 }
@@ -157,6 +161,18 @@ pub unsafe extern "C" fn esi_load(options: *mut u8, options_len: usize) -> i32 {
             }
         }
         let files = STATE.with(|s| std::mem::take(&mut s.borrow_mut().files));
+        let lifted = files.get("plan.json").is_some_and(|text| {
+            serde_json::from_slice::<serde_json::Value>(text)
+                .is_ok_and(|plan| plan.get("lifts").is_some())
+        });
+        if lifted {
+            let lp = load_lifted_plan_files_with_array_inputs(&files, &data, &names)
+                .map_err(|e| format!("load: {e}"))?;
+            drop(files);
+            let spec = LiftedSpec::new(lp, None).map_err(|e| format!("run spec: {e}"))?;
+            STATE.with(|s| s.borrow_mut().lifted = Some(spec));
+            return Ok(Vec::new());
+        }
         let lp = load_plan_files_with_array_inputs_and_options::<f64, _>(&files, &data, names)
             .map_err(|e| format!("load: {e}"))?;
         drop(files);
@@ -187,6 +203,12 @@ pub unsafe extern "C" fn esi_prepare(request: *mut u8, request_len: usize) -> i3
     let request = unsafe { take(request, request_len) };
     answer(STATE.with(|s| {
         let mut s = s.borrow_mut();
+        if let Some(spec) = &mut s.lifted {
+            let req: serde_json::Value =
+                serde_json::from_slice(&request).map_err(|e| format!("request: {e}"))?;
+            spec.set_all(&req["cells"]).map_err(|e| e.to_string())?;
+            return Ok(Vec::new());
+        }
         let server = s.server.as_ref().ok_or("no plan is loaded")?;
         let req: serde_json::Value =
             serde_json::from_slice(&request).map_err(|e| format!("request: {e}"))?;
@@ -203,6 +225,14 @@ pub unsafe extern "C" fn esi_prepare(request: *mut u8, request_len: usize) -> i3
 #[no_mangle]
 pub extern "C" fn esi_run() -> i32 {
     // Taken out for the run, so that the run can log.
+    if let Some(spec) = STATE.with(|s| s.borrow_mut().lifted.take()) {
+        let result = spec
+            .forward()
+            .map(|out| spec.states_json(&out.outputs).to_string().into_bytes())
+            .map_err(|e| e.to_string());
+        STATE.with(|s| s.borrow_mut().lifted = Some(spec));
+        return answer(result);
+    }
     let run = STATE.with(|s| {
         let mut s = s.borrow_mut();
         let prepared = s.prepared.take()?;

@@ -2,7 +2,9 @@
 //! column planned and run alone with that cell's parameters.
 
 use earthsci_integrator::forcing::DataOptions;
-use earthsci_integrator::lifted::{load_lifted_plan_files, LiftedSpec};
+use earthsci_integrator::lifted::{
+    load_lifted_plan_files, load_lifted_plan_files_with_array_inputs, LiftedSpec,
+};
 use earthsci_integrator::planned::load_plan_files;
 use earthsci_integrator::schedule::RunSpec;
 use earthsci_integrator_planner::astdiff::AstDiffBands;
@@ -219,6 +221,74 @@ fn every_cell_has_the_bits_of_the_column_alone() {
     // The cells took steps of their own.
     assert_eq!(run.accepted, accepted.iter().sum::<u64>());
     assert!(accepted.iter().any(|a| *a != accepted[0]), "{accepted:?}");
+}
+
+/// A caller's values for one cell change that cell only, and every cell has
+/// the bits of the column alone started from the same values.
+#[test]
+fn a_cell_starts_from_the_values_set_for_it() {
+    let options = DataOptions::default();
+    let names = ["Column.profile".to_string()];
+    let files = lifted_files("set");
+    let load =
+        || load_lifted_plan_files_with_array_inputs::<f64>(&files, &options, &names).unwrap();
+    let plain = LiftedSpec::new(load(), Some(&SAVE)).unwrap();
+    let plain = plain.forward().unwrap();
+    let mut spec = LiftedSpec::new(load(), Some(&SAVE)).unwrap();
+    let values = json!({
+        "Column.T": [1.5, 0.75, 1.25], "Column.flux": 0.375, "Column.mix": 0.25,
+        "Column.start": 0.8, "Column.profile": [0.3, 0.1, 0.2]
+    });
+    let set = |spec: &mut LiftedSpec<f64>, v: Value| spec.set(4, v.as_object().unwrap());
+    set(&mut spec, json!({"Column.mix": 7.0})).unwrap();
+    set(&mut spec, values).unwrap();
+    let run = spec.forward().unwrap();
+
+    let mut one = host();
+    let mut alone = column(&[
+        ("T", json!([1.5, 0.75, 1.25])),
+        ("flux", json!(0.375)),
+        ("mix", json!(0.25)),
+        ("start", json!(0.8)),
+        ("profile", json!([0.3, 0.1, 0.2])),
+        ("rate", json!(RATE)),
+    ]);
+    alone["metadata"]["name"] = json!("Alone");
+    let models = one["models"].as_object_mut().unwrap();
+    models.remove("Surface");
+    models["Column"]
+        .as_object_mut()
+        .unwrap()
+        .remove("lift_over");
+    one["coupling"] = json!([]);
+    let lp = load_plan_files::<f64>(&planned("set-alone", &alone, &one, &run_config(false)));
+    let lp = lp.unwrap();
+    let one = RunSpec::with_problem(lp.problem, &lp.run_config, lp.tspan, Some(&SAVE)).unwrap();
+    let want = one.forward(&one.u0(), &one.problem.p).unwrap();
+    let cells = X * Y;
+    for (((_, whole), (_, before)), (_, u)) in
+        run.outputs.iter().zip(&plain.outputs).zip(&want.outputs)
+    {
+        for (i, x) in whole.iter().enumerate() {
+            let alone = if i % cells == 4 {
+                u[i / cells]
+            } else {
+                before[i]
+            };
+            assert_eq!(x.to_bits(), alone.to_bits(), "element {i}");
+        }
+    }
+
+    for (values, message) in [
+        (json!({"Column.nothing": 1.0}), "Column.nothing"),
+        (json!({"Column.T": [1.0]}), "1 values for 3 elements"),
+        (json!({"Column.rate": "fast"}), "Column.rate"),
+    ] {
+        let e = set(&mut spec, values).unwrap_err().to_string();
+        assert!(e.contains(message) && e.contains("x = 2, y = 2"), "{e}");
+    }
+    let e = spec.set_all(&json!([{}])).unwrap_err().to_string();
+    assert!(e.contains("the lift has 6"), "{e}");
 }
 
 /// A lifted plan is not run as one column, and an ordinary one has no lift.

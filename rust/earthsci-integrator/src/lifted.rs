@@ -6,7 +6,7 @@
 //! holds), so a cell has the bits of the plan run for it alone.
 
 use crate::config::{increment_element, increment_range};
-use crate::forcing::DataOptions;
+use crate::forcing::{DataOptions, ForcingTimeline};
 use crate::planned::{InitialStates, LiftedFiles, LoadedPlan};
 use crate::schedule::{check_fixed_parameters, RunSpec};
 use crate::tape::{Checkpoint, Tape};
@@ -15,6 +15,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
+use std::sync::Arc;
 
 /// One lift axis and its extent.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -62,11 +63,23 @@ pub struct LiftedPlan<T: Scalar> {
     pub p: Vec<Vec<f64>>,
     /// Each cell's initial state, in canonical order.
     pub u0: Vec<Vec<f64>>,
+    /// Each cell's supplied values that an `ic` equation reads.
+    ic: Vec<Map<String, Value>>,
 }
 
 /// Loads the lifted plan in the directory `dir`.
 pub fn load_lifted_plan<T: Scalar>(dir: &Path, data: &DataOptions) -> Result<LiftedPlan<T>, Error> {
-    load(LiftedFiles::Dir(dir), data)
+    load(LiftedFiles::Dir(dir), data, &[])
+}
+
+/// [`load_lifted_plan`], each cell with values of its own of the array
+/// parameters `names` too, which [`LiftedSpec::set`] sets.
+pub fn load_lifted_plan_with_array_inputs<T: Scalar>(
+    dir: &Path,
+    data: &DataOptions,
+    names: &[String],
+) -> Result<LiftedPlan<T>, Error> {
+    load(LiftedFiles::Dir(dir), data, names)
 }
 
 /// [`load_lifted_plan`] of a plan held in memory, its files by their paths
@@ -75,7 +88,16 @@ pub fn load_lifted_plan_files<T: Scalar>(
     files: &BTreeMap<String, Vec<u8>>,
     data: &DataOptions,
 ) -> Result<LiftedPlan<T>, Error> {
-    load(LiftedFiles::Memory(files), data)
+    load(LiftedFiles::Memory(files), data, &[])
+}
+
+/// [`load_lifted_plan_with_array_inputs`] of a plan held in memory.
+pub fn load_lifted_plan_files_with_array_inputs<T: Scalar>(
+    files: &BTreeMap<String, Vec<u8>>,
+    data: &DataOptions,
+    names: &[String],
+) -> Result<LiftedPlan<T>, Error> {
+    load(LiftedFiles::Memory(files), data, names)
 }
 
 /// Whether the plan in the directory `dir` is a lifted one.
@@ -99,7 +121,11 @@ impl Values {
     }
 }
 
-fn load<T: Scalar>(files: LiftedFiles<'_>, data: &DataOptions) -> Result<LiftedPlan<T>, Error> {
+fn load<T: Scalar>(
+    files: LiftedFiles<'_>,
+    data: &DataOptions,
+    names: &[String],
+) -> Result<LiftedPlan<T>, Error> {
     let cfg = |m: String| Error::Config(m);
     let plan = files.plan()?;
     let entries: Vec<Lift> = match plan.get("lifts") {
@@ -125,7 +151,9 @@ fn load<T: Scalar>(files: LiftedFiles<'_>, data: &DataOptions) -> Result<LiftedP
     let arrays: Vec<String> = inputs
         .iter()
         .filter(|(_, v)| !v.shape.is_empty())
-        .map(|(name, _)| name.clone())
+        .map(|(name, _)| name)
+        .chain(names)
+        .cloned()
         .collect();
     let cell: LoadedPlan<T> = files.cell(data, &arrays)?;
     if !cell.timeline.refresh_times().is_empty() || plan.get("forcing").is_some() {
@@ -134,13 +162,15 @@ fn load<T: Scalar>(files: LiftedFiles<'_>, data: &DataOptions) -> Result<LiftedP
         ));
     }
     let p = parameters(&cell, &inputs, cells)?;
-    let u0 = initial_states(&cell, &inputs, cells)?;
+    let ic = initial_values(&cell, &inputs, cells);
+    let u0 = initial_states(&cell, &ic)?;
     Ok(LiftedPlan {
         cell,
         axes: lift.axes,
         components: lift.components,
         p,
         u0,
+        ic,
     })
 }
 
@@ -232,56 +262,51 @@ fn parameters<T: Scalar>(
     Ok(out)
 }
 
+/// Every cell's supplied parameters that an `ic` equation reads.
+fn initial_values<T: Scalar>(
+    cell: &LoadedPlan<T>,
+    inputs: &BTreeMap<String, Values>,
+    cells: usize,
+) -> Vec<Map<String, Value>> {
+    let read = |name: &String| {
+        let initial = cell.initial.as_ref();
+        initial.is_some_and(|i| i.ic_reads.contains(name))
+    };
+    let read: Vec<_> = inputs.iter().filter(|(name, _)| read(name)).collect();
+    (0..cells)
+        .map(|c| {
+            read.iter()
+                .map(|(name, v)| {
+                    let x: Vec<f64> = v.at(c, cells).collect();
+                    ((*name).clone(), nested(&x, &v.shape, 0, 1))
+                })
+                .collect()
+        })
+        .collect()
+}
+
 /// Every cell's initial state: the plan's, or where an `ic` equation reads a
 /// supplied parameter the one EarthSciAST gives with the cell's values, built
 /// once for each distinct set of them.
 fn initial_states<T: Scalar>(
     cell: &LoadedPlan<T>,
-    inputs: &BTreeMap<String, Values>,
-    cells: usize,
+    ic: &[Map<String, Value>],
 ) -> Result<Vec<Vec<f64>>, Error> {
-    let own = || Ok(vec![cell.problem.u0.clone(); cells]);
-    let Some(initial) = &cell.initial else {
-        return own();
-    };
-    let read: Vec<(&String, &Values)> = inputs
-        .iter()
-        .filter(|(name, _)| initial.ic_reads.contains(*name))
-        .collect();
-    if read.is_empty() {
-        return own();
-    }
-    let mut built: HashMap<Vec<u64>, Vec<f64>> = HashMap::new();
-    (0..cells)
-        .map(|c| {
-            let key = read
-                .iter()
-                .flat_map(|(_, v)| v.at(c, cells).map(f64::to_bits))
-                .collect();
+    let mut built: HashMap<String, Vec<f64>> = HashMap::new();
+    ic.iter()
+        .map(|values| {
+            let Some(initial) = cell.initial.as_ref().filter(|_| !values.is_empty()) else {
+                return Ok(cell.problem.u0.clone());
+            };
+            let key = Value::Object(values.clone()).to_string();
             if let Some(u) = built.get(&key) {
                 return Ok(u.clone());
             }
-            let u = initial_state(initial, &read, c, cells)?;
+            let u = initial.with_defaults(values)?;
             built.insert(key, u.clone());
             Ok(u)
         })
         .collect()
-}
-
-fn initial_state(
-    initial: &InitialStates,
-    read: &[(&String, &Values)],
-    c: usize,
-    cells: usize,
-) -> Result<Vec<f64>, Error> {
-    let defaults: Map<String, Value> = read
-        .iter()
-        .map(|(name, v)| {
-            let x: Vec<f64> = v.at(c, cells).collect();
-            ((*name).clone(), nested(&x, &v.shape, 0, 1))
-        })
-        .collect();
-    initial.with_defaults(&defaults)
 }
 
 /// Column-major values as a document writes a `default`: nested arrays, the
@@ -295,14 +320,28 @@ fn nested(x: &[f64], shape: &[usize], at: usize, stride: usize) -> Value {
     }
 }
 
+fn scalars<T: Scalar>(x: &[f64]) -> Vec<T> {
+    x.iter().map(|&x| T::from_f64(x)).collect()
+}
+
 /// A run of a lifted plan. Its run-time options (threads, lanes) are those of
 /// [`spec`](Self::spec), one cell's run.
 pub struct LiftedSpec<T: Scalar> {
     pub spec: RunSpec<T>,
     axes: Vec<Axis>,
     components: Vec<String>,
-    p: Vec<Vec<f64>>,
-    u0: Vec<Vec<T>>,
+    cells: Vec<Cell<T>>,
+    initial: Option<InitialStates>,
+    timeline: Arc<ForcingTimeline>,
+}
+
+/// What a cell starts from.
+struct Cell<T> {
+    u0: Vec<T>,
+    p: Vec<f64>,
+    /// The plan's, which [`LiftedSpec::set`] starts from.
+    plan: Arc<(Vec<f64>, Vec<f64>)>,
+    ic: Map<String, Value>,
 }
 
 /// The result of a run of a lifted plan.
@@ -342,28 +381,130 @@ impl<T: Scalar> LiftedSpec<T> {
                 )));
             }
         }
+        let cells = plan
+            .u0
+            .into_iter()
+            .zip(plan.p)
+            .zip(plan.ic)
+            .map(|((u, p), ic)| Cell {
+                u0: scalars(&u),
+                p: p.clone(),
+                plan: Arc::new((u, p)),
+                ic,
+            })
+            .collect();
         let out = LiftedSpec {
             spec,
             axes: plan.axes,
             components: plan.components,
-            u0: plan
-                .u0
-                .iter()
-                .map(|u| u.iter().map(|&x| T::from_f64(x)).collect())
-                .collect(),
-            p: plan.p,
+            cells,
+            initial: cell.initial,
+            timeline: cell.timeline,
         };
-        for (c, (u, p)) in out.u0.iter().zip(&out.p).enumerate() {
-            check_fixed_parameters(&out.spec.problem, p)
-                .and_then(|()| out.spec.check_initial_state(u))
+        for (c, cell) in out.cells.iter().enumerate() {
+            out.check(&cell.u0, &cell.p)
                 .map_err(|e| out.at_cell(c, e))?;
         }
         Ok(out)
     }
 
+    fn check(&self, u: &[T], p: &[f64]) -> Result<(), Error> {
+        check_fixed_parameters(&self.spec.problem, p)?;
+        self.spec.check_initial_state(u)
+    }
+
+    /// [`set`](Self::set) for every cell, from an array with one object of
+    /// values for each.
+    pub fn set_all(&mut self, cells: &Value) -> Result<(), Error> {
+        let cells = cells.as_array().map(Vec::as_slice).unwrap_or_default();
+        if cells.len() != self.cells.len() {
+            return Err(Error::Config(format!(
+                "values for {} cells, and the lift has {}",
+                cells.len(),
+                self.cells.len()
+            )));
+        }
+        for (c, values) in cells.iter().enumerate() {
+            let values = values.as_object().ok_or_else(|| {
+                self.at_cell(c, Error::Config("its values are not an object".into()))
+            })?;
+            self.set(c, values)?;
+        }
+        Ok(())
+    }
+
+    /// Starts the cell `c` (the first lift axis fastest) from the plan with
+    /// `values` as its variables' defaults: states, scalar parameters, and
+    /// the array parameters named at the load, each a number or nested arrays
+    /// with the first index outermost, as a request of [`crate::serve`]
+    /// gives them. Values of an earlier call are not kept.
+    pub fn set(&mut self, c: usize, values: &Map<String, Value>) -> Result<(), Error> {
+        let (u, p) = self.start(c, values).map_err(|e| self.at_cell(c, e))?;
+        let cell = &mut self.cells[c];
+        (cell.u0, cell.p) = (u, p);
+        Ok(())
+    }
+
+    fn start(&self, c: usize, values: &Map<String, Value>) -> Result<(Vec<T>, Vec<f64>), Error> {
+        let cell = &self.cells[c];
+        let problem = &self.spec.problem;
+        let (mut u, mut p) = (*cell.plan).clone();
+        if let Some(initial) = &self.initial {
+            let read = values.iter().filter(|(n, _)| initial.ic_reads.contains(*n));
+            let read: Vec<_> = read.map(|(n, v)| (n.clone(), v.clone())).collect();
+            if !read.is_empty() {
+                let mut defaults = cell.ic.clone();
+                defaults.extend(read);
+                u = initial.with_defaults(&defaults)?;
+            }
+        }
+        for (name, value) in values {
+            let bad = |m: String| Error::Config(format!("{name}: {m}"));
+            let x = crate::serve::flatten(value).map_err(bad)?;
+            let slots = if let Some((start, ext)) = problem.extents.get(name) {
+                &mut u[*start..start + ext.iter().product::<usize>()]
+            } else if let Some(i) = problem.param_names.iter().position(|n| n == name) {
+                &mut p[i..i + 1]
+            } else if let Some(range) = increment_range(&problem.param_names, name, x.len()) {
+                if let Some(why) = self.timeline.fixed(name) {
+                    return Err(bad(format!(
+                        "{why} reads its default when the plan is loaded"
+                    )));
+                }
+                &mut p[range]
+            } else {
+                return Err(bad(format!(
+                    "no state, scalar parameter or array parameter named at the load has this name and {} values",
+                    x.len()
+                )));
+            };
+            if slots.len() != x.len() {
+                return Err(bad(format!(
+                    "{} values for {} elements",
+                    x.len(),
+                    slots.len()
+                )));
+            }
+            slots.copy_from_slice(&x);
+        }
+        let u = scalars(&u);
+        self.check(&u, &p)?;
+        Ok((u, p))
+    }
+
     /// The number of cells of the lift.
     pub fn cells(&self) -> usize {
-        self.p.len()
+        self.cells.len()
+    }
+
+    /// Every state at every output time of a run, each the whole field, in the
+    /// form of [`crate::serve::states_json`].
+    pub fn states_json(&self, outputs: &[(f64, Vec<f64>)]) -> Value {
+        let states = self.spec.problem.extents.keys();
+        let dofs = states
+            .filter_map(|v| Some((v.clone(), self.field(v)?.0.collect())))
+            .collect();
+        crate::serve::states_json(&dofs, outputs)
     }
 
     /// The elements of the state `name` in a run's whole field, and its
@@ -398,17 +539,19 @@ impl<T: Scalar> LiftedSpec<T> {
     /// Runs every cell forward from its initial state.
     pub fn forward(&self) -> Result<LiftedRun<T>, Error> {
         let (spec, cells) = (&self.spec, self.cells());
+        let profiled = crate::profile::run(false);
+        let nodes = || crate::profile::register_nodes(spec.schedule.profile_nodes());
+        let _profile = crate::profile::enter(profiled.as_ref().map(|_| nodes()));
         let t0 = spec.tspan.0;
         let mut now: Vec<Checkpoint<T>> = self
-            .u0
+            .cells
             .iter()
-            .zip(&self.p)
-            .map(|(u, p)| Checkpoint {
+            .map(|cell| Checkpoint {
                 macro_index: 0,
                 t: t0,
-                u: u.clone(),
+                u: cell.u0.clone(),
                 leaves: spec.schedule.initial_persist(),
-                p: p.clone(),
+                p: cell.p.clone(),
                 every: HashMap::new(),
             })
             .collect();
@@ -433,8 +576,8 @@ impl<T: Scalar> LiftedSpec<T> {
                 out.outputs[i].1[d * cells + c] = *x;
             }
         };
-        for (c, u) in self.u0.iter().enumerate() {
-            save(t0, c, u);
+        for (c, cell) in self.cells.iter().enumerate() {
+            save(t0, c, &cell.u0);
         }
         let wanted = |t: f64| spec.output_times.iter().any(|x| x.to_bits() == t.to_bits());
         for (k, ends) in spec.bounds.windows(2).enumerate() {
@@ -454,7 +597,7 @@ impl<T: Scalar> LiftedSpec<T> {
                         None,
                         None,
                         // The cell's own guesses, as in a run of it alone.
-                        Some(&self.u0[c]),
+                        Some(&self.cells[c].u0),
                     )
                     .map_err(|e| self.at_cell(c, e))?;
                 if let Some(p) = step.p {
