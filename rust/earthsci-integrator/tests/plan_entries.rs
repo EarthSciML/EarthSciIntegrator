@@ -99,6 +99,18 @@ fn an_entry_it_does_not_know_is_refused_by_name() {
     assert!(message.contains("9.0.0"), "{message}");
 }
 
+#[test]
+fn a_recorded_lift_is_refused_before_loading_derived_documents() {
+    let path = repo("tests/conformance/plans/valid/recorded-lift.plan.json");
+    let files = BTreeMap::from([("plan.json".into(), std::fs::read(path).unwrap())]);
+    let message = error(&files).unwrap();
+    assert!(
+        message.contains(r#"esm_integrator "0.2.0" is not"#)
+            || message.contains("plan.json: lifts"),
+        "{message}"
+    );
+}
+
 /// Four plans lack local files and one starts before its data. All five
 /// must reach data loading after their entries are checked.
 #[test]

@@ -199,12 +199,11 @@ fn the_written_form_is_the_default() {
 /// cell of the lift, lift axes first, or once.
 #[test]
 fn the_inputs_document_gives_each_cells_parameters() {
-    let p = try_plan(
-        "inputs",
-        &with_surface(host(&XY, true)),
-        &run_config(Some("recorded")),
-    )
-    .unwrap();
+    let mut model = with_surface(host(&XY, true));
+    let vars = &mut model["models"]["Surface"]["variables"];
+    vars["albedo"]["default"] = json!([[0.0, 0.5], [0.125, 0.625], [0.25, 0.75], [0.375, 0.875]]);
+    vars["shade"]["default"] = json!([0.25, 0.5, 0.75]);
+    let p = try_plan("inputs", &model, &run_config(Some("recorded"))).unwrap();
     let json = p.plan_json();
     assert_eq!(
         json["lifts"][0]["inputs"],
@@ -237,7 +236,60 @@ fn the_inputs_document_gives_each_cells_parameters() {
     let values = program
         .eval(&dofs, &vec![0.0; dofs.n], 0.0, &Forcing::empty())
         .unwrap();
-    assert_eq!(values, [[6.0; 8].as_slice(), &[0.75; 3]].concat());
+    assert_eq!(values, [8., 7., 6., 5., 4., 3., 2., 1., 0.25, 0.5, 0.75]);
+
+    model["models"]["Surface"]["variables"]["shade"] = json!({
+        "type":"parameter", "shape":["x","y","lev"],
+        "default": [
+            [[1,11,21],[5,15,25]], [[2,12,22],[6,16,26]],
+            [[3,13,23],[7,17,27]], [[4,14,24],[8,18,28]]
+        ]
+    });
+    let p = try_plan("cell-profile", &model, &run_config(Some("recorded"))).unwrap();
+    assert_eq!(
+        p.plan_json()["lifts"][0]["inputs"]["parameters"]["Column.profile"]["per_cell"],
+        true
+    );
+    let doc: Value =
+        serde_json::from_slice(&p.files().unwrap()["derived/lift.1.inputs.esm"]).unwrap();
+    let dofs = Dofs::from_shapes([
+        ("FrozenEval.frozen_1".to_string(), vec![4, 2]),
+        ("FrozenEval.frozen_2".to_string(), vec![4, 2, 3]),
+    ]);
+    let program = Program::new(&doc, (0.0, 1.0), &dofs).unwrap();
+    let values = program
+        .eval(&dofs, &vec![0.0; dofs.n], 0.0, &Forcing::empty())
+        .unwrap();
+    assert_eq!(
+        values,
+        [
+            8., 7., 6., 5., 4., 3., 2., 1., 1., 2., 3., 4., 5., 6., 7., 8., 11., 12., 13., 14.,
+            15., 16., 17., 18., 21., 22., 23., 24., 25., 26., 27., 28.
+        ]
+    );
+}
+
+#[test]
+fn every_indexed_definition_of_an_input_counts() {
+    let mut model = with_surface(host(&XY, true));
+    let surface = &mut model["models"]["Surface"];
+    surface["variables"]["shade"] = json!({"type":"unknown","shape":["lev"]});
+    surface["variables"]["first"] = json!({"type":"unknown"});
+    surface["equations"].as_array_mut().unwrap().extend([
+        json!({"lhs":"first","rhs":"sun"}),
+        json!({"lhs":op("index",json!(["shade",1])),"rhs":"first"}),
+        json!({"lhs":op("index",json!(["shade",2])),"rhs":2.0}),
+        json!({"lhs":op("index",json!(["shade",3])),"rhs":3.0}),
+    ]);
+    let rc = run_config(Some("recorded"));
+    let p = try_plan("indexed", &model, &rc).unwrap();
+    let doc: Value =
+        serde_json::from_slice(&p.files().unwrap()["derived/lift.1.inputs.esm"]).unwrap();
+    assert!(doc["models"]["Surface"]["variables"]["first"].is_object());
+    model["models"]["Surface"]["equations"][1]["rhs"] = json!("t");
+    let (code, _, message) = refusal("indexed-time", &model, &rc);
+    assert_eq!(code, codes::UNSUPPORTED_LIFT);
+    assert!(message.contains("the time"), "{message}");
 }
 
 /// What a recorded lift does not take yet, each with its place.
