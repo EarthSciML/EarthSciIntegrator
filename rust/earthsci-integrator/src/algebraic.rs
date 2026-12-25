@@ -5214,27 +5214,56 @@ mod relax_cell_tests {
 /// Built once per grouped operator. The reverse Jacobian lookup has the
 /// original operator's length, but only the group's entries are touched.
 pub(crate) struct RestrictionIndex {
-    positions: std::collections::BTreeSet<(usize, usize)>,
-    blocks: std::collections::BTreeSet<(usize, usize)>,
+    positions: HashMap<usize, Vec<usize>>,
+    blocks: Vec<Vec<usize>>,
     elems: Vec<usize>,
     new_of: Vec<Option<usize>>,
 }
 
 impl RestrictionIndex {
     pub(crate) fn new(info: &AlgebraicInfo) -> Self {
+        let mut positions = HashMap::<usize, Vec<usize>>::with_capacity(info.dofs.len());
+        for (i, &d) in info.dofs.iter().enumerate() {
+            positions.entry(d).or_default().push(i);
+        }
+        let mut blocks = Vec::new();
+        if let Some(bs) = &info.blocks {
+            blocks.resize_with(info.dofs.len(), Vec::new);
+            for (k, block) in bs.iter().enumerate() {
+                for &i in block {
+                    if let Some(adjacent) = blocks.get_mut(i) {
+                        adjacent.push(k);
+                    }
+                }
+            }
+        }
         Self {
-            positions: info.dofs.iter().enumerate().map(|(i, &d)| (d, i)).collect(),
-            blocks: info
-                .blocks
-                .iter()
-                .flatten()
-                .enumerate()
-                .flat_map(|(k, b)| b.iter().map(move |&i| (i, k)))
-                .collect(),
+            positions,
+            blocks,
             elems: info.elems(),
             new_of: vec![None; info.dofs.len()],
         }
     }
+}
+
+#[test]
+fn restriction_indexes_sparse_dofs_and_overlapping_blocks() {
+    let info = AlgebraicInfo {
+        dofs: vec![90, 4, 90, 20],
+        names: vec!["x".into(); 4],
+        lower: vec![None; 4],
+        upper: vec![None; 4],
+        blocks: Some(vec![vec![2, 3], vec![1], vec![3, 0]]),
+        ..AlgebraicInfo::concat(&[])
+    };
+    let mut index = RestrictionIndex::new(&info);
+    // Check the lookup structures directly since allocation counts miss tree searches.
+    let positions: &HashMap<_, _> = &index.positions;
+    assert_eq!(positions[&90], [0, 2]);
+    assert_eq!(index.blocks[3], [0, 2]);
+    let group = index.restrict(&info, &[20, 90].into()).unwrap();
+    assert_eq!(group.dofs, [90, 90, 20]);
+    assert_eq!(group.blocks.unwrap(), [vec![1, 2], vec![2, 0]]);
 }
 
 /// An operator's unknowns restricted to a subcycle's group (spec/methods.md
@@ -5258,11 +5287,9 @@ impl RestrictionIndex {
     ) -> Result<AlgebraicInfo, String> {
         let mut pos: Vec<_> = keep
             .iter()
-            .flat_map(|&d| {
-                self.positions
-                    .range((d, 0)..=(d, usize::MAX))
-                    .map(|&(_, i)| i)
-            })
+            .filter_map(|d| self.positions.get(d))
+            .flatten()
+            .copied()
             .collect();
         if pos.is_empty() {
             return Err("the group holds none of its unknowns".into());
@@ -5272,7 +5299,7 @@ impl RestrictionIndex {
         let blocks = if let Some(bs) = &info.blocks {
             let selected: std::collections::BTreeSet<_> = pos
                 .iter()
-                .flat_map(|&i| self.blocks.range((i, 0)..=(i, usize::MAX)).map(|&(_, k)| k))
+                .flat_map(|&i| self.blocks[i].iter().copied())
                 .collect();
             let mut out = Vec::with_capacity(selected.len());
             for &k in &selected {
