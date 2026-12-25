@@ -605,6 +605,7 @@ impl<T: Scalar> LiftedSpec<T> {
                 }
                 let (accepted, rejected) = Tape {
                     records: step.records,
+                    epochs: Vec::new(),
                 }
                 .step_counts();
                 out.accepted += accepted;
