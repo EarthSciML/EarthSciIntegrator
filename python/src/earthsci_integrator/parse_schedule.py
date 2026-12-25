@@ -23,6 +23,8 @@ from .durations import parse_duration
 from .errors import ConfigError, UnsupportedError
 from .numerics import require_64_bit
 from .problem import Problem, RunOptions, RunSpec, StateLayout
+from .program.integrands import UNSUPPORTED as UNSUPPORTED_INTEGRALS
+from .program.integrands import integrates
 from .schedule import (
     Adjoint,
     AlternateMethod,
@@ -990,6 +992,14 @@ _NOT_SUPPORTED: tuple[
         ),
     ),
     (LeafNode, "a precision other than f64", _low_precision),
+    *(
+        (
+            RunConfig,
+            construct,
+            lambda config, _, present=present: integrates(config) and present(config),
+        )
+        for construct, present in UNSUPPORTED_INTEGRALS
+    ),
     (RunConfig, "step.limits", lambda config, _: bool(config.step.limits)),
     (RunConfig, "restart files", lambda config, _: config.restart is not None),
     (RunConfig, "output streams", lambda config, _: bool(config.output and config.output.sinks)),

@@ -133,9 +133,10 @@ def test_the_records_of_the_rejected_attempts():
     problem, node = adaptive(oscillator, dt0=1.5)
     result = solve(problem, node, history=True)
     expected = plain(oscillator, dt0=1.5)
-    _, (record,) = leaf_steps(result)
-    assert record.rejected == expected.rejected == result.rejected > 0
-    assert record.accepted == len(record.steps) == result.accepted
+    _, records = leaf_steps(result)
+    assert sum(record.rejected for record in records) == expected.rejected == result.rejected > 0
+    # Each accepted step of a leaf without a macro step is a macro step.
+    assert [record.accepted for record in records] == [1] * result.accepted
 
 
 # Landing
@@ -644,11 +645,6 @@ def test_what_an_adaptive_leaf_does_not_support():
     checked = replace(node, control=Control(), domain=Domain(nonnegative="all", check_stages=True))
     with pytest.raises(UnsupportedError, match="check_stages"):
         solve(problem, checked)
-    clipped = replace(
-        node, control=Control(), domain=Domain(nonnegative="all", on_violation="clip")
-    )
-    with pytest.raises(UnsupportedError, match="clips"):
-        solve(problem, clipped, history=True)
     with pytest.raises(ConfigError, match="no error estimate"):
         solve(problem, replace(node, alg="SSPRK33", control=Control()))
     several = SequenceNode(id="top", children=(replace(node, control=Control()),))

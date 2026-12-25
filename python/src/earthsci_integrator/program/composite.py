@@ -27,6 +27,7 @@ from . import nodes
 from .bindings import as_index, bind_parameters, increment_positions, state_changes
 from .carry import Carry, Interval, Local, NodeFunction, SegmentInputs, make_interval
 from .context import BuildContext
+from .records import append_mask
 from .status import ReturnCode, first_document_fault
 
 _LARGE_OPERATOR = 2000
@@ -164,6 +165,7 @@ def build_map(node: MapNode, context: BuildContext) -> NodeFunction:
     writes, param_writes = as_index(operator.writes), as_index(operator.param_writes)
     bind = bind_parameters(node, context)
     node_number = context.node_numbers[node.id]
+    decides = list(context.decisions).index(node.id) if node.id in context.decisions else None
 
     def advance(
         carry: Carry, local: Local, interval: Interval, inputs: SegmentInputs
@@ -194,6 +196,10 @@ def build_map(node: MapNode, context: BuildContext) -> NodeFunction:
             p=assign(carry.p, param_writes, result.parameters),
             status=status,
         )
+        if decides is not None:
+            assigned = assigned._replace(
+                records=append_mask(assigned.records, decides, result.mask)
+            )
         return assigned, local
 
     return advance

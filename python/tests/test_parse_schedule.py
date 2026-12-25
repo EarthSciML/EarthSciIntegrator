@@ -935,9 +935,7 @@ def test_the_table_agrees_with_run_on_the_settings(construct, settings):
     assert (error.value.construct, error.value.node) == (construct, None)
     with pytest.raises(UnsupportedError) as error:
         run(replace(spec, config=config))
-    # Without a macro step known beforehand, `run` names the first leaf it cannot time.
-    first = "a leaf whose interval depends on the state" if "step" in settings else construct
-    assert error.value.construct == first
+    assert (error.value.construct, error.value.node) == (construct, None)
     # A node comes before the settings, and the first node before the second.
     schedule = {
         "sequence": [LEAF, {"id": "n", "leaf": "a", "alg": "TRBDF2", "jacobian": "fd"}, SOLVE]
