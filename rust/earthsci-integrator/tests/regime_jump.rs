@@ -12,7 +12,7 @@
 //! holds one test.
 
 use earthsci_integrator::planned::load_plan;
-use earthsci_integrator::schedule::{locate_stats, ForwardRun, RunSpec};
+use earthsci_integrator::schedule::{locate_stats, located_jumps, ForwardRun, RunSpec};
 use earthsci_integrator_planner::astdiff::AstDiffBands;
 use earthsci_integrator_planner::{plan, Options};
 use serde_json::{json, Value};
@@ -48,17 +48,25 @@ fn config(max: f64, reltol: f64) -> Value {
     })
 }
 
+fn fixture(model: &str) -> Value {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/conformance/toys")
+        .join(model);
+    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+}
+
 fn run(test: &str, rc: &Value, model: &str) -> (ForwardRun<f64>, RunSpec<f64>) {
+    run_model(test, rc, &fixture(model))
+}
+
+fn run_model(test: &str, rc: &Value, model: &Value) -> (ForwardRun<f64>, RunSpec<f64>) {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
         .join("regime_jump")
         .join(test);
     let _ = std::fs::remove_dir_all(&dir);
     let src = dir.join("src");
     std::fs::create_dir_all(&src).unwrap();
-    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/conformance/toys")
-        .join(model);
-    std::fs::copy(fixture, src.join("model.esm")).unwrap();
+    std::fs::write(src.join("model.esm"), serde_json::to_vec(model).unwrap()).unwrap();
     std::fs::write(src.join("run.json"), serde_json::to_vec(rc).unwrap()).unwrap();
     let out = dir.join("plan");
     plan(&src.join("run.json"), &Options::default(), &AstDiffBands)
@@ -134,19 +142,63 @@ fn a_map_that_jumps_at_the_switch() {
     }
     assert!(bad.is_empty(), "{}", bad.join("\n"));
 
+    let first_x = first.unwrap();
     let mut rc = config(0.5, 1e-3);
     rc["schedule"]["sequence"][0]["tolerance"]["reuse_jacobian"] = json!(true);
-    let (_, reused_before) = earthsci_integrator::leaf::jacobian_reuse_stats();
+    let (formed_before, reused_before) = earthsci_integrator::leaf::jacobian_reuse_stats();
+    let factored_before = earthsci_integrator_solvers::counters::factorizations();
     let (located_before, _, _) = locate_stats();
     let (out, spec) = run("jacobian_reuse", &rc, "regime_jump.esm");
-    let (_, reused_after) = earthsci_integrator::leaf::jacobian_reuse_stats();
+    let (formed_start, reused_after) = earthsci_integrator::leaf::jacobian_reuse_stats();
+    let factored_start = earthsci_integrator_solvers::counters::factorizations() - factored_before;
+    let formed_start = formed_start - formed_before;
     assert!(reused_after > reused_before, "expected cached Jacobians");
     assert_eq!(locate_stats().0 - located_before, 2);
-    assert_eq!(last(&out, &spec, "Box.x"), first.unwrap());
+    assert_eq!(last(&out, &spec, "Box.x"), first_x);
+    assert_eq!(last(&out, &spec, "Box.z"), [0.0, 0.0]);
+
+    // D273: every step of a trial uses its start's Jacobian, and the second
+    // half of a trial or of a location iterate takes the first half's
+    // factors. The leaf takes one step per run, so a trial factors once for
+    // its whole substep and once for its halves, an iterate once: every
+    // second half takes a factorization and forms none. The leaf's
+    // Jacobian is constant, so only the first half's step size in the
+    // second half's W moves the result.
+    rc["schedule"]["sequence"][0]["tolerance"]["reuse_jacobian"] = json!("trial");
+    let (formed_before, _) = earthsci_integrator::leaf::jacobian_reuse_stats();
+    let factored_before = earthsci_integrator_solvers::counters::factorizations();
+    let (first_before, taken_before, own_before) = earthsci_integrator::leaf::trial_factor_stats();
+    let (located_before, _, iterates_before) = locate_stats();
+    let (out, spec) = run("jacobian_trial", &rc, "regime_jump.esm");
+    let (formed_trial, _) = earthsci_integrator::leaf::jacobian_reuse_stats();
+    let factored_trial = earthsci_integrator_solvers::counters::factorizations() - factored_before;
+    let formed_trial = formed_trial - formed_before;
+    let (first, taken, own) = earthsci_integrator::leaf::trial_factor_stats();
+    let (first, taken, own) = (first - first_before, taken - taken_before, own - own_before);
+    let (located, _, iterates) = locate_stats();
+    assert_eq!(located - located_before, 2);
+    assert!(
+        formed_trial < formed_start && factored_trial < factored_start,
+        "trial: {formed_trial} Jacobians and {factored_trial} factorizations; start point: {formed_start} and {factored_start}"
+    );
+    assert_eq!(
+        (taken, own),
+        (first, 0),
+        "pairs' factors: first runs {first}, taken {taken}, second runs' own {own}"
+    );
+    assert!(
+        first >= iterates - iterates_before,
+        "{first} pairs, {} iterates",
+        iterates - iterates_before
+    );
+    for (a, b) in last(&out, &spec, "Box.x").iter().zip(&first_x) {
+        assert!((a - b).abs() <= 1e-12, "trial: x {a} vs {b}");
+    }
     assert_eq!(last(&out, &spec, "Box.z"), [0.0, 0.0]);
 
     event_error_is_controlled_after_a_cancelling_trial();
     whole_substep_past_the_switch_at_the_pre_switch_check();
+    quarter_probe_keeps_the_trial_jacobian();
 }
 
 /// D223: with Forward Euler, which decays faster than the solution, the
@@ -175,6 +227,66 @@ fn whole_substep_past_the_switch_at_the_pre_switch_check() {
             );
         }
     }
+}
+
+fn quarter_probe_keeps_the_trial_jacobian() {
+    use earthsci_integrator::leaf::{jacobian_reuse_stats, trial_factor_stats};
+    use earthsci_integrator::tape::TapeRecord;
+    use earthsci_integrator_solvers::counters::factorizations;
+
+    let mut model = fixture("regime_jump.esm");
+    let bx = &mut model["models"]["Box"];
+    bx["variables"]["h"] = json!({"type": "parameter", "default": 0.0});
+    // Multiply the decay rate by 1 + h so the coarse probe crosses first
+    // and its Jacobian differs from the one a quarter would form.
+    bx["equations"][2]["rhs"]["expr"]["args"][0] = json!({"op": "-", "args": [-1, "h"]});
+    let mut rc = config(0.5, 1e-3);
+    rc["schedule"]["sequence"][0]["subcycle"]["sequence"][0]["bind_dt"] = json!({"Box.h": "leaf"});
+    rc["schedule"]["sequence"][0]["tolerance"]["reuse_jacobian"] = json!("trial");
+    let (formed, reused) = jacobian_reuse_stats();
+    let (located, _, iterates) = locate_stats();
+    let jumps = located_jumps();
+    let (first, taken, own) = trial_factor_stats();
+    let factored = factorizations();
+    let (out, spec) = run_model("trial_quarter_probe", &rc, &model);
+    let factored = factorizations() - factored;
+    let located = locate_stats().0 - located;
+    let iterates = locate_stats().2 - iterates + located_jumps() - jumps;
+    // One per cell: without the probe the jump rejects trial after trial
+    // and 71 are located.
+    assert_eq!(located, 2);
+    let substeps: usize = out
+        .tape
+        .records
+        .iter()
+        .filter_map(|record| match record {
+            TapeRecord::Subcycle {
+                groups: Some(groups),
+                ..
+            } => Some(groups.iter().sum::<usize>()),
+            _ => None,
+        })
+        .sum();
+    assert_eq!(last(&out, &spec, "Box.z"), [0.0, 0.0]);
+    // Every trial and every location iterate is a pair of halves, whose
+    // second half takes the first's factors. Where the switching function
+    // jumps, the location takes one more pair, just past the switch, to see
+    // the regime there (D228); it is counted as a jump, not an iterate.
+    // Every trial but the one that crosses a located switch also takes the
+    // whole substep. What is left is the two probes' eight quarters: each
+    // factors its own matrix, and each uses the Jacobian its accepted pair
+    // formed.
+    let after = trial_factor_stats();
+    let pairs = after.0 - first;
+    assert_eq!((after.1 - taken, after.2 - own), (pairs, 0));
+    let wholes = pairs - iterates - located;
+    assert_eq!(factored, pairs + wholes + 8);
+    let steps = 2 * pairs + wholes + 8;
+    assert_eq!(
+        jacobian_reuse_stats().1 - reused,
+        steps - substeps as u64 / 2
+    );
+    assert_eq!(2 * (jacobian_reuse_stats().0 - formed), substeps as u64);
 }
 
 fn event_error_is_controlled_after_a_cancelling_trial() {

@@ -15,7 +15,7 @@ use crate::leaf::{
     landing_tol, stop_rule, BindKind, CompactStepData, DomainSpec, DtMode, LeafCall, LeafMethod,
     LeafSpec, StepData,
 };
-use crate::operator::{ColumnVariables, MapOperator, Operator, Structure};
+use crate::operator::{Call, ColumnVariables, MapOperator, Operator, Structure};
 use crate::restart::{RestartFile, RestartFrom, RestartSpec, SinkPosition};
 use crate::tape::{Checkpoint, FileCheckpoints, LeafPersist, Retcode, Tape, TapeRecord};
 use crate::toy::ToyProblem;
@@ -181,9 +181,21 @@ pub struct GroupTolerance {
     /// Which held inputs of each held operator `hold` names and which
     /// located regime each is, found once for all its trials.
     pub(crate) masks: Arc<crate::forcing::HoldMasks>,
-    /// `tolerance.reuse_jacobian` (D219): the child's Rosenbrock leaves
-    /// form their Jacobian once per start point of the trials.
+    /// Whether the child's Rosenbrock leaves reuse Jacobians in grouped trials.
     pub reuse_jacobian: bool,
+    trial_jacobian: bool,
+}
+
+impl GroupTolerance {
+    /// The configured reuse mode (spec/methods.md §18.3).
+    pub fn jacobian_reuse_mode(&self) -> crate::leaf::JacobianReuse {
+        use crate::leaf::JacobianReuse;
+        match (self.reuse_jacobian, self.trial_jacobian) {
+            (false, _) => JacobianReuse::Off,
+            (true, false) => JacobianReuse::Start,
+            (true, true) => JacobianReuse::Trial,
+        }
+    }
 }
 
 /// The Rosenbrock methods whose order holds with any Jacobian
@@ -277,13 +289,14 @@ impl Regime {
 /// [`GroupLocate`] for one running group.
 struct ActiveGroupLocate<'a> {
     locate: &'a GroupLocate,
-    /// Whether a leaf of the running group reads a held input beyond it: it
-    /// then takes the located regimes there too, so the document is
-    /// evaluated over the whole domain (D283).
-    whole: bool,
-    /// The running group's elements of the entries, the only ones a
-    /// [`Regime`] then holds.
+    /// The elements of the regimes that the group's leaves read, whatever
+    /// cells they are at, and of their switching functions: the only ones a
+    /// [`Regime`] holds, and those a crossing is found at (spec/methods.md
+    /// §18.6). `None` for a document that cannot say.
     held: Option<Arc<crate::algebraic::HeldElements>>,
+    /// Whether the document is evaluated at `held`'s cells, and not over
+    /// the whole domain.
+    at_cells: bool,
 }
 
 impl<'a> std::ops::Deref for ActiveGroupLocate<'a> {
@@ -295,24 +308,42 @@ impl<'a> std::ops::Deref for ActiveGroupLocate<'a> {
 }
 
 impl ActiveGroupLocate<'_> {
-    /// Only regimes are pinned for readers. Switching functions stay at the group's cells.
-    fn include_reads(&mut self, name: &str, reads: Option<&[usize]>) {
-        let Some(k) = self.locate.located.iter().position(|n| n == name) else {
-            return;
-        };
-        let Some(held) = &mut self.held else { return };
-        let h = Arc::make_mut(held);
-        let es = &mut h.elements[k];
-        if es.len() == h.sizes[k] {
-            return;
+    /// `locate` for the group that runs in the calling thread's cell scope
+    /// with the leaves `leaves`.
+    fn new<'a, T: Scalar>(
+        locate: &'a GroupLocate,
+        leaves: impl Iterator<Item = &'a LeafSpec<T>>,
+    ) -> ActiveGroupLocate<'a> {
+        use crate::algebraic::RegimeReads;
+        let mut reads = vec![RegimeReads::NotHeld; locate.located.len()];
+        for l in leaves {
+            for (op, calls) in l.ops.iter().chain(&l.frozen).zip(&l.calls) {
+                let known = op.held_reads(calls, &mut |name, es| {
+                    let Some(k) = locate.located.iter().position(|n| n == name) else {
+                        return;
+                    };
+                    match (&mut reads[k], es) {
+                        (RegimeReads::At(to), Some(es)) => to.extend_from_slice(es),
+                        (to @ RegimeReads::NotHeld, Some(es)) => *to = RegimeReads::At(es.to_vec()),
+                        (to, _) => *to = RegimeReads::Every,
+                    }
+                });
+                if !known {
+                    reads.fill(RegimeReads::Every);
+                }
+            }
         }
-        match reads {
-            Some(r) if r.iter().all(|&e| e < h.sizes[k]) => {
-                es.extend_from_slice(r);
+        for es in &mut reads {
+            if let RegimeReads::At(es) = es {
                 es.sort_unstable();
                 es.dedup();
             }
-            _ => *es = (0..h.sizes[k]).collect(),
+        }
+        let (held, at_cells) = locate.doc.regime_elements(&reads, &locate.of).unzip();
+        ActiveGroupLocate {
+            locate,
+            held,
+            at_cells: at_cells.unwrap_or(false),
         }
     }
 
@@ -320,13 +351,14 @@ impl ActiveGroupLocate<'_> {
     fn eval<T: Scalar>(&self, u: &[T], p: &[f64], t: f64) -> Result<Regime, Error> {
         let read = |j: usize| u[j].to_f64();
         if crate::profile::enabled() && crate::planned::in_cell_scope() {
-            let at_cells = self.doc.at_cells();
-            crate::profile::group_sample(
-                crate::profile::Sample::SwitchingValues,
-                self.whole || !at_cells,
-            );
+            crate::profile::group_sample(crate::profile::Sample::SwitchingValues, !self.at_cells);
         }
-        let scope = self.whole.then(crate::planned::whole_domain);
+        let scope = match (&self.held, crate::planned::cell_scope_sets()) {
+            (Some(h), Some(sets)) if self.at_cells => {
+                crate::planned::CellScope::enter(sets, h.cells.clone())
+            }
+            _ => crate::planned::whole_domain(),
+        };
         let values = match &self.held {
             Some(h) => self.doc.values_held(h, &read, None, p, t).map(|v| v.0),
             None => self.doc.values_by(&read, u.len(), p, t),
@@ -349,15 +381,10 @@ impl ActiveGroupLocate<'_> {
         Ok(regime)
     }
 
-    /// Each entry's elements at the running group's cells (spec/methods.md
-    /// §18.5): `None` for all of those held.
+    /// The elements of each entry a crossing is found at: `None` for all of
+    /// those held.
     fn masks(&self) -> Vec<Option<Vec<bool>>> {
-        (0..self.located.len() + self.of.len())
-            .map(|m| match &self.held {
-                Some(h) if h.elements[m].len() < h.sizes[m] => None,
-                _ => self.doc.convergence_elements(m),
-            })
-            .collect()
+        vec![None; self.located.len() + self.of.len()]
     }
 
     /// The located observeds whose values differ between `a` and `b` at the
@@ -535,6 +562,19 @@ fn either(mut a: Vec<bool>, b: &[bool]) -> Vec<bool> {
 pub struct SequenceIncrements {
     capture: Vec<Vec<usize>>,
     read: Vec<Vec<(usize, usize, usize)>>,
+}
+
+/// Trial reuse keeps a scope but never compares evaluation points.
+fn group_varies(
+    mode: crate::leaf::JacobianReuse,
+    point_key: impl FnOnce() -> crate::leaf::GroupVaries,
+) -> Option<Rc<crate::leaf::GroupVaries>> {
+    use crate::leaf::JacobianReuse;
+    match mode {
+        JacobianReuse::Off => None,
+        JacobianReuse::Start => Some(Rc::new(point_key())),
+        JacobianReuse::Trial => Some(Rc::default()),
+    }
 }
 
 /// The parameters the sequences in `node` set to an increment, ascending.
@@ -1047,6 +1087,9 @@ pub struct Schedule<T: Scalar> {
     /// While building a grouped subcycle's child at a group (D196): the
     /// group's DOFs, to which its leaves, solves and maps are restricted.
     restrict: Option<Arc<BTreeSet<usize>>>,
+    /// The parameter names shared by all solves and DAE leaves.
+    pnames: Arc<[String]>,
+    restrictions: BTreeMap<String, crate::algebraic::RestrictionIndex>,
     // Build-time interning of projected patterns across subcycle groups.
     static_patterns: StaticBlockPatterns,
     // Shared scale sources while building the groups.
@@ -1114,6 +1157,8 @@ impl<T: Scalar> Schedule<T> {
             group_nodes: std::sync::atomic::AtomicBool::new(false),
             group_min_lockstep: std::sync::atomic::AtomicUsize::new(DEFAULT_MIN_LOCKSTEP_LANES),
             restrict: None,
+            restrictions: BTreeMap::new(),
+            pnames: Arc::from(pb.param_names.as_slice()),
             static_patterns: BTreeMap::new(),
             scale_inputs: ScaleInputs::default(),
             handed: Default::default(),
@@ -1130,6 +1175,7 @@ impl<T: Scalar> Schedule<T> {
         let root = s.build_node(node, "root", pb, needs, false, &hold_first)?;
         s.root = root;
         s.static_patterns.clear();
+        s.restrictions.clear();
         s.scale_inputs = ScaleInputs::default();
         let mut ids = std::collections::HashSet::new();
         check_ids(&s.root, &mut ids)?;
@@ -1194,6 +1240,7 @@ impl<T: Scalar> Schedule<T> {
                     path == "root",
                     self.restrict.as_deref(),
                     &mut self.static_patterns,
+                    &self.pnames,
                 )?;
                 self.leaves.push(spec);
                 SNode::Leaf {
@@ -1204,7 +1251,7 @@ impl<T: Scalar> Schedule<T> {
             Node::SplitExplicit(se) => {
                 let id = id_or(&se.id);
                 let names = hold_first.get(path).cloned().unwrap_or_default();
-                let spec = build_split(se, &id, pb, needs, &names)?;
+                let spec = build_split(se, &id, pb, needs, &names, &self.pnames)?;
                 self.splits.push(spec);
                 self.split_hold_first.push(names);
                 SNode::SplitExplicit {
@@ -1218,7 +1265,7 @@ impl<T: Scalar> Schedule<T> {
                 let op = pb.operator(name).ok_or_else(|| {
                     Error::Config(format!("solve node {id}: no operator named {name:?}"))
                 })?;
-                let info = pb.algebraic.get(name).cloned().ok_or_else(|| {
+                let info = pb.algebraic.get(name).ok_or_else(|| {
                     Error::Config(format!(
                         "solve node {id}: {name:?} is not an algebraic operator"
                     ))
@@ -1234,9 +1281,13 @@ impl<T: Scalar> Schedule<T> {
                 }
                 // At a group (D196): the group's elements of its unknowns.
                 let info = match &self.restrict {
-                    Some(r) => crate::algebraic::restrict_info(&info, r)
+                    Some(r) => self
+                        .restrictions
+                        .entry(name.to_owned())
+                        .or_insert_with(|| crate::algebraic::RestrictionIndex::new(info))
+                        .restrict(info, r)
                         .map_err(|e| Error::Config(format!("solve node {id}: {e}")))?,
-                    None => info,
+                    None => info.clone(),
                 };
                 let initial = info.dofs.iter().map(|&d| pb.u0[d]).collect();
                 let method = SolveMethod::from_json(&spec["method"], &id)?;
@@ -1286,13 +1337,14 @@ impl<T: Scalar> Schedule<T> {
                         ))
                     })?;
                     let n: usize = ext.iter().product();
-                    last_pass.push((
-                        n,
-                        (0..n)
-                            .map(|e| (e, first + e))
-                            .filter(|(_, j)| self.restrict.as_ref().is_none_or(|r| r.contains(j)))
+                    let targets = match &self.restrict {
+                        Some(r) => r
+                            .range(*first..first + n)
+                            .map(|&j| (j - first, j))
                             .collect(),
-                    ));
+                        None => (0..n).map(|e| (e, first + e)).collect(),
+                    };
+                    last_pass.push((n, targets));
                 }
                 let ops = vec![op];
                 let mut entries = crate::algebraic::SolveEntries::new(ops.len());
@@ -1316,7 +1368,7 @@ impl<T: Scalar> Schedule<T> {
                     id: id.clone(),
                     ops,
                     initial,
-                    pnames: pb.param_names.clone(),
+                    pnames: Arc::clone(&self.pnames),
                     info,
                     method,
                     warm_initial: warm == "initial",
@@ -1610,9 +1662,11 @@ impl<T: Scalar> Schedule<T> {
                         Some(v) => Err(Error::Config(format!("subcycle {id}: tolerance.{k} {v}"))),
                     }
                 };
+                use crate::leaf::JacobianReuse;
                 let reuse_jacobian = match tol.get("reuse_jacobian") {
-                    None => false,
-                    Some(serde_json::Value::Bool(b)) => *b,
+                    None | Some(serde_json::Value::Bool(false)) => JacobianReuse::Off,
+                    Some(serde_json::Value::Bool(true)) => JacobianReuse::Start,
+                    Some(serde_json::Value::String(s)) if s == "trial" => JacobianReuse::Trial,
                     Some(v) => {
                         return Err(Error::Config(format!(
                             "subcycle {id}: tolerance.reuse_jacobian {v}"
@@ -1673,6 +1727,7 @@ impl<T: Scalar> Schedule<T> {
             self.restrict = None;
             let child = built?;
             let leaves: Vec<usize> = (first_leaf..self.leaves.len()).collect();
+            self.share_calls(first_leaf, &sets);
             let mut err: Vec<usize> = leaves
                 .iter()
                 .flat_map(|&k| self.leaves[k].dofs.iter().copied())
@@ -1719,10 +1774,11 @@ impl<T: Scalar> Schedule<T> {
         };
         // D219: a Jacobian reused over a trial's start point keeps the
         // order of a W-method only.
-        if let Some((.., true)) = &reltol {
+        if let Some((.., reuse)) = &reltol {
+            let reused = *reuse != crate::leaf::JacobianReuse::Off;
             for &k in &groups[0].leaves {
                 if let LeafMethod::Ros(m, _) = &self.leaves[k].method {
-                    if !W_METHODS.contains(&m.name.as_str()) {
+                    if reused && !W_METHODS.contains(&m.name.as_str()) {
                         return Err(Error::Config(format!(
                             "subcycle {id}: tolerance.reuse_jacobian needs W-method Rosenbrock leaves ({}); leaf {} uses {}",
                             W_METHODS.join(", "),
@@ -1738,7 +1794,7 @@ impl<T: Scalar> Schedule<T> {
                 _,
                 Vec<String>,
                 Option<GroupLocate>,
-                bool,
+                crate::leaf::JacobianReuse,
             )| {
                 let order = self.child_order(child, &groups[0].child, after, &hold);
                 let hold: Arc<[String]> = Arc::from(hold);
@@ -1748,7 +1804,8 @@ impl<T: Scalar> Schedule<T> {
                     masks: Arc::new(crate::forcing::HoldMasks::new(hold.clone(), located)),
                     hold,
                     locate,
-                    reuse_jacobian,
+                    reuse_jacobian: reuse_jacobian != crate::leaf::JacobianReuse::Off,
+                    trial_jacobian: reuse_jacobian == crate::leaf::JacobianReuse::Trial,
                     order,
                 }
             },
@@ -1789,6 +1846,36 @@ impl<T: Scalar> Schedule<T> {
             return 1;
         }
         l.method.order().max(1)
+    }
+
+    /// Gives every leaf from `first` on, those of one group's child, the
+    /// calls that any of them makes of an operator with held inputs, and
+    /// prepares those for the groups' sets.
+    fn share_calls(&mut self, first: usize, sets: &[String]) {
+        let ops = |l: &LeafSpec<T>| -> Vec<_> { l.ops.iter().chain(&l.frozen).cloned().collect() };
+        let id = |op: &Arc<dyn Operator<T>>| Arc::as_ptr(op).cast::<()>();
+        let mut of: HashMap<*const (), Vec<Call>> = HashMap::new();
+        for l in &self.leaves[first..] {
+            for (op, calls) in ops(l).iter().zip(&l.calls).filter(|(op, _)| op.holds()) {
+                let all = of.entry(id(op)).or_default();
+                all.extend(
+                    calls
+                        .iter()
+                        .filter(|c| !all.contains(c))
+                        .collect::<Vec<_>>(),
+                );
+            }
+        }
+        for l in &mut self.leaves[first..] {
+            for (op, calls) in ops(l).iter().zip(&mut l.calls) {
+                if let Some(all) = of.get(&id(op)) {
+                    calls.clone_from(all);
+                    if !sets.is_empty() {
+                        op.prepare_held(sets, all);
+                    }
+                }
+            }
+        }
     }
 
     /// The DOFs a grouped subcycle's child at a group writes (D208), or
@@ -1967,17 +2054,8 @@ fn variable_dofs<T: Scalar>(pb: &ToyProblem<T>, name: &str) -> Result<Vec<usize>
     Ok(v)
 }
 
-fn build_leaf<T: Scalar>(
-    l: &LeafNode,
-    id: &str,
-    pb: &ToyProblem<T>,
-    needs: Needs,
-) -> Result<LeafSpec<T>, Error> {
-    build_leaf_at(l, id, pb, needs, true, None, &mut BTreeMap::new())
-}
-
-/// [`build_leaf`] restricted, at a subcycle's group (D196), to the DOFs
-/// `restrict`.
+/// Builds a leaf, optionally restricted to a subcycle group's DOFs (D196).
+#[allow(clippy::too_many_arguments)]
 fn build_leaf_at<T: Scalar>(
     l: &LeafNode,
     id: &str,
@@ -1986,6 +2064,7 @@ fn build_leaf_at<T: Scalar>(
     keep_end_value: bool,
     restrict: Option<&BTreeSet<usize>>,
     static_patterns: &mut StaticBlockPatterns,
+    pnames: &Arc<[String]>,
 ) -> Result<LeafSpec<T>, Error> {
     let names = l
         .leaf
@@ -2166,7 +2245,7 @@ fn build_leaf_at<T: Scalar>(
     } else {
         Vec::new()
     };
-    let has_w = !(tab.family == Family::Theta && l.theta == Some(0.0));
+    let has_w = has_w_matrix(tab.family, l.theta);
     let in_w = |k: usize| has_w && imex_implicit.get(k).copied().unwrap_or(true);
     let mut method = match tab.family {
         Family::ExplicitRk => {
@@ -2349,6 +2428,7 @@ fn build_leaf_at<T: Scalar>(
         }
     };
     // Calls the method and its adjoint need (operator-interface.md §3).
+    let mut all_calls = Vec::with_capacity(ops.len());
     for (k, op) in ops.iter().enumerate() {
         // An IMEX Euler leaf's explicit-part operators never enter W.
         let in_w = imex_implicit.get(k).copied().unwrap_or(true);
@@ -2375,6 +2455,7 @@ fn build_leaf_at<T: Scalar>(
                 )));
             }
         }
+        all_calls.push(calls);
     }
 
     // The structure before dense_lu stores it dense: a scoped leaf's cells.
@@ -2521,7 +2602,7 @@ fn build_leaf_at<T: Scalar>(
         };
         Some(DaeSpec {
             initial: info.dofs.iter().map(|&d| pb.u0[d]).collect(),
-            pnames: pb.param_names.clone(),
+            pnames: Arc::clone(pnames),
             mass: dofs.iter().map(|d| zset.contains(d)).collect(),
             ops: alg.iter().filter_map(|n| pb.operator(n)).collect(),
             info,
@@ -2580,6 +2661,8 @@ fn build_leaf_at<T: Scalar>(
             "leaf {id}: frozen operators on a cell or shard scoped leaf are not implemented (D145)"
         )));
     }
+    // A frozen operator adds its right-hand side only.
+    all_calls.extend(frozen.iter().map(|_| vec![Call::Rhs]));
     Ok(LeafSpec {
         id: id.to_string(),
         ops,
@@ -2605,6 +2688,7 @@ fn build_leaf_at<T: Scalar>(
         integrand: None,
         integrand_const: Vec::new(),
         imex_implicit,
+        calls: all_calls,
         work: Default::default(),
         bound_work: Default::default(),
         scope,
@@ -2648,6 +2732,7 @@ fn build_split<T: Scalar>(
     pb: &ToyProblem<T>,
     needs: Needs,
     hold_first: &[String],
+    pnames: &Arc<[String]>,
 ) -> Result<crate::split::SplitSpec<T>, Error> {
     use serde_json::json;
     if needs.adjoint {
@@ -2666,14 +2751,25 @@ fn build_split<T: Scalar>(
             "split_explicit {id}: slow and fast each name at least one operator"
         )));
     }
-    let leaf_node = |v: serde_json::Value| -> Result<LeafNode, Error> {
-        serde_json::from_value(v).map_err(|e| Error::Config(format!("split_explicit {id}: {e}")))
+    let build_leaf = |v: serde_json::Value, leaf_id: &str| {
+        let leaf = serde_json::from_value(v)
+            .map_err(|e| Error::Config(format!("split_explicit {id}: {e}")))?;
+        build_leaf_at(
+            &leaf,
+            leaf_id,
+            pb,
+            needs,
+            true,
+            None,
+            &mut BTreeMap::new(),
+            pnames,
+        )
     };
     let mut slow_v = json!({"leaf": se.slow, "alg": "ForwardEuler", "dt": "step"});
     if let Some(f) = &se.frozen {
         slow_v["frozen"] = f.clone();
     }
-    let slow = build_leaf(&leaf_node(slow_v)?, &format!("{id}.slow"), pb, needs)?;
+    let slow = build_leaf(slow_v, &format!("{id}.slow"))?;
     let theta = 0.5 * (1.0 + se.epssm);
     let mut fast = Vec::new();
     // The θ of each fast operator's step: 0 for a forward step (D185 reads
@@ -2715,7 +2811,7 @@ fn build_split<T: Scalar>(
             fast_theta.push(0.0);
             json!({"leaf": name, "alg": "ForwardEuler", "dt": "step"})
         };
-        let mut leaf = build_leaf(&leaf_node(v)?, &format!("{id}.fast.{name}"), pb, needs)?;
+        let mut leaf = build_leaf(v, &format!("{id}.fast.{name}"))?;
         // D199: a forward substep makes one right-hand-side call. Every
         // substep carries the stage's slow tendency, so no later step could
         // reuse ForwardEuler's first-same-as-last value f(u_{n+1}).
@@ -2757,12 +2853,7 @@ fn build_split<T: Scalar>(
             }
         }
         let v = json!({"leaf": names, "alg": "ForwardEuler", "dt": "step"});
-        Ok(Some(build_leaf(
-            &leaf_node(v)?,
-            &format!("{id}.{part}"),
-            pb,
-            needs,
-        )?))
+        Ok(Some(build_leaf(v, &format!("{id}.{part}"))?))
     };
     let scalar = build_scalar(&se.scalar, "scalar")?;
     let scalar_last = build_scalar(&se.scalar_last, "scalar_last")?;
@@ -2801,12 +2892,7 @@ fn build_split<T: Scalar>(
             )));
         }
         let v = json!({"leaf": se.finish_last, "alg": "ForwardEuler", "dt": "step"});
-        Some(build_leaf(
-            &leaf_node(v)?,
-            &format!("{id}.finish_last"),
-            pb,
-            needs,
-        )?)
+        Some(build_leaf(v, &format!("{id}.finish_last"))?)
     };
     if let Some(fl) = &finish_last {
         if let Some(op) = fl
@@ -2857,7 +2943,7 @@ fn build_split<T: Scalar>(
             )));
         }
         let v = json!({"leaf": se.frozen_first, "alg": "ForwardEuler", "dt": "step"});
-        let leaf = build_leaf(&leaf_node(v)?, &format!("{id}.frozen_first"), pb, needs)?;
+        let leaf = build_leaf(v, &format!("{id}.frozen_first"))?;
         if let Some(op) = leaf
             .ops
             .iter()
@@ -3033,12 +3119,7 @@ fn build_split<T: Scalar>(
         if let Some(bindings) = se.implicit_after_bind_dt.get(name) {
             v["bind_dt"] = json!(bindings);
         }
-        let leaf = build_leaf(
-            &leaf_node(v)?,
-            &format!("{id}.implicit_after.{name}"),
-            pb,
-            needs,
-        )?;
+        let leaf = build_leaf(v, &format!("{id}.implicit_after.{name}"))?;
         implicit_after.push(crate::split::ImplicitAfterSpec {
             after: fi,
             leaf,
@@ -3307,16 +3388,15 @@ pub(crate) fn leaf_structure(model: Structure, dofs: &[usize], n_model: usize) -
     }
 }
 
-/// IMEX Euler's partition (run-config §4.5): per operator of the leaf, in
-/// declared order, whether it is implicit. Entries are operator names;
-/// `explicit` omitted means every term not listed as implicit. Every term
-/// must land in exactly one part. The toy problems' operators carry no
-/// locality, so locality names are not accepted.
-fn imex_partition(
+pub(crate) fn has_w_matrix(family: Family, theta: Option<f64>) -> bool {
+    family != Family::ExplicitRk && !(family == Family::Theta && theta == Some(0.0))
+}
+
+/// Operator lists shared by plan preparation and leaf validation.
+pub(crate) fn imex_parts(
     v: Option<&serde_json::Value>,
-    names: &[String],
     id: &str,
-) -> Result<Vec<bool>, Error> {
+) -> Result<(Vec<String>, Option<Vec<String>>), Error> {
     use serde_json::Value;
     let Some(Value::Object(m)) = v else {
         return Err(Error::Config(format!(
@@ -3354,6 +3434,20 @@ fn imex_partition(
         ))
     })?;
     let explicit = list("explicit")?;
+    Ok((implicit, explicit))
+}
+
+/// IMEX Euler's partition (run-config §4.5): per operator of the leaf, in
+/// declared order, whether it is implicit. Entries are operator names;
+/// `explicit` omitted means every term not listed as implicit. Every term
+/// must land in exactly one part. The toy problems' operators carry no
+/// locality, so locality names are not accepted.
+fn imex_partition(
+    v: Option<&serde_json::Value>,
+    names: &[String],
+    id: &str,
+) -> Result<Vec<bool>, Error> {
+    let (implicit, explicit) = imex_parts(v, id)?;
     for nm in implicit.iter().chain(explicit.iter().flatten()) {
         if !names.contains(nm) {
             return Err(Error::Config(format!(
@@ -4595,32 +4689,8 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         let expo = 1.0 / (f64::from(tol.order) + 1.0);
         let loc = tol.locate.as_ref().map(|l| {
             let leaves = gr.leaves.iter().map(|&k| &self.sched.leaves[k]);
-            let ops = leaves.flat_map(|l| l.ops.iter().chain(&l.frozen));
-            let mut active = ActiveGroupLocate {
-                locate: l,
-                whole: false,
-                held: l.doc.switching_elements(),
-            };
-            let own = active.held.clone();
-            for op in ops.filter(|o| !o.held_in_group()) {
-                active.whole = true;
-                if !op.visit_held_reads(&mut |name, reads| active.include_reads(name, reads)) {
-                    active.held = None;
-                    break;
-                }
-            }
-            let mut masks = active.masks();
-            // Pin neighboring reads too, but only the group's own elements
-            // participate in crossing detection (D212).
-            if let (Some(h), Some(own)) = (&active.held, own) {
-                for (m, es) in h.elements.iter().enumerate() {
-                    let local = &own.elements[m];
-                    if es.len() != local.len() {
-                        masks[m] =
-                            Some(es.iter().map(|e| local.binary_search(e).is_ok()).collect());
-                    }
-                }
-            }
+            let active = ActiveGroupLocate::new(l, leaves);
+            let masks = active.masks();
             (active, masks)
         });
         let (loc, masks) = loc.unzip();
@@ -4645,19 +4715,18 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         let own = |u: &[T]| -> Vec<T> { writes.iter().map(|&j| u[j]).collect() };
         // D289: what a kept Jacobian's key holds of the state and the
         // parameters. A child that may write anywhere may change them all.
-        let varies = tol.reuse_jacobian.then(|| {
-            Rc::new(crate::leaf::GroupVaries {
-                state: writes.to_vec(),
-                params: match gr.writes {
-                    Some(_) => increment_params(&gr.child),
-                    None => (0..self.p.len()).collect(),
-                },
-            })
+        let reuse_mode = tol.jacobian_reuse_mode();
+        let varies = group_varies(reuse_mode, || crate::leaf::GroupVaries {
+            state: writes.to_vec(),
+            params: match gr.writes {
+                Some(_) => increment_params(&gr.child),
+                None => (0..self.p.len()).collect(),
+            },
         });
         let keep_jacobians = |a: f64| {
             varies
                 .clone()
-                .map(|v| crate::leaf::JacReuseScope::enter::<T>(a, v))
+                .map(|v| crate::leaf::JacReuseScope::enter::<T>(a, reuse_mode, v))
         };
         let mut a = t0;
         let mut progress = crate::profile::GroupProgress::new(g);
@@ -4673,7 +4742,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
             self.check_stop()?;
             // Keep this start's Jacobians through retries and the locator,
             // then discard them when an accepted pair moves the start.
-            let _reuse = keep_jacobians(a);
+            let reuse = keep_jacobians(a);
             let (history, r0, r1, regime) = match carried.take() {
                 Some((history, r0, r1, regime)) => (history, r0, r1, Some(regime)),
                 None => {
@@ -4814,9 +4883,12 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 } else {
                     (None, None)
                 };
-                // Two over [a, m] and [m, b].
+                // Two over [a, m] and [m, b]. D273: the second's steps take
+                // the first's factors.
                 put_own(u, writes, &y);
+                let role = reuse.as_ref().and_then(|r| r.first_run::<T>());
                 tr!(self.rest(&gr.child, after, &mut history.clone(), u, a, m));
+                drop(role);
                 let rm = self.tape_out.len();
                 let mut hm = tr!(self.lead(&gr.child, after, u, m));
                 // D215: a trial tested for crossing is tested at its
@@ -4828,7 +4900,9 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 // The midpoint's leading records belong to the second half.
                 let rm1 = self.tape_out.len();
                 self.stamp_solves(rm..rm1, b - m);
+                let role = reuse.as_ref().and_then(|r| r.second_run::<T>());
                 tr!(self.rest(&gr.child, after, &mut hm, u, m, b));
+                drop(role);
                 let y2 = own(u);
                 drop(trial);
                 let mut e = trial_error(y1.as_deref(), &y2);
@@ -4849,7 +4923,11 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                             .is_ok_and(|rb| l.changed(&masks, ra, &rb).iter().any(|&c| c))
                         {
                             let counts = (self.rhs_calls, self.integral, self.stop_states.len());
-                            let _reuse = keep_jacobians(a);
+                            // D219 uses a separate point cache for the probe.
+                            // D273 keeps the trial's matrix, with no pair role.
+                            let _reuse = (reuse_mode == crate::leaf::JacobianReuse::Start)
+                                .then(|| keep_jacobians(a))
+                                .flatten();
                             let quarters = self.probe_quarters(
                                 &gr.child,
                                 after,
@@ -4935,6 +5013,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                                 &history,
                                 a,
                                 b,
+                                reuse.as_ref(),
                                 &|| hold_scope(),
                                 &restore,
                                 mark,
@@ -5088,6 +5167,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         history: &[Vec<f64>],
         a: f64,
         b: f64,
+        reuse: Option<&crate::leaf::JacReuseScope>,
         scope: &dyn Fn() -> Option<TrialHoldScope>,
         restore: &dyn Fn(&mut Self, usize),
         mark: usize,
@@ -5109,10 +5189,14 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
             let (bx, mx) = (a + x, a + x / 2.0);
             let trial = scope();
             put_own(u, writes, y);
+            let role = reuse.and_then(|r| r.first_run::<T>());
             self.rest(&gr.child, after, &mut history.to_vec(), u, a, mx)?;
+            drop(role);
             let mut hm = self.lead(&gr.child, after, u, mx)?;
             let rmx = l.eval(u, &self.p, mx)?;
+            let role = reuse.and_then(|r| r.second_run::<T>());
             self.rest(&gr.child, after, &mut hm, u, mx, bx)?;
+            drop(role);
             drop(trial);
             self.lead(&gr.child, after, u, bx)?;
             let r = l.eval(u, &self.p, bx)?;
@@ -5154,9 +5238,13 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 let (bx, mx) = (a + x, a + x / 2.0);
                 let trial = scope();
                 put_own(u, writes, y);
+                let role = reuse.and_then(|r| r.first_run::<T>());
                 self.rest(&gr.child, after, &mut history.to_vec(), u, a, mx)?;
+                drop(role);
                 let mut hm = self.lead(&gr.child, after, u, mx)?;
+                let role = reuse.and_then(|r| r.second_run::<T>());
                 self.rest(&gr.child, after, &mut hm, u, mx, bx)?;
+                drop(role);
                 drop(trial);
                 self.lead(&gr.child, after, u, bx)?;
                 let r = l.eval(u, &self.p, bx)?;
@@ -8226,8 +8314,8 @@ mod tests {
         });
         let active = ActiveGroupLocate {
             locate: &locate,
-            whole: false,
             held: Some(held.clone()),
+            at_cells: true,
         };
         let regime = |on, sign| Regime {
             values: vec![on, vec![sign; 3]],
@@ -8246,6 +8334,15 @@ mod tests {
             active.monitors(&masks, &changed, &post, &end),
             [(1, 0, 1.), (1, 2, 1.)]
         );
+    }
+
+    #[test]
+    fn trial_reuse_skips_point_key_construction() {
+        let varies = group_varies(crate::leaf::JacobianReuse::Trial, || {
+            panic!("trial reuse should not build a point key")
+        })
+        .unwrap();
+        assert!(varies.state.is_empty() && varies.params.is_empty());
     }
 
     #[test]

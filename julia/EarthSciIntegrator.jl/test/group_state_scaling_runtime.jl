@@ -3,6 +3,8 @@
 # allocates does not grow with the number of cells. When each invocation
 # copied the whole model state, it grew linearly with the cells, and a
 # step's cost with their square.
+# Cell counts change array lengths, so warming the smaller run also
+# compiles the history-recording path for the larger run.
 
 using EarthSciIntegrator
 using Test
@@ -31,8 +33,8 @@ function _gss_plan(n)
 end
 
 """Bytes a forward run allocates per invocation of the subcycle's solve and leaf, and the number of invocations."""
-function _gss_bytes_per_invocation(out)
-    GSS.forward!(first(GSS.build_plan_run(out)))   # compiles
+function _gss_bytes_per_invocation(out; warmup)
+    warmup && GSS.forward!(first(GSS.build_plan_run(out)); history = true)
     run, _ = GSS.build_plan_run(out)
     bytes = @allocated GSS.forward!(run; history = true)
     @test run.retcode == "Success"
@@ -46,8 +48,8 @@ end
     isdefined(GSS, :GROUP_WRITE_CHECK) && (GSS.GROUP_WRITE_CHECK[] = false)
     try
         n = 256
-        small, k1 = _gss_bytes_per_invocation(_gss_plan(n))
-        large, k4 = _gss_bytes_per_invocation(_gss_plan(4n))
+        small, k1 = _gss_bytes_per_invocation(_gss_plan(n); warmup = true)
+        large, k4 = _gss_bytes_per_invocation(_gss_plan(4n); warmup = false)
         # Four times the groups, so four times the invocations.
         @test k4 == 4 * k1
         # A copy of the model state per invocation would make `large` about
@@ -152,7 +154,7 @@ function _gss_first_held_samples(h, u, p, scopes)
 end
 
 """toy_regime_switch's `hold` case: bytes per first sample and substep, and the substep count."""
-function _gss_held_bytes_per_trial(n, reads)
+function _gss_held_bytes_per_trial(n, reads; warmup)
     fix = joinpath(PFIX, "toy_regime_switch")
     config = JSON.parsefile(joinpath(fix, "hold.run.json"))
     model = JSON.parsefile(joinpath(fix, config["model"]))
@@ -218,7 +220,7 @@ function _gss_held_bytes_per_trial(n, reads)
     out = joinpath(dir, "plan")
     mkpath(out)
     GSS.write_plan(GSS.plan(joinpath(dir, "run.json")), out)
-    GSS.forward!(first(GSS.build_plan_run(out)))   # compiles
+    warmup && GSS.forward!(first(GSS.build_plan_run(out)); history = true)
     run, pp = GSS.build_plan_run(out)
     h = only(GSS.values_of_held(pp.prob)).held
     @test h.names == ["Box.on"]
@@ -257,13 +259,13 @@ end
     check = GSS.GROUP_WRITE_CHECK[]
     GSS.GROUP_WRITE_CHECK[] = false
     try
-        n = 256
+        n = 128
         for reads in (:local, :fixed, :mixed, :operator, :mixed_jacobian, :mixed_operator, :singleton_jacobian)
             @testset "$reads held reads" begin
-                first_small, small, k1 = _gss_held_bytes_per_trial(n, reads)
-                first_large, large, k4 = _gss_held_bytes_per_trial(4n, reads)
+                first_small, small, k1 = _gss_held_bytes_per_trial(n, reads; warmup = true)
+                first_large, large, k4 = _gss_held_bytes_per_trial(4n, reads; warmup = false)
                 @test k4 == 4 * k1
-                # A field-sized Bool mask would add 768 bytes to each first sample.
+                # A field-sized Bool mask would add 384 bytes to each first sample.
                 @test first_large <= first_small + 256
                 @test large <= 1.05 * small
             end
