@@ -11,11 +11,14 @@ the time `t` in seconds and the forcing buffers.
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
+from functools import cached_property
 from typing import Literal, NamedTuple, Protocol
 
 import jax
 import jax.numpy as jnp
 import numpy as np
+
+from ..errors import ConfigError
 
 type Forcing = tuple[jax.Array, ...]
 """One binary64 buffer per data-fed parameter and then one per kept observed, both in the
@@ -106,6 +109,20 @@ class DenseLayout:
         return (self.positions.size, self.positions.size)
 
 
+def _divided(
+    rows: np.ndarray, columns: np.ndarray, cells: int
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return the row, the column and the cell of entries between unknowns `i * cells + c`."""
+    (row, cell), (column, other) = np.divmod(rows, cells), np.divmod(columns, cells)
+    if np.any(cell != other):
+        at = np.flatnonzero(cell != other)[0]
+        raise ConfigError(
+            f"an entry of the Jacobian couples blocks {cell[at]} and {other[at]} of its "
+            f"{cells} independent blocks"
+        )
+    return row, column, cell
+
+
 @dataclass(frozen=True, eq=False)
 class BlockDiagonalLayout:
     """One block of `block_size` by `block_size` for each of `cells` cells.
@@ -122,6 +139,15 @@ class BlockDiagonalLayout:
     @property
     def shape(self) -> tuple[int, int, int]:
         return (self.block_size, self.block_size, self.cells)
+
+    def places(self, rows: np.ndarray, columns: np.ndarray) -> np.ndarray:
+        """Return where the array, when flattened, holds the entries between these states.
+
+        A state is given by its place in `positions`. Raises `ConfigError` for an entry
+        between two cells.
+        """
+        row, column, cell = _divided(rows, columns, self.cells)
+        return (row * self.block_size + column) * self.cells + cell
 
 
 @dataclass(frozen=True, eq=False)
@@ -145,6 +171,151 @@ class SparseBlockLayout:
     @property
     def shape(self) -> tuple[int, int]:
         return (self.rows.size, self.cells)
+
+    def places(self, rows: np.ndarray, columns: np.ndarray) -> np.ndarray:
+        """Return where the array, when flattened, holds the entries between these states.
+
+        A state is given by its place in `positions`. Raises `ConfigError` for an entry
+        between two cells, or one that the array does not have.
+        """
+        row, column, cell = _divided(rows, columns, self.cells)
+        stored = self.rows * self.block_size + self.columns
+        by_entry = np.argsort(stored)
+        found = places_among(row * self.block_size + column, stored[by_entry])
+        if np.any(found == stored.size):
+            raise ConfigError("an entry of the Jacobian is not among those of its blocks")
+        place: np.ndarray = by_entry[found] * self.cells + cell
+        return place
+
+
+@dataclass(frozen=True, eq=False)
+class CellBlockLayout:
+    """The blocks of cells that hold the leaf's states in any order (spec/operator-interface.md
+    §4, `cell_block`).
+
+    Unknown `i * cells + c` of `blocks` is state `order[i * cells + c]` of `positions`.
+    """
+
+    positions: np.ndarray
+    order: np.ndarray
+    blocks: BlockDiagonalLayout | SparseBlockLayout
+    structure: Literal["cell_block"] = field(default="cell_block", init=False)
+
+    @property
+    def cells(self) -> int:
+        return self.blocks.cells
+
+    @property
+    def shape(self) -> tuple[int, ...]:
+        return self.blocks.shape
+
+    @cached_property
+    def _unknown(self) -> np.ndarray:
+        return np.argsort(self.order)
+
+    def places(self, rows: np.ndarray, columns: np.ndarray) -> np.ndarray:
+        """Return where the array, when flattened, holds the entries between these states.
+
+        A state is given by its place in `positions`. Raises `ConfigError` for an entry
+        between two cells.
+        """
+        return self.blocks.places(self._unknown[rows], self._unknown[columns])
+
+
+@dataclass(frozen=True, eq=False)
+class ColumnLayout:
+    """One banded matrix with a dense border for each of `columns` columns of a grid
+    (spec/operator-interface.md §4, `column`).
+
+    Unknown `i * columns + c` is state `order[i * columns + c]` of `positions`, for column c.
+    The first `size` unknowns i of a column are those of its band, and the other `border` are
+    those of its border. The array is indexed (entry, column). The band comes first, row by
+    row, each row from `lower` places before the diagonal to `upper` after it, whether or not
+    the matrix has them. Then come the border's entries, each part row by row: those in the
+    rows of the band, those in the columns of the band, and those in neither.
+    """
+
+    positions: np.ndarray
+    order: np.ndarray
+    columns: int
+    size: int
+    border: int
+    lower: int
+    upper: int
+    structure: Literal["column"] = field(default="column", init=False)
+
+    @property
+    def shape(self) -> tuple[int, int]:
+        size, border = self.size, self.border
+        entries = size * (self.lower + self.upper + 1) + border * (2 * size + border)
+        return entries, self.columns
+
+    @cached_property
+    def _unknown(self) -> np.ndarray:
+        return np.argsort(self.order)
+
+    @property
+    def diagonal(self) -> np.ndarray:
+        """The place among a column's entries of each unknown's own."""
+        every = np.arange(self.size + self.border)
+        return self._entry(every, every)
+
+    def _entry(self, row: np.ndarray, column: np.ndarray) -> np.ndarray:
+        """Return the place among a column's entries of those between its unknowns."""
+        size, border, width = self.size, self.border, self.lower + self.upper + 1
+        in_band = (row < size) & (column < size)
+        place = column - row + self.lower
+        if np.any(in_band & ((place < 0) | (place >= width))):
+            raise ConfigError("an entry of the Jacobian lies outside the band of its column")
+        ends = np.cumsum([size * width, size * border, border * size])
+        entry: np.ndarray = np.select(
+            [in_band, row < size, column < size],
+            [
+                row * width + place,
+                ends[0] + row * border + column - size,
+                ends[1] + (row - size) * size + column,
+            ],
+            ends[2] + (row - size) * border + column - size,
+        )
+        return entry
+
+    def places(self, rows: np.ndarray, columns: np.ndarray) -> np.ndarray:
+        """Return where the array, when flattened, holds the entries between these states.
+
+        A state is given by its place in `positions`. Raises `ConfigError` for an entry
+        between two columns, or outside the band of its own.
+        """
+        row, column, cell = _divided(self._unknown[rows], self._unknown[columns], self.columns)
+        return self._entry(row, column) * self.columns + cell
+
+
+def places_among(states: np.ndarray, positions: np.ndarray) -> np.ndarray:
+    """Return the place of each of `states` in `positions`, which ascends, one past the last if
+    it is not there."""
+    found = np.minimum(np.searchsorted(positions, states), positions.size - 1)
+    return np.where(positions[found] == states, found, positions.size)
+
+
+type LeafLayout = SparseBlockLayout | CellBlockLayout | ColumnLayout
+"""A storage of a leaf's matrix that has no place for some entries."""
+
+
+@dataclass(frozen=True, kw_only=True)
+class Couplings:
+    """What a plan says about the elements that an operator's Jacobian joins (spec/plan.md
+    §5.2 and §5.4). It decides which storage a leaf can have."""
+
+    locality: Literal["pointwise", "column", "stencil", "global"]
+    vertical: tuple[str, ...] = ()
+    """For a column operator, the index sets along a column: its axis and the face sets of it."""
+    other: tuple[str, ...] = ()
+    """The index sets whose elements a column holds together, beside the vertical ones."""
+    cell_axes: tuple[str, ...] | None = None
+    """The index sets that number the cells it does not join. Empty when these are all of its
+    states' index sets, and `None` when the plan has no blocks for it."""
+    elimination: tuple[str, ...] = ()
+    """The states of a block in the order of the plan's elimination, if a cell has one
+    element of each."""
 
 
 class Operator(Protocol):
@@ -179,6 +350,22 @@ class Operator(Protocol):
 
     def ft(self, u: jax.Array, p: jax.Array, t: jax.Array, forcing: Forcing) -> Evaluation:
         """Return the partial time derivative of the tendency of each state in `writes`."""
+
+
+class StructuredOperator(Operator, Protocol):
+    """An operator that knows which elements its Jacobian joins, and can store it as a leaf's."""
+
+    @property
+    def couplings(self) -> Couplings: ...
+
+    @property
+    def entries(self) -> tuple[np.ndarray, np.ndarray]:
+        """The canonical positions of the row and the column of each entry of its Jacobian
+        that may be nonzero. An entry may repeat."""
+
+    def stored_as(self, layout: LeafLayout) -> Operator:
+        """Return the operator whose `jac` returns the leaf's array. It leaves out entries of
+        states that are not in the layout."""
 
 
 class Samples(NamedTuple):

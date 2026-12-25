@@ -106,7 +106,12 @@ def plan_problem(files: "PlanFiles", data: Mapping[str, np.ndarray]) -> Problem:
     handed_documents = [compiled(entry["document"]) for entry in handing]
     first = right_hand_sides[names[0]]
     shapes = _model_shapes(files, names[0], first)
-    layout = StateLayout.of(shapes)
+    layout = StateLayout(
+        tuple(
+            replace(variable, index_sets=first.index_sets.get(variable.name, ()))
+            for variable in StateLayout.of(shapes).variables
+        )
+    )
     u0 = np.concatenate([first.start[variable.name] for variable in layout.variables])
     others = [kept_document] if kept_document is not None else []
     parameters = _parameters(

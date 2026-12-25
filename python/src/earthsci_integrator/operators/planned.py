@@ -18,14 +18,17 @@ from .bands import Band, field_size, read_band
 from .documents import BoundDocument
 from .interface import (
     BlockDiagonalLayout,
+    Couplings,
     DenseLayout,
     Evaluation,
     Forcing,
+    LeafLayout,
     MapEvaluation,
     Samples,
     SparseBlockLayout,
     no_document_fault,
     ok,
+    places_among,
 )
 
 
@@ -147,8 +150,37 @@ class PlannedOperator:
         names = set(self.entry["writes"]) | (columns & self.advanced_with)
         return tuple(variable for variable in self.model.variables if variable.name in names)
 
+    @property
+    def couplings(self) -> Couplings:
+        column, block = self.structure.get("column"), self.structure.get("block")
+        elimination: tuple[str, ...] = ()
+        if block is not None and "cell_axes" not in block:
+            elimination = tuple(block["vars"][number - 1] for number in block["ordering"])
+        return Couplings(
+            locality=self.entry["locality"]["class"],
+            vertical=() if column is None else (column["axis"], *column.get("faces", ())),
+            other=() if column is None else tuple(column.get("other", ())),
+            cell_axes=None if block is None else tuple(block.get("cell_axes", ())),
+            elimination=elimination,
+        )
+
     @cached_property
-    def layout(self) -> DenseLayout | BlockDiagonalLayout | SparseBlockLayout:
+    def entries(self) -> tuple[np.ndarray, np.ndarray]:
+        """The canonical positions of the row and the column of each entry of its Jacobian."""
+        positions = _positions(self._coupled)
+        rows, columns = _joined([places for _, places in self._entries])
+        return positions[rows], positions[columns]
+
+    def stored_as(self, layout: LeafLayout) -> "PlannedOperator":
+        """Return the operator whose Jacobian is stored as a leaf's matrix, without the
+        entries of states that the leaf does not advance."""
+        operator = copy(self)
+        operator.__dict__.pop("_placement", None)
+        operator.__dict__["layout"] = layout
+        return operator
+
+    @cached_property
+    def layout(self) -> DenseLayout | BlockDiagonalLayout | SparseBlockLayout | LeafLayout:
         """Blocks for the cells of a block-diagonal Jacobian, and for the parts of another one
         that its entries do not join, which are its columns if it couples only the vertical."""
         states = self._coupled
@@ -212,15 +244,16 @@ class PlannedOperator:
             start = _field(
                 self.jacobian, sum(has[: number + 1]), field_size(raw, coupled[band.row])
             )
+            elements = band.elements
             if isinstance(layout, DenseLayout):
                 places = rows * size + columns
             else:
-                block = size // layout.cells
-                entry = rows // layout.cells * block + columns // layout.cells
-                if isinstance(layout, SparseBlockLayout):
-                    entry = np.searchsorted(layout.rows * block + layout.columns, entry)
-                places = entry * layout.cells + rows % layout.cells
-            found.append((start + band.elements, places))
+                at = places_among(_positions(self._coupled), layout.positions)
+                rows, columns = at[rows], at[columns]
+                advanced = (rows < size) & (columns < size)
+                elements = elements[advanced]
+                places = layout.places(rows[advanced], columns[advanced])
+            found.append((start + elements, places))
         return Placement.of(found, layout.shape)
 
     @cached_property

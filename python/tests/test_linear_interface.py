@@ -84,14 +84,11 @@ def test_the_solver_of_each_supported_combination(spec, layout, expected):
 @pytest.mark.parametrize(
     ("spec", "layout", "named"),
     [
-        (LinsolveSpec(kind="banded"), OtherLayout("column"), "banded"),
-        (LinsolveSpec(kind="sparse_block_lu", refine=0), BLOCKS, "sparse_block_lu"),
-        (LinsolveSpec(kind="static_block_lu"), BLOCKS, "static_block_lu"),
         (LinsolveSpec(kind="block_tridiagonal"), DENSE, "block_tridiagonal"),
         (LinsolveSpec(kind="gmres"), DENSE, "gmres"),
         (LinsolveSpec(kind="bicgstab"), DENSE, "bicgstab"),
         (LinsolveSpec(kind="matrix_free"), DENSE, "matrix_free"),
-        (LinsolveSpec(kind="block_lu"), OtherLayout("cell_block"), "cell_block"),
+        (LinsolveSpec(kind="block_lu"), OtherLayout("matrix_free"), "matrix_free"),
         (LinsolveSpec(kind="dense_lu"), OtherLayout("column"), "column"),
         (LinsolveSpec(kind="dense_lu"), BLOCKS, "dense_lu.*block_diagonal"),
         (LinsolveSpec(kind="block_lu", refine=2), BLOCKS, "refinement"),
@@ -103,11 +100,12 @@ def test_what_is_not_supported_is_named(spec, layout, named):
     assert raised.value.node == "chemistry"
 
 
-def test_block_lu_needs_blocks():
-    with pytest.raises(ConfigError, match=r"block_lu.*chemistry"):
-        make_solver(LinsolveSpec(kind="block_lu"), DENSE, node="chemistry")
+@pytest.mark.parametrize("kind", ["block_lu", "sparse_block_lu", "static_block_lu", "banded"])
+def test_other_solvers_do_not_take_one_dense_matrix(kind):
+    with pytest.raises(ConfigError, match=rf"{kind}.*chemistry"):
+        make_solver(LinsolveSpec(kind=kind), DENSE, node="chemistry")
 
 
 def test_shifted_names_a_storage_it_does_not_have():
-    with pytest.raises(UnsupportedError, match="cell_block"):
-        shifted(OtherLayout("cell_block"), np.ones(6), 1.0)
+    with pytest.raises(UnsupportedError, match="matrix_free"):
+        shifted(OtherLayout("matrix_free"), np.ones(6), 1.0)
