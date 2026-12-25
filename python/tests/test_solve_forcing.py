@@ -25,6 +25,7 @@ from earthsci_integrator.operators.interface import (
     ok,
 )
 from earthsci_integrator.schedule import (
+    LinsolveSpec,
     MacroStep,
     MapNode,
     Newton,
@@ -327,6 +328,37 @@ def test_a_solve_catches_up_only_if_no_part_of_it_reads_data(reading, step):
         return
     walk = PlainWithData(spec, walk.data, solves={"pair": plain_solve_of("picard", constant)})
     compared(spec, walk)
+
+
+# Linear systems solved by iteration
+
+
+@pytest.mark.parametrize(
+    ("iteration", "linsolve"),
+    [
+        (Newton(), LinsolveSpec(kind="gmres")),
+        (Newton(inexact=True), LinsolveSpec(kind="gmres", precond="none")),
+        (Newton(inexact=True), LinsolveSpec(kind="dense_lu")),
+    ],
+    ids=["gmres", "inexact gmres", "inexact dense_lu"],
+)
+def test_a_solve_by_iteration(iteration, linsolve):
+    """Every solve ends within the residual's tolerance of the root that an exact Newton iteration
+    finds, which the tests above compare with the plain walk. The derivatives here are near one,
+    and 1e-10 leaves room for the errors that the leaves carry on."""
+
+    def schedule(node):
+        method = replace(node.method, iteration=iteration, linsolve=linsolve)
+        return sequence(GROW, replace(node, method=method), DRAIN)
+
+    result = run(fed_spec("newton", schedule, LONG)[0])
+    exact = run(fed_spec("newton", lambda node: sequence(GROW, node, DRAIN), LONG)[0])
+    assert result.succeeded, result.failure
+    np.testing.assert_allclose(result.states, exact.states, rtol=0, atol=1e-10)
+    made, expected = (records_of(each, SolveRecord) for each in (result, exact))
+    assert [record.t for record in made] == [0.0, 0.25, 0.5, 0.75]
+    if not iteration.inexact:
+        assert [x.iterations for x in made] == [x.iterations for x in expected]
 
 
 # Changes and reads that a run cannot have
