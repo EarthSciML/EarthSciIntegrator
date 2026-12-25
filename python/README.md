@@ -8,11 +8,13 @@ the state stays on the device, and Python acts only at outputs, forcing updates 
 [`spec/toy-problems.md`](../spec/toy-problems.md) run under schedules of explicit, Rosenbrock and implicit methods, at
 fixed steps or steps they choose from an error estimate, `split_explicit` and `subcycle` nodes, and maps. So do
 plans of the same constructs, without maps and with data that does not change during the run. Running a plan needs
-the `plan` extra: EarthSciAST, whose `jax` compiler builds the operators from the plan's documents, and EarthSciIO,
-which reads the data. With `RunOptions(history=True)` a run keeps its tape and its checkpoints. `replay` repeats a
+the `plan` extra: EarthSciAST, whose `jax` compiler builds the operators from the plan's documents, EarthSciIO,
+which reads the data and writes the output streams, and MessagePack, for restart files. With `RunOptions(history=True)` a run keeps its tape and its checkpoints. `replay` repeats a
 run from its tape, and `Spans` runs any part of it again from a checkpoint. `gradient` returns the derivative of the
 functional that the run configuration's `adjoint` names, by the discrete adjoint, for schedules of explicit methods,
 `sequence`, `strang` and `subcycle` nodes and maps over the hand-written operators.
+The run of a plan writes the Zarr streams of `output.sinks` and the files of `restart`, and `restart.from` resumes
+it. A restart file is read by the runtime that wrote it, and needs `step.dt`.
 A construct that is not implemented yet raises `UnsupportedError`, which names it.
 
 ## Requirements
@@ -55,6 +57,10 @@ python -m earthsci_integrator.conformance plan --suite m2 --planner $EARTHSCI_PL
 python -m earthsci_integrator.conformance run --suite m2 --plans PLANS --out DIR
 python -m earthsci_integrator.conformance check --suite m2 --plans PLANS --out DIR
 ```
+
+Suite `output` is one plan that writes Zarr streams, in the directory of its plans. The Julia and Rust runtimes
+write the same streams, and each compares its own with `tests/conformance/output/expected.json`. It takes the same
+three commands as `m2`.
 
 `src/earthsci_integrator/data/` holds copies of the method tables and schemas in `spec/`. After changing one
 there, run `tools/sync-package-data.sh` from the repository root.
