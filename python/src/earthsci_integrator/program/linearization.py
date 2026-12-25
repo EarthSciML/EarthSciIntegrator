@@ -5,7 +5,7 @@ matrix is over the leaf's states, in the storage that the leaf's `linsolve` fact
 every operator's Jacobian is added into it.
 """
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any, NamedTuple, cast
 
@@ -21,6 +21,7 @@ from ..kernels.linear import (
     independent_blocks,
     make_solver,
     reduce_blocks,
+    require_supported_solver,
 )
 from ..kernels.linear.krylov import GMRES
 from ..kernels.linearized import Linearized
@@ -40,7 +41,7 @@ from ..operators.interface import (
     no_document_fault,
     places_among,
 )
-from ..schedule import LinsolveSpec, SolveNode, StepOptions
+from ..schedule import LinsolveSpec, PrecisionRoles, SolveNode, StepOptions
 from .bindings import as_index
 from .context import BuildContext
 from .storage import (
@@ -53,6 +54,29 @@ from .storage import (
     stored_entries,
     with_decoupled,
 )
+
+
+def _roles(node: StepOptions, precision: Mapping[str, PrecisionRoles]) -> Iterator[PrecisionRoles]:
+    names = ("default", node.id, *getattr(node, "evaluated", node.operators))
+    return (precision.get(name, PrecisionRoles()) for name in names)
+
+
+UNSUPPORTED_PRECISIONS: tuple[
+    tuple[str, Callable[[StepOptions, Mapping[str, PrecisionRoles]], bool]], ...
+] = (
+    (
+        "a precision other than f64",
+        lambda node, precision: any(
+            replace(roles, factors="f64") != PrecisionRoles() for roles in _roles(node, precision)
+        ),
+    ),
+    (
+        "factors below f64 (low-precision factors, M5)",
+        lambda node, precision: any(roles.factors != "f64" for roles in _roles(node, precision)),
+    ),
+)
+"""The precisions that a leaf cannot have, each with whether a leaf asks for it in the
+`precision` of its run."""
 
 
 class _Entry(NamedTuple):
@@ -185,6 +209,7 @@ def build_linearization(
         raise ConfigError(f"schedule node {node.id!r}: alg {node.alg!r} needs a linsolve")
     if node.jacobian != "symbolic":
         raise UnsupportedError(f"jacobian {node.jacobian!r}", node.id)
+    require_supported_solver(node.linsolve, node.id)
     names = node.operators if operators is None else operators
     chosen = [context.problem.operators[name] for name in names]
     for operator in chosen:

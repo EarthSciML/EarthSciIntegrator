@@ -21,13 +21,13 @@ from referencing import Registry, Resource
 
 from .durations import parse_duration
 from .errors import ConfigError, UnsupportedError
-from .kernels.linear import DIRECT_SOLVERS
+from .kernels.linear import UNSUPPORTED_SOLVERS
 from .numerics import require_64_bit
 from .operators.interface import Operator
 from .problem import Problem, RunOptions, RunSpec, StateLayout
 from .program.integrands import UNSUPPORTED as UNSUPPORTED_INTEGRALS
 from .program.integrands import integrates
-from .program.linearization import automatic_linsolve
+from .program.linearization import UNSUPPORTED_PRECISIONS, automatic_linsolve
 from .program.solve_attempts import UNSUPPORTED_OPTIONS
 from .program.split_rules import check_lists, check_operators
 from .schedule import (
@@ -934,11 +934,10 @@ def _output(raw: Json) -> Output:
 # What this runtime can run
 
 
-def _low_precision(node: LeafNode | SplitExplicitNode, config: RunConfig) -> bool:
-    operators = node.evaluated if isinstance(node, LeafNode) else node.operators
+def _low_precision(node: SplitExplicitNode, config: RunConfig) -> bool:
     return any(
         config.precision.get(name, PrecisionRoles()) != PrecisionRoles()
-        for name in ("default", node.id, *operators)
+        for name in ("default", node.id, *node.operators)
     )
 
 
@@ -973,10 +972,13 @@ _NOT_SUPPORTED: tuple[
         "jacobian {0.jacobian!r}",
         lambda leaf, _: leaf.linsolve is not None and leaf.jacobian != "symbolic",
     ),
-    (
-        LeafNode,
-        "linsolve {0.linsolve.kind!r}",
-        lambda leaf, _: leaf.linsolve is not None and leaf.linsolve.kind not in DIRECT_SOLVERS,
+    *(
+        (
+            LeafNode,
+            construct.replace("{0.", "{0.linsolve."),
+            lambda leaf, _, applies=applies: leaf.linsolve is not None and applies(leaf.linsolve),
+        )
+        for construct, applies in UNSUPPORTED_SOLVERS
     ),
     (
         LeafNode,
@@ -992,7 +994,15 @@ _NOT_SUPPORTED: tuple[
             and tableau(leaf.alg).family != "rosenbrock"
         ),
     ),
-    ((LeafNode, SplitExplicitNode), "a precision other than f64", _low_precision),
+    (SplitExplicitNode, "a precision other than f64", _low_precision),
+    *(
+        (
+            LeafNode,
+            construct,
+            lambda leaf, config, applies=applies: applies(leaf, config.precision),
+        )
+        for construct, applies in UNSUPPORTED_PRECISIONS
+    ),
     *(
         (
             RunConfig,

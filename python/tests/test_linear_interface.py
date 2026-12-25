@@ -91,7 +91,7 @@ def test_the_solver_of_each_supported_combination(spec, layout, expected):
         (LinsolveSpec(kind="block_lu"), OtherLayout("matrix_free"), "matrix_free"),
         (LinsolveSpec(kind="dense_lu"), OtherLayout("column"), "column"),
         (LinsolveSpec(kind="dense_lu"), BLOCKS, "dense_lu.*block_diagonal"),
-        (LinsolveSpec(kind="block_lu", refine=2), BLOCKS, "refinement"),
+        (LinsolveSpec(kind="block_lu", refine=2), BLOCKS, "refine .*low-precision"),
     ],
 )
 def test_what_is_not_supported_is_named(spec, layout, named):

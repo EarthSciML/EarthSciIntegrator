@@ -891,7 +891,21 @@ NOT_IMPLEMENTED = [
     ("linesearch 'strong_wolfe'", method_of({**NEWTON, "linesearch": "strong_wolfe"})),
     ("anderson acceleration", method_of({**NEWTON, "anderson": 3})),
     ("jacobian 'fd'", parse_node({**ROSENBROCK, "jacobian": "fd"})),
-    ("linsolve 'gmres'", parse_node({**ROSENBROCK, "linsolve": "gmres"})),
+    ("jacobian 'ad'", parse_node({**ROSENBROCK, "jacobian": "ad"})),
+    *(
+        (
+            f"linsolve {kind!r} of a leaf (the specification gives no algorithm for it there)",
+            parse_node({**ROSENBROCK, "linsolve": kind}),
+        )
+        for kind in ("gmres", "bicgstab", "block_tridiagonal", "matrix_free")
+    ),
+    *(
+        (
+            f"refine above 0 of linsolve {kind!r} (it needs low-precision factors, M5)",
+            parse_node({**ROSENBROCK, "linsolve": {kind: {"refine": 2}}}),
+        )
+        for kind in ("block_lu", "sparse_block_lu")
+    ),
     (
         "dt_scope 'cell' of a leaf that chooses its own steps",
         parse_node({"leaf": "a", "alg": "Tsit5", "control": {"dt_scope": "cell"}}),
@@ -927,6 +941,18 @@ def test_a_low_precision_is_not_supported():
         ):
             with pytest.raises(UnsupportedError, match="a precision other than f64"):
                 refuse()
+
+
+@pytest.mark.parametrize("factors", ["f16", "bf16", "f32"])
+def test_factors_below_f64_are_not_supported(factors):
+    node = parse_node({"leaf": "a", "alg": "Rosenbrock23", "dt": 1, "linsolve": "block_lu"})
+    context = context_of(problem(), node, precision={node.id: PrecisionRoles(factors=factors)})
+    for refuse in (
+        lambda: require_supported(context.config),
+        lambda: build_node(node, context),
+    ):
+        with pytest.raises(UnsupportedError, match=r"factors below f64 .*low-precision.*M5"):
+            refuse()
 
 
 def test_what_the_builders_accept_is_supported():
