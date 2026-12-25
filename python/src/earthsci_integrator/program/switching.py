@@ -205,10 +205,11 @@ class Located:
     def functions(self, equations: Equations, u: jax.Array, t: jax.Array) -> Evaluation:
         """Return the switching function of each surface."""
         model, fault = equations.place(u), no_document_fault()
+        at, forcing = equations.forcing.at(t)
         value = jnp.zeros(self.surfaces.count)
         for number, places in self.surfaces.operators:
             operator = cast(SwitchingOperator, equations.operators[number])
-            made = call_operator(operator.switching, model, self.p, t, equations.forcing)
+            made = call_operator(operator.switching, model, self.p, at, forcing)
             value = value.at[places].set(made.value)
             fault = first_failed(fault, made.fault)
         return Evaluation(value, fault)

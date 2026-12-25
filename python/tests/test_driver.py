@@ -222,7 +222,7 @@ def stubbed(root, macro_steps=20, **capacities):
     tf = 0.5 * macro_steps
     spec = spec_of(problem, EMPTY, (0.0, tf), 0.5, [2.0, tf], capacities=Capacities(**capacities))
     context = build_context(spec)
-    program = driver.Program(build_segment(root), context, build_clock(spec, context))
+    program = driver.Program(build_segment(root), spec, context, build_clock(spec, context))
     start = driver.first_checkpoint(spec, context, None, None)
     return program.advance(start, macro_steps), program
 
@@ -467,5 +467,4 @@ def test_what_the_run_loop_does_not_support(tmp_path):
     output = Output(times=(1.0,), stream_only=False, time_units="s", sinks=(sink,))
     refused("restart", configured(restart=Restart(path="out")))
     refused("output streams", configured(output=output))
-    refused("data", replace(spec, forcing_times=np.array([0.5])))
     refused("directory", with_options(spec, checkpoint_dir=tmp_path))

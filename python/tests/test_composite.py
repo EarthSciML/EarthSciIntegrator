@@ -17,6 +17,7 @@ from earthsci_integrator.program import composite
 from earthsci_integrator.program.carry import initial_carry, make_interval
 from earthsci_integrator.program.status import ReturnCode
 from earthsci_integrator.schedule import (
+    CoupledNode,
     IncrementBinding,
     MapNode,
     Newton,
@@ -300,11 +301,15 @@ def test_compile_size_decides_how_often_a_strang_node_traces_a_child(monkeypatch
 @pytest.mark.parametrize(
     ("node", "construct"),
     [
+        (CoupledNode(id="node", operators=("quadratic",), alg="Rodas4"), "coupled"),
         (
             SolveNode(
-                id="node", operator="z", unknowns=(), method=NonlinearMethod(iteration=Newton())
+                id="node",
+                operator="quadratic",
+                unknowns=("x",),
+                method=NonlinearMethod(iteration=Newton(inexact=True)),
             ),
-            "solve",
+            "newton.inexact",
         ),
     ],
 )

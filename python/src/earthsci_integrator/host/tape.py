@@ -14,8 +14,8 @@ import numpy as np
 from ..clock import RunClock
 from ..errors import ConfigError, UnsupportedError
 from ..program.context import BuildContext
-from ..program.records import ClipRecords, IntervalRecords, StepRecords
-from ..schedule import EveryNode, MapNode, StepOptions, SubcycleNode
+from ..program.records import ClipRecords, IntervalRecords, SolutionRecords, StepRecords
+from ..schedule import EveryNode, MapNode, SolveNode, StepOptions, SubcycleNode
 from .walk import walk_of
 
 if TYPE_CHECKING:
@@ -122,6 +122,8 @@ class Recorded(NamedTuple):
     intervals: IntervalRecords
     masks: tuple[np.ndarray, ...]
     """[invocations, decisions]: indexed as `Records.masks`."""
+    solutions: tuple[SolutionRecords, ...]
+    """Indexed as `Records.solutions`."""
 
 
 @dataclass(frozen=True, eq=False)
@@ -204,6 +206,9 @@ def make_tape(
                 interval = planned.interval
                 fired = interval is not None
                 records.append(EveryRecord(path=path, t=t, dt=dt, fired=fired, interval=interval))
+            case SolveNode():
+                solutions = recorded.solutions[context.solve_numbers[node.id]]
+                records.append(_solve_record(node, context, solutions, number, path, t, dt))
             case StepOptions() if chooses_macro_steps(context):
                 records.extend(_one_macro_step_each(leaves[node.id], node.id, clock))
                 break
@@ -214,6 +219,36 @@ def make_tape(
             case _:
                 raise UnsupportedError("the tape of a node of this kind", node.id)
     return Tape(tuple(records))
+
+
+def _solve_record(
+    node: SolveNode,
+    context: BuildContext,
+    solutions: SolutionRecords,
+    row: int,
+    path: str,
+    t: float,
+    dt: float,
+) -> SolveRecord:
+    size, first = solutions.z.shape[1], 0
+    active = np.unpackbits(np.asarray(solutions.active[row]), axis=1, count=size)
+    sets = {}
+    for state in context.states(node):
+        own = (np.flatnonzero(x[first : first + state.size]).tolist() for x in active)
+        lower, upper, degenerate = map(tuple, own)
+        if lower or upper:
+            sets[state.name] = ActiveSet(lower=lower, upper=upper, degenerate=degenerate)
+        first += state.size
+    return SolveRecord(
+        path=path,
+        t=t,
+        dt=dt,
+        z=tuple(solutions.z[row].tolist()),
+        iterations=int(solutions.iterations[row]),
+        recover=node.recovery_actions[: int(solutions.actions[row])],
+        active=sets,
+        last_pass=tuple(solutions.last_pass[row].tolist()),
+    )
 
 
 def _leaf_record(leaf: _Steps, rows: slice, path: str, t: float, dt: float) -> LeafRecord:

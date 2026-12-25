@@ -285,6 +285,19 @@ class BoundDocument:
         return slices[0] if len(slices) == 1 else jnp.concatenate([values[:0], *slices])
 
 
+def is_local_to(program: Any, sets: Sequence[str]) -> bool:
+    """Return whether what a program computes in a cell of these index sets reads the states of
+    that cell only."""
+    import earthsci_ast
+    from earthsci_ast.errors import SimulationError
+
+    try:
+        earthsci_ast.cell_program(program, sets)
+    except SimulationError:
+        return False
+    return True
+
+
 def _joined(parts: list[Part], new: Block | int) -> list[Part]:
     """Return `parts` and `new`, which extends the last part if it continues it."""
     if parts:
