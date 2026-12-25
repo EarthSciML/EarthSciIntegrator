@@ -434,24 +434,28 @@ pub trait Operator<T: Scalar>: Send + Sync {
     /// the calls that follow; a no-op without held inputs. A leaf calls it
     /// at the start of each of its steps, before its frozen operators.
     fn hold(&self, _u: &[T], _p: &[f64], _t: f64) {}
-    /// Visits the held slices used to key a kept Jacobian (D219, D284).
-    /// Returns false if the inputs cannot be keyed or the visitor stops.
-    fn visit_held_key(&self, _visit: &mut dyn FnMut(&[f64]) -> bool) -> bool {
+    /// [`Self::hold`] for leaves that make the calls `calls` alone: in a
+    /// cell scope only what those calls read has to be held
+    /// (spec/methods.md §18.5).
+    fn hold_for(&self, _calls: &[Call], u: &[T], p: &[f64], t: f64) {
+        self.hold(u, p, t);
+    }
+    /// Visits the held slices the rows of `calls` read, to key a kept
+    /// Jacobian (D219, D284): in a cell scope the elements the sample is
+    /// defined at. Returns false if the inputs cannot be keyed or the visitor
+    /// stops.
+    fn visit_held_key(&self, _calls: &[Call], _visit: &mut dyn FnMut(&[f64]) -> bool) -> bool {
         !self.holds()
     }
-    /// Whether, in the calling thread's cell scope, everything that reads
-    /// the operator's held inputs reads them at the scope's cells only, so
-    /// that evaluating them there is enough (spec/methods.md §18.5). True
-    /// of an operator without held inputs.
-    fn held_in_group(&self) -> bool {
+    /// The elements of each held input that the rows of `calls` at the
+    /// calling thread's cell scope read, by name; `None` for every element.
+    /// False when the operator cannot say.
+    fn held_reads(&self, _calls: &[Call], _visit: &mut dyn FnMut(&str, Option<&[usize]>)) -> bool {
         !self.holds()
     }
-    /// Additional elements read in this group by binding, or None for
-    /// an unresolved read. Called when held_in_group is false. Return
-    /// false if the bindings themselves are unknown.
-    fn visit_held_reads(&self, _visit: &mut dyn FnMut(&str, Option<&[usize]>)) -> bool {
-        false
-    }
+    /// Prepares [`Self::hold_for`] of `calls` inside groups of the sets
+    /// `sets`.
+    fn prepare_held(&self, _sets: &[String], _calls: &[Call]) {}
     /// The held input names, when the operator supports `hold_first` (D197).
     /// Return all held input names and implement [`Self::zero_held`] to opt
     /// into this policy. Operators that do not hold inputs need neither hook.
