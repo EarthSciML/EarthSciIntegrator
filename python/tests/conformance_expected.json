@@ -57,5 +57,62 @@
         "advection_reaction.subcycle.fixed"
       ]
     }
+  },
+  "m2": {
+    "runs": [
+      "m2.forced_decay.ForwardEuler.fixed",
+      "m2.forced_decay.Heun.fixed",
+      "m2.forced_decay.SSPRK33.fixed",
+      "m2.forced_decay.SSPRK43.fixed",
+      "m2.forced_decay.RK4.fixed",
+      "m2.forced_decay.Tsit5.fixed",
+      "m2.forced_decay.BS3.fixed",
+      "m2.forced_decay.SSPRK104.fixed",
+      "m2.forced_decay.WRF_RK3.fixed",
+      "m2.forced_decay.BackwardEuler.fixed",
+      "m2.forced_decay.TRBDF2.fixed",
+      "m2.forced_decay.SDIRK2.fixed",
+      "m2.forced_decay.Kvaerno3.fixed",
+      "m2.forced_decay.Kvaerno4.fixed",
+      "m2.forced_decay.IMEXEuler.fixed",
+      "m2.forced_decay.Theta.fixed",
+      "m2.forced_decay.Tsit5.gradient",
+      "m2.forced_decay.Kvaerno3.gradient",
+      "m2.forced_decay.IMEXEuler.gradient",
+      "m2.forced_decay.Theta.gradient",
+      "m2.van_der_pol.nonstiff.SSPRK43.fixed",
+      "m2.van_der_pol.nonstiff.Tsit5.fixed",
+      "m2.van_der_pol.nonstiff.BS3.fixed",
+      "m2.van_der_pol.nonstiff.RK4.fixed",
+      "m2.van_der_pol.nonstiff.Tsit5.adaptive",
+      "m2.van_der_pol.stiff.Rosenbrock23.adaptive",
+      "m2.van_der_pol.stiff.Rodas4.adaptive",
+      "m2.van_der_pol.stiff.Rodas5P.adaptive",
+      "m2.van_der_pol.stiff.TRBDF2.adaptive",
+      "m2.van_der_pol.stiff.Kvaerno4.adaptive",
+      "m2.robertson.Rosenbrock23.adaptive",
+      "m2.robertson.Rodas4.adaptive",
+      "m2.robertson.Rodas5P.adaptive",
+      "m2.robertson.TRBDF2.adaptive",
+      "m2.robertson.Kvaerno4.adaptive",
+      "m2.photostationary_cells.Kvaerno4.adaptive",
+      "m2.advection_reaction.lie.order",
+      "m2.advection_reaction.lie.gradient",
+      "m2.advection_reaction.strang.order",
+      "m2.advection_reaction.strang.gradient",
+      "m2.data_points.tsit5"
+    ],
+    "skipped": {
+      "the subcycle node": [
+        "m2.advection_reaction.subcycle.fixed"
+      ],
+      "data that changes during a run (Decay.F_k)": [
+        "m2.data_decay.tsit5",
+        "m2.data_decay.tsit5_dt600"
+      ],
+      "data that changes during a run (Inv.E)": [
+        "m2.data_monthly.tsit5"
+      ]
+    }
   }
 }
