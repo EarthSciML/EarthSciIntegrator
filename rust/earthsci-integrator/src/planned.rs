@@ -6747,6 +6747,9 @@ fn load_plan_from<T: Scalar>(
         Arc::new(timeline)
     };
     timeline.register_parameter_fields(parameter_fields);
+    // What loading evaluates whole, a grouped subcycle may evaluate at cells
+    // only: the first step makes the workspaces it needs.
+    let _loading = timeline.document_threads().loading();
     // D286: where a forcing gradient is written, when the run config asks.
     if let Some(go) = plan.get("gradient_output").filter(|v| !v.is_null()) {
         let _ = timeline.adjoint.gradient_output.set(go.clone());
