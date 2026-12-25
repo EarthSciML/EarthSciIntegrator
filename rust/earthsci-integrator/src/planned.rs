@@ -5973,13 +5973,15 @@ impl GradientFields {
 /// The top-level entries of a plan this runtime knows (spec/plan.md §3), in
 /// code-point order. A plan with another one is refused (D305): what the
 /// entry asks for would otherwise be left out without a word.
-pub const PLAN_ENTRIES: [&str; 18] = [
+pub const PLAN_ENTRIES: [&str; 20] = [
     "backend",
     "checkpoint_schedule",
     "derived",
     "esm_integrator",
     "forcing",
+    "gradient_output",
     "handed",
+    "initial_condition",
     "inputs",
     "kept",
     "lifts",
