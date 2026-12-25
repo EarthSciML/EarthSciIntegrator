@@ -158,7 +158,7 @@ def assert_gradient_is_right(spec):
     made = gradient(spec)
     value = plain_functional(spec, made.run.tape)
     start = made.run.checkpoints[0]
-    exact, (by_u, by_p) = jax.jit(jax.value_and_grad(value, (0, 1)))(start.u, start.p)
+    exact, (by_u, by_p) = jax.value_and_grad(value, (0, 1))(start.u, start.p)
     assert abs(made.functional - exact) <= 1e-12 * abs(exact)
     assert differs(made.u0, by_u) <= 1e-12
     assert differs(made.p, by_p) <= 1e-12

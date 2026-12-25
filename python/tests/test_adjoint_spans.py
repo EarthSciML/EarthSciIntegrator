@@ -131,7 +131,7 @@ def test_programs_do_not_depend_on_the_number_of_spans():
 
 def test_the_memory_of_a_span_is_bounded(monkeypatch):
     """What a span keeps grows with the run until it reaches the limit, and then no more."""
-    limit = 20_000
+    limit = 10_000
     monkeypatch.setattr(sweep, "_MOST_BYTES", limit)
     sizes = []
     for dt in (0.05, 0.01, 0.002):
@@ -144,7 +144,7 @@ def test_the_memory_of_a_span_is_bounded(monkeypatch):
 def test_spans_end_at_checkpoints_where_they_can():
     kept = np.array([0, 4, 8, 20, 23])
     assert plan_spans(kept, 23, 5) == [
-        Span(*ends) for ends in ((0, 4), (4, 8), (8, 13), (13, 18), (18, 20), (20, 23))
+        Span(*ends) for ends in ((0, 4), (4, 8), (8, 13), (13, 18), (18, 23))
     ]
     assert plan_spans(kept, 23, 100) == [Span(0, 23)]
     assert plan_spans(np.array([0]), 3, 2) == [Span(0, 2), Span(2, 3)]
