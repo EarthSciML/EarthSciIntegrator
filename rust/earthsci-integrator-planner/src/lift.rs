@@ -145,8 +145,9 @@ impl Lift {
     /// Every input's source has one value for the whole run: it reads no
     /// time, no data and no variable of a lifted component.
     fn check_sources(&self) -> Result<()> {
+        let reads = crate::kept::observed_reads(&self.host);
         for (name, input) in &self.inputs {
-            for read in self.reads(input) {
+            for read in Self::reads(input, &reads) {
                 let owner = read.split('.').next().unwrap_or_default();
                 let why = if read == "t" {
                     "the time"
@@ -167,23 +168,15 @@ impl Lift {
     }
 
     /// Every name a source reads, itself or through observeds.
-    fn reads(&self, input: &CellInput) -> BTreeSet<String> {
-        let strings = |e: &earthsci_ast::Expr| {
-            let mut out = BTreeSet::new();
-            crate::operator_refs::for_each_read_string(
-                &serde_json::to_value(e).unwrap_or(Value::Null),
-                &mut |s| {
-                    out.insert(s.to_string());
-                },
-            );
-            out
-        };
-        let mut todo: Vec<String> = strings(&input.source).into_iter().collect();
+    fn reads(input: &CellInput, reads: &BTreeMap<String, BTreeSet<String>>) -> BTreeSet<String> {
+        let mut roots = BTreeSet::new();
+        crate::kept::read_strings(&input.source, &mut roots);
+        let mut todo: Vec<_> = roots.into_iter().collect();
         let mut seen = BTreeSet::new();
         while let Some(name) = todo.pop() {
             if seen.insert(name.clone()) {
-                if let Some(definition) = self.host.observed_defs.get(&name) {
-                    todo.extend(strings(definition));
+                if let Some(definition) = reads.get(&name) {
+                    todo.extend(definition.iter().cloned());
                 }
             }
         }
@@ -232,10 +225,15 @@ impl Lift {
         if self.inputs.is_empty() {
             return None;
         }
+        let reads = crate::kept::observed_reads(&self.host);
         let mut refs = BTreeSet::new();
         let mut extra = Vec::new();
         for (i, (name, input)) in self.inputs.iter().enumerate() {
-            refs.extend(self.host.names_in(&input.source));
+            refs.extend(
+                Self::reads(input, &reads)
+                    .into_iter()
+                    .filter(|n| self.host.is_name(n)),
+            );
             let lifted = self.axes.iter().map(|(a, _)| a.clone());
             let own = cell.array_shapes.get(name).cloned().unwrap_or_default();
             let shape: Vec<String> = lifted.filter(|_| input.per_cell).chain(own).collect();

@@ -659,6 +659,8 @@ pub struct ForcingTimeline {
     /// D270); the run's executor thread count sets it
     /// ([`crate::schedule::RunSpec::set_threads`]).
     threads: DocumentThreads,
+    /// The forcing gradient state (D286).
+    pub(crate) adjoint: Arc<crate::forcing_adjoint::ForcingAdjointRegistry>,
 }
 
 /// The programs of a plan's documents, and the array parameters a solve
@@ -727,6 +729,7 @@ impl ForcingTimeline {
             inputs: Arc::default(),
             kept: Arc::default(),
             threads: DocumentThreads::default(),
+            adjoint: Arc::default(),
         }
     }
 
@@ -958,6 +961,32 @@ impl ForcingTimeline {
         }
     }
 
+    /// The epoch whose buffer of a parameter a call at `t` takes, as
+    /// [`select`](Self::select) chooses it: `two` for a parameter with two
+    /// records per sample, which takes the new epoch's buffer at a step's
+    /// right end on a boundary.
+    pub(crate) fn epoch_taken(&self, two: bool, t: f64) -> usize {
+        let Some(span) = STEP.with(|c| c.get()) else {
+            return self.epoch_of(t);
+        };
+        let k = self.epoch_of(span.start);
+        let Some(&b) = self.boundaries.get(k + 1) else {
+            return k;
+        };
+        let tol = crate::leaf::landing_tol(b, b);
+        if t < b - tol || span.start + span.h < b - tol {
+            k
+        } else if t <= b + tol {
+            if two {
+                k + 1
+            } else {
+                k
+            }
+        } else {
+            self.epoch_of(t)
+        }
+    }
+
     /// Builds the boundary sets from the epochs: a parameter in `two` (two
     /// records per sample) takes the new epoch's buffer, any other the old
     /// one's.
@@ -989,6 +1018,7 @@ impl ForcingTimeline {
             inputs: Arc::default(),
             kept: Arc::default(),
             threads: DocumentThreads::default(),
+            adjoint: Arc::default(),
         }
     }
 
@@ -1007,6 +1037,13 @@ impl ForcingTimeline {
     pub fn epoch(&self, k: usize) -> &Forcing {
         &self.epochs[k]
     }
+}
+
+/// The times of the records `p`'s sample at `t` holds (EarthSciAST's
+/// `DataProvider::sample_times`, on the provider's clock); empty for a
+/// `const` provider.
+fn sample_times(p: &dyn DataProvider, t: f64) -> Result<Vec<f64>, String> {
+    p.sample_times(t).map_err(|e| e.to_string())
 }
 
 /// The plan's model loaded for its data (§8.4.2 item 1).
@@ -1216,7 +1253,70 @@ impl ModelData {
             .filter(|(_, f)| f.records_per_sample == 2)
             .map(|(n, _)| n.clone())
             .collect();
-        Ok(ForcingTimeline::with_boundaries(boundaries, epochs, &two))
+        let mut tl = ForcingTimeline::with_boundaries(boundaries, epochs, &two);
+        tl.adjoint = Arc::new(crate::forcing_adjoint::ForcingAdjointRegistry {
+            records: read
+                .iter()
+                .map(|(n, f)| (n.clone(), f.records_per_sample as usize))
+                .collect(),
+            shapes: read
+                .keys()
+                .filter_map(|n| slots.get(n).map(|s| (n.clone(), s.shape.clone())))
+                .collect(),
+            info: Some(self.record_info(read, tspan, opts, shift)),
+            ..Default::default()
+        });
+        Ok(tl)
+    }
+
+    /// Reads, when a forcing gradient starts (D286), the record times of
+    /// each matched parameter's buffer at each epoch start, from a fresh
+    /// set of its providers, and its declared index sets and units.
+    fn record_info(
+        &self,
+        read: &BTreeMap<String, PlanForcing>,
+        tspan: (f64, f64),
+        opts: &DataOptions,
+        shift: f64,
+    ) -> Arc<crate::forcing_adjoint::RecordInfoFn> {
+        let path = self.path.clone();
+        let read = read.clone();
+        let opts = opts.clone();
+        Arc::new(move |names: &[String], bounds: &[f64]| {
+            let md = ModelData::load(&path)?;
+            let flat = earthsci_ast::flatten(&md.file)
+                .map_err(|e| format!("EarthSciAST flatten of the model: {e}"))?;
+            let want: BTreeMap<String, PlanForcing> = names
+                .iter()
+                .filter_map(|n| read.get(n).map(|f| (n.clone(), f.clone())))
+                .collect();
+            let providers = md.providers(&want, tspan, &opts)?;
+            let mut anchors = BTreeMap::new();
+            let mut meta = BTreeMap::new();
+            for n in names {
+                let p = providers
+                    .get(n)
+                    .ok_or_else(|| format!("no provider for the data-fed parameter {n}"))?;
+                let mut per = Vec::with_capacity(bounds.len());
+                for &b in bounds {
+                    let ts = sample_times(p.as_ref(), b - shift)
+                        .map_err(|e| format!("data-fed parameter {n}: reading its record times at model time {b} s: {e}"))?;
+                    per.push(if ts.is_empty() {
+                        vec![crate::forcing_adjoint::CONST_RECORD]
+                    } else {
+                        ts.into_iter().map(|a| a + shift).collect()
+                    });
+                }
+                anchors.insert(n.clone(), per);
+                let units = flat
+                    .parameters
+                    .get(n)
+                    .and_then(|v| v.units.clone())
+                    .unwrap_or_default();
+                meta.insert(n.clone(), (want[n].shape.clone(), units));
+            }
+            Ok(crate::forcing_adjoint::RecordInfo { anchors, meta })
+        })
     }
 
     /// The options EarthSciAST builds the model's and the derived documents'

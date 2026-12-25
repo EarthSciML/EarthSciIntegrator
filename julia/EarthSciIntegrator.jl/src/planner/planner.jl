@@ -76,6 +76,7 @@ struct PlanDraft
     partition::Dict{String, Any}
     precision::Dict{String, Any}
     derived::Union{Nothing, Tuple{AbstractDict, AbstractVector}}
+    gradient_output::Union{Nothing, Dict{String, Any}}
 end
 
 """
@@ -164,6 +165,7 @@ function plan(config_path::AbstractString; tspan = nothing, validate::Union{Noth
     partition = resolve_partition(ctx, root)
     precision, psources = resolve_precision(ctx, root)
     haskey(config, "adjoint") && check_adjoint(ctx, root)
+    gradient_output = resolve_gradient_output(ctx)
     # §5.5: stiffness and strategies.
     Δ = reference_steps(ctx, root)
     stiff = operator_stiffness!(ctx, root, Δ)
@@ -193,7 +195,7 @@ function plan(config_path::AbstractString; tspan = nothing, validate::Union{Noth
             pass!(backend, ctx, derived[1], schedule, step)
         end
     end
-    return PlanDraft(ctx, stiff, schedule, step, output, restart, partition, precision, derived)
+    return PlanDraft(ctx, stiff, schedule, step, output, restart, partition, precision, derived, gradient_output)
 end
 
 """
@@ -397,6 +399,9 @@ function plan_dict(d::PlanDraft)
     fj = forcing_json(ctx.model)
     fj === nothing || (out["forcing"] = fj)
     haskey(ctx.config, "adjoint") && (out["checkpoint_schedule"] = Dict{String, Any}("kind" => "all", "macro_steps" => 0))
+    d.gradient_output === nothing || (out["gradient_output"] = d.gradient_output)
+    # §6.15 (D287): the initial condition's products.
+    ctx.backend isa DiffBackend && ctx.backend.initial_condition !== nothing && (out["initial_condition"] = ctx.backend.initial_condition)
     return out
 end
 
