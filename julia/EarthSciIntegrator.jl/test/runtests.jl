@@ -29,7 +29,10 @@ const FIXTURES = joinpath(@__DIR__, "..", "..", "..", "tests", "conformance", "r
         @test !isempty(files)
         for f in files
             cfg = JSON.parsefile(f)
-            @test VersionNumber(cfg["esm_integrator"]) == EarthSciIntegrator.SPEC_VERSION
+            # A run config with the key `lifts` has a version of its own (D304).
+            version = haskey(cfg, "lifts") ? EarthSciIntegrator.LIFTS_VERSION :
+                      EarthSciIntegrator.SPEC_VERSION
+            @test VersionNumber(cfg["esm_integrator"]) == version
         end
     end
 

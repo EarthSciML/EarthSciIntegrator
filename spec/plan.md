@@ -900,6 +900,8 @@ With `lifts` `"recorded"` (spec/run-config.md §7.7) the planner reads the model
 
 **The inputs document** `derived/lift.1.inputs.esm`, kind `lift_inputs`, belongs to no operator. It is §6.8's map document over the rest of the model, that is every component that is not lifted: `FrozenEval.frozen_m` holds the $m$-th entry of `parameters`, declared with the parameter's own shape $S$, after $H$ when `per_cell` is true, and `default` 0.0. Its right-hand side is the parameter's source: a source that is a name is read cell by cell, as §6.8 reads an observed; any other source is written as the coupling gives it. No optimization pass rewrites it. The planner itself reads an input at the parameter's `default`, as it reads every parameter a caller may override.
 
+**A limit: a method is chosen once for all cells.** Where the run config leaves a choice to the planner (a method `"auto"`), the planner makes it from the parameters' `default`s, not from the values any cell receives, and every cell is run with it. A cell whose values would have led to another choice does not get that choice.
+
 **Not yet taken.** Each of these is refused with `unsupported_lift`, at the pointer given. The unit that removes a line is a sub-issue of EarthSciML/EarthSciIntegrator#264.
 
 | Construct | Pointer | Removed by |
@@ -912,7 +914,8 @@ With `lifts` `"recorded"` (spec/run-config.md §7.7) the planner reads the model
 | An input that a node of the schedule sets as well (`bind_dt`, `uses_increment`, a map's target) | `/model` | L4 (#375), host documents |
 | `output`; `restart` | `/output`; `/restart` | L4 (#375), outputs and restart |
 | Components lifted over different lists of axes | `/model` | no unit yet |
-| `adjoint`; `backend` `"xla_step"` | `/adjoint`; `/backend` | no unit yet |
+| `backend` `"xla_step"` | `/backend` | a later unit |
+| `adjoint` | `/adjoint` | no unit yet |
 | Any recorded lift, in the Julia planner and runtime | `/lifts` | L6 (#377) |
 
 A model that mounts no component with `lift_over` has no lift to record and is refused with the same code, at `/lifts`. The run-config pointers are checked before the model is loaded, in the order `/adjoint`, `/backend`, `/output`, `/restart`, `/step/limits`.
