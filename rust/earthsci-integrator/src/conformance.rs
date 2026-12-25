@@ -210,7 +210,22 @@ pub fn run_case(case: &Case, paths: &Paths) -> CaseReport {
     });
     if let Some(g) = &grad {
         res["functional"] = json!(g.functional);
-        res["gradient"] = json!({"u0": g.u0, "p": g.p});
+        // The entries of `wrt` only, as the Julia runtime writes them
+        // (spec/toy-problems.md §3; spec/adjoint.md §6.1).
+        let mut gj = serde_json::Map::new();
+        if spec.wrt_u0 {
+            gj.insert("u0".into(), json!(g.u0));
+        }
+        let p: Vec<f64> =
+            g.p.iter()
+                .zip(&spec.wrt_p)
+                .filter(|(_, &w)| w)
+                .map(|(&x, _)| x)
+                .collect();
+        if !p.is_empty() {
+            gj.insert("p".into(), json!(p));
+        }
+        res["gradient"] = Value::Object(gj);
     }
     match write_result(&res, &case.id, paths) {
         Ok(path) => {
@@ -692,7 +707,13 @@ pub fn check_fd(
     }
     let exact_of = |du: &[f64], dp: &[f64]| -> f64 {
         g.u0.iter().zip(du).map(|(a, b)| a * b).sum::<f64>()
-            + g.p.iter().zip(dp).map(|(a, b)| a * b).sum::<f64>()
+            + g.p
+                .iter()
+                .zip(dp)
+                .zip(&spec.wrt_p)
+                .filter(|(_, &w)| w)
+                .map(|((a, b), _)| a * b)
+                .sum::<f64>()
     };
     // Each direction's error is relative to its own directional derivative,
     // floored at 1e-3 of the largest, since some are exactly zero
@@ -927,6 +948,7 @@ pub fn check_resume<T: crate::Scalar>(
         }
         let (acc, rej) = Tape {
             records: tail.to_vec(),
+            epochs: Vec::new(),
         }
         .step_counts();
         if (r.accepted, r.rejected) != (acc, rej) {
@@ -977,8 +999,10 @@ mod tests {
         let mut bad = good.clone();
         bad["functional"] = json!(1.0);
         assert!(validate(&bad, &schema, &schema, "$").is_err());
-        let mut bad = good;
-        bad["producer"] = json!("python");
-        assert!(validate(&bad, &schema, &schema, "$").is_err());
+        let mut result = good;
+        result["producer"] = json!("python");
+        validate(&result, &schema, &schema, "$").unwrap();
+        result["producer"] = json!("unknown");
+        assert!(validate(&result, &schema, &schema, "$").is_err());
     }
 }

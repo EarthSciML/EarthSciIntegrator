@@ -185,13 +185,16 @@ mutable struct DiffBackend <: PlanBackend
     handed::Union{Nothing, Vector{Any}}
     # Each solved operator's invariant observeds (spec/plan.md §6.13, D251).
     invariant::Dict{String, Vector{String}}
+    # The plan's `initial_condition` (spec/plan.md §6.15, D287), when an
+    # `ic` equation reads something of `adjoint.wrt`.
+    initial_condition::Union{Nothing, Dict{String, Any}}
 end
 DiffBackend(; validate::AbstractString = "structural") = DiffBackend(
     nothing, Dict{String, OperatorArtifacts}(), nothing, nothing, nothing, nothing, Dict{String, Any}(), Dict{String, Any}(),
     Dict{String, Any}(),
     Dict{String, Vector{Tuple{String, Any}}}(), Dict{String, Vector{Dict{String, Any}}}(), Dict{String, Any}(),
     Dict{String, Tuple{Vector{Tuple{String, Any}}, Dict{String, Any}}}(), Dict{String, Any}(), check_validate(validate), nothing, nothing,
-    Dict{String, Vector{String}}()
+    Dict{String, Vector{String}}(), nothing
 )
 
 """
@@ -1295,18 +1298,32 @@ function rosenbrock_time_operators(ctx, schedule)
 end
 
 """
-The operators that a Rosenbrock leaf (or `coupled` node) of the resolved
-schedule advances, each with the largest stage count of those methods.
+The operators whose reverse step takes second-order products (spec/plan.md
+§6.6): those a Rosenbrock leaf (or `coupled` node) of the resolved schedule
+advances, with the method's stage count, and those a linearized implicit
+step advances, one stage (spec/adjoint.md §4.5: a `BackwardEuler` node with
+`implicit_solve: "linearized"`, every operator; an `IMEXEuler` node with it,
+the operators of its implicit part). Each has the largest count.
 """
-function rosenbrock_stages(ctx, schedule)
+function second_order_stages(ctx, schedule)
     out = Dict{String, Int}()
     function walk(n)
         for k in ("leaf", "coupled")
             haskey(n, k) || continue
-            tab = TABLEAUS[n["alg"]]
-            tab.family === :rosenbrock || continue
-            for o in _as_list(n[k])
-                out[String(o)] = max(get(out, String(o), 0), tab.stages)
+            alg = n["alg"]
+            tab = TABLEAUS[alg]
+            linearized = get(n, "implicit_solve", "converged") == "linearized"
+            ops, stages = if tab.family === :rosenbrock
+                _as_list(n[k]), tab.stages
+            elseif alg == "BackwardEuler" && linearized
+                _as_list(n[k]), 1
+            elseif alg == "IMEXEuler" && linearized
+                _as_list(n["imex"]["implicit"]), 1
+            else
+                continue
+            end
+            for o in ops
+                out[String(o)] = max(get(out, String(o), 0), stages)
             end
         end
         for k in ("sequence", "strang"), c in get(n, k, Any[])
@@ -1326,7 +1343,7 @@ function derived_and_validation(b::DiffBackend, ctx, schedule = nothing; validat
     m = ctx.model
     names = sort!(collect(keys(ctx.ops)))
     timed = schedule === nothing ? Set{String}() : rosenbrock_time_operators(ctx, schedule)
-    rstages = schedule === nothing ? Dict{String, Int}() : rosenbrock_stages(ctx, schedule)
+    rstages = schedule === nothing ? Dict{String, Int}() : second_order_stages(ctx, schedule)
     # Frozen tendencies and split operators evaluated explicitly need no Jacobian.
     rhs_only = Set{String}()
     # §6.2: an operator only implicit split fast stages differentiate, with
@@ -1339,6 +1356,11 @@ function derived_and_validation(b::DiffBackend, ctx, schedule = nothing; validat
         union!(split_jac, intersect(split_only, implicit_fast))
     end
     wrt_params = wrt_parameter_list(ctx, root)
+    # §7.6 (D286): the data-fed parameters a `forcing:` entry matches, and the
+    # refusal of a reader without a forcing product.
+    wrt_forcing = wrt_forcing_list(ctx)
+    check_forcing_readers(ctx, wrt_forcing)
+    op_forcing(op) = [f for f in operator_forcing_reads(m, op, get(ctx.held, op.name, nothing)) if insorted(f, wrt_forcing)]
     derived = Dict{String, Any}()
     for o in names
         op = ctx.ops[o]
@@ -1367,8 +1389,10 @@ function derived_and_validation(b::DiffBackend, ctx, schedule = nothing; validat
         end
         is_algebraic(op) && append!(docs, frozen_documents!(b, ctx, op))
         product_documents!(b, ctx, op, wrt_params)
+        # §6.6 (D286): the forcing product.
+        is_algebraic(op) || forcing_products!(b, ctx, op, op_forcing(op))
         # §6.6 (M4): the second-order products of an operator a Rosenbrock leaf advances.
-        is_algebraic(op) || !haskey(rstages, o) || second_order_documents!(b, ctx, op, rstages[o], o in timed, wrt_params)
+        is_algebraic(op) || !haskey(rstages, o) || second_order_documents!(b, ctx, op, rstages[o], o in timed, wrt_params, op_forcing(op))
         haskey(b.products, o) && append!(docs, first(b.products[o]))
         for (kind, d) in docs
             # SHA's `sha256(::String)` re-hashes the whole string for every
@@ -1379,6 +1403,9 @@ function derived_and_validation(b::DiffBackend, ctx, schedule = nothing; validat
             )
         end
     end
+    # §6.15 (D287): the initial condition's products.
+    b.initial_condition = nothing
+    initial_condition!(b, ctx, derived, wrt_params, wrt_forcing)
     # §6.8 (D132): each map operator's document, of its sources in target
     # order, and each observed step limit's.
     for (kind, o, obs) in vcat(
