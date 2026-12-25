@@ -220,12 +220,17 @@ def _watch(
 
 
 def _paused(
-    carry: Carry, part: MacroParts | None, attempts: jax.Array, carried: Carried, watch: Any
+    carry: Carry,
+    method: StepMethod,
+    attempts: jax.Array,
+    carried: Carried,
+    watch: Watch | None,
 ) -> Paused | None:
     """Return what the next part of an invocation starts from, if it has parts."""
-    if part is None or carry.paused is None:
+    if carry.paused is None:
         return None
-    return Paused(attempts, carried, None if carry.paused.watch is None else watch)
+    kept = None if carry.paused.watch is None else watch
+    return Paused(attempts, method.after_change(carried), kept)
 
 
 def _step_if(
@@ -541,7 +546,7 @@ def _with_given_steps(node: LeafNode, context: BuildContext, system: LeafSystem)
             invocations=invocations,
             records=end.records,
             status=status,
-            paused=_paused(carry, part, jnp.int64(0), method.after_change(end.carried), end.watch),
+            paused=_paused(carry, method, jnp.int64(0), end.carried, end.watch),
         )
         return advanced, local
 
@@ -898,7 +903,7 @@ def _with_chosen_steps(node: LeafNode, context: BuildContext, system: LeafSystem
             ).with_work(leaf_number, end.work),
             records=end.records,
             status=end.status,
-            paused=_paused(carry, part, end.attempts, method.after_change(end.carried), end.watch),
+            paused=_paused(carry, method, end.attempts, end.carried, end.watch),
         )
         return advanced, local
 
