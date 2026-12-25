@@ -2681,6 +2681,45 @@ function increment_parameters(node, out = Set{String}())
 end
 
 """
+The top-level entries of a plan this runtime knows (spec/plan.md §3), in
+code-point order. A plan with another one is refused (D305): what the entry
+asks for would otherwise be left out without a word.
+"""
+const PLAN_ENTRIES = (
+    "backend",
+    "checkpoint_schedule",
+    "derived",
+    "esm_integrator",
+    "forcing",
+    "handed",
+    "inputs",
+    "kept",
+    "operators",
+    "output",
+    "partition",
+    "precision",
+    "restart",
+    "schedule",
+    "step",
+    "time",
+    "validation",
+)
+
+"""
+Refuses a plan of another spec version, then one with a top-level entry this
+runtime does not know, naming the first in code-point order.
+"""
+function check_plan_entries(plan)
+    plan isa AbstractDict || throw(ConfigError("plan.json is not a JSON object"))
+    VersionNumber(get(plan, "esm_integrator", "0")) == SPEC_VERSION ||
+        throw(ConfigError("plan is for spec $(get(plan, "esm_integrator", "(none)")); this implementation implements $SPEC_VERSION"))
+    unknown = sort!([String(k) for k in keys(plan) if !(k in PLAN_ENTRIES)])
+    isempty(unknown) ||
+        throw(ConfigError("plan_entry_unknown: plan.json has the top-level entry `$(first(unknown))`, which this runtime does not know"))
+    return nothing
+end
+
+"""
     plan_problem(dir; cache = nothing, threads = 1, eager_jacobians = false, fields = String[], adjoint = nothing, array_parameters = false, passes = nothing) -> PlanProblem
 
 Build every operator the resolved schedule of the plan in `dir` names, from
@@ -2726,6 +2765,7 @@ build's pass records.
 """
 function plan_problem(dir::AbstractString; kwargs...)
     plan = JSON.parsefile(joinpath(dir, "plan.json"))
+    check_plan_entries(plan)
     # The plan's kept observeds (spec/plan.md §6.12): every document bound
     # while the plan loads reads them from one evaluator.
     kv = haskey(plan, "kept") ? KeptValues(plan["kept"]) : nothing
@@ -2749,8 +2789,6 @@ function plan_problem(
     builds = PassBuilds(passes)
     doc_workers = hasmethod(EarthSciAST.rhs_workspace, Tuple{EarthSciAST.RhsProgram, Int}) ?
         Int(min(threads, Threads.nthreads())) : 1
-    VersionNumber(plan["esm_integrator"]) == SPEC_VERSION ||
-        throw(ConfigError("plan is for spec $(plan["esm_integrator"]); this implementation implements $SPEC_VERSION"))
     tspan = (Float64(plan["time"]["start"]), Float64(plan["time"]["end"]))
     for (node, roles) in plan["precision"], (role, v) in roles
         v == "f64" || throw(UnsupportedError("precision $role = $v on node $node: plans are executed in f64 only in this stage"))
