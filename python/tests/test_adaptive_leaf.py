@@ -622,7 +622,7 @@ class Halving:
 
 
 def test_the_loop_serves_any_method(monkeypatch):
-    monkeypatch.setattr(leaf_module, "step_method", lambda node, context, positions: Halving())
+    monkeypatch.setattr(leaf_module, "step_method", lambda *_: Halving())
     problem, node = adaptive(draining, dt0=0.3, dtmax=0.3)
     result = solve(problem, node, (0.0, 0.375), history=True)
     steps, _ = leaf_steps(result)
