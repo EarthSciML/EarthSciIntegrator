@@ -11,9 +11,10 @@ from ..schedule import MapNode, StepOptions
 from .carry import Interval, Local
 from .context import BuildContext
 
-type ParameterBinding = Callable[[jax.Array, Local, Interval, jax.Array], jax.Array]
+type ParameterBinding = Callable[[jax.Array, Local, Interval, jax.Array | None], jax.Array]
 """From the run's parameters, the shared values, the interval and the size of the step
-being taken to the parameters a node's operators read."""
+being taken to the parameters a node's operators read. Without a step, those that a node binds
+to its size keep the run's values."""
 
 
 def as_index(positions: np.ndarray) -> slice | np.ndarray:
@@ -41,10 +42,11 @@ def bind_parameters(node: StepOptions | MapNode, context: BuildContext) -> Param
         np.array([index[name] for name in binding.states]) for binding in node.uses_increment
     ]
 
-    def bind(p: jax.Array, local: Local, interval: Interval, step: jax.Array) -> jax.Array:
+    def bind(p: jax.Array, local: Local, interval: Interval, step: jax.Array | None) -> jax.Array:
         values = {"leaf": step, "node": interval.dt, "macro": interval.macro_dt}
         for position, kind in sizes.items():
-            p = p.at[position].set(values[kind])
+            if (value := values[kind]) is not None:
+                p = p.at[position].set(value)
         for positions, increment in zip(targets, local.increments, strict=True):
             p = p.at[positions].set(increment)
         return p
