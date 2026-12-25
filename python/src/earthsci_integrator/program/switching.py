@@ -137,6 +137,10 @@ class Switching:
     state_free: np.ndarray
     can_slide: bool
     """Whether the leaf's method can integrate a sliding mode."""
+    lasts: bool
+    """Whether the leaf's mode goes on where data changes inside an invocation. It does if no
+    switching function reads such data. A function that does can change its sign there without
+    a crossing, so the mode is decided again, as at the start of an invocation."""
 
     @classmethod
     def of(cls, node: StepOptions, context: BuildContext) -> "Switching | None":
@@ -167,6 +171,11 @@ class Switching:
             zero_side=zero_side,
             state_free=state_free,
             can_slide=tableau(node.alg).family != "rosenbrock",
+            lasts=not any(
+                buffer.times.size > 1 and (surfaces.buffers is None or number in surfaces.buffers)
+                for number, buffer in enumerate(context.problem.forcing)
+                for surfaces in found.values()
+            ),
         )
 
     @property
@@ -217,16 +226,25 @@ class Located:
     def rates(
         self, equations: Equations, direction: jax.Array, u: jax.Array, t: jax.Array
     ) -> Evaluation:
-        """Return how fast each function changes where the state moves in a direction."""
+        """Return how fast each function changes where the state moves in a direction.
+
+        It is a central difference. Two records of data say nothing of the times outside their
+        epoch, so a difference near one of its ends goes no further than that.
+        """
         scale = jnp.maximum(self.span, _LEAST_SCALE * jnp.maximum(jnp.abs(t), 1.0))
         step = _DIFFERENCE * scale
 
         def moved(by: jax.Array) -> Evaluation:
             return self.functions(equations, u + by.astype(u.dtype) * direction, t + by)
 
+        ahead = back = step
+        if any(buffer is not None for buffer in equations.forcing.following):
+            ahead = jnp.clip(equations.forcing.start - t, 0.0, step)
+            back = jnp.clip(t - equations.forcing.began, 0.0, step)
         # A loop, because the program has many rates and a large operator compiles slowly.
-        (after, before), faults = lax.map(moved, jnp.stack([step, -step]))
-        return Evaluation((after - before) / (2.0 * step), _first_of_two(faults))
+        (after, before), faults = lax.map(moved, jnp.stack([ahead, -back]))
+        extent = 2.0 * step if back is step else ahead + back
+        return Evaluation((after - before) / extent, _first_of_two(faults))
 
     def slide(
         self, equations: Equations, p: jax.Array, mode: Mode, u: jax.Array, t: jax.Array
@@ -705,6 +723,17 @@ class Watch(NamedTuple):
     added: jax.Array | None
     """The frozen tendencies of the last step, which belong to every rate. `None` for a leaf
     without any."""
+
+    @classmethod
+    def unset(cls, surfaces: Switching, frozen: jax.Array | None) -> "Watch":
+        """Return one of the right shape, before there is a mode.
+
+        `frozen` is an array like the frozen tendencies, if the leaf has any.
+        """
+        count = surfaces.count
+        mode = Mode(jnp.ones(count, jnp.int8), jnp.zeros(count, bool))
+        kinds = 3 if surfaces.may_slide else 1
+        return cls(mode, jnp.zeros((kinds, count)), Bracket.none(), frozen)
 
 
 class Sizes(NamedTuple):

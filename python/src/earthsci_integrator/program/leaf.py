@@ -8,7 +8,7 @@ right-hand side.
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from functools import reduce
+from functools import partial, reduce
 from typing import Any, NamedTuple
 
 import jax
@@ -53,7 +53,7 @@ from .records import STEPS, Records, StepRecords, append_clip, append_step, writ
 from .status import ReturnCode, Status, first_document_fault, first_fault
 from .step_counts import FixedStepCalls, counted_by_host
 from .step_start import Lasting, StepStart
-from .switching import Located, Switching, Watch, Watcher
+from .switching import Hindrance, Located, Switching, Watch, Watcher
 
 _MOST_ATTEMPTS = 1_000_000
 """The step attempts an invocation may make when `control.maxiters` does not say
@@ -199,7 +199,33 @@ def paused_leaf(context: BuildContext) -> Paused | None:
     positions = context.positions(root)
     method = step_method(root, context, positions, tolerances_of(root.control, positions, context))
     u = jnp.zeros(positions.size, context.problem.u0.dtype)
-    return Paused(jnp.int64(0), method.start(u))
+    surfaces = Switching.of(root, context)
+    watch = None
+    if surfaces is not None and surfaces.lasts:
+        watch = Watch.unset(surfaces, u if root.frozen else None)
+    return Paused(jnp.int64(0), method.start(u), watch)
+
+
+def _watch(
+    carry: Carry,
+    part: MacroParts | None,
+    begin: Callable[[], tuple[Watch, Hindrance]],
+) -> tuple[Watch, Hindrance]:
+    """Return a leaf's mode and monitors when an invocation begins, or goes on after a change
+    of data."""
+    if part is None or carry.paused is None or carry.paused.watch is None:
+        return begin()
+    kept = carry.paused.watch
+    return lax.cond(part.continues, lambda: (kept, Hindrance.none()), begin)
+
+
+def _paused(
+    carry: Carry, part: MacroParts | None, attempts: jax.Array, carried: Carried, watch: Any
+) -> Paused | None:
+    """Return what the next part of an invocation starts from, if it has parts."""
+    if part is None or carry.paused is None:
+        return None
+    return Paused(attempts, carried, None if carry.paused.watch is None else watch)
 
 
 def _step_if(
@@ -464,7 +490,7 @@ def _with_given_steps(node: LeafNode, context: BuildContext, system: LeafSystem)
         held, status, watch = system.start.lasting(carry), carry.status, None
         if watcher is not None:
             frozen = system.frozen(equations, u, interval.t0, interval.dt, held)
-            watch, hindrance = watcher.begin(u, interval.t0, frozen)
+            watch, hindrance = _watch(carry, part, partial(watcher.begin, u, interval.t0, frozen))
             status = watcher.recorded(
                 status,
                 hindrance,
@@ -515,7 +541,7 @@ def _with_given_steps(node: LeafNode, context: BuildContext, system: LeafSystem)
             invocations=invocations,
             records=end.records,
             status=status,
-            paused=None if part is None else Paused(jnp.int64(0), method.after_change(end.carried)),
+            paused=_paused(carry, part, jnp.int64(0), method.after_change(end.carried), end.watch),
         )
         return advanced, local
 
@@ -626,7 +652,7 @@ def _with_chosen_steps(node: LeafNode, context: BuildContext, system: LeafSystem
             calls, now, watch = jnp.int64(0), equations, None
             if watcher is not None:
                 frozen = system.frozen(equations, u, t, interval.dt, held)
-                watch, hindrance = watcher.begin(u, t, frozen)
+                watch, hindrance = _watch(carry, part, partial(watcher.begin, u, t, frozen))
                 status = watcher.recorded(status, hindrance, **where, node_t=t)
                 now = watcher.in_mode(watch)
             unset = jnp.isnan(size) & (status.code == ReturnCode.Success)
@@ -872,9 +898,7 @@ def _with_chosen_steps(node: LeafNode, context: BuildContext, system: LeafSystem
             ).with_work(leaf_number, end.work),
             records=end.records,
             status=end.status,
-            paused=(
-                None if part is None else Paused(end.attempts, method.after_change(end.carried))
-            ),
+            paused=_paused(carry, part, end.attempts, method.after_change(end.carried), end.watch),
         )
         return advanced, local
 

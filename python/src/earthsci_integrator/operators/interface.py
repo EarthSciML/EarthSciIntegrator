@@ -435,6 +435,8 @@ class Surfaces:
     function is negative or positive."""
     state_free: np.ndarray
     """bool: whether its function depends on the time and the parameters alone."""
+    buffers: frozenset[int] | None = None
+    """The numbers of the forcing buffers that the functions read. `None` stands for all."""
 
 
 class SwitchingOperator(Operator, Protocol):

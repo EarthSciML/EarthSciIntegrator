@@ -141,6 +141,7 @@ class _Names:
         self._scalar: dict[str, bool] = {}
         self._varies: dict[str, bool] = {}
         self._reads_state: dict[str, bool] = {}
+        self._reads: dict[str, dict[str, bool]] = {}
 
     def _any(
         self, expression: Expression, holds: Callable[[str], bool], known: dict[str, bool]
@@ -165,6 +166,11 @@ class _Names:
     def varies(self, expression: Expression) -> bool:
         """Whether a value can change along a trajectory."""
         return self._any(expression, lambda name: name == "t" or name in self.states, self._varies)
+
+    def reads(self, expression: Expression, variable: str) -> bool:
+        """Whether an expression reads a variable that no equation defines."""
+        known = self._reads.setdefault(variable, {})
+        return self._any(expression, lambda name: name == variable, known)
 
     def reads_state(self, expression: Expression) -> bool:
         return self._any(
@@ -503,6 +509,21 @@ def with_shifts(
         return None
     zero = {number: _zeros(sites.sites[number].shape) for number in own}
     return _with_component(shifted, sites, "shift", zero)
+
+
+def read_by_sites(
+    document: Mapping[str, Any], sites: Sites, own: Sequence[int], candidates: Sequence[str]
+) -> list[int]:
+    """Return which of `candidates`, by their places, the operands of some sites read."""
+    names = _Names(document)
+    operands = [
+        side for number in own for side in (sites.sites[number].left, sites.sites[number].right)
+    ]
+    return [
+        place
+        for place, name in enumerate(candidates)
+        if any(names.reads(operand, name) for operand in operands)
+    ]
 
 
 def switching_document(

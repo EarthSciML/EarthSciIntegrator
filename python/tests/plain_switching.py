@@ -164,8 +164,12 @@ class PlainPath:
     located: int = 0
 
 
-def plain_path(alg, surfaces, u, t0, stops, *, reltol, abstol, dt0=None):
-    """Integrate one invocation of an explicit method with the PI controller, `dtmin` 0."""
+def plain_path(alg, surfaces, u, t0, stops, *, reltol, abstol, dt0=None, change=None):
+    """Integrate one invocation of an explicit method with the PI controller, `dtmin` 0.
+
+    `change(t)` changes the data that the functions read if some of it does at the stop `t`, and
+    returns whether the mode is then to be decided again.
+    """
     tab, path = tableau(alg), PlainPath()
     control, abstol = PlainController("PI", tab), np.broadcast_to(abstol, u.shape)
     dtmax, t, pending = stops[-1] - t0, t0, list(stops)
@@ -212,4 +216,8 @@ def plain_path(alg, surfaces, u, t0, stops, *, reltol, abstol, dt0=None):
         monitors = surfaces.monitors(u, t)
         path.states.append(u)
         path.modes.append(([*surfaces.side], [*surfaces.sliding]))
+        if lands and pending and change is not None and change(t):
+            surfaces.start(u, t)
+            path.modes.append(([*surfaces.side], [*surfaces.sliding]))
+            monitors = surfaces.monitors(u, t)
     return path

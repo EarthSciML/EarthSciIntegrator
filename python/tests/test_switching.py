@@ -14,148 +14,25 @@ import numpy as np
 import pytest
 
 from earthsci_integrator import Capacities, UnsupportedError, gradient, replay, run
-from earthsci_integrator.clock import build_clock, segment_inputs
 from earthsci_integrator.host.replay import Spans
 from earthsci_integrator.host.tape import LeafRecord
-from earthsci_integrator.operators.interface import DenseLayout, Surfaces, ok
-from earthsci_integrator.problem import Problem, StateLayout
+from earthsci_integrator.program import leaf as leaf_module
 from earthsci_integrator.program import switching
-from earthsci_integrator.program.carry import initial_carry, record_buffers
 from earthsci_integrator.program.context import build_context
 from earthsci_integrator.program.forcing import ForcingEpochs
 from earthsci_integrator.program.method import Equations
-from earthsci_integrator.program.nodes import build_node
-from earthsci_integrator.program.segment import build_segment
 from earthsci_integrator.schedule import (
     Adjoint,
     Control,
     Domain,
     FrozenOperator,
     Functional,
-    LinsolveSpec,
-    MacroStep,
     SequenceNode,
 )
 from hand_built import leaf
 from plain_run import spec_of
-from plain_switching import CannotGoOn, PlainSurfaces, plain_path
-
-ALONE = MacroStep()
-"""No macro step but the run itself."""
-
-
-class Switching:
-    """An operator given by `f(xp, u, t, side)` and its switching functions `g(xp, u, t)`.
-
-    Without shifts each comparison is `g >= 0`, whose zero side is 1, or `g > 0` where `strict`.
-    """
-
-    name = "switching"
-    depends_on_t = True
-    linear_in_u = False
-    reads = None
-
-    def __init__(self, f, g, states, surfaces, *, strict=(), state_free=(), name="switching"):
-        self.f, self.g, self.name = f, g, name
-        self.writes = np.arange(states) if isinstance(states, int) else np.asarray(states)
-        self.layout = DenseLayout(self.writes)
-        self.zero_side = np.array([-1 if i in strict else 1 for i in range(surfaces)], np.int8)
-        self.surfaces = Surfaces(
-            slots=np.arange(surfaces),
-            zero_side=self.zero_side,
-            state_free=np.isin(np.arange(surfaces), state_free),
-        )
-        self.traces = Counter()
-
-    def sides(self, u, p, t):
-        value = self.g(jnp, u, t)
-        strict = jnp.asarray(self.zero_side) < 0
-        if p.size > 1:  # the problem has one parameter
-            value = value - p[1:]
-        return jnp.where(jnp.where(strict, value > 0, value >= 0), 1, -1)
-
-    def rhs(self, u, p, t, forcing):
-        self.traces["rhs"] += 1
-        return ok(self.f(jnp, u, t, self.sides(u, p, t)))
-
-    def jac(self, u, p, t, forcing):
-        side = self.sides(u, p, t)
-        return ok(jax.jacfwd(lambda u: self.f(jnp, u, t, side))(u)[:, self.writes])
-
-    def ft(self, u, p, t, forcing):
-        side = self.sides(u, p, t)
-        return ok(jax.jacfwd(lambda t: self.f(jnp, u, t, side))(t))
-
-    def switching(self, u, p, t, forcing):
-        self.traces["functions"] += 1
-        return ok(self.g(jnp, u, t))
-
-    def plain(self, span, **options):
-        """Return the same for plain Python."""
-        return PlainSurfaces(
-            lambda u, t, side: self.f(np, u, t, np.array(side)),
-            lambda u, t: self.g(np, u, t),
-            tuple(self.zero_side.tolist()),
-            span,
-            **options,
-        )
-
-
-def problem_of(operator, u0, *more, tspan=(0.0, 4.0)):
-    return Problem(
-        name="switching",
-        layout=StateLayout.of({f"x{i}": () for i in range(len(u0))}),
-        u0=np.array(u0, float),
-        param_names=("p0",),
-        p=np.array([1.0]),
-        tspan=tspan,
-        operators={each.name: each for each in (operator, *more)},
-        surfaces=operator.surfaces.slots.size,
-        explain_surface="number {}".format,
-    )
-
-
-def spec_for(operator, u0, *more, alg="Tsit5", tf=4.0, dt=None, outputs=None, **options):
-    control = Control(reltol=1e-6, abstol=1e-8, dt0=options.pop("dt0", None))
-    if alg != "Tsit5":
-        options |= {"linsolve": LinsolveSpec(kind="dense_lu"), "jacobian": "symbolic"}
-    history = options.pop("history", True)
-    node = leaf("root", operator.name, alg=alg, dt=None, **{"control": control, **options})
-    step = ALONE if dt is None else None
-    problem = problem_of(operator, u0, *more, tspan=(0.0, tf))
-    return spec_of(problem, node, (0.0, tf), dt, outputs, step=step, history=history)
-
-
-def steps_of(result):
-    records = [record for record in result.tape.records if isinstance(record, LeafRecord)]
-    return np.array([step for record in records for step in record.steps])
-
-
-@pytest.fixture
-def modes(monkeypatch):
-    """Collect the mode at the start of each invocation and after each accepted step."""
-    seen = []
-
-    def collect(taken, side, sliding):
-        if taken:
-            seen.append((side.tolist(), np.flatnonzero(sliding).tolist()))
-
-    begin, settle = switching.Watcher.begin, switching.Watcher.settle
-
-    def begun(self, *args):
-        watch, hindrance = begin(self, *args)
-        jax.debug.callback(collect, True, *watch.mode, ordered=True)
-        return watch, hindrance
-
-    def settled(self, watch, ending, u, t, advances, moved):
-        after = settle(self, watch, ending, u, t, advances, moved)
-        jax.debug.callback(collect, advances, *after[0].mode, ordered=True)
-        return after
-
-    monkeypatch.setattr(switching.Watcher, "begin", begun)
-    monkeypatch.setattr(switching.Watcher, "settle", settled)
-    return seen
-
+from plain_switching import CannotGoOn, plain_path
+from switching_problem import Switching, lowered, problem_of, spec_for, steps_of
 
 # Four cells that meet a surface which moves. The first slides along it to the end, the second
 # crosses it, the third slides and leaves, and the last does not reach it. A fifth surface is a
@@ -494,18 +371,6 @@ def test_neither_crossings_nor_macro_steps_add_to_the_program():
     assert once.compilations == often.compilations == longer.compilations == 1
 
 
-def lowered(spec):
-    """Return the text of a run's program."""
-    context = build_context(spec)
-    clock = build_clock(spec, context)
-    carry = initial_carry(context, spec.problem.u0, spec.problem.p, 0.0)
-    sizes = {"recoveries": 0, "samples": 0, "clips": 0, "intervals": 0}
-    records = record_buffers(context, carry, steps=8, masks=(), checkpoints=2, **sizes)
-    inputs = segment_inputs(clock, context, 0, 1, capacity=1)
-    segment = build_segment(build_node(context.config.schedule, context))
-    return jax.jit(segment).lower(carry._replace(records=records), inputs).as_text()
-
-
 def test_a_program_makes_no_host_calls():
     text = lowered(sliding())
     assert "while" in text
@@ -525,6 +390,44 @@ def test_only_a_leaf_with_surfaces_that_chooses_its_steps_locates_them():
 
     assert text(operator, 0.25) == text(plain, 0.25)
     assert text(operator, None) != text(plain, None)
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"alg": "Tsit5"},
+        {"alg": "Tsit5", "outputs": [1.0, 2.5, 4.0], "dt": 0.5},
+        {"alg": "Tsit5", "domain": Domain(nonnegative=("x0",), on_violation="clip")},
+        {"alg": "TRBDF2"},
+        {"alg": "Rodas4"},
+    ],
+)
+def test_a_leaf_without_surfaces_has_the_program_of_one_that_cannot_locate_any(
+    options, monkeypatch
+):
+    """The other program is made from operators that say nothing of surfaces, by a leaf that does
+    not look for any."""
+    plain = one_surface(lambda t: 1.0, lambda t: -2.0)
+    plain.surfaces = None
+
+    def text():
+        spec = spec_for(CELLS, [0.0], **options)
+        return lowered(
+            replace(spec, problem=replace(spec.problem, operators={plain.name: plain}, surfaces=0))
+        )
+
+    made = text()
+    del plain.surfaces
+
+    def absent(*args, **kwargs):
+        raise AssertionError("a leaf without switching surfaces uses what locates them")
+
+    monkeypatch.setattr(switching.Switching, "of", lambda node, context: None)
+    for name in ("Watcher", "Located", "InMode"):
+        monkeypatch.setattr(switching, name, absent)
+    monkeypatch.setattr(leaf_module, "Watcher", absent)
+    monkeypatch.setattr(leaf_module, "Located", absent)
+    assert made == text()
 
 
 # Runs again

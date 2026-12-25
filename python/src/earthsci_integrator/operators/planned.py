@@ -144,7 +144,9 @@ class PlannedOperator:
     def buffers(self) -> frozenset[int]:
         """The numbers of the forcing buffers it reads, those for its observeds included."""
         own = self.right_hand_side, self.jacobian, self.time_derivative
-        documents = (*own, *(sampler.document for sampler in self.samplers))
+        documents = [*own, *(sampler.document for sampler in self.samplers)]
+        if self.switches is not None:
+            documents += [self.switches.functions, *self.switches.shifted.values()]
         return frozenset(i for document in documents if document for i in document.forcing)
 
     @property

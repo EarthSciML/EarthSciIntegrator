@@ -49,6 +49,7 @@ from .sites import (
     Sites,
     discover,
     function_name,
+    read_by_sites,
     shift_name,
     switching_document,
     with_shifts,
@@ -299,7 +300,7 @@ def plan_problem(files: "PlanFiles", data: Mapping[str, DataBuffer]) -> Problem:
                 raise ConfigError(f"{path} has other fields with its comparisons shifted")
             shifted[path] = made
         path = _path(files, name, "rhs")
-        functions = switching_document(json.loads(files.documents[path].content), sites, own)
+        content = json.loads(files.documents[path].content)
         return SwitchingDocuments(
             surfaces=Surfaces(
                 slots=np.concatenate(
@@ -314,8 +315,9 @@ def plan_problem(files: "PlanFiles", data: Mapping[str, DataBuffer]) -> Problem:
                 state_free=np.concatenate(
                     [np.full(sites.sites[number].cells, sites_of[name][number]) for number in own]
                 ),
+                buffers=frozenset(read_by_sites(content, sites, own, data_names)),
             ),
-            functions=rewritten(path, functions, (), COMPONENT),
+            functions=rewritten(path, switching_document(content, sites, own), (), COMPONENT),
             outputs=tuple(map(function_name, own)),
             shifted=shifted,
             shifts=shifts,
