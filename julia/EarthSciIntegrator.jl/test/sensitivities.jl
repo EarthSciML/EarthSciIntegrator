@@ -146,23 +146,27 @@ same_tangents(S, R) = S.names == R.names && S.times == R.times && S.states == R.
         @test same_steps
     end
 
-    # x' = -a x (1 + x) before t = `at` and 10 times that after: a leaf with a
-    # switching surface keeps each step's mode, and a step that crosses the
-    # surface is refused, since the crossing's time would move too.
-    @testset "moving steps of a leaf with switching surfaces, $alg" for alg in ("BS3", "Rodas4")
-        function switched(at)
+    # x' = -a x (1 + x), and 3 times that once `cond` fails: the step to the
+    # crossing ends where the switching function is 0, at a time that moves
+    # with what the function reads. Steps held fixed take none of that.
+    @testset "moving steps across a switching surface, $alg" for alg in ("BS3", "Rosenbrock23", "Rodas4")
+        op(o, args...) = Dict("op" => o, "args" => Any[args...])
+        function switched(cond)
             model = JSON.parsefile(joinpath(CONF, "toys", "switch_cross.esm"))
             m = model["models"]["M"]
-            m["variables"]["x"]["default"] = 1.0
-            m["variables"]["a"]["default"] = 0.01
-            rate(c) = Dict("op" => "*", "args" => Any[c, "a", "x", Dict("op" => "+", "args" => Any[1, "x"])])
-            m["equations"][1]["rhs"] = Dict("op" => "ifelse", "args" => Any[Dict("op" => "<", "args" => Any["t", at]), rate(-1), rate(-10)])
+            for (n, v) in ("x" => 1.0, "a" => 0.01, "x_c" => 0.4)
+                m["variables"][n]["default"] = v
+            end
+            rate(c) = op("*", c, "a", "x", op("+", 1, "x"))
+            m["equations"][1]["rhs"] = op("ifelse", cond, rate(-1), rate(-3))
             rc = JSON.parsefile(joinpath(CONF, "switching", "cross.TRBDF2.run.json"))
             rc["schedule"]["alg"] = alg
             # At the case's tight tolerance the moving steps change the
             # derivative by less than differences can show.
-            merge!(rc["schedule"]["control"], Dict("reltol" => 1.0e-5, "abstol" => 1.0e-7))
-            alg == "Rodas4" && (rc["schedule"]["linsolve"] = "dense_lu")
+            # Rosenbrock23's differences are lost in rounding at 1e-5.
+            rtol = alg == "Rosenbrock23" ? 1.0e-4 : 1.0e-5
+            merge!(rc["schedule"]["control"], Dict("reltol" => rtol, "abstol" => rtol / 100))
+            alg == "BS3" || (rc["schedule"]["linsolve"] = "dense_lu")
             dir = mktempdir()
             write(joinpath(dir, "model.esm"), JSON.json(model))
             rc["model"] = joinpath(dir, "model.esm")
@@ -171,17 +175,49 @@ same_tangents(S, R) = S.names == R.names && S.times == R.times && S.states == R.
             run, _ = build_plan_run(joinpath(dir, "plan"))
             return forward!(run; history = true)
         end
-        run = switched(1000)
-        @test any(n -> n isa EarthSciIntegrator.LeafNode && EarthSciIntegrator.leaf_switching(n, run.p) !== nothing, EarthSciIntegrator.allnodes(run.root))
-        S = sensitivities(run; wrt = ["params:M.a"], dt_tangents = true)
-        @test S.states[end] != sensitivities(run; wrt = ["params:M.a"]).states[end]
-        i = findfirst(==("M.a"), run.prob.pnames)
-        a = run.p[i]
-        rerun(s) = (run.p[i] = a * (1 + s); copy(forward!(run; history = true).u))
-        @test difference(S, 1, rerun; scale = a) <= 1.0e-7
-        crossing = switched(75)
-        @test_throws "crosses a switching surface" sensitivities(crossing; wrt = ["params:M.a"], dt_tangents = true)
-        @test all(isfinite, sensitivities(crossing; wrt = ["params:M.a"]).states[end])
+        wrt = ["params:M.a", "params:M.x_c"]
+        directions = ["x0" => (; u0 = [1.0])]
+        # Never crossed; at a time; where the state reaches x_c; at the time x_c gives.
+        for (name, cond) in (
+                "none" => op("<", "t", 1000), "time" => op("<", "t", 75),
+                "state" => op(">", "x", "x_c"), "parameter" => op("<", op("*", "t", "x_c"), 30),
+            )
+            run = switched(cond)
+            S = sensitivities(run; wrt, directions, dt_tangents = true)
+            fixed = sensitivities(run; wrt, directions)
+            @test same_tangents(sensitivities(run; wrt, directions, dt_tangents = true, chunk = 1), S)
+            p, u0 = copy(run.p), copy(run.u0)
+            for (q, n) in enumerate(S.names)
+                i = findfirst(==(n), run.prob.pnames)
+                function rerun(s)
+                    i === nothing ? (run.u0 .= u0 .+ s) : (run.p[i] = p[i] * (1 + s))
+                    u = copy(forward!(run; history = true).u)
+                    run.u0 .= u0
+                    run.p .= p
+                    return u
+                end
+                if n == "M.x_c" && name in ("none", "time")
+                    @test iszero(S.states[end][:, q]) && rerun(1.0e-4) == rerun(0.0)
+                else
+                    scale = i === nothing ? 1.0 : p[i]
+                    @test difference(S, q, rerun; scale, steps = (1.0e-6, 1.0e-5, 3.0e-5, 1.0e-4, 3.0e-4)) <= 2.0e-6
+                    @test S.states[end][:, q] != fixed.states[end][:, q]
+                end
+            end
+            name in ("state", "parameter") && @test iszero(fixed.states[end][:, 2]) && !iszero(S.states[end][:, 2])
+        end
+        # A sliding step combines both sides (spec/methods.md §16.5).
+        if alg == "BS3"
+            rc = JSON.parsefile(joinpath(CONF, "switching", "slide.TRBDF2.run.json"))
+            rc["schedule"]["alg"] = alg
+            rc["model"] = normpath(joinpath(CONF, "switching", rc["model"]))
+            dir = mktempdir()
+            write(joinpath(dir, "run.json"), JSON.json(rc))
+            write_plan(plan(joinpath(dir, "run.json")), joinpath(dir, "plan"))
+            run, _ = build_plan_run(joinpath(dir, "plan"))
+            forward!(run; history = true)
+            @test_throws "sliding on a switching surface" sensitivities(run; wrt = ["params:M.a"], dt_tangents = true)
+        end
     end
 
     # Every kind of input of a planned run, which starts from its `ic`

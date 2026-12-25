@@ -23,19 +23,20 @@ end
 end
 
 """
-    at_recorded(h, steps, n) -> h
+    at_recorded(h, t, steps, n) -> h
 
 `h`, the size of an attempt that may become accepted step `n`, with the value
-recorded in `steps` when the two agree to a relative 1e-6, its tangent kept.
+recorded in `steps` when the two agree to a relative 1e-6, or to the
+tolerance a crossing is located to (spec/methods.md §16.6), its tangent kept.
 A document's dual evaluation may differ from the run's in the last bits
 (spec/operator-interface.md §9), and so may the sizes computed from it; this
 keeps the difference from growing over the steps.
 """
-at_recorded(h, ::Nothing, n) = h
-function at_recorded(h::T, steps, n) where {T <: ForwardDiff.Dual}
+at_recorded(h, t, ::Nothing, n) = h
+function at_recorded(h::T, t, steps, n) where {T <: ForwardDiff.Dual}
     n <= length(steps) || return h
     v = steps[n][2]
-    return abs(_f64(h) - v) <= 1.0e-6 * abs(v) ? T(v, ForwardDiff.partials(h)) : h
+    return abs(_f64(h) - v) <= max(1.0e-6 * abs(v), 100 * eps(abs(_f64(t)))) ? T(v, ForwardDiff.partials(h)) : h
 end
 
 """The first stop strictly after `t`; `stops` is sorted and ends with the interval end."""
@@ -179,17 +180,43 @@ needs_end_value(leaf::LeafNode, isroot::Bool) = isroot || !(leaf.dt === :step ||
 _values(x) = eltype(x) <: Float64 ? x : map(primal, x)
 
 """
-A step whose size carries a tangent crosses a switching surface: the
-crossing's time would move with the inputs, which is not implemented
-(spec/adjoint.md §2.3).
+    crossing_size(leaf, sw, mon, u, p, t, hi, step) -> h
+
+The size `hi` of an event step (spec/methods.md §16.6) with its tangent
+(spec/adjoint.md §2.3). The step from `(u, t)` ends where the switching
+function `g` of the surface it reaches is 0, so with `τ = t + h` its end,
+`dτ = -(dg at τ held) / (dg/dτ)`, both through the step, and `dh = dτ - dt`.
+Where no moving input reaches `g` at a held `τ`, the crossing's time is fixed,
+whatever its rate. `step(u, p, x)` takes the step of size `x`.
 """
-refuse_moving_crossing(leaf, t, h) = throw(
-    UnsupportedError(
-        "sensitivities with dt_tangents = true: leaf $(leaf.id) crosses a switching surface in the step from " *
-            "t = $(_f64(t)) of size $(_f64(h)); the time of the crossing would move too, which is not implemented " *
-            "(spec/adjoint.md §2.3)"
+function crossing_size(leaf, sw, mon, u::Vector{T}, p, t::T, hi::Float64, step) where {T <: ForwardDiff.Dual}
+    ended = -ForwardDiff.partials(t)
+    refuse(why) = throw(
+        UnsupportedError(
+            "sensitivities with dt_tangents = true: the time at which leaf $(leaf.id) crosses a switching surface " *
+                "after t = $(_f64(t)) has no derivative: $why (spec/adjoint.md §2.3)"
+        )
     )
-)
+    function g(u, p, t, h)
+        end_ = step(u, p, t, h)
+        end_ === nothing && refuse("the step to it fails")
+        return with_step_start(() -> switching_values(sw, end_, p, t + h), t)
+    end
+    held = g(u, p, t, T(hi, ended))
+    # The surface reached first, the smallest monitor (§16.6).
+    at = [i for i in eachindex(held) if mon[i] >= 0]
+    i = argmin(i -> sw.mode.side[i] * _f64(held[i]), at)
+    moved = ForwardDiff.partials(held[i])
+    iszero(moved) && return T(hi, ended)
+    # The size alone moves: no tangent in the state, parameters, data or start.
+    still(x) = T.(_values(x))
+    alone = T(hi, ForwardDiff.Partials(ntuple(_ -> 1.0, Val(ForwardDiff.npartials(T)))))
+    rate = task_local_storage(FORCING_TANGENT_KEY, nothing) do
+        ForwardDiff.partials(g(still(u), still(p), T(_f64(t)), alone)[i])[1]
+    end
+    (iszero(rate) || !isfinite(rate)) && refuse("the switching function's rate there is $rate")
+    return T(hi, ended - moved / rate)
+end
 
 """
     leaf_forward(leaf, cs, u, p, ta, tb, path, Δmacro, stops; sample, end_value, step_params, recorded) -> LeafOutcome
@@ -253,6 +280,7 @@ function _leaf_forward(leaf, cs::StepController{T}, u0, p, ta, tb, path, Δmacro
     swops = sw === nothing ? leaf.ops : Switched(leaf.ops, sw)
     fsw(pp) = (out, x, τ) -> eval_rhs!(out, swops, x, pp, τ)
     mon = sw === nothing ? Float64[] : sw_begin!(sw, _values(u), _values(p), ta, Δ)
+    sw === nothing || T === Float64 || check_differentiable_mode(sw)
     # A located crossing (§16.6): the step's start and the bracket (lo, hi]
     # of sizes its first crossing lies in.
     event = nothing
@@ -318,8 +346,8 @@ function _leaf_forward(leaf, cs::StepController{T}, u0, p, ta, tb, path, Δmacro
         ev = (event !== nothing && event[1] == _f64(t) && event[3] <= hc0) ? event : nothing
         hc = ev === nothing ? hc0 : convert(T, ev[3])
         h, isstop = stop_rule(t, hc, ts)
-        h = at_recorded(h, recorded, rec.accepted + 1)
         is_event = ev !== nothing && h > ev[2]
+        h = at_recorded(h, t, recorded, rec.accepted + 1)
         iter += 1
         # Limits and return codes (spec/methods.md §12), checked before the attempt
         # in OrdinaryDiffEq's order (SciMLBase `check_error`). A step sized by
@@ -344,8 +372,8 @@ function _leaf_forward(leaf, cs::StepController{T}, u0, p, ta, tb, path, Δmacro
             push!(rec.steps, (_f64(t), _f64(h)))
             rec.accepted += 1
             if sw !== nothing
-                mon, changed = sw_after_step!(sw, mon, _values(u), _values(p), _f64(t), ts, _f64(h))
-                changed && T !== Float64 && refuse_moving_crossing(leaf, t, h)
+                mon, _ = sw_after_step!(sw, mon, _values(u), _values(p), _f64(t), ts, _f64(h))
+                T === Float64 || check_differentiable_mode(sw)
             end
             t = convert(T, ts)
             fsal = nothing
@@ -395,20 +423,24 @@ function _leaf_forward(leaf, cs::StepController{T}, u0, p, ta, tb, path, Δmacro
                 tnew = isstop ? convert(T, ts) : t + h
                 if sw !== nothing && !is_event &&
                         sw_crossed(mon, with_step_start(() -> monitors(sw, _values(unew), _values(p), _f64(tnew)), t))
-                    T === Float64 || refuse_moving_crossing(leaf, t, h)
                     # spec/methods.md §16.6: the step crosses a switching
                     # surface. It is not taken; the crossing is located and
                     # the next attempt ends there.
+                    # With tangents it is located on the values, as the run
+                    # did, and the end of the bracket then gets its own.
                     lo, hi = let u = u, t = t, hist = hist, fsal = fsal, fsal_h = fsal_h
-                        step = x -> begin
-                            kx = (reuse_stage && fsal !== nothing && (!leaf_bound || fsal_h == x)) ? fsal : nothing
-                            px = pstep(x)
+                        function step(u, p, t, x, stored)
+                            kx = (reuse_stage && stored !== nothing && (!leaf_bound || _f64(fsal_h) == _f64(x))) ? stored : nothing
+                            px = step_params === nothing ? apply_bindings(p, lb, x, 0.0, 0.0) : step_params(x)
                             held && freeze!(leaf.ops, u, px, t, x)
                             r = forward_attempt(ctx, leaf, fsw, px, u, t, x, kx, adaptive, hist, sw, false, workspace, end_value)
                             nf += r.nf
-                            r.newton_fail || r.singular ? nothing : r.u
+                            return r.newton_fail || r.singular ? nothing : r.u
                         end
-                        with_step_start(() -> sw_locate(sw, mon, p, h, t, step), t)
+                        uv, pv, kv = _values(u), _values(p), fsal === nothing ? nothing : _values(fsal)
+                        lo, hi = with_step_start(() -> sw_locate(sw, mon, pv, _f64(h), _f64(t), x -> step(uv, pv, _f64(t), x, kv)), t)
+                        T === Float64 || (hi = crossing_size(leaf, sw, mon, u, p, t, hi, (u, p, t, x) -> step(u, p, t, x, nothing)))
+                        lo, hi
                     end
                     event = (_f64(t), lo, hi)
                     continue
@@ -464,7 +496,7 @@ function _leaf_forward(leaf, cs::StepController{T}, u0, p, ta, tb, path, Δmacro
         u = unew
         if sw !== nothing
             mon, changed = sw_after_step!(sw, mon, _values(u), _values(p), _f64(t), _f64(tnew), _f64(h))
-            changed && T !== Float64 && refuse_moving_crossing(leaf, t, h)
+            T === Float64 || check_differentiable_mode(sw)
             changed && (fsal = nothing)
         end
         t = tnew
