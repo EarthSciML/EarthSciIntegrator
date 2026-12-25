@@ -86,6 +86,11 @@ mutable struct Run
     # A plan's handed-on observeds' spans on `root` (spec/plan.md §6.14,
     # D262), or `nothing`.
     handed::Any
+    # The data-fed parameters `forcing:` entries of `wrt` match (spec/adjoint.md
+    # §6.3, D286), and the plan's `gradient_output` (spec/plan.md §7.6) when
+    # their gradients go to Zarr stores, else `nothing`.
+    wrt_forcing::Vector{String}
+    gradient_output::Any
 end
 
 """
@@ -396,6 +401,7 @@ function build_run(
     functional = nothing
     wrt_u0 = false
     wrt_p = Int[]
+    wrt_forcing = String[]
     bound = Int[]
     for n in nodes
         (n isa LeafNode || n isa MapNode) || continue
@@ -489,11 +495,20 @@ function build_run(
                 sel = [i for (i, n) in enumerate(prob.pnames) if occursin('[', n) && occursin(pat, first(split(n, '[')))]
                 isempty(sel) && throw(ConfigError("wrt '$w' matches no field of the problem (a planned problem holds a field when built with it)"))
                 append!(wrt_p, sel)
+            elseif startswith(w, "forcing:")
+                # Data-fed parameters (spec/adjoint.md §6.3, D286): those some
+                # planned operator reads, differentiated per provider record.
+                F = problem_forcing(prob)
+                pat = _glob(w[9:end])
+                sel = F === nothing ? String[] : [n for n in F.names if occursin(pat, n)]
+                isempty(sel) && throw(ConfigError("wrt '$w' matches no data-fed parameter the run reads"))
+                append!(wrt_forcing, sel)
             else
-                throw(UnsupportedError("wrt '$w': only u0, params and fields are implemented in this stage"))
+                throw(UnsupportedError("wrt '$w': only u0, params, fields and forcing are implemented in this stage"))
             end
         end
         sort!(unique!(wrt_p))
+        sort!(unique!(wrt_forcing))
         # operator-interface.md §3: vjp_p is required when an adjoint is taken
         # with respect to p; a Rosenbrock adjoint needs hess_u, and hess_p with
         # respect to p, and ft_vjp_u, ft_vjp_p for operators that depend on t
@@ -505,22 +520,31 @@ function build_run(
             need = isempty(wrt_p) ? [:vjp_u] : [:vjp_u, :vjp_p]
             # hess_u is zero for an operator linear in u, and is not called
             # for it (operator-interface.md §3).
-            if leaf.method isa IMEXEulerMethod && leaf.method.linearized && (leaf.imex === nothing || op in leaf.imex[2].ops)
-                # The linearized step's adjoint is a one-stage Rosenbrock adjoint (D43).
+            # The linearized step's adjoint is a one-stage Rosenbrock adjoint (D43).
+            linearized = leaf.method isa IMEXEulerMethod && leaf.method.linearized && (leaf.imex === nothing || op in leaf.imex[2].ops)
+            timed = leaf.method isa RosenbrockMethod && leaf.method.uses_ft && depends_on_t(op)
+            if linearized || leaf.method isa RosenbrockMethod
                 linear_in_u(op) || push!(need, :hess_u)
                 isempty(wrt_p) || push!(need, :hess_p)
             end
-            if leaf.method isa RosenbrockMethod
-                linear_in_u(op) || push!(need, :hess_u)
-                isempty(wrt_p) || push!(need, :hess_p)
-                if leaf.method.uses_ft && depends_on_t(op)
-                    push!(need, :ft_vjp_u)
-                    isempty(wrt_p) || push!(need, :ft_vjp_p)
-                end
+            if timed
+                push!(need, :ft_vjp_u)
+                isempty(wrt_p) || push!(need, :ft_vjp_p)
             end
             for call in need
                 provides(op, call) ||
                     throw(ConfigError("operator '$(opname(op))' of leaf $(leaf.id) does not provide $call, which the adjoint needs"))
+            end
+            # D286: the forcing products mirror the parameter products for an
+            # operator that reads a parameter of the forcing gradient.
+            if !isempty(wrt_forcing)
+                fneed = ["vjp_forcing"]
+                (linearized || leaf.method isa RosenbrockMethod) && push!(fneed, "hess_forcing")
+                timed && push!(fneed, "ft_vjp_forcing")
+                k = missing_forcing_product(op, fneed, wrt_forcing)
+                k === nothing || throw(
+                    ConfigError("operator '$(opname(op))' of leaf $(leaf.id) reads a parameter of the forcing gradient and does not provide $k, which the adjoint needs")
+                )
             end
             if !isempty(wrt_p)
                 missing = missing_parameter_column(op, wrt_p)
@@ -538,7 +562,8 @@ function build_run(
         Tuple{Float64, Vector{Float64}}[], Tuple{Float64, Vector{Float64}}[], planned_output, 0.0,
         Float64[], 0, 0, 0, "Default", "", 0.0, limits,
         Dict{String, Float64}(), Dict{String, Float64}[], nothing,
-        prob.handed === nothing ? nothing : handed_runtime(prob.handed[1], prob.handed[2], prob.handed[3], root)
+        prob.handed === nothing ? nothing : handed_runtime(prob.handed[1], prob.handed[2], prob.handed[3], root),
+        wrt_forcing, nothing
     )
 end
 
@@ -1143,6 +1168,8 @@ function _forward_run!(run::Run, checkpoints, io, keep_history)
         end
     end
     run.tape = Tape()
+    # D286: a forcing gradient's epochs, before the first invocation.
+    isempty(run.wrt_forcing) || record_forcing_epochs!(run.tape, run)
     run.checkpoints = checkpoints
     run.outputs = [(run.tspan[1], copy(run.u0))]
     run.accepted = run.rejected = run.nf = 0
@@ -1379,7 +1406,9 @@ function replay(run::Run, u0 = run.u0, p = run.p; tape::Tape = run.tape)
         throw(ReplayMismatchError("replay requires a recorded tape"))
     end
     T = promote_type(eltype(u0), eltype(p))
-    u = convert(Vector{T}, copy(u0))
+    # spec/adjoint.md §6.2 (D287): from the plan's `ic` equations, the
+    # initial state moves with the parameters and data they read.
+    u = convert(Vector{T}, copy(initial_tangent(run, u0, p)))
     pp = convert(Vector{T}, copy(p))
     outputs = Tuple{Float64, Vector{T}}[]
     times = run.output_times
