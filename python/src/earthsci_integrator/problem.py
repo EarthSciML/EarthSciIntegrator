@@ -1,0 +1,175 @@
+"""What is integrated, and the options of a run."""
+
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Literal
+
+import jax
+import numpy as np
+
+from .errors import ConfigError
+from .operators.interface import MapOperator, Operator
+from .schedule import RunConfig
+
+
+@dataclass(frozen=True)
+class StateVariable:
+    """One state of the model: a scalar, or an array stored column-major."""
+
+    name: str
+    offset: int
+    """The canonical position of its first element."""
+    shape: tuple[int, ...] = ()
+    index_sets: tuple[str, ...] = ()
+    """The name of each dimension, or nothing when the problem does not name them."""
+
+    @property
+    def size(self) -> int:
+        return int(np.prod(self.shape, dtype=np.int64))
+
+
+@dataclass(frozen=True)
+class StateLayout:
+    """The canonical order of the model state: its variables one after another."""
+
+    variables: tuple[StateVariable, ...]
+
+    def __post_init__(self) -> None:
+        offset = 0
+        for variable in self.variables:
+            if variable.offset != offset:
+                raise ConfigError(
+                    f"state {variable.name!r} starts at {variable.offset}, not at {offset}"
+                )
+            offset += variable.size
+
+    @classmethod
+    def of(cls, shapes: Mapping[str, tuple[int, ...]]) -> "StateLayout":
+        """Return the layout of states with these shapes, in the mapping's order."""
+        variables = []
+        offset = 0
+        for name, shape in shapes.items():
+            variables.append(StateVariable(name, offset, tuple(shape)))
+            offset += variables[-1].size
+        return cls(tuple(variables))
+
+    @property
+    def size(self) -> int:
+        """The number of degrees of freedom."""
+        return sum(variable.size for variable in self.variables)
+
+    def positions(self, name: str) -> np.ndarray:
+        """Return the canonical positions of one state's elements."""
+        for variable in self.variables:
+            if variable.name == name:
+                return np.arange(variable.offset, variable.offset + variable.size)
+        raise ConfigError(f"the problem has no state {name!r}")
+
+
+@dataclass(frozen=True, kw_only=True, eq=False)
+class Problem:
+    """A model: its operators, its layout, and its default state and parameters."""
+
+    name: str
+    layout: StateLayout
+    u0: np.ndarray
+    param_names: tuple[str, ...]
+    p: np.ndarray
+    tspan: tuple[float, float]
+    operators: Mapping[str, Operator]
+    maps: Mapping[str, MapOperator] = field(default_factory=dict)
+    invariants: tuple[np.ndarray, ...] = ()
+    """Weight vectors whose dot products with the state a run conserves."""
+    documents: tuple[str, ...] = ()
+    """The name of each document, indexed by the number a `DocumentFault` carries."""
+
+    def __post_init__(self) -> None:
+        if self.u0.shape != (self.layout.size,):
+            raise ConfigError(
+                f"problem {self.name!r}: the initial state has shape {self.u0.shape}, "
+                f"and its layout has {self.layout.size} degrees of freedom"
+            )
+        if not np.issubdtype(self.u0.dtype, np.floating):
+            raise ConfigError(f"problem {self.name!r}: the initial state is not floating-point")
+        if self.p.shape != (len(self.param_names),):
+            raise ConfigError(
+                f"problem {self.name!r}: {self.p.size} parameter values "
+                f"for {len(self.param_names)} parameters"
+            )
+
+
+@dataclass(frozen=True, kw_only=True)
+class Capacities:
+    """The sizes of a program's fixed arrays. `None`: the runtime chooses.
+
+    A size never changes what is computed, except that results of different lane
+    capacities agree to rounding only.
+    """
+
+    macro_steps: int | None = None
+    """Macro steps one program call can take."""
+    accepted_steps: int | None = None
+    """Step records one program call can keep."""
+    recoveries: int | None = None
+    """Records of recovered solves one program call can keep."""
+    lanes: int | None = None
+    """Cells, shards or groups advanced together."""
+
+    def __post_init__(self) -> None:
+        for name in self.__dataclass_fields__:
+            value = getattr(self, name)
+            if value is not None and value < 1:
+                raise ConfigError(f"the capacity {name} must be at least 1, not {value}")
+
+
+@dataclass(frozen=True, kw_only=True)
+class RunOptions:
+    """Options of this runtime. None of them is part of a run configuration or a plan."""
+
+    device: jax.Device | None = None
+    """`None`: JAX's default device."""
+    capacities: Capacities = Capacities()
+    history: bool = False
+    """Whether to keep the whole tape and a checkpoint at every macro-step boundary."""
+    checkpoint_dir: Path | None = None
+    """An existing directory for the checkpoints. `None`: they are kept in memory."""
+    compile_size: Literal["auto", "unrolled", "loop"] = "auto"
+    """Whether repeated parts of a schedule are written out or compiled as loops."""
+    disable_jit: bool = False
+    """Run the same functions without compiling them, for debugging."""
+
+
+@dataclass(frozen=True, kw_only=True)
+class DataOptions:
+    """How a plan finds the data its model reads."""
+
+    cache_dir: Path | None = None
+    url_overrides: Mapping[str, str] = field(default_factory=dict)
+    model: Path | None = None
+    """The model file, when it is not where the plan says."""
+    passes: Mapping[str, bool] = field(default_factory=dict)
+    """The optimization passes of the document compiler to turn on or off."""
+
+
+@dataclass(frozen=True, kw_only=True, eq=False)
+class RunSpec:
+    """Everything that defines a run except the state and parameters it starts from."""
+
+    problem: Problem
+    config: RunConfig
+    tspan: tuple[float, float]
+    output_times: np.ndarray
+    """The times at which the state is reported, ascending, in (t0, t_f]."""
+    forcing_times: np.ndarray = field(default_factory=lambda: np.empty(0))
+    """The times at which a forcing buffer changes, ascending, in (t0, t_f]."""
+    options: RunOptions = RunOptions()
+
+    def __post_init__(self) -> None:
+        t0, tf = self.tspan
+        if not t0 < tf:
+            raise ConfigError(f"the run interval [{t0}, {tf}] is empty")
+        for name in ("output_times", "forcing_times"):
+            times = getattr(self, name)
+            if np.any(np.diff(times) <= 0) or np.any(times <= t0) or np.any(times > tf):
+                raise ConfigError(f"{name} must increase and lie in ({t0}, {tf}]")
