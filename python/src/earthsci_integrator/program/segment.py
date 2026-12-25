@@ -1,27 +1,54 @@
 """The segment program: a loop over macro steps."""
 
 import jax
+import jax.numpy as jnp
+from jax import lax
 
-from ..errors import UnsupportedError
-from .carry import Carry, Interval, NodeFunction, SegmentInputs, SegmentProgram
+from .carry import (
+    Carry,
+    Interval,
+    Local,
+    NodeFunction,
+    SegmentInputs,
+    SegmentProgram,
+    make_interval,
+)
+from .status import ReturnCode
 
 
 def begin_segment(carry: Carry) -> Carry:
     """Return `carry` with everything that is counted per call at zero.
 
-    These are `clock.done_in_segment`, `cursors`, `records.fill` and `records.full`.
+    These are `clock.done_in_segment`, `cursors`, and the counts and the flag of `records`.
     """
-    raise UnsupportedError("the segment program")
+    records = carry.records
+    return carry._replace(
+        clock=carry.clock._replace(done_in_segment=jnp.zeros_like(carry.clock.done_in_segment)),
+        cursors=jnp.zeros_like(carry.cursors),
+        records=records._replace(
+            fill=jnp.zeros_like(records.fill),
+            needed=jnp.zeros_like(records.needed),
+            full=jnp.zeros_like(records.full),
+        ),
+    )
 
 
 def macro_interval(carry: Carry, inputs: SegmentInputs) -> Interval:
     """Return the interval of the next macro step."""
-    raise UnsupportedError("the segment program")
+    row = carry.clock.done_in_segment
+    return make_interval(inputs.macro_t0[row], inputs.macro_t1[row])
 
 
 def end_macro(carry: Carry, interval: Interval) -> Carry:
     """Return `carry` with its clock moved to the end of a macro step."""
-    raise UnsupportedError("the segment program")
+    clock = carry.clock
+    return carry._replace(
+        clock=clock._replace(
+            macro_index=clock.macro_index + 1,
+            t=interval.t1,
+            done_in_segment=clock.done_in_segment + 1,
+        )
+    )
 
 
 def commit(old: Carry, new: Carry) -> Carry:
@@ -30,9 +57,18 @@ def commit(old: Carry, new: Carry) -> Carry:
     It is `new` when no fault occurred and every record fitted. Otherwise the macro step
     did not happen: it is `old`, with the status of `new`, `records.full` set when a
     record did not fit, and the record buffers of `new` with the counts of `old`, so that
-    no buffer is copied.
+    no buffer is copied. `records.needed` still counts the discarded records.
     """
-    raise UnsupportedError("the segment program")
+    happened = (new.status.code == ReturnCode.Success) & ~new.records.full
+    # The buffers are left out of the choice between the two.
+    unbuffered = old._replace(status=new.status, records=new.records)
+    kept = jax.tree.map(
+        lambda after, before: after if after is before else jnp.where(happened, after, before),
+        new,
+        unbuffered,
+    )
+    fill = jnp.where(happened, new.records.fill, old.records.fill)
+    return kept._replace(records=new.records._replace(fill=fill))
 
 
 def build_segment(root: NodeFunction) -> SegmentProgram:
@@ -41,7 +77,23 @@ def build_segment(root: NodeFunction) -> SegmentProgram:
     It stops after `inputs.macro_count` macro steps, at a fault, or when a record does not
     fit. The host tests them in the order fault, full record buffer, all steps done.
     """
-    raise UnsupportedError("the segment program")
+
+    def segment(carry: Carry, inputs: SegmentInputs) -> Carry:
+        def keep_going(carry: Carry) -> jax.Array:
+            return (
+                (carry.clock.done_in_segment < inputs.macro_count)
+                & (carry.status.code == ReturnCode.Success)
+                & ~carry.records.full
+            )
+
+        def macro_step(carry: Carry) -> Carry:
+            interval = macro_interval(carry, inputs)
+            attempted, _ = root(carry, Local(), interval, inputs)
+            return commit(carry, end_macro(attempted, interval))
+
+        return lax.while_loop(keep_going, macro_step, begin_segment(carry))
+
+    return segment
 
 
 def compile_segment(
@@ -54,7 +106,20 @@ def compile_segment(
 ) -> SegmentProgram:
     """Compile a segment for arguments of these shapes.
 
-    The compiled program reuses the memory of the carry it is given, which the caller must
-    not read again. With `disable_jit` the segment is returned to run uncompiled.
+    `device` is where the arguments of its calls must be. By default it is JAX's default
+    device. The compiled program reuses the memory of the carry it is given, which the
+    caller must not read again, and no two arrays of which may share memory. With
+    `disable_jit` the segment is returned to run uncompiled.
     """
-    raise UnsupportedError("compiling the segment program")
+    if disable_jit:
+
+        def uncompiled(carry: Carry, inputs: SegmentInputs) -> Carry:
+            with jax.disable_jit():
+                return segment(carry, inputs)
+
+        return uncompiled
+    sharding = None if device is None else jax.sharding.SingleDeviceSharding(device)
+    shapes = jax.tree.map(
+        lambda x: jax.ShapeDtypeStruct(x.shape, x.dtype, sharding=sharding), (carry, inputs)
+    )
+    return jax.jit(segment, donate_argnums=0).lower(*shapes).compile()
