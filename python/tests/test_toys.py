@@ -241,7 +241,8 @@ def test_invariants(name, rng):
             scale[operator.writes] += sums(FORMULAS[key][0](u, problem.p, t))[1]
         # The tendencies cancel to the rounding of their own terms and of their sum.
         assert np.all(
-            abs(problem.invariant_values(tendency)) <= u.size * EPS * problem.invariant_values(scale)
+            abs(problem.invariant_values(tendency))
+            <= u.size * EPS * problem.invariant_values(scale)
         )
 
 
