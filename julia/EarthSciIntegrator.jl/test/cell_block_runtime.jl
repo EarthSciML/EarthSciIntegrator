@@ -666,6 +666,24 @@ end
     @test length(_cb_leaves(run.root)) == 12
 end
 
+@testset "threaded sparse groups leave the parent LU buffer untouched" begin
+    _with_network_plan("sparse_block_lu"; grouped = true, n = 4) do out
+        run, _ = CB.build_plan_run(out; threads = 2)
+        scratch = fill!(CB._block_work(Float64, 36), NaN)
+        CB.forward!(run)
+        @test run.retcode == "Success"
+        @test all(isnan, scratch)
+    end
+end
+
+@testset "sparse pattern allocation scales with the number of cells" begin
+    pattern(n) = CB.SparseBlockPattern(CB.BlockDiagonalStructure(n, 1), n, Int[], Int[])
+    pattern(1)
+    small = @allocated pattern(256)
+    large = @allocated pattern(2048)
+    @test large <= 16 * small
+end
+
 @testset "a sparse Jacobian's entries are summed whatever order they come in" begin
     s = CB.cell_block_layout(5, [[1, 3, 5], [2, 4]])
     ls = CB.LinsolveSpec(:sparse_block_lu, true)
@@ -682,9 +700,12 @@ end
     # The same entries in the same order take the pattern found before.
     again = jac(entries)
     @test CB.seal!(again) === CB.seal!(first_)
-    # Another order, the first few only, one more, and one that leaves the
-    # pattern half way.
-    for list in (reverse(entries), entries[1:4], [entries; (4, 2, 7.0)], [entries[1:3]; (1, 5, 4.0); entries[4:end]])
+    # Only sealing reveals that the tracked pattern is too long.
+    prefix = jac(entries[1:4])
+    @test prefix.tracked === CB.seal!(first_)
+    @test stored(prefix) == dense(entries[1:4])
+    # Another order, one more, and one that leaves the pattern half way.
+    for list in (reverse(entries), [entries; (4, 2, 7.0)], [entries[1:3]; (1, 5, 4.0); entries[4:end]])
         @test stored(jac(list)) == dense(list)
     end
     # Entries added after the matrix was read, to it and not to its copy.

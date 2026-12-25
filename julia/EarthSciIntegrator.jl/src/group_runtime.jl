@@ -1334,6 +1334,8 @@ function _advance_groups_threaded!(run, ctx, node::GroupedSubcycleNode, u, ta, t
     # Workers share the profile layout and keep their own counter stacks.
     delete!(outer, :esi_profile_solves)
     delete!(outer, :esi_profile_leaves)
+    # Each worker needs its own mutable LU scratch matrix.
+    delete!(outer, :esi_sparse_block_work)
     nt = min(node.threads, G, Threads.nthreads())
     tasks = map(1:nt) do _
         Threads.@spawn begin

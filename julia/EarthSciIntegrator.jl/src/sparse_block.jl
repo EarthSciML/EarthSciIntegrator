@@ -41,7 +41,7 @@ function SparseBlockPattern(structure, n::Int, is::Vector{Int}, js::Vector{Int})
     foreach(r -> unique!(sort!(r)), rows)
     colptr = cumsum([1; length.(rows)])
     slot = Int[colptr[j] - 1 + searchsortedfirst(rows[j], i) for (i, j) in zip(is, js)]
-    rowval = reduce(vcat, rows; init = Int[])
+    rowval = isempty(rows) ? Int[] : reduce(vcat, rows)
     # D276: first the places whose row or column holds the diagonal alone, in
     # leaf order, then the others.
     in_row = zeros(Int, n)
@@ -51,7 +51,7 @@ function SparseBlockPattern(structure, n::Int, is::Vector{Int}, js::Vector{Int})
     # The order of elimination block by block.
     members = [Int[] for _ in 1:_block_count(structure)]
     foreach(k -> push!(members[_block_of(structure, k)], k), elim)
-    seq = reduce(vcat, members; init = Int[])
+    seq = isempty(members) ? Int[] : reduce(vcat, members)
     bptr = cumsum([1; length.(members)])
     at = zeros(Int, n)
     foreach(m -> at[m] = eachindex(m), members)
@@ -59,7 +59,7 @@ function SparseBlockPattern(structure, n::Int, is::Vector{Int}, js::Vector{Int})
         at[rowval[q]] + (at[j] - 1) * length(members[_block_of(structure, j)])
             for j in 1:n for q in colptr[j]:(colptr[j + 1] - 1)
     ]
-    byleaf = reduce(vcat, sortperm.(members); init = Int[])
+    byleaf = isempty(members) ? Int[] : reduce(vcat, sortperm.(members))
     return SparseBlockPattern(structure, copy(is), copy(js), slot, colptr, rowval, elim, seq, bptr, loc, byleaf)
 end
 
