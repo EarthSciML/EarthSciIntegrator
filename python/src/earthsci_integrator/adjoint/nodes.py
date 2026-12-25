@@ -103,12 +103,16 @@ def build_reverse(node: ScheduleNode, context: BuildContext, wants_p: bool) -> R
 
 
 def _refuse_options(node: StepOptions | MapNode, context: BuildContext) -> None:
-    if isinstance(node, MapNode) and not hasattr(context.problem.maps[node.operator], "map_vjp"):
-        raise UnsupportedError(
-            f"the adjoint of map {node.operator!r}, which has no map_vjp (a plan holds no "
-            "derivatives of a map's formulas)",
-            node.id,
-        )
+    if isinstance(node, MapNode):
+        operator = context.problem.maps[node.operator]
+        if operator.param_writes.size > 0:
+            raise UnsupportedError("the adjoint of a map that sets parameters", node.id)
+        if not hasattr(operator, "map_vjp"):
+            raise UnsupportedError(
+                f"the adjoint of map {node.operator!r}, which has no map_vjp (a plan holds no "
+                "derivatives of a map's formulas)",
+                node.id,
+            )
     for option in ("bind_dt", "uses_increment", "frozen", "freeze"):
         if getattr(node, option, None):
             raise UnsupportedError(f"the adjoint of the option {option}", node.id)
@@ -179,8 +183,6 @@ def _subcycle(node: SubcycleNode, context: BuildContext, wants_p: bool) -> Rever
 
 def _map(node: MapNode, context: BuildContext, wants_p: bool) -> ReverseFunction:
     operator = context.problem.maps[node.operator]
-    if operator.param_writes.size > 0:
-        raise UnsupportedError("the adjoint of a map that sets parameters", node.id)
     products = cast("AdjointMapOperator", operator).map_vjp
     writes = as_index(operator.writes)
     number = context.map_numbers[node.id]
