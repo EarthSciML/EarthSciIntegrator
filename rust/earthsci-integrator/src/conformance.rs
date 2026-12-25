@@ -977,8 +977,10 @@ mod tests {
         let mut bad = good.clone();
         bad["functional"] = json!(1.0);
         assert!(validate(&bad, &schema, &schema, "$").is_err());
-        let mut bad = good;
-        bad["producer"] = json!("python");
-        assert!(validate(&bad, &schema, &schema, "$").is_err());
+        let mut result = good;
+        result["producer"] = json!("python");
+        validate(&result, &schema, &schema, "$").unwrap();
+        result["producer"] = json!("unknown");
+        assert!(validate(&result, &schema, &schema, "$").is_err());
     }
 }
