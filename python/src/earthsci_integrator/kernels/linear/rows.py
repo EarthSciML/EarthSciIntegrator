@@ -31,6 +31,16 @@ def by_row(layout: BlockLayout, x: jax.Array) -> jax.Array:
     return by_cell[:, None]
 
 
+def _by_column(layout: BlockLayout, x: jax.Array) -> jax.Array:
+    """Return an array that broadcasts to a matrix and holds `x[j]` in every entry of column j."""
+    if isinstance(layout, CellBlockLayout):
+        return _by_column(layout.blocks, x[layout.order])
+    if isinstance(layout, DenseLayout):
+        return x
+    by_cell = x.reshape(layout.block_size, layout.cells)
+    return by_cell[layout.columns] if isinstance(layout, SparseBlockLayout) else by_cell
+
+
 def _on_diagonal(layout: BlockLayout) -> np.ndarray:
     if isinstance(layout, CellBlockLayout):
         return _on_diagonal(layout.blocks)
@@ -54,18 +64,37 @@ def system_matrix(
     return jnp.where(by_row(layout, held), diagonal.astype(jacobian.dtype), free)
 
 
+def without_columns(layout: BlockLayout, matrix: jax.Array, held: jax.Array) -> jax.Array:
+    """Return the matrix with zeros in the columns of the `held` unknowns, but in their rows."""
+    return jnp.where(_by_column(layout, held) & ~by_row(layout, held), 0.0, matrix)
+
+
 def product(layout: BlockLayout, matrix: jax.Array, x: jax.Array) -> jax.Array:
     """Return the matrix times `x`."""
+    return _product(layout, matrix, x, transposed=False)
+
+
+def product_transposed(layout: BlockLayout, matrix: jax.Array, x: jax.Array) -> jax.Array:
+    """Return the transposed matrix times `x`."""
+    return _product(layout, matrix, x, transposed=True)
+
+
+def _product(
+    layout: BlockLayout, matrix: jax.Array, x: jax.Array, *, transposed: bool
+) -> jax.Array:
     if isinstance(layout, CellBlockLayout):
-        made = product(layout.blocks, matrix, x[layout.order])
+        made = _product(layout.blocks, matrix, x[layout.order], transposed=transposed)
         return jnp.zeros_like(made).at[layout.order].set(made)
     if isinstance(layout, DenseLayout):
-        return matrix @ x
+        return x @ matrix if transposed else matrix @ x
     by_cell = x.reshape(layout.block_size, layout.cells)
     if isinstance(layout, SparseBlockLayout):
-        made = jnp.zeros_like(by_cell).at[layout.rows].add(matrix * by_cell[layout.columns])
+        to, read = layout.rows, layout.columns
+        if transposed:
+            to, read = read, to
+        made = jnp.zeros_like(by_cell).at[to].add(matrix * by_cell[read])
     else:
-        made = jnp.einsum("rcn,cn->rn", matrix, by_cell)
+        made = jnp.einsum("crn,cn->rn" if transposed else "rcn,cn->rn", matrix, by_cell)
     return made.ravel()
 
 
