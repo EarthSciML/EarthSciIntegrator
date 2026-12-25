@@ -1017,6 +1017,9 @@ function _acquire(d::PlanDocument, pool = d.pool)::DocWorkspace
 end
 _release(d::PlanDocument, w::DocWorkspace, pool = d.pool) = lock(() -> push!(pool, w), d.lock)
 
+"""Whether a call at state `u`, parameters `p` and time `t` carries dual numbers in any of them."""
+takes_duals(u, p, t) = !(eltype(u) <: Float64 && eltype(p) <: Float64) || t isa ForwardDiff.Dual
+
 function _check_f64(u, p)
     (eltype(u) <: Float64 && eltype(p) <: Float64) || throw(
         UnsupportedError(
@@ -1038,7 +1041,7 @@ state slots are zero. Use the model parameters `p` and the forcing set
 the program's output in its own slot order and return what `f` returns.
 """
 function evaluate(f, d::PlanDocument, u, p, t, fs = nothing, shifts = (); at_cells = true, cell_program = nothing, model_to_layout = nothing, remap = nothing)
-    if !(eltype(u) <: Float64 && eltype(p) <: Float64)
+    if takes_duals(u, p, t)
         # Dual numbers (forward sensitivities, M4): the problem's own `f!`.
         d.held === nothing || throw(
             UnsupportedError("$(basename(d.path)): dual numbers through held inputs are not implemented")
@@ -1063,7 +1066,7 @@ function evaluate(f, d::PlanDocument, u, p, t, fs = nothing, shifts = (); at_cel
         end
         # Directions in forcing records (spec/adjoint.md §7.1, D286): the
         # data-fed buffers they move enter as a gridded field's do.
-        fs === nothing || forcing_tangent_fields!(fields, fs, t, promote_type(eltype(u), eltype(p)))
+        fs === nothing || forcing_tangent_fields!(fields, fs, t, promote_type(eltype(u), eltype(p), typeof(t)))
         remap === nothing && return evaluate_generic(f, d, u, p, t, fs, shifts; fields)
         return evaluate_generic(du -> f(du[remap]), d, u, p, t, fs, shifts; fields)
     end
@@ -1336,7 +1339,7 @@ function evaluate_generic(f, d::PlanDocument, u, p, t, fs = nothing, shifts = ()
 end
 
 function _evaluate_generic(f, d::PlanDocument, u, p, t, fun!, fpnames, fpidx, shifts = ())
-    T = promote_type(eltype(u), eltype(p), Float64)
+    T = promote_type(eltype(u), eltype(p), typeof(t), Float64)
     U = zeros(T, d.nslots)
     @inbounds for i in eachindex(d.perm)
         U[d.perm[i]] = u[i]
@@ -1395,7 +1398,7 @@ end
 # `_evaluate_generic` in a build whose fields are states: each field's
 # elements of `p` (and their tangents) set its states.
 function _evaluate_fields_as_states(f, d::PlanDocument, u, p, t, fun!, fpnames, fpidx, shifts, L::FieldStateLayout, fields)
-    T = promote_type(eltype(u), eltype(p), Float64)
+    T = promote_type(eltype(u), eltype(p), typeof(t), Float64)
     U = zeros(T, L.n)
     @inbounds for i in eachindex(d.perm)
         U[L.slot[d.perm[i]]] = u[i]
@@ -2130,7 +2133,7 @@ only needs a subset can supply `on_miss(du)` to read document slots directly
 without gathering or caching the full band.
 """
 function with_band_values(f, op::PlannedOperator, u, p, t, on_miss = nothing)
-    if !(eltype(u) <: Float64 && eltype(p) <: Float64)
+    if takes_duals(u, p, t)
         # Dual numbers (forward sensitivities): not cached.
         on_miss === nothing || return evaluate_kind(on_miss, op, :jac, u, p, t)
         vals = evaluate_kind(op, :jac, u, p, t) do du
