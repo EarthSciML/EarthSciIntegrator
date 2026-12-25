@@ -11,6 +11,14 @@ using JSON
 
 const CB = EarthSciIntegrator
 
+struct CountedReads <: AbstractVector{Int}
+    values::AbstractVector{Int}
+    reads::Base.RefValue{Int}
+end
+CountedReads(v) = CountedReads(v, Ref(0))
+Base.size(v::CountedReads) = size(v.values)
+Base.getindex(v::CountedReads, i::Int) = (v.reads[] += 1; v.values[i])
+
 @testset "cell block LU" begin
     # Three blocks of sizes 3, 1 and 4 interleaved over 8 DOFs.
     blocks = [[1, 4, 6], [2], [3, 5, 7, 8]]
@@ -338,6 +346,11 @@ end
         fields[findfirst(==(:points), names)] = [collect(op.points); (1, 2, 1)]
         bad = CB.PlannedOperator(fields...)
         L = op.layout
+        # A first point at distance one rules out interleaving immediately.
+        fields[findfirst(==(:points), names)] = [(1, 2, 1); collect(op.points)]
+        loc = CountedReads(leaf.loc)
+        @test CB.interleaved_blocks(CB.PlannedOperator(fields...), loc, leaf.dofs) === nothing
+        @test loc.reads[] <= 4
         why = CB.cell_block_structure([bad], L, leaf.loc, CB.dofs_by_variable(L, leaf.dofs), leaf.dofs)
         @test why == "operator cond: entry (2, 1) couples cell blocks 2 and 1"
         for solver in ("block_lu", "sparse_block_lu")
@@ -529,13 +542,13 @@ end
 # A leaf restricted to a group (D196) is bound once per group, so binding it
 # must cost the group's elements: going through the whole domain for each
 # group costs the square of the cells.
-struct CountedReads <: AbstractVector{Int}
-    values::AbstractVector{Int}
-    reads::Base.RefValue{Int}
+@testset "whole leaf cell IDs are indexed once" begin
+    for n in (12, 96)
+        ids = CountedReads(collect(1:n))
+        @test CB.cell_blocks(repeat(1:n, 3), ids) == [[i, i + n, i + 2n] for i in 1:n]
+        @test ids.reads[] <= n
+    end
 end
-CountedReads(v) = CountedReads(v, Ref(0))
-Base.size(v::CountedReads) = size(v.values)
-Base.getindex(v::CountedReads, i::Int) = (v.reads[] += 1; v.values[i])
 
 """What a leaf's binding finds, by going through every element of the model and every Jacobian point of `op`."""
 function _scanned_leaf(op, L, loc, n)
@@ -600,6 +613,13 @@ end
                 held = counted((dofs, _) -> CB.dofs_by_variable(L, dofs), :variables)
                 @test held == want.held
                 @test counted((dofs, loc) -> CB.leaf_points(o, loc, dofs), :points) == want.points
+                if nleaf < N
+                    rows = map(CountedReads, CB.resolve(o.by_row))
+                    indexed = (; by_row = CB.DeferredBuild{typeof(rows)}(() -> rows))
+                    @test CB._leaf_points(indexed, CB.point_vector(o.points), leaf.loc, leaf.dofs) == want.points
+                    reads[:row_index] = sum(v.reads[] for v in rows)
+                    @test first(rows).reads[] == 2nleaf
+                end
                 @test counted((dofs, _) -> CB.block_structure(L, held, dofs), :block) == want.block
                 @test counted((dofs, loc) -> CB.interleaved_blocks(o, loc, dofs), :interleaved) == want.interleaved
                 if mixed

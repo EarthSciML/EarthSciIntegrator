@@ -1666,9 +1666,9 @@ struct PlannedOperator{R <: PlanDocument, J <: Union{Nothing, PlanDocument, Defe
     # order (`ordering`), else empty: `static_block_lu` eliminates a leaf's
     # blocks in it (D246).
     block_order::Vector{String}
-    # The points by row, `(row, index in points)` ascending, built at first
+    # Point indices grouped by row in band order, built at first
     # use: a solve's `G_z` visits only the points in its unknowns' rows.
-    by_row::DeferredBuild{Vector{Tuple{Int, Int}}}
+    by_row::DeferredBuild{Tuple{Vector{Int}, Vector{Int}}}
 end
 
 # Callers inspecting the public Jacobian document get the same PlanDocument
@@ -2135,8 +2135,28 @@ function _band_gather!(vals::Vector{Float64}, du::AbstractVector{Float64}, pts::
     return vals
 end
 
-"""The band points `points` by row: `(row, index in points)`, ascending."""
-points_by_row(points) = sort!(Tuple{Int, Int}[(r, k) for (k, (_, r, _)) in enumerate(points)])
+"""Row offsets and band point indices in each row, in band order."""
+function points_by_row(points, n)
+    pts = point_vector(points)
+    offsets = zeros(Int, n + 1)
+    for (_, r, _) in pts
+        offsets[r] += 1
+    end
+    # Convert exclusive ends to starts while filling each row backwards.
+    offsets[1] += 1
+    cumsum!(offsets, offsets)
+    indices = Vector{Int}(undef, length(pts))
+    for k in reverse(eachindex(pts))
+        r = pts[k][2]
+        offsets[r] -= 1
+        indices[offsets[r]] = k
+    end
+    return offsets, indices
+end
+
+function row_points((offsets, indices), r)
+    return view(indices, offsets[r]:(offsets[r + 1] - 1))
+end
 
 function jac!(op::PlannedOperator, out, u, p, t)
     return with_band_values(op, u, p, t) do vals
@@ -2446,29 +2466,25 @@ holds a small part of the model reads the points in its own rows only.
 """
 leaf_points(op::PlannedOperator, loc, dofs) = _leaf_points(op, point_vector(op.points), loc, dofs)
 function _leaf_points(op, pts::Vector{NTuple{3, Int}}, loc, dofs)
+    ks = leaf_point_indices(op, pts, loc, dofs)
     out = NTuple{3, Int}[]
-    n = length(dofs)
-    # Every point, for a broad leaf or when finding its rows costs as much.
-    if 2n >= length(loc) || n * ndigits(length(pts); base = 2) >= length(pts)
-        for (k, (_, r, c)) in enumerate(pts)
-            lr = loc[r]
-            lr > 0 || continue
-            lc = loc[c]
-            lc > 0 && push!(out, (k, lr, lc))
-        end
-        return out
+    for k in ks
+        _, r, c = pts[k]
+        lr = loc[r]
+        lr > 0 || continue
+        lc = loc[c]
+        lc > 0 && push!(out, (k, lr, lc))
+    end
+    return ks isa AbstractUnitRange ? out : sort!(out)
+end
+
+# Storage checks can visit the candidate points without collecting or sorting them.
+function leaf_point_indices(op, pts, loc, dofs)
+    if 2length(dofs) >= length(loc) || length(dofs) >= length(pts)
+        return eachindex(pts)
     end
     by_row = resolve(op.by_row)
-    for (lr, r) in enumerate(dofs)
-        i = searchsortedfirst(by_row, (r, 0))
-        while i <= length(by_row) && by_row[i][1] == r
-            k = by_row[i][2]
-            lc = loc[pts[k][3]]
-            lc > 0 && push!(out, (k, lr, lc))
-            i += 1
-        end
-    end
-    return sort!(out)
+    return (k for r in dofs for k in row_points(by_row, r))
 end
 
 """
@@ -2502,7 +2518,8 @@ operator `op`, reading the points in the leaf's own rows ([`leaf_points`](@ref))
 """
 function interleaved_blocks(op::PlannedOperator, loc, dofs)
     points = point_vector(op.points)
-    return interleaved_blocks(loc, (points[k] for (k, _, _) in leaf_points(op, loc, dofs)), length(dofs))
+    ks = leaf_point_indices(op, points, loc, dofs)
+    return interleaved_blocks(loc, (points[k] for k in ks), length(dofs))
 end
 
 """
@@ -2564,18 +2581,37 @@ function cell_block_structure(jac_ops, L::DofLayout, loc, held, dofs)
         end
     end
     any(==(0), cell) && return why
-    ids = sort!(unique(cell))
-    blocks = [Int[] for _ in ids]
-    for (d, c) in enumerate(cell)
-        push!(blocks[searchsortedfirst(ids, c)], d)
-    end
+    blocks = cell_blocks(cell, sort!(unique(cell)))
     s = cell_block_layout(n, blocks)
     s isa CellBlockStructure || return s
-    for o in jac_ops, (_, r, c) in leaf_points(o, loc, dofs)
-        kr, kc = first(s.of[r]), first(s.of[c])
-        kr == kc || return "operator $(opname(o)): entry ($r, $c) couples cell blocks $kr and $kc"
+    for o in jac_ops
+        pts = point_vector(o.points)
+        # Row order may differ from band order. Report the first bad band point.
+        bad = nothing
+        for k in leaf_point_indices(o, pts, loc, dofs)
+            _, row, col = pts[k]
+            r, c = loc[row], loc[col]
+            (r > 0 && c > 0) || continue
+            kr, kc = first(s.of[r]), first(s.of[c])
+            if kr != kc && (bad === nothing || k < first(bad))
+                bad = (k, r, c, kr, kc)
+            end
+        end
+        if bad !== nothing
+            _, r, c, kr, kc = bad
+            return "operator $(opname(o)): entry ($r, $c) couples cell blocks $kr and $kc"
+        end
     end
     return s
+end
+
+function cell_blocks(cell, ids)
+    index = Dict(c => i for (i, c) in enumerate(ids))
+    blocks = [Int[] for _ in eachindex(ids)]
+    for (d, c) in enumerate(cell)
+        push!(blocks[index[c]], d)
+    end
+    return blocks
 end
 
 """
@@ -4104,7 +4140,7 @@ function planned_operator(
         BandCache(), L, _blockable(entry), nothing, EpochSetRef(), EpochSetRef(),
         bandpts, time, tpoints, trows, EpochSetRef(), String(get(entry["locality"], "class", "")), column, sw,
         nparams, held, unlocated, cellblock, vjp, EpochSetRef(), hvp, unscattered, restricted, _block_order(entry),
-        DeferredBuild{Vector{Tuple{Int, Int}}}(() -> points_by_row(points))
+        DeferredBuild{Tuple{Vector{Int}, Vector{Int}}}(() -> points_by_row(points, length(L.names)))
     )
 end
 
