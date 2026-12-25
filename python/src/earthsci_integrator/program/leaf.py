@@ -1,6 +1,7 @@
 """The invocation of a leaf: its states, its steps and their records.
 
-A leaf takes its steps from a table the host made, or chooses them from an error estimate.
+A leaf takes its steps from a table the host made, or chooses them from an error estimate. In
+a replay, the table holds the steps that the leaf chose in the recorded run.
 Both kinds share the gathering of the leaf's states and its right-hand side.
 """
 
@@ -13,6 +14,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from jax import lax
+from jax.core import eval_jaxpr
 
 from ..errors import UnsupportedError
 from ..kernels.controllers import (
@@ -27,15 +29,25 @@ from ..kernels.controllers import (
 from ..kernels.linearized import Work, no_work
 from ..kernels.norms import Tolerances, error_norm
 from ..numerics import maximum_with_nan
-from ..operators.interface import DocumentFault, Operator, no_document_fault
+from ..operators.interface import Operator, no_document_fault
 from ..schedule import LeafNode, PrecisionRoles
 from ..tableau import tableau
 from ..time_arithmetic import clamp_step, eps, stop_rule
 from .bindings import ParameterBinding, as_index, bind_parameters
-from .carry import COUNTED_BY_HOST, Carry, Interval, LeafCarry, Local, NodeFunction, SegmentInputs
+from .carry import (
+    COUNTED_BY_HOST,
+    Carry,
+    Interval,
+    LeafCarry,
+    Local,
+    NodeFunction,
+    SegmentInputs,
+    StepTable,
+)
 from .context import BuildContext
-from .method import Carried, Equations, step_method
-from .records import Records, StepRecords, append_step, write_sample
+from .integrands import Integrand
+from .method import Carried, Equations, StepMethod, StepResult, step_method
+from .records import Records, StepRecords, append_clip, append_step, write_sample
 from .status import ReturnCode, Status, first_document_fault, first_fault
 
 _MOST_ATTEMPTS = 1_000_000
@@ -54,7 +66,7 @@ def build_leaf(node: LeafNode, context: BuildContext) -> NodeFunction:
     """
     _refuse_unsupported(node, context)
     system = _System.of(node, context)
-    if node.is_adaptive:
+    if node.id in context.adaptive_numbers:
         return _with_chosen_steps(node, context, system)
     return _with_table_steps(node, context, system)
 
@@ -71,12 +83,18 @@ class _System:
     """The canonical positions of its states, ascending."""
     operators: tuple[Operator, ...]
     bind: ParameterBinding
+    integrand: Integrand | None
 
     @classmethod
     def of(cls, node: LeafNode, context: BuildContext) -> "_System":
         operators = tuple(context.problem.operators[name] for name in node.operators)
-        positions = np.unique(np.concatenate([operator.writes for operator in operators]))
-        return cls(node.id, positions, operators, bind_parameters(node, context))
+        return cls(
+            node.id,
+            context.positions(node),
+            operators,
+            bind_parameters(node, context),
+            context.integrand,
+        )
 
     def equations(
         self, carry: Carry, local: Local, interval: Interval, inputs: SegmentInputs
@@ -95,7 +113,19 @@ class _System:
             model=carry.u,
             parameters=lambda h: self.bind(carry.p, local, interval, h),
             forcing=forcing,
+            integrand=None if self.integrand is None else self.integrand.over(self.positions),
         )
+
+    def integrals(self, carry: Carry, interval: Interval, own: jax.Array) -> jax.Array:
+        """Return the run's integrals after an invocation whose steps gave the integral `own`.
+
+        `carry` is from before the invocation. The states that the leaf does not advance are
+        constant, and so is what they add to the integrand.
+        """
+        if self.integrand is None:
+            return carry.integrals
+        rest = self.integrand.outside(self.positions)(carry.u) * (interval.t1 - interval.t0)
+        return carry.integrals + (own + rest)
 
 
 def _mask_of(
@@ -113,6 +143,40 @@ def _any_negative(states: jax.Array, bounded: np.ndarray) -> jax.Array:
     return jnp.any(states[..., bounded] < 0.0)
 
 
+def _step_if(
+    taken: jax.Array,
+    method: StepMethod,
+    equations: Equations,
+    u: jax.Array,
+    t: jax.Array,
+    h: jax.Array,
+    carried: Carried,
+) -> StepResult:
+    """Return a method's step if `taken` holds, and otherwise one that leaves `u` as it is.
+
+    Every step of every leaf is made here, as a branch that the compiler does not merge with
+    what is around it. A step that a leaf chose and the same step read from a table are then
+    compiled to the same operations, which gives them the same bits. Written into the loop
+    itself, a Jacobian that does not change would be moved out of one loop and not out of the
+    other, and what is left would be rounded differently.
+    """
+
+    # Traced once, because the other branch needs the shapes and an operator can be large.
+    traced, shapes = jax.make_jaxpr(
+        lambda: method.step(equations, u, t, h, carried), return_shape=True
+    )()
+
+    def step() -> StepResult:
+        values = eval_jaxpr(traced.jaxpr, traced.consts)
+        return jax.tree.unflatten(jax.tree.structure(shapes), values)
+
+    def stay() -> StepResult:
+        nothing = jax.tree.map(lambda x: jnp.zeros(x.shape, x.dtype), shapes)
+        return nothing._replace(u=u, fault=no_document_fault(), carried=method.start(u))
+
+    return lax.cond(taken, step, stay)
+
+
 # Steps from a table
 
 
@@ -125,24 +189,10 @@ class _Progress(NamedTuple):
     """The leaf's states."""
     carried: Carried
     work: Work
+    integral: jax.Array
+    """f64: that of the functional over the steps taken."""
     records: Records
     status: Status
-
-
-class _Taken(NamedTuple):
-    """What one row of the table made of the leaf's states."""
-
-    u: jax.Array
-    carried: Carried
-    fault: DocumentFault
-    failure: jax.Array
-    """int32: a `Failure`."""
-    finite: jax.Array
-    """bool: whether every state is finite."""
-    violation: jax.Array
-    """bool: whether a state, or a checked stage, is outside the domain."""
-    work: Work
-    """The invocation's work, with this row's."""
 
 
 def _with_table_steps(node: LeafNode, context: BuildContext, system: _System) -> NodeFunction:
@@ -153,13 +203,18 @@ def _with_table_steps(node: LeafNode, context: BuildContext, system: _System) ->
     be factored, as `ReturnCode.Unstable`, a stage that did not converge as
     `ReturnCode.ConvergenceFailure` and a state outside the domain as
     `ReturnCode.DomainViolation`.
+
+    In a replay of a leaf that chose its steps, the method makes its error estimate as it did
+    then, and passes the same values from step to step, so that both programs do the same
+    arithmetic. The leaf clips the states that the tape says, whatever their sign.
     """
     tolerances = tolerances_of(node, system.positions, context)
     method = step_method(node, context, system.positions, tolerances)
-    counted_here = tableau(node.alg).family not in COUNTED_BY_HOST
+    counted_here = node.is_adaptive or tableau(node.alg).family not in COUNTED_BY_HOST
     table_number = context.table_numbers[node.id]
     node_number = context.node_numbers[node.id]
-    max_steps = node.control.maxiters
+    # An invocation that was recorded kept to its limit, which counts rejected attempts too.
+    max_steps = None if node.is_adaptive else node.control.maxiters
     bounded = _mask_of(node.domain.nonnegative, system.positions, context)
 
     def advance(
@@ -178,23 +233,16 @@ def _with_table_steps(node: LeafNode, context: BuildContext, system: _System) ->
             row = first_row + progress.done
             t, h = table.t[row], table.h[row]
 
-            def computed(u: jax.Array) -> _Taken:
-                made = method.step(equations, u, t, h, progress.carried)
-                finite = jnp.all(jnp.isfinite(made.u))
-                violation = _any_negative(made.u, bounded)
-                if node.domain.check_stages and made.stages is not None:
-                    violation = violation | _any_negative(made.stages, bounded)
-                work = jax.tree.map(jnp.add, progress.work, made.work)
-                return _Taken(
-                    made.u, made.carried, made.fault, made.failure, finite, violation, work
-                )
-
-            def too_short(u: jax.Array) -> _Taken:
-                no, yes, none = jnp.bool_(False), jnp.bool_(True), jnp.int32(Failure.NONE)
-                return _Taken(u, method.start(u), no_document_fault(), none, yes, no, progress.work)
-
-            taken = lax.cond(h == 0.0, too_short, computed, progress.u)
-            u = taken.u
+            taken = h != 0.0  # a stop step too short to compute has no size in the table
+            made = _step_if(taken, method, equations, progress.u, t, h, progress.carried)
+            u, carried = made.u, made.carried
+            if table.clip is not None:
+                u, carried = _clip_as_recorded(table, row, made, method.start(u))
+            # No step is accepted with an estimate that is not finite.
+            finite = jnp.all(jnp.isfinite(made.u)) & jnp.all(jnp.isfinite(made.error))
+            violation = _any_negative(u, bounded)
+            if node.domain.check_stages and made.stages is not None:
+                violation = violation | _any_negative(made.stages, bounded)
             where: dict[str, Any] = {
                 "node": node_number,
                 "macro_index": carry.clock.macro_index,
@@ -202,14 +250,14 @@ def _with_table_steps(node: LeafNode, context: BuildContext, system: _System) ->
                 "node_t": t,
             }
             # A failed check comes before the code of the step it happened in.
-            status = first_document_fault(progress.status, taken.fault, **where)
-            diverged = taken.failure == Failure.NO_CONVERGENCE
+            status = first_document_fault(progress.status, made.fault, **where)
+            diverged = made.failure == Failure.NO_CONVERGENCE
             status = first_fault(status, diverged, code=ReturnCode.ConvergenceFailure, **where)
-            unstable = ~taken.finite | (taken.failure == Failure.SINGULAR_MATRIX)
+            unstable = ~finite | (made.failure == Failure.SINGULAR_MATRIX)
             status = first_fault(status, unstable, code=ReturnCode.Unstable, **where)
             if bounded.any():
                 status = first_fault(
-                    status, taken.violation, code=ReturnCode.DomainViolation, **where
+                    status, taken & violation, code=ReturnCode.DomainViolation, **where
                 )
             slot = table.sample[row]
             records = lax.cond(
@@ -218,10 +266,27 @@ def _with_table_steps(node: LeafNode, context: BuildContext, system: _System) ->
                 lambda records: records,
                 progress.records,
             )
-            return _Progress(progress.done + 1, u, taken.carried, taken.work, records, status)
+            work = jax.tree.map(jnp.add, progress.work, made.work)
+            return _Progress(
+                done=progress.done + 1,
+                u=u,
+                carried=carried,
+                work=work,
+                integral=_with_step(progress.integral, made, taken),
+                records=records,
+                status=status,
+            )
 
         u = carry.u[equations.states]
-        start = _Progress(jnp.int32(0), u, method.start(u), no_work(), carry.records, carry.status)
+        start = _Progress(
+            done=jnp.int32(0),
+            u=u,
+            carried=method.start(u),
+            work=no_work(),
+            integral=jnp.float64(0.0),
+            records=carry.records,
+            status=carry.status,
+        )
         end = lax.while_loop(keep_going, step, start)
         status = end.status
         if max_steps is not None:
@@ -236,6 +301,7 @@ def _with_table_steps(node: LeafNode, context: BuildContext, system: _System) ->
             )
         advanced = carry._replace(
             u=equations.place(end.u),
+            integrals=system.integrals(carry, interval, end.integral),
             counts=(
                 carry.counts.with_work(context.leaf_numbers[node.id], end.work)
                 if counted_here
@@ -248,6 +314,20 @@ def _with_table_steps(node: LeafNode, context: BuildContext, system: _System) ->
         return advanced, local
 
     return advance
+
+
+def _clip_as_recorded(
+    table: StepTable, row: jax.Array, made: StepResult, afresh: Carried
+) -> tuple[jax.Array, Carried]:
+    """Return a step's state with what its row says clipped, and what the next step is given."""
+    assert table.clip is not None and table.clipped is not None
+    entry = table.clip[row]
+    clips = entry >= 0
+    states = jnp.unpackbits(table.clipped[entry], count=made.u.size).astype(bool)
+    return (
+        jnp.where(clips & states, 0.0, made.u),
+        _select(clips, _after_clip(made, afresh), made.carried),
+    )
 
 
 # Steps chosen from an error estimate
@@ -275,6 +355,8 @@ class _Lane(NamedTuple):
     rejected: jax.Array
     """int64: the steps and the rejected attempts of this invocation."""
     work: Work
+    integral: jax.Array
+    """f64: that of the functional over the accepted steps."""
     done: jax.Array
     """bool: whether the leaf has reached the end of its interval."""
     records: Records
@@ -293,7 +375,7 @@ def _with_chosen_steps(node: LeafNode, context: BuildContext, system: _System) -
     tolerances = tolerances_of(node, system.positions, context)
     method = step_method(node, context, system.positions, tolerances)
     bounded = _mask_of(domain.nonnegative, system.positions, context)
-    clips = domain.on_violation == "clip" and bool(bounded.any())
+    clips = domain.clips and bool(bounded.any())
     is_root = node is context.config.schedule
     number = context.adaptive_numbers[node.id]
     leaf_number = context.leaf_numbers[node.id]
@@ -367,6 +449,7 @@ def _with_chosen_steps(node: LeafNode, context: BuildContext, system: _System) -
                 accepted=jnp.int64(0),
                 rejected=jnp.int64(0),
                 work=no_work()._replace(rhs=calls),
+                integral=jnp.float64(0.0),
                 done=jnp.bool_(False),
                 records=carry.records,
                 status=status,
@@ -408,12 +491,9 @@ def _with_chosen_steps(node: LeafNode, context: BuildContext, system: _System) -
             skipped = allowed & lands & (h < eps(jnp, lane.t))
             computed = allowed & ~skipped
 
-            # The one attempt that may not be computed is computed all the same, and nothing
-            # of it is used.
-            made = method.step(equations, lane.u, lane.t, h, lane.carried)
-            failed = made.fault._replace(check=jnp.where(computed, made.fault.check, -1))
+            made = _step_if(computed, method, equations, lane.u, lane.t, h, lane.carried)
             status = first_fault(lane.status, ~allowed, code=code, **where, node_t=lane.t)
-            status = first_document_fault(status, failed, **where, node_t=lane.t)
+            status = first_document_fault(status, made.fault, **where, node_t=lane.t)
             computed = computed & (status.code == ReturnCode.Success)
 
             violation = jnp.bool_(False)
@@ -438,10 +518,11 @@ def _with_chosen_steps(node: LeafNode, context: BuildContext, system: _System) -
             rejected = computed & ~decision.accepted
             advances = accepted | skipped
             reached = jnp.where(lands, stop, lane.t + h)
-            u, clipped = made.u, jnp.bool_(False)
+            u, clipped, states_clipped = made.u, jnp.bool_(False), None
             if clips:
-                clipped = _any_negative(u, bounded)
-                u = jnp.where(bounded & (u < 0.0), 0.0, u)
+                states_clipped = bounded & (u < 0.0)
+                clipped = jnp.any(states_clipped)
+                u = jnp.where(states_clipped, 0.0, u)
             u = jnp.where(accepted, u, lane.u)
 
             row = StepRecords(
@@ -451,11 +532,19 @@ def _with_chosen_steps(node: LeafNode, context: BuildContext, system: _System) -
                 h=h,
                 rejected=lane.rejected_since,
             )
+            records = lane.records
+            if states_clipped is not None and context.options.history:
+                records = lax.cond(
+                    accepted & clipped,
+                    lambda records: append_clip(records, states_clipped),
+                    lambda records: records,
+                    records,
+                )
             records = lax.cond(
                 advances,
                 lambda records: append_step(records, row),
                 lambda records: records,
-                lane.records,
+                records,
             )
             if is_root:
                 slot = inputs.stop_sample[lane.next_stop]
@@ -471,8 +560,7 @@ def _with_chosen_steps(node: LeafNode, context: BuildContext, system: _System) -
             # A clipped state, and the time after a step that was not computed, are not where
             # the method left off.
             afresh = method.start(u)
-            if_clipped = afresh if made.if_clipped is None else made.if_clipped
-            if_accepted = _select(clipped, if_clipped, made.carried)
+            if_accepted = _select(clipped, _after_clip(made, afresh), made.carried)
             carried = _select(rejected, made.if_rejected, _select(accepted, if_accepted, afresh))
             return _Lane(
                 t=jnp.where(advances, reached, lane.t),
@@ -489,6 +577,7 @@ def _with_chosen_steps(node: LeafNode, context: BuildContext, system: _System) -
                 work=jax.tree.map(
                     lambda total, more: total + jnp.where(computed, more, 0), lane.work, made.work
                 ),
+                integral=_with_step(lane.integral, made, accepted),
                 done=advances & lands & ~inside,
                 records=records,
                 status=status,
@@ -503,6 +592,7 @@ def _with_chosen_steps(node: LeafNode, context: BuildContext, system: _System) -
         counts = carry.counts
         advanced = carry._replace(
             u=equations.place(end.u),
+            integrals=system.integrals(carry, interval, end.integral),
             leaves=tuple(leaves),
             invocations=carry.invocations.at[leaf_number].add(1),
             counts=counts._replace(
@@ -515,6 +605,18 @@ def _with_chosen_steps(node: LeafNode, context: BuildContext, system: _System) -
         return advanced, local
 
     return advance
+
+
+def _with_step(integral: jax.Array, made: StepResult, accepted: jax.Array) -> jax.Array:
+    """Return an invocation's integral with that of a step, if the step is accepted."""
+    if made.integral is None:
+        return integral
+    return jnp.where(accepted, integral + made.integral, integral)
+
+
+def _after_clip(made: StepResult, afresh: Carried) -> Carried:
+    """Return what the step after one that clipped is given. `afresh` is a fresh start."""
+    return afresh if made.if_clipped is None else made.if_clipped
 
 
 def _select[T](take: jax.Array, new: T, old: T) -> T:
@@ -560,11 +662,7 @@ def _refuse_unsupported(node: LeafNode, context: BuildContext) -> None:
         "domain.check_stages of a method that is not a Rosenbrock method": (
             bool(node.domain.nonnegative) and node.domain.check_stages and family != "rosenbrock"
         ),
-        "clipping to the domain at a fixed step": (
-            bool(node.domain.nonnegative)
-            and node.domain.on_violation == "clip"
-            and not node.is_adaptive
-        ),
+        "clipping to the domain at a fixed step": node.domain.clips and not node.is_adaptive,
         "a precision other than f64": any(
             precision.get(name, PrecisionRoles()) != PrecisionRoles()
             for name in ("default", node.id, *node.operators)

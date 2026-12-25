@@ -35,6 +35,8 @@ class RosenbrockResult(NamedTuple):
     Rosenbrock23 computes it, and only for its error estimate."""
     stages: jax.Array
     """[stages, states]: the state of each stage, the first at the start of the step."""
+    slopes: jax.Array
+    """[stages, states]: the solution k of each stage."""
     usable: jax.Array
     """bool scalar: whether the matrix could be factored, in every cell. If not, the
     attempt counts no evaluation of the right-hand side, as none was needed."""
@@ -51,6 +53,7 @@ class _Stages(NamedTuple):
     error: jax.Array | None
     last_f: jax.Array | None
     stages: jax.Array
+    slopes: jax.Array
     fault: DocumentFault
 
 
@@ -105,6 +108,7 @@ def rosenbrock_step(
         error=None if made.error is None else jnp.where(usable, made.error, jnp.nan),
         last_f=made.last_f,
         stages=made.stages,
+        slopes=made.slopes,
         usable=usable,
         finite=jnp.all(jnp.isfinite(new)),
         fault=first_failed(fault, in_stages),
@@ -179,7 +183,8 @@ def _transformed(
     error = None
     if want_error and tab.btilde is not None:
         error = add_up(terms(tab.btilde, 1.0, k))
-    return _Stages(add_up([u, *terms(tab.b, 1.0, k)]), error, None, jnp.asarray(states), fault)
+    new = add_up([u, *terms(tab.b, 1.0, k)])
+    return _Stages(new, error, None, jnp.asarray(states), jnp.asarray(k), fault)
 
 
 def _rosenbrock23(
@@ -216,4 +221,4 @@ def _rosenbrock23(
         third = (last_f - tab.c32 * (k2 - f1)) - 2.0 * (k1 - f0)
         k3 = solve(add_up([third, *time_term])) * sigma
         error = (h / 6.0) * ((k1 - 2.0 * k2) + k3)
-    return _Stages(new, error, last_f, jnp.stack([u, middle]), fault)
+    return _Stages(new, error, last_f, jnp.stack([u, middle]), jnp.stack([k1, k2]), fault)
