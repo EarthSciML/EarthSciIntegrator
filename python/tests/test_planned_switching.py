@@ -17,9 +17,11 @@ import numpy as np
 import pytest
 
 from earthsci_integrator import RunOptions, UnsupportedError, load_plan, replay, run
+from earthsci_integrator.operators import plan_problem
 from earthsci_integrator.operators.sites import Sites, discover, shift_name, with_shifts
 from made_plans import at, derivative_of, document, op, structure, unknown, write_plan
 from planner import PLANNER, needs_compiler, needs_planner
+from switching_problem import lowered
 
 pytestmark = needs_compiler
 CONFORMANCE = Path(__file__).parents[2] / "tests/conformance"
@@ -189,9 +191,94 @@ def test_held_inputs_and_surfaces_are_refused_together_on_a_leaf_that_locates(tm
     entry = {"writes": ["M.x"], "held": ["M.h"], "structure": structure()}
     documents = {("a", "rhs"): document({"M": model})}
     write_plan(tmp_path / "plan", documents, {"a": entry}, {"alg": "Tsit5"})
-    with pytest.raises(UnsupportedError, match="held inputs and switching surfaces") as error:
+    refusal = r"of the operator 'a' with held inputs \(M\.h\) and 1 switching surfaces"
+    with pytest.raises(UnsupportedError, match=refusal) as error:
         load_plan(tmp_path / "plan")
     assert error.value.node == "root"
+
+
+# Programs
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["toy_robertson/rodas4", "cell_block_leaf/trbdf2_dense", "inverse_decay/auto"],
+)
+def test_a_plan_without_sites_has_the_program_of_one_that_is_not_searched(case, monkeypatch):
+    fixture = CONFORMANCE / "plans/fixtures" / f"{case}.golden"
+    made = load_plan(fixture, options=HISTORY).spec
+    assert made.config.schedule.locates_surfaces
+    monkeypatch.setattr(plan_problem, "_sites", not_searched)
+    assert lowered(made) == lowered(load_plan(fixture, options=HISTORY).spec)
+
+
+def not_searched(files, names):
+    return Sites(), {}
+
+
+@needs_planner
+def test_a_solve_with_comparisons_before_a_leaf_with_surfaces(tmp_path, monkeypatch):
+    """A solve gives z = (x / 2 + 1) / 2 while x > 1/2, and then x falls at the rate 1 to z and
+    stays there. The mode at the start of the leaf's invocation is that of the solved z: with
+    the z from before the first solve, which is 0, x would fall to 1/2.
+    """
+    model = {
+        "esm": "2.1.0",
+        "metadata": {"name": "solved"},
+        "models": {
+            "M": {
+                "variables": {"x": unknown(1.0), "z": unknown(0.0)},
+                "equations": [
+                    {
+                        "lhs": op("*", 2, "z"),
+                        "rhs": op("+", op("*", 0.5, "x"), op("ifelse", op(">", "x", 0.5), 1, 0)),
+                    },
+                    derivative_of("x", op("ifelse", op(">", "x", "z"), -1, 0.5)),
+                ],
+            }
+        },
+    }
+    solve = {
+        "id": "solve",
+        "solve": "alg",
+        "unknowns": ["M.z"],
+        "method": {"newton": {}, "converged": {"residual": 1e-14}, "maxiter": 50},
+    }
+    control = {"reltol": 1e-8, "abstol": 1e-10, "dt_scope": "global"}
+    raw = {
+        "esm_integrator": "0.1.0",
+        "operators": {
+            "alg": {"select": {"terms": ["M.residual[1]"]}},
+            "move": {"select": {"terms": ["M"]}},
+        },
+        "step": {"dt": 0.5},
+        "time": {"start": 0.0, "end": 1.5},
+        "schedule": {
+            "id": "root",
+            "sequence": [solve, {"leaf": "move", "alg": "Tsit5", "control": control}],
+        },
+    }
+    plan = planned(tmp_path, raw, model)
+    operators = plan.spec.problem.operators
+    assert operators["alg"].surfaces is None
+    assert operators["move"].surfaces.slots.tolist() == [0]
+    assert plan.spec.problem.surfaces == 1
+
+    def solve_alone(spec):
+        return lowered(
+            replace(spec, config=replace(spec.config, schedule=spec.config.schedule.children[0]))
+        )
+
+    made = run(plan)
+    assert made.succeeded
+    x = plan.spec.problem.layout.positions("M.x")
+    np.testing.assert_allclose(
+        [boundary.u[x][0] for boundary in made.checkpoints],
+        [1.0, 0.75, 0.6875, 0.671875],
+        atol=1e-8,
+    )
+    monkeypatch.setattr(plan_problem, "_sites", not_searched)
+    assert solve_alone(plan.spec) == solve_alone(load_plan(tmp_path / "plan", options=HISTORY).spec)
 
 
 # Documents
