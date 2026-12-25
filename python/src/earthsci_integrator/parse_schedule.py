@@ -22,7 +22,9 @@ from referencing import Registry, Resource
 from .durations import parse_duration
 from .errors import ConfigError, UnsupportedError
 from .numerics import require_64_bit
+from .operators.interface import Operator
 from .problem import Problem, RunOptions, RunSpec, StateLayout
+from .program.linearization import supports_block_lu
 from .schedule import (
     Adjoint,
     AlternateMethod,
@@ -193,7 +195,7 @@ class _Reader:
     """The values durations may name."""
     resolution: float | None = None
     """`step.resolution`, the floor of a subcycle that gives none."""
-    block_diagonal: frozenset[str] = frozenset()
+    block_diagonal: Mapping[str, Operator] = field(default_factory=dict)
     """The operators whose Jacobian is stored as one block per cell."""
     partitions: Mapping[str, LeafPartition] = field(default_factory=dict)
     """How leaves are divided, by node id or operator name."""
@@ -438,7 +440,9 @@ class _Reader:
 
     def linsolve(self, raw: str | Json, operators: tuple[str, ...]) -> LinsolveSpec:
         if raw == "auto":
-            blocks = bool(operators) and self.block_diagonal.issuperset(operators)
+            blocks = bool(operators) and all(name in self.block_diagonal for name in operators)
+            if blocks:
+                blocks = supports_block_lu([self.block_diagonal[name] for name in operators])
             raw = "block_lu" if blocks else "dense_lu"
         kind: Any
         kind, options = (raw, {}) if isinstance(raw, str) else next(iter(raw.items()))
@@ -796,11 +800,11 @@ def parse_run_config(raw: Mapping[str, Any], problem: Problem) -> RunConfig:
             if "resolution" in step
             else None
         ),
-        block_diagonal=frozenset(
-            name
+        block_diagonal={
+            name: operator
             for name, operator in problem.operators.items()
             if operator.layout.structure == "block_diagonal"
-        ),
+        },
         partitions={
             name: _partition({"shards": shards})
             for name, shards in raw.get("partition", {}).get("shards", {}).items()

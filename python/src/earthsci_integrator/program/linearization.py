@@ -132,6 +132,18 @@ def build_linearization(
     )
 
 
+def supports_block_lu(operators: Sequence[Operator]) -> bool:
+    """Whether the combined leaf can store every operator in whole rows of cells."""
+    positions = np.unique(np.concatenate([operator.writes for operator in operators]))
+    try:
+        layout = _block_layout(positions, operators, "auto")
+        for operator in operators:
+            _rows(operator, layout, "auto")
+    except ConfigError:
+        return False
+    return True
+
+
 def _block_layout(
     positions: np.ndarray, operators: Sequence[Operator], node: str
 ) -> BlockDiagonalLayout:

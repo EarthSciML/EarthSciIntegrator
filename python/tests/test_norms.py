@@ -107,3 +107,9 @@ def test_each_lane_has_the_norm_it_has_alone(step):
     alone = [error_norm(e[i], u[i], new[i], tolerances(abstol[i])) for i in range(4)]
     np.testing.assert_allclose(norms, alone, rtol=RTOL)
     assert np.isnan(norms).tolist() == [False, False, True, False]
+
+
+def test_infinite_counted_state_with_finite_error(step):
+    e, u, new, abstol = (x.copy() for x in step)
+    new[7] = np.inf
+    assert not np.isfinite(error_norm(e, u, new, tolerances(abstol)))

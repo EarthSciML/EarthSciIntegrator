@@ -714,6 +714,20 @@ def test_the_linear_solver_follows_the_storage():
         assert node.control.dt_scope == "global"
 
 
+def test_auto_lu_for_different_cell_counts():
+    model = problem()
+    other = model.operators["a"]
+    other.layout = BlockDiagonalLayout(other.writes, 1, 1)
+    raw = {"leaf": ["blocks", "a"], "alg": "Rodas4"}
+    node = parse_run_config(config_of(raw), model).schedule
+    assert node.linsolve == DENSE_LU
+    build_node(node, context_of(model, node))
+
+    explicit = parse_run_config(config_of({**raw, "linsolve": "block_lu"}), model).schedule
+    with pytest.raises(ConfigError, match="block_lu"):
+        build_node(explicit, context_of(model, explicit))
+
+
 def test_shards_come_from_the_leaf_its_id_or_its_operators():
     shards = {"shards": {"one": 2, "a": 3, "b": "auto"}}
 

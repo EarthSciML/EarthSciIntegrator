@@ -187,9 +187,11 @@ def advance(
     # A stop ends every macro step that has samples, so one macro step's are enough.
     samples = np.bincount(clock.output_steps[clock.output_inside], minlength=1).max()
     sizes = np.array([0, 0, samples])
-    if context.adaptive_numbers:
-        sizes[STEPS] = max(_LEAST_STEP_RECORDS, _STEP_RECORDS_PER_MACRO_STEP * macro_steps)
-    sizes[STEPS] = capacities.accepted_steps or sizes[STEPS]
+    record_steps = options.history and bool(context.adaptive_numbers)
+    if record_steps:
+        sizes[STEPS] = capacities.accepted_steps or max(
+            _LEAST_STEP_RECORDS, _STEP_RECORDS_PER_MACRO_STEP * macro_steps
+        )
     sizes[RECOVERIES] = capacities.recoveries or 0
 
     def buffers() -> dict[str, int]:
@@ -239,7 +241,7 @@ def advance(
         )
         done += int(completed)
         steps, recoveries = _drain(carry, fill)
-        if context.adaptive_numbers:
+        if record_steps:
             steps = steps._replace(invocation=steps.invocation + invocations[steps.leaf])
             invocations += np.asarray(carry.invocations)
         drained.append((steps, recoveries))
