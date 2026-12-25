@@ -105,8 +105,7 @@ fn a_recorded_lift_is_refused_before_loading_derived_documents() {
     let files = BTreeMap::from([("plan.json".into(), std::fs::read(path).unwrap())]);
     let message = error(&files).unwrap();
     assert!(
-        message.contains(r#"esm_integrator "0.2.0" is not"#)
-            || message.contains("plan.json: lifts"),
+        message.contains("one cell of a lifted component"),
         "{message}"
     );
 }
