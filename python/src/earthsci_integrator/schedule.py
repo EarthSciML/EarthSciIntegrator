@@ -82,6 +82,9 @@ class LinsolveSpec:
     maxiter: int | None = None
     precond: str | None = None
     fallback: str | None = None
+    automatic: bool = False
+    """Whether nobody named the solver. The runtime may then use one that finds the same
+    solution from the entries that may be nonzero (spec/operator-interface.md §8.3)."""
 
 
 @dataclass(frozen=True, kw_only=True)

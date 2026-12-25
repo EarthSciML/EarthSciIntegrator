@@ -22,7 +22,9 @@ from referencing import Registry, Resource
 from .durations import parse_duration
 from .errors import ConfigError, UnsupportedError
 from .numerics import require_64_bit
+from .operators.interface import Operator
 from .problem import Problem, RunOptions, RunSpec, StateLayout
+from .program.linearization import automatic_linsolve
 from .schedule import (
     Adjoint,
     AlternateMethod,
@@ -193,8 +195,8 @@ class _Reader:
     """The values durations may name."""
     resolution: float | None = None
     """`step.resolution`, the floor of a subcycle that gives none."""
-    block_diagonal: frozenset[str] = frozenset()
-    """The operators whose Jacobian is stored as one block per cell."""
+    operators: Mapping[str, Operator] = field(default_factory=dict)
+    """The problem's operators, whose Jacobians decide about a `linsolve` left out."""
     partitions: Mapping[str, LeafPartition] = field(default_factory=dict)
     """How leaves are divided, by node id or operator name."""
 
@@ -438,8 +440,8 @@ class _Reader:
 
     def linsolve(self, raw: str | Json, operators: tuple[str, ...]) -> LinsolveSpec:
         if raw == "auto":
-            blocks = bool(operators) and self.block_diagonal.issuperset(operators)
-            raw = "block_lu" if blocks else "dense_lu"
+            known = [self.operators[name] for name in operators if name in self.operators]
+            return automatic_linsolve(known if len(known) == len(operators) else ())
         kind: Any
         kind, options = (raw, {}) if isinstance(raw, str) else next(iter(raw.items()))
         defaults = {"block_lu": {"pivot": True, "refine": 0}, "sparse_block_lu": {"refine": 0}}
@@ -796,11 +798,7 @@ def parse_run_config(raw: Mapping[str, Any], problem: Problem) -> RunConfig:
             if "resolution" in step
             else None
         ),
-        block_diagonal=frozenset(
-            name
-            for name, operator in problem.operators.items()
-            if operator.layout.structure == "block_diagonal"
-        ),
+        operators=problem.operators,
         partitions={
             name: _partition({"shards": shards})
             for name, shards in raw.get("partition", {}).get("shards", {}).items()

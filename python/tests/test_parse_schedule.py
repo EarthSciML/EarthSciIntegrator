@@ -83,7 +83,7 @@ CASES = {
 
 EULER = {"alg": "ForwardEuler", "dt": "step"}
 LEAF = {"leaf": "a", **EULER}
-DENSE_LU = LinsolveSpec(kind="dense_lu")
+DENSE_LU = LinsolveSpec(kind="dense_lu", automatic=True)
 NEWTON = {"newton": {}}
 
 
@@ -703,7 +703,7 @@ def test_both_backends_mean_the_same():
 
 
 def test_the_linear_solver_follows_the_storage():
-    blocks = LinsolveSpec(kind="block_lu", pivot=True, refine=0)
+    blocks = LinsolveSpec(kind="block_lu", pivot=True, refine=0, automatic=True)
     for operators, expected in (
         ("blocks", blocks),
         ("a", DENSE_LU),

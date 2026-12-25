@@ -362,7 +362,7 @@ class ReducedBlockLU:
 
         def dense(cells: jax.Array, old: jax.Array) -> jax.Array:
             again, usable = equilibrate.factor(self._dense(factors.matrix, cells), pivot=True)
-            y = solve(again, b[:, cells], pivot=True)
+            y = solve(again, jnp.take(b, cells, axis=1), pivot=True)
             better = usable & jnp.all(jnp.isfinite(y), axis=0)
             return jnp.where(better | ~factors.accepted[cells], y, old)
 
@@ -373,7 +373,7 @@ class ReducedBlockLU:
         reduction = self.reduction
         rows, columns = (x[: reduction.entries] for x in (reduction.rows, reduction.columns))
         blocks = jnp.zeros((reduction.size, reduction.size, cells.size), matrix.dtype)
-        return blocks.at[rows, columns].set(matrix[:, cells])
+        return blocks.at[rows, columns].set(jnp.take(matrix, cells, axis=1))
 
 
 def _taken(x: jax.Array, places: jax.Array) -> jax.Array:
