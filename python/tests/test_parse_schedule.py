@@ -660,7 +660,7 @@ def test_adjoint_output_requires_forcing_and_is_unsupported():
         "wrt": ["u0"],
         "output": {"path": "gradients"},
     }
-    with pytest.raises(ConfigError, match="run_config_invalid.*forcing:"):
+    with pytest.raises(ConfigError, match=r"run_config_invalid.*forcing:"):
         build_run(problem(), config_of(ONE, adjoint=adjoint))
 
     adjoint["wrt"].append("forcing:*")
