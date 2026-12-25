@@ -306,6 +306,11 @@ class StepOptions:
         """Whether the node chooses its step sizes from an error estimate."""
         return self.dt is None
 
+    @property
+    def evaluated(self) -> tuple[str, ...]:
+        """Every operator it evaluates: those it advances and then its frozen ones."""
+        return (*self.operators, *(entry.operator for entry in self.frozen))
+
 
 @dataclass(frozen=True, kw_only=True)
 class LeafNode(StepOptions):
