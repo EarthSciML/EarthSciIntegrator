@@ -85,7 +85,10 @@ def fires_in(xp: ModuleType, period: float, phase: float, t0: Time, t1: Time) ->
     """Return whether a time `phase + k * period`, with `k >= 0`, lies in [t0, t1)."""
     # The division can be off by one, so the times around the one it gives are tried too.
     k = xp.maximum(xp.floor((t0 - phase) / period) + xp.arange(-1, 3), 0.0)
-    times = phase + k * period
+    since = k * period
+    # The choice changes nothing, but it keeps a compiler from fusing the product and the sum
+    # into one rounding, which would move some firings by one unit in the last place.
+    times = phase + xp.where(xp.isfinite(since), since, xp.inf)
     return xp.any((times >= t0) & (times < t1))
 
 
