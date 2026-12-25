@@ -64,6 +64,19 @@ class Counts(NamedTuple):
         )
 
 
+class TrialHolds(NamedTuple):
+    """The observeds that leaves hold over a trial of step doubling, indexed by the order of
+    `BuildContext.trial_observeds`."""
+
+    values: tuple[jax.Array, ...]
+    known: tuple[jax.Array, ...]
+    """bool: whether the leaf has evaluated each in this trial. If not, its value means nothing."""
+
+    def forgotten(self) -> "TrialHolds":
+        """Return this as it is at the start of a trial."""
+        return self._replace(known=tuple(jnp.bool_(False) for _ in self.known))
+
+
 class Carry(NamedTuple):
     """Everything a segment passes from one macro step to the next, and returns.
 
@@ -80,6 +93,8 @@ class Carry(NamedTuple):
     held: tuple[jax.Array, ...]
     """The held tendency of each frozen operator with a period, indexed by `held_numbers`. It
     is NaN before the first."""
+    trial: TrialHolds
+    """No trial goes beyond a macro step, so a checkpoint has none of it."""
     fired: jax.Array
     """f64[`every` nodes]: the end of the last firing, or the start of the run."""
     warm: tuple[jax.Array, ...]
@@ -271,6 +286,10 @@ def initial_carry(
         held=tuple(
             jnp.full(context.problem.operators[operator].writes.size, jnp.nan, u.dtype)
             for _, operator in context.held_numbers
+        ),
+        trial=TrialHolds(
+            tuple(jnp.zeros(each.shape, each.dtype) for each in context.trial_observeds.values()),
+            tuple(jnp.bool_(False) for _ in context.trial_observeds),
         ),
         fired=jnp.full(len(context.every_numbers), t0, jnp.float64),
         warm=(),

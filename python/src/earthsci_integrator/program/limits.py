@@ -55,14 +55,16 @@ class StepLimits:
         resolution: float | None,
         node: str,
         context: BuildContext,
+        *,
+        of_macro_step: bool = False,
     ) -> "StepLimits":
-        """Return the limits of a `subcycle` node, or of the macro step for the root's id."""
+        """Return the limits of a `subcycle` node, or of the macro step with the root as `node`."""
         for limit in limits:
             if not isinstance(limit, MaximumLimit) and limit.source not in context.problem.limits:
                 raise ConfigError(f"the problem has no step limit {limit.source!r}")
         number = context.node_numbers[node]
-        macro = limits is context.config.step.limits
-        return cls(limits, resolution, MACRO_STEP if macro else number, number, context)
+        record = MACRO_STEP if of_macro_step else number
+        return cls(limits, resolution, record, number, context)
 
     def fault(self, carry: Carry, t: jax.Array, tripped: jax.Array, code: ReturnCode) -> Carry:
         """Return `carry` with a fault recorded, if `tripped` and it has none yet."""

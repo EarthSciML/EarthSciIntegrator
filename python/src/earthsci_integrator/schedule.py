@@ -371,7 +371,9 @@ class SubcycleTolerance:
     locate: tuple[str, ...] = ()
     switching: tuple[str, ...] = ()
     """The located regime of each switching function, in the switching document's order."""
-    reuse_jacobian: bool = False
+    reuse_jacobian: bool | Literal["trial"] = False
+    """`True` allows a step to use the Jacobian of another from the same state and time, which
+    this runtime forms again. `"trial"` asks for that of the trial's start in all its steps."""
     error_outputs: bool = False
     uncontrolled: tuple[str, ...] = ()
 

@@ -32,7 +32,7 @@ from ..kernels.linearized import Work, no_work
 from ..kernels.norms import Tolerances, error_norm
 from ..numerics import maximum_with_nan
 from ..operators.interface import DocumentFault, Operator, no_document_fault
-from ..schedule import LeafNode, PrecisionRoles
+from ..schedule import Control, LeafNode, PrecisionRoles, SubcycleTolerance
 from ..tableau import tableau
 from ..time_arithmetic import clamp_step, eps, stop_rule
 from .bindings import ParameterBinding, as_index, bind_parameters
@@ -50,7 +50,7 @@ from .method import Carried, Equations, StepMethod, StepResult, step_method
 from .records import STEPS, Records, StepRecords, append_clip, append_step, write_sample
 from .status import ReturnCode, Status, first_document_fault, first_fault
 from .step_counts import FixedStepCalls, counted_by_host
-from .step_start import StepStart, Tendencies
+from .step_start import Lasting, StepStart
 
 _MOST_ATTEMPTS = 1_000_000
 """The step attempts an invocation may make when `control.maxiters` does not say
@@ -67,7 +67,7 @@ def build_leaf(node: LeafNode, context: BuildContext) -> NodeFunction:
     because the macro step is discarded.
     """
     _refuse_unsupported(node, context)
-    system = _System.of(node, context)
+    system = LeafSystem.of(node, context)
     if node.id in context.adaptive_numbers:
         return _with_chosen_steps(node, context, system)
     return _with_given_steps(node, context, system)
@@ -77,7 +77,7 @@ def build_leaf(node: LeafNode, context: BuildContext) -> NodeFunction:
 
 
 @dataclass(frozen=True, eq=False)
-class _System:
+class LeafSystem:
     """The states and the operators of a leaf."""
 
     node: str
@@ -89,7 +89,7 @@ class _System:
     start: StepStart
 
     @classmethod
-    def of(cls, node: LeafNode, context: BuildContext) -> "_System":
+    def of(cls, node: LeafNode, context: BuildContext) -> "LeafSystem":
         operators = tuple(context.problem.operators[name] for name in node.operators)
         positions = context.positions(node)
         return cls(
@@ -155,12 +155,11 @@ def _step_if(
     t: jax.Array,
     h: jax.Array,
     carried: Carried,
-    held: Tendencies,
-) -> tuple[StepResult, Tendencies]:
+    held: Lasting,
+) -> tuple[StepResult, Lasting]:
     """Return a method's step if `taken` holds, and otherwise one that leaves `u` as it is.
 
-    With it come the tendencies that the leaf holds if it accepts the step, which holds `held`
-    before.
+    With it comes what the leaf holds after the step if it accepts it. It holds `held` before.
 
     Every step of every leaf is made here, as a branch that the compiler does not merge with
     what is around it. A step that a leaf chose and the same step read from a table are then
@@ -169,7 +168,7 @@ def _step_if(
     other, and what is left would be rounded differently.
     """
 
-    def whole() -> tuple[StepResult, Tendencies]:
+    def whole() -> tuple[StepResult, Lasting]:
         own, now, fault = start.equations(equations, u, t, h, held)
         made = method.step(own, u, t, h, carried)
         return made._replace(fault=first_failed(fault, made.fault)), now
@@ -177,11 +176,11 @@ def _step_if(
     # Traced once, because the other branch needs the shapes and an operator can be large.
     traced, shapes = jax.make_jaxpr(whole, return_shape=True)()
 
-    def step() -> tuple[StepResult, Tendencies]:
+    def step() -> tuple[StepResult, Lasting]:
         values = eval_jaxpr(traced.jaxpr, traced.consts)
         return jax.tree.unflatten(jax.tree.structure(shapes), values)
 
-    def stay() -> tuple[StepResult, Tendencies]:
+    def stay() -> tuple[StepResult, Lasting]:
         nothing = jax.tree.map(lambda x: jnp.zeros(x.shape, x.dtype), shapes[0])
         return nothing._replace(u=u, fault=no_document_fault(), carried=method.start(u)), held
 
@@ -212,7 +211,7 @@ class _Progress(NamedTuple):
     u: jax.Array
     """The leaf's states."""
     carried: Carried
-    held: Tendencies
+    held: Lasting
     reusable: jax.Array
     """f64: the size of the step before, if its last evaluation is one of the next step's, or
     else NaN."""
@@ -223,7 +222,7 @@ class _Progress(NamedTuple):
     status: Status
 
 
-def _with_given_steps(node: LeafNode, context: BuildContext, system: _System) -> NodeFunction:
+def _with_given_steps(node: LeafNode, context: BuildContext, system: LeafSystem) -> NodeFunction:
     """Return the function of a leaf that chooses no steps.
 
     A leaf in `context.table_numbers` takes its steps from its table, advances its cursors
@@ -238,7 +237,7 @@ def _with_given_steps(node: LeafNode, context: BuildContext, system: _System) ->
     then, and passes the same values from step to step, so that both programs do the same
     arithmetic. The leaf clips the states that the tape says, whatever their sign.
     """
-    tolerances = tolerances_of(node, system.positions, context)
+    tolerances = tolerances_of(node.control, system.positions, context)
     method = step_method(node, context, system.positions, tolerances)
     table_number = context.table_numbers.get(node.id)
     leaf_number = context.leaf_numbers[node.id]
@@ -391,7 +390,7 @@ def _with_given_steps(node: LeafNode, context: BuildContext, system: _System) ->
             t=interval.t0,
             u=u,
             carried=method.start(u),
-            held=system.start.tendencies(carry.held),
+            held=system.start.lasting(carry),
             reusable=jnp.float64(jnp.nan),
             work=no_work(),
             integral=jnp.float64(0.0),
@@ -419,9 +418,8 @@ def _with_given_steps(node: LeafNode, context: BuildContext, system: _System) ->
             invocations = invocations.at[leaf_number].add(1)
         else:
             cursors = cursors.at[table_number].add(jnp.stack([jnp.int32(1), end.done]))
-        advanced = carry._replace(
+        advanced = system.start.stored(carry, end.held)._replace(
             u=equations.place(end.u),
-            held=system.start.stored(carry.held, end.held),
             integrals=system.integrals(carry, interval, end.integral),
             counts=counts,
             cursors=cursors,
@@ -449,7 +447,7 @@ class _Lane(NamedTuple):
     previous_accepted: jax.Array
     """bool: whether the attempt before was accepted, false before the first of the run."""
     carried: Carried
-    held: Tendencies
+    held: Lasting
     next_stop: jax.Array
     """int32: the entry of `SegmentInputs.stops` that the leaf reaches next."""
     attempts: jax.Array
@@ -468,7 +466,7 @@ class _Lane(NamedTuple):
     status: Status
 
 
-def _with_chosen_steps(node: LeafNode, context: BuildContext, system: _System) -> NodeFunction:
+def _with_chosen_steps(node: LeafNode, context: BuildContext, system: LeafSystem) -> NodeFunction:
     """Return the function of a leaf that chooses its own steps (spec/methods.md §8 to §12).
 
     Each iteration of its loop is one step attempt, and accepting it is a selection. The
@@ -477,7 +475,7 @@ def _with_chosen_steps(node: LeafNode, context: BuildContext, system: _System) -
     """
     control, domain = node.control, node.domain
     controller = Controller.of(control.controller, tableau(node.alg))
-    tolerances = tolerances_of(node, system.positions, context)
+    tolerances = tolerances_of(node.control, system.positions, context)
     method = step_method(node, context, system.positions, tolerances)
     bounded = _mask_of(domain.nonnegative, system.positions, context)
     clips = domain.clips and bool(bounded.any())
@@ -511,7 +509,7 @@ def _with_chosen_steps(node: LeafNode, context: BuildContext, system: _System) -
             """Return the start of the invocation, with the size of its first attempt."""
             u = carry.u[equations.states]
             t = interval.t0
-            held = system.start.tendencies(carry.held)
+            held = system.start.lasting(carry)
             memory = carry.leaves[number]
             if controller.starts_afresh:
                 memory = LeafCarry(jnp.float64(jnp.nan), controller.initial_state())
@@ -711,9 +709,8 @@ def _with_chosen_steps(node: LeafNode, context: BuildContext, system: _System) -
         leaves = list(carry.leaves)
         leaves[number] = LeafCarry(end.size, end.controller)
         counts = carry.counts
-        advanced = carry._replace(
+        advanced = system.start.stored(carry, end.held)._replace(
             u=equations.place(end.u),
-            held=system.start.stored(carry.held, end.held),
             integrals=system.integrals(carry, interval, end.integral),
             leaves=tuple(leaves),
             invocations=carry.invocations.at[leaf_number].add(1),
@@ -746,19 +743,21 @@ def _select[T](take: jax.Array, new: T, old: T) -> T:
     return jax.tree.map(lambda x, y: jnp.where(take, x, y), new, old)
 
 
-def tolerances_of(node: LeafNode, positions: np.ndarray, context: BuildContext) -> Tolerances:
-    """Return the tolerances of a leaf's states. A state that `abstol` leaves out has 1e-6."""
-    given = node.control.abstol
+def tolerances_of(
+    control: Control | SubcycleTolerance, positions: np.ndarray, context: BuildContext
+) -> Tolerances:
+    """Return the tolerances of the states at `positions`. One that `abstol` leaves out has 1e-6."""
+    given = control.abstol
     if isinstance(given, Mapping):
         abstol = np.full(positions.size, 1e-6)
         for name, value in given.items():
             abstol[_mask_of((name,), positions, context)] = value
     else:
         abstol = np.full(positions.size, given, float)
-    left_out = _mask_of(node.control.uncontrolled, positions, context)
+    left_out = _mask_of(control.uncontrolled, positions, context)
     return Tolerances(
         abstol=jnp.asarray(abstol),
-        reltol=jnp.float64(node.control.reltol),
+        reltol=jnp.float64(control.reltol),
         counted=jnp.asarray(~left_out),
         watched=jnp.asarray(left_out),
     )

@@ -23,10 +23,9 @@ from ..schedule import (
     SplitExplicitNode,
     StepOptions,
     StrangNode,
-    SubcycleNode,
     walk,
 )
-from ..time_arithmetic import fires_in, midpoint, substep_bounds
+from ..time_arithmetic import fires_in, midpoint
 from . import nodes
 from .bindings import as_index, bind_parameters, increment_positions, state_changes
 from .carry import (
@@ -48,10 +47,6 @@ from .status import ReturnCode, first_document_fault
 _LARGE_OPERATOR = 2000
 """The operations above which `compile_size="auto"` compiles an operator of a `strang`
 node once rather than twice. A larger program costs more to compile than a loop to run."""
-
-MOST_SUBSTEPS = 1_000_000
-"""The substeps an invocation of a `subcycle` node may choose. The specification sets no bound,
-and this one is that of the step attempts of a leaf (spec/methods.md §12)."""
 
 
 class Passed(NamedTuple):
@@ -211,7 +206,7 @@ def build_limited_step(context: BuildContext) -> MacroStepFunction:
     """Return the function of a macro step whose size `step.limits` chooses."""
     root, step = context.config.schedule, context.config.step
     staged = Staged.of(root, step.after, context)
-    limits = StepLimits.of(step.limits, step.resolution, root.id, context)
+    limits = StepLimits.of(step.limits, step.resolution, root.id, context, of_macro_step=True)
 
     def advance(carry: Carry, inputs: SegmentInputs) -> tuple[Carry, Interval]:
         t = carry.clock.t
@@ -283,124 +278,6 @@ def build_strang(node: StrangNode, context: BuildContext) -> NodeFunction:
         parts = jax.tree.map(lambda *times: jnp.stack(times), *(part for _, part in visits))
         (carry, local), _ = lax.scan(visit, (carry, local), (children, parts))
         return carry, local
-
-    return advance
-
-
-def build_subcycle(node: SubcycleNode, context: BuildContext) -> NodeFunction:
-    """Return the function of a `subcycle` node.
-
-    The substeps are the iterations of one device loop, so the program does not grow with
-    their number. Each ends where the next one starts, and the last at the end of the node's
-    interval.
-    """
-    for construct, present in {
-        "a subcycle with tolerance": node.tolerance is not None,
-        "a subcycle with group": bool(node.group),
-    }.items():
-        if present:
-            raise UnsupportedError(construct, node.id)
-    staged = Staged.of(node.child, node.after, context)
-    if node.id in context.subcycle_numbers:
-        return _with_table_substeps(node, context, staged)
-    if node.n is None:
-        return _with_limited_substeps(node, context, staged)
-    return _with_equal_substeps(node.n, staged)
-
-
-def _with_table_substeps(node: SubcycleNode, context: BuildContext, staged: Staged) -> NodeFunction:
-    """Return the function of a `subcycle` node whose substeps the host has."""
-    table_number = len(context.table_numbers) + context.subcycle_numbers[node.id]
-
-    def advance(
-        carry: Carry, local: Local, interval: Interval, inputs: SegmentInputs
-    ) -> tuple[Carry, Local]:
-        table = inputs.tables[table_number]
-        starts, (invocation, first) = table.t, carry.cursors[table_number]
-        n = table.steps[invocation] if node.n is None else jnp.int32(node.n)
-
-        def substep(i: jax.Array, carry: Carry) -> Carry:
-            row = first + i
-            end = jnp.where(i == n - 1, interval.t1, starts[row + 1])
-            carry, passed = staged.lead(carry, local, starts[row], inputs)
-            part = make_interval(starts[row], end, interval.macro_dt)
-            return staged.rest(carry, local, passed, part, inputs)
-
-        used = jnp.stack([jnp.int32(1), n])
-        carry = carry._replace(cursors=carry.cursors.at[table_number].add(used))
-        return lax.fori_loop(0, node.n or n, substep, carry), local
-
-    return advance
-
-
-def _with_equal_substeps(n: int, staged: Staged) -> NodeFunction:
-    """Return the function of a `subcycle` node of `n` substeps, which the program computes."""
-
-    def advance(
-        carry: Carry, local: Local, interval: Interval, inputs: SegmentInputs
-    ) -> tuple[Carry, Local]:
-        def substep(i: jax.Array, carry: Carry) -> Carry:
-            start, end = substep_bounds(jnp, interval.t0, interval.t1, n, i)
-            carry, passed = staged.lead(carry, local, start, inputs)
-            part = make_interval(start, end, interval.macro_dt)
-            return staged.rest(carry, local, passed, part, inputs)
-
-        return lax.fori_loop(0, n, substep, carry), local
-
-    return advance
-
-
-class Substeps(NamedTuple):
-    """What the loop over substeps that the program chooses carries."""
-
-    carry: Carry
-    t: jax.Array
-    """f64: the start of the next one."""
-    taken: jax.Array
-    """int32"""
-
-
-def run_substeps(
-    take: Callable[[Substeps], Substeps],
-    start: Substeps,
-    end: jax.Array,
-    limits: StepLimits,
-) -> Carry:
-    """Take substeps until one reaches `end`, and return the carry after the last.
-
-    The loop also ends at a fault, when a record does not fit, and after `MOST_SUBSTEPS`, which
-    is the failure `ReturnCode.MaxIters`.
-    """
-
-    def keep_going(state: Substeps) -> jax.Array:
-        carry = state.carry
-        usable = (carry.status.code == ReturnCode.Success) & ~carry.records.full
-        return (state.t < end) & usable & (state.taken < MOST_SUBSTEPS)
-
-    state = lax.while_loop(keep_going, take, start)
-    unfinished = (state.t < end) & (state.taken >= MOST_SUBSTEPS)
-    return limits.fault(state.carry, state.t, unfinished, ReturnCode.MaxIters)
-
-
-def _with_limited_substeps(
-    node: SubcycleNode, context: BuildContext, staged: Staged
-) -> NodeFunction:
-    """Return the function of a `subcycle` node whose substeps its limits choose."""
-    limits = StepLimits.of(node.limits, node.resolution, node.id, context)
-
-    def advance(
-        carry: Carry, local: Local, interval: Interval, inputs: SegmentInputs
-    ) -> tuple[Carry, Local]:
-        def substep(state: Substeps) -> Substeps:
-            carry, t, taken = state
-            carry, passed = staged.lead(carry, local, t, inputs)
-            carry, end = limits.next_end(carry, t, interval.t1, inputs)
-            part = make_interval(t, end, interval.macro_dt)
-            carry = staged.rest(carry, local, passed, part, inputs)
-            return Substeps(carry, end, taken + 1)
-
-        start = Substeps(carry, interval.t0, jnp.int32(0))
-        return run_substeps(substep, start, interval.t1, limits), local
 
     return advance
 

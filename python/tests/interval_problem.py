@@ -74,6 +74,13 @@ MAPS = [
         np.array([1]),
         lambda xp, u, p, t, dt: xp.stack([0.9 * u[1] + 0.05 * u[0] + 0.01 * t]),
     ),
+    # Maps whose effect does not depend on how often they run in an interval.
+    MapFormula(
+        "balance", np.array([1]), lambda xp, u, p, t, dt: xp.stack([0.2 + 0.4 * u[0] + 0.01 * t])
+    ),
+    MapFormula(
+        "mixing", np.array([2]), lambda xp, u, p, t, dt: xp.stack([u[2] + dt * (0.5 * u[0] - u[2])])
+    ),
 ]
 LIMITS = {
     "Box.courant": LimitFormula(lambda xp, u, p, t: 0.09 / (0.5 + u[0] * u[0])),

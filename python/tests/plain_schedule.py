@@ -17,6 +17,7 @@ from earthsci_integrator.operators.interface import DenseLayout, ok
 from earthsci_integrator.schedule import (
     LeafNode,
     MaximumLimit,
+    SequenceNode,
     SubcycleNode,
     children,
 )
@@ -254,12 +255,12 @@ class PlainSchedule:
     def doubled(self, node, t0, t1):
         """Take substep pairs over [t0, t1] whose error `node.tolerance` bounds."""
         tolerance, child, after = node.tolerance, node.child, node.after
-        body = [c for c in child.children[1 + [c.id for c in child.children].index(after) :]] if (
-            after is not None
-        ) else [child]  # fmt: skip
+        body = child.children if isinstance(child, SequenceNode) else (child,)
+        if after is not None:
+            body = body[1 + [each.id for each in body].index(after) :]
         leaves = [each for part in body for each in _walk(part) if isinstance(each, LeafNode)]
         order = 1
-        if body == leaves and len(leaves) == 1:
+        if list(body) == leaves and len(leaves) == 1:
             (leaf,) = leaves
             if not leaf.frozen and not set(leaf.freeze) - set(tolerance.hold):
                 order = tableau(leaf.alg).order

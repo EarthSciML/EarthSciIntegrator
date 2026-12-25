@@ -7,14 +7,14 @@ is built, and every part of the runtime takes them from here.
 from collections import Counter
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
-from functools import cached_property
+from functools import cached_property, partial
 from typing import cast
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 
-from ..operators.interface import MapOperator, ReadingMap
+from ..operators.interface import MapOperator, ReadingMap, SamplingOperator
 from ..problem import Problem, RunOptions, RunSpec
 from ..schedule import (
     EveryNode,
@@ -87,6 +87,30 @@ class BuildContext:
             for node in walk(self.config.schedule)
             if isinstance(node, SubcycleNode) and node.n is None and not self.replayed
         )
+
+    @cached_property
+    def trial_observeds(self) -> Mapping[tuple[str, str], jax.ShapeDtypeStruct]:
+        """The observeds that a leaf below a `subcycle` node with `tolerance.hold` holds over each
+        trial, by the ids of the leaf and the observed: the entries of `Carry.trial`."""
+        found = {}
+        problem, t = self.problem, jax.ShapeDtypeStruct((), np.float64)
+        for node in walk(self.config.schedule):
+            if not isinstance(node, SubcycleNode) or node.tolerance is None:
+                continue
+            for leaf in walk(node.child):
+                for name in leaf.evaluated if isinstance(leaf, StepOptions) else ():
+                    operator = problem.operators[name]
+                    names = tuple(
+                        each
+                        for each in getattr(operator, "observeds", ())
+                        if each in node.tolerance.hold
+                    )
+                    if names:
+                        sample = partial(cast(SamplingOperator, operator).sample, names)
+                        args = problem.u0, problem.p, t, self.buffer_shapes
+                        values = jax.eval_shape(sample, *args).values
+                        found.update({(leaf.id, each): values[each] for each in names})
+        return found
 
     @property
     def map_cursors(self) -> int:

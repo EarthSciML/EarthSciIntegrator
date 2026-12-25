@@ -128,7 +128,9 @@ def test_what_can_run_and_what_stops_the_rest(directory):
             case SequenceNode() | StrangNode() | MapNode():
                 return True
             case SubcycleNode():
-                return not node.group and node.tolerance is None
+                tolerance = node.tolerance
+                located = tolerance is not None and tolerance.locate
+                return not node.group and not located
             case EveryNode():
                 return node.hold == "none"
             case _:

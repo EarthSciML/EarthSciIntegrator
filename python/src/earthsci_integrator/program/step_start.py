@@ -5,7 +5,7 @@ tendencies of its frozen operators (spec/run-config.md §4.6). Every stage of th
 same values, so they have no part in the leaf's Jacobian.
 """
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, NamedTuple, cast
 
@@ -20,33 +20,46 @@ from ..numerics import call_operator
 from ..operators.interface import (
     DocumentFault,
     Operator,
+    Samples,
     SamplingOperator,
     no_document_fault,
 )
 from ..schedule import FrozenOperator, StepOptions
 from ..time_arithmetic import fires_in
 from .bindings import as_index
+from .carry import Carry, TrialHolds
 from .context import BuildContext
 from .split_rules import observeds_of
 
 if TYPE_CHECKING:
     from .method import Equations
 
-type Tendencies = tuple[jax.Array, ...]
-"""The held tendency of each frozen operator with a period, in the leaf's order. One that has
-not been evaluated yet is NaN."""
+
+class Lasting(NamedTuple):
+    """What a leaf holds for longer than a step."""
+
+    tendencies: tuple[jax.Array, ...]
+    """The held tendency of each frozen operator with a period, in the leaf's order. One that
+    has not been evaluated yet is NaN."""
+    trial: TrialHolds
+    """The observeds it holds over a trial of step doubling, in the order of `StepStart.trial`."""
 
 
 def held_observeds(node: StepOptions, context: BuildContext) -> dict[str, tuple[str, ...]]:
     """Return the observeds that a leaf holds for each of its operators that has any.
 
-    They are those that the operator names itself, and those of the leaf's `freeze`.
+    They are those that the operator names itself, those of the leaf's `freeze`, and those of
+    `tolerance.hold` of a `subcycle` node around it.
     """
     found = {}
     for name in node.evaluated:
         operator = context.problem.operators[name]
         own = getattr(operator, "held", ())
-        names = [each for each in observeds_of(operator) if each in own or each in node.freeze]
+        names = [
+            each
+            for each in observeds_of(operator)
+            if each in own or each in node.freeze or (node.id, each) in context.trial_observeds
+        ]
         if names:
             found[name] = tuple(names)
     if unknown := set(node.freeze) - {name for names in found.values() for name in names}:
@@ -82,6 +95,8 @@ class StepStart:
     frozen: tuple[_Frozen, ...]
     numbers: tuple[int, ...]
     """The entries of `Carry.held` for the frozen operators with a period."""
+    trial: Mapping[str, int]
+    """The entries of `Carry.trial` for the observeds held over a trial, by name."""
 
     @classmethod
     def of(cls, node: StepOptions, context: BuildContext, positions: np.ndarray) -> "StepStart":
@@ -101,18 +116,34 @@ class StepStart:
                 for entry in node.frozen
                 if entry.period is not None
             ),
+            {
+                name: number
+                for number, (leaf, name) in enumerate(context.trial_observeds)
+                if leaf == node.id
+            },
         )
 
-    def tendencies(self, held: Tendencies) -> Tendencies:
-        """Return the leaf's own entries of `Carry.held`."""
-        return tuple(held[number] for number in self.numbers)
+    def lasting(self, carry: Carry) -> Lasting:
+        """Return the leaf's own entries of `Carry.held` and `Carry.trial`."""
+        values, known = carry.trial
+        return Lasting(
+            tuple(carry.held[number] for number in self.numbers),
+            TrialHolds(
+                tuple(values[number] for number in self.trial.values()),
+                tuple(known[number] for number in self.trial.values()),
+            ),
+        )
 
-    def stored(self, held: Tendencies, own: Tendencies) -> Tendencies:
-        """Return `Carry.held` with the leaf's own entries replaced."""
-        values = list(held)
-        for number, value in zip(self.numbers, own, strict=True):
-            values[number] = value
-        return tuple(values)
+    def stored(self, carry: Carry, own: Lasting) -> Carry:
+        """Return the carry with the leaf's own entries replaced."""
+        trial = self.trial.values()
+        return carry._replace(
+            held=_replaced(carry.held, self.numbers, own.tendencies),
+            trial=TrialHolds(
+                _replaced(carry.trial.values, trial, own.trial.values),
+                _replaced(carry.trial.known, trial, own.trial.known),
+            ),
+        )
 
     def equations(
         self,
@@ -120,13 +151,13 @@ class StepStart:
         u: jax.Array,
         t: jax.Array,
         h: jax.Array,
-        last: Tendencies,
+        last: Lasting,
         *,
         extent: jax.Array | None = None,
-    ) -> tuple["Equations", Tendencies, DocumentFault]:
+    ) -> tuple["Equations", Lasting, DocumentFault]:
         """Return the leaf's equations in a step of size `h` from the state `u` at `t`.
 
-        With them come the tendencies to hold after the step if it is accepted, which start as
+        With them comes what to hold after the step if it is accepted, which starts as
         `last`, and the first failed document check. A frozen operator with a period is
         evaluated if it fires within `extent` from `t`, by default the step.
         """
@@ -137,6 +168,7 @@ class StepStart:
         end = t + (h if extent is None else extent)
 
         given: dict[str, Mapping[str, jax.Array]] = {}
+        trial, known = list(last.trial.values), list(last.trial.known)
 
         def ready(operator: Operator) -> Operator:
             """Return the operator with the observeds that the leaf holds for it."""
@@ -144,17 +176,44 @@ class StepStart:
             if operator.name not in self.held:
                 return operator
             sampling = cast(SamplingOperator, operator)
-            made = call_operator(sampling.sample, self.held[operator.name], model, p, t, forcing)
-            fault = first_failed(fault, made.fault)
-            given[operator.name] = made.values
-            return sampling.given(made.values)
+
+            def sample(*names: str) -> Samples:
+                return call_operator(sampling.sample, names, model, p, t, forcing)
+
+            values: dict[str, jax.Array] = {}
+            names = self.held[operator.name]
+            if of_step := [name for name in names if name not in self.trial]:
+                made = sample(*of_step)
+                values |= made.values
+                fault = first_failed(fault, made.fault)
+            for name in names:
+                if name not in self.trial:
+                    continue
+                place = list(self.trial).index(name)
+
+                def fresh(name: str = name) -> tuple[jax.Array, DocumentFault]:
+                    made = sample(name)
+                    return made.values[name], made.fault
+
+                values[name], failed = lax.cond(
+                    known[place], lambda place=place: (trial[place], no_document_fault()), fresh
+                )
+                trial[place], known[place] = values[name], jnp.bool_(True)
+                fault = first_failed(fault, failed)
+            given[operator.name] = values
+            return sampling.given(values)
 
         operators = tuple(map(ready, equations.operators))
         if not self.frozen:
-            return replace(equations, operators=operators, given=given), last, fault
+            holds = TrialHolds(tuple(trial), tuple(known))
+            return (
+                replace(equations, operators=operators, given=given),
+                last._replace(trial=holds),
+                fault,
+            )
 
         added = jnp.zeros_like(u)
-        kept = iter(last)
+        kept = iter(last.tendencies)
         now: list[jax.Array] = []
         for entry, operator, part in self.frozen:
             operator = ready(operator)
@@ -178,6 +237,13 @@ class StepStart:
             fault = first_failed(fault, failed)
         return (
             replace(equations, operators=operators, given=given, added=added),
-            tuple(now),
+            Lasting(tuple(now), TrialHolds(tuple(trial), tuple(known))),
             fault,
         )
+
+
+def _replaced(
+    entries: tuple[jax.Array, ...], numbers: Iterable[int], own: Iterable[jax.Array]
+) -> tuple[jax.Array, ...]:
+    changed = dict(zip(numbers, own, strict=True))
+    return tuple(changed.get(number, entry) for number, entry in enumerate(entries))

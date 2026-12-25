@@ -946,7 +946,16 @@ _NOT_SUPPORTED: tuple[
 ] = (
     # What it is about, its name in an error (`{0}` is the node), and whether it is there.
     (CoupledNode, "the coupled node", lambda node, _: True),
-    (SubcycleNode, "a subcycle with tolerance", lambda node, _: node.tolerance is not None),
+    (
+        SubcycleNode,
+        "a subcycle with tolerance.locate",
+        lambda node, _: node.tolerance is not None and bool(node.tolerance.locate),
+    ),
+    (
+        SubcycleNode,
+        "a subcycle with tolerance.reuse_jacobian 'trial'",
+        lambda node, _: node.tolerance is not None and node.tolerance.reuse_jacobian == "trial",
+    ),
     (SubcycleNode, "a subcycle with group", lambda node, _: bool(node.group)),
     (EveryNode, "an every node with hold 'tendency'", lambda node, _: node.hold != "none"),
     (SolveNode, "the solve node", lambda node, _: True),

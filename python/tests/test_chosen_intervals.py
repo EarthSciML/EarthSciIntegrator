@@ -112,9 +112,10 @@ def compared(spec, *, state_rtol=1e-12, time_rtol=1e-12):
     chosen = Spans(spec).run(start)
     np.testing.assert_array_equal(chosen.final_state, result.final_state)
     assert chosen.tape.records == from_there
-    taped = Spans(spec, result.tape).run(start, 2)
-    np.testing.assert_allclose(taped.final_state, result.checkpoints[middle + 2].u, rtol=1e-13)
-    assert taped.final_time == result.checkpoints[middle + 2].t
+    end = result.checkpoints[min(middle + 2, len(result.checkpoints) - 1)]
+    taped = Spans(spec, result.tape).run(start, end.macro_index - start.macro_index)
+    np.testing.assert_allclose(taped.final_state, end.u, rtol=1e-13)
+    assert taped.final_time == end.t
     return result
 
 
