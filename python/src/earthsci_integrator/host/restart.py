@@ -153,9 +153,14 @@ def write_file(
 
 
 def read_file(
-    path: Path, identity: Mapping[str, Any], context: BuildContext, start: Checkpoint
+    path: Path,
+    identity: Mapping[str, Any],
+    times: Sequence[float],
+    context: BuildContext,
+    start: Checkpoint,
 ) -> RestartPoint:
-    """Read a restart file of the run with this identity, whose start is `start`.
+    """Read a restart file of the run with this identity and these restart times, whose start
+    is `start`.
 
     Raises `ConfigError` for a file that is damaged, or that another run or another
     implementation wrote.
@@ -187,10 +192,15 @@ def read_file(
             raise refused(f"{what} ({name} {theirs!r}, this run's {ours!r})")
     try:
         checkpoint = _checkpoint_from(content["checkpoint"], context, start)
+        theirs, ours = (
+            [t for t in each if t <= checkpoint.t] for each in (content["times"], times)
+        )
         counts = Counts(**{name: int(content[name]) for name in vars(Counts())})
         records = tuple((s["path"], s["group"], int(s["records"])) for s in content["sinks"])
     except (KeyError, TypeError, ValueError) as error:
         raise refused(f"it is damaged: {error!r}") from error
+    if context.has_limited_steps and theirs != ours:
+        raise refused("written with other restart times, which are tstops under step.limits")
     return RestartPoint(checkpoint=checkpoint, counts=counts, records=records)
 
 

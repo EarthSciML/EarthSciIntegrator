@@ -69,12 +69,12 @@ class RunFiles:
         self.before = Counts()
         """The work that the run did before it."""
         self._reached = start.t
-        self._due: dict[int, list[tuple[int, float, int]]] = defaultdict(list)
+        self._due: dict[float, list[tuple[int, float, int]]] = defaultdict(list)
         slots = sample_slots(clock)
         for number, outputs in enumerate(clock.stream_outputs):
             for output in outputs.tolist():
                 record = number, float(clock.accepted_times[output]), int(slots[output])
-                self._due[int(clock.output_steps[output])].append(record)
+                self._due[float(clock.output_ends[output])].append(record)
 
     def __enter__(self) -> Self:
         t0 = self.start.t
@@ -108,18 +108,18 @@ class RunFiles:
                 if error is None:
                     raise
 
-    def at_stop(self, step: int, carry: Carry) -> None:
-        """Start to write what is due after `step` macro steps, which `carry` has completed.
+    def at_stop(self, t: float, carry: Carry) -> None:
+        """Start to write what is due at the macro-step boundary `t`, which `carry` has reached.
 
         Waits first if the files of `streams.PENDING_STOPS` stops are unfinished. Raises
         `RunError` if an earlier write failed.
         """
-        due = self._due.get(step, ())
-        restart = self._restart is not None and step in self._clock.restart_steps
+        due = self._due.get(t, ())
+        restart = self._restart is not None and t in self._clock.restart_times
         if self._writer is None or not (due or restart):
             return
         self._writer.reserve()
-        self._reached = float(self._clock.macro.bounds[step])
+        self._reached = t
         streams = self._streams.all
         records = [
             (
@@ -138,24 +138,26 @@ class RunFiles:
             # Copied, because the next call reuses the memory of the carry.
             state = Boundary.of(carry), carry.counts
             point = _to_host(jax.tree.map(lambda x: jnp.array(x, copy=True), state))
-        self._writer.submit(partial(self._write, step, records, point))
+        self._writer.submit(partial(self._write, t, records, point))
 
-    def _write(self, step: int, records: list[Any], point: Any) -> None:
+    def _write(self, t: float, records: list[Any], point: Any) -> None:
         for number, time, fields in records:
             self._streams.append(number, time, fields)
         if point is None:
             return
         assert self._restart is not None
         boundary, counts = jax.tree.map(np.asarray, point)
-        self._streams.sync(self._reached)
+        checkpoint = Checkpoints([jax.tree.map(lambda x: x[None], boundary)])[0]
+        self._streams.sync(t)
         write_file(
             Path(self._restart.path),
             self._identity,
             self._restart.times,
             self._context,
             RestartPoint(
-                checkpoint=Checkpoints([jax.tree.map(lambda x: x[None], boundary)])[0],
-                counts=self.before + self._count(counts, self.start.macro_index, step),
+                checkpoint=checkpoint,
+                counts=self.before
+                + self._count(counts, self.start.macro_index, checkpoint.macro_index),
                 records=tuple((s.sink.path, s.sink.group, s.records) for s in self._streams.all),
             ),
         )
@@ -180,7 +182,7 @@ class RunFiles:
         _make(directory)
         while files:
             path = files.pop()
-            point = read_file(path, self._identity, self._context, self.start)
+            point = read_file(path, self._identity, restart.times, self._context, self.start)
             self._check_boundary(path, point.checkpoint)
             try:
                 self._resume(point)
@@ -199,7 +201,11 @@ class RunFiles:
     def _check_boundary(self, path: Path, checkpoint: Checkpoint) -> None:
         """Raise `ConfigError` unless a file's checkpoint is at a boundary of this run."""
         bounds, step = self._clock.macro.bounds, checkpoint.macro_index
-        if not (0 <= step < bounds.size and bounds[step] == checkpoint.t):
+        if self._context.has_limited_steps:
+            known = checkpoint.t in self._clock.restart_times
+        else:
+            known = 0 <= step < bounds.size and bounds[step] == checkpoint.t
+        if not known:
             raise ConfigError(
                 f"restart file {path}: t = {checkpoint.t} is not the boundary of macro step "
                 f"{step} of this run"
@@ -207,13 +213,13 @@ class RunFiles:
 
     def _resume(self, point: RestartPoint) -> None:
         """Open the streams at the records that the run had written up to a restart file."""
-        step = point.checkpoint.macro_index
+        t = point.checkpoint.t
         expected = [
-            1 + int(np.count_nonzero(self._clock.output_steps[outputs] <= step))
+            1 + int(np.count_nonzero(self._clock.output_ends[outputs] <= t))
             for outputs in self._clock.stream_outputs
         ]
         recorded_counts(point, [stream.sink for stream in self._streams.all], expected)
-        self._streams.resume(point.checkpoint.t, expected)
+        self._streams.resume(t, expected)
 
 
 def _to_host[T](values: T) -> T:

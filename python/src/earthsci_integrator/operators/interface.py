@@ -12,6 +12,7 @@ the time `t` in seconds and the forcing buffers.
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from functools import cached_property
+from math import prod
 from typing import Literal, NamedTuple, Protocol
 
 import jax
@@ -81,7 +82,7 @@ class MatrixLayout(Protocol):
     @property
     def structure(
         self,
-    ) -> Literal["dense", "block_diagonal", "sparse_block", "cell_block", "column"]:
+    ) -> Literal["dense", "block_diagonal", "sparse_block", "cell_block", "column", "decoupled"]:
         """The structure's name in the specification. `sparse_block` is this runtime's own
         name for block-diagonal storage without the entries that are always zero."""
 
@@ -296,7 +297,59 @@ def places_among(states: np.ndarray, positions: np.ndarray) -> np.ndarray:
     return np.where(positions[found] == states, found, positions.size)
 
 
-type LeafLayout = SparseBlockLayout | CellBlockLayout | ColumnLayout
+@dataclass(frozen=True, eq=False)
+class DecoupledLayout:
+    """The storage of a leaf that advances some states by its frozen operators alone.
+
+    The rows of these states have no entries, but other rows can have some in their columns
+    (spec/operator-interface.md §4, decoupled DOFs). The array is flat. It holds the matrix of
+    the other states as `inner` stores it, then the diagonal of the decoupled states, and then
+    the couplings.
+    """
+
+    positions: np.ndarray
+    coupled: np.ndarray
+    """int64: the place in `positions` of each state of `inner`, ascending."""
+    inner: BlockDiagonalLayout | SparseBlockLayout | CellBlockLayout | ColumnLayout
+    rows: np.ndarray
+    columns: np.ndarray
+    """int64: the places in `positions` of the row and the column of each coupling, each only
+    once, in the order of the row and then of the column."""
+    structure: Literal["decoupled"] = field(default="decoupled", init=False)
+
+    @cached_property
+    def decoupled(self) -> np.ndarray:
+        return np.setdiff1d(np.arange(self.positions.size), self.coupled)
+
+    @property
+    def shape(self) -> tuple[int]:
+        return (prod(self.inner.shape) + self.decoupled.size + self.rows.size,)
+
+    def parts(self, matrix: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
+        """Return the matrix of `inner`, the diagonal and the couplings."""
+        start = prod(self.inner.shape)
+        end = start + self.decoupled.size
+        return matrix[:start].reshape(self.inner.shape), matrix[start:end], matrix[end:]
+
+    def places(self, rows: np.ndarray, columns: np.ndarray) -> np.ndarray:
+        """Return where the array holds the entries between these states.
+
+        A state is given by its place in `positions`. Raises `ConfigError` for an entry in the
+        row of a decoupled state, and for one that `inner` has no place for.
+        """
+        size, inner = self.positions.size, self.inner
+        if np.any(np.isin(rows, self.decoupled)):
+            raise ConfigError("an entry of the Jacobian is in the row of a decoupled state")
+        between = np.isin(columns, self.decoupled)
+        couplings = self.rows * size + self.columns
+        first = self.shape[0] - self.rows.size
+        result = first + np.searchsorted(couplings, rows * size + columns)
+        own = [np.searchsorted(self.coupled, x[~between]) for x in (rows, columns)]
+        result[~between] = inner.places(*own)
+        return result
+
+
+type LeafLayout = SparseBlockLayout | CellBlockLayout | ColumnLayout | DecoupledLayout
 """A storage of a leaf's matrix that has no place for some entries."""
 
 
@@ -378,7 +431,9 @@ class Samples(NamedTuple):
 class SamplingOperator(Operator, Protocol):
     """An operator that can be given the values of observeds it reads.
 
-    A `split_explicit` node evaluates these at other states or times than the rest of the
+    A leaf evaluates those it holds once at the start of each step: the ones of the leaf's
+    `freeze`, and the ones that the operator lists in an optional attribute `held`. A
+    `split_explicit` node evaluates them at other states or times than the rest of the
     operator (spec/operator-interface.md §8.6). To the operator they are then constants, so
     its Jacobian has no part from them. Its `reads` and `layout` leave out what it reads
     only through the observeds it is given.
@@ -448,6 +503,13 @@ class AdjointOperator(Operator, Protocol):
         self, u: jax.Array, p: jax.Array, t: jax.Array, forcing: Forcing, w: jax.Array
     ) -> Evaluation:
         """Return the gradient of the same product with respect to the parameters."""
+
+
+class StepLimitValue(Protocol):
+    """A step limit whose value depends on the state (spec/run-config.md §3.4)."""
+
+    def value(self, u: jax.Array, p: jax.Array, t: jax.Array, forcing: Forcing) -> Evaluation:
+        """Return the largest admissible step in seconds, an array of one element."""
 
 
 class MapOperator(Protocol):

@@ -6,7 +6,6 @@ once. A span is as long as the memory for what is kept allows, so no buffer can 
 """
 
 from bisect import bisect_left
-from collections import Counter
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, replace
 from itertools import pairwise
@@ -17,7 +16,7 @@ import jax.numpy as jnp
 import numpy as np
 from jax import lax
 
-from ..clock import MacroSteps, RunClock, schedule_visits, segment_inputs, table_sizes
+from ..clock import MacroSteps, RunClock, segment_inputs, table_sizes
 from ..errors import RunError, UnsupportedError
 from ..host.checkpoints import Checkpoints, boundary_now, carry_from, kept_boundaries
 from ..host.driver import describe_failure
@@ -32,7 +31,7 @@ from ..program.carry import (
     make_interval,
     record_buffers,
 )
-from ..program.context import BuildContext, build_context
+from ..program.context import BuildContext, build_context, visits_per_macro_step
 from ..program.integrands import Integrand
 from ..program.nodes import build_node
 from ..program.records import Kept
@@ -139,7 +138,6 @@ def sweep_clock(clock: RunClock, context: BuildContext) -> SweepClock:
         stops=np.empty(0),
         stop_is_output=np.empty(0, bool),
         leaves=(steps,),
-        fires=np.zeros((count, 0), bool),
         output_steps=output_steps,
         output_inside=np.zeros(clock.output_times.size, bool),
     )
@@ -171,6 +169,8 @@ class Sweep:
         if spec.problem.handed:
             node = spec.problem.handed[0].node
             raise UnsupportedError("the adjoint of a plan with handed-on observeds", node)
+        if spec.config.step.limits:
+            raise UnsupportedError("the adjoint of step.limits")
         self.context = context = build_context(spec, for_adjoint=True)
         functional = adjoint_of(spec).functional
         gradient = None
@@ -247,9 +247,7 @@ class Sweep:
     def _longest_span(self) -> int:
         """Return the macro steps of the longest span."""
         capacities, clock = self.context.options.capacities, self.clock
-        visits = Counter(
-            visit.node.id for visit in schedule_visits(self.context, clock.macro.bounds[:2])[0]
-        )
+        visits = visits_per_macro_step(self.context.config.schedule)
         self._map_visits = [visits[node_id] for node_id in self.context.map_numbers]
         u0 = self.context.problem.u0
 

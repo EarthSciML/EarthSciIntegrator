@@ -16,6 +16,8 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+import interval_problem
+import test_step_start
 from earthsci_integrator import ConfigError, RunError, UnsupportedError, load_plan, run
 from earthsci_integrator.host import restart, streams
 from earthsci_integrator.host.restart import file_name, files_in
@@ -28,13 +30,17 @@ from earthsci_integrator.schedule import (
     MacroStep,
     SequenceNode,
     StrangNode,
+    SubcycleNode,
+    SubcycleTolerance,
 )
 from exact_operators import cell_problem
 from hand_built import Formula, leaf, with_operators
+from interval_problem import leaf_of
 from plain_run import spec_of
 from planner import PLANNER, needs_compiler, needs_planner
 from recorded_runs import RUNS, assert_same_checkpoints
 from run_files import needs_writer, read_stream, restarting, sink, streamed
+from test_chosen_intervals import COURANT, GROWTH, LIMITED, RELAX, every
 
 pytestmark = needs_writer
 
@@ -64,6 +70,45 @@ SCHEDULES = {
     "a split_explicit node": lambda: RUNS["split_explicit, linearized"]()[:3],
     "a split_explicit node that converges": lambda: RUNS["split_explicit, converged"]()[:3],
     "warm starts": lambda: RUNS["Kvaerno3, chosen"]()[:3],
+    "an every node": lambda: (
+        interval_problem.problem(),
+        SequenceNode(
+            id="root",
+            children=(leaf_of("often", "Heun"), every(leaf_of("rare", "BS3", "feed"), 0.23, 0.05)),
+        ),
+        0.1,
+    ),
+    "held values and frozen operators": lambda: (
+        test_step_start.problem(),
+        test_step_start.node_of("Tsit5", "all", dt=None, control=replace(TIGHT, dt0=0.05)),
+        0.1,
+    ),
+    "macro steps that limits choose": lambda: (
+        interval_problem.problem(),
+        SequenceNode(
+            id="root",
+            children=(
+                leaf_of("own", "BS3", **interval_problem.CHOSEN),
+                every(leaf_of("rare", "Heun", "feed"), 0.17),
+                RELAX,
+            ),
+        ),
+        LIMITED,
+    ),
+    "substeps that limits choose": lambda: (
+        interval_problem.problem(),
+        SubcycleNode(id="root", child=leaf_of("fast", "Heun"), limits=(COURANT, GROWTH)),
+        0.25,
+    ),
+    "substeps that a tolerance chooses": lambda: (
+        interval_problem.problem(),
+        SubcycleNode(
+            id="root",
+            child=leaf_of("fast", "Heun"),
+            tolerance=SubcycleTolerance(reltol=1e-4, abstol=1e-6),
+        ),
+        0.25,
+    ),
     "a map": lambda: RUNS["strang, subcycle and map"]()[:3],
 }
 
@@ -87,8 +132,10 @@ def simple_run(tmp_path, *, start_from=None, directory="restarts", times=(0.5, 1
 @pytest.mark.parametrize("name", SCHEDULES)
 def test_a_resumed_run_is_the_rest_of_the_uninterrupted_one(tmp_path, name):
     problem, node, dt = SCHEDULES[name]()
-    outputs = np.unique([dt, 0.5, 0.5 + 2 * dt, 1.0])
-    spec = spec_of(problem, node, (0.0, 1.0), dt, outputs, history=True)
+    step = dt if isinstance(dt, MacroStep) else MacroStep(dt=dt)
+    size = step.dt or 0.1
+    outputs = np.unique([size, 0.5, 0.5 + 2 * size, 1.0])
+    spec = spec_of(problem, node, (0.0, 1.0), None, outputs, step=step, history=True)
     whole = run(restarting(spec, tmp_path / "files", [0.5, 1.0]))
     assert whole.succeeded
     # Writing the files changes nothing.
@@ -182,6 +229,32 @@ def test_the_run_of_a_plan_resumes(tmp_path):
         job("third", **{"from": "latest"})
 
 
+def test_files_and_streams_of_a_run_whose_macro_steps_limits_choose(tmp_path):
+    problem, node, step = SCHEDULES["macro steps that limits choose"]()
+    spec = spec_of(problem, node, (0.0, 1.0), None, [0.3, 1.0], step=step)
+    # 3 * 0.1 is not 0.3 in binary64, and they are one stop.
+    times = (0.1, 3 * 0.1, 0.7)
+    own = sink(problem, tmp_path / "out", (0.2, 3 * 0.1, 0.75))
+    spec = streamed(restarting(spec, tmp_path / "r", times), own)
+    whole = run(spec)
+    records = read_stream(problem, own)
+    np.testing.assert_array_equal(records[0], [0.0, 0.2, 0.3, 0.75])
+    np.testing.assert_array_equal(records[1][2], whole.states[1])
+    files = files_in(tmp_path / "r")
+    assert [content_of(file)["checkpoint"]["t"] for file in files] == [0.1, 0.3, 0.7]
+    assert np.isnan(content_of(files[1])["macro_dt"])
+
+    rest = run(restarting(spec, tmp_path / "r", times, str(files[1])))
+    np.testing.assert_array_equal(rest.final_state, whole.final_state)
+    assert rest.accepted == whole.accepted
+    for found, expected in zip(read_stream(problem, own), records, strict=True):
+        np.testing.assert_array_equal(found, expected)
+    # Later restart times shape no macro step before the file, and earlier ones do.
+    run(restarting(spec, tmp_path / "r", (0.1, 3 * 0.1, 0.9), str(files[1])))
+    with pytest.raises(ConfigError, match="written with other restart times"):
+        run(restarting(spec, tmp_path / "r", (0.2, 3 * 0.1), str(files[1])))
+
+
 # Which file
 
 
@@ -268,7 +341,7 @@ def test_what_restart_files_do_not_serve(tmp_path):
     with pytest.raises(ConfigError, match="run_config_invalid"):
         replace(spec, config=replace(spec.config, adjoint=adjoint))
     chosen = replace(spec.config, step=MacroStep(), schedule=leaf("root", "advection", **CHOSEN))
-    with pytest.raises(UnsupportedError, match=r"restart files of a run without step\.dt"):
+    with pytest.raises(UnsupportedError, match=r"restart files of a run without step\.dt or"):
         run(replace(spec, config=chosen))
 
 

@@ -5,8 +5,8 @@ what it costs. A new family of methods adds a class like `ExplicitMethod` and a 
 `step_method`, and the loops stay as they are.
 """
 
-from collections.abc import Callable, Sequence
-from dataclasses import dataclass, replace
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field, replace
 from itertools import compress
 from typing import Any, NamedTuple, Protocol
 
@@ -31,7 +31,7 @@ from ..kernels.implicit import (
     sdirk_step,
     theta_step,
 )
-from ..kernels.linearized import Work
+from ..kernels.linearized import Linearized, Work
 from ..kernels.newton import NewtonOptions, StageCorrection
 from ..kernels.norms import Tolerances, error_norm
 from ..kernels.quadrature import explicit_integral, rosenbrock_integral, sdirk_integral
@@ -50,6 +50,7 @@ from ..tableau import Tableau, tableau
 from ..time_arithmetic import stage_time
 from .context import BuildContext
 from .linearization import Linearization, build_linearization
+from .step_start import changes_every_step
 
 
 @dataclass(frozen=True, eq=False)
@@ -69,7 +70,10 @@ class Equations:
     integrand: Callable[[jax.Array], jax.Array] | None = None
     """From the leaf's states to the functional that is integrated along with them."""
     added: jax.Array | None = None
-    """A constant tendency of the leaf's states, added to that of the operators."""
+    """A constant tendency of the leaf's states, added to that of the operators. In an
+    implicit-explicit step it belongs to the explicit part."""
+    given: Mapping[str, Mapping[str, jax.Array]] = field(default_factory=dict)
+    """The observeds that each of `operators` was given for the step, by its name."""
 
     def place(self, u: jax.Array) -> jax.Array:
         """Return the model state with the leaf's states `u` in it."""
@@ -98,6 +102,10 @@ class Equations:
             return Evaluation(value, fault)
 
         return rhs
+
+    def linear(self, linearization: Linearization, h: jax.Array) -> Linearized:
+        """Return the linearization of the operators during a step of size `h`."""
+        return linearization.at_step(self.place, self.parameters(h), self.forcing, self.given)
 
 
 type Carried = Any
@@ -175,6 +183,7 @@ def step_method(
         estimates=node.is_adaptive and not context.for_adjoint,
         stage_loop=context.options.compile_size == "loop",
         depends_on_size="leaf" in node.bind_dt.values(),
+        changes_every_step=changes_every_step(node, context),
         for_adjoint=context.for_adjoint,
     )
     if options.table.family == "rosenbrock":
@@ -198,6 +207,9 @@ class StepSettings:
     depends_on_size: bool
     """Whether a parameter is bound to the step's size. Then a slope holds for steps of
     the same size only."""
+    changes_every_step: bool = False
+    """Whether the right-hand side is another function in each step. Then no slope holds for
+    the next one."""
     for_adjoint: bool = False
     """Whether each step returns `StepResult.kept`."""
 
@@ -220,6 +232,8 @@ class LastSlope(NamedTuple):
         self, f: RightHandSide, u: jax.Array, t: jax.Array, h: jax.Array, settings: StepSettings
     ) -> tuple[Evaluation, jax.Array]:
         """Return the evaluation at the start of a step, and whether this slope gave it."""
+        if settings.changes_every_step:
+            return f(u, t), jnp.bool_(False)
         usable = self.known & (not settings.depends_on_size or self.h == h)
         evaluation = lax.cond(
             usable, lambda: Evaluation(self.value, no_document_fault()), lambda: f(u, t)
@@ -318,9 +332,7 @@ class RosenbrockMethod:
         """Attempt a step of size `h` from the state `u` at `t`."""
         settings, f = self.settings, equations.rhs(h)
         tab, estimates = settings.table, settings.estimates
-        linear = self.linearization.at_step(
-            equations.place, equations.parameters(h), equations.forcing
-        )
+        linear = equations.linear(self.linearization, h)
         calls = jnp.int64(tab.stages - sum(tab.repeated_stages))
         first = None
         if estimates and tab.first_same_as_last:
@@ -390,7 +402,7 @@ class SdirkMethod:
         made = sdirk_step(
             settings.table,
             equations.rhs(h),
-            self.linearization.at_step(equations.place, equations.parameters(h), equations.forcing),
+            equations.linear(self.linearization, h),
             u,
             t,
             h,
@@ -441,14 +453,12 @@ class OneStageMethod:
     ) -> StepResult:
         """Take a step of size `h` from the state `u` at `t`."""
         explicit, implicit = None, equations.rhs(h)
-        if self.implicit is not None and not all(self.implicit):
+        if self.implicit is not None and not (all(self.implicit) and equations.added is None):
             explicit = equations.only([not chosen for chosen in self.implicit]).rhs(h)
-            implicit = equations.only(self.implicit).rhs(h)
+            implicit = replace(equations.only(self.implicit), added=None).rhs(h)
         linear = None
         if self.linearization is not None:
-            linear = self.linearization.at_step(
-                equations.place, equations.parameters(h), equations.forcing
-            )
+            linear = equations.linear(self.linearization, h)
         if linear is None:
             made = theta_step(0.0, implicit, None, u, t, h, self.newton)
         elif self.linearized:

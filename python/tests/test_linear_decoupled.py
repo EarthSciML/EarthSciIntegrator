@@ -1,0 +1,51 @@
+"""Systems with states that have only a diagonal element in their rows, against NumPy.
+
+The matrices have condition numbers of about 10 and 8 unknowns, so a solution agrees within the
+bound of `plain_linear.rounding`.
+"""
+
+import jax.numpy as jnp
+import numpy as np
+import pytest
+
+from earthsci_integrator import ConfigError
+from earthsci_integrator.kernels.linear import BlockLU, make_solver, shifted
+from earthsci_integrator.operators.interface import BlockDiagonalLayout, DecoupledLayout
+from earthsci_integrator.schedule import LinsolveSpec
+from plain_linear import rounding
+
+COUPLED = np.array([0, 1, 3, 4, 5, 7])
+ROWS, COLUMNS = np.array([0, 4, 7]), np.array([2, 2, 6])
+
+
+def layout():
+    inner = BlockDiagonalLayout(10 + COUPLED, cells=3, block_size=2)
+    return DecoupledLayout(10 + np.arange(8), COUPLED, inner, ROWS, COLUMNS)
+
+
+@pytest.mark.parametrize("algebraic", [None, np.arange(8) == 3])
+def test_a_system_and_its_transpose(algebraic, rng):
+    storage, whole = layout(), np.zeros((8, 8))
+    blocks = rng.normal(size=(2, 2, 3)) + 4.0 * np.eye(2)[:, :, None]
+    row, column, cell = np.indices(blocks.shape)
+    rows = np.append(COUPLED[(row * 3 + cell).ravel()], ROWS)
+    columns = np.append(COUPLED[(column * 3 + cell).ravel()], COLUMNS)
+    values = np.append(blocks.ravel(), rng.normal(size=3))
+    whole[rows, columns] = values
+    stored = np.zeros(storage.shape)
+    stored[storage.places(rows, columns)] = values
+    solver = make_solver(LinsolveSpec(kind="block_lu"), storage)
+    assert isinstance(solver.solver, BlockLU)
+    factors, usable = solver.factor(shifted(storage, jnp.asarray(stored), 20.0, algebraic))
+    assert np.all(usable)
+    mass = np.eye(8) if algebraic is None else np.diag(~algebraic * 1.0)
+    matrix, b = 20.0 * mass - whole, rng.normal(size=8)
+    for solve, own in ((solver.solve, matrix), (solver.solve_transposed, matrix.T)):
+        expected = np.linalg.solve(own, b)
+        allowed = rounding(own) * np.max(np.abs(expected))
+        np.testing.assert_allclose(solve(factors, jnp.asarray(b)), expected, rtol=0, atol=allowed)
+
+
+def test_no_entry_is_in_the_row_of_a_decoupled_state():
+    with pytest.raises(ConfigError, match="decoupled"):
+        layout().places(np.array([2]), np.array([0]))

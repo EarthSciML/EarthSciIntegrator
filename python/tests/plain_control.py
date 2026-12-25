@@ -109,7 +109,7 @@ class PlainController:
         return (self.eold, *self.history, self.accepted_any, self.reject_last, self.reject_more)
 
 
-def plain_first_step(f, u, t, order, abstol, reltol, dtmin, dtmax):
+def plain_first_step(f, u, t, order, abstol, reltol, dtmin, dtmax, small=1e-6):
     """Return the first step's size and the number of evaluations."""
     scale = [a + abs(float(x)) * reltol for a, x in zip(abstol, u, strict=True)]
 
@@ -119,7 +119,7 @@ def plain_first_step(f, u, t, order, abstol, reltol, dtmin, dtmax):
     f0 = f(u, t)
     d0, d1 = norm(u), norm(f0)
     least = math.nextafter(max(dtmin, math.ulp(t)), math.inf)
-    small = max(least, 1e-6)
+    small = max(least, small)
     if math.isnan(d1):
         return least, 1
     h0 = min(small if d0 < 1e-5 or d1 < 1e-5 else d0 / d1 / 100, dtmax)
@@ -147,6 +147,9 @@ class PlainRun:
     code: str = "Success"
     clips: list = field(default_factory=list)
     """For each step that clipped, its number and the states it clipped."""
+    size: float | None = None
+    control: PlainController | None = None
+    """What the leaf keeps for its next invocation."""
 
     @property
     def rejected(self):
@@ -155,29 +158,38 @@ class PlainRun:
 
 def plain_adaptive(
     alg, f, u, t0, stops, *, controller="PI", abstol=1e-6, reltol=1e-3, dt0=None, dtmax=None,
-    clip=False, nonnegative=False, jac=None, ft=None, implicit=None,
+    clip=False, nonnegative=False, jac=None, ft=None, implicit=None, size=None, control=None,
+    begin=lambda u, t, h: None, accept=lambda: None, afresh=False,
 ):  # fmt: skip
     """Integrate from `t0` to the last of `stops`, landing on each, with `dtmin` 0.
 
     A Rosenbrock method reads the derivatives `jac(u, t)` and `ft(u, t)`. An implicit method
     is given as its step `implicit(u, t, h, previous)`, which returns a `PlainStep`. There
     `previous` is the state and the time at the start of the step before.
+
+    `begin(u, t, h)` is called before each attempt, and before the first step's estimate with
+    the farthest that step can go, and `accept()` after each accepted step. With `afresh` no
+    step uses the last slope of the one before. `size` and `control` are those that an earlier
+    invocation of the leaf left.
     """
     tab = tableau(alg)
     abstol = np.broadcast_to(abstol, u.shape)
-    control = PlainController(controller, tab)
+    control = PlainController(controller, tab) if control is None else control
     dtmax = stops[-1] - t0 if dtmax is None else dtmax
     run = PlainRun([], [], [], 0)
 
     def bounded(t, h):
         return max(min(h, dtmax), math.ulp(abs(t)))
 
-    if dt0 is None:
+    if size is not None:
+        pass
+    elif dt0 is None:
         farthest = min(dtmax, stops[0] - t0)
+        begin(u, t0, farthest)
         size, run.rhs = plain_first_step(f, u, t0, tab.order, abstol, reltol, 0.0, farthest)
     else:
         size = bounded(t0, dt0)
-    t, previous_accepted, first, rejected = t0, False, None, 0
+    t, previous_accepted, first, rejected = t0, control.accepted_any, None, 0
     pending, previous = list(stops), None
     while pending:
         size = bounded(t, size)
@@ -187,6 +199,7 @@ def plain_adaptive(
         if not previous_accepted and h <= math.ulp(abs(t)):
             run.code = "Unstable"
             return run
+        begin(u, t, h)
         if tab.family == "rosenbrock":
             try:
                 step = plain_rosenbrock_step(tab, f, jac, ft, u, t, h)
@@ -235,6 +248,7 @@ def plain_adaptive(
         if not accepted:
             rejected += 1
             continue
+        accept()
         run.steps.append((t, h, rejected))
         if clip and negative:
             run.clips.append((len(run.steps) - 1, tuple(np.flatnonzero(new < 0).tolist())))
@@ -244,8 +258,10 @@ def plain_adaptive(
             pending.pop(0)
         u = np.maximum(new, 0.0) if clip else new
         run.states.append(u)
-        first = last if tab.first_same_as_last and not (clip and negative) else None
+        reusable = tab.first_same_as_last and not (afresh or (clip and negative))
+        first = last if reusable else None
         size = bounded(t, (t + size) - t)
+    run.size, run.control = size, control
     return run
 
 

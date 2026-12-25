@@ -6,16 +6,16 @@ the state stays on the device, and Python acts only at outputs, forcing updates 
 
 **Status:** under construction. The hand-written toy problems of
 [`spec/toy-problems.md`](../spec/toy-problems.md) run under schedules of explicit, Rosenbrock and implicit methods, at
-fixed steps or steps they choose from an error estimate, `split_explicit` and `subcycle` nodes, and maps. So do
-plans of the same constructs, without maps and with data that does not change during the run. Running a plan needs
-the `plan` extra: EarthSciAST, whose `jax` compiler builds the operators from the plan's documents, EarthSciIO,
-which reads the data and writes the output streams, and MessagePack, for restart files.
+fixed steps or steps they choose from an error estimate, `split_explicit`, `subcycle` and `every` nodes, step limits,
+frozen operators and maps. So do plans of the same constructs, with data that does not change during the run. Running
+a plan needs the `plan` extra: EarthSciAST, whose `jax` compiler builds the operators from the plan's documents,
+EarthSciIO, which reads the data and writes the output streams, and MessagePack, for restart files.
 With `RunOptions(history=True)` a run keeps its tape and its checkpoints. `replay` repeats a
 run from its tape, and `Spans` runs any part of it again from a checkpoint. `gradient` returns the derivative of the
 functional that the run configuration's `adjoint` names, by the discrete adjoint, for schedules of every one-step
 method, `sequence`, `strang` and `subcycle` nodes and maps over the hand-written operators.
 The run of a plan writes the Zarr streams of `output.sinks` and the files of `restart`, and `restart.from` resumes
-it. A restart file is read by the runtime that wrote it, and needs `step.dt`. A run with `restart` has no gradient.
+it. A restart file is read by the runtime that wrote it, and needs `step.dt` or `step.limits`. A run with `restart` has no gradient.
 A construct that is not implemented yet raises `UnsupportedError`, which names it.
 
 ## Requirements
