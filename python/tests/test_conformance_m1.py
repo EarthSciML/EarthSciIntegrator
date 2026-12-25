@@ -68,45 +68,42 @@ def test_case(case, tmp_path):
 
 
 GRADIENTS = {
-    "forced_decay.Tsit5.gradient": None,
-    "source_decay_map.sequence.fixed": None,
-    "advection_reaction.subcycle.fixed": "Rodas4",
-    "advection_reaction.lie.gradient": "Rodas4",
-    "advection_reaction.strang.gradient": "Rodas4",
-    "forced_decay.IMEXEuler.gradient": "IMEXEuler",
-    "forced_decay.Kvaerno3.gradient": "Kvaerno3",
-    "forced_decay.Rodas4.gradient": "Rodas4",
-    "forced_decay.Theta.gradient": "Theta",
-    "photostationary_cells.Rosenbrock23.adaptive": "Rosenbrock23",
-    "robertson.Rodas4.adaptive": "Rodas4",
-    "van_der_pol.stiff.Kvaerno4.adaptive": "Kvaerno4",
-    "van_der_pol.stiff.Rodas4.adaptive": "Rodas4",
-    "van_der_pol.stiff.Rodas5P.adaptive": "Rodas5P",
-    "van_der_pol.stiff.Rosenbrock23.adaptive": "Rosenbrock23",
-    "van_der_pol.stiff.TRBDF2.adaptive": "TRBDF2",
+    "advection_reaction.lie.gradient",
+    "advection_reaction.strang.gradient",
+    "advection_reaction.subcycle.fixed",
+    "forced_decay.IMEXEuler.gradient",
+    "forced_decay.Kvaerno3.gradient",
+    "forced_decay.Rodas4.gradient",
+    "forced_decay.Theta.gradient",
+    "forced_decay.Tsit5.gradient",
+    "photostationary_cells.Rosenbrock23.adaptive",
+    "robertson.Rodas4.adaptive",
+    "source_decay_map.sequence.fixed",
+    "van_der_pol.stiff.Kvaerno4.adaptive",
+    "van_der_pol.stiff.Rodas4.adaptive",
+    "van_der_pol.stiff.Rodas5P.adaptive",
+    "van_der_pol.stiff.Rosenbrock23.adaptive",
+    "van_der_pol.stiff.TRBDF2.adaptive",
 }
-"""The cases that ask for a gradient, and the method whose adjoint each still waits for."""
+"""The cases that ask for a gradient. All of them get one."""
 
 
 def test_which_gradients_are_made():
     asked = {name for name, case in CASES.items() if "adjoint" in case.run_config}
-    assert asked == GRADIENTS.keys()
-    for name, alg in GRADIENTS.items():
+    assert asked == GRADIENTS
+    for name in GRADIENTS:
         for check in ("dot_product", "fd_gradient"):
-            reason = reason_not_made(CASES[name], check)
-            assert reason is None if alg is None else f"the adjoint of alg {alg!r}" in reason
+            assert reason_not_made(CASES[name], check) is None
 
 
-@pytest.mark.parametrize("name", ["source_decay_map.sequence.fixed", "robertson.Rodas4.adaptive"])
+@pytest.mark.parametrize("name", ["source_decay_map.sequence.fixed", "forced_decay.Heun.fixed"])
 def test_a_result_with_a_gradient(name, tmp_path):
-    """It is written only when asked for, and only for a case whose adjoint is implemented."""
+    """A result has one if its case asks for it."""
     path, _ = runner.result_paths(CASES[name], tmp_path)
     runner.run_case(CASES[name], tmp_path)
-    assert "gradient" not in json.loads(path.read_text())
-    runner.run_case(CASES[name], tmp_path, with_gradient=True)
     result = json.loads(path.read_text())
     assert runner.schema_errors(path, SUITE.result_schema) == []
-    assert ("gradient" in result) == ("functional" in result) == (GRADIENTS[name] is None)
+    assert ("gradient" in result) == ("functional" in result) == (name in GRADIENTS)
 
 
 @pytest.mark.parametrize("name", ["dot_product", "fd_gradient"])

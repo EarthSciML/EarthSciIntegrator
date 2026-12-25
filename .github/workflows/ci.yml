@@ -373,10 +373,9 @@ jobs:
       # Every M1 method is implemented in both languages, so a case that
       # either implementation did not run fails the job.
       - run: python tests/conformance/m1/compare_results.py julia-results rust-results --require-both
-      # The Python runtime runs some of the cases and has no adjoint yet.
+      # The Python runtime runs some of the cases.
       - name: Python against Julia and Rust
         if: ${{ !cancelled() }}
         run: >-
           python tests/conformance/m1/compare_results.py
           julia=julia-results rust=rust-results python=python-results
-          --without-gradient python

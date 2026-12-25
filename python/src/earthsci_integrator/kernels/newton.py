@@ -37,6 +37,8 @@ class NewtonOptions:
     adaptive: bool
     """Whether the leaf chooses its own steps. At a fixed step the rate is not trusted on
     the first iteration."""
+    correct: "StageCorrection | None" = None
+    """What replaces the end of every iteration. `None` leaves it as it is."""
 
 
 class Stage(NamedTuple):
@@ -49,6 +51,12 @@ class Stage(NamedTuple):
     h: jax.Array
     sigma: jax.Array
     """1 / (h gamma), the shift of the factored matrix."""
+
+
+type StageCorrection = Callable[[RightHandSide, Stage, jax.Array], jax.Array]
+"""Takes the right-hand side, a stage and the z at which its iteration ended, and returns the z
+to use. The checks of a gradient need one, because the derivative of a step is that of the
+exact solution of its stages."""
 
 
 class NewtonResult(NamedTuple):
@@ -139,4 +147,5 @@ def newton_stage(
         fault=no_document_fault(),
     )
     end = lax.while_loop(keep_going, iterate, start)
-    return NewtonResult(end.z, end.converged, end.iterations, end.rate, end.fault)
+    z = end.z if options.correct is None else options.correct(f, stage, end.z)
+    return NewtonResult(z, end.converged, end.iterations, end.rate, end.fault)
