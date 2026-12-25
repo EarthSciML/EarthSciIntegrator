@@ -109,6 +109,8 @@ Julia's forward sensitivities push `Dual` numbers through the state, stages, err
   - This tangent is the exact linearization of $\Phi_{\text{tape}}$. **The M4 dot-product gate (adjoint against forward-sensitivity tangent) uses this mode.**
 - **`dt_tangents = true` (adaptive map).** This mode keeps reseact's forward-sensitivity lane. It is validated against finite differences of the adaptive map. It is never compared with the adjoint by a dot product.
 
+The default is `dt_tangents = false`, since it differentiates the map the adjoint does (D303). The call is Julia's `sensitivities` ([`operator-interface.md`](operator-interface.md) §9). It takes `dt_tangents = false` only so far, and refuses `true`.
+
 Both modes are decided (D40). A `Dual` whose value type is f64 satisfies D13's "error norms are always f64" (D41), so with `dt_tangents = true` the partials flow through the norm into the controller; with `dt_tangents = false` they are stripped before it.
 
 ### 2.4 Steps never straddle discontinuities

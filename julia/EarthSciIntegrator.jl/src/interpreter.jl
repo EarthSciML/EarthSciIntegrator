@@ -94,6 +94,51 @@ mutable struct Run
 end
 
 """
+    match_wrt(prob, bound, w) -> (kind, matched)
+
+What the entry `w` of `adjoint.wrt` matches (spec/run-config.md §7.2): `:u0`;
+`:params` or `:fields` with the indices of the parameters or field elements;
+or `:forcing` with the names of the data-fed parameters. `bound` lists the
+parameters `bind_dt` binds. An entry that matches nothing is refused.
+"""
+function match_wrt(prob, bound, w)
+    if w == "u0"
+        return :u0, Int[]
+    elseif startswith(w, "params:")
+        pat = w[8:end]
+        # A gridded field's elements (`f[k]`, column-major, M4) are `fields:`'s.
+        scal = [i for (i, n) in enumerate(prob.pnames) if !occursin('[', n)]
+        sel = pat == "numeric" ? scal : [i for i in scal if occursin(_glob(pat), prob.pnames[i])]
+        # A name refers to one parameter, refused when bound by bind_dt
+        # (run-config §8 rule 11); a pattern skips bound ones and is
+        # refused when it then matches nothing, as in the Rust implementation.
+        is_pattern = pat == "numeric" || occursin('*', pat)
+        !is_pattern && any(in(bound), sel) &&
+            throw(ConfigError("wrt '$w' names a parameter bound by bind_dt, a constant of the frozen tape (run-config §8 rule 11, spec/adjoint.md §5.8)"))
+        sel = setdiff(sel, bound)
+        isempty(sel) && throw(ConfigError("wrt '$w' matches nothing"))
+        return :params, sel
+    elseif startswith(w, "fields:")
+        # A gridded field (M4): its elements, which a planned problem
+        # holds as parameters `f[i,j,…]` when it was built with the
+        # field (plan_problem's `fields`).
+        pat = _glob(w[8:end])
+        sel = [i for (i, n) in enumerate(prob.pnames) if occursin('[', n) && occursin(pat, first(split(n, '[')))]
+        isempty(sel) && throw(ConfigError("wrt '$w' matches no field of the problem (a planned problem holds a field when built with it)"))
+        return :fields, sel
+    elseif startswith(w, "forcing:")
+        # Data-fed parameters (spec/adjoint.md §6.3, D286): those some
+        # planned operator reads, differentiated per provider record.
+        F = problem_forcing(prob)
+        pat = _glob(w[9:end])
+        sel = F === nothing ? String[] : [n for n in F.names if occursin(pat, n)]
+        isempty(sel) && throw(ConfigError("wrt '$w' matches no data-fed parameter the run reads"))
+        return :forcing, sel
+    end
+    throw(UnsupportedError("wrt '$w': only u0, params, fields and forcing are implemented in this stage"))
+end
+
+"""
 The first firing time `phase + k·period` (`k ≥ 0`, each the binary64
 product then sum) at or after `t`, of an `every` node.
 """
@@ -471,40 +516,11 @@ function build_run(
             leaves = Dict{String, LeafNode}(root.id => root)
         end
         for w in adj["wrt"]
-            if w == "u0"
+            kind, sel = match_wrt(prob, bound, w)
+            if kind === :u0
                 wrt_u0 = true
-            elseif startswith(w, "params:")
-                pat = w[8:end]
-                # A gridded field's elements (`f[k]`, column-major, M4) are `fields:`'s.
-                scal = [i for (i, n) in enumerate(prob.pnames) if !occursin('[', n)]
-                sel = pat == "numeric" ? scal : [i for i in scal if occursin(_glob(pat), prob.pnames[i])]
-                # A name refers to one parameter, refused when bound by bind_dt
-                # (run-config §8 rule 11); a pattern skips bound ones and is
-                # refused when it then matches nothing, as in the Rust implementation.
-                is_pattern = pat == "numeric" || occursin('*', pat)
-                !is_pattern && any(in(bound), sel) &&
-                    throw(ConfigError("wrt '$w' names a parameter bound by bind_dt, a constant of the frozen tape (run-config §8 rule 11, spec/adjoint.md §5.8)"))
-                sel = setdiff(sel, bound)
-                isempty(sel) && throw(ConfigError("wrt '$w' matches nothing"))
-                append!(wrt_p, sel)
-            elseif startswith(w, "fields:")
-                # A gridded field (M4): its elements, which a planned problem
-                # holds as parameters `f[i,j,…]` when it was built with the
-                # field (plan_problem's `fields`).
-                pat = _glob(w[8:end])
-                sel = [i for (i, n) in enumerate(prob.pnames) if occursin('[', n) && occursin(pat, first(split(n, '[')))]
-                isempty(sel) && throw(ConfigError("wrt '$w' matches no field of the problem (a planned problem holds a field when built with it)"))
-                append!(wrt_p, sel)
-            elseif startswith(w, "forcing:")
-                # Data-fed parameters (spec/adjoint.md §6.3, D286): those some
-                # planned operator reads, differentiated per provider record.
-                F = problem_forcing(prob)
-                pat = _glob(w[9:end])
-                sel = F === nothing ? String[] : [n for n in F.names if occursin(pat, n)]
-                isempty(sel) && throw(ConfigError("wrt '$w' matches no data-fed parameter the run reads"))
-                append!(wrt_forcing, sel)
             else
-                throw(UnsupportedError("wrt '$w': only u0, params, fields and forcing are implemented in this stage"))
+                append!(kind === :forcing ? wrt_forcing : wrt_p, sel)
             end
         end
         sort!(unique!(wrt_p))
