@@ -22,6 +22,7 @@ from ..kernels.linear import (
     make_solver,
     reduce_blocks,
 )
+from ..kernels.linear.krylov import GMRES
 from ..kernels.linearized import Linearized
 from ..numerics import call_operator
 from ..operators.interface import (
@@ -43,6 +44,7 @@ from ..schedule import LinsolveSpec, SolveNode, StepOptions
 from .bindings import as_index
 from .context import BuildContext
 from .storage import (
+    by_entries,
     elimination_order,
     entries_among,
     in_cells,
@@ -67,7 +69,8 @@ class Linearization:
 
     layout: MatrixLayout
     """The storage of the leaf's matrices, over all the states the leaf advances."""
-    solver: LinearSolver
+    solver: LinearSolver | GMRES
+    """`GMRES` only for a `solve` node."""
     entries: tuple[_Entry, ...]
 
     def jacobian(self, u: jax.Array, p: jax.Array, t: jax.Array, forcing: Forcing) -> Evaluation:
@@ -134,7 +137,7 @@ class Linearization:
             if depends_on_t
             else None,
             layout=self.layout,
-            solver=self.solver,
+            solver=cast(LinearSolver, self.solver),
         )
 
 
@@ -219,9 +222,15 @@ def build_solve_linearization(
 ) -> Linearization:
     """Return the linearization of a `solve` node over the unknowns of `operator`.
 
-    The storage follows from `linsolve` as it does for a leaf.
+    The storage follows from `linsolve` as it does for a leaf. `gmres` stores the entries of
+    one matrix over all the unknowns that may be nonzero.
     """
     assert linsolve.kind in SOLVE_LINSOLVES
+    layout: MatrixLayout
+    if linsolve.kind == "gmres":
+        layout = by_entries(operator.writes, [operator])
+        entries = (_entry(operator, layout, node.id),)
+        return Linearization(layout, GMRES.of(linsolve, layout), entries)
     couplings = getattr(operator, "couplings", None)
     if isinstance(operator.layout, DenseLayout) and couplings and couplings.cell_axes == ():
         linsolve = LinsolveSpec(kind="dense_lu")  # The states have one cell.
@@ -230,7 +239,8 @@ def build_solve_linearization(
     return Linearization(layout, solver, (_entry(operator, layout, node.id),))
 
 
-SOLVE_LINSOLVES = ("dense_lu", "block_lu", "sparse_block_lu")
+BLOCK_SOLVERS = ("block_lu", "sparse_block_lu")
+SOLVE_LINSOLVES = ("dense_lu", *BLOCK_SOLVERS, "gmres")
 """The kinds of `linsolve` that a `solve` node can have."""
 
 

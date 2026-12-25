@@ -249,6 +249,15 @@ def sparse_blocks(
     return sparse
 
 
+def by_entries(positions: np.ndarray, operators: Sequence[Operator]) -> SparseBlockLayout:
+    """Return the storage of one matrix by the entries that may be nonzero and the diagonal, row
+    by row and in the order of the columns (spec/methods.md §15.3)."""
+    size = positions.size
+    rows, columns = _all_entries(operators, positions)
+    entries = np.union1d(rows * size + columns, np.arange(size) * (size + 1))
+    return SparseBlockLayout(positions, 1, *np.divmod(entries, size))
+
+
 def elimination_order(
     model: StateLayout,
     positions: np.ndarray,

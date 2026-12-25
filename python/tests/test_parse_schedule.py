@@ -865,11 +865,29 @@ NOT_IMPLEMENTED = [
         "an every node with hold 'tendency'",
         EveryNode(id="n", child=parse_node(LEAF), period=1.0, hold="tendency"),
     ),
-    (
-        "linsolve 'gmres' of a solve node",
-        method_of({"newton": {}, "linsolve": {"gmres": {"rtol": 1e-6}}}),
+    *(
+        (f"linsolve {kind!r} of a solve node", method_of({"newton": {}, "linsolve": kind}))
+        for kind in ("bicgstab", "block_tridiagonal", "matrix_free", "banded", "static_block_lu")
     ),
-    ("newton.inexact", method_of({**NEWTON, "newton": {"inexact": True}})),
+    *(
+        (
+            f"linsolve 'gmres' with precond {name!r} of a solve node",
+            method_of({"newton": {}, "linsolve": {"gmres": {"precond": name}}}),
+        )
+        for name in ("asm_lu", "column_bjacobi")
+    ),
+    (
+        "linsolve 'gmres' with a fallback of a solve node",
+        method_of({"newton": {}, "linsolve": {"gmres": {"fallback": "none"}}}),
+    ),
+    (
+        "linsolve 'block_lu' with iterative refinement of a solve node",
+        method_of({"newton": {}, "linsolve": {"block_lu": {"refine": 1}}}),
+    ),
+    (
+        "newton.shift with newton.inexact",
+        method_of({**NEWTON, "newton": {"inexact": True, "shift": 0.5}}),
+    ),
     ("linesearch 'strong_wolfe'", method_of({**NEWTON, "linesearch": "strong_wolfe"})),
     ("anderson acceleration", method_of({**NEWTON, "anderson": 3})),
     ("jacobian 'fd'", parse_node({**ROSENBROCK, "jacobian": "fd"})),
