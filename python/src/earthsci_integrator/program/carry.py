@@ -84,7 +84,8 @@ class Carry(NamedTuple):
     leaves: tuple[LeafCarry, ...]
     """Indexed by `adaptive_numbers`."""
     held: tuple[jax.Array, ...]
-    """The held tendency of each frozen operator with a period."""
+    """The held tendency of each frozen operator with a period, indexed by `held_numbers`. It
+    is NaN before the first."""
     fired: jax.Array
     """f64[`every` nodes]: the end of the last firing, or the start of the run."""
     warm: tuple[jax.Array, ...]
@@ -215,7 +216,7 @@ def initial_carry(
 ) -> Carry:
     """Return the carry at the start of a run, with record buffers of the given lengths.
 
-    `held`, `warm` and `integrals` are empty: no construct that uses them is implemented.
+    `warm` and `integrals` are empty: no construct that uses them is implemented.
     """
     # Copies, because a program may reuse the memory of the carry it is given.
     u = jnp.array(u0, copy=True)
@@ -229,7 +230,10 @@ def initial_carry(
             for node in walk(context.config.schedule)
             if node.id in context.adaptive_numbers and isinstance(node, StepOptions)
         ),
-        held=(),
+        held=tuple(
+            jnp.full(context.problem.operators[operator].writes.size, jnp.nan, u.dtype)
+            for _, operator in context.held_numbers
+        ),
         fired=jnp.full(len(context.every_numbers), t0, jnp.float64),
         warm=(),
         integrals=jnp.zeros(0, jnp.float64),

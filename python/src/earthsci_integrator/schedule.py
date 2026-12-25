@@ -452,6 +452,25 @@ class SplitExplicitNode:
     stage_map_bind_dt: Mapping[str, Bindings] = field(default_factory=dict)
     implicit_after_bind_dt: Mapping[str, Bindings] = field(default_factory=dict)
 
+    @property
+    def roles(self) -> dict[str, tuple[str, ...]]:
+        """The term operators of each of the node's lists, by the list's name."""
+        return {
+            "slow": self.slow,
+            "fast": self.fast,
+            "frozen": tuple(entry.operator for entry in self.frozen),
+            "frozen_first": self.frozen_first,
+            "scalar": self.scalar,
+            "scalar_last": self.scalar_last,
+            "finish_last": self.finish_last,
+            "implicit_after": tuple(entry.operator for entry in self.implicit_after),
+        }
+
+    @property
+    def operators(self) -> tuple[str, ...]:
+        """All its term operators, each once."""
+        return tuple(dict.fromkeys(name for names in self.roles.values() for name in names))
+
 
 type ScheduleNode = (
     LeafNode

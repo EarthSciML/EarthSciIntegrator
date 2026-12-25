@@ -854,7 +854,6 @@ NOT_IMPLEMENTED = [
     ("the subcycle node", SubcycleNode(id="n", child=parse_node(LEAF), n=2)),
     ("the every node", EveryNode(id="n", child=parse_node(LEAF), period=1.0)),
     ("the solve node", method_of(NEWTON)),
-    ("the split_explicit node", parse_node({"split_explicit": SPLIT})),
     ("jacobian 'fd'", parse_node({**ROSENBROCK, "jacobian": "fd"})),
     ("linsolve 'banded'", parse_node({**ROSENBROCK, "linsolve": "banded"})),
     (

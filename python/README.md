@@ -6,7 +6,7 @@ the state stays on the device, and Python acts only at outputs, forcing updates 
 
 **Status:** under construction. The hand-written toy problems of
 [`spec/toy-problems.md`](../spec/toy-problems.md) run under schedules of explicit, Rosenbrock and implicit methods, at
-fixed steps or steps they choose from an error estimate, and maps.
+fixed steps or steps they choose from an error estimate, `split_explicit` nodes, and maps.
 A construct that is not implemented yet raises `UnsupportedError`, which names it.
 
 ## Requirements
