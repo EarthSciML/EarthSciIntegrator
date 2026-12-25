@@ -21,6 +21,7 @@ from referencing import Registry, Resource
 
 from .durations import parse_duration
 from .errors import ConfigError, UnsupportedError
+from .kernels.linear import DIRECT_SOLVERS
 from .numerics import require_64_bit
 from .operators.interface import Operator
 from .problem import Problem, RunOptions, RunSpec, StateLayout
@@ -957,9 +958,7 @@ _NOT_SUPPORTED: tuple[
     (
         LeafNode,
         "linsolve {0.linsolve.kind!r}",
-        lambda leaf, _: (
-            leaf.linsolve is not None and leaf.linsolve.kind not in ("dense_lu", "block_lu")
-        ),
+        lambda leaf, _: leaf.linsolve is not None and leaf.linsolve.kind not in DIRECT_SOLVERS,
     ),
     (
         LeafNode,

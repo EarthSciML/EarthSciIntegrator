@@ -14,6 +14,7 @@ from pathlib import Path
 import pytest
 
 from earthsci_integrator import ConfigError, UnsupportedError, load_plan
+from earthsci_integrator.kernels.linear import DIRECT_SOLVERS
 from earthsci_integrator.parse_schedule import require_supported
 from earthsci_integrator.plan import load_plan_files
 from earthsci_integrator.schedule import (
@@ -121,7 +122,7 @@ def test_what_can_run_and_what_stops_the_rest(directory):
                 extras = node.frozen or node.freeze or bounded
                 scoped = node.is_adaptive and node.control.dt_scope != "global"
                 direct = node.linsolve is None or (
-                    node.linsolve.kind in ("dense_lu", "block_lu") and node.jacobian == "symbolic"
+                    node.linsolve.kind in DIRECT_SOLVERS and node.jacobian == "symbolic"
                 )
                 double = config.precision[node.id] == PrecisionRoles()
                 return direct and double and not scoped and not extras
