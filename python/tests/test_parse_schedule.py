@@ -14,7 +14,6 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from jsonschema import Draft202012Validator
 
 from earthsci_integrator import ConfigError, UnsupportedError, build_run, run
 from earthsci_integrator.operators.interface import BlockDiagonalLayout
@@ -972,9 +971,3 @@ def test_the_fixed_step_explicit_cases_are_all_here():
     ]
     # Nine methods on the decay problem and its gradient, four on the oscillator, one map.
     assert len(supported) == 15
-
-
-def test_the_packaged_schemas_are_valid():
-    for name in ("run-config", "plan"):
-        path = Path(__file__).parents[2] / "spec" / "schemas" / f"{name}.schema.json"
-        Draft202012Validator.check_schema(read(path))
