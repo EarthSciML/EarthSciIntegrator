@@ -38,9 +38,10 @@ from ..program.records import Kept
 from ..program.segment import build_segment, compile_segment
 from ..program.status import ReturnCode
 from ..schedule import LeafNode, walk
+from .equations import Cotangents
 from .nodes import ReverseCarry, ReverseFunction, ReverseInputs, build_reverse
 from .objective import adjoint_of
-from .steps import Cotangents, adjoint_method
+from .steps import adjoint_method
 
 _MOST_MACRO_STEPS = 1024
 """The macro steps of one span at most, when `Capacities.macro_steps` does not say."""
@@ -229,16 +230,18 @@ class Sweep:
     def cotangents(self, u: np.ndarray) -> ReverseCarry:
         """Return what `take_back` is given, for the cotangent `u` of the model state."""
         zeros = jnp.zeros(self.context.problem.p.size)
-        own = Cotangents(jnp.asarray(u), zeros, no_document_fault())
+        own = Cotangents(jnp.asarray(u), zeros, no_document_fault(), jnp.bool_(False))
         carry = ReverseCarry(own, initial_cursors(self.context))
         return _on_device(carry, self.context.options.device)
 
     def on_host(self, carry: ReverseCarry) -> Cotangents:
-        """Return the cotangents of a carry, or raise `RunError` if a document's check failed."""
+        """Return the cotangents of a carry, or raise `RunError` if they mean nothing."""
         made = jax.device_get(carry.cotangents)
         if (check := int(made.fault.check)) >= 0:
             document = self.context.problem.documents[int(made.fault.document)]
             raise RunError(f"check {check} of document {document!r} failed in the adjoint")
+        if made.singular:
+            raise RunError("a matrix of the adjoint's linear systems is singular")
         return made
 
     def _longest_span(self) -> int:

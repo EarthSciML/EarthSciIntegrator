@@ -32,7 +32,7 @@ from ..kernels.implicit import (
     theta_step,
 )
 from ..kernels.linearized import Linearized, Work
-from ..kernels.newton import NewtonOptions
+from ..kernels.newton import NewtonOptions, StageCorrection
 from ..kernels.norms import Tolerances, error_norm
 from ..kernels.quadrature import explicit_integral, rosenbrock_integral, sdirk_integral
 from ..kernels.rosenbrock import rosenbrock_step
@@ -141,8 +141,10 @@ class StepResult(NamedTuple):
     integral: jax.Array | None = None
     """f64: the integral of `Equations.integrand` over the step, if there is one."""
     kept: Any = None
-    """What the method's adjoint step reads of this one, a pytree of arrays, if
-    `StepSettings.for_adjoint` holds. The stage states of an explicit method."""
+    """What the method's adjoint step reads of this one, a pytree of arrays, in a replay for an
+    adjoint: the states of the stages, and with them the slopes of a Rosenbrock method. A method
+    of one implicit stage keeps the states before and after the step, or the state before a
+    linearized step and its change."""
 
 
 class StepMethod(Protocol):
@@ -172,6 +174,9 @@ def step_method(
 
     The implicit methods read the `tolerances` of those states at fixed steps too.
     """
+    newton = newton_options(
+        tolerances, adaptive=node.is_adaptive, correct=context.options.correct_stages
+    )
     options = StepSettings(
         table=tableau(node.alg),
         # An adjoint reads the accepted steps, whose sizes the tape has.
@@ -184,9 +189,9 @@ def step_method(
     if options.table.family == "rosenbrock":
         return RosenbrockMethod(options, build_linearization(node, context, positions))
     if options.table.form == "sdirk" and node.implicit_solve == "converged":
-        return SdirkMethod(options, build_linearization(node, context, positions), tolerances)
+        return SdirkMethod(options, build_linearization(node, context, positions), newton)
     if options.table.family in ("sdirk", "theta", "imex"):
-        return _one_stage_method(node, context, positions, tolerances)
+        return _one_stage_method(node, context, positions, newton)
     return ExplicitMethod(options)
 
 
@@ -369,6 +374,7 @@ class RosenbrockMethod:
                 result.stages,
                 result.slopes,
             ),
+            kept=(result.stages, result.slopes) if settings.for_adjoint else None,
         )
 
 
@@ -381,7 +387,8 @@ class SdirkMethod:
 
     settings: StepSettings
     linearization: Linearization
-    tolerances: Tolerances
+    newton: NewtonOptions
+    """An adjoint's replay iterates as the run did, though it estimates no errors."""
 
     def start(self, u: jax.Array) -> PreviousStep:
         """Return a previous step that is not known."""
@@ -399,7 +406,7 @@ class SdirkMethod:
             u,
             t,
             h,
-            newton_options(self.tolerances, adaptive=settings.estimates),
+            self.newton,
             want_error=settings.estimates,
             previous=carried,
         )
@@ -414,6 +421,7 @@ class SdirkMethod:
             integral=_integral(
                 equations, lambda values: sdirk_integral(settings.table, values, h), made.stages
             ),
+            kept=made.stages if settings.for_adjoint else None,
         )
 
 
@@ -426,13 +434,15 @@ class OneStageMethod:
 
     linearization: Linearization | None
     """That of the implicit part. `None` if there is none, which is at `theta` 0."""
-    tolerances: Tolerances
+    newton: NewtonOptions
     theta: float
     """The weight of the implicit part, which is 1 for Euler's methods."""
     linearized: bool
     implicit: tuple[bool, ...] | None
     """For each of the leaf's operators, whether it is in the implicit part of
     implicit-explicit Euler. `None` for the methods with one part."""
+    for_adjoint: bool = False
+    """Whether each step returns `StepResult.kept`."""
 
     def start(self, u: jax.Array) -> tuple[()]:
         """Return nothing."""
@@ -446,19 +456,18 @@ class OneStageMethod:
         if self.implicit is not None and not (all(self.implicit) and equations.added is None):
             explicit = equations.only([not chosen for chosen in self.implicit]).rhs(h)
             implicit = replace(equations.only(self.implicit), added=None).rhs(h)
-        newton = newton_options(self.tolerances, adaptive=False)
         linear = None
         if self.linearization is not None:
             linear = equations.linear(self.linearization, h)
         if linear is None:
-            made = theta_step(0.0, implicit, None, u, t, h, newton)
+            made = theta_step(0.0, implicit, None, u, t, h, self.newton)
         elif self.linearized:
             parts = (implicit,) if explicit is None else (explicit, implicit)
             made = linearized_step(parts, linear, u, t, h, self.theta)
         elif self.implicit is not None:
-            made = imex_euler_step(explicit, implicit, linear, u, t, h, newton)
+            made = imex_euler_step(explicit, implicit, linear, u, t, h, self.newton)
         else:
-            made = theta_step(self.theta, implicit, linear, u, t, h, newton)
+            made = theta_step(self.theta, implicit, linear, u, t, h, self.newton)
         # A linearized BackwardEuler step gives the same as a converged one, up to rounding,
         # because the integrand is linear.
         weights = (1.0 - self.theta, self.theta)
@@ -467,12 +476,17 @@ class OneStageMethod:
                 equations,
                 lambda values: add_up(terms(weights, h, values)),
                 jnp.stack([u, made.u]),
-            )
+            ),
+            kept=(
+                jnp.stack([u, made.u if made.change is None else made.change])
+                if self.for_adjoint
+                else None
+            ),
         )
 
 
 def _one_stage_method(
-    node: LeafNode, context: BuildContext, positions: np.ndarray, tolerances: Tolerances
+    node: LeafNode, context: BuildContext, positions: np.ndarray, newton: NewtonOptions
 ) -> OneStageMethod:
     theta = 1.0 if node.theta is None else node.theta
     names = node.operators if node.imex is None else node.imex.implicit
@@ -480,17 +494,20 @@ def _one_stage_method(
         linearization=(
             None if theta == 0.0 else build_linearization(node, context, positions, names)
         ),
-        tolerances=tolerances,
+        newton=newton,
         theta=theta,
         linearized=node.implicit_solve == "linearized",
         implicit=None if node.imex is None else tuple(name in names for name in node.operators),
+        for_adjoint=context.for_adjoint,
     )
 
 
-def newton_options(tolerances: Tolerances, adaptive: bool) -> NewtonOptions:
+def newton_options(
+    tolerances: Tolerances, adaptive: bool, correct: StageCorrection | None = None
+) -> NewtonOptions:
     """Return the options of a leaf's Newton iterations, which use its error norm."""
     return NewtonOptions(
-        lambda increment, u, stage: error_norm(increment, u, stage, tolerances), adaptive
+        lambda increment, u, stage: error_norm(increment, u, stage, tolerances), adaptive, correct
     )
 
 

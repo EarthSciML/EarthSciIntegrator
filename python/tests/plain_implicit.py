@@ -65,7 +65,7 @@ def plain_newton(f, matrix, known, gamma, t, h, u, guess, rate, tolerances, adap
 
 @dataclass
 class PlainStep:
-    """What `plain_implicit_step` did."""
+    """What one step did."""
 
     u: np.ndarray | None
     error: np.ndarray | None = None
@@ -74,6 +74,8 @@ class PlainStep:
     rhs: int = 0
     iterations: int = 0
     solves: int = 0
+    z: list = field(default_factory=list)
+    """The unknown of each implicit stage that was solved."""
 
 
 class _Step:
@@ -94,6 +96,7 @@ class _Step:
         self.made.iterations += len(solved.iterates)
         self.made.solves += 1
         if solved.converged:
+            self.made.z.append(solved.z)
             return solved.z
         self.made.failure = "newton"
         return None

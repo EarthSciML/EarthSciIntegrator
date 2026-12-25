@@ -17,6 +17,7 @@ from earthsci_integrator import (
     ReplayMismatchError,
     Spans,
     UnsupportedError,
+    gradient,
     replay,
     run,
 )
@@ -59,6 +60,7 @@ from interval_problem import (
 )
 from plain_run import spec_of
 from plain_schedule import PlainFailure, PlainSchedule, assert_same_run
+from test_adjoint_composites import SCHEDULES, run_of
 
 COURANT, GROWTH = ObservedLimit("Box.courant"), ExpressionLimit("growth", 1)
 LIMITED = MacroStep(limits=(COURANT, MaximumLimit(0.08), GROWTH))
@@ -369,3 +371,7 @@ def test_the_adjoints_are_refused():
     ):
         with pytest.raises(UnsupportedError, match=match):
             build_reverse(node, context_of(problem(), node), False)
+    spec = run_of(SCHEDULES["sequence"])
+    config = replace(spec.config, step=MacroStep(limits=(MaximumLimit(0.1),)))
+    with pytest.raises(UnsupportedError, match=r"adjoint of step\.limits"):
+        gradient(replace(spec, config=config))
