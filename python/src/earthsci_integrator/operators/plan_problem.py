@@ -291,6 +291,13 @@ def plan_problem(files: "PlanFiles", data: Mapping[str, DataBuffer]) -> Problem:
         for node in walk(files.config.schedule):
             if isinstance(node, SolveNode) and node.operator == name:
                 named.update(node.method.scale.values())
+                # Its document has a default for a data-fed parameter too, which is not its value.
+                if fed := named & {*data_names, *kept_names}:
+                    raise UnsupportedError(
+                        f"a bound or a scale that is a data-fed parameter or a kept observed "
+                        f"({', '.join(sorted(fed))})",
+                        node.id,
+                    )
         arrays = {source for source in named if isinstance(source, str)}
         arrays -= {*parameters, *listed}
         return AlgebraicEquations(
