@@ -12,10 +12,16 @@ whose `jax` compiler builds the operators from the plan's documents, EarthSciIO,
 output streams, and MessagePack, for restart files. With `RunOptions(history=True)` a run keeps its tape and its
 checkpoints. `replay` repeats a run from its tape, and `Spans` runs any part of it again from a checkpoint. `gradient`
 returns the derivative of the functional that the run configuration's `adjoint` names, by the discrete adjoint, for
-schedules of every one-step method, `sequence`, `strang` and `subcycle` nodes and maps over the hand-written
-operators. The run of a plan writes the Zarr streams of `output.sinks` and the files of `restart`, and `restart.from`
-resumes it. A restart file is read by the runtime that wrote it, and needs `step.dt` or `step.limits`. A run with
-`restart` has no gradient.
+schedules of every one-step method and for `sequence`, `strang` and `subcycle` nodes, and for maps over the
+hand-written operators. The derivatives of a plan's operators come from the documents that the planner derived, never
+from JAX. A plan without output streams does not keep the `adjoint` it was made with, so `load_plan(directory,
+adjoint=...)` takes it. Plans hold no derivatives of maps, by gridded fields or by data yet.
+
+The run of a plan writes the Zarr streams of `output.sinks` and the files of `restart`, and `restart.from` resumes it.
+A restart file is read by the runtime that wrote it, and needs `step.dt` or `step.limits`. A run with `restart` has no
+gradient. If a macro step fails, its state is dropped, and so are the outputs inside it that the run reports in
+memory. The records that a stream wrote inside it stay.
+
 A construct that is not implemented yet raises `UnsupportedError`, which names it.
 
 ## Requirements
@@ -48,7 +54,8 @@ python -m earthsci_integrator.conformance check --suite m1 --out DIR
 The result file of a case that asks for a gradient has one, unless the adjoint is not implemented.
 `tests/conformance/m1/compare_results.py` compares the files with those of the other implementations.
 
-The cases of suite `m2` run from plans, which the Rust planner makes. The tests of plans find the planner through
+The cases of suite `m2` run from plans, which the Rust planner makes. One whose case of suite `m1` asks for a
+gradient takes the same gradient of its plan. The tests of plans find the planner through
 the environment variable `EARTHSCI_PLANNER`, and are skipped without it or without the `plan` extra:
 
 ```sh

@@ -45,7 +45,7 @@ jobs:
       # earthsci-ast is EarthSciAST's Python binding, pinned to the release the
       # fixtures are written against (spec/plan.md §0.2): tier 0 loads,
       # validates and flattens every .esm under tests/conformance with it.
-      - run: pip install "jsonschema>=4.18" "earthsci-ast==0.22.0"
+      - run: pip install "jsonschema>=4.18" "earthsci-ast==0.23.0"
       - run: python tests/conformance/validate_schemas.py --require-esm
       - run: python tests/conformance/test_validate_schemas.py
       - run: python tests/conformance/test_compare_results.py

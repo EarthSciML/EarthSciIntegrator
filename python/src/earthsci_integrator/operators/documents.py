@@ -143,6 +143,8 @@ class BoundDocument:
     """The other states that it reads."""
     parameters: np.ndarray | None
     """The position in the model's parameters of each of its own. `None`: the same ones."""
+    model_parameters: int
+    """The number of the model's parameters. What follows them is not for this document."""
     forcing: tuple[int, ...]
     """The position in the model's forcing buffers of each of its own."""
     blocks: Mapping[str, Block] = field(repr=False)
@@ -224,6 +226,7 @@ class BoundDocument:
             written=parts(program.state_layout),
             read=parts(program.aux_layout),
             parameters=None if same else np.array(index, dtype=np.int64),
+            model_parameters=len(names),
             forcing=tuple(list(forcing).index(name) for name in slots),
             blocks=blocks,
         )
@@ -255,7 +258,8 @@ class BoundDocument:
             made = [_elements(part, u, values or {}) for part in parts]
             return made[0] if len(made) == 1 else jnp.concatenate([u[:0], *made])
 
-        own = p if self.parameters is None else p[self.parameters]
+        own = p if p.size == self.model_parameters else p[: self.model_parameters]
+        own = own if self.parameters is None else own[self.parameters]
         result, record = self.program.fragment(
             vector(self.written),
             vector(self.read),

@@ -23,9 +23,15 @@ from earthsci_integrator import (
     replay,
     run,
 )
+from earthsci_integrator.conformance.adjoint_checks import (
+    dot_product_mismatch,
+    finite_difference_error,
+)
 from earthsci_integrator.forcing import DataBuffer
 from earthsci_integrator.host.tape import MacroRecord
+from earthsci_integrator.operators import plan_problem
 from earthsci_integrator.operators.interface import MapEvaluation
+from earthsci_integrator.operators.sites import Sites
 from earthsci_integrator.problem import DataOptions, Problem, StateLayout
 from plain_adjoint import differentiating
 from plain_split import PlainSplit, Term
@@ -131,14 +137,18 @@ def model(origin="2016-01-01T00:00:00Z", initial=None):
     return document
 
 
-def planned(directory, tspan, *, dt=600, step=None, days=3, **options):
-    """Write the model and its files, plan a run of one leaf, and return the plan's path."""
+def planned(directory, tspan, *, dt=600, step=None, days=3, leaf=None, adjoint=None, **options):
+    """Write the model and its files, plan a run of one leaf, and return the plan's path.
+
+    `leaf` holds changes to the leaf, and `adjoint` is that of the run configuration.
+    """
     write_files(directory, days)
     (directory / "model.esm").write_text(json.dumps(model(**options)))
     leaf = {
         "leaf": "all",
         "alg": "Tsit5",
         "control": {"reltol": 1e-8, "abstol": 1e-12, "dt_scope": "global"},
+        **(leaf or {}),
     }
     config = {
         "esm_integrator": "0.1.0",
@@ -148,6 +158,8 @@ def planned(directory, tspan, *, dt=600, step=None, days=3, **options):
         "step": {"dt": step or tspan[1] - tspan[0], "hit": ["forcing_refresh", "output"]},
         "time": {"start": tspan[0], "end": tspan[1]},
     }
+    if adjoint is not None:
+        config["adjoint"] = adjoint
     return plan_of(directory, config)
 
 
@@ -163,7 +175,8 @@ def plan_of(directory, config):
 def loaded(directory, tspan, options=None, **settings):
     plan = planned(directory, tspan, **settings)
     data = DataOptions(model=directory / "model.esm")
-    return load_plan(plan, data=data, options=options or RunOptions(history=True)).spec
+    options = options or RunOptions(history=True)
+    return load_plan(plan, data=data, options=options, adjoint=settings.get("adjoint")).spec
 
 
 def by_hand(t0, tf, origin=0.0):
@@ -237,6 +250,62 @@ def test_data_of_files_and_the_same_by_hand(origin, t0, dt, tmp_path):
             slopes.append(slope(u + c * h * slopes[-1], start + c * h, hour))
         u = u + h / 6 * (slopes[0] + 2 * slopes[1] + 2 * slopes[2] + slopes[3])
     np.testing.assert_allclose(made.final_state, u, rtol=1e-6)
+
+
+@pytest.mark.parametrize(
+    "alg, above, expected",
+    [
+        ("Tsit5", -2e-4, [1 - 1.44 + 0.72, 2 - 0.72, 1 - 1.44 + 0.72]),
+        # A Rosenbrock method, which cannot slide.
+        ("Rodas4", 3e-4, [1 + 2.16 + 1.08, 2 + 0.66 + 1.08, 1 + 2.16 + 0.72]),
+    ],
+)
+def test_a_level_that_is_data(tmp_path, monkeypatch, alg, above, expected):
+    """u starts at 1. It changes by 2e-4 a second below its level and by `above` above it. The
+    level is 1e5 times the gain, (-3, 2, -5) until midnight and (3, -2, 5) in the hour after it.
+    The second u reaches it after 5000 of the 7200 seconds until midnight.
+
+    The rate is read too, with a factor that adds less than 1e-8.
+    """
+    write_files(tmp_path)
+    document = model()
+    (equation,) = document["models"]["M"]["equations"]
+    decay = equation["rhs"]["expr"]["args"][0]
+    below = op("<", op("index", "u", "i"), op("*", 1e5, op("index", "G", "i")))
+    toward = op("ifelse", below, 2e-4, above)
+    equation["rhs"]["expr"] = op("+", toward, op("*", 1e-9, decay))
+    (tmp_path / "model.esm").write_text(json.dumps(document))
+    linear = {"jacobian": "symbolic", "linsolve": "dense_lu"}
+    config = {
+        "esm_integrator": "0.1.0",
+        "model": str(tmp_path / "model.esm"),
+        "operators": {"all": {"select": {"components": "M"}}},
+        "schedule": {
+            "leaf": "all",
+            "alg": alg,
+            "control": {"reltol": 1e-8, "abstol": 1e-10, "dt_scope": "global"},
+            **(linear if alg == "Rodas4" else {}),
+        },
+        "step": {"dt": 3 * HOUR, "hit": ["forcing_refresh"]},
+        "time": {"start": 22 * HOUR, "end": 25 * HOUR},
+    }
+    directory, data = plan_of(tmp_path, config), DataOptions(model=tmp_path / "model.esm")
+    spec = load_plan(directory, data=data).spec
+    (operator,) = spec.problem.operators.values()
+    names = [buffer.name for buffer in spec.problem.forcing]
+    assert operator.surfaces.buffers == {names.index("M.G")}
+    own = (operator.right_hand_side, operator.jacobian, operator.time_derivative)
+    for document in filter(None, own):
+        shifted = operator.switches.shifted.get(document.path)
+        assert shifted is None or shifted.forcing == document.forcing
+    result = run(spec)
+    assert result.succeeded
+    np.testing.assert_allclose(result.final_state, expected, atol=1e-6)
+    # The run is cut into epochs just as that of a plan that is not searched for surfaces.
+    monkeypatch.setattr(plan_problem, "_sites", lambda files, names: (Sites(), {}))
+    (plain,) = load_plan(directory, data=data).spec.problem.operators.values()
+    assert plain.switches is None
+    assert plain.buffers == operator.buffers == {0, 1}
 
 
 def test_a_state_that_starts_from_data(tmp_path):
@@ -606,8 +675,40 @@ def test_a_cadence_that_is_not_that_of_the_source(tmp_path):
         load_plan(plan, data=DataOptions(model=tmp_path / "model.esm"))
 
 
-def test_the_gradient_of_a_plan_is_refused(tmp_path):
-    """The operators that are made from a plan have no transposed products, with data or without."""
+@pytest.mark.parametrize("over", ["final", "time"])
+@pytest.mark.parametrize("alg", ["Tsit5", "Rodas4", "TRBDF2"])
+def test_the_gradient_of_a_run_whose_data_changes(alg, over, tmp_path):
+    """The steps land on two changes of the rate and one of the source, so the products of a
+    stage must read the records that its right-hand side read.
+
+    The run is linear in the state and smooth in the parameter: the bounds are those of the
+    dot-product identity and of central differences in spec/adjoint.md §7.1 and §7.2.
+    """
+    leaf = {"alg": alg}
+    if alg != "Tsit5":
+        leaf |= {"linsolve": {"block_lu": {}}, "jacobian": "symbolic"}
+    wanted = {"functional": {"sum": "M.u", "over": over}, "wrt": ["u0", "params:M.q"]}
+    tspan = (22 * HOUR - 1200.0, 23 * HOUR + 1200.0)
+    spec = loaded(tmp_path, tspan, leaf=leaf, adjoint=wanted)
+    assert spec.forcing_times.tolist() == [22 * HOUR, 23 * HOUR]
+    operator = spec.problem.operators["all"]
+    products = [operator.whole_jacobian, *(each.document for each in operator.products.values())]
+    assert {i for document in products for i in document.forcing} <= operator.buffers
+
+    made = gradient(spec)
+    mismatch = dot_product_mismatch(spec, made)
+    assert max(mismatch.macro_step, mismatch.whole_run) <= 1e-12
+    error = finite_difference_error(spec, made, (1e-3, 1e-4, 1e-5))
+    assert error.smallest <= 1e-6, error
+
+
+def test_the_gradient_by_data_is_refused(tmp_path):
+    wanted = {"functional": {"sum": "M.u", "over": "final"}, "wrt": ["forcing:M.G"]}
+    with pytest.raises(UnsupportedError, match=r"with respect to 'forcing:M\.G'"):
+        gradient(loaded(tmp_path, (0.0, HOUR), adjoint=wanted))
+
+
+def test_the_gradient_of_a_plan_that_was_made_without_one_is_refused(tmp_path):
     spec = differentiating(loaded(tmp_path, (0.0, HOUR)), "M.u")
     with pytest.raises(UnsupportedError, match="the adjoint of operator 'all', which has no vjp_u"):
         gradient(spec)

@@ -88,6 +88,9 @@ class Paused(NamedTuple):
     leaf whose fixed steps the program counts reads it."""
     integral: jax.Array
     """f64: that of the functional over the parts so far."""
+    watch: Any = None
+    """A `Watch`, which says which side of its switching surfaces the leaf is on, and what its
+    search for a crossing knows. `None` for a leaf without any."""
 
 
 class TrialHolds(NamedTuple):
@@ -225,6 +228,11 @@ class MacroParts(NamedTuple):
     """int32[M]: the rows of the leaf's table that earlier parts of the macro step took."""
     changes: jax.Array
     """bool[M]: whether data changes at the end of a part inside a macro step."""
+    keeps_mode: jax.Array
+    """bool[M]: whether a leaf goes on in the mode, between its switching surfaces, of the part
+    before. It does if the part `continues`, unless data that a switching function reads changes
+    where it starts. The function can then change its sign without a crossing, so the mode is
+    decided again, as at the start of an invocation."""
 
 
 class SegmentInputs(NamedTuple):

@@ -11,6 +11,7 @@ from ..host.results import ForwardRun
 from ..plan import LoadedPlan
 from ..problem import RunSpec
 from .objective import adjoint_of, differentiated, functional_value
+from .steps import require_parameters
 from .sweep import Sweep
 
 __all__ = ["Gradient", "gradient"]
@@ -78,4 +79,6 @@ def prepare(plan: LoadedPlan | RunSpec) -> tuple[RunSpec, Sweep, bool, np.ndarra
     adjoint = adjoint_of(spec)
     spec = spec_of(replace(spec, options=replace(spec.options, history=True)))
     wants_state, parameters = differentiated(adjoint, spec.problem)
-    return spec, Sweep(spec, bool(parameters.any())), wants_state, parameters
+    sweep = Sweep(spec, bool(parameters.any()))
+    require_parameters(spec, parameters)
+    return spec, sweep, wants_state, parameters

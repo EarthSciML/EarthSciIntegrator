@@ -1,0 +1,94 @@
+"""The iterative solver of spec/methods.md §15.3 for one matrix, in plain Python loops."""
+
+from itertools import pairwise
+from typing import NamedTuple
+
+import numpy as np
+
+
+class PlainSolution(NamedTuple):
+    x: np.ndarray
+    iterations: int
+    converged: bool
+
+
+def plain_ilu0(matrix, entries=None):
+    """Return the factors of ILU(0) in one array, or None at a pivot that cannot be used.
+
+    `entries` says which elements the storage holds, by default those that are not zero.
+    """
+    a = np.array(matrix, float)
+    size = len(a)
+    if entries is None:
+        entries = (a != 0) | np.eye(size, dtype=bool)
+    for i in range(size):
+        for k in range(i):
+            if entries[i, k]:
+                a[i, k] = a[i, k] / a[k, k]
+                for j in range(k + 1, size):
+                    if entries[i, j] and entries[k, j]:
+                        a[i, j] = a[i, j] - a[i, k] * a[k, j]
+        if a[i, i] == 0 or not np.isfinite(a[i, i]):
+            return None
+    return a
+
+
+def plain_ilu0_solve(factors, b):
+    lower, upper = np.tril(factors, -1) + np.eye(len(b)), np.triu(factors)
+    return np.linalg.solve(upper, np.linalg.solve(lower, b))
+
+
+def plain_gmres(matrix, b, precondition, tolerance, *, restart=None, maxiter=None):
+    """Solve A x = b to a residual of 2-norm `tolerance`, from zero."""
+    size = len(b)
+    maxiter = maxiter or size
+    restart = min(restart or size, maxiter)
+    x, total = np.zeros(size), 0
+    while True:
+        r = b - matrix @ x
+        norm = np.linalg.norm(r)
+        if norm <= tolerance:
+            return PlainSolution(x, total, True)
+        if total >= maxiter:
+            return PlainSolution(x, total, False)
+        basis, columns, turns, g = [r / norm], [], [], [norm]
+        while True:
+            w = matrix @ precondition(basis[-1])
+            h = []
+            for v in basis:
+                h.append(w @ v)
+                w = w - h[-1] * v
+            beyond = np.linalg.norm(w)
+            for i, (c, s) in enumerate(turns):
+                h[i], h[i + 1] = c * h[i] + s * h[i + 1], c * h[i + 1] - s * h[i]
+            radius = np.sqrt(h[-1] ** 2 + beyond**2)
+            c, s = (h[-1] / radius, beyond / radius) if radius else (1.0, 0.0)
+            turns.append((c, s))
+            h[-1] = radius
+            columns.append(h)
+            g[-1:] = [c * g[-1], -s * g[-1]]
+            total += 1
+            ended = abs(g[-1]) <= tolerance or beyond == 0
+            if ended or len(columns) == restart or total == maxiter:
+                break
+            basis.append(w / beyond)
+        count = len(columns)
+        upper = np.zeros((count, count))
+        for j, column in enumerate(columns):
+            upper[: j + 1, j] = column
+        y = np.zeros(count)
+        for i in reversed(range(count)):
+            if upper[i, i] != 0:
+                y[i] = (g[i] - upper[i, i + 1 :] @ y[i + 1 :]) / upper[i, i]
+        x = x + precondition(np.array(basis).T @ y)
+        if ended:
+            return PlainSolution(x, total, abs(g[-1]) <= tolerance)
+
+
+def plain_forcing(norms):
+    """Return the forcing term of each iteration from the 2-norms of the residuals."""
+    terms = [0.5]
+    for before, now in pairwise(norms):
+        term, slowest = 0.9 * (now / before) ** 2, 0.9 * terms[-1] ** 2
+        terms.append(min(max(term, slowest) if slowest > 0.1 else term, 0.9))
+    return terms

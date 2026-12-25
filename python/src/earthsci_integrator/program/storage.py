@@ -124,6 +124,8 @@ def _number_along(state: StateVariable, axes: Iterable[int]) -> np.ndarray:
     """Return for each element of a state its number along some of its dimensions, the first
     of which varies fastest."""
     number, stride = np.zeros(state.size, np.int64), 1
+    if not state.shape:  # a scalar, which has no subscripts
+        return number
     subscripts = np.unravel_index(np.arange(state.size), state.shape, order="F")
     for axis in axes:
         number = number + subscripts[axis] * stride
@@ -247,6 +249,15 @@ def sparse_blocks(
     if isinstance(layout, CellBlockLayout):
         return CellBlockLayout(layout.positions, layout.order, sparse)
     return sparse
+
+
+def by_entries(positions: np.ndarray, operators: Sequence[Operator]) -> SparseBlockLayout:
+    """Return the storage of one matrix by the entries that may be nonzero and the diagonal, row
+    by row and in the order of the columns (spec/methods.md §15.3)."""
+    size = positions.size
+    rows, columns = _all_entries(operators, positions)
+    entries = np.union1d(rows * size + columns, np.arange(size) * (size + 1))
+    return SparseBlockLayout(positions, 1, *np.divmod(entries, size))
 
 
 def elimination_order(

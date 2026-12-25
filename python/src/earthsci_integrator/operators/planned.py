@@ -27,6 +27,7 @@ from .interface import (
     MapEvaluation,
     Samples,
     SparseBlockLayout,
+    Surfaces,
     no_document_fault,
     ok,
     places_among,
@@ -80,6 +81,22 @@ class PlannedLimit:
 
 
 @dataclass(frozen=True, kw_only=True, eq=False)
+class SwitchingDocuments:
+    """What an operator with switching surfaces has besides the documents of the plan."""
+
+    surfaces: Surfaces
+    functions: BoundDocument
+    """Computes the switching functions."""
+    outputs: tuple[str, ...]
+    """The states whose derivatives these are, in the order of the surfaces."""
+    shifted: Mapping[str, BoundDocument]
+    """For the path of each document of the plan that has the comparisons, the same with a
+    state that shifts them."""
+    shifts: Mapping[str, slice]
+    """For each of these states, where its elements are among the shifts."""
+
+
+@dataclass(frozen=True, kw_only=True, eq=False)
 class PlannedOperator:
     """A term operator of a plan.
 
@@ -105,8 +122,19 @@ class PlannedOperator:
     samplers: tuple[Sampler, ...] = ()
     values: Mapping[str, jax.Array] = field(default_factory=dict)
     """The observeds it is given, column-major."""
+    switches: SwitchingDocuments | None = None
+    """`None` for an operator without switching surfaces that a leaf locates."""
     own_names: Mapping[str, str] = field(default_factory=dict)
     """What its documents call an observed that it is given, where they have another name."""
+
+    @property
+    def surfaces(self) -> Surfaces | None:
+        return None if self.switches is None else self.switches.surfaces
+
+    def switching(self, u: jax.Array, p: jax.Array, t: jax.Array, forcing: Forcing) -> Evaluation:
+        assert self.switches is not None
+        values, fault = self._evaluate(self.switches.functions, u, p, t, forcing)
+        return Evaluation(self.switches.functions.take(values, self.switches.outputs), fault)
 
     @cached_property
     def observeds(self) -> tuple[str, ...]:
@@ -116,7 +144,9 @@ class PlannedOperator:
     def buffers(self) -> frozenset[int]:
         """The numbers of the forcing buffers it reads, those for its observeds included."""
         own = self.right_hand_side, self.jacobian, self.time_derivative
-        documents = (*own, *(sampler.document for sampler in self.samplers))
+        documents = [*own, *(sampler.document for sampler in self.samplers)]
+        if self.switches is not None:
+            documents += [self.switches.functions, *self.switches.shifted.values()]
         return frozenset(i for document in documents if document for i in document.forcing)
 
     @property
@@ -150,12 +180,27 @@ class PlannedOperator:
         self, document: BoundDocument, u: jax.Array, p: jax.Array, t: jax.Array, forcing: Forcing
     ) -> Evaluation:
         """Evaluate a document with the observeds that this operator is given."""
-        if missing := set(document.observeds) - self.values.keys():
+        values = self.values
+        if self.switches is not None and p.size > document.model_parameters:
+            shifts = p[document.model_parameters :]
+            own = {name: shifts[places] for name, places in self.switches.shifts.items()}
+            values = {**values, **own}
+        self._require_values(document, values)
+        return document(u, p, t, forcing, values)
+
+    def _require_values(self, document: BoundDocument, values: Mapping[str, jax.Array]) -> None:
+        if missing := set(document.observeds) - values.keys():
             raise ConfigError(
                 f"operator {self.name!r} is evaluated without values of the observeds "
                 f"{sorted(missing)}, which {document.path} takes as held"
             )
-        return document(u, p, t, forcing, self.values)
+
+    def _shifted(self, document: BoundDocument, p: jax.Array) -> BoundDocument:
+        """Return the document to evaluate for one of the plan's: the one with shifts, if the
+        parameters have them and it has comparisons to shift."""
+        if self.switches is None or p.size == document.model_parameters:
+            return document
+        return self.switches.shifted.get(document.path, document)
 
     @property
     def structure(self) -> Mapping[str, Any]:
@@ -267,7 +312,7 @@ class PlannedOperator:
     def _entries(self) -> tuple[tuple[int, tuple[np.ndarray, np.ndarray]], ...]:
         """For each band between coupled states: its number, and the row and the column of
         each of its elements."""
-        offsets = _offsets(self._coupled)
+        offsets = offsets_of(self._coupled)
         return tuple(
             (number, (offsets[band.row][0] + band.rows, offsets[band.column][0] + band.columns))
             for number, band in self._bands.items()
@@ -289,7 +334,7 @@ class PlannedOperator:
         found = []
         for number, (rows, columns) in self._entries:
             raw, band = self.structure["bands"][number], self._bands[number]
-            start = _field(
+            start = derivative_field(
                 self.jacobian, sum(has[: number + 1]), field_size(raw, coupled[band.row])
             )
             elements = band.elements
@@ -309,23 +354,23 @@ class PlannedOperator:
         """For each field of the time derivative: its place in the result and in what the
         document computes."""
         assert self.time_derivative is not None
-        offsets = _offsets(self.written)
+        offsets = offsets_of(self.written)
         parts = []
         for number, band in enumerate(self.structure["time_bands"], start=1):
             offset, size = offsets[band["row"]]
-            start = _field(self.time_derivative, number, size)
+            start = derivative_field(self.time_derivative, number, size)
             parts.append((slice(offset, offset + size), slice(start, start + size)))
         return tuple(parts)
 
     def rhs(self, u: jax.Array, p: jax.Array, t: jax.Array, forcing: Forcing) -> Evaluation:
-        document = self.right_hand_side
+        document = self._shifted(self.right_hand_side, p)
         values, fault = self._evaluate(document, u, p, t, forcing)
         return Evaluation(document.take(values, [state.name for state in self.written]), fault)
 
     def jac(self, u: jax.Array, p: jax.Array, t: jax.Array, forcing: Forcing) -> Evaluation:
         if self.jacobian is None:
             raise UnsupportedError(f"a Jacobian of operator {self.name!r}, which has none")
-        values, fault = self._evaluate(self.jacobian, u, p, t, forcing)
+        values, fault = self._evaluate(self._shifted(self.jacobian, p), u, p, t, forcing)
         return Evaluation(self._placement.place(values), fault)
 
     def ft(self, u: jax.Array, p: jax.Array, t: jax.Array, forcing: Forcing) -> Evaluation:
@@ -334,7 +379,8 @@ class PlannedOperator:
             return ok(result)
         if self.time_derivative is None:
             raise UnsupportedError(f"a time derivative of operator {self.name!r}, which has none")
-        values, fault = self._evaluate(self.time_derivative, u, p, t, forcing)
+        document = self._shifted(self.time_derivative, p)
+        values, fault = self._evaluate(document, u, p, t, forcing)
         for row, elements in self._time_parts:
             result = result.at[row].add(values[elements])
         return Evaluation(result, fault)
@@ -485,7 +531,7 @@ def _positions(states: Sequence[StateVariable]) -> np.ndarray:
     return np.concatenate([np.empty(0, np.int64), *parts])
 
 
-def _offsets(states: Sequence[StateVariable]) -> dict[str, tuple[int, int]]:
+def offsets_of(states: Sequence[StateVariable]) -> dict[str, tuple[int, int]]:
     """Return where each state starts when only these are kept, and its size."""
     offsets, offset = {}, 0
     for state in states:
@@ -494,7 +540,7 @@ def _offsets(states: Sequence[StateVariable]) -> dict[str, tuple[int, int]]:
     return offsets
 
 
-def _field(document: BoundDocument, number: int, size: int) -> int:
+def derivative_field(document: BoundDocument, number: int, size: int) -> int:
     """Return where field `J_<number>` starts in what a derivative document computes."""
     name = f"JacobianEval.J_{number}"
     start, found = document.blocks.get(name, (0, None))

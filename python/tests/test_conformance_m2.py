@@ -19,13 +19,16 @@ from earthsci_integrator.conformance.cases import (
     build_case,
     load_cases,
     load_expected,
+    load_suite,
     skipped_construct,
 )
 from earthsci_integrator.conformance.checks import NOT_MADE, check_case
 from planner import PLANNER, needs_compiler, needs_planner
 
 SUITE = Suite("m2", Path(__file__).resolve().parents[2])
-CASES = {case.id: case for case in load_cases(SUITE.cases)}
+LISTED = {case.id: case for case in load_cases(SUITE.cases)}
+CASES = {case.id: case for case in load_suite(SUITE)}
+"""Those of the file, with the gradients of the hand-written cases they are compared with."""
 TOYS = {case.id: case for case in load_cases(Suite("m1", SUITE.repository).cases)}
 EXPECTED = load_expected(SUITE.expected, SUITE.name)
 RUNS = [case for case, construct in EXPECTED.items() if construct is None]
@@ -39,6 +42,22 @@ def plans(tmp_path):
 
 def test_every_case_is_listed():
     assert EXPECTED.keys() == CASES.keys()
+
+
+def test_the_cases_whose_gradient_is_taken():
+    """They are those whose hand-written case has one, with the same checks of the gradient."""
+    with_gradient = {name for name, case in CASES.items() if "adjoint" in case.run_config}
+    assert with_gradient == {
+        name
+        for name, case in CASES.items()
+        if case.toy_case is not None and "adjoint" in TOYS[case.toy_case].run_config
+    }
+    assert {name for name in CASES if name.endswith(".gradient")} <= with_gradient
+    for name in with_gradient:
+        checks = [check["check"] for check in CASES[name].checks]
+        assert checks[-3:] == ["toy_gradient", "dot_product", "fd_gradient"]
+        functional = CASES[name].run_config["adjoint"]["functional"]
+        assert {*functional.values()} & {*CASES[name].layout}
 
 
 @needs_compiler
@@ -64,7 +83,7 @@ def test_case(name, plans, tmp_path):
     path, _ = runner.result_paths(case, tmp_path)
     assert runner.schema_errors(path, SUITE.result_schema) == []
 
-    outcomes = check_case(case, tmp_path, SUITE.references)
+    outcomes = check_case(case, tmp_path, SUITE.references, plans)
     listed = [check["check"] for check in case.checks]
     assert [outcome.check for outcome in outcomes] == [x for x in listed if x not in NOT_MADE]
     for outcome in outcomes:
@@ -77,7 +96,7 @@ def test_case(name, plans, tmp_path):
 )
 def test_toy_equivalence(error, other_steps, passed, tmp_path):
     """The tolerance depends on whether both runs took the same steps."""
-    case = CASES["m2.robertson.Rodas4.adaptive"]
+    case = LISTED["m2.robertson.Rodas4.adaptive"]
     toy = runner.run_case(TOYS[case.toy_case], tmp_path)
     raw = json.loads((tmp_path / f"{case.toy_case}.json").read_text())
     raw["u"][-1][0] *= 1 + error

@@ -14,7 +14,10 @@ from ..schedule import Adjoint
 def adjoint_of(spec: RunSpec) -> Adjoint:
     """Return the `adjoint` of a run's configuration, or raise `ConfigError` if it has none."""
     if spec.config.adjoint is None:
-        raise ConfigError("the run configuration has no adjoint, which names the functional")
+        raise ConfigError(
+            "the run configuration has no adjoint, which names the functional (a plan keeps it "
+            "only with output streams, and otherwise load_plan takes it)"
+        )
     return spec.config.adjoint
 
 
@@ -29,8 +32,16 @@ def differentiated(adjoint: Adjoint, problem: Problem) -> tuple[bool, np.ndarray
         kind, _, pattern = entry.partition(":")
         if entry == "u0":
             state = True
-        elif kind != "params":
-            raise UnsupportedError(f"the adjoint with respect to {entry!r}")
+        elif kind == "fields":
+            raise UnsupportedError(
+                f"the adjoint with respect to {entry!r}, whose elements a run does not hold as "
+                "parameters"
+            )
+        elif kind == "forcing":
+            raise UnsupportedError(
+                f"the adjoint with respect to {entry!r}, for which a plan has no documents of "
+                "derivatives by data"
+            )
         else:
             glob = "*" if pattern == "numeric" else pattern
             expression = ".*".join(map(re.escape, glob.split("*")))

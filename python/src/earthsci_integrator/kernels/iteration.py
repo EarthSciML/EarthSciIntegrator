@@ -26,7 +26,8 @@ from .algebraic import (
 )
 from .explicit import first_failed
 from .line_search import Search, SecondStep, search
-from .linear.rows import by_position, by_row, product, system_matrix
+from .linear.krylov import GMRES
+from .linear.rows import by_position, by_row, product, system_matrix, without_columns
 
 _SLOWEST_CONTRACTION = 0.5
 """The ratio of successive residual norms above which `chord` forms a new Jacobian."""
@@ -72,6 +73,8 @@ class NewtonStep:
     backtracking: bool = False
     chord: bool = False
     shift: float | None = None
+    inexact: bool = False
+    """Whether the linear systems are solved only as far as the residuals call for."""
     frozen: tuple[str, ...] = ()
     """The observeds that `picard` freezes."""
     relaxes_frozen: bool = False
@@ -99,6 +102,8 @@ class _Iterate(NamedTuple):
     """bool[blocks]: those that still iterate."""
     memory: Any
     """What the method keeps from one iteration to the next."""
+    forcing: "_Forcing | tuple[()]"
+    """What `inexact` keeps."""
     iterations: jax.Array
     failed: jax.Array
     work: SolveWork
@@ -114,6 +119,7 @@ class _Step(NamedTuple):
     memory: Any
     work: SolveWork
     fault: DocumentFault
+    forcing: "_Forcing | tuple[()]" = ()
 
 
 def iterate(
@@ -170,6 +176,7 @@ def iterate(
             values=values,
             on=on,
             memory=step.memory,
+            forcing=step.forcing,
             iterations=state.iterations + 1,
             failed=failed,
             work=add_work(state.work, work),
@@ -187,6 +194,7 @@ def iterate(
             values=start.values if test.change is not None else {},
             on=on,
             memory=solve.memory(),
+            forcing=solve.no_forcing(),
             iterations=jnp.int32(0),
             failed=failed,
             work=no_work(),
@@ -221,6 +229,21 @@ class _Chord(NamedTuple):
     jacobian: jax.Array
     renew: jax.Array
     """bool[blocks]: those that form a new Jacobian in the next iteration."""
+
+
+class _Forcing(NamedTuple):
+    """The last forcing term, and the 2-norm of the residual that it was made for."""
+
+    term: jax.Array
+    norm: jax.Array
+
+    def next(self, norm: jax.Array, iterations: jax.Array) -> "_Forcing":
+        """Return choice 2 of Eisenstat and Walker, with their safeguard (spec/methods.md
+        §15.3)."""
+        term = 0.9 * jnp.square(norm / jnp.where(iterations == 0, 1.0, self.norm))
+        slowest = 0.9 * jnp.square(self.term)
+        term = jnp.where(slowest > 0.1, jnp.maximum(term, slowest), term)
+        return _Forcing(jnp.where(iterations == 0, 0.5, jnp.minimum(term, 0.9)), norm)
 
 
 class _Linear(NamedTuple):
@@ -259,6 +282,11 @@ class _Solve:
         if method.relaxes_frozen:
             return {name: self._zeros_of(name) for name in self.start.frozen_factors}
         return ()
+
+    def no_forcing(self) -> _Forcing | tuple[()]:
+        """Return what `inexact` keeps, before the first iteration."""
+        inexact = isinstance(self.method, NewtonStep) and self.method.inexact
+        return _Forcing(jnp.zeros(()), jnp.zeros(())) if inexact else ()
 
     def _zeros_of(self, name: str) -> jax.Array:
         assert self.system.observeds is not None
@@ -329,11 +357,25 @@ class _Solve:
         needed = moving
         if method.shift is not None:
             shift, fallback = _shifts(method.shift, r, box.upper - box.lower, blocks)
+            if isinstance(self.system.solver, GMRES):
+                # An iteration does not try the system without a shift first.
+                shift, fallback = jnp.where(shift == 0, fallback, shift), jnp.zeros(blocks.count)
             if self.system.block_solve:
                 needed = moving & blocks.spread(blocks.any(b != 0))
 
+        forcing = state.forcing
+        if isinstance(forcing, _Forcing):
+            forcing = forcing.next(jnp.sqrt(jnp.sum(r * r)), state.iterations)
+
         def solve(shift: jax.Array) -> _Linear:
-            solved = self._solve(jacobian, blocks.spread(shift), b, free, needed)
+            solved = self._solve(
+                jacobian,
+                blocks.spread(shift),
+                b,
+                free,
+                needed,
+                forcing.term if isinstance(forcing, _Forcing) else None,
+            )
             # The row of a held unknown is the identity's, so its step is exact.
             s = self.start.underrelax * jnp.where(free, solved.s, b)
             return solved._replace(s=s, shift=shift)
@@ -402,7 +444,7 @@ class _Solve:
             changed = self.blocks.any(held != box.held(new, scale * g_new))
             cut = self.blocks.any(self.groups.spread(shortened))
             memory = memory._replace(renew=on & (cut | slow | changed))
-        return _Step(new, g_new, first.usable, memory, work, fault)
+        return _Step(new, g_new, first.usable, memory, work, fault, forcing)
 
     def _residual_after(self, solved: _Linear, z: jax.Array) -> Evaluation:
         """Return G at the end of a step, which is not evaluated if the linear solve failed."""
@@ -488,23 +530,39 @@ class _Solve:
         b: jax.Array,
         free: jax.Array,
         needed: jax.Array,
+        relative: jax.Array | None = None,
     ) -> _Linear:
         """Solve `(shift I - scale jacobian) s = b` in the rows of the `free` unknowns, and
-        `s = b` in the others. Only the blocks of the `needed` ones have to be solvable."""
+        `s = b` in the others. Only the blocks of the `needed` ones have to be solvable.
+
+        An iterative solver stops at a residual of `relative` times the norm of `b`, by default
+        at its own tolerance, and its last iterate is the solution whether it got there or not.
+        """
         layout, solver = self.system.layout, self.system.solver
         assert layout is not None and solver is not None
         blocks = self.system.linear_blocks
         needed = blocks.spread(blocks.any(needed))
         matrix = system_matrix(layout, jacobian, self.start.scale, shift, ~free | ~needed)
-        factors, usable = solver.factor(matrix)
-        s = solver.solve(factors, b)
+        factored = jnp.any(needed)
+        if isinstance(solver, GMRES):
+            # The steps that are known go to the right-hand side.
+            known = jnp.where(free, 0.0, b)
+            rest = jnp.where(free, b - product(layout, matrix, known), 0.0)
+            factors, usable = solver.factor(without_columns(layout, matrix, ~free))
+            tolerance = solver.rtol if relative is None else relative
+            s = solver.solve(factors, rest, tolerance * jnp.sqrt(jnp.sum(b * b))).x
+            s = jnp.where(free, s, b)
+            factored &= solver.factors_blocks
+        else:
+            factors, usable = solver.factor(matrix)
+            s = solver.solve(factors, b)
         singular = blocks.any(needed & ~by_position(layout, usable))
         return _Linear(
             s=jnp.where(needed, s, 0.0),
             singular=singular,
             usable=~jnp.any(singular) & jnp.all(jnp.isfinite(s) | ~needed),
             shift=blocks.largest(shift),
-            factorizations=jnp.any(needed).astype(jnp.int64),
+            factorizations=factored.astype(jnp.int64),
         )
 
 

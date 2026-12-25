@@ -27,6 +27,9 @@ class ForcingEpochs(NamedTuple):
     """f64: the time at which the next epoch starts, or infinity if the call ends before it."""
     kept: Forcing = ()
     """More buffers, after those of `current`, that never change during a run."""
+    began: jax.Array | np.float64 = np.float64(-np.inf)
+    """f64: the time at which the epoch of the call started. Minus infinity when no parameter
+    has two records, whose values mean nothing before it."""
 
     @property
     def at_start(self) -> Forcing:

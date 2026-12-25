@@ -13,6 +13,8 @@ import numpy as np
 from .clock import LeafSteps, MacroSteps, RunClock
 from .program.carry import MacroParts
 from .program.context import BuildContext
+from .program.switching import Switching
+from .schedule import StepOptions
 
 
 @dataclass(frozen=True, kw_only=True, eq=False)
@@ -72,6 +74,7 @@ def cut_into_parts(clock: RunClock, context: BuildContext) -> Parts:
         (leaf,) = leaves  # only a schedule of one leaf has such times
         leaves = (_cut(leaf, bounds, macro, clock.output_times, cuts),)
         taken = leaves[0].first_step[:-1] - leaf.first_step[macro]
+    continues = np.append(False, ~ends[:-1])
     outputs = clock.output_times
     output_steps = np.where(
         clock.output_inside, np.searchsorted(bounds, outputs), first[clock.output_steps]
@@ -93,13 +96,22 @@ def cut_into_parts(clock: RunClock, context: BuildContext) -> Parts:
         ),
         first=first,
         rows=MacroParts(
-            continues=as_array(np.append(False, ~ends[:-1])),
+            continues=as_array(continues),
             ends=as_array(ends),
             macro_dt=as_array((whole[1:] - whole[:-1])[macro]),
             taken=as_array(taken, np.int32),
             changes=as_array(np.isin(bounds[1:], clock.changes)),
+            keeps_mode=as_array(continues & ~np.isin(bounds[:-1], _decisive_times(context))),
         ),
     )
+
+
+def _decisive_times(context: BuildContext) -> np.ndarray:
+    """Return the times at which data changes that a switching function of the root leaf reads."""
+    root = context.config.schedule
+    surfaces = Switching.of(root, context) if isinstance(root, StepOptions) else None
+    read = [] if surfaces is None else [context.problem.forcing[i].times for i in surfaces.buffers]
+    return np.concatenate([np.empty(0), *read])
 
 
 def _cut(

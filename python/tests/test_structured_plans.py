@@ -24,10 +24,11 @@ from earthsci_integrator.kernels.linear import (
     make_solver,
     shifted,
 )
+from earthsci_integrator.problem import StateVariable
 from earthsci_integrator.program.context import build_context
 from earthsci_integrator.program.forcing import ForcingEpochs
 from earthsci_integrator.program.linearization import build_linearization
-from earthsci_integrator.program.storage import in_cells
+from earthsci_integrator.program.storage import _number_along, in_cells
 from earthsci_integrator.schedule import LeafNode, LinsolveSpec, walk
 from plain_linear import rounding
 from planner import needs_compiler
@@ -171,3 +172,9 @@ def test_a_run_of_a_plan_agrees_with_a_dense_one(name, kind, tmp_path):
     assert (found.accepted, found.rejected) == (dense.accepted, dense.rejected)
     largest = np.max(np.abs(dense.states[-1]))
     np.testing.assert_allclose(found.states[-1], dense.states[-1], rtol=0, atol=1e-10 * largest)
+
+
+def test_a_scalar_state_has_one_element_along_no_dimension():
+    """A leaf stored by columns can have one, as a state of the border or to be refused."""
+    state = StateVariable(name="pool", offset=3, shape=(), index_sets=())
+    assert _number_along(state, []).tolist() == [0]

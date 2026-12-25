@@ -23,13 +23,13 @@ from referencing import Registry, Resource
 
 from .durations import parse_duration
 from .errors import ConfigError, UnsupportedError
-from .kernels.linear import DIRECT_SOLVERS
+from .kernels.linear import UNSUPPORTED_SOLVERS
 from .numerics import require_64_bit
 from .operators.interface import Operator
 from .problem import Problem, RunOptions, RunSpec, StateLayout
 from .program.integrands import UNSUPPORTED as UNSUPPORTED_INTEGRALS
 from .program.integrands import integrates
-from .program.linearization import automatic_linsolve
+from .program.linearization import UNSUPPORTED_PRECISIONS, automatic_linsolve
 from .program.solve_attempts import UNSUPPORTED_OPTIONS
 from .program.split_rules import check_lists, check_operators
 from .schedule import (
@@ -673,7 +673,12 @@ def _macro_step(raw: Json, parameters: Mapping[str, float], root: ScheduleNode) 
     )
 
 
-def _adjoint(raw: Json) -> Adjoint:
+def parse_adjoint(raw: Json, planned: Json | None = None) -> Adjoint:
+    """Return the `adjoint` of a run configuration.
+
+    `planned` is the `checkpoint_schedule` of its plan, if it has one, which decides the kind of
+    the schedule. One of 0 macro steps leaves the rest to `raw` (spec/plan.md §7.6).
+    """
     functional = raw["functional"]
     reduction: Literal["mean", "sum"] = "mean" if "mean" in functional else "sum"
     checkpoint = dict(raw.get("checkpoint", {}))
@@ -681,6 +686,10 @@ def _adjoint(raw: Json) -> Adjoint:
         checkpoint["every"] = 1
     if "store" in checkpoint:
         checkpoint["store"] = tuple(checkpoint["store"])
+    if planned is not None and (planned["kind"] != "all" or planned["macro_steps"] > 0):
+        checkpoint["schedule"] = planned["kind"]
+        checkpoint["snapshots"] = planned.get("snapshots")
+        checkpoint["every"] = max(1, planned["macro_steps"])
     return Adjoint(
         functional=Functional(
             reduction=reduction,
@@ -695,6 +704,9 @@ def _adjoint(raw: Json) -> Adjoint:
         wrt=tuple(raw["wrt"]),
         checkpoint=CheckpointOptions(**checkpoint),
     )
+
+
+_BITS = {"f16": 16, "bf16": 16, "f32": 32, "f64": 64}
 
 
 def _precision(raw: Json, root: ScheduleNode, known: Iterable[str]) -> dict[str, PrecisionRoles]:
@@ -724,13 +736,25 @@ def _precision(raw: Json, root: ScheduleNode, known: Iterable[str]) -> dict[str,
             raise _refusal(
                 "precision_rhs_below_state", "/precision", f"rhs is below state at {node.id!r}"
             )
-        resolved[node.id] = PrecisionRoles(
+        resolved[node.id] = own = PrecisionRoles(
             state=state,
             rhs=rhs,
             jacobian=roles.get("jacobian", rhs),
             factors=roles.get("factors", rhs),
             tables=roles.get("tables", "f64"),
         )
+        # These methods lose their order with a matrix that is not exact.
+        if (
+            isinstance(node, StepOptions)
+            and tableau(node.alg).family == "rosenbrock"
+            and node.alg != "Rosenbrock23"
+            and any(_BITS[role] < _BITS[rhs] for role in (own.jacobian, own.factors))
+        ):
+            raise _refusal(
+                "precision_low_with_classical_rosenbrock",
+                "/precision",
+                f"node {node.id!r} takes {node.alg} with a matrix or factors below {rhs}",
+            )
     return resolved
 
 
@@ -816,7 +840,7 @@ def parse_run_config(raw: Mapping[str, Any], problem: Problem) -> RunConfig:
         precision=(
             _precision(precision, root, (*problem.operators, *problem.maps)) if precision else {}
         ),
-        adjoint=_adjoint(raw["adjoint"]) if "adjoint" in raw else None,
+        adjoint=parse_adjoint(raw["adjoint"]) if "adjoint" in raw else None,
         backend=raw.get("backend", "host"),
     )
 
@@ -887,7 +911,11 @@ def parse_plan(raw: Mapping[str, Any]) -> RunConfig:
         precision={
             node_id: PrecisionRoles(**roles) for node_id, roles in raw.get("precision", {}).items()
         },
-        adjoint=_adjoint(output["adjoint"]) if output and "adjoint" in output else None,
+        adjoint=(
+            parse_adjoint(output["adjoint"], raw.get("checkpoint_schedule"))
+            if output and "adjoint" in output
+            else None
+        ),
         output=_output(output) if output else None,
         restart=(
             Restart(
@@ -952,11 +980,10 @@ def _output(raw: Json) -> Output:
 # What this runtime can run
 
 
-def _low_precision(node: LeafNode | SplitExplicitNode, config: RunConfig) -> bool:
-    operators = node.evaluated if isinstance(node, LeafNode) else node.operators
+def _low_precision(node: SplitExplicitNode, config: RunConfig) -> bool:
     return any(
         config.precision.get(name, PrecisionRoles()) != PrecisionRoles()
-        for name in ("default", node.id, *operators)
+        for name in ("default", node.id, *node.operators)
     )
 
 
@@ -991,10 +1018,13 @@ _NOT_SUPPORTED: tuple[
         "jacobian {0.jacobian!r}",
         lambda leaf, _: leaf.linsolve is not None and leaf.jacobian != "symbolic",
     ),
-    (
-        LeafNode,
-        "linsolve {0.linsolve.kind!r}",
-        lambda leaf, _: leaf.linsolve is not None and leaf.linsolve.kind not in DIRECT_SOLVERS,
+    *(
+        (
+            LeafNode,
+            construct.replace("{0.", "{0.linsolve."),
+            lambda leaf, _, applies=applies: leaf.linsolve is not None and applies(leaf.linsolve),
+        )
+        for construct, applies in UNSUPPORTED_SOLVERS
     ),
     (
         LeafNode,
@@ -1010,7 +1040,15 @@ _NOT_SUPPORTED: tuple[
             and tableau(leaf.alg).family != "rosenbrock"
         ),
     ),
-    ((LeafNode, SplitExplicitNode), "a precision other than f64", _low_precision),
+    (SplitExplicitNode, "a precision other than f64", _low_precision),
+    *(
+        (
+            LeafNode,
+            construct,
+            lambda leaf, config, applies=applies: applies(leaf, config.precision),
+        )
+        for construct, applies in UNSUPPORTED_PRECISIONS
+    ),
     *(
         (
             RunConfig,

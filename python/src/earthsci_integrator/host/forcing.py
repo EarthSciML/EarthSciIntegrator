@@ -93,6 +93,7 @@ class DeviceForcing:
                 buffer if two else None for two, buffer in zip(self._two, following, strict=True)
             ),
             start=np.float64(start if end == start else np.inf),
+            began=np.float64(self._starts[epoch]),
         )
 
     def close(self) -> None:
