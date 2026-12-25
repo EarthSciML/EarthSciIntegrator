@@ -40,6 +40,7 @@ from ..kernels.iteration import (
     RelativeChange,
     iterate,
 )
+from ..kernels.linear.krylov import GMRES, DiagonalPreconditioner
 from ..kernels.linear.rows import BlockLayout
 from ..kernels.relaxation import Relaxation, relax
 from ..numerics import call_operator
@@ -69,7 +70,7 @@ from ..schedule import (
 )
 from .bindings import as_index
 from .context import BuildContext
-from .linearization import SOLVE_LINSOLVES, build_solve_linearization
+from .linearization import BLOCK_SOLVERS, SOLVE_LINSOLVES, build_solve_linearization
 from .storage import cell_numbers, group_numbers
 
 
@@ -87,9 +88,30 @@ UNSUPPORTED_OPTIONS: tuple[tuple[str, Callable[[SolveNode], bool]], ...] = (
         ),
     ),
     (
-        "newton.inexact",
+        "linsolve {0.method.linsolve.kind!r} with precond {0.method.linsolve.precond!r} of a "
+        "solve node",
+        lambda node: (
+            (spec := node.method.linsolve) is not None
+            and spec.precond not in (None, "bjacobi_ilu0", "none")
+        ),
+    ),
+    (
+        "linsolve {0.method.linsolve.kind!r} with a fallback of a solve node",
+        lambda node: (spec := node.method.linsolve) is not None and spec.fallback is not None,
+    ),
+    (
+        "linsolve {0.method.linsolve.kind!r} with iterative refinement of a solve node",
+        lambda node: node.method.linsolve is not None and bool(node.method.linsolve.refine),
+    ),
+    (
+        "newton.shift with newton.inexact",
         lambda node: _any_method(
-            node, lambda method: isinstance(method.iteration, Newton) and method.iteration.inexact
+            node,
+            lambda method: (
+                isinstance(method.iteration, Newton)
+                and method.iteration.inexact
+                and method.iteration.shift is not None
+            ),
         ),
     ),
     (
@@ -585,21 +607,25 @@ class Invocation:
         differentiated = observeds.frozen if freezes and observeds is not None else operator
         assert differentiated is not None
         formed = build_solve_linearization(node, linsolve, self.context, differentiated)
-        by_cell = linsolve.kind != "dense_lu"
+        by_cell = linsolve.kind in BLOCK_SOLVERS
         cells = cell_numbers(operator, self.states) if by_cell else None
 
         def jacobian(z: jax.Array, p: jax.Array, values: _Values) -> Evaluation:
             linear = formed.given({operator.name: values}) if freezes else formed
             return in_f64(linear.jacobian(place(z), p, t, forcing))
 
+        layout, solver = cast(BlockLayout, formed.layout), formed.solver
+        inexact = isinstance(method.iteration, Newton) and method.iteration.inexact
+        if inexact and not isinstance(solver, GMRES):
+            solver = GMRES(layout, solver if by_cell else DiagonalPreconditioner())
         return replace(
             system,
             jacobian=jacobian,
-            layout=cast(BlockLayout, formed.layout),
-            solver=formed.solver,
+            layout=layout,
+            solver=solver,
             linear_blocks=system.linear_blocks if cells is None else Blocks.of(cells),
             block_solve=by_cell,
-            independent=by_cell and self._cells_are_independent,
+            independent=by_cell and not inexact and self._cells_are_independent,
         )
 
     @cached_property
@@ -653,7 +679,10 @@ class Invocation:
         match iteration:
             case Newton():
                 step = NewtonStep(
-                    backtracking=backtracking, chord=iteration.chord, shift=iteration.shift
+                    backtracking=backtracking,
+                    chord=iteration.chord,
+                    shift=iteration.shift,
+                    inexact=iteration.inexact,
                 )
             case Picard():
                 relaxes = any(isinstance(a, UnderrelaxFrozen) for a in method.recover)

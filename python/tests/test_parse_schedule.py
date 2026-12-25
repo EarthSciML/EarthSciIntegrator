@@ -865,15 +865,47 @@ NOT_IMPLEMENTED = [
         "an every node with hold 'tendency'",
         EveryNode(id="n", child=parse_node(LEAF), period=1.0, hold="tendency"),
     ),
-    (
-        "linsolve 'gmres' of a solve node",
-        method_of({"newton": {}, "linsolve": {"gmres": {"rtol": 1e-6}}}),
+    *(
+        (f"linsolve {kind!r} of a solve node", method_of({"newton": {}, "linsolve": kind}))
+        for kind in ("bicgstab", "block_tridiagonal", "matrix_free", "banded", "static_block_lu")
     ),
-    ("newton.inexact", method_of({**NEWTON, "newton": {"inexact": True}})),
+    *(
+        (
+            f"linsolve 'gmres' with precond {name!r} of a solve node",
+            method_of({"newton": {}, "linsolve": {"gmres": {"precond": name}}}),
+        )
+        for name in ("asm_lu", "column_bjacobi")
+    ),
+    (
+        "linsolve 'gmres' with a fallback of a solve node",
+        method_of({"newton": {}, "linsolve": {"gmres": {"fallback": "none"}}}),
+    ),
+    (
+        "linsolve 'block_lu' with iterative refinement of a solve node",
+        method_of({"newton": {}, "linsolve": {"block_lu": {"refine": 1}}}),
+    ),
+    (
+        "newton.shift with newton.inexact",
+        method_of({**NEWTON, "newton": {"inexact": True, "shift": 0.5}}),
+    ),
     ("linesearch 'strong_wolfe'", method_of({**NEWTON, "linesearch": "strong_wolfe"})),
     ("anderson acceleration", method_of({**NEWTON, "anderson": 3})),
     ("jacobian 'fd'", parse_node({**ROSENBROCK, "jacobian": "fd"})),
-    ("linsolve 'gmres'", parse_node({**ROSENBROCK, "linsolve": "gmres"})),
+    ("jacobian 'ad'", parse_node({**ROSENBROCK, "jacobian": "ad"})),
+    *(
+        (
+            f"linsolve {kind!r} of a leaf (the specification gives no algorithm for it there)",
+            parse_node({**ROSENBROCK, "linsolve": kind}),
+        )
+        for kind in ("gmres", "bicgstab", "block_tridiagonal", "matrix_free")
+    ),
+    *(
+        (
+            f"refine above 0 of linsolve {kind!r} (it needs low-precision factors, M5)",
+            parse_node({**ROSENBROCK, "linsolve": {kind: {"refine": 2}}}),
+        )
+        for kind in ("block_lu", "sparse_block_lu")
+    ),
     (
         "dt_scope 'cell' of a leaf that chooses its own steps",
         parse_node({"leaf": "a", "alg": "Tsit5", "control": {"dt_scope": "cell"}}),
@@ -909,6 +941,34 @@ def test_a_low_precision_is_not_supported():
         ):
             with pytest.raises(UnsupportedError, match="a precision other than f64"):
                 refuse()
+
+
+@pytest.mark.parametrize("factors", ["f16", "bf16", "f32"])
+def test_factors_below_f64_are_not_supported(factors):
+    node = parse_node({"leaf": "a", "alg": "Rosenbrock23", "dt": 1, "linsolve": "block_lu"})
+    context = context_of(problem(), node, precision={node.id: PrecisionRoles(factors=factors)})
+    for refuse in (
+        lambda: require_supported(context.config),
+        lambda: build_node(node, context),
+    ):
+        with pytest.raises(UnsupportedError, match=r"factors below f64 .*low-precision.*M5"):
+            refuse()
+
+
+@pytest.mark.parametrize("role", ["jacobian", "factors"])
+def test_a_classical_rosenbrock_method_needs_an_exact_matrix(role):
+    def parsed(alg):
+        return parse(
+            {**ROSENBROCK, "alg": alg, "linsolve": "block_lu", "id": "chemistry"},
+            precision={"chemistry": {role: "f32"}},
+        )
+
+    for alg in ("Rodas4", "Rodas5P", "ROS3P"):
+        with pytest.raises(ConfigError, match=r"chemistry.*f64") as error:
+            parsed(alg)
+        assert "precision_low_with_classical_rosenbrock" in str(error.value)
+    for alg in ("Rosenbrock23", "TRBDF2"):
+        assert getattr(parsed(alg).precision["chemistry"], role) == "f32"
 
 
 def test_what_the_builders_accept_is_supported():

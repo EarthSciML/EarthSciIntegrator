@@ -5,7 +5,7 @@ matrix is over the leaf's states, in the storage that the leaf's `linsolve` fact
 every operator's Jacobian is added into it.
 """
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any, NamedTuple, cast
 
@@ -21,7 +21,9 @@ from ..kernels.linear import (
     independent_blocks,
     make_solver,
     reduce_blocks,
+    require_supported_solver,
 )
+from ..kernels.linear.krylov import GMRES
 from ..kernels.linearized import Linearized
 from ..numerics import call_operator
 from ..operators.interface import (
@@ -39,11 +41,12 @@ from ..operators.interface import (
     no_document_fault,
     places_among,
 )
-from ..schedule import LinsolveSpec, SolveNode, StepOptions
+from ..schedule import LinsolveSpec, PrecisionRoles, SolveNode, StepOptions
 from .bindings import as_index
 from .context import BuildContext
 from .forcing import ForcingEpochs
 from .storage import (
+    by_entries,
     elimination_order,
     entries_among,
     in_cells,
@@ -52,6 +55,29 @@ from .storage import (
     stored_entries,
     with_decoupled,
 )
+
+
+def _roles(node: StepOptions, precision: Mapping[str, PrecisionRoles]) -> Iterator[PrecisionRoles]:
+    names = ("default", node.id, *getattr(node, "evaluated", node.operators))
+    return (precision.get(name, PrecisionRoles()) for name in names)
+
+
+UNSUPPORTED_PRECISIONS: tuple[
+    tuple[str, Callable[[StepOptions, Mapping[str, PrecisionRoles]], bool]], ...
+] = (
+    (
+        "a precision other than f64",
+        lambda node, precision: any(
+            replace(roles, factors="f64") != PrecisionRoles() for roles in _roles(node, precision)
+        ),
+    ),
+    (
+        "factors below f64 (low-precision factors, M5)",
+        lambda node, precision: any(roles.factors != "f64" for roles in _roles(node, precision)),
+    ),
+)
+"""The precisions that a leaf cannot have, each with whether a leaf asks for it in the
+`precision` of its run."""
 
 
 class _Entry(NamedTuple):
@@ -68,7 +94,8 @@ class Linearization:
 
     layout: MatrixLayout
     """The storage of the leaf's matrices, over all the states the leaf advances."""
-    solver: LinearSolver
+    solver: LinearSolver | GMRES
+    """`GMRES` only for a `solve` node."""
     entries: tuple[_Entry, ...]
 
     def jacobian(self, u: jax.Array, p: jax.Array, t: jax.Array, forcing: Forcing) -> Evaluation:
@@ -135,7 +162,7 @@ class Linearization:
             if depends_on_t
             else None,
             layout=self.layout,
-            solver=self.solver,
+            solver=cast(LinearSolver, self.solver),
         )
 
 
@@ -183,6 +210,7 @@ def build_linearization(
         raise ConfigError(f"schedule node {node.id!r}: alg {node.alg!r} needs a linsolve")
     if node.jacobian != "symbolic":
         raise UnsupportedError(f"jacobian {node.jacobian!r}", node.id)
+    require_supported_solver(node.linsolve, node.id)
     names = node.operators if operators is None else operators
     chosen = [context.problem.operators[name] for name in names]
     for operator in chosen:
@@ -220,9 +248,15 @@ def build_solve_linearization(
 ) -> Linearization:
     """Return the linearization of a `solve` node over the unknowns of `operator`.
 
-    The storage follows from `linsolve` as it does for a leaf.
+    The storage follows from `linsolve` as it does for a leaf. `gmres` stores the entries of
+    one matrix over all the unknowns that may be nonzero.
     """
     assert linsolve.kind in SOLVE_LINSOLVES
+    layout: MatrixLayout
+    if linsolve.kind == "gmres":
+        layout = by_entries(operator.writes, [operator])
+        entries = (_entry(operator, layout, node.id),)
+        return Linearization(layout, GMRES.of(linsolve, layout), entries)
     couplings = getattr(operator, "couplings", None)
     if isinstance(operator.layout, DenseLayout) and couplings and couplings.cell_axes == ():
         linsolve = LinsolveSpec(kind="dense_lu")  # The states have one cell.
@@ -231,7 +265,8 @@ def build_solve_linearization(
     return Linearization(layout, solver, (_entry(operator, layout, node.id),))
 
 
-SOLVE_LINSOLVES = ("dense_lu", "block_lu", "sparse_block_lu")
+BLOCK_SOLVERS = ("block_lu", "sparse_block_lu")
+SOLVE_LINSOLVES = ("dense_lu", *BLOCK_SOLVERS, "gmres")
 """The kinds of `linsolve` that a `solve` node can have."""
 
 

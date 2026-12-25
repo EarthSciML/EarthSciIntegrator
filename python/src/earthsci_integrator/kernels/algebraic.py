@@ -16,6 +16,7 @@ import numpy as np
 from ..operators.interface import DocumentFault, Evaluation, FrozenSamples
 from .explicit import first_failed
 from .linear import LinearSolver
+from .linear.krylov import GMRES
 from .linear.rows import BlockLayout
 
 
@@ -149,7 +150,7 @@ class AlgebraicSystem:
     observeds: Callable[[jax.Array, jax.Array], FrozenSamples] | None
     """The observeds that the solve reads, if there are any."""
     layout: BlockLayout | None
-    solver: LinearSolver | None
+    solver: LinearSolver | GMRES | None
     """`None` for a method that solves no linear system."""
     linear_blocks: Blocks
     """The blocks of the linear systems."""

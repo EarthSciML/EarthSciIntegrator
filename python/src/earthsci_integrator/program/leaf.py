@@ -32,7 +32,7 @@ from ..kernels.linearized import Work, no_work
 from ..kernels.norms import Tolerances, error_norm
 from ..numerics import maximum_with_nan
 from ..operators.interface import DocumentFault, Operator, no_document_fault
-from ..schedule import Control, LeafNode, PrecisionRoles, SubcycleTolerance
+from ..schedule import Control, LeafNode, SubcycleTolerance
 from ..tableau import tableau
 from ..time_arithmetic import clamp_step, eps, stop_rule
 from .bindings import ParameterBinding, as_index, bind_parameters
@@ -48,6 +48,7 @@ from .carry import (
 )
 from .context import BuildContext
 from .integrands import Integrand
+from .linearization import UNSUPPORTED_PRECISIONS
 from .method import Carried, Equations, StepMethod, StepResult, step_method
 from .records import STEPS, Records, StepRecords, append_clip, append_step, write_sample
 from .status import ReturnCode, Status, first_document_fault, first_fault
@@ -809,7 +810,7 @@ def _refuse_unsupported(node: LeafNode, context: BuildContext) -> None:
     A `dt_scope` is no such option at a fixed step: with steps from a table, every cell
     takes the same.
     """
-    precision, scope = context.config.precision, node.control.dt_scope
+    scope = node.control.dt_scope
     family = tableau(node.alg).family
     refused = {
         f"dt_scope {scope!r} of a leaf that chooses its own steps": (
@@ -818,11 +819,10 @@ def _refuse_unsupported(node: LeafNode, context: BuildContext) -> None:
         "domain.check_stages of a method that is not a Rosenbrock method": (
             bool(node.domain.nonnegative) and node.domain.check_stages and family != "rosenbrock"
         ),
-        "a precision other than f64": any(
-            precision.get(name, PrecisionRoles()) != PrecisionRoles()
-            for name in ("default", node.id, *node.evaluated)
-        ),
     }
+    for construct, applies in UNSUPPORTED_PRECISIONS:
+        if applies(node, context.config.precision):
+            raise UnsupportedError(construct, node.id)
     for construct, present in refused.items():
         if present:
             raise UnsupportedError(construct, node.id)

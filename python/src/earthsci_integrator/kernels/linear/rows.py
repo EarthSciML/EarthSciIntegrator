@@ -31,6 +31,16 @@ def by_row(layout: BlockLayout, x: jax.Array) -> jax.Array:
     return by_cell[:, None]
 
 
+def _by_column(layout: BlockLayout, x: jax.Array) -> jax.Array:
+    """Return an array that broadcasts to a matrix and holds `x[j]` in every entry of column j."""
+    if isinstance(layout, CellBlockLayout):
+        return _by_column(layout.blocks, x[layout.order])
+    if isinstance(layout, DenseLayout):
+        return x
+    by_cell = x.reshape(layout.block_size, layout.cells)
+    return by_cell[layout.columns] if isinstance(layout, SparseBlockLayout) else by_cell
+
+
 def _on_diagonal(layout: BlockLayout) -> np.ndarray:
     if isinstance(layout, CellBlockLayout):
         return _on_diagonal(layout.blocks)
@@ -52,6 +62,11 @@ def system_matrix(
     diagonal = _on_diagonal(layout)
     free = jnp.where(diagonal, by_row(layout, shift), 0.0) - by_row(layout, scale) * jacobian
     return jnp.where(by_row(layout, held), diagonal.astype(jacobian.dtype), free)
+
+
+def without_columns(layout: BlockLayout, matrix: jax.Array, held: jax.Array) -> jax.Array:
+    """Return the matrix with zeros in the columns of the `held` unknowns, but in their rows."""
+    return jnp.where(_by_column(layout, held) & ~by_row(layout, held), 0.0, matrix)
 
 
 def product(layout: BlockLayout, matrix: jax.Array, x: jax.Array) -> jax.Array:

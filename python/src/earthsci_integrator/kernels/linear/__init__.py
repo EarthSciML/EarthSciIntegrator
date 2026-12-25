@@ -6,7 +6,7 @@ matrix that cannot be factored gives a flag that is false, and the caller must t
 use what `solve` returns.
 """
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import Any, Protocol
 
 import jax
@@ -47,6 +47,7 @@ __all__ = [
     "independent_blocks",
     "make_solver",
     "reduce_blocks",
+    "require_supported_solver",
     "shifted",
 ]
 
@@ -113,6 +114,25 @@ def shifted(
 DIRECT_SOLVERS = ("dense_lu", "block_lu", "sparse_block_lu", "static_block_lu", "banded")
 """The kinds of `linsolve` that `make_solver` knows."""
 
+UNSUPPORTED_SOLVERS: tuple[tuple[str, Callable[[LinsolveSpec], bool]], ...] = (
+    (
+        "linsolve {0.kind!r} of a leaf (the specification gives no algorithm for it there)",
+        lambda spec: spec.kind not in DIRECT_SOLVERS,
+    ),
+    (
+        "refine above 0 of linsolve {0.kind!r} (it needs low-precision factors, M5)",
+        lambda spec: bool(spec.refine),
+    ),
+)
+"""What the linear solver of a leaf cannot be, each with whether it is so."""
+
+
+def require_supported_solver(spec: LinsolveSpec, node: str | None = None) -> None:
+    """Raise `UnsupportedError` for a linear solver that a leaf cannot have."""
+    for construct, applies in UNSUPPORTED_SOLVERS:
+        if applies(spec):
+            raise UnsupportedError(construct.format(spec), node)
+
 
 def make_solver(
     spec: LinsolveSpec,
@@ -125,10 +145,7 @@ def make_solver(
     `node` is the id of the schedule node, for the error message. `static_block_lu` needs
     `elimination`, the order in which it eliminates the unknowns of a block.
     """
-    if spec.kind not in DIRECT_SOLVERS:
-        raise UnsupportedError(f"linsolve {spec.kind!r}", node)
-    if spec.refine:
-        raise UnsupportedError(f"linsolve {spec.kind!r} with iterative refinement", node)
+    require_supported_solver(spec, node)
     if isinstance(layout, DecoupledLayout):
         return DecoupledSolver(make_solver(spec, layout.inner, node, elimination), layout)
     where = f" (schedule node {node!r})" if node is not None else ""
