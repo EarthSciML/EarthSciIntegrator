@@ -296,14 +296,14 @@ _in_trial(u) = eltype(u) === Float64 && get(task_local_storage(), :esi_jac_reuse
 
 """
 The trial cache, leaf's point and held inputs for a reusable step (D219); else
-`nothing`, as where the held inputs give no key ([`held_inputs_keyed`](@ref)).
+`nothing`. Only same-point reuse needs a held-input key ([`held_inputs_keyed`](@ref)).
 """
 function _trial_reuse(u)
     _in_trial(u) || return nothing
     tls = task_local_storage()
     cache, leaf = tls[:esi_jac_reuse], tls[:esi_jac_leaf]
     held = get(tls, :esi_held_inputs, nothing)
-    return held_inputs_keyed(held) ? (cache, leaf, held) : nothing
+    return (cache.trial || held_inputs_keyed(held)) ? (cache, leaf, held) : nothing
 end
 
 function _trial_jacobian((cache, (id, model, p), held), u, t)

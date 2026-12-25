@@ -195,4 +195,11 @@ end
             @test outcome(k, by; reuse = true, threads = 4, kw...) == (with, counts)
         end
     end
+    @testset "trial reuse with a neighboring held rate" begin
+        before = HO.TRIAL_FACTOR_STATS[2][]
+        _, (formed, reused) = outcome(_ho_at("k", _ho_after(1)), 0; reuse = "trial")
+        @test formed > 0
+        @test reused > 0
+        @test HO.TRIAL_FACTOR_STATS[2][] > before
+    end
 end
