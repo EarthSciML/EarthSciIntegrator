@@ -118,7 +118,7 @@ def compile_segment(
                 return segment(carry, inputs)
 
         return uncompiled
-    sharding = None if device is None else jax.sharding.SingleDeviceSharding(device)
+    sharding = None if device is None else jax.sharding.make_single_device_sharding(device)
     shapes = jax.tree.map(
         lambda x: jax.ShapeDtypeStruct(x.shape, x.dtype, sharding=sharding), (carry, inputs)
     )
