@@ -288,8 +288,7 @@ impl<'a> PlanFiles<'a> {
     }
 }
 
-/// A plan's derived documents (§8.1). EarthSciAST owns the parse when it is
-/// the only reader of a file. A parse shared among the program builder and
+/// A plan's derived documents (§8.1). A parse shared among the program builder and
 /// other readers (its index sets, switching surfaces or algebraic bounds
 /// and blocks) is kept only while a reader still needs it ([`Self::doc`],
 /// [`Self::forget`]).
@@ -371,32 +370,18 @@ impl<'a> PlanDocs<'a> {
         Ok(Arc::new(doc))
     }
 
-    /// [`build_input`] of the derived document at `rel`, using a kept parse
-    /// if one exists. A file without other readers can be parsed directly by
-    /// EarthSciAST, which can consume its parse without copying the tree.
+    /// Reuse a kept parse or read once for both slot selection and compilation.
     fn build_program(
         &self,
         rel: &str,
         tspan: (f64, f64),
     ) -> Result<(earthsci_ast::EsmProblem, RhsProgram), String> {
         let kept = self.parsed.borrow().get(rel).cloned();
-        match (kept, self.src) {
-            (Some(doc), _) => self.build_json(&doc, rel, tspan),
-            (None, PlanFiles::Dir(dir, _)) => {
-                // The names a document declares are read from its
-                // declarations alone; EarthSciAST parses it.
-                let arrays = self.slots_for_text(rel, &self.src.read(rel)?)?;
-                build_input(
-                    rel,
-                    ProblemInput::Path(&dir.join(rel)),
-                    tspan,
-                    arrays,
-                    None,
-                    &self.builds,
-                )
-            }
-            (None, PlanFiles::Memory(..)) => self.build_json(&*self.parse(rel)?, rel, tspan),
-        }
+        let doc = match kept {
+            Some(doc) => doc,
+            None => self.parse(rel)?,
+        };
+        self.build_json(&doc, rel, tspan)
     }
 
     /// A split Jacobian's program, and whether its shaped held states are
@@ -10357,6 +10342,38 @@ mod tests {
         assert_eq!(active.len(), 1);
         assert_eq!(active[0].len(), 1);
         assert_eq!((active[0][0].0, active[0][0].1.to_bits()), (1, expected));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn uncached_program_reads_its_file_once() {
+        use std::io::Write;
+        use std::os::fd::AsRawFd;
+
+        // Reopening this file after reading the document yields EOF.
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        let doc = json!({
+            "esm": "2.4.0", "metadata": {"name": "single-read"},
+            "index_sets": {"cell": {"kind": "interval", "size": 2}},
+            "models": {"M": {
+                "variables": {
+                    "x": {"type": "unknown", "shape": ["cell"], "default": 0.0},
+                    "a": {"type": "parameter", "shape": ["cell"], "default": [1, 2]}
+                },
+                "equations": [{"lhs": {"op": "D", "args": ["M.x"], "wrt": "t"}, "rhs": "M.a"}]
+            }}
+        });
+        writer.write_all(doc.to_string().as_bytes()).unwrap();
+        drop(writer);
+        let files = PlanDocs::new(
+            PlanFiles::Dir(Path::new("/proc/self/fd"), &NO_ARRAY_SLOTS),
+            test_builds(),
+            BTreeSet::new(),
+        );
+        files
+            .build_program(&reader.as_raw_fd().to_string(), (0.0, 1.0))
+            .unwrap();
+        assert!(files.declared.borrow().contains("M.a"));
     }
 
     /// D265: the array parameters a document declares, read from its value
