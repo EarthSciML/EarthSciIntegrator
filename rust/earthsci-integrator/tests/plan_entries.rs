@@ -97,22 +97,54 @@ fn an_entry_it_does_not_know_is_refused_by_name() {
     assert!(message.contains("9.0.0"), "{message}");
 }
 
-/// No stored plan is refused for its entries.
+/// Every stored plan loads, but the five whose data files the repository
+/// does not have: those are refused at their data, after their entries.
 #[test]
-fn stored_plans_have_only_known_entries() {
+#[cfg(feature = "esio")]
+fn stored_plans_load() {
+    use earthsci_integrator::forcing::DataOptions;
+    use earthsci_integrator::planned::load_plan_with;
+
     let mut dirs = Vec::new();
     stored(&repo("tests/conformance"), &mut dirs);
-    assert!(dirs.len() > 100, "{}", dirs.len());
-    let mut loaded = 0;
+    let mut without_data = Vec::new();
     for dir in &dirs {
-        match error(&files(dir)) {
-            None => loaded += 1,
-            Some(e) => {
-                assert!(!e.contains("plan_entry_unknown"), "{}: {e}", dir.display());
-                eprintln!("not loaded: {}: {e}", dir.display());
-            }
+        let plan: Value =
+            serde_json::from_slice(&std::fs::read(dir.join("plan.json")).unwrap()).unwrap();
+        // The model's path is relative to the run config's directory, where
+        // the golden directory lies.
+        let model = plan["inputs"]["model"]["path"].as_str().unwrap();
+        let data = DataOptions {
+            model: Some(dir.parent().unwrap().join(model)),
+            cache_dir: Some(Path::new(env!("CARGO_TARGET_TMPDIR")).join("plan-entries-cache")),
+            ..Default::default()
+        };
+        if let Err(e) = load_plan_with::<f64>(dir, &data) {
+            let e = e.to_string();
+            assert!(
+                plan.get("forcing").is_some() && !e.contains("plan_entry_unknown"),
+                "{}: {e}",
+                dir.display()
+            );
+            eprintln!("{}: {e}", dir.display());
+            let name = dir.strip_prefix(repo("tests/conformance/plans/fixtures"));
+            without_data.push(name.unwrap().to_string_lossy().replace('\\', "/"));
         }
     }
-    eprintln!("{loaded} of {} stored plans loaded", dirs.len());
-    assert!(loaded > 0);
+    eprintln!(
+        "{} of {} stored plans loaded",
+        dirs.len() - without_data.len(),
+        dirs.len()
+    );
+    without_data.sort_unstable();
+    assert_eq!(
+        without_data,
+        [
+            "argument_bands/faces.golden",
+            "argument_bands/nofaces.golden",
+            "argument_behind_observed/reach.golden",
+            "forced_column/named.golden",
+            "kept_observeds/derivatives.golden",
+        ]
+    );
 }
