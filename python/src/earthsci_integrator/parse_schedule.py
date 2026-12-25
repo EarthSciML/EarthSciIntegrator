@@ -695,6 +695,9 @@ def _adjoint(raw: Json) -> Adjoint:
     )
 
 
+_BITS = {"f16": 16, "bf16": 16, "f32": 32, "f64": 64}
+
+
 def _precision(raw: Json, root: ScheduleNode, known: Iterable[str]) -> dict[str, PrecisionRoles]:
     """Return every role of every node that takes steps, by id (spec/plan.md §7.5)."""
     unknown = raw.keys() - {"default", *known, *(node.id for node in walk(root))}
@@ -722,13 +725,25 @@ def _precision(raw: Json, root: ScheduleNode, known: Iterable[str]) -> dict[str,
             raise _refusal(
                 "precision_rhs_below_state", "/precision", f"rhs is below state at {node.id!r}"
             )
-        resolved[node.id] = PrecisionRoles(
+        resolved[node.id] = own = PrecisionRoles(
             state=state,
             rhs=rhs,
             jacobian=roles.get("jacobian", rhs),
             factors=roles.get("factors", rhs),
             tables=roles.get("tables", "f64"),
         )
+        # These methods lose their order with a matrix that is not exact.
+        if (
+            isinstance(node, StepOptions)
+            and tableau(node.alg).family == "rosenbrock"
+            and node.alg != "Rosenbrock23"
+            and any(_BITS[role] < _BITS[rhs] for role in (own.jacobian, own.factors))
+        ):
+            raise _refusal(
+                "precision_low_with_classical_rosenbrock",
+                "/precision",
+                f"node {node.id!r} takes {node.alg} with a matrix or factors below {rhs}",
+            )
     return resolved
 
 
