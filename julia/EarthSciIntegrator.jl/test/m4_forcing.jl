@@ -95,7 +95,7 @@ function check_product_allocations(run)
     u, p, t = run.u0, run.p, run.tspan[1]
     v, op̄, ou = ones(length(u)), zeros(length(p)), zeros(length(u))
     function note(f, name)
-        @testset "$name" begin
+        return @testset "$name" begin
             f()
             # Catch both per-DOF boxing and a single fresh model-sized buffer.
             @test (@allocations f()) < length(u) ÷ 2
