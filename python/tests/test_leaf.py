@@ -238,7 +238,7 @@ def test_parameters_bound_to_a_step_size():
 @pytest.mark.parametrize(
     ("options", "construct"),
     [
-        ({"alg": "Rodas4"}, "Rodas4"),
+        ({"alg": "TRBDF2"}, "TRBDF2"),
         ({"alg": "Theta"}, "Theta"),
         ({"alg": "Tsit5", "dt": None}, "chooses its own steps"),
         ({"frozen": (FrozenOperator("quadratic"),)}, "frozen"),

@@ -9,6 +9,7 @@ from jax import lax
 
 from ..errors import UnsupportedError
 from ..kernels.explicit import butcher_step, first_failed, shu_osher_step
+from ..kernels.rosenbrock import rosenbrock_step
 from ..numerics import call_operator
 from ..operators.interface import DocumentFault, Evaluation, Forcing, no_document_fault
 from ..schedule import LeafNode, PrecisionRoles
@@ -16,6 +17,7 @@ from ..tableau import tableau
 from .bindings import as_index, bind_parameters
 from .carry import Carry, Interval, Local, NodeFunction, SegmentInputs
 from .context import BuildContext
+from .linearization import build_linearization
 from .records import Records, write_sample
 from .status import ReturnCode, Status, first_document_fault, first_fault
 
@@ -37,7 +39,8 @@ def build_leaf(node: LeafNode, context: BuildContext) -> NodeFunction:
     It gathers the states the leaf's operators write, takes the steps of the invocation
     and scatters the result into the model state. A leaf in `context.table_numbers`
     takes its steps from its table and advances its cursors, stores the samples the table
-    asks for, and reports a state that is not finite as `ReturnCode.Unstable`.
+    asks for, and reports a state that is not finite, or a matrix that cannot be factored,
+    as `ReturnCode.Unstable`.
 
     After a fault the leaf's states are those of the step that failed. They mean nothing,
     because the macro step is discarded.
@@ -49,6 +52,9 @@ def build_leaf(node: LeafNode, context: BuildContext) -> NodeFunction:
     operators = [context.problem.operators[name] for name in node.operators]
     positions = np.unique(np.concatenate([operator.writes for operator in operators]))
     states = as_index(positions)
+    linearization = None
+    if tab.family == "rosenbrock":
+        linearization = build_linearization(node, context, positions)
     parts = [as_index(np.searchsorted(positions, operator.writes)) for operator in operators]
     bind = bind_parameters(node, context)
     table_number = context.table_numbers[node.id]
@@ -84,10 +90,17 @@ def build_leaf(node: LeafNode, context: BuildContext) -> NodeFunction:
             t, h = table.t[row], table.h[row]
             p = bind(carry.p, local, interval, h)
 
+            def place(u: jax.Array) -> jax.Array:
+                return carry.u.at[states].set(u)
+
             def computed(u: jax.Array) -> tuple[jax.Array, DocumentFault, jax.Array]:
                 def f(stage_u: jax.Array, stage_t: jax.Array) -> Evaluation:
-                    return rhs(carry.u.at[states].set(stage_u), p, stage_t, forcing)
+                    return rhs(place(stage_u), p, stage_t, forcing)
 
+                if linearization is not None:
+                    linear = linearization.at_step(place, p, forcing)
+                    made = rosenbrock_step(tab, f, linear, u, t, h, stage_loop=stage_loop)
+                    return made.u, made.fault, made.finite & made.usable
                 result = take_step(tab, f, u, table.stage_t[row], h, stage_loop=stage_loop)
                 return result.u, result.fault, result.finite
 
@@ -153,7 +166,7 @@ def _refuse_unsupported(node: LeafNode, context: BuildContext) -> None:
     """
     precision = context.config.precision
     refused = {
-        f"alg {node.alg!r}": tableau(node.alg).family != "explicit_rk",
+        f"alg {node.alg!r}": (tableau(node.alg).family not in ("explicit_rk", "rosenbrock")),
         "a leaf that chooses its own steps": node.is_adaptive,
         "a leaf whose interval depends on the state": node.id not in context.table_numbers,
         "the leaf option frozen": bool(node.frozen),

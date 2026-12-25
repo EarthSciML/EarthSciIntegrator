@@ -457,11 +457,11 @@ def fixed_step_rhs_calls(clock: RunClock, context: BuildContext, macro_count: in
     for leaf in clock.leaves:
         node = nodes[leaf.node]
         tab = tableau(node.alg)
-        if tab.family != "explicit_rk":
+        if tab.family not in ("explicit_rk", "rosenbrock"):
             raise UnsupportedError(f"counting the evaluations of alg {node.alg!r}", node.id)
         _, steps = leaf.within(0, macro_count)
         computed, h = leaf.computed[steps], leaf.h[steps]
-        total = tab.stages * np.count_nonzero(computed)
+        total = (tab.stages - sum(tab.repeated_stages)) * np.count_nonzero(computed)
         if tab.first_same_as_last:
             if tab.A is None or tab.A[-1] != tab.b:
                 # The end of the step is no stage, so its evaluation is one more. A leaf
@@ -478,3 +478,18 @@ def fixed_step_rhs_calls(clock: RunClock, context: BuildContext, macro_count: in
             total -= np.count_nonzero(reused)
         calls += int(total)
     return calls
+
+
+def fixed_step_factorizations(clock: RunClock, context: BuildContext, macro_count: int) -> int:
+    """Return the matrices factored in the first `macro_count` macro steps.
+
+    A Rosenbrock method factors one in each step it computes, from a Jacobian formed for it,
+    so this is the number of Jacobians too. An explicit method factors none.
+    """
+    total = 0
+    for leaf, node_id in zip(clock.leaves, context.table_numbers, strict=True):
+        node = next(node for node in walk(context.config.schedule) if node.id == node_id)
+        if isinstance(node, StepOptions) and tableau(node.alg).family == "rosenbrock":
+            _, steps = leaf.within(0, macro_count)
+            total += int(np.count_nonzero(leaf.computed[steps]))
+    return total

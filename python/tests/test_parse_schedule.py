@@ -71,6 +71,7 @@ from earthsci_integrator.schedule import (
     UnderrelaxFrozen,
     walk,
 )
+from earthsci_integrator.tableau import tableau
 from hand_built import Formula, context_of
 
 CONFORMANCE = Path(__file__).parents[2] / "tests" / "conformance"
@@ -847,13 +848,16 @@ STREAMED = Output(
     sinks=(OutputSink(path="p", group="", times=(1.0,), axes={}, variables={}),),
 )
 
+ROSENBROCK = {"leaf": "a", "alg": "Rodas4", "dt": 1}
+
 NOT_IMPLEMENTED = [
     ("the coupled node", CoupledNode(id="n", operators=("a",), alg="Rodas4")),
     ("the subcycle node", SubcycleNode(id="n", child=parse_node(LEAF), n=2)),
     ("the every node", EveryNode(id="n", child=parse_node(LEAF), period=1.0)),
     ("the solve node", method_of(NEWTON)),
     ("the split_explicit node", parse_node({"split_explicit": SPLIT})),
-    ("alg 'Rodas4'", parse_node({"leaf": "a", "alg": "Rodas4"})),
+    ("jacobian 'fd'", parse_node({**ROSENBROCK, "jacobian": "fd"})),
+    ("linsolve 'banded'", parse_node({**ROSENBROCK, "linsolve": "banded"})),
     ("alg 'BackwardEuler'", parse_node({"leaf": "a", "alg": "BackwardEuler", "dt": 1})),
     ("a leaf that chooses its own steps", parse_node({"leaf": "a", "alg": "Tsit5"})),
     ("the leaf option frozen", parse_node({**LEAF, "frozen": ["b"]})),
@@ -925,16 +929,21 @@ def test_the_table_agrees_with_run_on_the_settings(construct, settings):
     first = "a leaf whose interval depends on the state" if "step" in settings else construct
     assert error.value.construct == first
     # A node comes before the settings, and the first node before the second.
-    schedule = {"sequence": [LEAF, {"id": "n", "leaf": "a", "alg": "Rodas4"}, SOLVE]}
-    with pytest.raises(UnsupportedError, match=r"alg 'Rodas4'.*'n'"):
+    schedule = {"sequence": [LEAF, {"id": "n", "leaf": "a", "alg": "TRBDF2"}, SOLVE]}
+    with pytest.raises(UnsupportedError, match=r"alg 'TRBDF2'.*'n'"):
         require_supported(replace(config, schedule=parse_node(schedule)))
 
 
-def explicit_and_fixed(raw):
-    """Whether a conformance case takes fixed steps with explicit methods and no substeps."""
+FAMILIES = ("explicit_rk", "rosenbrock")
+
+
+def fixed_and_linear(raw):
+    """Whether a conformance case takes fixed steps, with no Newton iteration and no substeps."""
     if "sequence" in raw or "strang" in raw:
-        return all(explicit_and_fixed(child) for child in raw.get("sequence", raw.get("strang")))
-    return "map" in raw or ("leaf" in raw and "dt" in raw and "jacobian" not in raw)
+        return all(fixed_and_linear(child) for child in raw.get("sequence", raw.get("strang")))
+    return "map" in raw or (
+        "leaf" in raw and "dt" in raw and tableau(raw["alg"]).family in FAMILIES
+    )
 
 
 @pytest.mark.parametrize("name", CASES)
@@ -945,29 +954,33 @@ def test_the_conformance_cases_of_hand_written_problems(name):
         schedule=parse_node(raw["schedule"]),
         step=MacroStep(dt=float(raw["step"]["dt"])),
     )
-    if explicit_and_fixed(raw["schedule"]):
+    if fixed_and_linear(raw["schedule"]):
         require_supported(config)
         return
     first = next(
         node
         for node in walk(config.schedule)
         if isinstance(node, SubcycleNode)
-        or (isinstance(node, LeafNode) and (node.is_adaptive or node.linsolve))
+        or (
+            isinstance(node, LeafNode)
+            and (node.is_adaptive or tableau(node.alg).family not in FAMILIES)
+        )
     )
     with pytest.raises(UnsupportedError) as error:
         require_supported(config)
     assert error.value.node == first.id
     if isinstance(first, SubcycleNode):
         assert error.value.construct == "the subcycle node"
-    elif first.linsolve is not None:
+    elif tableau(first.alg).family not in FAMILIES:
         assert error.value.construct == f"alg {first.alg!r}"
     else:
         assert error.value.construct == "a leaf that chooses its own steps"
 
 
-def test_the_fixed_step_explicit_cases_are_all_here():
+def test_the_fixed_step_cases_are_all_here():
     supported = [
-        name for name, case in CASES.items() if explicit_and_fixed(case["run_config"]["schedule"])
+        name for name, case in CASES.items() if fixed_and_linear(case["run_config"]["schedule"])
     ]
-    # Nine methods on the decay problem and its gradient, four on the oscillator, one map.
-    assert len(supported) == 15
+    # On the decay problem nine explicit and six Rosenbrock methods and two gradients, four
+    # methods on the oscillator, and one map.
+    assert len(supported) == 22
