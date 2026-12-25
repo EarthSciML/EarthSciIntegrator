@@ -6,26 +6,27 @@ from itertools import pairwise
 
 import numpy as np
 
-from ..clock import LeafSteps, RunClock, build_clock, invocations, schedule_visits
+from ..clock import LeafSteps, MacroSteps, RunClock, build_clock, clock_over
 from ..errors import ConfigError, ReplayMismatchError
 from ..plan import LoadedPlan
 from ..problem import RunSpec
 from ..program.context import BuildContext, build_context
-from ..schedule import MapNode, StepOptions, SubcycleNode, walk
+from ..program.limits import ChosenBy
+from ..schedule import EveryNode, MapNode, StepOptions, SubcycleNode, walk
 from ..time_arithmetic import eps, landing_tolerance
 from .driver import Stepper, first_checkpoint, spec_of
 from .results import Checkpoint, ForwardRun
 from .tape import (
+    EveryRecord,
     LeafRecord,
     MacroRecord,
     MapRecord,
-    Planned,
     SubcycleRecord,
     Tape,
     TapeRecord,
     chooses_macro_steps,
-    planned_invocations,
 )
+from .walk import Planned, Substep, Substeps, Walk
 
 
 def replay(
@@ -61,7 +62,7 @@ class Spans:
         clock = build_clock(spec, context)
         self._tape = tape
         if tape is not None:
-            clock = _clock_with(tape, clock, context)
+            clock = _clock_with(spec, tape, clock, context)
             context = build_context(spec, replayed=True)
         self._spec, self._context = spec, context
         self._stepper = Stepper(spec, context, clock)
@@ -80,8 +81,11 @@ class Spans:
         if self._tape is None or result.tape is None:
             return result
         # The two have the same paths, so the span is as long in both.
-        made, given = result.tape.records, self._tape.records
+        given = self._tape.records
         paths = [record.path for record in given]
+        known = set(paths)
+        # The tape of another runtime has no records of its `every` nodes.
+        made = [record for record in result.tape.records if record.path in known]
         first = paths.index(made[0].path) if made else 0
         own = given[first : first + len(made)]
         for now, then in zip(made, own, strict=True):
@@ -97,17 +101,17 @@ def clock_of_run(spec: RunSpec, tape: Tape | None) -> RunClock:
     """
     context = build_context(spec)
     clock = build_clock(spec, context)
-    if not context.adaptive_numbers:
+    if not (context.recorded_leaves or context.chosen_subcycles or context.has_limited_steps):
         return clock
     if tape is None:
-        raise ConfigError("the run kept no tape, which has the steps that its leaves chose")
-    return _clock_with(tape, clock, context)
+        raise ConfigError("the run kept no tape, which has the steps that it chose")
+    return _clock_with(spec, tape, clock, context)
 
 
-def _clock_with(tape: Tape, clock: RunClock, context: BuildContext) -> RunClock:
+def _clock_with(spec: RunSpec, tape: Tape, clock: RunClock, context: BuildContext) -> RunClock:
     """Return a run's times with the steps of its tape."""
     records = _in_one_macro_step(tape, context) if chooses_macro_steps(context) else tape
-    return recorded_clock(clock, context, records)
+    return recorded_clock(spec, clock, context, records)
 
 
 def _mismatch(record: TapeRecord | Planned, why: str) -> ReplayMismatchError:
@@ -155,17 +159,25 @@ def _in_one_macro_step(tape: Tape, context: BuildContext) -> Tape:
     )
 
 
-def recorded_clock(clock: RunClock, context: BuildContext, tape: Tape) -> RunClock:
+def recorded_clock(spec: RunSpec, clock: RunClock, context: BuildContext, tape: Tape) -> RunClock:
     """Return the times of a run with the steps of every leaf, those of a tape included.
 
     `clock` and `context` are the run's own. Every record is compared with what the schedule
     makes: its path, its interval, and all of it that does not depend on the state.
     """
-    of_leaf: dict[str, list[LeafRecord]] = defaultdict(list)
+    if context.has_limited_steps:
+        macro = _recorded_macro_steps(clock, context, tape)
+        clock = clock_over(spec, context, macro, clock.stops)
+    of_node: dict[str, list[tuple[Planned, TapeRecord]]] = defaultdict(list)
     fixed = {leaf.node: leaf for leaf in clock.leaves}
-    planned = planned_invocations(clock, context, 0, clock.macro.count)
+    fired = np.full(len(context.every_numbers), clock.macro.bounds[0])
+    planned = Walk(context, 0, clock.macro, _recorded_substeps(tape, context), fired)
     records = iter(tape.records)
+    listed = any(isinstance(record, EveryRecord) for record in tape.records)
     for expected in planned:
+        node = expected.node
+        if isinstance(node, EveryNode) and not listed:
+            continue  # a tape of another runtime, which has no records of them
         record = next(records, None)
         if record is None:
             raise _mismatch(expected, "the tape ends before it")
@@ -179,19 +191,26 @@ def recorded_clock(clock: RunClock, context: BuildContext, tape: Tape) -> RunClo
         if not same:
             interval = f"starts at {expected.t} and is {expected.dt} long"
             raise _mismatch(record, f"its interval, of {record.dt} from {record.t}, {interval}")
-        node = expected.node
         match record:
             case MacroRecord() if node is None:
                 if record.reason != clock.macro.reasons[expected.macro]:
                     raise _mismatch(record, f"the reason is not {record.reason!r}")
             case SubcycleRecord() if isinstance(node, SubcycleNode):
-                if (record.n, record.groups) != (node.n, None):
-                    raise _mismatch(record, f"the node takes {node.n} substeps, not {record.n}")
+                n = len(expected.substeps)
+                if (record.n, record.groups) != (n, None):
+                    raise _mismatch(record, f"the node takes {n} substeps, not {record.n}")
+            case EveryRecord() if isinstance(node, EveryNode):
+                if (record.fired, record.interval) != (
+                    expected.interval is not None,
+                    expected.interval,
+                ):
+                    raise _mismatch(record, "the node does not fire so")
             case MapRecord() if isinstance(node, MapNode):
                 if len(record.mask) != context.decisions.get(node.id, 0):
                     raise _mismatch(record, f"the map does not take {len(record.mask)} decisions")
-                if record.eval_time not in (None, record.t):
-                    raise _mismatch(record, "the map is applied at the start of its interval")
+                time = record.t if record.eval_time is None else record.eval_time
+                if time != (expected.t if expected.eval_time is None else expected.eval_time):
+                    raise _mismatch(record, f"the map is not evaluated at {time}")
             case LeafRecord() if isinstance(node, StepOptions):
                 _check_counts(record)
                 if (leaf := fixed.get(node.id)) is not None:
@@ -199,23 +218,110 @@ def recorded_clock(clock: RunClock, context: BuildContext, tape: Tape) -> RunClo
                     own = zip(leaf.t[rows].tolist(), leaf.h[rows].tolist(), strict=True)
                     if record.steps != tuple(own):
                         raise _mismatch(record, "the steps are not those of the leaf's dt")
-                of_leaf[node.id].append(record)
             case _:
                 raise _mismatch(record, "the node is of another kind")
+        if node is not None:
+            of_node[node.id].append((expected, record))
     if (extra := next(records, None)) is not None:
         raise _mismatch(extra, "the run has ended before it")
     leaves: dict[str, LeafSteps] = {}
+    subcycles: list[LeafSteps] = []
     for node in walk(context.config.schedule):
+        made = of_node[node.id]
         if isinstance(node, StepOptions):
-            made = of_leaf[node.id]
+            taken = [record for _, record in made if isinstance(record, LeafRecord)]
             if (known := fixed.get(node.id)) is None:
-                leaves[node.id] = _recorded_steps(node, clock, context, made)
+                invocations = [expected for expected, _ in made]
+                leaves[node.id] = _recorded_steps(node, clock, context, invocations, taken)
             else:
-                clip, clipped = _recorded_clips(node, context, made, known.first_step)
+                clip, clipped = _recorded_clips(node, context, taken, known.first_step)
                 leaves[node.id] = replace(known, clip=clip, clipped=clipped)
+        elif isinstance(node, SubcycleNode):
+            subcycles.append(_substeps_of(node, [expected for expected, _ in made]))
     # In the order of the replay's tables. A split_explicit node is counted, but has none.
     numbered = (node_id for node_id in context.leaf_numbers if node_id in leaves)
-    return replace(clock, leaves=tuple(leaves[node_id] for node_id in numbered))
+    return replace(
+        clock,
+        leaves=tuple(leaves[node_id] for node_id in numbered),
+        subcycles=tuple(subcycles),
+    )
+
+
+def _recorded_macro_steps(clock: RunClock, context: BuildContext, tape: Tape) -> MacroSteps:
+    """Return the macro steps of a tape, after checking that they fill the run."""
+    records = [record for record in tape.records if isinstance(record, MacroRecord)]
+    if not records:
+        raise ReplayMismatchError("the tape has no macro steps")
+    t0, tf = clock.macro.bounds.tolist()
+    names = ChosenBy(context.config.step.limits, "tstop").names
+    follows = [*(record.t for record in records[1:]), tf]
+    for record, start, end in zip(records, [t0, *follows], follows, strict=False):
+        if (record.t, record.dt) != (start, end - start):
+            raise _mismatch(record, f"the macro step does not go from {start} to {end}")
+        if not record.dt > 0 or record.reason not in names:
+            raise _mismatch(record, f"no limit gives a step of {record.dt} ({record.reason!r})")
+    return MacroSteps(
+        bounds=np.array([t0, *follows]), reasons=tuple(record.reason for record in records)
+    )
+
+
+def _recorded_substeps(tape: Tape, context: BuildContext) -> Substeps:
+    """Return the function that finds the substeps of an invocation on a tape."""
+    of_node: dict[str, list[SubcycleRecord]] = defaultdict(list)
+    for record in tape.records:
+        if isinstance(record, SubcycleRecord):
+            of_node[record.path.partition("/")[2].partition("#")[0]].append(record)
+
+    def substeps(node: SubcycleNode, number: int, t0: float, t1: float) -> list[Substep]:
+        own = of_node[node.id]
+        if number >= len(own):
+            raise ReplayMismatchError(
+                f"the tape does not fit the run: it has {len(own)} invocations of {node.id!r}"
+            )
+        record = own[number]
+        if len(record.substeps) != record.n or record.n == 0:
+            raise _mismatch(record, "it does not list the substeps that the node chose")
+        if node.tolerance is not None and record.n % 2:
+            raise _mismatch(record, "the substeps of a tolerance come in pairs")
+        if record.substeps[0][0] != t0:
+            raise _mismatch(record, f"the first substep does not start at {t0}")
+        ends = [*(t for t, _, _ in record.substeps[1:]), t1]
+        for (t, h, _), end in zip(record.substeps, ends, strict=True):
+            if not (h > 0 and abs(t + h - end) <= landing_tolerance(np, t, end)):
+                raise _mismatch(record, f"the substep of {h} from {t} does not end at {end}")
+        return [
+            Substep(t, end, why) for (t, _, why), end in zip(record.substeps, ends, strict=True)
+        ]
+
+    return substeps
+
+
+def _substeps_of(node: SubcycleNode, invocations: list[Planned]) -> LeafSteps:
+    """Return the substeps of every invocation of a node, as its table has them."""
+    substeps = [substep for planned in invocations for substep in planned.substeps]
+    t = np.array([substep.t for substep in substeps])
+    ends = np.array([substep.end for substep in substeps])
+    return _table_of(node.id, invocations, [len(p.substeps) for p in invocations], t, ends - t)
+
+
+def _table_of(
+    node_id: str, invocations: list[Planned], counts: list[int], t: np.ndarray, h: np.ndarray
+) -> LeafSteps:
+    """Return the table of steps `t` and `h`, of which each invocation has its count."""
+    macro = np.array([planned.macro for planned in invocations], int)
+    return LeafSteps(
+        node=node_id,
+        macro=macro,
+        occurrence=np.arange(macro.size) - np.searchsorted(macro, macro),
+        t0=np.array([planned.t for planned in invocations]),
+        t1=np.array([planned.end for planned in invocations]),
+        steps=np.array(counts, int),
+        first_step=np.concatenate([[0], np.cumsum(np.array(counts, int))]),
+        t=t,
+        h=h,
+        computed=np.ones(t.size, bool),
+        output=np.full(t.size, -1),
+    )
 
 
 def _check_counts(record: LeafRecord) -> None:
@@ -228,41 +334,34 @@ def _check_counts(record: LeafRecord) -> None:
 
 
 def _recorded_steps(
-    node: StepOptions, clock: RunClock, context: BuildContext, records: list[LeafRecord]
+    node: StepOptions,
+    clock: RunClock,
+    context: BuildContext,
+    invocations: list[Planned],
+    records: list[LeafRecord],
 ) -> LeafSteps:
-    """Return the steps that a leaf chose, after checking that they fill its intervals."""
-    visits, _ = schedule_visits(context, clock.macro.bounds)
-    macro, t0, t1 = invocations(node.id, visits)
+    """Return the steps that a leaf took, after checking that they fill its intervals."""
     # Only a leaf that is the whole schedule lands on stops inside its interval.
     stops = clock.stops if node is context.config.schedule else clock.stops[:0]
     ends: list[float] = []
-    for record, end in zip(records, t1.tolist(), strict=True):
-        ends += _step_ends(record, end, stops)
-    steps = np.array([len(record.steps) for record in records], int)
-    first_step = np.concatenate([[0], np.cumsum(steps)])
+    for record, planned in zip(records, invocations, strict=True):
+        ends += _step_ends(record, planned.end, stops)
     t, h = np.array([step for record in records for step in record.steps]).reshape(-1, 2).T
-    output = np.full(t.size, -1)
+    table = _table_of(node.id, invocations, [len(record.steps) for record in records], t, h)
+    output = table.output
     wanted = np.flatnonzero(clock.output_inside)
     if wanted.size > 0:
         times = clock.output_times[wanted]
         rows = np.searchsorted(ends, times)
         missed = np.append(ends, np.nan)[rows] != times
         if np.any(missed):
-            where = np.searchsorted(first_step, rows[missed][0], side="right") - 1
+            where = np.searchsorted(table.first_step, rows[missed][0], side="right") - 1
             time = times[missed][0]
             raise _mismatch(records[min(where, len(records) - 1)], f"no step ends at t = {time}")
         output[rows] = wanted
-    clip, clipped = _recorded_clips(node, context, records, first_step)
-    return LeafSteps(
-        node=node.id,
-        macro=macro,
-        occurrence=np.arange(macro.size) - np.searchsorted(macro, macro),
-        t0=t0,
-        t1=t1,
-        steps=steps,
-        first_step=first_step,
-        t=t,
-        h=h,
+    clip, clipped = _recorded_clips(node, context, records, table.first_step)
+    return replace(
+        table,
         # A stop step this short was accepted without computing it (spec/methods.md §10).
         computed=h >= eps(np, t),
         output=output,

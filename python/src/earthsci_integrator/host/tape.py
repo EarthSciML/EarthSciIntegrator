@@ -2,21 +2,24 @@
 
 import json
 import math
-from collections import Counter
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
 from itertools import pairwise
 from os import PathLike
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import numpy as np
 
-from ..clock import RunClock, schedule_visits
+from ..clock import RunClock
 from ..errors import ConfigError, UnsupportedError
 from ..program.context import BuildContext
-from ..program.records import ClipRecords, StepRecords
-from ..schedule import MapNode, ScheduleNode, SubcycleNode
+from ..program.records import ClipRecords, IntervalRecords, StepRecords
+from ..schedule import EveryNode, MapNode, StepOptions, SubcycleNode
+from .walk import walk_of
+
+if TYPE_CHECKING:
+    from .results import Checkpoint
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -116,48 +119,9 @@ class Recorded(NamedTuple):
     """In execution order, with `invocation` counting from the first of the macro steps."""
     clips: ClipRecords
     """With `step` the row in `steps`, or in `RunClock.leaves` for a leaf that has a table."""
+    intervals: IntervalRecords
     masks: tuple[np.ndarray, ...]
     """[invocations, decisions]: indexed as `Records.masks`."""
-
-
-class Planned(NamedTuple):
-    """An invocation that the schedule makes, or a macro step, after those inside it."""
-
-    path: str
-    t: float
-    dt: float
-    macro: int
-    node: ScheduleNode | None
-    """`None` for the macro step itself."""
-    number: int
-    """The invocations of the node before this one, since the first of the macro steps."""
-
-
-def planned_invocations(
-    clock: RunClock, context: BuildContext, first: int, last: int
-) -> Iterator[Planned]:
-    """Yield what macro steps `first` to `last - 1` put on the tape, in its order."""
-    bounds = clock.macro.bounds
-    visits, _ = schedule_visits(context, bounds)
-    # The visits of each macro step in turn, as (visit, entry of its arrays).
-    macro = np.concatenate([np.zeros(0, int), *(visit.macro for visit in visits)])
-    visit_of = np.repeat(np.arange(len(visits)), [visit.macro.size for visit in visits])
-    entry_of = np.concatenate([np.zeros(0, int), *(np.arange(v.macro.size) for v in visits)])
-    order = np.argsort(macro, kind="stable")
-    ends = np.searchsorted(macro[order], np.arange(first, last + 1))
-    before = Counter[str]()
-    for k, (start, end) in enumerate(pairwise(ends.tolist()), first):
-        occurrences = Counter[str]()
-        for i in order[start:end]:
-            visit, entry = visits[visit_of[i]], entry_of[i]
-            node_id = visit.node.id
-            occurrence = f"#{occurrences[node_id]}" if occurrences[node_id] else ""
-            t, dt = float(visit.t0[entry]), float(visit.t1[entry] - visit.t0[entry])
-            path = f"{k}/{node_id}{occurrence}"
-            yield Planned(path, t, dt, k, visit.node, before[node_id])
-            occurrences[node_id] += 1
-            before[node_id] += 1
-        yield Planned(str(k), float(bounds[k]), float(bounds[k + 1] - bounds[k]), k, None, 0)
 
 
 @dataclass(frozen=True, eq=False)
@@ -206,36 +170,49 @@ def _steps_by_leaf(
 
 
 def make_tape(
-    clock: RunClock, context: BuildContext, recorded: Recorded, last: int, first: int = 0
+    clock: RunClock, context: BuildContext, recorded: Recorded, start: "Checkpoint", last: int
 ) -> Tape:
-    """Return the tape of macro steps `first` to `last - 1` of a run.
+    """Return the tape of the macro steps from the checkpoint `start` to `last - 1` of a run.
 
     The clock has every step that the host computed, and `recorded` the others and the
     decisions of maps. When a single leaf chooses the macro steps, each of its accepted steps
     is one on the tape (spec/run-config.md §5), although the program takes them all in one
     invocation.
     """
+    first = start.macro_index
     leaves = _steps_by_leaf(clock, context, recorded, first, last)
     maps = {node_id: recorded.masks[i] for i, node_id in enumerate(context.decisions)}
+    walk, macro = walk_of(clock, context, recorded.intervals, first, last, start.t, start.fired)
     records: list[TapeRecord] = []
-    for planned in planned_invocations(clock, context, first, last):
-        path, t, dt, k, node, number = planned
-        if node is None:
-            records.append(MacroRecord(path=path, t=t, dt=dt, reason=clock.macro.reasons[k]))
-        elif isinstance(node, MapNode):
-            mask = tuple(maps[node.id][number].tolist()) if node.id in maps else ()
-            records.append(MapRecord(path=path, t=t, dt=dt, mask=mask))
-        elif isinstance(node, SubcycleNode) and node.n is not None:
-            records.append(SubcycleRecord(path=path, t=t, dt=dt, n=node.n))
-        elif node.id not in leaves:
-            raise UnsupportedError("the tape of a node of this kind", node.id)
-        elif chooses_macro_steps(context):
-            records.extend(_one_macro_step_each(leaves[node.id], node.id, clock))
-            break
-        else:
-            leaf = leaves[node.id]
-            rows = slice(leaf.first[number], leaf.first[number + 1])
-            records.append(_leaf_record(leaf, rows, path, t, dt))
+    for planned in walk:
+        path, t, dt, k, node, number = planned[:6]
+        match node:
+            case None:
+                reason = macro.reasons[k - first]
+                records.append(MacroRecord(path=path, t=t, dt=dt, reason=reason))
+            case MapNode():
+                mask = tuple(maps[node.id][number].tolist()) if node.id in maps else ()
+                records.append(
+                    MapRecord(path=path, t=t, dt=dt, mask=mask, eval_time=planned.eval_time)
+                )
+            case SubcycleNode():
+                chosen = planned.substeps if node.n is None else ()
+                substeps = tuple((t, end - t, reason) for t, end, reason in chosen)
+                n = len(planned.substeps)
+                records.append(SubcycleRecord(path=path, t=t, dt=dt, n=n, substeps=substeps))
+            case EveryNode():
+                interval = planned.interval
+                fired = interval is not None
+                records.append(EveryRecord(path=path, t=t, dt=dt, fired=fired, interval=interval))
+            case StepOptions() if chooses_macro_steps(context):
+                records.extend(_one_macro_step_each(leaves[node.id], node.id, clock))
+                break
+            case StepOptions():
+                leaf = leaves[node.id]
+                rows = slice(leaf.first[number], leaf.first[number + 1])
+                records.append(_leaf_record(leaf, rows, path, t, dt))
+            case _:
+                raise UnsupportedError("the tape of a node of this kind", node.id)
     return Tape(tuple(records))
 
 

@@ -37,12 +37,21 @@ class ObservedLimit:
 
     observed: str
 
+    @property
+    def source(self) -> str:
+        """The name that a tape has for it, as for the other kinds of limits."""
+        return self.observed
+
 
 @dataclass(frozen=True)
 class MaximumLimit:
     """A constant largest step, written `{"max": ...}`."""
 
     seconds: float
+
+    @property
+    def source(self) -> str:
+        return "max"
 
 
 @dataclass(frozen=True)
@@ -52,6 +61,10 @@ class ExpressionLimit:
     name: str
     expression: Any
     """The esm expression, as parsed from JSON."""
+
+    @property
+    def source(self) -> str:
+        return self.name
 
 
 type StepLimit = ObservedLimit | MaximumLimit | ExpressionLimit

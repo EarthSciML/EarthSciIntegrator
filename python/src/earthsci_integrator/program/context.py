@@ -4,6 +4,7 @@ A program holds integers where the host holds names. The numbers are fixed when 
 is built, and every part of the runtime takes them from here.
 """
 
+from collections import Counter
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from functools import cached_property
@@ -23,6 +24,7 @@ from ..schedule import (
     SolveNode,
     SplitExplicitNode,
     StepOptions,
+    StrangNode,
     SubcycleNode,
     children,
     walk,
@@ -48,14 +50,15 @@ class BuildContext:
     table_numbers: Mapping[str, int]
     """Those whose steps the host computes: the first entries of `SegmentInputs.tables`."""
     subcycle_numbers: Mapping[str, int]
-    """`subcycle` nodes of `n` equal substeps, whose tables follow those of the leaves."""
+    """`subcycle` nodes whose substeps the host has: their tables follow those of the leaves.
+    In a replay these are all of them."""
     adaptive_numbers: Mapping[str, int]
     """Those that choose their steps from an error estimate: the entries of `Carry.leaves`.
     A replay has none, because all of its leaves have tables."""
     solve_numbers: Mapping[str, int]
     """`solve` nodes: the entries of `Carry.warm`."""
     every_numbers: Mapping[str, int]
-    """`every` nodes: the entries of `Carry.fired` and the columns of `SegmentInputs.fires`."""
+    """`every` nodes: the entries of `Carry.fired`."""
     held_numbers: Mapping[tuple[str, str], int]
     """The frozen operators with a period, by the ids of the node and the operator: the entries
     of `Carry.held`."""
@@ -70,6 +73,20 @@ class BuildContext:
     map_numbers: Mapping[str, int] = field(default_factory=dict)
     """`map` nodes, in a replay for an adjoint only. Their cursors, which count invocations,
     follow those of the tables."""
+
+    @property
+    def has_limited_steps(self) -> bool:
+        """Whether the program finds the macro steps, from limits."""
+        return bool(self.config.step.limits) and not self.replayed
+
+    @property
+    def chosen_subcycles(self) -> tuple[SubcycleNode, ...]:
+        """The `subcycle` nodes whose substeps the program chooses, and records for the host."""
+        return tuple(
+            node
+            for node in walk(self.config.schedule)
+            if isinstance(node, SubcycleNode) and node.n is None and not self.replayed
+        )
 
     @property
     def map_cursors(self) -> int:
@@ -168,7 +185,9 @@ def build_context(
         ),
         table_numbers=_number(leaf.id for leaf in leaves if replayed or leaf.id in timed),
         subcycle_numbers=_number(
-            node.id for node in nodes if isinstance(node, SubcycleNode) and node.id in timed
+            node.id
+            for node in nodes
+            if isinstance(node, SubcycleNode) and (replayed or node.id in timed)
         ),
         adaptive_numbers=_number(leaf.id for leaf in leaves if leaf.is_adaptive and not replayed),
         solve_numbers=_number(node.id for node in nodes if isinstance(node, SolveNode)),
@@ -191,15 +210,44 @@ def _number[Name](names: Iterable[Name]) -> dict[Name, int]:
     return {name: number for number, name in enumerate(names)}
 
 
-def _with_host_times(node: ScheduleNode, interval_known: bool) -> frozenset[str]:
+def _with_host_times(node: ScheduleNode, interval_known: bool, once: bool = True) -> frozenset[str]:
     """Return the ids of the leaves and `subcycle` nodes whose steps do not depend on the state.
 
-    `interval_known` says whether the host can compute the node's intervals.
+    `interval_known` says whether the host can compute the node's intervals, and `once` whether
+    it runs at most once in a macro step. The clock follows the last firing of an `every` node
+    from macro step to macro step only, so below one that can fire twice in the same it has no
+    times.
     """
     if isinstance(node, StepOptions):
         return frozenset({node.id} if interval_known and not node.is_adaptive else ())
     own: frozenset[str] = frozenset()
     if isinstance(node, SubcycleNode):
-        interval_known = interval_known and node.n is not None
+        interval_known, once = interval_known and node.n is not None, False
         own = frozenset({node.id} if interval_known else ())
-    return own.union(*(_with_host_times(child, interval_known) for child in children(node)))
+    elif isinstance(node, EveryNode):
+        interval_known = interval_known and once
+    below = children(node)
+    return own.union(
+        *(
+            _with_host_times(
+                child, interval_known, once and not (isinstance(node, StrangNode) and i > 0)
+            )
+            for i, child in enumerate(reversed(below))
+        )
+    )
+
+
+def visits_per_macro_step(node: ScheduleNode) -> Counter[str]:
+    """Return how often a node and each below it run in a macro step, at most.
+
+    Substeps that the program chooses count as one.
+    """
+    visits = Counter({node.id: 1})
+    below = children(node)
+    for i, child in enumerate(reversed(below)):
+        times = 2 if isinstance(node, StrangNode) and i > 0 else 1
+        if isinstance(node, SubcycleNode) and node.n is not None:
+            times = node.n
+        for node_id, count in visits_per_macro_step(child).items():
+            visits[node_id] += times * count
+    return visits

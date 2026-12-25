@@ -946,10 +946,9 @@ _NOT_SUPPORTED: tuple[
 ] = (
     # What it is about, its name in an error (`{0}` is the node), and whether it is there.
     (CoupledNode, "the coupled node", lambda node, _: True),
-    (SubcycleNode, "a subcycle with limits", lambda node, _: bool(node.limits)),
     (SubcycleNode, "a subcycle with tolerance", lambda node, _: node.tolerance is not None),
     (SubcycleNode, "a subcycle with group", lambda node, _: bool(node.group)),
-    (EveryNode, "the every node", lambda node, _: True),
+    (EveryNode, "an every node with hold 'tendency'", lambda node, _: node.hold != "none"),
     (SolveNode, "the solve node", lambda node, _: True),
     (
         LeafNode,
@@ -984,7 +983,6 @@ _NOT_SUPPORTED: tuple[
         )
         for construct, present in UNSUPPORTED_INTEGRALS
     ),
-    (RunConfig, "step.limits", lambda config, _: bool(config.step.limits)),
     (RunConfig, "restart files", lambda config, _: config.restart is not None),
     (RunConfig, "output streams", lambda config, _: bool(config.output and config.output.sinks)),
 )

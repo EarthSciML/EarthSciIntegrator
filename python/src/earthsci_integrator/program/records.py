@@ -10,7 +10,7 @@ from typing import Any, NamedTuple
 import jax
 import jax.numpy as jnp
 
-STEPS, RECOVERIES, SAMPLES, CLIPS, MASKS = range(5)
+STEPS, RECOVERIES, SAMPLES, CLIPS, INTERVALS, MASKS = range(6)
 """The position of each buffer's count in `Records.fill`. The buffers of map decisions have
 the positions from `MASKS` on."""
 
@@ -58,6 +58,24 @@ class ClipRecords(NamedTuple):
     in the order of `numpy.packbits`."""
 
 
+class IntervalRecords(NamedTuple):
+    """The macro steps and the substeps whose sizes the program chooses, one row each.
+
+    They are in the order in which they begin.
+    """
+
+    node: jax.Array
+    """int32[I]: `BuildContext.node_numbers` of the `subcycle` node, or `limits.MACRO_STEP`."""
+    t: jax.Array
+    """f64[I]: the start."""
+    end: jax.Array
+    """f64[I]"""
+    reason: jax.Array
+    """int32[I]: what gave it its size, by the names of `limits.ChosenBy`."""
+    last: jax.Array
+    """bool[I]: whether it ends the invocation of its node."""
+
+
 class Kept(NamedTuple):
     """What a replay keeps for the adjoint of its steps and maps, in execution order.
 
@@ -93,6 +111,7 @@ class Records(NamedTuple):
     steps: StepRecords
     recoveries: RecoveryRecords
     clips: ClipRecords
+    intervals: IntervalRecords
     masks: tuple[jax.Array, ...]
     """uint8[invocations, decisions]: the mask of each invocation of each map that takes
     decisions, indexed by `BuildContext.decisions`."""
@@ -102,9 +121,9 @@ class Records(NamedTuple):
     samples: jax.Array
     """[slots, degrees of freedom]: the model state at output times inside a macro step."""
     fill: jax.Array
-    """int32[4 + maps]: the rows in use, indexed by `STEPS` and the constants beside it."""
+    """int32[MASKS + maps]: the rows in use, indexed by `STEPS` and the constants beside it."""
     needed: jax.Array
-    """int32[4 + maps]: the rows asked for, those that did not fit included. After a macro step
+    """int32[MASKS + maps]: the rows asked for, those that did not fit included. After a macro step
     that does not fit an empty buffer, it is the size the buffer must have."""
     full: jax.Array
     """bool: whether a record did not fit."""
@@ -120,6 +139,7 @@ def empty_records(
     state_size: int,
     dtype: jnp.dtype,
     clips: tuple[int, int] = (0, 0),
+    intervals: int = 0,
     masks: tuple[tuple[int, int], ...] = (),
     checkpoints: Any = (),
 ) -> Records:
@@ -145,6 +165,13 @@ def empty_records(
             leaf=jnp.zeros(clips[0], jnp.int32),
             step=jnp.zeros(clips[0], jnp.int32),
             states=jnp.zeros(clips, jnp.uint8),
+        ),
+        intervals=IntervalRecords(
+            node=jnp.zeros(intervals, jnp.int32),
+            t=jnp.zeros(intervals, jnp.float64),
+            end=jnp.zeros(intervals, jnp.float64),
+            reason=jnp.zeros(intervals, jnp.int32),
+            last=jnp.zeros(intervals, bool),
         ),
         masks=tuple(jnp.zeros(shape, jnp.uint8) for shape in masks),
         checkpoints=checkpoints,
@@ -183,6 +210,12 @@ def append_clip(records: Records, leaf: int, step: jax.Array, clipped: jax.Array
     )
     clips = _write_row(records.clips, row, records.fill[CLIPS])
     return _appended(records._replace(clips=clips), CLIPS, states.shape[0])
+
+
+def append_interval(records: Records, row: IntervalRecords) -> Records:
+    """Return `records` with one macro step or substep added. `row` holds scalars."""
+    intervals = _write_row(records.intervals, row, records.fill[INTERVALS])
+    return _appended(records._replace(intervals=intervals), INTERVALS, records.intervals.t.shape[0])
 
 
 def append_mask(records: Records, number: int, mask: jax.Array) -> Records:

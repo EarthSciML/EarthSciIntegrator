@@ -20,6 +20,7 @@ from earthsci_integrator.plan import load_plan_files
 from earthsci_integrator.schedule import (
     Control,
     CoupledNode,
+    EveryNode,
     ImexPartition,
     LeafNode,
     MapNode,
@@ -127,12 +128,14 @@ def test_what_can_run_and_what_stops_the_rest(directory):
             case SequenceNode() | StrangNode() | MapNode():
                 return True
             case SubcycleNode():
-                return node.n is not None and not node.group and node.tolerance is None
+                return not node.group and node.tolerance is None
+            case EveryNode():
+                return node.hold == "none"
             case _:
                 return False
 
     stopped = [node.id for node in walk(config.schedule) if not runs(node)]
-    if not stopped and not (config.step.limits or config.output or config.restart):
+    if not stopped and not (config.output or config.restart):
         require_supported(config)
         return
     with pytest.raises(UnsupportedError) as error:

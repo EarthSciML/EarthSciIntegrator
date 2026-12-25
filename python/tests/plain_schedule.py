@@ -71,9 +71,6 @@ class PlainRecord:
     detail: dict = field(default_factory=dict)
 
 
-_ONE_STEP = ("step", "accumulated")
-
-
 def lands_on(t, h, stop):
     return h + 100 * math.ulp(max(abs(t), abs(stop))) >= stop - t
 
@@ -97,6 +94,7 @@ class PlainSchedule:
         self.records, self.errors = [], []
         self.accepted = self.rejected = self.rhs = 0
         self.floor = -math.inf  # the earliest time at which a map is evaluated
+        self.macro = math.nan  # the size of the macro step, once it is known
         self.trial = None  # the values that each leaf holds over a trial
 
     # The run
@@ -121,6 +119,8 @@ class PlainSchedule:
                 if lands_on(t, step.dt, tf):
                     short = min(step.dt, tf - t) < step.dt - 100 * math.ulp(max(abs(t), abs(tf)))
                     end, reason = tf, "tstop" if short else "step.dt"
+                # A boundary next to an output is the output.
+                end = next((s for s in outputs if abs(s - end) <= 100 * math.ulp(s)), end)
                 self.macro = end - t
                 self.advance(self.config.schedule, t, end)
             self.records.append(PlainRecord("macro", t, end - t, {"reason": reason}))
@@ -536,11 +536,11 @@ class _Step:
         control = leaf.control
         tolerances = np.broadcast_to(control.abstol, x.shape), control.reltol
         if tab.family == "explicit_rk":
-            ends = leaf.alg in ("ForwardEuler", "Heun", "RK4") and leaf.dt not in _ONE_STEP
-            extra = tab.first_same_as_last and ends
-            return _Taken(plain_step(tab, self.f, x, t, h)[0], tab.stages + extra)
+            ends = leaf.alg in ("ForwardEuler", "Heun", "RK4") and not leaf.takes_one_step
+            return _Taken(plain_step(tab, self.f, x, t, h)[0], tab.stages + ends)
         if tab.family == "rosenbrock":
-            calls = tab.stages - sum(tab.repeated_stages) + tab.first_same_as_last
+            ends = tab.first_same_as_last and not leaf.takes_one_step
+            calls = tab.stages - sum(tab.repeated_stages) + ends
             return _Taken(plain_rosenbrock_step(tab, self.f, self.jac, self.ft, x, t, h).u, calls)
         if leaf.alg in ("Theta", "IMEXEuler"):
             names, theta = leaf.operators, 1.0 if leaf.theta is None else leaf.theta
