@@ -9,13 +9,14 @@ from pathlib import Path
 
 from jsonschema import Draft202012Validator
 
+from ..adjoint import gradient
 from ..errors import IntegratorError, RunError, UnsupportedError
 from ..host.driver import run
 from ..host.results import ForwardRun, write_result
 from ..host.tape import write_tape
 from ..problem import RunOptions
 from .cases import Case, Suite, build_case, load_cases, load_expected, skipped_construct
-from .checks import NOT_MADE, check_case
+from .checks import check_case, gradient_refusal, reason_not_made
 
 
 def result_paths(case: Case, out: str | PathLike[str]) -> tuple[Path, Path]:
@@ -23,8 +24,11 @@ def result_paths(case: Case, out: str | PathLike[str]) -> tuple[Path, Path]:
     return Path(out) / f"{case.id}.json", Path(out) / f"{case.id}.tape.jsonl"
 
 
-def run_case(case: Case, out: str | PathLike[str]) -> ForwardRun:
+def run_case(case: Case, out: str | PathLike[str], *, with_gradient: bool = False) -> ForwardRun:
     """Run a case and write `<case id>.json` and its tape to the directory `out`.
+
+    `with_gradient` adds the functional and its gradient to the result of a case that asks for
+    one, if this runtime implements its adjoint.
 
     Files that an earlier run left for the case are removed first, so that none is there
     after a case that is skipped or fails. A run that fails raises `RunError`.
@@ -32,23 +36,31 @@ def run_case(case: Case, out: str | PathLike[str]) -> ForwardRun:
     result_path, tape_path = result_paths(case, out)
     for path in (result_path, tape_path):
         path.unlink(missing_ok=True)
-    result = run(build_case(case, options=RunOptions(history=True)))
+    spec, made = build_case(case, options=RunOptions(history=True)), None
+    if with_gradient and spec.config.adjoint is not None and gradient_refusal(case) is None:
+        made = gradient(spec)
+    result = run(spec) if made is None else made.run
     if result.failure is not None:
         raise RunError(result.failure.message)
     if result.tape is None:
         raise RunError("the run kept no tape")
     result_path.parent.mkdir(parents=True, exist_ok=True)
-    write_result(result, case.id, result_path)
+    write_result(
+        result,
+        case.id,
+        result_path,
+        derivative=None if made is None else (made.functional, {"u0": made.u0, "p": made.p}),
+    )
     write_tape(result.tape, tape_path)
     return result
 
 
-def run_cases(cases: Sequence[Case], out: Path) -> int:
+def run_cases(cases: Sequence[Case], out: Path, *, with_gradient: bool = False) -> int:
     """Run cases, print what became of each, and return the exit status."""
     counts = Counter[str]()
     for case in cases:
         try:
-            result = run_case(case, out)
+            result = run_case(case, out, with_gradient=with_gradient)
             outcome, detail = "RAN", f"accepted {result.accepted}, rejected {result.rejected}"
         except UnsupportedError as error:
             outcome, detail = "SKIPPED", str(error)
@@ -115,9 +127,9 @@ def check_cases(suite: Suite, cases: Sequence[Case], out: Path) -> int:
                 report(outcome.passed, case, f"{outcome.check}: {outcome.message}")
         except IntegratorError as error:
             report(False, case, f"{type(error).__name__}: {error}")
-        for check in case.checks:
-            if check["check"] in NOT_MADE:
-                print(f"left  {case.id}: {check['check']}: {NOT_MADE[check['check']]}")
+        for name in (check["check"] for check in case.checks):
+            if (reason := reason_not_made(case, name)) is not None:
+                print(f"left  {case.id}: {name}: {reason}")
     print(f"\n{len(cases)} cases, {failed} failures")
     return 1 if failed else 0
 
@@ -125,7 +137,8 @@ def check_cases(suite: Suite, cases: Sequence[Case], out: Path) -> int:
 def main(arguments: Sequence[str] | None = None) -> int:
     """Run the command line and return its exit status.
 
-    `run --suite NAME --out DIR [--only ID ...]` runs cases and writes their files.
+    `run --suite NAME --out DIR [--only ID ...] [--with-gradient]` runs cases and writes their
+    files.
     `check --suite NAME --out DIR [--only ID ...]` makes their checks on those files, and
     compares what runs and what is skipped with the checked-in list. Either returns 1 when
     a case fails.
@@ -143,6 +156,12 @@ def main(arguments: Sequence[str] | None = None) -> int:
         command.add_argument("--suite", choices=["m1"], required=True)
         command.add_argument("--out", type=Path, required=True, metavar="DIR")
         command.add_argument("--only", nargs="+", metavar="CASE", help="the ids of some cases")
+        if name == "run":
+            command.add_argument(
+                "--with-gradient",
+                action="store_true",
+                help="write the gradients of the cases whose adjoint is implemented",
+            )
     options = parser.parse_args(arguments)
     suite = Suite.find(options.suite)
     cases = load_cases(suite.cases)
@@ -151,5 +170,5 @@ def main(arguments: Sequence[str] | None = None) -> int:
             parser.error(f"suite {suite.name} has no case {', '.join(unknown)}")
         cases = tuple(case for case in cases if case.id in options.only)
     if options.command == "run":
-        return run_cases(cases, options.out)
+        return run_cases(cases, options.out, with_gradient=options.with_gradient)
     return check_cases(suite, cases, options.out)
