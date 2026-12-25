@@ -19,8 +19,9 @@ from ..clock import (
     schedule_visits,
     segment_inputs,
 )
-from ..errors import ConfigError, UnsupportedError
+from ..errors import ConfigError, RunError, UnsupportedError
 from ..numerics import require_64_bit
+from ..operators.interface import Forcing
 from ..plan import LoadedPlan
 from ..problem import Problem, RunSpec
 from ..program.carry import Carry, NodeFunction, SegmentProgram, initial_carry, record_buffers
@@ -236,6 +237,8 @@ class Program:
         self.compilations = 0
         self._segment = build_segment(root)
         self._forcing = jax.device_put(context.problem.forcing, context.options.device)
+        self._kept_values: Forcing = ()
+        self._kept_for: bytes | None = None
         self._compiled: SegmentProgram | None = None
         capacities = context.options.capacities
         total = clock.macro.count
@@ -283,21 +286,36 @@ class Program:
             )
         )
 
+    def _keep(self, p: np.ndarray) -> None:
+        """Evaluate the kept observeds, unless they were last evaluated at these parameters.
+
+        Raises `RunError` when a check of their document fails.
+        """
+        problem = self.context.problem
+        if problem.kept is None or self._kept_for == p.tobytes():
+            return
+        values, fault = problem.kept.evaluate(jax.device_put(p, self.context.options.device))
+        if (check := int(fault.check)) >= 0:
+            document = int(fault.document)
+            what = f"check {check} of document {_document_name(problem, document)!r} failed"
+            if problem.explain_check is not None:
+                what += ": " + problem.explain_check(document, check, np.asarray(fault.details))
+            raise RunError(f"{what}, before the first step")
+        self._kept_values, self._kept_for = values, p.tobytes()
+
     def _call(self, carry: Carry, first: int, count: int) -> Carry:
         """Take `count` macro steps from number `first`, or fewer if something ends the call."""
         options = self.context.options
-        inputs = jax.device_put(
-            segment_inputs(
-                self.clock,
-                self.context,
-                first,
-                count,
-                capacity=self._most_steps,
-                kept=self._kept if options.history else None,
-                forcing=(self._forcing, self._forcing),
-            ),
-            options.device,
+        numbers = segment_inputs(
+            self.clock,
+            self.context,
+            first,
+            count,
+            capacity=self._most_steps,
+            kept=self._kept if options.history else None,
+            forcing=(self._forcing, self._forcing),
         )
+        inputs = jax.device_put(numbers._replace(kept=self._kept_values), options.device)
         if self._compiled is None:
             self._compiled = compile_segment(
                 self._segment,
@@ -319,6 +337,7 @@ class Program:
         """
         context, clock = self.context, self.clock
         history = context.options.history
+        self._keep(start.p)
         carry = carry_from(context, start)
         checkpoints = [boundary_now(carry)]
         if history and self._checkpoints == 0:

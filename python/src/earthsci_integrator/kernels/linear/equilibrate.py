@@ -13,29 +13,36 @@ sides, while a loop still makes no pass when nothing needs one.
 """
 
 from collections.abc import Callable
-from typing import NamedTuple
+from typing import Any, NamedTuple, Protocol
 
 import jax
 import jax.numpy as jnp
 from jax import lax
 
 from ...numerics import protected
-from .elimination import (
-    Factors,
-    eliminate,
-    smallest_normal,
-    substitute,
-    substitute_transposed,
-)
+from . import elimination
+from .elimination import Elimination, smallest_normal
 
 # The exponents of the smallest and the largest power of two that are normal in binary64.
 _LOWEST, _HIGHEST = -1022, 1023
 
 
+class Method(Protocol):
+    """An elimination for matrices of one storage, whose first axis is the rows and whose
+    second holds the entries of a row. `elimination` is the one for whole matrices."""
+
+    def eliminate(self, matrix: jax.Array, *, pivot: bool) -> Elimination: ...
+
+    def substitute(self, factors: Any, b: jax.Array) -> jax.Array: ...
+
+    def substitute_transposed(self, factors: Any, b: jax.Array) -> tuple[jax.Array, jax.Array]: ...
+
+
 class ScaledFactors(NamedTuple):
     """The factors of a matrix whose rows were multiplied by `scales`."""
 
-    factors: Factors
+    factors: Any
+    """What the method's elimination returned."""
     scales: jax.Array
     """One scale per row, or per row and cell. All are 1 where the matrix was factored as
     it was given."""
@@ -67,22 +74,29 @@ def scales_for(largest: jax.Array, smallest: jax.Array) -> jax.Array:
     return jnp.where((largest > 0) & jnp.isfinite(largest), scale, 1.0)
 
 
-def factor(matrix: jax.Array, *, pivot: bool) -> tuple[ScaledFactors, jax.Array]:
+def factor(
+    matrix: jax.Array,
+    *,
+    pivot: bool,
+    method: Method = elimination,
+    scales: jax.Array | None = None,
+) -> tuple[ScaledFactors, jax.Array]:
     """Factor `matrix` with its rows scaled, or as it is where that fails.
 
-    Also returns whether the factors can be used, for each cell.
+    `scales` are the powers of two that multiply the rows, by default those that the rows of
+    `matrix` need. Also returns whether the factors can be used, for each cell.
     """
-    scales = row_scales(matrix)
-    first = eliminate(matrix * scales[:, None], pivot=pivot)
-    failed = _is_scaled(scales) & (~first.usable | first.lost_multiplier)
+    applied = row_scales(matrix) if scales is None else scales
+    first = method.eliminate(matrix * applied[:, None], pivot=pivot)
+    failed = _is_scaled(applied) & (~first.usable | first.lost_multiplier)
 
-    def as_given(given: jax.Array) -> tuple[Factors, jax.Array, jax.Array]:
-        again = eliminate(given, pivot=pivot)
-        return again.factors, jnp.ones_like(scales), again.usable
+    def as_given(given: jax.Array) -> tuple[Any, jax.Array, jax.Array]:
+        again = method.eliminate(given, pivot=pivot)
+        return again.factors, jnp.ones_like(applied), again.usable
 
-    result = _retry(failed, as_given, matrix, (first.factors, scales, first.usable))
-    factors, scales, usable = result
-    return ScaledFactors(factors, scales, matrix), usable
+    result = _retry(failed, as_given, matrix, (first.factors, applied, first.usable))
+    factors, applied, usable = result
+    return ScaledFactors(factors, applied, matrix), usable
 
 
 def scaled_exactly(scales: jax.Array, b: jax.Array) -> tuple[jax.Array, jax.Array]:
@@ -102,28 +116,42 @@ def unscaled_exactly(scales: jax.Array, b: jax.Array, y: jax.Array) -> tuple[jax
     return x, kept & ((b == 0) | (jnp.abs(b) >= tiny))
 
 
-def solve(factors: ScaledFactors, b: jax.Array, *, pivot: bool) -> jax.Array:
+def solve(
+    factors: ScaledFactors, b: jax.Array, *, pivot: bool, method: Method = elimination
+) -> jax.Array:
     """Return the solution x of A x = b."""
     scaled, kept = scaled_exactly(factors.scales, b)
-    x = substitute(factors.factors, scaled)
-    return _solve_again(factors, x, kept, lambda f: substitute(f, b), pivot=pivot)
+    x = method.substitute(factors.factors, scaled)
+    return _solve_again(
+        factors, x, kept, lambda f: method.substitute(f, b), pivot=pivot, method=method
+    )
 
 
-def solve_transposed(factors: ScaledFactors, b: jax.Array, *, pivot: bool) -> jax.Array:
+def solve_transposed(
+    factors: ScaledFactors, b: jax.Array, *, pivot: bool, method: Method = elimination
+) -> jax.Array:
     """Return the solution x of Aᵀ x = b."""
-    y, divided = substitute_transposed(factors.factors, b)
+    y, divided = method.substitute_transposed(factors.factors, b)
     x, kept = unscaled_exactly(factors.scales, b, y)
     kept &= divided
-    return _solve_again(factors, x, kept, lambda f: substitute_transposed(f, b)[0], pivot=pivot)
+    return _solve_again(
+        factors,
+        x,
+        kept,
+        lambda f: method.substitute_transposed(f, b)[0],
+        pivot=pivot,
+        method=method,
+    )
 
 
 def _solve_again(
     factors: ScaledFactors,
     x: jax.Array,
     kept: jax.Array,
-    substitution: Callable[[Factors], jax.Array],
+    substitution: Callable[[Any], jax.Array],
     *,
     pivot: bool,
+    method: Method,
 ) -> jax.Array:
     """Return `x`, or the solution from the matrix as given where scaling spoiled `x`.
 
@@ -133,7 +161,7 @@ def _solve_again(
     failed = _is_scaled(factors.scales) & ~jnp.all(kept & jnp.isfinite(x), axis=0)
 
     def as_given(given: jax.Array) -> jax.Array:
-        again = eliminate(given, pivot=pivot)
+        again = method.eliminate(given, pivot=pivot)
         y = substitution(again.factors)
         return jnp.where(again.usable & jnp.all(jnp.isfinite(y), axis=0), y, x)
 

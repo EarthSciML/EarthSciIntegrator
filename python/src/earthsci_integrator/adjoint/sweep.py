@@ -18,7 +18,7 @@ import numpy as np
 from jax import lax
 
 from ..clock import MacroSteps, RunClock, schedule_visits, segment_inputs, table_sizes
-from ..errors import RunError
+from ..errors import RunError, UnsupportedError
 from ..host.checkpoints import Checkpoints, boundary_now, carry_from, kept_boundaries
 from ..host.driver import describe_failure
 from ..host.results import Checkpoint
@@ -165,6 +165,12 @@ class Sweep:
 
     def __init__(self, spec: RunSpec, wants_p: bool) -> None:
         """Build both programs. This raises `UnsupportedError` for what has no adjoint here."""
+        # An operator reads both as data, so its derivatives would leave out what they depend on.
+        if spec.problem.kept is not None:
+            raise UnsupportedError("the adjoint of a plan with kept observeds")
+        if spec.problem.handed:
+            node = spec.problem.handed[0].node
+            raise UnsupportedError("the adjoint of a plan with handed-on observeds", node)
         self.context = context = build_context(spec, for_adjoint=True)
         functional = adjoint_of(spec).functional
         gradient = None

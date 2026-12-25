@@ -48,6 +48,8 @@ class CompiledDocument:
     """EarthSciAST's program of the right-hand side."""
     start: Mapping[str, np.ndarray]
     """The initial value of each of its states, column-major."""
+    index_sets: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
+    """The name of each dimension of its arrays, where the document names them."""
 
     @property
     def shapes(self) -> dict[str, tuple[int, ...]]:
@@ -109,7 +111,19 @@ def compile_document(
     sizes = [prod(block.shape) for block in program.state_layout]
     parts = np.split(state, np.cumsum(sizes)[:-1])
     names = [block.name for block in program.state_layout]
-    return CompiledDocument(path, program, dict(zip(names, parts, strict=False)))
+    start = dict(zip(names, parts, strict=False))
+    return CompiledDocument(path, program, start, _index_sets(document))
+
+
+def _index_sets(document: Mapping[str, Any]) -> dict[str, tuple[str, ...]]:
+    """Return the index sets of a document's arrays whose dimensions all have a name."""
+    found = {}
+    for component, model in document.get("models", {}).items():
+        for name, variable in model.get("variables", {}).items():
+            shape = variable.get("shape") or ()
+            if all(isinstance(each, str) for each in shape):
+                found[f"{component}.{name}"] = tuple(shape)
+    return found
 
 
 @dataclass(frozen=True, eq=False)

@@ -384,7 +384,6 @@ def edited(directory, change):
             "observeds held during a step.*'root'",
         ),
         (lambda raw: raw["operators"]["all"].update(kind="condition"), "kind 'condition'"),
-        (lambda raw: raw.update(kept=["M.a"]), "kept observeds"),
     ],
 )
 def test_refusals_name_the_construct(change, message, tmp_path):

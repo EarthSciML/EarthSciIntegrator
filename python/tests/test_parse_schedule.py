@@ -857,7 +857,7 @@ NOT_IMPLEMENTED = [
     ("the every node", EveryNode(id="n", child=parse_node(LEAF), period=1.0)),
     ("the solve node", method_of(NEWTON)),
     ("jacobian 'fd'", parse_node({**ROSENBROCK, "jacobian": "fd"})),
-    ("linsolve 'banded'", parse_node({**ROSENBROCK, "linsolve": "banded"})),
+    ("linsolve 'gmres'", parse_node({**ROSENBROCK, "linsolve": "gmres"})),
     (
         "dt_scope 'cell' of a leaf that chooses its own steps",
         parse_node({"leaf": "a", "alg": "Tsit5", "control": {"dt_scope": "cell"}}),

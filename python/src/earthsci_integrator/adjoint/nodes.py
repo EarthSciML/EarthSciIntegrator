@@ -136,7 +136,7 @@ def _strang(node: StrangNode, context: BuildContext, wants_p: bool) -> ReverseFu
                 context.problem.u0,
                 inputs.p,
                 interval.t0,
-                inputs.segment.forcing.current,
+                inputs.segment.buffers,
             ),
         )
 
@@ -188,7 +188,7 @@ def _map(node: MapNode, context: BuildContext, wants_p: bool) -> ReverseFunction
             inputs.p,
             interval.t0,
             interval.dt,
-            inputs.segment.forcing.current,
+            inputs.segment.buffers,
             jnp.zeros(0, jnp.uint8) if decides is None else inputs.masks[decides][row],
             after.u[writes],
         )
@@ -235,7 +235,7 @@ def _leaf(node: LeafNode, context: BuildContext, wants_p: bool) -> ReverseFuncti
             states=states,
             model=jnp.zeros(size, dtype),
             p=inputs.p,
-            forcing=inputs.segment.forcing.current,
+            forcing=inputs.segment.buffers,
             wants_p=wants_p,
             integrand=None if of_leaf is None else jnp.asarray(of_leaf),
         )
