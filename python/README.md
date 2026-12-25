@@ -4,8 +4,9 @@ The Python runtime of [EarthSciIntegrator](../README.md). It runs the schedule o
 [JAX](https://docs.jax.dev) programs on one device, as [`spec/device.md`](../spec/device.md) describes:
 the state stays on the device, and Python acts only at outputs, forcing updates and other stops.
 
-**Status:** under construction. The interfaces are in place. Loading plans and running schedules is not
-implemented yet and raises `UnsupportedError`.
+**Status:** under construction. The hand-written toy problems of
+[`spec/toy-problems.md`](../spec/toy-problems.md) run under fixed-step schedules of explicit methods and maps.
+A construct that is not implemented yet raises `UnsupportedError`, which names it.
 
 ## Requirements
 
@@ -24,6 +25,14 @@ python -m pip install -e '.[test,dev]'
 JAX_PLATFORMS=cpu python -m pytest -q -n auto
 mypy src
 ruff check . && ruff format --check .
+```
+
+The conformance cases run from anywhere in a checkout of the repository. `check` makes the checks each case
+lists, and compares what ran with `tests/conformance_expected.json`:
+
+```sh
+python -m earthsci_integrator.conformance run --suite m1 --out DIR
+python -m earthsci_integrator.conformance check --suite m1 --out DIR
 ```
 
 `src/earthsci_integrator/data/` holds copies of the method tables and schemas in `spec/`. After changing one

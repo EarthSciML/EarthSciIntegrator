@@ -19,10 +19,14 @@ expected plans are canonical JSON, and every .esm document under
 tests/conformance loads, validates and flattens with the pinned EarthSciAST release
 (the earthsci-ast Python package; with --require-esm a missing package fails).
 
-Usage: python tests/conformance/validate_schemas.py [--require-esm]
+With --results, every result file in DIR (as a runtime's conformance run writes
+them, spec/toy-problems.md §3) must validate too, and be named for its case.
+
+Usage: python tests/conformance/validate_schemas.py [--require-esm] [--results DIR ...]
 Needs jsonschema >= 4.18 (for the `referencing` registry).
 """
 
+import argparse
 import json
 import sys
 from decimal import Decimal
@@ -248,6 +252,25 @@ def check_planner_fixtures(failures):
     return checked
 
 
+def check_results(failures, folders, validator):
+    """The result files in each folder validate. Returns files checked."""
+    checked = 0
+    for folder in folders:
+        paths = sorted(folder.glob("*.json"))
+        if not paths:
+            failures.append(f"{folder}: missing or has no result files")
+        for path in paths:
+            checked += 1
+            result = load(path)
+            failures += [
+                f"{path}: should validate, but {error.json_path}: {error.message}"
+                for error in validator.iter_errors(result)
+            ]
+            if isinstance(result, dict) and result.get("case") != path.stem:
+                failures.append(f"{path}: is the result of case {result.get('case')!r}")
+    return checked
+
+
 def check_esm_documents(failures, require):
     """Every .esm under tests/conformance loads, validates and flattens with EarthSciAST."""
     paths = sorted(FIXTURES.rglob("*.esm"))
@@ -285,7 +308,19 @@ def check_esm_documents(failures, require):
 
 
 def main():
-    require_esm = "--require-esm" in sys.argv[1:]
+    ap = argparse.ArgumentParser(description="Conformance tier 0: schemas and fixtures.")
+    ap.add_argument(
+        "--require-esm", action="store_true", help="fail without the pinned earthsci-ast"
+    )
+    ap.add_argument(
+        "--results",
+        type=Path,
+        nargs="+",
+        default=[],
+        metavar="DIR",
+        help="directories of result files that must validate",
+    )
+    args = ap.parse_args()
     schemas = {p.name: load(p) for p in sorted(SCHEMAS.glob("*.schema.json"))}
 
     registry = Registry().with_resources(
@@ -356,7 +391,12 @@ def main():
                 )
 
     checked += check_planner_fixtures(failures)
-    checked += check_esm_documents(failures, require_esm)
+    checked += check_results(
+        failures,
+        args.results,
+        Draft202012Validator(schemas["result.schema.json"], registry=registry),
+    )
+    checked += check_esm_documents(failures, args.require_esm)
 
     for f in failures:
         print("FAIL", f)

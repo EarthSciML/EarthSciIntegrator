@@ -8,7 +8,7 @@
   "additionalProperties": false,
   "properties": {
     "case": {"type": "string", "pattern": "^[A-Za-z0-9_.-]+$"},
-    "producer": {"enum": ["julia", "rust", "reference"]},
+    "producer": {"enum": ["julia", "rust", "python", "reference"]},
     "t": {"type": "array", "items": {"type": "number"}, "minItems": 1},
     "u": {"type": "array", "items": {"type": "array", "items": {"type": "number"}, "minItems": 1}, "minItems": 1},
     "stats": {
