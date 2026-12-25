@@ -617,7 +617,7 @@ class Halving:
             fault=value.fault,
             carried=carried + 1,
             if_rejected=carried + 100,
-            work=method.Work(10 + carried.astype(jnp.int64), jnp.int64(0), jnp.int64(0)),
+            work=method.Work(rhs=10 + carried.astype(jnp.int64)),
         )
 
 

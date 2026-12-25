@@ -238,8 +238,6 @@ def test_parameters_bound_to_a_step_size():
 @pytest.mark.parametrize(
     ("options", "construct"),
     [
-        ({"alg": "TRBDF2"}, "TRBDF2"),
-        ({"alg": "Theta"}, "Theta"),
         ({"alg": "Tsit5", "dt": None, "control": Control(dt_scope="cell")}, "dt_scope 'cell'"),
         ({"frozen": (FrozenOperator("quadratic"),)}, "frozen"),
         ({"freeze": ("rate",)}, "freeze"),

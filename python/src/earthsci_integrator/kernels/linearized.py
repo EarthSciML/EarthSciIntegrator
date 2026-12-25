@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import Any, NamedTuple
 
 import jax
+import jax.numpy as jnp
 
 from ..operators.interface import Evaluation, MatrixLayout
 from .linear import LinearSolver, shifted
@@ -61,3 +62,8 @@ class Work(NamedTuple):
     """Stage equations given to Newton's method."""
     newton_iterations: jax.Array | int = 0
     """Its iterations, each with one solve and one evaluation, which `rhs` counts too."""
+
+
+def no_work() -> Work:
+    """Return the total before any step attempt."""
+    return Work(*(jnp.int64(0) for _ in Work._fields))

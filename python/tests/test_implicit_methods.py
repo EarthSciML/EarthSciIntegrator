@@ -13,6 +13,8 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
+from earthsci_integrator import run
+from earthsci_integrator.host.tape import LeafRecord
 from earthsci_integrator.kernels.controllers import Failure
 from earthsci_integrator.kernels.implicit import (
     PreviousStep,
@@ -26,9 +28,14 @@ from earthsci_integrator.kernels.linearized import Linearized
 from earthsci_integrator.kernels.newton import NewtonOptions
 from earthsci_integrator.kernels.norms import Tolerances, error_norm
 from earthsci_integrator.operators.interface import DenseLayout, Evaluation, ok
+from earthsci_integrator.problem import Problem, StateLayout
+from earthsci_integrator.program.status import ReturnCode
+from earthsci_integrator.schedule import Control, Domain, ImexPartition, LinsolveSpec, MacroStep
 from earthsci_integrator.tableau import tableau
-from hand_built import failing
+from hand_built import Formula, failing, leaf
+from plain_control import plain_adaptive
 from plain_implicit import plain_one_stage, plain_sdirk_step
+from plain_run import spec_of
 
 SDIRK = ("BackwardEuler", "TRBDF2", "SDIRK2", "Kvaerno3", "Kvaerno4")
 T, H = jnp.float64(0.4), jnp.float64(0.15)
@@ -343,3 +350,268 @@ def test_steps_under_vmap_are_the_steps_alone():
         assert together.work.rhs[i] == result.work.rhs
         np.testing.assert_allclose(together.u[i], result.u, rtol=1e-13)
         np.testing.assert_allclose(together.error[i], result.error, atol=1e-13)
+
+
+# Leaves
+#
+# A run is compared at 1e-12 per step taken, and the sizes a leaf chooses at 1e-8: an error
+# estimate is a difference of stage values that are known to the rounding of a solution, so
+# it has that error times the size of the states over its own.
+
+
+def operator_of(name, formula, jacobian, check=None):
+    """Return an operator over three states with a Jacobian written in NumPy or in JAX."""
+    operator = Formula(name, [0, 1, 2], lambda u, p, t: formula(jnp, u, t), check)
+    operator.jac = lambda u, p, t, forcing: ok(jacobian(u, t))
+    operator.ft = None  # no implicit method reads it
+    return operator
+
+
+def push_operator():
+    return operator_of("push", push, lambda u, t: _matrix(push_jacobian, u))
+
+
+def pull_operator():
+    return operator_of("pull", pull, lambda u, t: _matrix(pull_jacobian, u))
+
+
+def _matrix(jacobian, u):
+    """Return a Jacobian that `jacobian` writes in NumPy, which is affine in u but one entry."""
+    zero = jacobian(np.zeros(3), 0.0)
+    matrix = jnp.asarray(zero)
+    for i, unit in enumerate(np.eye(3)):
+        matrix = matrix + (jacobian(unit, 0.0) - zero) * u[i]
+    if jacobian is pull_jacobian:
+        matrix = matrix.at[2, 2].set(-3.0 * u[2] ** 2)
+    return matrix
+
+
+def split_run(alg, tspan, *, dt=None, outputs=None, operators=None, u0=U, **options):
+    """Return the result of a leaf over the two operators, at fixed steps if `dt` is given."""
+    operators = operators or (push_operator(), pull_operator())
+    problem = Problem(
+        name="three",
+        layout=StateLayout.of({"x": (), "y": (), "z": ()}),
+        u0=np.array(u0),
+        param_names=(),
+        p=np.zeros(0),
+        tspan=tspan,
+        operators={operator.name: operator for operator in operators},
+    )
+    names = [operator.name for operator in operators]
+    options = {"control": Control(abstol=1e-9, reltol=1e-9), **options}
+    node = leaf("root", *names, alg=alg, dt=dt, linsolve=LinsolveSpec(kind="dense_lu"), **options)
+    step = MacroStep(dt=None if dt is None else tspan[1] - tspan[0])
+    # The tape has no place for the clips of a leaf.
+    history = node.domain.on_violation != "clip"
+    return run(spec_of(problem, node, tspan, None, outputs, step=step, history=history))
+
+
+def leaf_steps(result):
+    records = [record for record in result.tape.records if isinstance(record, LeafRecord)]
+    return [step for record in records for step in record.steps]
+
+
+@pytest.mark.parametrize("alg", SDIRK)
+def test_fixed_steps_of_a_leaf(alg):
+    result = split_run(alg, (0.0, 0.5), dt=0.125)
+    u, rhs = U, 0
+    for i in range(4):
+        step = plain_sdirk_step(
+            tableau(alg), plain(both), both_jacobian, u, 0.125 * i, 0.125, (ABSTOL, RELTOL)
+        )
+        u, rhs = step.u, rhs + step.rhs
+    assert result.succeeded
+    np.testing.assert_allclose(result.states[-1], u, rtol=4e-12)
+    assert (result.accepted, result.rejected) == (4, 0)
+    assert (result.rhs_calls, result.jacobians, result.factorizations) == (rhs, 4, 4)
+
+
+@pytest.mark.parametrize("linearized", [False, True])
+@pytest.mark.parametrize(
+    ("alg", "options"),
+    [
+        ("Theta", {"theta": 0.5}),
+        ("Theta", {"theta": 0.0}),
+        ("BackwardEuler", {}),
+        ("IMEXEuler", {"imex": ImexPartition(("push",), ("pull",))}),
+        ("IMEXEuler", {"imex": ImexPartition((), ("pull", "push"))}),
+    ],
+    ids=["Theta", "explicit Theta", "BackwardEuler", "split IMEXEuler", "whole IMEXEuler"],
+)
+def test_fixed_steps_of_the_methods_with_one_stage(alg, options, linearized):
+    h, theta = 0.125, options.get("theta", 1.0)
+    split = "imex" in options and bool(options["imex"].explicit)
+    implicit_solve = "linearized" if linearized else "converged"
+    result = split_run(alg, (0.0, 0.5), dt=h, implicit_solve=implicit_solve, **options)
+    jacobian = pull_jacobian if split else both_jacobian
+    implicit = pull if split else both
+
+    def explicit(u, t):
+        return h * push(np, u, t) if split else (h * (1.0 - theta)) * both(np, u, t)
+
+    u, rhs = U, 0
+    for t in h * np.arange(4):
+        if theta == 0.0:
+            u, rhs = u + h * both(np, u, t), rhs + 1
+        elif linearized:
+            matrix = np.eye(3) - h * theta * jacobian(u, t)
+            u, rhs = u + np.linalg.solve(matrix, h * both(np, u, t)), rhs + 1 + split
+        else:
+            step = plain_one_stage(
+                explicit if split or theta != 1.0 else None, plain(implicit), jacobian,
+                u, t, h, (ABSTOL, RELTOL), gamma=theta,
+            )  # fmt: skip
+            u, rhs = step.u, rhs + step.rhs
+    assert result.succeeded
+    np.testing.assert_allclose(result.states[-1], u, rtol=4e-12)
+    solves = 4 if theta else 0
+    assert (result.rhs_calls, result.jacobians, result.factorizations) == (rhs, solves, solves)
+
+
+def plain_leaf(
+    alg, stops, f=both, jacobian=both_jacobian, *, u0=U, abstol=1e-9, reltol=1e-9, **options
+):
+    """Return the plain integration of a leaf that chooses its own steps."""
+    tolerances = (np.full(3, abstol), reltol)
+
+    def step(u, t, h, previous):
+        return plain_sdirk_step(
+            tableau(alg), plain(f), jacobian, u, t, h, tolerances, True, previous
+        )
+
+    return plain_adaptive(
+        alg, plain(f), np.array(u0), 0.0, list(stops), implicit=step, abstol=abstol, reltol=reltol,
+        **options,
+    )  # fmt: skip
+
+
+def assert_follows(result, expected):
+    assert result.succeeded
+    assert min(abs(error - 1.0) for error in expected.errors if error != 1.0) > 1e-6
+    assert (result.accepted, result.rejected) == (len(expected.steps), expected.rejected)
+    assert result.rhs_calls == expected.rhs
+    attempts = result.accepted + result.rejected
+    assert (result.jacobians, result.factorizations) == (attempts, attempts)
+    if result.tape is not None:
+        steps = [step[:2] for step in expected.steps]
+        np.testing.assert_allclose(leaf_steps(result), steps, rtol=1e-8)
+    np.testing.assert_allclose(result.states[-1], expected.states[-1], rtol=1e-9)
+
+
+@pytest.mark.parametrize("alg", SDIRK)
+def test_a_leaf_that_chooses_its_own_steps(alg):
+    reltol = 1e-4
+    control = Control(abstol=1e-9, reltol=reltol, dt0=0.3)
+    stops = [0.25, 1.0]
+    result = split_run(alg, (0.0, 1.0), outputs=stops, control=control)
+    expected = plain_leaf(alg, stops, reltol=reltol, dt0=0.3)
+    assert expected.rejected > 0
+    assert_follows(result, expected)
+
+
+def test_the_first_step_of_backward_euler_is_accepted_whatever_its_error():
+    control = Control(abstol=1e-9, reltol=1e-3, dt0=0.4)
+    result = split_run("BackwardEuler", (0.0, 1.0), control=control)
+    expected = plain_leaf("BackwardEuler", [1.0], reltol=1e-3, dt0=0.4)
+    assert expected.errors[0] == 1.0
+    assert expected.steps[0] == (0.0, 0.4, 0)
+    assert expected.rejected > 0
+    assert_follows(result, expected)
+
+
+def falling(xp, u, t):
+    return xp.stack([0.0 * t - 1.0, -2.0 * u[1] + u[0], 0.5 * u[1] - u[2]])
+
+
+FALLING = np.array([[0.0, 0.0, 0.0], [1.0, -2.0, 0.0], [0.0, 0.5, -1.0]])
+
+
+def test_backward_euler_remembers_the_last_step_after_its_state_was_clipped():
+    """The estimate then uses the clipped state as the start of the step (spec/methods.md §5.5)."""
+    operator = operator_of("falling", falling, lambda u, t: jnp.asarray(FALLING))
+    start = [0.3, 0.2, 0.1]
+    result = split_run(
+        "BackwardEuler", (0.0, 1.0), operators=(operator,), u0=start,
+        control=Control(abstol=0.02, reltol=1e-2, dt0=0.05),
+        domain=Domain(nonnegative="all", on_violation="clip"),
+    )  # fmt: skip
+    expected = plain_leaf(
+        "BackwardEuler", [1.0], falling, lambda u, t: FALLING, u0=start, abstol=0.02, reltol=1e-2,
+        dt0=0.05, clip=True, nonnegative=True,
+    )  # fmt: skip
+    assert sum(state[0] == 0.0 for state in expected.states) > 2
+    assert expected.errors.count(1.0) == 1
+    assert_follows(result, expected)
+
+
+def steep(xp, u, t):
+    return xp.stack([-200.0 * t * u[0], -u[1], u[0] - u[2]])
+
+
+def steep_jacobian(xp, u, t):
+    zero = 0.0 * t
+    one = zero + 1.0
+    rows = [[-200.0 * t, zero, zero], [zero, -one, zero], [one, zero, -one]]
+    return xp.stack([xp.stack(row) for row in rows])
+
+
+def test_a_stage_that_does_not_converge_halves_the_step():
+    """The Jacobian is zero at the start, and the first stages lie where it is not."""
+    operator = operator_of("steep", steep, lambda u, t: steep_jacobian(jnp, u, t))
+    control = Control(abstol=1e-9, reltol=1e-4, dt0=0.5)
+    result = split_run("TRBDF2", (0.0, 0.5), operators=(operator,), control=control)
+
+    def jacobian(u, t):
+        return steep_jacobian(np, u, t)
+
+    first = plain_sdirk_step(
+        tableau("TRBDF2"), plain(steep), jacobian, U, 0.0, 0.5, (ABSTOL, 1e-4), adaptive=True
+    )
+    assert first.failure == "newton"
+    assert_follows(result, plain_leaf("TRBDF2", [0.5], steep, jacobian, reltol=1e-4, dt0=0.5))
+
+
+RATE = 8.0
+
+
+def growing(xp, u, t):
+    return RATE * u
+
+
+def growing_run(alg, **options):
+    operator = operator_of("growing", growing, lambda u, t: RATE * jnp.eye(3))
+    return split_run(alg, (0.0, 1.0), operators=(operator,), **options)
+
+
+@pytest.mark.parametrize("alg", ["BackwardEuler", "Kvaerno3"])
+def test_a_singular_matrix_rejects_a_step(alg):
+    h = 1.0 / (RATE * tableau(alg).A[-1][-1])
+    control = Control(abstol=1e-9, reltol=1e-3, dt0=h, dtmax=h)
+    result = growing_run(alg, control=control)
+    expected = plain_leaf(
+        alg, [1.0], growing, lambda u, t: RATE * np.eye(3), reltol=1e-3, dt0=h, dtmax=h
+    )
+    assert expected.steps[0][2] > 0
+    assert_follows(result, expected)
+
+
+def test_failures_at_a_fixed_step_end_the_run():
+    singular = growing_run("BackwardEuler", dt=0.125)
+    assert singular.retcode == ReturnCode.Unstable.name
+    assert singular.accepted == 0
+    operator = operator_of("growing", growing, lambda u, t: 0.0 * jnp.eye(3))
+    diverging = split_run("BackwardEuler", (0.0, 1.0), dt=0.5, operators=(operator,))
+    assert diverging.retcode == ReturnCode.ConvergenceFailure.name
+    assert diverging.accepted == 0
+
+
+def test_a_program_does_not_grow_with_the_steps():
+    """The number of traces of the right-hand side is that of the stages alone."""
+
+    def traces(steps):
+        operator = pull_operator()
+        split_run("Kvaerno4", (0.0, 1.0), dt=1.0 / steps, operators=(operator,))
+        return operator.traces
+
+    assert traces(2) == traces(16)

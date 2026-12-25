@@ -153,11 +153,13 @@ class PlainRun:
 
 def plain_adaptive(
     alg, f, u, t0, stops, *, controller="PI", abstol=1e-6, reltol=1e-3, dt0=None, dtmax=None,
-    clip=False, nonnegative=False, jac=None, ft=None,
+    clip=False, nonnegative=False, jac=None, ft=None, implicit=None,
 ):  # fmt: skip
     """Integrate from `t0` to the last of `stops`, landing on each, with `dtmin` 0.
 
-    A Rosenbrock method reads the derivatives `jac(u, t)` and `ft(u, t)`.
+    A Rosenbrock method reads the derivatives `jac(u, t)` and `ft(u, t)`. An implicit method
+    is given as its step `implicit(u, t, h, previous)`, which returns a `PlainStep`. There
+    `previous` is the state and the time at the start of the step before.
     """
     tab = tableau(alg)
     abstol = np.broadcast_to(abstol, u.shape)
@@ -174,7 +176,7 @@ def plain_adaptive(
     else:
         size = bounded(t0, dt0)
     t, previous_accepted, first, rejected = t0, False, None, 0
-    pending = list(stops)
+    pending, previous = list(stops), None
     while pending:
         size = bounded(t, size)
         distance = pending[0] - t
@@ -192,6 +194,14 @@ def plain_adaptive(
             new, error, last = step.u, step.error, step.last_f
             run.rhs += tab.stages - sum(tab.repeated_stages)
             run.rhs += tab.first_same_as_last - (first is not None)
+        elif implicit is not None:
+            step, last = implicit(u, t, h, previous), None
+            run.rhs += step.rhs
+            if step.failure:
+                size = control.reject(2.0, h) if step.failure == "singular" else h / 2
+                previous_accepted, rejected = False, rejected + 1
+                continue
+            new, error = step.u, step.error
         else:
             new, error, k = plain_step(tab, f, u, t, h)
             run.rhs += tab.stages - (first is not None)
@@ -205,6 +215,8 @@ def plain_adaptive(
             error = tab.residual_control.scale * max(
                 plain_norm(r, u, new, abstol, reltol) for r in errors
             )
+        elif error is None:
+            error = 1.0  # the first step of BackwardEuler
         else:
             error = plain_norm(error, u, new, abstol, reltol)
         run.errors.append(error)
@@ -222,7 +234,7 @@ def plain_adaptive(
             rejected += 1
             continue
         run.steps.append((t, h, rejected))
-        rejected = 0
+        rejected, previous = 0, (u, t)
         t = pending[0] if lands else t + h
         if lands:
             pending.pop(0)

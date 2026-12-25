@@ -16,7 +16,7 @@ import numpy as np
 from .errors import ConfigError, UnsupportedError
 from .operators.interface import Forcing
 from .problem import RunSpec
-from .program.carry import ForcingEpochs, SegmentInputs, StepTable
+from .program.carry import COUNTED_BY_HOST, ForcingEpochs, SegmentInputs, StepTable
 from .program.context import BuildContext
 from .schedule import (
     EveryNode,
@@ -460,6 +460,8 @@ def _padded(rows: np.ndarray, length: int, value: float, dtype: Any = np.float64
 def fixed_step_rhs_calls(clock: RunClock, context: BuildContext, macro_count: int) -> int:
     """Return the right-hand-side calls that the first `macro_count` macro steps count.
 
+    The leaves of the families in `COUNTED_BY_HOST` are counted, and no others.
+
     The count is what a host runtime reports. A first stage that may reuse the previous
     step's last evaluation is not counted (spec/methods.md §3.3), although the program
     evaluates it again.
@@ -470,8 +472,8 @@ def fixed_step_rhs_calls(clock: RunClock, context: BuildContext, macro_count: in
     for leaf in clock.leaves:
         node = nodes[leaf.node]
         tab = tableau(node.alg)
-        if tab.family not in ("explicit_rk", "rosenbrock"):
-            raise UnsupportedError(f"counting the evaluations of alg {node.alg!r}", node.id)
+        if tab.family not in COUNTED_BY_HOST:
+            continue
         _, steps = leaf.within(0, macro_count)
         computed, h = leaf.computed[steps], leaf.h[steps]
         total = (tab.stages - sum(tab.repeated_stages)) * np.count_nonzero(computed)
@@ -497,7 +499,8 @@ def fixed_step_factorizations(clock: RunClock, context: BuildContext, macro_coun
     """Return the matrices factored in the first `macro_count` macro steps.
 
     A Rosenbrock method factors one in each step it computes, from a Jacobian formed for it,
-    so this is the number of Jacobians too. An explicit method factors none.
+    so this is the number of Jacobians too. An explicit method factors none, and the program
+    counts those of the implicit methods.
     """
     algs = {
         node.id: node.alg for node in walk(context.config.schedule) if isinstance(node, StepOptions)
