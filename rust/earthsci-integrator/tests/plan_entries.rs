@@ -27,6 +27,7 @@ fn files(dir: &Path) -> BTreeMap<String, Vec<u8>> {
 }
 
 /// Every stored plan directory under `dir`.
+#[cfg(feature = "esio")]
 fn stored(dir: &Path, out: &mut Vec<PathBuf>) {
     for f in std::fs::read_dir(dir).unwrap() {
         let f = f.unwrap().path();
@@ -97,8 +98,8 @@ fn an_entry_it_does_not_know_is_refused_by_name() {
     assert!(message.contains("9.0.0"), "{message}");
 }
 
-/// Every stored plan loads, but the five whose data files the repository
-/// does not have: those are refused at their data, after their entries.
+/// Four plans lack local files and one starts before its data. All five
+/// must reach data loading after their entries are checked.
 #[test]
 #[cfg(feature = "esio")]
 fn stored_plans_load() {
@@ -107,7 +108,20 @@ fn stored_plans_load() {
 
     let mut dirs = Vec::new();
     stored(&repo("tests/conformance"), &mut dirs);
-    let mut without_data = Vec::new();
+    let missing = "(os error 2)";
+    let mut expected = BTreeMap::from([
+        ("argument_bands/faces.golden", ("fluxes.nc", missing)),
+        ("argument_bands/nofaces.golden", ("fluxes.nc", missing)),
+        (
+            "argument_behind_observed/reach.golden",
+            ("faces.nc", missing),
+        ),
+        ("forced_column/named.golden", ("surface.nc", missing)),
+        (
+            "kept_observeds/derivatives.golden",
+            ("provider Met.T", "esm_window_uncovered"),
+        ),
+    ]);
     for dir in &dirs {
         let plan: Value =
             serde_json::from_slice(&std::fs::read(dir.join("plan.json")).unwrap()).unwrap();
@@ -121,30 +135,23 @@ fn stored_plans_load() {
         };
         if let Err(e) = load_plan_with::<f64>(dir, &data) {
             let e = e.to_string();
+            let name = dir
+                .strip_prefix(repo("tests/conformance/plans/fixtures"))
+                .unwrap_or(dir)
+                .to_string_lossy()
+                .replace('\\', "/");
+            let Some((source, diagnostic)) = expected.remove(name.as_str()) else {
+                panic!("{name}: {e}");
+            };
             assert!(
-                plan.get("forcing").is_some() && !e.contains("plan_entry_unknown"),
-                "{}: {e}",
-                dir.display()
+                plan.get("forcing").is_some()
+                    && !e.contains("plan_entry_unknown")
+                    && e.contains("the data:")
+                    && e.contains(source)
+                    && e.contains(diagnostic),
+                "{name}: {e}"
             );
-            eprintln!("{}: {e}", dir.display());
-            let name = dir.strip_prefix(repo("tests/conformance/plans/fixtures"));
-            without_data.push(name.unwrap().to_string_lossy().replace('\\', "/"));
         }
     }
-    eprintln!(
-        "{} of {} stored plans loaded",
-        dirs.len() - without_data.len(),
-        dirs.len()
-    );
-    without_data.sort_unstable();
-    assert_eq!(
-        without_data,
-        [
-            "argument_bands/faces.golden",
-            "argument_bands/nofaces.golden",
-            "argument_behind_observed/reach.golden",
-            "forced_column/named.golden",
-            "kept_observeds/derivatives.golden",
-        ]
-    );
+    assert!(expected.is_empty(), "unexpectedly loaded: {expected:?}");
 }
