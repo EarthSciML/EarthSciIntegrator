@@ -20,6 +20,7 @@ from earthsci_integrator.schedule import (
     EveryNode,
     IncrementBinding,
     MapNode,
+    MaximumLimit,
     Newton,
     NonlinearMethod,
     SequenceNode,
@@ -302,7 +303,12 @@ def test_compile_size_decides_how_often_a_strang_node_traces_a_child(monkeypatch
 @pytest.mark.parametrize(
     ("node", "construct"),
     [
-        (SubcycleNode(id="node", child=leaf("x", "quadratic"), n=2), "subcycle"),
+        (
+            SubcycleNode(
+                id="node", child=leaf("x", "quadratic", dt=None), limits=(MaximumLimit(0.1),)
+            ),
+            "subcycle",
+        ),
         (EveryNode(id="node", child=leaf("x", "quadratic"), period=2.0), "every"),
         (
             SolveNode(

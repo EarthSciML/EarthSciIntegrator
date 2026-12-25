@@ -19,7 +19,6 @@ from .context import BuildContext
 
 _NOT_IMPLEMENTED = {
     CoupledNode: "coupled",
-    SubcycleNode: "subcycle",
     EveryNode: "every",
     SolveNode: "solve",
 }
@@ -42,6 +41,8 @@ def build_node(node: ScheduleNode, context: BuildContext) -> NodeFunction:
             return composite.build_sequence(node, context)
         case StrangNode():
             return composite.build_strang(node, context)
+        case SubcycleNode():
+            return composite.build_subcycle(node, context)
         case MapNode():
             return composite.build_map(node, context)
         case SplitExplicitNode():

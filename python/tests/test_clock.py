@@ -301,7 +301,7 @@ def check_segment(clock, inputs, first, count):
     np.testing.assert_array_equal(inputs.macro_t0[:count], bounds[first : first + count])
     np.testing.assert_array_equal(inputs.macro_t1[:count], bounds[first + 1 : first + count + 1])
     np.testing.assert_array_equal(inputs.fires[:count], clock.fires[first : first + count])
-    for leaf_steps, table in zip(clock.leaves, inputs.tables, strict=True):
+    for leaf_steps, table in zip((*clock.leaves, *clock.subcycles), inputs.tables, strict=True):
         mine = (leaf_steps.macro >= first) & (leaf_steps.macro < first + count)
         calls, rows = int(mine.sum()), int(leaf_steps.steps[mine].sum())
         np.testing.assert_array_equal(table.steps[:calls], leaf_steps.steps[mine])

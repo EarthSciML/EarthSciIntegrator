@@ -851,7 +851,9 @@ ROSENBROCK = {"leaf": "a", "alg": "Rodas4", "dt": 1}
 
 NOT_IMPLEMENTED = [
     ("the coupled node", CoupledNode(id="n", operators=("a",), alg="Rodas4")),
-    ("the subcycle node", SubcycleNode(id="n", child=parse_node(LEAF), n=2)),
+    ("a subcycle with limits", parse_node({"subcycle": LEAF, "limits": [{"max": 1}]})),
+    ("a subcycle with tolerance", parse_node({"subcycle": LEAF, "tolerance": {}})),
+    ("a subcycle with group", replace(parse_node({"subcycle": LEAF, "n": 2}), group=("i",))),
     ("the every node", EveryNode(id="n", child=parse_node(LEAF), period=1.0)),
     ("the solve node", method_of(NEWTON)),
     ("jacobian 'fd'", parse_node({**ROSENBROCK, "jacobian": "fd"})),
@@ -932,22 +934,13 @@ def test_the_table_agrees_with_run_on_the_settings(construct, settings):
     assert (error.value.construct, error.value.node) == (construct, None)
     with pytest.raises(UnsupportedError) as error:
         run(replace(spec, config=config))
-    # Without a macro step known beforehand, `run` names the first leaf it cannot time.
-    first = "a leaf whose interval depends on the state" if "step" in settings else construct
-    assert error.value.construct == first
+    assert (error.value.construct, error.value.node) == (construct, None)
     # A node comes before the settings, and the first node before the second.
     schedule = {
         "sequence": [LEAF, {"id": "n", "leaf": "a", "alg": "TRBDF2", "jacobian": "fd"}, SOLVE]
     }
     with pytest.raises(UnsupportedError, match=r"jacobian 'fd'.*'n'"):
         require_supported(replace(config, schedule=parse_node(schedule)))
-
-
-def supported(raw):
-    """Whether a conformance case has no substeps."""
-    if "sequence" in raw or "strang" in raw:
-        return all(supported(child) for child in raw.get("sequence", raw.get("strang")))
-    return "map" in raw or "leaf" in raw
 
 
 @pytest.mark.parametrize("name", CASES)
@@ -958,18 +951,11 @@ def test_the_conformance_cases_of_hand_written_problems(name):
         schedule=parse_node(raw["schedule"]),
         step=MacroStep(dt=float(raw["step"]["dt"])),
     )
-    if supported(raw["schedule"]):
-        require_supported(config)
-        return
-    first = next(node for node in walk(config.schedule) if isinstance(node, SubcycleNode))
-    with pytest.raises(UnsupportedError) as error:
-        require_supported(config)
-    assert (error.value.construct, error.value.node) == ("the subcycle node", first.id)
+    require_supported(config)
 
 
 def test_the_supported_cases_are_all_here():
-    names = [name for name, case in CASES.items() if supported(case["run_config"]["schedule"])]
     # On the decay problem 22 methods and five gradients, on the oscillator five nonstiff and
     # five stiff runs, five of Robertson's problem, three of the photostationary cells, four
-    # split runs of advection and reaction, and one map.
-    assert len(names) == 50
+    # split runs of advection and reaction, one with substeps, and one map.
+    assert len(CASES) == 51

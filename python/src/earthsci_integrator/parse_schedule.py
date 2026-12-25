@@ -24,6 +24,8 @@ from .errors import ConfigError, UnsupportedError
 from .numerics import require_64_bit
 from .operators.interface import Operator
 from .problem import Problem, RunOptions, RunSpec, StateLayout
+from .program.integrands import UNSUPPORTED as UNSUPPORTED_INTEGRALS
+from .program.integrands import integrates
 from .program.linearization import automatic_linsolve
 from .program.split_rules import check_lists, check_operators
 from .schedule import (
@@ -942,7 +944,9 @@ _NOT_SUPPORTED: tuple[
 ] = (
     # What it is about, its name in an error (`{0}` is the node), and whether it is there.
     (CoupledNode, "the coupled node", lambda node, _: True),
-    (SubcycleNode, "the subcycle node", lambda node, _: True),
+    (SubcycleNode, "a subcycle with limits", lambda node, _: bool(node.limits)),
+    (SubcycleNode, "a subcycle with tolerance", lambda node, _: node.tolerance is not None),
+    (SubcycleNode, "a subcycle with group", lambda node, _: bool(node.group)),
     (EveryNode, "the every node", lambda node, _: True),
     (SolveNode, "the solve node", lambda node, _: True),
     (
@@ -983,6 +987,14 @@ _NOT_SUPPORTED: tuple[
         ),
     ),
     ((LeafNode, SplitExplicitNode), "a precision other than f64", _low_precision),
+    *(
+        (
+            RunConfig,
+            construct,
+            lambda config, _, present=present: integrates(config) and present(config),
+        )
+        for construct, present in UNSUPPORTED_INTEGRALS
+    ),
     (RunConfig, "step.limits", lambda config, _: bool(config.step.limits)),
     (RunConfig, "restart files", lambda config, _: config.restart is not None),
     (RunConfig, "output streams", lambda config, _: bool(config.output and config.output.sinks)),
