@@ -126,7 +126,8 @@ def sdirk_step(
 
     The unknown of stage i is z_i = h K_i. An implicit stage starts from the unknown of the
     stage before it, and the first one from zero. `previous` is needed for the error
-    estimate of BackwardEuler only, which is zero when there is no previous step.
+    estimate of BackwardEuler only. Without a previous step there is nothing to estimate from,
+    and the error is zero where the new state is finite.
     """
     if tab.form != "sdirk" or tab.A is None or tab.b is None or tab.c is None:
         raise UnsupportedError(f"alg {tab.name!r} as a singly diagonally implicit method")
@@ -163,7 +164,8 @@ def _divided_difference(
     across = (t + h) - previous.t
     # Without a previous step this can divide by zero, and the result is not used.
     change = (new - u) / (h * across) - (u - previous.u) / ((t - previous.t) * across)
-    return jnp.where(previous.known, constant * (h * h) * jnp.abs(change), 0.0)
+    unknown = jnp.where(jnp.isfinite(new), 0.0, jnp.nan)
+    return jnp.where(previous.known, constant * (h * h) * jnp.abs(change), unknown)
 
 
 # One implicit stage after an explicit part
