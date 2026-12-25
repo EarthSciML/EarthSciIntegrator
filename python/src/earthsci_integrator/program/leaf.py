@@ -1,8 +1,9 @@
 """The invocation of a leaf: its states, its steps and their records.
 
-A leaf takes its steps from a table the host made, or chooses them from an error estimate. In
-a replay, the table holds the steps that the leaf chose in the recorded run.
-Both kinds share the gathering of the leaf's states and its right-hand side.
+A leaf takes its steps from a table the host made, computes them from its `dt` where its
+interval depends on the state, or chooses them from an error estimate. In a replay, the table
+holds the steps of the recorded run. All kinds share the gathering of the leaf's states and its
+right-hand side.
 """
 
 from collections.abc import Mapping
@@ -36,20 +37,19 @@ from ..tableau import tableau
 from ..time_arithmetic import clamp_step, eps, stop_rule
 from .bindings import ParameterBinding, as_index, bind_parameters
 from .carry import (
-    COUNTED_BY_HOST,
     Carry,
     Interval,
     LeafCarry,
     Local,
     NodeFunction,
     SegmentInputs,
-    StepTable,
 )
 from .context import BuildContext
 from .integrands import Integrand
 from .method import Carried, Equations, StepMethod, StepResult, step_method
-from .records import Records, StepRecords, append_clip, append_step, write_sample
+from .records import STEPS, Records, StepRecords, append_clip, append_step, write_sample
 from .status import ReturnCode, Status, first_document_fault, first_fault
+from .step_counts import FixedStepCalls, counted_by_host
 from .step_start import StepStart, Tendencies
 
 _MOST_ATTEMPTS = 1_000_000
@@ -70,10 +70,10 @@ def build_leaf(node: LeafNode, context: BuildContext) -> NodeFunction:
     system = _System.of(node, context)
     if node.id in context.adaptive_numbers:
         return _with_chosen_steps(node, context, system)
-    return _with_table_steps(node, context, system)
+    return _with_given_steps(node, context, system)
 
 
-# What the two kinds share
+# What all of them share
 
 
 @dataclass(frozen=True, eq=False)
@@ -188,18 +188,34 @@ def _step_if(
     return lax.cond(taken, step, stay)
 
 
-# Steps from a table
+# Steps of a given size
+
+
+class _Row(NamedTuple):
+    """A step that a leaf is to take, from its table or from its `dt`."""
+
+    t: jax.Array
+    h: jax.Array
+    end: jax.Array
+    """f64: the time after it, if the program computes the steps."""
+    taken: jax.Array
+    """bool: false for a stop step that the leaf accepts without computing it."""
 
 
 class _Progress(NamedTuple):
-    """What the loop over an invocation's rows carries."""
+    """What the loop over an invocation's steps carries."""
 
     done: jax.Array
     """int32: the steps taken."""
+    t: jax.Array
+    """f64: where the next one starts, if the program computes the steps."""
     u: jax.Array
     """The leaf's states."""
     carried: Carried
     held: Tendencies
+    reusable: jax.Array
+    """f64: the size of the step before, if its last evaluation is one of the next step's, or
+    else NaN."""
     work: Work
     integral: jax.Array
     """f64: that of the functional over the steps taken."""
@@ -207,14 +223,16 @@ class _Progress(NamedTuple):
     status: Status
 
 
-def _with_table_steps(node: LeafNode, context: BuildContext, system: _System) -> NodeFunction:
-    """Return the function of a leaf in `context.table_numbers`.
+def _with_given_steps(node: LeafNode, context: BuildContext, system: _System) -> NodeFunction:
+    """Return the function of a leaf that chooses no steps.
 
-    It takes its steps from its table and advances its cursors, stores the samples the
-    table asks for, and reports a state that is not finite, or a matrix that cannot
-    be factored, as `ReturnCode.Unstable`, a stage that did not converge as
-    `ReturnCode.ConvergenceFailure` and a state outside the domain as
-    `ReturnCode.DomainViolation`.
+    A leaf in `context.table_numbers` takes its steps from its table, advances its cursors
+    and stores the samples the table asks for. Any other computes them from its `dt` and
+    records them.
+
+    It reports a state that is not finite, or a matrix that cannot be factored, as
+    `ReturnCode.Unstable`, a stage that did not converge as `ReturnCode.ConvergenceFailure`
+    and a state outside the domain as `ReturnCode.DomainViolation`.
 
     In a replay of a leaf that chose its steps, the method makes its error estimate as it did
     then, and passes the same values from step to step, so that both programs do the same
@@ -222,30 +240,60 @@ def _with_table_steps(node: LeafNode, context: BuildContext, system: _System) ->
     """
     tolerances = tolerances_of(node, system.positions, context)
     method = step_method(node, context, system.positions, tolerances)
-    counted_here = node.is_adaptive or tableau(node.alg).family not in COUNTED_BY_HOST
-    table_number = context.table_numbers[node.id]
+    table_number = context.table_numbers.get(node.id)
+    leaf_number = context.leaf_numbers[node.id]
     node_number = context.node_numbers[node.id]
+    calls = None if counted_by_host(node, context) else FixedStepCalls.of(node, context)
     # An invocation that was recorded kept to its limit, which counts rejected attempts too.
     max_steps = None if node.is_adaptive else node.control.maxiters
+    if table_number is None and max_steps is None:
+        max_steps = _MOST_ATTEMPTS
     bounded = _mask_of(node.domain.nonnegative, system.positions, context)
 
     def advance(
         carry: Carry, local: Local, interval: Interval, inputs: SegmentInputs
     ) -> tuple[Carry, Local]:
         equations = system.equations(carry, local, interval, inputs)
-        table = inputs.tables[table_number]
-        invocation, first_row = carry.cursors[table_number]
-        steps = table.steps[invocation]
-        allowed = steps if max_steps is None else jnp.minimum(steps, max_steps)
+        size = jnp.float64(node.dt) if isinstance(node.dt, int | float) else interval.dt
+        table = steps = None
+        first_row = jnp.int32(0)
+        if table_number is not None:
+            table = inputs.tables[table_number]
+            invocation, first_row = carry.cursors[table_number]
+            steps = table.steps[invocation]
+
+        def remain(progress: _Progress) -> jax.Array:
+            if steps is None:
+                return progress.t < interval.t1
+            return progress.done < steps
 
         def keep_going(progress: _Progress) -> jax.Array:
-            return (progress.done < allowed) & (progress.status.code == ReturnCode.Success)
+            more = remain(progress) & (progress.status.code == ReturnCode.Success)
+            return more if max_steps is None else more & (progress.done < max_steps)
+
+        def upcoming(progress: _Progress) -> _Row:
+            if table is not None:
+                row = first_row + progress.done
+                h = table.h[row]
+                # A stop step too short to compute has no size in the table.
+                return _Row(table.t[row], h, progress.t, h != 0.0)
+            t = progress.t
+            h, lands = stop_rule(jnp, t, size, interval.t1)
+            return _Row(t, h, jnp.where(lands, interval.t1, t + h), ~lands | (h >= eps(jnp, t)))
+
+        def clip(row: jax.Array, made: StepResult) -> tuple[jax.Array, jax.Array]:
+            """Return the states that a step clips, as bool, and whether it clips any."""
+            if table is None or table.clip is None:
+                states = bounded & (made.u < 0.0)
+                return states, jnp.any(states)
+            assert table.clipped is not None
+            entry = table.clip[row]
+            states = jnp.unpackbits(table.clipped[entry], count=made.u.size).astype(bool)
+            return states, entry >= 0
 
         def step(progress: _Progress) -> _Progress:
+            t, h, end, taken = upcoming(progress)
             row = first_row + progress.done
-            t, h = table.t[row], table.h[row]
-
-            taken = h != 0.0  # a stop step too short to compute has no size in the table
             made, held = _step_if(
                 taken,
                 method,
@@ -257,11 +305,23 @@ def _with_table_steps(node: LeafNode, context: BuildContext, system: _System) ->
                 progress.carried,
                 progress.held,
             )
-            u, carried = made.u, made.carried
-            if table.clip is not None:
-                u, carried = _clip_as_recorded(table, row, made, method.start(u))
+            u, carried, clipped = made.u, made.carried, jnp.bool_(False)
             # No step is accepted with an estimate that is not finite.
             finite = jnp.all(jnp.isfinite(made.u)) & jnp.all(jnp.isfinite(made.error))
+            records = progress.records
+            if node.domain.clips:
+                states, clipped = clip(row, made)
+                clipped = clipped & taken
+                u = jnp.where(clipped & states, 0.0, u)
+                carried = _select(clipped, _after_clip(made, method.start(u)), carried)
+                if context.clip_bytes:
+                    numbered = row if table is not None else records.fill[STEPS]
+                    records = lax.cond(
+                        clipped,
+                        lambda records: append_clip(records, leaf_number, numbered, states),
+                        lambda records: records,
+                        records,
+                    )
             violation = _any_negative(u, bounded)
             if node.domain.check_stages and made.stages is not None:
                 violation = violation | _any_negative(made.stages, bounded)
@@ -281,23 +341,45 @@ def _with_table_steps(node: LeafNode, context: BuildContext, system: _System) ->
                 status = first_fault(
                     status, taken & violation, code=ReturnCode.DomainViolation, **where
                 )
-            slot = table.sample[row]
-            records = lax.cond(
-                slot >= 0,
-                lambda records: write_sample(records, slot, equations.place(u)),
-                lambda records: records,
-                progress.records,
-            )
+            if table is None:
+                stuck = end <= t
+                status = first_fault(status, stuck, code=ReturnCode.DtLessThanMin, **where)
+                records = append_step(
+                    records,
+                    StepRecords(
+                        leaf=jnp.int32(leaf_number),
+                        invocation=carry.invocations[leaf_number],
+                        t=t,
+                        h=h,
+                        rejected=jnp.int32(0),
+                    ),
+                )
+            else:
+                slot = table.sample[row]
+                records = lax.cond(
+                    slot >= 0,
+                    lambda records: write_sample(records, slot, equations.place(u)),
+                    lambda records: records,
+                    records,
+                )
             if records.kept is not None:
+                assert table_number is not None  # every leaf of a replay has a table
                 kept = records.kept.with_step(table_number, row, made.kept)
                 records = records._replace(kept=kept)
-            work = jax.tree.map(jnp.add, progress.work, made.work)
+            work, reusable = made.work, progress.reusable
+            if calls is not None:
+                saved = ~jnp.isnan(reusable) & (not calls.same_size or reusable == h)
+                counted = jnp.where(taken, calls.each - (calls.reuses & saved), 0)
+                work = work._replace(rhs=counted.astype(jnp.int64))
+                reusable = jnp.where(taken & ~clipped, h, jnp.nan)
             return _Progress(
                 done=progress.done + 1,
+                t=end,
                 u=u,
                 carried=carried,
                 held=held,
-                work=work,
+                reusable=reusable,
+                work=jax.tree.map(jnp.add, progress.work, work),
                 integral=_with_step(progress.integral, made, taken),
                 records=records,
                 status=status,
@@ -306,56 +388,50 @@ def _with_table_steps(node: LeafNode, context: BuildContext, system: _System) ->
         u = carry.u[equations.states]
         start = _Progress(
             done=jnp.int32(0),
+            t=interval.t0,
             u=u,
             carried=method.start(u),
             held=system.start.tendencies(carry.held),
+            reusable=jnp.float64(jnp.nan),
             work=no_work(),
             integral=jnp.float64(0.0),
             records=carry.records,
             status=carry.status,
         )
         end = lax.while_loop(keep_going, step, start)
-        status = end.status
+        status, counts, cursors = end.status, carry.counts, carry.cursors
         if max_steps is not None:
+            reached = end.t if table is None else table.t[first_row + end.done]
             status = first_fault(
                 status,
-                steps > max_steps,
+                remain(end) & (end.done >= max_steps),
                 code=ReturnCode.MaxIters,
                 node=node_number,
                 macro_index=carry.clock.macro_index,
                 macro_t=carry.clock.t,
-                node_t=table.t[first_row + end.done],
+                node_t=reached,
             )
+        if not counted_by_host(node, context):
+            counts = counts.with_work(leaf_number, end.work)
+        invocations = carry.invocations
+        if table_number is None:
+            counts = counts._replace(accepted=counts.accepted.at[leaf_number].add(end.done))
+            invocations = invocations.at[leaf_number].add(1)
+        else:
+            cursors = cursors.at[table_number].add(jnp.stack([jnp.int32(1), end.done]))
         advanced = carry._replace(
             u=equations.place(end.u),
             held=system.start.stored(carry.held, end.held),
             integrals=system.integrals(carry, interval, end.integral),
-            counts=(
-                carry.counts.with_work(context.leaf_numbers[node.id], end.work)
-                if counted_here
-                else carry.counts
-            ),
-            cursors=carry.cursors.at[table_number].add(jnp.stack([jnp.int32(1), steps])),
+            counts=counts,
+            cursors=cursors,
+            invocations=invocations,
             records=end.records,
             status=status,
         )
         return advanced, local
 
     return advance
-
-
-def _clip_as_recorded(
-    table: StepTable, row: jax.Array, made: StepResult, afresh: Carried
-) -> tuple[jax.Array, Carried]:
-    """Return a step's state with what its row says clipped, and what the next step is given."""
-    assert table.clip is not None and table.clipped is not None
-    entry = table.clip[row]
-    clips = entry >= 0
-    states = jnp.unpackbits(table.clipped[entry], count=made.u.size).astype(bool)
-    return (
-        jnp.where(clips & states, 0.0, made.u),
-        _select(clips, _after_clip(made, afresh), made.carried),
-    )
 
 
 # Steps chosen from an error estimate
@@ -578,7 +654,9 @@ def _with_chosen_steps(node: LeafNode, context: BuildContext, system: _System) -
             if states_clipped is not None and context.options.history:
                 records = lax.cond(
                     accepted & clipped,
-                    lambda records: append_clip(records, states_clipped),
+                    lambda records: append_clip(
+                        records, leaf_number, records.fill[STEPS], states_clipped
+                    ),
                     lambda records: records,
                     records,
                 )
@@ -698,13 +776,9 @@ def _refuse_unsupported(node: LeafNode, context: BuildContext) -> None:
         f"dt_scope {scope!r} of a leaf that chooses its own steps": (
             node.is_adaptive and scope != "global"
         ),
-        "a leaf whose interval depends on the state": (
-            not node.is_adaptive and node.id not in context.table_numbers
-        ),
         "domain.check_stages of a method that is not a Rosenbrock method": (
             bool(node.domain.nonnegative) and node.domain.check_stages and family != "rosenbrock"
         ),
-        "clipping to the domain at a fixed step": node.domain.clips and not node.is_adaptive,
         "a precision other than f64": any(
             precision.get(name, PrecisionRoles()) != PrecisionRoles()
             for name in ("default", node.id, *node.evaluated)

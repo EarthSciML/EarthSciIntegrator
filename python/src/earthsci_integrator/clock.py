@@ -16,9 +16,9 @@ import numpy as np
 from .errors import ConfigError, UnsupportedError
 from .operators.interface import Forcing
 from .problem import RunSpec
-from .program.carry import COUNTED_BY_HOST, ForcingEpochs, SegmentInputs, StepTable
+from .program.carry import ForcingEpochs, SegmentInputs, StepTable
 from .program.context import BuildContext
-from .program.step_start import changes_every_step
+from .program.step_counts import FixedStepCalls, counted_by_host
 from .schedule import (
     EveryNode,
     ScheduleNode,
@@ -289,7 +289,7 @@ def build_clock(spec: RunSpec, context: BuildContext) -> RunClock:
     macro = _macro_steps(spec, stops)
     boundary = _boundary_of(stops, macro.bounds)
     inside = stops[boundary < 0]
-    if inside.size > 0 and not (isinstance(root, StepOptions) and not _takes_one_step(root)):
+    if inside.size > 0 and not (isinstance(root, StepOptions) and not root.takes_one_step):
         raise ConfigError(
             f"the stop at {inside[0]} is not on a boundary of the macro steps of step.dt = "
             f"{spec.config.step.dt}, and the schedule is not a single leaf that lands on it"
@@ -371,11 +371,6 @@ def _substeps(node: SubcycleNode, visits: tuple[Visit, ...]) -> LeafSteps:
 def _occurrences(macro: np.ndarray) -> np.ndarray:
     """Return how many invocations come before each one in the same macro step."""
     return np.arange(macro.size) - np.searchsorted(macro, macro)
-
-
-def _takes_one_step(node: StepOptions) -> bool:
-    """Whether every invocation of a leaf is one step (spec/run-config.md §4.2)."""
-    return node.dt in ("step", "accumulated")
 
 
 def _leaf_steps(
@@ -536,39 +531,26 @@ def _padded(rows: np.ndarray, length: int, value: float, dtype: Any = np.float64
 def fixed_step_rhs_calls(clock: RunClock, context: BuildContext, last: int, first: int = 0) -> int:
     """Return the right-hand-side calls that macro steps `first` to `last - 1` count.
 
-    The fixed-step leaves of the families in `COUNTED_BY_HOST` are counted, and no others.
-
-    The count is what a host runtime reports. A first stage that may reuse the previous
-    step's last evaluation is not counted (spec/methods.md §3.3), although the program
-    evaluates it again.
+    Only the leaves that `counted_by_host` names are counted.
     """
-    root = context.config.schedule
-    nodes = {node.id: node for node in walk(root) if isinstance(node, StepOptions)}
-    calls = 0
+    nodes = {n.id: n for n in walk(context.config.schedule) if isinstance(n, StepOptions)}
+    total = 0
     for leaf in clock.leaves:
         node = nodes[leaf.node]
-        tab = tableau(node.alg)
-        if node.is_adaptive or tab.family not in COUNTED_BY_HOST:
+        calls = FixedStepCalls.of(node, context)
+        if calls is None or not counted_by_host(node, context):
             continue
         _, steps = leaf.within(first, last)
         computed, h = leaf.computed[steps], leaf.h[steps]
-        total = (tab.stages - sum(tab.repeated_stages)) * np.count_nonzero(computed)
-        if tab.first_same_as_last:
-            if tab.A is None or tab.A[-1] != tab.b:
-                # The end of the step is no stage, so its evaluation is one more. A leaf
-                # that never takes a second step does without it.
-                if node is root or not _takes_one_step(node):
-                    total += np.count_nonzero(computed)
+        total += calls.each * int(np.count_nonzero(computed))
+        if calls.reuses:
             follows = np.ones(leaf.t.size, bool)
             follows[leaf.first_step[:-1][leaf.steps > 0]] = False
             reused = follows[steps][1:] & computed[1:] & computed[:-1]
-            if "leaf" in node.bind_dt.values():
+            if calls.same_size:
                 reused &= h[1:] == h[:-1]
-            if changes_every_step(node, context):
-                reused[:] = False
-            total -= np.count_nonzero(reused)
-        calls += int(total)
-    return calls
+            total -= int(np.count_nonzero(reused))
+    return total
 
 
 def fixed_step_factorizations(
@@ -580,13 +562,13 @@ def fixed_step_factorizations(
     so this is the number of Jacobians too. An explicit method factors none, and the program
     counts those of the implicit methods.
     """
-    algs = {
-        node.id: node.alg
+    methods = {
+        node.id: tableau(node.alg).family
         for node in walk(context.config.schedule)
-        if isinstance(node, StepOptions) and not node.is_adaptive
+        if isinstance(node, StepOptions) and counted_by_host(node, context)
     }
     return sum(
         int(np.count_nonzero(leaf.computed[leaf.within(first, last)[1]]))
         for leaf in clock.leaves
-        if leaf.node in algs and tableau(algs[leaf.node]).family == "rosenbrock"
+        if methods.get(leaf.node) == "rosenbrock"
     )

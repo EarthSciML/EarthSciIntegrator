@@ -10,15 +10,12 @@ import pytest
 
 from earthsci_integrator.errors import UnsupportedError
 from earthsci_integrator.program.carry import initial_carry, make_interval
-from earthsci_integrator.program.leaf import build_leaf
 from earthsci_integrator.program.records import SAMPLES
 from earthsci_integrator.program.status import ReturnCode
 from earthsci_integrator.schedule import (
     Control,
     Domain,
-    MaximumLimit,
     PrecisionRoles,
-    SubcycleNode,
 )
 from earthsci_integrator.tableau import tableau
 from exact_operators import cell_problem, small_problem
@@ -238,7 +235,6 @@ def test_parameters_bound_to_a_step_size():
     ("options", "construct"),
     [
         ({"alg": "Tsit5", "dt": None, "control": Control(dt_scope="cell")}, "dt_scope 'cell'"),
-        ({"domain": Domain(nonnegative="all", on_violation="clip")}, "clipping"),
         ({"domain": Domain(nonnegative="all", check_stages=True)}, "check_stages"),
     ],
 )
@@ -256,10 +252,3 @@ def test_other_precisions_are_refused():
     with pytest.raises(UnsupportedError, match="f64"):
         compiled(single)
     compiled(context_of(problem, node, precision={"default": PrecisionRoles()}))
-
-
-def test_a_leaf_without_a_table_is_refused():
-    inner = leaf("inner", "quadratic")
-    outer = SubcycleNode(id="limited", child=inner, limits=(MaximumLimit(0.1),))
-    with pytest.raises(UnsupportedError, match="interval depends"):
-        build_leaf(inner, context_of(small_problem(), outer))

@@ -975,15 +975,6 @@ _NOT_SUPPORTED: tuple[
             and tableau(leaf.alg).family != "rosenbrock"
         ),
     ),
-    (
-        LeafNode,
-        "clipping to the domain at a fixed step",
-        lambda leaf, _: (
-            bool(leaf.domain.nonnegative)
-            and leaf.domain.on_violation == "clip"
-            and not leaf.is_adaptive
-        ),
-    ),
     ((LeafNode, SplitExplicitNode), "a precision other than f64", _low_precision),
     *(
         (

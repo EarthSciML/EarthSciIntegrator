@@ -63,6 +63,8 @@ class BuildContext:
     integrand: Integrand | None
     """The functional that the run accumulates over time."""
 
+    replayed: bool = False
+    """Whether every choice of the run is taken from a tape."""
     for_adjoint: bool = False
     """Whether this is a replay that keeps what the adjoint of its steps reads."""
     map_numbers: Mapping[str, int] = field(default_factory=dict)
@@ -125,13 +127,23 @@ class BuildContext:
     @cached_property
     def clip_bytes(self) -> int:
         """The bytes of a row of `ClipRecords.states`: a bit for each state of the largest leaf
-        that clips its states, or 0 for a run that keeps no history."""
+        that clips its states, or 0 for a run that records no clipping."""
         sizes = [
             self.positions(node).size
             for node in walk(self.config.schedule)
             if isinstance(node, StepOptions) and node.domain.clips
         ]
-        return (max(sizes, default=0) + 7) // 8 if self.options.history else 0
+        records = self.options.history and not self.replayed
+        return (max(sizes, default=0) + 7) // 8 if records else 0
+
+    @property
+    def recorded_leaves(self) -> tuple[str, ...]:
+        """The leaves whose steps the program computes, and records for the host."""
+        return tuple(
+            node.id
+            for node in walk(self.config.schedule)
+            if isinstance(node, StepOptions) and node.id not in self.table_numbers
+        )
 
 
 def build_context(
@@ -169,6 +181,7 @@ def build_context(
             if entry.period is not None
         ),
         integrand=Integrand.of(spec.config, spec.problem),
+        replayed=replayed,
         for_adjoint=for_adjoint,
         map_numbers=_number(node.id for node in nodes if for_adjoint and isinstance(node, MapNode)),
     )

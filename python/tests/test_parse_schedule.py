@@ -866,10 +866,6 @@ NOT_IMPLEMENTED = [
         "domain.check_stages of a method that is not a Rosenbrock method",
         parse_node({**LEAF, "domain": {"nonnegative": "all", "check_stages": True}}),
     ),
-    (
-        "clipping to the domain at a fixed step",
-        parse_node({**LEAF, "domain": {"nonnegative": "all", "on_violation": "clip"}}),
-    ),
 ]
 
 

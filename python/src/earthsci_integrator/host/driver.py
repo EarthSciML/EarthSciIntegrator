@@ -251,9 +251,9 @@ class Program:
         # A stop ends every macro step that has samples, so one macro step's are enough.
         samples = np.bincount(clock.output_steps[clock.output_inside], minlength=1).max()
         steps = 0
-        if context.adaptive_numbers:
+        if context.recorded_leaves:
             steps = max(_LEAST_STEP_RECORDS, _STEP_RECORDS_PER_MACRO_STEP * self._most_steps)
-        clips = _CLIP_RECORDS if context.clip_bytes and context.adaptive_numbers else 0
+        clips = _CLIP_RECORDS if context.clip_bytes else 0
         visits = Counter(visit.node.id for visit in schedule_visits(context, clock.macro.bounds)[0])
         self._rows = np.zeros(MASKS + len(context.decisions), int)
         self._rows[[STEPS, RECOVERIES, SAMPLES, CLIPS]] = (
@@ -378,14 +378,16 @@ class Program:
             completed = int(completed)
             made = _drain(carry.records, fill)
             steps, clips = made.steps, made.clips
-            if context.adaptive_numbers:
-                # Numbered from the first of the calls on, not from this one.
-                made = made._replace(
-                    steps=steps._replace(invocation=steps.invocation + invocations[steps.leaf]),
-                    clips=clips._replace(step=clips.step + rows_before),
-                )
-                invocations += np.asarray(carry.invocations)
-                rows_before += steps.t.size
+            # Numbered from the first of the calls on, not from this one.
+            before = np.full(invocations.size, rows_before)
+            for leaf in clock.leaves:
+                before[context.leaf_numbers[leaf.node]] = leaf.within(done, done)[1].start
+            made = made._replace(
+                steps=steps._replace(invocation=steps.invocation + invocations[steps.leaf]),
+                clips=clips._replace(step=clips.step + before[clips.leaf]),
+            )
+            invocations += np.asarray(carry.invocations)
+            rows_before += steps.t.size
             drained.append(made)
             if history:
                 stored = int(np.count_nonzero(self._kept[done + 1 : done + completed + 1]))

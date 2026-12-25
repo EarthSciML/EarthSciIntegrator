@@ -204,11 +204,15 @@ def recorded_clock(clock: RunClock, context: BuildContext, tape: Tape) -> RunClo
                 raise _mismatch(record, "the node is of another kind")
     if (extra := next(records, None)) is not None:
         raise _mismatch(extra, "the run has ended before it")
-    leaves = {
-        node.id: fixed.get(node.id) or _recorded_steps(node, clock, context, of_leaf[node.id])
-        for node in walk(context.config.schedule)
-        if isinstance(node, StepOptions)
-    }
+    leaves: dict[str, LeafSteps] = {}
+    for node in walk(context.config.schedule):
+        if isinstance(node, StepOptions):
+            made = of_leaf[node.id]
+            if (known := fixed.get(node.id)) is None:
+                leaves[node.id] = _recorded_steps(node, clock, context, made)
+            else:
+                clip, clipped = _recorded_clips(node, context, made, known.first_step)
+                leaves[node.id] = replace(known, clip=clip, clipped=clipped)
     # In the order of the replay's tables. A split_explicit node is counted, but has none.
     numbered = (node_id for node_id in context.leaf_numbers if node_id in leaves)
     return replace(clock, leaves=tuple(leaves[node_id] for node_id in numbered))

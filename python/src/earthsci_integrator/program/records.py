@@ -49,8 +49,10 @@ class RecoveryRecords(NamedTuple):
 class ClipRecords(NamedTuple):
     """The accepted steps that clipped their state to the domain, one row each."""
 
+    leaf: jax.Array
+    """int32[C]: `BuildContext.leaf_numbers`."""
     step: jax.Array
-    """int32[C]: the step's row in `StepRecords`."""
+    """int32[C]: the step's row in `StepRecords`, or in the table of a leaf that has one."""
     states: jax.Array
     """uint8[C, bytes]: one bit for each of the leaf's states, set where the step clipped it,
     in the order of `numpy.packbits`."""
@@ -139,7 +141,11 @@ def empty_records(
             iterations=jnp.zeros(recoveries, jnp.int32),
             actions=jnp.zeros(recoveries, jnp.int32),
         ),
-        clips=ClipRecords(jnp.zeros(clips[0], jnp.int32), jnp.zeros(clips, jnp.uint8)),
+        clips=ClipRecords(
+            leaf=jnp.zeros(clips[0], jnp.int32),
+            step=jnp.zeros(clips[0], jnp.int32),
+            states=jnp.zeros(clips, jnp.uint8),
+        ),
         masks=tuple(jnp.zeros(shape, jnp.uint8) for shape in masks),
         checkpoints=checkpoints,
         samples=jnp.zeros((samples, state_size), dtype),
@@ -163,15 +169,16 @@ def append_recovery(records: Records, row: RecoveryRecords) -> Records:
     )
 
 
-def append_clip(records: Records, clipped: jax.Array) -> Records:
-    """Return `records` with the clipped states of the step that is appended next.
+def append_clip(records: Records, leaf: int, step: jax.Array, clipped: jax.Array) -> Records:
+    """Return `records` with the states that a step clipped, as `ClipRecords` names it.
 
     `clipped` is bool, one element for each of the leaf's states.
     """
     states = records.clips.states
     bits = jnp.packbits(clipped)
     row = ClipRecords(
-        step=records.fill[STEPS],
+        leaf=jnp.int32(leaf),
+        step=step,
         states=jnp.zeros(states.shape[1], jnp.uint8).at[: bits.size].set(bits),
     )
     clips = _write_row(records.clips, row, records.fill[CLIPS])

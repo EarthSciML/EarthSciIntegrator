@@ -307,6 +307,11 @@ class StepOptions:
         return self.dt is None
 
     @property
+    def takes_one_step(self) -> bool:
+        """Whether every invocation of the node is one step (§4.2)."""
+        return self.dt in ("step", "accumulated")
+
+    @property
     def evaluated(self) -> tuple[str, ...]:
         """Every operator it evaluates: those it advances and then its frozen ones."""
         return (*self.operators, *(entry.operator for entry in self.frozen))

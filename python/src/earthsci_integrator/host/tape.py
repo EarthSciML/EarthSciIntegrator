@@ -115,7 +115,7 @@ class Recorded(NamedTuple):
     steps: StepRecords
     """In execution order, with `invocation` counting from the first of the macro steps."""
     clips: ClipRecords
-    """With `step` the row in `steps`."""
+    """With `step` the row in `steps`, or in `RunClock.leaves` for a leaf that has a table."""
     masks: tuple[np.ndarray, ...]
     """[invocations, decisions]: indexed as `Records.masks`."""
 
@@ -179,13 +179,19 @@ def _steps_by_leaf(
 ) -> dict[str, _Steps]:
     """Return the steps of each leaf: the clock's, or those the program recorded."""
     steps = {}
+    program, clips = recorded.steps, recorded.clips
+    states = np.unpackbits(clips.states, axis=1)
+
+    def clips_of(node_id: str) -> dict[int, tuple[int, ...]]:
+        own = np.flatnonzero(clips.leaf == context.leaf_numbers[node_id])
+        return {int(clips.step[i]): tuple(np.flatnonzero(states[i]).tolist()) for i in own}
+
     for leaf in clock.leaves:
         calls, _ = leaf.within(first, last)
         rows = leaf.first_step[calls.start : calls.stop + 1]
-        steps[leaf.node] = _Steps(rows, leaf.t, leaf.h, np.zeros(leaf.t.size, int), {})
-    program, clips = recorded.steps, recorded.clips
-    states = np.unpackbits(clips.states, axis=1)
-    for node_id in context.adaptive_numbers:
+        rejected = np.zeros(leaf.t.size, int)
+        steps[leaf.node] = _Steps(rows, leaf.t, leaf.h, rejected, clips_of(leaf.node))
+    for node_id in context.recorded_leaves:
         own = np.flatnonzero(program.leaf == context.leaf_numbers[node_id])
         # Every invocation has a step, so the last record names the last one.
         counts = np.bincount(program.invocation[own])
@@ -194,10 +200,7 @@ def _steps_by_leaf(
             np.asarray(program.t)[own],
             np.asarray(program.h)[own],
             np.asarray(program.rejected)[own],
-            {
-                int(np.searchsorted(own, clips.step[i])): tuple(np.flatnonzero(states[i]).tolist())
-                for i in np.flatnonzero(np.isin(clips.step, own))
-            },
+            {int(np.searchsorted(own, row)): clip for row, clip in clips_of(node_id).items()},
         )
     return steps
 
