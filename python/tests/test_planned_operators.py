@@ -16,7 +16,7 @@ import numpy as np
 import pytest
 
 import made_plans
-from earthsci_integrator import ConfigError, UnsupportedError, load_plan, run
+from earthsci_integrator import ConfigError, UnsupportedError, load_plan, replay, run
 from earthsci_integrator.clock import build_clock, segment_inputs
 from earthsci_integrator.conformance.cases import Case, Plans, Suite, load_cases
 from earthsci_integrator.operators.bands import read_band
@@ -253,6 +253,19 @@ def test_bands_outside_a_state_and_repeated_names():
 
 
 # In a run
+
+
+@needs_compiler
+def test_a_planned_run_is_repeated_from_its_tape():
+    plan = load_plan(FIXTURES / "toy_robertson/rodas4.golden")
+    spec = replace(plan.spec, options=replace(plan.spec.options, history=True))
+    result = run(spec)
+    again = replay(spec, result.tape)
+    assert result.retcode == again.retcode == "Success"
+    assert again.accepted == result.accepted
+    # The same program takes the same steps. The states of the kinetics are at most 1, and
+    # rounding may differ where the controllers' choices no longer enter.
+    np.testing.assert_allclose(again.states, result.states, rtol=0, atol=1e-13)
 
 
 @needs_compiler
