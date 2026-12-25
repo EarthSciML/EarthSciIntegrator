@@ -298,10 +298,10 @@ def test_every_value_is_read_once_and_ahead():
     spec = forced_run(leaf("root", "forced", alg="BS3"), TSPAN, 0.1, read=read)
     clock = build_clock(spec, build_context(spec))
     forcing = DeviceForcing(spec, clock.macro.bounds)
-    made = forcing.of_call(0, 2)  # a call that ends inside the first epoch
+    made = forcing.of_call(0.0, 0.2)  # a call that ends inside the first epoch
     assert np.isinf(made.start)
     assert began.wait(timeout=60)  # the next epoch is read although nothing has asked for it
-    made = forcing.of_call(2, forcing.last_of(2))
+    made = forcing.of_call(0.2, forcing.next_change(0.2))
     assert made.start == HOUR
     forcing.close()
 
@@ -345,7 +345,7 @@ def test_a_change_of_a_single_record_that_cannot_be_read():
 def test_a_value_of_another_shape():
     spec = forced_run(leaf("root", "forced"), TSPAN, 0.1, read=lambda number: np.ones(2))
     with pytest.raises(ForcingReadError, match=r"the shape \(2,\) and not \(2, 3\)"):
-        DeviceForcing(spec, np.array([0.0, 2.6])).of_call(0, 1)
+        DeviceForcing(spec, np.array([0.0, 2.6])).of_call(0.0, 0.1)
     assert run(spec).retcode == "Failure"
 
 
@@ -494,8 +494,8 @@ def test_a_node_that_catches_up_across_a_change():
 
 def test_parts():
     spec = forced_run(leaf("root", "forced", dt=0.25), TSPAN, 1.0, OUTPUTS)
-    clock = build_clock(spec, build_context(spec))
-    parts = cut_into_parts(clock)
+    context = build_context(spec)
+    parts = cut_into_parts(build_clock(spec, context), context)
     np.testing.assert_array_equal(
         parts.clock.macro.bounds, [0.0, 0.5, 0.7, 1.0, 1.5, 1.9, 2.0, 2.5, 2.6]
     )
