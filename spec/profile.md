@@ -1,6 +1,6 @@
 # The run profile
 
-**Status:** draft (D247). Both runtimes implement it.
+**Status:** draft (D247). Both runtimes implement it, except the `segments` section (§3.6, D302), which no runtime writes yet.
 
 A run profile counts and times the work of runs: each schedule node's invocations and wall time, each derived document's evaluations, and the passes, Jacobians, factorizations, steps, rejections, trials and lock-step rounds of the solves, leaves and grouped subcycles. Both runtimes write it in one format with the same names for the same things, so the reports of one plan from the two runtimes can be compared line by line. Profiling changes nothing a run computes.
 
@@ -37,8 +37,9 @@ The report is one JSON object:
 | `solves` | one row per `solve` node and per leaf with a consistent initialization (§3.3) |
 | `subcycles` | one row per `subcycle` with `group` or `tolerance` that ran (§3.4) |
 | `documents` | one row per derived document and place of evaluation that was evaluated (§3.5) |
+| `segments` | from a device stepper only (spec/device.md): one row per device program call (§3.6); absent otherwise |
 
-Times are seconds of wall time (`null` without a clock). Every count is a non-negative integer.
+Times are seconds of wall time (`null` without a clock, and for the nodes and documents inside a device program). Every count is a non-negative integer.
 
 `run.group_samples`, in the Rust runtime when a subcycle's group sampled any, counts the samples taken inside groups (spec/methods.md §18.5): `held_inputs` and `switching_values`, each with `group`, those evaluated at the group's cells, and `domain`, those evaluated over the whole domain, including when the producer has no evaluation at cells.
 
@@ -114,6 +115,16 @@ A **document's name** is its file name in the plan's `derived/` directory withou
 | `in_groups`, `reason` | at `domain`, in the Julia runtime, when some of the evaluations were made inside a subcycle's group: how many, and why the document was not evaluated at the group's cells, each different reason once (spec/methods.md §18.5, D288) |
 
 A lane's evaluation in a lock-step round counts once at `cells` (the lane's own), and the batch's lane-program call counts once at `lanes`.
+
+### 3.6 Segments
+
+A device stepper (spec/device.md §13, D302) times its program calls, not the nodes inside them. `segments` has one row per call, in the order made. A report without the key is unchanged, so `version` stays `1`.
+
+| Field | Meaning |
+|---|---|
+| `run` | the index of the forward run the call belongs to, from 0 |
+| `macro_steps` | the macro steps the call completed |
+| `seconds` | the call's wall time, from its start until its results are ready, compilation not included |
 
 ## 4. The table
 

@@ -4488,7 +4488,7 @@ pub struct SolveSpec<T: Scalar> {
     /// `revert_warm_start`).
     pub initial: Vec<f64>,
     /// The parameter names (`recover` `scale_param`).
-    pub pnames: Vec<String>,
+    pub pnames: Arc<[String]>,
     /// A relax method's `last_pass` targets (D221), in its order: each
     /// target's element count and the (element, DOF) pairs the node
     /// writes, at a subcycle's group (D196) only the group's.
@@ -4593,7 +4593,7 @@ pub struct DaeSpec<T: Scalar> {
     pub info: AlgebraicInfo,
     pub init: SolveMethod,
     pub initial: Vec<f64>,
-    pub pnames: Vec<String>,
+    pub pnames: Arc<[String]>,
 }
 
 // ---------------------------------------------------------------------------
@@ -5211,6 +5211,61 @@ mod relax_cell_tests {
     }
 }
 
+/// Built once per grouped operator. The reverse Jacobian lookup has the
+/// original operator's length, but only the group's entries are touched.
+pub(crate) struct RestrictionIndex {
+    positions: HashMap<usize, Vec<usize>>,
+    blocks: Vec<Vec<usize>>,
+    elems: Vec<usize>,
+    new_of: Vec<Option<usize>>,
+}
+
+impl RestrictionIndex {
+    pub(crate) fn new(info: &AlgebraicInfo) -> Self {
+        let mut positions = HashMap::<usize, Vec<usize>>::with_capacity(info.dofs.len());
+        for (i, &d) in info.dofs.iter().enumerate() {
+            positions.entry(d).or_default().push(i);
+        }
+        let mut blocks = Vec::new();
+        if let Some(bs) = &info.blocks {
+            blocks.resize_with(info.dofs.len(), Vec::new);
+            for (k, block) in bs.iter().enumerate() {
+                for &i in block {
+                    if let Some(adjacent) = blocks.get_mut(i) {
+                        adjacent.push(k);
+                    }
+                }
+            }
+        }
+        Self {
+            positions,
+            blocks,
+            elems: info.elems(),
+            new_of: vec![None; info.dofs.len()],
+        }
+    }
+}
+
+#[test]
+fn restriction_indexes_sparse_dofs_and_overlapping_blocks() {
+    let info = AlgebraicInfo {
+        dofs: vec![90, 4, 90, 20],
+        names: vec!["x".into(); 4],
+        lower: vec![None; 4],
+        upper: vec![None; 4],
+        blocks: Some(vec![vec![2, 3], vec![1], vec![3, 0]]),
+        ..AlgebraicInfo::concat(&[])
+    };
+    let mut index = RestrictionIndex::new(&info);
+    // Check the lookup structures directly since allocation counts miss tree searches.
+    let positions: &HashMap<_, _> = &index.positions;
+    assert_eq!(positions[&90], [0, 2]);
+    assert_eq!(index.blocks[3], [0, 2]);
+    let group = index.restrict(&info, &[20, 90].into()).unwrap();
+    assert_eq!(group.dofs, [90, 90, 20]);
+    assert_eq!(group.blocks.unwrap(), [vec![1, 2], vec![2, 0]]);
+}
+
 /// An operator's unknowns restricted to a subcycle's group (spec/methods.md
 /// §18.1, D196): the unknowns at the DOFs `keep`, in their order, with
 /// their bounds, element indices and the blocks among them (a block the
@@ -5221,79 +5276,92 @@ pub fn restrict_info(
     info: &AlgebraicInfo,
     keep: &std::collections::BTreeSet<usize>,
 ) -> Result<AlgebraicInfo, String> {
-    let elems = info.elems();
-    let pos: Vec<usize> = (0..info.dofs.len())
-        .filter(|&i| keep.contains(&info.dofs[i]))
-        .collect();
-    if pos.is_empty() {
-        return Err("the group holds none of its unknowns".into());
-    }
-    let mut new_of = vec![None; info.dofs.len()];
-    for (k, &i) in pos.iter().enumerate() {
-        new_of[i] = Some(k);
-    }
-    let blocks = match &info.blocks {
-        None => None,
-        Some(bs) => {
-            let mut out = Vec::new();
-            for b in bs {
-                let m: Vec<Option<usize>> = b.iter().map(|&i| new_of[i]).collect();
-                if m.iter().all(Option::is_none) {
-                    continue;
-                }
-                if m.iter().any(Option::is_none) {
-                    return Err("one of its blocks lies in two groups".into());
-                }
-                out.push(m.into_iter().flatten().collect());
-            }
-            Some(out)
-        }
-    };
-    // The cells of the blocks kept, in the blocks' order.
-    let block_cells = match (&info.blocks, &info.block_cells) {
-        (Some(bs), Some(bc)) => Some(BlockCells {
-            sets: Arc::clone(&bc.sets),
-            cells: bs
-                .iter()
-                .zip(&bc.cells)
-                .filter(|(b, _)| b.iter().any(|&i| new_of[i].is_some()))
-                .map(|(_, c)| c.clone())
-                .collect(),
-            evaluable: bc.evaluable,
-        }),
-        _ => None,
-    };
-    let frozen = info.frozen.as_ref().map(|Frozen(f)| {
-        Frozen(Arc::new(RestrictedFrozen {
-            inner: Arc::clone(f),
-            points: f.select_jacobian(&pos, &new_of),
-            new_of: new_of.clone(),
-            held: std::sync::OnceLock::new(),
-        }) as Arc<dyn FrozenEval>)
-    });
-    let pick = |v: &[Option<Bound>]| pos.iter().map(|&i| v[i].clone()).collect();
-    Ok(AlgebraicInfo {
-        dofs: pos.iter().map(|&i| info.dofs[i]).collect(),
-        names: pos.iter().map(|&i| info.names[i].clone()).collect(),
-        lower: pick(&info.lower),
-        upper: pick(&info.upper),
-        frozen,
-        blocks,
-        doc: info.doc.clone(),
-        extents: info.extents.clone(),
-        vjp: Vec::new(),
-        fvjp: Vec::new(),
-        relax_cells: None,
-        block_cells,
-        elems: Some(pos.iter().map(|&i| elems[i]).collect()),
-    })
+    RestrictionIndex::new(info).restrict(info, keep)
 }
 
-/// Frozen documents whose Jacobian is over a group's unknowns: the
-/// positions `new_of` maps (entries at other positions dropped).
+impl RestrictionIndex {
+    pub(crate) fn restrict(
+        &mut self,
+        info: &AlgebraicInfo,
+        keep: &std::collections::BTreeSet<usize>,
+    ) -> Result<AlgebraicInfo, String> {
+        let mut pos: Vec<_> = keep
+            .iter()
+            .filter_map(|d| self.positions.get(d))
+            .flatten()
+            .copied()
+            .collect();
+        if pos.is_empty() {
+            return Err("the group holds none of its unknowns".into());
+        }
+        pos.sort_unstable();
+        let mut block_cells = None;
+        let blocks = if let Some(bs) = &info.blocks {
+            let selected: std::collections::BTreeSet<_> = pos
+                .iter()
+                .flat_map(|&i| self.blocks[i].iter().copied())
+                .collect();
+            let mut out = Vec::with_capacity(selected.len());
+            for &k in &selected {
+                let block = bs[k]
+                    .iter()
+                    .map(|i| pos.binary_search(i).ok())
+                    .collect::<Option<Vec<_>>>()
+                    .ok_or("one of its blocks lies in two groups")?;
+                out.push(block);
+            }
+            block_cells = info.block_cells.as_ref().map(|bc| BlockCells {
+                sets: Arc::clone(&bc.sets),
+                cells: selected
+                    .iter()
+                    .filter_map(|&k| bc.cells.get(k).cloned())
+                    .collect(),
+                evaluable: bc.evaluable,
+            });
+            Some(out)
+        } else {
+            None
+        };
+        let frozen = info.frozen.as_ref().map(|Frozen(f)| {
+            for (k, &i) in pos.iter().enumerate() {
+                self.new_of[i] = Some(k);
+            }
+            let points = f.select_jacobian(&pos, &self.new_of);
+            for &i in &pos {
+                self.new_of[i] = None;
+            }
+            Frozen(Arc::new(RestrictedFrozen {
+                inner: Arc::clone(f),
+                points,
+                pos: pos.clone(),
+                held: std::sync::OnceLock::new(),
+            }) as Arc<dyn FrozenEval>)
+        });
+        let pick = |v: &[Option<Bound>]| pos.iter().map(|&i| v[i].clone()).collect();
+        Ok(AlgebraicInfo {
+            dofs: pos.iter().map(|&i| info.dofs[i]).collect(),
+            names: pos.iter().map(|&i| info.names[i].clone()).collect(),
+            lower: pick(&info.lower),
+            upper: pick(&info.upper),
+            frozen,
+            blocks,
+            doc: info.doc.clone(),
+            extents: info.extents.clone(),
+            vjp: Vec::new(),
+            fvjp: Vec::new(),
+            relax_cells: None,
+            block_cells,
+            elems: Some(pos.iter().map(|&i| self.elems[i]).collect()),
+        })
+    }
+}
+
+/// Frozen documents whose Jacobian is over a group's unknowns: those at the
+/// positions `pos` (entries at other positions dropped).
 struct RestrictedFrozen {
     inner: Arc<dyn FrozenEval>,
-    new_of: Vec<Option<usize>>,
+    /// Ascending; as long as the group, not as the domain.
+    pos: Vec<usize>,
     points: Option<Vec<(usize, usize, usize)>>,
     /// The elements held at the group's cells, found by its first solve.
     held: std::sync::OnceLock<Arc<HeldElements>>,
@@ -5301,8 +5369,9 @@ struct RestrictedFrozen {
 
 impl RestrictedFrozen {
     fn renumber(&self, a: Entries) -> Entries {
+        let new = |i| self.pos.binary_search(&i).ok();
         a.into_iter()
-            .filter_map(|((r, c), v)| Some(((self.new_of[r]?, self.new_of[c]?), v)))
+            .filter_map(|((r, c), v)| Some(((new(r)?, new(c)?), v)))
             .collect()
     }
 }
