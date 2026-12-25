@@ -27,19 +27,32 @@ end
 # The child at a group (spec/methods.md §18.1)
 
 """
-    restrict_operator(op, keep)
+    restrict_operator(op, writes)
 
-A planned operator that writes only its DOFs in `keep`:
+A planned operator that writes only `writes`, some of its DOFs in its order:
 its documents, caches and band points are the operator's own, so it
 evaluates as the operator does, and a leaf or solve bound to it advances
 only the group's elements. Another operator is returned as it is.
 """
-function restrict_operator(op::PlannedOperator, keep::Set{Int})
-    w = Int[d for d in op.writes if d in keep]
-    field(f) = f === :writes ? w : getfield(op, f)
+function restrict_operator(op::PlannedOperator, writes::Vector{Int})
+    field(f) = f === :writes ? writes : getfield(op, f)
     return PlannedOperator((field(f) for f in fieldnames(PlannedOperator))...)
 end
-restrict_operator(op, keep) = op
+
+"""
+The operator restricted to each of `n` groups (D196), its writes visited once:
+`group_of[d]` is the group of model DOF `d`, or zero outside the groups.
+Another operator is returned as it is.
+"""
+restrict_to_groups(op, group_of, n) = [op for _ in 1:n]
+function restrict_to_groups(op::PlannedOperator, group_of, n)
+    writes = [Int[] for _ in 1:n]
+    for d in op.writes
+        γ = get(group_of, d, 0)
+        γ == 0 || push!(writes[γ], d)
+    end
+    return [restrict_operator(op, w) for w in writes]
+end
 
 """
     restrict_info(info, keep) -> AlgebraicInfo
@@ -49,21 +62,53 @@ elements of its unknowns, in their order, with their bounds, their element
 within each variable, the blocks among them and the frozen Jacobian's points
 among them.
 """
-function restrict_info(info::AlgebraicInfo, keep::Set{Int})
-    sel = findall(in(keep), info.dofs)
-    pos = zeros(Int, length(info.dofs))
-    pos[sel] = 1:length(sel)
-    blocks = info.blocks === nothing ? nothing :
-        filter!(!isempty, [Int[pos[i] for i in b if pos[i] > 0] for b in info.blocks])
-    F = info.frozen
-    if F isa FrozenDocs && !isempty(F.points)
-        pts = NTuple{3, Int}[(s, pos[r], pos[c]) for (s, r, c) in F.points if pos[r] > 0 && pos[c] > 0]
-        F = FrozenDocs(F.names, F.resid, F.jac, F.nf, F.tolf, F.fdofs, pts, F.gives_residual, F.observeds)
+restrict_info(info::AlgebraicInfo, keep::Set{Int}) = only(restrict_infos(info, Dict(d => 1 for d in keep), [keep]))
+
+"""
+[`restrict_info`](@ref) for each group's DOFs `keeps[γ]`, with the solve's
+unknowns, blocks and frozen points visited once: `group_of[d]` is the group
+of model DOF `d`, or zero outside the groups.
+"""
+function restrict_infos(info::AlgebraicInfo, group_of, keeps::Vector{Set{Int}})
+    n = length(keeps)
+    of = Int[get(group_of, d, 0) for d in info.dofs]
+    sel = [Int[] for _ in 1:n]
+    pos = zeros(Int, length(of))         # each unknown's position in its group
+    for (i, γ) in enumerate(of)
+        γ == 0 && continue
+        push!(sel[γ], i)
+        pos[i] = length(sel[γ])
     end
-    return AlgebraicInfo(
-        info.dofs[sel], info.names[sel], info.lower[sel], info.upper[sel], F, blocks, info.doc, info.extents,
-        info.vjp, info.fvjp, element_offsets(info)[sel], keep, info.independent, info.arrays
-    )
+    blocks = nothing
+    if info.blocks !== nothing
+        blocks = [Vector{Int}[] for _ in 1:n]
+        last_block = zeros(Int, n)       # the block each group's last one comes from
+        for (k, b) in enumerate(info.blocks), i in b
+            γ = of[i]
+            γ == 0 && continue
+            last_block[γ] == k || (push!(blocks[γ], Int[]); last_block[γ] = k)
+            push!(last(blocks[γ]), pos[i])
+        end
+    end
+    F = info.frozen
+    pts = nothing
+    if F isa FrozenDocs && !isempty(F.points)
+        pts = [NTuple{3, Int}[] for _ in 1:n]
+        for (s, r, c) in F.points
+            γ = of[r]
+            γ > 0 && of[c] == γ && push!(pts[γ], (s, pos[r], pos[c]))
+        end
+    end
+    offsets = element_offsets(info)
+    return map(1:n) do γ
+        Fγ = pts === nothing ? F :
+            FrozenDocs(F.names, F.resid, F.jac, F.nf, F.tolf, F.fdofs, pts[γ], F.gives_residual, F.observeds)
+        at = sel[γ]
+        AlgebraicInfo(
+            info.dofs[at], info.names[at], info.lower[at], info.upper[at], Fγ, blocks === nothing ? nothing : blocks[γ], info.doc,
+            info.extents, info.vjp, info.fvjp, offsets[at], keeps[γ], info.independent, info.arrays
+        )
+    end
 end
 
 """
@@ -191,22 +236,31 @@ function _group_limit_value(g::GroupLimit, F::FrozenDocs, u, p, t, fs)
 end
 
 """
-    restrict_problem(prob, keep, γ, n, maps) -> ToyProblem
+    restrict_problems(prob, keeps) -> Vector{ToyProblem}
 
-The problem as the child at group `γ` of `n` sees it (spec/methods.md
-§18.1): its planned operators write the group's DOFs `keep`, its solves'
-unknowns are the group's, its maps assign the group's targets and its
-limits take their values at the group.
+The problem as the child at each group sees it (spec/methods.md §18.1): its
+planned operators write the group's DOFs `keeps[γ]`, its solves' unknowns are
+the group's, its maps assign the group's targets and its limits take their
+values at the group.
 """
-function restrict_problem(prob::ToyProblem, kept::Vector{Int}, γ::Int, n::Int, maps)
-    keep = Set(kept)
-    ops = Dict{String, AbstractOperator}(k => restrict_operator(o, keep) for (k, o) in prob.operators)
-    alg = Dict{String, Any}(k => restrict_info(i, keep) for (k, i) in prob.algebraic)
-    lims = Dict{String, Any}(k => GroupLimit(l, γ, n) for (k, l) in prob.limits)
-    return ToyProblem(
-        prob.name, prob.N, prob.u0, prob.p, prob.pnames, prob.tspan, ops, maps, prob.variables,
-        prob.invariants, prob.exact, prob.stiff, alg, lims, prob.switching
-    )
+function restrict_problems(prob::ToyProblem, keeps::Vector{Vector{Int}})
+    n = length(keeps)
+    group_of = zeros(Int, prob.N)
+    for (γ, keep) in enumerate(keeps)
+        group_of[keep] .= γ
+    end
+    sets = Set{Int}.(keeps)
+    ops = Dict(k => restrict_to_groups(o, group_of, n) for (k, o) in prob.operators)
+    alg = Dict(k => restrict_infos(i, group_of, sets) for (k, i) in prob.algebraic)
+    maps = restrict_maps(prob.maps, keeps)
+    return map(1:n) do γ
+        ToyProblem(
+            prob.name, prob.N, prob.u0, prob.p, prob.pnames, prob.tspan,
+            Dict{String, AbstractOperator}(k => o[γ] for (k, o) in ops), maps[γ], prob.variables,
+            prob.invariants, prob.exact, prob.stiff, Dict{String, Any}(k => i[γ] for (k, i) in alg),
+            Dict{String, Any}(k => GroupLimit(l, γ, n) for (k, l) in prob.limits), prob.switching
+        )
+    end
 end
 
 """The model's canonical layout, from its planned operators: a grouped subcycle runs on a plan."""
@@ -442,7 +496,7 @@ end
     build_grouped_subcycle(spec, prob, id, path, pools) -> GroupedSubcycleNode
 
 A subcycle with `group` or `tolerance` (D196): its child built once per
-group from the problem restricted to the group ([`restrict_problem`](@ref)),
+group from the problem restricted to the group ([`restrict_problems`](@ref)),
 or once over the whole model without `group`.
 """
 function build_grouped_subcycle(spec::AbstractDict, prob::ToyProblem, id::String, path::String, pools)
@@ -458,8 +512,7 @@ function build_grouped_subcycle(spec::AbstractDict, prob::ToyProblem, id::String
         gcells = Any[GroupCells(cps, c) for c in group_cells(sizes)]
     end
     ng = keeps === nothing ? 1 : length(keeps)
-    maps = keeps === nothing ? nothing : restrict_maps(prob.maps, keeps)
-    probs = keeps === nothing ? [prob] : [restrict_problem(prob, keeps[γ], γ, ng, maps[γ]) for γ in 1:ng]
+    probs = keeps === nothing ? [prob] : restrict_problems(prob, keeps)
     kids = Node[build_node(spec["subcycle"], probs[γ], "$path.subcycle", pools) for γ in 1:ng]
     keeps !== nothing && has_increments(allnodes(kids[1])) &&
         throw(ConfigError("subcycle $id: uses_increment inside a grouped subcycle (subcycle_group_invalid)"))
