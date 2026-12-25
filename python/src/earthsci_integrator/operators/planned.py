@@ -41,6 +41,11 @@ class Sampler:
     outputs: Mapping[str, str]
     """For each observed, the state of the document whose derivative is its value."""
 
+    @property
+    def buffers(self) -> frozenset[int]:
+        """The numbers of the forcing buffers it reads."""
+        return frozenset(self.document.forcing)
+
     def __call__(self, u: jax.Array, p: jax.Array, t: jax.Array, forcing: Forcing) -> Samples:
         """Return the values of all of them. The document must read no observeds itself."""
         made = self.document(u, p, t, forcing)
@@ -62,6 +67,11 @@ class PlannedLimit:
 
     def given(self, values: Mapping[str, jax.Array]) -> "PlannedLimit":
         return replace(self, handed={**self.handed, **values})
+
+    @property
+    def buffers(self) -> frozenset[int]:
+        """The numbers of the forcing buffers it reads."""
+        return self.values.buffers
 
     def value(self, u: jax.Array, p: jax.Array, t: jax.Array, forcing: Forcing) -> Evaluation:
         """Return the observed, an array of one element."""
@@ -101,6 +111,13 @@ class PlannedOperator:
     @cached_property
     def observeds(self) -> tuple[str, ...]:
         return tuple(name for sampler in self.samplers for name in sampler.outputs)
+
+    @cached_property
+    def buffers(self) -> frozenset[int]:
+        """The numbers of the forcing buffers it reads, those for its observeds included."""
+        own = self.right_hand_side, self.jacobian, self.time_derivative
+        documents = (*own, *(sampler.document for sampler in self.samplers))
+        return frozenset(i for document in documents if document for i in document.forcing)
 
     @property
     def held(self) -> tuple[str, ...]:
@@ -335,6 +352,11 @@ class PlannedObserveds:
     """The observeds that a solve does not change, column-major."""
 
     @property
+    def buffers(self) -> frozenset[int]:
+        """The numbers of the forcing buffers it reads, those for `frozen` included."""
+        return self.sampler.buffers | (self.frozen.buffers if self.frozen else frozenset())
+
+    @property
     def sizes(self) -> Mapping[str, int]:
         blocks = self.sampler.document.blocks
         return {name: blocks[own][1] for name, own in self.sampler.outputs.items()}
@@ -369,6 +391,11 @@ class PlannedMap:
     """Those for `param_writes`."""
     handed: Mapping[str, jax.Array] = field(default_factory=dict)
     """The observeds that are handed on to it, column-major."""
+
+    @property
+    def buffers(self) -> frozenset[int]:
+        """The numbers of the forcing buffers it reads."""
+        return frozenset(self.document.forcing)
 
     def given(self, values: Mapping[str, jax.Array]) -> "PlannedMap":
         return replace(self, handed={**self.handed, **values})

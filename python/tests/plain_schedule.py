@@ -99,6 +99,12 @@ class PlainSchedule:
         self.floor = -math.inf  # the earliest time at which a map is evaluated
         self.macro = math.nan  # the size of the macro step, once it is known
         self.trial = None  # the values that each leaf holds over a trial
+        self.trials = []
+        """The start, the end and the error of each trial of a subcycle."""
+
+    def reads_at(self, t):
+        """Called with the start of each step, and the time of each map, solve and limit, before
+        what it evaluates. A problem with data that changes takes the data of that time."""
 
     # The run
 
@@ -143,6 +149,7 @@ class PlainSchedule:
         return (min(h, distance) if lands else h), reason, lands
 
     def limit(self, limits, resolution, a):
+        self.reads_at(a)
         least, name = math.inf, None
         for entry in limits:
             if isinstance(entry, MaximumLimit):
@@ -227,10 +234,12 @@ class PlainSchedule:
     def _MapNode(self, node, a, b):
         operator, t = self.maps[node.operator], max(a, self.floor)
         p = self.bound(node, b - a, b - a)
+        self.reads_at(t)
         self.u[operator.writes] = operator.value(self.u.copy(), p, t, b - a)
         self.records.append(PlainRecord(node.id, a, b - a, {"eval_time": t}))
 
     def _SolveNode(self, node, a, b):
+        self.reads_at(a)
         z, iterations = self.solves[node.operator](self.u.copy(), self.p, a)
         self.u[self.problem.operators[node.operator].writes] = z
         self.records.append(PlainRecord(node.id, a, b - a, {"z": z, "iterations": iterations}))
@@ -306,6 +315,7 @@ class PlainSchedule:
                 error = plain_norm(
                     halves - whole, start[0][writes], halves, abstol, tolerance.reltol, counted
                 )
+                self.trials.append((a, b, error))
                 if math.isfinite(error):
                     self.errors.append(error)
                     q = max(1 / 10, min(1 / 0.2, error ** (1 / (order + 1)) / 0.9))
@@ -497,6 +507,7 @@ class _Step:
     def begin(self, u, t, h):
         """Evaluate what is held in a step of size `h` from the model state `u` at `t`."""
         run = self.run
+        run.reads_at(t)
         self.p = run.bound(self.leaf, h, self.dt)
         self.given, self.pending = {}, {}
         for name, observeds in self.names.items():

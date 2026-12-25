@@ -41,7 +41,6 @@ from ..numerics import call_operator
 from ..operators.interface import (
     DocumentFault,
     Evaluation,
-    Forcing,
     Operator,
     no_document_fault,
 )
@@ -49,6 +48,7 @@ from ..schedule import LeafNode
 from ..tableau import Tableau, tableau
 from ..time_arithmetic import stage_time
 from .context import BuildContext
+from .forcing import ForcingEpochs
 from .linearization import Linearization, build_linearization
 from .step_start import changes_every_step
 
@@ -66,7 +66,7 @@ class Equations:
     """The model state at the start of the invocation."""
     parameters: Callable[[jax.Array], jax.Array]
     """From a step's size to the parameters during that step."""
-    forcing: Forcing
+    forcing: ForcingEpochs
     integrand: Callable[[jax.Array], jax.Array] | None = None
     """From the leaf's states to the functional that is integrated along with them."""
     added: jax.Array | None = None
@@ -93,10 +93,11 @@ class Equations:
 
         def rhs(u: jax.Array, t: jax.Array) -> Evaluation:
             model = self.place(u)
+            t, forcing = self.forcing.at(t)
             value = jnp.zeros_like(u) if self.added is None else self.added
             fault = no_document_fault()
             for operator, part in zip(self.operators, self.parts, strict=True):
-                evaluation = call_operator(operator.rhs, model, p, t, self.forcing)
+                evaluation = call_operator(operator.rhs, model, p, t, forcing)
                 value = value.at[part].add(evaluation.value)
                 fault = first_failed(fault, evaluation.fault)
             return Evaluation(value, fault)
@@ -159,6 +160,12 @@ class StepMethod(Protocol):
 
         This is so for the first step of an invocation, and when the leaf changed the state
         or the time since the last step. `u` gives the shape and the type only.
+        """
+
+    def after_change(self, carried: Carried) -> Carried:
+        """Return what the next step is given when data changes at the time it starts from.
+
+        A slope from before the change is not that of the next step, and is dropped.
         """
 
     def step(
@@ -256,6 +263,10 @@ class ExplicitMethod:
         """Return a slope that is not known."""
         return LastSlope.unknown(u)
 
+    def after_change(self, carried: LastSlope) -> LastSlope:
+        """Return a slope that is not known."""
+        return LastSlope.unknown(carried.value)
+
     def step(
         self, equations: Equations, u: jax.Array, t: jax.Array, h: jax.Array, carried: LastSlope
     ) -> StepResult:
@@ -326,6 +337,10 @@ class RosenbrockMethod:
         """Return a slope that is not known."""
         return LastSlope.unknown(u)
 
+    def after_change(self, carried: LastSlope) -> LastSlope:
+        """Return a slope that is not known."""
+        return LastSlope.unknown(carried.value)
+
     def step(
         self, equations: Equations, u: jax.Array, t: jax.Array, h: jax.Array, carried: LastSlope
     ) -> StepResult:
@@ -394,6 +409,10 @@ class SdirkMethod:
         """Return a previous step that is not known."""
         return PreviousStep(jnp.bool_(False), jnp.zeros_like(u), jnp.float64(0.0))
 
+    def after_change(self, carried: PreviousStep) -> PreviousStep:
+        """Return the same, because it holds a state and no slope."""
+        return carried
+
     def step(
         self, equations: Equations, u: jax.Array, t: jax.Array, h: jax.Array, carried: PreviousStep
     ) -> StepResult:
@@ -445,6 +464,10 @@ class OneStageMethod:
     """Whether each step returns `StepResult.kept`."""
 
     def start(self, u: jax.Array) -> tuple[()]:
+        """Return nothing."""
+        return ()
+
+    def after_change(self, carried: tuple[()]) -> tuple[()]:
         """Return nothing."""
         return ()
 
