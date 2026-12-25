@@ -586,6 +586,18 @@ function _with_grouped_theta_plan(f, mixed, n)
     )
 end
 
+@testset "a two-species leaf scans bands in order on a five-species grid" for n in (64, 512)
+    dofs = 1:2n
+    loc = [collect(dofs); zeros(Int, 3n)]
+    pts = [(1, r, r) for r in 1:5n]
+    append!(pts, [(2, r, r + n) for r in 1:n])
+    rows = CB.DeferredBuild{Tuple{Vector{Int}, Vector{Int}}}(() -> CB.points_by_row(pts, 5n))
+    projected = CB._leaf_points((; by_row = rows), pts, loc, dofs)
+    @test projected == [(k, r, c) for (k, (_, r, c)) in enumerate(pts) if r in dofs]
+    # A scan avoids sorting a growing number of interleaved band points.
+    @test rows.value === nothing
+end
+
 @testset "a group's leaf is bound at its own elements ($(mixed ? "two shapes" : "one shape"))" for mixed in (false, true)
     counts = map((12, 96)) do n
         _with_grouped_theta_plan(mixed, n) do plan

@@ -2466,7 +2466,10 @@ holds a small part of the model reads the points in its own rows only.
 """
 leaf_points(op::PlannedOperator, loc, dofs) = _leaf_points(op, point_vector(op.points), loc, dofs)
 function _leaf_points(op, pts::Vector{NTuple{3, Int}}, loc, dofs)
-    ks = leaf_point_indices(op, pts, loc, dofs)
+    # Row lookup also costs a sort into band order. Estimate its logarithmic
+    # factor from the leaf size for a fixed number of bands per row.
+    row_cost = max(2, ndigits(length(dofs); base = 2))
+    ks = leaf_point_indices(op, pts, loc, dofs; row_cost)
     out = NTuple{3, Int}[]
     for k in ks
         _, r, c = pts[k]
@@ -2479,8 +2482,8 @@ function _leaf_points(op, pts::Vector{NTuple{3, Int}}, loc, dofs)
 end
 
 # Storage checks can visit the candidate points without collecting or sorting them.
-function leaf_point_indices(op, pts, loc, dofs)
-    if 2length(dofs) >= length(loc) || length(dofs) >= length(pts)
+function leaf_point_indices(op, pts, loc, dofs; row_cost = 2)
+    if row_cost * length(dofs) >= length(loc) || length(dofs) >= length(pts)
         return eachindex(pts)
     end
     by_row = resolve(op.by_row)
