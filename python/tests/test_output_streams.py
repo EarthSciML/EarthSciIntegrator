@@ -1,0 +1,451 @@
+"""The output streams of a run, read back with EarthSciIO.
+
+A stream's records are the samples the run also reports in memory, as binary64. So the two
+agree bit for bit, and those comparisons have no tolerance.
+"""
+
+import json
+import os
+import re
+import threading
+import time
+from dataclasses import replace
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+import pytest
+
+from earthsci_integrator import ConfigError, RunError, replay, run
+from earthsci_integrator.host import run_files as host_files
+from earthsci_integrator.host import streams
+from earthsci_integrator.output_checks import is_group_name, node_name
+from earthsci_integrator.problem import Problem, StateLayout
+from earthsci_integrator.program import segment
+from earthsci_integrator.schedule import Control, MacroStep, SequenceNode, StrangNode
+from exact_operators import cell_problem, small_problem
+from hand_built import Formula, leaf, with_operators
+from plain_adjoint import assert_gradient_is_right
+from plain_run import spec_of
+from run_files import TIME_UNITS, needs_writer, read_stream, sink, streamed
+from test_adjoint_explicit import one_leaf
+
+pytestmark = needs_writer
+
+TIGHT = Control(reltol=1e-6, abstol=1e-8)
+RATES = np.array([1.0, -2.0, 3.0, 0.5, 4.0, -0.25, 8.0])
+MANIFEST = "output_manifest.json"
+
+
+def grid_problem(rates=RATES):
+    """A 2 by 3 state, stored with its first axis contiguous, and a scalar. Their rates are constant."""
+    slope = Formula("slope", np.arange(7), lambda u, p, t: jnp.asarray(rates))
+    return Problem(
+        name="grid",
+        layout=StateLayout.of({"Air.T": (2, 3), "level": ()}),
+        u0=np.arange(7.0),
+        param_names=(),
+        p=np.zeros(0),
+        tspan=(0.0, 1.0),
+        operators={"slope": slope},
+    )
+
+
+def grid_run(outputs=(1.0,), dt=0.25, **options):
+    node = SequenceNode(id="root", children=(leaf("only", "slope", alg="ForwardEuler"),))
+    return spec_of(grid_problem(), node, (0.0, 1.0), dt, list(outputs), **options)
+
+
+def files_below(path):
+    return {
+        str(file.relative_to(path)): file.read_bytes() for file in path.rglob("*") if file.is_file()
+    }
+
+
+# What a stream holds
+
+
+@pytest.mark.parametrize("group", ["", "grids/air"])
+def test_a_stream_holds_the_samples_and_describes_them(tmp_path, group):
+    import zarr
+
+    times = (0.25, 0.5, 1.0)
+    spec = grid_run(times)
+    own = sink(spec.problem, tmp_path / "out.zarr", times, group=group)
+    result = run(streamed(spec, own))
+    found, rows = read_stream(spec.problem, own)
+    np.testing.assert_array_equal(found, [0.0, *times])
+    np.testing.assert_array_equal(found, result.times)
+    np.testing.assert_array_equal(rows, result.states)
+    # Rates and steps are binary fractions, so the sums are exact.
+    np.testing.assert_array_equal(rows, np.arange(7.0) + np.outer(found, RATES))
+
+    store = zarr.open_group(tmp_path / "out.zarr" / group, mode="r")
+    field, clock = store["Air.T"], store["time"]
+    assert field.shape == (4, 2, 3)
+    assert field.dtype == np.float64
+    assert field.metadata.dimension_names == ("time", "Air.T_0", "Air.T_1")
+    assert dict(field.attrs) == {"model_variable": "Air.T", "units": "K"}
+    assert store["level"].metadata.dimension_names == ("time",)
+    assert clock.attrs["units"] == TIME_UNITS
+    axis = store["Air.T_1"]
+    np.testing.assert_array_equal(axis[:], [0.0, 10.0, 20.0])
+    assert dict(axis.attrs) == {"units": "m", "model_axis": "Air.T_1"}
+    # Row 0 of the model's first axis is every other number of the state.
+    np.testing.assert_array_equal(field[0], np.arange(6.0).reshape(3, 2).T)
+
+    base = tmp_path / "out.zarr" / group
+    manifest = json.loads((base / MANIFEST).read_text())
+    assert manifest["base_url"] == str(base)
+    assert manifest["total_records"] == 4
+    assert [entry["name"] for entry in manifest["vars"]] == ["Air.T", "level"]
+    assert (base / streams.CLAIM).is_file()
+    assert not (base / streams._STAGING).exists()
+
+
+def test_streams_have_times_and_variables_of_their_own(tmp_path):
+    problem = cell_problem(5)
+    outputs = [0.35, 0.5, 1.0]
+    node = leaf("root", "advection", alg="Tsit5", dt=0.03)
+    spec = spec_of(problem, node, (0.0, 1.0), 0.1, outputs)
+    sinks = (
+        sink(problem, tmp_path / "one", (0.35, 1.0), "a"),
+        sink(problem, tmp_path / "one", (0.15, 0.17, 0.5), "b", group="other"),
+        sink(problem, tmp_path / "two", (0.3,)),
+    )
+    result = run(streamed(spec, *sinks))
+    # The states at every record time, from a run that reports them all in memory.
+    everything = sorted({*outputs, 0.15, 0.17, 0.3})
+    expected = run(replace(spec, output_times=np.array(everything)))
+    at = dict(zip(expected.times.tolist(), expected.states, strict=True))
+    np.testing.assert_array_equal(result.times, [0.0, *outputs])
+    np.testing.assert_array_equal(result.states, [at[t] for t in result.times])
+    for own, part in zip(sinks, (slice(0, 5), slice(5, 10), slice(0, 10)), strict=True):
+        times, rows = read_stream(problem, own)
+        np.testing.assert_array_equal(times, [0.0, *own.times])
+        np.testing.assert_array_equal(rows, [at[t][part] for t in times])
+
+
+def test_records_inside_the_steps_of_a_leaf_that_chooses_them(tmp_path):
+    problem = small_problem()
+    node = leaf("root", "quadratic", alg="Tsit5", dt=None, control=TIGHT)
+    times = (0.3, 0.31, 0.7, 1.0)
+    for name, step in (("fixed", MacroStep(dt=0.5)), ("chosen", MacroStep())):
+        spec = spec_of(problem, node, (0.0, 1.0), None, list(times), step=step)
+        own = sink(problem, tmp_path / name, times)
+        result = run(streamed(spec, own))
+        found, rows = read_stream(problem, own)
+        np.testing.assert_array_equal(found, result.times)
+        np.testing.assert_array_equal(rows, result.states)
+
+
+def test_a_record_near_a_boundary_has_the_time_of_the_boundary(tmp_path):
+    spec = grid_run((0.3, 1.0), dt=0.1)
+    near = np.nextafter(0.3, 1)
+    own = sink(spec.problem, tmp_path / "out", (near, 1.0))
+    result = run(streamed(spec, own))
+    times, rows = read_stream(spec.problem, own)
+    np.testing.assert_array_equal(times, [0.0, 0.3, 1.0])
+    assert result.accepted == 10  # and no step from one time to the other
+    # Ten steps of a constant slope, each rounded.
+    np.testing.assert_allclose(rows[1], np.arange(7.0) + 0.3 * RATES, rtol=1e-14)
+    both = sink(spec.problem, tmp_path / "both", (0.3, np.nextafter(0.3, 1)))
+    with pytest.raises(ConfigError, match="same landing tolerance"):
+        streamed(spec, both)
+
+
+def test_chunks_have_at_most_64_elements_along_an_axis(tmp_path):
+    problem = cell_problem(150)
+    spec = spec_of(problem, leaf("root", "advection"), (0.0, 1.0), 0.5, [0.5, 1.0])
+    own = sink(problem, tmp_path / "out", (0.5, 1.0), "a")
+    result = run(streamed(spec, own))
+    chunks = {p.relative_to(tmp_path / "out/a/c") for p in (tmp_path / "out/a/c").glob("*/*")}
+    assert {str(chunk) for chunk in chunks} == {f"{t}/{c}" for t in range(3) for c in range(3)}
+    np.testing.assert_array_equal(read_stream(problem, own)[1], result.states[:, :150])
+
+
+def test_a_replay_writes_nothing(tmp_path):
+    spec = grid_run((0.5, 1.0), history=True)
+    spec = streamed(spec, sink(spec.problem, tmp_path / "out", (0.25, 1.0)))
+    result = run(spec)
+    before = files_below(tmp_path)
+    again = replay(spec, result.tape)
+    np.testing.assert_array_equal(again.states, result.states)
+    assert files_below(tmp_path) == before
+
+
+@pytest.mark.parametrize("step", [0.25, None])
+def test_the_gradient_of_a_run_with_a_stream(tmp_path, step):
+    """The functional is a sum over the run's own output times, and not over the stream's."""
+    options = {} if step is not None else {"dt": None, "step": None, "control": TIGHT}
+    spec = one_leaf("BS3", "saveat", outputs=(0.5, 1.0), **options)
+    own = sink(spec.problem, tmp_path / "out", (0.35, 1.0))
+    made = assert_gradient_is_right(streamed(spec, own))
+    assert 0.35 not in made.run.times
+    assert read_stream(spec.problem, own)[0].tolist() == [0.0, 0.35, 1.0]
+
+
+# Destinations
+
+
+def test_an_existing_stream_is_refused_and_kept(tmp_path):
+    spec = grid_run()
+    first = sink(spec.problem, tmp_path / "out", (1.0,), group="a")
+    run(streamed(spec, first))
+    before = files_below(tmp_path)
+    other = sink(spec.problem, tmp_path / "new", (1.0,))
+    with pytest.raises(RunError, match="existing output stream or node 'time'") as error:
+        run(streamed(spec, other, first))
+    assert f"{tmp_path / 'out'} group 'a' at t=0.0" in str(error.value)
+    assert files_below(tmp_path) == before
+    assert not (tmp_path / "new").exists()
+
+
+@pytest.mark.parametrize("claim", ["file", "directory"])
+def test_a_claimed_destination_is_refused(tmp_path, claim):
+    # The Julia runtime's claim is a directory.
+    spec = grid_run()
+    path = tmp_path / "out" / streams.CLAIM
+    path.parent.mkdir()
+    path.touch() if claim == "file" else path.mkdir()
+    with pytest.raises(
+        RunError, match=f"existing output stream or node '{re.escape(streams.CLAIM)}"
+    ):
+        run(streamed(spec, sink(spec.problem, tmp_path / "out", (1.0,))))
+    assert [p.name for p in (tmp_path / "out").iterdir()] == [streams.CLAIM]
+
+
+def test_what_else_is_at_a_destination_stays(tmp_path):
+    spec = grid_run()
+    (tmp_path / "out" / "notes").mkdir(parents=True)
+    (tmp_path / "out" / "notes" / "read.me").write_text("mine")
+    root = sink(spec.problem, tmp_path / "out", (1.0,))
+    inner = sink(spec.problem, tmp_path / "out", (0.5,), group="inner")
+    run(streamed(spec, inner, root))
+    assert (tmp_path / "out" / "notes" / "read.me").read_text() == "mine"
+    assert read_stream(spec.problem, inner)[0].tolist() == [0.0, 0.5]
+    assert read_stream(spec.problem, root)[0].tolist() == [0.0, 1.0]
+
+
+def test_a_destination_inside_an_array_is_refused(tmp_path):
+    spec = grid_run()
+    (tmp_path / "out").mkdir()
+    node = {"zarr_format": 3, "node_type": "array"}
+    (tmp_path / "out" / "zarr.json").write_text(json.dumps(node))
+    with pytest.raises(RunError, match="is not a Zarr v3 group"):
+        run(streamed(spec, sink(spec.problem, tmp_path / "out", (1.0,), group="a/b")))
+
+
+def test_a_destination_that_cannot_be_written_leaves_no_other_stream(tmp_path):
+    spec = grid_run()
+    (tmp_path / "file").write_text("in the way")
+    fine = sink(spec.problem, tmp_path / "fine", (1.0,))
+    with pytest.raises(RunError, match=r"Zarr output .*file/out") as error:
+        run(streamed(spec, fine, sink(spec.problem, tmp_path / "file" / "out", (1.0,))))
+    assert isinstance(error.value.__cause__, OSError)
+    assert not (tmp_path / "fine" / "time").exists()
+    assert not (tmp_path / "fine" / streams.CLAIM).exists()
+    run(streamed(spec, fine))
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="the superuser may write anywhere")
+def test_a_directory_without_permission(tmp_path):
+    spec = grid_run()
+    (tmp_path / "locked").mkdir(mode=0o500)
+    with pytest.raises(RunError, match="Permission denied"):
+        run(streamed(spec, sink(spec.problem, tmp_path / "locked", (1.0,))))
+
+
+def test_what_the_streams_of_a_run_must_satisfy(tmp_path):
+    spec = grid_run()
+
+    def refused(match, *sinks):
+        with pytest.raises(ConfigError, match=match):
+            streamed(spec, *sinks)
+
+    good = sink(spec.problem, tmp_path / "out", (1.0,))
+    axis = next(iter(good.axes))
+    wrong = replace(good.axes[axis], length=9, values=None)
+    field = replace(good.variables["Air.T"], node="other")
+    refused("absolute path", replace(good, path="out"))
+    refused("invalid group", replace(good, group="../a"))
+    refused("must increase", replace(good, times=(0.5, 0.25)))
+    refused("must increase", replace(good, times=(1.5,)))
+    refused("no variables", replace(good, variables={}))
+    refused("not a state", replace(good, variables={"x": good.variables["level"]}))
+    refused("invalid layout", replace(good, axes={**good.axes, axis: wrong}))
+    refused("invalid layout", replace(good, variables={"Air.T": field}))
+    refused("duplicate stream", good, good)
+    refused("overlaps a node", good, replace(good, group="level/x"))
+
+
+def test_names_in_a_store():
+    # The cases of spec/plan.md §7.3.
+    assert node_name("Air.T_2-x") == "Air.T_2-x"
+    assert node_name("a b/é") == "a%20b%2F%C3%A9"
+    assert node_name(".x") == "%2Ex"
+    assert node_name("__x") == "%5F_x"
+    assert node_name("time") == "%74ime"
+    assert is_group_name("") and is_group_name("a/b.c")
+    for bad in ("/a", "a//b", "a/", ".", "a/..", "__a", "a/time", "a b"):
+        assert not is_group_name(bad)
+
+
+# A run or a write that fails
+
+
+@pytest.mark.parametrize("inside", [False, True])
+def test_a_failed_run_keeps_the_records_of_completed_macro_steps(tmp_path, inside):
+    problem = small_problem()
+    problem = with_operators(
+        problem, Formula("late", [0], lambda u, p, t: 0.0 * u[:1], check=lambda u, t: t <= 0.6)
+    )
+    node = leaf("root", "quadratic", "late", dt=0.05)
+    times = (0.2, 0.3, 0.5, 0.55, 1.0) if inside else (0.2, 0.4, 0.6, 0.8, 1.0)
+    dt = 0.25 if inside else 0.2
+    spec = spec_of(problem, node, (0.0, 1.0), dt, list(times))
+    own = sink(problem, tmp_path / "out", times)
+    result = run(streamed(spec, own))
+    assert not result.succeeded
+    found, rows = read_stream(problem, own)
+    # 0.55 was reached inside the macro step that failed, which is not completed.
+    np.testing.assert_array_equal(found, result.times)
+    np.testing.assert_array_equal(rows, result.states)
+    assert found[-1] == (0.5 if inside else 0.6)
+
+
+def test_a_write_that_fails_names_the_record_and_keeps_those_before(tmp_path, monkeypatch):
+    spec = grid_run()
+    times = (0.25, 0.5, 0.75, 1.0)
+    first = sink(spec.problem, tmp_path / "first", times)
+    second = sink(spec.problem, tmp_path / "second", times)
+    original = streams.Stream.append
+
+    def full(self, t, fields):
+        if self.sink is second and t == 0.5:
+            raise OSError(28, "No space left on device")
+        original(self, t, fields)
+
+    monkeypatch.setattr(streams.Stream, "append", full)
+    with pytest.raises(RunError) as error:
+        run(streamed(spec, first, second))
+    assert str(error.value) == (
+        f"Zarr output {second.path} group '' at t=0.5: [Errno 28] No space left on device; "
+        f"committed records [{first.path} group '': 3, {second.path} group '': 2]"
+    )
+    assert read_stream(spec.problem, first)[0].tolist() == [0.0, 0.25, 0.5]
+    assert read_stream(spec.problem, second)[0].tolist() == [0.0, 0.25]
+    assert not [t for t in threading.enumerate() if t.name.startswith("earthsci-integrator")]
+
+
+# The device
+
+
+def test_programs_do_not_depend_on_the_number_of_records(tmp_path, monkeypatch):
+    problem = cell_problem(5)
+    node = StrangNode(id="root", children=(leaf("t", "advection"), leaf("c", "reaction")))
+    traces = []
+    original = segment.build_segment
+
+    def counted(root):
+        body = original(root)
+
+        def traced(*arguments):
+            traces.append(1)
+            return body(*arguments)
+
+        return traced
+
+    from earthsci_integrator.host import driver
+
+    monkeypatch.setattr(driver, "build_segment", counted)
+    streams.read_fields.clear_cache()
+    found = []
+    for records in (2, 4, 16):
+        traces.clear()
+        times = tuple((np.arange(1, records + 1) / records).tolist())
+        spec = spec_of(problem, node, (0.0, 1.0), 1 / 32, [1.0])
+        own = sink(problem, tmp_path / str(records), times)
+        result = run(streamed(spec, own))
+        assert len(read_stream(problem, own)[0]) == records + 1
+        found.append((len(traces), result.compilations, streams.read_fields._cache_size()))
+    assert found == [found[0]] * 3
+    assert found[0][1:] == (1, 1)
+
+
+def test_only_the_fields_of_a_stream_leave_the_device(tmp_path, monkeypatch):
+    problem = cell_problem(5)
+    asked = []
+    original = host_files.read_fields
+
+    def spy(*arguments):
+        asked.append([field.size for field in original(*arguments)])
+        return original(*arguments)
+
+    monkeypatch.setattr(host_files, "read_fields", spy)
+    spec = spec_of(problem, leaf("root", "advection"), (0.0, 1.0), 0.125, [1.0])
+    spec = streamed(spec, sink(problem, tmp_path / "out", (0.5, 0.75), "b"))
+    run(spec)
+    assert asked == [[5], [5]]
+
+
+def test_a_stream_does_not_change_the_program(tmp_path, monkeypatch):
+    from earthsci_integrator.host import driver
+
+    texts = []
+    original = driver.compile_segment
+
+    def spy(body, carry, inputs, **options):
+        texts.append(jax.jit(body).lower(carry, inputs).as_text())
+        return original(body, carry, inputs, **options)
+
+    monkeypatch.setattr(driver, "compile_segment", spy)
+    problem = small_problem()
+    node = leaf("root", "quadratic", alg="Tsit5", dt=None, control=TIGHT)
+    times = (0.3, 0.5, 1.0)
+    spec = spec_of(problem, node, (0.0, 1.0), 0.25, list(times))
+    states = run(spec).states
+    streaming = run(streamed(spec, sink(problem, tmp_path / "out", times)))
+    np.testing.assert_array_equal(streaming.states, states)
+    assert texts[0] == texts[1]
+    # Nothing in a segment goes to the host.
+    assert not re.search("callback|infeed|outfeed|send|recv", texts[0])
+
+
+def test_a_slow_writer_holds_the_run_and_not_its_records(tmp_path, monkeypatch):
+    spec = grid_run(dt=1 / 16)
+    pending, most, started = 0, 0, []
+    lock = threading.Lock()
+    original_read, original_append = host_files.read_fields, streams.Stream.append
+
+    def read(*arguments):
+        nonlocal pending, most
+        with lock:
+            pending += 1
+            most = max(most, pending)
+            started.append(time.monotonic())
+        return original_read(*arguments)
+
+    def slow(self, t, fields):
+        nonlocal pending
+        original_append(self, t, fields)
+        if t > 0:
+            time.sleep(0.05)
+            with lock:
+                pending -= 1
+
+    monkeypatch.setattr(host_files, "read_fields", read)
+    monkeypatch.setattr(streams.Stream, "append", slow)
+    times = tuple((np.arange(1, 17) / 16).tolist())
+    own = sink(spec.problem, tmp_path / "out", times)
+    run(streamed(spec, own))
+    assert most == streams.PENDING_STOPS
+    assert pending == 0
+    assert len(read_stream(spec.problem, own)[0]) == 17
+
+
+def test_a_field_is_a_copy_of_the_state():
+    # The next call reuses the memory of the state, so a field must not share it.
+    u = jnp.arange(8.0)
+    (field,) = streams.read_fields(jnp.zeros((0, 8)), u, np.int32(-1), ((0, 8),))
+    assert field.unsafe_buffer_pointer() != u.unsafe_buffer_pointer()
