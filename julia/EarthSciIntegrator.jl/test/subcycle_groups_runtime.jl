@@ -151,7 +151,7 @@ end
 
     # So a request whose group's held element is the kept Jacobian's reuses
     # it after the other group ran, and one whose element differs does not.
-    SG.with_trial_jacobians(true, 0.0) do
+    SG.with_trial_jacobians(:start, 0.0) do
         task_local_storage(:esi_jac_leaf, ("ros", u, p)) do
             function reuse(x)
                 in_group(2) do
@@ -516,16 +516,17 @@ end
 
 @testset "each program of a document's name is reported with its own reason (D288)" begin
     # A document and its form with switching shifts are two programs of one
-    # path. Here one reads `H` at the next cell, the other at the cell before,
-    # so neither has an evaluation at a group's cell, for different reads.
+    # path. Here one reads `H` at the next cell, the other at the cell before.
+    # `H` is computed from the state `q`, and an evaluation at a group's cell
+    # has no other cell's state, so neither has one, for different reads.
     at(x, i = "i") = Dict("op" => "index", "args" => Any[x, i])
     next = Dict("op" => "min", "args" => Any[Dict("op" => "+", "args" => Any["i", 1]), 4])
     before = Dict("op" => "max", "args" => Any[Dict("op" => "-", "args" => Any["i", 1]), 1])
     rate(i) = Dict("op" => "*", "args" => Any[at("H", i), at("x")])
-    out = _sg_next_cell(; held = false, rate = rate(next))
-    source = read(joinpath(_sg_next_cell(; held = false, rate = rate(before)), "derived", "relax.rhs.esm"), String)
+    out = _sg_next_cell(; held = false, drive = true, rate = rate(next))
+    source = read(joinpath(_sg_next_cell(; held = false, drive = true, rate = rate(before)), "derived", "relax.rhs.esm"), String)
     run, pp = SG.build_plan_run(out)
-    op = only(op for op in values(pp.prob.operators) if op isa SG.PlannedOperator)
+    op = only(op for op in values(pp.prob.operators) if op isa SG.PlannedOperator && basename(op.rhs.path) == "relax.rhs.esm")
     first_ = op.rhs
     json = SG.build_plan_document(first_.path, "relax", (0.0, 1.0); builds = SG.PassBuilds(), json = source)
     second = SG.bind_document(json, pp.layout, pp.prob.pnames, "relax")
@@ -560,7 +561,7 @@ end
     # refusal recorded after it: neither the program's own, at its first
     # evaluation at cells, nor that of another program of the path.
     general(d, scope) = task_local_storage(() -> SG.group_refusal(d), :esi_group_cells, scope)
-    source = read(joinpath(_sg_next_cell(; held = false, rate = rate("i")), "derived", "relax.rhs.esm"), String)
+    source = read(joinpath(_sg_next_cell(; held = false, drive = true, rate = rate("i")), "derived", "relax.rhs.esm"), String)
     json = SG.build_plan_document(first_.path, "relax", (0.0, 1.0); builds = SG.PassBuilds(), json = source)
     own = SG.bind_document(json, pp.layout, pp.prob.pnames, "relax")
     cps = SG.CellPrograms(["cell"])
@@ -874,6 +875,39 @@ end
                 @test _sg_values(run, pp, x)[g] ≈ only(_sg_values(srun, spp, x)) rtol = 1.0e-13 atol = 1.0e-300
             end
         end
+    end
+    # An adaptive leaf in a group sizes its steps from its own cell's error,
+    # and the step size and error it carries into the next macro step are its
+    # own too: over several macro steps each cell takes the steps, and has the
+    # bits, of a model of that cell alone.
+    @testset "an adaptive leaf keeps its group's step control" begin
+        config = JSON.parsefile(joinpath(SG_FIX, "limits.run.json"))
+        config["step"]["dt"] = 0.25
+        node = _sg_subcycle(config)
+        node["limits"] = Any[Dict("max" => 0.25)]
+        delete!(node, "after")
+        node["subcycle"]["sequence"][2] = Dict(
+            "id" => "x_decay", "leaf" => "decay", "alg" => "KPP_Rodas3", "linsolve" => "dense_lu",
+            "control" => Dict("reltol" => 1.0e-3, "abstol" => 1.0e-9, "dt0" => 0.01, "dt_scope" => "global")
+        )
+        steps(run) = [r.steps for r in run.tape.records if r isa SG.LeafRecord && occursin("x_decay", r.path)]
+        run, pp = _sg_run(config, _sg_model())
+        @test run.retcode == "Success"
+        taken = steps(run)
+        @test length(taken) == 8   # two groups in four macro steps
+        # With one substep per macro step, an ungrouped run gives an independent
+        # reference for the PI error history carried across macro steps.
+        delete!(node, "group")
+        for g in 1:2
+            one, opp = _sg_run(config, _sg_cell_model(g))
+            own = taken[g:2:end]
+            @test steps(one) == own
+            # The first macro step starts from dt0, the second from the size
+            # the first one left.
+            @test abs(own[2][1][2] / own[1][1][2] - 1) > 0.2
+            @test _sg_values(run, pp, "Box.x")[g] === only(_sg_values(one, opp, "Box.x"))
+        end
+        @test taken[1] != taken[2]   # the cells need different steps
     end
     @testset "tolerance without group" begin
         config = JSON.parsefile(joinpath(SG_FIX, "tolerance_whole.run.json"))

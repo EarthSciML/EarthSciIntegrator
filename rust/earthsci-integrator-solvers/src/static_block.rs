@@ -296,6 +296,10 @@ impl<T: Scalar> StaticBlockLu<T> {
         }
     }
 
+    pub(crate) fn empty_like(&self) -> Self {
+        Self::new(self.ncells, self.pattern.clone())
+    }
+
     /// The pattern the factors follow.
     pub fn pattern(&self) -> &std::sync::Arc<StaticBlockPattern> {
         &self.pattern

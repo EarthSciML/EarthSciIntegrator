@@ -434,6 +434,8 @@ impl<T: Scalar> ScopePlan<T> {
             integrand: None,
             integrand_const: Vec::new(),
             imex_implicit: tp.imex_implicit.clone(),
+            // No operator of a scoped leaf has held inputs.
+            calls: Vec::new(),
             work: Default::default(),
             bound_work: Default::default(),
             scope: None,

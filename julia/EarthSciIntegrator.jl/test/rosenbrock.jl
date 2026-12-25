@@ -302,6 +302,75 @@ using LinearAlgebra: I
         end
     end
 
+    @testset "a step on a reused matrix that leaves a non-finite state is retaken (D273)" begin
+        # forced_decay has J = -k: with k = 1e200 and a trial start's
+        # Jacobian of 0, the first stage is of order 1e200 and the second
+        # of 1e400. With its own Jacobian the step is finite.
+        E = EarthSciIntegrator
+        op = E.ForcedDecay()
+        ctx = E.RosenbrockContext(op, LinsolveSpec(:dense_lu, true), E.structure(op), true, Int[])
+        m = E.method_for(TABLEAUS["ROS2"])
+        u, p = [2.0], [1.0e200, 3.0]
+        own = E.rosenbrock_stages(m, ctx, u, p, 0.0, 0.5)
+        @test all(isfinite, own.u1)
+        cache = E.TrialJacobians(0.0, nothing, true)
+        cache.leaves["leaf"] = [E.JacAt(Float64[], u, 0.0, p, nothing, E.DenseJacobian(zeros(1, 1))), nothing]
+        retaken = E.TRIAL_FACTOR_STATS[5][]
+        got = task_local_storage(:esi_jac_reuse, cache) do
+            task_local_storage(:esi_jac_leaf, ("leaf", Float64[], p)) do
+                failed, reused = E._rosenbrock_stages(m, ctx, u, p, 0.0, 0.5)
+                @test reused && !all(isfinite, failed.u1)
+                @test failed.nf == 2
+                E.rosenbrock_stages(m, ctx, u, p, 0.0, 0.5)
+            end
+        end
+        @test isequal(got.u1, own.u1)
+        @test got.nf == 4
+        @test E.TRIAL_FACTOR_STATS[5][] == retaken + 1
+    end
+
+    @testset "the first trial step uses its own Jacobian" begin
+        E = EarthSciIntegrator
+        op = E.ForcedDecay()
+        ctx = E.RosenbrockContext(op, LinsolveSpec(:dense_lu, true), E.structure(op), true, Int[])
+        m = E.method_for(TABLEAUS["ROS2"])
+        u, p = [1.0e200], [1.0e200, 3.0]
+        cache = E.TrialJacobians(0.0, nothing, true)
+        retaken = E.TRIAL_FACTOR_STATS[5][]
+        st = task_local_storage(:esi_jac_reuse, cache) do
+            task_local_storage(:esi_jac_leaf, ("leaf", Float64[], p)) do
+                E.rosenbrock_stages(m, ctx, u, p, 0.0, 0.5)
+            end
+        end
+        @test !all(isfinite, st.u1)
+        @test st.nf == 2
+        @test E.TRIAL_FACTOR_STATS[5][] == retaken
+    end
+
+    @testset "the second run releases unmatched trial factors" begin
+        E = EarthSciIntegrator
+        op = E.ForcedDecay()
+        ctx = E.RosenbrockContext(op, LinsolveSpec(:dense_lu, true), E.structure(op), true, Int[])
+        m = E.method_for(TABLEAUS["ROS2"])
+        u, p = [2.0], [1.0, 3.0]
+        cache = E.TrialJacobians(0.0, nothing, true)
+        task_local_storage(:esi_jac_reuse, cache) do
+            task_local_storage(:esi_jac_leaf, ("leaf", Float64[], p)) do
+                E.rosenbrock_stages(m, ctx, u, p, 0.0, 1.0)
+                pair = E.new_pair()
+                first, unmatched = E.with_trial_role(true, :first, pair) do
+                    step = E.rosenbrock_stages(m, ctx, u, p, 0.0, 0.5)
+                    step, E.rosenbrock_stages(m, ctx, step.u1, p, 0.5, 0.5)
+                end
+                second = E.with_trial_role(true, :second, pair) do
+                    E.rosenbrock_stages(m, ctx, unmatched.u1, p, 1.0, 0.5)
+                end
+                @test second.F === first.F
+                @test all(isempty, values(cache.factors))
+            end
+        end
+    end
+
     @testset "block_lu and dense_lu give the same run" begin
         cfg(ls) = Dict(
             "esm_integrator" => "0.1.0", "model" => "toy:photostationary_cells",
