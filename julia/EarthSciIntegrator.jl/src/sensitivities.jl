@@ -57,9 +57,9 @@ With `dt_tangents = true` the adaptive leaves' step sizes depend on the inputs
 too (spec/adjoint.md §2.3): the derivative of what a run with its own
 controller gives, for the same accept and reject decisions. It is not the
 derivative `gradient` takes. The leaves' rejected steps are taken again. It
-needs explicit or Rosenbrock methods on the adaptive leaves, no switching
-surfaces in them, and no other step size that depends on the state; any other
-run is refused.
+needs explicit or Rosenbrock methods on the adaptive leaves, no step of
+theirs that crosses a switching surface, and no other step size that depends
+on the state; any other run is refused.
 """
 function sensitivities(run::Run; wrt = String[], directions = [], chunk::Integer = 8, dt_tangents::Bool = false)
     chunk >= 1 || throw(ArgumentError("chunk must be at least 1, got $chunk"))
@@ -117,8 +117,6 @@ function check_moving_steps(run::Run)
             n.method isa Union{ButcherERK, ShuOsherERK, RosenbrockMethod} ||
                 bad("adaptive leaf $(n.id) uses $(n.tab.name); only explicit and Rosenbrock methods are implemented")
             n.dae === nothing || bad("adaptive leaf $(n.id) is an index-1 DAE, which is not implemented")
-            leaf_switching(n, run.p) === nothing ||
-                bad("adaptive leaf $(n.id) locates switching surfaces, whose times would move too, which is not implemented")
         end
     end
     return nothing

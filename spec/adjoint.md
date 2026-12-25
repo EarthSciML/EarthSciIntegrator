@@ -115,7 +115,7 @@ The default is `dt_tangents = false`, since it differentiates the map the adjoin
 - Every decision (accept or reject, stop step, clip, a dead band or bound of the controller) is taken on the values. The accepted steps keep the recorded values of $t_n$ and $h_n$, and the replay fails if its steps, rejections or clips are not the recorded ones.
 - $h_n$ and $t_n$ carry tangents, from the first step's estimate on (methods.md §9). A stop step ends at a fixed time $t_s$, so $dh_n = -dt_n$.
 - A bound or dead band that is active gives the step no tangent of its own. A zero error norm has none either.
-- Macro steps, and substeps of a fixed number, do not move. A run is refused when another step size depends on the state (`step.limits` or a subcycle's `limits` that name a limit, a grouped subcycle), or when an adaptive leaf uses an implicit method other than Rosenbrock, is an index-1 DAE, or has switching surfaces, whose located times would move too.
+- Macro steps, and substeps of a fixed number, do not move. A run is refused when another step size depends on the state (`step.limits` or a subcycle's `limits` that name a limit, a grouped subcycle), or when an adaptive leaf uses an implicit method other than Rosenbrock, or is an index-1 DAE. A leaf with switching surfaces holds each step's mode, as on the frozen tape (methods.md §16.7), and a run in which one of its steps crosses a surface is refused, since the located time would move too.
 
 Both modes are decided (D40). A `Dual` whose value type is f64 satisfies D13's "error norms are always f64" (D41), so with `dt_tangents = true` the partials flow through the norm into the controller; with `dt_tangents = false` they are stripped before it.
 

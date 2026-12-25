@@ -175,6 +175,22 @@ so nothing reads the value. A property of the plan, fixed when it is loaded.
 """
 needs_end_value(leaf::LeafNode, isroot::Bool) = isroot || !(leaf.dt === :step || leaf.dt === :accumulated)
 
+# A vector's values, for the switching decisions, which are taken on them.
+_values(x) = eltype(x) <: Float64 ? x : map(primal, x)
+
+"""
+A step whose size carries a tangent crosses a switching surface: the
+crossing's time would move with the inputs, which is not implemented
+(spec/adjoint.md §2.3).
+"""
+refuse_moving_crossing(leaf, t, h) = throw(
+    UnsupportedError(
+        "sensitivities with dt_tangents = true: leaf $(leaf.id) crosses a switching surface in the step from " *
+            "t = $(_f64(t)) of size $(_f64(h)); the time of the crossing would move too, which is not implemented " *
+            "(spec/adjoint.md §2.3)"
+    )
+)
+
 """
     leaf_forward(leaf, cs, u, p, ta, tb, path, Δmacro, stops; sample, end_value, step_params, recorded) -> LeafOutcome
 
@@ -236,7 +252,7 @@ function _leaf_forward(leaf, cs::StepController{T}, u0, p, ta, tb, path, Δmacro
     ctx = leaf.method isa RosenbrockMethod ? rosenbrock_context(leaf, sw) : nothing
     swops = sw === nothing ? leaf.ops : Switched(leaf.ops, sw)
     fsw(pp) = (out, x, τ) -> eval_rhs!(out, swops, x, pp, τ)
-    mon = sw === nothing ? Float64[] : sw_begin!(sw, u, p, ta, Δ)
+    mon = sw === nothing ? Float64[] : sw_begin!(sw, _values(u), _values(p), ta, Δ)
     # A located crossing (§16.6): the step's start and the bracket (lo, hi]
     # of sizes its first crossing lies in.
     event = nothing
@@ -328,7 +344,8 @@ function _leaf_forward(leaf, cs::StepController{T}, u0, p, ta, tb, path, Δmacro
             push!(rec.steps, (_f64(t), _f64(h)))
             rec.accepted += 1
             if sw !== nothing
-                mon, _ = sw_after_step!(sw, mon, u, p, t, ts, h)
+                mon, changed = sw_after_step!(sw, mon, _values(u), _values(p), _f64(t), ts, _f64(h))
+                changed && T !== Float64 && refuse_moving_crossing(leaf, t, h)
             end
             t = convert(T, ts)
             fsal = nothing
@@ -377,7 +394,8 @@ function _leaf_forward(leaf, cs::StepController{T}, u0, p, ta, tb, path, Δmacro
             if !res.singular && accepts(leaf.controller, cc, E, q)
                 tnew = isstop ? convert(T, ts) : t + h
                 if sw !== nothing && !is_event &&
-                        sw_crossed(mon, with_step_start(() -> monitors(sw, unew, p, tnew), t))
+                        sw_crossed(mon, with_step_start(() -> monitors(sw, _values(unew), _values(p), _f64(tnew)), t))
+                    T === Float64 || refuse_moving_crossing(leaf, t, h)
                     # spec/methods.md §16.6: the step crosses a switching
                     # surface. It is not taken; the crossing is located and
                     # the next attempt ends there.
@@ -445,7 +463,8 @@ function _leaf_forward(leaf, cs::StepController{T}, u0, p, ta, tb, path, Δmacro
         res.dq === nothing || (qint = qint + res.dq)
         u = unew
         if sw !== nothing
-            mon, changed = sw_after_step!(sw, mon, u, p, t, tnew, h)
+            mon, changed = sw_after_step!(sw, mon, _values(u), _values(p), _f64(t), _f64(tnew), _f64(h))
+            changed && T !== Float64 && refuse_moving_crossing(leaf, t, h)
             changed && (fsal = nothing)
         end
         t = tnew
@@ -600,9 +619,8 @@ function _leaf_replay(leaf, u0, p, rec, stops, held; states, visit, qacc, qheld)
     # sliding step, which combines both sides, is refused.
     sw = leaf_switching(leaf, p)
     differentiating = states !== nothing || eltype(u) <: ForwardDiff.Dual || eltype(p) <: ForwardDiff.Dual
-    _primal(x) = eltype(x) <: Float64 ? x : map(primal, x)
     if sw !== nothing
-        mon = sw_begin!(sw, _primal(u), _primal(p), rec.t, rec.dt)
+        mon = sw_begin!(sw, _values(u), _values(p), rec.t, rec.dt)
     end
     swops = sw === nothing ? leaf.ops : Switched(leaf.ops, sw)
     lb = filter(b -> b.second === :leaf, leaf.bindings)
@@ -626,7 +644,7 @@ function _leaf_replay(leaf, u0, p, rec, stops, held; states, visit, qacc, qheld)
             # own entries (D279): no copy of `p` per step.
             sp = if sw !== nothing && differentiating
                 eltype(p) <: Float64 ? StepParams(p, pp, lb, held_shifts(sw, length(pp))) :
-                    StepParams(held_parameters(sw, _primal(pp)))
+                    StepParams(held_parameters(sw, _values(pp)))
             else
                 StepParams(p, pp, lb, Float64[])
             end
@@ -651,7 +669,7 @@ function _leaf_replay(leaf, u0, p, rec, stops, held; states, visit, qacc, qheld)
             hprev = h
         end
         if sw !== nothing
-            mon, changed = sw_after_step!(sw, mon, _primal(u), _primal(p), t, tnew, h)
+            mon, changed = sw_after_step!(sw, mon, _values(u), _values(p), t, tnew, h)
             changed && (tk1_next = nothing)
         end
         visit === nothing || visit(tnew, u)

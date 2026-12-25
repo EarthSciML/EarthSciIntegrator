@@ -146,6 +146,44 @@ same_tangents(S, R) = S.names == R.names && S.times == R.times && S.states == R.
         @test same_steps
     end
 
+    # x' = -a x (1 + x) before t = `at` and 10 times that after: a leaf with a
+    # switching surface keeps each step's mode, and a step that crosses the
+    # surface is refused, since the crossing's time would move too.
+    @testset "moving steps of a leaf with switching surfaces, $alg" for alg in ("BS3", "Rodas4")
+        function switched(at)
+            model = JSON.parsefile(joinpath(CONF, "toys", "switch_cross.esm"))
+            m = model["models"]["M"]
+            m["variables"]["x"]["default"] = 1.0
+            m["variables"]["a"]["default"] = 0.01
+            rate(c) = Dict("op" => "*", "args" => Any[c, "a", "x", Dict("op" => "+", "args" => Any[1, "x"])])
+            m["equations"][1]["rhs"] = Dict("op" => "ifelse", "args" => Any[Dict("op" => "<", "args" => Any["t", at]), rate(-1), rate(-10)])
+            rc = JSON.parsefile(joinpath(CONF, "switching", "cross.TRBDF2.run.json"))
+            rc["schedule"]["alg"] = alg
+            # At the case's tight tolerance the moving steps change the
+            # derivative by less than differences can show.
+            merge!(rc["schedule"]["control"], Dict("reltol" => 1.0e-5, "abstol" => 1.0e-7))
+            alg == "Rodas4" && (rc["schedule"]["linsolve"] = "dense_lu")
+            dir = mktempdir()
+            write(joinpath(dir, "model.esm"), JSON.json(model))
+            rc["model"] = joinpath(dir, "model.esm")
+            write(joinpath(dir, "run.json"), JSON.json(rc))
+            write_plan(plan(joinpath(dir, "run.json")), joinpath(dir, "plan"))
+            run, _ = build_plan_run(joinpath(dir, "plan"))
+            return forward!(run; history = true)
+        end
+        run = switched(1000)
+        @test any(n -> n isa EarthSciIntegrator.LeafNode && EarthSciIntegrator.leaf_switching(n, run.p) !== nothing, EarthSciIntegrator.allnodes(run.root))
+        S = sensitivities(run; wrt = ["params:M.a"], dt_tangents = true)
+        @test S.states[end] != sensitivities(run; wrt = ["params:M.a"]).states[end]
+        i = findfirst(==("M.a"), run.prob.pnames)
+        a = run.p[i]
+        rerun(s) = (run.p[i] = a * (1 + s); copy(forward!(run; history = true).u))
+        @test difference(S, 1, rerun; scale = a) <= 1.0e-7
+        crossing = switched(75)
+        @test_throws "crosses a switching surface" sensitivities(crossing; wrt = ["params:M.a"], dt_tangents = true)
+        @test all(isfinite, sensitivities(crossing; wrt = ["params:M.a"]).states[end])
+    end
+
     # Every kind of input of a planned run, which starts from its `ic`
     # equation: a parameter, a field and data, the last two read by it too.
     @testset "planned run with fields, data and an initial condition" begin
