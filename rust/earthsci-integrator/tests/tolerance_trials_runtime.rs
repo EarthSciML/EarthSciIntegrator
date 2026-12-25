@@ -621,6 +621,7 @@ fn a_reused_matrix_that_leaves_a_non_finite_state_is_retaken() {
         switching: Default::default(),
         handed: Default::default(),
         shapes: Default::default(),
+        initial_condition: None,
     };
     let config = RunConfig::from_value(&json!({
         "esm_integrator": "0.1.0", "model": "toy:relax", "step": {"dt": 1.0},
