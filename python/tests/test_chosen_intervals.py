@@ -88,17 +88,18 @@ def plain_of(spec):
     return PlainSchedule(spec.problem, spec.config, maps=PLAIN_MAPS, limits=PLAIN_LIMITS)
 
 
-def compared(spec, *, state_rtol=1e-12, time_rtol=1e-12):
+def compared(spec, *, plain=None, state_rtol=1e-12, time_rtol=1e-12):
     """Compare a run with the plain one, and with its own replay and spans."""
     result = run(spec)
     assert result.succeeded, result.failure
-    plain = plain_of(spec)
+    plain = plain or plain_of(spec)
     stops = [
         node.phase + k * node.period
         for node in _every_nodes(spec.config.schedule)
         for k in range(1 + int(1.0 / node.period))
         if 0.0 < node.phase + k * node.period < 1.0
     ]
+    stops += spec.forcing_times.tolist()
     states = plain.run(0.0, 1.0, spec.output_times.tolist(), stops)
     np.testing.assert_allclose(result.states[1:], states, rtol=state_rtol)
     np.testing.assert_array_equal(result.times[1:], spec.output_times)
