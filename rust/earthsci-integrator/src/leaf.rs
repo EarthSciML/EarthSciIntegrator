@@ -696,6 +696,10 @@ pub struct LeafSpec<T: Scalar> {
     /// IMEX Euler: per operator, whether it is in the implicit part
     /// (run-config §4.5); empty for other methods.
     pub imex_implicit: Vec<bool>,
+    /// The calls made of each of `ops` then of each of `frozen`: in a
+    /// group, by any leaf of its child that has the operator, because a
+    /// trial keeps an operator's held inputs for all of them.
+    pub(crate) calls: Vec<Vec<Call>>,
     /// Workspaces kept across invocations, one per invocation in flight.
     pub work: Mutex<Vec<LeafWork<T>>>,
     /// The model-state buffers of [`Bound`], kept across invocations, one
@@ -3380,9 +3384,10 @@ impl<T: Scalar> Bound<'_, T> {
     /// operators, and of its frozen ones, at the leaf state `u`, into the
     /// invocation's held values. Call it after [`set_step`](Bound::set_step).
     pub fn hold_inputs(&self, u: &[T], p: &[f64], t: f64) {
-        for op in self.leaf.ops.iter().chain(self.leaf.frozen.iter()) {
+        let ops = self.leaf.ops.iter().chain(self.leaf.frozen.iter());
+        for (op, calls) in ops.zip(&self.leaf.calls) {
             if op.holds() {
-                self.model(u, &[], |uu, _| op.hold(uu, p, t));
+                self.model(u, &[], |uu, _| op.hold_for(calls, uu, p, t));
             }
         }
     }
@@ -3412,11 +3417,9 @@ impl<T: Scalar> Bound<'_, T> {
     }
 
     fn visit_held_key(&self, visit: &mut dyn FnMut(&[f64]) -> bool) -> bool {
-        self.leaf
-            .ops
-            .iter()
-            .chain(&self.leaf.frozen)
-            .all(|op| op.visit_held_key(visit))
+        let mut ops = self.leaf.ops.iter().chain(&self.leaf.frozen);
+        let mut calls = self.leaf.calls.iter();
+        ops.all(|op| op.visit_held_key(calls.next().map_or(&[], |c| c), visit))
     }
 
     /// The frozen operators' sum over the leaf's DOFs, or an empty vector
