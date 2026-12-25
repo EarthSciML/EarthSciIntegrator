@@ -7,7 +7,7 @@ that cannot be factored, or a stage that does not converge, is reported in the r
 never raised. The attempt counts no work after such a failure.
 """
 
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -46,23 +46,49 @@ class PreviousStep(NamedTuple):
     t: jax.Array
 
 
+class Factored(NamedTuple):
+    """The factored matrix of a step, with which later steps of the same size may solve."""
+
+    factors: Any
+    usable: jax.Array
+    """bool"""
+    fault: DocumentFault
+    """The first check that failed in forming the Jacobian, if any."""
+
+
+def factor_step(
+    linear: Linearized, u: jax.Array, t: jax.Array, h: jax.Array, gamma: float
+) -> Factored:
+    """Factor the matrix I / (h gamma) - J of a step of size `h` from the state `u` at `t`."""
+    jacobian = linear.jac(u, t)
+    factors, usable = linear.factor(jacobian.value, 1.0 / (h * gamma))
+    return Factored(factors, jnp.all(usable), jacobian.fault)
+
+
 class _Attempt:
     """A step attempt while its stages are written out one after another.
 
     It holds the factors of the step's matrix and collects the work, the failure and the
-    first failed check. After one of the last two, nothing more is counted.
+    first failed check. After one of the last two, nothing more is counted. With `kept`,
+    it solves with an earlier step's factors and forms none.
     """
 
     def __init__(
-        self, linear: Linearized, u: jax.Array, t: jax.Array, h: jax.Array, gamma: float
+        self,
+        linear: Linearized,
+        u: jax.Array,
+        t: jax.Array,
+        h: jax.Array,
+        gamma: float,
+        kept: Factored | None = None,
     ) -> None:
         self.linear, self.u, self.h, self.gamma = linear, u, h, gamma
         self.sigma = 1.0 / (h * gamma)
-        jacobian = linear.jac(u, t)
-        self.factors, usable = linear.factor(jacobian.value, self.sigma)
-        self.fault = jacobian.fault
-        self.failure = jnp.where(jnp.all(usable), Failure.NONE, Failure.SINGULAR_MATRIX)
-        self.work = Work(jnp.int64(0), jacobians=jnp.int64(1), factorizations=jnp.int64(1))
+        made = factor_step(linear, u, t, h, gamma) if kept is None else kept
+        self.factors, self.fault = made.factors, made.fault
+        self.failure = jnp.where(made.usable, Failure.NONE, Failure.SINGULAR_MATRIX)
+        formed = jnp.int64(kept is None)
+        self.work = Work(jnp.int64(0), jacobians=formed, factorizations=formed)
         self.rate = jnp.float64(1.0)
 
     @property
@@ -226,6 +252,7 @@ def linearized_step(
     t: jax.Array,
     h: jax.Array,
     theta: float = 1.0,
+    kept: Factored | None = None,
 ) -> ImplicitResult:
     """Take one linearly implicit step, with everything evaluated at the start of the step.
 
@@ -233,7 +260,10 @@ def linearized_step(
     sum of `parts` and `linear` gives J, the Jacobian of the implicit part. This is the
     linearized form of BackwardEuler, of the theta method, and of implicit-explicit Euler
     with its explicit part first.
+
+    With `kept`, what `factor_step` returned for an earlier step of the same size and
+    `theta`, it takes J from that step.
     """
-    attempt = _Attempt(linear, u, t, h, theta)
+    attempt = _Attempt(linear, u, t, h, theta, kept)
     slope = add_up([attempt.evaluate(part, u, t) for part in parts])
     return attempt.result(u + attempt.solve(slope / theta))

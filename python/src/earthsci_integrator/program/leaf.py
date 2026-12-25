@@ -154,7 +154,7 @@ def _with_table_steps(node: LeafNode, context: BuildContext, system: _System) ->
     `ReturnCode.ConvergenceFailure` and a state outside the domain as
     `ReturnCode.DomainViolation`.
     """
-    tolerances = _tolerances(node, system.positions, context)
+    tolerances = tolerances_of(node, system.positions, context)
     method = step_method(node, context, system.positions, tolerances)
     counted_here = tableau(node.alg).family not in COUNTED_BY_HOST
     table_number = context.table_numbers[node.id]
@@ -290,7 +290,7 @@ def _with_chosen_steps(node: LeafNode, context: BuildContext, system: _System) -
     """
     control, domain = node.control, node.domain
     controller = Controller.of(control.controller, tableau(node.alg))
-    tolerances = _tolerances(node, system.positions, context)
+    tolerances = tolerances_of(node, system.positions, context)
     method = step_method(node, context, system.positions, tolerances)
     bounded = _mask_of(domain.nonnegative, system.positions, context)
     clips = domain.on_violation == "clip" and bool(bounded.any())
@@ -522,7 +522,7 @@ def _select[T](take: jax.Array, new: T, old: T) -> T:
     return jax.tree.map(lambda x, y: jnp.where(take, x, y), new, old)
 
 
-def _tolerances(node: LeafNode, positions: np.ndarray, context: BuildContext) -> Tolerances:
+def tolerances_of(node: LeafNode, positions: np.ndarray, context: BuildContext) -> Tolerances:
     """Return the tolerances of a leaf's states. A state that `abstol` leaves out has 1e-6."""
     given = node.control.abstol
     if isinstance(given, Mapping):

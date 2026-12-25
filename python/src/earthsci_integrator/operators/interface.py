@@ -9,6 +9,7 @@ Every call takes the whole model state `u` in canonical order, the parameter vec
 the time `t` in seconds and the forcing buffers.
 """
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Literal, NamedTuple, Protocol
 
@@ -74,8 +75,11 @@ class MatrixLayout(Protocol):
     """
 
     @property
-    def structure(self) -> Literal["dense", "block_diagonal", "cell_block", "column"]:
-        """The structure's name in the specification."""
+    def structure(
+        self,
+    ) -> Literal["dense", "block_diagonal", "sparse_block", "cell_block", "column"]:
+        """The structure's name in the specification. `sparse_block` is this runtime's own
+        name for block-diagonal storage without the entries that are always zero."""
 
     @property
     def positions(self) -> np.ndarray:
@@ -91,6 +95,9 @@ class DenseLayout:
     """No structure: entry (row, column) of an array of N by N."""
 
     positions: np.ndarray
+    pattern: tuple[np.ndarray, np.ndarray] | None = None
+    """The rows and the columns of the entries that may be nonzero off the diagonal, if they
+    are known. A solver may then eliminate only those."""
     structure: Literal["dense"] = field(default="dense", init=False)
 
     @property
@@ -114,6 +121,29 @@ class BlockDiagonalLayout:
     @property
     def shape(self) -> tuple[int, int, int]:
         return (self.block_size, self.block_size, self.cells)
+
+
+@dataclass(frozen=True, eq=False)
+class SparseBlockLayout:
+    """The blocks of a `BlockDiagonalLayout` without the entries that are always zero.
+
+    The array is indexed (entry, cell). Every cell has the same entries, and each only once.
+    """
+
+    positions: np.ndarray
+    cells: int
+    rows: np.ndarray
+    columns: np.ndarray
+    """The place of each entry in the block."""
+    structure: Literal["sparse_block"] = field(default="sparse_block", init=False)
+
+    @property
+    def block_size(self) -> int:
+        return self.positions.size // self.cells
+
+    @property
+    def shape(self) -> tuple[int, int]:
+        return (self.rows.size, self.cells)
 
 
 class Operator(Protocol):
@@ -148,6 +178,36 @@ class Operator(Protocol):
 
     def ft(self, u: jax.Array, p: jax.Array, t: jax.Array, forcing: Forcing) -> Evaluation:
         """Return the partial time derivative of the tendency of each state in `writes`."""
+
+
+class Samples(NamedTuple):
+    """The values of some observeds, by name."""
+
+    values: Mapping[str, jax.Array]
+    fault: DocumentFault
+
+
+class SamplingOperator(Operator, Protocol):
+    """An operator that can be given the values of observeds it reads.
+
+    A `split_explicit` node evaluates these at other states or times than the rest of the
+    operator (spec/operator-interface.md §8.6). To the operator they are then constants, so
+    its Jacobian has no part from them. Its `reads` and `layout` leave out what it reads
+    only through the observeds it is given.
+    """
+
+    @property
+    def observeds(self) -> tuple[str, ...]:
+        """The names of the observeds it can be given."""
+
+    def sample(
+        self, names: tuple[str, ...], u: jax.Array, p: jax.Array, t: jax.Array, forcing: Forcing
+    ) -> Samples:
+        """Return the values of the named observeds at a state."""
+
+    def given(self, values: Mapping[str, jax.Array]) -> "SamplingOperator":
+        """Return the operator that reads these values in place of the observeds. Its
+        `sample` reads them too."""
 
 
 class MapOperator(Protocol):

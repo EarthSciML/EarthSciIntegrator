@@ -13,6 +13,7 @@ from ..schedule import (
     RunConfig,
     ScheduleNode,
     SolveNode,
+    SplitExplicitNode,
     StepOptions,
     SubcycleNode,
     children,
@@ -34,7 +35,7 @@ class BuildContext:
     node_numbers: Mapping[str, int]
     """Every node."""
     leaf_numbers: Mapping[str, int]
-    """`leaf` and `coupled` nodes: the entries of `Counts`."""
+    """`leaf`, `coupled` and `split_explicit` nodes: the entries of `Counts`."""
     table_numbers: Mapping[str, int]
     """Those whose steps the host computes: the entries of `SegmentInputs.tables`."""
     adaptive_numbers: Mapping[str, int]
@@ -43,6 +44,9 @@ class BuildContext:
     """`solve` nodes: the entries of `Carry.warm`."""
     every_numbers: Mapping[str, int]
     """`every` nodes: the entries of `Carry.fired` and the columns of `SegmentInputs.fires`."""
+    held_numbers: Mapping[tuple[str, str], int]
+    """The frozen operators with a period of `split_explicit` nodes, by the ids of the node and
+    the operator: the entries of `Carry.held`."""
 
 
 def build_context(spec: RunSpec) -> BuildContext:
@@ -56,16 +60,25 @@ def build_context(spec: RunSpec) -> BuildContext:
         config=spec.config,
         options=spec.options,
         node_numbers=_number(node.id for node in nodes),
-        leaf_numbers=_number(leaf.id for leaf in leaves),
+        leaf_numbers=_number(
+            node.id for node in nodes if isinstance(node, StepOptions | SplitExplicitNode)
+        ),
         table_numbers=_number(leaf.id for leaf in leaves if leaf.id in in_tables),
         adaptive_numbers=_number(leaf.id for leaf in leaves if leaf.is_adaptive),
         solve_numbers=_number(node.id for node in nodes if isinstance(node, SolveNode)),
         every_numbers=_number(node.id for node in nodes if isinstance(node, EveryNode)),
+        held_numbers=_number(
+            (node.id, entry.operator)
+            for node in nodes
+            if isinstance(node, SplitExplicitNode)
+            for entry in node.frozen
+            if entry.period is not None
+        ),
     )
 
 
-def _number(ids: Iterable[str]) -> dict[str, int]:
-    return {node_id: number for number, node_id in enumerate(ids)}
+def _number[Name](names: Iterable[Name]) -> dict[Name, int]:
+    return {name: number for number, name in enumerate(names)}
 
 
 def _with_host_times(node: ScheduleNode, interval_known: bool) -> frozenset[str]:

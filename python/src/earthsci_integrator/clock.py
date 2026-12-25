@@ -22,6 +22,7 @@ from .schedule import (
     EveryNode,
     ScheduleNode,
     SequenceNode,
+    SplitExplicitNode,
     StepOptions,
     StrangNode,
     SubcycleNode,
@@ -213,8 +214,9 @@ def schedule_visits(
 
     Returns the visits of the nodes that do or record something, in the order they finish
     within a macro step, which is the tape's order. `sequence`, `strang` and `every` nodes
-    have none, and nothing below a `subcycle` that chooses its substeps does either. The
-    second result is `RunClock.fires`.
+    have none, nor do `split_explicit` nodes, whose steps follow from their intervals. Nothing
+    below a `subcycle` that chooses its substeps has any either. The second result is
+    `RunClock.fires`.
     """
     macro = np.arange(bounds.size - 1)
     fires = np.zeros((macro.size, len(context.every_numbers)), bool)
@@ -226,6 +228,8 @@ def schedule_visits(
             case SequenceNode():
                 for child in node.children:
                     enter(child, macro, t0, t1)
+                return
+            case SplitExplicitNode():
                 return
             case StrangNode():
                 middle = midpoint(np, t0, t1)
