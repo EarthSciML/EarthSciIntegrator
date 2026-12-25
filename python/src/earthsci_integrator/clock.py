@@ -291,12 +291,15 @@ def build_clock(spec: RunSpec, context: BuildContext) -> RunClock:
     `every` node whose interval begins in an epoch of the data before that of the macro step.
     """
     stops = stop_times(spec)
+    catches_up = spec.forcing_times.size > 0 and len(context.every_numbers) > 0
     if context.has_limited_steps:
-        _refuse_older_data(spec, (), np.empty(0))
+        if catches_up:
+            _refuse_older_data(spec, (), np.empty(0))
         return _limited_clock(spec, stops)
     macro = _macro_steps(spec, stops)
     clock = clock_over(spec, context, macro, stops)
-    _refuse_older_data(spec, schedule_visits(context, macro.bounds), macro.bounds)
+    if catches_up:
+        _refuse_older_data(spec, schedule_visits(context, macro.bounds), macro.bounds)
     return clock
 
 
