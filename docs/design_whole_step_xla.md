@@ -396,6 +396,7 @@ Suggested order: M0 → M1 → M3's solver primitives (testable on their own aga
 |---|---|
 | Rare branches (the pivoted LU fallback, the later rungs of the `recover` ladder) are left to a host replay (§2.3, §2.4, §3.1, §3.2). | A runtime without a host stepper has every recovery the specification defines inside the program. Replay on a host stepper is an alternative for a runtime that has one (spec/device.md §8). |
 | Parts of a schedule that cannot be lowered run on the host between lowered parts (`XlaNode`, §3.2). | Nothing crosses between host and device except at stops, so a device stepper runs the whole schedule or refuses it (spec/device.md §2, §3). |
-| The error norm is a fixed balanced tree (§2.4, §2.5). | Two orders: sequential in the reference-order configuration, a fixed balanced tree otherwise (spec/device.md §6). |
+| The error norm is a fixed balanced tree (§2.4, §2.5). | A fixed order that depends only on the number of terms; which one is the runtime's choice (spec/device.md §6). |
+| Bitwise agreement with the host is the aim wherever the arithmetic order can be kept, and unrolled and looped stages agree bitwise (§5, §6). | Bitwise only run to run and across a restart; everything else agrees to tolerance. A configuration that matches the host bit for bit is optional (spec/device.md §6.3, §15). |
 | The adjoint, the tape, switching surfaces and lane pools stay on the host at first (§3.1). | They are in the chapter's scope: a runtime without a host stepper runs them on the device (spec/device.md §7, §9, §10). |
 | A `backend: "host"` stepper stays available for profiling and bisecting (§2.7). | A runtime whose only stepper is a device stepper accepts both values and runs that stepper (spec/device.md §14). |
