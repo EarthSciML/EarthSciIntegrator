@@ -17,11 +17,10 @@ import numpy as np
 import pytest
 
 from earthsci_integrator import ConfigError, RunError, replay, run
+from earthsci_integrator.host import driver, streams
 from earthsci_integrator.host import run_files as host_files
-from earthsci_integrator.host import streams
 from earthsci_integrator.output_checks import is_group_name, node_name
 from earthsci_integrator.problem import Problem, StateLayout
-from earthsci_integrator.program import segment
 from earthsci_integrator.schedule import Control, MacroStep, SequenceNode, StrangNode
 from exact_operators import cell_problem, small_problem
 from hand_built import Formula, leaf, with_operators
@@ -345,10 +344,10 @@ def test_programs_do_not_depend_on_the_number_of_records(tmp_path, monkeypatch):
     problem = cell_problem(5)
     node = StrangNode(id="root", children=(leaf("t", "advection"), leaf("c", "reaction")))
     traces = []
-    original = segment.build_segment
+    original = driver.build_program
 
-    def counted(root):
-        body = original(root)
+    def counted(context):
+        body = original(context)
 
         def traced(*arguments):
             traces.append(1)
@@ -356,9 +355,7 @@ def test_programs_do_not_depend_on_the_number_of_records(tmp_path, monkeypatch):
 
         return traced
 
-    from earthsci_integrator.host import driver
-
-    monkeypatch.setattr(driver, "build_segment", counted)
+    monkeypatch.setattr(driver, "build_program", counted)
     streams.read_fields.clear_cache()
     found = []
     for records in (2, 4, 16):
@@ -390,8 +387,6 @@ def test_only_the_fields_of_a_stream_leave_the_device(tmp_path, monkeypatch):
 
 
 def test_a_stream_does_not_change_the_program(tmp_path, monkeypatch):
-    from earthsci_integrator.host import driver
-
     texts = []
     original = driver.compile_segment
 
