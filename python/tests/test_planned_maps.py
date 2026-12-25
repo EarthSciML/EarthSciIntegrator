@@ -13,8 +13,17 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from earthsci_integrator import ConfigError, RunError, UnsupportedError, load_plan, replay, run
+from earthsci_integrator import (
+    ConfigError,
+    RunError,
+    UnsupportedError,
+    gradient,
+    load_plan,
+    replay,
+    run,
+)
 from earthsci_integrator.host import driver
+from earthsci_integrator.schedule import Adjoint, Functional
 from made_plans import at, derivative_of, op, unknown
 from planner import PLANNER, needs_compiler, needs_planner
 
@@ -351,3 +360,12 @@ def test_nothing_moves_to_or_from_the_host_during_a_call(plan, monkeypatch):
     monkeypatch.setattr(driver, "compile_segment", guarded)
     assert run(plan).succeeded
     assert calls
+
+
+@pytest.mark.parametrize("what", ["kept", "handed-on"])
+def test_a_gradient_is_refused(what, plan):
+    problem = plan.spec.problem if what == "kept" else replace(plan.spec.problem, kept=None)
+    functional = Functional(reduction="sum", variable="M.a", over="final")
+    config = replace(plan.spec.config, adjoint=Adjoint(functional=functional, wrt=("u0",)))
+    with pytest.raises(UnsupportedError, match=f"adjoint of a plan with {what} observeds"):
+        gradient(replace(plan.spec, problem=problem, config=config))

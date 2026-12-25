@@ -132,6 +132,9 @@ class StepResult(NamedTuple):
     `None` stands for what `StepMethod.start` returns."""
     integral: jax.Array | None = None
     """f64: the integral of `Equations.integrand` over the step, if there is one."""
+    kept: Any = None
+    """What the method's adjoint step reads of this one, a pytree of arrays, if
+    `StepSettings.for_adjoint` holds. The stage states of an explicit method."""
 
 
 class StepMethod(Protocol):
@@ -163,9 +166,11 @@ def step_method(
     """
     options = StepSettings(
         table=tableau(node.alg),
-        estimates=node.is_adaptive,
+        # An adjoint reads the accepted steps, whose sizes the tape has.
+        estimates=node.is_adaptive and not context.for_adjoint,
         stage_loop=context.options.compile_size == "loop",
         depends_on_size="leaf" in node.bind_dt.values(),
+        for_adjoint=context.for_adjoint,
     )
     if options.table.family == "rosenbrock":
         return RosenbrockMethod(options, build_linearization(node, context, positions))
@@ -188,6 +193,8 @@ class StepSettings:
     depends_on_size: bool
     """Whether a parameter is bound to the step's size. Then a slope holds for steps of
     the same size only."""
+    for_adjoint: bool = False
+    """Whether each step returns `StepResult.kept`."""
 
 
 class LastSlope(NamedTuple):
@@ -281,6 +288,7 @@ class ExplicitMethod:
             integral=_integral(
                 equations, lambda values: explicit_integral(tab, values, h), result.stages
             ),
+            kept=result.stages if settings.for_adjoint else None,
         )
 
 

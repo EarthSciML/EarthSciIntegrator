@@ -5,7 +5,7 @@ is built, and every part of the runtime takes them from here.
 """
 
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import cached_property
 from typing import cast
 
@@ -62,6 +62,17 @@ class BuildContext:
 
     integrand: Integrand | None
     """The functional that the run accumulates over time."""
+
+    for_adjoint: bool = False
+    """Whether this is a replay that keeps what the adjoint of its steps reads."""
+    map_numbers: Mapping[str, int] = field(default_factory=dict)
+    """`map` nodes, in a replay for an adjoint only. Their cursors, which count invocations,
+    follow those of the tables."""
+
+    @property
+    def map_cursors(self) -> int:
+        """The position in `Carry.cursors` of the first map."""
+        return len(self.table_numbers) + len(self.subcycle_numbers)
 
     def positions(self, node: StepOptions) -> np.ndarray:
         """Return the canonical positions of a leaf's states, ascending."""
@@ -120,8 +131,14 @@ class BuildContext:
         return (max(sizes, default=0) + 7) // 8 if self.options.history else 0
 
 
-def build_context(spec: RunSpec, *, replayed: bool = False) -> BuildContext:
-    """Return the context of a run, or of a replay, in which the host has every leaf's steps."""
+def build_context(
+    spec: RunSpec, *, replayed: bool = False, for_adjoint: bool = False
+) -> BuildContext:
+    """Return the context of a run, or of a replay, in which the host has every leaf's steps.
+
+    `for_adjoint` asks for a replay that keeps what an adjoint reads.
+    """
+    replayed = replayed or for_adjoint
     root = spec.config.schedule
     nodes = tuple(walk(root))
     leaves = [node for node in nodes if isinstance(node, StepOptions)]
@@ -149,6 +166,8 @@ def build_context(spec: RunSpec, *, replayed: bool = False) -> BuildContext:
             if entry.period is not None
         ),
         integrand=Integrand.of(spec.config, spec.problem),
+        for_adjoint=for_adjoint,
+        map_numbers=_number(node.id for node in nodes if for_adjoint and isinstance(node, MapNode)),
     )
 
 

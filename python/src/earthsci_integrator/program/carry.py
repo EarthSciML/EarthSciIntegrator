@@ -92,7 +92,8 @@ class Carry(NamedTuple):
     integrals: jax.Array
     """f64[0 or 1]: the integral of `BuildContext.integrand` from the start of the run."""
     cursors: jax.Array
-    """int32[tables, 2]: for each step table, the next invocation and the next row."""
+    """int32[tables + maps, 2]: for each step table, the next invocation and the next row, and
+    for each of `BuildContext.map_numbers` the next invocation."""
     invocations: jax.Array
     """int32[leaves]: the invocations of each adaptive leaf in this call, indexed by
     `leaf_numbers`."""
@@ -274,9 +275,7 @@ def initial_carry(
         fired=jnp.full(len(context.every_numbers), t0, jnp.float64),
         warm=(),
         integrals=jnp.zeros(0 if context.integrand is None else 1, jnp.float64),
-        cursors=jnp.zeros(
-            (len(context.table_numbers) + len(context.subcycle_numbers), 2), jnp.int32
-        ),
+        cursors=initial_cursors(context),
         invocations=jnp.zeros(leaves, jnp.int32),
         counts=Counts(
             accepted=jnp.zeros(leaves, jnp.int64),
@@ -287,6 +286,11 @@ def initial_carry(
         status=no_fault(),
     )
     return carry._replace(records=record_buffers(context, carry, **rows))
+
+
+def initial_cursors(context: BuildContext) -> jax.Array:
+    """Return `Carry.cursors` before the first invocation."""
+    return jnp.zeros((context.map_cursors + len(context.map_numbers), 2), jnp.int32)
 
 
 def record_buffers(
