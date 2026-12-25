@@ -8,6 +8,7 @@ from earthsci_integrator.problem import Problem, StateLayout
 from earthsci_integrator.schedule import (
     Control,
     Domain,
+    ImexPartition,
     LinsolveSpec,
     MacroStep,
     MapNode,
@@ -135,6 +136,28 @@ RUNS = {
         stiff_problem(),
         sequence(leaf("only", "linear", alg="Rodas4", dt=None, control=TIGHT, linsolve=DENSE)),
         0.25,
+        (),
+    ),
+    "Theta, fixed": lambda: (
+        cell_problem(CELLS),
+        sequence(transport(), chemistry("Theta", dt=0.04, theta=0.6)),
+        0.1,
+        (),
+    ),
+    "IMEXEuler, fixed": lambda: (
+        cell_problem(CELLS),
+        sequence(
+            leaf(
+                "both",
+                "advection",
+                "reaction",
+                alg="IMEXEuler",
+                dt=0.04,
+                imex=ImexPartition(("advection",), ("reaction",)),
+                linsolve=DENSE,
+            )
+        ),
+        0.1,
         (),
     ),
     "strang, subcycle and map": lambda: (limited_problem(), SPLIT, 0.25, (0.5,)),
