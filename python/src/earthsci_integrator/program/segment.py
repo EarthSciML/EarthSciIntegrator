@@ -11,6 +11,7 @@ from .carry import (
     Carry,
     Interval,
     Local,
+    MacroParts,
     MacroStepFunction,
     NodeFunction,
     SegmentInputs,
@@ -41,17 +42,22 @@ def begin_segment(carry: Carry) -> Carry:
 
 
 def macro_interval(carry: Carry, inputs: SegmentInputs) -> Interval:
-    """Return the interval of the next macro step."""
+    """Return the interval of the next macro step, or of the next part of one."""
     row = carry.clock.done_in_segment
-    return make_interval(inputs.macro_t0[row], inputs.macro_t1[row])
+    interval = make_interval(inputs.macro_t0[row], inputs.macro_t1[row])
+    if inputs.parts is None:
+        return interval
+    macro_dt = inputs.parts.macro_dt[row]
+    return interval._replace(dt=macro_dt, macro_dt=macro_dt)
 
 
-def end_macro(carry: Carry, interval: Interval) -> Carry:
-    """Return `carry` with its clock moved to the end of a macro step."""
+def end_macro(carry: Carry, interval: Interval, parts: MacroParts | None = None) -> Carry:
+    """Return `carry` with its clock moved to the end of a macro step, or of a part of one."""
     clock = carry.clock
+    completed = 1 if parts is None else parts.ends[clock.done_in_segment]
     return carry._replace(
         clock=clock._replace(
-            macro_index=clock.macro_index + 1,
+            macro_index=clock.macro_index + completed,
             t=interval.t1,
             done_in_segment=clock.done_in_segment + 1,
         )
@@ -114,7 +120,7 @@ def repeat_macro_step(take: MacroStepFunction) -> SegmentProgram:
 
         def macro_step(carry: Carry) -> Carry:
             attempted, interval = take(carry, inputs)
-            after = commit(carry, end_macro(attempted, interval))
+            after = commit(carry, end_macro(attempted, interval, inputs.parts))
             if inputs.checkpoint_slot is None:
                 return after
             row = carry.clock.done_in_segment

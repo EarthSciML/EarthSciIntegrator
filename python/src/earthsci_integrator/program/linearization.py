@@ -44,6 +44,7 @@ from ..operators.interface import (
 from ..schedule import LinsolveSpec, PrecisionRoles, SolveNode, StepOptions
 from .bindings import as_index
 from .context import BuildContext
+from .forcing import ForcingEpochs
 from .storage import (
     by_entries,
     elimination_order,
@@ -145,7 +146,7 @@ class Linearization:
         self,
         place: Callable[[jax.Array], jax.Array],
         p: jax.Array,
-        forcing: Forcing,
+        forcing: ForcingEpochs,
         given: Mapping[str, Mapping[str, jax.Array]] = {},
     ) -> Linearized:
         """Return what a step's kernel takes, as functions of the leaf's states.
@@ -156,8 +157,8 @@ class Linearization:
         own = self.given(given)
         depends_on_t = any(operator.depends_on_t for operator, _ in self.entries)
         return Linearized(
-            jac=lambda u, t: own.jacobian(place(u), p, t, forcing),
-            ft=(lambda u, t: own.time_derivative(place(u), p, t, forcing))
+            jac=lambda u, t: own.jacobian(place(u), p, *forcing.at(t)),
+            ft=(lambda u, t: own.time_derivative(place(u), p, *forcing.at(t)))
             if depends_on_t
             else None,
             layout=self.layout,

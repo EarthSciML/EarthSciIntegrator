@@ -13,7 +13,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from functools import cached_property
 from math import prod
-from typing import Literal, NamedTuple, Protocol
+from typing import Any, Literal, NamedTuple, Protocol
 
 import jax
 import jax.numpy as jnp
@@ -483,6 +483,11 @@ class AlgebraicEquations:
     invariant: Callable[[jax.Array, jax.Array, jax.Array, Forcing], Samples] | None = None
     """The observeds that read no unknown. A solve evaluates them once, at its start, and gives
     them to the operator, which is then a `HoldingOperator`, and to `observeds`."""
+
+    @property
+    def evaluated(self) -> tuple[Any, ...]:
+        """What a solve evaluates besides the residual and its Jacobian."""
+        return tuple(each for each in (self.observeds, self.invariant) if each is not None)
 
 
 class HoldingOperator(Operator, Protocol):

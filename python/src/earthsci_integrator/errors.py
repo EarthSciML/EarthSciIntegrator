@@ -35,6 +35,10 @@ class RunError(IntegratorError, RuntimeError):
     """A run could not continue for a reason that has no return code."""
 
 
+class ForcingReadError(RunError):
+    """Data that an operator reads could not be read."""
+
+
 class ReplayMismatchError(IntegratorError, RuntimeError):
     """A tape does not fit the schedule it is replayed on."""
 

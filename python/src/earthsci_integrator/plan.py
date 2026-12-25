@@ -10,7 +10,7 @@ from typing import Any
 
 import numpy as np
 
-from .data import constant_data
+from .data import plan_data
 from .errors import ConfigError
 from .numerics import require_64_bit
 from .operators.plan_problem import plan_problem, scheduled_operators
@@ -155,7 +155,7 @@ def _build_spec(files: PlanFiles, data: DataOptions, options: RunOptions | None)
     """Return the run of a plan, with an operator built from its derived documents."""
     t0, tf = files.tspan
     scheduled_operators(files)
-    problem = plan_problem(files, constant_data(files, data))
+    problem = plan_problem(files, plan_data(files, data))
     require_supported(files.config, problem.layout)
     output = files.config.output
     return RunSpec(
