@@ -7,6 +7,8 @@ from inspect import signature
 import numpy as np
 import pytest
 
+from earthsci_integrator import run
+from earthsci_integrator.host.restart import files_in
 from earthsci_integrator.schedule import (
     Output,
     OutputAxis,
@@ -14,6 +16,7 @@ from earthsci_integrator.schedule import (
     OutputVariable,
     Restart,
 )
+from recorded_runs import assert_same_checkpoints
 
 
 def _missing():
@@ -84,3 +87,41 @@ def read_stream(problem, stream):
     ]
     times = np.asarray(zarr.open_array(f"{base}/time", mode="r")[:count])
     return times, np.array(rows)
+
+
+def resumed_from_each_file(spec, directory, times):
+    """Return a run with files at `times`, and those that go on from each file.
+
+    Each of the latter must be the rest of the first, bit for bit: its states, checkpoints, tape
+    and work, and the files that it writes again.
+    """
+    whole = run(restarting(spec, directory, times))
+    assert whole.succeeded
+    files = files_in(directory)
+    contents = [file.read_bytes() for file in files]
+    assert len(files) == len(times)
+    rests = []
+    for number, (file, time) in enumerate(zip(files, times, strict=True)):
+        for later in files[number + 1 :]:
+            later.unlink()
+        rest = run(restarting(spec, directory, times, str(file)))
+        assert rest.succeeded
+        # At the end there is nothing left to do.
+        assert rest.compilations == (0 if time == spec.tspan[1] else whole.compilations)
+        assert [each.read_bytes() for each in files] == contents
+        after = whole.times > time
+        np.testing.assert_array_equal(rest.times[1:], whole.times[after])
+        np.testing.assert_array_equal(rest.states[1:], whole.states[after])
+        np.testing.assert_array_equal(rest.final_state, whole.final_state)
+        for name in ("accepted", "rejected", "rhs_calls", "jacobians", "factorizations", "solves"):
+            assert getattr(rest, name) == getattr(whole, name), name
+        first = rest.checkpoints[0].macro_index
+        assert rest.checkpoints[0].t == pytest.approx(time, rel=1e-14)
+        assert_same_checkpoints(rest.checkpoints, whole.checkpoints[first:])
+        # A tape has text for a NaN, and every bit of the other numbers.
+        records = [r for r in whole.tape.records if int(r.path.split("/")[0]) >= first]
+        assert repr(list(rest.tape.records)) == repr(records)
+        left = [each for each in whole.recoveries if int(each.path.split("/")[0]) >= first]
+        assert list(rest.recoveries) == left
+        rests.append(rest)
+    return whole, rests

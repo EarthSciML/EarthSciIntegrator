@@ -17,6 +17,8 @@ import numpy as np
 import pytest
 
 import interval_problem
+import test_forcing_intervals
+import test_solve_forcing
 import test_step_start
 from earthsci_integrator import ConfigError, RunError, UnsupportedError, load_plan, run
 from earthsci_integrator.host import restart, streams
@@ -28,19 +30,33 @@ from earthsci_integrator.schedule import (
     Functional,
     LinsolveSpec,
     MacroStep,
+    MaximumLimit,
+    Newton,
+    RevertWarmStart,
     SequenceNode,
     StrangNode,
     SubcycleNode,
     SubcycleTolerance,
 )
 from exact_operators import cell_problem
+from forced_problem import forced_run
 from hand_built import Formula, leaf, with_operators
 from interval_problem import leaf_of
 from plain_run import spec_of
 from planner import PLANNER, needs_compiler, needs_planner
-from recorded_runs import RUNS, assert_same_checkpoints
-from run_files import needs_writer, read_stream, restarting, sink, streamed
+from recorded_runs import RUNS
+from run_files import (
+    needs_writer,
+    read_stream,
+    restarting,
+    resumed_from_each_file,
+    sink,
+    streamed,
+)
+from solve_cases import solve_node
 from test_chosen_intervals import COURANT, GROWTH, LIMITED, RELAX, every
+from test_forcing import counted
+from test_solve_failures import arctangent, kicked
 
 pytestmark = needs_writer
 
@@ -109,6 +125,7 @@ SCHEDULES = {
         ),
         0.25,
     ),
+    "solves that recover": lambda: RUNS["a solve"]()[:3],
     "a map": lambda: RUNS["strang, subcycle and map"]()[:3],
 }
 
@@ -136,32 +153,122 @@ def test_a_resumed_run_is_the_rest_of_the_uninterrupted_one(tmp_path, name):
     size = step.dt or 0.1
     outputs = np.unique([size, 0.5, 0.5 + 2 * size, 1.0])
     spec = spec_of(problem, node, (0.0, 1.0), None, outputs, step=step, history=True)
-    whole = run(restarting(spec, tmp_path / "files", [0.5, 1.0]))
-    assert whole.succeeded
+    whole, _ = resumed_from_each_file(spec, tmp_path / "files", [0.5, 1.0])
     # Writing the files changes nothing.
     np.testing.assert_array_equal(run(spec).states, whole.states)
 
-    middle, end = files_in(tmp_path / "files")
-    last = end.read_bytes()
-    end.unlink()
-    rest = run(restarting(spec, tmp_path / "files", [0.5, 1.0], str(middle)))
-    after = whole.times >= 0.5
-    np.testing.assert_array_equal(rest.times, whole.times[after])
-    np.testing.assert_array_equal(rest.states, whole.states[after])
-    for count in ("accepted", "rejected", "rhs_calls", "jacobians", "factorizations"):
-        assert getattr(rest, count) == getattr(whole, count), count
-    first = rest.checkpoints[0].macro_index
-    assert_same_checkpoints(rest.checkpoints, whole.checkpoints[first:])
-    # A tape has text for a NaN, and every bit of the other numbers.
-    records = [r for r in whole.tape.records if int(r.path.split("/")[0]) >= first]
-    assert repr(list(rest.tape.records)) == repr(records)
-    assert end.read_bytes() == last
 
-    # At the end there is nothing left to do.
-    done = run(restarting(spec, tmp_path / "files", [0.5, 1.0], "latest"))
-    np.testing.assert_array_equal(done.final_state, whole.final_state)
-    assert done.accepted == whole.accepted
-    assert done.compilations == 0
+@pytest.mark.parametrize(
+    "warm_start, actions", [("previous", ()), ("initial", ()), ("previous", ("revert_warm_start",))]
+)
+def test_solves_after_a_resume(tmp_path, warm_start, actions):
+    """An operator moves the unknown away from the root in each macro step. From there Newton's
+    iteration diverges, unless it starts from the model's initial value, which the file has."""
+    problem = kicked(arctangent(1.0), 16.0)
+    options = {"iteration": Newton(), "maxiter": 60, "warm_start": warm_start}
+    if actions:
+        options["recover"] = (RevertWarmStart(),)
+    elif warm_start == "previous":
+        options["linesearch"] = "backtracking"
+    node = SequenceNode(
+        id="both",
+        children=(leaf("kick", "kick", alg="ForwardEuler"), solve_node(problem, **options)),
+    )
+    spec = spec_of(problem, node, (0.0, 1.0), 0.25, [0.5, 1.0], history=True)
+    whole, rests = resumed_from_each_file(spec, tmp_path / "files", [0.25, 0.5, 1.0])
+    assert [each.actions for each in whole.recoveries] == [actions] * (4 if actions else 0)
+    assert [len(rest.recoveries) for rest in rests] == ([3, 2, 0] if actions else [0, 0, 0])
+    assert whole.solves.attempts == (8 if actions else 4)
+    raw = content_of(files_in(tmp_path / "files")[0])
+    assert raw["checkpoint"]["warm"] == [[1.0]]
+    assert raw["solves"]["attempts"] == whole.solves.attempts // 4
+
+
+# Data that changes
+
+
+def fed_solve():
+    def schedule(node):
+        return SequenceNode(id="root", children=(node, leaf("grow", "grow", alg="Heun")))
+
+    return test_solve_forcing.fed_spec("picard", schedule, test_solve_forcing.LONG)[0]
+
+
+def forced(step, **options):
+    """A leaf that is the whole schedule, whose macro steps are cut where data changes."""
+    node = leaf("root", "forced", alg="BS3", **options)
+    step = replace(step, hit=("forcing_refresh", "output"))
+    return forced_run(node, (0.0, 2.6), None, (0.4, 0.5, 1.3, 1.9, 2.6), step=step, history=True)
+
+
+def held_over_a_change():
+    """A frozen operator fires at 0.07 and 0.37, and data changes at 0.25 and 0.5."""
+    node = test_step_start.node_of("Tsit5", "all")
+    return test_forcing_intervals.held_spec(node, 0.05)[0]
+
+
+WITH_DATA = {
+    # At 0.5 and 1.0 an epoch starts.
+    "steps between changes": (lambda: forced(MacroStep(dt=0.1)), (0.3, 0.5, 1.0, 2.6)),
+    "changes inside macro steps": (lambda: forced(MacroStep(dt=0.65), dt=0.1), (0.65, 1.3)),
+    "macro steps that begin at a change": (lambda: forced(MacroStep(dt=1.0), dt=0.1), (1.0, 2.0)),
+    "a leaf that chooses its steps": (
+        lambda: forced(MacroStep(dt=1.0), **CHOSEN),
+        (1.0, 2.0),
+    ),
+    "limits": (
+        lambda: forced(MacroStep(limits=(MaximumLimit(0.11),))),
+        (0.3, 0.5, 0.7, 1.05),
+    ),
+    "a tendency held over a change": (held_over_a_change, (0.25, 0.3, 0.5)),
+    "solves": (fed_solve, (0.25, 0.5)),
+}
+
+
+@pytest.mark.parametrize("name", WITH_DATA)
+def test_a_run_whose_data_changes_resumes(tmp_path, name):
+    make, times = WITH_DATA[name]
+    resumed_from_each_file(make(), tmp_path / "files", times)
+
+
+def test_a_resumed_run_reads_the_epochs_that_are_left(tmp_path):
+    read, seen = counted()
+    node = leaf("root", "forced", alg="BS3")
+    spec = forced_run(node, (0.0, 2.6), 0.1, read=read)
+    run(restarting(spec, tmp_path, (1.2, 1.5)))
+    for file, left in zip(files_in(tmp_path), ([2, 3, 4, 5], [3, 4, 5]), strict=True):
+        seen.clear()
+        run(restarting(spec, tmp_path, (1.2, 1.5), str(file)))
+        assert seen == left
+
+
+@pytest.mark.parametrize("macro_dt, reached", [(0.1, 1.4), (1.0, 1.0)])
+def test_a_run_whose_read_failed_goes_on(tmp_path, macro_dt, reached):
+    """The record that begins at 1.5 cannot be read at first. The run keeps the file of t = 1.0
+    and the records of the macro steps that it completed, and goes on once the data is there."""
+    node = leaf("root", "forced", alg="BS3", dt="step" if macro_dt == 0.1 else 0.1)
+
+    def job(directory, fails, start_from="latest"):
+        spec = forced_run(node, (0.0, 2.6), macro_dt, read=counted(fails=fails)[0])
+        own = sink(spec.problem, tmp_path / directory / "out", (0.5, 1.0, 1.2, 1.9, 2.6))
+        spec = restarting(streamed(spec, own), tmp_path / directory / "r", (1.0,), start_from)
+        return run(spec), read_stream(spec.problem, own)
+
+    whole, expected = job("whole", None)
+    failed, records = job("split", 3)
+    assert failed.retcode == "Failure"
+    assert failed.final_time == pytest.approx(reached, rel=1e-15)
+    np.testing.assert_array_equal(records[0], [t for t in expected[0] if t <= reached])
+    (file,) = files_in(tmp_path / "split" / "r")
+    assert content_of(file)["checkpoint"]["t"] == 1.0
+    rest, records = job("split", None)
+    np.testing.assert_array_equal(rest.final_state, whole.final_state)
+    assert (rest.accepted, rest.rhs_calls) == (whole.accepted, whole.rhs_calls)
+    for found, wanted in zip(records, expected, strict=True):
+        np.testing.assert_array_equal(found, wanted)
+
+
+# A run that failed, and plans
 
 
 def test_a_run_that_failed_goes_on_from_its_latest_file(tmp_path):
@@ -389,6 +496,7 @@ def test_the_fields_of_a_file(tmp_path):
         "warm": [],
         "integrals": [],
     }
+    assert raw.pop("solves") == result.solves._asdict()  # all are zero
     for name in ("accepted", "rejected", "rhs_calls", "jacobians", "factorizations"):
         assert 0 <= raw.pop(name) <= getattr(result, name)
     del raw["checkpoint"]

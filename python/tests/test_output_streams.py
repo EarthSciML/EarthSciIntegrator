@@ -21,13 +21,17 @@ from earthsci_integrator.host import driver, streams
 from earthsci_integrator.host import run_files as host_files
 from earthsci_integrator.output_checks import is_group_name, node_name
 from earthsci_integrator.problem import Problem, StateLayout
-from earthsci_integrator.schedule import Control, MacroStep, SequenceNode, StrangNode
+from earthsci_integrator.schedule import Control, MacroStep, MaximumLimit, SequenceNode, StrangNode
 from exact_operators import cell_problem, small_problem
+from forced_problem import forced_run
 from hand_built import Formula, leaf, with_operators
 from plain_adjoint import assert_gradient_is_right
 from plain_run import spec_of
 from run_files import TIME_UNITS, needs_writer, read_stream, sink, streamed
+from solve_schedules import coupled_problem
+from solve_schedules import schedule as solves_between_leaves
 from test_adjoint_explicit import one_leaf
+from test_forcing import counted
 
 pytestmark = needs_writer
 
@@ -161,6 +165,89 @@ def test_chunks_have_at_most_64_elements_along_an_axis(tmp_path):
     chunks = {p.relative_to(tmp_path / "out/a/c") for p in (tmp_path / "out/a/c").glob("*/*")}
     assert {str(chunk) for chunk in chunks} == {f"{t}/{c}" for t in range(3) for c in range(3)}
     np.testing.assert_array_equal(read_stream(problem, own)[1], result.states[:, :150])
+
+
+def test_a_stream_of_the_unknowns_of_a_solve(tmp_path):
+    problem = coupled_problem()
+    times = (0.2, 0.5, 1.0)
+    spec = spec_of(problem, solves_between_leaves(problem), (0.0, 1.0), 0.1, list(times))
+    own = sink(problem, tmp_path / "out", times, "z")
+    result = run(streamed(spec, own))
+    found, rows = read_stream(problem, own)
+    np.testing.assert_array_equal(found, result.times)
+    np.testing.assert_array_equal(rows, result.states[:, 2:])
+    assert np.all(rows[1:] != 0.0)  # which they start from
+
+
+# Data that changes, at 0.5, 0.7, 1.0, 1.5, 1.9, 2.0 and 2.5
+
+
+@pytest.mark.parametrize(
+    "step, options",
+    [
+        (MacroStep(dt=0.1), {}),
+        (MacroStep(dt=0.65), {"dt": 0.1}),
+        (MacroStep(dt=1.0), {"dt": None, "control": TIGHT}),
+        (MacroStep(limits=(MaximumLimit(0.3),)), {}),
+    ],
+    ids=["between macro steps", "inside them", "inside those of an adaptive leaf", "limits"],
+)
+def test_records_beside_changes_of_data(tmp_path, step, options):
+    """Records at a change, on both sides of one in a macro step, and at the end of one."""
+    node = leaf("root", "forced", alg="BS3", **options)
+    step = replace(step, hit=("forcing_refresh", "output"))
+    own_times, others = (0.2, 0.5, 0.6, 1.3, 1.9, 2.6), (0.6, 0.7, 2.3)
+
+    def at(outputs):
+        return forced_run(node, (0.0, 2.6), None, outputs, step=step)
+
+    everything = run(at(sorted({*own_times, *others, 1.0})))
+    states = dict(zip(everything.times.tolist(), everything.states, strict=True))
+    spec = at([1.0, 1.9])
+    own = sink(spec.problem, tmp_path / "own", own_times)
+    other = sink(spec.problem, tmp_path / "other", others)
+    result = run(streamed(spec, own, other))
+    np.testing.assert_array_equal(result.states, [states[t] for t in (0.0, 1.0, 1.9)])
+    for stream in (own, other):
+        times, rows = read_stream(spec.problem, stream)
+        np.testing.assert_array_equal(times, [0.0, *stream.times])
+        np.testing.assert_array_equal(rows, [states[t] for t in times.tolist()])
+
+
+@pytest.mark.parametrize(
+    "macro_dt, last_time, kept",
+    [
+        (1.0, 0.85, []),  # after the records at 0.2, 0.5 and 0.7, in the same macro step
+        (1.0, 1.8, [0.2, 0.5, 0.7, 0.95]),
+        # The macro step after that of 0.95 is not cut, and fails.
+        (0.3, 1.35, [0.2, 0.5, 0.7, 0.95]),
+    ],
+)
+def test_a_macro_step_in_parts_is_written_when_it_completes(tmp_path, macro_dt, last_time, kept):
+    times = (0.2, 0.5, 0.7, 0.95, 1.4, 1.6, 2.6)
+    node = leaf("root", "forced", alg="BS3", dt=0.1)
+    spec = forced_run(node, (0.0, 2.6), macro_dt, times, last_time=last_time)
+    own = sink(spec.problem, tmp_path / "out", times)
+    result = run(streamed(spec, own))
+    assert not result.succeeded
+    found, rows = read_stream(spec.problem, own)
+    np.testing.assert_array_equal(found, [0.0, *kept])
+    np.testing.assert_array_equal(found, result.times)
+    np.testing.assert_array_equal(rows, result.states)
+
+
+def test_a_read_that_fails_drops_the_records_of_its_macro_step(tmp_path):
+    """The macro step from 1.0 has records at 1.2 and 1.5 when the data of 2.0 is needed."""
+    times = (0.5, 0.9, 1.2, 1.5, 2.6)
+    node = leaf("root", "forced", alg="BS3", dt=0.1)
+    spec = forced_run(node, (0.0, 2.6), 1.0, times, read=counted(fails=4)[0])
+    own = sink(spec.problem, tmp_path / "out", times)
+    result = run(streamed(spec, own))
+    assert (result.retcode, result.final_time) == ("Failure", 1.0)
+    assert "at t = 2.0" in result.failure.message
+    found, rows = read_stream(spec.problem, own)
+    np.testing.assert_array_equal(found, [0.0, 0.5, 0.9])
+    np.testing.assert_array_equal(rows, result.states)
 
 
 def test_a_replay_writes_nothing(tmp_path):
