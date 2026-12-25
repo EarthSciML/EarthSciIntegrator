@@ -654,6 +654,20 @@ def parse(schedule, **settings):
     return parse_run_config(config_of(schedule, **settings), problem())
 
 
+def test_adjoint_output_requires_forcing_and_is_unsupported():
+    adjoint = {
+        "functional": {"mean": "c", "over": "time"},
+        "wrt": ["u0"],
+        "output": {"path": "gradients"},
+    }
+    with pytest.raises(ConfigError, match="run_config_invalid.*forcing:"):
+        build_run(problem(), config_of(ONE, adjoint=adjoint))
+
+    adjoint["wrt"].append("forcing:*")
+    with pytest.raises(UnsupportedError, match="adjoint output"):
+        build_run(problem(), config_of(ONE, adjoint=adjoint))
+
+
 def test_the_settings_of_a_run_configuration():
     config = parse(
         {"sequence": [ONE, {"map": "m"}]},

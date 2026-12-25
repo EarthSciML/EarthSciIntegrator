@@ -678,6 +678,12 @@ def _macro_step(raw: Json, parameters: Mapping[str, float], root: ScheduleNode) 
 
 
 def _adjoint(raw: Json) -> Adjoint:
+    if "output" in raw:
+        if not any(entry.startswith("forcing:") for entry in raw["wrt"]):
+            raise _refusal(
+                "run_config_invalid", "/adjoint/output", "requires a forcing: entry in adjoint.wrt"
+            )
+        raise UnsupportedError("adjoint output")
     functional = raw["functional"]
     reduction: Literal["mean", "sum"] = "mean" if "mean" in functional else "sum"
     checkpoint = dict(raw.get("checkpoint", {}))
