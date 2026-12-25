@@ -382,12 +382,44 @@ mod num_pairs {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Tape {
     pub records: Vec<TapeRecord>,
+    /// The forcing epochs of a run whose gradient is taken with respect to
+    /// forcing data (spec/tape.md §2, D286), ascending; empty otherwise.
+    pub epochs: Vec<EpochRecord>,
+}
+
+/// One forcing epoch on the tape (spec/tape.md §2, D286): its start and,
+/// per matched discrete data-fed parameter, the times (model seconds) of
+/// the records its buffer holds, in record-axis order.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EpochRecord {
+    #[serde(with = "num")]
+    pub t: f64,
+    pub records: BTreeMap<String, Vec<f64>>,
+}
+
+/// The serialized epochs line (spec/tape.md §5).
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EpochsLine {
+    path: String,
+    node: String,
+    epochs: Vec<EpochRecord>,
 }
 
 impl Tape {
     /// The JSON Lines form, one record per line (spec/tape.md §5).
     pub fn to_jsonl(&self) -> String {
         let mut s = String::new();
+        if !self.epochs.is_empty() {
+            let line = EpochsLine {
+                path: "epochs".into(),
+                node: "epochs".into(),
+                epochs: self.epochs.clone(),
+            };
+            s.push_str(&serde_json::to_string(&line).expect("tape epochs serialize"));
+            s.push('\n');
+        }
         for r in &self.records {
             s.push_str(&serde_json::to_string(r).expect("tape record serializes"));
             s.push('\n');
@@ -398,14 +430,25 @@ impl Tape {
     /// Reads the JSON Lines form back.
     pub fn from_jsonl(text: &str) -> Result<Tape, String> {
         let mut records = Vec::new();
+        let mut epochs = Vec::new();
         for (i, line) in text.lines().enumerate() {
             if line.trim().is_empty() {
                 continue;
             }
+            if i == 0 && line.contains("\"epochs\"") {
+                let v: serde_json::Value =
+                    serde_json::from_str(line).map_err(|e| format!("tape line 1: {e}"))?;
+                if v["node"] == "epochs" {
+                    let e: EpochsLine =
+                        serde_json::from_value(v).map_err(|e| format!("tape line 1: {e}"))?;
+                    epochs = e.epochs;
+                    continue;
+                }
+            }
             records
                 .push(serde_json::from_str(line).map_err(|e| format!("tape line {}: {e}", i + 1))?);
         }
-        Ok(Tape { records })
+        Ok(Tape { records, epochs })
     }
 
     /// Records by path.
@@ -705,6 +748,7 @@ mod tests {
                     reason: "step.dt".into(),
                 },
             ],
+            epochs: Vec::new(),
         };
         let s = tape.to_jsonl();
         assert!(s.starts_with("{\"node\":\"leaf\",\"path\":\"0/root.0\""));
@@ -755,6 +799,7 @@ mod tests {
                     reason: "step.dt".into(),
                 },
             ],
+            epochs: Vec::new(),
         };
         let s = tape.to_jsonl();
         assert!(

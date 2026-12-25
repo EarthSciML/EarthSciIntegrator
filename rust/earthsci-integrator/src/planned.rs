@@ -701,6 +701,11 @@ pub mod field_work {
     pub(crate) static FIELD_COPIES: AtomicU64 = AtomicU64::new(0);
     pub(crate) static FIELD_COMPARISONS: AtomicU64 = AtomicU64::new(0);
     pub(crate) static TAPED_PARAMETER_BYTES: AtomicU64 = AtomicU64::new(0);
+    pub(crate) static FORCING_OUTPUTS: AtomicU64 = AtomicU64::new(0);
+    pub(crate) static FORCING_ELEMENTS: AtomicU64 = AtomicU64::new(0);
+    pub(crate) static FORCING_BOX_CHECKS: AtomicU64 = AtomicU64::new(0);
+    pub(crate) static FORCING_COMPLETIONS: AtomicU64 = AtomicU64::new(0);
+    pub(crate) static FORCING_RECORD_CHECKS: AtomicU64 = AtomicU64::new(0);
 
     pub fn set_enabled(on: bool) {
         ENABLED.store(on, Relaxed);
@@ -718,6 +723,18 @@ pub mod field_work {
         /// Bytes of parameter values an adjoint's tape holds: each held
         /// vector once, and each step's own entries.
         pub taped_parameter_bytes: u64,
+        /// Forcing product outputs added into records: one per matched
+        /// parameter per call (spec/plan.md §6.6, D286).
+        pub forcing_outputs: u64,
+        /// Elements of those outputs added: each output's box.
+        pub forcing_elements: u64,
+        /// Checks of a forcing output's box against its buffer.
+        pub forcing_box_checks: u64,
+        /// Completions of forcing records the reverse pass made (one after
+        /// each reverse step and one at its end, spec/adjoint.md §6.3).
+        pub forcing_completions: u64,
+        /// Records compared with the reverse pass's time by completions.
+        pub forcing_record_checks: u64,
     }
 
     impl Counts {
@@ -728,6 +745,11 @@ pub mod field_work {
                 field_copies: self.field_copies - earlier.field_copies,
                 field_comparisons: self.field_comparisons - earlier.field_comparisons,
                 taped_parameter_bytes: self.taped_parameter_bytes - earlier.taped_parameter_bytes,
+                forcing_outputs: self.forcing_outputs - earlier.forcing_outputs,
+                forcing_elements: self.forcing_elements - earlier.forcing_elements,
+                forcing_box_checks: self.forcing_box_checks - earlier.forcing_box_checks,
+                forcing_completions: self.forcing_completions - earlier.forcing_completions,
+                forcing_record_checks: self.forcing_record_checks - earlier.forcing_record_checks,
             }
         }
     }
@@ -738,6 +760,11 @@ pub mod field_work {
             field_copies: FIELD_COPIES.load(Relaxed),
             field_comparisons: FIELD_COMPARISONS.load(Relaxed),
             taped_parameter_bytes: TAPED_PARAMETER_BYTES.load(Relaxed),
+            forcing_outputs: FORCING_OUTPUTS.load(Relaxed),
+            forcing_elements: FORCING_ELEMENTS.load(Relaxed),
+            forcing_box_checks: FORCING_BOX_CHECKS.load(Relaxed),
+            forcing_completions: FORCING_COMPLETIONS.load(Relaxed),
+            forcing_record_checks: FORCING_RECORD_CHECKS.load(Relaxed),
         }
     }
 
@@ -3800,6 +3827,9 @@ pub struct PlannedOperator {
     /// The second-order products by kind (`hess_u`, `hess_p`, `ft_vjp_u`,
     /// `ft_vjp_p`; spec/plan.md §6.6, D130), those the plan gives.
     pub(crate) hvp: BTreeMap<String, PlannedHvp>,
+    /// The forcing products by kind (`vjp_forcing`, `hess_forcing`,
+    /// `ft_vjp_forcing`; spec/plan.md §6.6, D286), those the plan gives.
+    pub(crate) fprod: BTreeMap<String, PlannedHvp>,
     /// Canonical columns read, including bands without an executable field.
     reads: Vec<usize>,
     /// The derivative program only covers columns of the written variables.
@@ -3825,6 +3855,156 @@ pub struct PlannedOperator {
     fault: Arc<Mutex<Option<String>>>,
     /// See [`Operator::fixed_parameters`].
     fixed: Vec<(usize, f64, String)>,
+}
+
+/// The initial condition's products (spec/plan.md §6.15, D287): the
+/// products of the initial state the `ic` equations give, with respect to
+/// the parameters and fields (`vjp`) and the data-fed parameters
+/// (`vjp_forcing`) they read.
+pub struct InitialProducts {
+    pub(crate) vjp: Option<PlannedHvp>,
+    pub(crate) forcing: Option<PlannedHvp>,
+    timeline: Arc<ForcingTimeline>,
+}
+
+impl InitialProducts {
+    pub(crate) const DOCUMENT_VJP: &'static str = "derived/initial-condition.vjp.esm";
+    pub(crate) const DOCUMENT_VJP_FORCING: &'static str =
+        "derived/initial-condition.vjp_forcing.esm";
+
+    #[allow(clippy::too_many_arguments)]
+    fn load(
+        files: &PlanDocs<'_>,
+        tspan: (f64, f64),
+        entry: &Value,
+        dofs: &Dofs,
+        params: &[String],
+        forcing: &BTreeMap<String, PlanForcing>,
+        timeline: &Arc<ForcingTimeline>,
+    ) -> Result<Self, Error> {
+        let one = |kind: &str, path: &str| -> Result<Option<PlannedHvp>, Error> {
+            let Some(io) = entry.get(kind) else {
+                return Ok(None);
+            };
+            // A first-order product: its cotangent input is the one stage
+            // pair's `μ`, as for an operator's `vjp_forcing`.
+            let io = serde_json::json!({"mu": [io["lam"]], "w": [{}], "hvp": io["vjp"], "boxes": io["boxes"]});
+            PlannedHvp::load(
+                files,
+                tspan,
+                "initial condition",
+                &io,
+                dofs,
+                params,
+                forcing,
+                timeline,
+                path,
+            )
+            .map(Some)
+        };
+        Ok(Self {
+            vjp: one("vjp", Self::DOCUMENT_VJP)?,
+            forcing: one("vjp_forcing", Self::DOCUMENT_VJP_FORCING)?,
+            timeline: timeline.clone(),
+        })
+    }
+
+    /// `ū0ᵀ ∂u0/∂θ` at the initial state `u0`, parameters `p` and time
+    /// `t0`: added into `pbar` (the parameters and fields), and into the
+    /// forcing gradient `a` at the epoch taken at `t0`.
+    pub(crate) fn add(
+        &self,
+        pbar: &mut [f64],
+        a: Option<&crate::forcing_adjoint::ForcingAdjoint>,
+        u0: &[f64],
+        p: &[f64],
+        t0: f64,
+        u0bar: &[f64],
+    ) -> Result<(), Error> {
+        let tl = &self.timeline;
+        let pairs = [(u0bar.to_vec(), Vec::new())];
+        let fail = |e: String| Error::Run(format!("the initial condition's product: {e}"));
+        if let Some(h) = &self.vjp {
+            h.add(pbar, u0, p, t0, &pairs).map_err(fail)?;
+        }
+        if let (Some(h), Some(a)) = (&self.forcing, a) {
+            h.eval_pairs(u0, p, t0, &pairs, |du| {
+                for (n, off, len, bx) in &h.fout {
+                    if !a.wants(n) {
+                        continue;
+                    }
+                    let two = tl.adjoint.records.get(n) == Some(&2);
+                    a.add(
+                        n,
+                        tl.epoch_taken(two, t0),
+                        &du[*off..off + len],
+                        bx.as_ref(),
+                    );
+                }
+            })
+            .map_err(fail)?;
+        }
+        Ok(())
+    }
+}
+
+impl InitialProducts {
+    /// The data-fed parameters its forcing product writes a cotangent for.
+    pub(crate) fn forcing_names(&self) -> impl Iterator<Item = &str> {
+        self.forcing
+            .iter()
+            .flat_map(|h| h.fout.iter().map(|(n, _, _, _)| n.as_str()))
+    }
+}
+
+/// The forcing epochs of the plan a schedule's planned operators come
+/// from, or, when none of them reads data, its initial condition `ic`
+/// (D287: data that only the `ic` equations read, also with no operator
+/// at all).
+pub(crate) fn forcing_timeline<T: Scalar>(
+    schedule: &crate::schedule::Schedule<T>,
+    ic: Option<&InitialProducts>,
+) -> Result<Arc<ForcingTimeline>, Error> {
+    schedule
+        .leaves
+        .iter()
+        .flat_map(|l| l.ops.iter())
+        .filter_map(|o| o.as_any()?.downcast_ref::<PlannedOperator>())
+        .map(|o| o.rhs.timeline.clone())
+        .chain(ic.map(|ic| ic.timeline.clone()))
+        .find(|tl| !tl.adjoint.records.is_empty())
+        .ok_or_else(|| {
+            Error::Config(
+                "the run's wrt has forcing: entries, but no operator or initial condition reads data"
+                    .into(),
+            )
+        })
+}
+
+/// The data-fed parameters the schedule's leaves' planned operators read,
+/// and those the initial condition's forcing product `ic` takes (D287),
+/// ascending.
+pub(crate) fn forcing_read<T: Scalar>(
+    schedule: &crate::schedule::Schedule<T>,
+    ic: Option<&InitialProducts>,
+) -> Vec<String> {
+    let mut out: BTreeSet<String> = ic
+        .into_iter()
+        .flat_map(|ic| ic.forcing_names())
+        .filter(|n| ic.is_some_and(|ic| ic.timeline.adjoint.records.contains_key(*n)))
+        .map(String::from)
+        .collect();
+    for o in schedule.leaves.iter().flat_map(|l| l.ops.iter()) {
+        if let Some(o) = o.as_any().and_then(|o| o.downcast_ref::<PlannedOperator>()) {
+            let records = &o.rhs.timeline.adjoint.records;
+            for n in o.rhs.prog.forcing_slot_names() {
+                if records.contains_key(n) {
+                    out.insert(n.to_string());
+                }
+            }
+        }
+    }
+    out.into_iter().collect()
 }
 
 /// Which documents a leaf evaluates beside the right-hand side: the
@@ -3961,6 +4141,40 @@ impl PlannedOperator {
         });
         scopes.push(Arc::clone(&s));
         s
+    }
+
+    /// The first forcing product (D286) the adjoint of `method` needs that
+    /// this operator lacks, when its right-hand side reads a parameter of
+    /// the forcing gradient `wrt_forcing` (sorted): the forcing products
+    /// mirror the parameter products of [`LeafMethod::adjoint_calls`]
+    /// (`vjp_p` → `vjp_forcing`, `hess_p` → `hess_forcing`, `ft_vjp_p` →
+    /// `ft_vjp_forcing`), `in_w` whether the operator enters the leaf's
+    /// `W`.
+    pub(crate) fn missing_forcing_product(
+        &self,
+        method: &crate::leaf::LeafMethod,
+        in_w: bool,
+        wrt_forcing: &[String],
+    ) -> Option<&'static str> {
+        if !self
+            .rhs
+            .prog
+            .forcing_slot_names()
+            .iter()
+            .any(|n| wrt_forcing.binary_search_by(|w| w.as_str().cmp(n)).is_ok())
+        {
+            return None;
+        }
+        method
+            .adjoint_calls(true, self.depends_on_t, self.linear_in_u, in_w)
+            .into_iter()
+            .filter_map(|c| match c {
+                Call::VjpP => Some("vjp_forcing"),
+                Call::HessP => Some("hess_forcing"),
+                Call::FtVjpP => Some("ft_vjp_forcing"),
+                _ => None,
+            })
+            .find(|k| !self.fprod.contains_key(*k))
     }
 
     /// The first requested parameter that the compiled VJP omits, if any.
@@ -5066,6 +5280,73 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
     fn ft_vjp_p(&self, out: &mut [f64], u: &[T], p: &[f64], t: f64, nu: &[T]) {
         let pairs = vec![(nu.iter().map(|v| v.to_f64()).collect(), vec![1.0])];
         self.second_order("ft_vjp_p", out, u, p, t, pairs);
+    }
+    fn forcing_active(&self) -> bool {
+        self.rhs.timeline.adjoint.current().is_some()
+    }
+    fn forcing_cotangent(
+        &self,
+        kind: crate::operator::ForcingKind,
+        u: &[T],
+        p: &[f64],
+        t: f64,
+        x: &[&[T]],
+    ) {
+        use crate::operator::ForcingKind;
+        let tl = &self.rhs.timeline;
+        let Some(a) = tl.adjoint.current() else {
+            return;
+        };
+        let Some(mut h) = self.fprod.get(kind.document()) else {
+            // The planner gives a product to every operator that reads a
+            // matched parameter (spec/plan.md §6.6).
+            if self
+                .rhs
+                .prog
+                .forcing_slot_names()
+                .iter()
+                .any(|n| a.wants(n))
+            {
+                a.fail(format!(
+                    "operator {}: the plan gives it no {} product, and it reads a parameter of the forcing gradient",
+                    self.name,
+                    kind.document()
+                ));
+            }
+            return;
+        };
+        // A step in a mode of its switching surfaces takes the product in
+        // its shifted form (spec/methods.md §16.7, D254), as `vjp_p` does.
+        match self.shifted_product(kind.document(), p) {
+            Ok(Some(ShiftedKind::Hvp(s))) => h = s,
+            Ok(_) => {}
+            Err(e) => {
+                a.fail(format!("operator {}: {e}", self.name));
+                return;
+            }
+        }
+        let f = |v: &[T]| -> Vec<f64> { v.iter().map(|y| y.to_f64()).collect() };
+        let pairs: Vec<(Vec<f64>, Vec<f64>)> = match kind {
+            ForcingKind::Vjp => vec![(f(x[0]), vec![])],
+            ForcingKind::Ft => vec![(f(x[0]), vec![1.0])],
+            ForcingKind::Hess => x.chunks(2).map(|c| (f(c[0]), f(c[1]))).collect(),
+        };
+        let r = h.eval_pairs(&f(u), p, t, &pairs, |du| {
+            for (n, off, len, bx) in &h.fout {
+                if !a.wants(n) {
+                    continue;
+                }
+                let two = tl.adjoint.records.get(n) == Some(&2);
+                a.add(n, tl.epoch_taken(two, t), &du[*off..off + len], bx.as_ref());
+            }
+        });
+        if let Err(e) = r {
+            a.fail(format!(
+                "operator {}: its {} document: {e}",
+                self.name,
+                kind.document()
+            ));
+        }
     }
     fn vjp_p(&self, out: &mut [f64], u: &[T], p: &[f64], t: f64, w: &[T]) {
         let Some(mut pr) = self.vjp.as_ref() else {
@@ -6413,6 +6694,38 @@ fn load_plan_from<T: Scalar>(
             )));
         }
         let md = ModelData::load(model_path).map_err(cfg)?;
+        // Data that only an `ic` equation reads has no operator slot; the
+        // initial condition's documents (D287) take its buffer at t0: every
+        // data-fed parameter the `ic` equations read, whichever products the
+        // plan gives, so a parameter product reads the provider's values and
+        // not the declared defaults.
+        if plan.get("initial_condition").is_some_and(|v| !v.is_null()) {
+            for name in m.ic_reads.iter().filter(|n| forcing.contains_key(*n)) {
+                if slots.contains_key(name) {
+                    continue;
+                }
+                let planned = &forcing[name];
+                let shape: Option<Vec<usize>> = planned
+                    .shape
+                    .iter()
+                    .map(|x| m.sizes.get(x).copied())
+                    .collect();
+                let shape = shape.ok_or_else(|| {
+                    cfg(format!(
+                        "{}: {name}'s shape {:?} names an index set the document does not declare",
+                        m.path, planned.shape
+                    ))
+                })?;
+                slots.insert(
+                    name.clone(),
+                    earthsci_ast::ForcingSlot {
+                        name: name.clone(),
+                        shape,
+                        kind: SlotKind::Forcing,
+                    },
+                );
+            }
+        }
         let read: BTreeMap<String, PlanForcing> = forcing
             .iter()
             .filter(|(n, _)| slots.contains_key(*n))
@@ -6436,6 +6749,18 @@ fn load_plan_from<T: Scalar>(
         Arc::new(timeline)
     };
     timeline.register_parameter_fields(parameter_fields);
+    // D286: where a forcing gradient is written, when the run config asks.
+    if let Some(go) = plan.get("gradient_output").filter(|v| !v.is_null()) {
+        let _ = timeline.adjoint.gradient_output.set(go.clone());
+    }
+    // D287: the initial condition's products, when an `ic` equation reads
+    // something of the gradient.
+    let ic_products = match plan.get("initial_condition").filter(|v| !v.is_null()) {
+        Some(entry) => Some(Arc::new(InitialProducts::load(
+            &files, tspan, entry, &m.dofs, &m.params, &forcing, &timeline,
+        )?)),
+        None => None,
+    };
     // A solve's scales are read from its residual document's defaults
     // (spec/methods.md §15.1), not from the run-time slots.
     fix_scales(&plan["schedule"], &timeline);
@@ -7118,12 +7443,32 @@ fn load_plan_from<T: Scalar>(
                 op.hvp.insert(kind.to_string(), h);
             }
         }
+        // §6.6 (D286): the forcing products the plan gives. A first-order
+        // one has its cotangent input as the one stage pair's `μ`.
+        for kind in ["vjp_forcing", "hess_forcing", "ft_vjp_forcing"] {
+            if let Some(path) = docs.get(&(name.clone(), kind.to_string())) {
+                let io = forcing_io(kind, &entry[kind]);
+                let h = PlannedHvp::load(
+                    &files, tspan, name, &io, &m.dofs, &m.params, &forcing, &timeline, path,
+                )?;
+                op.fprod.insert(kind.to_string(), h);
+            }
+        }
         op.fixed = fixed_parameters(&b.baked, &rhs_path);
         if let Some(kept) = timeline.kept() {
             op.fixed.extend_from_slice(&kept.fixed);
         }
         if let (Some(sw), Some((mine, shifts))) = (op.switching.as_mut(), product_shifts) {
-            for kind in ["vjp", "hess_u", "hess_p", "ft_vjp_u", "ft_vjp_p"] {
+            for kind in [
+                "vjp",
+                "hess_u",
+                "hess_p",
+                "ft_vjp_u",
+                "ft_vjp_p",
+                "vjp_forcing",
+                "hess_forcing",
+                "ft_vjp_forcing",
+            ] {
                 let Some(path) = docs.get(&(name.clone(), kind.to_string())) else {
                     continue;
                 };
@@ -7133,7 +7478,7 @@ fn load_plan_from<T: Scalar>(
                     ShiftedProductSpec {
                         name: name.clone(),
                         kind: kind.to_string(),
-                        io: entry[kind].clone(),
+                        io: forcing_io(kind, &entry[kind]),
                         dofs: m.dofs.clone(),
                         params: m.params.clone(),
                         forcing: forcing.clone(),
@@ -7389,6 +7734,7 @@ fn load_plan_from<T: Scalar>(
         switching,
         handed,
         shapes: m.shapes,
+        initial_condition: ic_products,
     };
 
     // The run config of the resolved schedule and step (spec/plan.md §7.1,
@@ -9071,6 +9417,15 @@ pub(crate) struct PlannedHvp {
     time: bool,
     /// Each output: (model DOF or parameter index, its slot).
     out: Vec<(usize, usize)>,
+    /// A forcing product's outputs (spec/plan.md §6.6, D286): each matched
+    /// data-fed parameter's box of its buffer, record axis included, as
+    /// `(name, offset, length, box)` in the program's output.
+    pub(crate) fout: Vec<(
+        String,
+        usize,
+        usize,
+        Option<crate::forcing_adjoint::ForcingBox>,
+    )>,
 }
 
 /// What a shifted product is built from (spec/methods.md §16.7, D254).
@@ -9085,6 +9440,17 @@ struct ShiftedProductSpec {
     path: String,
     sites: Vec<(usize, crate::switching::Site)>,
     shifts: Vec<(String, usize, usize)>,
+}
+
+/// A product's plan-entry io as [`PlannedHvp`] reads it: a `vjp_forcing`
+/// product (spec/plan.md §6.6, D286) has its cotangent input as the one
+/// stage pair's `μ`; any other product's io as it is.
+fn forcing_io(kind: &str, io: &Value) -> Value {
+    if kind == "vjp_forcing" {
+        serde_json::json!({"mu": [io["lam"]], "w": [{}], "hvp": io["vjp"], "boxes": io["boxes"]})
+    } else {
+        io.clone()
+    }
 }
 
 /// The build of operator `spec.name`'s product `spec.kind` in its shifted
@@ -9273,6 +9639,7 @@ impl PlannedHvp {
             w.push(inputs(m)?);
         }
         let mut out = vec![];
+        let mut fout = vec![];
         for (c, v) in io["hvp"].as_object().into_iter().flatten() {
             let x = var(v.as_str().unwrap_or_default())?;
             let (off, len) = doc
@@ -9283,6 +9650,18 @@ impl PlannedHvp {
                 for (e, d) in r.enumerate() {
                     out.push((d, off + e));
                 }
+            } else if forcing.contains_key(c) {
+                // Its layout in the buffer, checked once here (D286).
+                let full = timeline.adjoint.shapes.get(c).ok_or_else(|| {
+                    refuse(
+                        name,
+                        path,
+                        format!("an output for {c}, which the plan's data does not read"),
+                    )
+                })?;
+                let bx = crate::forcing_adjoint::ForcingBox::from_entry(&io["boxes"][c], full, len)
+                    .map_err(|e| refuse(name, path, format!("its output for {c}: {e}")))?;
+                fout.push((c.clone(), off, len, bx));
             } else {
                 out.extend(parameter_outputs(params, c, (off, len)));
             }
@@ -9295,6 +9674,7 @@ impl PlannedHvp {
             w,
             time,
             out,
+            fout,
         })
     }
 
@@ -9308,6 +9688,23 @@ impl PlannedHvp {
         p: &[f64],
         t: f64,
         pairs: &[(Vec<f64>, Vec<f64>)],
+    ) -> Result<(), String> {
+        self.eval_pairs(x, p, t, pairs, |du| {
+            for &(k, s) in &self.out {
+                out[k] += du[s];
+            }
+        })
+    }
+
+    /// Evaluates the product at the model state `x` with the stage pairs
+    /// `pairs`, as [`add`](Self::add) does, handing its output to `f`.
+    pub(crate) fn eval_pairs(
+        &self,
+        x: &[f64],
+        p: &[f64],
+        t: f64,
+        pairs: &[(Vec<f64>, Vec<f64>)],
+        f: impl FnOnce(&[f64]),
     ) -> Result<(), String> {
         if pairs.len() > self.mu.len() {
             return Err(format!(
@@ -9338,11 +9735,7 @@ impl PlannedHvp {
                 }
             }
         }
-        self.doc.eval(&u, p, t, |du| {
-            for &(k, s) in &self.out {
-                out[k] += du[s];
-            }
-        })
+        self.doc.eval(&u, p, t, f)
     }
 }
 
@@ -9932,6 +10325,7 @@ fn build_operator(
         vjp: None,
         invariant: None,
         hvp: BTreeMap::new(),
+        fprod: BTreeMap::new(),
         switching,
         held,
         held_scopes: Default::default(),

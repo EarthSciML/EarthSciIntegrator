@@ -85,7 +85,10 @@ fn constant_states_keep_their_initial_values() {
             assert_eq!(g.functional, 2.0);
             assert_eq!(g.u0[x], 1.0);
             assert_eq!(g.u0[y], 0.0);
-            assert!(g.p.iter().all(|&v| v == 0.0), "{:?}", g.p);
+            // Zero for the parameters of wrt, NaN outside it (spec/adjoint.md §6.1).
+            for (&v, &w) in g.p.iter().zip(&spec.wrt_p) {
+                assert!(if w { v == 0.0 } else { v.is_nan() }, "{:?}", g.p);
+            }
         }
     }
 }

@@ -349,6 +349,18 @@ impl ModelInfo {
 /// directly or through observed definitions, transitively (spec/plan.md
 /// §4.1; spec/operator-interface.md §8.4.5).
 pub fn ic_reads(flat: &FlattenedSystem) -> BTreeSet<String> {
+    let roots: Vec<&Expr> = flat.field_ics.iter().map(|(_, e)| e).collect();
+    reads_through(flat, &roots, &[])
+}
+
+/// The names the expressions `roots` and the observeds `observeds` read,
+/// directly or through observed definitions, transitively; the observeds
+/// themselves included.
+pub fn reads_through(
+    flat: &FlattenedSystem,
+    roots: &[&Expr],
+    observeds: &[String],
+) -> BTreeSet<String> {
     let defs: BTreeMap<&str, &Expr> = flat
         .equations
         .iter()
@@ -362,7 +374,8 @@ pub fn ic_reads(flat: &FlattenedSystem) -> BTreeSet<String> {
         out
     };
     let mut out = BTreeSet::new();
-    let mut todo: Vec<String> = flat.field_ics.iter().flat_map(|(_, e)| names(e)).collect();
+    let mut todo: Vec<String> = roots.iter().flat_map(|e| names(e)).collect();
+    todo.extend(observeds.iter().cloned());
     while let Some(n) = todo.pop() {
         if out.insert(n.clone()) {
             if let Some(d) = defs.get(n.as_str()) {
