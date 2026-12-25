@@ -124,6 +124,8 @@ def _number_along(state: StateVariable, axes: Iterable[int]) -> np.ndarray:
     """Return for each element of a state its number along some of its dimensions, the first
     of which varies fastest."""
     number, stride = np.zeros(state.size, np.int64), 1
+    if not state.shape:  # a scalar, which has no subscripts
+        return number
     subscripts = np.unravel_index(np.arange(state.size), state.shape, order="F")
     for axis in axes:
         number = number + subscripts[axis] * stride

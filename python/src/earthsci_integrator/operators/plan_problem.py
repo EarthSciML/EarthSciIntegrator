@@ -29,6 +29,14 @@ from ..schedule import (
 from .documents import BoundDocument, CompiledDocument, compile_document, is_local_to
 from .interface import AlgebraicEquations, DocumentFault, Forcing, HandedObserveds, KeptObserveds
 from .planned import PlannedLimit, PlannedMap, PlannedObserveds, PlannedOperator, Sampler
+from .planned_products import (
+    DOCUMENT_KINDS,
+    OF_PARAMETERS,
+    DifferentiatedOperator,
+    bind_product,
+    component_of,
+    product_inputs,
+)
 
 if TYPE_CHECKING:
     from ..plan import PlanFiles
@@ -240,7 +248,7 @@ def plan_problem(files: "PlanFiles", data: Mapping[str, DataBuffer]) -> Problem:
         if advanced_with:
             jacobian = derivative(name, "split_jacobian" if own_columns_only else "jacobian")
             time_derivative = derivative(name, "time_derivative")
-        return PlannedOperator(
+        made = PlannedOperator(
             name=name,
             entry=files.raw["operators"][name],
             model=layout,
@@ -253,6 +261,26 @@ def plan_problem(files: "PlanFiles", data: Mapping[str, DataBuffer]) -> Problem:
             time_derivative=time_derivative,
             samplers=tuple(samplers(name)),
         )
+        if files.config.adjoint is None or kinds[name] == "residual":
+            return made
+        return differentiated(made)
+
+    def differentiated(operator: PlannedOperator) -> DifferentiatedOperator:
+        """Return an operator with the products of its derivatives that the plan has."""
+        name, entry, whole = operator.name, operator.entry, operator.jacobian
+        assert files.config.adjoint is not None
+        by_parameters = any(wrt != "u0" for wrt in files.config.adjoint.wrt)
+        if whole is None or operator.own_columns_only:
+            whole = derivative(name, "jacobian")
+        products = {}
+        for product, kind in DOCUMENT_KINDS.items():
+            path = _find(files, name, kind)
+            if path is None or (product in OF_PARAMETERS and not by_parameters):
+                continue
+            given = (*_observeds(entry), *product_inputs(entry, kind))
+            document = bound(path, given, component_of(kind))
+            products[product] = bind_product(entry, product, document, layout, tuple(parameters))
+        return DifferentiatedOperator.of(operator, tuple(parameters), whole, products)
 
     def frozen_operator(name: str, observeds: Sequence[str]) -> PlannedOperator | None:
         """Return the residual whose Jacobian holds the observeds that a method freezes."""
