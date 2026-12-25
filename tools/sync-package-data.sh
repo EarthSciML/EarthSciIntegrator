@@ -2,9 +2,10 @@
 # Copies the spec data the packages read into each package's own `data/`.
 #
 # spec/ is the one place to edit these files. But a registered Julia package
-# ships only julia/EarthSciIntegrator.jl/, and a published crate only its own
-# directory, so neither can reach spec/ once installed. Each keeps a copy
-# instead, and CI (ci.yml, `schemas` job) fails when a copy differs from spec/.
+# ships only julia/EarthSciIntegrator.jl/, a published crate only its own
+# directory, and a Python wheel only its package, so none can reach spec/ once
+# installed. Each keeps a copy instead, and CI (ci.yml, `schemas` job) fails
+# when a copy differs from spec/.
 #
 # Run after changing anything under spec/tableaus or the run-config and plan schemas:
 #   tools/sync-package-data.sh
@@ -28,3 +29,6 @@ sync_dir  spec/tableaus                         rust/earthsci-integrator-solvers
 sync_file spec/schemas/run-config.schema.json   rust/earthsci-integrator-planner/data/schemas/run-config.schema.json
 sync_file spec/schemas/plan.schema.json         julia/EarthSciIntegrator.jl/data/schemas/plan.schema.json
 sync_file spec/schemas/plan.schema.json         rust/earthsci-integrator-planner/data/schemas/plan.schema.json
+sync_dir  spec/tableaus                         python/src/earthsci_integrator/data/tableaus
+sync_file spec/schemas/run-config.schema.json   python/src/earthsci_integrator/data/schemas/run-config.schema.json
+sync_file spec/schemas/plan.schema.json         python/src/earthsci_integrator/data/schemas/plan.schema.json

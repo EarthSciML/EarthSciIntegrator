@@ -242,7 +242,7 @@ The suites check every output at multiples of 5 of every cell against these exac
 | `invariant` | The problem's invariants hold at every output time to `rtol`. | 2 |
 | `exact_discrete` | The end state equals §1's exact discrete solution to `rtol`. | 2 |
 | `reference` | Output states agree with the `reference` result (§3) to `rtol`, relative to the largest magnitude of each state component over the run. | 2 |
-| `dot_product` | spec/adjoint.md §7.1 for every step, with the frozen-tape tangent. Julia only (D44). | 2 |
+| `dot_product` | spec/adjoint.md §7.1 for every step, with the frozen-tape tangent. Julia and Python; Rust has no tangent (D44). | 2 |
 | `fd_gradient` | spec/adjoint.md §7.2, central differences at the listed `epsilons`. | 2 |
 | `reverse_diff` | Agreement with `SciMLSensitivity.ReverseDiffAdjoint` through OrdinaryDiffEq's same method, with the tape's step sequence imposed (spec/adjoint.md §7.3), to `rtol`; on cases too large for a ReverseDiff tape, and for Kvaerno4, through which ReverseDiffAdjoint returns a zero gradient, ForwardDiff through the same solve (§7.3). Julia only. | 2 |
 | `replay` | Replaying from the start with the tape reproduces every accepted step and the end state bitwise (D10). | 2 |
@@ -268,7 +268,7 @@ The values in this example are illustrative:
 }
 ```
 
-- `producer` is `julia`, `rust`, or `reference` (a high-accuracy OrdinaryDiffEq solve, for cases without an exact solution).
+- `producer` is `julia`, `rust`, `python`, or `reference` (a high-accuracy OrdinaryDiffEq solve, for cases without an exact solution).
 - `t` is $t_0$ followed by the case's output times: the times of the case's `saveat` list that lie in $(t_0, t_f]$, in increasing order and each once, or $t_f$ alone when the case has no `saveat`. A listed $t_0$ is not repeated, a listed time outside $[t_0, t_f]$ is dropped, and $t_f$ is not added to a list that omits it; so `saveat` `[0, 1, 2]` with `tspan` `[0, 2]` gives `t` = `[0, 1, 2]`. `u` holds the full state at each of them, in the layout of §1. Numbers are written in shortest round-trip form.
 - `functional` and `gradient` are present for gradient cases only.
 - `stats.accepted` and `stats.rejected` sum over all leaves and macro steps.
@@ -352,7 +352,7 @@ The runtimes' own tests add the check of spec/operator-interface.md §8.4.2 item
 - source `Stations`: `kind` `points`, no `temporal` (`const`), `url_template` `data_points/stations.csv`, `metadata.esio_format` `"csv"`, `record_filter` `{"require_finite": ["rate"]}`, `extent` `{"metaparameter": "N_STN"}`; data-fed `Src.rate[stn]` (`file_variable` `rate`, `default` 1.0e-3) and `Src.cell[stn]` (`file_variable` `cell`, `codes` mapping the text codes `"a"`, `"b"`, `"c"` to 1, 2, 3, `default` 1.0).
 - **Data.** `stations.csv`, six rows, two with a `rate` of `NaN` (not blank: EarthSciIO's CSV readers never read a blank cell as `NaN`, so a blank would make the column text), so four survive the filter and the discovered extent equals the planned `N_STN`.
 - **Exact solution.** $c_i(t) = t \sum_{j:\,\text{cell}_j = i} \text{rate}_j$.
-- **Cases.** Interval $[0, 3600]$, `output.saveat` 600. `m2.data_points.tsit5`: one adaptive `Tsit5` leaf; `reference` at `rtol` 1e-12, `cross_language`. The runtimes' tests add a variant run with `N_STN` bound to 5 at load, which must be refused before the first step for the extent mismatch (spec/operator-interface.md §8.4.2 item 4).
+- **Cases.** Interval $[0, 3600]$, `output.saveat` 600. `m2.data_points.tsit5`: one adaptive `Tsit5` leaf; `reference` at `rtol` 1e-12, `cross_language` with `rtol_steps_differ` equal to its `rtol`, so that the states are held to the same bound when the step sequences differ, as a device stepper's do (spec/device.md §15). The runtimes' tests add a variant run with `N_STN` bound to 5 at load, which must be refused before the first step for the extent mismatch (spec/operator-interface.md §8.4.2 item 4).
 
 The Rust CSV reader this case needs arrived with EarthSciIO's document providers (spec/plan.md §10 item 19).
 

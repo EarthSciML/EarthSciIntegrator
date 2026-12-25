@@ -2,6 +2,8 @@
 # (EarthSciML/.github/.github/workflows/lint.yml). Copy it to the repository
 # root and adjust; ruff cannot inherit config from another repository.
 line-length = 100
+# Where first-party modules live, so that imports sort the same from any directory.
+src = ["python/src", "python/tests"]
 # Set this to match the package's `requires-python`: a root ruff.toml does
 # not read pyproject.toml, so without it ruff assumes its own default
 # (py311 as of 0.17) and may suggest syntax older Pythons lack.

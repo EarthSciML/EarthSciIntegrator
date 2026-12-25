@@ -1,0 +1,163 @@
+"""The segment program: a loop over macro steps."""
+
+from collections.abc import Callable
+
+import jax
+import jax.numpy as jnp
+from jax import lax
+
+from .carry import (
+    Boundary,
+    Carry,
+    Interval,
+    Local,
+    MacroStepFunction,
+    NodeFunction,
+    SegmentInputs,
+    SegmentProgram,
+    make_interval,
+)
+from .records import write_checkpoint
+from .status import ReturnCode
+
+
+def begin_segment(carry: Carry) -> Carry:
+    """Return `carry` with everything that is counted per call at zero.
+
+    These are `clock.done_in_segment`, `cursors`, `invocations`, and the counts and the
+    flag of `records`.
+    """
+    records = carry.records
+    return carry._replace(
+        clock=carry.clock._replace(done_in_segment=jnp.zeros_like(carry.clock.done_in_segment)),
+        cursors=jnp.zeros_like(carry.cursors),
+        invocations=jnp.zeros_like(carry.invocations),
+        records=records._replace(
+            fill=jnp.zeros_like(records.fill),
+            needed=jnp.zeros_like(records.needed),
+            full=jnp.zeros_like(records.full),
+        ),
+    )
+
+
+def macro_interval(carry: Carry, inputs: SegmentInputs) -> Interval:
+    """Return the interval of the next macro step."""
+    row = carry.clock.done_in_segment
+    return make_interval(inputs.macro_t0[row], inputs.macro_t1[row])
+
+
+def end_macro(carry: Carry, interval: Interval) -> Carry:
+    """Return `carry` with its clock moved to the end of a macro step."""
+    clock = carry.clock
+    return carry._replace(
+        clock=clock._replace(
+            macro_index=clock.macro_index + 1,
+            t=interval.t1,
+            done_in_segment=clock.done_in_segment + 1,
+        )
+    )
+
+
+def commit(old: Carry, new: Carry) -> Carry:
+    """Return the carry after a macro step was attempted.
+
+    It is `new` when no fault occurred and every record fitted. Otherwise the macro step
+    did not happen: it is `old`, with the status of `new`, `records.full` set when a
+    record did not fit, and the record buffers of `new` with the counts of `old`, so that
+    no buffer is copied. `records.needed` still counts the discarded records.
+    """
+    happened = (new.status.code == ReturnCode.Success) & ~new.records.full
+    # The buffers are left out of the choice between the two.
+    unbuffered = old._replace(status=new.status, records=new.records)
+    kept = jax.tree.map(
+        lambda after, before: after if after is before else jnp.where(happened, after, before),
+        new,
+        unbuffered,
+    )
+    fill = jnp.where(happened, new.records.fill, old.records.fill)
+    return kept._replace(records=new.records._replace(fill=fill))
+
+
+def with_host_bounds(root: NodeFunction) -> MacroStepFunction:
+    """Return the function that runs the root node over the macro steps the host gives."""
+
+    def advance(carry: Carry, inputs: SegmentInputs) -> tuple[Carry, Interval]:
+        interval = macro_interval(carry, inputs)
+        carry, _ = root(carry, Local(), interval, inputs)
+        return carry, interval
+
+    return advance
+
+
+def build_segment(root: NodeFunction) -> SegmentProgram:
+    """Return the function that repeats the root node over the macro steps the host gives."""
+    return repeat_macro_step(with_host_bounds(root))
+
+
+def repeat_macro_step(take: MacroStepFunction) -> SegmentProgram:
+    """Return the function that repeats a macro step, not compiled.
+
+    It stops after `inputs.macro_count` macro steps, at the time `inputs.until`, at a fault, or
+    when a record does not fit. The host tests them in the order fault, full record buffer, all
+    steps done.
+    """
+
+    def segment(carry: Carry, inputs: SegmentInputs) -> Carry:
+        def keep_going(carry: Carry) -> jax.Array:
+            more = (
+                (carry.clock.done_in_segment < inputs.macro_count)
+                & (carry.status.code == ReturnCode.Success)
+                & ~carry.records.full
+            )
+            # The time is that of a stop, bit for bit, when it reaches one.
+            return more if inputs.until is None else more & (carry.clock.t < inputs.until)
+
+        def macro_step(carry: Carry) -> Carry:
+            attempted, interval = take(carry, inputs)
+            after = commit(carry, end_macro(attempted, interval))
+            if inputs.checkpoint_slot is None:
+                return after
+            row = carry.clock.done_in_segment
+            happened = after.clock.done_in_segment > row
+            slot = jnp.where(happened, inputs.checkpoint_slot[row], -1)
+            return after._replace(records=write_checkpoint(after.records, slot, Boundary.of(after)))
+
+        return lax.while_loop(keep_going, macro_step, begin_segment(carry))
+
+    return segment
+
+
+_COMPILER_OPTIONS: dict[str, str | bool] = {"xla_disable_hlo_passes": "small-while-loop-hoisting"}
+"""On the CPU this pass compiles a loop over small arrays, with everything in it, as one
+function. Which multiplications and additions of a step are then fused, and so how they are
+rounded, depends on what else the loop does. Without the pass a step is the same machine code
+in a run and in its replay."""
+
+
+def compile_segment[C, I](
+    segment: Callable[[C, I], C],
+    carry: C,
+    inputs: I,
+    *,
+    device: jax.Device | None = None,
+    disable_jit: bool = False,
+) -> Callable[[C, I], C]:
+    """Compile a segment, of a run or of an adjoint, for arguments of these shapes.
+
+    `device` is where the arguments of its calls must be. By default it is JAX's default
+    device. The compiled program reuses the memory of the carry it is given, which the
+    caller must not read again, and no two arrays of which may share memory. With
+    `disable_jit` the segment is returned to run uncompiled.
+    """
+    if disable_jit:
+
+        def uncompiled(carry: C, inputs: I) -> C:
+            with jax.disable_jit():
+                return segment(carry, inputs)
+
+        return uncompiled
+    sharding = None if device is None else jax.sharding.make_single_device_sharding(device)
+    shapes = jax.tree.map(
+        lambda x: jax.ShapeDtypeStruct(x.shape, x.dtype, sharding=sharding), (carry, inputs)
+    )
+    return jax.jit(segment, donate_argnums=0).lower(*shapes).compile(_COMPILER_OPTIONS)
