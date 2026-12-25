@@ -21,6 +21,7 @@ from ..kernels.linear import (
     independent_blocks,
     make_solver,
     reduce_blocks,
+    require_supported_solver,
 )
 from ..kernels.linearized import Linearized
 from ..numerics import call_operator
@@ -39,10 +40,11 @@ from ..operators.interface import (
     no_document_fault,
     places_among,
 )
-from ..schedule import LinsolveSpec, SolveNode, StepOptions
+from ..schedule import LinsolveSpec, PrecisionRoles, SolveNode, StepOptions
 from .bindings import as_index
 from .context import BuildContext
 from .storage import (
+    by_entries,
     elimination_order,
     entries_among,
     in_cells,
@@ -51,6 +53,39 @@ from .storage import (
     stored_entries,
     with_decoupled,
 )
+
+
+def _roles(node: StepOptions, precision: Mapping[str, PrecisionRoles]) -> PrecisionRoles:
+    return precision.get(node.id, PrecisionRoles())
+
+
+def _only_factors_differ(node: StepOptions, precision: Mapping[str, PrecisionRoles]) -> bool:
+    """Return whether the leaf and its operators use f64 for all but the leaf's factors."""
+    names = ("default", node.id, *getattr(node, "evaluated", node.operators))
+    roles = (precision.get(name, PrecisionRoles()) for name in names)
+    return all(replace(own, factors="f64") == PrecisionRoles() for own in roles)
+
+
+UNSUPPORTED_PRECISIONS: tuple[
+    tuple[str, Callable[[StepOptions, Mapping[str, PrecisionRoles]], bool]], ...
+] = (
+    (
+        "a precision other than f64",
+        lambda node, precision: not _only_factors_differ(node, precision),
+    ),
+    ("factors in f16", lambda node, precision: _roles(node, precision).factors == "f16"),
+    ("factors in bf16", lambda node, precision: _roles(node, precision).factors == "bf16"),
+    (
+        "factors in f32 of linsolve {0.linsolve.kind!r}",
+        lambda node, precision: (
+            _roles(node, precision).factors == "f32"
+            and node.linsolve is not None
+            and node.linsolve.kind != "block_lu"
+        ),
+    ),
+)
+"""The precisions that a leaf cannot have, each with whether a leaf asks for it in the
+`precision` of its run."""
 
 
 class _Entry(NamedTuple):
@@ -173,7 +208,8 @@ def build_linearization(
     block-diagonal over the same cells, with whole rows of cells in the leaf's order. The first
     two also take operators of a plan that join only the elements inside a cell of the same
     axes. `banded` factors one matrix per column of a grid, which needs operators of a plan
-    that join only the elements of a column. What does not fit raises `ConfigError`.
+    that join only the elements of a column. What does not fit raises `ConfigError`. `gmres`
+    stores the entries of one matrix over all the states that may be nonzero.
 
     For a theta method with one operator, a solver that nobody named gives way to one for the
     independent blocks of the operator's nonzero entries, when these are known.
@@ -182,6 +218,7 @@ def build_linearization(
         raise ConfigError(f"schedule node {node.id!r}: alg {node.alg!r} needs a linsolve")
     if node.jacobian != "symbolic":
         raise UnsupportedError(f"jacobian {node.jacobian!r}", node.id)
+    require_supported_solver(node.linsolve, node.id)
     names = node.operators if operators is None else operators
     chosen = [context.problem.operators[name] for name in names]
     for operator in chosen:
@@ -192,8 +229,10 @@ def build_linearization(
     coupled = np.unique(np.concatenate(advanced)) if advanced else positions
     if coupled.size == positions.size:
         coupled = positions
+    factors: Any = _roles(node, context.config.precision).factors
     if (
         node.linsolve.automatic
+        and factors == "f64"
         and node.alg == "Theta"
         and len(chosen) == 1
         and coupled is positions
@@ -202,14 +241,14 @@ def build_linearization(
         if independent is not None:
             return independent
     kind = node.linsolve.kind
-    if kind == "dense_lu":
+    if kind in ("dense_lu", "gmres"):
         coupled = positions
     layout, elimination = _leaf_layout(node, kind, context, coupled, chosen)
     if coupled is not positions:
         layout = with_decoupled(cast(Any, layout), positions, chosen)
     return Linearization(
         layout=layout,
-        solver=make_solver(node.linsolve, layout, node.id, elimination),
+        solver=make_solver(node.linsolve, layout, node.id, elimination, factors),
         entries=tuple(_entry(operator, layout, node.id) for operator in chosen),
     )
 
@@ -223,14 +262,17 @@ def build_solve_linearization(
     """
     assert linsolve.kind in SOLVE_LINSOLVES
     couplings = getattr(operator, "couplings", None)
-    if isinstance(operator.layout, DenseLayout) and couplings and couplings.cell_axes == ():
+    in_blocks = linsolve.kind in BLOCK_SOLVERS
+    one_cell = couplings is not None and couplings.cell_axes == ()
+    if in_blocks and one_cell and isinstance(operator.layout, DenseLayout):
         linsolve = LinsolveSpec(kind="dense_lu")  # The states have one cell.
     layout, _ = _leaf_layout(node, linsolve.kind, context, operator.writes, [operator])
     solver = make_solver(linsolve, layout, node.id)
     return Linearization(layout, solver, (_entry(operator, layout, node.id),))
 
 
-SOLVE_LINSOLVES = ("dense_lu", "block_lu", "sparse_block_lu")
+BLOCK_SOLVERS = ("block_lu", "sparse_block_lu")
+SOLVE_LINSOLVES = ("dense_lu", *BLOCK_SOLVERS, "gmres")
 """The kinds of `linsolve` that a `solve` node can have."""
 
 
@@ -246,7 +288,9 @@ def _leaf_layout(
     if kind == "banded":
         every = [context.problem.operators[name] for name in node.operators]
         return in_columns(context.problem.layout, positions, every, chosen, node.id), None
-    if kind not in ("block_lu", "sparse_block_lu", "static_block_lu"):
+    if kind == "gmres":
+        return by_entries(positions, chosen), None
+    if kind not in (*BLOCK_SOLVERS, "static_block_lu"):
         return DenseLayout(positions), None
     blocks: BlockDiagonalLayout | CellBlockLayout
     try:
