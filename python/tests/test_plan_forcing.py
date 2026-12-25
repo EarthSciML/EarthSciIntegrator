@@ -23,6 +23,10 @@ from earthsci_integrator import (
     replay,
     run,
 )
+from earthsci_integrator.conformance.adjoint_checks import (
+    dot_product_mismatch,
+    finite_difference_error,
+)
 from earthsci_integrator.forcing import DataBuffer
 from earthsci_integrator.host.tape import MacroRecord
 from earthsci_integrator.operators.interface import MapEvaluation
@@ -131,14 +135,18 @@ def model(origin="2016-01-01T00:00:00Z", initial=None):
     return document
 
 
-def planned(directory, tspan, *, dt=600, step=None, days=3, **options):
-    """Write the model and its files, plan a run of one leaf, and return the plan's path."""
+def planned(directory, tspan, *, dt=600, step=None, days=3, leaf=None, adjoint=None, **options):
+    """Write the model and its files, plan a run of one leaf, and return the plan's path.
+
+    `leaf` holds changes to the leaf, and `adjoint` is that of the run configuration.
+    """
     write_files(directory, days)
     (directory / "model.esm").write_text(json.dumps(model(**options)))
     leaf = {
         "leaf": "all",
         "alg": "Tsit5",
         "control": {"reltol": 1e-8, "abstol": 1e-12, "dt_scope": "global"},
+        **(leaf or {}),
     }
     config = {
         "esm_integrator": "0.1.0",
@@ -148,6 +156,8 @@ def planned(directory, tspan, *, dt=600, step=None, days=3, **options):
         "step": {"dt": step or tspan[1] - tspan[0], "hit": ["forcing_refresh", "output"]},
         "time": {"start": tspan[0], "end": tspan[1]},
     }
+    if adjoint is not None:
+        config["adjoint"] = adjoint
     return plan_of(directory, config)
 
 
@@ -163,7 +173,8 @@ def plan_of(directory, config):
 def loaded(directory, tspan, options=None, **settings):
     plan = planned(directory, tspan, **settings)
     data = DataOptions(model=directory / "model.esm")
-    return load_plan(plan, data=data, options=options or RunOptions(history=True)).spec
+    options = options or RunOptions(history=True)
+    return load_plan(plan, data=data, options=options, adjoint=settings.get("adjoint")).spec
 
 
 def by_hand(t0, tf, origin=0.0):
@@ -606,8 +617,40 @@ def test_a_cadence_that_is_not_that_of_the_source(tmp_path):
         load_plan(plan, data=DataOptions(model=tmp_path / "model.esm"))
 
 
-def test_the_gradient_of_a_plan_is_refused(tmp_path):
-    """The operators that are made from a plan have no transposed products, with data or without."""
+@pytest.mark.parametrize("over", ["final", "time"])
+@pytest.mark.parametrize("alg", ["Tsit5", "Rodas4", "TRBDF2"])
+def test_the_gradient_of_a_run_whose_data_changes(alg, over, tmp_path):
+    """The steps land on two changes of the rate and one of the source, so the products of a
+    stage must read the records that its right-hand side read.
+
+    The run is linear in the state and smooth in the parameter: the bounds are those of the
+    dot-product identity and of central differences in spec/adjoint.md §7.1 and §7.2.
+    """
+    leaf = {"alg": alg}
+    if alg != "Tsit5":
+        leaf |= {"linsolve": {"block_lu": {}}, "jacobian": "symbolic"}
+    wanted = {"functional": {"sum": "M.u", "over": over}, "wrt": ["u0", "params:M.q"]}
+    tspan = (22 * HOUR - 1200.0, 23 * HOUR + 1200.0)
+    spec = loaded(tmp_path, tspan, leaf=leaf, adjoint=wanted)
+    assert spec.forcing_times.tolist() == [22 * HOUR, 23 * HOUR]
+    operator = spec.problem.operators["all"]
+    products = [operator.whole_jacobian, *(each.document for each in operator.products.values())]
+    assert {i for document in products for i in document.forcing} <= operator.buffers
+
+    made = gradient(spec)
+    mismatch = dot_product_mismatch(spec, made)
+    assert max(mismatch.macro_step, mismatch.whole_run) <= 1e-12
+    error = finite_difference_error(spec, made, (1e-3, 1e-4, 1e-5))
+    assert error.smallest <= 1e-6, error
+
+
+def test_the_gradient_by_data_is_refused(tmp_path):
+    wanted = {"functional": {"sum": "M.u", "over": "final"}, "wrt": ["forcing:M.G"]}
+    with pytest.raises(UnsupportedError, match=r"with respect to 'forcing:M\.G'"):
+        gradient(loaded(tmp_path, (0.0, HOUR), adjoint=wanted))
+
+
+def test_the_gradient_of_a_plan_that_was_made_without_one_is_refused(tmp_path):
     spec = differentiating(loaded(tmp_path, (0.0, HOUR)), "M.u")
     with pytest.raises(UnsupportedError, match="the adjoint of operator 'all', which has no vjp_u"):
         gradient(spec)
