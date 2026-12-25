@@ -1,7 +1,8 @@
-"""The macro steps of a run, cut where data changes inside them.
+"""The macro steps of a run, cut where the host acts inside them.
 
-A program call has the data of one epoch, so none can go past the start of the next. An epoch
-can start inside a macro step when the schedule is a single leaf that lands on such times.
+A program call has the data of one epoch, so none can go past the start of the next. Nor does one
+go past the time of a stream's record, which is written there. Such a time can be inside a macro
+step when the schedule is a single leaf that lands on it.
 """
 
 from dataclasses import dataclass, replace
@@ -57,19 +58,19 @@ class Parts:
 
 
 def cut_into_parts(clock: RunClock, context: BuildContext) -> Parts:
-    """Cut the macro steps of a run at `RunClock.changes`, if `BuildContext.in_parts` holds."""
+    """Cut the macro steps of a run at `RunClock.cuts`, if `BuildContext.in_parts` holds."""
     if not context.in_parts:
         return Parts(clock=clock, first=np.arange(clock.macro.count + 1), rows=None)
-    whole, changes = clock.macro.bounds, clock.changes
-    bounds = np.union1d(whole, changes)
+    whole, cuts = clock.macro.bounds, clock.cuts
+    bounds = np.union1d(whole, cuts)
     first = np.searchsorted(bounds, whole)
     count = bounds.size - 1
     macro = np.searchsorted(whole, bounds[:-1], side="right") - 1
     ends = np.isin(np.arange(count) + 1, first)
     leaves, taken = clock.leaves, np.zeros(count, int)
-    if changes.size > 0 and leaves:
-        (leaf,) = leaves  # only a schedule of one leaf has such changes
-        leaves = (_cut(leaf, bounds, macro, clock.output_times, changes),)
+    if cuts.size > 0 and leaves:
+        (leaf,) = leaves  # only a schedule of one leaf has such times
+        leaves = (_cut(leaf, bounds, macro, clock.output_times, cuts),)
         taken = leaves[0].first_step[:-1] - leaf.first_step[macro]
     outputs = clock.output_times
     output_steps = np.where(
@@ -82,12 +83,13 @@ def cut_into_parts(clock: RunClock, context: BuildContext) -> Parts:
             macro=MacroSteps(
                 bounds=bounds, reasons=tuple(clock.macro.reasons[k] for k in macro.tolist())
             ),
-            changes=changes[:0],
-            stop_is_output=clock.stop_is_output & ~np.isin(clock.stops, changes),
+            changes=np.empty(0),
+            cuts=np.empty(0),
+            stop_is_output=clock.stop_is_output & ~np.isin(clock.stops, cuts),
             leaves=leaves,
             output_steps=output_steps,
             output_ends=bounds[output_steps],
-            output_inside=clock.output_inside & ~np.isin(outputs, changes),
+            output_inside=clock.output_inside & ~np.isin(outputs, cuts),
         ),
         first=first,
         rows=MacroParts(
@@ -95,6 +97,7 @@ def cut_into_parts(clock: RunClock, context: BuildContext) -> Parts:
             ends=as_array(ends),
             macro_dt=as_array((whole[1:] - whole[:-1])[macro]),
             taken=as_array(taken, np.int32),
+            changes=as_array(np.isin(bounds[1:], clock.changes)),
         ),
     )
 
@@ -104,7 +107,7 @@ def _cut(
     bounds: np.ndarray,
     macro: np.ndarray,
     output_times: np.ndarray,
-    changes: np.ndarray,
+    cuts: np.ndarray,
 ) -> LeafSteps:
     """Return a leaf's steps with those of each part as an invocation of their own.
 
@@ -112,7 +115,7 @@ def _cut(
     """
     first_step = np.append(np.searchsorted(leaf.t, bounds[:-1]), leaf.t.size)
     sampled = leaf.output >= 0
-    at_end = sampled & np.isin(output_times[leaf.output], changes) if sampled.any() else sampled
+    at_end = sampled & np.isin(output_times[leaf.output], cuts) if sampled.any() else sampled
     count = macro.size
     return replace(
         leaf,

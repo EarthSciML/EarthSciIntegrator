@@ -174,6 +174,9 @@ class RunClock:
     """f64: the macro-step boundaries at which a restart file is written, ascending."""
     changes: np.ndarray = field(default_factory=lambda: np.empty(0))
     """f64: the times inside macro steps at which data changes, ascending."""
+    cuts: np.ndarray = field(default_factory=lambda: np.empty(0))
+    """f64: the times inside macro steps at which the host acts, ascending: `changes` and the
+    times of the streams' records."""
     solutions: tuple[RecordedSolutions, ...] = ()
     """Those of a replay's tape, indexed by `BuildContext.solve_numbers`."""
 
@@ -468,6 +471,7 @@ def clock_over(
         for node in walk(root)
         if isinstance(node, SubcycleNode) and node.id in context.subcycle_numbers
     }
+    changes = np.intersect1d(inside, spec.forcing_times)
     return RunClock(
         macro=macro,
         stops=np.where(boundary < 0, stops, macro.bounds[boundary]),
@@ -482,7 +486,8 @@ def clock_over(
         output_ends=macro.bounds[output_steps],
         output_inside=output_inside,
         restart_times=_restart_times(spec, macro.bounds),
-        changes=np.intersect1d(inside, spec.forcing_times),
+        changes=changes,
+        cuts=np.union1d(changes, np.intersect1d(inside, np.concatenate([[], *stream_times]))),
     )
 
 

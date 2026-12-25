@@ -336,8 +336,9 @@ class _Begun(NamedTuple):
 class Program:
     """The segment program of a run, and the loop that calls it.
 
-    A macro step inside which data changes is taken in parts, one call or more for each. Below,
-    a macro step is such a part, except where the other is said to be the run's.
+    A macro step inside which data changes or a stream has a record is taken in parts, one call
+    or more for each. Below, a macro step is such a part, except where the other is said to be
+    the run's.
 
     It is compiled at the first call. When a macro step does not fit empty record buffers,
     the program is compiled once more, with buffers of the size it asked for.
@@ -359,7 +360,7 @@ class Program:
         self._compiled: SegmentProgram | None = None
         capacities = context.options.capacities
         total = clock.macro.count
-        # The run has fewer macro steps than parts if data changes inside some of them.
+        # The run has fewer macro steps than parts if the host acts inside some of them.
         first = self._parts.first
         self._kept = np.zeros(total + 1, bool)
         self._kept[first] = kept_boundaries(context.config, context.options.history, first.size - 1)
@@ -367,15 +368,11 @@ class Program:
         # A call that enters a macro step of several parts begins with it, so that the state to
         # which a fault in a later part returns is at hand.
         cut = first[:-1][np.diff(first) > 1]
-        # And one whose records are taken in its earlier parts has a stop at its end, where they
-        # are written.
-        taken = [clock.output_steps[outputs] for outputs in clock.stream_outputs]
-        written = first[np.searchsorted(first, np.concatenate([[0], *taken]))]
         self._stop_times = np.unique(
             np.concatenate([clock.output_ends, clock.restart_times, clock.macro.bounds[-1:]])
         )
         stops = np.searchsorted(clock.macro.bounds, self._stop_times)
-        ends = np.concatenate([stops, self._forcing.rows, cut, written])
+        ends = np.concatenate([stops, self._forcing.rows, cut])
         self._stops = np.unique(ends[ends > 0])
         longest = _MOST_MACRO_STEPS
         if not context.has_limited_steps:

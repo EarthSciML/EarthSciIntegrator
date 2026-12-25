@@ -83,6 +83,11 @@ class Paused(NamedTuple):
     """int64: the step attempts of a leaf that chooses its steps."""
     carried: Any
     """What its method keeps from the last step, a pytree that only the method reads."""
+    reusable: jax.Array
+    """f64: the size of the last step, if the next can reuse its last evaluation, or NaN. Only a
+    leaf whose fixed steps the program counts reads it."""
+    integral: jax.Array
+    """f64: that of the functional over the parts so far."""
 
 
 class TrialHolds(NamedTuple):
@@ -202,11 +207,12 @@ class SolutionTable(NamedTuple):
 
 
 class MacroParts(NamedTuple):
-    """How the rows of a call make up macro steps, when data changes inside some of them.
+    """How the rows of a call make up macro steps, when the host acts inside some of them.
 
-    A macro step is cut where data changes, because a call has the data of one epoch only. Each
-    part is then a row of `SegmentInputs`. The leaf that is the whole schedule goes on in each
-    part where it stopped in the one before, as if nothing had come between.
+    A macro step is cut where data changes, because a call has the data of one epoch only, and
+    where a stream has a record. Each part is then a row of `SegmentInputs`. The leaf that is
+    the whole schedule goes on in each part where it stopped in the one before, as if nothing
+    had come between.
     """
 
     continues: jax.Array
@@ -217,6 +223,8 @@ class MacroParts(NamedTuple):
     """f64[M]: the length of its macro step."""
     taken: jax.Array
     """int32[M]: the rows of the leaf's table that earlier parts of the macro step took."""
+    changes: jax.Array
+    """bool[M]: whether data changes at the end of a part inside a macro step."""
 
 
 class SegmentInputs(NamedTuple):

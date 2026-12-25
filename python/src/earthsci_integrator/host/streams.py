@@ -17,7 +17,6 @@ from threading import BoundedSemaphore
 from typing import Any
 
 import jax
-import jax.numpy as jnp
 import numpy as np
 from jax import lax
 
@@ -79,23 +78,13 @@ class Background:
         return self._failure
 
 
-@partial(jax.jit, static_argnums=3)
-def read_fields(
-    samples: jax.Array, u: jax.Array, slot: np.int32, spans: Spans
-) -> tuple[jax.Array, ...]:
-    """Return some variables of the sample in `slot`, or of the state `u` for slot -1.
+@partial(jax.jit, static_argnums=1)
+def read_fields(u: jax.Array, spans: Spans) -> tuple[jax.Array, ...]:
+    """Return some variables of the state `u`.
 
-    They are new arrays, so the next call may reuse the memory of the arguments.
+    They are new arrays, so the next call may reuse the memory of the state.
     """
-
-    def field(start: int, size: int) -> jax.Array:
-        now = lax.dynamic_slice(u, (start,), (size,))
-        if samples.shape[0] == 0:
-            return now
-        then = lax.dynamic_slice(samples, (jnp.maximum(slot, 0), np.int32(start)), (1, size))[0]
-        return jnp.where(slot < 0, now, then)
-
-    return tuple(field(*span) for span in spans)
+    return tuple(lax.dynamic_slice(u, (start,), (size,)) for start, size in spans)
 
 
 class Stream:

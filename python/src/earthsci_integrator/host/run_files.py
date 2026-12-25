@@ -17,9 +17,8 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from ..clock import RunClock, sample_slots
+from ..clock import RunClock
 from ..errors import ConfigError, RunError
-from ..parts import cut_into_parts
 from ..problem import RunSpec
 from ..program.carry import Boundary, Carry
 from ..program.context import BuildContext
@@ -70,15 +69,11 @@ class RunFiles:
         self.before = Counts()
         """The work that the run did before it."""
         self._reached = start.t
-        self._due: dict[float, list[tuple[int, float, int]]] = defaultdict(list)
-        self._taken: list[tuple[int, float, tuple[jax.Array, ...]]] = []
-        # A record inside a part of a macro step is at hand only at the end of that part.
-        parts = cut_into_parts(clock, context).clock
-        slots = sample_slots(parts)
-        for number, outputs in enumerate(parts.stream_outputs):
-            for output in outputs.tolist():
-                record = number, float(parts.accepted_times[output]), int(slots[output])
-                self._due[float(parts.output_ends[output])].append(record)
+        self._due: dict[float, list[tuple[int, float]]] = defaultdict(list)
+        # Every record is due at the end of a macro step or of a part of one.
+        for number, outputs in enumerate(clock.stream_outputs):
+            for time in clock.accepted_times[outputs].tolist():
+                self._due[time].append((number, time))
 
     def __enter__(self) -> Self:
         t0 = self.start.t
@@ -113,37 +108,25 @@ class RunFiles:
                     raise
 
     def at_stop(self, t: float, carry: Carry, *, completed: bool) -> None:
-        """Take what is due at the stop `t`, which `carry` has reached, and start to write it.
+        """Start to write what is due at the stop `t`, which `carry` has reached.
 
-        A stop inside a macro step, which is not `completed` there, is one where data changes.
-        What is taken there is written when the macro step is, and never if it fails.
+        The stop can be inside a macro step, which is not `completed` then. A record is written
+        there all the same, and stays if the macro step fails (spec/device.md §8.2). A restart
+        file is not.
 
         Waits first if the files of `streams.PENDING_STOPS` stops are unfinished. Raises
         `RunError` if an earlier write failed.
         """
         due = self._due.get(t, ())
         restart = completed and self._restart is not None and t in self._clock.restart_times
-        if self._writer is None or not (due or restart or (completed and self._taken)):
+        if self._writer is None or not (due or restart):
             return
-        if completed:
-            self._writer.reserve()
-        streams = self._streams.all
-        self._taken += [
-            (
-                number,
-                time,
-                _to_host(
-                    read_fields(
-                        carry.records.samples, carry.u, np.int32(slot), streams[number].spans
-                    )
-                ),
-            )
-            for number, time, slot in due
-        ]
-        if not completed:
-            return
+        self._writer.reserve()
         self._reached = t
-        records, self._taken = self._taken, []
+        records = [
+            (number, time, _to_host(read_fields(carry.u, self._streams.all[number].spans)))
+            for number, time in due
+        ]
         point = None
         if restart:
             # Copied, because the next call reuses the memory of the carry.
@@ -226,7 +209,7 @@ class RunFiles:
         """Open the streams at the records that the run had written up to a restart file."""
         t = point.checkpoint.t
         expected = [
-            1 + int(np.count_nonzero(self._clock.output_ends[outputs] <= t))
+            1 + int(np.count_nonzero(self._clock.accepted_times[outputs] <= t))
             for outputs in self._clock.stream_outputs
         ]
         recorded_counts(point, [stream.sink for stream in self._streams.all], expected)
