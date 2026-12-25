@@ -1222,8 +1222,10 @@ end
 
 """Group `γ`'s substeps over `[ta, tb]` at its cells (§18.5): `(u, n)`, or `nothing` if an earlier group failed."""
 function _run_group(run, gctx, node::GroupedSubcycleNode, γ, u, ta, tb, failed = nothing; profiled = nothing)
-    run_γ() = node.tol === nothing ? _group_limits!(run, gctx, node, γ, u, ta, tb, profiled, failed) :
-        _group_tolerance!(run, gctx, node, γ, u, ta, tb, profiled, failed)
+    run_γ() = with_kept_chords() do kept
+        node.tol === nothing ? _group_limits!(run, gctx, node, γ, u, ta, tb, profiled, failed, kept) :
+            _group_tolerance!(run, gctx, node, γ, u, ta, tb, profiled, failed, kept)
+    end
     # D278: the group owns `u`; its nodes write their targets into it.
     go() = task_local_storage(run_γ, :esi_group_owned, true)
     return node.cells[γ] === nothing ? go() : task_local_storage(go, :esi_group_cells, node.cells[γ])
@@ -1418,7 +1420,7 @@ function _shift_failure(err::RunFailure, shift)
 end
 
 """Group `γ`'s substeps under its limits (spec/methods.md §18.2)."""
-function _group_limits!(run, ctx, node::GroupedSubcycleNode, γ, u, ta, tb, profiled, failed)
+function _group_limits!(run, ctx, node::GroupedSubcycleNode, γ, u, ta, tb, profiled, failed, kept)
     child, prob, L, tape = node.children[γ], node.probs[γ], node.limits[γ], ctx.mode.tape
     a, n = ta, 0
     try
@@ -1431,6 +1433,7 @@ function _group_limits!(run, ctx, node::GroupedSubcycleNode, γ, u, ta, tb, prof
             b = isstop ? tb : a + h
             _solve_dt!(tape, n0, length(tape.records), b - a)
             u = _rest(run, ctx, node, child, history, u, a, b)
+            accept_chords!(kept)
             a, n = b, n + 1
         end
     finally
@@ -1522,7 +1525,7 @@ scaled RMS of their difference over the error elements is at most 1. The
 single substep runs on a scratch tape, and a rejected pair's records are
 removed; their changes to persistent state and run statistics are discarded.
 """
-function _group_tolerance!(run, ctx, node::GroupedSubcycleNode, γ, u, ta, tb, profiled, failed)
+function _group_tolerance!(run, ctx, node::GroupedSubcycleNode, γ, u, ta, tb, profiled, failed, kept)
     child, prob, L, tape = node.children[γ], node.probs[γ], node.limits[γ], ctx.mode.tape
     reltol, abstol = node.tol
     tol = Tolerances(reltol, abstol, node.errdofs[γ], nothing, node.skipdofs[γ])
@@ -1569,6 +1572,7 @@ function _group_tolerance!(run, ctx, node::GroupedSubcycleNode, γ, u, ta, tb, p
                 r0, history = _lead(run, ctx, node, child, at(us), a)
                 y = take(r0)
                 nlead = length(tape.records)
+                accept_chords!(kept)
                 # After an event, the regime of the switched iterate the event
                 # trial repeats: its end is in it by construction, which a fresh
                 # evaluation need not confirm where the regime comes of a solve
@@ -1601,6 +1605,8 @@ function _group_tolerance!(run, ctx, node::GroupedSubcycleNode, γ, u, ta, tb, p
                     fill!(f.pending, nothing)
                 end
                 run.pcur = pcur
+                # D310: what a discarded run formed is given up.
+                discard_chords!(kept)
                 return nothing
             end
             # Nothing of a trial remains: rejected, crossed, or a location iterate.
@@ -1767,6 +1773,7 @@ function _group_tolerance!(run, ctx, node::GroupedSubcycleNode, γ, u, ta, tb, p
                             us = yb
                             carried = (yb, hb, rb0, rb1, rb)
                         end
+                        accept_chords!(kept)
                         a, n = b, n + 2
                         pre_event = nothing
                         break
@@ -1775,6 +1782,9 @@ function _group_tolerance!(run, ctx, node::GroupedSubcycleNode, γ, u, ta, tb, p
                     _solve_dt!(tape, nm, nlead2, b - m)
                     hhat = event === nothing ? (b - a) / q : event.crossed_size
                     pre_event = event_from
+                    # D310: past a located switch the solves' equations are
+                    # others; each forms its own Jacobian again.
+                    pre_event === nothing ? accept_chords!(kept) : clear_chords!(kept)
                     us, a, n = y2, b, n + 2
                     break
                 end

@@ -975,6 +975,10 @@ function advance!(run::Run, ctx::ExecCtx, node::EveryNode, u, ta::Float64, tb::F
 end
 
 function advance!(run::Run, ctx::ExecCtx, node::AdaptiveSubcycleNode, u, ta::Float64, tb::Float64)
+    return with_kept_chords(kept -> _advance_limited!(run, ctx, node, u, ta, tb, kept))
+end
+
+function _advance_limited!(run::Run, ctx::ExecCtx, node::AdaptiveSubcycleNode, u, ta::Float64, tb::Float64, kept::KeptChords)
     path = next_path!(ctx, node.id)
     p = _params(run, ctx.mode)
     a, n = ta, 0
@@ -1014,6 +1018,7 @@ function advance!(run::Run, ctx::ExecCtx, node::AdaptiveSubcycleNode, u, ta::Flo
                 u = advance_sequence!(run, ctx, seq, 1:node.after, history, u, a, b)
             end
             u = advance_sequence!(run, ctx, seq, (node.after + 1):length(seq.children), history, u, a, b)
+            accept_chords!(kept)
             a, n = b, n + 1
             continue
         end
@@ -1021,6 +1026,7 @@ function advance!(run::Run, ctx::ExecCtx, node::AdaptiveSubcycleNode, u, ta::Flo
         h, _, isstop = limit_step(run.prob, node.limits, u, p, a, tb, "remaining")
         b = isstop ? tb : a + h
         u = advance_node!(run, ctx, node.child, u, a, b)
+        accept_chords!(kept)
         a, n = b, n + 1
     end
     if mode isa ForwardMode
@@ -1035,10 +1041,15 @@ end
 function advance!(run::Run, ctx::ExecCtx, node::SubcycleNode, u, ta::Float64, tb::Float64)
     path = next_path!(ctx, node.id)
     δ = (tb - ta) / node.n
-    for i in 0:(node.n - 1)
-        a = ta + i * δ
-        b = i == node.n - 1 ? tb : ta + (i + 1) * δ
-        u = advance_node!(run, ctx, node.child, u, a, b)
+    u = with_kept_chords() do kept
+        x = u
+        for i in 0:(node.n - 1)
+            a = ta + i * δ
+            b = i == node.n - 1 ? tb : ta + (i + 1) * δ
+            x = advance_node!(run, ctx, node.child, x, a, b)
+            accept_chords!(kept)
+        end
+        x
     end
     mode = ctx.mode
     if mode isa ForwardMode

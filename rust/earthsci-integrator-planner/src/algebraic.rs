@@ -930,6 +930,28 @@ pub fn check_schedule(
             }
         }
     }
+    // Rule 18 (D310): `newton.chord: "subcycle"` keeps the Jacobian for an
+    // invocation of the subcycle around the solve node, so there must be one.
+    for n in &nodes {
+        for (meth, key) in node_methods(n) {
+            let at = n.key_ptr(key);
+            let recover = meth.get("recover").and_then(Value::as_array);
+            let steps = recover.into_iter().flatten().enumerate().map(|(i, r)| {
+                let at = ptr(&ptr(&ptr(&at, "recover"), i), "method");
+                (&r["method"], at, false)
+            });
+            let own = matches!(n.kind, Kind::Solve) && at.contains("/subcycle/");
+            for (m, at, allowed) in std::iter::once((meth, at.clone(), own)).chain(steps) {
+                if !allowed && m["newton"]["chord"] == "subcycle" {
+                    return Err(refuse(
+                        codes::SOLVE_CHORD_INVALID,
+                        ptr(&ptr(&at, "newton"), "chord"),
+                        format!("newton.chord \"subcycle\" of node {} is not in the method of a solve node inside a subcycle; it keeps the Jacobian for one invocation of that subcycle (spec/run-config.md §4.10)", n.id()),
+                    ));
+                }
+            }
+        }
+    }
     check_relax(&nodes, ops, info, has_adjoint)?;
     // The solve nodes of one operator share their frozen observeds (D201),
     // apart from each node's last_pass observeds (D221, §6.5).

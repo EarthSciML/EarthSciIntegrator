@@ -356,6 +356,9 @@ impl<T: Scalar> Exec<'_, '_, T> {
             && groups
                 .iter()
                 .all(|gr| gr.writes.is_some() && node_lockstep(&gr.child))
+            // D310: a kept Jacobian is the group's, and the groups of a
+            // batch share a thread.
+            && !self.sched.solves.iter().any(|s| s.method.chord_subcycle)
     }
 }
 

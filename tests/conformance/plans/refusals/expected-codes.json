@@ -283,6 +283,10 @@
     "code": "solve_bounds_sign",
     "at": "/schedule/unknowns/0"
   },
+  "solve-chord-invalid": {
+    "code": "solve_chord_invalid",
+    "at": "/schedule/method/newton/chord"
+  },
   "solve-node": {
     "code": "operator_kind_mismatch",
     "at": "/schedule/solve"
