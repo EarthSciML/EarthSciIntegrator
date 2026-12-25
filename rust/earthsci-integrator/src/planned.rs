@@ -6390,6 +6390,9 @@ fn load_plan_from<T: Scalar>(
         Arc::new(timeline)
     };
     timeline.register_parameter_fields(parameter_fields);
+    // What loading evaluates whole, a grouped subcycle may evaluate at cells
+    // only: the first step makes the workspaces it needs.
+    let _loading = timeline.document_threads().loading();
     // A solve's scales are read from its residual document's defaults
     // (spec/methods.md §15.1), not from the run-time slots.
     fix_scales(&plan["schedule"], &timeline);
