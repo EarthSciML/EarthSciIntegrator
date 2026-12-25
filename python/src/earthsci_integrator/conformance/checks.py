@@ -123,7 +123,7 @@ def with_step(run_config: Mapping[str, Any], vary: str, dt: float) -> dict[str, 
 
 
 def _order(case: Case, check: Mapping[str, Any], references: Path) -> CheckResult:
-    if check["against"] == "exact":
+    if check.get("against", "exact") == "exact":
         problem = toy_problem(case.run_config["model"])
         if problem.name != "forced_decay":
             raise ValueError(f"case {case.id!r}: {problem.name} has no exact solution")
