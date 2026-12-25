@@ -37,9 +37,11 @@ from ..program.records import (
     IntervalRecords,
     Records,
     RecoveryRecords,
+    SolutionRecords,
     StepRecords,
 )
 from ..program.segment import compile_segment
+from ..program.solve_node import describe_invalid
 from ..program.status import ReturnCode, Status
 from ..schedule import walk
 from .checkpoints import (
@@ -51,8 +53,9 @@ from .checkpoints import (
     drain_checkpoints,
     kept_boundaries,
 )
-from .results import Checkpoint, Failure, ForwardRun
+from .results import Checkpoint, Failure, ForwardRun, Recovery, SolveCounts
 from .tape import Recorded, make_tape
+from .walk import walk_of
 
 _MOST_MACRO_STEPS = 1024
 """The macro steps one call takes at most, when `Capacities.macro_steps` does not say. It
@@ -66,6 +69,9 @@ more call, and only a macro step that needs more than the whole buffer a compila
 
 _CLIP_RECORDS = 256
 """The steps that clip their state one call records, at first."""
+
+_RECOVERY_RECORDS = 4096
+"""The recovered solves one call records, at first, or fewer if it cannot make as many."""
 
 
 def run(
@@ -170,7 +176,10 @@ class Stepper:
                 make_tape(clock, context, recorded, start, done) if spec.options.history else None
             ),
             checkpoints=trajectory.checkpoints,
-            recoveries=(),
+            recoveries=_recoveries(clock, context, trajectory, start),
+            solves=SolveCounts(
+                *(int(np.sum(count)) for count in jax.device_get(carry.counts.solves))
+            ),
             integral=float(end.integrals[0]) if end.integrals.size else None,
             compilations=self._program.compilations - before,
         )
@@ -194,6 +203,39 @@ class Stepper:
             f"the checkpoint before macro step {first} at t = {start.t}, or {macro_steps} macro "
             f"steps from it, are not in this run{has}"
         )
+
+
+def _recoveries(
+    clock: RunClock, context: BuildContext, trajectory: "Trajectory", start: Checkpoint
+) -> tuple[Recovery, ...]:
+    """Return the solves since `start` that recovered, with the paths that a tape has."""
+    records = trajectory.recoveries
+    if records.t.size == 0:
+        return ()
+    walk, _ = walk_of(
+        clock,
+        context,
+        trajectory.recorded.intervals,
+        start.macro_index,
+        trajectory.macro_steps,
+        start.t,
+        start.fired,
+    )
+    # A node's intervals do not overlap, so each has a start of its own.
+    paths = {
+        (planned.node.id, planned.t): planned.path
+        for planned in walk
+        if planned.node is not None and planned.node.id in context.solve_numbers
+    }
+    return tuple(
+        Recovery(
+            path=paths[(node := context.solves[solve]).id, t],
+            t=t,
+            iterations=iterations,
+            actions=node.recovery_actions[:actions],
+        )
+        for solve, t, iterations, actions in zip(*(x.tolist() for x in records), strict=True)
+    )
 
 
 def _refuse_unsupported(spec: RunSpec) -> None:
@@ -282,30 +324,41 @@ class Program:
         repeated = {node.id for each in context.chosen_subcycles for node in walk(each.child)}
         if repeated:
             intervals += many
-        visits = visits_per_macro_step(context.config.schedule)
-        self._rows = np.zeros(MASKS + len(context.decisions), int)
+        # A replay has the substeps that the run chose.
+        most = {each.node: int(each.steps.max(initial=1)) for each in clock.subcycles}
+        visits = visits_per_macro_step(context.config.schedule, most)
+
+        def invocations(node_id: str) -> int:
+            """Return the invocations of a node in one call, or a guess where the run decides."""
+            return many if node_id in repeated else visits[node_id] * self._most_steps
+
+        recoveries = sum(invocations(node.id) for node in context.solves if node.method.recover)
+        self._rows = np.zeros(MASKS + len(context.decisions) + len(context.solves), int)
         self._rows[[STEPS, RECOVERIES, SAMPLES, CLIPS, INTERVALS]] = (
             capacities.accepted_steps or steps,
-            capacities.recoveries or 0,
+            capacities.recoveries or min(recoveries, _RECOVERY_RECORDS),
             samples,
             clips,
             capacities.intervals or intervals,
         )
+        # What a node records at each invocation: the decisions of a map, then solutions.
         self._rows[MASKS:] = [
-            many if node_id in repeated else visits[node_id] * self._most_steps
-            for node_id in context.decisions
+            *map(invocations, context.decisions),
+            *(invocations(node.id) if context.options.history else 0 for node in context.solves),
         ]
 
     def _sizes(self) -> dict[str, Any]:
         """Return the rows of each record buffer, for `record_buffers`."""
-        steps, recoveries, samples, clips, intervals, *masks = self._rows.tolist()
+        steps, recoveries, samples, clips, intervals, *recorded = self._rows.tolist()
+        maps = len(self.context.decisions)
         return {
             "steps": steps,
             "recoveries": recoveries,
             "samples": samples,
             "clips": clips,
             "intervals": intervals,
-            "masks": tuple(masks),
+            "masks": tuple(recorded[:maps]),
+            "solutions": tuple(recorded[maps:]),
             "checkpoints": self._checkpoints,
         }
 
@@ -489,7 +542,9 @@ class Program:
             macro_steps=done,
             states=np.concatenate(states),
             checkpoints=Checkpoints(checkpoints),
-            recorded=Recorded(whole.steps, whole.clips, whole.intervals, whole.masks),
+            recorded=Recorded(
+                whole.steps, whole.clips, whole.intervals, whole.masks, whole.solutions
+            ),
             recoveries=whole.recoveries,
             carry=carry,
         )
@@ -526,6 +581,7 @@ class _Drained(NamedTuple):
     clips: ClipRecords
     intervals: IntervalRecords
     masks: tuple[jax.Array, ...]
+    solutions: tuple[SolutionRecords, ...]
 
 
 def _drain(records: Records, fill: np.ndarray) -> _Drained:
@@ -540,12 +596,14 @@ def _drain(records: Records, fill: np.ndarray) -> _Drained:
             buffer,
         )
 
+    recorded, maps = fill[MASKS:].tolist(), len(records.masks)
     return _Drained(
         steps=rows(records.steps, fill[STEPS]),
         recoveries=rows(records.recoveries, fill[RECOVERIES]),
         clips=rows(records.clips, fill[CLIPS]),
         intervals=rows(records.intervals, fill[INTERVALS]),
-        masks=tuple(map(rows, records.masks, fill[MASKS:].tolist())),
+        masks=tuple(map(rows, records.masks, recorded[:maps])),
+        solutions=tuple(map(rows, records.solutions, recorded[maps:])),
     )
 
 
@@ -567,6 +625,8 @@ def describe_failure(status: Status, context: BuildContext) -> Failure:
         )
         if problem.explain_check is not None:
             what += ": " + problem.explain_check(number, int(status.check), details)
+    elif code == ReturnCode.SolveFailure.name:
+        what += describe_invalid(status, context)
     where = f"schedule node {node!r}" + ("" if unit is None else f", unit {unit}")
     return Failure(
         code=code,

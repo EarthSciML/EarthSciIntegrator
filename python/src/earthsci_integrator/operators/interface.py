@@ -428,15 +428,81 @@ class Samples(NamedTuple):
     fault: DocumentFault
 
 
-class SamplingOperator(Operator, Protocol):
+class FrozenSamples(NamedTuple):
+    """The observeds that the method, a bound or a scale of a `solve` node reads."""
+
+    values: Mapping[str, jax.Array]
+    """Each a vector of its elements, the first subscript changing fastest."""
+    residual: jax.Array | None
+    """The operator's residual, where the document that computes the observeds gives it too."""
+    fault: DocumentFault
+
+
+class SolveObserveds(Protocol):
+    """The observeds that a `solve` node reads of an algebraic operator."""
+
+    @property
+    def sizes(self) -> Mapping[str, int]:
+        """The number of elements of each."""
+
+    @property
+    def frozen(self) -> "HoldingOperator | None":
+        """The residual with the observeds that a `picard` method freezes held at values that
+        it is given, or `None` where no method freezes any. Only its Jacobian is used."""
+
+    def given(self, values: Mapping[str, jax.Array]) -> "SolveObserveds":
+        """Return the same with these values of `AlgebraicEquations.invariant`."""
+
+    def sample(
+        self, u: jax.Array, p: jax.Array, t: jax.Array, forcing: Forcing
+    ) -> FrozenSamples: ...
+
+
+type Bound = float | str | None
+"""A bound of an unknown: a number, the name of a parameter or an observed, or `None` for no
+bound. An array has one value for each element."""
+
+
+@dataclass(frozen=True, eq=False)
+class AlgebraicEquations:
+    """What a `solve` node needs of an algebraic operator besides its residual.
+
+    The operator itself is one of `Problem.operators`. Its `writes` are its unknowns, its
+    `rhs` is the residual paired with each of them (spec/methods.md §15.1), and its `jac` is
+    the derivative of these by the unknowns.
+    """
+
+    bounds: Mapping[str, tuple[Bound, Bound]] = field(default_factory=dict)
+    """The lower and the upper bound of each unknown that has one."""
+    arrays: Mapping[str, np.ndarray] = field(default_factory=dict)
+    """The elements of the array parameters that a bound or a scale names, column-major."""
+    observeds: SolveObserveds | None = None
+    is_local_to: Callable[[tuple[str, ...]], bool] | None = None
+    """Whether the residual in each cell of these index sets reads no other cell's unknowns.
+    `None` for an operator whose own storage says so."""
+    invariant: Callable[[jax.Array, jax.Array, jax.Array, Forcing], Samples] | None = None
+    """The observeds that read no unknown. A solve evaluates them once, at its start, and gives
+    them to the operator, which is then a `HoldingOperator`, and to `observeds`."""
+
+
+class HoldingOperator(Operator, Protocol):
     """An operator that can be given the values of observeds it reads.
+
+    To the operator they are then constants, so its Jacobian has no part from them. Its `reads`
+    and `layout` leave out what it reads only through the observeds it is given.
+    """
+
+    def given(self, values: Mapping[str, jax.Array]) -> Operator:
+        """Return the operator that reads these values in place of the observeds."""
+
+
+class SamplingOperator(HoldingOperator, Protocol):
+    """An operator that evaluates the observeds it can be given.
 
     A leaf evaluates those it holds once at the start of each step: the ones of the leaf's
     `freeze`, and the ones that the operator lists in an optional attribute `held`. A
     `split_explicit` node evaluates them at other states or times than the rest of the
-    operator (spec/operator-interface.md §8.6). To the operator they are then constants, so
-    its Jacobian has no part from them. Its `reads` and `layout` leave out what it reads
-    only through the observeds it is given.
+    operator (spec/operator-interface.md §8.6).
     """
 
     @property
@@ -449,8 +515,7 @@ class SamplingOperator(Operator, Protocol):
         """Return the values of the named observeds at a state."""
 
     def given(self, values: Mapping[str, jax.Array]) -> "SamplingOperator":
-        """Return the operator that reads these values in place of the observeds. Its
-        `sample` reads them too."""
+        """Return the operator that reads these values, as does its `sample`."""
 
 
 class AdjointOperator(Operator, Protocol):
@@ -512,6 +577,13 @@ class StepLimitValue(Protocol):
         """Return the largest admissible step in seconds, an array of one element."""
 
 
+class ReadingLimit(StepLimitValue, Protocol):
+    """A step limit that reads observeds which a `sequence` node hands on to it."""
+
+    def given(self, values: Mapping[str, jax.Array]) -> "ReadingLimit":
+        """Return the limit that reads these values of the observeds, column-major."""
+
+
 class MapOperator(Protocol):
     """A map operator: new values for states and parameters."""
 
@@ -547,7 +619,8 @@ class HandedObserveds:
     """Observeds that a `sequence` node evaluates once for several children (spec/plan.md §6.14).
 
     They are evaluated at the entry of child `first`, and the maps that children `first` to
-    `last` apply read them.
+    `last` apply read them. If step limits read them too, that is the child before which a
+    `subcycle` node around the sequence evaluates its limits.
     """
 
     node: str
@@ -560,6 +633,8 @@ class HandedObserveds:
     """Evaluates all of them from the state, the parameters, the time and the forcing."""
     readers: Mapping[str, Mapping[str, str]]
     """For each map that reads some, from the names it has for them to the names here."""
+    limit_readers: Mapping[str, Mapping[str, str]] = field(default_factory=dict)
+    """The same for each step limit."""
 
 
 @dataclass(frozen=True, eq=False)

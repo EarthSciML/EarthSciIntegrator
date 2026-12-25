@@ -25,6 +25,7 @@ from .interface import (
     no_document_fault,
     ok,
 )
+from .toy_algebraic import ALGEBRAIC_PROBLEMS
 
 
 def _matrix(rows: Sequence[Sequence[jax.Array | float]], like: jax.Array) -> jax.Array:
@@ -682,6 +683,7 @@ _PROBLEMS: dict[str, Callable[[], Problem]] = {
     "photostationary_cells": _photostationary_cells,
     "advection_reaction": _advection_reaction,
     "source_decay_map": _source_decay_map,
+    **ALGEBRAIC_PROBLEMS,
 }
 
 TOY_PROBLEMS = tuple(_PROBLEMS)
