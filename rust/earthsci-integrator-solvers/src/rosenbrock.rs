@@ -284,6 +284,7 @@ impl Rosenbrock {
             w: (!matches!(jac, MatrixStorage::StaticBlock { .. })).then(|| jac.clone()),
             jac,
             lu,
+            spare_lu: Vec::new(),
             unew: vec![T::zero(); n],
             fend: vec![T::zero(); n],
             has_fend: false,
@@ -474,9 +475,31 @@ impl Rosenbrock {
         end_value: bool,
     ) -> RosOutcome {
         w.has_fend = false;
-        let Some(sigma) = self.factor_w(w, jac, un, t, h) else {
+        if self.factor_w(w, jac, un, t, h).is_none() {
             return RosOutcome::Singular;
-        };
+        }
+        self.step_factored(w, f, ft, un, t, h, f0, norm, end_value)
+    }
+
+    /// Like [`Self::step_with_end_value`], with `w.lu` already holding the
+    /// factors of `Ŵ = σI − Ĵ` for this step: `σ = 1/(h·γ)` and `Ĵ` the
+    /// caller's approximation of `J` (a W-method's, spec/methods.md §18.3,
+    /// D273), so `J` is neither formed nor factored here.
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_factored<T: Scalar>(
+        &self,
+        w: &mut RosWork<T>,
+        f: &mut RhsFn<'_, T>,
+        ft: Option<&mut RhsFn<'_, T>>,
+        un: &[T],
+        t: f64,
+        h: f64,
+        f0: Option<&[T]>,
+        norm: Option<&mut NormFn<'_, T>>,
+        end_value: bool,
+    ) -> RosOutcome {
+        w.has_fend = false;
+        let sigma = 1.0 / (h * self.w_gamma());
         let has_ft = match ft {
             Some(ftf) => {
                 ftf(&mut w.ft, un, t);
@@ -608,6 +631,8 @@ pub struct RosWork<T> {
     w: Option<MatrixStorage<T>>,
     /// Its factorization.
     pub lu: LinearSolver<T>,
+    // Holds at most one solver. Keep its slot allocated only when pairing steps.
+    spare_lu: Vec<LinearSolver<T>>,
     /// `u_{n+1}`.
     pub unew: Vec<T>,
     /// `f(u_{n+1}, t_n + h)`, valid when `has_fend`.
@@ -616,6 +641,20 @@ pub struct RosWork<T> {
     e: Vec<f64>,
     /// Right-hand-side evaluations made, cumulative.
     pub nf: usize,
+}
+
+impl<T: Scalar> RosWork<T> {
+    /// Move this step's factors out, keeping compatible storage for the next step.
+    pub fn take_trial_factors(&mut self) -> LinearSolver<T> {
+        let spare = self.spare_lu.pop().unwrap_or_else(|| self.lu.empty_like());
+        std::mem::replace(&mut self.lu, spare)
+    }
+
+    /// Install the paired step's factors and keep one spare solver for the next pair.
+    pub fn reuse_trial_factors(&mut self, lu: LinearSolver<T>) {
+        self.spare_lu.clear();
+        self.spare_lu.push(std::mem::replace(&mut self.lu, lu));
+    }
 }
 
 impl<T> RosWork<T> {
@@ -651,6 +690,33 @@ mod tests {
         let (k, w) = (2.0f64, 3.0f64);
         let a = |t: f64| (k * (w * t).sin() - w * (w * t).cos()) / (k * k + w * w);
         (1.0 - a(0.0)) * (-k * t).exp() + a(t)
+    }
+
+    #[test]
+    fn paired_steps_recycle_the_workspace_solver() {
+        let m = Rosenbrock::from_tableau(crate::tableau::tableau("ROS2").unwrap()).unwrap();
+        let mut w = m
+            .workspace(1, Structure::Dense, LinsolveKind::DenseLu)
+            .unwrap();
+        let mut matrix = MatrixStorage::zeros(Structure::Dense, 1);
+        matrix.add(0, 0, 2.0);
+        assert!(w.lu.factor(&matrix));
+        let first = w.take_trial_factors();
+
+        matrix.add(0, 0, 2.0);
+        assert!(w.lu.factor(&matrix));
+        w.reuse_trial_factors(first);
+        let mut rhs = [4.0];
+        w.lu.solve(&mut rhs);
+        assert_eq!(rhs, [2.0]);
+
+        let first = w.take_trial_factors();
+        let mut rhs = [4.0];
+        w.lu.solve(&mut rhs);
+        assert_eq!(rhs, [1.0]);
+        let mut rhs = [4.0];
+        first.solve(&mut rhs);
+        assert_eq!(rhs, [2.0]);
     }
 
     #[test]

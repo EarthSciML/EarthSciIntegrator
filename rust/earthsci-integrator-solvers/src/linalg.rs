@@ -2820,6 +2820,24 @@ impl<T: Scalar> LinearSolver<T> {
         LinearSolver::StaticBlock(crate::static_block::StaticBlockLu::new(ncells, pattern))
     }
 
+    /// Allocate compatible factor storage without copying numerical factors.
+    pub(crate) fn empty_like(&self) -> Self {
+        match self {
+            Self::Dense(lu) => Self::Dense(DenseLu::new(lu.n)),
+            Self::Block(lu) => {
+                let mut empty = BlockLu::new(lu.ncells, lu.n, lu.pivot);
+                if let Some(pattern) = &lu.reduction {
+                    empty.set_reduction(pattern.clone());
+                }
+                Self::Block(empty)
+            }
+            Self::Banded(lu) => Self::Banded(BandedLu::with_layout(lu.layout.clone())),
+            Self::CellBlock(lu) => Self::CellBlock(CellBlockLu::new(lu.layout.clone(), lu.pivot)),
+            Self::SparseBlock(_) => Self::SparseBlock(SparseBlockLu::new()),
+            Self::StaticBlock(lu) => Self::StaticBlock(lu.empty_like()),
+        }
+    }
+
     /// Factors `a`; `false` when it is singular.
     pub fn factor(&mut self, a: &MatrixStorage<T>) -> bool {
         match self {
