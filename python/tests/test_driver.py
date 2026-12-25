@@ -466,5 +466,4 @@ def test_what_the_run_loop_does_not_support(tmp_path):
     output = Output(times=(1.0,), stream_only=False, time_units="s", sinks=(sink,))
     refused("restart", configured(restart=Restart(path="out")))
     refused("output streams", configured(output=output))
-    refused("data", replace(spec, forcing_times=np.array([0.5])))
     refused("directory", with_options(spec, checkpoint_dir=tmp_path))

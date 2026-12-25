@@ -48,6 +48,7 @@ from ..time_arithmetic import fires_in
 from .bindings import as_index
 from .carry import Carry, Interval, Local, NodeFunction, SegmentInputs
 from .context import BuildContext
+from .forcing import ForcingEpochs
 from .leaf import tolerances_of
 from .linearization import Linearization, automatic_linsolve, build_linearization
 from .method import Equations, newton_options
@@ -610,7 +611,7 @@ class _Taking:
             states=member.states,
             model=y,
             parameters=lambda h: self.step.bound(member.sizes, h),
-            forcing=self.step.forcing,
+            forcing=ForcingEpochs(self.step.forcing),
             added=added,
         )
 

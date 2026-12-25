@@ -226,7 +226,7 @@ def _leaf(node: LeafNode, context: BuildContext, wants_p: bool) -> ReverseFuncti
             states=states,
             model=jnp.zeros(size, dtype),
             p=inputs.p,
-            forcing=inputs.segment.forcing.current,
+            forcing=inputs.segment.stage_forcing,
             wants_p=wants_p,
             integrand=None if of_leaf is None else jnp.asarray(of_leaf),
         )

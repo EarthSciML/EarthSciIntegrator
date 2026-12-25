@@ -7,17 +7,17 @@ all the invocations it occurs in at once, so the work is a few array operations 
 of the longest invocation, not per step of the run.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import lru_cache
 from typing import Any
 
 import numpy as np
 
 from .errors import ConfigError, UnsupportedError
-from .operators.interface import Forcing
 from .problem import RunSpec
-from .program.carry import COUNTED_BY_HOST, ForcingEpochs, SegmentInputs, StepTable
+from .program.carry import COUNTED_BY_HOST, SegmentInputs, StepTable
 from .program.context import BuildContext
+from .program.forcing import ForcingEpochs
 from .schedule import (
     EveryNode,
     ScheduleNode,
@@ -139,6 +139,8 @@ class RunClock:
     output inside a macro step has the number completed at the end of that step."""
     output_inside: np.ndarray
     """bool: whether each output falls inside a macro step."""
+    changes: np.ndarray = field(default_factory=lambda: np.empty(0))
+    """f64: the times inside macro steps at which data changes, ascending."""
 
 
 def stop_times(spec: RunSpec) -> np.ndarray:
@@ -198,7 +200,7 @@ def _snapped(bounds: np.ndarray, stops: np.ndarray) -> np.ndarray:
     return np.where(np.abs(stop - bounds) <= landing_tolerance(np, stop, bounds), stop, bounds)
 
 
-def _boundary_of(times: np.ndarray, bounds: np.ndarray) -> np.ndarray:
+def boundary_of(times: np.ndarray, bounds: np.ndarray) -> np.ndarray:
     """Return the number of the boundary after t0 that each time falls on, or -1."""
     above = np.clip(np.searchsorted(bounds, times), 1, bounds.size - 1)
     result = np.full(times.size, -1)
@@ -281,22 +283,24 @@ def build_clock(spec: RunSpec, context: BuildContext) -> RunClock:
     boundaries are products instead (`macro_steps`).
 
     Raises `ConfigError` when a stop falls inside a macro step, unless the schedule is a
-    single leaf with a `dt` of its own, which lands on it.
+    single leaf with a `dt` of its own, which lands on it. Raises `UnsupportedError` for an
+    `every` node whose interval begins in an epoch of the data before that of the macro step.
     """
     stops = stop_times(spec)
     root = spec.config.schedule
     macro = _macro_steps(spec, stops)
-    boundary = _boundary_of(stops, macro.bounds)
+    boundary = boundary_of(stops, macro.bounds)
     inside = stops[boundary < 0]
     if inside.size > 0 and not (isinstance(root, StepOptions) and not _takes_one_step(root)):
         raise ConfigError(
             f"the stop at {inside[0]} is not on a boundary of the macro steps of step.dt = "
             f"{spec.config.step.dt}, and the schedule is not a single leaf that lands on it"
         )
-    on_boundary = _boundary_of(spec.output_times, macro.bounds)
+    on_boundary = boundary_of(spec.output_times, macro.bounds)
     output_inside = on_boundary < 0
     outputs = np.where(output_inside, spec.output_times, np.nan)
     visits, fires = schedule_visits(context, macro.bounds)
+    _refuse_older_data(visits, macro.bounds, spec.forcing_times)
     leaves = {
         node.id: _leaf_steps(node, visits, inside, outputs)
         for node in walk(root)
@@ -317,7 +321,21 @@ def build_clock(spec: RunSpec, context: BuildContext) -> RunClock:
             output_inside, np.searchsorted(macro.bounds, spec.output_times), on_boundary
         ),
         output_inside=output_inside,
+        changes=np.intersect1d(inside, spec.forcing_times),
     )
+
+
+def _refuse_older_data(visits: tuple[Visit, ...], bounds: np.ndarray, changes: np.ndarray) -> None:
+    """Refuse a node whose steps begin before the last change of data before its macro step."""
+    for visit in visits:
+        begins, runs = (
+            np.searchsorted(changes, times, side="right")
+            for times in (visit.t0, bounds[visit.macro])
+        )
+        if np.any(begins < runs):
+            raise UnsupportedError(
+                "data that changes in the interval of an every node", visit.node.id
+            )
 
 
 def _macro_steps(spec: RunSpec, stops: np.ndarray) -> MacroSteps:
@@ -460,7 +478,7 @@ def segment_inputs(
     count: int,
     *,
     capacity: int,
-    forcing: tuple[Forcing, Forcing] = ((), ()),
+    forcing: ForcingEpochs | None = None,
     kept: np.ndarray | None = None,
 ) -> SegmentInputs:
     """Return the inputs for `count` macro steps from number `first`, padded.
@@ -510,7 +528,7 @@ def segment_inputs(
         stops=_padded(stops, stop_size + 1, bounds[last]),
         stop_count=as_array(stops.size, np.int32),
         stop_sample=_padded(_slots(clock.stop_is_output[in_segment]), stop_size + 1, -1, np.int32),
-        forcing=ForcingEpochs(*forcing),
+        forcing=ForcingEpochs(()) if forcing is None else forcing,
         initial_floor=as_array(eps(np, bounds[0])),
         checkpoint_slot=(
             None
@@ -560,6 +578,7 @@ def fixed_step_rhs_calls(clock: RunClock, context: BuildContext, last: int, firs
                     total += np.count_nonzero(computed)
             follows = np.ones(leaf.t.size, bool)
             follows[leaf.first_step[:-1][leaf.steps > 0]] = False
+            follows[np.isin(leaf.t, clock.changes)] = False
             reused = follows[steps][1:] & computed[1:] & computed[:-1]
             if "leaf" in node.bind_dt.values():
                 reused &= h[1:] == h[:-1]

@@ -17,6 +17,7 @@ from ..operators.interface import Forcing
 from ..schedule import StepOptions, walk
 from ..tableau import tableau
 from .context import BuildContext
+from .forcing import ForcingEpochs
 from .records import Records, empty_records
 from .status import Status, no_fault
 
@@ -29,7 +30,7 @@ class MacroClock(NamedTuple):
     t: jax.Array
     """f64: the time reached."""
     done_in_segment: jax.Array
-    """int32: the macro steps completed in this call: the row of the next one in
+    """int32: the macro steps, or parts of one, completed in this call: the row of the next in
     `SegmentInputs`."""
 
 
@@ -69,6 +70,15 @@ class Counts(NamedTuple):
         )
 
 
+class Paused(NamedTuple):
+    """What a leaf keeps from one part of its invocation to the next (`MacroParts`)."""
+
+    attempts: jax.Array
+    """int64: the step attempts of a leaf that chooses its steps."""
+    carried: Any
+    """What its method keeps from the last step, a pytree that only the method reads."""
+
+
 class Carry(NamedTuple):
     """Everything a segment passes from one macro step to the next, and returns.
 
@@ -100,6 +110,9 @@ class Carry(NamedTuple):
     counts: Counts
     records: Records
     status: Status
+    paused: Paused | None = None
+    """`None` unless `BuildContext.in_parts` holds. It is read only in the middle of a macro
+    step, so a checkpoint does not need it."""
 
 
 class Boundary(NamedTuple):
@@ -152,21 +165,29 @@ class StepTable(NamedTuple):
     """uint8[C, bytes]: the states that a step clipped, as in `ClipRecords.states`."""
 
 
-class ForcingEpochs(NamedTuple):
-    """The forcing of a segment's epoch and of the epoch that starts at its end.
+class MacroParts(NamedTuple):
+    """How the rows of a call make up macro steps, when data changes inside some of them.
 
-    A stage that falls exactly on the end of the segment reads the next epoch
-    (spec/operator-interface.md §8.4.1).
+    A macro step is cut where data changes, because a call has the data of one epoch only. Each
+    part is then a row of `SegmentInputs`. The leaf that is the whole schedule goes on in each
+    part where it stopped in the one before, as if nothing had come between.
     """
 
-    current: Forcing
-    following: Forcing
+    continues: jax.Array
+    """bool[M]: whether a part goes on with the macro step of the part before it."""
+    ends: jax.Array
+    """bool[M]: whether it is the last of its macro step."""
+    macro_dt: jax.Array
+    """f64[M]: the length of its macro step."""
+    taken: jax.Array
+    """int32[M]: the rows of the leaf's table that earlier parts of the macro step took."""
 
 
 class SegmentInputs(NamedTuple):
     """What the host passes to one call.
 
-    Every row or slot is numbered from the first macro step of the call. The program
+    Every row or slot is numbered from the first macro step of the call. With `parts`, a row
+    stands for a part of a macro step, and so does a macro step below. The program
     starts each call with `done_in_segment`, the cursors, the record counts and
     `Records.full` at zero, so after a call that ended early the host passes inputs that
     begin with the first macro step not yet completed.
@@ -202,11 +223,19 @@ class SegmentInputs(NamedTuple):
     `None` for a program that keeps no checkpoints."""
     kept: Forcing = ()
     """The value of each kept observed, which the run's parameters alone determine."""
+    parts: MacroParts | None = None
+    """`None` unless `BuildContext.in_parts` holds."""
 
     @property
     def buffers(self) -> Forcing:
-        """What operators read besides the state, the parameters and the time."""
+        """What operators read, besides the state, the parameters and the time, at the start of
+        an interval or inside it."""
         return self.forcing.current + self.kept
+
+    @property
+    def stage_forcing(self) -> ForcingEpochs:
+        """What gives the buffers for a stage of a step, which can be at the end of the call."""
+        return self.forcing._replace(kept=self.kept)
 
 
 class Interval(NamedTuple):
@@ -215,7 +244,8 @@ class Interval(NamedTuple):
     t0: jax.Array
     t1: jax.Array
     dt: jax.Array
-    """The length. It is computed once, by `make_interval`, and never again."""
+    """The length. It is computed once, by `make_interval`, and never again. For a part of a
+    macro step it is the length of the whole."""
     macro_dt: jax.Array
     """The length of the macro step the invocation belongs to."""
 

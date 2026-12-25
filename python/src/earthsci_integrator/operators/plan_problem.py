@@ -11,6 +11,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from ..errors import ConfigError, UnsupportedError
+from ..forcing import DataBuffer
 from ..problem import Problem, StateLayout
 from ..schedule import (
     MapNode,
@@ -75,10 +76,10 @@ def scheduled_maps(root: ScheduleNode) -> tuple[str, ...]:
     return tuple(names)
 
 
-def plan_problem(files: "PlanFiles", data: Mapping[str, np.ndarray]) -> Problem:
+def plan_problem(files: "PlanFiles", data: Mapping[str, DataBuffer]) -> Problem:
     """Build the operators that a plan's schedule names, and the problem they make up.
 
-    `data` holds, for each parameter of the plan's `forcing`, its array.
+    `data` has an entry for each parameter of the plan's `forcing`.
 
     Raises
     ------
@@ -93,12 +94,14 @@ def plan_problem(files: "PlanFiles", data: Mapping[str, np.ndarray]) -> Problem:
     data_names = tuple(sorted(files.raw.get("forcing", {})))
     kept_names = tuple(files.raw.get("kept", ()))
     handing = _handing(files)
+    # Initial values can depend on the data at the start of the run.
+    at_start = {name: buffer.value(0) for name, buffer in data.items()}
 
     @cache
     def compiled(path: str) -> CompiledDocument:
         if path not in files.documents:
             raise ConfigError(f"the plan has no document {path}")
-        return compile_document(path, files.documents[path].content, files.tspan, data)
+        return compile_document(path, files.documents[path].content, files.tspan, at_start)
 
     right_hand_sides = {name: compiled(_path(files, name, "rhs")) for name in names}
     maps = {name: compiled(_path(files, name, "map")) for name in map_names}
@@ -273,10 +276,29 @@ def plan_problem(files: "PlanFiles", data: Mapping[str, np.ndarray]) -> Problem:
         maps=planned_maps,
         documents=paths,
         fixed_parameters=fixed,
-        forcing=tuple(data[name] for name in data_names),
+        forcing=tuple(_as_read(data[name], in_use.values()) for name in data_names),
         kept=kept,
         handed=handed,
         explain_check=explain,
+    )
+
+
+def _as_read(data: DataBuffer, documents: Iterable[BoundDocument]) -> DataBuffer:
+    """Return data in the order and the type in which the documents read it.
+
+    What none of them reads is data for initial values alone. It is taken at the start of the
+    run, and when it changes later is of no concern.
+    """
+    from earthsci_ast import forcing_from_sample
+
+    slots = (slot for document in documents for slot in document.program.forcing_slots)
+    slot = next((slot for slot in slots if slot.name == data.name), None)
+    if slot is None:
+        return DataBuffer.constant(data.name, data.value(0), data.source)
+    return replace(
+        data,
+        read=lambda number: forcing_from_sample(data.read(number), slot),
+        shape=(prod(slot.shape),),
     )
 
 

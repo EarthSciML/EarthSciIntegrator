@@ -5,7 +5,7 @@ one call of the reverse program. Both have the same shapes for every span, so ea
 once. A span is as long as the memory for what is kept allows, so no buffer can overflow.
 """
 
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
 from collections import Counter
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, replace
@@ -21,6 +21,7 @@ from ..clock import MacroSteps, RunClock, schedule_visits, segment_inputs, table
 from ..errors import RunError, UnsupportedError
 from ..host.checkpoints import Checkpoints, boundary_now, carry_from, kept_boundaries
 from ..host.driver import describe_failure
+from ..host.forcing import DeviceForcing
 from ..host.results import Checkpoint
 from ..operators.interface import no_document_fault
 from ..problem import RunSpec
@@ -141,19 +142,24 @@ def sweep_clock(clock: RunClock, context: BuildContext) -> SweepClock:
         fires=np.zeros((count, 0), bool),
         output_steps=output_steps,
         output_inside=np.zeros(clock.output_times.size, bool),
+        changes=np.empty(0),
     )
     return SweepClock(clock=own, boundaries=leaf.first_step)
 
 
-def plan_spans(kept: np.ndarray, count: int, longest: int) -> list[Span]:
+def plan_spans(
+    kept: np.ndarray, count: int, longest: int, changes: Sequence[int] = ()
+) -> list[Span]:
     """Return the spans of `count` macro steps, in the run's order, of at most `longest` each.
 
     `kept` holds the boundaries with a checkpoint, ascending, the first of them 0. A span ends
-    at the last of these within its reach, or, where there is none, as far as it can.
+    at the last of these within its reach, or, where there is none, as far as it can. None
+    reaches past one of `changes`, the boundaries at which data changes, ascending.
     """
     cuts = [0]
     while cuts[-1] < count:
-        reach = min(cuts[-1] + longest, count)
+        after = bisect_right(changes, cuts[-1])
+        reach = min(cuts[-1] + longest, count, *changes[after : after + 1])
         nearest = int(kept[np.searchsorted(kept, reach, side="right") - 1])
         cuts.append(reach if reach == count or nearest <= cuts[-1] else nearest)
     return [Span(first, last) for first, last in pairwise(cuts)]
@@ -170,6 +176,7 @@ class Sweep:
         if spec.problem.handed:
             node = spec.problem.handed[0].node
             raise UnsupportedError("the adjoint of a plan with handed-on observeds", node)
+        self._spec = spec
         self.context = context = build_context(spec, for_adjoint=True)
         functional = adjoint_of(spec).functional
         gradient = None
@@ -191,7 +198,6 @@ class Sweep:
             for node in walk(spec.config.schedule)
             if isinstance(node, LeafNode)
         )
-        self._forcing = jax.device_put(spec.problem.forcing, context.options.device)
         self._replay_program: SegmentProgram | None = None
         self._reverse_program: ReverseProgram | None = None
         self.records: Any = None
@@ -208,8 +214,11 @@ class Sweep:
         """
         self.begin(clock, checkpoints)
         carry = self.cotangents(np.zeros(self.context.problem.u0.size))
-        for replayed in self.backwards():
-            carry = self.take_back(carry, replayed)
+        try:
+            for replayed in self.backwards():
+                carry = self.take_back(carry, replayed)
+        finally:
+            self._forcing.close()
         return self.on_host(carry)
 
     def begin(self, clock: RunClock, checkpoints: Sequence[Checkpoint]) -> None:
@@ -224,7 +233,9 @@ class Sweep:
             first: number
             for number, first in enumerate(times.boundaries[np.flatnonzero(kept)[:-1]].tolist())
         }
-        self.spans = plan_spans(np.array(list(self._numbers)), count, self._longest)
+        self._forcing = DeviceForcing(self._spec, times.clock.macro.bounds)
+        changes = self._forcing.rows[1:].tolist()
+        self.spans = plan_spans(np.array(list(self._numbers)), count, self._longest, changes)
 
     def cotangents(self, u: np.ndarray) -> ReverseCarry:
         """Return what `take_back` is given, for the cotangent `u` of the model state."""
@@ -322,7 +333,7 @@ class Sweep:
                 span.first,
                 span.last - span.first,
                 capacity=self._longest,
-                forcing=(self._forcing, self._forcing),
+                forcing=self._forcing.of_call(span.first, span.last, backwards=True),
             ),
             options.device,
         )

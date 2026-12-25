@@ -18,8 +18,9 @@ from ..errors import UnsupportedError
 from ..kernels.explicit import first_failed
 from ..kernels.sums import add_up, terms
 from ..numerics import call_operator
-from ..operators.interface import AdjointOperator, DocumentFault, Forcing, no_document_fault
+from ..operators.interface import AdjointOperator, DocumentFault, no_document_fault
 from ..program.context import BuildContext
+from ..program.forcing import ForcingEpochs
 from ..schedule import LeafNode
 from ..tableau import Tableau, tableau
 from ..time_arithmetic import stage_time
@@ -48,7 +49,7 @@ class AdjointEquations:
     """A model state. No operator reads what it holds outside the leaf's states."""
     p: jax.Array
     """The parameters of the run."""
-    forcing: Forcing
+    forcing: ForcingEpochs
     wants_p: bool
     """Whether the derivative with respect to the parameters is asked for. If not, it is
     zero."""
@@ -62,12 +63,13 @@ class AdjointEquations:
     def vjp(self, u: jax.Array, t: jax.Array, w: jax.Array) -> Cotangents:
         """Return the products of the leaf's right-hand side at the leaf's states `u` with `w`."""
         model = self.place(u)
+        t, forcing = self.forcing.at(t)
         by_u, by_p, fault = jnp.zeros_like(w), jnp.zeros_like(self.p), no_document_fault()
         for operator, part in zip(self.operators, self.parts, strict=True):
-            made = call_operator(operator.vjp_u, model, self.p, t, self.forcing, w[part])
+            made = call_operator(operator.vjp_u, model, self.p, t, forcing, w[part])
             by_u, fault = by_u + made.value[self.states], first_failed(fault, made.fault)
             if self.wants_p:
-                made = call_operator(operator.vjp_p, model, self.p, t, self.forcing, w[part])
+                made = call_operator(operator.vjp_p, model, self.p, t, forcing, w[part])
                 by_p, fault = by_p + made.value, first_failed(fault, made.fault)
         return Cotangents(by_u, by_p, fault)
 

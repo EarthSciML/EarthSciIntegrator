@@ -40,7 +40,9 @@ from .carry import (
     Interval,
     LeafCarry,
     Local,
+    MacroParts,
     NodeFunction,
+    Paused,
     SegmentInputs,
     StepTable,
 )
@@ -100,7 +102,6 @@ class _System:
         self, carry: Carry, local: Local, interval: Interval, inputs: SegmentInputs
     ) -> Equations:
         """Return the leaf's equations during one invocation."""
-        forcing = inputs.buffers
         return Equations(
             operators=self.operators,
             parts=tuple(
@@ -110,7 +111,7 @@ class _System:
             states=as_index(self.positions),
             model=carry.u,
             parameters=lambda h: self.bind(carry.p, local, interval, h),
-            forcing=forcing,
+            forcing=inputs.stage_forcing,
             integrand=None if self.integrand is None else self.integrand.over(self.positions),
         )
 
@@ -139,6 +140,24 @@ def _mask_of(
 def _any_negative(states: jax.Array, bounded: np.ndarray) -> jax.Array:
     """Whether a `bounded` state is negative in one state vector or in a stack of them."""
     return jnp.any(states[..., bounded] < 0.0)
+
+
+def _part_of(carry: Carry, inputs: SegmentInputs) -> MacroParts | None:
+    """Return the entries of `SegmentInputs.parts` for the invocation that begins."""
+    if inputs.parts is None:
+        return None
+    return MacroParts(*(entry[carry.clock.done_in_segment] for entry in inputs.parts))
+
+
+def paused_leaf(context: BuildContext) -> Paused | None:
+    """Return `Carry.paused` at the start of a run, or `None` if its program reads none."""
+    root = context.config.schedule
+    if not context.in_parts or not isinstance(root, LeafNode):
+        return None
+    positions = context.positions(root)
+    method = step_method(root, context, positions, tolerances_of(root, positions, context))
+    u = jnp.zeros(positions.size, context.problem.u0.dtype)
+    return Paused(jnp.int64(0), method.start(u))
 
 
 def _step_if(
@@ -222,7 +241,10 @@ def _with_table_steps(node: LeafNode, context: BuildContext, system: _System) ->
         table = inputs.tables[table_number]
         invocation, first_row = carry.cursors[table_number]
         steps = table.steps[invocation]
-        allowed = steps if max_steps is None else jnp.minimum(steps, max_steps)
+        part = _part_of(carry, inputs)
+        # What is left of the invocation's limit, after the steps of its earlier parts.
+        left = max_steps if max_steps is None or part is None else max_steps - part.taken
+        allowed = steps if left is None else jnp.minimum(steps, left)
 
         def keep_going(progress: _Progress) -> jax.Array:
             return (progress.done < allowed) & (progress.status.code == ReturnCode.Success)
@@ -282,7 +304,7 @@ def _with_table_steps(node: LeafNode, context: BuildContext, system: _System) ->
         start = _Progress(
             done=jnp.int32(0),
             u=u,
-            carried=method.start(u),
+            carried=_carried_on(carry, part, method.start(u)),
             work=no_work(),
             integral=jnp.float64(0.0),
             records=carry.records,
@@ -290,10 +312,10 @@ def _with_table_steps(node: LeafNode, context: BuildContext, system: _System) ->
         )
         end = lax.while_loop(keep_going, step, start)
         status = end.status
-        if max_steps is not None:
+        if left is not None:
             status = first_fault(
                 status,
-                steps > max_steps,
+                steps > left,
                 code=ReturnCode.MaxIters,
                 node=node_number,
                 macro_index=carry.clock.macro_index,
@@ -311,10 +333,18 @@ def _with_table_steps(node: LeafNode, context: BuildContext, system: _System) ->
             cursors=carry.cursors.at[table_number].add(jnp.stack([jnp.int32(1), steps])),
             records=end.records,
             status=status,
+            paused=None if part is None else Paused(jnp.int64(0), method.after_change(end.carried)),
         )
         return advanced, local
 
     return advance
+
+
+def _carried_on(carry: Carry, part: MacroParts | None, afresh: Carried) -> Carried:
+    """Return what an invocation's first step is given: what the part before it left, if any."""
+    if part is None or carry.paused is None:
+        return afresh
+    return _select(part.continues, carry.paused.carried, afresh)
 
 
 def _clip_as_recorded(
@@ -388,6 +418,8 @@ def _with_chosen_steps(node: LeafNode, context: BuildContext, system: _System) -
         carry: Carry, local: Local, interval: Interval, inputs: SegmentInputs
     ) -> tuple[Carry, Local]:
         equations = system.equations(carry, local, interval, inputs)
+        part = _part_of(carry, inputs)
+        continues = jnp.bool_(False) if part is None else part.continues
         dtmax = interval.dt if control.dtmax is None else jnp.float64(control.dtmax)
         where: dict[str, Any] = {
             "node": node_number,
@@ -409,7 +441,8 @@ def _with_chosen_steps(node: LeafNode, context: BuildContext, system: _System) -
             t = interval.t0
             memory = carry.leaves[number]
             if controller.starts_afresh:
-                memory = LeafCarry(jnp.float64(jnp.nan), controller.initial_state())
+                afresh = LeafCarry(jnp.float64(jnp.nan), controller.initial_state())
+                memory = _select(continues, memory, afresh)
             # Both times are the host's, and the padding lies past the segment.
             next_stop = jnp.searchsorted(inputs.stops, t, side="right") if is_root else 0
             next_stop = jnp.asarray(next_stop, jnp.int32)
@@ -442,10 +475,14 @@ def _with_chosen_steps(node: LeafNode, context: BuildContext, system: _System) -
                 u=u,
                 size=size,
                 controller=memory.controller,
-                previous_accepted=memory.controller.accepted_any,
-                carried=method.start(u),
+                previous_accepted=memory.controller.accepted_any | continues,
+                carried=_carried_on(carry, part, method.start(u)),
                 next_stop=next_stop,
-                attempts=jnp.int64(0),
+                attempts=(
+                    jnp.int64(0)
+                    if carry.paused is None
+                    else jnp.where(continues, carry.paused.attempts, 0)
+                ),
                 rejected_since=jnp.int32(0),
                 accepted=jnp.int64(0),
                 rejected=jnp.int64(0),
@@ -595,13 +632,16 @@ def _with_chosen_steps(node: LeafNode, context: BuildContext, system: _System) -
             u=equations.place(end.u),
             integrals=system.integrals(carry, interval, end.integral),
             leaves=tuple(leaves),
-            invocations=carry.invocations.at[leaf_number].add(1),
+            invocations=carry.invocations.at[leaf_number].add(1 if part is None else part.ends),
             counts=counts._replace(
                 accepted=counts.accepted.at[leaf_number].add(end.accepted),
                 rejected=counts.rejected.at[leaf_number].add(end.rejected),
             ).with_work(leaf_number, end.work),
             records=end.records,
             status=end.status,
+            paused=(
+                None if part is None else Paused(end.attempts, method.after_change(end.carried))
+            ),
         )
         return advanced, local
 

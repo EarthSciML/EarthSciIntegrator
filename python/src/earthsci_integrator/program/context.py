@@ -63,6 +63,9 @@ class BuildContext:
     integrand: Integrand | None
     """The functional that the run accumulates over time."""
 
+    in_parts: bool = False
+    """Whether data can change inside a macro step, which is then cut into parts
+    (`MacroParts`). Only a leaf that is the whole schedule lands on such times."""
     for_adjoint: bool = False
     """Whether this is a replay that keeps what the adjoint of its steps reads."""
     map_numbers: Mapping[str, int] = field(default_factory=dict)
@@ -83,7 +86,7 @@ class BuildContext:
     def buffer_shapes(self) -> tuple[jax.ShapeDtypeStruct, ...]:
         """The shape of each of `SegmentInputs.buffers`."""
         kept = self.problem.kept
-        shapes = [data.shape for data in self.problem.forcing]
+        shapes = [buffer.shape for buffer in self.problem.forcing]
         shapes += [] if kept is None else [(size,) for size in kept.sizes.values()]
         return tuple(jax.ShapeDtypeStruct(shape, np.float64) for shape in shapes)
 
@@ -166,6 +169,13 @@ def build_context(
             if entry.period is not None
         ),
         integrand=Integrand.of(spec.config, spec.problem),
+        in_parts=(
+            isinstance(root, StepOptions)
+            and root.dt not in ("step", "accumulated")
+            and spec.forcing_times.size > 0
+            # The reverse sweep takes every step of such a leaf as a macro step.
+            and not for_adjoint
+        ),
         for_adjoint=for_adjoint,
         map_numbers=_number(node.id for node in nodes if for_adjoint and isinstance(node, MapNode)),
     )
