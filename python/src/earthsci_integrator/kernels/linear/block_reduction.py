@@ -12,12 +12,11 @@ used only when it costs well under a dense factorization.
 Pivots that no exchange has protected can be weak. Each cell's factors are therefore
 accepted only if partial pivoting would have chosen the same pivots, or if the numbers
 stayed small enough. A cell whose factors are refused is solved with its dense block and
-partial pivoting. That happens in a device loop that takes a few of those cells at a time
-and makes no pass when there are none, so the dense blocks of all cells never exist at once.
+partial pivoting (`dense_fallback`).
 """
 
 import heapq
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from functools import cached_property
 from typing import NamedTuple
@@ -29,6 +28,7 @@ from jax import lax
 
 from ...operators.interface import SparseBlockLayout
 from . import equilibrate
+from .dense_fallback import solve_with_blocks, usable_with_blocks
 from .elimination import smallest_normal
 
 LARGEST_GROWTH = 1e3
@@ -36,8 +36,6 @@ LARGEST_GROWTH = 1e3
 block's largest entry, in factors with a weak pivot."""
 LARGEST_MULTIPLIER = 1e8
 """The largest multiplier in such factors."""
-_DENSE_AT_ONCE = 64
-"""The cells solved with dense blocks in one pass of the loop over them."""
 
 
 class Pivot(NamedTuple):
@@ -75,21 +73,32 @@ class BlockReduction:
         """
         if size < 3:
             return None
-        in_row: list[set[int]] = [set() for _ in range(size)]
-        in_column: list[set[int]] = [set() for _ in range(size)]
-        for i, j in zip(rows, columns, strict=True):
-            if i != j:
-                in_row[i].add(int(j))
-                in_column[j].add(int(i))
-        given = [(i, j) for i in range(size) for j in (i, *sorted(in_row[i]))]
+        in_row, in_column = _couplings(size, rows, columns)
+        given = _entries(in_row)
         pivots = _by_substitution([*map(set, in_row)], [*map(set, in_column)])
         if pivots is None:
             pivots = _by_fewest_couplings(in_row, in_column)
-        if pivots is None:
-            return None
+        return None if pivots is None else cls._of(given, pivots)
+
+    @classmethod
+    def in_order(
+        cls, size: int, rows: Iterable[int], columns: Iterable[int], order: Sequence[int]
+    ) -> "BlockReduction":
+        """Return the elimination of the same blocks that takes the unknowns in this order."""
+        in_row, in_column = _couplings(size, rows, columns)
+        given = _entries(in_row)
+        return cls._of(given, [_eliminate(p, in_row, in_column) for p in order])
+
+    @classmethod
+    def _of(cls, given: list[tuple[int, int]], pivots: list[Pivot]) -> "BlockReduction":
         touched = {(i, j) for pivot in pivots for i in pivot.below for j in pivot.next}
         places = np.array(given + sorted(touched.difference(given)))
-        return cls(size, tuple(pivots), places[:, 0], places[:, 1], len(given))
+        return cls(len(pivots), tuple(pivots), places[:, 0], places[:, 1], len(given))
+
+    def layout(self, positions: np.ndarray) -> SparseBlockLayout:
+        """Return the storage of blocks over the states at `positions`, without the fill."""
+        rows, columns = self.rows[: self.entries], self.columns[: self.entries]
+        return SparseBlockLayout(positions, positions.size // self.size, rows, columns)
 
     @property
     def cost(self) -> int:
@@ -99,6 +108,24 @@ class BlockReduction:
 
 def _cost(below: int, following: int) -> int:
     return below * (following + 1)
+
+
+def _couplings(
+    size: int, rows: Iterable[int], columns: Iterable[int]
+) -> tuple[list[set[int]], list[set[int]]]:
+    """Return the entries beside the diagonal: the columns in each row, the rows in each column."""
+    in_row: list[set[int]] = [set() for _ in range(size)]
+    in_column: list[set[int]] = [set() for _ in range(size)]
+    for i, j in zip(rows, columns, strict=True):
+        if i != j:
+            in_row[i].add(int(j))
+            in_column[j].add(int(i))
+    return in_row, in_column
+
+
+def _entries(in_row: list[set[int]]) -> list[tuple[int, int]]:
+    """Return the entries row by row, each row with its diagonal ahead."""
+    return [(i, j) for i, columns in enumerate(in_row) for j in (i, *sorted(columns))]
 
 
 def _by_substitution(rows: list[set[int]], columns: list[set[int]]) -> list[Pivot] | None:
@@ -199,13 +226,28 @@ class _Tables(NamedTuple):
     """[pivots, below, next]: the entries that the pivot changes."""
 
 
-@dataclass(frozen=True, eq=False)
-class ReducedBlockLU:
-    """A solver for blocks stored by `reduction`'s entries, indexed (entry, cell).
+class EliminatedBlocks(NamedTuple):
+    """What an elimination without exchanges leaves. Each flag has one element per cell."""
 
-    Its flag has one element per cell, and no cell's result depends on another's. Every
-    loop is a device loop, so the program's size depends on neither the unknowns nor the
-    cells.
+    values: jax.Array
+    """[entries with fill, cells]: the upper factor, and the multipliers of the lower."""
+    usable: jax.Array
+    """Whether every pivot is a finite number that is not zero, and every value is finite."""
+    kept: jax.Array
+    """Whether no multiplier was rounded to zero, and none above 1 is a very large one."""
+    weak: jax.Array
+    """Whether partial pivoting would have chosen another pivot."""
+    growth: jax.Array
+    """The largest product of a multiplier and an entry of a pivot's row."""
+
+
+@dataclass(frozen=True, eq=False)
+class FixedOrder:
+    """Elimination and substitution in blocks stored by `reduction`'s entries, indexed
+    (entry, cell).
+
+    No cell's result depends on another's. Every loop is a device loop, so the program's size
+    depends on neither the unknowns nor the cells.
     """
 
     reduction: BlockReduction
@@ -233,50 +275,14 @@ class ReducedBlockLU:
         diagonal = np.array([entry[p, p] for p in row.tolist()])
         return _Tables(row, diagonal, below_rows, below, next_columns, following, updated)
 
-    def factor(self, matrix: jax.Array) -> tuple[ReducedFactors, jax.Array]:
-        """Factor every cell's block, and say for each whether it can be solved."""
-        scales = self._row_scales(matrix)
-        scaled = matrix * scales[self.reduction.rows[: self.reduction.entries]]
-        values, accepted, weak = self._eliminate(scaled)
-
-        def dense(cells: jax.Array, old: jax.Array) -> jax.Array:
-            return equilibrate.factor(self._dense(matrix, cells), pivot=True)[1]
-
-        usable = _where(~accepted, dense, accepted)
-        return ReducedFactors(values, scales, matrix, accepted, weak), usable
-
-    def solve(self, factors: ReducedFactors, b: jax.Array) -> jax.Array:
-        """Return the solution x of A x = b."""
-        by_cell = b.reshape(factors.scales.shape)
-        scaled, kept = equilibrate.scaled_exactly(factors.scales, by_cell)
-        x = self._substitute(factors.values, scaled)
-        return self._solve_again(factors, by_cell, x, kept, equilibrate.solve).reshape(b.shape)
-
-    def solve_transposed(self, factors: ReducedFactors, b: jax.Array) -> jax.Array:
-        """Return the solution x of Aᵀ x = b."""
-        by_cell = b.reshape(factors.scales.shape)
-        y, divided = self._substitute_transposed(factors.values, by_cell)
-        x, kept = equilibrate.unscaled_exactly(factors.scales, by_cell, y)
-        solve = equilibrate.solve_transposed
-        return self._solve_again(factors, by_cell, x, kept & divided, solve).reshape(b.shape)
-
-    def _row_scales(self, matrix: jax.Array) -> jax.Array:
-        rows, size = jnp.asarray(self.reduction.rows[: self.reduction.entries]), self.reduction.size
-        magnitude = jnp.abs(matrix)
-        counted = magnitude > 0  # False for a NaN.
-        return equilibrate.scales_for(
-            largest=jax.ops.segment_max(jnp.where(counted, magnitude, 0.0), rows, size),
-            smallest=jax.ops.segment_min(jnp.where(counted, magnitude, jnp.inf), rows, size),
-        )
-
-    def _eliminate(self, scaled: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
-        """Return the factors, whether each cell's are accepted, and which are weak."""
+    def eliminate(self, matrix: jax.Array) -> EliminatedBlocks:
+        """Factor every cell's block."""
         tables = jax.tree.map(jnp.asarray, self._tables)
         fill = self.reduction.rows.size - self.reduction.entries
-        cells = scaled.shape[1]
+        cells = matrix.shape[1]
 
         def step(k: jax.Array, state: tuple) -> tuple:
-            values, growth, good, weak = state
+            values, usable, kept, weak, growth = state
             below, updated = tables.below[k], tables.updated[k]
             pivot = values[tables.diagonal[k]]
             entries = _taken(values, below)
@@ -286,23 +292,27 @@ class ReducedBlockLU:
             larger = jnp.abs(entries) > jnp.abs(pivot)
             bad = (entries != 0) & (multipliers == 0)
             bad |= larger & (jnp.abs(multipliers) > LARGEST_MULTIPLIER)
-            good &= (pivot != 0) & jnp.isfinite(pivot) & ~jnp.any(bad, axis=0)
+            usable &= (pivot != 0) & jnp.isfinite(pivot)
+            kept &= ~jnp.any(bad, axis=0)
+            weak |= jnp.any(larger, axis=0)
             largest = jnp.max(jnp.where(exists, jnp.abs(products), 0.0), axis=(0, 1), initial=0.0)
             values = values.at[below].set(multipliers, mode="drop")
             values = values.at[updated].add(-products, mode="drop")
-            return values, jnp.maximum(growth, largest), good, weak | jnp.any(larger, axis=0)
+            return EliminatedBlocks(values, usable, kept, weak, jnp.maximum(growth, largest))
 
-        start = (
-            jnp.concatenate([scaled, jnp.zeros((fill, cells), scaled.dtype)]),
-            jnp.zeros(cells, scaled.dtype),
-            jnp.ones(cells, bool),
-            jnp.zeros(cells, bool),
+        yes = jnp.ones(cells, bool)
+        start = EliminatedBlocks(
+            jnp.concatenate([matrix, jnp.zeros((fill, cells), matrix.dtype)]),
+            usable=yes,
+            kept=yes,
+            weak=~yes,
+            growth=jnp.zeros(cells, matrix.dtype),
         )
-        values, growth, good, weak = lax.fori_loop(0, self.reduction.size, step, start)
-        small = growth <= LARGEST_GROWTH * jnp.max(jnp.abs(scaled), axis=0)
-        return values, good & jnp.all(jnp.isfinite(values), axis=0) & (~weak | small), weak
+        made = lax.fori_loop(0, self.reduction.size, step, start)
+        finite = jnp.all(jnp.isfinite(made.values), axis=0)
+        return made._replace(usable=made.usable & finite)
 
-    def _substitute(self, values: jax.Array, b: jax.Array) -> jax.Array:
+    def substitute(self, values: jax.Array, b: jax.Array) -> jax.Array:
         tables = jax.tree.map(jnp.asarray, self._tables)
         size = self.reduction.size
 
@@ -318,9 +328,7 @@ class ReducedBlockLU:
 
         return lax.fori_loop(0, size, back, lax.fori_loop(0, size, forward, b))
 
-    def _substitute_transposed(
-        self, values: jax.Array, b: jax.Array
-    ) -> tuple[jax.Array, jax.Array]:
+    def substitute_transposed(self, values: jax.Array, b: jax.Array) -> tuple[jax.Array, jax.Array]:
         """Return the solution, and for each cell whether every division kept its result."""
         tables = jax.tree.map(jnp.asarray, self._tables)
         size, tiny = self.reduction.size, smallest_normal(b)
@@ -344,6 +352,54 @@ class ReducedBlockLU:
         x, kept = lax.fori_loop(0, size, forward, (b, jnp.ones(b.shape[1:], bool)))
         return lax.fori_loop(0, size, back, x), kept
 
+
+@dataclass(frozen=True, eq=False)
+class ReducedBlockLU(FixedOrder):
+    """A solver for blocks stored by `reduction`'s entries.
+
+    Its flag has one element per cell.
+    """
+
+    accepts_weak: bool = True
+    """Whether factors with a weak pivot can be used when the numbers stayed small enough. If
+    not, every solution is one that partial pivoting gives."""
+
+    def factor(self, matrix: jax.Array) -> tuple[ReducedFactors, jax.Array]:
+        """Factor every cell's block, and say for each whether it can be solved."""
+        scales = self._row_scales(matrix)
+        scaled = matrix * scales[self.reduction.rows[: self.reduction.entries]]
+        made = self.eliminate(scaled)
+        sound = ~made.weak
+        if self.accepts_weak:
+            sound |= made.growth <= LARGEST_GROWTH * jnp.max(jnp.abs(scaled), axis=0)
+        accepted = made.usable & made.kept & sound
+        factors = ReducedFactors(made.values, scales, matrix, accepted, made.weak)
+        return factors, usable_with_blocks(accepted, self._blocks(matrix), self.reduction.size)
+
+    def solve(self, factors: ReducedFactors, b: jax.Array) -> jax.Array:
+        """Return the solution x of A x = b."""
+        by_cell = b.reshape(factors.scales.shape)
+        scaled, kept = equilibrate.scaled_exactly(factors.scales, by_cell)
+        x = self.substitute(factors.values, scaled)
+        return self._solve_again(factors, by_cell, x, kept, equilibrate.solve).reshape(b.shape)
+
+    def solve_transposed(self, factors: ReducedFactors, b: jax.Array) -> jax.Array:
+        """Return the solution x of Aᵀ x = b."""
+        by_cell = b.reshape(factors.scales.shape)
+        y, divided = self.substitute_transposed(factors.values, by_cell)
+        x, kept = equilibrate.unscaled_exactly(factors.scales, by_cell, y)
+        solve = equilibrate.solve_transposed
+        return self._solve_again(factors, by_cell, x, kept & divided, solve).reshape(b.shape)
+
+    def _row_scales(self, matrix: jax.Array) -> jax.Array:
+        rows, size = jnp.asarray(self.reduction.rows[: self.reduction.entries]), self.reduction.size
+        magnitude = jnp.abs(matrix)
+        counted = magnitude > 0  # False for a NaN.
+        return equilibrate.scales_for(
+            largest=jax.ops.segment_max(jnp.where(counted, magnitude, 0.0), rows, size),
+            smallest=jax.ops.segment_min(jnp.where(counted, magnitude, jnp.inf), rows, size),
+        )
+
     def _solve_again(
         self,
         factors: ReducedFactors,
@@ -358,48 +414,30 @@ class ReducedBlockLU:
         """
         scaled = jnp.any(factors.scales != 1, axis=0)
         finite = jnp.all(jnp.isfinite(x), axis=0)
-        spoiled = (scaled & ~jnp.all(kept, axis=0)) | ((scaled | factors.weak) & ~finite)
+        return solve_with_blocks(
+            x,
+            b,
+            accepted=factors.accepted,
+            spoiled=(scaled & ~jnp.all(kept, axis=0)) | ((scaled | factors.weak) & ~finite),
+            blocks=self._blocks(factors.matrix),
+            solve=solve,
+        )
 
-        def dense(cells: jax.Array, old: jax.Array) -> jax.Array:
-            again, usable = equilibrate.factor(self._dense(factors.matrix, cells), pivot=True)
-            y = solve(again, jnp.take(b, cells, axis=1), pivot=True)
-            better = usable & jnp.all(jnp.isfinite(y), axis=0)
-            return jnp.where(better | ~factors.accepted[cells], y, old)
-
-        return _where(~factors.accepted | spoiled, dense, x)
-
-    def _dense(self, matrix: jax.Array, cells: jax.Array) -> jax.Array:
-        """Return the whole blocks of the chosen cells, indexed (row, column, cell)."""
+    def _blocks(self, matrix: jax.Array) -> Callable[[jax.Array], jax.Array]:
+        """Return the function from some cells to their whole blocks."""
         reduction = self.reduction
         rows, columns = (x[: reduction.entries] for x in (reduction.rows, reduction.columns))
-        blocks = jnp.zeros((reduction.size, reduction.size, cells.size), matrix.dtype)
-        return blocks.at[rows, columns].set(jnp.take(matrix, cells, axis=1))
+
+        def blocks(cells: jax.Array) -> jax.Array:
+            whole = jnp.zeros((reduction.size, reduction.size, cells.size), matrix.dtype)
+            return whole.at[rows, columns].set(jnp.take(matrix, cells, axis=1))
+
+        return blocks
 
 
 def _taken(x: jax.Array, places: jax.Array) -> jax.Array:
     """Return the rows of `x` at `places`, with zeros for a place past the end."""
     return x.at[places].get(mode="fill", fill_value=0)
-
-
-def _where(
-    chosen: jax.Array, value: Callable[[jax.Array, jax.Array], jax.Array], x: jax.Array
-) -> jax.Array:
-    """Return `x` with `value(cells, x[..., cells])` in the cells that are `chosen`.
-
-    `value` is given a few cells in each pass. When there are fewer left, it is given the
-    last cell in place of the others, and what it returns for those is not used.
-    """
-    count = chosen.size
-
-    def body(state: tuple[jax.Array, jax.Array]) -> tuple[jax.Array, jax.Array]:
-        pending, result = state
-        (found,) = jnp.nonzero(pending, size=min(count, _DENSE_AT_ONCE), fill_value=count)
-        cells = jnp.minimum(found, count - 1)
-        new = value(cells, result[..., cells])
-        result = result.at[..., found].set(new, mode="drop")
-        return pending.at[found].set(False, mode="drop"), result
-
-    return lax.while_loop(lambda state: jnp.any(state[0]), body, (chosen, x))[1]
 
 
 def independent_blocks(size: int, rows: np.ndarray, columns: np.ndarray) -> int:
@@ -423,10 +461,4 @@ def reduce_blocks(
     reduction = BlockReduction.from_pattern(size, rows, columns)
     if reduction is None:
         return None
-    layout = SparseBlockLayout(
-        positions,
-        cells=cells,
-        rows=reduction.rows[: reduction.entries],
-        columns=reduction.columns[: reduction.entries],
-    )
-    return layout, ReducedBlockLU(reduction)
+    return reduction.layout(positions), ReducedBlockLU(reduction)

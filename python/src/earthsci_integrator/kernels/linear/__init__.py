@@ -6,6 +6,7 @@ matrix that cannot be factored gives a flag that is false, and the caller must t
 use what `solve` returns.
 """
 
+from collections.abc import Sequence
 from typing import Any, Protocol
 
 import jax
@@ -13,17 +14,33 @@ import jax.numpy as jnp
 import numpy as np
 
 from ...errors import ConfigError, UnsupportedError
-from ...operators.interface import MatrixLayout, SparseBlockLayout
+from ...operators.interface import (
+    CellBlockLayout,
+    ColumnLayout,
+    MatrixLayout,
+    SparseBlockLayout,
+)
 from ...schedule import LinsolveSpec
+from .banded import BandedLU
 from .block import BlockLU
-from .block_reduction import ReducedBlockLU, independent_blocks, reduce_blocks
+from .block_reduction import (
+    BlockReduction,
+    ReducedBlockLU,
+    independent_blocks,
+    reduce_blocks,
+)
 from .dense import DenseLU
+from .reordered import Reordered
+from .static_block import StaticBlockLU
 
 __all__ = [
+    "BandedLU",
     "BlockLU",
     "DenseLU",
     "LinearSolver",
     "ReducedBlockLU",
+    "Reordered",
+    "StaticBlockLU",
     "independent_blocks",
     "make_solver",
     "reduce_blocks",
@@ -38,7 +55,7 @@ class LinearSolver(Protocol):
         """Factor `matrix`, stored as its layout says.
 
         Returns the factors, a pytree of arrays, and whether they can be used: a scalar for
-        a dense matrix, one element per cell for a block-diagonal one.
+        a dense matrix, and otherwise one element per cell or column.
         """
 
     def solve(self, factors: Any, b: jax.Array) -> jax.Array:
@@ -60,6 +77,14 @@ def shifted(
     `algebraic` holds (spec/methods.md §14). A diagonal element is `sigma - J[i, i]`,
     rounded once, or `-J[i, i]`, and any other is `-J[i, j]`.
     """
+    if isinstance(layout, CellBlockLayout):
+        own = None if algebraic is None else algebraic[layout.order]
+        return shifted(layout.blocks, jacobian, sigma, own)
+    if isinstance(layout, ColumnLayout):
+        at = layout.diagonal
+        if algebraic is not None:
+            sigma = jnp.where(algebraic[layout.order].reshape(at.size, -1), 0.0, sigma)
+        return jnp.negative(jacobian).at[at].set(sigma - jacobian[at])
     if isinstance(layout, SparseBlockLayout):
         diagonal = layout.rows == layout.columns
         if algebraic is not None:
@@ -73,24 +98,75 @@ def shifted(
     return jnp.where(diagonal, sigma - jacobian, -jacobian)
 
 
-def make_solver(spec: LinsolveSpec, layout: MatrixLayout, node: str | None = None) -> LinearSolver:
+DIRECT_SOLVERS = ("dense_lu", "block_lu", "sparse_block_lu", "static_block_lu", "banded")
+"""The kinds of `linsolve` that `make_solver` knows."""
+
+
+def make_solver(
+    spec: LinsolveSpec,
+    layout: MatrixLayout,
+    node: str | None = None,
+    elimination: Sequence[int] | None = None,
+) -> LinearSolver:
     """Return the solver that `spec` asks for, for matrices stored as `layout` says.
 
-    `node` is the id of the schedule node, for the error message.
+    `node` is the id of the schedule node, for the error message. `static_block_lu` needs
+    `elimination`, the order in which it eliminates the unknowns of a block.
     """
-    if spec.kind not in ("dense_lu", "block_lu"):
+    if spec.kind not in DIRECT_SOLVERS:
         raise UnsupportedError(f"linsolve {spec.kind!r}", node)
+    if spec.refine:
+        raise UnsupportedError(f"linsolve {spec.kind!r} with iterative refinement", node)
+    where = f" (schedule node {node!r})" if node is not None else ""
+    if spec.kind == "banded":
+        if not isinstance(layout, ColumnLayout):
+            raise ConfigError(f"linsolve 'banded' needs a Jacobian stored by columns{where}")
+        solver = BandedLU(layout.size, layout.border, layout.lower, layout.upper)
+        return Reordered(solver, layout.order)
+    if isinstance(layout, CellBlockLayout) and spec.kind in ("block_lu", "sparse_block_lu"):
+        return Reordered(make_solver(spec, layout.blocks, node), layout.order)
+    if spec.kind in ("sparse_block_lu", "static_block_lu") and isinstance(
+        layout, SparseBlockLayout
+    ):
+        reduction = _reduction_of(layout, elimination)
+        if reduction is not None and spec.kind == "static_block_lu" and elimination is not None:
+            return StaticBlockLU(reduction)
+        if reduction is not None and spec.kind == "sparse_block_lu":
+            return ReducedBlockLU(reduction, accepts_weak=False)
+    if spec.kind == "static_block_lu":
+        raise ConfigError(
+            f"linsolve 'static_block_lu' needs blocks with a recorded elimination order{where}"
+        )
     _require_implemented(layout, node)
     if spec.kind == "dense_lu":
         if layout.structure != "dense":
             raise UnsupportedError(f"linsolve 'dense_lu' on {layout.structure!r} storage", node)
         return DenseLU()
     if layout.structure != "block_diagonal":
-        where = f" (schedule node {node!r})" if node is not None else ""
-        raise ConfigError(f"linsolve 'block_lu' needs a block-diagonal Jacobian{where}")
-    if spec.refine:
-        raise UnsupportedError("linsolve 'block_lu' with iterative refinement", node)
+        raise ConfigError(f"linsolve {spec.kind!r} needs a block-diagonal Jacobian{where}")
     return BlockLU(pivot=spec.pivot is not False)
+
+
+def _reduction_of(
+    layout: SparseBlockLayout, elimination: Sequence[int] | None
+) -> BlockReduction | None:
+    """Return the elimination of blocks stored so, in this order if one is given.
+
+    It is `None` where the zeros save too little, and where the entries are not stored in the
+    order of `BlockReduction.layout`, which is the only one that its solvers take.
+    """
+    entries = layout.block_size, layout.rows.tolist(), layout.columns.tolist()
+    if elimination is not None:
+        reduction = BlockReduction.in_order(*entries, elimination)
+    elif (found := BlockReduction.from_pattern(*entries)) is not None:
+        reduction = found
+    else:
+        return None
+    stored = reduction.layout(layout.positions)
+    same = np.array_equal(stored.rows, layout.rows) and np.array_equal(
+        stored.columns, layout.columns
+    )
+    return reduction if same else None
 
 
 def _require_implemented(layout: MatrixLayout, node: str | None) -> None:
