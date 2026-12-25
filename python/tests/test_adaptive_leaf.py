@@ -377,6 +377,20 @@ def test_the_stages_of_a_rosenbrock_method_are_checked_on_request(dt):
     assert codes[True] == (("Success", True) if dt is None else ("DomainViolation", False))
 
 
+def test_rosenbrock_checks_the_initial_stage():
+    # Only the first stage is negative. The midpoint and endpoint are positive.
+    problem, node = linearly_implicit(
+        lambda xp, u, t: xp.ones_like(u),
+        lambda xp, u, t: xp.zeros((2, 2)),
+        lambda xp, u, t: xp.zeros_like(u),
+        "Rosenbrock23",
+        u0=[-0.25, 1.0],
+    )
+    domain = Domain(nonnegative="all", check_stages=True)
+    result = solve(problem, replace(node, dt=1.0, domain=domain), (0.0, 1.0), dt=1.0)
+    assert result.retcode == "DomainViolation"
+
+
 # KPP's rule
 
 
@@ -528,6 +542,17 @@ def test_a_violation_at_a_fixed_step_ends_the_leaf():
 
 
 # Buffers, compilation and repetition
+
+
+def test_without_history_step_capacity_does_not_limit_the_run():
+    problem, node = adaptive(oscillator)
+    outputs = [0.3, 1.1, 2.0]
+    recorded = solve(problem, node, outputs=outputs, history=True)
+    result = solve(problem, node, outputs=outputs, capacities=Capacities(accepted_steps=1))
+    assert result.compilations == 1
+    assert result.accepted == recorded.accepted > 1
+    assert (result.rejected, result.rhs_calls) == (recorded.rejected, recorded.rhs_calls)
+    np.testing.assert_allclose(result.states, recorded.states, rtol=1e-13)
 
 
 def test_a_buffer_too_small_for_one_macro_step():

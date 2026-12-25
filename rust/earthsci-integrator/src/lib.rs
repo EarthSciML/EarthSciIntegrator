@@ -21,6 +21,7 @@ pub mod conformance;
 pub mod conformance_m2;
 pub mod conformance_m3;
 pub mod forcing;
+pub mod forcing_adjoint;
 pub mod handed;
 pub mod lanes;
 pub mod leaf;

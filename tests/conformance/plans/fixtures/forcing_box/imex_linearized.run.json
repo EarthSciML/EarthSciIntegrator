@@ -1,0 +1,63 @@
+{
+  "esm_integrator": "0.1.0",
+  "description": "As tsit5, with the leaf advanced by IMEXEuler with a and b implicit and implicit_solve linearized: a and b get hess_forcing with one stage pair; c, in the explicit part, gets none.",
+  "model": "model.esm",
+  "operators": {
+    "a": {
+      "select": {
+        "components": "A"
+      }
+    },
+    "b": {
+      "select": {
+        "components": "B"
+      }
+    },
+    "c": {
+      "select": {
+        "components": "C"
+      }
+    }
+  },
+  "schedule": {
+    "sequence": [
+      {
+        "leaf": [
+          "a",
+          "b",
+          "c"
+        ],
+        "alg": "IMEXEuler",
+        "control": {
+          "dt_scope": "global"
+        },
+        "dt": 900,
+        "imex": {
+          "implicit": [
+            "a",
+            "b"
+          ]
+        },
+        "implicit_solve": "linearized",
+        "jacobian": "symbolic"
+      }
+    ]
+  },
+  "step": {
+    "dt": 3600,
+    "hit": [
+      "forcing_refresh",
+      "output"
+    ]
+  },
+  "adjoint": {
+    "functional": {
+      "sum": "A.a",
+      "over": "final"
+    },
+    "wrt": [
+      "u0",
+      "forcing:Met.F"
+    ]
+  }
+}
