@@ -17,6 +17,7 @@ from ..operators.interface import (
     CellBlockLayout,
     ColumnLayout,
     Couplings,
+    DecoupledLayout,
     DenseLayout,
     MatrixLayout,
     Operator,
@@ -273,6 +274,25 @@ def elimination_order(
     if len(order) != blocks.block_size:
         raise refuse(f"a cell has {blocks.block_size} elements of its {len(order)} states")
     return order
+
+
+# States that only frozen operators advance
+
+
+def with_decoupled(
+    inner: BlockDiagonalLayout | SparseBlockLayout | CellBlockLayout | ColumnLayout,
+    positions: np.ndarray,
+    operators: Sequence[Operator],
+) -> DecoupledLayout:
+    """Return the storage over all the states of a leaf at `positions`.
+
+    `inner` stores the matrix of those that the leaf's own operators advance.
+    """
+    coupled = places_among(inner.positions, positions)
+    rows, columns = _all_entries(operators, positions)
+    own = np.isin(rows, coupled) & ~np.isin(columns, coupled)
+    couplings = np.unique(rows[own] * positions.size + columns[own])
+    return DecoupledLayout(positions, coupled, inner, *np.divmod(couplings, positions.size))
 
 
 # Columns

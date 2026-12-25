@@ -10,7 +10,7 @@ from typing import Any, NamedTuple
 import jax
 import jax.numpy as jnp
 
-STEPS, RECOVERIES, SAMPLES, CLIPS, MASKS = range(5)
+STEPS, RECOVERIES, SAMPLES, CLIPS, INTERVALS, MASKS = range(6)
 """The position of each buffer's count in `Records.fill`. The buffers of map decisions have
 the positions from `MASKS` on, and those of solutions follow them."""
 
@@ -65,11 +65,31 @@ class SolutionRecords(NamedTuple):
 class ClipRecords(NamedTuple):
     """The accepted steps that clipped their state to the domain, one row each."""
 
+    leaf: jax.Array
+    """int32[C]: `BuildContext.leaf_numbers`."""
     step: jax.Array
-    """int32[C]: the step's row in `StepRecords`."""
+    """int32[C]: the step's row in `StepRecords`, or in the table of a leaf that has one."""
     states: jax.Array
     """uint8[C, bytes]: one bit for each of the leaf's states, set where the step clipped it,
     in the order of `numpy.packbits`."""
+
+
+class IntervalRecords(NamedTuple):
+    """The macro steps and the substeps whose sizes the program chooses, one row each.
+
+    They are in the order in which they begin.
+    """
+
+    node: jax.Array
+    """int32[I]: `BuildContext.node_numbers` of the `subcycle` node, or `limits.MACRO_STEP`."""
+    t: jax.Array
+    """f64[I]: the start."""
+    end: jax.Array
+    """f64[I]"""
+    reason: jax.Array
+    """int32[I]: what gave it its size, by the names of `limits.ChosenBy`."""
+    last: jax.Array
+    """bool[I]: whether it ends the invocation of its node."""
 
 
 class Kept(NamedTuple):
@@ -107,6 +127,7 @@ class Records(NamedTuple):
     steps: StepRecords
     recoveries: RecoveryRecords
     clips: ClipRecords
+    intervals: IntervalRecords
     masks: tuple[jax.Array, ...]
     """uint8[invocations, decisions]: the mask of each invocation of each map that takes
     decisions, indexed by `BuildContext.decisions`."""
@@ -118,10 +139,10 @@ class Records(NamedTuple):
     samples: jax.Array
     """[slots, degrees of freedom]: the model state at output times inside a macro step."""
     fill: jax.Array
-    """int32[4 + maps + solves]: the rows in use, indexed by `STEPS` and the constants beside
-    it."""
+    """int32[MASKS + maps + solves]: the rows in use, indexed by `STEPS` and the constants
+    beside it."""
     needed: jax.Array
-    """int32[4 + maps + solves]: the rows asked for, those that did not fit included. After a macro step
+    """int32[MASKS + maps + solves]: the rows asked for, those that did not fit included. After a macro step
     that does not fit an empty buffer, it is the size the buffer must have."""
     full: jax.Array
     """bool: whether a record did not fit."""
@@ -137,6 +158,7 @@ def empty_records(
     state_size: int,
     dtype: jnp.dtype,
     clips: tuple[int, int] = (0, 0),
+    intervals: int = 0,
     masks: tuple[tuple[int, int], ...] = (),
     solutions: tuple[tuple[int, int, int], ...] = (),
     checkpoints: Any = (),
@@ -161,7 +183,18 @@ def empty_records(
             iterations=jnp.zeros(recoveries, jnp.int32),
             actions=jnp.zeros(recoveries, jnp.int32),
         ),
-        clips=ClipRecords(jnp.zeros(clips[0], jnp.int32), jnp.zeros(clips, jnp.uint8)),
+        clips=ClipRecords(
+            leaf=jnp.zeros(clips[0], jnp.int32),
+            step=jnp.zeros(clips[0], jnp.int32),
+            states=jnp.zeros(clips, jnp.uint8),
+        ),
+        intervals=IntervalRecords(
+            node=jnp.zeros(intervals, jnp.int32),
+            t=jnp.zeros(intervals, jnp.float64),
+            end=jnp.zeros(intervals, jnp.float64),
+            reason=jnp.zeros(intervals, jnp.int32),
+            last=jnp.zeros(intervals, bool),
+        ),
         masks=tuple(jnp.zeros(shape, jnp.uint8) for shape in masks),
         solutions=tuple(
             SolutionRecords(
@@ -195,19 +228,26 @@ def append_recovery(records: Records, row: RecoveryRecords) -> Records:
     )
 
 
-def append_clip(records: Records, clipped: jax.Array) -> Records:
-    """Return `records` with the clipped states of the step that is appended next.
+def append_clip(records: Records, leaf: int, step: jax.Array, clipped: jax.Array) -> Records:
+    """Return `records` with the states that a step clipped, as `ClipRecords` names it.
 
     `clipped` is bool, one element for each of the leaf's states.
     """
     states = records.clips.states
     bits = jnp.packbits(clipped)
     row = ClipRecords(
-        step=records.fill[STEPS],
+        leaf=jnp.int32(leaf),
+        step=step,
         states=jnp.zeros(states.shape[1], jnp.uint8).at[: bits.size].set(bits),
     )
     clips = _write_row(records.clips, row, records.fill[CLIPS])
     return _appended(records._replace(clips=clips), CLIPS, states.shape[0])
+
+
+def append_interval(records: Records, row: IntervalRecords) -> Records:
+    """Return `records` with one macro step or substep added. `row` holds scalars."""
+    intervals = _write_row(records.intervals, row, records.fill[INTERVALS])
+    return _appended(records._replace(intervals=intervals), INTERVALS, records.intervals.t.shape[0])
 
 
 def append_mask(records: Records, number: int, mask: jax.Array) -> Records:

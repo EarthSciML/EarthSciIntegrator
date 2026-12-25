@@ -15,16 +15,19 @@ from ..errors import ConfigError, UnsupportedError
 from ..problem import Problem, StateLayout
 from ..schedule import (
     MapNode,
+    MaximumLimit,
+    RunConfig,
     ScheduleNode,
     SequenceNode,
     SolveNode,
     SplitExplicitNode,
     StepOptions,
+    SubcycleNode,
     walk,
 )
 from .documents import BoundDocument, CompiledDocument, compile_document, is_local_to
 from .interface import AlgebraicEquations, DocumentFault, Forcing, HandedObserveds, KeptObserveds
-from .planned import PlannedMap, PlannedObserveds, PlannedOperator, Sampler
+from .planned import PlannedLimit, PlannedMap, PlannedObserveds, PlannedOperator, Sampler
 
 if TYPE_CHECKING:
     from ..plan import PlanFiles
@@ -34,11 +37,10 @@ _KEPT_DOCUMENT = "derived/kept.esm"
 _VALUES = "FrozenEval"
 """The component of a document whose states' derivatives are the values of observeds."""
 
-_HELD = ("held", "lagged", "carried", "averaged", "step_start")
-"""Keys of an operator's entry that list the observeds that are held during a step."""
-
-_OBSERVEDS = (*_HELD, "invariant")
-"""Keys of an operator's entry that list the observeds its documents take as states."""
+_SPLIT_OBSERVEDS = ("lagged", "carried", "averaged", "step_start")
+_OBSERVEDS = ("held", *_SPLIT_OBSERVEDS, "invariant")
+"""Keys of an operator's entry that list the observeds its documents take as states. Only
+`split_explicit` nodes have those of `_SPLIT_OBSERVEDS`."""
 
 
 def scheduled_operators(files: "PlanFiles") -> tuple[str, ...]:
@@ -51,8 +53,10 @@ def scheduled_operators(files: "PlanFiles") -> tuple[str, ...]:
         entry = files.raw["operators"][name]
         if entry["kind"] != ("algebraic" if isinstance(node, SolveNode) else "rhs"):
             raise UnsupportedError(f"operator {name!r} of kind {entry['kind']!r}", node.id)
-        if not isinstance(node, SplitExplicitNode) and any(entry.get(key) for key in _HELD):
-            raise UnsupportedError(f"observeds held during a step (operator {name!r})", node.id)
+        if not isinstance(node, SplitExplicitNode):
+            for key in _SPLIT_OBSERVEDS:
+                if entry.get(key):
+                    raise UnsupportedError(f"observeds that are {key} (operator {name!r})", node.id)
         names[name] = None
     if not names:
         raise UnsupportedError("a plan without operators")
@@ -67,7 +71,7 @@ def _uses(
         if isinstance(node, SolveNode):
             yield node.operator, node
         elif isinstance(node, StepOptions | SplitExplicitNode):
-            for name in node.operators:
+            for name in node.evaluated if isinstance(node, StepOptions) else node.operators:
                 yield name, node
 
 
@@ -80,6 +84,15 @@ def scheduled_maps(root: ScheduleNode) -> tuple[str, ...]:
         elif isinstance(node, SplitExplicitNode):
             names.update(dict.fromkeys(node.stage_map))
     return tuple(names)
+
+
+def scheduled_limits(config: RunConfig) -> tuple[str, ...]:
+    """Return the step limits whose values depend on the state, by the names of their documents."""
+    limits = [*config.step.limits]
+    for node in walk(config.schedule):
+        limits += node.limits if isinstance(node, SubcycleNode) else ()
+    names = [limit.source for limit in limits if not isinstance(limit, MaximumLimit)]
+    return tuple(dict.fromkeys(names))
 
 
 def plan_problem(files: "PlanFiles", data: Mapping[str, np.ndarray]) -> Problem:
@@ -96,6 +109,7 @@ def plan_problem(files: "PlanFiles", data: Mapping[str, np.ndarray]) -> Problem:
     """
     names = scheduled_operators(files)
     map_names = scheduled_maps(files.config.schedule)
+    limit_names = scheduled_limits(files.config)
     paths = tuple(files.documents)
     data_names = tuple(sorted(files.raw.get("forcing", {})))
     kept_names = tuple(files.raw.get("kept", ()))
@@ -113,6 +127,7 @@ def plan_problem(files: "PlanFiles", data: Mapping[str, np.ndarray]) -> Problem:
     }
     right_hand_sides = {name: compiled(_path(files, name, kind)) for name, kind in kinds.items()}
     maps = {name: compiled(_path(files, name, "map")) for name in map_names}
+    limits = {name: compiled(_path(files, name, "limit")) for name in limit_names}
     kept_document = compiled(_KEPT_DOCUMENT) if kept_names else None
     handed_documents = [compiled(entry["document"]) for entry in handing]
     first = right_hand_sides[names[0]]
@@ -126,7 +141,13 @@ def plan_problem(files: "PlanFiles", data: Mapping[str, np.ndarray]) -> Problem:
     u0 = np.concatenate([first.start[variable.name] for variable in layout.variables])
     others = [kept_document] if kept_document is not None else []
     parameters = _parameters(
-        [*right_hand_sides.values(), *maps.values(), *others, *handed_documents]
+        [
+            *right_hand_sides.values(),
+            *maps.values(),
+            *limits.values(),
+            *others,
+            *handed_documents,
+        ]
     )
     for name, document in right_hand_sides.items():
         if _model_shapes(files, name, document) != shapes:
@@ -277,21 +298,24 @@ def plan_problem(files: "PlanFiles", data: Mapping[str, np.ndarray]) -> Problem:
             invariant=invariant,
         )
 
-    def planned_map(name: str) -> PlannedMap:
-        path = _path(files, name, "map")
-        # The document's values are in the order of their targets.
-        targets = sorted(files.raw["operators"][name]["map"])
-        handed = [own for entry in handing for own in entry["readers"].get(path, ())]
-        computed = sampler(path, targets, handed)
+    def handed_to(path: str) -> list[str]:
+        """Return the states that a document has for the observeds handed on to it."""
         for entry, document in zip(handing, handed_documents, strict=True):
             sizes = _sizes_of(entry["observeds"], document)
             for own, observed in entry["readers"].get(path, {}).items():
-                shape = maps[name].shapes.get(own)
+                shape = compiled(path).shapes.get(own)
                 if own in shapes or shape is None or prod(shape) != sizes[observed]:
                     raise ConfigError(
                         f"{path} does not have {own!r} as a state of its own with the shape of "
                         f"{observed!r} in {document.path}"
                     )
+        return [own for entry in handing for own in entry["readers"].get(path, ())]
+
+    def planned_map(name: str) -> PlannedMap:
+        path = _path(files, name, "map")
+        # The document's values are in the order of their targets.
+        targets = sorted(files.raw["operators"][name]["map"])
+        computed = sampler(path, targets, handed_to(path))
         states = [target for target in targets if target in shapes]
         numbers = [target for target in targets if target not in shapes]
         if unknown := sorted(set(numbers) - parameters.keys()):
@@ -309,16 +333,28 @@ def plan_problem(files: "PlanFiles", data: Mapping[str, np.ndarray]) -> Problem:
             parameters=tuple(computed.outputs[target] for target in numbers),
         )
 
+    def planned_limit(name: str) -> PlannedLimit:
+        document = limits[name]
+        if (size := prod(document.shapes[f"{_VALUES}.frozen_1"])) != 1:
+            raise ConfigError(f"{document.path} computes {size} elements, not one limit")
+        return PlannedLimit(name, sampler(document.path, [name], handed_to(document.path)))
+
     def handed_on(entry: Mapping[str, Any], document: CompiledDocument) -> HandedObserveds:
         values = sampler(document.path, entry["observeds"])
-        map_of = {_path(files, name, "map"): name for name in map_names}
+
+        def readers(kind: str, names: Iterable[str]) -> dict[str, Mapping[str, str]]:
+            paths = {name: _path(files, name, kind) for name in names}
+            found = {name: entry["readers"].get(path) for name, path in paths.items()}
+            return {name: dict(own) for name, own in found.items() if own}
+
         return HandedObserveds(
             node=entry["node"],
             first=entry["from"],
             last=entry["to"],
             sizes=_sizes_of(entry["observeds"], document),
             sample=values,
-            readers={map_of[path]: dict(names) for path, names in entry["readers"].items()},
+            readers=readers("map", map_names),
+            limit_readers=readers("limit", limit_names),
         )
 
     operators = {name: operator(name) for name in names}
@@ -340,6 +376,7 @@ def plan_problem(files: "PlanFiles", data: Mapping[str, np.ndarray]) -> Problem:
         operators=operators,
         algebraic=algebraic,
         maps=planned_maps,
+        limits={name: planned_limit(name) for name in limit_names},
         documents=paths,
         fixed_parameters=fixed,
         forcing=tuple(data[name] for name in data_names),
@@ -428,6 +465,9 @@ def _handing(files: "PlanFiles") -> list[Mapping[str, Any]]:
             reader = files.documents.get(path)
             if reader is None or not set(names.values()) <= set(entry["observeds"]):
                 raise ConfigError(f"{document}: the plan has no such reader as it lists in {path}")
+            if reader.kind == "limit":
+                _check_limit_reader(files.config, node, entry, reader.operator)
+                continue
             if reader.kind != "map":
                 raise UnsupportedError(
                     f"observeds handed on to a document of kind {reader.kind!r} ({path})", node.id
@@ -444,6 +484,34 @@ def _handing(files: "PlanFiles") -> list[Mapping[str, Any]]:
                     "span, or by another node too"
                 )
     return entries
+
+
+def _check_limit_reader(
+    config: RunConfig, sequence: SequenceNode, entry: Mapping[str, Any], limit: str | None
+) -> None:
+    """Raise `ConfigError` unless a limit is evaluated only where a `sequence` hands on values."""
+    named = [
+        node
+        for node in walk(config.schedule)
+        if isinstance(node, SubcycleNode) and limit in {each.source for each in node.limits}
+    ]
+    elsewhere = limit in {each.source for each in config.step.limits}
+    # The trials of a tolerance evaluate what is below them outside its sequence too.
+    if (
+        elsewhere
+        or not named
+        or any(node.child is not sequence or node.tolerance is not None for node in named)
+    ):
+        raise ConfigError(
+            f"{entry['document']}: the limit {limit!r} is not one of a subcycle without tolerance "
+            f"over {sequence.id!r} alone"
+        )
+    ids = [child.id for child in sequence.children]
+    for node in named:
+        if entry["from"] != (0 if node.after is None else ids.index(node.after) + 1):
+            raise ConfigError(
+                f"{entry['document']}: node {node.id!r} evaluates {limit!r} before another child"
+            )
 
 
 def _parameters(documents: Iterable[CompiledDocument]) -> dict[str, float]:
@@ -466,7 +534,7 @@ def _advanced_with(operator: str, files: "PlanFiles") -> frozenset[str]:
     for node in walk(files.config.schedule):
         if isinstance(node, StepOptions) and node.linsolve is not None:
             if operator in node.operators:
-                together.update(node.operators)
+                together.update(node.evaluated)
         elif isinstance(node, SolveNode) and node.method.linsolve is not None:
             together.update({operator} & {node.operator})
         elif isinstance(node, SplitExplicitNode):

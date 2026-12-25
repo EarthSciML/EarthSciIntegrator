@@ -13,17 +13,12 @@ from typing import Any
 
 import numpy as np
 
-from .errors import ConfigError, UnsupportedError
+from .errors import ConfigError
 from .operators.interface import Forcing
 from .problem import RunSpec
-from .program.carry import (
-    COUNTED_BY_HOST,
-    ForcingEpochs,
-    SegmentInputs,
-    SolutionTable,
-    StepTable,
-)
-from .program.context import BuildContext
+from .program.carry import ForcingEpochs, SegmentInputs, SolutionTable, StepTable
+from .program.context import BuildContext, visits_per_macro_step
+from .program.step_counts import FixedStepCalls, counted_by_host
 from .schedule import (
     EveryNode,
     ScheduleNode,
@@ -131,23 +126,28 @@ class RecordedSolutions:
     z: np.ndarray
     last_pass: np.ndarray
 
+    def most_within(self, capacity: int) -> int:
+        """Return the most invocations that any `capacity` macro steps in a row have, or 1."""
+        ends = np.searchsorted(self.macro, self.macro + capacity)
+        return int(np.max(ends - np.arange(self.macro.size), initial=1))
+
 
 @dataclass(frozen=True, kw_only=True, eq=False)
 class RunClock:
     """All the times of a run."""
 
     macro: MacroSteps
+    """If limits choose the macro steps, it is the whole run as one."""
     stops: np.ndarray
     """f64: what `stop_times` returns, with each stop that falls on a macro-step boundary
-    moved to it."""
+    moved to it. If limits choose the macro steps, the firing times of the `every` nodes are
+    among them."""
     stop_is_output: np.ndarray
     """bool: whether an output inside a macro step falls on each stop."""
     leaves: tuple[LeafSteps, ...]
     """Indexed by `BuildContext.table_numbers`."""
     subcycles: tuple[LeafSteps, ...]
     """Indexed by `BuildContext.subcycle_numbers`."""
-    fires: np.ndarray
-    """bool[macro steps, `every` nodes]."""
     output_times: np.ndarray
     """f64: `RunSpec.output_times`."""
     output_steps: np.ndarray
@@ -236,21 +236,26 @@ def next_firing(period: float, phase: float, t: np.ndarray) -> np.ndarray:
     return phase + k * period
 
 
-def schedule_visits(
-    context: BuildContext, bounds: np.ndarray
-) -> tuple[tuple[Visit, ...], np.ndarray]:
+def firing_times(node: EveryNode, t0: float, tf: float) -> np.ndarray:
+    """Return the firing times of an `every` node in (t0, tf], ascending."""
+    first = max(np.floor((t0 - node.phase) / node.period) - 1, 0)
+    last = max(np.ceil((tf - node.phase) / node.period) + 1, 0)
+    times = node.phase + np.arange(first, last + 1) * node.period
+    return times[(times > t0) & (times <= tf)]
+
+
+def schedule_visits(context: BuildContext, bounds: np.ndarray) -> tuple[Visit, ...]:
     """Walk the schedule once, over all the macro steps between `bounds`.
 
-    Returns the visits of the nodes that do or record something, in the order they finish
-    within a macro step, which is the tape's order. `sequence`, `strang` and `every` nodes
-    have none, nor do `split_explicit` nodes, whose steps follow from their intervals. Nothing
-    below a `subcycle` that chooses its substeps has any either. The second result is
-    `RunClock.fires`.
+    Returns the visits of the nodes that do something, in the order they finish within a
+    macro step. `sequence`, `strang` and `every` nodes have none, nor do `split_explicit` nodes,
+    whose steps follow from their intervals. Nothing has any whose intervals the host cannot
+    know before the run: what is below a `subcycle` that chooses its substeps, or below an
+    `every` node that can fire twice in a macro step.
     """
     macro = np.arange(bounds.size - 1)
-    fires = np.zeros((macro.size, len(context.every_numbers)), bool)
     visits: list[Visit] = []
-    entered: set[str] = set()
+    often = visits_per_macro_step(context.config.schedule)
 
     def enter(node: ScheduleNode, macro: np.ndarray, t0: np.ndarray, t1: np.ndarray) -> None:
         match node:
@@ -270,13 +275,9 @@ def schedule_visits(
                     enter(child, macro, middle, t1)
                 return
             case EveryNode():
-                if node.hold != "none":
-                    raise UnsupportedError(f"every with hold {node.hold!r}", node.id)
-                if node.id in entered:
-                    raise UnsupportedError("every more than once in a macro step", node.id)
-                entered.add(node.id)
+                if often[node.id] > 1:
+                    return
                 fired = next_firing(node.period, node.phase, t0) < t1
-                fires[macro[fired], context.every_numbers[node.id]] = True
                 ends = t1[fired]
                 # The child's interval starts at the end of the firing before.
                 starts = np.concatenate([bounds[:1], ends])[: ends.size]
@@ -288,7 +289,7 @@ def schedule_visits(
         visits.append(Visit(node=node, macro=macro, t0=t0, t1=t1))
 
     enter(context.config.schedule, macro, bounds[:-1], bounds[1:])
-    return tuple(visits), fires
+    return tuple(visits)
 
 
 def build_clock(spec: RunSpec, context: BuildContext) -> RunClock:
@@ -302,11 +303,46 @@ def build_clock(spec: RunSpec, context: BuildContext) -> RunClock:
     single leaf with a `dt` of its own, which lands on it.
     """
     stops = stop_times(spec)
+    if context.has_limited_steps:
+        return _limited_clock(spec, stops)
+    return clock_over(spec, context, _macro_steps(spec, stops), stops)
+
+
+def _limited_clock(spec: RunSpec, stops: np.ndarray) -> RunClock:
+    """Return the times of a run whose macro steps are chosen as it goes.
+
+    The host then knows the stops only. All of them end a macro step.
+    """
+    firings = [
+        firing_times(node, *spec.tspan)
+        for node in walk(spec.config.schedule)
+        if isinstance(node, EveryNode)
+    ]
+    stops = np.unique(np.concatenate([stops, *firings]))
+    outputs = spec.output_times.size
+    return RunClock(
+        macro=MacroSteps(bounds=np.array(spec.tspan), reasons=("tstop",)),
+        stops=stops,
+        stop_is_output=np.zeros(stops.size, bool),
+        leaves=(),
+        subcycles=(),
+        output_times=spec.output_times,
+        output_steps=np.full(outputs, -1),
+        output_inside=np.zeros(outputs, bool),
+    )
+
+
+def clock_over(
+    spec: RunSpec, context: BuildContext, macro: MacroSteps, stops: np.ndarray
+) -> RunClock:
+    """Return the times of a run over given macro steps.
+
+    The steps of a leaf and the substeps of a node that the host cannot know are left out.
+    """
     root = spec.config.schedule
-    macro = _macro_steps(spec, stops)
     boundary = _boundary_of(stops, macro.bounds)
     inside = stops[boundary < 0]
-    if inside.size > 0 and not (isinstance(root, StepOptions) and not _takes_one_step(root)):
+    if inside.size > 0 and not (isinstance(root, StepOptions) and not root.takes_one_step):
         raise ConfigError(
             f"the stop at {inside[0]} is not on a boundary of the macro steps of step.dt = "
             f"{spec.config.step.dt}, and the schedule is not a single leaf that lands on it"
@@ -314,14 +350,16 @@ def build_clock(spec: RunSpec, context: BuildContext) -> RunClock:
     on_boundary = _boundary_of(spec.output_times, macro.bounds)
     output_inside = on_boundary < 0
     outputs = np.where(output_inside, spec.output_times, np.nan)
-    visits, fires = schedule_visits(context, macro.bounds)
+    visits = schedule_visits(context, macro.bounds)
     leaves = {
         node.id: _leaf_steps(node, visits, inside, outputs)
         for node in walk(root)
         if isinstance(node, StepOptions) and node.id in context.table_numbers
     }
     subcycles = {
-        node.id: _substeps(node, visits) for node in walk(root) if isinstance(node, SubcycleNode)
+        node.id: _substeps(node, visits)
+        for node in walk(root)
+        if isinstance(node, SubcycleNode) and node.id in context.subcycle_numbers
     }
     return RunClock(
         macro=macro,
@@ -329,7 +367,6 @@ def build_clock(spec: RunSpec, context: BuildContext) -> RunClock:
         stop_is_output=(boundary < 0) & np.isin(stops, spec.output_times),
         leaves=tuple(leaves[node_id] for node_id in context.table_numbers),
         subcycles=tuple(subcycles[node_id] for node_id in context.subcycle_numbers),
-        fires=fires,
         output_times=spec.output_times,
         output_steps=np.where(
             output_inside, np.searchsorted(macro.bounds, spec.output_times), on_boundary
@@ -343,8 +380,6 @@ def _macro_steps(spec: RunSpec, stops: np.ndarray) -> MacroSteps:
     (t0, tf), step, root = spec.tspan, spec.config.step, spec.config.schedule
     if step.dt is not None:
         return macro_steps(t0, tf, step.dt, stops)
-    if step.limits:
-        raise UnsupportedError("step.limits")
     if not (isinstance(root, StepOptions) and root.is_adaptive):
         raise ConfigError(
             "only a single node that chooses its own steps runs without step.dt or step.limits"
@@ -388,11 +423,6 @@ def _substeps(node: SubcycleNode, visits: tuple[Visit, ...]) -> LeafSteps:
 def _occurrences(macro: np.ndarray) -> np.ndarray:
     """Return how many invocations come before each one in the same macro step."""
     return np.arange(macro.size) - np.searchsorted(macro, macro)
-
-
-def _takes_one_step(node: StepOptions) -> bool:
-    """Whether every invocation of a leaf is one step (spec/run-config.md §4.2)."""
-    return node.dt in ("step", "accumulated")
 
 
 def _leaf_steps(
@@ -517,8 +547,7 @@ def segment_inputs(
 
     def solutions(node: RecordedSolutions) -> SolutionTable:
         rows = slice(*np.searchsorted(node.macro, [first, last]))
-        # Every macro step has as many invocations, and none is left out.
-        length = capacity * int(np.bincount(node.macro).max())
+        length = node.most_within(capacity)
         return SolutionTable(
             z=_padded(node.z[rows], length, 0.0),
             last_pass=_padded(node.last_pass[rows], length, 0.0),
@@ -533,7 +562,6 @@ def segment_inputs(
             table(leaf, *sizes)
             for leaf, sizes in zip((*clock.leaves, *clock.subcycles), sizes_of_tables, strict=True)
         ),
-        fires=_padded(clock.fires[first:last], capacity, False, bool),
         stops=_padded(stops, stop_size + 1, bounds[last]),
         stop_count=as_array(stops.size, np.int32),
         stop_sample=_padded(_slots(clock.stop_is_output[in_segment]), stop_size + 1, -1, np.int32),
@@ -545,6 +573,44 @@ def segment_inputs(
             else _padded(_slots(kept[first + 1 : last + 1]), capacity, -1, np.int32)
         ),
         solutions=tuple(map(solutions, clock.solutions)),
+    )
+
+
+def limited_inputs(
+    clock: RunClock,
+    first: int,
+    t: float,
+    until: float,
+    count: int,
+    *,
+    capacity: int,
+    forcing: tuple[Forcing, Forcing] = ((), ()),
+    kept: np.ndarray | None = None,
+) -> SegmentInputs:
+    """Return the inputs for at most `count` macro steps from number `first`, at `t`.
+
+    Limits choose the macro steps, and the call ends when they reach the stop `until`. `kept`
+    says of the end of each of the `count` whether the program is to store a checkpoint there.
+    """
+    if not 0 < count <= capacity:
+        raise ValueError(f"{count} macro steps from number {first}, at most {capacity}")
+    # A macro step passes no stop, so it needs one for each and one to look at.
+    most = min(capacity, clock.stops.size)
+    stops = clock.stops[np.searchsorted(clock.stops, t, side="right") :][:most]
+    as_array: Any = np.asarray
+    unused = np.zeros(0)
+    return SegmentInputs(
+        macro_count=as_array(count, np.int32),
+        macro_t0=as_array(unused),
+        macro_t1=as_array(unused),
+        tables=(),
+        stops=_padded(stops, most + 1, np.inf),
+        stop_count=as_array(stops.size, np.int32),
+        stop_sample=as_array(np.full(most + 1, -1, np.int32)),
+        forcing=ForcingEpochs(*forcing),
+        initial_floor=as_array(eps(np, clock.macro.bounds[0])),
+        until=as_array(until, np.float64),
+        checkpoint_slot=(None if kept is None else _padded(_slots(kept), capacity, -1, np.int32)),
     )
 
 
@@ -563,39 +629,26 @@ def _padded(rows: np.ndarray, length: int, value: float, dtype: Any = np.float64
 def fixed_step_rhs_calls(clock: RunClock, context: BuildContext, last: int, first: int = 0) -> int:
     """Return the right-hand-side calls that macro steps `first` to `last - 1` count.
 
-    The fixed-step leaves of the families in `COUNTED_BY_HOST` are counted, and no others.
-
-    The count is what a host runtime reports. A first stage that may reuse the previous
-    step's last evaluation is not counted (spec/methods.md §3.3), although the program
-    evaluates it again.
+    Only the leaves that `counted_by_host` names are counted.
     """
-    root = context.config.schedule
-    nodes = {node.id: node for node in walk(root) if isinstance(node, StepOptions)}
-    calls = 0
+    nodes = {n.id: n for n in walk(context.config.schedule) if isinstance(n, StepOptions)}
+    total = 0
     for leaf in clock.leaves:
         node = nodes[leaf.node]
-        tab = tableau(node.alg)
-        if node.is_adaptive or tab.family not in COUNTED_BY_HOST:
+        calls = FixedStepCalls.of(node, context)
+        if calls is None or not counted_by_host(node, context):
             continue
         _, steps = leaf.within(first, last)
         computed, h = leaf.computed[steps], leaf.h[steps]
-        total = (tab.stages - sum(tab.repeated_stages)) * np.count_nonzero(computed)
-        if tab.first_same_as_last:
-            if tab.A is None or tab.A[-1] != tab.b:
-                # The end of the step is no stage, so its evaluation is one more. A leaf
-                # that never takes a second step does without it.
-                if node is root or not _takes_one_step(node):
-                    total += np.count_nonzero(computed)
+        total += calls.each * int(np.count_nonzero(computed))
+        if calls.reuses:
             follows = np.ones(leaf.t.size, bool)
             follows[leaf.first_step[:-1][leaf.steps > 0]] = False
             reused = follows[steps][1:] & computed[1:] & computed[:-1]
-            if "leaf" in node.bind_dt.values():
+            if calls.same_size:
                 reused &= h[1:] == h[:-1]
-            if node.frozen:
-                reused[:] = False
-            total -= np.count_nonzero(reused)
-        calls += int(total)
-    return calls
+            total -= int(np.count_nonzero(reused))
+    return total
 
 
 def fixed_step_factorizations(
@@ -607,13 +660,13 @@ def fixed_step_factorizations(
     so this is the number of Jacobians too. An explicit method factors none, and the program
     counts those of the implicit methods.
     """
-    algs = {
-        node.id: node.alg
+    methods = {
+        node.id: tableau(node.alg).family
         for node in walk(context.config.schedule)
-        if isinstance(node, StepOptions) and not node.is_adaptive
+        if isinstance(node, StepOptions) and counted_by_host(node, context)
     }
     return sum(
         int(np.count_nonzero(leaf.computed[leaf.within(first, last)[1]]))
         for leaf in clock.leaves
-        if leaf.node in algs and tableau(algs[leaf.node]).family == "rosenbrock"
+        if methods.get(leaf.node) == "rosenbrock"
     )

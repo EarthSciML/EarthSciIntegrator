@@ -37,12 +37,21 @@ class ObservedLimit:
 
     observed: str
 
+    @property
+    def source(self) -> str:
+        """The name that a tape has for it, as for the other kinds of limits."""
+        return self.observed
+
 
 @dataclass(frozen=True)
 class MaximumLimit:
     """A constant largest step, written `{"max": ...}`."""
 
     seconds: float
+
+    @property
+    def source(self) -> str:
+        return "max"
 
 
 @dataclass(frozen=True)
@@ -52,6 +61,10 @@ class ExpressionLimit:
     name: str
     expression: Any
     """The esm expression, as parsed from JSON."""
+
+    @property
+    def source(self) -> str:
+        return self.name
 
 
 type StepLimit = ObservedLimit | MaximumLimit | ExpressionLimit
@@ -314,6 +327,16 @@ class StepOptions:
         """Whether the node chooses its step sizes from an error estimate."""
         return self.dt is None
 
+    @property
+    def takes_one_step(self) -> bool:
+        """Whether every invocation of the node is one step (§4.2)."""
+        return self.dt in ("step", "accumulated")
+
+    @property
+    def evaluated(self) -> tuple[str, ...]:
+        """Every operator it evaluates: those it advances and then its frozen ones."""
+        return (*self.operators, *(entry.operator for entry in self.frozen))
+
 
 @dataclass(frozen=True, kw_only=True)
 class LeafNode(StepOptions):
@@ -356,7 +379,9 @@ class SubcycleTolerance:
     locate: tuple[str, ...] = ()
     switching: tuple[str, ...] = ()
     """The located regime of each switching function, in the switching document's order."""
-    reuse_jacobian: bool = False
+    reuse_jacobian: bool | Literal["trial"] = False
+    """`True` allows a step to use the Jacobian of another from the same state and time, which
+    this runtime forms again. `"trial"` asks for that of the trial's start in all its steps."""
     error_outputs: bool = False
     uncontrolled: tuple[str, ...] = ()
 

@@ -589,7 +589,7 @@ class Invocation:
         cells = cell_numbers(operator, self.states) if by_cell else None
 
         def jacobian(z: jax.Array, p: jax.Array, values: _Values) -> Evaluation:
-            linear = formed.given(values) if freezes else formed
+            linear = formed.given({operator.name: values}) if freezes else formed
             return in_f64(linear.jacobian(place(z), p, t, forcing))
 
         return replace(

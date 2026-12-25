@@ -36,7 +36,7 @@ def adjoint_method(
     Raises `UnsupportedError` for a method whose adjoint is not implemented, and for an operator
     that lacks a product the adjoint needs.
     """
-    method = step_method(node, context, positions, tolerances_of(node, positions, context))
+    method = step_method(node, context, positions, tolerances_of(node.control, positions, context))
     everything = (True,) * len(node.operators)
     none = (False,) * len(node.operators)
     match method:

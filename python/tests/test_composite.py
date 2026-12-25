@@ -17,13 +17,14 @@ from earthsci_integrator.program import composite
 from earthsci_integrator.program.carry import initial_carry, make_interval
 from earthsci_integrator.program.status import ReturnCode
 from earthsci_integrator.schedule import (
-    EveryNode,
+    CoupledNode,
     IncrementBinding,
     MapNode,
-    MaximumLimit,
+    Newton,
+    NonlinearMethod,
     SequenceNode,
+    SolveNode,
     StrangNode,
-    SubcycleNode,
 )
 from earthsci_integrator.tableau import tableau
 from exact_operators import cell_problem, small_problem
@@ -300,13 +301,16 @@ def test_compile_size_decides_how_often_a_strang_node_traces_a_child(monkeypatch
 @pytest.mark.parametrize(
     ("node", "construct"),
     [
+        (CoupledNode(id="node", operators=("quadratic",), alg="Rodas4"), "coupled"),
         (
-            SubcycleNode(
-                id="node", child=leaf("x", "quadratic", dt=None), limits=(MaximumLimit(0.1),)
+            SolveNode(
+                id="node",
+                operator="quadratic",
+                unknowns=("x",),
+                method=NonlinearMethod(iteration=Newton(inexact=True)),
             ),
-            "subcycle",
+            "newton.inexact",
         ),
-        (EveryNode(id="node", child=leaf("x", "quadratic"), period=2.0), "every"),
     ],
 )
 def test_a_node_that_is_not_implemented_is_named(node, construct):

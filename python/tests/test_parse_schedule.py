@@ -852,10 +852,19 @@ ROSENBROCK = {"leaf": "a", "alg": "Rodas4", "dt": 1}
 
 NOT_IMPLEMENTED = [
     ("the coupled node", CoupledNode(id="n", operators=("a",), alg="Rodas4")),
-    ("a subcycle with limits", parse_node({"subcycle": LEAF, "limits": [{"max": 1}]})),
-    ("a subcycle with tolerance", parse_node({"subcycle": LEAF, "tolerance": {}})),
+    (
+        "a subcycle with tolerance.locate",
+        parse_node({"subcycle": LEAF, "tolerance": {"hold": ["m.q"], "locate": ["m.q"]}}),
+    ),
+    (
+        "a subcycle with tolerance.reuse_jacobian 'trial'",
+        parse_node({"subcycle": LEAF, "tolerance": {"reuse_jacobian": "trial"}}),
+    ),
     ("a subcycle with group", replace(parse_node({"subcycle": LEAF, "n": 2}), group=("i",))),
-    ("the every node", EveryNode(id="n", child=parse_node(LEAF), period=1.0)),
+    (
+        "an every node with hold 'tendency'",
+        EveryNode(id="n", child=parse_node(LEAF), period=1.0, hold="tendency"),
+    ),
     (
         "linsolve 'gmres' of a solve node",
         method_of({"newton": {}, "linsolve": {"gmres": {"rtol": 1e-6}}}),
@@ -869,15 +878,9 @@ NOT_IMPLEMENTED = [
         "dt_scope 'cell' of a leaf that chooses its own steps",
         parse_node({"leaf": "a", "alg": "Tsit5", "control": {"dt_scope": "cell"}}),
     ),
-    ("the leaf option frozen", parse_node({**LEAF, "frozen": ["b"]})),
-    ("the leaf option freeze", parse_node({**LEAF, "freeze": ["o"]})),
     (
         "domain.check_stages of a method that is not a Rosenbrock method",
         parse_node({**LEAF, "domain": {"nonnegative": "all", "check_stages": True}}),
-    ),
-    (
-        "clipping to the domain at a fixed step",
-        parse_node({**LEAF, "domain": {"nonnegative": "all", "on_violation": "clip"}}),
     ),
 ]
 
@@ -928,7 +931,6 @@ def test_the_increment_of_an_array_is_not_supported():
 @pytest.mark.parametrize(
     ("construct", "settings"),
     [
-        ("step.limits", {"step": MacroStep(limits=(MaximumLimit(1.0),))}),
         ("restart files", {"restart": Restart(path="r")}),
         ("output streams", {"output": STREAMED}),
     ],
