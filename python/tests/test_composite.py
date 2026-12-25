@@ -25,7 +25,6 @@ from earthsci_integrator.schedule import (
     NonlinearMethod,
     SequenceNode,
     SolveNode,
-    SplitExplicitNode,
     StrangNode,
     SubcycleNode,
 )
@@ -317,7 +316,6 @@ def test_compile_size_decides_how_often_a_strang_node_traces_a_child(monkeypatch
             ),
             "solve",
         ),
-        (SplitExplicitNode(id="node", slow=(), fast=(), substeps=2), "split_explicit"),
     ],
 )
 def test_a_node_that_is_not_implemented_is_named(node, construct):

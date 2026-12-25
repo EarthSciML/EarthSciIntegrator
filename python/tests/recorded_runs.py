@@ -8,6 +8,7 @@ from earthsci_integrator.problem import Problem, StateLayout
 from earthsci_integrator.schedule import (
     Control,
     Domain,
+    FrozenOperator,
     ImexPartition,
     LinsolveSpec,
     MacroStep,
@@ -19,6 +20,7 @@ from earthsci_integrator.schedule import (
 from exact_operators import cell_problem, small_problem
 from hand_built import Formula, leaf, with_operators
 from plain_run import spec_of
+from test_split_explicit import BOTH_SIZES, LINEARIZED, fluid, split
 
 CELLS = 5
 TIGHT = Control(reltol=1e-6, abstol=1e-8)
@@ -118,6 +120,16 @@ def _alone(operator, problem, **options):
     return problem, node, None, (0.35, 0.9)
 
 
+def _split_run(**options):
+    """A `split_explicit` node that holds a tendency over some macro steps, next to a leaf."""
+    frozen = (FrozenOperator("cooling", 0.3, 0.05), FrozenOperator("kick"))
+    node = split(frozen=frozen, bind_dt=BOTH_SIZES, **options)
+    warm = leaf("warm", "heating", alg="BS3", dt=None, control=TIGHT)
+    # Slower sound and smaller waves than the fluid's own, which grow without bound by t = 1.
+    calm = fluid(u0=0.25 * fluid().u0, p=np.array([2.0, 0.4, 0.05, 0.07]))
+    return calm, sequence(node, warm), 0.1, (0.5,)
+
+
 RUNS = {
     "explicit, fixed": lambda: (cell_problem(CELLS), sequence(transport(dt=0.03)), 0.1, ()),
     "explicit, chosen": lambda: (
@@ -167,6 +179,8 @@ RUNS = {
         0.25,
         (),
     ),
+    "split_explicit, converged": lambda: _split_run(),
+    "split_explicit, linearized": lambda: _split_run(fast_alg=LINEARIZED),
     "alone": lambda: _alone("quadratic", small_problem(), alg="Tsit5"),
     "alone, clips": lambda: _alone("drain", draining_problem(), alg="Heun", domain=CLIPS),
     **{
@@ -208,3 +222,6 @@ def assert_same_checkpoints(made, expected):
         assert repr(a.leaves) == repr(b.leaves)
         for name in ("u", "p", "fired", "integrals"):
             np.testing.assert_array_equal(getattr(a, name), getattr(b, name))
+        assert len(a.held) == len(b.held)
+        for x, y in zip(a.held, b.held, strict=True):
+            np.testing.assert_array_equal(x, y)

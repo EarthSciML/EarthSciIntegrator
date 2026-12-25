@@ -17,6 +17,7 @@ from ..schedule import (
     ScheduleNode,
     SequenceNode,
     SolveNode,
+    SplitExplicitNode,
     StepOptions,
     StrangNode,
     SubcycleNode,
@@ -212,7 +213,7 @@ def _has_large_operator(
     problem, u, p, t = context.problem, carry.u, carry.p, carry.clock.t
     for node in chain.from_iterable(map(walk, subtrees)):
         sizes: Iterable[int] = ()
-        if isinstance(node, StepOptions):
+        if isinstance(node, StepOptions | SplitExplicitNode):
             sizes = (
                 _operations(problem.operators[name].rhs, u, p, t, forcing)
                 for name in node.operators

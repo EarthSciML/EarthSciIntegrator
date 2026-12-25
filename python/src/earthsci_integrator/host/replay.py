@@ -190,7 +190,9 @@ def recorded_clock(clock: RunClock, context: BuildContext, tape: Tape) -> RunClo
         for node in walk(context.config.schedule)
         if isinstance(node, StepOptions)
     }
-    return replace(clock, leaves=tuple(leaves[node_id] for node_id in context.leaf_numbers))
+    # In the order of the replay's tables. A split_explicit node is counted, but has none.
+    numbered = (node_id for node_id in context.leaf_numbers if node_id in leaves)
+    return replace(clock, leaves=tuple(leaves[node_id] for node_id in numbered))
 
 
 def _check_counts(record: LeafRecord) -> None:

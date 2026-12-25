@@ -66,6 +66,21 @@ def test_every_span_is_the_run_again(name, replayed):
         assert_is_part_of(rest, whole, middle, count - middle)
 
 
+def test_a_checkpoint_holds_the_held_tendencies():
+    """A `split_explicit` node goes on with the tendency it held when the checkpoint was made."""
+    spec = recorded_spec("split_explicit, linearized")
+    whole = run(spec)
+    held = [checkpoint.held[0] for checkpoint in whole.checkpoints]
+    assert np.isnan(held[0]).all()
+    # It is evaluated in the first macro step and in those that contain 0.05, 0.35 and 0.65.
+    changes = [k for k in range(10) if not np.array_equal(held[k], held[k + 1], equal_nan=True)]
+    assert changes == [0, 3, 6, 9]
+    start, spans = whole.checkpoints[2], Spans(spec)
+    np.testing.assert_array_equal(spans.run(start, 1).checkpoints[-1].u, whole.checkpoints[3].u)
+    lost = replace(start, held=(np.full_like(start.held[0], np.nan),))
+    assert not np.array_equal(spans.run(lost, 1).checkpoints[-1].u, whole.checkpoints[3].u)
+
+
 def test_the_spans_of_a_run_share_one_program():
     spec = recorded_spec("strang, subcycle and map")
     whole = run(spec)

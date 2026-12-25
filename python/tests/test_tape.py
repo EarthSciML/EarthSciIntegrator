@@ -150,6 +150,12 @@ def test_the_tape_of_fixed_steps(name):
         assert len(set(decided)) > 1 and all(len(mask) == CELLS for mask in decided)
 
 
+def test_a_split_explicit_node_has_no_record():
+    """Its steps follow from the schedule, and spec/tape.md lists nothing for it."""
+    records = run(recorded_spec("split_explicit, converged")).tape.records
+    assert [r.path for r in records] == [path for k in range(10) for path in (f"{k}/warm", str(k))]
+
+
 def test_a_run_without_a_history_has_no_tape():
     assert run(recorded_spec("explicit, fixed", history=False)).tape is None
 

@@ -68,6 +68,8 @@ class Equations:
     forcing: Forcing
     integrand: Callable[[jax.Array], jax.Array] | None = None
     """From the leaf's states to the functional that is integrated along with them."""
+    added: jax.Array | None = None
+    """A constant tendency of the leaf's states, added to that of the operators."""
 
     def place(self, u: jax.Array) -> jax.Array:
         """Return the model state with the leaf's states `u` in it."""
@@ -87,7 +89,8 @@ class Equations:
 
         def rhs(u: jax.Array, t: jax.Array) -> Evaluation:
             model = self.place(u)
-            value, fault = jnp.zeros_like(u), no_document_fault()
+            value = jnp.zeros_like(u) if self.added is None else self.added
+            fault = no_document_fault()
             for operator, part in zip(self.operators, self.parts, strict=True):
                 evaluation = call_operator(operator.rhs, model, p, t, self.forcing)
                 value = value.at[part].add(evaluation.value)
@@ -376,7 +379,7 @@ class SdirkMethod:
             u,
             t,
             h,
-            _newton(self.tolerances, adaptive=settings.estimates),
+            newton_options(self.tolerances, adaptive=settings.estimates),
             want_error=settings.estimates,
             previous=carried,
         )
@@ -423,7 +426,7 @@ class OneStageMethod:
         if self.implicit is not None and not all(self.implicit):
             explicit = equations.only([not chosen for chosen in self.implicit]).rhs(h)
             implicit = equations.only(self.implicit).rhs(h)
-        newton = _newton(self.tolerances, adaptive=False)
+        newton = newton_options(self.tolerances, adaptive=False)
         linear = None
         if self.linearization is not None:
             linear = self.linearization.at_step(
@@ -466,7 +469,7 @@ def _one_stage_method(
     )
 
 
-def _newton(tolerances: Tolerances, adaptive: bool) -> NewtonOptions:
+def newton_options(tolerances: Tolerances, adaptive: bool) -> NewtonOptions:
     """Return the options of a leaf's Newton iterations, which use its error norm."""
     return NewtonOptions(
         lambda increment, u, stage: error_norm(increment, u, stage, tolerances), adaptive
