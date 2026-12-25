@@ -56,7 +56,15 @@ fn grouped<T: Scalar>(
     plan(&path, &Options::default(), &AstDiffBands)
         .and_then(|p| p.write(&out))
         .unwrap();
-    let lp = load_plan::<T>(&out).unwrap();
+    // D307 reserves Float32 plan execution for tests of solver internals.
+    let load = load_plan::<T>;
+    #[cfg(feature = "field-work-test")]
+    let load: fn(&Path) -> _ = if std::any::TypeId::of::<T>() == std::any::TypeId::of::<f32>() {
+        |dir| earthsci_integrator::planned::load_field_work_plan::<T>(dir, &Default::default())
+    } else {
+        load
+    };
+    let lp = load(&out).unwrap();
     RunSpec::<T>::with_problem(lp.problem, &lp.run_config, lp.tspan, None).unwrap()
 }
 
@@ -228,6 +236,7 @@ fn a_groups_solve_copies_nothing_the_length_of_the_domain() {
     };
     let bin_case = ("box_relax_group", "grouped");
     let bins = grouped::<f64>("bins", bin_case, with_bins, bin_method);
+    #[cfg(feature = "field-work-test")]
     let bins_f32 = grouped::<f32>("bins_f32", bin_case, with_bins, bin_method);
     let stiff = grouped::<f64>(
         "stiff",
@@ -270,6 +279,7 @@ fn a_groups_solve_copies_nothing_the_length_of_the_domain() {
     agrees_with_whole_domain_solves(&recovering, &[ladder, &[], ladder]);
     agrees_with_whole_domain_solves(&bins, &[&[], &[]]);
 
+    #[cfg(feature = "field-work-test")]
     agrees_with_whole_domain_solves(&bins_f32, &[&[], &[]]);
     agrees_with_whole_domain_solves(&stiff, &[&["underrelax_frozen"][..]; 4]);
 
@@ -305,6 +315,7 @@ fn a_groups_solve_copies_nothing_the_length_of_the_domain() {
             spec.forward(&spec.u0(), &spec.problem.p).unwrap();
         });
     }
+    #[cfg(feature = "field-work-test")]
     check("bins_f32", &|| {
         bins_f32
             .forward(&bins_f32.u0(), &bins_f32.problem.p)

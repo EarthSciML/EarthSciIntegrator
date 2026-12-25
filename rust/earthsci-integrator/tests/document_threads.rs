@@ -216,15 +216,9 @@ fn located_switching_documents_share_the_run_budget() {
         println!("threads {threads}: {n} document programs, {made} with workspaces on the budget");
         // The right-hand-side, Jacobian, held and switching documents.
         assert_eq!(n, pj["derived"].as_object().unwrap().len());
-        // On more than one thread the subcycle's groups run on the executor
-        // threads (D208) and evaluate at their cells, serially: no
-        // whole-domain evaluation makes a workspace on the budget during the
-        // run (the ones at load were made before the run set it).
-        if threads == 1 {
-            assert!(made > 0, "no whole-domain evaluation");
-        } else {
-            assert_eq!(made, 0, "a group evaluated a whole-domain workspace");
-        }
+        // The subcycle's groups evaluate at their cells, serially: the run
+        // makes no whole-domain workspace, and loading keeps none.
+        assert_eq!(made, 0, "a group evaluated a whole-domain workspace");
         outs.push(bits(&run.outputs.last().unwrap().1));
     }
     assert!(outs[0] == outs[1], "the run at two threads differs");
