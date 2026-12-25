@@ -17,14 +17,17 @@ from earthsci_integrator import ConfigError, UnsupportedError, load_plan
 from earthsci_integrator.kernels.linear import DIRECT_SOLVERS
 from earthsci_integrator.parse_schedule import require_supported
 from earthsci_integrator.plan import load_plan_files
+from earthsci_integrator.program.linearization import SOLVE_LINSOLVES
 from earthsci_integrator.schedule import (
     Control,
     CoupledNode,
     ImexPartition,
     LeafNode,
     MapNode,
+    Newton,
     PrecisionRoles,
     SequenceNode,
+    SolveNode,
     StepOptions,
     StrangNode,
     SubcycleNode,
@@ -130,6 +133,10 @@ def test_what_can_run_and_what_stops_the_rest(directory):
                 return True
             case SubcycleNode():
                 return node.n is not None and not node.group and node.tolerance is None
+            case SolveNode():
+                iteration, linsolve = node.method.iteration, node.method.linsolve
+                exact = not (isinstance(iteration, Newton) and iteration.inexact)
+                return exact and (linsolve is None or linsolve.kind in SOLVE_LINSOLVES)
             case _:
                 return False
 

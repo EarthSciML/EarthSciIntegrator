@@ -1,5 +1,6 @@
 """The problem that a plan describes: its states, parameters, data and operators."""
 
+import json
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import replace
 from functools import cache
@@ -16,13 +17,14 @@ from ..schedule import (
     MapNode,
     ScheduleNode,
     SequenceNode,
+    SolveNode,
     SplitExplicitNode,
     StepOptions,
     walk,
 )
-from .documents import BoundDocument, CompiledDocument, compile_document
-from .interface import DocumentFault, Forcing, HandedObserveds, KeptObserveds
-from .planned import PlannedMap, PlannedOperator, Sampler
+from .documents import BoundDocument, CompiledDocument, compile_document, is_local_to
+from .interface import AlgebraicEquations, DocumentFault, Forcing, HandedObserveds, KeptObserveds
+from .planned import PlannedMap, PlannedObserveds, PlannedOperator, Sampler
 
 if TYPE_CHECKING:
     from ..plan import PlanFiles
@@ -32,23 +34,24 @@ _KEPT_DOCUMENT = "derived/kept.esm"
 _VALUES = "FrozenEval"
 """The component of a document whose states' derivatives are the values of observeds."""
 
-_OBSERVEDS = ("held", "lagged", "carried", "averaged", "step_start")
+_HELD = ("held", "lagged", "carried", "averaged", "step_start")
+"""Keys of an operator's entry that list the observeds that are held during a step."""
+
+_OBSERVEDS = (*_HELD, "invariant")
 """Keys of an operator's entry that list the observeds its documents take as states."""
 
 
 def scheduled_operators(files: "PlanFiles") -> tuple[str, ...]:
-    """Return the operators the schedule names, in tree order.
+    """Return the term and the algebraic operators the schedule names, in tree order.
 
     Raises `UnsupportedError` for one that this runtime cannot build.
     """
     names: dict[str, None] = {}
     for name, node in _uses(files.config.schedule):
         entry = files.raw["operators"][name]
-        if entry["kind"] != "rhs":
+        if entry["kind"] != ("algebraic" if isinstance(node, SolveNode) else "rhs"):
             raise UnsupportedError(f"operator {name!r} of kind {entry['kind']!r}", node.id)
-        if entry.get("invariant"):
-            raise UnsupportedError(f"observeds that a solve holds constant ({name!r})", node.id)
-        if not isinstance(node, SplitExplicitNode) and any(entry.get(key) for key in _OBSERVEDS):
+        if not isinstance(node, SplitExplicitNode) and any(entry.get(key) for key in _HELD):
             raise UnsupportedError(f"observeds held during a step (operator {name!r})", node.id)
         names[name] = None
     if not names:
@@ -56,10 +59,14 @@ def scheduled_operators(files: "PlanFiles") -> tuple[str, ...]:
     return tuple(names)
 
 
-def _uses(root: ScheduleNode) -> Iterator[tuple[str, StepOptions | SplitExplicitNode]]:
-    """Yield each term operator a node names, with the node."""
+def _uses(
+    root: ScheduleNode,
+) -> Iterator[tuple[str, StepOptions | SplitExplicitNode | SolveNode]]:
+    """Yield each term or algebraic operator a node names, with the node."""
     for node in walk(root):
-        if isinstance(node, StepOptions | SplitExplicitNode):
+        if isinstance(node, SolveNode):
+            yield node.operator, node
+        elif isinstance(node, StepOptions | SplitExplicitNode):
             for name in node.operators:
                 yield name, node
 
@@ -100,7 +107,11 @@ def plan_problem(files: "PlanFiles", data: Mapping[str, np.ndarray]) -> Problem:
             raise ConfigError(f"the plan has no document {path}")
         return compile_document(path, files.documents[path].content, files.tspan, data)
 
-    right_hand_sides = {name: compiled(_path(files, name, "rhs")) for name in names}
+    kinds = {
+        name: "residual" if files.raw["operators"][name]["kind"] == "algebraic" else "rhs"
+        for name in names
+    }
+    right_hand_sides = {name: compiled(_path(files, name, kind)) for name, kind in kinds.items()}
     maps = {name: compiled(_path(files, name, "map")) for name in map_names}
     kept_document = compiled(_KEPT_DOCUMENT) if kept_names else None
     handed_documents = [compiled(entry["document"]) for entry in handing]
@@ -150,11 +161,20 @@ def plan_problem(files: "PlanFiles", data: Mapping[str, np.ndarray]) -> Problem:
         )
         return in_use[number]
 
-    def sampler(path: str, listed: Sequence[str], observeds: Sequence[str] = ()) -> Sampler:
-        """Return what computes the observeds that a document lists, in the plan's order."""
+    def sampler(
+        path: str, listed: Sequence[str], observeds: Sequence[str] = (), *, rates: bool = False
+    ) -> Sampler:
+        """Return what computes the observeds that a document lists, in the plan's order.
+
+        With `rates` its document computes the derivatives of the model's states too.
+        """
         outputs = {name: f"{_VALUES}.frozen_{number}" for number, name in enumerate(listed, 1)}
-        document = bound(path, observeds, _VALUES)
-        if document.blocks.keys() != set(outputs.values()):
+        if rates:
+            document = bound(path, (*observeds, *outputs.values()))
+        else:
+            document = bound(path, observeds, _VALUES)
+        made = {name for name in document.blocks if name.startswith(f"{_VALUES}.")}
+        if made != set(outputs.values()):
             raise ConfigError(
                 f"{path} computes {sorted(document.blocks)}, not one value for each of "
                 f"{list(listed)}"
@@ -202,12 +222,59 @@ def plan_problem(files: "PlanFiles", data: Mapping[str, np.ndarray]) -> Problem:
             model=layout,
             advanced_with=advanced_with,
             right_hand_side=bound(
-                _path(files, name, "rhs"), _observeds(files.raw["operators"][name])
+                _path(files, name, kinds[name]), _observeds(files.raw["operators"][name])
             ),
             jacobian=jacobian,
             own_columns_only=own_columns_only,
             time_derivative=time_derivative,
             samplers=tuple(samplers(name)),
+        )
+
+    def frozen_operator(name: str, observeds: Sequence[str]) -> PlannedOperator | None:
+        """Return the residual whose Jacobian holds the observeds that a method freezes."""
+        path = _find(files, name, "frozen_jacobian")
+        if path is None:
+            return None
+        whole = operators[name]
+        own_names = {each: f"{_VALUES}.frozen_{i}" for i, each in enumerate(observeds, 1)}
+        structure = {**whole.structure, "bands": whole.entry["frozen_bands"]}
+        return replace(
+            whole,
+            entry={**whole.entry, "structure": structure},
+            jacobian=bound(path, tuple(own_names.values()), "JacobianEval"),
+            own_columns_only=False,
+            own_names=own_names,
+        )
+
+    def algebraic_equations(name: str) -> AlgebraicEquations:
+        entry, residual = files.raw["operators"][name], operators[name].right_hand_side
+        observeds = invariant = None
+        if listed := entry.get("frozen", ()):
+            both = bool(entry.get("frozen_gives_residual"))
+            path = _path(files, name, "frozen_residual")
+            observeds = PlannedObserveds(
+                sampler=sampler(path, listed, _observeds(entry), rates=both),
+                frozen=frozen_operator(name, listed),
+                unknowns=tuple(state.name for state in operators[name].written) if both else (),
+            )
+        if held := entry.get("invariant", ()):
+            invariant = sampler(_path(files, name, "invariant"), held)
+        limits = {
+            state: (pair.get("lb"), pair.get("ub"))
+            for state, pair in entry.get("bounds", {}).items()
+        }
+        named = {source for pair in limits.values() for source in pair}
+        for node in walk(files.config.schedule):
+            if isinstance(node, SolveNode) and node.operator == name:
+                named.update(node.method.scale.values())
+        arrays = {source for source in named if isinstance(source, str)}
+        arrays -= {*parameters, *listed}
+        return AlgebraicEquations(
+            bounds=limits,
+            arrays={each: _array_parameter(files, residual.path, each) for each in sorted(arrays)},
+            observeds=observeds,
+            is_local_to=lambda sets: is_local_to(residual.program, sets),
+            invariant=invariant,
         )
 
     def planned_map(name: str) -> PlannedMap:
@@ -255,6 +322,7 @@ def plan_problem(files: "PlanFiles", data: Mapping[str, np.ndarray]) -> Problem:
         )
 
     operators = {name: operator(name) for name in names}
+    algebraic = {name: algebraic_equations(name) for name in names if kinds[name] == "residual"}
     planned_maps = {name: planned_map(name) for name in map_names}
     handed = tuple(map(handed_on, handing, handed_documents))
     _refuse_bindings(files.config.schedule, fixed)
@@ -270,6 +338,7 @@ def plan_problem(files: "PlanFiles", data: Mapping[str, np.ndarray]) -> Problem:
         p=np.array(list(parameters.values()), dtype=np.float64),
         tspan=files.tspan,
         operators=operators,
+        algebraic=algebraic,
         maps=planned_maps,
         documents=paths,
         fixed_parameters=fixed,
@@ -291,6 +360,16 @@ def _model_shapes(
     """Return the shapes of the model's states in an operator's right-hand-side document."""
     observeds = _observeds(files.raw["operators"][operator])
     return {name: document.shapes[name] for name in sorted(document.shapes.keys() - set(observeds))}
+
+
+def _array_parameter(files: "PlanFiles", path: str, name: str) -> np.ndarray:
+    """Return the elements of an array parameter that a document declares, column-major."""
+    component, _, own = name.rpartition(".")
+    models = json.loads(files.documents[path].content)["models"]
+    variable = models.get(component, {}).get("variables", {}).get(own)
+    if variable is None or variable["type"] != "parameter" or variable.get("default") is None:
+        raise ConfigError(f"{path} gives {name!r} no value, which a bound or a scale names")
+    return np.ravel(np.asarray(variable["default"], dtype=np.float64), order="F")
 
 
 def _find(files: "PlanFiles", operator: str, kind: str) -> str | None:
@@ -388,6 +467,8 @@ def _advanced_with(operator: str, files: "PlanFiles") -> frozenset[str]:
         if isinstance(node, StepOptions) and node.linsolve is not None:
             if operator in node.operators:
                 together.update(node.operators)
+        elif isinstance(node, SolveNode) and node.method.linsolve is not None:
+            together.update({operator} & {node.operator})
         elif isinstance(node, SplitExplicitNode):
             after = node.roles["implicit_after"]
             fast = node.fast if node.fast_alg.vertical == "implicit" else ()
