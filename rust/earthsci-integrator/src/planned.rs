@@ -5757,6 +5757,45 @@ impl<'a> LiftedFiles<'a> {
     }
 }
 
+/// The top-level entries of a plan this runtime knows (spec/plan.md §3), in
+/// code-point order. A plan with another one is refused (D305): what the
+/// entry asks for would otherwise be left out without a word.
+pub const PLAN_ENTRIES: [&str; 18] = [
+    "backend",
+    "checkpoint_schedule",
+    "derived",
+    "esm_integrator",
+    "forcing",
+    "handed",
+    "inputs",
+    "kept",
+    "lifts",
+    "operators",
+    "output",
+    "partition",
+    "precision",
+    "restart",
+    "schedule",
+    "step",
+    "time",
+    "validation",
+];
+
+/// Refuses a plan with a top-level entry this runtime does not know, naming
+/// the first in code-point order.
+fn check_plan_entries(entries: &serde_json::Map<String, Value>) -> Result<(), Error> {
+    let unknown = entries
+        .keys()
+        .filter(|k| !PLAN_ENTRIES.contains(&k.as_str()))
+        .min();
+    match unknown {
+        Some(k) => Err(Error::Config(format!(
+            "plan_entry_unknown: plan.json has the top-level entry `{k}`, which this runtime does not know"
+        ))),
+        None => Ok(()),
+    }
+}
+
 /// Loads a plan; with `cell`, the one cell of a lifted plan, holding the
 /// array parameters named in the parameter vector.
 fn load_plan_from<T: Scalar>(
@@ -5767,6 +5806,9 @@ fn load_plan_from<T: Scalar>(
     let cfg = |m: String| Error::Config(m);
     let text = src.read("plan.json").map_err(cfg)?;
     let plan: Value = serde_json::from_str(&text).map_err(|e| cfg(format!("plan.json: {e}")))?;
+    let Some(entries) = plan.as_object() else {
+        return Err(cfg("plan.json is not a JSON object".into()));
+    };
     let version = plan["esm_integrator"].as_str();
     if cell.is_none() && (version == Some(LIFTS_VERSION) || plan.get("lifts").is_some()) {
         return Err(cfg(
@@ -5780,6 +5822,7 @@ fn load_plan_from<T: Scalar>(
             plan["esm_integrator"]
         )));
     }
+    check_plan_entries(entries)?;
     let tspan = match (plan["time"]["start"].as_f64(), plan["time"]["end"].as_f64()) {
         (Some(a), Some(b)) => (a, b),
         _ => return Err(cfg("plan.json: no time interval".into())),
