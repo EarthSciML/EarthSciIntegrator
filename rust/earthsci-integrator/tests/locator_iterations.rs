@@ -70,9 +70,11 @@ fn counted(test: &str, rc: Value, model: &Value) -> (ForwardRun<f64>, RunSpec<f6
     (out, spec, l1 - l0, i1 - i0)
 }
 
+/// Within the margin past a switch (D303): 1e-8 of a trial of at most 1,
+/// times the slope's change, 3.
 fn check_x(out: &ForwardRun<f64>, spec: &RunSpec<f64>) {
     for (x, exact) in last(out, spec, "Box.x").into_iter().zip([5.0, 7.0]) {
-        assert!((x - exact).abs() <= 1e-9, "x {x} vs {exact}");
+        assert!((x - exact).abs() <= 3e-8, "x {x} vs {exact}");
     }
 }
 
