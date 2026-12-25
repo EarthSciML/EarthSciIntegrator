@@ -508,6 +508,39 @@ def test_a_solve_that_reads_data(method, tmp_path):
     np.testing.assert_allclose(again.states, result.states, rtol=1e-13)
 
 
+def test_a_bound_that_is_data_itself(tmp_path):
+    """The plan's documents have a default for the parameter, which must not pass for its value."""
+    document = {**model(), "esm": "2.1.0"}
+    whole = document["models"]["M"]
+    unknown = op("index", "z", "i")
+    whole["variables"]["z"] = {"type": "unknown", "shape": ["x"], "default": 0.0, "ub": "G"}
+    cells = {"output_idx": ["i"], "ranges": {"i": [1, CELLS]}}
+    whole["equations"].append({"lhs": op("faq", **cells, expr=op("-", unknown, 1.0)), "rhs": 0.0})
+    write_files(tmp_path)
+    (tmp_path / "model.esm").write_text(json.dumps(document))
+    method = {"newton": {}, "converged": {"residual": 1e-12}, "maxiter": 9}
+    config = {
+        "esm_integrator": "0.1.0",
+        "model": str(tmp_path / "model.esm"),
+        "operators": {
+            "decay": {"select": {"locality": "pointwise"}},
+            "balance": {"select": {"terms": ["M.residual[1]"]}},
+        },
+        "schedule": {
+            "sequence": [
+                {"leaf": "decay", "alg": "SSPRK33", "dt": "step"},
+                {"id": "balance", "solve": "balance", "unknowns": ["M.z"], "method": method},
+            ]
+        },
+        "step": {"dt": HOUR, "hit": ["forcing_refresh"]},
+        "time": {"start": 0.0, "end": 3 * HOUR},
+    }
+    plan = plan_of(tmp_path, config)
+    with pytest.raises(UnsupportedError, match=r"a bound or a scale that is .*M\.G") as error:
+        load_plan(plan, data=DataOptions(model=tmp_path / "model.esm"))
+    assert error.value.node == "balance"
+
+
 @pytest.mark.parametrize("nodes", ["leaf", "every"])
 def test_a_step_limit_that_reads_data(nodes, tmp_path):
     """Only the limit reads the gain, whose changes are stops all the same. Each macro step has
