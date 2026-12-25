@@ -320,6 +320,12 @@ class StepOptions:
         return self.dt is None
 
     @property
+    def locates_surfaces(self) -> bool:
+        """Whether it steps to the switching surfaces of its operators rather than across them
+        (spec/methods.md §16.3)."""
+        return self.is_adaptive and self.control.dt_scope == "global"
+
+    @property
     def takes_one_step(self) -> bool:
         """Whether every invocation of the node is one step (§4.2)."""
         return self.dt in ("step", "accumulated")
@@ -343,6 +349,10 @@ class CoupledNode(StepOptions):
 
     initialize: NonlinearMethod | None = None
     """`None` when the node has no algebraic operator."""
+
+    @property
+    def locates_surfaces(self) -> bool:
+        return self.initialize is None and super().locates_surfaces
 
 
 @dataclass(frozen=True, kw_only=True)

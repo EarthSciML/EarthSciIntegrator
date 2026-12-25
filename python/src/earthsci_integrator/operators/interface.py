@@ -421,6 +421,38 @@ class StructuredOperator(Operator, Protocol):
         states that are not in the layout."""
 
 
+@dataclass(frozen=True, eq=False)
+class Surfaces:
+    """The switching surfaces of an operator (spec/methods.md §16).
+
+    On each a switching function is 0, the difference of what a comparison compares.
+    """
+
+    slots: np.ndarray
+    """int64: the number of each among those of the whole problem, ascending."""
+    zero_side: np.ndarray
+    """int8: the side its comparison takes where its function is 0: -1 or 1, as where the
+    function is negative or positive."""
+    state_free: np.ndarray
+    """bool: whether its function depends on the time and the parameters alone."""
+
+
+class SwitchingOperator(Operator, Protocol):
+    """An operator whose right-hand side is discontinuous across surfaces.
+
+    Its calls also take the parameters followed by a shift for each surface of the problem. A
+    shift of infinity holds the comparison on the side where its function is negative, and one of
+    minus infinity on the other, at every state. Without shifts it evaluates what is written.
+    """
+
+    @property
+    def surfaces(self) -> Surfaces | None:
+        """Its surfaces, or `None` if it has none that a leaf can locate."""
+
+    def switching(self, u: jax.Array, p: jax.Array, t: jax.Array, forcing: Forcing) -> Evaluation:
+        """Return the switching function of each of its surfaces."""
+
+
 class Samples(NamedTuple):
     """The values of some observeds, by name."""
 
