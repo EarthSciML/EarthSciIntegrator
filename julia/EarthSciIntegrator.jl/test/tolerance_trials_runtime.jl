@@ -1033,3 +1033,23 @@ end
     @test abs(r - 0.05) < 1.0e-12
     @test located == 1
 end
+
+@testset "located regimes are compared without boxing" begin
+    TR = EarthSciIntegrator
+    loc = TR.GroupLocate(nothing, ["M.a", "M.b"], Int[])
+    values(n) = Any[fill(1.0, n), fill(NaN, n)]
+    a, b = values(4), values(4)
+    @test TR.locate_changed(loc, Any[nothing, nothing], a, b) == [false, false]
+    b[1][3], b[2][2] = 2.0, 0.0
+    @test TR.locate_changed(loc, Any[nothing, nothing], a, b) == [true, true]
+    # Only the elements a mask holds count.
+    @test TR.locate_changed(loc, Any[[true, true, false, true], BitVector([0, 1, 0, 0])], a, b) == [false, true]
+    # The comparison is of bits: a signed zero is a change.
+    @test TR.locate_changed(loc, Any[nothing, nothing], Any[[0.0], [0.0]], Any[[-0.0], [0.0]]) == [true, false]
+    function bytes(n)
+        masks, x, y = Any[fill(true, n), nothing], values(n), values(n)
+        TR.locate_changed(loc, masks, x, y)
+        return @allocated TR.locate_changed(loc, masks, x, y)
+    end
+    @test bytes(4000) == bytes(40)
+end

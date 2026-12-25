@@ -2164,10 +2164,14 @@ function locate_masks(l::GroupLocate)
 end
 
 """The located observeds whose values differ between `a` and `b` at the group's elements, bit for bit."""
-locate_changed(l::GroupLocate, masks, a, b) = Bool[
-    any(e -> (masks[k] === nothing || masks[k][e]) && reinterpret(UInt64, a[k][e]) != reinterpret(UInt64, b[k][e]), eachindex(a[k]))
-        for k in eachindex(l.located)
-]
+locate_changed(l::GroupLocate, masks, a, b) = Bool[_differ(masks[k], a[k], b[k]) for k in eachindex(l.located)]
+
+# Whether `a` and `b` differ, bit for bit, at an element `mask` holds (`nothing`:
+# all of them). A function barrier: the masks and the switching document's
+# values are untyped, and a comparison made on them dispatches and boxes at
+# every element.
+_differ(::Nothing, a, b) = any(e -> reinterpret(UInt64, a[e]) != reinterpret(UInt64, b[e]), eachindex(a))
+_differ(mask, a, b) = any(e -> mask[e] && reinterpret(UInt64, a[e]) != reinterpret(UInt64, b[e]), eachindex(a))
 
 """
 The masks with the elements the event `(pre, post)` switched that change
