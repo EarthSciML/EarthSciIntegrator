@@ -65,3 +65,11 @@ The model is `../../../toys/reseact_mini_fields.esm` (spec/toy-problems.md §5.1
 The `chem` leaf uses `Rosenbrock23` with global step control and symbolic Jacobians. The functional is the final mean of `Mini.O3`, differentiated with respect to `u0` and the scalar parameters as in `adjoint_params`.
 
 The chemistry operator adds `time_derivative`, `hess_u`, `hess_p`, `ft_vjp_u` and `ft_vjp_p` documents alongside its `vjp`. The transport operator still adds only `vjp` to its right-hand-side and Jacobian documents. The checkpoint schedule is `{"kind": "all", "macro_steps": 0}`.
+
+## adjoint_forcing
+
+The schedule and functional match `adjoint_params`, with `wrt` set to `["u0", "forcing:Mini.TS"]` (D286). Only chemistry reads the two-record surface temperature `Mini.TS`, so only chemistry adds a forcing product, `derived/chemistry.vjp_forcing.esm`. Neither operator adds a scalar-parameter `vjp`.
+
+## adjoint_forcing_rosenbrock
+
+As in `adjoint_rosenbrock`, the `chem` leaf uses `Rosenbrock23`. The additional `wrt` pattern `forcing:Mini.*` matches `Mini.TS`. Chemistry adds `vjp_forcing`, `hess_forcing` and `ft_vjp_forcing` alongside its existing products. Transport retains its scalar-parameter `vjp` and adds no forcing products.

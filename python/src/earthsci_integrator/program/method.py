@@ -340,9 +340,7 @@ class RosenbrockMethod:
                 jacobians=jnp.int64(1),
                 factorizations=jnp.int64(1),
             ),
-            # The first stage is at the state the step starts from, which was checked when
-            # it was accepted.
-            stages=result.stages[1:],
+            stages=result.stages,
             integral=_integral(
                 equations,
                 lambda values, slopes: rosenbrock_integral(tab, values, slopes, h),

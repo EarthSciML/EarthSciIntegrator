@@ -281,7 +281,11 @@ def _robertson() -> Problem:
 
 def _photostationary_cells() -> Problem:
     cells = 16
-    one, none = np.eye(cells), np.zeros((cells, cells))
+
+    def conserved(u: np.ndarray) -> np.ndarray:
+        no2, no, o3 = np.split(u, 3, axis=-1)
+        return np.concatenate((no2 + no, no2 + o3), axis=-1)
+
     return Problem(
         name="photostationary_cells",
         layout=_cell_layout(cells, "NO2", "NO", "O3"),
@@ -291,7 +295,7 @@ def _photostationary_cells() -> Problem:
         tspan=(0.0, 3600.0),
         operators={"photochemistry": Photochemistry(cells)},
         # NO2 + NO, then NO2 + O3, in each cell.
-        invariants=(*np.hstack([one, one, none]), *np.hstack([one, none, one])),
+        invariants=conserved,
     )
 
 

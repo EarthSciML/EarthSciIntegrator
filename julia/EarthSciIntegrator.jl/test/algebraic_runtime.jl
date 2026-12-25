@@ -575,6 +575,20 @@ end
         rec = _solve_record(run)
         @test rec.iterations == 9
         @test rec.active["Salt.E"][1] == [1]
+        @testset "a solve is restricted to all its groups in one pass" begin
+            info = run.root.info
+            keeps = [Set(info.dofs[run.root.cells.cell_of .== g]) for g in 1:2]
+            group_of = ARReadState(Float64[d in keeps[1] ? 1 : d in keeps[2] ? 2 : 0 for d in eachindex(run.u0)], Int[])
+            for (keep, got) in zip(keeps, AR.restrict_infos(info, group_of, keeps))
+                sel = findall(in(keep), info.dofs)
+                @test got.dofs == info.dofs[sel] && got.names == info.names[sel]
+                @test isequal((got.lower, got.upper), (info.lower[sel], info.upper[sel]))
+                @test got.blocks == filter(!isempty, [Int[findfirst(==(i), sel) for i in b if i in sel] for b in info.blocks])
+                @test got.elems == AR.element_offsets(info)[sel]
+                @test got.keep == keep
+            end
+            @test group_of.reads == info.dofs
+        end
         if isdefined(AR.EarthSciAST, :cell_program)
             @testset "a one-cell relax solve makes no partial-pass state copy" begin
                 node = run.root

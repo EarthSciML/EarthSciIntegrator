@@ -148,7 +148,7 @@ class Stepper:
         rhs_calls = fixed_step_rhs_calls(clock, context, done, first)
         work = carry.counts.work
         steps = [leaf.within(first, done)[1] for leaf in clock.leaves]
-        due = (clock.output_steps > first) & (clock.output_steps <= done)
+        due = slice(*np.searchsorted(clock.output_steps, [first, done], side="right"))
         end = trajectory.checkpoints[-1]
         recorded = trajectory.recorded
         return ForwardRun(
@@ -189,8 +189,9 @@ def _refuse_unsupported(spec: RunSpec) -> None:
 
 
 def _vector(name: str, given: np.ndarray | None, default: np.ndarray) -> np.ndarray:
-    """Return the caller's vector, or a default of the same shape and element type."""
-    vector = np.array(default if given is None else given, dtype=default.dtype)
+    """Return the caller's vector, or its default, with the shape checked."""
+    dtype = np.float64 if name == "p" else default.dtype
+    vector = np.array(default if given is None else given, dtype=dtype)
     if vector.shape != default.shape:
         raise ConfigError(f"{name} has shape {vector.shape}, and the problem's has {default.shape}")
     return vector
@@ -235,7 +236,7 @@ class Program:
         # A stop ends every macro step that has samples, so one macro step's are enough.
         samples = np.bincount(clock.output_steps[clock.output_inside], minlength=1).max()
         steps = 0
-        if context.adaptive_numbers:
+        if context.options.history and context.adaptive_numbers:
             steps = max(_LEAST_STEP_RECORDS, _STEP_RECORDS_PER_MACRO_STEP * self._most_steps)
         clips = _CLIP_RECORDS if context.clip_bytes and context.adaptive_numbers else 0
         visits = Counter(visit.node.id for visit in schedule_visits(context, clock.macro.bounds)[0])
@@ -325,9 +326,9 @@ class Program:
             stop = min(last, int(self._stops[np.searchsorted(self._stops, done, side="right")]))
             count = min(stop - done, self._most_steps)
             if history:
-                # The run's last boundary is always kept, so there is one ahead.
-                ahead = np.flatnonzero(self._kept[done + 1 :])[: self._checkpoints]
-                count = min(count, int(ahead[-1]) + 1)
+                ahead = np.flatnonzero(self._kept[done + 1 : done + count + 1])
+                if ahead.size > self._checkpoints:
+                    count = int(ahead[self._checkpoints - 1]) + 1
             carry = self._call(carry, done, count)
             # Copied, because the next call reuses the memory these could be views of.
             code, completed, full, fill, needed = jax.tree.map(
@@ -364,10 +365,10 @@ class Program:
                 self._grow(needed, done)
                 carry = self._with_buffers(carry)
             if completed and done == stop:
-                due = clock.output_steps == stop
-                if np.any(due):
-                    inside = int(np.count_nonzero(due & clock.output_inside))
-                    at_end = int(np.count_nonzero(due)) - inside
+                due, after = np.searchsorted(clock.output_steps, [stop, stop + 1])
+                if due < after:
+                    inside = int(np.count_nonzero(clock.output_inside[due:after]))
+                    at_end = int(after - due) - inside
                     states.append(
                         np.asarray(_due_states(carry.records.samples, carry.u, inside, at_end))
                     )
