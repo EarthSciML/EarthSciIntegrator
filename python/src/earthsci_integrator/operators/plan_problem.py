@@ -517,10 +517,11 @@ def _sites(files: "PlanFiles", names: Sequence[str]) -> tuple[Sites, dict[str, d
             number = sites.number(site)
             own[number] = own.get(number, True) and site.state_free
         if own and name in located:
-            if files.raw["operators"][name].get("held"):
+            if held := files.raw["operators"][name].get("held"):
+                count = sum(sites.sites[number].cells for number in own)
                 raise UnsupportedError(
-                    "a leaf that chooses its own steps, of an operator with held inputs and "
-                    f"switching surfaces ({name!r})",
+                    f"a leaf that chooses its own steps, of the operator {name!r} with held "
+                    f"inputs ({', '.join(held)}) and {count} switching surfaces",
                     located[name],
                 )
             sites_of[name] = own
