@@ -17,11 +17,11 @@ from ..errors import ReplayMismatchError, RunError, UnsupportedError
 from ..host.driver import run
 from ..host.replay import Spans, replay
 from ..host.results import Checkpoint, ForwardRun
-from ..host.tape import read_tape
+from ..host.tape import LeafRecord, read_tape
 from ..operators.toy import toy_problem
-from ..problem import RunOptions
+from ..problem import RunOptions, RunSpec
 from .adjoint_checks import dot_product_mismatch, finite_difference_error
-from .cases import Case, build_case
+from .cases import Case, Plans, build_case
 
 NOT_MADE = {
     "oracle": "made by the Julia runtime only",
@@ -31,17 +31,17 @@ NOT_MADE = {
 """The checks that `check_case` makes for no case, and why."""
 
 
-def reason_not_made(case: Case, check: str) -> str | None:
+def reason_not_made(case: Case, check: str, plans: Plans | None = None) -> str | None:
     """Return why `check_case` leaves out a check of a case, or `None` if it makes it."""
     if check in ("dot_product", "fd_gradient"):
-        return gradient_refusal(case)
+        return gradient_refusal(build_case(case, plans=plans))
     return NOT_MADE.get(check)
 
 
-def gradient_refusal(case: Case) -> str | None:
-    """Return what keeps this runtime from the gradient of a case, or `None` if nothing does."""
+def gradient_refusal(spec: RunSpec) -> str | None:
+    """Return what keeps this runtime from the gradient of a run, or `None` if nothing does."""
     try:
-        prepare(build_case(case))
+        prepare(spec)
     except UnsupportedError as error:
         return str(error)
     return None
@@ -61,19 +61,23 @@ class CheckResult:
 
 
 def check_case(
-    case: Case, results: str | PathLike[str], references: str | PathLike[str]
+    case: Case,
+    results: str | PathLike[str],
+    references: str | PathLike[str],
+    plans: Plans | None = None,
 ) -> tuple[CheckResult, ...]:
     """Make every check of a case that `reason_not_made` gives no reason to leave out.
 
     `results` is the directory `run_case` wrote to, and `references` holds the suite's
     checked-in reference results. An `order` check runs the case again at each of its step
-    sizes.
+    sizes, and a `toy_equivalence` check reads the files of the case it names from `results`.
     """
     result = read_result(Path(results) / f"{case.id}.json")
     outcomes = []
-    made = cache(lambda: gradient(build_case(case)))
+    spec = cache(lambda: build_case(case, plans=plans))
+    made = cache(lambda: gradient(spec()))
     for check in case.checks:
-        if reason_not_made(case, check["check"]) is not None:
+        if reason_not_made(case, check["check"], plans) is not None:
             continue
         match check["check"]:
             case "order":
@@ -87,10 +91,12 @@ def check_case(
             case "reference":
                 reference = read_result(Path(references) / f"{case.id}.json")
                 outcomes.append(_reference(case, result, reference, check["rtol"]))
+            case "toy_equivalence":
+                outcomes.append(_toy_equivalence(case, check, Path(results)))
             case "dot_product":
-                outcomes.append(_dot_product(case, made(), check["rtol"]))
+                outcomes.append(_dot_product(case, spec(), made(), check["rtol"]))
             case "fd_gradient":
-                outcomes.append(_fd_gradient(case, made(), check))
+                outcomes.append(_fd_gradient(case, spec(), made(), check))
             case name:
                 raise ValueError(f"case {case.id!r}: unknown check {name!r}")
     return tuple(outcomes)
@@ -202,6 +208,38 @@ def _exact_discrete(case: Case, result: ResultFile, rtol: float) -> CheckResult:
     return _within(case, "exact_discrete", error, rtol, "relative error of the end state")
 
 
+def _accepted_steps(tape: Path) -> list[tuple[float, float]]:
+    """Return the start and the size of each accepted step of a run, in order."""
+    records = read_tape(tape).records
+    return [step for record in records if isinstance(record, LeafRecord) for step in record.steps]
+
+
+def _toy_equivalence(case: Case, check: Mapping[str, Any], results: Path) -> CheckResult:
+    """Compare a run from a plan with the run of the same case on hand-written operators."""
+    ids = (case.id, check["against"])
+    made, toy = (read_result(results / f"{name}.json") for name in ids)
+    steps, toy_steps = (_accepted_steps(results / f"{name}.tape.jsonl") for name in ids)
+    rtol = check["rtol"] if steps == toy_steps else check.get("rtol_steps_differ")
+    problem = None
+    if rtol is None:
+        problem = f"the steps differ ({len(steps)} from the plan, {len(toy_steps)} without it)"
+    elif not np.array_equal(made.t, toy.t) or made.u.shape != toy.u.shape:
+        problem = "the output times or the numbers of states differ"
+    if problem is not None or rtol is None:
+        return CheckResult(
+            case=case.id,
+            check="toy_equivalence",
+            passed=False,
+            measured=None,
+            threshold=rtol,
+            message=str(problem),
+        )
+    largest = np.maximum(np.max(np.abs(made.u), axis=0), np.max(np.abs(toy.u), axis=0))
+    difference = float(np.max(np.abs(made.u - toy.u) / np.where(largest > 0, largest, 1.0)))
+    what = "the same steps" if steps == toy_steps else "different steps"
+    return _within(case, "toy_equivalence", difference, rtol, f"{what}, largest scaled difference")
+
+
 def _reference(case: Case, result: ResultFile, reference: ResultFile, rtol: float) -> CheckResult:
     if not np.array_equal(result.t, reference.t):
         return CheckResult(
@@ -218,8 +256,8 @@ def _reference(case: Case, result: ResultFile, reference: ResultFile, rtol: floa
     return _within(case, "reference", difference, rtol, "largest scaled difference")
 
 
-def _dot_product(case: Case, made: Gradient, rtol: float) -> CheckResult:
-    found = dot_product_mismatch(build_case(case), made)
+def _dot_product(case: Case, spec: RunSpec, made: Gradient, rtol: float) -> CheckResult:
+    found = dot_product_mismatch(spec, made)
     worst = max(found.macro_step, found.whole_run)
     what = (
         f"over {found.macro_steps} macro steps {found.macro_step:.3g} and for the whole run "
@@ -228,8 +266,10 @@ def _dot_product(case: Case, made: Gradient, rtol: float) -> CheckResult:
     return _within(case, "dot_product", worst, rtol, what)
 
 
-def _fd_gradient(case: Case, made: Gradient, check: Mapping[str, Any]) -> CheckResult:
-    found = finite_difference_error(build_case(case), made, check["epsilons"])
+def _fd_gradient(
+    case: Case, spec: RunSpec, made: Gradient, check: Mapping[str, Any]
+) -> CheckResult:
+    found = finite_difference_error(spec, made, check["epsilons"])
     listed = ", ".join(f"{error:.3g}" for error in found.errors)
     what = (
         f"worst of {found.directions} directions {found.direction}, over the epsilons {listed}; "

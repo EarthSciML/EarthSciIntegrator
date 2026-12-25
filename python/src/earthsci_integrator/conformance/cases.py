@@ -1,16 +1,20 @@
 """The conformance cases, read from a suite's cases.json."""
 
 import json
+import subprocess
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from os import PathLike
 from pathlib import Path
 from typing import Any
 
+import numpy as np
+
 from ..errors import ConfigError, UnsupportedError
 from ..operators.toy import toy_problem
 from ..parse_schedule import build_run
-from ..problem import RunOptions, RunSpec
+from ..plan import load_plan
+from ..problem import DataOptions, RunOptions, RunSpec
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -23,6 +27,14 @@ class Case:
     saveat: tuple[float, ...] | None
     checks: tuple[Mapping[str, Any], ...]
     """Each check as written: its name under `check`, and its options."""
+    layout: tuple[str, ...] | None = None
+    """The order of the states in the result file of a case that runs from a plan. `None`
+    for a case on a hand-written problem, which has the problem's order."""
+
+    @property
+    def toy_case(self) -> str | None:
+        """The case on a hand-written problem that this one is compared with, if any."""
+        return next((c["against"] for c in self.checks if c["check"] == "toy_equivalence"), None)
 
 
 @dataclass(frozen=True)
@@ -67,6 +79,46 @@ class Suite:
         return self.repository / "python" / "tests" / "conformance_expected.json"
 
 
+@dataclass(frozen=True)
+class Plans:
+    """The plans of a suite's cases, each in a directory named after its case."""
+
+    suite: Suite
+    directory: Path
+
+    def of(self, case: Case) -> Path:
+        """Return the plan directory of a case."""
+        return self.directory / case.id
+
+    def data(self, case: Case) -> DataOptions:
+        """Return where to find the data that a case reads."""
+        return DataOptions(model=self._model(case))
+
+    def make(self, case: Case, planner: str | PathLike[str]) -> None:
+        """Make the plan of a case.
+
+        `planner` is the compiled example `plan_one` of the Rust planner. Raises
+        `ConfigError` with its message when it refuses the case.
+        """
+        start, end = case.tspan
+        config = {
+            **case.run_config,
+            "model": str(self._model(case)),
+            "time": {"start": start, "end": end},
+        }
+        self.directory.mkdir(parents=True, exist_ok=True)
+        path = self.directory / f"{case.id}.run.json"
+        path.write_text(json.dumps(config), encoding="utf-8")
+        made = subprocess.run(
+            [planner, path, self.of(case)], capture_output=True, text=True, check=False
+        )
+        if made.returncode != 0:
+            raise ConfigError(f"case {case.id!r} has no plan: {made.stderr.strip()}")
+
+    def _model(self, case: Case) -> Path:
+        return (self.suite.cases.parent / case.run_config["model"]).resolve()
+
+
 def load_cases(path: str | PathLike[str]) -> tuple[Case, ...]:
     """Return the cases of a cases.json, in its order."""
     document = json.loads(Path(path).read_text(encoding="utf-8"))
@@ -77,24 +129,32 @@ def load_cases(path: str | PathLike[str]) -> tuple[Case, ...]:
             tspan=tuple(raw["tspan"]),
             saveat=tuple(raw["saveat"]) if "saveat" in raw else None,
             checks=tuple(raw["checks"]),
+            layout=tuple(raw["layout"]) if "layout" in raw else None,
         )
         for raw in document["cases"]
     )
 
 
-def build_case(case: Case, *, options: RunOptions | None = None) -> RunSpec:
-    """Return the run of a case.
+def build_case(
+    case: Case, *, options: RunOptions | None = None, plans: Plans | None = None
+) -> RunSpec:
+    """Return the run of a case. One with a `layout` runs from its plan in `plans`.
 
-    Raises `UnsupportedError` when its schedule uses a construct this runtime cannot run.
+    Raises `UnsupportedError` when it uses a construct this runtime cannot run.
     """
+    if case.layout is not None:
+        if plans is None:
+            raise ConfigError(f"case {case.id!r} runs from a plan, and no plans are given")
+        spec = load_plan(plans.of(case), data=plans.data(case), options=options).spec
+        return spec if case.saveat is None else replace(spec, output_times=np.array(case.saveat))
     problem = toy_problem(case.run_config["model"])
     return build_run(problem, case.run_config, case.tspan, saveat=case.saveat, options=options)
 
 
-def skipped_construct(case: Case) -> str | None:
+def skipped_construct(case: Case, plans: Plans | None = None) -> str | None:
     """Return the construct for which this runtime skips a case, or `None` if it runs it."""
     try:
-        build_case(case)
+        build_case(case, plans=plans)
     except UnsupportedError as error:
         return error.construct
     return None

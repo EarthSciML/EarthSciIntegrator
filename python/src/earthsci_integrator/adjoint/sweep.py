@@ -185,6 +185,7 @@ class Sweep:
             for node in walk(spec.config.schedule)
             if isinstance(node, LeafNode)
         )
+        self._forcing = jax.device_put(spec.problem.forcing, context.options.device)
         self._replay_program: SegmentProgram | None = None
         self._reverse_program: ReverseProgram | None = None
         self.records: Any = None
@@ -305,7 +306,12 @@ class Sweep:
         context, options = self.context, self.context.options
         inputs = jax.device_put(
             segment_inputs(
-                self.clock, context, span.first, span.last - span.first, capacity=self._longest
+                self.clock,
+                context,
+                span.first,
+                span.last - span.first,
+                capacity=self._longest,
+                forcing=(self._forcing, self._forcing),
             ),
             options.device,
         )
