@@ -4,7 +4,7 @@ A segment is one call of the compiled program. It takes macro steps until it has
 many as it was asked for, a record does not fit, or a fault occurs.
 """
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import Any, NamedTuple
 
 import jax
@@ -200,6 +200,13 @@ class SegmentInputs(NamedTuple):
     checkpoint_slot: jax.Array | None = None
     """int32[M]: the slot of `Records.checkpoints` for the end of each macro step, or -1.
     `None` for a program that keeps no checkpoints."""
+    kept: Forcing = ()
+    """The value of each kept observed, which the run's parameters alone determine."""
+
+    @property
+    def buffers(self) -> Forcing:
+        """What operators read besides the state, the parameters and the time."""
+        return self.forcing.current + self.kept
 
 
 class Interval(NamedTuple):
@@ -218,8 +225,9 @@ class Local(NamedTuple):
 
     increments: tuple[jax.Array, ...] = ()
     """The increments that a later child of a `sequence` reads."""
-    handed: tuple[jax.Array, ...] = ()
-    """Observed values computed by one node for another."""
+    handed: Mapping[str, jax.Array] = {}
+    """The observeds that a `sequence` hands on to the map of the child it runs, by the names
+    that the map has for them."""
     regime: tuple[jax.Array, ...] = ()
     """The regimes and observeds held over a trial substep."""
 

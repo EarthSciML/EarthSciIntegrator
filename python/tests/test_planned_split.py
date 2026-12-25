@@ -6,6 +6,7 @@ formulas, whose steps plain Python takes. All formulas are polynomials.
 
 import json
 import subprocess
+from dataclasses import replace
 from itertools import pairwise
 
 import jax
@@ -14,9 +15,9 @@ import numpy as np
 import pytest
 
 from earthsci_integrator import load_plan, run
-from earthsci_integrator.operators.interface import SparseBlockLayout
+from earthsci_integrator.operators.interface import MapEvaluation, SparseBlockLayout
 from earthsci_integrator.problem import Problem, StateLayout
-from made_plans import derivative_of, op, unknown
+from made_plans import at, derivative_of, op, unknown
 from plain_split import PlainSplit, Term
 from planner import PLANNER, needs_compiler, needs_planner
 
@@ -223,7 +224,8 @@ def planned(directory, made, **options):
         "model": "model.esm",
         "axes": {"horizontal": ["x"]},
         "operators": {
-            name: {"select": {"components": part}} for name, part in made["operators"].items()
+            name: part if isinstance(part, dict) else {"select": {"components": part}}
+            for name, part in made["operators"].items()
         },
         "inline": ["W"] if "W" in made["models"] else [],
         "schedule": {
@@ -274,6 +276,79 @@ def test_a_run_takes_the_steps_of_the_method(name, options, tmp_path):
     result = run(plan.spec)
     assert result.retcode == "Success"
     plain = PlainSplit(plan.files.config.schedule, by_formulas(name, problem.u0))
+    u = problem.u0
+    for t0, t1 in pairwise(STEP * np.arange(STEPS + 1)):
+        u = plain.step(u, t0, t1)
+    assert np.max(np.abs(result.final_state - u)) <= RTOL * np.max(np.abs(u))
+
+
+class Cut:
+    """q <- max(q - h q^2, 1.7), with `h` the length of the stage."""
+
+    writes, param_writes = Q, np.zeros(0, int)
+
+    def apply(self, u, p, t, dt, forcing):
+        cut = np.maximum(u[Q] - p[0] * u[Q] ** 2, 1.7)
+        return MapEvaluation(cut, np.zeros(0), np.zeros(0, np.uint8), None)
+
+
+def test_a_map_after_each_stage_and_an_observed_of_the_parameters(tmp_path):
+    """The rate of q has a term `source`, which is an array that depends on `k` alone."""
+    s = SAMPLED["models"]["S"]
+    source = op("faq", output_idx=["i"], ranges={"i": [1, CELLS]}, expr=times("k", "k", "i"))
+    lost = minus(times(0.25, "Fp.p"), times(0.4, "q"))
+    model = {
+        "variables": {
+            **s["variables"],
+            "k": {"type": "parameter", "default": 0.3},
+            "h": {"type": "parameter", "default": 5.0},
+            "source": {"type": "unknown", "shape": ["x"]},
+            "cut": {"type": "unknown", "shape": ["x"]},
+        },
+        "equations": [
+            derivative_of("q", over_cells(plus(lost, "source"))),
+            {"lhs": "source", "rhs": source},
+            {
+                "lhs": "cut",
+                "rhs": op(
+                    "faq",
+                    output_idx=["i"],
+                    ranges={"i": [1, CELLS]},
+                    expr=op("max", minus(at("q"), times("h", at("q"), at("q"))), 1.7),
+                ),
+            },
+        ],
+    }
+    made = {
+        "models": {**SAMPLED["models"], "S": model},
+        "schedule": {**SAMPLED["schedule"], "stage_map": ["cut"]},
+        "operators": {
+            **SAMPLED["operators"],
+            "cut": {"map": {"S.q": "S.cut"}, "bind_dt": {"S.h": "node"}},
+        },
+    }
+    plan = planned(tmp_path / "made", made)
+    problem = plan.spec.problem
+    assert tuple(problem.kept.sizes) == ("S.source",)
+    p = np.array([5.0, 0.8])
+    assert problem.param_names == ("S.h", "S.k")
+    result = run(plan.spec, p=p)
+    written = by_formulas("sampled", problem.u0)
+    slow = written.operators["s"]
+    grown = replace(
+        slow,
+        value=lambda xp, u, p, t, o: (
+            0.25 * u[P] - 0.4 * u[Q] + p[1] * p[1] * np.arange(1, CELLS + 1)
+        ),
+    )
+    written = replace(
+        written,
+        param_names=problem.param_names,
+        p=p,
+        operators={**written.operators, "s": grown},
+        maps={"cut": Cut()},
+    )
+    plain = PlainSplit(plan.files.config.schedule, written)
     u = problem.u0
     for t0, t1 in pairwise(STEP * np.arange(STEPS + 1)):
         u = plain.step(u, t0, t1)
