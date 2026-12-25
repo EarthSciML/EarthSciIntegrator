@@ -70,7 +70,8 @@ def check_case(
 
     `results` is the directory `run_case` wrote to, and `references` holds the suite's
     checked-in reference results. An `order` check runs the case again at each of its step
-    sizes, and a `toy_equivalence` check reads the files of the case it names from `results`.
+    sizes, and the `toy_equivalence` and `toy_gradient` checks read the files of the case they
+    name from `results`.
     """
     result = read_result(Path(results) / f"{case.id}.json")
     outcomes = []
@@ -93,6 +94,8 @@ def check_case(
                 outcomes.append(_reference(case, result, reference, check["rtol"]))
             case "toy_equivalence":
                 outcomes.append(_toy_equivalence(case, check, Path(results)))
+            case "toy_gradient":
+                outcomes.append(_toy_gradient(case, check, Path(results)))
             case "dot_product":
                 outcomes.append(_dot_product(case, spec(), made(), check["rtol"]))
             case "fd_gradient":
@@ -104,16 +107,25 @@ def check_case(
 
 @dataclass(frozen=True, eq=False)
 class ResultFile:
-    """The states of a result file (spec/toy-problems.md §3)."""
+    """What a result file holds (spec/toy-problems.md §3)."""
 
     t: np.ndarray
     u: np.ndarray
+    derivative: Mapping[str, np.ndarray]
+    """The functional, and its gradient with respect to `u0` and `p`. Empty without them."""
 
 
 def read_result(path: Path) -> ResultFile:
-    """Read the states of a result file that any producer wrote."""
+    """Read a result file that any producer wrote."""
     raw = json.loads(path.read_text(encoding="utf-8"))
-    return ResultFile(np.array(raw["t"], dtype=float), np.array(raw["u"], dtype=float))
+    derivative = {}
+    if "functional" in raw:
+        derivative = {"functional": raw["functional"], **raw["gradient"]}
+    return ResultFile(
+        np.array(raw["t"], dtype=float),
+        np.array(raw["u"], dtype=float),
+        {name: np.array(value, dtype=float) for name, value in derivative.items()},
+    )
 
 
 def _within(case: Case, check: str, measured: float, rtol: float, what: str) -> CheckResult:
@@ -238,6 +250,25 @@ def _toy_equivalence(case: Case, check: Mapping[str, Any], results: Path) -> Che
     difference = float(np.max(np.abs(made.u - toy.u) / np.where(largest > 0, largest, 1.0)))
     what = "the same steps" if steps == toy_steps else "different steps"
     return _within(case, "toy_equivalence", difference, rtol, f"{what}, largest scaled difference")
+
+
+def _toy_gradient(case: Case, check: Mapping[str, Any], results: Path) -> CheckResult:
+    """Compare the gradient of a planned run with that of the case on hand-written operators.
+
+    Each vector is compared relative to its largest element, as implementations are
+    (spec/toy-problems.md §2.1).
+    """
+    ids = (case.id, check["against"])
+    made, toy = (read_result(results / f"{name}.json").derivative for name in ids)
+    steps, toy_steps = (_accepted_steps(results / f"{name}.tape.jsonl") for name in ids)
+    rtol = check["rtol"] if steps == toy_steps else check.get("rtol_steps_differ", check["rtol"])
+    difference = float("inf")
+    if made and {k: v.shape for k, v in made.items()} == {k: v.shape for k, v in toy.items()}:
+        largest = {name: np.max(np.abs([made[name], toy[name]])) or 1.0 for name in made}
+        difference = float(
+            max(np.max(np.abs(made[name] - toy[name])) / largest[name] for name in made)
+        )
+    return _within(case, "toy_gradient", difference, rtol, "largest scaled difference")
 
 
 def _reference(case: Case, result: ResultFile, reference: ResultFile, rtol: float) -> CheckResult:

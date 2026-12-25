@@ -12,12 +12,21 @@ import numpy as np
 from jsonschema import Draft202012Validator
 
 from ..adjoint import gradient
-from ..errors import IntegratorError, RunError, UnsupportedError
+from ..errors import ConfigError, IntegratorError, RunError, UnsupportedError
 from ..host.driver import run
 from ..host.results import ForwardRun, write_result
 from ..host.tape import write_tape
-from ..problem import RunOptions
-from .cases import Case, Plans, Suite, build_case, load_cases, load_expected, skipped_construct
+from ..problem import RunOptions, RunSpec
+from .cases import (
+    Case,
+    Plans,
+    Suite,
+    build_case,
+    load_cases,
+    load_expected,
+    load_suite,
+    skipped_construct,
+)
 from .checks import check_case, gradient_refusal, reason_not_made
 
 
@@ -52,11 +61,25 @@ def run_case(case: Case, out: str | PathLike[str], plans: Plans | None = None) -
     if case.layout is not None:
         columns = np.concatenate([spec.problem.layout.positions(name) for name in case.layout])
         result = replace(result, states=result.states[:, columns])
-        if made is not None and made.u0 is not None:
-            derivative = made.functional, {"u0": made.u0[columns], "p": made.p}
+        if made is not None:
+            u0 = None if made.u0 is None else made.u0[columns]
+            derivative = made.functional, {"u0": u0, "p": _in_order(made.p, spec, case)}
     write_result(result, case.id, result_path, derivative=derivative)
     write_tape(tape, tape_path)
     return result
+
+
+def _in_order(by_parameters: np.ndarray | None, spec: RunSpec, case: Case) -> np.ndarray | None:
+    """Return a derivative by the parameters of a plan in the order of the case's.
+
+    Those that a hand-written problem has not are left out.
+    """
+    if by_parameters is None or case.parameters is None:
+        return by_parameters
+    names = [name.rpartition(".")[2] for name in spec.problem.param_names]
+    if any(names.count(name) != 1 for name in case.parameters):
+        raise ConfigError(f"the plan of case {case.id!r} has the parameters {names}")
+    return by_parameters[[names.index(name) for name in case.parameters]]
 
 
 def run_cases(cases: Sequence[Case], out: Path, plans: Plans | None = None) -> int:
@@ -172,7 +195,7 @@ def main(arguments: Sequence[str] | None = None) -> int:
         command.add_argument("--only", nargs="+", metavar="CASE", help="the ids of some cases")
     options = parser.parse_args(arguments)
     suite = Suite.find(options.suite)
-    cases = load_cases(suite.cases)
+    cases = load_suite(suite)
     if options.only is not None:
         if unknown := sorted(set(options.only) - {case.id for case in cases}):
             parser.error(f"suite {suite.name} has no case {', '.join(unknown)}")
