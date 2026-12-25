@@ -51,8 +51,6 @@ from earthsci_integrator.schedule import (
     Newton,
     NonlinearMethod,
     ObservedLimit,
-    Output,
-    OutputSink,
     Picard,
     PrecisionRoles,
     PseudoTransient,
@@ -840,13 +838,6 @@ def test_a_run_configuration_runs():
 
 # What the runtime runs
 
-STREAMED = Output(
-    times=(1.0,),
-    stream_only=False,
-    time_units="s",
-    sinks=(OutputSink(path="p", group="", times=(1.0,), axes={}, variables={}),),
-)
-
 ROSENBROCK = {"leaf": "a", "alg": "Rodas4", "dt": 1}
 
 NOT_IMPLEMENTED = [
@@ -922,8 +913,10 @@ def test_the_increment_of_an_array_is_not_supported():
     ("construct", "settings"),
     [
         ("step.limits", {"step": MacroStep(limits=(MaximumLimit(1.0),))}),
-        ("restart files", {"restart": Restart(path="r")}),
-        ("output streams", {"output": STREAMED}),
+        (
+            "restart files of a run without step.dt",
+            {"step": MacroStep(), "restart": Restart(path="/r", times=(1.0,))},
+        ),
     ],
 )
 def test_the_table_agrees_with_run_on_the_settings(construct, settings):

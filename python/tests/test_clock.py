@@ -113,7 +113,9 @@ def test_stops_come_from_outputs_restarts_and_multiples():
         problem, root_leaf(0.1), (0.5, 2.0), 0.5, [1.0], step=MacroStep(dt=0.5, hit_multiples=0.75)
     )
     np.testing.assert_allclose(stop_times(spec), [0.75, 1.0, 1.5, 2.0], rtol=RTOL)
-    restarted = replace(spec, config=replace(spec.config, restart=Restart(path="r", times=(1.25,))))
+    restarted = replace(
+        spec, config=replace(spec.config, restart=Restart(path="/r", times=(1.25,)))
+    )
     np.testing.assert_allclose(stop_times(restarted), [0.75, 1.0, 1.25, 1.5, 2.0], rtol=RTOL)
 
 
