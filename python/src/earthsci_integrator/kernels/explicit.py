@@ -170,8 +170,9 @@ def rk4_residuals(
 ) -> Evaluation:
     """Return the residual at each point of `tab.residual_control.sigma`.
 
-    `end` is the evaluation at `u_new` and `t + h`, when it is already known. The value has a leading axis over the points. The error of the step is the largest
-    norm of the residuals times `tab.residual_control.scale` (spec/methods.md §3.2).
+    `end` is the evaluation at `u_new` and `t + h`, when it is already known. The value has
+    a leading axis over the points. The error of the step is the largest norm of the
+    residuals times `tab.residual_control.scale` (spec/methods.md §3.2).
     """
     if tab.residual_control is None:
         raise UnsupportedError(f"the residual error estimate for alg {tab.name!r}")
