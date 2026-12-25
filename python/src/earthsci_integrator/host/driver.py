@@ -1,7 +1,7 @@
 """The run loop: compile once, call the program, and act at the stops."""
 
+import math
 import warnings
-from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from functools import partial
@@ -16,7 +16,7 @@ from ..clock import (
     build_clock,
     fixed_step_factorizations,
     fixed_step_rhs_calls,
-    schedule_visits,
+    limited_inputs,
     segment_inputs,
 )
 from ..errors import ConfigError, ForcingReadError, RunError, UnsupportedError
@@ -25,28 +25,32 @@ from ..operators.interface import Forcing
 from ..parts import cut_into_parts
 from ..plan import LoadedPlan
 from ..problem import Problem, RunSpec
-from ..program.carry import Carry, NodeFunction, SegmentProgram, initial_carry, record_buffers
-from ..program.context import BuildContext, build_context
+from ..program.carry import Carry, SegmentProgram, initial_carry, record_buffers
+from ..program.composite import build_program
+from ..program.context import BuildContext, build_context, visits_per_macro_step
 from ..program.leaf import paused_leaf
-from ..program.nodes import build_node
 from ..program.records import (
     CLIPS,
+    INTERVALS,
     MASKS,
     RECOVERIES,
     SAMPLES,
     STEPS,
     ClipRecords,
+    IntervalRecords,
     Records,
     RecoveryRecords,
     StepRecords,
 )
-from ..program.segment import build_segment, compile_segment
+from ..program.segment import compile_segment
 from ..program.status import ReturnCode, Status
+from ..schedule import walk
 from .checkpoints import (
     Checkpoints,
     boundary_now,
     carry_from,
     checkpoint_capacity,
+    checkpoint_interval,
     drain_checkpoints,
     kept_boundaries,
 )
@@ -127,22 +131,17 @@ class Stepper:
 
     def __init__(self, spec: RunSpec, context: BuildContext, clock: RunClock) -> None:
         self.spec, self.context, self.clock = spec, context, clock
-        self._root = build_node(spec.config.schedule, context)
+        self._segment = build_program(context)
         self._program: Program | None = None
 
     def run(self, start: Checkpoint, macro_steps: int | None = None) -> ForwardRun:
         """Run from `start` over some macro steps, by default to the end of the interval."""
         clock, context, spec = self.clock, self.context, self.spec
         first = start.macro_index
-        last = clock.macro.count if macro_steps is None else first + macro_steps
-        if not 0 <= first <= last <= clock.macro.count or start.t != clock.macro.bounds[first]:
-            raise ConfigError(
-                f"the checkpoint before macro step {first} at t = {start.t}, or {macro_steps} macro "
-                f"steps from it, are not in this run, which has {clock.macro.count}"
-            )
+        last = self._last(start, macro_steps)
         _refuse_fixed_parameters(spec.problem, start.p)
         if self._program is None:
-            self._program = Program(self._root, spec, context, clock)
+            self._program = Program(self._segment, spec, context, clock)
         before = self._program.compilations
         trajectory = self._program.advance(start, last)
         done, carry = trajectory.macro_steps, trajectory.carry
@@ -155,8 +154,11 @@ class Stepper:
         rhs_calls = fixed_step_rhs_calls(clock, context, done, first)
         work = carry.counts.work
         steps = [leaf.within(first, done)[1] for leaf in clock.leaves]
-        due = (clock.output_steps > first) & (clock.output_steps <= done)
         end = trajectory.checkpoints[-1]
+        if context.has_limited_steps:
+            due = (spec.output_times > start.t) & (spec.output_times <= end.t)
+        else:
+            due = (clock.output_steps > first) & (clock.output_steps <= done)
         recorded = trajectory.recorded
         return ForwardRun(
             times=np.concatenate([[start.t], spec.output_times[due]]),
@@ -170,11 +172,33 @@ class Stepper:
             rhs_calls=int(rhs_calls + np.sum(work.rhs)),
             jacobians=int(factored + np.sum(work.jacobians)),
             factorizations=int(factored + np.sum(work.factorizations)),
-            tape=make_tape(clock, context, recorded, done, first) if spec.options.history else None,
+            tape=(
+                make_tape(clock, context, recorded, start, done) if spec.options.history else None
+            ),
             checkpoints=trajectory.checkpoints,
             recoveries=(),
             integral=float(end.integrals[0]) if end.integrals.size else None,
             compilations=self._program.compilations - before,
+        )
+
+    def _last(self, start: Checkpoint, macro_steps: int | None) -> int | None:
+        """Return the number of the macro step before which a run from `start` ends.
+
+        It is `None` for the end of the interval when limits choose the macro steps.
+        """
+        first, macro = start.macro_index, self.clock.macro
+        if self.context.has_limited_steps:
+            t0, tf = macro.bounds
+            if t0 <= start.t <= tf and first >= 0 and (macro_steps is None or macro_steps >= 0):
+                return None if macro_steps is None else first + macro_steps
+        else:
+            last = macro.count if macro_steps is None else first + macro_steps
+            if 0 <= first <= last <= macro.count and start.t == macro.bounds[first]:
+                return last
+        has = "" if self.context.has_limited_steps else f", which has {macro.count}"
+        raise ConfigError(
+            f"the checkpoint before macro step {first} at t = {start.t}, or {macro_steps} macro "
+            f"steps from it, are not in this run{has}"
         )
 
 
@@ -238,7 +262,7 @@ class Trajectory:
     """Why data could not be read, if that ended the run."""
 
 
-class _Before(NamedTuple):
+class _Begun(NamedTuple):
     """The start of a macro step of several parts, to which a fault in any of them returns."""
 
     states: int
@@ -258,18 +282,22 @@ class Program:
     """
 
     def __init__(
-        self, root: NodeFunction, spec: RunSpec, context: BuildContext, clock: RunClock
+        self, segment: SegmentProgram, spec: RunSpec, context: BuildContext, clock: RunClock
     ) -> None:
-        self.context, self._parts = context, cut_into_parts(clock)
+        self.context, self._parts = context, cut_into_parts(clock, context)
         self.clock = clock = self._parts.clock
         self.compilations = 0
-        self._segment = build_segment(root)
-        self._forcing = DeviceForcing(spec, clock.macro.bounds)
+        self._segment = segment
+        bounds = clock.macro.bounds
+        if context.has_limited_steps:
+            bounds = np.append(bounds[0], clock.stops)
+        self._forcing = DeviceForcing(spec, bounds)
         self._kept_values: Forcing = ()
         self._kept_for: bytes | None = None
         self._compiled: SegmentProgram | None = None
         capacities = context.options.capacities
         total = clock.macro.count
+        # The run has fewer macro steps than parts if data changes inside some of them.
         first = self._parts.first
         self._kept = np.zeros(total + 1, bool)
         self._kept[first] = kept_boundaries(context.config, context.options.history, first.size - 1)
@@ -278,33 +306,43 @@ class Program:
         cut = first[:-1][np.diff(first) > 1]
         output_ends = np.concatenate([clock.output_steps, self._forcing.rows, cut, [total]])
         self._stops = np.unique(output_ends[output_ends > 0])
-        longest = int(np.diff(self._stops, prepend=0).max())
+        longest = _MOST_MACRO_STEPS
+        if not context.has_limited_steps:
+            longest = int(np.diff(self._stops, prepend=0).max())
         self._most_steps = capacities.macro_steps or min(longest, _MOST_MACRO_STEPS)
         self._checkpoints = 0  # until the size of one is known
         # A stop ends every macro step that has samples, so one macro step's are enough.
         samples = np.bincount(clock.output_steps[clock.output_inside], minlength=1).max()
-        steps = 0
-        if context.adaptive_numbers:
-            steps = max(_LEAST_STEP_RECORDS, _STEP_RECORDS_PER_MACRO_STEP * self._most_steps)
-        clips = _CLIP_RECORDS if context.clip_bytes and context.adaptive_numbers else 0
-        visits = Counter(visit.node.id for visit in schedule_visits(context, clock.macro.bounds)[0])
+        many = max(_LEAST_STEP_RECORDS, _STEP_RECORDS_PER_MACRO_STEP * self._most_steps)
+        steps = many if context.recorded_leaves else 0
+        clips = _CLIP_RECORDS if context.clip_bytes else 0
+        intervals = self._most_steps if context.has_limited_steps else 0
+        repeated = {node.id for each in context.chosen_subcycles for node in walk(each.child)}
+        if repeated:
+            intervals += many
+        visits = visits_per_macro_step(context.config.schedule)
         self._rows = np.zeros(MASKS + len(context.decisions), int)
-        self._rows[[STEPS, RECOVERIES, SAMPLES, CLIPS]] = (
+        self._rows[[STEPS, RECOVERIES, SAMPLES, CLIPS, INTERVALS]] = (
             capacities.accepted_steps or steps,
             capacities.recoveries or 0,
             samples,
             clips,
+            capacities.intervals or intervals,
         )
-        self._rows[MASKS:] = [visits[node_id] * self._most_steps for node_id in context.decisions]
+        self._rows[MASKS:] = [
+            many if node_id in repeated else visits[node_id] * self._most_steps
+            for node_id in context.decisions
+        ]
 
     def _sizes(self) -> dict[str, Any]:
         """Return the rows of each record buffer, for `record_buffers`."""
-        steps, recoveries, samples, clips, *masks = self._rows.tolist()
+        steps, recoveries, samples, clips, intervals, *masks = self._rows.tolist()
         return {
             "steps": steps,
             "recoveries": recoveries,
             "samples": samples,
             "clips": clips,
+            "intervals": intervals,
             "masks": tuple(masks),
             "checkpoints": self._checkpoints,
         }
@@ -336,21 +374,89 @@ class Program:
             raise RunError(f"{what}, before the first step")
         self._kept_values, self._kept_for = values, p.tobytes()
 
-    def _call(self, carry: Carry, first: int, count: int) -> Carry:
+    def _ahead(self, done: int, t: float, last: int | None) -> tuple[int, float] | None:
+        """Return the macro steps of the next call and the time it goes to, if there is one.
+
+        It may end before that time when limits choose the macro steps. The time is a stop then.
+        """
+        clock, most, until = self.clock, self._most_steps, math.nan
+        if self.context.has_limited_steps:
+            tf = float(clock.macro.bounds[-1])
+            if t >= tf or done == last:
+                return None
+            outputs = clock.output_times
+            output = outputs[np.searchsorted(outputs, t, side="right") :][:1]
+            until = min(tf, self._forcing.next_change(t), *output.tolist())
+            count = most if last is None else min(most, last - done)
+        else:
+            assert last is not None  # the host knows how many macro steps there are
+            if done >= last:
+                return None
+            stop = min(last, int(self._stops[np.searchsorted(self._stops, done, side="right")]))
+            count = min(stop - done, most)
+        if self.context.options.history:
+            kept = np.flatnonzero(self._keeps(done, count))
+            if kept.size > self._checkpoints:
+                count = int(kept[self._checkpoints - 1]) + 1
+        if not self.context.has_limited_steps:
+            until = float(clock.macro.bounds[done + count])
+        return count, until
+
+    def _keeps(self, done: int, count: int) -> np.ndarray:
+        """Return whether each of the next `count` macro steps ends at a checkpoint."""
+        if self.context.has_limited_steps:
+            # The host adds the run's last boundary.
+            every = checkpoint_interval(self.context.config)
+            return np.arange(done + 1, done + count + 1) % every == 0
+        return self._kept[done + 1 : done + count + 1]
+
+    def _within_reach(self, first: int, t: float, count: int, until: float) -> tuple[int, float]:
+        """Return `count` and `until` for the longest call from `t` whose data can be read.
+
+        It is one macro step shorter than asked for when only the end of the last one needs
+        data that cannot be read. The host cannot leave out the last of the macro steps that
+        limits choose, so there it raises `ForcingReadError`, as it does when the first macro
+        step alone needs such data.
+        """
+        try:
+            self._forcing.load(t, until)
+        except ForcingReadError:
+            if count == 1 or self.context.has_limited_steps:
+                raise
+            count -= 1
+            until = float(self.clock.macro.bounds[first + count])
+            self._forcing.load(t, until)
+        return count, until
+
+    def _call(self, carry: Carry, first: int, t: float, count: int, until: float) -> Carry:
         """Take `count` macro steps from number `first`, or fewer if something ends the call."""
         options = self.context.options
-        numbers = segment_inputs(
-            self.clock,
-            self.context,
-            first,
-            count,
-            capacity=self._most_steps,
-            kept=self._kept if options.history else None,
-            forcing=self._forcing.of_call(first, first + count),
-        )._replace(kept=self._kept_values)
-        if self.context.in_parts:
-            numbers = numbers._replace(parts=self._parts.of_call(first, count, self._most_steps))
-        inputs = jax.device_put(numbers, options.device)
+        forcing = self._forcing.of_call(t, until)
+        if self.context.has_limited_steps:
+            numbers = limited_inputs(
+                self.clock,
+                first,
+                t,
+                until,
+                count,
+                capacity=self._most_steps,
+                kept=self._keeps(first, count) if options.history else None,
+                forcing=forcing,
+            )
+        else:
+            numbers = segment_inputs(
+                self.clock,
+                self.context,
+                first,
+                count,
+                capacity=self._most_steps,
+                kept=self._kept if options.history else None,
+                forcing=forcing,
+            )
+        parts = self._parts.of_call(first, count, self._most_steps)
+        inputs = jax.device_put(
+            numbers._replace(kept=self._kept_values, parts=parts), options.device
+        )
         if self._compiled is None:
             self._compiled = compile_segment(
                 self._segment,
@@ -362,8 +468,10 @@ class Program:
             self.compilations += not options.disable_jit
         return self._compiled(carry, inputs)
 
-    def advance(self, start: Checkpoint, last: int) -> Trajectory:
+    def advance(self, start: Checkpoint, last: int | None) -> Trajectory:
         """Take the run's macro steps from `start` to `last - 1`, or until a fault.
+
+        Without `last` they are those to the end of a run whose macro steps limits choose.
 
         A call of the program ends at the latest at the next stop, which is a macro step at
         whose end an output is due or data changes, and when it has as many checkpoints as it
@@ -371,12 +479,12 @@ class Program:
         one starts at the first macro step not completed, with empty buffers.
         """
         try:
-            return self._advance(start, int(self._parts.first[last]))
+            return self._advance(start, None if last is None else self._parts.before(last))
         finally:
             self._forcing.close()
 
-    def _advance(self, start: Checkpoint, last: int) -> Trajectory:
-        context, clock, first = self.context, self.clock, self._parts.first
+    def _advance(self, start: Checkpoint, last: int | None) -> Trajectory:
+        context, clock = self.context, self.clock
         history = context.options.history
         self._keep(start.p)
         carry = carry_from(context, start)._replace(paused=paused_leaf(context))
@@ -390,34 +498,29 @@ class Program:
                 lambda x: jax.device_put(jnp.array(x, copy=True), context.options.device), carry
             )
         )
-        done = int(first[start.macro_index])
+        done, t = self._parts.before(start.macro_index), start.t
         states = [np.empty((0, start.u.size), start.u.dtype)]
         drained = [_drain(carry.records, np.zeros(self._rows.size, int))]
         invocations = np.zeros(len(context.leaf_numbers), np.int64)  # of each leaf, before a call
         rows_before = 0
-        failure = before = None
-        while done < last:
+        failure = begun = None
+        while (ahead := self._ahead(done, t, last)) is not None:
             macro_step = self._parts.completed(done)
-            if first[macro_step] == done and first[macro_step + 1] > done + 1:
-                before = _Before(len(states), len(drained), _without_buffers(carry))
-            stop = min(last, int(self._stops[np.searchsorted(self._stops, done, side="right")]))
-            count = min(stop - done, self._most_steps)
-            if history:
-                # The run's last boundary is always kept, so there is one ahead.
-                ahead = np.flatnonzero(self._kept[done + 1 :])[: self._checkpoints]
-                count = min(count, int(ahead[-1]) + 1)
+            if self._parts.begins_several(done):
+                begun = _Begun(len(states), len(drained), _without_buffers(carry))
             try:
-                count = self._forcing.within_reach(done, done + count) - done
+                count, until = self._within_reach(done, t, *ahead)
             except ForcingReadError as error:
-                failure = self._read_failure(error, done)
+                failure = self._read_failure(error, done, t)
                 break
-            carry = self._call(carry, done, count)
+            carry = self._call(carry, done, t, count, until)
             # Copied, because the next call reuses the memory these could be views of.
-            code, completed, full, fill, needed = jax.tree.map(
+            code, reached, completed, full, fill, needed = jax.tree.map(
                 np.array,
                 jax.device_get(
                     (
                         carry.status.code,
+                        carry.clock.t,
                         carry.clock.done_in_segment,
                         carry.records.full,
                         carry.records.fill,
@@ -425,20 +528,23 @@ class Program:
                     )
                 ),
             )
-            completed = int(completed)
+            completed, t = int(completed), float(reached)
             made = _drain(carry.records, fill)
             steps, clips = made.steps, made.clips
-            if context.adaptive_numbers:
-                # Numbered from the first of the calls on, not from this one.
+            # Numbered from the first of the calls on, not from this one.
+            if invocations.size:
+                before = np.full(invocations.size, rows_before)
+                for leaf in clock.leaves:
+                    before[context.leaf_numbers[leaf.node]] = leaf.within(done, done)[1].start
                 made = made._replace(
                     steps=steps._replace(invocation=steps.invocation + invocations[steps.leaf]),
-                    clips=clips._replace(step=clips.step + rows_before),
+                    clips=clips._replace(step=clips.step + before[clips.leaf]),
                 )
                 invocations += np.asarray(carry.invocations)
-                rows_before += steps.t.size
+            rows_before += steps.t.size
             drained.append(made)
             if history:
-                stored = int(np.count_nonzero(self._kept[done + 1 : done + completed + 1]))
+                stored = int(np.count_nonzero(self._keeps(done, completed)))
                 checkpoints.append(drain_checkpoints(carry.records, stored))
             done += completed
             if code != ReturnCode.Success:
@@ -446,8 +552,9 @@ class Program:
             if full and completed == 0:
                 self._grow(needed, macro_step)
                 carry = self._with_buffers(carry)
-            if completed and done == stop:
-                due = clock.output_steps == stop
+            if completed and t == until:
+                limited = context.has_limited_steps
+                due = clock.output_times == t if limited else clock.output_steps == done
                 if np.any(due):
                     inside = int(np.count_nonzero(due & clock.output_inside))
                     at_end = int(np.count_nonzero(due)) - inside
@@ -455,11 +562,11 @@ class Program:
                         np.asarray(_due_states(carry.records.samples, carry.u, inside, at_end))
                     )
         completed = self._parts.completed(done)
-        if first[completed] != done:
+        if self._parts.before(completed) != done:
             # The run's macro step did not happen, nor what its parts recorded.
-            assert before is not None  # made at the start of every macro step of several parts
-            del states[before.states :], drained[before.records :]
-            carry = before.carry._replace(status=carry.status)
+            assert begun is not None  # made at the start of every macro step of several parts
+            del states[begun.states :], drained[begun.records :]
+            carry = begun.carry._replace(status=carry.status)
         if completed > Checkpoints(checkpoints)[-1].macro_index:
             checkpoints.append(boundary_now(carry))
         whole = jax.tree.map(lambda *parts: np.concatenate(parts), *drained)
@@ -467,15 +574,15 @@ class Program:
             macro_steps=completed,
             states=np.concatenate(states),
             checkpoints=Checkpoints(checkpoints),
-            recorded=Recorded(whole.steps, whole.clips, whole.masks),
+            recorded=Recorded(whole.steps, whole.clips, whole.intervals, whole.masks),
             recoveries=whole.recoveries,
             carry=carry,
             failure=failure,
         )
 
-    def _read_failure(self, error: ForcingReadError, done: int) -> Failure:
-        """Return why a run ends before the macro step whose data cannot be read."""
-        macro_step, time = self._parts.completed(done), float(self.clock.macro.bounds[done])
+    def _read_failure(self, error: ForcingReadError, done: int, time: float) -> Failure:
+        """Return why a run ends before the macro steps whose data cannot be read."""
+        macro_step = self._parts.completed(done)
         return Failure(
             code="Failure",
             node=self.context.config.schedule.id,
@@ -520,6 +627,7 @@ class _Drained(NamedTuple):
     steps: StepRecords
     recoveries: RecoveryRecords
     clips: ClipRecords
+    intervals: IntervalRecords
     masks: tuple[jax.Array, ...]
 
 
@@ -539,6 +647,7 @@ def _drain(records: Records, fill: np.ndarray) -> _Drained:
         steps=rows(records.steps, fill[STEPS]),
         recoveries=rows(records.recoveries, fill[RECOVERIES]),
         clips=rows(records.clips, fill[CLIPS]),
+        intervals=rows(records.intervals, fill[INTERVALS]),
         masks=tuple(map(rows, records.masks, fill[MASKS:].tolist())),
     )
 

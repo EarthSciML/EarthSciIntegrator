@@ -15,15 +15,18 @@ from ..forcing import DataBuffer
 from ..problem import Problem, StateLayout
 from ..schedule import (
     MapNode,
+    MaximumLimit,
+    RunConfig,
     ScheduleNode,
     SequenceNode,
     SplitExplicitNode,
     StepOptions,
+    SubcycleNode,
     walk,
 )
 from .documents import BoundDocument, CompiledDocument, compile_document
 from .interface import DocumentFault, Forcing, HandedObserveds, KeptObserveds
-from .planned import PlannedMap, PlannedOperator, Sampler
+from .planned import PlannedLimit, PlannedMap, PlannedOperator, Sampler
 
 if TYPE_CHECKING:
     from ..plan import PlanFiles
@@ -33,8 +36,10 @@ _KEPT_DOCUMENT = "derived/kept.esm"
 _VALUES = "FrozenEval"
 """The component of a document whose states' derivatives are the values of observeds."""
 
-_OBSERVEDS = ("held", "lagged", "carried", "averaged", "step_start")
-"""Keys of an operator's entry that list the observeds its documents take as states."""
+_SPLIT_OBSERVEDS = ("lagged", "carried", "averaged", "step_start")
+_OBSERVEDS = ("held", *_SPLIT_OBSERVEDS)
+"""Keys of an operator's entry that list the observeds its documents take as states. Only
+`split_explicit` nodes have those of `_SPLIT_OBSERVEDS`."""
 
 
 def scheduled_operators(files: "PlanFiles") -> tuple[str, ...]:
@@ -49,8 +54,10 @@ def scheduled_operators(files: "PlanFiles") -> tuple[str, ...]:
             raise UnsupportedError(f"operator {name!r} of kind {entry['kind']!r}", node.id)
         if entry.get("invariant"):
             raise UnsupportedError(f"observeds that a solve holds constant ({name!r})", node.id)
-        if not isinstance(node, SplitExplicitNode) and any(entry.get(key) for key in _OBSERVEDS):
-            raise UnsupportedError(f"observeds held during a step (operator {name!r})", node.id)
+        if not isinstance(node, SplitExplicitNode):
+            for key in _SPLIT_OBSERVEDS:
+                if entry.get(key):
+                    raise UnsupportedError(f"observeds that are {key} (operator {name!r})", node.id)
         names[name] = None
     if not names:
         raise UnsupportedError("a plan without operators")
@@ -61,7 +68,7 @@ def _uses(root: ScheduleNode) -> Iterator[tuple[str, StepOptions | SplitExplicit
     """Yield each term operator a node names, with the node."""
     for node in walk(root):
         if isinstance(node, StepOptions | SplitExplicitNode):
-            for name in node.operators:
+            for name in node.evaluated if isinstance(node, StepOptions) else node.operators:
                 yield name, node
 
 
@@ -74,6 +81,15 @@ def scheduled_maps(root: ScheduleNode) -> tuple[str, ...]:
         elif isinstance(node, SplitExplicitNode):
             names.update(dict.fromkeys(node.stage_map))
     return tuple(names)
+
+
+def scheduled_limits(config: RunConfig) -> tuple[str, ...]:
+    """Return the step limits whose values depend on the state, by the names of their documents."""
+    limits = [*config.step.limits]
+    for node in walk(config.schedule):
+        limits += node.limits if isinstance(node, SubcycleNode) else ()
+    names = [limit.source for limit in limits if not isinstance(limit, MaximumLimit)]
+    return tuple(dict.fromkeys(names))
 
 
 def plan_problem(files: "PlanFiles", data: Mapping[str, DataBuffer]) -> Problem:
@@ -90,6 +106,7 @@ def plan_problem(files: "PlanFiles", data: Mapping[str, DataBuffer]) -> Problem:
     """
     names = scheduled_operators(files)
     map_names = scheduled_maps(files.config.schedule)
+    limit_names = scheduled_limits(files.config)
     paths = tuple(files.documents)
     data_names = tuple(sorted(files.raw.get("forcing", {})))
     kept_names = tuple(files.raw.get("kept", ()))
@@ -105,6 +122,7 @@ def plan_problem(files: "PlanFiles", data: Mapping[str, DataBuffer]) -> Problem:
 
     right_hand_sides = {name: compiled(_path(files, name, "rhs")) for name in names}
     maps = {name: compiled(_path(files, name, "map")) for name in map_names}
+    limits = {name: compiled(_path(files, name, "limit")) for name in limit_names}
     kept_document = compiled(_KEPT_DOCUMENT) if kept_names else None
     handed_documents = [compiled(entry["document"]) for entry in handing]
     first = right_hand_sides[names[0]]
@@ -118,7 +136,13 @@ def plan_problem(files: "PlanFiles", data: Mapping[str, DataBuffer]) -> Problem:
     u0 = np.concatenate([first.start[variable.name] for variable in layout.variables])
     others = [kept_document] if kept_document is not None else []
     parameters = _parameters(
-        [*right_hand_sides.values(), *maps.values(), *others, *handed_documents]
+        [
+            *right_hand_sides.values(),
+            *maps.values(),
+            *limits.values(),
+            *others,
+            *handed_documents,
+        ]
     )
     for name, document in right_hand_sides.items():
         if _model_shapes(files, name, document) != shapes:
@@ -245,6 +269,12 @@ def plan_problem(files: "PlanFiles", data: Mapping[str, DataBuffer]) -> Problem:
             parameters=tuple(computed.outputs[target] for target in numbers),
         )
 
+    def planned_limit(name: str) -> PlannedLimit:
+        document = limits[name]
+        if (size := prod(document.shapes[f"{_VALUES}.frozen_1"])) != 1:
+            raise ConfigError(f"{document.path} computes {size} elements, not one limit")
+        return PlannedLimit(name, sampler(document.path, [name]))
+
     def handed_on(entry: Mapping[str, Any], document: CompiledDocument) -> HandedObserveds:
         values = sampler(document.path, entry["observeds"])
         map_of = {_path(files, name, "map"): name for name in map_names}
@@ -274,6 +304,7 @@ def plan_problem(files: "PlanFiles", data: Mapping[str, DataBuffer]) -> Problem:
         tspan=files.tspan,
         operators=operators,
         maps=planned_maps,
+        limits={name: planned_limit(name) for name in limit_names},
         documents=paths,
         fixed_parameters=fixed,
         forcing=tuple(_as_read(data[name], in_use.values()) for name in data_names),
@@ -409,7 +440,7 @@ def _advanced_with(operator: str, files: "PlanFiles") -> frozenset[str]:
     for node in walk(files.config.schedule):
         if isinstance(node, StepOptions) and node.linsolve is not None:
             if operator in node.operators:
-                together.update(node.operators)
+                together.update(node.evaluated)
         elif isinstance(node, SplitExplicitNode):
             after = node.roles["implicit_after"]
             fast = node.fast if node.fast_alg.vertical == "implicit" else ()

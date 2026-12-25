@@ -1,0 +1,194 @@
+"""The `subcycle` node, which runs its child over several substeps of its interval.
+
+The substeps are the iterations of one device loop, so the program does not grow with their
+number.
+"""
+
+from collections.abc import Callable
+from typing import TYPE_CHECKING, NamedTuple
+
+import jax
+import jax.numpy as jnp
+from jax import lax
+
+from ..errors import UnsupportedError
+from ..schedule import StepOptions, SubcycleNode, walk
+from ..time_arithmetic import substep_bounds
+from . import composite
+from .carry import Carry, Interval, Local, NodeFunction, SegmentInputs, make_interval
+from .context import BuildContext
+from .doubling import StepDoubling
+from .limits import StepLimits
+from .status import ReturnCode
+
+if TYPE_CHECKING:
+    from .composite import Staged
+
+MOST_SUBSTEPS = 1_000_000
+"""The substeps an invocation of a `subcycle` node may choose. The specification sets no bound,
+and this one is that of the step attempts of a leaf (spec/methods.md §12)."""
+
+
+def build_subcycle(node: SubcycleNode, context: BuildContext) -> NodeFunction:
+    """Return the function of a `subcycle` node.
+
+    The substeps are the iterations of one device loop, so the program does not grow with
+    their number. Each ends where the next one starts, and the last at the end of the node's
+    interval.
+    """
+    if node.group:
+        raise UnsupportedError("a subcycle with group", node.id)
+    staged = composite.Staged.of(node.child, node.after, context)
+    if node.id in context.subcycle_numbers:
+        return _with_table_substeps(node, context, staged)
+    if node.tolerance is not None:
+        return _with_doubled_substeps(node, context, staged)
+    if node.n is None:
+        return _with_limited_substeps(node, context, staged)
+    return _with_equal_substeps(node.n, staged)
+
+
+def _with_table_substeps(
+    node: SubcycleNode, context: BuildContext, staged: "Staged"
+) -> NodeFunction:
+    """Return the function of a `subcycle` node whose substeps the host has."""
+    tolerance = node.tolerance
+    for leaf in walk(node.child) if tolerance is not None and tolerance.hold else ():
+        if isinstance(leaf, StepOptions) and {"leaf", "node"} & set(leaf.bind_dt.values()):
+            # The run held values from the whole substep, whose sizes a tape does not have.
+            raise UnsupportedError(
+                "the replay of a subcycle with tolerance.hold whose leaf binds its step size",
+                node.id,
+            )
+    table_number = len(context.table_numbers) + context.subcycle_numbers[node.id]
+
+    def advance(
+        carry: Carry, local: Local, interval: Interval, inputs: SegmentInputs
+    ) -> tuple[Carry, Local]:
+        table = inputs.tables[table_number]
+        starts, (invocation, first) = table.t, carry.cursors[table_number]
+        n = table.steps[invocation] if node.n is None else jnp.int32(node.n)
+
+        def substep(i: jax.Array, carry: Carry) -> Carry:
+            if node.tolerance is not None:
+                # The two halves of a trial follow each other.
+                known = tuple(each & (i % 2 == 1) for each in carry.trial.known)
+                carry = carry._replace(trial=carry.trial._replace(known=known))
+            row = first + i
+            end = jnp.where(i == n - 1, interval.t1, starts[row + 1])
+            carry, passed = staged.lead(carry, local, starts[row], inputs)
+            part = make_interval(starts[row], end, interval.macro_dt)
+            return staged.rest(carry, local, passed, part, inputs)
+
+        used = jnp.stack([jnp.int32(1), n])
+        carry = carry._replace(cursors=carry.cursors.at[table_number].add(used))
+        return lax.fori_loop(0, node.n or n, substep, carry), local
+
+    return advance
+
+
+def _with_equal_substeps(n: int, staged: "Staged") -> NodeFunction:
+    """Return the function of a `subcycle` node of `n` substeps, which the program computes."""
+
+    def advance(
+        carry: Carry, local: Local, interval: Interval, inputs: SegmentInputs
+    ) -> tuple[Carry, Local]:
+        def substep(i: jax.Array, carry: Carry) -> Carry:
+            start, end = substep_bounds(jnp, interval.t0, interval.t1, n, i)
+            carry, passed = staged.lead(carry, local, start, inputs)
+            part = make_interval(start, end, interval.macro_dt)
+            return staged.rest(carry, local, passed, part, inputs)
+
+        return lax.fori_loop(0, n, substep, carry), local
+
+    return advance
+
+
+class Substeps(NamedTuple):
+    """What the loop over substeps that the program chooses carries."""
+
+    carry: Carry
+    t: jax.Array
+    """f64: the start of the next one."""
+    taken: jax.Array
+    """int32"""
+    proposal: jax.Array | float = jnp.nan
+    """f64: the size that the last pair of halves proposes for the next, NaN before the first."""
+
+
+def run_substeps(
+    take: Callable[[Substeps], Substeps],
+    start: Substeps,
+    end: jax.Array,
+    limits: StepLimits,
+) -> Carry:
+    """Take substeps until one reaches `end`, and return the carry after the last.
+
+    The loop also ends at a fault, when a record does not fit, and after `MOST_SUBSTEPS`, which
+    is the failure `ReturnCode.MaxIters`.
+    """
+
+    def keep_going(state: Substeps) -> jax.Array:
+        carry = state.carry
+        usable = (carry.status.code == ReturnCode.Success) & ~carry.records.full
+        return (state.t < end) & usable & (state.taken < MOST_SUBSTEPS)
+
+    state = lax.while_loop(keep_going, take, start)
+    unfinished = (state.t < end) & (state.taken >= MOST_SUBSTEPS)
+    return limits.fault(state.carry, state.t, unfinished, ReturnCode.MaxIters)
+
+
+def _with_limited_substeps(
+    node: SubcycleNode, context: BuildContext, staged: "Staged"
+) -> NodeFunction:
+    """Return the function of a `subcycle` node whose substeps its limits choose."""
+    limits = StepLimits.of(node.limits, node.resolution, node.id, context)
+
+    def advance(
+        carry: Carry, local: Local, interval: Interval, inputs: SegmentInputs
+    ) -> tuple[Carry, Local]:
+        def substep(state: Substeps) -> Substeps:
+            carry, t, taken, _ = state
+            carry, passed = staged.lead(carry, local, t, inputs)
+            carry, end = limits.next_end(carry, t, interval.t1, inputs)
+            part = make_interval(t, end, interval.macro_dt)
+            carry = staged.rest(carry, local, passed, part, inputs)
+            return Substeps(carry, end, taken + 1)
+
+        start = Substeps(carry, interval.t0, jnp.int32(0))
+        return run_substeps(substep, start, interval.t1, limits), local
+
+    return advance
+
+
+def _with_doubled_substeps(
+    node: SubcycleNode, context: BuildContext, staged: "Staged"
+) -> NodeFunction:
+    """Return the function of a `subcycle` node whose tolerance chooses its substeps, in pairs."""
+    limits = StepLimits.of(node.limits, node.resolution, node.id, context)
+    doubling = StepDoubling.of(node, context, staged, limits)
+
+    def advance(
+        carry: Carry, local: Local, interval: Interval, inputs: SegmentInputs
+    ) -> tuple[Carry, Local]:
+        def pair(state: Substeps) -> Substeps:
+            carry, t, taken, proposal = state
+            carry, passed = staged.lead(carry, local, t, inputs)
+            carry, least, _ = limits.smallest(carry, t, inputs)
+            most = jnp.minimum(least, interval.t1 - t)
+            carry, size = lax.cond(
+                jnp.isnan(proposal),
+                lambda carry: doubling.first_size(carry, local, t, most, interval, inputs),
+                lambda carry: (carry, jnp.asarray(proposal)),
+                carry,
+            )
+            made = doubling.accepted_pair(
+                carry, size, local, passed, t, most, interval, inputs, MOST_SUBSTEPS - taken
+            )
+            reached = jnp.where(made.accepted, made.end, t)
+            return Substeps(made.carry, reached, taken + made.trials, made.proposal)
+
+        start = Substeps(carry, interval.t0, jnp.int32(0), jnp.float64(jnp.nan))
+        return run_substeps(pair, start, interval.t1, limits), local
+
+    return advance

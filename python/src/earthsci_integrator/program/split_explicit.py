@@ -110,7 +110,7 @@ class _Implicit:
         )
         return cls(
             build_linearization(leaf, context, operator.writes),
-            newton_options(tolerances_of(leaf, operator.writes, context), adaptive=False),
+            newton_options(tolerances_of(leaf.control, operator.writes, context), adaptive=False),
         )
 
 

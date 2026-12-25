@@ -385,8 +385,8 @@ def edited(directory, change):
     "change, message",
     [
         (
-            lambda raw: raw["operators"]["all"].update(held=["M.a"]),
-            "observeds held during a step.*'root'",
+            lambda raw: raw["operators"]["all"].update(lagged=["M.a"]),
+            "observeds that are lagged.*'root'",
         ),
         (lambda raw: raw["operators"]["all"].update(kind="condition"), "kind 'condition'"),
     ],

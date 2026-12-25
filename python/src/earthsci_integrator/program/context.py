@@ -4,16 +4,17 @@ A program holds integers where the host holds names. The numbers are fixed when 
 is built, and every part of the runtime takes them from here.
 """
 
+from collections import Counter
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
-from functools import cached_property
+from functools import cached_property, partial
 from typing import cast
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 
-from ..operators.interface import MapOperator, ReadingMap
+from ..operators.interface import MapOperator, ReadingMap, SamplingOperator
 from ..problem import Problem, RunOptions, RunSpec
 from ..schedule import (
     EveryNode,
@@ -23,6 +24,7 @@ from ..schedule import (
     SolveNode,
     SplitExplicitNode,
     StepOptions,
+    StrangNode,
     SubcycleNode,
     children,
     walk,
@@ -48,17 +50,18 @@ class BuildContext:
     table_numbers: Mapping[str, int]
     """Those whose steps the host computes: the first entries of `SegmentInputs.tables`."""
     subcycle_numbers: Mapping[str, int]
-    """`subcycle` nodes of `n` equal substeps, whose tables follow those of the leaves."""
+    """`subcycle` nodes whose substeps the host has: their tables follow those of the leaves.
+    In a replay these are all of them."""
     adaptive_numbers: Mapping[str, int]
     """Those that choose their steps from an error estimate: the entries of `Carry.leaves`.
     A replay has none, because all of its leaves have tables."""
     solve_numbers: Mapping[str, int]
     """`solve` nodes: the entries of `Carry.warm`."""
     every_numbers: Mapping[str, int]
-    """`every` nodes: the entries of `Carry.fired` and the columns of `SegmentInputs.fires`."""
+    """`every` nodes: the entries of `Carry.fired`."""
     held_numbers: Mapping[tuple[str, str], int]
-    """The frozen operators with a period of `split_explicit` nodes, by the ids of the node and
-    the operator: the entries of `Carry.held`."""
+    """The frozen operators with a period, by the ids of the node and the operator: the entries
+    of `Carry.held`."""
 
     integrand: Integrand | None
     """The functional that the run accumulates over time."""
@@ -66,6 +69,8 @@ class BuildContext:
     in_parts: bool = False
     """Whether data can change inside a macro step, which is then cut into parts
     (`MacroParts`). Only a leaf that is the whole schedule lands on such times."""
+    replayed: bool = False
+    """Whether every choice of the run is taken from a tape."""
     for_adjoint: bool = False
     """Whether this is a replay that keeps what the adjoint of its steps reads."""
     map_numbers: Mapping[str, int] = field(default_factory=dict)
@@ -73,13 +78,54 @@ class BuildContext:
     follow those of the tables."""
 
     @property
+    def has_limited_steps(self) -> bool:
+        """Whether the program finds the macro steps, from limits."""
+        return bool(self.config.step.limits) and not self.replayed
+
+    @property
+    def chosen_subcycles(self) -> tuple[SubcycleNode, ...]:
+        """The `subcycle` nodes whose substeps the program chooses, and records for the host."""
+        return tuple(
+            node
+            for node in walk(self.config.schedule)
+            if isinstance(node, SubcycleNode) and node.n is None and not self.replayed
+        )
+
+    @cached_property
+    def trial_observeds(self) -> Mapping[tuple[str, str], jax.ShapeDtypeStruct]:
+        """The observeds that a leaf below a `subcycle` node with `tolerance.hold` holds over each
+        trial, by the ids of the leaf and the observed: the entries of `Carry.trial`."""
+        found = {}
+        problem, t = self.problem, jax.ShapeDtypeStruct((), np.float64)
+        for node in walk(self.config.schedule):
+            if not isinstance(node, SubcycleNode) or node.tolerance is None:
+                continue
+            for leaf in walk(node.child):
+                for name in leaf.evaluated if isinstance(leaf, StepOptions) else ():
+                    operator = problem.operators[name]
+                    names = tuple(
+                        each
+                        for each in getattr(operator, "observeds", ())
+                        if each in node.tolerance.hold
+                    )
+                    if names:
+                        sample = partial(cast(SamplingOperator, operator).sample, names)
+                        args = problem.u0, problem.p, t, self.buffer_shapes
+                        values = jax.eval_shape(sample, *args).values
+                        found.update({(leaf.id, each): values[each] for each in names})
+        return found
+
+    @property
     def map_cursors(self) -> int:
         """The position in `Carry.cursors` of the first map."""
         return len(self.table_numbers) + len(self.subcycle_numbers)
 
     def positions(self, node: StepOptions) -> np.ndarray:
-        """Return the canonical positions of a leaf's states, ascending."""
-        writes = [self.problem.operators[name].writes for name in node.operators]
+        """Return the canonical positions of a leaf's states, ascending.
+
+        A state that only a frozen operator advances is one of them.
+        """
+        writes = [self.problem.operators[name].writes for name in node.evaluated]
         return np.unique(np.concatenate(writes))
 
     @property
@@ -125,13 +171,23 @@ class BuildContext:
     @cached_property
     def clip_bytes(self) -> int:
         """The bytes of a row of `ClipRecords.states`: a bit for each state of the largest leaf
-        that clips its states, or 0 for a run that keeps no history."""
+        that clips its states, or 0 for a run that records no clipping."""
         sizes = [
             self.positions(node).size
             for node in walk(self.config.schedule)
             if isinstance(node, StepOptions) and node.domain.clips
         ]
-        return (max(sizes, default=0) + 7) // 8 if self.options.history else 0
+        records = self.options.history and not self.replayed
+        return (max(sizes, default=0) + 7) // 8 if records else 0
+
+    @property
+    def recorded_leaves(self) -> tuple[str, ...]:
+        """The leaves whose steps the program computes, and records for the host."""
+        return tuple(
+            node.id
+            for node in walk(self.config.schedule)
+            if isinstance(node, StepOptions) and node.id not in self.table_numbers
+        )
 
 
 def build_context(
@@ -156,7 +212,9 @@ def build_context(
         ),
         table_numbers=_number(leaf.id for leaf in leaves if replayed or leaf.id in timed),
         subcycle_numbers=_number(
-            node.id for node in nodes if isinstance(node, SubcycleNode) and node.id in timed
+            node.id
+            for node in nodes
+            if isinstance(node, SubcycleNode) and (replayed or node.id in timed)
         ),
         adaptive_numbers=_number(leaf.id for leaf in leaves if leaf.is_adaptive and not replayed),
         solve_numbers=_number(node.id for node in nodes if isinstance(node, SolveNode)),
@@ -164,18 +222,21 @@ def build_context(
         held_numbers=_number(
             (node.id, entry.operator)
             for node in nodes
-            if isinstance(node, SplitExplicitNode)
+            if isinstance(node, StepOptions | SplitExplicitNode)
             for entry in node.frozen
             if entry.period is not None
         ),
         integrand=Integrand.of(spec.config, spec.problem),
         in_parts=(
             isinstance(root, StepOptions)
-            and root.dt not in ("step", "accumulated")
+            and not root.takes_one_step
             and spec.forcing_times.size > 0
+            # Every change ends a macro step that limits choose.
+            and not spec.config.step.limits
             # The reverse sweep takes every step of such a leaf as a macro step.
             and not for_adjoint
         ),
+        replayed=replayed,
         for_adjoint=for_adjoint,
         map_numbers=_number(node.id for node in nodes if for_adjoint and isinstance(node, MapNode)),
     )
@@ -185,15 +246,44 @@ def _number[Name](names: Iterable[Name]) -> dict[Name, int]:
     return {name: number for number, name in enumerate(names)}
 
 
-def _with_host_times(node: ScheduleNode, interval_known: bool) -> frozenset[str]:
+def _with_host_times(node: ScheduleNode, interval_known: bool, once: bool = True) -> frozenset[str]:
     """Return the ids of the leaves and `subcycle` nodes whose steps do not depend on the state.
 
-    `interval_known` says whether the host can compute the node's intervals.
+    `interval_known` says whether the host can compute the node's intervals, and `once` whether
+    it runs at most once in a macro step. The clock follows the last firing of an `every` node
+    from macro step to macro step only, so below one that can fire twice in the same it has no
+    times.
     """
     if isinstance(node, StepOptions):
         return frozenset({node.id} if interval_known and not node.is_adaptive else ())
     own: frozenset[str] = frozenset()
     if isinstance(node, SubcycleNode):
-        interval_known = interval_known and node.n is not None
+        interval_known, once = interval_known and node.n is not None, False
         own = frozenset({node.id} if interval_known else ())
-    return own.union(*(_with_host_times(child, interval_known) for child in children(node)))
+    elif isinstance(node, EveryNode):
+        interval_known = interval_known and once
+    below = children(node)
+    return own.union(
+        *(
+            _with_host_times(
+                child, interval_known, once and not (isinstance(node, StrangNode) and i > 0)
+            )
+            for i, child in enumerate(reversed(below))
+        )
+    )
+
+
+def visits_per_macro_step(node: ScheduleNode) -> Counter[str]:
+    """Return how often a node and each below it run in a macro step, at most.
+
+    Substeps that the program chooses count as one.
+    """
+    visits = Counter({node.id: 1})
+    below = children(node)
+    for i, child in enumerate(reversed(below)):
+        times = 2 if isinstance(node, StrangNode) and i > 0 else 1
+        if isinstance(node, SubcycleNode) and node.n is not None:
+            times = node.n
+        for node_id, count in visits_per_macro_step(child).items():
+            visits[node_id] += times * count
+    return visits

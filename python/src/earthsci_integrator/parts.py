@@ -11,6 +11,7 @@ import numpy as np
 
 from .clock import LeafSteps, MacroSteps, RunClock
 from .program.carry import MacroParts
+from .program.context import BuildContext
 
 
 @dataclass(frozen=True, kw_only=True, eq=False)
@@ -21,15 +22,31 @@ class Parts:
     """The run's times, with every part as a macro step of its own."""
     first: np.ndarray
     """int64[macro steps + 1]: the parts before each macro step, and their number."""
-    rows: MacroParts
-    """What a program is told of each part, as arrays over the parts of the run."""
+    rows: MacroParts | None
+    """What a program is told of each part, as arrays over the parts of the run. `None` for a run
+    whose macro steps cannot be cut."""
+
+    def before(self, macro_step: int) -> int:
+        """Return the number of parts before a macro step."""
+        return macro_step if self.rows is None else int(self.first[macro_step])
+
+    def begins_several(self, part: int) -> bool:
+        """Whether a part is the first of a macro step that has more."""
+        if self.rows is None:
+            return False
+        macro_step = self.completed(part)
+        return bool(self.first[macro_step] == part and self.first[macro_step + 1] > part + 1)
 
     def completed(self, parts: int) -> int:
         """Return the macro steps that are completed after so many parts."""
+        if self.rows is None:
+            return parts
         return int(np.searchsorted(self.first, parts, side="right")) - 1
 
-    def of_call(self, first: int, count: int, capacity: int) -> MacroParts:
+    def of_call(self, first: int, count: int, capacity: int) -> MacroParts | None:
         """Return `SegmentInputs.parts` for `count` parts from number `first`, padded."""
+        if self.rows is None:
+            return None
 
         def padded(rows: Any) -> Any:
             result = np.zeros(capacity, rows.dtype)
@@ -39,8 +56,10 @@ class Parts:
         return MacroParts(*map(padded, self.rows))
 
 
-def cut_into_parts(clock: RunClock) -> Parts:
-    """Cut the macro steps of a run at `RunClock.changes`."""
+def cut_into_parts(clock: RunClock, context: BuildContext) -> Parts:
+    """Cut the macro steps of a run at `RunClock.changes`, if `BuildContext.in_parts` holds."""
+    if not context.in_parts:
+        return Parts(clock=clock, first=np.arange(clock.macro.count + 1), rows=None)
     whole, changes = clock.macro.bounds, clock.changes
     bounds = np.union1d(whole, changes)
     first = np.searchsorted(bounds, whole)
@@ -63,7 +82,6 @@ def cut_into_parts(clock: RunClock) -> Parts:
             changes=changes[:0],
             stop_is_output=clock.stop_is_output & ~np.isin(clock.stops, changes),
             leaves=leaves,
-            fires=clock.fires[macro],
             output_steps=np.where(
                 clock.output_inside, np.searchsorted(bounds, outputs), first[clock.output_steps]
             ),

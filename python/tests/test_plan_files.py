@@ -20,6 +20,7 @@ from earthsci_integrator.plan import load_plan_files
 from earthsci_integrator.schedule import (
     Control,
     CoupledNode,
+    EveryNode,
     ImexPartition,
     LeafNode,
     MapNode,
@@ -116,25 +117,27 @@ def test_what_can_run_and_what_stops_the_rest(directory):
     def runs(node):
         match node:
             case LeafNode():
-                clips = node.domain.on_violation == "clip" and not node.is_adaptive
                 stages = node.domain.check_stages and tableau(node.alg).family != "rosenbrock"
-                bounded = node.domain.nonnegative and (clips or stages)
-                extras = node.frozen or node.freeze or bounded
+                bounded = node.domain.nonnegative and stages
                 scoped = node.is_adaptive and node.control.dt_scope != "global"
                 direct = node.linsolve is None or (
                     node.linsolve.kind in DIRECT_SOLVERS and node.jacobian == "symbolic"
                 )
                 double = config.precision[node.id] == PrecisionRoles()
-                return direct and double and not scoped and not extras
+                return direct and double and not scoped and not bounded
             case SequenceNode() | StrangNode() | MapNode():
                 return True
             case SubcycleNode():
-                return node.n is not None and not node.group and node.tolerance is None
+                tolerance = node.tolerance
+                located = tolerance is not None and tolerance.locate
+                return not node.group and not located
+            case EveryNode():
+                return node.hold == "none"
             case _:
                 return False
 
     stopped = [node.id for node in walk(config.schedule) if not runs(node)]
-    if not stopped and not (config.step.limits or config.output or config.restart):
+    if not stopped and not (config.output or config.restart):
         require_supported(config)
         return
     with pytest.raises(UnsupportedError) as error:

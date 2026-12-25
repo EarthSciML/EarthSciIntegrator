@@ -28,6 +28,11 @@ class ForcingEpochs(NamedTuple):
     kept: Forcing = ()
     """More buffers, after those of `current`, that never change during a run."""
 
+    @property
+    def at_start(self) -> Forcing:
+        """The buffers of a call at the start of a step or of an interval."""
+        return self.current + self.kept
+
     def at(self, t: jax.Array) -> tuple[jax.Array, Forcing]:
         """Return the time of a stage and the buffers it reads.
 
@@ -36,7 +41,7 @@ class ForcingEpochs(NamedTuple):
         time does so on the side whose records it reads.
         """
         if all(buffer is None for buffer in self.following):
-            return t, self.current + self.kept
+            return t, self.at_start
         # The tolerance is the one by which the step was made to land there.
         reached = t >= self.start - landing_tolerance(jnp, self.start, self.start)
         chosen = tuple(
