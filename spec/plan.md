@@ -883,6 +883,8 @@ For every leaf and `coupled` node, by id, all five roles (spec/run-config.md §7
 
 A precision refusal is reported at the precision entry that set the offending role, `/precision/<key>` (for a role left unset, the entry that set the role it defaults from; for mixed declarations with no entry setting `state`, the leaf's pointer, §7.1). For a leaf whose `alg` is given, the classical-Rosenbrock check runs here; for a leaf whose `alg` is `"auto"`, it runs after §5.5.3 resolves the method (§4 "Order of refusals").
 
+A runtime refuses, when it loads the plan, a plan with a role it does not implement, and never runs it in another precision; which roles a runtime implements is a property of its stage (D307).
+
 ### 7.6 Checkpoint schedule
 
 Present exactly when the run config has `adjoint`: `{"kind": "all", "macro_steps": 0}`, a placeholder that M4 replaces (D34, D78). The adjoint rules 11 (`wrt_matches_nothing`, `wrt_bound_parameter`) are checked. At M2 the `wrt` prefixes range over: `params:` the scalar parameters other than data-fed ones (`params:numeric`: those of them with a numeric default), which are $p$ (spec/operator-interface.md §8.2); `fields:` the array parameters other than data-fed ones; `forcing:` the used data-fed parameters, those of the plan's `forcing` (§3, §4.1), so each parameter matches at most one prefix and a data-fed parameter, whatever its shape or default, matches only `forcing:`, and a `forcing:` entry that matches none is `wrt_matches_nothing`; `u0` the state. A `forcing:` entry that matches a parameter a reader without forcing products reads is `unsupported_forcing_adjoint` (spec/run-config.md §8 rule 11, D286), checked after the derived documents are known, in `wrt` order.

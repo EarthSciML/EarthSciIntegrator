@@ -1,0 +1,31 @@
+{
+  "esm_integrator": "0.1.0",
+  "description": "State and right-hand side in f32, and so the Jacobian and factors: refused at the load, spec/plan.md §7.5.",
+  "model": "model.esm",
+  "operators": {
+    "photochemistry": {
+      "select": {
+        "components": "Photo"
+      }
+    }
+  },
+  "step": {
+    "dt": 600
+  },
+  "schedule": {
+    "leaf": "photochemistry",
+    "alg": "Kvaerno4",
+    "jacobian": "symbolic",
+    "control": {
+      "reltol": 1e-06,
+      "abstol": 1e-06,
+      "dt_scope": "global"
+    }
+  },
+  "precision": {
+    "default": {
+      "state": "f32",
+      "rhs": "f32"
+    }
+  }
+}
