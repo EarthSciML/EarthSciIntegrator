@@ -150,6 +150,7 @@ impl LeafMethod {
 /// besides the time and the held inputs (D289): everything else in the model
 /// state and the parameters is a constant of the group's invocation
 /// (spec/methods.md §18.4), so a key that leaves it out decides the same.
+#[derive(Default)]
 pub(crate) struct GroupVaries {
     /// The model state's DOFs the group's nodes write.
     pub(crate) state: Vec<usize>,
@@ -174,17 +175,71 @@ struct JacAt<T> {
     matrix: MatrixStorage<T>,
 }
 
-#[derive(Default)]
 struct LeafJacobians<T> {
     // The second half must not evict the trial start used by retries.
     start: Option<Rc<JacAt<T>>>,
     recent: Option<Rc<JacAt<T>>>,
+    trial_start: Option<Rc<MatrixStorage<T>>>,
+    /// `reuse_jacobian: "trial"` (D273): the factors of `σI − J` the
+    /// first run of a pair formed, with the start and size of the step
+    /// they were formed for, by the pair and the step's index in the run,
+    /// until the second run takes them or ends.
+    factors: HashMap<(u64, usize), (LinearSolver<T>, f64, f64)>,
 }
 
+impl<T> Default for LeafJacobians<T> {
+    fn default() -> Self {
+        LeafJacobians {
+            start: None,
+            recent: None,
+            trial_start: None,
+            factors: HashMap::new(),
+        }
+    }
+}
+
+/// The state of a [`JacReuseScope`]: everything a grouped trial's leaves
+/// reuse, by the leaf's node id, and dropped with the scope.
 struct TrialJacobians<T> {
     start: u64,
-    varies: Rc<GroupVaries>,
-    leaves: HashMap<usize, LeafJacobians<T>>,
+    /// What a kept Jacobian's key compares under `reuse_jacobian: true`.
+    /// `None` under `"trial"`, which finds its Jacobian without a key:
+    /// without a list no point matches, and none is kept.
+    varies: Option<Rc<GroupVaries>>,
+    /// `reuse_jacobian: "trial"` (D273): every step of the trial uses the
+    /// start's Jacobian, and steps of one size its factors.
+    trial: bool,
+    leaves: HashMap<String, LeafJacobians<T>>,
+    /// The place in a pair of the run in progress (D273), the steps each
+    /// leaf has taken in it, and the pairs begun in this scope.
+    role: TrialRole,
+    steps: HashMap<String, usize>,
+    pairs: u64,
+}
+
+/// How a grouped subcycle's Rosenbrock leaves reuse Jacobians over a trial
+/// (`tolerance.reuse_jacobian`, spec/methods.md §18.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JacobianReuse {
+    /// `false`: every step forms its own.
+    Off,
+    /// `true` (D219): a Jacobian is reused at the same start point.
+    Start,
+    /// `"trial"` (D273): every step of a trial uses the trial start's
+    /// Jacobian, and the steps of one size share its factorization.
+    Trial,
+}
+
+/// A run's place in a grouped trial under `reuse_jacobian: "trial"`
+/// (D273): its steps factor their own `W`, or it is the first or the
+/// second run of a pair (the halves of a trial or of a location iterate),
+/// whose second run's steps take the factors of the first's steps of the
+/// same index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TrialRole {
+    Own,
+    First(u64),
+    Second(u64),
 }
 
 thread_local! {
@@ -198,14 +253,37 @@ thread_local! {
 pub(crate) struct JacReuseScope(Option<Box<dyn Any>>);
 
 impl JacReuseScope {
-    pub(crate) fn enter<T: Scalar>(start: f64, varies: Rc<GroupVaries>) -> Self {
+    pub(crate) fn enter<T: Scalar>(
+        start: f64,
+        mode: JacobianReuse,
+        varies: Rc<GroupVaries>,
+    ) -> Self {
+        debug_assert!(mode != JacobianReuse::Off);
         JacReuseScope(JAC_REUSE.with(|c| {
             c.replace(Some(Box::new(TrialJacobians::<T> {
                 start: start.to_bits(),
-                varies,
+                trial: mode == JacobianReuse::Trial,
+                varies: (mode == JacobianReuse::Start).then_some(varies),
                 leaves: HashMap::new(),
+                role: TrialRole::Own,
+                steps: HashMap::new(),
+                pairs: 0,
             })))
         }))
+    }
+
+    /// Under D273, the first run of a new pair while the guard lives.
+    /// `None` under the other modes. The scope must be the current one.
+    pub(crate) fn first_run<T: Scalar>(&self) -> Option<TrialRunScope<T>> {
+        TrialRunScope::enter(|c| {
+            c.pairs += 1;
+            TrialRole::First(c.pairs)
+        })
+    }
+
+    /// Under D273, the second run of the pair begun last.
+    pub(crate) fn second_run<T: Scalar>(&self) -> Option<TrialRunScope<T>> {
+        TrialRunScope::enter(|c| TrialRole::Second(c.pairs))
     }
 }
 
@@ -216,12 +294,90 @@ impl Drop for JacReuseScope {
     }
 }
 
+/// The current [`JacReuseScope`]'s state under D273; `None` without a scope
+/// or under another mode.
+fn with_trial<T: Scalar, R>(f: impl FnOnce(&mut TrialJacobians<T>) -> R) -> Option<R> {
+    JAC_REUSE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        let c = cache.as_mut()?.downcast_mut::<TrialJacobians<T>>()?;
+        c.trial.then(|| f(c))
+    })
+}
+
+/// A run of a pair (D273): the scope's runs are outside a pair again when it
+/// drops.
+pub(crate) struct TrialRunScope<T: Scalar>(std::marker::PhantomData<T>);
+
+impl<T: Scalar> TrialRunScope<T> {
+    fn enter(role: impl FnOnce(&mut TrialJacobians<T>) -> TrialRole) -> Option<Self> {
+        with_trial::<T, _>(|c| {
+            c.role = role(c);
+            c.steps.clear();
+        })
+        .map(|()| TrialRunScope(std::marker::PhantomData))
+    }
+}
+
+impl<T: Scalar> Drop for TrialRunScope<T> {
+    fn drop(&mut self) {
+        with_trial::<T, _>(|c| {
+            if let TrialRole::Second(pair) = c.role {
+                for leaf in c.leaves.values_mut() {
+                    leaf.factors.retain(|&(p, _), _| p != pair);
+                }
+            }
+            c.role = TrialRole::Own;
+        });
+    }
+}
+
 /// The process's counts of Rosenbrock Jacobians in step-doubling trials
 /// with `reuse_jacobian` (D219): formed and reused.
 static JAC_REUSE_STATS: [std::sync::atomic::AtomicU64; 2] = [
     std::sync::atomic::AtomicU64::new(0),
     std::sync::atomic::AtomicU64::new(0),
 ];
+
+/// The process's counts of `W` factorizations under `reuse_jacobian:
+/// "trial"` (D273): by the first run of a pair, taken by the second, and
+/// formed by the second (its first run's step failed or took fewer steps).
+static TRIAL_FACTOR_STATS: [std::sync::atomic::AtomicU64; 5] = [
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+];
+
+/// D273: whether a step from `t` of size `h` may take the factors formed
+/// for a step from `tf` of size `hf`: the sizes agree to the rounding of
+/// the times they are computed from. The halves of `[a, b]` are
+/// `m − a` and `b − m` with `m = fl(a + fl(b − a)/2)`; both differences are
+/// exact (Sterbenz) away from `t = 0`, so they differ by twice the rounding
+/// of `m`, at most `2u|m|` with `u = ε/2`; a run of more than one step
+/// sizes each step as a difference of times as well. The bound is
+/// `2ε·max(|t| + |h|, |tf| + |hf|)`, which admits that and nothing else:
+/// a step cut by an interior stop, or a different count of steps in the
+/// two runs, factors its own.
+pub(crate) fn same_trial_step_size(t: f64, h: f64, tf: f64, hf: f64) -> bool {
+    let scale = (t.abs() + h.abs()).max(tf.abs() + hf.abs());
+    (h - hf).abs() <= 2.0 * f64::EPSILON * scale
+}
+
+/// [`TRIAL_FACTOR_STATS`]: (first runs' factorizations, taken by second
+/// runs, second runs' own).
+pub fn trial_factor_stats() -> (u64, u64, u64) {
+    let l = |k: usize| TRIAL_FACTOR_STATS[k].load(std::sync::atomic::Ordering::Relaxed);
+    (l(0), l(1), l(2))
+}
+
+/// [`TRIAL_FACTOR_STATS`]: (second runs' steps whose first-run factors were
+/// for another size, steps on a reused matrix that left a non-finite state
+/// and were taken again with their own Jacobian and factors).
+pub fn trial_factor_refusals() -> (u64, u64) {
+    let l = |k: usize| TRIAL_FACTOR_STATS[k].load(std::sync::atomic::Ordering::Relaxed);
+    (l(3), l(4))
+}
 
 /// [`JAC_REUSE_STATS`]: (formed, reused).
 pub fn jacobian_reuse_stats() -> (u64, u64) {
@@ -230,7 +386,7 @@ pub fn jacobian_reuse_stats() -> (u64, u64) {
 }
 
 fn trial_jacobian<T: Scalar>(
-    leaf: usize,
+    leaf: &str,
     u: &[T],
     t: f64,
     p: &[f64],
@@ -239,8 +395,8 @@ fn trial_jacobian<T: Scalar>(
     JAC_REUSE.with(|cache| {
         let cache = cache.borrow();
         let entries = cache.as_ref()?.downcast_ref::<TrialJacobians<T>>()?;
-        let entry = entries.leaves.get(&leaf)?;
-        let GroupVaries { state, params } = &*entries.varies;
+        let entry = entries.leaves.get(leaf)?;
+        let GroupVaries { state, params } = entries.varies.as_deref()?;
         let found = entry.start.iter().chain(&entry.recent).find(|jac| {
             jac.t == t.to_bits()
                 && held_matches(&jac.held)
@@ -264,8 +420,64 @@ fn trial_jacobian<T: Scalar>(
     })
 }
 
+/// Under D273, the leaf's Jacobian at the trial start, when formed.
+fn trial_start_jacobian<T: Scalar>(leaf: &str) -> Option<Rc<MatrixStorage<T>>> {
+    with_trial::<T, _>(|c| c.leaves.get(leaf)?.trial_start.clone()).flatten()
+}
+
+fn save_trial_start_jacobian<T: Scalar>(leaf: &str, t: f64, jac: &MatrixStorage<T>) {
+    with_trial::<T, _>(|c| {
+        if t.to_bits() == c.start {
+            c.leaves.entry(leaf.to_owned()).or_default().trial_start = Some(Rc::new(jac.clone()));
+        }
+    });
+}
+
+/// Under D273, the role of the run in progress and the index of this leaf's
+/// step in it.
+fn trial_role_step<T: Scalar>(leaf: &str) -> Option<(TrialRole, usize)> {
+    with_trial::<T, _>(|c| {
+        if let Some(k) = c.steps.get_mut(leaf) {
+            *k += 1;
+            return (c.role, *k);
+        }
+        c.steps.insert(leaf.to_owned(), 0);
+        (c.role, 0)
+    })
+}
+
+/// Under D273, takes the factors the first run of `pair` formed at its
+/// step `k`, when they were formed for a step of the size of this one from
+/// `t` of size `h` ([`same_trial_step_size`]); otherwise drops them.
+fn take_trial_factor<T: Scalar>(
+    leaf: &str,
+    pair: u64,
+    k: usize,
+    t: f64,
+    h: f64,
+) -> Option<LinearSolver<T>> {
+    let (lu, hf, tf) =
+        with_trial::<T, _>(|c| c.leaves.get_mut(leaf)?.factors.remove(&(pair, k))).flatten()?;
+    if same_trial_step_size(t, h, tf, hf) {
+        Some(lu)
+    } else {
+        crate::lanes::count(&TRIAL_FACTOR_STATS[3], 1);
+        None
+    }
+}
+
+fn put_trial_factor<T: Scalar>(leaf: &str, pair: u64, k: usize, lu: (LinearSolver<T>, f64, f64)) {
+    with_trial::<T, _>(|c| {
+        c.leaves
+            .entry(leaf.to_owned())
+            .or_default()
+            .factors
+            .insert((pair, k), lu)
+    });
+}
+
 fn save_trial_jacobian<T: Scalar>(
-    leaf: usize,
+    leaf: &str,
     u: &[T],
     t: f64,
     p: &[f64],
@@ -278,8 +490,11 @@ fn save_trial_jacobian<T: Scalar>(
             .as_mut()
             .and_then(|c| c.downcast_mut::<TrialJacobians<T>>())
             .expect("the grouped trial has a Jacobian cache");
-        let GroupVaries { state, params } = &*entries.varies;
-        let entry = entries.leaves.entry(leaf).or_default();
+        let Some(varies) = entries.varies.as_deref() else {
+            return;
+        };
+        let GroupVaries { state, params } = varies;
+        let entry = entries.leaves.entry(leaf.to_owned()).or_default();
         let at = Rc::new(JacAt {
             u: state.iter().map(|&j| u[j].to_bits_u64()).collect(),
             t: t.to_bits(),
@@ -481,6 +696,10 @@ pub struct LeafSpec<T: Scalar> {
     /// IMEX Euler: per operator, whether it is in the implicit part
     /// (run-config §4.5); empty for other methods.
     pub imex_implicit: Vec<bool>,
+    /// The calls made of each of `ops` then of each of `frozen`: in a
+    /// group, by any leaf of its child that has the operator, because a
+    /// trial keeps an operator's held inputs for all of them.
+    pub(crate) calls: Vec<Vec<Call>>,
     /// Workspaces kept across invocations, one per invocation in flight.
     pub work: Mutex<Vec<LeafWork<T>>>,
     /// The model-state buffers of [`Bound`], kept across invocations, one
@@ -2026,12 +2245,14 @@ impl<T: Scalar> LeafSpec<T> {
                 }
                 (LeafMethod::Ros(m, _), MethodWork::Ros(w)) => {
                     let reuse = if m.fsal { reuse } else { None };
-                    let leaf = std::ptr::from_ref(self) as usize;
+                    let leaf = self.id.as_str();
+                    let trial = trial_reuse && with_trial::<T, _>(|_| ()).is_some();
                     let mut step = |w: &mut RosWork<T>, allow_cached| {
                         let use_cache = trial_reuse && allow_cached;
+                        let match_point = use_cache && !trial;
                         let mut reused = false;
                         let mut jac = |o: &mut MatrixStorage<T>, uu: &[T], tt: f64| {
-                            if use_cache {
+                            if match_point {
                                 let mut cached = None;
                                 b.model(uu, &[], |state, _| {
                                     cached = trial_jacobian(leaf, state, tt, call.p, |held| {
@@ -2058,7 +2279,7 @@ impl<T: Scalar> LeafSpec<T> {
                             if trial_reuse {
                                 crate::lanes::count(&JAC_REUSE_STATS[0], 1);
                             }
-                            if use_cache {
+                            if match_point {
                                 if let Some(held) = b.held_key() {
                                     b.model(uu, &[], |state, _| {
                                         save_trial_jacobian(leaf, state, tt, call.p, held, o);
@@ -2076,24 +2297,93 @@ impl<T: Scalar> LeafSpec<T> {
                             |e: &[f64], un: &[T], unew: &[T]| self.error_norm_noting(e, un, unew);
                         let norm: Option<&mut NormFn<'_, T>> =
                             if want_err { Some(&mut norm) } else { None };
-                        let out = m.step_with_end_value(
-                            w,
-                            &mut f,
-                            &mut jac,
-                            ft,
-                            u,
-                            t,
-                            h,
-                            reuse.map(|_| fsal),
-                            norm,
-                            self.ros_end_value,
-                        );
+                        let f0 = reuse.map(|_| fsal);
+                        if !(use_cache && trial) {
+                            let out = m.step_with_end_value(
+                                w,
+                                &mut f,
+                                &mut jac,
+                                ft,
+                                u,
+                                t,
+                                h,
+                                f0,
+                                norm,
+                                self.ros_end_value,
+                            );
+                            return (out, reused);
+                        }
+                        // D273: the trial start's Jacobian; the second run
+                        // of a pair takes the factors of the first's step
+                        // of the same index, formed with its step size.
+                        let role = trial_role_step::<T>(leaf);
+                        let start = trial_start_jacobian::<T>(leaf);
+                        if let Some((TrialRole::Second(pair), k)) = role {
+                            if let Some(lu) = take_trial_factor::<T>(leaf, pair, k, t, h) {
+                                crate::lanes::count(&TRIAL_FACTOR_STATS[1], 1);
+                                w.reuse_trial_factors(lu);
+                                let out = m.step_factored(
+                                    w,
+                                    &mut f,
+                                    ft,
+                                    u,
+                                    t,
+                                    h,
+                                    f0,
+                                    norm,
+                                    self.ros_end_value,
+                                );
+                                crate::profile::count(
+                                    &self.id,
+                                    crate::profile::Counter::JacobianReuses,
+                                    1,
+                                );
+                                crate::lanes::count(&JAC_REUSE_STATS[1], 1);
+                                return (out, true);
+                            }
+                        }
+                        if let Some(start) = &start {
+                            w.jac.clone_from(start);
+                            reused = true;
+                            crate::profile::count(
+                                &self.id,
+                                crate::profile::Counter::JacobianReuses,
+                                1,
+                            );
+                            crate::lanes::count(&JAC_REUSE_STATS[1], 1);
+                        } else {
+                            jac(&mut w.jac, u, t);
+                            save_trial_start_jacobian(leaf, t, &w.jac);
+                        }
+                        if m.factor_formed(w, h).is_none() {
+                            return (RosOutcome::Singular, reused);
+                        }
+                        // The first run of a pair keeps its factors for the
+                        // second's step of the same index.
+                        let out =
+                            m.step_factored(w, &mut f, ft, u, t, h, f0, norm, self.ros_end_value);
+                        match role {
+                            Some((TrialRole::First(pair), k)) => {
+                                crate::lanes::count(&TRIAL_FACTOR_STATS[0], 1);
+                                put_trial_factor(leaf, pair, k, (w.take_trial_factors(), h, t));
+                            }
+                            Some((TrialRole::Second(_), _)) => {
+                                crate::lanes::count(&TRIAL_FACTOR_STATS[2], 1);
+                            }
+                            _ => {}
+                        }
                         (out, reused)
                     };
                     let (mut o, reused) = step(w, true);
                     if reused && o == RosOutcome::Singular {
                         // No stages have run. Retry with this step's exact
                         // Jacobian, leaving the cached start intact.
+                        o = step(w, false).0;
+                    } else if reused && trial && w.unew.iter().any(|x| !x.to_f64().is_finite()) {
+                        // D273: a step on a reused Jacobian or reused factors
+                        // that leaves a non-finite state is taken again with
+                        // this step's own Jacobian and factors.
+                        crate::lanes::count(&TRIAL_FACTOR_STATS[4], 1);
                         o = step(w, false).0;
                     }
                     let tk1 = reuse.map_or(t, |c| c.0);
@@ -3094,9 +3384,10 @@ impl<T: Scalar> Bound<'_, T> {
     /// operators, and of its frozen ones, at the leaf state `u`, into the
     /// invocation's held values. Call it after [`set_step`](Bound::set_step).
     pub fn hold_inputs(&self, u: &[T], p: &[f64], t: f64) {
-        for op in self.leaf.ops.iter().chain(self.leaf.frozen.iter()) {
+        let ops = self.leaf.ops.iter().chain(self.leaf.frozen.iter());
+        for (op, calls) in ops.zip(&self.leaf.calls) {
             if op.holds() {
-                self.model(u, &[], |uu, _| op.hold(uu, p, t));
+                self.model(u, &[], |uu, _| op.hold_for(calls, uu, p, t));
             }
         }
     }
@@ -3126,11 +3417,9 @@ impl<T: Scalar> Bound<'_, T> {
     }
 
     fn visit_held_key(&self, visit: &mut dyn FnMut(&[f64]) -> bool) -> bool {
-        self.leaf
-            .ops
-            .iter()
-            .chain(&self.leaf.frozen)
-            .all(|op| op.visit_held_key(visit))
+        let mut ops = self.leaf.ops.iter().chain(&self.leaf.frozen);
+        let mut calls = self.leaf.calls.iter();
+        ops.all(|op| op.visit_held_key(calls.next().map_or(&[], |c| c), visit))
     }
 
     /// The frozen operators' sum over the leaf's DOFs, or an empty vector
@@ -3630,9 +3919,64 @@ mod tests {
     use crate::schedule::RunSpec;
     use std::path::Path;
 
+    /// D273: a second run takes the first's factors only for a step of the
+    /// size they were formed for, to the rounding of the times; a step of
+    /// another size (one cut by an interior stop) factors its own.
+    #[test]
+    fn trial_factors_are_taken_only_for_the_same_step_size() {
+        use earthsci_integrator_solvers::linalg::{LinearSolver, LinsolveKind, Structure};
+        let leaf = "astem";
+        let _scope = JacReuseScope::enter::<f64>(0.0, JacobianReuse::Trial, Rc::default());
+        let lu = || LinearSolver::<f64>::new(LinsolveKind::DenseLu, Structure::Dense, 2).unwrap();
+        let (refused, _) = trial_factor_refusals();
+        // Halves of 5e-14 at t near 6.45 differ by one unit in the last
+        // place of t, a relative 1.7 %; they are the same step size.
+        let (a, b) = (6.451634615631_f64, 6.451634615631_f64 + 1.0569e-13);
+        let m = a + (b - a) / 2.0;
+        let (h1, h2) = (m - a, b - m);
+        assert_ne!(h1, h2);
+        put_trial_factor::<f64>(leaf, 1, 0, (lu(), h1, a));
+        assert!(take_trial_factor::<f64>(leaf, 1, 0, m, h2).is_some());
+        put_trial_factor::<f64>(leaf, 1, 1, (lu(), h1, a));
+        assert!(take_trial_factor::<f64>(leaf, 1, 1, m, h1 / 2.0).is_none());
+        // Dropped, not kept for a later step.
+        assert!(take_trial_factor::<f64>(leaf, 1, 1, m, h1).is_none());
+        assert!(trial_factor_refusals().0 > refused);
+    }
+
+    #[test]
+    fn second_run_releases_unmatched_trial_factors() {
+        let scope = JacReuseScope::enter::<f64>(0.0, JacobianReuse::Trial, Rc::default());
+        let first = scope.first_run::<f64>().unwrap();
+        for k in 0..2 {
+            let lu = LinearSolver::<f64>::new(LinsolveKind::DenseLu, Structure::Dense, 2).unwrap();
+            put_trial_factor("leaf", 1, k, (lu, 0.25, k as f64 * 0.25));
+        }
+        drop(first);
+        let second = scope.second_run::<f64>().unwrap();
+        assert!(take_trial_factor::<f64>("leaf", 1, 0, 0.5, 0.25).is_some());
+        drop(second);
+        assert!(take_trial_factor::<f64>("leaf", 1, 1, 0.75, 0.25).is_none());
+    }
+
+    #[test]
+    fn trial_start_cache_stores_only_the_matrix() {
+        let _scope = JacReuseScope::enter::<f64>(0.0, JacobianReuse::Trial, Rc::default());
+        let mut jac = MatrixStorage::zeros(Structure::Dense, 1);
+        jac.add(0, 0, 2.0);
+        save_trial_start_jacobian("leaf", 0.0, &jac);
+        save_trial_start_jacobian(
+            "leaf",
+            0.5,
+            &MatrixStorage::<f64>::zeros(Structure::Dense, 1),
+        );
+        assert_eq!(*trial_start_jacobian::<f64>("leaf").unwrap(), jac);
+        assert!(trial_jacobian("leaf", &[1.0], 0.0, &[], |_| true).is_none());
+    }
+
     #[test]
     fn trial_jacobian_start_survives_midpoint_evaluations() {
-        let leaf = 1;
+        let leaf = "leaf";
         let t = 0.0;
         let u = [1.0, 2.0];
         let p = [3.0];
@@ -3640,7 +3984,7 @@ mod tests {
             state: vec![1],
             params: vec![0],
         });
-        let scope = JacReuseScope::enter::<f64>(t, varies);
+        let scope = JacReuseScope::enter::<f64>(t, JacobianReuse::Start, varies);
         let mut start = MatrixStorage::zeros(Structure::Dense, 1);
         start.add(0, 0, 2.0);
         save_trial_jacobian(leaf, &u, t, &p, vec![5], &start);
@@ -3665,16 +4009,38 @@ mod tests {
     }
 
     #[test]
+    fn a_cache_without_a_key_list_matches_no_point() {
+        let _scope = JacReuseScope::enter::<f64>(0.0, JacobianReuse::Trial, Rc::default());
+        let jac = MatrixStorage::zeros(Structure::Dense, 1);
+        save_trial_jacobian("leaf", &[1.0], 0.0, &[], vec![], &jac);
+        assert!(with_trial::<f64, _>(|c| c.leaves.is_empty()).unwrap());
+        // Check lookup independently by inserting an entry directly.
+        let at = JacAt {
+            u: vec![],
+            t: 0.0f64.to_bits(),
+            p: vec![],
+            held: vec![],
+            whole: (vec![1.0f64.to_bits()], vec![]),
+            matrix: jac,
+        };
+        with_trial::<f64, _>(|c| {
+            c.leaves.entry("leaf".to_owned()).or_default().recent = Some(Rc::new(at));
+        })
+        .unwrap();
+        assert!(trial_jacobian("leaf", &[1.0], 0.0, &[], |_| true).is_none());
+    }
+
+    #[test]
     #[should_panic(expected = "outside it differs")]
     fn trial_jacobian_checks_omitted_state_in_unit_tests() {
         let varies = Rc::new(GroupVaries {
             state: vec![0],
             params: vec![],
         });
-        let _scope = JacReuseScope::enter::<f64>(0.0, varies);
+        let _scope = JacReuseScope::enter::<f64>(0.0, JacobianReuse::Start, varies);
         let jac = MatrixStorage::zeros(Structure::Dense, 1);
-        save_trial_jacobian(1, &[1.0, 2.0], 0.0, &[], vec![], &jac);
-        let _ = trial_jacobian(1, &[1.0, 3.0], 0.0, &[], |_| true);
+        save_trial_jacobian("leaf", &[1.0, 2.0], 0.0, &[], vec![], &jac);
+        let _ = trial_jacobian("leaf", &[1.0, 3.0], 0.0, &[], |_| true);
     }
 
     #[test]
@@ -3683,13 +4049,13 @@ mod tests {
             state: vec![0, 1],
             params: vec![],
         });
-        let _scope = JacReuseScope::enter::<f64>(0.0, varies);
+        let _scope = JacReuseScope::enter::<f64>(0.0, JacobianReuse::Start, varies);
         let jac = MatrixStorage::zeros(Structure::Dense, 1);
-        save_trial_jacobian(1, &[1.0, 2.0], 0.0, &[], vec![5], &jac);
+        save_trial_jacobian("leaf", &[1.0, 2.0], 0.0, &[], vec![5], &jac);
 
         // A state mismatch would short-circuit a lookup that checks state first.
         let mut checked_held = false;
-        let cached = trial_jacobian(1, &[1.0, 3.0], 0.0, &[], |held| {
+        let cached = trial_jacobian("leaf", &[1.0, 3.0], 0.0, &[], |held| {
             checked_held = true;
             held == [6]
         });
