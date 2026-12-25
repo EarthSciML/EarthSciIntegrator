@@ -22,6 +22,7 @@ from earthsci_integrator.problem import Problem, StateLayout
 from earthsci_integrator.program import switching
 from earthsci_integrator.program.carry import initial_carry, record_buffers
 from earthsci_integrator.program.context import build_context
+from earthsci_integrator.program.forcing import ForcingEpochs
 from earthsci_integrator.program.method import Equations
 from earthsci_integrator.program.nodes import build_node
 from earthsci_integrator.program.segment import build_segment
@@ -265,7 +266,7 @@ def located(operator, size):
         states=slice(None),
         model=jnp.zeros(size),
         parameters=lambda h: jnp.ones(1),
-        forcing=(),
+        forcing=ForcingEpochs(()),
     )
     return switching.Located(surfaces, jnp.ones(1), jnp.float64(4.0)), equations
 
