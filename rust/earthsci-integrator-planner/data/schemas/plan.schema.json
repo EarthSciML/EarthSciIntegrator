@@ -565,6 +565,12 @@
                   "type": "array", "minItems": 3, "maxItems": 3,
                   "prefixItems": [{"type": "string"}, {"type": "integer"}, {"type": "integer"}]
                 }
+              },
+              "where": {
+                "description": "The band's guard: an esm expression over the names of row_idx and contracted. A point of the band where it is false has no entry (esm-jacobian-spec §4).",
+                "type": "object",
+                "required": ["op"],
+                "properties": {"op": {"type": "string"}}
               }
             }
           }

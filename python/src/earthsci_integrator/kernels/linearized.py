@@ -1,0 +1,69 @@
+"""What the linearly implicit and the implicit methods read besides the right-hand side, and
+the work that every method counts."""
+
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Any, NamedTuple
+
+import jax
+import jax.numpy as jnp
+
+from ..operators.interface import Evaluation, MatrixLayout
+from .linear import LinearSolver, shifted
+
+type Derivative = Callable[[jax.Array, jax.Array], Evaluation]
+"""A derivative of a leaf's right-hand side, from the leaf's states and the time."""
+
+
+@dataclass(frozen=True, eq=False)
+class Linearized:
+    """A leaf's derivatives in one step, with the solver for the matrices made of them.
+
+    Parameters and forcing are already bound. Both derivatives protect their results, as
+    the right-hand side does.
+    """
+
+    jac: Derivative
+    """The Jacobian, stored as `layout` says."""
+    ft: Derivative | None
+    """The partial time derivative, over the leaf's states. `None` when no operator of the
+    leaf depends on time."""
+    layout: MatrixLayout
+    """The storage of the leaf's matrices. Its positions are the leaf's states."""
+    solver: LinearSolver
+
+    def factor(self, jacobian: jax.Array, sigma: jax.Array) -> tuple[Any, jax.Array]:
+        """Factor `sigma * I - jacobian`.
+
+        Returns the factors and whether they can be used: a scalar for a dense matrix, one
+        element per cell for a block-diagonal one.
+        """
+        return self.solver.factor(shifted(self.layout, jacobian, sigma))
+
+    def solve(self, factors: Any, b: jax.Array) -> jax.Array:
+        """Solve with the factors. The result means nothing where they cannot be used."""
+        return self.solver.solve(factors, b)
+
+
+class Work(NamedTuple):
+    """The work of one step attempt, or its total, as spec/profile.md §3.2 counts it.
+
+    Every field is an int64 count. A method leaves out what it never does.
+    """
+
+    rhs: jax.Array
+    """Evaluations of the leaf's right-hand side."""
+    jacobians: jax.Array | int = 0
+    """Jacobians formed, each the sum over the leaf's operators."""
+    factorizations: jax.Array | int = 0
+    """Matrices factored. A retry without row scaling is not another one, and the blocks
+    of all cells together are one."""
+    newton_solves: jax.Array | int = 0
+    """Stage equations given to Newton's method."""
+    newton_iterations: jax.Array | int = 0
+    """Its iterations, each with one solve and one evaluation, which `rhs` counts too."""
+
+
+def no_work() -> Work:
+    """Return the total before any step attempt."""
+    return Work(*(jnp.int64(0) for _ in Work._fields))
