@@ -57,8 +57,8 @@ class BuildContext:
     every_numbers: Mapping[str, int]
     """`every` nodes: the entries of `Carry.fired` and the columns of `SegmentInputs.fires`."""
     held_numbers: Mapping[tuple[str, str], int]
-    """The frozen operators with a period of `split_explicit` nodes, by the ids of the node and
-    the operator: the entries of `Carry.held`."""
+    """The frozen operators with a period, by the ids of the node and the operator: the entries
+    of `Carry.held`."""
 
     integrand: Integrand | None
     """The functional that the run accumulates over time."""
@@ -75,8 +75,11 @@ class BuildContext:
         return len(self.table_numbers) + len(self.subcycle_numbers)
 
     def positions(self, node: StepOptions) -> np.ndarray:
-        """Return the canonical positions of a leaf's states, ascending."""
-        writes = [self.problem.operators[name].writes for name in node.operators]
+        """Return the canonical positions of a leaf's states, ascending.
+
+        A state that only a frozen operator advances is one of them.
+        """
+        writes = [self.problem.operators[name].writes for name in node.evaluated]
         return np.unique(np.concatenate(writes))
 
     @property
@@ -161,7 +164,7 @@ def build_context(
         held_numbers=_number(
             (node.id, entry.operator)
             for node in nodes
-            if isinstance(node, SplitExplicitNode)
+            if isinstance(node, StepOptions | SplitExplicitNode)
             for entry in node.frozen
             if entry.period is not None
         ),

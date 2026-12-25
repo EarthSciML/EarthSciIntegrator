@@ -931,9 +931,10 @@ def _output(raw: Json) -> Output:
 
 
 def _low_precision(node: LeafNode | SplitExplicitNode, config: RunConfig) -> bool:
+    operators = node.evaluated if isinstance(node, LeafNode) else node.operators
     return any(
         config.precision.get(name, PrecisionRoles()) != PrecisionRoles()
-        for name in ("default", node.id, *node.operators)
+        for name in ("default", node.id, *operators)
     )
 
 
@@ -965,8 +966,6 @@ _NOT_SUPPORTED: tuple[
         "dt_scope {0.control.dt_scope!r} of a leaf that chooses its own steps",
         lambda leaf, _: leaf.is_adaptive and leaf.control.dt_scope != "global",
     ),
-    (LeafNode, "the leaf option frozen", lambda leaf, _: bool(leaf.frozen)),
-    (LeafNode, "the leaf option freeze", lambda leaf, _: bool(leaf.freeze)),
     (
         LeafNode,
         "domain.check_stages of a method that is not a Rosenbrock method",

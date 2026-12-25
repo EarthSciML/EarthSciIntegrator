@@ -26,10 +26,11 @@ from ..kernels.controllers import (
     proposal_base,
     propose,
 )
+from ..kernels.explicit import first_failed
 from ..kernels.linearized import Work, no_work
 from ..kernels.norms import Tolerances, error_norm
 from ..numerics import maximum_with_nan
-from ..operators.interface import Operator, no_document_fault
+from ..operators.interface import DocumentFault, Operator, no_document_fault
 from ..schedule import LeafNode, PrecisionRoles
 from ..tableau import tableau
 from ..time_arithmetic import clamp_step, eps, stop_rule
@@ -49,6 +50,7 @@ from .integrands import Integrand
 from .method import Carried, Equations, StepMethod, StepResult, step_method
 from .records import Records, StepRecords, append_clip, append_step, write_sample
 from .status import ReturnCode, Status, first_document_fault, first_fault
+from .step_start import StepStart, Tendencies
 
 _MOST_ATTEMPTS = 1_000_000
 """The step attempts an invocation may make when `control.maxiters` does not say
@@ -84,16 +86,19 @@ class _System:
     operators: tuple[Operator, ...]
     bind: ParameterBinding
     integrand: Integrand | None
+    start: StepStart
 
     @classmethod
     def of(cls, node: LeafNode, context: BuildContext) -> "_System":
         operators = tuple(context.problem.operators[name] for name in node.operators)
+        positions = context.positions(node)
         return cls(
             node.id,
-            context.positions(node),
+            positions,
             operators,
             bind_parameters(node, context),
             context.integrand,
+            StepStart.of(node, context, positions),
         )
 
     def equations(
@@ -144,13 +149,18 @@ def _any_negative(states: jax.Array, bounded: np.ndarray) -> jax.Array:
 def _step_if(
     taken: jax.Array,
     method: StepMethod,
+    start: StepStart,
     equations: Equations,
     u: jax.Array,
     t: jax.Array,
     h: jax.Array,
     carried: Carried,
-) -> StepResult:
+    held: Tendencies,
+) -> tuple[StepResult, Tendencies]:
     """Return a method's step if `taken` holds, and otherwise one that leaves `u` as it is.
+
+    With it come the tendencies that the leaf holds if it accepts the step, which holds `held`
+    before.
 
     Every step of every leaf is made here, as a branch that the compiler does not merge with
     what is around it. A step that a leaf chose and the same step read from a table are then
@@ -159,18 +169,21 @@ def _step_if(
     other, and what is left would be rounded differently.
     """
 
-    # Traced once, because the other branch needs the shapes and an operator can be large.
-    traced, shapes = jax.make_jaxpr(
-        lambda: method.step(equations, u, t, h, carried), return_shape=True
-    )()
+    def whole() -> tuple[StepResult, Tendencies]:
+        own, now, fault = start.equations(equations, u, t, h, held)
+        made = method.step(own, u, t, h, carried)
+        return made._replace(fault=first_failed(fault, made.fault)), now
 
-    def step() -> StepResult:
+    # Traced once, because the other branch needs the shapes and an operator can be large.
+    traced, shapes = jax.make_jaxpr(whole, return_shape=True)()
+
+    def step() -> tuple[StepResult, Tendencies]:
         values = eval_jaxpr(traced.jaxpr, traced.consts)
         return jax.tree.unflatten(jax.tree.structure(shapes), values)
 
-    def stay() -> StepResult:
-        nothing = jax.tree.map(lambda x: jnp.zeros(x.shape, x.dtype), shapes)
-        return nothing._replace(u=u, fault=no_document_fault(), carried=method.start(u))
+    def stay() -> tuple[StepResult, Tendencies]:
+        nothing = jax.tree.map(lambda x: jnp.zeros(x.shape, x.dtype), shapes[0])
+        return nothing._replace(u=u, fault=no_document_fault(), carried=method.start(u)), held
 
     return lax.cond(taken, step, stay)
 
@@ -186,6 +199,7 @@ class _Progress(NamedTuple):
     u: jax.Array
     """The leaf's states."""
     carried: Carried
+    held: Tendencies
     work: Work
     integral: jax.Array
     """f64: that of the functional over the steps taken."""
@@ -232,7 +246,17 @@ def _with_table_steps(node: LeafNode, context: BuildContext, system: _System) ->
             t, h = table.t[row], table.h[row]
 
             taken = h != 0.0  # a stop step too short to compute has no size in the table
-            made = _step_if(taken, method, equations, progress.u, t, h, progress.carried)
+            made, held = _step_if(
+                taken,
+                method,
+                system.start,
+                equations,
+                progress.u,
+                t,
+                h,
+                progress.carried,
+                progress.held,
+            )
             u, carried = made.u, made.carried
             if table.clip is not None:
                 u, carried = _clip_as_recorded(table, row, made, method.start(u))
@@ -272,6 +296,7 @@ def _with_table_steps(node: LeafNode, context: BuildContext, system: _System) ->
                 done=progress.done + 1,
                 u=u,
                 carried=carried,
+                held=held,
                 work=work,
                 integral=_with_step(progress.integral, made, taken),
                 records=records,
@@ -283,6 +308,7 @@ def _with_table_steps(node: LeafNode, context: BuildContext, system: _System) ->
             done=jnp.int32(0),
             u=u,
             carried=method.start(u),
+            held=system.start.tendencies(carry.held),
             work=no_work(),
             integral=jnp.float64(0.0),
             records=carry.records,
@@ -302,6 +328,7 @@ def _with_table_steps(node: LeafNode, context: BuildContext, system: _System) ->
             )
         advanced = carry._replace(
             u=equations.place(end.u),
+            held=system.start.stored(carry.held, end.held),
             integrals=system.integrals(carry, interval, end.integral),
             counts=(
                 carry.counts.with_work(context.leaf_numbers[node.id], end.work)
@@ -346,6 +373,7 @@ class _Lane(NamedTuple):
     previous_accepted: jax.Array
     """bool: whether the attempt before was accepted, false before the first of the run."""
     carried: Carried
+    held: Tendencies
     next_stop: jax.Array
     """int32: the entry of `SegmentInputs.stops` that the leaf reaches next."""
     attempts: jax.Array
@@ -407,6 +435,7 @@ def _with_chosen_steps(node: LeafNode, context: BuildContext, system: _System) -
             """Return the start of the invocation, with the size of its first attempt."""
             u = carry.u[equations.states]
             t = interval.t0
+            held = system.start.tendencies(carry.held)
             memory = carry.leaves[number]
             if controller.starts_afresh:
                 memory = LeafCarry(jnp.float64(jnp.nan), controller.initial_state())
@@ -421,19 +450,20 @@ def _with_chosen_steps(node: LeafNode, context: BuildContext, system: _System) -
                 size = jnp.where(unset, clamp_step(jnp, t, given, dtmin, dtmax), size)
             else:
                 farthest = jnp.minimum(dtmax, upcoming(next_stop)[0] - t)
+
+                def estimated() -> tuple[jax.Array, jax.Array, DocumentFault]:
+                    none = jnp.float64(0.0)
+                    own, _, failed = system.start.equations(
+                        equations, u, t, none, held, extent=farthest
+                    )
+                    found = first_step(
+                        own.rhs(none), u, t, controller.order, tolerances, dtmin, farthest
+                    )
+                    return found[0], found[1], first_failed(failed, found[2])
+
                 size, calls, fault = lax.cond(
                     unset,
-                    lambda: tuple(
-                        first_step(
-                            equations.rhs(jnp.float64(0.0)),
-                            u,
-                            t,
-                            controller.order,
-                            tolerances,
-                            dtmin,
-                            farthest,
-                        )
-                    ),
+                    estimated,
                     lambda: (size, calls, no_document_fault()),
                 )
                 status = first_document_fault(status, fault, **where, node_t=t)
@@ -444,6 +474,7 @@ def _with_chosen_steps(node: LeafNode, context: BuildContext, system: _System) -
                 controller=memory.controller,
                 previous_accepted=memory.controller.accepted_any,
                 carried=method.start(u),
+                held=held,
                 next_stop=next_stop,
                 attempts=jnp.int64(0),
                 rejected_since=jnp.int32(0),
@@ -492,7 +523,17 @@ def _with_chosen_steps(node: LeafNode, context: BuildContext, system: _System) -
             skipped = allowed & lands & (h < eps(jnp, lane.t))
             computed = allowed & ~skipped
 
-            made = _step_if(computed, method, equations, lane.u, lane.t, h, lane.carried)
+            made, held = _step_if(
+                computed,
+                method,
+                system.start,
+                equations,
+                lane.u,
+                lane.t,
+                h,
+                lane.carried,
+                lane.held,
+            )
             status = first_fault(lane.status, ~allowed, code=code, **where, node_t=lane.t)
             status = first_document_fault(status, made.fault, **where, node_t=lane.t)
             computed = computed & (status.code == ReturnCode.Success)
@@ -570,6 +611,7 @@ def _with_chosen_steps(node: LeafNode, context: BuildContext, system: _System) -
                 controller=_select(computed, decision.state, lane.controller),
                 previous_accepted=advances,
                 carried=carried,
+                held=_select(accepted, held, lane.held),
                 next_stop=lane.next_stop + (advances & lands & inside),
                 attempts=lane.attempts + 1,
                 rejected_since=jnp.where(advances, 0, lane.rejected_since + rejected),
@@ -593,6 +635,7 @@ def _with_chosen_steps(node: LeafNode, context: BuildContext, system: _System) -
         counts = carry.counts
         advanced = carry._replace(
             u=equations.place(end.u),
+            held=system.start.stored(carry.held, end.held),
             integrals=system.integrals(carry, interval, end.integral),
             leaves=tuple(leaves),
             invocations=carry.invocations.at[leaf_number].add(1),
@@ -658,15 +701,13 @@ def _refuse_unsupported(node: LeafNode, context: BuildContext) -> None:
         "a leaf whose interval depends on the state": (
             not node.is_adaptive and node.id not in context.table_numbers
         ),
-        "the leaf option frozen": bool(node.frozen),
-        "the leaf option freeze": bool(node.freeze),
         "domain.check_stages of a method that is not a Rosenbrock method": (
             bool(node.domain.nonnegative) and node.domain.check_stages and family != "rosenbrock"
         ),
         "clipping to the domain at a fixed step": node.domain.clips and not node.is_adaptive,
         "a precision other than f64": any(
             precision.get(name, PrecisionRoles()) != PrecisionRoles()
-            for name in ("default", node.id, *node.operators)
+            for name in ("default", node.id, *node.evaluated)
         ),
     }
     for construct, present in refused.items():

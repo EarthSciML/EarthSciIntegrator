@@ -16,7 +16,6 @@ from earthsci_integrator.program.status import ReturnCode
 from earthsci_integrator.schedule import (
     Control,
     Domain,
-    FrozenOperator,
     MaximumLimit,
     PrecisionRoles,
     SubcycleNode,
@@ -239,8 +238,6 @@ def test_parameters_bound_to_a_step_size():
     ("options", "construct"),
     [
         ({"alg": "Tsit5", "dt": None, "control": Control(dt_scope="cell")}, "dt_scope 'cell'"),
-        ({"frozen": (FrozenOperator("quadratic"),)}, "frozen"),
-        ({"freeze": ("rate",)}, "freeze"),
         ({"domain": Domain(nonnegative="all", on_violation="clip")}, "clipping"),
         ({"domain": Domain(nonnegative="all", check_stages=True)}, "check_stages"),
     ],

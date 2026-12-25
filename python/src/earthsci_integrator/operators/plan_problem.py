@@ -32,8 +32,10 @@ _KEPT_DOCUMENT = "derived/kept.esm"
 _VALUES = "FrozenEval"
 """The component of a document whose states' derivatives are the values of observeds."""
 
-_OBSERVEDS = ("held", "lagged", "carried", "averaged", "step_start")
-"""Keys of an operator's entry that list the observeds its documents take as states."""
+_SPLIT_OBSERVEDS = ("lagged", "carried", "averaged", "step_start")
+_OBSERVEDS = ("held", *_SPLIT_OBSERVEDS)
+"""Keys of an operator's entry that list the observeds its documents take as states. Only
+`split_explicit` nodes have those of `_SPLIT_OBSERVEDS`."""
 
 
 def scheduled_operators(files: "PlanFiles") -> tuple[str, ...]:
@@ -48,8 +50,10 @@ def scheduled_operators(files: "PlanFiles") -> tuple[str, ...]:
             raise UnsupportedError(f"operator {name!r} of kind {entry['kind']!r}", node.id)
         if entry.get("invariant"):
             raise UnsupportedError(f"observeds that a solve holds constant ({name!r})", node.id)
-        if not isinstance(node, SplitExplicitNode) and any(entry.get(key) for key in _OBSERVEDS):
-            raise UnsupportedError(f"observeds held during a step (operator {name!r})", node.id)
+        if not isinstance(node, SplitExplicitNode):
+            for key in _SPLIT_OBSERVEDS:
+                if entry.get(key):
+                    raise UnsupportedError(f"observeds that are {key} (operator {name!r})", node.id)
         names[name] = None
     if not names:
         raise UnsupportedError("a plan without operators")
@@ -60,7 +64,7 @@ def _uses(root: ScheduleNode) -> Iterator[tuple[str, StepOptions | SplitExplicit
     """Yield each term operator a node names, with the node."""
     for node in walk(root):
         if isinstance(node, StepOptions | SplitExplicitNode):
-            for name in node.operators:
+            for name in node.evaluated if isinstance(node, StepOptions) else node.operators:
                 yield name, node
 
 
@@ -387,7 +391,7 @@ def _advanced_with(operator: str, files: "PlanFiles") -> frozenset[str]:
     for node in walk(files.config.schedule):
         if isinstance(node, StepOptions) and node.linsolve is not None:
             if operator in node.operators:
-                together.update(node.operators)
+                together.update(node.evaluated)
         elif isinstance(node, SplitExplicitNode):
             after = node.roles["implicit_after"]
             fast = node.fast if node.fast_alg.vertical == "implicit" else ()

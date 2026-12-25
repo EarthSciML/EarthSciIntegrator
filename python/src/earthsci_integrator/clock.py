@@ -18,6 +18,7 @@ from .operators.interface import Forcing
 from .problem import RunSpec
 from .program.carry import COUNTED_BY_HOST, ForcingEpochs, SegmentInputs, StepTable
 from .program.context import BuildContext
+from .program.step_start import changes_every_step
 from .schedule import (
     EveryNode,
     ScheduleNode,
@@ -563,7 +564,7 @@ def fixed_step_rhs_calls(clock: RunClock, context: BuildContext, last: int, firs
             reused = follows[steps][1:] & computed[1:] & computed[:-1]
             if "leaf" in node.bind_dt.values():
                 reused &= h[1:] == h[:-1]
-            if node.frozen:
+            if changes_every_step(node, context):
                 reused[:] = False
             total -= np.count_nonzero(reused)
         calls += int(total)

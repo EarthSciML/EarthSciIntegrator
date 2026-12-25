@@ -54,8 +54,9 @@ class Sampler:
 class PlannedOperator:
     """A term operator of a plan.
 
-    Its documents take the observeds that the plan holds for it as states. One that it is not
-    given has the value it has at the state of the call.
+    Its documents take the observeds that the plan holds for it as states. The schedule node
+    that calls it must give it all that they read. Only `sample` evaluates one that is not
+    given, at the state of the call.
 
     It has no Jacobian and no time derivative when the plan has no document for them, or
     when no leaf solves linear systems with it.
@@ -80,6 +81,11 @@ class PlannedOperator:
     def observeds(self) -> tuple[str, ...]:
         return tuple(name for sampler in self.samplers for name in sampler.outputs)
 
+    @property
+    def held(self) -> tuple[str, ...]:
+        """The observeds that a leaf holds for it during each step."""
+        return tuple(self.entry.get("held", ()))
+
     def given(self, values: Mapping[str, jax.Array]) -> "PlannedOperator":
         # A copy keeps the places of the Jacobian's entries, which are found only once.
         operator = copy(self)
@@ -94,7 +100,9 @@ class PlannedOperator:
         for sampler in self.samplers:
             wanted = [name for name in sampler.outputs if name in names and name not in values]
             if wanted:
-                made = self._evaluate(sampler.document, u, p, t, forcing)
+                read = self.sample(sampler.document.observeds, u, p, t, forcing)
+                made = sampler.document(u, p, t, forcing, read.values)
+                fault = first_failed(fault, read.fault)
                 fault = first_failed(fault, made.fault)
                 values |= sampler.values(made.value, wanted)
         return Samples(values, fault)
@@ -103,11 +111,12 @@ class PlannedOperator:
         self, document: BoundDocument, u: jax.Array, p: jax.Array, t: jax.Array, forcing: Forcing
     ) -> Evaluation:
         """Evaluate a document with the observeds that this operator is given."""
-        if not document.observeds:
-            return document(u, p, t, forcing)
-        samples = self.sample(document.observeds, u, p, t, forcing)
-        made = document(u, p, t, forcing, samples.values)
-        return Evaluation(made.value, first_failed(samples.fault, made.fault))
+        if missing := set(document.observeds) - self.values.keys():
+            raise ConfigError(
+                f"operator {self.name!r} is evaluated without values of the observeds "
+                f"{sorted(missing)}, which {document.path} takes as held"
+            )
+        return document(u, p, t, forcing, self.values)
 
     @property
     def structure(self) -> Mapping[str, Any]:

@@ -862,8 +862,6 @@ NOT_IMPLEMENTED = [
         "dt_scope 'cell' of a leaf that chooses its own steps",
         parse_node({"leaf": "a", "alg": "Tsit5", "control": {"dt_scope": "cell"}}),
     ),
-    ("the leaf option frozen", parse_node({**LEAF, "frozen": ["b"]})),
-    ("the leaf option freeze", parse_node({**LEAF, "freeze": ["o"]})),
     (
         "domain.check_stages of a method that is not a Rosenbrock method",
         parse_node({**LEAF, "domain": {"nonnegative": "all", "check_stages": True}}),
