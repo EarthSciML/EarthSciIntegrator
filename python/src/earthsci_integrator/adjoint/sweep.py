@@ -168,6 +168,8 @@ class Sweep:
         if spec.problem.handed:
             node = spec.problem.handed[0].node
             raise UnsupportedError("the adjoint of a plan with handed-on observeds", node)
+        if spec.config.step.limits:
+            raise UnsupportedError("the adjoint of step.limits")
         self.context = context = build_context(spec, for_adjoint=True)
         functional = adjoint_of(spec).functional
         gradient = None
