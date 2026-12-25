@@ -1895,8 +1895,8 @@ function _locate_regime(run, ctx, node, child, loc, masks, mon, ra, rm, rb, ysta
     tol = location_tol(a, b)
     sl = SwitchLocator(b - a, tol, located_phi(mon, ra), run_phi(mon, rm, rb), !isempty(mon))
     rhi = rb
-    # The regimes at the midpoint and the end of the iterate of size x.
-    function iterate(x)
+    # Only the bracket search needs the midpoint regime.
+    function iterate(x; midpoint = true)
         bx, mx = a + x, a + x / 2
         scratch = ExecCtx(ctx.k, ctx.Δmacro, copy(ctx.occ), ForwardMode(Tape(), ctrls), ctx.increment_params, nothing, ctx.min_map_time)
         half_pair = with_trial_holds(node.hold, preset) do
@@ -1905,7 +1905,7 @@ function _locate_regime(run, ctx, node, child, loc, masks, mon, ra, rm, rb, ysta
             ym = with_trial_role(() -> _rest(run, scratch, node, child, history, y0, a, mx), roles, :first, pair)
             cancelled() && return nothing
             ym, hm = _lead(run, scratch, node, child, ym, mx)
-            rmx = locate_eval(loc, ym, _params(run, ctx.mode), mx)
+            rmx = midpoint ? locate_eval(loc, ym, _params(run, ctx.mode), mx) : nothing
             cancelled() && return nothing
             with_trial_role(() -> _rest(run, scratch, node, child, hm, ym, mx, bx), roles, :second, pair), rmx
         end
@@ -1948,7 +1948,7 @@ function _locate_regime(run, ctx, node, child, loc, masks, mon, ra, rm, rb, ysta
     if x < h
         cancelled() && return nothing
         Threads.atomic_add!(LOCATE_STATS[4], 1)
-        regimes = iterate(x)
+        regimes = iterate(x; midpoint = false)
         regimes === nothing && return nothing
         past = regimes[2]
     else

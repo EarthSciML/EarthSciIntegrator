@@ -1027,4 +1027,9 @@ end
     @test abs(s - 0.01) < 1.0e-9
     @test abs(r - 0.08) < 1.0e-8
     @test located == 1
+
+    # At hi the pulse is on. Its immediate reversal is held for the next 0.05 trial.
+    _, r, located = at_limit("regime_pulse.esm", ["Box.s", "Box.r"], ["Box.on"])
+    @test abs(r - 0.05) < 1.0e-12
+    @test located == 1
 end

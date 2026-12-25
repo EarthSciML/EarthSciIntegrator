@@ -5158,9 +5158,9 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
             run_phi(mon, rm, &rb),
             !mon.is_empty(),
         );
-        // The regimes at the midpoint and the end of a run of size `$x`.
+        // Only the bracket search needs the midpoint regime.
         macro_rules! iterate {
-            ($x:expr) => {{
+            ($x:expr $(, $midpoint:ident)?) => {{
                 let (bx, mx) = (a + $x, a + $x / 2.0);
                 let trial = scope();
                 put_own(u, writes, y);
@@ -5168,7 +5168,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 self.rest(&gr.child, after, &mut history.to_vec(), u, a, mx)?;
                 drop(role);
                 let mut hm = self.lead(&gr.child, after, u, mx)?;
-                let rmx = l.eval(u, &self.p, mx)?;
+                $($midpoint = l.eval(u, &self.p, mx)?;)?
                 let role = reuse.and_then(|r| r.second_run::<T>());
                 self.rest(&gr.child, after, &mut hm, u, mx, bx)?;
                 drop(role);
@@ -5176,13 +5176,14 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 self.lead(&gr.child, after, u, bx)?;
                 let r = l.eval(u, &self.p, bx)?;
                 restore(self, mark);
-                (rmx, r)
+                r
             }};
         }
         let mut rhi = None;
         while let Some(x) = loc.next() {
             crate::lanes::count(&LOCATE_STATS[2], 1);
-            let (rmx, r) = iterate!(x);
+            let rmx;
+            let r = iterate!(x, rmx);
             // D215: switched at its midpoint or its end.
             let switched = l.changed(masks, ra, &rmx).iter().any(|&c| c)
                 || l.changed(masks, ra, &r).iter().any(|&c| c);
@@ -5208,7 +5209,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
             (h, rb.clone())
         } else {
             crate::lanes::count(&LOCATE_STATS[3], 1);
-            (x, iterate!(x).1)
+            (x, iterate!(x))
         };
         if l.changed(masks, ra, &past).iter().any(|&c| c) {
             return Ok((loc.lo(), x, past));

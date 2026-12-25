@@ -381,4 +381,18 @@ fn an_amount_at_its_limit_after_a_switch() {
         (s - 0.01).abs() < 1e-9 && (r - 0.08).abs() < 1e-8 && located == 1,
         "two_tests: s = {s} vs 0.01, r = {r}, {located} located switches"
     );
+
+    // The first midpoint catches the pulse, but the margin misses it.
+    // At hi the pulse is on, and its immediate reversal is held for the
+    // next 0.05 trial. Advancing past it would give r = 0.
+    let (_, r, located) = end(
+        "pulse",
+        "regime_pulse.esm",
+        json!(["Box.s", "Box.r"]),
+        json!(["Box.on"]),
+    );
+    assert!(
+        (r - 0.05).abs() < 1e-12 && located == 1,
+        "r = {r}, {located} switches"
+    );
 }
