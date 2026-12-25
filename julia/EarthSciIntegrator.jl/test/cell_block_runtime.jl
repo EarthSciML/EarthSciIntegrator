@@ -665,3 +665,37 @@ end
     @test run.retcode == "Success"
     @test length(_cb_leaves(run.root)) == 12
 end
+
+@testset "a sparse Jacobian's entries are summed whatever order they come in" begin
+    s = CB.cell_block_layout(5, [[1, 3, 5], [2, 4]])
+    ls = CB.LinsolveSpec(:sparse_block_lu, true)
+    entries = [(3, 1, 2.0), (3, 5, -3.0), (5, 1, 1.0), (5, 3, -1.0), (1, 3, 2.0), (3, 1, 0.25), (1, 5, 1.0), (2, 4, 0.5)]
+    function jac(list)
+        J = CB.jacobian_storage(ls, s, Float64, 5)
+        foreach(e -> CB.addentry!(J, e...), list)
+        return J
+    end
+    dense(list) = (A = zeros(5, 5); foreach(((i, j, v),) -> A[i, j] += v, list); A)
+    stored(J) = [CB._entry(J, i, j) for i in 1:5, j in 1:5]
+    first_ = jac(entries)
+    @test stored(first_) == dense(entries)
+    # The same entries in the same order take the pattern found before.
+    again = jac(entries)
+    @test CB.seal!(again) === CB.seal!(first_)
+    # Another order, the first few only, one more, and one that leaves the
+    # pattern half way.
+    for list in (reverse(entries), entries[1:4], [entries; (4, 2, 7.0)], [entries[1:3]; (1, 5, 4.0); entries[4:end]])
+        @test stored(jac(list)) == dense(list)
+    end
+    # Entries added after the matrix was read, to it and not to its copy.
+    copied = CB._jac_snapshot(again)
+    CB.addentry!(again, 4, 2, 7.0)
+    @test stored(again) == dense([entries; (4, 2, 7.0)])
+    @test stored(copied) == dense(entries)
+    @test_throws ArgumentError CB.addentry!(jac(entries[1:3]), 1, 2, 1.0)
+    # A factorization leaves the Jacobian and its W as they are.
+    W = CB.form_W(copied, 40.0)
+    before = copy(W.nz)
+    @test CB.issuccess_lu(CB.lu_factor(W, true))
+    @test W.nz == before && stored(copied) == dense(entries)
+end

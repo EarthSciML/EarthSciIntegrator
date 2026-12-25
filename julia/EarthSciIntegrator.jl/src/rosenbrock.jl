@@ -323,19 +323,10 @@ _jac_snapshot(J::BlockJacobian) = BlockJacobian(J.ncells, J.n, copy(J.data))
 _jac_snapshot(J::StaticBlockJacobian) = StaticBlockJacobian(J.ncells, J.pattern, copy(J.data))
 _jac_snapshot(J::BandedJacobian) = BandedJacobian(J.s, J.m, J.ld, copy(J.data))
 _jac_snapshot(J::CellBlockJacobian{T}) where {T} = CellBlockJacobian{T}(J.s, copy(J.data))
-_jac_snapshot(J::SparseBlockJacobian) = SparseBlockJacobian(J.structure, [copy(c) for c in J.columns])
 _jac_snapshot(J) = deepcopy(J)
 
 _jac_copy!(J::DenseJacobian, S::DenseJacobian) = copyto!(J.A, S.A)
 _jac_copy!(J::Union{BlockJacobian, StaticBlockJacobian, BandedJacobian, CellBlockJacobian}, S) = copyto!(J.data, S.data)
-function _jac_copy!(J::SparseBlockJacobian, S::SparseBlockJacobian)
-    J.order = nothing
-    for (d, c) in zip(J.columns, S.columns)
-        empty!(d)
-        merge!(d, c)
-    end
-    return J
-end
 
 """
     rosenbrock_linearization(m, ctx, u, p, t, h) -> (J, ft, F)
