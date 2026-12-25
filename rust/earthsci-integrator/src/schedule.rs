@@ -6680,10 +6680,16 @@ impl<T: Scalar> RunSpec<T> {
         saveat: Option<&[f64]>,
         tstops: &[f64],
     ) -> Result<Self, Error> {
-        for (k, v) in [("partition", &rc.partition), ("precision", &rc.precision)] {
-            if v.is_some() {
-                return Err(Error::Unimplemented(format!("run config key {k:?} at M1")));
-            }
+        if rc.partition.is_some() {
+            return Err(Error::Unimplemented(
+                "run config key \"partition\" at M1".into(),
+            ));
+        }
+        if rc.precision.is_some() {
+            return Err(Error::Unimplemented(format!(
+                "run config key \"precision\" without a plan: {}",
+                crate::F64_ONLY
+            )));
         }
         // The filesystem plan loader puts the resolved wire format in the
         // existing output slot. Raw run-config sinks still need planning.

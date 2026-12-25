@@ -5970,6 +5970,27 @@ impl GradientFields {
     }
 }
 
+/// Refuses a plan with a precision role this runtime does not implement
+/// (spec/plan.md §7.5, D307), naming the first by node, then role.
+fn check_plan_precision(plan: &Value) -> Result<(), Error> {
+    let nodes: BTreeMap<_, _> = plan["precision"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .collect();
+    for (node, roles) in nodes {
+        let roles: BTreeMap<_, _> = roles.as_object().into_iter().flatten().collect();
+        if let Some((role, v)) = roles.into_iter().find(|(_, v)| *v != "f64") {
+            let v = v.as_str().map_or_else(|| v.to_string(), str::to_string);
+            return Err(Error::Unimplemented(format!(
+                "precision {role} = {v} on node {node}: {}",
+                crate::F64_ONLY
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// The top-level entries of a plan this runtime knows (spec/plan.md §3), in
 /// code-point order. A plan with another one is refused (D305): what the
 /// entry asks for would otherwise be left out without a word.
@@ -6014,6 +6035,30 @@ fn load_plan_from<T: Scalar>(
     src: PlanFiles<'_>,
     data: &DataOptions,
 ) -> Result<LoadedPlan<T>, Error> {
+    if std::any::TypeId::of::<T>() != std::any::TypeId::of::<f64>() {
+        return Err(Error::Unimplemented(format!(
+            "state scalar {}: {}",
+            T::NAME,
+            crate::F64_ONLY
+        )));
+    }
+    load_plan_impl(src, data, check_plan_precision)
+}
+
+#[cfg(feature = "field-work-test")]
+#[doc(hidden)]
+pub fn load_field_work_plan<T: Scalar>(
+    dir: &Path,
+    data: &DataOptions,
+) -> Result<LoadedPlan<T>, Error> {
+    load_plan_impl(PlanFiles::Dir(dir, &NO_ARRAY_SLOTS), data, |_| Ok(()))
+}
+
+fn load_plan_impl<T: Scalar>(
+    src: PlanFiles<'_>,
+    data: &DataOptions,
+    check_precision: fn(&Value) -> Result<(), Error>,
+) -> Result<LoadedPlan<T>, Error> {
     let cfg = |m: String| Error::Config(m);
     let text = src.read("plan.json").map_err(cfg)?;
     let plan: Value = serde_json::from_str(&text).map_err(|e| cfg(format!("plan.json: {e}")))?;
@@ -6028,6 +6073,7 @@ fn load_plan_from<T: Scalar>(
         )));
     }
     check_plan_entries(entries)?;
+    check_precision(&plan)?;
     let tspan = match (plan["time"]["start"].as_f64(), plan["time"]["end"].as_f64()) {
         (Some(a), Some(b)) => (a, b),
         _ => return Err(cfg("plan.json: no time interval".into())),
