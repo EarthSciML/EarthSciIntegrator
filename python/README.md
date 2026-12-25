@@ -12,7 +12,9 @@ a plan needs the `plan` extra: EarthSciAST, whose `jax` compiler builds the oper
 EarthSciIO, which reads the data. With `RunOptions(history=True)` a run keeps its tape and its checkpoints. `replay` repeats a
 run from its tape, and `Spans` runs any part of it again from a checkpoint. `gradient` returns the derivative of the
 functional that the run configuration's `adjoint` names, by the discrete adjoint, for schedules of every one-step
-method, `sequence`, `strang` and `subcycle` nodes and maps over the hand-written operators.
+method and for `sequence`, `strang` and `subcycle` nodes. The derivatives of a plan's operators come from the documents
+that the planner derived, never from JAX. A plan without output streams does not keep the `adjoint` it was made with, so
+`load_plan(directory, adjoint=...)` takes it. Plans hold no derivatives of maps or by gridded fields yet.
 A construct that is not implemented yet raises `UnsupportedError`, which names it.
 
 ## Requirements
@@ -45,7 +47,8 @@ python -m earthsci_integrator.conformance check --suite m1 --out DIR
 The result file of a case that asks for a gradient has one, unless the adjoint is not implemented.
 `tests/conformance/m1/compare_results.py` compares the files with those of the other implementations.
 
-The cases of suite `m2` run from plans, which the Rust planner makes. The tests of plans find the planner through
+The cases of suite `m2` run from plans, which the Rust planner makes. One whose case of suite `m1` asks for a
+gradient takes the same gradient of its plan. The tests of plans find the planner through
 the environment variable `EARTHSCI_PLANNER`, and are skipped without it or without the `plan` extra:
 
 ```sh
