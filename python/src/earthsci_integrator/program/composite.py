@@ -1,0 +1,186 @@
+"""The nodes that run other nodes, and the map node."""
+
+from collections.abc import Callable, Iterable
+from itertools import chain
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+from jax import lax
+from jax.extend.core import Jaxpr, subjaxprs
+
+from ..numerics import call_operator
+from ..operators.interface import Forcing
+from ..schedule import (
+    MapNode,
+    ScheduleNode,
+    SequenceNode,
+    SolveNode,
+    StepOptions,
+    StrangNode,
+    walk,
+)
+from ..time_arithmetic import midpoint
+from . import nodes
+from .bindings import as_index, bind_parameters, increment_positions, state_changes
+from .carry import Carry, Interval, Local, NodeFunction, SegmentInputs, make_interval
+from .context import BuildContext
+from .status import ReturnCode, first_document_fault
+
+_LARGE_OPERATOR = 2000
+"""The operations above which `compile_size="auto"` compiles an operator of a `strang`
+node once rather than twice. A larger program costs more to compile than a loop to run."""
+
+
+def build_sequence(node: SequenceNode, context: BuildContext) -> NodeFunction:
+    """Return the function of a `sequence` node. Without children it changes nothing."""
+    functions = [nodes.build_node(child, context) for child in node.children]
+    ids = [child.id for child in node.children]
+    # For each child, the earlier child and the states of each increment it reads.
+    reads: list[list[tuple[int, np.ndarray]]] = [
+        [
+            (ids.index(binding.source), increment_positions(binding.states, child.id, context))
+            for binding in child.uses_increment
+        ]
+        if isinstance(child, StepOptions | MapNode | SolveNode)
+        else []
+        for child in node.children
+    ]
+
+    def advance(
+        carry: Carry, local: Local, interval: Interval, inputs: SegmentInputs
+    ) -> tuple[Carry, Local]:
+        states = [carry.u]  # before the first child and after each
+        for function, sources in zip(functions, reads, strict=True):
+            increments = tuple(
+                state_changes(states[source], states[source + 1], positions)
+                for source, positions in sources
+            )
+            carry, _ = function(carry, local._replace(increments=increments), interval, inputs)
+            states.append(carry.u)
+        return carry, local
+
+    return advance
+
+
+def build_strang(node: StrangNode, context: BuildContext) -> NodeFunction:
+    """Return the function of a `strang` node.
+
+    All children but the last run over the first half of the interval, the last runs over
+    the whole of it, and the others run again over the second half in reverse order.
+    `context.options.compile_size` decides whether each child is traced twice or once.
+    """
+    functions = [nodes.build_node(child, context) for child in node.children]
+    last = len(functions) - 1
+    compile_size = context.options.compile_size
+
+    def advance(
+        carry: Carry, local: Local, interval: Interval, inputs: SegmentInputs
+    ) -> tuple[Carry, Local]:
+        middle = midpoint(jnp, interval.t0, interval.t1)
+        first_half = make_interval(interval.t0, middle, interval.macro_dt)
+        second_half = make_interval(middle, interval.t1, interval.macro_dt)
+        visits = [
+            *((child, first_half) for child in range(last)),
+            (last, interval),
+            *((child, second_half) for child in reversed(range(last))),
+        ]
+        once = compile_size == "loop" or (
+            compile_size == "auto"
+            and _has_large_operator(node.children[:-1], context, carry, inputs.forcing.current)
+        )
+        if not once:
+            for child, part in visits:
+                carry, local = functions[child](carry, local, part, inputs)
+            return carry, local
+
+        def visit(
+            state: tuple[Carry, Local], which: tuple[jax.Array, Interval]
+        ) -> tuple[tuple[Carry, Local], None]:
+            child, part = which
+            branches = [
+                lambda state, function=function: function(*state, part, inputs)
+                for function in functions
+            ]
+            return lax.switch(child, branches, state), None
+
+        children = jnp.array([child for child, _ in visits])
+        parts = jax.tree.map(lambda *times: jnp.stack(times), *(part for _, part in visits))
+        (carry, local), _ = lax.scan(visit, (carry, local), (children, parts))
+        return carry, local
+
+    return advance
+
+
+def build_map(node: MapNode, context: BuildContext) -> NodeFunction:
+    """Return the function of a `map` node.
+
+    The operator is evaluated at the start of the interval, from the state and parameters
+    before the map, and then all its targets are assigned at once. Nothing is assigned
+    when a check of the operator fails or an earlier node has met a fault.
+    """
+    operator = context.problem.maps[node.operator]
+    writes, param_writes = as_index(operator.writes), as_index(operator.param_writes)
+    bind = bind_parameters(node, context)
+    node_number = context.node_numbers[node.id]
+
+    def advance(
+        carry: Carry, local: Local, interval: Interval, inputs: SegmentInputs
+    ) -> tuple[Carry, Local]:
+        result = call_operator(
+            operator.apply,
+            carry.u,
+            bind(carry.p, local, interval, interval.dt),
+            interval.t0,
+            interval.dt,
+            inputs.forcing.current,
+        )
+        status = first_document_fault(
+            carry.status,
+            result.fault,
+            node=node_number,
+            macro_index=carry.clock.macro_index,
+            macro_t=carry.clock.t,
+            node_t=interval.t0,
+        )
+        usable = status.code == ReturnCode.Success
+
+        def assign(old: jax.Array, where: slice | np.ndarray, value: jax.Array) -> jax.Array:
+            return old.at[where].set(jnp.where(usable, value, old[where]))
+
+        assigned = carry._replace(
+            u=assign(carry.u, writes, result.value),
+            p=assign(carry.p, param_writes, result.parameters),
+            status=status,
+        )
+        return assigned, local
+
+    return advance
+
+
+def _has_large_operator(
+    subtrees: Iterable[ScheduleNode], context: BuildContext, carry: Carry, forcing: Forcing
+) -> bool:
+    """Whether an operator under `subtrees` has more than `_LARGE_OPERATOR` operations."""
+    problem, u, p, t = context.problem, carry.u, carry.p, carry.clock.t
+    for node in chain.from_iterable(map(walk, subtrees)):
+        sizes: Iterable[int] = ()
+        if isinstance(node, StepOptions):
+            sizes = (
+                _operations(problem.operators[name].rhs, u, p, t, forcing)
+                for name in node.operators
+            )
+        elif isinstance(node, MapNode):
+            sizes = (_operations(problem.maps[node.operator].apply, u, p, t, t, forcing),)
+        if any(size > _LARGE_OPERATOR for size in sizes):
+            return True
+    return False
+
+
+def _operations(function: Callable, *args: object) -> int:
+    """Return the number of operations JAX traces for a call, those in loop bodies once."""
+
+    def count(jaxpr: Jaxpr) -> int:
+        return len(jaxpr.eqns) + sum(map(count, subjaxprs(jaxpr)))
+
+    return count(jax.make_jaxpr(function)(*args).jaxpr)

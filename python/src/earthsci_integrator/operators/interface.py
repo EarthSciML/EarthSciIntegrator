@@ -1,0 +1,173 @@
+"""What a leaf or a map node calls (spec/operator-interface.md).
+
+An operator is a static object. A program closes over it and never takes it as an
+argument, and every call is a pure function of its arguments that JAX can trace. Where
+the specification's calls add to an output in place, these return the contribution, and
+the caller adds the contributions in the operators' declared order, starting from +0.0.
+
+Every call takes the whole model state `u` in canonical order, the parameter vector `p`,
+the time `t` in seconds and the forcing buffers.
+"""
+
+from dataclasses import dataclass, field
+from typing import Literal, NamedTuple, Protocol
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+
+type Forcing = tuple[jax.Array, ...]
+"""One binary64 buffer per data-fed parameter, in the problem's order. Empty without data."""
+
+
+class DocumentFault(NamedTuple):
+    """The first check of a document that failed in a call, if any."""
+
+    document: jax.Array
+    """int32: the document's number in `Problem.documents`."""
+    check: jax.Array
+    """int32: the number of the check in the document, or -1 when every check passed."""
+    element: jax.Array
+    """int64: the element at which it failed, in row-major order."""
+    details: jax.Array
+    """int64[4]: the subscripts the check reports."""
+
+
+def no_document_fault() -> DocumentFault:
+    """Return the record of a call in which no check failed."""
+    return DocumentFault(
+        document=jnp.int32(-1),
+        check=jnp.int32(-1),
+        element=jnp.int64(-1),
+        details=jnp.zeros(4, jnp.int64),
+    )
+
+
+class Evaluation(NamedTuple):
+    """The result of a call: its value, and whether the document's checks passed."""
+
+    value: jax.Array
+    fault: DocumentFault
+
+
+def ok(value: jax.Array) -> Evaluation:
+    """Return `value` as the result of a call that has no checks."""
+    return Evaluation(value, no_document_fault())
+
+
+class MapEvaluation(NamedTuple):
+    """The result of applying a map operator."""
+
+    value: jax.Array
+    """The new value of each state in `writes`."""
+    parameters: jax.Array
+    """The new value of each parameter in `param_writes`."""
+    mask: jax.Array
+    """uint8[n]: the discrete decisions the map took, for the tape. Often empty."""
+    fault: DocumentFault
+
+
+class MatrixLayout(Protocol):
+    """How an operator's Jacobian is stored (spec/operator-interface.md §4).
+
+    The rows and the columns both stand for the states of `positions`, in that order.
+    """
+
+    @property
+    def structure(self) -> Literal["dense", "block_diagonal", "cell_block", "column"]:
+        """The structure's name in the specification."""
+
+    @property
+    def positions(self) -> np.ndarray:
+        """int64[N]: canonical positions of the states, ascending. They include `writes`."""
+
+    @property
+    def shape(self) -> tuple[int, ...]:
+        """The shape of the array that `jac` returns."""
+
+
+@dataclass(frozen=True, eq=False)
+class DenseLayout:
+    """No structure: entry (row, column) of an array of N by N."""
+
+    positions: np.ndarray
+    structure: Literal["dense"] = field(default="dense", init=False)
+
+    @property
+    def shape(self) -> tuple[int, int]:
+        return (self.positions.size, self.positions.size)
+
+
+@dataclass(frozen=True, eq=False)
+class BlockDiagonalLayout:
+    """One block of `block_size` by `block_size` for each of `cells` cells.
+
+    State `i` of cell `c` is entry `i * cells + c` of `positions`. The array is indexed
+    (row, column, cell), so it holds the specification's order when it is flattened.
+    """
+
+    positions: np.ndarray
+    cells: int
+    block_size: int
+    structure: Literal["block_diagonal"] = field(default="block_diagonal", init=False)
+
+    @property
+    def shape(self) -> tuple[int, int, int]:
+        return (self.block_size, self.block_size, self.cells)
+
+
+class Operator(Protocol):
+    """A term operator: an additive part of the right-hand side."""
+
+    @property
+    def name(self) -> str: ...
+
+    @property
+    def writes(self) -> np.ndarray:
+        """int64: canonical positions of the states it advances, ascending."""
+
+    @property
+    def reads(self) -> np.ndarray | None:
+        """Canonical positions of the states it depends on, or `None` for unknown."""
+
+    @property
+    def depends_on_t(self) -> bool: ...
+
+    @property
+    def linear_in_u(self) -> bool:
+        """Whether its Jacobian is independent of the state."""
+
+    @property
+    def layout(self) -> MatrixLayout: ...
+
+    def rhs(self, u: jax.Array, p: jax.Array, t: jax.Array, forcing: Forcing) -> Evaluation:
+        """Return the tendency of each state in `writes`."""
+
+    def jac(self, u: jax.Array, p: jax.Array, t: jax.Array, forcing: Forcing) -> Evaluation:
+        """Return the Jacobian in the storage that `layout` describes."""
+
+    def ft(self, u: jax.Array, p: jax.Array, t: jax.Array, forcing: Forcing) -> Evaluation:
+        """Return the partial time derivative of the tendency of each state in `writes`."""
+
+
+class MapOperator(Protocol):
+    """A map operator: new values for states and parameters."""
+
+    @property
+    def name(self) -> str: ...
+
+    @property
+    def writes(self) -> np.ndarray:
+        """int64: canonical positions of the states it sets, ascending."""
+
+    @property
+    def param_writes(self) -> np.ndarray:
+        """int64: positions in the parameter vector of the parameters it sets."""
+
+    def apply(
+        self, u: jax.Array, p: jax.Array, t: jax.Array, dt: jax.Array, forcing: Forcing
+    ) -> MapEvaluation:
+        """Return the new values, all computed from the state before the map.
+
+        `dt` is the length of the map node's interval.
+        """
