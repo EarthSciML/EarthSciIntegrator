@@ -31,9 +31,6 @@ class Band:
     """The element of the row's state, for each entry."""
     columns: np.ndarray
     """The element of the column's state, for each entry."""
-    is_diagonal: bool
-    """Whether entry i is in row i and column i and is element i of the field, for every
-    element of the row's state."""
 
 
 def read_band(raw: Mapping[str, Any], layout: StateLayout) -> Band:
@@ -70,18 +67,12 @@ def read_band(raw: Mapping[str, Any], layout: StateLayout) -> Band:
             stride *= extent
         return place.ravel(order="F")[kept]
 
-    elements = places(own, shape)
-    rows = places(own[: len(row.shape)], row.shape)
-    columns = places(subscripts, column.shape)
-    every = np.arange(row.size)
     return Band(
         row=row.name,
         column=column.name,
-        elements=elements,
-        rows=rows,
-        columns=columns,
-        is_diagonal=not contracted
-        and all(np.array_equal(place, every) for place in (elements, rows, columns)),
+        elements=places(own, shape),
+        rows=places(own[: len(row.shape)], row.shape),
+        columns=places(subscripts, column.shape),
     )
 
 

@@ -1,7 +1,8 @@
 """Operators built from the derived documents of a plan (spec/operator-interface.md §8)."""
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from copy import copy
+from dataclasses import dataclass, field
 from functools import cached_property
 from typing import Any
 
@@ -10,6 +11,8 @@ import jax.numpy as jnp
 import numpy as np
 
 from ..errors import ConfigError, UnsupportedError
+from ..kernels.explicit import first_failed
+from ..kernels.linear import independent_blocks
 from ..problem import StateLayout, StateVariable
 from .bands import Band, field_size, read_band
 from .documents import BoundDocument
@@ -18,14 +21,28 @@ from .interface import (
     DenseLayout,
     Evaluation,
     Forcing,
-    MatrixLayout,
+    Samples,
+    SparseBlockLayout,
+    no_document_fault,
     ok,
 )
+
+
+@dataclass(frozen=True, eq=False)
+class Sampler:
+    """A document that computes the values of observeds."""
+
+    document: BoundDocument
+    outputs: Mapping[str, str]
+    """For each observed, the state of the document whose derivative is its value."""
 
 
 @dataclass(frozen=True, kw_only=True, eq=False)
 class PlannedOperator:
     """A term operator of a plan.
+
+    Its documents take the observeds that the plan holds for it as states. One that it is not
+    given has the value it has at the state of the call.
 
     It has no Jacobian and no time derivative when the plan has no document for them, or
     when no leaf solves linear systems with it.
@@ -42,6 +59,43 @@ class PlannedOperator:
     own_columns_only: bool
     """Whether the Jacobian document has only the bands whose column it advances."""
     time_derivative: BoundDocument | None
+    samplers: tuple[Sampler, ...] = ()
+    values: Mapping[str, jax.Array] = field(default_factory=dict)
+    """The observeds it is given, column-major."""
+
+    @cached_property
+    def observeds(self) -> tuple[str, ...]:
+        return tuple(name for sampler in self.samplers for name in sampler.outputs)
+
+    def given(self, values: Mapping[str, jax.Array]) -> "PlannedOperator":
+        # A copy keeps the places of the Jacobian's entries, which are found only once.
+        operator = copy(self)
+        object.__setattr__(operator, "values", {**self.values, **values})
+        return operator
+
+    def sample(
+        self, names: tuple[str, ...], u: jax.Array, p: jax.Array, t: jax.Array, forcing: Forcing
+    ) -> Samples:
+        values = {name: self.values[name] for name in names if name in self.values}
+        fault = no_document_fault()
+        for sampler in self.samplers:
+            wanted = [name for name in sampler.outputs if name in names and name not in values]
+            if wanted:
+                made = self._evaluate(sampler.document, u, p, t, forcing)
+                fault = first_failed(fault, made.fault)
+                for name in wanted:
+                    values[name] = sampler.document.take(made.value, [sampler.outputs[name]])
+        return Samples(values, fault)
+
+    def _evaluate(
+        self, document: BoundDocument, u: jax.Array, p: jax.Array, t: jax.Array, forcing: Forcing
+    ) -> Evaluation:
+        """Evaluate a document with the observeds that this operator is given."""
+        if not document.observeds:
+            return document(u, p, t, forcing)
+        samples = self.sample(document.observeds, u, p, t, forcing)
+        made = document(u, p, t, forcing, samples.values)
+        return Evaluation(made.value, first_failed(samples.fault, made.fault))
 
     @property
     def structure(self) -> Mapping[str, Any]:
@@ -83,17 +137,45 @@ class PlannedOperator:
         return tuple(variable for variable in self.model.variables if variable.name in names)
 
     @cached_property
-    def layout(self) -> MatrixLayout:
+    def layout(self) -> DenseLayout | BlockDiagonalLayout | SparseBlockLayout:
+        """Blocks for the cells of a block-diagonal Jacobian, and for the parts of another one
+        that its entries do not join, which are its columns if it couples only the vertical."""
         states = self._coupled
         positions = _positions(states)
+        rows, columns = _joined([places for _, places in self._entries])
         shapes = {variable.shape for variable in states}
         if self.structure["class"] == "block_diagonal" and len(shapes) == 1:
-            return BlockDiagonalLayout(positions, cells=states[0].size, block_size=len(states))
-        return DenseLayout(positions)
+            cells = states[0].size
+        else:
+            cells = independent_blocks(positions.size, rows, columns)
+        if cells == 1:
+            off = rows != columns
+            return DenseLayout(positions, pattern=(rows[off], columns[off]))
+        if np.any(rows % cells != columns % cells):
+            raise ConfigError(
+                f"the Jacobian of operator {self.name!r} couples cells, and the plan says that "
+                "it is block-diagonal"
+            )
+        size = positions.size // cells
+        rows, columns = np.divmod(np.unique(rows // cells * size + columns // cells), size)
+        if rows.size == size * size:
+            return BlockDiagonalLayout(positions, cells=cells, block_size=size)
+        return SparseBlockLayout(positions, cells, rows, columns)
 
     @cached_property
     def _bands(self) -> tuple[Band, ...]:
         return tuple(read_band(raw, self.model) for raw in self.structure["bands"])
+
+    @cached_property
+    def _entries(self) -> tuple[tuple[int, tuple[np.ndarray, np.ndarray]], ...]:
+        """For each band between coupled states: its number in the plan, counted from 0, and
+        the row and the column of each of its elements."""
+        offsets = _offsets(self._coupled)
+        return tuple(
+            (number, (offsets[band.row][0] + band.rows, offsets[band.column][0] + band.columns))
+            for number, band in enumerate(self._bands)
+            if band.column in offsets
+        )
 
     @cached_property
     def _placement(self) -> "Placement":
@@ -102,18 +184,28 @@ class PlannedOperator:
         own = set(self.entry["writes"])
         if self.own_columns_only and not own >= set(coupled):
             raise ConfigError(
-                f"{self.jacobian.document.path} has no derivatives by "
+                f"{self.jacobian.path} has no derivatives by "
                 f"{sorted(set(coupled) - own)}, which a leaf of operator {self.name!r} advances"
             )
-        bands, fields, number = [], [], 0
-        for raw, band in zip(self.structure["bands"], self._bands, strict=True):
-            if self.own_columns_only and band.column not in own:
-                continue
-            number += 1
-            if band.column in coupled:
-                bands.append(band)
-                fields.append(_field(self.jacobian, number, field_size(raw, coupled[band.row])))
-        return Placement.of(bands, fields, self._coupled, self.layout)
+        # The document numbers the bands that it has.
+        has = [band.column in own or not self.own_columns_only for band in self._bands]
+        layout, size = self.layout, self.layout.positions.size
+        found = []
+        for number, (rows, columns) in self._entries:
+            raw, band = self.structure["bands"][number], self._bands[number]
+            start = _field(
+                self.jacobian, sum(has[: number + 1]), field_size(raw, coupled[band.row])
+            )
+            if isinstance(layout, DenseLayout):
+                places = rows * size + columns
+            else:
+                block = size // layout.cells
+                entry = rows // layout.cells * block + columns // layout.cells
+                if isinstance(layout, SparseBlockLayout):
+                    entry = np.searchsorted(layout.rows * block + layout.columns, entry)
+                places = entry * layout.cells + rows % layout.cells
+            found.append((start + band.elements, places))
+        return Placement.of(found, layout.shape)
 
     @cached_property
     def _time_parts(self) -> tuple[tuple[slice, slice], ...]:
@@ -130,13 +222,13 @@ class PlannedOperator:
 
     def rhs(self, u: jax.Array, p: jax.Array, t: jax.Array, forcing: Forcing) -> Evaluation:
         document = self.right_hand_side
-        values, fault = document(u, p, t, forcing)
+        values, fault = self._evaluate(document, u, p, t, forcing)
         return Evaluation(document.take(values, [state.name for state in self.written]), fault)
 
     def jac(self, u: jax.Array, p: jax.Array, t: jax.Array, forcing: Forcing) -> Evaluation:
         if self.jacobian is None:
             raise UnsupportedError(f"a Jacobian of operator {self.name!r}, which has none")
-        values, fault = self.jacobian(u, p, t, forcing)
+        values, fault = self._evaluate(self.jacobian, u, p, t, forcing)
         return Evaluation(self._placement.place(values), fault)
 
     def ft(self, u: jax.Array, p: jax.Array, t: jax.Array, forcing: Forcing) -> Evaluation:
@@ -145,7 +237,7 @@ class PlannedOperator:
             return ok(result)
         if self.time_derivative is None:
             raise UnsupportedError(f"a time derivative of operator {self.name!r}, which has none")
-        values, fault = self.time_derivative(u, p, t, forcing)
+        values, fault = self._evaluate(self.time_derivative, u, p, t, forcing)
         for row, elements in self._time_parts:
             result = result.at[row].add(values[elements])
         return Evaluation(result, fault)
@@ -155,60 +247,41 @@ class PlannedOperator:
 class Placement:
     """How what a Jacobian document computes becomes a matrix in an operator's storage.
 
-    Bands that fill the diagonal of a block for every cell are added row by row, so that a
-    program with them has the same constants for any number of cells. The entries of the
-    others are added one by one, all at once.
+    A band that fills entries of the matrix for every cell is added one entry at a time, so
+    that a program with it has the same constants for any number of cells. The elements of
+    the other bands are added one by one, all at once.
     """
 
     shape: tuple[int, ...]
     whole: tuple[np.ndarray, np.ndarray]
-    """For each band over all cells: the start of its field, and its block entry."""
+    """For each entry a band gives for every cell: where it starts among the values, and
+    the entry's number."""
     cells: int
     single: tuple[np.ndarray, np.ndarray]
-    """For each other entry: its element among the values, and its place in the matrix."""
+    """For each other element: its place among the values and in the matrix."""
 
     @classmethod
     def of(
-        cls,
-        bands: Sequence[Band],
-        fields: Sequence[int],
-        states: Sequence[StateVariable],
-        layout: MatrixLayout,
+        cls, bands: Sequence[tuple[np.ndarray, np.ndarray]], shape: tuple[int, ...]
     ) -> "Placement":
-        """Return the placement of `bands`, whose fields start at `fields`, over `states`."""
-        offsets = _offsets(states)
-        order = {name: number for number, name in enumerate(offsets)}
-        blocks = isinstance(layout, BlockDiagonalLayout)
-        cells = layout.cells if isinstance(layout, BlockDiagonalLayout) else 1
-        whole = []
-        elements, places = [np.empty(0, np.int64)], [np.empty(0, np.int64)]
-        for band, start in zip(bands, fields, strict=True):
-            if blocks:
-                entry = order[band.row] * len(order) + order[band.column]
-                if band.is_diagonal:
-                    whole.append((start, entry))
-                    continue
-                if not np.array_equal(band.rows, band.columns):
-                    raise ConfigError(
-                        f"the Jacobian band ({band.row}, {band.column}) couples cells, and the "
-                        "plan says that the operator's Jacobian is block-diagonal"
-                    )
-                places.append(entry * cells + band.rows)
+        """Return the placement of `bands`: each the places of its elements among the values
+        and in a matrix of `shape`, whose last axis is the cells if it has blocks."""
+        cells = shape[-1]
+        whole, single = [], []
+        for elements, places in bands:
+            order = np.argsort(places, kind="stable")
+            starts, entries = elements[order][::cells], places[order][::cells] // cells
+            along = np.arange(cells)
+            if np.array_equal(elements[order], (starts[:, None] + along).ravel()) and (
+                np.array_equal(places[order], (entries[:, None] * cells + along).ravel())
+            ):
+                whole.append((starts, entries))
             else:
-                size = layout.positions.size
-                row = offsets[band.row][0] + band.rows
-                places.append(row * size + offsets[band.column][0] + band.columns)
-            elements.append(start + band.elements)
-        starts, entries = np.array(sorted(whole), np.int64).reshape(-1, 2).T
-        return cls(
-            shape=layout.shape,
-            whole=(starts, entries),
-            cells=cells,
-            single=(np.concatenate(elements), np.concatenate(places)),
-        )
+                single.append((elements, places))
+        return cls(shape, _joined(whole), cells, _joined(single))
 
     def place(self, values: jax.Array) -> jax.Array:
-        """Return the matrix. Entries in the same place are added."""
+        """Return the matrix. Elements in the same place are added."""
         matrix = jnp.zeros(self.shape, values.dtype)
         starts, entries = self.whole
         if starts.size:
@@ -226,6 +299,14 @@ class Placement:
         if elements.size:
             matrix = matrix.ravel().at[places].add(values[elements]).reshape(self.shape)
         return matrix
+
+
+def _joined(pairs: Sequence[tuple[np.ndarray, np.ndarray]]) -> tuple[np.ndarray, np.ndarray]:
+    none = np.empty(0, np.int64)
+    return (
+        np.concatenate([none, *(first for first, _ in pairs)]),
+        np.concatenate([none, *(second for _, second in pairs)]),
+    )
 
 
 def _positions(states: Sequence[StateVariable]) -> np.ndarray:
@@ -248,7 +329,5 @@ def _field(document: BoundDocument, number: int, size: int) -> int:
     name = f"JacobianEval.J_{number}"
     start, found = document.blocks.get(name, (0, None))
     if found != size:
-        raise ConfigError(
-            f"{document.document.path} has {found or 'no'} elements of {name}, not {size}"
-        )
+        raise ConfigError(f"{document.path} has {found or 'no'} elements of {name}, not {size}")
     return start

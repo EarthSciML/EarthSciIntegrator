@@ -25,6 +25,10 @@ COMPILER_MODULE = "earthsci_ast.jax_compiler"
 type Block = tuple[int, int]
 """The start of consecutive elements and their number."""
 
+type Part = Block | int | str
+"""What some consecutive elements of a document's state are: elements of the model state, a
+number of zeros, or an observed that the caller gives."""
+
 
 def missing_compiler() -> str | None:
     """Return the module without which no document can be compiled, if it is not installed."""
@@ -64,11 +68,6 @@ class CompiledDocument:
     def fixed_data(self) -> frozenset[str]:
         """The data-fed parameters whose data the program holds as constants."""
         return frozenset(self.program.baked_forcing)
-
-    def describe(self, check: int, details: Sequence[int]) -> str:
-        """Return the code and the message of a check that failed."""
-        failed = self.program.program.checks[check]
-        return f"{failed.code}: {failed.template.format(*details)} in {failed.rule}"
 
 
 def compile_document(
@@ -115,20 +114,25 @@ def compile_document(
 
 @dataclass(frozen=True, eq=False)
 class BoundDocument:
-    """A document as a function of the model state and of the model's parameters and data."""
+    """The derivatives of some of a document's states, as a function of the model state and
+    of the model's parameters and data."""
 
-    document: CompiledDocument
+    path: str
+    program: Any
+    """EarthSciAST's program of these derivatives alone."""
     number: int
     """Its number in `Problem.documents`."""
-    states: tuple[Block | int, ...]
-    """What its state vector is made of: consecutive elements of the model state, or a
-    number of zeros for states that only the document has."""
+    written: tuple[Part, ...]
+    """The states whose derivatives it computes. Zeros stand for one that is an output only,
+    which nothing reads."""
+    read: tuple[Part, ...]
+    """The other states that it reads."""
     parameters: np.ndarray | None
     """The position in the model's parameters of each of its own. `None`: the same ones."""
     forcing: tuple[int, ...]
     """The position in the model's forcing buffers of each of its own."""
     blocks: Mapping[str, Block] = field(repr=False)
-    """Where each of its states is in its state vector and in what it computes."""
+    """Where the derivative of each state is in what it computes."""
 
     @classmethod
     def bind(
@@ -138,28 +142,52 @@ class BoundDocument:
         layout: StateLayout,
         parameters: Mapping[str, float],
         forcing: Sequence[str],
+        observeds: Sequence[str] = (),
+        component: str | None = None,
     ) -> "BoundDocument":
-        """Return a document that takes the model's states, parameters and forcing buffers.
+        """Return what computes the derivatives of a document's states.
 
-        Of the document's states, those that are not in `layout` are its outputs only.
+        With `component` these are only the states of that component, which are the outputs of
+        the document and not states of the model. It takes the model's states, parameters and
+        forcing buffers, and the values of those of `observeds` that the document has as states.
         """
+        import earthsci_ast
+
         model = {variable.name: variable for variable in layout.variables}
-        blocks: dict[str, Block] = {}
-        states: list[Block | int] = []
-        offset = 0
         for name, shape in document.shapes.items():
-            size = prod(shape)
-            blocks[name] = (offset, size)
-            offset += size
-            if name not in model:
-                states = _joined(states, size)
-                continue
-            if model[name].shape != shape:
+            if name in model and model[name].shape != shape:
                 raise ConfigError(
                     f"{document.path} declares the state {name!r} with the shape {shape}, and "
                     f"the model's has {model[name].shape}"
                 )
-            states = _joined(states, (model[name].offset, size))
+
+        def parts(states: Sequence[Any]) -> tuple[Part, ...]:
+            found: list[Part] = []
+            for state in states:
+                if state.name in model:
+                    variable = model[state.name]
+                    found = _joined(found, (variable.offset, variable.size))
+                elif state.name in observeds:
+                    found.append(state.name)
+                elif component is not None and state.name.startswith(f"{component}."):
+                    found = _joined(found, prod(state.shape))
+                else:
+                    raise ConfigError(f"{document.path} reads {state.name!r}, which has no value")
+            return tuple(found)
+
+        program = document.program
+        if component is not None:
+            # The rates of the model's states, which are zeros here, are left out by origin.
+            program = earthsci_ast.select(
+                program,
+                writes=[name for name in document.shapes if name.startswith(f"{component}.")],
+                terms=[earthsci_ast.TermOrigin(component=component)],
+            )
+        blocks: dict[str, Block] = {}
+        offset = 0
+        for state in program.state_layout:
+            blocks[state.name] = (offset, prod(state.shape))
+            offset += prod(state.shape)
         names = list(parameters)
         index = []
         for name, default in document.defaults.items():
@@ -176,50 +204,70 @@ class BoundDocument:
         if unknown := sorted(set(slots) - set(forcing)):
             raise ConfigError(f"{document.path} reads data the plan does not list: {unknown}")
         return cls(
-            document=document,
+            path=document.path,
+            program=program,
             number=number,
-            states=tuple(states),
+            written=parts(program.state_layout),
+            read=parts(program.aux_layout),
             parameters=None if same else np.array(index, dtype=np.int64),
             forcing=tuple(list(forcing).index(name) for name in slots),
             blocks=blocks,
         )
 
-    def __call__(self, u: jax.Array, p: jax.Array, t: jax.Array, forcing: Forcing) -> Evaluation:
-        """Return the derivative of each of the document's states, in its own order.
+    @property
+    def observeds(self) -> tuple[str, ...]:
+        """The observeds whose values a call takes."""
+        return tuple(part for part in self.written + self.read if isinstance(part, str))
 
-        The arguments are the model's.
+    def describe(self, check: int, details: Sequence[int]) -> str:
+        """Return the code and the message of a check that failed."""
+        failed = self.program.program.checks[check]
+        return f"{failed.code}: {failed.template.format(*details)} in {failed.rule}"
+
+    def __call__(
+        self,
+        u: jax.Array,
+        p: jax.Array,
+        t: jax.Array,
+        forcing: Forcing,
+        values: Mapping[str, jax.Array] | None = None,
+    ) -> Evaluation:
+        """Return the derivatives, one state after another as `blocks` says.
+
+        `values` holds each of `observeds`, column-major. The other arguments are the model's.
         """
-        if self.states == ((0, u.size),):
-            state = u
-        else:
-            parts = [
-                jnp.zeros(part, u.dtype) if isinstance(part, int) else u[_slice(part)]
-                for part in self.states
-            ]
-            state = jnp.concatenate(parts) if parts else u[:0]
+
+        def vector(parts: tuple[Part, ...]) -> jax.Array:
+            made = [_elements(part, u, values or {}) for part in parts]
+            return made[0] if len(made) == 1 else jnp.concatenate([u[:0], *made])
+
         own = p if self.parameters is None else p[self.parameters]
-        values, record = self.document.program.fragment(
-            state, jnp.zeros(0, u.dtype), own, t, tuple(forcing[i] for i in self.forcing)
+        result, record = self.program.fragment(
+            vector(self.written),
+            vector(self.read),
+            own,
+            t,
+            tuple(forcing[i] for i in self.forcing),
         )
-        if not self.document.program.program.checks:
-            return Evaluation(values, no_document_fault())
+        if not self.program.program.checks:
+            return Evaluation(result, no_document_fault())
         number = jnp.where(record.index >= 0, jnp.int32(self.number), jnp.int32(-1))
         return Evaluation(
-            values, DocumentFault(number, record.index, record.element, record.details)
+            result, DocumentFault(number, record.index, record.element, record.details)
         )
 
     def take(self, values: jax.Array, names: Sequence[str]) -> jax.Array:
         """Return the elements of some states, one state after another."""
-        parts: list[Block | int] = []
+        parts: list[Part] = []
         for name in names:
             parts = _joined(parts, self.blocks[name])
         if parts == [(0, values.size)]:
             return values
-        slices = [values[_slice(part)] for part in parts if not isinstance(part, int)]
+        slices = [_elements(part, values, {}) for part in parts]
         return slices[0] if len(slices) == 1 else jnp.concatenate([values[:0], *slices])
 
 
-def _joined(parts: list[Block | int], new: Block | int) -> list[Block | int]:
+def _joined(parts: list[Part], new: Block | int) -> list[Part]:
     """Return `parts` and `new`, which extends the last part if it continues it."""
     if parts:
         last = parts[-1]
@@ -230,5 +278,10 @@ def _joined(parts: list[Block | int], new: Block | int) -> list[Block | int]:
     return [*parts, new]
 
 
-def _slice(block: Block) -> slice:
-    return slice(block[0], block[0] + block[1])
+def _elements(part: Part, u: jax.Array, values: Mapping[str, jax.Array]) -> jax.Array:
+    if isinstance(part, int):
+        return jnp.zeros(part, u.dtype)
+    if isinstance(part, str):
+        return values[part]
+    start, size = part
+    return u if size == u.size else u[start : start + size]
