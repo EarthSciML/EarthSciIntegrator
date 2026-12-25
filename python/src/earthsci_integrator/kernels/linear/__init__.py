@@ -132,7 +132,7 @@ def make_solver(
         if reduction is not None and spec.kind == "static_block_lu" and elimination is not None:
             return StaticBlockLU(reduction)
         if reduction is not None and spec.kind == "sparse_block_lu":
-            return ReducedBlockLU(reduction, accepts_weak=False)
+            return ReducedBlockLU(reduction, pivot=True)
     if spec.kind == "static_block_lu":
         raise ConfigError(
             f"linsolve 'static_block_lu' needs blocks with a recorded elimination order{where}"

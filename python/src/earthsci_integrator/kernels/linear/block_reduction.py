@@ -30,6 +30,7 @@ from ...operators.interface import SparseBlockLayout
 from . import equilibrate
 from .dense_fallback import solve_with_blocks, usable_with_blocks
 from .elimination import smallest_normal
+from .equilibrate import ScaledFactors
 
 LARGEST_GROWTH = 1e3
 """The largest product of a multiplier and an entry of a pivot's row, relative to the
@@ -211,6 +212,8 @@ class ReducedFactors(NamedTuple):
     """bool[cells]: whether `values` can be used. Other cells are solved densely."""
     weak: jax.Array
     """bool[cells]: whether partial pivoting would have chosen another pivot."""
+    whole: ScaledFactors | None = None
+    """The factors of whole blocks, for the cells that are not accepted, if they are kept."""
 
 
 class _Tables(NamedTuple):
@@ -360,9 +363,10 @@ class ReducedBlockLU(FixedOrder):
     Its flag has one element per cell.
     """
 
-    accepts_weak: bool = True
-    """Whether factors with a weak pivot can be used when the numbers stayed small enough. If
-    not, every solution is one that partial pivoting gives."""
+    pivot: bool = False
+    """Whether every solution must be one that partial pivoting gives. If so, no factors with a
+    weak pivot are accepted. Weak pivots are common in stiff chemistry, so the cells that have
+    them keep the factors of their whole blocks from one solve to the next."""
 
     def factor(self, matrix: jax.Array) -> tuple[ReducedFactors, jax.Array]:
         """Factor every cell's block, and say for each whether it can be solved."""
@@ -370,11 +374,25 @@ class ReducedBlockLU(FixedOrder):
         scaled = matrix * scales[self.reduction.rows[: self.reduction.entries]]
         made = self.eliminate(scaled)
         sound = ~made.weak
-        if self.accepts_weak:
+        if not self.pivot:
             sound |= made.growth <= LARGEST_GROWTH * jnp.max(jnp.abs(scaled), axis=0)
         accepted = made.usable & made.kept & sound
         factors = ReducedFactors(made.values, scales, matrix, accepted, made.weak)
-        return factors, usable_with_blocks(accepted, self._blocks(matrix), self.reduction.size)
+        if not self.pivot:
+            return factors, usable_with_blocks(accepted, self._blocks(matrix), self.reduction.size)
+
+        def whole(matrix: jax.Array) -> tuple[ScaledFactors, jax.Array]:
+            blocks = self._blocks(matrix)(jnp.arange(accepted.size))
+            return equilibrate.factor(blocks, pivot=True)
+
+        shapes = jax.eval_shape(whole, matrix)
+        kept, solvable = lax.cond(
+            jnp.all(accepted),
+            lambda _: jax.tree.map(lambda x: jnp.zeros(x.shape, x.dtype), shapes),
+            whole,
+            matrix,
+        )
+        return factors._replace(whole=kept), accepted | solvable
 
     def solve(self, factors: ReducedFactors, b: jax.Array) -> jax.Array:
         """Return the solution x of A x = b."""
@@ -414,11 +432,21 @@ class ReducedBlockLU(FixedOrder):
         """
         scaled = jnp.any(factors.scales != 1, axis=0)
         finite = jnp.all(jnp.isfinite(x), axis=0)
+        spoiled = (scaled & ~jnp.all(kept, axis=0)) | ((scaled | factors.weak) & ~finite)
+        accepted, whole = factors.accepted, factors.whole
+        if whole is not None:
+            x = lax.cond(
+                jnp.all(accepted),
+                lambda x: x,
+                lambda x: jnp.where(accepted, x, solve(whole, b, pivot=True)),
+                x,
+            )
+            spoiled, accepted = spoiled & accepted, jnp.ones_like(accepted)
         return solve_with_blocks(
             x,
             b,
-            accepted=factors.accepted,
-            spoiled=(scaled & ~jnp.all(kept, axis=0)) | ((scaled | factors.weak) & ~finite),
+            accepted=accepted,
+            spoiled=spoiled,
             blocks=self._blocks(factors.matrix),
             solve=solve,
         )
