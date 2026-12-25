@@ -13,14 +13,13 @@ from ..schedule import (
     StrangNode,
     SubcycleNode,
 )
-from . import composite, leaf, split_explicit
+from . import composite, leaf, solve_node, split_explicit
 from .carry import NodeFunction
 from .context import BuildContext
 
 _NOT_IMPLEMENTED = {
     CoupledNode: "coupled",
     EveryNode: "every",
-    SolveNode: "solve",
 }
 
 
@@ -45,6 +44,8 @@ def build_node(node: ScheduleNode, context: BuildContext) -> NodeFunction:
             return composite.build_subcycle(node, context)
         case MapNode():
             return composite.build_map(node, context)
+        case SolveNode():
+            return solve_node.build_solve(node, context)
         case SplitExplicitNode():
             return split_explicit.build_split_explicit(node, context)
         case _:

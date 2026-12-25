@@ -5,9 +5,9 @@ matrix is over the leaf's states, in the storage that the leaf's `linsolve` fact
 every operator's Jacobian is added into it.
 """
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
-from typing import Any, NamedTuple
+from typing import Any, NamedTuple, cast
 
 import jax
 import jax.numpy as jnp
@@ -31,13 +31,14 @@ from ..operators.interface import (
     DenseLayout,
     Evaluation,
     Forcing,
+    HoldingOperator,
     MatrixLayout,
     Operator,
     SparseBlockLayout,
     no_document_fault,
     places_among,
 )
-from ..schedule import LinsolveSpec, StepOptions
+from ..schedule import LinsolveSpec, SolveNode, StepOptions
 from .bindings import as_index
 from .context import BuildContext
 from .storage import (
@@ -96,6 +97,14 @@ class Linearization:
         if before.layout is self.layout:
             operator = _stored_as(operator, self.layout)
         return replace(self, entries=(_Entry(operator, add),))
+
+    def given(self, values: Mapping[str, jax.Array]) -> "Linearization":
+        """Return the same with each operator given the values of the observeds it holds."""
+        entries = tuple(
+            _Entry(cast(HoldingOperator, operator).given(values), add)
+            for operator, add in self.entries
+        )
+        return replace(self, entries=entries)
 
     def at_step(
         self, place: Callable[[jax.Array], jax.Array], p: jax.Array, forcing: Forcing
@@ -176,8 +185,28 @@ def build_linearization(
     )
 
 
+def build_solve_linearization(
+    node: SolveNode, linsolve: LinsolveSpec, context: BuildContext, operator: Operator
+) -> Linearization:
+    """Return the linearization of a `solve` node over the unknowns of `operator`.
+
+    The storage follows from `linsolve` as it does for a leaf.
+    """
+    assert linsolve.kind in SOLVE_LINSOLVES
+    couplings = getattr(operator, "couplings", None)
+    if isinstance(operator.layout, DenseLayout) and couplings and couplings.cell_axes == ():
+        linsolve = LinsolveSpec(kind="dense_lu")  # The states have one cell.
+    layout, _ = _leaf_layout(node, linsolve.kind, context, operator.writes, [operator])
+    solver = make_solver(linsolve, layout, node.id)
+    return Linearization(layout, solver, (_entry(operator, layout, node.id),))
+
+
+SOLVE_LINSOLVES = ("dense_lu", "block_lu", "sparse_block_lu")
+"""The kinds of `linsolve` that a `solve` node can have."""
+
+
 def _leaf_layout(
-    node: StepOptions,
+    node: StepOptions | SolveNode,
     kind: str,
     context: BuildContext,
     positions: np.ndarray,

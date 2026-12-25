@@ -7,7 +7,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from ..errors import UnsupportedError
-from ..schedule import MapNode, StepOptions
+from ..schedule import MapNode, SolveNode, StepOptions
 from .carry import Interval, Local
 from .context import BuildContext
 
@@ -28,7 +28,9 @@ def as_index(positions: np.ndarray) -> slice | np.ndarray:
     return positions
 
 
-def bind_parameters(node: StepOptions | MapNode, context: BuildContext) -> ParameterBinding:
+def bind_parameters(
+    node: StepOptions | MapNode | SolveNode, context: BuildContext
+) -> ParameterBinding:
     """Return the function that sets the parameters of `bind_dt` and `uses_increment`.
 
     The result holds inside the node only (spec/run-config.md §4.4 and §4.12).

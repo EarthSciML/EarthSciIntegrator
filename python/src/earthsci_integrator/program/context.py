@@ -14,7 +14,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from ..operators.interface import MapOperator, ReadingMap
-from ..problem import Problem, RunOptions, RunSpec
+from ..problem import Problem, RunOptions, RunSpec, StateVariable
 from ..schedule import (
     EveryNode,
     MapNode,
@@ -53,7 +53,7 @@ class BuildContext:
     """Those that choose their steps from an error estimate: the entries of `Carry.leaves`.
     A replay has none, because all of its leaves have tables."""
     solve_numbers: Mapping[str, int]
-    """`solve` nodes: the entries of `Carry.warm`."""
+    """`solve` nodes: the entries of `Carry.warm` and of `Counts.solves`."""
     every_numbers: Mapping[str, int]
     """`every` nodes: the entries of `Carry.fired` and the columns of `SegmentInputs.fires`."""
     held_numbers: Mapping[tuple[str, str], int]
@@ -63,6 +63,8 @@ class BuildContext:
     integrand: Integrand | None
     """The functional that the run accumulates over time."""
 
+    replayed: bool = False
+    """Whether this is a replay, in which each `solve` node takes the solution of a tape."""
     for_adjoint: bool = False
     """Whether this is a replay that keeps what the adjoint of its steps reads."""
     map_numbers: Mapping[str, int] = field(default_factory=dict)
@@ -74,10 +76,20 @@ class BuildContext:
         """The position in `Carry.cursors` of the first map."""
         return len(self.table_numbers) + len(self.subcycle_numbers)
 
-    def positions(self, node: StepOptions) -> np.ndarray:
+    @property
+    def solve_cursors(self) -> int:
+        """The position in `Carry.cursors` of the first `solve` node of a replay."""
+        return self.map_cursors + len(self.map_numbers)
+
+    def positions(self, node: StepOptions | SolveNode) -> np.ndarray:
         """Return the canonical positions of a leaf's states, ascending."""
         writes = [self.problem.operators[name].writes for name in node.operators]
         return np.unique(np.concatenate(writes))
+
+    def states(self, node: StepOptions | SolveNode) -> tuple[StateVariable, ...]:
+        """Return the states that a node advances or solves for, in the model's order."""
+        first = set(self.positions(node).tolist())
+        return tuple(state for state in self.problem.layout.variables if state.offset in first)
 
     @property
     def buffer_shapes(self) -> tuple[jax.ShapeDtypeStruct, ...]:
@@ -118,6 +130,23 @@ class BuildContext:
             if isinstance(node, MapNode)
         }
         return {node_id: size for node_id, size in sizes.items() if size > 0}
+
+    @cached_property
+    def solves(self) -> tuple[SolveNode, ...]:
+        """The `solve` nodes, in the order of `solve_numbers`."""
+        return tuple(node for node in walk(self.config.schedule) if isinstance(node, SolveNode))
+
+    def last_pass_positions(self, node: SolveNode) -> np.ndarray:
+        """Return the positions of the states that the `last_pass` of a `solve` node sets."""
+        states = [self.problem.layout.positions(state) for state, _ in node.last_pass]
+        return np.concatenate([np.empty(0, np.int64), *states])
+
+    @cached_property
+    def solve_widths(self) -> tuple[tuple[int, int], ...]:
+        """For each `solve` node, the unknowns and the values of its `last_pass`."""
+        return tuple(
+            (self.positions(node).size, self.last_pass_positions(node).size) for node in self.solves
+        )
 
     @cached_property
     def clip_bytes(self) -> int:
@@ -166,6 +195,7 @@ def build_context(
             if entry.period is not None
         ),
         integrand=Integrand.of(spec.config, spec.problem),
+        replayed=replayed,
         for_adjoint=for_adjoint,
         map_numbers=_number(node.id for node in nodes if for_adjoint and isinstance(node, MapNode)),
     )
