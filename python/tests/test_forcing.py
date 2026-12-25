@@ -30,7 +30,9 @@ from earthsci_integrator.errors import ForcingReadError
 from earthsci_integrator.forcing import DataBuffer, Epochs
 from earthsci_integrator.host import driver
 from earthsci_integrator.host.forcing import DeviceForcing
+from earthsci_integrator.operators.interface import DenseLayout, ok
 from earthsci_integrator.parts import cut_into_parts
+from earthsci_integrator.problem import Problem, StateLayout
 from earthsci_integrator.program.context import build_context
 from earthsci_integrator.program.forcing import ForcingEpochs
 from earthsci_integrator.schedule import Control, EveryNode, LinsolveSpec, MacroStep, StrangNode
@@ -45,6 +47,7 @@ from forced_problem import (
 )
 from hand_built import EXPLICIT_METHODS, leaf, plain_step
 from plain_adjoint import differentiating, differs, with_products
+from plain_run import spec_of
 
 RTOL = 1e-13
 DENSE = LinsolveSpec(kind="dense_lu")
@@ -487,6 +490,64 @@ def test_a_node_that_catches_up_across_a_change():
     late = EveryNode(id="late", period=1.0, phase=0.0, hold="none", child=leaf("a", "forced"))
     with pytest.raises(UnsupportedError, match=r"the interval of an every node.*'(late|a)'"):
         run(forced_run(late, TSPAN, 0.1))
+
+
+# A stage time that rounds to below the start of an epoch
+
+
+def test_a_stage_that_misses_the_end_of_its_step_by_rounding():
+    """A step of 0.1 from 0.7 lands on the change at 0.8, but 0.7 + 0.1 is 0.7999999999999999.
+
+    Its size is the leaf's `dt` and not the distance to the change, which is a little more, and
+    with which the sum would be 0.8. The records are 1, 2 and 4, at the times 0, 0.8 and 1.6, and the operator
+    returns their blend with the weight t / 0.8 - floor(t / 0.8). The stage at the end of the step
+    is due the record at 0.8, which is 2 (spec/operator-interface.md §8.4.1).
+
+    Here the stage gets t = 0.8 and the buffer of the records 2 and 4. The weight is 0 and the
+    value 2, exactly.
+
+    By their code, the other runtimes keep the t that was rounded, whose weight is
+    0.9999999999999999. Rust's `ForcingTimeline::select` takes any t within the landing tolerance
+    of the change to be at it, so the stage gets the records 2 and 4, and its value is 4, the
+    record after the right one. Julia's `forcing_key` finds the epoch of t without a tolerance, so
+    the stage gets the records 1 and 2, and its value is 2 to the last bits.
+    """
+    records, change = (1.0, 2.0, 4.0), 0.8
+
+    class Blend:
+        name = "blend"
+        depends_on_t, linear_in_u = True, True
+        writes = reads = np.arange(1)
+        layout = DenseLayout(writes)
+
+        def rhs(self, u, p, t, forcing):
+            (first, second), hours = forcing[0], t / change
+            return ok(jnp.reshape(first + (hours - jnp.floor(hours)) * (second - first), 1))
+
+    data = DataBuffer.of_values(
+        "x", [0.0, change], [np.array(pair) for pair in pairwise(records)], records_per_sample=2
+    )
+    problem = Problem(
+        name="rounded",
+        layout=StateLayout.of({"u": ()}),
+        u0=np.zeros(1),
+        param_names=(),
+        p=np.zeros(0),
+        tspan=(0.7, 0.8),
+        operators={"blend": Blend()},
+        forcing=(data,),
+    )
+    t, h = 0.7, 0.1
+    assert t + h < change < t + h + 1e-15
+    step = MacroStep(dt=h, hit=("forcing_refresh",))
+    result = run(
+        spec_of(problem, leaf("root", "blend", alg="Heun", dt=h), (t, change), h, step=step)
+    )
+    np.testing.assert_allclose(result.final_state, h / 2 * (1.875 + 2.0), rtol=1e-14)
+    # The value itself, from what the stage is given.
+    epochs = ForcingEpochs((np.array([1.0, 2.0]),), (np.array([2.0, 4.0]),), np.float64(change))
+    time, buffers = epochs.at(jnp.float64(t + h))
+    assert Blend().rhs(None, None, time, buffers).value == 2.0
 
 
 # The parts of macro steps
