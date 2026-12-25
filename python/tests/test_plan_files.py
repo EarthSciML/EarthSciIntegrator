@@ -126,8 +126,10 @@ def test_what_can_run_and_what_stops_the_rest(directory):
                     node.jacobian == "symbolic"
                     and not any(applies(node.linsolve) for _, applies in UNSUPPORTED_SOLVERS)
                 )
-                double = config.precision[node.id] == PrecisionRoles()
-                return solvable and double and not scoped and not bounded
+                in_blocks = node.linsolve is not None and node.linsolve.kind == "block_lu"
+                precisions = [PrecisionRoles()] + [PrecisionRoles(factors="f32")] * in_blocks
+                precise = config.precision[node.id] in precisions
+                return solvable and precise and not scoped and not bounded
             case SequenceNode() | StrangNode() | MapNode():
                 return True
             case SubcycleNode():
