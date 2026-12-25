@@ -454,74 +454,76 @@ checks the problem's `var_map` and `u0` agree with. Workspaces
 ([`DocWorkspace`](@ref), everything a call writes) are kept in a pool, one per
 concurrent caller, so one document serves every thread, and every plan that
 shares it through a cache.
+Keep the document behind a reference so products and operator closures
+do not copy all its fields when boxed. The field bindings stay constant.
 """
-struct PlanDocument
-    path::String
+mutable struct PlanDocument
+    const path::String
     # EarthSciAST's program, untyped: its type names the model's generated
     # function, and as a type parameter it made every function the
     # document reaches compile again for each model. `rhs!` and the other
     # calls into the program dispatch at run time, once per evaluation.
-    prog::Any
-    nslots::Int
-    perm::Vector{Int}
-    pidx::Vector{Int}
-    array_inputs::ArrayInputs
-    slots::DocSlots
-    u0::Vector{Float64}
-    threads::Int
-    pool::Vector{DocWorkspace}
-    serial_pool::Vector{DocWorkspace}
-    lock::ReentrantLock
+    const prog::Any
+    const nslots::Int
+    const perm::Vector{Int}
+    const pidx::Vector{Int}
+    const array_inputs::ArrayInputs
+    const slots::DocSlots
+    const u0::Vector{Float64}
+    const threads::Int
+    const pool::Vector{DocWorkspace}
+    const serial_pool::Vector{DocWorkspace}
+    const lock::ReentrantLock
     # A held operator's document (spec/plan.md §5.4.1, D165): per held
     # observed, the slots of its state, and the held inputs whose values
     # [`evaluate`](@ref) writes there, and whether group samples exclude this
     # document (D288). `nothing` for a document without a binding.
-    held::Any
+    const held::Any
     # A reader of handed-on values (spec/plan.md §6.14, D262): per handed
     # state, its span, the position of its value among the span's
     # observeds and its slots, which [`evaluate`](@ref) fills; `nothing`
     # otherwise.
-    handed::Union{Nothing, Vector{HandedRead}}
+    const handed::Union{Nothing, Vector{HandedRead}}
     # The problem's own right-hand side `f!(du, u, p, t)` (EarthSciAST's
     # native compiled function, generic over the element type), its
     # parameter names in its `p` order, and each one's index in the model's
     # parameters (`fpidx`, bound with `perm`): the evaluation of dual numbers
     # for forward sensitivities (spec/adjoint.md §2.3, D36), which the
     # program does not take.
-    f!::Any
-    prob::Any
+    const f!::Any
+    const prob::Any
     # Source of this build, kept only where a later call rebuilds from it: a
     # dual evaluator with live buffers for data, or the IC-free rebuild that
     # classifies a served run's baked parameters (D229).
-    flat::Union{Nothing, EarthSciAST.FlattenedSystem}
+    const flat::Union{Nothing, EarthSciAST.FlattenedSystem}
     # With projection pushdown on, the document before flattening, which a
     # rebuild takes instead of `flat` (the pass rewrites it before it is
     # flattened); `nothing` otherwise (D249).
-    source::Union{Nothing, EarthSciAST.EsmFile, SelectedSource}
+    const source::Union{Nothing, EarthSciAST.EsmFile, SelectedSource}
     # A flattened frozen-observeds selection whose source already ran the
     # document pass in the runtime (an EarthSciAST without `select_flat`).
     # Later rebuilds lower from the same selection.
-    projection_prepared::Bool
+    const projection_prepared::Bool
     # The builds the load made for this document (its program, and the
     # Problem of its initial state when that is built apart), noted again in
     # the builds of another plan a cache hands the document to (D249).
-    load_builds::Vector{Pair{String, Any}}
+    const load_builds::Vector{Pair{String, Any}}
     # In a build with runtime array parameters, the Float64 default of each
     # parameter its kernel bakes in (`:structural` or `:const_folded`, D229).
-    baked::Dict{String, Float64}
-    fpnames::Vector{Symbol}
-    fpidx::Vector{Int}
+    const baked::Dict{String, Float64}
+    const fpnames::Vector{Symbol}
+    const fpidx::Vector{Int}
     # The problem built again with a live buffer per forcing slot
     # (`param_arrays`), on the first dual evaluation with forcing; one build
     # per set of gridded fields that carry tangents, as states (D279).
-    dataprob::Base.RefValue{Any}
+    const dataprob::Base.RefValue{Any}
     # The plan's builds: the run's pass switches, which that later build
     # takes too, and the tally it adds to (D249).
-    builds::PassBuilds
+    const builds::PassBuilds
     # Shared by solves restricted to groups. The inverse depends on the
     # model-to-layout binding, and the block geometry on the cell sets.
-    cell_bindings::Vector{Tuple{Union{Nothing, Vector{Int}}, Vector{Int}}}
-    cell_blocks::Dict{Vector{String}, Union{Nothing, Vector{CellReadBlock}}}
+    const cell_bindings::Vector{Tuple{Union{Nothing, Vector{Int}}, Vector{Int}}}
+    const cell_blocks::Dict{Vector{String}, Union{Nothing, Vector{CellReadBlock}}}
 
     # The fields in order. The default constructor would be compiled for the
     # program's and the Problem's types, again for each document.
