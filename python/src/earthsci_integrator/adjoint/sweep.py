@@ -1,0 +1,367 @@
+"""The reverse sweep: spans of macro steps, each replayed and then reversed on the device.
+
+A span is one call of the replay program, which keeps what the reverse of its steps reads, and
+one call of the reverse program. Both have the same shapes for every span, so each is compiled
+once. A span is as long as the memory for what is kept allows, so no buffer can overflow.
+"""
+
+from bisect import bisect_left
+from collections import Counter
+from collections.abc import Callable, Iterator, Sequence
+from dataclasses import dataclass, replace
+from itertools import pairwise
+from typing import Any, NamedTuple
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+from jax import lax
+
+from ..clock import MacroSteps, RunClock, schedule_visits, segment_inputs, table_sizes
+from ..errors import RunError
+from ..host.checkpoints import Checkpoints, boundary_now, carry_from
+from ..host.driver import describe_failure
+from ..host.results import Checkpoint
+from ..operators.interface import no_document_fault
+from ..problem import RunSpec
+from ..program.carry import (
+    Carry,
+    SegmentInputs,
+    SegmentProgram,
+    initial_cursors,
+    make_interval,
+    record_buffers,
+)
+from ..program.context import BuildContext, build_context
+from ..program.integrands import Integrand
+from ..program.nodes import build_node
+from ..program.records import Kept
+from ..program.segment import build_segment, compile_segment
+from ..program.status import ReturnCode
+from ..schedule import LeafNode, walk
+from .nodes import ReverseCarry, ReverseFunction, ReverseInputs, build_reverse
+from .objective import adjoint_of
+from .steps import Cotangents, adjoint_method
+
+_MOST_MACRO_STEPS = 1024
+"""The macro steps of one span at most, when `Capacities.macro_steps` does not say."""
+
+_MOST_BYTES = 2**26
+"""The memory for what one span keeps, when `Capacities.accepted_steps` does not say. There is
+always room for one macro step."""
+
+
+type ReverseProgram = Callable[[ReverseCarry, ReverseInputs], ReverseCarry]
+"""Takes the cotangents back over the macro steps of a span."""
+
+
+def build_reverse_segment(
+    root: ReverseFunction, output_gradient: np.ndarray | None
+) -> ReverseProgram:
+    """Return the function that takes the cotangents back over a span, not compiled.
+
+    `output_gradient` is that of the functional with respect to the state at an output time, or
+    `None` for one over time.
+    """
+
+    def segment(carry: ReverseCarry, inputs: ReverseInputs) -> ReverseCarry:
+        def macro_step(done: jax.Array, after: ReverseCarry) -> ReverseCarry:
+            row = inputs.segment.macro_count - 1 - done
+            interval = make_interval(inputs.segment.macro_t0[row], inputs.segment.macro_t1[row])
+            if output_gradient is not None:
+                own = after.cotangents
+                more = inputs.outputs[row] * output_gradient
+                after = after._replace(cotangents=own._replace(u=own.u + more))
+            return root(after, interval, inputs)
+
+        start = carry._replace(cursors=inputs.cursors)
+        return lax.fori_loop(0, inputs.segment.macro_count, macro_step, start)
+
+    return segment
+
+
+class Span(NamedTuple):
+    """The macro steps from number `first` to `last - 1`."""
+
+    first: int
+    last: int
+
+
+class Replayed(NamedTuple):
+    """A span that was replayed."""
+
+    span: Span
+    start: Checkpoint
+    carry: Carry
+    """What the replay returned."""
+    inputs: SegmentInputs
+    """What it was given."""
+
+
+@dataclass(frozen=True, kw_only=True, eq=False)
+class SweepClock:
+    """The macro steps of a sweep, which may be shorter than those of the run."""
+
+    clock: RunClock
+    boundaries: np.ndarray
+    """int64: the sweep's number for each macro-step boundary of the run."""
+
+
+def sweep_clock(clock: RunClock, context: BuildContext) -> SweepClock:
+    """Return the times of a sweep. `clock` has the steps of every leaf.
+
+    Each step of a leaf that is the whole schedule becomes a macro step of its own. A span can
+    then begin and end anywhere, however many steps the run took in one macro step, and every
+    output time is the end of a macro step.
+    """
+    if not isinstance(context.config.schedule, LeafNode):
+        return SweepClock(clock=clock, boundaries=np.arange(clock.macro.count + 1))
+    (leaf,) = clock.leaves
+    count = leaf.t.size
+    bounds = np.append(leaf.t, clock.macro.bounds[-1])
+    output_steps = leaf.first_step[clock.output_steps]
+    landing = np.flatnonzero(leaf.output >= 0)
+    output_steps[leaf.output[landing]] = landing + 1
+    steps = replace(
+        leaf,
+        macro=np.arange(count),
+        occurrence=np.zeros(count, int),
+        t0=bounds[:-1],
+        t1=bounds[1:],
+        steps=np.ones(count, int),
+        first_step=np.arange(count + 1),
+        output=np.full(count, -1),
+    )
+    own = replace(
+        clock,
+        macro=MacroSteps(bounds=bounds, reasons=("step.dt",) * count),
+        stops=np.empty(0),
+        stop_is_output=np.empty(0, bool),
+        leaves=(steps,),
+        fires=np.zeros((count, 0), bool),
+        output_steps=output_steps,
+        output_inside=np.zeros(clock.output_times.size, bool),
+    )
+    return SweepClock(clock=own, boundaries=leaf.first_step)
+
+
+def plan_spans(kept: np.ndarray, count: int, longest: int) -> list[Span]:
+    """Return the spans of `count` macro steps, in the run's order, of at most `longest` each.
+
+    `kept` holds the boundaries with a checkpoint, ascending, the first of them 0. A span ends
+    at the last of these within its reach, or, where there is none, as far as it can.
+    """
+    cuts = [0]
+    while cuts[-1] < count:
+        reach = min(cuts[-1] + longest, count)
+        nearest = int(kept[np.searchsorted(kept, reach, side="right") - 1])
+        cuts.append(reach if reach == count or nearest <= cuts[-1] else nearest)
+    return [Span(first, last) for first, last in pairwise(cuts)]
+
+
+class Sweep:
+    """The replay and the reverse program of a run, compiled when they are first needed."""
+
+    def __init__(self, spec: RunSpec, wants_p: bool) -> None:
+        """Build both programs. This raises `UnsupportedError` for what has no adjoint here."""
+        self.context = context = build_context(spec, for_adjoint=True)
+        functional = adjoint_of(spec).functional
+        gradient = None
+        if functional.over != "time":
+            named = Integrand.named_by(functional, spec.problem)
+            gradient = named.gradient(spec.problem.u0.size)
+        self._over = functional.over
+        self.output_gradient = gradient
+        """That of the functional with respect to the state at an output time, or `None` for one
+        over time."""
+        self.reverse = build_reverse_segment(
+            build_reverse(spec.config.schedule, context, wants_p), gradient
+        )
+        self.replay = build_segment(build_node(spec.config.schedule, context))
+        self._steps = tuple(
+            adjoint_method(node, context, context.positions(node), wants_p).kept(
+                jax.ShapeDtypeStruct((context.positions(node).size,), spec.problem.u0.dtype)
+            )
+            for node in walk(spec.config.schedule)
+            if isinstance(node, LeafNode)
+        )
+        self._replay_program: SegmentProgram | None = None
+        self._reverse_program: ReverseProgram | None = None
+        self.records: Any = None
+        """The buffers of the last replay, once there was one."""
+        self.compilations = 0
+        self.spans: list[Span] = []
+        """Those of the last call of `run`."""
+
+    def run(self, clock: RunClock, checkpoints: Sequence[Checkpoint]) -> Cotangents:
+        """Return the gradient of the functional of a run, as arrays of the host.
+
+        `clock` has the run's times with the steps of every leaf, and `checkpoints` are the run's.
+        """
+        self.begin(clock, checkpoints)
+        carry = self.cotangents(np.zeros(self.context.problem.u0.size))
+        for replayed in self.backwards():
+            carry = self.take_back(carry, replayed)
+        return self.on_host(carry)
+
+    def begin(self, clock: RunClock, checkpoints: Sequence[Checkpoint]) -> None:
+        """Divide a run into spans. A sweep serves one run."""
+        times = sweep_clock(clock, self.context)
+        self.clock, count = times.clock, times.clock.macro.count
+        self._longest = self._longest_span()
+        self._starts = {
+            first: replace(checkpoint, macro_index=first)
+            for checkpoint in checkpoints
+            if (first := int(times.boundaries[checkpoint.macro_index])) < count
+        }
+        self.spans = plan_spans(np.array(sorted(self._starts)), count, self._longest)
+
+    def cotangents(self, u: np.ndarray) -> ReverseCarry:
+        """Return what `take_back` is given, for the cotangent `u` of the model state."""
+        zeros = jnp.zeros(self.context.problem.p.size)
+        own = Cotangents(jnp.asarray(u), zeros, no_document_fault())
+        carry = ReverseCarry(own, initial_cursors(self.context))
+        return _on_device(carry, self.context.options.device)
+
+    def on_host(self, carry: ReverseCarry) -> Cotangents:
+        """Return the cotangents of a carry, or raise `RunError` if a document's check failed."""
+        made = jax.device_get(carry.cotangents)
+        if (check := int(made.fault.check)) >= 0:
+            document = self.context.problem.documents[int(made.fault.document)]
+            raise RunError(f"check {check} of document {document!r} failed in the adjoint")
+        return made
+
+    def _longest_span(self) -> int:
+        """Return the macro steps of the longest span."""
+        capacities, clock = self.context.options.capacities, self.clock
+        visits = Counter(
+            visit.node.id for visit in schedule_visits(self.context, clock.macro.bounds[:2])[0]
+        )
+        self._map_visits = [visits[node_id] for node_id in self.context.map_numbers]
+        u0 = self.context.problem.u0
+
+        def fits(macro_steps: int) -> bool:
+            rows = self._rows(macro_steps)
+            if capacities.accepted_steps is not None:
+                return sum(rows) <= capacities.accepted_steps
+            sizes = (count * _bytes(shape) for count, shape in zip(rows, self._steps, strict=True))
+            return sum(sizes) + macro_steps * sum(self._map_visits) * u0.nbytes <= _MOST_BYTES
+
+        most = min(capacities.macro_steps or _MOST_MACRO_STEPS, clock.macro.count)
+        # The rows grow with the span, so this finds the first length that does not fit.
+        return max(1, bisect_left(range(1, most + 1), True, key=lambda n: not fits(n)))
+
+    def _rows(self, macro_steps: int) -> list[int]:
+        """Return the most rows of each leaf that so many macro steps in a row have."""
+        tables, _ = table_sizes(self.clock, macro_steps)
+        return [rows for _, rows, _ in tables[: len(self._steps)]]
+
+    def backwards(self) -> Iterator[Replayed]:
+        """Replay every span, the last first. The next replay reuses the memory of the one before.
+
+        A span that begins at no checkpoint is first reached from the one before it, which is
+        replayed once more when its turn comes.
+        """
+        spans, starts = self.spans, self._starts
+        last = len(spans) - 1
+        while last >= 0:
+            begin = next(k for k in range(last, -1, -1) if spans[k].first in starts)
+            reached = {begin: starts[spans[begin].first]}
+            carry = self._at(reached[begin])
+            for k in range(begin, last):
+                carry, _ = self._replayed(carry, spans[k])
+                reached[k + 1] = Checkpoints([boundary_now(carry)])[0]
+            carry, inputs = self._replayed(carry, spans[last])
+            yield Replayed(spans[last], reached[last], carry, inputs)
+            for k in range(last - 1, begin - 1, -1):
+                carry, inputs = self._replayed(self._at(reached[k]), spans[k])
+                yield Replayed(spans[k], reached[k], carry, inputs)
+            last = begin - 1
+
+    def _at(self, checkpoint: Checkpoint) -> Carry:
+        """Return the carry that goes on from a checkpoint, with the buffers of the last replay."""
+        context, longest = self.context, self._longest
+        carry = carry_from(context, checkpoint)
+        if self.records is None:
+            visits = dict(zip(context.map_numbers, self._map_visits, strict=True))
+            records = record_buffers(
+                context, carry, masks=tuple(visits[i] * longest for i in context.decisions)
+            )
+            kept = Kept(
+                steps=tuple(
+                    jax.tree.map(lambda x, rows=rows: jnp.zeros((rows, *x.shape), x.dtype), shape)
+                    for rows, shape in zip(self._rows(longest), self._steps, strict=True)
+                ),
+                states=tuple(
+                    jnp.zeros((count * longest, carry.u.size), carry.u.dtype)
+                    for count in self._map_visits
+                ),
+            )
+            self.records = _on_device(records._replace(kept=kept), context.options.device)
+        return _on_device(carry, context.options.device)._replace(records=self.records)
+
+    def _replayed(self, carry: Carry, span: Span) -> tuple[Carry, SegmentInputs]:
+        """Replay a span and return the carry at its end and the inputs that were used."""
+        context, options = self.context, self.context.options
+        inputs = jax.device_put(
+            segment_inputs(
+                self.clock, context, span.first, span.last - span.first, capacity=self._longest
+            ),
+            options.device,
+        )
+        if self._replay_program is None:
+            self._replay_program = self._compile(self.replay, carry, inputs)
+        self.records = None  # the call reuses their memory
+        carry = self._replay_program(carry, inputs)
+        self.records = carry.records
+        status = jax.device_get(carry.status)
+        if status.code != ReturnCode.Success:
+            raise RunError(f"in the replay, {describe_failure(status, context).message}")
+        return carry, inputs
+
+    def take_back(
+        self, after: ReverseCarry, replayed: Replayed, *, with_outputs: bool = True
+    ) -> ReverseCarry:
+        """Return the cotangents at the start of a span from those at its end.
+
+        It reuses the memory of `after`. The functional's terms at output times are left out
+        unless `with_outputs` holds.
+        """
+        carry = replayed.carry
+        assert carry.records.kept is not None  # `_at` made them
+        outputs = self.outputs(replayed.span) * with_outputs
+        inputs = ReverseInputs(
+            segment=replayed.inputs,
+            p=carry.p,
+            cursors=carry.cursors,
+            kept=carry.records.kept,
+            masks=carry.records.masks,
+            outputs=jax.device_put(outputs, self.context.options.device),
+        )
+        if self._reverse_program is None:
+            self._reverse_program = self._compile(self.reverse, after, inputs)
+        return self._reverse_program(after, inputs)
+
+    def outputs(self, span: Span) -> np.ndarray:
+        """Return `ReverseInputs.outputs` for a span."""
+        clock, result = self.clock, np.zeros(self._longest)
+        ends = {"final": np.array([clock.macro.count]), "saveat": clock.output_steps}
+        own = ends.get(self._over, np.empty(0, int)) - 1 - span.first
+        np.add.at(result, own[(own >= 0) & (own < span.last - span.first)], 1.0)
+        return result
+
+    def _compile[C, I](self, segment: Callable[[C, I], C], carry: C, inputs: I) -> Callable:
+        options = self.context.options
+        self.compilations += not options.disable_jit
+        return compile_segment(
+            segment, carry, inputs, device=options.device, disable_jit=options.disable_jit
+        )
+
+
+def _bytes(shapes: Any) -> int:
+    return sum(x.size * x.dtype.itemsize for x in jax.tree.leaves(shapes))
+
+
+def _on_device[T](x: T, device: jax.Device | None) -> T:
+    """Return copies on a device. A program that reuses memory takes no arrays that share it."""
+    return jax.tree.map(lambda x: jax.device_put(jnp.array(x, copy=True), device), x)
