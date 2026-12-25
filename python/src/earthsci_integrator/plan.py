@@ -8,8 +8,12 @@ from os import PathLike
 from pathlib import Path
 from typing import Any
 
-from .errors import ConfigError, UnsupportedError
+import numpy as np
+
+from .data import constant_data
+from .errors import ConfigError
 from .numerics import require_64_bit
+from .operators.plan_problem import plan_problem, scheduled_operators
 from .parse_schedule import check_version, parse_plan, require_supported, schema_problem
 from .problem import DataOptions, RunOptions, RunSpec
 from .schedule import RunConfig
@@ -149,4 +153,15 @@ def load_plan(
 
 def _build_spec(files: PlanFiles, data: DataOptions, options: RunOptions | None) -> RunSpec:
     """Return the run of a plan, with an operator built from its derived documents."""
-    raise UnsupportedError("building the operators of a plan")
+    t0, tf = files.tspan
+    scheduled_operators(files)
+    problem = plan_problem(files, constant_data(files, data))
+    require_supported(files.config, problem.layout)
+    output = files.config.output
+    return RunSpec(
+        problem=problem,
+        config=files.config,
+        tspan=(t0, tf),
+        output_times=np.array(output.times if output is not None else (tf,), dtype=np.float64),
+        options=options or RunOptions(),
+    )
