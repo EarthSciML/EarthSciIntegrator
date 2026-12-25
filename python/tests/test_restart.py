@@ -245,7 +245,7 @@ def test_a_resumed_run_reads_the_epochs_that_are_left(tmp_path):
 @pytest.mark.parametrize("macro_dt, reached", [(0.1, 1.4), (1.0, 1.0)])
 def test_a_run_whose_read_failed_goes_on(tmp_path, macro_dt, reached):
     """The record that begins at 1.5 cannot be read at first. The run keeps the file of t = 1.0
-    and the records of the macro steps that it completed, and goes on once the data is there."""
+    and the records before that time, and goes on once the data is there."""
     node = leaf("root", "forced", alg="BS3", dt="step" if macro_dt == 0.1 else 0.1)
 
     def job(directory, fails, start_from="latest"):
@@ -258,7 +258,7 @@ def test_a_run_whose_read_failed_goes_on(tmp_path, macro_dt, reached):
     failed, records = job("split", 3)
     assert failed.retcode == "Failure"
     assert failed.final_time == pytest.approx(reached, rel=1e-15)
-    np.testing.assert_array_equal(records[0], [t for t in expected[0] if t <= reached])
+    np.testing.assert_array_equal(records[0], [0.0, 0.5, 1.0, 1.2])
     (file,) = files_in(tmp_path / "split" / "r")
     assert content_of(file)["checkpoint"]["t"] == 1.0
     rest, records = job("split", None)

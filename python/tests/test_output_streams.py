@@ -16,18 +16,29 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from earthsci_integrator import ConfigError, RunError, replay, run
+from earthsci_integrator import Capacities, ConfigError, RunError, replay, run
 from earthsci_integrator.host import driver, streams
 from earthsci_integrator.host import run_files as host_files
+from earthsci_integrator.host.restart import file_name, files_in
+from earthsci_integrator.operators.interface import ok
 from earthsci_integrator.output_checks import is_group_name, node_name
 from earthsci_integrator.problem import Problem, StateLayout
-from earthsci_integrator.schedule import Control, MacroStep, MaximumLimit, SequenceNode, StrangNode
+from earthsci_integrator.schedule import (
+    Control,
+    Domain,
+    LinsolveSpec,
+    MacroStep,
+    MaximumLimit,
+    SequenceNode,
+    StrangNode,
+)
 from exact_operators import cell_problem, small_problem
 from forced_problem import forced_run
 from hand_built import Formula, leaf, with_operators
 from plain_adjoint import assert_gradient_is_right
 from plain_run import spec_of
-from run_files import TIME_UNITS, needs_writer, read_stream, sink, streamed
+from recorded_runs import assert_same_checkpoints
+from run_files import TIME_UNITS, needs_writer, read_stream, restarting, sink, streamed
 from solve_schedules import coupled_problem
 from solve_schedules import schedule as solves_between_leaves
 from test_adjoint_explicit import one_leaf
@@ -36,6 +47,7 @@ from test_forcing import counted
 pytestmark = needs_writer
 
 TIGHT = Control(reltol=1e-6, abstol=1e-8)
+DENSE = LinsolveSpec(kind="dense_lu")
 RATES = np.array([1.0, -2.0, 3.0, 0.5, 4.0, -0.25, 8.0])
 MANIFEST = "output_manifest.json"
 
@@ -215,39 +227,41 @@ def test_records_beside_changes_of_data(tmp_path, step, options):
 
 
 @pytest.mark.parametrize(
-    "macro_dt, last_time, kept",
-    [
-        (1.0, 0.85, []),  # after the records at 0.2, 0.5 and 0.7, in the same macro step
-        (1.0, 1.8, [0.2, 0.5, 0.7, 0.95]),
-        # The macro step after that of 0.95 is not cut, and fails.
-        (0.3, 1.35, [0.2, 0.5, 0.7, 0.95]),
-    ],
+    "macro_dt, last_time, reached, completed",
+    [(1.0, 0.85, 3, 0), (1.0, 1.8, 6, 4), (0.3, 1.35, 4, 4)],
 )
-def test_a_macro_step_in_parts_is_written_when_it_completes(tmp_path, macro_dt, last_time, kept):
+def test_records_of_a_macro_step_in_parts_that_fails(
+    tmp_path, macro_dt, last_time, reached, completed
+):
+    """The stream keeps the records that the run reached, and the result those of the macro
+    steps that it completed."""
     times = (0.2, 0.5, 0.7, 0.95, 1.4, 1.6, 2.6)
     node = leaf("root", "forced", alg="BS3", dt=0.1)
+    spec = forced_run(node, (0.0, 2.6), macro_dt, times)
+    expected = run(spec)
     spec = forced_run(node, (0.0, 2.6), macro_dt, times, last_time=last_time)
     own = sink(spec.problem, tmp_path / "out", times)
     result = run(streamed(spec, own))
     assert not result.succeeded
     found, rows = read_stream(spec.problem, own)
-    np.testing.assert_array_equal(found, [0.0, *kept])
-    np.testing.assert_array_equal(found, result.times)
-    np.testing.assert_array_equal(rows, result.states)
+    np.testing.assert_array_equal(found, [0.0, *times[:reached]])
+    np.testing.assert_array_equal(rows, expected.states[: reached + 1])
+    np.testing.assert_array_equal(result.times, [0.0, *times[:completed]])
 
 
-def test_a_read_that_fails_drops_the_records_of_its_macro_step(tmp_path):
+def test_a_read_that_fails_keeps_the_records_before_it(tmp_path):
     """The macro step from 1.0 has records at 1.2 and 1.5 when the data of 2.0 is needed."""
     times = (0.5, 0.9, 1.2, 1.5, 2.6)
     node = leaf("root", "forced", alg="BS3", dt=0.1)
+    expected = run(forced_run(node, (0.0, 2.6), 1.0, times))
     spec = forced_run(node, (0.0, 2.6), 1.0, times, read=counted(fails=4)[0])
     own = sink(spec.problem, tmp_path / "out", times)
     result = run(streamed(spec, own))
     assert (result.retcode, result.final_time) == ("Failure", 1.0)
     assert "at t = 2.0" in result.failure.message
     found, rows = read_stream(spec.problem, own)
-    np.testing.assert_array_equal(found, [0.0, 0.5, 0.9])
-    np.testing.assert_array_equal(rows, result.states)
+    np.testing.assert_array_equal(found, [0.0, 0.5, 0.9, 1.2, 1.5])
+    np.testing.assert_array_equal(rows, expected.states[:5])
 
 
 def test_a_replay_writes_nothing(tmp_path):
@@ -380,24 +394,180 @@ def test_names_in_a_store():
 # A run or a write that fails
 
 
-@pytest.mark.parametrize("inside", [False, True])
-def test_a_failed_run_keeps_the_records_of_completed_macro_steps(tmp_path, inside):
+def test_a_failed_run_keeps_the_records_that_it_reached(tmp_path):
     problem = small_problem()
     problem = with_operators(
         problem, Formula("late", [0], lambda u, p, t: 0.0 * u[:1], check=lambda u, t: t <= 0.6)
     )
     node = leaf("root", "quadratic", "late", dt=0.05)
-    times = (0.2, 0.3, 0.5, 0.55, 1.0) if inside else (0.2, 0.4, 0.6, 0.8, 1.0)
-    dt = 0.25 if inside else 0.2
-    spec = spec_of(problem, node, (0.0, 1.0), dt, list(times))
+    times = (0.2, 0.4, 0.6, 0.8, 1.0)
+    spec = spec_of(problem, node, (0.0, 1.0), 0.2, list(times))
     own = sink(problem, tmp_path / "out", times)
     result = run(streamed(spec, own))
     assert not result.succeeded
     found, rows = read_stream(problem, own)
-    # 0.55 was reached inside the macro step that failed, which is not completed.
     np.testing.assert_array_equal(found, result.times)
     np.testing.assert_array_equal(rows, result.states)
-    assert found[-1] == (0.5 if inside else 0.6)
+    assert found[-1] == 0.6
+
+
+# A record inside a macro step
+
+
+INTERIOR = {
+    "Tsit5, one size": {"alg": "Tsit5", "dt": 1.7},
+    "Rosenbrock23, one size": {"alg": "Rosenbrock23", "dt": 1.7, "linsolve": DENSE},
+    "clipped": {
+        "alg": "BS3",
+        "dt": 1.7,
+        "domain": Domain(nonnegative="all", on_violation="clip"),
+    },
+    **{
+        alg: {"alg": alg, "dt": None, "control": TIGHT, "linsolve": DENSE}
+        for alg in ("Tsit5", "BS3", "Rosenbrock23", "TRBDF2")
+    },
+    "BackwardEuler": {
+        "alg": "BackwardEuler",
+        "dt": None,
+        "control": Control(reltol=1e-3, abstol=1e-5),
+        "linsolve": DENSE,
+    },
+}
+
+
+class Slope(Formula):
+    """A right-hand side with the derivatives that the implicit methods read."""
+
+    def jac(self, u, p, t, forcing):
+        return ok(jax.jacfwd(self.value)(u, p, t))
+
+    def ft(self, u, p, t, forcing):
+        return ok(jax.jacfwd(self.value, 2)(u, p, t))
+
+
+def interior_run(tmp_path, options, *, last_time=np.inf, **settings):
+    """A run over [0, 20] in macro steps of 10, with a record or only a sample at 5."""
+
+    def rate(u, p, t):
+        return jnp.stack([-0.3 * u[0] + 0.1 * u[1] * jnp.cos(t), 0.05 * u[0] - 0.2 * u[1]])
+
+    check = (lambda u, t: t <= last_time) if np.isfinite(last_time) else None
+    problem = Problem(
+        name="two",
+        layout=StateLayout.of({"a": (), "b": ()}),
+        u0=np.array([1.0, 2.0]),
+        param_names=(),
+        p=np.zeros(0),
+        tspan=(0.0, 20.0),
+        operators={"slope": Slope("slope", np.arange(2), rate, check=check)},
+    )
+    node = leaf("root", "slope", **options)
+    spec = spec_of(problem, node, (0.0, 20.0), 10.0, [5.0, 10.0, 20.0], history=True, **settings)
+    own = sink(problem, tmp_path / "out", (5.0, 13.0))
+    return spec, own
+
+
+@pytest.mark.parametrize("name", INTERIOR)
+def test_a_record_inside_a_macro_step_changes_nothing(tmp_path, name):
+    """The host writes the record at 5 while the macro step of 10 is unfinished. A run with the
+    same stop that the host learns of only at 10 has the same steps, counts and states."""
+    spec, own = interior_run(tmp_path, INTERIOR[name])
+    # Both have the second record's time as an output, which is a stop.
+    spec = replace(spec, output_times=np.array([5.0, 10.0, 13.0, 20.0]))
+    silent, writing = run(spec), run(streamed(spec, own))
+    assert silent.succeeded
+    assert repr(writing.tape.records) == repr(silent.tape.records)
+    for count in ("accepted", "rejected", "rhs_calls", "jacobians", "factorizations"):
+        assert getattr(writing, count) == getattr(silent, count), count
+    np.testing.assert_array_equal(writing.times, silent.times)
+    np.testing.assert_array_equal(writing.states, silent.states)
+    assert_same_checkpoints(writing.checkpoints, silent.checkpoints)
+    times, rows = read_stream(spec.problem, own)
+    np.testing.assert_array_equal(times, [0.0, 5.0, 13.0])
+    np.testing.assert_array_equal(rows, silent.states[[0, 1, 3]])
+
+
+@pytest.mark.parametrize("options", [{"dt": 0.03}, {"dt": None, "control": TIGHT}])
+def test_a_record_inside_a_macro_step_does_not_change_an_integral(tmp_path, options):
+    spec = one_leaf("BS3", "time", outputs=(0.35, 0.45, 1.0), step=0.5, **options)
+    own = sink(spec.problem, tmp_path / "out", (0.35, 0.45))
+    silent, writing = run(spec), run(streamed(spec, own))
+    assert silent.integral is not None
+    assert writing.integral == silent.integral
+    np.testing.assert_array_equal(writing.states, silent.states)
+
+
+@pytest.mark.parametrize("name", ["Tsit5, one size", "TRBDF2"])
+def test_a_fault_after_a_record_inside_a_macro_step(tmp_path, name):
+    """The record stays, and the state and the time go back to the start of the macro step."""
+    spec, own = interior_run(tmp_path, INTERIOR[name], last_time=7.0)
+    whole, _ = interior_run(tmp_path, INTERIOR[name])
+    at_five = run(whole).states[1]
+    result = run(streamed(spec, own))
+    assert not result.succeeded
+    assert (result.final_time, result.failure.macro_step) == (0.0, 0)
+    assert result.failure.time > 5.0
+    np.testing.assert_array_equal(result.final_state, spec.problem.u0)
+    assert (len(result.tape.records), len(result.checkpoints)) == (0, 1)
+    times, rows = read_stream(spec.problem, own)
+    np.testing.assert_array_equal(times, [0.0, 5.0])
+    np.testing.assert_array_equal(rows, [spec.problem.u0, at_five])
+
+
+def test_a_record_buffer_that_is_too_small_after_a_record(tmp_path):
+    """The program is compiled again and goes on from the record, which is not written again."""
+    spec, _ = interior_run(tmp_path, INTERIOR["Tsit5"])
+    spec = replace(spec, output_times=np.array([2.0, 10.0, 20.0]))
+    own = sink(spec.problem, tmp_path / "out", (2.0,))
+    whole = run(spec)
+    steps = whole.tape.records[0].steps
+    before = sum(t < 2.0 for t, _ in steps)
+    assert len(steps) - before > before  # the part after 2 has more steps than the one before
+    small = replace(
+        spec, options=replace(spec.options, capacities=Capacities(accepted_steps=before))
+    )
+    with pytest.warns(RuntimeWarning, match="macro step 0 needs larger record buffers"):
+        result = run(streamed(small, own))
+    np.testing.assert_array_equal(result.states, whole.states)
+    assert repr(result.tape.records[0]) == repr(whole.tape.records[0])
+    times, rows = read_stream(spec.problem, own)
+    np.testing.assert_array_equal(times, [0.0, 2.0])
+    np.testing.assert_array_equal(rows, whole.states[:2])
+
+
+def test_a_later_attempt_writes_a_record_once(tmp_path):
+    """The run fails after a record inside a macro step, and goes on from the file before it."""
+    failing, own = interior_run(tmp_path, INTERIOR["BS3"], last_time=16.0)
+    whole, _ = interior_run(tmp_path, INTERIOR["BS3"])
+    expected = run(replace(whole, output_times=np.array([5.0, 13.0, 20.0])))
+
+    def job(spec):
+        return run(restarting(streamed(spec, own), tmp_path / "r", (10.0, 20.0), "latest"))
+
+    failed = job(failing)
+    assert failed.final_time == 10.0
+    np.testing.assert_array_equal(read_stream(whole.problem, own)[0], [0.0, 5.0, 13.0])
+    # No file is made from the unfinished macro step.
+    assert [file.name for file in files_in(tmp_path / "r")] == [file_name(1)]
+    rest = job(whole)
+    np.testing.assert_array_equal(rest.final_state, expected.final_state)
+    times, rows = read_stream(whole.problem, own)
+    np.testing.assert_array_equal(times, [0.0, 5.0, 13.0])
+    np.testing.assert_array_equal(rows, expected.states[:3])
+
+
+def test_a_record_is_written_while_its_macro_step_is_unfinished(tmp_path, monkeypatch):
+    spec, own = interior_run(tmp_path, INTERIOR["BS3"])
+    seen = []
+    original = host_files.RunFiles.at_stop
+
+    def spy(self, t, carry, *, completed):
+        original(self, t, carry, completed=completed)
+        seen.append((t, int(carry.clock.macro_index), completed))
+
+    monkeypatch.setattr(host_files.RunFiles, "at_stop", spy)
+    run(streamed(spec, own))
+    assert seen == [(5.0, 0, False), (10.0, 1, True), (13.0, 1, False), (20.0, 2, True)]
 
 
 def test_a_write_that_fails_names_the_record_and_keeps_those_before(tmp_path, monkeypatch):
@@ -483,8 +653,9 @@ def test_a_stream_does_not_change_the_program(tmp_path, monkeypatch):
 
     monkeypatch.setattr(driver, "compile_segment", spy)
     problem = small_problem()
-    node = leaf("root", "quadratic", alg="Tsit5", dt=None, control=TIGHT)
-    times = (0.3, 0.5, 1.0)
+    own = leaf("own", "quadratic", alg="Tsit5", dt=None, control=TIGHT)
+    node = SequenceNode(id="root", children=(own,))
+    times = (0.25, 0.5, 1.0)
     spec = spec_of(problem, node, (0.0, 1.0), 0.25, list(times))
     states = run(spec).states
     streaming = run(streamed(spec, sink(problem, tmp_path / "out", times)))
@@ -529,5 +700,5 @@ def test_a_slow_writer_holds_the_run_and_not_its_records(tmp_path, monkeypatch):
 def test_a_field_is_a_copy_of_the_state():
     # The next call reuses the memory of the state, so a field must not share it.
     u = jnp.arange(8.0)
-    (field,) = streams.read_fields(jnp.zeros((0, 8)), u, np.int32(-1), ((0, 8),))
+    (field,) = streams.read_fields(u, ((0, 8),))
     assert field.unsafe_buffer_pointer() != u.unsafe_buffer_pointer()
