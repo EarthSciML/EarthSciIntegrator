@@ -1,12 +1,21 @@
 """The tape: what a run did, node by node (spec/tape.md)."""
 
+import json
+import math
+from collections import Counter
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from os import PathLike
+from pathlib import Path
+from typing import Any
 
-from ..clock import RunClock
-from ..errors import UnsupportedError
+import jax
+import numpy as np
+
+from ..clock import RunClock, Visit, schedule_visits
+from ..errors import ConfigError, UnsupportedError
 from ..program.context import BuildContext
+from ..schedule import MapNode, SubcycleNode, walk
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -86,12 +95,75 @@ class Tape:
     records: tuple[TapeRecord, ...]
 
 
+def require_tape(context: BuildContext) -> None:
+    """Raise `UnsupportedError` unless `fixed_step_tape` can make the tape of a run."""
+    problem = context.problem
+    t = jax.ShapeDtypeStruct((), np.float64)
+    for node in walk(context.config.schedule):
+        if isinstance(node, MapNode):
+            apply = problem.maps[node.operator].apply
+            result = jax.eval_shape(apply, problem.u0, problem.p, t, t, ())
+            if result.mask.size > 0:
+                raise UnsupportedError("the tape of a map that takes decisions", node.id)
+
+
 def fixed_step_tape(clock: RunClock, context: BuildContext, macro_count: int) -> Tape:
     """Return the tape of the first `macro_count` macro steps of a fixed-step run.
 
     Nothing was recorded on the device: the host's clock already has every step.
     """
-    raise UnsupportedError("the tape")
+    bounds = clock.macro.bounds
+    visits, _ = schedule_visits(context, bounds[: macro_count + 1])
+    # The visits of each macro step in turn, as (visit, entry of its arrays).
+    macro = np.concatenate([np.zeros(0, int), *(visit.macro for visit in visits)])
+    visit_of = np.repeat(np.arange(len(visits)), [visit.macro.size for visit in visits])
+    entry_of = np.concatenate([np.zeros(0, int), *(np.arange(v.macro.size) for v in visits)])
+    order = np.argsort(macro, kind="stable")
+    ends = np.searchsorted(macro[order], np.arange(macro_count + 1))
+    invocations = Counter[str]()  # of each node, since the start of the run
+
+    records: list[TapeRecord] = []
+    for k in range(macro_count):
+        occurrences = Counter[str]()
+        for i in order[ends[k] : ends[k + 1]]:
+            visit = visits[visit_of[i]]
+            node_id = visit.node.id
+            occurrence = f"#{occurrences[node_id]}" if occurrences[node_id] else ""
+            records.append(
+                _record(
+                    clock,
+                    context,
+                    visit,
+                    int(entry_of[i]),
+                    path=f"{k}/{node_id}{occurrence}",
+                    invocation=invocations[node_id],
+                )
+            )
+            occurrences[node_id] += 1
+            invocations[node_id] += 1
+        t, dt = float(bounds[k]), float(bounds[k + 1] - bounds[k])
+        records.append(MacroRecord(path=str(k), t=t, dt=dt, reason=clock.macro.reasons[k]))
+    return Tape(tuple(records))
+
+
+def _record(
+    clock: RunClock, context: BuildContext, visit: Visit, entry: int, path: str, invocation: int
+) -> TapeRecord:
+    """Return the record of one invocation, `invocation` counting its node's in the run."""
+    node = visit.node
+    t, dt = float(visit.t0[entry]), float(visit.t1[entry] - visit.t0[entry])
+    if isinstance(node, MapNode):
+        return MapRecord(path=path, t=t, dt=dt, mask=())
+    if isinstance(node, SubcycleNode) and node.n is not None:
+        return SubcycleRecord(path=path, t=t, dt=dt, n=node.n)
+    if node.id not in context.table_numbers:
+        raise UnsupportedError("the tape of a node whose steps are chosen in the program", node.id)
+    leaf = clock.leaves[context.table_numbers[node.id]]
+    rows = slice(leaf.first_step[invocation], leaf.first_step[invocation + 1])
+    steps = tuple(zip(leaf.t[rows].tolist(), leaf.h[rows].tolist(), strict=True))
+    return LeafRecord(
+        path=path, t=t, dt=dt, steps=steps, accepted=len(steps), rejected=0, retcode="Success"
+    )
 
 
 def write_tape(tape: Tape, path: str | PathLike[str]) -> None:
@@ -99,9 +171,133 @@ def write_tape(tape: Tape, path: str | PathLike[str]) -> None:
 
     Numbers are written so that reading them back gives the same bits.
     """
-    raise UnsupportedError("writing a tape")
+    lines = (json.dumps(_to_json(record), allow_nan=False) + "\n" for record in tape.records)
+    Path(path).write_text("".join(lines), encoding="utf-8")
 
 
 def read_tape(path: str | PathLike[str]) -> Tape:
     """Read a tape written by any of the runtimes."""
-    raise UnsupportedError("reading a tape")
+    records = []
+    for number, line in enumerate(Path(path).read_text(encoding="utf-8").splitlines(), 1):
+        if line.strip():
+            try:
+                records.append(_from_json(json.loads(line)))
+            except (KeyError, TypeError, ValueError) as error:
+                raise ConfigError(f"{path}, line {number}: not a tape record: {error!r}") from error
+    return Tape(tuple(records))
+
+
+_NOT_FINITE = {"NaN": math.nan, "Infinity": math.inf, "-Infinity": -math.inf}
+
+
+def _number(x: float) -> float | str:
+    """Return a number as JSON holds it: one that is not finite is a string."""
+    if math.isfinite(x):
+        return x
+    return "NaN" if math.isnan(x) else "Infinity" if x > 0 else "-Infinity"
+
+
+def _float(raw: float | str) -> float:
+    return _NOT_FINITE[raw] if isinstance(raw, str) else float(raw)
+
+
+def _to_json(record: TapeRecord) -> dict[str, Any]:
+    """Return a record's JSON object. What spec/tape.md §2 omits when empty is left out."""
+    names = {
+        LeafRecord: "leaf",
+        SubcycleRecord: "subcycle",
+        MapRecord: "map",
+        SolveRecord: "solve",
+        MacroRecord: "macro",
+    }
+    raw: dict[str, Any] = {
+        "path": record.path,
+        "node": names[type(record)],
+        "t": _number(record.t),
+        "dt": _number(record.dt),
+    }
+    match record:
+        case LeafRecord():
+            raw["steps"] = [[_number(t), _number(h)] for t, h in record.steps]
+            raw |= {
+                "accepted": record.accepted,
+                "rejected": record.rejected,
+                "retcode": record.retcode,
+            }
+            if record.clips:
+                raw["clips"] = record.clips
+        case SubcycleRecord():
+            raw["n"] = record.n
+            if record.groups is not None:
+                raw["groups"] = record.groups
+        case MapRecord():
+            raw["mask"] = record.mask
+            if record.eval_time is not None:
+                raw["eval_time"] = _number(record.eval_time)
+        case SolveRecord():
+            raw |= {
+                "z": [_number(z) for z in record.z],
+                "iterations": record.iterations,
+                "recover": record.recover,
+            }
+            active = {
+                name: {bound: elements for bound, elements in vars(found).items() if elements}
+                for name, found in record.active.items()
+            }
+            if active := {name: bounds for name, bounds in active.items() if bounds}:
+                raw["active"] = active
+            if record.last_pass:
+                raw["last_pass"] = [_number(value) for value in record.last_pass]
+        case MacroRecord():
+            raw["reason"] = record.reason
+    return raw
+
+
+def _from_json(raw: Mapping[str, Any]) -> TapeRecord:
+    if raw.get("cells") is not None or raw.get("shards") is not None:
+        raise UnsupportedError("a tape with records per cell or per shard")
+    path, t, dt = raw["path"], _float(raw["t"]), _float(raw["dt"])
+    match raw["node"]:
+        case "leaf":
+            return LeafRecord(
+                path=path,
+                t=t,
+                dt=dt,
+                steps=tuple((_float(start), _float(size)) for start, size in raw["steps"]),
+                accepted=raw["accepted"],
+                rejected=raw["rejected"],
+                retcode=raw["retcode"],
+                clips=tuple((step, tuple(states)) for step, states in raw.get("clips", ())),
+            )
+        case "subcycle":
+            groups = raw.get("groups")
+            return SubcycleRecord(
+                path=path, t=t, dt=dt, n=raw["n"], groups=None if groups is None else tuple(groups)
+            )
+        case "map":
+            time = raw.get("eval_time")
+            return MapRecord(
+                path=path,
+                t=t,
+                dt=dt,
+                mask=tuple(map(int, raw["mask"])),
+                eval_time=None if time is None else _float(time),
+            )
+        case "solve":
+            return SolveRecord(
+                path=path,
+                t=t,
+                dt=dt,
+                z=tuple(map(_float, raw["z"])),
+                iterations=raw["iterations"],
+                recover=tuple(raw["recover"]),
+                active={
+                    name: ActiveSet(**{bound: tuple(elements) for bound, elements in found.items()})
+                    for name, found in raw.get("active", {}).items()
+                },
+                last_pass=tuple(map(_float, raw.get("last_pass", ()))),
+            )
+        case "macro":
+            return MacroRecord(path=path, t=t, dt=dt, reason=raw["reason"])
+        case other:
+            raise ValueError(f"unknown node {other!r}")

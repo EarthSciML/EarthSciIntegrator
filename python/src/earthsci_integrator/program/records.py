@@ -54,6 +54,9 @@ class Records(NamedTuple):
     """[slots, degrees of freedom]: the model state at output times inside a macro step."""
     fill: jax.Array
     """int32[3]: the rows in use, indexed by `STEPS`, `RECOVERIES` and `SAMPLES`."""
+    needed: jax.Array
+    """int32[3]: the rows asked for, those that did not fit included. After a macro step
+    that does not fit an empty buffer, it is the size the buffer must have."""
     full: jax.Array
     """bool: whether a record did not fit."""
 
@@ -78,6 +81,7 @@ def empty_records(
         ),
         samples=jnp.zeros((samples, state_size), dtype),
         fill=jnp.zeros(3, jnp.int32),
+        needed=jnp.zeros(3, jnp.int32),
         full=jnp.bool_(False),
     )
 
@@ -109,7 +113,11 @@ def write_sample(records: Records, slot: jax.Array, u: jax.Array) -> Records:
     fill = records.fill.at[SAMPLES].set(
         jnp.where(wanted & fits, slot + 1, records.fill[SAMPLES]).astype(jnp.int32)
     )
-    return records._replace(samples=samples, fill=fill, full=records.full | (wanted & ~fits))
+    needed = records.needed.at[SAMPLES].set(
+        jnp.where(wanted, slot + 1, records.needed[SAMPLES]).astype(jnp.int32)
+    )
+    full = records.full | (wanted & ~fits)
+    return records._replace(samples=samples, fill=fill, needed=needed, full=full)
 
 
 def _write_row[T: tuple](buffers: T, row: T, position: jax.Array) -> T:
@@ -126,4 +134,5 @@ def _set_row(buffer: jax.Array, position: jax.Array, value: jax.Array) -> jax.Ar
 def _appended(records: Records, buffer: int, capacity: int) -> Records:
     fits = records.fill[buffer] < capacity
     fill = records.fill.at[buffer].add(fits.astype(jnp.int32))
-    return records._replace(fill=fill, full=records.full | ~fits)
+    needed = records.needed.at[buffer].add(1)
+    return records._replace(fill=fill, needed=needed, full=records.full | ~fits)
