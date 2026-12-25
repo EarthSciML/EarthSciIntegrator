@@ -11,11 +11,12 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from ..errors import ConfigError
+from ..kernels.controllers import Controller, ControllerState
 from ..operators.interface import Forcing
 from ..schedule import StepOptions, walk
 from ..tableau import tableau
 from .context import BuildContext
+from .method import Work
 from .records import Records, empty_records
 from .status import Status, no_fault
 
@@ -30,21 +31,6 @@ class MacroClock(NamedTuple):
     done_in_segment: jax.Array
     """int32: the macro steps completed in this call: the row of the next one in
     `SegmentInputs`."""
-
-
-class ControllerState(NamedTuple):
-    """A step-size controller's memory (spec/methods.md §8.6). Every field is a scalar."""
-
-    eold: jax.Array
-    """f64: the PI controller's previous error."""
-    pid_history: jax.Array
-    """f64[2]: the PID controller's last two inverse errors, the latest first."""
-    accepted_any: jax.Array
-    """bool: whether the leaf has accepted a step in this run."""
-    reject_last: jax.Array
-    """bool: KPP's rule only, whether the previous attempt was rejected."""
-    reject_more: jax.Array
-    """bool: KPP's rule only, whether the last two attempts were rejected."""
 
 
 class LeafCarry(NamedTuple):
@@ -69,7 +55,7 @@ class Counts(NamedTuple):
 
     accepted: jax.Array
     rejected: jax.Array
-    rhs: jax.Array
+    work: Work
 
 
 class Carry(NamedTuple):
@@ -96,6 +82,9 @@ class Carry(NamedTuple):
     """f64: the integrals accumulated over time."""
     cursors: jax.Array
     """int32[tables, 2]: for each step table, the next invocation and the next row."""
+    invocations: jax.Array
+    """int32[leaves]: the invocations of each adaptive leaf in this call, indexed by
+    `leaf_numbers`."""
     counts: Counts
     records: Records
     status: Status
@@ -156,9 +145,14 @@ class SegmentInputs(NamedTuple):
     fires: jax.Array
     """bool[M, `every` nodes]: whether each fires. Read only under a fixed macro step."""
     stops: jax.Array
-    """f64[K]: the stops in the segment, ascending, for steps the program computes."""
+    """f64[K + 1]: the stops in the segment, ascending, for steps the program computes. A
+    stop on a macro-step boundary is that boundary, bit for bit. At least one entry of
+    padding follows them, no less than the end of the segment."""
     stop_count: jax.Array
     """int32: the number of them."""
+    stop_sample: jax.Array
+    """int32[K + 1]: the slot of `Records.samples` for the state at each stop, or -1. Only
+    a stop inside a macro step has one."""
     forcing: ForcingEpochs
     initial_floor: jax.Array
     """f64: the smallest step at the start of the run, `eps(t0)` as the host computes
@@ -222,7 +216,7 @@ def initial_carry(
         p=jnp.array(p, jnp.float64, copy=True),
         clock=MacroClock(jnp.int64(0), jnp.float64(t0), jnp.int32(0)),
         leaves=tuple(
-            LeafCarry(jnp.float64(jnp.nan), _fresh_controller(node.alg))
+            LeafCarry(jnp.float64(jnp.nan), _controller(node).initial_state())
             for node in walk(context.config.schedule)
             if node.id in context.adaptive_numbers and isinstance(node, StepOptions)
         ),
@@ -231,7 +225,12 @@ def initial_carry(
         warm=(),
         integrals=jnp.zeros(0, jnp.float64),
         cursors=jnp.zeros((len(context.table_numbers), 2), jnp.int32),
-        counts=Counts(*(jnp.zeros(leaves, jnp.int64) for _ in Counts._fields)),
+        invocations=jnp.zeros(leaves, jnp.int32),
+        counts=Counts(
+            accepted=jnp.zeros(leaves, jnp.int64),
+            rejected=jnp.zeros(leaves, jnp.int64),
+            work=Work(*(jnp.zeros(leaves, jnp.int64) for _ in Work._fields)),
+        ),
         records=empty_records(
             steps=steps, recoveries=recoveries, samples=samples, state_size=u.size, dtype=u.dtype
         ),
@@ -239,14 +238,5 @@ def initial_carry(
     )
 
 
-def _fresh_controller(alg: str) -> ControllerState:
-    constants = tableau(alg).controller
-    if constants is None:
-        raise ConfigError(f"alg {alg!r} has no error estimate, so its leaf must give dt")
-    return ControllerState(
-        eold=jnp.float64(constants.qoldinit),
-        pid_history=jnp.ones(2, jnp.float64),
-        accepted_any=jnp.bool_(False),
-        reject_last=jnp.bool_(False),
-        reject_more=jnp.bool_(False),
-    )
+def _controller(node: StepOptions) -> Controller:
+    return Controller.of(node.control.controller, tableau(node.alg))

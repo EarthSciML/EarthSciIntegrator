@@ -240,10 +240,11 @@ def test_parameters_bound_to_a_step_size():
     [
         ({"alg": "Rodas4"}, "Rodas4"),
         ({"alg": "Theta"}, "Theta"),
-        ({"alg": "Tsit5", "dt": None}, "chooses its own steps"),
+        ({"alg": "Tsit5", "dt": None, "control": Control(dt_scope="cell")}, "dt_scope 'cell'"),
         ({"frozen": (FrozenOperator("quadratic"),)}, "frozen"),
         ({"freeze": ("rate",)}, "freeze"),
-        ({"domain": Domain(nonnegative="all")}, "domain"),
+        ({"domain": Domain(nonnegative="all", on_violation="clip")}, "clipping"),
+        ({"domain": Domain(nonnegative="all", check_stages=True)}, "check_stages"),
     ],
 )
 def test_what_a_leaf_does_not_support(options, construct):
