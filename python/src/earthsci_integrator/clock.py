@@ -16,7 +16,13 @@ import numpy as np
 from .errors import ConfigError, UnsupportedError
 from .operators.interface import Forcing
 from .problem import RunSpec
-from .program.carry import COUNTED_BY_HOST, ForcingEpochs, SegmentInputs, StepTable
+from .program.carry import (
+    COUNTED_BY_HOST,
+    ForcingEpochs,
+    SegmentInputs,
+    SolutionTable,
+    StepTable,
+)
 from .program.context import BuildContext
 from .schedule import (
     EveryNode,
@@ -117,6 +123,16 @@ class LeafSteps:
 
 
 @dataclass(frozen=True, kw_only=True, eq=False)
+class RecordedSolutions:
+    """The solutions of a `solve` node on a tape, one row for each invocation of the run."""
+
+    macro: np.ndarray
+    """The macro step of each invocation, ascending."""
+    z: np.ndarray
+    last_pass: np.ndarray
+
+
+@dataclass(frozen=True, kw_only=True, eq=False)
 class RunClock:
     """All the times of a run."""
 
@@ -139,6 +155,8 @@ class RunClock:
     output inside a macro step has the number completed at the end of that step."""
     output_inside: np.ndarray
     """bool: whether each output falls inside a macro step."""
+    solutions: tuple[RecordedSolutions, ...] = ()
+    """Those of a replay's tape, indexed by `BuildContext.solve_numbers`."""
 
 
 def stop_times(spec: RunSpec) -> np.ndarray:
@@ -497,6 +515,15 @@ def segment_inputs(
             clipped=clipped,
         )
 
+    def solutions(node: RecordedSolutions) -> SolutionTable:
+        rows = slice(*np.searchsorted(node.macro, [first, last]))
+        # Every macro step has as many invocations, and none is left out.
+        length = capacity * int(np.bincount(node.macro).max())
+        return SolutionTable(
+            z=_padded(node.z[rows], length, 0.0),
+            last_pass=_padded(node.last_pass[rows], length, 0.0),
+        )
+
     as_array: Any = np.asarray
     return SegmentInputs(
         macro_count=as_array(count, np.int32),
@@ -517,6 +544,7 @@ def segment_inputs(
             if kept is None
             else _padded(_slots(kept[first + 1 : last + 1]), capacity, -1, np.int32)
         ),
+        solutions=tuple(map(solutions, clock.solutions)),
     )
 
 

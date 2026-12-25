@@ -6,12 +6,19 @@ from itertools import pairwise
 
 import numpy as np
 
-from ..clock import LeafSteps, RunClock, build_clock, invocations, schedule_visits
+from ..clock import (
+    LeafSteps,
+    RecordedSolutions,
+    RunClock,
+    build_clock,
+    invocations,
+    schedule_visits,
+)
 from ..errors import ConfigError, ReplayMismatchError
 from ..plan import LoadedPlan
 from ..problem import RunSpec
 from ..program.context import BuildContext, build_context
-from ..schedule import MapNode, StepOptions, SubcycleNode, walk
+from ..schedule import MapNode, SolveNode, StepOptions, SubcycleNode, walk
 from ..time_arithmetic import eps, landing_tolerance
 from .driver import Stepper, first_checkpoint, spec_of
 from .results import Checkpoint, ForwardRun
@@ -20,6 +27,7 @@ from .tape import (
     MacroRecord,
     MapRecord,
     Planned,
+    SolveRecord,
     SubcycleRecord,
     Tape,
     TapeRecord,
@@ -37,7 +45,8 @@ def replay(
 ) -> ForwardRun:
     """Repeat a run with the steps its tape records in place of the controllers' choices.
 
-    `u0` and `p` are those the recorded run was given. On the same device the states are those
+    `u0` and `p` are those the recorded run was given. A `solve` node takes its solution from the
+    tape and solves nothing. On the same device the states are those
     of the recorded run, bit for bit. No attempt is rejected, so `rejected` is 0 and
     `rhs_calls` counts the accepted steps alone. A tape that does not fit the schedule raises
     `ReplayMismatchError`, which names the record.
@@ -162,6 +171,8 @@ def recorded_clock(clock: RunClock, context: BuildContext, tape: Tape) -> RunClo
     makes: its path, its interval, and all of it that does not depend on the state.
     """
     of_leaf: dict[str, list[LeafRecord]] = defaultdict(list)
+    of_solve: dict[str, list[SolveRecord]] = defaultdict(list)
+    widths = dict(zip(context.solve_numbers, context.solve_widths, strict=True))
     fixed = {leaf.node: leaf for leaf in clock.leaves}
     planned = planned_invocations(clock, context, 0, clock.macro.count)
     records = iter(tape.records)
@@ -192,6 +203,15 @@ def recorded_clock(clock: RunClock, context: BuildContext, tape: Tape) -> RunClo
                     raise _mismatch(record, f"the map does not take {len(record.mask)} decisions")
                 if record.eval_time not in (None, record.t):
                     raise _mismatch(record, "the map is applied at the start of its interval")
+            case SolveRecord() if isinstance(node, SolveNode):
+                if (len(record.z), len(record.last_pass)) != widths[node.id]:
+                    raise _mismatch(
+                        record, "the node has another number of unknowns or of last-pass values"
+                    )
+                actions = len(record.recover)
+                if record.recover != node.recovery_actions[:actions]:
+                    raise _mismatch(record, f"the node does not recover by {record.recover}")
+                of_solve[node.id].append(record)
             case LeafRecord() if isinstance(node, StepOptions):
                 _check_counts(record)
                 if (leaf := fixed.get(node.id)) is not None:
@@ -211,7 +231,19 @@ def recorded_clock(clock: RunClock, context: BuildContext, tape: Tape) -> RunClo
     }
     # In the order of the replay's tables. A split_explicit node is counted, but has none.
     numbered = (node_id for node_id in context.leaf_numbers if node_id in leaves)
-    return replace(clock, leaves=tuple(leaves[node_id] for node_id in numbered))
+    visits, _ = schedule_visits(context, clock.macro.bounds)
+    return replace(
+        clock,
+        leaves=tuple(leaves[node_id] for node_id in numbered),
+        solutions=tuple(
+            RecordedSolutions(
+                macro=invocations(node_id, visits)[0],
+                z=np.array([record.z for record in of_solve[node_id]]),
+                last_pass=np.array([record.last_pass for record in of_solve[node_id]]),
+            )
+            for node_id in context.solve_numbers
+        ),
+    )
 
 
 def _check_counts(record: LeafRecord) -> None:
