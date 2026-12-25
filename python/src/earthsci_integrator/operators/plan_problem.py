@@ -287,19 +287,22 @@ def plan_problem(files: "PlanFiles", data: Mapping[str, DataBuffer]) -> Problem:
             state: (pair.get("lb"), pair.get("ub"))
             for state, pair in entry.get("bounds", {}).items()
         }
+        solves = [
+            node
+            for node in walk(files.config.schedule)
+            if isinstance(node, SolveNode) and node.operator == name
+        ]
         named = {source for pair in limits.values() for source in pair}
-        for node in walk(files.config.schedule):
-            if isinstance(node, SolveNode) and node.operator == name:
-                named.update(node.method.scale.values())
-                # Its document has a default for a data-fed parameter too, which is not its value.
-                if fed := named & {*data_names, *kept_names}:
-                    raise UnsupportedError(
-                        f"a bound or a scale that is a data-fed parameter or a kept observed "
-                        f"({', '.join(sorted(fed))})",
-                        node.id,
-                    )
+        named.update(source for node in solves for source in node.method.scale.values())
         arrays = {source for source in named if isinstance(source, str)}
         arrays -= {*parameters, *listed}
+        # The document has a default for a data-fed parameter too, which is not its value.
+        if fed := sorted(arrays & {*data_names, *kept_names}):
+            raise UnsupportedError(
+                f"a bound or a scale that is a data-fed parameter or a kept observed which the "
+                f"solve does not evaluate ({', '.join(fed)})",
+                solves[0].id,
+            )
         return AlgebraicEquations(
             bounds=limits,
             arrays={each: _array_parameter(files, residual.path, each) for each in sorted(arrays)},
