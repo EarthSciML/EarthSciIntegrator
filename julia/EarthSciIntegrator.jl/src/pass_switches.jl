@@ -174,7 +174,16 @@ end
 
 build_records(x::AbstractVector) = copy(x)
 build_records(x) = collect(EarthSciAST.pass_records(x))
-build_records(x::Pair{<:EarthSciAST.RhsProgram, Bool}) = with_projection_record(EarthSciAST.pass_records(x.first), x.second)
+
+# A program lowered from a selection whose source ran the document pass
+# apart, and whether that pass fired. The program's field is untyped: as a
+# type parameter, a program's type makes what is built of it compile again
+# for each document.
+struct ProjectedProgram
+    prog::Any
+    fired::Bool
+end
+build_records(x::ProjectedProgram) = with_projection_record(EarthSciAST.pass_records(x.prog), x.fired)
 
 """
     note_build!(b::PassBuilds, label, x)
@@ -183,12 +192,14 @@ Count the program `x`, or the pass records `x` of a Problem
 ([`problem_records`](@ref)), among the plan's builds, named `label` (a
 document's path in the plan); a build noted before counts once.
 """
-function note_build!(b::PassBuilds, label::AbstractString, x)
-    lock(b.lock) do
-        haskey(b.seen, x) && return nothing
-        b.seen[x] = nothing
-        push!(b.built, String(label) => x)
-        return nothing
+function note_build!(b::PassBuilds, label::AbstractString, @nospecialize(x))
+    # Not compiled for the program's type, which spells out the document's
+    # expressions: hence no closure over `x` and no `Pair` of its type.
+    @lock b.lock begin
+        if !haskey(b.seen, x)
+            b.seen[x] = nothing
+            push!(b.built, Pair{String, Any}(String(label), x))
+        end
     end
     return nothing
 end

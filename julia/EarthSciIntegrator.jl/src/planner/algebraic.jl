@@ -1779,8 +1779,8 @@ wrt_names_parameters(config) = haskey(config, "adjoint") &&
     second_order_documents!(b, ctx, op, stages, timed, wrt_params)
 
 The second-order products of a right-hand-side operator that a Rosenbrock
-leaf advances, when the run config has `adjoint` (§6.6, M4; spec/adjoint.md
-§4.2): EarthSciASTDiff's `hvp` product documents (esm-jacobian-spec §9.4) of
+leaf or a linearized implicit step advances, when the run config has
+`adjoint` (§6.6, M4; spec/adjoint.md §4.2, §4.5): EarthSciASTDiff's `hvp` product documents (esm-jacobian-spec §9.4) of
 its right-hand-side document, added to its parameter products:
 - `hess_u`, pair `["states", "states"]` with `stages` stage pairs, unless the
   operator is linear in u (its `hess_u` is zero);

@@ -200,12 +200,9 @@ EarthSciAST.provider_is_const(p::ShiftedProvider) = EarthSciAST.provider_is_cons
 EarthSciAST.provider_supports_selection(p::ShiftedProvider) = EarthSciAST.provider_supports_selection(p.inner)
 EarthSciAST.provider_gate_spec(p::ShiftedProvider) = EarthSciAST.provider_gate_spec(p.inner)
 EarthSciAST.provider_extent_metaparameter(p::ShiftedProvider) = EarthSciAST.provider_extent_metaparameter(p.inner)
-# The anchors of a sample's records (spec/operator-interface.md §8.4.6), when
-# the EarthSciAST in use reports them.
-@static if isdefined(EarthSciAST, :provider_sample_times)
-    EarthSciAST.provider_sample_times(p::ShiftedProvider, t::Real) =
-        Float64[τ + p.shift for τ in EarthSciAST.provider_sample_times(p.inner, t - p.shift)]
-end
+# The anchors of a sample's records (spec/operator-interface.md §8.4.6).
+EarthSciAST.provider_sample_times(p::ShiftedProvider, t::Real) =
+    Float64[τ + p.shift for τ in EarthSciAST.provider_sample_times(p.inner, t - p.shift)]
 EarthSciAST.provider_sample(p::ShiftedProvider, t::Real; selection = nothing) = selection === nothing ?
     EarthSciAST.provider_sample(p.inner, t - p.shift) :
     EarthSciAST.provider_sample(p.inner, t - p.shift; selection)

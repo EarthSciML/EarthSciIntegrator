@@ -33,6 +33,7 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
 
 /// The default number of a grouped subcycle's groups run as lanes of one
@@ -180,9 +181,21 @@ pub struct GroupTolerance {
     /// Which held inputs of each held operator `hold` names and which
     /// located regime each is, found once for all its trials.
     pub(crate) masks: Arc<crate::forcing::HoldMasks>,
-    /// `tolerance.reuse_jacobian` (D219): the child's Rosenbrock leaves
-    /// form their Jacobian once per start point of the trials.
+    /// Whether the child's Rosenbrock leaves reuse Jacobians in grouped trials.
     pub reuse_jacobian: bool,
+    trial_jacobian: bool,
+}
+
+impl GroupTolerance {
+    /// The configured reuse mode (spec/methods.md §18.3).
+    pub fn jacobian_reuse_mode(&self) -> crate::leaf::JacobianReuse {
+        use crate::leaf::JacobianReuse;
+        match (self.reuse_jacobian, self.trial_jacobian) {
+            (false, _) => JacobianReuse::Off,
+            (true, false) => JacobianReuse::Start,
+            (true, true) => JacobianReuse::Trial,
+        }
+    }
 }
 
 /// The Rosenbrock methods whose order holds with any Jacobian
@@ -236,14 +249,53 @@ impl std::fmt::Debug for GroupLocate {
 /// The values of a switching document at one state (spec/methods.md
 /// §18.6), with the elements of each entry that belong to the running
 /// group.
-#[derive(Clone)]
 struct Regime {
     values: Vec<Vec<f64>>,
+    held: Option<Arc<crate::algebraic::HeldElements>>,
 }
 
+impl Clone for Regime {
+    fn clone(&self) -> Self {
+        self.copied("switching values cloned", self.values.len());
+        Regime {
+            values: self.values.clone(),
+            held: self.held.clone(),
+        }
+    }
+}
+
+impl Regime {
+    /// Counts a copy of the first `n` entries, when they are held whole.
+    fn copied(&self, what: &'static str, n: usize) {
+        if !crate::profile::enabled() {
+            return;
+        }
+        let mut count = 0;
+        for (k, v) in self.values[..n].iter().enumerate() {
+            if self
+                .held
+                .as_ref()
+                .is_none_or(|h| v.len() > 1 && v.len() == h.sizes[k])
+            {
+                count += v.len();
+            }
+        }
+        if count > 0 {
+            crate::profile::domain_copy(what, count);
+        }
+    }
+}
+
+/// [`GroupLocate`] for one running group.
 struct ActiveGroupLocate<'a> {
     locate: &'a GroupLocate,
+    /// Whether a leaf of the running group reads a held input beyond it: it
+    /// then takes the located regimes there too, so the document is
+    /// evaluated over the whole domain (D283).
     whole: bool,
+    /// The running group's elements of the entries, the only ones a
+    /// [`Regime`] then holds.
+    held: Option<Arc<crate::algebraic::HeldElements>>,
 }
 
 impl<'a> std::ops::Deref for ActiveGroupLocate<'a> {
@@ -255,20 +307,44 @@ impl<'a> std::ops::Deref for ActiveGroupLocate<'a> {
 }
 
 impl ActiveGroupLocate<'_> {
+    /// Only regimes are pinned for readers. Switching functions stay at the group's cells.
+    fn include_reads(&mut self, name: &str, reads: Option<&[usize]>) {
+        let Some(k) = self.locate.located.iter().position(|n| n == name) else {
+            return;
+        };
+        let Some(held) = &mut self.held else { return };
+        let h = Arc::make_mut(held);
+        let es = &mut h.elements[k];
+        if es.len() == h.sizes[k] {
+            return;
+        }
+        match reads {
+            Some(r) if r.iter().all(|&e| e < h.sizes[k]) => {
+                es.extend_from_slice(r);
+                es.sort_unstable();
+                es.dedup();
+            }
+            _ => *es = (0..h.sizes[k]).collect(),
+        }
+    }
+
     /// The document at the model state `u`.
     fn eval<T: Scalar>(&self, u: &[T], p: &[f64], t: f64) -> Result<Regime, Error> {
         let read = |j: usize| u[j].to_f64();
         if crate::profile::enabled() && crate::planned::in_cell_scope() {
+            let at_cells = self.doc.at_cells();
             crate::profile::group_sample(
                 crate::profile::Sample::SwitchingValues,
-                self.whole || !self.doc.at_cells(),
+                self.whole || !at_cells,
             );
         }
-        let _scope = self.whole.then(crate::planned::whole_domain);
-        let values = self
-            .doc
-            .values_by(&read, u.len(), p, t)
-            .map_err(|m| Error::Run(format!("switching document: {m}")))?;
+        let scope = self.whole.then(crate::planned::whole_domain);
+        let values = match &self.held {
+            Some(h) => self.doc.values_held(h, &read, None, p, t).map(|v| v.0),
+            None => self.doc.values_by(&read, u.len(), p, t),
+        }
+        .map_err(|m| Error::Run(format!("switching document: {m}")))?;
+        drop(scope);
         if values.len() != self.located.len() + self.of.len() {
             return Err(Error::Run(format!(
                 "switching document: {} entries for {} regimes and {} switching functions",
@@ -277,16 +353,22 @@ impl ActiveGroupLocate<'_> {
                 self.of.len()
             )));
         }
-        Ok(Regime { values })
+        let regime = Regime {
+            values,
+            held: self.held.clone(),
+        };
+        regime.copied("switching values gathered", regime.values.len());
+        Ok(regime)
     }
-}
 
-impl GroupLocate {
     /// Each entry's elements at the running group's cells (spec/methods.md
-    /// §18.5): `None` for all of them.
+    /// §18.5): `None` for all of those held.
     fn masks(&self) -> Vec<Option<Vec<bool>>> {
         (0..self.located.len() + self.of.len())
-            .map(|m| self.doc.convergence_elements(m))
+            .map(|m| match &self.held {
+                Some(h) if h.elements[m].len() < h.sizes[m] => None,
+                _ => self.doc.convergence_elements(m),
+            })
             .collect()
     }
 
@@ -337,8 +419,17 @@ impl GroupLocate {
                 }
                 drop(k, e, len);
                 for (j, &o) in self.of.iter().enumerate() {
-                    if o == k && a.values[l + j].len() == len {
-                        drop(l + j, e, len);
+                    if o != k {
+                        continue;
+                    }
+                    match &self.held {
+                        None if a.values[l + j].len() == len => drop(l + j, e, len),
+                        Some(h) if h.sizes[l + j] == h.sizes[k] => {
+                            if let Some(at) = h.position(l + j, h.elements[k][e]) {
+                                drop(l + j, at, h.elements[l + j].len());
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -456,6 +547,52 @@ fn either(mut a: Vec<bool>, b: &[bool]) -> Vec<bool> {
 pub struct SequenceIncrements {
     capture: Vec<Vec<usize>>,
     read: Vec<Vec<(usize, usize, usize)>>,
+}
+
+/// Trial reuse keeps a scope but never compares evaluation points.
+fn group_varies(
+    mode: crate::leaf::JacobianReuse,
+    point_key: impl FnOnce() -> crate::leaf::GroupVaries,
+) -> Option<Rc<crate::leaf::GroupVaries>> {
+    use crate::leaf::JacobianReuse;
+    match mode {
+        JacobianReuse::Off => None,
+        JacobianReuse::Start => Some(Rc::new(point_key())),
+        JacobianReuse::Trial => Some(Rc::default()),
+    }
+}
+
+/// The parameters the sequences in `node` set to an increment, ascending.
+fn increment_params(node: &SNode) -> Vec<usize> {
+    fn walk(node: &SNode, out: &mut Vec<usize>) {
+        match node {
+            SNode::Leaf { .. }
+            | SNode::Map { .. }
+            | SNode::Solve { .. }
+            | SNode::SplitExplicit { .. } => {}
+            SNode::Sequence {
+                children,
+                increments,
+                ..
+            } => {
+                let read = increments.iter().flat_map(|i| i.read.iter().flatten());
+                out.extend(read.map(|&(param, ..)| param));
+                children.iter().for_each(|c| walk(c, out));
+            }
+            SNode::Strang { children, .. } => children.iter().for_each(|c| walk(c, out)),
+            SNode::Subcycle { child, .. }
+            | SNode::AdaptiveSubcycle { child, .. }
+            | SNode::Every { child, .. } => walk(child, out),
+            SNode::GroupedSubcycle { groups, .. } => {
+                groups.iter().for_each(|g| walk(&g.child, out));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(node, &mut out);
+    out.sort_unstable();
+    out.dedup();
+    out
 }
 
 impl SequenceIncrements {
@@ -1498,9 +1635,11 @@ impl<T: Scalar> Schedule<T> {
                         Some(v) => Err(Error::Config(format!("subcycle {id}: tolerance.{k} {v}"))),
                     }
                 };
+                use crate::leaf::JacobianReuse;
                 let reuse_jacobian = match tol.get("reuse_jacobian") {
-                    None => false,
-                    Some(serde_json::Value::Bool(b)) => *b,
+                    None | Some(serde_json::Value::Bool(false)) => JacobianReuse::Off,
+                    Some(serde_json::Value::Bool(true)) => JacobianReuse::Start,
+                    Some(serde_json::Value::String(s)) if s == "trial" => JacobianReuse::Trial,
                     Some(v) => {
                         return Err(Error::Config(format!(
                             "subcycle {id}: tolerance.reuse_jacobian {v}"
@@ -1607,10 +1746,11 @@ impl<T: Scalar> Schedule<T> {
         };
         // D219: a Jacobian reused over a trial's start point keeps the
         // order of a W-method only.
-        if let Some((.., true)) = &reltol {
+        if let Some((.., reuse)) = &reltol {
+            let reused = *reuse != crate::leaf::JacobianReuse::Off;
             for &k in &groups[0].leaves {
                 if let LeafMethod::Ros(m, _) = &self.leaves[k].method {
-                    if !W_METHODS.contains(&m.name.as_str()) {
+                    if reused && !W_METHODS.contains(&m.name.as_str()) {
                         return Err(Error::Config(format!(
                             "subcycle {id}: tolerance.reuse_jacobian needs W-method Rosenbrock leaves ({}); leaf {} uses {}",
                             W_METHODS.join(", "),
@@ -1626,7 +1766,7 @@ impl<T: Scalar> Schedule<T> {
                 _,
                 Vec<String>,
                 Option<GroupLocate>,
-                bool,
+                crate::leaf::JacobianReuse,
             )| {
                 let order = self.child_order(child, &groups[0].child, after, &hold);
                 let hold: Arc<[String]> = Arc::from(hold);
@@ -1636,7 +1776,8 @@ impl<T: Scalar> Schedule<T> {
                     masks: Arc::new(crate::forcing::HoldMasks::new(hold.clone(), located)),
                     hold,
                     locate,
-                    reuse_jacobian,
+                    reuse_jacobian: reuse_jacobian != crate::leaf::JacobianReuse::Off,
+                    trial_jacobian: reuse_jacobian == crate::leaf::JacobianReuse::Trial,
                     order,
                 }
             },
@@ -4483,17 +4624,37 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         let expo = 1.0 / (f64::from(tol.order) + 1.0);
         let loc = tol.locate.as_ref().map(|l| {
             let leaves = gr.leaves.iter().map(|&k| &self.sched.leaves[k]);
-            let mut ops = leaves.flat_map(|l| l.ops.iter().chain(&l.frozen));
-            ActiveGroupLocate {
+            let ops = leaves.flat_map(|l| l.ops.iter().chain(&l.frozen));
+            let mut active = ActiveGroupLocate {
                 locate: l,
-                whole: ops.any(|o| !o.held_in_group()),
+                whole: false,
+                held: l.doc.switching_elements(),
+            };
+            let own = active.held.clone();
+            for op in ops.filter(|o| !o.held_in_group()) {
+                active.whole = true;
+                if !op.visit_held_reads(&mut |name, reads| active.include_reads(name, reads)) {
+                    active.held = None;
+                    break;
+                }
             }
+            let mut masks = active.masks();
+            // Pin neighboring reads too, but only the group's own elements
+            // participate in crossing detection (D212).
+            if let (Some(h), Some(own)) = (&active.held, own) {
+                for (m, es) in h.elements.iter().enumerate() {
+                    let local = &own.elements[m];
+                    if es.len() != local.len() {
+                        masks[m] =
+                            Some(es.iter().map(|e| local.binary_search(e).is_ok()).collect());
+                    }
+                }
+            }
+            (active, masks)
         });
+        let (loc, masks) = loc.unzip();
         let loc = loc.as_ref();
-        // D212: the group's elements of the switching document's entries.
-        // Elements found repeating a switch (a sliding surface) leave them
-        // for the rest of the invocation.
-        let mut masks = loc.map(|l| l.masks()).unwrap_or_default();
+        let mut masks = masks.unwrap_or_default();
         // The trials run in `u` itself and keep only the group's values,
         // at the DOFs its child writes (every DOF when it may write
         // anywhere): each starts from the trial's start values there, and
@@ -4511,6 +4672,21 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         let err_at: Vec<usize> = gr.err.iter().map(|&j| at(j)).collect();
         let skipped_at: Vec<usize> = gr.skipped.iter().map(|&j| at(j)).collect();
         let own = |u: &[T]| -> Vec<T> { writes.iter().map(|&j| u[j]).collect() };
+        // D289: what a kept Jacobian's key holds of the state and the
+        // parameters. A child that may write anywhere may change them all.
+        let reuse_mode = tol.jacobian_reuse_mode();
+        let varies = group_varies(reuse_mode, || crate::leaf::GroupVaries {
+            state: writes.to_vec(),
+            params: match gr.writes {
+                Some(_) => increment_params(&gr.child),
+                None => (0..self.p.len()).collect(),
+            },
+        });
+        let keep_jacobians = |a: f64| {
+            varies
+                .clone()
+                .map(|v| crate::leaf::JacReuseScope::enter::<T>(a, reuse_mode, v))
+        };
         let mut a = t0;
         let mut progress = crate::profile::GroupProgress::new(g);
         let mut proposal = f64::NAN;
@@ -4525,9 +4701,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
             self.check_stop()?;
             // Keep this start's Jacobians through retries and the locator,
             // then discard them when an accepted pair moves the start.
-            let _reuse = tol
-                .reuse_jacobian
-                .then(|| crate::leaf::JacReuseScope::enter::<T>(a));
+            let reuse = keep_jacobians(a);
             let (history, r0, r1, regime) = match carried.take() {
                 Some((history, r0, r1, regime)) => (history, r0, r1, Some(regime)),
                 None => {
@@ -4580,9 +4754,16 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
             };
             // D212: every leaf holds the located regimes at their values
             // at the trial's start.
-            let preset: Arc<[Vec<f64>]> = match (loc, &regime) {
-                (Some(l), Some(r)) => r.values[..l.located.len()].iter().cloned().collect(),
-                _ => Arc::from([]),
+            let preset: Arc<crate::forcing::Preset> = match (loc, &regime) {
+                (Some(l), Some(r)) => {
+                    let n = l.located.len();
+                    r.copied("switching values pinned for a trial", n);
+                    Arc::new(crate::forcing::Preset {
+                        values: r.values[..n].to_vec(),
+                        held: r.held.clone(),
+                    })
+                }
+                _ => Arc::default(),
             };
             let hold_scope = || {
                 (!tol.hold.is_empty())
@@ -4661,9 +4842,12 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 } else {
                     (None, None)
                 };
-                // Two over [a, m] and [m, b].
+                // Two over [a, m] and [m, b]. D273: the second's steps take
+                // the first's factors.
                 put_own(u, writes, &y);
+                let role = reuse.as_ref().and_then(|r| r.first_run::<T>());
                 tr!(self.rest(&gr.child, after, &mut history.clone(), u, a, m));
+                drop(role);
                 let rm = self.tape_out.len();
                 let mut hm = tr!(self.lead(&gr.child, after, u, m));
                 // D215: a trial tested for crossing is tested at its
@@ -4675,7 +4859,9 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 // The midpoint's leading records belong to the second half.
                 let rm1 = self.tape_out.len();
                 self.stamp_solves(rm..rm1, b - m);
+                let role = reuse.as_ref().and_then(|r| r.second_run::<T>());
                 tr!(self.rest(&gr.child, after, &mut hm, u, m, b));
+                drop(role);
                 let y2 = own(u);
                 drop(trial);
                 let mut e = trial_error(y1.as_deref(), &y2);
@@ -4696,9 +4882,11 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                             .is_ok_and(|rb| l.changed(&masks, ra, &rb).iter().any(|&c| c))
                         {
                             let counts = (self.rhs_calls, self.integral, self.stop_states.len());
-                            let _reuse = tol
-                                .reuse_jacobian
-                                .then(|| crate::leaf::JacReuseScope::enter::<T>(a));
+                            // D219 uses a separate point cache for the probe.
+                            // D273 keeps the trial's matrix, with no pair role.
+                            let _reuse = (reuse_mode == crate::leaf::JacobianReuse::Start)
+                                .then(|| keep_jacobians(a))
+                                .flatten();
                             let quarters = self.probe_quarters(
                                 &gr.child,
                                 after,
@@ -4784,6 +4972,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                                 &history,
                                 a,
                                 b,
+                                reuse.as_ref(),
                                 &|| hold_scope(),
                                 &restore,
                                 mark,
@@ -4937,6 +5126,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         history: &[Vec<f64>],
         a: f64,
         b: f64,
+        reuse: Option<&crate::leaf::JacReuseScope>,
         scope: &dyn Fn() -> Option<TrialHoldScope>,
         restore: &dyn Fn(&mut Self, usize),
         mark: usize,
@@ -4958,10 +5148,14 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
             let (bx, mx) = (a + x, a + x / 2.0);
             let trial = scope();
             put_own(u, writes, y);
+            let role = reuse.and_then(|r| r.first_run::<T>());
             self.rest(&gr.child, after, &mut history.to_vec(), u, a, mx)?;
+            drop(role);
             let mut hm = self.lead(&gr.child, after, u, mx)?;
             let rmx = l.eval(u, &self.p, mx)?;
+            let role = reuse.and_then(|r| r.second_run::<T>());
             self.rest(&gr.child, after, &mut hm, u, mx, bx)?;
+            drop(role);
             drop(trial);
             self.lead(&gr.child, after, u, bx)?;
             let r = l.eval(u, &self.p, bx)?;
@@ -5003,9 +5197,13 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 let (bx, mx) = (a + x, a + x / 2.0);
                 let trial = scope();
                 put_own(u, writes, y);
+                let role = reuse.and_then(|r| r.first_run::<T>());
                 self.rest(&gr.child, after, &mut history.to_vec(), u, a, mx)?;
+                drop(role);
                 let mut hm = self.lead(&gr.child, after, u, mx)?;
+                let role = reuse.and_then(|r| r.second_run::<T>());
                 self.rest(&gr.child, after, &mut hm, u, mx, bx)?;
+                drop(role);
                 drop(trial);
                 self.lead(&gr.child, after, u, bx)?;
                 let r = l.eval(u, &self.p, bx)?;
@@ -6705,6 +6903,25 @@ impl<T: Scalar> RunSpec<T> {
                     }
                 }
             }
+            if !wrt_forcing.is_empty() {
+                for leaf in &schedule.leaves {
+                    for (k, op) in leaf.ops.iter().enumerate() {
+                        let in_w = leaf.imex_implicit.get(k).copied().unwrap_or(true);
+                        let missing = op
+                            .as_any()
+                            .and_then(|op| op.downcast_ref::<crate::planned::PlannedOperator>())
+                            .and_then(|op| {
+                                op.missing_forcing_product(&leaf.method, in_w, &wrt_forcing)
+                            });
+                        if let Some(kind) = missing {
+                            return Err(Error::Config(format!(
+                                "leaf {}: operator {} reads a parameter of the forcing gradient and does not provide {kind}, which the adjoint needs",
+                                leaf.id, op.name()
+                            )));
+                        }
+                    }
+                }
+            }
             let f = &adj.functional;
             let (name, mean) = match (&f.sum, &f.mean) {
                 (Some(s), None) => (s, false),
@@ -8052,46 +8269,92 @@ pub(crate) fn glob(pat: &str, s: &str) -> bool {
 mod tests {
     use super::*;
 
+    use crate::planned::ParamScope;
+    struct ScopedLimit(usize);
+    impl crate::algebraic::FrozenEval for ScopedLimit {
+        fn values(&self, _: &[f64], p: &[f64], _: f64) -> Result<Vec<Vec<f64>>, String> {
+            assert_eq!(p[self.0], 0.25, "the map's parameter value");
+            assert!(
+                ParamScope::has_binding_buffers(p),
+                "the group's parameter pool"
+            );
+            Ok(vec![vec![1.0]])
+        }
+        fn has_jacobian(&self) -> bool {
+            false
+        }
+        fn jacobian(
+            &self,
+            _: &[f64],
+            _: &[f64],
+            _: f64,
+        ) -> Result<crate::algebraic::Entries, String> {
+            unreachable!()
+        }
+        fn jacobian_at(
+            &self,
+            _: &[f64],
+            _: &[Vec<f64>],
+            _: &[f64],
+            _: f64,
+        ) -> Result<crate::algebraic::Entries, String> {
+            unreachable!()
+        }
+        fn names(&self) -> &[String] {
+            &[]
+        }
+    }
+
+    #[test]
+    fn repeated_switch_masks_only_the_matching_global_element() {
+        let locate = GroupLocate {
+            doc: Arc::new(ScopedLimit(0)),
+            located: Arc::from(["on".to_string()]),
+            of: vec![0],
+        };
+        let held = Arc::new(crate::algebraic::HeldElements {
+            cells: Arc::from([2]),
+            sizes: vec![6, 6],
+            elements: vec![vec![3, 4], vec![2, 3, 4]],
+        });
+        let active = ActiveGroupLocate {
+            locate: &locate,
+            whole: false,
+            held: Some(held.clone()),
+        };
+        let regime = |on, sign| Regime {
+            values: vec![on, vec![sign; 3]],
+            held: Some(held.clone()),
+        };
+        let pre = regime(vec![0., 0.], -1.);
+        let post = regime(vec![1., 0.], 1.);
+        let end = regime(vec![0., 1.], -1.);
+        let masks = active.without_repeats(&active.masks(), (&pre, &post), &post, &end);
+        assert_eq!(
+            masks,
+            [Some(vec![false, true]), Some(vec![true, false, true])]
+        );
+        let changed = active.changed(&masks, &post, &end);
+        assert_eq!(
+            active.monitors(&masks, &changed, &post, &end),
+            [(1, 0, 1.), (1, 2, 1.)]
+        );
+    }
+
+    #[test]
+    fn trial_reuse_skips_point_key_construction() {
+        let varies = group_varies(crate::leaf::JacobianReuse::Trial, || {
+            panic!("trial reuse should not build a point key")
+        })
+        .unwrap();
+        assert!(varies.state.is_empty() && varies.params.is_empty());
+    }
+
     #[test]
     fn grouped_subcycles_scope_parameters_written_by_a_map() {
         use crate::forcing::DataOptions;
-        use crate::planned::{load_plan_files_with, ParamScope};
+        use crate::planned::load_plan_files_with;
         use earthsci_integrator_planner::{astdiff::AstDiffBands, plan_in_memory, Options};
-
-        struct ScopedLimit(usize);
-        impl crate::algebraic::FrozenEval for ScopedLimit {
-            fn values(&self, _: &[f64], p: &[f64], _: f64) -> Result<Vec<Vec<f64>>, String> {
-                assert_eq!(p[self.0], 0.25, "the map's parameter value");
-                assert!(
-                    ParamScope::has_binding_buffers(p),
-                    "the group's parameter pool"
-                );
-                Ok(vec![vec![1.0]])
-            }
-            fn has_jacobian(&self) -> bool {
-                false
-            }
-            fn jacobian(
-                &self,
-                _: &[f64],
-                _: &[f64],
-                _: f64,
-            ) -> Result<crate::algebraic::Entries, String> {
-                unreachable!()
-            }
-            fn jacobian_at(
-                &self,
-                _: &[f64],
-                _: &[Vec<f64>],
-                _: &[f64],
-                _: f64,
-            ) -> Result<crate::algebraic::Entries, String> {
-                unreachable!()
-            }
-            fn names(&self) -> &[String] {
-                &[]
-            }
-        }
 
         let config = serde_json::json!({
             "esm_integrator": "0.1.0", "model": "model.esm",
@@ -8322,6 +8585,7 @@ mod tests {
     fn a_continuous_crossing_does_not_hide_a_jump_in_the_same_bracket() {
         let regime = |a, b, c| Regime {
             values: vec![vec![a], vec![b], vec![c]],
+            held: None,
         };
         let ra = regime(0.5, 0.25, 0.75);
         let rb = regime(-0.5, -0.25, -0.25);

@@ -151,7 +151,7 @@ end
 
     # So a request whose group's held element is the kept Jacobian's reuses
     # it after the other group ran, and one whose element differs does not.
-    SG.with_trial_jacobians(true, 0.0) do
+    SG.with_trial_jacobians(:start, 0.0) do
         task_local_storage(:esi_jac_leaf, ("ros", u, p)) do
             function reuse(x)
                 in_group(2) do
@@ -307,9 +307,10 @@ end
 """
 Four cells whose `x` relaxes at rate 1 to the held observed `H` of the next
 cell (the last cell's to its own). `H = c (1 + t)`, or with `drive` `c q`,
-where a leaf before the subcycle raises `q` by 1 a step.
+where a leaf before the subcycle raises `q` by 1 a step. `rate` replaces the
+right-hand side of `x`, and `alg` is the fixed-step leaf's method.
 """
-function _sg_next_cell(; held = true, drive = false, tolerance = false)
+function _sg_next_cell(; held = true, drive = false, tolerance = false, rate = nothing, alg = "ForwardEuler")
     op(o, a...) = Dict{String, Any}("op" => o, "args" => Any[a...])
     at(x, i = "i") = op("index", x, i)
     faq(e) = merge(op("faq"), Dict("output_idx" => ["i"], "ranges" => Dict("i" => Dict("from" => "cell")), "expr" => e))
@@ -320,11 +321,11 @@ function _sg_next_cell(; held = true, drive = false, tolerance = false)
         "c" => cells("parameter"; default = [0.5, 0.7, 0.9, 1.1])
     )
     equations = Any[
-        Dict("lhs" => ddt("x"), "rhs" => faq(op("-", at("H", op("min", op("+", "i", 1), 4)), at("x")))),
+        Dict("lhs" => ddt("x"), "rhs" => faq(rate === nothing ? op("-", at("H", op("min", op("+", "i", 1), 4)), at("x")) : rate)),
         Dict("lhs" => "H", "rhs" => faq(op("*", at("c"), drive ? at("q") : op("+", 1, "t")))),
     ]
     fixed = Dict("dt_scope" => "global")
-    leaf = Dict{String, Any}("leaf" => "relax", "alg" => "ForwardEuler", "dt" => "step", "control" => fixed)
+    leaf = Dict{String, Any}("leaf" => "relax", "alg" => alg, "dt" => "step", "control" => fixed)
     sub = Dict{String, Any}(
         "id" => "groups", "subcycle" => leaf, "group" => ["cell"], "limits" => Any[Dict("max" => 0.25)], "resolution" => "none"
     )
@@ -403,6 +404,176 @@ end
             @test reinterpret(UInt64, r) == reinterpret(UInt64, free)
         end
     end
+end
+
+@testset "held readers across a schedule (D288)" begin
+    leaves = Any[
+        Dict("leaf" => "zero", "alg" => "Theta", "theta" => 0),
+        Dict("leaf" => "shared", "alg" => "Theta", "theta" => 0.5),
+        Dict("leaf" => "shared", "alg" => "ForwardEuler"),
+        Dict(
+            "leaf" => ["slow", "fast"], "alg" => "IMEXEuler",
+            "imex" => Dict("explicit" => ["slow"], "implicit" => ["fast"])
+        ),
+    ]
+    root = SG.build_snode(Dict("sequence" => leaves), "root", "/schedule", false)
+    docs = SG.evaluated_documents(root)
+    @test docs.jacobian == Set(["shared", "fast"])
+    @test isempty(docs.time)
+
+    at(x) = Dict("op" => "index", "args" => Any[x, "i"])
+    rate = Dict("op" => "*", "args" => Any["t", Dict("op" => "*", "args" => Any[at("H"), at("x")])])
+    pp = SG.plan_problem(_sg_next_cell(; rate, alg = "ROS2"))
+    op = only(SG.values_of_held(pp.prob))
+    @test any(d.path == op.time.path for (d, _) in op.held.readers)
+end
+
+@testset "a document the leaf's method never evaluates is not a reader (D288)" begin
+    index(x, i) = Dict("op" => "index", "args" => Any[x, i])
+    """Replace each `H[i]` below `x` by `H[min(i + 1, 4)]`; the number replaced."""
+    function shift_reads!(x, name)
+        x isa AbstractVector && return sum(y -> shift_reads!(y, name), x; init = 0)
+        x isa AbstractDict || return 0
+        if get(x, "op", nothing) == "index" && x["args"][1] == name && x["args"][2] isa AbstractString
+            x["args"][2] = Dict("op" => "min", "args" => Any[Dict("op" => "+", "args" => Any[x["args"][2], 1]), 4])
+            return 1
+        end
+        return sum(y -> shift_reads!(y, name), values(x); init = 0)
+    end
+    # x' = H x at each cell, H held; the Jacobian document is H, and is made
+    # to read the next cell's, which no evaluation at a group's cell allows.
+    rate = Dict("op" => "*", "args" => Any[index("H", "i"), index("x", "i")])
+    function profiled(alg; shift)
+        out = _sg_next_cell(; rate, alg)
+        path = joinpath(out, "derived", "relax.jacobian.esm")
+        if shift
+            doc = JSON.parsefile(path)
+            held = only(JSON.parsefile(joinpath(out, "plan.json"))["operators"]["relax"]["held"])
+            @test shift_reads!(doc, held) + shift_reads!(doc, "H") > 0
+            write(path, JSON.json(doc))
+            plan = JSON.parsefile(joinpath(out, "plan.json"))
+            plan["derived"]["derived/relax.jacobian.esm"]["sha256"] = bytes2hex(SG.sha256(read(path)))
+            write(joinpath(out, "plan.json"), JSON.json(plan))
+        end
+        run, pp = SG.build_plan_run(out)
+        SG.profile_reset!()
+        SG.profile_enable!()
+        try
+            SG.forward!(run; history = true)
+        finally
+            SG.profile_enable!(false)
+        end
+        @test run.retcode == "Success"
+        docs = SG.profile_report()["documents"]
+        SG.profile_reset!()
+        op = only(SG.values_of_held(pp.prob))
+        if alg == "ForwardEuler"
+            scope = SG.GroupCells(SG.CellPrograms(["cell"]), reshape(Int32[2], 1, 1))
+            task_local_storage(:esi_group_cells, scope) do
+                SG.with_held_inputs() do
+                    vals = SG.held_values(op.held, run.u0, pp.prob.p, 0.0)
+                    @test length(only(vals)) == 1
+                    task_local_storage(:esi_held_inputs)[op.held] = vals
+                    @test_logs (:warn, r"relax.jacobian") begin
+                        @test_throws "taken not to evaluate it" SG.evaluate(identity, op.jac, run.u0, pp.prob.p, 0.0)
+                    end
+                    # A repeat uses the group's reason without consulting shared state.
+                    empty!(scope.programs.reported)
+                    @test SG.group_refusal(op.jac) == scope.reported[op.jac.pool]
+                    @test isempty(scope.programs.reported)
+                end
+            end
+        end
+        return op, docs, _sg_values(run, pp, "Box.x")
+    end
+    inside(docs) = [d["document"] for d in docs if haskey(d, "in_groups")]
+    op, docs, x = @test_logs min_level = Base.CoreLogging.Warn profiled("ForwardEuler"; shift = true)
+    @test [basename(d.path) for (d, _) in op.held.readers] == ["relax.rhs.esm"]
+    @test last(op.jac.held)
+    @test isempty(inside(docs))
+    @test any(d -> d["document"] == "relax.held" && d["at"] == "cells", docs)
+    @test !any(d -> d["document"] == "relax.jacobian", docs)
+    want = [1.0, 2.0, 3.0, 4.0]
+    for t in 0:0.25:1.75
+        want .*= 1 .+ 0.25 .* [0.5, 0.7, 0.9, 1.1] .* (1 + t)
+    end
+    @test x ≈ want rtol = 1.0e-12
+
+    # A method that evaluates the Jacobian (ROS2, which takes a wrong one
+    # without iterating on it) reads what it reads, and each
+    # document evaluated over the whole domain in a group is reported.
+    op, docs, _ = profiled("ROS2"; shift = false)
+    @test Set(basename(d.path) for (d, _) in op.held.readers) == Set(["relax.rhs.esm", "relax.jacobian.esm"])
+    @test !last(op.jac.held)
+    @test isempty(inside(docs))
+    op, docs, _ = @test_logs (:warn, r"relax.jacobian is evaluated over the whole domain in every group") match_mode = :any min_level =
+        Base.CoreLogging.Warn profiled("ROS2"; shift = true)
+    @test "relax.jacobian" in inside(docs)
+    row = only(d for d in docs if d["document"] == "relax.jacobian" && d["at"] == "domain")
+    @test row["in_groups"] == row["evaluations"] > 0
+    @test !isempty(row["reason"])
+end
+
+@testset "each program of a document's name is reported with its own reason (D288)" begin
+    # A document and its form with switching shifts are two programs of one
+    # path. Here one reads `H` at the next cell, the other at the cell before,
+    # so neither has an evaluation at a group's cell, for different reads.
+    at(x, i = "i") = Dict("op" => "index", "args" => Any[x, i])
+    next = Dict("op" => "min", "args" => Any[Dict("op" => "+", "args" => Any["i", 1]), 4])
+    before = Dict("op" => "max", "args" => Any[Dict("op" => "-", "args" => Any["i", 1]), 1])
+    rate(i) = Dict("op" => "*", "args" => Any[at("H", i), at("x")])
+    out = _sg_next_cell(; held = false, rate = rate(next))
+    source = read(joinpath(_sg_next_cell(; held = false, rate = rate(before)), "derived", "relax.rhs.esm"), String)
+    run, pp = SG.build_plan_run(out)
+    op = only(op for op in values(pp.prob.operators) if op isa SG.PlannedOperator)
+    first_ = op.rhs
+    json = SG.build_plan_document(first_.path, "relax", (0.0, 1.0); builds = SG.PassBuilds(), json = source)
+    second = SG.bind_document(json, pp.layout, pp.prob.pnames, "relax")
+    @test second.path == first_.path && second.pool !== first_.pool
+    group(cps, g) = SG.GroupCells(cps, reshape(Int32[g], 1, 1))
+    refused(d, scope) = task_local_storage(:esi_group_cells, scope) do
+        SG.evaluate(identity, d, run.u0, pp.prob.p, 0.0)
+        SG.group_refusal(d)
+    end
+    alone = [refused(d, group(SG.CellPrograms(["cell"]), 2)) for d in (first_, second)]
+    @test alone[1] != alone[2]
+    cps = SG.CellPrograms(["cell"])
+    scope = group(cps, 2)
+    SG.profile_reset!()
+    SG.profile_enable!()
+    logs, together = Test.collect_test_logs() do
+        SG._profile_forward(run) do
+            [refused(d, scope) for d in (first_, second, first_, second)]
+        end
+    end
+    SG.profile_enable!(false)
+    row = only(d for d in SG.profile_report()["documents"] if d["document"] == "relax.rhs")
+    SG.profile_reset!()
+    @test together == [alone; alone]
+    @test [any(l -> occursin(why, l.message), logs) for why in alone] == [true, true]
+    @test length(logs) == 2
+    @test all(why -> occursin(why, row["reason"]), alone)
+    # Another group of the subcycle has the same reasons and warns no more.
+    @test_logs (@test [refused(d, group(cps, 3)) for d in (first_, second)] == alone)
+
+    # The general reason, which a program without a refusal gets, hides no
+    # refusal recorded after it: neither the program's own, at its first
+    # evaluation at cells, nor that of another program of the path.
+    general(d, scope) = task_local_storage(() -> SG.group_refusal(d), :esi_group_cells, scope)
+    source = read(joinpath(_sg_next_cell(; held = false, rate = rate("i")), "derived", "relax.rhs.esm"), String)
+    json = SG.build_plan_document(first_.path, "relax", (0.0, 1.0); builds = SG.PassBuilds(), json = source)
+    own = SG.bind_document(json, pp.layout, pp.prob.pnames, "relax")
+    cps = SG.CellPrograms(["cell"])
+    scope = group(cps, 2)
+    logs, reasons = Test.collect_test_logs() do
+        early = general(second, scope)
+        [early, refused(second, scope), refused(own, scope), refused(first_, scope), general(own, scope)]
+    end
+    @test cps.progs[own.pool] isa SG.SharedCellProgram && !haskey(cps.refusals, own.pool)
+    @test !(reasons[1] in alone)
+    @test reasons == [reasons[1], alone[2], reasons[1], alone[1], reasons[1]]
+    @test [count(l -> occursin(why, l.message), logs) for why in (reasons[1], alone...)] == [1, 1, 1]
+    @test length(logs) == 3
 end
 
 @testset "a grouped leaf samples cross-cell held forcing at the trial start" begin
@@ -517,6 +688,10 @@ end
     cps.progs[shifted.pool] = nothing
     task_local_storage(:esi_group_cells, SG.GroupCells(cps, reshape(Int32[2], 1, 1))) do
         @test SG.switching_cells(sw) === nothing
+        reason = SG.group_refusal(g)
+        empty!(cps.reported)
+        @test SG.group_refusal(g) == reason
+        @test isempty(cps.reported)
         @test SG.evaluate_kind(copy, op, :rhs, u, p, 0.0) == full
     end
 
@@ -699,6 +874,39 @@ end
                 @test _sg_values(run, pp, x)[g] ≈ only(_sg_values(srun, spp, x)) rtol = 1.0e-13 atol = 1.0e-300
             end
         end
+    end
+    # An adaptive leaf in a group sizes its steps from its own cell's error,
+    # and the step size and error it carries into the next macro step are its
+    # own too: over several macro steps each cell takes the steps, and has the
+    # bits, of a model of that cell alone.
+    @testset "an adaptive leaf keeps its group's step control" begin
+        config = JSON.parsefile(joinpath(SG_FIX, "limits.run.json"))
+        config["step"]["dt"] = 0.25
+        node = _sg_subcycle(config)
+        node["limits"] = Any[Dict("max" => 0.25)]
+        delete!(node, "after")
+        node["subcycle"]["sequence"][2] = Dict(
+            "id" => "x_decay", "leaf" => "decay", "alg" => "KPP_Rodas3", "linsolve" => "dense_lu",
+            "control" => Dict("reltol" => 1.0e-3, "abstol" => 1.0e-9, "dt0" => 0.01, "dt_scope" => "global")
+        )
+        steps(run) = [r.steps for r in run.tape.records if r isa SG.LeafRecord && occursin("x_decay", r.path)]
+        run, pp = _sg_run(config, _sg_model())
+        @test run.retcode == "Success"
+        taken = steps(run)
+        @test length(taken) == 8   # two groups in four macro steps
+        # With one substep per macro step, an ungrouped run gives an independent
+        # reference for the PI error history carried across macro steps.
+        delete!(node, "group")
+        for g in 1:2
+            one, opp = _sg_run(config, _sg_cell_model(g))
+            own = taken[g:2:end]
+            @test steps(one) == own
+            # The first macro step starts from dt0, the second from the size
+            # the first one left.
+            @test abs(own[2][1][2] / own[1][1][2] - 1) > 0.2
+            @test _sg_values(run, pp, "Box.x")[g] === only(_sg_values(one, opp, "Box.x"))
+        end
+        @test taken[1] != taken[2]   # the cells need different steps
     end
     @testset "tolerance without group" begin
         config = JSON.parsefile(joinpath(SG_FIX, "tolerance_whole.run.json"))

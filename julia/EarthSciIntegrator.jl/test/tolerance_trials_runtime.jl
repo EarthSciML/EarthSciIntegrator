@@ -119,6 +119,56 @@ end
     @test outcome(true, () -> (n[] += 1.0)) == (u, counts)
 end
 
+@testset "A group's compact sample serves for reuse (D281)" begin
+    # Each cell is a group and the leaf reads the held regime at its own cell,
+    # so a sample holds the group's element alone. A key that looks for that
+    # element at its position in the whole domain finds none for the second
+    # cell and refuses its kept Jacobians (95 reused instead of 334).
+    c = _tt_config("hold")
+    sub = only(c["schedule"]["sequence"])
+    delete!(sub["tolerance"], "hold")
+    only(sub["subcycle"]["sequence"])["freeze"] = ["Box.on"]
+    plain, _, _ = _tt_run(c)
+    sub["tolerance"]["reuse_jacobian"] = true
+    before = map(getindex, TT.JAC_REUSE_STATS)
+    run, _, _ = _tt_run(c)
+    formed, reused = map(getindex, TT.JAC_REUSE_STATS) .- before
+    @test formed + reused == 993
+    @test reused >= 334
+    @test reinterpret(UInt64, run.u) == reinterpret(UInt64, plain.u)
+end
+
+@testset "A kept Jacobian is not reused when another cell's held value it reads changed (D281)" begin
+    # `y' = -c[next] y` with the rate `c = 1 + d dn` held and `d = (0, 4)`;
+    # `dn` is the leaf's step size. A trial's whole step and its first half
+    # start from the same state and time, so only the held rate of cell 2
+    # tells their Jacobians apart. Cell 1 reads it from another group, and its
+    # own rate never changes: a key of the group's own elements would take the
+    # wrong Jacobian there.
+    op(o, a...) = Dict{String, Any}("op" => o, "args" => Any[a...])
+    at(x, i = "i") = op("index", x, i)
+    faq(e) = merge(op("faq"), Dict("output_idx" => ["i"], "ranges" => Dict("i" => Dict("from" => "cell")), "expr" => e))
+    c, model = _tt_config("hold"), _tt_model()
+    box = model["models"]["Box"]
+    box["variables"]["dn"] = Dict("type" => "parameter", "default" => 0.0)
+    box["variables"]["d"] = Dict("type" => "parameter", "shape" => ["cell"], "default" => [0.0, 4.0])
+    box["variables"]["c"] = Dict("type" => "unknown", "shape" => ["cell"])
+    eq = only(e for e in box["equations"] if e["lhs"] isa AbstractDict && e["lhs"]["args"] == ["y"])
+    eq["rhs"] = faq(op("*", -1, at("c", op("min", op("+", "i", 1), 2)), at("y")))
+    push!(box["equations"], Dict("lhs" => "c", "rhs" => faq(op("+", 1.0, op("*", at("d"), "dn")))))
+    sub = only(c["schedule"]["sequence"])
+    delete!(sub["tolerance"], "hold")
+    merge!(only(sub["subcycle"]["sequence"]), Dict("freeze" => ["Box.c", "Box.on"], "bind_dt" => Dict("Box.dn" => "leaf")))
+    plain, _, _ = _tt_run(c, model)
+    sub["tolerance"]["reuse_jacobian"] = true
+    before = map(getindex, TT.JAC_REUSE_STATS)
+    run, _, _ = _tt_run(c, model)
+    formed, reused = map(getindex, TT.JAC_REUSE_STATS) .- before
+    @test formed > 0
+    @test reused == 0
+    @test reinterpret(UInt64, run.u) == reinterpret(UInt64, plain.u)
+end
+
 @testset "A trial Jacobian depends on earlier leaves' writes" begin
     c, model = _tt_config("hold"), _tt_model()
     sub = only(c["schedule"]["sequence"])
@@ -198,7 +248,7 @@ end
 @testset "A retry matches the held sample used by the Jacobian" begin
     input = TT.HeldInputs(["phase"], nothing, nothing, nothing, nothing, nothing)
     u, p, t = [1.0], [2.0], 0.0
-    TT.with_trial_jacobians(true, t) do
+    TT.with_trial_jacobians(:start, t) do
         task_local_storage(:esi_jac_leaf, ("ros", u, p)) do
             sample(phase) = begin
                 values = task_local_storage(:esi_held_inputs)
@@ -232,7 +282,7 @@ end
     run = TT.build_run(config; tspan = (0.0, 1.0))
     background = copy(run.u0)
     ctx = TT.ExecCtx(1, 1.0, Dict{String, Int}(), TT.ForwardMode(run.tape, run.controllers))
-    TT.with_trial_jacobians(true, 0.0) do
+    TT.with_trial_jacobians(:start, 0.0) do
         TT.advance!(run, ctx, run.root, background, 0.0, 1.0)
         cache = task_local_storage(:esi_jac_reuse)
         at = first(cache.leaves[run.root.id])
@@ -703,6 +753,46 @@ _tj_config(max, reltol) = Dict(
     end
 end
 
+@testset "the trial's Jacobian (D273)" begin
+    c = _tj_config(0.5, 1.0e-3)
+    plain, pp, _ = _tt_run(c, _tj_model())
+    x0 = _tt_values(plain, pp, "Box.x")
+    # D273: every step of a trial on its start's Jacobian, and the second
+    # half of a trial or of a location iterate on the first half's factors:
+    # a trial factors once for its whole substep and once for its halves, an
+    # iterate once. The leaf's Jacobian is constant, so only the first
+    # half's step size in the second half's W moves the result.
+    tol = c["schedule"]["sequence"][1]["tolerance"]
+    tol["reuse_jacobian"] = true
+    f0 = TT.JAC_REUSE_STATS[1][]
+    _tt_run(c, _tj_model())
+    formed_start = TT.JAC_REUSE_STATS[1][] - f0
+    tol["reuse_jacobian"] = "trial"
+    f0, l0 = TT.JAC_REUSE_STATS[1][], TT.locate_stats()[1]
+    s0 = map(x -> x[], TT.TRIAL_FACTOR_STATS)
+    run, pp, p = _tt_run(c, _tj_model())
+    first, taken, own = map(x -> x[], TT.TRIAL_FACTOR_STATS) .- s0
+    @test first > 0
+    @test (taken, own) == (first, 0)
+    @test p["schedule"]["sequence"][1]["tolerance"]["reuse_jacobian"] == "trial"
+    @test TT.JAC_REUSE_STATS[1][] - f0 < formed_start
+    @test TT.locate_stats()[1] - l0 == 2
+    @test all(abs.(_tt_values(run, pp, "Box.x") .- x0) .<= 1.0e-12)
+    @test _tt_values(run, pp, "Box.z") == [0.0, 0.0]
+    # Other values are refused.
+    for (key, value) in (("reuse_jacobian", "start"),)
+        bad = deepcopy(c)
+        bad["schedule"]["sequence"][1]["tolerance"][key] = value
+        err = try
+            _tt_run(bad, _tj_model())
+            nothing
+        catch e
+            e
+        end
+        @test err !== nothing
+    end
+end
+
 # D223: with Forward Euler, which decays faster than the solution, the
 # single substep of the check before the switch reaches the switch ahead of
 # the two halves the location followed, and the map after the leaf takes the
@@ -722,6 +812,50 @@ end
         @test _tt_values(run, pp, "Box.z") == [0.0, 0.0]
         @test all(abs.(_tt_values(run, pp, "Box.x") .- exact) .<= 1.0e-5)
     end
+end
+
+@testset "the quarter probe keeps the trial Jacobian" begin
+    model = _tj_model()
+    box = model["models"]["Box"]
+    box["variables"]["h"] = Dict("type" => "parameter", "default" => 0.0)
+    # Multiply the decay rate by 1 + h so the coarse probe crosses first
+    # and its Jacobian differs from the one a quarter would form.
+    box["equations"][3]["rhs"]["expr"]["args"][1] = Dict("op" => "-", "args" => [-1, "h"])
+    rc = _tj_config(0.5, 1.0e-3)
+    sub = rc["schedule"]["sequence"][1]
+    sub["subcycle"]["sequence"][1]["bind_dt"] = Dict("Box.h" => "leaf")
+    sub["tolerance"]["reuse_jacobian"] = "trial"
+    jacobians = map(x -> x[], TT.JAC_REUSE_STATS)
+    factors = map(x -> x[], TT.TRIAL_FACTOR_STATS)
+    locations = (TT.locate_stats()..., TT.located_jumps())
+    was_enabled = profile_enabled()
+    profile_reset!()
+    profile_enable!()
+    run, pp, _ = try
+        _tt_run(rc, model)
+    finally
+        profile_enable!(was_enabled)
+    end
+    factored = sum(l["factorizations"] for l in profile_report()["leaves"])
+    formed, reused = map(x -> x[], TT.JAC_REUSE_STATS) .- jacobians
+    pairs, taken, own = map(x -> x[], TT.TRIAL_FACTOR_STATS) .- factors
+    located, _, iterates, jumps = (TT.locate_stats()..., TT.located_jumps()) .- locations
+    # One per cell: without the probe the jump rejects trial after trial and
+    # 71 are located.
+    @test located == 2
+    @test _tt_values(run, pp, "Box.z") == [0.0, 0.0]
+    @test formed == _tt_substeps(run) ÷ 2
+    # Every trial and every location iterate is a pair of halves, whose second
+    # half takes the first's factors. Where the switching function jumps, the
+    # location takes one more pair, just past the switch, to see the regime
+    # there (D228); it is counted as a jump, not an iterate. Every trial but the
+    # one that crosses a located switch also takes the whole substep. What is
+    # left is the two probes' eight quarters: each factors its own matrix, and
+    # each uses the Jacobian its accepted pair formed.
+    @test (taken, own) == (pairs, 0)
+    wholes = pairs - iterates - jumps - located
+    @test factored == pairs + wholes + 8
+    @test reused == 2 * pairs + wholes + 8 - _tt_substeps(run) ÷ 2
 end
 
 # toy_regime_fold (spec/toy-problems.md §1.21, D228), as

@@ -225,6 +225,76 @@ fn limits_per_group() {
     assert!(counts[1] > 100 * counts[0], "{counts:?}");
 }
 
+/// The toy with an adaptive decay leaf in the group, over four macro steps.
+fn adaptive_leaf_inputs() -> (Value, Value) {
+    let (mut rc, model) = fixture_inputs("limits");
+    rc["step"]["dt"] = json!(0.25);
+    let node = &mut rc["schedule"]["sequence"][0];
+    node["limits"] = json!([{"max": 0.25}]);
+    node.as_object_mut().unwrap().remove("after");
+    node["subcycle"]["sequence"][1] = json!({
+        "id": "x_decay", "leaf": "decay", "alg": "KPP_Rodas3", "linsolve": "dense_lu",
+        "control": {"reltol": 1e-3, "abstol": 1e-9, "dt0": 0.01, "dt_scope": "global"}
+    });
+    (rc, model)
+}
+
+/// An adaptive leaf in a group sizes its steps from its own cell's error,
+/// and the step size and error it carries into the next macro step are its
+/// own too: over several macro steps each cell takes the steps, and has the
+/// bits, of a model of that cell alone.
+#[test]
+fn an_adaptive_leaf_keeps_its_groups_step_control() {
+    let test = "adaptive_leaf";
+    let steps = |run: &ForwardRun<f64>| -> Vec<Vec<[f64; 2]>> {
+        run.tape
+            .records
+            .iter()
+            .filter_map(|r| match r {
+                TapeRecord::Leaf { path, steps, .. } if path.contains("x_decay") => {
+                    Some(steps.clone())
+                }
+                _ => None,
+            })
+            .collect()
+    };
+    let (rc, model) = adaptive_leaf_inputs();
+    let path = write_inputs(&format!("{test}_both"), rc.clone(), model.clone());
+    let (both, spec) = run(&path, &path.with_file_name("plan"));
+    let (x, taken) = (last(&both, &spec, "Box.x"), steps(&both));
+    assert_eq!(taken.len(), 8, "two groups in four macro steps");
+    // With one substep per macro step, an ungrouped run gives an independent
+    // reference for the PI error history carried across macro steps.
+    let mut reference = rc;
+    reference["schedule"]["sequence"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("group");
+    for g in 0..2 {
+        let mut cell = model.clone();
+        cell["index_sets"]["cell"]["size"] = 1.into();
+        let vars = &mut cell["models"]["Box"]["variables"];
+        for p in ["c", "s"] {
+            vars[p]["default"] = json!([vars[p]["default"][g].clone()]);
+        }
+        let path = write_inputs(&format!("{test}_{g}"), reference.clone(), cell);
+        let (one, ospec) = run(&path, &path.with_file_name("plan"));
+        let own: Vec<_> = taken.iter().skip(g).step_by(2).cloned().collect();
+        assert_eq!(steps(&one), own, "cell {}", g + 1);
+        // The first macro step starts from dt0, the second from the size
+        // the first one left.
+        let ratio = own[1][0][1] / own[0][0][1];
+        assert!((ratio - 1.0).abs() > 0.2, "cell {}: {ratio}", g + 1);
+        assert_eq!(
+            x[g].to_bits(),
+            last(&one, &ospec, "Box.x")[0].to_bits(),
+            "x at cell {}",
+            g + 1
+        );
+    }
+    assert_ne!(taken[0], taken[1], "the cells need different steps");
+}
+
 #[test]
 fn faq_limit_per_group() {
     // The limit written as a faq over the cells with output indices gives
@@ -1578,6 +1648,54 @@ fn lockstep_nodes_match_groups_alone() {
         earthsci_integrator::lanes::MAX_GROUP_LANES.load(Relaxed) > 1,
         "no lane-program call served more than one group"
     );
+}
+
+/// Inside a group, a held sample is defined where its leaf reads it
+/// (spec/methods.md §18.5, D283): with the leaf's inflow held, whatever the
+/// sample holds at the other groups' elements, the run is the same bit for
+/// bit, every group alone and as lanes of lock-step batches, whose requests
+/// are compared by value, on one thread and on several.
+#[test]
+fn lockstep_nodes_ignore_what_a_held_sample_holds_outside_the_group() {
+    use earthsci_integrator::planned::set_unspecified;
+    let group = "nodes_held";
+    let path = node_inputs(group, 20, relax_solve(80), |mut c: Value| {
+        c["sequence"][1]["freeze"] = json!(["Salt.Q"]);
+        c
+    });
+    let model_path = path.with_file_name("model.esm");
+    let mut model: Value = serde_json::from_slice(&std::fs::read(&model_path).unwrap()).unwrap();
+    let salt = &mut model["models"]["Salt"];
+    salt["variables"]["Q"] = json!({"type": "unknown", "shape": ["cell", "salt"],
+        "description": "the inflow"});
+    let equations = salt["equations"].as_array_mut().unwrap();
+    let inflow = equations[0]["rhs"].clone();
+    let mut read = inflow.clone();
+    read["expr"] = json!({"op": "index", "args": ["Q", "i", "j"]});
+    equations[0]["rhs"] = read;
+    equations.push(json!({"lhs": "Q", "rhs": inflow}));
+    std::fs::write(&model_path, serde_json::to_vec(&model).unwrap()).unwrap();
+
+    for left in [f64::NAN, 1e300, -3.5] {
+        set_unspecified(0.0);
+        let (alone, spec) = try_run_batches(&path, &scratch(&["nodes", "held"]), 1, Some(1), false);
+        let alone = alone.unwrap_or_else(|e| panic!("held: {e}"));
+        set_unspecified(left);
+        spec.set_lockstep_nodes(false);
+        for threads in [1, 4] {
+            spec.set_threads(threads);
+            let run = spec
+                .forward_with_history(&spec.u0(), &spec.problem.p)
+                .unwrap_or_else(|e| panic!("leftovers {left}, {threads} threads: {e}"));
+            assert_bitwise(
+                &alone,
+                &run,
+                &format!("leftovers {left}, {threads} threads"),
+            );
+        }
+        spec.set_lockstep_nodes(true);
+        check_lockstep_variants(&spec, &alone, &format!("held, leftovers {left}"), group);
+    }
 }
 
 /// D252, spec/partitioning.md §3.1 rule 5: a group whose solve fails (a

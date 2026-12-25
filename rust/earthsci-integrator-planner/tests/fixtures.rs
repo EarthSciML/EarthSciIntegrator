@@ -48,6 +48,11 @@ const CASES: &[(&str, &str)] = &[
     ("initial_condition", "fields_only"),
     ("forcing_box", "tsit5"),
     ("forcing_box", "rosenbrock"),
+    ("forcing_box", "backward_euler_linearized"),
+    ("forcing_box", "imex_linearized"),
+    ("initial_data", "all"),
+    ("initial_data", "params_only"),
+    ("initial_data", "fields_only"),
     ("reseact_mini", "adjoint_params"),
     ("reseact_mini", "adjoint_rosenbrock"),
     ("reseact_mini", "cell"),
@@ -266,6 +271,17 @@ fn planned_with(fixture: &str, case: &str, validate: Validate) -> Planned {
     };
     plan(&run_config(fixture, case), &options, &AstDiffBands)
         .unwrap_or_else(|e| panic!("{fixture}/{case}: {e}"))
+}
+
+#[test]
+fn rosenbrock_stages_exclude_linearized_steps() {
+    let ros = planned("forcing_box", "rosenbrock");
+    assert!(ros.rosenbrock_stages().contains_key("a"));
+    assert_eq!(ros.rosenbrock_stages(), ros.second_order_stages());
+
+    let be = planned("forcing_box", "backward_euler_linearized");
+    assert!(be.rosenbrock_stages().is_empty());
+    assert_eq!(be.second_order_stages()["a"], 1);
 }
 
 fn plan_observed_shape_variant(

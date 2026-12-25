@@ -76,7 +76,7 @@ struct TrialHolds {
     /// The located regimes' values at the trial's start (D212), in
     /// `tolerance.locate` order (empty without any): held in place of a
     /// leaf's own first sample.
-    preset: Arc<[Vec<f64>]>,
+    preset: Arc<Preset>,
     values: HashMap<usize, HeldValues>,
 }
 
@@ -153,7 +153,7 @@ impl TrialHoldScope {
     /// Enters the scope holding the names of `masks`, the entries of
     /// `preset` (spec/methods.md §18.6, D212) held at the values given there
     /// instead of their first samples.
-    pub(crate) fn enter_with(masks: Arc<HoldMasks>, preset: Arc<[Vec<f64>]>) -> TrialHoldScope {
+    pub(crate) fn enter_with(masks: Arc<HoldMasks>, preset: Arc<Preset>) -> TrialHoldScope {
         TrialHoldScope {
             prev: TRIAL.with(|c| {
                 c.replace(Some(TrialHolds {
@@ -173,7 +173,7 @@ impl TrialHoldScope {
     pub(crate) fn take(
         id: usize,
         names: &[String],
-        sample: impl FnOnce() -> Result<Vec<Vec<f64>>, String>,
+        sample: impl FnOnce() -> Result<HeldSampled, String>,
     ) -> Result<HeldValues, String> {
         let pinned = TRIAL.with(|c| {
             c.borrow()
@@ -181,15 +181,15 @@ impl TrialHoldScope {
                 .map(|tr| (tr.masks.of(id, names), tr.values.get(&id).cloned()))
         });
         let Some((mask, kept)) = pinned.filter(|(mask, _)| mask.any) else {
-            return sample().map(HeldValues::from);
+            return sample().map(HeldSampled::into);
         };
         match kept {
             Some(kept) if mask.all => Ok(kept),
             Some(kept) => {
                 let mut v = sample()?;
-                for ((x, k), &m) in v.iter_mut().zip(kept.iter()).zip(mask.held.iter()) {
+                for (i, (k, &m)) in kept.iter().zip(mask.held.iter()).enumerate() {
                     if m {
-                        x.clone_from(k);
+                        v.pin(i, k);
                     }
                 }
                 Ok(v.into())
@@ -198,17 +198,22 @@ impl TrialHoldScope {
                 let mut v = sample()?;
                 // D212: the located regimes take the subcycle's values.
                 let preset = TRIAL.with(|c| c.borrow().as_ref().map(|tr| tr.preset.clone()));
-                if let Some(preset) = preset.filter(|p| !p.is_empty()) {
-                    for ((x, n), at) in v.iter_mut().zip(names).zip(mask.located.iter()) {
-                        if let Some(p) = at.map(|k| &preset[k]) {
-                            if p.len() != x.len() {
-                                return Err(format!(
-                                    "the located regime {n} has {} values in the switching document and {} as a held input",
-                                    p.len(),
-                                    x.len()
-                                ));
+                if let Some(preset) = preset.filter(|p| !p.values.is_empty()) {
+                    for (i, (n, at)) in names.iter().zip(mask.located.iter()).enumerate() {
+                        let Some(k) = *at else { continue };
+                        let (size, len) = (preset.size(k), v.buf.vals[i].len());
+                        if size != len {
+                            return Err(format!(
+                                "the located regime {n} has {size} values in the switching document and {len} as a held input"
+                            ));
+                        }
+                        match &preset.held {
+                            None => v.pin(i, &preset.values[k]),
+                            Some(h) => {
+                                for (&e, &x) in h.elements[k].iter().zip(&preset.values[k]) {
+                                    v.buf.vals[i][e] = x;
+                                }
                             }
-                            x.clone_from(p);
                         }
                     }
                 }
@@ -221,6 +226,53 @@ impl TrialHoldScope {
                 Ok(v)
             }
         }
+    }
+}
+
+/// The located regimes' values at a trial's start (D212), in
+/// `tolerance.locate` order: every element, or those `held` lists.
+#[derive(Default)]
+pub(crate) struct Preset {
+    pub(crate) values: Vec<Vec<f64>>,
+    pub(crate) held: Option<Arc<crate::algebraic::HeldElements>>,
+}
+
+impl Preset {
+    /// The number of elements of the regime `k` over the whole domain.
+    fn size(&self, k: usize) -> usize {
+        self.held
+            .as_ref()
+            .map_or(self.values[k].len(), |h| h.sizes[k])
+    }
+}
+
+/// A group's elements of each held input; `None` for an input held whole.
+pub(crate) type GroupElements = Arc<Vec<Option<Vec<usize>>>>;
+
+/// A held operator's sample before it is shared, with the elements it is
+/// defined at: a group's, or every one.
+pub(crate) struct HeldSampled {
+    pub(crate) buf: HeldBuffer,
+    pub(crate) at: Option<GroupElements>,
+}
+
+impl HeldSampled {
+    /// Sets the input `i` to `from`, where the sample is defined.
+    fn pin(&mut self, i: usize, from: &[f64]) {
+        let to = &mut self.buf.vals[i];
+        match self.at.as_ref().and_then(|at| at[i].as_ref()) {
+            Some(es) => es.iter().for_each(|&e| to[e] = from[e]),
+            None => {
+                crate::profile::domain_copy("held inputs pinned", from.len());
+                to.copy_from_slice(from);
+            }
+        }
+    }
+}
+
+impl From<HeldSampled> for HeldValues {
+    fn from(s: HeldSampled) -> Self {
+        HeldValues(Rc::new(s.buf))
     }
 }
 
@@ -340,7 +392,71 @@ impl Drop for StageHoldScope {
     }
 }
 
-pub(crate) type HeldValues = Rc<[Vec<f64>]>;
+/// A held operator's sampled inputs, each over the whole domain.
+///
+/// Inside a group, a held sample is defined at every element that the leaf
+/// holding it reads (spec/methods.md §18.5, D283). A group's sample is so
+/// written into a buffer lent by its operator and given back when the
+/// last holder drops it, and costs nothing the length of the domain.
+#[derive(Clone)]
+pub(crate) struct HeldValues(Rc<HeldBuffer>);
+
+pub(crate) struct HeldBuffer {
+    pub(crate) vals: Vec<Vec<f64>>,
+    pool: Option<Arc<HeldPool>>,
+}
+
+/// The buffers a held operator lends its groups' samples: as many as were
+/// ever held at once.
+#[derive(Default)]
+pub(crate) struct HeldPool(std::sync::Mutex<Vec<Vec<Vec<f64>>>>);
+
+impl HeldPool {
+    /// A buffer for inputs of the lengths `lens`, its values unspecified.
+    pub(crate) fn take(self: &Arc<Self>, lens: impl Iterator<Item = usize>) -> HeldBuffer {
+        let kept = self.0.lock().unwrap_or_else(|e| e.into_inner()).pop();
+        let mut vals = kept.unwrap_or_else(|| lens.map(|n| vec![0.0; n]).collect());
+        if let Some(left) = crate::planned::unspecified() {
+            vals.iter_mut().for_each(|v| v.fill(left));
+        }
+        HeldBuffer {
+            vals,
+            pool: Some(Arc::clone(self)),
+        }
+    }
+}
+
+impl Drop for HeldBuffer {
+    fn drop(&mut self) {
+        if let Some(pool) = self.pool.take() {
+            let vals = std::mem::take(&mut self.vals);
+            pool.0.lock().unwrap_or_else(|e| e.into_inner()).push(vals);
+        }
+    }
+}
+
+impl HeldValues {
+    /// The values to write to, copied first when another holder has them.
+    pub(crate) fn unshared(&mut self) -> &mut [Vec<f64>] {
+        if Rc::get_mut(&mut self.0).is_none() {
+            *self = self.to_vec().into();
+        }
+        &mut Rc::get_mut(&mut self.0).expect("unshared").vals
+    }
+}
+
+impl std::ops::Deref for HeldValues {
+    type Target = [Vec<f64>];
+    fn deref(&self) -> &[Vec<f64>] {
+        &self.0.vals
+    }
+}
+
+impl From<Vec<Vec<f64>>> for HeldValues {
+    fn from(vals: Vec<Vec<f64>>) -> Self {
+        HeldValues(Rc::new(HeldBuffer { vals, pool: None }))
+    }
+}
 
 /// One bound leaf invocation's held inputs, keyed by its held operators;
 /// and, inside a `split_explicit` stage, each lagged operator's lagged
@@ -919,16 +1035,8 @@ impl ForcingTimeline {
 /// The times of the records `p`'s sample at `t` holds (EarthSciAST's
 /// `DataProvider::sample_times`, on the provider's clock); empty for a
 /// `const` provider.
-#[cfg(feature = "sample-record-times")]
 fn sample_times(p: &dyn DataProvider, t: f64) -> Result<Vec<f64>, String> {
     p.sample_times(t).map_err(|e| e.to_string())
-}
-
-/// Without EarthSciAST's `DataProvider::sample_times` the record times
-/// cannot be read, so a forcing gradient is refused.
-#[cfg(not(feature = "sample-record-times"))]
-fn sample_times(_: &dyn DataProvider, _: f64) -> Result<Vec<f64>, String> {
-    Err("forcing gradients need EarthSciAST's DataProvider::sample_times, which this build does not have (build with the `sample-record-times` feature and an EarthSciAST that provides it)".into())
 }
 
 /// The plan's model loaded for its data (§8.4.2 item 1).

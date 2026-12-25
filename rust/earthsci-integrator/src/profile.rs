@@ -16,7 +16,7 @@
 use serde_json::{json, Map, Value};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// The format's version (spec/profile.md §2).
@@ -122,8 +122,23 @@ pub fn domain_copies() -> Vec<(&'static str, u64, u64)> {
     copies.iter().map(|(&w, c)| (w, c[0], 8 * c[1])).collect()
 }
 
+static JACOBIAN_KEY_ELEMENTS: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn record_jacobian_key(n: usize) {
+    if enabled() {
+        JACOBIAN_KEY_ELEMENTS.fetch_add(n as u64, Ordering::Relaxed);
+    }
+}
+
+/// State and parameter elements copied into Jacobian keys since [`reset`].
+#[doc(hidden)]
+pub fn jacobian_key_elements() -> u64 {
+    JACOBIAN_KEY_ELEMENTS.load(Ordering::Relaxed)
+}
+
 /// Forgets everything counted so far.
 pub fn reset() {
+    JACOBIAN_KEY_ELEMENTS.store(0, Ordering::Relaxed);
     DOMAIN_COPIES
         .lock()
         .unwrap_or_else(|e| e.into_inner())

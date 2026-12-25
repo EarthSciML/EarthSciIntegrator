@@ -3,7 +3,8 @@
 //! evaluation at the group's cells leaves elsewhere changes nothing. One
 //! test, because what is left there is set for the process.
 
-use earthsci_integrator::planned::{load_plan, set_unspecified};
+use earthsci_integrator::forcing::DataOptions;
+use earthsci_integrator::planned::{load_plan_with_array_inputs, set_unspecified};
 use earthsci_integrator::profile;
 use earthsci_integrator::schedule::{ForwardRun, GroupLocate, RunSpec, SNode};
 use earthsci_integrator_planner::astdiff::AstDiffBands;
@@ -23,22 +24,23 @@ fn ix(v: &str, i: Value) -> Value {
 }
 
 /// The next cell, the last one's own.
-fn next() -> Value {
-    json!({"op": "min", "args": [{"op": "+", "args": ["i", 1]}, 4]})
+fn next(n: usize) -> Value {
+    json!({"op": "min", "args": [{"op": "+", "args": ["i", 1]}, n]})
 }
 
-/// Four boxes, `x' = rate`, with the observeds `observeds` (name, shape,
+/// Boxes, one per element of `c`, `x' = rate`, with the observeds `observeds` (name, shape,
 /// definition) and the parameter `c`, one group per cell.
 fn inputs(
     case: &str,
     rate: Value,
     observeds: &[(&str, Value, Value)],
-    c: [f64; 4],
+    c: &[f64],
     subcycle: Value,
 ) -> PathBuf {
     let mut variables = json!({
-        "x": {"type": "unknown", "shape": ["cell"], "default": [1.0, 2.0, 3.0, 4.0]},
-        "c": {"type": "parameter", "shape": ["cell"], "default": c}
+        "x": {"type": "unknown", "shape": ["cell"], "default": (1..=c.len()).map(|i| i as f64).collect::<Vec<_>>()},
+        "c": {"type": "parameter", "shape": ["cell"], "default": c},
+        "h": {"type": "parameter", "default": 0.25}
     });
     let mut equations =
         vec![json!({"lhs": {"op": "D", "args": ["x"], "wrt": "t"}, "rhs": faq(rate)})];
@@ -49,7 +51,8 @@ fn inputs(
     let model = json!({
         "esm": "1.3.0",
         "metadata": {"name": "held_outside_group"},
-        "index_sets": {"cell": {"kind": "interval", "size": 4}},
+        "index_sets": {"cell": {"kind": "interval", "size": c.len()},
+            "level": {"kind": "interval", "size": 2}},
         "models": {"Box": {"variables": variables, "equations": equations}},
         "solver": {"time_span": {"start": 0, "end": 2}}
     });
@@ -75,12 +78,14 @@ fn inputs(
     dir
 }
 
-fn load(case: &str, dir: &Path) -> RunSpec<f64> {
+/// The plan of `dir`, the array parameters `arrays` read from run-time slots.
+fn load(case: &str, dir: &Path, arrays: &[&str]) -> RunSpec<f64> {
     let out = dir.join("plan");
     plan(&dir.join("run.json"), &Options::default(), &AstDiffBands)
         .and_then(|p| p.write(&out))
         .unwrap_or_else(|e| panic!("{case}: plan: {e}"));
-    let lp = load_plan::<f64>(&out).unwrap_or_else(|e| panic!("{case}: load: {e}"));
+    let lp = load_plan_with_array_inputs::<f64, _>(&out, &DataOptions::default(), arrays)
+        .unwrap_or_else(|e| panic!("{case}: load: {e}"));
     RunSpec::with_problem(lp.problem, &lp.run_config, lp.tspan, None)
         .unwrap_or_else(|e| panic!("{case}: run spec: {e}"))
 }
@@ -89,7 +94,7 @@ fn load(case: &str, dir: &Path) -> RunSpec<f64> {
 /// elements an evaluation at cells does not specify, on one thread and on
 /// several; `whole` when it samples over the whole domain.
 fn run(case: &str, dir: &Path, whole: bool) -> ForwardRun<f64> {
-    let spec = load(case, dir);
+    let spec = load(case, dir, &[]);
     let bits = |r: &ForwardRun<f64>| -> Vec<Vec<u64>> {
         r.outputs
             .iter()
@@ -123,6 +128,18 @@ fn run(case: &str, dir: &Path, whole: bool) -> ForwardRun<f64> {
     for (_, counts) in samples.as_object().unwrap() {
         assert_scope(case, counts, whole);
     }
+    // Held inputs are copied at the domain's length only where a reader is
+    // evaluated over the whole domain; switching values never are.
+    let copied = profile::domain_copies();
+    assert_eq!(
+        copied.iter().any(|(w, ..)| w.starts_with("held")),
+        whole,
+        "{case}: {copied:?}"
+    );
+    assert!(
+        copied.iter().all(|(w, ..)| !w.starts_with("switching")),
+        "{case}: {copied:?}"
+    );
     first.unwrap()
 }
 
@@ -139,6 +156,19 @@ fn assert_scope(case: &str, counts: &Value, whole: bool) {
     let group = counts["group"].as_u64().unwrap();
     let domain = counts["domain"].as_u64().unwrap();
     assert_eq!((group > 0, domain > 0), (!whole, whole), "{case}: {counts}");
+}
+
+// Each cell samples once per Euler step, copying each binding separately.
+fn assert_held_copies(case: &str, cells: u64, bindings: u64) {
+    let samples = 8 * cells;
+    // One cell array and, for the two-binding fixture, one scalar.
+    let bytes = samples * (cells + bindings - 1) * 8;
+    let copies = profile::domain_copies();
+    assert_eq!(
+        copies.iter().find(|(w, ..)| *w == "held inputs"),
+        Some(&("held inputs", samples * bindings, bytes)),
+        "{case}: {copies:?}"
+    );
 }
 
 /// Eight forward Euler steps of 0.25 of `x' = target(i, t) - x`, by hand.
@@ -172,32 +202,67 @@ fn a_leaf_holds_its_inputs_at_every_element_it_reads() {
     let case = "next cell";
     let dir = inputs(
         "next",
-        minus_x(ix("H", next())),
+        minus_x(ix("H", next(C.len()))),
         std::slice::from_ref(&h),
-        C,
+        &C,
         euler(json!(["Box.H"])),
     );
     check(case, &run(case, &dir, true), |i, t| {
         C[usize::min(i + 1, 3)] * (1.0 + t)
     });
-    let samples = profile::report()["run"]["group_samples"]["held_inputs"]["domain"]
-        .as_u64()
-        .unwrap();
-    assert!(profile::domain_copies().contains(&(
-        "held inputs",
-        samples,
-        samples * C.len() as u64 * 8,
-    )));
-
+    assert_held_copies(case, 4, 1);
     // Its own cell, with an input that has no cell: EarthSciAST has no
     // evaluation at cells of a rule that reads one.
     let case = "own cell and a scalar";
     let g = ("G", json!([]), growth.clone());
     let rate = minus_x(json!({"op": "*", "args": [ix("H", here()), "G"]}));
-    let dir = inputs("own", rate, &[h, g], C, euler(json!(["Box.H", "Box.G"])));
+    let dir = inputs(
+        "own",
+        rate.clone(),
+        &[h.clone(), g.clone()],
+        &C,
+        euler(json!(["Box.H", "Box.G"])),
+    );
     check(case, &run(case, &dir, true), |i, t| {
         C[i] * (1.0 + t) * (1.0 + t)
     });
+    assert_held_copies(case, 4, 2);
+    // The same two leaves with eight cells. Evaluated over the whole domain,
+    // they have their held inputs sampled there whole (D283).
+    for (case, rate, held, freeze) in [
+        (
+            "next8",
+            minus_x(ix("H", next(8))),
+            vec![h.clone()],
+            json!(["Box.H"]),
+        ),
+        ("own8", rate, vec![h, g.clone()], json!(["Box.H", "Box.G"])),
+    ] {
+        let dir = inputs(case, rate, &held, &[0.5; 8], euler(freeze));
+        let samples = group_samples(&load(case, &dir, &[]));
+        assert_scope(case, &samples["held_inputs"], true);
+        assert_held_copies(case, 8, held.len() as u64);
+    }
+
+    // A held input that is a subscript, in a leaf evaluated over the whole
+    // domain (it reads a scalar too): the other cells' subscripts are
+    // evaluated with it, and an undefined one is out of range.
+    let k = (
+        "K",
+        json!(["cell"]),
+        faq(json!({"op": "ifelse", "args": [{"op": ">", "args": ["i", 2]}, 4, 2]})),
+    );
+    for (case, at, shift) in [
+        ("subscript", here(), 0),
+        ("subscript of the next cell", next(C.len()), 1),
+    ] {
+        let rate = minus_x(json!({"op": "*", "args": [ix("c", ix("K", at)), "G"]}));
+        let held = [k.clone(), g.clone()];
+        let dir = inputs(case, rate, &held, &C, euler(json!(["Box.K", "Box.G"])));
+        check(case, &run(case, &dir, true), |i, t| {
+            C[if usize::min(i + shift, 3) >= 2 { 3 } else { 1 }] * (1.0 + t)
+        });
+    }
 
     // A located regime of the next cell: the run of the model whose own
     // regime is that one.
@@ -215,12 +280,18 @@ fn a_leaf_holds_its_inputs_at_every_element_it_reads() {
         )
     };
     let of = |i: Value| minus_x(ix("on", i));
-    let far = inputs("regime", of(next()), &[on(here())], C, trials.clone());
+    let far = inputs(
+        "regime",
+        of(next(C.len())),
+        &[on(here())],
+        &C,
+        trials.clone(),
+    );
     let own = inputs(
         "regime_own",
         of(here()),
         &[on(here())],
-        [C[1], C[2], C[3], C[3]],
+        &[C[1], C[2], C[3], C[3]],
         trials.clone(),
     );
     let (far_run, own_run) = (
@@ -238,15 +309,82 @@ fn a_leaf_holds_its_inputs_at_every_element_it_reads() {
     };
     assert_eq!(end(&far_run), end(&own_run), "the next cell's regime");
 
+    // The same regime in every cell, as a subscript. Pinned only where a
+    // group reads it, it still needs a valid value everywhere else.
+    let table = (
+        "on",
+        json!(["cell"]),
+        faq(json!({"op": "ifelse", "args": [{"op": ">", "args": ["t", 0.7]}, 4, 2]})),
+    );
+    let [far, own] = [next(C.len()), here()].map(|at| {
+        let whole = at != here();
+        let case = if whole {
+            "regime subscript"
+        } else {
+            "own regime subscript"
+        };
+        let rate = minus_x(ix("c", ix("on", at)));
+        let dir = inputs(case, rate, std::slice::from_ref(&table), &C, trials.clone());
+        run(case, &dir, whole)
+    });
+    assert_eq!(
+        end(&far),
+        end(&own),
+        "the next cell's regime as a subscript"
+    );
+
+    let dir = inputs(
+        "regime8",
+        of(next(8)),
+        &[on(here())],
+        &[0.5; 8],
+        trials.clone(),
+    );
+    let samples = group_samples(&load("regime8", &dir, &[]));
+    assert_scope("regime8", &samples["switching_values"], true);
+    assert!(profile::domain_copies()
+        .iter()
+        .all(|(w, ..)| !w.starts_with("switching")));
+
+    // Reducing over levels gives one regime but two switching values per
+    // cell. Reading the next regime must not copy every cell's switches.
+    for n in [4, 8] {
+        let case = format!("reduced{n}");
+        let above = json!({"op": ">", "args": [{"op": "+", "args": [ix("c", here()), "t"]}, "j"]});
+        let reduced = json!({"op": "faq", "args": [], "output_idx": ["i"], "reduce": "+",
+            "ranges": {"i": {"from": "cell"}, "j": {"from": "level"}},
+            "expr": {"op": "ifelse", "args": [above, 1, 0]}});
+        let dir = inputs(
+            &case,
+            of(next(n)),
+            &[("on", json!(["cell"]), reduced)],
+            &vec![1.5; n],
+            trials.clone(),
+        );
+        let samples = group_samples(&load(&case, &dir, &[]));
+        assert_scope(&case, &samples["switching_values"], true);
+        let copies = profile::domain_copies();
+        assert!(
+            copies.iter().all(|(w, ..)| !w.starts_with("switching")),
+            "{case}: {copies:?}"
+        );
+    }
+
     // The leaf reads its own on[i]. Only the producer reads a neighboring
     // state, so both producer documents fall back to whole-domain evaluation.
-    let above = json!({"op": ">", "args": [ix("Source.y", next()), 10.0]});
+    let above = json!({"op": ">", "args": [ix("Source.y", next(C.len())), 10.0]});
     let remote_producer = (
         "on",
         json!(["cell"]),
         faq(json!({"op": "ifelse", "args": [above, 1, 0]})),
     );
-    let dir = inputs("remote_producer", of(here()), &[remote_producer], C, trials);
+    let dir = inputs(
+        "remote_producer",
+        of(here()),
+        &[remote_producer],
+        &C,
+        trials,
+    );
     let model_path = dir.join("model.esm");
     let mut model: Value = serde_json::from_slice(&std::fs::read(&model_path).unwrap()).unwrap();
     model["models"]["Source"] = json!({
@@ -263,7 +401,7 @@ fn a_leaf_holds_its_inputs_at_every_element_it_reads() {
         .push(json!({"leaf": "source", "alg": "ForwardEuler", "dt": "step"}));
     std::fs::write(config_path, serde_json::to_vec(&config).unwrap()).unwrap();
 
-    let spec = load("remote producer", &dir);
+    let spec = load("remote producer", &dir, &[]);
     let SNode::Sequence { children, .. } = &spec.schedule.root else {
         panic!("expected a sequence");
     };
@@ -287,4 +425,34 @@ fn a_leaf_holds_its_inputs_at_every_element_it_reads() {
         &samples["switching_values"],
         true,
     );
+
+    assert!(profile::domain_copies()
+        .iter()
+        .all(|(w, ..)| !w.starts_with("switching")));
+
+    // A leaf that binds its step size and reads an array parameter: no group
+    // compares or copies the array parameters, the estimate of its first
+    // trial size included, and the buffers the leaves bind their parameters
+    // in are as many for eight groups as for four.
+    let bound = |c: &[f64]| {
+        let trials = json!({
+            "subcycle": {"leaf": "relax", "alg": "ROS2", "dt": "step", "linsolve": "dense_lu",
+                "bind_dt": {"Box.h": "leaf"}, "control": {"dt_scope": "global"}},
+            "tolerance": {"reltol": 1e-4, "abstol": 1e-8}
+        });
+        let rate = json!({"op": "*", "args": [minus_x(ix("c", here())),
+            {"op": "+", "args": [1.0, "h"]}]});
+        let dir = inputs(&format!("bound{}", c.len()), rate, &[], c, trials);
+        let spec = load("bound", &dir, &["Box.c"]);
+        profile::reset();
+        profile::set_enabled(true);
+        spec.forward(&spec.u0(), &spec.problem.p).unwrap();
+        profile::set_enabled(false);
+        let copies = profile::domain_copies();
+        copies.iter().map(|&(w, n, _)| (w, n)).collect::<Vec<_>>()
+    };
+    let (four, eight) = (bound(&[0.5; 4]), bound(&[0.5; 8]));
+    let arrays = "array parameters compared or copied";
+    assert!(four.iter().all(|&(what, _)| what != arrays), "{four:?}");
+    assert_eq!(four, eight, "domain-sized copies by the number of groups");
 }

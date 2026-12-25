@@ -144,6 +144,14 @@ function read_gradient_stores(root, go, F)
     return out
 end
 
+"""The bytes a second call of `accumulate_forcing!` allocates, adding an output of `len` ones at offset `off` for parameter `n` at `t`."""
+function accumulate_allocations(A, n, t, off, len, bx)
+    du = ones(off + len)
+    perm = collect(1:(off + len))
+    EarthSciIntegrator.accumulate_forcing!(A, n, t, du, perm, off, 1.0, len, bx)
+    return @allocated EarthSciIntegrator.accumulate_forcing!(A, n, t, du, perm, off, 1.0, len, bx)
+end
+
 same_bits(a, b) = length(a) == length(b) && all(((x, y),) -> isequal(x[1], y[1]) && reinterpret(UInt64, x[2]) == reinterpret(UInt64, y[2]), zip(a, b))
 
 const FORCING_TSPAN = [81000, 91800]   # 22:30 to 01:30: records partly used at both ends
@@ -168,11 +176,51 @@ const FORCING_TSPAN = [81000, 91800]   # 22:30 to 01:30: records partly used at 
         # Each hour from 22:00 (before t₀) to 02:00 (after t_f); the scale's one record.
         @test first.(F̄["Decay.F_k"]) == [79200.0, 82800.0, 86400.0, 90000.0, 93600.0]
         @test all(r -> length(r[2]) == 3, F̄["Decay.F_k"])
+        if alg == "Tsit5"
+            A = EarthSciIntegrator.ForcingAdjoint(EarthSciIntegrator.problem_forcing(run.prob), ["Decay.F_k"])
+            complete(t) = EarthSciIntegrator.complete_records!(A, t)["Decay.F_k"]
+            @test isempty(complete(90000.0))
+            @test complete(86400.0) == [93600.0]
+            @test isempty(complete(86400.0))
+            @test complete(-Inf) == [90000.0, 86400.0, 82800.0, 79200.0]
+        end
         @test length(F̄["Decay.s"]) == 1 && isnan(F̄["Decay.s"][1][1])
         # u' = -s F u: every record lowers J.
         @test all(r -> all(<(0), r[2]), F̄["Decay.F_k"])
         r = forcing_dot_mismatch("forcing.decay.$alg", run, grad)
         @test r <= 1.0e-11
+    end
+
+    # Linearized implicit steps (spec/adjoint.md §4.2 with one stage, D166,
+    # D43): their reverse step takes the operator's second-order products,
+    # the forcing one too, though u' = -s F u is linear in the state; with
+    # a parameter in `wrt`, hess_p; and for u' = -s F u², hess_u.
+    @testset "linearized implicit step, $alg, $wrt, $model" for alg in ("BackwardEuler", "IMEXEuler"),
+            wrt in (["u0", "forcing:Decay.*"], ["forcing:Decay.F_k"], ["u0", "params:Decay.dtrec", "forcing:Decay.*"]),
+            model in ("data_decay.esm", "data_decay_square.esm")
+        if model == "data_decay_square.esm"
+            doc = toy_doc("data_decay.esm")
+            prod = doc["models"]["Decay"]["equations"][2]["rhs"]["values"][1]["expr"]["args"][1]
+            @test prod["op"] == "*" && last(prod["args"]) == Dict("op" => "index", "args" => Any["Decay.u", "i"])
+            push!(prod["args"], Dict("op" => "index", "args" => Any["Decay.u", "i"]))
+            write_toy(model, doc)
+        end
+        rc = decay_rc(model, alg; wrt)
+        rc["schedule"]["dt"] = 900
+        rc["schedule"]["implicit_solve"] = "linearized"
+        alg == "IMEXEuler" && (rc["schedule"]["imex"] = Dict("implicit" => ["decay"]))
+        id = "forcing.$(first(splitext(model))).$alg.linearized.$(length(wrt))"
+        run, pp, dir = forcing_case(id, rc, FORCING_TSPAN)
+        pj = JSON.parsefile(joinpath(dir, "plan.json"))
+        @test haskey(pj["operators"]["decay"], "hess_forcing")
+        @test haskey(pj["operators"]["decay"], "hess_u") == (model == "data_decay_square.esm")
+        @test haskey(pj["operators"]["decay"], "hess_p") == ("params:Decay.dtrec" in wrt)
+        @test !haskey(pj["operators"]["decay"], "ft_vjp_forcing")
+        grad = gradient(run)
+        F̄ = grad[4]
+        @test first.(F̄["Decay.F_k"]) == [79200.0, 82800.0, 86400.0, 90000.0, 93600.0]
+        @test all(r -> all(<(0), r[2]), F̄["Decay.F_k"])
+        @test forcing_dot_mismatch(id, run, grad) <= 1.0e-11
     end
 
     # An operator with switching surfaces: u' = -s F u (1 + 2 [u < 0.6]) per
@@ -383,6 +431,39 @@ const FORCING_TSPAN = [81000, 91800]   # 22:30 to 01:30: records partly used at 
         @test length(F̄["Decay.s"]) == 1
         @test last(only(F̄["Decay.s"])) ≈ c .* ū0 rtol = 1.0e-14
         @test forcing_dot_mismatch("ic.only", run, grad) <= 1.0e-11
+        # The same run with respect to c alone: no forcing product reads s,
+        # and ∂u₀/∂c is still s as the provider gives it, (1, 1.25, 1.5),
+        # not its declared default 1.
+        rc["adjoint"]["wrt"] = Any["u0", "params:Decay.c"]
+        write(cfg, JSON.json(rc))
+        pd2 = joinpath(dir, "plan_params")
+        write_plan(plan(cfg; tspan = FORCING_TSPAN), pd2)
+        run2, _ = build_plan_run(pd2; adjoint = rc["adjoint"])
+        forward!(run2)
+        @test run2.u0 == run.u0
+        J2, ū02, p̄2 = gradient(run2)
+        @test J2 == J && ū02 == ū0
+        ic = findfirst(==("Decay.c"), run.prob.pnames)
+        @test p̄2[ic] ≈ dot([1.0, 1.25, 1.5], ū0) rtol = 1.0e-14
+        @test p̄2[ic] ≈ p̄[ic] rtol = 1.0e-14
+
+        # Replace the remaining rate data in the RHS with a constant rate.
+        prod["args"][2] = Dict("op" => "/", "args" => Any[1.0, "Decay.dtrec"])
+        write(rc["model"], JSON.json(doc))
+        for wrt in (["forcing:Decay.s"], ["params:Decay.c"])
+            rc["adjoint"]["wrt"] = wrt
+            write(cfg, JSON.json(rc))
+            path = mktempdir()
+            write_plan(plan(cfg; tspan = FORCING_TSPAN), path)
+            only_ic, _ = build_plan_run(path; adjoint = rc["adjoint"])
+            forward!(only_ic)
+            result = gradient(only_ic)
+            if startswith(only(wrt), "forcing:")
+                @test last(only(result[4]["Decay.s"])) ≈ c .* result[2]
+            else
+                @test result[3][only(only_ic.wrt_p)] ≈ dot(result[2], [1.0, 1.25, 1.5])
+            end
+        end
         cmp = get(ENV, "FORCING_COMPARE_DIR", "")
         if !isempty(cmp)
             out = Dict(
@@ -392,6 +473,79 @@ const FORCING_TSPAN = [81000, 91800]   # 22:30 to 01:30: records partly used at 
             mkpath(cmp)
             write(joinpath(cmp, "julia.initial_condition.ic_only.json"), JSON.json(out; allownan = true))
         end
+    end
+
+    # The planner fixture initial_data (D226, D287): no operator, and
+    # ic(u[i]) = c s[i] g[i] with s fed by data (1, 1.25, 1.5; default 1),
+    # c = 2, g = 0.5. J = Σ u(t_f) = Σ c s g, so ∂J/∂c = Σ s g = 1.875,
+    # ∂J/∂g = c s and ∂J/∂s = c g, each with the provider's s, whichever
+    # of them `wrt` names.
+    @testset "initial_data fixture, $case" for case in ("all", "params_only", "fields_only")
+        fxd = joinpath(PFIX, "initial_data")
+        rc = JSON.parsefile(joinpath(fxd, "$case.run.json"))
+        rc["model"] = normpath(joinpath(fxd, rc["model"]))
+        dir = mktempdir()
+        cfg = joinpath(dir, "$case.run.json")
+        write(cfg, JSON.json(rc))
+        pd = joinpath(dir, "plan")
+        write_plan(plan(cfg), pd)
+        run, pp = build_plan_run(pd; adjoint = rc["adjoint"])
+        forward!(run)
+        @test run.retcode == "Success"
+        s, c, g = [1.0, 1.25, 1.5], 2.0, 0.5
+        @test run.u0 ≈ c .* s .* g rtol = 1.0e-15
+        grad = gradient(run)
+        J, ū0, p̄ = grad
+        @test J ≈ sum(c .* s .* g) rtol = 1.0e-15
+        pn = run.prob.pnames
+        wrt = rc["adjoint"]["wrt"]
+        "params:Store.c" in wrt && @test p̄[findfirst(==("Store.c"), pn)] ≈ sum(s .* g) rtol = 1.0e-15
+        if "fields:Store.g" in wrt
+            @test p̄[[findfirst(==("Store.g[$i]"), pn) for i in 1:3]] ≈ c .* s rtol = 1.0e-15
+        end
+        if "forcing:Store.s" in wrt
+            F̄ = grad[4]
+            @test length(F̄["Store.s"]) == 1
+            @test last(only(F̄["Store.s"])) ≈ c .* g .* ones(3) rtol = 1.0e-15
+            @test forcing_dot_mismatch("initial_data.$case", run, grad) <= 1.0e-11
+        end
+        cmp = get(ENV, "FORCING_COMPARE_DIR", "")
+        if !isempty(cmp)
+            F̄ = length(grad) == 4 ? grad[4] : Dict()
+            out = Dict(
+                "J" => J, "u0" => ū0, "p" => Dict(pn[i] => p̄[i] for i in run.wrt_p),
+                "forcing" => Dict(n => [Dict("t" => t, "values" => v) for (t, v) in recs] for (n, recs) in F̄)
+            )
+            mkpath(cmp)
+            write(joinpath(cmp, "julia.initial_data.$case.json"), JSON.json(out; allownan = true))
+        end
+    end
+
+    # The records complete as the reverse pass passes their earliest epoch
+    # (spec/adjoint.md §6.3): over 46 hours of data_decay, 47 records, each
+    # record is compared with the pass's time once when it completes and
+    # each completion compares at most one record that is not yet complete,
+    # so the comparisons are at most the records plus the completions, not
+    # the unfinished records at every completion.
+    @testset "records complete without rescanning the unfinished ones" begin
+        rc = decay_rc("data_decay.esm", "Tsit5"; wrt = ["forcing:Decay.F_k"])
+        run, pp, _ = forcing_case("forcing.decay.long", rc, [3600, 165600])
+        c0, k0 = EarthSciIntegrator.forcing_completion_work()
+        grad = gradient(run)
+        c1, k1 = EarthSciIntegrator.forcing_completion_work()
+        records = length(grad[4]["Decay.F_k"])
+        @test records == 47
+        @test c1 - c0 >= 46
+        @test k1 - k0 <= records + (c1 - c0)
+    end
+
+    @testset "validate forcing boxes at binding" begin
+        box = Dict("offset" => [1, 2], "shape" => [1, 3])
+        layout = EarthSciIntegrator.forcing_box(box, [2, 5], 3, error)
+        @test layout.base == 5
+        @test layout.jumps == [(1, 1), (3, 4)]
+        @test_throws ErrorException EarthSciIntegrator.forcing_box(box, [2, 4], 3, error)
+        @test_throws ErrorException EarthSciIntegrator.forcing_box(nothing, [2, 5], 3, error)
     end
 
     # The boxes of forcing products (spec/plan.md §6.6, D286): operator a
@@ -488,5 +642,23 @@ const FORCING_TSPAN = [81000, 91800]   # 22:30 to 01:30: records partly used at 
             push!(seen, (outs, elems))
         end
         @test seen[1] == seen[2]
+    end
+    # A forcing output's box is checked and laid out once, when its product
+    # is bound: adding an output into the records allocates nothing, for a
+    # box (operators a and b) and for the whole buffer (c).
+    @testset "adding an output allocates nothing" begin
+        run, _ = box_run("tsit5", box_model())
+        F = EarthSciIntegrator.problem_forcing(run.prob)
+        F.adjoint = EarthSciIntegrator.ForcingAdjoint(F, run.wrt_forcing)
+        try
+            for o in ("a", "b", "c")
+                FP = run.prob.operators[o].fprod["vjp_forcing"]
+                for (n, off, len, bx) in FP.outs
+                    @test accumulate_allocations(F.adjoint, n, F.epochs[1], off, len, bx) == 0
+                end
+            end
+        finally
+            F.adjoint = nothing
+        end
     end
 end

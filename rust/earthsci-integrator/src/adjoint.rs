@@ -87,13 +87,14 @@ impl<T: Scalar> RunSpec<T> {
         let forcing = if self.wrt_forcing.is_empty() {
             None
         } else {
-            let reg = crate::planned::forcing_registry(&self.schedule).ok_or_else(|| {
-                Error::Config(
-                    "the run's wrt has forcing: entries, but no operator reads data".into(),
-                )
-            })?;
-            let bounds = reg_bounds(&self.schedule)?;
-            Some(reg.start(&self.wrt_forcing, &bounds, &run.tape.epochs)?)
+            let tl = crate::planned::forcing_timeline(
+                &self.schedule,
+                self.problem.initial_condition.as_deref(),
+            )?;
+            Some(
+                tl.adjoint
+                    .start(&self.wrt_forcing, tl.boundaries(), &run.tape.epochs)?,
+            )
         };
         let mut t1 = run.checkpoints.last().expect("a run has checkpoints").t;
         for k in (0..ncp - 1).rev() {
@@ -295,20 +296,12 @@ impl<T: Scalar> RunSpec<T> {
     /// The forcing epochs of a run whose gradient is taken with respect to
     /// forcing data, as the tape records them (spec/tape.md §2, D286).
     pub(crate) fn forcing_epochs(&self) -> Result<Vec<crate::tape::EpochRecord>, Error> {
-        let reg = crate::planned::forcing_registry(&self.schedule).ok_or_else(|| {
-            Error::Config("the run's wrt has forcing: entries, but no operator reads data".into())
-        })?;
-        let bounds = reg_bounds(&self.schedule)?;
-        reg.epochs(&self.wrt_forcing, &bounds)
+        let tl = crate::planned::forcing_timeline(
+            &self.schedule,
+            self.problem.initial_condition.as_deref(),
+        )?;
+        tl.adjoint.epochs(&self.wrt_forcing, tl.boundaries())
     }
-}
-
-/// The forcing epochs' starts of the plan the schedule's operators come
-/// from.
-fn reg_bounds<T: Scalar>(schedule: &crate::schedule::Schedule<T>) -> Result<Vec<f64>, Error> {
-    crate::planned::forcing_timeline(schedule)
-        .map(|tl| tl.boundaries().to_vec())
-        .ok_or_else(|| Error::Config("no operator reads data".into()))
 }
 
 fn accumulate(pbar: &mut [f64], contrib: &[f64], bound: &[bool]) {

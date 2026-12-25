@@ -15,6 +15,7 @@
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
 work=$(mkdir -p "$1" && cd "$1" && pwd)
+bash "$root/tests/wasm/build-flags.sh"
 cargo=${CARGO:-cargo}
 target=${CARGO_TARGET_DIR:-$root/rust/target}
 # Unoptimized by default: the plans are small, and CI has built the native

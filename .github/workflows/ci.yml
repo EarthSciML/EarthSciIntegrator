@@ -45,7 +45,7 @@ jobs:
       # earthsci-ast is EarthSciAST's Python binding, pinned to the release the
       # fixtures are written against (spec/plan.md §0.2): tier 0 loads,
       # validates and flattens every .esm under tests/conformance with it.
-      - run: pip install "jsonschema>=4.18" "earthsci-ast==0.22.0"
+      - run: pip install "jsonschema>=4.18" "earthsci-ast==0.23.0"
       - run: python tests/conformance/validate_schemas.py --require-esm
       - run: python tests/conformance/test_validate_schemas.py
       - name: M1, M2 and M3 cases are up to date with their generators
@@ -137,8 +137,9 @@ jobs:
         # live in julia/EarthSciIntegrator.jl/test/Project.toml. Four threads,
         # so the M3 invariance variants with 2 to 4 executor threads run them
         # in parallel (spec/partitioning.md §9.1); the tests check that they do.
-        # Use a lighter optimization level for the tests' generated code.
-        # Julia can reuse dependency package images compiled at higher levels.
+        # Operator and algebraic tests spend most of their time compiling
+        # new specializations. Use -O0 only in the test process, which can
+        # still reuse dependency package images built at higher levels.
         # Keep EarthSciAST's default workload to reuse restored package images.
         run: |
           julia --project=julia/EarthSciIntegrator.jl -e '
@@ -148,11 +149,13 @@ jobs:
                 @info "Resolving against the registry from the matching main CI depot"
                 Pkg.instantiate(; update_registry=false, allow_autoprecomp=false)
             end
-            Pkg.test(julia_args=`-O1`)'
+            Pkg.test(julia_args=`-O0`)'
         env:
           JULIA_NUM_THREADS: "4"
           # Limit the compiled variants stored for each package.
           JULIA_MAX_NUM_PRECOMPILE_FILES: "3"
+          # The directory uploaded below for the comparison with Rust.
+          EARTHSCIINTEGRATOR_RESULTS: ${{ github.workspace }}/julia/EarthSciIntegrator.jl/test/results
       - name: Check whether to save the Julia depot
         id: julia-depot-save
         if: steps.julia-depot-before.outcome == 'success'
@@ -193,6 +196,10 @@ jobs:
         with:
           workspaces: rust
       # rustfmt and clippy run in lint.yml, on a pinned toolchain.
+      - name: Check that the planner and earthsci-ast share jsonschema
+        run: |
+          cargo tree --manifest-path rust/Cargo.toml --locked -p earthsci-integrator-planner --prefix none |
+            awk '$1 == "jsonschema" { versions[$2] = 1 } END { exit length(versions) != 1 }'
       # The M2 end-to-end cases (spec/toy-problems.md §4) run in
       # earthsci-integrator's conformance_m2 test: each is planned, built
       # from its plan and checked with toy_equivalence.

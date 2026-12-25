@@ -111,6 +111,7 @@ A **document's name** is its file name in the plan's `derived/` directory withou
 | `evaluations` | its evaluations there |
 | `served` | at `cells`, the cells evaluated, summed over the evaluations; at `lanes`, the lanes; `0` otherwise |
 | `seconds` | their wall time, the caller's use of the result included |
+| `in_groups`, `reason` | at `domain`, in the Julia runtime, when some of the evaluations were made inside a subcycle's group: how many, and why the document was not evaluated at the group's cells, each different reason once (spec/methods.md §18.5, D288) |
 
 A lane's evaluation in a lock-step round counts once at `cells` (the lane's own), and the batch's lane-program call counts once at `lanes`.
 

@@ -19,9 +19,9 @@ repository.workspace = true
 # emissions need; esm 2.3.0 (the pointwise lift on every route, deprecated
 # `neg`/`pow`, canonical unit spelling).
 # 0.20.1 provides the XLA fragments used by the whole-step backend.
-earthsci-ast = { version = "0.22.0", default-features = false, features = ["solve"] }
+earthsci-ast = { version = "0.23.0", default-features = false, features = ["solve"] }
 # Reading the plan's band positions (esm-jacobian-spec §4).
-earthsci-astdiff = "0.9.5"
+earthsci-astdiff = "0.9.6"
 # The planner's canonical order, derived-document evaluation and band
 # scatter (its `numeric` module), shared so that a plan is read the way it
 # was checked.
@@ -59,10 +59,6 @@ default = ["esio"]
 # data directory. Off, a plan with `forcing` is refused when it is loaded,
 # and the crate has no dependency that cannot build for wasm32.
 esio = ["dep:earthsciio", "earthsci-ast/esio"]
-# Gradients with respect to forcing data (D286) label each record with its
-# time through EarthSciAST's `DataProvider::sample_times`, which a released
-# EarthSciAST does not have yet. Off, such a gradient is refused.
-sample-record-times = ["esio"]
 # The whole-step XLA backend ([`xla_step`]): EarthSciAST's `xla` compiler and
 # its emission fragments, and the `xla` crate the step program is built with.
 xla = ["dep:xla", "earthsci-ast/xla"]

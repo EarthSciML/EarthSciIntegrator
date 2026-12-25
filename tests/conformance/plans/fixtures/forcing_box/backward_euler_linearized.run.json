@@ -1,0 +1,57 @@
+{
+  "esm_integrator": "0.1.0",
+  "description": "As tsit5, with the leaf advanced by BackwardEuler with implicit_solve linearized, a one-stage linearly implicit step whose reverse step takes the second-order products (spec/adjoint.md \u00a74.2): each operator gets hess_forcing with one stage pair, and no ft_vjp_forcing (the step's time derivative is not taken).",
+  "model": "model.esm",
+  "operators": {
+    "a": {
+      "select": {
+        "components": "A"
+      }
+    },
+    "b": {
+      "select": {
+        "components": "B"
+      }
+    },
+    "c": {
+      "select": {
+        "components": "C"
+      }
+    }
+  },
+  "schedule": {
+    "sequence": [
+      {
+        "leaf": [
+          "a",
+          "b",
+          "c"
+        ],
+        "alg": "BackwardEuler",
+        "control": {
+          "dt_scope": "global"
+        },
+        "dt": 900,
+        "implicit_solve": "linearized",
+        "jacobian": "symbolic"
+      }
+    ]
+  },
+  "step": {
+    "dt": 3600,
+    "hit": [
+      "forcing_refresh",
+      "output"
+    ]
+  },
+  "adjoint": {
+    "functional": {
+      "sum": "A.a",
+      "over": "final"
+    },
+    "wrt": [
+      "u0",
+      "forcing:Met.F"
+    ]
+  }
+}
