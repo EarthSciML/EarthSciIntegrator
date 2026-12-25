@@ -12,6 +12,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from ..errors import ConfigError, UnsupportedError
+from ..forcing import DataBuffer
 from ..problem import Problem, StateLayout
 from ..schedule import (
     MapNode,
@@ -103,10 +104,10 @@ def scheduled_limits(config: RunConfig) -> tuple[str, ...]:
     return tuple(dict.fromkeys(names))
 
 
-def plan_problem(files: "PlanFiles", data: Mapping[str, np.ndarray]) -> Problem:
+def plan_problem(files: "PlanFiles", data: Mapping[str, DataBuffer]) -> Problem:
     """Build the operators that a plan's schedule names, and the problem they make up.
 
-    `data` holds, for each parameter of the plan's `forcing`, its array.
+    `data` has an entry for each parameter of the plan's `forcing`.
 
     Raises
     ------
@@ -122,12 +123,14 @@ def plan_problem(files: "PlanFiles", data: Mapping[str, np.ndarray]) -> Problem:
     data_names = tuple(sorted(files.raw.get("forcing", {})))
     kept_names = tuple(files.raw.get("kept", ()))
     handing = _handing(files)
+    # Initial values can depend on the data at the start of the run.
+    at_start = {name: buffer.value(0) for name, buffer in data.items()}
 
     @cache
     def compiled(path: str) -> CompiledDocument:
         if path not in files.documents:
             raise ConfigError(f"the plan has no document {path}")
-        return compile_document(path, files.documents[path].content, files.tspan, data)
+        return compile_document(path, files.documents[path].content, files.tspan, at_start)
 
     kinds = {
         name: "residual" if files.raw["operators"][name]["kind"] == "algebraic" else "rhs"
@@ -312,12 +315,22 @@ def plan_problem(files: "PlanFiles", data: Mapping[str, np.ndarray]) -> Problem:
             state: (pair.get("lb"), pair.get("ub"))
             for state, pair in entry.get("bounds", {}).items()
         }
+        solves = [
+            node
+            for node in walk(files.config.schedule)
+            if isinstance(node, SolveNode) and node.operator == name
+        ]
         named = {source for pair in limits.values() for source in pair}
-        for node in walk(files.config.schedule):
-            if isinstance(node, SolveNode) and node.operator == name:
-                named.update(node.method.scale.values())
+        named.update(source for node in solves for source in node.method.scale.values())
         arrays = {source for source in named if isinstance(source, str)}
         arrays -= {*parameters, *listed}
+        # The document has a default for a data-fed parameter too, which is not its value.
+        if fed := sorted(arrays & {*data_names, *kept_names}):
+            raise UnsupportedError(
+                f"a bound or a scale that is a data-fed parameter or a kept observed which the "
+                f"solve does not evaluate ({', '.join(fed)})",
+                solves[0].id,
+            )
         return AlgebraicEquations(
             bounds=limits,
             arrays={each: _array_parameter(files, residual.path, each) for each in sorted(arrays)},
@@ -407,10 +420,29 @@ def plan_problem(files: "PlanFiles", data: Mapping[str, np.ndarray]) -> Problem:
         limits={name: planned_limit(name) for name in limit_names},
         documents=paths,
         fixed_parameters=fixed,
-        forcing=tuple(data[name] for name in data_names),
+        forcing=tuple(_as_read(data[name], in_use.values()) for name in data_names),
         kept=kept,
         handed=handed,
         explain_check=explain,
+    )
+
+
+def _as_read(data: DataBuffer, documents: Iterable[BoundDocument]) -> DataBuffer:
+    """Return data in the order and the type in which the documents read it.
+
+    What none of them reads is data for initial values alone. It is taken at the start of the
+    run, and when it changes later is of no concern.
+    """
+    from earthsci_ast import forcing_from_sample
+
+    slots = (slot for document in documents for slot in document.program.forcing_slots)
+    slot = next((slot for slot in slots if slot.name == data.name), None)
+    if slot is None:
+        return DataBuffer.constant(data.name, data.value(0), data.source)
+    return replace(
+        data,
+        read=lambda number: forcing_from_sample(data.read(number), slot),
+        shape=(prod(slot.shape),),
     )
 
 

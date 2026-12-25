@@ -6,15 +6,16 @@ the state stays on the device, and Python acts only at outputs, forcing updates 
 
 **Status:** under construction. The hand-written toy problems of
 [`spec/toy-problems.md`](../spec/toy-problems.md) run under schedules of explicit, Rosenbrock and implicit methods, at
-fixed steps or steps they choose from an error estimate, `split_explicit`, `subcycle` and `every` nodes, step limits,
-frozen operators and maps. So do plans of the same constructs, with data that does not change during the run. Running
-a plan needs the `plan` extra: EarthSciAST, whose `jax` compiler builds the operators from the plan's documents, and
-EarthSciIO, which reads the data. With `RunOptions(history=True)` a run keeps its tape and its checkpoints. `replay` repeats a
-run from its tape, and `Spans` runs any part of it again from a checkpoint. `gradient` returns the derivative of the
-functional that the run configuration's `adjoint` names, by the discrete adjoint, for schedules of every one-step
-method and for `sequence`, `strang` and `subcycle` nodes. The derivatives of a plan's operators come from the documents
-that the planner derived, never from JAX. A plan without output streams does not keep the `adjoint` it was made with, so
-`load_plan(directory, adjoint=...)` takes it. Plans hold no derivatives of maps or by gridded fields yet.
+fixed steps or steps they choose from an error estimate, `split_explicit`, `subcycle`, `every` and `solve` nodes, step
+limits, frozen operators and maps. So do plans of the same constructs, whose data may change during the run. Running a plan
+needs the `plan` extra: EarthSciAST, whose `jax` compiler builds the operators from the plan's documents, and
+EarthSciIO, which reads the data. With `RunOptions(history=True)` a run keeps its tape and its checkpoints. `replay`
+repeats a run from its tape, and `Spans` runs any part of it again from a checkpoint. `gradient` returns the
+derivative of the functional that the run configuration's `adjoint` names, by the discrete adjoint, for schedules of
+every one-step method and for `sequence`, `strang` and `subcycle` nodes, and for maps over the hand-written operators.
+The derivatives of a plan's operators come from the documents that the planner derived, never from JAX. A plan without
+output streams does not keep the `adjoint` it was made with, so `load_plan(directory, adjoint=...)` takes it. Plans hold
+no derivatives of maps, by gridded fields or by data yet.
 A construct that is not implemented yet raises `UnsupportedError`, which names it.
 
 ## Requirements

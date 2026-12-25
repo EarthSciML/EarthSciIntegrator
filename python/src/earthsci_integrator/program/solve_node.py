@@ -76,6 +76,8 @@ def build_solve(node: SolveNode, context: BuildContext) -> NodeFunction:
     ) -> tuple[Carry, Local]:
         p = bind(carry.p, local, interval, interval.dt)
         ready = carry.status.code == ReturnCode.Success
+        # Everything a solve evaluates is at the start of its interval, so no part of it reads
+        # the data of an epoch that starts at the end (spec/methods.md §15.1).
         solved = invocation.solve(
             carry.u, p, interval.t0, inputs.buffers, carry.warm[number], ready
         )

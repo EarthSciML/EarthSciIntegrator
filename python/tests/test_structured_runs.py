@@ -19,6 +19,7 @@ from earthsci_integrator.kernels.linear import (
     Reordered,
     StaticBlockLU,
 )
+from earthsci_integrator.program.forcing import ForcingEpochs
 from earthsci_integrator.program.linearization import build_linearization
 from earthsci_integrator.schedule import Control, ImexPartition, LinsolveSpec
 from earthsci_integrator.tableau import tableau, tableau_names
@@ -87,8 +88,8 @@ def test_one_factorization_solves_a_system_and_its_transpose(name, kind, rng):
     problem, sigma = made(name), 400.0
     u, b = jnp.asarray(problem.u0), rng.normal(size=problem.u0.size)
     place = lambda states: states  # noqa: E731
-    linear = linearization_of(name, kind).at_step(place, jnp.zeros(0), ())
-    dense = linearization_of(name, "dense_lu").at_step(place, jnp.zeros(0), ())
+    linear = linearization_of(name, kind).at_step(place, jnp.zeros(0), ForcingEpochs(()))
+    dense = linearization_of(name, "dense_lu").at_step(place, jnp.zeros(0), ForcingEpochs(()))
     factors, usable = linear.factor(linear.jac(u, 0.1).value, sigma)
     assert np.all(usable)
     matrix = sigma * np.eye(u.size) - np.asarray(dense.jac(u, 0.1).value)
