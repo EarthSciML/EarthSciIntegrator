@@ -7,7 +7,7 @@ from itertools import pairwise
 import numpy as np
 
 from ..clock import LeafSteps, RunClock, build_clock, invocations, schedule_visits
-from ..errors import ReplayMismatchError
+from ..errors import ConfigError, ReplayMismatchError
 from ..plan import LoadedPlan
 from ..problem import RunSpec
 from ..program.context import BuildContext, build_context
@@ -61,8 +61,7 @@ class Spans:
         clock = build_clock(spec, context)
         self._tape = tape
         if tape is not None:
-            records = _in_one_macro_step(tape, context) if chooses_macro_steps(context) else tape
-            clock = recorded_clock(clock, context, records)
+            clock = _clock_with(tape, clock, context)
             context = build_context(spec, replayed=True)
         self._spec, self._context = spec, context
         self._stepper = Stepper(spec, context, clock)
@@ -89,6 +88,26 @@ class Spans:
             if isinstance(now, MapRecord) and isinstance(then, MapRecord) and now.mask != then.mask:
                 raise _mismatch(then, "the map takes other decisions now")
         return replace(result, tape=Tape(own))
+
+
+def clock_of_run(spec: RunSpec, tape: Tape | None) -> RunClock:
+    """Return the times of a run with the steps of every leaf, those that it chose included.
+
+    `tape` is the run's, and is read only if a leaf chose its steps.
+    """
+    context = build_context(spec)
+    clock = build_clock(spec, context)
+    if not context.adaptive_numbers:
+        return clock
+    if tape is None:
+        raise ConfigError("the run kept no tape, which has the steps that its leaves chose")
+    return _clock_with(tape, clock, context)
+
+
+def _clock_with(tape: Tape, clock: RunClock, context: BuildContext) -> RunClock:
+    """Return a run's times with the steps of its tape."""
+    records = _in_one_macro_step(tape, context) if chooses_macro_steps(context) else tape
+    return recorded_clock(clock, context, records)
 
 
 def _mismatch(record: TapeRecord | Planned, why: str) -> ReplayMismatchError:

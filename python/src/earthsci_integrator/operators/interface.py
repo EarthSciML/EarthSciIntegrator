@@ -210,6 +210,58 @@ class SamplingOperator(Operator, Protocol):
         `sample` reads them too."""
 
 
+class AdjointOperator(Operator, Protocol):
+    """An operator with the products of its derivatives that a discrete adjoint needs.
+
+    `w` and each row of `mu` hold one f64 element for each state in `writes`. A result with
+    respect to the state, and each row of `v`, cover the whole model state, and a result with
+    respect to the parameters covers all of them. J is the derivative of `rhs` with respect to
+    the state. An explicit method's adjoint needs `vjp_u` and `vjp_p` only.
+    """
+
+    def vjp_u(
+        self, u: jax.Array, p: jax.Array, t: jax.Array, forcing: Forcing, w: jax.Array
+    ) -> Evaluation:
+        """Return Jᵀ w."""
+
+    def vjp_p(
+        self, u: jax.Array, p: jax.Array, t: jax.Array, forcing: Forcing, w: jax.Array
+    ) -> Evaluation:
+        """Return the transposed derivative of `rhs` with respect to the parameters, times w."""
+
+    def hess_u(
+        self,
+        u: jax.Array,
+        p: jax.Array,
+        t: jax.Array,
+        forcing: Forcing,
+        mu: jax.Array,
+        v: jax.Array,
+    ) -> Evaluation:
+        """Return the gradient with respect to the state of the sum over i of mu[i]ᵀ J v[i]."""
+
+    def hess_p(
+        self,
+        u: jax.Array,
+        p: jax.Array,
+        t: jax.Array,
+        forcing: Forcing,
+        mu: jax.Array,
+        v: jax.Array,
+    ) -> Evaluation:
+        """Return the gradient of the same sum with respect to the parameters."""
+
+    def ft_vjp_u(
+        self, u: jax.Array, p: jax.Array, t: jax.Array, forcing: Forcing, w: jax.Array
+    ) -> Evaluation:
+        """Return the gradient with respect to the state of wᵀ `ft`."""
+
+    def ft_vjp_p(
+        self, u: jax.Array, p: jax.Array, t: jax.Array, forcing: Forcing, w: jax.Array
+    ) -> Evaluation:
+        """Return the gradient of the same product with respect to the parameters."""
+
+
 class MapOperator(Protocol):
     """A map operator: new values for states and parameters."""
 
@@ -231,3 +283,58 @@ class MapOperator(Protocol):
 
         `dt` is the length of the map node's interval.
         """
+
+
+class MapProducts(NamedTuple):
+    """The transposed derivatives of a map, times a cotangent of the values it sets."""
+
+    u: jax.Array
+    """With respect to the model state before the map."""
+    p: jax.Array
+    """With respect to the parameters before the map."""
+    fault: DocumentFault
+
+
+class AdjointMapOperator(MapOperator, Protocol):
+    """A map operator with the products of its derivatives, its decisions held fixed.
+
+    `mask` holds the decisions that `apply` took. The products are those of the states the map
+    sets. No derivative of the parameters it sets is defined.
+    """
+
+    def apply_frozen(
+        self,
+        u: jax.Array,
+        p: jax.Array,
+        t: jax.Array,
+        dt: jax.Array,
+        forcing: Forcing,
+        mask: jax.Array,
+    ) -> MapEvaluation:
+        """Return what `apply` does with the decisions of `mask` in place of its own."""
+
+    def map_vjp(
+        self,
+        u: jax.Array,
+        p: jax.Array,
+        t: jax.Array,
+        dt: jax.Array,
+        forcing: Forcing,
+        mask: jax.Array,
+        w: jax.Array,
+    ) -> MapProducts:
+        """Return the products with `w`, one f64 element for each state in `writes`."""
+
+    def map_jvp(
+        self,
+        u: jax.Array,
+        p: jax.Array,
+        t: jax.Array,
+        dt: jax.Array,
+        forcing: Forcing,
+        mask: jax.Array,
+        v_u: jax.Array,
+        v_p: jax.Array,
+    ) -> Evaluation:
+        """Return the change of each state in `writes` for changes of the state and of the
+        parameters before the map."""
