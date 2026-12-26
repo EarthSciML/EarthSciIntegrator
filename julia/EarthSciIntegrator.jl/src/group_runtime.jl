@@ -1370,7 +1370,7 @@ function _shift_failure(err::RunFailure, shift)
     path = String(only(m.captures))
     shifted = _shift_path(path, shift)
     shifted === path && return err
-    return RunFailure(err.retcode, replace(err.msg, "($path)" => "($shifted)"; count = 1))
+    return RunFailure(err.retcode, replace(err.msg, "($path)" => "($shifted)"; count = 1), err.fixed_step)
 end
 
 """Group `γ`'s substeps under its limits (spec/methods.md §18.2)."""
@@ -1394,6 +1394,13 @@ function _group_limits!(run, ctx, node::GroupedSubcycleNode, γ, u, ta, tb, prof
         _profile_group_count(profiled, γ, (n, 0, 0))
     end
     return u, n
+end
+
+# `f()`, or the failure of a leaf in it whose step gave a non-finite state.
+_unless_unstable(f) = try
+    f()
+catch err
+    err isa RunFailure && err.fixed_step && err.retcode == "Unstable" ? err : rethrow()
 end
 
 const _GROUP_GAMMA = 0.9
@@ -1578,6 +1585,7 @@ function _group_tolerance!(run, ctx, node::GroupedSubcycleNode, γ, u, ta, tb, p
             # trial's start.
             preset = loc === nothing ? Dict{String, LocatedPreset}() : locate_presets(loc, regime)
             rejected_end = nothing
+            unstable = nothing         # the failure of the last trial with a non-finite state
             # Verify the error just before the switch before taking the event
             # pair across it.
             event = nothing
@@ -1591,7 +1599,11 @@ function _group_tolerance!(run, ctx, node::GroupedSubcycleNode, γ, u, ta, tb, p
                     rejected_end === nothing && last(stop_rule(a, h, tb)) ? tb : a + h
                 m = a + (b - a) / 2
                 (a < m < b && (rejected_end === nothing || b < rejected_end)) ||
-                    throw(RunFailure("DtLessThanMin", "subcycle $(node.id): cannot bisect a shorter trial at t = $a with h = $h"))
+                    throw(
+                    something(
+                        unstable, RunFailure("DtLessThanMin", "subcycle $(node.id): cannot bisect a shorter trial at t = $a with h = $h")
+                    )
+                )
                 trials += 1
                 # D215: a trial tested for crossing is tested at its midpoint
                 # too, after the leading nodes there.
@@ -1599,24 +1611,39 @@ function _group_tolerance!(run, ctx, node::GroupedSubcycleNode, γ, u, ta, tb, p
                 # y₁, one substep over [a, b], off the tape. At a switch it
                 # is compared to y₂ on the pre-switch side of the bracket.
                 # D209: the trial's held observeds, from its first step on.
-                y1, p1, y2, nm, nlead2, rmid = with_trial_holds(node.hold, preset) do
-                    y1, p1 = nothing, nothing
-                    if event === nothing || probe
-                        y1 = take(_rest(run, scratch_ctx(), node, child, history, at(y), a, b))
-                        probe && (p1 = run.pcur)
-                        restore_trial!()
+                # A leaf's step that gives a non-finite state rejects the
+                # trial, as a non-finite error does (spec/methods.md §18.3).
+                pairs = _unless_unstable() do
+                    with_trial_holds(node.hold, preset) do
+                        y1, p1 = nothing, nothing
+                        if event === nothing || probe
+                            y1 = take(_rest(run, scratch_ctx(), node, child, history, at(y), a, b))
+                            probe && (p1 = run.pcur)
+                            restore_trial!()
+                        end
+                        # y₂, two substeps over [a, m] and [m, b], on the tape;
+                        # under D273 the second half takes the first's factors.
+                        roles, pair = node.reuse_jacobian === :trial, new_pair()
+                        ym = with_trial_role(() -> _rest(run, ctx, node, child, history, at(y), a, m), roles, :first, pair)
+                        nm = length(tape.records)
+                        ym, hist2 = _lead(run, ctx, node, child, ym, m)
+                        nlead2 = length(tape.records)
+                        rmid = tested ? locate_eval(loc, ym, _params(run, ctx.mode), m) : nothing
+                        y2 = take(with_trial_role(() -> _rest(run, ctx, node, child, hist2, ym, m, b), roles, :second, pair))
+                        y1, p1, y2, nm, nlead2, rmid
                     end
-                    # y₂, two substeps over [a, m] and [m, b], on the tape;
-                    # under D273 the second half takes the first's factors.
-                    roles, pair = node.reuse_jacobian === :trial, new_pair()
-                    ym = with_trial_role(() -> _rest(run, ctx, node, child, history, at(y), a, m), roles, :first, pair)
-                    nm = length(tape.records)
-                    ym, hist2 = _lead(run, ctx, node, child, ym, m)
-                    nlead2 = length(tape.records)
-                    rmid = tested ? locate_eval(loc, ym, _params(run, ctx.mode), m) : nothing
-                    y2 = take(with_trial_role(() -> _rest(run, ctx, node, child, hist2, ym, m, b), roles, :second, pair))
-                    y1, p1, y2, nm, nlead2, rmid
                 end
+                if pairs isa RunFailure
+                    unstable = pairs
+                    discard_trial!()
+                    rejected += 1
+                    rejected_end = b
+                    event = nothing
+                    event_from = nothing
+                    h = min((b - a) * _GROUP_QMIN, Lv, tb - a)
+                    continue
+                end
+                y1, p1, y2, nm, nlead2, rmid = pairs
                 # Near a switch at the trial's start, the regime labels can
                 # differ even when the states agree to tolerance.
                 E = y1 !== nothing ? error_norm(_pair_difference(y2, y1), y, y2, tolW) :
@@ -1739,6 +1766,7 @@ function _group_tolerance!(run, ctx, node::GroupedSubcycleNode, γ, u, ta, tb, p
                 # Rejected: nothing of the pair remains.
                 discard_trial!()
                 rejected += 1
+                unstable = nothing
                 rejected_end = b
                 event = nothing
                 event_from = nothing

@@ -4824,6 +4824,8 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
             }
             let mut h = proposal.min(lim).min(t1 - a);
             let mut rejected_end = None;
+            // Why the last trial's leaf gave no finite state, when it did.
+            let mut unstable: Option<Error> = None;
             // Verify the error just before the switch before taking the
             // event pair across it.
             let mut event: Option<LocatedEvent> = None;
@@ -4843,12 +4845,42 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 };
                 let m = a + (b - a) / 2.0;
                 if !(a < m && m < b) || rejected_end.is_some_and(|end| b >= end) {
+                    tr!(unstable.take().map_or(Ok(()), Err));
                     tr!(Err(Error::Run(format!(
                         "DtLessThanMin: cannot bisect a shorter subcycle trial at t = {a} with h = {h}"
                     ))));
                 }
                 let mark = self.tape_out.len();
                 progress.trials += 1;
+                // A leaf's step that gives a non-finite state rejects the
+                // trial, as a non-finite error does (spec/methods.md §18.3).
+                macro_rules! run {
+                    ($e:expr) => {
+                        if let Err(e) = $e {
+                            if !matches!(
+                                self.tape_out[mark..].last(),
+                                Some(TapeRecord::Leaf {
+                                    retcode: Retcode::Unstable,
+                                    // Adaptive exhaustion follows a rejected
+                                    // step. Fixed steps never reject internally.
+                                    rejected: 0,
+                                    ..
+                                })
+                            ) {
+                                put_own(u, writes, &y);
+                                return Err(e);
+                            }
+                            unstable = Some(e);
+                            restore(self, mark);
+                            progress.rejected += 1;
+                            rejected_end = Some(b);
+                            event = None;
+                            event_from = None;
+                            h = (b - a) * QMIN;
+                            continue;
+                        }
+                    };
+                }
                 // D209: the trial's held observeds, from its first step on.
                 let trial = hold_scope();
                 // One substep over [a, b], compared with and then
@@ -4856,7 +4888,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 // then take only the two halves over the event interval.
                 let (y1, p1) = if event.is_none() || probe {
                     put_own(u, writes, &y);
-                    tr!(self.rest(&gr.child, after, &mut history.clone(), u, a, b));
+                    run!(self.rest(&gr.child, after, &mut history.clone(), u, a, b));
                     let y1 = own(u);
                     let p1 = probe.then(|| self.p.clone());
                     restore(self, mark);
@@ -4868,7 +4900,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 // the first's factors.
                 put_own(u, writes, &y);
                 let role = reuse.as_ref().and_then(|r| r.first_run::<T>());
-                tr!(self.rest(&gr.child, after, &mut history.clone(), u, a, m));
+                run!(self.rest(&gr.child, after, &mut history.clone(), u, a, m));
                 drop(role);
                 let rm = self.tape_out.len();
                 let mut hm = tr!(self.lead(&gr.child, after, u, m));
@@ -4882,7 +4914,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 let rm1 = self.tape_out.len();
                 self.stamp_solves(rm..rm1, b - m);
                 let role = reuse.as_ref().and_then(|r| r.second_run::<T>());
-                tr!(self.rest(&gr.child, after, &mut hm, u, m, b));
+                run!(self.rest(&gr.child, after, &mut hm, u, m, b));
                 drop(role);
                 let y2 = own(u);
                 drop(trial);
@@ -5061,6 +5093,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 }
                 restore(self, mark);
                 progress.rejected += 1;
+                unstable = None;
                 rejected_end = Some(b);
                 event = None;
                 event_from = None;
