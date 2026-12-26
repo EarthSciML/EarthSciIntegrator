@@ -8860,10 +8860,11 @@ impl DocCells {
             &extra,
             cells,
             |u, p, _| {
+                let inputs = crate::lanes::Inputs::new(p.to_vec(), &fs);
                 out.extend(
                     cells
                         .chunks_exact(self.sets.len())
-                        .map(|c| lanes.request(u, p, t, &fs, c)),
+                        .map(|c| lanes.request(u, &inputs, t, c)),
                 );
                 Ok(())
             },

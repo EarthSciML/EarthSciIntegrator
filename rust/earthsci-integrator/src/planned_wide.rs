@@ -12,7 +12,7 @@
 
 use super::*;
 use crate::handed::{Buffers, Source, Store};
-use crate::lanes::{CellLanes, Request};
+use crate::lanes::{CellLanes, Inputs, Request};
 use std::cell::Cell;
 use std::rc::Rc;
 
@@ -66,6 +66,9 @@ struct GroupInputs {
 pub(super) struct WideInputs {
     groups: HashMap<usize, GroupInputs>,
     requests: HashMap<(usize, usize), Request>,
+    /// The parameters and forcing of each column's last evaluation, kept while
+    /// they are the same, as what the lanes find for them is.
+    of_column: HashMap<usize, Arc<Inputs>>,
 }
 
 /// A document that a node's lanes evaluate.
@@ -82,23 +85,31 @@ pub(crate) struct WideDoc<'a> {
 struct Base<'a> {
     p: &'a [f64],
     forcing: &'a Forcing,
-    /// The document's own parameters.
-    params: Vec<f64>,
-    fs: Result<earthsci_ast::ForcingSet, String>,
+    inputs: Result<Arc<Inputs>, String>,
 }
 
 impl<'a> Base<'a> {
-    fn new(doc: &Document, forcing: &'a Forcing, p: &'a [f64]) -> Self {
+    /// With NaN in the places `own` of the document's parameters, which each
+    /// lane holds for itself; `kept`, the column's last, where they are these.
+    fn new(
+        doc: &Document,
+        forcing: &'a Forcing,
+        p: &'a [f64],
+        own: &[(usize, usize)],
+        kept: Option<&Arc<Inputs>>,
+    ) -> Self {
         let value = |s: &ParamSource| match *s {
             ParamSource::P(k) => p[k],
             ParamSource::Fixed(x) => x,
         };
-        Base {
-            p,
-            forcing,
-            params: doc.p_index.iter().map(value).collect(),
-            fs: doc.array_inputs.forcing_set(&doc.prog, forcing, p),
-        }
+        let mut params: Vec<f64> = doc.p_index.iter().map(value).collect();
+        own.iter().for_each(|&(k, _)| params[k] = f64::NAN);
+        let fs = doc.array_inputs.forcing_set(&doc.prog, forcing, p);
+        let inputs = fs.map(|fs| match kept.filter(|i| i.are(&params, &fs)) {
+            Some(kept) => Arc::clone(kept),
+            None => Inputs::new(params, &fs),
+        });
+        Base { p, forcing, inputs }
     }
 }
 
@@ -431,7 +442,7 @@ impl WideDoc<'_> {
         // each is prepared once.
         let mut bases: Vec<Base<'_>> = Vec::new();
         let mut base_of = vec![0; points.len()];
-        let mut own: Vec<(usize, f64)> = Vec::with_capacity(own_places.len());
+        let mut own: Vec<f64> = Vec::with_capacity(own_places.len());
         for (l, q) in points.iter().enumerate() {
             let forcing = match q.step {
                 Some(step) => doc.timeline.select(Some(step), q.t),
@@ -441,7 +452,12 @@ impl WideDoc<'_> {
             base_of[l] = match bases.iter().position(same) {
                 Some(b) => b,
                 None => {
-                    bases.push(Base::new(doc, forcing, q.p));
+                    let last = kept.of_column.get(&q.column);
+                    let base = Base::new(doc, forcing, q.p, &own_places, last);
+                    if let Ok(inputs) = &base.inputs {
+                        kept.of_column.insert(q.column, Arc::clone(inputs));
+                    }
+                    bases.push(base);
                     bases.len() - 1
                 }
             };
@@ -449,7 +465,7 @@ impl WideDoc<'_> {
             let request = kept.requests.remove(&(q.column, q.group));
             let request = request.filter(|r| r.serves(&lanes, q.cell));
             own.clear();
-            own.extend(own_places.iter().map(|&(k, at)| (k, q.own[at].1)));
+            own.extend(own_places.iter().map(|&(_, at)| q.own[at].1));
             let from = held.map(|h| (h, l));
             let filled = match from.and_then(|(h, l)| h.failure(l)) {
                 // The node run evaluates its held inputs again, for the error.
@@ -524,11 +540,11 @@ impl WideDoc<'_> {
         request: Option<Request>,
         q: &WidePoint<'_, T>,
         held: Option<(&WideResults, usize)>,
-        own: &[(usize, f64)],
+        own: &[f64],
     ) -> Result<Request, String> {
-        let fs = base.fs.as_ref().map_err(String::clone)?;
-        let mut r = request.unwrap_or_else(|| lanes.empty_request(fs, q.cell));
-        r.set_at(&base.params, q.t, fs);
+        let of = base.inputs.as_ref().map_err(String::clone)?;
+        let mut r = request.unwrap_or_else(|| lanes.empty_request(of, q.cell));
+        r.set_at(of, q.t);
         r.hold(own);
         for &(k, i) in &inputs.model {
             r.set(k, q.u[i].to_f64());
