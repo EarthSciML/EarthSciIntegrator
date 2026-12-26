@@ -79,14 +79,14 @@ function restrict_infos(info::AlgebraicInfo, group_of, keeps::Vector{Set{Int}})
         push!(sel[γ], i)
         pos[i] = length(sel[γ])
     end
-    blocks = nothing
+    blocks, kept = nothing, [Int[] for _ in 1:n]
     if info.blocks !== nothing
         blocks = [Vector{Int}[] for _ in 1:n]
         last_block = zeros(Int, n)       # the block each group's last one comes from
         for (k, b) in enumerate(info.blocks), i in b
             γ = of[i]
             γ == 0 && continue
-            last_block[γ] == k || (push!(blocks[γ], Int[]); last_block[γ] = k)
+            last_block[γ] == k || (push!(blocks[γ], Int[]); push!(kept[γ], k); last_block[γ] = k)
             push!(last(blocks[γ]), pos[i])
         end
     end
@@ -106,7 +106,8 @@ function restrict_infos(info::AlgebraicInfo, group_of, keeps::Vector{Set{Int}})
         at = sel[γ]
         AlgebraicInfo(
             info.dofs[at], info.names[at], info.lower[at], info.upper[at], Fγ, blocks === nothing ? nothing : blocks[γ], info.doc,
-            info.extents, info.vjp, info.fvjp, offsets[at], keeps[γ], info.independent, info.arrays
+            info.extents, info.vjp, info.fvjp, offsets[at], keeps[γ], info.independent, info.arrays,
+            restrict_block_cells(info.block_cells, kept[γ])
         )
     end
 end
@@ -814,7 +815,7 @@ function cell_read_blocks(d::PlanDocument, sets::Vector{String})
     end
 end
 
-@inline function cell_read_shift(b::CellReadBlock, cells::Matrix{Int32}, c::Integer)
+@inline function cell_read_shift(b::CellReadBlock, cells::AbstractMatrix{Int32}, c::Integer)
     shift = 0
     @inbounds for k in eachindex(b.strides)
         shift += Int(cells[k, c]) * b.strides[k]
@@ -1046,8 +1047,12 @@ function _fill_group_held!(U, reads::Vector{NTuple{3, Int}}, vals::Vector{Vector
     return U
 end
 
+# A regular group has one binding vector. A solve selection has one per block.
+_cell_slot_batches(gc::GroupCellProgram, d, layout) = (group_cell_slots(gc, d, layout),)
+_cell_slot_batches(gc::NamedTuple, d, layout) = gc.batches
+
 """The cell program of [`group_cell_program`](@ref) evaluated at its cell into `du`, from whole-domain buffers."""
-function group_cells_rhs!(gc::GroupCellProgram, du, U, aux, P, t, set)
+function group_cells_rhs!(gc, du, U, aux, P, t, set)
     shared = gc.shared
     lk, pool = shared.lock, shared.pool
     cw = lock(lk) do
