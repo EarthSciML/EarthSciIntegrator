@@ -5,13 +5,14 @@ it is then discarded and taken again in the next call, so no record is ever miss
 a macro step that counts.
 """
 
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 import jax
 import jax.numpy as jnp
 
-STEPS, RECOVERIES, SAMPLES = 0, 1, 2
-"""The position of each buffer's count in `Records.fill`."""
+STEPS, RECOVERIES, SAMPLES, CLIPS, MASKS = range(5)
+"""The position of each buffer's count in `Records.fill`. The buffers of map decisions have
+the positions from `MASKS` on."""
 
 
 class StepRecords(NamedTuple):
@@ -45,26 +46,54 @@ class RecoveryRecords(NamedTuple):
     """int32[R]: the number of actions taken, from the start of the node's ladder."""
 
 
+class ClipRecords(NamedTuple):
+    """The accepted steps that clipped their state to the domain, one row each."""
+
+    step: jax.Array
+    """int32[C]: the step's row in `StepRecords`."""
+    states: jax.Array
+    """uint8[C, bytes]: one bit for each of the leaf's states, set where the step clipped it,
+    in the order of `numpy.packbits`."""
+
+
 class Records(NamedTuple):
     """Every buffer of a program call."""
 
     steps: StepRecords
     recoveries: RecoveryRecords
+    clips: ClipRecords
+    masks: tuple[jax.Array, ...]
+    """uint8[invocations, decisions]: the mask of each invocation of each map that takes
+    decisions, indexed by `BuildContext.decisions`."""
+    checkpoints: Any
+    """A `carry.Boundary` whose every array has a leading axis of slots, or `()`. The host
+    never asks for more of them than there are slots."""
     samples: jax.Array
     """[slots, degrees of freedom]: the model state at output times inside a macro step."""
     fill: jax.Array
-    """int32[3]: the rows in use, indexed by `STEPS`, `RECOVERIES` and `SAMPLES`."""
+    """int32[4 + maps]: the rows in use, indexed by `STEPS` and the constants beside it."""
     needed: jax.Array
-    """int32[3]: the rows asked for, those that did not fit included. After a macro step
+    """int32[4 + maps]: the rows asked for, those that did not fit included. After a macro step
     that does not fit an empty buffer, it is the size the buffer must have."""
     full: jax.Array
     """bool: whether a record did not fit."""
 
 
 def empty_records(
-    *, steps: int, recoveries: int, samples: int, state_size: int, dtype: jnp.dtype
+    *,
+    steps: int,
+    recoveries: int,
+    samples: int,
+    state_size: int,
+    dtype: jnp.dtype,
+    clips: tuple[int, int] = (0, 0),
+    masks: tuple[tuple[int, int], ...] = (),
+    checkpoints: Any = (),
 ) -> Records:
-    """Return empty buffers of the given lengths, any of which may be 0."""
+    """Return empty buffers of the given lengths, any of which may be 0.
+
+    `clips` and each entry of `masks` give the rows and the bytes of a row.
+    """
     return Records(
         steps=StepRecords(
             leaf=jnp.zeros(steps, jnp.int32),
@@ -79,9 +108,12 @@ def empty_records(
             iterations=jnp.zeros(recoveries, jnp.int32),
             actions=jnp.zeros(recoveries, jnp.int32),
         ),
+        clips=ClipRecords(jnp.zeros(clips[0], jnp.int32), jnp.zeros(clips, jnp.uint8)),
+        masks=tuple(jnp.zeros(shape, jnp.uint8) for shape in masks),
+        checkpoints=checkpoints,
         samples=jnp.zeros((samples, state_size), dtype),
-        fill=jnp.zeros(3, jnp.int32),
-        needed=jnp.zeros(3, jnp.int32),
+        fill=jnp.zeros(MASKS + len(masks), jnp.int32),
+        needed=jnp.zeros(MASKS + len(masks), jnp.int32),
         full=jnp.bool_(False),
     )
 
@@ -98,6 +130,36 @@ def append_recovery(records: Records, row: RecoveryRecords) -> Records:
     return _appended(
         records._replace(recoveries=recoveries), RECOVERIES, records.recoveries.t.shape[0]
     )
+
+
+def append_clip(records: Records, clipped: jax.Array) -> Records:
+    """Return `records` with the clipped states of the step that is appended next.
+
+    `clipped` is bool, one element for each of the leaf's states.
+    """
+    states = records.clips.states
+    bits = jnp.packbits(clipped)
+    row = ClipRecords(
+        step=records.fill[STEPS],
+        states=jnp.zeros(states.shape[1], jnp.uint8).at[: bits.size].set(bits),
+    )
+    clips = _write_row(records.clips, row, records.fill[CLIPS])
+    return _appended(records._replace(clips=clips), CLIPS, states.shape[0])
+
+
+def append_mask(records: Records, number: int, mask: jax.Array) -> Records:
+    """Return `records` with the decisions of one invocation of map `number` added."""
+    position = MASKS + number
+    masks = list(records.masks)
+    masks[number] = _set_row(masks[number], records.fill[position], mask)
+    return _appended(records._replace(masks=tuple(masks)), position, masks[number].shape[0])
+
+
+def write_checkpoint(records: Records, slot: jax.Array, boundary: Any) -> Records:
+    """Return `records` with a `carry.Boundary` stored in `slot`, unless `slot` is -1."""
+    slots = records.checkpoints.t.shape[0]
+    position = jnp.where(slot >= 0, slot, slots)
+    return records._replace(checkpoints=_write_row(records.checkpoints, boundary, position))
 
 
 def write_sample(records: Records, slot: jax.Array, u: jax.Array) -> Records:

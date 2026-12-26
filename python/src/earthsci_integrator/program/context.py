@@ -6,18 +6,25 @@ is built, and every part of the runtime takes them from here.
 
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
+from functools import cached_property
+
+import jax
+import numpy as np
 
 from ..problem import Problem, RunOptions, RunSpec
 from ..schedule import (
     EveryNode,
+    MapNode,
     RunConfig,
     ScheduleNode,
     SolveNode,
+    SplitExplicitNode,
     StepOptions,
     SubcycleNode,
     children,
     walk,
 )
+from .integrands import Integrand
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -34,47 +41,105 @@ class BuildContext:
     node_numbers: Mapping[str, int]
     """Every node."""
     leaf_numbers: Mapping[str, int]
-    """`leaf` and `coupled` nodes: the entries of `Counts`."""
+    """`leaf`, `coupled` and `split_explicit` nodes: the entries of `Counts`."""
     table_numbers: Mapping[str, int]
-    """Those whose steps the host computes: the entries of `SegmentInputs.tables`."""
+    """Those whose steps the host computes: the first entries of `SegmentInputs.tables`."""
+    subcycle_numbers: Mapping[str, int]
+    """`subcycle` nodes of `n` equal substeps, whose tables follow those of the leaves."""
     adaptive_numbers: Mapping[str, int]
-    """Those that choose their steps from an error estimate: the entries of `Carry.leaves`."""
+    """Those that choose their steps from an error estimate: the entries of `Carry.leaves`.
+    A replay has none, because all of its leaves have tables."""
     solve_numbers: Mapping[str, int]
     """`solve` nodes: the entries of `Carry.warm`."""
     every_numbers: Mapping[str, int]
     """`every` nodes: the entries of `Carry.fired` and the columns of `SegmentInputs.fires`."""
+    held_numbers: Mapping[tuple[str, str], int]
+    """The frozen operators with a period of `split_explicit` nodes, by the ids of the node and
+    the operator: the entries of `Carry.held`."""
+
+    integrand: Integrand | None
+    """The functional that the run accumulates over time."""
+
+    def positions(self, node: StepOptions) -> np.ndarray:
+        """Return the canonical positions of a leaf's states, ascending."""
+        writes = [self.problem.operators[name].writes for name in node.operators]
+        return np.unique(np.concatenate(writes))
+
+    @cached_property
+    def decisions(self) -> Mapping[str, int]:
+        """The number of decisions of each map that takes any, by id.
+
+        The maps are those of a run that keeps its history, in the order of `Records.masks`.
+        """
+        if not self.options.history:
+            return {}
+        problem, t = self.problem, jax.ShapeDtypeStruct((), np.float64)
+        sizes = {
+            node.id: jax.eval_shape(
+                problem.maps[node.operator].apply, problem.u0, problem.p, t, t, ()
+            ).mask.size
+            for node in walk(self.config.schedule)
+            if isinstance(node, MapNode)
+        }
+        return {node_id: size for node_id, size in sizes.items() if size > 0}
+
+    @cached_property
+    def clip_bytes(self) -> int:
+        """The bytes of a row of `ClipRecords.states`: a bit for each state of the largest leaf
+        that clips its states, or 0 for a run that keeps no history."""
+        sizes = [
+            self.positions(node).size
+            for node in walk(self.config.schedule)
+            if isinstance(node, StepOptions) and node.domain.clips
+        ]
+        return (max(sizes, default=0) + 7) // 8 if self.options.history else 0
 
 
-def build_context(spec: RunSpec) -> BuildContext:
-    """Return the context of a run."""
+def build_context(spec: RunSpec, *, replayed: bool = False) -> BuildContext:
+    """Return the context of a run, or of a replay, in which the host has every leaf's steps."""
     root = spec.config.schedule
     nodes = tuple(walk(root))
     leaves = [node for node in nodes if isinstance(node, StepOptions)]
-    in_tables = _with_host_times(root, spec.config.step.dt is not None)
+    timed = _with_host_times(root, spec.config.step.dt is not None)
     return BuildContext(
         problem=spec.problem,
         config=spec.config,
         options=spec.options,
         node_numbers=_number(node.id for node in nodes),
-        leaf_numbers=_number(leaf.id for leaf in leaves),
-        table_numbers=_number(leaf.id for leaf in leaves if leaf.id in in_tables),
-        adaptive_numbers=_number(leaf.id for leaf in leaves if leaf.is_adaptive),
+        leaf_numbers=_number(
+            node.id for node in nodes if isinstance(node, StepOptions | SplitExplicitNode)
+        ),
+        table_numbers=_number(leaf.id for leaf in leaves if replayed or leaf.id in timed),
+        subcycle_numbers=_number(
+            node.id for node in nodes if isinstance(node, SubcycleNode) and node.id in timed
+        ),
+        adaptive_numbers=_number(leaf.id for leaf in leaves if leaf.is_adaptive and not replayed),
         solve_numbers=_number(node.id for node in nodes if isinstance(node, SolveNode)),
         every_numbers=_number(node.id for node in nodes if isinstance(node, EveryNode)),
+        held_numbers=_number(
+            (node.id, entry.operator)
+            for node in nodes
+            if isinstance(node, SplitExplicitNode)
+            for entry in node.frozen
+            if entry.period is not None
+        ),
+        integrand=Integrand.of(spec.config, spec.problem),
     )
 
 
-def _number(ids: Iterable[str]) -> dict[str, int]:
-    return {node_id: number for number, node_id in enumerate(ids)}
+def _number[Name](names: Iterable[Name]) -> dict[Name, int]:
+    return {name: number for number, name in enumerate(names)}
 
 
 def _with_host_times(node: ScheduleNode, interval_known: bool) -> frozenset[str]:
-    """Return the ids of the leaves whose steps do not depend on the state.
+    """Return the ids of the leaves and `subcycle` nodes whose steps do not depend on the state.
 
     `interval_known` says whether the host can compute the node's intervals.
     """
     if isinstance(node, StepOptions):
         return frozenset({node.id} if interval_known and not node.is_adaptive else ())
+    own: frozenset[str] = frozenset()
     if isinstance(node, SubcycleNode):
         interval_known = interval_known and node.n is not None
-    return frozenset().union(*(_with_host_times(child, interval_known) for child in children(node)))
+        own = frozenset({node.id} if interval_known else ())
+    return own.union(*(_with_host_times(child, interval_known) for child in children(node)))

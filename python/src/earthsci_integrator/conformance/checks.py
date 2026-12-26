@@ -11,9 +11,13 @@ from typing import Any
 
 import numpy as np
 
-from ..errors import RunError
+from ..errors import ReplayMismatchError, RunError
 from ..host.driver import run
+from ..host.replay import Spans, replay
+from ..host.results import Checkpoint, ForwardRun
+from ..host.tape import read_tape
 from ..operators.toy import toy_problem
+from ..problem import RunOptions
 from .cases import Case, build_case
 
 NOT_MADE = {
@@ -21,7 +25,6 @@ NOT_MADE = {
     "dot_product": "made by the Julia runtime only",
     "reverse_diff": "made by the Julia runtime only",
     "cross_language": "made by tests/conformance/m1/compare_results.py",
-    "replay": "replaying a tape is not supported",
     "fd_gradient": "the adjoint is not supported",
 }
 """The checks that `check_case` leaves out, and why."""
@@ -59,6 +62,8 @@ def check_case(
                 outcomes.append(_invariant(case, result, check["rtol"]))
             case "exact_discrete":
                 outcomes.append(_exact_discrete(case, result, check["rtol"]))
+            case "replay":
+                outcomes.append(_replay(case, result, Path(results) / f"{case.id}.tape.jsonl"))
             case "reference":
                 reference = read_result(Path(references) / f"{case.id}.json")
                 outcomes.append(_reference(case, result, reference, check["rtol"]))
@@ -187,3 +192,60 @@ def _reference(case: Case, result: ResultFile, reference: ResultFile, rtol: floa
     scale = np.where(largest > 0, largest, 1.0)
     difference = float(np.max(np.abs(result.u - reference.u) / scale))
     return _within(case, "reference", difference, rtol, "largest scaled difference")
+
+
+def _replay(case: Case, result: ResultFile, tape_file: Path) -> CheckResult:
+    """Compare a run with its replay, and with what follows from its checkpoints.
+
+    Everything must be equal bit for bit: the states of the result file and of a run made
+    now, the states and the checkpoints of a replay of the tape file, and the rest of the run
+    from each of up to five checkpoints with the controllers on.
+    """
+    spec = build_case(case, options=RunOptions(history=True))
+    forward, tape = run(spec), read_tape(tape_file)
+    count = len(forward.checkpoints)
+    inner = np.unique(np.linspace(1, count - 2, min(5, count - 2)).round().astype(int))
+    differences = []
+    if not (np.array_equal(forward.states, result.u) and forward.tape == tape):
+        differences.append("the files are not those of this run")
+    try:
+        if not _same_run(replay(spec, tape), forward, 0):
+            differences.append("the replay differs")
+    except ReplayMismatchError as error:
+        differences.append(str(error))
+    if count > 2:
+        spans = Spans(spec)
+        for start in inner.tolist():
+            if not _same_run(spans.run(forward.checkpoints[start]), forward, start):
+                differences.append(f"the run from checkpoint {start} differs")
+    found = "; ".join(differences) or f"equal bit for bit, and from {inner.size} checkpoints"
+    return CheckResult(
+        case=case.id,
+        check="replay",
+        passed=not differences,
+        measured=None,
+        threshold=None,
+        message=found,
+    )
+
+
+def _same_run(part: ForwardRun, whole: ForwardRun, start: int) -> bool:
+    """Whether `part` is the part of `whole` from its checkpoint `start` on."""
+    if part.tape is None or whole.tape is None or len(part.tape.records) == 0:
+        return False
+    records = len(part.tape.records)
+    outputs = part.states.shape[0] - 1
+    return (
+        part.succeeded
+        and part.tape.records == whole.tape.records[-records:]
+        and np.array_equal(part.states[1:], whole.states[whole.states.shape[0] - outputs :])
+        and len(part.checkpoints) == len(whole.checkpoints) - start
+        and all(map(_same_boundary, part.checkpoints, whole.checkpoints[start:]))
+    )
+
+
+def _same_boundary(a: Checkpoint, b: Checkpoint) -> bool:
+    """Whether two checkpoints hold the same time, state, parameters and integrals."""
+    return (a.macro_index, a.t) == (b.macro_index, b.t) and all(
+        np.array_equal(getattr(a, name), getattr(b, name)) for name in ("u", "p", "integrals")
+    )

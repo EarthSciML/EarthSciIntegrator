@@ -13,7 +13,8 @@ from .errors import (
     RunError,
     UnsupportedError,
 )
-from .host.driver import replay, run
+from .host.driver import run
+from .host.replay import Spans, replay
 from .host.results import Checkpoint, Failure, ForwardRun, Recovery
 from .host.tape import Tape
 from .operators.toy import toy_problem
@@ -40,6 +41,7 @@ __all__ = [
     "RunError",
     "RunOptions",
     "RunSpec",
+    "Spans",
     "Tape",
     "UnsupportedError",
     "build_run",

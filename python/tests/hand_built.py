@@ -22,7 +22,6 @@ from earthsci_integrator.program.carry import (
 from earthsci_integrator.program.context import build_context
 from earthsci_integrator.program.nodes import build_node
 from earthsci_integrator.schedule import LeafNode, MacroStep, RunConfig
-from earthsci_integrator.tableau import tableau
 
 EXPLICIT_METHODS = (
     "ForwardEuler",
@@ -99,7 +98,7 @@ def context_of(problem, node, compile_size="unrolled", **config):
     )
 
 
-def step_table(alg, invocations, samples=None):
+def step_table(invocations, samples=None):
     """Return the table of invocations that each list their steps as `(t, h)`."""
     rows = [row for invocation in invocations for row in invocation]
     t, h = (np.array(column, dtype=float) for column in zip(*rows, strict=True))
@@ -107,7 +106,6 @@ def step_table(alg, invocations, samples=None):
         steps=jnp.array([len(invocation) for invocation in invocations], jnp.int32),
         t=jnp.asarray(t),
         h=jnp.asarray(h),
-        stage_t=jnp.asarray(t[:, None] + h[:, None] * np.array(tableau(alg).c)),
         sample=jnp.asarray([-1] * len(rows) if samples is None else samples, jnp.int32),
     )
 
@@ -125,8 +123,9 @@ def inputs_of(tables=()):
         macro_t1=jnp.ones(1),
         tables=tuple(tables),
         fires=jnp.zeros((1, 0), bool),
-        stops=jnp.zeros(0),
+        stops=jnp.full(1, jnp.inf),
         stop_count=jnp.int32(0),
+        stop_sample=jnp.full(1, -1, jnp.int32),
         forcing=ForcingEpochs((), ()),
         initial_floor=jnp.float64(5e-324),
     )

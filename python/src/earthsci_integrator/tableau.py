@@ -123,6 +123,20 @@ class Tableau:
         """Whether the method can choose its own step sizes."""
         return self.error_estimate != "none"
 
+    @property
+    def repeated_stages(self) -> tuple[bool, ...]:
+        """Which stages take the right-hand side of the stage before instead of evaluating it.
+
+        In a Rosenbrock method in the transformed form, those are the stages with the time
+        and the row of `A` of the stage before (spec/methods.md §4.1). Others have none.
+        """
+        if self.form != "rosenbrock_transformed" or self.A is None or self.c is None:
+            return (False,) * self.stages
+        return tuple(
+            i > 0 and self.c[i] == self.c[i - 1] and self.A[i][:i] == self.A[i - 1][:i]
+            for i in range(self.stages)
+        )
+
 
 _REFERENCE_ONLY = {"schema", "source", "notes", "ordinarydiffeq_algorithm", "c_ordinarydiffeq"}
 _REQUIRED = {

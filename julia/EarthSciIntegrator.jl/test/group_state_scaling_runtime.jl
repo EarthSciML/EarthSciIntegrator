@@ -14,14 +14,52 @@ using JSON
 const GSS = EarthSciIntegrator
 const GSS_FIX = joinpath(PFIX, "toy_subcycle_groups")
 
-"""The plan of toy_subcycle_groups' `limits` case over `n` cells, every cell the first's parameters."""
-function _gss_plan(n)
+"""
+The plan of toy_subcycle_groups' `limits` case over `n` cells, every cell the
+first's parameters; with `bounded`, the solve's unknown has an observed of the
+cell's own state as its upper bound, which it never reaches; with `relaxed`,
+the solve is a relaxation grouped by cell.
+"""
+function _gss_plan(n; bounded = false, relaxed = false, grouped_method = true)
     config = JSON.parsefile(joinpath(GSS_FIX, "limits.run.json"))
     model = JSON.parsefile(joinpath(GSS_FIX, config["model"]))
     model["index_sets"]["cell"]["size"] = n
     v = model["models"]["Box"]["variables"]
     v["c"]["default"] = fill(0.25, n)
     v["s"]["default"] = fill(1.0, n)
+    if bounded
+        v["z"]["ub"] = "zmax"
+        v["zmax"] = Dict("type" => "unknown", "shape" => ["cell"])
+        push!(
+            model["models"]["Box"]["equations"], Dict(
+                "lhs" => "zmax", "rhs" => Dict(
+                    "op" => "faq", "output_idx" => ["i"], "args" => [], "ranges" => Dict("i" => Dict("from" => "cell")),
+                    "expr" => Dict("op" => "+", "args" => Any[10.0, Dict("op" => "index", "args" => ["x", "i"])])
+                )
+            )
+        )
+    end
+    if relaxed
+        at(x) = Dict("op" => "index", "args" => [x, "i"])
+        cube = Dict("op" => "^", "args" => Any[at("z"), 3])
+        miss = Dict("op" => "-", "args" => Any[at("c"), Dict("op" => "+", "args" => Any[at("z"), cube])])
+        for (o, rhs) in (("room", Dict("op" => "+", "args" => Any[at("c"), 0.0])), ("miss", miss))
+            v[o] = Dict("type" => "unknown", "shape" => ["cell"])
+            push!(
+                model["models"]["Box"]["equations"], Dict(
+                    "lhs" => o, "rhs" => Dict(
+                        "op" => "faq", "output_idx" => ["i"], "args" => [], "ranges" => Dict("i" => Dict("from" => "cell")), "expr" => rhs
+                    )
+                )
+            )
+        end
+        v["z"]["lb"] = 0.0
+        config["schedule"]["sequence"][1]["subcycle"]["sequence"][1]["method"] = Dict(
+            "relax" => Dict("capacity" => Dict("Box.z" => "Box.room"), "measure" => Dict("Box.z" => "Box.miss"), "group" => ["cell"]),
+            "converged" => Dict("residual" => 1.0e-3), "maxiter" => 400
+        )
+        grouped_method || delete!(config["schedule"]["sequence"][1]["subcycle"]["sequence"][1]["method"]["relax"], "group")
+    end
     dir = mktempdir()
     write(joinpath(dir, "model.esm"), JSON.json(model))
     config["model"] = "model.esm"
@@ -57,6 +95,130 @@ end
         @test large <= 1.25 * small
     finally
         isdefined(GSS, :GROUP_WRITE_CHECK) && (GSS.GROUP_WRITE_CHECK[] = check)
+    end
+end
+
+@testset "a group's solve takes its bounds at its own elements" begin
+    check = GSS.GROUP_WRITE_CHECK[]
+    GSS.GROUP_WRITE_CHECK[] = false
+    try
+        n = 256
+        small, k1 = _gss_bytes_per_invocation(_gss_plan(n; bounded = true); warmup = true)
+        large, k4 = _gss_bytes_per_invocation(_gss_plan(4n; bounded = true); warmup = false)
+        @test k4 == 4 * k1
+        # The bound's observed copied whole, once and to keep it, would make
+        # `large` 12 KiB more than `small` per solve.
+        @test large <= 1.25 * small
+        run, pp = GSS.build_plan_run(_gss_plan(3; bounded = true))
+        # The unrestricted operator uses dense, directly indexed bounds.
+        info = pp.prob.algebraic["alg"]
+        method = GSS.SolveMethod(Dict("newton" => Dict(), "maxiter" => 50, "converged" => Dict("residual" => 1.0e-12)), "z_solve")
+        obs = GSS.box_observeds(GSS.SolveEvals(), [pp.prob.operators["alg"]], info, method, pp.prob.u0, pp.prob.u0[info.dofs], pp.prob.p, 0.0)
+        @test obs["Box.zmax"] isa Vector{Float64}
+        free, fpp = GSS.build_plan_run(_gss_plan(3))
+        GSS.forward!(run; history = true)
+        GSS.forward!(free; history = true)
+        for o in ("Box.x", "Box.z")
+            @test run.u[GSS.variable_dofs(pp.prob, o)] == free.u[GSS.variable_dofs(fpp.prob, o)]
+        end
+    finally
+        GSS.GROUP_WRITE_CHECK[] = check
+    end
+end
+
+@testset "a group's relaxation takes its observeds at its own elements" begin
+    check = GSS.GROUP_WRITE_CHECK[]
+    GSS.GROUP_WRITE_CHECK[] = false
+    try
+        n = 256
+        for grouped_method in (true, false)
+            small, k1 = _gss_bytes_per_invocation(_gss_plan(n; relaxed = true, grouped_method); warmup = true)
+            large, k4 = _gss_bytes_per_invocation(_gss_plan(4n; relaxed = true, grouped_method); warmup = false)
+            @test k4 == 4 * k1
+            # The two observeds copied whole would add 12 KiB per solve, twice.
+            @test large <= 1.25 * small
+            # Taken whole, they give the same iterates.
+            out = _gss_plan(3; relaxed = true, grouped_method)
+            results = map((true, false)) do own
+                run, _ = GSS.build_plan_run(out)
+                subcycle = only(m for m in GSS.allnodes(run.root) if m isa GSS.GroupedSubcycleNode)
+                solves = GSS.SolveNode[m for g in subcycle.children for m in GSS.allnodes(g) if m isa GSS.SolveNode]
+                @test length(solves) == 3
+                for m in solves
+                    @test (m.cells !== nothing) == grouped_method
+                    @test m.take[].at == [[only(m.info.elems) + 1] for _ in m.info.frozen.names]
+                    own || (m.take[] = nothing)
+                end
+                GSS.forward!(run; history = true)
+                run.u, [r.z for r in run.tape.records if r isa GSS.SolveRecord]
+            end
+            @test results[1] == results[2]
+        end
+        # An element the solve did not take is an error, not another cell's value.
+        o = GSS.ObservedElements(4, [2, 3], [1.0, 2.0])
+        @test o[2] == 1.0 && copy(o).values !== o.values
+        @test_throws ErrorException o[1]
+        @test_throws ErrorException o[4] = 0.0
+    finally
+        GSS.GROUP_WRITE_CHECK[] = check
+    end
+end
+
+@testset "a repeated crossing suppresses only matching domain elements" begin
+    loc = GSS.GroupLocate(nothing, ["on"], [1, 1], GSS.HeldInputs[])
+    gc = GSS.GroupCells(GSS.CellPrograms(["cell"]), first(GSS.group_cells([4])))
+    # Element 3 is second in the regime and first in each switch. Only
+    # the first switch has the same domain size as the regime.
+    elements = [[1, 3], [3, 4], [3, 4]]
+    gc.located[loc.located] = GSS.LocateScope(nothing, elements, elements, [4, 4, 5])
+    task_local_storage(:esi_group_cells, gc) do
+        a = [[0.0, 0.0], ones(2), ones(2)]
+        b = [[1.0, 1.0], -ones(2), -ones(2)]
+        pre = [[0.0, 1.0]]
+        masks = GSS.locate_without_repeats(loc, GSS.locate_masks(loc), (pre, a), a, b)
+        @test masks[1] == [1]
+        changed = GSS.locate_changed(loc, masks, a, b)
+        @test GSS.locate_monitors(loc, masks, changed, a, b) == [(2, 2, 1.0), (3, 1, 1.0), (3, 2, 1.0)]
+    end
+end
+
+"""Bytes a forward run of toy_regime_locate's `locate` case over `n` equal cells allocates per substep, and the number of substeps."""
+function _gss_located_bytes_per_trial(n; warmup)
+    fix = joinpath(PFIX, "toy_regime_locate")
+    config = JSON.parsefile(joinpath(fix, "locate.run.json"))
+    model = JSON.parsefile(joinpath(fix, config["model"]))
+    model["index_sets"]["cell"]["size"] = n
+    for v in values(model["models"]["Box"]["variables"])
+        get(v, "default", nothing) isa Vector && (v["default"] = fill(first(v["default"]), n))
+    end
+    dir = mktempdir()
+    write(joinpath(dir, "model.esm"), JSON.json(model))
+    config["model"] = "model.esm"
+    write(joinpath(dir, "run.json"), JSON.json(config))
+    out = mkpath(joinpath(dir, "plan"))
+    GSS.write_plan(GSS.plan(joinpath(dir, "run.json")), out)
+    warmup && GSS.forward!(first(GSS.build_plan_run(out)); history = true)
+    run, pp = GSS.build_plan_run(out)
+    bytes = @allocated GSS.forward!(run; history = true)
+    @test run.retcode == "Success"
+    x = run.u[GSS.variable_dofs(pp.prob, "Box.x")]
+    @test all(==(first(x)), x) && abs(first(x) - 5.0) < 1.0e-7
+    k = sum(sum(r.groups) for r in run.tape.records if r isa GSS.SubcycleRecord)
+    return bytes / k, k
+end
+
+@testset "a group's located regimes are taken and compared at its own elements" begin
+    check = GSS.GROUP_WRITE_CHECK[]
+    GSS.GROUP_WRITE_CHECK[] = false
+    try
+        n = 128
+        small, k1 = _gss_located_bytes_per_trial(n; warmup = true)
+        large, k4 = _gss_located_bytes_per_trial(4n; warmup = false)
+        @test k4 == 4 * k1
+        # One copy of the two regimes over the domain would add 6 KiB to each.
+        @test large <= 1.1 * small
+    finally
+        GSS.GROUP_WRITE_CHECK[] = check
     end
 end
 
@@ -232,7 +394,9 @@ function _gss_held_bytes_per_trial(n, reads; warmup)
     first_bytes = @allocated _gss_first_held_samples(h, u, p, scopes)
     if reads !== :local
         task_local_storage(:esi_group_cells, last(scopes)) do
-            @test GSS.held_values(h, u, p, 0.0) == (mixed ? [[2.0, 3.0]] : [[2.0]])
+            # A leaf that reads another cell is evaluated over the whole
+            # domain, and its held inputs are sampled there whole (D283).
+            @test GSS.held_values(h, u, p, 0.0) == [mixed ? repeat([2.0, 3.0], n ÷ 2) : fill(2.0, n)]
         end
     end
     bytes = @allocated GSS.forward!(run; history = true)
@@ -265,6 +429,7 @@ end
                 first_small, small, k1 = _gss_held_bytes_per_trial(n, reads; warmup = true)
                 first_large, large, k4 = _gss_held_bytes_per_trial(4n, reads; warmup = false)
                 @test k4 == 4 * k1
+                reads === :local || continue
                 # A field-sized Bool mask would add 384 bytes to each first sample.
                 @test first_large <= first_small + 256
                 @test large <= 1.05 * small
@@ -273,4 +438,85 @@ end
     finally
         GSS.GROUP_WRITE_CHECK[] = check
     end
+end
+
+"""A state or Jacobian output that counts its reads."""
+struct GSSCountedOutput <: AbstractVector{Float64}
+    values::Vector{Float64}
+    reads::Base.RefValue{Int}
+end
+Base.size(x::GSSCountedOutput) = size(x.values)
+Base.getindex(x::GSSCountedOutput, i::Int) = (x.reads[] += 1; x.values[i])
+
+@testset "a group's Jacobian reads its own band points" begin
+    config = JSON.parsefile(joinpath(GSS_FIX, "limits.run.json"))
+    config["schedule"]["sequence"][1]["subcycle"]["sequence"][2]["alg"] = "Rodas4"
+    counts = Tuple{Int, Int}[]
+    for n in (8, 32)
+        model = JSON.parsefile(joinpath(GSS_FIX, config["model"]))
+        model["index_sets"]["cell"]["size"] = n
+        v = model["models"]["Box"]["variables"]
+        v["c"]["default"], v["s"]["default"] = fill(0.25, n), fill(1.0, n)
+        dir = mktempdir()
+        write(joinpath(dir, "model.esm"), JSON.json(model))
+        write(joinpath(dir, "run.json"), JSON.json(merge(config, Dict("model" => "model.esm"))))
+        out = mktempdir()
+        GSS.write_plan(GSS.plan(joinpath(dir, "run.json")), out)
+        run, _ = GSS.build_plan_run(out)
+        GSS.forward!(run; history = true)
+        @test run.retcode == "Success"
+        groups = first(run.root.children)
+        @test length(groups.children) == n
+        leaf = only(l for l in GSS.allnodes(groups.children[2]) if l isa GSS.LeafNode)
+        o = only(leaf.ops.ops)
+        slots, pts = GSS.point_vector(o.op.points), GSS.point_vector(o.points)
+        @test length(slots) == n && length(pts) == 1
+        # The run's groups gathered their own points alone.
+        @test length(something(o.op.cache.only)) == 1
+        du = GSSCountedOutput(rand(maximum(first, slots)), Ref(0))
+        k = first(only(pts))
+        vals = GSS._band_gather!(Float64[], du, o.op.points, pts)
+        @test du.reads[] == 1 && vals[k] == du.values[first(slots[k])]
+        du.reads[] = 0
+        GSS._band_gather!(Float64[], du, o.op.points, nothing)
+        @test du.reads[] == n
+        # The group's Jacobian is the one gathered from the whole band.
+        x, u = copy(run.u[leaf.state.dofs]), copy(run.u)
+        bound = GSS.with_background(o, u)
+        inside, outside = GSS.DenseJacobian{Float64}(length(x)), GSS.DenseJacobian{Float64}(length(x))
+        task_local_storage(() -> GSS.jac!(bound, inside, x, run.p, 0.0), :esi_group_cells, groups.cells[2])
+        # Another caller in the group does not take the group's points for the band.
+        whole = task_local_storage(:esi_group_cells, groups.cells[2]) do
+            GSS.with_band_values(copy, o.op, u, run.p, 0.0)
+        end
+        @test o.op.cache.only === nothing && whole[k] == only(inside.A)
+        GSS.jac!(bound, outside, x, run.p, 0.0)
+        @test reinterpret(UInt64, inside.A) == reinterpret(UInt64, outside.A)
+        @test !iszero(only(inside.A))
+        # Both points are evaluated in this group, but each request gathers one.
+        cells = GSS.GroupCells(groups.cells[1].programs, hcat(groups.cells[1].cells, groups.cells[2].cells))
+        first_leaf = only(l for l in GSS.allnodes(groups.children[1]) if l isa GSS.LeafNode)
+        other = GSS.point_vector(only(first_leaf.ops.ops).points)
+        j = first(only(other))
+        @test j != k
+        expected = GSS.with_band_values(v -> v[j], o.op, u, run.p, 0.0)
+        state = GSSCountedOutput(u, Ref(0))
+        task_local_storage(:esi_group_cells, cells) do
+            GSS.with_band_values(identity, o.op, state, run.p, 0.0; only = pts)
+            miss = state.reads[]
+            o.op.cache.vals[j] = NaN
+            value = GSS.with_band_values(v -> v[j], o.op, state, run.p, 0.0; only = other)
+            @test value == expected
+            state.reads[] = 0
+            fail = _ -> error("unexpected cache miss")
+            @test GSS.with_band_values(v -> v[j], o.op, state, run.p, 0.0, fail; only = other) == value
+            push!(counts, (miss, state.reads[]))
+            @test 0 < state.reads[] < miss
+            i = first(i for (_, i) in o.op.cache.slots if i != 0)
+            u[i] += 1
+            @test GSS.with_band_values(_ -> false, o.op, state, run.p, 0.0, _ -> true; only = other)
+        end
+        @test length(o.op.cache.vals) == n
+    end
+    @test counts[1] == counts[2]
 end

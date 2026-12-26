@@ -161,7 +161,7 @@ def test_a_right_hand_side_that_is_not_finite_is_a_fault(alg, form):
     blow_up = Formula("blow_up", [0, 1], lambda u, p, t: u / (0.0 * u))
     problem = with_operators(small_problem(), blow_up)
     node = leaf("only", "blow_up", alg=alg)
-    carry = run(problem, node, [step_table(alg, [[(0.0, 1.0)]])], compile_size=form)
+    carry = run(problem, node, [step_table([[(0.0, 1.0)]])], compile_size=form)
     assert carry.status.code == ReturnCode.Unstable
     assert carry.status.node == 0
 
@@ -234,7 +234,7 @@ def test_many_steps_of_a_leaf_follow_the_plain_steps(alg, form):
     operator, tab = problem.operators["quadratic"], tableau(alg)
     steps = equal_steps(0.0, 1.0, 10)
     carry = run(
-        problem, leaf("only", "quadratic", alg=alg), [step_table(alg, [steps])], compile_size=form
+        problem, leaf("only", "quadratic", alg=alg), [step_table([steps])], compile_size=form
     )
     u = problem.u0
     for t, h in steps:
