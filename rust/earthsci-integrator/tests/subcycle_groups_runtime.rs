@@ -7,7 +7,9 @@
 use earthsci_integrator::leaf::stop_rule;
 use earthsci_integrator::planned::{load_plan, CellScope};
 use earthsci_integrator::profile;
-use earthsci_integrator::schedule::{ForwardRun, GroupRun, RunSpec, SNode};
+use earthsci_integrator::schedule::{
+    direct_served, ForwardRun, GroupRun, NodeRounds, RunSpec, SNode, DEFAULT_MIN_LOCKSTEP_LANES,
+};
 use earthsci_integrator::tape::TapeRecord;
 use earthsci_integrator_planner::astdiff::AstDiffBands;
 use earthsci_integrator_planner::{plan, Options, PlanError};
@@ -858,9 +860,44 @@ fn groups_as_lanes_match_groups_alone() {
     );
 }
 
+/// Held by a test that turns the process-wide profile on.
+static PROFILE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// The counts of the solves inside the subcycle `group` that a run of `spec`
+/// on one thread adds to the profile, by path and field.
+fn solve_counts(spec: &RunSpec<f64>, group: &str) -> std::collections::BTreeMap<String, u64> {
+    let _profile = PROFILE.lock().unwrap_or_else(|e| e.into_inner());
+    let counts = || {
+        let mut all = std::collections::BTreeMap::new();
+        for row in profile::report()["solves"].as_array().unwrap() {
+            let path = row["path"].as_str().unwrap();
+            if path.split('/').any(|id| id == group) {
+                for (field, v) in row.as_object().unwrap() {
+                    // How many the kernel served is what differs between runs.
+                    if let Some(v) = v.as_u64().filter(|_| field != "kernel_solves") {
+                        *all.entry(format!("{path} {field}")).or_insert(0) += v;
+                    }
+                }
+            }
+        }
+        all
+    };
+    spec.set_threads(1);
+    let enabled = profile::enabled();
+    profile::set_enabled(true);
+    let before = counts();
+    let run = spec.forward_with_history(&spec.u0(), &spec.problem.p);
+    let after = counts();
+    profile::set_enabled(enabled);
+    run.unwrap_or_else(|e| panic!("{group}: {e}"));
+    after
+        .into_iter()
+        .map(|(k, v)| (k.clone(), v - before.get(&k).unwrap_or(&0)))
+        .collect()
+}
+
 /// Reuse the loaded plan while varying its run-time executor settings.
 fn check_lockstep_variants(spec: &RunSpec<f64>, alone: &ForwardRun<f64>, case: &str, group: &str) {
-    static PROFILE: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let u0 = spec.u0();
     let path = format!("{}/{group}", spec.schedule.root.id());
     // Each fixture has a distinct group id, so concurrent runs of other
@@ -887,9 +924,7 @@ fn check_lockstep_variants(spec: &RunSpec<f64>, alone: &ForwardRun<f64>, case: &
         (1, 8, Some(2)),
         (16, 64, Some(2)),
     ] {
-        if let Some(n) = min {
-            spec.set_min_lockstep_lanes(n);
-        }
+        spec.set_min_lockstep_lanes(min.unwrap_or(DEFAULT_MIN_LOCKSTEP_LANES));
         spec.set_threads(threads);
         spec.set_lanes(lanes);
         let what = format!("{case}, {lanes} lanes, {threads} threads, minimum {min:?}");
@@ -1612,6 +1647,8 @@ fn newton_solve() -> Value {
 /// and the groups do share calls.
 #[test]
 fn lockstep_nodes_match_groups_alone() {
+    // The direct driver reports a shared call that another test's hook refuses.
+    let _hook = REFUSE_HOOK.lock().unwrap_or_else(|e| e.into_inner());
     use std::sync::atomic::Ordering::Relaxed;
     let same = |c: Value| c;
     let subcycled = |mut c: Value| {
@@ -1693,10 +1730,32 @@ fn lockstep_nodes_match_groups_alone() {
         assert_eq!(grouped_subcycles(&spec.schedule.root).len(), 1, "{case}");
         let case_served = earthsci_integrator::lanes::NODE_LANES_SERVED.load(Relaxed);
         spec.set_lockstep_nodes(true);
+        let kernel = earthsci_integrator::lanes::RELAX_KERNEL_SOLVES.load(Relaxed);
         check_lockstep_variants(&spec, &alone, case, &group);
+        let made = earthsci_integrator::lanes::RELAX_KERNEL_SOLVES.load(Relaxed) - kernel;
+        eprintln!("{case}: {made} solves' passes made by the kernel");
+        if case.starts_with("relax") {
+            assert!(made > 0, "{case}: the lanes' kernel made no solve's passes");
+        }
         let n = earthsci_integrator::lanes::NODE_LANES_SERVED.load(Relaxed) - case_served;
         eprintln!("{case}: {n} evaluations served by node rounds");
         assert!(n > 0, "{case}: no node round served an evaluation");
+        spec.set_node_rounds(NodeRounds::Off);
+        let own = solve_counts(&spec, &group);
+        assert!(own.values().any(|&n| n > 0), "{case}: no solve counted");
+        for rounds in [NodeRounds::Direct, NodeRounds::DirectMasked] {
+            spec.set_node_rounds(rounds);
+            spec.set_lanes(64);
+            spec.set_min_lockstep_lanes(2);
+            let counts = solve_counts(&spec, &group);
+            assert_eq!(own, counts, "{case}, {rounds:?}: the solves' counts");
+            let before = direct_served();
+            check_lockstep_variants(&spec, &alone, &format!("{case}, {rounds:?}"), &group);
+            assert!(
+                direct_served() > before,
+                "{case}, {rounds:?}: no node took a value from a shared call"
+            );
+        }
     }
     assert!(
         earthsci_integrator::lanes::NODE_LANES_SERVED.load(Relaxed) > served,
@@ -1715,6 +1774,8 @@ fn lockstep_nodes_match_groups_alone() {
 /// are compared by value, on one thread and on several.
 #[test]
 fn lockstep_nodes_ignore_what_a_held_sample_holds_outside_the_group() {
+    // The direct driver reports a shared call that another test's hook refuses.
+    let _hook = REFUSE_HOOK.lock().unwrap_or_else(|e| e.into_inner());
     use earthsci_integrator::planned::set_unspecified;
     let group = "nodes_held";
     let path = node_inputs(group, 20, relax_solve(80), |mut c: Value| {
@@ -1753,6 +1814,11 @@ fn lockstep_nodes_ignore_what_a_held_sample_holds_outside_the_group() {
         }
         spec.set_lockstep_nodes(true);
         check_lockstep_variants(&spec, &alone, &format!("held, leftovers {left}"), group);
+        for rounds in [NodeRounds::Direct, NodeRounds::DirectMasked] {
+            spec.set_node_rounds(rounds);
+            let case = format!("held, leftovers {left}, {rounds:?}");
+            check_lockstep_variants(&spec, &alone, &case, group);
+        }
     }
 }
 
@@ -1762,6 +1828,8 @@ fn lockstep_nodes_ignore_what_a_held_sample_holds_outside_the_group() {
 /// alone: the first failed group's, in group order.
 #[test]
 fn a_failing_lane_of_a_node_batch_fails_as_alone() {
+    // The kernel reports a shared call that another test's hook refuses.
+    let _hook = REFUSE_HOOK.lock().unwrap_or_else(|e| e.into_inner());
     let path = node_inputs("nodes_fail", 12, relax_solve(3), |c| c);
     let (alone, _) = try_run_batches(&path, &scratch(&["nodes_fail", "alone"]), 1, Some(1), false);
     let err = alone.expect_err("a slow group's relaxation fails");
@@ -1784,8 +1852,118 @@ fn a_failing_lane_of_a_node_batch_fails_as_alone() {
     }
 }
 
+/// The run of the plan at `rc` by the direct driver, lanes and threads
+/// given, batches from two groups on.
+fn try_run_direct(
+    rc: &Path,
+    dir: &Path,
+    rounds: NodeRounds,
+    threads: usize,
+    lanes: usize,
+) -> Result<ForwardRun<f64>, earthsci_integrator::Error> {
+    let _ = std::fs::remove_dir_all(dir);
+    plan(rc, &Options::default(), &AstDiffBands)
+        .and_then(|p| p.write(dir))
+        .unwrap_or_else(|e| panic!("{}: plan: {e}", rc.display()));
+    let lp = load_plan::<f64>(dir).unwrap_or_else(|e| panic!("{}: load: {e}", dir.display()));
+    let spec = RunSpec::<f64>::with_problem(lp.problem, &lp.run_config, lp.tspan, None)
+        .unwrap_or_else(|e| panic!("{}: run spec: {e}", dir.display()));
+    spec.set_threads(threads);
+    spec.set_lanes(lanes);
+    spec.set_min_lockstep_lanes(2);
+    spec.set_node_rounds(rounds);
+    spec.forward_with_history(&spec.u0(), &spec.problem.p)
+}
+
+const DIRECT: [NodeRounds; 2] = [NodeRounds::Direct, NodeRounds::DirectMasked];
+
+/// The direct driver returns the error of the groups run one after another:
+/// where a solve fails, and where a map's document fails at one group in a
+/// call shared with others (a table read outside its range).
+#[test]
+fn a_failing_lane_of_the_direct_driver_fails_as_alone() {
+    // The direct driver reports a shared call that another test's hook refuses.
+    let _hook = REFUSE_HOOK.lock().unwrap_or_else(|e| e.into_inner());
+    let solve = node_inputs("direct_fail", 12, relax_solve(3), |c| c);
+    let map = node_inputs("direct_map_fail", 12, relax_solve(80), |c| c);
+    let model_path = map.with_file_name("model.esm");
+    let mut model: Value = serde_json::from_slice(&std::fs::read(&model_path).unwrap()).unwrap();
+    model["index_sets"]["class"] = json!({"kind": "interval", "size": 2});
+    let salt = &mut model["models"]["Salt"];
+    salt["variables"]["table"] =
+        json!({"type": "parameter", "shape": ["class"], "default": [0.0, 1.0]});
+    // The map takes from the table, outside it at the cells whose T has
+    // fallen below 3.4: the last ones.
+    let taken = &mut salt["equations"][1]["rhs"]["expr"];
+    let value = taken.take();
+    *taken = json!({"op": "+", "args": [value, {"op": "index", "args": ["table",
+        {"op": "floor", "args": [{"op": "ifelse", "args": [
+            {"op": "<", "args": [{"op": "index", "args": ["T", "i", "j"]}, 3.4]}, 3, 1
+        ]}]}
+    ]}]});
+    std::fs::write(model_path, serde_json::to_vec(&model).unwrap()).unwrap();
+    for (case, path) in [("direct_fail", solve), ("direct_map_fail", map)] {
+        let (alone, _) = try_run_batches(&path, &scratch(&[case, "alone"]), 1, Some(1), false);
+        let err = alone.expect_err("a group fails");
+        for (rounds, threads, lanes) in DIRECT
+            .into_iter()
+            .flat_map(|r| [(r, 1, 5), (r, 1, 12), (r, 3, 12)])
+        {
+            let dir = scratch(&[case, &format!("{rounds:?}{lanes}x{threads}")]);
+            let run = try_run_direct(&path, &dir, rounds, threads, lanes);
+            assert_eq!(
+                run.err(),
+                Some(err.clone()),
+                "{case}, {rounds:?}, {lanes} lanes, {threads} threads"
+            );
+        }
+    }
+}
+
+/// A shared call of the direct driver that fails where every group's own
+/// evaluation succeeds (the test hook refuses every call over more than one
+/// lane that holds the third cell) ends the run in an error that names both
+/// outcomes. The groups' own evaluations are never the result.
+#[test]
+fn a_shared_call_that_fails_alone_nowhere_is_an_error() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let _hook = REFUSE_HOOK.lock().unwrap_or_else(|e| e.into_inner());
+    let path = node_inputs("direct_refused", 10, relax_solve(80), |c| c);
+    let (alone, _) = try_run_batches(
+        &path,
+        &scratch(&["direct_refused", "alone"]),
+        1,
+        Some(1),
+        false,
+    );
+    alone.unwrap_or_else(|e| panic!("{e}"));
+    earthsci_integrator::lanes::TEST_REFUSE_CELL.store(3, Relaxed);
+    // In a node batch the relaxation's passes are such calls.
+    let all = [
+        NodeRounds::Direct,
+        NodeRounds::DirectMasked,
+        NodeRounds::Rerun,
+    ];
+    let runs = all.map(|rounds| {
+        let dir = scratch(&["direct_refused", &format!("{rounds:?}")]);
+        try_run_direct(&path, &dir, rounds, 1, 10)
+    });
+    earthsci_integrator::lanes::TEST_REFUSE_CELL.store(0, Relaxed);
+    for run in runs {
+        let e = run.expect_err("the shared call failed").to_string();
+        assert!(
+            e.contains("failed in a call shared with other groups")
+                && e.contains("cell 3 refused")
+                && e.contains("succeeded alone"),
+            "{e}"
+        );
+    }
+}
+
 #[test]
 fn node_round_leaf_reports_the_rhs_fault() {
+    // The kernel reports a shared call that another test's hook refuses.
+    let _hook = REFUSE_HOOK.lock().unwrap_or_else(|e| e.into_inner());
     let path = node_inputs("nodes_rhs_fault", 4, relax_solve(80), |c| c);
     let model_path = path.with_file_name("model.esm");
     let mut model: Value = serde_json::from_slice(&std::fs::read(&model_path).unwrap()).unwrap();
@@ -1840,7 +2018,7 @@ fn node_round_leaf_reports_the_rhs_fault() {
 fn a_refused_node_round_call_is_served_again_lane_by_lane() {
     use std::sync::atomic::Ordering::Relaxed;
     let _hook = REFUSE_HOOK.lock().unwrap_or_else(|e| e.into_inner());
-    let path = node_inputs("nodes_refused", 10, relax_solve(80), |c| c);
+    let path = node_inputs("nodes_refused", 10, newton_solve(), |c| c);
     let (alone, _) = try_run_batches(
         &path,
         &scratch(&["nodes_refused", "alone"]),
