@@ -29,7 +29,10 @@ const FIXTURES = joinpath(@__DIR__, "..", "..", "..", "tests", "conformance", "r
         @test !isempty(files)
         for f in files
             cfg = JSON.parsefile(f)
-            @test VersionNumber(cfg["esm_integrator"]) == EarthSciIntegrator.SPEC_VERSION
+            # A run config with the key `lifts` has a version of its own (D304).
+            version = haskey(cfg, "lifts") ? EarthSciIntegrator.LIFTS_VERSION :
+                EarthSciIntegrator.SPEC_VERSION
+            @test VersionNumber(cfg["esm_integrator"]) == version
         end
     end
 
@@ -515,6 +518,8 @@ const FIXTURES = joinpath(@__DIR__, "..", "..", "..", "tests", "conformance", "r
             "pass_switches.jl",
             "operator_bind_dt_runtime.jl",
             "no_operators_runtime.jl",
+            "precision_runtime.jl",
+            "plan_entries_runtime.jl",
             "implicit.jl",
             "planner_pure.jl",
             "planner.jl",
@@ -527,6 +532,7 @@ const FIXTURES = joinpath(@__DIR__, "..", "..", "..", "tests", "conformance", "r
             "cell_block_runtime.jl",
             "map_limit_runtime.jl",
             "subcycle_groups_runtime.jl",
+            "held_outside_group_runtime.jl",
             "tolerance_trials_runtime.jl",
             "group_state_scaling_runtime.jl",
             "profile_runtime.jl",
@@ -536,6 +542,7 @@ const FIXTURES = joinpath(@__DIR__, "..", "..", "..", "tests", "conformance", "r
             "m3.jl",
             "m4.jl",
             "m4_products.jl",
+            "m4_forcing.jl",
             "switching.jl",
             "mosaic_eqwefic.jl",    # opt-in: EQWEFIC_DIR
         )

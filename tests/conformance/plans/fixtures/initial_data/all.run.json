@@ -1,0 +1,23 @@
+{
+  "esm_integrator": "0.1.0",
+  "description": "The empty sequence with an adjoint with respect to the initial state, the scalar parameter, the field and the data the initial condition alone reads.",
+  "model": "model.esm",
+  "schedule": {
+    "sequence": []
+  },
+  "step": {
+    "dt": 3600
+  },
+  "adjoint": {
+    "functional": {
+      "sum": "Store.u",
+      "over": "final"
+    },
+    "wrt": [
+      "u0",
+      "params:Store.c",
+      "fields:Store.g",
+      "forcing:Store.s"
+    ]
+  }
+}

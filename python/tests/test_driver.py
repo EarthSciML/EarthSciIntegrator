@@ -139,8 +139,10 @@ def test_an_output_is_reported_at_the_time_that_was_asked_for():
     assert result.final_time == 1.0
 
 
-def test_the_callers_state_parameters_and_times():
+@pytest.mark.parametrize("dtype", [float, int])
+def test_the_callers_state_parameters_and_times(dtype):
     problem = small_problem()
+    problem = replace(problem, p=problem.p.astype(dtype))
     node = SequenceNode(id="root", children=(leaf("only", "quadratic"),))
     spec = spec_of(problem, node, (0.0, 1.0), 0.25)
     u0, p = np.array([0.2, 0.3]), np.array([-0.4, 0.1])
@@ -210,6 +212,36 @@ def test_only_what_an_output_asks_for_leaves_the_device(monkeypatch):
     run(spec_of(small_problem(), node, (0.0, 5.0), 1.0, [0.3, 0.5, 2.0, 2.5, 3.0]))
     # Two samples, then a boundary, then both. Nothing for the two macro steps without.
     assert asked == [(2, 2), (1, 2), (2, 2)]
+
+
+def test_short_segments_do_not_scan_the_whole_clock(monkeypatch):
+    class RunArray(np.ndarray):
+        def __gt__(self, other):
+            pytest.fail("compared every stop")
+
+        def __eq__(self, other):
+            pytest.fail("compared every output step")
+
+        def __array_function__(self, func, types, args, kwargs):
+            if func is np.where:
+                assert self.size == 1, "masked steps outside the segment"
+            return super().__array_function__(func, types, args, kwargs)
+
+    def guarded_clock(spec, context):
+        clock = build_clock(spec, context)
+        (table,) = clock.leaves
+        return replace(
+            clock,
+            stops=clock.stops.view(RunArray),
+            output_steps=clock.output_steps.view(RunArray),
+            leaves=(replace(table, computed=table.computed.view(RunArray)),),
+        )
+
+    monkeypatch.setattr(driver, "build_clock", guarded_clock)
+    node = leaf("root", "quadratic", dt=0.25)
+    outputs = [0.25, 0.5, 0.75, 1.0]
+    result = run(spec_of(small_problem(), node, (0.0, 1.0), 0.25, outputs))
+    np.testing.assert_array_equal(result.times, [0.0, *outputs])
 
 
 # Record buffers

@@ -11,6 +11,8 @@ pub mod codes {
     pub const UNSUPPORTED_EVENT: &str = "unsupported_event";
     pub const UNSUPPORTED_PARAMETER_UPDATE: &str = "unsupported_parameter_update";
     pub const UNSUPPORTED_FORCING: &str = "unsupported_forcing";
+    pub const UNSUPPORTED_FORCING_ADJOINT: &str = "unsupported_forcing_adjoint";
+    pub const UNSUPPORTED_IC_ADJOINT: &str = "unsupported_ic_adjoint";
     pub const UNSUPPORTED_INDEX_SET: &str = "unsupported_index_set";
     pub const UNSUPPORTED_MAP_PARAMETER_TARGET: &str = "unsupported_map_parameter_target";
     pub const MAP_PARAMETER_TARGET_INVALID: &str = "map_parameter_target_invalid";
@@ -97,6 +99,7 @@ pub mod codes {
     pub const UNSUPPORTED_BOUND_REFERENCE: &str = "unsupported_bound_reference";
     pub const UNSUPPORTED_RELAX_ADJOINT: &str = "unsupported_relax_adjoint";
     pub const UNSUPPORTED_SUBCYCLE_ADJOINT: &str = "unsupported_subcycle_adjoint";
+    pub const UNSUPPORTED_LIFT: &str = "unsupported_lift";
     pub const SUBCYCLE_GROUP_INVALID: &str = "subcycle_group_invalid";
     pub const SUBCYCLE_GROUP_COUPLED: &str = "subcycle_group_coupled";
     pub const SUBCYCLE_HOLD_INVALID: &str = "subcycle_hold_invalid";
@@ -114,6 +117,7 @@ pub mod codes {
         UNSUPPORTED_EVENT,
         UNSUPPORTED_PARAMETER_UPDATE,
         UNSUPPORTED_FORCING,
+        UNSUPPORTED_FORCING_ADJOINT,
         UNSUPPORTED_INDEX_SET,
         UNSUPPORTED_MAP_PARAMETER_TARGET,
         MAP_PARAMETER_TARGET_INVALID,
@@ -195,6 +199,7 @@ pub mod codes {
         UNSUPPORTED_BOUND_REFERENCE,
         UNSUPPORTED_RELAX_ADJOINT,
         UNSUPPORTED_SUBCYCLE_ADJOINT,
+        UNSUPPORTED_LIFT,
         SUBCYCLE_GROUP_INVALID,
         SUBCYCLE_GROUP_COUPLED,
         SUBCYCLE_HOLD_INVALID,

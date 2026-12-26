@@ -119,6 +119,14 @@
     "code": "freeze_invalid",
     "at": "/schedule/freeze/0"
   },
+  "ic-adjoint-chain": {
+    "code": "unsupported_ic_adjoint",
+    "at": "/adjoint/wrt"
+  },
+  "lift-of-nothing": {
+    "code": "unsupported_lift",
+    "at": "/lifts"
+  },
   "limit-expr-array-faq": {
     "code": "limit_expr_invalid",
     "at": "/schedule/limits/0/expr"

@@ -148,7 +148,7 @@ class Stepper:
         rhs_calls = fixed_step_rhs_calls(clock, context, done, first)
         work = carry.counts.work
         steps = [leaf.within(first, done)[1] for leaf in clock.leaves]
-        due = (clock.output_steps > first) & (clock.output_steps <= done)
+        due = slice(*np.searchsorted(clock.output_steps, [first, done], side="right"))
         end = trajectory.checkpoints[-1]
         recorded = trajectory.recorded
         return ForwardRun(
@@ -189,8 +189,9 @@ def _refuse_unsupported(spec: RunSpec) -> None:
 
 
 def _vector(name: str, given: np.ndarray | None, default: np.ndarray) -> np.ndarray:
-    """Return the caller's vector, or a default of the same shape and element type."""
-    vector = np.array(default if given is None else given, dtype=default.dtype)
+    """Return the caller's vector, or its default, with the shape checked."""
+    dtype = np.float64 if name == "p" else default.dtype
+    vector = np.array(default if given is None else given, dtype=dtype)
     if vector.shape != default.shape:
         raise ConfigError(f"{name} has shape {vector.shape}, and the problem's has {default.shape}")
     return vector
@@ -234,14 +235,16 @@ class Program:
         self._checkpoints = 0  # until the size of one is known
         # A stop ends every macro step that has samples, so one macro step's are enough.
         samples = np.bincount(clock.output_steps[clock.output_inside], minlength=1).max()
-        steps = 0
-        if context.adaptive_numbers:
+        self._kept_indices = np.flatnonzero(self._kept)
+        record_steps = context.options.history and bool(context.adaptive_numbers)
+        steps = capacities.accepted_steps
+        if steps is None and record_steps:
             steps = max(_LEAST_STEP_RECORDS, _STEP_RECORDS_PER_MACRO_STEP * self._most_steps)
-        clips = _CLIP_RECORDS if context.clip_bytes and context.adaptive_numbers else 0
+        clips = _CLIP_RECORDS if context.clip_bytes and record_steps else 0
         visits = Counter(visit.node.id for visit in schedule_visits(context, clock.macro.bounds)[0])
         self._rows = np.zeros(MASKS + len(context.decisions), int)
         self._rows[[STEPS, RECOVERIES, SAMPLES, CLIPS]] = (
-            capacities.accepted_steps or steps,
+            steps if steps is not None else 0,
             capacities.recoveries or 0,
             samples,
             clips,
@@ -326,8 +329,9 @@ class Program:
             count = min(stop - done, self._most_steps)
             if history:
                 # The run's last boundary is always kept, so there is one ahead.
-                ahead = np.flatnonzero(self._kept[done + 1 :])[: self._checkpoints]
-                count = min(count, int(ahead[-1]) + 1)
+                next_index = np.searchsorted(self._kept_indices, done, side="right")
+                ahead = self._kept_indices[next_index : next_index + self._checkpoints]
+                count = min(count, int(ahead[-1]) - done)
             carry = self._call(carry, done, count)
             # Copied, because the next call reuses the memory these could be views of.
             code, completed, full, fill, needed = jax.tree.map(
@@ -345,7 +349,7 @@ class Program:
             completed = int(completed)
             made = _drain(carry.records, fill)
             steps, clips = made.steps, made.clips
-            if context.adaptive_numbers:
+            if history and context.adaptive_numbers:
                 # Numbered from the first of the calls on, not from this one.
                 made = made._replace(
                     steps=steps._replace(invocation=steps.invocation + invocations[steps.leaf]),
@@ -364,10 +368,10 @@ class Program:
                 self._grow(needed, done)
                 carry = self._with_buffers(carry)
             if completed and done == stop:
-                due = clock.output_steps == stop
-                if np.any(due):
-                    inside = int(np.count_nonzero(due & clock.output_inside))
-                    at_end = int(np.count_nonzero(due)) - inside
+                first, end = np.searchsorted(clock.output_steps, [stop, stop + 1])
+                if first < end:
+                    inside = int(np.count_nonzero(clock.output_inside[first:end]))
+                    at_end = int(end - first) - inside
                     states.append(
                         np.asarray(_due_states(carry.records.samples, carry.u, inside, at_end))
                     )
