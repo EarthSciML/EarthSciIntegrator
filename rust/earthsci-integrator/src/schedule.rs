@@ -4456,12 +4456,14 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
     }
 
     /// Runs `run` on solve `idx`'s residual at the state `u`, its warm start
-    /// and its initial guess; the state is afterwards as before.
+    /// and its initial guess; the state is afterwards as before. With
+    /// `in_place` the solve works on the model state itself.
     fn solve_at<R>(
         &self,
         idx: usize,
         u: &mut [T],
         t0: f64,
+        in_place: bool,
         run: impl FnOnce(SolveAt<'_, T>) -> R,
     ) -> R {
         let s = &self.sched.solves[idx];
@@ -4488,10 +4490,6 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
             .as_ref()
             .filter(|_| threads > 1 && !crate::planned::in_cell_scope())
             .map(|team| crate::algebraic::Team { team, threads });
-        // In a group the solve works on the model state
-        // itself, so that a cell's solve costs the same
-        // whatever the size of the domain.
-        let in_place = crate::planned::in_cell_scope();
         let uf: Vec<f64> = if in_place {
             Vec::new()
         } else {
@@ -4524,7 +4522,8 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
     /// ([`crate::algebraic::start_solve`]).
     fn start_solve(&self, idx: usize, u: &mut [T], t0: f64, p: &[f64]) -> SolveStart {
         let s = &self.sched.solves[idx];
-        self.solve_at(idx, u, t0, |a| {
+        // The kernel takes solves on the state itself.
+        self.solve_at(idx, u, t0, true, |a| {
             crate::algebraic::start_solve(
                 a.r,
                 Some(&s.entries),
@@ -6283,7 +6282,11 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                     }
                     None => {
                         let started = self.started.take();
-                        let o = self.solve_at(*idx, u, t0, |a| {
+                        // In a group the solve works on the model state
+                        // itself, so that a cell's solve costs the same
+                        // whatever the size of the domain.
+                        let in_place = crate::planned::in_cell_scope();
+                        let o = self.solve_at(*idx, u, t0, in_place, |a| {
                             run_solve_with_entries(
                                 a.r,
                                 Some(&s.entries),
@@ -8605,9 +8608,12 @@ fn walk_columns<T: Scalar>(
             entries.push(ex.enter_child(children, increments, i, &histories[c], u, t0)?);
             Ok(())
         })?;
-        match together {
-            Some(compact) => groups_of_columns(child, lanes, compact, t0, t1)?,
-            None => walk_columns(child, 0..child.children(), lanes, t0, t1)?,
+        match (child, together) {
+            (SNode::Solve { idx, .. }, Some(compact)) => {
+                solves_of_columns(child, *idx, lanes, &entries, compact, t0, t1)?
+            }
+            (_, Some(compact)) => groups_of_columns(child, lanes, compact, t0, t1)?,
+            (_, None) => walk_columns(child, 0..child.children(), lanes, t0, t1)?,
         }
         let mut entries = entries.into_iter();
         each_lane(lanes, |c, ex, u| {
@@ -8618,29 +8624,82 @@ fn walk_columns<T: Scalar>(
     Ok(())
 }
 
-/// Whether the groups of every column run `node` in one batch of the direct
-/// driver: where the groups of a column run in one, on one thread. The value
-/// is the driver's `compact`.
+/// Whether every column's invocation of `node` shares calls with the others',
+/// on one thread: the groups of a grouped subcycle in one batch of the direct
+/// driver, where the groups of a column run in one, and the passes of a
+/// relaxation ([`solves_of_columns`]). The value is the driver's `compact`.
 fn columns_together<T: Scalar>(node: &SNode, lanes: &[ColumnLane<'_, T>]) -> Option<bool> {
-    let SNode::GroupedSubcycle {
-        groups,
-        limits,
-        after,
-        tolerance,
-        ..
-    } = node
-    else {
-        return None;
-    };
     let ex = &lanes.first().filter(|_| lanes.len() > 1)?.ex;
-    let (threads, width) = ex.group_shape(groups);
-    if threads > 1 {
-        return None;
-    }
-    match ex.group_lockstep(groups, *after, limits, tolerance.as_ref(), threads, width)? {
+    let lockstep = match node {
+        SNode::Solve { idx, .. } => {
+            let s = &ex.sched.solves[*idx];
+            let alone = ex.sched.group_threads.load(Ordering::Relaxed) > 1
+                || ex.adj.is_some()
+                || ex.sample.is_some()
+                || ex.replay.is_some();
+            if alone || s.method.relax.is_none() || s.info.relax_cells.is_none() {
+                return None;
+            }
+            NodeRounds::from(ex.sched.group_nodes.load(Ordering::Relaxed)).lockstep()?
+        }
+        SNode::GroupedSubcycle {
+            groups,
+            limits,
+            after,
+            tolerance,
+            ..
+        } => {
+            let (threads, width) = ex.group_shape(groups);
+            if threads > 1 {
+                return None;
+            }
+            ex.group_lockstep(groups, *after, limits, tolerance.as_ref(), threads, width)?
+        }
+        _ => return None,
+    };
+    match lockstep {
         lockstep::Lockstep::Direct { compact } => Some(compact),
         _ => None,
     }
+}
+
+/// Runs the solve `node`, a relaxation over the whole column, for every lane
+/// as [`Exec::exec_node`] does for one: each solve up to its passes, the
+/// passes of all columns together ([`crate::algebraic::relax_lanes`]), and
+/// each from there to its end.
+fn solves_of_columns<T: Scalar>(
+    node: &SNode,
+    idx: usize,
+    lanes: &mut [ColumnLane<'_, T>],
+    entries: &[ChildEntry],
+    compact: bool,
+    t0: f64,
+    t1: f64,
+) -> Result<(), (usize, Error)> {
+    {
+        let _node = crate::profile::node(node.id());
+        each_lane(lanes, |c, ex, u| {
+            let params = entries[c].params.as_deref().unwrap_or(&ex.p);
+            ex.started = Some(ex.start_solve(idx, u, t0, params));
+            Ok(())
+        })?;
+        let cells = |ex: &Exec<'_, '_, T>| {
+            let cells = ex.sched.solves[idx].info.relax_cells.as_ref();
+            cells.expect("checked by columns_together").0.n_cells()
+        };
+        let batch = (!compact).then(|| lanes.iter().map(|lane| cells(&lane.ex)).sum());
+        let mut jobs: Vec<_> = (lanes.iter_mut())
+            .filter_map(|lane| lane.ex.started.as_mut()?.job())
+            .collect();
+        crate::algebraic::relax_lanes(&mut jobs, batch);
+    }
+    each_lane(lanes, |c, ex, u| {
+        let broken = ex.started.as_mut().and_then(|s| s.job()?.broken());
+        if let Some(e) = broken {
+            return Err(Error::Run(e.to_string()));
+        }
+        ex.exec_node(node, u, t0, t1, false, entries[c].params.as_deref())
+    })
 }
 
 /// Runs the grouped subcycle `node` for every lane as [`Exec::exec_node`]

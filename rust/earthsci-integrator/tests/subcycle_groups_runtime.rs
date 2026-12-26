@@ -1791,15 +1791,26 @@ fn lockstep_nodes_match_groups_alone() {
 /// The columns of a lifted run whose groups the direct driver takes in one
 /// batch have the bits of each column run alone with every group alone, the
 /// columns' parameters and run-time arrays unlike. Lanes of several columns
-/// share calls: a call holds more lanes than a column has groups.
+/// share calls: a call holds more lanes than a column has groups. So has a
+/// relaxation over the whole column, without a grouped subcycle, whose passes
+/// the columns make together. With the finished lanes masked, every call is as
+/// wide as the batch, though the columns take unlike numbers of passes.
 #[test]
 fn groups_of_several_columns_share_calls() {
     let _hook = REFUSE_HOOK.lock().unwrap_or_else(|e| e.into_inner());
+    use earthsci_integrator::lanes::GROUP_CALL_OBSERVER;
     use earthsci_integrator::lifted::{load_lifted_plan_files_with_array_inputs, LiftedSpec};
-    use std::sync::atomic::Ordering::Relaxed;
+    thread_local! {
+        static WIDTHS: std::cell::RefCell<std::collections::BTreeSet<usize>> =
+            const { std::cell::RefCell::new(std::collections::BTreeSet::new()) };
+    }
     const X: usize = 4;
     const N: usize = 12;
-    for (case, solve) in [("relax", relax_solve(80)), ("newton", newton_solve())] {
+    for (case, solve) in [
+        ("relax", relax_solve(80)),
+        ("newton", newton_solve()),
+        ("whole", relax_solve(80)),
+    ] {
         let path = node_inputs(&format!("columns_{case}"), N, solve, |c| c);
         let dir = path.parent().unwrap();
         let read = |name: &str| -> Value {
@@ -1863,6 +1874,11 @@ fn groups_of_several_columns_share_calls() {
         rc["model"] = json!("host.esm");
         rc["lifts"] = json!("recorded");
         rc["time"] = json!({"start": 0, "duration": 2});
+        if case == "whole" {
+            rc["schedule"] = rc["schedule"]["sequence"][0]["subcycle"].take();
+            rc["time"]["duration"] = json!(0.25);
+            rc["step"]["dt"] = json!(0.0125);
+        }
         for (name, v) in [
             ("column.esm", &column),
             ("host.esm", &host),
@@ -1892,13 +1908,27 @@ fn groups_of_several_columns_share_calls() {
             spec.spec.set_node_rounds(rounds);
             for chunk in [1, 3, X] {
                 spec.set_chunk(chunk);
-                earthsci_integrator::lanes::MAX_GROUP_LANES.store(0, Relaxed);
-                assert_eq!(bits(&spec), alone, "{case}, {rounds:?}, {chunk} columns");
-                let most = earthsci_integrator::lanes::MAX_GROUP_LANES.load(Relaxed);
-                assert!(
-                    chunk == 1 || most > N,
-                    "{case}, {rounds:?}: {most} lanes at most"
-                );
+                GROUP_CALL_OBSERVER.set(Some(|width, _, _| {
+                    WIDTHS.with_borrow_mut(|w| _ = w.insert(width))
+                }));
+                let run = bits(&spec);
+                GROUP_CALL_OBSERVER.set(None);
+                assert_eq!(run, alone, "{case}, {rounds:?}, {chunk} columns");
+                let widths = WIDTHS.take();
+                let what =
+                    format!("{case}, {rounds:?}, {chunk} columns: calls of {widths:?} lanes");
+                // Each cell of a column has two salts.
+                let one = if case == "whole" { 2 * N } else { N };
+                assert!(chunk == 1 || widths.last() > Some(&one), "{what}");
+                // The last chunk may hold fewer columns.
+                let batches = [chunk, X - X / chunk * chunk];
+                let full = |w: &usize| batches.iter().any(|n| *w == n * N || *w == 2 * n * N);
+                match rounds {
+                    NodeRounds::DirectMasked => assert!(widths.iter().all(full), "{what}"),
+                    // A solve over one whole column shares with none.
+                    _ if case == "whole" && chunk == 1 => assert!(widths.is_empty(), "{what}"),
+                    _ => assert!(case == "newton" || !widths.iter().all(full), "{what}"),
+                }
             }
         }
     }
