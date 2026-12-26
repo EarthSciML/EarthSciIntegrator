@@ -457,6 +457,17 @@ impl ActiveGroupLocate<'_> {
         out
     }
 
+    /// Whether a switching function the group compares is exactly zero in
+    /// `a`: a regime's condition sits on its threshold there.
+    fn on_threshold(&self, masks: &[Option<Vec<bool>>], a: &Regime) -> bool {
+        let l = self.located.len();
+        a.values[l..].iter().zip(&masks[l..]).any(|(v, mask)| {
+            v.iter()
+                .enumerate()
+                .any(|(e, &g)| g == 0.0 && mask.as_ref().is_none_or(|m| m[e]))
+        })
+    }
+
     /// The monitors of a crossing from `a` to `b` (spec/methods.md §18.6):
     /// `(entry, element, sign)` of each switching function element of a
     /// changed regime at the group with `g_a ≠ 0` and `σ g_b < 0`.
@@ -499,6 +510,15 @@ impl ActiveGroupLocate<'_> {
 pub fn location_tol(a: f64, b: f64) -> f64 {
     let e = earthsci_integrator_solvers::scalar::eps_f64(a.abs().max(b.abs()));
     (100.0 * e).min(LOCATION_SHARE * (b - a)).max(4.0 * e)
+}
+
+/// The size of the run that finds the regimes just after the start of an
+/// invocation at `a` whose first trial has the size `h` (spec/methods.md
+/// §18.6, D315): [`LOCATION_SHARE`] of the trial, but no less than the
+/// resolution of the times there.
+pub fn start_run_size(a: f64, h: f64) -> f64 {
+    let e = earthsci_integrator_solvers::scalar::eps_f64(a.abs().max((a + h).abs()));
+    (LOCATION_SHARE * h).max(4.0 * e)
 }
 
 /// `φ` of spec/methods.md §18.6: the smallest monitor at a state, `+∞`
@@ -4719,8 +4739,8 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
             self.check_stop()?;
             // Keep this start's Jacobians through retries and the locator,
             // then discard them when an accepted pair moves the start.
-            let reuse = keep_jacobians(a);
-            let (history, r0, r1, regime) = match carried.take() {
+            let mut reuse = keep_jacobians(a);
+            let (history, r0, r1, mut regime) = match carried.take() {
                 Some((history, r0, r1, regime)) => (history, r0, r1, Some(regime)),
                 None => {
                     let r0 = self.tape_out.len();
@@ -4770,23 +4790,58 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 this.occ = occ.clone();
                 this.p = params.clone();
             };
+            // D211: the first pair's size is estimated from the child's
+            // leaves at the state the leading nodes leave.
+            let first = proposal.is_nan();
+            if first {
+                proposal = self.first_pair(gr, u, a, lim.min(t1 - a), reltol, tol.order);
+            }
+            let mut h = proposal.min(lim).min(t1 - a);
             // D212: every leaf holds the located regimes at their values
             // at the trial's start.
-            let preset: Arc<crate::forcing::Preset> = match (loc, &regime) {
-                (Some(l), Some(r)) => {
-                    let n = l.located.len();
-                    r.copied("switching values pinned for a trial", n);
-                    Arc::new(crate::forcing::Preset {
-                        values: r.values[..n].to_vec(),
-                        held: r.held.clone(),
-                    })
+            let hold_at = |regime: &Option<Regime>| {
+                let preset: Arc<crate::forcing::Preset> = match (loc, regime) {
+                    (Some(l), Some(r)) => {
+                        let n = l.located.len();
+                        r.copied("switching values pinned for a trial", n);
+                        Arc::new(crate::forcing::Preset {
+                            values: r.values[..n].to_vec(),
+                            held: r.held.clone(),
+                        })
+                    }
+                    _ => Arc::default(),
+                };
+                move || {
+                    (!tol.hold.is_empty())
+                        .then(|| TrialHoldScope::enter_with(tol.masks.clone(), preset.clone()))
                 }
-                _ => Arc::default(),
             };
-            let hold_scope = || {
-                (!tol.hold.is_empty())
-                    .then(|| TrialHoldScope::enter_with(tol.masks.clone(), preset.clone()))
-            };
+            // D315: an invocation that starts on a threshold takes the
+            // regimes the solution enters, those after a short run.
+            let mut entered = None;
+            if let (true, Some(l), Some(ra)) = (first, loc, &regime) {
+                let b = a + start_run_size(a, h);
+                if b < a + h && l.on_threshold(&masks, ra) {
+                    let mark = self.tape_out.len();
+                    let scope = hold_at(&regime)();
+                    tr!(self.rest(&gr.child, after, &mut history.clone(), u, a, b));
+                    drop(scope);
+                    tr!(self.lead(&gr.child, after, u, b));
+                    let rb = tr!(l.eval(u, &self.p, b));
+                    restore(self, mark);
+                    put_own(u, writes, &y);
+                    if l.changed(&masks, ra, &rb).contains(&true) {
+                        entered = Some(rb);
+                    }
+                }
+            }
+            if entered.is_some() {
+                regime = entered;
+                // The Jacobians of the run are those of the regimes left.
+                drop(reuse.take());
+                reuse = keep_jacobians(a);
+            }
+            let hold_scope = hold_at(&regime);
             // Over the group's values (`err_at`, `skipped_at`).
             let trial_error = |coarse: Option<&[T]>, fine: &[T]| {
                 // D213: non-finite pure outputs reject the trial even
@@ -4813,12 +4868,6 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                     Some(_) => 0.0,
                 }
             };
-            // D211: the first pair's size is estimated from the child's
-            // leaves at the state the leading nodes leave.
-            if proposal.is_nan() {
-                proposal = self.first_pair(gr, u, a, lim.min(t1 - a), reltol, tol.order);
-            }
-            let mut h = proposal.min(lim).min(t1 - a);
             let mut rejected_end = None;
             // Verify the error just before the switch before taking the
             // event pair across it.

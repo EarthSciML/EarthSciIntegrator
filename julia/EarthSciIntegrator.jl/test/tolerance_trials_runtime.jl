@@ -1033,3 +1033,30 @@ end
     @test abs(r - 0.05) < 1.0e-12
     @test located == 1
 end
+
+# rust/earthsci-integrator/tests/regime_threshold_start.rs tests the same (D315).
+@testset "a start on a threshold" begin
+    flags = ["Box.on", "Box.along", "Box.back"]
+    rc = Dict(
+        "esm_integrator" => "0.1.0",
+        "model" => "model.esm",
+        "operators" => Dict("dyn" => Dict("select" => Dict("variables" => ["Box.$x" for x in "srzcqvw"]))),
+        "step" => Dict("dt" => 0.1),
+        "schedule" => Dict{String, Any}(
+            "id" => "trials",
+            "subcycle" => Dict("leaf" => "dyn", "alg" => "ROS2", "dt" => "step", "linsolve" => "dense_lu"),
+            "limits" => [Dict("max" => 0.05)],
+            "tolerance" => Dict{String, Any}("reltol" => 1.0e-6, "abstol" => 1.0e-8, "hold" => flags, "locate" => flags),
+        ),
+    )
+    for reuse in (nothing, "trial")
+        reuse === nothing || (rc["schedule"]["tolerance"]["reuse_jacobian"] = reuse)
+        before = TT.locate_stats()[1]
+        run, pp, _ = _tt_run(rc, JSON.parsefile(joinpath(REPO, "tests", "conformance", "toys", "regime_threshold_start.esm")))
+        # Only q's return to its threshold is located.
+        @test TT.locate_stats()[1] - before == 1
+        for (name, exact) in ("s" => 0.2, "r" => 0.1, "z" => 0.0, "c" => 0.1, "w" => 0.04)
+            @test abs(only(_tt_values(run, pp, "Box.$name")) - exact) < 1.0e-8
+        end
+    end
+end

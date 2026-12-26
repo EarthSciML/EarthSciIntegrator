@@ -1,0 +1,36 @@
+{
+  "esm": "2.4.0",
+  "metadata": {
+    "name": "regime_threshold_start",
+    "description": "Three flags whose quantities start exactly on their threshold 0: s leaves it at once, z stays on it, and q leaves it and is back on it at t = 0.04."
+  },
+  "solver": {"time_span": {"start": 0, "end": 0.1}},
+  "models": {
+    "Box": {
+      "variables": {
+        "s": {"type": "unknown", "default": 0},
+        "r": {"type": "unknown", "default": 0},
+        "z": {"type": "unknown", "default": 0},
+        "c": {"type": "unknown", "default": 0},
+        "q": {"type": "unknown", "default": 0},
+        "w": {"type": "unknown", "default": 0},
+        "v": {"type": "unknown", "default": 0.01},
+        "on": {"type": "unknown"},
+        "along": {"type": "unknown"},
+        "back": {"type": "unknown"}
+      },
+      "equations": [
+        {"lhs": "on", "rhs": {"op": "ifelse", "args": [{"op": ">", "args": ["s", 0]}, 1, 0]}},
+        {"lhs": "along", "rhs": {"op": "ifelse", "args": [{"op": ">", "args": ["z", 0]}, 1, 0]}},
+        {"lhs": "back", "rhs": {"op": "ifelse", "args": [{"op": ">", "args": ["q", 0]}, 1, 0]}},
+        {"lhs": {"op": "D", "args": ["s"], "wrt": "t"}, "rhs": {"op": "+", "args": [1, "on"]}},
+        {"lhs": {"op": "D", "args": ["r"], "wrt": "t"}, "rhs": "on"},
+        {"lhs": {"op": "D", "args": ["z"], "wrt": "t"}, "rhs": "along"},
+        {"lhs": {"op": "D", "args": ["c"], "wrt": "t"}, "rhs": {"op": "-", "args": [1, "along"]}},
+        {"lhs": {"op": "D", "args": ["q"], "wrt": "t"}, "rhs": "v"},
+        {"lhs": {"op": "D", "args": ["v"], "wrt": "t"}, "rhs": -0.5},
+        {"lhs": {"op": "D", "args": ["w"], "wrt": "t"}, "rhs": "back"}
+      ]
+    }
+  }
+}
