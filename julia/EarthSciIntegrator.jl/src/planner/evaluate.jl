@@ -298,6 +298,35 @@ function ic_read_names(flat::EarthSciAST.FlattenedSystem)
     return seen
 end
 
+"""
+    reads_from(flat, roots) -> Set{String}
+
+The names the expressions `roots` read, directly or through the equations
+that define them (observeds, and fields a derived document declares as
+unknowns), transitively: [`any_ic_read`](@ref)'s walk from `roots`.
+"""
+function reads_from(flat::EarthSciAST.FlattenedSystem, roots::Vector{ASTExpr})
+    defs = Dict{String, Vector{ASTExpr}}()
+    for eq in flat.equations
+        n = defined_name(eq.lhs)
+        n === nothing || push!(get!(defs, n, ASTExpr[]), eq.rhs)
+    end
+    seen = Set{String}()
+    stack = String[]
+    for e in roots
+        append!(stack, EarthSciAST.free_variables(e))
+    end
+    while !isempty(stack)
+        n = pop!(stack)
+        n in seen && continue
+        push!(seen, n)
+        for r in get(defs, n, ASTExpr[])
+            append!(stack, EarthSciAST.free_variables(r))
+        end
+    end
+    return seen
+end
+
 function any_ic_read(predicate, flat::EarthSciAST.FlattenedSystem, seen = nothing)
     isempty(flat.field_ics) && return false
     seen === nothing && (seen = Set{String}())

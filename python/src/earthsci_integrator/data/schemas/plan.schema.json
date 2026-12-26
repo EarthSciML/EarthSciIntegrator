@@ -6,6 +6,16 @@
   "type": "object",
   "required": ["esm_integrator", "inputs", "time", "operators", "schedule", "step", "derived"],
   "additionalProperties": false,
+  "allOf": [
+    {
+      "if": {"required": ["esm_integrator"], "properties": {"esm_integrator": {"const": "0.1.0"}}},
+      "then": {"not": {"required": ["lifts"]}}
+    },
+    {
+      "if": {"required": ["esm_integrator"], "properties": {"esm_integrator": {"const": "0.2.0"}}},
+      "then": {"required": ["lifts"]}
+    }
+  ],
   "properties": {
     "esm_integrator": {"$ref": "run-config.schema.json#/$defs/semver"},
     "inputs": {
@@ -110,6 +120,38 @@
       "$ref": "run-config.schema.json#/$defs/backend"
     },
     "checkpoint_schedule": {"$ref": "#/$defs/checkpointSchedule"},
+    "initial_condition": {
+      "description": "The initial condition's products (spec/plan.md §6.15, D287): present when an ic equation reads a parameter, field or data-fed parameter of adjoint.wrt. vjp is the io of derived/initial-condition.vjp.esm (the parameters and fields it reads), vjp_forcing of derived/initial-condition.vjp_forcing.esm (the data-fed parameters it reads).",
+      "type": "object",
+      "minProperties": 1,
+      "additionalProperties": false,
+      "properties": {
+        "vjp": {"$ref": "#/$defs/productIo"},
+        "vjp_forcing": {"$ref": "#/$defs/productIo"}
+      }
+    },
+    "gradient_output": {
+      "description": "Where the forcing gradients are written (spec/plan.md §7.6, spec/run-config.md §7.2, D286). Present exactly when the run config has adjoint.output.",
+      "type": "object",
+      "required": ["path", "stores", "time_units"],
+      "additionalProperties": false,
+      "properties": {
+        "path": {"type": "string"},
+        "time_units": {"type": "string"},
+        "stores": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "required": ["path", "parameters"],
+            "additionalProperties": false,
+            "properties": {
+              "path": {"type": "string"},
+              "parameters": {"type": "array", "minItems": 1, "items": {"$ref": "run-config.schema.json#/$defs/qualifiedName"}}
+            }
+          }
+        }
+      }
+    },
     "kept": {
       "description": "The kept observeds (spec/plan.md §6.12, D250), in code-point order: the derived/kept.esm document evaluates them, and every derived document that declares one as a parameter fed from the data source esm_integrator_kept reads its value from there. Absent when nothing is kept.",
       "type": "array",
@@ -141,6 +183,49 @@
         }
       }
     },
+    "lifts": {
+      "description": "The recorded lift (spec/plan.md §7.8): present exactly when the run config has lifts \"recorded\", and then the plan is 0.2.0. Everything else in the plan is one cell's.",
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 1,
+      "items": {
+        "type": "object",
+        "required": ["axes", "components"],
+        "additionalProperties": false,
+        "properties": {
+          "axes": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "object",
+              "required": ["index_set", "size"],
+              "additionalProperties": false,
+              "properties": {"index_set": {"type": "string", "minLength": 1}, "size": {"type": "integer", "minimum": 1}}
+            }
+          },
+          "components": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"type": "string", "minLength": 1}},
+          "inputs": {
+            "type": "object",
+            "required": ["document", "evaluated", "parameters"],
+            "additionalProperties": false,
+            "properties": {
+              "document": {"type": "string", "pattern": "^derived/[A-Za-z0-9_.-]+\\.esm$"},
+              "evaluated": {"enum": ["start"]},
+              "parameters": {
+                "type": "object",
+                "minProperties": 1,
+                "additionalProperties": {
+                  "type": "object",
+                  "required": ["per_cell", "value"],
+                  "additionalProperties": false,
+                  "properties": {"per_cell": {"type": "boolean"}, "value": {"type": "string", "pattern": "^FrozenEval\\.frozen_[1-9][0-9]*$"}}
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "derived": {
       "description": "Every derived document the plan refers to, by path relative to plan.json.",
       "type": "object",
@@ -149,8 +234,8 @@
         "type": "object",
         "required": ["kind", "sha256"],
         "additionalProperties": false,
-        "description": "Every document but the state document (spec/plan.md §6.11, D226) and the kept document (§6.12, D250), which belong to no operator, names its operator.",
-        "if": {"properties": {"kind": {"enum": ["state", "kept", "handed"]}}},
+        "description": "Every document but the state document (spec/plan.md §6.11, D226), the kept and handed documents (§6.12, §6.14), the initial-condition documents (§6.15, D287) and a lift’s inputs document (§7.8), which belong to no operator, names its operator.",
+        "if": {"properties": {"kind": {"enum": ["state", "kept", "handed", "initial", "initial_vjp", "initial_vjp_forcing", "lift_inputs"]}}},
         "then": {"not": {"required": ["operator"]}},
         "else": {"required": ["operator"]},
         "properties": {
@@ -258,7 +343,21 @@
       "additionalProperties": false,
       "properties": {
         "lam": {"type": "object", "additionalProperties": {"type": "string"}},
-        "vjp": {"type": "object", "additionalProperties": {"type": "string"}}
+        "vjp": {"type": "object", "additionalProperties": {"type": "string"}},
+        "boxes": {"$ref": "#/$defs/forcingBoxes"}
+      }
+    },
+    "forcingBoxes": {
+      "description": "A forcing product's boxes (spec/plan.md §6.6, D286): per output's data-fed parameter, the 0-based offset and the extent, along each dimension of its declared shape (record axis included), of the box its output is written over. Present exactly on a forcing product's entry (vjp_forcing, hess_forcing, ft_vjp_forcing, and the initial condition's vjp_forcing).",
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "required": ["offset", "shape"],
+        "additionalProperties": false,
+        "properties": {
+          "offset": {"type": "array", "items": {"type": "integer", "minimum": 0}},
+          "shape": {"type": "array", "items": {"type": "integer", "minimum": 1}}
+        }
       }
     },
     "hvpIo": {
@@ -268,13 +367,14 @@
       "properties": {
         "mu": {"type": "array", "items": {"type": "object", "additionalProperties": {"type": "string"}}},
         "w": {"type": "array", "items": {"type": "object", "additionalProperties": {"type": "string"}}},
-        "hvp": {"type": "object", "additionalProperties": {"type": "string"}}
+        "hvp": {"type": "object", "additionalProperties": {"type": "string"}},
+        "boxes": {"$ref": "#/$defs/forcingBoxes"}
       }
     },
     "derivedKind": {
       "enum": [
         "rhs", "jacobian", "split_jacobian", "time_derivative", "frozen_jacobian", "vjp", "second_order", "param_jacobian", "forcing_jacobian",
-        "residual", "frozen_residual", "frozen_vjp", "hess_u", "hess_p", "ft_vjp_u", "ft_vjp_p", "map", "limit", "condition", "held", "lagged", "averaged", "step_start", "switching", "state", "kept", "invariant", "handed"
+        "residual", "frozen_residual", "frozen_vjp", "hess_u", "hess_p", "ft_vjp_u", "ft_vjp_p", "vjp_forcing", "hess_forcing", "ft_vjp_forcing", "map", "limit", "condition", "held", "lagged", "averaged", "step_start", "switching", "state", "kept", "invariant", "handed", "initial", "initial_vjp", "initial_vjp_forcing", "lift_inputs"
       ]
     },
     "mapOperatorPlan": {
@@ -393,6 +493,9 @@
         "hess_p": {"$ref": "#/$defs/hvpIo", "description": "The inputs and outputs of the operator's hess_p document (spec/plan.md §6.6, M4): a Rosenbrock leaf advances it and the run config's adjoint.wrt names a parameter."},
         "ft_vjp_u": {"$ref": "#/$defs/hvpIo", "description": "The inputs and outputs of the operator's ft_vjp_u document (spec/plan.md §6.6, M4): it has a time-derivative document and the run config has adjoint."},
         "ft_vjp_p": {"$ref": "#/$defs/hvpIo", "description": "The inputs and outputs of the operator's ft_vjp_p document (spec/plan.md §6.6, M4): it has a time-derivative document and the run config's adjoint.wrt names a parameter."},
+        "vjp_forcing": {"$ref": "#/$defs/productIo", "description": "The inputs and outputs of the operator's vjp_forcing document (spec/plan.md §6.6, D286): a forcing: entry of adjoint.wrt matches a data-fed parameter it reads."},
+        "hess_forcing": {"$ref": "#/$defs/hvpIo", "description": "The inputs and outputs of the operator's hess_forcing document (spec/plan.md §6.6, D286): as vjp_forcing, and a Rosenbrock leaf advances it."},
+        "ft_vjp_forcing": {"$ref": "#/$defs/hvpIo", "description": "The inputs and outputs of the operator's ft_vjp_forcing document (spec/plan.md §6.6, D286): as hess_forcing, and it has a time-derivative document."},
         "frozen_vjp": {"$ref": "#/$defs/productIo", "description": "The inputs and outputs of the operator's frozen_vjp document (spec/plan.md §6.6, D127). Present only when a bound references a state-free observed and the run config has adjoint."},
         "frozen_bands": {
           "description": "The frozen Jacobian document's band list (spec/plan.md §6.5, D124), as structure.bands is written.",

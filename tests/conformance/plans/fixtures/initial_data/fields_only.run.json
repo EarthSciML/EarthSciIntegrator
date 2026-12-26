@@ -1,0 +1,20 @@
+{
+  "esm_integrator": "0.1.0",
+  "description": "The empty sequence with an adjoint with respect to the field only.",
+  "model": "model.esm",
+  "schedule": {
+    "sequence": []
+  },
+  "step": {
+    "dt": 3600
+  },
+  "adjoint": {
+    "functional": {
+      "sum": "Store.u",
+      "over": "final"
+    },
+    "wrt": [
+      "fields:Store.g"
+    ]
+  }
+}

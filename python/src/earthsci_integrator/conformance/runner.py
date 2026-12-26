@@ -11,7 +11,8 @@ from pathlib import Path
 import numpy as np
 from jsonschema import Draft202012Validator
 
-from ..adjoint import gradient
+from ..adjoint import Gradient, gradient
+from ..adjoint.objective import adjoint_of, differentiated
 from ..errors import ConfigError, IntegratorError, RunError, UnsupportedError
 from ..host.driver import run
 from ..host.results import ForwardRun, write_result
@@ -60,29 +61,35 @@ def run_case(case: Case, out: str | PathLike[str], plans: Plans | None = None) -
     if tape is None:
         raise RunError("the run kept no tape")
     result_path.parent.mkdir(parents=True, exist_ok=True)
-    derivative = None if made is None else (made.functional, {"u0": made.u0, "p": made.p})
+    columns: np.ndarray | slice = slice(None)
     if case.layout is not None:
         columns = np.concatenate([spec.problem.layout.positions(name) for name in case.layout])
         result = replace(result, states=result.states[:, columns])
-        if made is not None:
-            u0 = None if made.u0 is None else made.u0[columns]
-            derivative = made.functional, {"u0": u0, "p": _in_order(made.p, spec, case)}
+    derivative = None
+    if made is not None:
+        u0 = None if made.u0 is None else made.u0[columns]
+        derivative = made.functional, {"u0": u0, "p": _matched(made, spec, case)}
     write_result(result, case.id, result_path, derivative=derivative)
     write_tape(tape, tape_path)
     return result
 
 
-def _in_order(by_parameters: np.ndarray | None, spec: RunSpec, case: Case) -> np.ndarray | None:
-    """Return a derivative by the parameters of a plan in the order of the case's.
+def _matched(made: Gradient, spec: RunSpec, case: Case) -> np.ndarray | None:
+    """Return the derivatives by the parameters that `adjoint.wrt` matches, and no others.
 
-    Those that a hand-written problem has not are left out.
+    Those of a plan are in the order of the case's parameters, without those that a
+    hand-written problem has not.
     """
-    if by_parameters is None or case.parameters is None:
-        return by_parameters
-    names = [name.rpartition(".")[2] for name in spec.problem.param_names]
-    if any(names.count(name) != 1 for name in case.parameters):
-        raise ConfigError(f"the plan of case {case.id!r} has the parameters {names}")
-    return by_parameters[[names.index(name) for name in case.parameters]]
+    if made.p is None:
+        return None
+    _, matched = differentiated(adjoint_of(spec), spec.problem)
+    order = list(range(made.p.size))
+    if case.parameters is not None:
+        names = [name.rpartition(".")[2] for name in spec.problem.param_names]
+        if any(names.count(name) != 1 for name in case.parameters):
+            raise ConfigError(f"the plan of case {case.id!r} has the parameters {names}")
+        order = [names.index(name) for name in case.parameters]
+    return made.p[[i for i in order if matched[i]]]
 
 
 def run_cases(cases: Sequence[Case], out: Path, plans: Plans | None = None) -> int:

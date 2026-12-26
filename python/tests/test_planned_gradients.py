@@ -16,6 +16,7 @@ from differentiated_plans import (
     ALL,
     CONFORMANCE,
     CONTROL,
+    FIXTURES,
     GLOBAL,
     STRUCTURED,
     Pair,
@@ -32,6 +33,7 @@ from earthsci_integrator.conformance.adjoint_checks import (
 )
 from earthsci_integrator.host.replay import clock_of_run
 from earthsci_integrator.operators.documents import BoundDocument
+from earthsci_integrator.problem import DataOptions
 from plain_adjoint import differs
 from planner import needs_compiler, needs_planner
 
@@ -314,27 +316,27 @@ def test_a_plan_made_without_an_adjoint(alg, tmp_path):
         gradient(load_plan(directory, adjoint=adjoint("Oscillator.y")))
 
 
-def test_a_rosenbrock_leaf_needs_the_second_products(tmp_path):
-    node = one_leaf("Rodas4", chosen=False)
+LINEARIZED = {**one_leaf("BackwardEuler", chosen=False), "implicit_solve": "linearized"}
+
+
+@pytest.mark.parametrize(
+    "node", [one_leaf("Rodas4", chosen=False), LINEARIZED], ids=["Rodas4", "linearized"]
+)
+def test_steps_that_need_the_second_products(node, tmp_path):
     directory = oscillator_plan(tmp_path, None, node, adjoint=None)
     with pytest.raises(UnsupportedError, match="operator 'oscillator', which has no hess_u"):
         gradient(load_plan(directory, adjoint=adjoint("Oscillator.y", wrt=["u0"])))
 
 
-def test_a_linearized_step_needs_the_second_products(tmp_path):
-    """The planner derives them for Rosenbrock methods alone. A linear operator needs none of the
-    state, so it has a gradient by the state."""
-    node = {**one_leaf("BackwardEuler", chosen=False), "implicit_solve": "linearized"}
-    directory = oscillator_plan(tmp_path / "nonlinear", adjoint("Oscillator.y"), node)
-    with pytest.raises(UnsupportedError, match="operator 'oscillator', which has no hess_u"):
-        gradient(load_plan(directory, adjoint=adjoint("Oscillator.y")))
-    node = {**node, "leaf": "decay"}
-    config = toy_config("forced_decay", node, adjoint("Decay.u"), end=0.5, step={"dt": 0.25})
-    directory = make_plan(tmp_path / "linear", config)
-    with pytest.raises(UnsupportedError, match="operator 'decay', which has no hess_p"):
-        gradient(load_plan(directory, adjoint=adjoint("Decay.u")))
-    spec = load_plan(directory, adjoint=adjoint("Decay.u", wrt=["u0"])).spec
-    assert_right(spec, gradient(spec))
+def test_linearized_implicit_steps(tmp_path):
+    """The planner derives the second products for them too, as spec/plan.md §6.6 says."""
+    wanted = adjoint("Oscillator.y")
+    plan = load_plan(oscillator_plan(tmp_path / "nonlinear", wanted, LINEARIZED), adjoint=wanted)
+    assert_right(plan.spec, gradient(plan))
+    wanted, node = adjoint("Decay.u"), {**LINEARIZED, "leaf": "decay"}
+    config = toy_config("forced_decay", node, wanted, end=0.5, step={"dt": 0.25})
+    plan = load_plan(make_plan(tmp_path / "linear", config), adjoint=wanted)
+    assert_right(plan.spec, gradient(plan))
 
 
 def test_a_parameter_that_the_plan_was_not_made_for(tmp_path):
@@ -344,13 +346,33 @@ def test_a_parameter_that_the_plan_was_not_made_for(tmp_path):
     )
     directory = make_plan(tmp_path, config)
     made = gradient(load_plan(directory, adjoint=wanted))
-    assert np.count_nonzero(made.p) == 1 and made.u0 is None
+    assert np.isfinite(made.p).sum() == 1 and made.u0 is None
     message = (
         "'root.0'.*operator 'transport': parameter 'Reaction.k2' is outside the plan's adjoint "
         "parameter axis"
     )
     with pytest.raises(ConfigError, match=message):
         gradient(load_plan(directory, adjoint=adjoint("Reaction.B", wrt=["params:Reaction.*"])))
+
+
+INITIAL = FIXTURES / "initial_condition"
+
+
+def test_a_parameter_that_the_initial_state_depends_on():
+    def loaded(*wrt):
+        wanted = adjoint("Decay.u", wrt=list(wrt))
+        data = DataOptions(model=INITIAL / "model.esm")
+        return load_plan(INITIAL / "auto.golden", data=data, adjoint=wanted)
+
+    plan = loaded("u0", "params:Decay.c")
+    assert plan.spec.problem.initial_parameters == {"Decay.c"}
+    with pytest.raises(UnsupportedError, match=r"'Decay\.c', which the initial state depends on"):
+        gradient(plan)
+    by_state = gradient(loaded("u0"))
+    assert by_state.p is None
+    # From a state that the caller gives, the parameter acts through the steps alone.
+    made = gradient(plan, u0=2 * plan.spec.problem.u0)
+    assert made.u0 is not None and np.isfinite(made.p).sum() == 1
 
 
 def with_schedule_of_checkpoints(directory, **schedule):

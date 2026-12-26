@@ -39,8 +39,8 @@ def differentiated(adjoint: Adjoint, problem: Problem) -> tuple[bool, np.ndarray
             )
         elif kind == "forcing":
             raise UnsupportedError(
-                f"the adjoint with respect to {entry!r}, for which a plan has no documents of "
-                "derivatives by data"
+                f"the adjoint with respect to {entry!r}, which are not derivatives that "
+                "this runtime computes"
             )
         else:
             glob = "*" if pattern == "numeric" else pattern

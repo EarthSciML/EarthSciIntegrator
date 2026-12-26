@@ -135,7 +135,7 @@ Paths are relative to `rust/` in the EarthSciIntegrator repository unless they n
 | Piece | Where | What it does | Verdict |
 |---|---|---|---|
 | Grouped subcycle | schedule.rs:108–136 (`GroupRun`), :765–797, :1398–1411 (a child per group), :4320–4339 (`run_group`) | One child (leaves, solves, maps) and one controller per group, inside a `CellScope` of the group's cells | Extend: run groups as lanes (§7) |
-| Group controllers | schedule.rs:3693 (`group_limited`), :3729 (`group_doubling`), :4146 (`locate_regime`) | Rule mode (`limits`) and step doubling (`tolerance`), with holds, location and D215/D223/D228 rules; `group_doubling` copies the whole model state per trial (:3794) | Reuse unchanged on each lane (stage 1); extend to copy only the group's DOFs |
+| Group controllers | schedule.rs:3693 (`group_limited`), :3729 (`group_doubling`), :4146 (`locate_regime`) | Rule mode (`limits`) and step doubling (`tolerance`), with holds, location and D215/D223/D303 rules; `group_doubling` copies the whole model state per trial (:3794) | Reuse unchanged on each lane (stage 1); extend to copy only the group's DOFs |
 | Groups on threads | schedule.rs:4352–4480 (`groups_parallel`), dispatch :5085–5124 | D208: each group on a thread with its own model copy, merged in group order; costliest first (D216) | Reuse; batches become the unit handed to threads (§12) |
 | Thread count | schedule.rs:5881–5893 (`set_threads`) | Sets group threads and scoped-leaf executors | Reuse |
 
@@ -294,7 +294,7 @@ Located regimes in grouped subcycles (`tolerance.locate`, D212, D214) are per gr
 
 - D215: a trial or iterate has crossed when the regime at its midpoint or its end differs from the start; the event trial runs the second half alone and is accepted without the error test; a step-doubling check at the unswitched end runs before advancing.
 - D223: a failed pre-switch check whose single substep crosses runs four quarters over the same prefix in the starting regime.
-- D228: after a jump of every monitor the next trial takes the regime one location tolerance past the switched end.
+- D303: one run past the switched end, by a fixed share of the crossing trial, gives the event trial's end and the next trial's regime (it replaces D228's run at a jump).
 
 These are control flow in the lane's code, so tier A needs nothing new. In tier B they are phases of the lane state machine; the quarters of D223 and the locator iterates are the rare phases served by sub-batches (§7.5). The per-lane mask of located elements (schedule.rs:3755, :3979) is per lane already.
 
