@@ -907,7 +907,6 @@ impl<T: Scalar> Host<T> {
             }
         }
         check_fixed_parameters(&spec.problem, &start.1)?;
-        spec.check_initial_state(&start.0)?;
         Ok(Host {
             spec,
             start,
@@ -1033,15 +1032,10 @@ impl<T: Scalar> LiftedSpec<T> {
             output,
         };
         for (c, cell) in out.cells.iter().enumerate() {
-            let (u, p) = cell.start();
-            out.check(&u, &p).map_err(|e| out.at_cell(c, e))?;
+            let p = cell.set.as_ref().map_or(&cell.plan.1, |(_, p)| p);
+            check_fixed_parameters(&out.spec.problem, p).map_err(|e| out.at_cell(c, e))?;
         }
         Ok(out)
-    }
-
-    fn check(&self, u: &[T], p: &[f64]) -> Result<(), Error> {
-        check_fixed_parameters(&self.spec.problem, p)?;
-        self.spec.check_initial_state(u)
     }
 
     /// [`set`](Self::set) for every cell, from an array with one object of
@@ -1413,9 +1407,16 @@ impl<T: Scalar> LiftedSpec<T> {
             save(t, c, u).map_err(|m| self.at_cell(c, failed(m)))
         };
         for (c, cell) in now.iter().enumerate() {
+            spec.check_initial_state(&cell.u)
+                .map_err(|e| self.at_cell(c, e))?;
+        }
+        if let Some(host) = &self.host {
+            host.spec.check_initial_state(&host.start.0)?;
+        }
+        for (c, cell) in now.iter().enumerate() {
             save(t0, c, &cell.u)?;
         }
-        let wanted = |t: f64| self.times.iter().any(|x| x.to_bits() == t.to_bits());
+        let wanted = |t: f64| self.times.binary_search_by(|x| x.total_cmp(&t)).is_ok();
         let set = |k: usize,
                    t: f64,
                    first: usize,
