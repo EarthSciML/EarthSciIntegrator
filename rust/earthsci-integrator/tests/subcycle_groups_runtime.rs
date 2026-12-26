@@ -860,9 +860,43 @@ fn groups_as_lanes_match_groups_alone() {
     );
 }
 
+/// Held by a test that turns the process-wide profile on.
+static PROFILE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// The counts of the solves inside the subcycle `group` that a run of `spec`
+/// on one thread adds to the profile, by path and field.
+fn solve_counts(spec: &RunSpec<f64>, group: &str) -> std::collections::BTreeMap<String, u64> {
+    let _profile = PROFILE.lock().unwrap_or_else(|e| e.into_inner());
+    let counts = || {
+        let mut all = std::collections::BTreeMap::new();
+        for row in profile::report()["solves"].as_array().unwrap() {
+            let path = row["path"].as_str().unwrap();
+            if path.split('/').any(|id| id == group) {
+                for (field, v) in row.as_object().unwrap() {
+                    if let Some(v) = v.as_u64() {
+                        *all.entry(format!("{path} {field}")).or_insert(0) += v;
+                    }
+                }
+            }
+        }
+        all
+    };
+    spec.set_threads(1);
+    let enabled = profile::enabled();
+    profile::set_enabled(true);
+    let before = counts();
+    let run = spec.forward_with_history(&spec.u0(), &spec.problem.p);
+    let after = counts();
+    profile::set_enabled(enabled);
+    run.unwrap_or_else(|e| panic!("{group}: {e}"));
+    after
+        .into_iter()
+        .map(|(k, v)| (k.clone(), v - before.get(&k).unwrap_or(&0)))
+        .collect()
+}
+
 /// Reuse the loaded plan while varying its run-time executor settings.
 fn check_lockstep_variants(spec: &RunSpec<f64>, alone: &ForwardRun<f64>, case: &str, group: &str) {
-    static PROFILE: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let u0 = spec.u0();
     let path = format!("{}/{group}", spec.schedule.root.id());
     // Each fixture has a distinct group id, so concurrent runs of other
@@ -1693,8 +1727,16 @@ fn lockstep_nodes_match_groups_alone() {
         let n = earthsci_integrator::lanes::NODE_LANES_SERVED.load(Relaxed) - case_served;
         eprintln!("{case}: {n} evaluations served by node rounds");
         assert!(n > 0, "{case}: no node round served an evaluation");
+        spec.set_node_rounds(NodeRounds::Off);
+        let own = solve_counts(&spec, &group);
+        assert!(own.values().any(|&n| n > 0), "{case}: no solve counted");
         for rounds in [NodeRounds::Direct, NodeRounds::DirectMasked] {
             spec.set_node_rounds(rounds);
+            spec.set_lanes(64);
+            spec.set_min_lockstep_lanes(2);
+            let mut counts = solve_counts(&spec, &group);
+            counts.retain(|k, _| !k.ends_with(" kernel_solves"));
+            assert_eq!(own, counts, "{case}, {rounds:?}: the solves' counts");
             let before = direct_served();
             check_lockstep_variants(&spec, &alone, &format!("{case}, {rounds:?}"), &group);
             assert!(

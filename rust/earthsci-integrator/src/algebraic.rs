@@ -3085,7 +3085,10 @@ fn attempt<T: Scalar>(
     ev: &mut Evals,
 ) -> Result<(Vec<f64>, bool, usize), Error> {
     let fail = |e: String| Error::Run(format!("solve: the frozen documents: {e}"));
-    crate::profile::solve_count(crate::profile::Counter::Attempts, 1);
+    // An attempt that goes on with its passes made was counted at its start.
+    if ev.stage.made.is_none() {
+        crate::profile::solve_count(crate::profile::Counter::Attempts, 1);
+    }
     if m.kind == MethodKind::Relax {
         return relax_attempt(r, fz, bl, z0, p, m, l, h, last_pass, ev);
     }
