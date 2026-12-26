@@ -7982,6 +7982,7 @@ pub(crate) struct PlannedFrozen {
     tolf: Vec<usize>,
     /// Each frozen-layout DOF's model DOF, `usize::MAX` for a frozen state.
     fromf: Arc<[usize]>,
+    read_slots_by_dof: ReadSlotsByDof,
     /// Per frozen observed: its frozen state's DOFs in the frozen layout,
     /// and its slots in the frozen residual document's output.
     fdofs: Vec<Vec<usize>>,
@@ -8334,6 +8335,7 @@ impl PlannedFrozen {
             scratch: Mutex::new(Vec::new()),
             cell_elements: Mutex::new(Vec::new()),
             element_cells: Mutex::new(Vec::new()),
+            read_slots_by_dof: Default::default(),
             wide: Default::default(),
         })
     }
@@ -8739,6 +8741,9 @@ impl DocCells {
     }
 }
 
+/// The combined residual program's input slots by model DOF, shared by all groups.
+type ReadSlotsByDof = Arc<std::sync::OnceLock<HashMap<usize, Vec<usize>>>>;
+
 /// A `relax` node's residual and frozen observeds at cells (D190): the
 /// residual operator's right-hand-side document and the frozen residual
 /// document, each a cell program over the node's cell sets.
@@ -8761,6 +8766,7 @@ struct PlannedRelaxCells {
     frozen_at: Vec<Vec<(usize, usize, usize)>>,
     /// The frozen-to-model DOF map, shared with the other groups (D255).
     fromf: Arc<[usize]>,
+    read_slots_by_dof: ReadSlotsByDof,
     /// The unknowns' DOFs, and where each cell's column of the combined
     /// document's lane programs holds what the solve sets and reads, found
     /// on first use; `None` inside when a column lacks some of it.
@@ -8972,6 +8978,7 @@ impl PlannedRelaxCells {
             unknowns_at,
             frozen_at,
             fromf: Arc::clone(&fz.fromf),
+            read_slots_by_dof: Arc::clone(&fz.read_slots_by_dof),
             dofs: dofs.to_vec(),
             columns: std::sync::OnceLock::new(),
         }))
@@ -9108,15 +9115,17 @@ impl PlannedRelaxCells {
         lanes: &crate::lanes::CellLanes,
         offsets: &[usize],
     ) -> Option<Vec<crate::algebraic::ColumnSlots>> {
-        let unknown: HashMap<usize, usize> =
-            self.dofs.iter().enumerate().map(|(i, &d)| (d, i)).collect();
-        // The program's state slots an unknown is read from.
-        let mut read_at: Vec<Vec<usize>> = vec![Vec::new(); self.dofs.len()];
-        for (j, slot) in doc.doc.prog.read_slots() {
-            if let Some(&i) = self.fromf.get(j).and_then(|d| unknown.get(d)) {
-                read_at[i].push(slot);
+        let read_at = self.read_slots_by_dof.get_or_init(|| {
+            let mut slots = HashMap::<usize, Vec<usize>>::new();
+            for (j, slot) in doc.doc.prog.read_slots() {
+                if let Some(&d) = self.fromf.get(j) {
+                    if d != usize::MAX {
+                        slots.entry(d).or_default().push(slot);
+                    }
+                }
             }
-        }
+            slots
+        });
         self.cells
             .chunks_exact(self.d)
             .enumerate()
@@ -9124,7 +9133,7 @@ impl PlannedRelaxCells {
                 let (inputs, outputs) = lanes.positions(cell);
                 let mut s = crate::algebraic::ColumnSlots::default();
                 for &i in &self.unknowns_at[c] {
-                    for slot in &read_at[i] {
+                    for slot in read_at.get(&self.dofs[i]).into_iter().flatten() {
                         s.unknowns.push((*inputs.get(slot)?, i));
                     }
                     s.residual.push((i, *outputs.get(&offsets[i])?));
@@ -10823,6 +10832,26 @@ mod tests {
         }
         // One program each for the residual, frozen observeds, and combined document.
         assert_eq!(RELAX_CELL_BUILDS.with(std::cell::Cell::get) - before, 3);
+
+        // Resuming the kernel's completed passes must not resolve slots again.
+        use crate::algebraic::RELAX_SLOT_BUILDS;
+        use crate::schedule::NodeRounds;
+        spec.set_threads(1);
+        spec.set_lanes(2);
+        spec.set_min_lockstep_lanes(2);
+        let builds = |mode| {
+            spec.set_node_rounds(mode);
+            RELAX_SLOT_BUILDS.set(0);
+            spec.forward_with_history(&spec.u0(), &spec.problem.p)
+                .unwrap();
+            RELAX_SLOT_BUILDS.get()
+        };
+        let alone = builds(NodeRounds::Off);
+        assert!(alone > 0);
+        use std::sync::atomic::Ordering::Relaxed;
+        let before = crate::lanes::RELAX_KERNEL_SOLVES.load(Relaxed);
+        assert_eq!(builds(NodeRounds::Direct), alone);
+        assert!(crate::lanes::RELAX_KERNEL_SOLVES.load(Relaxed) > before);
     }
 
     #[test]
@@ -10899,6 +10928,27 @@ mod tests {
         )
         .unwrap();
 
+        // Cold cache, singleton batches. Doubling the groups must not
+        // expand the full document's read blocks a second time.
+        let store = crate::handed::Store::default();
+        wide::SOURCE_VISITS.set(0);
+        for group in 0..4 {
+            let point = wide::WidePoint {
+                group,
+                cell: &[group as i32 + 1],
+                p: &[],
+                t: 0.0,
+                store: &store,
+            };
+            frozen
+                .evaluate_wide(&["cell".into()], &[0.0; 4], &[point], None)
+                .unwrap();
+            assert_eq!(
+                wide::SOURCE_VISITS.get(),
+                frozen.resid.prog.read_slots().count()
+            );
+        }
+
         for dofs in [[0, 1], [2, 3]] {
             let group = PlannedRelaxCells::new(
                 &op,
@@ -10911,6 +10961,15 @@ mod tests {
             .unwrap()
             .unwrap();
             assert!(Arc::ptr_eq(&group.fromf, &frozen.fromf));
+            assert!(Arc::ptr_eq(
+                &group.read_slots_by_dof,
+                &frozen.read_slots_by_dof
+            ));
+            let columns = group.columns(&[0.0; 4], &[], 0.0).unwrap().unwrap();
+            for (i, slots) in columns.slots.iter().enumerate() {
+                assert_eq!(slots.unknowns.len(), 1);
+                assert_eq!(slots.unknowns[0].1, i);
+            }
             assert!(group.gives_residual());
 
             let x = [2.0, 3.0, 5.0, 7.0];
