@@ -49,10 +49,11 @@ def replay(
     """Repeat a run with the steps its tape records in place of the controllers' choices.
 
     `u0` and `p` are those the recorded run was given. A `solve` node takes its
-    solution from the tape and solves nothing. On the same device the states are those of the
-    recorded run, bit for bit. No attempt is rejected, so `rejected` is 0 and
-    `rhs_calls` counts the accepted steps alone. A tape that does not fit the schedule raises
-    `ReplayMismatchError`, which names the record.
+    solution from the tape and solves nothing. A replay is another program than the run, so its
+    states are those of the run to the tolerance of spec/device.md §15, and bit for bit on the
+    CPU if `RunOptions.rounding` is `"reproducible"` for both. It attempts only the accepted
+    steps, so `rhs_calls` counts those alone, and `rejected` is the tape's. A tape that does
+    not fit the schedule raises `ReplayMismatchError`, which names the record.
     """
     spans = Spans(plan, tape)
     return spans.run(spans.start(u0, p))
@@ -62,8 +63,8 @@ class Spans:
     """Runs parts of a run again, each from a checkpoint.
 
     With the run's `tape` its steps are taken as recorded, and without it the controllers
-    choose them again from what the checkpoint holds of them. Either way the states are those
-    of the run, bit for bit. All spans use one compiled program.
+    choose them again from what the checkpoint holds of them, in the program of the run itself,
+    whose states they then give bit for bit. All spans use one compiled program.
     """
 
     def __init__(self, plan: LoadedPlan | RunSpec, tape: Tape | None = None) -> None:
@@ -101,7 +102,8 @@ class Spans:
         for now, then in zip(made, own, strict=True):
             if isinstance(now, MapRecord) and isinstance(then, MapRecord) and now.mask != then.mask:
                 raise _mismatch(then, "the map takes other decisions now")
-        return replace(result, tape=Tape(own))
+        rejected = sum(record.rejected for record in own if isinstance(record, LeafRecord))
+        return replace(result, tape=Tape(own), rejected=rejected)
 
 
 def clock_of_run(spec: RunSpec, tape: Tape | None) -> RunClock:
