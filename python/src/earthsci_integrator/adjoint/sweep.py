@@ -39,8 +39,8 @@ from ..program.records import Kept
 from ..program.segment import build_segment, compile_segment
 from ..program.status import ReturnCode
 from ..schedule import LeafNode, walk
-from .equations import Cotangents
-from .nodes import ReverseCarry, ReverseFunction, ReverseInputs, build_reverse
+from .equations import Cotangents, Unsolved
+from .nodes import LeafStep, ReverseCarry, ReverseFunction, ReverseInputs, build_reverse
 from .objective import adjoint_of
 from .steps import adjoint_method
 
@@ -241,18 +241,28 @@ class Sweep:
     def cotangents(self, u: np.ndarray) -> ReverseCarry:
         """Return what `take_back` is given, for the cotangent `u` of the model state."""
         zeros = jnp.zeros(self.context.problem.p.size)
-        own = Cotangents(jnp.asarray(u), zeros, no_document_fault(), jnp.bool_(False))
-        carry = ReverseCarry(own, initial_cursors(self.context))
+        own = Cotangents(jnp.asarray(u), zeros, no_document_fault(), jnp.int32(Unsolved.NONE))
+        nowhere = LeafStep(jnp.int32(-1), jnp.float64(0.0), jnp.float64(0.0))
+        carry = ReverseCarry(own, initial_cursors(self.context), nowhere)
         return _on_device(carry, self.context.options.device)
 
     def on_host(self, carry: ReverseCarry) -> Cotangents:
         """Return the cotangents of a carry, or raise `RunError` if they mean nothing."""
-        made = jax.device_get(carry.cotangents)
+        made, step = jax.device_get((carry.cotangents, carry.unsolved_in))
+        if made.unsolved != Unsolved.NONE:
+            node = list(self.context.node_numbers)[int(step.node)]
+            what = (
+                "has a singular matrix"
+                if made.unsolved == Unsolved.SINGULAR
+                else "was not solved to its tolerance"
+            )
+            raise RunError(
+                f"a transposed linear system of the adjoint {what} in schedule node {node!r}, in "
+                f"the step from t = {float(step.t)} of size {float(step.h)}"
+            )
         if (check := int(made.fault.check)) >= 0:
             document = self.context.problem.documents[int(made.fault.document)]
             raise RunError(f"check {check} of document {document!r} failed in the adjoint")
-        if made.singular:
-            raise RunError("a matrix of the adjoint's linear systems is singular")
         return made
 
     def _longest_span(self) -> int:

@@ -5,6 +5,8 @@ and a shift of its own, and the row of an unknown that is held is that of the id
 vector here has one element for each of the layout's positions, in their order.
 """
 
+from typing import cast
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -12,6 +14,7 @@ import numpy as np
 from ...operators.interface import (
     BlockDiagonalLayout,
     CellBlockLayout,
+    DecoupledLayout,
     DenseLayout,
     SparseBlockLayout,
 )
@@ -69,19 +72,30 @@ def without_columns(layout: BlockLayout, matrix: jax.Array, held: jax.Array) -> 
     return jnp.where(_by_column(layout, held) & ~by_row(layout, held), 0.0, matrix)
 
 
-def product(layout: BlockLayout, matrix: jax.Array, x: jax.Array) -> jax.Array:
+def product(layout: BlockLayout | DecoupledLayout, matrix: jax.Array, x: jax.Array) -> jax.Array:
     """Return the matrix times `x`."""
     return _product(layout, matrix, x, transposed=False)
 
 
-def product_transposed(layout: BlockLayout, matrix: jax.Array, x: jax.Array) -> jax.Array:
+def product_transposed(
+    layout: BlockLayout | DecoupledLayout, matrix: jax.Array, x: jax.Array
+) -> jax.Array:
     """Return the transposed matrix times `x`."""
     return _product(layout, matrix, x, transposed=True)
 
 
 def _product(
-    layout: BlockLayout, matrix: jax.Array, x: jax.Array, *, transposed: bool
+    layout: BlockLayout | DecoupledLayout, matrix: jax.Array, x: jax.Array, *, transposed: bool
 ) -> jax.Array:
+    if isinstance(layout, DecoupledLayout):
+        inner, diagonal, couplings = layout.parts(matrix)
+        coupled, decoupled = layout.coupled, layout.decoupled
+        own = _product(cast(BlockLayout, layout.inner), inner, x[coupled], transposed=transposed)
+        made = jnp.zeros_like(x).at[coupled].set(own).at[decoupled].set(diagonal * x[decoupled])
+        to, read = layout.rows, layout.columns
+        if transposed:
+            to, read = read, to
+        return made.at[to].add(couplings * x[read])
     if isinstance(layout, CellBlockLayout):
         made = _product(layout.blocks, matrix, x[layout.order], transposed=transposed)
         return jnp.zeros_like(made).at[layout.order].set(made)
@@ -106,3 +120,31 @@ def by_position(layout: BlockLayout, usable: jax.Array) -> jax.Array:
     if isinstance(layout, DenseLayout):
         return jnp.broadcast_to(usable, layout.positions.shape)
     return jnp.broadcast_to(usable, (layout.block_size, layout.cells)).ravel()
+
+
+def meets_transposed(
+    layout: BlockLayout | DecoupledLayout,
+    matrix: jax.Array,
+    x: jax.Array,
+    b: jax.Array,
+    limit: float,
+) -> jax.Array:
+    """Return for each block whether `x` solves the transposed system with the right-hand side
+    `b`, up to a residual of `limit` times `b`, both in the 2-norm of the block.
+
+    A decoupled state is in no block. It takes one division, and does not count.
+    """
+    if isinstance(layout, DecoupledLayout):
+        matrix, *_ = layout.parts(matrix)
+        x, b, layout = x[layout.coupled], b[layout.coupled], cast(BlockLayout, layout.inner)
+    rest = b - product_transposed(layout, matrix, x)
+    if isinstance(layout, CellBlockLayout):
+        rest, b, layout = rest[layout.order], b[layout.order], layout.blocks
+    if isinstance(layout, DenseLayout):
+        rest, b = rest[:, None], b[:, None]
+    else:
+        rest, b = (v.reshape(layout.block_size, layout.cells) for v in (rest, b))
+    size = jnp.max(jnp.abs(b), axis=0)
+    size = jnp.where(size == 0, 1.0, size)
+    # The comparison is false for a NaN.
+    return jnp.linalg.norm(rest / size, axis=0) <= limit * jnp.linalg.norm(b / size, axis=0)

@@ -20,8 +20,9 @@ from .explicit import RightHandSide
 MOST_ITERATIONS = 10
 _FIRST_INCREMENT = 1e-5
 """The norm of the first increment below which one iteration is enough."""
-_TOLERANCE = 0.01
-"""The bound on the estimated norm of the error that is left, called kappa."""
+KAPPA = 0.01
+"""The bound on the estimated norm of the error that is left. The transposed systems of an
+adjoint have it as a bound on the relative residual."""
 _LARGEST_RATE = 2.0
 _ROUNDING_LIMIT = 100.0 * float(jnp.finfo(jnp.float64).eps) ** 0.5
 """How close to 1 the rate must be for rounding alone to explain the increments."""
@@ -123,7 +124,7 @@ def newton_stage(
         stopped = at_limit | diverged
 
         remaining = rate / (1.0 - rate)
-        by_rate = (remaining >= 0.0) & (remaining * size < _TOLERANCE)
+        by_rate = (remaining >= 0.0) & (remaining * size < KAPPA)
         small = jnp.where(first, (size < _FIRST_INCREMENT) | (options.adaptive & by_rate), by_rate)
         failed_check = evaluation.fault.check >= 0
         converged = ~failed_check & jnp.where(stopped, at_limit & (size <= 1.0), small)
