@@ -24,17 +24,20 @@ from earthsci_integrator.kernels.linear import (
     Reordered,
     SinglePrecisionBlockLU,
 )
+from earthsci_integrator.operators.interface import BlockDiagonalLayout, ok
+from earthsci_integrator.problem import Problem, StateLayout
 from earthsci_integrator.program.forcing import ForcingEpochs
 from earthsci_integrator.program.linearization import build_linearization
 from earthsci_integrator.schedule import (
     Control,
+    ImexPartition,
     LinsolveSpec,
     PrecisionRoles,
     SequenceNode,
     walk,
 )
 from earthsci_integrator.tableau import tableau
-from hand_built import context_of
+from hand_built import Formula, context_of, leaf
 from plain_adjoint import differentiating, differs, with_products
 from plain_run import spec_of
 from planner import needs_compiler, needs_planner
@@ -167,6 +170,57 @@ def test_a_gradient_agrees_with_that_of_a_dense_run(name, linsolve, factors, alg
         pytest.skip("the method needs an exact matrix")
     made = gradient(differentiated(name, alg, linsolve, factors)).u0
     assert differs(made, dense_gradient(name, alg)) <= 100 * RTOL
+
+
+def test_a_gradient_with_states_that_only_an_explicit_operator_advances():
+    """The matrix has no block for them, and neither has the test of the residual."""
+    cells = 3
+    rates = np.linspace(1.0, 4.0, cells)
+
+    def reaction(u, p, t):
+        x, y = u.reshape(3, cells)[:2]
+        return jnp.concatenate([rates * (y - x) - x * y, x * y - y])
+
+    def growth(u, p, t):
+        x, _, z = u.reshape(3, cells)
+        return x * z
+
+    def jac(u, p, t, forcing):
+        x, y = u.reshape(3, cells)[:2]
+        rows = [[-rates - y, rates - x], [y, x - 1.0]]
+        return ok(jnp.array(rows))
+
+    implicit = Formula("reaction", np.arange(2 * cells), reaction)
+    implicit.layout = BlockDiagonalLayout(np.arange(2 * cells), cells=cells, block_size=2)
+    implicit.jac = jac
+    problem = Problem(
+        name="tracer",
+        layout=StateLayout.of({name: (cells,) for name in "xyz"}),
+        u0=np.linspace(0.5, 1.5, 3 * cells),
+        param_names=(),
+        p=np.zeros(0),
+        tspan=(0.0, 0.4),
+        operators={
+            "reaction": with_products(implicit),
+            "growth": with_products(Formula("growth", 2 * cells + np.arange(cells), growth)),
+        },
+    )
+    for operator in problem.operators.values():
+        operator.reads = np.arange(3 * cells)
+
+    def spec(linsolve, factors):
+        partition = ImexPartition(("growth",), ("reaction",))
+        options = {"alg": "IMEXEuler", "dt": 0.1, "linsolve": linsolve, "imex": partition}
+        node = leaf("root", "reaction", "growth", **options)
+        made = differentiating(spec_of(problem, node, (0.0, 0.4), 0.4), "z", wrt=("u0",))
+        roles = {"root": PrecisionRoles(factors=factors)}
+        return replace(made, config=replace(made.config, precision=roles))
+
+    refined = spec(LinsolveSpec(kind="block_lu", refine=2), "f32")
+    found = gradient(refined)
+    assert differs(found.u0, gradient(spec(DENSE, "f64")).u0) <= 1e-10
+    mismatch = dot_product_mismatch(refined, found)
+    assert max(mismatch.macro_step, mismatch.whole_run) <= 1e-12
 
 
 @pytest.mark.parametrize("alg", ["Rodas4", "TRBDF2"])
