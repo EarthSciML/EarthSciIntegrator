@@ -8,6 +8,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from ..kernels.explicit import first_failed
+from ..kernels.linearized import of_differential_rows
 from ..kernels.sums import add_up
 from ..operators.interface import no_document_fault
 from ..program.linearization import Linearization
@@ -101,7 +102,10 @@ class RosenbrockAdjoint:
             of_slope = [
                 *stages.scaled(b, i, 1.0, w),
                 *stages.weighted(by_state, i, 1.0, of_state),
-                *stages.weighted(by_coupling, i, lambda c: c / h, of_rhs),
+                *(
+                    of_differential_rows(self.linearization.algebraic, x)
+                    for x in stages.weighted(by_coupling, i, lambda c: c / h, of_rhs)
+                ),
                 *direct,
             ]
             mu = solve(add_up(of_slope))

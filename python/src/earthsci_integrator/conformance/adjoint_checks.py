@@ -104,7 +104,7 @@ def dot_product_mismatch(spec: RunSpec, gradient: Gradient) -> Mismatch:
 
 def _residual(f: RightHandSide, stage: Stage, z: jax.Array) -> jax.Array:
     """Return what the equation of a stage leaves at `z`."""
-    return z - stage.h * f(stage.known + stage.gamma * z, stage.t).value
+    return stage.of_differential(z) - stage.h * f(stage.known + stage.gamma * z, stage.t).value
 
 
 def _with_exact_tangent(f: RightHandSide, stage: Stage, z: jax.Array) -> jax.Array:

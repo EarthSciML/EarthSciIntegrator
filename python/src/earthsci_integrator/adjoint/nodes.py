@@ -16,11 +16,12 @@ from jax import lax
 from ..errors import UnsupportedError
 from ..kernels.explicit import first_failed
 from ..numerics import call_operator
-from ..operators.interface import AdjointMapOperator, no_document_fault
+from ..operators.interface import AdjointMapOperator, AdjointOperator, no_document_fault
 from ..program.bindings import as_index
 from ..program.carry import Interval, SegmentInputs, make_interval
 from ..program.composite import compiles_children_once, run_visits, strang_visits
 from ..program.context import BuildContext
+from ..program.linearization import BLOCK_SOLVERS, build_solve_linearization
 from ..program.records import Kept
 from ..program.step_start import held_observeds
 from ..program.switching import Switching
@@ -28,7 +29,9 @@ from ..schedule import (
     CoupledNode,
     EveryNode,
     LeafNode,
+    LinsolveSpec,
     MapNode,
+    ScaleParameter,
     ScheduleNode,
     SequenceNode,
     SolveNode,
@@ -38,10 +41,10 @@ from ..schedule import (
     SubcycleNode,
 )
 from .equations import AdjointEquations, Cotangents
+from .rosenbrock import transposed_solver
 from .steps import adjoint_method, adjoint_operators
 
 _NOT_IMPLEMENTED = {
-    CoupledNode: "coupled",
     EveryNode: "every",
     SolveNode: "solve",
     SplitExplicitNode: "split_explicit",
@@ -85,7 +88,7 @@ def build_reverse(node: ScheduleNode, context: BuildContext, wants_p: bool) -> R
     if isinstance(node, StepOptions | MapNode):
         _refuse_options(node, context)
     match node:
-        case LeafNode():
+        case LeafNode() | CoupledNode():
             return _leaf(node, context, wants_p)
         case SequenceNode():
             return _sequence(node, context, wants_p)
@@ -216,7 +219,7 @@ def _map(node: MapNode, context: BuildContext, wants_p: bool) -> ReverseFunction
     return reverse
 
 
-def _leaf(node: LeafNode, context: BuildContext, wants_p: bool) -> ReverseFunction:
+def _leaf(node: LeafNode | CoupledNode, context: BuildContext, wants_p: bool) -> ReverseFunction:
     """Return the reverse of a leaf: its steps, the last first, with the tape's sizes.
 
     A state that a step clipped passes no cotangent through. Those of the states that the leaf
@@ -231,6 +234,9 @@ def _leaf(node: LeafNode, context: BuildContext, wants_p: bool) -> ReverseFuncti
     states = as_index(positions)
     size, dtype = context.problem.u0.size, context.problem.u0.dtype
     table_number = context.table_numbers[node.id]
+    before_steps = None
+    if isinstance(node, CoupledNode):
+        before_steps = _initialization(node, context, wants_p)
     of_leaf = outside = None
     if context.integrand is not None:
         of_integral = context.integrand.gradient(size)
@@ -281,12 +287,83 @@ def _leaf(node: LeafNode, context: BuildContext, wants_p: bool) -> ReverseFuncti
         u = after.u.at[states].set(before.u)
         if outside is not None and outside.any():
             u = u + interval.dt * outside
-        return ReverseCarry(before._replace(u=u), cursors)
+        carry = ReverseCarry(before._replace(u=u), cursors)
+        if before_steps is None:
+            return carry
+        if (part := inputs.segment.parts) is None:
+            return before_steps(carry, interval, inputs)
+        return lax.cond(
+            part.continues,
+            lambda carry: carry,
+            lambda carry: before_steps(carry, interval, inputs),
+            carry,
+        )
 
     return reverse
 
 
-def _refuse_outside_reads(node: LeafNode, context: BuildContext, positions: np.ndarray) -> None:
+def _initialization(
+    node: CoupledNode, context: BuildContext, wants_p: bool
+) -> ReverseFunction | None:
+    """Return the reverse of the solve at the start of a node's invocations, or `None` for a node
+    without unknowns (spec/adjoint.md §5.10).
+
+    With g(y) = 0 the equations and y the model state after the solve, it solves
+    -(dg/dz)ᵀ m = (cotangent of the unknowns z) and adds (dg/dy)ᵀ m to the cotangent of the
+    state. That of the unknowns becomes zero, because the solve only started from them.
+    """
+    if (solve := node.initialization) is None:
+        return None
+    if any(isinstance(action, ScaleParameter) for action in solve.method.recover):
+        raise UnsupportedError(
+            "the adjoint of an initialize that recovers with scale_param, which the tape does "
+            "not say was used",
+            node.id,
+        )
+    if wants_p:
+        raise UnsupportedError(
+            "the adjoint by parameters of a coupled node with algebraic operators, which the "
+            "Julia runtime does not give",
+            node.id,
+        )
+    unknowns = context.positions(solve)
+    linsolve = solve.method.linsolve
+    if linsolve is None or linsolve.kind not in BLOCK_SOLVERS:
+        linsolve = LinsolveSpec(kind="dense_lu")
+    operators = tuple(context.problem.operators[name] for name in solve.operators)
+    linearization = build_solve_linearization(solve, linsolve, context, operators)
+    size, number = context.problem.u0.size, context.map_numbers[node.id]
+
+    def reverse(carry: ReverseCarry, interval: Interval, inputs: ReverseInputs) -> ReverseCarry:
+        place = context.map_cursors + number, 0
+        cursors = carry.cursors.at[place].add(-1)
+        u = inputs.kept.states[number][cursors[place]]
+        after = carry.cotangents
+        equations = AdjointEquations(
+            operators=cast("tuple[AdjointOperator, ...]", operators),
+            parts=tuple(as_index(np.searchsorted(unknowns, op.writes)) for op in operators),
+            states=slice(0, size),
+            model=u,
+            p=inputs.p,
+            forcing=inputs.segment.stage_forcing,
+            wants_p=False,
+        )
+        solve_transposed, matrix = transposed_solver(
+            linearization, equations, u, interval.t0, jnp.float64(0.0)
+        )
+        made = equations.vjp(u, interval.t0, solve_transposed(after.u[unknowns]))
+        before = Cotangents(
+            (after.u + made.u).at[unknowns].set(0.0),
+            after.p,
+            first_failed(first_failed(after.fault, matrix.fault), made.fault),
+            after.singular | matrix.singular,
+        )
+        return ReverseCarry(before, cursors)
+
+    return reverse
+
+
+def _refuse_outside_reads(node: StepOptions, context: BuildContext, positions: np.ndarray) -> None:
     for name in node.operators:
         reads = context.problem.operators[name].reads
         if positions.size < context.problem.u0.size and (
