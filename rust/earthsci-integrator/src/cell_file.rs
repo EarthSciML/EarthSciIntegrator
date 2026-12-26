@@ -8,11 +8,11 @@
 //! and the variable's own, in the order it declares them; one that is the same
 //! for every cell leaves the lift axes out.
 
-use crate::lifted::{LiftedSpec, StepCells, StepInputs};
+use crate::lifted::{nested, LiftedSpec, StepCells, StepInputs};
 use crate::{Error, Scalar};
 use earthsciio::format::{ArrayData, AxisSelect, NativeField, NetcdfReader, Reader};
 use earthsciio::format::{Records, Selection};
-use serde_json::{Map, Value};
+use serde_json::Map;
 use std::collections::BTreeMap;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -244,16 +244,6 @@ impl Slab {
         } else {
             &self.values
         }
-    }
-}
-
-/// Column-major `values` as nested arrays with the first index outermost.
-fn nested(values: &[f64], shape: &[usize], at: usize, stride: usize) -> Value {
-    match shape.split_first() {
-        None => values[at].into(),
-        Some((n, rest)) => (0..*n)
-            .map(|i| nested(values, rest, at + i * stride, stride * n))
-            .collect(),
     }
 }
 

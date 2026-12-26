@@ -1946,6 +1946,25 @@ impl<T: Scalar> Schedule<T> {
         })
     }
 
+    /// The elements of a state of `n` that some solve determines, ascending,
+    /// and per element of the state its place among them
+    /// ([`InitialGuesses::At`]).
+    pub(crate) fn unknowns(&self, n: usize) -> (Vec<usize>, Vec<u32>) {
+        let daes = self.leaves.iter().filter_map(|l| l.dae.as_ref());
+        let solves = self.solves.iter().map(|s| &s.info.dofs);
+        let mut dofs: Vec<usize> = (solves.chain(daes.map(|d| &d.info.dofs)))
+            .flatten()
+            .copied()
+            .collect();
+        dofs.sort_unstable();
+        dofs.dedup();
+        let mut places = vec![u32::MAX; n];
+        for (i, &j) in dofs.iter().enumerate() {
+            places[j] = i as u32;
+        }
+        (dofs, places)
+    }
+
     /// Methods of every leaf, `(id, alg)`.
     pub fn algs(&self) -> Vec<(String, String)> {
         self.leaves
@@ -4035,7 +4054,7 @@ fn has_array_parameters(names: &[String]) -> bool {
 struct ExecSeed<'a, T: Scalar> {
     sched: &'a Schedule<T>,
     problem: &'a ToyProblem<T>,
-    initial_defaults: Option<&'a [T]>,
+    initial_defaults: Option<InitialGuesses<'a, T>>,
     p: &'a [f64],
     macro_index: usize,
     macro_dt: f64,
@@ -4083,6 +4102,25 @@ impl<'a, T: Scalar> ExecSeed<'a, T> {
     }
 }
 
+/// The guesses a run's solves start from: the state it starts with, or its
+/// values at the solves' unknowns alone.
+#[derive(Clone, Copy)]
+pub(crate) enum InitialGuesses<'a, T> {
+    Whole(&'a [T]),
+    /// Per element of the state its place in the values, which every run of a
+    /// plan shares, and the values ([`Schedule::unknowns`]).
+    At(&'a [u32], &'a [T]),
+}
+
+impl<T: Scalar> InitialGuesses<'_, T> {
+    fn at(&self, j: usize) -> f64 {
+        match self {
+            Self::Whole(u) => u[j].to_f64(),
+            Self::At(places, values) => values[places[j] as usize].to_f64(),
+        }
+    }
+}
+
 /// What a sequence's child leaves from its entry ([`Exec::enter_child`]).
 #[derive(Default)]
 struct ChildEntry {
@@ -4097,7 +4135,7 @@ struct Exec<'a, 's, T: Scalar> {
     problem: &'a ToyProblem<T>,
     /// The revised initial state used as the default for algebraic solves
     /// in a resident run.
-    initial_defaults: Option<&'a [T]>,
+    initial_defaults: Option<InitialGuesses<'a, T>>,
     /// The parameters, owned once a map with parameter targets has run in
     /// this macro step (D146).
     p: ExecParams<'a>,
@@ -5613,7 +5651,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
 
     fn solve_initial<'b>(&self, dofs: &[usize], plan: &'b [f64]) -> Cow<'b, [f64]> {
         match self.initial_defaults {
-            Some(initial) => Cow::Owned(dofs.iter().map(|&j| initial[j].to_f64()).collect()),
+            Some(initial) => Cow::Owned(dofs.iter().map(|&j| initial.at(j)).collect()),
             None => Cow::Borrowed(plan),
         }
     }
@@ -7900,7 +7938,7 @@ impl<T: Scalar> RunSpec<T> {
                 Some(&mut every_last),
                 lead,
                 sample,
-                use_initial_defaults.then_some(u0),
+                use_initial_defaults.then_some(InitialGuesses::Whole(u0)),
             )?;
             if let Some(pn) = &mo.p {
                 pcur = pn.clone();
@@ -8126,7 +8164,7 @@ impl<T: Scalar> RunSpec<T> {
         every: Option<&mut HashMap<String, f64>>,
         lead: Option<(usize, f64)>,
         sample: Option<&'s mut crate::leaf::StopSample<'s, T>>,
-        initial_defaults: Option<&[T]>,
+        initial_defaults: Option<InitialGuesses<'_, T>>,
     ) -> Result<MacroOut<T>, Error> {
         if crate::profile::active() {
             crate::profile::macro_steps(1);
@@ -8220,7 +8258,7 @@ impl<T: Scalar> RunSpec<T> {
         p: &'a [f64],
         (t0, t1, delta): (f64, f64, f64),
         every: Option<&HashMap<String, f64>>,
-        initial_defaults: Option<&'a [T]>,
+        initial_defaults: Option<InitialGuesses<'a, T>>,
     ) -> Exec<'a, 's, T> {
         Exec {
             sched: &self.schedule,
@@ -8288,7 +8326,7 @@ impl<T: Scalar> RunSpec<T> {
         &self,
         k: usize,
         columns: &mut [Checkpoint<T>],
-        initial: &[&[T]],
+        initial: (&[u32], &[Vec<T>]),
         (t0, t1, delta): (f64, f64, f64),
     ) -> Result<Vec<MacroOut<T>>, (usize, Error)> {
         if crate::profile::active() {
@@ -8297,7 +8335,7 @@ impl<T: Scalar> RunSpec<T> {
         let mut scopes = Vec::with_capacity(columns.len());
         let mut lanes = Vec::with_capacity(columns.len());
         let mut every = Vec::with_capacity(columns.len());
-        for (c, u0) in columns.iter_mut().zip(initial) {
+        for (c, guesses) in columns.iter_mut().zip(initial.1) {
             scopes.push(self.param_scope(&c.p));
             let ex = self.macro_exec(
                 k,
@@ -8305,7 +8343,7 @@ impl<T: Scalar> RunSpec<T> {
                 &c.p,
                 (t0, t1, delta),
                 Some(&c.every),
-                Some(*u0),
+                Some(InitialGuesses::At(initial.0, guesses)),
             );
             lanes.push(ColumnLane {
                 ex,

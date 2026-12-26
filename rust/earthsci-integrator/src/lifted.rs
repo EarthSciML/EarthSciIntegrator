@@ -313,7 +313,7 @@ fn initial_states<T: Scalar>(
 
 /// Column-major values as a document writes a `default`: nested arrays, the
 /// first index outermost.
-fn nested(x: &[f64], shape: &[usize], at: usize, stride: usize) -> Value {
+pub(crate) fn nested(x: &[f64], shape: &[usize], at: usize, stride: usize) -> Value {
     match shape {
         [] => Value::from(x[at]),
         [n, rest @ ..] => (0..*n)
@@ -378,11 +378,23 @@ pub struct StepCells {
 
 /// What a cell starts from.
 struct Cell<T> {
-    u0: Vec<T>,
-    p: Vec<f64>,
-    /// The plan's, which [`LiftedSpec::set`] starts from.
+    /// The plan's state and parameters, which cells that have the same share.
     plan: Arc<(Vec<f64>, Vec<f64>)>,
+    /// Those [`LiftedSpec::set`] gave it in their place.
+    set: Option<Start<T>>,
     ic: Map<String, Value>,
+}
+
+/// A cell's initial state and its parameters.
+type Start<T> = (Vec<T>, Vec<f64>);
+
+impl<T: Scalar> Cell<T> {
+    fn start(&self) -> Start<T> {
+        match &self.set {
+            Some(set) => set.clone(),
+            None => (scalars(&self.plan.0), self.plan.1.clone()),
+        }
+    }
 }
 
 /// The result of a run of a lifted plan.
@@ -422,18 +434,17 @@ impl<T: Scalar> LiftedSpec<T> {
                 )));
             }
         }
-        let cells = plan
-            .u0
-            .into_iter()
-            .zip(plan.p)
-            .zip(plan.ic)
-            .map(|((u, p), ic)| Cell {
-                u0: scalars(&u),
-                p: p.clone(),
-                plan: Arc::new((u, p)),
-                ic,
-            })
-            .collect();
+        let mut cells: Vec<Cell<T>> = Vec::with_capacity(plan.p.len());
+        let same = |a: &[f64], b: &[f64]| a.iter().zip(b).all(|(a, b)| a.to_bits() == b.to_bits());
+        for ((u, p), ic) in plan.u0.into_iter().zip(plan.p).zip(plan.ic) {
+            let last = cells.last().map(|c| &c.plan);
+            let plan = match last.filter(|l| same(&l.0, &u) && same(&l.1, &p)) {
+                Some(last) => Arc::clone(last),
+                None => Arc::new((u, p)),
+            };
+            let set = None;
+            cells.push(Cell { plan, set, ic });
+        }
         let out = LiftedSpec {
             spec,
             axes: plan.axes,
@@ -444,8 +455,8 @@ impl<T: Scalar> LiftedSpec<T> {
             chunk: 1,
         };
         for (c, cell) in out.cells.iter().enumerate() {
-            out.check(&cell.u0, &cell.p)
-                .map_err(|e| out.at_cell(c, e))?;
+            let (u, p) = cell.start();
+            out.check(&u, &p).map_err(|e| out.at_cell(c, e))?;
         }
         Ok(out)
     }
@@ -482,8 +493,7 @@ impl<T: Scalar> LiftedSpec<T> {
     /// gives them. Values of an earlier call are not kept.
     pub fn set(&mut self, c: usize, values: &Map<String, Value>) -> Result<(), Error> {
         let (u, p) = self.start(c, values).map_err(|e| self.at_cell(c, e))?;
-        let cell = &mut self.cells[c];
-        (cell.u0, cell.p) = (u, p);
+        self.cells[c].set = Some((u, p));
         Ok(())
     }
 
@@ -687,25 +697,82 @@ impl<T: Scalar> LiftedSpec<T> {
     /// one row of [`StepInputs::width`] values for each cell of
     /// [`StepCells::cells`], in their order. The values hold for the whole
     /// step.
-    pub fn forward_with<F>(&self, inputs: &StepInputs, mut fill: F) -> Result<LiftedRun<T>, Error>
+    pub fn forward_with<F>(&self, inputs: &StepInputs, fill: F) -> Result<LiftedRun<T>, Error>
     where
         F: FnMut(&StepCells, &mut [f64]) -> Result<(), String>,
     {
-        let mut rows = vec![0.0; inputs.width * self.chunk.min(self.cells())];
-        let (spec, cells) = (&self.spec, self.cells());
+        let start = self.cells.iter().map(Cell::start).collect();
+        let cells = self.cells();
+        let mut outputs: Vec<(f64, Vec<T>)> = Vec::new();
+        let mut run = self.advance(start, inputs, fill, |t, c, u| {
+            // The cells reach a time one after another; its field is there
+            // once the first has.
+            let i = match outputs.binary_search_by(|(x, _)| x.total_cmp(&t)) {
+                Ok(i) => i,
+                Err(i) => {
+                    let field = vec![T::from_f64(f64::NAN); u.len() * cells];
+                    outputs.insert(i, (t, field));
+                    i
+                }
+            };
+            for (d, x) in u.iter().enumerate() {
+                outputs[i].1[d * cells + c] = *x;
+            }
+            Ok(())
+        })?;
+        run.outputs = outputs;
+        Ok(run)
+    }
+
+    /// [`forward_with`](Self::forward_with) for a long run of many cells: the
+    /// cells' start becomes the state that is advanced, and `save` takes the
+    /// state of each cell at each output time, as `(t, cell, state)` in the
+    /// cell's canonical order, as soon as the cell's chunk has taken the step.
+    /// The run returned holds no outputs.
+    pub fn run_with<F, S>(
+        mut self,
+        inputs: &StepInputs,
+        fill: F,
+        save: S,
+    ) -> Result<LiftedRun<T>, Error>
+    where
+        F: FnMut(&StepCells, &mut [f64]) -> Result<(), String>,
+        S: FnMut(f64, usize, &[T]) -> Result<(), String>,
+    {
+        let cells = std::mem::take(&mut self.cells).into_iter();
+        let start = cells.map(|mut cell| cell.set.take().unwrap_or_else(|| cell.start()));
+        self.advance(start.collect(), inputs, fill, save)
+    }
+
+    fn advance<F, S>(
+        &self,
+        start: Vec<Start<T>>,
+        inputs: &StepInputs,
+        mut fill: F,
+        mut save: S,
+    ) -> Result<LiftedRun<T>, Error>
+    where
+        F: FnMut(&StepCells, &mut [f64]) -> Result<(), String>,
+        S: FnMut(f64, usize, &[T]) -> Result<(), String>,
+    {
+        let spec = &self.spec;
+        let mut rows = vec![0.0; inputs.width * self.chunk.min(start.len())];
         let profiled = crate::profile::run(false);
         let nodes = || crate::profile::register_nodes(spec.schedule.profile_nodes());
         let _profile = crate::profile::enter(profiled.as_ref().map(|_| nodes()));
         let t0 = spec.tspan.0;
-        let mut now: Vec<Checkpoint<T>> = self
-            .cells
-            .iter()
-            .map(|cell| Checkpoint {
+        // Of its start a cell keeps what its solves take their guesses from.
+        let (unknowns, places) = spec.schedule.unknowns(spec.problem.n);
+        let guesses = |u: &[T]| -> Vec<T> { unknowns.iter().map(|&j| u[j]).collect() };
+        let initial: Vec<Vec<T>> = start.iter().map(|(u, _)| guesses(u)).collect();
+        let mut now: Vec<Checkpoint<T>> = start
+            .into_iter()
+            .map(|(u, p)| Checkpoint {
                 macro_index: 0,
                 t: t0,
-                u: cell.u0.clone(),
+                u,
                 leaves: spec.schedule.initial_persist(),
-                p: cell.p.clone(),
+                p,
                 every: HashMap::new(),
             })
             .collect();
@@ -716,22 +783,11 @@ impl<T: Scalar> LiftedSpec<T> {
             rhs_calls: 0,
         };
         let mut save = |t: f64, c: usize, u: &[T]| {
-            // The cells reach a time one after another; its field is there
-            // once the first has.
-            let i = match out.outputs.binary_search_by(|(x, _)| x.total_cmp(&t)) {
-                Ok(i) => i,
-                Err(i) => {
-                    let field = vec![T::from_f64(f64::NAN); u.len() * cells];
-                    out.outputs.insert(i, (t, field));
-                    i
-                }
-            };
-            for (d, x) in u.iter().enumerate() {
-                out.outputs[i].1[d * cells + c] = *x;
-            }
+            let failed = |m| Error::Run(format!("its output at t = {t}: {m}"));
+            save(t, c, u).map_err(|m| self.at_cell(c, failed(m)))
         };
-        for (c, cell) in self.cells.iter().enumerate() {
-            save(t0, c, &cell.u0);
+        for (c, cell) in now.iter().enumerate() {
+            save(t0, c, &cell.u)?;
         }
         let wanted = |t: f64| spec.output_times.iter().any(|x| x.to_bits() == t.to_bits());
         for (k, ends) in spec.bounds.windows(2).enumerate() {
@@ -756,12 +812,9 @@ impl<T: Scalar> LiftedSpec<T> {
                     }
                 }
                 // Each cell's own guesses, as in a run of it alone.
-                let initial: Vec<&[T]> = self.cells[first..][..chunk.len()]
-                    .iter()
-                    .map(|cell| &cell.u0[..])
-                    .collect();
+                let initial = (&places[..], &initial[first..first + chunk.len()]);
                 let steps = spec
-                    .macro_step_columns(k, chunk, &initial, (ta, tb, tb - ta))
+                    .macro_step_columns(k, chunk, initial, (ta, tb, tb - ta))
                     .map_err(|(c, e)| self.at_cell(first + c, e))?;
                 for (c, (cell, step)) in (first..).zip(chunk.iter_mut().zip(steps)) {
                     if let Some(p) = step.p {
@@ -776,10 +829,10 @@ impl<T: Scalar> LiftedSpec<T> {
                     out.rejected += rejected;
                     out.rhs_calls += step.rhs_calls;
                     for (t, u) in &step.stop_states {
-                        save(*t, c, u);
+                        save(*t, c, u)?;
                     }
                     if wanted(tb) {
-                        save(tb, c, &cell.u);
+                        save(tb, c, &cell.u)?;
                     }
                 }
             }

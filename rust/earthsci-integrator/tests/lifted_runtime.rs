@@ -587,6 +587,32 @@ fn a_file_supplies_the_cells() {
         }
     }
 
+    // A run that hands its outputs over as they are made, cell by cell.
+    let mut last = load();
+    let part = |name: &str| Start {
+        file: file.clone(),
+        names: vec![name.to_string()],
+        record: first,
+    };
+    cell_file::start(&mut last, &[part("Column.T"), part("Column.mix")]).unwrap();
+    last.set_chunk(4);
+    let mut steps = file.clone().steps(&last, &fed, first).unwrap();
+    let inputs = steps.inputs().clone();
+    let mut seen = 0;
+    let save = |t: f64, c: usize, u: &[f64]| {
+        let (_, whole) = want.iter().find(|(at, _)| *at == t).unwrap();
+        let cell = whole[c..].iter().step_by(cells);
+        assert!(
+            cell.zip(u).all(|(a, b)| a.to_bits() == b.to_bits()),
+            "cell {c} at {t}"
+        );
+        seen += 1;
+        Ok(())
+    };
+    let run = last.run_with(&inputs, |at, rows| steps.fill(at, rows), save);
+    assert!(run.unwrap().outputs.is_empty());
+    assert_eq!(seen, want.len() * cells);
+
     let refused = |e: Option<earthsci_integrator::Error>, message: &str| {
         let e = e.expect(message).to_string();
         assert!(e.contains(message), "{e}");
