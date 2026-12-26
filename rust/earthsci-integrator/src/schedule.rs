@@ -4215,7 +4215,10 @@ fn run_pooled_group_batch(
 }
 
 /// Refuse changes to the immutable values baked into a document's build.
-fn check_fixed_parameters<T: Scalar>(problem: &ToyProblem<T>, p: &[f64]) -> Result<(), Error> {
+pub(crate) fn check_fixed_parameters<T: Scalar>(
+    problem: &ToyProblem<T>,
+    p: &[f64],
+) -> Result<(), Error> {
     let fixed = problem
         .operators
         .iter()
@@ -7618,7 +7621,7 @@ impl<T: Scalar> RunSpec<T> {
 
     /// Reject D229 placeholders the run did not replace. Algebraic
     /// unknowns can receive their values from the schedule's solves.
-    fn check_initial_state(&self, u: &[T]) -> Result<(), Error> {
+    pub(crate) fn check_initial_state(&self, u: &[T]) -> Result<(), Error> {
         for (i, (given, default)) in u.iter().zip(&self.problem.u0).enumerate() {
             if default.is_nan()
                 && given.to_f64().is_nan()
@@ -8106,7 +8109,7 @@ impl<T: Scalar> RunSpec<T> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn macro_step_with<'s>(
+    pub(crate) fn macro_step_with<'s>(
         &self,
         k: usize,
         u: &mut [T],

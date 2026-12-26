@@ -101,7 +101,8 @@ for (const rel of ["plan.json", ...derived]) {
 }
 check(wasm.esi_load(...put(encoder.encode(optionsArg ?? "{}"))), "load");
 times.load = (performance.now() - t0) / 1e3;
-console.error(`load ${times.load.toFixed(2)} s`);
+times.memory_bytes_loaded = wasm.memory.buffer.byteLength;
+console.error(`load ${times.load.toFixed(2)} s, module memory ${(times.memory_bytes_loaded / 2 ** 20).toFixed(0)} MiB`);
 
 for (const [i, name] of outputNames.entries()) {
   const ta = performance.now();

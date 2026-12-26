@@ -37,6 +37,7 @@ use earthsci_integrator_planner::numeric::{
     band_field, band_operators, band_scatter, CellProgram, CellScratch, DocumentThreads, Dofs,
     Forcing, Program,
 };
+use earthsci_integrator_planner::runconfig::LIFTS_VERSION;
 use earthsci_integrator_solvers::linalg::{
     CellBlockLayout, ColumnAxis, ColumnLayout, ColumnVar, PreparedScatter, ReducedScatter,
     SparseBlockMatrix,
@@ -149,6 +150,10 @@ static NO_ARRAY_SLOTS: ArraySlots = ArraySlots {
     names: BTreeSet::new(),
     fields: Vec::new(),
 };
+
+/// Only arrays the integrator binds itself need slots in a lifted plan.
+static NO_HOST_SLOTS: std::sync::LazyLock<ArraySlots> =
+    std::sync::LazyLock::new(|| named_slots::<&str>([]));
 
 impl ArraySlots {
     /// These slots plus the integrator's own names and field patterns.
@@ -5484,6 +5489,8 @@ pub struct InitialStates {
     dofs: Arc<Dofs>,
     /// Why it is refused: an `ic` equation reads data (§8.4.5).
     refused: Option<String>,
+    /// The names the `ic` equations read, themselves or through observeds.
+    pub(crate) ic_reads: Arc<BTreeSet<String>>,
     doc: Arc<std::sync::OnceLock<Arc<Value>>>,
     /// The plan's builds: the run's pass switches, and the tally this
     /// build adds to (D249).
@@ -5764,7 +5771,7 @@ pub fn load_plan<T: Scalar>(dir: &Path) -> Result<LoadedPlan<T>, Error> {
 /// (increment parameters, gradient fields, held arrays), and setting one is
 /// refused (D309): see [`load_plan_with_array_inputs`].
 pub fn load_plan_with<T: Scalar>(dir: &Path, data: &DataOptions) -> Result<LoadedPlan<T>, Error> {
-    load_plan_from(PlanFiles::Dir(dir, &NO_ARRAY_SLOTS), data)
+    load_plan_from(PlanFiles::Dir(dir, &NO_ARRAY_SLOTS), data, None)
 }
 
 /// [`load_plan_with`], the documents reading the array parameters `names`
@@ -5784,7 +5791,7 @@ pub fn load_plan_with_array_inputs<T: Scalar, S: AsRef<str>>(
     names: impl IntoIterator<Item = S>,
 ) -> Result<LoadedPlan<T>, Error> {
     let slots = named_slots(names);
-    load_plan_from(PlanFiles::Dir(dir, &slots), data)
+    load_plan_from(PlanFiles::Dir(dir, &slots), data, None)
 }
 
 /// The array slots of the host's `names` (D265).
@@ -5832,7 +5839,7 @@ pub fn load_plan_files_with<T: Scalar>(
     files: &BTreeMap<String, Vec<u8>>,
     data: &DataOptions,
 ) -> Result<LoadedPlan<T>, Error> {
-    load_plan_from(PlanFiles::Memory(files, &NO_ARRAY_SLOTS), data)
+    load_plan_from(PlanFiles::Memory(files, &NO_ARRAY_SLOTS), data, None)
 }
 
 /// [`load_plan_files`] with the documents reading the array parameters
@@ -5853,7 +5860,7 @@ pub fn load_plan_files_with_array_inputs_and_options<T: Scalar, S: AsRef<str>>(
     names: impl IntoIterator<Item = S>,
 ) -> Result<LoadedPlan<T>, Error> {
     let slots = named_slots(names);
-    load_plan_from(PlanFiles::Memory(files, &slots), data)
+    load_plan_from(PlanFiles::Memory(files, &slots), data, None)
 }
 
 /// The gridded fields a run differentiates (spec/adjoint.md §6.3, D279):
@@ -5923,6 +5930,66 @@ impl GradientFields {
     }
 }
 
+/// Each state's extents and its values, column-major.
+pub(crate) type StateValues = BTreeMap<String, (Vec<usize>, Vec<f64>)>;
+
+/// Where a lifted plan is read from ([`crate::lifted`]).
+#[derive(Clone, Copy)]
+pub(crate) enum LiftedFiles<'a> {
+    Dir(&'a Path),
+    Memory(&'a BTreeMap<String, Vec<u8>>),
+}
+
+impl<'a> LiftedFiles<'a> {
+    fn files(self) -> PlanFiles<'a> {
+        match self {
+            Self::Dir(dir) => PlanFiles::Dir(dir, &NO_HOST_SLOTS),
+            Self::Memory(files) => PlanFiles::Memory(files, &NO_HOST_SLOTS),
+        }
+    }
+
+    pub(crate) fn plan(self) -> Result<Value, Error> {
+        let text = self.files().read("plan.json").map_err(Error::Config)?;
+        serde_json::from_str(&text).map_err(|e| Error::Config(format!("plan.json: {e}")))
+    }
+
+    /// The one cell a lifted plan describes (spec/plan.md §7.8), its array
+    /// parameters `arrays` held in the parameter vector.
+    pub(crate) fn cell<T: Scalar>(
+        self,
+        data: &DataOptions,
+        arrays: &[String],
+    ) -> Result<LoadedPlan<T>, Error> {
+        load_plan_from(self.files(), data, Some(arrays))
+    }
+
+    /// The values of a document's states' right-hand sides at the time `t`,
+    /// with the document's own defaults.
+    pub(crate) fn evaluate(
+        self,
+        rel: &str,
+        data: &DataOptions,
+        tspan: (f64, f64),
+    ) -> Result<StateValues, Error> {
+        let docs = PlanDocs::new(self.files(), Builds::new(data), BTreeSet::new());
+        let run = || -> Result<_, String> {
+            let (_, prog) = docs.build_program(rel, tspan)?;
+            let dofs = program_dofs(&prog, |_| false);
+            let prog = Program::from_program(prog, &dofs)?;
+            let values = prog.eval(&dofs, &vec![0.0; dofs.n], tspan.0, &Forcing::empty())?;
+            Ok(dofs
+                .states
+                .iter()
+                .map(|(name, (at, ext))| {
+                    let n: usize = ext.iter().product();
+                    (name.clone(), (ext.clone(), values[*at..at + n].to_vec()))
+                })
+                .collect())
+        };
+        run().map_err(|e| Error::Config(format!("{rel}: {e}")))
+    }
+}
+
 /// Refuses a plan with a precision role this runtime does not implement
 /// (spec/plan.md §7.5, D307), naming the first by node, then role.
 fn check_plan_precision(plan: &Value) -> Result<(), Error> {
@@ -5985,9 +6052,12 @@ fn check_plan_entries(entries: &serde_json::Map<String, Value>) -> Result<(), Er
     }
 }
 
+/// Loads a plan; with `cell`, the one cell of a lifted plan, holding the
+/// array parameters named in the parameter vector.
 fn load_plan_from<T: Scalar>(
     src: PlanFiles<'_>,
     data: &DataOptions,
+    cell: Option<&[String]>,
 ) -> Result<LoadedPlan<T>, Error> {
     if std::any::TypeId::of::<T>() != std::any::TypeId::of::<f64>() {
         return Err(Error::Unimplemented(format!(
@@ -5996,7 +6066,7 @@ fn load_plan_from<T: Scalar>(
             crate::F64_ONLY
         )));
     }
-    load_plan_impl(src, data, check_plan_precision)
+    load_plan_impl(src, data, cell, check_plan_precision)
 }
 
 #[cfg(feature = "field-work-test")]
@@ -6005,31 +6075,38 @@ pub fn load_field_work_plan<T: Scalar>(
     dir: &Path,
     data: &DataOptions,
 ) -> Result<LoadedPlan<T>, Error> {
-    load_plan_impl(PlanFiles::Dir(dir, &NO_ARRAY_SLOTS), data, |_| Ok(()))
+    load_plan_impl(PlanFiles::Dir(dir, &NO_ARRAY_SLOTS), data, None, |_| Ok(()))
 }
 
 fn load_plan_impl<T: Scalar>(
     src: PlanFiles<'_>,
     data: &DataOptions,
+    cell: Option<&[String]>,
     check_precision: fn(&Value) -> Result<(), Error>,
 ) -> Result<LoadedPlan<T>, Error> {
     let cfg = |m: String| Error::Config(m);
     let text = src.read("plan.json").map_err(cfg)?;
     let plan: Value = serde_json::from_str(&text).map_err(|e| cfg(format!("plan.json: {e}")))?;
     let Some(entries) = plan.as_object() else {
-        return Err(Error::Config("plan.json is not a JSON object".into()));
+        return Err(cfg("plan.json is not a JSON object".into()));
     };
-    if plan["esm_integrator"].as_str() != Some(crate::SPEC_VERSION) {
+    let version = plan["esm_integrator"].as_str();
+    if version == Some(crate::SPEC_VERSION) && entries.contains_key("lifts") {
+        return Err(cfg("plan.json: lifts requires esm_integrator 0.2.0".into()));
+    }
+    if cell.is_none() && (version == Some(LIFTS_VERSION) || plan.get("lifts").is_some()) {
+        return Err(cfg(
+            "plan.json: the plan describes one cell of a lifted component (its entry lifts, spec/plan.md §7.8): load it with earthsci_integrator::lifted".into(),
+        ));
+    }
+    let expected = cell.map_or(crate::SPEC_VERSION, |_| LIFTS_VERSION);
+    if version != Some(expected) {
         return Err(cfg(format!(
-            "plan.json: esm_integrator {} is not {}",
-            plan["esm_integrator"],
-            crate::SPEC_VERSION
+            "plan.json: esm_integrator {} is not {expected}",
+            plan["esm_integrator"]
         )));
     }
     check_plan_entries(entries)?;
-    if entries.contains_key("lifts") {
-        return Err(cfg("plan.json: lifts requires esm_integrator 0.2.0".into()));
-    }
     check_precision(&plan)?;
     let tspan = match (plan["time"]["start"].as_f64(), plan["time"]["end"].as_f64()) {
         (Some(a), Some(b)) => (a, b),
@@ -6058,7 +6135,10 @@ fn load_plan_impl<T: Scalar>(
         ));
     }
     // The gridded fields a run differentiates (spec/adjoint.md §6.3, D279).
-    let fields = GradientFields::new(data, output.as_ref());
+    let mut fields = GradientFields::new(data, output.as_ref());
+    // A cell's array inputs are held the same way: each cell has its own
+    // parameter vector (spec/plan.md §7.8).
+    fields.patterns.extend(cell.into_iter().flatten().cloned());
     // The increment parameters are slots: the schedule sets them (D218). So
     // are the gridded fields: the parameter vector holds them.
     let host_slots = src.slots();
@@ -6847,6 +6927,7 @@ fn load_plan_impl<T: Scalar>(
         refused: ic_reads_data.then(|| {
             "the initial state with other defaults where an ic equation reads data".to_string()
         }),
+        ic_reads: Arc::new(m.ic_reads.clone()),
         doc: Arc::default(),
         builds: files.builds.clone(),
     });
