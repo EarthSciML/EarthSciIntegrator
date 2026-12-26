@@ -12,7 +12,9 @@
 //! holds one test.
 
 use earthsci_integrator::planned::load_plan;
-use earthsci_integrator::schedule::{locate_stats, located_margins, ForwardRun, RunSpec};
+use earthsci_integrator::schedule::{
+    locate_stats, located_margins, located_reused, ForwardRun, RunSpec,
+};
 use earthsci_integrator_planner::astdiff::AstDiffBands;
 use earthsci_integrator_planner::{plan, Options};
 use serde_json::{json, Value};
@@ -248,12 +250,14 @@ fn quarter_probe_keeps_the_trial_jacobian() {
     let (formed, reused) = jacobian_reuse_stats();
     let (located, _, iterates) = locate_stats();
     let jumps = located_margins();
+    let again = located_reused();
     let (first, taken, own) = trial_factor_stats();
     let factored = factorizations();
     let (out, spec) = run_model("trial_quarter_probe", &rc, &model);
     let factored = factorizations() - factored;
     let located = locate_stats().0 - located;
     let iterates = locate_stats().2 - iterates + located_margins() - jumps;
+    let again = located_reused() - again;
     // One per cell: without the probe the jump rejects trial after trial
     // and 71 are located.
     assert_eq!(located, 2);
@@ -273,7 +277,9 @@ fn quarter_probe_keeps_the_trial_jacobian() {
     // Every trial and every location iterate is a pair of halves, whose
     // second half takes the first's factors. A location takes one more
     // pair, just past the switch, where its event trial ends (D303); it is
-    // counted apart from the iterates.
+    // counted apart from the iterates. The probe before a switch and the
+    // event trial take the halves of two of those runs and make none.
+    assert_eq!(again, 2 * located);
     // Every trial but the one that crosses a located switch also takes the
     // whole substep. What is left is the two probes' eight quarters: each
     // factors its own matrix, and each uses the Jacobian its accepted pair
@@ -281,7 +287,7 @@ fn quarter_probe_keeps_the_trial_jacobian() {
     let after = trial_factor_stats();
     let pairs = after.0 - first;
     assert_eq!((after.1 - taken, after.2 - own), (pairs, 0));
-    let wholes = pairs - iterates - located;
+    let wholes = pairs + again - iterates - located;
     assert_eq!(factored, pairs + wholes + 8);
     let steps = 2 * pairs + wholes + 8;
     assert_eq!(

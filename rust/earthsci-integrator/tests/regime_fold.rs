@@ -145,6 +145,26 @@ fn a_switch_takes_the_regime_past_it() {
     for (&xi, xc) in x.iter().zip([0.7, 1.4]) {
         assert!((xi - xc).abs() < 1e-8, "x {xi} vs {xc}");
     }
+
+    // The two thresholds in one regime, 0, 1 and 2, with x stalled at 1:
+    // one element switches, and two of its switching functions.
+    let at = |v: &str| json!({"op": "index", "args": [v, "i"]});
+    for e in model["models"]["Box"]["equations"].as_array_mut().unwrap() {
+        if e["lhs"] == json!("path") {
+            let past = json!({"op": "*", "args": [at("xc"), {"op": "+", "args": [1, "eps"]}]});
+            e["rhs"]["expr"] = json!({"op": "ifelse", "args": [
+                {"op": ">", "args": [at("x"), past]}, 2,
+                {"op": "ifelse", "args": [{"op": ">", "args": [at("x"), at("xc")]}, 1, 0]}]});
+        } else if e["lhs"]["op"] == json!("D") {
+            e["rhs"]["expr"] = json!({"op": "-", "args": [1, {"op": "*", "args": [
+                at("path"), {"op": "-", "args": [2, at("path")]}]}]});
+        }
+    }
+    let rc = config(0.37, 1e-4, &["Box.path"], &["Box.path"]);
+    let (out, spec) = run("one_regime", &rc, &model);
+    for (&xi, xc) in last(&out, &spec, "Box.x").iter().zip([0.7, 1.4]) {
+        assert!((xi - xc).abs() < 1e-8, "one regime: x {xi} vs {xc}");
+    }
 }
 
 #[test]

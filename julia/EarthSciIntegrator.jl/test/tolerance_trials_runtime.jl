@@ -929,6 +929,20 @@ end
     rc = _tf_config(0.37, 1.0e-4, ["Box.path", "Box.late"], ["Box.path", "Box.late"])
     run, pp, _ = _tt_run(rc, model)
     @test _tt_values(run, pp, "Box.x") ≈ [0.7, 1.4] atol = 1.0e-8 rtol = 0
+    # The two thresholds in one regime, 0, 1 and 2, with x stalled at 1: one
+    # element switches, and two of its switching functions.
+    op(name, args...) = Dict("op" => name, "args" => Any[args...])
+    at(v) = op("index", v, "i")
+    for e in model["models"]["Box"]["equations"]
+        if e["lhs"] == "path"
+            first_step = op("ifelse", op(">", at("x"), at("xc")), 1, 0)
+            e["rhs"]["expr"] = op("ifelse", op(">", at("x"), op("*", at("xc"), op("+", 1, "eps"))), 2, first_step)
+        elseif e["lhs"] isa AbstractDict
+            e["rhs"]["expr"] = op("-", 1, op("*", at("path"), op("-", 2, at("path"))))
+        end
+    end
+    run, pp, _ = _tt_run(_tf_config(0.37, 1.0e-4, ["Box.path"], ["Box.path"]), model)
+    @test _tt_values(run, pp, "Box.x") ≈ [0.7, 1.4] atol = 1.0e-8 rtol = 0
 end
 
 @testset "a located regime that only held ones read need not be held" begin
