@@ -81,6 +81,14 @@ def substep_bounds(xp: ModuleType, t0: Time, t1: Time, n: int, i: int | Time) ->
     return t0 + i * size, xp.where(i == n - 1, t1, t0 + (i + 1) * size)
 
 
+def fires_in(xp: ModuleType, period: float, phase: float, t0: Time, t1: Time) -> Time:
+    """Return whether a time `phase + k * period`, with `k >= 0`, lies in [t0, t1)."""
+    # The division can be off by one, so the times around the one it gives are tried too.
+    k = xp.maximum(xp.floor((t0 - phase) / period) + xp.arange(-1, 3), 0.0)
+    times = phase + k * period
+    return xp.any((times >= t0) & (times < t1))
+
+
 def macro_bound(xp: ModuleType, t0: Time, dt: Time, k: int | Time) -> Time:
     """Return the nominal boundary before macro step `k` of a fixed-step run.
 
