@@ -55,14 +55,14 @@ pub const DEFAULT_MIN_LOCKSTEP_LANES: usize = 8;
 #[repr(u8)]
 pub enum NodeRounds {
     /// Every group alone.
-    #[default]
     Off,
     /// The groups at a node run it together, each run again for every
-    /// evaluation it waits for (D252).
+    /// evaluation it waits for (D252): the form before the direct driver.
     Rerun,
     /// The direct driver: a node's documents are evaluated for all groups at
     /// it, then each group runs the node once on its values. A call holds
     /// the groups still running.
+    #[default]
     Direct,
     /// The direct driver with calls as wide as the batch, the groups that
     /// have ended masked.
@@ -1167,7 +1167,7 @@ impl<T: Scalar> Schedule<T> {
             solve_outputs: OutputPool::default(),
             group_lanes: std::sync::atomic::AtomicUsize::new(DEFAULT_GROUP_LANES),
             group_pooled: std::sync::atomic::AtomicBool::new(false),
-            group_nodes: std::sync::atomic::AtomicU8::new(NodeRounds::Off as u8),
+            group_nodes: std::sync::atomic::AtomicU8::new(NodeRounds::default() as u8),
             group_min_lockstep: std::sync::atomic::AtomicUsize::new(DEFAULT_MIN_LOCKSTEP_LANES),
             restrict: None,
             restrictions: BTreeMap::new(),
@@ -7448,14 +7448,9 @@ impl<T: Scalar> RunSpec<T> {
         );
     }
 
-    /// Whether a grouped subcycle whose groups lock-step batches of leaves
-    /// (D232) do not serve runs them in lock-step batches of nodes (D252):
-    /// where every group's child is made of sequences, Strang splittings,
-    /// fixed subcycles, leaves, maps and solves, the lanes of a batch run
-    /// each node of their substeps together, and the evaluations they make
-    /// at their cells are served together in lane-program calls. Default
-    /// false: on EqWeFiC's MOSAIC column it is no faster than every group
-    /// alone (D252). It changes no result.
+    /// `true` is [`NodeRounds::Rerun`], the lock-step batches of nodes of
+    /// D252 that the direct driver replaces as the default; `false` is
+    /// [`NodeRounds::Off`], every group alone.
     pub fn set_lockstep_nodes(&self, on: bool) {
         self.set_node_rounds(if on {
             NodeRounds::Rerun
@@ -7465,8 +7460,11 @@ impl<T: Scalar> RunSpec<T> {
     }
 
     /// How the groups of a grouped subcycle under limits run the nodes of
-    /// their children together. It changes no result. Default
-    /// [`NodeRounds::Off`].
+    /// their children, where every group's child is made of sequences, Strang
+    /// splittings, fixed subcycles, leaves, maps and solves and batches of
+    /// leaves (D232) do not serve it. It changes no result. Default
+    /// [`NodeRounds::Direct`] (D318); [`NodeRounds::Off`] runs every group
+    /// alone.
     pub fn set_node_rounds(&self, rounds: NodeRounds) {
         self.schedule
             .group_nodes

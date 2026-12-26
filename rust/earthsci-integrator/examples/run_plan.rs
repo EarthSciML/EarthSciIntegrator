@@ -13,12 +13,13 @@
 //! subcycle as lanes of one lock-step batch where its groups' children are
 //! leaves the lane kernel serves (D232; `--lanes 1` runs every group
 //! alone; a batch of fewer than `--min-lockstep-lanes <n>` groups, default
-//! 8, runs its groups alone), `--lockstep-nodes` also runs in lock-step
-//! batches the groups of grouped subcycles whose children are made of
-//! sequences, leaves, maps and solves (D252), `--node-rounds direct` runs
-//! those groups by the direct driver, every node once for all groups before
-//! the next (D318; `masked` keeps the groups that have ended in the calls,
-//! `rerun` is `--lockstep-nodes`), and `--pooled-lanes` runs the
+//! 8, runs its groups alone). `--node-rounds` says how the groups of grouped
+//! subcycles whose children are made of sequences, leaves, maps and solves
+//! run: `direct`, the default, by the direct driver, every node once for all
+//! groups before the next (D318); `masked` the same with the groups that have
+//! ended kept in the calls; `off` every group alone; `rerun`, also
+//! `--lockstep-nodes`, in the older lock-step batches of nodes (D252).
+//! `--pooled-lanes` runs the
 //! groups of other grouped subcycles as lanes of pooled batches (D231);
 //! none changes a result. `--call-sizes <n>,<n>,...` gives the sizes, in
 //! lanes, of the calls that serve such lanes together (default
@@ -81,7 +82,7 @@ fn main() {
     let mut threads = 1usize;
     let mut lanes: Option<usize> = None;
     let mut pooled = false;
-    let mut nodes = NodeRounds::Off;
+    let mut nodes = NodeRounds::default();
     let mut min_lockstep: Option<usize> = None;
     let mut serve = false;
     let mut array_parameters: Vec<String> = Vec::new();
@@ -436,7 +437,7 @@ mod tests {
             lp,
             1,
             None,
-            (false, NodeRounds::Off),
+            (false, NodeRounds::default()),
             None,
             input.as_bytes(),
             (&mut reply, std::io::sink()),
@@ -466,7 +467,7 @@ mod tests {
             lp,
             1,
             None,
-            (false, NodeRounds::Off),
+            (false, NodeRounds::default()),
             None,
             input.as_bytes(),
             (&mut reply, std::io::sink()),
@@ -511,7 +512,7 @@ mod tests {
             lp,
             1,
             None,
-            (false, NodeRounds::Off),
+            (false, NodeRounds::default()),
             None,
             input.to_string().as_bytes(),
             (&mut reply, std::io::sink()),
@@ -533,7 +534,7 @@ mod tests {
             lp,
             1,
             None,
-            (false, NodeRounds::Off),
+            (false, NodeRounds::default()),
             None,
             &b"{}\n"[..],
             (&mut reply, &mut diagnostics),
