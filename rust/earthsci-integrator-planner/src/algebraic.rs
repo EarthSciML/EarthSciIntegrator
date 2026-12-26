@@ -2325,17 +2325,22 @@ pub fn frozen_declaration(info: &ModelInfo, o: &str) -> Value {
 
 /// `D(frozen_k) = O_k`, an array observed read cell by cell (§6.5).
 pub fn frozen_rhs(info: &ModelInfo, o: &str) -> Value {
-    let shape = observed_shape(info, o);
+    read_cells(&json!(o), &observed_shape(info, o))
+}
+
+/// The array variable `o` of shape `shape`, read cell by cell; a scalar as
+/// it is.
+pub(crate) fn read_cells(o: &Value, shape: &[String]) -> Value {
     if shape.is_empty() {
-        return json!(o);
+        return o.clone();
     }
     let names = cell_names(shape.len());
     let ranges: Map<String, Value> = names
         .iter()
-        .zip(&shape)
+        .zip(shape)
         .map(|(n, s)| (n.clone(), json!({"from": s})))
         .collect();
-    let mut args = vec![json!(o)];
+    let mut args = vec![o.clone()];
     args.extend(names.iter().map(|x| json!(x)));
     json!({"op": "faq", "args": [], "output_idx": names, "ranges": ranges, "expr": {"op": "index", "args": args}})
 }

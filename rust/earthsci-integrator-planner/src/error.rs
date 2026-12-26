@@ -100,6 +100,7 @@ pub mod codes {
     pub const UNSUPPORTED_BOUND_REFERENCE: &str = "unsupported_bound_reference";
     pub const UNSUPPORTED_RELAX_ADJOINT: &str = "unsupported_relax_adjoint";
     pub const UNSUPPORTED_SUBCYCLE_ADJOINT: &str = "unsupported_subcycle_adjoint";
+    pub const UNSUPPORTED_LIFT: &str = "unsupported_lift";
     pub const SUBCYCLE_GROUP_INVALID: &str = "subcycle_group_invalid";
     pub const SUBCYCLE_GROUP_COUPLED: &str = "subcycle_group_coupled";
     pub const SUBCYCLE_HOLD_INVALID: &str = "subcycle_hold_invalid";
@@ -200,6 +201,7 @@ pub mod codes {
         UNSUPPORTED_BOUND_REFERENCE,
         UNSUPPORTED_RELAX_ADJOINT,
         UNSUPPORTED_SUBCYCLE_ADJOINT,
+        UNSUPPORTED_LIFT,
         SUBCYCLE_GROUP_INVALID,
         SUBCYCLE_GROUP_COUPLED,
         SUBCYCLE_HOLD_INVALID,
