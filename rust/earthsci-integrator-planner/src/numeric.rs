@@ -1523,6 +1523,14 @@ impl Program {
         r
     }
 
+    /// Every element of the canonical state the program reads, with the
+    /// program's state slot it is read into.
+    pub fn read_slots(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        self.read_map
+            .iter()
+            .flat_map(|&(start, off, len)| (0..len).map(move |k| (start + k, off + k)))
+    }
+
     fn fill_cells(
         &self,
         s: &mut CellScratch,

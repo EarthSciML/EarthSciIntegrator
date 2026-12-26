@@ -124,6 +124,19 @@ impl LaneDoc {
         })
     }
 
+    /// A call's buffers, for cells of `d` sets: one of the pool's or new.
+    fn scratch(&self, d: usize) -> Scratch {
+        let popped = self.pool.lock().expect("lane pool").pop();
+        popped.unwrap_or_else(|| Scratch {
+            ws: self.lanes.new_workspace(),
+            u: vec![0.0; self.u_len],
+            aux: vec![0.0; self.aux_len],
+            du: vec![0.0; self.u_len],
+            p: vec![0.0; self.p_of.len()],
+            cells: vec![1; d.max(1) * self.lanes.capacity()],
+        })
+    }
+
     fn block_offset(&self, name: &str) -> Option<usize> {
         self.lanes.layout().block(name).map(|b| b.offset)
     }
@@ -149,15 +162,7 @@ impl LaneDoc {
     ) -> Result<(), String> {
         let cap = self.lanes.capacity();
         let d = coords.first().map_or(0, Vec::len);
-        let popped = self.pool.lock().expect("lane pool").pop();
-        let mut s = popped.unwrap_or_else(|| Scratch {
-            ws: self.lanes.new_workspace(),
-            u: vec![0.0; self.u_len],
-            aux: vec![0.0; self.aux_len],
-            du: vec![0.0; self.u_len],
-            p: vec![0.0; self.p_of.len()],
-            cells: vec![1; d.max(1) * cap],
-        });
+        let mut s = self.scratch(d);
         let put = |buf: &mut [f64], fills: &[(usize, Source)]| {
             for &(off, src) in fills {
                 for l in 0..nb {
@@ -575,7 +580,7 @@ pub(crate) enum Doc {
 
 /// One cell's evaluation, made by the cell's own integration and served
 /// together with the other lanes of its pool ([`Batcher`]).
-struct Request {
+pub(crate) struct Request {
     target: Target,
     /// The lane's `u` and `aux` columns, in the program's fill order.
     u: Vec<f64>,
@@ -583,6 +588,25 @@ struct Request {
     p: Vec<f64>,
     t: f64,
     fs: earthsci_ast::ForcingSet,
+}
+
+impl Request {
+    /// Whether two requests of one document can be lanes of one call: the
+    /// same forcing set and the same parameters, bit for bit.
+    pub(crate) fn shares_call(&self, r: &Request) -> bool {
+        self.fs.epoch() == r.fs.epoch()
+            && self.p.len() == r.p.len()
+            && self
+                .p
+                .iter()
+                .zip(&r.p)
+                .all(|(a, b)| a.to_bits() == b.to_bits())
+    }
+
+    /// Sets the element `at` of the lane's column.
+    pub(crate) fn set(&mut self, at: usize, value: f64) {
+        self.u[at] = value;
+    }
 }
 
 /// What a request evaluates: a document of a `dt_scope` leaf's operator at
@@ -767,15 +791,7 @@ impl LaneDoc {
         let cap = self.lanes.capacity();
         let d = reqs.first().map_or(0, |r| r.target.coords().len());
         let nblocks = self.u_len / cap.max(1);
-        let popped = self.pool.lock().expect("lane pool").pop();
-        let mut s = popped.unwrap_or_else(|| Scratch {
-            ws: self.lanes.new_workspace(),
-            u: vec![0.0; self.u_len],
-            aux: vec![0.0; self.aux_len],
-            du: vec![0.0; self.u_len],
-            p: vec![0.0; self.p_of.len()],
-            cells: vec![1; d.max(1) * cap],
-        });
+        let mut s = self.scratch(d);
         let mut out = Vec::with_capacity(reqs.len());
         let column = |s: &Scratch, l: usize| (0..nblocks).map(|o| s.du[o * cap + l]).collect();
         for chunk in reqs.chunks(cap.max(1)) {
@@ -1144,13 +1160,7 @@ fn serve_requests(pending: &[(usize, Request)]) -> Vec<Result<Vec<f64>, String>>
         let r = &pending[k].1;
         let same = |g: &Vec<usize>| {
             let q = &pending[g[0]].1;
-            q.target.same_document(&r.target)
-                && q.fs.epoch() == r.fs.epoch()
-                && q.p.len() == r.p.len()
-                && q.p
-                    .iter()
-                    .zip(&r.p)
-                    .all(|(a, b)| a.to_bits() == b.to_bits())
+            q.target.same_document(&r.target) && q.shares_call(r)
         };
         match groups.iter_mut().find(|g| same(g)) {
             Some(g) => g.push(k),
@@ -1458,7 +1468,7 @@ impl CellLanes {
     /// The request of an evaluation of the document at `cell` with the
     /// whole-domain state `u`, parameters `p` (the program's), time `t` and
     /// forcing set `fs`: the cell's column of `u`.
-    fn request(
+    pub(crate) fn request(
         self: &Arc<Self>,
         u: &[f64],
         p: &[f64],
@@ -1518,6 +1528,72 @@ impl CellLanes {
         Ok(())
     }
 
+    /// The position in `cell`'s column of each whole-domain element it holds,
+    /// and the element of a result's column of each it writes.
+    pub(crate) fn positions(&self, cell: &[i32]) -> (HashMap<usize, usize>, HashMap<usize, usize>) {
+        let offs: Vec<usize> = (0..self.axes.len()).map(|k| self.offset(k, cell)).collect();
+        let inputs = self.gather.iter().enumerate();
+        let outputs = self.scatter.iter();
+        (
+            inputs
+                .map(|(at, &(slot, k))| (slot + offs[k], at))
+                .collect(),
+            outputs.map(|&(o, slot, k)| (slot + offs[k], o)).collect(),
+        )
+    }
+
+    /// Serves `reqs` (one document, one forcing set, equal parameters) and
+    /// hands each one's result to `sink`, with its place in `reqs`: element
+    /// `o` of its column is `du[o * stride + lane]` of `(du, stride, lane)`;
+    /// `None` where its evaluation failed.
+    pub(crate) fn eval_columns(
+        &self,
+        reqs: &[&Request],
+        sink: &mut dyn FnMut(usize, Option<(&[f64], usize, usize)>),
+    ) {
+        MAX_GROUP_LANES.fetch_max(reqs.len(), std::sync::atomic::Ordering::Relaxed);
+        let d = self.extents.len();
+        let mut at = 0;
+        for k in self.sizes.cover(reqs.len()) {
+            let (doc, take) = self.program(k, reqs.len() - at);
+            for part in reqs[at..at + take].chunks(doc.lanes.capacity()) {
+                let mut s = doc.scratch(d);
+                match doc.eval_chunk(&mut s, part, d) {
+                    Ok(()) => {
+                        for l in 0..part.len() {
+                            sink(at + l, Some((&s.du, doc.lanes.capacity(), l)));
+                        }
+                        doc.pool.lock().expect("lane pool").push(s);
+                    }
+                    Err(_) => {
+                        doc.pool.lock().expect("lane pool").push(s);
+                        for (l, col) in doc.eval_requests(part).into_iter().enumerate() {
+                            sink(at + l, col.as_deref().ok().map(|c| (c, 1, 0)));
+                        }
+                    }
+                }
+                at += part.len();
+            }
+        }
+    }
+
+    /// The program of size `k` of the sizes, and how many of `rest` lanes a
+    /// call of that size takes.
+    fn program(&self, k: usize, rest: usize) -> (&LaneDoc, usize) {
+        let cap = self.sizes.sizes()[k];
+        let take = cap.min(rest);
+        let doc = self.docs[k]
+            .get_or_init(|| self.source.build(cap))
+            .as_ref()
+            .unwrap_or_else(|| self.first());
+        GROUP_CALLS.fetch_add(
+            take.div_ceil(doc.lanes.capacity()),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        GROUP_LANES_SERVED.fetch_add(take, std::sync::atomic::Ordering::Relaxed);
+        (doc, take)
+    }
+
     /// The program of the smallest size, which is always built.
     fn first(&self) -> &LaneDoc {
         self.docs[0]
@@ -1533,18 +1609,8 @@ impl CellLanes {
         MAX_GROUP_LANES.fetch_max(reqs.len(), std::sync::atomic::Ordering::Relaxed);
         let mut out = Vec::with_capacity(reqs.len());
         for k in self.sizes.cover(reqs.len()) {
-            let cap = self.sizes.sizes()[k];
-            let take = cap.min(reqs.len() - out.len());
+            let (doc, take) = self.program(k, reqs.len() - out.len());
             let part = &reqs[out.len()..out.len() + take];
-            let doc = self.docs[k]
-                .get_or_init(|| self.source.build(cap))
-                .as_ref()
-                .unwrap_or_else(|| self.first());
-            GROUP_CALLS.fetch_add(
-                take.div_ceil(doc.lanes.capacity()),
-                std::sync::atomic::Ordering::Relaxed,
-            );
-            GROUP_LANES_SERVED.fetch_add(take, std::sync::atomic::Ordering::Relaxed);
             out.extend(doc.eval_requests(part));
         }
         out
@@ -1810,6 +1876,11 @@ pub(crate) struct NodeLane {
     progressed: bool,
     /// The lane's runs in this round.
     runs: usize,
+    /// The solve's passes the current run handed over at loop `.0`, with the
+    /// effects made before them, and whether an evaluation of handed-over
+    /// passes failed, after which the lane runs the node alone.
+    kernel: Option<(usize, RunEffects, Box<crate::algebraic::RelaxJob>)>,
+    kernel_failed: bool,
 }
 
 /// The most evaluations a lane's run of a node may take from those served
@@ -1904,7 +1975,9 @@ impl NodeLane {
     /// or stopped without taking any of those served after the run before
     /// it (its requests are not made again the same, bit for bit).
     pub(crate) fn run_alone(&self) -> bool {
-        self.hits > NODE_RUN_HITS || (self.stopped && self.runs > 1 && !self.progressed)
+        self.kernel_failed
+            || self.hits > NODE_RUN_HITS
+            || (self.stopped && self.runs > 1 && !self.progressed)
     }
 
     /// Whether the run that just ended stopped at an evaluation.
@@ -2090,10 +2163,59 @@ pub(crate) fn node_loop_save<S: 'static>(id: usize, effect_checkpoint: usize, s:
     });
 }
 
+/// Whether the calling thread is in a lane's run of a node round that can
+/// hand a solve's passes over ([`node_kernel`]).
+pub(crate) fn node_kernels() -> bool {
+    node_stopped() == Some(false)
+}
+
+/// Hands the passes of the solve at loop `id` ([`node_loop`]) over to be
+/// made together with the other lanes' ([`serve_node_round`]), and stops the
+/// run; the lane's next run finds them made at that loop.
+pub(crate) fn node_kernel(
+    id: usize,
+    effect_checkpoint: usize,
+    job: Box<crate::algebraic::RelaxJob>,
+) {
+    NODE_RUN.with(|n| {
+        let mut n = n.borrow_mut();
+        let nl = n.as_mut().expect("in a node round");
+        nl.stopped = true;
+        let effects = nl.effects[..effect_checkpoint].to_vec();
+        nl.kernel = Some((id, effects, job));
+    });
+}
+
+/// Makes the passes the lanes' runs handed over.
+fn serve_kernels(lanes: &mut [&mut NodeLane]) {
+    let mut at = Vec::new();
+    let mut jobs = Vec::new();
+    for (l, nl) in lanes.iter_mut().enumerate() {
+        if let Some((id, effects, job)) = nl.kernel.take() {
+            at.push((l, id, effects));
+            jobs.push(job);
+        }
+    }
+    if jobs.is_empty() {
+        return;
+    }
+    crate::algebraic::relax_lanes(&mut jobs);
+    for ((l, id, effects), job) in at.into_iter().zip(jobs) {
+        match job.saved() {
+            Some(s) => {
+                lanes[l].loops.insert(id, (s, effects));
+                lanes[l].progressed = true;
+            }
+            None => lanes[l].kernel_failed = true,
+        }
+    }
+}
+
 /// Serves the requests the lanes of a node round collected (`pending`, by
 /// lane), one lane-program call per document, forcing set and parameter
 /// vector, and hands each lane its columns.
 pub(crate) fn serve_node_round(lanes: &mut [&mut NodeLane]) {
+    serve_kernels(lanes);
     let mut pending: Vec<(usize, Request)> = Vec::new();
     for (l, nl) in lanes.iter_mut().enumerate() {
         pending.extend(nl.take_pending().into_iter().map(|r| (l, r)));
