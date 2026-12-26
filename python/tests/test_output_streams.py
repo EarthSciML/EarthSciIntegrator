@@ -581,6 +581,51 @@ def test_outputs_in_memory_inside_a_macro_step_that_fails(
     assert (writing.accepted, writing.rejected) == (silent.accepted, silent.rejected)
 
 
+@pytest.mark.parametrize("last_time", [np.inf, 17.0])
+def test_files_and_outputs_need_no_history(tmp_path, monkeypatch, last_time):
+    """A run without history has no room for a record of a step or of a clip. Its streams,
+    restart files and outputs, those of a failed macro step included, are those of one with it."""
+    import msgpack
+
+    sizes = []
+
+    def noted(*args, **options):
+        sizes.append((options["steps"], options["clips"]))
+        return buffers(*args, **options)
+
+    buffers = driver.record_buffers
+    monkeypatch.setattr(driver, "record_buffers", noted)
+    found = []
+    for history in (True, False):
+        directory = tmp_path / str(history)
+        options = INTERIOR["Tsit5"] | {"domain": Domain(nonnegative="all", on_violation="clip")}
+        spec, own = interior_run(directory, options, last_time=last_time)
+        spec = replace(
+            spec,
+            output_times=np.array([5.0, 10.0, 13.0, 20.0]),
+            options=replace(spec.options, history=history),
+        )
+        result = run(restarting(streamed(spec, own), directory / "files", (10.0,)))
+        assert result.succeeded == np.isinf(last_time)
+        (file,) = files_in(directory / "files")
+        stored = msgpack.unpackb(file.read_bytes())
+        found.append((result, stored, read_stream(spec.problem, own)))
+    (whole, stored, records), (result, stored_without, records_without) = found
+    assert sizes[0][0] > 0
+    assert set(sizes[len(sizes) // 2 :]) == {(0, 0)}
+    assert result.tape is None
+    np.testing.assert_array_equal(result.times, whole.times)
+    np.testing.assert_array_equal(records_without[0], records[0])
+    # The two are different programs.
+    np.testing.assert_allclose(result.states, whole.states, rtol=1e-13)
+    np.testing.assert_allclose(records_without[1], records[1], rtol=1e-13)
+    np.testing.assert_array_equal(records_without[1], result.states[[0, 1, 3]])
+    for count in ("accepted", "rejected", "rhs_calls"):
+        assert stored_without[count] == stored[count], count
+        assert getattr(result, count) == getattr(whole, count), count
+    assert stored_without["checkpoint"]["u"] == pytest.approx(stored["checkpoint"]["u"], rel=1e-13)
+
+
 @pytest.mark.parametrize("options", [{"alg": "Tsit5", "dt": 1.7}, INTERIOR["Tsit5"]])
 def test_outputs_before_the_limit_of_attempts(tmp_path, options):
     """The leaf ends between its steps, and not in one."""
