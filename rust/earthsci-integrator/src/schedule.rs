@@ -34,6 +34,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 /// The default number of a grouped subcycle's groups run as lanes of one
@@ -5518,6 +5519,59 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         }
     }
 
+    /// The threads and lanes that run a grouped subcycle's groups.
+    fn group_shape(&self, groups: &[GroupRun]) -> (usize, usize) {
+        let of = |n: &AtomicUsize| n.load(Ordering::Relaxed).min(groups.len());
+        (of(&self.sched.group_threads), of(&self.sched.group_lanes))
+    }
+
+    /// Whether the groups can run other than one after another.
+    fn groups_concurrent(&self, groups: &[GroupRun]) -> bool {
+        self.adj.is_none() && self.sample.is_none() && groups.iter().all(|gr| gr.writes.is_some())
+    }
+
+    /// How the groups run in batches on a thread, when they do: by the lane
+    /// kernel where their children are leaves it serves (D232), else by
+    /// their nodes (D252, D318), where every group's child is made of nodes
+    /// a batch serves.
+    fn group_lockstep(
+        &self,
+        groups: &[GroupRun],
+        after: usize,
+        limits: &Option<usize>,
+        tolerance: Option<&GroupTolerance>,
+        threads: usize,
+        lanes: usize,
+    ) -> Option<lockstep::Lockstep> {
+        let min = self.sched.group_min_lockstep.load(Ordering::Relaxed);
+        if !self.groups_concurrent(groups) {
+            return None;
+        }
+        lockstep_batch(lanes, groups.len(), threads, min)?;
+        if let Some(leaves) = self.lockstep_leaves(groups, after, limits, tolerance) {
+            return Some(lockstep::Lockstep::Leaves(leaves));
+        }
+        NodeRounds::from(self.sched.group_nodes.load(Ordering::Relaxed))
+            .lockstep()
+            .filter(|_| self.lockstep_nodes(groups, limits, tolerance))
+    }
+
+    /// The run of this executor's groups: what each starts with.
+    fn group_seed(&self) -> ExecSeed<'_, T> {
+        ExecSeed {
+            sched: self.sched,
+            problem: self.problem,
+            initial_defaults: self.initial_defaults,
+            p: &self.p,
+            macro_index: self.macro_index,
+            macro_dt: self.macro_dt,
+            tight_newton: self.tight_newton,
+            every_last: &self.every_last,
+            t_start: self.t_start,
+            min_map_time: self.min_map_time,
+        }
+    }
+
     /// A grouped subcycle's groups on `threads` threads (D208). Each group
     /// starts from the subcycle's initial state, parameters and persistent
     /// state, with an empty tape. The groups are independent (rule 23, and
@@ -5557,18 +5611,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         let first_failed = AtomicUsize::new(usize::MAX);
         let slots: Vec<Mutex<Option<GroupDone<T>>>> =
             groups.iter().map(|_| Mutex::new(None)).collect();
-        let seed = ExecSeed {
-            sched: self.sched,
-            problem: self.problem,
-            initial_defaults: self.initial_defaults,
-            p: &self.p,
-            macro_index: self.macro_index,
-            macro_dt: self.macro_dt,
-            tight_newton: self.tight_newton,
-            every_last: &self.every_last,
-            t_start: self.t_start,
-            min_map_time: self.min_map_time,
-        };
+        let seed = self.group_seed();
         let persist: &[LeafPersist] = &*self.persist;
         let u0: &[T] = u;
         // Group `g` on the model state `uu` and persistent state `pp`, a
@@ -5662,21 +5705,30 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                             t1,
                             &first_failed,
                         ),
-                        lockstep::Lockstep::Direct { compact } => lockstep::direct_batch(
-                            &seed,
-                            groups,
-                            batch,
-                            sets,
-                            spec,
-                            after,
-                            *compact,
-                            u0,
-                            &model,
-                            persist,
-                            t0,
-                            t1,
-                            &first_failed,
-                        ),
+                        lockstep::Lockstep::Direct { compact } => {
+                            let batch: Vec<_> = batch.iter().map(|&g| (0, g)).collect();
+                            let mut column = [lockstep::BatchColumn {
+                                seed: &seed,
+                                u0,
+                                model: &mut model.borrow_mut(),
+                                persist,
+                                first_failed: &first_failed,
+                            }];
+                            lockstep::direct_batch(
+                                &mut column,
+                                groups,
+                                &batch,
+                                sets,
+                                spec,
+                                after,
+                                *compact,
+                                t0,
+                                t1,
+                            )
+                            .into_iter()
+                            .map(|(_, g, done, runs)| (g, done, runs))
+                            .collect()
+                        }
                     };
                     // Each group's share of the batch's time, by attempts
                     // (D216 orders groups by cost; it changes no result).
@@ -5773,14 +5825,24 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 }
             });
         }
+        let done = slots
+            .into_iter()
+            .map(|slot| slot.into_inner().expect("group slot"));
+        self.merge_groups(groups, done, u)
+    }
+
+    /// Merges the groups' runs `done` in group order ([`Exec::groups_parallel`]).
+    fn merge_groups(
+        &mut self,
+        groups: &[GroupRun],
+        done: impl IntoIterator<Item = Option<GroupDone<T>>>,
+        u: &mut [T],
+    ) -> Result<Vec<usize>, Error> {
         let mut counts = Vec::with_capacity(groups.len());
-        for (gr, slot) in groups.iter().zip(slots) {
+        for (gr, d) in groups.iter().zip(done) {
             // Every group up to the first failed one ran to its end: the
             // merge returns at that one, before any stopped or skipped group.
-            let d = slot
-                .into_inner()
-                .expect("group slot")
-                .expect("every group before a failed one ran");
+            let d = d.expect("every group before a failed one ran");
             let writes = gr.writes.as_deref().expect("checked by the caller");
             put_own(u, writes, &d.values);
             for (&k, persist) in gr.leaves.iter().zip(d.persist) {
@@ -6459,45 +6521,10 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                         "subcycle {id}: neither limits nor tolerance"
                     )));
                 }
-                let threads = self
-                    .sched
-                    .group_threads
-                    .load(std::sync::atomic::Ordering::Relaxed)
-                    .min(groups.len());
-                let lanes = self
-                    .sched
-                    .group_lanes
-                    .load(std::sync::atomic::Ordering::Relaxed)
-                    .min(groups.len());
-                let concurrent = self.adj.is_none()
-                    && self.sample.is_none()
-                    && groups.iter().all(|gr| gr.writes.is_some());
-                // D232: lock-step batches where the groups' children are
-                // leaves the lane kernel serves; elsewhere the pooled
-                // batches of D231 only when asked for.
-                let min_cap = self
-                    .sched
-                    .group_min_lockstep
-                    .load(std::sync::atomic::Ordering::Relaxed);
-                // D252: elsewhere lock-step batches of nodes, where every
-                // group's child is made of the nodes they serve.
-                let lockstep = (concurrent
-                    && lockstep_batch(lanes, groups.len(), threads, min_cap).is_some())
-                .then(
-                    || match self.lockstep_leaves(groups, *after, limits, tolerance.as_ref()) {
-                        Some(leaves) => Some(lockstep::Lockstep::Leaves(leaves)),
-                        None => {
-                            let rounds = self
-                                .sched
-                                .group_nodes
-                                .load(std::sync::atomic::Ordering::Relaxed);
-                            NodeRounds::from(rounds)
-                                .lockstep()
-                                .filter(|_| self.lockstep_nodes(groups, limits, tolerance.as_ref()))
-                        }
-                    },
-                )
-                .flatten();
+                let (threads, lanes) = self.group_shape(groups);
+                let concurrent = self.groups_concurrent(groups);
+                let lockstep =
+                    self.group_lockstep(groups, *after, limits, tolerance.as_ref(), threads, lanes);
                 let pooled = self
                     .sched
                     .group_pooled
@@ -8528,8 +8555,8 @@ fn walk_columns<T: Scalar>(
         let i = next;
         let child = &children[i];
         let alone = children[i..].iter().take_while(|n| !meets(n)).count();
-        if alone > 0 || !matches!(child, SNode::Sequence { .. }) {
-            next += alone.max(1);
+        if alone > 0 {
+            next += alone;
             each_lane(lanes, |c, ex, u| {
                 (i..next).try_for_each(|i| {
                     ex.exec_child(children, increments, i, &mut histories[c], u, t0, t1)
@@ -8538,17 +8565,145 @@ fn walk_columns<T: Scalar>(
             continue;
         }
         next += 1;
+        let together = columns_together(child, lanes);
+        if together.is_none() && !matches!(child, SNode::Sequence { .. }) {
+            each_lane(lanes, |c, ex, u| {
+                ex.exec_child(children, increments, i, &mut histories[c], u, t0, t1)
+            })?;
+            continue;
+        }
         let mut entries = Vec::with_capacity(lanes.len());
         each_lane(lanes, |c, ex, u| {
             entries.push(ex.enter_child(children, increments, i, &histories[c], u, t0)?);
             Ok(())
         })?;
-        walk_columns(child, lanes, t0, t1)?;
+        match together {
+            Some(compact) => groups_of_columns(child, lanes, compact, t0, t1)?,
+            None => walk_columns(child, lanes, t0, t1)?,
+        }
         let mut entries = entries.into_iter();
         each_lane(lanes, |c, ex, u| {
             let entry = entries.next().expect("an entry per lane");
             ex.leave_child(children, increments, i, &mut histories[c], u, entry, Ok(()))
         })?;
+    }
+    Ok(())
+}
+
+/// Whether the groups of every column run `node` in one batch of the direct
+/// driver: where the groups of a column run in one, on one thread. The value
+/// is the driver's `compact`.
+fn columns_together<T: Scalar>(node: &SNode, lanes: &[ColumnLane<'_, T>]) -> Option<bool> {
+    let SNode::GroupedSubcycle {
+        groups,
+        limits,
+        after,
+        tolerance,
+        ..
+    } = node
+    else {
+        return None;
+    };
+    let ex = &lanes.first().filter(|_| lanes.len() > 1)?.ex;
+    let (threads, width) = ex.group_shape(groups);
+    if threads > 1 {
+        return None;
+    }
+    match ex.group_lockstep(groups, *after, limits, tolerance.as_ref(), threads, width)? {
+        lockstep::Lockstep::Direct { compact } => Some(compact),
+        _ => None,
+    }
+}
+
+/// Runs the grouped subcycle `node` for every lane as [`Exec::exec_node`]
+/// does for one, the groups of all columns in one batch of the direct driver.
+fn groups_of_columns<T: Scalar>(
+    node: &SNode,
+    lanes: &mut [ColumnLane<'_, T>],
+    compact: bool,
+    t0: f64,
+    t1: f64,
+) -> Result<(), (usize, Error)> {
+    let SNode::GroupedSubcycle {
+        id,
+        sets,
+        groups,
+        limits,
+        after,
+        ..
+    } = node
+    else {
+        unreachable!("columns_together takes grouped subcycles only");
+    };
+    let _node = crate::profile::node(id);
+    let paths: Vec<String> = lanes.iter_mut().map(|lane| lane.ex.path(id)).collect();
+    let _profile = crate::profile::group(id, groups.len());
+    // As for one column: the parameters a map has changed get a scope.
+    let params: Vec<_> = lanes.iter().map(|lane| lane.ex.p.clone()).collect();
+    let _scopes: Vec<_> = (params.iter().zip(&*lanes))
+        .filter_map(|(p, lane)| match p {
+            ExecParams::Owned(p) if !crate::planned::ParamScope::has_binding_buffers(p) => {
+                let arrays = has_array_parameters(&lane.ex.problem.param_names);
+                Some(crate::planned::ParamScope::enter_with_binding_buffers(
+                    p, arrays,
+                ))
+            }
+            _ => None,
+        })
+        .collect();
+    let failed: Vec<_> = (lanes.iter())
+        .map(|_| AtomicUsize::new(usize::MAX))
+        .collect();
+    let mut done: Vec<Vec<Option<GroupDone<T>>>> = (lanes.iter())
+        .map(|_| groups.iter().map(|_| None).collect())
+        .collect();
+    {
+        let sched = lanes[0].ex.sched;
+        let spec = &sched.limits[limits.expect("checked by columns_together")];
+        let seeds: Vec<_> = lanes.iter().map(|lane| lane.ex.group_seed()).collect();
+        let mut models: Vec<Vec<T>> = lanes.iter().map(|lane| lane.u.to_vec()).collect();
+        let mut columns: Vec<_> = (lanes.iter().zip(&seeds))
+            .zip(models.iter_mut().zip(&failed))
+            .map(
+                |((lane, seed), (model, first_failed))| lockstep::BatchColumn {
+                    seed,
+                    u0: &*lane.u,
+                    model,
+                    persist: &*lane.ex.persist,
+                    first_failed,
+                },
+            )
+            .collect();
+        let batch: Vec<_> = (0..lanes.len())
+            .flat_map(|c| (0..groups.len()).map(move |g| (c, g)))
+            .collect();
+        let ran = lockstep::direct_batch(
+            &mut columns,
+            groups,
+            &batch,
+            sets,
+            spec,
+            *after,
+            compact,
+            t0,
+            t1,
+        );
+        for (c, g, d, _) in ran {
+            done[c][g] = Some(d);
+        }
+    }
+    for (c, ((lane, done), path)) in lanes.iter_mut().zip(done).zip(paths).enumerate() {
+        let counts = lane
+            .ex
+            .merge_groups(groups, done, lane.u)
+            .map_err(|e| (c, e))?;
+        lane.ex.tape_out.push(TapeRecord::Subcycle {
+            path,
+            t: t0,
+            dt: t1 - t0,
+            n: counts.iter().sum(),
+            groups: Some(counts),
+        });
     }
     Ok(())
 }

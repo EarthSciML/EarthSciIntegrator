@@ -1767,6 +1767,113 @@ fn lockstep_nodes_match_groups_alone() {
     );
 }
 
+/// The columns of a lifted run whose groups the direct driver takes in one
+/// batch have the bits of each column run alone with every group alone, the
+/// columns' parameters and run-time arrays unlike. Lanes of several columns
+/// share calls: a call holds more lanes than a column has groups.
+#[test]
+fn groups_of_several_columns_share_calls() {
+    let _hook = REFUSE_HOOK.lock().unwrap_or_else(|e| e.into_inner());
+    use earthsci_integrator::lifted::{load_lifted_plan_files_with_array_inputs, LiftedSpec};
+    use std::sync::atomic::Ordering::Relaxed;
+    const X: usize = 4;
+    const N: usize = 12;
+    for (case, solve) in [("relax", relax_solve(80)), ("newton", newton_solve())] {
+        let path = node_inputs(&format!("columns_{case}"), N, solve, |c| c);
+        let dir = path.parent().unwrap();
+        let read = |name: &str| -> Value {
+            serde_json::from_slice(&std::fs::read(dir.join(name)).unwrap()).unwrap()
+        };
+        let mut column = read("model.esm");
+        let vars = &mut column["models"]["Salt"]["variables"];
+        // A scalar beside the arrays: the total's inflow, scaled.
+        vars["gain"] = json!({"type": "parameter", "default": 1.0});
+        let by_x = |v: &Value, f: &dyn Fn(usize, f64) -> f64| -> Value {
+            fn each(v: &Value, f: &dyn Fn(f64) -> f64) -> Value {
+                match v {
+                    Value::Array(a) => a.iter().map(|v| each(v, f)).collect(),
+                    v => json!(f(v.as_f64().unwrap())),
+                }
+            }
+            (0..X).map(|x| each(v, &|v| f(x, v))).collect()
+        };
+        let mut surface = json!({"gain": {"type": "parameter", "shape": ["x"],
+            "default": (0..X).map(|x| 1.0 + 0.1 * x as f64).collect::<Vec<_>>()}});
+        for (name, shape) in [
+            ("Tin", json!(["x", "cell", "salt"])),
+            ("r", json!(["x", "cell"])),
+        ] {
+            let f: &dyn Fn(usize, f64) -> f64 = if name == "r" {
+                &|x, v| v * (1.0 + 0.2 * x as f64)
+            } else {
+                &|x, v| v + 0.3 * x as f64
+            };
+            surface[name] = json!({"type": "parameter", "shape": shape,
+                "default": by_x(&vars[name]["default"], f)});
+        }
+        let flow = &mut column["models"]["Salt"]["equations"][0]["rhs"]["expr"];
+        *flow = json!({"op": "*", "args": ["gain", flow.take()]});
+        column.as_object_mut().unwrap().remove("solver");
+        let mut sets = column["index_sets"].clone();
+        sets["x"] = json!({"kind": "interval", "size": X});
+        let couple = |name: &str| {
+            json!({"type": "variable_map", "transform": "param_to_var",
+                "from": format!("Surface.{name}"), "to": format!("Salt.{name}")})
+        };
+        let host = json!({
+            "esm": "2.6.0", "metadata": {"name": "Host"}, "index_sets": sets,
+            "models": {
+                "Salt": {"ref": "./column.esm", "model": "Salt", "lift_over": ["x"]},
+                "Surface": {"variables": surface, "equations": []}
+            },
+            "coupling": [couple("gain"), couple("Tin"), couple("r")]
+        });
+        let mut rc = read("run.json");
+        rc["esm_integrator"] = json!("0.2.0");
+        rc["model"] = json!("host.esm");
+        rc["lifts"] = json!("recorded");
+        rc["time"] = json!({"start": 0, "duration": 2});
+        for (name, v) in [
+            ("column.esm", &column),
+            ("host.esm", &host),
+            ("lifted.json", &rc),
+        ] {
+            std::fs::write(dir.join(name), serde_json::to_vec(v).unwrap()).unwrap();
+        }
+        let files = plan(&dir.join("lifted.json"), &Options::default(), &AstDiffBands)
+            .unwrap_or_else(|e| panic!("{case}: {e}"))
+            .files()
+            .unwrap();
+        let arrays = ["Salt.Tin".to_string(), "Salt.r".to_string()];
+        let loaded =
+            load_lifted_plan_files_with_array_inputs::<f64>(&files, &Default::default(), &arrays)
+                .unwrap();
+        let mut spec = LiftedSpec::new(loaded, None).unwrap();
+        spec.spec.set_min_lockstep_lanes(2);
+        spec.spec.set_node_rounds(NodeRounds::Off);
+        let bits = |spec: &LiftedSpec<f64>| -> Vec<Vec<u64>> {
+            let run = spec.forward().unwrap_or_else(|e| panic!("{case}: {e}"));
+            (run.outputs.iter())
+                .map(|(_, u)| u.iter().map(|x| x.to_bits()).collect())
+                .collect()
+        };
+        let alone = bits(&spec);
+        for rounds in [NodeRounds::Direct, NodeRounds::DirectMasked] {
+            spec.spec.set_node_rounds(rounds);
+            for chunk in [1, 3, X] {
+                spec.set_chunk(chunk);
+                earthsci_integrator::lanes::MAX_GROUP_LANES.store(0, Relaxed);
+                assert_eq!(bits(&spec), alone, "{case}, {rounds:?}, {chunk} columns");
+                let most = earthsci_integrator::lanes::MAX_GROUP_LANES.load(Relaxed);
+                assert!(
+                    chunk == 1 || most > N,
+                    "{case}, {rounds:?}: {most} lanes at most"
+                );
+            }
+        }
+    }
+}
+
 /// Inside a group, a held sample is defined where its leaf reads it
 /// (spec/methods.md §18.5, D283): with the leaf's inflow held, whatever the
 /// sample holds at the other groups' elements, the run is the same bit for

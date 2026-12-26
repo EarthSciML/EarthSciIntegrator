@@ -16,25 +16,34 @@ use crate::lanes::{CellLanes, Request};
 use std::cell::Cell;
 use std::rc::Rc;
 
-/// One lane of a wide evaluation: the group, its cell, and the state,
-/// parameters, time and handed-on values its node evaluates at.
-pub(crate) struct WidePoint<'a> {
+/// One lane of a wide evaluation: the column of a lifted run it is of (0 in
+/// any other run), the group, its cell, and the state, parameters, time and
+/// handed-on values its node evaluates at.
+pub(crate) struct WidePoint<'a, T> {
+    pub(crate) column: usize,
     pub(crate) group: usize,
+    pub(crate) u: &'a [T],
     pub(crate) cell: &'a [i32],
     pub(crate) p: &'a [f64],
     pub(crate) t: f64,
     pub(crate) store: &'a Store,
 }
 
-/// Where the inputs of a group's column come from, and the request that
-/// holds the column between evaluations.
+/// Where the inputs of a group's column come from.
 pub(super) struct GroupInputs {
     /// `(position in the column, element of the model state)`.
     model: Vec<(usize, usize)>,
     /// `(position in the column, span, observed, element, its place among
     /// the group's elements of the observed)`.
     handed: Vec<(usize, usize, usize, usize, usize)>,
-    request: Option<Request>,
+}
+
+/// The inputs of the groups of one subcycle's sets, by group, and the
+/// request each lane (column and group) keeps between evaluations.
+#[derive(Default)]
+pub(super) struct SetInputs {
+    groups: HashMap<usize, GroupInputs>,
+    requests: HashMap<(usize, usize), Request>,
 }
 
 /// What the lanes with one parameter vector and one forcing share.
@@ -61,8 +70,7 @@ impl<'a> Base<'a> {
     }
 }
 
-/// The inputs of the groups of one subcycle's sets, by group.
-type InputsBySets = Vec<(Vec<String>, HashMap<usize, GroupInputs>)>;
+type InputsBySets = Vec<(Vec<String>, SetInputs)>;
 
 #[derive(Default)]
 pub(super) struct WideInputs(Mutex<InputsBySets>);
@@ -213,7 +221,7 @@ impl PlannedFrozen {
         doc.cell_lanes(&*doc.cells_over(sets)?, cell)
     }
 
-    fn group_inputs(&self, lanes: &CellLanes, point: &WidePoint<'_>) -> Option<GroupInputs> {
+    fn group_inputs<T>(&self, lanes: &CellLanes, point: &WidePoint<'_, T>) -> Option<GroupInputs> {
         let doc = self.wide_doc();
         let (at, _) = lanes.positions(point.cell);
         let mut model = Vec::new();
@@ -242,22 +250,17 @@ impl PlannedFrozen {
                 handed.push((k, key, m, e, place));
             }
         }
-        Some(GroupInputs {
-            model,
-            handed,
-            request: None,
-        })
+        Some(GroupInputs { model, handed })
     }
 
-    /// Evaluates the document for each of `points` at the model state `u`,
+    /// Evaluates the document for each of `points`,
     /// `batch` lanes a time when the calls keep the batch's width (`None`:
     /// only as many as there are points). `None` where a group's evaluation
     /// cannot be a lane; then each lane's node evaluates it.
     pub(crate) fn evaluate_wide<T: Scalar>(
         &self,
         sets: &[String],
-        u: &[T],
-        points: &[WidePoint<'_>],
+        points: &[WidePoint<'_, T>],
         batch: Option<usize>,
     ) -> Option<WideResults> {
         let doc = self.wide_doc();
@@ -272,13 +275,13 @@ impl PlannedFrozen {
         let at = match kept.iter().position(|(s, _)| s[..] == *sets) {
             Some(k) => k,
             None => {
-                kept.push((sets.to_vec(), HashMap::new()));
+                kept.push((sets.to_vec(), SetInputs::default()));
                 kept.len() - 1
             }
         };
-        let by_group = &mut kept[at].1;
+        let kept = &mut kept[at].1;
         for q in points {
-            if let std::collections::hash_map::Entry::Vacant(e) = by_group.entry(q.group) {
+            if let std::collections::hash_map::Entry::Vacant(e) = kept.groups.entry(q.group) {
                 e.insert(self.group_inputs(&lanes, q)?);
             }
         }
@@ -296,8 +299,9 @@ impl PlannedFrozen {
                     bases.len() - 1
                 }
             };
-            let inputs = by_group.get_mut(&q.group).expect("found above");
-            let filled = Self::fill(&bases[base_of[l]], &lanes, inputs, u, q);
+            let inputs = &kept.groups[&q.group];
+            let request = kept.requests.remove(&(q.column, q.group));
+            let filled = Self::fill(&bases[base_of[l]], &lanes, inputs, request, q);
             requests.push(match filled {
                 Ok(r) => Some(r),
                 Err(e) => {
@@ -307,13 +311,13 @@ impl PlannedFrozen {
             });
         }
         let mut values = vec![0.0; width * points.len()];
-        // The lanes that can share a call: equal forcing sets and parameters.
+        // The lanes that can share a call.
         let mut groups: Vec<Vec<usize>> = Vec::new();
         for (l, r) in requests.iter().enumerate() {
             let Some(r) = r else { continue };
             let same = |g: &&mut Vec<usize>| {
                 base_of[g[0]] == base_of[l]
-                    || requests[g[0]].as_ref().expect("filled").shares_call(r)
+                    || lanes.share(requests[g[0]].as_ref().expect("filled"), r)
             };
             match groups.iter_mut().find(same) {
                 Some(g) => g.push(l),
@@ -345,7 +349,7 @@ impl PlannedFrozen {
             });
         }
         for (q, r) in points.iter().zip(requests) {
-            by_group.get_mut(&q.group).expect("found above").request = r;
+            kept.requests.extend(r.map(|r| ((q.column, q.group), r)));
         }
         Some(WideResults {
             prog: Arc::as_ptr(&doc.prog),
@@ -361,18 +365,15 @@ impl PlannedFrozen {
     fn fill<T: Scalar>(
         base: &Base<'_>,
         lanes: &Arc<CellLanes>,
-        inputs: &mut GroupInputs,
-        u: &[T],
-        q: &WidePoint<'_>,
+        inputs: &GroupInputs,
+        request: Option<Request>,
+        q: &WidePoint<'_, T>,
     ) -> Result<Request, String> {
         let fs = base.fs.as_ref().map_err(String::clone)?;
-        let mut r = inputs
-            .request
-            .take()
-            .unwrap_or_else(|| lanes.empty_request(fs, q.cell));
+        let mut r = request.unwrap_or_else(|| lanes.empty_request(fs, q.cell));
         r.set_at(&base.params, q.t, fs);
         for &(k, i) in &inputs.model {
-            r.set(k, u[i].to_f64());
+            r.set(k, q.u[i].to_f64());
         }
         let mut span: Option<(usize, Arc<crate::handed::Values>)> = None;
         for &(k, key, m, e, place) in &inputs.handed {

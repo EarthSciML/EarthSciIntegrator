@@ -1,9 +1,10 @@
 //! The direct driver of a grouped subcycle under limits: every node of the
 //! child runs for all lanes before the next node.
 //!
-//! A lane is a group. The lanes work in one model state, each on its group's
-//! elements (spec/methods.md §18.5), so nothing is copied for a lane and no
-//! node is run twice. Before a node runs, the documents it evaluates are
+//! A lane is a group, of one column or, in a lifted run, of several. The lanes
+//! of a column work in one model state, each on its group's elements
+//! (spec/methods.md §18.5), so nothing is copied for a lane and no node is
+//! run twice. Before a node runs, the documents it evaluates are
 //! evaluated for all lanes in shared calls
 //! ([`PlannedFrozen::evaluate_wide`](crate::planned::PlannedFrozen::evaluate_wide));
 //! then each lane runs the node, by the code that runs a group alone, on its
@@ -14,8 +15,8 @@
 //! run.
 //!
 //! A lane keeps its own time, substep, persistent state and records, and
-//! they are merged in group order (D208), so the result is the one of the
-//! groups run one after another, bit for bit. A lane that has ended is
+//! they are merged in group order, column by column (D208), so the result is
+//! the one of the groups run one after another, bit for bit. A lane that has ended is
 //! masked. A call holds the lanes at the node (`compact`), or as many lanes
 //! as the batch whichever have ended, the results of those not read: the
 //! second is the meaning, the first leaves work out.
@@ -30,31 +31,48 @@ use crate::planned::{PlannedFrozen, PlannedMap};
 /// run then takes them.
 type Evaluated = Rc<Vec<WideResults>>;
 
+/// A column of a batch: what its groups start from, and its model state,
+/// which is the subcycle's start state `u0` before and after the batch.
+pub(in crate::schedule) struct BatchColumn<'a, T: Scalar> {
+    pub(in crate::schedule) seed: &'a ExecSeed<'a, T>,
+    pub(in crate::schedule) u0: &'a [T],
+    pub(in crate::schedule) model: &'a mut [T],
+    pub(in crate::schedule) persist: &'a [LeafPersist],
+    pub(in crate::schedule) first_failed: &'a AtomicUsize,
+}
+
+/// A group's run, with its column and group and the lane's node runs.
+pub(in crate::schedule) type LaneDone<T> = (usize, usize, GroupDone<T>, u64);
+
 struct Lanes<'a, 'm, T: Scalar> {
     groups: &'a [GroupRun],
     sets: &'a Arc<[String]>,
     lanes: Vec<NodeLaneState>,
+    /// The column of each lane.
+    of: Vec<usize>,
     execs: Vec<Exec<'m, 'm, T>>,
     compact: bool,
 }
 
 impl<T: Scalar> Lanes<'_, '_, T> {
-    /// Evaluates `docs` for the lanes `at` at the state `u`, each lane at
-    /// its substep's start or the time `at_least`, when that is later.
+    /// Evaluates `docs` for the lanes `at` at their columns' states `u`, each
+    /// lane at its substep's start or the time `at_least`, when that is later.
     fn evaluate<'d>(
         &self,
         docs: impl Iterator<Item = &'d PlannedFrozen>,
         at: &[usize],
-        u: &[T],
+        u: &[&mut [T]],
         maps: bool,
     ) -> Evaluated {
-        let points: Vec<WidePoint<'_>> = at
+        let points: Vec<WidePoint<'_, T>> = at
             .iter()
             .map(|&l| {
                 let (lane, ex) = (&self.lanes[l], &self.execs[l]);
                 let t = lane.a;
                 WidePoint {
+                    column: self.of[l],
                     group: lane.g,
+                    u: &*u[self.of[l]],
                     cell: &self.groups[lane.g].cells,
                     p: &ex.p,
                     t: if maps { t.max(ex.min_map_time) } else { t },
@@ -66,7 +84,7 @@ impl<T: Scalar> Lanes<'_, '_, T> {
         if points.is_empty() {
             return Rc::default();
         }
-        let eval = |d: &PlannedFrozen| d.evaluate_wide(self.sets, u, &points, batch);
+        let eval = |d: &PlannedFrozen| d.evaluate_wide(self.sets, &points, batch);
         Rc::new(docs.filter_map(eval).collect())
     }
 
@@ -113,42 +131,44 @@ pub fn direct_served() -> usize {
     SERVED.load(Ordering::Relaxed)
 }
 
-/// Runs the groups `batch` as [`node_batch`] does, by the direct driver.
+/// Runs the groups `batch` (each a column's place in `columns` and a group)
+/// as [`node_batch`] does, by the direct driver.
 #[allow(clippy::too_many_arguments)]
-pub(in crate::schedule) fn direct_batch<'m, T: Scalar>(
-    seed: &'m ExecSeed<'m, T>,
+pub(in crate::schedule) fn direct_batch<T: Scalar>(
+    columns: &mut [BatchColumn<'_, T>],
     groups: &[GroupRun],
-    batch: &[usize],
+    batch: &[(usize, usize)],
     sets: &Arc<[String]>,
     spec: &LimitSpec,
     after: usize,
     compact: bool,
-    u0: &[T],
-    model: &RefCell<&mut [T]>,
-    persist0: &[LeafPersist],
     t0: f64,
     t1: f64,
-    first_failed: &'m AtomicUsize,
-) -> Vec<(usize, GroupDone<T>, u64)> {
-    let sched = seed.sched;
+) -> Vec<LaneDone<T>> {
+    let Some(sched) = columns.first().map(|c| c.seed.sched) else {
+        return Vec::new();
+    };
+    let (mut m, columns): (Vec<&mut [T]>, Vec<_>) = (columns.iter_mut())
+        .map(|c| (&mut *c.model, (c.seed, c.u0, c.persist, c.first_failed)))
+        .unzip();
     // Work is ordered by cost, so a later batch can still hold an earlier
     // group. Skip only the groups after the first failure.
-    let batch: Vec<usize> = (batch.iter().copied())
-        .filter(|&g| first_failed.load(Ordering::Relaxed) >= g)
+    let batch: Vec<(usize, usize)> = (batch.iter().copied())
+        .filter(|&(c, g)| columns[c].3.load(Ordering::Relaxed) >= g)
         .collect();
     let nl = batch.len();
     let mut pps: Vec<_> = (batch.iter())
-        .map(|&g| node_persist(persist0, &groups[g].leaves))
+        .map(|&(c, g)| node_persist(columns[c].2, &groups[g].leaves))
         .collect();
     let execs = (pps.iter_mut().zip(&batch))
-        .map(|((start, pp), &g)| {
-            let mut ex = seed.exec(pp, Some((first_failed, g)));
+        .map(|((start, pp), &(c, g))| {
+            let mut ex = columns[c].0.exec(pp, Some((columns[c].3, g)));
             ex.persist_start = *start;
             ex
         })
         .collect();
     let lanes = (batch.iter())
-        .map(|&g| NodeLaneState {
+        .map(|&(_, g)| NodeLaneState {
             g,
             a: t0,
             b: t0,
@@ -165,6 +185,7 @@ pub(in crate::schedule) fn direct_batch<'m, T: Scalar>(
         groups,
         sets,
         lanes,
+        of: batch.iter().map(|&(c, _)| c).collect(),
         execs,
         compact,
     };
@@ -178,13 +199,12 @@ pub(in crate::schedule) fn direct_batch<'m, T: Scalar>(
             c => (std::slice::from_ref(c), None),
         }
     };
-    let mut m = model.borrow_mut();
-    let m: &mut [T] = &mut m;
     let start = |run: &mut Lanes<'_, '_, T>, l: usize| {
-        start_substep(&mut run.lanes[l], &run.execs[l], after, t1, first_failed);
+        let failed = columns[run.of[l]].3;
+        start_substep(&mut run.lanes[l], &run.execs[l], after, t1, failed);
     };
     (0..nl).for_each(|l| start(&mut run, l));
-    let children = batch.first().map_or(&[][..], |&g| child_of(g).0);
+    let children = batch.first().map_or(&[][..], |&(_, g)| child_of(g).0);
     let len = children.len();
     let positions: Vec<Pos> = (0..after)
         .map(Pos::Lead)
@@ -203,8 +223,9 @@ pub(in crate::schedule) fn direct_batch<'m, T: Scalar>(
             .filter(|r| r.readers.at_cells(sets))
             .map(|r| &*r.eval)
     };
-    let fail = |lane: &mut NodeLaneState, e: Error| {
-        first_failed.fetch_min(lane.g, Ordering::Relaxed);
+    let fail = |run: &mut Lanes<'_, '_, T>, l: usize, e: Error| {
+        let lane = &mut run.lanes[l];
+        columns[run.of[l]].3.fetch_min(lane.g, Ordering::Relaxed);
         lane.res = Some(Err(e));
     };
     while run.lanes.iter().any(|l| l.res.is_none()) {
@@ -220,13 +241,14 @@ pub(in crate::schedule) fn direct_batch<'m, T: Scalar>(
             crate::profile::round(at.len());
             let i = match pos {
                 Pos::Limits => {
-                    let docs = run.evaluate(span_docs(after), &at, m, false);
+                    let docs = run.evaluate(span_docs(after), &at, &m, false);
                     for k in 0..at.len() {
+                        let m = &*m[run.of[at[k]]];
                         let done = run.visit(k, &at, &docs, |lane, ex| {
                             ex.handed_before_limits(&groups[lane.g].child, after, m, lane.a)
                         });
                         if let Err(e) = done {
-                            fail(&mut run.lanes[at[k]], e);
+                            fail(&mut run, at[k], e);
                         }
                     }
                     at = running(&run);
@@ -234,8 +256,9 @@ pub(in crate::schedule) fn direct_batch<'m, T: Scalar>(
                         LimitEntry::Observed(_, f) => PlannedFrozen::of(f.as_ref()),
                         LimitEntry::Max(_) => None,
                     });
-                    let docs = run.evaluate(limits, &at, m, false);
+                    let docs = run.evaluate(limits, &at, &m, false);
                     for k in 0..at.len() {
+                        let m = &*m[run.of[at[k]]];
                         let done = run.visit(k, &at, &docs, |lane, ex| {
                             let (h, _, isstop) =
                                 spec.step_at(m, &ex.p, lane.a, t1, "remaining", lane.g)?;
@@ -246,7 +269,7 @@ pub(in crate::schedule) fn direct_batch<'m, T: Scalar>(
                             Ok(())
                         });
                         if let Err(e) = done {
-                            fail(&mut run.lanes[at[k]], e);
+                            fail(&mut run, at[k], e);
                         } else if after >= len {
                             next_substep(&mut run, at[k], &start);
                         }
@@ -261,13 +284,14 @@ pub(in crate::schedule) fn direct_batch<'m, T: Scalar>(
                 at.iter().copied().filter(new).collect()
             };
             let at_entry = entering(&run);
-            let docs = run.evaluate(span_docs(i), &at_entry, m, false);
+            let docs = run.evaluate(span_docs(i), &at_entry, &m, false);
             let mut entries: Vec<Option<ChildEntry>> = Vec::with_capacity(at.len());
             for (k, &l) in at.iter().enumerate() {
                 let (from, k0, of) = match at_entry.iter().position(|&x| x == l) {
                     Some(j) => (Rc::clone(&docs), j, &at_entry),
                     None => (Rc::default(), k, &at),
                 };
+                let m = &*m[run.of[l]];
                 let entered = run.visit(k0, of, &from, |lane, ex| {
                     let (children, increments) = child_of(lane.g);
                     ex.enter_child(children, increments, i, &lane.history, m, lane.a)
@@ -275,7 +299,7 @@ pub(in crate::schedule) fn direct_batch<'m, T: Scalar>(
                 entries.push(match entered {
                     Ok(e) => Some(e),
                     Err(e) => {
-                        fail(&mut run.lanes[l], e);
+                        fail(&mut run, l, e);
                         None
                     }
                 });
@@ -303,9 +327,10 @@ pub(in crate::schedule) fn direct_batch<'m, T: Scalar>(
                             !spec.warm_initial && entries.iter().all(|e| e.params.is_none())
                         })
                         .and_then(|f| PlannedFrozen::of(f.0.as_ref()));
-                    let docs = run.evaluate(frozen.into_iter(), &at, m, false);
+                    let docs = run.evaluate(frozen.into_iter(), &at, &m, false);
                     for (k, &l) in at.iter().enumerate() {
                         let params = entries[k].params.as_deref();
+                        let m = &mut *m[run.of[l]];
                         let begun = run.visit(k, &at, &docs, |lane, ex| {
                             // A group's solve is its own node of the schedule.
                             let SNode::Solve { idx, .. } = &child_of(lane.g).0[i] else {
@@ -316,7 +341,7 @@ pub(in crate::schedule) fn direct_batch<'m, T: Scalar>(
                         });
                         match begun {
                             Ok(begun) => run.execs[l].started = Some(begun),
-                            Err(e) => fail(&mut run.lanes[l], e),
+                            Err(e) => fail(&mut run, l, e),
                         }
                     }
                     // A lane whose shared call was at fault ends here.
@@ -330,9 +355,10 @@ pub(in crate::schedule) fn direct_batch<'m, T: Scalar>(
                     crate::algebraic::relax_lanes(&mut jobs, !compact);
                 }
             }
-            let docs = run.evaluate(map.and_then(PlannedMap::wide).into_iter(), &at, m, true);
+            let docs = run.evaluate(map.and_then(PlannedMap::wide).into_iter(), &at, &m, true);
             for (k, &l) in at.iter().enumerate() {
                 let entry = std::mem::take(&mut entries[k]);
+                let m = &mut *m[run.of[l]];
                 let done = run.visit(k, &at, &docs, |lane, ex| {
                     let (children, increments) = child_of(lane.g);
                     let b = match pos {
@@ -347,40 +373,42 @@ pub(in crate::schedule) fn direct_batch<'m, T: Scalar>(
                     let r = ex.exec_node(&children[i], m, lane.a, b, false, params);
                     ex.leave_child(children, increments, i, &mut lane.history, m, entry, r)
                 });
-                let lane = &mut run.lanes[l];
                 match done {
-                    Err(e) => fail(lane, e),
+                    Err(e) => fail(&mut run, l, e),
                     Ok(()) if matches!(pos, Pos::Lead(_)) => {
-                        lane.pos = if i + 1 < after {
+                        run.lanes[l].pos = if i + 1 < after {
                             Pos::Lead(i + 1)
                         } else {
                             Pos::Limits
                         };
                     }
-                    Ok(()) if i + 1 < len => lane.pos = Pos::Rest(i + 1),
+                    Ok(()) if i + 1 < len => run.lanes[l].pos = Pos::Rest(i + 1),
                     Ok(()) => next_substep(&mut run, l, &start),
                 }
             }
         }
     }
     let mut done = Vec::with_capacity(nl);
-    for (lane, ex) in run.lanes.into_iter().zip(run.execs) {
+    let lanes = run.lanes.into_iter().zip(run.of);
+    for ((lane, c), ex) in lanes.zip(run.execs) {
         let writes = groups[lane.g].writes.as_deref();
         let values = (writes.expect("checked by the caller").iter())
-            .map(|&j| std::mem::replace(&mut m[j], u0[j]))
+            .map(|&j| std::mem::replace(&mut m[c][j], columns[c].1[j]))
             .collect();
         let persist = (ex.persist.iter_mut())
             .map(|p| std::mem::replace(p, LeafPersist::new(None)))
             .collect();
         let res = lane.res.expect("every lane ended");
         done.push((
+            c,
             lane.g,
             ex.group_done(res, values, persist),
             lane.runs.max(1),
         ));
     }
     debug_assert!(
-        (m.iter().zip(u0)).all(|(a, b)| a.to_bits_u64() == b.to_bits_u64()),
+        (m.iter().zip(&columns))
+            .all(|(m, c)| (m.iter().zip(c.1)).all(|(a, b)| a.to_bits_u64() == b.to_bits_u64())),
         "a group wrote outside its written DOFs"
     );
     done

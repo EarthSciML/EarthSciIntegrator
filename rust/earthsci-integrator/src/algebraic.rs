@@ -4714,8 +4714,8 @@ impl RelaxJob {
 /// Makes the passes of several lanes' `relax` attempts, each from the
 /// evaluation it stopped at to its end. In every turn each lane posts the
 /// evaluation of its iterate at each of its cells still taking passes; the
-/// evaluations of one document, forcing set and parameter vector are served
-/// together, whichever lane and pass they belong to, and every lane then
+/// evaluations of one document whose lanes can share a call
+/// ([`crate::lanes::CellLanes::share`]) are served together, whichever lane and pass they belong to, and every lane then
 /// goes on by itself. Its values are those of the attempt made alone, bit
 /// for bit: a call holds the sections still taking passes, or with `masked`
 /// as many lanes in every turn as the solves have cells, the others' results
@@ -4733,7 +4733,7 @@ pub(crate) fn relax_lanes<J: AsMut<RelaxJob>>(jobs: &mut [J], masked: bool) {
         let same = |g: &Vec<usize>| {
             let (a, b) = (&jobs[g[0]].columns, &jobs[j].columns);
             match (a.requests.first(), b.requests.first()) {
-                (Some(x), Some(y)) => Arc::ptr_eq(&a.lanes, &b.lanes) && x.shares_call(y),
+                (Some(x), Some(y)) => Arc::ptr_eq(&a.lanes, &b.lanes) && a.lanes.share(x, y),
                 _ => false,
             }
         };
