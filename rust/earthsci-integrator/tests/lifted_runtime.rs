@@ -599,7 +599,19 @@ fn a_file_supplies_the_cells() {
     let mut steps = file.clone().steps(&last, &fed, first).unwrap();
     let inputs = steps.inputs().clone();
     let mut seen = 0;
+    let states = last.cell_states();
+    let whole = last.states_json(&want);
     let save = |t: f64, c: usize, u: &[f64]| {
+        // As JSON, a cell's states are its elements of the whole field's.
+        let line = states.json(t, c, u);
+        let i = want.iter().position(|(at, _)| *at == t).unwrap();
+        for (name, own) in line["states"].as_object().unwrap() {
+            let field = whole["states"][name][i].as_array().unwrap();
+            let own = own.as_array().unwrap();
+            assert_eq!(own.len() * cells, field.len(), "{name}");
+            assert!(own.iter().eq(field[c..].iter().step_by(cells)), "{name}");
+        }
+        assert_eq!(line["cell"], serde_json::json!([c % 3 + 1, c / 3 + 1]));
         let (_, whole) = want.iter().find(|(at, _)| *at == t).unwrap();
         let cell = whole[c..].iter().step_by(cells);
         assert!(
@@ -612,6 +624,9 @@ fn a_file_supplies_the_cells() {
     let run = last.run_with(&inputs, |at, rows| steps.fill(at, rows), save);
     assert!(run.unwrap().outputs.is_empty());
     assert_eq!(seen, want.len() * cells);
+    // The start was handed over: the next run is the plan's own.
+    let same = |a: LiftedRun<f64>, b: LiftedRun<f64>| a.outputs == b.outputs;
+    assert!(same(last.forward().unwrap(), load().forward().unwrap()));
 
     let refused = |e: Option<earthsci_integrator::Error>, message: &str| {
         let e = e.expect(message).to_string();

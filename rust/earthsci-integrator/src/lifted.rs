@@ -367,6 +367,40 @@ impl StepInputs {
     }
 }
 
+/// Writes the values of the cells it is asked for
+/// ([`LiftedSpec::step_values`]).
+pub type StepFill<'s> = Box<dyn FnMut(&StepCells, &mut [f64]) -> Result<(), String> + 's>;
+
+/// Writes one cell's states as JSON ([`LiftedSpec::cell_states`]).
+#[derive(Debug, Clone)]
+pub struct CellStates {
+    states: Vec<(String, Range<usize>)>,
+    axes: Vec<Axis>,
+}
+
+impl CellStates {
+    /// The state `u` of the cell `c` at the time `t`: `{"t": t, "cell": [its
+    /// index on each lift axis, from 1], "states": {name: [...], ...}}`, each
+    /// state column-major.
+    pub fn json(&self, t: f64, c: usize, u: &[f64]) -> Value {
+        let states = self.states.iter();
+        let states: Map<String, Value> = states
+            .map(|(name, at)| (name.clone(), Value::from(&u[at.clone()])))
+            .collect();
+        serde_json::json!({"t": t, "cell": indices(&self.axes, c), "states": states})
+    }
+}
+
+/// The index of the cell `c` on each lift axis, from 1.
+fn indices(axes: &[Axis], c: usize) -> Vec<usize> {
+    let index = |rest: &mut usize, a: &Axis| {
+        let i = *rest % a.size + 1;
+        *rest /= a.size;
+        Some(i)
+    };
+    axes.iter().scan(c, index).collect()
+}
+
 /// The cells whose inputs [`LiftedSpec::forward_with`] asks for.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StepCells {
@@ -544,13 +578,14 @@ impl<T: Scalar> LiftedSpec<T> {
         Ok((u, p))
     }
 
-    /// [`forward_with`](Self::forward_with) the values of `steps`: for each
-    /// macro step an array with one object of parameters for each cell, every
-    /// object with the names of the first, as [`set_all`](Self::set_all) takes
-    /// them. `null` gives none: a run as [`forward`](Self::forward).
-    pub fn forward_steps(&self, steps: &Value) -> Result<LiftedRun<T>, Error> {
+    /// The parameters `steps` holds for each macro step, for
+    /// [`forward_with`](Self::forward_with) and [`run_with`](Self::run_with):
+    /// for each step an array with one object of parameters for each cell,
+    /// every object with the names of the first, as [`set_all`](Self::set_all)
+    /// takes them. `null` gives none.
+    pub fn step_values<'s>(&self, steps: &'s Value) -> Result<(StepInputs, StepFill<'s>), Error> {
         if steps.is_null() {
-            return self.forward();
+            return Ok((self.step_inputs(&[])?, Box::new(|_, _| Ok(()))));
         }
         let given = steps.as_array().map_or(0, Vec::len);
         if given != self.steps() {
@@ -562,17 +597,18 @@ impl<T: Scalar> LiftedSpec<T> {
         let first = steps[0][0].as_object();
         let names: Vec<String> = first.into_iter().flat_map(|v| v.keys().cloned()).collect();
         let inputs = self.step_inputs(&names)?;
-        self.forward_with(&inputs, |at, rows| {
+        let (cells, places) = (self.cells(), inputs.clone());
+        let fill = move |at: &StepCells, rows: &mut [f64]| {
             let given = steps[at.step].as_array().map_or(0, Vec::len);
-            if given != self.cells() {
-                return Err(format!("{given} cells, and the lift has {}", self.cells()));
+            if given != cells {
+                return Err(format!("{given} cells, and the lift has {cells}"));
             }
-            for (c, mut row) in at.cells.clone().zip(rows.chunks_exact_mut(inputs.width())) {
+            for (c, mut row) in at.cells.clone().zip(rows.chunks_exact_mut(places.width())) {
                 let values = steps[at.step][c].as_object();
                 if values.map_or(0, Map::len) != names.len() {
                     return Err(format!("cell {c}: not the parameters of the first cell"));
                 }
-                for (name, n) in names.iter().zip(inputs.lens()) {
+                for (name, n) in names.iter().zip(places.lens()) {
                     let bad = |m: String| format!("cell {c}: {name}: {m}");
                     let x = crate::serve::flatten(&steps[at.step][c][name]).map_err(bad)?;
                     if x.len() != n {
@@ -584,7 +620,15 @@ impl<T: Scalar> LiftedSpec<T> {
                 }
             }
             Ok(())
-        })
+        };
+        Ok((inputs, Box::new(fill)))
+    }
+
+    /// [`forward_with`](Self::forward_with) the values of `steps`
+    /// ([`step_values`](Self::step_values)).
+    pub fn forward_steps(&self, steps: &Value) -> Result<LiftedRun<T>, Error> {
+        let (inputs, fill) = self.step_values(steps)?;
+        self.forward_with(&inputs, fill)
     }
 
     /// The number of cells a macro step takes through the schedule together
@@ -619,6 +663,17 @@ impl<T: Scalar> LiftedSpec<T> {
         crate::serve::states_json(&dofs, outputs)
     }
 
+    /// What writes the states [`run_with`](Self::run_with) hands over.
+    pub fn cell_states(&self) -> CellStates {
+        let extents = self.spec.problem.extents.iter();
+        CellStates {
+            states: extents
+                .map(|(v, (start, own))| (v.clone(), *start..start + own.iter().product::<usize>()))
+                .collect(),
+            axes: self.axes.clone(),
+        }
+    }
+
     /// The elements of the state `name` in a run's whole field, and its
     /// extents, the lift axes first; `None` for a name that is no state.
     pub fn field(&self, name: &str) -> Option<(std::ops::Range<usize>, Vec<usize>)> {
@@ -630,15 +685,9 @@ impl<T: Scalar> LiftedSpec<T> {
 
     /// `e`, saying in which cell it arose (indices from 1).
     fn at_cell(&self, c: usize, e: Error) -> Error {
-        let mut rest = c;
-        let at: Vec<String> = self
-            .axes
-            .iter()
-            .map(|a| {
-                let i = rest % a.size;
-                rest /= a.size;
-                format!("{} = {}", a.index_set, i + 1)
-            })
+        let axes = self.axes.iter().zip(indices(&self.axes, c));
+        let at: Vec<String> = axes
+            .map(|(a, i)| format!("{} = {i}", a.index_set))
             .collect();
         let at = format!("{} at {}", self.components.join(", "), at.join(", "));
         match e {
@@ -728,9 +777,10 @@ impl<T: Scalar> LiftedSpec<T> {
     /// cells' start becomes the state that is advanced, and `save` takes the
     /// state of each cell at each output time, as `(t, cell, state)` in the
     /// cell's canonical order, as soon as the cell's chunk has taken the step.
-    /// The run returned holds no outputs.
+    /// The run returned holds no outputs, and the cells start from the plan's
+    /// values again until others are set.
     pub fn run_with<F, S>(
-        mut self,
+        &mut self,
         inputs: &StepInputs,
         fill: F,
         save: S,
@@ -739,9 +789,10 @@ impl<T: Scalar> LiftedSpec<T> {
         F: FnMut(&StepCells, &mut [f64]) -> Result<(), String>,
         S: FnMut(f64, usize, &[T]) -> Result<(), String>,
     {
-        let cells = std::mem::take(&mut self.cells).into_iter();
-        let start = cells.map(|mut cell| cell.set.take().unwrap_or_else(|| cell.start()));
-        self.advance(start.collect(), inputs, fill, save)
+        let cells = self.cells.iter_mut();
+        let start = cells.map(|cell| cell.set.take().unwrap_or_else(|| cell.start()));
+        let start = start.collect();
+        self.advance(start, inputs, fill, save)
     }
 
     fn advance<F, S>(

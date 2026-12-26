@@ -52,6 +52,11 @@
 //! "start": [{"path", "names", "first"}, ...], "steps": {"path", "names",
 //! "first"}}` reads the variables `names` from NetCDF files
 //! ([`earthsci_integrator::cell_file`]), from the record `first` on.
+//! `"cells_json": <file>` in place of `json` (`--cells-json <file>` for a
+//! single run) writes each cell's states when its chunk has taken the step,
+//! one line of JSON per cell and output time, `{"t": t, "cell": [index on each
+//! lift axis, from 1], "states": {name: [...], ...}}`; the whole field is then
+//! never in memory.
 //! `--history` does not take one. `--chunk <n>` takes `n` cells at a time
 //! through a macro step's schedule, meeting at its solves and grouped subcycles
 //! (default 1); it changes no result.
@@ -76,7 +81,7 @@
 
 use earthsci_integrator::forcing::DataOptions;
 use earthsci_integrator::lifted::{
-    is_lifted, load_lifted_plan_with_array_inputs, LiftedRun, LiftedSpec,
+    is_lifted, load_lifted_plan_with_array_inputs, LiftedRun, LiftedSpec, StepCells, StepInputs,
 };
 use earthsci_integrator::planned::{load_plan_with, load_plan_with_array_inputs, LoadedPlan};
 use earthsci_integrator::schedule::RunSpec;
@@ -87,13 +92,14 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 fn main() {
-    let usage = "usage: run_plan [--model <path>] [--cache-dir <dir>] [--url <source>=<template>]... [--json <file>] [--history] [--threads <n>] [--compiler native|xla] [--passes <name>=on|off,...] [--pass-summary] [--lanes <n>] [--pooled-lanes] [--lockstep-nodes] [--min-lockstep-lanes <n>] [--chunk <n>] [--serve [--array-parameters <name>,...]] <plan dir> <variable>...";
+    let usage = "usage: run_plan [--model <path>] [--cache-dir <dir>] [--url <source>=<template>]... [--json <file>] [--history] [--threads <n>] [--compiler native|xla] [--passes <name>=on|off,...] [--pass-summary] [--lanes <n>] [--pooled-lanes] [--lockstep-nodes] [--min-lockstep-lanes <n>] [--chunk <n>] [--cells-json <file>] [--serve [--array-parameters <name>,...]] <plan dir> <variable>...";
     let mut json_out: Option<PathBuf> = None;
     let mut data = DataOptions::default();
     let mut history = false;
     let mut threads = 1usize;
     let mut lanes: Option<usize> = None;
     let mut chunk = 1;
+    let mut cells_json: Option<PathBuf> = None;
     let mut pooled = false;
     let mut nodes = false;
     let mut min_lockstep: Option<usize> = None;
@@ -127,6 +133,7 @@ fn main() {
             "--pass-summary" => pass_summary = true,
             "--lanes" => lanes = Some(args.next().and_then(|n| n.parse().ok()).expect(usage)),
             "--chunk" => chunk = args.next().and_then(|n| n.parse().ok()).expect(usage),
+            "--cells-json" => cells_json = Some(PathBuf::from(args.next().expect(usage))),
             "--pooled-lanes" => pooled = true,
             "--lockstep-nodes" => nodes = true,
             "--min-lockstep-lanes" => {
@@ -193,6 +200,22 @@ fn main() {
             return;
         }
         let tl = t0.elapsed().as_secs_f64();
+        if let Some(path) = &cells_json {
+            assert!(
+                json_out.is_none() && vars.is_empty(),
+                "--cells-json writes every state; it takes no --json and no variable"
+            );
+            let (inputs, fill) = (spec.step_values(&serde_json::Value::Null))
+                .unwrap_or_else(|e| panic!("forward: {e}"));
+            run_lifted(&mut spec, &inputs, fill, Some(path))
+                .unwrap_or_else(|e| panic!("forward: {e}"));
+            if pass_summary {
+                eprint!("{}", tally.summary());
+            }
+            let total = t0.elapsed().as_secs_f64();
+            println!("{} cells, load {tl:.2} s, total {total:.2} s", spec.cells());
+            return;
+        }
         let run = spec.forward().unwrap_or_else(|e| panic!("forward: {e}"));
         let total = t0.elapsed().as_secs_f64();
         let field = |v: &str| spec.field(v).unwrap_or_else(|| panic!("no state {v}")).0;
@@ -210,6 +233,7 @@ fn main() {
         println!("{} cells, load {tl:.2} s, total {total:.2} s", spec.cells());
         return;
     }
+    assert!(cells_json.is_none(), "--cells-json is for a lifted plan");
     if serve {
         let lp = load_plan_with_array_inputs::<f64, _>(&dir, &data, &array_parameters)
             .unwrap_or_else(|e| panic!("load: {e}"));
@@ -323,12 +347,35 @@ fn write_json(
     std::fs::write(path, doc.to_string()).map_err(|e| format!("{}: {e}", path.display()))
 }
 
+/// A run of the lifted plan, its outputs written to `cells_json` cell by cell
+/// as they are made, or returned whole.
+fn run_lifted(
+    spec: &mut LiftedSpec<f64>,
+    inputs: &StepInputs,
+    fill: impl FnMut(&StepCells, &mut [f64]) -> Result<(), String>,
+    cells_json: Option<&std::path::Path>,
+) -> Result<LiftedRun<f64>, String> {
+    let Some(path) = cells_json else {
+        return spec.forward_with(inputs, fill).map_err(|e| e.to_string());
+    };
+    let failed = |e: std::io::Error| format!("{}: {e}", path.display());
+    let mut file = std::io::BufWriter::new(std::fs::File::create(path).map_err(failed)?);
+    let states = spec.cell_states();
+    let run = spec.run_with(inputs, fill, |t, c, u| {
+        writeln!(file, "{}", states.json(t, c, u)).map_err(failed)
+    });
+    let run = run.map_err(|e| e.to_string())?;
+    file.flush().map_err(failed)?;
+    Ok(run)
+}
+
 /// A run of the lifted plan with its cells' values from files, as the request's
 /// `files` says.
 #[cfg(feature = "esio")]
 fn from_files(
     spec: &mut LiftedSpec<f64>,
     files: &serde_json::Value,
+    cells_json: Option<&std::path::Path>,
 ) -> Result<LiftedRun<f64>, String> {
     use earthsci_integrator::cell_file::{start, CellFile, Start};
     let names = |v: &serde_json::Value| -> Result<Vec<String>, String> {
@@ -352,7 +399,8 @@ fn from_files(
     start(spec, &parts).map_err(|e| e.to_string())?;
     let part = &files["steps"];
     if part.is_null() {
-        return spec.forward().map_err(|e| e.to_string());
+        let none = spec.step_inputs(&[]).map_err(|e| e.to_string())?;
+        return run_lifted(spec, &none, |_, _| Ok(()), cells_json);
     }
     let file = open(spec, part)?;
     let mut steps = file
@@ -360,18 +408,23 @@ fn from_files(
         .map_err(|e| e.to_string())?;
     let inputs = steps.inputs().clone();
     let mut reading = std::time::Duration::ZERO;
-    let run = spec.forward_with(&inputs, |at, values| {
+    let fill = |at: &StepCells, values: &mut [f64]| {
         let t = Instant::now();
         let filled = steps.fill(at, values);
         reading += t.elapsed();
         filled
-    });
+    };
+    let run = run_lifted(spec, &inputs, fill, cells_json);
     eprintln!("read the steps' inputs in {:.3} s", reading.as_secs_f64());
-    run.map_err(|e| e.to_string())
+    run
 }
 
 #[cfg(not(feature = "esio"))]
-fn from_files(_: &mut LiftedSpec<f64>, _: &serde_json::Value) -> Result<LiftedRun<f64>, String> {
+fn from_files(
+    _: &mut LiftedSpec<f64>,
+    _: &serde_json::Value,
+    _: Option<&std::path::Path>,
+) -> Result<LiftedRun<f64>, String> {
     Err("files are read with the feature esio".into())
 }
 
@@ -385,14 +438,18 @@ fn serve_lifted(spec: &mut LiftedSpec<f64>) {
         let mut run = || -> Result<f64, String> {
             let req: serde_json::Value =
                 serde_json::from_str(&line).map_err(|e| format!("request: {e}"))?;
+            let cells_json = req["cells_json"].as_str().map(std::path::Path::new);
+            if cells_json.is_some() && !req["json"].is_null() {
+                return Err("a request takes json or cells_json, not both".into());
+            }
             let mut t = Instant::now();
             let out = if req["files"].is_null() {
                 spec.set_all(&req["cells"]).map_err(|e| e.to_string())?;
                 t = Instant::now();
-                spec.forward_steps(&req["steps"])
-                    .map_err(|e| e.to_string())?
+                let (inputs, fill) = spec.step_values(&req["steps"]).map_err(|e| e.to_string())?;
+                run_lifted(spec, &inputs, fill, cells_json)?
             } else {
-                from_files(spec, &req["files"])?
+                from_files(spec, &req["files"], cells_json)?
             };
             let seconds = t.elapsed().as_secs_f64();
             eprintln!("run {seconds:.2} s");
