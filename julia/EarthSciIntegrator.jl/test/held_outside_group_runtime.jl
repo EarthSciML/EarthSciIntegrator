@@ -83,7 +83,8 @@ function _ho_scopes(out)
 end
 
 # `c` is the time each cell's regime turns on: cell 2's alone switches before
-# the end, t = 2, at 0.125, and a cell that reads it grows by 1.875.
+# the end, t = 2, at 0.125, and a cell that reads it grows by 1.875. The switch is
+# located to `reltol` of the trial (D312).
 const HO_C = [10.0, 0.125, 10.0, 10.0]
 _ho_flag() = _ho_faq(_ho_op("ifelse", _ho_op(">", "t", _ho_at("c", "i")), 1, 0))
 _ho_trials(; tol...) = Dict(
@@ -97,7 +98,7 @@ function _ho_check(out, readers, split)
         before = first(HO.locate_stats())
         run, _ = _ho_run(out; threads)
         @test first(HO.locate_stats()) - before == split
-        @test run.u ≈ [i + (i in readers ? 1.875 : 0.0) for i in 1:4] atol = 1.0e-6
+        @test run.u ≈ [i + (i in readers ? 1.875 : 0.0) for i in 1:4] atol = 2.0e-4
     end
     return
 end
