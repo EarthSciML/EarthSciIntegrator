@@ -1895,6 +1895,85 @@ fn groups_of_several_columns_share_calls() {
     }
 }
 
+/// A forward Euler leaf that binds its step's length, and holds an input:
+/// its documents are evaluated for the lanes together, each lane at its own
+/// length, which the groups' limits make all unlike, with the bits of every
+/// group alone. Every step takes its right-hand side from a shared call, and
+/// its held input's value where it has one.
+#[test]
+fn lanes_of_a_leaf_have_their_own_step_length() {
+    let _hook = REFUSE_HOOK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut plain = 0;
+    for (case, held) in [("plain", false), ("held", true)] {
+        let group = format!("nodes_step_{case}");
+        let path = node_inputs(&group, 20, relax_solve(80), |mut c: Value| {
+            c["sequence"][1]["bind_dt"] = json!({"Salt.h": "leaf"});
+            if held {
+                c["sequence"][1]["freeze"] = json!(["Salt.Q"]);
+            }
+            c
+        });
+        let model_path = path.with_file_name("model.esm");
+        let mut model: Value =
+            serde_json::from_slice(&std::fs::read(&model_path).unwrap()).unwrap();
+        let salt = &mut model["models"]["Salt"];
+        salt["variables"]["h"] = json!({"type": "parameter", "default": 1.0});
+        let equations = salt["equations"].as_array_mut().unwrap();
+        // The inflow over a step of its length: implicit in the total.
+        let mut inflow = equations[0]["rhs"].clone();
+        let rate = inflow["expr"].take();
+        inflow["expr"] = json!({"op": "/", "args": [rate, {"op": "+", "args": [1.0,
+            {"op": "*", "args": ["h", {"op": "index", "args": ["r", "i"]}]}]}]});
+        if held {
+            let mut read = inflow.clone();
+            read["expr"] = json!({"op": "*", "args": [
+                {"op": "index", "args": ["Q", "i", "j"]},
+                {"op": "+", "args": [1.0, {"op": "*", "args": [0.01, "h"]}]}]});
+            equations[0]["rhs"] = read;
+            salt["variables"]["Q"] = json!({"type": "unknown", "shape": ["cell", "salt"],
+                "description": "the inflow"});
+            salt["equations"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"lhs": "Q", "rhs": inflow}));
+        } else {
+            equations[0]["rhs"] = inflow;
+        }
+        std::fs::write(&model_path, serde_json::to_vec(&model).unwrap()).unwrap();
+        let dir = scratch(&["nodes", "step", case]);
+        let (alone, spec) = try_run_batches(&path, &dir, 1, Some(1), false);
+        let alone = alone.unwrap_or_else(|e| panic!("{case}: {e}"));
+        let steps: usize = (alone.tape.records.iter())
+            .filter_map(|r| match r {
+                TapeRecord::Subcycle { groups, .. } => groups.as_ref(),
+                _ => None,
+            })
+            .flatten()
+            .sum();
+        for rounds in [NodeRounds::Direct, NodeRounds::DirectMasked] {
+            spec.set_node_rounds(rounds);
+            spec.set_lanes(64);
+            spec.set_min_lockstep_lanes(2);
+            spec.set_threads(1);
+            let before = direct_served();
+            let run = spec.forward_with_history(&spec.u0(), &spec.problem.p);
+            let run = run.unwrap_or_else(|e| panic!("{case}, {rounds:?}: {e}"));
+            let taken = direct_served() - before;
+            assert_bitwise(&alone, &run, &format!("{case}, {rounds:?}"));
+            if held {
+                assert_eq!(taken, plain + steps, "{rounds:?}: the held inputs' values");
+            } else {
+                plain = taken;
+                assert!(
+                    taken > steps,
+                    "{rounds:?}: {taken} values for {steps} steps"
+                );
+            }
+            check_lockstep_variants(&spec, &alone, &format!("{case}, {rounds:?}"), &group);
+        }
+    }
+}
+
 /// Inside a group, a held sample is defined where its leaf reads it
 /// (spec/methods.md §18.5, D283): with the leaf's inflow held, whatever the
 /// sample holds at the other groups' elements, the run is the same bit for

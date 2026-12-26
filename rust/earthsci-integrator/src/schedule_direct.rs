@@ -6,13 +6,14 @@
 //! (spec/methods.md §18.5), so nothing is copied for a lane and no node is
 //! run twice. Before a node runs, the documents it evaluates are
 //! evaluated for all lanes in shared calls
-//! ([`PlannedFrozen::evaluate_wide`](crate::planned::PlannedFrozen::evaluate_wide));
+//! ([`WideDoc::evaluate`](crate::planned::wide::WideDoc::evaluate));
 //! then each lane runs the node, by the code that runs a group alone, on its
 //! own results. A relaxation is begun by every lane, its passes are made for
 //! all lanes together ([`crate::algebraic::relax_lanes`]), and each lane's
-//! node run goes on from there. A document that has no lane programs over the
-//! group's sets, a leaf and any other solve are evaluated by each lane's node
-//! run.
+//! node run goes on from there. A forward Euler leaf's documents are evaluated
+//! ahead as well, each lane at its own step length ([`leaf_docs`]). A document
+//! that has no lane programs over the group's sets, any other leaf and any
+//! other solve are evaluated by each lane's node run.
 //!
 //! A lane keeps its own time, substep, persistent state and records, and
 //! they are merged in group order, column by column (D208), so the result is
@@ -22,10 +23,14 @@
 //! second is the meaning, the first leaves work out.
 
 use super::*;
+use crate::forcing::StepSpan;
+use crate::leaf::{BindKind, DtMode, LeafSpec};
 use crate::planned::wide::{
-    take_broken, take_repeated, take_taken, WidePoint, WideResults, WideScope,
+    take_broken, take_repeated, take_taken, WideDoc, WidePoint, WideResults, WideScope,
 };
-use crate::planned::{enter_invariants, invariant_docs, InvariantScope, PlannedFrozen, PlannedMap};
+use crate::planned::{
+    enter_invariants, invariant_docs, InvariantScope, PlannedFrozen, PlannedMap, PlannedOperator,
+};
 
 /// The documents evaluated for the lanes at one point, as each lane's node
 /// run then takes them.
@@ -69,26 +74,93 @@ impl<T: Scalar> Lanes<'_, '_, T> {
             .iter()
             .enumerate()
             .map(|(k, &l)| {
-                let (lane, ex) = (&self.lanes[l], &self.execs[l]);
-                let t = lane.a;
+                let t = self.lanes[l].a;
                 WidePoint {
-                    column: self.of[l],
-                    group: lane.g,
-                    u: &*u[self.of[l]],
-                    cell: &self.groups[lane.g].cells,
-                    p: &ex.p,
-                    t: if maps { t.max(ex.min_map_time) } else { t },
-                    store: &lane.handed,
+                    t: if maps {
+                        t.max(self.execs[l].min_map_time)
+                    } else {
+                        t
+                    },
                     invariants: invariants.get(k).and_then(Option::as_ref),
+                    ..self.point(l, u)
                 }
             })
             .collect();
-        let batch = (!self.compact).then_some(self.lanes.len());
         if points.is_empty() {
             return Rc::default();
         }
-        let eval = |d: &PlannedFrozen| d.evaluate_wide(self.sets, &points, batch);
+        let eval = |d: &PlannedFrozen| d.wide().evaluate(self.sets, &points, self.width(), None);
         Rc::new(docs.filter_map(eval).collect())
+    }
+
+    /// The point of lane `l` at its substep's start.
+    fn point<'p>(&'p self, l: usize, u: &'p [&mut [T]]) -> WidePoint<'p, T> {
+        let lane = &self.lanes[l];
+        WidePoint {
+            column: self.of[l],
+            group: lane.g,
+            u: &*u[self.of[l]],
+            cell: &self.groups[lane.g].cells,
+            p: &self.execs[l].p,
+            t: lane.a,
+            store: &lane.handed,
+            invariants: None,
+            own: &[],
+            step: None,
+        }
+    }
+
+    fn width(&self) -> Option<usize> {
+        (!self.compact).then_some(self.lanes.len())
+    }
+
+    /// Evaluates the documents `docs` of a leaf for the lanes `at`, each at the
+    /// start of its step, which is its substep, with the parameters the leaf
+    /// binds: `binds` of the step's length.
+    fn evaluate_leaf(
+        &self,
+        docs: &[(Option<WideDoc<'_>>, WideDoc<'_>)],
+        binds: &[(usize, BindKind)],
+        at: &[usize],
+        u: &[&mut [T]],
+    ) -> Evaluated {
+        let own: Vec<Vec<(usize, f64)>> = (at.iter())
+            .map(|&l| {
+                let (lane, macro_dt) = (&self.lanes[l], self.execs[l].macro_dt);
+                let value = |k| match k {
+                    BindKind::Leaf | BindKind::Node => lane.b - lane.a,
+                    BindKind::Macro => macro_dt,
+                };
+                binds.iter().map(|&(i, k)| (i, value(k))).collect()
+            })
+            .collect();
+        let points: Vec<WidePoint<'_, T>> = (at.iter().zip(&own))
+            .map(|(&l, own)| {
+                let lane = &self.lanes[l];
+                let step = StepSpan {
+                    start: lane.a,
+                    h: lane.b - lane.a,
+                };
+                WidePoint {
+                    own,
+                    step: Some(step),
+                    ..self.point(l, u)
+                }
+            })
+            .collect();
+        let mut out = Vec::new();
+        for (held, rhs) in docs {
+            let held = match held {
+                None => None,
+                Some(doc) => match doc.evaluate(self.sets, &points, self.width(), None) {
+                    None => continue,
+                    held => held,
+                },
+            };
+            let rhs = rhs.evaluate(self.sets, &points, self.width(), held.as_ref());
+            out.extend(held.into_iter().chain(rhs));
+        }
+        Rc::new(out)
     }
 
     /// Runs `f` for the lane `at[k]` on its results `from`, in its group's
@@ -381,13 +453,32 @@ pub(in crate::schedule) fn direct_batch<T: Scalar>(
                     crate::algebraic::relax_lanes(&mut jobs, !compact);
                 }
             }
-            let docs = run.evaluate(
-                map.and_then(PlannedMap::wide).into_iter(),
-                &at,
-                &m,
-                true,
-                &[],
-            );
+            let docs = match &children[i] {
+                SNode::Leaf { idx, .. } if entries.iter().all(|e| e.params.is_none()) => {
+                    let leaf = &sched.leaves[*idx];
+                    let docs = leaf_docs(leaf, sets).filter(|_| {
+                        (at.iter()).all(|&l| {
+                            let SNode::Leaf { idx, .. } = &child_of(run.lanes[l].g).0[i] else {
+                                unreachable!("the groups' children are alike");
+                            };
+                            let ops = &sched.leaves[*idx].ops;
+                            ops.len() == leaf.ops.len()
+                                && (ops.iter().zip(&leaf.ops)).all(|(a, b)| Arc::ptr_eq(a, b))
+                        })
+                    });
+                    match docs.filter(|_| !matches!(pos, Pos::Lead(_))) {
+                        Some(docs) => run.evaluate_leaf(&docs, &leaf.binds, &at, &m),
+                        None => Rc::default(),
+                    }
+                }
+                _ => run.evaluate(
+                    map.and_then(PlannedMap::wide).into_iter(),
+                    &at,
+                    &m,
+                    true,
+                    &[],
+                ),
+            };
             for (k, &l) in at.iter().enumerate() {
                 let entry = std::mem::take(&mut entries[k]);
                 let m = &mut *m[run.of[l]];
@@ -444,6 +535,30 @@ pub(in crate::schedule) fn direct_batch<T: Scalar>(
         "a group wrote outside its written DOFs"
     );
     done
+}
+
+/// The documents of a leaf that a lane's node run evaluates once, at the
+/// start of the leaf's one step: those of forward Euler over the substep, per
+/// operator the held inputs' and the right-hand side's. `None` for any other
+/// leaf.
+fn leaf_docs<'a, T: Scalar>(
+    leaf: &'a LeafSpec<T>,
+    sets: &[String],
+) -> Option<Vec<(Option<WideDoc<'a>>, WideDoc<'a>)>> {
+    let one_step = leaf.alg == "ForwardEuler"
+        && matches!(leaf.dt_mode, DtMode::Step | DtMode::Accumulated)
+        && leaf.frozen.is_empty()
+        && leaf.scope.is_none()
+        && leaf.dae.is_none();
+    if !one_step || T::NAME != "f64" {
+        return None;
+    }
+    (leaf.ops.iter().zip(&leaf.calls))
+        .map(|(op, calls)| {
+            let op = op.as_any()?.downcast_ref::<PlannedOperator>()?;
+            op.wide_rhs(sets, calls)
+        })
+        .collect()
 }
 
 /// The invariant observeds of a solve of the operators `ops` at the state

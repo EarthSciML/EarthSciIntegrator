@@ -149,6 +149,13 @@ pub(crate) struct TrialHoldScope {
     prev: Option<TrialHolds>,
 }
 
+/// Whether the thread is where an operator's held inputs may be other than
+/// their document's values at the step's start: in a step-doubling trial or a
+/// `split_explicit` stage.
+pub(crate) fn holds_pinned() -> bool {
+    TRIAL.with(|c| c.borrow().is_some()) || StageHoldScope::current().is_some()
+}
+
 impl TrialHoldScope {
     /// Enters the scope holding the names of `masks`, the entries of
     /// `preset` (spec/methods.md §18.6, D212) held at the values given there

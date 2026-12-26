@@ -623,6 +623,24 @@ impl Request {
         }
     }
 
+    /// Gives the lane its own values of the parameters its programs hold
+    /// ([`CellLanes::holding`]), as (place in the document's parameters,
+    /// value) in the same order. The parameters have NaN in their places, so
+    /// neither the lanes' keys nor a gather depends on the values.
+    pub(crate) fn hold(&mut self, own: &[(usize, f64)]) {
+        self.aux.clear();
+        for &(k, value) in own {
+            self.p[k] = f64::NAN;
+            self.aux.push(value);
+        }
+    }
+
+    /// Whether the request is one of `lanes` at `cell`.
+    pub(crate) fn serves(&self, lanes: &Arc<CellLanes>, cell: &[i32]) -> bool {
+        matches!(&self.target, Target::Cells { lanes: of, cell: at }
+            if Arc::ptr_eq(of, lanes) && at[..] == *cell)
+    }
+
     /// Sets the element `at` of the lane's column.
     pub(crate) fn set(&mut self, at: usize, value: f64) {
         self.u[at] = value;
@@ -1401,7 +1419,14 @@ pub(crate) struct CellLanes {
     one_time: std::sync::atomic::AtomicBool,
     /// The programs whose lanes may differ in parameters and forcing.
     columns: Mutex<Columns>,
+    /// The lanes that hold some of the document's parameters
+    /// ([`CellLanes::holding`]), by their places.
+    holding: Mutex<Vec<HoldingLanes>>,
 }
+
+/// The places of the parameters some lanes hold, and those lanes, when a
+/// program holds them.
+type HoldingLanes = (Vec<usize>, Option<Arc<CellLanes>>);
 
 /// The lane programs of a document whose lanes may belong to columns that
 /// differ in some of its parameters and run-time arrays (spec/partitioning.md
@@ -1489,6 +1514,9 @@ struct LaneSource {
     layout: earthsci_ast::LaneLayout,
     /// What each lane has of its own ([`Columns`]).
     names: Vec<String>,
+    /// The scalar parameters each lane holds beside its state
+    /// ([`CellLanes::holding`]).
+    held: Vec<String>,
 }
 
 /// How many pairs of inputs [`Columns::alike`] remembers.
@@ -1579,11 +1607,14 @@ impl LaneSource {
             fill: self.fill.clone(),
             layout: self.layout.clone(),
             names: names.to_vec(),
+            held: self.held.clone(),
         }
     }
 
     fn wrap(&self, lanes: LaneProgram) -> LaneDoc {
         let (u_len, aux_len) = (lanes.layout().u_len, lanes.layout().aux_len);
+        let held = lanes.layout().aux.iter();
+        let aux_fill = held.map(|b| (b.offset, Source::Leaf(0))).collect();
         LaneDoc {
             label: self.label.clone(),
             u_len,
@@ -1593,7 +1624,7 @@ impl LaneSource {
             p_of: self.p_of.clone(),
             array_inputs: self.array_inputs.clone(),
             u_fill: self.fill.clone(),
-            aux_fill: Vec::new(),
+            aux_fill,
             pool: Mutex::new(Vec::new()),
             calls: std::sync::atomic::AtomicUsize::new(0),
         }
@@ -1603,12 +1634,12 @@ impl LaneSource {
     fn build(&self, cap: usize) -> Option<LaneDoc> {
         let build = || {
             let prog = self.prog.program();
-            (prog.lanes_with_inputs(self.kind.clone(), cap, &self.names)).ok()
+            (prog.lanes_with_scalars(self.kind.clone(), cap, &self.names, &self.held)).ok()
         };
         let at = crate::profile::At::LaneBuild;
         let lanes = crate::profile::document(&self.label, at, 0, build)?;
         let (l, first) = (lanes.layout(), &self.layout);
-        let same = l.aux.is_empty()
+        let same = l.aux.iter().map(|b| &b.name).eq(&self.held)
             && l.u.len() == first.u.len()
             && l.u
                 .iter()
@@ -1693,6 +1724,7 @@ impl CellLanes {
             fill,
             layout,
             names: Vec::new(),
+            held: Vec::new(),
         };
         let docs: Vec<_> = sizes
             .sizes()
@@ -1710,7 +1742,42 @@ impl CellLanes {
             extents,
             one_time: std::sync::atomic::AtomicBool::new(false),
             columns: Mutex::default(),
+            holding: Mutex::default(),
         }))
+    }
+
+    /// These lanes with each its own value of the document's parameters at
+    /// the places `held` (ascending), as a step length bound for each of them:
+    /// a request gives its values ([`Request::hold`]), and lanes that differ
+    /// in nothing else share a call. `None` when no program holds them.
+    pub(crate) fn holding(&self, held: &[usize]) -> Option<Arc<CellLanes>> {
+        let mut kept = self.holding.lock().expect("lanes with their own scalars");
+        if let Some((_, lanes)) = kept.iter().find(|(k, _)| k == held) {
+            return lanes.clone();
+        }
+        let parameters = self.source.prog.program().parameters();
+        let mut source = self.source.with_names(&[]);
+        source.held = (held.iter().map(|&k| parameters[k].name.clone())).collect();
+        let lanes = source.build(self.sizes.sizes()[0]).map(|first| {
+            let docs: Vec<_> = (self.sizes.sizes().iter())
+                .map(|_| std::sync::OnceLock::new())
+                .collect();
+            let _ = docs[0].set(Some(first));
+            Arc::new(CellLanes {
+                sizes: self.sizes.clone(),
+                docs,
+                source,
+                gather: self.gather.clone(),
+                scatter: self.scatter.clone(),
+                axes: self.axes.clone(),
+                extents: self.extents.clone(),
+                one_time: std::sync::atomic::AtomicBool::new(false),
+                columns: Mutex::default(),
+                holding: Mutex::default(),
+            })
+        });
+        kept.push((held.to_vec(), lanes.clone()));
+        lanes
     }
 
     /// Whether two requests of the document can be lanes of one call: they
@@ -1889,6 +1956,16 @@ impl CellLanes {
         for (&v, &(_, slot, k)) in values.iter().zip(&self.scatter) {
             du[slot + offs[k]] = v;
         }
+    }
+
+    /// The place among a lane's values ([`Self::scattered`]) of each
+    /// whole-domain element it writes at `cell`.
+    pub(crate) fn written(&self, cell: &[i32]) -> HashMap<usize, usize> {
+        let offs: Vec<usize> = (0..self.axes.len()).map(|k| self.offset(k, cell)).collect();
+        let outputs = self.scatter.iter().enumerate();
+        outputs
+            .map(|(at, &(_, slot, k))| (slot + offs[k], at))
+            .collect()
     }
 
     /// The position in `cell`'s column of each whole-domain element it holds,

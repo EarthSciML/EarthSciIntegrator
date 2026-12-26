@@ -2263,6 +2263,8 @@ pub(crate) struct ScopeCells {
     /// The document's lane programs over the sets, for a group run as a
     /// lane of a batch (D231); `None` inside when it has none.
     lanes: std::sync::OnceLock<Option<Arc<crate::lanes::CellLanes>>>,
+    /// Where the groups' columns take their inputs, for the direct driver.
+    wide: Mutex<wide::WideInputs>,
 }
 
 impl ScopeCells {
@@ -2273,9 +2275,13 @@ impl ScopeCells {
             sets,
             writes: Mutex::new(HashMap::new()),
             lanes: std::sync::OnceLock::new(),
+            wide: Mutex::default(),
         })
     }
 }
+
+/// An evaluation of a document alone, which gives its result to its argument.
+type Alone<'a> = dyn Fn(&mut dyn FnMut(&[f64])) -> Result<(), String> + 'a;
 
 /// Runs `(canonical start, program offset, length)` of written fields.
 type WriteRuns = Arc<[(usize, usize, usize)]>;
@@ -3190,6 +3196,19 @@ impl Document {
         scoped: Option<ResolvedScope>,
         g: impl FnOnce(&[f64]) -> R,
     ) -> Result<R, String> {
+        let g = match &scoped {
+            Some((sc, cells)) => {
+                let again = || Some((Arc::clone(sc), Arc::clone(cells)));
+                let alone = |out: &mut dyn FnMut(&[f64])| {
+                    self.eval_with_scope_inner(u, p, t, again(), |du: &[f64]| out(du))
+                };
+                match self.take_served(sc, cells, g, &alone) {
+                    Ok(done) => return done,
+                    Err(g) => g,
+                }
+            }
+            None => g,
+        };
         // A lane's evaluation in a lock-step round's first pass is only
         // collected: the evaluation counted is the second pass's.
         if !crate::profile::enabled() || crate::lanes::round_collecting() {
@@ -3233,38 +3252,65 @@ impl Document {
             *scratch.lock().unwrap_or_else(|e| e.into_inner()) = u;
             return out;
         };
-        let inner = |g| {
-            let pv = |i: usize| match self.p_index[i] {
-                ParamSource::P(k) => p[k],
-                ParamSource::Fixed(x) => x,
-            };
-            let fs = self
-                .array_inputs
-                .forcing_set(&self.prog, self.timeline.at(t), p)?;
-            let mut keep = Vec::new();
-            self.handed.values(true, &mut keep)?;
-            let extra = self.handed.extra(&[], &keep);
-            self.eval_scoped(&sc, &cells, &read, pv, t, &fs, &extra, &keep, g)
+        let alone = |out: &mut dyn FnMut(&[f64])| {
+            self.eval_at_scope(&sc, &cells, &read, p, t, |du: &[f64]| out(du))
         };
-        // A lane of the direct driver: its values are from a shared call. One
-        // that failed there is evaluated alone for its error; a value where
-        // the call had none is an error of its own, never the result.
-        match wide::served(self) {
-            None => {}
+        let g = match self.take_served(&sc, &cells, g, &alone) {
+            Ok(done) => return done,
+            Err(g) => g,
+        };
+        let inner = |g| self.eval_at_scope(&sc, &cells, &read, p, t, g);
+        if !crate::profile::enabled() || crate::lanes::round_collecting() {
+            return inner(g);
+        }
+        let served = cells.len() / sc.sets.len().max(1);
+        crate::profile::document(&self.label, crate::profile::At::Cells, served, || inner(g))
+    }
+
+    /// The evaluation at the scope's cells of a document without held inputs.
+    fn eval_at_scope<R>(
+        &self,
+        sc: &ScopeCells,
+        cells: &[i32],
+        read: impl Fn(usize) -> f64,
+        p: &[f64],
+        t: f64,
+        g: impl FnOnce(&[f64]) -> R,
+    ) -> Result<R, String> {
+        let pv = |i: usize| match self.p_index[i] {
+            ParamSource::P(k) => p[k],
+            ParamSource::Fixed(x) => x,
+        };
+        let fs = self
+            .array_inputs
+            .forcing_set(&self.prog, self.timeline.at(t), p)?;
+        let mut keep = Vec::new();
+        self.handed.values(true, &mut keep)?;
+        let extra = self.handed.extra(&[], &keep);
+        self.eval_scoped(sc, cells, read, pv, t, &fs, &extra, &keep, g)
+    }
+
+    /// The evaluation at `cells` in a lane of the direct driver, from a shared
+    /// call; `Err(g)` when none has it. One that failed there is evaluated
+    /// alone (`alone`) for its error; a value where the call had none is an
+    /// error of its own, never the result.
+    fn take_served<R, G: FnOnce(&[f64]) -> R>(
+        &self,
+        sc: &ScopeCells,
+        cells: &[i32],
+        g: G,
+        alone: &Alone<'_>,
+    ) -> Result<Result<R, String>, G> {
+        match wide::served(self, cells) {
+            None => Err(g),
             Some(wide::Served::Values(results, k, lane)) => {
                 // The evaluation the group makes alone has the same bits.
                 if cfg!(debug_assertions) {
-                    let pv = |i: usize| match self.p_index[i] {
-                        ParamSource::P(k) => p[k],
-                        ParamSource::Fixed(x) => x,
-                    };
-                    let mut keep = Vec::new();
-                    self.handed.values(true, &mut keep)?;
-                    let fs = (self.array_inputs).forcing_set(&self.prog, self.timeline.at(t), p)?;
-                    let extra = self.handed.extra(&[], &keep);
-                    let same = |du: &[f64]| results[k].matches(lane, &cells, du);
-                    let same =
-                        self.eval_scoped(&sc, &cells, &read, pv, t, &fs, &extra, &keep, same)?;
+                    let mut same = false;
+                    let done = alone(&mut |du| same = results[k].matches(lane, cells, du));
+                    if let Err(e) = done {
+                        return Ok(Err(e));
+                    }
                     assert!(
                         same,
                         "{} at {cells:?}: not the bits of the group alone",
@@ -3276,24 +3322,20 @@ impl Document {
                 if let Some(left) = unspecified() {
                     s.fill_result(left);
                 }
-                let out = g(s.result_from(|du| results[k].scatter(lane, &cells, du)));
+                let out = g(s.result_from(|du| results[k].scatter(lane, cells, du)));
                 sc.pool.lock().expect("cell pool").push(s);
-                return Ok(out);
+                Ok(Ok(out))
             }
             Some(wide::Served::Failed(e)) => {
-                let r = inner(g);
-                match &r {
-                    Ok(_) => wide::broken(&self.label, &cells, &e),
+                let (mut g, mut out) = (Some(g), None);
+                let done = alone(&mut |du| out = g.take().map(|g| g(du)));
+                match &done {
+                    Ok(()) => wide::broken(&self.label, cells, &e),
                     Err(_) => wide::repeated(),
                 }
-                return r;
+                Ok(done.map(|()| out.expect("an evaluation gives its result")))
             }
         }
-        if !crate::profile::enabled() || crate::lanes::round_collecting() {
-            return inner(g);
-        }
-        let served = cells.len() / sc.sets.len().max(1);
-        crate::profile::document(&self.label, crate::profile::At::Cells, served, || inner(g))
     }
 
     fn eval_with_scope_inner<T: Scalar, R>(
@@ -8114,8 +8156,6 @@ pub(crate) struct PlannedFrozen {
     cell_elements: Mutex<Vec<(Vec<String>, Arc<CellElements>)>>,
     /// The inverse, by element, found at the first located trial.
     element_cells: Mutex<Vec<(Vec<String>, ElementCells)>>,
-    /// Where the groups' columns take their inputs, for the direct driver.
-    wide: wide::WideInputs,
 }
 
 /// Per cell (its indices on some cell sets), each frozen observed's
@@ -8446,7 +8486,6 @@ impl PlannedFrozen {
             scratch: Mutex::new(Vec::new()),
             cell_elements: Mutex::new(Vec::new()),
             element_cells: Mutex::new(Vec::new()),
-            wide: Default::default(),
         })
     }
 
