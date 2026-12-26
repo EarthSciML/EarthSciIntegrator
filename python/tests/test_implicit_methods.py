@@ -402,9 +402,7 @@ def split_run(alg, tspan, *, dt=None, outputs=None, operators=None, u0=U, **opti
     options = {"control": Control(abstol=1e-9, reltol=1e-9), **options}
     node = leaf("root", *names, alg=alg, dt=dt, linsolve=LinsolveSpec(kind="dense_lu"), **options)
     step = MacroStep(dt=None if dt is None else tspan[1] - tspan[0])
-    # The tape has no place for the clips of a leaf.
-    history = node.domain.on_violation != "clip"
-    return run(spec_of(problem, node, tspan, None, outputs, step=step, history=history))
+    return run(spec_of(problem, node, tspan, None, outputs, step=step, history=True))
 
 
 def leaf_steps(result):
