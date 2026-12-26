@@ -659,11 +659,25 @@ Where a group evaluates its switching document and compares the regimes
 (spec/methods.md §18.6, D290): the document's program at the group's cell and
 the other cells whose regimes it reads, or `nothing` for the whole domain;
 and per entry of the document the positions held, compared and monitored, or
-`nothing` for all of them.
+`nothing` for all of them, with the document's DOFs there and the entry's
+number of elements over the domain.
 """
 struct LocateScope
     program::Union{Nothing, GroupCellProgram}
     elements::Vector{Union{Nothing, Vector{Int}}}
+    dofs::Vector{Vector{Int}}
+    sizes::Vector{Int}
+end
+LocateScope(program, elements, F::FrozenDocs) = LocateScope(
+    program, elements, Vector{Int}[e === nothing ? ds : ds[e] for (e, ds) in zip(elements, F.fdofs)], length.(F.fdofs)
+)
+
+"""Where the element `e` of the entry `k` is held, or `nothing`."""
+function held_position(s::LocateScope, k::Int, e::Int)
+    es = s.elements[k]
+    es === nothing && return e
+    at = searchsortedfirst(es, e)
+    return at <= length(es) && es[at] == e ? at : nothing
 end
 
 """One group's cells: the shared [`CellPrograms`](@ref) and the group's one cell, its index on each group set."""
@@ -2077,39 +2091,34 @@ function locate_scope(l::GroupLocate)
             )
         end
         program = every ? nothing : group_cell_program(F.observeds)
-        LocateScope(program === nothing ? nothing : at_group_cells(program, cells), elements)
+        LocateScope(program === nothing ? nothing : at_group_cells(program, cells), elements, F)
     end
 end
 
 _locate_document(l::GroupLocate) = l.doc isa PlannedLimit ? l.doc.values : l.doc
 
-"""The switching document's values at the model state `u`: one vector per entry."""
+"""
+The switching document's values at the model state `u`: one vector per entry,
+in a group only the elements that [`locate_scope`](@ref) lists, in its order.
+"""
 function locate_eval(l::GroupLocate, u, p, t)
     s = locate_scope(l)
     v = s === nothing ? frozen_values(l.doc, u, p, t) :
-        frozen_values(l.doc, u, p, t; at_cells = false, cell_program = s.program)
+        frozen_values(l.doc, u, p, t; at_cells = false, cell_program = s.program, dofs = s.dofs)
     length(v) == length(l.located) + length(l.of) || error(
         "switching document: $(length(v)) entries for $(length(l.located)) regimes and $(length(l.of)) switching functions"
     )
     return v
 end
 
-"""The located regimes at the trial start, with the elements the group reads."""
+"""The located regimes at the trial start, at the elements the group holds."""
 function locate_presets(l::GroupLocate, regime)
     s = locate_scope(l)
     return Dict(o => LocatedPreset(regime[k], s === nothing ? nothing : s.elements[k]) for (k, o) in enumerate(l.located))
 end
 
-"""A mask of the elements of each entry the running group compares ([`locate_scope`](@ref)): `nothing` for all of them."""
-function locate_masks(l::GroupLocate)
-    s = locate_scope(l)
-    s === nothing && return Any[nothing for _ in 1:(length(l.located) + length(l.of))]
-    F = _locate_document(l)
-    return Any[
-        e === nothing ? nothing : (m = fill(false, length(F.fdofs[k])); m[e] .= true; m)
-            for (k, e) in enumerate(s.elements)
-    ]
-end
+"""The held elements of each entry a crossing is found at: `nothing` for all of them, until [`locate_without_repeats`](@ref) takes some out."""
+locate_masks(l::GroupLocate) = Any[nothing for _ in 1:(length(l.located) + length(l.of))]
 
 """The located observeds whose values differ between `a` and `b` at the group's elements, bit for bit."""
 locate_changed(l::GroupLocate, masks, a, b) = Bool[_differ(masks[k], a[k], b[k]) for k in eachindex(l.located)]
@@ -2128,6 +2137,7 @@ their switching functions of the same length (spec/methods.md §18.6).
 """
 function locate_without_repeats(l::GroupLocate, masks, (pre, post), a, b)
     nl = length(l.located)
+    s = locate_scope(l)
     out = Any[m === nothing ? nothing : copy(m) for m in masks]
     function drop!(m, e, len)
         out[m] === nothing && (out[m] = fill(true, len))
@@ -2143,7 +2153,14 @@ function locate_without_repeats(l::GroupLocate, masks, (pre, post), a, b)
             bits(pre, k, e) == bits(post, k, e) && continue
             drop!(k, e, len)
             for (j, o) in enumerate(l.of)
-                o == k && length(a[nl + j]) == len && drop!(nl + j, e, len)
+                m = nl + j
+                o == k || continue
+                if s === nothing
+                    length(a[m]) == len && drop!(m, e, len)
+                elseif s.sizes[m] == s.sizes[k]
+                    at = held_position(s, m, s.elements[k] === nothing ? e : s.elements[k][e])
+                    at === nothing || drop!(m, at, length(a[m]))
+                end
             end
         end
     end

@@ -72,9 +72,12 @@ mutable struct InfoMemo
     # vectors) and part (by value: a recovery's method may build its parts
     # again).
     relax::IdDict{Any, Dict{Any, RelaxSlotTable}}
+    # By a method's scale: the elements of the frozen observeds that the
+    # bounds and that scale read (`box_reads`).
+    box::IdDict{Any, Vector{Vector{Int}}}
     const lock::ReentrantLock
 end
-InfoMemo() = InfoMemo(nothing, nothing, IdDict{Any, Dict{Any, RelaxSlotTable}}(), ReentrantLock())
+InfoMemo() = InfoMemo(nothing, nothing, IdDict{Any, Dict{Any, RelaxSlotTable}}(), IdDict{Any, Vector{Vector{Int}}}(), ReentrantLock())
 
 """Each DOF's element within its unknown variable, 0-based column-major."""
 function element_offsets(info::AlgebraicInfo)
@@ -143,9 +146,9 @@ function frozen_state_vector(F::FrozenDocs, x)
     return uf
 end
 
-"""The values of the frozen observeds `O_m` at the model state `x` (spec/plan.md §6.5), each column-major."""
-function frozen_values(F::FrozenDocs, x, p, t, fs = nothing; at_cells = true, cell_program = nothing)
-    return evaluate_frozen(du -> _frozen_slots(du, F.observeds.perm, F.fdofs), F, x, p, t, fs; at_cells, cell_program)
+"""The values of the frozen observeds `O_m` at the model state `x` (spec/plan.md §6.5), each column-major, or only those at the frozen DOFs `dofs`."""
+function frozen_values(F::FrozenDocs, x, p, t, fs = nothing; at_cells = true, cell_program = nothing, dofs = F.fdofs)
+    return evaluate_frozen(du -> _frozen_slots(du, F.observeds.perm, dofs), F, x, p, t, fs; at_cells, cell_program)
 end
 
 """
@@ -180,9 +183,9 @@ of the frozen residual document when it gives the residual (D245), `G` at
 the model DOFs `dofs`, each row as the residual operator accumulates it;
 `g` is `nothing` when the document does not give it.
 """
-function frozen_values_with_residual(F::FrozenDocs, x, p, t, dofs)
-    F.gives_residual || return frozen_values(F, x, p, t), nothing
-    return evaluate_frozen(du -> _frozen_and_residual(du, F.resid.perm, F.fdofs, F.tolf, dofs), F, x, p, t; document = F.resid)
+function frozen_values_with_residual(F::FrozenDocs, x, p, t, dofs; fdofs = F.fdofs)
+    F.gives_residual || return frozen_values(F, x, p, t; dofs = fdofs), nothing
+    return evaluate_frozen(du -> _frozen_and_residual(du, F.resid.perm, fdofs, F.tolf, dofs), F, x, p, t; document = F.resid)
 end
 
 # As `_frozen_slots`, with `G` at the model DOFs `dofs` from the unknowns' slots.
@@ -247,6 +250,52 @@ function bound_values(info::AlgebraicInfo, p, obs = Dict{String, Vector{Float64}
 end
 
 """
+A frozen observed at the elements `at` (ascending) alone, `values` there,
+read by element as the whole one of `n` elements is.
+"""
+struct ObservedElements <: AbstractVector{Float64}
+    n::Int
+    at::Vector{Int}
+    values::Vector{Float64}
+end
+Base.size(o::ObservedElements) = (o.n,)
+function Base.getindex(o::ObservedElements, e::Int)
+    k = searchsortedfirst(o.at, e)
+    k <= length(o.at) && o.at[k] == e || error("element $e of a frozen observed was not taken for the solve's box")
+    return o.values[k]
+end
+
+"""
+Per frozen observed of `info`, the elements its bounds and the scale of `m`
+read (ascending), found once per group and scale: all that a `newton` or `ptc`
+solve without `rel_change` reads of its frozen observeds, so a group's solve
+takes these and not the observeds over the domain.
+"""
+function box_reads(info::AlgebraicInfo, m)
+    F, memo = info.frozen::FrozenDocs, info.memo::InfoMemo
+    eo = element_offsets(info)
+    return lock(memo.lock) do
+        get!(memo.box, m.scale) do
+            out = [Int[] for _ in F.names]
+            function read!(o, e)
+                k = findfirst(==(o), F.names)
+                k === nothing || push!(out[k], length(F.fdofs[k]) == 1 ? 1 : e)
+                return nothing
+            end
+            for b in Iterators.flatten((info.lower, info.upper))
+                b === nothing || b[1] in (:const, :param, :stored) || read!(b[2], b[3])
+            end
+            for (i, z) in enumerate(info.names)
+                v = get(m.scale, z, nothing)
+                v === nothing || v isa Real || read!(String(v), eo[i] + 1)
+            end
+            foreach(e -> unique!(sort!(e)), out)
+            out
+        end
+    end
+end
+
+"""
 The scale of each unknown DOF of `info` under method `m` (spec/methods.md
 §15.1, D125): 1 where `scale` names no unknown, else a number, a parameter,
 an array parameter, or a frozen observed (scalar or one per
@@ -261,20 +310,25 @@ function scale_values(info::AlgebraicInfo, m, p, pnames, obs, id)
         isempty(pos) && continue
         n = element_count(info, z)
         vals = if v isa Real
-            fill(Float64(v), n)
+            Float64(v)
         else
             name = String(v)
             k = findfirst(==(name), pnames)
             if k !== nothing
-                fill(Float64(p[k]), n)
+                Float64(p[k])
             elseif haskey(obs, name)
                 o = obs[name]
-                length(o) == 1 ? fill(o[1], n) : o
+                length(o) == 1 ? o[1] : o
             else
                 r = increment_range(pnames, name, n)
                 a = info.arrays === nothing ? nothing : get(info.arrays, name, nothing)
                 r !== nothing ? view(p, r) : a !== nothing ? a.values : array_default(info.doc, name, info.extents[z], id)
             end
+        end
+        # One number for every element.
+        if vals isa Float64
+            d[pos] .= vals
+            continue
         end
         length(vals) == n || throw(ConfigError("solve node $id: the scale $v of $z has $(length(vals)) elements, $z $n"))
         for i in pos
@@ -703,6 +757,27 @@ function eval_frozen!(E::SolveEvals, ops, F, dofs, u, z, p, t; observeds_only = 
     end
     _evals_keep!(E, z, g, deepcopy(vals))
     return vals
+end
+
+"""
+The frozen observeds at `z` by name, for a solve's bounds and scale. A method
+that reads its frozen observeds again takes them whole ([`eval_frozen!`](@ref));
+the others take the elements of [`box_reads`](@ref), and `G` is kept when the
+same evaluation gives it (D245).
+"""
+function box_observeds(E::SolveEvals, ops, info::AlgebraicInfo, m::SolveMethod, u, z, p, t)
+    F, dofs = info.frozen, info.dofs
+    F === nothing && return Dict{String, Vector{Float64}}()
+    F isa FrozenDocs && m.kind in (:newton, :ptc) && m.relchange == 0 && !_evals_have_frozen(E, z) ||
+        return Dict(zip(F.names, eval_frozen!(E, ops, F, dofs, u, z, p, t)))
+    at = box_reads(info, m)
+    fdofs = Vector{Int}[ds[e] for (ds, e) in zip(F.fdofs, at)]
+    vals, g = with_z(u, dofs, z) do x
+        _one_document(ops, F, p) ? frozen_values_with_residual(F, x, p, t, dofs; fdofs) :
+            (frozen_values(F, x, p, t; dofs = fdofs), nothing)
+    end
+    g === nothing || _evals_keep!(E, z, g, nothing)
+    return Dict(o => ObservedElements(length(ds), e, v) for (o, ds, e, v) in zip(F.names, F.fdofs, at, vals))
 end
 
 """The frozen observeds and `G` at `z`: one evaluation of the frozen residual document when it gives the residual, else one of each document (D245)."""
@@ -1960,8 +2035,7 @@ function _run_solve(ops, info::AlgebraicInfo, u, p, t, m::SolveMethod, warm, ini
     function box(pv)
         F = info.frozen
         F === nothing || _profile_frozen_eval(evals, warm, :start_evaluations)
-        obs = F === nothing ? Dict{String, Vector{Float64}}() :
-            Dict(zip(F.names, eval_frozen!(evals, ops, F, info.dofs, u, warm, pv, t)))
+        obs = box_observeds(evals, ops, info, m, u, warm, pv, t)
         l, h = bound_values(info, pv, obs)
         d = scale_values(info, m, pv, pnames, obs, id)
         any(i -> l[i] > h[i], eachindex(l)) && throw(

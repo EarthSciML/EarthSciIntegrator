@@ -14,14 +14,30 @@ using JSON
 const GSS = EarthSciIntegrator
 const GSS_FIX = joinpath(PFIX, "toy_subcycle_groups")
 
-"""The plan of toy_subcycle_groups' `limits` case over `n` cells, every cell the first's parameters."""
-function _gss_plan(n)
+"""
+The plan of toy_subcycle_groups' `limits` case over `n` cells, every cell the
+first's parameters; with `bounded`, the solve's unknown has an observed of the
+cell's own state as its upper bound, which it never reaches.
+"""
+function _gss_plan(n; bounded = false)
     config = JSON.parsefile(joinpath(GSS_FIX, "limits.run.json"))
     model = JSON.parsefile(joinpath(GSS_FIX, config["model"]))
     model["index_sets"]["cell"]["size"] = n
     v = model["models"]["Box"]["variables"]
     v["c"]["default"] = fill(0.25, n)
     v["s"]["default"] = fill(1.0, n)
+    if bounded
+        v["z"]["ub"] = "zmax"
+        v["zmax"] = Dict("type" => "unknown", "shape" => ["cell"])
+        push!(
+            model["models"]["Box"]["equations"], Dict(
+                "lhs" => "zmax", "rhs" => Dict(
+                    "op" => "faq", "output_idx" => ["i"], "args" => [], "ranges" => Dict("i" => Dict("from" => "cell")),
+                    "expr" => Dict("op" => "+", "args" => Any[10.0, Dict("op" => "index", "args" => ["x", "i"])])
+                )
+            )
+        )
+    end
     dir = mktempdir()
     write(joinpath(dir, "model.esm"), JSON.json(model))
     config["model"] = "model.esm"
@@ -57,6 +73,69 @@ end
         @test large <= 1.25 * small
     finally
         isdefined(GSS, :GROUP_WRITE_CHECK) && (GSS.GROUP_WRITE_CHECK[] = check)
+    end
+end
+
+@testset "a group's solve takes its bounds at its own elements" begin
+    check = GSS.GROUP_WRITE_CHECK[]
+    GSS.GROUP_WRITE_CHECK[] = false
+    try
+        n = 256
+        small, k1 = _gss_bytes_per_invocation(_gss_plan(n; bounded = true); warmup = true)
+        large, k4 = _gss_bytes_per_invocation(_gss_plan(4n; bounded = true); warmup = false)
+        @test k4 == 4 * k1
+        # The bound's observed copied whole, once and to keep it, would make
+        # `large` 12 KiB more than `small` per solve.
+        @test large <= 1.25 * small
+        run, pp = GSS.build_plan_run(_gss_plan(3; bounded = true))
+        free, fpp = GSS.build_plan_run(_gss_plan(3))
+        GSS.forward!(run; history = true)
+        GSS.forward!(free; history = true)
+        for o in ("Box.x", "Box.z")
+            @test run.u[GSS.variable_dofs(pp.prob, o)] == free.u[GSS.variable_dofs(fpp.prob, o)]
+        end
+    finally
+        GSS.GROUP_WRITE_CHECK[] = check
+    end
+end
+
+"""Bytes a forward run of toy_regime_locate's `locate` case over `n` equal cells allocates per substep, and the number of substeps."""
+function _gss_located_bytes_per_trial(n; warmup)
+    fix = joinpath(PFIX, "toy_regime_locate")
+    config = JSON.parsefile(joinpath(fix, "locate.run.json"))
+    model = JSON.parsefile(joinpath(fix, config["model"]))
+    model["index_sets"]["cell"]["size"] = n
+    for v in values(model["models"]["Box"]["variables"])
+        get(v, "default", nothing) isa Vector && (v["default"] = fill(first(v["default"]), n))
+    end
+    dir = mktempdir()
+    write(joinpath(dir, "model.esm"), JSON.json(model))
+    config["model"] = "model.esm"
+    write(joinpath(dir, "run.json"), JSON.json(config))
+    out = mkpath(joinpath(dir, "plan"))
+    GSS.write_plan(GSS.plan(joinpath(dir, "run.json")), out)
+    warmup && GSS.forward!(first(GSS.build_plan_run(out)); history = true)
+    run, pp = GSS.build_plan_run(out)
+    bytes = @allocated GSS.forward!(run; history = true)
+    @test run.retcode == "Success"
+    x = run.u[GSS.variable_dofs(pp.prob, "Box.x")]
+    @test all(==(first(x)), x) && abs(first(x) - 5.0) < 1.0e-7
+    k = sum(sum(r.groups) for r in run.tape.records if r isa GSS.SubcycleRecord)
+    return bytes / k, k
+end
+
+@testset "a group's located regimes are taken and compared at its own elements" begin
+    check = GSS.GROUP_WRITE_CHECK[]
+    GSS.GROUP_WRITE_CHECK[] = false
+    try
+        n = 128
+        small, k1 = _gss_located_bytes_per_trial(n; warmup = true)
+        large, k4 = _gss_located_bytes_per_trial(4n; warmup = false)
+        @test k4 == 4 * k1
+        # One copy of the two regimes over the domain would add 6 KiB to each.
+        @test large <= 1.1 * small
+    finally
+        GSS.GROUP_WRITE_CHECK[] = check
     end
 end
 
