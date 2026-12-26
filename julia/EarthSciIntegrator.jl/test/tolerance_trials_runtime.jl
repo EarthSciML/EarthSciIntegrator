@@ -1053,3 +1053,27 @@ end
     end
     @test bytes(4000) == bytes(40)
 end
+
+@testset "located trials visit only active elements and reuse unchanged masks" begin
+    TR = EarthSciIntegrator
+    loc = TR.GroupLocate(nothing, ["M.a"], [1])
+    for n in (40, 4000)
+        a = Any[ones(n), ones(n)]
+        visits = Ref(0)
+        active = ((visits[] += 1; e) for e in (n,))
+        masks = Any[active, [n]]
+        _, all_changed, changed = TR.locate_trial_changes(loc, masks, nothing, a, a, a)
+        @test changed == all_changed == [false]
+        @test visits[] == 2 # one element each at the endpoint and midpoint
+    end
+
+    a = Any[ones(3), ones(3)]
+    b = Any[[2.0, 2.0, 2.0], -ones(3)]
+    post = Any[[1.0, 2.0, 1.0]]
+    masks = Any[[2, 3], [2, 3]]
+    live, all_changed, changed = TR.locate_trial_changes(loc, masks, (a, post), a, b, a)
+    @test TR.locate_monitors(loc, live, changed, a, b) == [(2, 3, 1.0)]
+    live, all_changed, changed = TR.locate_trial_changes(loc, masks, (a, b), a, a, b)
+    @test all_changed == [true]
+    @test changed == [false]
+end
