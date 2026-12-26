@@ -254,6 +254,14 @@ class _Reader:
     def strang(self, raw: Json, path: str, node_id: str) -> StrangNode:
         return StrangNode(id=node_id, children=self.nodes(raw["strang"], path))
 
+    def tolerance(self, raw: Json, path: str) -> SubcycleTolerance:
+        given: dict[str, Any] = {
+            key: tuple(value) if isinstance(value, list) else value for key, value in raw.items()
+        }
+        if "first_step" in raw:
+            given["first_step"] = self.seconds(raw, "first_step", path)
+        return SubcycleTolerance(**given)
+
     def subcycle(self, raw: Json, path: str, node_id: str) -> SubcycleNode:
         child = self.node(raw["subcycle"], f"{path}.subcycle")
         limits = self.limits(raw, path)
@@ -273,7 +281,7 @@ class _Reader:
             after=raw.get("after"),
             group=tuple(raw.get("group", ())),
             group_dims=_tuples(raw.get("group_dims", {})),
-            tolerance=_tolerance(raw["tolerance"]) if "tolerance" in raw else None,
+            tolerance=self.tolerance(raw["tolerance"], path) if "tolerance" in raw else None,
         )
 
     def every(self, raw: Json, path: str, node_id: str) -> EveryNode:
@@ -583,13 +591,6 @@ def _domain(raw: Json) -> Domain:
     if isinstance(raw.get("nonnegative"), list):
         given["nonnegative"] = tuple(raw["nonnegative"])
     return Domain(**given)
-
-
-def _tolerance(raw: Json) -> SubcycleTolerance:
-    given: dict[str, Any] = {
-        key: tuple(value) if isinstance(value, list) else value for key, value in raw.items()
-    }
-    return SubcycleTolerance(**given)
 
 
 def _partition(raw: Json) -> LeafPartition:

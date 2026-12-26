@@ -43,6 +43,31 @@ end
 
 _tt_substeps(run) = sum(sum(r.groups) for r in run.tape.records if r isa TT.SubcycleRecord)
 
+# As rust/earthsci-integrator/tests/first_step.rs tests it (D317).
+@testset "a given first step is shrunk where it is too large" begin
+    function first_step(value)
+        c = _tt_config("hold")
+        node = c["schedule"]["sequence"][1]
+        node["limits"] = Any[Dict("max" => 1.0)]
+        value === nothing || (node["tolerance"]["first_step"] = value)
+        run, pp, plan = _tt_run(c)
+        for (y, k) in zip(_tt_values(run, pp, "Box.y"), (2.0, 50.0))
+            @test y ≈ exp(-2k) rtol = 1.0e-2 atol = 1.0e-7
+        end
+        groups = [r.groups for r in run.tape.records if r isa TT.SubcycleRecord]
+        return get(plan["schedule"]["sequence"][1]["tolerance"], "first_step", nothing), sum(groups), length(groups), run.u
+    end
+    @test first_step(nothing)[1] === nothing
+    written, limit, steps, u = first_step(1.0)
+    @test written == 1
+    @test limit[2] > 2steps
+    written, long, _, ulong = first_step("1 min")
+    @test (written, long, ulong) == (60, limit, u)
+    written, short, _, _ = first_step(1.0e-6)
+    @test written == 1.0e-6
+    @test short[1] > limit[1]
+end
+
 @testset "tolerance.reuse_jacobian (D219)" begin
     # toy_regime_switch's Jacobian does not depend on the step size: reusing
     # it over a trial's start point gives the run without reuse, bit for bit.

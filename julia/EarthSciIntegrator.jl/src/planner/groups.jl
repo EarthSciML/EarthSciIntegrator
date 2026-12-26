@@ -162,6 +162,9 @@ function resolve_subcycle_groups!(ctx, n::SNode, out::AbstractDict)
             out["tolerance"]["switching"] = Any[switching_of(m, n.spec)...]
         end
         haskey(tol, "reuse_jacobian") && (out["tolerance"]["reuse_jacobian"] = tol["reuse_jacobian"])
+        # D317: the first pair's size, in seconds.
+        haskey(tol, "first_step") &&
+            (out["tolerance"]["first_step"] = plan_duration(m, tol["first_step"], nptr(n, "tolerance", "first_step")))
     end
     return out
 end
