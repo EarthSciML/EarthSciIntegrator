@@ -112,6 +112,13 @@ fn main() {
             "--min-lockstep-lanes" => {
                 min_lockstep = Some(args.next().and_then(|n| n.parse().ok()).expect(usage))
             }
+            "--call-sizes" => {
+                let sizes: Option<Vec<usize>> = args
+                    .next()
+                    .and_then(|t| t.split(',').map(|n| n.parse().ok()).collect());
+                data.call_sizes = earthsci_integrator::lanes::CallSizes::new(&sizes.expect(usage))
+                    .unwrap_or_else(|e| panic!("{e}"));
+            }
             "--cache-dir" => data.cache_dir = Some(PathBuf::from(args.next().expect(usage))),
             "--url" => {
                 let kv = args.next().expect(usage);

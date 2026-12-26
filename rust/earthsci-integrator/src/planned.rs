@@ -3019,11 +3019,7 @@ impl Document {
             .lanes
             .get_or_init(|| {
                 crate::profile::document(&self.label, crate::profile::At::LaneBuild, 0, || {
-                    crate::lanes::CellLanes::new(
-                        self,
-                        &sc.sets,
-                        *crate::lanes::GROUP_LANE_LADDER.last().expect("a capacity"),
-                    )
+                    crate::lanes::CellLanes::new(self, &sc.sets)
                 })
             })
             .clone()?;
@@ -6719,7 +6715,7 @@ fn load_plan_impl<T: Scalar>(
     // and, when an `ic` equation reads data, the initial state at t0.
     let mut ic_reads_data = false;
     let timeline = if forcing.is_empty() {
-        Arc::new(ForcingTimeline::empty(tspan.0))
+        Arc::new(ForcingTimeline::empty(tspan.0).with_call_sizes(data.call_sizes.clone()))
     } else {
         let PlanFiles::Dir(dir, _) = src else {
             return Err(cfg(
@@ -6794,7 +6790,7 @@ fn load_plan_impl<T: Scalar>(
             m.u0 = initial_state(&prob, &m.dofs)
                 .map_err(|e| cfg(format!("the initial state with data: {e}")))?;
         }
-        Arc::new(timeline)
+        Arc::new(timeline.with_call_sizes(data.call_sizes.clone()))
     };
     timeline.register_parameter_fields(parameter_fields);
     // What loading evaluates whole, a grouped subcycle may evaluate at cells
@@ -8670,15 +8666,7 @@ impl DocCells {
                                 &d.label,
                                 crate::profile::At::LaneBuild,
                                 0,
-                                || {
-                                    crate::lanes::CellLanes::new(
-                                        d,
-                                        &self.sets,
-                                        *crate::lanes::GROUP_LANE_LADDER
-                                            .last()
-                                            .expect("a capacity"),
-                                    )
-                                },
+                                || crate::lanes::CellLanes::new(d, &self.sets),
                             )
                         })
                         .clone();
