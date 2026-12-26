@@ -53,7 +53,9 @@ function _leaf_adjoint!(entry, λ, p̄, seeds)
     _, leaf, _, _, _, stops, states = entry
     tb = last(stops)
     seeded = Set{Float64}()
-    for (u, t, h, pp, mask, tnew, tk1) in Iterators.reverse(states)
+    while !isempty(states)
+        # Taken off the list, so that what the step kept is freed after it.
+        u, t, h, pp, mask, tnew, tk1, kept = pop!(states)
         # The first step met in reverse that ends at an interior output time
         # is the last forward step to it; a later zero-length step at that
         # stop (methods.md §10) does not add the point term again.
@@ -65,7 +67,7 @@ function _leaf_adjoint!(entry, λ, p̄, seeds)
         _, isstop = stop_rule(t, h, ts)
         # The step evaluates with its recorded shifts, which receive no cotangent.
         λ, pc = with_step_params(pp) do q
-            leaf_step_adjoint(leaf, u, q, t, h, mask, λ, isstop && h < eps(abs(t)), tk1; np = length(p̄))
+            leaf_step_adjoint(leaf, u, q, t, h, mask, λ, isstop && h < eps(abs(t)), tk1; np = length(p̄), kept)
         end
         p̄ .+= pc
     end
@@ -110,7 +112,7 @@ function macro_adjoint(run::Run, k::Integer, λ::Vector{Float64}; seeds = Dict{F
     has_increments(allnodes(run.root)) && throw(UnsupportedError("the adjoint through uses_increment is not implemented"))
     cp = run.checkpoints[k + 1]
     trace = Any[]
-    replay_macro(run, k, copy(cp.u), run.p; trace)
+    with_kept_steps(() -> replay_macro(run, k, copy(cp.u), run.p; trace))
     p̄ = zeros(length(run.p))
     λ = copy(λ)
     for entry in Iterators.reverse(trace)

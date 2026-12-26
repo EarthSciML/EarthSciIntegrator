@@ -620,6 +620,7 @@ end
         run = forward!(build_run(mixed_cfg(pp, Dict("sequence" => sch); adjoint = wrt_u0); tspan = pp.prob.tspan, prob = pp.prob))
         @test run.retcode == "Success"
         grad = gradient(run)
+        check_kept_steps(run, grad)
         _, ū0, p̄ = grad
         # Σ Y(1) does not depend on W or Z: their cotangents pass through the
         # chem leaf unchanged, and no leaf sends them anything.

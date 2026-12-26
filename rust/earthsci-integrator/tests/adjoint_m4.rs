@@ -35,6 +35,47 @@ fn close(a: f64, b: f64, rtol: f64) -> bool {
     (a - b).abs() <= rtol * a.abs().max(b.abs()).max(f64::MIN_POSITIVE)
 }
 
+/// What the replay keeps for the adjoint steps changes no bit of the
+/// gradient `g`: without any of it, and with room for only some steps, it is
+/// `g`. A Rosenbrock leaf's adjoint (`rosenbrock`) does take it.
+fn check_kept_steps(
+    spec: &RunSpec<f64>,
+    run: &earthsci_integrator::schedule::ForwardRun<f64>,
+    p: &[f64],
+    g: &earthsci_integrator::adjoint::Gradient,
+    rosenbrock: bool,
+) {
+    use earthsci_integrator::kept_steps::{band_hits, set_limit, used};
+    // The limit is the process's.
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+    let hits = band_hits();
+    let before = used();
+    let again = spec.gradient(run, p).unwrap();
+    assert_eq!(bits(&again.u0), bits(&g.u0));
+    let all = used() - before;
+    if rosenbrock {
+        assert!(all > 0);
+        assert!(band_hits() > hits);
+    }
+    let whole = set_limit(0);
+    for bytes in [0, 64 * g.u0.len() * 8] {
+        set_limit(bytes);
+        let before = used();
+        let h = spec.gradient(run, p).unwrap();
+        let kept = used() - before;
+        if bytes == 0 {
+            assert_eq!(kept, 0);
+        } else if rosenbrock {
+            assert!(kept > 0 && kept < all, "kept {kept} of {all}");
+        }
+        assert_eq!(bits(&h.u0), bits(&g.u0), "u0, {bytes} bytes kept");
+        assert_eq!(bits(&h.p), bits(&g.p), "p, {bytes} bytes kept");
+    }
+    set_limit(whole);
+}
+
 /// The M2 case `id` with its M1 case's adjoint: planned, loaded and run
 /// forward; then its gradient checks.
 fn planned_gradient(id: &str, rtol: f64) {
@@ -432,6 +473,7 @@ fn reseact_mini_parameter_gradient() {
         .forward(&u0, &p)
         .unwrap_or_else(|e| panic!("forward: {e}"));
     let g = spec.gradient(&run, &p).unwrap();
+    check_kept_steps(&spec, &run, &p, &g, false);
     println!("J = {:.17e}, accepted {}", g.functional, run.accepted);
     let doc = gradient_json(&spec, &g);
     println!("p̄ = {}", doc["p"]);
@@ -537,6 +579,7 @@ fn rosenbrock_second_order_products() {
             .forward(&u0, &p)
             .unwrap_or_else(|e| panic!("{fixture}/{case}: forward: {e}"));
         let g = spec.gradient(&run, &p).unwrap();
+        check_kept_steps(&spec, &run, &p, &g, true);
         println!(
             "{fixture}/{case}: J = {:.17e}, p̄ = {:?}",
             g.functional,

@@ -685,7 +685,8 @@ end
     rosenbrock_adjoint_step(m, ctx, u, p, t, h, λ; tk1) -> (λₙ, p̄, nf)
 
 The discrete adjoint of one step (spec/adjoint.md §4.2), with the stages
-recomputed from `u` (replay) and the forward factorization of Ŵ reused for
+taken from the replay (`kept`, [`KeptStep`](@ref)) or recomputed from `u`,
+and the forward factorization of Ŵ reused for
 the transposed solves. Transformed form: k̄ᵢ = bᵢλ; for i = s..1,
 μᵢ = Ŵ⁻ᵀk̄ᵢ, σᵢ = J(Uᵢ)ᵀμᵢ, k̄ⱼ += Aᵢⱼσᵢ + (Cᵢⱼ/h)μᵢ for j < i; then
 λₙ = λ + Σσᵢ + ∇ᵤΣμᵢᵀJ(u)kᵢ + ∇ᵤ(νᵀf_t), ν = Σ (h dᵢ) μᵢ, and
@@ -693,8 +694,15 @@ p̄ = Σ f_p(Uᵢ)ᵀμᵢ + ∇ₚΣμᵢᵀJkᵢ + ∇ₚ(νᵀf_t). Rosenbroc
 (μ₁, dtγ k₁), (μ₂, dtγ (k₂ - k₁)) and ν = dtγ μ₁. Sums run over ascending
 stages (spec/adjoint.md §6.4).
 """
-function rosenbrock_adjoint_step(m::RosenbrockMethod, ctx::RosenbrockContext, u, p, t, h, λ; tk1 = t, ψ = nothing, np = length(p))
-    st = rosenbrock_stages(m, ctx, u, p, t, h, nothing; tk1)
+function rosenbrock_adjoint_step(m::RosenbrockMethod, ctx::RosenbrockContext, u, p, t, h, λ; tk1 = t, ψ = nothing, np = length(p), kept = nothing)
+    # The Jacobian values at (u, t), of the replay's stages or of these.
+    kept === nothing && (kept = KeptStep())
+    if kept.stages === nothing
+        clear_bands!(ctx.ops)
+        kept.stages = rosenbrock_stages(m, ctx, u, p, t, h, nothing; tk1)
+        take_bands!(kept.bands, ctx.ops)
+    end
+    st = kept.stages
     st.singular && throw(ReplayMismatchError("rosenbrock adjoint: W is singular on replay at t = $t, h = $h"))
     N, P = length(u), np
     ops = ctx.ops
@@ -715,6 +723,7 @@ function rosenbrock_adjoint_step(m::RosenbrockMethod, ctx::RosenbrockContext, u,
         kb1 = _difference_add!(similar(kb2), kb2, μ2, h / 2, σ2)
         μ1 = lu_solve_transpose(F, kb1) .* σ
         σ1 = zeros(N)
+        put_bands!(kept.bands, p)
         vjp_u!(ops, σ1, u, p, tk1, μ1)
         pairs = [(μ1, dtγ .* kk1), (μ2, dtγ .* (kk2 .- kk1))]
         λn = copy(λ)
@@ -756,6 +765,7 @@ function rosenbrock_adjoint_step(m::RosenbrockMethod, ctx::RosenbrockContext, u,
         μ[i] = lu_solve_transpose(F, rhs)
         τ = t + m.c[i] * h
         σ[i] = zeros(N)
+        st.U[i] === st.U[1] && put_bands!(kept.bands, p)
         vjp_u!(ops, σ[i], st.U[i], p, τ, μ[i])
         μq == 0 || _addto!(σ[i], μq, ψ.w)
         pc[i] = zeros(P)

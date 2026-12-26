@@ -291,6 +291,68 @@ end
     @test dot_product_mismatches(id, run, (J, n .* ū0, n .* p̄)).whole > rtol
 end
 
+@testset "replay charges each step's saved original matrix" begin
+    E = EarthSciIntegrator
+    step(original) = E.KeptStep(E.DenseLU(ones(8, 8), collect(1:8), ones(8), true, original), Any[])
+    first = step(nothing)
+    room = E.KeptRoom(2 * E._kept_bytes(first))
+    @test E.fit_kept!(room, first) === first
+    @test E.fit_kept!(room, step((ones(8, 8), false))) === nothing
+    @test room.left == E._kept_bytes(first)
+end
+
+@testset "replay does not charge a layout the steps share" begin
+    E = EarthSciIntegrator
+    owned(cells) = begin
+        s = E.cell_block_layout(2cells, [[2k - 1, 2k] for k in 1:cells])
+        J = E.CellBlockJacobian{Float64}(s, zeros(4cells))
+        F = E.lu_factor(E.form_W(J, 1.0), true)
+        @test F.ok && F.s === s
+        saved = F.original === nothing ? 0 : sizeof(F.original[1].data)
+        return E._kept_bytes(E.KeptStep((; F, U = (ones(2cells), nothing)), Any[])), sizeof(F.F) + sizeof(F.perm) + sizeof(F.rs) + saved + 16cells
+    end
+    for cells in (3, 300)
+        bytes, arrays = owned(cells)
+        @test bytes == arrays
+    end
+end
+
+@testset "restored bands use the current parameter scope or the saved copy" begin
+    E = EarthSciIntegrator
+    cache = E.BandCache()
+    p = [1.0]
+    b = (;
+        op = (; cache), slots = nothing, u = [0.0], vals = [2.0], only = nothing,
+        p = copy(p), pvalid = true, t = 0.0, fkey = (0, 0), held = nothing,
+    )
+    E.with_param_scope(p) do
+        E.put_bands!(Any[b], p)
+        @test cache.pscope == E.scope_of(p).id
+        @test isempty(cache.p)
+    end
+    E.put_bands!(Any[b], p)
+    @test cache.p === b.p
+    @test !E._band_params_same(cache, nothing, [3.0])
+end
+
+"""
+What the replay keeps for the adjoint steps changes no bit of the gradient:
+with none of it, and with room for only some steps, it is `grad`.
+"""
+function check_kept_steps(run, grad)
+    limit = EarthSciIntegrator.KEPT_STEPS_LIMIT
+    whole = limit[]
+    try
+        for bytes in (0, 64 * length(run.u0) * sizeof(Float64))
+            limit[] = bytes
+            @test isequal(gradient(run), grad)
+        end
+    finally
+        limit[] = whole
+    end
+    return nothing
+end
+
 function check_dot_product(case, run, chk, grad = gradient(run))
     id = case["id"]
     (; worst_step, worst_macro, whole, nsteps, worst_info) = dot_product_mismatches(id, run, grad)
@@ -485,6 +547,7 @@ function run_case(case)
         @test run.retcode == "Success"
         run.retcode == "Success" || return
         grad = run.functional === nothing ? nothing : gradient(run)
+        grad === nothing || check_kept_steps(run, grad)
         mkpath(RESULTS_DIR)
         write(joinpath(RESULTS_DIR, "$id.json"), result_json(id, run; gradient = grad))
         open(io -> write_tape(io, run.tape), joinpath(RESULTS_DIR, "$id.tape.jsonl"), "w")
