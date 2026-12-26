@@ -176,16 +176,22 @@ class LeafSystem:
 
         return added
 
-    def integrals(self, carry: Carry, interval: Interval, own: jax.Array) -> jax.Array:
+    def integrals(
+        self, carry: Carry, interval: Interval, own: jax.Array, part: MacroParts | None
+    ) -> jax.Array:
         """Return the run's integrals after an invocation whose steps gave the integral `own`.
 
-        `carry` is from before the invocation. The states that the leaf does not advance are
-        constant, and so is what they add to the integrand.
+        It is added at the end of the last `part`, so that the sum does not depend on the parts.
+        `carry` is from before the invocation or its part. The states that the leaf does not
+        advance are constant, and so is what they add to the integrand.
         """
         if self.integrand is None:
             return carry.integrals
-        rest = self.integrand.outside(self.positions)(carry.u) * (interval.t1 - interval.t0)
-        return carry.integrals + (own + rest)
+        rest = self.integrand.outside(self.positions)(carry.u)
+        if part is None:
+            return carry.integrals + (own + rest * (interval.t1 - interval.t0))
+        after = carry.integrals + (own + rest * interval.dt)
+        return jnp.where(part.ends, after, carry.integrals)
 
 
 def mask_of(
@@ -226,10 +232,8 @@ def paused_leaf(context: BuildContext) -> Paused | None:
     method = step_method(root, context, positions, tolerances_of(root.control, positions, context))
     u = jnp.zeros(positions.size, context.problem.u0.dtype)
     surfaces = Switching.of(root, context)
-    watch = None
-    if surfaces is not None and surfaces.lasts:
-        watch = Watch.unset(surfaces, u if root.frozen else None)
-    return Paused(jnp.int64(0), method.start(u), watch)
+    watch = None if surfaces is None else Watch.unset(surfaces, u if root.frozen else None)
+    return Paused(jnp.int64(0), method.start(u), jnp.float64(jnp.nan), jnp.float64(0.0), watch)
 
 
 def _watch(
@@ -237,26 +241,11 @@ def _watch(
     part: MacroParts | None,
     begin: Callable[[], tuple[Watch, Hindrance]],
 ) -> tuple[Watch, Hindrance]:
-    """Return a leaf's mode and monitors when an invocation begins, or goes on after a change
-    of data."""
-    if part is None or carry.paused is None or carry.paused.watch is None:
+    """Return a leaf's mode and monitors when an invocation begins, or goes on in a part."""
+    if part is None or carry.paused is None:
         return begin()
     kept = carry.paused.watch
-    return lax.cond(part.continues, lambda: (kept, Hindrance.none()), begin)
-
-
-def _paused(
-    carry: Carry,
-    method: StepMethod,
-    attempts: jax.Array,
-    carried: Carried,
-    watch: Watch | None,
-) -> Paused | None:
-    """Return what the next part of an invocation starts from, if it has parts."""
-    if carry.paused is None:
-        return None
-    kept = None if carry.paused.watch is None else watch
-    return Paused(attempts, method.after_change(carried), kept)
+    return lax.cond(part.keeps_mode, lambda: (kept, Hindrance.none()), begin)
 
 
 def _step_if(
@@ -519,6 +508,7 @@ def _with_given_steps(node: StepOptions, context: BuildContext, system: LeafSyst
             )
 
         u = carry.u[equations.states]
+        before = _paused_at(carry, part, method.start(u))
         held, status, watch = system.start.lasting(carry), carry.status, None
         if watcher is not None:
             frozen = system.frozen(equations, u, interval.t0, interval.dt, held)
@@ -535,11 +525,11 @@ def _with_given_steps(node: StepOptions, context: BuildContext, system: LeafSyst
             done=jnp.int32(0),
             t=interval.t0,
             u=u,
-            carried=_carried_on(carry, part, method.start(u)),
+            carried=before.carried,
             held=held,
-            reusable=jnp.float64(jnp.nan),
+            reusable=before.reusable,
             work=no_work(),
-            integral=jnp.float64(0.0),
+            integral=before.integral,
             records=carry.records,
             status=status,
             watch=watch,
@@ -567,24 +557,60 @@ def _with_given_steps(node: StepOptions, context: BuildContext, system: LeafSyst
             cursors = cursors.at[table_number].add(jnp.stack([jnp.int32(1), end.done]))
         advanced = system.start.stored(carry, end.held)._replace(
             u=equations.place(end.u),
-            integrals=system.integrals(carry, interval, end.integral),
+            integrals=system.integrals(carry, interval, end.integral, part),
             counts=counts,
             cursors=cursors,
             invocations=invocations,
             records=end.records,
             status=status,
-            paused=_paused(carry, method, jnp.int64(0), end.carried, end.watch),
+            paused=_paused(
+                carry,
+                part,
+                method,
+                before.attempts,
+                end.carried,
+                end.reusable,
+                end.integral,
+                end.watch,
+            ),
         )
         return advanced, local
 
     return advance
 
 
-def _carried_on(carry: Carry, part: MacroParts | None, afresh: Carried) -> Carried:
-    """Return what an invocation's first step is given: what the part before it left, if any."""
+def _paused_at(carry: Carry, part: MacroParts | None, carried: Carried) -> Paused:
+    """Return what an invocation begins with, or what the part before left if it goes on.
+
+    `carried` is what its method keeps at the start of an invocation. The mode between switching
+    surfaces is that of `_watch`.
+    """
+    afresh = Paused(jnp.int64(0), carried, jnp.float64(jnp.nan), jnp.float64(0.0))
     if part is None or carry.paused is None:
         return afresh
-    return _select(part.continues, carry.paused.carried, afresh)
+    return _select(part.continues, carry.paused._replace(watch=None), afresh)
+
+
+def _paused(
+    carry: Carry,
+    part: MacroParts | None,
+    method: StepMethod,
+    attempts: jax.Array,
+    carried: Carried,
+    reusable: jax.Array,
+    integral: jax.Array,
+    watch: Watch | None,
+) -> Paused | None:
+    """Return what the next part begins with. A slope from before a change of data is not kept."""
+    if part is None or carry.paused is None:
+        return None
+    return Paused(
+        attempts,
+        _select(part.changes, method.after_change(carried), carried),
+        jnp.where(part.changes, jnp.nan, reusable),
+        integral,
+        watch,
+    )
 
 
 # Steps chosen from an error estimate
@@ -675,6 +701,7 @@ def _with_chosen_steps(
             u = carry.u[equations.states]
             t = interval.t0
             held = system.start.lasting(carry)
+            before = _paused_at(carry, part, method.start(u))
             memory = carry.leaves[number]
             if controller.starts_afresh:
                 afresh = LeafCarry(jnp.float64(jnp.nan), controller.initial_state())
@@ -716,19 +743,15 @@ def _with_chosen_steps(
                 size=size,
                 controller=memory.controller,
                 previous_accepted=memory.controller.accepted_any | continues,
-                carried=_carried_on(carry, part, method.start(u)),
+                carried=before.carried,
                 held=held,
                 next_stop=next_stop,
-                attempts=(
-                    jnp.int64(0)
-                    if carry.paused is None
-                    else jnp.where(continues, carry.paused.attempts, 0)
-                ),
+                attempts=before.attempts,
                 rejected_since=jnp.int32(0),
                 accepted=jnp.int64(0),
                 rejected=jnp.int64(0),
                 work=no_work()._replace(rhs=calls),
-                integral=jnp.float64(0.0),
+                integral=before.integral,
                 done=jnp.bool_(False),
                 records=carry.records,
                 status=status,
@@ -924,7 +947,7 @@ def _with_chosen_steps(
         counts = carry.counts
         advanced = system.start.stored(carry, end.held)._replace(
             u=equations.place(end.u),
-            integrals=system.integrals(carry, interval, end.integral),
+            integrals=system.integrals(carry, interval, end.integral, part),
             leaves=tuple(leaves),
             invocations=carry.invocations.at[leaf_number].add(1 if part is None else part.ends),
             counts=counts._replace(
@@ -933,7 +956,16 @@ def _with_chosen_steps(
             ).with_work(leaf_number, end.work),
             records=end.records,
             status=end.status,
-            paused=_paused(carry, method, end.attempts, end.carried, end.watch),
+            paused=_paused(
+                carry,
+                part,
+                method,
+                end.attempts,
+                end.carried,
+                jnp.float64(jnp.nan),
+                end.integral,
+                end.watch,
+            ),
         )
         return advanced, local
 

@@ -90,7 +90,8 @@ class Checkpoint:
 class ForwardRun:
     """The result of a run.
 
-    A run that fails keeps everything up to its last completed macro step.
+    A run that fails keeps everything up to its last completed macro step, and the outputs that it
+    reached inside the next one.
     """
 
     times: np.ndarray

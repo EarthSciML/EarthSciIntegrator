@@ -161,11 +161,14 @@ def sweep_clock(clock: RunClock, context: BuildContext) -> SweepClock:
     rows = None
     if context.initializations:
         as_array: Any = np.asarray
+        none = as_array(np.zeros(count, bool))
         rows = MacroParts(
             continues=as_array(~np.isin(np.arange(count), leaf.first_step)),
             ends=as_array(np.ones(count, bool)),
             macro_dt=as_array(np.diff(bounds)),
             taken=as_array(np.zeros(count, np.int32)),
+            changes=none,
+            keeps_mode=none,
         )
     return SweepClock(clock=own, boundaries=leaf.first_step, rows=rows)
 
@@ -399,7 +402,10 @@ class Sweep:
     def outputs(self, span: Span) -> np.ndarray:
         """Return `ReverseInputs.outputs` for a span."""
         clock, result = self.clock, np.zeros(self._longest)
-        ends = {"final": np.array([clock.macro.count]), "saveat": clock.output_steps}
+        ends = {
+            "final": np.array([clock.macro.count]),
+            "saveat": clock.output_steps[clock.reported],
+        }
         own = ends.get(self._over, np.empty(0, int)) - 1 - span.first
         np.add.at(result, own[(own >= 0) & (own < span.last - span.first)], 1.0)
         return result
