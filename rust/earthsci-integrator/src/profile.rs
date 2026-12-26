@@ -217,6 +217,8 @@ pub(crate) enum Counter {
     Iterations,
     /// Solve: blocks still iterating, summed over the passes.
     BlocksIterated,
+    /// Solve: solves whose passes the lanes' kernel made.
+    KernelSolves,
     /// Solve: evaluations for the start values and bounds.
     StartEvaluations,
     /// Solve: evaluations for the reported (`last_pass`) observeds.
@@ -228,7 +230,7 @@ pub(crate) enum Counter {
 }
 
 impl Counter {
-    const ALL: [Counter; 12] = [
+    const ALL: [Counter; 13] = [
         Counter::Steps,
         Counter::Rejected,
         Counter::Jacobians,
@@ -237,6 +239,7 @@ impl Counter {
         Counter::Attempts,
         Counter::Iterations,
         Counter::BlocksIterated,
+        Counter::KernelSolves,
         Counter::StartEvaluations,
         Counter::ObservedEvaluations,
         Counter::Rounds,
@@ -703,6 +706,7 @@ pub fn report() -> Value {
                     "attempts": c(Counter::Attempts),
                     "iterations": c(Counter::Iterations),
                     "blocks_iterated": c(Counter::BlocksIterated),
+                    "kernel_solves": c(Counter::KernelSolves),
                     "jacobians": if kind == "solve" { c(Counter::Jacobians) } else { 0 },
                     "factorizations": if kind == "solve" { c(Counter::Factorizations) } else { 0 },
                     "start_evaluations": c(Counter::StartEvaluations),
@@ -945,6 +949,7 @@ pub fn format_table(r: &Value) -> String {
             "attempts",
             "iterations",
             "blocks_iterated",
+            "kernel_solves",
             "jacobians",
             "factorizations",
             "start_evaluations",

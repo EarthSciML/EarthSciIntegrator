@@ -603,6 +603,17 @@ impl Request {
                 .all(|(a, b)| a.to_bits() == b.to_bits())
     }
 
+    /// Sets where the request evaluates: the program's parameters, the time
+    /// and the forcing set.
+    pub(crate) fn set_at(&mut self, p: &[f64], t: f64, fs: &earthsci_ast::ForcingSet) {
+        self.p.clear();
+        self.p.extend_from_slice(p);
+        self.t = t;
+        if self.fs.epoch() != fs.epoch() {
+            self.fs = fs.clone();
+        }
+    }
+
     /// Sets the element `at` of the lane's column.
     pub(crate) fn set(&mut self, at: usize, value: f64) {
         self.u[at] = value;
@@ -848,6 +859,11 @@ impl LaneDoc {
     /// One lane-program call over `chunk` (at most `capacity` requests),
     /// lane `l` the request `chunk[l]`, its output in `s.du`.
     fn eval_chunk(&self, s: &mut Scratch, chunk: &[&Request], d: usize) -> Result<(), String> {
+        self.call_chunk(s, chunk, d).map_err(|e| e.text)
+    }
+
+    /// [`Self::eval_chunk`] with the kind of a failure.
+    fn call_chunk(&self, s: &mut Scratch, chunk: &[&Request], d: usize) -> Result<(), ChunkFault> {
         let refuse = TEST_REFUSE_CELL.load(std::sync::atomic::Ordering::Relaxed);
         if refuse > 0
             && chunk.len() > 1
@@ -855,7 +871,10 @@ impl LaneDoc {
                 |r| matches!(&r.target, Target::Cells { cell, .. } if i64::from(cell[0]) == refuse),
             )
         {
-            return Err(format!("test: a batched call with cell {refuse} refused"));
+            return Err(ChunkFault {
+                text: format!("test: a batched call with cell {refuse} refused"),
+                mixed_times: false,
+            });
         }
         let cap = self.lanes.capacity();
         let nb = chunk.len();
@@ -900,7 +919,10 @@ impl LaneDoc {
                 &mut s.ws,
             )
         })
-        .map_err(|e| format!("EarthSciAST lane evaluation: {e}"))
+        .map_err(|e| ChunkFault {
+            text: format!("EarthSciAST lane evaluation: {e}"),
+            mixed_times: matches!(e, earthsci_ast::RhsError::MixedTimes { .. }),
+        })
     }
 }
 
@@ -1307,6 +1329,34 @@ pub(crate) struct CellLanes {
     axes: Vec<Vec<(usize, i64)>>,
     /// The cell's index range on each lane set.
     extents: Vec<(i64, i64)>,
+    /// Set once a program has refused lanes at different times.
+    one_time: std::sync::atomic::AtomicBool,
+}
+
+/// A document's lane program takes lanes at one time only.
+struct MixedTimes;
+
+/// Why a lane has no result of a shared call ([`CellLanes::eval_strict`]).
+pub(crate) struct LaneFault {
+    pub(crate) text: String,
+    /// It fails in a call of its own too. Otherwise the shared call is at
+    /// fault.
+    pub(crate) alone: bool,
+}
+
+/// What a shared call that failed where no lane of it fails alone is
+/// reported with.
+pub(crate) fn shared_call_fault(what: &str, text: &str) -> String {
+    format!(
+        "{what} failed in a call shared with other groups ({text}) and succeeded alone: the shared call does not have the bits of the group alone"
+    )
+}
+
+/// Why a lane-program call gave no values.
+struct ChunkFault {
+    text: String,
+    /// It refused lanes at different times, whatever their inputs.
+    mixed_times: bool,
 }
 
 /// What a document's lane program of a further size is built from.
@@ -1444,6 +1494,7 @@ impl CellLanes {
             scatter,
             axes,
             extents,
+            one_time: std::sync::atomic::AtomicBool::new(false),
         }))
     }
 
@@ -1528,6 +1579,47 @@ impl CellLanes {
         Ok(())
     }
 
+    /// A request at `cell` whose column is zero.
+    pub(crate) fn empty_request(
+        self: &Arc<Self>,
+        fs: &earthsci_ast::ForcingSet,
+        cell: &[i32],
+    ) -> Request {
+        Request {
+            target: Target::Cells {
+                lanes: Arc::clone(self),
+                cell: cell.to_vec(),
+            },
+            u: vec![0.0; self.gather.len()],
+            aux: Vec::new(),
+            p: Vec::new(),
+            t: 0.0,
+            fs: fs.clone(),
+        }
+    }
+
+    /// The number of elements a lane writes.
+    pub(crate) fn n_scattered(&self) -> usize {
+        self.scatter.len()
+    }
+
+    /// The elements a lane writes, from its result (element `o` at
+    /// `du[o * stride + lane]`), into `to`.
+    pub(crate) fn scattered(&self, du: &[f64], stride: usize, lane: usize, to: &mut [f64]) {
+        for (v, &(o, _, _)) in to.iter_mut().zip(&self.scatter) {
+            *v = du[o * stride + lane];
+        }
+    }
+
+    /// Writes `values` ([`Self::scattered`]) of the evaluation at `cell` into
+    /// `du` (whole-domain layout).
+    pub(crate) fn scatter_values(&self, values: &[f64], cell: &[i32], du: &mut [f64]) {
+        let offs: Vec<usize> = (0..self.axes.len()).map(|k| self.offset(k, cell)).collect();
+        for (&v, &(_, slot, k)) in values.iter().zip(&self.scatter) {
+            du[slot + offs[k]] = v;
+        }
+    }
+
     /// The position in `cell`'s column of each whole-domain element it holds,
     /// and the element of a result's column of each it writes.
     pub(crate) fn positions(&self, cell: &[i32]) -> (HashMap<usize, usize>, HashMap<usize, usize>) {
@@ -1542,15 +1634,81 @@ impl CellLanes {
         )
     }
 
-    /// Serves `reqs` (one document, one forcing set, equal parameters) and
-    /// hands each one's result to `sink`, with its place in `reqs`: element
-    /// `o` of its column is `du[o * stride + lane]` of `(du, stride, lane)`;
-    /// `None` where its evaluation failed.
-    pub(crate) fn eval_columns(
+    /// Serves `reqs` (one document, one forcing set, equal parameters) in
+    /// shared calls and hands the first `read` results to `sink`, each with
+    /// its place in `reqs`: element `o` of its column is
+    /// `du[o * stride + lane]` of `(du, stride, lane)`. The others are masked:
+    /// copies of one of the first that keep a batch's width.
+    ///
+    /// A failed call is never served again as it was. Its lanes that fail in
+    /// a call of their own are at fault, and the others share a call again
+    /// without them. Where none fails alone, the shared call is: its lanes
+    /// get a [`LaneFault`] that says so, which the caller must report.
+    pub(crate) fn eval_strict(
         &self,
         reqs: &[&Request],
-        sink: &mut dyn FnMut(usize, Option<(&[f64], usize, usize)>),
+        read: usize,
+        sink: &mut dyn FnMut(usize, Result<(&[f64], usize, usize), LaneFault>),
     ) {
+        let mut parts: Vec<Vec<usize>> = Vec::new();
+        let mut first = true;
+        loop {
+            let part = if first { None } else { parts.pop() };
+            if part.is_none() && !first {
+                return;
+            }
+            first = false;
+            let some: Vec<&Request> = part.iter().flatten().map(|&l| reqs[l]).collect();
+            let calls = if part.is_some() { &some[..] } else { reqs };
+            let place = |k: usize| part.as_ref().map_or(k, |v| v[k]);
+            let mut faults: Vec<(usize, String)> = Vec::new();
+            let shared = self.eval_shared(calls, &mut |k, column| {
+                let l = place(k);
+                match column {
+                    _ if l >= read => {}
+                    Ok(column) => sink(l, Ok(column)),
+                    Err(e) => faults.push((l, e.to_string())),
+                }
+            });
+            // A program that takes one time a call: the lanes at each time.
+            if shared.is_err() {
+                let mut by_time: Vec<Vec<usize>> = Vec::new();
+                for l in (0..calls.len()).map(place).filter(|&l| l < read) {
+                    let time = |l: usize| reqs[l].t.to_bits();
+                    match by_time.iter_mut().find(|h| time(h[0]) == time(l)) {
+                        Some(h) => h.push(l),
+                        None => by_time.push(vec![l]),
+                    }
+                }
+                parts.extend(by_time);
+                continue;
+            }
+            let (bad, good): (Vec<_>, Vec<_>) = faults
+                .into_iter()
+                .partition(|(l, _)| self.eval_alone(reqs[*l]).is_err());
+            let alone = !bad.is_empty();
+            let (report, again) = if alone { (bad, good) } else { (good, bad) };
+            for (l, text) in report {
+                sink(l, Err(LaneFault { text, alone }));
+            }
+            if !again.is_empty() {
+                parts.push(again.into_iter().map(|(l, _)| l).collect());
+            }
+        }
+    }
+
+    /// [`Self::eval_strict`]'s calls: a failed one's lanes get its error.
+    /// `Err` when the document's program refuses lanes at different times
+    /// (spec/partitioning.md §3.3) and `reqs` has some.
+    fn eval_shared(
+        &self,
+        reqs: &[&Request],
+        sink: &mut dyn FnMut(usize, Result<(&[f64], usize, usize), &str>),
+    ) -> Result<(), MixedTimes> {
+        let mixed = |part: &[&Request]| part.iter().any(|r| r.t.to_bits() != part[0].t.to_bits());
+        if self.one_time.load(std::sync::atomic::Ordering::Relaxed) && mixed(reqs) {
+            return Err(MixedTimes);
+        }
         MAX_GROUP_LANES.fetch_max(reqs.len(), std::sync::atomic::Ordering::Relaxed);
         let d = self.extents.len();
         let mut at = 0;
@@ -1558,23 +1716,31 @@ impl CellLanes {
             let (doc, take) = self.program(k, reqs.len() - at);
             for part in reqs[at..at + take].chunks(doc.lanes.capacity()) {
                 let mut s = doc.scratch(d);
-                match doc.eval_chunk(&mut s, part, d) {
+                let done = doc.call_chunk(&mut s, part, d);
+                match &done {
                     Ok(()) => {
                         for l in 0..part.len() {
-                            sink(at + l, Some((&s.du, doc.lanes.capacity(), l)));
-                        }
-                        doc.pool.lock().expect("lane pool").push(s);
-                    }
-                    Err(_) => {
-                        doc.pool.lock().expect("lane pool").push(s);
-                        for (l, col) in doc.eval_requests(part).into_iter().enumerate() {
-                            sink(at + l, col.as_deref().ok().map(|c| (c, 1, 0)));
+                            sink(at + l, Ok((&s.du, doc.lanes.capacity(), l)));
                         }
                     }
+                    Err(e) if e.mixed_times => {
+                        self.one_time
+                            .store(true, std::sync::atomic::Ordering::Relaxed);
+                        doc.pool.lock().expect("lane pool").push(s);
+                        return Err(MixedTimes);
+                    }
+                    Err(e) => (0..part.len()).for_each(|l| sink(at + l, Err(&e.text))),
                 }
+                doc.pool.lock().expect("lane pool").push(s);
                 at += part.len();
             }
         }
+        Ok(())
+    }
+
+    /// The request's column evaluated in a call of its own.
+    fn eval_alone(&self, r: &Request) -> Result<Vec<f64>, String> {
+        self.first().eval_requests(&[r]).remove(0)
     }
 
     /// The program of size `k` of the sizes, and how many of `rest` lanes a
@@ -1881,6 +2047,8 @@ pub(crate) struct NodeLane {
     /// passes failed, after which the lane runs the node alone.
     kernel: Option<(usize, RunEffects, Box<crate::algebraic::RelaxJob>)>,
     kernel_failed: bool,
+    /// The kernel's shared call failed and none of its lanes alone.
+    kernel_broken: Option<String>,
 }
 
 /// The most evaluations a lane's run of a node may take from those served
@@ -1904,6 +2072,11 @@ struct PendingFault {
     slot: Arc<Mutex<Option<String>>>,
     message: String,
 }
+
+/// The `relax` solves whose passes the lanes' kernel made, over the process:
+/// how the tests see that it is entered.
+pub static RELAX_KERNEL_SOLVES: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
 
 /// The evaluations of node rounds (D252) served from a batched call, over
 /// the process: how the tests see the paths taken.
@@ -1968,6 +2141,12 @@ impl NodeLane {
             .iter()
             .find(|&&k| same_request(&self.served[k].0, r))
             .map(|&k| (&self.served[k].1, k >= self.fresh))
+    }
+
+    /// The error of a kernel call that failed and none of whose lanes fails
+    /// alone.
+    pub(crate) fn kernel_broken(&mut self) -> Option<String> {
+        self.kernel_broken.take()
     }
 
     /// Whether the lane's next run of the node is to be made alone: its
@@ -2199,14 +2378,18 @@ fn serve_kernels(lanes: &mut [&mut NodeLane]) {
     if jobs.is_empty() {
         return;
     }
-    crate::algebraic::relax_lanes(&mut jobs);
+    crate::algebraic::relax_lanes(&mut jobs, false);
     for ((l, id, effects), job) in at.into_iter().zip(jobs) {
+        let broken = job.broken().map(str::to_string);
         match job.saved() {
             Some(s) => {
                 lanes[l].loops.insert(id, (s, effects));
                 lanes[l].progressed = true;
             }
-            None => lanes[l].kernel_failed = true,
+            None => {
+                lanes[l].kernel_failed = true;
+                lanes[l].kernel_broken = broken;
+            }
         }
     }
 }

@@ -706,6 +706,12 @@ pub struct CellScratch {
 }
 
 impl CellScratch {
+    /// The result buffer after `write`, for an evaluation made elsewhere.
+    pub fn result_from(&mut self, write: impl FnOnce(&mut [f64])) -> &[f64] {
+        write(&mut self.du);
+        &self.du
+    }
+
     /// For tests: sets every element of the result, those an evaluation at
     /// cells leaves unspecified ([`Program::eval_cells_with`]) among them.
     #[doc(hidden)]

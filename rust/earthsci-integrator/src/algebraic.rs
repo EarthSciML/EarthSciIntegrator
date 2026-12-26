@@ -39,6 +39,11 @@ pub type ValuesWithResidual = (Vec<Vec<f64>>, Option<Vec<f64>>);
 /// An algebraic operator's frozen documents (spec/plan.md §6.5), evaluated
 /// at a model state `x`.
 pub trait FrozenEval: Send + Sync {
+    #[doc(hidden)]
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        None
+    }
+
     /// A planned evaluator's whole-domain document budget (D270).
     #[doc(hidden)]
     fn document_threads(&self) -> Option<&earthsci_integrator_planner::numeric::DocumentThreads> {
@@ -2314,6 +2319,47 @@ struct Evals {
     held: Option<Arc<HeldElements>>,
     slice_buckets: Option<Arc<SliceBuckets>>,
     slice_sums: Vec<(f64, f64)>,
+    stage: Stage,
+}
+
+/// Where a solve whose first attempt's passes another makes
+/// ([`start_solve`]) stands. A copy of the evaluations has none.
+#[derive(Default)]
+struct Stage {
+    /// Stop at the attempt's first evaluation after the start's.
+    pause: bool,
+    paused: Option<Box<RelaxJob>>,
+    made: Option<(Box<RelaxRun>, RelaxEnd)>,
+}
+
+impl Clone for Stage {
+    fn clone(&self) -> Self {
+        Stage::default()
+    }
+}
+
+/// A solve up to the passes of its first attempt, `job`, which
+/// [`relax_lanes`] makes with those of other solves.
+pub(crate) struct SolvePause {
+    evals: Evals,
+    bounds: BoxScale,
+    job: Box<RelaxJob>,
+}
+
+/// A solve another call has begun ([`start_solve`]).
+pub(crate) enum SolveStart {
+    Paused(SolvePause),
+    /// It took no pass, or cannot hand its passes over, and ran to its end.
+    Ended(Box<Result<SolveOutcome, Error>>),
+}
+
+impl SolveStart {
+    pub(crate) fn job(&mut self) -> Option<&mut Box<RelaxJob>> {
+        match self {
+            Self::Paused(p) => Some(&mut p.job),
+            Self::Ended(_) => None,
+        }
+    }
 }
 
 impl Evals {
@@ -3943,6 +3989,15 @@ fn relax_attempt<T: Scalar>(
     let resume = crate::lanes::node_loop::<RelaxSaved>();
     let id = resume.as_ref().map(|(id, _)| *id);
     let mut next = match resume {
+        _ if ev.stage.made.is_some() => {
+            let (made, end) = ev.stage.made.take().expect("checked");
+            run = *made;
+            crate::profile::solve_count(crate::profile::Counter::KernelSolves, 1);
+            if run.whole {
+                ev.last = None;
+            }
+            RelaxNext::Done(end)
+        }
         Some((_, Some(RelaxSaved::At(at)))) => {
             let (at_run, snapped, at_ev) = *at;
             run = at_run;
@@ -3951,6 +4006,7 @@ fn relax_attempt<T: Scalar>(
         }
         Some((_, Some(RelaxSaved::Done(at_run, ok)))) => {
             run = *at_run;
+            crate::profile::solve_count(crate::profile::Counter::KernelSolves, 1);
             if run.whole {
                 // The last whole evaluation is no longer the warm start's.
                 ev.last = None;
@@ -4001,6 +4057,13 @@ fn relax_attempt<T: Scalar>(
             }
         };
         let checkpoint = crate::lanes::node_effect_checkpoint();
+        if let (true, Some(c), true) = (ev.stage.pause, bl.cells, snaps_kept) {
+            ev.stage.pause = false;
+            if let Some(columns) = r.relax_columns(c, &run.z, p).map_err(fail)? {
+                ev.stage.paused = Some(RelaxJob::new(run, snapped, columns, &reported, held));
+                return Err(fail(crate::lanes::STOPPED.to_string()));
+            }
+        }
         // The rest of a lane's passes, together with the other lanes'.
         if let (Some(id), Some(c), true) = (id, bl.cells, snaps_kept) {
             if crate::lanes::node_kernels() {
@@ -4313,9 +4376,11 @@ pub(crate) struct RelaxJob {
     /// observed, where the solve holds the element, and the element of the
     /// result.
     frozen: Vec<Vec<(usize, usize, usize)>>,
-    /// An evaluation failed: the lane runs its node alone, which fails, or
-    /// recovers, as it does without lanes.
+    /// An evaluation failed in a call of its own too: the lane runs its node
+    /// alone, which fails, or recovers, as it does without lanes.
     failed: bool,
+    /// A shared call failed and none of its lanes alone.
+    broken: Option<String>,
 }
 
 impl RelaxJob {
@@ -4356,7 +4421,21 @@ impl RelaxJob {
             columns,
             frozen,
             failed: false,
+            broken: None,
         })
+    }
+
+    pub(crate) fn broken(&self) -> Option<&str> {
+        self.broken.as_deref()
+    }
+
+    /// The attempt after its passes and how it ended; `None` when an
+    /// evaluation failed.
+    fn made(self) -> Option<(Box<RelaxRun>, RelaxEnd)> {
+        match self.next {
+            RelaxNext::Done(end) if !self.failed => Some((Box::new(self.run), end)),
+            _ => None,
+        }
     }
 
     /// The attempt after its passes, for its lane's next run; `None` when an
@@ -4377,10 +4456,15 @@ impl RelaxJob {
 /// evaluations of one document, forcing set and parameter vector are served
 /// together, whichever lane and pass they belong to, and every lane then
 /// goes on by itself. Its values are those of the attempt made alone, bit
-/// for bit: a lane's column of a call is the cell program's at its cell
+/// for bit: a call holds the sections still taking passes, or with `masked`
+/// as many lanes in every turn as the solves have cells, the others' results
+/// not read. A lane's column of a call is the cell program's at its cell
 /// (spec/partitioning.md §3.1 rule 4) and the arithmetic of a pass is the
 /// same code ([`RelaxRun`]).
-pub(crate) fn relax_lanes(jobs: &mut [Box<RelaxJob>]) {
+pub(crate) fn relax_lanes<J: AsMut<RelaxJob>>(jobs: &mut [J], masked: bool) {
+    let mut jobs: Vec<&mut RelaxJob> = jobs.iter_mut().map(AsMut::as_mut).collect();
+    let jobs = &mut jobs[..];
+    crate::lanes::RELAX_KERNEL_SOLVES.fetch_add(jobs.len(), std::sync::atomic::Ordering::Relaxed);
     // The lanes that can share calls: nothing of what decides it changes
     // while a solve runs.
     let mut groups: Vec<Vec<usize>> = Vec::new();
@@ -4403,6 +4487,7 @@ pub(crate) fn relax_lanes(jobs: &mut [Box<RelaxJob>]) {
             .iter()
             .map(|&j| std::mem::take(&mut jobs[j].columns.requests))
             .collect();
+        let width = requests.iter().map(Vec::len).sum::<usize>();
         // The evaluations of a turn: the lane, by its place in the group,
         // and the cell.
         let mut posted: Vec<(usize, usize)> = Vec::new();
@@ -4432,14 +4517,26 @@ pub(crate) fn relax_lanes(jobs: &mut [Box<RelaxJob>]) {
                 break;
             }
             crate::profile::round(running);
-            let calls: Vec<&crate::lanes::Request> =
+            let mut calls: Vec<&crate::lanes::Request> =
                 posted.iter().map(|&(n, c)| &requests[n][c]).collect();
-            lanes.eval_columns(&calls, &mut |e, column| {
+            if masked {
+                calls.resize(width, calls[0]);
+            }
+            lanes.eval_strict(&calls, posted.len(), &mut |e, column| {
                 let (n, c) = posted[e];
                 let job = &mut *jobs[group[n]];
-                let Some((du, stride, lane)) = column else {
-                    job.failed = true;
-                    return;
+                let (du, stride, lane) = match column {
+                    Ok(column) => column,
+                    Err(fault) => {
+                        job.failed = true;
+                        if !fault.alone {
+                            job.broken = Some(crate::lanes::shared_call_fault(
+                                "a relaxation pass",
+                                &fault.text,
+                            ));
+                        }
+                        return;
+                    }
                 };
                 let value = |o: usize| du[o * stride + lane];
                 let snapped = job.next == RelaxNext::Evaluate { snapped: true };
@@ -4497,7 +4594,18 @@ pub fn run_solve<T: Scalar>(
     initial: &[f64],
     id: &str,
 ) -> Result<SolveOutcome, Error> {
-    run_solve_with_entries(&r.execution(), None, info, p, pnames, m, warm, initial, id)
+    run_solve_with_entries(
+        &r.execution(),
+        None,
+        info,
+        p,
+        pnames,
+        m,
+        warm,
+        initial,
+        id,
+        None,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4511,7 +4619,67 @@ pub(crate) fn run_solve_with_entries<T: Scalar>(
     warm: &[f64],
     initial: &[f64],
     id: &str,
+    started: Option<SolveStart>,
 ) -> Result<SolveOutcome, Error> {
+    let (evals, bounds) = match started {
+        None => (Evals::default(), None),
+        Some(SolveStart::Ended(o)) => return *o,
+        Some(SolveStart::Paused(p)) => match p.job.made() {
+            Some(made) => {
+                let mut evals = p.evals;
+                evals.stage.made = Some(made);
+                (evals, Some(p.bounds))
+            }
+            // An evaluation of a pass failed: the solve as without lanes.
+            None => (Evals::default(), None),
+        },
+    };
+    match solve_from(
+        r, entries, info, p, pnames, m, warm, initial, id, evals, bounds,
+    )? {
+        SolveStart::Ended(o) => *o,
+        SolveStart::Paused(_) => unreachable!("not asked to pause"),
+    }
+}
+
+/// Begins a solve: runs it up to the passes of its first attempt, for
+/// [`relax_lanes`], or to its end where it has none to hand over.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn start_solve<T: Scalar>(
+    r: &SolveResidual<'_, T>,
+    entries: Option<&SolveEntries>,
+    info: &AlgebraicInfo,
+    p: &[f64],
+    pnames: &[String],
+    m: &SolveMethod,
+    warm: &[f64],
+    initial: &[f64],
+    id: &str,
+) -> SolveStart {
+    let mut evals = Evals::default();
+    evals.stage.pause = m.kind == MethodKind::Relax;
+    solve_from(
+        r, entries, info, p, pnames, m, warm, initial, id, evals, None,
+    )
+    .unwrap_or_else(|e| SolveStart::Ended(Box::new(Err(e))))
+}
+
+/// A solve from its start, or with the `bounds` of a paused one from where
+/// it stopped.
+#[allow(clippy::too_many_arguments)]
+fn solve_from<T: Scalar>(
+    r: &SolveResidual<'_, T>,
+    entries: Option<&SolveEntries>,
+    info: &AlgebraicInfo,
+    p: &[f64],
+    pnames: &[String],
+    m: &SolveMethod,
+    warm: &[f64],
+    initial: &[f64],
+    id: &str,
+    mut evals: Evals,
+    begun: Option<BoxScale>,
+) -> Result<SolveStart, Error> {
     let _profiled = crate::profile::solve(id);
     // Referenced bounds and scales are evaluated once per invocation (D125),
     // and again from the scaled parameters after a scale_param action
@@ -4519,13 +4687,14 @@ pub(crate) fn run_solve_with_entries<T: Scalar>(
     // D245: the invocation's whole-domain evaluations; the one at the warm
     // start serves an attempt's first iterate when projecting it onto the
     // box changes nothing.
-    let mut evals = Evals {
-        held: held_of(r, info),
-        ..Evals::default()
-    };
+    if begun.is_none() {
+        evals.held = held_of(r, info);
+    }
     // D251: the invariant observeds of the operators' documents, once per
     // invocation, at the state the invocation holds.
-    let _invariants = r.enter_invariants(p)?;
+    let invariants = r.enter_invariants(p)?;
+    // They are entered once per invocation, so such a solve does not pause.
+    evals.stage.pause &= invariants.is_none();
     let bounds = |pv: &[f64], evals: &mut Evals| -> Result<BoxScale, Error> {
         let vals = match &info.frozen {
             Some(Frozen(f)) => {
@@ -4575,7 +4744,10 @@ pub(crate) fn run_solve_with_entries<T: Scalar>(
         }
         Ok((l, h, d))
     };
-    let (mut l, mut h, mut d) = bounds(p, &mut evals)?;
+    let (mut l, mut h, mut d) = match begun {
+        Some(b) => b,
+        None => bounds(p, &mut evals)?,
+    };
     let fz = frozen_of(info, m)?;
     let bl = Blocks::new(info, m, r.ops)?;
     let mut actions = Vec::new();
@@ -4596,7 +4768,19 @@ pub(crate) fn run_solve_with_entries<T: Scalar>(
         &[],
         &mut last,
         ev,
-    )?;
+    )
+    .or_else(|e| match ev.stage.paused {
+        Some(_) => Ok((Vec::new(), true, 0)),
+        None => Err(e),
+    })?;
+    if let Some(job) = evals.stage.paused.take() {
+        return Ok(SolveStart::Paused(SolvePause {
+            evals,
+            bounds: (l, h, d),
+            job,
+        }));
+    }
+    let ev = &mut evals;
     // Copied only when an action scales a parameter.
     let mut pp = std::borrow::Cow::Borrowed(p);
     for a in &m.recover {
@@ -4775,7 +4959,7 @@ pub(crate) fn run_solve_with_entries<T: Scalar>(
         ),
         _ => None,
     };
-    Ok(SolveOutcome {
+    Ok(SolveStart::Ended(Box::new(Ok(SolveOutcome {
         z,
         ok,
         iterations: it,
@@ -4785,7 +4969,7 @@ pub(crate) fn run_solve_with_entries<T: Scalar>(
         degenerate,
         last_pass: if ok { last } else { Vec::new() },
         last_pass_elements,
-    })
+    }))))
 }
 
 /// The active set per bounded unknown variable, element positions 0-based
@@ -5711,6 +5895,10 @@ impl RestrictedFrozen {
 }
 
 impl FrozenEval for RestrictedFrozen {
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        self.inner.as_any()
+    }
+
     fn forcing_refresh_times(&self) -> &[f64] {
         self.inner.forcing_refresh_times()
     }

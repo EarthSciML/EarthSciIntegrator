@@ -2194,6 +2194,9 @@ impl ArrayInputs {
     }
 }
 
+#[path = "planned_wide.rs"]
+pub(crate) mod wide;
+
 /// A derived document's right-hand side (§8.1) and, for each of its
 /// parameters, where its value comes from.
 pub(crate) struct Document {
@@ -3239,7 +3242,7 @@ impl Document {
             *scratch.lock().unwrap_or_else(|e| e.into_inner()) = u;
             return out;
         };
-        let inner = || {
+        let inner = |g| {
             let pv = |i: usize| match self.p_index[i] {
                 ParamSource::P(k) => p[k],
                 ParamSource::Fixed(x) => x,
@@ -3252,11 +3255,54 @@ impl Document {
             let extra = self.handed.extra(&[], &keep);
             self.eval_scoped(&sc, &cells, &read, pv, t, &fs, &extra, &keep, g)
         };
+        // A lane of the direct driver: its values are from a shared call. One
+        // that failed there is evaluated alone for its error; a value where
+        // the call had none is an error of its own, never the result.
+        match wide::served(self) {
+            None => {}
+            Some(wide::Served::Values(results, k, lane)) => {
+                // The evaluation the group makes alone has the same bits.
+                if cfg!(debug_assertions) {
+                    let pv = |i: usize| match self.p_index[i] {
+                        ParamSource::P(k) => p[k],
+                        ParamSource::Fixed(x) => x,
+                    };
+                    let mut keep = Vec::new();
+                    self.handed.values(true, &mut keep)?;
+                    let fs = (self.array_inputs).forcing_set(&self.prog, self.timeline.at(t), p)?;
+                    let extra = self.handed.extra(&[], &keep);
+                    let same = |du: &[f64]| results[k].matches(lane, &cells, du);
+                    let same =
+                        self.eval_scoped(&sc, &cells, &read, pv, t, &fs, &extra, &keep, same)?;
+                    assert!(
+                        same,
+                        "{} at {cells:?}: not the bits of the group alone",
+                        self.label
+                    );
+                }
+                let popped = sc.pool.lock().expect("cell pool").pop();
+                let mut s = popped.unwrap_or_else(|| self.prog.cell_scratch(&sc.cp));
+                if let Some(left) = unspecified() {
+                    s.fill_result(left);
+                }
+                let out = g(s.result_from(|du| results[k].scatter(lane, &cells, du)));
+                sc.pool.lock().expect("cell pool").push(s);
+                return Ok(out);
+            }
+            Some(wide::Served::Failed(e)) => {
+                let r = inner(g);
+                match &r {
+                    Ok(_) => wide::broken(&self.label, &cells, &e),
+                    Err(_) => wide::repeated(),
+                }
+                return r;
+            }
+        }
         if !crate::profile::enabled() || crate::lanes::round_collecting() {
-            return inner();
+            return inner(g);
         }
         let served = cells.len() / sc.sets.len().max(1);
-        crate::profile::document(&self.label, crate::profile::At::Cells, served, inner)
+        crate::profile::document(&self.label, crate::profile::At::Cells, served, || inner(g))
     }
 
     fn eval_with_scope_inner<T: Scalar, R>(
@@ -8009,6 +8055,8 @@ pub(crate) struct PlannedFrozen {
     cell_elements: Mutex<Vec<(Vec<String>, Arc<CellElements>)>>,
     /// The inverse, by element, found at the first located trial.
     element_cells: Mutex<Vec<(Vec<String>, ElementCells)>>,
+    /// Where the groups' columns take their inputs, for the direct driver.
+    wide: wide::WideInputs,
 }
 
 /// Per cell (its indices on some cell sets), each frozen observed's
@@ -8339,6 +8387,7 @@ impl PlannedFrozen {
             scratch: Mutex::new(Vec::new()),
             cell_elements: Mutex::new(Vec::new()),
             element_cells: Mutex::new(Vec::new()),
+            wide: Default::default(),
         })
     }
 
@@ -9054,9 +9103,8 @@ impl crate::algebraic::RelaxCells for PlannedRelaxCells {
         let Some((doc, offsets)) = &self.combined else {
             return Ok(None);
         };
-        if !Arc::ptr_eq(doc, &self.frozen) {
-            return Ok(None);
-        }
+        // The combined document also serves a snapped iterate, where the solve
+        // alone evaluates the frozen observeds' own document when it has one.
         let Some(lanes) = doc.lane_programs(&self.cells) else {
             return Ok(None);
         };
@@ -9202,6 +9250,10 @@ impl PlannedRelaxCells {
 }
 
 impl crate::algebraic::FrozenEval for PlannedFrozen {
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
+    }
+
     fn document_threads(&self) -> Option<&DocumentThreads> {
         Some(self.resid.timeline.document_threads())
     }
