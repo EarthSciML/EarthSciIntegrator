@@ -1,9 +1,10 @@
 //! Runs of a lifted plan (spec/plan.md §7.8): the plan describes one cell of
 //! the lift, and the run holds one such cell for every combination of indices
-//! on the lift axes. The cell's documents are built once. Each macro step then
-//! runs the whole schedule for one cell after another, each cell with its own
-//! state, parameters and solver memory (what a checkpoint of the cell alone
-//! holds), so a cell has the bits of the plan run for it alone.
+//! on the lift axes. The cell's documents are built once. Each macro step
+//! takes the cells through the schedule in chunks ([`LiftedSpec::set_chunk`]),
+//! each cell with its own state, parameters and solver memory (what a
+//! checkpoint of the cell alone holds), so a cell has the bits of the plan run
+//! for it alone.
 
 use crate::config::{increment_element, increment_range};
 use crate::forcing::{DataOptions, ForcingTimeline};
@@ -333,6 +334,7 @@ pub struct LiftedSpec<T: Scalar> {
     cells: Vec<Cell<T>>,
     initial: Option<InitialStates>,
     timeline: Arc<ForcingTimeline>,
+    chunk: usize,
 }
 
 /// What a cell starts from.
@@ -400,6 +402,7 @@ impl<T: Scalar> LiftedSpec<T> {
             cells,
             initial: cell.initial,
             timeline: cell.timeline,
+            chunk: 1,
         };
         for (c, cell) in out.cells.iter().enumerate() {
             out.check(&cell.u0, &cell.p)
@@ -492,6 +495,13 @@ impl<T: Scalar> LiftedSpec<T> {
         Ok((u, p))
     }
 
+    /// The number of cells a macro step takes through the schedule together
+    /// (at least one). It changes no result. The cells of a chunk meet at its
+    /// solves and grouped subcycles.
+    pub fn set_chunk(&mut self, cells: usize) {
+        self.chunk = cells.max(1);
+    }
+
     /// The number of cells of the lift.
     pub fn cells(&self) -> usize {
         self.cells.len()
@@ -582,40 +592,34 @@ impl<T: Scalar> LiftedSpec<T> {
         let wanted = |t: f64| spec.output_times.iter().any(|x| x.to_bits() == t.to_bits());
         for (k, ends) in spec.bounds.windows(2).enumerate() {
             let (ta, tb) = (ends[0], ends[1]);
-            for (c, cell) in now.iter_mut().enumerate() {
-                let step = spec
-                    .macro_step_with(
-                        k,
-                        &mut cell.u,
-                        &mut cell.leaves,
-                        &cell.p,
-                        (ta, tb, tb - ta),
-                        None,
-                        None,
-                        false,
-                        Some(&mut cell.every),
-                        None,
-                        None,
-                        // The cell's own guesses, as in a run of it alone.
-                        Some(&self.cells[c].u0),
-                    )
-                    .map_err(|e| self.at_cell(c, e))?;
-                if let Some(p) = step.p {
-                    cell.p = p;
-                }
-                let (accepted, rejected) = Tape {
-                    records: step.records,
-                    epochs: Vec::new(),
-                }
-                .step_counts();
-                out.accepted += accepted;
-                out.rejected += rejected;
-                out.rhs_calls += step.rhs_calls;
-                for (t, u) in &step.stop_states {
-                    save(*t, c, u);
-                }
-                if wanted(tb) {
-                    save(tb, c, &cell.u);
+            for (i, chunk) in now.chunks_mut(self.chunk).enumerate() {
+                let first = i * self.chunk;
+                // Each cell's own guesses, as in a run of it alone.
+                let initial: Vec<&[T]> = self.cells[first..][..chunk.len()]
+                    .iter()
+                    .map(|cell| &cell.u0[..])
+                    .collect();
+                let steps = spec
+                    .macro_step_columns(k, chunk, &initial, (ta, tb, tb - ta))
+                    .map_err(|(c, e)| self.at_cell(first + c, e))?;
+                for (c, (cell, step)) in (first..).zip(chunk.iter_mut().zip(steps)) {
+                    if let Some(p) = step.p {
+                        cell.p = p;
+                    }
+                    let (accepted, rejected) = Tape {
+                        records: step.records,
+                        epochs: Vec::new(),
+                    }
+                    .step_counts();
+                    out.accepted += accepted;
+                    out.rejected += rejected;
+                    out.rhs_calls += step.rhs_calls;
+                    for (t, u) in &step.stop_states {
+                        save(*t, c, u);
+                    }
+                    if wanted(tb) {
+                        save(tb, c, &cell.u);
+                    }
                 }
             }
         }

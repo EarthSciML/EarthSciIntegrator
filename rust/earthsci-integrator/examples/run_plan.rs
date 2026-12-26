@@ -46,7 +46,9 @@
 //! axes followed by the variable's own, on standard output and in the `json`
 //! file. With `--serve` a request is `{"cells": [{name: value, ...}, ...],
 //! "json": <file>}`, the values of every cell, the first lift axis fastest.
-//! `--history` does not take one.
+//! `--history` does not take one. `--chunk <n>` takes `n` cells at a time
+//! through a macro step's schedule, meeting at its solves and grouped subcycles
+//! (default 1); it changes no result.
 //!
 //! `--serve` loads the plan once and runs it once per line of standard
 //! input (D218), each line a JSON object `{"values": {name: value, ...},
@@ -77,12 +79,13 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 fn main() {
-    let usage = "usage: run_plan [--model <path>] [--cache-dir <dir>] [--url <source>=<template>]... [--json <file>] [--history] [--threads <n>] [--compiler native|xla] [--passes <name>=on|off,...] [--pass-summary] [--lanes <n>] [--pooled-lanes] [--lockstep-nodes] [--min-lockstep-lanes <n>] [--serve [--array-parameters <name>,...]] <plan dir> <variable>...";
+    let usage = "usage: run_plan [--model <path>] [--cache-dir <dir>] [--url <source>=<template>]... [--json <file>] [--history] [--threads <n>] [--compiler native|xla] [--passes <name>=on|off,...] [--pass-summary] [--lanes <n>] [--pooled-lanes] [--lockstep-nodes] [--min-lockstep-lanes <n>] [--chunk <n>] [--serve [--array-parameters <name>,...]] <plan dir> <variable>...";
     let mut json_out: Option<PathBuf> = None;
     let mut data = DataOptions::default();
     let mut history = false;
     let mut threads = 1usize;
     let mut lanes: Option<usize> = None;
+    let mut chunk = 1;
     let mut pooled = false;
     let mut nodes = false;
     let mut min_lockstep: Option<usize> = None;
@@ -115,6 +118,7 @@ fn main() {
             "--passes" => passes = Some(args.next().expect(usage)),
             "--pass-summary" => pass_summary = true,
             "--lanes" => lanes = Some(args.next().and_then(|n| n.parse().ok()).expect(usage)),
+            "--chunk" => chunk = args.next().and_then(|n| n.parse().ok()).expect(usage),
             "--pooled-lanes" => pooled = true,
             "--lockstep-nodes" => nodes = true,
             "--min-lockstep-lanes" => {
@@ -171,6 +175,7 @@ fn main() {
         let tally = lp.cell.passes.clone();
         let mut spec = LiftedSpec::new(lp, None).unwrap_or_else(|e| panic!("run spec: {e}"));
         set_options(&spec.spec);
+        spec.set_chunk(chunk);
         if serve {
             eprintln!("load {:.2} s", t0.elapsed().as_secs_f64());
             serve_lifted(&mut spec);

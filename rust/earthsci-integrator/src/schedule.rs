@@ -1003,7 +1003,7 @@ fn after_count<T: Scalar>(
         .ok_or_else(|| Error::Config(format!("{what}: {id} is not a child of the sequence")))?;
     for c in &children[..=j] {
         let leading = match c {
-            SNode::Solve { .. } => true,
+            SNode::Solve { .. } | SNode::GroupedSubcycle { .. } => true,
             SNode::Map { idx, .. } => maps[*idx].binds.is_empty(),
             _ => false,
         };
@@ -4083,6 +4083,15 @@ impl<'a, T: Scalar> ExecSeed<'a, T> {
     }
 }
 
+/// What a sequence's child leaves from its entry ([`Exec::enter_child`]).
+#[derive(Default)]
+struct ChildEntry {
+    /// The entry values its increment is taken from.
+    before: Vec<f64>,
+    /// The parameters with the increments it reads.
+    params: Option<Vec<f64>>,
+}
+
 struct Exec<'a, 's, T: Scalar> {
     sched: &'a Schedule<T>,
     problem: &'a ToyProblem<T>,
@@ -4438,33 +4447,76 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         t0: f64,
         t1: f64,
     ) -> Result<(), Error> {
-        // §6.14 (D262): the spans that open at this child's entry, unless
-        // their limits evaluated them at this state; those it closes, after
-        // it; and those it lies in, when it fails.
-        let id = children[i].id();
+        let entry = self.enter_child(children, increments, i, history, u, t0)?;
+        let r = self.exec_node(&children[i], u, t0, t1, false, entry.params.as_deref());
+        self.leave_child(children, increments, i, history, u, entry, r)
+    }
+
+    /// What comes before child `i` of a sequence: the spans that open at its
+    /// entry (spec/plan.md §6.14, D262), unless their limits evaluated them at
+    /// this state, and the values its increment is taken from.
+    fn enter_child(
+        &self,
+        children: &[SNode],
+        increments: Option<&SequenceIncrements>,
+        i: usize,
+        history: &[Vec<f64>],
+        u: &[T],
+        t0: f64,
+    ) -> Result<ChildEntry, Error> {
         let handed = &self.sched.handed;
-        if handed.runs.is_empty() {
-            return self.exec_child_inner(children, increments, i, history, u, t0, t1);
-        }
-        if let Some(keys) = handed.enter.get(id) {
-            for &k in keys {
-                if !crate::handed::take_pre(k) {
-                    handed
-                        .open_at(k, &|j| u[j].to_f64(), &self.p, t0, false)
-                        .map_err(Error::Run)?;
-                }
+        for &k in handed.enter.get(children[i].id()).into_iter().flatten() {
+            if !crate::handed::take_pre(k) {
+                handed
+                    .open_at(k, &|j| u[j].to_f64(), &self.p, t0, false)
+                    .map_err(Error::Run)?;
             }
         }
-        let r = self.exec_child_inner(children, increments, i, history, u, t0, t1);
-        crate::handed::ran();
-        let handed = &self.sched.handed;
-        let done = if r.is_ok() {
-            handed.leave.get(id)
-        } else {
-            handed.member.get(id)
+        let Some(inc) = increments else {
+            return Ok(ChildEntry::default());
         };
-        for &k in done.into_iter().flatten() {
-            crate::handed::close(k);
+        Ok(ChildEntry {
+            before: inc.capture[i].iter().map(|&j| u[j].to_f64()).collect(),
+            params: (!inc.read[i].is_empty()).then(|| {
+                let mut p = self.p.to_vec();
+                for &(param, source, slot) in &inc.read[i] {
+                    p[param] = history[source][slot];
+                }
+                p
+            }),
+        })
+    }
+
+    /// What comes after child `i` of a sequence, which ended with `r`: its
+    /// increment, and the spans it closes, or, when it failed, those it lies
+    /// in.
+    #[allow(clippy::too_many_arguments)]
+    fn leave_child(
+        &self,
+        children: &[SNode],
+        increments: Option<&SequenceIncrements>,
+        i: usize,
+        history: &mut Vec<Vec<f64>>,
+        u: &[T],
+        entry: ChildEntry,
+        r: Result<(), Error>,
+    ) -> Result<(), Error> {
+        if let (Some(inc), true) = (increments, r.is_ok()) {
+            let ends = inc.capture[i].iter().map(|&j| u[j].to_f64());
+            history.push(ends.zip(entry.before).map(|(a, b)| a - b).collect());
+        }
+        let handed = &self.sched.handed;
+        if !handed.runs.is_empty() {
+            crate::handed::ran();
+            let id = children[i].id();
+            let done = if r.is_ok() {
+                handed.leave.get(id)
+            } else {
+                handed.member.get(id)
+            };
+            for &k in done.into_iter().flatten() {
+                crate::handed::close(k);
+            }
         }
         r
     }
@@ -4495,37 +4547,6 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 .open_at(k, &|j| u[j].to_f64(), &self.p, t, true)
                 .map_err(Error::Run)?;
         }
-        Ok(())
-    }
-
-    /// [`Exec::exec_child`] without the spans.
-    #[allow(clippy::too_many_arguments)]
-    fn exec_child_inner(
-        &mut self,
-        children: &[SNode],
-        increments: Option<&SequenceIncrements>,
-        i: usize,
-        history: &mut Vec<Vec<f64>>,
-        u: &mut [T],
-        t0: f64,
-        t1: f64,
-    ) -> Result<(), Error> {
-        let Some(inc) = increments else {
-            return self.exec(&children[i], u, t0, t1, false);
-        };
-        let mut before: Vec<_> = inc.capture[i].iter().map(|&j| u[j].to_f64()).collect();
-        let params = (!inc.read[i].is_empty()).then(|| {
-            let mut p = self.p.to_vec();
-            for &(param, source, slot) in &inc.read[i] {
-                p[param] = history[source][slot];
-            }
-            p
-        });
-        self.exec_node(&children[i], u, t0, t1, false, params.as_deref())?;
-        for (value, &j) in before.iter_mut().zip(&inc.capture[i]) {
-            *value = u[j].to_f64() - *value;
-        }
-        history.push(before);
         Ok(())
     }
 
@@ -8107,45 +8128,23 @@ impl<T: Scalar> RunSpec<T> {
         sample: Option<&'s mut crate::leaf::StopSample<'s, T>>,
         initial_defaults: Option<&[T]>,
     ) -> Result<MacroOut<T>, Error> {
-        let ot = &self.stop_times;
-        let stops_in = |t0: f64, t1: f64| -> Vec<f64> {
-            if t1.is_nan() {
-                return vec![];
-            }
-            ot[ot.partition_point(|&x| x <= t0)..ot.partition_point(|&x| x < t1)].to_vec()
-        };
-        let stops = stops_in(t0, t1);
         if crate::profile::active() {
             crate::profile::macro_steps(1);
         }
-        // D260: the documents' forcing sets at `p`, built once per step.
-        let array_parameters = has_array_parameters(&self.problem.param_names);
-        let _params = crate::planned::ParamScope::enter_with_binding_buffers(p, array_parameters);
+        let _params = self.param_scope(p);
         let mut ex = Exec {
-            sched: &self.schedule,
-            problem: &self.problem,
-            initial_defaults,
-            p: ExecParams::Borrowed(p),
-            macro_index: k,
-            macro_dt: delta,
-            persist,
-            persist_start: 0,
             replay,
-            tape_out: Vec::new(),
             adj: adj.as_ref().map(|_| Vec::new()),
-            stops,
-            no_reuse: self.refresh_times.clone(),
-            stop_states: Vec::new(),
             sample,
-            rhs_calls: 0,
-            integral: 0.0,
-            occ: HashMap::new(),
-            invocation_failure: None,
             tight_newton,
-            every_last: every.as_ref().map(|m| (**m).clone()).unwrap_or_default(),
-            t_start: self.tspan.0,
-            min_map_time: f64::NEG_INFINITY,
-            stop: None,
+            ..self.macro_exec(
+                k,
+                persist,
+                p,
+                (t0, t1, delta),
+                every.as_deref(),
+                initial_defaults,
+            )
         };
         let mut lead_step = None;
         match (lead, &self.schedule.root, &self.limits) {
@@ -8168,7 +8167,7 @@ impl<T: Scalar> RunSpec<T> {
                 let t1 = if isstop { tau } else { t0 + h };
                 stamp_lead(&mut ex.tape_out, t1 - t0);
                 ex.macro_dt = t1 - t0;
-                ex.stops = stops_in(t0, t1);
+                ex.stops = self.stops_in(t0, t1);
                 ex.exec_sequence(
                     children,
                     increments.as_ref(),
@@ -8193,7 +8192,67 @@ impl<T: Scalar> RunSpec<T> {
         if let (Some(a), Some(rec)) = (adj, ex.adj.take()) {
             *a = rec;
         }
-        Ok(MacroOut {
+        Ok(self.macro_out(ex, lead_step))
+    }
+
+    /// The stops strictly inside `(t0, t1)`.
+    fn stops_in(&self, t0: f64, t1: f64) -> Vec<f64> {
+        if t1.is_nan() {
+            return vec![];
+        }
+        let ot = &self.stop_times;
+        ot[ot.partition_point(|&x| x <= t0)..ot.partition_point(|&x| x < t1)].to_vec()
+    }
+
+    /// The scope of a macro step's parameters: the documents' forcing sets at
+    /// `p` are built once per step (D260).
+    fn param_scope<'p>(&self, p: &'p [f64]) -> crate::planned::ParamScope<'p> {
+        let arrays = has_array_parameters(&self.problem.param_names);
+        crate::planned::ParamScope::enter_with_binding_buffers(p, arrays)
+    }
+
+    /// The execution of macro step `k` over `[t0, t1]`, with an empty tape and
+    /// no replay, adjoint or sampling.
+    fn macro_exec<'a, 's>(
+        &'a self,
+        k: usize,
+        persist: &'a mut [LeafPersist],
+        p: &'a [f64],
+        (t0, t1, delta): (f64, f64, f64),
+        every: Option<&HashMap<String, f64>>,
+        initial_defaults: Option<&'a [T]>,
+    ) -> Exec<'a, 's, T> {
+        Exec {
+            sched: &self.schedule,
+            problem: &self.problem,
+            initial_defaults,
+            p: ExecParams::Borrowed(p),
+            macro_index: k,
+            macro_dt: delta,
+            persist,
+            persist_start: 0,
+            replay: None,
+            tape_out: Vec::new(),
+            adj: None,
+            stops: self.stops_in(t0, t1),
+            no_reuse: self.refresh_times.clone(),
+            stop_states: Vec::new(),
+            sample: None,
+            rhs_calls: 0,
+            integral: 0.0,
+            occ: HashMap::new(),
+            invocation_failure: None,
+            tight_newton: false,
+            every_last: every.cloned().unwrap_or_default(),
+            t_start: self.tspan.0,
+            min_map_time: f64::NEG_INFINITY,
+            stop: None,
+        }
+    }
+
+    /// What a macro step returns.
+    fn macro_out(&self, ex: Exec<'_, '_, T>, lead_step: Option<(f64, String)>) -> MacroOut<T> {
+        MacroOut {
             records: ex.tape_out,
             // Only output times are reported; the other stops are tstops.
             stop_states: ex
@@ -8217,8 +8276,135 @@ impl<T: Scalar> RunSpec<T> {
                 ExecParams::Owned(v) => Some(Arc::unwrap_or_clone(v)),
                 ExecParams::Borrowed(_) => None,
             },
-        })
+        }
     }
+
+    /// Macro step `k` over `[t0, t1]` for the columns of a chunk, by one walk
+    /// of the schedule: a node where the columns meet ([`meets`]) starts when
+    /// every column has reached it, and the next node when it has run for all
+    /// of them. A column has the values of a macro step of its own. An error
+    /// comes with its column.
+    pub(crate) fn macro_step_columns(
+        &self,
+        k: usize,
+        columns: &mut [Checkpoint<T>],
+        initial: &[&[T]],
+        (t0, t1, delta): (f64, f64, f64),
+    ) -> Result<Vec<MacroOut<T>>, (usize, Error)> {
+        if crate::profile::active() {
+            crate::profile::macro_steps(columns.len());
+        }
+        let mut scopes = Vec::with_capacity(columns.len());
+        let mut lanes = Vec::with_capacity(columns.len());
+        let mut every = Vec::with_capacity(columns.len());
+        for (c, u0) in columns.iter_mut().zip(initial) {
+            scopes.push(self.param_scope(&c.p));
+            let ex = self.macro_exec(
+                k,
+                &mut c.leaves,
+                &c.p,
+                (t0, t1, delta),
+                Some(&c.every),
+                Some(*u0),
+            );
+            lanes.push(ColumnLane {
+                ex,
+                u: &mut c.u,
+                handed: Default::default(),
+            });
+            every.push(&mut c.every);
+        }
+        walk_columns(&self.schedule.root, &mut lanes, t0, t1)?;
+        Ok(lanes
+            .into_iter()
+            .zip(every)
+            .map(|(mut lane, every)| {
+                *every = std::mem::take(&mut lane.ex.every_last);
+                self.macro_out(lane.ex, None)
+            })
+            .collect())
+    }
+}
+
+/// A column of a chunk in the walk of a macro step.
+struct ColumnLane<'a, T: Scalar> {
+    ex: Exec<'a, 'a, T>,
+    u: &'a mut [T],
+    /// Its open spans of handed-on values (spec/plan.md §6.14).
+    handed: crate::handed::Store,
+}
+
+/// Runs `node` over `[t0, t1]` for every lane ([`RunSpec::macro_step_columns`]).
+fn walk_columns<T: Scalar>(
+    node: &SNode,
+    lanes: &mut [ColumnLane<'_, T>],
+    t0: f64,
+    t1: f64,
+) -> Result<(), (usize, Error)> {
+    let SNode::Sequence {
+        children,
+        increments,
+        ..
+    } = node
+    else {
+        return each_lane(lanes, |_, ex, u| ex.exec(node, u, t0, t1, true));
+    };
+    let _profiled = crate::profile::node(node.id());
+    let increments = increments.as_ref();
+    let mut histories = vec![Vec::new(); lanes.len()];
+    let mut next = 0;
+    while next < children.len() {
+        let i = next;
+        let child = &children[i];
+        let alone = children[i..].iter().take_while(|n| !meets(n)).count();
+        if alone > 0 || !matches!(child, SNode::Sequence { .. }) {
+            next += alone.max(1);
+            each_lane(lanes, |c, ex, u| {
+                (i..next).try_for_each(|i| {
+                    ex.exec_child(children, increments, i, &mut histories[c], u, t0, t1)
+                })
+            })?;
+            continue;
+        }
+        next += 1;
+        let mut entries = Vec::with_capacity(lanes.len());
+        each_lane(lanes, |c, ex, u| {
+            entries.push(ex.enter_child(children, increments, i, &histories[c], u, t0)?);
+            Ok(())
+        })?;
+        walk_columns(child, lanes, t0, t1)?;
+        let mut entries = entries.into_iter();
+        each_lane(lanes, |c, ex, u| {
+            let entry = entries.next().expect("an entry per lane");
+            ex.leave_child(children, increments, i, &mut histories[c], u, entry, Ok(()))
+        })?;
+    }
+    Ok(())
+}
+
+/// Whether the columns of a chunk meet at `node`: at a solve or a grouped
+/// subcycle, whose blocks and groups are independent, or at one in a sequence.
+/// The nodes between two of these run for one column after another, since a
+/// document keeps what it computed from a column's forcing until it is called
+/// for another column.
+fn meets(node: &SNode) -> bool {
+    match node {
+        SNode::Solve { .. } | SNode::GroupedSubcycle { .. } => true,
+        SNode::Sequence { children, .. } => children.iter().any(meets),
+        _ => false,
+    }
+}
+
+/// `f` for each lane, with its handed-on values as the thread's.
+fn each_lane<'a, T: Scalar>(
+    lanes: &mut [ColumnLane<'a, T>],
+    mut f: impl FnMut(usize, &mut Exec<'a, 'a, T>, &mut [T]) -> Result<(), Error>,
+) -> Result<(), (usize, Error)> {
+    for (c, lane) in lanes.iter_mut().enumerate() {
+        let _handed = crate::handed::StoreScope::enter(&mut lane.handed);
+        f(c, &mut lane.ex, lane.u).map_err(|e| (c, e))?;
+    }
+    Ok(())
 }
 
 /// The macro-step boundaries under a fixed `step.dt`: `t0 + k·dt`, the last

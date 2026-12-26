@@ -3,7 +3,7 @@
 
 use earthsci_integrator::forcing::DataOptions;
 use earthsci_integrator::lifted::{
-    load_lifted_plan_files, load_lifted_plan_files_with_array_inputs, LiftedSpec,
+    load_lifted_plan_files, load_lifted_plan_files_with_array_inputs, LiftedRun, LiftedSpec,
 };
 use earthsci_integrator::planned::load_plan_files;
 use earthsci_integrator::schedule::RunSpec;
@@ -173,9 +173,20 @@ const SAVE: [f64; 2] = [0.5, 1.0];
 fn every_cell_has_the_bits_of_the_column_alone() {
     let plan =
         load_lifted_plan_files::<f64>(&lifted_files("run"), &DataOptions::default()).unwrap();
-    let spec = LiftedSpec::new(plan, Some(&SAVE)).unwrap();
+    let mut spec = LiftedSpec::new(plan, Some(&SAVE)).unwrap();
     assert_eq!(spec.cells(), X * Y);
     let run = spec.forward().unwrap();
+    // However many cells go through the schedule together.
+    let bits = |run: &LiftedRun<f64>| -> Vec<Vec<u64>> {
+        let bits = |u: &Vec<f64>| u.iter().map(|x| x.to_bits()).collect();
+        run.outputs.iter().map(|(_, u)| bits(u)).collect()
+    };
+    for chunk in [2, 4, X * Y, 100] {
+        spec.set_chunk(chunk);
+        let other = spec.forward().unwrap();
+        assert_eq!(bits(&other), bits(&run), "{chunk} cells at a time");
+        assert_eq!(other.accepted, run.accepted);
+    }
     let times: Vec<f64> = run.outputs.iter().map(|(t, _)| *t).collect();
     assert_eq!(times, [0.0, 0.5, 1.0]);
 
@@ -352,6 +363,10 @@ fn a_failure_names_its_cell() {
     host["models"]["Surface"]["variables"]["flux"]["default"][1][1] = json!(1e300);
     let files = planned("failure", &column(&[]), &host, &run_config(true));
     let plan = load_lifted_plan_files::<f64>(&files, &DataOptions::default()).unwrap();
-    let e = LiftedSpec::new(plan, None).unwrap().forward().unwrap_err();
-    assert!(e.to_string().contains("Column at x = 2, y = 2: "), "{e}");
+    let mut spec = LiftedSpec::new(plan, None).unwrap();
+    for chunk in [1, X * Y] {
+        spec.set_chunk(chunk);
+        let e = spec.forward().unwrap_err();
+        assert!(e.to_string().contains("Column at x = 2, y = 2: "), "{e}");
+    }
 }
