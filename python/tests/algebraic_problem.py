@@ -1,11 +1,12 @@
 """A small system with one algebraic equation in every cell, and the nodes that integrate it.
 
     x' = -k x + z + a sin(t)
-    y' = x z - y
+    y' = x z - s y
     0  = z^3 + s z - x - b
 
 Its Jacobian with respect to the unknown z, 3 z^2 + s, is positive, so z is a function of x. The
-two right-hand sides and the equation are operators of their own, `f` and `g`.
+two right-hand sides and the equation are operators of their own, `f` and `g`. Of the parameters,
+`f` alone reads k and a, `g` alone reads b, and both read s.
 """
 
 from copy import copy
@@ -49,7 +50,7 @@ INITIALIZE = NonlinearMethod(
 
 def slopes(xp, u, p, t):
     x, y, z = u
-    return -p[0] * x + z + p[1] * xp.sin(t), x * z - y
+    return -p[0] * x + z + p[1] * xp.sin(t), x * z - p[2] * y
 
 
 def equation(u, p):
@@ -109,6 +110,9 @@ class OfOneCell:
         self.name, self.whole, self.cell = name, equations, cell
         self.writes, self.reads = equations.writes[[cell]], equations.reads
         self.layout = equations.layout
+        if hasattr(equations, "vjp_u"):
+            with_products(self)
+            self.reads = equations.reads
 
     def rhs(self, u, p, t, forcing):
         return ok(self.whole.rhs(u, p, t, forcing).value[self.cell][None])

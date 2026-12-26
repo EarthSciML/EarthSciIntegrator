@@ -13,7 +13,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from earthsci_integrator import DataOptions, gradient, load_plan, replay, run
+from earthsci_integrator import DataOptions, UnsupportedError, gradient, load_plan, replay, run
 from earthsci_integrator.conformance.adjoint_checks import (
     dot_product_mismatch,
     finite_difference_error,
@@ -66,6 +66,7 @@ def assert_gradient_is_right(spec):
     mismatch = dot_product_mismatch(spec, made)
     assert max(mismatch.macro_step, mismatch.whole_run) <= 1e-12
     assert state_of(spec, made.u0)["y3"] == 0.0
+    return made
 
 
 @pytest.mark.parametrize("alg", ["kvaerno4", "trbdf2"])
@@ -75,18 +76,56 @@ def test_the_gradient_by_the_initial_state(alg):
     assert_gradient_is_right(planned(name, adjoint=config["adjoint"]))
 
 
+def made_plan(directory, alg, wrt):
+    """Return the run of a plan of the toy that is made here, with a gradient by `wrt`."""
+    source = FIXTURES / "toy_robertson_dae"
+    config = json.loads((source / f"{alg}.run.json").read_text())
+    adjoint = json.loads((source / "kvaerno4_adjoint.run.json").read_text())["adjoint"]
+    model = source / config["model"]
+    shutil.copy(model, directory)
+    config = config | {"model": model.name, "adjoint": adjoint | {"wrt": wrt}}
+    (directory / "run.json").write_text(json.dumps(config))
+    subprocess.run([PLANNER, directory / "run.json", directory / "plan"], check=True)
+    return load_plan(directory / "plan", adjoint=config["adjoint"]).spec
+
+
 @needs_planner
 def test_the_gradient_of_a_rosenbrock_method(tmp_path):
     """The equation is linear in the state, so it needs no second derivatives."""
-    source = FIXTURES / "toy_robertson_dae"
-    config = json.loads((source / "rodas4.run.json").read_text())
-    other = json.loads((source / "kvaerno4_adjoint.run.json").read_text())
-    model = source / config["model"]
-    shutil.copy(model, tmp_path)
-    config = config | {"model": model.name, "adjoint": other["adjoint"]}
-    (tmp_path / "run.json").write_text(json.dumps(config))
-    subprocess.run([PLANNER, tmp_path / "run.json", tmp_path / "plan"], check=True)
-    assert_gradient_is_right(load_plan(tmp_path / "plan", adjoint=config["adjoint"]).spec)
+    assert_gradient_is_right(made_plan(tmp_path, "rodas4", ["u0"]))
+
+
+BY_PARAMETERS = {
+    "kvaerno4": {
+        "k1": -4.247558919218587,
+        "k2": -2.2883551610020264e-9,
+        "k3": 1.3730808406107777e-5,
+    },
+    "trbdf2": {
+        "k1": -4.247634497752981,
+        "k2": -2.2883964703187618e-9,
+        "k3": 1.3731056292149996e-5,
+    },
+}
+"""What the Rust runtime gives for the same plans."""
+
+
+@needs_planner
+@pytest.mark.parametrize("alg", BY_PARAMETERS)
+def test_the_gradient_by_the_parameters(tmp_path, alg):
+    """The two runtimes round differently in a hundred steps and more: 1e-12 of each derivative."""
+    spec = made_plan(tmp_path, alg, ["u0", "params:numeric"])
+    made = assert_gradient_is_right(spec)
+    for name, value in zip(spec.problem.param_names, made.p, strict=True):
+        expected = BY_PARAMETERS[alg][name.rpartition(".")[2]]
+        assert abs(value - expected) <= 1e-12 * abs(expected), name
+
+
+@needs_planner
+def test_a_rosenbrock_method_needs_second_derivatives_by_the_parameters(tmp_path):
+    """The planner derives none of an equation (spec/plan.md §6.6)."""
+    with pytest.raises(UnsupportedError, match="'conservation', which has no hess_p"):
+        gradient(made_plan(tmp_path, "rodas4", ["params:numeric"]))
 
 
 def as_leaves(node):

@@ -310,7 +310,8 @@ def _initialization(
 
     With g(y) = 0 the equations and y the model state after the solve, it solves
     -(dg/dz)ᵀ m = (cotangent of the unknowns z) and adds (dg/dy)ᵀ m to the cotangent of the
-    state. That of the unknowns becomes zero, because the solve only started from them.
+    state and (dg/dp)ᵀ m to that of the parameters. That of the unknowns becomes zero, because
+    the solve only started from them.
     """
     if (solve := node.initialization) is None:
         return None
@@ -318,12 +319,6 @@ def _initialization(
         raise UnsupportedError(
             "the adjoint of an initialize that recovers with scale_param, which the tape does "
             "not say was used",
-            node.id,
-        )
-    if wants_p:
-        raise UnsupportedError(
-            "the adjoint by parameters of a coupled node with algebraic operators, which the "
-            "Julia runtime does not give",
             node.id,
         )
     unknowns = context.positions(solve)
@@ -346,7 +341,7 @@ def _initialization(
             model=u,
             p=inputs.p,
             forcing=inputs.segment.stage_forcing,
-            wants_p=False,
+            wants_p=wants_p,
         )
         solve_transposed, matrix = transposed_solver(
             linearization, equations, u, interval.t0, jnp.float64(0.0)
@@ -354,7 +349,7 @@ def _initialization(
         made = equations.vjp(u, interval.t0, solve_transposed(after.u[unknowns]))
         before = Cotangents(
             (after.u + made.u).at[unknowns].set(0.0),
-            after.p,
+            after.p + made.p,
             first_failed(first_failed(after.fault, matrix.fault), made.fault),
             after.singular | matrix.singular,
         )
