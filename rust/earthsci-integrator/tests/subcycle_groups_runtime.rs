@@ -1667,6 +1667,7 @@ fn lockstep_nodes_match_groups_alone() {
         ("relax_invariant", relax_solve(80), &same, false),
         ("newton_invariant", newton_solve(), &same, false),
     ];
+    let mut relax_taken = 0;
     for (case, solve, wrap, after) in cases {
         let group = format!("nodes_{case}");
         let path = node_inputs(&group, 20, solve, wrap);
@@ -1747,10 +1748,30 @@ fn lockstep_nodes_match_groups_alone() {
             spec.set_node_rounds(rounds);
             spec.set_lanes(64);
             spec.set_min_lockstep_lanes(2);
+            let before = direct_served();
             let counts = solve_counts(&spec, &group);
             assert_eq!(own, counts, "{case}, {rounds:?}: the solves' counts");
+            let taken = direct_served() - before;
+            if case == "relax" {
+                relax_taken = taken;
+            } else if case == "relax_invariant" {
+                // A solve takes its invariant observeds, and its first
+                // evaluation as well, which reads them.
+                let solves: u64 = (own.iter())
+                    .filter(|(field, _)| field.ends_with(" invocations"))
+                    .map(|(_, n)| n)
+                    .sum();
+                assert_eq!(taken, relax_taken + solves as usize, "{rounds:?}");
+            }
             let before = direct_served();
+            let kernel = earthsci_integrator::lanes::RELAX_KERNEL_SOLVES.load(Relaxed);
             check_lockstep_variants(&spec, &alone, &format!("{case}, {rounds:?}"), &group);
+            let made = earthsci_integrator::lanes::RELAX_KERNEL_SOLVES.load(Relaxed) - kernel;
+            assert_eq!(
+                made > 0,
+                case.starts_with("relax"),
+                "{case}, {rounds:?}: solves whose passes the lanes share"
+            );
             assert!(
                 direct_served() > before,
                 "{case}, {rounds:?}: no node took a value from a shared call"

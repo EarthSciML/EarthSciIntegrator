@@ -2090,7 +2090,10 @@ impl<T: Scalar> SolveResidual<'_, T> {
         }
     }
 
-    fn enter_invariants(&self, p: &[f64]) -> Result<Option<crate::planned::InvariantGuard>, Error> {
+    pub(crate) fn enter_invariants(
+        &self,
+        p: &[f64],
+    ) -> Result<Option<crate::planned::InvariantGuard>, Error> {
         match &self.u {
             SolveState::Values(u) => {
                 crate::planned::enter_invariants(self.ops, &|j| u[j], p, self.t)
@@ -2383,6 +2386,8 @@ impl Clone for Stage {
 pub(crate) struct SolvePause {
     evals: Evals,
     bounds: BoxScale,
+    /// Its invariant observeds' values, evaluated once for the invocation.
+    invariants: Option<crate::planned::InvariantScope>,
     job: Box<RelaxJob>,
 }
 
@@ -4882,27 +4887,28 @@ pub(crate) fn run_solve_with_entries<T: Scalar>(
     id: &str,
     started: Option<SolveStart>,
 ) -> Result<SolveOutcome, Error> {
-    let (evals, bounds) = match started {
-        None => (Evals::default(), None),
+    let (evals, bounds, invariants) = match started {
+        None => (Evals::default(), None, None),
         Some(SolveStart::Ended(o)) => return *o,
         Some(SolveStart::Paused(p)) => {
             let SolvePause {
                 mut evals,
                 bounds,
+                invariants,
                 job,
             } = *p;
             match job.made() {
                 Some(made) => {
                     evals.stage.made = Some(made);
-                    (evals, Some(bounds))
+                    (evals, Some(bounds), invariants)
                 }
                 // An evaluation of a pass failed: the solve as without lanes.
-                None => (Evals::default(), None),
+                None => (Evals::default(), None, None),
             }
         }
     };
     match solve_from(
-        r, entries, info, p, pnames, m, warm, initial, id, evals, bounds,
+        r, entries, info, p, pnames, m, warm, initial, id, evals, bounds, invariants,
     )? {
         SolveStart::Ended(o) => *o,
         SolveStart::Paused(_) => unreachable!("not asked to pause"),
@@ -4926,13 +4932,13 @@ pub(crate) fn start_solve<T: Scalar>(
     let mut evals = Evals::default();
     evals.stage.pause = m.kind == MethodKind::Relax;
     solve_from(
-        r, entries, info, p, pnames, m, warm, initial, id, evals, None,
+        r, entries, info, p, pnames, m, warm, initial, id, evals, None, None,
     )
     .unwrap_or_else(|e| SolveStart::Ended(Box::new(Err(e))))
 }
 
-/// A solve from its start, or with the `bounds` of a paused one from where
-/// it stopped.
+/// A solve from its start, or with the `begun` bounds and the `invariants` of
+/// a paused one from where it stopped.
 #[allow(clippy::too_many_arguments)]
 fn solve_from<T: Scalar>(
     r: &SolveResidual<'_, T>,
@@ -4946,6 +4952,7 @@ fn solve_from<T: Scalar>(
     id: &str,
     mut evals: Evals,
     begun: Option<BoxScale>,
+    invariants: Option<crate::planned::InvariantScope>,
 ) -> Result<SolveStart, Error> {
     let _profiled = crate::profile::solve(id);
     // Referenced bounds and scales are evaluated once per invocation (D125),
@@ -4959,9 +4966,10 @@ fn solve_from<T: Scalar>(
     }
     // D251: the invariant observeds of the operators' documents, once per
     // invocation, at the state the invocation holds.
-    let invariants = r.enter_invariants(p)?;
-    // They are entered once per invocation, so such a solve does not pause.
-    evals.stage.pause &= invariants.is_none();
+    let invariants = match invariants {
+        Some(evaluated) => Some(evaluated.enter()),
+        None => r.enter_invariants(p)?,
+    };
     let bounds = |pv: &[f64], evals: &mut Evals| -> Result<BoxScale, Error> {
         let vals = match &info.frozen {
             Some(Frozen(f)) => {
@@ -5058,6 +5066,8 @@ fn solve_from<T: Scalar>(
         return Ok(SolveStart::Paused(Box::new(SolvePause {
             evals,
             bounds: (l, h, d),
+            invariants: (invariants.as_ref())
+                .and_then(|_| crate::planned::InvariantScope::current()),
             job,
         })));
     }

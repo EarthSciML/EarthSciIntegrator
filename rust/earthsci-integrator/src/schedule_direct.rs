@@ -25,7 +25,7 @@ use super::*;
 use crate::planned::wide::{
     take_broken, take_repeated, take_taken, WidePoint, WideResults, WideScope,
 };
-use crate::planned::{PlannedFrozen, PlannedMap};
+use crate::planned::{enter_invariants, invariant_docs, InvariantScope, PlannedFrozen, PlannedMap};
 
 /// The documents evaluated for the lanes at one point, as each lane's node
 /// run then takes them.
@@ -63,10 +63,12 @@ impl<T: Scalar> Lanes<'_, '_, T> {
         at: &[usize],
         u: &[&mut [T]],
         maps: bool,
+        invariants: &[Option<InvariantScope>],
     ) -> Evaluated {
         let points: Vec<WidePoint<'_, T>> = at
             .iter()
-            .map(|&l| {
+            .enumerate()
+            .map(|(k, &l)| {
                 let (lane, ex) = (&self.lanes[l], &self.execs[l]);
                 let t = lane.a;
                 WidePoint {
@@ -77,6 +79,7 @@ impl<T: Scalar> Lanes<'_, '_, T> {
                     p: &ex.p,
                     t: if maps { t.max(ex.min_map_time) } else { t },
                     store: &lane.handed,
+                    invariants: invariants.get(k).and_then(Option::as_ref),
                 }
             })
             .collect();
@@ -109,7 +112,7 @@ impl<T: Scalar> Lanes<'_, '_, T> {
         };
         self.lanes[l].handed = handed;
         self.lanes[l].runs += 1;
-        SERVED.fetch_add(take_taken(), Ordering::Relaxed);
+        SERVED.set(SERVED.get() + take_taken());
         let repeated = take_repeated() > 0;
         match take_broken() {
             Some(e) => Err(Error::Run(e)),
@@ -123,12 +126,15 @@ impl<T: Scalar> Lanes<'_, '_, T> {
     }
 }
 
-/// The evaluations node runs took from shared calls, over the process's
-/// life (tests read it).
-static SERVED: AtomicUsize = AtomicUsize::new(0);
+thread_local! {
+    /// The evaluations node runs took from shared calls (tests read it).
+    static SERVED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
+/// The evaluations that node runs on the calling thread have taken from
+/// shared calls of the direct driver.
 pub fn direct_served() -> usize {
-    SERVED.load(Ordering::Relaxed)
+    SERVED.get()
 }
 
 /// Runs the groups `batch` (each a column's place in `columns` and a group)
@@ -241,7 +247,7 @@ pub(in crate::schedule) fn direct_batch<T: Scalar>(
             crate::profile::round(at.len());
             let i = match pos {
                 Pos::Limits => {
-                    let docs = run.evaluate(span_docs(after), &at, &m, false);
+                    let docs = run.evaluate(span_docs(after), &at, &m, false, &[]);
                     for k in 0..at.len() {
                         let m = &*m[run.of[at[k]]];
                         let done = run.visit(k, &at, &docs, |lane, ex| {
@@ -256,7 +262,7 @@ pub(in crate::schedule) fn direct_batch<T: Scalar>(
                         LimitEntry::Observed(_, f) => PlannedFrozen::of(f.as_ref()),
                         LimitEntry::Max(_) => None,
                     });
-                    let docs = run.evaluate(limits, &at, &m, false);
+                    let docs = run.evaluate(limits, &at, &m, false, &[]);
                     for k in 0..at.len() {
                         let m = &*m[run.of[at[k]]];
                         let done = run.visit(k, &at, &docs, |lane, ex| {
@@ -284,7 +290,7 @@ pub(in crate::schedule) fn direct_batch<T: Scalar>(
                 at.iter().copied().filter(new).collect()
             };
             let at_entry = entering(&run);
-            let docs = run.evaluate(span_docs(i), &at_entry, &m, false);
+            let docs = run.evaluate(span_docs(i), &at_entry, &m, false, &[]);
             let mut entries: Vec<Option<ChildEntry>> = Vec::with_capacity(at.len());
             for (k, &l) in at.iter().enumerate() {
                 let (from, k0, of) = match at_entry.iter().position(|&x| x == l) {
@@ -327,8 +333,30 @@ pub(in crate::schedule) fn direct_batch<T: Scalar>(
                             !spec.warm_initial && entries.iter().all(|e| e.params.is_none())
                         })
                         .and_then(|f| PlannedFrozen::of(f.0.as_ref()));
-                    let docs = run.evaluate(frozen.into_iter(), &at, &m, false);
+                    // What the solves hold for their whole invocation, first.
+                    let docs = if frozen.is_some() && T::NAME == "f64" {
+                        run.evaluate(invariant_docs(&spec.ops), &at, &m, false, &[])
+                    } else {
+                        Rc::default()
+                    };
+                    let mut invariants: Vec<Option<InvariantScope>> = Vec::new();
+                    if !docs.is_empty() {
+                        for (k, &l) in at.iter().enumerate() {
+                            let u = &*m[run.of[l]];
+                            let own = run.visit(k, &at, &docs, |lane, ex| {
+                                // One that fails is the solve's own error.
+                                Ok(invariants_at(&spec.ops, u, &ex.p, lane.a))
+                            });
+                            match own {
+                                Ok(own) => invariants.push(own),
+                                Err(e) => fail(&mut run, l, e),
+                            }
+                        }
+                        keep_running(&run, &mut at, &mut entries);
+                    }
+                    let docs = run.evaluate(frozen.into_iter(), &at, &m, false, &invariants);
                     for (k, &l) in at.iter().enumerate() {
+                        InvariantScope::offer(invariants.get(k).cloned().flatten());
                         let params = entries[k].params.as_deref();
                         let m = &mut *m[run.of[l]];
                         let begun = run.visit(k, &at, &docs, |lane, ex| {
@@ -344,18 +372,22 @@ pub(in crate::schedule) fn direct_batch<T: Scalar>(
                             Err(e) => fail(&mut run, l, e),
                         }
                     }
+                    InvariantScope::offer(None);
                     // A lane whose shared call was at fault ends here.
-                    let ok: Vec<bool> = at.iter().map(|&l| run.lanes[l].res.is_none()).collect();
-                    let mut keep = ok.iter().copied();
-                    entries.retain(|_| keep.next().expect("one per lane"));
-                    at.retain(|&l| run.lanes[l].res.is_none());
+                    keep_running(&run, &mut at, &mut entries);
                     let mut jobs: Vec<_> = (run.execs.iter_mut())
                         .filter_map(|ex| ex.started.as_mut()?.job())
                         .collect();
                     crate::algebraic::relax_lanes(&mut jobs, !compact);
                 }
             }
-            let docs = run.evaluate(map.and_then(PlannedMap::wide).into_iter(), &at, &m, true);
+            let docs = run.evaluate(
+                map.and_then(PlannedMap::wide).into_iter(),
+                &at,
+                &m,
+                true,
+                &[],
+            );
             for (k, &l) in at.iter().enumerate() {
                 let entry = std::mem::take(&mut entries[k]);
                 let m = &mut *m[run.of[l]];
@@ -412,6 +444,29 @@ pub(in crate::schedule) fn direct_batch<T: Scalar>(
         "a group wrote outside its written DOFs"
     );
     done
+}
+
+/// The invariant observeds of a solve of the operators `ops` at the state
+/// `u`, evaluated in the calling lane's scope; `None` when that fails.
+fn invariants_at<T: Scalar>(
+    ops: &[Arc<dyn crate::operator::Operator<T>>],
+    u: &[T],
+    p: &[f64],
+    t: f64,
+) -> Option<InvariantScope> {
+    let entered = enter_invariants(ops, &|j| u[j].to_f64(), p, t).ok()?;
+    entered.and_then(|_| InvariantScope::current())
+}
+
+/// Takes the lanes that have ended out of `at` and `entries`.
+fn keep_running<T: Scalar>(
+    run: &Lanes<'_, '_, T>,
+    at: &mut Vec<usize>,
+    entries: &mut Vec<ChildEntry>,
+) {
+    let mut ended = at.iter().map(|&l| run.lanes[l].res.is_some());
+    entries.retain(|_| !ended.next().expect("an entry per lane"));
+    at.retain(|&l| run.lanes[l].res.is_none());
 }
 
 /// Lane `l` has made its substep and starts the next one, or ends.

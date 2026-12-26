@@ -1743,6 +1743,8 @@ pub(crate) struct InvariantScope(Arc<Vec<Arc<InvariantEntry>>>);
 
 thread_local! {
     static INVARIANTS: RefCell<Option<InvariantScope>> = const { RefCell::new(None) };
+    // Those of the next solve on the thread, evaluated for several lanes.
+    static INVARIANTS_OFFERED: RefCell<Option<InvariantScope>> = const { RefCell::new(None) };
     // The buffers of invocations that have ended, by document and state
     // type, for the next invocation on the thread.
     static INVARIANT_SPARE: RefCell<HashMap<(usize, bool), crate::handed::Buffers>> =
@@ -1788,6 +1790,23 @@ impl InvariantScope {
         INVARIANTS.with(|c| c.borrow().clone())
     }
 
+    /// Makes these the values that the thread's next solve takes in place of
+    /// its evaluation ([`enter_invariants`]); `None` takes back what no solve
+    /// took.
+    pub(crate) fn offer(scope: Option<InvariantScope>) {
+        INVARIANTS_OFFERED.with(|c| *c.borrow_mut() = scope);
+    }
+
+    /// The values of the invariant document `id`, at the solve's state in
+    /// its scalar type or (`f64_state`) in `f64`.
+    pub(crate) fn values(&self, id: usize, f64_state: bool) -> Option<&Arc<crate::handed::Values>> {
+        let e = self.0.iter().find(|e| e.id == id)?;
+        Some(match &e.values_f64 {
+            Some(v) if f64_state => v,
+            _ => &e.values,
+        })
+    }
+
     /// Makes this the calling thread's scope until the guard is dropped.
     pub(crate) fn enter(&self) -> InvariantGuard {
         InvariantGuard(INVARIANTS.with(|c| c.replace(Some(self.clone()))))
@@ -1799,12 +1818,17 @@ impl InvariantScope {
 pub(crate) fn invariant_values(id: usize, f64_state: bool) -> Option<Arc<crate::handed::Values>> {
     INVARIANTS.with(|c| {
         let c = c.borrow();
-        let e = c.as_ref()?.0.iter().find(|e| e.id == id)?;
-        Some(Arc::clone(if f64_state {
-            e.values_f64.as_ref().unwrap_or(&e.values)
-        } else {
-            &e.values
-        }))
+        c.as_ref()?.values(id, f64_state).cloned()
+    })
+}
+
+/// The invariant documents of the operators `ops` of a solve.
+pub(crate) fn invariant_docs<T: Scalar>(
+    ops: &[Arc<dyn crate::operator::Operator<T>>],
+) -> impl Iterator<Item = &PlannedFrozen> {
+    ops.iter().filter_map(|op| {
+        let op: &PlannedOperator = op.as_any()?.downcast_ref()?;
+        op.invariant.as_ref().map(|i| &i.eval)
     })
 }
 
@@ -1832,6 +1856,9 @@ pub(crate) fn enter_invariants<T: Scalar>(
         .collect();
     if invs.is_empty() {
         return Ok(None);
+    }
+    if let Some(evaluated) = INVARIANTS_OFFERED.with(|c| c.borrow_mut().take()) {
+        return Ok(Some(evaluated.enter()));
     }
     let guard = enter_invariant_docs::<T>(&invs, x, p, t)?;
     for inv in invs {

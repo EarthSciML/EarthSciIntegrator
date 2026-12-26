@@ -27,15 +27,27 @@ pub(crate) struct WidePoint<'a, T> {
     pub(crate) p: &'a [f64],
     pub(crate) t: f64,
     pub(crate) store: &'a Store,
+    /// The invariant observeds of the solve the document is evaluated in.
+    pub(crate) invariants: Option<&'a InvariantScope>,
+}
+
+impl<T> WidePoint<'_, T> {
+    /// The values the point's evaluation takes from `source`.
+    fn values(&self, source: Source) -> Option<Arc<crate::handed::Values>> {
+        match source {
+            Source::Span(key) => self.store.values(key),
+            Source::Invariant(id, f64_state) => self.invariants?.values(id, f64_state).cloned(),
+        }
+    }
 }
 
 /// Where the inputs of a group's column come from.
 pub(super) struct GroupInputs {
     /// `(position in the column, element of the model state)`.
     model: Vec<(usize, usize)>,
-    /// `(position in the column, span, observed, element, its place among
+    /// `(position in the column, source, observed, element, its place among
     /// the group's elements of the observed)`.
-    handed: Vec<(usize, usize, usize, usize, usize)>,
+    handed: Vec<(usize, Source, usize, usize, usize)>,
 }
 
 /// The inputs of the groups of one subcycle's sets, by group, and the
@@ -214,10 +226,6 @@ impl PlannedFrozen {
         if doc.held.is_some() || doc.remap.is_some() || !doc.shifts.is_empty() {
             return None;
         }
-        let spans = |s: &(Source, usize, usize, usize)| matches!(s.0, Source::Span(_));
-        if !doc.handed.slots.iter().all(spans) {
-            return None;
-        }
         doc.cell_lanes(&*doc.cells_over(sets)?, cell)
     }
 
@@ -235,10 +243,7 @@ impl PlannedFrozen {
         model.sort_unstable();
         let mut handed = Vec::new();
         for &(source, m, off, len) in &doc.handed.slots {
-            let Source::Span(key) = source else {
-                return None;
-            };
-            let v = point.store.values(key)?;
+            let v = point.values(source)?;
             for e in 0..len {
                 let Some(&k) = at.get(&(off + e)) else {
                     continue;
@@ -247,7 +252,7 @@ impl PlannedFrozen {
                     Buffers::Whole(_) => e,
                     Buffers::Cells(vals) => vals[m].iter().position(|&(i, _)| i == e)?,
                 };
-                handed.push((k, key, m, e, place));
+                handed.push((k, source, m, e, place));
             }
         }
         Some(GroupInputs { model, handed })
@@ -375,11 +380,11 @@ impl PlannedFrozen {
         for &(k, i) in &inputs.model {
             r.set(k, q.u[i].to_f64());
         }
-        let mut span: Option<(usize, Arc<crate::handed::Values>)> = None;
+        let mut span: Option<(Source, Arc<crate::handed::Values>)> = None;
         for &(k, key, m, e, place) in &inputs.handed {
             if span.as_ref().is_none_or(|(of, _)| *of != key) {
-                let v = q.store.values(key).ok_or(
-                    "its handed-on values were not evaluated at the entry of their span (spec/plan.md §6.14)",
+                let v = q.values(key).ok_or(
+                    "the values it is handed were not evaluated at the entry of their span (spec/plan.md §6.14) or solve (§6.13)",
                 )?;
                 span = Some((key, v));
             }
