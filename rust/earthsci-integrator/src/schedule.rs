@@ -44,10 +44,8 @@ use std::sync::Arc;
 pub const DEFAULT_GROUP_LANES: usize = 64;
 
 /// The default fewest groups a lock-step batch must hold for a grouped
-/// subcycle to run in lock-step batches (D232): 8, the smallest lane-program
-/// call above one lane. A smaller batch's calls are of one lane each, so it
-/// would pay for building lane programs and gain nothing; its groups run
-/// alone instead.
+/// subcycle to run in lock-step batches (D232). This threshold is
+/// independent of the configured lane-program call sizes.
 pub const DEFAULT_MIN_LOCKSTEP_LANES: usize = 8;
 
 /// How a grouped subcycle whose groups' children are made of maps, leaves

@@ -1237,11 +1237,17 @@ const CALL_LANES: usize = 16;
 /// partitioning.md §3.1 rule 2), so the sizes change no result. A document's
 /// program of a size is built the first time a call of that size is made.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CallSizes(Arc<[usize]>);
+pub struct CallSizes {
+    sizes: Arc<[usize]>,
+    /// Index of the first call for each remainder below the largest size.
+    first: Arc<[usize]>,
+}
 
 impl Default for CallSizes {
     fn default() -> CallSizes {
-        CallSizes(Arc::from(DEFAULT_CALL_SIZES))
+        static DEFAULT: std::sync::LazyLock<CallSizes> =
+            std::sync::LazyLock::new(|| CallSizes::new(&DEFAULT_CALL_SIZES).unwrap());
+        DEFAULT.clone()
     }
 }
 
@@ -1256,12 +1262,34 @@ impl CallSizes {
         let mut v = sizes.to_vec();
         v.sort_unstable();
         v.dedup();
-        Ok(CallSizes(v.into()))
+        let max = v[v.len() - 1];
+        let mut first = Vec::new();
+        if v.len() > 1 {
+            first.resize(max, 0);
+            let mut cost = vec![0; max];
+            for n in 1..max {
+                let up = v.partition_point(|&size| size < n);
+                first[n] = up;
+                cost[n] = CALL_LANES + v[up];
+                // Prefer one padded call on ties, then the largest full call.
+                for k in (0..up).rev() {
+                    let split = CALL_LANES + v[k] + cost[n - v[k]];
+                    if split < cost[n] {
+                        first[n] = k;
+                        cost[n] = split;
+                    }
+                }
+            }
+        }
+        Ok(CallSizes {
+            sizes: v.into(),
+            first: first.into(),
+        })
     }
 
     /// The sizes, ascending.
     pub fn sizes(&self) -> &[usize] {
-        &self.0
+        &self.sizes
     }
 
     /// The calls that serve `n` lanes, as positions in [`Self::sizes`]:
@@ -1271,37 +1299,20 @@ impl CallSizes {
     /// to cost [`CALL_LANES`] lanes besides its own: a document's calls grow
     /// far more slowly than their lanes (MOSAIC's equilibrium residual takes
     /// 241, 270, 401 and 701 µs at 8, 16, 32 and 64 lanes).
-    fn cover(&self, n: usize) -> Vec<usize> {
-        let sizes = self.sizes();
-        let last = sizes.len() - 1;
-        let mut calls = vec![last; n / sizes[last]];
-        let rest = n % sizes[last];
-        let cost = |k: usize| CALL_LANES + sizes[k];
-        // The cheapest calls for a rest below the largest size.
-        fn best(sizes: &[usize], n: usize, cost: &dyn Fn(usize) -> usize) -> (usize, Vec<usize>) {
-            let Some(up) = sizes.iter().position(|&c| c >= n) else {
-                unreachable!("a rest is below the largest size")
-            };
-            let padded = (cost(up), vec![up]);
-            if sizes[up] == n || up == 0 {
-                return padded;
+    fn cover(&self, mut n: usize) -> impl Iterator<Item = usize> + '_ {
+        let last = self.sizes.len() - 1;
+        std::iter::from_fn(move || {
+            if n == 0 {
+                return None;
             }
-            let (c, mut v) = match n - sizes[up - 1] {
-                0 => (0, Vec::new()),
-                r => best(sizes, r, cost),
-            };
-            v.insert(0, up - 1);
-            let split = (c + cost(up - 1), v);
-            if split.0 < padded.0 {
-                split
+            let k = if last == 0 || n >= self.sizes[last] {
+                last
             } else {
-                padded
-            }
-        }
-        if rest > 0 {
-            calls.extend(best(sizes, rest, &cost).1);
-        }
-        calls
+                self.first[n]
+            };
+            n = n.saturating_sub(self.sizes[k]);
+            Some(k)
+        })
     }
 }
 
@@ -1717,7 +1728,7 @@ impl CellLanes {
         let d = self.extents.len();
         let mut at = 0;
         for k in self.sizes.cover(reqs.len()) {
-            let (doc, take) = self.program(k, reqs.len() - at);
+            let (doc, take) = self.program(k, reqs.len(), reqs.len() - at);
             for part in reqs[at..at + take].chunks(doc.lanes.capacity()) {
                 let mut s = doc.scratch(d);
                 let done = doc.call_chunk(&mut s, part, d);
@@ -1747,15 +1758,20 @@ impl CellLanes {
         self.first().eval_requests(&[r]).remove(0)
     }
 
-    /// The program of size `k` of the sizes, and how many of `rest` lanes a
-    /// call of that size takes.
-    fn program(&self, k: usize, rest: usize) -> (&LaneDoc, usize) {
+    /// The program of size `k` of the sizes, and how many of the `rest` lanes
+    /// left of `n` a call of that size takes.
+    fn program(&self, k: usize, n: usize, rest: usize) -> (&LaneDoc, usize) {
         let cap = self.sizes.sizes()[k];
         let take = cap.min(rest);
         let doc = self.docs[k]
             .get_or_init(|| self.source.build(cap))
             .as_ref()
             .unwrap_or_else(|| self.first());
+        GROUP_CALL_OBSERVER.with(|observer| {
+            if let Some(record) = observer.get() {
+                record(n, take, doc.lanes.capacity());
+            }
+        });
         GROUP_CALLS.fetch_add(
             take.div_ceil(doc.lanes.capacity()),
             std::sync::atomic::Ordering::Relaxed,
@@ -1779,7 +1795,7 @@ impl CellLanes {
         MAX_GROUP_LANES.fetch_max(reqs.len(), std::sync::atomic::Ordering::Relaxed);
         let mut out = Vec::with_capacity(reqs.len());
         for k in self.sizes.cover(reqs.len()) {
-            let (doc, take) = self.program(k, reqs.len() - out.len());
+            let (doc, take) = self.program(k, reqs.len(), reqs.len() - out.len());
             let part = &reqs[out.len()..out.len() + take];
             out.extend(doc.eval_requests(part));
         }
@@ -1788,6 +1804,11 @@ impl CellLanes {
 }
 
 thread_local! {
+    /// Test hook for the request count, served lanes and actual program capacity.
+    #[doc(hidden)]
+    pub static GROUP_CALL_OBSERVER: std::cell::Cell<Option<fn(usize, usize, usize)>> =
+        const { std::cell::Cell::new(None) };
+
     /// The lane batch the calling thread is a lane of, and its lane (a
     /// grouped subcycle's group run as a lane, D231).
     static CELL_BATCH: std::cell::RefCell<Option<(Arc<Batcher>, usize)>> =
@@ -2487,7 +2508,7 @@ mod tests {
     /// The calls of `sizes` that serve `n` lanes, by size.
     fn calls(sizes: &[usize], n: usize) -> Vec<usize> {
         let s = CallSizes::new(sizes).unwrap();
-        s.cover(n).into_iter().map(|k| s.sizes()[k]).collect()
+        s.cover(n).map(|k| s.sizes()[k]).collect()
     }
 
     #[test]
@@ -2504,6 +2525,8 @@ mod tests {
         assert_eq!(calls(&[64, 1, 8, 8], 9), [8, 1]);
         assert_eq!(calls(&[1, 8, 64], 2), [8]);
         assert_eq!(calls(&[1, 8, 64], 40), [64]);
+        assert_eq!(calls(&[1, 64], 63), [64]);
+        assert_eq!(calls(&[1, 32, 48, 128], 64), [32, 32]);
         // One size serves everything.
         assert_eq!(calls(&[8], 1), [8]);
         assert_eq!(calls(&[8], 17), [8, 8, 8]);

@@ -1246,7 +1246,15 @@ fn lockstep_lanes_match_groups_alone() {
 /// calls (every size but 1) included.
 #[test]
 fn call_sizes_change_no_result() {
-    use earthsci_integrator::lanes::{CallSizes, DEFAULT_CALL_SIZES};
+    use earthsci_integrator::lanes::{CallSizes, DEFAULT_CALL_SIZES, GROUP_CALL_OBSERVER};
+    thread_local! {
+        static CALLS: std::cell::RefCell<Vec<(usize, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    fn record(total: usize, take: usize, capacity: usize) {
+        if total == 20 {
+            CALLS.with_borrow_mut(|calls| calls.push((take, capacity)));
+        }
+    }
     use earthsci_integrator::{forcing::DataOptions, planned::load_plan_with};
     let r = lockstep_rates(20);
     let control = json!({"controller": "KPP", "dt0": 0.6, "reltol": 1e-3, "abstol": 1e-6,
@@ -1263,10 +1271,19 @@ fn call_sizes_change_no_result() {
         let lp = load_plan_with::<f64>(&dir, &data).unwrap();
         let spec =
             RunSpec::<f64>::with_problem(lp.problem, &lp.run_config, lp.tspan, None).unwrap();
+        spec.set_threads(1);
+        GROUP_CALL_OBSERVER.set(Some(record));
         spec.set_lanes(64);
         let run = spec
             .forward_with_history(&spec.u0(), &spec.problem.p)
             .unwrap_or_else(|e| panic!("{sizes:?}: {e}"));
+        GROUP_CALL_OBSERVER.set(None);
+        let calls = CALLS.take();
+        match sizes {
+            [64] => assert!(calls.starts_with(&[(20, 64)])),
+            [3, 5] => assert!(calls.starts_with(&[(5, 5); 4])),
+            _ => {}
+        }
         assert_bitwise(&alone, &run, &format!("call sizes {sizes:?}"));
     }
 }
