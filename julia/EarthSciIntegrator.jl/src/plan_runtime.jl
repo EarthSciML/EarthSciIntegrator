@@ -1109,13 +1109,13 @@ function evaluate(f, d::PlanDocument, u, p, t, fs = nothing, shifts = (); at_cel
             vals = current_held(h)
             vals === nothing &&
                 error("$(basename(d.path)): its held inputs were not evaluated at the start of a step (spec/plan.md §5.4.1)")
-            # Group samples can be compact even for a whole-domain reader.
+            # A group's sample at cells holds only the elements read there.
             sample = vals === h.initial ? nothing : group_held(h)
             sample !== nothing && unread &&
                 error("$(basename(d.path)): evaluated in a group, though its leaf's method was taken not to evaluate it (spec/methods.md §18.5)")
-            if sample !== nothing && cell_slots === nothing
-                _fill_group_held!(U, sample, slots, vals)
-            elseif sample !== nothing
+            sample !== nothing && cell_slots === nothing &&
+                error("$(basename(d.path)): evaluated over the whole domain with held inputs sampled at a group's cells (spec/methods.md §18.5)")
+            if sample !== nothing
                 _fill_group_held!(U, group_held_reads(sample, slots, cell_slots), vals)
             elseif cell_slots === nothing
                 for (sl, v) in zip(slots, vals)
@@ -1525,7 +1525,9 @@ point `(u, p, t)` and forcing it was evaluated at, so `jac`, `jvp_u` and
 [`forcing_key`](@ref) of the call (`(0, 0)` for an operator that reads no
 data): at a forcing epoch boundary two calls at one `(u, p, t)` can see
 different values (spec/operator-interface.md §8.4.1, D88). The cache owns
-`vals` and updates it in place under its lock on a miss.
+`vals` and updates it in place under its lock on a miss. `only` is the point
+list of the grouped leaf whose points alone `vals` holds, or `nothing` when
+it holds them all.
 """
 mutable struct BandCache
     valid::Bool
@@ -1533,6 +1535,8 @@ mutable struct BandCache
     fkey::NTuple{2, Int}
     held::Union{Nothing, Vector{Vector{Float64}}}
     group::Any
+    # Cell programs key u by their input slots, whole-domain programs by all of u.
+    slots::Union{Nothing, Vector{Tuple{Int, Int}}}
     u::Vector{Float64}
     # The parameters: a copy (`pvalid`), or the id of the parameter scope
     # whose vector they were (`pscope`, D261), which needs no copy.
@@ -1540,11 +1544,12 @@ mutable struct BandCache
     pvalid::Bool
     pscope::UInt64
     vals::Vector{Float64}
+    only::Union{Nothing, Vector{NTuple{3, Int}}}
     const lock::ReentrantLock
     # Per executor thread, the caches of groups run on threads (`band_cache`).
     const threads::Vector{BandCache}
 end
-BandCache() = BandCache(false, NaN, (0, 0), nothing, nothing, Float64[], Float64[], false, UInt64(0), Float64[], ReentrantLock(), BandCache[])
+BandCache() = BandCache(false, NaN, (0, 0), nothing, nothing, nothing, Float64[], Float64[], false, UInt64(0), Float64[], nothing, ReentrantLock(), BandCache[])
 
 """
     band_cache(c::BandCache) -> BandCache
@@ -1753,7 +1758,7 @@ function hold!(op::PlannedOperator, u, p, t)
     return nothing
 end
 
-"""A located regime's values and the elements the switching document evaluated (`nothing` for all)."""
+"""A located regime's values and the elements the group reads, the only ones defined (`nothing` for all)."""
 struct LocatedPreset
     values::Vector{Float64}
     elements::Union{Nothing, Vector{Int}}
@@ -1789,8 +1794,8 @@ function trial_held(sample, h::HeldInputs)
     kept = get(tr.values, h, nothing)
     if kept === nothing
         v = sample()
-        # D212: use the located values where the switching document
-        # evaluated them and keep the fresh sample everywhere else.
+        # D212: use the located values where the group reads them and keep
+        # the fresh sample everywhere else.
         g = group_held(h)
         for (i, o) in enumerate(h.names)
             preset = get(tr.preset, o, nothing)
@@ -1809,7 +1814,7 @@ function trial_held(sample, h::HeldInputs)
                 end
             else
                 for (j, k) in enumerate(e)
-                    (valid === nothing || insorted(k, valid)) && (v[i][j] = pv[k])
+                    insorted(k, valid) && (v[i][j] = pv[k])
                 end
             end
         end
@@ -1825,8 +1830,9 @@ function trial_held(sample, h::HeldInputs)
 end
 
 """
-The values of `h`'s held observeds at `(u, p, t)`; use a compact sample
-when the producer can evaluate at the cells needed by the group's readers.
+The values of `h`'s held observeds at `(u, p, t)`: in a group, only the
+elements its leaves read, unless they are evaluated over the whole domain
+([`group_held`](@ref)).
 `F` is another document of the same inputs (split_explicit's `prior`,
 which no group runs).
 """
@@ -2132,7 +2138,7 @@ function rhs!(op::PlannedOperator, out, u, p, t)
 end
 
 """
-    with_band_values(f, op, u, p, t, on_miss = nothing)
+    with_band_values(f, op, u, p, t, on_miss = nothing; only = nothing)
 
 `f(vals)`, with `vals[k]` the value of the Jacobian document at band point
 `op.points[k]` at `(u, p, t)`. The latest full band can be reused when
@@ -2141,14 +2147,16 @@ Calls at the vector of the same live parameter scope skip the parameter
 comparison (D261).
 The callback may read `vals` only for the duration of the call. A caller that
 only needs a subset can supply `on_miss(du)` to read document slots directly
-without gathering or caching the full band.
+without gathering or caching the full band. With `only`, a leaf's points
+`(k, row, col)`, `vals` holds the values at those `k` alone, and a later call
+finds them only with the same list.
 """
-function with_band_values(f, op::PlannedOperator, u, p, t, on_miss = nothing)
+function with_band_values(f, op::PlannedOperator, u, p, t, on_miss = nothing; only = nothing)
     if takes_duals(u, p, t)
         # Dual numbers (forward sensitivities): not cached.
         on_miss === nothing || return evaluate_kind(on_miss, op, :jac, u, p, t)
         vals = evaluate_kind(op, :jac, u, p, t) do du
-            [du[s] for (s, _, _) in op.points]
+            _band_gather!(Vector{eltype(du)}(), du, op.points, only)
         end
         return f(vals)
     end
@@ -2159,8 +2167,8 @@ function with_band_values(f, op::PlannedOperator, u, p, t, on_miss = nothing)
     group = get(task_local_storage(), :esi_group_cells, nothing)
     sc = scope_of(p)
     hit, res = lock(c.lock) do
-        c.valid && c.t === tt && c.fkey == fkey && c.held === held && c.group === group &&
-            bitwise_same(c.u, u) && _band_params_same(c, sc, p) ? (true, f(c.vals)) : (false, nothing)
+        c.valid && c.t === tt && c.fkey == fkey && c.held === held && c.group === group && (c.only === nothing || c.only === only) &&
+            _band_state_same(c.u, u, c.slots) && _band_params_same(c, sc, p) ? (true, f(c.vals)) : (false, nothing)
     end
     hit && return res
     on_miss === nothing || return evaluate_kind(on_miss, op, :jac, u, p, tt)
@@ -2169,8 +2177,10 @@ function with_band_values(f, op::PlannedOperator, u, p, t, on_miss = nothing)
     return evaluate_kind(op, :jac, u, p, tt) do du
         lock(c.lock) do
             c.valid = false
-            _band_gather!(c.vals, du, op.points)
-            resize!(c.u, length(u)) .= u
+            _band_gather!(c.vals, du, op.points, only)
+            c.only = only
+            c.slots = group === nothing ? nothing : _band_state_slots(op, p)
+            _save_band_state!(c.u, u, c.slots)
             if sc === nothing
                 resize!(c.p, length(p)) .= p
                 c.pvalid, c.pscope = true, UInt64(0)
@@ -2183,6 +2193,31 @@ function with_band_values(f, op::PlannedOperator, u, p, t, on_miss = nothing)
     end
 end
 
+# Match evaluate_kind's choice of document, including shifted switching inputs.
+function _band_state_slots(op, p)
+    sw = length(p) > op.nparams ? op_switching(op) : nothing
+    d = sw === nothing || sw.jac === nothing ? op.jac : sw.jac.d
+    gc = group_cell_program(d)
+    return gc === nothing ? nothing : group_cell_slots(gc, d)
+end
+
+_save_band_state!(saved, u, ::Nothing) = resize!(saved, length(u)) .= u
+function _save_band_state!(saved, u, slots)
+    resize!(saved, length(slots))
+    for (j, (_, i)) in enumerate(slots)
+        saved[j] = i == 0 ? 0.0 : u[i]
+    end
+    return
+end
+
+_band_state_same(saved, u, ::Nothing) = bitwise_same(saved, u)
+function _band_state_same(saved, u, slots)
+    for (j, (_, i)) in enumerate(slots)
+        i == 0 || saved[j] === u[i] || return false
+    end
+    return true
+end
+
 # Whether the band cache `c` holds the values at the parameters `p`: under the
 # same live parameter scope, or by a bitwise comparison with its copy (D261).
 _band_params_same(c::BandCache, sc, p) =
@@ -2191,14 +2226,26 @@ _band_params_same(c::BandCache, sc, p) =
 # The Jacobian document's values at the band points `pts`, behind a function
 # barrier: `points` is a union field and the document's output abstractly
 # typed, and an iteration over either boxes every point.
-_band_gather!(vals, du, pts::DeferredPoints) = _band_gather!(vals, du, resolve(pts.data))
-function _band_gather!(vals::Vector{Float64}, du::AbstractVector{Float64}, pts::Vector{NTuple{3, Int}})
+_band_gather!(vals, du, pts, only) = _band_gather!(vals, du, point_vector(pts), only)
+function _band_gather!(vals::Vector, du::AbstractVector, pts::Vector{NTuple{3, Int}}, only::Vector{NTuple{3, Int}})
+    resize!(vals, length(pts))
+    for (k, _, _) in only
+        vals[k] = du[pts[k][1]]
+    end
+    return vals
+end
+function _band_gather!(vals::Vector, du::AbstractVector, pts::Vector{NTuple{3, Int}}, ::Nothing)
     resize!(vals, length(pts))
     @inbounds for (k, (s, _, _)) in enumerate(pts)
         vals[k] = du[s]
     end
     return vals
 end
+
+# The points a leaf's call gathers: in a group its own alone, since gathering
+# the operator's band for each group would read every cell's points once per
+# cell; else `nothing`, all of them, which the operator's other calls share.
+_group_points(pts) = get(task_local_storage(), :esi_group_cells, nothing) === nothing ? nothing : pts
 
 """Row offsets and band point indices in each row, in band order."""
 function points_by_row(points, n)
@@ -2363,14 +2410,14 @@ end
 function jac!(o::LeafOperator, out, x, p, t)
     pts = point_vector(o.points)
     return with_full_state(o, x) do u
-        with_band_values(vals -> _band_entries!(out, vals, pts), o.op, u, p, t)
+        with_band_values(vals -> _band_entries!(out, vals, pts), o.op, u, p, t; only = _group_points(pts))
     end
 end
 
 function jvp_u!(o::LeafOperator, out, x, p, t, v)
     pts = point_vector(o.points)
     return with_full_state(o, x) do u
-        with_band_values(vals -> _band_jvp!(out, vals, pts, v, Val(true)), o.op, u, p, t)
+        with_band_values(vals -> _band_jvp!(out, vals, pts, v, Val(true)), o.op, u, p, t; only = _group_points(pts))
     end
 end
 
@@ -2394,7 +2441,7 @@ end
 function vjp_u!(o::LeafOperator, out, x, p, t, w)
     pts = point_vector(o.points)
     return with_full_state(o, x) do u
-        with_band_values(vals -> _band_vjp!(out, vals, pts, w, Val(true)), o.op, u, p, t)
+        with_band_values(vals -> _band_vjp!(out, vals, pts, w, Val(true)), o.op, u, p, t; only = _group_points(pts))
     end
 end
 
@@ -2868,6 +2915,7 @@ const PLAN_ENTRIES = (
     "initial_condition",
     "inputs",
     "kept",
+    "lifts",
     "operators",
     "output",
     "partition",
@@ -2885,11 +2933,14 @@ runtime does not know, naming the first in code-point order.
 """
 function check_plan_entries(plan)
     plan isa AbstractDict || throw(ConfigError("plan.json is not a JSON object"))
-    VersionNumber(get(plan, "esm_integrator", "0")) == SPEC_VERSION ||
+    version = VersionNumber(get(plan, "esm_integrator", "0"))
+    (version == SPEC_VERSION || (version == LIFTS_VERSION && haskey(plan, "lifts"))) ||
         throw(ConfigError("plan is for spec $(get(plan, "esm_integrator", "(none)")); this implementation implements $SPEC_VERSION"))
     unknown = sort!([String(k) for k in keys(plan) if !(k in PLAN_ENTRIES)])
     isempty(unknown) ||
         throw(ConfigError("plan_entry_unknown: plan.json has the top-level entry `$(first(unknown))`, which this runtime does not know"))
+    haskey(plan, "lifts") &&
+        throw(UnsupportedError("the plan holds one cell of a recorded lift (spec/plan.md §7.8), which this runtime does not run yet (EarthSciML/EarthSciIntegrator#377); the written form (`lifts: \"written\"`) runs"))
     return nothing
 end
 

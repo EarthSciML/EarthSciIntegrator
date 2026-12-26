@@ -41,6 +41,12 @@
       "$.schedule.split_explicit.implicit_after[0]"
     ]
   },
+  "lifts-in-0.1.0.json": {
+    "keyword": "not",
+    "at": [
+      "$"
+    ]
+  },
   "locality-as-operator-name.json": {
     "keyword": "not",
     "at": [
@@ -184,6 +190,12 @@
   },
   "unknown-top-level-key.json": {
     "keyword": "additionalProperties",
+    "at": [
+      "$"
+    ]
+  },
+  "version-0.2.0-without-lifts.json": {
+    "keyword": "required",
     "at": [
       "$"
     ]

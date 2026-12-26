@@ -196,7 +196,7 @@ const W_METHODS = ("ROS2",)
 A Jacobian and the point it was formed at (D219): the leaf, its model state
 outside the step (the invocation's background), the step's state and time,
 the parameters before the step's `bind_dt` bindings, and the effective held
-inputs, compared bit for bit.
+inputs, in a group at the elements the leaf reads, compared bit for bit.
 """
 struct JacAt
     model::Vector{Float64}
@@ -310,14 +310,20 @@ _matches(j::JacAt, model, u, t, p, held) =
     reinterpret(UInt64, j.t) == reinterpret(UInt64, Float64(t)) && _same_bits(j.u, u) && _same_bits(j.p, p) &&
     _same_bits(j.model, model) && _same_trial_holds(j.held, held)
 
-"""The trial cache, leaf's point and held inputs for a reusable step (D219); else `nothing`."""
+"""Whether a leaf's step from `u` runs in a trial that reuses Jacobians (D219)."""
+_in_trial(u) = eltype(u) === Float64 && get(task_local_storage(), :esi_jac_reuse, nothing) !== nothing &&
+    get(task_local_storage(), :esi_jac_leaf, nothing) !== nothing
+
+"""
+The trial cache, leaf's point and held inputs for a reusable step (D219); else
+`nothing`. Only same-point reuse needs a held-input key ([`held_inputs_keyed`](@ref)).
+"""
 function _trial_reuse(u)
-    eltype(u) === Float64 || return nothing
+    _in_trial(u) || return nothing
     tls = task_local_storage()
-    cache = get(tls, :esi_jac_reuse, nothing)
-    leaf = get(tls, :esi_jac_leaf, nothing)
-    (cache === nothing || leaf === nothing) && return nothing
-    return cache, leaf, get(tls, :esi_held_inputs, nothing)
+    cache, leaf = tls[:esi_jac_reuse], tls[:esi_jac_leaf]
+    held = get(tls, :esi_held_inputs, nothing)
+    return (cache.trial || held_inputs_keyed(held)) ? (cache, leaf, held) : nothing
 end
 
 function _trial_jacobian((cache, (id, model, p), held), u, t)
@@ -343,19 +349,10 @@ _jac_snapshot(J::BlockJacobian) = BlockJacobian(J.ncells, J.n, copy(J.data))
 _jac_snapshot(J::StaticBlockJacobian) = StaticBlockJacobian(J.ncells, J.pattern, copy(J.data))
 _jac_snapshot(J::BandedJacobian) = BandedJacobian(J.s, J.m, J.ld, copy(J.data))
 _jac_snapshot(J::CellBlockJacobian{T}) where {T} = CellBlockJacobian{T}(J.s, copy(J.data))
-_jac_snapshot(J::SparseBlockJacobian) = SparseBlockJacobian(J.structure, [copy(c) for c in J.columns])
 _jac_snapshot(J) = deepcopy(J)
 
 _jac_copy!(J::DenseJacobian, S::DenseJacobian) = copyto!(J.A, S.A)
 _jac_copy!(J::Union{BlockJacobian, StaticBlockJacobian, BandedJacobian, CellBlockJacobian}, S) = copyto!(J.data, S.data)
-function _jac_copy!(J::SparseBlockJacobian, S::SparseBlockJacobian)
-    J.order = nothing
-    for (d, c) in zip(J.columns, S.columns)
-        empty!(d)
-        merge!(d, c)
-    end
-    return J
-end
 
 """
     rosenbrock_linearization(m, ctx, u, p, t, h) -> (J, ft, F)
@@ -387,10 +384,9 @@ function _rosenbrock_linearization(m, ctx, u, p, t, h, workspace)
     if cached === nothing
         jac!(ctx.ops, J, u, p, t)
         _profile_leaf_count(:jacobians)
-        if reuse !== nothing
-            _save_trial_jacobian!(reuse, u, t, J)
-            Threads.atomic_add!(JAC_REUSE_STATS[1], 1)
-        end
+        reuse === nothing || _save_trial_jacobian!(reuse, u, t, J)
+        # Counted too where the held inputs give no key.
+        _in_trial(u) && Threads.atomic_add!(JAC_REUSE_STATS[1], 1)
     else
         _jac_copy!(J, cached.J)
         _profile_leaf_count(:jacobian_reuses)
