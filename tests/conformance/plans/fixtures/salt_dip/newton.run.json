@@ -1,0 +1,34 @@
+{
+  "esm_integrator": "0.1.0",
+  "description": "Newton with backtracking: cell 2 stays in the local minimum that holds no root and the solve fails.",
+  "model": "model.esm",
+  "operators": {
+    "salt": {
+      "select": {
+        "components": "Salt"
+      }
+    }
+  },
+  "step": {
+    "dt": 1
+  },
+  "schedule": {
+    "solve": "salt",
+    "unknowns": [
+      "Salt.z"
+    ],
+    "method": {
+      "newton": {},
+      "linesearch": "backtracking",
+      "step_scope": "block",
+      "scale": {
+        "Salt.z": 0.001
+      },
+      "converged": {
+        "residual": 1e-10
+      },
+      "maxiter": 200
+    },
+    "warm_start": "initial"
+  }
+}

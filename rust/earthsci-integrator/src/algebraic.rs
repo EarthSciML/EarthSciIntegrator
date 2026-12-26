@@ -1000,6 +1000,9 @@ pub struct SolveMethod {
     /// `ptc.dt_min`: the least pseudo-time step the step control may
     /// leave (D234); 0 without it.
     pub dt_min: f64,
+    /// `ptc.step_limit`: the largest share of its box a step may move an
+    /// unknown, `None` without it (§15.4, D313).
+    pub step_limit: Option<f64>,
     pub backtracking: bool,
     /// `converged.residual`; infinite when only `rel_change` is given.
     pub tol: f64,
@@ -1330,6 +1333,12 @@ fn growth_of(ptc: Option<&Value>) -> f64 {
     }
 }
 
+/// `ptc.step_limit` (D313).
+fn step_limit_of(ptc: Option<&Value>) -> Option<f64> {
+    ptc.and_then(|p| p.get("step_limit"))
+        .and_then(Value::as_f64)
+}
+
 /// `ptc.dt_min` (D234): 0 when absent, so the step control is unchanged.
 fn dt_min_of(ptc: Option<&Value>) -> f64 {
     ptc.and_then(|p| p.get("dt_min"))
@@ -1509,6 +1518,7 @@ impl SolveMethod {
                 .unwrap_or(1e-3),
             growth: growth_of(ptc),
             dt_min: dt_min_of(ptc),
+            step_limit: step_limit_of(ptc),
             backtracking: m.get("linesearch").and_then(Value::as_str) == Some("backtracking"),
             tol: match conv {
                 None => 1e-10,
@@ -1575,6 +1585,7 @@ impl SolveMethod {
                 .unwrap_or(1e-3),
             growth: growth_of(ptc),
             dt_min: dt_min_of(ptc),
+            step_limit: step_limit_of(ptc),
             backtracking: mm.get("linesearch").and_then(Value::as_str) == Some("backtracking"),
             maxiter: mm.get("maxiter").and_then(Value::as_u64).unwrap_or(100) as usize,
             recover: vec![],
@@ -1595,6 +1606,7 @@ impl SolveMethod {
             dt0: 1e-3,
             growth: 2.0,
             dt_min: 0.0,
+            step_limit: None,
             backtracking: true,
             tol: 1e-10,
             rel_change: None,
@@ -2992,6 +3004,87 @@ impl SliceBuckets {
 /// keeps its Jacobian (D220).
 const CHORD_RATE: f64 = 0.5;
 
+/// The step control of `ptc.step_limit` (§15.4, D313): per group, the share
+/// of its box a step may move an unknown. Every rule is a comparison and a
+/// choice over arrays of fixed size.
+struct StepLimit<'a> {
+    share: Vec<f64>,
+    /// Per DOF, its group and the width of its box, infinite where the box
+    /// is empty or not finite (such an unknown sets no limit).
+    grp: &'a [usize],
+    width: Vec<f64>,
+}
+
+impl<'a> StepLimit<'a> {
+    fn new(limit: f64, grp: &'a [usize], groups: usize, l: &[f64], h: &[f64]) -> Self {
+        let width = l.iter().zip(h).map(|(l, h)| {
+            let w = h - l;
+            if w > 0.0 {
+                w
+            } else {
+                f64::INFINITY
+            }
+        });
+        StepLimit {
+            share: vec![limit; groups],
+            grp,
+            width: width.collect(),
+        }
+    }
+
+    /// Per group, the inverse pseudo-time step with which the flow alone
+    /// (`s = G/σ`) moves the unknown it moves farthest by its group's share;
+    /// 0 for a group whose free unknowns have no finite box or no rate.
+    fn sigma(&self, g: &[f64], held: &[bool]) -> Vec<f64> {
+        let mut out = vec![0.0f64; self.share.len()];
+        for (i, &q) in self.grp.iter().enumerate() {
+            if !held[i] {
+                out[q] = out[q].max(g[i].abs() / (self.share[q] * self.width[i]));
+            }
+        }
+        out
+    }
+
+    /// `s · G` per group, `G` unscaled.
+    fn along(&self, s: &[f64], g: &[f64], d: &[f64]) -> Vec<f64> {
+        let mut out = vec![0.0; self.share.len()];
+        for (i, &q) in self.grp.iter().enumerate() {
+            out[q] += s[i] * g[i] / d[i];
+        }
+        out
+    }
+
+    /// Replace a step that runs against the residual by the flow's own, then
+    /// shorten each group's step to its share of the box.
+    fn limit(&self, s: &mut [f64], g: &[f64], d: &[f64], held: &[bool], sigma: &[f64]) {
+        let along = self.along(s, g, d);
+        let mut long = vec![1.0f64; self.share.len()];
+        for (i, &q) in self.grp.iter().enumerate() {
+            if sigma[q] > 0.0 {
+                if along[q] <= 0.0 {
+                    s[i] = if held[i] { 0.0 } else { g[i] / sigma[q] };
+                }
+                long[q] = long[q].max(s[i].abs() / (self.share[q] * self.width[i]));
+            }
+        }
+        for (x, &q) in s.iter_mut().zip(self.grp) {
+            *x /= long[q];
+        }
+    }
+
+    /// Halve the share of each group whose residual at the new iterate points
+    /// back along the step it took.
+    fn turn(&mut self, z: &[f64], znew: &[f64], gnew: &[f64], d: &[f64]) {
+        let step: Vec<f64> = znew.iter().zip(z).map(|(a, b)| a - b).collect();
+        let along = self.along(&step, gnew, d);
+        for (share, along) in self.share.iter_mut().zip(along) {
+            if along < 0.0 {
+                *share *= 0.5;
+            }
+        }
+    }
+}
+
 /// One attempt from `z0` with under-relaxation `omega` (§15.2–§15.5). With
 /// `converged.rel_change` it converges when every criterion given is met;
 /// the change is measured from the previous iterate, so the starting
@@ -3109,6 +3202,10 @@ fn attempt<T: Scalar>(
     };
     let mut on = vec![true; ng];
     let mut fresh_b = vec![true; ng];
+    let mut limiter = m
+        .step_limit
+        .filter(|_| m.kind == MethodKind::Ptc)
+        .map(|c| StepLimit::new(c, &grp, ng, l, h));
     let mut kept_blocks = if blockwise && chord {
         vec![BlockEntries::new(); ng]
     } else {
@@ -3317,10 +3414,17 @@ fn attempt<T: Scalar>(
                     .map(|i| (z[i] <= l[i] && g[i] <= 0.0) || (z[i] >= h[i] && g[i] >= 0.0))
                     .collect();
                 let b: Vec<f64> = (0..nz).map(|i| if held[i] { 0.0 } else { g[i] }).collect();
+                // D313: under `step_limit` a group with a finite box takes
+                // its σ from the limit, not from δ.
+                let limit = limiter.as_ref().map(|c| c.sigma(&g, &held));
+                let inverse = |q: usize| match &limit {
+                    Some(v) if v[q] > 0.0 => v[q],
+                    _ => 1.0 / delta[q],
+                };
                 let mut sigma: Vec<f64> = if m.per_block {
-                    (0..nz).map(|i| 1.0 / delta[grp[i]]).collect()
+                    (0..nz).map(|i| inverse(grp[i])).collect()
                 } else {
-                    vec![1.0 / delta[0]]
+                    vec![inverse(0)]
                 };
                 let mask = blockwise.then_some(&on[..]);
                 let step = match &m.gmres {
@@ -3342,6 +3446,9 @@ fn attempt<T: Scalar>(
                         *x = 0.0;
                     }
                 }
+                if let (Some(c), Some(v)) = (&limiter, &limit) {
+                    c.limit(&mut s, &g, d, &held, v);
+                }
                 let znew: Vec<f64> = (0..nz).map(|i| trial(i, omega * s[i])).collect();
                 let gnew = if blockwise {
                     // D256: the blocks still iterating; the others keep
@@ -3362,6 +3469,9 @@ fn attempt<T: Scalar>(
                 let nnew = ninf(&rnew);
                 if !nnew.is_finite() {
                     return Ok((z, false, k));
+                }
+                if let Some(c) = &mut limiter {
+                    c.turn(&z, &znew, &gnew, d);
                 }
                 // Each group's step grows with its own residual (D172).
                 let (go, gn) = (gmax(&rr), gmax(&rnew));

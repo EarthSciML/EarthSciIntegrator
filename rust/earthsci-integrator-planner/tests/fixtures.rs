@@ -107,6 +107,8 @@ const CASES: &[(&str, &str)] = &[
     ("block_steps", "newton_global"),
     ("block_steps", "newton_block"),
     ("block_steps", "ptc_block"),
+    ("salt_dip", "newton"),
+    ("salt_dip", "step_limit"),
     ("section_blocks", "newton_global"),
     ("section_blocks", "newton_block"),
     ("section_blocks", "ptc_block"),
