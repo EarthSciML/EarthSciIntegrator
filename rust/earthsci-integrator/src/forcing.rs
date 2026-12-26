@@ -586,6 +586,9 @@ pub struct DataOptions {
     /// ([`crate::passes::check`]). Not the planner's passes, which the run
     /// config switches (spec/run-config.md §7.6).
     pub passes: earthsci_ast::PassSwitches,
+    /// The sizes, in lanes, of the calls that serve the evaluations of a
+    /// grouped subcycle's groups together. It changes no result.
+    pub call_sizes: crate::lanes::CallSizes,
     /// The gridded fields a run of the plan differentiates (spec/adjoint.md
     /// §6.3, D279): array parameters, each a name or a pattern (`*` matches
     /// any characters) as `fields:` in `adjoint.wrt` writes it. The plan's
@@ -661,6 +664,9 @@ pub struct ForcingTimeline {
     threads: DocumentThreads,
     /// The forcing gradient state (D286).
     pub(crate) adjoint: Arc<crate::forcing_adjoint::ForcingAdjointRegistry>,
+    /// The sizes of the calls that serve the groups of a grouped subcycle
+    /// together ([`DataOptions::call_sizes`]).
+    call_sizes: crate::lanes::CallSizes,
 }
 
 /// The programs of a plan's documents, and the array parameters a solve
@@ -730,7 +736,20 @@ impl ForcingTimeline {
             kept: Arc::default(),
             threads: DocumentThreads::default(),
             adjoint: Arc::default(),
+            call_sizes: Default::default(),
         }
+    }
+
+    /// The timeline with the call sizes `sizes`.
+    pub(crate) fn with_call_sizes(mut self, sizes: crate::lanes::CallSizes) -> ForcingTimeline {
+        self.call_sizes = sizes;
+        self
+    }
+
+    /// The sizes of the calls that serve the groups of a grouped subcycle
+    /// together, for every document of the plan.
+    pub(crate) fn call_sizes(&self) -> crate::lanes::CallSizes {
+        self.call_sizes.clone()
     }
 
     /// The thread budget of the whole-domain evaluations of the plan's
@@ -1011,6 +1030,7 @@ impl ForcingTimeline {
             kept: Arc::default(),
             threads: DocumentThreads::default(),
             adjoint: Arc::default(),
+            call_sizes: Default::default(),
         }
     }
 
