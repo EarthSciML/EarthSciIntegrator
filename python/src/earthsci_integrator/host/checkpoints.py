@@ -72,7 +72,15 @@ class Checkpoints(Sequence[Checkpoint]):
 
 def drain_checkpoints(records: Records, count: int) -> Boundary:
     """Return the first `count` checkpoints of a call, copied to the host."""
-    return jax.tree.map(lambda x: np.array(np.asarray(x)[:count]), records.checkpoints)
+    return drain_rows(records.checkpoints, count)
+
+
+def drain_rows[T](buffer: T, count: int) -> T:
+    """Transfer only occupied rows of each device array."""
+    return jax.tree.map(
+        lambda x: np.array(x[:count]) if count else np.empty((0, *x.shape[1:]), x.dtype),
+        buffer,
+    )
 
 
 def boundary_now(carry: Carry) -> Boundary:

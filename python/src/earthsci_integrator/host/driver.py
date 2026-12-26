@@ -46,10 +46,11 @@ from .checkpoints import (
     carry_from,
     checkpoint_capacity,
     drain_checkpoints,
+    drain_rows,
     kept_boundaries,
 )
 from .results import Checkpoint, Failure, ForwardRun
-from .tape import Recorded, make_tape
+from .tape import Recorded, TapeIndex, index_tape, make_tape
 
 _MOST_MACRO_STEPS = 1024
 """The macro steps one call takes at most, when `Capacities.macro_steps` does not say. It
@@ -122,8 +123,13 @@ class Stepper:
     same program for all of them.
     """
 
-    def __init__(self, spec: RunSpec, context: BuildContext, clock: RunClock) -> None:
+    def __init__(
+        self, spec: RunSpec, context: BuildContext, clock: RunClock, index: TapeIndex | None = None
+    ) -> None:
         self.spec, self.context, self.clock = spec, context, clock
+        self.tape_index = index
+        if spec.options.history and index is None:
+            self.tape_index = index_tape(clock, context)
         self._root = build_node(spec.config.schedule, context)
         self._program: Program | None = None
 
@@ -165,7 +171,9 @@ class Stepper:
             rhs_calls=int(rhs_calls + np.sum(work.rhs)),
             jacobians=int(factored + np.sum(work.jacobians)),
             factorizations=int(factored + np.sum(work.factorizations)),
-            tape=make_tape(clock, context, recorded, done, first) if spec.options.history else None,
+            tape=make_tape(clock, context, self.tape_index, recorded, done, first)
+            if self.tape_index is not None
+            else None,
             checkpoints=trajectory.checkpoints,
             recoveries=(),
             integral=float(end.integrals[0]) if end.integrals.size else None,
@@ -251,14 +259,16 @@ class Program:
         self._checkpoints = 0  # until the size of one is known
         # A stop ends every macro step that has samples, so one macro step's are enough.
         samples = np.bincount(clock.output_steps[clock.output_inside], minlength=1).max()
-        steps = 0
-        if context.options.history and context.adaptive_numbers:
+        self._kept_indices = np.flatnonzero(self._kept)
+        record_steps = context.options.history and bool(context.adaptive_numbers)
+        steps = capacities.accepted_steps
+        if steps is None and record_steps:
             steps = max(_LEAST_STEP_RECORDS, _STEP_RECORDS_PER_MACRO_STEP * self._most_steps)
-        clips = _CLIP_RECORDS if context.clip_bytes and context.adaptive_numbers else 0
+        clips = _CLIP_RECORDS if context.clip_bytes and record_steps else 0
         visits = Counter(visit.node.id for visit in schedule_visits(context, clock.macro.bounds)[0])
         self._rows = np.zeros(MASKS + len(context.decisions), int)
         self._rows[[STEPS, RECOVERIES, SAMPLES, CLIPS]] = (
-            capacities.accepted_steps or steps,
+            steps if steps is not None else 0,
             capacities.recoveries or 0,
             samples,
             clips,
@@ -359,9 +369,10 @@ class Program:
             stop = min(last, int(self._stops[np.searchsorted(self._stops, done, side="right")]))
             count = min(stop - done, self._most_steps)
             if history:
-                ahead = np.flatnonzero(self._kept[done + 1 : done + count + 1])
-                if ahead.size > self._checkpoints:
-                    count = int(ahead[self._checkpoints - 1]) + 1
+                # The run's last boundary is always kept, so there is one ahead.
+                next_index = np.searchsorted(self._kept_indices, done, side="right")
+                ahead = self._kept_indices[next_index : next_index + self._checkpoints]
+                count = min(count, int(ahead[-1]) - done)
             carry = self._call(carry, done, count)
             # Copied, because the next call reuses the memory these could be views of.
             code, completed, full, fill, needed = jax.tree.map(
@@ -379,7 +390,7 @@ class Program:
             completed = int(completed)
             made = _drain(carry.records, fill)
             steps, clips = made.steps, made.clips
-            if context.adaptive_numbers:
+            if history and context.adaptive_numbers:
                 # Numbered from the first of the calls on, not from this one.
                 made = made._replace(
                     steps=steps._replace(invocation=steps.invocation + invocations[steps.leaf]),
@@ -398,10 +409,10 @@ class Program:
                 self._grow(needed, done)
                 carry = self._with_buffers(carry)
             if completed and done == stop:
-                due, after = np.searchsorted(clock.output_steps, [stop, stop + 1])
-                if due < after:
-                    inside = int(np.count_nonzero(clock.output_inside[due:after]))
-                    at_end = int(after - due) - inside
+                first, end = np.searchsorted(clock.output_steps, [stop, stop + 1])
+                if first < end:
+                    inside = int(np.count_nonzero(clock.output_inside[first:end]))
+                    at_end = int(end - first) - inside
                     states.append(
                         np.asarray(_due_states(carry.records.samples, carry.u, inside, at_end))
                     )
@@ -453,20 +464,11 @@ class _Drained(NamedTuple):
 def _drain(records: Records, fill: np.ndarray) -> _Drained:
     """Return what a call recorded, copied to the host."""
 
-    def rows[T](buffer: T, count: int) -> T:
-        # A buffer without rows in use stays where it is.
-        return jax.tree.map(
-            lambda x: (
-                np.array(np.asarray(x)[:count]) if count else np.empty((0, *x.shape[1:]), x.dtype)
-            ),
-            buffer,
-        )
-
     return _Drained(
-        steps=rows(records.steps, fill[STEPS]),
-        recoveries=rows(records.recoveries, fill[RECOVERIES]),
-        clips=rows(records.clips, fill[CLIPS]),
-        masks=tuple(map(rows, records.masks, fill[MASKS:].tolist())),
+        steps=drain_rows(records.steps, fill[STEPS]),
+        recoveries=drain_rows(records.recoveries, fill[RECOVERIES]),
+        clips=drain_rows(records.clips, fill[CLIPS]),
+        masks=tuple(map(drain_rows, records.masks, fill[MASKS:].tolist())),
     )
 
 

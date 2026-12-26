@@ -1,0 +1,8 @@
+{
+  "esm_integrator": "0.2.0",
+  "model": "column.esm",
+  "schedule": {
+    "leaf": "default_pointwise",
+    "alg": "Tsit5"
+  }
+}
