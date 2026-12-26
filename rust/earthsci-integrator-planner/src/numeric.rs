@@ -706,6 +706,12 @@ pub struct CellScratch {
 }
 
 impl CellScratch {
+    /// The result buffer after `write`, for an evaluation made elsewhere.
+    pub fn result_from(&mut self, write: impl FnOnce(&mut [f64])) -> &[f64] {
+        write(&mut self.du);
+        &self.du
+    }
+
     /// For tests: sets every element of the result, those an evaluation at
     /// cells leaves unspecified ([`Program::eval_cells_with`]) among them.
     #[doc(hidden)]
@@ -1521,6 +1527,14 @@ impl Program {
         };
         s.runs.insert(cell.to_vec(), r.clone());
         r
+    }
+
+    /// Every element of the canonical state the program reads, with the
+    /// program's state slot it is read into.
+    pub fn read_slots(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        self.read_map
+            .iter()
+            .flat_map(|&(start, off, len)| (0..len).map(move |k| (start + k, off + k)))
     }
 
     fn fill_cells(

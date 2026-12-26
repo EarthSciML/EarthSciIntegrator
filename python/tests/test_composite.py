@@ -20,11 +20,11 @@ from earthsci_integrator.schedule import (
     EveryNode,
     IncrementBinding,
     MapNode,
+    MaximumLimit,
     Newton,
     NonlinearMethod,
     SequenceNode,
     SolveNode,
-    SplitExplicitNode,
     StrangNode,
     SubcycleNode,
 )
@@ -48,9 +48,9 @@ RTOL = 1e-13
 forms = pytest.mark.parametrize("form", FORMS)
 
 
-def one_step_each(alg, *intervals):
+def one_step_each(*intervals):
     """Return the table of invocations that take one step over each interval."""
-    return step_table(alg, [[(t0, t1 - t0)] for t0, t1 in intervals])
+    return step_table([[(t0, t1 - t0)] for t0, t1 in intervals])
 
 
 def plain_leaf(problem, name, u, t0, t1, alg="SSPRK33"):
@@ -68,7 +68,7 @@ def plain_leaf(problem, name, u, t0, t1, alg="SSPRK33"):
 def test_a_sequence_runs_its_children_in_order():
     problem = cell_problem(6)
     node = SequenceNode(id="root", children=(leaf("a", "advection"), leaf("r", "reaction")))
-    tables = [one_step_each("SSPRK33", (0.0, 0.5))] * 2
+    tables = [one_step_each((0.0, 0.5))] * 2
     carry = run(problem, node, tables, 0.0, 0.5)
     u = plain_leaf(problem, "advection", problem.u0, 0.0, 0.5)
     u = plain_leaf(problem, "reaction", u, 0.0, 0.5)
@@ -102,8 +102,8 @@ def test_a_strang_node_is_symmetric_in_its_children(form):
             leaf("y", "y", alg="ForwardEuler"),
         ),
     )
-    halves = one_step_each("ForwardEuler", (1.0, 1.5), (1.5, 2.0))
-    whole = one_step_each("ForwardEuler", (1.0, 2.0))
+    halves = one_step_each((1.0, 1.5), (1.5, 2.0))
+    whole = one_step_each((1.0, 2.0))
     carry = run(problem, node, [halves, whole], 1.0, 2.0, compile_size=form)
     x, y = problem.u0
     x, y = y, x
@@ -140,8 +140,8 @@ def test_strang_splitting_is_of_second_order_and_reversible(form):
     def step(carry, t0, t1):
         middle = t0 + (t1 - t0) / 2
         tables = [
-            one_step_each("ForwardEuler", (t0, middle), (middle, t1)),
-            one_step_each("ForwardEuler", (t0, t1)),
+            one_step_each((t0, middle), (middle, t1)),
+            one_step_each((t0, t1)),
         ]
         carry = carry._replace(cursors=jnp.zeros_like(carry.cursors))
         interval = make_interval(jnp.float64(t0), jnp.float64(t1))
@@ -224,7 +224,7 @@ def test_a_fault_stops_the_work_after_it(kind, form):
             leaf("last", "worse", alg="ForwardEuler"),
         ),
     )
-    tables = [one_step_each("ForwardEuler", (0.0, 0.5), (0.5, 1.0))] * 2
+    tables = [one_step_each((0.0, 0.5), (0.5, 1.0))] * 2
     carry = run(problem, node, tables, compile_size=form)
     assert (carry.status.code, carry.status.node) == (ReturnCode.Unstable, 1)
     assert carry.status.node_t == 0.0
@@ -237,8 +237,8 @@ def test_a_strang_node_inside_a_sequence(form):
     problem = cell_problem(4)
     split = StrangNode(id="split", children=(leaf("a", "advection"), leaf("r", "reaction")))
     node = SequenceNode(id="root", children=(leaf("before", "reaction"), split))
-    whole = one_step_each("SSPRK33", (0.0, 0.5))
-    halves = one_step_each("SSPRK33", (0.0, 0.25), (0.25, 0.5))
+    whole = one_step_each((0.0, 0.5))
+    halves = one_step_each((0.0, 0.25), (0.25, 0.5))
     carry = run(problem, node, [whole, halves, whole], 0.0, 0.5, compile_size=form)
     u = plain_leaf(problem, "reaction", problem.u0, 0.0, 0.5)
     u = plain_leaf(problem, "advection", u, 0.0, 0.25)
@@ -261,7 +261,7 @@ def test_a_child_reads_the_increment_of_an_earlier_one():
             leaf("reader", "reader", alg="ForwardEuler", uses_increment=(binding,)),
         ),
     )
-    tables = [one_step_each("ForwardEuler", (0.0, 0.5))] * 2
+    tables = [one_step_each((0.0, 0.5))] * 2
     carry = run(problem, node, tables, 0.0, 0.5)
     x, y = problem.u0 + 0.5 * np.array([2.0, -4.0])
     # The increments are 1 for x and -2 for y, and the reader steps over 0.5.
@@ -286,8 +286,8 @@ def test_compile_size_decides_how_often_a_strang_node_traces_a_child(monkeypatch
             children=(leaf("c", "counted", alg="ForwardEuler"), leaf("q", "quadratic")),
         )
         tables = [
-            one_step_each("ForwardEuler", (0.0, 0.5), (0.5, 1.0)),
-            one_step_each("SSPRK33", (0.0, 1.0)),
+            one_step_each((0.0, 0.5), (0.5, 1.0)),
+            one_step_each((0.0, 1.0)),
         ]
         run(problem, node, tables, compile_size=compile_size)
         return counted.traces
@@ -303,7 +303,12 @@ def test_compile_size_decides_how_often_a_strang_node_traces_a_child(monkeypatch
 @pytest.mark.parametrize(
     ("node", "construct"),
     [
-        (SubcycleNode(id="node", child=leaf("x", "quadratic"), n=2), "subcycle"),
+        (
+            SubcycleNode(
+                id="node", child=leaf("x", "quadratic", dt=None), limits=(MaximumLimit(0.1),)
+            ),
+            "subcycle",
+        ),
         (EveryNode(id="node", child=leaf("x", "quadratic"), period=2.0), "every"),
         (
             SolveNode(
@@ -311,7 +316,6 @@ def test_compile_size_decides_how_often_a_strang_node_traces_a_child(monkeypatch
             ),
             "solve",
         ),
-        (SplitExplicitNode(id="node", slow=(), fast=(), substeps=2), "split_explicit"),
     ],
 )
 def test_a_node_that_is_not_implemented_is_named(node, construct):
@@ -343,7 +347,7 @@ def multiplications(alg):
     )
     node = StrangNode(id="root", children=(leaf("a", "one", alg=alg), leaf("b", "two", alg=alg)))
     context = context_of(problem, node)
-    tables = [one_step_each(alg, (0.0, 0.5), (0.5, 1.0)), one_step_each(alg, (0.0, 1.0))]
+    tables = [one_step_each((0.0, 0.5), (0.5, 1.0)), one_step_each((0.0, 1.0))]
     program = compiled(context).lower(
         initial_carry(context, problem.u0, problem.p, 0.0),
         inputs_of(tables),

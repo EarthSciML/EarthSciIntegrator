@@ -21,6 +21,11 @@ use super::*;
 use crate::leaf::lanes::{HostLanes, LaneLeaf, LaneNext};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+#[path = "schedule_direct.rs"]
+mod direct;
+pub(super) use direct::direct_batch;
+pub use direct::direct_served;
+
 impl<T: Scalar> Exec<'_, '_, T> {
     /// The leaf (id and index) of each group of a grouped subcycle when
     /// its groups can run as lanes of lock-step batches (D232): under
@@ -311,10 +316,12 @@ fn with_own<T: Scalar, R>(
 
 /// Which lock-step batches serve a grouped subcycle: D232's, of groups
 /// whose children are one adaptive Rosenbrock leaf each, or D252's, of
-/// groups whose children are made of nodes [`Exec::lockstep_nodes`] takes.
+/// groups whose children are made of nodes [`Exec::lockstep_nodes`] takes,
+/// or the direct driver's, of the same groups.
 pub(super) enum Lockstep {
     Leaves(Vec<(String, usize)>),
     Nodes,
+    Direct { compact: bool },
 }
 
 /// Whether a lane of a lock-step batch of nodes (D252) can run `node`: a
@@ -322,13 +329,15 @@ pub(super) enum Lockstep {
 /// such nodes. An `every` node, a `split_explicit` node and the subcycles
 /// under limits or with groups keep state or a schedule of their own
 /// across invocations that a lane does not hold.
-fn node_lockstep(node: &SNode) -> bool {
+fn node_lockstep<T: Scalar>(node: &SNode, solves: &[SolveSpec<T>]) -> bool {
     match node {
-        SNode::Leaf { .. } | SNode::Map { .. } | SNode::Solve { .. } => true,
+        SNode::Leaf { .. } | SNode::Map { .. } => true,
+        // D310: the lanes share a thread, but each group owns its Jacobian.
+        SNode::Solve { idx, .. } => !solves[*idx].method.chord_subcycle,
         SNode::Sequence { children, .. } | SNode::Strang { children, .. } => {
-            children.iter().all(node_lockstep)
+            children.iter().all(|child| node_lockstep(child, solves))
         }
-        SNode::Subcycle { child, .. } => node_lockstep(child),
+        SNode::Subcycle { child, .. } => node_lockstep(child, solves),
         SNode::AdaptiveSubcycle { .. }
         | SNode::GroupedSubcycle { .. }
         | SNode::Every { .. }
@@ -355,7 +364,7 @@ impl<T: Scalar> Exec<'_, '_, T> {
             && self.replay.is_none()
             && groups
                 .iter()
-                .all(|gr| gr.writes.is_some() && node_lockstep(&gr.child))
+                .all(|gr| gr.writes.is_some() && node_lockstep(&gr.child, &self.sched.solves))
     }
 }
 
@@ -585,9 +594,12 @@ pub(super) fn node_batch<'m, T: Scalar>(
                     };
                     let round = &mut rounds[k];
                     let alone = round.run_alone();
+                    let broken = round.kernel_broken();
                     let r = {
                         let _handed = crate::handed::StoreScope::enter(&mut lane.handed);
-                        if alone {
+                        if let Some(e) = broken {
+                            Err(Error::Run(e))
+                        } else if alone {
                             body()
                         } else {
                             round.run(body)

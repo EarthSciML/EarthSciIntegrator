@@ -7,7 +7,7 @@
 
 use crate::algebraic::{
     run_solve, run_solve_with_entries, DaeSpec, InPlace, OutputPool, Recover, Residual,
-    ScaleInputs, SolveMethod, SolveResidual, SolveSpec, SolveState,
+    ScaleInputs, SolveMethod, SolveResidual, SolveSpec, SolveStart, SolveState,
 };
 use crate::config::{increment_element, parse_duration, Control, LeafNode, Node, RunConfig};
 use crate::forcing::TrialHoldScope;
@@ -44,11 +44,47 @@ use std::sync::Arc;
 pub const DEFAULT_GROUP_LANES: usize = 64;
 
 /// The default fewest groups a lock-step batch must hold for a grouped
-/// subcycle to run in lock-step batches (D232): 8, the smallest lane-program
-/// call above one lane. A smaller batch's calls are of one lane each, so it
-/// would pay for building lane programs and gain nothing; its groups run
-/// alone instead.
+/// subcycle to run in lock-step batches (D232). This threshold is
+/// independent of the configured lane-program call sizes.
 pub const DEFAULT_MIN_LOCKSTEP_LANES: usize = 8;
+
+/// How a grouped subcycle whose groups' children are made of maps, leaves
+/// and solves runs its groups ([`RunSpec::set_node_rounds`]). Every way gives
+/// the same bits.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum NodeRounds {
+    /// Every group alone.
+    #[default]
+    Off,
+    /// The groups at a node run it together, each run again for every
+    /// evaluation it waits for (D252).
+    Rerun,
+    /// The direct driver: a node's documents are evaluated for all groups at
+    /// it, then each group runs the node once on its values. A call holds
+    /// the groups still running.
+    Direct,
+    /// The direct driver with calls as wide as the batch, the groups that
+    /// have ended masked.
+    DirectMasked,
+}
+
+impl NodeRounds {
+    fn from(v: u8) -> Self {
+        [Self::Off, Self::Rerun, Self::Direct, Self::DirectMasked][usize::from(v)]
+    }
+
+    fn lockstep(self) -> Option<lockstep::Lockstep> {
+        match self {
+            Self::Off => None,
+            Self::Rerun => Some(lockstep::Lockstep::Nodes),
+            Self::Direct => Some(lockstep::Lockstep::Direct { compact: true }),
+            Self::DirectMasked => Some(lockstep::Lockstep::Direct { compact: false }),
+        }
+    }
+}
+
+pub use lockstep::direct_served;
 
 /// The size of a grouped subcycle's lock-step batches (D232) with `lanes`
 /// lanes, `groups` groups and `threads` threads: at most the lane count and
@@ -1053,7 +1089,7 @@ pub struct Schedule<T: Scalar> {
     /// Whether the groups of a grouped subcycle that lock-step batches of
     /// leaves do not serve run in lock-step batches of nodes (D252): a
     /// run-time option, which changes no result. Default false.
-    group_nodes: std::sync::atomic::AtomicBool,
+    group_nodes: std::sync::atomic::AtomicU8,
     /// The fewest groups a lock-step batch must hold for a grouped
     /// subcycle to run in lock-step batches (D232): a run-time option,
     /// which changes no result.
@@ -1131,7 +1167,7 @@ impl<T: Scalar> Schedule<T> {
             solve_outputs: OutputPool::default(),
             group_lanes: std::sync::atomic::AtomicUsize::new(DEFAULT_GROUP_LANES),
             group_pooled: std::sync::atomic::AtomicBool::new(false),
-            group_nodes: std::sync::atomic::AtomicBool::new(false),
+            group_nodes: std::sync::atomic::AtomicU8::new(NodeRounds::Off as u8),
             group_min_lockstep: std::sync::atomic::AtomicUsize::new(DEFAULT_MIN_LOCKSTEP_LANES),
             restrict: None,
             restrictions: BTreeMap::new(),
@@ -4098,6 +4134,7 @@ impl<'a, T: Scalar> ExecSeed<'a, T> {
             min_map_time: self.min_map_time,
             stop,
             invocation_failure: None,
+            started: None,
         }
     }
 }
@@ -4130,7 +4167,16 @@ struct ChildEntry {
     params: Option<Vec<f64>>,
 }
 
+/// What a solve node solves with ([`Exec::solve_at`]).
+struct SolveAt<'b, T: Scalar> {
+    r: &'b SolveResidual<'b, T>,
+    warm: &'b [f64],
+    initial: &'b [f64],
+}
+
 struct Exec<'a, 's, T: Scalar> {
+    /// The solve of the next node, when the direct driver has begun it.
+    started: Option<SolveStart>,
     sched: &'a Schedule<T>,
     problem: &'a ToyProblem<T>,
     /// The revised initial state used as the default for algebraic solves
@@ -4391,6 +4437,90 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
             integral: self.integral,
             invocation_failure: self.invocation_failure,
         }
+    }
+
+    /// Runs `run` on solve `idx`'s residual at the state `u`, its warm start
+    /// and its initial guess; the state is afterwards as before.
+    fn solve_at<R>(
+        &self,
+        idx: usize,
+        u: &mut [T],
+        t0: f64,
+        run: impl FnOnce(SolveAt<'_, T>) -> R,
+    ) -> R {
+        let s = &self.sched.solves[idx];
+        let initial = self.solve_initial(&s.info.dofs, &s.initial);
+        let warm = if s.warm_initial {
+            Cow::Borrowed(initial.as_ref())
+        } else {
+            Cow::Owned(
+                s.info
+                    .dofs
+                    .iter()
+                    .map(|&j| u[j].to_f64())
+                    .collect::<Vec<_>>(),
+            )
+        };
+        // D217: on the run's threads, outside any cell
+        // scope of a subcycle's group.
+        let threads = self
+            .sched
+            .group_threads
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let team = s
+            .team
+            .as_ref()
+            .filter(|_| threads > 1 && !crate::planned::in_cell_scope())
+            .map(|team| crate::algebraic::Team { team, threads });
+        // In a group the solve works on the model state
+        // itself, so that a cell's solve costs the same
+        // whatever the size of the domain.
+        let in_place = crate::planned::in_cell_scope();
+        let uf: Vec<f64> = if in_place {
+            Vec::new()
+        } else {
+            u.iter().map(|x| x.to_f64()).collect()
+        };
+        let in_place =
+            in_place.then(|| InPlace::new(&mut *u, &s.info.dofs, &self.sched.solve_outputs));
+        let r = SolveResidual {
+            ops: &s.ops,
+            dofs: &s.info.dofs,
+            u: match &in_place {
+                Some(at) => SolveState::InPlace(at),
+                None => SolveState::Values(&uf),
+            },
+            t: t0,
+            team,
+        };
+        let o = run(SolveAt {
+            r: &r,
+            warm: &warm,
+            initial: &initial,
+        });
+        if let Some(at) = &in_place {
+            at.restore();
+        }
+        o
+    }
+
+    /// Begins the solve node `idx` for the lanes' relaxation kernel
+    /// ([`crate::algebraic::start_solve`]).
+    fn start_solve(&self, idx: usize, u: &mut [T], t0: f64, p: &[f64]) -> SolveStart {
+        let s = &self.sched.solves[idx];
+        self.solve_at(idx, u, t0, |a| {
+            crate::algebraic::start_solve(
+                a.r,
+                Some(&s.entries),
+                &s.info,
+                p,
+                &s.pnames,
+                &s.method,
+                a.warm,
+                a.initial,
+                &s.id,
+            )
+        })
     }
 
     fn path(&mut self, id: &str) -> String {
@@ -4678,6 +4808,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
     ) -> Result<usize, Error> {
         let mut a = t0;
         let mut progress = crate::profile::GroupProgress::new(g);
+        let chords = crate::kept_chord::KeptChordScope::enter();
         while a != t1 {
             self.check_stop()?;
             let r0 = self.tape_out.len();
@@ -4688,6 +4819,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
             let b = if isstop { t1 } else { a + h };
             self.stamp_solves(r0..r1, b - a);
             self.rest(&gr.child, after, &mut history, u, a, b)?;
+            chords.accept();
             a = b;
             progress.substeps += 1;
         }
@@ -4767,6 +4899,8 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 .clone()
                 .map(|v| crate::leaf::JacReuseScope::enter::<T>(a, reuse_mode, v))
         };
+        // D310: a trial's solves start with the matrices its start holds.
+        let chords = crate::kept_chord::KeptChordScope::enter();
         let mut a = t0;
         let mut progress = crate::profile::GroupProgress::new(g);
         let mut proposal = f64::NAN;
@@ -4788,6 +4922,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                     let r0 = self.tape_out.len();
                     let history = self.lead(&gr.child, after, u, a)?;
                     let r1 = self.tape_out.len();
+                    chords.accept();
                     // After an event, the regime of the switched
                     // iterate the event trial repeats: its end is in it by
                     // construction, which a fresh evaluation need not
@@ -4831,6 +4966,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 }
                 this.occ = occ.clone();
                 this.p = params.clone();
+                chords.discard();
             };
             // D212: every leaf holds the located regimes at their values
             // at the trial's start.
@@ -5095,6 +5231,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                             // `u` holds the state the leading nodes left.
                             carried = Some((hb, rb0, rb1, rb));
                         }
+                        chords.accept();
                         a = b;
                         progress.substeps += 2;
                         pre_event = None;
@@ -5107,6 +5244,11 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                         None => (b - a) / q,
                     };
                     pre_event = event_from.take();
+                    if pre_event.is_some() {
+                        chords.clear();
+                    } else {
+                        chords.accept();
+                    }
                     a = b;
                     progress.substeps += 2;
                     break;
@@ -5513,6 +5655,21 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                             sets,
                             spec,
                             after,
+                            u0,
+                            &model,
+                            persist,
+                            t0,
+                            t1,
+                            &first_failed,
+                        ),
+                        lockstep::Lockstep::Direct { compact } => lockstep::direct_batch(
+                            &seed,
+                            groups,
+                            batch,
+                            sets,
+                            spec,
+                            after,
+                            *compact,
                             u0,
                             &model,
                             persist,
@@ -6048,65 +6205,21 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                         return Err(Error::Run(format!("replay: {path} is not a solve record")))
                     }
                     None => {
-                        let initial = self.solve_initial(&s.info.dofs, &s.initial);
-                        let warm = if s.warm_initial {
-                            Cow::Borrowed(initial.as_ref())
-                        } else {
-                            Cow::Owned(
-                                s.info
-                                    .dofs
-                                    .iter()
-                                    .map(|&j| u[j].to_f64())
-                                    .collect::<Vec<_>>(),
+                        let started = self.started.take();
+                        let o = self.solve_at(*idx, u, t0, |a| {
+                            run_solve_with_entries(
+                                a.r,
+                                Some(&s.entries),
+                                &s.info,
+                                params,
+                                &s.pnames,
+                                &s.method,
+                                a.warm,
+                                a.initial,
+                                id,
+                                started,
                             )
-                        };
-                        // D217: on the run's threads, outside any cell
-                        // scope of a subcycle's group.
-                        let threads = self
-                            .sched
-                            .group_threads
-                            .load(std::sync::atomic::Ordering::Relaxed);
-                        let team = s
-                            .team
-                            .as_ref()
-                            .filter(|_| threads > 1 && !crate::planned::in_cell_scope())
-                            .map(|team| crate::algebraic::Team { team, threads });
-                        // In a group the solve works on the model state
-                        // itself, so that a cell's solve costs the same
-                        // whatever the size of the domain.
-                        let in_place = crate::planned::in_cell_scope();
-                        let uf: Vec<f64> = if in_place {
-                            Vec::new()
-                        } else {
-                            u.iter().map(|x| x.to_f64()).collect()
-                        };
-                        let in_place = in_place.then(|| {
-                            InPlace::new(&mut *u, &s.info.dofs, &self.sched.solve_outputs)
                         });
-                        let r = SolveResidual {
-                            ops: &s.ops,
-                            dofs: &s.info.dofs,
-                            u: match &in_place {
-                                Some(at) => SolveState::InPlace(at),
-                                None => SolveState::Values(&uf),
-                            },
-                            t: t0,
-                            team,
-                        };
-                        let o = run_solve_with_entries(
-                            &r,
-                            Some(&s.entries),
-                            &s.info,
-                            params,
-                            &s.pnames,
-                            &s.method,
-                            &warm,
-                            &initial,
-                            id,
-                        );
-                        if let Some(at) = &in_place {
-                            at.restore();
-                        }
                         let o = o?;
                         if !o.ok {
                             return Err(self.invocation_error(
@@ -6222,6 +6335,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 let path = self.path(id);
                 let spec = &self.sched.limits[*limits];
                 let (mut a, mut n) = (t0, 0usize);
+                let chords = crate::kept_chord::KeptChordScope::enter();
                 let replay_count = if *after > 0 {
                     match self.recorded(&path)? {
                         Some(TapeRecord::Subcycle { n, .. }) => Some(*n),
@@ -6304,6 +6418,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                             a,
                             b,
                         )?;
+                        chords.accept();
                         a = b;
                         n += 1;
                         continue;
@@ -6312,6 +6427,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                     let (h, _, isstop) = spec.step(u, &self.p, a, t1, "remaining")?;
                     let b = if isstop { t1 } else { a + h };
                     self.exec(child, u, a, b, false)?;
+                    chords.accept();
                     a = b;
                     n += 1;
                 }
@@ -6370,12 +6486,15 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 .then(
                     || match self.lockstep_leaves(groups, *after, limits, tolerance.as_ref()) {
                         Some(leaves) => Some(lockstep::Lockstep::Leaves(leaves)),
-                        None => (self
-                            .sched
-                            .group_nodes
-                            .load(std::sync::atomic::Ordering::Relaxed)
-                            && self.lockstep_nodes(groups, limits, tolerance.as_ref()))
-                        .then_some(lockstep::Lockstep::Nodes),
+                        None => {
+                            let rounds = self
+                                .sched
+                                .group_nodes
+                                .load(std::sync::atomic::Ordering::Relaxed);
+                            NodeRounds::from(rounds)
+                                .lockstep()
+                                .filter(|_| self.lockstep_nodes(groups, limits, tolerance.as_ref()))
+                        }
                     },
                 )
                 .flatten();
@@ -6445,6 +6564,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 let path = self.path(id);
                 // Substep i covers [t0 + i·δ, t0 + (i+1)·δ], the last ending at t1.
                 let hs = delta / *n as f64;
+                let chords = crate::kept_chord::KeptChordScope::enter();
                 for k in 0..*n {
                     let a = t0 + k as f64 * hs;
                     let b = if k + 1 == *n {
@@ -6453,6 +6573,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                         t0 + (k + 1) as f64 * hs
                     };
                     self.exec(child, u, a, b, false)?;
+                    chords.accept();
                 }
                 self.check_subcycle(&path, t0, delta, *n, "the schedule")?;
                 self.tape_out.push(TapeRecord::Subcycle {
@@ -7377,9 +7498,20 @@ impl<T: Scalar> RunSpec<T> {
     /// false: on EqWeFiC's MOSAIC column it is no faster than every group
     /// alone (D252). It changes no result.
     pub fn set_lockstep_nodes(&self, on: bool) {
+        self.set_node_rounds(if on {
+            NodeRounds::Rerun
+        } else {
+            NodeRounds::Off
+        });
+    }
+
+    /// How the groups of a grouped subcycle under limits run the nodes of
+    /// their children together. It changes no result. Default
+    /// [`NodeRounds::Off`].
+    pub fn set_node_rounds(&self, rounds: NodeRounds) {
         self.schedule
             .group_nodes
-            .store(on, std::sync::atomic::Ordering::Relaxed);
+            .store(rounds as u8, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// The fewest groups a lock-step batch must hold for a grouped
@@ -8276,6 +8408,7 @@ impl<T: Scalar> RunSpec<T> {
             no_reuse: self.refresh_times.clone(),
             stop_states: Vec::new(),
             sample: None,
+            started: None,
             rhs_calls: 0,
             integral: 0.0,
             occ: HashMap::new(),

@@ -25,6 +25,7 @@ pub mod conformance_m3;
 pub mod forcing;
 pub mod forcing_adjoint;
 pub mod handed;
+pub(crate) mod kept_chord;
 pub mod lanes;
 pub mod leaf;
 pub mod lifted;

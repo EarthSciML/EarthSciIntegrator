@@ -42,13 +42,14 @@ class CompareResultsTest(unittest.TestCase):
         self.root = Path(directory.name)
         (self.root / "cases.json").write_text(json.dumps(CASES))
 
-    def write(self, name, result):
+    def write(self, name, result, tape=(TAPE,)):
         """A directory with this result and its tape, or an empty one."""
         folder = self.root / name
         folder.mkdir()
         if result is not None:
             (folder / "case.json").write_text(json.dumps(result))
-            (folder / "case.tape.jsonl").write_text(json.dumps(TAPE) + "\n")
+            lines = "".join(json.dumps(record) + "\n" for record in tape)
+            (folder / "case.tape.jsonl").write_text(lines)
         return str(folder)
 
     def compare(self, *arguments):
@@ -98,6 +99,40 @@ class CompareResultsTest(unittest.TestCase):
         wrong = self.write("wrong", changed(2.1, gradient=False))
         status, _ = self.compare(f"rust={full}", f"python={wrong}", "--without-gradient", "python")
         self.assertEqual(status, 1)
+
+    def test_equal_totals_from_different_counts_per_record(self):
+        """Two step sequences that differ can have the same total. That is held
+        to rtol_steps_differ, and is a failure only for a case without one."""
+
+        def tape(first, second):
+            return [
+                {
+                    "path": "0/root.0",
+                    "node": "leaf",
+                    "steps": [[0.0, 0.5]] * first,
+                    "accepted": first,
+                },
+                {
+                    "path": "0/root.1",
+                    "node": "leaf",
+                    "steps": [[0.0, 0.5]] * second,
+                    "accepted": second,
+                },
+            ]
+
+        result = {**changed(), "stats": {"accepted": 3, "rejected": 0}}
+        one = self.write("one", result, tape(1, 2))
+        two = self.write("two", result, tape(2, 1))
+        status, out = self.compare(f"one={one}", f"two={two}")
+        self.assertEqual(status, 1)
+        self.assertIn("step sequences differ and the case has no rtol_steps_differ", out)
+
+        cases = copy.deepcopy(CASES)
+        cases["cases"][0]["checks"][0]["rtol_steps_differ"] = 1e-8
+        (self.root / "cases.json").write_text(json.dumps(cases))
+        status, out = self.compare(f"one={one}", f"two={two}")
+        self.assertEqual(status, 0, out)
+        self.assertIn("step sequences differ", out)
 
     def test_arguments_that_name_no_set_of_directories(self):
         a = self.write("a", RESULT)

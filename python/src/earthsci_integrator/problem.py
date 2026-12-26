@@ -119,6 +119,8 @@ class Capacities:
     """Step records one program call can keep."""
     recoveries: int | None = None
     """Records of recovered solves one program call can keep."""
+    checkpoints: int | None = None
+    """Checkpoints one program call can keep, in a run that keeps its history."""
     lanes: int | None = None
     """Cells, shards or groups advanced together."""
 

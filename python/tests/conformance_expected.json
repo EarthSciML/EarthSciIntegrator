@@ -15,75 +15,44 @@
       "van_der_pol.nonstiff.Tsit5.fixed",
       "van_der_pol.nonstiff.BS3.fixed",
       "van_der_pol.nonstiff.RK4.fixed",
-      "source_decay_map.sequence.fixed"
+      "van_der_pol.nonstiff.Tsit5.adaptive",
+      "source_decay_map.sequence.fixed",
+      "forced_decay.Rosenbrock23.fixed",
+      "van_der_pol.stiff.Rosenbrock23.adaptive",
+      "robertson.Rosenbrock23.adaptive",
+      "photostationary_cells.Rosenbrock23.adaptive",
+      "forced_decay.ROS2.fixed",
+      "forced_decay.ROS3P.fixed",
+      "forced_decay.Rodas3.fixed",
+      "forced_decay.Rodas4.fixed",
+      "forced_decay.Rodas4.gradient",
+      "van_der_pol.stiff.Rodas4.adaptive",
+      "robertson.Rodas4.adaptive",
+      "photostationary_cells.Rodas4.adaptive",
+      "advection_reaction.lie.order",
+      "advection_reaction.lie.gradient",
+      "advection_reaction.strang.order",
+      "advection_reaction.strang.gradient",
+      "forced_decay.Rodas5P.fixed",
+      "van_der_pol.stiff.Rodas5P.adaptive",
+      "robertson.Rodas5P.adaptive",
+      "forced_decay.BackwardEuler.fixed",
+      "forced_decay.TRBDF2.fixed",
+      "van_der_pol.stiff.TRBDF2.adaptive",
+      "robertson.TRBDF2.adaptive",
+      "forced_decay.SDIRK2.fixed",
+      "forced_decay.Kvaerno3.fixed",
+      "forced_decay.Kvaerno3.gradient",
+      "forced_decay.Kvaerno4.fixed",
+      "van_der_pol.stiff.Kvaerno4.adaptive",
+      "robertson.Kvaerno4.adaptive",
+      "photostationary_cells.Kvaerno4.adaptive",
+      "forced_decay.IMEXEuler.fixed",
+      "forced_decay.IMEXEuler.gradient",
+      "forced_decay.Theta.fixed",
+      "forced_decay.Theta.gradient",
+      "advection_reaction.subcycle.fixed"
     ],
-    "skipped": {
-      "alg 'Rosenbrock23'": [
-        "forced_decay.Rosenbrock23.fixed",
-        "van_der_pol.stiff.Rosenbrock23.adaptive",
-        "robertson.Rosenbrock23.adaptive",
-        "photostationary_cells.Rosenbrock23.adaptive"
-      ],
-      "alg 'ROS2'": [
-        "forced_decay.ROS2.fixed"
-      ],
-      "alg 'ROS3P'": [
-        "forced_decay.ROS3P.fixed"
-      ],
-      "alg 'Rodas3'": [
-        "forced_decay.Rodas3.fixed"
-      ],
-      "alg 'Rodas4'": [
-        "forced_decay.Rodas4.fixed",
-        "forced_decay.Rodas4.gradient",
-        "van_der_pol.stiff.Rodas4.adaptive",
-        "robertson.Rodas4.adaptive",
-        "photostationary_cells.Rodas4.adaptive"
-      ],
-      "alg 'Rodas5P'": [
-        "forced_decay.Rodas5P.fixed",
-        "van_der_pol.stiff.Rodas5P.adaptive",
-        "robertson.Rodas5P.adaptive"
-      ],
-      "alg 'BackwardEuler'": [
-        "forced_decay.BackwardEuler.fixed"
-      ],
-      "alg 'TRBDF2'": [
-        "forced_decay.TRBDF2.fixed",
-        "van_der_pol.stiff.TRBDF2.adaptive",
-        "robertson.TRBDF2.adaptive"
-      ],
-      "alg 'SDIRK2'": [
-        "forced_decay.SDIRK2.fixed"
-      ],
-      "alg 'Kvaerno3'": [
-        "forced_decay.Kvaerno3.fixed",
-        "forced_decay.Kvaerno3.gradient"
-      ],
-      "alg 'Kvaerno4'": [
-        "forced_decay.Kvaerno4.fixed",
-        "van_der_pol.stiff.Kvaerno4.adaptive",
-        "robertson.Kvaerno4.adaptive",
-        "photostationary_cells.Kvaerno4.adaptive"
-      ],
-      "alg 'IMEXEuler'": [
-        "forced_decay.IMEXEuler.fixed",
-        "forced_decay.IMEXEuler.gradient"
-      ],
-      "alg 'Theta'": [
-        "forced_decay.Theta.fixed",
-        "forced_decay.Theta.gradient"
-      ],
-      "a leaf that chooses its own steps": [
-        "van_der_pol.nonstiff.Tsit5.adaptive",
-        "advection_reaction.lie.order",
-        "advection_reaction.lie.gradient",
-        "advection_reaction.strang.order",
-        "advection_reaction.strang.gradient"
-      ],
-      "the subcycle node": [
-        "advection_reaction.subcycle.fixed"
-      ]
-    }
+    "skipped": {}
   }
 }

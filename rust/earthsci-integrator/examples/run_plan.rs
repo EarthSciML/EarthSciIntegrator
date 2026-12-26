@@ -15,9 +15,14 @@
 //! alone; a batch of fewer than `--min-lockstep-lanes <n>` groups, default
 //! 8, runs its groups alone), `--lockstep-nodes` also runs in lock-step
 //! batches the groups of grouped subcycles whose children are made of
-//! sequences, leaves, maps and solves (D252), and `--pooled-lanes` runs the
+//! sequences, leaves, maps and solves (D252), `--node-rounds direct` runs
+//! those groups by the direct driver, every node once for all groups before
+//! the next (D318; `masked` keeps the groups that have ended in the calls,
+//! `rerun` is `--lockstep-nodes`), and `--pooled-lanes` runs the
 //! groups of other grouped subcycles as lanes of pooled batches (D231);
-//! none changes a result.
+//! none changes a result. `--call-sizes <n>,<n>,...` gives the sizes, in
+//! lanes, of the calls that serve such lanes together (default
+//! 1,2,4,8,16,32,64,128), which changes no result either.
 //! `--threads <n>` runs a `dt_scope` leaf's units,
 //! a grouped subcycle's groups and a top-level pointwise solve's cells on
 //! `n` threads (D99, D208, D217), which changes no result.
@@ -84,7 +89,7 @@ use earthsci_integrator::lifted::{
     is_lifted, load_lifted_plan_with_array_inputs, LiftedRun, LiftedSpec, StepCells, StepInputs,
 };
 use earthsci_integrator::planned::{load_plan_with, load_plan_with_array_inputs, LoadedPlan};
-use earthsci_integrator::schedule::RunSpec;
+use earthsci_integrator::schedule::{NodeRounds, RunSpec};
 use earthsci_integrator::serve::Server;
 use earthsci_integrator::tape::TapeRecord;
 use std::io::{BufRead, Write};
@@ -92,7 +97,7 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 fn main() {
-    let usage = "usage: run_plan [--model <path>] [--cache-dir <dir>] [--url <source>=<template>]... [--json <file>] [--history] [--threads <n>] [--compiler native|xla] [--passes <name>=on|off,...] [--pass-summary] [--lanes <n>] [--pooled-lanes] [--lockstep-nodes] [--min-lockstep-lanes <n>] [--chunk <n>] [--cells-json <file>] [--serve [--array-parameters <name>,...]] <plan dir> <variable>...";
+    let usage = "usage: run_plan [--model <path>] [--cache-dir <dir>] [--url <source>=<template>]... [--json <file>] [--history] [--threads <n>] [--compiler native|xla] [--passes <name>=on|off,...] [--pass-summary] [--lanes <n>] [--pooled-lanes] [--lockstep-nodes] [--node-rounds off|rerun|direct|masked] [--min-lockstep-lanes <n>] [--call-sizes <n>,...] [--chunk <n>] [--cells-json <file>] [--serve [--array-parameters <name>,...]] <plan dir> <variable>...";
     let mut json_out: Option<PathBuf> = None;
     let mut data = DataOptions::default();
     let mut history = false;
@@ -101,7 +106,7 @@ fn main() {
     let mut chunk = 1;
     let mut cells_json: Option<PathBuf> = None;
     let mut pooled = false;
-    let mut nodes = false;
+    let mut nodes = NodeRounds::Off;
     let mut min_lockstep: Option<usize> = None;
     let mut serve = false;
     let mut array_parameters: Vec<String> = Vec::new();
@@ -135,9 +140,25 @@ fn main() {
             "--chunk" => chunk = args.next().and_then(|n| n.parse().ok()).expect(usage),
             "--cells-json" => cells_json = Some(PathBuf::from(args.next().expect(usage))),
             "--pooled-lanes" => pooled = true,
-            "--lockstep-nodes" => nodes = true,
+            "--lockstep-nodes" => nodes = NodeRounds::Rerun,
+            "--node-rounds" => {
+                nodes = match args.next().expect(usage).as_str() {
+                    "off" => NodeRounds::Off,
+                    "rerun" => NodeRounds::Rerun,
+                    "direct" => NodeRounds::Direct,
+                    "masked" => NodeRounds::DirectMasked,
+                    n => panic!("--node-rounds {n}: off, rerun, direct or masked"),
+                }
+            }
             "--min-lockstep-lanes" => {
                 min_lockstep = Some(args.next().and_then(|n| n.parse().ok()).expect(usage))
+            }
+            "--call-sizes" => {
+                let sizes: Option<Vec<usize>> = args
+                    .next()
+                    .and_then(|t| t.split(',').map(|n| n.parse().ok()).collect());
+                data.call_sizes = earthsci_integrator::lanes::CallSizes::new(&sizes.expect(usage))
+                    .unwrap_or_else(|e| panic!("{e}"));
             }
             "--cache-dir" => data.cache_dir = Some(PathBuf::from(args.next().expect(usage))),
             "--url" => {
@@ -177,7 +198,7 @@ fn main() {
             spec.set_lanes(n);
         }
         spec.set_pooled_lanes(pooled);
-        spec.set_lockstep_nodes(nodes);
+        spec.set_node_rounds(nodes);
         if let Some(n) = min_lockstep {
             spec.set_min_lockstep_lanes(n);
         }
@@ -472,7 +493,7 @@ fn serve_runs(
     lp: LoadedPlan<f64>,
     threads: usize,
     lanes: Option<usize>,
-    (pooled, nodes): (bool, bool),
+    (pooled, nodes): (bool, NodeRounds),
     min_lockstep: Option<usize>,
     input: impl BufRead,
     (mut output, mut diagnostics): (impl Write, impl Write),
@@ -484,7 +505,7 @@ fn serve_runs(
         spec.set_lanes(n);
     }
     spec.set_pooled_lanes(pooled);
-    spec.set_lockstep_nodes(nodes);
+    spec.set_node_rounds(nodes);
     if let Some(n) = min_lockstep {
         spec.set_min_lockstep_lanes(n);
     }
@@ -617,7 +638,7 @@ mod tests {
             lp,
             1,
             None,
-            (false, false),
+            (false, NodeRounds::Off),
             None,
             input.as_bytes(),
             (&mut reply, std::io::sink()),
@@ -647,7 +668,7 @@ mod tests {
             lp,
             1,
             None,
-            (false, false),
+            (false, NodeRounds::Off),
             None,
             input.as_bytes(),
             (&mut reply, std::io::sink()),
@@ -692,7 +713,7 @@ mod tests {
             lp,
             1,
             None,
-            (false, false),
+            (false, NodeRounds::Off),
             None,
             input.to_string().as_bytes(),
             (&mut reply, std::io::sink()),
@@ -714,7 +735,7 @@ mod tests {
             lp,
             1,
             None,
-            (false, false),
+            (false, NodeRounds::Off),
             None,
             &b"{}\n"[..],
             (&mut reply, &mut diagnostics),

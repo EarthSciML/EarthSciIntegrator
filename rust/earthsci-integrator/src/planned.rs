@@ -134,64 +134,45 @@ enum PlanFiles<'a> {
 
 /// Which array parameters a plan's documents read from run-time slots
 /// (EarthSciAST's `runtime_array_parameters`, D218, D265); the others are
-/// baked into the programs.
+/// baked into the programs. An array is in a slot only when something known
+/// at load can change it (D309): the host, which names it, or the integrator
+/// itself (increment parameters, gradient fields and, added for the document
+/// that holds them, held arrays).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) enum ArraySlots {
-    /// None: every array parameter is baked.
-    #[default]
-    None,
-    /// Every shaped parameter with a value and no `update`.
-    All,
-    /// The named ones: those the host sets between runs, and those the
-    /// integrator binds itself (increment parameters, held arrays, and
-    /// gradient fields matched by the patterns).
-    Named(BTreeSet<String>, Vec<String>),
+pub(crate) struct ArraySlots {
+    names: BTreeSet<String>,
+    /// Patterns of gradient fields.
+    fields: Vec<String>,
 }
 
-/// [`ArraySlots::None`], for a plan whose documents bake every array
-/// parameter.
-static NO_ARRAY_SLOTS: ArraySlots = ArraySlots::None;
-
-/// Slots for the arrays the integrator binds itself and for no other: the
-/// rest are baked, where [`ArraySlots::None`] keeps every array in a slot
-/// once the integrator binds one.
-static NO_HOST_SLOTS: ArraySlots = ArraySlots::Named(BTreeSet::new(), Vec::new());
+/// No array named, by the host or by the integrator.
+static NO_ARRAY_SLOTS: ArraySlots = ArraySlots {
+    names: BTreeSet::new(),
+    fields: Vec::new(),
+};
 
 impl ArraySlots {
     /// These slots plus the integrator's own names and field patterns.
-    /// With internal bindings, the loaders without
-    /// an array names argument keep all arrays in slots.
     fn with(&self, extra: &BTreeSet<String>, fields: &[String]) -> ArraySlots {
-        match self {
-            _ if extra.is_empty() && fields.is_empty() => self.clone(),
-            ArraySlots::None | ArraySlots::All => ArraySlots::All,
-            ArraySlots::Named(names, patterns) => ArraySlots::Named(
-                names.union(extra).cloned().collect(),
-                patterns.iter().chain(fields).cloned().collect(),
-            ),
+        ArraySlots {
+            names: self.names.union(extra).cloned().collect(),
+            fields: self.fields.iter().chain(fields).cloned().collect(),
         }
     }
 
     /// EarthSciAST's option for a document whose shaped parameters with a
     /// value and no `update` are `declared`: the named ones it declares.
     fn for_declared(&self, declared: &BTreeSet<String>) -> RuntimeArrayParameters {
-        match self {
-            ArraySlots::None => RuntimeArrayParameters::None,
-            ArraySlots::All => RuntimeArrayParameters::All,
-            ArraySlots::Named(names, fields) => {
-                let mut selected: BTreeSet<_> = names.intersection(declared).cloned().collect();
-                if !fields.is_empty() {
-                    selected.extend(
-                        declared
-                            .iter()
-                            .filter(|name| {
-                                fields.iter().any(|pat| crate::schedule::glob(pat, name))
-                            })
-                            .cloned(),
-                    );
-                }
-                RuntimeArrayParameters::Named(selected)
-            }
+        let field = |name: &&String| {
+            let mut fields = self.fields.iter();
+            fields.any(|pat| crate::schedule::glob(pat, name))
+        };
+        let mut selected: BTreeSet<_> = self.names.intersection(declared).cloned().collect();
+        selected.extend(declared.iter().filter(field).cloned());
+        if selected.is_empty() {
+            RuntimeArrayParameters::None
+        } else {
+            RuntimeArrayParameters::Named(selected)
         }
     }
 }
@@ -308,8 +289,7 @@ impl<'a> PlanFiles<'a> {
     }
 }
 
-/// A plan's derived documents (§8.1). EarthSciAST owns the parse when it is
-/// the only reader of a file. A parse shared among the program builder and
+/// A plan's derived documents (§8.1). A parse shared among the program builder and
 /// other readers (its index sets, switching surfaces or algebraic bounds
 /// and blocks) is kept only while a reader still needs it ([`Self::doc`],
 /// [`Self::forget`]).
@@ -339,22 +319,16 @@ impl<'a> PlanDocs<'a> {
     }
 
     /// EarthSciAST's `runtime_array_parameters` for the document `doc`,
-    /// recording what it declares under named slots.
+    /// recording what it declares.
     fn slots_for(&self, doc: &Value) -> RuntimeArrayParameters {
-        match self.src.slots() {
-            ArraySlots::Named(..) => self.slots_for_declared(declared_array_parameters(doc)),
-            slots => slots.for_declared(&BTreeSet::new()),
-        }
+        self.slots_for_declared(declared_array_parameters(doc))
     }
 
     /// [`Self::slots_for`] of a document's text.
     fn slots_for_text(&self, rel: &str, text: &str) -> Result<RuntimeArrayParameters, String> {
-        match self.src.slots() {
-            ArraySlots::Named(..) => Ok(self.slots_for_declared(
-                declared_array_parameters_of_text(text).map_err(|e| format!("{rel}: {e}"))?,
-            )),
-            slots => Ok(slots.for_declared(&BTreeSet::new())),
-        }
+        let declared =
+            declared_array_parameters_of_text(text).map_err(|e| format!("{rel}: {e}"))?;
+        Ok(self.slots_for_declared(declared))
     }
 
     fn slots_for_declared(&self, declared: BTreeSet<String>) -> RuntimeArrayParameters {
@@ -397,35 +371,18 @@ impl<'a> PlanDocs<'a> {
         Ok(Arc::new(doc))
     }
 
-    /// [`build_input`] of the derived document at `rel`, using a kept parse
-    /// if one exists. A file without other readers can be parsed directly by
-    /// EarthSciAST, which can consume its parse without copying the tree.
+    /// Reuse a kept parse or read once for both slot selection and compilation.
     fn build_program(
         &self,
         rel: &str,
         tspan: (f64, f64),
     ) -> Result<(earthsci_ast::EsmProblem, RhsProgram), String> {
         let kept = self.parsed.borrow().get(rel).cloned();
-        match (kept, self.src) {
-            (Some(doc), _) => self.build_json(&doc, rel, tspan),
-            (None, PlanFiles::Dir(dir, slots)) => {
-                // Under named slots the names a document declares are read
-                // from its declarations alone; EarthSciAST parses it.
-                let arrays = match slots {
-                    ArraySlots::Named(..) => self.slots_for_text(rel, &self.src.read(rel)?)?,
-                    slots => slots.for_declared(&BTreeSet::new()),
-                };
-                build_input(
-                    rel,
-                    ProblemInput::Path(&dir.join(rel)),
-                    tspan,
-                    arrays,
-                    None,
-                    &self.builds,
-                )
-            }
-            (None, PlanFiles::Memory(..)) => self.build_json(&*self.parse(rel)?, rel, tspan),
-        }
+        let doc = match kept {
+            Some(doc) => doc,
+            None => self.parse(rel)?,
+        };
+        self.build_json(&doc, rel, tspan)
     }
 
     /// A split Jacobian's program, and whether its shaped held states are
@@ -471,20 +428,13 @@ impl<'a> PlanDocs<'a> {
             let (_, prog) = self.build_json(&doc, rel, tspan)?;
             return Ok((prog, false, Vec::new()));
         }
-        // The held arrays are slots, beside what the plan's array slots
-        // name; a plan without named slots keeps every array parameter in
-        // one, as before (D265).
-        let arrays = match self.src.slots() {
-            slots @ ArraySlots::Named(..) => {
-                let declared = declared_array_parameters(&doc);
-                let r = slots
-                    .with(&held.iter().cloned().collect(), &[])
-                    .for_declared(&declared);
-                self.declared.borrow_mut().extend(declared);
-                r
-            }
-            _ => RuntimeArrayParameters::All,
-        };
+        // The held arrays are slots, beside what the plan's array slots name.
+        let declared = declared_array_parameters(&doc);
+        let slots = self.src.slots();
+        let arrays = slots
+            .with(&held.iter().cloned().collect(), &[])
+            .for_declared(&declared);
+        self.declared.borrow_mut().extend(declared);
         if let Ok((_, prog)) = build_input(
             rel,
             ProblemInput::Json(&doc),
@@ -2200,6 +2150,9 @@ impl ArrayInputs {
     }
 }
 
+#[path = "planned_wide.rs"]
+pub(crate) mod wide;
+
 /// A derived document's right-hand side (§8.1) and, for each of its
 /// parameters, where its value comes from.
 pub(crate) struct Document {
@@ -3025,11 +2978,7 @@ impl Document {
             .lanes
             .get_or_init(|| {
                 crate::profile::document(&self.label, crate::profile::At::LaneBuild, 0, || {
-                    crate::lanes::CellLanes::new(
-                        self,
-                        &sc.sets,
-                        *crate::lanes::GROUP_LANE_LADDER.last().expect("a capacity"),
-                    )
+                    crate::lanes::CellLanes::new(self, &sc.sets)
                 })
             })
             .clone()?;
@@ -3249,7 +3198,7 @@ impl Document {
             *scratch.lock().unwrap_or_else(|e| e.into_inner()) = u;
             return out;
         };
-        let inner = || {
+        let inner = |g| {
             let pv = |i: usize| match self.p_index[i] {
                 ParamSource::P(k) => p[k],
                 ParamSource::Fixed(x) => x,
@@ -3262,11 +3211,54 @@ impl Document {
             let extra = self.handed.extra(&[], &keep);
             self.eval_scoped(&sc, &cells, &read, pv, t, &fs, &extra, &keep, g)
         };
+        // A lane of the direct driver: its values are from a shared call. One
+        // that failed there is evaluated alone for its error; a value where
+        // the call had none is an error of its own, never the result.
+        match wide::served(self) {
+            None => {}
+            Some(wide::Served::Values(results, k, lane)) => {
+                // The evaluation the group makes alone has the same bits.
+                if cfg!(debug_assertions) {
+                    let pv = |i: usize| match self.p_index[i] {
+                        ParamSource::P(k) => p[k],
+                        ParamSource::Fixed(x) => x,
+                    };
+                    let mut keep = Vec::new();
+                    self.handed.values(true, &mut keep)?;
+                    let fs = (self.array_inputs).forcing_set(&self.prog, self.timeline.at(t), p)?;
+                    let extra = self.handed.extra(&[], &keep);
+                    let same = |du: &[f64]| results[k].matches(lane, &cells, du);
+                    let same =
+                        self.eval_scoped(&sc, &cells, &read, pv, t, &fs, &extra, &keep, same)?;
+                    assert!(
+                        same,
+                        "{} at {cells:?}: not the bits of the group alone",
+                        self.label
+                    );
+                }
+                let popped = sc.pool.lock().expect("cell pool").pop();
+                let mut s = popped.unwrap_or_else(|| self.prog.cell_scratch(&sc.cp));
+                if let Some(left) = unspecified() {
+                    s.fill_result(left);
+                }
+                let out = g(s.result_from(|du| results[k].scatter(lane, &cells, du)));
+                sc.pool.lock().expect("cell pool").push(s);
+                return Ok(out);
+            }
+            Some(wide::Served::Failed(e)) => {
+                let r = inner(g);
+                match &r {
+                    Ok(_) => wide::broken(&self.label, &cells, &e),
+                    Err(_) => wide::repeated(),
+                }
+                return r;
+            }
+        }
         if !crate::profile::enabled() || crate::lanes::round_collecting() {
-            return inner();
+            return inner(g);
         }
         let served = cells.len() / sc.sets.len().max(1);
-        crate::profile::document(&self.label, crate::profile::At::Cells, served, inner)
+        crate::profile::document(&self.label, crate::profile::At::Cells, served, || inner(g))
     }
 
     fn eval_with_scope_inner<T: Scalar, R>(
@@ -5532,7 +5524,6 @@ pub struct InitialStates {
     /// The document's text, for a plan held in memory; `None` reads `path`.
     text: Option<Arc<[u8]>>,
     tspan: (f64, f64),
-    arrays: bool,
     dofs: Arc<Dofs>,
     /// Why it is refused: an `ic` equation reads data (§8.4.5).
     refused: Option<String>,
@@ -5605,11 +5596,7 @@ impl InitialStates {
             "initial state",
             ProblemInput::Json(&doc),
             self.tspan,
-            if self.arrays {
-                RuntimeArrayParameters::All
-            } else {
-                RuntimeArrayParameters::None
-            },
+            RuntimeArrayParameters::None,
             base,
             &self.builds,
         )
@@ -5817,7 +5804,10 @@ pub fn load_plan<T: Scalar>(dir: &Path) -> Result<LoadedPlan<T>, Error> {
 }
 
 /// [`load_plan`], fetching the data of a plan with `forcing` as `data`
-/// says (operator-interface.md §8.4).
+/// says (operator-interface.md §8.4). The documents have every array
+/// parameter baked in at its value but those the integrator binds itself
+/// (increment parameters, gradient fields, held arrays), and setting one is
+/// refused (D309): see [`load_plan_with_array_inputs`].
 pub fn load_plan_with<T: Scalar>(dir: &Path, data: &DataOptions) -> Result<LoadedPlan<T>, Error> {
     load_plan_from(PlanFiles::Dir(dir, &NO_ARRAY_SLOTS), data, None)
 }
@@ -5844,10 +5834,10 @@ pub fn load_plan_with_array_inputs<T: Scalar, S: AsRef<str>>(
 
 /// The array slots of the host's `names` (D265).
 fn named_slots<S: AsRef<str>>(names: impl IntoIterator<Item = S>) -> ArraySlots {
-    ArraySlots::Named(
-        names.into_iter().map(|n| n.as_ref().to_string()).collect(),
-        Vec::new(),
-    )
+    ArraySlots {
+        names: names.into_iter().map(|n| n.as_ref().to_string()).collect(),
+        fields: Vec::new(),
+    }
 }
 
 /// Marks the names a solve method's `scale` gives anywhere in `node` as
@@ -5991,8 +5981,8 @@ pub(crate) enum LiftedFiles<'a> {
 impl<'a> LiftedFiles<'a> {
     fn files(self) -> PlanFiles<'a> {
         match self {
-            Self::Dir(dir) => PlanFiles::Dir(dir, &NO_HOST_SLOTS),
-            Self::Memory(files) => PlanFiles::Memory(files, &NO_HOST_SLOTS),
+            Self::Dir(dir) => PlanFiles::Dir(dir, &NO_ARRAY_SLOTS),
+            Self::Memory(files) => PlanFiles::Memory(files, &NO_ARRAY_SLOTS),
         }
     }
 
@@ -6780,12 +6770,11 @@ fn load_plan_impl<T: Scalar>(
         }
     }
     fields.check(&field_values, &forcing).map_err(cfg)?;
-    if let ArraySlots::Named(names, _) = host_slots {
-        if let Some(name) = names.iter().find(|name| field_values.contains_key(*name)) {
-            return Err(cfg(format!(
-                "field {name} is held in p: update its parameter range in p instead of using set_array_parameter"
-            )));
-        }
+    let mut host_names = host_slots.names.iter();
+    if let Some(name) = host_names.find(|name| field_values.contains_key(*name)) {
+        return Err(cfg(format!(
+            "field {name} is held in p: update its parameter range in p instead of using set_array_parameter"
+        )));
     }
     let parameter_fields = field_values.keys().cloned().collect();
     for (x, values) in field_values {
@@ -6800,7 +6789,7 @@ fn load_plan_impl<T: Scalar>(
     // and, when an `ic` equation reads data, the initial state at t0.
     let mut ic_reads_data = false;
     let timeline = if forcing.is_empty() {
-        Arc::new(ForcingTimeline::empty(tspan.0))
+        Arc::new(ForcingTimeline::empty(tspan.0).with_call_sizes(data.call_sizes.clone()))
     } else {
         let PlanFiles::Dir(dir, _) = src else {
             return Err(cfg(
@@ -6875,7 +6864,7 @@ fn load_plan_impl<T: Scalar>(
             m.u0 = initial_state(&prob, &m.dofs)
                 .map_err(|e| cfg(format!("the initial state with data: {e}")))?;
         }
-        Arc::new(timeline)
+        Arc::new(timeline.with_call_sizes(data.call_sizes.clone()))
     };
     timeline.register_parameter_fields(parameter_fields);
     // What loading evaluates whole, a grouped subcycle may evaluate at cells
@@ -6972,7 +6961,6 @@ fn load_plan_impl<T: Scalar>(
         path,
         text,
         tspan,
-        arrays: *src.slots() == ArraySlots::All,
         dofs: Arc::new(m.dofs.clone()),
         refused: ic_reads_data.then(|| {
             "the initial state with other defaults where an ic equation reads data".to_string()
@@ -7907,15 +7895,11 @@ fn load_plan_impl<T: Scalar>(
     }
     let mut run_config = RunConfig::from_value(&rc)?;
     run_config.compiler = files.builds.compiler;
-    // D265: every array parameter the host named is one a document declares,
-    // and a run may set only those, even when internal bindings need slots.
-    if let ArraySlots::Named(names, _) = host_slots {
-        let declared = files.declared.borrow();
-        let missing: Vec<&str> = names
-            .iter()
-            .filter(|n| !declared.contains(*n))
-            .map(String::as_str)
-            .collect();
+    // D265, D309: every array parameter the host named is one a document
+    // declares, and a run may set only those.
+    {
+        let (names, declared) = (&host_slots.names, files.declared.borrow());
+        let missing: Vec<&str> = names.difference(&declared).map(String::as_str).collect();
         if !missing.is_empty() {
             return Err(cfg(format!(
                 "the array parameters {} are named as set at run time, and no document of the plan declares one as a shaped parameter with a value and no `update`",
@@ -8095,6 +8079,8 @@ pub(crate) struct PlannedFrozen {
     cell_elements: Mutex<Vec<(Vec<String>, Arc<CellElements>)>>,
     /// The inverse, by element, found at the first located trial.
     element_cells: Mutex<Vec<(Vec<String>, ElementCells)>>,
+    /// Where the groups' columns take their inputs, for the direct driver.
+    wide: wide::WideInputs,
 }
 
 /// Per cell (its indices on some cell sets), each frozen observed's
@@ -8425,6 +8411,7 @@ impl PlannedFrozen {
             scratch: Mutex::new(Vec::new()),
             cell_elements: Mutex::new(Vec::new()),
             element_cells: Mutex::new(Vec::new()),
+            wide: Default::default(),
         })
     }
 
@@ -8712,6 +8699,60 @@ struct DocCells {
 }
 
 impl DocCells {
+    /// The document's lane programs over the cell sets (D252), built on
+    /// first use, when every cell of `cells` lies in their range.
+    fn lane_programs(&self, cells: &[i32]) -> Option<Arc<crate::lanes::CellLanes>> {
+        let at = crate::profile::At::LaneBuild;
+        let build = || crate::lanes::CellLanes::new(&self.doc, &self.sets);
+        self.lanes
+            .get_or_init(|| crate::profile::document(&self.doc.label, at, 0, build))
+            .clone()
+            .filter(|l| cells.chunks_exact(self.sets.len()).all(|c| l.holds(c)))
+    }
+
+    /// What [`eval`](Self::eval) evaluates at each of `cells`, as a lane of
+    /// `lanes`.
+    fn requests(
+        &self,
+        lanes: &Arc<crate::lanes::CellLanes>,
+        read: impl Fn(usize) -> f64,
+        p: &[f64],
+        t: f64,
+        cells: &[i32],
+    ) -> Result<Vec<crate::lanes::Request>, String> {
+        let d = &self.doc;
+        let pv = |i: usize| match d.p_index[i] {
+            ParamSource::P(k) => p[k],
+            ParamSource::Fixed(x) => x,
+        };
+        let fs = d.array_inputs.forcing_set(&d.prog, d.timeline.at(t), p)?;
+        let mut keep = Vec::new();
+        d.handed.values(true, &mut keep)?;
+        let extra = d.handed.extra(&[], &keep);
+        let popped = self.pool.lock().expect("cell pool").pop();
+        let mut s = popped.unwrap_or_else(|| d.prog.cell_scratch(&self.cp));
+        d.handed.fill_cells(&keep, &mut s);
+        let mut out = Vec::new();
+        let r = d.prog.eval_cells_by(
+            &mut s,
+            read,
+            pv,
+            &extra,
+            cells,
+            |u, p, _| {
+                out.extend(
+                    cells
+                        .chunks_exact(self.sets.len())
+                        .map(|c| lanes.request(u, p, t, &fs, c)),
+                );
+                Ok(())
+            },
+            |_| (),
+        );
+        self.pool.lock().expect("cell pool").push(s);
+        r.map(|()| out)
+    }
+
     /// Evaluates at `cells` (`[D, n]`, 1-based), taking canonical state
     /// values from `read`. The program-layout result passed to `g` has
     /// unspecified values on other cells.
@@ -8745,28 +8786,7 @@ impl DocCells {
                     if stopped {
                         return Err(crate::lanes::STOPPED.to_string());
                     }
-                    let lanes = self
-                        .lanes
-                        .get_or_init(|| {
-                            crate::profile::document(
-                                &d.label,
-                                crate::profile::At::LaneBuild,
-                                0,
-                                || {
-                                    crate::lanes::CellLanes::new(
-                                        d,
-                                        &self.sets,
-                                        *crate::lanes::GROUP_LANE_LADDER
-                                            .last()
-                                            .expect("a capacity"),
-                                    )
-                                },
-                            )
-                        })
-                        .clone();
-                    if let Some(lanes) =
-                        lanes.filter(|l| cells.chunks_exact(self.sets.len()).all(|c| l.holds(c)))
-                    {
+                    if let Some(lanes) = self.lane_programs(cells) {
                         return node_eval_cells(
                             &d.prog,
                             &self.pool,
@@ -8818,6 +8838,11 @@ struct PlannedRelaxCells {
     frozen_at: Vec<Vec<(usize, usize, usize)>>,
     /// The frozen-to-model DOF map, shared with the other groups (D255).
     fromf: Arc<[usize]>,
+    /// The unknowns' DOFs, and where each cell's column of the combined
+    /// document's lane programs holds what the solve sets and reads, found
+    /// on first use; `None` inside when a column lacks some of it.
+    dofs: Vec<usize>,
+    columns: std::sync::OnceLock<Option<Arc<Vec<crate::algebraic::ColumnSlots>>>>,
 }
 
 impl Document {
@@ -9024,6 +9049,8 @@ impl PlannedRelaxCells {
             unknowns_at,
             frozen_at,
             fromf: Arc::clone(&fz.fromf),
+            dofs: dofs.to_vec(),
+            columns: std::sync::OnceLock::new(),
         }))
     }
 
@@ -9091,6 +9118,34 @@ impl crate::algebraic::RelaxCells for PlannedRelaxCells {
         self.combined.is_some()
     }
 
+    fn columns(
+        &self,
+        x: &[f64],
+        p: &[f64],
+        t: f64,
+    ) -> Result<Option<crate::algebraic::RelaxColumns>, String> {
+        let Some((doc, offsets)) = &self.combined else {
+            return Ok(None);
+        };
+        // The combined document also serves a snapped iterate, where the solve
+        // alone evaluates the frozen observeds' own document when it has one.
+        let Some(lanes) = doc.lane_programs(&self.cells) else {
+            return Ok(None);
+        };
+        let slots = self
+            .columns
+            .get_or_init(|| self.column_slots(doc, &lanes, offsets).map(Arc::new));
+        let Some(slots) = slots else {
+            return Ok(None);
+        };
+        let read = |j| read_frozen_state(&self.fromf, j, |i| x[i]);
+        Ok(Some(crate::algebraic::RelaxColumns {
+            requests: doc.requests(&lanes, read, p, t, &self.cells)?,
+            lanes,
+            slots: Arc::clone(slots),
+        }))
+    }
+
     fn both(
         &self,
         x: &[f64],
@@ -9123,6 +9178,42 @@ impl crate::algebraic::RelaxCells for PlannedRelaxCells {
 }
 
 impl PlannedRelaxCells {
+    /// Per cell, where its column holds what the solve sets and reads.
+    fn column_slots(
+        &self,
+        doc: &DocCells,
+        lanes: &crate::lanes::CellLanes,
+        offsets: &[usize],
+    ) -> Option<Vec<crate::algebraic::ColumnSlots>> {
+        let unknown: HashMap<usize, usize> =
+            self.dofs.iter().enumerate().map(|(i, &d)| (d, i)).collect();
+        // The program's state slots an unknown is read from.
+        let mut read_at: Vec<Vec<usize>> = vec![Vec::new(); self.dofs.len()];
+        for (j, slot) in doc.doc.prog.read_slots() {
+            if let Some(&i) = self.fromf.get(j).and_then(|d| unknown.get(d)) {
+                read_at[i].push(slot);
+            }
+        }
+        self.cells
+            .chunks_exact(self.d)
+            .enumerate()
+            .map(|(c, cell)| {
+                let (inputs, outputs) = lanes.positions(cell);
+                let mut s = crate::algebraic::ColumnSlots::default();
+                for &i in &self.unknowns_at[c] {
+                    for slot in &read_at[i] {
+                        s.unknowns.push((*inputs.get(slot)?, i));
+                    }
+                    s.residual.push((i, *outputs.get(&offsets[i])?));
+                }
+                for &(m, e, off) in &self.frozen_at[c] {
+                    s.frozen.push((m, e, *outputs.get(&off)?));
+                }
+                Some(s)
+            })
+            .collect()
+    }
+
     fn residual_by(
         &self,
         x: &dyn Fn(usize) -> f64,
@@ -9183,6 +9274,10 @@ impl PlannedRelaxCells {
 }
 
 impl crate::algebraic::FrozenEval for PlannedFrozen {
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
+    }
+
     fn document_threads(&self) -> Option<&DocumentThreads> {
         Some(self.resid.timeline.document_threads())
     }
@@ -10532,8 +10627,40 @@ mod tests {
         assert_eq!((active[0][0].0, active[0][0].1.to_bits()), (1, expected));
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn uncached_program_reads_its_file_once() {
+        use std::io::Write;
+        use std::os::fd::AsRawFd;
+
+        // Reopening this file after reading the document yields EOF.
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        let doc = json!({
+            "esm": "2.4.0", "metadata": {"name": "single-read"},
+            "index_sets": {"cell": {"kind": "interval", "size": 2}},
+            "models": {"M": {
+                "variables": {
+                    "x": {"type": "unknown", "shape": ["cell"], "default": 0.0},
+                    "a": {"type": "parameter", "shape": ["cell"], "default": [1, 2]}
+                },
+                "equations": [{"lhs": {"op": "D", "args": ["M.x"], "wrt": "t"}, "rhs": "M.a"}]
+            }}
+        });
+        writer.write_all(doc.to_string().as_bytes()).unwrap();
+        drop(writer);
+        let files = PlanDocs::new(
+            PlanFiles::Dir(Path::new("/proc/self/fd"), &NO_ARRAY_SLOTS),
+            test_builds(),
+            BTreeSet::new(),
+        );
+        files
+            .build_program(&reader.as_raw_fd().to_string(), (0.0, 1.0))
+            .unwrap();
+        assert!(files.declared.borrow().contains("M.a"));
+    }
+
     /// D265: the array parameters a document declares, read from its value
-    /// or from its text, and the slots of a document under named slots.
+    /// or from its text, and the slots of a document.
     #[test]
     fn named_array_slots_take_what_a_document_declares() {
         let doc = json!({
@@ -10567,18 +10694,26 @@ mod tests {
             named.for_declared(&want),
             RuntimeArrayParameters::named(["M.a", "M.S.c"])
         );
-        // The integrator's own bindings join the host's names; a plan
-        // without names keeps every array parameter in a slot when it binds
-        // one, as before.
+        // The integrator's own bindings join the host's names; without
+        // names they are the only slots (D309).
         let incr: BTreeSet<String> = ["M.b".to_string()].into();
         assert_eq!(
             named.with(&incr, &[]).for_declared(&want),
             RuntimeArrayParameters::named(["M.a", "M.b", "M.S.c"])
         );
-        assert_eq!(ArraySlots::None.with(&incr, &[]), ArraySlots::All);
         assert_eq!(
-            ArraySlots::None.with(&BTreeSet::new(), &[]),
-            ArraySlots::None
+            NO_ARRAY_SLOTS.with(&incr, &[]).for_declared(&want),
+            RuntimeArrayParameters::named(["M.b"])
+        );
+        assert_eq!(
+            NO_ARRAY_SLOTS
+                .with(&BTreeSet::new(), &["M.S.*".to_string()])
+                .for_declared(&want),
+            RuntimeArrayParameters::named(["M.S.c"])
+        );
+        assert_eq!(
+            NO_ARRAY_SLOTS.for_declared(&want),
+            RuntimeArrayParameters::None
         );
     }
 
@@ -11904,7 +12039,7 @@ mod tests {
         });
         let files = BTreeMap::from([("jac.esm".into(), serde_json::to_vec(&doc).unwrap())]);
         let files = PlanDocs::new(
-            PlanFiles::Memory(&files, &ArraySlots::All),
+            PlanFiles::Memory(&files, &NO_ARRAY_SLOTS),
             test_builds(),
             BTreeSet::new(),
         );
@@ -11949,7 +12084,7 @@ mod tests {
         let files = BTreeMap::from([("jac.esm".into(), serde_json::to_vec(&doc).unwrap())]);
         let builds = test_builds();
         let files = PlanDocs::new(
-            PlanFiles::Memory(&files, &ArraySlots::All),
+            PlanFiles::Memory(&files, &NO_ARRAY_SLOTS),
             builds.clone(),
             BTreeSet::new(),
         );
@@ -12010,7 +12145,7 @@ mod tests {
         });
         let files = BTreeMap::from([("jac.esm".into(), serde_json::to_vec(&doc).unwrap())]);
         let files = PlanDocs::new(
-            PlanFiles::Memory(&files, &ArraySlots::All),
+            PlanFiles::Memory(&files, &NO_ARRAY_SLOTS),
             test_builds(),
             BTreeSet::new(),
         );
@@ -12106,8 +12241,9 @@ mod tests {
                 ]}}
         });
         let files = BTreeMap::from([("jac.esm".into(), serde_json::to_vec(&doc).unwrap())]);
+        let slots = named_slots(["M.scale"]);
         let files = PlanDocs::new(
-            PlanFiles::Memory(&files, &ArraySlots::All),
+            PlanFiles::Memory(&files, &slots),
             test_builds(),
             BTreeSet::new(),
         );
