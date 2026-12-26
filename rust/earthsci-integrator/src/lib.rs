@@ -89,3 +89,7 @@ impl std::fmt::Display for Error {
 }
 
 impl std::error::Error for Error {}
+
+/// What every refusal of another precision says of the runtime
+/// (spec/plan.md §7.5, D307).
+pub(crate) const F64_ONLY: &str = "plans are executed in f64 only in this stage";
