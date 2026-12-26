@@ -112,20 +112,15 @@ pub fn changeable_parameters(
     out
 }
 
-/// The parameter observeds (§6.12): the observeds of the flattened model
-/// whose definitions read, directly or through other observeds'
-/// definitions, only parameters that are neither data-fed nor changeable
-/// (no state, no `t`), and that no `ic` equation reads, directly or through
-/// observeds' definitions. Every definition of an observed counts (an
-/// elementwise one's left-hand side too), and so does every string it
-/// reads that names a state, parameter or observed of the flattened model.
-pub fn parameter_observeds(info: &ModelInfo, changeable: &BTreeSet<String>) -> BTreeSet<String> {
-    let strings = |e: &earthsci_ast::Expr, out: &mut BTreeSet<String>| {
-        let v = serde_json::to_value(e).unwrap_or(Value::Null);
-        for_each_read_string(&v, &mut |s| {
-            out.insert(s.to_string());
-        });
-    };
+pub(crate) fn read_strings(e: &earthsci_ast::Expr, out: &mut BTreeSet<String>) {
+    let v = serde_json::to_value(e).unwrap_or(Value::Null);
+    for_each_read_string(&v, &mut |s| {
+        out.insert(s.to_string());
+    });
+}
+
+/// Reads across all definitions, including indices on the left.
+pub(crate) fn observed_reads(info: &ModelInfo) -> BTreeMap<String, BTreeSet<String>> {
     let mut reads: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for eq in &info.flat.equations {
         if differentiated(&eq.lhs).is_some() {
@@ -135,10 +130,22 @@ pub fn parameter_observeds(info: &ModelInfo, changeable: &BTreeSet<String>) -> B
             continue;
         };
         let r = reads.entry(o.to_string()).or_default();
-        strings(&eq.lhs, r);
-        strings(&eq.rhs, r);
+        read_strings(&eq.lhs, r);
+        read_strings(&eq.rhs, r);
         r.remove(o);
     }
+    reads
+}
+
+/// The parameter observeds (§6.12): the observeds of the flattened model
+/// whose definitions read, directly or through other observeds'
+/// definitions, only parameters that are neither data-fed nor changeable
+/// (no state, no `t`), and that no `ic` equation reads, directly or through
+/// observeds' definitions. Every definition of an observed counts (an
+/// elementwise one's left-hand side too), and so does every string it
+/// reads that names a state, parameter or observed of the flattened model.
+pub fn parameter_observeds(info: &ModelInfo, changeable: &BTreeSet<String>) -> BTreeSet<String> {
+    let reads = observed_reads(info);
     let flat = &info.flat;
     let name = |s: &str| {
         flat.state_variables.contains_key(s)
@@ -177,7 +184,7 @@ pub fn parameter_observeds(info: &ModelInfo, changeable: &BTreeSet<String>) -> B
     let mut ic = BTreeSet::new();
     let mut todo = BTreeSet::new();
     for (_, e) in &flat.field_ics {
-        strings(e, &mut todo);
+        read_strings(e, &mut todo);
     }
     let mut todo: Vec<String> = todo.into_iter().collect();
     while let Some(n) = todo.pop() {

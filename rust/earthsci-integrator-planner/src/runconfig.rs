@@ -12,6 +12,10 @@ use std::sync::OnceLock;
 /// The version of the integrator spec this planner implements.
 pub const SPEC_VERSION: &str = "0.1.0";
 
+/// The version of a run config with `lifts`, and of a plan of a recorded
+/// lift (spec/run-config.md §7.7, spec/plan.md §7.8).
+pub const LIFTS_VERSION: &str = "0.2.0";
+
 /// spec/schemas/run-config.schema.json, embedded from the crate's own copy (a
 /// published crate cannot reach spec/; `tools/sync-package-data.sh` refreshes it).
 const RUN_CONFIG_SCHEMA: &str = include_str!("../data/schemas/run-config.schema.json");
@@ -91,11 +95,11 @@ pub fn from_bytes(path: &Path, bytes: Vec<u8>) -> Result<RunConfig> {
         .get("esm_integrator")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    if version != SPEC_VERSION {
+    if version != SPEC_VERSION && version != LIFTS_VERSION {
         return Err(refuse(
             codes::VERSION_UNSUPPORTED,
             "/esm_integrator",
-            format!("esm_integrator {version} is not {SPEC_VERSION}, the version this planner implements"),
+            format!("esm_integrator {version} is neither {SPEC_VERSION} nor {LIFTS_VERSION}, the versions this planner implements"),
         ));
     }
     Ok(RunConfig {
