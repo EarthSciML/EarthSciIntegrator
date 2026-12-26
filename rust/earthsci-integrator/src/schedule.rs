@@ -5178,7 +5178,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         mark: usize,
     ) -> Result<(f64, f64, Regime), Error> {
         let mut tol = relative_location_tol(a, b, reltol);
-        let fine = fine_location_tol(a, b).min(tol);
+        let (coarse, fine) = (tol, fine_location_tol(a, b).min(tol));
         let mut loc = crate::locate::SwitchLocator::new(
             b - a,
             tol,
@@ -5210,8 +5210,13 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         let h = b - a;
         let mut rhi = None;
         let mut several = l.several(masks, ra, &[rm, &rb]);
+        // The run past the bracket found another switch.
+        let mut close = false;
         loop {
-            while let Some(x) = loc.next() {
+            while let Some(x) = (several || close || loc.hi() - loc.lo() > coarse)
+                .then(|| loc.next())
+                .flatten()
+            {
                 crate::lanes::count(&LOCATE_STATS[2], 1);
                 let rmx;
                 let r = iterate!(x, rmx);
@@ -5224,7 +5229,8 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                     rhi = Some(r);
                 }
             }
-            if loc.hi() - loc.lo() > tol {
+            let width = loc.hi() - loc.lo();
+            if width > if several || close { tol } else { coarse } {
                 return Err(Error::Run(format!(
                     "LocationFailure: the switch of a trial from t = {a} to {b} is bracketed in ({}, {}] after {} iterates, wider than {tol} (spec/methods.md §18.6)",
                     a + loc.lo(),
@@ -5234,9 +5240,9 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
             }
             // Under the old rates a trial can cross a second threshold that
             // the first switch would have kept it from: where several
-            // elements have switched, the bracket is tightened until one
-            // has, or to the fine tolerance.
-            if !several || tol <= fine {
+            // elements have switched, location goes on at the fine
+            // tolerance until the bracket's end holds one.
+            if !several || width <= fine {
                 // D303: at `hi` rounding decides which of the switches of
                 // one quantity have switched. Past it by the margin all
                 // have, and the event trial ends there.
@@ -5247,7 +5253,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 } else {
                     (h, rb.clone())
                 };
-                let done = tol <= fine || !l.several(masks, ra, &[&past]);
+                let done = width <= fine || !l.several(masks, ra, &[&past]);
                 if inside {
                     crate::lanes::count(&LOCATE_STATS[if done { 3 } else { 2 }], 1);
                 }
@@ -5261,10 +5267,9 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 }
                 // Another switch right after the first: only the fine
                 // tolerance tells whether rounding separates them.
-                tol = fine;
-            } else {
-                tol = (0.1 * tol).max(fine);
+                close = true;
             }
+            tol = fine;
             loc.tighten(tol);
         }
     }

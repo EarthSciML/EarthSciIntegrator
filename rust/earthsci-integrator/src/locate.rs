@@ -27,6 +27,8 @@ pub(crate) struct SwitchLocator {
     /// A `φ` of the other side's sign was seen: the monitors do not
     /// predict this switch, and the rest of the iterates are splits.
     misled: bool,
+    /// The next iterate is the location tolerance itself.
+    at_start: bool,
 }
 
 /// A size's `φ` where it is usable: finite, nonzero and of its side's
@@ -70,12 +72,16 @@ impl SwitchLocator {
             before: [None, None],
             widths: vec![h],
             misled: false,
+            at_start: !monitors,
         }
     }
 
-    /// Goes on to a smaller location tolerance.
+    /// Goes on to a smaller location tolerance. While no size is known not
+    /// to switch, the next iterate is that tolerance: a switch at the
+    /// trial's start.
     pub(crate) fn tighten(&mut self, tol: f64) {
         self.tol = tol;
+        self.at_start = self.lo.x == 0.0;
     }
 
     /// The iterates taken so far.
@@ -101,7 +107,7 @@ impl SwitchLocator {
         if hi - lo <= tol || n >= 200 {
             return None;
         }
-        let x = if !self.monitors && n == 0 {
+        let x = if self.at_start {
             // A switch at the trial's start.
             tol
         } else if !self.monitors && n == 1 && lo > 0.0 {
@@ -172,6 +178,7 @@ impl SwitchLocator {
         }
         *end = p;
         self.widths.push(self.hi.x - self.lo.x);
+        self.at_start = false;
     }
 }
 
