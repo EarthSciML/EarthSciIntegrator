@@ -388,6 +388,7 @@ struct SolveMethod
     per_block::Bool                  # step_scope block (D172): each block of the linsolve takes its own line search or pseudo-time step
     relax::Any                       # relax's observeds (D173): part => (unknown => observed); nothing for another method
     accept::Bool                     # on_maxiter accept (D173): an attempt that reaches maxiter keeps its last iterate
+    step_limit::Float64              # ptc.step_limit (D313): the largest share of its box a step may move an unknown; 0 without it
     dt_min::Float64                  # ptc.dt_min (D234): the least pseudo-time step; 0 for no floor
     shift::Union{Nothing, Float64}   # newton.shift (D235): the factor of the residual-tied diagonal shift; nothing without it
     chord::Symbol                    # newton.chord: :off, or how long a formed Jacobian is kept: :solve (D220) or :subcycle (D310)
@@ -488,7 +489,7 @@ function SolveMethod(m::AbstractDict, id)
         Bool(get(get(m, "newton", Dict{String, Any}()), "inexact", false)), _gmres_options(ls),
         get(m, "step_scope", "global") == "block",
         haskey(m, "relax") ? _relax_options(m["relax"]) : nothing,
-        get(m, "on_maxiter", "fail") == "accept", Float64(get(p, "dt_min", 0.0)), _shift(m), _chord(m)
+        get(m, "on_maxiter", "fail") == "accept", Float64(get(p, "step_limit", 0.0)), Float64(get(p, "dt_min", 0.0)), _shift(m), _chord(m)
     )
 end
 
@@ -554,7 +555,7 @@ function recover_method(m::SolveMethod, mm::AbstractDict)
         Symbol(get(mm, "linesearch", "none")), m.tol, m.relchange, m.rctol, m.rcnorm, Int(get(mm, "maxiter", 100)),
         Any[], m.pivot, m.block, m.scale, Bool(get(get(mm, "newton", Dict{String, Any}()), "inexact", false)), m.gmres,
         # A recover step forms its own Jacobian and keeps it for its attempt.
-        m.per_block, nothing, false, Float64(get(p, "dt_min", 0.0)), _shift(mm), _chord(mm) === :off ? :off : :solve
+        m.per_block, nothing, false, Float64(get(p, "step_limit", 0.0)), Float64(get(p, "dt_min", 0.0)), _shift(mm), _chord(mm) === :off ? :off : :solve
     )
 end
 
@@ -874,7 +875,7 @@ fallback shift used in `σ`. Returns `nothing` when a block remains singular.
 Shifted block solves can take a zero step
 on a block with an exactly zero RHS.
 """
-function _linsolve(A::AbstractDict, σ, held, b, B::SolveBlocks, pivot::Bool; skip_zero_rhs = false, fallback = (), on = nothing)
+function _linsolve(A::AbstractDict, σ, held, b, B::SolveBlocks, pivot::Bool; skip_zero_rhs = false, fallback = (), limit = (), on = nothing)
     Ms = _block_matrices(A, σ, held, B, on)
     x = zeros(length(b))
     for (k, P) in enumerate(B.blocks)
@@ -893,7 +894,14 @@ function _linsolve(A::AbstractDict, σ, held, b, B::SolveBlocks, pivot::Bool; sk
             _profile_solve_count(:factorizations)
             F = lu_factor(M, pivot)
         end
-        issuccess_lu(F) || return nothing
+        if !issuccess_lu(F)
+            # A zero step triggers the flow fallback for the whole group.
+            isempty(limit) && return nothing
+            all(isfinite, M) || return nothing
+            length(limit) == 1 && limit[1] > 0 && return fill!(x, 0.0)
+            length(limit) > 1 && limit[k] > 0 && continue
+            return nothing
+        end
         x[P] = lu_solve(F, b[P])
     end
     return x
@@ -1283,6 +1291,57 @@ of the blocks (no Krylov step) and the residual test alone.
 converges_per_block(m::SolveMethod) =
     m.per_block && m.kind in (:newton, :ptc) && !m.inexact && m.gmres === nothing && m.relchange == 0
 
+# The step control of `ptc.step_limit` (§15.4, D313). Every rule is a
+# comparison and a choice over arrays of fixed size.
+
+"""Per unknown, the width of its box; infinite where the box is empty or not finite (such an unknown sets no limit)."""
+_box_widths(l, h) = Float64[h[i] - l[i] > 0 ? h[i] - l[i] : Inf for i in eachindex(l)]
+
+"""
+Per group, the inverse pseudo-time step with which the flow alone (`s = G/σ`)
+moves the unknown it moves farthest by its group's share; 0 for a group whose
+free unknowns have no finite box or no rate.
+"""
+function _limit_sigma!(out, share, width, grp, g, held)
+    fill!(out, 0.0)
+    for (i, q) in enumerate(grp)
+        held[i] || (out[q] = max(out[q], abs(g[i]) / (share[q] * width[i])))
+    end
+    return out
+end
+
+"""
+Replace a step that runs against the residual by the flow's own, then shorten
+each group's step to its share of the box.
+"""
+function _limit_step!(s, share, width, grp, g, d, held, σ, along, long)
+    fill!(along, 0.0)
+    for (i, q) in enumerate(grp)
+        along[q] += s[i] * g[i] / d[i]
+    end
+    fill!(long, 1.0)
+    for (i, q) in enumerate(grp)
+        σ[q] > 0 && along[q] <= 0 && (s[i] = held[i] ? 0.0 : g[i] / σ[q])
+        long[q] = max(long[q], abs(s[i]) / (share[q] * width[i]))
+    end
+    for (i, q) in enumerate(grp)
+        s[i] /= long[q]
+    end
+    return s
+end
+
+"""Halve the share of each group whose residual at the new iterate points back along the step it took."""
+function _limit_turn!(share, grp, z, znew, gnew, d, along)
+    fill!(along, 0.0)
+    for (i, q) in enumerate(grp)
+        along[q] += (znew[i] - z[i]) * gnew[i] / d[i]
+    end
+    for q in eachindex(share)
+        along[q] < 0 && (share[q] *= 0.5)
+    end
+    return share
+end
+
 """
 One attempt of a solve from `z0` (§15.2–§15.5); `ω` the under-relaxation,
 `p` the parameters (possibly scaled). With `converged.rel_change` the
@@ -1339,6 +1398,16 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
         return 0.5 .* out
     end
     δ = fill(m.dt0, ng)
+    # ptc.step_limit (D313): per group, the share of its box a step may move
+    # an unknown.
+    limited = m.kind === :ptc && m.step_limit > 0
+    limit = limited ? zeros(ng) : ()
+    if limited
+        share = fill(m.step_limit, ng)
+        width = _box_widths(l, h)
+        along, long = zeros(ng), zeros(ng)
+        m.per_block && (shifts = similar(z))
+    end
     nr_prev, η_prev = nothing, 0.5
     obar = nothing
     # newton.chord (D220): the last formed Jacobian (scaled), and whether
@@ -1442,9 +1511,23 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
             held = BitVector([(z[i] <= l[i] && g[i] <= 0) || (z[i] >= h[i] && g[i] >= 0) for i in eachindex(z)])
             b = copy(g)
             b[held] .= 0.0
-            σ = m.per_block ? Float64[1 / δ[grp[i]] for i in eachindex(z)] : 1 / δ[1]
+            # D313: under step_limit a group with a finite box takes its σ
+            # from the limit, not from δ.
+            if limited
+                _limit_sigma!(limit, share, width, grp, g, held)
+                if m.per_block
+                    for (i, q) in enumerate(grp)
+                        shifts[i] = limit[q] > 0 ? limit[q] : 1 / δ[q]
+                    end
+                    σ = shifts
+                else
+                    σ = limit[1] > 0 ? limit[1] : 1 / δ[1]
+                end
+            else
+                σ = m.per_block ? Float64[1 / δ[q] for q in grp] : 1 / δ[1]
+            end
             mask = blockwise ? on : nothing
-            s = m.gmres === nothing ? _linsolve(A, σ, held, b, B, m.pivot; on = mask) : _gmres(A, σ, held, b, m.gmres, m.gmres.rtol)
+            s = m.gmres === nothing ? _linsolve(A, σ, held, b, B, m.pivot; limit, on = mask) : _gmres(A, σ, held, b, m.gmres, m.gmres.rtol)
             s === nothing && return z, false, k
             # A step that is not finite (a NaN or infinite Jacobian entry)
             # fails the attempt (§15.7).
@@ -1452,6 +1535,7 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
             # A held component takes s_i = 0 exactly (D225): the pivoted,
             # row-scaled LU leaves a roundoff step on its identity row.
             s[held] .= 0.0
+            limited && _limit_step!(s, share, width, grp, g, d, held, limit, along, long)
             znew = Float64[trial(z, i, ω * s[i]) for i in eachindex(z)]
             gnew = G(znew)
             if blockwise
@@ -1462,6 +1546,7 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
             rnew = _R(znew, gnew, l, h)
             nnew = _ninf(rnew)
             isfinite(nnew) || return z, false, k
+            limited && _limit_turn!(share, grp, z, znew, gnew, d, along)
             # Each group's step grows with its own residual (D172).
             go, gn = gmax(r), gmax(rnew)
             for k in 1:ng

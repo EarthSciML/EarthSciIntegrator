@@ -2104,6 +2104,10 @@ fn resolve_ptc(p: &Value) -> Value {
     if let Some(m) = p.get("dt_min").and_then(Value::as_f64) {
         out["dt_min"] = json!(m);
     }
+    // D313: likewise the step limit.
+    if let Some(m) = p.get("step_limit").and_then(Value::as_f64) {
+        out["step_limit"] = json!(m);
+    }
     out
 }
 
