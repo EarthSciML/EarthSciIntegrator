@@ -12,7 +12,14 @@ from earthsci_integrator.kernels.linear import StaticBlockLU, make_solver, shift
 from earthsci_integrator.kernels.linear.block_reduction import BlockReduction
 from earthsci_integrator.operators.interface import BlockDiagonalLayout, SparseBlockLayout
 from earthsci_integrator.schedule import LinsolveSpec
-from solver_checks import agree_with_numpy, operations, same_in_lanes_and_loops, seconds, solutions
+from solver_checks import (
+    agree_with_numpy,
+    elements,
+    grows_in_proportion,
+    operations,
+    same_in_lanes_and_loops,
+    solutions,
+)
 
 STATIC = LinsolveSpec(kind="static_block_lu")
 
@@ -145,15 +152,11 @@ def test_the_program_does_not_grow_with_the_cells(rng):
     assert count(100) == count(1000)
 
 
-def test_the_time_grows_as_the_cells_do(rng):
+def test_the_work_grows_as_the_cells_do(rng):
     pattern, order = pattern_of(12, rng), list(range(12))
 
-    def time_of(cells):
-        layout, solver, whole = made(12, cells, rng, pattern, order)
-        return seconds(solver, store(layout, whole), np.ones(12 * cells))
+    def count(cells):
+        layout, solver, _ = made(12, cells, rng, pattern, order)
+        return elements(solver, layout.shape, layout.positions.size)
 
-    # 16 times the cells. A cost that grew with their square would take 256 times as long.
-    # The factor 3 is for a busy machine.
-    small, middle, large = (time_of(cells) for cells in (1000, 4000, 16000))
-    assert middle < 3 * 4 * small
-    assert large < 3 * 16 * small
+    assert grows_in_proportion(count, 100)
