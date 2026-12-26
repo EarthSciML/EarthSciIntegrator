@@ -578,7 +578,7 @@ function build_grouped_subcycle(spec::AbstractDict, prob::ToyProblem, id::String
                 k === nothing && throw(ConfigError("subcycle $id: tolerance.switching names $o, which tolerance.locate does not"))
                 k
             end
-            locate = GroupLocate(prob.switching[id], located, of)
+            locate = GroupLocate(prob.switching[id], located, of, leaf_held_inputs(kids[1]))
         end
     end
     order = _child_order(kids[1], spec["subcycle"], after, hold)
@@ -609,8 +609,9 @@ program that has none). The groups share the programs and their workspaces.
 struct CellPrograms
     sets::Vector{String}
     progs::IdDict{Any, Union{Nothing, SharedCellProgram}}
-    # Literal positions and flags for group-local reads, shared across groups.
-    held_positions::IdDict{Vector{Vector{Int}}, Union{Nothing, Tuple{Vector{Vector{Int}}, BitVector}}}
+    # What each reader of held inputs reads of them, by program as `progs`
+    # (`held_report`); `nothing` for a program without a report.
+    reads::IdDict{Any, Any}
     # Why a program has no cell program, and what was warned of: a document's
     # name and a reason (a document and its shifted form share the name).
     refusals::IdDict{Any, String}
@@ -619,8 +620,7 @@ struct CellPrograms
 end
 CellPrograms(sets) = CellPrograms(
     sets, IdDict{Any, Union{Nothing, SharedCellProgram}}(),
-    IdDict{Vector{Vector{Int}}, Union{Nothing, Tuple{Vector{Vector{Int}}, BitVector}}}(),
-    IdDict{Any, String}(), Set{Tuple{String, String}}(), ReentrantLock()
+    IdDict{Any, Any}(), IdDict{Any, String}(), Set{Tuple{String, String}}(), ReentrantLock()
 )
 
 """
@@ -644,17 +644,32 @@ end
 """
     GroupHeld
 
-A held-input set sampled for one group (D281): the producer at the cells
-the readers need, per held observed the sampled positions (`nothing` for all
-of them) and their DOFs, and where each cell program reads these values
+A held-input set sampled for one group (D281): the producer at the group's
+cell and those the readers need besides, per held observed the sampled
+positions, which are those read, and their DOFs, whether every one is at the
+group's own cell, and where each cell program reads these values
 ([`group_held_reads`](@ref)).
 """
 struct GroupHeld
     producer::GroupCellProgram
-    elements::Vector{Union{Nothing, Vector{Int}}}
+    elements::Vector{Vector{Int}}
     dofs::Vector{Vector{Int}}
-    whole_reader::Bool
+    own::Bool
     reads::Vector{Tuple{Any, Vector{Tuple{Int, Int}}, Vector{NTuple{3, Int}}}}
+end
+
+"""
+    LocateScope
+
+Where a group evaluates its switching document and compares the regimes
+(spec/methods.md §18.6, D290): the document's program at the group's cell and
+the other cells whose regimes it reads, or `nothing` for the whole domain;
+and per entry of the document the positions held, compared and monitored, or
+`nothing` for all of them.
+"""
+struct LocateScope
+    program::Union{Nothing, GroupCellProgram}
+    elements::Vector{Union{Nothing, Vector{Int}}}
 end
 
 """One group's cells: the shared [`CellPrograms`](@ref) and the group's one cell, its index on each group set."""
@@ -667,12 +682,18 @@ struct GroupCells
     memo::IdDict{Any, Union{Nothing, GroupCellProgram}}
     # Reasons for whole-domain evaluation, by program as in `memo`.
     reported::IdDict{Any, String}
-    # How the group samples each held-input set (`group_held`).
+    # What the group reads of each held-input set (`group_held_elements`) and
+    # how it samples it (`group_held`).
+    elements::IdDict{HeldInputs, Vector{Union{Nothing, Vector{Int}}}}
     held::IdDict{HeldInputs, Union{Nothing, GroupHeld}}
+    # Per subcycle, by its located names, where it evaluates its switching
+    # document (`locate_scope`).
+    located::IdDict{Vector{String}, LocateScope}
 end
 GroupCells(programs::CellPrograms, cells::Matrix{Int32}) = GroupCells(
     programs, cells, IdDict{Any, Union{Nothing, GroupCellProgram}}(), IdDict{Any, String}(),
-    IdDict{HeldInputs, Union{Nothing, GroupHeld}}()
+    IdDict{HeldInputs, Vector{Union{Nothing, Vector{Int}}}}(), IdDict{HeldInputs, Union{Nothing, GroupHeld}}(),
+    IdDict{Vector{String}, LocateScope}()
 )
 
 """
@@ -846,273 +867,149 @@ function group_convergence_elements(F::FrozenDocs, observed::Int)
     return [all(a -> a[3] + (e ÷ a[1]) % a[2] == a[4], axes) for e in 0:(length(F.fdofs[observed]) - 1)]
 end
 
-"""The one-based positions of an observed's elements at the current group's coordinates."""
-function group_observed_elements(F::FrozenDocs, observed::Int)
-    gc = get(task_local_storage(), :esi_group_cells, nothing)
-    gc === nothing && return nothing
+"""
+The one-based positions of an observed's elements at the cells `cells` over
+the index sets `sets`, ascending: those whose index on each of `sets` the
+observed carries is a cell's; `nothing`, for all of them, when it carries none.
+"""
+function elements_at_cells(F::FrozenDocs, observed::Int, sets, cells::Matrix{Int32})
     block = observed_block(F, observed)
     block === nothing && return nothing
-    any(in(gc.programs.sets), block.sets) || return nothing
-    elements = Int[1]
-    shift = 0
-    for (set, range, stride) in zip(block.sets, block.storage, block.strides)
-        axis = findfirst(==(set), gc.programs.sets)
-        if axis === nothing
-            elements = Int[e + j * stride for j in 0:(length(range) - 1) for e in elements]
-        else
-            coord = gc.cells[axis]
-            coord in range || return Int[]
-            shift += (coord - first(range)) * stride
+    any(in(sets), block.sets) || return nothing
+    out = Int[]
+    for c in axes(cells, 2)
+        elements = Int[1]
+        shift = 0
+        for (set, range, stride) in zip(block.sets, block.storage, block.strides)
+            axis = findfirst(==(set), sets)
+            if axis === nothing
+                elements = Int[e + j * stride for j in 0:(length(range) - 1) for e in elements]
+            else
+                coord = cells[axis, c]
+                coord in range || (empty!(elements); break)
+                shift += (coord - first(range)) * stride
+            end
+        end
+        append!(out, elements .+ shift)
+    end
+    return sort!(unique!(out))
+end
+
+"""The cells over `sets` of an observed's elements `positions`, one per element, or `nothing` when it lacks one of `sets`."""
+function element_cells(F::FrozenDocs, observed::Int, sets, positions)
+    block = observed_block(F, observed)
+    block === nothing && return nothing
+    axes = [findfirst(==(s), block.sets) for s in sets]
+    any(isnothing, axes) && return nothing
+    return [
+        Int32[first(block.storage[a]) + ((at - 1) ÷ block.strides[a]) % length(block.storage[a]) for a in axes]
+            for at in positions
+    ]
+end
+
+"""`own` and the cells `more` besides, each once: `own` itself when there are none."""
+function with_cells(own::Matrix{Int32}, more)
+    more = setdiff(more, eachcol(own))
+    return isempty(more) ? own : hcat(own, sort!(more)...)
+end
+
+"""`producer`'s program at the cells `cells`."""
+at_group_cells(producer::GroupCellProgram, cells) =
+    cells === producer.cells ? producer : GroupCellProgram(producer.shared, producer.sets, cells, empty(producer.slots))
+
+"""
+What the rows of document `d` read of the held inputs `names`, by EarthSciAST's
+report (`element_reads`, API_SPEC §5.8, D290), made once for the subcycle's
+groups; `nothing` for a program without a report.
+"""
+function held_report(cps::CellPrograms, d::PlanDocument, names)
+    return lock(cps.lock) do
+        get!(cps.reads, d.pool) do
+            try
+                r = EarthSciAST.element_reads(d.prog)
+                filter!(e -> e.variable in names, r.reads)
+                r
+            catch err
+                err isa EarthSciAST.EarthSciASTError || rethrow()
+                nothing
+            end
         end
     end
-    elements .+= shift
-    return elements
+end
+
+"""
+    group_held_elements(gc, h) -> Vector{Union{Nothing, Vector{Int}}}
+
+Per held observed of `h`, the positions the group's leaves read (spec/methods.md
+§18.5, D290): what the rows, at the group's cell, of the documents that count
+as readers may depend on; `nothing` for every element.
+"""
+function group_held_elements(gc::GroupCells, h::HeldInputs)
+    return get!(gc.elements, h) do
+        found = Union{Nothing, Vector{Int}}[Int[] for _ in h.names]
+        for (d, slots) in h.readers
+            report = held_report(gc.programs, d, h.names)
+            reads = report === nothing ? nothing : EarthSciAST.reads_at_cells(report, gc.programs.sets, gc.cells)
+            for (i, o) in enumerate(h.names)
+                (isempty(slots[i]) || found[i] === nothing) && continue
+                if reads === nothing
+                    found[i] = nothing
+                elseif haskey(reads, o)
+                    at = reads[o].at
+                    found[i] = at === nothing ? nothing : append!(found[i], at)
+                end
+            end
+        end
+        foreach(e -> e === nothing || sort!(unique!(e)), found)
+        found
+    end
 end
 
 """
 How the current group samples the held inputs `h` ([`GroupHeld`](@ref)), found
-at its first sample; `nothing` for a sample of every element when the producer
-cannot evaluate at cells or a whole-domain reader needs unrestricted access.
+at its first sample; `nothing` for a sample over the whole domain: outside a
+group, for a leaf one of whose documents has no evaluation at cells and which
+is therefore evaluated whole, for an input read at every element, and when the
+held-values document has no evaluation at cells (spec/methods.md §18.5, D283).
 """
 function group_held(h::HeldInputs)
     gc = get(task_local_storage(), :esi_group_cells, nothing)
     gc === nothing && return nothing
     return get!(gc.held, h) do
-        F = h.values
+        F, sets = h.values, gc.programs.sets
         F isa FrozenDocs || return nothing
+        any(r -> group_cell_program(r[1]) === nothing, h.readers) && return nothing
         producer = group_cell_program(F.observeds)
         producer === nothing && return nothing
-        whole_reader = any(r -> group_cell_program(r[1]) === nothing, h.readers)
-        if !whole_reader
-            elements = Union{Nothing, Vector{Int}}[
-                isempty(ds) ? nothing : _group_elements(h, F, k) for (k, ds) in enumerate(F.fdofs)
-            ]
-        else
-            selection = group_held_selection(gc.programs, producer, h, F)
-            selection === nothing && return nothing
-            producer, elements = selection
+        elements = group_held_elements(gc, h)
+        any(isnothing, elements) && return nothing
+        more = Vector{Int32}[]
+        for (i, positions) in enumerate(elements)
+            isempty(positions) && continue
+            at = element_cells(F, i, sets, positions)
+            at === nothing && return nothing
+            append!(more, at)
         end
-        dofs = Vector{Int}[e === nothing ? ds : ds[e] for (e, ds) in zip(elements, F.fdofs)]
-        return GroupHeld(producer, elements, dofs, whole_reader, Tuple{Any, Vector{Tuple{Int, Int}}, Vector{NTuple{3, Int}}}[])
+        cells = with_cells(gc.cells, more)
+        return GroupHeld(
+            at_group_cells(producer, cells), elements, Vector{Int}[ds[e] for (e, ds) in zip(elements, F.fdofs)],
+            cells === gc.cells, Tuple{Any, Vector{Tuple{Int, Int}}, Vector{NTuple{3, Int}}}[]
+        )
     end
 end
 
 """
-The literal positions and group-local reads of the held states in `d`.
-Return `nothing` when the walk cannot account for every read (D281).
+Whether a kept Jacobian's key can have the held inputs `held` of a leaf's step
+(spec/methods.md §18.3, D284, D290): in a group, only where every sample is
+the elements read, all at the group's own cell. A leaf whose sample is over
+the whole domain, or at another group's cell too, forms its own Jacobian.
 """
-function held_read_positions(d, names, slots, sets, F)
-    layout = EarthSciAST.tile_layout(d.prog)
-    blocks = Dict(b.name => b for b in layout.u)
-    active = Dict(n => i for (i, n) in enumerate(names) if !isempty(slots[i]))
-    positions = [Int[] for _ in names]
-    local_reads = falses(length(names))
-    seen = Base.IdSet{OpExpr}()
-    local_seen = Base.IdSet{OpExpr}()
-    flat = d.prog.flat
-    names_held(x) = x isa AbstractString ? haskey(active, x) : x isa AbstractVector{<:AbstractString} && any(names_held, x)
-    all(s -> s.kind in ("interval", "categorical"), values(flat.index_sets)) || return nothing
-    # Flatten closes operator bodies over their explicit bindings
-    # (spec/plan.md §6.1.5). It skips unmaterialized rewrite rules, which
-    # may also be referenced transitively.
-    closed_registry = all(def -> haskey(def, "body") && !haskey(def, "match"), values(flat.template_registry))
-    function aligned_range(ranges, idx, set, bounds)
-        idx isa String || return false
-        range = get(ranges, idx, nothing)
-        bounds === nothing || return range == bounds
-        return range isa EarthSciAST.IndexSetRef && range.from == set && isempty(range.of)
+function held_inputs_keyed(held)
+    (held === nothing || get(task_local_storage(), :esi_group_cells, nothing) === nothing) && return true
+    return all(keys(held)) do h
+        g = group_held(h)
+        g !== nothing && g.own
     end
-    aligned_subscript(a, idx::String) = a isa VarExpr && a.name == idx
-    aligned_subscript(a, idx::Int) = a isa IntExpr && a.value == idx
-    safe_arithmetic(op) = op in ("+", "-", "*")
-    function safe_scalar_body(body, bindings)
-        body isa Real && return true
-        body isa AbstractString && return haskey(bindings, body)
-        body isa AbstractDict && length(body) == 2 && safe_arithmetic(get(body, "op", nothing)) || return false
-        args = get(body, "args", nothing)
-        return args isa AbstractVector && all(a -> safe_scalar_body(a, bindings), args)
-    end
-    plain(e) = e.join === nothing && !any(f -> names_held(getfield(e, f)), fieldnames(OpExpr))
-    function visit(e, target = nothing, indices = nothing)
-        e isa VarExpr && return !haskey(active, e.name)
-        e isa OpExpr || return true
-        visited = target === nothing ? seen : local_seen
-        e in visited && return true
-        push!(visited, e)
-        e.op == "apply_expression_template" && return false
-        if e.op == "apply_operator"
-            closed_registry && e.name !== nothing && haskey(flat.template_registry, e.name) || return false
-        end
-        plain(e) || return false
-        children = EarthSciAST.child_exprs(e)
-        if e.op == "index" && length(e.args) > 1 && e.args[1] isa VarExpr && length(children) == length(e.args)
-            n = e.args[1].name
-            i = get(active, n, 0)
-            if i != 0
-                block = get(blocks, n, nothing)
-                block === nothing && return false
-                storage = block.storage
-                subs = @view e.args[2:end]
-                length(subs) == length(storage) || return false
-                if all(a isa IntExpr && a.value in r for (a, r) in zip(subs, storage))
-                    ij = Tuple(a.value - first(r) + 1 for (a, r) in zip(subs, storage))
-                    push!(positions[i], LinearIndices(Tuple(length.(storage)))[ij...])
-                    return true
-                end
-                if target !== nothing && block.sets == target.sets && storage == target.storage &&
-                        all(aligned_subscript(a, idx) for (a, idx) in zip(subs, indices))
-                    source = observed_block(F, i)
-                    source !== nothing && source.sets == block.sets && source.storage == storage || return false
-                    local_reads[i] = true
-                    return true
-                end
-                return false
-            end
-        end
-        # The whole-domain reader still computes other groups' outputs with
-        # unsampled slots. Allow local reads through arithmetic that cannot
-        # throw on those Float64 values, with no intervening index binders.
-        if target !== nothing && e.op == "apply_operator" && isempty(e.args) && e.bindings !== nothing &&
-                length(children) == length(e.bindings) && e.output_idx === nothing && e.ranges === nothing &&
-                e.int_var === nothing && safe_scalar_body(flat.template_registry[e.name]["body"], e.bindings)
-            return all(c -> visit(c, target, indices), children)
-        end
-        if target !== nothing && safe_arithmetic(e.op) && length(children) == length(e.args) &&
-                e.output_idx === nothing && e.ranges === nothing && e.int_var === nothing
-            return all(c -> visit(c, target, indices), children)
-        end
-        return all(visit, children)
-    end
-    function visit_output(e, target, region = nothing)
-        if e isa OpExpr && e.op == "faq" && e.output_idx !== nothing && e.ranges !== nothing &&
-                e.expr_body !== nothing && EarthSciAST.child_exprs(e) == [e.expr_body] &&
-                (region === nothing || (length(e.ranges) == length(e.output_idx) && e.reduce === nothing && e.semiring === nothing))
-            axes = eachindex(target.sets)
-            if region !== nothing && length(e.output_idx) != length(axes)
-                # Reduced-rank bands omit singleton region axes and use
-                # their coordinates as literals in the coefficient.
-                axes = findall(b -> first(b) != last(b), region)
-            end
-            length(e.output_idx) == length(axes) || return visit(e)
-            all(
-                aligned_range(e.ranges, idx, target.sets[axis], region === nothing ? nothing : region[axis])
-                    for (idx, axis) in zip(e.output_idx, axes)
-            ) || return visit(e)
-            plain(e) || return false
-            indices = e.output_idx
-            if length(axes) != length(target.sets)
-                indices = Union{String, Int}[first(b) for b in region]
-                indices[axes] = e.output_idx
-            end
-            empty!(local_seen)
-            return visit(e.expr_body, target, indices)
-        end
-        return visit(e)
-    end
-    function visit_derivative(e, target)
-        if e isa OpExpr && e.op == "makearray" && e.output_idx === nothing &&
-                e.regions !== nothing && e.values !== nothing && length(e.regions) == length(e.values) &&
-                EarthSciAST.child_exprs(e) == e.values
-            plain(e) || return false
-            # Jacobian bands place each densely ranged faq into its region by
-            # position. Equal bounds put the loop index at the output cell.
-            for (region, value) in zip(e.regions, e.values)
-                aligned = length(region) == length(target.storage) &&
-                    all(
-                    first(r) == 1 && length(b) == 2 && all(x -> x isa Int && x in r, b)
-                        for (b, r) in zip(region, target.storage)
-                )
-                (aligned ? visit_output(value, target, region) : visit(value)) || return false
-            end
-            return true
-        end
-        return visit_output(e, target)
-    end
-    for eq in flat.equations
-        # A derivative target writes its declared state. Other left-hand
-        # sides can be expressions in a residual and may read held states.
-        lhs = eq.lhs
-        derivative = lhs isa OpExpr && lhs.op == "D" && length(lhs.args) == 1 && only(lhs.args) isa VarExpr
-        if !derivative
-            visit(lhs) || return nothing
-        end
-        rhs = eq.rhs
-        target = derivative ? get(blocks, only(lhs.args).name, nothing) : nothing
-        if target !== nothing && all(s -> count(==(s), target.sets) == 1, sets)
-            visit_derivative(rhs, target) || return nothing
-        else
-            visit(rhs) || return nothing
-        end
-    end
-    foreach(unique!, positions)
-    return positions, local_reads
-end
-
-"""Select cells for the group's readers, including fixed cross-cell reads allowed by Rule 23."""
-function group_held_selection(cps, producer, h, F)
-    length(h.names) == length(F.fdofs) || return nothing
-    elements = [Int[] for _ in h.names]
-    for (d, slots) in h.readers
-        all(isempty(sl) || length(sl) == length(ds) for (sl, ds) in zip(slots, F.fdofs)) || return nothing
-        reads = lock(cps.lock) do
-            get!(cps.held_positions, slots) do
-                held_read_positions(d, h.names, slots, cps.sets, F)
-            end
-        end
-        if reads === nothing
-            reader = group_cell_program(d)
-            reader === nothing && return nothing
-            cell_slots = group_cell_slots(reader, d)
-            for (i, sl) in enumerate(slots)
-                isempty(sl) && continue
-                lo = first(sl)
-                for (s, _) in cell_slots_in(cell_slots, lo, last(sl))
-                    push!(elements[i], s - lo + 1)
-                end
-            end
-        else
-            positions, local_reads = reads
-            foreach(append!, elements, positions)
-            for i in eachindex(local_reads)
-                local_reads[i] || continue
-                local_elements = group_observed_elements(F, i)
-                local_elements === nothing && return nothing
-                append!(elements[i], local_elements)
-            end
-        end
-    end
-    coordinates = Vector{Int32}[]
-    for (i, positions) in enumerate(elements)
-        isempty(positions) && continue
-        sort!(unique!(positions))
-        block = observed_block(F, i)
-        block === nothing && return nothing
-        axes = [findfirst(==(s), block.sets) for s in producer.sets]
-        any(isnothing, axes) && return nothing
-        for at in positions
-            push!(
-                coordinates, Int32[
-                    first(block.storage[a]) + ((at - 1) ÷ block.strides[a]) % length(block.storage[a])
-                        for a in axes
-                ]
-            )
-        end
-    end
-    unique!(coordinates)
-    if length(coordinates) != 1 || only(coordinates) != vec(producer.cells)
-        cells = Matrix{Int32}(undef, length(producer.sets), length(coordinates))
-        for (i, cell) in enumerate(coordinates)
-            cells[:, i] = cell
-        end
-        producer = GroupCellProgram(producer.shared, producer.sets, cells, empty(producer.slots))
-    end
-    return producer, convert(Vector{Union{Nothing, Vector{Int}}}, elements)
-end
-function _group_elements(h, F, k)
-    elements = group_observed_elements(F, k)
-    # A whole sample here would hold what other groups left in the workspace.
-    elements === nothing && error("the held observed $(h.names[k]) has a cell program and no elements of the group's own")
-    return elements
 end
 
 """
@@ -1131,14 +1028,10 @@ function group_held_reads(g::GroupHeld, slots, cell_slots)
         lo, e = first(sl), g.elements[i]
         for (s, _) in cell_slots_in(cell_slots, lo, last(sl))
             at = s - lo + 1
-            k = e === nothing ? at : searchsortedfirst(e, at)
-            if e !== nothing && (k > length(e) || e[k] != at)
-                # Cell programs also fill declared held states with zero
-                # derivative. A literal-only reader may never read them.
-                g.whole_reader && continue
-                error("a document at a group's cell reads element $at of a held input, which is not the group's")
-            end
-            push!(reads, (s, i, k))
+            k = searchsortedfirst(e, at)
+            # The program's slots at the cell include elements that no rule
+            # reads (D290), which the sample does not define.
+            k <= length(e) && e[k] == at && push!(reads, (s, i, k))
         end
     end
     push!(g.reads, (slots, cell_slots, reads))
@@ -1149,17 +1042,6 @@ end
 function _fill_group_held!(U, reads::Vector{NTuple{3, Int}}, vals::Vector{Vector{Float64}})
     @inbounds for (s, i, k) in reads
         U[s] = vals[i][k]
-    end
-    return U
-end
-
-"""Fill the sampled positions in a whole-domain reader's held states."""
-function _fill_group_held!(U, g::GroupHeld, slots, vals)
-    for (sl, elements, v) in zip(slots, g.elements, vals)
-        isempty(sl) && continue
-        for (at, value) in zip(elements === nothing ? eachindex(v) : elements, v)
-            U[sl[at]] = value
-        end
     end
     return U
 end
@@ -1342,6 +1224,8 @@ function _advance_groups_threaded!(run, ctx, node::GroupedSubcycleNode, u, ta, t
     # Workers share the profile layout and keep their own counter stacks.
     delete!(outer, :esi_profile_solves)
     delete!(outer, :esi_profile_leaves)
+    # Each worker needs its own mutable LU scratch matrix.
+    delete!(outer, :esi_sparse_block_work)
     nt = min(node.threads, G, Threads.nthreads())
     tasks = map(1:nt) do _
         Threads.@spawn begin
@@ -2146,37 +2030,103 @@ end
 A grouped subcycle's located regimes (spec/methods.md §18.6, D212): its
 switching document (spec/plan.md §6.10), whose first entries are the located
 observeds and the rest their switching functions; `of` the located
-observed's position of each switching function.
+observed's position of each switching function; `held` the held inputs of the
+child's leaves, whose reads say which elements a group compares (D290).
 """
 struct GroupLocate
     doc::Any
     located::Vector{String}
     of::Vector{Int}
+    held::Vector{HeldInputs}
 end
+
+"""The held inputs of the planned operators of `node`'s leaves."""
+function leaf_held_inputs(node::Node)
+    out = Base.IdSet{HeldInputs}()
+    add!(o) = nothing
+    add!(o::FrozenTendency) = foreach(add!, o.inner.ops)
+    add!(o::PartOperator) = add!(o.op)
+    add!(o::Union{PlannedOperator, LeafOperator}) = (h = _planned(o).held; h === nothing || push!(out, h); nothing)
+    for n in allnodes(node)
+        n isa LeafNode && foreach(add!, n.ops.ops)
+    end
+    return collect(out)
+end
+
+"""
+    locate_scope(l::GroupLocate) -> Union{Nothing, LocateScope}
+
+Where the running group evaluates the switching document of `l` and which
+elements it compares (spec/methods.md §18.6, D290), found at its first
+evaluation; `nothing` outside a group. The group compares the regimes its
+leaves read as held inputs at the elements read, at whatever cells. A regime
+that no leaf holds is read only through the held regimes' definitions (D228):
+it is compared at the group's cell and at the other cells whose held regimes
+the group reads. A switching function goes with its regime's elements.
+"""
+function locate_scope(l::GroupLocate)
+    gc = get(task_local_storage(), :esi_group_cells, nothing)
+    gc === nothing && return nothing
+    return get!(gc.located, l.located) do
+        F, sets = _locate_document(l), gc.programs.sets
+        reads = Dict{String, Union{Nothing, Vector{Int}}}()
+        for h in l.held, (o, es) in zip(h.names, group_held_elements(gc, h))
+            o in l.located || continue
+            other = get(reads, o, Int[])
+            reads[o] = es === nothing || other === nothing ? nothing : sort!(union(other, es))
+        end
+        more = Vector{Int32}[]
+        for (k, o) in enumerate(l.located)
+            at = get(reads, o, nothing) === nothing ? nothing : element_cells(F, k, sets, reads[o])
+            at === nothing || append!(more, at)
+        end
+        cells = with_cells(gc.cells, more)
+        every = any(isnothing, values(reads))
+        elements = Union{Nothing, Vector{Int}}[
+            haskey(reads, o) ? reads[o] : every ? nothing : elements_at_cells(F, k, sets, cells)
+                for (k, o) in enumerate(l.located)
+        ]
+        for (j, k) in enumerate(l.of)
+            m = length(l.located) + j
+            at = elements[k] === nothing ? nothing : element_cells(F, k, sets, elements[k])
+            push!(
+                elements, elements[k] === nothing ? nothing :
+                    elements_at_cells(F, m, sets, at === nothing ? cells : reduce(hcat, unique(at); init = zeros(Int32, length(sets), 0)))
+            )
+        end
+        program = every ? nothing : group_cell_program(F.observeds)
+        LocateScope(program === nothing ? nothing : at_group_cells(program, cells), elements)
+    end
+end
+
+_locate_document(l::GroupLocate) = l.doc isa PlannedLimit ? l.doc.values : l.doc
 
 """The switching document's values at the model state `u`: one vector per entry."""
 function locate_eval(l::GroupLocate, u, p, t)
-    v = frozen_values(l.doc, u, p, t)
+    s = locate_scope(l)
+    v = s === nothing ? frozen_values(l.doc, u, p, t) :
+        frozen_values(l.doc, u, p, t; at_cells = false, cell_program = s.program)
     length(v) == length(l.located) + length(l.of) || error(
         "switching document: $(length(v)) entries for $(length(l.located)) regimes and $(length(l.of)) switching functions"
     )
     return v
 end
 
-"""The located regimes at the trial start, with the positions the switching document evaluated."""
+"""The located regimes at the trial start, with the elements the group reads."""
 function locate_presets(l::GroupLocate, regime)
-    F = l.doc isa PlannedLimit ? l.doc.values : l.doc
-    at_cells = group_cell_program(F.observeds) !== nothing
-    return Dict(
-        o => LocatedPreset(regime[k], at_cells ? group_observed_elements(F, k) : nothing)
-            for (k, o) in enumerate(l.located)
-    )
+    s = locate_scope(l)
+    return Dict(o => LocatedPreset(regime[k], s === nothing ? nothing : s.elements[k]) for (k, o) in enumerate(l.located))
 end
 
-"""Each entry's elements at the running group's cells (spec/methods.md §18.5): `nothing` for all of them."""
+"""A mask of the elements of each entry the running group compares ([`locate_scope`](@ref)): `nothing` for all of them."""
 function locate_masks(l::GroupLocate)
-    F = l.doc isa PlannedLimit ? l.doc.values : l.doc
-    return Any[group_convergence_elements(F, k) for k in 1:(length(l.located) + length(l.of))]
+    s = locate_scope(l)
+    s === nothing && return Any[nothing for _ in 1:(length(l.located) + length(l.of))]
+    F = _locate_document(l)
+    return Any[
+        e === nothing ? nothing : (m = fill(false, length(F.fdofs[k])); m[e] .= true; m)
+            for (k, e) in enumerate(s.elements)
+    ]
 end
 
 """The located observeds whose values differ between `a` and `b` at the group's elements, bit for bit."""

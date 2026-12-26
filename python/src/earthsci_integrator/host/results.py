@@ -88,6 +88,10 @@ class ForwardRun:
     """Accepted steps, over all leaves."""
     rejected: int
     rhs_calls: int
+    jacobians: int
+    """Jacobians formed, over all leaves (spec/profile.md §3.2)."""
+    factorizations: int
+    """Iteration matrices factored, over all leaves."""
     tape: Tape | None
     """`None` unless the run kept its history (`RunOptions.history`)."""
     checkpoints: Sequence[Checkpoint]

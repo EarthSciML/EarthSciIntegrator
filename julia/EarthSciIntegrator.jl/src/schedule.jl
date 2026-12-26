@@ -56,9 +56,11 @@ end
     place!(v, dofs, x) -> v
 
 `v` with the leaf's `x` at the model DOFs `dofs` (`v[dofs[i]] = x[i]`), the
-one way a leaf's vector is placed into a model-state vector.
+one way a leaf's vector is placed into a model-state vector. Not inlined, so
+that a caller that does not know the vectors' types makes one dynamic call
+and not one for each DOF.
 """
-@inline function place!(v, dofs, x)
+@noinline function place!(v, dofs, x)
     @inbounds for (i, d) in enumerate(dofs)
         v[d] = x[i]
     end

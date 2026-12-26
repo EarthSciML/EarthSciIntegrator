@@ -15,7 +15,8 @@ import numpy as np
 from ..clock import RunClock, Visit, schedule_visits
 from ..errors import ConfigError, UnsupportedError
 from ..program.context import BuildContext
-from ..schedule import MapNode, SubcycleNode, walk
+from ..program.records import StepRecords
+from ..schedule import MapNode, StepOptions, SubcycleNode, walk
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -96,7 +97,7 @@ class Tape:
 
 
 def require_tape(context: BuildContext) -> None:
-    """Raise `UnsupportedError` unless `fixed_step_tape` can make the tape of a run."""
+    """Raise `UnsupportedError` unless `make_tape` can make the tape of a run."""
     problem = context.problem
     t = jax.ShapeDtypeStruct((), np.float64)
     for node in walk(context.config.schedule):
@@ -105,13 +106,53 @@ def require_tape(context: BuildContext) -> None:
             result = jax.eval_shape(apply, problem.u0, problem.p, t, t, ())
             if result.mask.size > 0:
                 raise UnsupportedError("the tape of a map that takes decisions", node.id)
+        if isinstance(node, StepOptions):
+            if node.domain.nonnegative and node.domain.on_violation == "clip":
+                raise UnsupportedError("the tape of a leaf that clips its states", node.id)
 
 
-def fixed_step_tape(clock: RunClock, context: BuildContext, macro_count: int) -> Tape:
-    """Return the tape of the first `macro_count` macro steps of a fixed-step run.
+@dataclass(frozen=True, eq=False)
+class _Steps:
+    """Every step of one leaf in a run, in execution order."""
 
-    Nothing was recorded on the device: the host's clock already has every step.
+    first: np.ndarray
+    """int64[invocations + 1]: the steps before each invocation, and their total."""
+    t: np.ndarray
+    h: np.ndarray
+    rejected: np.ndarray
+    """int64: the attempts rejected before each step."""
+
+
+def _steps_by_leaf(
+    clock: RunClock, context: BuildContext, recorded: StepRecords
+) -> dict[str, _Steps]:
+    """Return the steps of each leaf: the clock's, or those the program recorded."""
+    steps = {
+        leaf.node: _Steps(leaf.first_step, leaf.t, leaf.h, np.zeros(leaf.t.size, int))
+        for leaf in clock.leaves
+    }
+    for node_id in context.adaptive_numbers:
+        own = recorded.leaf == context.leaf_numbers[node_id]
+        # Every invocation has a step, so the last record names the last one.
+        counts = np.bincount(recorded.invocation[own])
+        steps[node_id] = _Steps(
+            np.concatenate([[0], np.cumsum(counts)]),
+            np.asarray(recorded.t)[own],
+            np.asarray(recorded.h)[own],
+            np.asarray(recorded.rejected)[own],
+        )
+    return steps
+
+
+def make_tape(
+    clock: RunClock, context: BuildContext, macro_count: int, recorded: StepRecords
+) -> Tape:
+    """Return the tape of the first `macro_count` macro steps of a run.
+
+    `recorded` holds the run's step records, with `invocation` counting from its start. The
+    clock has every step that the host computed.
     """
+    leaves = _steps_by_leaf(clock, context, recorded)
     bounds = clock.macro.bounds
     visits, _ = schedule_visits(context, bounds[: macro_count + 1])
     # The visits of each macro step in turn, as (visit, entry of its arrays).
@@ -131,8 +172,7 @@ def fixed_step_tape(clock: RunClock, context: BuildContext, macro_count: int) ->
             occurrence = f"#{occurrences[node_id]}" if occurrences[node_id] else ""
             records.append(
                 _record(
-                    clock,
-                    context,
+                    leaves,
                     visit,
                     int(entry_of[i]),
                     path=f"{k}/{node_id}{occurrence}",
@@ -147,7 +187,7 @@ def fixed_step_tape(clock: RunClock, context: BuildContext, macro_count: int) ->
 
 
 def _record(
-    clock: RunClock, context: BuildContext, visit: Visit, entry: int, path: str, invocation: int
+    leaves: Mapping[str, _Steps], visit: Visit, entry: int, path: str, invocation: int
 ) -> TapeRecord:
     """Return the record of one invocation, `invocation` counting its node's in the run."""
     node = visit.node
@@ -156,13 +196,19 @@ def _record(
         return MapRecord(path=path, t=t, dt=dt, mask=())
     if isinstance(node, SubcycleNode) and node.n is not None:
         return SubcycleRecord(path=path, t=t, dt=dt, n=node.n)
-    if node.id not in context.table_numbers:
+    if node.id not in leaves:
         raise UnsupportedError("the tape of a node whose steps are chosen in the program", node.id)
-    leaf = clock.leaves[context.table_numbers[node.id]]
-    rows = slice(leaf.first_step[invocation], leaf.first_step[invocation + 1])
+    leaf = leaves[node.id]
+    rows = slice(leaf.first[invocation], leaf.first[invocation + 1])
     steps = tuple(zip(leaf.t[rows].tolist(), leaf.h[rows].tolist(), strict=True))
     return LeafRecord(
-        path=path, t=t, dt=dt, steps=steps, accepted=len(steps), rejected=0, retcode="Success"
+        path=path,
+        t=t,
+        dt=dt,
+        steps=steps,
+        accepted=len(steps),
+        rejected=int(leaf.rejected[rows].sum()),
+        retcode="Success",
     )
 
 

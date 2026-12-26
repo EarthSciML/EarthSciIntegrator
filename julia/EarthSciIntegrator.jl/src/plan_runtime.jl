@@ -454,74 +454,76 @@ checks the problem's `var_map` and `u0` agree with. Workspaces
 ([`DocWorkspace`](@ref), everything a call writes) are kept in a pool, one per
 concurrent caller, so one document serves every thread, and every plan that
 shares it through a cache.
+Keep the document behind a reference so products and operator closures
+do not copy all its fields when boxed. The field bindings stay constant.
 """
-struct PlanDocument
-    path::String
+mutable struct PlanDocument
+    const path::String
     # EarthSciAST's program, untyped: its type names the model's generated
     # function, and as a type parameter it made every function the
     # document reaches compile again for each model. `rhs!` and the other
     # calls into the program dispatch at run time, once per evaluation.
-    prog::Any
-    nslots::Int
-    perm::Vector{Int}
-    pidx::Vector{Int}
-    array_inputs::ArrayInputs
-    slots::DocSlots
-    u0::Vector{Float64}
-    threads::Int
-    pool::Vector{DocWorkspace}
-    serial_pool::Vector{DocWorkspace}
-    lock::ReentrantLock
+    const prog::Any
+    const nslots::Int
+    const perm::Vector{Int}
+    const pidx::Vector{Int}
+    const array_inputs::ArrayInputs
+    const slots::DocSlots
+    const u0::Vector{Float64}
+    const threads::Int
+    const pool::Vector{DocWorkspace}
+    const serial_pool::Vector{DocWorkspace}
+    const lock::ReentrantLock
     # A held operator's document (spec/plan.md §5.4.1, D165): per held
     # observed, the slots of its state, and the held inputs whose values
     # [`evaluate`](@ref) writes there, and whether group samples exclude this
     # document (D288). `nothing` for a document without a binding.
-    held::Any
+    const held::Any
     # A reader of handed-on values (spec/plan.md §6.14, D262): per handed
     # state, its span, the position of its value among the span's
     # observeds and its slots, which [`evaluate`](@ref) fills; `nothing`
     # otherwise.
-    handed::Union{Nothing, Vector{HandedRead}}
+    const handed::Union{Nothing, Vector{HandedRead}}
     # The problem's own right-hand side `f!(du, u, p, t)` (EarthSciAST's
     # native compiled function, generic over the element type), its
     # parameter names in its `p` order, and each one's index in the model's
     # parameters (`fpidx`, bound with `perm`): the evaluation of dual numbers
     # for forward sensitivities (spec/adjoint.md §2.3, D36), which the
     # program does not take.
-    f!::Any
-    prob::Any
+    const f!::Any
+    const prob::Any
     # Source of this build, kept only where a later call rebuilds from it: a
     # dual evaluator with live buffers for data, or the IC-free rebuild that
     # classifies a served run's baked parameters (D229).
-    flat::Union{Nothing, EarthSciAST.FlattenedSystem}
+    const flat::Union{Nothing, EarthSciAST.FlattenedSystem}
     # With projection pushdown on, the document before flattening, which a
     # rebuild takes instead of `flat` (the pass rewrites it before it is
     # flattened); `nothing` otherwise (D249).
-    source::Union{Nothing, EarthSciAST.EsmFile, SelectedSource}
+    const source::Union{Nothing, EarthSciAST.EsmFile, SelectedSource}
     # A flattened frozen-observeds selection whose source already ran the
     # document pass in the runtime (an EarthSciAST without `select_flat`).
     # Later rebuilds lower from the same selection.
-    projection_prepared::Bool
+    const projection_prepared::Bool
     # The builds the load made for this document (its program, and the
     # Problem of its initial state when that is built apart), noted again in
     # the builds of another plan a cache hands the document to (D249).
-    load_builds::Vector{Pair{String, Any}}
+    const load_builds::Vector{Pair{String, Any}}
     # In a build with runtime array parameters, the Float64 default of each
     # parameter its kernel bakes in (`:structural` or `:const_folded`, D229).
-    baked::Dict{String, Float64}
-    fpnames::Vector{Symbol}
-    fpidx::Vector{Int}
+    const baked::Dict{String, Float64}
+    const fpnames::Vector{Symbol}
+    const fpidx::Vector{Int}
     # The problem built again with a live buffer per forcing slot
     # (`param_arrays`), on the first dual evaluation with forcing; one build
     # per set of gridded fields that carry tangents, as states (D279).
-    dataprob::Base.RefValue{Any}
+    const dataprob::Base.RefValue{Any}
     # The plan's builds: the run's pass switches, which that later build
     # takes too, and the tally it adds to (D249).
-    builds::PassBuilds
+    const builds::PassBuilds
     # Shared by solves restricted to groups. The inverse depends on the
     # model-to-layout binding, and the block geometry on the cell sets.
-    cell_bindings::Vector{Tuple{Union{Nothing, Vector{Int}}, Vector{Int}}}
-    cell_blocks::Dict{Vector{String}, Union{Nothing, Vector{CellReadBlock}}}
+    const cell_bindings::Vector{Tuple{Union{Nothing, Vector{Int}}, Vector{Int}}}
+    const cell_blocks::Dict{Vector{String}, Union{Nothing, Vector{CellReadBlock}}}
 
     # The fields in order. The default constructor would be compiled for the
     # program's and the Problem's types, again for each document.
@@ -1104,13 +1106,13 @@ function evaluate(f, d::PlanDocument, u, p, t, fs = nothing, shifts = (); at_cel
             vals = current_held(h)
             vals === nothing &&
                 error("$(basename(d.path)): its held inputs were not evaluated at the start of a step (spec/plan.md §5.4.1)")
-            # Group samples can be compact even for a whole-domain reader.
+            # A group's sample at cells holds only the elements read there.
             sample = vals === h.initial ? nothing : group_held(h)
             sample !== nothing && unread &&
                 error("$(basename(d.path)): evaluated in a group, though its leaf's method was taken not to evaluate it (spec/methods.md §18.5)")
-            if sample !== nothing && cell_slots === nothing
-                _fill_group_held!(U, sample, slots, vals)
-            elseif sample !== nothing
+            sample !== nothing && cell_slots === nothing &&
+                error("$(basename(d.path)): evaluated over the whole domain with held inputs sampled at a group's cells (spec/methods.md §18.5)")
+            if sample !== nothing
                 _fill_group_held!(U, group_held_reads(sample, slots, cell_slots), vals)
             elseif cell_slots === nothing
                 for (sl, v) in zip(slots, vals)
@@ -1195,6 +1197,68 @@ function _fill_cell_shifts!(U, cell_slots, p, shifts)
 end
 
 """
+    ScratchVectors
+
+Float64 vectors a call fills and drops, kept for the next one: one per
+concurrent caller. [`with_zeros`](@ref) lends them.
+"""
+struct ScratchVectors
+    free::Vector{Vector{Float64}}
+    lock::ReentrantLock
+end
+ScratchVectors() = ScratchVectors(Vector{Float64}[], ReentrantLock())
+
+"""`f(vs)`, with `vs` a vector of `k` zeroed vectors of length `n`. `f` keeps none of them."""
+function with_zeros(f, s::ScratchVectors, n::Int, k::Int)
+    vs = lock(s.lock) do
+        [isempty(s.free) ? Float64[] : pop!(s.free) for _ in 1:k]
+    end
+    try
+        for v in vs
+            fill!(resize!(v, n), 0.0)
+        end
+        return f(vs)
+    finally
+        lock(() -> append!(s.free, vs), s.lock)
+    end
+end
+function with_zeros(f, s::ScratchVectors, n::Int)
+    v = lock(s.lock) do
+        isempty(s.free) ? Float64[] : pop!(s.free)
+    end
+    try
+        return f(fill!(resize!(v, n), 0.0))
+    finally
+        lock(() -> push!(s.free, v), s.lock)
+    end
+end
+
+"""Writes `v[j]` to the DOF `dofs[j]` of a product's input vector `U`, where it has one."""
+function place_inputs!(U::Vector{Float64}, dofs::Vector{Int}, v)
+    for j in eachindex(v)
+        dofs[j] > 0 && (U[dofs[j]] = v[j])
+    end
+    return U
+end
+
+"""
+Writes the stage pairs `(μᵢ, wᵢ)` of a second-order or forcing product to
+its input vector `U`, at the DOFs `mu[i]` and `w[i]`: `wᵢ` a vector, a
+number (a time pair's) or `nothing` (a product with no `w`).
+"""
+function place_pairs!(U::Vector{Float64}, mu, w, pairs)
+    for (i, (m, wi)) in enumerate(pairs)
+        place_inputs!(U, mu[i], m)
+        if wi isa Number
+            U[only(w[i])] = wi
+        elseif wi !== nothing
+            place_inputs!(U, w[i], wi)
+        end
+    end
+    return U
+end
+
+"""
     ParamProduct
 
 A parameter product document (spec/plan.md §6.6) of an algebraic or a right-hand-side operator bound to its own layout of
@@ -1206,14 +1270,15 @@ the `(parameter index, output DOF)` of each scalar parameter of the run, and
 as [`ShiftedDoc`](@ref)'s; empty for the plan's own).
 """
 struct ParamProduct
-    doc::Any
+    doc::PlanDocument
     n::Int
     src::Vector{Int}
     lam::Vector{Int}
     out::Vector{Tuple{Int, Int}}
     shifts::Vector{NTuple{3, Int}}
+    scratch::ScratchVectors          # input vectors of `n` DOFs
 end
-ParamProduct(doc, n, src, lam, out) = ParamProduct(doc, n, src, lam, out, NTuple{3, Int}[])
+ParamProduct(doc, n, src, lam, out, shifts = NTuple{3, Int}[]) = ParamProduct(doc, n, src, lam, out, shifts, ScratchVectors())
 
 """
     evaluate_generic(f, d, u, p, t, fs; fields = ())
@@ -1416,7 +1481,7 @@ weight); `out` the `(index, output DOF)` of each output: a model DOF for a
 plan's own).
 """
 struct HvpProduct
-    doc::Any
+    doc::PlanDocument
     n::Int
     src::Vector{Int}
     mu::Vector{Vector{Int}}
@@ -1424,8 +1489,9 @@ struct HvpProduct
     out::Vector{Tuple{Int, Int}}
     fs::EpochSetRef
     shifts::Vector{NTuple{3, Int}}
+    scratch::ScratchVectors          # input vectors of `n` DOFs
 end
-HvpProduct(doc, n, src, mu, w, out, fs) = HvpProduct(doc, n, src, mu, w, out, fs, NTuple{3, Int}[])
+HvpProduct(doc, n, src, mu, w, out, fs, shifts = NTuple{3, Int}[]) = HvpProduct(doc, n, src, mu, w, out, fs, shifts, ScratchVectors())
 
 """
 Adds `∇ Σᵢ μᵢᵀ J wᵢ` (or, on a time pair, `∇ Σᵢ wᵢ μᵢᵀ f_t`) to `out` at the
@@ -1435,23 +1501,13 @@ number), at most the document's stage count; the remaining stages are zero.
 function hvp!(H::HvpProduct, out, x, p, t, pairs, fs = nothing)
     length(pairs) <= length(H.mu) ||
         throw(UnsupportedError("a second-order product of $(length(H.mu)) stages called with $(length(pairs)) pairs"))
-    U = zeros(H.n)
-    U[H.src] = x
-    for (i, (m, w)) in enumerate(pairs)
-        for j in eachindex(m)
-            H.mu[i][j] > 0 && (U[H.mu[i][j]] = m[j])
-        end
-        if w isa Number
-            U[only(H.w[i])] = w
-        else
-            for j in eachindex(w)
-                H.w[i][j] > 0 && (U[H.w[i][j]] = w[j])
+    with_zeros(H.scratch, H.n) do U
+        U[H.src] = x
+        place_pairs!(U, H.mu, H.w, pairs)
+        evaluate(H.doc, U, p, t, fs, H.shifts) do du
+            for (k, o) in H.out
+                out[k] += du[H.doc.perm[o]]
             end
-        end
-    end
-    evaluate(H.doc, U, p, t, fs, H.shifts) do du
-        for (k, o) in H.out
-            out[k] += du[H.doc.perm[o]]
         end
     end
     return out
@@ -1466,7 +1522,9 @@ point `(u, p, t)` and forcing it was evaluated at, so `jac`, `jvp_u` and
 [`forcing_key`](@ref) of the call (`(0, 0)` for an operator that reads no
 data): at a forcing epoch boundary two calls at one `(u, p, t)` can see
 different values (spec/operator-interface.md §8.4.1, D88). The cache owns
-`vals` and updates it in place under its lock on a miss.
+`vals` and updates it in place under its lock on a miss. `only` is the point
+list of the grouped leaf whose points alone `vals` holds, or `nothing` when
+it holds them all.
 """
 mutable struct BandCache
     valid::Bool
@@ -1474,6 +1532,8 @@ mutable struct BandCache
     fkey::NTuple{2, Int}
     held::Union{Nothing, Vector{Vector{Float64}}}
     group::Any
+    # Cell programs key u by their input slots, whole-domain programs by all of u.
+    slots::Union{Nothing, Vector{Tuple{Int, Int}}}
     u::Vector{Float64}
     # The parameters: a copy (`pvalid`), or the id of the parameter scope
     # whose vector they were (`pscope`, D261), which needs no copy.
@@ -1481,11 +1541,12 @@ mutable struct BandCache
     pvalid::Bool
     pscope::UInt64
     vals::Vector{Float64}
+    only::Union{Nothing, Vector{NTuple{3, Int}}}
     const lock::ReentrantLock
     # Per executor thread, the caches of groups run on threads (`band_cache`).
     const threads::Vector{BandCache}
 end
-BandCache() = BandCache(false, NaN, (0, 0), nothing, nothing, Float64[], Float64[], false, UInt64(0), Float64[], ReentrantLock(), BandCache[])
+BandCache() = BandCache(false, NaN, (0, 0), nothing, nothing, nothing, Float64[], Float64[], false, UInt64(0), Float64[], nothing, ReentrantLock(), BandCache[])
 
 """
     band_cache(c::BandCache) -> BandCache
@@ -1694,7 +1755,7 @@ function hold!(op::PlannedOperator, u, p, t)
     return nothing
 end
 
-"""A located regime's values and the elements the switching document evaluated (`nothing` for all)."""
+"""A located regime's values and the elements the group reads, the only ones defined (`nothing` for all)."""
 struct LocatedPreset
     values::Vector{Float64}
     elements::Union{Nothing, Vector{Int}}
@@ -1730,8 +1791,8 @@ function trial_held(sample, h::HeldInputs)
     kept = get(tr.values, h, nothing)
     if kept === nothing
         v = sample()
-        # D212: use the located values where the switching document
-        # evaluated them and keep the fresh sample everywhere else.
+        # D212: use the located values where the group reads them and keep
+        # the fresh sample everywhere else.
         g = group_held(h)
         for (i, o) in enumerate(h.names)
             preset = get(tr.preset, o, nothing)
@@ -1750,7 +1811,7 @@ function trial_held(sample, h::HeldInputs)
                 end
             else
                 for (j, k) in enumerate(e)
-                    (valid === nothing || insorted(k, valid)) && (v[i][j] = pv[k])
+                    insorted(k, valid) && (v[i][j] = pv[k])
                 end
             end
         end
@@ -1766,8 +1827,9 @@ function trial_held(sample, h::HeldInputs)
 end
 
 """
-The values of `h`'s held observeds at `(u, p, t)`; use a compact sample
-when the producer can evaluate at the cells needed by the group's readers.
+The values of `h`'s held observeds at `(u, p, t)`: in a group, only the
+elements its leaves read, unless they are evaluated over the whole domain
+([`group_held`](@ref)).
 `F` is another document of the same inputs (split_explicit's `prior`,
 which no group runs).
 """
@@ -2073,7 +2135,7 @@ function rhs!(op::PlannedOperator, out, u, p, t)
 end
 
 """
-    with_band_values(f, op, u, p, t, on_miss = nothing)
+    with_band_values(f, op, u, p, t, on_miss = nothing; only = nothing)
 
 `f(vals)`, with `vals[k]` the value of the Jacobian document at band point
 `op.points[k]` at `(u, p, t)`. The latest full band can be reused when
@@ -2082,9 +2144,11 @@ Calls at the vector of the same live parameter scope skip the parameter
 comparison (D261).
 The callback may read `vals` only for the duration of the call. A caller that
 only needs a subset can supply `on_miss(du)` to read document slots directly
-without gathering or caching the full band.
+without gathering or caching the full band. With `only`, a leaf's points
+`(k, row, col)`, `vals` holds the values at those `k` alone, and a later call
+finds them only with the same list.
 """
-function with_band_values(f, op::PlannedOperator, u, p, t, on_miss = nothing)
+function with_band_values(f, op::PlannedOperator, u, p, t, on_miss = nothing; only = nothing)
     if !(eltype(u) <: Float64 && eltype(p) <: Float64)
         # Dual numbers (forward sensitivities): not cached.
         on_miss === nothing || return evaluate_kind(on_miss, op, :jac, u, p, t)
@@ -2100,8 +2164,8 @@ function with_band_values(f, op::PlannedOperator, u, p, t, on_miss = nothing)
     group = get(task_local_storage(), :esi_group_cells, nothing)
     sc = scope_of(p)
     hit, res = lock(c.lock) do
-        c.valid && c.t === tt && c.fkey == fkey && c.held === held && c.group === group &&
-            bitwise_same(c.u, u) && _band_params_same(c, sc, p) ? (true, f(c.vals)) : (false, nothing)
+        c.valid && c.t === tt && c.fkey == fkey && c.held === held && c.group === group && (c.only === nothing || c.only === only) &&
+            _band_state_same(c.u, u, c.slots) && _band_params_same(c, sc, p) ? (true, f(c.vals)) : (false, nothing)
     end
     hit && return res
     on_miss === nothing || return evaluate_kind(on_miss, op, :jac, u, p, tt)
@@ -2110,8 +2174,10 @@ function with_band_values(f, op::PlannedOperator, u, p, t, on_miss = nothing)
     return evaluate_kind(op, :jac, u, p, tt) do du
         lock(c.lock) do
             c.valid = false
-            _band_gather!(c.vals, du, op.points)
-            resize!(c.u, length(u)) .= u
+            _band_gather!(c.vals, du, op.points, only)
+            c.only = only
+            c.slots = group === nothing ? nothing : _band_state_slots(op, p)
+            _save_band_state!(c.u, u, c.slots)
             if sc === nothing
                 resize!(c.p, length(p)) .= p
                 c.pvalid, c.pscope = true, UInt64(0)
@@ -2124,6 +2190,31 @@ function with_band_values(f, op::PlannedOperator, u, p, t, on_miss = nothing)
     end
 end
 
+# Match evaluate_kind's choice of document, including shifted switching inputs.
+function _band_state_slots(op, p)
+    sw = length(p) > op.nparams ? op_switching(op) : nothing
+    d = sw === nothing || sw.jac === nothing ? op.jac : sw.jac.d
+    gc = group_cell_program(d)
+    return gc === nothing ? nothing : group_cell_slots(gc, d)
+end
+
+_save_band_state!(saved, u, ::Nothing) = resize!(saved, length(u)) .= u
+function _save_band_state!(saved, u, slots)
+    resize!(saved, length(slots))
+    for (j, (_, i)) in enumerate(slots)
+        saved[j] = i == 0 ? 0.0 : u[i]
+    end
+    return
+end
+
+_band_state_same(saved, u, ::Nothing) = bitwise_same(saved, u)
+function _band_state_same(saved, u, slots)
+    for (j, (_, i)) in enumerate(slots)
+        i == 0 || saved[j] === u[i] || return false
+    end
+    return true
+end
+
 # Whether the band cache `c` holds the values at the parameters `p`: under the
 # same live parameter scope, or by a bitwise comparison with its copy (D261).
 _band_params_same(c::BandCache, sc, p) =
@@ -2132,14 +2223,26 @@ _band_params_same(c::BandCache, sc, p) =
 # The Jacobian document's values at the band points `pts`, behind a function
 # barrier: `points` is a union field and the document's output abstractly
 # typed, and an iteration over either boxes every point.
-_band_gather!(vals, du, pts::DeferredPoints) = _band_gather!(vals, du, resolve(pts.data))
-function _band_gather!(vals::Vector{Float64}, du::AbstractVector{Float64}, pts::Vector{NTuple{3, Int}})
+_band_gather!(vals, du, pts, only) = _band_gather!(vals, du, point_vector(pts), only)
+function _band_gather!(vals::Vector{Float64}, du::AbstractVector{Float64}, pts::Vector{NTuple{3, Int}}, only::Vector{NTuple{3, Int}})
+    resize!(vals, length(pts))
+    for (k, _, _) in only
+        vals[k] = du[pts[k][1]]
+    end
+    return vals
+end
+function _band_gather!(vals::Vector{Float64}, du::AbstractVector{Float64}, pts::Vector{NTuple{3, Int}}, ::Nothing)
     resize!(vals, length(pts))
     @inbounds for (k, (s, _, _)) in enumerate(pts)
         vals[k] = du[s]
     end
     return vals
 end
+
+# The points a leaf's call gathers: in a group its own alone, since gathering
+# the operator's band for each group would read every cell's points once per
+# cell; else `nothing`, all of them, which the operator's other calls share.
+_group_points(pts) = get(task_local_storage(), :esi_group_cells, nothing) === nothing ? nothing : pts
 
 """Row offsets and band point indices in each row, in band order."""
 function points_by_row(points, n)
@@ -2197,7 +2300,8 @@ leaf's row and column (an entry in a column outside the leaf's DOFs is
 dropped, §8.3), and `structure` the leaf's storage (§8.3): its block size is
 the number of the leaf's state variables. `background` is the model state of
 the invocation it is bound to ([`with_background`](@ref)). `pool` holds the
-model-sized buffers of concurrent calls, shared by every invocation's binding.
+model-sized buffers of concurrent calls and `scratch` those its vectors are
+spread to, both shared by every invocation's binding.
 """
 struct LeafOperator{O <: PlannedOperator, B <: AbstractVector} <: AbstractOperator
     op::O
@@ -2208,6 +2312,7 @@ struct LeafOperator{O <: PlannedOperator, B <: AbstractVector} <: AbstractOperat
     background::B
     pool::Vector{Vector{Float64}}
     lock::ReentrantLock
+    scratch::ScratchVectors
 end
 
 opname(o::LeafOperator) = o.op.name
@@ -2237,7 +2342,7 @@ the leaf's `with_background` copies `u` once for all of its operators, or,
 in a group of a grouped subcycle, binds `u` itself). The buffer pool is kept.
 """
 function with_background(o::LeafOperator, u)
-    return LeafOperator(o.op, o.leaf, o.writes, o.points, o.structure, u, o.pool, o.lock)
+    return LeafOperator(o.op, o.leaf, o.writes, o.points, o.structure, u, o.pool, o.lock, o.scratch)
 end
 
 """`f(full)`, with `full` the model state: the leaf's `x` at its DOFs, the background elsewhere. `f` reads `full` and does not keep it."""
@@ -2268,7 +2373,7 @@ function with_full_state(f, o::LeafOperator, x)
         end
     end
     pool, lk = o.pool, o.lock
-    borrowed = lock(() -> isempty(pool) ? nothing : pop!(pool), lk)
+    borrowed = lock(() -> isempty(pool) ? nothing : pop!(pool), lk)::Union{Nothing, Vector{Float64}}
     full = borrowed === nothing ? similar(o.background) : borrowed
     try
         place!(copyto!(full, o.background), o.leaf.dofs, x)
@@ -2302,14 +2407,14 @@ end
 function jac!(o::LeafOperator, out, x, p, t)
     pts = point_vector(o.points)
     return with_full_state(o, x) do u
-        with_band_values(vals -> _band_entries!(out, vals, pts), o.op, u, p, t)
+        with_band_values(vals -> _band_entries!(out, vals, pts), o.op, u, p, t; only = _group_points(pts))
     end
 end
 
 function jvp_u!(o::LeafOperator, out, x, p, t, v)
     pts = point_vector(o.points)
     return with_full_state(o, x) do u
-        with_band_values(vals -> _band_jvp!(out, vals, pts, v, Val(true)), o.op, u, p, t)
+        with_band_values(vals -> _band_jvp!(out, vals, pts, v, Val(true)), o.op, u, p, t; only = _group_points(pts))
     end
 end
 
@@ -2333,26 +2438,26 @@ end
 function vjp_u!(o::LeafOperator, out, x, p, t, w)
     pts = point_vector(o.points)
     return with_full_state(o, x) do u
-        with_band_values(vals -> _band_vjp!(out, vals, pts, w, Val(true)), o.op, u, p, t)
+        with_band_values(vals -> _band_vjp!(out, vals, pts, w, Val(true)), o.op, u, p, t; only = _group_points(pts))
     end
 end
 
 """`vjp_p` of a leaf's operator: the leaf's cotangent `w` is spread to the model state, zero at the states the leaf does not advance."""
 function vjp_p!(o::LeafOperator, out, x, p, t, w)
     return with_full_state(o, x) do u
-        wm = zeros(length(u))
-        place!(wm, o.leaf.dofs, w)
-        vjp_p!(o.op, out, u, p, t, wm)
+        with_spread(wm -> vjp_p!(o.op, out, u, p, t, wm), o, w, length(u))
     end
 end
 
-"""A leaf-sized vector `v` spread to the model state, zero at the states the leaf does not advance."""
-function _spread_leaf(o::LeafOperator, v, N)
-    vm = zeros(N)
-    place!(vm, o.leaf.dofs, v)
-    return vm
+"""`f(vm)`, with `vm` the leaf-sized vector `v` spread to the model state's `N` DOFs, zero at the states the leaf does not advance. `f` does not keep it."""
+with_spread(f, o::LeafOperator, v, N) = with_zeros(vm -> f(place!(vm, o.leaf.dofs, v)), o.scratch, N)
+
+"""`f(pairs)`, with the vectors of the stage pairs `μ` spread as [`with_spread`](@ref) spreads one."""
+function with_spread_pairs(f, o::LeafOperator, μ, N)
+    return with_zeros(o.scratch, N, 2 * length(μ)) do vs
+        f([(place!(vs[2i - 1], o.leaf.dofs, m), w isa Number ? w : place!(vs[2i], o.leaf.dofs, w)) for (i, (m, w)) in enumerate(μ)])
+    end
 end
-_spread_pairs(o::LeafOperator, μ, N) = [(_spread_leaf(o, m, N), w isa Number ? w : _spread_leaf(o, w, N)) for (m, w) in μ]
 
 # The second-order calls of a leaf's operator: the leaf's vectors spread to
 # the model state; a u-shaped output is read at the leaf's DOFs.
@@ -2363,16 +2468,16 @@ for (call, kind, ushaped, time) in (
     @eval function $call(o::LeafOperator, out, x, p, t, μ)
         return with_full_state(o, x) do u
             N = length(u)
-            pairs = $time ? [(_spread_leaf(o, μ, N), 1.0)] : _spread_pairs(o, μ, N)
-            if $ushaped
-                om = zeros(N)
-                _hvp!(o.op, $kind, om, u, p, t, pairs)
-                @inbounds for (i, d) in enumerate(o.leaf.dofs)
-                    out[i] += om[d]
+            spread = $time ? (g -> with_spread(νm -> g([(νm, 1.0)]), o, μ, N)) : (g -> with_spread_pairs(g, o, μ, N))
+            spread() do pairs
+                $ushaped || return _hvp!(o.op, $kind, out, u, p, t, pairs)
+                with_zeros(o.scratch, N) do om
+                    _hvp!(o.op, $kind, om, u, p, t, pairs)
+                    @inbounds for (i, d) in enumerate(o.leaf.dofs)
+                        out[i] += om[d]
+                    end
+                    out
                 end
-                out
-            else
-                _hvp!(o.op, $kind, out, u, p, t, pairs)
             end
         end
     end
@@ -2438,7 +2543,7 @@ function bind_planned_leaf(ops, prob, id; nown = length(ops), jac_indices = 1:no
         # A restricted operator's points in another group's rows are dropped.
         project() = leaf_points(o, loc, leaf.dofs)
         pts = o.points isa DeferredPoints ? DeferredPoints{3}(project) : project()
-        LeafOperator(o, leaf, loc[o.writes], pts, st, bg, Vector{Float64}[], ReentrantLock())
+        LeafOperator(o, leaf, loc[o.writes], pts, st, bg, Vector{Float64}[], ReentrantLock(), ScratchVectors())
     end
     return AbstractOperator[bound...], leaf
 end
