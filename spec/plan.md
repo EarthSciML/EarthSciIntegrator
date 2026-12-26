@@ -772,7 +772,7 @@ A leaf or `coupled` node is written with exactly these keys:
 | `uses_increment` | when given | bindings in written order (§7.1, spec/run-config.md §4.12) |
 | `control` | always | object below |
 | `jacobian` | methods that form $J$ (Rosenbrock, SDIRK, `IMEXEuler`, `Theta`) | given, or `symbolic` |
-| `linsolve` | methods that form $J$ | object form with every option this spec defaults: `{"block_lu": {"pivot": P, "refine": R}}` (defaults `true`, 0), `{"sparse_block_lu": {"refine": R}}` (0), `{"static_block_lu": {}}` (D246), `{"dense_lu": {}}`, `{"banded": {}}`, `{"block_tridiagonal": {}}`, `{"matrix_free": {}}`; Krylov options as given |
+| `linsolve` | methods that form $J$ | object form with every option this spec defaults: `{"block_lu": {"pivot": P, "refine": R}}` (defaults `true`, 0), `{"sparse_block_lu": {"refine": R}}` (0), `{"static_block_lu": {}}` (D246), `{"dense_lu": {}}`, `{"banded": {}}`, `{"block_tridiagonal": {}}`, `{"matrix_free": {}}`; Krylov options as given (the defaults of an absent one are spec/methods.md §4.5's on a leaf and §15.3's on a `solve` node) |
 | `domain` | always | `{"on_violation": V, "check_stages": B}` (defaults `reject`, `false`) plus `nonnegative` when given or when a state the leaf advances has the model bound `lb` 0 alone (the union, spec/run-config.md §4.2, D95) |
 | `imex`, `implicit_solve` | `IMEXEuler` | `imex` as lists of operator names in leaf order, a locality name expanded to the leaf's operators of that class; `implicit_solve` given or `converged` |
 | `implicit_solve` | `BackwardEuler`, when given | as given (D166: `"linearized"` is one linearly implicit step, spec/methods.md §6) |
@@ -884,7 +884,7 @@ For every leaf and `coupled` node, by id, all five roles (spec/run-config.md §7
 
 A precision refusal is reported at the precision entry that set the offending role, `/precision/<key>` (for a role left unset, the entry that set the role it defaults from; for mixed declarations with no entry setting `state`, the leaf's pointer, §7.1). For a leaf whose `alg` is given, the classical-Rosenbrock check runs here; for a leaf whose `alg` is `"auto"`, it runs after §5.5.3 resolves the method (§4 "Order of refusals").
 
-A runtime refuses, when it loads the plan, a plan with a role it does not implement, and never runs it in another precision; which roles a runtime implements is a property of its stage (D307).
+A runtime refuses, when it loads the plan, a plan with a role it does not implement, and never runs it in another precision; which roles a runtime implements is a property of its stage (D307). A runtime that implements `factors: f32` does so for the leaves spec/methods.md §4.5 defines it for (`block_lu`, every other role `f64`), and refuses it on any other. It also refuses there a `block_lu.refine` above 0 on a leaf whose `factors` role is not below `rhs`. Neither is a planner refusal: the planner writes the roles and options as resolved.
 
 ### 7.6 Checkpoint schedule
 
