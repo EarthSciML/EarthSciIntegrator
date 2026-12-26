@@ -11,12 +11,13 @@ from pathlib import Path
 import numpy as np
 from jsonschema import Draft202012Validator
 
-from ..adjoint import gradient
+from ..adjoint import Gradient, gradient
+from ..adjoint.objective import adjoint_of, differentiated
 from ..errors import IntegratorError, RunError, UnsupportedError
 from ..host.driver import run
 from ..host.results import ForwardRun, write_result
 from ..host.tape import write_tape
-from ..problem import RunOptions
+from ..problem import RunOptions, RunSpec
 from .cases import Case, Plans, Suite, build_case, load_cases, load_expected, skipped_construct
 from .checks import check_case, gradient_refusal, reason_not_made
 
@@ -48,15 +49,23 @@ def run_case(case: Case, out: str | PathLike[str], plans: Plans | None = None) -
     if tape is None:
         raise RunError("the run kept no tape")
     result_path.parent.mkdir(parents=True, exist_ok=True)
-    derivative = None if made is None else (made.functional, {"u0": made.u0, "p": made.p})
+    columns: np.ndarray | slice = slice(None)
     if case.layout is not None:
         columns = np.concatenate([spec.problem.layout.positions(name) for name in case.layout])
         result = replace(result, states=result.states[:, columns])
-        if made is not None and made.u0 is not None:
-            derivative = made.functional, {"u0": made.u0[columns], "p": made.p}
+    derivative = None
+    if made is not None:
+        u0 = None if made.u0 is None else made.u0[columns]
+        derivative = made.functional, {"u0": u0, "p": _matched(made, spec)}
     write_result(result, case.id, result_path, derivative=derivative)
     write_tape(tape, tape_path)
     return result
+
+
+def _matched(made: Gradient, spec: RunSpec) -> np.ndarray | None:
+    """Return the derivatives by the parameters that `adjoint.wrt` matches, and no others."""
+    _, matched = differentiated(adjoint_of(spec), spec.problem)
+    return None if made.p is None else made.p[matched]
 
 
 def run_cases(cases: Sequence[Case], out: Path, plans: Plans | None = None) -> int:
