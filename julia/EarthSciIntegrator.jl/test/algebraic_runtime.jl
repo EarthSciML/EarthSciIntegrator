@@ -480,24 +480,32 @@ end
         # first stable root, whatever the share. Just below cell 1's unstable
         # root the flow falls back to the first.
         want = [0.12722830699125282, 0.14639355366290574]
-        run, _ = _run_case("salt_dip", "newton")
-        @test run.retcode == "SolveFailure"
-        function limited(share, z0)
+        function dip(change!, z0 = 0.0)
             return mktempdir() do dir
                 model = JSON.parsefile(joinpath(PFIX, "salt_dip", "model.esm"))
                 model["models"]["Salt"]["variables"]["z"]["default"] = z0
                 write(joinpath(dir, "model.esm"), JSON.json(model))
                 rc = JSON.parsefile(joinpath(PFIX, "salt_dip", "step_limit.run.json"))
-                rc["schedule"]["method"]["ptc"]["step_limit"] = share
+                change!(rc["schedule"]["method"])
                 write(joinpath(dir, "dip.run.json"), JSON.json(rc))
                 out = joinpath(dir, "plan")
                 AR.write_plan(AR.plan(joinpath(dir, "dip.run.json")), out)
                 run, pp = AR.build_plan_run(out)
                 AR.forward!(run; history = true)
-                @test run.retcode == "Success"
-                @test isapprox(_end(run, pp, "Salt.z"), want; atol = 1.0e-9, rtol = 0)
-                return _solve_record(run).iterations
+                return run, pp
             end
+        end
+        run, _ = dip() do method
+            delete!(method, "ptc")
+            method["newton"] = Dict{String, Any}()
+            method["linesearch"] = "backtracking"
+        end
+        @test run.retcode == "SolveFailure"
+        function limited(share, z0)
+            run, pp = dip(method -> method["ptc"]["step_limit"] = share, z0)
+            @test run.retcode == "Success"
+            @test isapprox(_end(run, pp, "Salt.z"), want; atol = 1.0e-9, rtol = 0)
+            return _solve_record(run).iterations
         end
         for (n, most) in ((8, 25), (16, 35), (64, 80))
             @test limited(1 / n, 0.0) <= most

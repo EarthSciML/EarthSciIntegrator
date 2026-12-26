@@ -4,12 +4,8 @@ Two independent cells solved by one solve node (D313): `Salt.z`, bounded by 0 an
 
 **Operator `salt`.** kind `algebraic`, locality `pointwise`, a block structure of one element per cell (`block_diagonal`), so `linsolve` resolves to `block_lu` (spec/plan.md §5.5.3) and each cell is a block of the solve's linear systems.
 
-## newton
-
-The solve node (`newton` `{}`, `linesearch` `backtracking`, `scale` 1e-3, `step_scope` `"block"`, `converged.residual` 1e-10, `maxiter` 200, `warm_start` `initial`).
-
 ## step_limit
 
-As `newton` with `ptc` in its place: `dt0` 1e-3 and `growth` 2, the defaults, and `step_limit` 0.0625, as given; no `linesearch` in effect.
+The solve node (`ptc` with `dt0` 1e-3 and `growth` 2, the defaults, and `step_limit` 0.0625, as given; `scale` 1e-3, `step_scope` `"block"`, `converged.residual` 1e-10, `maxiter` 200, `warm_start` `initial`). The runtimes' tests put Newton with backtracking in its place and check that the solve fails.
 
-**Derived.** salt.jacobian.esm, salt.residual.esm in every case.
+**Derived.** salt.jacobian.esm, salt.residual.esm.

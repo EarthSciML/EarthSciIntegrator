@@ -422,7 +422,12 @@ fn block_steps() {
 #[test]
 fn step_limit_reaches_the_first_stable_root() {
     let want = [0.12722830699125282, 0.14639355366290574];
-    let failed = run_variant("salt_dip", "newton", "salt_dip_newton", |_, _| {});
+    let failed = run_variant("salt_dip", "step_limit", "salt_dip_newton", |_, cfg| {
+        let method = cfg["schedule"]["method"].as_object_mut().unwrap();
+        method.remove("ptc");
+        method.insert("newton".into(), json!({}));
+        method.insert("linesearch".into(), json!("backtracking"));
+    });
     assert!(matches!(failed, Err(Error::Run(ref m)) if m.contains("SolveFailure")));
     for (n, most) in [(8, 25), (16, 35), (64, 80)] {
         let (run, lp) = run_variant(
