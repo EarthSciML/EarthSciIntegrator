@@ -71,6 +71,7 @@ from earthsci_integrator.schedule import (
     UnderrelaxFrozen,
     walk,
 )
+from earthsci_integrator.version import SPEC_VERSION
 from hand_built import Formula, context_of
 
 CONFORMANCE = Path(__file__).parents[2] / "tests" / "conformance"
@@ -133,8 +134,15 @@ def raw_kinds(raw):
 @pytest.mark.parametrize("name", INVALID)
 def test_an_invalid_run_configuration_is_refused_where_its_defect_is(name):
     raw = read(CONFORMANCE / "run-configs" / "invalid" / name)
-    with pytest.raises(ConfigError, match=r"^run_config_invalid: ") as error:
-        parse_run_config(raw, problem())
+    defect = schema_problem(raw, "run-config")
+    assert defect is not None
+    if raw.get("esm_integrator", SPEC_VERSION) != SPEC_VERSION:
+        with pytest.raises(ConfigError, match="version_unsupported"):
+            parse_run_config(raw, problem())
+    else:
+        with pytest.raises(ConfigError) as error:
+            parse_run_config(raw, problem())
+        assert str(error.value) == f"run_config_invalid: {defect}"
     # The manifest names the locations as JSON paths, the message as a JSON pointer.
     expected = INVALID[name]
     pointers = [
@@ -145,10 +153,10 @@ def test_an_invalid_run_configuration_is_refused_where_its_defect_is(name):
     if "additionalProperties" in keywords:
         keywords.add("unevaluatedProperties")
     assert any(
-        str(error.value).startswith(f"run_config_invalid: at {pointer!r}: {keyword}: ")
+        defect.startswith(f"at {pointer!r}: {keyword}: ")
         for pointer in pointers
         for keyword in keywords
-    ), str(error.value)
+    ), defect
 
 
 def test_another_version_is_refused_before_its_structure_is_checked():
