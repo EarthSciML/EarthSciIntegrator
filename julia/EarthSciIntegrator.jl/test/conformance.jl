@@ -305,8 +305,10 @@ end
     E = EarthSciIntegrator
     cache = E.BandCache()
     p = [1.0]
-    b = (; op = (; cache), slots = nothing, u = [0.0], vals = [2.0], only = nothing,
-        p = copy(p), pvalid = true, t = 0.0, fkey = (0, 0), held = nothing)
+    b = (;
+        op = (; cache), slots = nothing, u = [0.0], vals = [2.0], only = nothing,
+        p = copy(p), pvalid = true, t = 0.0, fkey = (0, 0), held = nothing,
+    )
     E.with_param_scope(p) do
         E.put_bands!(Any[b], p)
         @test cache.pscope == E.scope_of(p).id
