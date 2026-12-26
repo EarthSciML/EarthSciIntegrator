@@ -151,6 +151,10 @@ static NO_ARRAY_SLOTS: ArraySlots = ArraySlots {
     fields: Vec::new(),
 };
 
+/// Only arrays the integrator binds itself need slots in a lifted plan.
+static NO_HOST_SLOTS: std::sync::LazyLock<ArraySlots> =
+    std::sync::LazyLock::new(|| named_slots::<&str>([]));
+
 impl ArraySlots {
     /// These slots plus the integrator's own names and field patterns.
     fn with(&self, extra: &BTreeSet<String>, fields: &[String]) -> ArraySlots {
@@ -6102,8 +6106,8 @@ pub(crate) enum LiftedFiles<'a> {
 impl<'a> LiftedFiles<'a> {
     fn files(self) -> PlanFiles<'a> {
         match self {
-            Self::Dir(dir) => PlanFiles::Dir(dir, &NO_ARRAY_SLOTS),
-            Self::Memory(files) => PlanFiles::Memory(files, &NO_ARRAY_SLOTS),
+            Self::Dir(dir) => PlanFiles::Dir(dir, &NO_HOST_SLOTS),
+            Self::Memory(files) => PlanFiles::Memory(files, &NO_HOST_SLOTS),
         }
     }
 

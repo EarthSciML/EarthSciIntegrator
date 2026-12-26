@@ -489,15 +489,10 @@ impl<T: Scalar> LiftedSpec<T> {
             chunk: 1,
         };
         for (c, cell) in out.cells.iter().enumerate() {
-            let (u, p) = cell.start();
-            out.check(&u, &p).map_err(|e| out.at_cell(c, e))?;
+            let (_, p) = cell.start();
+            check_fixed_parameters(&out.spec.problem, &p).map_err(|e| out.at_cell(c, e))?;
         }
         Ok(out)
-    }
-
-    fn check(&self, u: &[T], p: &[f64]) -> Result<(), Error> {
-        check_fixed_parameters(&self.spec.problem, p)?;
-        self.spec.check_initial_state(u)
     }
 
     /// [`set`](Self::set) for every cell, from an array with one object of
@@ -574,7 +569,8 @@ impl<T: Scalar> LiftedSpec<T> {
             slots.copy_from_slice(&x);
         }
         let u = scalars(&u);
-        self.check(&u, &p)?;
+        check_fixed_parameters(problem, &p)?;
+        self.spec.check_initial_state(&u)?;
         Ok((u, p))
     }
 
@@ -808,6 +804,10 @@ impl<T: Scalar> LiftedSpec<T> {
     {
         let spec = &self.spec;
         let mut rows = vec![0.0; inputs.width * self.chunk.min(start.len())];
+        for (c, (u, _)) in start.iter().enumerate() {
+            spec.check_initial_state(u)
+                .map_err(|e| self.at_cell(c, e))?;
+        }
         let profiled = crate::profile::run(false);
         let nodes = || crate::profile::register_nodes(spec.schedule.profile_nodes());
         let _profile = crate::profile::enter(profiled.as_ref().map(|_| nodes()));
@@ -840,10 +840,13 @@ impl<T: Scalar> LiftedSpec<T> {
         for (c, cell) in now.iter().enumerate() {
             save(t0, c, &cell.u)?;
         }
-        let wanted = |t: f64| spec.output_times.iter().any(|x| x.to_bits() == t.to_bits());
         let whole = 0..spec.schedule.root_children();
         for (k, ends) in spec.bounds.windows(2).enumerate() {
             let (ta, tb) = (ends[0], ends[1]);
+            let wanted = spec
+                .output_times
+                .binary_search_by(|x| x.total_cmp(&tb))
+                .is_ok();
             for (i, chunk) in now.chunks_mut(self.chunk).enumerate() {
                 let first = i * self.chunk;
                 if inputs.width > 0 {
@@ -891,7 +894,7 @@ impl<T: Scalar> LiftedSpec<T> {
                     for (t, u) in &step.stop_states {
                         save(*t, c, u)?;
                     }
-                    if wanted(tb) {
+                    if wanted {
                         save(tb, c, &cell.u)?;
                     }
                 }
