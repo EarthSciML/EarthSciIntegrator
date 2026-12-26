@@ -943,6 +943,42 @@ end
     end
     run, pp, _ = _tt_run(_tf_config(0.37, 1.0e-4, ["Box.path"], ["Box.path"]), model)
     @test _tt_values(run, pp, "Box.x") ≈ [0.7, 1.4] atol = 1.0e-8 rtol = 0
+
+    # With no monitor (late's comparison starts at zero), the first
+    # probe at 1e-4 sees path alone and the margin sees late alone.
+    model = _tf_model()
+    vars = model["models"]["Box"]["variables"]
+    vars["x"]["default"] = 1.0
+    vars["xc"]["default"] = [1.00005, 1.00005]
+    vars["rate_drop"]["default"] = 1.0
+    for e in model["models"]["Box"]["equations"]
+        if e["lhs"] == "path"
+            e["rhs"]["expr"]["args"][1]["args"][1] = op("-", at("code"), at("late"))
+        elseif e["lhs"] == "late"
+            product = op("*", op("-", at("x"), 1), op("-", at("x"), 1.000100005))
+            e["rhs"]["expr"]["args"][1] = op(">", product, 0)
+        end
+    end
+    flags = ["Box.path", "Box.late"]
+    run, pp, _ = _tt_run(_tf_config(1.0, 1.0e-4, flags, flags), model)
+    @test _tt_values(run, pp, "Box.x") ≈ [1.00005, 1.00005] atol = 2.0e-8 rtol = 0
+
+    # `path` alone at that probe's midpoint, neither at its end, `late` alone
+    # at the margin: `code` is 1 for x - 1 in (4e-5, 6e-5], 2 past 1.00005e-4
+    # and else 0, and an `==` has no switching function to narrow the bracket.
+    past(o, a, b) = op("ifelse", op(">", at("x"), 1.0 + o), a, b)
+    is(v) = op("ifelse", op("==", at("code"), v), 1, 0)
+    for e in model["models"]["Box"]["equations"]
+        if e["lhs"] == "code"
+            e["rhs"]["expr"] = past(1.00005e-4, 2, past(6.0e-5, 0, past(4.0e-5, 1, 0)))
+        elseif e["lhs"] == "path"
+            e["rhs"]["expr"] = is(1)
+        elseif e["lhs"] == "late"
+            e["rhs"]["expr"] = is(2)
+        end
+    end
+    run, pp, _ = _tt_run(_tf_config(1.0, 1.0e-4, flags, flags), model)
+    @test _tt_values(run, pp, "Box.x") ≈ [1.00004, 1.00004] atol = 2.0e-8 rtol = 0
 end
 
 @testset "a located regime that only held ones read need not be held" begin

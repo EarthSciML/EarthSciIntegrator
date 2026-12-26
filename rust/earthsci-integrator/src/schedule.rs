@@ -44,10 +44,8 @@ use std::sync::Arc;
 pub const DEFAULT_GROUP_LANES: usize = 64;
 
 /// The default fewest groups a lock-step batch must hold for a grouped
-/// subcycle to run in lock-step batches (D232): 8, the smallest lane-program
-/// call above one lane. A smaller batch's calls are of one lane each, so it
-/// would pay for building lane programs and gain nothing; its groups run
-/// alone instead.
+/// subcycle to run in lock-step batches (D232). This threshold is
+/// independent of the configured lane-program call sizes.
 pub const DEFAULT_MIN_LOCKSTEP_LANES: usize = 8;
 
 /// The size of a grouped subcycle's lock-step batches (D232) with `lanes`
@@ -4287,7 +4285,10 @@ fn run_pooled_group_batch(
 }
 
 /// Refuse changes to the immutable values baked into a document's build.
-fn check_fixed_parameters<T: Scalar>(problem: &ToyProblem<T>, p: &[f64]) -> Result<(), Error> {
+pub(crate) fn check_fixed_parameters<T: Scalar>(
+    problem: &ToyProblem<T>,
+    p: &[f64],
+) -> Result<(), Error> {
     let fixed = problem
         .operators
         .iter()
@@ -5324,7 +5325,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 runs[usize::from(switched)] = Some(run);
                 if switched {
                     several = l.several(masks, ra, &[&rmx, &r]);
-                    rhi = Some(r);
+                    rhi = Some((rmx, r));
                 }
             }
             let width = loc.hi() - loc.lo();
@@ -5352,7 +5353,9 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 } else {
                     (h, rb.clone(), None)
                 };
-                let done = width <= fine || !l.several(masks, ra, &[&past]);
+                // The margin can replace the first switch with another.
+                let (mid, end) = rhi.as_ref().map_or((rm, &rb), |(m, r)| (m, r));
+                let done = width <= fine || !l.several(masks, ra, &[mid, end, &past]);
                 if inside {
                     crate::lanes::count(&LOCATE_STATS[if done { 3 } else { 2 }], 1);
                 }
@@ -5363,7 +5366,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                     }
                     // Back in the start's regime there: the switched
                     // iterate stands.
-                    return Ok((loc.lo(), loc.hi(), rhi.unwrap_or(rb), runs));
+                    return Ok((loc.lo(), loc.hi(), rhi.map_or(rb, |(_, r)| r), runs));
                 }
                 // Another switch right after the first: only the fine
                 // tolerance tells whether rounding separates them.
@@ -7762,7 +7765,7 @@ impl<T: Scalar> RunSpec<T> {
 
     /// Reject D229 placeholders the run did not replace. Algebraic
     /// unknowns can receive their values from the schedule's solves.
-    fn check_initial_state(&self, u: &[T]) -> Result<(), Error> {
+    pub(crate) fn check_initial_state(&self, u: &[T]) -> Result<(), Error> {
         for (i, (given, default)) in u.iter().zip(&self.problem.u0).enumerate() {
             if default.is_nan()
                 && given.to_f64().is_nan()
@@ -8250,7 +8253,7 @@ impl<T: Scalar> RunSpec<T> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn macro_step_with<'s>(
+    pub(crate) fn macro_step_with<'s>(
         &self,
         k: usize,
         u: &mut [T],

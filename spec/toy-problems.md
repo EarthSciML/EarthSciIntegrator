@@ -191,7 +191,7 @@ A located switch at a jump: the switching function of a held regime reads anothe
 - Index set `cell` (2). State $x$, $x(0) = 0$; the regimes $\mathrm{code} = $ `ifelse(x > xc, 1, 0)`, $\mathrm{path} = $ `ifelse(code > 0.5, 1, 0)` and $\mathrm{late} = $ `ifelse(x > xc (1 + eps), 1, 0)`, each written elementwise ($x_c = (1, 1.5)$, $\epsilon = 4 \times 10^{-15}$). The rate is $x' = 1 - c\,\mathrm{path}\,(1 - \mathrm{late})$ with $c=2$. `path`'s switching function is $\mathrm{code} - 1/2$, which jumps from $-1/2$ to $1/2$ where $x$ crosses $x_c$. Taking `path` and `late` as one switch, $x = t$; in the band between them, $\epsilon x_c$ wide, $x' = -1$. On $[0, 2]$ with `step.dt` 1.
 - Schedule: a subcycle with `group` `["cell"]`, `limits` `[{"max": M}]`, `resolution` `"none"` and `tolerance` `{"reltol": r, "abstol": 1e-8, "hold": ["Box.path", "Box.late"], "locate": ["Box.path", "Box.late"]}` over the ROS2 leaf over `Box.x` (`dt` `step`, `dense_lu`, `dt_scope` `global`).
 - The location brackets the jump of `path` to the location tolerance ($r$ of the trial, D312). The run a margin past the bracket (D303) sees both switches, the event trial ends there, and the next trial starts in that regime.
-- Checks, for $M \in \{0.5, 0.37, 0.23\}$ and $r \in \{10^{-3}, 10^{-4}\}$: $x(2)$ within $10^{-9}$ of 2, two located switches and two runs past them (one per cell). With $\epsilon=10^{-8}$, $r = 10^{-4}$, $M = 0.37$, $c=1$ and $x_c=(0.7, 1.4)$, the first switch stalls $x$ at $x_c$ and the later threshold, beyond the margin, stays inactive. So it does with both thresholds in one regime: `path` 0, 1 and 2, $x' = 1 - \mathrm{path}\,(2 - \mathrm{path})$, `path` alone held and located.
+- Checks, for $M \in \{0.5, 0.37, 0.23\}$ and $r \in \{10^{-3}, 10^{-4}\}$: $x(2)$ within $10^{-9}$ of 2, two located switches and two runs past them (one per cell). With $\epsilon=10^{-8}$, $r = 10^{-4}$, $M = 0.37$, $c=1$ and $x_c=(0.7, 1.4)$, the first switch stalls $x$ at $x_c$ and the later threshold, beyond the margin, stays inactive. So it does with both thresholds in one regime: `path` 0, 1 and 2, $x' = 1 - \mathrm{path}\,(2 - \mathrm{path})$, `path` alone held and located. Without monitors, from $x(0) = 1$ with $c = 1$, $M = 1$ and $r = 10^{-4}$, $x$ stops at the first threshold of a `path` that has returned to 0 where the margin sees only `late`: one that is 1 at the first iterate's end, and one that is 1 only at its midpoint (spec/methods.md §18.6: the iterate and the margin are read together).
 - Located without being held: `locate` `["Box.path", "Box.late", "Box.code"]` with `hold` `["Box.path", "Box.late"]` plans, `code` (read by `path`'s definition alone) having the switching function $x - x_c$; `locate` `["Box.path", "Box.late"]` with `hold` `["Box.path"]` is `subcycle_locate_invalid` at the second entry, `late` being read by the leaf. The planner also refuses unheld `code` when a frozen tendency of the leaf reads it.
 
 ### 1.22 `kept_chord` (D310)
@@ -403,3 +403,40 @@ M3's runtime cases (spec/partitioning.md §9) run small reseact-shaped problems 
 `photostationary_cells` (§1.4, its `.esm` of §4.1) runs one `TRBDF2` leaf (`reltol` 1e-6, `abstol` 1e-9, 3 shards) on $[0, 3600]$ with `step.dt` 600 and output every 600 s, as `m3.photostationary_cells.global` and `m3.photostationary_cells.cell`; the second checks `scope_agreement` with the first at 1e-5. Its cells' photolysis is phase-shifted, so their step sequences differ under `cell`.
 
 `cross_language` uses `rtol` 1e-9 and `rtol_steps_differ` 1e-3 throughout. The `Rosenbrock23` cases need the time-derivative document (spec/plan.md §6.7), since the chemistry depends on $t$; the `TRBDF2` cases do not.
+
+## 6. Iterative and single-precision linear solves on a leaf
+
+Cases that pin spec/methods.md §4.5 across runtimes. They use the M1 problems (§1) and join `m1/cases.json`, through its generator, with the first runtime that can run them. No file holds them until then. A runtime that refuses the feature skips them and names it.
+
+**The check `linsolve_agreement`** (tier 2, each runtime on its own). The case's run config is run a second time with every precision role `f64` and another `linsolve`: `dense_lu` for the `gmres` cases, the same `block_lu` without refinement for the single-precision ones. Both runs have a fixed `dt`, so they take the same steps. The output states agree to `rtol`, relative to the largest magnitude of each state component over the run, as for `reference`. The steps are fixed because an adaptive leaf's error estimate can be a small difference of stage values, which turns differences in the last digits of a solve into other step sizes.
+
+**GMRES.** `advection_reaction` (§1.5) as one leaf over `transport` and `reaction`: 128 unknowns, coupled along the grid and between the species, so `block_lu` cannot take it. Interval $[0, 1/2]$, `dt` 0.05, or 0.01 for `IMEXEuler`, with `reaction` explicit and `transport` implicit. The gradient is that of `advection_reaction.lie.gradient`.
+
+| Case | Methods | `gmres` options | Checks |
+|---|---|---|---|
+| `gmres.ilu0` | `Rodas4`, `Rosenbrock23`, `TRBDF2`, linearized `BackwardEuler`, `IMEXEuler` converged and linearized | none given | `linsolve_agreement`, `dot_product`, `invariant` and `cross_language`, all $10^{-10}$ |
+| `gmres.restarted` | `Rodas4`, `TRBDF2` | `precond` `none`, `restart` 20, `maxiter` 500 | the same |
+| `gmres.loose` | `Rodas4`, `TRBDF2` | `rtol` $10^{-8}$ | `linsolve_agreement` and `dot_product`, both $10^{-6}$ |
+| `gmres.missed` | `Rodas4`, `TRBDF2` | `precond` `none`, `maxiter` 3 | the run fails in its first step, with `Unstable` for `Rodas4` and `ConvergenceFailure` for `TRBDF2` |
+| `gmres.fallback` | `Rodas4`, `TRBDF2` | `precond` `none`, `maxiter` 8, `fallback` `bjacobi_ilu0` | `linsolve_agreement` $10^{-10}$; the same config without `fallback` fails, with the codes of `gmres.missed` |
+
+Additional checks at the leaf solver boundary:
+
+- `gmres.defaults`: for 1024 unknowns and omitted limits, check a cycle capacity of 30 and a total budget of 300. With `restart` and `maxiter` both 1024, check a single cycle of up to 1024 iterations.
+- `gmres.scope`: take one fixed linearized `BackwardEuler` step of length 1 on two independent scalar cells with $u(0)=(1,1)$ and decay rates 1 and 2. With `precond` `none` and `maxiter` 1, `cell`, `shard` (both cells together) and `global` all succeed with $(1/2,1/3)$ to $10^{-12}$.
+- `gmres.zero`: on the matrix of `gmres.ilu0`, a zero right-hand side and a zero transpose seed each return zero in zero iterations.
+- `gmres.transpose`: for a converged implicit stage with $W_i = \mathrm{diag}(1,2)$ in one system, $R_i=(1,1)$, `precond` `none`, `rtol` 0.5 and `maxiter` 1, the relative residual $1/\sqrt{10}$ passes the forward linear test but MUST end the reverse pass with a leaf and step error.
+
+That an adaptive leaf rejects such a step is tested on one step attempt and not by a run: an attempt whose solve misses its tolerance is rejected and proposes $h\, q_{\min}$ (Rosenbrock) or $h/2$ (Newton).
+
+**Single precision.** `photostationary_cells` (§1.4) with `block_lu` without pivoting, `factors: f32` and `dt` 60.
+
+| Case | Methods | `refine` | Checks |
+|---|---|---|---|
+| `single.unrefined` | `Rosenbrock23`, `TRBDF2` | 0 | `linsolve_agreement` and `dot_product`, both $10^{-6}$; for `Rosenbrock23` also a difference above $10^{-12}$ from the f64 run, which a runtime that computed in f64 without saying so (spec/plan.md §7.5) would not have |
+| `single.one` | `Rosenbrock23`, `TRBDF2` | 1 | `dot_product` $10^{-10}$ |
+| `single.refined` | `Rosenbrock23`, `TRBDF2` | 2 | `linsolve_agreement`, `dot_product` and `invariant`, all $10^{-12}$, and `cross_language` $10^{-10}$ |
+
+For `single.missed`, test the implicit adjoint at a converged stage with unit scaling ($h\gamma=1$), one block $W_i = ((1,1),(1,1+3\cdot 2^{-25}))$ (rows), $R_i=(1,-1)$ and `refine` 0. The rounded block is nonsingular but the f64 residual misses the limit. Require an error naming the leaf and step.
+
+**Refusals**, when the plan is loaded or the leaf is built, each naming the option: `refine` 2 with f64 factors; `factors: f32` with `gmres`; `gmres` with `fallback` `asm_lu`.

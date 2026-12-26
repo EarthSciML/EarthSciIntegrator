@@ -165,6 +165,50 @@ fn a_switch_takes_the_regime_past_it() {
     for (&xi, xc) in last(&out, &spec, "Box.x").iter().zip([0.7, 1.4]) {
         assert!((xi - xc).abs() < 1e-8, "one regime: x {xi} vs {xc}");
     }
+
+    // With no monitor (late's comparison starts at zero), the first
+    // probe at 1e-4 sees path alone and the margin sees late alone.
+    let mut model = fixture_model();
+    let vars = &mut model["models"]["Box"]["variables"];
+    vars["x"]["default"] = json!(1.0);
+    vars["xc"]["default"] = json!([1.00005, 1.00005]);
+    vars["rate_drop"]["default"] = json!(1.0);
+    for e in model["models"]["Box"]["equations"].as_array_mut().unwrap() {
+        if e["lhs"] == "path" {
+            e["rhs"]["expr"]["args"][0]["args"][0] =
+                json!({"op": "-", "args": [at("code"), at("late")]});
+        } else if e["lhs"] == "late" {
+            e["rhs"]["expr"]["args"][0] = json!({"op": ">", "args": [
+                {"op": "*", "args": [{"op": "-", "args": [at("x"), 1]},
+                                     {"op": "-", "args": [at("x"), 1.000100005]}]}, 0]});
+        }
+    }
+    let flags = &["Box.path", "Box.late"];
+    let (out, spec) = run("replacement", &config(1.0, 1e-4, flags, flags), &model);
+    for xi in last(&out, &spec, "Box.x") {
+        assert!((xi - 1.00005).abs() < 2e-8, "replacement: x {xi}");
+    }
+
+    // `path` alone at that probe's midpoint, neither at its end, `late` alone
+    // at the margin: `code` is 1 for x - 1 in (4e-5, 6e-5], 2 past 1.00005e-4
+    // and else 0, and an `==` has no switching function to narrow the bracket.
+    let past = |o: f64, a: Value, b: Value| json!({"op": "ifelse", "args": [{"op": ">", "args": [at("x"), 1.0 + o]}, a, b]});
+    let is =
+        |v: i32| json!({"op": "ifelse", "args": [{"op": "==", "args": [at("code"), v]}, 1, 0]});
+    for e in model["models"]["Box"]["equations"].as_array_mut().unwrap() {
+        if e["lhs"] == "code" {
+            let band = past(6e-5, json!(0), past(4e-5, json!(1), json!(0)));
+            e["rhs"]["expr"] = past(1.00005e-4, json!(2), band);
+        } else if e["lhs"] == "path" {
+            e["rhs"]["expr"] = is(1);
+        } else if e["lhs"] == "late" {
+            e["rhs"]["expr"] = is(2);
+        }
+    }
+    let (out, spec) = run("midpoint", &config(1.0, 1e-4, flags, flags), &model);
+    for xi in last(&out, &spec, "Box.x") {
+        assert!((xi - 1.00004).abs() < 2e-8, "midpoint: x {xi}");
+    }
 }
 
 #[test]
