@@ -232,7 +232,9 @@ function _gss_held_bytes_per_trial(n, reads; warmup)
     first_bytes = @allocated _gss_first_held_samples(h, u, p, scopes)
     if reads !== :local
         task_local_storage(:esi_group_cells, last(scopes)) do
-            @test GSS.held_values(h, u, p, 0.0) == (mixed ? [[2.0, 3.0]] : [[2.0]])
+            # A leaf that reads another cell is evaluated over the whole
+            # domain, and its held inputs are sampled there whole (D283).
+            @test GSS.held_values(h, u, p, 0.0) == [mixed ? repeat([2.0, 3.0], n ÷ 2) : fill(2.0, n)]
         end
     end
     bytes = @allocated GSS.forward!(run; history = true)
@@ -265,6 +267,7 @@ end
                 first_small, small, k1 = _gss_held_bytes_per_trial(n, reads; warmup = true)
                 first_large, large, k4 = _gss_held_bytes_per_trial(4n, reads; warmup = false)
                 @test k4 == 4 * k1
+                reads === :local || continue
                 # A field-sized Bool mask would add 384 bytes to each first sample.
                 @test first_large <= first_small + 256
                 @test large <= 1.05 * small
