@@ -5,7 +5,7 @@ many as it was asked for, a record does not fit, or a fault occurs.
 """
 
 from collections.abc import Callable
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -72,8 +72,7 @@ class Counts(NamedTuple):
 class Carry(NamedTuple):
     """Everything a segment passes from one macro step to the next, and returns.
 
-    A checkpoint (spec/tape.md §4) is `u`, `p`, `clock`, `leaves`, `held`, `fired`,
-    `warm` and `integrals`.
+    `Boundary` holds the part of it that a checkpoint needs.
     """
 
     u: jax.Array
@@ -84,13 +83,14 @@ class Carry(NamedTuple):
     leaves: tuple[LeafCarry, ...]
     """Indexed by `adaptive_numbers`."""
     held: tuple[jax.Array, ...]
-    """The held tendency of each frozen operator with a period."""
+    """The held tendency of each frozen operator with a period, indexed by `held_numbers`. It
+    is NaN before the first."""
     fired: jax.Array
     """f64[`every` nodes]: the end of the last firing, or the start of the run."""
     warm: tuple[jax.Array, ...]
     """The initial unknowns of each `solve` node that starts from them."""
     integrals: jax.Array
-    """f64: the integrals accumulated over time."""
+    """f64[0 or 1]: the integral of `BuildContext.integrand` from the start of the run."""
     cursors: jax.Array
     """int32[tables, 2]: for each step table, the next invocation and the next row."""
     invocations: jax.Array
@@ -101,8 +101,33 @@ class Carry(NamedTuple):
     status: Status
 
 
+class Boundary(NamedTuple):
+    """What a run needs to go on from a macro-step boundary (spec/tape.md §4).
+
+    The fields are those of `Carry` and its clock.
+    """
+
+    macro_index: jax.Array
+    t: jax.Array
+    u: jax.Array
+    p: jax.Array
+    leaves: tuple[LeafCarry, ...]
+    held: tuple[jax.Array, ...]
+    fired: jax.Array
+    warm: tuple[jax.Array, ...]
+    integrals: jax.Array
+
+    @classmethod
+    def of(cls, carry: Carry) -> "Boundary":
+        """Return the boundary at which a carry stands."""
+        own = {name: getattr(carry, name) for name in cls._fields[2:]}
+        return cls(carry.clock.macro_index, carry.clock.t, **own)
+
+
 class StepTable(NamedTuple):
-    """The steps of one leaf in one segment, computed by the host.
+    """The steps of one leaf, or the substeps of one `subcycle` node, in one segment.
+
+    The host computes them.
 
     There is one entry of `steps` per invocation and one row of the other arrays per
     step, both in execution order. The leaf reads them through its two cursors in
@@ -119,6 +144,11 @@ class StepTable(NamedTuple):
     computing it, leaving the state unchanged (spec/methods.md §10)."""
     sample: jax.Array
     """int32[R]: the slot of `Records.samples` for the state after this step, or -1."""
+    clip: jax.Array | None = None
+    """int32[R]: the row of `clipped` for this step, or -1 if it clipped nothing. `None` for
+    a leaf that does not clip its states."""
+    clipped: jax.Array | None = None
+    """uint8[C, bytes]: the states that a step clipped, as in `ClipRecords.states`."""
 
 
 class ForcingEpochs(NamedTuple):
@@ -150,7 +180,7 @@ class SegmentInputs(NamedTuple):
     macro_t1: jax.Array
     """f64[M]: its end."""
     tables: tuple[StepTable, ...]
-    """Indexed by `table_numbers`."""
+    """Those of the leaves, indexed by `table_numbers`, then those of `subcycle_numbers`."""
     fires: jax.Array
     """bool[M, `every` nodes]: whether each fires. Read only under a fixed macro step."""
     stops: jax.Array
@@ -166,6 +196,9 @@ class SegmentInputs(NamedTuple):
     initial_floor: jax.Array
     """f64: the smallest step at the start of the run, `eps(t0)` as the host computes
     it. A program may flush it to zero when `t0` is 0."""
+    checkpoint_slot: jax.Array | None = None
+    """int32[M]: the slot of `Records.checkpoints` for the end of each macro step, or -1.
+    `None` for a program that keeps no checkpoints."""
 
 
 class Interval(NamedTuple):
@@ -208,19 +241,16 @@ def initial_carry(
     u0: np.ndarray | jax.Array,
     p: np.ndarray | jax.Array,
     t0: float,
-    *,
-    steps: int = 0,
-    recoveries: int = 0,
-    samples: int = 0,
+    **rows: Any,
 ) -> Carry:
-    """Return the carry at the start of a run, with record buffers of the given lengths.
+    """Return the carry at the start of a run, with the buffers of `record_buffers`.
 
-    `held`, `warm` and `integrals` are empty: no construct that uses them is implemented.
+    `warm` is empty: no construct that uses it is implemented.
     """
     # Copies, because a program may reuse the memory of the carry it is given.
     u = jnp.array(u0, copy=True)
     leaves = len(context.leaf_numbers)
-    return Carry(
+    carry = Carry(
         u=u,
         p=jnp.array(p, jnp.float64, copy=True),
         clock=MacroClock(jnp.int64(0), jnp.float64(t0), jnp.int32(0)),
@@ -229,21 +259,55 @@ def initial_carry(
             for node in walk(context.config.schedule)
             if node.id in context.adaptive_numbers and isinstance(node, StepOptions)
         ),
-        held=(),
+        held=tuple(
+            jnp.full(context.problem.operators[operator].writes.size, jnp.nan, u.dtype)
+            for _, operator in context.held_numbers
+        ),
         fired=jnp.full(len(context.every_numbers), t0, jnp.float64),
         warm=(),
-        integrals=jnp.zeros(0, jnp.float64),
-        cursors=jnp.zeros((len(context.table_numbers), 2), jnp.int32),
+        integrals=jnp.zeros(0 if context.integrand is None else 1, jnp.float64),
+        cursors=jnp.zeros(
+            (len(context.table_numbers) + len(context.subcycle_numbers), 2), jnp.int32
+        ),
         invocations=jnp.zeros(leaves, jnp.int32),
         counts=Counts(
             accepted=jnp.zeros(leaves, jnp.int64),
             rejected=jnp.zeros(leaves, jnp.int64),
             work=Work(*(jnp.zeros(leaves, jnp.int64) for _ in Work._fields)),
         ),
-        records=empty_records(
-            steps=steps, recoveries=recoveries, samples=samples, state_size=u.size, dtype=u.dtype
-        ),
+        records=empty_records(steps=0, recoveries=0, samples=0, state_size=u.size, dtype=u.dtype),
         status=no_fault(),
+    )
+    return carry._replace(records=record_buffers(context, carry, **rows))
+
+
+def record_buffers(
+    context: BuildContext,
+    carry: Carry,
+    *,
+    steps: int = 0,
+    recoveries: int = 0,
+    samples: int = 0,
+    clips: int = 0,
+    masks: tuple[int, ...] | None = None,
+    checkpoints: int = 0,
+) -> Records:
+    """Return empty record buffers for a run, with the given number of rows in each.
+
+    `masks` has one number for each map that takes decisions.
+    """
+    widths = context.decisions.values()
+    return empty_records(
+        steps=steps,
+        recoveries=recoveries,
+        samples=samples,
+        state_size=carry.u.size,
+        dtype=carry.u.dtype,
+        clips=(clips, context.clip_bytes),
+        masks=tuple(zip(masks or [0] * len(widths), widths, strict=True)),
+        checkpoints=jax.tree.map(
+            lambda x: jnp.zeros((checkpoints, *x.shape), x.dtype), Boundary.of(carry)
+        ),
     )
 
 

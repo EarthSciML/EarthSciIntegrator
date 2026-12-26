@@ -392,7 +392,7 @@ struct SolveMethod
     accept::Bool                     # on_maxiter accept (D173): an attempt that reaches maxiter keeps its last iterate
     dt_min::Float64                  # ptc.dt_min (D234): the least pseudo-time step; 0 for no floor
     shift::Union{Nothing, Float64}   # newton.shift (D235): the factor of the residual-tied diagonal shift; nothing without it
-    chord::Bool                      # newton.chord (D220): keep the last formed Jacobian while the residual contracts
+    chord::Symbol                    # newton.chord: :off, or how long a formed Jacobian is kept: :solve (D220) or :subcycle (D310)
 end
 
 """
@@ -494,8 +494,17 @@ function SolveMethod(m::AbstractDict, id)
     )
 end
 
-"""`newton.chord` (D220): whether the Newton iteration keeps its last formed Jacobian."""
-_chord(m::AbstractDict) = Bool(get(get(m, "newton", Dict{String, Any}()), "chord", false))
+"""
+`newton.chord`: how long the Newton iteration keeps its last formed Jacobian:
+not at all (`:off`), for the solve (`:solve`, `true`, D220) or for one
+invocation of the subcycle around it (`:subcycle`, D310).
+"""
+function _chord(m::AbstractDict)
+    c = get(get(m, "newton", Dict{String, Any}()), "chord", false)
+    c isa Bool && return c ? :solve : :off
+    c == "subcycle" && return :subcycle
+    throw(ConfigError("solve: newton.chord $(repr(c)) is not true, false or \"subcycle\""))
+end
 
 """
 The least contraction of ‖R‖∞ per iteration for which `newton.chord` keeps
@@ -546,7 +555,8 @@ function recover_method(m::SolveMethod, mm::AbstractDict)
         kind, Float64(get(p, "dt0", 1.0e-3)), _growth(get(p, "growth", 2.0)),
         Symbol(get(mm, "linesearch", "none")), m.tol, m.relchange, m.rctol, m.rcnorm, Int(get(mm, "maxiter", 100)),
         Any[], m.pivot, m.block, m.scale, Bool(get(get(mm, "newton", Dict{String, Any}()), "inexact", false)), m.gmres,
-        m.per_block, nothing, false, Float64(get(p, "dt_min", 0.0)), _shift(mm), _chord(mm)
+        # A recover step forms its own Jacobian and keeps it for its attempt.
+        m.per_block, nothing, false, Float64(get(p, "dt_min", 0.0)), _shift(mm), _chord(mm) === :off ? :off : :solve
     )
 end
 
@@ -1396,9 +1406,12 @@ converges_per_block(m::SolveMethod) =
 One attempt of a solve from `z0` (§15.2–§15.5); `ω` the under-relaxation,
 `p` the parameters (possibly scaled). With `converged.rel_change` the
 attempt converges when every criterion given is met; the change is measured
-from the previous iterate, so the starting iterate cannot meet it.
+from the previous iterate, so the starting iterate cannot meet it. With
+`chord_node`, the solve node's id, the attempt keeps the Jacobians it forms
+for the subcycle around it (D310), and starts with those kept when
+`start_held`.
 """
-function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l, h, ω, d = ones(length(info.dofs)); frelax = Tuple{Int, Float64}[], cells = nothing, last = nothing, evals = SolveEvals())
+function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l, h, ω, d = ones(length(info.dofs)); frelax = Tuple{Int, Float64}[], cells = nothing, last = nothing, evals = SolveEvals(), chord_node = nothing, start_held = true)
     dofs = info.dofs
     F = _frozen(info, m)
     _profile_solve_count(:attempts)
@@ -1455,7 +1468,7 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
     obar = nothing
     # newton.chord (D220): the last formed Jacobian (scaled), and whether
     # this iteration forms a new one.
-    chord = m.chord && m.kind === :newton
+    chord = m.chord !== :off && m.kind === :newton
     kept = nothing
     fresh = true
     # D256: a block can stop independently only when its residual reads
@@ -1465,6 +1478,19 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
     on = blockwise ? gconv(z, g) .> m.tol : trues(ng)
     trial(z, i, step) = on[grp[i]] ? _mid(l[i], z[i] + step, h[i]) : z[i]
     fresh_b = trues(ng)
+    # D310: the Jacobians the subcycle holds, scaled by this solve's `d`.
+    held_blocks = chord && chord_node !== nothing && start_held ? held_chords(chord_node, blockwise ? ng : 1) : nothing
+    if held_blocks !== nothing
+        for (b, J) in enumerate(held_blocks)
+            J === nothing && continue
+            blockwise && !on[b] && continue
+            kept === nothing && (kept = empty(J))
+            for (rc, v) in J
+                kept[rc] = v * d[rc[1]]
+            end
+            blockwise ? (fresh_b[b] = false) : (fresh = false)
+        end
+    end
     for k in 1:m.maxiter
         _profile_solve_count(:iterations)
         blockwise && _profile_solve_count(:blocks_iterated, count(on))
@@ -1505,6 +1531,7 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
                 formed = bc === nothing ? residual_jacobian(ops, dofs, u, z, p, t) :
                     block_residual_jacobian(bc, info.blocks, findall(need), ops, dofs, u, z, p, t)
                 bc === nothing && filter!(e -> need[grp[e[1][1]]], formed)
+                chord && chord_node !== nothing && keep_chords!(chord_node, grp, need, formed)
                 for (rc, v) in formed
                     formed[rc] = v * d[rc[1]]
                 end
@@ -1530,6 +1557,7 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
             end
         end
         if !blockwise && (!chord || fresh)
+            chord && chord_node !== nothing && keep_chords!(chord_node, ones(Int, length(z)), trues(1), A)
             for (rc, v) in A
                 A[rc] = v * d[rc[1]]
             end
@@ -2105,7 +2133,13 @@ function _run_solve(ops, info::AlgebraicInfo, u, p, t, m::SolveMethod, warm, ini
     l, h, d = box(p)
     actions = String[]
     last = Vector{Float64}[]
-    z, ok, it = solve_attempt(ops, info, u, warm, p, t, m, l, h, 1.0, d; cells = cells, last = last, evals = evals)
+    chord_node = m.chord === :subcycle ? String(id) : nothing
+    z, ok, it = solve_attempt(ops, info, u, warm, p, t, m, l, h, 1.0, d; cells = cells, last = last, evals = evals, chord_node)
+    if !ok && chord_node !== nothing && (k = _current_chords()) !== nothing && any(!isnothing, get(k.at, chord_node, ()))
+        # D310: an attempt that failed on a kept Jacobian is taken once more
+        # with its own, before any recover step.
+        z, ok, it = solve_attempt(ops, info, u, warm, p, t, m, l, h, 1.0, d; cells = cells, last = last, evals = evals, chord_node, start_held = false)
+    end
     # The parameters of the recovery's attempts: `p` until a `scale_param`
     # action changes one, in a vector of its own.
     pp = p
@@ -2874,6 +2908,19 @@ function relax_cells(op, info::AlgebraicInfo, sets::Vector{String})
     )
 end
 
+# A workspace for the cell program `cp` of the document `d`: one of `pool`, or
+# a new one when all are in use.
+function _relax_workspace(rc::RelaxCells, pool::Vector{RelaxWorkspace}, cp, d::PlanDocument)
+    pooled = lock(rc.lock) do
+        isempty(pool) ? nothing : pop!(pool)
+    end
+    pooled === nothing || return pooled
+    return RelaxWorkspace(
+        EarthSciAST.rhs_workspace(cp), zeros(d.nslots), zeros(d.nslots), zeros(length(d.pidx)),
+        zeros(EarthSciAST.tile_layout(d.prog).n_aux), similar(rc.cells)
+    )
+end
+
 # The cell program `cp` of the document `d` at the model state `x` on the
 # cells `act` (sorted positions into `rc.cells`), with forcing set `fs`
 # (`nothing`: the document's own); `f` of its program-layout output. Only the
@@ -2883,15 +2930,9 @@ end
 function _relax_cells_eval(f, rc::RelaxCells, pool::Vector{RelaxWorkspace}, cp, d::PlanDocument, reads::CellReads, x, p, t, fs, act)
     _check_f64(x, p)
     profiled = _profile_document_start()
-    w = lock(rc.lock) do
-        isempty(pool) ? nothing : pop!(pool)
-    end
-    if w === nothing
-        w = RelaxWorkspace(
-            EarthSciAST.rhs_workspace(cp), zeros(d.nslots), zeros(d.nslots), zeros(length(d.pidx)),
-            zeros(EarthSciAST.tile_layout(d.prog).n_aux), similar(rc.cells)
-        )
-    end
+    # Assigned once: a closure below captures it, and a second assignment would
+    # box it and leave every buffer read from it untyped.
+    w = _relax_workspace(rc, pool, cp, d)
     try
         U, P = w.U, w.P
         fill_cell_reads!(U, x, reads, rc.cells, act)

@@ -738,7 +738,7 @@
       "additionalProperties": false,
       "properties": {
         "inexact": {"description": "An inexact Newton–Krylov step: GMRES preconditioned by the linsolve, to the Eisenstat–Walker forcing term (spec/methods.md §15.3, D126).", "type": "boolean"},
-        "chord": {"description": "Keep the last formed Jacobian while each full step at least halves the residual's infinity norm and leaves the same rows held at bounds (spec/methods.md §15.3, D220).", "type": "boolean"},
+        "chord": {"description": "Keep the last formed Jacobian while each full step at least halves the residual's infinity norm and leaves the same rows held at bounds (spec/methods.md §15.3, D220): with true for one solve, with \"subcycle\" for one invocation of the subcycle around the solve node, of one group of it where it has groups (D310).", "enum": [true, false, "subcycle"]},
         "shift": {"description": "The factor c of a diagonal shift of the Newton system on its free rows, c times each block's largest residual relative to its box width: a regularized Newton step that stays finite where the system is singular or nearly so, and vanishes with the residual (spec/methods.md §15.3, D235). Not with inexact.", "$ref": "#/$defs/positiveNumber"}
       }
     },
