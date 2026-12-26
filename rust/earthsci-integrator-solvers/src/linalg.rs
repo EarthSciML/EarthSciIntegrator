@@ -2838,6 +2838,34 @@ impl<T: Scalar> LinearSolver<T> {
         }
     }
 
+    /// The bytes of the factors, their pivots and scales, and the matrix kept
+    /// for refinement.
+    pub fn bytes(&self) -> usize {
+        fn of<A>(v: &[A]) -> usize {
+            std::mem::size_of_val(v)
+        }
+        fn dense<T>(lu: &DenseLu<T>) -> usize {
+            of(&lu.lu) + of(&lu.rs) + of(&lu.original) + of(&lu.piv)
+        }
+        match self {
+            Self::Dense(lu) => dense(lu),
+            Self::Block(lu) => {
+                of(&lu.weak_matrix) + of(&lu.lu) + of(&lu.piv) + of(&lu.rs) + of(&lu.original)
+            }
+            Self::Banded(lu) => {
+                of(&lu.lu)
+                    + of(&lu.piv)
+                    + of(&lu.rs)
+                    + of(&lu.original)
+                    + lu.schur.iter().map(dense).sum::<usize>()
+                    + lu.dense_columns.values().map(dense).sum::<usize>()
+            }
+            Self::CellBlock(lu) => of(&lu.lu) + of(&lu.piv) + of(&lu.rs) + of(&lu.original),
+            Self::SparseBlock(lu) => lu.bytes(),
+            Self::StaticBlock(lu) => lu.bytes(),
+        }
+    }
+
     /// Factors `a`; `false` when it is singular.
     pub fn factor(&mut self, a: &MatrixStorage<T>) -> bool {
         match self {

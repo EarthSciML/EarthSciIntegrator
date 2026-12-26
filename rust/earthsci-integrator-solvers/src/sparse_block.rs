@@ -532,6 +532,21 @@ impl BlockOrder {
 }
 
 impl<T: Scalar> SparseBlockLu<T> {
+    /// The bytes of the factors and scales, and of the matrix kept for refinement.
+    pub(crate) fn bytes(&self) -> usize {
+        fn of<A>(v: &[A]) -> usize {
+            std::mem::size_of_val(v)
+        }
+        let rows = |v: &[Vec<(usize, T)>]| v.iter().map(|r| of(r)).sum::<usize>();
+        let (lower, upper) = (rows(&self.lower), rows(&self.upper));
+        let original = if self.original.is_some() {
+            lower + upper
+        } else {
+            0
+        };
+        of(&self.rs) + of(&self.diag) + of(&self.perm) + of(&self.work) + lower + upper + original
+    }
+
     pub(crate) fn new() -> Self {
         Self {
             rs: Vec::new(),

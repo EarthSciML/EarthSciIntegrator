@@ -398,8 +398,8 @@ solve is Mᵢ⁻ᵀ(rhs·σ) with Mᵢ = σI - J(Zᵢ). With the integrated func
 (q̄ = 1) the q stage's cotangent is h bᵢ, which adds hγ·h bᵢ ∇ψ to an
 implicit stage's right-hand side and h bᵢ ∇ψ to σᵢ.
 """
-function sdirk_adjoint_step(m::SDIRKMethod, ctx::ImplicitContext, u, p, t, h, λ; ψ = nothing, adaptive::Bool = false, np = length(p))
-    st = sdirk_stages(m, ctx, u, p, t, h, adaptive)
+function sdirk_adjoint_step(m::SDIRKMethod, ctx::ImplicitContext, u, p, t, h, λ; ψ = nothing, adaptive::Bool = false, np = length(p), kept = nothing)
+    st = _stages_of(kept, () -> sdirk_stages(m, ctx, u, p, t, h, adaptive))
     (st.singular || st.newton_fail) &&
         throw(ReplayMismatchError("implicit stages fail on replay of the step at t = $t, h = $h"))
     N, P = length(u), np
@@ -504,9 +504,10 @@ function theta_dq(m::ThetaMethod, u, u1, ψ, h)
     return dq === nothing ? v : dq + v
 end
 
-function one_stage_step(m::Union{ThetaMethod, IMEXEulerMethod}, ctx::ImplicitContext, u, p, t, h; ψ = nothing)
-    m isa IMEXEulerMethod && m.linearized && return imex_linearized_step(ctx, u, p, t, h; ψ)
+function one_stage_step(m::Union{ThetaMethod, IMEXEulerMethod}, ctx::ImplicitContext, u, p, t, h; ψ = nothing, keep = nothing)
+    m isa IMEXEulerMethod && m.linearized && return imex_linearized_step(ctx, u, p, t, h; ψ, keep)
     st = one_stage(m, ctx, u, p, t, h, false)
+    _keep_stages!(keep, (; st.singular, st.newton_fail, st.nf, st.Z, st.σ))
     st.singular && return StepResult(u, 2.0, nothing, st.nf, true, false, nothing, false)
     st.newton_fail && return StepResult(u, NaN, nothing, st.nf, false, false, nothing, true)
     dq = ψ === nothing ? nothing : theta_dq(m, u, st.u1, ψ, h)
@@ -521,9 +522,9 @@ Euler: c_E = h, γ = 1). With the integrated functional (θ-method only) the
 q stage's cotangent is 1, which adds hγ∇ψ to the right-hand side and c_E∇ψ
 to λₙ.
 """
-function one_stage_adjoint(m::Union{ThetaMethod, IMEXEulerMethod}, ctx::ImplicitContext, u, p, t, h, λ; ψ = nothing, np = length(p))
-    m isa IMEXEulerMethod && m.linearized && return imex_linearized_adjoint(ctx, u, p, t, h, λ; ψ, np)
-    st = one_stage(m, ctx, u, p, t, h, false)
+function one_stage_adjoint(m::Union{ThetaMethod, IMEXEulerMethod}, ctx::ImplicitContext, u, p, t, h, λ; ψ = nothing, np = length(p), kept = nothing)
+    m isa IMEXEulerMethod && m.linearized && return imex_linearized_adjoint(ctx, u, p, t, h, λ; ψ, np, kept)
+    st = _stages_of(kept, () -> one_stage(m, ctx, u, p, t, h, false))
     (st.singular || st.newton_fail) &&
         throw(ReplayMismatchError("implicit stage fails on replay of the step at t = $t, h = $h"))
     N, P = length(u), np
@@ -581,8 +582,9 @@ function imex_linearized_stage(ctx::ImplicitContext, u, p, t, h)
     return lu_solve(F, r), F
 end
 
-function imex_linearized_step(ctx::ImplicitContext, u, p, t, h; ψ = nothing)
-    k, _ = imex_linearized_stage(ctx, u, p, t, h)
+function imex_linearized_step(ctx::ImplicitContext, u, p, t, h; ψ = nothing, keep = nothing)
+    k, F = imex_linearized_stage(ctx, u, p, t, h)
+    _keep_stages!(keep, (k, F))
     nf = ctx.opsE === nothing ? 1 : 2
     k === nothing && return StepResult(u, 2.0, nothing, 0, true, false, nothing, false)
     u1 = convert(Vector{eltype(k)}, copy(u))
@@ -593,8 +595,8 @@ function imex_linearized_step(ctx::ImplicitContext, u, p, t, h; ψ = nothing)
     return StepResult(u1, NaN, nothing, nf, false, false, dq, false)
 end
 
-function imex_linearized_adjoint(ctx::ImplicitContext, u, p, t, h, λ; ψ = nothing, np = length(p))
-    k, F = imex_linearized_stage(ctx, u, p, t, h)
+function imex_linearized_adjoint(ctx::ImplicitContext, u, p, t, h, λ; ψ = nothing, np = length(p), kept = nothing)
+    k, F = _stages_of(kept, () -> imex_linearized_stage(ctx, u, p, t, h))
     k === nothing && throw(ReplayMismatchError("W is singular on replay of the step at t = $t, h = $h"))
     N, P = length(u), np
     μq = ψ === nothing ? 0.0 : inv(inv(h))

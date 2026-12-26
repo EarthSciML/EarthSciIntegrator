@@ -2402,6 +2402,67 @@ function vjp_p!(o::LeafOperator, out, x, p, t, w)
     end
 end
 
+# The band values a replayed step leaves for its adjoint (kept_steps.jl): the
+# caches' own buffers change hands, so keeping them copies nothing. `_planned`
+# (scope.jl) is the planned operator under a leaf's.
+
+"""Forget the operators' band values, so that those [`take_bands!`](@ref) finds are the next step's."""
+function clear_bands!(S::OperatorSum)
+    for o in S.ops
+        op = _planned(o)
+        op === nothing && continue
+        c = band_cache(op.cache)
+        lock(() -> (c.valid = false), c.lock)
+    end
+    return nothing
+end
+
+"""
+Move the band values the operators' caches hold into `bands`, with the point
+they were evaluated at. A group's values cover its cells only, and are left.
+"""
+function take_bands!(bands, S::OperatorSum)
+    for o in S.ops
+        op = _planned(o)
+        op === nothing && continue
+        c = band_cache(op.cache)
+        lock(c.lock) do
+            c.valid && c.group === nothing || return
+            p = if c.pvalid
+                copy(c.p)
+            else
+                sc = current_param_scope()
+                sc !== nothing && sc.id == c.pscope ? sc.p : return
+            end
+            push!(bands, (; op, c.u, p, c.t, c.fkey, c.held, c.vals))
+            c.valid = false
+            c.u, c.vals = Float64[], Float64[]
+        end
+    end
+    return bands
+end
+
+"""
+Give the operators' caches the values of `bands` back, for calls at the
+parameters `p`. A call takes them only at the point they were evaluated at.
+"""
+function put_bands!(bands, p)
+    for b in bands
+        bitwise_same(b.p, p) || continue
+        c = band_cache(b.op.cache)
+        lock(c.lock) do
+            c.u, c.vals = b.u, b.vals
+            resize!(c.p, length(p)) .= p
+            c.pvalid, c.pscope = true, UInt64(0)
+            c.t, c.fkey, c.held = b.t, b.fkey, b.held
+            c.group = get(task_local_storage(), :esi_group_cells, nothing)
+            c.valid = true
+        end
+    end
+    empty!(bands)
+    return nothing
+end
+
 """`f(vm)`, with `vm` the leaf-sized vector `v` spread to the model state's `N` DOFs, zero at the states the leaf does not advance. `f` does not keep it."""
 with_spread(f, o::LeafOperator, v, N) = with_zeros(vm -> f(place!(vm, o.leaf.dofs, v)), o.scratch, N)
 

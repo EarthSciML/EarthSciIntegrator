@@ -534,7 +534,7 @@ Partly. Low precision is safe where its errors are self-correcting (linear algeb
 
 **Backward pass, per macro step in reverse:**
 1. Restore the checkpoint.
-2. Replay forward, storing stage states per shard. Because of D10, the controller can stay on: it reproduces the forward sequence bitwise, which the recorded counts or hash verify. Where the tape holds a `(t, dt)` sequence, the controller can be turned off instead.
+2. Replay forward, storing stage states per shard. Because of D10, the controller can stay on: it reproduces the forward sequence bitwise, which the recorded counts or hash verify. Where the tape holds a `(t, dt)` sequence, the controller can be turned off instead. Each step also keeps what its adjoint would compute again: its stages and, for a Rosenbrock step, the factors of `W` and the Jacobian values at its start ([D314](decisions.md#decisions)).
 3. Run the family adjoint steps in reverse schedule order.
 
 Under D10 the replay is **bitwise** equal to the forward pass, so the replay-versus-next-checkpoint check becomes an equality test (reseact had to use 1e-6).

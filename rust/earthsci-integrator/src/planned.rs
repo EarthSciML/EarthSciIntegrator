@@ -4424,13 +4424,27 @@ impl PlannedOperator {
     }
 
     fn assemble<T: Scalar>(&self, u: &[T], p: &[f64], t: f64, mut scatter: JacScatter<'_, T>) {
-        let done = self
-            .jac_doc(p)
-            .eval(u, p, t, |du| scatter.add(|k| T::from_f64(du[k])));
+        let done = self.jac_doc(p).eval(u, p, t, |du| {
+            scatter.add(|k| T::from_f64(du[k]));
+            self.note_bands(du);
+        });
         if let Err(e) = done {
             self.record("Jacobian", e);
             scatter.add(|_| T::from_f64(f64::NAN));
         }
+    }
+
+    /// This operator's key among kept Jacobian values.
+    fn bands_key(&self) -> usize {
+        self as *const Self as usize
+    }
+
+    /// Offers the Jacobian document's values at the band points to a replay
+    /// that keeps them for the adjoint.
+    fn note_bands(&self, du: &[f64]) {
+        crate::kept_steps::note_bands(self.bands_key(), || {
+            self.points.iter().map(|&(k, _, _)| du[k]).collect()
+        });
     }
 
     pub(crate) fn jac_column<T: Scalar>(
@@ -4554,15 +4568,25 @@ impl PlannedOperator {
         acc.resize(out.len(), 0.0);
         // Each output's contributions are summed in f64, then added into
         // out once.
-        let done = self.jac_doc(p).eval(u, p, t, |du| {
-            for &(k, r, c) in &self.points {
-                if transpose {
-                    acc[c] += du[k] * v[r].to_f64();
-                } else {
-                    acc[r] += du[k] * v[c].to_f64();
+        let kept = transpose
+            && crate::kept_steps::given(self.bands_key(), |values| {
+                for (&(_, r, c), &a) in self.points.iter().zip(values) {
+                    acc[c] += a * v[r].to_f64();
                 }
-            }
-        });
+            })
+            .is_some();
+        let eval = |acc: &mut Vec<f64>| {
+            self.jac_doc(p).eval(u, p, t, |du| {
+                for &(k, r, c) in &self.points {
+                    if transpose {
+                        acc[c] += du[k] * v[r].to_f64();
+                    } else {
+                        acc[r] += du[k] * v[c].to_f64();
+                    }
+                }
+            })
+        };
+        let done = if kept { Ok(()) } else { eval(&mut acc) };
         if let Err(e) = done {
             // A fault of EarthSciAST's evaluation makes the product NaN,
             // which the leaf's step rejects.
@@ -5442,6 +5466,7 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
             for &(k, r, c) in &self.points {
                 out.add(r, c, T::from_f64(du[k]));
             }
+            self.note_bands(du);
         });
         if let Err(e) = done {
             self.record("Jacobian", e);

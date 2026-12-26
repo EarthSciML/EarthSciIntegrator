@@ -194,6 +194,12 @@ impl Rosenbrock {
         }
     }
 
+    /// The shift `σ = 1/(h·γ)` of `W = σI − J`.
+    pub fn shift(&self, h: f64) -> f64 {
+        let dtgamma = h * self.w_gamma();
+        1.0 / dtgamma
+    }
+
     /// Time of stage `i` (the stage's `f` evaluation).
     pub fn stage_time(&self, i: usize, t: f64, h: f64) -> f64 {
         match &self.form {
@@ -423,8 +429,7 @@ impl Rosenbrock {
     /// `w.jac` ([`Rosenbrock::factor_w`] without forming `J`). Returns `σ`,
     /// or `None` when singular.
     pub fn factor_formed<T: Scalar>(&self, w: &mut RosWork<T>, h: f64) -> Option<f64> {
-        let dtgamma = h * self.w_gamma();
-        let sigma = 1.0 / dtgamma;
+        let sigma = self.shift(h);
         crate::counters::factored();
         w.lu.factor_shifted(&w.jac, w.w.as_mut(), T::from_f64(sigma), w.mass.as_deref())
             .then_some(sigma)

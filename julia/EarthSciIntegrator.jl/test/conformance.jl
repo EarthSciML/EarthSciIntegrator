@@ -291,6 +291,24 @@ end
     @test dot_product_mismatches(id, run, (J, n .* ū0, n .* p̄)).whole > rtol
 end
 
+"""
+What the replay keeps for the adjoint steps changes no bit of the gradient:
+with none of it, and with room for only some steps, it is `grad`.
+"""
+function check_kept_steps(run, grad)
+    limit = EarthSciIntegrator.KEPT_STEPS_LIMIT
+    whole = limit[]
+    try
+        for bytes in (0, 64 * length(run.u0) * sizeof(Float64))
+            limit[] = bytes
+            @test isequal(gradient(run), grad)
+        end
+    finally
+        limit[] = whole
+    end
+    return nothing
+end
+
 function check_dot_product(case, run, chk, grad = gradient(run))
     id = case["id"]
     (; worst_step, worst_macro, whole, nsteps, worst_info) = dot_product_mismatches(id, run, grad)
@@ -485,6 +503,7 @@ function run_case(case)
         @test run.retcode == "Success"
         run.retcode == "Success" || return
         grad = run.functional === nothing ? nothing : gradient(run)
+        grad === nothing || check_kept_steps(run, grad)
         mkpath(RESULTS_DIR)
         write(joinpath(RESULTS_DIR, "$id.json"), result_json(id, run; gradient = grad))
         open(io -> write_tape(io, run.tape), joinpath(RESULTS_DIR, "$id.tape.jsonl"), "w")

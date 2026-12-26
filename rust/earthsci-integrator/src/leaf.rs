@@ -909,6 +909,8 @@ mod step_record {
         /// A stop step shorter than eps(|t|), accepted without computing it
         /// (spec/methods.md §10): the identity.
         pub skipped: bool,
+        /// What the replay kept of a Rosenbrock step for its adjoint.
+        pub kept: Option<Box<crate::kept_steps::KeptStep<T>>>,
     }
 }
 
@@ -930,6 +932,7 @@ impl<T> CompactStepData<T> {
             clip,
             tk1,
             skipped,
+            kept,
         } = self;
         StepData {
             t,
@@ -940,6 +943,7 @@ impl<T> CompactStepData<T> {
             clip,
             tk1,
             skipped,
+            kept,
         }
     }
 }
@@ -1681,6 +1685,21 @@ impl<T: Scalar> LeafSpec<T> {
             if let Some(steps) = compact_steps {
                 let bound = self.binds.iter().map(|&(i, _)| (i, bp[i])).collect();
                 let p = crate::planned::StepParams::new(call.p, bound, shifts);
+                let kept = match (&self.method, &mut *w) {
+                    (LeafMethod::Ros(m, _), MethodWork::Ros(w))
+                        if !skipped && call.replay.is_some() && crate::kept_steps::open() =>
+                    {
+                        let bands = crate::kept_steps::collected();
+                        crate::kept_steps::fit(&w.lu, &bands).then(|| {
+                            Box::new(crate::kept_steps::KeptStep {
+                                lu: w.take_trial_factors(),
+                                sigma: m.shift(h),
+                                bands,
+                            })
+                        })
+                    }
+                    _ => None,
+                };
                 steps.push(StepRecord {
                     t,
                     h,
@@ -1690,6 +1709,7 @@ impl<T: Scalar> LeafSpec<T> {
                     clip: clip.clone(),
                     tk1,
                     skipped,
+                    kept,
                 });
             } else {
                 let mut p = Vec::with_capacity(bp.len() + shifts.len());
@@ -1704,6 +1724,7 @@ impl<T: Scalar> LeafSpec<T> {
                     clip: clip.clone(),
                     tk1,
                     skipped,
+                    kept: None,
                 });
             }
         }
@@ -2271,9 +2292,14 @@ impl<T: Scalar> LeafSpec<T> {
                                     return;
                                 }
                             }
-                            match sw {
+                            let form = |o: &mut MatrixStorage<T>| match sw {
                                 Some(s) => s.jac_part(Part::All, o, uu, pb, tt),
                                 None => b.jac(o, uu, pb, tt),
+                            };
+                            if call.replay.is_some() && crate::kept_steps::open() {
+                                crate::kept_steps::collect(|| form(o));
+                            } else {
+                                form(o);
                             }
                             crate::profile::count(&self.id, crate::profile::Counter::Jacobians, 1);
                             if trial_reuse {
