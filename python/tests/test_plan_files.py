@@ -115,17 +115,23 @@ def test_what_can_run_and_what_stops_the_rest(directory):
     def runs(node):
         match node:
             case LeafNode():
-                extras = node.frozen or node.freeze or node.domain.nonnegative
-                explicit = tableau(node.alg).family == "explicit_rk"
+                clips = node.domain.on_violation == "clip" and not node.is_adaptive
+                stages = node.domain.check_stages and tableau(node.alg).family != "rosenbrock"
+                bounded = node.domain.nonnegative and (clips or stages)
+                extras = node.frozen or node.freeze or bounded
+                scoped = node.is_adaptive and node.control.dt_scope != "global"
+                direct = node.linsolve is None or (
+                    node.linsolve.kind in ("dense_lu", "block_lu") and node.jacobian == "symbolic"
+                )
                 double = config.precision[node.id] == PrecisionRoles()
-                return explicit and double and not node.is_adaptive and not extras
+                return direct and double and not scoped and not extras
             case SequenceNode() | StrangNode() | MapNode():
                 return True
             case _:
                 return False
 
     stopped = [node.id for node in walk(config.schedule) if not runs(node)]
-    if not stopped and config.step.dt is not None and not (config.output or config.restart):
+    if not stopped and not (config.step.limits or config.output or config.restart):
         require_supported(config)
         return
     with pytest.raises(UnsupportedError) as error:
