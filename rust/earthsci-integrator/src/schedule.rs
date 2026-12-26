@@ -245,6 +245,10 @@ struct LocatedRun<'p, T> {
     p: ExecParams<'p>,
 }
 
+/// The runs at the unswitched end of a location's bracket and at the size
+/// the event trial takes, where the location made them.
+type LocatedRuns<'p, T> = [Option<LocatedRun<'p, T>>; 2];
+
 /// The probes and event trials whose halves were taken from the location's
 /// own runs.
 static LOCATED_REUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -4873,7 +4877,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
             // event pair across it.
             let mut event: Option<LocatedEvent> = None;
             // The location's runs the probe and the event trial repeat.
-            let mut located: [Option<LocatedRun<'a, T>>; 2] = [None, None];
+            let mut located: LocatedRuns<'a, T> = [None, None];
             // D212: the regimes at the start and the end of the trial that
             // crossed.
             let mut event_from: Option<(Regime, Regime)> = None;
@@ -5223,7 +5227,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         scope: &dyn Fn() -> Option<TrialHoldScope>,
         restore: &dyn Fn(&mut Self, usize),
         mark: usize,
-    ) -> Result<(f64, f64, Regime, [Option<LocatedRun<'a, T>>; 2]), Error> {
+    ) -> Result<(f64, f64, Regime, LocatedRuns<'a, T>), Error> {
         let mut tol = relative_location_tol(a, b, reltol);
         let (coarse, fine) = (tol, fine_location_tol(a, b).min(tol));
         let mut loc = crate::locate::SwitchLocator::new(
