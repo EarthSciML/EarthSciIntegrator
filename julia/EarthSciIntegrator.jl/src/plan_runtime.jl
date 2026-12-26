@@ -2481,7 +2481,7 @@ function take_bands!(bands, S::OperatorSum)
                 sc = current_param_scope()
                 sc !== nothing && sc.id == c.pscope ? sc.p : return
             end
-            push!(bands, (; op, c.u, p, c.t, c.fkey, c.held, c.vals))
+            push!(bands, (; op, c.slots, c.u, p, c.t, c.fkey, c.held, c.vals, c.only))
             c.valid = false
             c.u, c.vals = Float64[], Float64[]
         end
@@ -2498,7 +2498,7 @@ function put_bands!(bands, p)
         bitwise_same(b.p, p) || continue
         c = band_cache(b.op.cache)
         lock(c.lock) do
-            c.u, c.vals = b.u, b.vals
+            c.slots, c.u, c.vals, c.only = b.slots, b.u, b.vals, b.only
             resize!(c.p, length(p)) .= p
             c.pvalid, c.pscope = true, UInt64(0)
             c.t, c.fkey, c.held = b.t, b.fkey, b.held
