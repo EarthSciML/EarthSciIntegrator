@@ -1809,6 +1809,9 @@ fn groups_of_several_columns_share_calls() {
         let vars = &mut column["models"]["Salt"]["variables"];
         // A scalar beside the arrays: the total's inflow, scaled.
         vars["gain"] = json!({"type": "parameter", "default": 1.0});
+        // An array with the same values in every column, summed over with a
+        // state, so that the lanes of a call read one buffer of it.
+        vars["w"] = json!({"type": "parameter", "shape": ["salt"], "default": [0.25, 0.75]});
         let by_x = |v: &Value, f: &dyn Fn(usize, f64) -> f64| -> Value {
             fn each(v: &Value, f: &dyn Fn(f64) -> f64) -> Value {
                 match v {
@@ -1819,7 +1822,8 @@ fn groups_of_several_columns_share_calls() {
             (0..X).map(|x| each(v, &|v| f(x, v))).collect()
         };
         let mut surface = json!({"gain": {"type": "parameter", "shape": ["x"],
-            "default": (0..X).map(|x| 1.0 + 0.1 * x as f64).collect::<Vec<_>>()}});
+            "default": (0..X).map(|x| 1.0 + 0.1 * x as f64).collect::<Vec<_>>()},
+            "w": {"type": "parameter", "shape": ["x", "salt"], "default": vec![[0.25, 0.75]; X]}});
         for (name, shape) in [
             ("Tin", json!(["x", "cell", "salt"])),
             ("r", json!(["x", "cell"])),
@@ -1834,6 +1838,11 @@ fn groups_of_several_columns_share_calls() {
         }
         let flow = &mut column["models"]["Salt"]["equations"][0]["rhs"]["expr"];
         *flow = json!({"op": "*", "args": ["gain", flow.take()]});
+        let taken = &mut column["models"]["Salt"]["equations"][1]["rhs"]["expr"];
+        let index = |args: Value| json!({"op": "index", "args": args});
+        *taken = json!({"op": "-", "args": [taken.take(), {"op": "*", "args": [0.01, {"op": "faq",
+            "args": [], "output_idx": [], "ranges": {"k": {"from": "salt"}},
+            "expr": {"op": "*", "args": [index(json!(["w", "k"])), index(json!(["T", "i", "k"]))]}}]}]});
         column.as_object_mut().unwrap().remove("solver");
         let mut sets = column["index_sets"].clone();
         sets["x"] = json!({"kind": "interval", "size": X});
@@ -1847,7 +1856,7 @@ fn groups_of_several_columns_share_calls() {
                 "Salt": {"ref": "./column.esm", "model": "Salt", "lift_over": ["x"]},
                 "Surface": {"variables": surface, "equations": []}
             },
-            "coupling": [couple("gain"), couple("Tin"), couple("r")]
+            "coupling": [couple("gain"), couple("Tin"), couple("r"), couple("w")]
         });
         let mut rc = read("run.json");
         rc["esm_integrator"] = json!("0.2.0");
@@ -1865,7 +1874,7 @@ fn groups_of_several_columns_share_calls() {
             .unwrap_or_else(|e| panic!("{case}: {e}"))
             .files()
             .unwrap();
-        let arrays = ["Salt.Tin".to_string(), "Salt.r".to_string()];
+        let arrays = ["Salt.Tin", "Salt.r", "Salt.w"].map(String::from);
         let loaded =
             load_lifted_plan_files_with_array_inputs::<f64>(&files, &Default::default(), &arrays)
                 .unwrap();

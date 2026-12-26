@@ -737,9 +737,42 @@ pub mod field_work {
     }
 }
 
+/// The buffers in use of some arrays, by the array's place: columns taken
+/// together that have equal values of an array have one buffer of it, as the
+/// lanes of a call must ([`ForcingSet::replace`]).
+#[derive(Default)]
+struct SharedBuffers(Mutex<Vec<Vec<std::sync::Weak<[f64]>>>>);
+
+impl SharedBuffers {
+    /// The buffer in use of array `k` with the bits of `values`, else
+    /// `values`, which is in use from here on.
+    fn shared(&self, k: usize, values: Arc<[f64]>) -> Arc<[f64]> {
+        let mut arrays = self.0.lock().expect("shared buffers");
+        if arrays.len() <= k {
+            arrays.resize_with(k + 1, Vec::new);
+        }
+        let used = &mut arrays[k];
+        used.retain(|b| b.strong_count() > 0);
+        let equal = |b: &Arc<[f64]>| {
+            b.len() == values.len()
+                && (b.iter().zip(&*values)).all(|(x, y)| x.to_bits() == y.to_bits())
+        };
+        // One column open shares with none.
+        let several = columns_open() > 1;
+        let mut live = used.iter().filter_map(std::sync::Weak::upgrade);
+        if let Some(b) = several.then(|| live.find(equal)).flatten() {
+            return b;
+        }
+        used.push(Arc::downgrade(&values));
+        values
+    }
+}
+
 /// A document's scheduled array parameters, with a reusable forcing set.
 pub(crate) struct ArrayInputs {
     slots: Vec<(usize, Range<usize>)>,
+    /// The buffers of `slots`, by their order.
+    buffers: SharedBuffers,
     cache: Mutex<Option<CachedArraySet>>,
     /// The kept observeds' values, when the document reads some from the
     /// kept document (spec/plan.md §6.12, D250).
@@ -1404,6 +1437,8 @@ pub(crate) struct Kept {
     /// The last few values evaluated, most recent last: a run may alternate
     /// between parameter vectors (a request's and the plan's own).
     values: Mutex<Vec<KeptValues>>,
+    /// The buffers of `names`.
+    buffers: SharedBuffers,
     generation: std::sync::atomic::AtomicU64,
     evaluations: std::sync::atomic::AtomicUsize,
     /// Its lowering for the whole-step XLA backend, once built.
@@ -1489,6 +1524,7 @@ impl Kept {
             arrays,
             versions: doc.timeline.array_versions(),
             values: Mutex::new(Vec::new()),
+            buffers: SharedBuffers::default(),
             generation: std::sync::atomic::AtomicU64::new(0),
             evaluations: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(feature = "xla")]
@@ -1570,7 +1606,10 @@ impl Kept {
             eval_state(&self.prog, &self.u, pv, self.t, &fs, &[], |du| {
                 self.blocks
                     .iter()
-                    .map(|&(off, len)| Arc::from(&du[off..off + len]))
+                    .enumerate()
+                    .map(|(k, &(off, len))| {
+                        (self.buffers).shared(k, Arc::from(&du[off..off + len]))
+                    })
                     .collect()
             })
         })?;
@@ -1962,6 +2001,7 @@ impl ArrayInputs {
             .cloned();
         Self {
             slots,
+            buffers: SharedBuffers::default(),
             cache: Mutex::new(None),
             kept,
             reader: versions.next_reader(),
@@ -2179,6 +2219,7 @@ impl ArrayInputs {
                     Arc::from(&p[r.clone()])
                 }
             };
+            let values = self.buffers.shared(i, values);
             fs = fs.replace(*slot, values).map_err(|e| e.to_string())?;
         }
         Ok(fs)
