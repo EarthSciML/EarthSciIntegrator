@@ -40,10 +40,24 @@ function _kc_config(kind, chord, stop, maxiter)
 end
 
 """The final `s`, the Jacobians the solve formed and the switches located."""
-function _kc_run(kind, chord, stop, maxiter = 20)
+function _kc_run(kind, chord, stop, maxiter = 20; threshold = false)
     dir = mktempdir()
-    cp(joinpath(@__DIR__, "..", "..", "..", "tests", "conformance", "toys", "kept_chord.esm"), joinpath(dir, "model.esm"))
-    write(joinpath(dir, "run.json"), JSON.json(_kc_config(kind, chord, stop, maxiter)))
+    toy = joinpath(@__DIR__, "..", "..", "..", "tests", "conformance", "toys", "kept_chord.esm")
+    rc = _kc_config(kind, chord, stop, maxiter)
+    if threshold
+        model = JSON.parsefile(toy)
+        box = model["models"]["Box"]
+        box["variables"]["x"]["default"] = 0.5
+        # A 10% jump lets a stale chord converge without a fresh-Jacobian retry.
+        box["equations"][2]["rhs"]["expr"]["args"][2]["args"][2]["args"][1] = 0.1
+        write(joinpath(dir, "model.esm"), JSON.json(model))
+        node = only(rc["schedule"]["sequence"])
+        reverse!(node["subcycle"]["sequence"])
+        node["after"] = "alg_solve"
+    else
+        cp(toy, joinpath(dir, "model.esm"))
+    end
+    write(joinpath(dir, "run.json"), JSON.json(rc))
     out = joinpath(dir, "plan")
     mkpath(out)
     KC.write_plan(KC.plan(joinpath(dir, "run.json")), out)
@@ -81,6 +95,11 @@ end
         @test close(s, s0)
         @test j == j0
     end
+    # D315: each cell forms a matrix at x = 0.5, then fresh ones at the
+    # first midpoint and endpoint after the start probe enters poor.
+    _, formed, located = _kc_run(:trials, "subcycle", 0.1; threshold = true)
+    @test (formed, located) == (6, 0)
+
     # Up to t = 10 each cell switches once, and its solve's coefficient with
     # it, tenfold; past it the solves form their Jacobians again.
     s0, j0, l0 = _kc_run(:trials, true, 10)
