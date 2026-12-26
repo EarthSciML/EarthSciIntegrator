@@ -327,7 +327,19 @@ pub(in crate::schedule) fn direct_batch<'m, T: Scalar>(
                     let mut jobs: Vec<_> = (run.execs.iter_mut())
                         .filter_map(|ex| ex.started.as_mut()?.job())
                         .collect();
-                    crate::algebraic::relax_lanes(&mut jobs, !compact);
+                    // Include groups that ended or finished without pausing.
+                    let width = (!compact).then(|| {
+                        batch
+                            .iter()
+                            .filter_map(|&g| {
+                                let SNode::Solve { idx, .. } = &child_of(g).0[i] else {
+                                    unreachable!("the groups' children are alike");
+                                };
+                                Some(sched.solves[*idx].info.relax_cells.as_ref()?.0.n_cells())
+                            })
+                            .sum()
+                    });
+                    crate::algebraic::relax_lanes(&mut jobs, width);
                 }
             }
             let docs = run.evaluate(map.and_then(PlannedMap::wide).into_iter(), &at, m, true);

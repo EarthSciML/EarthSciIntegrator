@@ -65,7 +65,16 @@ impl<'a> Base<'a> {
 type InputsBySets = Vec<(Vec<String>, HashMap<usize, GroupInputs>)>;
 
 #[derive(Default)]
-pub(super) struct WideInputs(Mutex<InputsBySets>);
+pub(super) struct WideInputs {
+    groups: Mutex<InputsBySets>,
+    sources: std::sync::OnceLock<Sources>,
+}
+
+#[derive(Default)]
+struct Sources {
+    model: HashMap<usize, usize>,
+    handed: HashMap<usize, (usize, usize, usize)>,
+}
 
 /// A document's results for the lanes of a node, in the order of the points.
 pub(crate) struct WideResults {
@@ -185,6 +194,11 @@ pub(super) fn broken(label: &str, cells: &[i32], wide: &str) {
     });
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static SOURCE_VISITS: Cell<usize> = const { Cell::new(0) };
+}
+
 impl PlannedFrozen {
     pub(crate) fn of(f: &dyn crate::algebraic::FrozenEval) -> Option<&Self> {
         f.as_any()?.downcast_ref()
@@ -215,26 +229,36 @@ impl PlannedFrozen {
 
     fn group_inputs(&self, lanes: &CellLanes, point: &WidePoint<'_>) -> Option<GroupInputs> {
         let doc = self.wide_doc();
-        let (at, _) = lanes.positions(point.cell);
-        let mut model = Vec::new();
-        for (j, slot) in doc.prog.read_slots() {
-            if let (Some(&k), i) = (at.get(&slot), self.fromf[j]) {
+        // Expand the document's read blocks once across all sets and groups.
+        let sources = self.wide.sources.get_or_init(|| {
+            let mut sources = Sources::default();
+            for (j, slot) in doc.prog.read_slots() {
+                #[cfg(test)]
+                SOURCE_VISITS.set(SOURCE_VISITS.get() + 1);
+                let i = self.fromf[j];
                 if i != usize::MAX {
-                    model.push((k, i));
+                    sources.model.insert(slot, i);
                 }
             }
-        }
-        model.sort_unstable();
-        let mut handed = Vec::new();
-        for &(source, m, off, len) in &doc.handed.slots {
-            let Source::Span(key) = source else {
-                return None;
-            };
-            let v = point.store.values(key)?;
-            for e in 0..len {
-                let Some(&k) = at.get(&(off + e)) else {
-                    continue;
+            for &(source, m, off, len) in &doc.handed.slots {
+                let Source::Span(key) = source else {
+                    unreachable!("wide_lanes checks handed sources");
                 };
+                for e in 0..len {
+                    sources.handed.insert(off + e, (key, m, e));
+                }
+            }
+            sources
+        });
+        let (at, _) = lanes.positions(point.cell);
+        let mut model = Vec::new();
+        let mut handed = Vec::new();
+        for (slot, k) in at {
+            if let Some(&i) = sources.model.get(&slot) {
+                model.push((k, i));
+            }
+            if let Some(&(key, m, e)) = sources.handed.get(&slot) {
+                let v = point.store.values(key)?;
                 let place = match &v.vals {
                     Buffers::Whole(_) => e,
                     Buffers::Cells(vals) => vals[m].iter().position(|&(i, _)| i == e)?,
@@ -242,6 +266,8 @@ impl PlannedFrozen {
                 handed.push((k, key, m, e, place));
             }
         }
+        model.sort_unstable();
+        handed.sort_unstable();
         Some(GroupInputs {
             model,
             handed,
@@ -268,7 +294,7 @@ impl PlannedFrozen {
         let width = lanes.n_scattered();
         let mut failed: Vec<Option<String>> = vec![None; points.len()];
         let mut requests: Vec<Option<Request>> = Vec::with_capacity(points.len());
-        let mut kept = self.wide.0.lock().expect("wide inputs");
+        let mut kept = self.wide.groups.lock().expect("wide inputs");
         let at = match kept.iter().position(|(s, _)| s[..] == *sets) {
             Some(k) => k,
             None => {

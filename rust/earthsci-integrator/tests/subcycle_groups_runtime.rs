@@ -1875,6 +1875,38 @@ fn try_run_direct(
     spec.forward_with_history(&spec.u0(), &spec.problem.p)
 }
 
+#[test]
+fn masked_relaxation_keeps_finished_groups_in_calls() {
+    use earthsci_integrator::lanes::GROUP_CALL_OBSERVER;
+    let _hook = REFUSE_HOOK.lock().unwrap_or_else(|e| e.into_inner());
+    thread_local! {
+        static WIDTHS: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    fn record(total: usize, _: usize, _: usize) {
+        WIDTHS.with_borrow_mut(|w| w.push(total));
+    }
+    // Rates span two orders of magnitude, so groups finish at different substeps.
+    let path = node_inputs("masked_width", 9, relax_solve(80), |c| c);
+    let run = |mode| {
+        let dir = scratch(&["masked_width", &format!("{mode:?}")]);
+        try_run_direct(&path, &dir, mode, 1, 9).unwrap()
+    };
+    let alone = run(NodeRounds::Off);
+    GROUP_CALL_OBSERVER.set(Some(record));
+    let masked = run(NodeRounds::DirectMasked);
+    GROUP_CALL_OBSERVER.set(None);
+    assert_bitwise(&alone, &masked, "masked relaxation");
+    let widths = WIDTHS.take();
+    // Ordinary nodes have nine lanes. Only relaxation has two salts
+    // per group, so its width must always be eighteen.
+    assert!(widths.contains(&18));
+    assert!(
+        widths.iter().all(|&n| matches!(n, 9 | 18)),
+        "{:?}",
+        widths.iter().find(|&&n| !matches!(n, 9 | 18))
+    );
+}
+
 const DIRECT: [NodeRounds; 2] = [NodeRounds::Direct, NodeRounds::DirectMasked];
 
 /// The direct driver returns the error of the groups run one after another:
