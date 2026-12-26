@@ -184,3 +184,47 @@ def test_a_tape_of_another_implementation(language, case_id):
     (rtol,) = (c["rtol"] for c in listed["checks"] if c["check"] == "cross_language")
     result = replay(build_case(case), read_tape(TAPES / language / f"{case_id}.tape.jsonl"))
     np.testing.assert_allclose(result.states[-1], [FOREIGN[case_id]], rtol=rtol)
+
+
+@pytest.fixture(scope="module")
+def alone():
+    spec = recorded_spec("alone")
+    return spec, run(spec).tape
+
+
+def test_standalone_records_are_checked_before_combining(alone):
+    spec, tape = alone
+    for position, changes in [
+        (0, {"retcode": "MaxIters"}),
+        (1, {"reason": "limits"}),
+        (0, {"accepted": 0}),
+        (2, {"steps": ((tape.records[2].t, 1.0),)}),
+    ]:
+        with pytest.raises(ReplayMismatchError) as error:
+            replay(spec, edited(tape, position, **changes))
+        assert repr(tape.records[position].path) in str(error.value)
+    changed = edited(edited(tape, 0, dt=1.0), 1, dt=1.0)
+    with pytest.raises(ReplayMismatchError, match="0/root"):
+        replay(spec, changed)
+
+
+def test_standalone_clip_step_is_local():
+    spec = recorded_spec("alone, clips")
+    with pytest.raises(ReplayMismatchError, match="0/root"):
+        replay(spec, edited(run(spec).tape, 0, clips=((1, (0,)),)))
+
+
+def test_replay_must_land_on_non_output_stops(alone):
+    spec, tape = alone
+    step = replace(spec.config.step, hit_multiples=0.123)
+    with pytest.raises(ReplayMismatchError, match="crosses the stop"):
+        replay(replace(spec, config=replace(spec.config, step=step)), tape)
+
+
+def test_clips_must_be_bounded(alone):
+    spec, tape = alone
+    node = spec.config.schedule
+    domain = replace(node.domain, nonnegative=("x",), on_violation="clip")
+    spec = replace(spec, config=replace(spec.config, schedule=replace(node, domain=domain)))
+    with pytest.raises(ReplayMismatchError, match="cannot clip"):
+        replay(spec, edited(tape, 0, clips=((0, (1,)),)))

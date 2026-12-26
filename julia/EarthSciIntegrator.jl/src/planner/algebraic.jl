@@ -941,6 +941,21 @@ function check_algebraic_schedule(ctx, nodes)
             )
         end
     end
+    # Rule 18 (D310): `newton.chord: "subcycle"` keeps the Jacobian for an
+    # invocation of the subcycle around the solve node, so there must be one.
+    for n in nodes, (meth, key) in node_methods(n)
+        own = n.kind == "solve" && occursin("/subcycle/", nptr(n, key))
+        methods = Any[(meth, (key,), own)]
+        for (i, r) in enumerate(get(meth, "recover", Any[]))
+            r isa AbstractDict && haskey(r, "method") && push!(methods, (r["method"], (key, "recover", i - 1, "method"), false))
+        end
+        for (mm, at, allowed) in methods
+            allowed || get(get(mm, "newton", Dict{String, Any}()), "chord", false) != "subcycle" || refuse(
+                "solve_chord_invalid", nptr(n, at..., "newton", "chord"),
+                "newton.chord \"subcycle\" of node $(n.id) is not in the method of a solve node inside a subcycle; it keeps the Jacobian for one invocation of that subcycle (spec/run-config.md §4.10)"
+            )
+        end
+    end
     check_relax(ctx, nodes)
     # The solve nodes of one operator share their frozen observeds (D201),
     # apart from each node's last_pass observeds (D221, §6.5).
@@ -1214,6 +1229,7 @@ function resolve_method(ctx, meth::AbstractDict, op)
         g = get(p, "growth", 2.0)
         out["ptc"] = Dict{String, Any}("dt0" => Float64(get(p, "dt0", 1.0e-3)), "growth" => g == "uncapped" ? "uncapped" : Float64(g))
         haskey(p, "dt_min") && (out["ptc"]["dt_min"] = Float64(p["dt_min"]))  # D234: only when given
+        haskey(p, "step_limit") && (out["ptc"]["step_limit"] = Float64(p["step_limit"]))  # D313
     elseif haskey(meth, "relax")
         out["relax"] = Dict{String, Any}(
             String(k) => Dict{String, Any}(String(z) => String(o) for (z, o) in v) for (k, v) in meth["relax"] if k != "group"
@@ -1262,6 +1278,7 @@ function resolve_recover(a)
         g = get(p, "growth", 2.0)
         out["ptc"] = Dict{String, Any}("dt0" => Float64(get(p, "dt0", 1.0e-3)), "growth" => g == "uncapped" ? "uncapped" : Float64(g))
         haskey(p, "dt_min") && (out["ptc"]["dt_min"] = Float64(p["dt_min"]))  # D234: only when given
+        haskey(p, "step_limit") && (out["ptc"]["step_limit"] = Float64(p["step_limit"]))  # D313
     else
         out["newton"] = Dict{String, Any}(k => v for (k, v) in mm["newton"])
         out["linesearch"] = get(mm, "linesearch", "none")

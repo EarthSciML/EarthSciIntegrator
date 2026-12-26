@@ -605,6 +605,8 @@ fn problem_initial_state(prob: &earthsci_ast::EsmProblem, dofs: &Dofs) -> Result
 /// An evaluation workspace and the program-layout `u`, `p` and `du`; `du`
 /// is `f(u, p, t)` at the `t` beside it when `valid`.
 struct Scratch {
+    #[cfg(test)]
+    identity: Arc<()>,
     ws: RhsWorkspace,
     /// The thread budget `ws` was made with ([`DocumentThreads`]).
     threads: usize,
@@ -742,8 +744,32 @@ struct ForcingSets {
 /// serial ones bit for bit, so the budget changes no result. Evaluations at
 /// cells, in groups or in lanes ([`Program::cell_program`]) are always
 /// serial: they get their parallelism from the executor threads.
+///
+/// While a [`LoadingWorkspaces`] of the handle lives, its programs keep no
+/// workspace between evaluations.
 #[derive(Clone, Debug, Default)]
-pub struct DocumentThreads(Arc<AtomicUsize>);
+pub struct DocumentThreads(Arc<DocumentBudget>);
+
+#[derive(Debug, Default)]
+struct DocumentBudget {
+    threads: AtomicUsize,
+    /// The live [`LoadingWorkspaces`].
+    loading: AtomicUsize,
+}
+
+/// While it lives, the programs sharing a [`DocumentThreads`] drop each
+/// whole-domain workspace after its evaluation. Loading a plan checks every
+/// document once at the initial state, and in a grouped subcycle many of
+/// them are evaluated at cells only from then on: a kept workspace, which
+/// grows with the domain, would never be used again.
+#[derive(Debug)]
+pub struct LoadingWorkspaces(DocumentThreads);
+
+impl Drop for LoadingWorkspaces {
+    fn drop(&mut self) {
+        self.0 .0.loading.fetch_sub(1, Ordering::Relaxed);
+    }
+}
 
 impl DocumentThreads {
     /// A budget of `threads` (values below 2 are 1).
@@ -756,12 +782,23 @@ impl DocumentThreads {
     /// Sets the budget of every program sharing this handle. A program's
     /// workspaces made under another budget are replaced as it takes them.
     pub fn set(&self, threads: usize) {
-        self.0.store(threads.max(1), Ordering::Relaxed);
+        self.0.threads.store(threads.max(1), Ordering::Relaxed);
     }
 
     /// The budget, at least 1.
     pub fn get(&self) -> usize {
-        self.0.load(Ordering::Relaxed).max(1)
+        self.0.threads.load(Ordering::Relaxed).max(1)
+    }
+
+    /// Drops the workspaces of the programs sharing this handle after each
+    /// evaluation, for as long as the result lives.
+    pub fn loading(&self) -> LoadingWorkspaces {
+        self.0.loading.fetch_add(1, Ordering::Relaxed);
+        LoadingWorkspaces(self.clone())
+    }
+
+    fn keeps_workspaces(&self) -> bool {
+        self.0.loading.load(Ordering::Relaxed) == 0
     }
 
     /// Whether `self` and `other` are the same handle.
@@ -1835,6 +1872,8 @@ impl Program {
             // program writes it: the rows it never writes stay zero.
             ws.set_keep_unwritten(true);
             Scratch {
+                #[cfg(test)]
+                identity: Arc::new(()),
                 ws,
                 threads,
                 u: vec![0.0; n],
@@ -1866,7 +1905,9 @@ impl Program {
         };
         s.valid = res.is_ok();
         let r = res.map(|()| g(&s.du));
-        self.pool.lock().expect("workspace pool").push(s);
+        if self.threads.keeps_workspaces() {
+            self.pool.lock().expect("workspace pool").push(s);
+        }
         r
     }
 
@@ -2789,6 +2830,20 @@ mod tests {
         let dofs = Dofs::from_shapes([("M.x".into(), vec![n]), ("M.y".into(), vec![n])]);
         let prog = Program::new(&doc, (0.0, 1.0), &dofs).unwrap();
         (prog, dofs)
+    }
+
+    #[test]
+    fn repeated_evaluations_reuse_the_workspace() {
+        let (program, dofs) = threaded_test_program();
+        let u = vec![0.5; dofs.n];
+        let forcing = Forcing::empty();
+        program.eval(&dofs, &u, 0.0, &forcing).unwrap();
+
+        let first = program.pool.lock().unwrap()[0].identity.clone();
+        program.eval(&dofs, &u, 0.5, &forcing).unwrap();
+        let pool = program.pool.lock().unwrap();
+        assert_eq!(pool.len(), 1);
+        assert!(Arc::ptr_eq(&first, &pool[0].identity));
     }
 
     /// A program's whole-domain evaluations on a thread budget give the

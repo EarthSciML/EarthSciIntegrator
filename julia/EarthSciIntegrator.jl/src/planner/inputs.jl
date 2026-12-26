@@ -224,8 +224,10 @@ function read_inputs(config_path::AbstractString)
     # oneOf's branches "the" error is in has no single answer.
     err === nothing || refuse("run_config_invalid", "", "the run config does not validate against run-config.schema.json: $err")
     v = config["esm_integrator"]
-    VersionNumber(v) == SPEC_VERSION ||
-        refuse("version_unsupported", "/esm_integrator", "esm_integrator $v; this planner implements $SPEC_VERSION")
+    VersionNumber(v) in (SPEC_VERSION, LIFTS_VERSION) ||
+        refuse("version_unsupported", "/esm_integrator", "esm_integrator $v; this planner implements $SPEC_VERSION and $LIFTS_VERSION")
+    get(config, "lifts", "written") == "recorded" &&
+        refuse("unsupported_lift", "/lifts", "this planner does not plan recorded lifts yet (EarthSciML/EarthSciIntegrator#377); the Rust planner does")
     # Step 2: the model path.
     model = String(config["model"])
     startswith(model, "toy:") &&

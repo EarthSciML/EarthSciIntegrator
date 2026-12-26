@@ -11,12 +11,23 @@ from typing import Any
 import numpy as np
 
 from .data import plan_data
-from .errors import ConfigError
+from .errors import ConfigError, UnsupportedError
 from .numerics import require_64_bit
 from .operators.plan_problem import plan_problem, scheduled_operators
 from .parse_schedule import check_version, parse_plan, require_supported, schema_problem
 from .problem import DataOptions, RunOptions, RunSpec
 from .schedule import RunConfig
+
+KNOWN_ENTRIES = frozenset(
+    """
+    backend checkpoint_schedule derived esm_integrator forcing gradient_output handed
+    initial_condition inputs kept lifts operators output partition precision restart schedule
+    step time validation
+    """.split()
+)
+"""The top-level entries of a plan that this runtime knows, whether or not it can run them.
+
+They are written out so that an entry added to the schema has to be decided on here too."""
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -59,10 +70,10 @@ class LoadedPlan:
 def load_plan_files(directory: str | PathLike[str]) -> PlanFiles:
     """Read a plan directory and check it.
 
-    Raises `ConfigError` when `plan.json` does not fit its schema, when its
-    `esm_integrator` is not `SPEC_VERSION`, when a derived document is missing or its
-    bytes do not have the recorded hash, or when the directory holds a derived document
-    the plan does not list.
+    Raises `ConfigError` when the `esm_integrator` of `plan.json` is not `SPEC_VERSION`, when
+    `plan.json` has an entry that is not known or does not fit its schema, when a derived
+    document is missing or its bytes do not have the recorded hash, or when the directory
+    holds a derived document the plan does not list.
 
     A plan names the model and the run configuration it was made from by name and hash
     only, and the directory holds neither, so nothing here compares them.
@@ -72,6 +83,11 @@ def load_plan_files(directory: str | PathLike[str]) -> PlanFiles:
     if not isinstance(raw, dict):
         raise ConfigError("plan.json is not a JSON object")
     check_version(raw)
+    if unknown := sorted(raw.keys() - KNOWN_ENTRIES):
+        raise ConfigError(
+            f"plan_entry_unknown: plan.json has the top-level entry {unknown[0]!r}, which this "
+            "runtime does not know"
+        )
     defect = schema_problem(raw, "plan")
     if defect is not None:
         raise ConfigError(f"plan.json does not fit its schema: {defect}")
@@ -146,6 +162,8 @@ def load_plan(
     """
     require_64_bit()
     files = load_plan_files(directory)
+    if "gradient_output" in files.raw:
+        raise UnsupportedError("the plan entry gradient_output")
     require_supported(files.config)
     data = data or DataOptions()
     return LoadedPlan(files=files, data=data, spec=_build_spec(files, data, options))

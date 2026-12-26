@@ -322,13 +322,15 @@ pub(super) enum Lockstep {
 /// such nodes. An `every` node, a `split_explicit` node and the subcycles
 /// under limits or with groups keep state or a schedule of their own
 /// across invocations that a lane does not hold.
-fn node_lockstep(node: &SNode) -> bool {
+fn node_lockstep<T: Scalar>(node: &SNode, solves: &[SolveSpec<T>]) -> bool {
     match node {
-        SNode::Leaf { .. } | SNode::Map { .. } | SNode::Solve { .. } => true,
+        SNode::Leaf { .. } | SNode::Map { .. } => true,
+        // D310: the lanes share a thread, but each group owns its Jacobian.
+        SNode::Solve { idx, .. } => !solves[*idx].method.chord_subcycle,
         SNode::Sequence { children, .. } | SNode::Strang { children, .. } => {
-            children.iter().all(node_lockstep)
+            children.iter().all(|child| node_lockstep(child, solves))
         }
-        SNode::Subcycle { child, .. } => node_lockstep(child),
+        SNode::Subcycle { child, .. } => node_lockstep(child, solves),
         SNode::AdaptiveSubcycle { .. }
         | SNode::GroupedSubcycle { .. }
         | SNode::Every { .. }
@@ -355,7 +357,7 @@ impl<T: Scalar> Exec<'_, '_, T> {
             && self.replay.is_none()
             && groups
                 .iter()
-                .all(|gr| gr.writes.is_some() && node_lockstep(&gr.child))
+                .all(|gr| gr.writes.is_some() && node_lockstep(&gr.child, &self.sched.solves))
     }
 }
 
