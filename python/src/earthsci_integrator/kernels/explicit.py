@@ -12,8 +12,6 @@ the terms of zero coefficients too, and keeps every stage until the step ends.
 """
 
 from collections.abc import Callable, Sequence
-from functools import reduce
-from operator import add
 from typing import NamedTuple
 
 import jax
@@ -22,8 +20,9 @@ from jax import lax
 
 from ..errors import UnsupportedError
 from ..operators.interface import DocumentFault, Evaluation, no_document_fault
-from ..tableau import Matrix, Tableau, Vector
+from ..tableau import Matrix, Tableau
 from ..time_arithmetic import stage_time
+from .sums import add_up, terms
 
 type RightHandSide = Callable[[jax.Array, jax.Array], Evaluation]
 
@@ -77,7 +76,7 @@ def butcher_step(
 
         def stage(i: jax.Array, done: tuple[jax.Array, DocumentFault]) -> tuple:
             values, fault = done
-            evaluation = f(_sum([u, *_terms(rows[i], h, list(values))]), stage_t[i])
+            evaluation = f(add_up([u, *terms(rows[i], h, list(values))]), stage_t[i])
             return values.at[i].set(evaluation.value), first_failed(fault, evaluation.fault)
 
         slopes = jnp.zeros((tab.stages, *u.shape), u.dtype)
@@ -90,13 +89,13 @@ def butcher_step(
         k = [] if first is None else [first]
         fault = no_document_fault()
         for i in range(len(k), tab.stages):
-            evaluation = f(_sum([u, *_terms(matrix[i], h, k)]), stage_t[i])
+            evaluation = f(add_up([u, *terms(matrix[i], h, k)]), stage_t[i])
             k.append(evaluation.value)
             fault = first_failed(fault, evaluation.fault)
-    new = _sum([u, *_terms(tab.b, h, k)])
+    new = add_up([u, *terms(tab.b, h, k)])
     error = None
     if want_error and tab.btilde is not None:
-        error = _sum(_terms(tab.btilde, h, k))
+        error = add_up(terms(tab.btilde, h, k))
     last_is_end = tab.first_same_as_last and matrix[-1] == tab.b
     return ExplicitResult(new, error, k[-1] if last_is_end else None, _all_finite(new), fault)
 
@@ -122,8 +121,8 @@ def shu_osher_step(
         alpha, beta = (jnp.asarray(_square(m, stages)) for m in (tab.alpha, tab.beta))
 
         def advance(i: jax.Array | int, y: jax.Array, k: jax.Array) -> jax.Array:
-            terms = [*_terms(alpha[i], 1.0, list(y)), *_terms(beta[i], h, list(k))]
-            return y.at[i + 1].set(_sum(terms))
+            summands = [*terms(alpha[i], 1.0, list(y)), *terms(beta[i], h, list(k))]
+            return y.at[i + 1].set(add_up(summands))
 
         def stage(i: jax.Array, done: tuple[jax.Array, jax.Array, DocumentFault]) -> tuple:
             y, k, fault = done
@@ -148,13 +147,13 @@ def shu_osher_step(
                 evaluation = f(states[i], stage_t[i])
                 slopes.append(evaluation.value)
                 fault = first_failed(fault, evaluation.fault)
-            terms = [*_terms(tab.alpha[i], 1.0, states), *_terms(tab.beta[i], h, slopes)]
-            states.append(_sum(terms))
+            summands = [*terms(tab.alpha[i], 1.0, states), *terms(tab.beta[i], h, slopes)]
+            states.append(add_up(summands))
     new = states[-1]
     error = None
     if want_error and (embedded := tab.embedded) is not None:
-        other = [*_terms(embedded.alpha, 1.0, states), *_terms(embedded.beta, h, slopes)]
-        error = embedded.scale * (_sum(other) - new)
+        other = [*terms(embedded.alpha, 1.0, states), *terms(embedded.beta, h, slopes)]
+        error = embedded.scale * (add_up(other) - new)
     return ExplicitResult(new, error, None, _all_finite(new), fault)
 
 
@@ -166,15 +165,18 @@ def rk4_residuals(
     k1: jax.Array,
     t: jax.Array,
     h: jax.Array,
+    end: Evaluation | None = None,
 ) -> Evaluation:
     """Return the residual at each point of `tab.residual_control.sigma`.
 
-    The value has a leading axis over the points. The error of the step is the largest
-    norm of the residuals times `tab.residual_control.scale` (spec/methods.md §3.2).
+    `end` is the evaluation at `u_new` and `t + h`, when it is already known. The value has
+    a leading axis over the points. The error of the step is the largest norm of the
+    residuals times `tab.residual_control.scale` (spec/methods.md §3.2).
     """
     if tab.residual_control is None:
         raise UnsupportedError(f"the residual error estimate for alg {tab.name!r}")
-    end = f(u_new, t + h)
+    if end is None:
+        end = f(u_new, t + h)
     fault = end.fault
     size = h.astype(u.dtype)
     hk1, hk5 = size * k1, size * end.value
@@ -188,31 +190,6 @@ def rk4_residuals(
         fault = first_failed(fault, evaluation.fault)
         residuals.append(size * (evaluation.value - slope))
     return Evaluation(jnp.stack(residuals), fault)
-
-
-def _terms(
-    weights: Vector | jax.Array, scale: jax.Array | float, values: Sequence[jax.Array]
-) -> list[jax.Array]:
-    """Return `(scale * w) * value` for each weight that is not zero.
-
-    A weight of zero contributes nothing even where its value is not finite. Weights
-    known now are left out. Weights a loop indexes select between the term and zero.
-    The weights or the values past the shorter of the two belong to later stages.
-    """
-
-    def term(w: jax.Array | float, value: jax.Array) -> jax.Array:
-        return jnp.asarray(scale * w, value.dtype) * value
-
-    if isinstance(weights, tuple):
-        return [term(w, v) for w, v in zip(weights, values, strict=False) if w != 0.0]
-    return [
-        jnp.where(w != 0.0, term(w, v), 0.0) for w, v in zip(list(weights), values, strict=False)
-    ]
-
-
-def _sum(terms: list[jax.Array]) -> jax.Array:
-    """Return the sum of at least one term, from left to right."""
-    return reduce(add, terms)
 
 
 def _square(triangle: Matrix, size: int) -> list[list[float]]:

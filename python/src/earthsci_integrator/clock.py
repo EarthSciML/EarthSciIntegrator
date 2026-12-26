@@ -1,7 +1,8 @@
 """The host's side of time: macro steps, stops, and the steps of fixed-step leaves.
 
 Everything here is NumPy. Nothing depends on the state, so all of it is known before the
-first program call. It applies to runs with a fixed macro step. A step is computed for
+first program call. It applies to runs with a fixed macro step, and to runs of a single
+leaf that chooses its own steps, whose one macro step is the whole run. A step is computed for
 all the invocations it occurs in at once, so the work is a few array operations per step
 of the longest invocation, not per step of the run.
 """
@@ -15,11 +16,10 @@ import numpy as np
 from .errors import ConfigError, UnsupportedError
 from .operators.interface import Forcing
 from .problem import RunSpec
-from .program.carry import ForcingEpochs, SegmentInputs, StepTable
+from .program.carry import COUNTED_BY_HOST, ForcingEpochs, SegmentInputs, StepTable
 from .program.context import BuildContext
 from .schedule import (
     EveryNode,
-    MacroStep,
     ScheduleNode,
     SequenceNode,
     StepOptions,
@@ -33,7 +33,6 @@ from .time_arithmetic import (
     landing_tolerance,
     macro_bound,
     midpoint,
-    stage_time,
     stop_rule,
     substep_bounds,
 )
@@ -46,7 +45,8 @@ class MacroSteps:
     bounds: np.ndarray
     """f64[N + 1]: the boundaries, from t0 to t_f."""
     reasons: tuple[str, ...]
-    """Why each step has its size: `"step.dt"`, or `"tstop"` for a shortened last step."""
+    """Why each step has its size: `"step.dt"`, or `"tstop"` for one that ends at `tf`
+    before it reaches that size."""
 
     @property
     def count(self) -> int:
@@ -98,8 +98,6 @@ class LeafSteps:
     """f64: its size, as recorded on the tape."""
     computed: np.ndarray
     """bool: false for a stop step too short to compute, whose table row has size 0."""
-    stage_t: np.ndarray
-    """f64[steps, stages]: the time of each stage."""
     output: np.ndarray
     """int64: the position in `RunSpec.output_times` of the output that falls on the end
     of the step, inside a macro step, or -1."""
@@ -116,7 +114,10 @@ class RunClock:
 
     macro: MacroSteps
     stops: np.ndarray
-    """f64: what `stop_times` returns."""
+    """f64: what `stop_times` returns, with each stop that falls on a macro-step boundary
+    moved to it."""
+    stop_is_output: np.ndarray
+    """bool: whether an output inside a macro step falls on each stop."""
     leaves: tuple[LeafSteps, ...]
     """Indexed by `BuildContext.table_numbers`."""
     fires: np.ndarray
@@ -267,11 +268,11 @@ def build_clock(spec: RunSpec, context: BuildContext) -> RunClock:
     Raises `ConfigError` when a stop falls inside a macro step, unless the schedule is a
     single leaf with a `dt` of its own, which lands on it.
     """
-    t0, tf = spec.tspan
     stops = stop_times(spec)
-    macro = macro_steps(t0, tf, _fixed_size(spec.config.step), stops)
     root = spec.config.schedule
-    inside = stops[_boundary_of(stops, macro.bounds) < 0]
+    macro = _macro_steps(spec, stops)
+    boundary = _boundary_of(stops, macro.bounds)
+    inside = stops[boundary < 0]
     if inside.size > 0 and not (isinstance(root, StepOptions) and not _takes_one_step(root)):
         raise ConfigError(
             f"the stop at {inside[0]} is not on a boundary of the macro steps of step.dt = "
@@ -288,7 +289,8 @@ def build_clock(spec: RunSpec, context: BuildContext) -> RunClock:
     }
     return RunClock(
         macro=macro,
-        stops=stops,
+        stops=np.where(boundary < 0, stops, macro.bounds[boundary]),
+        stop_is_output=(boundary < 0) & np.isin(stops, spec.output_times),
         leaves=tuple(leaves[node_id] for node_id in context.table_numbers),
         fires=fires,
         output_steps=np.where(
@@ -298,10 +300,18 @@ def build_clock(spec: RunSpec, context: BuildContext) -> RunClock:
     )
 
 
-def _fixed_size(step: MacroStep) -> float:
-    if step.dt is None:
-        raise UnsupportedError("step.limits" if step.limits else "a step without dt")
-    return step.dt
+def _macro_steps(spec: RunSpec, stops: np.ndarray) -> MacroSteps:
+    """Return the macro steps of a run: one, when a single leaf chooses all of its steps."""
+    (t0, tf), step, root = spec.tspan, spec.config.step, spec.config.schedule
+    if step.dt is not None:
+        return macro_steps(t0, tf, step.dt, stops)
+    if step.limits:
+        raise UnsupportedError("step.limits")
+    if not (isinstance(root, StepOptions) and root.is_adaptive):
+        raise ConfigError(
+            "only a single node that chooses its own steps runs without step.dt or step.limits"
+        )
+    return MacroSteps(bounds=np.array([t0, tf]), reasons=("tstop",))
 
 
 def _takes_one_step(node: StepOptions) -> bool:
@@ -351,7 +361,6 @@ def _leaf_steps(
         # is the whole schedule gets here, so its ends increase over the run.
         output[np.searchsorted(end, outputs[wanted])] = wanted
     steps = np.bincount(invocation, minlength=t0.size)
-    c = np.array(tableau(node.alg).c or ())
     return LeafSteps(
         node=node.id,
         macro=macro,
@@ -363,7 +372,6 @@ def _leaf_steps(
         t=t,
         h=h,
         computed=computed,
-        stage_t=stage_time(np, t[:, None], c, h[:, None]),
         output=output,
     )
 
@@ -409,17 +417,16 @@ def segment_inputs(
     leaf_sizes, stop_size = _table_sizes(clock, capacity)
     bounds = clock.macro.bounds
     start, end = np.searchsorted(clock.stops, bounds[[first, last]], side="right")
-    stops = clock.stops[start:end]
+    in_segment = slice(start, end)
+    stops = clock.stops[in_segment]
 
     def table(leaf: LeafSteps, invocations: int, rows: int) -> StepTable:
         calls, steps = leaf.within(first, last)
-        sampled = leaf.output[steps] >= 0
         return StepTable(
             steps=_padded(leaf.steps[calls], invocations + 1, 0, np.int32),
             t=_padded(leaf.t[steps], rows + 1, bounds[last]),
             h=_padded(np.where(leaf.computed[steps], leaf.h[steps], 0.0), rows + 1, 0.0),
-            stage_t=_padded(leaf.stage_t[steps], rows + 1, bounds[last]),
-            sample=_padded(np.where(sampled, np.cumsum(sampled) - 1, -1), rows + 1, -1, np.int32),
+            sample=_padded(_slots(leaf.output[steps] >= 0), rows + 1, -1, np.int32),
         )
 
     as_array: Any = np.asarray
@@ -431,11 +438,17 @@ def segment_inputs(
             table(leaf, *sizes) for leaf, sizes in zip(clock.leaves, leaf_sizes, strict=True)
         ),
         fires=_padded(clock.fires[first:last], capacity, False, bool),
-        stops=_padded(stops, stop_size, bounds[last]),
+        stops=_padded(stops, stop_size + 1, bounds[last]),
         stop_count=as_array(stops.size, np.int32),
+        stop_sample=_padded(_slots(clock.stop_is_output[in_segment]), stop_size + 1, -1, np.int32),
         forcing=ForcingEpochs(*forcing),
         initial_floor=as_array(eps(np, bounds[0])),
     )
+
+
+def _slots(sampled: np.ndarray) -> np.ndarray:
+    """Return the slot of each sample, numbered in order, and -1 where there is none."""
+    return np.where(sampled, np.cumsum(sampled) - 1, -1)
 
 
 def _padded(rows: np.ndarray, length: int, value: float, dtype: Any = np.float64) -> Any:
@@ -448,6 +461,8 @@ def _padded(rows: np.ndarray, length: int, value: float, dtype: Any = np.float64
 def fixed_step_rhs_calls(clock: RunClock, context: BuildContext, macro_count: int) -> int:
     """Return the right-hand-side calls that the first `macro_count` macro steps count.
 
+    The leaves of the families in `COUNTED_BY_HOST` are counted, and no others.
+
     The count is what a host runtime reports. A first stage that may reuse the previous
     step's last evaluation is not counted (spec/methods.md §3.3), although the program
     evaluates it again.
@@ -458,11 +473,11 @@ def fixed_step_rhs_calls(clock: RunClock, context: BuildContext, macro_count: in
     for leaf in clock.leaves:
         node = nodes[leaf.node]
         tab = tableau(node.alg)
-        if tab.family != "explicit_rk":
-            raise UnsupportedError(f"counting the evaluations of alg {node.alg!r}", node.id)
+        if tab.family not in COUNTED_BY_HOST:
+            continue
         _, steps = leaf.within(0, macro_count)
         computed, h = leaf.computed[steps], leaf.h[steps]
-        total = tab.stages * np.count_nonzero(computed)
+        total = (tab.stages - sum(tab.repeated_stages)) * np.count_nonzero(computed)
         if tab.first_same_as_last:
             if tab.A is None or tab.A[-1] != tab.b:
                 # The end of the step is no stage, so its evaluation is one more. A leaf
@@ -479,3 +494,20 @@ def fixed_step_rhs_calls(clock: RunClock, context: BuildContext, macro_count: in
             total -= np.count_nonzero(reused)
         calls += int(total)
     return calls
+
+
+def fixed_step_factorizations(clock: RunClock, context: BuildContext, macro_count: int) -> int:
+    """Return the matrices factored in the first `macro_count` macro steps.
+
+    A Rosenbrock method factors one in each step it computes, from a Jacobian formed for it,
+    so this is the number of Jacobians too. An explicit method factors none, and the program
+    counts those of the implicit methods.
+    """
+    algs = {
+        node.id: node.alg for node in walk(context.config.schedule) if isinstance(node, StepOptions)
+    }
+    return sum(
+        int(np.count_nonzero(leaf.computed[leaf.within(0, macro_count)[1]]))
+        for leaf in clock.leaves
+        if tableau(algs[leaf.node]).family == "rosenbrock"
+    )
