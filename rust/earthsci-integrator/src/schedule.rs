@@ -4843,7 +4843,9 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
             }
             if entered.is_some() {
                 regime = entered;
-                // The Jacobians of the run are those of the regimes left.
+                // The Jacobians of the run are those of the regimes left, and
+                // so are the solves' kept ones (D310).
+                chords.clear();
                 drop(reuse.take());
                 reuse = keep_jacobians(a);
             }

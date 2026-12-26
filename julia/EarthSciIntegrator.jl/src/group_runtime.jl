@@ -1578,7 +1578,9 @@ function _group_tolerance!(run, ctx, node::GroupedSubcycleNode, γ, u, ta, tb, p
                 discard_trial!()
                 if any(locate_changed(loc, masks, regime, entered))
                     regime, preset = entered, locate_presets(loc, entered)
-                    # The Jacobians of the run are those of the regimes left.
+                    # The Jacobians of the run are those of the regimes left,
+                    # and so are the solves' kept ones (D310).
+                    clear_chords!(kept)
                     node.reuse_jacobian === :off || task_local_storage(:esi_jac_reuse, TrialJacobians(a, W, node.reuse_jacobian === :trial))
                 end
             end
