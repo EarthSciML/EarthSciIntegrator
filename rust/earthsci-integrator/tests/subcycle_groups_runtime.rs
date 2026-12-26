@@ -873,7 +873,8 @@ fn solve_counts(spec: &RunSpec<f64>, group: &str) -> std::collections::BTreeMap<
             let path = row["path"].as_str().unwrap();
             if path.split('/').any(|id| id == group) {
                 for (field, v) in row.as_object().unwrap() {
-                    if let Some(v) = v.as_u64() {
+                    // How many the kernel served is what differs between runs.
+                    if let Some(v) = v.as_u64().filter(|_| field != "kernel_solves") {
                         *all.entry(format!("{path} {field}")).or_insert(0) += v;
                     }
                 }
@@ -1734,8 +1735,7 @@ fn lockstep_nodes_match_groups_alone() {
             spec.set_node_rounds(rounds);
             spec.set_lanes(64);
             spec.set_min_lockstep_lanes(2);
-            let mut counts = solve_counts(&spec, &group);
-            counts.retain(|k, _| !k.ends_with(" kernel_solves"));
+            let counts = solve_counts(&spec, &group);
             assert_eq!(own, counts, "{case}, {rounds:?}: the solves' counts");
             let before = direct_served();
             check_lockstep_variants(&spec, &alone, &format!("{case}, {rounds:?}"), &group);
