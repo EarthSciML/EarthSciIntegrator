@@ -672,14 +672,6 @@ LocateScope(program, elements, F::FrozenDocs) = LocateScope(
     program, elements, Vector{Int}[e === nothing ? ds : ds[e] for (e, ds) in zip(elements, F.fdofs)], length.(F.fdofs)
 )
 
-"""Where the element `e` of the entry `k` is held, or `nothing`."""
-function held_position(s::LocateScope, k::Int, e::Int)
-    es = s.elements[k]
-    es === nothing && return e
-    at = searchsortedfirst(es, e)
-    return at <= length(es) && es[at] == e ? at : nothing
-end
-
 """One group's cells: the shared [`CellPrograms`](@ref) and the group's one cell, its index on each group set."""
 struct GroupCells
     programs::CellPrograms
@@ -1662,22 +1654,16 @@ function _group_tolerance!(run, ctx, node::GroupedSubcycleNode, γ, u, ta, tb, p
                         # Right after an event, the elements it changed that
                         # change again are taken held, for the rest of the
                         # invocation.
-                        all_changed = locate_changed(loc, masks, regime, rb) .| locate_changed(loc, masks, regime, rmid)
-                        if pre_event !== nothing
-                            masks = locate_without_repeats(loc, masks, pre_event, regime, rb)
-                            masks = locate_without_repeats(loc, masks, pre_event, regime, rmid)
-                        end
-                        live = masks
-                        changed = locate_changed(loc, live, regime, rb) .| locate_changed(loc, live, regime, rmid)
+                        masks, all_changed, changed = locate_trial_changes(loc, masks, pre_event, regime, rb, rmid)
                         if any(changed)
                             # It crossed: located, neither accepted nor rejected.
                             discard_trial!()
-                            mon = locate_monitors(loc, live, changed, regime, rb)
-                            for x in locate_monitors(loc, live, changed, regime, rmid)
+                            mon = locate_monitors(loc, masks, changed, regime, rb)
+                            for x in locate_monitors(loc, masks, changed, regime, rmid)
                                 any(y -> y[1] == x[1] && y[2] == x[2], mon) || push!(mon, x)
                             end
                             location = _locate_regime(
-                                run, ctx, node, child, loc, live, mon, regime, rmid, rb, () -> at(y), history, a, b, ctrls, preset,
+                                run, ctx, node, child, loc, masks, mon, regime, rmid, rb, () -> at(y), history, a, b, ctrls, preset,
                                 discard_trial!, cancelled
                             )
                             location === nothing && return nothing
@@ -2129,8 +2115,18 @@ locate_changed(l::GroupLocate, masks, a, b) = Bool[_differ(masks[k], a[k], b[k])
 # all of them). A function barrier: the masks and the switching document's
 # values are untyped, and a comparison made on them dispatches and boxes at
 # every element.
-_differ(::Nothing, a, b) = any(e -> reinterpret(UInt64, a[e]) != reinterpret(UInt64, b[e]), eachindex(a))
-_differ(mask, a, b) = any(e -> mask[e] && reinterpret(UInt64, a[e]) != reinterpret(UInt64, b[e]), eachindex(a))
+_locate_elements(mask, a) = mask === nothing ? eachindex(a) : mask
+_locate_elements(mask::AbstractVector{Bool}, a) = Iterators.filter(e -> mask[e], eachindex(a))
+_differ(mask, a, b) = any(e -> reinterpret(UInt64, a[e]) != reinterpret(UInt64, b[e]), _locate_elements(mask, a))
+
+function locate_trial_changes(loc, masks, pre_event, regime, rb, rmid)
+    changes(m) = locate_changed(loc, m, regime, rb) .| locate_changed(loc, m, regime, rmid)
+    all_changed = changes(masks)
+    pre_event === nothing && return masks, all_changed, all_changed
+    masks = locate_without_repeats(loc, masks, pre_event, regime, rb)
+    masks = locate_without_repeats(loc, masks, pre_event, regime, rmid)
+    return masks, all_changed, changes(masks)
+end
 
 """
 The masks with the elements the event `(pre, post)` switched that change
@@ -2140,29 +2136,24 @@ their switching functions of the same length (spec/methods.md §18.6).
 function locate_without_repeats(l::GroupLocate, masks, (pre, post), a, b)
     nl = length(l.located)
     s = locate_scope(l)
-    out = Any[m === nothing ? nothing : copy(m) for m in masks]
-    function drop!(m, e, len)
-        out[m] === nothing && (out[m] = fill(true, len))
-        out[m][e] = false
-        return nothing
-    end
+    out = copy(masks)
     bits(r, k, e) = reinterpret(UInt64, r[k][e])
+    # The element over the domain of the value held at `e`, and the entry's length there.
+    element(k, e) = s === nothing || s.elements[k] === nothing ? e : s.elements[k][e]
+    entry_length(k) = s === nothing ? length(a[k]) : s.sizes[k]
     for k in 1:nl
-        len = length(a[k])
-        for e in 1:len
-            (masks[k] !== nothing && !masks[k][e]) && continue
+        repeated = Set{Int}()
+        for e in _locate_elements(masks[k], a[k])
             bits(a, k, e) == bits(b, k, e) && continue
             bits(pre, k, e) == bits(post, k, e) && continue
-            drop!(k, e, len)
-            for (j, o) in enumerate(l.of)
-                m = nl + j
-                o == k || continue
-                if s === nothing
-                    length(a[m]) == len && drop!(m, e, len)
-                elseif s.sizes[m] == s.sizes[k]
-                    at = held_position(s, m, s.elements[k] === nothing ? e : s.elements[k][e])
-                    at === nothing || drop!(m, at, length(a[m]))
-                end
+            push!(repeated, element(k, e))
+        end
+        isempty(repeated) && continue
+        out[k] = Int[e for e in _locate_elements(masks[k], a[k]) if element(k, e) ∉ repeated]
+        for (j, o) in enumerate(l.of)
+            m = nl + j
+            if o == k && entry_length(m) == entry_length(k)
+                out[m] = Int[e for e in _locate_elements(masks[m], a[m]) if element(m, e) ∉ repeated]
             end
         end
     end
@@ -2180,8 +2171,7 @@ function locate_monitors(l::GroupLocate, masks, changed, a, b)
     for (j, k) in enumerate(l.of)
         changed[k] || continue
         m = nl + j
-        for e in eachindex(a[m])
-            masks[m] === nothing || masks[m][e] || continue
+        for e in _locate_elements(masks[m], a[m])
             ga, gb = a[m][e], b[m][e]
             if ga != 0.0 && !isnan(ga)
                 s = sign(ga)
