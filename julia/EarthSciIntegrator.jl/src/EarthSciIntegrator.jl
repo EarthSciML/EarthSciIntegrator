@@ -55,6 +55,9 @@ using EarthSciAST: ASTExpr, NumExpr, IntExpr, VarExpr, OpExpr, Equation, TermOri
 """Version of the integrator spec (the run config's `esm_integrator` key) this package implements."""
 const SPEC_VERSION = v"0.1.0"
 
+"""The version of a run config with `lifts` and of a plan of a recorded lift (spec/run-config.md §7.7, spec/plan.md §7.8)."""
+const LIFTS_VERSION = v"0.2.0"
+
 """
     UnsupportedError(msg)
 
