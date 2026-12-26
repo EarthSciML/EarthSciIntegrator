@@ -1937,30 +1937,21 @@ holds, evaluates the switching document after the leading nodes at its
 midpoint and at its end, and is discarded. `SwitchLocator` picks the
 iterates from `φ` over the monitors `mon` (the trial's at its midpoint `rm`
 and end `rb`), the bracket kept by whether the regime changed. One more run,
-[`LOCATION_SHARE`](@ref) of the trial (the location tolerance, where that is
-more) past the bracket, then resolves the
+[`LOCATION_SHARE`](@ref) of the trial past the bracket, then resolves the
 switches that rounding splits at its end (D303): when its end has switched,
 `hi` and `rhi` are its size and the regime there; otherwise they are the
 bracket's end and the regime of the iterate there (`rb` while none
 switched). A bracket still wider than the
 tolerance after the locator's 200 iterates ends the run with
 `LocationFailure` (spec/methods.md §12).
+
+Where more than one element has switched at the bracket's end, location goes
+on at `fine_location_tol` until one has or the bracket is that narrow; and to
+that width where the run past the bracket finds another (D312).
 """
 function _locate_regime(run, ctx, node, child, loc, masks, mon, ra, rm, rb, ystart, history, a, b, ctrls, preset, discard_trial!, cancelled)
     tol = location_tol(a, b, first(node.tol))
-    # A first switch can make a second threshold unreachable.
-    seen = false
-    for k in eachindex(loc.located), e in eachindex(ra[k])
-        masks[k] !== nothing && !masks[k][e] && continue
-        v = reinterpret(UInt64, ra[k][e])
-        if v != reinterpret(UInt64, rm[k][e]) || v != reinterpret(UInt64, rb[k][e])
-            if seen
-                tol = min(tol, fine_location_tol(a, b))
-                break
-            end
-            seen = true
-        end
-    end
+    coarse, fine = tol, min(fine_location_tol(a, b), tol)
     sl = SwitchLocator(b - a, tol, located_phi(mon, ra), run_phi(mon, rm, rb), !isempty(mon))
     rhi = rb
     # Only the bracket search needs the midpoint regime.
@@ -1987,44 +1978,79 @@ function _locate_regime(run, ctx, node, child, loc, masks, mon, ra, rm, rb, ysta
         discard_trial!()
         return rmx, r
     end
-    while true
-        cancelled() && return nothing
-        x = locator_next(sl)
-        x === nothing && break
-        Threads.atomic_add!(LOCATE_STATS[3], 1)
-        regimes = iterate(x)
-        regimes === nothing && return nothing
-        rmx, r = regimes
-        # D215: switched at its midpoint or its end.
-        switched = any(locate_changed(loc, masks, ra, rmx)) || any(locate_changed(loc, masks, ra, r))
-        locator_update!(sl, x, switched, run_phi(mon, rmx, r))
-        switched && (rhi = r)
-    end
-    lo, hi = sl.lo[1], sl.hi[1]
-    hi - lo > tol && throw(
-        RunFailure(
-            "LocationFailure",
-            "subcycle $(node.id): the switch of a trial from t = $a to $b is bracketed in ($(a + lo), $(a + hi)] after $(locator_iterates(sl)) iterates, wider than $tol (spec/methods.md §18.6)"
-        )
-    )
-    # D303: at `hi` rounding decides which of the switches of one quantity
-    # have switched. Past it by the margin all have, and the event trial
-    # ends there.
     h = b - a
-    x = hi + max(LOCATION_SHARE * h, tol)
-    past = rb
-    if x < h
-        cancelled() && return nothing
-        Threads.atomic_add!(LOCATE_STATS[4], 1)
-        regimes = iterate(x; midpoint = false)
-        regimes === nothing && return nothing
-        past = regimes[2]
-    else
-        x = h
+    several = _several_switched(loc, masks, ra, (rm, rb))
+    # The run past the bracket found another switch.
+    close = false
+    while true
+        while several || close || sl.hi[1] - sl.lo[1] > coarse
+            cancelled() && return nothing
+            x = locator_next(sl)
+            x === nothing && break
+            Threads.atomic_add!(LOCATE_STATS[3], 1)
+            regimes = iterate(x)
+            regimes === nothing && return nothing
+            rmx, r = regimes
+            # D215: switched at its midpoint or its end.
+            switched = any(locate_changed(loc, masks, ra, rmx)) || any(locate_changed(loc, masks, ra, r))
+            locator_update!(sl, x, switched, run_phi(mon, rmx, r))
+            if switched
+                rhi = r
+                several = _several_switched(loc, masks, ra, (rmx, r))
+            end
+        end
+        lo, hi = sl.lo[1], sl.hi[1]
+        hi - lo > (several || close ? tol : coarse) && throw(
+            RunFailure(
+                "LocationFailure",
+                "subcycle $(node.id): the switch of a trial from t = $a to $b is bracketed in ($(a + lo), $(a + hi)] after $(locator_iterates(sl)) iterates, wider than $tol (spec/methods.md §18.6)"
+            )
+        )
+        # Under the old rates a trial can cross a second threshold that the
+        # first switch would have kept it from: where several elements have
+        # switched, location goes on at the fine tolerance until the
+        # bracket's end holds one.
+        if !several || hi - lo <= fine
+            # D303: at `hi` rounding decides which of the switches of one
+            # quantity have switched. Past it by the margin all have, and
+            # the event trial ends there.
+            x = hi + max(LOCATION_SHARE * h, fine)
+            past, inside = rb, x < h
+            if inside
+                cancelled() && return nothing
+                regimes = iterate(x; midpoint = false)
+                regimes === nothing && return nothing
+                past = regimes[2]
+            else
+                x = h
+            end
+            done = hi - lo <= fine || !_several_switched(loc, masks, ra, (past,))
+            inside && Threads.atomic_add!(LOCATE_STATS[done ? 4 : 3], 1)
+            if done
+                any(locate_changed(loc, masks, ra, past)) && return lo, x, past
+                # Back in the start's regime there: the switched iterate stands.
+                return lo, hi, rhi
+            end
+            # Another switch right after the first: only the fine tolerance
+            # tells whether rounding separates them.
+            close = true
+        end
+        tol = fine
+        locator_tighten!(sl, tol)
     end
-    any(locate_changed(loc, masks, ra, past)) && return lo, x, past
-    # Back in the start's regime there: the switched iterate stands.
-    return lo, hi, rhi
+    return
+end
+
+# Whether more than one element of the located observeds differs, bit for
+# bit, between the regime `ra` and any of `at`.
+function _several_switched(loc, masks, ra, at)
+    n = 0
+    for k in eachindex(loc.located), e in eachindex(ra[k])
+        masks[k] !== nothing && !masks[k][e] && continue
+        n += any(r -> reinterpret(UInt64, r[k][e]) != reinterpret(UInt64, ra[k][e]), at)
+        n > 1 && return true
+    end
+    return false
 end
 
 """
@@ -2051,6 +2077,8 @@ mutable struct SwitchLocator
     # A φ of the other side's sign was seen: the monitors do not predict
     # this switch, and the rest of the iterates are splits.
     misled::Bool
+    # The next iterate is the location tolerance itself.
+    at_start::Bool
 end
 
 # A size's φ where usable (`nothing` where not), and whether it has the
@@ -2064,7 +2092,17 @@ end
 function SwitchLocator(h, tol, φa, φb, monitors::Bool)
     lo = (0.0, monitors ? first(_locator_usable(φa, false)) : nothing)
     hi = (Float64(h), monitors ? first(_locator_usable(φb, true)) : nothing)
-    return SwitchLocator(Float64(tol), monitors, lo, hi, Any[nothing, nothing], [Float64(h)], false)
+    return SwitchLocator(Float64(tol), monitors, lo, hi, Any[nothing, nothing], [Float64(h)], false, !monitors)
+end
+
+"""
+Goes on to a smaller location tolerance. While no size is known not to
+switch, the next iterate is that tolerance: a switch at the trial's start.
+"""
+function locator_tighten!(l::SwitchLocator, tol)
+    l.tol = tol
+    l.at_start = l.lo[1] == 0
+    return l
 end
 
 """The iterates a `SwitchLocator` has taken."""
@@ -2078,7 +2116,7 @@ function locator_next(l::SwitchLocator)
     lo, hi, tol = l.lo[1], l.hi[1], l.tol
     n = locator_iterates(l)
     (hi - lo <= tol || n >= 200) && return nothing
-    x = if !l.monitors && n == 0
+    x = if l.at_start
         tol  # a switch at the trial's start
     elseif !l.monitors && n == 1 && lo > 0
         hi - tol  # a switch at the trial's end
@@ -2138,6 +2176,7 @@ function locator_update!(l::SwitchLocator, x, switched::Bool, φ)
     stale[2] === nothing || (l.before[side] = stale)
     switched ? (l.hi = p) : (l.lo = p)
     push!(l.widths, l.hi[1] - l.lo[1])
+    l.at_start = false
     return l
 end
 
