@@ -11,6 +11,18 @@
       "$"
     ]
   },
+  "lift-inputs-evaluated-unknown.json": {
+    "keyword": "enum",
+    "at": [
+      "$.lifts[0].inputs.evaluated"
+    ]
+  },
+  "lifts-in-0.1.0.json": {
+    "keyword": "not",
+    "at": [
+      "$"
+    ]
+  },
   "missing-derived.json": {
     "keyword": "required",
     "at": [

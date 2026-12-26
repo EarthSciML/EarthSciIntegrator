@@ -11,7 +11,8 @@ A run configuration says how to integrate one `.esm` model: how its right-hand s
 - `model` is the path of the `.esm` document, resolved relative to the run config's own location. In conformance cases only, `toy:<problem>` names a hand-written toy problem instead (spec/toy-problems.md §2).
 - **Precedence** (architecture §3.1). The run config's `model` is authoritative for a run. If the `.esm` also carries `solver.external` (U1), the two must name each other, or the planner refuses. The planner never writes `solver.external` into derived documents. Solver hints on mounted component files are dropped at assembly (U1), so per-component tolerances are restated here.
 - `time` is the run interval (§1.1).
-- Unknown keys are errors at every level. There is no extension mechanism in 0.1.0.
+- Unknown keys are errors at every level. There is no extension mechanism.
+- Two versions exist (D304). `0.2.0` is `0.1.0` with the key `lifts` (§7.7), which it requires and which `0.1.0` does not have: a `0.1.0` document with `lifts` and a `0.2.0` document without it are both refused (`run_config_invalid`). A run config that does not name `lifts` stays `0.1.0`.
 - **Plan cache** (D195). The plan cache (spec/plan.md §11) keys a plan by the run config's bytes and path, the model and every file its refs reach, the caller's options and the planner's build. Any change to the run config, even one that does not change the plan (whitespace, `description`), is a new key. Where the cache lives is the caller's (the planner's `cache` option or the environment variable `ESI_PLAN_CACHE`), never the run config's.
 
 ### 1.1 The run interval: `time`
@@ -375,6 +376,15 @@ A runtime whose only stepper is a device stepper (spec/device.md) accepts both v
 - `solve_invariants` (spec/plan.md §6.13, D251): the observeds of a solved algebraic operator's residual documents that read none of its unknowns are evaluated once per invocation of a `solve` node, in the operator's invariant document, and those documents read them. Defaults to `false`.
 
 These are the planner's passes, done when the plan is made. EarthSciAST's optimization passes (`power_lowering`, `fuse`, ...) are another set, switched at run time when a runtime loads a plan (spec/operator-interface.md §8.1, D249); the planner refuses one of their names here (`run_config_invalid` at `/passes/<name>`), saying where it is switched, and a runtime refuses a planner pass's name in its run-time option.
+
+### 7.7 `lifts`
+
+How a component mounted with `lift_over` (esm-spec §4.7) is planned (D304). A key of version `0.2.0` (§1).
+
+- `"written"`: the lift is written into the component's equations, and the plan is that of the whole field. This is what every `0.1.0` run config gets, and its plan is a `0.1.0` plan.
+- `"recorded"`: the plan is that of one cell of the lift, with an entry that says over which axes the run holds such cells (spec/plan.md §7.8). Its plan is a `0.2.0` plan. Every name in the run config is then a name of one cell: an axis, a shape or a selector names no lift axis. The constructs that form does not take yet are listed in spec/plan.md §7.8, each refused with `unsupported_lift`.
+
+`"written"` is the default for now; the default is looked at again once the recorded form takes couplings across the lift and the Julia runtime runs it.
 
 ## 8. Rules the planner checks
 
