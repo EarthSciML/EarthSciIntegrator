@@ -5531,9 +5531,16 @@ pub struct LoadedPlan<T: Scalar> {
     /// [`InitialStates::with_defaults`]; a shifted product on first use)
     /// add to it.
     pub passes: PassTally,
-    /// The documents of values the other side of a lift takes, by path
-    /// (spec/plan.md §7.8).
-    pub(crate) crossings: BTreeMap<String, Arc<dyn crate::algebraic::FrozenEval>>,
+}
+
+/// The documents of values the other side of a lift takes, by path
+/// (spec/plan.md §7.8).
+pub(crate) type Crossings = BTreeMap<String, Arc<dyn crate::algebraic::FrozenEval>>;
+
+/// One side of a lifted plan, with the documents it evaluates for the other.
+pub(crate) struct LoadedSide<T: Scalar> {
+    pub(crate) plan: LoadedPlan<T>,
+    pub(crate) crossings: Crossings,
 }
 
 /// A loaded plan's initial state with other `default`s of its variables
@@ -5834,7 +5841,7 @@ pub fn load_plan<T: Scalar>(dir: &Path) -> Result<LoadedPlan<T>, Error> {
 /// (increment parameters, gradient fields, held arrays), and setting one is
 /// refused (D309): see [`load_plan_with_array_inputs`].
 pub fn load_plan_with<T: Scalar>(dir: &Path, data: &DataOptions) -> Result<LoadedPlan<T>, Error> {
-    load_plan_from(PlanFiles::Dir(dir, &NO_ARRAY_SLOTS), data, None)
+    load_plan_from(PlanFiles::Dir(dir, &NO_ARRAY_SLOTS), data)
 }
 
 /// [`load_plan_with`], the documents reading the array parameters `names`
@@ -5854,7 +5861,7 @@ pub fn load_plan_with_array_inputs<T: Scalar, S: AsRef<str>>(
     names: impl IntoIterator<Item = S>,
 ) -> Result<LoadedPlan<T>, Error> {
     let slots = named_slots(names);
-    load_plan_from(PlanFiles::Dir(dir, &slots), data, None)
+    load_plan_from(PlanFiles::Dir(dir, &slots), data)
 }
 
 /// The array slots of the host's `names` (D265).
@@ -5902,7 +5909,7 @@ pub fn load_plan_files_with<T: Scalar>(
     files: &BTreeMap<String, Vec<u8>>,
     data: &DataOptions,
 ) -> Result<LoadedPlan<T>, Error> {
-    load_plan_from(PlanFiles::Memory(files, &NO_ARRAY_SLOTS), data, None)
+    load_plan_from(PlanFiles::Memory(files, &NO_ARRAY_SLOTS), data)
 }
 
 /// [`load_plan_files`] with the documents reading the array parameters
@@ -5923,7 +5930,7 @@ pub fn load_plan_files_with_array_inputs_and_options<T: Scalar, S: AsRef<str>>(
     names: impl IntoIterator<Item = S>,
 ) -> Result<LoadedPlan<T>, Error> {
     let slots = named_slots(names);
-    load_plan_from(PlanFiles::Memory(files, &slots), data, None)
+    load_plan_from(PlanFiles::Memory(files, &slots), data)
 }
 
 /// The gridded fields a run differentiates (spec/adjoint.md §6.3, D279):
@@ -6047,13 +6054,13 @@ impl<'a> LiftedFiles<'a> {
         data: &DataOptions,
         arrays: &[String],
         crossings: &[String],
-    ) -> Result<LoadedPlan<T>, Error> {
+    ) -> Result<LoadedSide<T>, Error> {
         let part = Part {
             lifts: true,
             arrays,
             crossings,
         };
-        load_plan_from(self.files(), data, Some(part))
+        load_side(self.files(), data, Some(part))
     }
 
     /// The plan of the components that are not lifted, as [`cell`](Self::cell).
@@ -6062,16 +6069,14 @@ impl<'a> LiftedFiles<'a> {
         data: &DataOptions,
         arrays: &[String],
         crossings: &[String],
-    ) -> Result<LoadedPlan<T>, Error> {
+    ) -> Result<LoadedSide<T>, Error> {
         let part = Some(Part {
             lifts: false,
             arrays,
             crossings,
         });
         let all = match self {
-            Self::Dir(dir) => {
-                return load_plan_from(PlanFiles::Host(dir, &NO_ARRAY_SLOTS), data, part)
-            }
+            Self::Dir(dir) => return load_side(PlanFiles::Host(dir, &NO_ARRAY_SLOTS), data, part),
             Self::Memory(all) => all,
         };
         let prefix = earthsci_integrator_planner::lift::HOST_DOCUMENTS;
@@ -6084,7 +6089,7 @@ impl<'a> LiftedFiles<'a> {
         let mut files: BTreeMap<String, Vec<u8>> = own.collect();
         let plan = self.plan()?["lifts"][0]["host"].to_string();
         files.insert("plan.json".into(), plan.into_bytes());
-        load_plan_from(PlanFiles::Memory(&files, &NO_ARRAY_SLOTS), data, part)
+        load_side(PlanFiles::Memory(&files, &NO_ARRAY_SLOTS), data, part)
     }
 
     /// The extents of the frozen states a document declares, by name.
@@ -6216,8 +6221,16 @@ struct Part<'a> {
 fn load_plan_from<T: Scalar>(
     src: PlanFiles<'_>,
     data: &DataOptions,
-    part: Option<Part<'_>>,
 ) -> Result<LoadedPlan<T>, Error> {
+    load_side(src, data, None).map(|side| side.plan)
+}
+
+/// [`load_plan_from`] of one side of a lifted plan.
+fn load_side<T: Scalar>(
+    src: PlanFiles<'_>,
+    data: &DataOptions,
+    part: Option<Part<'_>>,
+) -> Result<LoadedSide<T>, Error> {
     if std::any::TypeId::of::<T>() != std::any::TypeId::of::<f64>() {
         return Err(Error::Unimplemented(format!(
             "state scalar {}: {}",
@@ -6234,7 +6247,8 @@ pub fn load_field_work_plan<T: Scalar>(
     dir: &Path,
     data: &DataOptions,
 ) -> Result<LoadedPlan<T>, Error> {
-    load_plan_impl(PlanFiles::Dir(dir, &NO_ARRAY_SLOTS), data, None, |_| Ok(()))
+    let side = load_plan_impl(PlanFiles::Dir(dir, &NO_ARRAY_SLOTS), data, None, |_| Ok(()))?;
+    Ok(side.plan)
 }
 
 fn load_plan_impl<T: Scalar>(
@@ -6242,7 +6256,7 @@ fn load_plan_impl<T: Scalar>(
     data: &DataOptions,
     part: Option<Part<'_>>,
     check_precision: fn(&Value) -> Result<(), Error>,
-) -> Result<LoadedPlan<T>, Error> {
+) -> Result<LoadedSide<T>, Error> {
     let cfg = |m: String| Error::Config(m);
     let text = src.read("plan.json").map_err(cfg)?;
     let plan: Value = serde_json::from_str(&text).map_err(|e| cfg(format!("plan.json: {e}")))?;
@@ -7889,7 +7903,7 @@ fn load_plan_impl<T: Scalar>(
     }
     // §7.8: the documents of values the other side of a lift takes, each a
     // document of observeds as a map document is.
-    let mut crossings: BTreeMap<String, Arc<dyn crate::algebraic::FrozenEval>> = BTreeMap::new();
+    let mut crossings = Crossings::new();
     for path in part.map_or(&[][..], |p| p.crossings) {
         let f = PlannedFrozen::load(
             &files,
@@ -8051,7 +8065,7 @@ fn load_plan_impl<T: Scalar>(
         }
         timeline.name_array_inputs(names.clone(), declared.clone());
     }
-    Ok(LoadedPlan {
+    let plan = LoadedPlan {
         problem,
         run_config,
         tspan,
@@ -8059,8 +8073,8 @@ fn load_plan_impl<T: Scalar>(
         timeline,
         initial,
         passes: files.builds.tally(),
-        crossings,
-    })
+    };
+    Ok(LoadedSide { plan, crossings })
 }
 
 /// Gives every leaf of the resolved schedule `node` its partition from the

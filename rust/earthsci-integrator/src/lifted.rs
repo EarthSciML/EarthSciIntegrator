@@ -15,7 +15,7 @@
 use crate::algebraic::FrozenEval;
 use crate::config::{increment_element, increment_range};
 use crate::forcing::{DataOptions, ForcingTimeline};
-use crate::planned::{InitialStates, LiftedFiles, LoadedPlan};
+use crate::planned::{InitialStates, LiftedFiles, LoadedPlan, LoadedSide};
 use crate::schedule::{check_fixed_parameters, RunSpec};
 use crate::tape::Checkpoint;
 use crate::{Error, Scalar};
@@ -279,7 +279,7 @@ fn load<T: Scalar>(
         (Some(inputs), Some((host, _))) => {
             let lead: Vec<usize> = lift.axes.iter().map(|a| a.size).collect();
             let eval = crossing(host, &inputs.document)?;
-            let (u, p) = (&host.problem.u0, &host.problem.p);
+            let (u, p) = (&host.plan.problem.u0, &host.plan.problem.p);
             let _scope = crate::planned::ParamScope::enter_with_binding_buffers(p, true);
             let values = eval
                 .values(u, p, tspan.0)
@@ -301,17 +301,18 @@ fn load<T: Scalar>(
         .cloned()
         .collect();
     let crossings = documents(&lift, false)?;
-    let cell: LoadedPlan<T> = files.cell(data, &arrays, &crossings)?;
+    let side: LoadedSide<T> = files.cell(data, &arrays, &crossings)?;
+    let cell = &side.plan;
     if !cell.timeline.refresh_times().is_empty() || plan.get("forcing").is_some() {
         return Err(Error::Unimplemented(
             "a lifted component fed by data (spec/plan.md §7.8)".into(),
         ));
     }
-    let p = parameters(&cell, &inputs, cells)?;
-    let ic = initial_values(&cell, &inputs, cells);
-    let u0 = initial_states(&cell, &ic)?;
+    let p = parameters(cell, &inputs, cells)?;
+    let ic = initial_values(cell, &inputs, cells);
+    let u0 = initial_states(cell, &ic)?;
     let host = match host {
-        Some((host, extents)) => Some(join(&lift, host, &extents, &cell, &inputs, cells)?),
+        Some((host, extents)) => Some(join(&lift, host, &extents, &side, &inputs, cells)?),
         None => None,
     };
     if let Some(output) = &output {
@@ -320,7 +321,7 @@ fn load<T: Scalar>(
     }
     Ok(LiftedPlan {
         output,
-        cell,
+        cell: side.plan,
         axes: lift.axes,
         components: lift.components,
         p,
@@ -403,7 +404,7 @@ fn documents(lift: &Lift, host: bool) -> Result<Vec<String>, Error> {
 }
 
 /// The document `path` (its file in the plan directory) of the host's.
-fn crossing<T: Scalar>(host: &LoadedPlan<T>, path: &str) -> Result<Arc<dyn FrozenEval>, Error> {
+fn crossing<T: Scalar>(host: &LoadedSide<T>, path: &str) -> Result<Arc<dyn FrozenEval>, Error> {
     Ok(Arc::clone(&host.crossings[&within_host(path)?]))
 }
 
@@ -414,7 +415,7 @@ fn load_host<T: Scalar>(
     files: LiftedFiles<'_>,
     lift: &Lift,
     data: &DataOptions,
-) -> Result<(LoadedPlan<T>, BTreeMap<String, Vec<usize>>), Error> {
+) -> Result<(LoadedSide<T>, BTreeMap<String, Vec<usize>>), Error> {
     if let Some(evaluated) = lift
         .inputs
         .iter()
@@ -444,9 +445,9 @@ fn load_host<T: Scalar>(
 /// Puts the sides together: where each value that crosses goes.
 fn join<T: Scalar>(
     lift: &Lift,
-    host: LoadedPlan<T>,
+    host: LoadedSide<T>,
     extents: &BTreeMap<String, Vec<usize>>,
-    cell: &LoadedPlan<T>,
+    cell: &LoadedSide<T>,
     supplied: &BTreeMap<String, Values>,
     cells: usize,
 ) -> Result<HostPlan<T>, Error> {
@@ -456,7 +457,7 @@ fn join<T: Scalar>(
     if let Some(entry) = &lift.inputs {
         let mut values = Vec::new();
         for (name, input) in &entry.parameters {
-            if let Some(at) = slots(cell, name, &supplied[name].shape)? {
+            if let Some(at) = slots(&cell.plan, name, &supplied[name].shape)? {
                 values.push((value(&input.value)?, at, input.per_cell));
             }
         }
@@ -470,7 +471,7 @@ fn join<T: Scalar>(
     if let Some(entry) = &lift.outputs {
         let mut values = Vec::new();
         for (name, state) in &entry.variables {
-            if let Some(at) = slots(&host, name, &extents[name])? {
+            if let Some(at) = slots(&host.plan, name, &extents[name])? {
                 values.push((value(state)?, at, true));
             }
         }
@@ -514,19 +515,19 @@ fn join<T: Scalar>(
                 (true, false) => Piece::ToCells(Feed {
                     eval: crossing(&host, &m.document)?,
                     document: m.document.clone(),
-                    values: states(cell, m, 1)?,
+                    values: states(&cell.plan, m, 1)?,
                 }),
                 (false, true) => Piece::ToHost(Feed {
                     eval: Arc::clone(&cell.crossings[&m.document]),
                     document: m.document.clone(),
-                    values: states(&host, m, cells)?,
+                    values: states(&host.plan, m, cells)?,
                 }),
                 _ => return Err(cfg(format!("the map {} does not cross the lift", m.map))),
             },
         });
     }
     Ok(HostPlan {
-        plan: host,
+        plan: host.plan,
         inputs,
         outputs,
         pieces,
