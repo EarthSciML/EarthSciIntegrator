@@ -1925,16 +1925,31 @@ function _locate_regime(run, ctx, node, child, loc, masks, mon, ra, rm, rb, ysta
     return
 end
 
-# Whether more than one element of the located observeds differs, bit for
-# bit, between the regime `ra` and any of `at`.
+# Whether the location between the regime `ra` and any of `at` has more than one
+# threshold to tell apart: more than one element of the located observeds
+# differs, bit for bit, or, where one does, more than one of its switching
+# functions has changed sign there (a regime with several values, which can
+# pass over one of them).
 function _several_switched(loc, masks, ra, at)
-    n = 0
+    on(k, e) = masks[k] === nothing || masks[k][e]
+    one = nothing
     for k in eachindex(loc.located), e in eachindex(ra[k])
-        masks[k] !== nothing && !masks[k][e] && continue
-        n += any(r -> reinterpret(UInt64, r[k][e]) != reinterpret(UInt64, ra[k][e]), at)
-        n > 1 && return true
+        on(k, e) || continue
+        any(r -> reinterpret(UInt64, r[k][e]) != reinterpret(UInt64, ra[k][e]), at) || continue
+        one === nothing || return true
+        one = (k, e)
     end
-    return false
+    one === nothing && return false
+    k, e = one
+    side(x) = Int(x > 0) - Int(x < 0)
+    n = 0
+    for (j, of) in enumerate(loc.of)
+        of == k || continue
+        j += length(loc.located)
+        at_element(e) = on(j, e) && any(r -> side(r[j][e]) != side(ra[j][e]), at)
+        n += length(ra[j]) == length(ra[k]) ? at_element(e) : any(at_element, eachindex(ra[j]))
+    end
+    return n > 1
 end
 
 """

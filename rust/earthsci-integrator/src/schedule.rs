@@ -407,20 +407,39 @@ impl ActiveGroupLocate<'_> {
             .collect()
     }
 
-    /// Whether more than one element of the located observeds differs, bit
-    /// for bit, between `a` and any of `at`.
+    /// Whether the location between `a` and any of `at` has more than one
+    /// threshold to tell apart: more than one element of the located
+    /// observeds differs, bit for bit, or, where one does, more than one of
+    /// its switching functions has changed sign there (a regime with several
+    /// values, which can pass over one of them).
     fn several(&self, masks: &[Option<Vec<bool>>], a: &Regime, at: &[&Regime]) -> bool {
-        let mut n = 0;
+        let on = |k: usize, e: usize| masks[k].as_ref().is_none_or(|m| m[e]);
+        let mut one = None;
         for (k, x) in a.values[..self.located.len()].iter().enumerate() {
             for (e, x) in x.iter().enumerate() {
-                let on = masks[k].as_ref().is_none_or(|m| m[e]);
-                n += usize::from(on && at.iter().any(|b| b.values[k][e].to_bits() != x.to_bits()));
-                if n > 1 {
-                    return true;
+                if on(k, e) && at.iter().any(|b| b.values[k][e].to_bits() != x.to_bits()) {
+                    if one.is_some() {
+                        return true;
+                    }
+                    one = Some((k, e));
                 }
             }
         }
-        false
+        let Some((k, e)) = one else { return false };
+        let side = |x: f64| i8::from(x > 0.0) - i8::from(x < 0.0);
+        let crossed = |j: usize| {
+            let j = self.located.len() + j;
+            let g = &a.values[j];
+            let at_element =
+                |e: usize| on(j, e) && at.iter().any(|b| side(b.values[j][e]) != side(g[e]));
+            if g.len() == a.values[k].len() {
+                at_element(e)
+            } else {
+                (0..g.len()).any(at_element)
+            }
+        };
+        let functions = self.of.iter().enumerate().filter(|(_, &of)| of == k);
+        functions.filter(|(j, _)| crossed(*j)).nth(1).is_some()
     }
 
     /// `masks` without the group elements of the located observeds that
