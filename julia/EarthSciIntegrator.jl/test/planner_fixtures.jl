@@ -659,6 +659,7 @@ end
         # Mapped algebraic operators (D200) have neither structure nor documents.
         mapped = [o for (o, e) in p["operators"] if e["kind"] == "mapped"]
         limits = sort!([String(x["operator"]) for (_, x) in p["derived"] if x["kind"] == "limit"])
+        abstols = EarthSciIntegrator.abstol_names(EarthSciIntegrator.allnodes(EarthSciIntegrator.build_snode(p["schedule"], "root", "/schedule", false)))
         ops = sort!([o for o in keys(p["operators"]) if !(o in maps) && !(o in mapped)])
         # A stencil operator's footprint reads the pattern its radius reads
         # (§5.2.2, §5.4): on each horizontal axis its offsets reach exactly
@@ -714,6 +715,7 @@ end
             vcat(
                 ["derived/$o.$k.esm" for o in ops for k in (first_kind(o), jac_kinds(o)..., time_kinds(o)..., held_kinds(o)..., frozen_kinds(o)..., invariant_kinds(o)..., product_kinds(o)...)],
                 ["derived/$o.map.esm" for o in maps], ["derived/$o.limit.esm" for o in limits],
+                ["derived/$v.abstol.esm" for v in abstols],
                 # §6.10 (D212): each subcycle with `tolerance.locate` has a
                 # switching document.
                 [
@@ -763,7 +765,7 @@ end
                 @test !haskey(x, "operator")
                 @test doc["esm"] == "2.6.0" && doc["metadata"] == Dict("name" => basename(path)[1:(end - 4)])
                 @test any(h -> h["document"] == path, p["handed"])
-            elseif x["kind"] in ("rhs", "residual", "frozen_residual", "map", "limit", "held", "switching", "invariant")
+            elseif x["kind"] in ("rhs", "residual", "frozen_residual", "map", "limit", "abstol", "held", "switching", "invariant")
                 @test doc["esm"] == "2.6.0" && doc["metadata"] == Dict("name" => x["operator"])
                 # §6.13 (D269): the invariant document defines the observeds
                 # its operator's entry lists, which its readers declare as states.

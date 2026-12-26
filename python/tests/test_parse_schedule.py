@@ -847,6 +847,15 @@ def test_what_needs_the_planner_is_named(construct, schedule, settings):
         parse(schedule, **settings)
 
 
+@pytest.mark.parametrize("abstol", ["m.scale", {"m.x": "m.scale"}])
+def test_a_named_abstol_is_refused(abstol):
+    leaf = {"leaf": "a", "alg": "Tsit5", "control": {"abstol": abstol}}
+    grouped = {"subcycle": LEAF, "tolerance": {"abstol": abstol}}
+    for schedule in (leaf, grouped):
+        with pytest.raises(ConfigError, match="unsupported_named_abstol"):
+            parse(schedule)
+
+
 def test_the_run_interval_of_a_run_configuration():
     assert parse_time({"start": 1, "end": 2.5}) == (1.0, 2.5)
     assert parse_time({"start": 0.1, "duration": "1.1 h"}) == (0.1, 0.1 + 3960.0000000000005)

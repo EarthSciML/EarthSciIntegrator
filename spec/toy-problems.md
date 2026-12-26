@@ -203,6 +203,15 @@ A solve whose Jacobian drifts slowly through a subcycle and jumps at a located s
 - To $t = 4$, with `chord: "subcycle"`: the final $s$ is that with `chord: true` to $10^{-10}$, and each group forms one Jacobian (three under `tolerance`, whose first trial starts with none: its whole substep and each half form one). With `maxiter` 1 every attempt on a kept Jacobian fails, since the residual is linear and only the solve's own Jacobian solves it in one iteration; the attempt taken again succeeds, with the same $s$ and as many Jacobians as `chord: true` forms.
 - To $t = 10$, `tolerance` with `locate` `["Box.poor"]`: one located switch per cell, the same $s$ to $10^{-10}$, and less than half of the Jacobians of `chord: true`.
 
+### 1.23 `scaled_decay`
+
+A named absolute tolerance (spec/run-config.md §4.2): one problem in two units, the second with a scale that differs between levels. The toy `tests/conformance/toys/scaled_decay.esm`; the plan cases `tests/conformance/plans/fixtures/toy_scaled_decay/`.
+
+- Index sets `kind` (2) and `lev` (3). States $y' = e_l - k_s y^2$, $y(0) = 1$, and $x' = e_l/m_l - k_s m_l x^2$, $x(0) = 1/m_l$, over (`kind`, `lev`), with $k = (2, 300)$, $e = (1/2, 1/32, 8)$, $m = (1, 4, 1024)$: $x = y/m$ at all times. The scales are powers of two, so the scaled problem's arithmetic is the unscaled one's exactly.
+- The observed `tol`$_l = a/m_l$ over `lev` alone, $a = 10^{-3}$: the absolute tolerance of $x$ that is $a$ for $y$.
+- Cases, one macro step of 0.5: a `Rosenbrock23` leaf of $y$ with `abstol` $a$ and one of $x$ with `abstol` `Box.tol`, under one controller for the leaf, under one for each cell, and inside a subcycle grouped by `lev` with `limits`; and a subcycle grouped by `lev` with `tolerance` over a `ForwardEuler` leaf.
+- Required: $m_l x$ equals $y$ to rounding, and $x$'s leaf or subcycle accepts and rejects exactly as many steps as $y$'s, in every group and cell. With the number $a$ for $x$, they differ.
+
 ### 1.12 `column_imex` (M4b)
 
 Implicit columns and IMEX Euler with the per-column banded solve (D131). Fixture `toy_column_imex`.

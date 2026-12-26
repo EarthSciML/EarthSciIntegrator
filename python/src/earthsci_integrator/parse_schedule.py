@@ -154,6 +154,18 @@ def _refusal(code: str, where: str, message: str) -> ConfigError:
     return ConfigError(f"{where}: {code}: {message}")
 
 
+def _check_abstol(raw: Json, where: str) -> None:
+    """Refuse an `abstol` that names a model value (spec/run-config.md §4.2)."""
+    given = raw.get("abstol")
+    for value in given.values() if isinstance(given, Mapping) else (given,):
+        if isinstance(value, str):
+            raise _refusal(
+                "unsupported_named_abstol",
+                where,
+                f"abstol names {value!r}; the Python runtime takes numbers only",
+            )
+
+
 def check_version(document: Json) -> None:
     """Raise `ConfigError` unless a document targets the specification implemented here."""
     version = document.get("esm_integrator")
@@ -273,7 +285,7 @@ class _Reader:
             after=raw.get("after"),
             group=tuple(raw.get("group", ())),
             group_dims=_tuples(raw.get("group_dims", {})),
-            tolerance=_tolerance(raw["tolerance"]) if "tolerance" in raw else None,
+            tolerance=_tolerance(raw["tolerance"], path) if "tolerance" in raw else None,
         )
 
     def every(self, raw: Json, path: str, node_id: str) -> EveryNode:
@@ -411,6 +423,7 @@ class _Reader:
         }
 
     def control(self, raw: Json, path: str, *, adaptive: bool) -> Control:
+        _check_abstol(raw, f"schedule node {path!r}, control/abstol")
         given: dict[str, Any] = {
             key: raw[key] for key in ("reltol", "abstol", "maxiters", "error_outputs") if key in raw
         }
@@ -585,7 +598,8 @@ def _domain(raw: Json) -> Domain:
     return Domain(**given)
 
 
-def _tolerance(raw: Json) -> SubcycleTolerance:
+def _tolerance(raw: Json, path: str) -> SubcycleTolerance:
+    _check_abstol(raw, f"schedule node {path!r}, tolerance/abstol")
     given: dict[str, Any] = {
         key: tuple(value) if isinstance(value, list) else value for key, value in raw.items()
     }

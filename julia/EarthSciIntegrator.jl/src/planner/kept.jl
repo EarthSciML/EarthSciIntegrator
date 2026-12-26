@@ -22,7 +22,7 @@ and no derivative document holds one ([`kept_no_derivative`](@ref) checks
 it). Parameter products are not eligible; state documents are evaluated once.
 """
 const KEPT_ELIGIBLE = (
-    "handed", "rhs", "residual", "frozen_residual", "map", "limit", "held", "lagged", "averaged", "step_start", "invariant",
+    "handed", "rhs", "residual", "frozen_residual", "map", "limit", "abstol", "held", "lagged", "averaged", "step_start", "invariant",
     "jacobian", "split_jacobian", "time_derivative", "switching",
 )
 """The kinds of derivative documents (§6.6, §6.7)."""
