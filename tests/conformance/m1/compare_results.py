@@ -140,24 +140,31 @@ def compare_gradient(a, b, names, rtol):
 
 
 def compare_tapes(ta, tb, names):
-    """By path and count, not by value (spec/tape.md §5)."""
+    """By path and count, not by value (spec/tape.md §5).
+
+    Returns the errors, and whether some record's accepted count differs. The
+    second is no error by itself: two step sequences that differ can have the
+    same total, and the caller holds them to the case's rtol_steps_differ as it
+    does when the totals differ.
+    """
     if ta is None or tb is None:
-        return [f"tape missing from {names[0] if ta is None else names[1]}"]
+        return [f"tape missing from {names[0] if ta is None else names[1]}"], False
     if len(ta) != len(tb):
-        return [f"tapes have {len(ta)} ({names[0]}) and {len(tb)} ({names[1]}) records"]
+        return [f"tapes have {len(ta)} ({names[0]}) and {len(tb)} ({names[1]}) records"], False
+    counts_differ = False
     for a, b in zip(ta, tb, strict=False):
         if (a["path"], a["node"]) != (b["path"], b["node"]):
             return [
                 f"tape record differs: {names[0]} {a['path']} {a['node']}, "
                 f"{names[1]} {b['path']} {b['node']}"
-            ]
-        for key in ("accepted", "retcode"):
-            if a.get(key) != b.get(key):
-                return [
-                    f"tape record {a['path']}: {key} {names[0]} {a.get(key)!r}, "
-                    f"{names[1]} {b.get(key)!r}"
-                ]
-    return []
+            ], False
+        if a.get("retcode") != b.get("retcode"):
+            return [
+                f"tape record {a['path']}: retcode {names[0]} {a.get('retcode')!r}, "
+                f"{names[1]} {b.get('retcode')!r}"
+            ], False
+        counts_differ = counts_differ or a.get("accepted") != b.get("accepted")
+    return [], counts_differ
 
 
 def steps_of(tape):
@@ -190,8 +197,10 @@ def compare_case(case_id, chk, first, second):
     ta, tb = (load_tape(results.directory / f"{case_id}.tape.jsonl") for results in pair)
     accepted = [res["stats"]["accepted"] for res in (a, b)]
     same_count = accepted[0] == accepted[1]
+    counts_differ = False
     if same_count:
-        errs += compare_tapes(ta, tb, names)
+        tape_errs, counts_differ = compare_tapes(ta, tb, names)
+        errs += tape_errs
     note = (
         f"accepted {accepted[0]}"
         if same_count
@@ -200,7 +209,7 @@ def compare_case(case_id, chk, first, second):
     # The step sequences differ when the counts do, or when any step's
     # (t, h) does: libm functions may differ in the last bit (spec/adjoint.md
     # §7.5), and an adaptive controller can turn that into different sizes.
-    differ = not same_count or (not errs and steps_of(ta) != steps_of(tb))
+    differ = not same_count or counts_differ or (not errs and steps_of(ta) != steps_of(tb))
     if differ:
         note += ", step sequences differ"
         if "rtol_steps_differ" in chk:

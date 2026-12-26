@@ -9,6 +9,7 @@ import numpy as np
 from jax import lax
 from jax.extend.core import Jaxpr, subjaxprs
 
+from ..errors import UnsupportedError
 from ..numerics import call_operator
 from ..operators.interface import Forcing
 from ..schedule import (
@@ -16,8 +17,10 @@ from ..schedule import (
     ScheduleNode,
     SequenceNode,
     SolveNode,
+    SplitExplicitNode,
     StepOptions,
     StrangNode,
+    SubcycleNode,
     walk,
 )
 from ..time_arithmetic import midpoint
@@ -25,6 +28,7 @@ from . import nodes
 from .bindings import as_index, bind_parameters, increment_positions, state_changes
 from .carry import Carry, Interval, Local, NodeFunction, SegmentInputs, make_interval
 from .context import BuildContext
+from .records import append_mask
 from .status import ReturnCode, first_document_fault
 
 _LARGE_OPERATOR = 2000
@@ -112,6 +116,45 @@ def build_strang(node: StrangNode, context: BuildContext) -> NodeFunction:
     return advance
 
 
+def build_subcycle(node: SubcycleNode, context: BuildContext) -> NodeFunction:
+    """Return the function of a `subcycle` node with `n` equal substeps.
+
+    The substeps are the iterations of one device loop, so the program does not grow with
+    `n`. They start at the times of the node's table, each ends where the next one starts,
+    and the last ends at the end of the node's interval.
+    """
+    refused = {
+        "a subcycle with limits": bool(node.limits),
+        "a subcycle with tolerance": node.tolerance is not None,
+        "a subcycle with group": bool(node.group),
+        "a subcycle whose interval depends on the state": node.id not in context.subcycle_numbers,
+    }
+    for construct, present in refused.items():
+        if present:
+            raise UnsupportedError(construct, node.id)
+    n = node.n
+    assert n is not None  # such a node is numbered
+    function = nodes.build_node(node.child, context)
+    table_number = len(context.table_numbers) + context.subcycle_numbers[node.id]
+
+    def advance(
+        carry: Carry, local: Local, interval: Interval, inputs: SegmentInputs
+    ) -> tuple[Carry, Local]:
+        starts = inputs.tables[table_number].t
+        first = carry.cursors[table_number, 1]
+
+        def substep(i: jax.Array, state: tuple[Carry, Local]) -> tuple[Carry, Local]:
+            row = first + i
+            end = jnp.where(i == n - 1, interval.t1, starts[row + 1])
+            return function(*state, make_interval(starts[row], end, interval.macro_dt), inputs)
+
+        used = jnp.array([1, n], jnp.int32)
+        carry = carry._replace(cursors=carry.cursors.at[table_number].add(used))
+        return lax.fori_loop(0, n, substep, (carry, local))
+
+    return advance
+
+
 def build_map(node: MapNode, context: BuildContext) -> NodeFunction:
     """Return the function of a `map` node.
 
@@ -123,6 +166,7 @@ def build_map(node: MapNode, context: BuildContext) -> NodeFunction:
     writes, param_writes = as_index(operator.writes), as_index(operator.param_writes)
     bind = bind_parameters(node, context)
     node_number = context.node_numbers[node.id]
+    decides = list(context.decisions).index(node.id) if node.id in context.decisions else None
 
     def advance(
         carry: Carry, local: Local, interval: Interval, inputs: SegmentInputs
@@ -153,6 +197,10 @@ def build_map(node: MapNode, context: BuildContext) -> NodeFunction:
             p=assign(carry.p, param_writes, result.parameters),
             status=status,
         )
+        if decides is not None:
+            assigned = assigned._replace(
+                records=append_mask(assigned.records, decides, result.mask)
+            )
         return assigned, local
 
     return advance
@@ -165,7 +213,7 @@ def _has_large_operator(
     problem, u, p, t = context.problem, carry.u, carry.p, carry.clock.t
     for node in chain.from_iterable(map(walk, subtrees)):
         sizes: Iterable[int] = ()
-        if isinstance(node, StepOptions):
+        if isinstance(node, StepOptions | SplitExplicitNode):
             sizes = (
                 _operations(problem.operators[name].rhs, u, p, t, forcing)
                 for name in node.operators
