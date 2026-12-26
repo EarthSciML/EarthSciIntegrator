@@ -1988,6 +1988,39 @@ impl<T: Scalar> Schedule<T> {
         self.root.children()
     }
 
+    /// Whether the root's children before `cut` and those from it on can run
+    /// with other work in between that changes parameters or states: no span
+    /// of handed-on values holds children on both sides, and no child reads
+    /// the increment of one on the other side.
+    pub(crate) fn check_cut(&self, cut: usize) -> Result<(), Error> {
+        for r in &self.handed.runs {
+            let s = &r.spec;
+            if s.node == self.root.id() && s.from < cut && cut <= s.to {
+                return Err(Error::Config(format!(
+                    "plan.json: handed: the span of {} over the children {} to {} of {} crosses the start of the child {cut}, before which the other side of a lift runs",
+                    s.document, s.from, s.to, s.node
+                )));
+            }
+        }
+        if let SNode::Sequence {
+            children,
+            increments: Some(increments),
+            ..
+        } = &self.root
+        {
+            for (i, read) in increments.read.iter().enumerate().skip(cut) {
+                if let Some((_, source, _)) = read.iter().find(|(_, source, _)| *source < cut) {
+                    return Err(Error::Config(format!(
+                        "node {}: uses_increment reads the increment of {}, which is not kept while the other side of a lift runs between them",
+                        children[i].id(),
+                        children[*source].id()
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// The elements of a state of `n` that some solve determines, ascending,
     /// and per element of the state its place among them
     /// ([`InitialGuesses::At`]).

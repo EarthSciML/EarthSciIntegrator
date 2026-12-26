@@ -176,16 +176,17 @@ fn run_config(by: By, recorded: bool) -> Value {
     rc
 }
 
-fn planned(case: &str, host: &Value, rc: &Value) -> Result<BTreeMap<String, Vec<u8>>, String> {
+fn planned_of(
+    case: &str,
+    column: &Value,
+    host: &Value,
+    rc: &Value,
+) -> Result<BTreeMap<String, Vec<u8>>, String> {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
         .join("lifted-host")
         .join(case);
     std::fs::create_dir_all(&dir).unwrap();
-    for (name, v) in [
-        ("column.esm", &column()),
-        ("host.esm", host),
-        ("run.json", rc),
-    ] {
+    for (name, v) in [("column.esm", column), ("host.esm", host), ("run.json", rc)] {
         std::fs::write(dir.join(name), serde_json::to_vec(v).unwrap()).unwrap();
     }
     let planned = plan(&dir.join("run.json"), &Options::default(), &AstDiffBands);
@@ -213,8 +214,12 @@ fn recorded(spec: &LiftedSpec<f64>) -> States {
 }
 
 fn compare(case: &str, host: &Value, rc: impl Fn(bool) -> Value) {
-    let want = written(&planned(&format!("{case}-written"), host, &rc(false)).unwrap());
-    let files = planned(&format!("{case}-recorded"), host, &rc(true)).unwrap();
+    compare_of(case, &column(), host, rc);
+}
+
+fn compare_of(case: &str, column: &Value, host: &Value, rc: impl Fn(bool) -> Value) {
+    let want = written(&planned_of(&format!("{case}-written"), column, host, &rc(false)).unwrap());
+    let files = planned_of(&format!("{case}-recorded"), column, host, &rc(true)).unwrap();
     let plan = load_lifted_plan_files::<f64>(&files, &DataOptions::default()).unwrap();
     let mut spec = LiftedSpec::new(plan, Some(&SAVE)).unwrap();
     for chunk in [1, 3, spec.cells()] {
@@ -246,5 +251,194 @@ fn a_lift_beside_a_host_has_the_bits_of_the_written_form() {
             let case = format!("{by:?}-{nx}x{ny}");
             compare(&case, &host(nx, ny), |recorded| run_config(by, recorded));
         }
+    }
+}
+
+/// A column with two observeds that several of its leaves read: `k` of the
+/// temperature `T` alone, which the host changes, and `s` of the states `a`
+/// and `h`, which a map from the host sets between two pieces of the column.
+fn shared_column() -> Value {
+    let state = json!({"type": "unknown", "shape": ["lev"], "default": 1.0});
+    let observed = json!({"type": "unknown", "shape": ["lev"]});
+    let minus = |x: &str| op("-", json!([x]));
+    json!({
+        "esm": "2.6.0", "metadata": {"name": "Column"},
+        "index_sets": {"lev": {"kind": "interval", "size": 3}},
+        "models": {"Column": {
+            "variables": {
+                "a": state, "b": state, "c": state, "e": state, "f": state,
+                "T": {"type": "parameter", "shape": ["lev"], "default": 1.0},
+                "h": state, "k": observed, "s": observed,
+                "gain": {"type": "parameter", "shape": ["lev"], "default": 0.0}
+            },
+            "equations": [
+                {"lhs": "k", "rhs": op("exp", json!([minus("T")]))},
+                {"lhs": "s", "rhs": op("*", json!(["h", op("exp", json!([minus("a")]))]))},
+                {"lhs": d("h"), "rhs": 0.0},
+                {"lhs": d("a"), "rhs": op("-", json!([op("*", json!(["k", "a"]))]))},
+                {"lhs": d("b"), "rhs": op("+", json!([op("-", json!(["s", "b"])), "gain"]))},
+                {"lhs": d("c"), "rhs": op("*", json!(["s", "k"]))},
+                {"lhs": d("e"), "rhs": op("-", json!(["s", op("*", json!(["k", "e"]))]))},
+                {"lhs": d("f"), "rhs": op("*", json!(["s", "f"]))}
+            ]
+        }}
+    })
+}
+
+/// The wind of [`host`] over that column. Without `wind` every cell of the
+/// host is by itself, and `x` starts at `first`.
+fn shared_host(nx: usize, first: usize, wind: bool) -> Value {
+    let mut doc = host(nx, 1);
+    let keep = |c: &Value| c["to"] == "Column.T";
+    let maps = doc["coupling"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| keep(c));
+    doc["coupling"] = maps.cloned().collect();
+    let model = &mut doc["models"]["Wind"];
+    for x in ["a_back", "Q_out", "Q_set"] {
+        model["variables"].as_object_mut().unwrap().remove(x);
+    }
+    model["variables"]["T_out"] = json!({"type": "unknown", "shape": ["x", "y", "lev"]});
+    let equations = model["equations"].as_array_mut().unwrap();
+    equations.retain(|e| e["lhs"] != "Q_out" && e["lhs"] != "Q_set");
+    if !wind {
+        for (e, x) in equations.iter_mut().zip(["Q", "T"]) {
+            e["rhs"] = op("*", json!([-0.5, x]));
+        }
+        for e in &mut equations[2..] {
+            let rhs = e["rhs"].to_string().replace(
+                "\"i\"]",
+                &format!("{{\"op\":\"+\",\"args\":[\"i\",{first}]}}]"),
+            );
+            e["rhs"] = serde_json::from_str(&rhs).unwrap();
+            e["rhs"]["output_idx"][0] = json!("i");
+        }
+    }
+    equations.push(json!({"lhs": "T_out", "rhs": op("*", json!([0.5, "T"]))}));
+    doc
+}
+
+/// A leaf whose cells share one step size: only such a leaf reads values that
+/// are handed on (spec/plan.md §6.14).
+fn whole(op: &str) -> Value {
+    let mut node = leaf(op, 0.125);
+    node["control"] = json!({"dt_scope": "global"});
+    node
+}
+
+/// The column's leaves on both sides of the host's, in two pieces.
+fn shared_run_config(recorded: bool, b: Value) -> Value {
+    let mut rc = run_config(By::Coupling, recorded);
+    let of = |x: &str| json!({"select": {"variables": format!("Column.{x}")}});
+    rc["operators"] = json!({
+        "transport": {"select": {"components": ["Wind"]}},
+        "da": {"select": {"variables": ["Column.a", "Column.h"]}}, "in": {"map": {"Column.h": "Wind.T_out"}}, "db": of("b"), "dc": of("c"), "de": of("e"), "df": of("f")
+    });
+    let mut e = b.clone();
+    e["leaf"] = json!("de");
+    rc["schedule"]["sequence"] = json!([
+        whole("da"),
+        b,
+        whole("dc"),
+        leaf("transport", 0.125),
+        {"map": "in"},
+        e,
+        whole("df")
+    ]);
+    rc
+}
+
+fn spans(files: &BTreeMap<String, Vec<u8>>) -> Vec<(u64, u64)> {
+    let plan: Value = serde_json::from_slice(&files["plan.json"]).unwrap();
+    let spans = plan["handed"].as_array().into_iter().flatten();
+    spans
+        .map(|s| (s["from"].as_u64().unwrap(), s["to"].as_u64().unwrap()))
+        .collect()
+}
+
+/// Values the column hands on from leaf to leaf are evaluated again after the
+/// host ran, and so are those it keeps while its parameters are the same.
+#[test]
+fn a_value_is_not_kept_while_the_host_runs() {
+    let b = whole("db");
+    compare_of(
+        "shared",
+        &shared_column(),
+        &shared_host(4, 0, true),
+        |recorded| shared_run_config(recorded, b.clone()),
+    );
+    let rc = shared_run_config(true, b);
+    let files = planned_of("shared", &shared_column(), &shared_host(4, 0, true), &rc).unwrap();
+    let spans = spans(&files);
+    assert!(!spans.is_empty());
+    assert!(
+        spans.iter().all(|&(from, to)| !(from < 3 && 3 <= to)),
+        "{spans:?}"
+    );
+}
+
+/// Each cell takes its own adaptive steps, on both sides of the host's leaf:
+/// it has the bits of a field of that cell alone.
+#[test]
+fn an_adaptive_cell_beside_a_host_has_the_bits_of_the_cell_alone() {
+    let run = |case: &str, nx: usize, first: usize| -> (States, u64) {
+        let b = json!({"leaf": "db", "alg": "Rodas4", "control": {"dt0": 0.01, "abstol": 1e-8, "reltol": 1e-8}});
+        let rc = shared_run_config(true, b);
+        let files =
+            planned_of(case, &shared_column(), &shared_host(nx, first, false), &rc).unwrap();
+        let plan = load_lifted_plan_files::<f64>(&files, &DataOptions::default()).unwrap();
+        let mut spec = LiftedSpec::new(plan, Some(&SAVE)).unwrap();
+        spec.set_chunk(2);
+        let run = spec.forward().unwrap();
+        (recorded(&spec), run.accepted)
+    };
+    let (all, _) = run("adaptive", 5, 0);
+    let mut steps = std::collections::BTreeSet::new();
+    for c in 0..5 {
+        let (one, accepted) = run(&format!("adaptive-{c}"), 1, c);
+        steps.insert(accepted);
+        for (name, one) in &one {
+            for (all, one) in all[name].iter().zip(one) {
+                let own: Vec<f64> = all.iter().copied().skip(c).step_by(5).collect();
+                assert_eq!(&own, one, "{name} of the cell {c}");
+            }
+        }
+    }
+    assert!(steps.len() > 1, "the cells' steps differ: {steps:?}");
+}
+
+/// A plan whose pieces cut a span of handed-on values, or part a node from
+/// the increment it reads, is refused when it is loaded.
+#[test]
+fn a_cut_through_what_children_share_is_refused_at_load() {
+    let field = shared_host(2, 0, true);
+    let b = whole("db");
+    let mut increment = shared_run_config(true, b.clone());
+    increment["passes"] = json!({"handed_observeds": false});
+    let sequence = &mut increment["schedule"]["sequence"];
+    sequence[0]["id"] = json!("first");
+    sequence[1]["uses_increment"] =
+        json!([{"from": "first", "states": {"Column.gain": "Column.a"}}]);
+    let cases = [
+        ("span", shared_run_config(true, b), 2, "handed: the span of"),
+        ("increment", increment, 1, "reads the increment of"),
+    ];
+    for (case, rc, cut, message) in cases {
+        let mut files = planned_of(case, &shared_column(), &field, &rc).unwrap();
+        let load = |files: &BTreeMap<String, Vec<u8>>| {
+            let plan = load_lifted_plan_files::<f64>(files, &DataOptions::default());
+            plan.and_then(|p| LiftedSpec::new(p, None)).map(|_| ())
+        };
+        load(&files).unwrap_or_else(|e| panic!("{case}: {e:?}"));
+        let mut plan: Value = serde_json::from_slice(&files["plan.json"]).unwrap();
+        let pieces = plan["lifts"][0]["pieces"].as_array_mut().unwrap();
+        assert_eq!(pieces[0], json!({"of": 0, "children": [0, 3]}));
+        pieces[0] = json!({"of": 0, "children": [0, cut]});
+        pieces.insert(1, json!({"of": 0, "children": [cut, 3]}));
+        files.insert("plan.json".into(), serde_json::to_vec(&plan).unwrap());
+        let e = format!("{:?}", load(&files).unwrap_err());
+        assert!(e.contains(message), "{case}: {e}");
     }
 }

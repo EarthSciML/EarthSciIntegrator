@@ -859,6 +859,13 @@ impl<T: Scalar> Host<T> {
                 ));
             }
         }
+        for piece in &host.pieces {
+            match piece {
+                Piece::Host(r) => spec.schedule.check_cut(r.start)?,
+                Piece::Cells(r) => cell.schedule.check_cut(r.start)?,
+                Piece::ToCells(_) | Piece::ToHost(_) => {}
+            }
+        }
         check_fixed_parameters(&spec.problem, &start.1)?;
         spec.check_initial_state(&start.0)?;
         Ok(Host {
