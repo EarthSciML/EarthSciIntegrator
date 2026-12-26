@@ -22,7 +22,8 @@ TOML = "fa267f1f-6049-4f14-aa54-33bafae1ed76"
 Blosc = "0.7"
 Serialization = "1"
 DiffEqCallbacks = "4"
-EarthSciAST = "0.23"
+# EarthSciAST 0.23.1 changes du.rhs.esm in the kept_observeds/build_time fixture.
+EarthSciAST = "=0.23.0"
 # Pinned: a patch release of EarthSciASTDiff may change the product documents (0.9.3 did), which the planners must build alike.
 EarthSciASTDiff = "=0.9.6"
 EarthSciIO = "0.5"
