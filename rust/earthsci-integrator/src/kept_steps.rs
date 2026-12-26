@@ -1,4 +1,4 @@
-//! What the replay of a macro step keeps for the reverse pass (D314).
+//! What the replay of a macro step keeps for the reverse pass (docs/architecture.md §10).
 //!
 //! The reverse pass replays each macro step from its checkpoint and then runs
 //! the adjoint of each recorded step. A Rosenbrock step's adjoint needs the
