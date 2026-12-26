@@ -674,6 +674,13 @@ end
         @test isapprox(_end(run, pp, "Salt.E"), [6.0232220185800935, 0.0, 9.933, 3.0116110092900468]; atol = 1.0e-12)
         @test _solve_record(run).iterations == 9
     end
+    @testset "an evaluation at cells keeps its workspace typed" begin
+        # A captured variable assigned twice is boxed, and every value read
+        # from it then goes through a dynamic call, parameter by parameter.
+        code = Base.uncompressed_ast(only(methods(AR._relax_cells_eval))).code
+        @test !isempty(code)
+        @test !any(x -> occursin("Core.Box", string(x)), code)
+    end
     @testset "box_relax_group: relax evaluates only the groups still iterating (D190)" begin
         # Grouped by cell, cell 1 stops at pass 4 and cell 2 at pass 9; from
         # pass 5 the node evaluates cell 2's documents alone, to the iterate

@@ -1,0 +1,269 @@
+{
+ "esm": "2.4.0",
+ "metadata": {
+  "name": "kept_chord",
+  "description": "spec/toy-problems.md §1.22 (D310): two cells; x' = -k x, x(0) = 1 (k = (0.1, 0.13)); the regime poor = ifelse(x < 1/2, 1, 0), elementwise; the algebraic z with c z = 1, c = (1 + x)(1 + 9 poor); s' = z, s(0) = 0. The solve's Jacobian -c drifts slowly with x and jumps tenfold where poor switches."
+ },
+ "index_sets": {
+  "cell": {
+   "kind": "interval",
+   "size": 2
+  }
+ },
+ "solver": {
+  "time_span": {
+   "start": 0,
+   "end": 10
+  }
+ },
+ "models": {
+  "Box": {
+   "variables": {
+    "x": {
+     "type": "unknown",
+     "shape": [
+      "cell"
+     ],
+     "default": 1.0
+    },
+    "s": {
+     "type": "unknown",
+     "shape": [
+      "cell"
+     ],
+     "default": 0.0
+    },
+    "z": {
+     "type": "unknown",
+     "shape": [
+      "cell"
+     ],
+     "default": 0.5,
+     "description": "algebraic unknown"
+    },
+    "poor": {
+     "type": "unknown",
+     "shape": [
+      "cell"
+     ],
+     "description": "the regime: 1 where x < 1/2, else 0"
+    },
+    "c": {
+     "type": "unknown",
+     "shape": [
+      "cell"
+     ],
+     "description": "the solve's coefficient"
+    },
+    "k": {
+     "type": "parameter",
+     "shape": [
+      "cell"
+     ],
+     "default": [
+      0.1,
+      0.13
+     ]
+    }
+   },
+   "equations": [
+    {
+     "lhs": "poor",
+     "rhs": {
+      "op": "faq",
+      "output_idx": [
+       "i"
+      ],
+      "args": [],
+      "ranges": {
+       "i": {
+        "from": "cell"
+       }
+      },
+      "expr": {
+       "op": "ifelse",
+       "args": [
+        {
+         "op": "<",
+         "args": [
+          {
+           "op": "index",
+           "args": [
+            "x",
+            "i"
+           ]
+          },
+          0.5
+         ]
+        },
+        1,
+        0
+       ]
+      }
+     }
+    },
+    {
+     "lhs": "c",
+     "rhs": {
+      "op": "faq",
+      "output_idx": [
+       "i"
+      ],
+      "args": [],
+      "ranges": {
+       "i": {
+        "from": "cell"
+       }
+      },
+      "expr": {
+       "op": "*",
+       "args": [
+        {
+         "op": "+",
+         "args": [
+          1,
+          {
+           "op": "index",
+           "args": [
+            "x",
+            "i"
+           ]
+          }
+         ]
+        },
+        {
+         "op": "+",
+         "args": [
+          1,
+          {
+           "op": "*",
+           "args": [
+            9,
+            {
+             "op": "index",
+             "args": [
+              "poor",
+              "i"
+             ]
+            }
+           ]
+          }
+         ]
+        }
+       ]
+      }
+     }
+    },
+    {
+     "lhs": {
+      "op": "D",
+      "args": [
+       "x"
+      ],
+      "wrt": "t"
+     },
+     "rhs": {
+      "op": "faq",
+      "output_idx": [
+       "i"
+      ],
+      "args": [],
+      "ranges": {
+       "i": {
+        "from": "cell"
+       }
+      },
+      "expr": {
+       "op": "*",
+       "args": [
+        -1,
+        {
+         "op": "index",
+         "args": [
+          "k",
+          "i"
+         ]
+        },
+        {
+         "op": "index",
+         "args": [
+          "x",
+          "i"
+         ]
+        }
+       ]
+      }
+     }
+    },
+    {
+     "lhs": {
+      "op": "D",
+      "args": [
+       "s"
+      ],
+      "wrt": "t"
+     },
+     "rhs": {
+      "op": "faq",
+      "output_idx": [
+       "i"
+      ],
+      "args": [],
+      "ranges": {
+       "i": {
+        "from": "cell"
+       }
+      },
+      "expr": {
+       "op": "index",
+       "args": [
+        "z",
+        "i"
+       ]
+      }
+     }
+    },
+    {
+     "lhs": {
+      "op": "faq",
+      "output_idx": [
+       "i"
+      ],
+      "args": [],
+      "ranges": {
+       "i": {
+        "from": "cell"
+       }
+      },
+      "expr": {
+       "op": "-",
+       "args": [
+        {
+         "op": "*",
+         "args": [
+          {
+           "op": "index",
+           "args": [
+            "c",
+            "i"
+           ]
+          },
+          {
+           "op": "index",
+           "args": [
+            "z",
+            "i"
+           ]
+          }
+         ]
+        },
+        1
+       ]
+      }
+     },
+     "rhs": 0.0
+    }
+   ]
+  }
+ }
+}

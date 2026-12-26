@@ -1026,6 +1026,9 @@ pub struct SolveMethod {
     /// `newton.chord` (D220): the Jacobian of the last iteration that
     /// formed one, while the iteration contracts.
     pub chord: bool,
+    /// `newton.chord: "subcycle"` (D310): that Jacobian outlives the solve,
+    /// for one invocation of the subcycle around it.
+    pub chord_subcycle: bool,
     /// `newton.shift` (D235): the factor `c` of the residual-tied diagonal
     /// shift of the Newton system; `None` without it.
     pub shift: Option<f64>,
@@ -1346,6 +1349,27 @@ fn dt_min_of(ptc: Option<&Value>) -> f64 {
         .unwrap_or(0.0)
 }
 
+/// How long `newton.chord` keeps a formed Jacobian.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ChordLife {
+    /// `true` (D220): one solve.
+    Solve,
+    /// `"subcycle"` (D310): one invocation of the subcycle around the solve.
+    Subcycle,
+}
+
+/// `newton.chord`: `None` without it or with `false`.
+fn chord_of(m: &Value) -> Result<Option<ChordLife>, Error> {
+    match m.get("newton").and_then(|n| n.get("chord")) {
+        None | Some(Value::Bool(false)) => Ok(None),
+        Some(Value::Bool(true)) => Ok(Some(ChordLife::Solve)),
+        Some(Value::String(s)) if s == "subcycle" => Ok(Some(ChordLife::Subcycle)),
+        Some(v) => Err(Error::Config(format!(
+            "solve: newton.chord {v} is not true, false or \"subcycle\""
+        ))),
+    }
+}
+
 /// `newton.shift` (D235): its factor, a positive number; refused with
 /// `newton.inexact`, whose Krylov step solves the unshifted system.
 fn shift_of(m: &Value) -> Result<Option<f64>, Error> {
@@ -1554,7 +1578,8 @@ impl SolveMethod {
             maxiter: m.get("maxiter").and_then(Value::as_u64).unwrap_or(100) as usize,
             recover,
             inexact: m["newton"]["inexact"].as_bool().unwrap_or(false),
-            chord: m["newton"]["chord"].as_bool().unwrap_or(false),
+            chord: chord_of(m)?.is_some(),
+            chord_subcycle: chord_of(m)? == Some(ChordLife::Subcycle),
             shift: shift_of(m)?,
             gmres: GmresOpts::parse(m.get("linsolve"))?,
             scale: m
@@ -1590,8 +1615,10 @@ impl SolveMethod {
             maxiter: mm.get("maxiter").and_then(Value::as_u64).unwrap_or(100) as usize,
             recover: vec![],
             inexact: mm["newton"]["inexact"].as_bool().unwrap_or(false),
-            chord: mm["newton"]["chord"].as_bool().unwrap_or(false),
-            // Checked with the node's method (`from_json`).
+            // Checked with the node's method (`from_json`). A recover step
+            // forms its own Jacobian and keeps it for its attempt.
+            chord: chord_of(mm).ok().flatten().is_some(),
+            chord_subcycle: false,
             shift: shift_of(mm).ok().flatten(),
             relax: None,
             accept: false,
@@ -1618,6 +1645,7 @@ impl SolveMethod {
             scale: BTreeMap::new(),
             inexact: false,
             chord: false,
+            chord_subcycle: false,
             shift: None,
             gmres: None,
             per_block: false,
@@ -3096,6 +3124,27 @@ impl<'a> StepLimit<'a> {
     }
 }
 
+/// What an attempt does with the Jacobians kept over a subcycle's
+/// invocation (`newton.chord: "subcycle"`, D310), by the solve node's id.
+#[derive(Clone, Copy)]
+enum HeldChord<'a> {
+    /// Nothing.
+    No,
+    /// Starts with them, and keeps those it forms.
+    Start(&'a str),
+    /// Forms its own at its first iteration, and keeps them.
+    Fresh(&'a str),
+}
+
+impl<'a> HeldChord<'a> {
+    fn node(self) -> Option<&'a str> {
+        match self {
+            HeldChord::No => None,
+            HeldChord::Start(id) | HeldChord::Fresh(id) => Some(id),
+        }
+    }
+}
+
 #[test]
 fn step_limit_singular_scalar_uses_flow_only_in_its_group() {
     // G = 1 + 2z at zero gives σ = 2, exactly the Jacobian.
@@ -3163,6 +3212,7 @@ fn attempt<T: Scalar>(
     frelax: &[(usize, f64)],
     last_pass: &mut Vec<Vec<f64>>,
     ev: &mut Evals,
+    held_chord: HeldChord<'_>,
 ) -> Result<(Vec<f64>, bool, usize), Error> {
     let fail = |e: String| Error::Run(format!("solve: the frozen documents: {e}"));
     crate::profile::solve_count(crate::profile::Counter::Attempts, 1);
@@ -3278,6 +3328,29 @@ fn attempt<T: Scalar>(
             *o = cb > m.tol;
         }
         graw = ev.g(r, &z, p);
+    }
+    // D310: the Jacobians the subcycle holds, scaled by this solve's `d`.
+    let node = held_chord.node().filter(|_| chord);
+    if let (true, HeldChord::Start(id)) = (chord, held_chord) {
+        let scaled = |rows: &crate::kept_chord::Rows| {
+            rows.iter()
+                .map(|&((r, c), v)| ((r, c), v * d[r]))
+                .collect::<Vec<_>>()
+        };
+        for (b, rows) in crate::kept_chord::held(id, ng)
+            .into_iter()
+            .flatten()
+            .enumerate()
+        {
+            let Some(rows) = rows else { continue };
+            if !blockwise {
+                kept = Some(scaled(&rows).into_iter().collect());
+                fresh = false;
+            } else if on[b] {
+                kept_blocks[b] = scaled(&rows);
+                fresh_b[b] = false;
+            }
+        }
     }
     // The evaluations at the cells of the blocks `mask` selects, when the
     // blocks have cells the operator evaluates at and some block is left
@@ -3406,10 +3479,19 @@ fn attempt<T: Scalar>(
                     let sc = scope(&need);
                     let mut formed = r.gz_with_entries(&z, p, entries);
                     drop(sc);
-                    formed.retain(|&(row, _), v| {
-                        *v *= d[row];
-                        need(grp[row])
-                    });
+                    formed.retain(|&(row, _), _| need(grp[row]));
+                    if let Some(id) = node {
+                        let mut rows = vec![BlockEntries::new(); ng];
+                        for (&rc, &v) in &formed {
+                            rows[grp[rc.0]].push((rc, v));
+                        }
+                        for (b, rows) in rows.into_iter().enumerate().filter(|&(b, _)| need(b)) {
+                            crate::kept_chord::formed(id, ng, b, rows.into());
+                        }
+                    }
+                    for ((row, _), v) in formed.iter_mut() {
+                        *v *= d[*row];
+                    }
                     if chord {
                         for (b, entries) in kept_blocks.iter_mut().enumerate() {
                             if need(b) {
@@ -3440,6 +3522,10 @@ fn attempt<T: Scalar>(
         if !blockwise && (!chord || fresh) {
             if m.kind != MethodKind::Ptc {
                 count(2);
+            }
+            if let Some(id) = node {
+                let rows: BlockEntries = a.iter().map(|(&rc, &v)| (rc, v)).collect();
+                crate::kept_chord::formed(id, ng, 0, rows.into());
             }
             for ((row, _), v) in a.iter_mut() {
                 *v *= d[*row];
@@ -4419,22 +4505,37 @@ pub(crate) fn run_solve_with_entries<T: Scalar>(
     let mut actions = Vec::new();
     let mut last = Vec::new();
     let ev = &mut evals;
-    let (mut z, mut ok, mut it) = attempt(
-        r,
-        entries,
-        fz,
-        &bl,
-        warm,
-        p,
-        m,
-        &l,
-        &h,
-        1.0,
-        &d,
-        &[],
-        &mut last,
-        ev,
-    )?;
+    let mut first = |ev: &mut Evals, held: HeldChord<'_>| {
+        attempt(
+            r,
+            entries,
+            fz,
+            &bl,
+            warm,
+            p,
+            m,
+            &l,
+            &h,
+            1.0,
+            &d,
+            &[],
+            &mut last,
+            ev,
+            held,
+        )
+    };
+    let (mut z, mut ok, mut it) = if m.chord_subcycle {
+        let started = first(ev, HeldChord::Start(id))?;
+        if !started.1 && crate::kept_chord::any(id) {
+            // D310: an attempt that failed on a kept Jacobian is taken once
+            // more with its own, before any recover step.
+            first(ev, HeldChord::Fresh(id))?
+        } else {
+            started
+        }
+    } else {
+        first(ev, HeldChord::No)?
+    };
     // Copied only when an action scales a parameter.
     let mut pp = std::borrow::Cow::Borrowed(p);
     for a in &m.recover {
@@ -4459,12 +4560,27 @@ pub(crate) fn run_solve_with_entries<T: Scalar>(
                     &[],
                     &mut last,
                     ev,
+                    HeldChord::No,
                 )?;
             }
             Recover::UnderrelaxFrozen(fr) => {
                 actions.push("underrelax_frozen".to_string());
                 (z, ok, it) = attempt(
-                    r, entries, fz, &bl, warm, &pp, m, &l, &h, 1.0, &d, fr, &mut last, ev,
+                    r,
+                    entries,
+                    fz,
+                    &bl,
+                    warm,
+                    &pp,
+                    m,
+                    &l,
+                    &h,
+                    1.0,
+                    &d,
+                    fr,
+                    &mut last,
+                    ev,
+                    HeldChord::No,
                 )?;
             }
             Recover::ScaleParam { param, by, max } => {
@@ -4496,6 +4612,7 @@ pub(crate) fn run_solve_with_entries<T: Scalar>(
                         &[],
                         &mut last,
                         ev,
+                        HeldChord::No,
                     )?;
                 }
             }
@@ -4516,6 +4633,7 @@ pub(crate) fn run_solve_with_entries<T: Scalar>(
                     &[],
                     &mut last,
                     ev,
+                    HeldChord::No,
                 )?;
             }
             Recover::Method(mm) => {
@@ -4545,6 +4663,7 @@ pub(crate) fn run_solve_with_entries<T: Scalar>(
                     &[],
                     &mut last,
                     ev,
+                    HeldChord::No,
                 )?;
             }
         }
