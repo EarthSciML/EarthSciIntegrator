@@ -71,7 +71,7 @@ programs run in CI.
 | [`rust/`](rust/) | The Rust crates: `earthsci-integrator` (core), `-planner`, `-solvers`, `-mpi` |
 | [`python/`](python/) | The Python package, a runtime for one device on JAX (under construction) |
 | [`tests/conformance/`](tests/conformance/) | The shared conformance suite: schema fixtures, planner fixtures and goldens, and the M1/M2 cases |
-| [`docs/`](docs/) | [Architecture](docs/architecture.md), [decisions and tradeoffs](docs/decisions.md), the [requirements survey](docs/survey.md), and [RFCs](docs/rfcs/) for changes needed in sibling repositories |
+| [`docs/`](docs/) | [Architecture](docs/architecture.md), [past decisions and tradeoffs](docs/decisions.md) (frozen), the [requirements survey](docs/survey.md), and [RFCs](docs/rfcs/) for changes needed in sibling repositories |
 | [`tools/`](tools/) | Scripts for goldens, tableau extraction and syncing package data |
 
 ## Building and testing

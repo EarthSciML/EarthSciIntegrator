@@ -131,7 +131,7 @@ class LeafSystem:
         return carry.integrals + (own + rest)
 
 
-def _mask_of(
+def mask_of(
     names: str | tuple[str, ...], positions: np.ndarray, context: BuildContext
 ) -> np.ndarray:
     """Return which of a leaf's states belong to the named variables, or to any if `"all"`."""
@@ -247,7 +247,7 @@ def _with_given_steps(node: LeafNode, context: BuildContext, system: LeafSystem)
     max_steps = None if node.is_adaptive else node.control.maxiters
     if table_number is None and max_steps is None:
         max_steps = _MOST_ATTEMPTS
-    bounded = _mask_of(node.domain.nonnegative, system.positions, context)
+    bounded = mask_of(node.domain.nonnegative, system.positions, context)
 
     def advance(
         carry: Carry, local: Local, interval: Interval, inputs: SegmentInputs
@@ -478,7 +478,7 @@ def _with_chosen_steps(node: LeafNode, context: BuildContext, system: LeafSystem
     controller = Controller.of(control.controller, tableau(node.alg))
     tolerances = tolerances_of(node.control, system.positions, context)
     method = step_method(node, context, system.positions, tolerances)
-    bounded = _mask_of(domain.nonnegative, system.positions, context)
+    bounded = mask_of(domain.nonnegative, system.positions, context)
     clips = domain.clips and bool(bounded.any())
     is_root = node is context.config.schedule
     number = context.adaptive_numbers[node.id]
@@ -643,15 +643,6 @@ def _with_chosen_steps(node: LeafNode, context: BuildContext, system: LeafSystem
             u = jnp.where(accepted, u, lane.u)
 
             records = lane.records
-            if states_clipped is not None and context.options.history:
-                records = lax.cond(
-                    accepted & clipped,
-                    lambda records: append_clip(
-                        records, leaf_number, records.fill[STEPS], states_clipped
-                    ),
-                    lambda records: records,
-                    records,
-                )
             if context.options.history:
                 row = StepRecords(
                     leaf=jnp.int32(leaf_number),
@@ -660,6 +651,15 @@ def _with_chosen_steps(node: LeafNode, context: BuildContext, system: LeafSystem
                     h=h,
                     rejected=lane.rejected_since,
                 )
+                if states_clipped is not None:
+                    records = lax.cond(
+                        accepted & clipped,
+                        lambda records: append_clip(
+                            records, leaf_number, records.fill[STEPS], states_clipped
+                        ),
+                        lambda records: records,
+                        records,
+                    )
                 records = lax.cond(
                     advances,
                     lambda records: append_step(records, row),
@@ -753,10 +753,10 @@ def tolerances_of(
     if isinstance(given, Mapping):
         abstol = np.full(positions.size, 1e-6)
         for name, value in given.items():
-            abstol[_mask_of((name,), positions, context)] = value
+            abstol[mask_of((name,), positions, context)] = value
     else:
         abstol = np.full(positions.size, given, float)
-    left_out = _mask_of(control.uncontrolled, positions, context)
+    left_out = mask_of(control.uncontrolled, positions, context)
     return Tolerances(
         abstol=jnp.asarray(abstol),
         reltol=jnp.float64(control.reltol),

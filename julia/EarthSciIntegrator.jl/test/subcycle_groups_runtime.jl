@@ -119,7 +119,7 @@ end
     end
 end
 
-@testset "a group's held sample is its own elements (D281)" begin
+@testset "a group's held sample is the elements its leaf reads (D281, D290)" begin
     state = Dict("type" => "unknown", "shape" => ["cell"], "default" => 0.0)
     rate(name, rhs) = Dict("lhs" => Dict("op" => "D", "args" => [name], "wrt" => "t"), "rhs" => rhs)
     doc = Dict(
@@ -133,6 +133,17 @@ end
     raw = SG.build_plan_document("held.esm", "held", (0.0, 1.0); builds = SG.PassBuilds(), json = JSON.json(doc))
     F = SG.observed_eval("held", "held", raw, SG.canonical_layout(raw; skip = ["FrozenEval.frozen_1"]), String[])
     h = SG.HeldInputs(["Z.h"], F, nothing, SG.EpochSetRef(), nothing, nothing)
+    # The leaf's document, which reads the sample at its own cell.
+    zero = Dict("op" => "makearray", "args" => [], "regions" => [[[1, 2]]], "values" => [0.0])
+    reader = Dict(
+        "esm" => "2.4.0", "metadata" => Dict("name" => "group-held-reader"),
+        "index_sets" => doc["index_sets"],
+        "models" => Dict(
+            "Z" => Dict("variables" => Dict("x" => state, "h" => state), "equations" => [rate("Z.x", "Z.h"), rate("Z.h", zero)])
+        )
+    )
+    rd = SG.build_plan_document("reader.esm", "reader", (0.0, 1.0); builds = SG.PassBuilds(), json = JSON.json(reader))
+    d = SG.with_held(SG.bind_document(rd, SG.canonical_layout(rd; skip = ["Z.h"]), String[], "reader"), h, "reader")
     cps = SG.CellPrograms(["cell"])
     scopes = [SG.GroupCells(cps, reshape(Int32[c], 1, 1)) for c in 1:2]
     in_group(f, c) = task_local_storage(f, :esi_group_cells, scopes[c])
@@ -172,7 +183,8 @@ end
         end
     end
 
-    # A located regime's values are given over the whole domain.
+    # A located regime's values are given over the whole domain, those the
+    # group reads (or all, `nothing`) in place of the sample's.
     in_group(2) do
         SG.with_trial_holds(["Z.h"], Dict("Z.h" => SG.LocatedPreset([8.0, 9.0], nothing))) do
             @test SG.trial_held(() -> SG.held_values(h, u, p, 0.0), h) == [[9.0]]
@@ -180,17 +192,7 @@ end
         end
     end
 
-    # A document that reads the sample at its cell takes the group's element.
-    zero = Dict("op" => "makearray", "args" => [], "regions" => [[[1, 2]]], "values" => [0.0])
-    reader = Dict(
-        "esm" => "2.4.0", "metadata" => Dict("name" => "group-held-reader"),
-        "index_sets" => doc["index_sets"],
-        "models" => Dict(
-            "Z" => Dict("variables" => Dict("x" => state, "h" => state), "equations" => [rate("Z.x", "Z.h"), rate("Z.h", zero)])
-        )
-    )
-    rd = SG.build_plan_document("reader.esm", "reader", (0.0, 1.0); builds = SG.PassBuilds(), json = JSON.json(reader))
-    d = SG.with_held(SG.bind_document(rd, SG.canonical_layout(rd; skip = ["Z.h"]), String[], "reader"), h, "reader")
+    # The document takes the group's element.
     h.initial = [[0.5, 0.25]]
     rhs(vals) = SG.with_held_inputs() do
         task_local_storage(:esi_held_inputs)[h] = vals
@@ -209,14 +211,14 @@ end
         @test rhs(SG.held_values(h, u, p, 0.0)) == u
     end
 
-    # A literal bound to a closed operator needs just its referenced cell.
-    # A captured array requires the whole sample when flatten binds it.
+    # A document that reads another cell is evaluated over the whole domain,
+    # and its held inputs are sampled there whole (D283).
     second = Dict("op" => "index", "args" => Any["Z.h", 2])
     call = Dict("op" => "apply_operator", "args" => [], "name" => "second", "bindings" => Dict("s" => 1.0))
     closed = merge(call, Dict("bindings" => Dict("s" => second)))
     both = Dict("op" => "+", "args" => Any[Dict("op" => "index", "args" => Any["Z.h", 1]), call])
     for (rhs2, body, sampled, value) in (
-            (second, "s", [[3.0]], 3.0), (closed, "s", [[3.0]], 6.0), (call, second, [u], 6.0), (both, second, [u], 8.0),
+            (second, "s", [u], 3.0), (closed, "s", [u], 6.0), (call, second, [u], 6.0), (both, second, [u], 8.0),
         )
         fixed = deepcopy(reader)
         z = fixed["models"]["Z"]
@@ -237,8 +239,7 @@ end
         end
     end
 
-    # A mixed read falls back to a whole sample when the own-cell read
-    # has fewer axes than the output.
+    # So is one that reads its own cell and another.
     mixed = deepcopy(reader)
     mixed["index_sets"]["bin"] = Dict("kind" => "interval", "size" => 2)
     z = mixed["models"]["Z"]
@@ -263,7 +264,8 @@ end
     end
 
     # A scalar held output requires whole-domain sampling, even though the
-    # switching document still writes only the group's cell.
+    # switching document still writes only the group's cell. No leaf of `loc`
+    # holds the regime, so it is compared at the group's cell.
     whole = deepcopy(doc)
     frozen = whole["models"]["FrozenEval"]
     frozen["variables"]["frozen_2"] = Dict("type" => "unknown", "default" => 0.0)
@@ -271,7 +273,7 @@ end
     whole_raw = SG.build_plan_document("whole-held.esm", "held", (0.0, 1.0); builds = SG.PassBuilds(), json = JSON.json(whole))
     whole_values = SG.observed_eval("held", "held", whole_raw, SG.canonical_layout(raw; skip = ["FrozenEval.frozen_1"]), String[])
     whole_h = SG.HeldInputs(["Z.h", "Z.scalar"], whole_values, nothing, SG.EpochSetRef(), nothing, nothing)
-    loc = SG.GroupLocate(F, ["Z.h"], Int[])
+    loc = SG.GroupLocate(F, ["Z.h"], Int[], SG.HeldInputs[])
     sample(1, [71.0, 3.0])
     in_group(2) do
         @test SG.group_cell_program(whole_values.resid) === nothing
