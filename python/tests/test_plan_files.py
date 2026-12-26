@@ -14,7 +14,7 @@ from pathlib import Path
 import pytest
 
 from earthsci_integrator import ConfigError, UnsupportedError, load_plan
-from earthsci_integrator.parse_schedule import require_supported
+from earthsci_integrator.parse_schedule import require_supported, schema_problem
 from earthsci_integrator.plan import load_plan_files
 from earthsci_integrator.schedule import (
     Control,
@@ -29,6 +29,7 @@ from earthsci_integrator.schedule import (
     walk,
 )
 from earthsci_integrator.tableau import tableau
+from earthsci_integrator.version import SPEC_VERSION
 
 PLANS = Path(__file__).parents[2] / "tests" / "conformance" / "plans"
 GOLDENS = sorted((PLANS / "fixtures").glob("*/*.golden"))
@@ -114,17 +115,23 @@ def test_what_can_run_and_what_stops_the_rest(directory):
     def runs(node):
         match node:
             case LeafNode():
-                extras = node.frozen or node.freeze or node.domain.nonnegative
-                explicit = tableau(node.alg).family == "explicit_rk"
+                clips = node.domain.on_violation == "clip" and not node.is_adaptive
+                stages = node.domain.check_stages and tableau(node.alg).family != "rosenbrock"
+                bounded = node.domain.nonnegative and (clips or stages)
+                extras = node.frozen or node.freeze or bounded
+                scoped = node.is_adaptive and node.control.dt_scope != "global"
+                direct = node.linsolve is None or (
+                    node.linsolve.kind in ("dense_lu", "block_lu") and node.jacobian == "symbolic"
+                )
                 double = config.precision[node.id] == PrecisionRoles()
-                return explicit and double and not node.is_adaptive and not extras
+                return direct and double and not scoped and not extras
             case SequenceNode() | StrangNode() | MapNode():
                 return True
             case _:
                 return False
 
     stopped = [node.id for node in walk(config.schedule) if not runs(node)]
-    if not stopped and config.step.dt is not None and not (config.output or config.restart):
+    if not stopped and not (config.step.limits or config.output or config.restart):
         require_supported(config)
         return
     with pytest.raises(UnsupportedError) as error:
@@ -198,7 +205,16 @@ def test_a_directory_without_a_readable_plan_is_refused(plan):
 
 @pytest.mark.parametrize("name", INVALID)
 def test_a_plan_outside_its_schema_is_refused(tmp_path, name):
-    shutil.copy(PLANS / "invalid" / name, tmp_path / "plan.json")
+    path = tmp_path / "plan.json"
+    shutil.copy(PLANS / "invalid" / name, path)
+    raw = json.loads(path.read_text())
+    if raw.get("esm_integrator", SPEC_VERSION) != SPEC_VERSION:
+        with pytest.raises(ConfigError, match="version_unsupported"):
+            load_plan_files(tmp_path)
+        defect = schema_problem(raw, "plan")
+        assert defect is not None
+        assert defect.split(": ", 2)[1] == INVALID[name]["keyword"]
+        return
     with pytest.raises(ConfigError, match=r"plan\.json does not fit its schema"):
         load_plan_files(tmp_path)
 
