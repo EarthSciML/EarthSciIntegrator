@@ -44,7 +44,20 @@ counts for nothing and is not walked: its size grows with the cells.
 """
 _owned_bytes(::Structure) = 0
 _owned_bytes(x::Union{Tuple, NamedTuple}) = sum(_owned_bytes, x; init = 0)
-_owned_bytes(x::Array) = sizeof(x) + (isbitstype(eltype(x)) ? 0 : sum(i -> isassigned(x, i) ? _owned_bytes(x[i]) : 0, eachindex(x); init = 0))
+# Include unused capacity, notably the space reserved by sparse LU.
+_array_bytes(x::Array) = isdefined(Core, :Memory) ? sizeof(x.ref.mem) : sizeof(x)
+_owned_bytes(x::Array) = _array_bytes(x) + (isbitstype(eltype(x)) ? 0 : sum(i -> isassigned(x, i) ? _owned_bytes(x[i]) : 0, eachindex(x); init = 0))
+# Rosenbrock stages can reuse the preceding state and RHS buffers.
+function _owned_bytes(x::Vector{<:Vector})
+    bytes = _array_bytes(x)
+    previous = nothing
+    for i in eachindex(x)
+        isassigned(x, i) || continue
+        x[i] === previous || (bytes += _owned_bytes(x[i]))
+        previous = x[i]
+    end
+    return bytes
+end
 _owned_bytes(x::AbstractDict) = sum(_owned_bytes, values(x); init = 0)
 _owned_bytes(x::T) where {T} = isbitstype(T) ? 0 : sum(i -> isdefined(x, i) ? _owned_bytes(getfield(x, i)) : 0, 1:fieldcount(T); init = 0)
 

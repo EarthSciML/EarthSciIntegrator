@@ -301,6 +301,26 @@ end
     @test room.left == E._kept_bytes(first)
 end
 
+@testset "replay accounts for reserved sparse factor storage" begin
+    E = EarthSciIntegrator
+    n = 128
+    W = E.SparseBlockJacobian{Float64}(E.BlockDiagonalStructure(n, 1), n)
+    for i in 1:n
+        E.addentry!(W, i, i, 1.0)
+    end
+    F = E.with_kept_steps(() -> E.lu_factor(W, true))
+    @test F.ok && all(isempty, (F.lidx, F.uidx, F.lval, F.uval))
+    fixed = sum(sizeof, (F.rs, F.perm, F.diag, F.lptr, F.uptr, F.seq, F.elim))
+    room = E.KeptRoom(fixed)
+    keep = E.KeptStep(F, Any[])
+    if isdefined(Core, :Memory)
+        @test E.fit_kept!(room, keep) === nothing
+        @test E._kept_bytes(keep) >= fixed + 2n * (sizeof(Int) + sizeof(Float64))
+    else
+        @test E.fit_kept!(room, keep) === keep
+    end
+end
+
 @testset "replay does not charge a layout the steps share" begin
     E = EarthSciIntegrator
     owned(cells) = begin
