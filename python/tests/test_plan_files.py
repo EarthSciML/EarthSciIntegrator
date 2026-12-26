@@ -27,6 +27,7 @@ from earthsci_integrator.schedule import (
     MapNode,
     Newton,
     PrecisionRoles,
+    PseudoTransient,
     SequenceNode,
     SolveNode,
     StepOptions,
@@ -140,6 +141,8 @@ def test_what_can_run_and_what_stops_the_rest(directory):
             case SolveNode():
                 iteration, linsolve = node.method.iteration, node.method.linsolve
                 exact = not (isinstance(iteration, Newton) and iteration.inexact)
+                if isinstance(iteration, PseudoTransient) and iteration.step_limit:
+                    return False
                 return exact and (linsolve is None or linsolve.kind in SOLVE_LINSOLVES)
             case _:
                 return False

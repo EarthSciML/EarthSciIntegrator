@@ -93,6 +93,25 @@ UNSUPPORTED_OPTIONS: tuple[tuple[str, Callable[[SolveNode], bool]], ...] = (
         ),
     ),
     (
+        "newton.chord 'subcycle'",
+        lambda node: _any_method(
+            node,
+            lambda method: (
+                isinstance(method.iteration, Newton) and method.iteration.chord == "subcycle"
+            ),
+        ),
+    ),
+    (
+        "ptc.step_limit",
+        lambda node: _any_method(
+            node,
+            lambda method: (
+                isinstance(method.iteration, PseudoTransient)
+                and method.iteration.step_limit is not None
+            ),
+        ),
+    ),
+    (
         "linesearch 'strong_wolfe'",
         lambda node: _any_method(node, lambda method: method.linesearch == "strong_wolfe"),
     ),
@@ -653,7 +672,7 @@ class Invocation:
         match iteration:
             case Newton():
                 step = NewtonStep(
-                    backtracking=backtracking, chord=iteration.chord, shift=iteration.shift
+                    backtracking=backtracking, chord=bool(iteration.chord), shift=iteration.shift
                 )
             case Picard():
                 relaxes = any(isinstance(a, UnderrelaxFrozen) for a in method.recover)
