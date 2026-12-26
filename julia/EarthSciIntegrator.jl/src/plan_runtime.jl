@@ -2147,6 +2147,7 @@ function _save_band_state!(saved, u, slots)
     for (j, (_, i)) in enumerate(slots)
         saved[j] = i == 0 ? 0.0 : u[i]
     end
+    return
 end
 
 _band_state_same(saved, u, ::Nothing) = bitwise_same(saved, u)
