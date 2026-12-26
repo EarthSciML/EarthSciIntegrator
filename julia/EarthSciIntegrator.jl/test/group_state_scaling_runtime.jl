@@ -277,3 +277,84 @@ end
         GSS.GROUP_WRITE_CHECK[] = check
     end
 end
+
+"""A state or Jacobian output that counts its reads."""
+struct GSSCountedOutput <: AbstractVector{Float64}
+    values::Vector{Float64}
+    reads::Base.RefValue{Int}
+end
+Base.size(x::GSSCountedOutput) = size(x.values)
+Base.getindex(x::GSSCountedOutput, i::Int) = (x.reads[] += 1; x.values[i])
+
+@testset "a group's Jacobian reads its own band points" begin
+    config = JSON.parsefile(joinpath(GSS_FIX, "limits.run.json"))
+    config["schedule"]["sequence"][1]["subcycle"]["sequence"][2]["alg"] = "Rodas4"
+    counts = Tuple{Int, Int}[]
+    for n in (8, 32)
+        model = JSON.parsefile(joinpath(GSS_FIX, config["model"]))
+        model["index_sets"]["cell"]["size"] = n
+        v = model["models"]["Box"]["variables"]
+        v["c"]["default"], v["s"]["default"] = fill(0.25, n), fill(1.0, n)
+        dir = mktempdir()
+        write(joinpath(dir, "model.esm"), JSON.json(model))
+        write(joinpath(dir, "run.json"), JSON.json(merge(config, Dict("model" => "model.esm"))))
+        out = mktempdir()
+        GSS.write_plan(GSS.plan(joinpath(dir, "run.json")), out)
+        run, _ = GSS.build_plan_run(out)
+        GSS.forward!(run; history = true)
+        @test run.retcode == "Success"
+        groups = first(run.root.children)
+        @test length(groups.children) == n
+        leaf = only(l for l in GSS.allnodes(groups.children[2]) if l isa GSS.LeafNode)
+        o = only(leaf.ops.ops)
+        slots, pts = GSS.point_vector(o.op.points), GSS.point_vector(o.points)
+        @test length(slots) == n && length(pts) == 1
+        # The run's groups gathered their own points alone.
+        @test length(something(o.op.cache.only)) == 1
+        du = GSSCountedOutput(rand(maximum(first, slots)), Ref(0))
+        k = first(only(pts))
+        vals = GSS._band_gather!(Float64[], du, o.op.points, pts)
+        @test du.reads[] == 1 && vals[k] == du.values[first(slots[k])]
+        du.reads[] = 0
+        GSS._band_gather!(Float64[], du, o.op.points, nothing)
+        @test du.reads[] == n
+        # The group's Jacobian is the one gathered from the whole band.
+        x, u = copy(run.u[leaf.state.dofs]), copy(run.u)
+        bound = GSS.with_background(o, u)
+        inside, outside = GSS.DenseJacobian{Float64}(length(x)), GSS.DenseJacobian{Float64}(length(x))
+        task_local_storage(() -> GSS.jac!(bound, inside, x, run.p, 0.0), :esi_group_cells, groups.cells[2])
+        # Another caller in the group does not take the group's points for the band.
+        whole = task_local_storage(:esi_group_cells, groups.cells[2]) do
+            GSS.with_band_values(copy, o.op, u, run.p, 0.0)
+        end
+        @test o.op.cache.only === nothing && whole[k] == only(inside.A)
+        GSS.jac!(bound, outside, x, run.p, 0.0)
+        @test reinterpret(UInt64, inside.A) == reinterpret(UInt64, outside.A)
+        @test !iszero(only(inside.A))
+        # Both points are evaluated in this group, but each request gathers one.
+        cells = GSS.GroupCells(groups.cells[1].programs, hcat(groups.cells[1].cells, groups.cells[2].cells))
+        first_leaf = only(l for l in GSS.allnodes(groups.children[1]) if l isa GSS.LeafNode)
+        other = GSS.point_vector(only(first_leaf.ops.ops).points)
+        j = first(only(other))
+        @test j != k
+        expected = GSS.with_band_values(v -> v[j], o.op, u, run.p, 0.0)
+        state = GSSCountedOutput(u, Ref(0))
+        task_local_storage(:esi_group_cells, cells) do
+            GSS.with_band_values(identity, o.op, state, run.p, 0.0; only = pts)
+            miss = state.reads[]
+            o.op.cache.vals[j] = NaN
+            value = GSS.with_band_values(v -> v[j], o.op, state, run.p, 0.0; only = other)
+            @test value == expected
+            state.reads[] = 0
+            fail = _ -> error("unexpected cache miss")
+            @test GSS.with_band_values(v -> v[j], o.op, state, run.p, 0.0, fail; only = other) == value
+            push!(counts, (miss, state.reads[]))
+            @test 0 < state.reads[] < miss
+            i = first(i for (_, i) in o.op.cache.slots if i != 0)
+            u[i] += 1
+            @test GSS.with_band_values(_ -> false, o.op, state, run.p, 0.0, _ -> true; only = other)
+        end
+        @test length(o.op.cache.vals) == n
+    end
+    @test counts[1] == counts[2]
+end
