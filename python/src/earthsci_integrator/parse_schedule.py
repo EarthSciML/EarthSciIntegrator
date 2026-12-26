@@ -719,8 +719,11 @@ def _precision(raw: Json, root: ScheduleNode, known: Iterable[str]) -> dict[str,
         if not isinstance(node, StepOptions | SplitExplicitNode):
             continue
         by_operator: dict[str, str] = {}
+        source = dict.fromkeys(raw.get("default", {}), "default")
         for name in node.operators:
             for role, kind in raw.get(name, {}).items():
+                if role not in by_operator:
+                    source[role] = name
                 if by_operator.setdefault(role, kind) != kind:
                     raise _refusal(
                         "precision_conflict",
@@ -728,11 +731,14 @@ def _precision(raw: Json, root: ScheduleNode, known: Iterable[str]) -> dict[str,
                         f"the operators of node {node.id!r} disagree on {role}",
                     )
         roles = {**raw.get("default", {}), **by_operator, **raw.get(node.id, {})}
+        source |= dict.fromkeys(raw.get(node.id, {}), node.id)
         state = roles.get("state", "f64")
         rhs = roles.get("rhs", state)
         if (state, rhs) == ("f64", "f32"):
             raise _refusal(
-                "precision_rhs_below_state", "/precision", f"rhs is below state at {node.id!r}"
+                "precision_rhs_below_state",
+                f"/precision/{source['rhs']}",
+                f"rhs is below state at {node.id!r}",
             )
         resolved[node.id] = own = PrecisionRoles(
             state=state,
@@ -746,13 +752,14 @@ def _precision(raw: Json, root: ScheduleNode, known: Iterable[str]) -> dict[str,
             isinstance(node, StepOptions)
             and tableau(node.alg).family == "rosenbrock"
             and node.alg != "Rosenbrock23"
-            and any(_BITS[role] < _BITS[rhs] for role in (own.jacobian, own.factors))
         ):
-            raise _refusal(
-                "precision_low_with_classical_rosenbrock",
-                "/precision",
-                f"node {node.id!r} takes {node.alg} with a matrix or factors below {rhs}",
-            )
+            for role, kind in (("jacobian", own.jacobian), ("factors", own.factors)):
+                if _BITS[kind] < _BITS[rhs]:
+                    raise _refusal(
+                        "precision_low_with_classical_rosenbrock",
+                        f"/precision/{source[role]}",
+                        f"node {node.id!r} takes {node.alg} with {role} below {rhs}",
+                    )
     return resolved
 
 

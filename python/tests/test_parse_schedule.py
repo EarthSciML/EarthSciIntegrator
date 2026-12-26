@@ -971,6 +971,21 @@ def test_a_classical_rosenbrock_method_needs_an_exact_matrix(role):
         assert getattr(parsed(alg).precision["chemistry"], role) == "f32"
 
 
+@pytest.mark.parametrize("key", ["default", "a", "chemistry"])
+def test_a_precision_that_is_refused_is_named_by_the_entry_that_set_it(key):
+    # The pointers are those of the planner (spec/planner-errors.json).
+    node = {**ROSENBROCK, "alg": "Rodas4", "linsolve": "block_lu", "id": "chemistry"}
+    others = {name: {"state": "f64", "tables": "f64"} for name in ("default", "a", "chemistry")}
+    for role, code in (
+        ("rhs", "precision_rhs_below_state"),
+        ("jacobian", "precision_low_with_classical_rosenbrock"),
+        ("factors", "precision_low_with_classical_rosenbrock"),
+    ):
+        given = {**others, key: {**others[key], role: "f32"}}
+        with pytest.raises(ConfigError, match=f"^/precision/{key}: {code}: "):
+            parse(node, precision=given)
+
+
 def test_what_the_builders_accept_is_supported():
     uses = {"uses_increment": [{"from": "one", "states": {"p": "x"}}], "bind_dt": {"tau": "leaf"}}
     children = [ONE, {**LEAF, **uses, "control": {"maxiters": 3}}]
