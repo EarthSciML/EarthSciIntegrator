@@ -1,0 +1,365 @@
+{
+  "esm": "2.1.0",
+  "metadata": {
+    "name": "salt_dip",
+    "description": "Two independent cells (D313), each the logarithm of ammonium bisulfate's saturation ratio G(z) along the salt's own amount z in one dry aerosol section of a real column, fitted by a formula to within about 0.01. G starts positive (the salt forms), falls, rises again and falls steeply just below the most h that can form. Cell 1 crosses zero three times: at 0.127228 and 0.146125 falling (stable) and at 0.136070 rising (unstable). Cell 2 has a local minimum of 0.063 at 0.94 h and its only root at 0.146394."
+  },
+  "index_sets": {
+    "cell": {
+      "kind": "interval",
+      "size": 2
+    }
+  },
+  "models": {
+    "Salt": {
+      "variables": {
+        "z": {
+          "type": "unknown",
+          "shape": [
+            "cell"
+          ],
+          "default": 0.0,
+          "lb": 0.0,
+          "ub": "h",
+          "description": "the solid salt (algebraic unknown), started from none"
+        },
+        "h": {
+          "type": "parameter",
+          "shape": [
+            "cell"
+          ],
+          "default": [
+            0.146376,
+            0.146488
+          ],
+          "description": "the most of the salt that can form"
+        },
+        "w1": {
+          "type": "parameter",
+          "shape": [
+            "cell"
+          ],
+          "default": [
+            0.03,
+            0.02
+          ],
+          "description": "width of the hump"
+        },
+        "w2": {
+          "type": "parameter",
+          "shape": [
+            "cell"
+          ],
+          "default": [
+            0.0005,
+            0.0003
+          ],
+          "description": "width of the final fall"
+        },
+        "n": {
+          "type": "parameter",
+          "shape": [
+            "cell"
+          ],
+          "default": [
+            3.0,
+            4.0
+          ],
+          "description": "exponent of the slow fall"
+        },
+        "c0": {
+          "type": "parameter",
+          "shape": [
+            "cell"
+          ],
+          "default": [
+            0.619,
+            1.099
+          ],
+          "description": "supersaturation with no solid"
+        },
+        "c1": {
+          "type": "parameter",
+          "shape": [
+            "cell"
+          ],
+          "default": [
+            -0.265,
+            -0.348
+          ],
+          "description": "linear part"
+        },
+        "c2": {
+          "type": "parameter",
+          "shape": [
+            "cell"
+          ],
+          "default": [
+            -0.661,
+            -1.079
+          ],
+          "description": "slow fall"
+        },
+        "c3": {
+          "type": "parameter",
+          "shape": [
+            "cell"
+          ],
+          "default": [
+            1.215,
+            1.532
+          ],
+          "description": "height of the hump"
+        },
+        "c4": {
+          "type": "parameter",
+          "shape": [
+            "cell"
+          ],
+          "default": [
+            4.024,
+            3.796
+          ],
+          "description": "depth of the final fall"
+        }
+      },
+      "equations": [
+        {
+          "lhs": {
+            "op": "faq",
+            "output_idx": [
+              "i"
+            ],
+            "args": [],
+            "ranges": {
+              "i": {
+                "from": "cell"
+              }
+            },
+            "expr": {
+              "op": "*",
+              "args": [
+                -1.0,
+                {
+                  "op": "+",
+                  "args": [
+                    {
+                      "op": "index",
+                      "args": [
+                        "c0",
+                        "i"
+                      ]
+                    },
+                    {
+                      "op": "*",
+                      "args": [
+                        {
+                          "op": "index",
+                          "args": [
+                            "c1",
+                            "i"
+                          ]
+                        },
+                        {
+                          "op": "/",
+                          "args": [
+                            {
+                              "op": "index",
+                              "args": [
+                                "z",
+                                "i"
+                              ]
+                            },
+                            {
+                              "op": "index",
+                              "args": [
+                                "h",
+                                "i"
+                              ]
+                            }
+                          ]
+                        }
+                      ]
+                    },
+                    {
+                      "op": "*",
+                      "args": [
+                        {
+                          "op": "index",
+                          "args": [
+                            "c2",
+                            "i"
+                          ]
+                        },
+                        {
+                          "op": "^",
+                          "args": [
+                            {
+                              "op": "/",
+                              "args": [
+                                {
+                                  "op": "index",
+                                  "args": [
+                                    "z",
+                                    "i"
+                                  ]
+                                },
+                                {
+                                  "op": "index",
+                                  "args": [
+                                    "h",
+                                    "i"
+                                  ]
+                                }
+                              ]
+                            },
+                            {
+                              "op": "index",
+                              "args": [
+                                "n",
+                                "i"
+                              ]
+                            }
+                          ]
+                        }
+                      ]
+                    },
+                    {
+                      "op": "/",
+                      "args": [
+                        {
+                          "op": "index",
+                          "args": [
+                            "c3",
+                            "i"
+                          ]
+                        },
+                        {
+                          "op": "+",
+                          "args": [
+                            1.0,
+                            {
+                              "op": "^",
+                              "args": [
+                                {
+                                  "op": "/",
+                                  "args": [
+                                    {
+                                      "op": "-",
+                                      "args": [
+                                        1.0,
+                                        {
+                                          "op": "/",
+                                          "args": [
+                                            {
+                                              "op": "index",
+                                              "args": [
+                                                "z",
+                                                "i"
+                                              ]
+                                            },
+                                            {
+                                              "op": "index",
+                                              "args": [
+                                                "h",
+                                                "i"
+                                              ]
+                                            }
+                                          ]
+                                        }
+                                      ]
+                                    },
+                                    {
+                                      "op": "index",
+                                      "args": [
+                                        "w1",
+                                        "i"
+                                      ]
+                                    }
+                                  ]
+                                },
+                                2
+                              ]
+                            }
+                          ]
+                        }
+                      ]
+                    },
+                    {
+                      "op": "*",
+                      "args": [
+                        -1.0,
+                        {
+                          "op": "/",
+                          "args": [
+                            {
+                              "op": "index",
+                              "args": [
+                                "c4",
+                                "i"
+                              ]
+                            },
+                            {
+                              "op": "+",
+                              "args": [
+                                1.0,
+                                {
+                                  "op": "/",
+                                  "args": [
+                                    {
+                                      "op": "-",
+                                      "args": [
+                                        1.0,
+                                        {
+                                          "op": "/",
+                                          "args": [
+                                            {
+                                              "op": "index",
+                                              "args": [
+                                                "z",
+                                                "i"
+                                              ]
+                                            },
+                                            {
+                                              "op": "index",
+                                              "args": [
+                                                "h",
+                                                "i"
+                                              ]
+                                            }
+                                          ]
+                                        }
+                                      ]
+                                    },
+                                    {
+                                      "op": "index",
+                                      "args": [
+                                        "w2",
+                                        "i"
+                                      ]
+                                    }
+                                  ]
+                                }
+                              ]
+                            }
+                          ]
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          },
+          "rhs": 0.0
+        }
+      ]
+    }
+  },
+  "solver": {
+    "time_span": {
+      "start": 0,
+      "end": 1
+    }
+  }
+}

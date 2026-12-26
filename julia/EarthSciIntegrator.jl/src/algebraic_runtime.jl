@@ -144,8 +144,8 @@ function frozen_state_vector(F::FrozenDocs, x)
 end
 
 """The values of the frozen observeds `O_m` at the model state `x` (spec/plan.md §6.5), each column-major."""
-function frozen_values(F::FrozenDocs, x, p, t, fs = nothing; at_cells = true)
-    return evaluate_frozen(du -> _frozen_slots(du, F.observeds.perm, F.fdofs), F, x, p, t, fs; at_cells)
+function frozen_values(F::FrozenDocs, x, p, t, fs = nothing; at_cells = true, cell_program = nothing)
+    return evaluate_frozen(du -> _frozen_slots(du, F.observeds.perm, F.fdofs), F, x, p, t, fs; at_cells, cell_program)
 end
 
 """
@@ -196,9 +196,9 @@ struct PlannedLimit
     cache::EpochSetRef
 end
 
-function frozen_values(l::PlannedLimit, u, p, t)
+function frozen_values(l::PlannedLimit, u, p, t; kw...)
     fs = forcing_set_for(l.forcing, l.values.resid.prog, t, l.cache)
-    return frozen_values(l.values, u, p, t, fs)
+    return frozen_values(l.values, u, p, t, fs; kw...)
 end
 forcing_epochs(l::PlannedLimit) = discrete_epochs(l.forcing)
 
@@ -388,9 +388,10 @@ struct SolveMethod
     per_block::Bool                  # step_scope block (D172): each block of the linsolve takes its own line search or pseudo-time step
     relax::Any                       # relax's observeds (D173): part => (unknown => observed); nothing for another method
     accept::Bool                     # on_maxiter accept (D173): an attempt that reaches maxiter keeps its last iterate
+    step_limit::Float64              # ptc.step_limit (D313): the largest share of its box a step may move an unknown; 0 without it
     dt_min::Float64                  # ptc.dt_min (D234): the least pseudo-time step; 0 for no floor
     shift::Union{Nothing, Float64}   # newton.shift (D235): the factor of the residual-tied diagonal shift; nothing without it
-    chord::Bool                      # newton.chord (D220): keep the last formed Jacobian while the residual contracts
+    chord::Symbol                    # newton.chord: :off, or how long a formed Jacobian is kept: :solve (D220) or :subcycle (D310)
 end
 
 """
@@ -488,12 +489,21 @@ function SolveMethod(m::AbstractDict, id)
         Bool(get(get(m, "newton", Dict{String, Any}()), "inexact", false)), _gmres_options(ls),
         get(m, "step_scope", "global") == "block",
         haskey(m, "relax") ? _relax_options(m["relax"]) : nothing,
-        get(m, "on_maxiter", "fail") == "accept", Float64(get(p, "dt_min", 0.0)), _shift(m), _chord(m)
+        get(m, "on_maxiter", "fail") == "accept", Float64(get(p, "step_limit", 0.0)), Float64(get(p, "dt_min", 0.0)), _shift(m), _chord(m)
     )
 end
 
-"""`newton.chord` (D220): whether the Newton iteration keeps its last formed Jacobian."""
-_chord(m::AbstractDict) = Bool(get(get(m, "newton", Dict{String, Any}()), "chord", false))
+"""
+`newton.chord`: how long the Newton iteration keeps its last formed Jacobian:
+not at all (`:off`), for the solve (`:solve`, `true`, D220) or for one
+invocation of the subcycle around it (`:subcycle`, D310).
+"""
+function _chord(m::AbstractDict)
+    c = get(get(m, "newton", Dict{String, Any}()), "chord", false)
+    c isa Bool && return c ? :solve : :off
+    c == "subcycle" && return :subcycle
+    throw(ConfigError("solve: newton.chord $(repr(c)) is not true, false or \"subcycle\""))
+end
 
 """
 The least contraction of ‖R‖∞ per iteration for which `newton.chord` keeps
@@ -544,7 +554,8 @@ function recover_method(m::SolveMethod, mm::AbstractDict)
         kind, Float64(get(p, "dt0", 1.0e-3)), _growth(get(p, "growth", 2.0)),
         Symbol(get(mm, "linesearch", "none")), m.tol, m.relchange, m.rctol, m.rcnorm, Int(get(mm, "maxiter", 100)),
         Any[], m.pivot, m.block, m.scale, Bool(get(get(mm, "newton", Dict{String, Any}()), "inexact", false)), m.gmres,
-        m.per_block, nothing, false, Float64(get(p, "dt_min", 0.0)), _shift(mm), _chord(mm)
+        # A recover step forms its own Jacobian and keeps it for its attempt.
+        m.per_block, nothing, false, Float64(get(p, "step_limit", 0.0)), Float64(get(p, "dt_min", 0.0)), _shift(mm), _chord(mm) === :off ? :off : :solve
     )
 end
 
@@ -864,7 +875,7 @@ fallback shift used in `σ`. Returns `nothing` when a block remains singular.
 Shifted block solves can take a zero step
 on a block with an exactly zero RHS.
 """
-function _linsolve(A::AbstractDict, σ, held, b, B::SolveBlocks, pivot::Bool; skip_zero_rhs = false, fallback = (), on = nothing)
+function _linsolve(A::AbstractDict, σ, held, b, B::SolveBlocks, pivot::Bool; skip_zero_rhs = false, fallback = (), limit = (), on = nothing)
     Ms = _block_matrices(A, σ, held, B, on)
     x = zeros(length(b))
     for (k, P) in enumerate(B.blocks)
@@ -883,7 +894,14 @@ function _linsolve(A::AbstractDict, σ, held, b, B::SolveBlocks, pivot::Bool; sk
             _profile_solve_count(:factorizations)
             F = lu_factor(M, pivot)
         end
-        issuccess_lu(F) || return nothing
+        if !issuccess_lu(F)
+            # A zero step triggers the flow fallback for the whole group.
+            isempty(limit) && return nothing
+            all(isfinite, M) || return nothing
+            length(limit) == 1 && limit[1] > 0 && return fill!(x, 0.0)
+            length(limit) > 1 && limit[k] > 0 && continue
+            return nothing
+        end
         x[P] = lu_solve(F, b[P])
     end
     return x
@@ -1273,13 +1291,67 @@ of the blocks (no Krylov step) and the residual test alone.
 converges_per_block(m::SolveMethod) =
     m.per_block && m.kind in (:newton, :ptc) && !m.inexact && m.gmres === nothing && m.relchange == 0
 
+# The step control of `ptc.step_limit` (§15.4, D313). Every rule is a
+# comparison and a choice over arrays of fixed size.
+
+"""Per unknown, the width of its box; infinite where the box is empty or not finite (such an unknown sets no limit)."""
+_box_widths(l, h) = Float64[h[i] - l[i] > 0 ? h[i] - l[i] : Inf for i in eachindex(l)]
+
+"""
+Per group, the inverse pseudo-time step with which the flow alone (`s = G/σ`)
+moves the unknown it moves farthest by its group's share; 0 for a group whose
+free unknowns have no finite box or no rate.
+"""
+function _limit_sigma!(out, share, width, grp, g, held)
+    fill!(out, 0.0)
+    for (i, q) in enumerate(grp)
+        held[i] || (out[q] = max(out[q], abs(g[i]) / (share[q] * width[i])))
+    end
+    return out
+end
+
+"""
+Replace a step that runs against the residual by the flow's own, then shorten
+each group's step to its share of the box.
+"""
+function _limit_step!(s, share, width, grp, g, d, held, σ, along, long)
+    fill!(along, 0.0)
+    for (i, q) in enumerate(grp)
+        along[q] += s[i] * g[i] / d[i]
+    end
+    fill!(long, 1.0)
+    for (i, q) in enumerate(grp)
+        σ[q] > 0 && along[q] <= 0 && (s[i] = held[i] ? 0.0 : g[i] / σ[q])
+        long[q] = max(long[q], abs(s[i]) / (share[q] * width[i]))
+    end
+    for (i, q) in enumerate(grp)
+        s[i] /= long[q]
+    end
+    return s
+end
+
+"""Halve the share of each group whose residual at the new iterate points back along the step it took."""
+function _limit_turn!(share, grp, z, znew, gnew, d, along)
+    fill!(along, 0.0)
+    for (i, q) in enumerate(grp)
+        along[q] += (znew[i] - z[i]) * gnew[i] / d[i]
+    end
+    for q in eachindex(share)
+        along[q] < 0 && (share[q] *= 0.5)
+    end
+    return share
+end
+
 """
 One attempt of a solve from `z0` (§15.2–§15.5); `ω` the under-relaxation,
 `p` the parameters (possibly scaled). With `converged.rel_change` the
 attempt converges when every criterion given is met; the change is measured
-from the previous iterate, so the starting iterate cannot meet it.
+from the previous iterate, so the starting iterate cannot meet it. With
+`chord_node`, the solve node's id, the attempt keeps the Jacobians it forms
+for the subcycle around it (D310), and starts with those kept when
+`start_held`.
 """
-function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l, h, ω, d = ones(length(info.dofs)); frelax = Tuple{Int, Float64}[], cells = nothing, last = nothing, evals = SolveEvals())
+function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l, h, ω, d = ones(length(info.dofs)); frelax = Tuple{Int, Float64}[], cells = nothing, last = nothing, evals = SolveEvals(), chord_node = nothing, start_held = true)
     dofs = info.dofs
     F = _frozen(info, m)
     _profile_solve_count(:attempts)
@@ -1326,11 +1398,21 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
         return 0.5 .* out
     end
     δ = fill(m.dt0, ng)
+    # ptc.step_limit (D313): per group, the share of its box a step may move
+    # an unknown.
+    limited = m.kind === :ptc && m.step_limit > 0
+    limit = limited ? zeros(ng) : ()
+    if limited
+        share = fill(m.step_limit, ng)
+        width = _box_widths(l, h)
+        along, long = zeros(ng), zeros(ng)
+        m.per_block && (shifts = similar(z))
+    end
     nr_prev, η_prev = nothing, 0.5
     obar = nothing
     # newton.chord (D220): the last formed Jacobian (scaled), and whether
     # this iteration forms a new one.
-    chord = m.chord && m.kind === :newton
+    chord = m.chord !== :off && m.kind === :newton
     kept = nothing
     fresh = true
     # D256: a block can stop independently only when its residual reads
@@ -1340,6 +1422,19 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
     on = blockwise ? gconv(z, g) .> m.tol : trues(ng)
     trial(z, i, step) = on[grp[i]] ? _mid(l[i], z[i] + step, h[i]) : z[i]
     fresh_b = trues(ng)
+    # D310: the Jacobians the subcycle holds, scaled by this solve's `d`.
+    held_blocks = chord && chord_node !== nothing && start_held ? held_chords(chord_node, blockwise ? ng : 1) : nothing
+    if held_blocks !== nothing
+        for (b, J) in enumerate(held_blocks)
+            J === nothing && continue
+            blockwise && !on[b] && continue
+            kept === nothing && (kept = empty(J))
+            for (rc, v) in J
+                kept[rc] = v * d[rc[1]]
+            end
+            blockwise ? (fresh_b[b] = false) : (fresh = false)
+        end
+    end
     for k in 1:m.maxiter
         _profile_solve_count(:iterations)
         blockwise && _profile_solve_count(:blocks_iterated, count(on))
@@ -1379,6 +1474,7 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
                 _profile_solve_count(:jacobians)
                 formed = residual_jacobian(ops, dofs, u, z, p, t)
                 filter!(e -> need[grp[e[1][1]]], formed)
+                chord && chord_node !== nothing && keep_chords!(chord_node, grp, need, formed)
                 for (rc, v) in formed
                     formed[rc] = v * d[rc[1]]
                 end
@@ -1404,6 +1500,7 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
             end
         end
         if !blockwise && (!chord || fresh)
+            chord && chord_node !== nothing && keep_chords!(chord_node, ones(Int, length(z)), trues(1), A)
             for (rc, v) in A
                 A[rc] = v * d[rc[1]]
             end
@@ -1414,9 +1511,23 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
             held = BitVector([(z[i] <= l[i] && g[i] <= 0) || (z[i] >= h[i] && g[i] >= 0) for i in eachindex(z)])
             b = copy(g)
             b[held] .= 0.0
-            σ = m.per_block ? Float64[1 / δ[grp[i]] for i in eachindex(z)] : 1 / δ[1]
+            # D313: under step_limit a group with a finite box takes its σ
+            # from the limit, not from δ.
+            if limited
+                _limit_sigma!(limit, share, width, grp, g, held)
+                if m.per_block
+                    for (i, q) in enumerate(grp)
+                        shifts[i] = limit[q] > 0 ? limit[q] : 1 / δ[q]
+                    end
+                    σ = shifts
+                else
+                    σ = limit[1] > 0 ? limit[1] : 1 / δ[1]
+                end
+            else
+                σ = m.per_block ? Float64[1 / δ[q] for q in grp] : 1 / δ[1]
+            end
             mask = blockwise ? on : nothing
-            s = m.gmres === nothing ? _linsolve(A, σ, held, b, B, m.pivot; on = mask) : _gmres(A, σ, held, b, m.gmres, m.gmres.rtol)
+            s = m.gmres === nothing ? _linsolve(A, σ, held, b, B, m.pivot; limit, on = mask) : _gmres(A, σ, held, b, m.gmres, m.gmres.rtol)
             s === nothing && return z, false, k
             # A step that is not finite (a NaN or infinite Jacobian entry)
             # fails the attempt (§15.7).
@@ -1424,6 +1535,7 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
             # A held component takes s_i = 0 exactly (D225): the pivoted,
             # row-scaled LU leaves a roundoff step on its identity row.
             s[held] .= 0.0
+            limited && _limit_step!(s, share, width, grp, g, d, held, limit, along, long)
             znew = Float64[trial(z, i, ω * s[i]) for i in eachindex(z)]
             gnew = G(znew)
             if blockwise
@@ -1434,6 +1546,7 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
             rnew = _R(znew, gnew, l, h)
             nnew = _ninf(rnew)
             isfinite(nnew) || return z, false, k
+            limited && _limit_turn!(share, grp, z, znew, gnew, d, along)
             # Each group's step grows with its own residual (D172).
             go, gn = gmax(r), gmax(rnew)
             for k in 1:ng
@@ -1979,7 +2092,13 @@ function _run_solve(ops, info::AlgebraicInfo, u, p, t, m::SolveMethod, warm, ini
     l, h, d = box(p)
     actions = String[]
     last = Vector{Float64}[]
-    z, ok, it = solve_attempt(ops, info, u, warm, p, t, m, l, h, 1.0, d; cells = cells, last = last, evals = evals)
+    chord_node = m.chord === :subcycle ? String(id) : nothing
+    z, ok, it = solve_attempt(ops, info, u, warm, p, t, m, l, h, 1.0, d; cells = cells, last = last, evals = evals, chord_node)
+    if !ok && chord_node !== nothing && (k = _current_chords()) !== nothing && any(!isnothing, get(k.at, chord_node, ()))
+        # D310: an attempt that failed on a kept Jacobian is taken once more
+        # with its own, before any recover step.
+        z, ok, it = solve_attempt(ops, info, u, warm, p, t, m, l, h, 1.0, d; cells = cells, last = last, evals = evals, chord_node, start_held = false)
+    end
     # The parameters of the recovery's attempts: `p` until a `scale_param`
     # action changes one, in a vector of its own.
     pp = p
@@ -2748,6 +2867,19 @@ function relax_cells(op, info::AlgebraicInfo, sets::Vector{String})
     )
 end
 
+# A workspace for the cell program `cp` of the document `d`: one of `pool`, or
+# a new one when all are in use.
+function _relax_workspace(rc::RelaxCells, pool::Vector{RelaxWorkspace}, cp, d::PlanDocument)
+    pooled = lock(rc.lock) do
+        isempty(pool) ? nothing : pop!(pool)
+    end
+    pooled === nothing || return pooled
+    return RelaxWorkspace(
+        EarthSciAST.rhs_workspace(cp), zeros(d.nslots), zeros(d.nslots), zeros(length(d.pidx)),
+        zeros(EarthSciAST.tile_layout(d.prog).n_aux), similar(rc.cells)
+    )
+end
+
 # The cell program `cp` of the document `d` at the model state `x` on the
 # cells `act` (sorted positions into `rc.cells`), with forcing set `fs`
 # (`nothing`: the document's own); `f` of its program-layout output. Only the
@@ -2757,15 +2889,9 @@ end
 function _relax_cells_eval(f, rc::RelaxCells, pool::Vector{RelaxWorkspace}, cp, d::PlanDocument, reads::CellReads, x, p, t, fs, act)
     _check_f64(x, p)
     profiled = _profile_document_start()
-    w = lock(rc.lock) do
-        isempty(pool) ? nothing : pop!(pool)
-    end
-    if w === nothing
-        w = RelaxWorkspace(
-            EarthSciAST.rhs_workspace(cp), zeros(d.nslots), zeros(d.nslots), zeros(length(d.pidx)),
-            zeros(EarthSciAST.tile_layout(d.prog).n_aux), similar(rc.cells)
-        )
-    end
+    # Assigned once: a closure below captures it, and a second assignment would
+    # box it and leave every buffer read from it untyped.
+    w = _relax_workspace(rc, pool, cp, d)
     try
         U, P = w.U, w.P
         fill_cell_reads!(U, x, reads, rc.cells, act)

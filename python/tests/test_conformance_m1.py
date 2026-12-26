@@ -7,7 +7,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from earthsci_integrator import ConfigError, RunError
+from earthsci_integrator import ConfigError, RunError, parse_schedule
 from earthsci_integrator.conformance import runner
 from earthsci_integrator.conformance.cases import (
     Suite,
@@ -16,6 +16,7 @@ from earthsci_integrator.conformance.cases import (
     skipped_construct,
 )
 from earthsci_integrator.conformance.checks import NOT_MADE, check_case, with_step
+from earthsci_integrator.schedule import SubcycleNode
 
 SUITE = Suite("m1", Path(__file__).resolve().parents[2])
 CASES = {case.id: case for case in load_cases(SUITE.cases)}
@@ -27,6 +28,16 @@ RUNS = [case for case, construct in EXPECTED.items() if construct is None]
 def in_repository(monkeypatch):
     """The command line finds the suite from the working directory."""
     monkeypatch.chdir(SUITE.repository)
+
+
+@pytest.fixture
+def without_subcycles(monkeypatch):
+    """A runtime that refuses the subcycle node, and the list that says so."""
+    refusal = (SubcycleNode, "the subcycle node", lambda node, _: True)
+    monkeypatch.setattr(parse_schedule, "_NOT_SUPPORTED", (refusal, *parse_schedule._NOT_SUPPORTED))
+    expected = {**EXPECTED, "advection_reaction.subcycle.fixed": "the subcycle node"}
+    monkeypatch.setattr(runner, "load_expected", lambda *_: expected)
+    return expected
 
 
 def test_every_case_is_listed():
@@ -83,6 +94,28 @@ def test_order_check_can_fail(tmp_path):
     assert 1.7 < outcome.measured < 2.3
 
 
+def test_replay_check_can_fail(tmp_path):
+    case = CASES["advection_reaction.subcycle.fixed"]
+    case = replace(case, checks=({"check": "replay"},))
+    runner.run_case(case, tmp_path)
+
+    def outcome():
+        (made,) = check_case(case, tmp_path, "")
+        return made.passed, made.message
+
+    assert outcome()[0]
+    result, tape = (tmp_path / f"{case.id}{end}" for end in (".json", ".tape.jsonl"))
+    states, records = result.read_text(), tape.read_text()
+    raw = json.loads(states)
+    raw["u"][-1][0] = np.nextafter(raw["u"][-1][0], np.inf)  # one bit is enough
+    result.write_text(json.dumps(raw))
+    assert outcome() == (False, "the files are not those of this run")
+    result.write_text(states)
+    tape.write_text(records.replace('"path": "0"', '"path": "7"', 1))
+    passed, message = outcome()
+    assert not passed and "'7'" in message
+
+
 def test_steps_of_an_order_check():
     config = CASES["advection_reaction.subcycle.fixed"].run_config
     leaves = with_step(config, "leaf", 0.25)["schedule"]["sequence"]
@@ -92,8 +125,8 @@ def test_steps_of_an_order_check():
     assert macro["schedule"] == config["schedule"]
 
 
-def test_command_line(in_repository, tmp_path, capsys):
-    runs, skipped = "forced_decay.Heun.fixed", "robertson.Rodas4.adaptive"
+def test_command_line(in_repository, without_subcycles, tmp_path, capsys):
+    runs, skipped = "forced_decay.Heun.fixed", "advection_reaction.subcycle.fixed"
     arguments = ["--suite", "m1", "--out", str(tmp_path / "out"), "--only", runs, skipped]
 
     assert runner.main(["check", *arguments]) == 1
@@ -103,11 +136,11 @@ def test_command_line(in_repository, tmp_path, capsys):
     output = capsys.readouterr().out
     assert f"RAN      {runs}" in output
     assert f"SKIPPED  {skipped}: " in output
-    assert "alg 'Rodas4'" in output
+    assert "the subcycle node" in output
     assert "1 ran, 1 skipped, 0 failed" in output
 
     assert runner.main(["check", *arguments]) == 0
-    assert f"skipped for {EXPECTED[skipped]}" in capsys.readouterr().out
+    assert "skipped for the subcycle node" in capsys.readouterr().out
 
     # A file that breaks the schema, and one for a case that is not run.
     result = tmp_path / "out" / f"{runs}.json"
@@ -132,12 +165,16 @@ def test_a_failed_case_leaves_no_files(in_repository, tmp_path, monkeypatch, cap
     assert list(tmp_path.iterdir()) == []
 
 
-def test_a_list_that_is_out_of_date():
-    runs, skipped = CASES["forced_decay.Heun.fixed"], CASES["robertson.Rodas4.adaptive"]
-    assert runner.expectation_error(runs, EXPECTED) is None
+def test_a_list_that_is_out_of_date(without_subcycles):
+    runs, skipped = (
+        CASES[name] for name in ("forced_decay.Heun.fixed", "advection_reaction.subcycle.fixed")
+    )
+    assert runner.expectation_error(runs, without_subcycles) is None
     assert "not in the list" in runner.expectation_error(runs, {})
     assert "runs, but" in runner.expectation_error(runs, {runs.id: "the solve node"})
-    assert "is skipped for alg 'Rodas4'" in runner.expectation_error(skipped, {skipped.id: None})
+    assert "is skipped for the subcycle node" in runner.expectation_error(
+        skipped, {skipped.id: None}
+    )
 
 
 def test_unknown_case_and_no_checkout(in_repository, tmp_path, monkeypatch):

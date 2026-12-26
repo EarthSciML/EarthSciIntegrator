@@ -84,7 +84,7 @@ CASES = {
 
 EULER = {"alg": "ForwardEuler", "dt": "step"}
 LEAF = {"leaf": "a", **EULER}
-DENSE_LU = LinsolveSpec(kind="dense_lu")
+DENSE_LU = LinsolveSpec(kind="dense_lu", automatic=True)
 NEWTON = {"newton": {}}
 
 
@@ -419,6 +419,9 @@ def test_nonlinear_methods():
         iteration=Newton(inexact=True, chord=True, shift=0.5), linsolve=LinsolveSpec(kind="gmres")
     )
     assert method_of({"ptc": {}}).method.iteration == PseudoTransient(dt0=1e-3, growth=2.0)
+    assert method_of({"ptc": {"step_limit": 0.0625}}).method.iteration == PseudoTransient(
+        step_limit=0.0625
+    )
     ptc = {"ptc": {"dt0": 1e-6, "growth": "uncapped", "dt_min": 1e-9}, "step_scope": "block"}
     assert method_of(ptc).method == NonlinearMethod(
         iteration=PseudoTransient(dt0=1e-6, growth="uncapped", dt_min=1e-9),
@@ -662,6 +665,20 @@ def parse(schedule, **settings):
     return parse_run_config(config_of(schedule, **settings), problem())
 
 
+def test_adjoint_output_requires_forcing_and_is_unsupported():
+    adjoint = {
+        "functional": {"mean": "c", "over": "time"},
+        "wrt": ["u0"],
+        "output": {"path": "gradients"},
+    }
+    with pytest.raises(ConfigError, match=r"run_config_invalid.*forcing:"):
+        build_run(problem(), config_of(ONE, adjoint=adjoint))
+
+    adjoint["wrt"].append("forcing:*")
+    with pytest.raises(UnsupportedError, match="adjoint output"):
+        build_run(problem(), config_of(ONE, adjoint=adjoint))
+
+
 def test_the_settings_of_a_run_configuration():
     config = parse(
         {"sequence": [ONE, {"map": "m"}]},
@@ -711,7 +728,7 @@ def test_both_backends_mean_the_same():
 
 
 def test_the_linear_solver_follows_the_storage():
-    blocks = LinsolveSpec(kind="block_lu", pivot=True, refine=0)
+    blocks = LinsolveSpec(kind="block_lu", pivot=True, refine=0, automatic=True)
     for operators, expected in (
         ("blocks", blocks),
         ("a", DENSE_LU),
@@ -720,6 +737,20 @@ def test_the_linear_solver_follows_the_storage():
         node = parse({"leaf": operators, "alg": "Rodas4"}).schedule
         assert node.linsolve == expected
         assert node.control.dt_scope == "global"
+
+
+def test_auto_lu_for_different_cell_counts():
+    model = problem()
+    other = model.operators["a"]
+    other.layout = BlockDiagonalLayout(other.writes, 1, 1)
+    raw = {"leaf": ["blocks", "a"], "alg": "Rodas4"}
+    node = parse_run_config(config_of(raw), model).schedule
+    assert node.linsolve == DENSE_LU
+    build_node(node, context_of(model, node))
+
+    explicit = parse_run_config(config_of({**raw, "linsolve": "block_lu"}), model).schedule
+    with pytest.raises(ConfigError, match="block_lu"):
+        build_node(explicit, context_of(model, explicit))
 
 
 def test_shards_come_from_the_leaf_its_id_or_its_operators():
@@ -860,18 +891,31 @@ STREAMED = Output(
     sinks=(OutputSink(path="p", group="", times=(1.0,), axes={}, variables={}),),
 )
 
+ROSENBROCK = {"leaf": "a", "alg": "Rodas4", "dt": 1}
+
 NOT_IMPLEMENTED = [
     ("the coupled node", CoupledNode(id="n", operators=("a",), alg="Rodas4")),
-    ("the subcycle node", SubcycleNode(id="n", child=parse_node(LEAF), n=2)),
+    ("a subcycle with limits", parse_node({"subcycle": LEAF, "limits": [{"max": 1}]})),
+    ("a subcycle with tolerance", parse_node({"subcycle": LEAF, "tolerance": {}})),
+    ("a subcycle with group", replace(parse_node({"subcycle": LEAF, "n": 2}), group=("i",))),
     ("the every node", EveryNode(id="n", child=parse_node(LEAF), period=1.0)),
     ("the solve node", method_of(NEWTON)),
-    ("the split_explicit node", parse_node({"split_explicit": SPLIT})),
-    ("alg 'Rodas4'", parse_node({"leaf": "a", "alg": "Rodas4"})),
-    ("alg 'BackwardEuler'", parse_node({"leaf": "a", "alg": "BackwardEuler", "dt": 1})),
-    ("a leaf that chooses its own steps", parse_node({"leaf": "a", "alg": "Tsit5"})),
+    ("jacobian 'fd'", parse_node({**ROSENBROCK, "jacobian": "fd"})),
+    ("linsolve 'banded'", parse_node({**ROSENBROCK, "linsolve": "banded"})),
+    (
+        "dt_scope 'cell' of a leaf that chooses its own steps",
+        parse_node({"leaf": "a", "alg": "Tsit5", "control": {"dt_scope": "cell"}}),
+    ),
     ("the leaf option frozen", parse_node({**LEAF, "frozen": ["b"]})),
     ("the leaf option freeze", parse_node({**LEAF, "freeze": ["o"]})),
-    ("the leaf option domain", parse_node({**LEAF, "domain": {"nonnegative": "all"}})),
+    (
+        "domain.check_stages of a method that is not a Rosenbrock method",
+        parse_node({**LEAF, "domain": {"nonnegative": "all", "check_stages": True}}),
+    ),
+    (
+        "clipping to the domain at a fixed step",
+        parse_node({**LEAF, "domain": {"nonnegative": "all", "on_violation": "clip"}}),
+    ),
 ]
 
 
@@ -934,20 +978,13 @@ def test_the_table_agrees_with_run_on_the_settings(construct, settings):
     assert (error.value.construct, error.value.node) == (construct, None)
     with pytest.raises(UnsupportedError) as error:
         run(replace(spec, config=config))
-    # Without a macro step known beforehand, `run` names the first leaf it cannot time.
-    first = "a leaf whose interval depends on the state" if "step" in settings else construct
-    assert error.value.construct == first
+    assert (error.value.construct, error.value.node) == (construct, None)
     # A node comes before the settings, and the first node before the second.
-    schedule = {"sequence": [LEAF, {"id": "n", "leaf": "a", "alg": "Rodas4"}, SOLVE]}
-    with pytest.raises(UnsupportedError, match=r"alg 'Rodas4'.*'n'"):
+    schedule = {
+        "sequence": [LEAF, {"id": "n", "leaf": "a", "alg": "TRBDF2", "jacobian": "fd"}, SOLVE]
+    }
+    with pytest.raises(UnsupportedError, match=r"jacobian 'fd'.*'n'"):
         require_supported(replace(config, schedule=parse_node(schedule)))
-
-
-def explicit_and_fixed(raw):
-    """Whether a conformance case takes fixed steps with explicit methods and no substeps."""
-    if "sequence" in raw or "strang" in raw:
-        return all(explicit_and_fixed(child) for child in raw.get("sequence", raw.get("strang")))
-    return "map" in raw or ("leaf" in raw and "dt" in raw and "jacobian" not in raw)
 
 
 @pytest.mark.parametrize("name", CASES)
@@ -958,29 +995,11 @@ def test_the_conformance_cases_of_hand_written_problems(name):
         schedule=parse_node(raw["schedule"]),
         step=MacroStep(dt=float(raw["step"]["dt"])),
     )
-    if explicit_and_fixed(raw["schedule"]):
-        require_supported(config)
-        return
-    first = next(
-        node
-        for node in walk(config.schedule)
-        if isinstance(node, SubcycleNode)
-        or (isinstance(node, LeafNode) and (node.is_adaptive or node.linsolve))
-    )
-    with pytest.raises(UnsupportedError) as error:
-        require_supported(config)
-    assert error.value.node == first.id
-    if isinstance(first, SubcycleNode):
-        assert error.value.construct == "the subcycle node"
-    elif first.linsolve is not None:
-        assert error.value.construct == f"alg {first.alg!r}"
-    else:
-        assert error.value.construct == "a leaf that chooses its own steps"
+    require_supported(config)
 
 
-def test_the_fixed_step_explicit_cases_are_all_here():
-    supported = [
-        name for name, case in CASES.items() if explicit_and_fixed(case["run_config"]["schedule"])
-    ]
-    # Nine methods on the decay problem and its gradient, four on the oscillator, one map.
-    assert len(supported) == 15
+def test_the_supported_cases_are_all_here():
+    # On the decay problem 22 methods and five gradients, on the oscillator five nonstiff and
+    # five stiff runs, five of Robertson's problem, three of the photostationary cells, four
+    # split runs of advection and reaction, one with substeps, and one map.
+    assert len(CASES) == 51

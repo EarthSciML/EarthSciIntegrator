@@ -32,7 +32,6 @@ from earthsci_integrator.schedule import (
     StrangNode,
     SubcycleNode,
 )
-from earthsci_integrator.tableau import tableau
 from exact_operators import cell_problem, small_problem
 from hand_built import leaf
 from plain_run import plain_steps, plain_walk, spec_of
@@ -174,8 +173,6 @@ def test_nested_leaves_take_the_steps_of_a_plain_walk():
     assert [steps.node for steps in clock.leaves] == list(context.table_numbers)
     for node, _, _ in plain_walk(NESTED, 0.0, 1.0):
         steps = by_name[node.id]
-        c = np.array(tableau(node.alg).c)
-        np.testing.assert_allclose(steps.stage_t, steps.t[:, None] + steps.h[:, None] * c)
         assert steps.computed.all()
 
 
@@ -222,12 +219,25 @@ def test_a_step_that_does_not_advance_is_refused():
         clock_of(spec_of(small_problem(), root_leaf(1e-20), (1.0, 2.0), 1.0))
 
 
-def test_a_run_without_a_fixed_macro_step_is_refused():
+def test_a_macro_step_with_limits_is_refused():
     limited = MacroStep(limits=(MaximumLimit(0.1),))
-    for step, construct in ((limited, "limits"), (MacroStep(), "without dt")):
-        spec = spec_of(small_problem(), root_leaf(None, alg="BS3"), (0.0, 1.0), None, step=step)
-        with pytest.raises(UnsupportedError, match=construct):
-            clock_of(spec)
+    spec = spec_of(small_problem(), root_leaf(None, alg="BS3"), (0.0, 1.0), None, step=limited)
+    with pytest.raises(UnsupportedError, match="limits"):
+        clock_of(spec)
+
+
+def test_a_leaf_that_chooses_every_step_has_one_macro_step():
+    alone = {"outputs": [0.3, 2.0], "step": MacroStep()}
+    clock, context = clock_of(
+        spec_of(small_problem(), root_leaf(None, alg="BS3"), (0.0, 2.0), None, **alone)
+    )
+    np.testing.assert_array_equal(clock.macro.bounds, [0.0, 2.0])
+    assert clock.macro.reasons == ("tstop",)
+    inputs = segment_inputs(clock, context, 0, 1, capacity=1)
+    np.testing.assert_array_equal(inputs.stops, [0.3, 2.0, 2.0])
+    np.testing.assert_array_equal(inputs.stop_sample, [0, -1, -1])
+    with pytest.raises(ConfigError, match="single node"):
+        clock_of(spec_of(small_problem(), root_leaf(0.25), (0.0, 2.0), None, **alone))
 
 
 # Firing
@@ -291,7 +301,7 @@ def check_segment(clock, inputs, first, count):
     np.testing.assert_array_equal(inputs.macro_t0[:count], bounds[first : first + count])
     np.testing.assert_array_equal(inputs.macro_t1[:count], bounds[first + 1 : first + count + 1])
     np.testing.assert_array_equal(inputs.fires[:count], clock.fires[first : first + count])
-    for leaf_steps, table in zip(clock.leaves, inputs.tables, strict=True):
+    for leaf_steps, table in zip((*clock.leaves, *clock.subcycles), inputs.tables, strict=True):
         mine = (leaf_steps.macro >= first) & (leaf_steps.macro < first + count)
         calls, rows = int(mine.sum()), int(leaf_steps.steps[mine].sum())
         np.testing.assert_array_equal(table.steps[:calls], leaf_steps.steps[mine])
@@ -299,10 +309,9 @@ def check_segment(clock, inputs, first, count):
         in_segment = np.repeat(mine, leaf_steps.steps)
         np.testing.assert_array_equal(table.t[:rows], leaf_steps.t[in_segment])
         np.testing.assert_array_equal(table.h[:rows], leaf_steps.h[in_segment])
-        np.testing.assert_array_equal(table.stage_t[:rows], leaf_steps.stage_t[in_segment])
         # Both cursors, after the last invocation too, point at an entry of the table.
         assert calls < table.steps.size
-        assert rows < table.t.size == table.h.size == table.sample.size == len(table.stage_t)
+        assert rows < table.t.size == table.h.size == table.sample.size
 
 
 def test_samples_are_numbered_from_the_start_of_the_segment():
@@ -323,6 +332,9 @@ def test_the_stops_of_a_segment():
     )
     inputs = segment_inputs(clock, context, 0, 1, capacity=1)
     np.testing.assert_array_equal(inputs.stops[: inputs.stop_count], [0.3, 0.6, 1.0])
+    # The state at 1.0 is that of a finished macro step, which needs no sample.
+    np.testing.assert_array_equal(inputs.stop_sample[:3], [0, 1, -1])
+    assert (np.asarray(inputs.stops[inputs.stop_count :]) >= 1.0).all()
     assert segment_inputs(clock, context, 1, 1, capacity=1).stop_count == 0
     assert inputs.initial_floor > 0  # the smallest number, which a program may flush
 
