@@ -22,7 +22,7 @@ One spec, implemented natively in Julia ([`../julia/EarthSciIntegrator.jl`](../j
 | [`schemas/plan.schema.json`](schemas/plan.schema.json) | JSON Schema (2020-12) for `plan.json` | 0.1.0, M2 |
 | [`schemas/tableau.schema.json`](schemas/tableau.schema.json), [`schemas/cases.schema.json`](schemas/cases.schema.json), [`schemas/result.schema.json`](schemas/result.schema.json), [`schemas/planner-errors.schema.json`](schemas/planner-errors.schema.json) | Coefficient tables, conformance cases, result files, and the refusal-code list | 0.1.0 |
 
-Chapters still to come: linear and nonlinear solvers beyond what methods.md states (M1 batched block LU; Krylov and `solve` nodes at M4b), events and callbacks (with the M1 implementations), and partitioning across ranks (M5; shared memory is [`partitioning.md`](partitioning.md)).
+Chapters still to come: linear and nonlinear solvers beyond what methods.md states (batched block LU and leaf GMRES in §4, `solve` nodes in §15), events and callbacks (with the M1 implementations), and partitioning across ranks (M5; shared memory is [`partitioning.md`](partitioning.md)).
 
 ## Upstream versions
 
