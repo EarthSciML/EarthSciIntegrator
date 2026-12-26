@@ -1569,19 +1569,21 @@ function _group_tolerance!(run, ctx, node::GroupedSubcycleNode, γ, u, ta, tb, p
             preset = loc === nothing ? Dict{String, LocatedPreset}() : locate_presets(loc, regime)
             # D315: an invocation that starts on a threshold takes the regimes
             # the solution enters, those after a short run.
-            bs = a + start_run_size(a, h)
-            if first_trial && loc !== nothing && bs < a + h && locate_on_threshold(loc, masks, regime)
-                ctx_s = scratch_ctx()
-                ys = with_trial_holds(() -> _rest(run, ctx_s, node, child, history, at(y), a, bs), node.hold, preset)
-                ys, _ = _lead(run, ctx_s, node, child, ys, bs)
-                entered = locate_eval(loc, ys, _params(run, ctx.mode), bs)
-                discard_trial!()
-                if any(locate_changed(loc, masks, regime, entered))
-                    regime, preset = entered, locate_presets(loc, entered)
-                    # The Jacobians of the run are those of the regimes left,
-                    # and so are the solves' kept ones (D310).
-                    clear_chords!(kept)
-                    node.reuse_jacobian === :off || task_local_storage(:esi_jac_reuse, TrialJacobians(a, W, node.reuse_jacobian === :trial))
+            if first_trial && loc !== nothing
+                bs = a + start_run_size(a, h)
+                if bs < a + h && locate_on_threshold(loc, masks, regime)
+                    ctx_s = scratch_ctx()
+                    ys = with_trial_holds(() -> _rest(run, ctx_s, node, child, history, at(y), a, bs), node.hold, preset)
+                    ys, _ = _lead(run, ctx_s, node, child, ys, bs)
+                    entered = locate_eval(loc, ys, _params(run, ctx.mode), bs)
+                    discard_trial!()
+                    if any(locate_changed(loc, masks, regime, entered))
+                        regime, preset = entered, locate_presets(loc, entered)
+                        # The Jacobians of the run are those of the regimes left,
+                        # and so are the solves' kept ones (spec/methods.md §18.3).
+                        clear_chords!(kept)
+                        node.reuse_jacobian === :off || task_local_storage(:esi_jac_reuse, TrialJacobians(a, W, node.reuse_jacobian === :trial))
+                    end
                 end
             end
             rejected_end = nothing
