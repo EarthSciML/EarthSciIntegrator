@@ -166,6 +166,58 @@ end
     profile_write_json(file, r)
     @test JSON.parsefile(file)["solves"][1]["iterations"] == 9
 
+    # A group's solve that converges per block evaluates its documents at the
+    # cells of the blocks that need them (D256): the Jacobian where it is
+    # refreshed, the residual where the unknowns moved. The bits are
+    # the ungrouped solve's, which evaluates the whole domain.
+    @testset "section_blocks grouped by cell: $case" for case in ("newton_block", "ptc_block", "chord")
+        chord = case == "chord"
+        fixture = chord ? "newton_block" : case
+        dir, out = mktempdir(), mktempdir()
+        rc = JSON.parsefile(joinpath(PFIX, "section_blocks", "$fixture.run.json"))
+        cp(joinpath(PFIX, "section_blocks", "model.esm"), joinpath(dir, "model.esm"))
+        if chord
+            rc["schedule"]["method"]["newton"]["chord"] = true
+            write(joinpath(dir, "whole.run.json"), JSON.json(rc))
+            whole, _ = _profiled_case(dir, "whole")
+        else
+            whole, _ = _profiled_case("section_blocks", case)
+        end
+        rc["schedule"] = Dict("subcycle" => rc["schedule"], "group" => ["cell"], "limits" => [Dict("max" => 1)])
+        write(joinpath(dir, "run.json"), JSON.json(rc))
+        PR.write_plan(PR.plan(joinpath(dir, "run.json")), out)
+        run, _ = PR.build_plan_run(out)
+        _run_profiled!(run)
+        r = profile_report()
+        PR.require_run_success(run)
+        @test reinterpret(UInt64, run.u) == reinterpret(UInt64, whole.u)
+        solve = only(r["solves"])
+        served(kind) = only(d for d in r["documents"] if d["at"] == "cells" && occursin(kind, d["document"]))
+        jac, res = served("jacobian"), served("residual")
+        @test jac["evaluations"] == solve["jacobians"]
+        if chord
+            # Some active sections reuse their Jacobian while others refresh it.
+            @test (jac["evaluations"], jac["served"], solve["blocks_iterated"]) == (13, 23, 91)
+
+            # Each substep starts from the initial state. Keeping the selectively
+            # refreshed rows leaves just 9 evaluations over 13 blocks on step 2.
+            rc["schedule"]["subcycle"]["method"]["newton"]["chord"] = "subcycle"
+            rc["schedule"]["limits"] = [Dict("max" => 0.5)]
+            write(joinpath(dir, "kept.run.json"), JSON.json(rc))
+            kept, report = _profiled_case(dir, "kept")
+            @test all(abs.(kept.u .- whole.u) .< 1.0e-10)
+            cached = only(report["solves"])
+            rows = only(d for d in report["documents"] if d["document"] == jac["document"] && d["at"] == "cells")
+            @test cached["invocations"] == 4
+            @test cached["jacobians"] == rows["evaluations"] == jac["evaluations"] + 9
+            @test rows["served"] == jac["served"] + 13
+        else
+            @test jac["served"] == solve["blocks_iterated"]
+        end
+        @test solve["blocks_iterated"] < 4 * solve["iterations"]
+        @test res["evaluations"] < res["served"] < 4 * res["evaluations"]
+    end
+
     # Step doubling of grouped trials, with a Newton solve and a leaf.
     run, r = _profiled_case("toy_subcycle_groups", "tolerance")
     _agrees_with_tape(run, r; trials = "root/groups")

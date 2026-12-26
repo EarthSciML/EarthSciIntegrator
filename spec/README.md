@@ -36,7 +36,7 @@ The implementations use these sibling releases. Conformance tier 0 pins the Eart
 ## Conventions
 
 - **MUST**, **MUST NOT** and **MAY** are normative. Paragraphs marked *informative*, *assumption* or *open question* are not.
-- Decisions are cited as D*n* ([`../docs/decisions.md`](../docs/decisions.md)), architecture sections as "architecture §*n*", and upstream asks as U*n* ([`../docs/rfcs/`](../docs/rfcs/)).
+- Decisions made before the decision log was frozen are cited as D*n* ([`../docs/decisions.md`](../docs/decisions.md)); newer ones are stated, with their reasons, in the section they govern and have no number. Architecture sections are cited as "architecture §*n*", and upstream asks as U*n* ([`../docs/rfcs/`](../docs/rfcs/)).
 - A chapter's statements about the model refer to the flattened model EarthSciAST produces.
 
 ## Versioning
