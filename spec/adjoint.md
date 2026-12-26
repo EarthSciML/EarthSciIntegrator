@@ -278,8 +278,9 @@ with $\bar p$ and $\bar F$ as in the generic form: $f_p(u_n)^\top\mu_1 + f_p(U_2
 
 *Informative.* U08 writes the step in the untransformed Hairer–Wanner form, where the second-order vectors are $w_i = h(\gamma k_i + s_i)$. The primitive is the same contraction; only the vectors differ with the form.
 
-**W-methods and inexact $W$.** The derivation above assumes the $J$ in $\hat W$ is $J(u_n)$, evaluated exactly. Two cases differ:
-- **Low-precision storage** (architecture §8). $W$ or its factors are stored in f16, bf16 or f32 and solved with iterative refinement to a tolerance. The adjoint solves $\hat W^\top$ with the same stored factors and the same refinement. The gradient is then consistent to the refinement tolerance, not to roundoff (§7.1).
+**W-methods and inexact $W$.** The derivation above assumes the $J$ in $\hat W$ is $J(u_n)$, evaluated exactly, and exact solves. Three cases differ:
+- **Low-precision storage** (architecture §8). $W$ or its factors are stored in f16, bf16 or f32, and each solve makes a fixed number of iterative-refinement sweeps (spec/methods.md §4.5). The adjoint differentiates the exact linear system $\hat W k = r$, not the sweeps. It solves $\hat W^\top$ with the same stored factors and the same number of sweeps, which apart from rounding is the transpose of the forward solve. The gradient is then consistent to the error the sweeps leave, not to roundoff (§7.1).
+- **An iterative solve** (`gmres`, spec/methods.md §4.5). The adjoint differentiates the exact linear system here too: Krylov iterations, restarts and the choice of a fallback are not differentiated and not recorded on the tape. It solves $\hat W^\top \mu = \bar k$ by the same GMRES on the transposed rows with the transposed preconditioner $P^{-\top}$, applied on the right, and with the leaf's `rtol`, `restart`, `maxiter` and `fallback`. The gradient is consistent to `rtol` (§7.1). A transposed solve that misses its tolerance ends the reverse pass with an error naming the leaf and the step, since the accepted step cannot be rejected any more.
 - **A lagged Jacobian** $J(u_m)$, $m < n$, reused across steps. The second-order term belongs to step $m$'s adjoint, and the tape must record where each $J$ was formed. v1 does not lag Jacobians in Rosenbrock leaves, so this is reserved.
 
 Classical Rosenbrock methods (Rodas) lose order with an inexact $J$. The planner refuses a low-precision $W$ with them unless overridden (architecture §8).
@@ -324,9 +325,9 @@ then
 
 For an explicit first stage ($a_{11} = 0$), $W_1 = I$ and the solve is a copy. The stiffly accurate update $u_{n+1} = Z_s$ is the same function of $(u_n, p, F)$ as $u_n + h\sum_i a_{si}K_i$ when stages are exact, so the same adjoint applies with $b_i = a_{si}$.
 
-**Which $W^\top$.** The system matrix is $I - h\gamma J(Z_i)^\top$ at the *converged* stage. It differs from the forward Newton matrix whenever that matrix's $J$ was formed elsewhere (at $u_n$, or reused). The adjoint MUST solve the exact system, to a tolerance at least as tight as the forward Newton tolerance. Two routes are allowed:
-- **Refactor.** Form $J(Z_i)$ from bands and factor $W_i$. This is the default for `block_lu`, `sparse_block_lu` and `banded`, where a factorization is cheap per cell or per column.
-- **Iterate.** Use the forward factorization as a preconditioner for a Krylov solve or iterative refinement on $W_i^\top$, with `vjp_u` supplying $J(Z_i)^\top v$. This is the default for `krylov` leaves.
+**Which $W^\top$.** The system matrix is $I - h\gamma J(Z_i)^\top$ at the *converged* stage. It differs from the forward Newton matrix whenever that matrix's $J$ was formed elsewhere (at $u_n$, or reused). The adjoint MUST solve the exact system, at least as tightly as forward Newton. For `gmres` and `factors: f32`, this means a relative 2-norm residual limit of $\kappa = 1/100$ (spec/methods.md §5.2 step 5) on the transposed system. We use Newton's convergence threshold because its weighted correction test does not apply to a cotangent. Two routes are allowed:
+- **Refactor.** Form $J(Z_i)$ from bands and factor $W_i$. This is the default for `block_lu`, `sparse_block_lu` and `banded`, where a factorization is cheap per cell or per column. With `factors: f32` the converged stage's $W_i$ is factored in f32 and refined as the forward matrix is (spec/methods.md §4.5); such a leaf SHOULD have `refine` 1 or more in a run with an adjoint, since unrefined solves can miss the limit. After exactly the configured sweeps (including zero), check $\lVert R_i - W_i^\top \omega_i\rVert_2 \le \kappa \lVert R_i\rVert_2$ in f64. A failed check ends the reverse pass with an error naming the leaf and step, without extra sweeps.
+- **Iterate.** Use the forward factorization as a preconditioner for a Krylov solve or iterative refinement on $W_i^\top$, with `vjp_u` supplying $J(Z_i)^\top v$. This is the default for `krylov` leaves. For `gmres` the options are the forward solve's (§4.2 above, spec/methods.md §4.5), with $\eta = \min(\mathrm{rtol}, \kappa)$ for the transposed solve and its fallback. The preconditioner changes the iterations and not the solution, so a runtime MAY factor it from $W_i$ instead, which it has assembled.
 
 These defaults are decided (D42). Under refactoring each transposed solve is computed as $\omega_i = M_i^{-\top}(R_i \cdot \sigma)$, with $R_i$ the right-hand side above, $\sigma = 1/(h\gamma)$ and $M_i = \sigma I - J(Z_i, t_n + c_i h)$ factored at the converged stage as spec/methods.md §5.3 factors the forward $M$; the forward Newton solve is scaled the same way (spec/methods.md §5.2). §4.4 and §4.5 solve $W^\top \omega = \lambda_{n+1}$ likewise, as $M^{-\top}(\lambda_{n+1} \cdot \sigma)$ with $M = \sigma I - J_{(I)}(u_{n+1}, t_n + h)$ and $\gamma$ = 1 or θ.
 
@@ -587,8 +588,11 @@ Then
 ```
 
 with the mismatch scaled by the magnitude of the terms rather than of the sums, since with a random $\lambda$ either side can nearly cancel: by $\max\big(\sum_i |\lambda_{n+1,i}\,\delta u_{n+1,i}|,\ \sum_i |\lambda_{n,i}\,\delta u_i| + \sum_k |\bar p_k\,\delta p_k| + \sum_m |\bar F_m\,\delta F_m|\big)$:
-- **≤ 1e-12** for explicit and Rosenbrock steps, and for SDIRK, θ and IMEX steps whose transposed solves are direct;
-- **≤ the transposed-solve or refinement tolerance** where those solves iterate (Krylov, low-precision factors with refinement).
+- **≤ 1e-12** for steps without a linear solve and steps with direct f64 solves;
+- **≤ 100 times `rtol`**, and never below 1e-12, where the leaf's solves are `gmres`'s. `rtol` bounds a residual, while the error of the solution, which is what enters here, can be larger by the matrix's condition number, so the bound is meant for well-conditioned test problems;
+- **≤ 1e-12** with `factors: f32` and `refine` 2 or more on well-conditioned blocks, ≤ 1e-10 with `refine` 1, and ≤ 1e-6 with `refine` 0.
+
+In the last two the tangent is that of the exact linear solutions, as the adjoint is (§4.2). A mismatch that is not a finite number fails the check.
 
 The tangent side uses the same stage values and the same exact-stage linearization (§4.3) as the adjoint, so Newton tolerance does not enter.
 
