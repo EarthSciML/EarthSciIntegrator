@@ -657,6 +657,19 @@ end
             @test (o.ok, o.iterations) == (w.ok, w.iterations) == (true, iters)
             @test isapprox(o.z, want; atol = 1.0e-12)
             node.cells === nothing && continue
+            # The cells evaluated in one call are a setting, which changes no value.
+            batch = AR.RELAX_BATCH_CELLS[]
+            for n in (1, 2 * batch)
+                AR.RELAX_BATCH_CELLS[] = n
+                cells = try
+                    AR.relax_cells(only(node.ops), node.info, AR._relax_sets(node.method, only(node.ops)))
+                finally
+                    AR.RELAX_BATCH_CELLS[] = batch
+                end
+                @test cells.fcp.lanes.C == n
+                b = AR.run_solve(node.ops, node.info, u, run.p, 0.0, node.method, init, init, pp.prob.pnames; cells)
+                @test reinterpret(UInt64, b.z) == reinterpret(UInt64, o.z) && b.iterations == o.iterations
+            end
             if maxiter == 80
                 # Several passes run only cell 2.
                 @test length(u) >= 1 << 14
