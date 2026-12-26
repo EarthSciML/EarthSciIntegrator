@@ -2214,6 +2214,7 @@ type ResolvedScope = (Arc<ScopeCells>, Arc<[i32]>);
 /// A document's evaluations at cells, by cell sets; `None` for sets it has
 /// no cell program over.
 type ScopePrograms = Mutex<Vec<(Arc<[String]>, Option<Arc<ScopeCells>>)>>;
+type CellsTogether = (CellProgram, Mutex<Vec<CellScratch>>);
 type RelaxPrograms = Mutex<Vec<(Vec<String>, Option<Arc<DocCells>>)>>;
 
 /// A document's evaluation at the cells of some sets (EarthSciAST's
@@ -2221,6 +2222,10 @@ type RelaxPrograms = Mutex<Vec<(Vec<String>, Option<Arc<DocCells>>)>>;
 pub(crate) struct ScopeCells {
     cp: CellProgram,
     pool: Mutex<Vec<CellScratch>>,
+    /// The cell program of a call at more than one cell, which evaluates
+    /// [`SCOPE_CELLS_TOGETHER`] of them together, with its callers' buffers:
+    /// built at the first such call. The values are the same bits.
+    several: std::sync::OnceLock<Option<CellsTogether>>,
     /// The sets the cell program is over.
     sets: Arc<[String]>,
     /// Per cell, the runs of the operator's written fields that lie on it
@@ -2236,6 +2241,7 @@ impl ScopeCells {
         Arc::new(ScopeCells {
             cp,
             pool: Mutex::new(Vec::new()),
+            several: std::sync::OnceLock::new(),
             sets,
             writes: Mutex::new(HashMap::new()),
             lanes: std::sync::OnceLock::new(),
@@ -2246,9 +2252,17 @@ impl ScopeCells {
 /// Runs `(canonical start, program offset, length)` of written fields.
 type WriteRuns = Arc<[(usize, usize, usize)]>;
 
-/// How many cells one batch of an evaluation inside a [`CellScope`] holds:
-/// a scope lists one group's cells.
+/// How many cells one batch of an evaluation inside a [`CellScope`] of one
+/// cell holds, a group's of a grouped subcycle.
 const SCOPE_CELL_CAPACITY: usize = 1;
+
+/// How many cells one batch holds inside a [`CellScope`] of several, such as
+/// the blocks a solve has yet to converge (spec/methods.md §15.2). A batch
+/// that fewer cells fill runs at a quarter of the size, and so on down
+/// (EarthSciAST's `smaller_batches`): 32, 8, 2 and 1. Of 1, 16, 32 and 64 it
+/// takes the least work on the chemistry column, whose solves have two or
+/// about fifty blocks left.
+const SCOPE_CELLS_TOGETHER: usize = 32;
 
 thread_local! {
     /// The cells of the innermost [`CellScope`] on this thread: the sets and
@@ -3033,8 +3047,19 @@ impl Document {
                 g,
             ));
         }
-        let popped = sc.pool.lock().expect("cell pool").pop();
-        let mut s = popped.unwrap_or_else(|| self.prog.cell_scratch(&sc.cp));
+        let several = (cells.len() > sc.sets.len()).then(|| {
+            let build = || {
+                let cp = self.prog.cell_program(&sc.sets, SCOPE_CELLS_TOGETHER)?;
+                Some((cp, Mutex::default()))
+            };
+            sc.several.get_or_init(build).as_ref()
+        });
+        let (cp, pool) = match several.flatten() {
+            Some((cp, pool)) => (cp, pool),
+            None => (&sc.cp, &sc.pool),
+        };
+        let popped = pool.lock().expect("cell pool").pop();
+        let mut s = popped.unwrap_or_else(|| self.prog.cell_scratch(cp));
         if let Some(left) = unspecified() {
             s.fill_result(left);
         }
@@ -3061,7 +3086,7 @@ impl Document {
                     .prog
                     .eval_cells_with_extra(&mut s, &read, pv, t, fs, extra, cells, g),
             };
-            sc.pool.lock().expect("cell pool").push(s);
+            pool.lock().expect("cell pool").push(s);
             return r;
         }
         // A group run as a lane of a batch (D231) posts its one cell's
@@ -3086,7 +3111,7 @@ impl Document {
                 .prog
                 .eval_cells_with_extra(&mut s, &read, pv, t, fs, extra, cells, g),
         };
-        sc.pool.lock().expect("cell pool").push(s);
+        pool.lock().expect("cell pool").push(s);
         r
     }
 
@@ -10695,6 +10720,57 @@ mod tests {
             .eval_resolved_scope(&[2.0, 3.0], &[], 0.0, Some(resolved), |du| du[1])
             .unwrap();
         assert_eq!(value, 3.0);
+    }
+
+    /// A scope of several cells evaluates them together, each to the bits it
+    /// has alone and over the whole domain (spec/partitioning.md §3.1 rule 4).
+    #[test]
+    fn a_scope_of_several_cells_evaluates_them_together() {
+        let x = json!({"op": "index", "args": ["x", "i"]});
+        let rhs =
+            json!({"op": "*", "args": [{"op": "exp", "args": [x]}, {"op": "sin", "args": [x]}]});
+        let source = json!({
+            "esm": "2.4.0", "metadata": {"name": "several-cells"},
+            "index_sets": {"cell": {"kind": "interval", "size": 40}},
+            "models": {"Z": {
+                "variables": {"x": {"type": "unknown", "shape": ["cell"], "default": 0.0}},
+                "equations": [{"lhs": {"op": "D", "args": ["x"], "wrt": "t"},
+                    "rhs": {"op": "faq", "args": [], "output_idx": ["i"],
+                            "ranges": {"i": {"from": "cell"}}, "expr": rhs}}]
+            }}
+        });
+        let (_, prog) = build_input(
+            "several-cells.esm",
+            ProblemInput::Json(&source),
+            (0.0, 1.0),
+            RuntimeArrayParameters::None,
+            None,
+            &test_builds(),
+        )
+        .unwrap();
+        let doc = Document::new(
+            prog,
+            &Dofs::from_shapes([("Z.x".into(), vec![40])]),
+            &[],
+            &BTreeMap::new(),
+            Arc::new(ForcingTimeline::empty(0.0)),
+        )
+        .unwrap();
+        let u: Vec<f64> = (0..40).map(|i| 0.1 + 0.37 * f64::from(i)).collect();
+        let whole = doc.eval(&u, &[], 0.0, |du| du.to_vec()).unwrap();
+        let sets: Arc<[String]> = Arc::from(["cell".into()]);
+        for n in [1, 2, 5, 17, 33] {
+            let cells: Vec<i32> = (0..n).map(|k| (7 * k) % 40 + 1).collect();
+            let _scope = CellScope::enter(sets.clone(), Arc::from(&cells[..]));
+            let du = doc.eval(&u, &[], 0.0, |du| du.to_vec()).unwrap();
+            for &c in &cells {
+                let c = c as usize - 1;
+                assert_eq!(du[c].to_bits(), whole[c].to_bits(), "{n} cells, cell {c}");
+            }
+            let programs = doc.cells_over(&sets).expect("cell programs");
+            let together = matches!(programs.several.get(), Some(Some(_)));
+            assert_eq!(together, n > 1, "{n} cells");
+        }
     }
 
     #[test]
