@@ -420,6 +420,13 @@ Cases that pin spec/methods.md §4.5 across runtimes. They use the M1 problems (
 | `gmres.missed` | `Rodas4`, `TRBDF2` | `precond` `none`, `maxiter` 3 | the run fails in its first step, with `Unstable` for `Rodas4` and `ConvergenceFailure` for `TRBDF2` |
 | `gmres.fallback` | `Rodas4`, `TRBDF2` | `precond` `none`, `maxiter` 8, `fallback` `bjacobi_ilu0` | `linsolve_agreement` $10^{-10}$; the same config without `fallback` fails, with the codes of `gmres.missed` |
 
+Additional checks at the leaf solver boundary:
+
+- `gmres.defaults`: for 1024 unknowns and omitted limits, check a cycle capacity of 30 and a total budget of 300. With `restart` and `maxiter` both 1024, check a single cycle of up to 1024 iterations.
+- `gmres.scope`: take one fixed linearized `BackwardEuler` step of length 1 on two independent scalar cells with $u(0)=(1,1)$ and decay rates 1 and 2. With `precond` `none` and `maxiter` 1, `cell`, `shard` (both cells together) and `global` all succeed with $(1/2,1/3)$ to $10^{-12}$.
+- `gmres.zero`: on the matrix of `gmres.ilu0`, a zero right-hand side and a zero transpose seed each return zero in zero iterations.
+- `gmres.transpose`: for a converged implicit stage with $W_i = \mathrm{diag}(1,2)$ in one system, $R_i=(1,1)$, `precond` `none`, `rtol` 0.5 and `maxiter` 1, the relative residual $1/\sqrt{10}$ passes the forward linear test but MUST end the reverse pass with a leaf and step error.
+
 That an adaptive leaf rejects such a step is tested on one step attempt and not by a run: an attempt whose solve misses its tolerance is rejected and proposes $h\, q_{\min}$ (Rosenbrock) or $h/2$ (Newton).
 
 **Single precision.** `photostationary_cells` (§1.4) with `block_lu` without pivoting, `factors: f32` and `dt` 60.
@@ -427,6 +434,9 @@ That an adaptive leaf rejects such a step is tested on one step attempt and not 
 | Case | Methods | `refine` | Checks |
 |---|---|---|---|
 | `single.unrefined` | `Rosenbrock23`, `TRBDF2` | 0 | `linsolve_agreement` and `dot_product`, both $10^{-6}$; for `Rosenbrock23` also a difference above $10^{-12}$ from the f64 run, which a runtime that computed in f64 without saying so (spec/plan.md §7.5) would not have |
+| `single.one` | `Rosenbrock23`, `TRBDF2` | 1 | `dot_product` $10^{-10}$ |
 | `single.refined` | `Rosenbrock23`, `TRBDF2` | 2 | `linsolve_agreement`, `dot_product` and `invariant`, all $10^{-12}$, and `cross_language` $10^{-10}$ |
+
+For `single.missed`, test the implicit adjoint at a converged stage with unit scaling ($h\gamma=1$), one block $W_i = ((1,1),(1,1+3\cdot 2^{-25}))$ (rows), $R_i=(1,-1)$ and `refine` 0. The rounded block is nonsingular but the f64 residual misses the limit. Require an error naming the leaf and step.
 
 **Refusals**, when the plan is loaded or the leaf is built, each naming the option: `refine` 2 with f64 factors; `factors: f32` with `gmres`; `gmres` with `fallback` `asm_lu`.
