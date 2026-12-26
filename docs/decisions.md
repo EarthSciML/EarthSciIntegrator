@@ -1,6 +1,6 @@
 # EarthSciIntegrator: decisions and tradeoff analyses
 
-Facts are in [`survey.md`](survey.md) and the design is in [`architecture.md`](architecture.md). This file records each decision and the analysis behind it.
+Facts are in [`survey.md`](survey.md) and the design is in [`architecture.md`](architecture.md). This file records past decisions and the analysis behind them. **This log is frozen: do not add entries.** New decisions are stated, with their reasons, in the section of the [specification](../spec/README.md) or of [`architecture.md`](architecture.md) that they govern. Where an entry here disagrees with the specification, the specification is right.
 
 ## Decisions
 
