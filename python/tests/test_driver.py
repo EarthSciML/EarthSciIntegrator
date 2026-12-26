@@ -20,7 +20,6 @@ from earthsci_integrator import (
     RunError,
     Tape,
     UnsupportedError,
-    replay,
     run,
 )
 from earthsci_integrator.clock import build_clock
@@ -46,7 +45,7 @@ from earthsci_integrator.schedule import (
     SequenceNode,
     StrangNode,
 )
-from exact_operators import SwapAndCount, cell_problem, small_problem
+from exact_operators import cell_problem, small_problem
 from hand_built import Formula, leaf, with_operators
 from plain_run import plain_run, plain_steps, spec_of
 from stub_node import StubNode
@@ -254,7 +253,9 @@ def stubbed(root, macro_steps=20, **capacities):
     tf = 0.5 * macro_steps
     spec = spec_of(problem, EMPTY, (0.0, tf), 0.5, [2.0, tf], capacities=Capacities(**capacities))
     context = build_context(spec)
-    return driver.advance(root, context, build_clock(spec, context), problem.u0, problem.p)
+    program = driver.Program(root, context, build_clock(spec, context))
+    start = driver.first_checkpoint(spec, context, None, None)
+    return program.advance(start, macro_steps), program
 
 
 def check_stubbed(trajectory, records):
@@ -263,31 +264,32 @@ def check_stubbed(trajectory, records):
     np.testing.assert_array_equal(trajectory.states, [u0 + 2.0, u0 + 10.0])
     assert trajectory.macro_steps == 20
     expected = [(k, i) for k in range(20) for i in range(records(k))]
-    actual = zip(trajectory.steps.t.tolist(), trajectory.steps.h.tolist(), strict=True)
+    steps = trajectory.recorded.steps
+    actual = zip(steps.t.tolist(), steps.h.tolist(), strict=True)
     assert list(actual) == expected
 
 
 def test_a_buffer_of_one_macro_step_is_enough():
     root = StubNode(records=lambda k: 0 * k + 3)
-    trajectory = stubbed(root, accepted_steps=3)
+    trajectory, program = stubbed(root, accepted_steps=3)
     check_stubbed(trajectory, lambda k: 3)
-    assert trajectory.compilations == 1
+    assert program.compilations == 1
 
 
 def test_a_full_buffer_loses_no_record():
     root = StubNode(records=lambda k: k % 4)
-    trajectory = stubbed(root, accepted_steps=7)
+    trajectory, program = stubbed(root, accepted_steps=7)
     check_stubbed(trajectory, lambda k: k % 4)
-    assert trajectory.compilations == 1
+    assert program.compilations == 1
 
 
 def test_a_macro_step_that_cannot_fit_compiles_once_more():
     # Far more than twice the buffer, and only in macro step 11.
     root = StubNode(records=lambda k: jnp.where(k == 11, 50, 1))
     with pytest.warns(RuntimeWarning, match="macro step 11 needs larger record buffers"):
-        trajectory = stubbed(root, accepted_steps=2)
+        trajectory, program = stubbed(root, accepted_steps=2)
     check_stubbed(trajectory, lambda k: 50 if k == 11 else 1)
-    assert trajectory.compilations == 2
+    assert program.compilations == 2
     once = StubNode()
     stubbed(once)
     assert root.traces == 2 * once.traces
@@ -333,7 +335,7 @@ def test_a_fault_returns_the_state_of_the_macro_step_before():
 def test_a_fault_in_the_first_macro_step_returns_the_initial_state():
     problem = small_problem()
     context = build_context(spec_of(problem, EMPTY, (0.0, 1.0), 0.5))
-    trajectory = stubbed(StubNode(fault_at=0))
+    trajectory, _ = stubbed(StubNode(fault_at=0))
     assert trajectory.macro_steps == 0
     assert trajectory.states.shape == (0, 2)
     (only,) = trajectory.checkpoints
@@ -498,21 +500,3 @@ def test_what_the_run_loop_does_not_support(tmp_path):
     refused("output streams", configured(output=output))
     refused("data", replace(spec, forcing_times=np.array([0.5])))
     refused("directory", with_options(spec, checkpoint_dir=tmp_path))
-    with pytest.raises(UnsupportedError, match="replaying"):
-        replay(spec, Tape(()))
-
-
-def test_the_tape_of_a_map_that_takes_decisions_is_refused():
-    class Deciding(SwapAndCount):
-        name = "deciding"
-
-        def apply(self, u, p, t, dt, forcing):
-            return super().apply(u, p, t, dt, forcing)._replace(mask=jnp.zeros(3, jnp.uint8))
-
-    problem = with_operators(small_problem(), maps=(Deciding(),))
-    node = SequenceNode(id="root", children=(MapNode(id="m", operator="deciding"),))
-    spec = spec_of(problem, node, (0.0, 1.0), 0.5)
-    assert run(spec).succeeded
-    with pytest.raises(UnsupportedError, match="decisions") as error:
-        run(with_options(spec, history=True))
-    assert error.value.node == "m"

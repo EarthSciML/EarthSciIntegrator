@@ -13,16 +13,14 @@ from ..schedule import (
     StrangNode,
     SubcycleNode,
 )
-from . import composite, leaf
+from . import composite, leaf, split_explicit
 from .carry import NodeFunction
 from .context import BuildContext
 
 _NOT_IMPLEMENTED = {
     CoupledNode: "coupled",
-    SubcycleNode: "subcycle",
     EveryNode: "every",
     SolveNode: "solve",
-    SplitExplicitNode: "split_explicit",
 }
 
 
@@ -43,7 +41,11 @@ def build_node(node: ScheduleNode, context: BuildContext) -> NodeFunction:
             return composite.build_sequence(node, context)
         case StrangNode():
             return composite.build_strang(node, context)
+        case SubcycleNode():
+            return composite.build_subcycle(node, context)
         case MapNode():
             return composite.build_map(node, context)
+        case SplitExplicitNode():
+            return split_explicit.build_split_explicit(node, context)
         case _:
             raise UnsupportedError(f"the {_NOT_IMPLEMENTED[type(node)]} node", node.id)
