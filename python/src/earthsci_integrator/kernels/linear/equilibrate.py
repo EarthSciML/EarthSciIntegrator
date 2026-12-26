@@ -44,17 +44,23 @@ class ScaledFactors(NamedTuple):
 
 
 def row_scales(matrix: jax.Array) -> jax.Array:
-    """Return the power of two that multiplies each row of `matrix`.
-
-    It puts the row's largest magnitude in [1, 2). It is raised where the smallest nonzero
-    magnitude would fall below the normal numbers, then lowered where the largest would
-    overflow, and is itself a normal number, so scaling is exact. A row that is zero, or
-    whose largest magnitude is not finite, keeps 1. A NaN is ignored.
-    """
+    """Return the power of two that multiplies each row of `matrix`. A NaN is ignored."""
     magnitude = jnp.abs(matrix)
     counted = magnitude > 0  # False for a NaN.
-    largest = jnp.max(jnp.where(counted, magnitude, 0.0), axis=1)
-    smallest = jnp.min(jnp.where(counted, magnitude, jnp.inf), axis=1)
+    return scales_for(
+        largest=jnp.max(jnp.where(counted, magnitude, 0.0), axis=1),
+        smallest=jnp.min(jnp.where(counted, magnitude, jnp.inf), axis=1),
+    )
+
+
+def scales_for(largest: jax.Array, smallest: jax.Array) -> jax.Array:
+    """Return the scales of rows with these largest and smallest nonzero magnitudes.
+
+    A scale puts the row's largest magnitude in [1, 2). It is raised where the smallest nonzero
+    magnitude would fall below the normal numbers, then lowered where the largest would
+    overflow, and is itself a normal number, so scaling is exact. A row that is zero, or
+    whose largest magnitude is not finite, keeps 1.
+    """
     exponent = jnp.maximum(-_exponent(largest), _LOWEST - _exponent(smallest))
     exponent = jnp.minimum(exponent, _HIGHEST - _exponent(largest))
     scale = _power_of_two(jnp.clip(exponent, _LOWEST, _HIGHEST))
@@ -79,23 +85,35 @@ def factor(matrix: jax.Array, *, pivot: bool) -> tuple[ScaledFactors, jax.Array]
     return ScaledFactors(factors, scales, matrix), usable
 
 
+def scaled_exactly(scales: jax.Array, b: jax.Array) -> tuple[jax.Array, jax.Array]:
+    """Return `b` with its rows scaled, and for each element whether that kept its value."""
+    scaled, tiny = b * scales, smallest_normal(b)
+    return scaled, (scales == 1) | (b == 0) | (jnp.isfinite(scaled) & (jnp.abs(scaled) >= tiny))
+
+
+def unscaled_exactly(scales: jax.Array, b: jax.Array, y: jax.Array) -> tuple[jax.Array, jax.Array]:
+    """Return the solution of a transposed system from that of the scaled one, `y`.
+
+    `b` is the right-hand side. Also returns for each element whether its value was kept.
+    """
+    x, tiny = y * scales, smallest_normal(b)
+    # A number below the normal range may have been rounded before it was scaled.
+    kept = (scales == 1) | (y == 0) | ((jnp.abs(y) >= tiny) & (x != 0))
+    return x, kept & ((b == 0) | (jnp.abs(b) >= tiny))
+
+
 def solve(factors: ScaledFactors, b: jax.Array, *, pivot: bool) -> jax.Array:
     """Return the solution x of A x = b."""
-    scales, tiny = factors.scales, smallest_normal(b)
-    scaled = b * scales
-    kept = (scales == 1) | (b == 0) | (jnp.isfinite(scaled) & (jnp.abs(scaled) >= tiny))
+    scaled, kept = scaled_exactly(factors.scales, b)
     x = substitute(factors.factors, scaled)
     return _solve_again(factors, x, kept, lambda f: substitute(f, b), pivot=pivot)
 
 
 def solve_transposed(factors: ScaledFactors, b: jax.Array, *, pivot: bool) -> jax.Array:
     """Return the solution x of Aᵀ x = b."""
-    scales, tiny = factors.scales, smallest_normal(b)
     y, divided = substitute_transposed(factors.factors, b)
-    x = y * scales
-    # A number below the normal range may have been rounded before it was scaled.
-    kept = (scales == 1) | (y == 0) | ((jnp.abs(y) >= tiny) & (x != 0))
-    kept &= divided & ((b == 0) | (jnp.abs(b) >= tiny))
+    x, kept = unscaled_exactly(factors.scales, b, y)
+    kept &= divided
     return _solve_again(factors, x, kept, lambda f: substitute_transposed(f, b)[0], pivot=pivot)
 
 

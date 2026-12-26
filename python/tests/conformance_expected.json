@@ -50,12 +50,9 @@
       "forced_decay.IMEXEuler.fixed",
       "forced_decay.IMEXEuler.gradient",
       "forced_decay.Theta.fixed",
-      "forced_decay.Theta.gradient"
+      "forced_decay.Theta.gradient",
+      "advection_reaction.subcycle.fixed"
     ],
-    "skipped": {
-      "the subcycle node": [
-        "advection_reaction.subcycle.fixed"
-      ]
-    }
+    "skipped": {}
   }
 }

@@ -26,6 +26,7 @@ from earthsci_integrator.schedule import (
     SequenceNode,
     StepOptions,
     StrangNode,
+    SubcycleNode,
     walk,
 )
 from earthsci_integrator.tableau import tableau
@@ -127,6 +128,8 @@ def test_what_can_run_and_what_stops_the_rest(directory):
                 return direct and double and not scoped and not extras
             case SequenceNode() | StrangNode() | MapNode():
                 return True
+            case SubcycleNode():
+                return node.n is not None and not node.group and node.tolerance is None
             case _:
                 return False
 

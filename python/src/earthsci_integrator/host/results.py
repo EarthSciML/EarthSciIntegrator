@@ -98,7 +98,8 @@ class ForwardRun:
     """The first and last macro-step boundary, or all of them with `history`."""
     recoveries: tuple[Recovery, ...]
     integral: float | None
-    """The accumulated functional, for one over `time`."""
+    """The functional over `time` from the start of the run to `final_time`, if the run
+    configuration's `adjoint` has one."""
     compilations: int
     """The segment programs compiled. More than one means a record buffer had to grow."""
 

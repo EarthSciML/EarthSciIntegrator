@@ -13,14 +13,16 @@ import numpy as np
 import pytest
 
 from earthsci_integrator.errors import ConfigError, UnsupportedError
+from earthsci_integrator.kernels.linear import BlockLU, DenseLU, ReducedBlockLU
 from earthsci_integrator.operators.interface import (
     BlockDiagonalLayout,
     DenseLayout,
     Evaluation,
+    SparseBlockLayout,
     no_document_fault,
 )
 from earthsci_integrator.problem import Problem, StateLayout
-from earthsci_integrator.program.linearization import build_linearization
+from earthsci_integrator.program.linearization import automatic_linsolve, build_linearization
 from earthsci_integrator.schedule import LinsolveSpec
 from exact_operators import cell_problem
 from hand_built import context_of, failing, leaf
@@ -36,7 +38,7 @@ class Stored:
     """An operator with a constant Jacobian and time derivative, both multiplied by `t`."""
 
     name: str
-    layout: DenseLayout | BlockDiagonalLayout
+    layout: DenseLayout | BlockDiagonalLayout | SparseBlockLayout
     matrix: np.ndarray
     slope: np.ndarray
     writes: np.ndarray
@@ -63,6 +65,13 @@ class Stored:
                     whole[row, column] += self.matrix[i, j]
             return
         cells = self.layout.cells
+        if isinstance(self.layout, SparseBlockLayout):
+            for values, i, j in zip(
+                self.matrix, self.layout.rows, self.layout.columns, strict=True
+            ):
+                for c in range(cells):
+                    whole[positions[i * cells + c], positions[j * cells + c]] += values[c]
+            return
         for c in range(cells):
             for i in range(self.layout.block_size):
                 for j in range(self.layout.block_size):
@@ -86,6 +95,16 @@ def blocks(name, positions, cells, rng, writes=None, **options):
     return Stored(name, layout, matrix, rng.uniform(-1, 1, writes.size), writes, **options)
 
 
+def sparse_blocks(name, positions, cells, entries, rng, **options):
+    """Return an operator that stores these entries of each cell's block only."""
+    rows, columns = np.array(entries).T
+    layout = SparseBlockLayout(np.asarray(positions), cells, rows, columns)
+    matrix = rng.uniform(-1, 1, layout.shape)
+    writes = options.pop("writes", layout.positions)
+    writes = np.asarray(writes)
+    return Stored(name, layout, matrix, rng.uniform(-1, 1, writes.size), writes, **options)
+
+
 def linearize(operators, linsolve, **options):
     """Return the linearization of a leaf over `operators`, and the states it advances."""
     problem = Problem(
@@ -97,7 +116,8 @@ def linearize(operators, linsolve, **options):
         tspan=(0.0, 1.0),
         operators={operator.name: operator for operator in operators},
     )
-    node = leaf("only", *problem.operators, alg="Rodas4", linsolve=linsolve, **options)
+    options = {"alg": "Rodas4", **options}
+    node = leaf("only", *problem.operators, linsolve=linsolve, **options)
     positions = np.unique(np.concatenate([operator.writes for operator in operators]))
     return build_linearization(node, context_of(problem, node), positions), positions
 
@@ -168,7 +188,25 @@ def blocks_not_all_advanced(rng):
     ]
 
 
-IN_BLOCKS = [same_blocks, blocks_of_some_species, blocks_not_all_advanced]
+def sparse_and_whole_blocks(rng):
+    return [
+        sparse_blocks("a", range(12), 4, [(0, 0), (0, 2), (2, 1)], rng),
+        blocks("b", range(4, 12), 4, rng),
+    ]
+
+
+def sparse_blocks_not_all_advanced(rng):
+    entries = [(0, 0), (1, 0), (1, 2), (2, 1)]
+    return [sparse_blocks("a", range(12), 4, entries, rng, writes=range(4, 12))]
+
+
+IN_BLOCKS = [
+    same_blocks,
+    blocks_of_some_species,
+    blocks_not_all_advanced,
+    sparse_and_whole_blocks,
+    sparse_blocks_not_all_advanced,
+]
 IN_ONE_MATRIX = [
     one_dense,
     dense_apart,
@@ -232,6 +270,104 @@ def test_the_sums_and_the_solutions(make, linsolve, rng):
 def test_blocks_that_do_not_fit_are_refused(make, rng):
     with pytest.raises(ConfigError, match=r"'only'.*block_lu"):
         linearize(make(rng), BLOCK)
+
+
+def test_a_solver_that_nobody_named_follows_the_storage(rng):
+    for make in IN_ONE_MATRIX:
+        expected = "block_lu" if make in IN_BLOCKS else "dense_lu"
+        assert automatic_linsolve(make(rng)).kind == expected
+        assert automatic_linsolve(make(rng)).automatic
+    assert automatic_linsolve(()).kind == "dense_lu"
+
+
+# Independent blocks
+
+NAMED, NOT_NAMED = LinsolveSpec(kind="dense_lu"), LinsolveSpec(kind="dense_lu", automatic=True)
+TRIDIAGONAL = [(i, j) for i in range(4) for j in (i - 1, i, i + 1) if 0 <= j < 4]
+SHORTER = [(i, j) for i, j in TRIDIAGONAL if max(i, j) < 3]
+
+
+def known_zeros(positions, entries, rng, **options):
+    """Return an operator with a whole matrix whose entries are nonzero only at `entries`."""
+    operator = dense("a", positions, rng, **options)
+    rows, columns = np.array(entries).T
+    keep = np.eye(operator.layout.positions.size, dtype=bool)
+    keep[rows, columns] = True
+    operator.matrix = np.where(keep, operator.matrix, 0.0)
+    operator.layout = DenseLayout(operator.layout.positions, pattern=(rows, columns))
+    return operator
+
+
+def interleaved(cells, entries):
+    return [(i * cells + c, j * cells + c) for i, j in entries for c in range(cells)]
+
+
+@pytest.mark.parametrize(
+    ("make", "solver", "cells"),
+    [
+        (lambda rng: known_zeros(range(12), interleaved(3, TRIDIAGONAL), rng), ReducedBlockLU, 3),
+        # Two columns that differ in their entries, of which the first lacks the last.
+        (
+            lambda rng: known_zeros(range(8), interleaved(2, TRIDIAGONAL)[:-1], rng),
+            ReducedBlockLU,
+            2,
+        ),
+        # It also reads four states that the leaf does not advance.
+        (
+            lambda rng: known_zeros(
+                range(12), [*interleaved(2, TRIDIAGONAL), (0, 9)], rng, writes=range(8)
+            ),
+            ReducedBlockLU,
+            2,
+        ),
+        (lambda rng: known_zeros(range(12), [(0, 0)], rng), BlockLU, 12),
+        (lambda rng: known_zeros(range(12), interleaved(6, [(0, 1), (1, 0)]), rng), BlockLU, 6),
+        (lambda rng: sparse_blocks("a", range(12), 3, TRIDIAGONAL, rng), ReducedBlockLU, 3),
+        # Each cell holds two chains that do not touch.
+        (
+            lambda rng: sparse_blocks("a", range(12), 2, interleaved(2, SHORTER), rng),
+            ReducedBlockLU,
+            4,
+        ),
+        (lambda rng: sparse_blocks("a", range(12), 3, [(0, 2), (2, 0), (1, 3)], rng), BlockLU, 6),
+        (
+            lambda rng: sparse_blocks(
+                "a", range(12), 2, [*TRIDIAGONAL, (0, 5)], rng, writes=range(8)
+            ),
+            ReducedBlockLU,
+            2,
+        ),
+    ],
+)
+def test_independent_blocks_are_solved_apart(make, solver, cells, rng):
+    operator = make(rng)
+    linearization, positions = linearize([operator], NOT_NAMED, alg="Theta")
+    assert isinstance(linearization.solver, solver)
+    assert linearization.layout.cells == cells
+    named, _ = linearize([operator], NAMED, alg="Theta")
+    assert isinstance(named.solver, DenseLU)
+    b, found = rng.normal(size=positions.size), []
+    for each in (linearization, named):
+        linear = each.at_step(lambda u: u, jnp.zeros(0), ())
+        factors, usable = linear.factor(evaluate(each.jacobian).value, 20.0)
+        assert np.all(usable)
+        found.append(linear.solve(factors, b))
+    matrix = 20.0 * np.eye(positions.size) - expected_jacobian([operator], positions)
+    np.testing.assert_allclose(*found, rtol=0, atol=rounding(matrix) * np.max(np.abs(found[1])))
+
+
+@pytest.mark.parametrize(
+    ("make", "options"),
+    [
+        (lambda rng: known_zeros(range(12), [(0, 1), (1, 2)], rng), {"alg": "Theta"}),
+        (lambda rng: dense("a", range(12), rng), {"alg": "Theta"}),
+        (lambda rng: known_zeros(range(12), interleaved(3, TRIDIAGONAL), rng), {}),
+    ],
+    ids=["joined", "entries not known", "another method"],
+)
+def test_one_matrix_stays_whole(make, options, rng):
+    linearization, _ = linearize([make(rng)], NOT_NAMED, **options)
+    assert isinstance(linearization.solver, DenseLU)
 
 
 def test_what_is_not_supported(rng):

@@ -10,14 +10,25 @@ from typing import Any, Protocol
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 
 from ...errors import ConfigError, UnsupportedError
-from ...operators.interface import MatrixLayout
+from ...operators.interface import MatrixLayout, SparseBlockLayout
 from ...schedule import LinsolveSpec
 from .block import BlockLU
+from .block_reduction import ReducedBlockLU, independent_blocks, reduce_blocks
 from .dense import DenseLU
 
-__all__ = ["BlockLU", "DenseLU", "LinearSolver", "make_solver", "shifted"]
+__all__ = [
+    "BlockLU",
+    "DenseLU",
+    "LinearSolver",
+    "ReducedBlockLU",
+    "independent_blocks",
+    "make_solver",
+    "reduce_blocks",
+    "shifted",
+]
 
 
 class LinearSolver(Protocol):
@@ -37,13 +48,27 @@ class LinearSolver(Protocol):
         """Return the solution x of Aᵀ x = b, from the factors of A."""
 
 
-def shifted(layout: MatrixLayout, jacobian: jax.Array, sigma: jax.Array | float) -> jax.Array:
-    """Return `sigma * I - jacobian` in the layout's storage.
+def shifted(
+    layout: MatrixLayout,
+    jacobian: jax.Array,
+    sigma: jax.Array | float,
+    algebraic: np.ndarray | None = None,
+) -> jax.Array:
+    """Return `sigma * M - jacobian` in the layout's storage.
 
-    A diagonal element is `sigma - J[i, i]`, rounded once, and any other is `-J[i, j]`.
+    M is the identity, except that it is zero in the rows of the layout's states for which
+    `algebraic` holds (spec/methods.md §14). A diagonal element is `sigma - J[i, i]`,
+    rounded once, or `-J[i, i]`, and any other is `-J[i, j]`.
     """
+    if isinstance(layout, SparseBlockLayout):
+        diagonal = layout.rows == layout.columns
+        if algebraic is not None:
+            sigma = jnp.where(algebraic.reshape(-1, layout.cells)[layout.rows], 0.0, sigma)
+        return jnp.where(diagonal[:, None], sigma - jacobian, -jacobian)
     _require_implemented(layout, None)
     size = layout.shape[0]
+    if algebraic is not None:
+        sigma = jnp.where(algebraic.reshape(size, 1, *layout.shape[2:]), 0.0, sigma)
     diagonal = jnp.eye(size, dtype=bool).reshape(size, size, *(1,) * (jacobian.ndim - 2))
     return jnp.where(diagonal, sigma - jacobian, -jacobian)
 

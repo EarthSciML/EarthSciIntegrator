@@ -1,0 +1,24 @@
+{"path": "0/root.0", "node": "leaf", "t": 0.0, "dt": 0.5, "steps": [[0.0, 0.5]], "accepted": 1, "rejected": 0, "retcode": "Success"}
+{"path": "0/root.1", "node": "map", "t": 0.0, "dt": 0.5, "mask": []}
+{"path": "0", "node": "macro", "t": 0.0, "dt": 0.5, "reason": "step.dt"}
+{"path": "1/root.0", "node": "leaf", "t": 0.5, "dt": 0.5, "steps": [[0.5, 0.5]], "accepted": 1, "rejected": 0, "retcode": "Success"}
+{"path": "1/root.1", "node": "map", "t": 0.5, "dt": 0.5, "mask": []}
+{"path": "1", "node": "macro", "t": 0.5, "dt": 0.5, "reason": "step.dt"}
+{"path": "2/root.0", "node": "leaf", "t": 1.0, "dt": 0.5, "steps": [[1.0, 0.5]], "accepted": 1, "rejected": 0, "retcode": "Success"}
+{"path": "2/root.1", "node": "map", "t": 1.0, "dt": 0.5, "mask": []}
+{"path": "2", "node": "macro", "t": 1.0, "dt": 0.5, "reason": "step.dt"}
+{"path": "3/root.0", "node": "leaf", "t": 1.5, "dt": 0.5, "steps": [[1.5, 0.5]], "accepted": 1, "rejected": 0, "retcode": "Success"}
+{"path": "3/root.1", "node": "map", "t": 1.5, "dt": 0.5, "mask": []}
+{"path": "3", "node": "macro", "t": 1.5, "dt": 0.5, "reason": "step.dt"}
+{"path": "4/root.0", "node": "leaf", "t": 2.0, "dt": 0.5, "steps": [[2.0, 0.5]], "accepted": 1, "rejected": 0, "retcode": "Success"}
+{"path": "4/root.1", "node": "map", "t": 2.0, "dt": 0.5, "mask": []}
+{"path": "4", "node": "macro", "t": 2.0, "dt": 0.5, "reason": "step.dt"}
+{"path": "5/root.0", "node": "leaf", "t": 2.5, "dt": 0.5, "steps": [[2.5, 0.5]], "accepted": 1, "rejected": 0, "retcode": "Success"}
+{"path": "5/root.1", "node": "map", "t": 2.5, "dt": 0.5, "mask": []}
+{"path": "5", "node": "macro", "t": 2.5, "dt": 0.5, "reason": "step.dt"}
+{"path": "6/root.0", "node": "leaf", "t": 3.0, "dt": 0.5, "steps": [[3.0, 0.5]], "accepted": 1, "rejected": 0, "retcode": "Success"}
+{"path": "6/root.1", "node": "map", "t": 3.0, "dt": 0.5, "mask": []}
+{"path": "6", "node": "macro", "t": 3.0, "dt": 0.5, "reason": "step.dt"}
+{"path": "7/root.0", "node": "leaf", "t": 3.5, "dt": 0.5, "steps": [[3.5, 0.5]], "accepted": 1, "rejected": 0, "retcode": "Success"}
+{"path": "7/root.1", "node": "map", "t": 3.5, "dt": 0.5, "mask": []}
+{"path": "7", "node": "macro", "t": 3.5, "dt": 0.5, "reason": "step.dt"}

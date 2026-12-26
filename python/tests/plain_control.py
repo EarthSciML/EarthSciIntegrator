@@ -145,6 +145,8 @@ class PlainRun:
     """The error of every attempt."""
     rhs: int
     code: str = "Success"
+    clips: list = field(default_factory=list)
+    """For each step that clipped, its number and the states it clipped."""
 
     @property
     def rejected(self):
@@ -234,6 +236,8 @@ def plain_adaptive(
             rejected += 1
             continue
         run.steps.append((t, h, rejected))
+        if clip and negative:
+            run.clips.append((len(run.steps) - 1, tuple(np.flatnonzero(new < 0).tolist())))
         rejected, previous = 0, (u, t)
         t = pending[0] if lands else t + h
         if lands:

@@ -71,6 +71,7 @@ def test_nodes_are_numbered_in_tree_order():
     assert list(context.node_numbers.values()) == list(range(len(order)))
     assert list(context.leaf_numbers) == ["fixed", "adaptive", "rare", "inner", "nested"]
     assert context.table_numbers == {"fixed": 0, "rare": 1, "nested": 2}
+    assert context.subcycle_numbers == {"equal": 0}
     assert context.adaptive_numbers == {"adaptive": 0}
     assert context.every_numbers == {"slow": 0}
 
@@ -173,7 +174,7 @@ def test_initial_carry():
     assert len(carry.leaves) == 1
     assert np.isnan(carry.leaves[0].dt)
     np.testing.assert_array_equal(carry.fired, [0.25])
-    assert carry.cursors.shape == (3, 2)
+    assert carry.cursors.shape == (4, 2)  # three leaves and a subcycle
     assert carry.counts.accepted.shape == (5,)
     assert (carry.records.steps.t.shape, carry.records.samples.shape) == ((3,), (4, 2))
     assert carry.status.code == ReturnCode.Success

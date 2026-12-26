@@ -5,6 +5,7 @@ import jax.numpy as jnp
 from jax import lax
 
 from .carry import (
+    Boundary,
     Carry,
     Interval,
     Local,
@@ -13,6 +14,7 @@ from .carry import (
     SegmentProgram,
     make_interval,
 )
+from .records import write_checkpoint
 from .status import ReturnCode
 
 
@@ -91,11 +93,24 @@ def build_segment(root: NodeFunction) -> SegmentProgram:
         def macro_step(carry: Carry) -> Carry:
             interval = macro_interval(carry, inputs)
             attempted, _ = root(carry, Local(), interval, inputs)
-            return commit(carry, end_macro(attempted, interval))
+            after = commit(carry, end_macro(attempted, interval))
+            if inputs.checkpoint_slot is None:
+                return after
+            row = carry.clock.done_in_segment
+            happened = after.clock.done_in_segment > row
+            slot = jnp.where(happened, inputs.checkpoint_slot[row], -1)
+            return after._replace(records=write_checkpoint(after.records, slot, Boundary.of(after)))
 
         return lax.while_loop(keep_going, macro_step, begin_segment(carry))
 
     return segment
+
+
+_COMPILER_OPTIONS: dict[str, str | bool] = {"xla_disable_hlo_passes": "small-while-loop-hoisting"}
+"""On the CPU this pass compiles a loop over small arrays, with everything in it, as one
+function. Which multiplications and additions of a step are then fused, and so how they are
+rounded, depends on what else the loop does. Without the pass a step is the same machine code
+in a run and in its replay."""
 
 
 def compile_segment(
@@ -124,4 +139,4 @@ def compile_segment(
     shapes = jax.tree.map(
         lambda x: jax.ShapeDtypeStruct(x.shape, x.dtype, sharding=sharding), (carry, inputs)
     )
-    return jax.jit(segment, donate_argnums=0).lower(*shapes).compile()
+    return jax.jit(segment, donate_argnums=0).lower(*shapes).compile(_COMPILER_OPTIONS)

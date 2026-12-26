@@ -42,6 +42,8 @@ class ExplicitResult(NamedTuple):
     """bool scalar: whether every element of the new state is finite."""
     fault: DocumentFault
     """The first check that failed in the step's evaluations, if any."""
+    stages: jax.Array
+    """[stages, states]: the state of each stage, the first at the start of the step."""
 
 
 def first_failed(earlier: DocumentFault, later: DocumentFault) -> DocumentFault:
@@ -71,25 +73,33 @@ def butcher_step(
         raise UnsupportedError(f"alg {tab.name!r} as an explicit method in Butcher form")
     matrix = tab.A
     k: Sequence[jax.Array]
+    states: Sequence[jax.Array]
     if stage_loop:
         rows = jnp.asarray(matrix)
 
-        def stage(i: jax.Array, done: tuple[jax.Array, DocumentFault]) -> tuple:
-            values, fault = done
-            evaluation = f(add_up([u, *terms(rows[i], h, list(values))]), stage_t[i])
-            return values.at[i].set(evaluation.value), first_failed(fault, evaluation.fault)
+        def stage(i: jax.Array, done: tuple[jax.Array, jax.Array, DocumentFault]) -> tuple:
+            states, values, fault = done
+            state = add_up([u, *terms(rows[i], h, list(values))])
+            evaluation = f(state, stage_t[i])
+            fault = first_failed(fault, evaluation.fault)
+            return states.at[i].set(state), values.at[i].set(evaluation.value), fault
 
         slopes = jnp.zeros((tab.stages, *u.shape), u.dtype)
+        stacked = slopes.at[0].set(u)
         if first is not None:
             slopes = slopes.at[0].set(first)
         start = 0 if first is None else 1
-        slopes, fault = lax.fori_loop(start, tab.stages, stage, (slopes, no_document_fault()))
-        k = list(slopes)
+        stacked, slopes, fault = lax.fori_loop(
+            start, tab.stages, stage, (stacked, slopes, no_document_fault())
+        )
+        states, k = list(stacked), list(slopes)
     else:
         k = [] if first is None else [first]
+        states = [] if first is None else [u]
         fault = no_document_fault()
         for i in range(len(k), tab.stages):
-            evaluation = f(add_up([u, *terms(matrix[i], h, k)]), stage_t[i])
+            states.append(add_up([u, *terms(matrix[i], h, k)]))
+            evaluation = f(states[i], stage_t[i])
             k.append(evaluation.value)
             fault = first_failed(fault, evaluation.fault)
     new = add_up([u, *terms(tab.b, h, k)])
@@ -97,7 +107,8 @@ def butcher_step(
     if want_error and tab.btilde is not None:
         error = add_up(terms(tab.btilde, h, k))
     last_is_end = tab.first_same_as_last and matrix[-1] == tab.b
-    return ExplicitResult(new, error, k[-1] if last_is_end else None, _all_finite(new), fault)
+    last_f = k[-1] if last_is_end else None
+    return ExplicitResult(new, error, last_f, _all_finite(new), fault, jnp.asarray(states))
 
 
 def shu_osher_step(
@@ -154,7 +165,7 @@ def shu_osher_step(
     if want_error and (embedded := tab.embedded) is not None:
         other = [*terms(embedded.alpha, 1.0, states), *terms(embedded.beta, h, slopes)]
         error = embedded.scale * (add_up(other) - new)
-    return ExplicitResult(new, error, None, _all_finite(new), fault)
+    return ExplicitResult(new, error, None, _all_finite(new), fault, jnp.asarray(states[:-1]))
 
 
 def rk4_residuals(
