@@ -333,7 +333,7 @@ fn a_cell_takes_the_inputs_of_each_step() {
     for chunk in [1, 4, X * Y] {
         spec.set_chunk(chunk);
         let mut next = (0, 0);
-        let run = spec.forward_with(&inputs, &mut |at: &StepCells, rows| {
+        let run = spec.forward_with(&inputs, |at: &StepCells, rows| {
             // The chunks of a step one after another, then the next step.
             assert_eq!((at.step, at.cells.start), next);
             assert_eq!(at.t, 0.25 * at.step as f64);
@@ -342,7 +342,7 @@ fn a_cell_takes_the_inputs_of_each_step() {
                 n => (at.step, n),
             };
             assert_eq!(rows.len(), 4 * at.cells.len());
-            for (c, row) in at.cells.clone().zip(rows.chunks_exact_mut(4)) {
+            for (c, row) in at.cells.clone().zip(rows.as_chunks_mut::<4>().0) {
                 row.copy_from_slice(&forcing(at.step, c));
             }
             Ok(())
@@ -416,12 +416,198 @@ fn a_cell_takes_the_inputs_of_each_step() {
         let e = spec.step_inputs(&names).unwrap_err().to_string();
         assert!(e.contains(message), "{e}");
     }
-    let failed = spec.forward_with(&inputs, &mut |at, _| match at.step {
+    // The same values as a request gives them.
+    let of = |k: usize, c: usize| {
+        let f = forcing(k, c);
+        json!({"Column.profile": f[..3], "Column.flux": f[3]})
+    };
+    let cells = |k: usize| (0..X * Y).map(|c| of(k, c)).collect::<Value>();
+    let mut steps: Value = (0..STEPS).map(cells).collect();
+    let run = spec.forward_steps(&steps).unwrap().outputs.pop().unwrap();
+    assert!(run
+        .1
+        .iter()
+        .zip(&runs[0])
+        .all(|(a, b)| a.to_bits() == b.to_bits()));
+    steps[1][2] = json!({"Column.flux": 1.0, "Column.mix": 1.0});
+    let e = spec.forward_steps(&steps).unwrap_err().to_string();
+    assert!(e.contains("cell 2: Column.profile"), "{e}");
+    let e = spec.forward_steps(&json!([[{}]])).unwrap_err().to_string();
+    assert!(e.contains("inputs for 1 steps, and the run has 300"), "{e}");
+
+    let failed = spec.forward_with(&inputs, |at, _| match at.step {
         2 => Err("no such record".into()),
         _ => Ok(()),
     });
     let e = failed.unwrap_err().to_string();
     assert!(e.contains("t = 0.5: no such record"), "{e}");
+}
+
+/// A NetCDF file (the classic format with 64-bit offsets) of `f64` variables:
+/// each with its name, its dimensions as places in `dims`, and its values.
+#[cfg(feature = "esio")]
+fn netcdf(dims: &[(&str, usize)], vars: &[(&str, &[usize], Vec<f64>)]) -> Vec<u8> {
+    let word = |out: &mut Vec<u8>, n: usize| out.extend((n as u32).to_be_bytes());
+    let name = |out: &mut Vec<u8>, s: &str| {
+        word(out, s.len());
+        out.extend(s.as_bytes());
+        out.resize(out.len().next_multiple_of(4), 0);
+    };
+    let header = |begins: &[usize]| {
+        let mut out = b"CDF\x02\0\0\0\0".to_vec();
+        word(&mut out, 10);
+        word(&mut out, dims.len());
+        for (d, n) in dims {
+            name(&mut out, d);
+            word(&mut out, *n);
+        }
+        (0..2).for_each(|_| word(&mut out, 0));
+        word(&mut out, 11);
+        word(&mut out, vars.len());
+        for ((v, on, values), begin) in vars.iter().zip(begins) {
+            name(&mut out, v);
+            word(&mut out, on.len());
+            on.iter().for_each(|d| word(&mut out, *d));
+            (0..2).for_each(|_| word(&mut out, 0));
+            word(&mut out, 6);
+            word(&mut out, 8 * values.len());
+            out.extend((*begin as u64).to_be_bytes());
+        }
+        out
+    };
+    let mut at = header(&vec![0; vars.len()]).len();
+    let mut begins = Vec::new();
+    for (_, on, values) in vars {
+        assert_eq!(
+            values.len(),
+            on.iter().map(|d| dims[*d].1).product::<usize>()
+        );
+        begins.push(at);
+        at += 8 * values.len();
+    }
+    let mut out = header(&begins);
+    for (_, _, values) in vars {
+        out.extend(values.iter().flat_map(|x| x.to_be_bytes()));
+    }
+    out
+}
+
+/// A file supplies what `set` and `forward_with` are given by hand: the start
+/// of every cell, and its parameters at each step, from the record named.
+#[cfg(feature = "esio")]
+#[test]
+fn a_file_supplies_the_cells() {
+    use earthsci_integrator::cell_file::{self, CellFile, Start};
+    const RECORDS: usize = 7;
+    let names = ["Column.profile".to_string()];
+    let files = lifted_files("cell-file");
+    let options = DataOptions::default();
+    let load = || {
+        let plan = load_lifted_plan_files_with_array_inputs::<f64>(&files, &options, &names);
+        LiftedSpec::new(plan.unwrap(), Some(&SAVE)).unwrap()
+    };
+    let mut spec = load();
+    let begin = |k: usize, c: usize, l: usize| 0.5 + 0.1 * ((k + 2 * c + l) % 7) as f64;
+    let cells = X * Y;
+    let all = |f: &dyn Fn(usize, usize, usize) -> f64| -> Vec<f64> {
+        let each = |k| (0..cells).flat_map(move |c| (0..3).map(move |l| (k, c, l)));
+        (0..RECORDS)
+            .flat_map(each)
+            .map(|(k, c, l)| f(k, c, l))
+            .collect()
+    };
+    // The record, `y`, `x`, then the levels; `flux` is the same everywhere.
+    let dims = [
+        ("step", RECORDS),
+        ("south_north", Y),
+        ("west_east", X),
+        ("lev", 3),
+        ("other", 4),
+    ];
+    let flux: Vec<f64> = (0..RECORDS).map(|k| forcing(k, 0)[3]).collect();
+    let mix: Vec<f64> = (0..cells).map(|c| 0.1 + 0.02 * c as f64).collect();
+    let file = netcdf(
+        &dims,
+        &[
+            ("Column.T", &[0, 1, 2, 3], all(&begin)),
+            ("Column.mix", &[1, 2], mix.clone()),
+            (
+                "Column.profile",
+                &[0, 1, 2, 3],
+                all(&|k, c, l| forcing(k, c)[l]),
+            ),
+            ("Column.flux", &[0], flux),
+            ("Column.rate", &[0, 2, 1], vec![1.0; RECORDS * cells]),
+            ("Column.start", &[0, 1, 2], vec![f64::NAN; RECORDS * cells]),
+        ],
+    );
+    let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join("lifted-runtime/cells.nc");
+    std::fs::write(&path, file).unwrap();
+    let names = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+    let axes = names(&["west_east", "south_north"]);
+    let fed = names(&["Column.profile", "Column.flux"]);
+
+    let first = 2;
+    let mut by_hand = load();
+    for (c, mix) in mix.iter().enumerate() {
+        let levels: Vec<f64> = (0..3).map(|l| begin(first, c, l)).collect();
+        let values = json!({"Column.T": levels, "Column.mix": mix});
+        by_hand.set(c, values.as_object().unwrap()).unwrap();
+    }
+    let inputs = by_hand.step_inputs(&fed).unwrap();
+    let want = by_hand.forward_with(&inputs, |at, rows| {
+        for (c, row) in at.cells.clone().zip(rows.as_chunks_mut::<4>().0) {
+            row.copy_from_slice(&forcing(first + at.step, c));
+            row[3] = forcing(first + at.step, 0)[3];
+        }
+        Ok(())
+    });
+    let want = want.unwrap().outputs;
+
+    let open = |spec: &LiftedSpec<f64>, axes: &[String]| CellFile::open(&path, "step", axes, spec);
+    let file = open(&spec, &axes).unwrap();
+    assert_eq!(file.records(), RECORDS);
+    let part = |name: &str| Start {
+        file: file.clone(),
+        names: vec![name.to_string()],
+        record: first,
+    };
+    cell_file::start(&mut spec, &[part("Column.T"), part("Column.mix")]).unwrap();
+    // Chunks that end inside a row of the file, and that span several.
+    for chunk in [1, 2, 4, cells] {
+        spec.set_chunk(chunk);
+        let mut steps = file.clone().steps(&spec, &fed, first).unwrap();
+        let inputs = steps.inputs().clone();
+        let run = spec.forward_with(&inputs, |at, rows| steps.fill(at, rows));
+        for ((_, a), (_, b)) in run.unwrap().outputs.iter().zip(&want) {
+            assert!(
+                a.iter().zip(b).all(|(a, b)| a.to_bits() == b.to_bits()),
+                "{chunk}"
+            );
+        }
+    }
+
+    let refused = |e: Option<earthsci_integrator::Error>, message: &str| {
+        let e = e.expect(message).to_string();
+        assert!(e.contains(message), "{e}");
+    };
+    refused(
+        open(&spec, &names(&["south_north", "west_east"])).err(),
+        "has 2 elements",
+    );
+    refused(open(&spec, &names(&["west_east"])).err(), "2 lift axes");
+    refused(open(&spec, &names(&["x", "y"])).err(), "no dimension x");
+    refused(file.clone().steps(&spec, &fed, 4).err(), "it has 7 records");
+    let twice = cell_file::start(&mut spec, &[part("Column.T"), part("Column.T")]);
+    refused(twice.err(), "given by two files");
+    let run = |name: &str| {
+        let mut steps = file.clone().steps(&spec, &names(&[name]), 0).unwrap();
+        let inputs = steps.inputs().clone();
+        spec.forward_with(&inputs, |at, rows| steps.fill(at, rows))
+            .err()
+    };
+    refused(run("Column.rate"), "belongs in the order");
+    refused(run("Column.start"), "missing value");
 }
 
 /// A lifted plan is not run as one column, and an ordinary one has no lift.

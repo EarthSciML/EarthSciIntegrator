@@ -46,6 +46,12 @@
 //! axes followed by the variable's own, on standard output and in the `json`
 //! file. With `--serve` a request is `{"cells": [{name: value, ...}, ...],
 //! "json": <file>}`, the values of every cell, the first lift axis fastest.
+//! With `"steps"`, a list with such a list of cells for each macro step, the
+//! cells take these parameters at that step. In place of both, `"files":
+//! {"record": <dimension>, "axes": [<dimension of each lift axis>, ...],
+//! "start": [{"path", "names", "first"}, ...], "steps": {"path", "names",
+//! "first"}}` reads the variables `names` from NetCDF files
+//! ([`earthsci_integrator::cell_file`]), from the record `first` on.
 //! `--history` does not take one. `--chunk <n>` takes `n` cells at a time
 //! through a macro step's schedule, meeting at its solves and grouped subcycles
 //! (default 1); it changes no result.
@@ -69,7 +75,9 @@
 //! `recover` ladder (spec/methods.md §15.7) is reported on standard error.
 
 use earthsci_integrator::forcing::DataOptions;
-use earthsci_integrator::lifted::{is_lifted, load_lifted_plan_with_array_inputs, LiftedSpec};
+use earthsci_integrator::lifted::{
+    is_lifted, load_lifted_plan_with_array_inputs, LiftedRun, LiftedSpec,
+};
 use earthsci_integrator::planned::{load_plan_with, load_plan_with_array_inputs, LoadedPlan};
 use earthsci_integrator::schedule::RunSpec;
 use earthsci_integrator::serve::Server;
@@ -315,6 +323,58 @@ fn write_json(
     std::fs::write(path, doc.to_string()).map_err(|e| format!("{}: {e}", path.display()))
 }
 
+/// A run of the lifted plan with its cells' values from files, as the request's
+/// `files` says.
+#[cfg(feature = "esio")]
+fn from_files(
+    spec: &mut LiftedSpec<f64>,
+    files: &serde_json::Value,
+) -> Result<LiftedRun<f64>, String> {
+    use earthsci_integrator::cell_file::{start, CellFile, Start};
+    let names = |v: &serde_json::Value| -> Result<Vec<String>, String> {
+        serde_json::from_value(v.clone()).map_err(|e| format!("files: {e}"))
+    };
+    let axes = names(&files["axes"])?;
+    let record = files["record"].as_str().ok_or("files: no record")?;
+    let first = |v: &serde_json::Value| v["first"].as_u64().unwrap_or(0) as usize;
+    let open = |spec: &LiftedSpec<f64>, v: &serde_json::Value| {
+        let path = v["path"].as_str().ok_or("files: no path")?;
+        CellFile::open(std::path::Path::new(path), record, &axes, spec).map_err(|e| e.to_string())
+    };
+    let mut parts = Vec::new();
+    for part in files["start"].as_array().into_iter().flatten() {
+        parts.push(Start {
+            file: open(spec, part)?,
+            names: names(&part["names"])?,
+            record: first(part),
+        });
+    }
+    start(spec, &parts).map_err(|e| e.to_string())?;
+    let part = &files["steps"];
+    if part.is_null() {
+        return spec.forward().map_err(|e| e.to_string());
+    }
+    let file = open(spec, part)?;
+    let mut steps = file
+        .steps(spec, &names(&part["names"])?, first(part))
+        .map_err(|e| e.to_string())?;
+    let inputs = steps.inputs().clone();
+    let mut reading = std::time::Duration::ZERO;
+    let run = spec.forward_with(&inputs, |at, values| {
+        let t = Instant::now();
+        let filled = steps.fill(at, values);
+        reading += t.elapsed();
+        filled
+    });
+    eprintln!("read the steps' inputs in {:.3} s", reading.as_secs_f64());
+    run.map_err(|e| e.to_string())
+}
+
+#[cfg(not(feature = "esio"))]
+fn from_files(_: &mut LiftedSpec<f64>, _: &serde_json::Value) -> Result<LiftedRun<f64>, String> {
+    Err("files are read with the feature esio".into())
+}
+
 /// `--serve` of a lifted plan: one run of every cell per request line.
 fn serve_lifted(spec: &mut LiftedSpec<f64>) {
     for line in std::io::stdin().lock().lines() {
@@ -325,9 +385,15 @@ fn serve_lifted(spec: &mut LiftedSpec<f64>) {
         let mut run = || -> Result<f64, String> {
             let req: serde_json::Value =
                 serde_json::from_str(&line).map_err(|e| format!("request: {e}"))?;
-            spec.set_all(&req["cells"]).map_err(|e| e.to_string())?;
-            let t = Instant::now();
-            let out = spec.forward().map_err(|e| e.to_string())?;
+            let mut t = Instant::now();
+            let out = if req["files"].is_null() {
+                spec.set_all(&req["cells"]).map_err(|e| e.to_string())?;
+                t = Instant::now();
+                spec.forward_steps(&req["steps"])
+                    .map_err(|e| e.to_string())?
+            } else {
+                from_files(spec, &req["files"])?
+            };
             let seconds = t.elapsed().as_secs_f64();
             eprintln!("run {seconds:.2} s");
             if let Some(path) = req["json"].as_str() {

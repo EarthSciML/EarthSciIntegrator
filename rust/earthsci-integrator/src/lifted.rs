@@ -534,6 +534,49 @@ impl<T: Scalar> LiftedSpec<T> {
         Ok((u, p))
     }
 
+    /// [`forward_with`](Self::forward_with) the values of `steps`: for each
+    /// macro step an array with one object of parameters for each cell, every
+    /// object with the names of the first, as [`set_all`](Self::set_all) takes
+    /// them. `null` gives none: a run as [`forward`](Self::forward).
+    pub fn forward_steps(&self, steps: &Value) -> Result<LiftedRun<T>, Error> {
+        if steps.is_null() {
+            return self.forward();
+        }
+        let given = steps.as_array().map_or(0, Vec::len);
+        if given != self.steps() {
+            return Err(Error::Config(format!(
+                "inputs for {given} steps, and the run has {}",
+                self.steps()
+            )));
+        }
+        let first = steps[0][0].as_object();
+        let names: Vec<String> = first.into_iter().flat_map(|v| v.keys().cloned()).collect();
+        let inputs = self.step_inputs(&names)?;
+        self.forward_with(&inputs, |at, rows| {
+            let given = steps[at.step].as_array().map_or(0, Vec::len);
+            if given != self.cells() {
+                return Err(format!("{given} cells, and the lift has {}", self.cells()));
+            }
+            for (c, mut row) in at.cells.clone().zip(rows.chunks_exact_mut(inputs.width())) {
+                let values = steps[at.step][c].as_object();
+                if values.map_or(0, Map::len) != names.len() {
+                    return Err(format!("cell {c}: not the parameters of the first cell"));
+                }
+                for (name, n) in names.iter().zip(inputs.lens()) {
+                    let bad = |m: String| format!("cell {c}: {name}: {m}");
+                    let x = crate::serve::flatten(&steps[at.step][c][name]).map_err(bad)?;
+                    if x.len() != n {
+                        return Err(bad(format!("{} values for {n} elements", x.len())));
+                    }
+                    let (to, rest) = row.split_at_mut(n);
+                    to.copy_from_slice(&x);
+                    row = rest;
+                }
+            }
+            Ok(())
+        })
+    }
+
     /// The number of cells a macro step takes through the schedule together
     /// (at least one). It changes no result. The cells of a chunk meet at its
     /// solves and grouped subcycles.
@@ -544,6 +587,16 @@ impl<T: Scalar> LiftedSpec<T> {
     /// The number of cells of the lift.
     pub fn cells(&self) -> usize {
         self.cells.len()
+    }
+
+    /// The lift axes, the first one fastest.
+    pub fn axes(&self) -> &[Axis] {
+        &self.axes
+    }
+
+    /// The number of macro steps of a run.
+    pub fn steps(&self) -> usize {
+        self.spec.bounds.len() - 1
     }
 
     /// Every state at every output time of a run, each the whole field, in the
@@ -625,7 +678,7 @@ impl<T: Scalar> LiftedSpec<T> {
             places: Vec::new(),
             width: 0,
         };
-        self.forward_with(&none, &mut |_, _| Ok(()))
+        self.forward_with(&none, |_, _| Ok(()))
     }
 
     /// [`forward`](Self::forward) with other values of `inputs` at each macro
@@ -634,11 +687,10 @@ impl<T: Scalar> LiftedSpec<T> {
     /// one row of [`StepInputs::width`] values for each cell of
     /// [`StepCells::cells`], in their order. The values hold for the whole
     /// step.
-    pub fn forward_with(
-        &self,
-        inputs: &StepInputs,
-        fill: &mut dyn FnMut(&StepCells, &mut [f64]) -> Result<(), String>,
-    ) -> Result<LiftedRun<T>, Error> {
+    pub fn forward_with<F>(&self, inputs: &StepInputs, mut fill: F) -> Result<LiftedRun<T>, Error>
+    where
+        F: FnMut(&StepCells, &mut [f64]) -> Result<(), String>,
+    {
         let mut rows = vec![0.0; inputs.width * self.chunk.min(self.cells())];
         let (spec, cells) = (&self.spec, self.cells());
         let profiled = crate::profile::run(false);
