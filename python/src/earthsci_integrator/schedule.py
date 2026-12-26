@@ -105,7 +105,9 @@ class Newton:
     """Newton's method (spec/methods.md §15.3)."""
 
     inexact: bool = False
-    chord: bool = False
+    chord: bool | Literal["subcycle"] = False
+    """Whether a solve keeps its Jacobian from one iteration to the next, or `"subcycle"` for
+    one that the solves of an invocation of the subcycle around the node keep."""
     shift: float | None = None
 
 
@@ -123,6 +125,7 @@ class PseudoTransient:
     dt0: float = 1e-3
     growth: float | Literal["uncapped"] = 2.0
     dt_min: float | None = None
+    step_limit: float | None = None
 
 
 @dataclass(frozen=True, kw_only=True)

@@ -415,6 +415,44 @@ fn block_steps() {
     assert_eq!(iters["ptc_block"], 70);
 }
 
+/// D313: two traced aerosol sections' residuals. Newton stays in cell 2's
+/// local minimum, which holds no root; steps limited to a share of the box
+/// reach each cell's first stable root, whatever the share and with no solve
+/// near `maxiter`. Cell 1's unstable root is a start they leave.
+#[test]
+fn step_limit_reaches_the_first_stable_root() {
+    let want = [0.12722830699125282, 0.14639355366290574];
+    let failed = run_variant("salt_dip", "step_limit", "salt_dip_newton", |_, cfg| {
+        let method = cfg["schedule"]["method"].as_object_mut().unwrap();
+        method.remove("ptc");
+        method.insert("newton".into(), json!({}));
+        method.insert("linesearch".into(), json!("backtracking"));
+    });
+    assert!(matches!(failed, Err(Error::Run(ref m)) if m.contains("SolveFailure")));
+    for (n, most) in [(8, 25), (16, 35), (64, 80)] {
+        let (run, lp) = run_variant(
+            "salt_dip",
+            "step_limit",
+            &format!("salt_dip_{n}"),
+            |_, cfg| {
+                cfg["schedule"]["method"]["ptc"]["step_limit"] = json!(1.0 / n as f64);
+            },
+        )
+        .unwrap();
+        assert!(close(&at_end(&run, &lp, "Salt.z"), &want, 1e-9), "1/{n}");
+        let TapeRecord::Solve { iterations, .. } = solve_record(&run.tape) else {
+            unreachable!()
+        };
+        assert!(*iterations <= most, "1/{n}: {iterations} iterations");
+    }
+    // Just below the unstable root the flow falls back to the first root.
+    let (run, lp) = run_variant("salt_dip", "step_limit", "salt_dip_below", |model, _| {
+        model["models"]["Salt"]["variables"]["z"]["default"] = json!(0.136);
+    })
+    .unwrap();
+    assert!(close(&at_end(&run, &lp, "Salt.z"), &want, 1e-9));
+}
+
 #[test]
 fn uncapped_ptc_keeps_shift_for_converged_block() {
     let (run, lp) = run_variant(
