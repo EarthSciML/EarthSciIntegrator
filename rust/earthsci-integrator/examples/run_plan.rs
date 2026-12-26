@@ -17,7 +17,9 @@
 //! batches the groups of grouped subcycles whose children are made of
 //! sequences, leaves, maps and solves (D252), and `--pooled-lanes` runs the
 //! groups of other grouped subcycles as lanes of pooled batches (D231);
-//! none changes a result.
+//! none changes a result. `--call-sizes <n>,<n>,...` gives the sizes, in
+//! lanes, of the calls that serve such lanes together (default
+//! 1,2,4,8,16,32,64,128), which changes no result either.
 //! `--threads <n>` runs a `dt_scope` leaf's units,
 //! a grouped subcycle's groups and a top-level pointwise solve's cells on
 //! `n` threads (D99, D208, D217), which changes no result.
@@ -69,7 +71,7 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 fn main() {
-    let usage = "usage: run_plan [--model <path>] [--cache-dir <dir>] [--url <source>=<template>]... [--json <file>] [--history] [--threads <n>] [--compiler native|xla] [--passes <name>=on|off,...] [--pass-summary] [--lanes <n>] [--pooled-lanes] [--lockstep-nodes] [--min-lockstep-lanes <n>] [--serve [--array-parameters <name>,...]] <plan dir> <variable>...";
+    let usage = "usage: run_plan [--model <path>] [--cache-dir <dir>] [--url <source>=<template>]... [--json <file>] [--history] [--threads <n>] [--compiler native|xla] [--passes <name>=on|off,...] [--pass-summary] [--lanes <n>] [--pooled-lanes] [--lockstep-nodes] [--min-lockstep-lanes <n>] [--call-sizes <n>,...] [--serve [--array-parameters <name>,...]] <plan dir> <variable>...";
     let mut json_out: Option<PathBuf> = None;
     let mut data = DataOptions::default();
     let mut history = false;

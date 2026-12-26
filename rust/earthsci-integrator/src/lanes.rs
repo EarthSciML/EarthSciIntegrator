@@ -1277,8 +1277,9 @@ impl CallSizes {
 /// group sets (D231): the `Columns` lane programs of the cell program the
 /// group would call alone (EarthSciAST's `cell_program` is the same lane
 /// program with a gather from one whole-domain state), at the sizes of
-/// [`CallSizes`], and where each lane's column lies in a whole-domain buffer. Each lane is gathered from its own
-/// group's state, so groups at different times and states share a call.
+/// [`CallSizes`], and where each lane's column lies in a whole-domain
+/// buffer. Each lane is gathered from its own group's state, so groups at
+/// different times and states share a call.
 pub(crate) struct CellLanes {
     sizes: CallSizes,
     /// The program of each size, every one with the same lane layout, built

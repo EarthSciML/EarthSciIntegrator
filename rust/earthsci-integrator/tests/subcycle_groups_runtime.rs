@@ -1242,6 +1242,35 @@ fn lockstep_lanes_match_groups_alone() {
     );
 }
 
+/// The sizes of the calls that serve lanes together change no bit, padded
+/// calls (every size but 1) included.
+#[test]
+fn call_sizes_change_no_result() {
+    use earthsci_integrator::lanes::{CallSizes, DEFAULT_CALL_SIZES};
+    use earthsci_integrator::{planned::load_plan_with, DataOptions};
+    let r = lockstep_rates(20);
+    let control = json!({"controller": "KPP", "dt0": 0.6, "reltol": 1e-3, "abstol": 1e-6,
+        "dt_scope": "global"});
+    let path = lockstep_inputs("sizes", &r, "KPP_Rodas3", control, json!({"max": 1.5}));
+    let dir = scratch(&["sizes", "alone"]);
+    let (alone, _) = try_run_batches(&path, &dir, 1, Some(1), false);
+    let alone = alone.unwrap();
+    for sizes in [&[1][..], &[3, 5], &[64], &DEFAULT_CALL_SIZES] {
+        let data = DataOptions {
+            call_sizes: CallSizes::new(sizes).unwrap(),
+            ..Default::default()
+        };
+        let lp = load_plan_with::<f64>(&dir, &data).unwrap();
+        let spec =
+            RunSpec::<f64>::with_problem(lp.problem, &lp.run_config, lp.tspan, None).unwrap();
+        spec.set_lanes(64);
+        let run = spec
+            .forward_with_history(&spec.u0(), &spec.problem.p)
+            .unwrap_or_else(|e| panic!("{sizes:?}: {e}"));
+        assert_bitwise(&alone, &run, &format!("call sizes {sizes:?}"));
+    }
+}
+
 /// D232, spec/partitioning.md §3.1 rule 5: a group whose leaf fails (here
 /// the stiffest cells need more steps than `maxiters` allows) ends its lane
 /// alone, and the run of lock-step batches returns the error of the run of
