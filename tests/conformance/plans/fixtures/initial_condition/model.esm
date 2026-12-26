@@ -1,0 +1,312 @@
+{
+  "esm": "1.3.0",
+  "metadata": {
+    "name": "initial_condition",
+    "description": "data_decay_ic with an initial condition that reads a scalar parameter c, a field g and both data-fed parameters (D287): ic(u[i]) = c s[i] + g[i] + 1e4 F_k[1, i], so the record of the rate in effect at t0 is read by the initial condition and by the first epoch's steps."
+  },
+  "domain": {
+    "temporal": {
+      "reference_time": "2016-01-01T00:00:00Z"
+    }
+  },
+  "index_sets": {
+    "x": {
+      "kind": "interval",
+      "size": 3
+    },
+    "rec": {
+      "kind": "interval",
+      "size": 2,
+      "records": true
+    }
+  },
+  "data_sources": {
+    "Rate": {
+      "kind": "grid",
+      "source": {
+        "url_template": "../../../toys/data/data_decay/rate_{date:%Y%m%d}.nc"
+      },
+      "temporal": {
+        "start": "2016-01-01T00:00:00Z",
+        "frequency": "PT1H",
+        "file_period": "P1D",
+        "records_per_file": 24,
+        "time_variable": "time"
+      },
+      "metadata": {
+        "esio_format": "netcdf"
+      }
+    },
+    "Scale": {
+      "kind": "static",
+      "source": {
+        "url_template": "../../../toys/data/data_decay/scale.nc"
+      },
+      "metadata": {
+        "esio_format": "netcdf"
+      }
+    }
+  },
+  "models": {
+    "Decay": {
+      "variables": {
+        "u": {
+          "type": "unknown",
+          "units": "1",
+          "shape": [
+            "x"
+          ],
+          "default": 1.0
+        },
+        "F_k": {
+          "type": "parameter",
+          "units": "1/s",
+          "shape": [
+            "rec",
+            "x"
+          ],
+          "default": 0.0001,
+          "update": {
+            "kind": "data",
+            "source": "Rate",
+            "from": {
+              "file_variable": "K"
+            }
+          }
+        },
+        "s": {
+          "type": "parameter",
+          "units": "1",
+          "shape": [
+            "x"
+          ],
+          "default": 1.0,
+          "update": {
+            "kind": "data",
+            "source": "Scale",
+            "from": {
+              "file_variable": "S"
+            }
+          }
+        },
+        "dtrec": {
+          "type": "parameter",
+          "units": "s",
+          "default": 3600.0
+        },
+        "w": {
+          "type": "unknown",
+          "units": "1"
+        },
+        "c": {
+          "type": "parameter",
+          "units": "1",
+          "default": 1.0
+        },
+        "g": {
+          "type": "parameter",
+          "units": "1",
+          "shape": [
+            "x"
+          ],
+          "default": 0.5
+        }
+      },
+      "equations": [
+        {
+          "lhs": "w",
+          "rhs": {
+            "op": "-",
+            "args": [
+              {
+                "op": "/",
+                "args": [
+                  "t",
+                  "Decay.dtrec"
+                ]
+              },
+              {
+                "op": "floor",
+                "args": [
+                  {
+                    "op": "/",
+                    "args": [
+                      "t",
+                      "Decay.dtrec"
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "lhs": {
+            "op": "D",
+            "args": [
+              "u"
+            ],
+            "wrt": "t"
+          },
+          "rhs": {
+            "op": "makearray",
+            "args": [],
+            "regions": [
+              [
+                [
+                  1,
+                  3
+                ]
+              ]
+            ],
+            "values": [
+              {
+                "op": "faq",
+                "args": [],
+                "output_idx": [
+                  "i"
+                ],
+                "ranges": {
+                  "i": [
+                    1,
+                    3
+                  ]
+                },
+                "expr": {
+                  "op": "-",
+                  "args": [
+                    {
+                      "op": "*",
+                      "args": [
+                        {
+                          "op": "index",
+                          "args": [
+                            "Decay.s",
+                            "i"
+                          ]
+                        },
+                        {
+                          "op": "+",
+                          "args": [
+                            {
+                              "op": "index",
+                              "args": [
+                                "Decay.F_k",
+                                1,
+                                "i"
+                              ]
+                            },
+                            {
+                              "op": "*",
+                              "args": [
+                                "Decay.w",
+                                {
+                                  "op": "-",
+                                  "args": [
+                                    {
+                                      "op": "index",
+                                      "args": [
+                                        "Decay.F_k",
+                                        2,
+                                        "i"
+                                      ]
+                                    },
+                                    {
+                                      "op": "index",
+                                      "args": [
+                                        "Decay.F_k",
+                                        1,
+                                        "i"
+                                      ]
+                                    }
+                                  ]
+                                }
+                              ]
+                            }
+                          ]
+                        },
+                        {
+                          "op": "index",
+                          "args": [
+                            "Decay.u",
+                            "i"
+                          ]
+                        }
+                      ]
+                    }
+                  ]
+                }
+              }
+            ]
+          }
+        },
+        {
+          "lhs": {
+            "op": "ic",
+            "args": [
+              "u"
+            ]
+          },
+          "rhs": {
+            "op": "faq",
+            "args": [],
+            "output_idx": [
+              "i"
+            ],
+            "ranges": {
+              "i": [
+                1,
+                3
+              ]
+            },
+            "expr": {
+              "op": "+",
+              "args": [
+                {
+                  "op": "*",
+                  "args": [
+                    "Decay.c",
+                    {
+                      "op": "index",
+                      "args": [
+                        "Decay.s",
+                        "i"
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "op": "index",
+                  "args": [
+                    "Decay.g",
+                    "i"
+                  ]
+                },
+                {
+                  "op": "*",
+                  "args": [
+                    10000.0,
+                    {
+                      "op": "index",
+                      "args": [
+                        "Decay.F_k",
+                        1,
+                        "i"
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        }
+      ]
+    }
+  },
+  "solver": {
+    "time_span": {
+      "start": 81000.0,
+      "end": 91800.0
+    }
+  }
+}

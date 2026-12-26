@@ -45,7 +45,7 @@ jobs:
       # earthsci-ast is EarthSciAST's Python binding, pinned to the release the
       # fixtures are written against (spec/plan.md §0.2): tier 0 loads,
       # validates and flattens every .esm under tests/conformance with it.
-      - run: pip install "jsonschema>=4.18" "earthsci-ast==0.22.0"
+      - run: pip install "jsonschema>=4.18" "earthsci-ast==0.23.0"
       - run: python tests/conformance/validate_schemas.py --require-esm
       - run: python tests/conformance/test_validate_schemas.py
       - run: python tests/conformance/test_compare_results.py
@@ -205,7 +205,7 @@ jobs:
       # The M2 end-to-end cases (spec/toy-problems.md §4) run in
       # earthsci-integrator's conformance_m2 test: each is planned, built
       # from its plan and checked with toy_equivalence.
-      - run: cargo test --manifest-path rust/Cargo.toml --workspace
+      - run: cargo test --manifest-path rust/Cargo.toml --workspace --features earthsci-integrator/field-work-test
         env:
           EARTHSCI_RESULTS_DIR: ${{ github.workspace }}/rust-results
           EARTHSCI_M2_RESULTS_DIR: ${{ github.workspace }}/rust-m2-results

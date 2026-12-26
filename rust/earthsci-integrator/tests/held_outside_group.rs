@@ -3,14 +3,20 @@
 //! evaluation at the group's cells leaves elsewhere changes nothing. One
 //! test, because what is left there is set for the process.
 
+use earthsci_integrator::algebraic::{
+    Entries, FrozenEval, HeldElements, RegimeReads, ValuesWithResidual,
+};
 use earthsci_integrator::forcing::DataOptions;
 use earthsci_integrator::planned::{load_plan_with_array_inputs, set_unspecified};
 use earthsci_integrator::profile;
-use earthsci_integrator::schedule::{ForwardRun, GroupLocate, RunSpec, SNode};
+use earthsci_integrator::schedule::{locate_stats, ForwardRun, GroupLocate, RunSpec, SNode};
 use earthsci_integrator_planner::astdiff::AstDiffBands;
 use earthsci_integrator_planner::{plan, Options};
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::thread::ThreadId;
 
 const C: [f64; 4] = [0.5, 0.7, 0.9, 1.1];
 
@@ -92,7 +98,7 @@ fn load(case: &str, dir: &Path, arrays: &[&str]) -> RunSpec<f64> {
 
 /// The run's outputs and substeps, the same with whatever is left at the
 /// elements an evaluation at cells does not specify, on one thread and on
-/// several; `whole` when it samples over the whole domain.
+/// several; `whole` when it samples held inputs over the whole domain.
 fn run(case: &str, dir: &Path, whole: bool) -> ForwardRun<f64> {
     let spec = load(case, dir, &[]);
     let bits = |r: &ForwardRun<f64>| -> Vec<Vec<u64>> {
@@ -125,8 +131,9 @@ fn run(case: &str, dir: &Path, whole: bool) -> ForwardRun<f64> {
     set_unspecified(0.0);
     let samples = group_samples(&spec);
     assert!(samples.as_object().is_some_and(|s| !s.is_empty()));
-    for (_, counts) in samples.as_object().unwrap() {
-        assert_scope(case, counts, whole);
+    // A regime is evaluated at the cells whose regimes the group reads.
+    for (what, counts) in samples.as_object().unwrap() {
+        assert_scope(case, counts, whole && what == "held_inputs");
     }
     // Held inputs are copied at the domain's length only where a reader is
     // evaluated over the whole domain; switching values never are.
@@ -341,7 +348,7 @@ fn a_leaf_holds_its_inputs_at_every_element_it_reads() {
         trials.clone(),
     );
     let samples = group_samples(&load("regime8", &dir, &[]));
-    assert_scope("regime8", &samples["switching_values"], true);
+    assert_scope("regime8", &samples["switching_values"], false);
     assert!(profile::domain_copies()
         .iter()
         .all(|(w, ..)| !w.starts_with("switching")));
@@ -362,7 +369,7 @@ fn a_leaf_holds_its_inputs_at_every_element_it_reads() {
             trials.clone(),
         );
         let samples = group_samples(&load(&case, &dir, &[]));
-        assert_scope(&case, &samples["switching_values"], true);
+        assert_scope(&case, &samples["switching_values"], false);
         let copies = profile::domain_copies();
         assert!(
             copies.iter().all(|(w, ..)| !w.starts_with("switching")),
@@ -455,4 +462,173 @@ fn a_leaf_holds_its_inputs_at_every_element_it_reads() {
     let arrays = "array parameters compared or copied";
     assert!(four.iter().all(|&(what, _)| what != arrays), "{four:?}");
     assert_eq!(four, eight, "domain-sized copies by the number of groups");
+
+    // A located regime of another group's cell that a leaf reads switches
+    // inside a trial (#383). c is the time each cell's regime turns on, so
+    // only cell 2's does before the end, t = 2, at 0.125: a cell that reads
+    // it grows by 1.875. H is held and read, and adds nothing.
+    let on = (
+        "on",
+        json!(["cell"]),
+        faq(json!({"op": "ifelse", "args": [{"op": ">", "args": ["t", ix("c", here())]}, 1, 0]})),
+    );
+    let h = (
+        "H",
+        json!(["cell"]),
+        faq(json!({"op": "*", "args": [ix("c", here()), 1e-3]})),
+    );
+    let trials = json!({
+        "subcycle": {"leaf": "relax", "alg": "ROS2", "dt": "step", "linsolve": "dense_lu",
+            "control": {"dt_scope": "global"}},
+        "tolerance": {"reltol": 1e-4, "abstol": 1e-8,
+            "hold": ["Box.on", "Box.H"], "locate": ["Box.on"]}
+    });
+    let after_next = json!({"op": "min", "args": [{"op": "+", "args": ["i", 2]}, 4]});
+    let read = |i: Value| ix("on", i);
+    // On which cells' regimes each cell's rate depends: `readers` see cell
+    // 2's switch, and `split` have their trial ended by it. Both arms of a
+    // branch count as read, so a switch in the one not taken splits too.
+    let branch = json!({"op": "ifelse", "args":
+        [{"op": "<", "args": ["t", 10.0]}, read(here()), read(json!(2))]});
+    for (case, regime, held, readers, split) in [
+        ("on next", read(next(4)), here(), &[1][..], 1),
+        ("on next but one", read(after_next), here(), &[], 0),
+        ("on own, H next", read(here()), next(4), &[2], 1),
+        ("on at cell 2", read(json!(2)), here(), &[1, 2, 3, 4], 4),
+        ("both own", read(here()), here(), &[2], 1),
+        ("arm not taken", branch, here(), &[2], 4),
+    ] {
+        let rate = json!({"op": "+", "args": [regime,
+            {"op": "*", "args": [0.0, ix("H", held)]}]});
+        let observeds = [on.clone(), h.clone()];
+        let dir = inputs(
+            case,
+            rate,
+            &observeds,
+            &[10.0, 0.125, 10.0, 10.0],
+            trials.clone(),
+        );
+        let mut spec = load(case, &dir, &[]);
+        let ran = record_threads(&mut spec);
+        for threads in [1, 4] {
+            spec.set_threads(threads);
+            ran.lock().unwrap().clear();
+            let before = locate_stats().0;
+            let run = spec.forward(&spec.u0(), &spec.problem.p).unwrap();
+            assert_eq!(locate_stats().0 - before, split, "{case}: trials located");
+            let ran = ran.lock().unwrap().len();
+            assert_eq!(ran > 1, threads > 1, "{case}: groups ran on {ran} threads");
+            let end = &run.outputs.last().unwrap().1;
+            for (i, x) in (1..).zip(end) {
+                let grown = if readers.contains(&i) { 1.875 } else { 0.0 };
+                let right = f64::from(i) + grown;
+                assert!((x - right).abs() < 1e-6, "{case}, cell {i}: {end:?}");
+            }
+        }
+        let samples = group_samples(&spec);
+        assert_scope(case, &samples["switching_values"], false);
+    }
+
+    // A regime that only a held regime's definition reads is located without
+    // being held (D228): at the group's cells and at those whose held
+    // regimes it reads. Its switch ends the trial even where, above a
+    // threshold of 5, the held regime never changes.
+    let flag = ("flag", json!(["cell"]), on.2.clone());
+    for (case, at, threshold, reader, split) in [
+        ("flag own", here(), 0.5, 2, 1),
+        ("flag next", next(4), 0.5, 1, 2),
+        ("flag own, held regime unchanged", here(), 5.0, 0, 1),
+        ("flag next, held regime unchanged", next(4), 5.0, 0, 2),
+    ] {
+        let mut trials = trials.clone();
+        trials["tolerance"]["hold"] = json!(["Box.on"]);
+        trials["tolerance"]["locate"] = json!(["Box.on", "Box.flag"]);
+        let above = json!({"op": ">", "args": [ix("flag", here()), threshold]});
+        let through = (
+            "on",
+            json!(["cell"]),
+            faq(json!({"op": "ifelse", "args": [above, 1, 0]})),
+        );
+        let dir = inputs(
+            case,
+            read(at),
+            &[flag.clone(), through],
+            &[10.0, 0.125, 10.0, 10.0],
+            trials,
+        );
+        let spec = load(case, &dir, &[]);
+        let before = locate_stats().0;
+        let run = spec.forward(&spec.u0(), &spec.problem.p).unwrap();
+        assert_eq!(locate_stats().0 - before, split, "{case}: trials located");
+        let end = &run.outputs.last().unwrap().1;
+        for (i, x) in (1..).zip(end) {
+            let right = f64::from(i) + if i == reader { 1.875 } else { 0.0 };
+            assert!((x - right).abs() < 1e-6, "{case}, cell {i}: {end:?}");
+        }
+    }
+}
+
+/// The threads that evaluate a switching document, each evaluation long
+/// enough for the other threads to take a group.
+struct Recorded {
+    doc: Arc<dyn FrozenEval>,
+    ran: Arc<Mutex<HashSet<ThreadId>>>,
+}
+
+impl FrozenEval for Recorded {
+    fn values(&self, x: &[f64], p: &[f64], t: f64) -> Result<Vec<Vec<f64>>, String> {
+        self.doc.values(x, p, t)
+    }
+    fn values_held(
+        &self,
+        held: &HeldElements,
+        x: &dyn Fn(usize) -> f64,
+        residual: Option<&[usize]>,
+        p: &[f64],
+        t: f64,
+    ) -> Result<ValuesWithResidual, String> {
+        self.ran.lock().unwrap().insert(std::thread::current().id());
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        self.doc.values_held(held, x, residual, p, t)
+    }
+    fn regime_elements(
+        &self,
+        reads: &[RegimeReads],
+        of: &[usize],
+    ) -> Option<(Arc<HeldElements>, bool)> {
+        self.doc.regime_elements(reads, of)
+    }
+    fn has_jacobian(&self) -> bool {
+        false
+    }
+    fn jacobian(&self, _: &[f64], _: &[f64], _: f64) -> Result<Entries, String> {
+        unreachable!()
+    }
+    fn jacobian_at(&self, _: &[f64], _: &[Vec<f64>], _: &[f64], _: f64) -> Result<Entries, String> {
+        unreachable!()
+    }
+    fn names(&self) -> &[String] {
+        self.doc.names()
+    }
+}
+
+/// Records the threads that run the groups of the schedule's first node.
+fn record_threads(spec: &mut RunSpec<f64>) -> Arc<Mutex<HashSet<ThreadId>>> {
+    let ran: Arc<Mutex<HashSet<ThreadId>>> = Arc::default();
+    let SNode::Sequence { children, .. } = &mut spec.schedule.root else {
+        panic!("expected a sequence");
+    };
+    let SNode::GroupedSubcycle {
+        tolerance: Some(tol),
+        ..
+    } = &mut children[0]
+    else {
+        panic!("expected a grouped subcycle under tolerance");
+    };
+    let locate = tol.locate.as_mut().unwrap();
+    locate.doc = Arc::new(Recorded {
+        doc: locate.doc.clone(),
+        ran: ran.clone(),
+    });
+    ran
 }

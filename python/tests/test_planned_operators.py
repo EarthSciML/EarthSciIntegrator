@@ -19,6 +19,7 @@ import made_plans
 from earthsci_integrator import ConfigError, UnsupportedError, load_plan, replay, run
 from earthsci_integrator.clock import build_clock, segment_inputs
 from earthsci_integrator.conformance.cases import Case, Plans, Suite, load_cases
+from earthsci_integrator.forcing import DataBuffer
 from earthsci_integrator.operators.bands import read_band
 from earthsci_integrator.operators.interface import DenseLayout, SparseBlockLayout
 from earthsci_integrator.operators.plan_problem import plan_problem
@@ -27,6 +28,7 @@ from earthsci_integrator.plan import load_plan_files
 from earthsci_integrator.problem import RunSpec, StateLayout
 from earthsci_integrator.program.carry import initial_carry
 from earthsci_integrator.program.context import build_context
+from earthsci_integrator.program.forcing import ForcingEpochs
 from earthsci_integrator.program.nodes import build_node
 from earthsci_integrator.program.segment import build_segment
 from planner import PLANNER, needs_compiler, needs_planner
@@ -312,7 +314,7 @@ def test_a_node_cannot_set_such_a_parameter(tmp_path):
 def with_data(directory, data):
     files = load_plan_files(made_plans.data_plan(directory, EXPLICIT))
     return RunSpec(
-        problem=plan_problem(files, {"M.s": data}),
+        problem=plan_problem(files, {"M.s": DataBuffer.constant("M.s", data)}),
         config=files.config,
         tspan=files.tspan,
         output_times=np.array([1.0]),
@@ -333,9 +335,12 @@ def test_one_trace_serves_other_parameters_and_data(tmp_path):
         return segment(carry, inputs)
 
     clock = build_clock(first, context)
-    for k, data in ((0.5, first.problem.forcing[0]), (2.0, np.array([0.0, -1.0, 5.0, 0.5]))):
+    for k, data in (
+        (0.5, first.problem.forcing[0].value(0)),
+        (2.0, np.array([0.0, -1.0, 5.0, 0.5])),
+    ):
         carry = initial_carry(context, first.problem.u0, np.array([k]), 0.0)
-        forcing = ((data,), (data,))
+        forcing = ForcingEpochs((data,))
         end = program(carry, segment_inputs(clock, context, 0, 1, capacity=1, forcing=forcing))
         # RK4 multiplies the distance to the steady state by a polynomial at each step.
         x = -k * 0.1
@@ -346,7 +351,7 @@ def test_one_trace_serves_other_parameters_and_data(tmp_path):
     # The run loop gives the same data to the same program.
     result = run(first)
     assert result.compilations == 1
-    data = first.problem.forcing[0]
+    data = first.problem.forcing[0].value(0)
     factor = (1 - 0.05 + 0.05**2 / 2 - 0.05**3 / 6 + 0.05**4 / 24) ** 10
     assert_close(result.final_state, 2 * data + (1 - 2 * data) * factor, 1e-13)
 
@@ -389,15 +394,6 @@ def edited(directory, change):
 def test_refusals_name_the_construct(change, message, tmp_path):
     plan = edited(made_plans.mixed_plan(tmp_path / "plan", EXPLICIT), change)
     with pytest.raises(UnsupportedError, match=message):
-        load_plan(plan)
-
-
-def test_data_that_changes_is_refused(tmp_path):
-    def change(raw):
-        raw["forcing"]["M.s"]["cadence"] = "discrete"
-
-    plan = edited(made_plans.data_plan(tmp_path / "plan", EXPLICIT), change)
-    with pytest.raises(UnsupportedError, match=r"data that changes during a run \(M\.s\)"):
         load_plan(plan)
 
 

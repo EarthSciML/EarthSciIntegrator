@@ -11,6 +11,7 @@ import pytest
 
 from earthsci_integrator import toy_problem
 from earthsci_integrator.adjoint.equations import AdjointEquations
+from earthsci_integrator.program.forcing import ForcingEpochs
 from exact_operators import cell_problem
 from plain_adjoint import with_products
 
@@ -43,7 +44,7 @@ def equations(names, wants_p=True):
         states=states,
         model=jnp.zeros(2 * CELLS),
         p=jnp.asarray(problem.p),
-        forcing=(),
+        forcing=ForcingEpochs(()),
         wants_p=wants_p,
     )
     return leaf, problem.u0[states]

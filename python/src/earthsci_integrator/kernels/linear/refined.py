@@ -1,4 +1,4 @@
-"""Iterative refinement, and factors in single precision (spec/methods.md §4.2, "Precision")."""
+"""Iterative refinement, and factors in single precision (spec/methods.md §4.5)."""
 
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, NamedTuple
@@ -25,9 +25,10 @@ class SingleFactors(NamedTuple):
 class SinglePrecisionBlockLU:
     """`block_lu` of an f64 matrix with factors in f32.
 
-    The rows are scaled as for factors in f64, but a matrix whose scaled rows do not fit the
-    range of f32 is not factored again without the scales. The right-hand side of each cell is
-    brought to a largest element of 1, so its own magnitude does not have to fit.
+    The rows are scaled as for factors in f64, but a matrix that then cannot be factored is not
+    factored again without the scales, which could only be further from the range of f32. The
+    right-hand side of each cell is brought to a largest element of 1, so its own magnitude does
+    not have to fit.
     """
 
     pivot: bool = True
@@ -69,7 +70,7 @@ class Refined:
     """`solver`, whose solutions are corrected `sweeps` times.
 
     A sweep solves for the residual of the solution with the same factors and adds what it
-    finds. The residual is formed in the precision of the matrix.
+    finds. The residual is formed in the precision of the matrix, and no sweep is left out.
     """
 
     solver: "LinearSolver"

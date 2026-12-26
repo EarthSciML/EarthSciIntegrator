@@ -241,6 +241,28 @@ impl Call {
 /// A pair `(μ_i, w_i)` of the second-order calls.
 pub type MuPair<'a, T> = (&'a [T], &'a [T]);
 
+/// Which forcing product a forcing cotangent comes from (spec/plan.md §6.6,
+/// D286): the first-order one (`vjp_forcing`, one input `w`), the
+/// second-order one (`hess_forcing`, the stage pairs), or the time
+/// derivative's (`ft_vjp_forcing`, one input `ν`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForcingKind {
+    Vjp,
+    Hess,
+    Ft,
+}
+
+impl ForcingKind {
+    /// The plan's document kind.
+    pub fn document(self) -> &'static str {
+        match self {
+            ForcingKind::Vjp => "vjp_forcing",
+            ForcingKind::Hess => "hess_forcing",
+            ForcingKind::Ft => "ft_vjp_forcing",
+        }
+    }
+}
+
 /// An additive term operator `f_k(u, p, t)` (§1, §3).
 ///
 /// `rhs`, `jvp_u` and `vjp_u` are required. The others have default bodies
@@ -434,24 +456,28 @@ pub trait Operator<T: Scalar>: Send + Sync {
     /// the calls that follow; a no-op without held inputs. A leaf calls it
     /// at the start of each of its steps, before its frozen operators.
     fn hold(&self, _u: &[T], _p: &[f64], _t: f64) {}
-    /// Visits the held slices used to key a kept Jacobian (D219, D284).
-    /// Returns false if the inputs cannot be keyed or the visitor stops.
-    fn visit_held_key(&self, _visit: &mut dyn FnMut(&[f64]) -> bool) -> bool {
+    /// [`Self::hold`] for leaves that make the calls `calls` alone: in a
+    /// cell scope only what those calls read has to be held
+    /// (spec/methods.md §18.5).
+    fn hold_for(&self, _calls: &[Call], u: &[T], p: &[f64], t: f64) {
+        self.hold(u, p, t);
+    }
+    /// Visits the held slices the rows of `calls` read, to key a kept
+    /// Jacobian (D219, D284): in a cell scope the elements the sample is
+    /// defined at. Returns false if the inputs cannot be keyed or the visitor
+    /// stops.
+    fn visit_held_key(&self, _calls: &[Call], _visit: &mut dyn FnMut(&[f64]) -> bool) -> bool {
         !self.holds()
     }
-    /// Whether, in the calling thread's cell scope, everything that reads
-    /// the operator's held inputs reads them at the scope's cells only, so
-    /// that evaluating them there is enough (spec/methods.md §18.5). True
-    /// of an operator without held inputs.
-    fn held_in_group(&self) -> bool {
+    /// The elements of each held input that the rows of `calls` at the
+    /// calling thread's cell scope read, by name; `None` for every element.
+    /// False when the operator cannot say.
+    fn held_reads(&self, _calls: &[Call], _visit: &mut dyn FnMut(&str, Option<&[usize]>)) -> bool {
         !self.holds()
     }
-    /// Additional elements read in this group by binding, or None for
-    /// an unresolved read. Called when held_in_group is false. Return
-    /// false if the bindings themselves are unknown.
-    fn visit_held_reads(&self, _visit: &mut dyn FnMut(&str, Option<&[usize]>)) -> bool {
-        false
-    }
+    /// Prepares [`Self::hold_for`] of `calls` inside groups of the sets
+    /// `sets`.
+    fn prepare_held(&self, _sets: &[String], _calls: &[Call]) {}
     /// The held input names, when the operator supports `hold_first` (D197).
     /// Return all held input names and implement [`Self::zero_held`] to opt
     /// into this policy. Operators that do not hold inputs need neither hook.
@@ -625,6 +651,20 @@ pub trait Operator<T: Scalar>: Send + Sync {
     /// `out += ∇_p (νᵀ ∂f_k/∂t)`.
     fn ft_vjp_p(&self, out: &mut [f64], u: &[T], p: &[f64], t: f64, nu: &[T]) {
         unimplemented!("{}: ft_vjp_p", self.name())
+    }
+    /// Whether a forcing gradient is being taken (D286) that this operator
+    /// may add to: one of the parameter-product calls is then followed by
+    /// [`forcing_cotangent`](Operator::forcing_cotangent).
+    fn forcing_active(&self) -> bool {
+        false
+    }
+    /// Adds the operator's cotangents with respect to the data-fed
+    /// parameters of the forcing gradient being taken, from its `kind`
+    /// product at `u` (the model state): `x` is `[w]` for
+    /// [`ForcingKind::Vjp`], `[ν]` for [`ForcingKind::Ft`] and the stage
+    /// pairs `[μ_1, w_1, μ_2, w_2, …]` for [`ForcingKind::Hess`].
+    fn forcing_cotangent(&self, kind: ForcingKind, u: &[T], p: &[f64], t: f64, x: &[&[T]]) {
+        let _ = (kind, u, p, t, x);
     }
 }
 

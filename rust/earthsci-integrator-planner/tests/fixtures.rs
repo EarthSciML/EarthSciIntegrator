@@ -42,6 +42,17 @@ const CASES: &[(&str, &str)] = &[
     ("toy_robertson", "adjoint_rodas4"),
     ("field_source", "auto"),
     ("reseact_mini", "adjoint_fields"),
+    ("reseact_mini", "adjoint_forcing"),
+    ("reseact_mini", "adjoint_forcing_rosenbrock"),
+    ("initial_condition", "auto"),
+    ("initial_condition", "fields_only"),
+    ("forcing_box", "tsit5"),
+    ("forcing_box", "rosenbrock"),
+    ("forcing_box", "backward_euler_linearized"),
+    ("forcing_box", "imex_linearized"),
+    ("initial_data", "all"),
+    ("initial_data", "params_only"),
+    ("initial_data", "fields_only"),
     ("reseact_mini", "adjoint_params"),
     ("reseact_mini", "adjoint_rosenbrock"),
     ("reseact_mini", "cell"),
@@ -96,6 +107,7 @@ const CASES: &[(&str, &str)] = &[
     ("block_steps", "newton_global"),
     ("block_steps", "newton_block"),
     ("block_steps", "ptc_block"),
+    ("salt_dip", "step_limit"),
     ("section_blocks", "newton_global"),
     ("section_blocks", "newton_block"),
     ("section_blocks", "ptc_block"),
@@ -260,6 +272,17 @@ fn planned_with(fixture: &str, case: &str, validate: Validate) -> Planned {
     };
     plan(&run_config(fixture, case), &options, &AstDiffBands)
         .unwrap_or_else(|e| panic!("{fixture}/{case}: {e}"))
+}
+
+#[test]
+fn rosenbrock_stages_exclude_linearized_steps() {
+    let ros = planned("forcing_box", "rosenbrock");
+    assert!(ros.rosenbrock_stages().contains_key("a"));
+    assert_eq!(ros.rosenbrock_stages(), ros.second_order_stages());
+
+    let be = planned("forcing_box", "backward_euler_linearized");
+    assert!(be.rosenbrock_stages().is_empty());
+    assert_eq!(be.second_order_stages()["a"], 1);
 }
 
 fn plan_observed_shape_variant(
@@ -1175,8 +1198,11 @@ fn probe_document_gives_each_terms_bands() {
     use earthsci_integrator_planner::{derived, model, runconfig, terms};
     for (fixture, case) in CASES {
         let rc = runconfig::read(&run_config(fixture, case)).unwrap();
-        let info = model::read(&rc).unwrap();
+        let mut info = model::read(&rc).unwrap();
         let ts = terms::terms(&info).unwrap();
+        // As in `plan()` (§4.1): a document declares the used data-fed
+        // parameters only, and one that an `ic` equation alone reads counts.
+        info.set_used(ts.iter().map(|t| &t.names));
         // The probe itself succeeds: planning does not fall back.
         let probe = testing::probe(&info, &ts)
             .unwrap()

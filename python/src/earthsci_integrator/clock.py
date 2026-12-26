@@ -7,22 +7,25 @@ all the invocations it occurs in at once, so the work is a few array operations 
 of the longest invocation, not per step of the run.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from typing import Any
 
 import numpy as np
 
-from .errors import ConfigError
-from .operators.interface import Forcing
-from .problem import RunSpec
-from .program.carry import ForcingEpochs, SegmentInputs, SolutionTable, StepTable
+from .errors import ConfigError, UnsupportedError
+from .output_checks import describe
+from .problem import Problem, RunSpec
+from .program.carry import SegmentInputs, SolutionTable, StepTable
 from .program.context import BuildContext, visits_per_macro_step
+from .program.forcing import ForcingEpochs
 from .program.step_counts import FixedStepCalls, counted_by_host
 from .schedule import (
     EveryNode,
+    MaximumLimit,
     ScheduleNode,
     SequenceNode,
+    SolveNode,
     SplitExplicitNode,
     StepOptions,
     StrangNode,
@@ -103,7 +106,7 @@ class LeafSteps:
     computed: np.ndarray
     """bool: false for a stop step too short to compute, whose table row has size 0."""
     output: np.ndarray
-    """int64: the position in `RunSpec.output_times` of the output that falls on the end
+    """int64: the position in `RunClock.output_times` of the output that falls on the end
     of the step, inside a macro step, or -1."""
     clip: np.ndarray | None = None
     """int64: the row of `clipped` for each step, or -1 for one that clipped nothing. `None`
@@ -149,12 +152,31 @@ class RunClock:
     subcycles: tuple[LeafSteps, ...]
     """Indexed by `BuildContext.subcycle_numbers`."""
     output_times: np.ndarray
-    """f64: `RunSpec.output_times`."""
+    """f64: every time at which the state is handed to the host, ascending: those of
+    `RunSpec.output_times` and of the output streams."""
+    reported: np.ndarray
+    """bool: whether each output time is one of `RunSpec.output_times`."""
+    stream_outputs: tuple[np.ndarray, ...]
+    """For each output stream, the positions in `output_times` of its records after the first."""
+    accepted_times: np.ndarray
+    """f64: the time that the run reaches at each output time, which is the macro-step boundary
+    that it falls on, if any. The records of streams have these."""
     output_steps: np.ndarray
     """int64: for each output time, the macro steps completed when it is reached. An
-    output inside a macro step has the number completed at the end of that step."""
+    output inside a macro step has the number completed at the end of that step. -1 if limits
+    choose the macro steps."""
+    output_ends: np.ndarray
+    """f64: the macro-step boundary at which the host takes each output, its own time or the
+    end of the macro step that it falls in."""
     output_inside: np.ndarray
     """bool: whether each output falls inside a macro step."""
+    restart_times: np.ndarray
+    """f64: the macro-step boundaries at which a restart file is written, ascending."""
+    changes: np.ndarray = field(default_factory=lambda: np.empty(0))
+    """f64: the times inside macro steps at which data changes, ascending."""
+    cuts: np.ndarray = field(default_factory=lambda: np.empty(0))
+    """f64: the times inside macro steps at which the host acts, ascending: `changes` and the
+    times of the streams' records."""
     solutions: tuple[RecordedSolutions, ...] = ()
     """Those of a replay's tape, indexed by `BuildContext.solve_numbers`."""
 
@@ -166,7 +188,7 @@ def stop_times(spec: RunSpec) -> np.ndarray:
     not `step.hit` names their source (spec/device.md §1): the output times, the restart
     times and the times a forcing buffer changes. The multiples of `hit_multiples`, which
     count from time zero, are added (spec/run-config.md §5). A problem has no event times,
-    so `events` adds nothing.
+    so `events` adds nothing. The record times of output streams are not among them.
     """
     t0, tf = spec.tspan
     config = spec.config
@@ -182,6 +204,73 @@ def stop_times(spec: RunSpec) -> np.ndarray:
         )
     times = np.unique(np.concatenate(sources))
     return times[(times > t0) & (times <= tf)]
+
+
+def sample_slots(clock: RunClock) -> np.ndarray:
+    """Return the slot of `Records.samples` that holds each output when its macro step ends, or
+    -1 for an output on a macro-step boundary."""
+    steps = clock.output_steps[clock.output_inside]
+    slots = np.full(clock.output_steps.size, -1)
+    slots[clock.output_inside] = np.arange(steps.size) - np.searchsorted(steps, steps)
+    return slots
+
+
+def _placed(stops: np.ndarray, times: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Return the tstops with `times` among them, and the tstop that each of `times` is.
+
+    One within the landing tolerance of a tstop is that tstop, the nearest one, and any other
+    becomes a tstop too (spec/run-config.md §7.3).
+    """
+    above = np.searchsorted(stops, times)
+    near = stops[np.clip([above - 1, above], 0, stops.size - 1)]
+    nearest = near[np.argmin(np.abs(near - times), axis=0), np.arange(times.size)]
+    falls = np.abs(nearest - times) <= landing_tolerance(np, nearest, times)
+    placed = np.where(falls, nearest, times)
+    return np.union1d(stops, placed), placed
+
+
+def _with_streams(
+    spec: RunSpec, stops: np.ndarray
+) -> tuple[np.ndarray, np.ndarray, tuple[np.ndarray, ...]]:
+    """Return the tstops with those of the streams, the output times and each stream's own."""
+    streams = []
+    for sink in spec.config.output.sinks if spec.config.output is not None else ():
+        times = np.array(sink.times, dtype=float)
+        stops, placed = _placed(stops, times)
+        streams.append(placed)
+    outputs = np.unique(np.concatenate([spec.output_times, *streams]))
+    return stops, outputs, tuple(streams)
+
+
+def _stream_outputs(
+    spec: RunSpec,
+    output_times: np.ndarray,
+    stream_times: tuple[np.ndarray, ...],
+    accepted_times: np.ndarray,
+) -> tuple[np.ndarray, ...]:
+    """Return `RunClock.stream_outputs`, after checking that no two records share a time."""
+    positions = tuple(np.searchsorted(output_times, times) for times in stream_times)
+    for number, own in enumerate(positions):
+        shared = np.flatnonzero(np.diff(accepted_times[own]) <= 0)
+        if shared.size > 0:
+            assert spec.config.output is not None
+            raise ConfigError(
+                f"the stream {describe(spec.config.output.sinks[number])}: successive records "
+                f"share the stop at t = {accepted_times[own][shared[0]]}"
+            )
+    return positions
+
+
+def _restart_times(spec: RunSpec, bounds: np.ndarray) -> np.ndarray:
+    """Return the macro-step boundary at which each restart file is written."""
+    times = np.array(spec.config.restart.times if spec.config.restart is not None else (), float)
+    steps = boundary_of(times, bounds)
+    if np.any(steps < 0):
+        raise ConfigError(
+            f"the restart time {times[steps < 0][0]} is not on a boundary of the macro steps of "
+            f"step.dt = {spec.config.step.dt}"
+        )
+    return bounds[steps]
 
 
 def macro_steps(t0: float, tf: float, dt: float, stops: np.ndarray) -> MacroSteps:
@@ -216,7 +305,7 @@ def _snapped(bounds: np.ndarray, stops: np.ndarray) -> np.ndarray:
     return np.where(np.abs(stop - bounds) <= landing_tolerance(np, stop, bounds), stop, bounds)
 
 
-def _boundary_of(times: np.ndarray, bounds: np.ndarray) -> np.ndarray:
+def boundary_of(times: np.ndarray, bounds: np.ndarray) -> np.ndarray:
     """Return the number of the boundary after t0 that each time falls on, or -1."""
     above = np.clip(np.searchsorted(bounds, times), 1, bounds.size - 1)
     result = np.full(times.size, -1)
@@ -300,35 +389,53 @@ def build_clock(spec: RunSpec, context: BuildContext) -> RunClock:
     boundaries are products instead (`macro_steps`).
 
     Raises `ConfigError` when a stop falls inside a macro step, unless the schedule is a
-    single leaf with a `dt` of its own, which lands on it.
+    single leaf with a `dt` of its own, which lands on it. Raises `UnsupportedError` for an
+    `every` node whose interval begins in an epoch of the data before that of the macro step.
     """
-    stops = stop_times(spec)
+    catches_up = spec.forcing_times.size > 0 and len(context.every_numbers) > 0
     if context.has_limited_steps:
-        return _limited_clock(spec, stops)
-    return clock_over(spec, context, _macro_steps(spec, stops), stops)
+        if catches_up:
+            _refuse_older_data(spec, (), np.empty(0))
+        return _limited_clock(spec)
+    stops, *_ = _with_streams(spec, stop_times(spec))
+    macro = _macro_steps(spec, stops)
+    clock = clock_over(spec, context, macro, stops)
+    if catches_up:
+        _refuse_older_data(spec, schedule_visits(context, macro.bounds), macro.bounds)
+    return clock
 
 
-def _limited_clock(spec: RunSpec, stops: np.ndarray) -> RunClock:
+def _limited_clock(spec: RunSpec) -> RunClock:
     """Return the times of a run whose macro steps are chosen as it goes.
 
     The host then knows the stops only. All of them end a macro step.
     """
+    config, t0 = spec.config, spec.tspan[0]
     firings = [
         firing_times(node, *spec.tspan)
-        for node in walk(spec.config.schedule)
+        for node in walk(config.schedule)
         if isinstance(node, EveryNode)
     ]
-    stops = np.unique(np.concatenate([stops, *firings]))
-    outputs = spec.output_times.size
+    others = stop_times(replace(spec, config=replace(config, restart=None)))
+    stops = np.unique(np.concatenate([others, *firings]))
+    restarts = np.array(config.restart.times if config.restart is not None else (), float)
+    stops, restarts = _placed(stops, restarts)
+    stops, output_times, stream_times = _with_streams(spec, stops)
+    outputs = output_times.size
     return RunClock(
         macro=MacroSteps(bounds=np.array(spec.tspan), reasons=("tstop",)),
         stops=stops,
         stop_is_output=np.zeros(stops.size, bool),
         leaves=(),
         subcycles=(),
-        output_times=spec.output_times,
+        output_times=output_times,
+        reported=np.isin(output_times, spec.output_times),
+        stream_outputs=_stream_outputs(spec, output_times, stream_times, output_times),
+        accepted_times=output_times,
         output_steps=np.full(outputs, -1),
+        output_ends=output_times,
         output_inside=np.zeros(outputs, bool),
+        restart_times=restarts[restarts > t0],
     )
 
 
@@ -339,17 +446,20 @@ def clock_over(
 
     The steps of a leaf and the substeps of a node that the host cannot know are left out.
     """
+    stops, output_times, stream_times = _with_streams(spec, stops)
     root = spec.config.schedule
-    boundary = _boundary_of(stops, macro.bounds)
+    boundary = boundary_of(stops, macro.bounds)
     inside = stops[boundary < 0]
     if inside.size > 0 and not (isinstance(root, StepOptions) and not root.takes_one_step):
         raise ConfigError(
             f"the stop at {inside[0]} is not on a boundary of the macro steps of step.dt = "
             f"{spec.config.step.dt}, and the schedule is not a single leaf that lands on it"
         )
-    on_boundary = _boundary_of(spec.output_times, macro.bounds)
+    on_boundary = boundary_of(output_times, macro.bounds)
     output_inside = on_boundary < 0
-    outputs = np.where(output_inside, spec.output_times, np.nan)
+    outputs = np.where(output_inside, output_times, np.nan)
+    accepted_times = np.where(output_inside, output_times, macro.bounds[on_boundary])
+    output_steps = np.where(output_inside, np.searchsorted(macro.bounds, output_times), on_boundary)
     visits = schedule_visits(context, macro.bounds)
     leaves = {
         node.id: _leaf_steps(node, visits, inside, outputs)
@@ -361,18 +471,96 @@ def clock_over(
         for node in walk(root)
         if isinstance(node, SubcycleNode) and node.id in context.subcycle_numbers
     }
+    changes = np.intersect1d(inside, spec.forcing_times)
     return RunClock(
         macro=macro,
         stops=np.where(boundary < 0, stops, macro.bounds[boundary]),
-        stop_is_output=(boundary < 0) & np.isin(stops, spec.output_times),
+        stop_is_output=(boundary < 0) & np.isin(stops, output_times),
         leaves=tuple(leaves[node_id] for node_id in context.table_numbers),
         subcycles=tuple(subcycles[node_id] for node_id in context.subcycle_numbers),
-        output_times=spec.output_times,
-        output_steps=np.where(
-            output_inside, np.searchsorted(macro.bounds, spec.output_times), on_boundary
-        ),
+        output_times=output_times,
+        reported=np.isin(output_times, spec.output_times),
+        stream_outputs=_stream_outputs(spec, output_times, stream_times, accepted_times),
+        accepted_times=accepted_times,
+        output_steps=output_steps,
+        output_ends=macro.bounds[output_steps],
         output_inside=output_inside,
+        restart_times=_restart_times(spec, macro.bounds),
+        changes=changes,
+        cuts=np.union1d(changes, np.intersect1d(inside, np.concatenate([[], *stream_times]))),
     )
+
+
+def _refuse_older_data(spec: RunSpec, visits: tuple[Visit, ...], bounds: np.ndarray) -> None:
+    """Refuse a node that an `every` node runs from an epoch before that of the macro step.
+
+    A step from there would cross the start of an epoch. The specification has no step do so
+    (spec/methods.md §10), but lets only a leaf that is the whole schedule land on such a time
+    (§3.3), and does not say what a step that crosses it reads. A solve is evaluated at the start
+    of its interval (§15.1), whose data the device no longer has. Maps are evaluated in the macro
+    step, so they are not concerned.
+
+    Without visits of a node, it is refused if its `every` node fires after a change at all,
+    because the firing before has most likely ended earlier than the change.
+    """
+    for every in walk(spec.config.schedule):
+        if not isinstance(every, EveryNode):
+            continue
+        fires = firing_times(every, *spec.tspan)
+        for node in walk(every.child):
+            changes = _snapped(_changes_of(node, spec), bounds)
+            if changes.size == 0:
+                continue
+            own = [visit for visit in visits if visit.node.id == node.id]
+            crosses = not own and np.any((fires >= changes[0]) & (fires < spec.tspan[1]))
+            for visit in own:
+                begins, runs = (
+                    np.searchsorted(changes, times, side="right")
+                    for times in (visit.t0, bounds[visit.macro])
+                )
+                crosses |= np.any(begins < runs)
+            if crosses:
+                raise UnsupportedError(
+                    "data that changes in the interval of an every node", node.id
+                )
+
+
+def _changes_of(node: ScheduleNode, spec: RunSpec) -> np.ndarray:
+    """Return the times after the start of a run at which data changes that a node reads.
+
+    It is data that the node reads in steps from the start of its interval, or there. What does
+    not say which buffers it reads is taken to read all of them.
+    """
+    buffers, (t0, tf) = spec.problem.forcing, spec.tspan
+    reads: set[int] = set()
+    for each in _evaluated_from_the_start(node, spec.problem):
+        reads.update(getattr(each, "buffers", range(len(buffers))))
+    times = [buffer.times for number, buffer in enumerate(buffers) if number in reads]
+    changes = np.unique(np.concatenate([np.empty(0), *times]))
+    return changes[(changes > t0) & (changes <= tf)]
+
+
+def _evaluated_from_the_start(node: ScheduleNode, problem: Problem) -> list[Any]:
+    """Return what a node itself evaluates at the start of its interval or in steps from there.
+
+    What the problem does not have is `None`.
+    """
+    match node:
+        case StepOptions():
+            return [problem.operators.get(name) for name in node.evaluated]
+        case SplitExplicitNode():
+            maps = [problem.maps.get(name) for name in node.stage_map]
+            return [*(problem.operators.get(name) for name in node.operators), *maps]
+        case SolveNode():
+            equations = problem.algebraic.get(node.operator)
+            others = equations.evaluated if equations is not None else ()
+            return [problem.operators.get(node.operator), *others]
+        case SubcycleNode():
+            limits = [limit for limit in node.limits if not isinstance(limit, MaximumLimit)]
+            return [problem.limits.get(limit.source) for limit in limits]
+        case SequenceNode():
+            return [handed.sample for handed in problem.handed if handed.node == node.id]
+    return []
 
 
 def _macro_steps(spec: RunSpec, stops: np.ndarray) -> MacroSteps:
@@ -508,7 +696,7 @@ def segment_inputs(
     count: int,
     *,
     capacity: int,
-    forcing: tuple[Forcing, Forcing] = ((), ()),
+    forcing: ForcingEpochs | None = None,
     kept: np.ndarray | None = None,
 ) -> SegmentInputs:
     """Return the inputs for `count` macro steps from number `first`, padded.
@@ -526,7 +714,8 @@ def segment_inputs(
     last = first + count
     sizes_of_tables, stop_size = table_sizes(clock, capacity)
     bounds = clock.macro.bounds
-    in_segment = (clock.stops > bounds[first]) & (clock.stops <= bounds[last])
+    start, end = np.searchsorted(clock.stops, bounds[[first, last]], side="right")
+    in_segment = slice(start, end)
     stops = clock.stops[in_segment]
 
     def table(leaf: LeafSteps, invocations: int, rows: int, clips: int) -> StepTable:
@@ -539,7 +728,7 @@ def segment_inputs(
         return StepTable(
             steps=_padded(leaf.steps[calls], invocations + 1, 0, np.int32),
             t=_padded(leaf.t[steps], rows + 1, bounds[last]),
-            h=_padded(np.where(leaf.computed, leaf.h, 0.0)[steps], rows + 1, 0.0),
+            h=_padded(np.where(leaf.computed[steps], leaf.h[steps], 0.0), rows + 1, 0.0),
             sample=_padded(_slots(leaf.output[steps] >= 0), rows + 1, -1, np.int32),
             clip=clip,
             clipped=clipped,
@@ -565,7 +754,7 @@ def segment_inputs(
         stops=_padded(stops, stop_size + 1, bounds[last]),
         stop_count=as_array(stops.size, np.int32),
         stop_sample=_padded(_slots(clock.stop_is_output[in_segment]), stop_size + 1, -1, np.int32),
-        forcing=ForcingEpochs(*forcing),
+        forcing=ForcingEpochs(()) if forcing is None else forcing,
         initial_floor=as_array(eps(np, bounds[0])),
         checkpoint_slot=(
             None
@@ -584,7 +773,7 @@ def limited_inputs(
     count: int,
     *,
     capacity: int,
-    forcing: tuple[Forcing, Forcing] = ((), ()),
+    forcing: ForcingEpochs | None = None,
     kept: np.ndarray | None = None,
 ) -> SegmentInputs:
     """Return the inputs for at most `count` macro steps from number `first`, at `t`.
@@ -607,7 +796,7 @@ def limited_inputs(
         stops=_padded(stops, most + 1, np.inf),
         stop_count=as_array(stops.size, np.int32),
         stop_sample=as_array(np.full(most + 1, -1, np.int32)),
-        forcing=ForcingEpochs(*forcing),
+        forcing=ForcingEpochs(()) if forcing is None else forcing,
         initial_floor=as_array(eps(np, clock.macro.bounds[0])),
         until=as_array(until, np.float64),
         checkpoint_slot=(None if kept is None else _padded(_slots(kept), capacity, -1, np.int32)),
@@ -644,6 +833,7 @@ def fixed_step_rhs_calls(clock: RunClock, context: BuildContext, last: int, firs
         if calls.reuses:
             follows = np.ones(leaf.t.size, bool)
             follows[leaf.first_step[:-1][leaf.steps > 0]] = False
+            follows[np.isin(leaf.t, clock.changes)] = False
             reused = follows[steps][1:] & computed[1:] & computed[:-1]
             if calls.same_size:
                 reused &= h[1:] == h[:-1]

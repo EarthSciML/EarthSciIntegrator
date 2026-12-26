@@ -40,6 +40,8 @@ class ToyResidual:
     held: _Values = field(default_factory=dict)
     depends_on_t = False
     reads = None
+    buffers = frozenset[int]()
+    """The numbers of the forcing buffers it reads."""
 
     @property
     def writes(self) -> np.ndarray:
@@ -67,6 +69,7 @@ class ToyObserveds:
     frozen: HoldingOperator | None = None
     residual: Callable[[jax.Array, jax.Array, _Values], jax.Array] | None = None
     """G, where one evaluation is to give both."""
+    buffers = frozenset[int]()
 
     def given(self, values: _Values) -> "ToyObserveds":
         return self

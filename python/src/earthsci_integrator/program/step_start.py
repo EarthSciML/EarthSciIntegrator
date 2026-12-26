@@ -164,7 +164,7 @@ class StepStart:
         fault = no_document_fault()
         if not self.held and not self.frozen:
             return equations, last, fault
-        model, p, forcing = equations.place(u), equations.parameters(h), equations.forcing
+        model, p, forcing = equations.place(u), equations.parameters(h), equations.forcing.at_start
         end = t + (h if extent is None else extent)
 
         given: dict[str, Mapping[str, jax.Array]] = {}

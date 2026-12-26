@@ -11,13 +11,24 @@ from pathlib import Path
 import numpy as np
 from jsonschema import Draft202012Validator
 
-from ..adjoint import gradient
-from ..errors import IntegratorError, RunError, UnsupportedError
+from ..adjoint import Gradient, gradient
+from ..adjoint.objective import adjoint_of, differentiated
+from ..errors import ConfigError, IntegratorError, RunError, UnsupportedError
 from ..host.driver import run
 from ..host.results import ForwardRun, write_result
+from ..host.streams import discard
 from ..host.tape import write_tape
-from ..problem import RunOptions
-from .cases import Case, Plans, Suite, build_case, load_cases, load_expected, skipped_construct
+from ..problem import RunOptions, RunSpec
+from .cases import (
+    Case,
+    Plans,
+    Suite,
+    build_case,
+    load_cases,
+    load_expected,
+    load_suite,
+    skipped_construct,
+)
 from .checks import check_case, gradient_refusal, reason_not_made
 
 
@@ -39,6 +50,8 @@ def run_case(case: Case, out: str | PathLike[str], plans: Plans | None = None) -
     for path in (result_path, tape_path):
         path.unlink(missing_ok=True)
     spec, made = build_case(case, options=RunOptions(history=True), plans=plans), None
+    for sink in spec.config.output.sinks if spec.config.output is not None else ():
+        discard(sink)
     if spec.config.adjoint is not None and gradient_refusal(spec) is None:
         made = gradient(spec)
     result = run(spec) if made is None else made.run
@@ -48,15 +61,35 @@ def run_case(case: Case, out: str | PathLike[str], plans: Plans | None = None) -
     if tape is None:
         raise RunError("the run kept no tape")
     result_path.parent.mkdir(parents=True, exist_ok=True)
-    derivative = None if made is None else (made.functional, {"u0": made.u0, "p": made.p})
+    columns: np.ndarray | slice = slice(None)
     if case.layout is not None:
         columns = np.concatenate([spec.problem.layout.positions(name) for name in case.layout])
         result = replace(result, states=result.states[:, columns])
-        if made is not None and made.u0 is not None:
-            derivative = made.functional, {"u0": made.u0[columns], "p": made.p}
+    derivative = None
+    if made is not None:
+        u0 = None if made.u0 is None else made.u0[columns]
+        derivative = made.functional, {"u0": u0, "p": _matched(made, spec, case)}
     write_result(result, case.id, result_path, derivative=derivative)
     write_tape(tape, tape_path)
     return result
+
+
+def _matched(made: Gradient, spec: RunSpec, case: Case) -> np.ndarray | None:
+    """Return the derivatives by the parameters that `adjoint.wrt` matches, and no others.
+
+    Those of a plan are in the order of the case's parameters, without those that a
+    hand-written problem has not.
+    """
+    if made.p is None:
+        return None
+    _, matched = differentiated(adjoint_of(spec), spec.problem)
+    order = list(range(made.p.size))
+    if case.parameters is not None:
+        names = [name.rpartition(".")[2] for name in spec.problem.param_names]
+        if any(names.count(name) != 1 for name in case.parameters):
+            raise ConfigError(f"the plan of case {case.id!r} has the parameters {names}")
+        order = [names.index(name) for name in case.parameters]
+    return made.p[[i for i in order if matched[i]]]
 
 
 def run_cases(cases: Sequence[Case], out: Path, plans: Plans | None = None) -> int:
@@ -143,11 +176,11 @@ def check_cases(suite: Suite, cases: Sequence[Case], out: Path, plans: Plans | N
 def main(arguments: Sequence[str] | None = None) -> int:
     """Run the command line and return its exit status.
 
-    `plan --suite m2 --plans DIR --planner PROGRAM [--only ID ...]` makes the plans of the
+    `plan --suite NAME --plans DIR --planner PROGRAM [--only ID ...]` makes the plans of the
     suite whose cases run from plans.
     `run --suite NAME --out DIR [--only ID ...]` runs cases and writes their files.
     `check --suite NAME --out DIR [--only ID ...]` makes their checks on those files, and
-    compares what runs and what is skipped with the checked-in list. For suite m2, both
+    compares what runs and what is skipped with the checked-in list. For suites m2 and output, both
     take the plans with `--plans DIR`, and `run` also runs the cases of suite m1 that the
     checks compare with. Each command returns 1 when a case fails.
     """
@@ -163,7 +196,7 @@ def main(arguments: Sequence[str] | None = None) -> int:
     ):
         command = commands.add_parser(name, help=text, description=text)
         with_plans = name == "plan"
-        command.add_argument("--suite", choices=["m1", "m2"], required=True)
+        command.add_argument("--suite", choices=["m1", "m2", "output"], required=True)
         command.add_argument("--plans", type=Path, required=with_plans, metavar="DIR")
         if with_plans:
             command.add_argument("--planner", type=Path, required=True, metavar="PROGRAM")
@@ -172,13 +205,15 @@ def main(arguments: Sequence[str] | None = None) -> int:
         command.add_argument("--only", nargs="+", metavar="CASE", help="the ids of some cases")
     options = parser.parse_args(arguments)
     suite = Suite.find(options.suite)
-    cases = load_cases(suite.cases)
+    cases = load_suite(suite)
     if options.only is not None:
         if unknown := sorted(set(options.only) - {case.id for case in cases}):
             parser.error(f"suite {suite.name} has no case {', '.join(unknown)}")
         cases = tuple(case for case in cases if case.id in options.only)
-    if suite.name == "m2" and options.plans is None:
-        parser.error("the cases of suite m2 run from plans: give their directory with --plans")
+    if suite.name != "m1" and options.plans is None:
+        parser.error(
+            f"the cases of suite {suite.name} run from plans: give their directory with --plans"
+        )
     plans = None if options.plans is None else Plans(suite, options.plans)
     if options.command == "plan":
         assert plans is not None

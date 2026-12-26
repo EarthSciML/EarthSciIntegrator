@@ -1,6 +1,6 @@
 # EarthSciIntegrator specification
 
-**Spec version 0.1.0** (M0 draft, 2026-10-23).
+**Spec version 0.1.0** (M0 draft, 2026-10-23), and **0.2.0**, which is 0.1.0 with recorded lifts (run-config.md §7.7, plan.md §7.8).
 
 One spec, implemented natively in Julia ([`../julia/EarthSciIntegrator.jl`](../julia/EarthSciIntegrator.jl)) and Rust ([`../rust`](../rust)), checked against each other by a shared conformance suite ([`../tests/conformance`](../tests/conformance)) (D1, D8). A third runtime, in Python on JAX ([`../python`](../python)), is under construction (D292): it runs the fixed-step explicit conformance cases on the hand-written toy problems and names every construct it cannot run yet. The design and its reasons are in [`../docs/architecture.md`](../docs/architecture.md) and [`../docs/decisions.md`](../docs/decisions.md); this directory holds what implementations must do.
 
@@ -26,17 +26,17 @@ Chapters still to come: linear and nonlinear solvers beyond what methods.md stat
 
 ## Upstream versions
 
-The implementations use these sibling releases. Conformance tier 0 pins the EarthSciAST Python binding to `earthsci-ast==0.22.0`.
+The implementations use these sibling releases. Conformance tier 0 pins the EarthSciAST Python binding to `earthsci-ast==0.23.0`.
 
 | Package | Version | Used for |
 |---|---|---|
-| EarthSciAST (Julia, Rust, Python bindings) | 0.22, esm format 2.6.0 | loading, flattening with per-term provenance (U2), the reaction lowering of esm-libraries-spec §4.6.2 and the lifted states' index sets, `solver.external` (U1), `solver.time_span` and `resolve_time_span` (U16), right-hand-side kernels, the public reentrant right-hand side `rhs_program` (U4), the optimization-pass switches and records (`passes`, `optimization_passes`, `PassRecord`; D249), the clock accessors `time_origin` and `timestamp_to_seconds`, Rust's `initial_state` |
-| EarthSciASTDiff (Julia, Rust) | 0.9.5 | band models, structure-only band lists (`jacobian_bands(...; coefficients = false)`, Rust `jacobian_structure_view`), structure classes, the evaluation document with subtree sharing (the Jacobian document, spec/plan.md §6.2), the block factorization plan (`plan_factorization`, `serialize_plan`), Rust's `sysview_flat`, `stable_json` (spec/plan.md §0.2) |
+| EarthSciAST (Julia, Rust, Python bindings) | 0.23, esm format 2.7.0 | loading, flattening with per-term provenance (U2), the reaction lowering of esm-libraries-spec §4.6.2 and the lifted states' index sets, `solver.external` (U1), `solver.time_span` and `resolve_time_span` (U16), right-hand-side kernels, the public reentrant right-hand side `rhs_program` (U4), the optimization-pass switches and records (`passes`, `optimization_passes`, `PassRecord`; D249), the clock accessors `time_origin` and `timestamp_to_seconds`, Rust's `initial_state` |
+| EarthSciASTDiff (Julia, Rust) | 0.9.6 | band models, structure-only band lists (`jacobian_bands(...; coefficients = false)`, Rust `jacobian_structure_view`), structure classes, the evaluation document with subtree sharing (the Jacobian document, spec/plan.md §6.2), the block factorization plan (`plan_factorization`, `serialize_plan`), Rust's `sysview_flat`, `stable_json` (spec/plan.md §0.2) |
 
 ## Conventions
 
 - **MUST**, **MUST NOT** and **MAY** are normative. Paragraphs marked *informative*, *assumption* or *open question* are not.
-- Decisions are cited as D*n* ([`../docs/decisions.md`](../docs/decisions.md)), architecture sections as "architecture §*n*", and upstream asks as U*n* ([`../docs/rfcs/`](../docs/rfcs/)).
+- Decisions made before the decision log was frozen are cited as D*n* ([`../docs/decisions.md`](../docs/decisions.md)); newer ones are stated, with their reasons, in the section they govern and have no number. Architecture sections are cited as "architecture §*n*", and upstream asks as U*n* ([`../docs/rfcs/`](../docs/rfcs/)).
 - A chapter's statements about the model refer to the flattened model EarthSciAST produces.
 
 ## Versioning

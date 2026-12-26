@@ -29,7 +29,7 @@ A device stepper runs a plan's schedule as compiled programs on one device, an a
 The host acts on a run only at stops (D293). At a stop it:
 
 1. reads the status word of the program call that ended there, one per call;
-2. downloads the fields an output due there asks for (§11), the record buffers (§9), and the checkpoint contents when a restart file is due (§12);
+2. downloads the fields an output due there asks for (§11), any record buffers (§9), and the checkpoint contents when a restart file is due (§12);
 3. uploads the next forcing epoch's buffers, and the inputs of the next segment.
 
 Nothing crosses between host and device per macro step, per step, per stage or per iteration. In particular no accept or reject decision, convergence test, limit, solve or fallback is made on the host.
@@ -54,7 +54,9 @@ A segment program is a pure function. Its inputs are:
 | step controls | the stop, the tstops before it, the number of steps, and the step and stage times a fixed-step schedule takes as data (§5.1) |
 | index tables | the cells or columns of each lane, and the shard compositions |
 
-Its outputs are the new state (the same parts), the record buffers with their fill counts, the values §11 names, and the status word.
+At a stop inside a macro step, the returned state also carries the live root invocation on the device. The next call resumes it with the same macro-step end, per-unit progress, method and divided-difference history, switching modes, controller state, counts and remaining attempt budget. It keeps the original macro-step start state and time for §8.2 across all such stops. Only completion of the invocation commits the macro step. This carry is never a restart file.
+
+Its outputs are the new state (the same parts), aggregate counts, any requested record buffers with their fill counts, the values §11 names, and the status word.
 
 The number of steps is an input, or follows from the carry. It is never fixed by the compiled program.
 
@@ -72,7 +74,7 @@ A segment runs until the first of:
 2. a record buffer is full (§9), or the step data of a fixed-step schedule (§5.1), whose capacity is fixed too, runs out;
 3. a fault with no specified recovery (§8.2).
 
-An early end for reason 2 loses nothing: the host drains the buffers, supplies the next step data, and calls the program again from the state it returned. The run is the one a program of larger capacity gives, to the written tolerances (§15). Such an end falls only on a macro-step boundary, so a program never has to resume inside a nested schedule:
+An early end for reason 2 loses nothing: the host drains the buffers, supplies the next step data, and calls the program again from the state it returned. The run is the one a program of larger capacity gives, to the written tolerances (§15). Such an end falls only on a macro-step boundary. For the capacity rules below, an interior stop splits a root invocation into pieces. Apply the rules to each piece as a whole, using the continuation of §3.1 at its start. A piece starting at an interior stop always starts with empty buffers, so if it overflows, retry from that stop with larger capacity or refuse the run. Never repeat an output.
 
 - A macro step whose records do not fit in what is left of a buffer is rolled back: its work and its records are discarded, and the segment ends at the boundary before it. The next call takes that macro step again, with empty buffers.
 - The host passes step data for whole macro steps only.
@@ -157,7 +159,7 @@ Each is taken for the lane or block that needs it, under the condition its secti
 
 ### 8.2 Faults
 
-A **fault** is a failure with no specified recovery left: a return code of spec/methods.md §12 other than `Success`, or a failed fail-closed check of a document. It ends the segment and the run. The host reads the status word, drains the record buffers, and reports the failure with the specification's return code, naming the node and, under `cell` or `shard`, the unit. A check's failure is an error rather than a code and takes precedence as spec/partitioning.md §2.3 says.
+A **fault** is a failure with no specified recovery left: a return code of spec/methods.md §12 other than `Success`, or a failed fail-closed check of a document. It ends the segment and the run. The host reads the status word, drains any record buffers, and reports the failure with the specification's return code, naming the node and, under `cell` or `shard`, the unit. A check's failure is an error rather than a code and takes precedence as spec/partitioning.md §2.3 says.
 
 **What a failed run returns** (D301). The caller gets:
 
@@ -188,7 +190,8 @@ A runtime that also has a host stepper MAY handle a condition its program does n
 
 ## 9. The tape and replay
 
-- **Record buffers.** A segment writes what spec/tape.md §2 records into record buffers of fixed capacity: accepted steps, counts, return codes, per-cell and per-shard records, converged unknowns, active sets, `recover` actions, clip and map masks, switching modes, macro-step sizes and reasons. The checkpoints of a run that keeps its history (spec/tape.md §4) are records too. The host drains the buffers at the end of the segment and writes the tape's paths and order (spec/tape.md §1). The form in the buffers is the runtime's own.
+- **History.** Only records retained under spec/tape.md §4 occupy record buffers and count toward their capacity (§3.3). A forward-only run without history aggregates accepted and rejected counts on the device, keeps the initial and final checkpoints and supplies requested outputs, restarts and profile data. It MUST NOT require a step tape or transfer discarded records. With no buffered records there is no drain or record-capacity limit.
+- **Record buffers.** For full history a segment writes what spec/tape.md §2 records into record buffers of fixed capacity: accepted steps, counts, return codes, per-cell and per-shard records, converged unknowns, active sets, `recover` actions, clip and map masks, switching modes, macro-step sizes and reasons. The checkpoints of a run that keeps its history (spec/tape.md §4) are records too. The host drains the buffers at the end of the segment and writes the tape's paths and order (spec/tape.md §1). Across interior stops the host stages the pieces of one invocation under its original path, committing them once on macro-step completion and discarding them on fault. The form in the buffers is the runtime's own.
 - **A full buffer** ends the segment early, at a macro-step boundary, by the rules of §3.3. No record is lost or overwritten, and the run goes on after the drain.
 - **Rejected steps** leave only their count, as on a host.
 - **Replay** (spec/tape.md §3) is the same schedule with the step sequence as an input in place of the controller. It takes the recorded steps and decisions exactly, and reproduces the recorded run's accepted states to the written tolerances, since a replay is usually another compiled program than the forward one. For the same reason a replay does not rerun a controller and compare its counts, as spec/partitioning.md §11 has it for `cell` scope: a device stepper that replays such a leaf keeps each cell's steps in its records. The serialized tape (spec/tape.md §5) still holds the counts only.
@@ -240,7 +243,8 @@ The runtime's output says which device a result was computed on, and in which co
 - For a device stepper this table replaces every other chapter's requirement of equal bits between two results of a run's arithmetic (spec/tape.md §3, spec/partitioning.md §9.1, spec/toy-problems.md §2.1, for example). A conformance check that compares bits compares a device stepper's results at a tolerance written for it.
 - "Bitwise" covers what spec/partitioning.md §9.1 says: states at output times, counts and return codes.
 - A runtime MUST use its compiler's deterministic mode where one exists.
-- A rounding difference in an error estimate can change an accept or reject decision, and every later step. Such cases are compared as step sequences that differ (`rtol_steps_differ`, spec/partitioning.md §9.5).
+- For `replay` and `invariance` where the table permits tolerance, compare every accepted state and the end state for replay, and every output state for invariance. For each scalar component (including its cell index), let $M$ be its largest absolute value over the compared times in either run. Require finite values and $|x-y| \le r M$ at each time, including exact agreement when $M=0$. Unless the check specifies otherwise, use $r=10^{-9}$ for binary64 and $10^{-5}$ for lower precision.
+- Output times, unit identities, return codes and any failing node, unit and check must match exactly. Replay must follow the recorded sequence and decisions exactly (§9), with rejected counts taken from the tape. Invariance requires exact accepted and rejected counts per unit unless that unit's adaptive attempt sequence differs (number, time, size or acceptance). For such a difference compare output states with the check's `rtol_steps_differ`, defaulting to $r=10^{-4}$, and report both counts. A changed count alone without evidence of changed attempts does not qualify. Other checks retain their own criteria, including spec/partitioning.md §9.5's truth run.
 - The optional configuration of §6.3 adds no requirement.
 
 ## 16. Validation
@@ -257,6 +261,14 @@ Each construct is checked at every level that applies, from the bottom up:
 | Determinism | The same program run twice; a run resumed from a restart file | bitwise |
 | Invariance | Lane capacities, paddings and batch compositions; small record buffers against large ones; a replay against the recorded run | the written tolerances |
 | Injected faults | A subscript out of range, a rejected factorization, a Newton cap, a non-finite state, a full record buffer | §8's recovery, or the host's return code and what §8.2 returns |
+
+Include the following cases.
+
+- With `dt=10` and a root leaf, compare an output stop at 5 with the same tstop without host contact. Check the invocation's history, counts and final state at 10. Inject a fault after 5 and require the state and time at 0 with the output at 5 retained once.
+- Run a macro step with many accepted steps and capacity for one step record without history. Check counts and final state against full history with ample capacity, both endpoint checkpoints, and zero step-record transfers, capacity stops or rebuilds.
+- For different compiled programs in binary64 with $M=1$, check that a difference of $10^{-8}$ fails replay and same-sequence invariance. It passes invariance with a documented extra adaptive rejection and matching codes, and fails again with a changed code.
+
+Also apply these rules.
 
 - Tests MAY compare the adjoint with automatic differentiation of a replayed program, as an oracle beside those of spec/adjoint.md §7.
 - Runs on a CPU device gate changes. Runs on an accelerator are made and recorded once per milestone (D299).

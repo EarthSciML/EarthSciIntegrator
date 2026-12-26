@@ -40,7 +40,7 @@ from ..kernels.iteration import (
     RelativeChange,
     iterate,
 )
-from ..kernels.linear import GMRES, DiagonalPreconditioner
+from ..kernels.linear.krylov import GMRES, DiagonalPreconditioner
 from ..kernels.linear.rows import BlockLayout
 from ..kernels.relaxation import Relaxation, relax
 from ..numerics import call_operator
@@ -111,6 +111,25 @@ UNSUPPORTED_OPTIONS: tuple[tuple[str, Callable[[SolveNode], bool]], ...] = (
                 isinstance(method.iteration, Newton)
                 and method.iteration.inexact
                 and method.iteration.shift is not None
+            ),
+        ),
+    ),
+    (
+        "newton.chord 'subcycle'",
+        lambda node: _any_method(
+            node,
+            lambda method: (
+                isinstance(method.iteration, Newton) and method.iteration.chord == "subcycle"
+            ),
+        ),
+    ),
+    (
+        "ptc.step_limit",
+        lambda node: _any_method(
+            node,
+            lambda method: (
+                isinstance(method.iteration, PseudoTransient)
+                and method.iteration.step_limit is not None
             ),
         ),
     ),
@@ -680,7 +699,7 @@ class Invocation:
             case Newton():
                 step = NewtonStep(
                     backtracking=backtracking,
-                    chord=iteration.chord,
+                    chord=bool(iteration.chord),
                     shift=iteration.shift,
                     inexact=iteration.inexact,
                 )

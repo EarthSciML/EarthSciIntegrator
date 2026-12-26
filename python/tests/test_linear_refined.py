@@ -1,5 +1,6 @@
 """Refinement of `block_lu`, and its factors in single precision, against NumPy."""
 
+import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
@@ -63,16 +64,6 @@ def test_three_sweeps_give_the_accuracy_of_f64(system):
     agree_with_numpy(whole, b, x, y)
 
 
-def test_refinement_of_factors_in_f64(system):
-    whole, b = system
-    solver = solver_of(2, factors="f64")
-    assert isinstance(solver, Refined)
-    assert (solver.solver, solver.sweeps) == (BlockLU(pivot=True), 2)
-    x, y, usable = solutions(solver, whole, b)
-    assert np.all(usable)
-    agree_with_numpy(whole, b, x, y)
-
-
 def test_an_ill_conditioned_block(system):
     """Rows of very different size, some past the range of f32, which the scales take away."""
     whole, b = system
@@ -94,7 +85,7 @@ def test_a_block_beyond_the_reach_of_f32_does_not_converge(rng):
     whole = np.repeat(matrix[..., None], CELLS, axis=2)
     b = rng.normal(size=(size, CELLS))
     x, _, _ = solutions(solver_of(3), whole, b)
-    x64, _, _ = solutions(solver_of(3, factors="f64"), whole, b)
+    x64, _, _ = solutions(solver_of(0, factors="f64"), whole, b)
     assert np.all(errors(whole, b, x)[0] > 1e-3)
     assert np.all(errors(whole, b, x64)[0] < 1e-3)
 
@@ -129,3 +120,33 @@ def test_only_block_lu_is_refined_or_has_factors_in_f32():
         make_solver(LinsolveSpec(kind="sparse_block_lu", refine=1), LAYOUT)
     with pytest.raises(UnsupportedError, match="factors in f32 of linsolve 'sparse_block_lu'"):
         make_solver(LinsolveSpec(kind="sparse_block_lu"), LAYOUT, factors="f32")
+    with pytest.raises(UnsupportedError, match=r"refine above 0.*'block_lu'.*f64"):
+        make_solver(LinsolveSpec(kind="block_lu", refine=1), LAYOUT)
+
+
+def test_the_refined_solver_and_its_sweeps():
+    solver = solver_of(2)
+    assert isinstance(solver, Refined)
+    assert (solver.solver, solver.sweeps) == (SinglePrecisionBlockLU(pivot=True), 2)
+    assert solver_of(0) == SinglePrecisionBlockLU(pivot=True)
+    assert solver_of(0, factors="f64") == BlockLU(pivot=True)
+
+
+def test_every_solve_makes_all_of_its_sweeps(system):
+    """A block whose solution is exact at once is solved as often as the others."""
+    whole, b = system
+    whole[..., 0] = np.eye(SIZE)
+
+    def solves(sweeps):
+        solver = solver_of(sweeps)
+
+        def both(matrix, b):
+            factors, _ = solver.factor(matrix)
+            return solver.solve(factors, b), solver.solve_transposed(factors, b)
+
+        return str(jax.make_jaxpr(both)(whole, b.ravel())).count("new_dtype=float32")
+
+    counts = [solves(sweeps) for sweeps in range(4)]
+    assert np.all(np.diff(counts) == counts[1] - counts[0]) and counts[1] > counts[0]
+    # The sweeps are not in a loop that could end early.
+    np.testing.assert_allclose(solutions(solver_of(3), whole, b)[0][:, 0], b[:, 0], rtol=1e-14)

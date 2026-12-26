@@ -105,7 +105,9 @@ class Newton:
     """Newton's method (spec/methods.md §15.3)."""
 
     inexact: bool = False
-    chord: bool = False
+    chord: bool | Literal["subcycle"] = False
+    """Whether a solve keeps its Jacobian from one iteration to the next, or `"subcycle"` for
+    one that the solves of an invocation of the subcycle around the node keep."""
     shift: float | None = None
 
 
@@ -123,6 +125,7 @@ class PseudoTransient:
     dt0: float = 1e-3
     growth: float | Literal["uncapped"] = 2.0
     dt_min: float | None = None
+    step_limit: float | None = None
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -328,6 +331,12 @@ class StepOptions:
         return self.dt is None
 
     @property
+    def locates_surfaces(self) -> bool:
+        """Whether it steps to the switching surfaces of its operators rather than across them
+        (spec/methods.md §16.3)."""
+        return self.is_adaptive and self.control.dt_scope == "global"
+
+    @property
     def takes_one_step(self) -> bool:
         """Whether every invocation of the node is one step (§4.2)."""
         return self.dt in ("step", "accumulated")
@@ -351,6 +360,10 @@ class CoupledNode(StepOptions):
 
     initialize: NonlinearMethod | None = None
     """`None` when the node has no algebraic operator."""
+
+    @property
+    def locates_surfaces(self) -> bool:
+        return self.initialize is None and super().locates_surfaces
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -677,6 +690,8 @@ class Restart:
     times: tuple[float, ...] = ()
     start_from: str | None = None
     """The file to resume, or `"latest"`. Written `from`."""
+    plan_sha256: str | None = None
+    """The identity of the plan, which its restart files carry (spec/tape.md §6)."""
 
 
 @dataclass(frozen=True, kw_only=True)

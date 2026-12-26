@@ -22,6 +22,7 @@ from ..operators.toy import toy_problem
 from ..problem import RunOptions, RunSpec
 from .adjoint_checks import dot_product_mismatch, finite_difference_error
 from .cases import Case, Plans, build_case
+from .output import ATOL, stream_errors
 
 NOT_MADE = {
     "oracle": "made by the Julia runtime only",
@@ -70,7 +71,8 @@ def check_case(
 
     `results` is the directory `run_case` wrote to, and `references` holds the suite's
     checked-in reference results. An `order` check runs the case again at each of its step
-    sizes, and a `toy_equivalence` check reads the files of the case it names from `results`.
+    sizes, and the `toy_equivalence` and `toy_gradient` checks read the files of the case they
+    name from `results`.
     """
     result = read_result(Path(results) / f"{case.id}.json")
     outcomes = []
@@ -93,6 +95,12 @@ def check_case(
                 outcomes.append(_reference(case, result, reference, check["rtol"]))
             case "toy_equivalence":
                 outcomes.append(_toy_equivalence(case, check, Path(results)))
+            case "output_streams":
+                assert plans is not None
+                plan, expected = plans.of(case) / "plan.json", Path(references) / "expected.json"
+                outcomes.append(_output_streams(case, spec(), plan, expected))
+            case "toy_gradient":
+                outcomes.append(_toy_gradient(case, check, Path(results)))
             case "dot_product":
                 outcomes.append(_dot_product(case, spec(), made(), check["rtol"]))
             case "fd_gradient":
@@ -104,16 +112,25 @@ def check_case(
 
 @dataclass(frozen=True, eq=False)
 class ResultFile:
-    """The states of a result file (spec/toy-problems.md §3)."""
+    """What a result file holds (spec/toy-problems.md §3)."""
 
     t: np.ndarray
     u: np.ndarray
+    derivative: Mapping[str, np.ndarray]
+    """The functional, and its gradient with respect to `u0` and `p`. Empty without them."""
 
 
 def read_result(path: Path) -> ResultFile:
-    """Read the states of a result file that any producer wrote."""
+    """Read a result file that any producer wrote."""
     raw = json.loads(path.read_text(encoding="utf-8"))
-    return ResultFile(np.array(raw["t"], dtype=float), np.array(raw["u"], dtype=float))
+    derivative = {}
+    if "functional" in raw:
+        derivative = {"functional": raw["functional"], **raw["gradient"]}
+    return ResultFile(
+        np.array(raw["t"], dtype=float),
+        np.array(raw["u"], dtype=float),
+        {name: np.array(value, dtype=float) for name, value in derivative.items()},
+    )
 
 
 def _within(case: Case, check: str, measured: float, rtol: float, what: str) -> CheckResult:
@@ -190,8 +207,8 @@ def _invariant(case: Case, result: ResultFile, rtol: float) -> CheckResult:
     problem = toy_problem(case.run_config["model"])
     if not problem.invariants:
         raise ValueError(f"case {case.id!r}: {problem.name} has no invariants")
-    values = result.u @ np.array(problem.invariants).T
-    start = problem.u0 @ np.array(problem.invariants).T
+    values = problem.invariant_values(result.u)
+    start = problem.invariant_values(problem.u0)
     drift = float(np.max(np.abs(values - start) / np.abs(start)))
     return _within(case, "invariant", drift, rtol, "largest relative drift")
 
@@ -240,6 +257,25 @@ def _toy_equivalence(case: Case, check: Mapping[str, Any], results: Path) -> Che
     return _within(case, "toy_equivalence", difference, rtol, f"{what}, largest scaled difference")
 
 
+def _toy_gradient(case: Case, check: Mapping[str, Any], results: Path) -> CheckResult:
+    """Compare the gradient of a planned run with that of the case on hand-written operators.
+
+    Each vector is compared relative to its largest element, as implementations are
+    (spec/toy-problems.md §2.1).
+    """
+    ids = (case.id, check["against"])
+    made, toy = (read_result(results / f"{name}.json").derivative for name in ids)
+    steps, toy_steps = (_accepted_steps(results / f"{name}.tape.jsonl") for name in ids)
+    rtol = check["rtol"] if steps == toy_steps else check.get("rtol_steps_differ", check["rtol"])
+    difference = float("inf")
+    if made and {k: v.shape for k, v in made.items()} == {k: v.shape for k, v in toy.items()}:
+        largest = {name: np.max(np.abs([made[name], toy[name]])) or 1.0 for name in made}
+        difference = float(
+            np.max([np.max(np.abs(made[name] - toy[name])) / largest[name] for name in made])
+        )
+    return _within(case, "toy_gradient", difference, rtol, "largest scaled difference")
+
+
 def _reference(case: Case, result: ResultFile, reference: ResultFile, rtol: float) -> CheckResult:
     if not np.array_equal(result.t, reference.t):
         return CheckResult(
@@ -254,6 +290,20 @@ def _reference(case: Case, result: ResultFile, reference: ResultFile, rtol: floa
     scale = np.where(largest > 0, largest, 1.0)
     difference = float(np.max(np.abs(result.u - reference.u) / scale))
     return _within(case, "reference", difference, rtol, "largest scaled difference")
+
+
+def _output_streams(case: Case, spec: RunSpec, plan: Path, expected: Path) -> CheckResult:
+    """The stores of the case's streams against the values and names that `expected` has."""
+    assert spec.config.output is not None
+    errors = stream_errors(spec.config.output.sinks, plan, expected)
+    return CheckResult(
+        case=case.id,
+        check="output_streams",
+        passed=not errors,
+        measured=None,
+        threshold=None,
+        message="; ".join(errors) or f"every record is within {ATOL} of its value",
+    )
 
 
 def _dot_product(case: Case, spec: RunSpec, made: Gradient, rtol: float) -> CheckResult:

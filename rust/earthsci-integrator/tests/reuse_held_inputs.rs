@@ -96,6 +96,23 @@ fn run_at(
                 json!({"leaf": "keep", "alg": "ForwardEuler", "dt": "step"}),
             );
     }
+    if case.starts_with("two levels") {
+        // Two rates per cell, of which the leaf reads the first; the one at
+        // the level `case` names depends on the step size.
+        let on = if case.ends_with("read") {
+            [1.0, 0.0]
+        } else {
+            [0.0, 1.0]
+        };
+        model["index_sets"]["level"] = json!({"kind": "interval", "size": 2});
+        let bx = &mut model["models"]["Box"];
+        bx["variables"]["k"]["shape"] = json!(["cell", "level"]);
+        bx["variables"]["w"] = json!({"type": "parameter", "shape": ["level"], "default": on});
+        bx["equations"][0]["rhs"]["expr"]["args"][1] =
+            json!({"op": "index", "args": ["k", "i", 1]});
+        bx["equations"][1]["rhs"]["output_idx"] = json!(["i", "l"]);
+        bx["equations"][1]["rhs"]["ranges"]["l"] = json!({"from": "level"});
+    }
     if case == "next cell" {
         let bx = &mut model["models"]["Box"];
         bx["variables"]["w"] =
@@ -223,4 +240,19 @@ fn a_kept_jacobian_serves_only_the_held_inputs_it_was_formed_with() {
         distances.push(distance);
     }
     assert!(distances[1] / 1e-8 < distances[0] / 1e-6, "{distances:?}");
+
+    // Of its cell's two rates the leaf reads one: the sample is defined there
+    // alone (§18.5), so the other's change refuses no Jacobian (D290).
+    let by_level = || json!({"op": "*", "args": ["h", {"op": "index", "args": ["w", "l"]}]});
+    for (case, reuses) in [("two levels, other", true), ("two levels, read", false)] {
+        let (without, _) = run(case, by_level(), false, 1);
+        let (with, counts) = run(case, by_level(), true, 1);
+        println!("{case}: {counts:?}");
+        assert_eq!(with, without, "{case}");
+        assert!(
+            counts.0 > 0 && (counts.1 > 0) == reuses,
+            "{case}: {counts:?}"
+        );
+        assert_eq!(run(case, by_level(), true, 4), (with, counts), "{case}");
+    }
 }

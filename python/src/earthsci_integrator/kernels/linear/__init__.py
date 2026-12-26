@@ -33,27 +33,23 @@ from .block_reduction import (
 )
 from .decoupled import DecoupledSolver
 from .dense import DenseLU
-from .incomplete import IncompleteLU
-from .krylov import DEFAULT_TOLERANCE, GMRES, DiagonalPreconditioner, Unpreconditioned
+from .krylov import LeafGMRES
 from .refined import Refined, SinglePrecisionBlockLU
 from .reordered import Reordered
 from .static_block import StaticBlockLU
 
 __all__ = [
-    "GMRES",
     "BandedLU",
     "BlockLU",
     "DecoupledSolver",
     "DenseLU",
-    "DiagonalPreconditioner",
-    "IncompleteLU",
+    "LeafGMRES",
     "LinearSolver",
     "ReducedBlockLU",
     "Refined",
     "Reordered",
     "SinglePrecisionBlockLU",
     "StaticBlockLU",
-    "Unpreconditioned",
     "independent_blocks",
     "make_solver",
     "reduce_blocks",
@@ -143,9 +139,9 @@ UNSUPPORTED_SOLVERS: tuple[tuple[str, Callable[[LinsolveSpec], bool]], ...] = (
 )
 """What a linear solver cannot be, each with whether it is so.
 
-The specification names the solvers `block_tridiagonal`, `bicgstab` and `matrix_free` and the
-preconditioners `asm_lu` and `column_bjacobi` without an algorithm, and has `sparse_block_lu`
-require zero sweeps of refinement (spec/run-config.md §4.2)."""
+The specification refuses the solvers `bicgstab` and `matrix_free` and the preconditioners `asm_lu`
+and `column_bjacobi`, which have no definition, and has `sparse_block_lu` make no sweeps of
+refinement (spec/methods.md §4.5). It has no algorithm for `block_tridiagonal`."""
 
 
 def require_supported_solver(spec: LinsolveSpec, node: str | None = None) -> None:
@@ -171,21 +167,18 @@ def make_solver(
     require_supported_solver(spec, node)
     if factors != "f64" and spec.kind != "block_lu":
         raise UnsupportedError(f"factors in {factors} of linsolve {spec.kind!r}", node)
+    if factors == "f64" and spec.refine:
+        raise UnsupportedError(
+            f"refine above 0 of linsolve {spec.kind!r} with factors in f64", node
+        )
     if isinstance(layout, DecoupledLayout):
         inner = make_solver(spec, layout.inner, node, elimination, factors)
         return DecoupledSolver(inner, layout)
     where = f" (schedule node {node!r})" if node is not None else ""
     if spec.kind == "gmres":
-        if not isinstance(layout, SparseBlockLayout) or layout.cells != 1:
+        if not isinstance(layout, SparseBlockLayout):
             raise ConfigError(f"linsolve 'gmres' needs a Jacobian stored by its entries{where}")
-        return GMRES(
-            layout,
-            _preconditioner(spec.precond or "bjacobi_ilu0", layout),
-            fallback=_preconditioner(spec.fallback, layout) if spec.fallback else None,
-            restart=spec.restart,
-            maxiter=spec.maxiter,
-            rtol=DEFAULT_TOLERANCE if spec.rtol is None else spec.rtol,
-        )
+        return LeafGMRES.of(spec, layout)
     if spec.kind == "banded":
         if not isinstance(layout, ColumnLayout):
             raise ConfigError(f"linsolve 'banded' needs a Jacobian stored by columns{where}")
@@ -213,15 +206,13 @@ def make_solver(
     if layout.structure != "block_diagonal":
         raise ConfigError(f"linsolve {spec.kind!r} needs a block-diagonal Jacobian{where}")
     pivot = spec.pivot is not False
-    blocks = BlockLU(pivot) if factors == "f64" else SinglePrecisionBlockLU(pivot)
+    if factors == "f64":
+        return BlockLU(pivot)
+    blocks = SinglePrecisionBlockLU(pivot)
     if not spec.refine:
         return blocks
     assert isinstance(layout, BlockDiagonalLayout)
     return Refined(blocks, layout, spec.refine)
-
-
-def _preconditioner(name: str, layout: SparseBlockLayout) -> LinearSolver:
-    return Unpreconditioned() if name == "none" else IncompleteLU(layout)
 
 
 def _reduction_of(

@@ -8,7 +8,7 @@ what it costs. A new family of methods adds a class like `ExplicitMethod` and a 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from itertools import compress
-from typing import Any, NamedTuple, Protocol
+from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
 
 import jax
 import jax.numpy as jnp
@@ -41,7 +41,6 @@ from ..numerics import call_operator
 from ..operators.interface import (
     DocumentFault,
     Evaluation,
-    Forcing,
     Operator,
     no_document_fault,
 )
@@ -49,8 +48,12 @@ from ..schedule import LeafNode
 from ..tableau import Tableau, tableau
 from ..time_arithmetic import stage_time
 from .context import BuildContext
+from .forcing import ForcingEpochs
 from .linearization import Linearization, build_linearization
 from .step_start import changes_every_step
+
+if TYPE_CHECKING:
+    from .switching import InMode
 
 
 @dataclass(frozen=True, eq=False)
@@ -66,7 +69,7 @@ class Equations:
     """The model state at the start of the invocation."""
     parameters: Callable[[jax.Array], jax.Array]
     """From a step's size to the parameters during that step."""
-    forcing: Forcing
+    forcing: ForcingEpochs
     integrand: Callable[[jax.Array], jax.Array] | None = None
     """From the leaf's states to the functional that is integrated along with them."""
     added: jax.Array | None = None
@@ -74,6 +77,8 @@ class Equations:
     implicit-explicit step it belongs to the explicit part."""
     given: Mapping[str, Mapping[str, jax.Array]] = field(default_factory=dict)
     """The observeds that each of `operators` was given for the step, by its name."""
+    mode: "InMode | None" = None
+    """How the operators are evaluated between their switching surfaces, if they have any."""
 
     def place(self, u: jax.Array) -> jax.Array:
         """Return the model state with the leaf's states `u` in it."""
@@ -90,13 +95,18 @@ class Equations:
     def rhs(self, h: jax.Array) -> RightHandSide:
         """Return the right-hand side, the sum of the operators, during a step of size `h`."""
         p = self.parameters(h)
+        return self.as_written(p) if self.mode is None else self.mode.rhs(self, p)
+
+    def as_written(self, p: jax.Array) -> RightHandSide:
+        """Return the sum of the operators with the parameters `p`."""
 
         def rhs(u: jax.Array, t: jax.Array) -> Evaluation:
             model = self.place(u)
+            t, forcing = self.forcing.at(t)
             value = jnp.zeros_like(u) if self.added is None else self.added
             fault = no_document_fault()
             for operator, part in zip(self.operators, self.parts, strict=True):
-                evaluation = call_operator(operator.rhs, model, p, t, self.forcing)
+                evaluation = call_operator(operator.rhs, model, p, t, forcing)
                 value = value.at[part].add(evaluation.value)
                 fault = first_failed(fault, evaluation.fault)
             return Evaluation(value, fault)
@@ -105,7 +115,10 @@ class Equations:
 
     def linear(self, linearization: Linearization, h: jax.Array) -> Linearized:
         """Return the linearization of the operators during a step of size `h`."""
-        return linearization.at_step(self.place, self.parameters(h), self.forcing, self.given)
+        p = self.parameters(h)
+        if self.mode is not None:
+            return self.mode.linear(self, linearization, p)
+        return linearization.at_step(self.place, p, self.forcing, self.given)
 
 
 type Carried = Any
@@ -159,6 +172,12 @@ class StepMethod(Protocol):
 
         This is so for the first step of an invocation, and when the leaf changed the state
         or the time since the last step. `u` gives the shape and the type only.
+        """
+
+    def after_change(self, carried: Carried) -> Carried:
+        """Return what the next step is given when data changes at the time it starts from.
+
+        A slope from before the change is not that of the next step, and is dropped.
         """
 
     def step(
@@ -256,6 +275,10 @@ class ExplicitMethod:
         """Return a slope that is not known."""
         return LastSlope.unknown(u)
 
+    def after_change(self, carried: LastSlope) -> LastSlope:
+        """Return a slope that is not known."""
+        return LastSlope.unknown(carried.value)
+
     def step(
         self, equations: Equations, u: jax.Array, t: jax.Array, h: jax.Array, carried: LastSlope
     ) -> StepResult:
@@ -326,6 +349,10 @@ class RosenbrockMethod:
         """Return a slope that is not known."""
         return LastSlope.unknown(u)
 
+    def after_change(self, carried: LastSlope) -> LastSlope:
+        """Return a slope that is not known."""
+        return LastSlope.unknown(carried.value)
+
     def step(
         self, equations: Equations, u: jax.Array, t: jax.Array, h: jax.Array, carried: LastSlope
     ) -> StepResult:
@@ -365,9 +392,7 @@ class RosenbrockMethod:
                 jacobians=jnp.int64(1),
                 factorizations=jnp.int64(1),
             ),
-            # The first stage is at the state the step starts from, which was checked when
-            # it was accepted.
-            stages=result.stages[1:],
+            stages=result.stages,
             integral=_integral(
                 equations,
                 lambda values, slopes: rosenbrock_integral(tab, values, slopes, h),
@@ -393,6 +418,10 @@ class SdirkMethod:
     def start(self, u: jax.Array) -> PreviousStep:
         """Return a previous step that is not known."""
         return PreviousStep(jnp.bool_(False), jnp.zeros_like(u), jnp.float64(0.0))
+
+    def after_change(self, carried: PreviousStep) -> PreviousStep:
+        """Return the same, because it holds a state and no slope."""
+        return carried
 
     def step(
         self, equations: Equations, u: jax.Array, t: jax.Array, h: jax.Array, carried: PreviousStep
@@ -445,6 +474,10 @@ class OneStageMethod:
     """Whether each step returns `StepResult.kept`."""
 
     def start(self, u: jax.Array) -> tuple[()]:
+        """Return nothing."""
+        return ()
+
+    def after_change(self, carried: tuple[()]) -> tuple[()]:
         """Return nothing."""
         return ()
 

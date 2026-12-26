@@ -16,6 +16,7 @@ from earthsci_integrator import (
     UnsupportedError,
     adjoint,
     gradient,
+    run,
     toy_problem,
 )
 from earthsci_integrator.adjoint import prepare
@@ -183,7 +184,7 @@ def test_what_wrt_asks_for(wrt, state, parameters):
     if parameters is None:
         assert made.p is None
     else:
-        np.testing.assert_array_equal(made.p, np.where(parameters, whole.p, 0.0))
+        np.testing.assert_array_equal(made.p, np.where(parameters, whole.p, np.nan))
 
 
 def test_a_state_gradient_needs_no_product_of_the_parameters():
@@ -273,6 +274,18 @@ def test_a_run_that_fails():
         spec_of(problem, leaf("root", "oscillator", alg="Heun"), (0.0, 20.0), 0.5), "y"
     )
     with pytest.raises(RunError, match="Unstable"):
+        gradient(spec)
+
+
+def test_a_run_that_fails_after_an_output_inside_a_macro_step():
+    """The run keeps the output, and has no functional and no gradient."""
+    spec = one_leaf("Tsit5", "saveat", step=1.0, outputs=(0.35, 0.5, 1.0))
+    late = Formula("late", [0], lambda u, p, t: 0.0 * u[:1], check=lambda u, t: t <= 0.45)
+    root = replace(spec.config.schedule, operators=("quadratic", "late"))
+    problem = with_operators(spec.problem, with_products(late))
+    spec = replace(spec, problem=problem, config=replace(spec.config, schedule=root))
+    np.testing.assert_array_equal(run(spec).times, [0.0, 0.35])
+    with pytest.raises(RunError, match=r"check 4 .* in macro step 0"):
         gradient(spec)
 
 

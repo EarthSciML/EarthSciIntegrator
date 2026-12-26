@@ -23,6 +23,7 @@ from ..program.composite import compiles_children_once, run_visits, strang_visit
 from ..program.context import BuildContext
 from ..program.records import Kept
 from ..program.step_start import held_observeds
+from ..program.switching import Switching
 from ..schedule import (
     CoupledNode,
     EveryNode,
@@ -103,6 +104,16 @@ def build_reverse(node: ScheduleNode, context: BuildContext, wants_p: bool) -> R
 
 
 def _refuse_options(node: StepOptions | MapNode, context: BuildContext) -> None:
+    if isinstance(node, MapNode):
+        operator = context.problem.maps[node.operator]
+        if operator.param_writes.size > 0:
+            raise UnsupportedError("the adjoint of a map that sets parameters", node.id)
+        if not hasattr(operator, "map_vjp"):
+            raise UnsupportedError(
+                f"the adjoint of map {node.operator!r}, which has no map_vjp (a plan holds no "
+                "derivatives of a map's formulas)",
+                node.id,
+            )
     for option in ("bind_dt", "uses_increment", "frozen", "freeze"):
         if getattr(node, option, None):
             raise UnsupportedError(f"the adjoint of the option {option}", node.id)
@@ -112,6 +123,8 @@ def _refuse_options(node: StepOptions | MapNode, context: BuildContext) -> None:
         raise UnsupportedError("the adjoint of observeds held during a step", node.id)
     if node.domain.clips and not node.is_adaptive:
         raise UnsupportedError("the adjoint of clipping to the domain at a fixed step", node.id)
+    if Switching.of(node, context) is not None:
+        raise UnsupportedError("the adjoint of a leaf that locates switching surfaces", node.id)
 
 
 def _sequence(node: SequenceNode, context: BuildContext, wants_p: bool) -> ReverseFunction:
@@ -173,12 +186,6 @@ def _subcycle(node: SubcycleNode, context: BuildContext, wants_p: bool) -> Rever
 
 def _map(node: MapNode, context: BuildContext, wants_p: bool) -> ReverseFunction:
     operator = context.problem.maps[node.operator]
-    if operator.param_writes.size > 0:
-        raise UnsupportedError("the adjoint of a map that sets parameters", node.id)
-    if not hasattr(operator, "map_vjp"):
-        raise UnsupportedError(
-            f"the adjoint of map {node.operator!r}, which has no map_vjp", node.id
-        )
     products = cast("AdjointMapOperator", operator).map_vjp
     writes = as_index(operator.writes)
     number = context.map_numbers[node.id]
@@ -242,7 +249,7 @@ def _leaf(node: LeafNode, context: BuildContext, wants_p: bool) -> ReverseFuncti
             states=states,
             model=jnp.zeros(size, dtype),
             p=inputs.p,
-            forcing=inputs.segment.buffers,
+            forcing=inputs.segment.stage_forcing,
             wants_p=wants_p,
             integrand=None if of_leaf is None else jnp.asarray(of_leaf),
         )

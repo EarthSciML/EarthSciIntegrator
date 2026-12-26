@@ -1,0 +1,56 @@
+{
+  "esm_integrator": "0.1.0",
+  "description": "Boxes of forcing products (D286): operator a reads Met.F at cells 3-5, b at the grid's last cells 10-12, c through an index that wraps around the grid; one Tsit5 leaf advances all three (A reads B and C); an adjoint with respect to u0 and forcing:Met.F.",
+  "model": "model.esm",
+  "operators": {
+    "a": {
+      "select": {
+        "components": "A"
+      }
+    },
+    "b": {
+      "select": {
+        "components": "B"
+      }
+    },
+    "c": {
+      "select": {
+        "components": "C"
+      }
+    }
+  },
+  "schedule": {
+    "sequence": [
+      {
+        "leaf": [
+          "a",
+          "b",
+          "c"
+        ],
+        "alg": "Tsit5",
+        "control": {
+          "reltol": 1e-08,
+          "abstol": 1e-12,
+          "dt_scope": "global"
+        }
+      }
+    ]
+  },
+  "step": {
+    "dt": 3600,
+    "hit": [
+      "forcing_refresh",
+      "output"
+    ]
+  },
+  "adjoint": {
+    "functional": {
+      "sum": "A.a",
+      "over": "final"
+    },
+    "wrt": [
+      "u0",
+      "forcing:Met.F"
+    ]
+  }
+}

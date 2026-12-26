@@ -6,6 +6,8 @@ need no more than the schedule. A refused document raises `ConfigError`, whose m
 gives the place and, where spec/planner-errors.json has one, the refusal code.
 """
 
+import copy
+import hashlib
 import json
 import math
 from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -671,7 +673,18 @@ def _macro_step(raw: Json, parameters: Mapping[str, float], root: ScheduleNode) 
     )
 
 
-def _adjoint(raw: Json) -> Adjoint:
+def parse_adjoint(raw: Json, planned: Json | None = None) -> Adjoint:
+    """Return the `adjoint` of a run configuration.
+
+    `planned` is the `checkpoint_schedule` of its plan, if it has one, which decides the kind of
+    the schedule. One of 0 macro steps leaves the rest to `raw` (spec/plan.md §7.6).
+    """
+    if "output" in raw:
+        if not any(entry.startswith("forcing:") for entry in raw["wrt"]):
+            raise _refusal(
+                "run_config_invalid", "/adjoint/output", "requires a forcing: entry in adjoint.wrt"
+            )
+        raise UnsupportedError("adjoint output")
     functional = raw["functional"]
     reduction: Literal["mean", "sum"] = "mean" if "mean" in functional else "sum"
     checkpoint = dict(raw.get("checkpoint", {}))
@@ -679,6 +692,10 @@ def _adjoint(raw: Json) -> Adjoint:
         checkpoint["every"] = 1
     if "store" in checkpoint:
         checkpoint["store"] = tuple(checkpoint["store"])
+    if planned is not None and (planned["kind"] != "all" or planned["macro_steps"] > 0):
+        checkpoint["schedule"] = planned["kind"]
+        checkpoint["snapshots"] = planned.get("snapshots")
+        checkpoint["every"] = max(1, planned["macro_steps"])
     return Adjoint(
         functional=Functional(
             reduction=reduction,
@@ -785,7 +802,7 @@ def parse_run_config(raw: Mapping[str, Any], problem: Problem) -> RunConfig:
     by the rules the specification gives for hand-written problems: a `linsolve` by
     spec/run-config.md §4.2, and a `dt_scope` of `global` by spec/toy-problems.md. What
     needs the planner raises `UnsupportedError`: an `"auto"` schedule or `alg`, an `imex`
-    partition by locality, `output` and `restart`.
+    partition by locality, `operators`, `output` and `restart`.
     """
     check_version(raw)
     defect = schema_problem(raw, "run-config")
@@ -793,7 +810,7 @@ def parse_run_config(raw: Mapping[str, Any], problem: Problem) -> RunConfig:
         raise ConfigError(f"run_config_invalid: {defect}")
     if raw["schedule"] == "auto":
         raise UnsupportedError("schedule 'auto', which the planner resolves")
-    for key in ("output", "restart"):
+    for key in ("operators", "output", "restart"):
         if key in raw:
             raise UnsupportedError(f"{key} of a hand-written problem")
     parameters = dict(zip(problem.param_names, problem.p.tolist(), strict=True))
@@ -829,7 +846,7 @@ def parse_run_config(raw: Mapping[str, Any], problem: Problem) -> RunConfig:
         precision=(
             _precision(precision, root, (*problem.operators, *problem.maps)) if precision else {}
         ),
-        adjoint=_adjoint(raw["adjoint"]) if "adjoint" in raw else None,
+        adjoint=parse_adjoint(raw["adjoint"]) if "adjoint" in raw else None,
         backend=raw.get("backend", "host"),
     )
 
@@ -900,17 +917,37 @@ def parse_plan(raw: Mapping[str, Any]) -> RunConfig:
         precision={
             node_id: PrecisionRoles(**roles) for node_id, roles in raw.get("precision", {}).items()
         },
-        adjoint=_adjoint(output["adjoint"]) if output and "adjoint" in output else None,
+        adjoint=(
+            parse_adjoint(output["adjoint"], raw.get("checkpoint_schedule"))
+            if output and "adjoint" in output
+            else None
+        ),
         output=_output(output) if output else None,
         restart=(
             Restart(
-                path=restart["path"], times=tuple(restart["times"]), start_from=restart.get("from")
+                path=restart["path"],
+                times=tuple(restart["times"]),
+                start_from=restart.get("from"),
+                plan_sha256=plan_identity(raw),
             )
             if restart
             else None
         ),
         backend=raw.get("backend", "host"),
     )
+
+
+def plan_identity(raw: Mapping[str, Any]) -> str:
+    """Return the hash of a plan that its restart files carry (spec/tape.md §6).
+
+    It leaves out what may differ between the jobs of one run: `restart.from`, and the hash of
+    the run configuration's file, which changes with it.
+    """
+    plan = copy.deepcopy(dict(raw))
+    plan.get("restart", {}).pop("from", None)
+    plan["inputs"]["run_config"].pop("sha256", None)
+    compact = json.dumps(plan, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(compact.encode()).hexdigest()
 
 
 def _output(raw: Json) -> Output:
@@ -1026,8 +1063,11 @@ _NOT_SUPPORTED: tuple[
         )
         for construct, present in UNSUPPORTED_INTEGRALS
     ),
-    (RunConfig, "restart files", lambda config, _: config.restart is not None),
-    (RunConfig, "output streams", lambda config, _: bool(config.output and config.output.sinks)),
+    (
+        RunConfig,
+        "restart files of a run without step.dt or step.limits",
+        lambda config, _: config.restart is not None and not (config.step.dt or config.step.limits),
+    ),
 )
 """Every construct that parses and that the runtime does not implement, in the order in
 which it is looked for. Implementing one means deleting its line. The increment of an array

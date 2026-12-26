@@ -26,7 +26,7 @@ from .algebraic import (
 )
 from .explicit import first_failed
 from .line_search import Search, SecondStep, search
-from .linear import GMRES
+from .linear.krylov import GMRES
 from .linear.rows import by_position, by_row, product, system_matrix, without_columns
 
 _SLOWEST_CONTRACTION = 0.5
@@ -550,7 +550,7 @@ class _Solve:
             rest = jnp.where(free, b - product(layout, matrix, known), 0.0)
             factors, usable = solver.factor(without_columns(layout, matrix, ~free))
             tolerance = solver.rtol if relative is None else relative
-            s = solver.approximate(factors, rest, tolerance * jnp.sqrt(jnp.sum(b * b))).x
+            s = solver.solve(factors, rest, tolerance * jnp.sqrt(jnp.sum(b * b))).x
             s = jnp.where(free, s, b)
             factored &= solver.factors_blocks
         else:

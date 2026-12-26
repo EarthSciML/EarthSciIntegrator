@@ -66,6 +66,10 @@ class BuildContext:
     integrand: Integrand | None
     """The functional that the run accumulates over time."""
 
+    in_parts: bool = False
+    """Whether data can change inside a macro step, or a stream have a record there. The macro
+    step is then cut into parts (`MacroParts`). Only a leaf that is the whole schedule lands on
+    such times."""
     replayed: bool = False
     """Whether every choice of the run is taken from a tape."""
     for_adjoint: bool = False
@@ -140,7 +144,7 @@ class BuildContext:
     def buffer_shapes(self) -> tuple[jax.ShapeDtypeStruct, ...]:
         """The shape of each of `SegmentInputs.buffers`."""
         kept = self.problem.kept
-        shapes = [data.shape for data in self.problem.forcing]
+        shapes = [buffer.shape for buffer in self.problem.forcing]
         shapes += [] if kept is None else [(size,) for size in kept.sizes.values()]
         return tuple(jax.ShapeDtypeStruct(shape, np.float64) for shape in shapes)
 
@@ -227,6 +231,8 @@ def build_context(
     nodes = tuple(walk(root))
     leaves = [node for node in nodes if isinstance(node, StepOptions)]
     timed = _with_host_times(root, spec.config.step.dt is not None)
+    output = spec.config.output
+    writes_streams = output is not None and bool(output.sinks)
     return BuildContext(
         problem=spec.problem,
         config=spec.config,
@@ -252,6 +258,15 @@ def build_context(
             if entry.period is not None
         ),
         integrand=Integrand.of(spec.config, spec.problem),
+        in_parts=(
+            isinstance(root, StepOptions)
+            and not root.takes_one_step
+            and (spec.forcing_times.size > 0 or (writes_streams and not replayed))
+            # Every change ends a macro step that limits choose.
+            and not spec.config.step.limits
+            # The reverse sweep takes every step of such a leaf as a macro step.
+            and not for_adjoint
+        ),
         replayed=replayed,
         for_adjoint=for_adjoint,
         map_numbers=_number(node.id for node in nodes if for_adjoint and isinstance(node, MapNode)),

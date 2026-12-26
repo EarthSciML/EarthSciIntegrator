@@ -23,12 +23,14 @@ from ..kernels.linear import (
     reduce_blocks,
     require_supported_solver,
 )
+from ..kernels.linear.krylov import GMRES
 from ..kernels.linearized import Linearized
 from ..numerics import call_operator
 from ..operators.interface import (
     BlockDiagonalLayout,
     CellBlockLayout,
     ColumnLayout,
+    Couplings,
     DecoupledLayout,
     DenseLayout,
     Evaluation,
@@ -43,6 +45,7 @@ from ..operators.interface import (
 from ..schedule import LinsolveSpec, PrecisionRoles, SolveNode, StepOptions
 from .bindings import as_index
 from .context import BuildContext
+from .forcing import ForcingEpochs
 from .storage import (
     by_entries,
     elimination_order,
@@ -55,15 +58,15 @@ from .storage import (
 )
 
 
-def _roles(node: StepOptions, precision: Mapping[str, PrecisionRoles]) -> PrecisionRoles:
-    return precision.get(node.id, PrecisionRoles())
-
-
 def _only_factors_differ(node: StepOptions, precision: Mapping[str, PrecisionRoles]) -> bool:
     """Return whether the leaf and its operators use f64 for all but the leaf's factors."""
     names = ("default", node.id, *getattr(node, "evaluated", node.operators))
     roles = (precision.get(name, PrecisionRoles()) for name in names)
     return all(replace(own, factors="f64") == PrecisionRoles() for own in roles)
+
+
+def _factors(node: StepOptions, precision: Mapping[str, PrecisionRoles]) -> str:
+    return precision.get(node.id, PrecisionRoles()).factors
 
 
 UNSUPPORTED_PRECISIONS: tuple[
@@ -73,19 +76,31 @@ UNSUPPORTED_PRECISIONS: tuple[
         "a precision other than f64",
         lambda node, precision: not _only_factors_differ(node, precision),
     ),
-    ("factors in f16", lambda node, precision: _roles(node, precision).factors == "f16"),
-    ("factors in bf16", lambda node, precision: _roles(node, precision).factors == "bf16"),
+    ("factors in f16", lambda node, precision: _factors(node, precision) == "f16"),
+    ("factors in bf16", lambda node, precision: _factors(node, precision) == "bf16"),
+    (
+        "factors in f32 of a method without a matrix",
+        lambda node, precision: _factors(node, precision) == "f32" and node.linsolve is None,
+    ),
     (
         "factors in f32 of linsolve {0.linsolve.kind!r}",
         lambda node, precision: (
-            _roles(node, precision).factors == "f32"
+            _factors(node, precision) == "f32"
             and node.linsolve is not None
             and node.linsolve.kind != "block_lu"
         ),
     ),
+    (
+        "refine above 0 of linsolve {0.linsolve.kind!r} with factors in f64",
+        lambda node, precision: (
+            _factors(node, precision) == "f64"
+            and node.linsolve is not None
+            and bool(node.linsolve.refine)
+        ),
+    ),
 )
 """The precisions that a leaf cannot have, each with whether a leaf asks for it in the
-`precision` of its run."""
+`precision` of its run (spec/plan.md §7.5)."""
 
 
 class _Entry(NamedTuple):
@@ -102,8 +117,11 @@ class Linearization:
 
     layout: MatrixLayout
     """The storage of the leaf's matrices, over all the states the leaf advances."""
-    solver: LinearSolver
+    solver: LinearSolver | GMRES
+    """`GMRES` only for a `solve` node."""
     entries: tuple[_Entry, ...]
+    low_precision: bool = False
+    """Whether the factors are in a lower precision than the matrix."""
 
     def jacobian(self, u: jax.Array, p: jax.Array, t: jax.Array, forcing: Forcing) -> Evaluation:
         """Return the sum of the operators' Jacobians at the model state `u`."""
@@ -153,7 +171,7 @@ class Linearization:
         self,
         place: Callable[[jax.Array], jax.Array],
         p: jax.Array,
-        forcing: Forcing,
+        forcing: ForcingEpochs,
         given: Mapping[str, Mapping[str, jax.Array]] = {},
     ) -> Linearized:
         """Return what a step's kernel takes, as functions of the leaf's states.
@@ -164,12 +182,12 @@ class Linearization:
         own = self.given(given)
         depends_on_t = any(operator.depends_on_t for operator, _ in self.entries)
         return Linearized(
-            jac=lambda u, t: own.jacobian(place(u), p, t, forcing),
-            ft=(lambda u, t: own.time_derivative(place(u), p, t, forcing))
+            jac=lambda u, t: own.jacobian(place(u), p, *forcing.at(t)),
+            ft=(lambda u, t: own.time_derivative(place(u), p, *forcing.at(t)))
             if depends_on_t
             else None,
             layout=self.layout,
-            solver=self.solver,
+            solver=cast(LinearSolver, self.solver),
         )
 
 
@@ -209,7 +227,8 @@ def build_linearization(
     two also take operators of a plan that join only the elements inside a cell of the same
     axes. `banded` factors one matrix per column of a grid, which needs operators of a plan
     that join only the elements of a column. What does not fit raises `ConfigError`. `gmres`
-    stores the entries of one matrix over all the states that may be nonzero.
+    stores the entries that may be nonzero, for one matrix over all the states or, at prescribed
+    steps, for each cell of a leaf whose cells could step alone.
 
     For a theta method with one operator, a solver that nobody named gives way to one for the
     independent blocks of the operator's nonzero entries, when these are known.
@@ -229,7 +248,7 @@ def build_linearization(
     coupled = np.unique(np.concatenate(advanced)) if advanced else positions
     if coupled.size == positions.size:
         coupled = positions
-    factors: Any = _roles(node, context.config.precision).factors
+    factors: Any = _factors(node, context.config.precision)
     if (
         node.linsolve.automatic
         and factors == "f64"
@@ -250,7 +269,33 @@ def build_linearization(
         layout=layout,
         solver=make_solver(node.linsolve, layout, node.id, elimination, factors),
         entries=tuple(_entry(operator, layout, node.id) for operator in chosen),
+        low_precision=factors != "f64",
     )
+
+
+def _cells_alone(node: StepOptions, context: BuildContext, positions: np.ndarray) -> int:
+    """Return the number of systems that `gmres` solves on a leaf (spec/methods.md §4.5).
+
+    It is the number of cells where the leaf's steps are prescribed and it could step its cells
+    alone (spec/partitioning.md §2.1), whatever its `dt_scope`, and otherwise 1.
+    """
+    if node.is_adaptive or "leaf" in node.bind_dt.values():
+        return 1
+    states = [x for x in context.problem.layout.variables if x.offset in positions]
+    shapes = {state.shape for state in states}
+    if len(shapes) != 1 or sum(state.size for state in states) != positions.size:
+        return 1
+    cells = states[0].size
+
+    def pointwise(operator: Operator) -> bool:
+        couplings: Couplings | None = getattr(operator, "couplings", None)
+        if couplings is not None:
+            return couplings.locality == "pointwise" and couplings.cell_axes == ()
+        own = operator.layout
+        return isinstance(own, BlockDiagonalLayout | SparseBlockLayout) and own.cells == cells
+
+    alone = all(pointwise(context.problem.operators[name]) for name in node.operators)
+    return cells if alone else 1
 
 
 def build_solve_linearization(
@@ -258,13 +303,17 @@ def build_solve_linearization(
 ) -> Linearization:
     """Return the linearization of a `solve` node over the unknowns of `operator`.
 
-    The storage follows from `linsolve` as it does for a leaf.
+    The storage follows from `linsolve` as it does for a leaf. `gmres` stores the entries of
+    one matrix over all the unknowns that may be nonzero.
     """
     assert linsolve.kind in SOLVE_LINSOLVES
+    layout: MatrixLayout
+    if linsolve.kind == "gmres":
+        layout = by_entries(operator.writes, [operator])
+        entries = (_entry(operator, layout, node.id),)
+        return Linearization(layout, GMRES.of(linsolve, layout), entries)
     couplings = getattr(operator, "couplings", None)
-    in_blocks = linsolve.kind in BLOCK_SOLVERS
-    one_cell = couplings is not None and couplings.cell_axes == ()
-    if in_blocks and one_cell and isinstance(operator.layout, DenseLayout):
+    if isinstance(operator.layout, DenseLayout) and couplings and couplings.cell_axes == ():
         linsolve = LinsolveSpec(kind="dense_lu")  # The states have one cell.
     layout, _ = _leaf_layout(node, linsolve.kind, context, operator.writes, [operator])
     solver = make_solver(linsolve, layout, node.id)
@@ -289,8 +338,9 @@ def _leaf_layout(
         every = [context.problem.operators[name] for name in node.operators]
         return in_columns(context.problem.layout, positions, every, chosen, node.id), None
     if kind == "gmres":
-        return by_entries(positions, chosen), None
-    if kind not in (*BLOCK_SOLVERS, "static_block_lu"):
+        assert isinstance(node, StepOptions)  # a solve node has one system
+        return by_entries(positions, chosen, _cells_alone(node, context, positions)), None
+    if kind not in ("block_lu", "sparse_block_lu", "static_block_lu"):
         return DenseLayout(positions), None
     blocks: BlockDiagonalLayout | CellBlockLayout
     try:

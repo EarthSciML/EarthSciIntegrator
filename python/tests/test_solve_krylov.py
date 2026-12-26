@@ -11,12 +11,14 @@ import json
 import subprocess
 from dataclasses import replace
 
+import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
 
 import plain_solve as plain
 from earthsci_integrator import load_plan, run
+from earthsci_integrator.host import driver
 from earthsci_integrator.host.tape import SolveRecord
 from earthsci_integrator.operators.interface import DenseLayout
 from earthsci_integrator.operators.toy import toy_problem
@@ -390,3 +392,43 @@ def test_a_shift_with_gmres_is_one_for_all_unknowns(tmp_path):
     np.testing.assert_allclose(
         result.final_state[variables(spec, "Pair.z")], [1.0, 0.75], rtol=1e-12
     )
+
+
+# The program
+
+
+@pytest.mark.parametrize("inexact", [False, True])
+def test_the_program_does_not_depend_on_the_iterations(inexact, monkeypatch):
+    """The program is traced and compiled once, and nothing leaves the device while it runs."""
+    compile_segment = driver.compile_segment
+
+    def guarded(*args, **options):
+        program = compile_segment(*args, **options)
+
+        def call(*args):
+            with jax.transfer_guard("disallow_explicit"):
+                return program(*args)
+
+        return call
+
+    monkeypatch.setattr(driver, "compile_segment", guarded)
+
+    def traces(**options):
+        problem, count = grid_problem(), 0
+        operator = problem.operators["g"]
+        value = operator.value
+
+        def counted(*args):
+            nonlocal count
+            count += 1
+            return value(*args)
+
+        object.__setattr__(operator, "value", counted)
+        linsolve = LinsolveSpec(kind="gmres", precond="none", **options)
+        result = solve(problem, iteration=Newton(inexact=inexact), linsolve=linsolve)
+        assert result.succeeded and result.compilations == 1
+        return count, iterations_of(result)
+
+    (few, short), (many, long) = traces(), traces(maxiter=2)
+    assert few == many
+    assert short < long

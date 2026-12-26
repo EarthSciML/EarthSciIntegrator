@@ -474,6 +474,63 @@ end
         @test iters["newton_block"] == 6
         @test iters["ptc_block"] == 70
     end
+    @testset "step_limit: singular scalar and coupled zero rate" begin
+        held, d = falses(2), ones(2)
+        # G = 1 + 2z at zero gives σ = 2, exactly the Jacobian.
+        B = AR.SolveBlocks([[1], [2]], [(1, 1), (2, 1)])
+        A = Dict((1, 1) => 2.0, (2, 2) => -2.0)
+        share, width, grp, g = fill(0.5, 2), ones(2), [1, 2], ones(2)
+        limit = AR._limit_sigma!(zeros(2), share, width, grp, g, held)
+        s = AR._linsolve(A, copy(limit), held, g, B, true; limit)
+        AR._limit_step!(s, share, width, grp, g, d, held, limit, zeros(2), zeros(2))
+        @test s == [0.5, 0.25]
+
+        # Ordinary shifted step for G = (y - x + 0.5, 1 - y) at (0.5, 0).
+        share, width, grp, g = [0.1], [1.0, Inf], [1, 1], [0.0, 1.0]
+        limit = AR._limit_sigma!(zeros(1), share, width, grp, g, held)
+        @test limit == [0.0]
+        s = [0.25, 0.5]
+        AR._limit_step!(s, share, width, grp, g, d, held, limit, zeros(1), zeros(1))
+        @test s == [0.1, 0.2]
+    end
+    @testset "salt_dip: steps limited to a share of the box (D313)" begin
+        # Two traced aerosol sections' residuals. Newton stays in cell 2's
+        # local minimum, which holds no root; limited steps reach each cell's
+        # first stable root, whatever the share. Just below cell 1's unstable
+        # root the flow falls back to the first.
+        want = [0.12722830699125282, 0.14639355366290574]
+        function dip(change!, z0 = 0.0)
+            return mktempdir() do dir
+                model = JSON.parsefile(joinpath(PFIX, "salt_dip", "model.esm"))
+                model["models"]["Salt"]["variables"]["z"]["default"] = z0
+                write(joinpath(dir, "model.esm"), JSON.json(model))
+                rc = JSON.parsefile(joinpath(PFIX, "salt_dip", "step_limit.run.json"))
+                change!(rc["schedule"]["method"])
+                write(joinpath(dir, "dip.run.json"), JSON.json(rc))
+                out = joinpath(dir, "plan")
+                AR.write_plan(AR.plan(joinpath(dir, "dip.run.json")), out)
+                run, pp = AR.build_plan_run(out)
+                AR.forward!(run; history = true)
+                return run, pp
+            end
+        end
+        run, _ = dip() do method
+            delete!(method, "ptc")
+            method["newton"] = Dict{String, Any}()
+            method["linesearch"] = "backtracking"
+        end
+        @test run.retcode == "SolveFailure"
+        function limited(share, z0)
+            run, pp = dip(method -> method["ptc"]["step_limit"] = share, z0)
+            @test run.retcode == "Success"
+            @test isapprox(_end(run, pp, "Salt.z"), want; atol = 1.0e-9, rtol = 0)
+            return _solve_record(run).iterations
+        end
+        for (n, most) in ((8, 25), (16, 35), (64, 80))
+            @test limited(1 / n, 0.0) <= most
+        end
+        limited(1 / 16, 0.136)
+    end
     @testset "section_blocks: blocks as small as the coupling, each converging on its own (D256)" begin
         # Stopped blocks have no matrix, even when their rows were evaluated.
         B = AR.SolveBlocks([[1], [2]], [(1, 1), (2, 1)])
@@ -575,6 +632,20 @@ end
         rec = _solve_record(run)
         @test rec.iterations == 9
         @test rec.active["Salt.E"][1] == [1]
+        @testset "a solve is restricted to all its groups in one pass" begin
+            info = run.root.info
+            keeps = [Set(info.dofs[run.root.cells.cell_of .== g]) for g in 1:2]
+            group_of = ARReadState(Float64[d in keeps[1] ? 1 : d in keeps[2] ? 2 : 0 for d in eachindex(run.u0)], Int[])
+            for (keep, got) in zip(keeps, AR.restrict_infos(info, group_of, keeps))
+                sel = findall(in(keep), info.dofs)
+                @test got.dofs == info.dofs[sel] && got.names == info.names[sel]
+                @test isequal((got.lower, got.upper), (info.lower[sel], info.upper[sel]))
+                @test got.blocks == filter(!isempty, [Int[findfirst(==(i), sel) for i in b if i in sel] for b in info.blocks])
+                @test got.elems == AR.element_offsets(info)[sel]
+                @test got.keep == keep
+            end
+            @test group_of.reads == info.dofs
+        end
         if isdefined(AR.EarthSciAST, :cell_program)
             @testset "a one-cell relax solve makes no partial-pass state copy" begin
                 node = run.root
@@ -602,6 +673,13 @@ end
         run, pp = _run_case("box_relax_group", "ungrouped")
         @test isapprox(_end(run, pp, "Salt.E"), [6.0232220185800935, 0.0, 9.933, 3.0116110092900468]; atol = 1.0e-12)
         @test _solve_record(run).iterations == 9
+    end
+    @testset "an evaluation at cells keeps its workspace typed" begin
+        # A captured variable assigned twice is boxed, and every value read
+        # from it then goes through a dynamic call, parameter by parameter.
+        code = Base.uncompressed_ast(only(methods(AR._relax_cells_eval))).code
+        @test !isempty(code)
+        @test !any(x -> occursin("Core.Box", string(x)), code)
     end
     @testset "box_relax_group: relax evaluates only the groups still iterating (D190)" begin
         # Grouped by cell, cell 1 stops at pass 4 and cell 2 at pass 9; from

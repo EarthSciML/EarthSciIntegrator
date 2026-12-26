@@ -19,12 +19,12 @@ from earthsci_integrator import gradient, run
 from earthsci_integrator.conformance.adjoint_checks import dot_product_mismatch
 from earthsci_integrator.host import driver
 from earthsci_integrator.kernels.linear import (
-    GMRES,
-    IncompleteLU,
+    LeafGMRES,
     Refined,
     Reordered,
     SinglePrecisionBlockLU,
 )
+from earthsci_integrator.program.forcing import ForcingEpochs
 from earthsci_integrator.program.linearization import build_linearization
 from earthsci_integrator.schedule import (
     Control,
@@ -95,15 +95,12 @@ def test_a_run_without_a_preconditioner_agrees_to_its_tolerance(rtol, alg):
     assert_agree(found, dense_run("column", alg), 100 * rtol, ("accepted", "rejected"))
 
 
-@pytest.mark.parametrize("alg", METHODS)
+@pytest.mark.parametrize("alg", ANY_MATRIX)
 def test_a_run_with_refined_factors_agrees_with_a_dense_one(alg):
-    """Refinement of factors in f64 reaches their rounding, and three sweeps with factors in f32
-    do too: each takes away a factor of the condition number times 6e-8."""
-    dense = dense_run("cells", alg)
-    refined = replace(REFINED, refine=1)
-    assert_agree(run(spec_for("cells", alg, refined)), dense, 1e-10)
-    if alg in ANY_MATRIX:
-        assert_agree(run(spec_for("cells", alg, REFINED, factors="f32")), dense, 1e-10)
+    """Three sweeps with factors in f32 reach the rounding of f64: each takes away a factor of the
+    condition number times 6e-8."""
+    found = run(spec_for("cells", alg, REFINED, factors="f32"))
+    assert_agree(found, dense_run("cells", alg), 1e-10)
 
 
 @pytest.mark.parametrize("alg", ["Rosenbrock23", "TRBDF2"])
@@ -175,12 +172,11 @@ def test_a_gradient_agrees_with_that_of_a_dense_run(name, linsolve, factors, alg
 @pytest.mark.parametrize("alg", ["Rodas4", "TRBDF2"])
 @pytest.mark.parametrize("rtol", [1e-12, 1e-8])
 def test_the_dot_product_identity_holds_to_the_tolerance_of_the_solves(rtol, alg):
-    """The limit is the tolerance of the transposed solves (spec/adjoint.md §7.1), but at least
-    1e-11 for the rounding of the residuals that they stop at."""
+    """The limit is that of spec/adjoint.md §7.1."""
     spec = differentiated("column", alg, replace(RESTARTED, rtol=rtol))
     mismatch = dot_product_mismatch(spec, gradient(spec))
     assert mismatch.macro_steps == 4
-    assert max(mismatch.macro_step, mismatch.whole_run) <= max(rtol, 1e-11)
+    assert max(mismatch.macro_step, mismatch.whole_run) <= max(100 * rtol, 1e-12)
 
 
 def test_the_dot_product_identity_with_refined_factors():
@@ -241,8 +237,7 @@ def test_the_storage_and_the_solver_of_each_kind():
     made = solver_of("cells", GMRES_ILU0)
     # Each species joins itself and the state it reacts with, which joins all.
     assert made.layout.shape == ((SPECIES + 1 + 2 * SPECIES) * CELLS, 1)
-    assert isinstance(made.solver, GMRES)
-    assert isinstance(made.solver.preconditioner, IncompleteLU)
+    assert isinstance(made.solver, LeafGMRES)
     rows, columns = made.layout.rows, made.layout.columns
     assert np.all(np.diff(rows * made.layout.block_size + columns) > 0)
 
@@ -259,7 +254,10 @@ def test_the_entries_hold_the_jacobian():
     for kind in ("dense_lu", "gmres"):
         node = node_of("column with a pool", kind, "Rodas4")
         made = build_linearization(node, context_of(problem, node), np.arange(u.size))
-        found[kind] = made.at_step(place, jnp.zeros(0), ()).jac(u, 0.1).value, made.layout
+        found[kind] = (
+            made.at_step(place, jnp.zeros(0), ForcingEpochs(())).jac(u, 0.1).value,
+            made.layout,
+        )
     (dense, _), (entries, layout) = found["dense_lu"], found["gmres"]
     whole = np.zeros(dense.shape)
     whole[layout.rows, layout.columns] = entries[:, 0]

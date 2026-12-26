@@ -1,6 +1,7 @@
 """The problem that a plan describes: its states, parameters, data and operators."""
 
 import json
+from bisect import bisect_right
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import replace
 from functools import cache
@@ -12,6 +13,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from ..errors import ConfigError, UnsupportedError
+from ..forcing import DataBuffer
 from ..problem import Problem, StateLayout
 from ..schedule import (
     MapNode,
@@ -26,8 +28,40 @@ from ..schedule import (
     walk,
 )
 from .documents import BoundDocument, CompiledDocument, compile_document, is_local_to
-from .interface import AlgebraicEquations, DocumentFault, Forcing, HandedObserveds, KeptObserveds
-from .planned import PlannedLimit, PlannedMap, PlannedObserveds, PlannedOperator, Sampler
+from .interface import (
+    AlgebraicEquations,
+    DocumentFault,
+    Forcing,
+    HandedObserveds,
+    KeptObserveds,
+    Surfaces,
+)
+from .planned import (
+    PlannedLimit,
+    PlannedMap,
+    PlannedObserveds,
+    PlannedOperator,
+    Sampler,
+    SwitchingDocuments,
+)
+from .planned_products import (
+    DOCUMENT_KINDS,
+    OF_PARAMETERS,
+    DifferentiatedOperator,
+    bind_product,
+    component_of,
+    product_inputs,
+)
+from .sites import (
+    COMPONENT,
+    Sites,
+    discover,
+    function_name,
+    read_by_sites,
+    shift_name,
+    switching_document,
+    with_shifts,
+)
 
 if TYPE_CHECKING:
     from ..plan import PlanFiles
@@ -95,10 +129,10 @@ def scheduled_limits(config: RunConfig) -> tuple[str, ...]:
     return tuple(dict.fromkeys(names))
 
 
-def plan_problem(files: "PlanFiles", data: Mapping[str, np.ndarray]) -> Problem:
+def plan_problem(files: "PlanFiles", data: Mapping[str, DataBuffer]) -> Problem:
     """Build the operators that a plan's schedule names, and the problem they make up.
 
-    `data` holds, for each parameter of the plan's `forcing`, its array.
+    `data` has an entry for each parameter of the plan's `forcing`.
 
     Raises
     ------
@@ -110,16 +144,18 @@ def plan_problem(files: "PlanFiles", data: Mapping[str, np.ndarray]) -> Problem:
     names = scheduled_operators(files)
     map_names = scheduled_maps(files.config.schedule)
     limit_names = scheduled_limits(files.config)
-    paths = tuple(files.documents)
+    paths = [*files.documents]
     data_names = tuple(sorted(files.raw.get("forcing", {})))
     kept_names = tuple(files.raw.get("kept", ()))
     handing = _handing(files)
+    # Initial values can depend on the data at the start of the run.
+    at_start = {name: buffer.value(0) for name, buffer in data.items()}
 
     @cache
     def compiled(path: str) -> CompiledDocument:
         if path not in files.documents:
             raise ConfigError(f"the plan has no document {path}")
-        return compile_document(path, files.documents[path].content, files.tspan, data)
+        return compile_document(path, files.documents[path].content, files.tspan, at_start)
 
     kinds = {
         name: "residual" if files.raw["operators"][name]["kind"] == "algebraic" else "rhs"
@@ -164,7 +200,15 @@ def plan_problem(files: "PlanFiles", data: Mapping[str, np.ndarray]) -> Problem:
     def bound(
         path: str, observeds: Sequence[str] = (), component: str | None = None
     ) -> BoundDocument:
-        document = compiled(path)
+        return bound_as(path, compiled(path), paths.index(path), observeds, component)
+
+    def bound_as(
+        path: str,
+        document: CompiledDocument,
+        number: int,
+        observeds: Sequence[str],
+        component: str | None,
+    ) -> BoundDocument:
         if document.fixed_data:
             raise UnsupportedError(
                 f"data that decides the size of an array ({', '.join(sorted(document.fixed_data))})"
@@ -176,7 +220,6 @@ def plan_problem(files: "PlanFiles", data: Mapping[str, np.ndarray]) -> Problem:
                     f"{path} reads {slot.name!r} with the shape {slot.shape}, and "
                     f"{_KEPT_DOCUMENT} computes {kept_sizes[slot.name]} elements of it"
                 )
-        number = paths.index(path)
         in_use[number] = BoundDocument.bind(
             document, number, layout, parameters, data_names + kept_names, observeds, component
         )
@@ -230,6 +273,68 @@ def plan_problem(files: "PlanFiles", data: Mapping[str, np.ndarray]) -> Problem:
                 made = sampler(path, listed, _observeds(entry))
                 yield replace(made, outputs={name: made.outputs[name] for name in new})
 
+    # A residual has no trajectory that could cross a surface.
+    sites, sites_of = _sites(files, [name for name in names if kinds[name] == "rhs"])
+    first_slots = sites.slots()
+
+    def switches(name: str, documents: Sequence[BoundDocument | None]) -> SwitchingDocuments:
+        """Return what locates the surfaces of an operator with these documents of the plan."""
+        own = sorted(sites_of[name])
+        shifts = {
+            shift_name(number): slice(first_slots[number], first_slots[number + 1])
+            for number in own
+        }
+        observeds = _observeds(files.raw["operators"][name])
+
+        def rewritten(
+            path: str, content: Mapping[str, Any], added: Sequence[str], component: str | None
+        ) -> BoundDocument:
+            document = compile_document(path, json.dumps(content).encode(), files.tspan, at_start)
+            paths.append(f"{path} (with switching surfaces)")
+            listed = [*observeds, *added]
+            return bound_as(path, document, len(paths) - 1, listed, component)
+
+        shifted = {}
+        for document in documents:
+            if document is None:
+                continue
+            path, component = document.path, "JacobianEval"
+            content = with_shifts(json.loads(files.documents[path].content), sites, own)
+            if content is None:
+                continue
+            is_rhs = document is documents[0]
+            made = rewritten(path, content, [*shifts], None if is_rhs else component)
+            if not is_rhs and made.blocks != document.blocks:
+                raise ConfigError(f"{path} has other fields with its comparisons shifted")
+            shifted[path] = made
+        path = _path(files, name, "rhs")
+        content = json.loads(files.documents[path].content)
+        return SwitchingDocuments(
+            surfaces=Surfaces(
+                slots=np.concatenate(
+                    [np.arange(first_slots[number], first_slots[number + 1]) for number in own]
+                ),
+                zero_side=np.concatenate(
+                    [
+                        np.full(sites.sites[number].cells, sites.sites[number].zero_side, np.int8)
+                        for number in own
+                    ]
+                ),
+                state_free=np.concatenate(
+                    [np.full(sites.sites[number].cells, sites_of[name][number]) for number in own]
+                ),
+                buffers=frozenset(read_by_sites(content, sites, own, data_names)),
+            ),
+            functions=rewritten(path, switching_document(content, sites, own), (), COMPONENT),
+            outputs=tuple(map(function_name, own)),
+            shifted=shifted,
+            shifts=shifts,
+        )
+
+    def explain_surface(slot: int) -> str:
+        number = bisect_right(first_slots, slot) - 1
+        return sites.sites[number].describe(slot - first_slots[number])
+
     def operator(name: str) -> PlannedOperator:
         advanced_with = _advanced_with(name, files)
         jacobian = time_derivative = None
@@ -237,19 +342,44 @@ def plan_problem(files: "PlanFiles", data: Mapping[str, np.ndarray]) -> Problem:
         if advanced_with:
             jacobian = derivative(name, "split_jacobian" if own_columns_only else "jacobian")
             time_derivative = derivative(name, "time_derivative")
-        return PlannedOperator(
+        path = _path(files, name, kinds[name])
+        right_hand_side = bound(path, _observeds(files.raw["operators"][name]))
+        made = PlannedOperator(
             name=name,
             entry=files.raw["operators"][name],
             model=layout,
             advanced_with=advanced_with,
-            right_hand_side=bound(
-                _path(files, name, kinds[name]), _observeds(files.raw["operators"][name])
-            ),
+            right_hand_side=right_hand_side,
             jacobian=jacobian,
             own_columns_only=own_columns_only,
             time_derivative=time_derivative,
             samplers=tuple(samplers(name)),
+            switches=(
+                switches(name, (right_hand_side, jacobian, time_derivative))
+                if name in sites_of
+                else None
+            ),
         )
+        if files.config.adjoint is None or kinds[name] == "residual":
+            return made
+        return differentiated(made)
+
+    def differentiated(operator: PlannedOperator) -> DifferentiatedOperator:
+        """Return an operator with the products of its derivatives that the plan has."""
+        name, entry, whole = operator.name, operator.entry, operator.jacobian
+        assert files.config.adjoint is not None
+        by_parameters = any(wrt != "u0" for wrt in files.config.adjoint.wrt)
+        if whole is None or operator.own_columns_only:
+            whole = derivative(name, "jacobian")
+        products = {}
+        for product, kind in DOCUMENT_KINDS.items():
+            path = _find(files, name, kind)
+            if path is None or (product in OF_PARAMETERS and not by_parameters):
+                continue
+            given = (*_observeds(entry), *product_inputs(entry, kind))
+            document = bound(path, given, component_of(kind))
+            products[product] = bind_product(entry, product, document, layout, tuple(parameters))
+        return DifferentiatedOperator.of(operator, tuple(parameters), whole, products)
 
     def frozen_operator(name: str, observeds: Sequence[str]) -> PlannedOperator | None:
         """Return the residual whose Jacobian holds the observeds that a method freezes."""
@@ -284,12 +414,22 @@ def plan_problem(files: "PlanFiles", data: Mapping[str, np.ndarray]) -> Problem:
             state: (pair.get("lb"), pair.get("ub"))
             for state, pair in entry.get("bounds", {}).items()
         }
+        solves = [
+            node
+            for node in walk(files.config.schedule)
+            if isinstance(node, SolveNode) and node.operator == name
+        ]
         named = {source for pair in limits.values() for source in pair}
-        for node in walk(files.config.schedule):
-            if isinstance(node, SolveNode) and node.operator == name:
-                named.update(node.method.scale.values())
+        named.update(source for node in solves for source in node.method.scale.values())
         arrays = {source for source in named if isinstance(source, str)}
         arrays -= {*parameters, *listed}
+        # The document has a default for a data-fed parameter too, which is not its value.
+        if fed := sorted(arrays & {*data_names, *kept_names}):
+            raise UnsupportedError(
+                f"a bound or a scale that is a data-fed parameter or a kept observed which the "
+                f"solve does not evaluate ({', '.join(fed)})",
+                solves[0].id,
+            )
         return AlgebraicEquations(
             bounds=limits,
             arrays={each: _array_parameter(files, residual.path, each) for each in sorted(arrays)},
@@ -377,12 +517,64 @@ def plan_problem(files: "PlanFiles", data: Mapping[str, np.ndarray]) -> Problem:
         algebraic=algebraic,
         maps=planned_maps,
         limits={name: planned_limit(name) for name in limit_names},
-        documents=paths,
+        documents=tuple(paths),
         fixed_parameters=fixed,
-        forcing=tuple(data[name] for name in data_names),
+        initial_parameters=first.initial_names & parameters.keys(),
+        forcing=tuple(_as_read(data[name], in_use.values()) for name in data_names),
         kept=kept,
         handed=handed,
         explain_check=explain,
+        surfaces=first_slots[-1],
+        explain_surface=explain_surface,
+    )
+
+
+def _sites(files: "PlanFiles", names: Sequence[str]) -> tuple[Sites, dict[str, dict[int, bool]]]:
+    """Return the comparisons where the operators `names` switch, if some leaf locates them.
+
+    With them comes, for each operator whose surfaces a leaf locates, the numbers of its own,
+    each with whether the operator compares nothing there that depends on the state.
+    """
+    located = {}
+    for node in walk(files.config.schedule):
+        if isinstance(node, StepOptions) and node.locates_surfaces:
+            located.update({name: node.id for name in node.operators})
+    sites, sites_of = Sites(), {}
+    # The numbers are those of the whole plan, whichever operators need them.
+    for name in names if located else ():
+        content = files.documents[_path(files, name, "rhs")].content
+        own: dict[int, bool] = {}
+        for site in discover(json.loads(content)):
+            number = sites.number(site)
+            own[number] = own.get(number, True) and site.state_free
+        if own and name in located:
+            if held := files.raw["operators"][name].get("held"):
+                count = sum(sites.sites[number].cells for number in own)
+                raise UnsupportedError(
+                    f"a leaf that chooses its own steps, of the operator {name!r} with held "
+                    f"inputs ({', '.join(held)}) and {count} switching surfaces",
+                    located[name],
+                )
+            sites_of[name] = own
+    return sites, sites_of
+
+
+def _as_read(data: DataBuffer, documents: Iterable[BoundDocument]) -> DataBuffer:
+    """Return data in the order and the type in which the documents read it.
+
+    What none of them reads is data for initial values alone. It is taken at the start of the
+    run, and when it changes later is of no concern.
+    """
+    from earthsci_ast import forcing_from_sample
+
+    slots = (slot for document in documents for slot in document.program.forcing_slots)
+    slot = next((slot for slot in slots if slot.name == data.name), None)
+    if slot is None:
+        return DataBuffer.constant(data.name, data.value(0), data.source)
+    return replace(
+        data,
+        read=lambda number: forcing_from_sample(data.read(number), slot),
+        shape=(prod(slot.shape),),
     )
 
 
