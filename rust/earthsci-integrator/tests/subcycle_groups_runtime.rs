@@ -1247,7 +1247,7 @@ fn lockstep_lanes_match_groups_alone() {
 #[test]
 fn call_sizes_change_no_result() {
     use earthsci_integrator::lanes::{CallSizes, DEFAULT_CALL_SIZES};
-    use earthsci_integrator::{planned::load_plan_with, DataOptions};
+    use earthsci_integrator::{forcing::DataOptions, planned::load_plan_with};
     let r = lockstep_rates(20);
     let control = json!({"controller": "KPP", "dt0": 0.6, "reltol": 1e-3, "abstol": 1e-6,
         "dt_scope": "global"});

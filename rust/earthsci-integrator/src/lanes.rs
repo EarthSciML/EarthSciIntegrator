@@ -1200,7 +1200,7 @@ const CALL_LANES: usize = 16;
 
 /// The sizes, in lanes, of the calls that serve the evaluations of a
 /// grouped subcycle's groups together (D231, D232, D252): one setting for
-/// every document of a plan ([`crate::DataOptions::call_sizes`]). A call is
+/// every document of a plan ([`crate::forcing::DataOptions::call_sizes`]). A call is
 /// computed whole, its spare lanes repeating a real lane's inputs (spec/
 /// partitioning.md §3.1 rule 2), so the sizes change no result. A document's
 /// program of a size is built the first time a call of that size is made.
