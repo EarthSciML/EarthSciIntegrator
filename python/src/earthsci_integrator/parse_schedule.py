@@ -22,7 +22,9 @@ from referencing import Registry, Resource
 from .durations import parse_duration
 from .errors import ConfigError, UnsupportedError
 from .numerics import require_64_bit
+from .operators.interface import Operator
 from .problem import Problem, RunOptions, RunSpec, StateLayout
+from .program.linearization import supports_block_lu
 from .schedule import (
     Adjoint,
     AlternateMethod,
@@ -193,7 +195,7 @@ class _Reader:
     """The values durations may name."""
     resolution: float | None = None
     """`step.resolution`, the floor of a subcycle that gives none."""
-    block_diagonal: frozenset[str] = frozenset()
+    block_diagonal: Mapping[str, Operator] = field(default_factory=dict)
     """The operators whose Jacobian is stored as one block per cell."""
     partitions: Mapping[str, LeafPartition] = field(default_factory=dict)
     """How leaves are divided, by node id or operator name."""
@@ -438,7 +440,9 @@ class _Reader:
 
     def linsolve(self, raw: str | Json, operators: tuple[str, ...]) -> LinsolveSpec:
         if raw == "auto":
-            blocks = bool(operators) and self.block_diagonal.issuperset(operators)
+            blocks = bool(operators) and all(name in self.block_diagonal for name in operators)
+            if blocks:
+                blocks = supports_block_lu([self.block_diagonal[name] for name in operators])
             raw = "block_lu" if blocks else "dense_lu"
         kind: Any
         kind, options = (raw, {}) if isinstance(raw, str) else next(iter(raw.items()))
@@ -796,11 +800,11 @@ def parse_run_config(raw: Mapping[str, Any], problem: Problem) -> RunConfig:
             if "resolution" in step
             else None
         ),
-        block_diagonal=frozenset(
-            name
+        block_diagonal={
+            name: operator
             for name, operator in problem.operators.items()
             if operator.layout.structure == "block_diagonal"
-        ),
+        },
         partitions={
             name: _partition({"shards": shards})
             for name, shards in raw.get("partition", {}).get("shards", {}).items()
@@ -950,11 +954,43 @@ _NOT_SUPPORTED: tuple[
     (EveryNode, "the every node", lambda node, _: True),
     (SolveNode, "the solve node", lambda node, _: True),
     (SplitExplicitNode, "the split_explicit node", lambda node, _: True),
-    (LeafNode, "alg {0.alg!r}", lambda leaf, _: tableau(leaf.alg).family != "explicit_rk"),
-    (LeafNode, "a leaf that chooses its own steps", lambda leaf, _: leaf.is_adaptive),
+    (
+        LeafNode,
+        "jacobian {0.jacobian!r}",
+        lambda leaf, _: leaf.linsolve is not None and leaf.jacobian != "symbolic",
+    ),
+    (
+        LeafNode,
+        "linsolve {0.linsolve.kind!r}",
+        lambda leaf, _: (
+            leaf.linsolve is not None and leaf.linsolve.kind not in ("dense_lu", "block_lu")
+        ),
+    ),
+    (
+        LeafNode,
+        "dt_scope {0.control.dt_scope!r} of a leaf that chooses its own steps",
+        lambda leaf, _: leaf.is_adaptive and leaf.control.dt_scope != "global",
+    ),
     (LeafNode, "the leaf option frozen", lambda leaf, _: bool(leaf.frozen)),
     (LeafNode, "the leaf option freeze", lambda leaf, _: bool(leaf.freeze)),
-    (LeafNode, "the leaf option domain", lambda leaf, _: bool(leaf.domain.nonnegative)),
+    (
+        LeafNode,
+        "domain.check_stages of a method that is not a Rosenbrock method",
+        lambda leaf, _: (
+            bool(leaf.domain.nonnegative)
+            and leaf.domain.check_stages
+            and tableau(leaf.alg).family != "rosenbrock"
+        ),
+    ),
+    (
+        LeafNode,
+        "clipping to the domain at a fixed step",
+        lambda leaf, _: (
+            bool(leaf.domain.nonnegative)
+            and leaf.domain.on_violation == "clip"
+            and not leaf.is_adaptive
+        ),
+    ),
     (LeafNode, "a precision other than f64", _low_precision),
     (RunConfig, "step.limits", lambda config, _: bool(config.step.limits)),
     (RunConfig, "restart files", lambda config, _: config.restart is not None),
