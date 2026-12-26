@@ -117,6 +117,26 @@ def test_toy_equivalence(error, other_steps, passed, tmp_path):
     assert outcome.passed == (passed and not other_steps)
 
 
+@pytest.mark.parametrize("wrong", [None, "u0", "p"])
+def test_a_gradient_with_a_nan_is_not_that_of_the_toy(wrong, tmp_path):
+    case = next(
+        case
+        for case in CASES.values()
+        if any(check["check"] == "toy_gradient" for check in case.checks)
+        and TOYS[case.toy_case].run_config["adjoint"]["wrt"] == ["u0", "params:numeric"]
+    )
+    (check,) = (check for check in case.checks if check["check"] == "toy_gradient")
+    runner.run_case(TOYS[case.toy_case], tmp_path)
+    raw = json.loads((tmp_path / f"{case.toy_case}.json").read_text())
+    if wrong is not None:
+        raw["gradient"][wrong][-1] = float("nan")
+    (tmp_path / f"{case.id}.json").write_text(json.dumps(raw))
+    tape = (tmp_path / f"{case.toy_case}.tape.jsonl").read_text()
+    (tmp_path / f"{case.id}.tape.jsonl").write_text(tape)
+    (outcome,) = check_case(replace(case, checks=(check,)), tmp_path, SUITE.references)
+    assert outcome.passed == (wrong is None), outcome.message
+
+
 def test_a_case_without_plans_is_refused(tmp_path, monkeypatch, capsys):
     with pytest.raises(ConfigError, match="no plans are given"):
         build_case(CASES[RUNS[0]])

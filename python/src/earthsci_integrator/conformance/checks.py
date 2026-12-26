@@ -266,7 +266,7 @@ def _toy_gradient(case: Case, check: Mapping[str, Any], results: Path) -> CheckR
     if made and {k: v.shape for k, v in made.items()} == {k: v.shape for k, v in toy.items()}:
         largest = {name: np.max(np.abs([made[name], toy[name]])) or 1.0 for name in made}
         difference = float(
-            max(np.max(np.abs(made[name] - toy[name])) / largest[name] for name in made)
+            np.max([np.max(np.abs(made[name] - toy[name])) / largest[name] for name in made])
         )
     return _within(case, "toy_gradient", difference, rtol, "largest scaled difference")
 
