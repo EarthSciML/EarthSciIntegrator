@@ -1982,6 +1982,12 @@ impl<T: Scalar> Schedule<T> {
         })
     }
 
+    /// The number of children of the root the walk over columns can take
+    /// separately ([`RunSpec::macro_step_columns`]).
+    pub(crate) fn root_children(&self) -> usize {
+        self.root.children()
+    }
+
     /// The elements of a state of `n` that some solve determines, ascending,
     /// and per element of the state its place among them
     /// ([`InitialGuesses::At`]).
@@ -2011,6 +2017,15 @@ impl<T: Scalar> Schedule<T> {
 }
 
 impl SNode {
+    /// The number of children a sequence has; 1 for any other node, which is
+    /// taken whole.
+    fn children(&self) -> usize {
+        match self {
+            SNode::Sequence { children, .. } => children.len(),
+            _ => 1,
+        }
+    }
+
     /// The node's id.
     pub fn id(&self) -> &str {
         match self {
@@ -8455,22 +8470,30 @@ impl<T: Scalar> RunSpec<T> {
     /// every column has reached it, and the next node when it has run for all
     /// of them. A column has the values of a macro step of its own. An error
     /// comes with its column.
+    ///
+    /// Of a root sequence only the children in `children` run
+    /// ([`Schedule::root_children`] is all of them), so that a macro step can
+    /// be taken in pieces. `seen` holds, for each column, how often each node
+    /// has run in the pieces of this macro step before.
     pub(crate) fn macro_step_columns(
         &self,
         k: usize,
         columns: &mut [Checkpoint<T>],
         initial: (&[u32], &[Vec<T>]),
         (t0, t1, delta): (f64, f64, f64),
+        children: std::ops::Range<usize>,
+        seen: &mut [HashMap<String, usize>],
     ) -> Result<Vec<MacroOut<T>>, (usize, Error)> {
-        if crate::profile::active() {
+        assert_eq!(seen.len(), columns.len(), "occurrence counts per column");
+        if children.start == 0 && crate::profile::active() {
             crate::profile::macro_steps(columns.len());
         }
         let mut scopes = Vec::with_capacity(columns.len());
         let mut lanes = Vec::with_capacity(columns.len());
         let mut every = Vec::with_capacity(columns.len());
-        for (c, guesses) in columns.iter_mut().zip(initial.1) {
+        for ((c, guesses), seen) in columns.iter_mut().zip(initial.1).zip(&mut *seen) {
             scopes.push(self.param_scope(&c.p));
-            let ex = self.macro_exec(
+            let mut ex = self.macro_exec(
                 k,
                 &mut c.leaves,
                 &c.p,
@@ -8478,6 +8501,7 @@ impl<T: Scalar> RunSpec<T> {
                 Some(&c.every),
                 Some(InitialGuesses::At(initial.0, guesses)),
             );
+            ex.occ = std::mem::take(seen);
             lanes.push(ColumnLane {
                 ex,
                 u: &mut c.u,
@@ -8485,11 +8509,13 @@ impl<T: Scalar> RunSpec<T> {
             });
             every.push(&mut c.every);
         }
-        walk_columns(&self.schedule.root, &mut lanes, t0, t1)?;
+        walk_columns(&self.schedule.root, children, &mut lanes, t0, t1)?;
         Ok(lanes
             .into_iter()
             .zip(every)
-            .map(|(mut lane, every)| {
+            .zip(seen)
+            .map(|((mut lane, every), seen)| {
+                *seen = std::mem::take(&mut lane.ex.occ);
                 *every = std::mem::take(&mut lane.ex.every_last);
                 self.macro_out(lane.ex, None)
             })
@@ -8505,9 +8531,11 @@ struct ColumnLane<'a, T: Scalar> {
     handed: crate::handed::Store,
 }
 
-/// Runs `node` over `[t0, t1]` for every lane ([`RunSpec::macro_step_columns`]).
+/// Runs `node` over `[t0, t1]` for every lane ([`RunSpec::macro_step_columns`]);
+/// of a sequence, its children in `range`.
 fn walk_columns<T: Scalar>(
     node: &SNode,
+    range: std::ops::Range<usize>,
     lanes: &mut [ColumnLane<'_, T>],
     t0: f64,
     t1: f64,
@@ -8522,8 +8550,10 @@ fn walk_columns<T: Scalar>(
     };
     let _profiled = crate::profile::node(node.id());
     let increments = increments.as_ref();
-    let mut histories = vec![Vec::new(); lanes.len()];
-    let mut next = 0;
+    // A history holds one entry per child, those before the range empty.
+    let mut histories = vec![vec![Vec::new(); range.start]; lanes.len()];
+    let children = &children[..range.end];
+    let mut next = range.start;
     while next < children.len() {
         let i = next;
         let child = &children[i];
@@ -8543,7 +8573,7 @@ fn walk_columns<T: Scalar>(
             entries.push(ex.enter_child(children, increments, i, &histories[c], u, t0)?);
             Ok(())
         })?;
-        walk_columns(child, lanes, t0, t1)?;
+        walk_columns(child, 0..child.children(), lanes, t0, t1)?;
         let mut entries = entries.into_iter();
         each_lane(lanes, |c, ex, u| {
             let entry = entries.next().expect("an entry per lane");
