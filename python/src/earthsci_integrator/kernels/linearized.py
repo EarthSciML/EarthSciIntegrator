@@ -3,16 +3,22 @@ the work that every method counts."""
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, NamedTuple
+from typing import Any, NamedTuple, cast
 
 import jax
 import jax.numpy as jnp
 
-from ..operators.interface import Evaluation, MatrixLayout
-from .linear import LinearSolver, shifted
+from ..operators.interface import DecoupledLayout, Evaluation, MatrixLayout
+from .linear import LeafGMRES, LinearSolver, shifted
+from .linear.rows import BlockLayout, product
 
 type Derivative = Callable[[jax.Array, jax.Array], Evaluation]
 """A derivative of a leaf's right-hand side, from the leaf's states and the time."""
+
+type SolveCorrection = Callable[[Callable[[jax.Array], jax.Array], jax.Array, jax.Array], jax.Array]
+"""Takes the product with the matrix of a linear system, the right-hand side and the solution that
+was found, and returns the solution to use. The checks of a gradient need one, because the
+derivative of a step is that of the exact solutions of its systems."""
 
 
 @dataclass(frozen=True, eq=False)
@@ -31,6 +37,13 @@ class Linearized:
     layout: MatrixLayout
     """The storage of the leaf's matrices. Its positions are the leaf's states."""
     solver: LinearSolver
+    correct: SolveCorrection | None = None
+    """What replaces every solution of a solver that does not solve to the rounding of f64."""
+
+    @property
+    def may_miss(self) -> bool:
+        """Whether a solution can be NaN although the factors can be used."""
+        return isinstance(self.solver, LeafGMRES)
 
     def factor(self, jacobian: jax.Array, sigma: jax.Array) -> tuple[Any, jax.Array]:
         """Factor `sigma * I - jacobian`.
@@ -38,11 +51,17 @@ class Linearized:
         Returns the factors and whether they can be used: a scalar for a dense matrix, one
         element per cell for a block-diagonal one.
         """
-        return self.solver.factor(shifted(self.layout, jacobian, sigma))
+        matrix = shifted(self.layout, jacobian, sigma)
+        factors, usable = self.solver.factor(matrix)
+        return (factors if self.correct is None else (matrix, factors)), usable
 
     def solve(self, factors: Any, b: jax.Array) -> jax.Array:
         """Solve with the factors. The result means nothing where they cannot be used."""
-        return self.solver.solve(factors, b)
+        if self.correct is None:
+            return self.solver.solve(factors, b)
+        matrix, factors = factors
+        layout = cast(BlockLayout | DecoupledLayout, self.layout)
+        return self.correct(lambda x: product(layout, matrix, x), b, self.solver.solve(factors, b))
 
 
 class Work(NamedTuple):

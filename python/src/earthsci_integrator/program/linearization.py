@@ -24,7 +24,7 @@ from ..kernels.linear import (
     require_supported_solver,
 )
 from ..kernels.linear.krylov import GMRES
-from ..kernels.linearized import Linearized
+from ..kernels.linearized import Linearized, SolveCorrection
 from ..numerics import call_operator
 from ..operators.interface import (
     BlockDiagonalLayout,
@@ -91,10 +91,11 @@ UNSUPPORTED_PRECISIONS: tuple[
         ),
     ),
     (
-        "refine above 0 of linsolve {0.linsolve.kind!r} with factors in f64",
+        "refine above 0 of linsolve 'block_lu' with factors in f64",
         lambda node, precision: (
             _factors(node, precision) == "f64"
             and node.linsolve is not None
+            and node.linsolve.kind == "block_lu"
             and bool(node.linsolve.refine)
         ),
     ),
@@ -122,6 +123,8 @@ class Linearization:
     entries: tuple[_Entry, ...]
     low_precision: bool = False
     """Whether the factors are in a lower precision than the matrix."""
+    correct: SolveCorrection | None = None
+    """`Linearized.correct`."""
 
     def jacobian(self, u: jax.Array, p: jax.Array, t: jax.Array, forcing: Forcing) -> Evaluation:
         """Return the sum of the operators' Jacobians at the model state `u`."""
@@ -188,6 +191,7 @@ class Linearization:
             else None,
             layout=self.layout,
             solver=cast(LinearSolver, self.solver),
+            correct=self.correct,
         )
 
 
@@ -265,11 +269,13 @@ def build_linearization(
     layout, elimination = _leaf_layout(node, kind, context, coupled, chosen)
     if coupled is not positions:
         layout = with_decoupled(cast(Any, layout), positions, chosen)
+    low_precision, options = factors != "f64", context.options
     return Linearization(
         layout=layout,
         solver=make_solver(node.linsolve, layout, node.id, elimination, factors),
         entries=tuple(_entry(operator, layout, node.id) for operator in chosen),
-        low_precision=factors != "f64",
+        low_precision=low_precision,
+        correct=options.correct_solves if low_precision or kind == "gmres" else None,
     )
 
 
