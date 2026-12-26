@@ -177,10 +177,16 @@ mod tests {
     /// `φ` at a size, and whether it has switched.
     type Phi<'a> = &'a dyn Fn(f64, bool) -> f64;
 
-    /// Near the resolution of the times, where a location is hardest.
-    fn tol(a: f64, b: f64) -> f64 {
-        let e = earthsci_integrator_solvers::scalar::eps_f64(a.abs().max(b.abs()));
-        (100.0 * e).min(1e-8 * (b - a)).max(4.0 * e)
+    use crate::schedule::fine_location_tol as tol;
+
+    #[test]
+    #[allow(deprecated)]
+    fn location_tolerances() {
+        use crate::schedule::{location_tol, relative_location_tol};
+        assert_eq!(relative_location_tol(1.0, 1.5, 1e-3), 5e-4);
+        assert_eq!(relative_location_tol(-3.0, -1.0, 1e-6), 2e-6);
+        assert_eq!(relative_location_tol(1.0, 2.0, 1e-18), 8.0 * f64::EPSILON);
+        assert_eq!(location_tol(1.0, 2.0), 200.0 * f64::EPSILON);
     }
 
     /// Locates a switch at `r` of a trial `[a, a + h]`, the switched test

@@ -1905,6 +1905,11 @@ resolution of the times there.
 """
 location_tol(a, b, reltol) = max(reltol * (b - a), 4 * eps(max(abs(a), abs(b))))
 
+function fine_location_tol(a, b)
+    e = eps(max(abs(a), abs(b)))
+    return max(min(100 * e, LOCATION_SHARE * (b - a)), 4 * e)
+end
+
 """
 The process's counts of located switches (spec/methods.md §18.6): trials
 that crossed and were located, those of them at a sliding surface (taken
@@ -1943,6 +1948,19 @@ tolerance after the locator's 200 iterates ends the run with
 """
 function _locate_regime(run, ctx, node, child, loc, masks, mon, ra, rm, rb, ystart, history, a, b, ctrls, preset, discard_trial!, cancelled)
     tol = location_tol(a, b, first(node.tol))
+    # A first switch can make a second threshold unreachable.
+    seen = false
+    for k in eachindex(loc.located), e in eachindex(ra[k])
+        masks[k] !== nothing && !masks[k][e] && continue
+        v = reinterpret(UInt64, ra[k][e])
+        if v != reinterpret(UInt64, rm[k][e]) || v != reinterpret(UInt64, rb[k][e])
+            if seen
+                tol = min(tol, fine_location_tol(a, b))
+                break
+            end
+            seen = true
+        end
+    end
     sl = SwitchLocator(b - a, tol, located_phi(mon, ra), run_phi(mon, rm, rb), !isempty(mon))
     rhi = rb
     # Only the bracket search needs the midpoint regime.

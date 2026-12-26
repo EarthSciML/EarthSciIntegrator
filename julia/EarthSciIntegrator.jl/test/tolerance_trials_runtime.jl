@@ -425,7 +425,12 @@ end
 # trial [a, a + h], the switched test x ≥ r and φ(x, switched).
 # The tolerance is near the resolution of the times, where a location is
 # hardest.
-_sl_tol(a, h) = (e = eps(max(abs(a), abs(a + h))); max(min(100 * e, 1.0e-8 * h), 4 * e))
+@testset "location tolerance" begin
+    @test TT.location_tol(1.0, 1.5, 1.0e-3) == 5.0e-4
+    @test TT.location_tol(-3.0, -1.0, 1.0e-6) == 2.0e-6
+    @test TT.location_tol(1.0, 2.0, 1.0e-18) == 4 * eps(2.0)
+end
+_sl_tol(a, h) = TT.fine_location_tol(a, a + h)
 function _sl_locate(a, h, r, φ = nothing)
     tol = _sl_tol(a, h)
     l = φ === nothing ? TT.SwitchLocator(h, tol, Inf, Inf, false) :
@@ -902,17 +907,28 @@ _tf_config(max, reltol, hold, locate) = Dict(
     end
 end
 
+@testset "an isolated jump stops at the relative tolerance" begin
+    model = _tf_model()
+    vars = model["models"]["Box"]["variables"]
+    vars["eps"]["default"] = 10.0
+    vars["rate_drop"]["default"] = 0.0
+    rc = _tf_config(0.37, 1.0e-4, ["Box.path", "Box.late"], ["Box.path", "Box.late"])
+    n, _, it = TT.locate_stats()
+    _tt_run(rc, model)
+    n1, _, it1 = TT.locate_stats()
+    @test n1 - n == 2
+    @test it1 - it <= 40
+end
+
 @testset "a jump leaves a separate later threshold inactive" begin
     model = _tf_model()
     vars = model["models"]["Box"]["variables"]
-    vars["eps"]["default"] = 1.0e-3
+    vars["eps"]["default"] = 1.0e-8
     vars["rate_drop"]["default"] = 1.0
     vars["xc"]["default"] = [0.7, 1.4]
     rc = _tf_config(0.37, 1.0e-4, ["Box.path", "Box.late"], ["Box.path", "Box.late"])
     run, pp, _ = _tt_run(rc, model)
-    # Past `xc` by the bracket and the margin (D312, D303), at most 2e-4 of
-    # the trial.
-    @test _tt_values(run, pp, "Box.x") ≈ [0.7, 1.4] atol = 2.0e-4 * 0.37 rtol = 0
+    @test _tt_values(run, pp, "Box.x") ≈ [0.7, 1.4] atol = 1.0e-8 rtol = 0
 end
 
 @testset "a located regime that only held ones read need not be held" begin

@@ -489,11 +489,22 @@ impl ActiveGroupLocate<'_> {
     }
 }
 
+/// The original time-resolution tolerance for a trial from `a` to `b`.
+#[deprecated(note = "use relative_location_tol(a, b, reltol) for isolated switches")]
+pub fn location_tol(a: f64, b: f64) -> f64 {
+    fine_location_tol(a, b)
+}
+
+pub(crate) fn fine_location_tol(a: f64, b: f64) -> f64 {
+    let e = earthsci_integrator_solvers::scalar::eps_f64(a.abs().max(b.abs()));
+    (100.0 * e).min(LOCATION_SHARE * (b - a)).max(4.0 * e)
+}
+
 /// The location tolerance of a trial from `a` to `b` under the subcycle's
 /// relative tolerance `reltol` (spec/methods.md §18.6, D312): the share
 /// `reltol` of the trial, but no finer than `4 eps(T)`, `T = max(|a|, |b|)`,
 /// the resolution of the times there.
-pub fn location_tol(a: f64, b: f64, reltol: f64) -> f64 {
+pub fn relative_location_tol(a: f64, b: f64, reltol: f64) -> f64 {
     let e = earthsci_integrator_solvers::scalar::eps_f64(a.abs().max(b.abs()));
     (reltol * (b - a)).max(4.0 * e)
 }
@@ -5111,7 +5122,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
 
     /// Locates the switch of a trial from `a` to `b` that crossed
     /// (spec/methods.md §18.6, D212, D214, D215): the bracket `(lo, hi]` of
-    /// trial sizes, at most [`location_tol`] wide, such that the
+    /// trial sizes, at most [`relative_location_tol`] wide, such that the
     /// second run of a trial of size `lo` is in the regime `ra` of its
     /// start at its midpoint and its end and that of size `hi` is not. Each
     /// iterate runs the two halves in `u` from the group's values `y` (at
@@ -5150,7 +5161,26 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         restore: &dyn Fn(&mut Self, usize),
         mark: usize,
     ) -> Result<(f64, f64, Regime), Error> {
-        let tol = location_tol(a, b, reltol);
+        // Crossing a second threshold under the old rates can skip a
+        // regime that would have prevented reaching that threshold.
+        let mut tol = relative_location_tol(a, b, reltol);
+        let mut seen = false;
+        'entries: for (k, mask) in masks.iter().take(l.located.len()).enumerate() {
+            for (e, value) in ra.values[k].iter().enumerate() {
+                if mask.as_ref().is_some_and(|m| !m[e]) {
+                    continue;
+                }
+                if value.to_bits() != rm.values[k][e].to_bits()
+                    || value.to_bits() != rb.values[k][e].to_bits()
+                {
+                    if seen {
+                        tol = tol.min(fine_location_tol(a, b));
+                        break 'entries;
+                    }
+                    seen = true;
+                }
+            }
+        }
         let mut loc = crate::locate::SwitchLocator::new(
             b - a,
             tol,

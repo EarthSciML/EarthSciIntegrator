@@ -118,26 +118,32 @@ fn a_switch_takes_the_regime_past_it() {
     }
     assert!(bad.is_empty(), "{}", bad.join("\n"));
 
-    // In this variant the first switch stops x. The wider threshold gap
-    // lies past the margin (D303), and x never gets there under the new
-    // regime.
-    let variables = &mut model["models"]["Box"]["variables"];
-    variables["eps"]["default"] = json!(1e-3);
-    variables["rate_drop"]["default"] = json!(1.0);
-    variables["xc"]["default"] = json!([0.7, 1.4]);
+    // An isolated jump without a continuous monitor should stop at
+    // the relative tolerance, well before a time-resolution search.
     let rc = config(
         0.37,
         1e-4,
         &["Box.path", "Box.late"],
         &["Box.path", "Box.late"],
     );
+    model["models"]["Box"]["variables"]["eps"]["default"] = json!(10.0);
+    model["models"]["Box"]["variables"]["rate_drop"]["default"] = json!(0.0);
+    let (n, _, it) = locate_stats();
+    run("isolated_jump", &rc, &model);
+    let (n1, _, it1) = locate_stats();
+    assert_eq!(n1 - n, 2);
+    assert!(it1 - it <= 40, "{} iterates", it1 - it);
+
+    // The first switch stalls x before the nearby second threshold.
+    let variables = &mut model["models"]["Box"]["variables"];
+    variables["eps"]["default"] = json!(1e-8);
+    variables["rate_drop"]["default"] = json!(1.0);
+    variables["xc"]["default"] = json!([0.7, 1.4]);
     let (out, spec) = run("separate_threshold", &rc, &model);
     let x = last(&out, &spec, "Box.x");
     assert_eq!(x.len(), 2);
     for (&xi, xc) in x.iter().zip([0.7, 1.4]) {
-        // Past `xc` by the bracket and the margin (D312, D303), at most
-        // 2e-4 of the trial.
-        assert!((xi - xc).abs() < 2e-4 * 0.37, "x {xi} vs {xc}");
+        assert!((xi - xc).abs() < 1e-8, "x {xi} vs {xc}");
     }
 }
 
