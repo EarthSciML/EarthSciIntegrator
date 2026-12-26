@@ -216,6 +216,8 @@ class Stepper:
             recoveries=_recoveries(clock, context, trajectory, start),
             integral=float(end.integrals[0]) if end.integrals.size else None,
             compilations=self._program.compilations - before,
+            device=(spec.options.device or jax.devices()[0]).platform,
+            rounding=spec.options.rounding,
         )
 
     def _last(self, start: Checkpoint, macro_steps: int | None) -> int | None:
@@ -552,6 +554,7 @@ class Program:
                 carry,
                 inputs,
                 device=options.device,
+                rounding=options.rounding,
                 disable_jit=options.disable_jit,
             )
             self.compilations += not options.disable_jit

@@ -4,7 +4,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from functools import cached_property
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, get_args
 
 import jax
 import numpy as np
@@ -165,6 +165,9 @@ class Capacities:
                 raise ConfigError(f"the capacity {name} must be at least 1, not {value}")
 
 
+type Rounding = Literal["fast", "reproducible"]
+
+
 @dataclass(frozen=True, kw_only=True)
 class RunOptions:
     """Options of this runtime. None of them is part of a run configuration or a plan."""
@@ -176,6 +179,12 @@ class RunOptions:
     """Whether to keep the whole tape and a checkpoint at every macro-step boundary."""
     checkpoint_dir: Path | None = None
     """An existing directory for the checkpoints. `None`: they are kept in memory."""
+    rounding: Rounding = "fast"
+    """`"fast"`: the compiler rounds a step by what surrounds it in the program, so different
+    programs of a run, such as the run and its replay, agree to the tolerances of
+    spec/device.md §15. `"reproducible"`: a step is the same machine code in a run and in its
+    replay, which then agree bit for bit on the CPU. Loops over small arrays are slower there.
+    Either way the same program gives the same bits again."""
     compile_size: Literal["auto", "unrolled", "loop"] = "auto"
     """Whether repeated parts of a schedule are written out or compiled as loops."""
     disable_jit: bool = False
@@ -183,6 +192,10 @@ class RunOptions:
     correct_stages: Callable[..., Any] | None = None
     """A `kernels.newton.StageCorrection` for every implicit stage. It is for the checks of a
     gradient, and a run has none."""
+
+    def __post_init__(self) -> None:
+        if self.rounding not in get_args(Rounding.__value__):
+            raise ConfigError(f"no rounding {self.rounding!r}: it is 'fast' or 'reproducible'")
 
 
 @dataclass(frozen=True, kw_only=True)

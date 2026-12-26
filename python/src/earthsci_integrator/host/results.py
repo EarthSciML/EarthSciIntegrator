@@ -10,6 +10,7 @@ from typing import Any, NamedTuple
 import numpy as np
 
 from ..errors import RunError
+from ..problem import Rounding
 from .tape import Tape
 
 
@@ -122,6 +123,10 @@ class ForwardRun:
     solves: SolveCounts
     compilations: int
     """The segment programs compiled. More than one means a record buffer had to grow."""
+    device: str
+    """The kind of device that computed the run, by JAX's name of its platform."""
+    rounding: Rounding
+    """The `RunOptions.rounding` it was computed with."""
 
     @property
     def succeeded(self) -> bool:

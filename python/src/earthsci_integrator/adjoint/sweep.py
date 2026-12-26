@@ -387,7 +387,12 @@ class Sweep:
         options = self.context.options
         self.compilations += not options.disable_jit
         return compile_segment(
-            segment, carry, inputs, device=options.device, disable_jit=options.disable_jit
+            segment,
+            carry,
+            inputs,
+            device=options.device,
+            rounding=options.rounding,
+            disable_jit=options.disable_jit,
         )
 
 
