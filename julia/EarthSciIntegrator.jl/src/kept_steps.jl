@@ -37,15 +37,11 @@ kept_room() = get(task_local_storage(), KEPT_ROOM_KEY, nothing)::Union{Nothing, 
 
 _kept_bytes(k::KeptStep) = Base.summarysize(k.stages) + sum(b -> sizeof(b.u) + sizeof(b.p) + sizeof(b.vals), k.bands; init = 0)
 
-"""
-`keep` when it fits in `room`, which it then takes from, else `nothing`. The
-steps of an invocation have one size, so the first one's, in `size`, stands
-for the others.
-"""
-function fit_kept!(room::KeptRoom, keep::KeptStep, size::Ref{Int})
-    size[] == 0 && (size[] = _kept_bytes(keep))
-    size[] <= room.left || return nothing
-    room.left -= size[]
+"""Charge this step's actual storage, including any numerical fallback factors."""
+function fit_kept!(room::KeptRoom, keep::KeptStep)
+    bytes = _kept_bytes(keep)
+    bytes <= room.left || return nothing
+    room.left -= bytes
     return keep
 end
 

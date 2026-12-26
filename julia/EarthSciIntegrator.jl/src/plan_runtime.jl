@@ -2481,7 +2481,7 @@ function take_bands!(bands, S::OperatorSum)
                 sc = current_param_scope()
                 sc !== nothing && sc.id == c.pscope ? sc.p : return
             end
-            push!(bands, (; op, c.slots, c.u, p, c.t, c.fkey, c.held, c.vals, c.only))
+            push!(bands, (; op, c.slots, c.u, p, c.pvalid, c.t, c.fkey, c.held, c.vals, c.only))
             c.valid = false
             c.u, c.vals = Float64[], Float64[]
         end
@@ -2494,13 +2494,19 @@ Give the operators' caches the values of `bands` back, for calls at the
 parameters `p`. A call takes them only at the point they were evaluated at.
 """
 function put_bands!(bands, p)
+    sc = scope_of(p)
     for b in bands
-        bitwise_same(b.p, p) || continue
+        sc !== nothing && !bitwise_same(b.p, p) && continue
         c = band_cache(b.op.cache)
         lock(c.lock) do
             c.slots, c.u, c.vals, c.only = b.slots, b.u, b.vals, b.only
-            resize!(c.p, length(p)) .= p
-            c.pvalid, c.pscope = true, UInt64(0)
+            if sc === nothing
+                # Transfer the saved copy. A scope's shared vector must stay read-only.
+                c.p = b.pvalid ? b.p : copy(b.p)
+                c.pvalid, c.pscope = true, UInt64(0)
+            else
+                c.pvalid, c.pscope = false, sc.id
+            end
             c.t, c.fkey, c.held = b.t, b.fkey, b.held
             c.group = get(task_local_storage(), :esi_group_cells, nothing)
             c.valid = true

@@ -1267,6 +1267,14 @@ impl<T> Clone for SolveBuffer<T> {
 }
 
 impl<T: Scalar> SolveBuffer<T> {
+    pub(crate) fn bytes(&self) -> usize {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .capacity()
+            * std::mem::size_of::<T>()
+    }
+
     pub(crate) fn solve(
         &self,
         b: &mut [T],

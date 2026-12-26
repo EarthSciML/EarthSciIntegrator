@@ -2516,6 +2516,7 @@ impl<T: Scalar> LeafSpec<T> {
                     self.id, steps[0][0]
                 )));
             }
+            crate::kept_steps::begin_invocation();
             // Clips are recorded in step order, one per step at most.
             let mut clips = clips.iter().peekable();
             for (i, s) in steps.iter().enumerate() {

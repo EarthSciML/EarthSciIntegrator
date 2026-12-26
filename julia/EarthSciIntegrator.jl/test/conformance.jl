@@ -291,6 +291,32 @@ end
     @test dot_product_mismatches(id, run, (J, n .* ū0, n .* p̄)).whole > rtol
 end
 
+@testset "replay charges each step's saved original matrix" begin
+    E = EarthSciIntegrator
+    step(original) = E.KeptStep(E.DenseLU(ones(8, 8), collect(1:8), ones(8), true, original), Any[])
+    first = step(nothing)
+    room = E.KeptRoom(2 * E._kept_bytes(first))
+    @test E.fit_kept!(room, first) === first
+    @test E.fit_kept!(room, step((ones(8, 8), false))) === nothing
+    @test room.left == E._kept_bytes(first)
+end
+
+@testset "restored bands use the current parameter scope or the saved copy" begin
+    E = EarthSciIntegrator
+    cache = E.BandCache()
+    p = [1.0]
+    b = (; op = (; cache), slots = nothing, u = [0.0], vals = [2.0], only = nothing,
+        p = copy(p), pvalid = true, t = 0.0, fkey = (0, 0), held = nothing)
+    E.with_param_scope(p) do
+        E.put_bands!(Any[b], p)
+        @test cache.pscope == E.scope_of(p).id
+        @test isempty(cache.p)
+    end
+    E.put_bands!(Any[b], p)
+    @test cache.p === b.p
+    @test !E._band_params_same(cache, nothing, [3.0])
+end
+
 """
 What the replay keeps for the adjoint steps changes no bit of the gradient:
 with none of it, and with room for only some steps, it is `grad`.

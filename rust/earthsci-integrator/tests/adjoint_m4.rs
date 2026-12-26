@@ -45,21 +45,31 @@ fn check_kept_steps(
     g: &earthsci_integrator::adjoint::Gradient,
     rosenbrock: bool,
 ) {
-    use earthsci_integrator::kept_steps::{set_limit, used};
+    use earthsci_integrator::kept_steps::{band_hits, set_limit, used};
     // The limit is the process's.
     static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+    let hits = band_hits();
     let before = used();
     let again = spec.gradient(run, p).unwrap();
     assert_eq!(bits(&again.u0), bits(&g.u0));
+    let all = used() - before;
     if rosenbrock {
-        assert!(used() > before);
+        assert!(all > 0);
+        assert!(band_hits() > hits);
     }
     let whole = set_limit(0);
     for bytes in [0, 64 * g.u0.len() * 8] {
         set_limit(bytes);
+        let before = used();
         let h = spec.gradient(run, p).unwrap();
+        let kept = used() - before;
+        if bytes == 0 {
+            assert_eq!(kept, 0);
+        } else if rosenbrock {
+            assert!(kept > 0 && kept < all, "kept {kept} of {all}");
+        }
         assert_eq!(bits(&h.u0), bits(&g.u0), "u0, {bytes} bytes kept");
         assert_eq!(bits(&h.p), bits(&g.p), "p, {bytes} bytes kept");
     }

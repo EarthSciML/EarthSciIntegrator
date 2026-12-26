@@ -532,19 +532,33 @@ impl BlockOrder {
 }
 
 impl<T: Scalar> SparseBlockLu<T> {
-    /// The bytes of the factors and scales, and of the matrix kept for refinement.
+    /// Allocations moved with the factors. Layouts and column slots are
+    /// shared with the workspace matrices.
     pub(crate) fn bytes(&self) -> usize {
-        fn of<A>(v: &[A]) -> usize {
-            std::mem::size_of_val(v)
+        fn of<A>(v: &Vec<A>) -> usize {
+            v.capacity() * std::mem::size_of::<A>()
         }
-        let rows = |v: &[Vec<(usize, T)>]| v.iter().map(|r| of(r)).sum::<usize>();
-        let (lower, upper) = (rows(&self.lower), rows(&self.upper));
-        let original = if self.original.is_some() {
-            lower + upper
-        } else {
-            0
-        };
-        of(&self.rs) + of(&self.diag) + of(&self.perm) + of(&self.work) + lower + upper + original
+        let rows = |v: &Vec<Vec<(usize, T)>>| of(v) + v.iter().map(of).sum::<usize>();
+        of(&self.rs)
+            + self
+                .original
+                .as_ref()
+                .map_or(0, |m| of(&m.data) + of(&m.stored))
+            + self.solve_buffer.bytes()
+            + of(&self.perm)
+            + of(&self.diag)
+            + rows(&self.lower)
+            + rows(&self.upper)
+            + of(&self.work)
+            + of(&self.live)
+            + of(&self.orders)
+            + self.orders.iter().map(|b| of(&b.order)).sum::<usize>()
+            + of(&self.orders_of)
+            + self
+                .column_order
+                .as_ref()
+                .map_or(0, |c| of(&c.seq) + of(&c.rank))
+            + of(&self.elim)
     }
 
     pub(crate) fn new() -> Self {
@@ -1124,6 +1138,19 @@ impl<T: Scalar> SparseBlockLu<T> {
 mod tests {
     use super::*;
     use crate::linalg::{LinearSolver, MatrixStorage, Structure};
+
+    #[test]
+    fn diagonal_factor_budget_includes_empty_rows() {
+        let n = 256;
+        let mut matrix = SparseBlockMatrix::uniform(n, n);
+        for i in 0..n {
+            matrix.add(i, i, 1.0_f64);
+        }
+        let mut lu = SparseBlockLu::new();
+        assert!(lu.factor(&matrix));
+        let headers = 2 * n * std::mem::size_of::<Vec<(usize, f64)>>();
+        assert!(lu.bytes() >= headers + std::mem::size_of_val(&lu.diag[..]));
+    }
 
     #[test]
     fn reduced_scatter_retains_addition_order_and_rebinds_layout() {

@@ -552,7 +552,6 @@ function _leaf_replay(leaf, u0, p, rec, stops, held; states, visit, qacc, qheld)
     qinv = qacc === nothing ? nothing : zero(qacc[])
     hprev = NaN             # size of the step that stored it
     room = states === nothing || eltype(u) <: ForwardDiff.Dual || eltype(p) <: ForwardDiff.Dual ? nothing : kept_room()
-    kept_size = Ref(0)
     for (n, (t, h)) in enumerate(rec.steps)
         ts = next_stop(stops, t)
         _, isstop = stop_rule(t, h, ts)
@@ -580,7 +579,7 @@ function _leaf_replay(leaf, u0, p, rec, stops, held; states, visit, qacc, qheld)
             # as in leaf_forward.
             freeze!(leaf.ops, u, pp, t, h)
             commit_frozen!(leaf.ops)
-            keep = room === nothing || kept_size[] > room.left ? nothing : KeptStep()
+            keep = room === nothing || room.left == 0 ? nothing : KeptStep()
             if qacc !== nothing && leaf.ψ !== nothing
                 u, dq = leaf_step(leaf, u, pp, t, h, mask, tk1; withq = true, sw, keep)
                 qinv = qinv + dq
@@ -588,7 +587,9 @@ function _leaf_replay(leaf, u0, p, rec, stops, held; states, visit, qacc, qheld)
                 u = leaf_step(leaf, u, pp, t, h, mask, tk1; sw, keep)
             end
             if keep !== nothing
-                states[end] = (Base.front(states[end])..., fit_kept!(room, keep, kept_size))
+                saved = fit_kept!(room, keep)
+                states[end] = (Base.front(states[end])..., saved)
+                saved === nothing && (room = nothing)  # try again at the next invocation
             end
             tk1_next = fsal_method && mask === nothing && !forcing_boundary(leaf.ops, tnew) ? t + h : nothing
             hprev = h

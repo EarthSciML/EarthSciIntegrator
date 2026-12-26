@@ -25,16 +25,24 @@ pub fn set_limit(bytes: usize) -> usize {
     LIMIT.swap(bytes, Ordering::Relaxed)
 }
 
-/// Adjoint steps that took what the replay kept, for the tests.
-static USED: AtomicUsize = AtomicUsize::new(0);
+// Per-thread counts keep concurrent gradient tests independent.
+thread_local! {
+    static USED: Cell<usize> = const { Cell::new(0) };
+    static BAND_HITS: Cell<usize> = const { Cell::new(0) };
+}
+
+#[doc(hidden)]
+pub fn band_hits() -> usize {
+    BAND_HITS.get()
+}
 
 #[doc(hidden)]
 pub fn used() -> usize {
-    USED.load(Ordering::Relaxed)
+    USED.get()
 }
 
 pub(crate) fn count_used() {
-    USED.fetch_add(1, Ordering::Relaxed);
+    USED.set(USED.get() + 1);
 }
 
 /// Planned operators' Jacobian values at one point, each with the operator's
@@ -53,6 +61,7 @@ pub struct KeptStep<T> {
 thread_local! {
     /// The bytes left for the steps of the macro step being replayed on this thread.
     static ROOM: Cell<usize> = const { Cell::new(0) };
+    static FULL: Cell<bool> = const { Cell::new(false) };
     /// The values collected since [`collect`], while it is on.
     static COLLECTED: RefCell<Option<Bands>> = const { RefCell::new(None) };
     /// The values the products of [`with_bands`] take.
@@ -76,9 +85,14 @@ impl Drop for Room {
     }
 }
 
+/// A smaller leaf may still fit after another ran out of room.
+pub(crate) fn begin_invocation() {
+    FULL.set(false);
+}
+
 /// Whether steps replayed on this thread may be kept.
 pub(crate) fn open() -> bool {
-    ROOM.get() > 0
+    ROOM.get() > 0 && !FULL.get()
 }
 
 /// `f()`, collecting the Jacobian values planned operators form in it.
@@ -110,7 +124,10 @@ pub(crate) fn fit<T: Scalar>(lu: &LinearSolver<T>, bands: &Bands) -> bool {
             ROOM.set(left);
             true
         }
-        None => false,
+        None => {
+            FULL.set(true);
+            false
+        }
     }
 }
 
@@ -131,5 +148,29 @@ pub(crate) fn with_bands<R>(bands: &mut Bands, f: impl FnOnce() -> R) -> R {
 
 /// `f(values)` with the given values of the operator at `op`, if any.
 pub(crate) fn given<R>(op: usize, f: impl FnOnce(&[f64]) -> R) -> Option<R> {
-    GIVEN.with_borrow(|g| g.iter().find(|(o, _)| *o == op).map(|(_, v)| f(v)))
+    let result = GIVEN.with_borrow(|g| g.iter().find(|(o, _)| *o == op).map(|(_, v)| f(v)));
+    if result.is_some() {
+        BAND_HITS.set(BAND_HITS.get() + 1);
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use earthsci_integrator_solvers::linalg::DenseLu;
+
+    #[test]
+    fn failed_fit_stops_collection_only_for_this_invocation() {
+        let _room = Room::open();
+        let lu = LinearSolver::Dense(DenseLu::<f64>::new(2));
+        ROOM.set(lu.bytes());
+        begin_invocation();
+        assert!(!fit(&lu, &vec![(0, Arc::new(vec![1.0]))]));
+        assert!(!open());
+        begin_invocation();
+        assert!(open());
+        assert!(fit(&lu, &vec![]));
+        assert!(!open());
+    }
 }
