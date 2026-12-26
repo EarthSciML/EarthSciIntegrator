@@ -30,18 +30,22 @@ from earthsci_integrator.kernels.linear import DenseLU
 from earthsci_integrator.kernels.linearized import Linearized
 from earthsci_integrator.kernels.rosenbrock import rosenbrock_step
 from earthsci_integrator.operators.interface import AlgebraicEquations, DenseLayout, ok
+from earthsci_integrator.parse_schedule import require_supported
 from earthsci_integrator.program.carry import initial_carry
 from earthsci_integrator.program.context import build_context
 from earthsci_integrator.program.nodes import build_node
 from earthsci_integrator.program.segment import build_segment
 from earthsci_integrator.schedule import (
+    AlternateMethod,
     Control,
     Converged,
     CoupledNode,
     FrozenOperator,
     LinsolveSpec,
     MacroStep,
+    Newton,
     Picard,
+    PseudoTransient,
     Relax,
     SubcycleNode,
     SubcycleTolerance,
@@ -362,9 +366,50 @@ def test_relax_is_not_a_method_of_the_first_solve():
     refused(ConfigError, "solve_relax_invalid", initialize=initialize)
 
 
+KEPT_BY_A_SUBCYCLE = Newton(chord="subcycle")
+LIMITED = PseudoTransient(step_limit=0.5)
+
+
+def test_a_jacobian_kept_through_a_subcycle_is_not_of_the_first_solve():
+    """Neither its method nor one that it recovers with can keep one (spec/run-config.md §8)."""
+    kept = replace(system.INITIALIZE, iteration=KEPT_BY_A_SUBCYCLE)
+    refused(ConfigError, "solve_chord_invalid", initialize=kept)
+    recovers = replace(system.INITIALIZE, recover=(AlternateMethod(iteration=KEPT_BY_A_SUBCYCLE),))
+    refused(ConfigError, "solve_chord_invalid", initialize=recovers)
+
+
+def test_a_limit_of_the_steps_of_pseudo_time_in_the_first_solve():
+    limited = replace(system.INITIALIZE, iteration=LIMITED, linesearch="none")
+    refused(UnsupportedError, "ptc.step_limit", initialize=limited)
+    recovers = replace(system.INITIALIZE, recover=(AlternateMethod(iteration=LIMITED),))
+    refused(UnsupportedError, "ptc.step_limit", initialize=recovers)
+
+
 def test_frozen_operators():
     error = refused(UnsupportedError, "frozen of a coupled node", frozen=(FrozenOperator("f"),))
     assert error.node == "root"
+
+
+def test_unknowns_of_a_node_whose_steps_are_the_macro_steps():
+    spec = spec_of(algebraic_problem(), coupled("Rodas4", dt=None), SPAN, None, step=MacroStep())
+    for refuse in (lambda: run(spec), lambda: require_supported(spec.config)):
+        with pytest.raises(UnsupportedError, match="a step without dt or limits") as error:
+            refuse()
+        assert error.value.node == "root"
+
+
+def test_without_unknowns_the_steps_of_the_node_can_be_the_macro_steps():
+    """It is the leaf there too, bit for bit."""
+    options = {"alg": "Rodas4", "linsolve": DENSE, "control": Control(reltol=1e-6)}
+    nodes = (
+        CoupledNode(id="root", operators=("quadratic",), **options),
+        leaf("root", "quadratic", dt=None, **options),
+    )
+    made, expected = (
+        run(spec_of(small_problem(), node, SPAN, None, step=MacroStep())) for node in nodes
+    )
+    assert made.retcode == "Success"
+    np.testing.assert_array_equal(made.states, expected.states)
 
 
 def test_a_child_of_a_subcycle_with_a_tolerance():

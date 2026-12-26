@@ -47,7 +47,12 @@ from .carry import (
     SegmentInputs,
 )
 from .context import BuildContext
-from .initialization import FROZEN_OF_COUPLED, build_initialization
+from .initialization import (
+    FROZEN_OF_COUPLED,
+    UNKNOWNS_WITHOUT_MACRO_STEP,
+    build_initialization,
+    takes_the_macro_steps,
+)
 from .integrands import Integrand
 from .linearization import UNSUPPORTED_PRECISIONS
 from .method import Carried, Equations, StepMethod, StepResult, step_method
@@ -988,6 +993,9 @@ def _refuse_unsupported(node: StepOptions, context: BuildContext) -> None:
             bool(node.domain.nonnegative) and node.domain.check_stages and family != "rosenbrock"
         ),
         FROZEN_OF_COUPLED: isinstance(node, CoupledNode) and bool(node.frozen),
+        UNKNOWNS_WITHOUT_MACRO_STEP: (
+            isinstance(node, CoupledNode) and takes_the_macro_steps(node, context.config.step)
+        ),
     }
     for construct, applies in UNSUPPORTED_PRECISIONS:
         if applies(node, context.config.precision):

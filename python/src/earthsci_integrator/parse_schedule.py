@@ -25,11 +25,16 @@ from .kernels.linear import UNSUPPORTED_SOLVERS
 from .numerics import require_64_bit
 from .operators.interface import Operator
 from .problem import Problem, RunOptions, RunSpec, StateLayout
-from .program.initialization import FROZEN_OF_COUPLED, check_coupled
+from .program.initialization import (
+    FROZEN_OF_COUPLED,
+    UNKNOWNS_WITHOUT_MACRO_STEP,
+    check_coupled,
+    takes_the_macro_steps,
+)
 from .program.integrands import UNSUPPORTED as UNSUPPORTED_INTEGRALS
 from .program.integrands import integrates
 from .program.linearization import UNSUPPORTED_PRECISIONS, automatic_linsolve
-from .program.solve_attempts import UNSUPPORTED_OPTIONS
+from .program.solve_attempts import UNSUPPORTED_OPTIONS, keeps_jacobian_through_subcycle
 from .program.split_rules import check_lists, check_operators
 from .schedule import (
     Adjoint,
@@ -1013,6 +1018,11 @@ _NOT_SUPPORTED: tuple[
     # What it is about, its name in an error (`{0}` is the node), and whether it is there.
     (CoupledNode, FROZEN_OF_COUPLED, lambda node, _: bool(node.frozen)),
     (
+        CoupledNode,
+        UNKNOWNS_WITHOUT_MACRO_STEP,
+        lambda node, config: takes_the_macro_steps(node, config.step),
+    ),
+    (
         SubcycleNode,
         "a subcycle with tolerance.locate",
         lambda node, _: node.tolerance is not None and bool(node.tolerance.locate),
@@ -1032,6 +1042,8 @@ _NOT_SUPPORTED: tuple[
             lambda node, _, test=test: (solve := node.initialization) is not None and test(solve),
         )
         for construct, test in UNSUPPORTED_OPTIONS
+        # `check_coupled` refuses this one, which the specification does not allow there.
+        if test is not keeps_jacobian_through_subcycle
     ),
     (
         StepOptions,

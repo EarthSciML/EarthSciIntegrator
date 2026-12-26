@@ -13,20 +13,30 @@ import jax.numpy as jnp
 from ..errors import ConfigError
 from ..kernels.newton import Stage
 from ..problem import Problem
-from ..schedule import CoupledNode, Picard, Relax
+from ..schedule import CoupledNode, MacroStep, Picard, Relax
 from .bindings import as_index, bind_parameters
 from .carry import Carry, Interval, Local, SegmentInputs, with_kept_state
 from .context import BuildContext
 from .linearization import BLOCK_SOLVERS
-from .solve_attempts import Invocation
+from .solve_attempts import Invocation, keeps_jacobian_through_subcycle
 from .status import ReturnCode, first_document_fault, first_fault
 
 METHODS = ("Rodas3", "Rodas4", "Rodas5P", "TRBDF2", "Kvaerno3", "Kvaerno4")
 """The methods that integrate algebraic equations (spec/run-config.md §4.3)."""
 
 FROZEN_OF_COUPLED = "frozen of a coupled node"
+UNKNOWNS_WITHOUT_MACRO_STEP = (
+    "a step without dt or limits of a coupled node with algebraic operators (the specification "
+    "does not say whether each of its steps makes the unknowns consistent)"
+)
+"""What a node with this construct is refused with. See `takes_the_macro_steps`."""
 
 type Initialization = Callable[[Carry, Local, Interval, SegmentInputs], Carry]
+
+
+def takes_the_macro_steps(node: CoupledNode, step: MacroStep) -> bool:
+    """Whether the node has unknowns and its own steps are the macro steps (spec/run-config.md §5)."""
+    return node.initialization is not None and step.dt is None and not step.limits
 
 
 def check_coupled(node: CoupledNode, problem: Problem) -> None:
@@ -46,6 +56,11 @@ def check_coupled(node: CoupledNode, problem: Problem) -> None:
         )
     if isinstance(solve.method.iteration, Relax):
         raise refuse("solve_relax_invalid", "relax is a method of a solve node alone")
+    if keeps_jacobian_through_subcycle(solve):
+        raise refuse(
+            "solve_chord_invalid",
+            "newton.chord 'subcycle' is an option of a solve node inside a subcycle alone",
+        )
     for name in solve.operators:
         for unknown, limits in problem.algebraic[name].bounds.items():
             if limits != (None, None):

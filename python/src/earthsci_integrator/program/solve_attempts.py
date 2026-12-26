@@ -84,6 +84,16 @@ def _any_method(node: SolveNode, has: Callable[[NonlinearMethod | AlternateMetho
     return has(node.method) or any(map(has, others))
 
 
+def keeps_jacobian_through_subcycle(node: SolveNode) -> bool:
+    """Return whether an iteration of the node has `newton.chord: "subcycle"`."""
+    return _any_method(
+        node,
+        lambda method: (
+            isinstance(method.iteration, Newton) and method.iteration.chord == "subcycle"
+        ),
+    )
+
+
 UNSUPPORTED_OPTIONS: tuple[tuple[str, Callable[[SolveNode], bool]], ...] = (
     (
         "linsolve {0.method.linsolve.kind!r} of a solve node",
@@ -118,15 +128,7 @@ UNSUPPORTED_OPTIONS: tuple[tuple[str, Callable[[SolveNode], bool]], ...] = (
             ),
         ),
     ),
-    (
-        "newton.chord 'subcycle'",
-        lambda node: _any_method(
-            node,
-            lambda method: (
-                isinstance(method.iteration, Newton) and method.iteration.chord == "subcycle"
-            ),
-        ),
-    ),
+    ("newton.chord 'subcycle'", keeps_jacobian_through_subcycle),
     (
         "ptc.step_limit",
         lambda node: _any_method(
