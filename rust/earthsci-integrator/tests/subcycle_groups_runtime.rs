@@ -1794,7 +1794,8 @@ fn lockstep_nodes_match_groups_alone() {
 /// share calls: a call holds more lanes than a column has groups. So has a
 /// relaxation over the whole column, without a grouped subcycle, whose passes
 /// the columns make together. With the finished lanes masked, every call is as
-/// wide as the batch, though the columns take unlike numbers of passes.
+/// wide as the batch, though the columns take unlike numbers of passes. A
+/// shared call that fails is an error of the run.
 #[test]
 fn groups_of_several_columns_share_calls() {
     let _hook = REFUSE_HOOK.lock().unwrap_or_else(|e| e.into_inner());
@@ -1804,6 +1805,7 @@ fn groups_of_several_columns_share_calls() {
         static WIDTHS: std::cell::RefCell<std::collections::BTreeSet<usize>> =
             const { std::cell::RefCell::new(std::collections::BTreeSet::new()) };
     }
+    use std::sync::atomic::Ordering::Relaxed;
     const X: usize = 4;
     const N: usize = 12;
     for (case, solve) in [
@@ -1930,6 +1932,16 @@ fn groups_of_several_columns_share_calls() {
                     _ => assert!(case == "newton" || !widths.iter().all(full), "{what}"),
                 }
             }
+            // A shared call that fails where every lane's own succeeds is an
+            // error of the run, not a reason for the lanes' own results.
+            earthsci_integrator::lanes::TEST_REFUSE_CELL.store(3, Relaxed);
+            let refused = spec.forward().map(|_| ());
+            earthsci_integrator::lanes::TEST_REFUSE_CELL.store(0, Relaxed);
+            let e = refused.expect_err("the shared call failed").to_string();
+            assert!(
+                e.contains("cell 3 refused") && e.contains("succeeded alone"),
+                "{case}, {rounds:?}: {e}"
+            );
         }
     }
 }
