@@ -109,6 +109,17 @@ Julia's forward sensitivities push `Dual` numbers through the state, stages, err
   - This tangent is the exact linearization of $\Phi_{\text{tape}}$. **The M4 dot-product gate (adjoint against forward-sensitivity tangent) uses this mode.**
 - **`dt_tangents = true` (adaptive map).** This mode keeps reseact's forward-sensitivity lane. It is validated against finite differences of the adaptive map. It is never compared with the adjoint by a dot product.
 
+The default is `dt_tangents = false`, since it differentiates the map the adjoint does (D311). The call is Julia's `sensitivities` ([`operator-interface.md`](operator-interface.md) §9).
+
+**How `dt_tangents = true` runs.** The tape holds accepted steps only, but a step's size depends on the rejected attempts before it. So each adaptive leaf takes its step loop again in dual numbers, from the run's start and with a controller of its own, rejected attempts included.
+- Every decision (accept or reject, stop step, clip, a dead band or bound of the controller) is taken on the values. The accepted steps keep the recorded values of $t_n$ and $h_n$, and the replay fails if its steps, rejections or clips are not the recorded ones.
+- $h_n$ and $t_n$ carry tangents, from the first step's estimate on (methods.md §9). A stop step ends at a fixed time $t_s$, so $dh_n = -dt_n$.
+- A bound or dead band that is active gives the step no tangent of its own. A zero error norm has none either.
+- Macro steps, and substeps of a fixed number, do not move. A run is refused when another step size depends on the state (`step.limits` or a subcycle's `limits` that name a limit, a grouped subcycle), or when an adaptive leaf uses an implicit method other than Rosenbrock, is an index-1 DAE, or slides on a switching surface.
+- An event step (methods.md §16.6) ends where the switching function $g$ of the surface it reaches is 0, so its end $\tau$ moves: $d\tau = -\,dg|_\tau / (dg/d\tau)$, both taken through the step, and $dh_n = d\tau - dt_n$. When no moving input reaches $g$ at a held $\tau$, as for a function of `t` and data that do not move, $d\tau = 0$. A crossing where $dg/d\tau$ is 0 and $dg|_\tau$ is not has no derivative and is refused. The crossing is located on the values, as the run located it, and each step keeps its mode.
+
+**Which mode to use.** The adaptive map's derivative includes how the integration error changes as the steps move. For an input the model barely responds to, that can outweigh the response. In a 2 h reseact run the sensitivity of the final mean O3 in the lowest layer to the CH4 parameter is $6.8 \times 10^{-8}$ with fixed steps and $-2.1 \times 10^{-7}$ with moving ones. Central differences give the second for relative changes of $10^{-8}$, which keep the numbers of accepted and rejected steps, and $6.5 \times 10^{-8}$ for a change of $10^{-3}$, which does not. So `dt_tangents = false` is the mode for the model's response. `true` is for studying the adaptive solver, or a state-dependent crossing's time, which the frozen tape holds (methods.md §16.7).
+
 Both modes are decided (D40). A `Dual` whose value type is f64 satisfies D13's "error norms are always f64" (D41), so with `dt_tangents = true` the partials flow through the norm into the controller; with `dt_tangents = false` they are stripped before it.
 
 ### 2.4 Steps never straddle discontinuities

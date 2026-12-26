@@ -589,11 +589,19 @@ axis (anchors in model time, `-Inf` for a `const` parameter's record).
 Evaluations with dual numbers then take each such parameter's buffer as a
 state of the document whose tangent is its epoch's records' directions
 (D279), so a replay with dual numbers gives the frozen-tape tangent with
-respect to them too.
+respect to them too. A vector of such directions gives each dual number's
+tangents theirs, in order.
 """
-function with_forcing_tangent(f, F::ForcingRuntime, δ::AbstractDict)
+with_forcing_tangent(f, F::ForcingRuntime, δ::AbstractDict) = with_forcing_tangent(f, F, [δ])
+function with_forcing_tangent(f, F::ForcingRuntime, δ::AbstractVector)
     times = Dict{Tuple{String, Int}, Vector{Float64}}()
     return task_local_storage(f, FORCING_TANGENT_KEY, (F, δ, times))
+end
+
+function record_tangent(ds, q, r, j)
+    q <= size(ds, 1) || return 0.0
+    d = ds[q, r]
+    return d === nothing ? 0.0 : Float64(d[j])
 end
 
 function forcing_tangent_fields!(fields, fs, t, ::Type{T}) where {T}
@@ -601,18 +609,19 @@ function forcing_tangent_fields!(fields, fs, t, ::Type{T}) where {T}
     (tl === nothing || !(T <: ForwardDiff.Dual)) && return fields
     F, δ, times = tl
     for (i, s) in enumerate(fs.slots)
-        dn = get(δ, s.name, nothing)
-        dn === nothing && continue
+        dns = [get(d, s.name, nothing) for d in δ]
+        all(isnothing, dns) && continue
         ks, kt = forcing_key(F, t)
         R = F.records[s.name]
         k = R == 2 ? kt : ks
         ts = get!(() -> epoch_record_times(F, s.name, k), times, (s.name, k))
         buf = fs.bufs[i]
         vals = Vector{T}(undef, length(buf))
+        # Each tangent's direction in each record the buffer holds.
+        ds = [dn === nothing ? nothing : get(dn, a, nothing) for dn in dns, a in ts]
         for e in eachindex(buf)
             r, j = (e - 1) % R + 1, (e - 1) ÷ R + 1
-            d = get(dn, ts[r], nothing)
-            vals[e] = T(buf[e], ForwardDiff.Partials((d === nothing ? 0.0 : Float64(d[j]),)))
+            vals[e] = T(buf[e], ForwardDiff.Partials(ntuple(q -> record_tangent(ds, q, r, j), Val(ForwardDiff.npartials(T)))))
         end
         push!(fields, (s.name, vals))
     end

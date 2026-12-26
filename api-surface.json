@@ -85,6 +85,22 @@
       }
     },
     {
+      "name": "sensitivities",
+      "kind": "function",
+      "tier": "stable",
+      "bindings": {
+        "julia": "sensitivities"
+      }
+    },
+    {
+      "name": "sensitivities_result",
+      "kind": "type",
+      "tier": "stable",
+      "bindings": {
+        "julia": "Sensitivities"
+      }
+    },
+    {
       "name": "gradient_result",
       "kind": "type",
       "tier": "stable",

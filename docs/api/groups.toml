@@ -14,7 +14,7 @@ ops = [
 id = "adjoint"
 title = "Replay and adjoint"
 description = "Replaying a recorded run on its frozen tape and differentiating it with the discrete adjoint."
-ops = ["replay", "gradient", "gradient_result", "tape"]
+ops = ["replay", "gradient", "gradient_result", "sensitivities", "sensitivities_result", "tape"]
 
 [[group]]
 id = "operators"

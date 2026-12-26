@@ -544,6 +544,7 @@ const FIXTURES = joinpath(@__DIR__, "..", "..", "..", "tests", "conformance", "r
             "m4.jl",
             "m4_products.jl",
             "m4_forcing.jl",
+            "sensitivities.jl",
             "switching.jl",
             "mosaic_eqwefic.jl",    # opt-in: EQWEFIC_DIR
         )

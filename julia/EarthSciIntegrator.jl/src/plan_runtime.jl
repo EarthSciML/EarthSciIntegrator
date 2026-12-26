@@ -1019,6 +1019,9 @@ function _acquire(d::PlanDocument, pool = d.pool)::DocWorkspace
 end
 _release(d::PlanDocument, w::DocWorkspace, pool = d.pool) = lock(() -> push!(pool, w), d.lock)
 
+"""Whether a call at state `u`, parameters `p` and time `t` carries dual numbers in any of them."""
+takes_duals(u, p, t) = !(eltype(u) <: Float64 && eltype(p) <: Float64) || t isa ForwardDiff.Dual
+
 function _check_f64(u, p)
     (eltype(u) <: Float64 && eltype(p) <: Float64) || throw(
         UnsupportedError(
@@ -1040,7 +1043,7 @@ state slots are zero. Use the model parameters `p` and the forcing set
 the program's output in its own slot order and return what `f` returns.
 """
 function evaluate(f, d::PlanDocument, u, p, t, fs = nothing, shifts = (); at_cells = true, cell_program = nothing, model_to_layout = nothing, remap = nothing)
-    if !(eltype(u) <: Float64 && eltype(p) <: Float64)
+    if takes_duals(u, p, t)
         # Dual numbers (forward sensitivities, M4): the problem's own `f!`.
         d.held === nothing || throw(
             UnsupportedError("$(basename(d.path)): dual numbers through held inputs are not implemented")
@@ -1065,7 +1068,7 @@ function evaluate(f, d::PlanDocument, u, p, t, fs = nothing, shifts = (); at_cel
         end
         # Directions in forcing records (spec/adjoint.md §7.1, D286): the
         # data-fed buffers they move enter as a gridded field's do.
-        fs === nothing || forcing_tangent_fields!(fields, fs, t, promote_type(eltype(u), eltype(p)))
+        fs === nothing || forcing_tangent_fields!(fields, fs, t, promote_type(eltype(u), eltype(p), typeof(t)))
         remap === nothing && return evaluate_generic(f, d, u, p, t, fs, shifts; fields)
         return evaluate_generic(du -> f(du[remap]), d, u, p, t, fs, shifts; fields)
     end
@@ -1347,7 +1350,7 @@ function evaluate_generic(f, d::PlanDocument, u, p, t, fs = nothing, shifts = ()
 end
 
 function _evaluate_generic(f, d::PlanDocument, u, p, t, fun!, fpnames, fpidx, shifts = ())
-    T = promote_type(eltype(u), eltype(p), Float64)
+    T = promote_type(eltype(u), eltype(p), typeof(t), Float64)
     U = zeros(T, d.nslots)
     @inbounds for i in eachindex(d.perm)
         U[d.perm[i]] = u[i]
@@ -1406,7 +1409,7 @@ end
 # `_evaluate_generic` in a build whose fields are states: each field's
 # elements of `p` (and their tangents) set its states.
 function _evaluate_fields_as_states(f, d::PlanDocument, u, p, t, fun!, fpnames, fpidx, shifts, L::FieldStateLayout, fields)
-    T = promote_type(eltype(u), eltype(p), Float64)
+    T = promote_type(eltype(u), eltype(p), typeof(t), Float64)
     U = zeros(T, L.n)
     @inbounds for i in eachindex(d.perm)
         U[L.slot[d.perm[i]]] = u[i]
@@ -2149,11 +2152,11 @@ without gathering or caching the full band. With `only`, a leaf's points
 finds them only with the same list.
 """
 function with_band_values(f, op::PlannedOperator, u, p, t, on_miss = nothing; only = nothing)
-    if !(eltype(u) <: Float64 && eltype(p) <: Float64)
+    if takes_duals(u, p, t)
         # Dual numbers (forward sensitivities): not cached.
         on_miss === nothing || return evaluate_kind(on_miss, op, :jac, u, p, t)
         vals = evaluate_kind(op, :jac, u, p, t) do du
-            [du[s] for (s, _, _) in op.points]
+            _band_gather!(Vector{eltype(du)}(), du, op.points, only)
         end
         return f(vals)
     end
@@ -2224,14 +2227,14 @@ _band_params_same(c::BandCache, sc, p) =
 # barrier: `points` is a union field and the document's output abstractly
 # typed, and an iteration over either boxes every point.
 _band_gather!(vals, du, pts, only) = _band_gather!(vals, du, point_vector(pts), only)
-function _band_gather!(vals::Vector{Float64}, du::AbstractVector{Float64}, pts::Vector{NTuple{3, Int}}, only::Vector{NTuple{3, Int}})
+function _band_gather!(vals::Vector, du::AbstractVector, pts::Vector{NTuple{3, Int}}, only::Vector{NTuple{3, Int}})
     resize!(vals, length(pts))
     for (k, _, _) in only
         vals[k] = du[pts[k][1]]
     end
     return vals
 end
-function _band_gather!(vals::Vector{Float64}, du::AbstractVector{Float64}, pts::Vector{NTuple{3, Int}}, ::Nothing)
+function _band_gather!(vals::Vector, du::AbstractVector, pts::Vector{NTuple{3, Int}}, ::Nothing)
     resize!(vals, length(pts))
     @inbounds for (k, (s, _, _)) in enumerate(pts)
         vals[k] = du[s]
@@ -2351,7 +2354,9 @@ function with_full_state(f, o::LeafOperator, x)
         # Dual numbers (forward sensitivities). A method that works on primal
         # values (Newton, W) passes a primal `x` during a replay with dual
         # numbers; the constants are then taken at their primal values too.
-        bg = eltype(o.background) <: ForwardDiff.Dual && !(eltype(x) <: ForwardDiff.Dual) ?
+        # For a crossing rate only the step size moves, even with dual x.
+        bg = eltype(o.background) <: ForwardDiff.Dual &&
+            (!(eltype(x) <: ForwardDiff.Dual) || get(task_local_storage(), :esi_crossing_rate, false)) ?
             map(primal, o.background) : o.background
         full = similar(bg, promote_type(eltype(bg), eltype(x)))
         return f(place!(copyto!(full, bg), o.leaf.dofs, x))
