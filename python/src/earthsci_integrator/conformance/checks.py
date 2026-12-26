@@ -16,12 +16,13 @@ from ..adjoint import Gradient, gradient, prepare
 from ..errors import ReplayMismatchError, RunError, UnsupportedError
 from ..host.driver import run
 from ..host.replay import Spans, replay
-from ..host.results import Checkpoint, ForwardRun
+from ..host.results import ForwardRun
 from ..host.tape import LeafRecord, read_tape
 from ..operators.toy import toy_problem
-from ..problem import RunOptions, RunSpec
+from ..problem import Rounding, RunOptions, RunSpec
 from .adjoint_checks import dot_product_mismatch, finite_difference_error
-from .cases import Case, Plans, build_case
+from .agreement import replay_agreement
+from .cases import ROUNDING, Case, Plans, build_case, recording
 from .output import ATOL, stream_errors
 
 NOT_MADE = {
@@ -30,6 +31,17 @@ NOT_MADE = {
     "cross_language": "made by tests/conformance/m1/compare_results.py",
 }
 """The checks that `check_case` makes for no case, and why."""
+
+
+def configuration_path(case: Case, out: str | PathLike[str]) -> Path:
+    """Return the path of the file that says what computed a case's result file."""
+    return Path(out) / f"{case.id}.configuration.jsonl"
+
+
+def rounding_of(case: Case, results: str | PathLike[str]) -> Rounding:
+    """Return the rounding of a case's files, by default that of the conformance cases."""
+    path = configuration_path(case, results)
+    return json.loads(path.read_text("utf-8"))["rounding"] if path.exists() else ROUNDING
 
 
 def reason_not_made(case: Case, check: str, plans: Plans | None = None) -> str | None:
@@ -71,25 +83,29 @@ def check_case(
 
     `results` is the directory `run_case` wrote to, and `references` holds the suite's
     checked-in reference results. An `order` check runs the case again at each of its step
-    sizes, and the `toy_equivalence` and `toy_gradient` checks read the files of the case they
+    sizes, with the rounding of its files, and the `toy_equivalence` and `toy_gradient` checks read the files of the case they
     name from `results`.
     """
     result = read_result(Path(results) / f"{case.id}.json")
     outcomes = []
-    spec = cache(lambda: build_case(case, plans=plans))
+    rounding = rounding_of(case, results)
+    options = RunOptions(rounding=rounding)
+    spec = cache(lambda: build_case(case, options=options, plans=plans))
     made = cache(lambda: gradient(spec()))
     for check in case.checks:
         if reason_not_made(case, check["check"], plans) is not None:
             continue
         match check["check"]:
             case "order":
-                outcomes.append(_order(case, check, Path(references)))
+                outcomes.append(_order(case, check, Path(references), options))
             case "invariant":
                 outcomes.append(_invariant(case, result, check["rtol"]))
             case "exact_discrete":
                 outcomes.append(_exact_discrete(case, result, check["rtol"]))
             case "replay":
-                outcomes.append(_replay(case, result, Path(results) / f"{case.id}.tape.jsonl"))
+                outcomes.append(
+                    _replay(case, result, Path(results) / f"{case.id}.tape.jsonl", rounding)
+                )
             case "reference":
                 reference = read_result(Path(references) / f"{case.id}.json")
                 outcomes.append(_reference(case, result, reference, check["rtol"]))
@@ -175,7 +191,9 @@ def with_step(run_config: Mapping[str, Any], vary: str, dt: float) -> dict[str, 
     return config
 
 
-def _order(case: Case, check: Mapping[str, Any], references: Path) -> CheckResult:
+def _order(
+    case: Case, check: Mapping[str, Any], references: Path, options: RunOptions
+) -> CheckResult:
     if check.get("against", "exact") == "exact":
         problem = toy_problem(case.run_config["model"])
         if problem.name != "forced_decay":
@@ -186,7 +204,7 @@ def _order(case: Case, check: Mapping[str, Any], references: Path) -> CheckResul
     errors = []
     for dt in check["dts"]:
         varied = replace(case, run_config=with_step(case.run_config, check["vary"], dt))
-        result = run(build_case(varied))
+        result = run(build_case(varied, options=options))
         if result.failure is not None:
             raise RunError(f"case {case.id!r} with dt {dt}: {result.failure.message}")
         errors.append(np.max(np.abs(result.final_state - end)))
@@ -328,58 +346,64 @@ def _fd_gradient(
     return _within(case, "fd_gradient", found.smallest, check["rtol"], what)
 
 
-def _replay(case: Case, result: ResultFile, tape_file: Path) -> CheckResult:
+def _replay(case: Case, result: ResultFile, tape_file: Path, rounding: Rounding) -> CheckResult:
     """Compare a run with its replay, and with what follows from its checkpoints.
 
-    Everything must be equal bit for bit: the states of the result file and of a run made
-    now, the states and the checkpoints of a replay of the tape file, and the rest of the run
-    from each of up to five checkpoints with the controllers on.
+    The replay of the tape file is another program than the run, so its states are compared at
+    the tolerance of spec/device.md §15. The rest is the program of the run once more, and must
+    be equal bit for bit: the files and a run made now, and the rest of the run from each of up
+    to five checkpoints with the controllers on.
     """
-    spec = build_case(case, options=RunOptions(history=True))
+    spec = build_case(case, options=recording(case, rounding))
     forward, tape = run(spec), read_tape(tape_file)
     count = len(forward.checkpoints)
     inner = np.unique(np.linspace(1, count - 2, min(5, count - 2)).round().astype(int))
-    differences = []
+    differences, found = [], ""
     if not (np.array_equal(forward.states, result.u) and forward.tape == tape):
         differences.append("the files are not those of this run")
     try:
-        if not _same_run(replay(spec, tape), forward, 0):
-            differences.append("the replay differs")
+        agreement = replay_agreement(forward, replay(spec, tape))
+        differences += [f"in the replay, {problem}" for problem in agreement.problems]
+        assert forward.accepted_states is not None
+        found = (
+            f"{forward.accepted_states.shape[0]} accepted states agree to "
+            f"{agreement.largest:.3g} (rtol {agreement.rtol:g})"
+        )
     except ReplayMismatchError as error:
         differences.append(str(error))
     if count > 2:
         spans = Spans(spec)
         for start in inner.tolist():
-            if not _same_run(spans.run(forward.checkpoints[start]), forward, start):
+            if not _same_rest(spans.run(forward.checkpoints[start]), forward, start):
                 differences.append(f"the run from checkpoint {start} differs")
-    found = "; ".join(differences) or f"equal bit for bit, and from {inner.size} checkpoints"
     return CheckResult(
         case=case.id,
         check="replay",
         passed=not differences,
         measured=None,
         threshold=None,
-        message=found,
+        message="; ".join(differences)
+        or f"{found}, and what follows from {inner.size} checkpoints is equal bit for bit",
     )
 
 
-def _same_run(part: ForwardRun, whole: ForwardRun, start: int) -> bool:
-    """Whether `part` is the part of `whole` from its checkpoint `start` on."""
-    if part.tape is None or whole.tape is None or len(part.tape.records) == 0:
+def _same_rest(rest: ForwardRun, whole: ForwardRun, start: int) -> bool:
+    """Whether `rest` is what `whole` did from its checkpoint `start` on, bit for bit."""
+    if rest.tape is None or whole.tape is None or len(rest.tape.records) == 0:
         return False
-    records = len(part.tape.records)
-    outputs = part.states.shape[0] - 1
+    records = len(rest.tape.records)
+    outputs = rest.states.shape[0] - 1
     return (
-        part.succeeded
-        and part.tape.records == whole.tape.records[-records:]
-        and np.array_equal(part.states[1:], whole.states[whole.states.shape[0] - outputs :])
-        and len(part.checkpoints) == len(whole.checkpoints) - start
-        and all(map(_same_boundary, part.checkpoints, whole.checkpoints[start:]))
-    )
-
-
-def _same_boundary(a: Checkpoint, b: Checkpoint) -> bool:
-    """Whether two checkpoints hold the same time, state, parameters and integrals."""
-    return (a.macro_index, a.t) == (b.macro_index, b.t) and all(
-        np.array_equal(getattr(a, name), getattr(b, name)) for name in ("u", "p", "integrals")
+        rest.succeeded
+        and rest.tape.records == whole.tape.records[-records:]
+        and np.array_equal(rest.states[1:], whole.states[whole.states.shape[0] - outputs :])
+        and len(rest.checkpoints) == len(whole.checkpoints) - start
+        and all(
+            (a.macro_index, a.t) == (b.macro_index, b.t)
+            and all(
+                np.array_equal(getattr(a, name), getattr(b, name))
+                for name in ("u", "p", "integrals")
+            )
+            for a, b in zip(rest.checkpoints, whole.checkpoints[start:], strict=True)
+        )
     )

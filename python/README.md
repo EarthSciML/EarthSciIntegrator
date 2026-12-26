@@ -33,6 +33,16 @@ error norms are 64-bit. The package checks this and never changes the setting it
 export JAX_ENABLE_X64=1
 ```
 
+## Bits and tolerances
+
+The same compiled program gives the same bits every time, and so does a run resumed from a restart file. Two
+different programs of one run, such as the run and its replay, round differently, and agree to the tolerances of
+`spec/device.md` §15. `RunOptions(rounding="reproducible")` compiles the steps of a run and of its replay to the
+same machine code, so that on the CPU they agree bit for bit too. Loops over small arrays may be slower with
+it. It fuses multiplications and additions and orders sums as the default, `"fast"`, does, so it is not the
+reference-order configuration of `spec/device.md` §6.3. `ForwardRun.device` and `ForwardRun.rounding` say what a
+result was computed with. A restart file records both, and is refused under others.
+
 ## Development
 
 ```sh
@@ -50,6 +60,9 @@ lists, and compares what ran with `tests/conformance_expected.json`:
 python -m earthsci_integrator.conformance run --suite m1 --out DIR
 python -m earthsci_integrator.conformance check --suite m1 --out DIR
 ```
+
+`run --rounding fast` runs the cases with a run's default instead of `reproducible` (see above). The file
+`<case>.configuration.jsonl` beside each result says which it was, and on what kind of device.
 
 The result file of a case that asks for a gradient has one, unless the adjoint is not implemented.
 `tests/conformance/m1/compare_results.py` compares the files with those of the other implementations.

@@ -15,7 +15,10 @@ from ..errors import ConfigError, UnsupportedError
 from ..operators.toy import toy_problem
 from ..parse_schedule import build_run
 from ..plan import load_plan
-from ..problem import DataOptions, RunOptions, RunSpec
+from ..problem import DataOptions, Rounding, RunOptions, RunSpec
+
+ROUNDING: Rounding = "reproducible"
+"""The `RunOptions.rounding` of the conformance cases, unless the command line gives another."""
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -198,6 +201,15 @@ def _with_gradient(case: Case, toy: Case) -> Case:
         ),
         parameters=toy_problem(toy.run_config["model"]).param_names,
     )
+
+
+def recording(case: Case, rounding: Rounding) -> RunOptions:
+    """Return the options of the run of a case whose files are kept.
+
+    The `replay` check compares every accepted state, so a case with that check keeps them.
+    """
+    checks = {check["check"] for check in case.checks}
+    return RunOptions(history=True, accepted_states="replay" in checks, rounding=rounding)
 
 
 def build_case(
