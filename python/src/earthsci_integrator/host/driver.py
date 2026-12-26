@@ -103,7 +103,8 @@ def run(
     -------
     ForwardRun
         The result. A run that fails returns too: `retcode` and `failure` say why, and the
-        state is the one after the last completed macro step.
+        state is the one after the last completed macro step. The outputs reached inside the
+        macro step that failed are kept.
 
     Raises
     ------
@@ -198,10 +199,9 @@ class Stepper:
         if status.code != ReturnCode.Success:
             failure = describe_failure(status, context)
         end = trajectory.checkpoints[-1]
-        due = clock.reported & (clock.output_ends > start.t) & (clock.output_ends <= end.t)
         recorded = trajectory.recorded
         return ForwardRun(
-            times=np.concatenate([[start.t], clock.output_times[due]]),
+            times=np.concatenate([[start.t], clock.output_times[trajectory.outputs]]),
             states=np.concatenate([start.u[None], trajectory.states]),
             retcode="Success" if failure is None else failure.code,
             failure=failure,
@@ -318,8 +318,11 @@ class Trajectory:
 
     macro_steps: int
     """The macro steps completed since the start of the run."""
+    outputs: np.ndarray
+    """The positions in `RunClock.output_times` of the outputs reached, ascending. Those inside a
+    macro step that failed later are among them."""
     states: np.ndarray
-    """[outputs reached, degrees of freedom]: the state at each output time reached."""
+    """[outputs reached, degrees of freedom]: the state at each."""
     checkpoints: Checkpoints
     recorded: Recorded
     recoveries: RecoveryRecords
@@ -334,9 +337,8 @@ class Trajectory:
 class _Begun(NamedTuple):
     """The start of a macro step of several parts, to which a fault in any of them returns."""
 
-    states: int
     records: int
-    """The entries that the lists of states and of records had."""
+    """The entries that the list of records had."""
     carry: Carry
 
 
@@ -586,7 +588,16 @@ class Program:
             )
         )
         done, t = self._parts.before(start.macro_index), start.t
+        outputs = [np.empty(0, int)]
         states = [np.empty((0, start.u.size), start.u.dtype)]
+
+        def take(due: np.ndarray, carry: Carry) -> None:
+            """Copy to the host the states of the outputs for which `due` holds."""
+            if (positions := np.flatnonzero(clock.reported & due)).size > 0:
+                slots = self._slots[positions]
+                outputs.append(positions)
+                states.append(np.asarray(_due_states(carry.records.samples, carry.u, slots)))
+
         drained = [_drain(carry.records, np.zeros(self._rows.size, int))]
         invocations = np.zeros(len(context.leaf_numbers), np.int64)  # of each leaf, before a call
         rows_before = 0
@@ -594,7 +605,7 @@ class Program:
         while (ahead := self._ahead(done, t, last)) is not None:
             macro_step = self._parts.completed(done)
             if self._parts.begins_several(done):
-                begun = _Begun(len(states), len(drained), _without_buffers(carry))
+                begun = _Begun(len(drained), _without_buffers(carry))
             try:
                 count, until = self._within_reach(done, t, *ahead)
             except ForcingReadError as error:
@@ -635,6 +646,9 @@ class Program:
                 checkpoints.append(drain_checkpoints(carry.records, stored))
             done += completed
             if code != ReturnCode.Success:
+                # The leaf accepted its steps up to this time, and stored the samples there.
+                accepted = clock.output_times <= float(carry.status.node_t)
+                take(clock.output_inside & (clock.output_steps == done + 1) & accepted, carry)
                 break
             if full and completed == 0:
                 self._grow(needed, macro_step)
@@ -643,20 +657,20 @@ class Program:
                 if files is not None:
                     whole = self._parts.before(self._parts.completed(done)) == done
                     files.at_stop(t, carry, completed=whole)
-                slots = self._slots[clock.reported & (clock.output_ends == t)]
-                if slots.size > 0:
-                    states.append(np.asarray(_due_states(carry.records.samples, carry.u, slots)))
+                take(clock.output_ends == t, carry)
         completed = self._parts.completed(done)
         if self._parts.before(completed) != done:
-            # The run's macro step did not happen, nor what its parts recorded.
+            # The run's macro step did not happen, nor what its parts recorded. The outputs that
+            # they reached stay, as the records of the streams do.
             assert begun is not None  # made at the start of every macro step of several parts
-            del states[begun.states :], drained[begun.records :]
+            del drained[begun.records :]
             carry = begun.carry._replace(status=carry.status)
         if completed > Checkpoints(checkpoints)[-1].macro_index:
             checkpoints.append(boundary_now(carry))
         whole = jax.tree.map(lambda *parts: np.concatenate(parts), *drained)
         return Trajectory(
             macro_steps=completed,
+            outputs=np.concatenate(outputs),
             states=np.concatenate(states),
             checkpoints=Checkpoints(checkpoints),
             recorded=Recorded(

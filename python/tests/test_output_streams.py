@@ -38,7 +38,7 @@ from earthsci_integrator.schedule import (
 from exact_operators import cell_problem, small_problem
 from forced_problem import forced_run
 from hand_built import Formula, leaf, with_operators
-from plain_adjoint import assert_gradient_is_right
+from plain_adjoint import assert_gradient_is_right, differentiating
 from plain_run import spec_of
 from recorded_runs import assert_same_checkpoints
 from run_files import TIME_UNITS, needs_writer, read_stream, restarting, sink, streamed
@@ -233,14 +233,13 @@ def test_records_beside_changes_of_data(tmp_path, step, options):
 
 
 @pytest.mark.parametrize(
-    "macro_dt, last_time, reached, completed",
-    [(1.0, 0.85, 3, 0), (1.0, 1.8, 6, 4), (0.3, 1.35, 4, 4)],
+    "macro_dt, last_time, reached, final_time",
+    [(1.0, 0.85, 3, 0.0), (1.0, 1.8, 6, 1.0), (0.3, 1.35, 4, 1.2)],
 )
 def test_records_of_a_macro_step_in_parts_that_fails(
-    tmp_path, macro_dt, last_time, reached, completed
+    tmp_path, macro_dt, last_time, reached, final_time
 ):
-    """The stream keeps the records that the run reached, and the result those of the macro
-    steps that it completed."""
+    """The stream and the result keep the outputs that the run reached."""
     times = (0.2, 0.5, 0.7, 0.95, 1.4, 1.6, 2.6)
     node = leaf("root", "forced", alg="BS3", dt=0.1)
     spec = forced_run(node, (0.0, 2.6), macro_dt, times)
@@ -252,7 +251,9 @@ def test_records_of_a_macro_step_in_parts_that_fails(
     found, rows = read_stream(spec.problem, own)
     np.testing.assert_array_equal(found, [0.0, *times[:reached]])
     np.testing.assert_array_equal(rows, expected.states[: reached + 1])
-    np.testing.assert_array_equal(result.times, [0.0, *times[:completed]])
+    np.testing.assert_array_equal(result.times, found)
+    np.testing.assert_array_equal(result.states, rows)
+    assert result.final_time == pytest.approx(final_time, rel=1e-15)
 
 
 def test_a_read_that_fails_keeps_the_records_before_it(tmp_path):
@@ -268,6 +269,8 @@ def test_a_read_that_fails_keeps_the_records_before_it(tmp_path):
     found, rows = read_stream(spec.problem, own)
     np.testing.assert_array_equal(found, [0.0, 0.5, 0.9, 1.2, 1.5])
     np.testing.assert_array_equal(rows, expected.states[:5])
+    np.testing.assert_array_equal(result.times, found)
+    np.testing.assert_array_equal(result.states, rows)
 
 
 def test_a_replay_writes_nothing(tmp_path):
@@ -503,6 +506,30 @@ def test_a_record_inside_a_macro_step_does_not_change_an_integral(tmp_path, opti
     np.testing.assert_array_equal(writing.states, silent.states)
 
 
+@pytest.mark.parametrize("options", [{"dt": 0.03}, {"dt": None, "control": TIGHT}])
+def test_the_integral_of_states_that_the_leaf_does_not_advance(tmp_path, options):
+    """They add their sum times the length of the whole macro step, whatever its parts."""
+    others = np.array([0.7, 0.1, 1.9])
+    problem = Problem(
+        name="partial",
+        layout=StateLayout.of({"x": (4,)}),
+        u0=np.array([others[0], 1.0, *others[1:]]),
+        param_names=(),
+        p=np.zeros(0),
+        tspan=(0.0, 1.0),
+        operators={"decay": Formula("decay", [1], lambda u, p, t: -u[1:2])},
+    )
+    outputs = [0.11, 0.17, 0.3, 0.77, 1.0]
+    node = leaf("root", "decay", alg="BS3", **options)
+    spec = differentiating(spec_of(problem, node, (0.0, 1.0), 0.3, outputs), "x", "time")
+    own = sink(problem, tmp_path / "out", (0.11, 0.17, 0.77))
+    silent, writing = run(spec), run(streamed(spec, own))
+    assert silent.integral == pytest.approx(1 - np.exp(-1) + others.sum(), rel=1e-6)
+    assert writing.integral == silent.integral
+    assert writing.accepted == silent.accepted
+    np.testing.assert_array_equal(writing.states, silent.states)
+
+
 @pytest.mark.parametrize("name", ["Tsit5, one size", "TRBDF2"])
 def test_a_fault_after_a_record_inside_a_macro_step(tmp_path, name):
     """The record stays, and the state and the time go back to the start of the macro step."""
@@ -518,6 +545,57 @@ def test_a_fault_after_a_record_inside_a_macro_step(tmp_path, name):
     times, rows = read_stream(spec.problem, own)
     np.testing.assert_array_equal(times, [0.0, 5.0])
     np.testing.assert_array_equal(rows, [spec.problem.u0, at_five])
+
+
+@pytest.mark.parametrize("name", ["Tsit5, one size", "Tsit5", "TRBDF2"])
+@pytest.mark.parametrize(
+    "last_time, reached, completed",
+    [(4.95, 0, 0), (7.0, 1, 0), (9.0, 2, 0), (17.0, 4, 1)],
+    ids=["in the step to an output", "after one", "after two", "in a later macro step"],
+)
+def test_outputs_in_memory_inside_a_macro_step_that_fails(
+    tmp_path, name, last_time, reached, completed
+):
+    """They stay as a stream's records do, whether or not there is a stream."""
+    outputs = np.array([5.0, 8.0, 10.0, 13.0, 18.0, 20.0])
+    kept = [0.0, *([5.0, 8.0, 10.0, 13.0] if completed else outputs[:reached])]
+    failing, _ = interior_run(tmp_path, INTERIOR[name], last_time=last_time)
+    working, _ = interior_run(tmp_path, INTERIOR[name])
+    failing, working = (replace(each, output_times=outputs) for each in (failing, working))
+    whole = run(working)
+    own = sink(failing.problem, tmp_path / "out", tuple(outputs))
+    silent, writing = run(failing), run(streamed(failing, own))
+    times, rows = read_stream(failing.problem, own)
+    np.testing.assert_array_equal(times, kept)
+    boundary = whole.checkpoints[completed]
+    for result in (silent, writing):
+        np.testing.assert_array_equal(result.times, times)
+        np.testing.assert_array_equal(result.states, rows)
+        np.testing.assert_array_equal(result.states, whole.states[: len(kept)])
+        assert result.retcode == "Failure"
+        assert result.failure == silent.failure
+        assert (result.failure.macro_step, result.final_time) == (completed, boundary.t)
+        np.testing.assert_array_equal(result.final_state, boundary.u)
+        assert len(result.checkpoints) == completed + 1
+        assert result.tape.records == whole.tape.records[: 2 * completed]
+    assert (writing.accepted, writing.rejected) == (silent.accepted, silent.rejected)
+
+
+@pytest.mark.parametrize("options", [{"alg": "Tsit5", "dt": 1.7}, INTERIOR["Tsit5"]])
+def test_outputs_before_the_limit_of_attempts(tmp_path, options):
+    """The leaf ends between its steps, and not in one."""
+    control = replace(options.get("control", Control()), maxiters=6 if options["dt"] else 9)
+    spec, _ = interior_run(tmp_path, options | {"control": control})
+    outputs = (0.01, 0.02, 9.99, 10.0, 20.0)
+    spec = replace(spec, output_times=np.array(outputs))
+    own = sink(spec.problem, tmp_path / "out", outputs)
+    silent, writing = run(spec), run(streamed(spec, own))
+    times, rows = read_stream(spec.problem, own)
+    np.testing.assert_array_equal(times, [0.0, 0.01, 0.02])
+    for result in (silent, writing):
+        assert (result.retcode, result.final_time) == ("MaxIters", 0.0)
+        np.testing.assert_array_equal(result.times, times)
+        np.testing.assert_array_equal(result.states, rows)
 
 
 SURFACES = {

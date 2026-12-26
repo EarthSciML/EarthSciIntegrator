@@ -19,8 +19,8 @@ adjoint=...)` takes it. Plans hold no derivatives of maps, by gridded fields or 
 
 The run of a plan writes the Zarr streams of `output.sinks` and the files of `restart`, and `restart.from` resumes it.
 A restart file is read by the runtime that wrote it, and needs `step.dt` or `step.limits`. A run with `restart` has no
-gradient. If a macro step fails, its state is dropped, and so are the outputs inside it that the run reports in
-memory. The records that a stream wrote inside it stay.
+gradient. If a macro step fails, its state is dropped, but the outputs that it reached stay, both those that the
+run reports in memory and the records of streams.
 
 A construct that is not implemented yet raises `UnsupportedError`, which names it.
 
