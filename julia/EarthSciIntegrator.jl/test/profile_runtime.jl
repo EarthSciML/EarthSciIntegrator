@@ -167,15 +167,23 @@ end
     @test JSON.parsefile(file)["solves"][1]["iterations"] == 9
 
     # A group's solve that converges per block evaluates its documents at the
-    # cells of the blocks that need them (D256): the Jacobian once per block
-    # still iterating, the residual where the unknowns moved. The bits are
+    # cells of the blocks that need them (D256): the Jacobian where it is
+    # refreshed, the residual where the unknowns moved. The bits are
     # the ungrouped solve's, which evaluates the whole domain.
-    @testset "section_blocks grouped by cell: $case" for case in ("newton_block", "ptc_block")
-        whole, _ = _profiled_case("section_blocks", case)
+    @testset "section_blocks grouped by cell: $case" for case in ("newton_block", "ptc_block", "chord")
+        chord = case == "chord"
+        fixture = chord ? "newton_block" : case
         dir, out = mktempdir(), mktempdir()
-        rc = JSON.parsefile(joinpath(PFIX, "section_blocks", "$case.run.json"))
-        rc["schedule"] = Dict("subcycle" => rc["schedule"], "group" => ["cell"], "limits" => [Dict("max" => 1)])
+        rc = JSON.parsefile(joinpath(PFIX, "section_blocks", "$fixture.run.json"))
         cp(joinpath(PFIX, "section_blocks", "model.esm"), joinpath(dir, "model.esm"))
+        if chord
+            rc["schedule"]["method"]["newton"]["chord"] = true
+            write(joinpath(dir, "whole.run.json"), JSON.json(rc))
+            whole, _ = _profiled_case(dir, "whole")
+        else
+            whole, _ = _profiled_case("section_blocks", case)
+        end
+        rc["schedule"] = Dict("subcycle" => rc["schedule"], "group" => ["cell"], "limits" => [Dict("max" => 1)])
         write(joinpath(dir, "run.json"), JSON.json(rc))
         PR.write_plan(PR.plan(joinpath(dir, "run.json")), out)
         run, _ = PR.build_plan_run(out)
@@ -187,7 +195,12 @@ end
         served(kind) = only(d for d in r["documents"] if d["at"] == "cells" && occursin(kind, d["document"]))
         jac, res = served("jacobian"), served("residual")
         @test jac["evaluations"] == solve["jacobians"]
-        @test jac["served"] == solve["blocks_iterated"]
+        if chord
+            # Some active sections reuse their Jacobian while others refresh it.
+            @test (jac["evaluations"], jac["served"], solve["blocks_iterated"]) == (13, 23, 91)
+        else
+            @test jac["served"] == solve["blocks_iterated"]
+        end
         @test solve["blocks_iterated"] < 4 * solve["iterations"]
         @test res["evaluations"] < res["served"] < 4 * res["evaluations"]
     end

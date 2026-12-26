@@ -1082,7 +1082,7 @@ function evaluate(f, d::PlanDocument, u, p, t, fs = nothing, shifts = (); at_cel
         U, P = w.U, w.P
         # An evaluation at cells leaves the output of no whole-domain one.
         gc === nothing || (w.valid = false)
-        cell_slots = nothing
+        batches = nothing
         if gc === nothing
             fill!(U, 0.0)
             layout = model_to_layout === nothing ? eachindex(d.perm) : model_to_layout
@@ -1092,8 +1092,10 @@ function evaluate(f, d::PlanDocument, u, p, t, fs = nothing, shifts = (); at_cel
         else
             # Only the slots the cell program reads at the group's cell, as
             # the whole fill would set them (D196).
-            cell_slots = group_cell_slots(gc, d, model_to_layout)::Vector{Tuple{Int, Int}}
-            _fill_cell_slots!(U, u, cell_slots)
+            batches = _cell_slot_batches(gc, d, model_to_layout)
+            for cell_slots in batches
+                _fill_cell_slots!(U, u, cell_slots)
+            end
         end
         @inbounds for j in eachindex(d.pidx)
             P[j] = p[d.pidx[j]]
@@ -1108,16 +1110,20 @@ function evaluate(f, d::PlanDocument, u, p, t, fs = nothing, shifts = (); at_cel
             sample = vals === h.initial ? nothing : group_held(h)
             sample !== nothing && unread &&
                 error("$(basename(d.path)): evaluated in a group, though its leaf's method was taken not to evaluate it (spec/methods.md §18.5)")
-            if sample !== nothing && cell_slots === nothing
+            if sample !== nothing && batches === nothing
                 _fill_group_held!(U, sample, slots, vals)
             elseif sample !== nothing
-                _fill_group_held!(U, group_held_reads(sample, slots, cell_slots), vals)
-            elseif cell_slots === nothing
+                for cell_slots in batches
+                    _fill_group_held!(U, group_held_reads(sample, slots, cell_slots), vals)
+                end
+            elseif batches === nothing
                 for (sl, v) in zip(slots, vals)
                     isempty(sl) || (U[sl] .= v)
                 end
             else
-                _fill_cell_held!(U, cell_slots, slots, vals)
+                for cell_slots in batches
+                    _fill_cell_held!(U, cell_slots, slots, vals)
+                end
             end
         end
         # §6.14: a reader's handed states from the open spans' values.
@@ -1128,12 +1134,14 @@ function evaluate(f, d::PlanDocument, u, p, t, fs = nothing, shifts = (); at_cel
                 fill_handed!(U, d, cell_read_blocks(d, gc.sets), gc.cells, axes(gc.cells, 2))
             end
         end
-        if cell_slots === nothing
+        if batches === nothing
             for (slot, at, n) in shifts, c in 0:(n - 1)
                 U[slot + c] = get(p, at + c, 0.0)
             end
         else
-            _fill_cell_shifts!(U, cell_slots, p, shifts)
+            for cell_slots in batches
+                _fill_cell_shifts!(U, cell_slots, p, shifts)
+            end
         end
         set = with_array_inputs(d.array_inputs, fs === nothing ? w.fs : fs, p)
         if gc === nothing

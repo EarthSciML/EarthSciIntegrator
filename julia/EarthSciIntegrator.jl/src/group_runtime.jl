@@ -788,7 +788,7 @@ function cell_read_blocks(d::PlanDocument, sets::Vector{String})
     end
 end
 
-@inline function cell_read_shift(b::CellReadBlock, cells::Matrix{Int32}, c::Integer)
+@inline function cell_read_shift(b::CellReadBlock, cells::AbstractMatrix{Int32}, c::Integer)
     shift = 0
     @inbounds for k in eachindex(b.strides)
         shift += Int(cells[k, c]) * b.strides[k]
@@ -1159,8 +1159,12 @@ function _fill_group_held!(U, g::GroupHeld, slots, vals)
     return U
 end
 
+# A regular group has one binding vector. A solve selection has one per block.
+_cell_slot_batches(gc::GroupCellProgram, d, layout) = (group_cell_slots(gc, d, layout),)
+_cell_slot_batches(gc::NamedTuple, d, layout) = gc.batches
+
 """The cell program of [`group_cell_program`](@ref) evaluated at its cell into `du`, from whole-domain buffers."""
-function group_cells_rhs!(gc::GroupCellProgram, du, U, aux, P, t, set)
+function group_cells_rhs!(gc, du, U, aux, P, t, set)
     shared = gc.shared
     lk, pool = shared.lock, shared.pool
     cw = lock(lk) do

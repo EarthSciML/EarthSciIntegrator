@@ -838,18 +838,19 @@ end
 # Jacobian) at the state `x`, evaluated at the cells of the blocks `sel` only.
 function _evaluate_blocks(f, bc::BlockCells, op::PlannedOperator, which::Int, sel::Vector{Int}, x, p, t)
     d = which == 1 ? op.rhs : op.jac
-    slots = Tuple{Int, Int}[]
+    reads = bc.reads[which]
+    shared = which == 1 ? bc.rhs : bc.jac
     lock(bc.lock) do
         for b in sel
-            r = bc.reads[which][b]
-            if r === nothing
-                one = GroupCellProgram(which == 1 ? bc.rhs : bc.jac, bc.sets, bc.cells[:, b:b], [])
-                r = bc.reads[which][b] = group_cell_slots(one, d)
+            if reads[b] === nothing
+                one = GroupCellProgram(shared, bc.sets, bc.cells[:, b:b], [])
+                reads[b] = group_cell_slots(one, d)
             end
-            append!(slots, r)
         end
     end
-    at = GroupCellProgram(which == 1 ? bc.rhs : bc.jac, bc.sets, bc.cells[:, sel], [(d.perm, nothing, slots)])
+    # Each cached vector is sorted by slot and has a stable identity for group_held_reads.
+    batches = (reads[b]::Vector{Tuple{Int, Int}} for b in sel)
+    at = (; shared, sets = bc.sets, cells = view(bc.cells, :, sel), batches)
     fs = which == 1 ? _doc_forcing(op, d, op.rhs_fs, t) : _doc_forcing(op, d, op.jac_fs, t)
     return evaluate(f, d, x, p, t, fs; cell_program = at)
 end
@@ -1503,7 +1504,7 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
                 _profile_solve_count(:jacobians)
                 formed = bc === nothing ? residual_jacobian(ops, dofs, u, z, p, t) :
                     block_residual_jacobian(bc, info.blocks, findall(need), ops, dofs, u, z, p, t)
-                filter!(e -> need[grp[e[1][1]]], formed)
+                bc === nothing && filter!(e -> need[grp[e[1][1]]], formed)
                 for (rc, v) in formed
                     formed[rc] = v * d[rc[1]]
                 end
