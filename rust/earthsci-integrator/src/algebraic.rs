@@ -4099,6 +4099,11 @@ fn unknown_sizes(info: &AlgebraicInfo) -> BTreeMap<String, usize> {
         .collect()
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static RELAX_SLOT_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Per DOF, the frozen observed and element a `relax` part names for its
 /// unknown (§15.9), `None` where the part names none. An observed of the
 /// unknown's shape is read at the DOF's element of its variable.
@@ -4109,6 +4114,8 @@ fn relax_slots(
     sizes: &[usize],
     held: Option<&HeldElements>,
 ) -> Result<Vec<Option<(usize, usize)>>, Error> {
+    #[cfg(test)]
+    RELAX_SLOT_BUILDS.set(RELAX_SLOT_BUILDS.get() + 1);
     let unknowns = bl.names;
     let mut out = Vec::with_capacity(unknowns.len());
     let mut spans: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
@@ -4173,84 +4180,10 @@ fn relax_attempt<T: Scalar>(
     ev: &mut Evals,
 ) -> Result<(Vec<f64>, bool, usize), Error> {
     let fail = |e: String| Error::Run(format!("solve: the frozen documents: {e}"));
-    let rx = m.relax.as_ref().expect("a relax method has its options");
     let f = fz.expect("frozen_of gives a relax method its frozen documents");
-    let nz = z0.len();
-    let names = f.names();
-    let z = proj(z0, l, h);
-    // Step 1 of the first pass, over the whole domain: the invocation's
-    // evaluation at the warm start when the projection changed nothing.
-    ev.profile_frozen_eval(crate::profile::Counter::StartEvaluations, &z);
-    let (vals, g) = ev.both(r, f, &z, p).map_err(fail)?;
     let held = ev.held.clone();
     let held = held.as_deref();
-    let sizes: Vec<usize> = match held {
-        Some(h) => h.sizes.clone(),
-        None => vals.iter().map(Vec::len).collect(),
-    };
-    // D221: the frozen observed of each `last_pass` target, and the iterate
-    // each block's last pass started from (before its snaps).
-    let reported: Vec<usize> = rx
-        .last_pass
-        .values()
-        .map(|o| {
-            names.iter().position(|x| x == o).ok_or_else(|| {
-                Error::Config(format!(
-                    "solve: the relax last_pass observed {o} is not among the operator's frozen observeds (spec/plan.md §6.5)"
-                ))
-            })
-        })
-        .collect::<Result<_, _>>()?;
-    let cap = relax_slots(bl, names, &rx.capacity, &sizes, held)?;
-    let meas = relax_slots(bl, names, &rx.measure, &sizes, held)?;
-    let snap = relax_slots(bl, names, &rx.snap, &sizes, held)?;
-    let stop = relax_slots(bl, names, &rx.stop, &sizes, held)?;
-    let tol = if m.tol.is_finite() { m.tol } else { 0.0 };
-    let nb = bl.blocks.len();
-    // D245: step 1's values at each cell are those at the start of its
-    // block's last pass when every cell holds one block's elements (or
-    // there is one block), so they serve the `last_pass` observeds.
-    let one_block_per_cell = match bl.cells {
-        Some(c) => {
-            let mut block_of: Vec<Option<usize>> = vec![None; c.n_cells()];
-            c.cell_of().iter().enumerate().all(|(i, &cell)| {
-                let b = bl.of[i].0;
-                *block_of[cell].get_or_insert(b) == b
-            })
-        }
-        None => nb == 1,
-    };
-    let snaps_kept = one_block_per_cell || reported.is_empty();
-    let mut run = RelaxRun {
-        k: 1,
-        maxiter: m.maxiter,
-        tol,
-        l: l.to_vec(),
-        h: h.to_vec(),
-        slots: Arc::new(RelaxSlots {
-            cap,
-            meas,
-            snap,
-            stop,
-            of: bl.of.iter().map(|&(b, _)| b).collect(),
-            blocks: bl.blocks.to_vec(),
-            cell_of: bl.cells.map(|c| c.cell_of().to_vec()).unwrap_or_default(),
-            n_cells: bl.cells.map_or(0, |c| c.n_cells()),
-        }),
-        z_start: z.clone(),
-        z,
-        vals,
-        g,
-        rate: vec![0.0; nz],
-        phi: vec![0.0; nz],
-        stopped: vec![false; nb],
-        phi_old: vec![0.0; nz],
-        a_old: vec![0.0; nz],
-        snapped_vals: Values::default(),
-        active: Vec::new(),
-        whole: false,
-        passes: (0, 0),
-    };
+    let mut run;
     // D252: a lane of a lock-step batch goes on where its last run stopped,
     // or with what the lanes' kernel made of its passes.
     let resume = crate::lanes::node_loop::<RelaxSaved>();
@@ -4281,24 +4214,100 @@ fn relax_attempt<T: Scalar>(
             RelaxNext::Done(ok)
         }
         _ => {
+            let rx = m.relax.as_ref().expect("a relax method has its options");
+            let nz = z0.len();
+            let names = f.names();
+            let z = proj(z0, l, h);
+            // Step 1 of the first pass, over the whole domain: the invocation's
+            // evaluation at the warm start when the projection changed nothing.
+            ev.profile_frozen_eval(crate::profile::Counter::StartEvaluations, &z);
+            let (vals, g) = ev.both(r, f, &z, p).map_err(fail)?;
+            let sizes: Vec<usize> = match held {
+                Some(h) => h.sizes.clone(),
+                None => vals.iter().map(Vec::len).collect(),
+            };
+            // D221: the frozen observed of each `last_pass` target, and the iterate
+            // each block's last pass started from (before its snaps).
+            let reported: Vec<usize> = rx
+                .last_pass
+                .values()
+                .map(|o| {
+                    names.iter().position(|x| x == o).ok_or_else(|| {
+                        Error::Config(format!(
+                            "solve: the relax last_pass observed {o} is not among the operator's frozen observeds (spec/plan.md §6.5)"
+                        ))
+                    })
+                })
+                .collect::<Result<_, _>>()?;
+            let cap = relax_slots(bl, names, &rx.capacity, &sizes, held)?;
+            let meas = relax_slots(bl, names, &rx.measure, &sizes, held)?;
+            let snap = relax_slots(bl, names, &rx.snap, &sizes, held)?;
+            let stop = relax_slots(bl, names, &rx.stop, &sizes, held)?;
+            let tol = if m.tol.is_finite() { m.tol } else { 0.0 };
+            let nb = bl.blocks.len();
+            // D245: step 1's values at each cell are those at the start of its
+            // block's last pass when every cell holds one block's elements (or
+            // there is one block), so they serve the `last_pass` observeds.
+            let one_block_per_cell = match bl.cells {
+                Some(c) => {
+                    let mut block_of: Vec<Option<usize>> = vec![None; c.n_cells()];
+                    c.cell_of().iter().enumerate().all(|(i, &cell)| {
+                        let b = bl.of[i].0;
+                        *block_of[cell].get_or_insert(b) == b
+                    })
+                }
+                None => nb == 1,
+            };
+            run = RelaxRun {
+                k: 1,
+                maxiter: m.maxiter,
+                tol,
+                l: l.to_vec(),
+                h: h.to_vec(),
+                slots: Arc::new(RelaxSlots {
+                    reported,
+                    one_block_per_cell,
+                    cap,
+                    meas,
+                    snap,
+                    stop,
+                    of: bl.of.iter().map(|&(b, _)| b).collect(),
+                    blocks: bl.blocks.to_vec(),
+                    cell_of: bl.cells.map(|c| c.cell_of().to_vec()).unwrap_or_default(),
+                    n_cells: bl.cells.map_or(0, |c| c.n_cells()),
+                }),
+                z_start: z.clone(),
+                z,
+                vals,
+                g,
+                rate: vec![0.0; nz],
+                phi: vec![0.0; nz],
+                stopped: vec![false; nb],
+                phi_old: vec![0.0; nz],
+                a_old: vec![0.0; nz],
+                snapped_vals: Values::default(),
+                active: Vec::new(),
+                whole: false,
+                passes: (0, 0),
+            };
             run.begin_pass();
             run.evaluated(false)
         }
     };
+    let one_block_per_cell = run.slots.one_block_per_cell;
+    let snaps_kept = one_block_per_cell || run.slots.reported.is_empty();
     // The model state at the current unknowns for the evaluations at cells.
     let mut xbuf: Vec<f64> = Vec::new();
     // The `last_pass` observeds at `z_start`.
-    let report = |z_start: &[f64],
-                  vals: &[Vec<f64>],
-                  ev: &mut Evals,
-                  out: &mut Vec<Vec<f64>>|
-     -> Result<(), Error> {
+    let report = |run: &RelaxRun, ev: &mut Evals, out: &mut Vec<Vec<f64>>| -> Result<(), Error> {
+        let reported = &run.slots.reported;
+        let z_start = &run.z_start;
         out.clear();
         if reported.is_empty() {
             return Ok(());
         }
         if one_block_per_cell {
-            out.extend(reported.iter().map(|&k| vals[k].clone()));
+            out.extend(reported.iter().map(|&k| run.vals[k].clone()));
             return Ok(());
         }
         // One more evaluation of the frozen documents.
@@ -4312,13 +4321,13 @@ fn relax_attempt<T: Scalar>(
         let snapped = match next {
             RelaxNext::Evaluate { snapped } => snapped,
             RelaxNext::Done(RelaxEnd::Stopped) => {
-                report(&run.z_start, &run.vals, ev, last_pass)?;
+                report(&run, ev, last_pass)?;
                 return Ok((run.z, true, run.k));
             }
             RelaxNext::Done(RelaxEnd::NotFinite) => return Ok((run.z, false, run.k)),
             RelaxNext::Done(RelaxEnd::Passes) => {
                 if m.accept {
-                    report(&run.z_start, &run.vals, ev, last_pass)?;
+                    report(&run, ev, last_pass)?;
                 }
                 return Ok((run.z, m.accept, m.maxiter));
             }
@@ -4327,7 +4336,7 @@ fn relax_attempt<T: Scalar>(
         if let (true, Some(c), true) = (ev.stage.pause, bl.cells, snaps_kept) {
             ev.stage.pause = false;
             if let Some(columns) = r.relax_columns(c, &run.z, p).map_err(fail)? {
-                ev.stage.paused = Some(RelaxJob::new(run, snapped, columns, &reported, held));
+                ev.stage.paused = Some(RelaxJob::new(run, snapped, columns, held));
                 return Err(fail(crate::lanes::STOPPED.to_string()));
             }
         }
@@ -4335,7 +4344,7 @@ fn relax_attempt<T: Scalar>(
         if let (Some(id), Some(c), true) = (id, bl.cells, snaps_kept) {
             if crate::lanes::node_kernels() {
                 if let Some(columns) = r.relax_columns(c, &run.z, p).map_err(fail)? {
-                    let job = RelaxJob::new(run, snapped, columns, &reported, held);
+                    let job = RelaxJob::new(run, snapped, columns, held);
                     crate::lanes::node_kernel(id, checkpoint, job);
                     return Err(fail(crate::lanes::STOPPED.to_string()));
                 }
@@ -4380,6 +4389,8 @@ fn relax_attempt<T: Scalar>(
 /// Where a `relax` attempt reads its observeds, and its blocks and cells:
 /// what its passes do not change.
 struct RelaxSlots {
+    reported: Vec<usize>,
+    one_block_per_cell: bool,
     cap: Vec<Option<(usize, usize)>>,
     meas: Vec<Option<(usize, usize)>>,
     snap: Vec<Option<(usize, usize)>>,
@@ -4655,7 +4666,6 @@ impl RelaxJob {
         run: RelaxRun,
         snapped: bool,
         columns: RelaxColumns,
-        reported: &[usize],
         held: Option<&HeldElements>,
     ) -> Box<RelaxJob> {
         let s = &run.slots;
@@ -4666,7 +4676,7 @@ impl RelaxJob {
         {
             read[k] = true;
         }
-        for &k in reported {
+        for &k in &s.reported {
             read[k] = true;
         }
         let frozen = columns
@@ -4781,10 +4791,10 @@ impl LaneRun for RelaxJob {
 /// Makes the passes of several lanes' `relax` attempts, each from the
 /// evaluation it stopped at to its end, in shared calls ([`run_lanes`]). The
 /// arithmetic of a pass is the same code as in one made alone ([`RelaxRun`]).
-pub(crate) fn relax_lanes<J: AsMut<RelaxJob>>(jobs: &mut [J], masked: bool) {
+pub(crate) fn relax_lanes<J: AsMut<RelaxJob>>(jobs: &mut [J], batch: Option<usize>) {
     crate::lanes::RELAX_KERNEL_SOLVES.fetch_add(jobs.len(), std::sync::atomic::Ordering::Relaxed);
     let mut runs: Vec<&mut RelaxJob> = jobs.iter_mut().map(AsMut::as_mut).collect();
-    run_lanes(&mut runs, masked);
+    run_lanes(&mut runs, batch);
 }
 
 /// A solve's lower and upper bounds and scales, per unknown DOF.

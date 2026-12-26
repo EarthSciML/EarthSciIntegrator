@@ -92,10 +92,12 @@ fn groups<R: LaneRun>(runs: &mut [&mut R], doc: usize) -> Vec<Group> {
 /// lane's column of a call is the cell program's at its cell
 /// (spec/partitioning.md §3.1 rule 4).
 ///
-/// With `masked` a call is as wide in every turn as the cells of all the
-/// solves that can share it, the results of those not posted not read: that is
-/// the meaning, and the calls of the posted cells alone leave work out.
-pub(crate) fn run_lanes<R: LaneRun>(runs: &mut [&mut R], masked: bool) {
+/// With `batch`, the cells of all the solves of the batch, a call is that wide
+/// in every turn, the results of those not posted not read: that is the
+/// meaning, and the calls of the posted cells alone leave work out. The caller
+/// counts the solves that never stopped or have ended too, so that no width
+/// depends on the values.
+pub(crate) fn run_lanes<R: LaneRun>(runs: &mut [&mut R], batch: Option<usize>) {
     let mut docs: Vec<Vec<Group>> = (0..R::DOCUMENTS).map(|doc| groups(runs, doc)).collect();
     // The evaluations of a call: the run, by its place in the group, and
     // the cell.
@@ -120,8 +122,9 @@ pub(crate) fn run_lanes<R: LaneRun>(runs: &mut [&mut R], masked: bool) {
                 crate::profile::round(waiting.len());
                 let mut calls: Vec<&Request> =
                     (posted.iter().map(|&(n, c)| &g.requests[n][c])).collect();
-                if let (true, Some(&first)) = (masked, calls.first()) {
-                    calls.resize(g.requests.iter().map(Vec::len).sum(), first);
+                if let (Some(width), Some(&first)) = (batch, calls.first()) {
+                    debug_assert!(posted.len() <= width);
+                    calls.resize(width, first);
                 }
                 (g.lanes).eval_strict(&calls, posted.len(), &mut |e, column| {
                     let (n, cell) = posted[e];
