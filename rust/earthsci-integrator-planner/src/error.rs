@@ -81,6 +81,7 @@ pub mod codes {
     pub const SOLVE_BOUNDS_INVALID: &str = "solve_bounds_invalid";
     pub const SOLVE_BOUNDS_SIGN: &str = "solve_bounds_sign";
     pub const SOLVE_SCALE_INVALID: &str = "solve_scale_invalid";
+    pub const SOLVE_CHORD_INVALID: &str = "solve_chord_invalid";
     pub const SOLVE_RELAX_INVALID: &str = "solve_relax_invalid";
     pub const OPERATOR_MIXES_KINDS: &str = "operator_mixes_kinds";
     pub const OPERATOR_KIND_MISMATCH: &str = "operator_kind_mismatch";
@@ -181,6 +182,7 @@ pub mod codes {
         SOLVE_BOUNDS_INVALID,
         SOLVE_BOUNDS_SIGN,
         SOLVE_SCALE_INVALID,
+        SOLVE_CHORD_INVALID,
         SOLVE_RELAX_INVALID,
         OPERATOR_MIXES_KINDS,
         OPERATOR_KIND_MISMATCH,

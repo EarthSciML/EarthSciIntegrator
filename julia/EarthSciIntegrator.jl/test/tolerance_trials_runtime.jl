@@ -1048,3 +1048,47 @@ end
     @test abs(r - 0.05) < 1.0e-12
     @test located == 1
 end
+
+@testset "located regimes are compared without boxing" begin
+    TR = EarthSciIntegrator
+    loc = TR.GroupLocate(nothing, ["M.a", "M.b"], Int[], TR.HeldInputs[])
+    values(n) = Any[fill(1.0, n), fill(NaN, n)]
+    a, b = values(4), values(4)
+    @test TR.locate_changed(loc, Any[nothing, nothing], a, b) == [false, false]
+    b[1][3], b[2][2] = 2.0, 0.0
+    @test TR.locate_changed(loc, Any[nothing, nothing], a, b) == [true, true]
+    # Only the elements a mask holds count.
+    @test TR.locate_changed(loc, Any[[true, true, false, true], BitVector([0, 1, 0, 0])], a, b) == [false, true]
+    # The comparison is of bits: a signed zero is a change.
+    @test TR.locate_changed(loc, Any[nothing, nothing], Any[[0.0], [0.0]], Any[[-0.0], [0.0]]) == [true, false]
+    function bytes(n)
+        masks, x, y = Any[fill(true, n), nothing], values(n), values(n)
+        TR.locate_changed(loc, masks, x, y)
+        return @allocated TR.locate_changed(loc, masks, x, y)
+    end
+    @test bytes(4000) == bytes(40)
+end
+
+@testset "located trials visit only active elements and reuse unchanged masks" begin
+    TR = EarthSciIntegrator
+    loc = TR.GroupLocate(nothing, ["M.a"], [1], TR.HeldInputs[])
+    for n in (40, 4000)
+        a = Any[ones(n), ones(n)]
+        visits = Ref(0)
+        active = ((visits[] += 1; e) for e in (n,))
+        masks = Any[active, [n]]
+        _, all_changed, changed = TR.locate_trial_changes(loc, masks, nothing, a, a, a)
+        @test changed == all_changed == [false]
+        @test visits[] == 2 # one element each at the endpoint and midpoint
+    end
+
+    a = Any[ones(3), ones(3)]
+    b = Any[[2.0, 2.0, 2.0], -ones(3)]
+    post = Any[[1.0, 2.0, 1.0]]
+    masks = Any[[2, 3], [2, 3]]
+    live, all_changed, changed = TR.locate_trial_changes(loc, masks, (a, post), a, b, a)
+    @test TR.locate_monitors(loc, live, changed, a, b) == [(2, 3, 1.0)]
+    live, all_changed, changed = TR.locate_trial_changes(loc, masks, (a, b), a, a, b)
+    @test all_changed == [true]
+    @test changed == [false]
+end

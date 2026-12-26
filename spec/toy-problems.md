@@ -195,6 +195,15 @@ A located switch at a jump: the switching function of a held regime reads anothe
 - Checks, for $M \in \{0.5, 0.37, 0.23\}$ and $r \in \{10^{-3}, 10^{-4}\}$: $x(2)$ within $10^{-9}$ of 2, two located switches and two runs past them (one per cell). With $\epsilon=10^{-8}$, $c=1$ and $x_c=(0.7, 1.4)$, the first switch stalls $x$ at $x_c$ and the later threshold, beyond the margin, stays inactive.
 - Located without being held: `locate` `["Box.path", "Box.late", "Box.code"]` with `hold` `["Box.path", "Box.late"]` plans, `code` (read by `path`'s definition alone) having the switching function $x - x_c$; `locate` `["Box.path", "Box.late"]` with `hold` `["Box.path"]` is `subcycle_locate_invalid` at the second entry, `late` being read by the leaf. The planner also refuses unheld `code` when a frozen tendency of the leaf reads it.
 
+### 1.22 `kept_chord` (D310)
+
+A solve whose Jacobian drifts slowly through a subcycle and jumps at a located switch (spec/methods.md §15.3). The toy `tests/conformance/toys/kept_chord.esm`; the run configs are written by the tests (`rust/earthsci-integrator/tests/kept_chord_runtime.rs`, `julia/EarthSciIntegrator.jl/test/kept_chord_runtime.jl`).
+
+- Index set `cell` (2). State $x' = -kx$, $x(0) = 1$, $k = (0.1, 0.13)$; the regime $\mathrm{poor} = $ `ifelse(x < 1/2, 1, 0)`, elementwise; the algebraic $z$ with $c z = 1$, $c = (1 + x)(1 + 9\,\mathrm{poor})$; $s' = z$, $s(0) = 0$. Each cell switches once, at $t = \ln 2 / k$ (6.93 and 5.33).
+- Schedule: one macro step, a subcycle over the ROS2 leaf of $x$ and $s$ and then the `newton` solve of $z$ (`converged.residual` $10^{-12}$): with `group` and `tolerance`, with `group` under limits, under limits over both cells, and with a fixed `n`.
+- To $t = 4$, with `chord: "subcycle"`: the final $s$ is that with `chord: true` to $10^{-10}$, and each group forms one Jacobian (three under `tolerance`, whose first trial starts with none: its whole substep and each half form one). With `maxiter` 1 every attempt on a kept Jacobian fails, since the residual is linear and only the solve's own Jacobian solves it in one iteration; the attempt taken again succeeds, with the same $s$ and as many Jacobians as `chord: true` forms.
+- To $t = 10$, `tolerance` with `locate` `["Box.poor"]`: one located switch per cell, the same $s$ to $10^{-10}$, and less than half of the Jacobians of `chord: true`.
+
 ### 1.12 `column_imex` (M4b)
 
 Implicit columns and IMEX Euler with the per-column banded solve (D131). Fixture `toy_column_imex`.
