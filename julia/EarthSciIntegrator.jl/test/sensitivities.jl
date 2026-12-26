@@ -112,6 +112,32 @@ same_tangents(S, R) = S.names == R.names && S.times == R.times && S.states == R.
         end
     end
 
+    @testset "moving time integral, $alg" for alg in ("BS3", "Rosenbrock23")
+        control = Dict("reltol" => 1.0e-4, "abstol" => 1.0e-8)
+        for (model, leaf, species, stop) in (
+                ("photostationary_cells", "photochemistry", "O3", 60.0),
+                ("advection_reaction", "transport", "B", 0.01), # transport holds B
+            )
+            cfg = Dict{String, Any}(
+                "esm_integrator" => string(EarthSciIntegrator.SPEC_VERSION), "model" => "toy:$model",
+                "schedule" => Dict("leaf" => leaf, "alg" => alg, "control" => control), "step" => Dict("dt" => stop),
+                "adjoint" => Dict("functional" => Dict("mean" => species, "over" => "time"), "wrt" => ["u0"])
+            )
+            run = forward!(build_run(cfg; tspan = (0.0, stop)); history = true)
+            u0 = copy(run.u0)
+            δ = zeros(length(u0))
+            δ[run.functional.dofs] .= species == "B" ? 1.0 : u0[run.functional.dofs]
+            directions = ["state" => (; u0 = δ)]
+            S = sensitivities(run; directions, dt_tangents = true)
+            function integral(s)
+                run.u0 .= u0 .+ s .* δ
+                return forward!(run; history = true).q
+            end
+            h = 1.0e-5
+            @test S.functional[1] ≈ (integral(h) - integral(-h)) / (2h) rtol = 1.0e-6
+        end
+    end
+
     @testset "moving steps with fixed sizes are the frozen ones" begin
         for alg in ("Tsit5", "TRBDF2")
             run = toy_run(alg)
@@ -151,7 +177,7 @@ same_tangents(S, R) = S.names == R.names && S.times == R.times && S.states == R.
     # with what the function reads. Steps held fixed take none of that.
     @testset "moving steps across a switching surface, $alg" for alg in ("BS3", "Rosenbrock23", "Rodas4")
         op(o, args...) = Dict("op" => o, "args" => Any[args...])
-        function switched(cond)
+        function switched(cond; split = false)
             model = JSON.parsefile(joinpath(CONF, "toys", "switch_cross.esm"))
             m = model["models"]["M"]
             for (n, v) in ("x" => 1.0, "a" => 0.01, "x_c" => 0.4)
@@ -167,6 +193,12 @@ same_tangents(S, R) = S.names == R.names && S.times == R.times && S.states == R.
             rtol = alg == "Rosenbrock23" ? 1.0e-4 : 1.0e-5
             merge!(rc["schedule"]["control"], Dict("reltol" => rtol, "abstol" => rtol / 100))
             alg == "BS3" || (rc["schedule"]["linsolve"] = "dense_lu")
+            if split
+                m["variables"]["x_c"]["type"] = "unknown"
+                push!(m["equations"], Dict("lhs" => Dict("op" => "D", "args" => ["x_c"], "wrt" => "t"), "rhs" => op("*", 0.01, "b")))
+                rc["operators"] = Dict(n => Dict("select" => Dict("variables" => ["M.$v"])) for (n, v) in ("m" => "x", "threshold" => "x_c"))
+                rc["schedule"] = Dict("sequence" => Any[rc["schedule"], Dict("leaf" => "threshold", "alg" => "ForwardEuler", "dt" => "step")])
+            end
             dir = mktempdir()
             write(joinpath(dir, "model.esm"), JSON.json(model))
             rc["model"] = joinpath(dir, "model.esm")
@@ -205,6 +237,15 @@ same_tangents(S, R) = S.names == R.names && S.times == R.times && S.states == R.
                 end
             end
             name in ("state", "parameter") && @test iszero(fixed.states[end][:, 2]) && !iszero(S.states[end][:, 2])
+        end
+        if alg == "BS3"
+            run = switched(op(">", "x", "x_c"); split = true)
+            dirs = ["x" => (; u0 = [1.0, 0.0]), "threshold" => (; u0 = [0.0, 1.0])]
+            S = sensitivities(run; directions = dirs, dt_tangents = true, chunk = 2)
+            @test !iszero(S.states[end][1, 2])
+            @test same_tangents(S, sensitivities(run; directions = dirs, dt_tangents = true, chunk = 1))
+            R = sensitivities(run; directions = reverse(dirs), dt_tangents = true, chunk = 2)
+            @test R.states[end] == reverse(S.states[end]; dims = 2)
         end
         # A sliding step combines both sides (spec/methods.md §16.5).
         if alg == "BS3"

@@ -1423,6 +1423,11 @@ time, in order; `q` is the integrated functional of a functional over time
 the tangents of `u0` and `p` (spec/adjoint.md §2.3, `dt_tangents = true`).
 """
 function replay(run::Run, u0 = run.u0, p = run.p; tape::Tape = run.tape, moving::Bool = false)
+    _, u, outputs, q = replay_with_start(run, u0, p; tape, moving)
+    return u, outputs, q
+end
+
+function replay_with_start(run::Run, u0, p; tape::Tape = run.tape, moving::Bool = false)
     check_initial_state(run.prob, u0)
     K = length(run.bounds) - 1
     if isempty(tape.records) && (K > 0 || run.tspan[1] != run.tspan[2])
@@ -1431,7 +1436,8 @@ function replay(run::Run, u0 = run.u0, p = run.p; tape::Tape = run.tape, moving:
     T = promote_type(eltype(u0), eltype(p))
     # spec/adjoint.md §6.2 (D287): from the plan's `ic` equations, the
     # initial state moves with the parameters and data they read.
-    u = convert(Vector{T}, copy(initial_tangent(run, u0, p)))
+    start = initial_tangent(run, u0, p)
+    u = convert(Vector{T}, copy(start))
     pp = convert(Vector{T}, copy(p))
     controllers = moving ? Dict{String, StepController{T}}() : nothing
     outputs = Tuple{Float64, Vector{T}}[]
@@ -1460,7 +1466,7 @@ function replay(run::Run, u0 = run.u0, p = run.p; tape::Tape = run.tape, moving:
         finish === nothing || restore_frozen!(run, finish, frozen)
     end
     sort!(outputs; by = first)
-    return u, outputs, (timefun ? qacc[] : nothing)
+    return start, u, outputs, (timefun ? qacc[] : nothing)
 end
 
 """

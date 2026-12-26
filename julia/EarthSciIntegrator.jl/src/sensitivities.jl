@@ -139,7 +139,7 @@ function tangent_replay(run::Run, dirs, ::Val{W}, moving::Bool = false) where {W
         ForwardDiff.Dual{SensitivityTag}(x[i], ntuple(q -> q <= length(dirs) ? along(dirs[q])[i] : 0.0, Val(W))) for i in eachindex(x)
     ]
     u0, p = dual(run.u0, d -> d.u0), dual(run.p, d -> d.p)
-    go() = (start = initial_tangent(run, u0, p); (start, replay(run, u0, p; moving)...))
+    go() = replay_with_start(run, u0, p; moving)
     F = problem_forcing(run.prob)
     start, u, outputs, q = all(d -> isempty(d.forcing), dirs) ? go() :
         with_forcing_tangent(go, F, [d.forcing for d in dirs])

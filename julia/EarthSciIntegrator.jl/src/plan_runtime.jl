@@ -2354,7 +2354,9 @@ function with_full_state(f, o::LeafOperator, x)
         # Dual numbers (forward sensitivities). A method that works on primal
         # values (Newton, W) passes a primal `x` during a replay with dual
         # numbers; the constants are then taken at their primal values too.
-        bg = eltype(o.background) <: ForwardDiff.Dual && !(eltype(x) <: ForwardDiff.Dual) ?
+        # For a crossing rate only the step size moves, even with dual x.
+        bg = eltype(o.background) <: ForwardDiff.Dual &&
+            (!(eltype(x) <: ForwardDiff.Dual) || get(task_local_storage(), :esi_crossing_rate, false)) ?
             map(primal, o.background) : o.background
         full = similar(bg, promote_type(eltype(bg), eltype(x)))
         return f(place!(copyto!(full, bg), o.leaf.dofs, x))

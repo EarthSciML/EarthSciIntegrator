@@ -212,7 +212,9 @@ function crossing_size(leaf, sw, mon, u::Vector{T}, p, t::T, hi::Float64, step) 
     still(x) = T.(_values(x))
     alone = T(hi, ForwardDiff.Partials(ntuple(_ -> 1.0, Val(ForwardDiff.npartials(T)))))
     rate = task_local_storage(FORCING_TANGENT_KEY, nothing) do
-        ForwardDiff.partials(g(still(u), still(p), T(_f64(t)), alone)[i])[1]
+        task_local_storage(:esi_crossing_rate, true) do
+            ForwardDiff.partials(g(still(u), still(p), T(_f64(t)), alone)[i])[1]
+        end
     end
     (iszero(rate) || !isfinite(rate)) && refuse("the switching function's rate there is $rate")
     return T(hi, ended - moved / rate)
