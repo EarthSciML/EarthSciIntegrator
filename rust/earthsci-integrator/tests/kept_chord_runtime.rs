@@ -63,7 +63,16 @@ fn run(test: &str, rc: &Value) -> (Vec<f64>, u64, u64) {
     std::fs::create_dir_all(&dir).unwrap();
     let toy =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/conformance/toys/kept_chord.esm");
-    std::fs::copy(toy, dir.join("model.esm")).unwrap();
+    if test == "threshold" {
+        let mut model: Value = serde_json::from_slice(&std::fs::read(toy).unwrap()).unwrap();
+        let b = &mut model["models"]["Box"];
+        b["variables"]["x"]["default"] = json!(0.5);
+        // A 10% jump lets a stale chord converge without a fresh-Jacobian retry.
+        b["equations"][1]["rhs"]["expr"]["args"][1]["args"][1]["args"][0] = json!(0.1);
+        std::fs::write(dir.join("model.esm"), serde_json::to_vec(&model).unwrap()).unwrap();
+    } else {
+        std::fs::copy(toy, dir.join("model.esm")).unwrap();
+    }
     std::fs::write(dir.join("run.json"), serde_json::to_vec(rc).unwrap()).unwrap();
     let out = dir.join("plan");
     plan(&dir.join("run.json"), &Options::default(), &AstDiffBands)
@@ -120,6 +129,17 @@ fn a_chord_matrix_lives_for_the_subcycles_invocation() {
         assert!(close(&s, &s0), "{kind}, maxiter 1: {s:?} vs {s0:?}");
         assert_eq!(j, j0, "{kind}, maxiter 1: Jacobians formed");
     }
+    // D315: each cell forms a matrix at x = 0.5, then fresh ones at the
+    // first midpoint and endpoint after the start probe enters poor.
+    let mut rc = config("trials", &subcycle, 0.1, 20);
+    let node = &mut rc["schedule"]["sequence"][0];
+    let seq = node["subcycle"]["sequence"].as_array_mut().unwrap();
+    seq.reverse();
+    seq[0]["id"] = json!("alg_solve");
+    node["after"] = json!("alg_solve");
+    let (_, formed, located) = run("threshold", &rc);
+    assert_eq!((formed, located), (6, 0));
+
     // Up to t = 10 each cell switches once, and its solve's coefficient with
     // it, tenfold; past it the solves form their Jacobians again.
     let (s0, j0, l0) = run("switch_solve", &config("trials", &json!(true), 10.0, 20));

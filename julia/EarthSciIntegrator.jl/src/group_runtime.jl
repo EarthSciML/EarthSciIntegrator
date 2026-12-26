@@ -1541,7 +1541,8 @@ function _group_tolerance!(run, ctx, node::GroupedSubcycleNode, γ, u, ta, tb, p
             Lv = first(limit_value(prob, L, at(y), p, a))
             # D211: the first pair's size is estimated from the child's leaves
             # at the state the leading nodes leave.
-            isnan(hhat) && (hhat = _first_pair(run, ctx, child, at(y), p, a, min(Lv, tb - a), tol, node.order))
+            first_trial = isnan(hhat)
+            first_trial && (hhat = _first_pair(run, ctx, child, at(y), p, a, min(Lv, tb - a), tol, node.order))
             h = min(hhat, Lv, tb - a)
             saved = Dict(k => copy(v) for (k, v) in ctrls)
             held = [copy(f.held) for f in frozen]
@@ -1577,6 +1578,25 @@ function _group_tolerance!(run, ctx, node::GroupedSubcycleNode, γ, u, ta, tb, p
             # D212: every leaf holds the located regimes at their values at the
             # trial's start.
             preset = loc === nothing ? Dict{String, LocatedPreset}() : locate_presets(loc, regime)
+            # D315: an invocation that starts on a threshold takes the regimes
+            # the solution enters, those after a short run.
+            if first_trial && loc !== nothing
+                bs = a + start_run_size(a, h)
+                if bs < a + h && locate_on_threshold(loc, masks, regime)
+                    ctx_s = scratch_ctx()
+                    ys = with_trial_holds(() -> _rest(run, ctx_s, node, child, history, at(y), a, bs), node.hold, preset)
+                    ys, _ = _lead(run, ctx_s, node, child, ys, bs)
+                    entered = locate_eval(loc, ys, _params(run, ctx.mode), bs)
+                    discard_trial!()
+                    if any(locate_changed(loc, masks, regime, entered))
+                        regime, preset = entered, locate_presets(loc, entered)
+                        # The Jacobians of the run are those of the regimes left,
+                        # and so are the solves' kept ones (spec/methods.md §18.3).
+                        clear_chords!(kept)
+                        node.reuse_jacobian === :off || task_local_storage(:esi_jac_reuse, TrialJacobians(a, W, node.reuse_jacobian === :trial))
+                    end
+                end
+            end
             rejected_end = nothing
             # Verify the error just before the switch before taking the event
             # pair across it.
@@ -1813,6 +1833,16 @@ function location_tol(a, b)
     e = eps(max(abs(a), abs(b)))
     return max(min(100 * e, LOCATION_SHARE * (b - a)), 4 * e)
 end
+
+"""
+    start_run_size(a, h) -> Float64
+
+The size of the run that finds the regimes just after the start of an
+invocation at `a` whose first trial has the size `h` (spec/methods.md §18.6,
+D315): [`LOCATION_SHARE`](@ref) of the trial, but no less than the resolution
+of the times there.
+"""
+start_run_size(a, h) = max(LOCATION_SHARE * h, 4 * eps(max(abs(a), abs(a + h))))
 
 """
 The process's counts of located switches (spec/methods.md §18.6): trials
@@ -2180,6 +2210,16 @@ function locate_without_repeats(l::GroupLocate, masks, (pre, post), a, b)
     end
     return out
 end
+
+"""
+Whether a switching function the group compares is exactly zero in `a`: a
+regime's condition sits on its threshold there.
+"""
+locate_on_threshold(l::GroupLocate, masks, a) = any(
+    m -> _on_threshold(masks[m], a[m]),
+    (length(l.located) + 1):(length(l.located) + length(l.of))
+)
+_on_threshold(mask, values) = any(e -> iszero(values[e]), _locate_elements(mask, values))
 
 """
 The monitors of a crossing from `a` to `b` (spec/methods.md §18.6):
