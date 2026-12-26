@@ -5,12 +5,19 @@
 //! each cell with its own state, parameters and solver memory (what a
 //! checkpoint of the cell alone holds), so a cell has the bits of the plan run
 //! for it alone.
+//!
+//! Where the components that are not lifted have states too, the plan holds a
+//! plan of them beside the cell's, and the children of the root sequence come
+//! in pieces: a piece of the cells runs chunk by chunk, a piece of the rest,
+//! the host, once over the whole field. A value that one side reads of the
+//! other is evaluated where it is defined, before a piece that reads it.
 
+use crate::algebraic::FrozenEval;
 use crate::config::{increment_element, increment_range};
 use crate::forcing::{DataOptions, ForcingTimeline};
 use crate::planned::{InitialStates, LiftedFiles, LoadedPlan};
 use crate::schedule::{check_fixed_parameters, RunSpec};
-use crate::tape::{Checkpoint, Tape};
+use crate::tape::Checkpoint;
 use crate::{Error, Scalar};
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -51,6 +58,109 @@ struct Lift {
     axes: Vec<Axis>,
     components: Vec<String>,
     inputs: Option<Inputs>,
+    outputs: Option<Outputs>,
+    pieces: Option<Vec<PieceEntry>>,
+    /// The host's plan, which its own loader reads.
+    host: Option<Value>,
+}
+
+/// The cell's values that the host reads: each a state of the document.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Outputs {
+    document: String,
+    variables: BTreeMap<String, String>,
+}
+
+/// An entry of `pieces`; a side is `"host"` or the place of its lift.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+enum PieceEntry {
+    Children(ChildrenEntry),
+    Map(MapEntry),
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ChildrenEntry {
+    of: Value,
+    children: [usize; 2],
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MapEntry {
+    map: String,
+    from: Value,
+    to: Value,
+    document: String,
+    states: BTreeMap<String, String>,
+}
+
+/// Whether the side a piece names is the host.
+fn of_host(side: &Value) -> Result<bool, Error> {
+    match side {
+        Value::String(s) if s == "host" => Ok(true),
+        Value::Number(n) if n.as_u64() == Some(0) => Ok(false),
+        _ => Err(Error::Config(format!(
+            "plan.json: lifts: pieces names the side {side}, which the plan does not have"
+        ))),
+    }
+}
+
+/// A document whose values one side gives the other.
+struct Feed {
+    document: String,
+    eval: Arc<dyn FrozenEval>,
+    /// Each value's place among the document's, the elements it fills on the
+    /// other side, and whether it holds one part per cell.
+    values: Vec<(usize, Range<usize>, bool)>,
+}
+
+impl Feed {
+    fn eval(&self, u: &[f64], p: &[f64], t: f64) -> Result<Vec<Vec<f64>>, Error> {
+        let values = self.eval.values(u, p, t);
+        values.map_err(|e| Error::Run(format!("{} at t = {t}: {e}", self.document)))
+    }
+
+    /// Writes the values `field`, evaluated on the host, into those the cell
+    /// `c` of `n` takes. Element `d` of the cell `c` is `field[d * n + c]`.
+    fn scatter<X: Scalar>(&self, field: &[Vec<f64>], c: usize, n: usize, to: &mut [X]) {
+        for (k, at, per_cell) in &self.values {
+            let (first, step) = if *per_cell { (c, n) } else { (0, 1) };
+            let from = field[*k].iter().skip(first).step_by(step);
+            for (x, y) in to[at.clone()].iter_mut().zip(from) {
+                *x = X::from_f64(*y);
+            }
+        }
+    }
+
+    /// Writes the values `own` of the cell `c` of `n` into the host's.
+    fn gather<X: Scalar>(&self, own: &[Vec<f64>], c: usize, n: usize, to: &mut [X]) {
+        for (k, at, _) in &self.values {
+            let to = to[at.clone()].iter_mut().skip(c).step_by(n);
+            for (x, y) in to.zip(&own[*k]) {
+                *x = X::from_f64(*y);
+            }
+        }
+    }
+}
+
+/// What runs in one go between two changes of side (spec/plan.md §7.8).
+enum Piece {
+    Cells(Range<usize>),
+    Host(Range<usize>),
+    /// A map from the host's observeds to the cells' states, or back.
+    ToCells(Feed),
+    ToHost(Feed),
+}
+
+/// The components that are not lifted, when they have states.
+pub struct HostPlan<T: Scalar> {
+    plan: LoadedPlan<T>,
+    inputs: Option<Feed>,
+    outputs: Option<Feed>,
+    pieces: Vec<Piece>,
 }
 
 /// A loaded lifted plan: its one cell, and what each cell starts from.
@@ -67,6 +177,8 @@ pub struct LiftedPlan<T: Scalar> {
     pub u0: Vec<Vec<f64>>,
     /// Each cell's supplied values that an `ic` equation reads.
     ic: Vec<Map<String, Value>>,
+    /// The components that are not lifted, when they have states.
+    pub host: Option<HostPlan<T>>,
 }
 
 /// Loads the lifted plan in the directory `dir`.
@@ -146,9 +258,36 @@ fn load<T: Scalar>(
         (Some(a), Some(b)) => (a, b),
         _ => return Err(cfg("plan.json: no time interval".into())),
     };
-    let inputs = match &lift.inputs {
-        Some(inputs) => evaluate(files, inputs, &lift.axes, data, tspan)?,
-        None => BTreeMap::new(),
+    if let Some(host) = &lift.host {
+        if !host.is_object() {
+            return Err(cfg("plan.json: lifts: host is not a plan".into()));
+        }
+    } else if lift.pieces.is_some() || lift.outputs.is_some() {
+        return Err(cfg(
+            "plan.json: lifts has pieces or outputs, and no host".into()
+        ));
+    }
+    let host = match &lift.host {
+        Some(_) => Some(load_host::<T>(files, &lift, data)?),
+        None => None,
+    };
+    let inputs = match (&lift.inputs, &host) {
+        (Some(inputs), Some((host, _))) => {
+            let lead: Vec<usize> = lift.axes.iter().map(|a| a.size).collect();
+            let eval = crossing(host, &inputs.document)?;
+            let (u, p) = (&host.problem.u0, &host.problem.p);
+            let _scope = crate::planned::ParamScope::enter_with_binding_buffers(p, true);
+            let values = eval
+                .values(u, p, tspan.0)
+                .map_err(|e| cfg(format!("{}: at the initial state: {e}", inputs.document)))?;
+            let extents = files.frozen_extents(&inputs.document)?;
+            supplied(inputs, &lead, |state| {
+                let k = place(state)?;
+                Some((extents.get(state)?.clone(), values.get(k)?.clone()))
+            })?
+        }
+        (Some(inputs), None) => evaluate(files, inputs, &lift.axes, data, tspan)?,
+        (None, _) => BTreeMap::new(),
     };
     let arrays: Vec<String> = inputs
         .iter()
@@ -157,7 +296,8 @@ fn load<T: Scalar>(
         .chain(names)
         .cloned()
         .collect();
-    let cell: LoadedPlan<T> = files.cell(data, &arrays)?;
+    let crossings = documents(&lift, false)?;
+    let cell: LoadedPlan<T> = files.cell(data, &arrays, &crossings)?;
     if !cell.timeline.refresh_times().is_empty() || plan.get("forcing").is_some() {
         return Err(Error::Unimplemented(
             "a lifted component fed by data (spec/plan.md §7.8)".into(),
@@ -166,6 +306,10 @@ fn load<T: Scalar>(
     let p = parameters(&cell, &inputs, cells)?;
     let ic = initial_values(&cell, &inputs, cells);
     let u0 = initial_states(&cell, &ic)?;
+    let host = match host {
+        Some((host, extents)) => Some(join(&lift, host, &extents, &cell, &inputs, cells)?),
+        None => None,
+    };
     Ok(LiftedPlan {
         cell,
         axes: lift.axes,
@@ -173,6 +317,182 @@ fn load<T: Scalar>(
         p,
         u0,
         ic,
+        host,
+    })
+}
+
+/// The place of the value the state `FrozenEval.frozen_m` holds.
+fn place(state: &str) -> Option<usize> {
+    let m = state.strip_prefix("FrozenEval.frozen_")?;
+    m.parse::<usize>().ok()?.checked_sub(1)
+}
+
+/// The path within its own plan of a document the host evaluates.
+fn within_host(document: &str) -> Result<String, Error> {
+    let prefix = earthsci_integrator_planner::lift::HOST_DOCUMENTS;
+    match document.strip_prefix(prefix) {
+        Some(name) => Ok(format!("derived/{name}")),
+        None => Err(Error::Config(format!(
+            "plan.json: lifts: {document} is not a document of the host"
+        ))),
+    }
+}
+
+/// The crossing documents that the host, or the cell, evaluates.
+fn documents(lift: &Lift, host: bool) -> Result<Vec<String>, Error> {
+    let mut out = Vec::new();
+    if lift.host.is_none() {
+        return Ok(out);
+    }
+    if host {
+        for d in lift.inputs.iter().map(|i| &i.document) {
+            out.push(within_host(d)?);
+        }
+    } else {
+        out.extend(lift.outputs.iter().map(|o| o.document.clone()));
+    }
+    for piece in lift.pieces.iter().flatten() {
+        if let PieceEntry::Map(m) = piece {
+            match (host, of_host(&m.from)?) {
+                (true, true) => out.push(within_host(&m.document)?),
+                (false, false) => out.push(m.document.clone()),
+                _ => {}
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    Ok(out)
+}
+
+/// The document `path` (its file in the plan directory) of the host's.
+fn crossing<T: Scalar>(host: &LoadedPlan<T>, path: &str) -> Result<Arc<dyn FrozenEval>, Error> {
+    Ok(Arc::clone(&host.crossings[&within_host(path)?]))
+}
+
+/// Loads the host's plan, the cells' variables it reads as array parameters
+/// held in its parameter vector, with those variables' extents.
+#[allow(clippy::type_complexity)]
+fn load_host<T: Scalar>(
+    files: LiftedFiles<'_>,
+    lift: &Lift,
+    data: &DataOptions,
+) -> Result<(LoadedPlan<T>, BTreeMap<String, Vec<usize>>), Error> {
+    if let Some(evaluated) = lift
+        .inputs
+        .iter()
+        .map(|i| &i.evaluated)
+        .find(|e| *e != "piece")
+    {
+        return Err(Error::Config(format!(
+            "plan.json: lifts: the inputs are evaluated {evaluated:?}, and beside a host they are \"piece\""
+        )));
+    }
+    let mut extents = BTreeMap::new();
+    if let Some(outputs) = &lift.outputs {
+        let own = files.frozen_extents(&outputs.document)?;
+        for (name, state) in &outputs.variables {
+            let own = own.get(state).ok_or_else(|| {
+                Error::Config(format!("{}: it has no state {state}", outputs.document))
+            })?;
+            let lead = lift.axes.iter().map(|a| a.size);
+            extents.insert(name.clone(), lead.chain(own.iter().copied()).collect());
+        }
+    }
+    let arrays: Vec<String> = extents.keys().cloned().collect();
+    let host = files.host(data, &arrays, &documents(lift, true)?)?;
+    Ok((host, extents))
+}
+
+/// Puts the sides together: where each value that crosses goes.
+fn join<T: Scalar>(
+    lift: &Lift,
+    host: LoadedPlan<T>,
+    extents: &BTreeMap<String, Vec<usize>>,
+    cell: &LoadedPlan<T>,
+    supplied: &BTreeMap<String, Values>,
+    cells: usize,
+) -> Result<HostPlan<T>, Error> {
+    let cfg = |m: String| Error::Config(format!("plan.json: lifts: {m}"));
+    let value = |state: &String| place(state).ok_or_else(|| cfg(format!("no value {state}")));
+    let mut inputs = None;
+    if let Some(entry) = &lift.inputs {
+        let mut values = Vec::new();
+        for (name, input) in &entry.parameters {
+            if let Some(at) = slots(cell, name, &supplied[name].shape)? {
+                values.push((value(&input.value)?, at, input.per_cell));
+            }
+        }
+        inputs = Some(Feed {
+            eval: crossing(&host, &entry.document)?,
+            document: entry.document.clone(),
+            values,
+        });
+    }
+    let mut outputs = None;
+    if let Some(entry) = &lift.outputs {
+        let mut values = Vec::new();
+        for (name, state) in &entry.variables {
+            if let Some(at) = slots(&host, name, &extents[name])? {
+                values.push((value(state)?, at, true));
+            }
+        }
+        outputs = Some(Feed {
+            eval: Arc::clone(&cell.crossings[&entry.document]),
+            document: entry.document.clone(),
+            values,
+        });
+    }
+    let states = |plan: &LoadedPlan<T>, m: &MapEntry, times: usize| -> Result<Vec<_>, Error> {
+        let mut values = Vec::new();
+        for (target, state) in &m.states {
+            let Some((start, own)) = plan.problem.extents.get(target) else {
+                return Err(cfg(format!(
+                    "the map {} sets {target}, which is no state",
+                    m.map
+                )));
+            };
+            let n: usize = own.iter().product();
+            if n % times != 0 {
+                return Err(cfg(format!(
+                    "{target} has {n} elements, not one part per cell"
+                )));
+            }
+            values.push((value(state)?, *start..start + n, true));
+        }
+        Ok(values)
+    };
+    let mut pieces = Vec::new();
+    for piece in lift.pieces.iter().flatten() {
+        pieces.push(match piece {
+            PieceEntry::Children(c) => {
+                let range = c.children[0]..c.children[1];
+                if of_host(&c.of)? {
+                    Piece::Host(range)
+                } else {
+                    Piece::Cells(range)
+                }
+            }
+            PieceEntry::Map(m) => match (of_host(&m.from)?, of_host(&m.to)?) {
+                (true, false) => Piece::ToCells(Feed {
+                    eval: crossing(&host, &m.document)?,
+                    document: m.document.clone(),
+                    values: states(cell, m, 1)?,
+                }),
+                (false, true) => Piece::ToHost(Feed {
+                    eval: Arc::clone(&cell.crossings[&m.document]),
+                    document: m.document.clone(),
+                    values: states(&host, m, cells)?,
+                }),
+                _ => return Err(cfg(format!("the map {} does not cross the lift", m.map))),
+            },
+        });
+    }
+    Ok(HostPlan {
+        plan: host,
+        inputs,
+        outputs,
+        pieces,
     })
 }
 
@@ -193,13 +513,23 @@ fn evaluate(
     }
     let mut states = files.evaluate(&inputs.document, data, tspan)?;
     let lead: Vec<usize> = axes.iter().map(|a| a.size).collect();
+    supplied(inputs, &lead, |state| states.remove(state))
+}
+
+/// The values of the cell's supplied parameters, `state` giving the extents
+/// and the values of each state of the inputs document.
+fn supplied(
+    inputs: &Inputs,
+    lead: &[usize],
+    mut state: impl FnMut(&str) -> Option<(Vec<usize>, Vec<f64>)>,
+) -> Result<BTreeMap<String, Values>, Error> {
+    let cfg = |m: String| Error::Config(format!("{}: {m}", inputs.document));
     let mut out = BTreeMap::new();
     for (name, input) in &inputs.parameters {
-        let (mut shape, values) = states
-            .remove(&input.value)
+        let (mut shape, values) = state(&input.value)
             .ok_or_else(|| cfg(format!("it has no state {} for {name}", input.value)))?;
         if input.per_cell {
-            if !shape.starts_with(&lead) {
+            if !shape.starts_with(lead) {
                 return Err(cfg(format!(
                     "{} has the extents {shape:?}, which do not start with the lift axes' {lead:?}",
                     input.value
@@ -225,34 +555,9 @@ fn parameters<T: Scalar>(
     inputs: &BTreeMap<String, Values>,
     cells: usize,
 ) -> Result<Vec<Vec<f64>>, Error> {
-    let names = &cell.problem.param_names;
     let mut out = vec![cell.problem.p.clone(); cells];
     for (name, value) in inputs {
-        if let Some(why) = cell
-            .timeline
-            .fixed(name)
-            .filter(|_| !value.shape.is_empty())
-        {
-            return Err(Error::Unimplemented(format!(
-                "{name} is supplied per cell of the lift, and {why} reads its default when the plan is loaded"
-            )));
-        }
-        let n = value.shape.iter().product();
-        let range = if value.shape.is_empty() {
-            let i = names.iter().position(|x| x == name).ok_or_else(|| {
-                Error::Config(format!(
-                    "plan.json: lifts supplies {name}, which is no parameter of the cell"
-                ))
-            })?;
-            i..i + 1
-        } else if names.contains(&increment_element(name, 0)) {
-            increment_range(names, name, n).ok_or_else(|| {
-                Error::Config(format!(
-                    "plan.json: lifts supplies {name} with {n} elements, not the parameter's"
-                ))
-            })?
-        } else {
-            // No document of the cell reads the array.
+        let Some(range) = slots(cell, name, &value.shape)? else {
             continue;
         };
         for (c, p) in out.iter_mut().enumerate() {
@@ -262,6 +567,40 @@ fn parameters<T: Scalar>(
         }
     }
     Ok(out)
+}
+
+/// Where the parameter vector of `plan` holds the parameter `name`, supplied
+/// from the other side of the lift in the extents `shape`; `None` for an
+/// array none of its documents reads.
+fn slots<T: Scalar>(
+    plan: &LoadedPlan<T>,
+    name: &str,
+    shape: &[usize],
+) -> Result<Option<Range<usize>>, Error> {
+    let names = &plan.problem.param_names;
+    if let Some(why) = plan.timeline.fixed(name).filter(|_| !shape.is_empty()) {
+        return Err(Error::Unimplemented(format!(
+            "{name} is supplied per cell of the lift, and {why} reads its default when the plan is loaded"
+        )));
+    }
+    let n = shape.iter().product();
+    if shape.is_empty() {
+        let i = names.iter().position(|x| x == name).ok_or_else(|| {
+            Error::Config(format!(
+                "plan.json: lifts supplies {name}, which is no parameter of the cell"
+            ))
+        })?;
+        Ok(Some(i..i + 1))
+    } else if names.contains(&increment_element(name, 0)) {
+        let range = increment_range(names, name, n).ok_or_else(|| {
+            Error::Config(format!(
+                "plan.json: lifts supplies {name} with {n} elements, not the parameter's"
+            ))
+        })?;
+        Ok(Some(range))
+    } else {
+        Ok(None)
+    }
 }
 
 /// Every cell's supplied parameters that an `ic` equation reads.
@@ -336,6 +675,19 @@ pub struct LiftedSpec<T: Scalar> {
     initial: Option<InitialStates>,
     timeline: Arc<ForcingTimeline>,
     chunk: usize,
+    host: Option<Host<T>>,
+}
+
+/// The run of the components that are not lifted: one plan over the whole
+/// field, which takes the macro steps the cells take.
+struct Host<T: Scalar> {
+    spec: RunSpec<T>,
+    start: Start<T>,
+    initial: Option<InitialStates>,
+    timeline: Arc<ForcingTimeline>,
+    inputs: Option<Feed>,
+    outputs: Option<Feed>,
+    pieces: Vec<Piece>,
 }
 
 /// Parameters every cell is given before each macro step
@@ -439,11 +791,143 @@ pub struct LiftedRun<T> {
     /// state is then column-major over the lift axes followed by its own
     /// (spec/plan.md §7.8).
     pub outputs: Vec<(f64, Vec<T>)>,
+    /// `(t, u)` at each output time of the components that are not lifted, in
+    /// their own canonical order; empty when they have no states.
+    pub host_outputs: Vec<(f64, Vec<T>)>,
     /// Accepted and rejected steps and right-hand-side calls, summed over the
     /// cells.
     pub accepted: u64,
     pub rejected: u64,
     pub rhs_calls: u64,
+}
+
+/// Refuses what a run of a lifted plan does not take yet, on either side.
+fn check_spec<T: Scalar>(spec: &RunSpec<T>) -> Result<(), Error> {
+    for (what, present) in [
+        ("step.limits", spec.limits.is_some()),
+        ("output sinks", spec.planned_output.is_some()),
+        ("restart files", spec.restart.is_some()),
+        ("an adjoint", spec.functional.is_some()),
+        (
+            "the xla_step backend",
+            spec.backend == crate::xla_step::StepBackend::XlaStep,
+        ),
+    ] {
+        if present {
+            return Err(Error::Unimplemented(format!(
+                "{what} in a run of a lifted plan (spec/plan.md §7.8)"
+            )));
+        }
+    }
+    Ok(())
+}
+
+impl<T: Scalar> Host<T> {
+    fn new(host: HostPlan<T>, cell: &RunSpec<T>, saveat: Option<&[f64]>) -> Result<Self, Error> {
+        let plan = host.plan;
+        let start = (scalars(&plan.problem.u0), plan.problem.p.clone());
+        let spec = RunSpec::with_problem(plan.problem, &plan.run_config, plan.tspan, saveat)?;
+        check_spec(&spec)?;
+        let same = |a: &[f64], b: &[f64]| {
+            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.to_bits() == b.to_bits())
+        };
+        if !same(&spec.bounds, &cell.bounds) || !same(&spec.output_times, &cell.output_times) {
+            return Err(Error::Unimplemented(
+                "macro steps of the components that are not lifted that differ from the cells' (spec/plan.md §7.8)".into(),
+            ));
+        }
+        // Every child runs once, in the order of its side.
+        for (side, n) in [
+            (true, spec.schedule.root_children()),
+            (false, cell.schedule.root_children()),
+        ] {
+            let mut next = 0;
+            for piece in &host.pieces {
+                match piece {
+                    Piece::Host(r) if side => {
+                        next = if r.start == next { r.end } else { usize::MAX }
+                    }
+                    Piece::Cells(r) if !side => {
+                        next = if r.start == next { r.end } else { usize::MAX }
+                    }
+                    _ => {}
+                }
+            }
+            if next != n {
+                return Err(Error::Config(
+                    "plan.json: lifts: pieces do not run every node of the schedules once, in their order".into(),
+                ));
+            }
+        }
+        check_fixed_parameters(&spec.problem, &start.1)?;
+        spec.check_initial_state(&start.0)?;
+        Ok(Host {
+            spec,
+            start,
+            initial: plan.initial,
+            timeline: plan.timeline,
+            inputs: host.inputs,
+            outputs: host.outputs,
+            pieces: host.pieces,
+        })
+    }
+}
+
+/// The start `plan` of a run of `spec` with `values` as its variables'
+/// defaults ([`LiftedSpec::set`]); `ic` holds the values an `ic` equation
+/// reads that are not the plan's.
+fn start_with<T: Scalar>(
+    spec: &RunSpec<T>,
+    initial: Option<&InitialStates>,
+    timeline: &ForcingTimeline,
+    plan: (Vec<f64>, Vec<f64>),
+    ic: &Map<String, Value>,
+    values: &Map<String, Value>,
+) -> Result<Start<T>, Error> {
+    let problem = &spec.problem;
+    let (mut u, mut p) = plan;
+    if let Some(initial) = initial {
+        let read = values.iter().filter(|(n, _)| initial.ic_reads.contains(*n));
+        let read: Vec<_> = read.map(|(n, v)| (n.clone(), v.clone())).collect();
+        if !read.is_empty() {
+            let mut defaults = ic.clone();
+            defaults.extend(read);
+            u = initial.with_defaults(&defaults)?;
+        }
+    }
+    for (name, value) in values {
+        let bad = |m: String| Error::Config(format!("{name}: {m}"));
+        let x = crate::serve::flatten(value).map_err(bad)?;
+        let slots = if let Some((start, ext)) = problem.extents.get(name) {
+            &mut u[*start..start + ext.iter().product::<usize>()]
+        } else if let Some(i) = problem.param_names.iter().position(|n| n == name) {
+            &mut p[i..i + 1]
+        } else if let Some(range) = increment_range(&problem.param_names, name, x.len()) {
+            if let Some(why) = timeline.fixed(name) {
+                return Err(bad(format!(
+                    "{why} reads its default when the plan is loaded"
+                )));
+            }
+            &mut p[range]
+        } else {
+            return Err(bad(format!(
+                "no state, scalar parameter or array parameter named at the load has this name and {} values",
+                x.len()
+            )));
+        };
+        if slots.len() != x.len() {
+            return Err(bad(format!(
+                "{} values for {} elements",
+                x.len(),
+                slots.len()
+            )));
+        }
+        slots.copy_from_slice(&x);
+    }
+    let u = scalars(&u);
+    check_fixed_parameters(&spec.problem, &p)?;
+    spec.check_initial_state(&u)?;
+    Ok((u, p))
 }
 
 impl<T: Scalar> LiftedSpec<T> {
@@ -452,22 +936,11 @@ impl<T: Scalar> LiftedSpec<T> {
     pub fn new(plan: LiftedPlan<T>, saveat: Option<&[f64]>) -> Result<Self, Error> {
         let cell = plan.cell;
         let spec = RunSpec::with_problem(cell.problem, &cell.run_config, cell.tspan, saveat)?;
-        for (what, present) in [
-            ("step.limits", spec.limits.is_some()),
-            ("output sinks", spec.planned_output.is_some()),
-            ("restart files", spec.restart.is_some()),
-            ("an adjoint", spec.functional.is_some()),
-            (
-                "the xla_step backend",
-                spec.backend == crate::xla_step::StepBackend::XlaStep,
-            ),
-        ] {
-            if present {
-                return Err(Error::Unimplemented(format!(
-                    "{what} in a run of a lifted plan (spec/plan.md §7.8)"
-                )));
-            }
-        }
+        check_spec(&spec)?;
+        let host = match plan.host {
+            Some(host) => Some(Host::new(host, &spec, saveat)?),
+            None => None,
+        };
         let mut cells: Vec<Cell<T>> = Vec::with_capacity(plan.p.len());
         let same = |a: &[f64], b: &[f64]| a.iter().zip(b).all(|(a, b)| a.to_bits() == b.to_bits());
         for ((u, p), ic) in plan.u0.into_iter().zip(plan.p).zip(plan.ic) {
@@ -487,6 +960,7 @@ impl<T: Scalar> LiftedSpec<T> {
             initial: cell.initial,
             timeline: cell.timeline,
             chunk: 1,
+            host,
         };
         for (c, cell) in out.cells.iter().enumerate() {
             let (u, p) = cell.start();
@@ -531,51 +1005,57 @@ impl<T: Scalar> LiftedSpec<T> {
         Ok(())
     }
 
-    fn start(&self, c: usize, values: &Map<String, Value>) -> Result<(Vec<T>, Vec<f64>), Error> {
+    /// Refuses the parameter `name` of the cell when the host supplies it: a
+    /// run would replace any other value.
+    fn check_free(&self, place: &Range<usize>, name: &str) -> Result<(), Error> {
+        let supplied = self.host.iter().filter_map(|h| h.inputs.as_ref());
+        let mut supplied = supplied.flat_map(|f| &f.values);
+        match supplied.any(|(_, at, _)| at.start < place.end && place.start < at.end) {
+            true => Err(Error::Config(format!(
+                "{name}: a component that is not lifted supplies it"
+            ))),
+            false => Ok(()),
+        }
+    }
+
+    fn start(&self, c: usize, values: &Map<String, Value>) -> Result<Start<T>, Error> {
+        let params = &self.spec.problem.param_names;
+        for name in values.keys() {
+            let first = increment_element(name, 0);
+            if let Some(i) = params.iter().position(|n| n == name || *n == first) {
+                self.check_free(&(i..i + 1), name)?;
+            }
+        }
         let cell = &self.cells[c];
-        let problem = &self.spec.problem;
-        let (mut u, mut p) = (*cell.plan).clone();
-        if let Some(initial) = &self.initial {
-            let read = values.iter().filter(|(n, _)| initial.ic_reads.contains(*n));
-            let read: Vec<_> = read.map(|(n, v)| (n.clone(), v.clone())).collect();
-            if !read.is_empty() {
-                let mut defaults = cell.ic.clone();
-                defaults.extend(read);
-                u = initial.with_defaults(&defaults)?;
-            }
+        let plan = (*cell.plan).clone();
+        let initial = self.initial.as_ref();
+        start_with(&self.spec, initial, &self.timeline, plan, &cell.ic, values)
+    }
+
+    /// [`set`](Self::set) for the components that are not lifted.
+    pub fn set_host(&mut self, values: &Map<String, Value>) -> Result<(), Error> {
+        let Some(host) = &mut self.host else {
+            return Err(Error::Config(
+                "the plan has no states of components that are not lifted".into(),
+            ));
+        };
+        if self.cells.iter().any(|c| !c.ic.is_empty()) {
+            return Err(Error::Unimplemented(
+                "other values of the components that are not lifted, where a cell's initial state reads one of them".into(),
+            ));
         }
-        for (name, value) in values {
-            let bad = |m: String| Error::Config(format!("{name}: {m}"));
-            let x = crate::serve::flatten(value).map_err(bad)?;
-            let slots = if let Some((start, ext)) = problem.extents.get(name) {
-                &mut u[*start..start + ext.iter().product::<usize>()]
-            } else if let Some(i) = problem.param_names.iter().position(|n| n == name) {
-                &mut p[i..i + 1]
-            } else if let Some(range) = increment_range(&problem.param_names, name, x.len()) {
-                if let Some(why) = self.timeline.fixed(name) {
-                    return Err(bad(format!(
-                        "{why} reads its default when the plan is loaded"
-                    )));
-                }
-                &mut p[range]
-            } else {
-                return Err(bad(format!(
-                    "no state, scalar parameter or array parameter named at the load has this name and {} values",
-                    x.len()
-                )));
-            };
-            if slots.len() != x.len() {
-                return Err(bad(format!(
-                    "{} values for {} elements",
-                    x.len(),
-                    slots.len()
-                )));
-            }
-            slots.copy_from_slice(&x);
-        }
-        let u = scalars(&u);
-        self.check(&u, &p)?;
-        Ok((u, p))
+        let problem = &host.spec.problem;
+        let plan = (problem.u0.clone(), problem.p.clone());
+        let initial = host.initial.as_ref();
+        host.start = start_with(
+            &host.spec,
+            initial,
+            &host.timeline,
+            plan,
+            &Map::new(),
+            values,
+        )?;
+        Ok(())
     }
 
     /// The parameters `steps` holds for each macro step, for
@@ -663,6 +1143,28 @@ impl<T: Scalar> LiftedSpec<T> {
         crate::serve::states_json(&dofs, outputs)
     }
 
+    /// Every state at every output time of the run, those of the components
+    /// that are not lifted too.
+    pub fn run_json(&self, run: &LiftedRun<f64>) -> Value {
+        let mut out = self.states_json(&run.outputs);
+        if let Some(host) = &self.host {
+            let extents = host.spec.problem.extents.iter();
+            let dofs = extents
+                .map(|(v, (at, ext))| {
+                    let n = ext.iter().product::<usize>();
+                    (v.clone(), (*at..at + n).collect())
+                })
+                .collect();
+            let mut own = crate::serve::states_json(&dofs, &run.host_outputs);
+            if let (Some(all), Some(own)) =
+                (out["states"].as_object_mut(), own["states"].as_object_mut())
+            {
+                all.append(own);
+            }
+        }
+        out
+    }
+
     /// What writes the states [`run_with`](Self::run_with) hands over.
     pub fn cell_states(&self) -> CellStates {
         let extents = self.spec.problem.extents.iter();
@@ -722,6 +1224,7 @@ impl<T: Scalar> LiftedSpec<T> {
                     "no scalar parameter or array parameter named at the load has this name",
                 );
             };
+            self.check_free(&place, name)?;
             if places.contains(&place) {
                 return bad("named twice");
             }
@@ -829,6 +1332,7 @@ impl<T: Scalar> LiftedSpec<T> {
             .collect();
         let mut out = LiftedRun {
             outputs: Vec::new(),
+            host_outputs: Vec::new(),
             accepted: 0,
             rejected: 0,
             rhs_calls: 0,
@@ -841,63 +1345,244 @@ impl<T: Scalar> LiftedSpec<T> {
             save(t0, c, &cell.u)?;
         }
         let wanted = |t: f64| spec.output_times.iter().any(|x| x.to_bits() == t.to_bits());
-        let whole = 0..spec.schedule.root_children();
+        let set = |k: usize,
+                   t: f64,
+                   first: usize,
+                   chunk: &mut [Checkpoint<T>],
+                   fill: &mut F,
+                   rows: &mut [f64]|
+         -> Result<(), Error> {
+            if inputs.width == 0 {
+                return Ok(());
+            }
+            let rows = &mut rows[..inputs.width * chunk.len()];
+            let asked = StepCells {
+                step: k,
+                t,
+                cells: first..first + chunk.len(),
+            };
+            fill(&asked, rows)
+                .map_err(|m| Error::Run(format!("the inputs of the step at t = {t}: {m}")))?;
+            let rows = rows.chunks_exact(inputs.width);
+            for (c, (cell, row)) in (first..).zip(chunk.iter_mut().zip(rows)) {
+                inputs.set(row, &mut cell.p);
+                check_fixed_parameters(&spec.problem, &cell.p).map_err(|e| self.at_cell(c, e))?;
+            }
+            Ok(())
+        };
+        let host = self.host.as_ref();
+        let whole = [Piece::Cells(0..spec.schedule.root_children())];
+        let pieces = host.map_or(&whole[..], |h| &h.pieces);
+        let mut field = host.map(HostState::new);
+        if let Some(field) = &field {
+            out.host_outputs.push((t0, field.now[0].u.clone()));
+        }
         for (k, ends) in spec.bounds.windows(2).enumerate() {
             let (ta, tb) = (ends[0], ends[1]);
-            for (i, chunk) in now.chunks_mut(self.chunk).enumerate() {
-                let first = i * self.chunk;
-                if inputs.width > 0 {
-                    let rows = &mut rows[..inputs.width * chunk.len()];
-                    let asked = StepCells {
-                        step: k,
-                        t: ta,
-                        cells: first..first + chunk.len(),
-                    };
-                    fill(&asked, rows).map_err(|m| {
-                        Error::Run(format!("the inputs of the step at t = {ta}: {m}"))
-                    })?;
-                    let rows = rows.chunks_exact(inputs.width);
-                    for (c, (cell, row)) in (first..).zip(chunk.iter_mut().zip(rows)) {
-                        inputs.set(row, &mut cell.p);
-                        check_fixed_parameters(&spec.problem, &cell.p)
-                            .map_err(|e| self.at_cell(c, e))?;
-                    }
+            let mut seen = vec![HashMap::new(); if host.is_some() { now.len() } else { 0 }];
+            if let Some(field) = &mut field {
+                field.seen = [HashMap::new()];
+                for (i, chunk) in now.chunks_mut(self.chunk).enumerate() {
+                    set(k, ta, i * self.chunk, chunk, &mut fill, &mut rows)?;
                 }
-                // Each cell's own guesses, as in a run of it alone.
-                let initial = (&places[..], &initial[first..first + chunk.len()]);
-                let mut seen = vec![HashMap::new(); chunk.len()];
-                let steps = spec
-                    .macro_step_columns(
-                        k,
-                        chunk,
-                        initial,
-                        (ta, tb, tb - ta),
-                        whole.clone(),
-                        &mut seen,
-                    )
-                    .map_err(|(c, e)| self.at_cell(first + c, e))?;
-                for (c, (cell, step)) in (first..).zip(chunk.iter_mut().zip(steps)) {
-                    if let Some(p) = step.p {
-                        cell.p = p;
+                field.cells_changed |= inputs.width > 0;
+            }
+            for piece in pieces {
+                let children = match (piece, &mut field) {
+                    (Piece::Cells(children), None) => children,
+                    (Piece::Cells(children), Some(field)) => {
+                        field.give_inputs(&mut now, ta)?;
+                        field.cells_changed = true;
+                        children
                     }
-                    let (accepted, rejected) = Tape {
-                        records: step.records,
-                        epochs: Vec::new(),
+                    (Piece::Host(children), Some(field)) => {
+                        field.take_outputs(self, &now, ta)?;
+                        field.host_changed = true;
+                        let step = field.advance(k, (ta, tb), children.clone())?;
+                        self.count(&step, &mut out);
+                        if let Some(p) = step.p {
+                            field.now[0].p = p;
+                        }
+                        continue;
                     }
-                    .step_counts();
-                    out.accepted += accepted;
-                    out.rejected += rejected;
-                    out.rhs_calls += step.rhs_calls;
-                    for (t, u) in &step.stop_states {
-                        save(*t, c, u)?;
+                    (Piece::ToCells(feed), Some(field)) => {
+                        field.take_outputs(self, &now, ta)?;
+                        let values = field.values(feed, ta)?;
+                        let cells = now.len();
+                        for (c, cell) in now.iter_mut().enumerate() {
+                            feed.scatter(&values, c, cells, &mut cell.u);
+                        }
+                        field.cells_changed = true;
+                        continue;
                     }
-                    if wanted(tb) {
-                        save(tb, c, &cell.u)?;
+                    (Piece::ToHost(feed), Some(field)) => {
+                        field.give_inputs(&mut now, ta)?;
+                        let to = &mut field.now[0].u;
+                        self.gather(feed, &now, ta, to)?;
+                        field.host_changed = true;
+                        continue;
+                    }
+                    (_, None) => unreachable!("a run without a host has one piece"),
+                };
+                for (i, chunk) in now.chunks_mut(self.chunk).enumerate() {
+                    let first = i * self.chunk;
+                    // Each cell's own guesses, as in a run of it alone.
+                    let initial = (&places[..], &initial[first..first + chunk.len()]);
+                    let mut fresh;
+                    let seen = if host.is_some() {
+                        &mut seen[first..first + chunk.len()]
+                    } else {
+                        set(k, ta, first, chunk, &mut fill, &mut rows)?;
+                        fresh = vec![HashMap::new(); chunk.len()];
+                        &mut fresh[..]
+                    };
+                    let steps = spec
+                        .macro_step_columns(
+                            k,
+                            chunk,
+                            initial,
+                            (ta, tb, tb - ta),
+                            children.clone(),
+                            seen,
+                        )
+                        .map_err(|(c, e)| self.at_cell(first + c, e))?;
+                    for (c, (cell, step)) in (first..).zip(chunk.iter_mut().zip(steps)) {
+                        self.count(&step, &mut out);
+                        if let Some(p) = step.p {
+                            cell.p = p;
+                        }
+                        for (t, u) in &step.stop_states {
+                            save(*t, c, u)?;
+                        }
+                        if host.is_none() && wanted(tb) {
+                            save(tb, c, &cell.u)?;
+                        }
                     }
                 }
             }
+            if let Some(field) = field.as_ref().filter(|_| wanted(tb)) {
+                for (c, cell) in now.iter().enumerate() {
+                    save(tb, c, &cell.u)?;
+                }
+                out.host_outputs.push((tb, field.now[0].u.clone()));
+            }
         }
         Ok(out)
+    }
+
+    fn count(&self, step: &crate::schedule::MacroOut<T>, out: &mut LiftedRun<T>) {
+        let (accepted, rejected) = crate::tape::step_counts(&step.records);
+        out.accepted += accepted;
+        out.rejected += rejected;
+        out.rhs_calls += step.rhs_calls;
+    }
+
+    /// Evaluates `feed` in every cell and writes the values into the host's
+    /// `to`.
+    fn gather<X: Scalar>(
+        &self,
+        feed: &Feed,
+        now: &[Checkpoint<T>],
+        t: f64,
+        to: &mut [X],
+    ) -> Result<(), Error> {
+        for (c, cell) in now.iter().enumerate() {
+            let _scope = self.spec.param_scope(&cell.p);
+            let own = feed.eval(&numbers(&cell.u), &cell.p, t);
+            feed.gather(&own.map_err(|e| self.at_cell(c, e))?, c, now.len(), to);
+        }
+        Ok(())
+    }
+}
+
+/// The state of the components that are not lifted during a run.
+struct HostState<'a, T: Scalar> {
+    host: &'a Host<T>,
+    now: [Checkpoint<T>; 1],
+    unknowns: Vec<u32>,
+    guesses: [Vec<T>; 1],
+    seen: [HashMap<String, usize>; 1],
+    /// Whether the cells, or the host, have changed since the other side
+    /// took their values.
+    cells_changed: bool,
+    host_changed: bool,
+}
+
+fn numbers<T: Scalar>(u: &[T]) -> Vec<f64> {
+    u.iter().map(|x| x.to_f64()).collect()
+}
+
+impl<'a, T: Scalar> HostState<'a, T> {
+    fn new(host: &'a Host<T>) -> Self {
+        let (u, p) = host.start.clone();
+        let (unknowns, places) = host.spec.schedule.unknowns(host.spec.problem.n);
+        HostState {
+            host,
+            guesses: [unknowns.iter().map(|&j| u[j]).collect()],
+            unknowns: places,
+            now: [Checkpoint {
+                macro_index: 0,
+                t: host.spec.tspan.0,
+                u,
+                leaves: host.spec.schedule.initial_persist(),
+                p,
+                every: HashMap::new(),
+            }],
+            seen: [HashMap::new()],
+            cells_changed: true,
+            host_changed: true,
+        }
+    }
+
+    fn values(&self, feed: &Feed, t: f64) -> Result<Vec<Vec<f64>>, Error> {
+        let now = &self.now[0];
+        let _scope = self.host.spec.param_scope(&now.p);
+        feed.eval(&numbers(&now.u), &now.p, t)
+    }
+
+    /// Gives every cell the values it reads of the host.
+    fn give_inputs(&mut self, cells: &mut [Checkpoint<T>], t: f64) -> Result<(), Error> {
+        if let Some(feed) = self.host.inputs.as_ref().filter(|_| self.host_changed) {
+            let values = self.values(feed, t)?;
+            let n = cells.len();
+            for (c, cell) in cells.iter_mut().enumerate() {
+                feed.scatter(&values, c, n, &mut cell.p);
+            }
+        }
+        self.host_changed = false;
+        Ok(())
+    }
+
+    /// Takes the values the host reads of the cells.
+    fn take_outputs(
+        &mut self,
+        run: &LiftedSpec<T>,
+        cells: &[Checkpoint<T>],
+        t: f64,
+    ) -> Result<(), Error> {
+        if let Some(feed) = self.host.outputs.as_ref().filter(|_| self.cells_changed) {
+            run.gather(feed, cells, t, &mut self.now[0].p)?;
+        }
+        self.cells_changed = false;
+        Ok(())
+    }
+
+    fn advance(
+        &mut self,
+        k: usize,
+        (ta, tb): (f64, f64),
+        children: Range<usize>,
+    ) -> Result<crate::schedule::MacroOut<T>, Error> {
+        let step = self.host.spec.macro_step_columns(
+            k,
+            &mut self.now,
+            (&self.unknowns, &self.guesses),
+            (ta, tb, tb - ta),
+            children,
+            &mut self.seen,
+        );
+        let mut step = step.map_err(|(_, e)| e)?;
+        Ok(step.pop().expect("the step of the one column"))
     }
 }
 

@@ -558,7 +558,9 @@ struct Sequence {
     /// The first child after the leading children of an `after` (of the
     /// enclosing subcycle, or `step.after` for the root): no span holds
     /// children on both sides of it.
-    boundary: Option<usize>,
+    /// The same holds of a cut of the root, where the other side of a
+    /// recorded lift runs (§7.8).
+    boundaries: BTreeSet<usize>,
 }
 
 /// The position of the child after the one `after` names among `children`.
@@ -610,7 +612,7 @@ fn sequences(
                 limits,
                 group_writes: group.map(|(writes, _)| writes.clone()),
                 group_sets: group.map_or_else(Vec::new, |(_, sets)| sets.to_vec()),
-                boundary: after_boundary(after, children),
+                boundaries: after_boundary(after, children).into_iter().collect(),
             });
         }
         for key in ["sequence", "strang"] {
@@ -653,10 +655,14 @@ pub fn apply(
     schedule: &Value,
     step: &Value,
     tspan: (f64, f64),
+    cuts: &[usize],
     writes_of: &dyn Fn(&str) -> Option<Vec<String>>,
     docs: &mut [Doc<'_>],
 ) -> Result<Option<Outcome>, String> {
-    let seqs = sequences(info, schedule, step.get("after"), writes_of);
+    let mut seqs = sequences(info, schedule, step.get("after"), writes_of);
+    if let Some(root) = seqs.first_mut().filter(|_| !cuts.is_empty()) {
+        root.boundaries.extend(cuts);
+    }
     if seqs.is_empty() {
         return Ok(None);
     }
@@ -726,7 +732,7 @@ pub fn apply(
             }
             let mut open: Option<Span> = None;
             for (k, docs_at) in at.iter().enumerate() {
-                if s.boundary == Some(k) {
+                if s.boundaries.contains(&k) {
                     if let Some(sp) = open.take() {
                         spans.push(sp);
                     }

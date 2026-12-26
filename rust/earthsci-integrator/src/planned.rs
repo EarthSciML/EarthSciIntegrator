@@ -129,6 +129,9 @@ fn native_options(
 #[derive(Clone, Copy)]
 enum PlanFiles<'a> {
     Dir(&'a Path, &'a ArraySlots),
+    /// The plan of the components that are not lifted, in the directory of
+    /// the plan with the lift (spec/plan.md §7.8).
+    Host(&'a Path, &'a ArraySlots),
     Memory(&'a BTreeMap<String, Vec<u8>>, &'a ArraySlots),
 }
 
@@ -252,21 +255,40 @@ impl<'a> PlanFiles<'a> {
     fn with_slots(self, slots: &'a ArraySlots) -> Self {
         match self {
             Self::Dir(dir, _) => Self::Dir(dir, slots),
+            Self::Host(dir, _) => Self::Host(dir, slots),
             Self::Memory(files, _) => Self::Memory(files, slots),
         }
     }
 
     fn slots(self) -> &'a ArraySlots {
         match self {
-            Self::Dir(_, slots) | Self::Memory(_, slots) => slots,
+            Self::Dir(_, slots) | Self::Host(_, slots) | Self::Memory(_, slots) => slots,
+        }
+    }
+
+    /// The file on disk of the plan file at `rel`; `None` in memory.
+    fn file(&self, rel: &str) -> Option<std::path::PathBuf> {
+        match self {
+            PlanFiles::Dir(d, _) => Some(d.join(rel)),
+            PlanFiles::Host(d, _) => {
+                Some(d.join(earthsci_integrator_planner::lift::host_path(rel)))
+            }
+            PlanFiles::Memory(..) => None,
         }
     }
 
     /// The text of the plan file at `rel`.
     fn read(&self, rel: &str) -> Result<String, String> {
         match self {
-            PlanFiles::Dir(d, _) => std::fs::read_to_string(d.join(rel))
-                .map_err(|e| format!("{}: {e}", d.join(rel).display())),
+            PlanFiles::Host(d, _) if rel == "plan.json" => {
+                let text = PlanFiles::Dir(d, &NO_ARRAY_SLOTS).read(rel)?;
+                let plan: Value = serde_json::from_str(&text).map_err(|e| format!("{rel}: {e}"))?;
+                Ok(plan["lifts"][0]["host"].to_string())
+            }
+            PlanFiles::Dir(..) | PlanFiles::Host(..) => {
+                let file = self.file(rel).expect("a plan on disk");
+                std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))
+            }
             PlanFiles::Memory(m, _) => {
                 let b = m
                     .get(rel)
@@ -280,11 +302,11 @@ impl<'a> PlanFiles<'a> {
     /// against: that of its file. A plan held in memory has none.
     fn base_path(&self, rel: &str) -> Option<std::path::PathBuf> {
         match self {
-            PlanFiles::Dir(d, _) => Some(match d.join(rel).parent() {
+            PlanFiles::Memory(..) => None,
+            _ => Some(match self.file(rel)?.parent() {
                 Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
                 _ => std::path::PathBuf::from("."),
             }),
-            PlanFiles::Memory(..) => None,
         }
     }
 }
@@ -5509,6 +5531,9 @@ pub struct LoadedPlan<T: Scalar> {
     /// [`InitialStates::with_defaults`]; a shifted product on first use)
     /// add to it.
     pub passes: PassTally,
+    /// The documents of values the other side of a lift takes, by path
+    /// (spec/plan.md §7.8).
+    pub(crate) crossings: BTreeMap<String, Arc<dyn crate::algebraic::FrozenEval>>,
 }
 
 /// A loaded plan's initial state with other `default`s of its variables
@@ -5992,13 +6017,76 @@ impl<'a> LiftedFiles<'a> {
     }
 
     /// The one cell a lifted plan describes (spec/plan.md §7.8), its array
-    /// parameters `arrays` held in the parameter vector.
+    /// parameters `arrays` held in the parameter vector, with its documents
+    /// `crossings`.
     pub(crate) fn cell<T: Scalar>(
         self,
         data: &DataOptions,
         arrays: &[String],
+        crossings: &[String],
     ) -> Result<LoadedPlan<T>, Error> {
-        load_plan_from(self.files(), data, Some(arrays))
+        let part = Part {
+            lifts: true,
+            arrays,
+            crossings,
+        };
+        load_plan_from(self.files(), data, Some(part))
+    }
+
+    /// The plan of the components that are not lifted, as [`cell`](Self::cell).
+    pub(crate) fn host<T: Scalar>(
+        self,
+        data: &DataOptions,
+        arrays: &[String],
+        crossings: &[String],
+    ) -> Result<LoadedPlan<T>, Error> {
+        let part = Some(Part {
+            lifts: false,
+            arrays,
+            crossings,
+        });
+        let all = match self {
+            Self::Dir(dir) => {
+                return load_plan_from(PlanFiles::Host(dir, &NO_ARRAY_SLOTS), data, part)
+            }
+            Self::Memory(all) => all,
+        };
+        let prefix = earthsci_integrator_planner::lift::HOST_DOCUMENTS;
+        let own = all.iter().filter_map(|(path, bytes)| {
+            Some((
+                format!("derived/{}", path.strip_prefix(prefix)?),
+                bytes.clone(),
+            ))
+        });
+        let mut files: BTreeMap<String, Vec<u8>> = own.collect();
+        let plan = self.plan()?["lifts"][0]["host"].to_string();
+        files.insert("plan.json".into(), plan.into_bytes());
+        load_plan_from(PlanFiles::Memory(&files, &NO_ARRAY_SLOTS), data, part)
+    }
+
+    /// The extents of the frozen states a document declares, by name.
+    pub(crate) fn frozen_extents(self, rel: &str) -> Result<BTreeMap<String, Vec<usize>>, Error> {
+        let bad = |m: String| Error::Config(format!("{rel}: {m}"));
+        let text = self.files().read(rel).map_err(Error::Config)?;
+        let doc: Value = serde_json::from_str(&text).map_err(|e| bad(e.to_string()))?;
+        let component = earthsci_integrator_planner::derived::FROZEN_COMPONENT;
+        let variables = doc["models"][component]["variables"].as_object();
+        variables
+            .into_iter()
+            .flatten()
+            .map(|(name, v)| {
+                let sets = v["shape"].as_array().into_iter().flatten();
+                let extent = |s: &Value| {
+                    let size = &doc["index_sets"][s.as_str().unwrap_or_default()]["size"];
+                    let size = size.as_u64().map(|n| n as usize);
+                    size.ok_or_else(|| bad(format!("{name}: the index set {s} has no size")))
+                };
+                Ok((
+                    format!("{component}.{name}"),
+                    sets.map(extent).collect::<Result<_, _>>()?,
+                ))
+            })
+            .collect()
     }
 
     /// The values of a document's states' right-hand sides at the time `t`,
@@ -6090,12 +6178,22 @@ fn check_plan_entries(entries: &serde_json::Map<String, Value>) -> Result<(), Er
     }
 }
 
-/// Loads a plan; with `cell`, the one cell of a lifted plan, holding the
-/// array parameters named in the parameter vector.
+/// One side of a lifted plan (spec/plan.md §7.8).
+#[derive(Clone, Copy)]
+struct Part<'a> {
+    /// Whether its plan is the one that holds the entry `lifts`.
+    lifts: bool,
+    /// The array parameters to hold in the parameter vector.
+    arrays: &'a [String],
+    /// The documents of values the other side takes.
+    crossings: &'a [String],
+}
+
+/// Loads a plan, or with `part` one side of a lifted plan.
 fn load_plan_from<T: Scalar>(
     src: PlanFiles<'_>,
     data: &DataOptions,
-    cell: Option<&[String]>,
+    part: Option<Part<'_>>,
 ) -> Result<LoadedPlan<T>, Error> {
     if std::any::TypeId::of::<T>() != std::any::TypeId::of::<f64>() {
         return Err(Error::Unimplemented(format!(
@@ -6104,7 +6202,7 @@ fn load_plan_from<T: Scalar>(
             crate::F64_ONLY
         )));
     }
-    load_plan_impl(src, data, cell, check_plan_precision)
+    load_plan_impl(src, data, part, check_plan_precision)
 }
 
 #[cfg(feature = "field-work-test")]
@@ -6119,7 +6217,7 @@ pub fn load_field_work_plan<T: Scalar>(
 fn load_plan_impl<T: Scalar>(
     src: PlanFiles<'_>,
     data: &DataOptions,
-    cell: Option<&[String]>,
+    part: Option<Part<'_>>,
     check_precision: fn(&Value) -> Result<(), Error>,
 ) -> Result<LoadedPlan<T>, Error> {
     let cfg = |m: String| Error::Config(m);
@@ -6132,12 +6230,17 @@ fn load_plan_impl<T: Scalar>(
     if version == Some(crate::SPEC_VERSION) && entries.contains_key("lifts") {
         return Err(cfg("plan.json: lifts requires esm_integrator 0.2.0".into()));
     }
-    if cell.is_none() && (version == Some(LIFTS_VERSION) || plan.get("lifts").is_some()) {
+    let lifts = part.is_some_and(|p| p.lifts);
+    if !lifts && (version == Some(LIFTS_VERSION) || plan.get("lifts").is_some()) {
         return Err(cfg(
             "plan.json: the plan describes one cell of a lifted component (its entry lifts, spec/plan.md §7.8): load it with earthsci_integrator::lifted".into(),
         ));
     }
-    let expected = cell.map_or(crate::SPEC_VERSION, |_| LIFTS_VERSION);
+    let expected = if lifts {
+        LIFTS_VERSION
+    } else {
+        crate::SPEC_VERSION
+    };
     if version != Some(expected) {
         return Err(cfg(format!(
             "plan.json: esm_integrator {} is not {expected}",
@@ -6176,7 +6279,8 @@ fn load_plan_impl<T: Scalar>(
     let mut fields = GradientFields::new(data, output.as_ref());
     // A cell's array inputs are held the same way: each cell has its own
     // parameter vector (spec/plan.md §7.8).
-    fields.patterns.extend(cell.into_iter().flatten().cloned());
+    let arrays = part.map_or(&[][..], |p| p.arrays);
+    fields.patterns.extend(arrays.iter().cloned());
     // The increment parameters are slots: the schedule sets them (D218). So
     // are the gridded fields: the parameter vector holds them.
     let host_slots = src.slots();
@@ -6791,7 +6895,7 @@ fn load_plan_impl<T: Scalar>(
     let timeline = if forcing.is_empty() {
         Arc::new(ForcingTimeline::empty(tspan.0).with_call_sizes(data.call_sizes.clone()))
     } else {
-        let PlanFiles::Dir(dir, _) = src else {
+        let Some(first) = src.file(&m.path) else {
             return Err(cfg(
                 "the plan has forcing, and a plan held in memory cannot read data: load it from its directory".into(),
             ));
@@ -6859,7 +6963,7 @@ fn load_plan_impl<T: Scalar>(
             // permuted into canonical order. Its initial conditions include
             // the solved-unknown guesses the planner promoted (D167).
             let prob = md
-                .derived_problem(&dir.join(&m.path), &forcing, tspan, data, &files.builds)
+                .derived_problem(&first, &forcing, tspan, data, &files.builds)
                 .map_err(|e| cfg(format!("the data: {e}")))?;
             m.u0 = initial_state(&prob, &m.dofs)
                 .map_err(|e| cfg(format!("the initial state with data: {e}")))?;
@@ -6951,7 +7055,9 @@ fn load_plan_impl<T: Scalar>(
     // D218: the initial state with other defaults, from the first
     // operator's right-hand-side document.
     let (path, text) = match src {
-        PlanFiles::Dir(dir, _) => (dir.join(&m.path), None),
+        PlanFiles::Dir(..) | PlanFiles::Host(..) => {
+            (src.file(&m.path).expect("a plan on disk"), None)
+        }
         PlanFiles::Memory(files, _) => (
             std::path::PathBuf::from(&m.path),
             files.get(&m.path).map(|b| Arc::from(b.as_slice())),
@@ -7766,6 +7872,28 @@ fn load_plan_impl<T: Scalar>(
             limits.insert(o.clone(), Arc::new(f));
         }
     }
+    // §7.8: the documents of values the other side of a lift takes, each a
+    // document of observeds as a map document is.
+    let mut crossings: BTreeMap<String, Arc<dyn crate::algebraic::FrozenEval>> = BTreeMap::new();
+    for path in part.map_or(&[][..], |p| p.crossings) {
+        let f = PlannedFrozen::load(
+            &files,
+            tspan,
+            path,
+            &Value::Null,
+            &m.dofs,
+            &m.params,
+            &forcing,
+            &timeline,
+            &[],
+            path,
+            None,
+            None,
+            &[],
+            None,
+        )?;
+        crossings.insert(path.clone(), Arc::new(f));
+    }
     if let Some(output) = &output {
         crate::output::validate(output, tspan, &m.shapes, &m.sizes)?;
     }
@@ -7916,6 +8044,7 @@ fn load_plan_impl<T: Scalar>(
         timeline,
         initial,
         passes: files.builds.tally(),
+        crossings,
     })
 }
 
@@ -8369,13 +8498,19 @@ impl PlannedFrozen {
                 Some(jac)
             }
         };
-        let names: Vec<String> = entry["frozen"]
+        let mut names: Vec<String> = entry["frozen"]
             .as_array()
             .into_iter()
             .flatten()
             .filter_map(Value::as_str)
             .map(str::to_string)
             .collect();
+        // A document that belongs to no operator has no entry to name them.
+        if entry.is_null() {
+            names = (1..=fdofs.len())
+                .map(earthsci_integrator_planner::algebraic::frozen_state)
+                .collect();
+        }
         if names.len() != fdofs.len() {
             return Err(refuse(
                 name,

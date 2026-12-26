@@ -345,14 +345,6 @@ fn constructs_without_a_recorded_form_are_refused() {
         json!({"ref": "./column.esm", "model": "Column", "lift_over": ["y", "x"]});
     check("two-lifts", &two, &recorded, "/model", "different axes");
 
-    let mut states = with_surface(lifted.clone());
-    states["models"]["Surface"]["variables"]["snow"] = json!({"type": "unknown", "default": 1.0});
-    states["models"]["Surface"]["equations"]
-        .as_array_mut()
-        .unwrap()
-        .push(json!({"lhs": d("snow"), "rhs": -1.0}));
-    check("host-state", &states, &recorded, "/model", "Surface.snow");
-
     let mut time = with_surface(lifted.clone());
     time["models"]["Surface"]["equations"][0]["rhs"] = op("*", json!(["t", "albedo"]));
     check("time", &time, &recorded, "/model", "reads t");

@@ -8391,7 +8391,7 @@ impl<T: Scalar> RunSpec<T> {
 
     /// The scope of a macro step's parameters: the documents' forcing sets at
     /// `p` are built once per step (D260).
-    fn param_scope<'p>(&self, p: &'p [f64]) -> crate::planned::ParamScope<'p> {
+    pub(crate) fn param_scope<'p>(&self, p: &'p [f64]) -> crate::planned::ParamScope<'p> {
         let arrays = has_array_parameters(&self.problem.param_names);
         crate::planned::ParamScope::enter_with_binding_buffers(p, arrays)
     }

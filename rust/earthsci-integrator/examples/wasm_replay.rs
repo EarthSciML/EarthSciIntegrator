@@ -232,7 +232,7 @@ pub extern "C" fn esi_run() -> i32 {
         let steps = STATE.with(|s| s.borrow_mut().steps.take());
         let result = spec
             .forward_steps(&steps)
-            .map(|out| spec.states_json(&out.outputs).to_string().into_bytes())
+            .map(|out| spec.run_json(&out).to_string().into_bytes())
             .map_err(|e| e.to_string());
         STATE.with(|s| s.borrow_mut().lifted = Some(spec));
         return answer(result);
