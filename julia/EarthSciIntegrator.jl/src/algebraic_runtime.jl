@@ -74,10 +74,10 @@ mutable struct InfoMemo
     relax::IdDict{Any, Dict{Any, RelaxSlotTable}}
     # By a method's scale: the elements of the frozen observeds that the
     # bounds and that scale read (`box_reads`).
-    box::IdDict{Any, Vector{Vector{Int}}}
+    box::IdDict{Any, Any}
     const lock::ReentrantLock
 end
-InfoMemo() = InfoMemo(nothing, nothing, IdDict{Any, Dict{Any, RelaxSlotTable}}(), IdDict{Any, Vector{Vector{Int}}}(), ReentrantLock())
+InfoMemo() = InfoMemo(nothing, nothing, IdDict{Any, Dict{Any, RelaxSlotTable}}(), IdDict{Any, Any}(), ReentrantLock())
 
 """Each DOF's element within its unknown variable, 0-based column-major."""
 function element_offsets(info::AlgebraicInfo)
@@ -259,17 +259,32 @@ struct ObservedElements <: AbstractVector{Float64}
     values::Vector{Float64}
 end
 Base.size(o::ObservedElements) = (o.n,)
-function Base.getindex(o::ObservedElements, e::Int)
+Base.copy(o::ObservedElements) = ObservedElements(o.n, o.at, copy(o.values))
+function _taken_position(o::ObservedElements, e::Int)
     k = searchsortedfirst(o.at, e)
-    k <= length(o.at) && o.at[k] == e || error("element $e of a frozen observed was not taken for the solve's box")
-    return o.values[k]
+    k <= length(o.at) && o.at[k] == e || error("element $e of a frozen observed was not taken for the solve")
+    return k
 end
+Base.getindex(o::ObservedElements, e::Int) = o.values[_taken_position(o, e)]
+Base.setindex!(o::ObservedElements, v, e::Int) = (o.values[_taken_position(o, e)] = v)
+
+"""
+The elements of each frozen observed that a group's solves take (`at`,
+ascending), with their frozen DOFs and the observed's number of elements.
+"""
+struct TakenElements
+    at::Vector{Vector{Int}}
+    dofs::Vector{Vector{Int}}
+    sizes::Vector{Int}
+end
+TakenElements(F::FrozenDocs, at) = TakenElements(at, Vector{Int}[ds[e] for (ds, e) in zip(F.fdofs, at)], length.(F.fdofs))
+taken_observeds(k::TakenElements, vals) = ObservedElements[ObservedElements(n, e, v) for (n, e, v) in zip(k.sizes, k.at, vals)]
 
 """
 Per frozen observed of `info`, the elements its bounds and the scale of `m`
-read (ascending), found once per group and scale: all that a `newton` or `ptc`
-solve without `rel_change` reads of its frozen observeds, so a group's solve
-takes these and not the observeds over the domain.
+read ([`TakenElements`](@ref)), found once per group and scale: all that a
+`newton` or `ptc` solve without `rel_change` reads of its frozen observeds, so
+a group's solve takes these and not the observeds over the domain.
 """
 function box_reads(info::AlgebraicInfo, m)
     F, memo = info.frozen::FrozenDocs, info.memo::InfoMemo
@@ -290,7 +305,7 @@ function box_reads(info::AlgebraicInfo, m)
                 v === nothing || v isa Real || read!(String(v), eo[i] + 1)
             end
             foreach(e -> unique!(sort!(e)), out)
-            out
+            TakenElements(F, out)
         end
     end
 end
@@ -614,7 +629,7 @@ struct SolveOutcome
     # A relax method's `last_pass` observeds (D221), in its targets' order:
     # each observed's elements at the iterate each block's last pass started
     # from; empty without `last_pass`.
-    last_pass::Vector{Vector{Float64}}
+    last_pass::Vector{AbstractVector{Float64}}
 end
 SolveOutcome(z, ok, it, rec, lower, upper, degenerate) =
     SolveOutcome(z, ok, it, rec, lower, upper, degenerate, Vector{Float64}[])
@@ -697,14 +712,23 @@ end
 A solve invocation's last whole-domain evaluation of `G` or of the frozen
 observeds (spec/methods.md §15.10, D245): the unknowns `z` it was made at
 and what it gave (`g`, `vals`, `nothing` where it gave none). When recovery
-changes a parameter, the invocation discards the previous evaluation.
+changes a parameter, the invocation discards the previous evaluation. `take`
+is the elements of the frozen observeds an evaluation takes
+([`TakenElements`](@ref)), `nothing` for all of them.
 """
 mutable struct SolveEvals
     z::Any
     g::Any
     vals::Any
+    take::Union{Nothing, TakenElements}
 end
-SolveEvals() = SolveEvals(nothing, nothing, nothing)
+SolveEvals(take = nothing) = SolveEvals(nothing, nothing, nothing, take)
+
+"""Evaluations from here on take the frozen observeds whole: an attempt by another method may read any element."""
+function evals_whole!(E::SolveEvals)
+    E.take === nothing || (E.take = E.vals = nothing)
+    return E
+end
 
 # Equal element for element: a zero only to a zero of the same sign, any NaN
 # to any NaN.
@@ -749,19 +773,27 @@ function eval_residual!(E::SolveEvals, ops, dofs, u, z, p, t)
     return g
 end
 
+"""The frozen observeds at `z`, at the elements `take`, and `G` when `residual` and the same evaluation gives it (D245), else `nothing`."""
+function _eval_taken(ops, F, dofs, u, z, p, t, take::Union{Nothing, TakenElements}, residual::Bool)
+    fdofs = take === nothing ? F.fdofs : take.dofs
+    vals, g = with_z(u, dofs, z) do x
+        residual && _one_document(ops, F, p) ? frozen_values_with_residual(F, x, p, t, dofs; fdofs) :
+            (frozen_values(F, x, p, t; dofs = fdofs), nothing)
+    end
+    return take === nothing ? vals : taken_observeds(take, vals), g
+end
+
 """The frozen observeds at `z`, from the invocation's last evaluation when it was at `z` and `p`, keeping `G` when the frozen residual document gives it (D245)."""
 function eval_frozen!(E::SolveEvals, ops, F, dofs, u, z, p, t; observeds_only = false)
-    _evals_have_frozen(E, z) && return deepcopy(E.vals)
-    vals, g = with_z(u, dofs, z) do x
-        !observeds_only && _one_document(ops, F, p) ? frozen_values_with_residual(F, x, p, t, dofs) : (frozen_values(F, x, p, t), nothing)
-    end
-    _evals_keep!(E, z, g, deepcopy(vals))
+    _evals_have_frozen(E, z) && return map(copy, E.vals)
+    vals, g = _eval_taken(ops, F, dofs, u, z, p, t, E.take, !observeds_only)
+    _evals_keep!(E, z, g, map(copy, vals))
     return vals
 end
 
 """
 The frozen observeds at `z` by name, for a solve's bounds and scale. A method
-that reads its frozen observeds again takes them whole ([`eval_frozen!`](@ref));
+that reads its frozen observeds again takes them with [`eval_frozen!`](@ref);
 the others take the elements of [`box_reads`](@ref), and `G` is kept when the
 same evaluation gives it (D245).
 """
@@ -770,14 +802,9 @@ function box_observeds(E::SolveEvals, ops, info::AlgebraicInfo, m::SolveMethod, 
     F === nothing && return Dict{String, Vector{Float64}}()
     F isa FrozenDocs && m.kind in (:newton, :ptc) && m.relchange == 0 && !_evals_have_frozen(E, z) ||
         return Dict(zip(F.names, eval_frozen!(E, ops, F, dofs, u, z, p, t)))
-    at = box_reads(info, m)
-    fdofs = Vector{Int}[ds[e] for (ds, e) in zip(F.fdofs, at)]
-    vals, g = with_z(u, dofs, z) do x
-        _one_document(ops, F, p) ? frozen_values_with_residual(F, x, p, t, dofs; fdofs) :
-            (frozen_values(F, x, p, t; dofs = fdofs), nothing)
-    end
+    vals, g = _eval_taken(ops, F, dofs, u, z, p, t, box_reads(info, m), true)
     g === nothing || _evals_keep!(E, z, g, nothing)
-    return Dict(o => ObservedElements(length(ds), e, v) for (o, ds, e, v) in zip(F.names, F.fdofs, at, vals))
+    return Dict(zip(F.names, vals))
 end
 
 """The frozen observeds and `G` at `z`: one evaluation of the frozen residual document when it gives the residual, else one of each document (D245)."""
@@ -1856,7 +1883,7 @@ function relax_attempt(ops, info::AlgebraicInfo, F, u, z0, p, t, m::SolveMethod,
             if act === nothing
                 svals = eval_frozen!(evals, ops, F, dofs, u, z, p, t; observeds_only = true)
             else
-                svals === nothing && (svals = deepcopy(vals))
+                svals === nothing && (svals = map(copy, vals))
                 let svals = svals
                     with_z(u, dofs, z; scratch = xz) do x
                         relax_frozen!(svals, cells, x, p, t, act)
@@ -2031,7 +2058,8 @@ function _run_solve(ops, info::AlgebraicInfo, u, p, t, m::SolveMethod, warm, ini
     # D245: the invocation's whole-domain evaluations; the one at the warm
     # start serves an attempt's first iterate when projecting it onto the box
     # changes nothing.
-    evals = SolveEvals()
+    # A relax node in a group takes its own elements of the frozen observeds.
+    evals = SolveEvals(cells === nothing ? nothing : cells.take[])
     function box(pv)
         F = info.frozen
         F === nothing || _profile_frozen_eval(evals, warm, :start_evaluations)
@@ -2052,7 +2080,7 @@ function _run_solve(ops, info::AlgebraicInfo, u, p, t, m::SolveMethod, warm, ini
     end
     l, h, d = box(p)
     actions = String[]
-    last = Vector{Float64}[]
+    last = AbstractVector{Float64}[]
     z, ok, it = solve_attempt(ops, info, u, warm, p, t, m, l, h, 1.0, d; cells = cells, last = last, evals = evals)
     # The parameters of the recovery's attempts: `p` until a `scale_param`
     # action changes one, in a vector of its own.
@@ -2096,6 +2124,7 @@ function _run_solve(ops, info::AlgebraicInfo, u, p, t, m::SolveMethod, warm, ini
         elseif a isa AbstractDict && haskey(a, "method")
             # An attempt with another method from the warm start (D125).
             push!(actions, "method")
+            evals_whole!(evals)
             z, ok, it = solve_attempt(ops, info, u, warm, pp, t, recover_method(m, a["method"]), l, h, 1.0, d; cells = cells, last = last, evals = evals)
         end
     end
@@ -2210,6 +2239,7 @@ function build_solve(spec::AbstractDict, prob::ToyProblem, id::String)
             push!(last_pass, (n, pairs))
         end
     end
+    cells === nothing || info.keep === nothing || (cells.take[] = relax_reads(cells, info, method, last_pass))
     return SolveNode(id, name, AbstractOperator[op], info, method, ws, cells, last_pass)
 end
 
@@ -2706,8 +2736,10 @@ at a list of cells moves only those cells' elements: `rreads` and `freads`
 ([`CellReads`](@ref)) list the state slots read at each cell by the residual
 (or combined) program and the observeds-only program, respectively. `rat`
 holds the unknowns on each cell (positions) and `fcat` the frozen observeds'
-elements as `(observed, element, DOF)`. Workspaces are kept in the pools
-`rws` and `fws`, taken and returned under `lock`.
+elements as `(observed, element, DOF)`. `take` holds the elements of the
+frozen observeds a node in a group takes ([`relax_reads`](@ref)), `nothing`
+for all of them. Workspaces are kept in the pools `rws` and `fws`, taken and
+returned under `lock`.
 """
 struct RelaxCells{O}
     op::O
@@ -2725,6 +2757,29 @@ struct RelaxCells{O}
     freads::CellReads
     rat::Vector{Vector{Int}}
     fcat::Vector{Vector{NTuple{3, Int}}}
+    take::Base.RefValue{Union{Nothing, TakenElements}}
+end
+
+"""
+The elements of the frozen observeds that the solves of a `relax` node in a
+group read or write: those at the node's cells, those its bounds, its scale
+and the parts of its method name, and those its `last_pass` targets take.
+"""
+function relax_reads(rc::RelaxCells, info::AlgebraicInfo, m::SolveMethod, last_pass)
+    F = rc.F
+    at = map(copy, box_reads(info, m).at)
+    for els in rc.fcat, (k, e, _) in els
+        push!(at[k], e)
+    end
+    for part in ("capacity", "measure", "snap", "stop"), slot in _relax_slots(info, F, m.relax[part])
+        slot === nothing || push!(at[slot[1]], slot[2])
+    end
+    for ((_, o), (_, pairs)) in zip(m.relax["last_pass"], last_pass)
+        k = findfirst(==(o), F.names)
+        k === nothing || append!(at[k], (e for (e, _) in pairs))
+    end
+    foreach(e -> unique!(sort!(e)), at)
+    return TakenElements(F, at)
 end
 
 """A relax node's cell sets (D190): its `group` sets, else its operator's `structure.block` cell axes, else none."""
@@ -2817,7 +2872,7 @@ function relax_cells(op, info::AlgebraicInfo, sets::Vector{String})
     rreads = one ? cell_reads(F.resid, F.tolf, sets) : cell_reads(op.rhs, nothing, sets)
     return RelaxCells(
         op, rcp, fcp, bcp, F, cells, cell_of, rslot, ReentrantLock(), RelaxWorkspace[], RelaxWorkspace[],
-        rreads, cell_reads(F.observeds, F.tolf, sets), rat, fcat
+        rreads, cell_reads(F.observeds, F.tolf, sets), rat, fcat, Ref{Union{Nothing, TakenElements}}(nothing)
     )
 end
 

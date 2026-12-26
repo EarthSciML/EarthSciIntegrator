@@ -17,9 +17,10 @@ const GSS_FIX = joinpath(PFIX, "toy_subcycle_groups")
 """
 The plan of toy_subcycle_groups' `limits` case over `n` cells, every cell the
 first's parameters; with `bounded`, the solve's unknown has an observed of the
-cell's own state as its upper bound, which it never reaches.
+cell's own state as its upper bound, which it never reaches; with `relaxed`,
+the solve is a relaxation grouped by cell.
 """
-function _gss_plan(n; bounded = false)
+function _gss_plan(n; bounded = false, relaxed = false)
     config = JSON.parsefile(joinpath(GSS_FIX, "limits.run.json"))
     model = JSON.parsefile(joinpath(GSS_FIX, config["model"]))
     model["index_sets"]["cell"]["size"] = n
@@ -36,6 +37,26 @@ function _gss_plan(n; bounded = false)
                     "expr" => Dict("op" => "+", "args" => Any[10.0, Dict("op" => "index", "args" => ["x", "i"])])
                 )
             )
+        )
+    end
+    if relaxed
+        at(x) = Dict("op" => "index", "args" => [x, "i"])
+        cube = Dict("op" => "^", "args" => Any[at("z"), 3])
+        miss = Dict("op" => "-", "args" => Any[at("c"), Dict("op" => "+", "args" => Any[at("z"), cube])])
+        for (o, rhs) in (("room", Dict("op" => "+", "args" => Any[at("c"), 0.0])), ("miss", miss))
+            v[o] = Dict("type" => "unknown", "shape" => ["cell"])
+            push!(
+                model["models"]["Box"]["equations"], Dict(
+                    "lhs" => o, "rhs" => Dict(
+                        "op" => "faq", "output_idx" => ["i"], "args" => [], "ranges" => Dict("i" => Dict("from" => "cell")), "expr" => rhs
+                    )
+                )
+            )
+        end
+        v["z"]["lb"] = 0.0
+        config["schedule"]["sequence"][1]["subcycle"]["sequence"][1]["method"] = Dict(
+            "relax" => Dict("capacity" => Dict("Box.z" => "Box.room"), "measure" => Dict("Box.z" => "Box.miss"), "group" => ["cell"]),
+            "converged" => Dict("residual" => 1.0e-3), "maxiter" => 400
         )
     end
     dir = mktempdir()
@@ -94,6 +115,41 @@ end
         for o in ("Box.x", "Box.z")
             @test run.u[GSS.variable_dofs(pp.prob, o)] == free.u[GSS.variable_dofs(fpp.prob, o)]
         end
+    finally
+        GSS.GROUP_WRITE_CHECK[] = check
+    end
+end
+
+@testset "a group's relaxation takes its observeds at its own elements" begin
+    check = GSS.GROUP_WRITE_CHECK[]
+    GSS.GROUP_WRITE_CHECK[] = false
+    try
+        n = 256
+        small, k1 = _gss_bytes_per_invocation(_gss_plan(n; relaxed = true); warmup = true)
+        large, k4 = _gss_bytes_per_invocation(_gss_plan(4n; relaxed = true); warmup = false)
+        @test k4 == 4 * k1
+        # The two observeds copied whole would add 12 KiB per solve, twice.
+        @test large <= 1.25 * small
+        # Taken whole, they give the same iterates.
+        out = _gss_plan(3; relaxed = true)
+        results = map((true, false)) do own
+            run, _ = GSS.build_plan_run(out)
+            subcycle = only(m for m in GSS.allnodes(run.root) if m isa GSS.GroupedSubcycleNode)
+            solves = GSS.SolveNode[m for g in subcycle.children for m in GSS.allnodes(g) if m isa GSS.SolveNode]
+            @test length(solves) == 3
+            for m in solves
+                @test m.cells.take[].at == [[only(m.info.elems) + 1] for _ in m.info.frozen.names]
+                own || (m.cells.take[] = nothing)
+            end
+            GSS.forward!(run; history = true)
+            run.u, [r.z for r in run.tape.records if r isa GSS.SolveRecord]
+        end
+        @test results[1] == results[2]
+        # An element the solve did not take is an error, not another cell's value.
+        o = GSS.ObservedElements(4, [2, 3], [1.0, 2.0])
+        @test o[2] == 1.0 && copy(o).values !== o.values
+        @test_throws ErrorException o[1]
+        @test_throws ErrorException o[4] = 0.0
     finally
         GSS.GROUP_WRITE_CHECK[] = check
     end
