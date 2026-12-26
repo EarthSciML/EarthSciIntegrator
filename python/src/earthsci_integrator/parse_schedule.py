@@ -677,6 +677,12 @@ def parse_adjoint(raw: Json, planned: Json | None = None) -> Adjoint:
     `planned` is the `checkpoint_schedule` of its plan, if it has one, which decides the kind of
     the schedule. One of 0 macro steps leaves the rest to `raw` (spec/plan.md §7.6).
     """
+    if "output" in raw:
+        if not any(entry.startswith("forcing:") for entry in raw["wrt"]):
+            raise _refusal(
+                "run_config_invalid", "/adjoint/output", "requires a forcing: entry in adjoint.wrt"
+            )
+        raise UnsupportedError("adjoint output")
     functional = raw["functional"]
     reduction: Literal["mean", "sum"] = "mean" if "mean" in functional else "sum"
     checkpoint = dict(raw.get("checkpoint", {}))

@@ -13,12 +13,13 @@ fn run_config_fixtures_target_this_spec_version() {
         }
         let cfg: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
-        assert_eq!(
-            cfg["esm_integrator"],
-            earthsci_integrator::SPEC_VERSION,
-            "{}",
-            path.display()
-        );
+        // A run config with the key `lifts` has a version of its own (D304).
+        let version = if cfg.get("lifts").is_some() {
+            earthsci_integrator_planner::runconfig::LIFTS_VERSION
+        } else {
+            earthsci_integrator::SPEC_VERSION
+        };
+        assert_eq!(cfg["esm_integrator"], version, "{}", path.display());
         n += 1;
     }
     assert!(n > 0, "no fixtures in {}", dir.display());

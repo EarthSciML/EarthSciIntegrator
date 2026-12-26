@@ -101,6 +101,8 @@ class Problem:
     """From the document, check and details of a `DocumentFault` to its message."""
     fixed_parameters: Mapping[str, float] = field(default_factory=dict)
     """The parameters whose values the operators hold as constants. A run cannot change them."""
+    initial_parameters: frozenset[str] = frozenset()
+    """The parameters that the equations of the initial state `u0` read."""
     forcing: tuple[DataBuffer, ...] = ()
     """What the operators read of each data-fed parameter, in the order of their buffers."""
     kept: KeptObserveds | None = None

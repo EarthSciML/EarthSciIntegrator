@@ -82,6 +82,82 @@ fn served_increment_bindings_need_no_host_array_names() {
     }
 }
 
+/// A plan loaded without names holds in run-time slots only the arrays the
+/// integrator itself changes (D309): the target of `uses_increment`, not the
+/// model's other array parameter, which is baked in and cannot be set.
+#[test]
+fn a_plan_loaded_without_names_bakes_in_the_arrays_nothing_changes() {
+    for increment in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let shape = json!(["cell"]);
+        let model = json!({
+            "esm": "2.4.0",
+            "metadata": {"name": "slots"},
+            "index_sets": {"cell": {"kind": "interval", "size": 2}},
+            "models": {"M": {
+                "variables": {
+                    "x": {"type": "unknown", "default": 1, "shape": shape},
+                    "y": {"type": "unknown", "default": 3, "shape": shape},
+                    "a": {"type": "parameter", "default": 0, "shape": shape},
+                    "b": {"type": "parameter", "default": 2, "shape": shape}
+                },
+                "equations": [
+                    {"lhs": {"op": "D", "args": ["x"], "wrt": "t"}, "rhs": "x"},
+                    {"lhs": {"op": "D", "args": ["y"], "wrt": "t"},
+                     "rhs": {"op": "+", "args": ["a", "b"]}}
+                ]
+            }},
+            "solver": {"time_span": {"start": 0, "end": 1}}
+        });
+        let mut read = json!({"leaf": "read", "alg": "ForwardEuler", "dt": "step"});
+        if increment {
+            read["uses_increment"] = json!([{"from": "growth", "states": {"M.a": "M.x"}}]);
+        }
+        let config = json!({
+            "esm_integrator": "0.1.0",
+            "model": "model.esm",
+            "operators": {
+                "grow": {"select": {"variables": "M.x"}},
+                "read": {"select": {"variables": "M.y"}}
+            },
+            "step": {"dt": 1},
+            "schedule": {"sequence": [
+                {"leaf": "grow", "id": "growth", "alg": "ForwardEuler", "dt": "step"},
+                read
+            ]}
+        });
+        let input = dir.path().join("run.json");
+        std::fs::write(dir.path().join("model.esm"), model.to_string()).unwrap();
+        std::fs::write(&input, config.to_string()).unwrap();
+        let plan_dir = dir.path().join("plan");
+        plan(&input, &Options::default(), &AstDiffBands)
+            .and_then(|p| p.write(&plan_dir))
+            .unwrap();
+        let lp = load_plan::<f64>(&plan_dir).unwrap();
+        let mut slots: Vec<String> = Vec::new();
+        for program in lp.timeline.document_programs() {
+            slots.extend(program.forcing_slot_names().iter().map(|s| s.to_string()));
+        }
+        slots.sort();
+        slots.dedup();
+        assert_eq!(slots, if increment { vec!["M.a"] } else { vec![] });
+        for name in ["M.a", "M.b"] {
+            let error = lp.timeline.set_array_parameter(name, &[4.0, 5.0]);
+            let error = error.unwrap_err();
+            assert!(
+                error.contains(name) && error.contains("load_plan_with_array_inputs"),
+                "{error}"
+            );
+        }
+        let server = Server::new(lp).unwrap();
+        let (u, p) = server.initial(&Default::default()).unwrap();
+        let run = server.run(&u, &p).unwrap();
+        let y = if increment { 6.0 } else { 5.0 };
+        let states = server.states_json(&run.outputs);
+        assert_eq!(states["states"]["M.y"][1], json!([y, y]));
+    }
+}
+
 #[test]
 fn remap_reads_the_net_change_of_each_cell() {
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join(FIXTURE);

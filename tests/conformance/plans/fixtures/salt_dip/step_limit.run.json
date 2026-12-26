@@ -1,0 +1,35 @@
+{
+  "esm_integrator": "0.1.0",
+  "description": "Pseudo-time with steps of at most a sixteenth of the box (ptc.step_limit, D313): each cell's first stable root.",
+  "model": "model.esm",
+  "operators": {
+    "salt": {
+      "select": {
+        "components": "Salt"
+      }
+    }
+  },
+  "step": {
+    "dt": 1
+  },
+  "schedule": {
+    "solve": "salt",
+    "unknowns": [
+      "Salt.z"
+    ],
+    "method": {
+      "ptc": {
+        "step_limit": 0.0625
+      },
+      "step_scope": "block",
+      "scale": {
+        "Salt.z": 0.001
+      },
+      "converged": {
+        "residual": 1e-10
+      },
+      "maxiter": 200
+    },
+    "warm_start": "initial"
+  }
+}
