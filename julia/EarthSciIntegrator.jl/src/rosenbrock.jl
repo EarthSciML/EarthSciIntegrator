@@ -140,13 +140,33 @@ function RosenbrockMethod(tab::Tableau, workspaces = ForwardWorkspacePool{BlockR
     )
 end
 
+# The step functions do not know the types of what the linear solver returns, so
+# the loops over its vectors are functions of their own, not inlined: one
+# dynamic call for each, and none for an element.
+
 # `acc .= acc + coef * x` with the coefficient converted to the element type.
-@inline function _addto!(acc, coef, x)
+@noinline function _addto!(acc, coef, x)
     ct = convert(eltype(acc), coef)
     @inbounds for k in eachindex(acc)
         acc[k] = acc[k] + ct * x[k]
     end
     return acc
+end
+
+# `y .= y * σ + x`
+@noinline function _scale_add!(y, σ, x)
+    @inbounds for j in eachindex(y)
+        y[j] = y[j] * σ + x[j]
+    end
+    return y
+end
+
+# `out .= (a - b) + coef * x`
+@noinline function _difference_add!(out, a, b, coef, x)
+    @inbounds for j in eachindex(out)
+        out[j] = (a[j] - b[j]) + coef * x[j]
+    end
+    return out
 end
 
 """The context a Rosenbrock step needs: the leaf's operators, linear solver, and whether f_t is formed."""
@@ -513,9 +533,7 @@ function _rosenbrock_stages(m::RosenbrockMethod, ctx::RosenbrockContext, u, p, t
             @. dest = f1 - kk1
         end
         kk2 = stage_solve!(F, r2, workspace)
-        @inbounds for j in eachindex(kk2)
-            kk2[j] = kk2[j] * σ + kk1[j]
-        end
+        _scale_add!(kk2, σ, kk1)
         u1 = convert(Vector{T}, copy(u))
         _addto!(u1, h, kk2)
         return (;
@@ -698,10 +716,7 @@ function rosenbrock_adjoint_step(m::RosenbrockMethod, ctx::RosenbrockContext, u,
         σ2 = zeros(N)
         vjp_u!(ops, σ2, U2, p, t + h / 2, μ2)
         ψ === nothing || _addto!(σ2, h, ψ.w)
-        kb1 = similar(kb2)
-        @inbounds for j in 1:N
-            kb1[j] = (kb2[j] - μ2[j]) + (h / 2) * σ2[j]
-        end
+        kb1 = _difference_add!(similar(kb2), kb2, μ2, h / 2, σ2)
         μ1 = lu_solve_transpose(F, kb1) .* σ
         σ1 = zeros(N)
         vjp_u!(ops, σ1, u, p, tk1, μ1)

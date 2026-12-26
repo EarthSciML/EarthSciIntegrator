@@ -454,74 +454,76 @@ checks the problem's `var_map` and `u0` agree with. Workspaces
 ([`DocWorkspace`](@ref), everything a call writes) are kept in a pool, one per
 concurrent caller, so one document serves every thread, and every plan that
 shares it through a cache.
+Keep the document behind a reference so products and operator closures
+do not copy all its fields when boxed. The field bindings stay constant.
 """
-struct PlanDocument
-    path::String
+mutable struct PlanDocument
+    const path::String
     # EarthSciAST's program, untyped: its type names the model's generated
     # function, and as a type parameter it made every function the
     # document reaches compile again for each model. `rhs!` and the other
     # calls into the program dispatch at run time, once per evaluation.
-    prog::Any
-    nslots::Int
-    perm::Vector{Int}
-    pidx::Vector{Int}
-    array_inputs::ArrayInputs
-    slots::DocSlots
-    u0::Vector{Float64}
-    threads::Int
-    pool::Vector{DocWorkspace}
-    serial_pool::Vector{DocWorkspace}
-    lock::ReentrantLock
+    const prog::Any
+    const nslots::Int
+    const perm::Vector{Int}
+    const pidx::Vector{Int}
+    const array_inputs::ArrayInputs
+    const slots::DocSlots
+    const u0::Vector{Float64}
+    const threads::Int
+    const pool::Vector{DocWorkspace}
+    const serial_pool::Vector{DocWorkspace}
+    const lock::ReentrantLock
     # A held operator's document (spec/plan.md §5.4.1, D165): per held
     # observed, the slots of its state, and the held inputs whose values
     # [`evaluate`](@ref) writes there, and whether group samples exclude this
     # document (D288). `nothing` for a document without a binding.
-    held::Any
+    const held::Any
     # A reader of handed-on values (spec/plan.md §6.14, D262): per handed
     # state, its span, the position of its value among the span's
     # observeds and its slots, which [`evaluate`](@ref) fills; `nothing`
     # otherwise.
-    handed::Union{Nothing, Vector{HandedRead}}
+    const handed::Union{Nothing, Vector{HandedRead}}
     # The problem's own right-hand side `f!(du, u, p, t)` (EarthSciAST's
     # native compiled function, generic over the element type), its
     # parameter names in its `p` order, and each one's index in the model's
     # parameters (`fpidx`, bound with `perm`): the evaluation of dual numbers
     # for forward sensitivities (spec/adjoint.md §2.3, D36), which the
     # program does not take.
-    f!::Any
-    prob::Any
+    const f!::Any
+    const prob::Any
     # Source of this build, kept only where a later call rebuilds from it: a
     # dual evaluator with live buffers for data, or the IC-free rebuild that
     # classifies a served run's baked parameters (D229).
-    flat::Union{Nothing, EarthSciAST.FlattenedSystem}
+    const flat::Union{Nothing, EarthSciAST.FlattenedSystem}
     # With projection pushdown on, the document before flattening, which a
     # rebuild takes instead of `flat` (the pass rewrites it before it is
     # flattened); `nothing` otherwise (D249).
-    source::Union{Nothing, EarthSciAST.EsmFile, SelectedSource}
+    const source::Union{Nothing, EarthSciAST.EsmFile, SelectedSource}
     # A flattened frozen-observeds selection whose source already ran the
     # document pass in the runtime (an EarthSciAST without `select_flat`).
     # Later rebuilds lower from the same selection.
-    projection_prepared::Bool
+    const projection_prepared::Bool
     # The builds the load made for this document (its program, and the
     # Problem of its initial state when that is built apart), noted again in
     # the builds of another plan a cache hands the document to (D249).
-    load_builds::Vector{Pair{String, Any}}
+    const load_builds::Vector{Pair{String, Any}}
     # In a build with runtime array parameters, the Float64 default of each
     # parameter its kernel bakes in (`:structural` or `:const_folded`, D229).
-    baked::Dict{String, Float64}
-    fpnames::Vector{Symbol}
-    fpidx::Vector{Int}
+    const baked::Dict{String, Float64}
+    const fpnames::Vector{Symbol}
+    const fpidx::Vector{Int}
     # The problem built again with a live buffer per forcing slot
     # (`param_arrays`), on the first dual evaluation with forcing; one build
     # per set of gridded fields that carry tangents, as states (D279).
-    dataprob::Base.RefValue{Any}
+    const dataprob::Base.RefValue{Any}
     # The plan's builds: the run's pass switches, which that later build
     # takes too, and the tally it adds to (D249).
-    builds::PassBuilds
+    const builds::PassBuilds
     # Shared by solves restricted to groups. The inverse depends on the
     # model-to-layout binding, and the block geometry on the cell sets.
-    cell_bindings::Vector{Tuple{Union{Nothing, Vector{Int}}, Vector{Int}}}
-    cell_blocks::Dict{Vector{String}, Union{Nothing, Vector{CellReadBlock}}}
+    const cell_bindings::Vector{Tuple{Union{Nothing, Vector{Int}}, Vector{Int}}}
+    const cell_blocks::Dict{Vector{String}, Union{Nothing, Vector{CellReadBlock}}}
 
     # The fields in order. The default constructor would be compiled for the
     # program's and the Problem's types, again for each document.
@@ -1195,6 +1197,68 @@ function _fill_cell_shifts!(U, cell_slots, p, shifts)
 end
 
 """
+    ScratchVectors
+
+Float64 vectors a call fills and drops, kept for the next one: one per
+concurrent caller. [`with_zeros`](@ref) lends them.
+"""
+struct ScratchVectors
+    free::Vector{Vector{Float64}}
+    lock::ReentrantLock
+end
+ScratchVectors() = ScratchVectors(Vector{Float64}[], ReentrantLock())
+
+"""`f(vs)`, with `vs` a vector of `k` zeroed vectors of length `n`. `f` keeps none of them."""
+function with_zeros(f, s::ScratchVectors, n::Int, k::Int)
+    vs = lock(s.lock) do
+        [isempty(s.free) ? Float64[] : pop!(s.free) for _ in 1:k]
+    end
+    try
+        for v in vs
+            fill!(resize!(v, n), 0.0)
+        end
+        return f(vs)
+    finally
+        lock(() -> append!(s.free, vs), s.lock)
+    end
+end
+function with_zeros(f, s::ScratchVectors, n::Int)
+    v = lock(s.lock) do
+        isempty(s.free) ? Float64[] : pop!(s.free)
+    end
+    try
+        return f(fill!(resize!(v, n), 0.0))
+    finally
+        lock(() -> push!(s.free, v), s.lock)
+    end
+end
+
+"""Writes `v[j]` to the DOF `dofs[j]` of a product's input vector `U`, where it has one."""
+function place_inputs!(U::Vector{Float64}, dofs::Vector{Int}, v)
+    for j in eachindex(v)
+        dofs[j] > 0 && (U[dofs[j]] = v[j])
+    end
+    return U
+end
+
+"""
+Writes the stage pairs `(μᵢ, wᵢ)` of a second-order or forcing product to
+its input vector `U`, at the DOFs `mu[i]` and `w[i]`: `wᵢ` a vector, a
+number (a time pair's) or `nothing` (a product with no `w`).
+"""
+function place_pairs!(U::Vector{Float64}, mu, w, pairs)
+    for (i, (m, wi)) in enumerate(pairs)
+        place_inputs!(U, mu[i], m)
+        if wi isa Number
+            U[only(w[i])] = wi
+        elseif wi !== nothing
+            place_inputs!(U, w[i], wi)
+        end
+    end
+    return U
+end
+
+"""
     ParamProduct
 
 A parameter product document (spec/plan.md §6.6) of an algebraic or a right-hand-side operator bound to its own layout of
@@ -1206,14 +1270,15 @@ the `(parameter index, output DOF)` of each scalar parameter of the run, and
 as [`ShiftedDoc`](@ref)'s; empty for the plan's own).
 """
 struct ParamProduct
-    doc::Any
+    doc::PlanDocument
     n::Int
     src::Vector{Int}
     lam::Vector{Int}
     out::Vector{Tuple{Int, Int}}
     shifts::Vector{NTuple{3, Int}}
+    scratch::ScratchVectors          # input vectors of `n` DOFs
 end
-ParamProduct(doc, n, src, lam, out) = ParamProduct(doc, n, src, lam, out, NTuple{3, Int}[])
+ParamProduct(doc, n, src, lam, out, shifts = NTuple{3, Int}[]) = ParamProduct(doc, n, src, lam, out, shifts, ScratchVectors())
 
 """
     evaluate_generic(f, d, u, p, t, fs; fields = ())
@@ -1416,7 +1481,7 @@ weight); `out` the `(index, output DOF)` of each output: a model DOF for a
 plan's own).
 """
 struct HvpProduct
-    doc::Any
+    doc::PlanDocument
     n::Int
     src::Vector{Int}
     mu::Vector{Vector{Int}}
@@ -1424,8 +1489,9 @@ struct HvpProduct
     out::Vector{Tuple{Int, Int}}
     fs::EpochSetRef
     shifts::Vector{NTuple{3, Int}}
+    scratch::ScratchVectors          # input vectors of `n` DOFs
 end
-HvpProduct(doc, n, src, mu, w, out, fs) = HvpProduct(doc, n, src, mu, w, out, fs, NTuple{3, Int}[])
+HvpProduct(doc, n, src, mu, w, out, fs, shifts = NTuple{3, Int}[]) = HvpProduct(doc, n, src, mu, w, out, fs, shifts, ScratchVectors())
 
 """
 Adds `∇ Σᵢ μᵢᵀ J wᵢ` (or, on a time pair, `∇ Σᵢ wᵢ μᵢᵀ f_t`) to `out` at the
@@ -1435,23 +1501,13 @@ number), at most the document's stage count; the remaining stages are zero.
 function hvp!(H::HvpProduct, out, x, p, t, pairs, fs = nothing)
     length(pairs) <= length(H.mu) ||
         throw(UnsupportedError("a second-order product of $(length(H.mu)) stages called with $(length(pairs)) pairs"))
-    U = zeros(H.n)
-    U[H.src] = x
-    for (i, (m, w)) in enumerate(pairs)
-        for j in eachindex(m)
-            H.mu[i][j] > 0 && (U[H.mu[i][j]] = m[j])
-        end
-        if w isa Number
-            U[only(H.w[i])] = w
-        else
-            for j in eachindex(w)
-                H.w[i][j] > 0 && (U[H.w[i][j]] = w[j])
+    with_zeros(H.scratch, H.n) do U
+        U[H.src] = x
+        place_pairs!(U, H.mu, H.w, pairs)
+        evaluate(H.doc, U, p, t, fs, H.shifts) do du
+            for (k, o) in H.out
+                out[k] += du[H.doc.perm[o]]
             end
-        end
-    end
-    evaluate(H.doc, U, p, t, fs, H.shifts) do du
-        for (k, o) in H.out
-            out[k] += du[H.doc.perm[o]]
         end
     end
     return out
@@ -2197,7 +2253,8 @@ leaf's row and column (an entry in a column outside the leaf's DOFs is
 dropped, §8.3), and `structure` the leaf's storage (§8.3): its block size is
 the number of the leaf's state variables. `background` is the model state of
 the invocation it is bound to ([`with_background`](@ref)). `pool` holds the
-model-sized buffers of concurrent calls, shared by every invocation's binding.
+model-sized buffers of concurrent calls and `scratch` those its vectors are
+spread to, both shared by every invocation's binding.
 """
 struct LeafOperator{O <: PlannedOperator, B <: AbstractVector} <: AbstractOperator
     op::O
@@ -2208,6 +2265,7 @@ struct LeafOperator{O <: PlannedOperator, B <: AbstractVector} <: AbstractOperat
     background::B
     pool::Vector{Vector{Float64}}
     lock::ReentrantLock
+    scratch::ScratchVectors
 end
 
 opname(o::LeafOperator) = o.op.name
@@ -2237,7 +2295,7 @@ the leaf's `with_background` copies `u` once for all of its operators, or,
 in a group of a grouped subcycle, binds `u` itself). The buffer pool is kept.
 """
 function with_background(o::LeafOperator, u)
-    return LeafOperator(o.op, o.leaf, o.writes, o.points, o.structure, u, o.pool, o.lock)
+    return LeafOperator(o.op, o.leaf, o.writes, o.points, o.structure, u, o.pool, o.lock, o.scratch)
 end
 
 """`f(full)`, with `full` the model state: the leaf's `x` at its DOFs, the background elsewhere. `f` reads `full` and does not keep it."""
@@ -2268,7 +2326,7 @@ function with_full_state(f, o::LeafOperator, x)
         end
     end
     pool, lk = o.pool, o.lock
-    borrowed = lock(() -> isempty(pool) ? nothing : pop!(pool), lk)
+    borrowed = lock(() -> isempty(pool) ? nothing : pop!(pool), lk)::Union{Nothing, Vector{Float64}}
     full = borrowed === nothing ? similar(o.background) : borrowed
     try
         place!(copyto!(full, o.background), o.leaf.dofs, x)
@@ -2340,19 +2398,19 @@ end
 """`vjp_p` of a leaf's operator: the leaf's cotangent `w` is spread to the model state, zero at the states the leaf does not advance."""
 function vjp_p!(o::LeafOperator, out, x, p, t, w)
     return with_full_state(o, x) do u
-        wm = zeros(length(u))
-        place!(wm, o.leaf.dofs, w)
-        vjp_p!(o.op, out, u, p, t, wm)
+        with_spread(wm -> vjp_p!(o.op, out, u, p, t, wm), o, w, length(u))
     end
 end
 
-"""A leaf-sized vector `v` spread to the model state, zero at the states the leaf does not advance."""
-function _spread_leaf(o::LeafOperator, v, N)
-    vm = zeros(N)
-    place!(vm, o.leaf.dofs, v)
-    return vm
+"""`f(vm)`, with `vm` the leaf-sized vector `v` spread to the model state's `N` DOFs, zero at the states the leaf does not advance. `f` does not keep it."""
+with_spread(f, o::LeafOperator, v, N) = with_zeros(vm -> f(place!(vm, o.leaf.dofs, v)), o.scratch, N)
+
+"""`f(pairs)`, with the vectors of the stage pairs `μ` spread as [`with_spread`](@ref) spreads one."""
+function with_spread_pairs(f, o::LeafOperator, μ, N)
+    return with_zeros(o.scratch, N, 2 * length(μ)) do vs
+        f([(place!(vs[2i - 1], o.leaf.dofs, m), w isa Number ? w : place!(vs[2i], o.leaf.dofs, w)) for (i, (m, w)) in enumerate(μ)])
+    end
 end
-_spread_pairs(o::LeafOperator, μ, N) = [(_spread_leaf(o, m, N), w isa Number ? w : _spread_leaf(o, w, N)) for (m, w) in μ]
 
 # The second-order calls of a leaf's operator: the leaf's vectors spread to
 # the model state; a u-shaped output is read at the leaf's DOFs.
@@ -2363,16 +2421,16 @@ for (call, kind, ushaped, time) in (
     @eval function $call(o::LeafOperator, out, x, p, t, μ)
         return with_full_state(o, x) do u
             N = length(u)
-            pairs = $time ? [(_spread_leaf(o, μ, N), 1.0)] : _spread_pairs(o, μ, N)
-            if $ushaped
-                om = zeros(N)
-                _hvp!(o.op, $kind, om, u, p, t, pairs)
-                @inbounds for (i, d) in enumerate(o.leaf.dofs)
-                    out[i] += om[d]
+            spread = $time ? (g -> with_spread(νm -> g([(νm, 1.0)]), o, μ, N)) : (g -> with_spread_pairs(g, o, μ, N))
+            spread() do pairs
+                $ushaped || return _hvp!(o.op, $kind, out, u, p, t, pairs)
+                with_zeros(o.scratch, N) do om
+                    _hvp!(o.op, $kind, om, u, p, t, pairs)
+                    @inbounds for (i, d) in enumerate(o.leaf.dofs)
+                        out[i] += om[d]
+                    end
+                    out
                 end
-                out
-            else
-                _hvp!(o.op, $kind, out, u, p, t, pairs)
             end
         end
     end
@@ -2438,7 +2496,7 @@ function bind_planned_leaf(ops, prob, id; nown = length(ops), jac_indices = 1:no
         # A restricted operator's points in another group's rows are dropped.
         project() = leaf_points(o, loc, leaf.dofs)
         pts = o.points isa DeferredPoints ? DeferredPoints{3}(project) : project()
-        LeafOperator(o, leaf, loc[o.writes], pts, st, bg, Vector{Float64}[], ReentrantLock())
+        LeafOperator(o, leaf, loc[o.writes], pts, st, bg, Vector{Float64}[], ReentrantLock(), ScratchVectors())
     end
     return AbstractOperator[bound...], leaf
 end
