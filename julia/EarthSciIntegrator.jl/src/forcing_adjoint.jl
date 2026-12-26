@@ -63,7 +63,7 @@ against the buffer when the product is bound, or `nothing` for the whole
 buffer.
 """
 struct ForcingProduct
-    doc::Any
+    doc::PlanDocument
     n::Int
     src::Vector{Int}
     mu::Vector{Vector{Int}}
@@ -73,8 +73,9 @@ struct ForcingProduct
     # The switching shifts of its shifted form (spec/methods.md §16.7, D254):
     # `(slot, p index, cells)`, empty for the plan's own document.
     shifts::Vector{NTuple{3, Int}}
+    scratch::ScratchVectors          # input vectors of `n` DOFs
 end
-ForcingProduct(doc, n, src, mu, w, outs, fs) = ForcingProduct(doc, n, src, mu, w, outs, fs, NTuple{3, Int}[])
+ForcingProduct(doc, n, src, mu, w, outs, fs, shifts = NTuple{3, Int}[]) = ForcingProduct(doc, n, src, mu, w, outs, fs, shifts, ScratchVectors())
 
 """
 The [`ForcingProduct`](@ref) of operator `name`'s document `kind`, by the plan
@@ -287,7 +288,8 @@ forcing_active(o::PartOperator) = forcing_active(o.op)
 function forcing_cotangent!(o::LeafOperator, kind::Symbol, x, p, t, v)
     return with_full_state(o, x) do u
         N = length(u)
-        forcing_cotangent!(o.op, kind, u, p, t, kind === :hess ? _spread_pairs(o, v, N) : _spread_leaf(o, v, N))
+        spread = kind === :hess ? with_spread_pairs : with_spread
+        spread(vm -> forcing_cotangent!(o.op, kind, u, p, t, vm), o, v, N)
     end
 end
 
@@ -315,27 +317,23 @@ function forcing_cotangent!(op::PlannedOperator, kind::Symbol, u, p, t, x)
     pairs = kind === :vjp ? ((x, nothing),) : kind === :ft ? ((x, 1.0),) : x
     length(pairs) <= length(FP.mu) ||
         throw(UnsupportedError("a forcing product of $(length(FP.mu)) stages called with $(length(pairs)) pairs"))
-    U = zeros(FP.n)
-    U[FP.src] = u
-    for (i, (m, w)) in enumerate(pairs)
-        for j in eachindex(m)
-            FP.mu[i][j] > 0 && (U[FP.mu[i][j]] = m[j])
-        end
-        if w isa Number
-            U[only(FP.w[i])] = w
-        elseif w !== nothing
-            for j in eachindex(w)
-                FP.w[i][j] > 0 && (U[FP.w[i][j]] = w[j])
-            end
-        end
-    end
-    fs = forcing_set_for(F, FP.doc.prog, t, ref)
+    return _forcing_product!(op, A, FP, ref, u, p, t, pairs)
+end
+
+# Behind a call of its own: a planned operator's `fprod` and its runtime's
+# `adjoint` are untyped, and the loops here visit every DOF and element.
+function _forcing_product!(op::PlannedOperator, A::ForcingAdjoint, FP::ForcingProduct, ref, u, p, t, pairs)
+    fs = forcing_set_for(op.forcing, FP.doc.prog, t, ref)
     scale = forcing_scale()
-    evaluate(FP.doc, U, p, t, fs, FP.shifts) do du
-        perm = FP.doc.perm
-        for (n, off, len, bx) in FP.outs
-            insorted(n, A.names) || continue
-            accumulate_forcing!(A, n, t, du, perm, off, scale, len, bx)
+    with_zeros(FP.scratch, FP.n) do U
+        U[FP.src] = u
+        place_pairs!(U, FP.mu, FP.w, pairs)
+        evaluate(FP.doc, U, p, t, fs, FP.shifts) do du
+            perm = FP.doc.perm
+            for (n, off, len, bx) in FP.outs
+                insorted(n, A.names) || continue
+                accumulate_forcing!(A, n, t, du, perm, off, scale, len, bx)
+            end
         end
     end
     return nothing
