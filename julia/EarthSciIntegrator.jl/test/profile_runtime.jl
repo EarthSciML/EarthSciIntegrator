@@ -198,6 +198,19 @@ end
         if chord
             # Some active sections reuse their Jacobian while others refresh it.
             @test (jac["evaluations"], jac["served"], solve["blocks_iterated"]) == (13, 23, 91)
+
+            # Each substep starts from the initial state. Keeping the selectively
+            # refreshed rows leaves just 9 evaluations over 13 blocks on step 2.
+            rc["schedule"]["subcycle"]["method"]["newton"]["chord"] = "subcycle"
+            rc["schedule"]["limits"] = [Dict("max" => 0.5)]
+            write(joinpath(dir, "kept.run.json"), JSON.json(rc))
+            kept, report = _profiled_case(dir, "kept")
+            @test all(abs.(kept.u .- whole.u) .< 1.0e-10)
+            cached = only(report["solves"])
+            rows = only(d for d in report["documents"] if d["document"] == jac["document"] && d["at"] == "cells")
+            @test cached["invocations"] == 4
+            @test cached["jacobians"] == rows["evaluations"] == jac["evaluations"] + 9
+            @test rows["served"] == jac["served"] + 13
         else
             @test jac["served"] == solve["blocks_iterated"]
         end
