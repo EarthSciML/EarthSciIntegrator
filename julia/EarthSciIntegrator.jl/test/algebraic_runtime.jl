@@ -474,6 +474,25 @@ end
         @test iters["newton_block"] == 6
         @test iters["ptc_block"] == 70
     end
+    @testset "step_limit: singular scalar and coupled zero rate" begin
+        held, d = falses(2), ones(2)
+        # G = 1 + 2z at zero gives σ = 2, exactly the Jacobian.
+        B = AR.SolveBlocks([[1], [2]], [(1, 1), (2, 1)])
+        A = Dict((1, 1) => 2.0, (2, 2) => -2.0)
+        share, width, grp, g = fill(0.5, 2), ones(2), [1, 2], ones(2)
+        limit = AR._limit_sigma!(zeros(2), share, width, grp, g, held)
+        s = AR._linsolve(A, copy(limit), held, g, B, true; limit)
+        AR._limit_step!(s, share, width, grp, g, d, held, limit, zeros(2), zeros(2))
+        @test s == [0.5, 0.25]
+
+        # Ordinary shifted step for G = (y - x + 0.5, 1 - y) at (0.5, 0).
+        share, width, grp, g = [0.1], [1.0, Inf], [1, 1], [0.0, 1.0]
+        limit = AR._limit_sigma!(zeros(1), share, width, grp, g, held)
+        @test limit == [0.0]
+        s = [0.25, 0.5]
+        AR._limit_step!(s, share, width, grp, g, d, held, limit, zeros(1), zeros(1))
+        @test s == [0.1, 0.2]
+    end
     @testset "salt_dip: steps limited to a share of the box (D313)" begin
         # Two traced aerosol sections' residuals. Newton stays in cell 2's
         # local minimum, which holds no root; limited steps reach each cell's
