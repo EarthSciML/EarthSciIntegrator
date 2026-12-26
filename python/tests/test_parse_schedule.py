@@ -972,6 +972,14 @@ def test_the_table_agrees_with_the_functions_that_build_a_node(construct, node):
         assert (error.value.construct, error.value.node) == (construct, node.id)
 
 
+def test_gmres_of_a_coupled_node_is_refused_by_name():
+    linsolve = LinsolveSpec(kind="gmres")
+    node = CoupledNode(id="n", operators=("a",), alg="Rodas4", linsolve=linsolve)
+    with pytest.raises(UnsupportedError) as error:
+        require_supported(context_of(problem(), node).config)
+    assert (error.value.construct, error.value.node) == ("linsolve 'gmres' of a coupled node", "n")
+
+
 def test_a_low_precision_is_not_supported():
     for precision in (
         {"default": PrecisionRoles(state="f32")},
@@ -1004,6 +1012,13 @@ def test_only_the_factors_of_block_lu_have_a_low_precision(kind, factors, constr
         with pytest.raises(UnsupportedError) as error:
             refuse()
         assert error.value.construct == construct
+
+
+def test_an_explicit_method_has_no_factors_in_f32():
+    node = parse_node(LEAF)
+    context = context_of(problem(), node, precision={node.id: PrecisionRoles(factors="f32")})
+    with pytest.raises(UnsupportedError, match="factors in f32 of a method without a matrix"):
+        require_supported(context.config)
 
 
 def test_factors_of_block_lu_in_f32_are_supported():
