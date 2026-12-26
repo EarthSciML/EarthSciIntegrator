@@ -1,6 +1,6 @@
 //! The root finding of located switches (spec/methods.md §18.6, D214) on
-//! variants of toy_regime_locate (spec/toy-problems.md §1.19): a switch at
-//! a trial's start, where no switching function can locate it, and a
+//! variants of toy_regime_locate (spec/toy-problems.md §1.19): a start on a
+//! regime's threshold, which is not located (D315), and a
 //! switching function that jumps where its regime switches. The location
 //! iterates are counted by the process (`locate_stats`), so this file
 //! holds one test.
@@ -89,11 +89,9 @@ fn location_iterates() {
     // D212's Illinois regula falsi took 64.
     assert!(it <= 20, "{it} iterates for {n} switches");
 
-    // A switch near the trial's start: y starts at yc, `fast` is 0 there
-    // and 1 as soon as y has decreased by its rounding. `y - yc` is zero
-    // at the start, so `fast` has no monitor: the probes at the trial's
-    // ends and the geometric splits find it from its distance to the
-    // start, not the trial's size.
+    // A start on a threshold (D315): y starts at yc, `fast` is 0 there and
+    // 1 as soon as y has decreased by its rounding. The first trial takes
+    // `fast` = 1, and only the two switches of `on` are located.
     let (rc, mut model) = inputs();
     model["models"]["Box"]["variables"]["y"]["default"] = json!(0.5);
     let (out, spec, n, it) = counted("start", rc, &model);
@@ -102,9 +100,8 @@ fn location_iterates() {
         let exact = 0.5 * (-4.0 * k).exp();
         assert!((y - exact).abs() <= 1e-2 * exact + 1e-7, "y {y} vs {exact}");
     }
-    assert_eq!(n, 4, "located switches");
-    // D212's bisection took 139.
-    assert!(it <= 32, "{it} iterates for {n} switches");
+    assert_eq!(n, 2, "located switches");
+    assert!(it <= 10, "{it} iterates for {n} switches");
 
     // A switching function that jumps at its switch: `slow` = (y + d fast
     // < ys), d = -1/2, ys = 1/4, switches with `fast` (at y = yc, its
