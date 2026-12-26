@@ -16,6 +16,7 @@
 //! prints a message (a panic's, or a solve's recovery).
 
 use earthsci_integrator::forcing::DataOptions;
+use earthsci_integrator::lifted::{load_lifted_plan_files_with_array_inputs, LiftedSpec};
 use earthsci_integrator::planned::load_plan_files_with_array_inputs_and_options;
 use earthsci_integrator::serve::Server;
 use std::cell::RefCell;
@@ -41,15 +42,21 @@ fn log(msg: &str) {
 struct State {
     files: BTreeMap<String, Vec<u8>>,
     server: Option<Server>,
+    /// A lifted plan (spec/plan.md §7.8), whose requests are `{"cells":
+    /// [{...}, ...]}`, as `run_plan --serve` takes them.
+    lifted: Option<LiftedSpec<f64>>,
     prepared: Option<Prepared>,
     answer: Vec<u8>,
 }
 
 /// The request [`esi_prepare`] read, with its initial state and parameters.
-struct Prepared {
-    values: serde_json::Map<String, serde_json::Value>,
-    u: Vec<f64>,
-    p: Vec<f64>,
+enum Prepared {
+    Lifted,
+    Ordinary {
+        values: serde_json::Map<String, serde_json::Value>,
+        u: Vec<f64>,
+        p: Vec<f64>,
+    },
 }
 
 thread_local! {
@@ -157,20 +164,45 @@ pub unsafe extern "C" fn esi_load(options: *mut u8, options_len: usize) -> i32 {
             }
         }
         let files = STATE.with(|s| std::mem::take(&mut s.borrow_mut().files));
-        let lp = load_plan_files_with_array_inputs_and_options::<f64, _>(&files, &data, names)
-            .map_err(|e| format!("load: {e}"))?;
-        drop(files);
-        if passes.is_some() {
-            log(&lp.passes.summary().to_string());
-        }
-        let server = Server::new(lp).map_err(|e| format!("run spec: {e}"))?;
-        if let Some(n) = options["lanes"].as_u64() {
-            server.spec.set_lanes(n as usize);
-        }
-        if let Some(n) = options["min_lockstep_lanes"].as_u64() {
-            server.spec.set_min_lockstep_lanes(n as usize);
-        }
-        STATE.with(|s| s.borrow_mut().server = Some(server));
+        let lifted = files.get("plan.json").is_some_and(|text| {
+            serde_json::from_slice::<serde_json::Value>(text)
+                .is_ok_and(|plan| plan.get("lifts").is_some())
+        });
+        let configure = |spec: &earthsci_integrator::schedule::RunSpec<f64>| {
+            if let Some(n) = options["lanes"].as_u64() {
+                spec.set_lanes(n as usize);
+            }
+            if let Some(n) = options["min_lockstep_lanes"].as_u64() {
+                spec.set_min_lockstep_lanes(n as usize);
+            }
+        };
+        let (server, lifted) = if lifted {
+            let lp = load_lifted_plan_files_with_array_inputs(&files, &data, &names)
+                .map_err(|e| format!("load: {e}"))?;
+            drop(files);
+            if passes.is_some() {
+                log(&lp.cell.passes.summary().to_string());
+            }
+            let spec = LiftedSpec::new(lp, None).map_err(|e| format!("run spec: {e}"))?;
+            configure(&spec.spec);
+            (None, Some(spec))
+        } else {
+            let lp = load_plan_files_with_array_inputs_and_options::<f64, _>(&files, &data, names)
+                .map_err(|e| format!("load: {e}"))?;
+            drop(files);
+            if passes.is_some() {
+                log(&lp.passes.summary().to_string());
+            }
+            let server = Server::new(lp).map_err(|e| format!("run spec: {e}"))?;
+            configure(&server.spec);
+            (Some(server), None)
+        };
+        STATE.with(|s| {
+            let mut s = s.borrow_mut();
+            s.server = server;
+            s.lifted = lifted;
+            s.prepared = None;
+        });
         Ok(Vec::new())
     })())
 }
@@ -187,12 +219,20 @@ pub unsafe extern "C" fn esi_prepare(request: *mut u8, request_len: usize) -> i3
     let request = unsafe { take(request, request_len) };
     answer(STATE.with(|s| {
         let mut s = s.borrow_mut();
+        s.prepared = None;
+        if let Some(spec) = &mut s.lifted {
+            let req: serde_json::Value =
+                serde_json::from_slice(&request).map_err(|e| format!("request: {e}"))?;
+            spec.set_all(&req["cells"]).map_err(|e| e.to_string())?;
+            s.prepared = Some(Prepared::Lifted);
+            return Ok(Vec::new());
+        }
         let server = s.server.as_ref().ok_or("no plan is loaded")?;
         let req: serde_json::Value =
             serde_json::from_slice(&request).map_err(|e| format!("request: {e}"))?;
         let values = req["values"].as_object().cloned().unwrap_or_default();
         let (u, p) = server.initial(&values)?;
-        s.prepared = Some(Prepared { values, u, p });
+        s.prepared = Some(Prepared::Ordinary { values, u, p });
         Ok(Vec::new())
     }))
 }
@@ -203,22 +243,25 @@ pub unsafe extern "C" fn esi_prepare(request: *mut u8, request_len: usize) -> i3
 #[no_mangle]
 pub extern "C" fn esi_run() -> i32 {
     // Taken out for the run, so that the run can log.
-    let run = STATE.with(|s| {
-        let mut s = s.borrow_mut();
-        let prepared = s.prepared.take()?;
-        Some((s.server.take()?, prepared))
-    });
-    let Some((
-        mut server,
-        Prepared {
-            values,
-            mut u,
-            mut p,
-        },
-    )) = run
-    else {
+    let prepared = STATE.with(|s| s.borrow_mut().prepared.take());
+    let Some(prepared) = prepared else {
         return answer(Err("no request is prepared".into()));
     };
+    let Prepared::Ordinary {
+        values,
+        mut u,
+        mut p,
+    } = prepared
+    else {
+        let spec = STATE.with(|s| s.borrow_mut().lifted.take().unwrap());
+        let result = spec
+            .forward()
+            .map(|out| spec.states_json(&out.outputs).to_string().into_bytes())
+            .map_err(|e| e.to_string());
+        STATE.with(|s| s.borrow_mut().lifted = Some(spec));
+        return answer(result);
+    };
+    let mut server = STATE.with(|s| s.borrow_mut().server.take().unwrap());
     let result = (|| {
         server.apply(&values, &mut u, &mut p)?;
         let out = server.run(&u, &p)?;
@@ -274,16 +317,23 @@ mod tests {
         }
     }
 
-    #[test]
-    fn unsupported_projection_pushdown_keeps_files_for_retry() {
-        fn load(options: &[u8]) -> i32 {
-            let ptr = esi_alloc(options.len());
-            unsafe {
-                std::ptr::copy_nonoverlapping(options.as_ptr(), ptr, options.len());
-                esi_load(ptr, options.len())
-            }
+    fn load(options: &[u8]) -> i32 {
+        let ptr = esi_alloc(options.len());
+        unsafe {
+            std::ptr::copy_nonoverlapping(options.as_ptr(), ptr, options.len());
+            esi_load(ptr, options.len())
         }
+    }
 
+    fn prepare(request: &[u8]) -> i32 {
+        let ptr = esi_alloc(request.len());
+        unsafe {
+            std::ptr::copy_nonoverlapping(request.as_ptr(), ptr, request.len());
+            esi_prepare(ptr, request.len())
+        }
+    }
+
+    fn upload(lifted: bool) {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/conformance/plans/fixtures/toy_advection_reaction/strang.golden");
         let mut files = BTreeMap::from([(
@@ -295,8 +345,54 @@ mod tests {
             let path = format!("derived/{}", entry.file_name().to_str().unwrap());
             files.insert(path, std::fs::read(entry.path()).unwrap());
         }
+        if lifted {
+            let mut plan: serde_json::Value = serde_json::from_slice(&files["plan.json"]).unwrap();
+            plan["esm_integrator"] = serde_json::json!("0.2.0");
+            plan["lifts"] =
+                serde_json::json!([{"axes":[{"index_set":"x","size":2}],"components":["Box"]}]);
+            files.insert("plan.json".into(), serde_json::to_vec(&plan).unwrap());
+        }
         STATE.with(|s| s.borrow_mut().files = files);
+    }
 
+    #[test]
+    fn lifted_requests_are_consumed_once() {
+        upload(true);
+        assert_eq!(load(b"{}"), 0);
+        assert_eq!(esi_run(), 1);
+        let request = br#"{"cells":[{},{}]}"#;
+        assert_eq!(prepare(request), 0);
+        assert_eq!(prepare(br#"{"cells":[{},null]}"#), 1);
+        assert_eq!(esi_run(), 1);
+        assert_eq!(prepare(request), 0);
+        assert_eq!(esi_run(), 0);
+        assert_eq!(esi_run(), 1);
+    }
+
+    #[test]
+    fn switching_plans_discards_the_previous_request() {
+        for lifted in [false, true, false] {
+            upload(lifted);
+            assert_eq!(
+                load(br#"{"lanes":3,"min_lockstep_lanes":2,"passes":"projection_pushdown=off"}"#),
+                0
+            );
+            STATE.with(|s| assert_eq!(s.borrow().server.is_none(), lifted));
+            assert_eq!(esi_run(), 1);
+            let request: &[u8] = if lifted {
+                br#"{"cells":[{},{}]}"#
+            } else {
+                b"{}"
+            };
+            assert_eq!(prepare(request), 0);
+            assert_eq!(esi_run(), 0);
+            assert_eq!(prepare(request), 0);
+        }
+    }
+
+    #[test]
+    fn unsupported_projection_pushdown_keeps_files_for_retry() {
+        upload(false);
         assert_eq!(load(br#"{"passes":"projection_pushdown=on"}"#), 1);
         STATE.with(|s| {
             let state = s.borrow();
@@ -311,14 +407,6 @@ mod tests {
 
     #[test]
     fn an_unprepared_run_keeps_the_plan_and_array_overrides() {
-        fn prepare(request: &[u8]) -> i32 {
-            let ptr = esi_alloc(request.len());
-            unsafe {
-                std::ptr::copy_nonoverlapping(request.as_ptr(), ptr, request.len());
-                esi_prepare(ptr, request.len())
-            }
-        }
-
         let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/conformance/plans/fixtures/toy_subcycle_groups/limits.golden");
         let lp = load_plan_with_array_inputs(&dir, &DataOptions::default(), ["Box.s"]).unwrap();
