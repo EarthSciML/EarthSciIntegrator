@@ -6,6 +6,8 @@ need no more than the schedule. A refused document raises `ConfigError`, whose m
 gives the place and, where spec/planner-errors.json has one, the refusal code.
 """
 
+import copy
+import hashlib
 import json
 import math
 from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -923,13 +925,29 @@ def parse_plan(raw: Mapping[str, Any]) -> RunConfig:
         output=_output(output) if output else None,
         restart=(
             Restart(
-                path=restart["path"], times=tuple(restart["times"]), start_from=restart.get("from")
+                path=restart["path"],
+                times=tuple(restart["times"]),
+                start_from=restart.get("from"),
+                plan_sha256=plan_identity(raw),
             )
             if restart
             else None
         ),
         backend=raw.get("backend", "host"),
     )
+
+
+def plan_identity(raw: Mapping[str, Any]) -> str:
+    """Return the hash of a plan that its restart files carry (spec/tape.md §6).
+
+    It leaves out what may differ between the jobs of one run: `restart.from`, and the hash of
+    the run configuration's file, which changes with it.
+    """
+    plan = copy.deepcopy(dict(raw))
+    plan.get("restart", {}).pop("from", None)
+    plan["inputs"]["run_config"].pop("sha256", None)
+    compact = json.dumps(plan, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(compact.encode()).hexdigest()
 
 
 def _output(raw: Json) -> Output:
@@ -1045,8 +1063,11 @@ _NOT_SUPPORTED: tuple[
         )
         for construct, present in UNSUPPORTED_INTEGRALS
     ),
-    (RunConfig, "restart files", lambda config, _: config.restart is not None),
-    (RunConfig, "output streams", lambda config, _: bool(config.output and config.output.sinks)),
+    (
+        RunConfig,
+        "restart files of a run without step.dt or step.limits",
+        lambda config, _: config.restart is not None and not (config.step.dt or config.step.limits),
+    ),
 )
 """Every construct that parses and that the runtime does not implement, in the order in
 which it is looked for. Implementing one means deleting its line. The increment of an array

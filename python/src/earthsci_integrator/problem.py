@@ -19,6 +19,7 @@ from .operators.interface import (
     Operator,
     StepLimitValue,
 )
+from .output_checks import check_output, check_restart
 from .schedule import RunConfig
 
 
@@ -204,7 +205,8 @@ class RunSpec:
     config: RunConfig
     tspan: tuple[float, float]
     output_times: np.ndarray
-    """The times at which the state is reported, ascending, in (t0, t_f]."""
+    """The times at which the state is reported, ascending, in (t0, t_f]. The streams of
+    `config.output` have times of their own."""
     options: RunOptions = RunOptions()
 
     def __post_init__(self) -> None:
@@ -214,6 +216,10 @@ class RunSpec:
         times = self.output_times
         if np.any(np.diff(times) <= 0) or np.any(times <= t0) or np.any(times > tf):
             raise ConfigError(f"output_times must increase and lie in ({t0}, {tf}]")
+        if self.config.output is not None:
+            check_output(self.config.output, self.problem.layout, self.tspan)
+        if self.config.restart is not None:
+            check_restart(self.config.restart, self.config, self.tspan)
 
     @cached_property
     def epochs(self) -> Epochs:

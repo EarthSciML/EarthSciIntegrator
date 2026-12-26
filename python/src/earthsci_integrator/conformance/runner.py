@@ -16,6 +16,7 @@ from ..adjoint.objective import adjoint_of, differentiated
 from ..errors import ConfigError, IntegratorError, RunError, UnsupportedError
 from ..host.driver import run
 from ..host.results import ForwardRun, write_result
+from ..host.streams import discard
 from ..host.tape import write_tape
 from ..problem import RunOptions, RunSpec
 from .cases import (
@@ -49,6 +50,8 @@ def run_case(case: Case, out: str | PathLike[str], plans: Plans | None = None) -
     for path in (result_path, tape_path):
         path.unlink(missing_ok=True)
     spec, made = build_case(case, options=RunOptions(history=True), plans=plans), None
+    for sink in spec.config.output.sinks if spec.config.output is not None else ():
+        discard(sink)
     if spec.config.adjoint is not None and gradient_refusal(spec) is None:
         made = gradient(spec)
     result = run(spec) if made is None else made.run
@@ -173,11 +176,11 @@ def check_cases(suite: Suite, cases: Sequence[Case], out: Path, plans: Plans | N
 def main(arguments: Sequence[str] | None = None) -> int:
     """Run the command line and return its exit status.
 
-    `plan --suite m2 --plans DIR --planner PROGRAM [--only ID ...]` makes the plans of the
+    `plan --suite NAME --plans DIR --planner PROGRAM [--only ID ...]` makes the plans of the
     suite whose cases run from plans.
     `run --suite NAME --out DIR [--only ID ...]` runs cases and writes their files.
     `check --suite NAME --out DIR [--only ID ...]` makes their checks on those files, and
-    compares what runs and what is skipped with the checked-in list. For suite m2, both
+    compares what runs and what is skipped with the checked-in list. For suites m2 and output, both
     take the plans with `--plans DIR`, and `run` also runs the cases of suite m1 that the
     checks compare with. Each command returns 1 when a case fails.
     """
@@ -193,7 +196,7 @@ def main(arguments: Sequence[str] | None = None) -> int:
     ):
         command = commands.add_parser(name, help=text, description=text)
         with_plans = name == "plan"
-        command.add_argument("--suite", choices=["m1", "m2"], required=True)
+        command.add_argument("--suite", choices=["m1", "m2", "output"], required=True)
         command.add_argument("--plans", type=Path, required=with_plans, metavar="DIR")
         if with_plans:
             command.add_argument("--planner", type=Path, required=True, metavar="PROGRAM")
@@ -207,8 +210,10 @@ def main(arguments: Sequence[str] | None = None) -> int:
         if unknown := sorted(set(options.only) - {case.id for case in cases}):
             parser.error(f"suite {suite.name} has no case {', '.join(unknown)}")
         cases = tuple(case for case in cases if case.id in options.only)
-    if suite.name == "m2" and options.plans is None:
-        parser.error("the cases of suite m2 run from plans: give their directory with --plans")
+    if suite.name != "m1" and options.plans is None:
+        parser.error(
+            f"the cases of suite {suite.name} run from plans: give their directory with --plans"
+        )
     plans = None if options.plans is None else Plans(suite, options.plans)
     if options.command == "plan":
         assert plans is not None

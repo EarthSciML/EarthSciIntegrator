@@ -375,7 +375,10 @@ class Sweep:
     def outputs(self, span: Span) -> np.ndarray:
         """Return `ReverseInputs.outputs` for a span."""
         clock, result = self.clock, np.zeros(self._longest)
-        ends = {"final": np.array([clock.macro.count]), "saveat": clock.output_steps}
+        ends = {
+            "final": np.array([clock.macro.count]),
+            "saveat": clock.output_steps[clock.reported],
+        }
         own = ends.get(self._over, np.empty(0, int)) - 1 - span.first
         np.add.at(result, own[(own >= 0) & (own < span.last - span.first)], 1.0)
         return result
