@@ -419,6 +419,9 @@ def test_nonlinear_methods():
         iteration=Newton(inexact=True, chord=True, shift=0.5), linsolve=LinsolveSpec(kind="gmres")
     )
     assert method_of({"ptc": {}}).method.iteration == PseudoTransient(dt0=1e-3, growth=2.0)
+    assert method_of({"ptc": {"step_limit": 0.0625}}).method.iteration == PseudoTransient(
+        step_limit=0.0625
+    )
     ptc = {"ptc": {"dt0": 1e-6, "growth": "uncapped", "dt_min": 1e-9}, "step_scope": "block"}
     assert method_of(ptc).method == NonlinearMethod(
         iteration=PseudoTransient(dt0=1e-6, growth="uncapped", dt_min=1e-9),
