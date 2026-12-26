@@ -420,6 +420,7 @@ def plan_problem(files: "PlanFiles", data: Mapping[str, DataBuffer]) -> Problem:
         limits={name: planned_limit(name) for name in limit_names},
         documents=paths,
         fixed_parameters=fixed,
+        initial_parameters=first.initial_names & parameters.keys(),
         forcing=tuple(_as_read(data[name], in_use.values()) for name in data_names),
         kept=kept,
         handed=handed,
