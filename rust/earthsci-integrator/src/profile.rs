@@ -699,19 +699,22 @@ pub fn report() -> Value {
                 }));
             }
             if kind == "solve" || has_solve {
-                solves.push(json!({
+                let mut row = json!({
                     "layout": layout.key,
                 "path": path,
                     "invocations": s.invocations,
                     "attempts": c(Counter::Attempts),
                     "iterations": c(Counter::Iterations),
                     "blocks_iterated": c(Counter::BlocksIterated),
-                    "kernel_solves": c(Counter::KernelSolves),
                     "jacobians": if kind == "solve" { c(Counter::Jacobians) } else { 0 },
                     "factorizations": if kind == "solve" { c(Counter::Factorizations) } else { 0 },
                     "start_evaluations": c(Counter::StartEvaluations),
                     "observed_evaluations": c(Counter::ObservedEvaluations),
-                }));
+                });
+                if c(Counter::KernelSolves) > 0 {
+                    row["kernel_solves"] = json!(c(Counter::KernelSolves));
+                }
+                solves.push(row);
             }
             if kind == "subcycle" && !s.groups.is_empty() {
                 let col = |k: usize| -> Vec<u64> { s.groups.iter().map(|g| g[k]).collect() };
@@ -949,7 +952,6 @@ pub fn format_table(r: &Value) -> String {
             "attempts",
             "iterations",
             "blocks_iterated",
-            "kernel_solves",
             "jacobians",
             "factorizations",
             "start_evaluations",
