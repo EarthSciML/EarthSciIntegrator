@@ -390,16 +390,19 @@ def _where(
     last cell in place of the others, and what it returns for those is not used.
     """
     count = chosen.size
+    batch = min(count, _DENSE_AT_ONCE)
+    selected = jnp.count_nonzero(chosen)
+    (indices,) = jnp.nonzero(chosen, size=count, fill_value=count)
 
     def body(state: tuple[jax.Array, jax.Array]) -> tuple[jax.Array, jax.Array]:
-        pending, result = state
-        (found,) = jnp.nonzero(pending, size=min(count, _DENSE_AT_ONCE), fill_value=count)
+        cursor, result = state
+        found = indices.at[cursor + jnp.arange(batch)].get(mode="fill", fill_value=count)
         cells = jnp.minimum(found, count - 1)
         new = value(cells, result[..., cells])
         result = result.at[..., found].set(new, mode="drop")
-        return pending.at[found].set(False, mode="drop"), result
+        return cursor + batch, result
 
-    return lax.while_loop(lambda state: jnp.any(state[0]), body, (chosen, x))[1]
+    return lax.while_loop(lambda state: state[0] < selected, body, (jnp.asarray(0), x))[1]
 
 
 def independent_blocks(size: int, rows: np.ndarray, columns: np.ndarray) -> int:

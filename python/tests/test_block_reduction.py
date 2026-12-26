@@ -344,3 +344,21 @@ def test_the_shifted_matrix(masked, rng):
     made = shifted(layout, jacobian[layout.rows, layout.columns], 8.0, algebraic)
     expected = 8.0 * mass[:, None] * np.eye(size)[..., None] - jacobian
     np.testing.assert_array_equal(made, expected[layout.rows, layout.columns])
+
+
+def test_dense_batches_compact_once(monkeypatch):
+    from earthsci_integrator.kernels.linear.block_reduction import _where
+
+    scans = []
+    nonzero = jnp.nonzero
+
+    def scan(*args, **kwargs):
+        scans.append(kwargs["size"])
+        return nonzero(*args, **kwargs)
+
+    monkeypatch.setattr(jnp, "nonzero", scan)
+    x = jnp.arange(139)
+    with jax.disable_jit():
+        result = _where(x > 3, lambda cells, old: old + 1, x)
+    np.testing.assert_array_equal(result, x + (x > 3))
+    assert scans == [x.size]

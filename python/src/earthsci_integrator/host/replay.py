@@ -11,19 +11,23 @@ from ..errors import ReplayMismatchError
 from ..plan import LoadedPlan
 from ..problem import RunSpec
 from ..program.context import BuildContext, build_context
+from ..program.leaf import mask_of
 from ..schedule import MapNode, StepOptions, SubcycleNode, walk
 from ..time_arithmetic import eps, landing_tolerance
 from .driver import Stepper, first_checkpoint, spec_of
 from .results import Checkpoint, ForwardRun
 from .tape import (
+    STEP_CONTROL,
     LeafRecord,
     MacroRecord,
     MapRecord,
     Planned,
     SubcycleRecord,
     Tape,
+    TapeIndex,
     TapeRecord,
     chooses_macro_steps,
+    index_tape,
     planned_invocations,
 )
 
@@ -59,13 +63,16 @@ class Spans:
         spec = replace(spec, options=replace(spec.options, history=True))
         context = build_context(spec)
         clock = build_clock(spec, context)
+        index = index_tape(clock, context)
         self._tape = tape
         if tape is not None:
-            records = _in_one_macro_step(tape, context) if chooses_macro_steps(context) else tape
-            clock = recorded_clock(clock, context, records)
+            records = (
+                _in_one_macro_step(tape, context, clock) if chooses_macro_steps(context) else tape
+            )
+            clock = recorded_clock(clock, context, records, index)
             context = build_context(spec, replayed=True)
         self._spec, self._context = spec, context
-        self._stepper = Stepper(spec, context, clock)
+        self._stepper = Stepper(spec, context, clock, index)
 
     def start(self, u0: np.ndarray | None = None, p: np.ndarray | None = None) -> Checkpoint:
         """Return the start of the run, from the problem's state and parameters by default."""
@@ -82,8 +89,9 @@ class Spans:
             return result
         # The two have the same paths, so the span is as long in both.
         made, given = result.tape.records, self._tape.records
-        paths = [record.path for record in given]
-        first = paths.index(made[0].path) if made else 0
+        index = self._stepper.tape_index
+        assert index is not None
+        first = index.offset(checkpoint.macro_index)
         own = given[first : first + len(made)]
         for now, then in zip(made, own, strict=True):
             if isinstance(now, MapRecord) and isinstance(then, MapRecord) and now.mask != then.mask:
@@ -95,7 +103,7 @@ def _mismatch(record: TapeRecord | Planned, why: str) -> ReplayMismatchError:
     return ReplayMismatchError(f"the tape does not fit the run at record {record.path!r}: {why}")
 
 
-def _in_one_macro_step(tape: Tape, context: BuildContext) -> Tape:
+def _in_one_macro_step(tape: Tape, context: BuildContext, clock: RunClock) -> Tape:
     """Return the tape of a run whose only leaf chose the macro steps, as one macro step.
 
     The program takes all the steps in one invocation of the leaf.
@@ -107,16 +115,29 @@ def _in_one_macro_step(tape: Tape, context: BuildContext) -> Tape:
         expected = f"{k // 2}" if k % 2 else f"{k // 2}/{node.id}"
         if record.path != expected:
             raise _mismatch(record, f"the schedule has {expected!r} here")
-    for leaf, macro in zip(leaves, macros, strict=False):
+    stops = iter(clock.stops.tolist())
+    stop = next(stops, None)
+    for i, (leaf, macro) in enumerate(zip(leaves, macros, strict=False)):
         if not isinstance(leaf, LeafRecord) or len(leaf.steps) != 1:
             raise _mismatch(leaf, "the leaf takes one step in each macro step")
+        _check_counts(leaf)
+        end = leaves[i + 1].t if i + 1 < len(leaves) else float(clock.macro.bounds[-1])
+        if leaf.t != leaf.steps[0][0] or leaf.dt != end - leaf.t:
+            raise _mismatch(leaf, "the interval does not match the step boundaries")
+        _check_step(leaf, 0, end, stop)
+        if any(k != 0 for k, _ in leaf.clips):
+            raise _mismatch(leaf, "only step 0 can clip")
         if not isinstance(macro, MacroRecord) or (macro.t, macro.dt) != (leaf.t, leaf.dt):
             raise _mismatch(macro, "the macro step is not its leaf's step")
+        if macro.reason != ("tstop" if end == stop else STEP_CONTROL):
+            raise _mismatch(macro, f"the reason is not {macro.reason!r}")
+        if end == stop:
+            stop = next(stops, None)
         whole.append(leaf)
     if len(leaves) != len(macros) or not whole:
         raise ReplayMismatchError("the tape does not end with a macro step")
     t = whole[0].t
-    dt = whole[-1].t + whole[-1].dt - t
+    dt = float(clock.macro.bounds[-1]) - t
     return Tape(
         (
             LeafRecord(
@@ -136,7 +157,9 @@ def _in_one_macro_step(tape: Tape, context: BuildContext) -> Tape:
     )
 
 
-def recorded_clock(clock: RunClock, context: BuildContext, tape: Tape) -> RunClock:
+def recorded_clock(
+    clock: RunClock, context: BuildContext, tape: Tape, index: TapeIndex
+) -> RunClock:
     """Return the times of a run with the steps of every leaf, those of a tape included.
 
     `clock` and `context` are the run's own. Every record is compared with what the schedule
@@ -144,7 +167,7 @@ def recorded_clock(clock: RunClock, context: BuildContext, tape: Tape) -> RunClo
     """
     of_leaf: dict[str, list[LeafRecord]] = defaultdict(list)
     fixed = {leaf.node: leaf for leaf in clock.leaves}
-    planned = planned_invocations(clock, context, 0, clock.macro.count)
+    planned = planned_invocations(clock, index, 0, clock.macro.count)
     records = iter(tape.records)
     for expected in planned:
         record = next(records, None)
@@ -152,11 +175,7 @@ def recorded_clock(clock: RunClock, context: BuildContext, tape: Tape) -> RunClo
             raise _mismatch(expected, "the tape ends before it")
         if record.path != expected.path:
             raise _mismatch(record, f"the schedule has {expected.path!r} here")
-        if chooses_macro_steps(context):
-            # The end of the run is not on such a tape, only the start of each step.
-            same = record.t == expected.t
-        else:
-            same = (record.t, record.dt) == (expected.t, expected.dt)
+        same = (record.t, record.dt) == (expected.t, expected.dt)
         if not same:
             interval = f"starts at {expected.t} and is {expected.dt} long"
             raise _mismatch(record, f"its interval, of {record.dt} from {record.t}, {interval}")
@@ -214,7 +233,12 @@ def _recorded_steps(
     stops = clock.stops if node is context.config.schedule else clock.stops[:0]
     ends: list[float] = []
     for record, end in zip(records, t1.tolist(), strict=True):
-        ends += _step_ends(record, end, stops)
+        if chooses_macro_steps(context):
+            # The individual steps were checked against their original records.
+            ends.extend(t for t, _ in record.steps[1:])
+            ends.append(end)
+        else:
+            ends += _step_ends(record, end, stops)
     steps = np.array([len(record.steps) for record in records], int)
     first_step = np.concatenate([[0], np.cumsum(steps)])
     t, h = np.array([step for record in records for step in record.steps]).reshape(-1, 2).T
@@ -258,20 +282,33 @@ def _step_ends(record: LeafRecord, end: float, stops: np.ndarray) -> list[float]
     if starts[:1] != [record.t]:
         raise _mismatch(record, "the first step does not start with the interval")
     ends = [*starts[1:], end]
-    for k, ((t, h), reached) in enumerate(zip(record.steps, ends, strict=True)):
-        follows = reached == t + h
-        if not follows and (reached == end or reached in stops):
-            follows = abs(t + h - reached) <= landing_tolerance(np, t, reached)
-        if not (h > 0 and follows):
-            raise _mismatch(record, f"step {k}, of {h} from {t}, does not end at {reached}")
+    cursor = int(np.searchsorted(stops, record.t, side="right")) if stops.size else 0
+    for k, reached in enumerate(ends):
+        stop = float(stops[cursor]) if cursor < stops.size else None
+        _check_step(record, k, reached, end if stop is None else min(stop, end))
+        if reached == stop:
+            cursor += 1
     return ends
+
+
+def _check_step(record: LeafRecord, k: int, reached: float, stop: float | None) -> None:
+    """Check the recorded step against its endpoint and the next mandatory stop."""
+    t, h = record.steps[k]
+    if stop is not None and stop < reached:
+        raise _mismatch(record, f"step {k} crosses the stop at {stop}")
+    follows = reached == t + h
+    if not follows and reached == stop:
+        follows = abs(t + h - reached) <= landing_tolerance(np, t, reached)
+    if not (h > 0 and follows):
+        raise _mismatch(record, f"step {k}, of {h} from {t}, does not end at {reached}")
 
 
 def _recorded_clips(
     node: StepOptions, context: BuildContext, records: list[LeafRecord], first_step: np.ndarray
 ) -> tuple[np.ndarray | None, np.ndarray | None]:
     """Return `LeafSteps.clip` and `LeafSteps.clipped` for the steps of a tape."""
-    states = context.positions(node).size
+    bounded = mask_of(node.domain.nonnegative, context.positions(node), context)
+    states = bounded.size
     clip = np.full(first_step[-1], -1)
     masks: list[np.ndarray] = []
     for record, first in zip(records, first_step.tolist(), strict=False):
@@ -279,7 +316,13 @@ def _recorded_clips(
             record.clips, [-1, *(k for k, _ in record.clips)], strict=False
         ):
             ascending = all(a < b for a, b in pairwise([-1, *clipped, states]))
-            if not (node.domain.clips and before < k < len(record.steps) and clipped and ascending):
+            if not (
+                node.domain.clips
+                and before < k < len(record.steps)
+                and clipped
+                and ascending
+                and bounded[list(clipped)].all()
+            ):
                 raise _mismatch(record, f"step {k} cannot clip the states {list(clipped)}")
             clip[first + k] = len(masks)
             mask = np.zeros(states, bool)
