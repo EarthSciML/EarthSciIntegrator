@@ -82,6 +82,9 @@ class LinsolveSpec:
     maxiter: int | None = None
     precond: str | None = None
     fallback: str | None = None
+    automatic: bool = False
+    """Whether nobody named the solver. The runtime may then use one that finds the same
+    solution from the entries that may be nonzero (spec/operator-interface.md §8.3)."""
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -107,6 +110,7 @@ class PseudoTransient:
     dt0: float = 1e-3
     growth: float | Literal["uncapped"] = 2.0
     dt_min: float | None = None
+    step_limit: float | None = None
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -224,6 +228,11 @@ class Domain:
     nonnegative: Literal["all"] | tuple[str, ...] = ()
     on_violation: Literal["reject", "clip"] = "reject"
     check_stages: bool = False
+
+    @property
+    def clips(self) -> bool:
+        """Whether a negative state is set to zero."""
+        return bool(self.nonnegative) and self.on_violation == "clip"
 
 
 @dataclass(frozen=True)
@@ -448,6 +457,25 @@ class SplitExplicitNode:
     finish_bind_dt: Mapping[str, Bindings] = field(default_factory=dict)
     stage_map_bind_dt: Mapping[str, Bindings] = field(default_factory=dict)
     implicit_after_bind_dt: Mapping[str, Bindings] = field(default_factory=dict)
+
+    @property
+    def roles(self) -> dict[str, tuple[str, ...]]:
+        """The term operators of each of the node's lists, by the list's name."""
+        return {
+            "slow": self.slow,
+            "fast": self.fast,
+            "frozen": tuple(entry.operator for entry in self.frozen),
+            "frozen_first": self.frozen_first,
+            "scalar": self.scalar,
+            "scalar_last": self.scalar_last,
+            "finish_last": self.finish_last,
+            "implicit_after": tuple(entry.operator for entry in self.implicit_after),
+        }
+
+    @property
+    def operators(self) -> tuple[str, ...]:
+        """All its term operators, each once."""
+        return tuple(dict.fromkeys(name for names in self.roles.values() for name in names))
 
 
 type ScheduleNode = (

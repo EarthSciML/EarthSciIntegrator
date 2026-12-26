@@ -320,6 +320,7 @@ mutable struct GroupedSubcycleNode <: Node
     probs::Vector{ToyProblem}
     limits::Vector{LimitSpec}
     resolution::Any
+    keep_chords::Bool
     after::Int
     tol::Union{Nothing, Tuple{Float64, Vector{Float64}}}
     reuse_jacobian::Symbol           # tolerance.reuse_jacobian: :off, :start (D219) or :trial (D273)
@@ -339,6 +340,11 @@ mutable struct GroupedSubcycleNode <: Node
 end
 # The groups' children have the same ids; the tree lists the first group's.
 children(n::GroupedSubcycleNode) = Node[n.children[1]]
+
+# Nested subcycles manage their own Jacobians.
+_needs_chords(n::Node) = any(_needs_chords, children(n))
+_needs_chords(n::SolveNode) = n.method.chord === :subcycle
+_needs_chords(::Union{SubcycleNode, AdaptiveSubcycleNode, GroupedSubcycleNode}) = false
 nodekind(::GroupedSubcycleNode) = "subcycle"
 
 # ---------------------------------------------------------------------------
@@ -577,7 +583,7 @@ function build_grouped_subcycle(spec::AbstractDict, prob::ToyProblem, id::String
     end
     order = _child_order(kids[1], spec["subcycle"], after, hold)
     return GroupedSubcycleNode(
-        id, kids, probs, lims, res, after, tol, reuse, hold, locate, order, errdofs, skipdofs, something(keeps, Vector{Int}[]),
+        id, kids, probs, lims, res, _needs_chords(kids[1]), after, tol, reuse, hold, locate, order, errdofs, skipdofs, something(keeps, Vector{Int}[]),
         [Dict{String, ControllerState}() for _ in 1:ng], gcells, 1, zeros(ng)
     )
 end
@@ -1157,8 +1163,10 @@ end
 
 """Group `γ`'s substeps over `[ta, tb]` at its cells (§18.5): `(u, n)`, or `nothing` if an earlier group failed."""
 function _run_group(run, gctx, node::GroupedSubcycleNode, γ, u, ta, tb, failed = nothing; profiled = nothing)
-    run_γ() = node.tol === nothing ? _group_limits!(run, gctx, node, γ, u, ta, tb, profiled, failed) :
-        _group_tolerance!(run, gctx, node, γ, u, ta, tb, profiled, failed)
+    run_γ() = with_kept_chords(node.keep_chords) do kept
+        node.tol === nothing ? _group_limits!(run, gctx, node, γ, u, ta, tb, profiled, failed, kept) :
+            _group_tolerance!(run, gctx, node, γ, u, ta, tb, profiled, failed, kept)
+    end
     # D278: the group owns `u`; its nodes write their targets into it.
     go() = task_local_storage(run_γ, :esi_group_owned, true)
     return node.cells[γ] === nothing ? go() : task_local_storage(go, :esi_group_cells, node.cells[γ])
@@ -1355,7 +1363,7 @@ function _shift_failure(err::RunFailure, shift)
 end
 
 """Group `γ`'s substeps under its limits (spec/methods.md §18.2)."""
-function _group_limits!(run, ctx, node::GroupedSubcycleNode, γ, u, ta, tb, profiled, failed)
+function _group_limits!(run, ctx, node::GroupedSubcycleNode, γ, u, ta, tb, profiled, failed, kept)
     child, prob, L, tape = node.children[γ], node.probs[γ], node.limits[γ], ctx.mode.tape
     a, n = ta, 0
     try
@@ -1368,6 +1376,7 @@ function _group_limits!(run, ctx, node::GroupedSubcycleNode, γ, u, ta, tb, prof
             b = isstop ? tb : a + h
             _solve_dt!(tape, n0, length(tape.records), b - a)
             u = _rest(run, ctx, node, child, history, u, a, b)
+            accept_chords!(kept)
             a, n = b, n + 1
         end
     finally
@@ -1459,7 +1468,7 @@ scaled RMS of their difference over the error elements is at most 1. The
 single substep runs on a scratch tape, and a rejected pair's records are
 removed; their changes to persistent state and run statistics are discarded.
 """
-function _group_tolerance!(run, ctx, node::GroupedSubcycleNode, γ, u, ta, tb, profiled, failed)
+function _group_tolerance!(run, ctx, node::GroupedSubcycleNode, γ, u, ta, tb, profiled, failed, kept)
     child, prob, L, tape = node.children[γ], node.probs[γ], node.limits[γ], ctx.mode.tape
     reltol, abstol = node.tol
     tol = Tolerances(reltol, abstol, node.errdofs[γ], nothing, node.skipdofs[γ])
@@ -1506,6 +1515,7 @@ function _group_tolerance!(run, ctx, node::GroupedSubcycleNode, γ, u, ta, tb, p
                 r0, history = _lead(run, ctx, node, child, at(us), a)
                 y = take(r0)
                 nlead = length(tape.records)
+                accept_chords!(kept)
                 # After an event, the regime of the switched iterate the event
                 # trial repeats: its end is in it by construction, which a fresh
                 # evaluation need not confirm where the regime comes of a solve
@@ -1538,6 +1548,8 @@ function _group_tolerance!(run, ctx, node::GroupedSubcycleNode, γ, u, ta, tb, p
                     fill!(f.pending, nothing)
                 end
                 run.pcur = pcur
+                # D310: what a discarded run formed is given up.
+                discard_chords!(kept)
                 return nothing
             end
             # Nothing of a trial remains: rejected, crossed, or a location iterate.
@@ -1648,22 +1660,16 @@ function _group_tolerance!(run, ctx, node::GroupedSubcycleNode, γ, u, ta, tb, p
                         # Right after an event, the elements it changed that
                         # change again are taken held, for the rest of the
                         # invocation.
-                        all_changed = locate_changed(loc, masks, regime, rb) .| locate_changed(loc, masks, regime, rmid)
-                        if pre_event !== nothing
-                            masks = locate_without_repeats(loc, masks, pre_event, regime, rb)
-                            masks = locate_without_repeats(loc, masks, pre_event, regime, rmid)
-                        end
-                        live = masks
-                        changed = locate_changed(loc, live, regime, rb) .| locate_changed(loc, live, regime, rmid)
+                        masks, all_changed, changed = locate_trial_changes(loc, masks, pre_event, regime, rb, rmid)
                         if any(changed)
                             # It crossed: located, neither accepted nor rejected.
                             discard_trial!()
-                            mon = locate_monitors(loc, live, changed, regime, rb)
-                            for x in locate_monitors(loc, live, changed, regime, rmid)
+                            mon = locate_monitors(loc, masks, changed, regime, rb)
+                            for x in locate_monitors(loc, masks, changed, regime, rmid)
                                 any(y -> y[1] == x[1] && y[2] == x[2], mon) || push!(mon, x)
                             end
                             location = _locate_regime(
-                                run, ctx, node, child, loc, live, mon, regime, rmid, rb, () -> at(y), history, a, b, ctrls, preset,
+                                run, ctx, node, child, loc, masks, mon, regime, rmid, rb, () -> at(y), history, a, b, ctrls, preset,
                                 discard_trial!, cancelled
                             )
                             location === nothing && return nothing
@@ -1704,6 +1710,7 @@ function _group_tolerance!(run, ctx, node::GroupedSubcycleNode, γ, u, ta, tb, p
                             us = yb
                             carried = (yb, hb, rb0, rb1, rb)
                         end
+                        accept_chords!(kept)
                         a, n = b, n + 2
                         pre_event = nothing
                         break
@@ -1712,6 +1719,9 @@ function _group_tolerance!(run, ctx, node::GroupedSubcycleNode, γ, u, ta, tb, p
                     _solve_dt!(tape, nm, nlead2, b - m)
                     hhat = event === nothing ? (b - a) / q : event.crossed_size
                     pre_event = event_from
+                    # D310: past a located switch the solves' equations are
+                    # others; each forms its own Jacobian again.
+                    pre_event === nothing ? accept_chords!(kept) : clear_chords!(kept)
                     us, a, n = y2, b, n + 2
                     break
                 end
@@ -1931,13 +1941,14 @@ end
 # functions has changed sign there (a regime with several values, which can
 # pass over one of them).
 function _several_switched(loc, masks, ra, at)
-    on(k, e) = masks[k] === nothing || masks[k][e]
     one = nothing
-    for k in eachindex(loc.located), e in eachindex(ra[k])
-        on(k, e) || continue
-        any(r -> reinterpret(UInt64, r[k][e]) != reinterpret(UInt64, ra[k][e]), at) || continue
-        one === nothing || return true
-        one = (k, e)
+    for k in eachindex(loc.located)
+        any(r -> _differ(masks[k], ra[k], r[k]), at) || continue
+        for e in _locate_elements(masks[k], ra[k])
+            any(r -> reinterpret(UInt64, r[k][e]) != reinterpret(UInt64, ra[k][e]), at) || continue
+            one === nothing || return true
+            one = (k, e)
+        end
     end
     one === nothing && return false
     k, e = one
@@ -1946,8 +1957,9 @@ function _several_switched(loc, masks, ra, at)
     for (j, of) in enumerate(loc.of)
         of == k || continue
         j += length(loc.located)
-        at_element(e) = on(j, e) && any(r -> side(r[j][e]) != side(ra[j][e]), at)
-        n += length(ra[j]) == length(ra[k]) ? at_element(e) : any(at_element, eachindex(ra[j]))
+        crossed(i) = any(r -> side(r[j][i]) != side(ra[j][i]), at)
+        elements = _locate_elements(masks[j], ra[j])
+        n += length(ra[j]) == length(ra[k]) ? e in elements && crossed(e) : any(crossed, elements)
     end
     return n > 1
 end
@@ -2175,18 +2187,28 @@ end
 function locate_masks(l::GroupLocate)
     s = locate_scope(l)
     s === nothing && return Any[nothing for _ in 1:(length(l.located) + length(l.of))]
-    F = _locate_document(l)
-    return Any[
-        e === nothing ? nothing : (m = fill(false, length(F.fdofs[k])); m[e] .= true; m)
-            for (k, e) in enumerate(s.elements)
-    ]
+    return Any[s.elements...]
 end
 
 """The located observeds whose values differ between `a` and `b` at the group's elements, bit for bit."""
-locate_changed(l::GroupLocate, masks, a, b) = Bool[
-    any(e -> (masks[k] === nothing || masks[k][e]) && reinterpret(UInt64, a[k][e]) != reinterpret(UInt64, b[k][e]), eachindex(a[k]))
-        for k in eachindex(l.located)
-]
+locate_changed(l::GroupLocate, masks, a, b) = Bool[_differ(masks[k], a[k], b[k]) for k in eachindex(l.located)]
+
+# Whether `a` and `b` differ, bit for bit, at an element `mask` holds (`nothing`:
+# all of them). A function barrier: the masks and the switching document's
+# values are untyped, and a comparison made on them dispatches and boxes at
+# every element.
+_locate_elements(mask, a) = mask === nothing ? eachindex(a) : mask
+_locate_elements(mask::AbstractVector{Bool}, a) = Iterators.filter(e -> mask[e], eachindex(a))
+_differ(mask, a, b) = any(e -> reinterpret(UInt64, a[e]) != reinterpret(UInt64, b[e]), _locate_elements(mask, a))
+
+function locate_trial_changes(loc, masks, pre_event, regime, rb, rmid)
+    changes(m) = locate_changed(loc, m, regime, rb) .| locate_changed(loc, m, regime, rmid)
+    all_changed = changes(masks)
+    pre_event === nothing && return masks, all_changed, all_changed
+    masks = locate_without_repeats(loc, masks, pre_event, regime, rb)
+    masks = locate_without_repeats(loc, masks, pre_event, regime, rmid)
+    return masks, all_changed, changes(masks)
+end
 
 """
 The masks with the elements the event `(pre, post)` switched that change
@@ -2195,22 +2217,21 @@ their switching functions of the same length (spec/methods.md §18.6).
 """
 function locate_without_repeats(l::GroupLocate, masks, (pre, post), a, b)
     nl = length(l.located)
-    out = Any[m === nothing ? nothing : copy(m) for m in masks]
-    function drop!(m, e, len)
-        out[m] === nothing && (out[m] = fill(true, len))
-        out[m][e] = false
-        return nothing
-    end
+    out = copy(masks)
     bits(r, k, e) = reinterpret(UInt64, r[k][e])
     for k in 1:nl
-        len = length(a[k])
-        for e in 1:len
-            (masks[k] !== nothing && !masks[k][e]) && continue
+        repeated = Set{Int}()
+        for e in _locate_elements(masks[k], a[k])
             bits(a, k, e) == bits(b, k, e) && continue
             bits(pre, k, e) == bits(post, k, e) && continue
-            drop!(k, e, len)
-            for (j, o) in enumerate(l.of)
-                o == k && length(a[nl + j]) == len && drop!(nl + j, e, len)
+            push!(repeated, e)
+        end
+        isempty(repeated) && continue
+        out[k] = Int[e for e in _locate_elements(masks[k], a[k]) if e ∉ repeated]
+        for (j, o) in enumerate(l.of)
+            m = nl + j
+            if o == k && length(a[m]) == length(a[k])
+                out[m] = Int[e for e in _locate_elements(masks[m], a[m]) if e ∉ repeated]
             end
         end
     end
@@ -2228,8 +2249,7 @@ function locate_monitors(l::GroupLocate, masks, changed, a, b)
     for (j, k) in enumerate(l.of)
         changed[k] || continue
         m = nl + j
-        for e in eachindex(a[m])
-            masks[m] === nothing || masks[m][e] || continue
+        for e in _locate_elements(masks[m], a[m])
             ga, gb = a[m][e], b[m][e]
             if ga != 0.0 && !isnan(ga)
                 s = sign(ga)
