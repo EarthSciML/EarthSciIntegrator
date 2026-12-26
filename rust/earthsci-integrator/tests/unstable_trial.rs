@@ -11,15 +11,17 @@ use earthsci_integrator_planner::{plan, Options};
 use serde_json::{json, Value};
 use std::path::Path;
 
-#[test]
-fn a_trial_with_a_non_finite_state_is_rejected() {
+// Profiling is process-wide.
+static PROFILE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn trial(start: i32, initial: f64, adaptive: bool) -> RunSpec<f64> {
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/conformance/plans/fixtures/toy_regime_switch");
     let read = |p: &Path| -> Value { serde_json::from_slice(&std::fs::read(p).unwrap()).unwrap() };
     let mut rc = read(&fixture.join("hold.run.json"));
     let mut model = read(&fixture.join(rc["model"].as_str().unwrap()));
     let model_box = &mut model["models"]["Box"];
-    model_box["variables"]["y"]["default"] = json!(-1000.0);
+    model_box["variables"]["y"]["default"] = json!(initial);
     let eq = model_box["equations"]
         .as_array_mut()
         .unwrap()
@@ -31,6 +33,12 @@ fn a_trial_with_a_non_finite_state_is_rejected() {
     let node = &mut rc["schedule"]["sequence"][0];
     node["limits"] = json!([{"max": 1.0}]);
     node["tolerance"]["abstol"] = json!({"Box.x": 1e-8, "Box.y": 1e6});
+    model["solver"]["time_span"]["start"] = json!(start);
+    if adaptive {
+        let leaf = &mut node["subcycle"]["sequence"][0];
+        leaf.as_object_mut().unwrap().remove("dt");
+        leaf["control"]["dt0"] = json!(0.1);
+    }
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("unstable_trial");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -41,7 +49,13 @@ fn a_trial_with_a_non_finite_state_is_rejected() {
         .and_then(|p| p.write(&dir.join("plan")))
         .unwrap();
     let lp = load_plan::<f64>(&dir.join("plan")).unwrap();
-    let spec = RunSpec::<f64>::with_problem(lp.problem, &lp.run_config, lp.tspan, None).unwrap();
+    RunSpec::<f64>::with_problem(lp.problem, &lp.run_config, lp.tspan, None).unwrap()
+}
+
+#[test]
+fn a_trial_with_a_non_finite_state_is_rejected() {
+    let _guard = PROFILE.lock().unwrap();
+    let spec = trial(0, -1000.0, false);
     let out = spec
         .forward_with_history(&spec.u0(), &spec.problem.p)
         .unwrap();
@@ -50,5 +64,32 @@ fn a_trial_with_a_non_finite_state_is_rejected() {
         if v == "Box.y" {
             assert!((y - 1e4f64.ln()).abs() <= 1e-2, "y {y}");
         }
+    }
+}
+
+#[test]
+fn only_fixed_steps_retry_before_reporting_the_leaf_failure() {
+    use earthsci_integrator::profile;
+    // exp(1000) overflows at every size. Start away from zero so the
+    // adaptive controller reaches machine precision after a few reductions.
+    let _guard = PROFILE.lock().unwrap();
+    for adaptive in [false, true] {
+        let spec = trial(1, 1000.0, adaptive);
+        profile::reset();
+        profile::set_enabled(true);
+        let err = spec
+            .forward_with_history(&spec.u0(), &spec.problem.p)
+            .err()
+            .unwrap();
+        profile::set_enabled(false);
+        let msg = err.to_string();
+        assert!(
+            msg.contains("leaf ") && msg.contains("(ROS2) returned Unstable"),
+            "{msg}"
+        );
+        let trials = profile::report()["subcycles"][0]["trials_by_group"][0]
+            .as_u64()
+            .unwrap();
+        assert!(if adaptive { trials == 1 } else { trials > 1 }, "{trials}");
     }
 }

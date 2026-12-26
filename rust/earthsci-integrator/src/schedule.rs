@@ -4863,6 +4863,9 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                                 self.tape_out[mark..].last(),
                                 Some(TapeRecord::Leaf {
                                     retcode: Retcode::Unstable,
+                                    // Adaptive exhaustion follows a rejected
+                                    // step. Fixed steps never reject internally.
+                                    rejected: 0,
                                     ..
                                 })
                             ) {

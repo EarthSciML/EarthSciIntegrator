@@ -1359,7 +1359,7 @@ function _shift_failure(err::RunFailure, shift)
     path = String(only(m.captures))
     shifted = _shift_path(path, shift)
     shifted === path && return err
-    return RunFailure(err.retcode, replace(err.msg, "($path)" => "($shifted)"; count = 1))
+    return RunFailure(err.retcode, replace(err.msg, "($path)" => "($shifted)"; count = 1), err.fixed_step)
 end
 
 """Group `γ`'s substeps under its limits (spec/methods.md §18.2)."""
@@ -1389,7 +1389,7 @@ end
 _unless_unstable(f) = try
     f()
 catch err
-    err isa RunFailure && err.retcode == "Unstable" ? err : rethrow()
+    err isa RunFailure && err.fixed_step && err.retcode == "Unstable" ? err : rethrow()
 end
 
 const _GROUP_GAMMA = 0.9

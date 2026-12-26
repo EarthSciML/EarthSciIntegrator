@@ -44,18 +44,48 @@ end
 _tt_substeps(run) = sum(sum(r.groups) for r in run.tape.records if r isa TT.SubcycleRecord)
 
 # As rust/earthsci-integrator/tests/unstable_trial.rs tests it.
-@testset "a trial with a non-finite state is rejected" begin
+function _tt_overflow(initial)
     c, model = _tt_config("hold"), _tt_model()
     box = model["models"]["Box"]
-    box["variables"]["y"]["default"] = -1000.0
+    box["variables"]["y"]["default"] = initial
     y = Dict("op" => "index", "args" => ["y", "i"])
     eq = only(e for e in box["equations"] if e["lhs"] isa AbstractDict && e["lhs"]["args"] == ["y"])
     eq["rhs"]["expr"] = Dict("op" => "-", "args" => [1.0e4, Dict("op" => "exp", "args" => [y])])
     node = c["schedule"]["sequence"][1]
     node["limits"] = Any[Dict("max" => 1.0)]
     node["tolerance"]["abstol"] = Dict("Box.x" => 1.0e-8, "Box.y" => 1.0e6)
-    run, pp, _ = _tt_run(c, model)
+    return c, model
+end
+
+@testset "a trial with a non-finite state is rejected" begin
+    run, pp, _ = _tt_run(_tt_overflow(-1000.0)...)
     @test all(isapprox(log(1.0e4); atol = 1.0e-2), _tt_values(run, pp, "Box.y"))
+end
+
+@testset "only fixed steps retry before reporting the leaf failure" begin
+    # exp(1000) overflows at every size. Start away from zero so the
+    # adaptive controller reaches machine precision after a few reductions.
+    for adaptive in (false, true)
+        c, model = _tt_overflow(1000.0)
+        model["solver"]["time_span"]["start"] = 1
+        if adaptive
+            leaf = c["schedule"]["sequence"][1]["subcycle"]["sequence"][1]
+            delete!(leaf, "dt")
+            leaf["control"]["dt0"] = 0.1
+        end
+        was_enabled = profile_enabled()
+        profile_reset!()
+        profile_enable!()
+        try
+            run, _, _ = _tt_run(c, model)
+            @test run.retcode == "Unstable"
+            @test occursin(r"leaf .* ended with Unstable", run.failure)
+            trials = only(profile_report()["subcycles"])["trials_by_group"][1]
+            @test adaptive ? trials == 1 : trials > 1
+        finally
+            profile_enable!(was_enabled)
+        end
+    end
 end
 
 @testset "tolerance.reuse_jacobian (D219)" begin

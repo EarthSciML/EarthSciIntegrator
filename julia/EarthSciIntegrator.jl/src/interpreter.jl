@@ -718,7 +718,9 @@ end
 struct RunFailure <: Exception
     retcode::String
     msg::String
+    fixed_step::Bool
 end
+RunFailure(retcode, msg) = RunFailure(retcode, msg, false)
 
 """
     tape_record(tape, key, R, ta, tb) -> R
@@ -823,7 +825,7 @@ function _advance!(
             out.record.retcode == "Success" && append!(run.pending_outputs, out.interior)
         end
         out.record.retcode == "Success" || throw(
-            RunFailure(out.record.retcode, "leaf $(node.id) ($path) ended with $(out.record.retcode) at $(something(out.record.failed_unit, "a unit"))")
+            RunFailure(out.record.retcode, "leaf $(node.id) ($path) ended with $(out.record.retcode) at $(something(out.record.failed_unit, "a unit"))", !is_adaptive(node))
         )
         return out.u
     end
@@ -853,7 +855,7 @@ function _advance!(
             append!(run.pending_outputs, out.interior)
         end
         out.record.retcode == "Success" ||
-            throw(RunFailure(out.record.retcode, "leaf $(node.id) ($path) ended with $(out.record.retcode)"))
+            throw(RunFailure(out.record.retcode, "leaf $(node.id) ($path) ended with $(out.record.retcode)", !is_adaptive(node)))
         return out.u
     else
         rec = tape_record(mode.tape, path, LeafRecord, ta, tb)
