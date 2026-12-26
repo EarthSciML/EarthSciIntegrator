@@ -28,6 +28,10 @@ using JSON
             @test ESI.plan_problem(dir, plan, nothing) isa ESI.PlanProblem
             @test_throws "plan_entry_unknown" ESI.plan_problem(dir, merge(plan, Dict("invented" => 1)), nothing)
             @test_throws "9.0.0" ESI.plan_problem(dir, merge(plan, Dict("esm_integrator" => "9.0.0")), nothing)
+            lifted = JSON.parsefile(joinpath(REPO, "tests", "conformance", "plans", "valid", "recorded-lift.plan.json"))
+            @test_throws "#377" ESI.plan_problem(dir, lifted, nothing)
+            write(path, JSON.json(lifted))
+            @test_throws "#377" ESI.plan_problem(dir)
             for (added, named) in ((["invented"], "invented"), (["zeta", "alpha"], "alpha"))
                 write(path, JSON.json(merge(plan, Dict(k => 1 for k in added))))
                 err = try
