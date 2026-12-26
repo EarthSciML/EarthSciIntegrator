@@ -686,6 +686,12 @@ def parse_adjoint(raw: Json, planned: Json | None = None) -> Adjoint:
     `planned` is the `checkpoint_schedule` of its plan, if it has one, which decides the kind of
     the schedule. One of 0 macro steps leaves the rest to `raw` (spec/plan.md §7.6).
     """
+    if "output" in raw:
+        if not any(entry.startswith("forcing:") for entry in raw["wrt"]):
+            raise _refusal(
+                "run_config_invalid", "/adjoint/output", "requires a forcing: entry in adjoint.wrt"
+            )
+        raise UnsupportedError("adjoint output")
     functional = raw["functional"]
     reduction: Literal["mean", "sum"] = "mean" if "mean" in functional else "sum"
     checkpoint = dict(raw.get("checkpoint", {}))
@@ -810,7 +816,7 @@ def parse_run_config(raw: Mapping[str, Any], problem: Problem) -> RunConfig:
     by the rules the specification gives for hand-written problems: a `linsolve` by
     spec/run-config.md §4.2, and a `dt_scope` of `global` by spec/toy-problems.md. What
     needs the planner raises `UnsupportedError`: an `"auto"` schedule or `alg`, an `imex`
-    partition by locality, `output` and `restart`.
+    partition by locality, `operators`, `output` and `restart`.
     """
     check_version(raw)
     defect = schema_problem(raw, "run-config")
@@ -818,7 +824,7 @@ def parse_run_config(raw: Mapping[str, Any], problem: Problem) -> RunConfig:
         raise ConfigError(f"run_config_invalid: {defect}")
     if raw["schedule"] == "auto":
         raise UnsupportedError("schedule 'auto', which the planner resolves")
-    for key in ("output", "restart"):
+    for key in ("operators", "output", "restart"):
         if key in raw:
             raise UnsupportedError(f"{key} of a hand-written problem")
     parameters = dict(zip(problem.param_names, problem.p.tolist(), strict=True))

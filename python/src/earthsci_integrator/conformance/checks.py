@@ -202,8 +202,8 @@ def _invariant(case: Case, result: ResultFile, rtol: float) -> CheckResult:
     problem = toy_problem(case.run_config["model"])
     if not problem.invariants:
         raise ValueError(f"case {case.id!r}: {problem.name} has no invariants")
-    values = result.u @ np.array(problem.invariants).T
-    start = problem.u0 @ np.array(problem.invariants).T
+    values = problem.invariant_values(result.u)
+    start = problem.invariant_values(problem.u0)
     drift = float(np.max(np.abs(values - start) / np.abs(start)))
     return _within(case, "invariant", drift, rtol, "largest relative drift")
 
@@ -266,7 +266,7 @@ def _toy_gradient(case: Case, check: Mapping[str, Any], results: Path) -> CheckR
     if made and {k: v.shape for k, v in made.items()} == {k: v.shape for k, v in toy.items()}:
         largest = {name: np.max(np.abs([made[name], toy[name]])) or 1.0 for name in made}
         difference = float(
-            max(np.max(np.abs(made[name] - toy[name])) / largest[name] for name in made)
+            np.max([np.max(np.abs(made[name] - toy[name])) / largest[name] for name in made])
         )
     return _within(case, "toy_gradient", difference, rtol, "largest scaled difference")
 

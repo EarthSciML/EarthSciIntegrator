@@ -155,7 +155,7 @@ def _steps_by_leaf(
     for leaf in clock.leaves:
         calls, _ = leaf.within(first, last)
         rows = leaf.first_step[calls.start : calls.stop + 1]
-        rejected = np.zeros(leaf.t.size, int)
+        rejected = np.broadcast_to(0, leaf.t.shape)
         steps[leaf.node] = _Steps(rows, leaf.t, leaf.h, rejected, clips_of(leaf.node))
     for node_id in context.recorded_leaves:
         own = np.flatnonzero(program.leaf == context.leaf_numbers[node_id])

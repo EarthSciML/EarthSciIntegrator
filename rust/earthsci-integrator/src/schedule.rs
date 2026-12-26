@@ -203,10 +203,15 @@ impl GroupTolerance {
 /// (D219, spec/methods.md §18.3).
 const W_METHODS: [&str; 1] = ["ROS2"];
 
+/// The location share of spec/methods.md §18.6: the share of a trial that
+/// bounds the location tolerance ([`location_tol`]) and that an event trial
+/// ends past its located switch (D303).
+const LOCATION_SHARE: f64 = 1e-8;
+
 /// The process's counts of located switches (spec/methods.md §18.6,
 /// D212): trials that crossed and were located, those of them at a
-/// sliding surface (taken held), location iterates, and locations at a
-/// jump (D228).
+/// sliding surface (taken held), location iterates, and the runs past a
+/// located switch (D303).
 static LOCATE_STATS: [std::sync::atomic::AtomicU64; 4] = [
     std::sync::atomic::AtomicU64::new(0),
     std::sync::atomic::AtomicU64::new(0),
@@ -214,8 +219,8 @@ static LOCATE_STATS: [std::sync::atomic::AtomicU64; 4] = [
     std::sync::atomic::AtomicU64::new(0),
 ];
 
-/// [`LOCATE_STATS`]: the locations at a jump (D228).
-pub fn located_jumps() -> u64 {
+/// [`LOCATE_STATS`]: the runs past a located switch (D303).
+pub fn located_margins() -> u64 {
     LOCATE_STATS[3].load(std::sync::atomic::Ordering::Relaxed)
 }
 
@@ -493,7 +498,7 @@ impl ActiveGroupLocate<'_> {
 /// to a fixed multiple of the time's resolution.
 pub fn location_tol(a: f64, b: f64) -> f64 {
     let e = earthsci_integrator_solvers::scalar::eps_f64(a.abs().max(b.abs()));
-    (100.0 * e).min(1e-8 * (b - a)).max(4.0 * e)
+    (100.0 * e).min(LOCATION_SHARE * (b - a)).max(4.0 * e)
 }
 
 /// `φ` of spec/methods.md §18.6: the smallest monitor at a state, `+∞`
@@ -519,34 +524,6 @@ fn run_phi(mon: &[(usize, usize, f64)], rm: &Regime, r: &Regime) -> f64 {
     } else {
         pm.min(pe)
     }
-}
-
-/// Whether a location's bracket is at a jump (spec/methods.md §18.6, D228).
-/// A monitor brackets a jump when it changes sign across the bracket and
-/// `|g_lo| + |g_hi| > ρ (|g_a| + |g_b|)`, with `ρ = sqrt(tol / h)`.
-/// A bracket containing both kinds of crossing is a jump. When there is
-/// no bracketed crossing, keep the jump fallback for monitored events.
-fn at_jump(
-    mon: &[(usize, usize, f64)],
-    ra: &Regime,
-    rb: &Regime,
-    rlo: &Regime,
-    rhi: &Regime,
-    rho: f64,
-) -> bool {
-    let mut continuous = false;
-    for &(m, e, s) in mon {
-        let (gl, gh) = (rlo.values[m][e], rhi.values[m][e]);
-        if s * gl > 0.0 && s * gh <= 0.0 {
-            let magnitude = gl.abs() + gh.abs();
-            let bound = rho * (ra.values[m][e].abs() + rb.values[m][e].abs());
-            if magnitude > bound {
-                return true;
-            }
-            continuous |= magnitude <= bound;
-        }
-    }
-    !mon.is_empty() && !continuous
 }
 
 /// Elementwise `a || b`.
@@ -4639,6 +4616,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
     ) -> Result<usize, Error> {
         let mut a = t0;
         let mut progress = crate::profile::GroupProgress::new(g);
+        let chords = crate::kept_chord::KeptChordScope::enter();
         while a != t1 {
             self.check_stop()?;
             let r0 = self.tape_out.len();
@@ -4649,6 +4627,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
             let b = if isstop { t1 } else { a + h };
             self.stamp_solves(r0..r1, b - a);
             self.rest(&gr.child, after, &mut history, u, a, b)?;
+            chords.accept();
             a = b;
             progress.substeps += 1;
         }
@@ -4728,6 +4707,8 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 .clone()
                 .map(|v| crate::leaf::JacReuseScope::enter::<T>(a, reuse_mode, v))
         };
+        // D310: a trial's solves start with the matrices its start holds.
+        let chords = crate::kept_chord::KeptChordScope::enter();
         let mut a = t0;
         let mut progress = crate::profile::GroupProgress::new(g);
         let mut proposal = f64::NAN;
@@ -4749,6 +4730,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                     let r0 = self.tape_out.len();
                     let history = self.lead(&gr.child, after, u, a)?;
                     let r1 = self.tape_out.len();
+                    chords.accept();
                     // After an event, the regime of the switched
                     // iterate the event trial repeats: its end is in it by
                     // construction, which a fresh evaluation need not
@@ -4792,6 +4774,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 }
                 this.occ = occ.clone();
                 this.p = params.clone();
+                chords.discard();
             };
             // D212: every leaf holds the located regimes at their values
             // at the trial's start.
@@ -5056,6 +5039,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                             // `u` holds the state the leading nodes left.
                             carried = Some((hb, rb0, rb1, rb));
                         }
+                        chords.accept();
                         a = b;
                         progress.substeps += 2;
                         pre_event = None;
@@ -5068,6 +5052,11 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                         None => (b - a) / q,
                     };
                     pre_event = event_from.take();
+                    if pre_event.is_some() {
+                        chords.clear();
+                    } else {
+                        chords.accept();
+                    }
                     a = b;
                     progress.substeps += 2;
                     break;
@@ -5146,12 +5135,13 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
     /// midpoint and at its end, and is discarded (`restore` to `mark`).
     /// [`SwitchLocator`](crate::locate::SwitchLocator) picks the iterates
     /// from `φ` over the monitors `mon` (the trial's at its midpoint `rm`
-    /// and end `rb`). Returns the bracket and the regime at the end of the
-    /// `hi` iterate (`rb` when no iterate switched), or, at a jump
-    /// ([`at_jump`], D228), the regime at the end of an iterate `tol` past
-    /// `hi` when that has switched. A bracket still wider
-    /// than the tolerance after 200 iterates ends the run with
-    /// `LocationFailure` (spec/methods.md §12).
+    /// and end `rb`). One more run, [`LOCATION_SHARE`] of the trial past
+    /// `hi`, then resolves the switches that rounding splits at `hi`
+    /// (D303). Returns `lo`, the size the event trial takes and the regime
+    /// at its end: those of the run past `hi` when its end has switched,
+    /// else `hi` and its iterate's (the crossed trial's when no iterate
+    /// switched). A bracket still wider than the tolerance after 200
+    /// iterates ends the run with `LocationFailure` (spec/methods.md §12).
     #[allow(clippy::too_many_arguments)]
     fn locate_regime(
         &mut self,
@@ -5180,35 +5170,38 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
             run_phi(mon, rm, &rb),
             !mon.is_empty(),
         );
-        let rb_far = rb.clone();
-        let mut rhi = rb;
-        // The end regime of the latest unswitched iterate (`ra` at size 0).
-        let mut rlo: Option<Regime> = None;
+        // Only the bracket search needs the midpoint regime.
+        macro_rules! iterate {
+            ($x:expr $(, $midpoint:ident)?) => {{
+                let (bx, mx) = (a + $x, a + $x / 2.0);
+                let trial = scope();
+                put_own(u, writes, y);
+                let role = reuse.and_then(|r| r.first_run::<T>());
+                self.rest(&gr.child, after, &mut history.to_vec(), u, a, mx)?;
+                drop(role);
+                let mut hm = self.lead(&gr.child, after, u, mx)?;
+                $($midpoint = l.eval(u, &self.p, mx)?;)?
+                let role = reuse.and_then(|r| r.second_run::<T>());
+                self.rest(&gr.child, after, &mut hm, u, mx, bx)?;
+                drop(role);
+                drop(trial);
+                self.lead(&gr.child, after, u, bx)?;
+                let r = l.eval(u, &self.p, bx)?;
+                restore(self, mark);
+                r
+            }};
+        }
+        let mut rhi = None;
         while let Some(x) = loc.next() {
             crate::lanes::count(&LOCATE_STATS[2], 1);
-            let (bx, mx) = (a + x, a + x / 2.0);
-            let trial = scope();
-            put_own(u, writes, y);
-            let role = reuse.and_then(|r| r.first_run::<T>());
-            self.rest(&gr.child, after, &mut history.to_vec(), u, a, mx)?;
-            drop(role);
-            let mut hm = self.lead(&gr.child, after, u, mx)?;
-            let rmx = l.eval(u, &self.p, mx)?;
-            let role = reuse.and_then(|r| r.second_run::<T>());
-            self.rest(&gr.child, after, &mut hm, u, mx, bx)?;
-            drop(role);
-            drop(trial);
-            self.lead(&gr.child, after, u, bx)?;
-            let r = l.eval(u, &self.p, bx)?;
-            restore(self, mark);
+            let rmx;
+            let r = iterate!(x, rmx);
             // D215: switched at its midpoint or its end.
             let switched = l.changed(masks, ra, &rmx).iter().any(|&c| c)
                 || l.changed(masks, ra, &r).iter().any(|&c| c);
             loc.update(x, switched, run_phi(mon, &rmx, &r));
             if switched {
-                rhi = r;
-            } else {
-                rlo = Some(r);
+                rhi = Some(r);
             }
         }
         if loc.hi() - loc.lo() > tol {
@@ -5219,46 +5212,22 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 loc.iterates()
             )));
         }
-        // Resolve roundoff-scale differences at a jump. Keep the probe
-        // within a location tolerance of the switched endpoint so the next
-        // trial still locates later events on the new trajectory.
+        // D303: at `hi` rounding decides which of the switches of one
+        // quantity have switched. Past it by the margin all have, and the
+        // event trial ends there.
         let h = b - a;
-        if at_jump(
-            mon,
-            ra,
-            &rb_far,
-            rlo.as_ref().unwrap_or(ra),
-            &rhi,
-            (tol / h).sqrt(),
-        ) {
-            let x = loc.hi() + tol;
-            let past = if x >= h {
-                rb_far
-            } else {
-                let (bx, mx) = (a + x, a + x / 2.0);
-                let trial = scope();
-                put_own(u, writes, y);
-                let role = reuse.and_then(|r| r.first_run::<T>());
-                self.rest(&gr.child, after, &mut history.to_vec(), u, a, mx)?;
-                drop(role);
-                let mut hm = self.lead(&gr.child, after, u, mx)?;
-                let role = reuse.and_then(|r| r.second_run::<T>());
-                self.rest(&gr.child, after, &mut hm, u, mx, bx)?;
-                drop(role);
-                drop(trial);
-                self.lead(&gr.child, after, u, bx)?;
-                let r = l.eval(u, &self.p, bx)?;
-                restore(self, mark);
-                r
-            };
+        let x = loc.hi() + (LOCATION_SHARE * h).max(tol);
+        let (x, past) = if x >= h {
+            (h, rb.clone())
+        } else {
             crate::lanes::count(&LOCATE_STATS[3], 1);
-            // Past the jump in the start's regime: no switch beyond the
-            // band, and the switched iterate's regime stands.
-            if l.changed(masks, ra, &past).iter().any(|&c| c) {
-                rhi = past;
-            }
+            (x, iterate!(x))
+        };
+        if l.changed(masks, ra, &past).iter().any(|&c| c) {
+            return Ok((loc.lo(), x, past));
         }
-        Ok((loc.lo(), loc.hi(), rhi))
+        // Back in the start's regime there: the switched iterate stands.
+        Ok((loc.lo(), loc.hi(), rhi.unwrap_or(rb)))
     }
 
     /// The size of a group's first step-doubling pair (spec/methods.md
@@ -6203,6 +6172,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 let path = self.path(id);
                 let spec = &self.sched.limits[*limits];
                 let (mut a, mut n) = (t0, 0usize);
+                let chords = crate::kept_chord::KeptChordScope::enter();
                 let replay_count = if *after > 0 {
                     match self.recorded(&path)? {
                         Some(TapeRecord::Subcycle { n, .. }) => Some(*n),
@@ -6285,6 +6255,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                             a,
                             b,
                         )?;
+                        chords.accept();
                         a = b;
                         n += 1;
                         continue;
@@ -6293,6 +6264,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                     let (h, _, isstop) = spec.step(u, &self.p, a, t1, "remaining")?;
                     let b = if isstop { t1 } else { a + h };
                     self.exec(child, u, a, b, false)?;
+                    chords.accept();
                     a = b;
                     n += 1;
                 }
@@ -6426,6 +6398,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 let path = self.path(id);
                 // Substep i covers [t0 + i·δ, t0 + (i+1)·δ], the last ending at t1.
                 let hs = delta / *n as f64;
+                let chords = crate::kept_chord::KeptChordScope::enter();
                 for k in 0..*n {
                     let a = t0 + k as f64 * hs;
                     let b = if k + 1 == *n {
@@ -6434,6 +6407,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                         t0 + (k + 1) as f64 * hs
                     };
                     self.exec(child, u, a, b, false)?;
+                    chords.accept();
                 }
                 self.check_subcycle(&path, t0, delta, *n, "the schedule")?;
                 self.tape_out.push(TapeRecord::Subcycle {
@@ -6506,6 +6480,9 @@ pub struct RunSpec<T: Scalar> {
     pub wrt_u0: bool,
     /// Per parameter: whether its gradient is requested.
     pub wrt_p: Vec<bool>,
+    /// The data-fed parameters whose gradients are requested
+    /// (`forcing:` entries of `wrt`, D286), ascending.
+    pub wrt_forcing: Vec<String>,
     /// Whether a forward run keeps its history: a checkpoint at every
     /// macro-step boundary and the whole tape (spec/tape.md §4), which a
     /// replay or the adjoint needs. Default `false`. Adjoint runs and
@@ -6720,10 +6697,16 @@ impl<T: Scalar> RunSpec<T> {
         saveat: Option<&[f64]>,
         tstops: &[f64],
     ) -> Result<Self, Error> {
-        for (k, v) in [("partition", &rc.partition), ("precision", &rc.precision)] {
-            if v.is_some() {
-                return Err(Error::Unimplemented(format!("run config key {k:?} at M1")));
-            }
+        if rc.partition.is_some() {
+            return Err(Error::Unimplemented(
+                "run config key \"partition\" at M1".into(),
+            ));
+        }
+        if rc.precision.is_some() {
+            return Err(Error::Unimplemented(format!(
+                "run config key \"precision\" without a plan: {}",
+                crate::F64_ONLY
+            )));
         }
         // The filesystem plan loader puts the resolved wire format in the
         // existing output slot. Raw run-config sinks still need planning.
@@ -6824,6 +6807,7 @@ impl<T: Scalar> RunSpec<T> {
 
         // Adjoint settings.
         let mut wrt_u0 = false;
+        let mut wrt_forcing: Vec<String> = Vec::new();
         let mut wrt_p = vec![false; problem.p.len()];
         let mut functional = None;
         // Output times: exactly `saveat`, default the end alone; the end is
@@ -6902,12 +6886,28 @@ impl<T: Scalar> RunSpec<T> {
                             "wrt {w:?} matches no field of the problem (a planned problem holds a field when loaded with it, DataOptions::fields)"
                         )));
                     }
+                } else if let Some(pat) = w.strip_prefix("forcing:") {
+                    // A data-fed parameter some operator reads (spec/adjoint.md
+                    // §6.3, D286): its gradient per provider record.
+                    let read = crate::planned::forcing_read(
+                        &schedule,
+                        problem.initial_condition.as_deref(),
+                    );
+                    let hit: Vec<&String> = read.iter().filter(|n| glob(pat, n)).collect();
+                    if hit.is_empty() {
+                        return Err(Error::Config(format!(
+                            "wrt {w:?} matches no data-fed parameter the run reads"
+                        )));
+                    }
+                    wrt_forcing.extend(hit.into_iter().cloned());
                 } else {
-                    return Err(Error::Unimplemented(format!(
-                        "wrt {w:?}: forcing gradients are not implemented (spec/adjoint.md §6.3)"
+                    return Err(Error::Config(format!(
+                        "wrt {w:?} is not u0, params:, fields: or forcing: (spec/run-config.md §8)"
                     )));
                 }
             }
+            wrt_forcing.sort();
+            wrt_forcing.dedup();
             if wrt_p.iter().any(|&selected| selected) {
                 for leaf in &schedule.leaves {
                     for op in &leaf.ops {
@@ -6919,6 +6919,25 @@ impl<T: Scalar> RunSpec<T> {
                             return Err(Error::Config(format!(
                                 "leaf {}: operator {}: parameter {:?} is outside the plan's adjoint parameter axis",
                                 leaf.id, op.name(), problem.param_names[k]
+                            )));
+                        }
+                    }
+                }
+            }
+            if !wrt_forcing.is_empty() {
+                for leaf in &schedule.leaves {
+                    for (k, op) in leaf.ops.iter().enumerate() {
+                        let in_w = leaf.imex_implicit.get(k).copied().unwrap_or(true);
+                        let missing = op
+                            .as_any()
+                            .and_then(|op| op.downcast_ref::<crate::planned::PlannedOperator>())
+                            .and_then(|op| {
+                                op.missing_forcing_product(&leaf.method, in_w, &wrt_forcing)
+                            });
+                        if let Some(kind) = missing {
+                            return Err(Error::Config(format!(
+                                "leaf {}: operator {} reads a parameter of the forcing gradient and does not provide {kind}, which the adjoint needs",
+                                leaf.id, op.name()
                             )));
                         }
                     }
@@ -7266,6 +7285,7 @@ impl<T: Scalar> RunSpec<T> {
             functional,
             wrt_u0,
             wrt_p,
+            wrt_forcing,
             history: false,
             record_recoveries: false,
             checkpoint_dir: None,
@@ -7774,6 +7794,11 @@ impl<T: Scalar> RunSpec<T> {
             rhs_calls: counts[2],
             integral: 0.0,
         };
+        // D286: a forcing gradient's epochs and the records each buffer
+        // holds, recorded before the first invocation (spec/tape.md §2).
+        if !self.wrt_forcing.is_empty() {
+            out.tape.epochs = self.forcing_epochs()?;
+        }
         out.save_checkpoint(initial, true)?;
         let index = tape.map(|tp| tp.index());
         // A replay with limits holds the macro steps recorded on the tape.
@@ -7923,6 +7948,7 @@ impl<T: Scalar> RunSpec<T> {
             } else {
                 let (a, r) = Tape {
                     records: mo.records,
+                    epochs: Vec::new(),
                 }
                 .step_counts();
                 out.accepted += a;
@@ -8574,21 +8600,6 @@ mod tests {
             error,
             Error::Run("0/é#1: failure at 0/é#5 while evaluating 0/é#10".to_owned())
         );
-    }
-
-    #[test]
-    fn a_continuous_crossing_does_not_hide_a_jump_in_the_same_bracket() {
-        let regime = |a, b, c| Regime {
-            values: vec![vec![a], vec![b], vec![c]],
-            held: None,
-        };
-        let ra = regime(0.5, 0.25, 0.75);
-        let rb = regime(-0.5, -0.25, -0.25);
-        let rlo = regime(0.5, 1e-10, 0.25);
-        let rhi = regime(-0.5, -1e-10, 0.25);
-        let (jump, crossing, later) = ((0, 0, 1.0), (1, 0, 1.0), (2, 0, 1.0));
-        assert!(at_jump(&[crossing, jump], &ra, &rb, &rlo, &rhi, 1e-6));
-        assert!(!at_jump(&[crossing, later], &ra, &rb, &rlo, &rhi, 1e-6));
     }
 
     #[test]

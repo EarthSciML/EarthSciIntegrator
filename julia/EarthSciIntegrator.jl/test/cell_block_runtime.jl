@@ -11,6 +11,14 @@ using JSON
 
 const CB = EarthSciIntegrator
 
+struct CountedReads <: AbstractVector{Int}
+    values::AbstractVector{Int}
+    reads::Base.RefValue{Int}
+end
+CountedReads(v) = CountedReads(v, Ref(0))
+Base.size(v::CountedReads) = size(v.values)
+Base.getindex(v::CountedReads, i::Int) = (v.reads[] += 1; v.values[i])
+
 @testset "cell block LU" begin
     # Three blocks of sizes 3, 1 and 4 interleaved over 8 DOFs.
     blocks = [[1, 4, 6], [2], [3, 5, 7, 8]]
@@ -338,8 +346,12 @@ end
         fields[findfirst(==(:points), names)] = [collect(op.points); (1, 2, 1)]
         bad = CB.PlannedOperator(fields...)
         L = op.layout
-        vars = sort!(collect(keys(L.offset)))
-        why = CB.cell_block_structure([bad], L, leaf.loc, vars, length(leaf.dofs))
+        # A first point at distance one rules out interleaving immediately.
+        fields[findfirst(==(:points), names)] = [(1, 2, 1); collect(op.points)]
+        loc = CountedReads(leaf.loc)
+        @test CB.interleaved_blocks(CB.PlannedOperator(fields...), loc, leaf.dofs) === nothing
+        @test loc.reads[] <= 4
+        why = CB.cell_block_structure([bad], L, leaf.loc, CB.dofs_by_variable(L, leaf.dofs), leaf.dofs)
         @test why == "operator cond: entry (2, 1) couples cell blocks 2 and 1"
         for solver in ("block_lu", "sparse_block_lu")
             err = try
@@ -362,7 +374,7 @@ end
 # Against dense_lu and block_lu without pivoting, to roundoff, on a leaf over
 # every cell and on a grouped subcycle; and on the cell-scoped leaf of
 # pointwise_chemistry.
-function _network_run(linsolve; grouped = false, n = 12, theta = nothing)
+function _with_network_plan(f, linsolve; grouped = false, n = 12, theta = nothing)
     r = theta === nothing ? [0.3 * 10.0^(5 * (i - 1) / (n - 1)) for i in 1:n] : fill(0.7, n)
     x(v) = Dict("op" => "index", "args" => [v, "i"])
     op(o, a...) = Dict("op" => o, "args" => collect(Any, a))
@@ -412,6 +424,12 @@ function _network_run(linsolve; grouped = false, n = 12, theta = nothing)
         write(input, JSON.json(config))
         out = joinpath(dir, "plan")
         CB.write_plan(CB.plan(input), out)
+        f(out)
+    end
+end
+
+function _network_run(linsolve; kwargs...)
+    return _with_network_plan(linsolve; kwargs...) do out
         run, _ = CB.build_plan_run(out)
         CB.forward!(run; history = true)
         run
@@ -519,4 +537,186 @@ end
     K = CB.factor_W(jac(1.0, 3), 4.0, ls)
     @test CB.issuccess_lu(K)
     @test K.elim == [1, 2, 3]
+end
+
+# A leaf restricted to a group (D196) is bound once per group, so binding it
+# must cost the group's elements: going through the whole domain for each
+# group costs the square of the cells.
+@testset "whole leaf cell IDs are indexed once" begin
+    for n in (12, 96)
+        ids = CountedReads(collect(1:n))
+        @test CB.cell_blocks(repeat(1:n, 3), ids) == [[i, i + n, i + 2n] for i in 1:n]
+        @test ids.reads[] <= n
+    end
+end
+
+"""What a leaf's binding finds, by going through every element of the model and every Jacobian point of `op`."""
+function _scanned_leaf(op, L, loc, n)
+    dofs(x) = (L.offset[x] + 1):(L.offset[x] + prod(L.extents[x]))
+    vars = [x for x in sort!(collect(keys(L.offset))) if any(d -> loc[d] > 0, dofs(x))]
+    elements = [findall(d -> loc[d] > 0, dofs(x)) for x in vars]
+    same = allequal(L.extents[x] for x in vars) && allequal(elements)
+    points = [(k, loc[r], loc[c]) for (k, (_, r, c)) in enumerate(op.points) if loc[r] > 0 && loc[c] > 0]
+    ncells = gcd(n, (abs(r - c) for (_, r, c) in points)...)
+    # The cell axis is each variable's first.
+    blocks = Dict{Int, Vector{Int}}()
+    for (x, es) in zip(vars, elements), e in es
+        push!(get!(() -> Int[], blocks, (e - 1) % first(L.extents[x])), loc[L.offset[x] + e])
+    end
+    return (;
+        held = [(x, loc[first(dofs(x)) + first(es) - 1]:loc[first(dofs(x)) + last(es) - 1]) for (x, es) in zip(vars, elements)],
+        block = same ? CB.BlockDiagonalStructure(length(first(elements)), length(vars)) : CB.DenseStructure(),
+        points, interleaved = ncells > 1 ? CB.BlockDiagonalStructure(ncells, n ÷ ncells) : nothing,
+        blocks = [sort!(blocks[c]) for c in sort!(collect(keys(blocks)))],
+    )
+end
+
+"""`f(plan directory)` for `n` cells: six species of one shape, or with `mixed` states of two shapes."""
+function _with_grouped_theta_plan(f, mixed, n)
+    mixed || return _with_network_plan(f, "static_block_lu"; grouped = true, n, theta = 0.5)
+    return _with_cell_block_plan(
+        f, "rodas4"; configure! = function (model, config)
+            model["index_sets"]["lev"]["size"] = n
+            model["models"]["Cond"]["variables"]["s"]["default"] = fill(0.5, n)
+            return config["schedule"] = Dict(
+                "id" => "groups", "group" => ["lev"], "limits" => [Dict("max" => 2)], "resolution" => "none",
+                "subcycle" => Dict("leaf" => "cond", "alg" => "Theta", "theta" => 0.5, "dt" => 0.005)
+            )
+        end
+    )
+end
+
+@testset "a two-species leaf scans bands in order on a five-species grid" for n in (64, 512)
+    dofs = 1:2n
+    loc = [collect(dofs); zeros(Int, 3n)]
+    pts = [(1, r, r) for r in 1:5n]
+    append!(pts, [(2, r, r + n) for r in 1:n])
+    rows = CB.DeferredBuild{Tuple{Vector{Int}, Vector{Int}}}(() -> CB.points_by_row(pts, 5n))
+    projected = CB._leaf_points((; by_row = rows), pts, loc, dofs)
+    @test projected == [(k, r, c) for (k, (_, r, c)) in enumerate(pts) if r in dofs]
+    # A scan avoids sorting a growing number of interleaved band points.
+    @test rows.value === nothing
+end
+
+@testset "a group's leaf is bound at its own elements ($(mixed ? "two shapes" : "one shape"))" for mixed in (false, true)
+    counts = map((12, 96)) do n
+        _with_grouped_theta_plan(mixed, n) do plan
+            pp = CB.plan_problem(plan)
+            op = only(values(pp.prob.operators))
+            L, N = op.layout, pp.prob.N
+            loads = N ÷ n                              # a group's elements, one cell's
+            keeps = first(CB.group_dofs(L, Dict(x => [1] for x in keys(L.offset)), "groups"))
+            probs = CB.restrict_problems(pp.prob, keeps)
+            @test all(only(values(q.operators)).writes == filter(in(keep), op.writes) for (q, keep) in zip(probs, keeps))
+            reads = Dict{Symbol, Int}()
+            for prob in (pp.prob, probs[2], probs[end])
+                o = only(values(prob.operators))
+                leaf = CB.leaf_state([o], N, "root")
+                nleaf = length(leaf.dofs)
+                @test nleaf == (prob === pp.prob ? N : loads)
+                want = _scanned_leaf(o, L, leaf.loc, nleaf)
+                empty!(reads)
+                function counted(f, name)
+                    dofs, loc = CountedReads(leaf.dofs), CountedReads(leaf.loc)
+                    out = f(dofs, loc)
+                    reads[name] = dofs.reads[] + loc.reads[]
+                    return out
+                end
+                held = counted((dofs, _) -> CB.dofs_by_variable(L, dofs), :variables)
+                @test held == want.held
+                @test counted((dofs, loc) -> CB.leaf_points(o, loc, dofs), :points) == want.points
+                if nleaf < N
+                    rows = map(CountedReads, CB.resolve(o.by_row))
+                    indexed = (; by_row = CB.DeferredBuild{typeof(rows)}(() -> rows))
+                    @test CB._leaf_points(indexed, CB.point_vector(o.points), leaf.loc, leaf.dofs) == want.points
+                    reads[:row_index] = sum(v.reads[] for v in rows)
+                    @test first(rows).reads[] == 2nleaf
+                end
+                @test counted((dofs, _) -> CB.block_structure(L, held, dofs), :block) == want.block
+                @test counted((dofs, loc) -> CB.interleaved_blocks(o, loc, dofs), :interleaved) == want.interleaved
+                if mixed
+                    s = counted((dofs, loc) -> CB.cell_block_structure([o], L, loc, held, dofs), :cell_block)
+                    @test s isa CB.CellBlockStructure && s.blocks == want.blocks
+                end
+                # What the binding itself chooses, with and without a block solver.
+                bound(; kw...) = only(first(CB.bind_planned_leaf([o], prob, "root"; kw...)))
+                b = bound(; interleave = true)
+                @test collect(b.points) == want.points
+                @test CB.structure(b) == (want.block isa CB.DenseStructure ? something(want.interleaved, want.block) : want.block)
+                b = bound(; block_solver = "block_lu")
+                @test mixed ? CB.structure(b).blocks == want.blocks : CB.structure(b) == want.block
+            end
+            reads                                      # the last group's
+        end
+    end
+    @test counts[1][mixed ? :interleaved : :block] > 0
+    # Eight times the cells: the same work for one group.
+    for (name, few) in counts[1]
+        @testset "$name" begin
+            @test counts[2][name] <= 2 * few
+        end
+    end
+    # A run of the grouped plan binds each group's leaf this way.
+    run = _with_grouped_theta_plan(mixed, 12) do plan
+        run, _ = CB.build_plan_run(plan)
+        CB.forward!(run)
+        run
+    end
+    @test run.retcode == "Success"
+    @test length(_cb_leaves(run.root)) == 12
+end
+
+@testset "threaded sparse groups leave the parent LU buffer untouched" begin
+    _with_network_plan("sparse_block_lu"; grouped = true, n = 4) do out
+        run, _ = CB.build_plan_run(out; threads = 2)
+        scratch = fill!(CB._block_work(Float64, 36), NaN)
+        CB.forward!(run)
+        @test run.retcode == "Success"
+        @test all(isnan, scratch)
+    end
+end
+
+@testset "sparse pattern allocation scales with the number of cells" begin
+    pattern(n) = CB.SparseBlockPattern(CB.BlockDiagonalStructure(n, 1), n, Int[], Int[])
+    pattern(1)
+    small = @allocated pattern(256)
+    large = @allocated pattern(2048)
+    @test large <= 16 * small
+end
+
+@testset "a sparse Jacobian's entries are summed whatever order they come in" begin
+    s = CB.cell_block_layout(5, [[1, 3, 5], [2, 4]])
+    ls = CB.LinsolveSpec(:sparse_block_lu, true)
+    entries = [(3, 1, 2.0), (3, 5, -3.0), (5, 1, 1.0), (5, 3, -1.0), (1, 3, 2.0), (3, 1, 0.25), (1, 5, 1.0), (2, 4, 0.5)]
+    function jac(list)
+        J = CB.jacobian_storage(ls, s, Float64, 5)
+        foreach(e -> CB.addentry!(J, e...), list)
+        return J
+    end
+    dense(list) = (A = zeros(5, 5); foreach(((i, j, v),) -> A[i, j] += v, list); A)
+    stored(J) = [CB._entry(J, i, j) for i in 1:5, j in 1:5]
+    first_ = jac(entries)
+    @test stored(first_) == dense(entries)
+    # The same entries in the same order take the pattern found before.
+    again = jac(entries)
+    @test CB.seal!(again) === CB.seal!(first_)
+    # Only sealing reveals that the tracked pattern is too long.
+    prefix = jac(entries[1:4])
+    @test prefix.tracked === CB.seal!(first_)
+    @test stored(prefix) == dense(entries[1:4])
+    # Another order, one more, and one that leaves the pattern half way.
+    for list in (reverse(entries), [entries; (4, 2, 7.0)], [entries[1:3]; (1, 5, 4.0); entries[4:end]])
+        @test stored(jac(list)) == dense(list)
+    end
+    # Entries added after the matrix was read, to it and not to its copy.
+    copied = CB._jac_snapshot(again)
+    CB.addentry!(again, 4, 2, 7.0)
+    @test stored(again) == dense([entries; (4, 2, 7.0)])
+    @test stored(copied) == dense(entries)
+    @test_throws ArgumentError CB.addentry!(jac(entries[1:3]), 1, 2, 1.0)
+    # A factorization leaves the Jacobian and its W as they are.
+    W = CB.form_W(copied, 40.0)
+    before = copy(W.nz)
+    @test CB.issuccess_lu(CB.lu_factor(W, true))
+    @test W.nz == before && stored(copied) == dense(entries)
 end

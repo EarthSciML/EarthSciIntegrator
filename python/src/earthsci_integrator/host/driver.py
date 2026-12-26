@@ -55,6 +55,7 @@ from .checkpoints import (
     checkpoint_capacity,
     checkpoint_interval,
     drain_checkpoints,
+    drain_rows,
     kept_boundaries,
 )
 from .forcing import DeviceForcing
@@ -169,9 +170,9 @@ class Stepper:
         steps = [leaf.within(first, done)[1] for leaf in clock.leaves]
         end = trajectory.checkpoints[-1]
         if context.has_limited_steps:
-            due = (spec.output_times > start.t) & (spec.output_times <= end.t)
+            due = slice(*np.searchsorted(spec.output_times, [start.t, end.t], side="right"))
         else:
-            due = (clock.output_steps > first) & (clock.output_steps <= done)
+            due = slice(*np.searchsorted(clock.output_steps, [first, done], side="right"))
         recorded = trajectory.recorded
         return ForwardRun(
             times=np.concatenate([[start.t], spec.output_times[due]]),
@@ -274,8 +275,9 @@ def _refuse_unsupported(spec: RunSpec) -> None:
 
 
 def _vector(name: str, given: np.ndarray | None, default: np.ndarray) -> np.ndarray:
-    """Return the caller's vector, or a default of the same shape and element type."""
-    vector = np.array(default if given is None else given, dtype=default.dtype)
+    """Return the caller's vector, or its default, with the shape checked."""
+    dtype = np.float64 if name == "p" else default.dtype
+    vector = np.array(default if given is None else given, dtype=dtype)
     if vector.shape != default.shape:
         raise ConfigError(f"{name} has shape {vector.shape}, and the problem's has {default.shape}")
     return vector
@@ -363,7 +365,7 @@ class Program:
         # A stop ends every macro step that has samples, so one macro step's are enough.
         samples = np.bincount(clock.output_steps[clock.output_inside], minlength=1).max()
         many = max(_LEAST_STEP_RECORDS, _STEP_RECORDS_PER_MACRO_STEP * self._most_steps)
-        steps = many if context.recorded_leaves else 0
+        steps = many if context.options.history and context.recorded_leaves else 0
         clips = _CLIP_RECORDS if context.clip_bytes else 0
         intervals = self._most_steps if context.has_limited_steps else 0
         repeated = {node.id for each in context.chosen_subcycles for node in walk(each.child)}
@@ -592,7 +594,7 @@ class Program:
             made = _drain(carry.records, fill)
             steps, clips = made.steps, made.clips
             # Numbered from the first of the calls on, not from this one.
-            if invocations.size:
+            if history and invocations.size:
                 before = np.full(invocations.size, rows_before)
                 for leaf in clock.leaves:
                     before[context.leaf_numbers[leaf.node]] = leaf.within(done, done)[1].start
@@ -614,10 +616,12 @@ class Program:
                 carry = self._with_buffers(carry)
             if completed and t == until:
                 limited = context.has_limited_steps
-                due = clock.output_times == t if limited else clock.output_steps == done
-                if np.any(due):
-                    inside = int(np.count_nonzero(due & clock.output_inside))
-                    at_end = int(np.count_nonzero(due)) - inside
+                ends, now = (clock.output_times, t) if limited else (clock.output_steps, done)
+                first = np.searchsorted(ends, now, side="left")
+                end = np.searchsorted(ends, now, side="right")
+                if first < end:
+                    inside = int(np.count_nonzero(clock.output_inside[first:end]))
+                    at_end = int(end - first) - inside
                     states.append(
                         np.asarray(_due_states(carry.records.samples, carry.u, inside, at_end))
                     )
@@ -697,23 +701,14 @@ class _Drained(NamedTuple):
 def _drain(records: Records, fill: np.ndarray) -> _Drained:
     """Return what a call recorded, copied to the host."""
 
-    def rows[T](buffer: T, count: int) -> T:
-        # A buffer without rows in use stays where it is.
-        return jax.tree.map(
-            lambda x: (
-                np.array(np.asarray(x)[:count]) if count else np.empty((0, *x.shape[1:]), x.dtype)
-            ),
-            buffer,
-        )
-
     recorded, maps = fill[MASKS:].tolist(), len(records.masks)
     return _Drained(
-        steps=rows(records.steps, fill[STEPS]),
-        recoveries=rows(records.recoveries, fill[RECOVERIES]),
-        clips=rows(records.clips, fill[CLIPS]),
-        intervals=rows(records.intervals, fill[INTERVALS]),
-        masks=tuple(map(rows, records.masks, recorded[:maps])),
-        solutions=tuple(map(rows, records.solutions, recorded[maps:])),
+        steps=drain_rows(records.steps, fill[STEPS]),
+        recoveries=drain_rows(records.recoveries, fill[RECOVERIES]),
+        clips=drain_rows(records.clips, fill[CLIPS]),
+        intervals=drain_rows(records.intervals, fill[INTERVALS]),
+        masks=tuple(map(drain_rows, records.masks, recorded[:maps])),
+        solutions=tuple(map(drain_rows, records.solutions, recorded[maps:])),
     )
 
 

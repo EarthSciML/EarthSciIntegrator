@@ -155,6 +155,86 @@ fn fold<'a>(terms: impl IntoIterator<Item = &'a Expr>) -> Option<Value> {
     }
 }
 
+/// §6.15 (D287): the initial-condition document of the right-hand-side
+/// document `rhs`, the same document with each state's equation `D(x)`
+/// set to its `ic` expression, or to its zero right-hand side when it has
+/// none, and no `ic` equations. Evaluated at $t_0$, its right-hand side is
+/// the initial state the `ic` equations give, so its products with respect
+/// to the parameters and the data-fed parameters are those of the initial
+/// state.
+///
+/// The data-fed parameters the `ic` equations read are declared with their
+/// `data` rule, with their sources' stubs (§6.3), even when no term of the
+/// operator reads them: the document reads them, as the initial state does.
+pub fn initial_document(info: &ModelInfo, rhs: &Value) -> Result<Value> {
+    let mut doc = rhs.clone();
+    let fed: BTreeSet<String> = crate::model::ic_reads(&info.flat)
+        .into_iter()
+        .filter(|p| info.data_fed.contains_key(p))
+        .collect();
+    if let Some(Value::Object(models)) = doc.get_mut("models") {
+        for m in models.values_mut() {
+            initial_model(info, m)?;
+        }
+        for p in &fed {
+            let d = &info.data_fed[p];
+            let parts: Vec<&str> = p.split('.').collect();
+            let decl = declaration_mut(models, &parts).ok_or_else(|| {
+                PlanError::Internal(format!(
+                    "the initial-condition document: no declaration of {p}, which an ic equation reads"
+                ))
+            })?;
+            decl["update"] = json!({
+                "kind": "data",
+                "source": d.source,
+                "from": {"file_variable": d.file_variable},
+            });
+        }
+    }
+    if let Some(Value::Object(stubs)) = data_sources_stub(info, &fed) {
+        let out = doc
+            .as_object_mut()
+            .ok_or_else(|| {
+                PlanError::Internal("the initial-condition document is not an object".into())
+            })?
+            .entry("data_sources")
+            .or_insert_with(|| json!({}));
+        if let Value::Object(out) = out {
+            for (k, v) in stubs {
+                out.entry(k).or_insert(v);
+            }
+        }
+    }
+    Ok(doc)
+}
+
+fn initial_model(info: &ModelInfo, model: &mut Value) -> Result<()> {
+    let is = |e: &Value, op: &str| e["lhs"]["op"] == op;
+    if let Some(Value::Array(eqs)) = model.get_mut("equations") {
+        let mut ics = BTreeMap::new();
+        for e in eqs.iter().filter(|e| is(e, "ic")) {
+            let x = e["lhs"]["args"][0].as_str().ok_or_else(|| {
+                PlanError::Internal(format!(
+                    "the initial-condition document: an ic equation of an element ({})",
+                    e["lhs"]
+                ))
+            })?;
+            ics.insert(x.to_string(), e["rhs"].clone());
+        }
+        eqs.retain(|e| !is(e, "ic"));
+        for e in eqs.iter_mut().filter(|e| is(e, "D")) {
+            let x = e["lhs"]["args"][0].as_str().unwrap_or_default().to_string();
+            e["rhs"] = ics.get(&x).cloned().unwrap_or_else(|| zero(info, &x));
+        }
+    }
+    if let Some(Value::Object(subs)) = model.get_mut("subsystems") {
+        for s in subs.values_mut() {
+            initial_model(info, s)?;
+        }
+    }
+    Ok(())
+}
+
 /// A state equation's left-hand side, `D(x)` on the whole state.
 fn d_of(x: &str) -> Value {
     json!({"op": "D", "args": [x], "wrt": "t"})
@@ -755,14 +835,29 @@ pub fn jacobian_document(sv: &SysView, entries: &[JacEntry]) -> Result<Value> {
 /// same document: the reverse sweep through the observed graph, with use
 /// nodes for operator references.
 pub fn parameter_product(sv: &SysView) -> Result<(Value, Value)> {
+    product(sv, earthsci_astdiff::Wrt::Parameters, None)
+}
+
+/// §6.6 (D286): EarthSciASTDiff's `vjp` product on the forcing axis of the
+/// view `sv` of a right-hand-side document, the axis the data-fed
+/// parameters `forcing` (code-point order), written as
+/// [`parameter_product`] writes its document.
+pub fn forcing_product(sv: &SysView, forcing: &[String]) -> Result<(Value, Value)> {
+    product(sv, earthsci_astdiff::Wrt::Forcing, Some(forcing))
+}
+
+fn product(
+    sv: &SysView,
+    wrt: earthsci_astdiff::Wrt,
+    forcing: Option<&[String]>,
+) -> Result<(Value, Value)> {
     let msg =
         |e: earthsci_astdiff::BandError| PlanError::Internal(format!("vjp_document: {}", e.0));
-    let (mut doc, io) = earthsci_astdiff::vjp_document_view(
-        sv,
-        earthsci_astdiff::Wrt::Parameters,
-        &earthsci_astdiff::ProductOptions::default(),
-    )
-    .map_err(msg)?;
+    let opts = earthsci_astdiff::ProductOptions {
+        forcing,
+        ..Default::default()
+    };
+    let (mut doc, io) = earthsci_astdiff::vjp_document_view(sv, wrt, &opts).map_err(msg)?;
     let Some(Value::Object(models)) = doc.get_mut("models") else {
         return Err(PlanError::Internal("vjp_document wrote no models".into()));
     };
@@ -771,7 +866,14 @@ pub fn parameter_product(sv: &SysView) -> Result<(Value, Value)> {
     let map = |m: &earthsci_astdiff::IoMap| -> Value {
         Value::Object(m.iter().map(|(k, v)| (k.clone(), json!(v))).collect())
     };
-    Ok((doc, json!({"lam": map(&io.lam), "vjp": map(&io.vjp)})))
+    let mut entry = json!({"lam": map(&io.lam), "vjp": map(&io.vjp)});
+    if forcing.is_some() {
+        // §6.6 (D286): each forcing output over its box.
+        let outs: Vec<(String, String)> =
+            io.vjp.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        entry["boxes"] = crate::forcing_box::box_outputs(&mut doc, &outs)?;
+    }
+    Ok((doc, entry))
 }
 
 /// §6.6 (M4): EarthSciASTDiff's second-order product document (`hvp`,
@@ -784,6 +886,7 @@ pub fn hvp_product(
     wrt: (earthsci_astdiff::Wrt, earthsci_astdiff::Wrt),
     stages: usize,
     parameters: Option<&[String]>,
+    forcing: Option<&[String]>,
 ) -> std::result::Result<(Value, Value), String> {
     let view = crate::astdiff::FlatView::of_document(doc.clone())?;
     let sv = view.sysview().map_err(|e| e.0)?;
@@ -802,7 +905,10 @@ pub fn hvp_product(
         wrt,
         stages,
         earthsci_astdiff::HvpForm::Contract,
-        &earthsci_astdiff::ProductOptions::default(),
+        &earthsci_astdiff::ProductOptions {
+            forcing,
+            ..Default::default()
+        },
     )
     .map_err(|e| e.0)?;
     let Some(Value::Object(models)) = out.get_mut("models") else {
@@ -813,14 +919,19 @@ pub fn hvp_product(
     let map = |m: &earthsci_astdiff::IoMap| -> Value {
         Value::Object(m.iter().map(|(k, v)| (k.clone(), json!(v))).collect())
     };
-    Ok((
-        out,
-        json!({
-            "mu": io.mu.iter().map(map).collect::<Vec<_>>(),
-            "w": io.w.iter().map(map).collect::<Vec<_>>(),
-            "hvp": map(&io.hvp),
-        }),
-    ))
+    let mut entry = json!({
+        "mu": io.mu.iter().map(map).collect::<Vec<_>>(),
+        "w": io.w.iter().map(map).collect::<Vec<_>>(),
+        "hvp": map(&io.hvp),
+    });
+    if wrt.1 == earthsci_astdiff::Wrt::Forcing {
+        // §6.6 (D286): each forcing output over its box.
+        let outs: Vec<(String, String)> =
+            io.hvp.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        entry["boxes"] =
+            crate::forcing_box::box_outputs(&mut out, &outs).map_err(|e| e.to_string())?;
+    }
+    Ok((out, entry))
 }
 
 /// Gives every state of `models` without a `default` the `default` `1.0`

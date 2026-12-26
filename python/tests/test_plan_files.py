@@ -15,8 +15,8 @@ import pytest
 
 from earthsci_integrator import ConfigError, UnsupportedError, load_plan
 from earthsci_integrator.kernels.linear import DIRECT_SOLVERS
-from earthsci_integrator.parse_schedule import require_supported
-from earthsci_integrator.plan import load_plan_files
+from earthsci_integrator.parse_schedule import require_supported, schema_problem
+from earthsci_integrator.plan import KNOWN_ENTRIES, load_plan_files
 from earthsci_integrator.program.linearization import SOLVE_LINSOLVES
 from earthsci_integrator.schedule import (
     Control,
@@ -26,6 +26,7 @@ from earthsci_integrator.schedule import (
     LeafNode,
     MapNode,
     PrecisionRoles,
+    PseudoTransient,
     SequenceNode,
     SolveNode,
     StepOptions,
@@ -34,6 +35,7 @@ from earthsci_integrator.schedule import (
     walk,
 )
 from earthsci_integrator.tableau import tableau
+from earthsci_integrator.version import SPEC_VERSION
 
 PLANS = Path(__file__).parents[2] / "tests" / "conformance" / "plans"
 GOLDENS = sorted((PLANS / "fixtures").glob("*/*.golden"))
@@ -136,7 +138,9 @@ def test_what_can_run_and_what_stops_the_rest(directory):
             case EveryNode():
                 return node.hold == "none"
             case SolveNode():
-                linsolve = node.method.linsolve
+                iteration, linsolve = node.method.iteration, node.method.linsolve
+                if isinstance(iteration, PseudoTransient) and iteration.step_limit:
+                    return False
                 return linsolve is None or linsolve.kind in SOLVE_LINSOLVES
             case _:
                 return False
@@ -196,6 +200,29 @@ def test_another_version_of_the_specification_is_refused(plan):
         load_plan_files(plan)
 
 
+def test_an_entry_that_is_not_known_is_refused_by_name(plan):
+    edit(plan, lambda raw: raw.update(novelty={}))
+    with pytest.raises(ConfigError, match=r"plan_entry_unknown: .*'novelty'"):
+        load_plan_files(plan)
+    edit(plan, lambda raw: raw.update(esm_integrator="0.2.0"))
+    with pytest.raises(ConfigError, match="version_unsupported"):
+        load_plan_files(plan)
+
+
+def test_the_known_entries_are_those_of_the_schema():
+    schema = PLANS.parents[2] / "spec" / "schemas" / "plan.schema.json"
+    assert set(json.loads(schema.read_text())["properties"]) == KNOWN_ENTRIES
+
+
+def test_a_plan_that_writes_gradients_by_data_is_refused(plan):
+    stores = {"Wind": {"path": "Wind.zarr", "parameters": ["A.w"]}}
+    entry = {"path": "/data/gradients", "time_units": "seconds since 1970-01-01", "stores": stores}
+    edit(plan, lambda raw: raw.update(gradient_output=entry))
+    load_plan_files(plan)
+    with pytest.raises(UnsupportedError, match="gradient_output"):
+        load_plan(plan)
+
+
 def test_an_empty_interval_is_refused(plan):
     edit(plan, lambda raw: raw["time"].update(end=raw["time"]["start"]))
     with pytest.raises(ConfigError, match="interval"):
@@ -213,8 +240,19 @@ def test_a_directory_without_a_readable_plan_is_refused(plan):
 
 @pytest.mark.parametrize("name", INVALID)
 def test_a_plan_outside_its_schema_is_refused(tmp_path, name):
-    shutil.copy(PLANS / "invalid" / name, tmp_path / "plan.json")
-    with pytest.raises(ConfigError, match=r"plan\.json does not fit its schema"):
+    path = tmp_path / "plan.json"
+    shutil.copy(PLANS / "invalid" / name, path)
+    raw = json.loads(path.read_text())
+    if raw.get("esm_integrator", SPEC_VERSION) != SPEC_VERSION:
+        with pytest.raises(ConfigError, match="version_unsupported"):
+            load_plan_files(tmp_path)
+        defect = schema_problem(raw, "plan")
+        assert defect is not None
+        assert defect.split(": ", 2)[1] == INVALID[name]["keyword"]
+        return
+    unknown = raw.keys() - KNOWN_ENTRIES
+    message = "plan_entry_unknown" if unknown else r"plan\.json does not fit its schema"
+    with pytest.raises(ConfigError, match=message):
         load_plan_files(tmp_path)
 
 

@@ -140,7 +140,11 @@ def _products(made: Gradient | Cotangents, du: np.ndarray, dp: np.ndarray) -> li
 
 
 def _times(gradient: np.ndarray | None, change: np.ndarray) -> np.ndarray:
-    return np.zeros(0) if gradient is None else gradient * change
+    """Return the products of the inputs that change. A gradient is NaN for those not asked for."""
+    if gradient is None:
+        return np.zeros(0)
+    changes = change != 0.0
+    return gradient[changes] * change[changes]
 
 
 def _sizes(x: np.ndarray) -> np.ndarray:
@@ -149,9 +153,15 @@ def _sizes(x: np.ndarray) -> np.ndarray:
 
 
 def _mismatch(left: Sequence[float], right: Sequence[np.ndarray]) -> float:
-    """Return the difference of two sums relative to the larger sum of magnitudes."""
+    """Return the difference of two sums relative to the larger sum of magnitudes.
+
+    It is infinite if either sum is not finite, so that no bound on it holds.
+    """
     a, b = np.asarray(left, float), np.concatenate(right)
-    scale = max(np.sum(np.abs(a)), np.sum(np.abs(b)))
+    magnitudes = np.sum(np.abs(a)), np.sum(np.abs(b))
+    if not np.all(np.isfinite(magnitudes)):
+        return float("inf")
+    scale = max(magnitudes)
     return float(abs(np.sum(a) - np.sum(b)) / scale) if scale > 0 else 0.0
 
 
@@ -166,8 +176,8 @@ class DirectionError:
 
     @property
     def smallest(self) -> float:
-        """The error at the best difference size."""
-        return min(self.errors)
+        """The error at the best difference size, or infinity if one of them is not finite."""
+        return min(self.errors) if np.all(np.isfinite(self.errors)) else float("inf")
 
 
 def finite_difference_error(
