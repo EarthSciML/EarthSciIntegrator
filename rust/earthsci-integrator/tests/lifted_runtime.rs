@@ -4,8 +4,9 @@
 use earthsci_integrator::forcing::DataOptions;
 use earthsci_integrator::lifted::{
     load_lifted_plan_files, load_lifted_plan_files_with_array_inputs, LiftedRun, LiftedSpec,
+    StepCells,
 };
-use earthsci_integrator::planned::load_plan_files;
+use earthsci_integrator::planned::{load_plan_files, load_plan_files_with_array_inputs};
 use earthsci_integrator::schedule::RunSpec;
 use earthsci_integrator_planner::astdiff::AstDiffBands;
 use earthsci_integrator_planner::{plan, Options};
@@ -300,6 +301,127 @@ fn a_cell_starts_from_the_values_set_for_it() {
     }
     let e = spec.set_all(&json!([{}])).unwrap_err().to_string();
     assert!(e.contains("the lift has 6"), "{e}");
+}
+
+/// The inputs of cell `c` at step `k`: the array `profile`, then `flux`.
+fn forcing(k: usize, c: usize) -> [f64; 4] {
+    let a = |i: usize| 0.2 + 0.01 * ((7 * k + 3 * c + i) % 11) as f64;
+    [a(0), a(1), a(2), 0.05 * (1 + (k + c) % 5) as f64]
+}
+
+/// Inputs given before every macro step reach the cells they are for, whatever
+/// the chunk: a cell has the bits of the column alone, stepped by hand with the
+/// same parameters.
+#[test]
+fn a_cell_takes_the_inputs_of_each_step() {
+    const STEPS: usize = 300;
+    let names = ["Column.profile".to_string()];
+    let long = |lifted: bool| {
+        let mut rc = run_config(lifted);
+        rc["time"]["duration"] = json!(0.25 * STEPS as f64);
+        rc
+    };
+    let end = [0.25 * STEPS as f64];
+    let files = planned("inputs", &column(&[]), &host(), &long(true));
+    let options = DataOptions::default();
+    let plan = load_lifted_plan_files_with_array_inputs::<f64>(&files, &options, &names).unwrap();
+    let mut spec = LiftedSpec::new(plan, Some(&end)).unwrap();
+    let fed = ["Column.profile".to_string(), "Column.flux".to_string()];
+    let inputs = spec.step_inputs(&fed).unwrap();
+    assert_eq!((inputs.width(), inputs.lens().collect()), (4, vec![3, 1]));
+    let mut runs = Vec::new();
+    for chunk in [1, 4, X * Y] {
+        spec.set_chunk(chunk);
+        let mut next = (0, 0);
+        let run = spec.forward_with(&inputs, &mut |at: &StepCells, rows| {
+            // The chunks of a step one after another, then the next step.
+            assert_eq!((at.step, at.cells.start), next);
+            assert_eq!(at.t, 0.25 * at.step as f64);
+            next = match at.cells.end {
+                n if n == X * Y => (at.step + 1, 0),
+                n => (at.step, n),
+            };
+            assert_eq!(rows.len(), 4 * at.cells.len());
+            for (c, row) in at.cells.clone().zip(rows.chunks_exact_mut(4)) {
+                row.copy_from_slice(&forcing(at.step, c));
+            }
+            Ok(())
+        });
+        runs.push(run.unwrap().outputs.pop().unwrap().1);
+        assert_eq!(next, (STEPS, 0));
+    }
+
+    for (c, x, y) in [(1, 1, 0), (5, 2, 1)] {
+        let mut alone = host();
+        let levels: Vec<f64> = (0..3).map(|k| profile(x, y, k)).collect();
+        let column = column(&[
+            ("flux", json!(flux(x, y))),
+            ("profile", json!(levels)),
+            ("start", json!(start(x))),
+            ("rate", json!(RATE)),
+        ]);
+        let models = alone["models"].as_object_mut().unwrap();
+        models.remove("Surface");
+        let lifted = models["Column"].as_object_mut().unwrap();
+        lifted.remove("lift_over");
+        alone["coupling"] = json!([]);
+        let files = planned(&format!("inputs-{c}"), &column, &alone, &long(false));
+        let lp = load_plan_files_with_array_inputs::<f64, _>(&files, &names).unwrap();
+        let one = RunSpec::with_problem(lp.problem, &lp.run_config, lp.tspan, None).unwrap();
+        let names = &one.problem.param_names;
+        let flux = names.iter().position(|n| n == "Column.flux").unwrap();
+        let (mut u, mut p) = (one.u0(), one.problem.p.clone());
+        let mut leaves = one.schedule.initial_persist();
+        let mut every = Default::default();
+        for k in 0..STEPS {
+            let f = forcing(k, c);
+            lp.timeline
+                .set_array_parameter("Column.profile", &f[..3])
+                .unwrap();
+            p[flux] = f[3];
+            let (a, b) = (0.25 * k as f64, 0.25 * (k + 1) as f64);
+            one.macro_step(
+                k,
+                &mut u,
+                &mut leaves,
+                &p,
+                a,
+                b,
+                b - a,
+                None,
+                None,
+                &mut every,
+            )
+            .unwrap();
+        }
+        for run in &runs {
+            let cell: Vec<u64> = run[c..]
+                .iter()
+                .step_by(X * Y)
+                .map(|x| x.to_bits())
+                .collect();
+            assert_eq!(cell, u.iter().map(|x| x.to_bits()).collect::<Vec<_>>());
+        }
+    }
+
+    for (names, message) in [
+        (
+            vec!["Column.nothing"],
+            "no scalar parameter or array parameter",
+        ),
+        (vec!["Column.T"], "no scalar parameter or array parameter"),
+        (vec!["Column.flux", "Column.flux"], "named twice"),
+    ] {
+        let names: Vec<String> = names.into_iter().map(String::from).collect();
+        let e = spec.step_inputs(&names).unwrap_err().to_string();
+        assert!(e.contains(message), "{e}");
+    }
+    let failed = spec.forward_with(&inputs, &mut |at, _| match at.step {
+        2 => Err("no such record".into()),
+        _ => Ok(()),
+    });
+    let e = failed.unwrap_err().to_string();
+    assert!(e.contains("t = 0.5: no such record"), "{e}");
 }
 
 /// A lifted plan is not run as one column, and an ordinary one has no lift.
