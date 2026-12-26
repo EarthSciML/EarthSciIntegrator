@@ -407,6 +407,22 @@ impl ActiveGroupLocate<'_> {
             .collect()
     }
 
+    /// Whether more than one element of the located observeds differs, bit
+    /// for bit, between `a` and any of `at`.
+    fn several(&self, masks: &[Option<Vec<bool>>], a: &Regime, at: &[&Regime]) -> bool {
+        let mut n = 0;
+        for (k, x) in a.values[..self.located.len()].iter().enumerate() {
+            for (e, x) in x.iter().enumerate() {
+                let on = masks[k].as_ref().is_none_or(|m| m[e]);
+                n += usize::from(on && at.iter().any(|b| b.values[k][e].to_bits() != x.to_bits()));
+                if n > 1 {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     /// `masks` without the group elements of the located observeds that
     /// differ between `a` and `b` and that the event before changed, from
     /// `pre` to `post` (spec/methods.md §18.6, repeated switches): the
@@ -5161,26 +5177,8 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         restore: &dyn Fn(&mut Self, usize),
         mark: usize,
     ) -> Result<(f64, f64, Regime), Error> {
-        // Crossing a second threshold under the old rates can skip a
-        // regime that would have prevented reaching that threshold.
         let mut tol = relative_location_tol(a, b, reltol);
-        let mut seen = false;
-        'entries: for (k, mask) in masks.iter().take(l.located.len()).enumerate() {
-            for (e, value) in ra.values[k].iter().enumerate() {
-                if mask.as_ref().is_some_and(|m| !m[e]) {
-                    continue;
-                }
-                if value.to_bits() != rm.values[k][e].to_bits()
-                    || value.to_bits() != rb.values[k][e].to_bits()
-                {
-                    if seen {
-                        tol = tol.min(fine_location_tol(a, b));
-                        break 'entries;
-                    }
-                    seen = true;
-                }
-            }
-        }
+        let fine = fine_location_tol(a, b).min(tol);
         let mut loc = crate::locate::SwitchLocator::new(
             b - a,
             tol,
@@ -5209,43 +5207,66 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 r
             }};
         }
-        let mut rhi = None;
-        while let Some(x) = loc.next() {
-            crate::lanes::count(&LOCATE_STATS[2], 1);
-            let rmx;
-            let r = iterate!(x, rmx);
-            // D215: switched at its midpoint or its end.
-            let switched = l.changed(masks, ra, &rmx).iter().any(|&c| c)
-                || l.changed(masks, ra, &r).iter().any(|&c| c);
-            loc.update(x, switched, run_phi(mon, &rmx, &r));
-            if switched {
-                rhi = Some(r);
-            }
-        }
-        if loc.hi() - loc.lo() > tol {
-            return Err(Error::Run(format!(
-                "LocationFailure: the switch of a trial from t = {a} to {b} is bracketed in ({}, {}] after {} iterates, wider than {tol} (spec/methods.md §18.6)",
-                a + loc.lo(),
-                a + loc.hi(),
-                loc.iterates()
-            )));
-        }
-        // D303: at `hi` rounding decides which of the switches of one
-        // quantity have switched. Past it by the margin all have, and the
-        // event trial ends there.
         let h = b - a;
-        let x = loc.hi() + (LOCATION_SHARE * h).max(tol);
-        let (x, past) = if x >= h {
-            (h, rb.clone())
-        } else {
-            crate::lanes::count(&LOCATE_STATS[3], 1);
-            (x, iterate!(x))
-        };
-        if l.changed(masks, ra, &past).iter().any(|&c| c) {
-            return Ok((loc.lo(), x, past));
+        let mut rhi = None;
+        let mut several = l.several(masks, ra, &[rm, &rb]);
+        loop {
+            while let Some(x) = loc.next() {
+                crate::lanes::count(&LOCATE_STATS[2], 1);
+                let rmx;
+                let r = iterate!(x, rmx);
+                // D215: switched at its midpoint or its end.
+                let switched = l.changed(masks, ra, &rmx).iter().any(|&c| c)
+                    || l.changed(masks, ra, &r).iter().any(|&c| c);
+                loc.update(x, switched, run_phi(mon, &rmx, &r));
+                if switched {
+                    several = l.several(masks, ra, &[&rmx, &r]);
+                    rhi = Some(r);
+                }
+            }
+            if loc.hi() - loc.lo() > tol {
+                return Err(Error::Run(format!(
+                    "LocationFailure: the switch of a trial from t = {a} to {b} is bracketed in ({}, {}] after {} iterates, wider than {tol} (spec/methods.md §18.6)",
+                    a + loc.lo(),
+                    a + loc.hi(),
+                    loc.iterates()
+                )));
+            }
+            // Under the old rates a trial can cross a second threshold that
+            // the first switch would have kept it from: where several
+            // elements have switched, the bracket is tightened until one
+            // has, or to the fine tolerance.
+            if !several || tol <= fine {
+                // D303: at `hi` rounding decides which of the switches of
+                // one quantity have switched. Past it by the margin all
+                // have, and the event trial ends there.
+                let x = loc.hi() + (LOCATION_SHARE * h).max(fine);
+                let inside = x < h;
+                let (x, past) = if inside {
+                    (x, iterate!(x))
+                } else {
+                    (h, rb.clone())
+                };
+                let done = tol <= fine || !l.several(masks, ra, &[&past]);
+                if inside {
+                    crate::lanes::count(&LOCATE_STATS[if done { 3 } else { 2 }], 1);
+                }
+                if done {
+                    if l.changed(masks, ra, &past).iter().any(|&c| c) {
+                        return Ok((loc.lo(), x, past));
+                    }
+                    // Back in the start's regime there: the switched
+                    // iterate stands.
+                    return Ok((loc.lo(), loc.hi(), rhi.unwrap_or(rb)));
+                }
+                // Another switch right after the first: only the fine
+                // tolerance tells whether rounding separates them.
+                tol = fine;
+            } else {
+                tol = (0.1 * tol).max(fine);
+            }
+            loc.tighten(tol);
         }
-        // Back in the start's regime there: the switched iterate stands.
-        Ok((loc.lo(), loc.hi(), rhi.unwrap_or(rb)))
     }
 
     /// The size of a group's first step-doubling pair (spec/methods.md

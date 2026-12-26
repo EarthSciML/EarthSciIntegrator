@@ -73,6 +73,11 @@ impl SwitchLocator {
         }
     }
 
+    /// Goes on to a smaller location tolerance.
+    pub(crate) fn tighten(&mut self, tol: f64) {
+        self.tol = tol;
+    }
+
     /// The iterates taken so far.
     pub(crate) fn iterates(&self) -> usize {
         self.widths.len() - 1
