@@ -232,6 +232,7 @@ def test_short_segments_do_not_scan_the_whole_clock(monkeypatch):
             clock,
             stops=clock.stops.view(RunArray),
             output_steps=clock.output_steps.view(RunArray),
+            output_ends=clock.output_ends.view(RunArray),
             leaves=(replace(table, computed=table.computed.view(RunArray)),),
         )
 

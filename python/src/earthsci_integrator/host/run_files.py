@@ -69,6 +69,7 @@ class RunFiles:
         self.before = Counts()
         """The work that the run did before it."""
         self._reached = start.t
+        self._restart_times = frozenset(clock.restart_times.tolist())
         self._due: dict[float, list[tuple[int, float]]] = defaultdict(list)
         # Every record is due at the end of a macro step or of a part of one.
         for number, outputs in enumerate(clock.stream_outputs):
@@ -118,7 +119,7 @@ class RunFiles:
         `RunError` if an earlier write failed.
         """
         due = self._due.get(t, ())
-        restart = completed and self._restart is not None and t in self._clock.restart_times
+        restart = completed and self._restart is not None and t in self._restart_times
         if self._writer is None or not (due or restart):
             return
         self._writer.reserve()
@@ -196,7 +197,7 @@ class RunFiles:
         """Raise `ConfigError` unless a file's checkpoint is at a boundary of this run."""
         bounds, step = self._clock.macro.bounds, checkpoint.macro_index
         if self._context.has_limited_steps:
-            known = checkpoint.t in self._clock.restart_times
+            known = checkpoint.t in self._restart_times
         else:
             known = 0 <= step < bounds.size and bounds[step] == checkpoint.t
         if not known:

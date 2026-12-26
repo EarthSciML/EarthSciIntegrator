@@ -593,9 +593,9 @@ class Program:
         outputs = [np.empty(0, int)]
         states = [np.empty((0, start.u.size), start.u.dtype)]
 
-        def take(due: np.ndarray, carry: Carry) -> None:
-            """Copy to the host the states of the outputs for which `due` holds."""
-            if (positions := np.flatnonzero(clock.reported & due)).size > 0:
+        def take(positions: np.ndarray, carry: Carry) -> None:
+            """Copy to the host the states of those of some outputs that the run reports."""
+            if (positions := positions[clock.reported[positions]]).size > 0:
                 slots = self._slots[positions]
                 outputs.append(positions)
                 states.append(np.asarray(_due_states(carry.records.samples, carry.u, slots)))
@@ -650,7 +650,8 @@ class Program:
             if code != ReturnCode.Success:
                 # The leaf accepted its steps up to this time, and stored the samples there.
                 accepted = clock.output_times <= float(carry.status.node_t)
-                take(clock.output_inside & (clock.output_steps == done + 1) & accepted, carry)
+                inside = clock.output_inside & (clock.output_steps == done + 1)
+                take(np.flatnonzero(inside & accepted), carry)
                 break
             if full and completed == 0:
                 self._grow(needed, macro_step)
@@ -659,7 +660,8 @@ class Program:
                 if files is not None:
                     whole = self._parts.before(self._parts.completed(done)) == done
                     files.at_stop(t, carry, completed=whole)
-                take(clock.output_ends == t, carry)
+                first = np.searchsorted(clock.output_ends, t, side="left")
+                take(np.arange(first, np.searchsorted(clock.output_ends, t, side="right")), carry)
         completed = self._parts.completed(done)
         if self._parts.before(completed) != done:
             # The run's macro step did not happen, nor what its parts recorded. The outputs that
