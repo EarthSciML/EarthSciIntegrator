@@ -97,6 +97,8 @@ class Linearization:
     solver: LinearSolver | GMRES
     """`GMRES` only for a `solve` node."""
     entries: tuple[_Entry, ...]
+    algebraic: np.ndarray | None = None
+    """bool: which of the leaf's states are algebraic unknowns, if any are."""
 
     def jacobian(self, u: jax.Array, p: jax.Array, t: jax.Array, forcing: Forcing) -> Evaluation:
         """Return the sum of the operators' Jacobians at the model state `u`."""
@@ -163,6 +165,7 @@ class Linearization:
             else None,
             layout=self.layout,
             solver=cast(LinearSolver, self.solver),
+            algebraic=self.algebraic,
         )
 
 
@@ -230,7 +233,8 @@ def build_linearization(
         independent = _by_independent_blocks(chosen[0], positions, node.id)
         if independent is not None:
             return independent
-    kind = node.linsolve.kind
+    linsolve = _of_one_cell(node.linsolve, chosen)
+    kind = linsolve.kind
     if kind == "dense_lu":
         coupled = positions
     layout, elimination = _leaf_layout(node, kind, context, coupled, chosen)
@@ -238,36 +242,50 @@ def build_linearization(
         layout = with_decoupled(cast(Any, layout), positions, chosen)
     return Linearization(
         layout=layout,
-        solver=make_solver(node.linsolve, layout, node.id, elimination),
+        solver=make_solver(linsolve, layout, node.id, elimination),
         entries=tuple(_entry(operator, layout, node.id) for operator in chosen),
+        algebraic=context.algebraic_rows(node),
     )
 
 
 def build_solve_linearization(
-    node: SolveNode, linsolve: LinsolveSpec, context: BuildContext, operator: Operator
+    node: SolveNode, linsolve: LinsolveSpec, context: BuildContext, operators: Sequence[Operator]
 ) -> Linearization:
-    """Return the linearization of a `solve` node over the unknowns of `operator`.
+    """Return the linearization of a `solve` node over the unknowns of its `operators`.
 
     The storage follows from `linsolve` as it does for a leaf. `gmres` stores the entries of
     one matrix over all the unknowns that may be nonzero.
     """
     assert linsolve.kind in SOLVE_LINSOLVES
     layout: MatrixLayout
+    positions = context.positions(node)
     if linsolve.kind == "gmres":
-        layout = by_entries(operator.writes, [operator])
-        entries = (_entry(operator, layout, node.id),)
+        layout = by_entries(positions, operators)
+        entries = tuple(_entry(operator, layout, node.id) for operator in operators)
         return Linearization(layout, GMRES.of(linsolve, layout), entries)
-    couplings = getattr(operator, "couplings", None)
-    if isinstance(operator.layout, DenseLayout) and couplings and couplings.cell_axes == ():
-        linsolve = LinsolveSpec(kind="dense_lu")  # The states have one cell.
-    layout, _ = _leaf_layout(node, linsolve.kind, context, operator.writes, [operator])
+    linsolve = _of_one_cell(linsolve, operators)
+    layout, _ = _leaf_layout(node, linsolve.kind, context, positions, operators)
     solver = make_solver(linsolve, layout, node.id)
-    return Linearization(layout, solver, (_entry(operator, layout, node.id),))
+    entries = tuple(_entry(operator, layout, node.id) for operator in operators)
+    return Linearization(layout, solver, entries)
 
 
 BLOCK_SOLVERS = ("block_lu", "sparse_block_lu")
 SOLVE_LINSOLVES = ("dense_lu", *BLOCK_SOLVERS, "gmres")
 """The kinds of `linsolve` that a `solve` node can have."""
+
+
+def _of_one_cell(linsolve: LinsolveSpec, operators: Sequence[Operator]) -> LinsolveSpec:
+    """Return `dense_lu` in place of a solver by blocks if all the states are of one cell."""
+    whole = all(
+        isinstance(operator.layout, DenseLayout)
+        and (couplings := getattr(operator, "couplings", None)) is not None
+        and couplings.cell_axes == ()
+        for operator in operators
+    )
+    if linsolve.kind in BLOCK_SOLVERS and operators and whole:
+        return LinsolveSpec(kind="dense_lu")
+    return linsolve
 
 
 def _leaf_layout(

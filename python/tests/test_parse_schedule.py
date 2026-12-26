@@ -851,7 +851,10 @@ STREAMED = Output(
 ROSENBROCK = {"leaf": "a", "alg": "Rodas4", "dt": 1}
 
 NOT_IMPLEMENTED = [
-    ("the coupled node", CoupledNode(id="n", operators=("a",), alg="Rodas4")),
+    (
+        "frozen of a coupled node",
+        CoupledNode(id="n", operators=("a",), alg="Rodas4", frozen=(FrozenOperator("b"),)),
+    ),
     (
         "a subcycle with tolerance.locate",
         parse_node({"subcycle": LEAF, "tolerance": {"hold": ["m.q"], "locate": ["m.q"]}}),

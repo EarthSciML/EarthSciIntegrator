@@ -8,7 +8,7 @@ gives the place and, where spec/planner-errors.json has one, the refusal code.
 
 import json
 import math
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from functools import cache
@@ -25,6 +25,7 @@ from .kernels.linear import UNSUPPORTED_SOLVERS
 from .numerics import require_64_bit
 from .operators.interface import Operator
 from .problem import Problem, RunOptions, RunSpec, StateLayout
+from .program.initialization import FROZEN_OF_COUPLED, check_coupled
 from .program.integrands import UNSUPPORTED as UNSUPPORTED_INTEGRALS
 from .program.integrands import integrates
 from .program.linearization import UNSUPPORTED_PRECISIONS, automatic_linsolve
@@ -202,6 +203,9 @@ class _Reader:
     """`step.resolution`, the floor of a subcycle that gives none."""
     operators: Mapping[str, Operator] = field(default_factory=dict)
     """The problem's operators, whose Jacobians decide about a `linsolve` left out."""
+    algebraic: Collection[str] | None = None
+    """Which operators are algebraic. `None` when nobody knows, and then a `coupled` node has
+    an `initialize` whether it needs one or not."""
     partitions: Mapping[str, LeafPartition] = field(default_factory=dict)
     """How leaves are divided, by node id or operator name."""
 
@@ -243,12 +247,17 @@ class _Reader:
     def coupled(self, raw: Json, path: str, node_id: str) -> CoupledNode:
         # A choice left to the planner has one answer here (spec/run-config.md §4.3).
         alg = raw.get("alg", "auto")
+        operators = _names(raw["coupled"])
         options = self.step_options(
-            {**raw, "alg": "Rodas4" if alg == "auto" else alg}, path, _names(raw["coupled"])
+            {**raw, "alg": "Rodas4" if alg == "auto" else alg}, path, operators
         )
-        return CoupledNode(
-            id=node_id, initialize=self.method(raw.get("initialize", _INITIALIZE), ()), **options
-        )
+        algebraic = tuple(name for name in operators if name in (self.algebraic or ()))
+        initialize = None
+        if self.algebraic is None or algebraic:
+            # Blocks are those of one operator, so several are solved as one dense system.
+            of_one = algebraic if len(algebraic) == 1 else ()
+            initialize = self.method(raw.get("initialize", _INITIALIZE), of_one)
+        return CoupledNode(id=node_id, initialize=initialize, algebraic=algebraic, **options)
 
     def sequence(self, raw: Json, path: str, node_id: str) -> SequenceNode:
         return SequenceNode(id=node_id, children=self.nodes(raw["sequence"], path))
@@ -822,6 +831,7 @@ def parse_run_config(raw: Mapping[str, Any], problem: Problem) -> RunConfig:
             else None
         ),
         operators=problem.operators,
+        algebraic=problem.algebraic,
         partitions={
             name: _partition({"shards": shards})
             for name, shards in raw.get("partition", {}).get("shards", {}).items()
@@ -856,6 +866,8 @@ def _check_names(root: ScheduleNode, problem: Problem) -> None:
     for node in walk(root):
         if isinstance(node, SplitExplicitNode):
             check_operators(node, problem)
+        if isinstance(node, CoupledNode):
+            check_coupled(node, problem)
         if not isinstance(node, StepOptions | MapNode | SolveNode):
             continue
         where = f"schedule node {node.id!r}"
@@ -905,9 +917,14 @@ def parse_plan(raw: Mapping[str, Any]) -> RunConfig:
         for node_id in set().union(*by_node.values())
     }
     step = raw["step"]
-    root = _Reader(resolution=step.get("resolution"), partitions=partitions).tree(
-        raw["schedule"], "root"
+    reader = _Reader(
+        resolution=step.get("resolution"),
+        algebraic=[
+            name for name, entry in raw["operators"].items() if entry["kind"] == "algebraic"
+        ],
+        partitions=partitions,
     )
+    root = reader.tree(raw["schedule"], "root")
     output, restart = raw.get("output"), raw.get("restart")
     return RunConfig(
         model=raw["inputs"]["model"]["path"],
@@ -988,7 +1005,7 @@ _NOT_SUPPORTED: tuple[
     tuple[type | tuple[type, ...], str, Callable[[_Item, RunConfig], bool]], ...
 ] = (
     # What it is about, its name in an error (`{0}` is the node), and whether it is there.
-    (CoupledNode, "the coupled node", lambda node, _: True),
+    (CoupledNode, FROZEN_OF_COUPLED, lambda node, _: bool(node.frozen)),
     (
         SubcycleNode,
         "a subcycle with tolerance.locate",
@@ -1002,26 +1019,34 @@ _NOT_SUPPORTED: tuple[
     (SubcycleNode, "a subcycle with group", lambda node, _: bool(node.group)),
     (EveryNode, "an every node with hold 'tendency'", lambda node, _: node.hold != "none"),
     *((SolveNode, construct, _applies(test)) for construct, test in UNSUPPORTED_OPTIONS),
+    *(
+        (
+            CoupledNode,
+            f"initialize: {construct}".replace("{0.method.", "{0.initialize."),
+            lambda node, _, test=test: (solve := node.initialization) is not None and test(solve),
+        )
+        for construct, test in UNSUPPORTED_OPTIONS
+    ),
     (
-        LeafNode,
+        StepOptions,
         "jacobian {0.jacobian!r}",
         lambda leaf, _: leaf.linsolve is not None and leaf.jacobian != "symbolic",
     ),
     *(
         (
-            LeafNode,
+            StepOptions,
             construct.replace("{0.", "{0.linsolve."),
             lambda leaf, _, applies=applies: leaf.linsolve is not None and applies(leaf.linsolve),
         )
         for construct, applies in UNSUPPORTED_SOLVERS
     ),
     (
-        LeafNode,
+        StepOptions,
         "dt_scope {0.control.dt_scope!r} of a leaf that chooses its own steps",
         lambda leaf, _: leaf.is_adaptive and leaf.control.dt_scope != "global",
     ),
     (
-        LeafNode,
+        StepOptions,
         "domain.check_stages of a method that is not a Rosenbrock method",
         lambda leaf, _: (
             bool(leaf.domain.nonnegative)
@@ -1032,7 +1057,7 @@ _NOT_SUPPORTED: tuple[
     (SplitExplicitNode, "a precision other than f64", _low_precision),
     *(
         (
-            LeafNode,
+            StepOptions,
             construct,
             lambda leaf, config, applies=applies: applies(leaf, config.precision),
         )

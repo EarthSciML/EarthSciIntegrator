@@ -127,7 +127,7 @@ def test_what_can_run_and_what_stops_the_rest(directory):
                 )
                 double = config.precision[node.id] == PrecisionRoles()
                 return direct and double and not scoped and not bounded
-            case SequenceNode() | StrangNode() | MapNode():
+            case SequenceNode() | StrangNode() | MapNode() | CoupledNode():
                 return True
             case SubcycleNode():
                 tolerance = node.tolerance

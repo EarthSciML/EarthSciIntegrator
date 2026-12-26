@@ -20,6 +20,7 @@ from .program.context import BuildContext, visits_per_macro_step
 from .program.forcing import ForcingEpochs
 from .program.step_counts import FixedStepCalls, counted_by_host
 from .schedule import (
+    CoupledNode,
     EveryNode,
     MaximumLimit,
     ScheduleNode,
@@ -443,6 +444,9 @@ def _evaluated_from_the_start(node: ScheduleNode, problem: Problem) -> list[Any]
     What the problem does not have is `None`.
     """
     match node:
+        case CoupledNode() if (solve := node.initialization) is not None:
+            more = [x for name in solve.operators for x in problem.algebraic[name].evaluated]
+            return [*(problem.operators.get(name) for name in node.evaluated), *more]
         case StepOptions():
             return [problem.operators.get(name) for name in node.evaluated]
         case SplitExplicitNode():
