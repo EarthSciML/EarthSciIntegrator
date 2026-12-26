@@ -1803,13 +1803,12 @@ impl CellLanes {
     }
 }
 
-/// Takes a call's request count, served lanes and program capacity.
-type CallObserver = fn(usize, usize, usize);
+type GroupCallObserver = fn(usize, usize, usize);
 
 thread_local! {
     /// Test hook for the request count, served lanes and actual program capacity.
     #[doc(hidden)]
-    pub static GROUP_CALL_OBSERVER: std::cell::Cell<Option<CallObserver>> =
+    pub static GROUP_CALL_OBSERVER: std::cell::Cell<Option<GroupCallObserver>> =
         const { std::cell::Cell::new(None) };
 
     /// The lane batch the calling thread is a lane of, and its lane (a
