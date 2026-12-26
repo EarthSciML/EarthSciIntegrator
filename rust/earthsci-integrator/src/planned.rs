@@ -5947,7 +5947,7 @@ fn check_plan_precision(plan: &Value) -> Result<(), Error> {
 /// The top-level entries of a plan this runtime knows (spec/plan.md §3), in
 /// code-point order. A plan with another one is refused (D305): what the
 /// entry asks for would otherwise be left out without a word.
-pub const PLAN_ENTRIES: [&str; 19] = [
+pub const PLAN_ENTRIES: [&str; 20] = [
     "backend",
     "checkpoint_schedule",
     "derived",
@@ -5958,6 +5958,7 @@ pub const PLAN_ENTRIES: [&str; 19] = [
     "initial_condition",
     "inputs",
     "kept",
+    "lifts",
     "operators",
     "output",
     "partition",
@@ -6026,6 +6027,9 @@ fn load_plan_impl<T: Scalar>(
         )));
     }
     check_plan_entries(entries)?;
+    if entries.contains_key("lifts") {
+        return Err(cfg("plan.json: lifts requires esm_integrator 0.2.0".into()));
+    }
     check_precision(&plan)?;
     let tspan = match (plan["time"]["start"].as_f64(), plan["time"]["end"].as_f64()) {
         (Some(a), Some(b)) => (a, b),
