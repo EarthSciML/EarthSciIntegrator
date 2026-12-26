@@ -34,7 +34,9 @@ from ..kernels.implicit import (
 from ..kernels.linearized import Work
 from ..kernels.newton import NewtonOptions
 from ..kernels.norms import Tolerances, error_norm
+from ..kernels.quadrature import explicit_integral, rosenbrock_integral, sdirk_integral
 from ..kernels.rosenbrock import rosenbrock_step
+from ..kernels.sums import add_up, terms
 from ..numerics import call_operator
 from ..operators.interface import (
     DocumentFault,
@@ -64,6 +66,10 @@ class Equations:
     parameters: Callable[[jax.Array], jax.Array]
     """From a step's size to the parameters during that step."""
     forcing: Forcing
+    integrand: Callable[[jax.Array], jax.Array] | None = None
+    """From the leaf's states to the functional that is integrated along with them."""
+    added: jax.Array | None = None
+    """A constant tendency of the leaf's states, added to that of the operators."""
 
     def place(self, u: jax.Array) -> jax.Array:
         """Return the model state with the leaf's states `u` in it."""
@@ -83,7 +89,8 @@ class Equations:
 
         def rhs(u: jax.Array, t: jax.Array) -> Evaluation:
             model = self.place(u)
-            value, fault = jnp.zeros_like(u), no_document_fault()
+            value = jnp.zeros_like(u) if self.added is None else self.added
+            fault = no_document_fault()
             for operator, part in zip(self.operators, self.parts, strict=True):
                 evaluation = call_operator(operator.rhs, model, p, t, self.forcing)
                 value = value.at[part].add(evaluation.value)
@@ -123,6 +130,8 @@ class StepResult(NamedTuple):
     if_clipped: Carried | None = None
     """What the next step is given if this one is accepted and the leaf clips its state.
     `None` stands for what `StepMethod.start` returns."""
+    integral: jax.Array | None = None
+    """f64: the integral of `Equations.integrand` over the step, if there is one."""
 
 
 class StepMethod(Protocol):
@@ -269,6 +278,9 @@ class ExplicitMethod:
             carried=carried if last_f is None else LastSlope(last_f, jnp.bool_(True), h),
             if_rejected=carried,
             work=Work(rhs=calls),
+            integral=_integral(
+                equations, lambda values: explicit_integral(tab, values, h), result.stages
+            ),
         )
 
 
@@ -329,6 +341,12 @@ class RosenbrockMethod:
                 factorizations=jnp.int64(1),
             ),
             stages=result.stages,
+            integral=_integral(
+                equations,
+                lambda values, slopes: rosenbrock_integral(tab, values, slopes, h),
+                result.stages,
+                result.slopes,
+            ),
         )
 
 
@@ -359,7 +377,7 @@ class SdirkMethod:
             u,
             t,
             h,
-            _newton(self.tolerances, adaptive=settings.estimates),
+            newton_options(self.tolerances, adaptive=settings.estimates),
             want_error=settings.estimates,
             previous=carried,
         )
@@ -369,7 +387,11 @@ class SdirkMethod:
             least_error = jnp.where(carried.known, 0.0, 1.0)
         follows = PreviousStep(jnp.bool_(True), u, t)
         return _of_implicit(made, u, follows, carried)._replace(
-            least_error=least_error, if_clipped=follows
+            least_error=least_error,
+            if_clipped=follows,
+            integral=_integral(
+                equations, lambda values: sdirk_integral(settings.table, values, h), made.stages
+            ),
         )
 
 
@@ -402,7 +424,7 @@ class OneStageMethod:
         if self.implicit is not None and not all(self.implicit):
             explicit = equations.only([not chosen for chosen in self.implicit]).rhs(h)
             implicit = equations.only(self.implicit).rhs(h)
-        newton = _newton(self.tolerances, adaptive=False)
+        newton = newton_options(self.tolerances, adaptive=False)
         linear = None
         if self.linearization is not None:
             linear = self.linearization.at_step(
@@ -417,7 +439,16 @@ class OneStageMethod:
             made = imex_euler_step(explicit, implicit, linear, u, t, h, newton)
         else:
             made = theta_step(self.theta, implicit, linear, u, t, h, newton)
-        return _of_implicit(made, u, (), ())
+        # A linearized BackwardEuler step gives the same as a converged one, up to rounding,
+        # because the integrand is linear.
+        weights = (1.0 - self.theta, self.theta)
+        return _of_implicit(made, u, (), ())._replace(
+            integral=_integral(
+                equations,
+                lambda values: add_up(terms(weights, h, values)),
+                jnp.stack([u, made.u]),
+            )
+        )
 
 
 def _one_stage_method(
@@ -436,7 +467,7 @@ def _one_stage_method(
     )
 
 
-def _newton(tolerances: Tolerances, adaptive: bool) -> NewtonOptions:
+def newton_options(tolerances: Tolerances, adaptive: bool) -> NewtonOptions:
     """Return the options of a leaf's Newton iterations, which use its error norm."""
     return NewtonOptions(
         lambda increment, u, stage: error_norm(increment, u, stage, tolerances), adaptive
@@ -455,6 +486,16 @@ def _of_implicit(
         if_rejected=if_rejected,
         work=made.work,
     )
+
+
+def _integral(
+    equations: Equations, rule: Callable[..., jax.Array], *states: jax.Array | None
+) -> jax.Array | None:
+    """Return a step's integral from the integrand of each row of `states`, given as lists."""
+    integrand = equations.integrand
+    if integrand is None:
+        return None
+    return rule(*([integrand(state) for state in rows] for rows in states if rows is not None))
 
 
 def _no_estimates(u: jax.Array) -> jax.Array:

@@ -4614,6 +4614,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
     ) -> Result<usize, Error> {
         let mut a = t0;
         let mut progress = crate::profile::GroupProgress::new(g);
+        let chords = crate::kept_chord::KeptChordScope::enter();
         while a != t1 {
             self.check_stop()?;
             let r0 = self.tape_out.len();
@@ -4624,6 +4625,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
             let b = if isstop { t1 } else { a + h };
             self.stamp_solves(r0..r1, b - a);
             self.rest(&gr.child, after, &mut history, u, a, b)?;
+            chords.accept();
             a = b;
             progress.substeps += 1;
         }
@@ -4703,6 +4705,8 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 .clone()
                 .map(|v| crate::leaf::JacReuseScope::enter::<T>(a, reuse_mode, v))
         };
+        // D310: a trial's solves start with the matrices its start holds.
+        let chords = crate::kept_chord::KeptChordScope::enter();
         let mut a = t0;
         let mut progress = crate::profile::GroupProgress::new(g);
         let mut proposal = f64::NAN;
@@ -4724,6 +4728,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                     let r0 = self.tape_out.len();
                     let history = self.lead(&gr.child, after, u, a)?;
                     let r1 = self.tape_out.len();
+                    chords.accept();
                     // After an event, the regime of the switched
                     // iterate the event trial repeats: its end is in it by
                     // construction, which a fresh evaluation need not
@@ -4767,6 +4772,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 }
                 this.occ = occ.clone();
                 this.p = params.clone();
+                chords.discard();
             };
             // D212: every leaf holds the located regimes at their values
             // at the trial's start.
@@ -5031,6 +5037,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                             // `u` holds the state the leading nodes left.
                             carried = Some((hb, rb0, rb1, rb));
                         }
+                        chords.accept();
                         a = b;
                         progress.substeps += 2;
                         pre_event = None;
@@ -5043,6 +5050,11 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                         None => (b - a) / q,
                     };
                     pre_event = event_from.take();
+                    if pre_event.is_some() {
+                        chords.clear();
+                    } else {
+                        chords.accept();
+                    }
                     a = b;
                     progress.substeps += 2;
                     break;
@@ -6158,6 +6170,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 let path = self.path(id);
                 let spec = &self.sched.limits[*limits];
                 let (mut a, mut n) = (t0, 0usize);
+                let chords = crate::kept_chord::KeptChordScope::enter();
                 let replay_count = if *after > 0 {
                     match self.recorded(&path)? {
                         Some(TapeRecord::Subcycle { n, .. }) => Some(*n),
@@ -6240,6 +6253,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                             a,
                             b,
                         )?;
+                        chords.accept();
                         a = b;
                         n += 1;
                         continue;
@@ -6248,6 +6262,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                     let (h, _, isstop) = spec.step(u, &self.p, a, t1, "remaining")?;
                     let b = if isstop { t1 } else { a + h };
                     self.exec(child, u, a, b, false)?;
+                    chords.accept();
                     a = b;
                     n += 1;
                 }
@@ -6381,6 +6396,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 let path = self.path(id);
                 // Substep i covers [t0 + i·δ, t0 + (i+1)·δ], the last ending at t1.
                 let hs = delta / *n as f64;
+                let chords = crate::kept_chord::KeptChordScope::enter();
                 for k in 0..*n {
                     let a = t0 + k as f64 * hs;
                     let b = if k + 1 == *n {
@@ -6389,6 +6405,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                         t0 + (k + 1) as f64 * hs
                     };
                     self.exec(child, u, a, b, false)?;
+                    chords.accept();
                 }
                 self.check_subcycle(&path, t0, delta, *n, "the schedule")?;
                 self.tape_out.push(TapeRecord::Subcycle {

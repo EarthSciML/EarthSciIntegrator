@@ -1625,6 +1625,7 @@ fn lockstep_nodes_match_groups_alone() {
         ("relax", relax_solve(80), &same, false),
         ("relax_after", relax_solve(80), &same, true),
         ("newton", newton_solve(), &same, false),
+        ("unrelated_chord", newton_solve(), &same, false),
         ("relax_subcycled", relax_solve(80), &subcycled, false),
         ("relax_invariant", relax_solve(80), &same, false),
         ("newton_invariant", newton_solve(), &same, false),
@@ -1632,6 +1633,17 @@ fn lockstep_nodes_match_groups_alone() {
     for (case, solve, wrap, after) in cases {
         let group = format!("nodes_{case}");
         let path = node_inputs(&group, 20, solve, wrap);
+        if case == "unrelated_chord" {
+            let mut rc: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            let mut other = newton_solve();
+            other["id"] = json!("other_solve");
+            other["method"]["newton"]["chord"] = json!("subcycle");
+            rc["schedule"]["sequence"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"id": "other", "subcycle": other, "n": 2}));
+            std::fs::write(&path, serde_json::to_vec(&rc).unwrap()).unwrap();
+        }
         if after {
             let mut rc: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
             rc["schedule"]["sequence"][0]["after"] = json!("take");
