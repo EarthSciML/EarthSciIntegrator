@@ -229,6 +229,31 @@ pub fn locate_stats() -> (u64, u64, u64) {
     (l(0), l(1), l(2))
 }
 
+/// What a run of two halves of a location (spec/methods.md §18.6) left
+/// before the leading nodes at its end: a probe or an event trial of the
+/// same end takes it instead of running the halves again.
+struct LocatedRun<'p, T> {
+    end: f64,
+    /// The group's values at its written DOFs.
+    y: Vec<T>,
+    /// The run's records, and which of them the midpoint's leading nodes
+    /// made.
+    tape: Vec<TapeRecord>,
+    lead: std::ops::Range<usize>,
+    persist: Vec<LeafPersist>,
+    occ: HashMap<String, usize>,
+    p: ExecParams<'p>,
+}
+
+/// The probes and event trials whose halves were taken from the location's
+/// own runs.
+static LOCATED_REUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How many probes and event trials took their halves from the location.
+pub fn located_reused() -> u64 {
+    LOCATED_REUSED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// A grouped subcycle's located regimes (spec/methods.md §18.6, D212): its
 /// switching document (spec/plan.md §6.10), whose first entries are the
 /// located observeds and the rest their switching functions.
@@ -4847,6 +4872,8 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
             // Verify the error just before the switch before taking the
             // event pair across it.
             let mut event: Option<LocatedEvent> = None;
+            // The location's runs the probe and the event trial repeat.
+            let mut located: [Option<LocatedRun<'a, T>>; 2] = [None, None];
             // D212: the regimes at the start and the end of the trial that
             // crossed.
             let mut event_from: Option<(Regime, Regime)> = None;
@@ -4886,25 +4913,44 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 };
                 // Two over [a, m] and [m, b]. D273: the second's steps take
                 // the first's factors.
-                put_own(u, writes, &y);
-                let role = reuse.as_ref().and_then(|r| r.first_run::<T>());
-                tr!(self.rest(&gr.child, after, &mut history.clone(), u, a, m));
-                drop(role);
-                let rm = self.tape_out.len();
-                let mut hm = tr!(self.lead(&gr.child, after, u, m));
-                // D215: a trial tested for crossing is tested at its
-                // midpoint too, after the leading nodes there.
-                let rmid = match (loc, &regime, event) {
-                    (Some(l), Some(_), None) => Some(tr!(l.eval(u, &self.p, m))),
-                    _ => None,
+                // The location has run the halves of a probe and of an
+                // event trial already: what they left is taken from it.
+                let run = match event {
+                    Some(_) => located[usize::from(!probe)].take(),
+                    None => None,
                 };
-                // The midpoint's leading records belong to the second half.
-                let rm1 = self.tape_out.len();
-                self.stamp_solves(rm..rm1, b - m);
-                let role = reuse.as_ref().and_then(|r| r.second_run::<T>());
-                tr!(self.rest(&gr.child, after, &mut hm, u, m, b));
-                drop(role);
-                let y2 = own(u);
+                let mut rmid = None;
+                let y2 = if let Some(run) = run.filter(|r| r.end == b) {
+                    crate::lanes::count(&LOCATED_REUSED, 1);
+                    let (rm, rm1) = (mark + run.lead.start, mark + run.lead.end);
+                    self.tape_out.extend(run.tape);
+                    self.stamp_solves(rm..rm1, b - m);
+                    for (&k, p) in gr.leaves.iter().zip(run.persist) {
+                        self.persist[k] = p;
+                    }
+                    (self.occ, self.p) = (run.occ, run.p);
+                    put_own(u, writes, &run.y);
+                    run.y
+                } else {
+                    put_own(u, writes, &y);
+                    let role = reuse.as_ref().and_then(|r| r.first_run::<T>());
+                    tr!(self.rest(&gr.child, after, &mut history.clone(), u, a, m));
+                    drop(role);
+                    let rm = self.tape_out.len();
+                    let mut hm = tr!(self.lead(&gr.child, after, u, m));
+                    // D215: a trial tested for crossing is tested at its
+                    // midpoint too, after the leading nodes there.
+                    if let (Some(l), Some(_), None) = (loc, &regime, event) {
+                        rmid = Some(tr!(l.eval(u, &self.p, m)));
+                    }
+                    // The midpoint's leading records belong to the second half.
+                    let rm1 = self.tape_out.len();
+                    self.stamp_solves(rm..rm1, b - m);
+                    let role = reuse.as_ref().and_then(|r| r.second_run::<T>());
+                    tr!(self.rest(&gr.child, after, &mut hm, u, m, b));
+                    drop(role);
+                    own(u)
+                };
                 drop(trial);
                 let mut e = trial_error(y1.as_deref(), &y2);
                 // D223: a failed comparison across regimes can include a
@@ -5001,7 +5047,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                                     mon.push(x);
                                 }
                             }
-                            let (lo, hi, rhi) = tr!(self.locate_regime(
+                            let (lo, hi, rhi, runs) = tr!(self.locate_regime(
                                 gr,
                                 after,
                                 l,
@@ -5030,6 +5076,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                                 probe_end: (a < mid && mid < left).then_some(left),
                             });
                             event_from = Some((ra.clone(), rhi));
+                            located = runs;
                             h = end - a;
                             continue;
                         }
@@ -5176,7 +5223,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         scope: &dyn Fn() -> Option<TrialHoldScope>,
         restore: &dyn Fn(&mut Self, usize),
         mark: usize,
-    ) -> Result<(f64, f64, Regime), Error> {
+    ) -> Result<(f64, f64, Regime, [Option<LocatedRun<'a, T>>; 2]), Error> {
         let mut tol = relative_location_tol(a, b, reltol);
         let (coarse, fine) = (tol, fine_location_tol(a, b).min(tol));
         let mut loc = crate::locate::SwitchLocator::new(
@@ -5189,26 +5236,41 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         // Only the bracket search needs the midpoint regime.
         macro_rules! iterate {
             ($x:expr $(, $midpoint:ident)?) => {{
-                let (bx, mx) = (a + $x, a + $x / 2.0);
+                // The times of a trial that ends there.
+                let bx = a + $x;
+                let mx = a + (bx - a) / 2.0;
                 let trial = scope();
                 put_own(u, writes, y);
                 let role = reuse.and_then(|r| r.first_run::<T>());
                 self.rest(&gr.child, after, &mut history.to_vec(), u, a, mx)?;
                 drop(role);
+                let lead = self.tape_out.len() - mark;
                 let mut hm = self.lead(&gr.child, after, u, mx)?;
+                let lead = lead..self.tape_out.len() - mark;
                 $($midpoint = l.eval(u, &self.p, mx)?;)?
                 let role = reuse.and_then(|r| r.second_run::<T>());
                 self.rest(&gr.child, after, &mut hm, u, mx, bx)?;
                 drop(role);
                 drop(trial);
+                let run = LocatedRun {
+                    end: bx,
+                    y: writes.iter().map(|&j| u[j]).collect(),
+                    tape: self.tape_out[mark..].to_vec(),
+                    lead,
+                    persist: gr.leaves.iter().map(|&k| self.persist[k].clone()).collect(),
+                    occ: self.occ.clone(),
+                    p: self.p.clone(),
+                };
                 self.lead(&gr.child, after, u, bx)?;
                 let r = l.eval(u, &self.p, bx)?;
                 restore(self, mark);
-                r
+                (r, run)
             }};
         }
         let h = b - a;
         let mut rhi = None;
+        // The runs of the bracket's ends.
+        let mut runs = [None, None];
         let mut several = l.several(masks, ra, &[rm, &rb]);
         // The run past the bracket found another switch.
         let mut close = false;
@@ -5219,11 +5281,12 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
             {
                 crate::lanes::count(&LOCATE_STATS[2], 1);
                 let rmx;
-                let r = iterate!(x, rmx);
+                let (r, run) = iterate!(x, rmx);
                 // D215: switched at its midpoint or its end.
                 let switched = l.changed(masks, ra, &rmx).iter().any(|&c| c)
                     || l.changed(masks, ra, &r).iter().any(|&c| c);
                 loc.update(x, switched, run_phi(mon, &rmx, &r));
+                runs[usize::from(switched)] = Some(run);
                 if switched {
                     several = l.several(masks, ra, &[&rmx, &r]);
                     rhi = Some(r);
@@ -5248,10 +5311,11 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 // have, and the event trial ends there.
                 let x = loc.hi() + (LOCATION_SHARE * h).max(fine);
                 let inside = x < h;
-                let (x, past) = if inside {
-                    (x, iterate!(x))
+                let (x, past, run) = if inside {
+                    let (r, run) = iterate!(x);
+                    (x, r, Some(run))
                 } else {
-                    (h, rb.clone())
+                    (h, rb.clone(), None)
                 };
                 let done = width <= fine || !l.several(masks, ra, &[&past]);
                 if inside {
@@ -5259,11 +5323,12 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 }
                 if done {
                     if l.changed(masks, ra, &past).iter().any(|&c| c) {
-                        return Ok((loc.lo(), x, past));
+                        runs[1] = run;
+                        return Ok((loc.lo(), x, past, runs));
                     }
                     // Back in the start's regime there: the switched
                     // iterate stands.
-                    return Ok((loc.lo(), loc.hi(), rhi.unwrap_or(rb)));
+                    return Ok((loc.lo(), loc.hi(), rhi.unwrap_or(rb), runs));
                 }
                 // Another switch right after the first: only the fine
                 // tolerance tells whether rounding separates them.

@@ -1840,7 +1840,8 @@ function _locate_regime(run, ctx, node, child, loc, masks, mon, ra, rm, rb, ysta
     rhi = rb
     # Only the bracket search needs the midpoint regime.
     function iterate(x; midpoint = true)
-        bx, mx = a + x, a + x / 2
+        bx = a + x
+        mx = a + (bx - a) / 2
         scratch = ExecCtx(ctx.k, ctx.Δmacro, copy(ctx.occ), ForwardMode(Tape(), ctrls), ctx.increment_params, nothing, ctx.min_map_time)
         half_pair = with_trial_holds(node.hold, preset) do
             roles, pair = node.reuse_jacobian === :trial, new_pair()
