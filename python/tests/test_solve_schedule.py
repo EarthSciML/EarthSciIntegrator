@@ -8,6 +8,7 @@ import numpy as np
 import pytest
 
 import plain_solve as plain
+from agree import assert_agree
 from earthsci_integrator import ReplayMismatchError, UnsupportedError, gradient, replay, run
 from earthsci_integrator.host import driver
 from earthsci_integrator.host.tape import SolveRecord, Tape, read_tape, write_tape
@@ -148,7 +149,7 @@ def test_a_replay_takes_the_solutions_from_the_tape(recorded, tmp_path):
     tape = read_tape(tmp_path / "run.tape.jsonl")
     assert tape == forward.tape
     again = replay(spec, tape)
-    np.testing.assert_array_equal(again.states, forward.states)
+    assert_agree(again.states, forward.states)
     assert again.tape == tape
     assert set(again.solves) == {0}  # it evaluates nothing
 

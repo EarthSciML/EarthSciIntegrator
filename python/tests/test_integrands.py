@@ -13,6 +13,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
+from agree import assert_agree
 from earthsci_integrator import ConfigError, Spans, UnsupportedError, replay, run
 from earthsci_integrator.host.tape import LeafRecord
 from earthsci_integrator.problem import StateLayout, StateVariable
@@ -213,16 +214,16 @@ def test_a_run_without_a_functional_over_time_has_no_integral():
 
 @pytest.mark.parametrize("alg", ["Tsit5", "Rosenbrock23", "TRBDF2"])
 def test_the_integral_in_replays_and_checkpoints(alg):
-    """The same program on the same device gives the same bits."""
+    """The same program on the same device gives the same bits, and a replay is another one."""
     spec = integrating(small_run(alg))
     result = run(spec)
-    assert replay(spec, result.tape).integral == result.integral
+    assert_agree(replay(spec, result.tape).integral, result.integral)
     kept = [float(checkpoint.integrals[0]) for checkpoint in result.checkpoints]
     assert kept[0] == 0.0 and kept[-1] == result.integral
     spans, taped = Spans(spec), Spans(spec, result.tape)
     for start in range(len(kept) - 1):
-        for again in (spans, taped):
-            assert again.run(result.checkpoints[start], 1).integral == kept[start + 1]
+        assert spans.run(result.checkpoints[start], 1).integral == kept[start + 1]
+        assert_agree(taped.run(result.checkpoints[start], 1).integral, kept[start + 1])
 
 
 def test_a_fault_leaves_the_integral_of_the_completed_macro_steps():

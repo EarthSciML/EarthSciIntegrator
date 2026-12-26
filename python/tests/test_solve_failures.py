@@ -11,6 +11,7 @@ import numpy as np
 import pytest
 
 import plain_solve as plain
+from agree import assert_agree
 from earthsci_integrator.host.driver import run
 from earthsci_integrator.operators.interface import BlockDiagonalLayout, ok
 from earthsci_integrator.operators.toy_algebraic import ToyObserveds
@@ -264,7 +265,7 @@ def test_a_failed_solve_recovers_from_the_initial_values():
     # A node that starts there anyway does not fail.
     started = kicked_solve(problem, warm_start="initial", **options)
     assert started.succeeded and started.recoveries == ()
-    np.testing.assert_array_equal(started.final_state, result.final_state)
+    assert_agree(started.final_state, result.final_state)
 
 
 def test_actions_are_tried_in_order_until_one_converges():

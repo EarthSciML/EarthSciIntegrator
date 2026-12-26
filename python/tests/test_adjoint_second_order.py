@@ -9,6 +9,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
+from agree import assert_agree
 from earthsci_integrator import toy_problem
 from earthsci_integrator.adjoint.equations import AdjointEquations
 from earthsci_integrator.program.forcing import ForcingEpochs
@@ -81,7 +82,7 @@ def test_the_products_of_a_leaf(names):
     made = leaf.vjp(u, T, w)
     assert_is_gradient(made, lambda u, p: w @ slope(leaf, u, p, T), u, leaf.p)
     alone = leaf.vjp(u, T, w, of_state=False)
-    np.testing.assert_array_equal(alone.p, made.p)
+    assert_agree(alone.p, made.p)
     assert not np.any(alone.u)
     assert_is_gradient(leaf.of_jacobian(u, T, mu, v), of_jacobian(leaf, mu, v), u, leaf.p)
     if "advection" in names:

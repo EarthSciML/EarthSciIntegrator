@@ -14,6 +14,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from agree import assert_agree
 from earthsci_integrator import (
     ConfigError,
     RunOptions,
@@ -230,7 +231,7 @@ def test_data_of_files_and_the_same_by_hand(origin, t0, dt, tmp_path):
     assert made.compilations == 1
     np.testing.assert_array_equal(made.states, again.states)
     assert made.tape == again.tape
-    np.testing.assert_array_equal(replay(spec, made.tape).states, made.states)
+    assert_agree(replay(spec, made.tape).states, made.states)
 
     # An independent integration in small steps. It is good to 1e-9, and the runs' error is
     # below 1e-7. A record in the wrong place changes the result by 1e-3.
@@ -662,7 +663,7 @@ def test_a_step_limit_that_reads_data(nodes, tmp_path):
         expected.append((t, h))
         t = stop if h >= stop - t - 1e-6 else t + h
     np.testing.assert_allclose([(r.t, r.dt) for r in macro], expected, rtol=1e-12)
-    np.testing.assert_array_equal(replay(plan, result.tape).states, result.states)
+    assert_agree(replay(plan, result.tape).states, result.states)
 
 
 def test_a_cadence_that_is_not_that_of_the_source(tmp_path):

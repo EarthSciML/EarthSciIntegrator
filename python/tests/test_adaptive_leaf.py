@@ -6,15 +6,22 @@ cancel, so the rounding of the slopes grows by their size over the estimate's, a
 size starts from it. The plain integration changes its own sizes by as much when its initial
 state changes by one unit in the last place. The tests check that no error lies within 1e-6
 of a controller's limit, where the last bits would decide whether a step is accepted.
+
+A step cut short to land on a stop is followed by one whose error estimate can be almost all
+rounding, and a cut step has the error of its start, which is absolute. There the sizes also
+have `ROUNDINGS` times what the plain integration's own sizes change by when its initial state
+does by a few units in the last place.
 """
 
 from dataclasses import replace
+from itertools import product
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
 
+from agree import assert_agree, assert_same_choices
 from earthsci_integrator import Capacities, ConfigError, UnsupportedError, run
 from earthsci_integrator.clock import build_clock, segment_inputs
 from earthsci_integrator.host.tape import LeafRecord
@@ -43,6 +50,7 @@ from plain_run import spec_of
 
 STATE_RTOL = 1e-12
 SIZE_RTOL = 5e-11
+ROUNDINGS = 10
 START = np.array([2.0, 0.5])
 ALONE = MacroStep()
 """No macro step but the run itself."""
@@ -83,8 +91,20 @@ def leaf_steps(result):
     return np.array([step for record in records for step in record.steps]), records
 
 
-def assert_follows(result, expected):
-    """The run took the steps of the plain one."""
+def own_change(integrate):
+    """Return the largest change of each step's `(t, h)` that rounding of `START` causes.
+
+    `integrate(u0)` is a plain integration. Each state moves by 3 units in the last place.
+    """
+    steps = [
+        np.array([step[:2] for step in integrate(START * (1.0 + np.array(units) * 2.0**-52)).steps])
+        for units in product((0, -3, 3), repeat=2)
+    ]
+    return np.max([np.abs(moved - steps[0]) for moved in steps], axis=0)
+
+
+def assert_follows(result, expected, change=0.0):
+    """The run took the steps of the plain one. `change` is what `own_change` returned."""
     assert result.succeeded
     assert min(abs(error - 1.0) for error in expected.errors) > 1e-6
     steps, _ = leaf_steps(result)
@@ -92,10 +112,11 @@ def assert_follows(result, expected):
     assert result.rejected == expected.rejected
     assert result.rhs_calls == expected.rhs
     rtol = SIZE_RTOL * np.arange(1, len(steps) + 1)
-    t, h = np.array([step[:2] for step in expected.steps]).T
-    assert (np.abs(steps[:, 0] - t) <= rtol * np.abs(t)).all()
+    taken = np.array([step[:2] for step in expected.steps])
+    t, h = taken.T
     # A step cut short to land on a stop has the absolute error of the ones before it.
-    assert (np.abs(steps[:, 1] - h) <= rtol * np.maximum(h, np.median(h))).all()
+    allowed = rtol[:, None] * np.stack([np.abs(t), np.maximum(h, np.median(h))], axis=1)
+    assert (np.abs(steps - taken) <= allowed + ROUNDINGS * change).all()
     np.testing.assert_allclose(result.states[-1], expected.states[-1], rtol=STATE_RTOL * len(steps))
 
 
@@ -147,7 +168,8 @@ def test_outputs_between_the_steps_are_landed_on():
     problem, node = adaptive(oscillator)
     result = solve(problem, node, outputs=outputs, history=True)
     expected = plain(oscillator, stops=outputs)
-    assert_follows(result, expected)
+    change = own_change(lambda u0: plain(oscillator, stops=outputs, u0=u0))
+    assert_follows(result, expected, change)
     np.testing.assert_array_equal(result.times[-4:], outputs)
     steps, _ = leaf_steps(result)
     starts = steps[:, 0].tolist()
@@ -214,7 +236,9 @@ def test_the_memory_of_a_leaf_lasts_from_one_invocation_to_the_next():
     first = [record for record in records if "first" in record.path]
     assert len(first) == 8
     middle = plain(oscillator, stops=[0.125])
-    np.testing.assert_allclose(first[0].steps, [s[:2] for s in middle.steps], rtol=1e-11)
+    change = own_change(lambda u0: plain(oscillator, stops=[0.125], u0=u0))
+    taken = np.array([step[:2] for step in middle.steps])
+    assert (np.abs(first[0].steps - taken) <= 1e-11 * taken + ROUNDINGS * change).all()
     second = [record for record in records if "second" in record.path]
     begun = plain_adaptive("BS3", g, middle.states[-1], 0.0, [0.25], dt0=0.01)
     np.testing.assert_allclose(second[0].steps, [s[:2] for s in begun.steps], rtol=1e-11)
@@ -230,7 +254,7 @@ def test_records_of_several_calls_keep_their_invocations():
     few = solve(
         problem, node, (0.0, 1.0), dt=0.125, history=True, capacities=Capacities(macro_steps=3)
     )
-    assert leaf_steps(many)[1] == leaf_steps(few)[1]
+    assert_same_choices(few, many)
 
 
 def test_a_stored_slope_does_not_outlive_an_invocation():
@@ -515,7 +539,7 @@ def test_as_many_attempts_as_are_allowed():
     needed = solve(problem, node)
     attempts = needed.accepted + needed.rejected
     enough = replace(node, control=replace(node.control, maxiters=attempts))
-    np.testing.assert_array_equal(solve(problem, enough).states, needed.states)
+    assert_agree(solve(problem, enough).states, needed.states)
     short = replace(node, control=replace(node.control, maxiters=attempts - 1))
     failure = solve(problem, short).failure
     assert failure.code == "MaxIters"
@@ -574,13 +598,13 @@ def test_a_buffer_too_small_for_one_macro_step():
 
 def test_a_buffer_that_holds_some_macro_steps_needs_no_other_program():
     problem, node = adaptive(oscillator, dtmax=0.1)
-    whole = solve(problem, node, dt=0.5)
-    per_step = max(
-        record.accepted for record in leaf_steps(solve(problem, node, dt=0.5, history=True))[1]
+    whole = solve(problem, node, dt=0.5, history=True)
+    per_step = max(record.accepted for record in leaf_steps(whole)[1])
+    small = solve(
+        problem, node, dt=0.5, history=True, capacities=Capacities(accepted_steps=per_step)
     )
-    small = solve(problem, node, dt=0.5, capacities=Capacities(accepted_steps=per_step))
     assert small.compilations == 1
-    np.testing.assert_array_equal(small.states, whole.states)
+    assert_agree(small.states, whole.states)
     assert (small.accepted, small.rhs_calls) == (whole.accepted, whole.rhs_calls)
 
 

@@ -12,6 +12,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
+from agree import assert_agree
 from differentiated_plans import (
     ALL,
     CONFORMANCE,
@@ -297,7 +298,7 @@ def test_a_caller_names_the_functional(tmp_path):
         gradient(load_plan(directory))
     whole = gradient(load_plan(directory, adjoint=adjoint("Oscillator.y", "time")))
     state = gradient(load_plan(directory, adjoint=adjoint("Oscillator.y", "time", ["u0"])))
-    np.testing.assert_array_equal(state.u0, whole.u0)
+    assert_agree(state.u0, whole.u0)
     assert state.p is None
     with pytest.raises(ConfigError, match="adjoint: at '/functional'"):
         load_plan(directory, adjoint={"functional": {"sum": "Oscillator.y"}, "wrt": ["u0"]})
@@ -311,7 +312,7 @@ def test_a_plan_made_without_an_adjoint(alg, tmp_path):
     wanted = adjoint("Oscillator.y", wrt=["u0"])
     made = gradient(load_plan(directory, adjoint=wanted))
     other = oscillator_plan(tmp_path / "with", adjoint("Oscillator.y"), node)
-    np.testing.assert_array_equal(made.u0, gradient(load_plan(other, adjoint=wanted)).u0)
+    assert_agree(made.u0, gradient(load_plan(other, adjoint=wanted)).u0)
     with pytest.raises(UnsupportedError, match=r"operator 'oscillator', which has no vjp_p.*root"):
         gradient(load_plan(directory, adjoint=adjoint("Oscillator.y")))
 

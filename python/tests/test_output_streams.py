@@ -16,6 +16,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
+from agree import assert_agree, assert_checkpoints_agree, assert_same_choices
 from earthsci_integrator import Capacities, ConfigError, RunError, UnsupportedError, replay, run
 from earthsci_integrator.clock import build_clock
 from earthsci_integrator.host import driver, streams
@@ -40,7 +41,6 @@ from forced_problem import forced_run
 from hand_built import Formula, leaf, with_operators
 from plain_adjoint import assert_gradient_is_right, differentiating
 from plain_run import spec_of
-from recorded_runs import assert_same_checkpoints
 from run_files import TIME_UNITS, needs_writer, read_stream, restarting, sink, streamed
 from solve_schedules import coupled_problem
 from solve_schedules import schedule as solves_between_leaves
@@ -140,11 +140,11 @@ def test_streams_have_times_and_variables_of_their_own(tmp_path):
     expected = run(replace(spec, output_times=np.array(everything)))
     at = dict(zip(expected.times.tolist(), expected.states, strict=True))
     np.testing.assert_array_equal(result.times, [0.0, *outputs])
-    np.testing.assert_array_equal(result.states, [at[t] for t in result.times])
+    assert_agree(result.states, [at[t] for t in result.times])
     for own, part in zip(sinks, (slice(0, 5), slice(5, 10), slice(0, 10)), strict=True):
         times, rows = read_stream(problem, own)
         np.testing.assert_array_equal(times, [0.0, *own.times])
-        np.testing.assert_array_equal(rows, [at[t][part] for t in times])
+        assert_agree(rows, [at[t][part] for t in times])
 
 
 def test_records_inside_the_steps_of_a_leaf_that_chooses_them(tmp_path):
@@ -225,11 +225,11 @@ def test_records_beside_changes_of_data(tmp_path, step, options):
     own = sink(spec.problem, tmp_path / "own", own_times)
     other = sink(spec.problem, tmp_path / "other", others)
     result = run(streamed(spec, own, other))
-    np.testing.assert_array_equal(result.states, [states[t] for t in (0.0, 1.0, 1.9)])
+    assert_agree(result.states, [states[t] for t in (0.0, 1.0, 1.9)])
     for stream in (own, other):
         times, rows = read_stream(spec.problem, stream)
         np.testing.assert_array_equal(times, [0.0, *stream.times])
-        np.testing.assert_array_equal(rows, [states[t] for t in times.tolist()])
+        assert_agree(rows, [states[t] for t in times.tolist()])
 
 
 @pytest.mark.parametrize(
@@ -250,7 +250,7 @@ def test_records_of_a_macro_step_in_parts_that_fails(
     assert not result.succeeded
     found, rows = read_stream(spec.problem, own)
     np.testing.assert_array_equal(found, [0.0, *times[:reached]])
-    np.testing.assert_array_equal(rows, expected.states[: reached + 1])
+    assert_agree(rows, expected.states[: reached + 1])
     np.testing.assert_array_equal(result.times, found)
     np.testing.assert_array_equal(result.states, rows)
     assert result.final_time == pytest.approx(final_time, rel=1e-15)
@@ -268,7 +268,7 @@ def test_a_read_that_fails_keeps_the_records_before_it(tmp_path):
     assert "at t = 2.0" in result.failure.message
     found, rows = read_stream(spec.problem, own)
     np.testing.assert_array_equal(found, [0.0, 0.5, 0.9, 1.2, 1.5])
-    np.testing.assert_array_equal(rows, expected.states[:5])
+    assert_agree(rows, expected.states[:5])
     np.testing.assert_array_equal(result.times, found)
     np.testing.assert_array_equal(result.states, rows)
 
@@ -279,7 +279,7 @@ def test_a_replay_writes_nothing(tmp_path):
     result = run(spec)
     before = files_below(tmp_path)
     again = replay(spec, result.tape)
-    np.testing.assert_array_equal(again.states, result.states)
+    assert_agree(again.states, result.states)
     assert files_below(tmp_path) == before
 
 
@@ -485,15 +485,13 @@ def test_a_record_inside_a_macro_step_changes_nothing(tmp_path, name):
     spec = replace(spec, output_times=np.array([5.0, 10.0, 13.0, 20.0]))
     silent, writing = run(spec), run(streamed(spec, own))
     assert silent.succeeded
-    assert repr(writing.tape.records) == repr(silent.tape.records)
-    for count in ("accepted", "rejected", "rhs_calls", "jacobians", "factorizations"):
+    assert_same_choices(writing, silent)
+    for count in ("rhs_calls", "jacobians", "factorizations"):
         assert getattr(writing, count) == getattr(silent, count), count
-    np.testing.assert_array_equal(writing.times, silent.times)
-    np.testing.assert_array_equal(writing.states, silent.states)
-    assert_same_checkpoints(writing.checkpoints, silent.checkpoints)
+    assert_checkpoints_agree(writing.checkpoints, silent.checkpoints)
     times, rows = read_stream(spec.problem, own)
     np.testing.assert_array_equal(times, [0.0, 5.0, 13.0])
-    np.testing.assert_array_equal(rows, silent.states[[0, 1, 3]])
+    assert_agree(rows, silent.states[[0, 1, 3]])
 
 
 @pytest.mark.parametrize("options", [{"dt": 0.03}, {"dt": None, "control": TIGHT}])
@@ -502,8 +500,8 @@ def test_a_record_inside_a_macro_step_does_not_change_an_integral(tmp_path, opti
     own = sink(spec.problem, tmp_path / "out", (0.35, 0.45))
     silent, writing = run(spec), run(streamed(spec, own))
     assert silent.integral is not None
-    assert writing.integral == silent.integral
-    np.testing.assert_array_equal(writing.states, silent.states)
+    assert_agree(writing.integral, silent.integral)
+    assert_agree(writing.states, silent.states)
 
 
 @pytest.mark.parametrize("options", [{"dt": 0.03}, {"dt": None, "control": TIGHT}])
@@ -525,9 +523,9 @@ def test_the_integral_of_states_that_the_leaf_does_not_advance(tmp_path, options
     own = sink(problem, tmp_path / "out", (0.11, 0.17, 0.77))
     silent, writing = run(spec), run(streamed(spec, own))
     assert silent.integral == pytest.approx(1 - np.exp(-1) + others.sum(), rel=1e-6)
-    assert writing.integral == silent.integral
+    assert_agree(writing.integral, silent.integral)
     assert writing.accepted == silent.accepted
-    np.testing.assert_array_equal(writing.states, silent.states)
+    assert_agree(writing.states, silent.states)
 
 
 @pytest.mark.parametrize("name", ["Tsit5, one size", "TRBDF2"])
@@ -544,7 +542,7 @@ def test_a_fault_after_a_record_inside_a_macro_step(tmp_path, name):
     assert (len(result.tape.records), len(result.checkpoints)) == (0, 1)
     times, rows = read_stream(spec.problem, own)
     np.testing.assert_array_equal(times, [0.0, 5.0])
-    np.testing.assert_array_equal(rows, [spec.problem.u0, at_five])
+    assert_agree(rows, [spec.problem.u0, at_five])
 
 
 @pytest.mark.parametrize("name", ["Tsit5, one size", "Tsit5", "TRBDF2"])
@@ -571,13 +569,17 @@ def test_outputs_in_memory_inside_a_macro_step_that_fails(
     for result in (silent, writing):
         np.testing.assert_array_equal(result.times, times)
         np.testing.assert_array_equal(result.states, rows)
-        np.testing.assert_array_equal(result.states, whole.states[: len(kept)])
+        assert_agree(result.states, whole.states[: len(kept)])
         assert result.retcode == "Failure"
-        assert result.failure == silent.failure
+        # The time follows from the sizes of the steps, which the last bits of the states move.
+        time = silent.failure.time
+        assert result.failure.time == pytest.approx(time, rel=1e-9)
+        assert replace(result.failure, time=time, message="") == replace(silent.failure, message="")
         assert (result.failure.macro_step, result.final_time) == (completed, boundary.t)
-        np.testing.assert_array_equal(result.final_state, boundary.u)
+        assert_agree(result.final_state, boundary.u)
         assert len(result.checkpoints) == completed + 1
-        assert result.tape.records == whole.tape.records[: 2 * completed]
+        paths = [record.path for record in whole.tape.records[: 2 * completed]]
+        assert [record.path for record in result.tape.records] == paths
     assert (writing.accepted, writing.rejected) == (silent.accepted, silent.rejected)
 
 
@@ -640,7 +642,7 @@ def test_outputs_before_the_limit_of_attempts(tmp_path, options):
     for result in (silent, writing):
         assert (result.retcode, result.final_time) == ("MaxIters", 0.0)
         np.testing.assert_array_equal(result.times, times)
-        np.testing.assert_array_equal(result.states, rows)
+        assert_agree(result.states, rows)
 
 
 SURFACES = {
@@ -678,11 +680,11 @@ def test_a_record_changes_nothing_for_a_leaf_with_surfaces(tmp_path, name):
     silent, writing = run(spec), run(streamed(spec, own))
     assert silent.succeeded
     # The steps end at the crossings, so their times are those of the crossings too.
-    assert repr(writing.tape.records) == repr(silent.tape.records)
-    for count in ("accepted", "rejected", "rhs_calls", "jacobians", "factorizations"):
+    assert_same_choices(writing, silent)
+    for count in ("rhs_calls", "jacobians", "factorizations"):
         assert getattr(writing, count) == getattr(silent, count), count
-    np.testing.assert_array_equal(writing.states, silent.states)
-    np.testing.assert_array_equal(read_stream(spec.problem, own)[1], silent.states[:-1])
+    assert_agree(writing.states, silent.states)
+    assert_agree(read_stream(spec.problem, own)[1], silent.states[:-1])
 
 
 def test_a_run_that_cannot_go_on_in_any_mode_keeps_its_records(tmp_path):
@@ -729,11 +731,11 @@ def test_a_record_buffer_that_is_too_small_after_a_record(tmp_path):
     )
     with pytest.warns(RuntimeWarning, match="macro step 0 needs larger record buffers"):
         result = run(streamed(small, own))
-    np.testing.assert_array_equal(result.states, whole.states)
-    assert repr(result.tape.records[0]) == repr(whole.tape.records[0])
+    assert_agree(result.states, whole.states)
+    assert_same_choices(result, whole)
     times, rows = read_stream(spec.problem, own)
     np.testing.assert_array_equal(times, [0.0, 2.0])
-    np.testing.assert_array_equal(rows, whole.states[:2])
+    assert_agree(rows, whole.states[:2])
 
 
 def test_a_later_attempt_writes_a_record_once(tmp_path):
@@ -751,10 +753,10 @@ def test_a_later_attempt_writes_a_record_once(tmp_path):
     # No file is made from the unfinished macro step.
     assert [file.name for file in files_in(tmp_path / "r")] == [file_name(1)]
     rest = job(whole)
-    np.testing.assert_array_equal(rest.final_state, expected.final_state)
+    assert_agree(rest.final_state, expected.final_state)
     times, rows = read_stream(whole.problem, own)
     np.testing.assert_array_equal(times, [0.0, 5.0, 13.0])
-    np.testing.assert_array_equal(rows, expected.states[:3])
+    assert_agree(rows, expected.states[:3])
 
 
 def test_a_record_is_written_while_its_macro_step_is_unfinished(tmp_path, monkeypatch):

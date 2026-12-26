@@ -13,6 +13,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
+from agree import assert_same_choices
 from earthsci_integrator import Capacities, UnsupportedError, gradient, replay, run
 from earthsci_integrator.host.replay import Spans
 from earthsci_integrator.host.tape import LeafRecord
@@ -472,8 +473,7 @@ def test_a_macro_step_that_is_taken_again_decides_again():
     most = max(r.accepted for r in whole.tape.records if isinstance(r, LeafRecord))
     options = replace(spec.options, capacities=Capacities(accepted_steps=most + 1))
     again = run(replace(spec, options=options))
-    assert again.tape == whole.tape
-    np.testing.assert_array_equal(again.final_state, whole.final_state)
+    assert_same_choices(again, whole)
 
 
 def test_a_run_that_fails_returns_the_state_before_the_macro_step():

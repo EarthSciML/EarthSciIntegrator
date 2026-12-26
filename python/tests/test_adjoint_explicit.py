@@ -10,6 +10,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
+from agree import assert_agree
 from earthsci_integrator import (
     ConfigError,
     RunError,
@@ -178,13 +179,14 @@ def test_what_wrt_asks_for(wrt, state, parameters):
     adjoint_ = replace(spec.config.adjoint, wrt=wrt)
     made = gradient(replace(spec, config=replace(spec.config, adjoint=adjoint_)))
     if state:
-        np.testing.assert_array_equal(made.u0, whole.u0)
+        assert_agree(made.u0, whole.u0)
     else:
         assert made.u0 is None
     if parameters is None:
         assert made.p is None
     else:
-        np.testing.assert_array_equal(made.p, np.where(parameters, whole.p, np.nan))
+        assert np.isnan(made.p).tolist() == [not wanted for wanted in parameters]
+        assert_agree(made.p[parameters], whole.p[parameters])
 
 
 def test_a_state_gradient_needs_no_product_of_the_parameters():
@@ -195,7 +197,7 @@ def test_a_state_gradient_needs_no_product_of_the_parameters():
         gradient(spec)
     adjoint_ = replace(spec.config.adjoint, wrt=("u0",))
     made = gradient(replace(spec, config=replace(spec.config, adjoint=adjoint_)))
-    np.testing.assert_array_equal(made.u0, expected)
+    assert_agree(made.u0, expected)
 
 
 def test_without_compiling():

@@ -11,6 +11,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
+from agree import assert_agree
 from earthsci_integrator import ConfigError, replay, run
 from earthsci_integrator.operators.interface import ok
 from earthsci_integrator.schedule import FrozenOperator, ImplicitAfter, MacroStep
@@ -89,7 +90,7 @@ def test_steps_with_data_are_those_of_plain_python(name):
     assert result.compilations == 1
     assert spec.forcing_times.size == 4  # 0.01, 0.02, 0.04 and 0.06
     np.testing.assert_allclose(result.states, states, rtol=RTOL, atol=RTOL)
-    np.testing.assert_array_equal(replay(spec, result.tape).states, result.states)
+    assert_agree(replay(spec, result.tape).states, result.states)
 
 
 def test_data_that_changes_inside_the_step_is_refused():
