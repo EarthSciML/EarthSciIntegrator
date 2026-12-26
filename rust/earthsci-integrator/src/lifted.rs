@@ -841,6 +841,7 @@ impl<T: Scalar> LiftedSpec<T> {
             save(t0, c, &cell.u)?;
         }
         let wanted = |t: f64| spec.output_times.iter().any(|x| x.to_bits() == t.to_bits());
+        let whole = 0..spec.schedule.root_children();
         for (k, ends) in spec.bounds.windows(2).enumerate() {
             let (ta, tb) = (ends[0], ends[1]);
             for (i, chunk) in now.chunks_mut(self.chunk).enumerate() {
@@ -864,8 +865,16 @@ impl<T: Scalar> LiftedSpec<T> {
                 }
                 // Each cell's own guesses, as in a run of it alone.
                 let initial = (&places[..], &initial[first..first + chunk.len()]);
+                let mut seen = vec![HashMap::new(); chunk.len()];
                 let steps = spec
-                    .macro_step_columns(k, chunk, initial, (ta, tb, tb - ta))
+                    .macro_step_columns(
+                        k,
+                        chunk,
+                        initial,
+                        (ta, tb, tb - ta),
+                        whole.clone(),
+                        &mut seen,
+                    )
                     .map_err(|(c, e)| self.at_cell(first + c, e))?;
                 for (c, (cell, step)) in (first..).zip(chunk.iter_mut().zip(steps)) {
                     if let Some(p) = step.p {
@@ -889,5 +898,78 @@ impl<T: Scalar> LiftedSpec<T> {
             }
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use earthsci_integrator_planner::{astdiff::AstDiffBands, plan, Options};
+
+    /// A macro step taken in pieces, every child of the root sequence a piece
+    /// of its own, has the bits, the records and the counts of the whole one.
+    #[test]
+    fn a_macro_step_in_pieces_is_the_whole_one() {
+        let config =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/wasm/lifted_steps/run.json");
+        let files = plan(&config, &Options::default(), &AstDiffBands).unwrap();
+        let files = files.files().unwrap();
+        let loaded = load_lifted_plan_files::<f64>(&files, &DataOptions::default()).unwrap();
+        let run = LiftedSpec::new(loaded, None).unwrap();
+        let spec = &run.spec;
+        let n = spec.schedule.root_children();
+        assert!(n > 1);
+        let (unknowns, places) = spec.schedule.unknowns(spec.problem.n);
+        let start: Vec<Start<f64>> = run.cells.iter().map(Cell::start).collect();
+        let guesses: Vec<Vec<f64>> = start
+            .iter()
+            .map(|(u, _)| unknowns.iter().map(|&j| u[j]).collect())
+            .collect();
+        let (ta, tb) = (spec.bounds[0], spec.bounds[1]);
+        let step = |pieces: &[Range<usize>]| {
+            let mut now: Vec<Checkpoint<f64>> = start
+                .iter()
+                .map(|(u, p)| Checkpoint {
+                    macro_index: 0,
+                    t: ta,
+                    u: u.clone(),
+                    leaves: spec.schedule.initial_persist(),
+                    p: p.clone(),
+                    every: HashMap::new(),
+                })
+                .collect();
+            let mut seen = vec![HashMap::new(); now.len()];
+            let mut records = vec![Vec::new(); now.len()];
+            let mut calls = 0;
+            for piece in pieces {
+                let out = spec
+                    .macro_step_columns(
+                        0,
+                        &mut now,
+                        (&places, &guesses),
+                        (ta, tb, tb - ta),
+                        piece.clone(),
+                        &mut seen,
+                    )
+                    .map_err(|(_, e)| e)
+                    .unwrap();
+                for ((step, records), cell) in out.into_iter().zip(&mut records).zip(&mut now) {
+                    records.extend(step.records.iter().map(|r| format!("{r:?}")));
+                    calls += step.rhs_calls;
+                    if let Some(p) = step.p {
+                        cell.p = p;
+                    }
+                }
+            }
+            let states: Vec<Vec<u64>> = now
+                .iter()
+                .map(|c| c.u.iter().map(|x| x.to_bits()).collect())
+                .collect();
+            (states, records, calls, seen)
+        };
+        let whole = step(std::slice::from_ref(&(0..n)));
+        let pieces: Vec<Range<usize>> = (0..n).map(|i| i..i + 1).collect();
+        assert_eq!(step(&pieces), whole);
+        assert!(whole.3.iter().all(|seen| !seen.is_empty()));
     }
 }
