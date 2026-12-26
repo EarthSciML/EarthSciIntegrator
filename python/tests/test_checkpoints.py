@@ -143,3 +143,35 @@ def test_the_history_of_many_steps_takes_few_calls():
     assert whole.compilations == 1
     rest = Spans(spec).run(whole.checkpoints[9_000])
     np.testing.assert_array_equal(rest.states[-1], whole.states[-1])
+
+
+def test_short_spans_reuse_the_tape_index(monkeypatch):
+    from earthsci_integrator.host import tape
+
+    spec = recorded_spec("strang, subcycle and map")
+    whole = run(spec)
+    spans = Spans(spec, whole.tape)
+    monkeypatch.setattr(tape, "schedule_visits", lambda *_: pytest.fail("rebuilt visits"))
+    for i in (1, 2):
+        part = spans.run(whole.checkpoints[i], 1)
+        assert part.tape.records == tuple(
+            r for r in whole.tape.records if r.path.split("/")[0] == str(i)
+        )
+
+
+def test_draining_slices_before_transfer():
+    from earthsci_integrator.host.checkpoints import drain_rows
+
+    class Buffer:
+        shape = (8, 2)
+        dtype = np.float64
+
+        def __getitem__(self, rows):
+            assert rows == slice(None, 2)
+            return np.ones((2, 2))
+
+        def __array__(self, *args, **kwargs):
+            pytest.fail("transferred the entire buffer")
+
+    assert drain_rows(Buffer(), 0).shape == (0, 2)
+    np.testing.assert_array_equal(drain_rows(Buffer(), 2), np.ones((2, 2)))

@@ -12,7 +12,7 @@ from typing import Any, NamedTuple
 
 import numpy as np
 
-from ..clock import RunClock, schedule_visits
+from ..clock import RunClock, Visit, schedule_visits
 from ..errors import ConfigError, UnsupportedError
 from ..program.context import BuildContext
 from ..program.records import ClipRecords, StepRecords
@@ -120,10 +120,20 @@ class Planned(NamedTuple):
     """The invocations of the node before this one, since the first of the macro steps."""
 
 
-def planned_invocations(
-    clock: RunClock, context: BuildContext, first: int, last: int
-) -> Iterator[Planned]:
-    """Yield what macro steps `first` to `last - 1` put on the tape, in its order."""
+class TapeIndex(NamedTuple):
+    visits: tuple[Visit, ...]
+    visit_of: np.ndarray
+    entry_of: np.ndarray
+    order: np.ndarray
+    ends: np.ndarray
+
+    def offset(self, macro: int) -> int:
+        """Count earlier visits and their closing macro records."""
+        return int(self.ends[macro]) + macro
+
+
+def index_tape(clock: RunClock, context: BuildContext) -> TapeIndex:
+    """Order visits once for all spans of the run."""
     bounds = clock.macro.bounds
     visits, _ = schedule_visits(context, bounds)
     # The visits of each macro step in turn, as (visit, entry of its arrays).
@@ -131,9 +141,18 @@ def planned_invocations(
     visit_of = np.repeat(np.arange(len(visits)), [visit.macro.size for visit in visits])
     entry_of = np.concatenate([np.zeros(0, int), *(np.arange(v.macro.size) for v in visits)])
     order = np.argsort(macro, kind="stable")
-    ends = np.searchsorted(macro[order], np.arange(first, last + 1))
+    ends = np.searchsorted(macro[order], np.arange(bounds.size))
+    return TapeIndex(visits, visit_of, entry_of, order, ends)
+
+
+def planned_invocations(
+    clock: RunClock, index: TapeIndex, first: int, last: int
+) -> Iterator[Planned]:
+    """Yield what macro steps `first` to `last - 1` put on the tape, in its order."""
+    bounds = clock.macro.bounds
+    visits, visit_of, entry_of, order, ends = index
     before = Counter[str]()
-    for k, (start, end) in enumerate(pairwise(ends.tolist()), first):
+    for k, (start, end) in enumerate(pairwise(ends[first : last + 1].tolist()), first):
         occurrences = Counter[str]()
         for i in order[start:end]:
             visit, entry = visits[visit_of[i]], entry_of[i]
@@ -169,7 +188,7 @@ def _steps_by_leaf(
     for leaf in clock.leaves:
         calls, _ = leaf.within(first, last)
         rows = leaf.first_step[calls.start : calls.stop + 1]
-        steps[leaf.node] = _Steps(rows, leaf.t, leaf.h, np.zeros(leaf.t.size, int), {})
+        steps[leaf.node] = _Steps(rows, leaf.t, leaf.h, np.broadcast_to(0, leaf.t.shape), {})
     program, clips = recorded.steps, recorded.clips
     states = np.unpackbits(clips.states, axis=1)
     for node_id in context.adaptive_numbers:
@@ -190,7 +209,12 @@ def _steps_by_leaf(
 
 
 def make_tape(
-    clock: RunClock, context: BuildContext, recorded: Recorded, last: int, first: int = 0
+    clock: RunClock,
+    context: BuildContext,
+    index: TapeIndex,
+    recorded: Recorded,
+    last: int,
+    first: int = 0,
 ) -> Tape:
     """Return the tape of macro steps `first` to `last - 1` of a run.
 
@@ -202,7 +226,7 @@ def make_tape(
     leaves = _steps_by_leaf(clock, context, recorded, first, last)
     maps = {node_id: recorded.masks[i] for i, node_id in enumerate(context.decisions)}
     records: list[TapeRecord] = []
-    for planned in planned_invocations(clock, context, first, last):
+    for planned in planned_invocations(clock, index, first, last):
         path, t, dt, k, node, number = planned
         if node is None:
             records.append(MacroRecord(path=path, t=t, dt=dt, reason=clock.macro.reasons[k]))

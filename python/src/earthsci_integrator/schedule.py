@@ -110,6 +110,7 @@ class PseudoTransient:
     dt0: float = 1e-3
     growth: float | Literal["uncapped"] = 2.0
     dt_min: float | None = None
+    step_limit: float | None = None
 
 
 @dataclass(frozen=True, kw_only=True)
