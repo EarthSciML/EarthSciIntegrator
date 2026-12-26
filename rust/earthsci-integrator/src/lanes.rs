@@ -1494,7 +1494,7 @@ struct MixedTimes;
 
 /// A lane's column of a call's result: element `o` is `du[o * stride + lane]`
 /// of `(du, stride, lane)`.
-type LaneColumn<'a> = (&'a [f64], usize, usize);
+pub(crate) type LaneColumn<'a> = (&'a [f64], usize, usize);
 
 /// Why a lane has no result of a shared call ([`CellLanes::eval_strict`]).
 pub(crate) struct LaneFault {

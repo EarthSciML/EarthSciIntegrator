@@ -39,6 +39,7 @@ pub mod restart;
 pub mod schedule;
 pub mod scope;
 pub mod serve;
+pub(crate) mod solve_lanes;
 pub mod split;
 pub mod switching;
 pub mod tape;
