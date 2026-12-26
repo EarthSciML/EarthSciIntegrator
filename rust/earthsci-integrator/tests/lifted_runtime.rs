@@ -355,3 +355,23 @@ fn a_failure_names_its_cell() {
     let e = LiftedSpec::new(plan, None).unwrap().forward().unwrap_err();
     assert!(e.to_string().contains("Column at x = 2, y = 2: "), "{e}");
 }
+
+#[test]
+fn a_request_can_supply_missing_initial_states() {
+    let mut column = column(&[]);
+    column["models"]["Column"]["variables"]["T"]
+        .as_object_mut()
+        .unwrap()
+        .remove("default");
+    let files = planned("missing", &column, &host(), &run_config(true));
+    let plan = load_lifted_plan_files::<f64>(&files, &DataOptions::default()).unwrap();
+    let mut spec = LiftedSpec::new(plan, None).unwrap();
+    let e = spec.forward().unwrap_err();
+    assert!(
+        e.to_string().contains("no starting value for Column.T"),
+        "{e}"
+    );
+    spec.set_all(&Value::Array(vec![json!({"Column.T": [1,2,3]}); X * Y]))
+        .unwrap();
+    spec.forward().unwrap();
+}

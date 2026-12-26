@@ -402,15 +402,9 @@ impl<T: Scalar> LiftedSpec<T> {
             timeline: cell.timeline,
         };
         for (c, cell) in out.cells.iter().enumerate() {
-            out.check(&cell.u0, &cell.p)
-                .map_err(|e| out.at_cell(c, e))?;
+            check_fixed_parameters(&out.spec.problem, &cell.p).map_err(|e| out.at_cell(c, e))?;
         }
         Ok(out)
-    }
-
-    fn check(&self, u: &[T], p: &[f64]) -> Result<(), Error> {
-        check_fixed_parameters(&self.spec.problem, p)?;
-        self.spec.check_initial_state(u)
     }
 
     /// [`set`](Self::set) for every cell, from an array with one object of
@@ -488,7 +482,8 @@ impl<T: Scalar> LiftedSpec<T> {
             slots.copy_from_slice(&x);
         }
         let u = scalars(&u);
-        self.check(&u, &p)?;
+        check_fixed_parameters(problem, &p)?;
+        self.spec.check_initial_state(&u)?;
         Ok((u, p))
     }
 
@@ -539,6 +534,10 @@ impl<T: Scalar> LiftedSpec<T> {
     /// Runs every cell forward from its initial state.
     pub fn forward(&self) -> Result<LiftedRun<T>, Error> {
         let (spec, cells) = (&self.spec, self.cells());
+        for (c, cell) in self.cells.iter().enumerate() {
+            spec.check_initial_state(&cell.u0)
+                .map_err(|e| self.at_cell(c, e))?;
+        }
         let profiled = crate::profile::run(false);
         let nodes = || crate::profile::register_nodes(spec.schedule.profile_nodes());
         let _profile = crate::profile::enter(profiled.as_ref().map(|_| nodes()));
@@ -579,9 +578,12 @@ impl<T: Scalar> LiftedSpec<T> {
         for (c, cell) in self.cells.iter().enumerate() {
             save(t0, c, &cell.u0);
         }
-        let wanted = |t: f64| spec.output_times.iter().any(|x| x.to_bits() == t.to_bits());
         for (k, ends) in spec.bounds.windows(2).enumerate() {
             let (ta, tb) = (ends[0], ends[1]);
+            let wanted = spec
+                .output_times
+                .binary_search_by(|x| x.total_cmp(&tb))
+                .is_ok();
             for (c, cell) in now.iter_mut().enumerate() {
                 let step = spec
                     .macro_step_with(
@@ -614,7 +616,7 @@ impl<T: Scalar> LiftedSpec<T> {
                 for (t, u) in &step.stop_states {
                     save(*t, c, u);
                 }
-                if wanted(tb) {
+                if wanted {
                     save(tb, c, &cell.u);
                 }
             }
