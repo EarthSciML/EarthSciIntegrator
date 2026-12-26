@@ -2748,6 +2748,19 @@ function relax_cells(op, info::AlgebraicInfo, sets::Vector{String})
     )
 end
 
+# A workspace for the cell program `cp` of the document `d`: one of `pool`, or
+# a new one when all are in use.
+function _relax_workspace(rc::RelaxCells, pool::Vector{RelaxWorkspace}, cp, d::PlanDocument)
+    pooled = lock(rc.lock) do
+        isempty(pool) ? nothing : pop!(pool)
+    end
+    pooled === nothing || return pooled
+    return RelaxWorkspace(
+        EarthSciAST.rhs_workspace(cp), zeros(d.nslots), zeros(d.nslots), zeros(length(d.pidx)),
+        zeros(EarthSciAST.tile_layout(d.prog).n_aux), similar(rc.cells)
+    )
+end
+
 # The cell program `cp` of the document `d` at the model state `x` on the
 # cells `act` (sorted positions into `rc.cells`), with forcing set `fs`
 # (`nothing`: the document's own); `f` of its program-layout output. Only the
@@ -2757,15 +2770,9 @@ end
 function _relax_cells_eval(f, rc::RelaxCells, pool::Vector{RelaxWorkspace}, cp, d::PlanDocument, reads::CellReads, x, p, t, fs, act)
     _check_f64(x, p)
     profiled = _profile_document_start()
-    w = lock(rc.lock) do
-        isempty(pool) ? nothing : pop!(pool)
-    end
-    if w === nothing
-        w = RelaxWorkspace(
-            EarthSciAST.rhs_workspace(cp), zeros(d.nslots), zeros(d.nslots), zeros(length(d.pidx)),
-            zeros(EarthSciAST.tile_layout(d.prog).n_aux), similar(rc.cells)
-        )
-    end
+    # Assigned once: a closure below captures it, and a second assignment would
+    # box it and leave every buffer read from it untyped.
+    w = _relax_workspace(rc, pool, cp, d)
     try
         U, P = w.U, w.P
         fill_cell_reads!(U, x, reads, rc.cells, act)
