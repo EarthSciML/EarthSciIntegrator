@@ -183,7 +183,7 @@ def test_what_wrt_asks_for(wrt, state, parameters):
     if parameters is None:
         assert made.p is None
     else:
-        np.testing.assert_array_equal(made.p, np.where(parameters, whole.p, 0.0))
+        np.testing.assert_array_equal(made.p, np.where(parameters, whole.p, np.nan))
 
 
 def test_a_state_gradient_needs_no_product_of_the_parameters():

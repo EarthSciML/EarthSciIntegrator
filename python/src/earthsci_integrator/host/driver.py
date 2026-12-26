@@ -49,6 +49,7 @@ from .checkpoints import (
     checkpoint_capacity,
     checkpoint_interval,
     drain_checkpoints,
+    drain_rows,
     kept_boundaries,
 )
 from .results import Checkpoint, Failure, ForwardRun
@@ -454,7 +455,7 @@ class Program:
             made = _drain(carry.records, fill)
             steps, clips = made.steps, made.clips
             # Numbered from the first of the calls on, not from this one.
-            if invocations.size:
+            if history and invocations.size:
                 before = np.full(invocations.size, rows_before)
                 for leaf in clock.leaves:
                     before[context.leaf_numbers[leaf.node]] = leaf.within(done, done)[1].start
@@ -477,11 +478,11 @@ class Program:
             if completed and t == until:
                 limited = context.has_limited_steps
                 ends, now = (clock.output_times, t) if limited else (clock.output_steps, done)
-                due = np.searchsorted(ends, now, side="left")
-                after = np.searchsorted(ends, now, side="right")
-                if due < after:
-                    inside = int(np.count_nonzero(clock.output_inside[due:after]))
-                    at_end = int(after - due) - inside
+                first = np.searchsorted(ends, now, side="left")
+                end = np.searchsorted(ends, now, side="right")
+                if first < end:
+                    inside = int(np.count_nonzero(clock.output_inside[first:end]))
+                    at_end = int(end - first) - inside
                     states.append(
                         np.asarray(_due_states(carry.records.samples, carry.u, inside, at_end))
                     )
@@ -534,21 +535,12 @@ class _Drained(NamedTuple):
 def _drain(records: Records, fill: np.ndarray) -> _Drained:
     """Return what a call recorded, copied to the host."""
 
-    def rows[T](buffer: T, count: int) -> T:
-        # A buffer without rows in use stays where it is.
-        return jax.tree.map(
-            lambda x: (
-                np.array(np.asarray(x)[:count]) if count else np.empty((0, *x.shape[1:]), x.dtype)
-            ),
-            buffer,
-        )
-
     return _Drained(
-        steps=rows(records.steps, fill[STEPS]),
-        recoveries=rows(records.recoveries, fill[RECOVERIES]),
-        clips=rows(records.clips, fill[CLIPS]),
-        intervals=rows(records.intervals, fill[INTERVALS]),
-        masks=tuple(map(rows, records.masks, fill[MASKS:].tolist())),
+        steps=drain_rows(records.steps, fill[STEPS]),
+        recoveries=drain_rows(records.recoveries, fill[RECOVERIES]),
+        clips=drain_rows(records.clips, fill[CLIPS]),
+        intervals=drain_rows(records.intervals, fill[INTERVALS]),
+        masks=tuple(map(drain_rows, records.masks, fill[MASKS:].tolist())),
     )
 
 

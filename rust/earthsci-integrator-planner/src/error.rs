@@ -81,6 +81,7 @@ pub mod codes {
     pub const SOLVE_BOUNDS_INVALID: &str = "solve_bounds_invalid";
     pub const SOLVE_BOUNDS_SIGN: &str = "solve_bounds_sign";
     pub const SOLVE_SCALE_INVALID: &str = "solve_scale_invalid";
+    pub const SOLVE_CHORD_INVALID: &str = "solve_chord_invalid";
     pub const SOLVE_RELAX_INVALID: &str = "solve_relax_invalid";
     pub const OPERATOR_MIXES_KINDS: &str = "operator_mixes_kinds";
     pub const OPERATOR_KIND_MISMATCH: &str = "operator_kind_mismatch";
@@ -99,6 +100,7 @@ pub mod codes {
     pub const UNSUPPORTED_BOUND_REFERENCE: &str = "unsupported_bound_reference";
     pub const UNSUPPORTED_RELAX_ADJOINT: &str = "unsupported_relax_adjoint";
     pub const UNSUPPORTED_SUBCYCLE_ADJOINT: &str = "unsupported_subcycle_adjoint";
+    pub const UNSUPPORTED_LIFT: &str = "unsupported_lift";
     pub const SUBCYCLE_GROUP_INVALID: &str = "subcycle_group_invalid";
     pub const SUBCYCLE_GROUP_COUPLED: &str = "subcycle_group_coupled";
     pub const SUBCYCLE_HOLD_INVALID: &str = "subcycle_hold_invalid";
@@ -180,6 +182,7 @@ pub mod codes {
         SOLVE_BOUNDS_INVALID,
         SOLVE_BOUNDS_SIGN,
         SOLVE_SCALE_INVALID,
+        SOLVE_CHORD_INVALID,
         SOLVE_RELAX_INVALID,
         OPERATOR_MIXES_KINDS,
         OPERATOR_KIND_MISMATCH,
@@ -198,6 +201,7 @@ pub mod codes {
         UNSUPPORTED_BOUND_REFERENCE,
         UNSUPPORTED_RELAX_ADJOINT,
         UNSUPPORTED_SUBCYCLE_ADJOINT,
+        UNSUPPORTED_LIFT,
         SUBCYCLE_GROUP_INVALID,
         SUBCYCLE_GROUP_COUPLED,
         SUBCYCLE_HOLD_INVALID,

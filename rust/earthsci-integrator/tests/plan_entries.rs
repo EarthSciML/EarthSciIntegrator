@@ -99,9 +99,22 @@ fn an_entry_it_does_not_know_is_refused_by_name() {
             "{message}"
         );
     }
+    assert!(with(&[("lifts", json!(null))]).contains("lifts"));
     // Another version is the first thing said about a plan.
     let message = with(&[("invented", json!(1)), ("esm_integrator", json!("9.0.0"))]);
     assert!(message.contains("9.0.0"), "{message}");
+}
+
+#[test]
+fn a_recorded_lift_is_refused_before_loading_derived_documents() {
+    let path = repo("tests/conformance/plans/valid/recorded-lift.plan.json");
+    let files = BTreeMap::from([("plan.json".into(), std::fs::read(path).unwrap())]);
+    let message = error(&files).unwrap();
+    assert!(
+        message.contains(r#"esm_integrator "0.2.0" is not"#)
+            || message.contains("plan.json: lifts"),
+        "{message}"
+    );
 }
 
 /// Four plans lack local files and one starts before its data. All five
@@ -146,6 +159,11 @@ fn stored_plans_load() {
                 .unwrap_or(dir)
                 .to_string_lossy()
                 .replace('\\', "/");
+            // Its run config asks for f32 factors (D307).
+            if name == "reseact_shaped/named.golden" {
+                assert!(e.contains("precision factors = f32"), "{name}: {e}");
+                continue;
+            }
             let Some((source, diagnostic)) = expected.remove(name.as_str()) else {
                 panic!("{name}: {e}");
             };

@@ -372,7 +372,7 @@ end
         # An EarthSciAST pass in the run config's `passes` is refused where it
         # is written: it is switched at run time (D249).
         @test try_plan(Dict("schedule" => leaf("x"), "passes" => Dict("interning" => false))) == ("run_config_invalid", "/passes/interning")
-        @test try_plan(Dict("esm_integrator" => "0.2.0", "schedule" => leaf("x"))) == ("version_unsupported", "/esm_integrator")
+        @test try_plan(Dict("esm_integrator" => "0.3.0", "schedule" => leaf("x"))) == ("version_unsupported", "/esm_integrator")
         @test try_plan(Dict("model" => "nowhere.esm", "schedule" => leaf("x"))) == ("model_load_failed", "/model")
         @test try_plan(Dict("schedule" => leaf("x"))) == ("operator_undefined", "/schedule/leaf")
         @test try_plan(Dict("schedule" => leaf(["default_pointwise", "x"]))) == ("operator_undefined", "/schedule/leaf/1")
