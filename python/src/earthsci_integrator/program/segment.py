@@ -19,12 +19,14 @@ from .status import ReturnCode
 def begin_segment(carry: Carry) -> Carry:
     """Return `carry` with everything that is counted per call at zero.
 
-    These are `clock.done_in_segment`, `cursors`, and the counts and the flag of `records`.
+    These are `clock.done_in_segment`, `cursors`, `invocations`, and the counts and the
+    flag of `records`.
     """
     records = carry.records
     return carry._replace(
         clock=carry.clock._replace(done_in_segment=jnp.zeros_like(carry.clock.done_in_segment)),
         cursors=jnp.zeros_like(carry.cursors),
+        invocations=jnp.zeros_like(carry.invocations),
         records=records._replace(
             fill=jnp.zeros_like(records.fill),
             needed=jnp.zeros_like(records.needed),
