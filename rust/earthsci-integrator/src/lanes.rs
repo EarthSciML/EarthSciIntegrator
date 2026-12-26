@@ -1336,6 +1336,10 @@ pub(crate) struct CellLanes {
 /// A document's lane program takes lanes at one time only.
 struct MixedTimes;
 
+/// A lane's column of a call's result: element `o` is `du[o * stride + lane]`
+/// of `(du, stride, lane)`.
+type LaneColumn<'a> = (&'a [f64], usize, usize);
+
 /// Why a lane has no result of a shared call ([`CellLanes::eval_strict`]).
 pub(crate) struct LaneFault {
     pub(crate) text: String,
@@ -1648,7 +1652,7 @@ impl CellLanes {
         &self,
         reqs: &[&Request],
         read: usize,
-        sink: &mut dyn FnMut(usize, Result<(&[f64], usize, usize), LaneFault>),
+        sink: &mut dyn FnMut(usize, Result<LaneColumn<'_>, LaneFault>),
     ) {
         let mut parts: Vec<Vec<usize>> = Vec::new();
         let mut first = true;
@@ -1703,7 +1707,7 @@ impl CellLanes {
     fn eval_shared(
         &self,
         reqs: &[&Request],
-        sink: &mut dyn FnMut(usize, Result<(&[f64], usize, usize), &str>),
+        sink: &mut dyn FnMut(usize, Result<LaneColumn<'_>, &str>),
     ) -> Result<(), MixedTimes> {
         let mixed = |part: &[&Request]| part.iter().any(|r| r.t.to_bits() != part[0].t.to_bits());
         if self.one_time.load(std::sync::atomic::Ordering::Relaxed) && mixed(reqs) {

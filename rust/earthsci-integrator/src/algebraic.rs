@@ -2348,7 +2348,7 @@ pub(crate) struct SolvePause {
 
 /// A solve another call has begun ([`start_solve`]).
 pub(crate) enum SolveStart {
-    Paused(SolvePause),
+    Paused(Box<SolvePause>),
     /// It took no pass, or cannot hand its passes over, and ran to its end.
     Ended(Box<Result<SolveOutcome, Error>>),
 }
@@ -4624,15 +4624,21 @@ pub(crate) fn run_solve_with_entries<T: Scalar>(
     let (evals, bounds) = match started {
         None => (Evals::default(), None),
         Some(SolveStart::Ended(o)) => return *o,
-        Some(SolveStart::Paused(p)) => match p.job.made() {
-            Some(made) => {
-                let mut evals = p.evals;
-                evals.stage.made = Some(made);
-                (evals, Some(p.bounds))
+        Some(SolveStart::Paused(p)) => {
+            let SolvePause {
+                mut evals,
+                bounds,
+                job,
+            } = *p;
+            match job.made() {
+                Some(made) => {
+                    evals.stage.made = Some(made);
+                    (evals, Some(bounds))
+                }
+                // An evaluation of a pass failed: the solve as without lanes.
+                None => (Evals::default(), None),
             }
-            // An evaluation of a pass failed: the solve as without lanes.
-            None => (Evals::default(), None),
-        },
+        }
     };
     match solve_from(
         r, entries, info, p, pnames, m, warm, initial, id, evals, bounds,
@@ -4774,11 +4780,11 @@ fn solve_from<T: Scalar>(
         None => Err(e),
     })?;
     if let Some(job) = evals.stage.paused.take() {
-        return Ok(SolveStart::Paused(SolvePause {
+        return Ok(SolveStart::Paused(Box::new(SolvePause {
             evals,
             bounds: (l, h, d),
             job,
-        }));
+        })));
     }
     let ev = &mut evals;
     // Copied only when an action scales a parameter.

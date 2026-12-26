@@ -77,11 +77,14 @@ pub(crate) struct WideResults {
     failed: Vec<Option<String>>,
 }
 
+/// A node run's results, its lane, and the bits of the results it has taken.
+type Taking = (Rc<Vec<WideResults>>, usize, u64);
+
 thread_local! {
     /// The results the calling thread's node run reads, and its lane.
     /// A result serves one evaluation, the node's first of its document:
     /// the last field has the bits of those taken.
-    static WIDE: RefCell<Option<(Rc<Vec<WideResults>>, usize, u64)>> = const { RefCell::new(None) };
+    static WIDE: RefCell<Option<Taking>> = const { RefCell::new(None) };
     /// A result a lane has alone and did not have in a shared call.
     static BROKEN: RefCell<Option<String>> = const { RefCell::new(None) };
     static TAKEN: Cell<usize> = const { Cell::new(0) };
