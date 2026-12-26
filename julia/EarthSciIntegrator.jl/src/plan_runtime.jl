@@ -2807,6 +2807,7 @@ const PLAN_ENTRIES = (
     "initial_condition",
     "inputs",
     "kept",
+    "lifts",
     "operators",
     "output",
     "partition",
@@ -2824,11 +2825,14 @@ runtime does not know, naming the first in code-point order.
 """
 function check_plan_entries(plan)
     plan isa AbstractDict || throw(ConfigError("plan.json is not a JSON object"))
-    VersionNumber(get(plan, "esm_integrator", "0")) == SPEC_VERSION ||
+    version = VersionNumber(get(plan, "esm_integrator", "0"))
+    (version == SPEC_VERSION || (version == LIFTS_VERSION && haskey(plan, "lifts"))) ||
         throw(ConfigError("plan is for spec $(get(plan, "esm_integrator", "(none)")); this implementation implements $SPEC_VERSION"))
     unknown = sort!([String(k) for k in keys(plan) if !(k in PLAN_ENTRIES)])
     isempty(unknown) ||
         throw(ConfigError("plan_entry_unknown: plan.json has the top-level entry `$(first(unknown))`, which this runtime does not know"))
+    haskey(plan, "lifts") &&
+        throw(UnsupportedError("the plan holds one cell of a recorded lift (spec/plan.md §7.8), which this runtime does not run yet (EarthSciML/EarthSciIntegrator#377); the written form (`lifts: \"written\"`) runs"))
     return nothing
 end
 
@@ -2908,7 +2912,8 @@ function build_plan_problem(
     doc_workers = hasmethod(EarthSciAST.rhs_workspace, Tuple{EarthSciAST.RhsProgram, Int}) ?
         Int(min(threads, Threads.nthreads())) : 1
     tspan = (Float64(plan["time"]["start"]), Float64(plan["time"]["end"]))
-    for (node, roles) in plan["precision"], (role, v) in roles
+    # §7.5 (D307): the first by node, then role.
+    for (node, roles) in sort!(collect(plan["precision"]); by = first), (role, v) in sort!(collect(roles); by = first)
         v == "f64" || throw(UnsupportedError("precision $role = $v on node $node: plans are executed in f64 only in this stage"))
     end
     schedule = plan["schedule"]
