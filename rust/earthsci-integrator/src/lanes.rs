@@ -1195,6 +1195,9 @@ impl Drop for LaneGuard {
 /// evaluations are served in ([`CallSizes`]).
 pub const DEFAULT_CALL_SIZES: [usize; 8] = [1, 2, 4, 8, 16, 32, 64, 128];
 
+/// What a call costs besides its lanes, in lanes ([`CallSizes::cover`]).
+const CALL_LANES: usize = 16;
+
 /// The sizes, in lanes, of the calls that serve the evaluations of a
 /// grouped subcycle's groups together (D231, D232, D252): one setting for
 /// every document of a plan ([`crate::DataOptions::call_sizes`]). A call is
@@ -1232,18 +1235,18 @@ impl CallSizes {
     /// The calls that serve `n` lanes, as positions in [`Self::sizes`]:
     /// calls of the largest size while they are full, then either one call
     /// that holds the rest, its spare lanes padded, or a full smaller call
-    /// and the calls for what is left, whichever costs less. A call of `c`
-    /// lanes is taken to cost `sqrt(c)`: a document's calls grow far more
-    /// slowly than their lanes (measured on MOSAIC's equilibrium residual,
-    /// 92, 241 and 701 µs at 1, 8 and 64 lanes).
+    /// and the calls for what is left, whichever costs less. A call is taken
+    /// to cost [`CALL_LANES`] lanes besides its own: a document's calls grow
+    /// far more slowly than their lanes (MOSAIC's equilibrium residual takes
+    /// 241, 270, 401 and 701 µs at 8, 16, 32 and 64 lanes).
     fn cover(&self, n: usize) -> Vec<usize> {
         let sizes = self.sizes();
         let last = sizes.len() - 1;
         let mut calls = vec![last; n / sizes[last]];
         let rest = n % sizes[last];
-        let cost = |k: usize| (sizes[k] as f64).sqrt();
+        let cost = |k: usize| CALL_LANES + sizes[k];
         // The cheapest calls for a rest below the largest size.
-        fn best(sizes: &[usize], n: usize, cost: &dyn Fn(usize) -> f64) -> (f64, Vec<usize>) {
+        fn best(sizes: &[usize], n: usize, cost: &dyn Fn(usize) -> usize) -> (usize, Vec<usize>) {
             let Some(up) = sizes.iter().position(|&c| c >= n) else {
                 unreachable!("a rest is below the largest size")
             };
@@ -1252,7 +1255,7 @@ impl CallSizes {
                 return padded;
             }
             let (c, mut v) = match n - sizes[up - 1] {
-                0 => (0.0, Vec::new()),
+                0 => (0, Vec::new()),
                 r => best(sizes, r, cost),
             };
             v.insert(0, up - 1);
@@ -2164,5 +2167,44 @@ impl CellLanes {
             }
             Some(Ok(true))
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The calls of `sizes` that serve `n` lanes, by size.
+    fn calls(sizes: &[usize], n: usize) -> Vec<usize> {
+        let s = CallSizes::new(sizes).unwrap();
+        s.cover(n).into_iter().map(|k| s.sizes()[k]).collect()
+    }
+
+    #[test]
+    fn a_rest_is_padded_into_one_call_where_that_costs_less() {
+        let d = &DEFAULT_CALL_SIZES;
+        assert_eq!(calls(d, 1), [1]);
+        assert_eq!(calls(d, 8), [8]);
+        assert_eq!(calls(d, 9), [16]);
+        assert_eq!(calls(d, 40), [32, 8]);
+        assert_eq!(calls(d, 50), [64]);
+        assert_eq!(calls(d, 100), [128]);
+        assert_eq!(calls(d, 300), [128, 128, 64]);
+        // Sizes far apart: a few lanes past a full call are served apart.
+        assert_eq!(calls(&[64, 1, 8, 8], 9), [8, 1]);
+        assert_eq!(calls(&[1, 8, 64], 2), [8]);
+        assert_eq!(calls(&[1, 8, 64], 40), [64]);
+        // One size serves everything.
+        assert_eq!(calls(&[8], 1), [8]);
+        assert_eq!(calls(&[8], 17), [8, 8, 8]);
+        for sizes in [&[1, 8, 64][..], &[3, 5], &DEFAULT_CALL_SIZES] {
+            for n in 1..200 {
+                let c = calls(sizes, n);
+                assert!(c.iter().sum::<usize>() >= n, "{sizes:?} {n}");
+                assert!(c[..c.len() - 1].iter().sum::<usize>() < n, "{sizes:?} {n}");
+            }
+        }
+        assert!(CallSizes::new(&[]).is_err());
+        assert!(CallSizes::new(&[0, 8]).is_err());
     }
 }
