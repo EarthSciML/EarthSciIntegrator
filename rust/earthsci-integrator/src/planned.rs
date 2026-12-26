@@ -152,10 +152,9 @@ pub(crate) enum ArraySlots {
 /// parameter.
 static NO_ARRAY_SLOTS: ArraySlots = ArraySlots::None;
 
-/// Slots for the arrays the integrator binds itself and for no other: the
-/// rest are baked, where [`ArraySlots::None`] keeps every array in a slot
-/// once the integrator binds one.
-static NO_HOST_SLOTS: ArraySlots = ArraySlots::Named(BTreeSet::new(), Vec::new());
+/// Only arrays the integrator binds itself need slots in a lifted plan.
+static NO_HOST_SLOTS: std::sync::LazyLock<ArraySlots> =
+    std::sync::LazyLock::new(|| named_slots::<&str>([]));
 
 impl ArraySlots {
     /// These slots plus the integrator's own names and field patterns.
