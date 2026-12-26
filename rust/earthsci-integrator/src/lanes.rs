@@ -596,19 +596,25 @@ pub(crate) struct Request {
 
 impl Request {
     /// Whether two requests of one document can be lanes of one call: the
-    /// same forcing set and the same parameters, bit for bit.
+    /// same forcing set and the same values, bit for bit, of the parameters
+    /// the document reads. Every document of a plan declares the parameters
+    /// of the whole model, and reads few of them.
     pub(crate) fn shares_call(&self, r: &Request) -> bool {
+        let same = |(a, b): (&f64, &f64)| a.to_bits() == b.to_bits();
         self.fs.epoch() == r.fs.epoch()
             && self.p.len() == r.p.len()
-            && self
-                .p
-                .iter()
-                .zip(&r.p)
-                .all(|(a, b)| a.to_bits() == b.to_bits())
+            && match self.target.parameter_reads() {
+                Some(reads) => reads.iter().all(|&k| same((&self.p[k], &r.p[k]))),
+                None => self.p.iter().zip(&r.p).all(same),
+            }
     }
 
+    /// The forcing set and the values of the parameters the document reads.
     fn inputs_key(&self) -> InputKey {
-        let bits = self.p.iter().map(|x| x.to_bits()).collect();
+        let bits = match self.target.parameter_reads() {
+            Some(reads) => reads.iter().map(|&k| self.p[k].to_bits()).collect(),
+            None => self.p.iter().map(|x| x.to_bits()).collect(),
+        };
         (self.fs.epoch(), bits)
     }
 
@@ -664,6 +670,15 @@ enum Target {
 }
 
 impl Target {
+    /// The places of the scalar parameters the document may read, where that
+    /// is known.
+    fn parameter_reads(&self) -> Option<&[usize]> {
+        match self {
+            Target::Leaf { .. } => None,
+            Target::Cells { lanes, .. } => lanes.parameter_reads.as_deref(),
+        }
+    }
+
     /// Whether two requests evaluate the same document (and may share a
     /// call when their forcing sets and parameters agree too).
     fn same_document(&self, other: &Target) -> bool {
@@ -1404,6 +1419,8 @@ pub(crate) struct CellLanes {
     /// on first use from `source`; `None` inside when its layout is another.
     docs: Vec<std::sync::OnceLock<Option<LaneDoc>>>,
     source: LaneSource,
+    /// The places of the scalar parameters the document may read.
+    parameter_reads: Option<Vec<usize>>,
     /// Per input element, in fill order: its slot at the cell origin and
     /// its block (an index into `axes`).
     gather: Vec<(usize, usize)>,
@@ -1735,6 +1752,7 @@ impl CellLanes {
         Some(Arc::new(CellLanes {
             sizes,
             docs,
+            parameter_reads: source.prog.program().parameter_reads(),
             source,
             gather,
             scatter,
@@ -1767,6 +1785,7 @@ impl CellLanes {
                 sizes: self.sizes.clone(),
                 docs,
                 source,
+                parameter_reads: self.parameter_reads.clone(),
                 gather: self.gather.clone(),
                 scatter: self.scatter.clone(),
                 axes: self.axes.clone(),
@@ -1795,7 +1814,8 @@ impl CellLanes {
         let prog = self.source.prog.program();
         let mut names = columns.names.clone();
         let bits = |x: &[f64], y: &[f64]| x.iter().zip(y).all(|(x, y)| x.to_bits() == y.to_bits());
-        for (k, name) in prog.parameters().iter().enumerate() {
+        let read = |k: &usize| (self.parameter_reads.as_ref()).is_none_or(|r| r.contains(k));
+        for (k, name) in (prog.parameters().iter().enumerate()).filter(|(k, _)| read(k)) {
             if !bits(&a.p[k..=k], &b.p[k..=k]) {
                 names.push(name.name.clone());
             }
