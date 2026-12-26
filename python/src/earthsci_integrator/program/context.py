@@ -79,6 +79,11 @@ class BuildContext:
     follow those of the tables."""
 
     @property
+    def keeps_states(self) -> bool:
+        """Whether the program records the model state after every accepted step."""
+        return self.options.accepted_states and not self.for_adjoint
+
+    @property
     def has_limited_steps(self) -> bool:
         """Whether the program finds the macro steps, from limits."""
         return bool(self.config.step.limits) and not self.replayed

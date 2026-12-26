@@ -250,7 +250,8 @@ def stubbed(root, macro_steps=20, **capacities):
     """Run the loop with a stub in place of the schedule, over macro steps of 0.5."""
     problem = small_problem()
     tf = 0.5 * macro_steps
-    spec = spec_of(problem, EMPTY, (0.0, tf), 0.5, [2.0, tf], capacities=Capacities(**capacities))
+    options = {"history": True, "capacities": Capacities(**capacities)}
+    spec = spec_of(problem, EMPTY, (0.0, tf), 0.5, [2.0, tf], **options)
     context = build_context(spec)
     program = driver.Program(build_segment(root), spec, context, build_clock(spec, context))
     start = driver.first_checkpoint(spec, context, None, None)

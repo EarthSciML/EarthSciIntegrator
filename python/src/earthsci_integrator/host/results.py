@@ -28,6 +28,8 @@ class Failure:
     """The end of the node's last accepted step."""
     message: str
     document: str | None = None
+    check: int | None = None
+    """The number of the check of `document` that failed."""
     unit: int | None = None
     """The cell, shard or group that failed, from 0."""
 
@@ -116,7 +118,8 @@ class ForwardRun:
     checkpoints: Sequence[Checkpoint]
     """The first and last macro-step boundary, or all of them with `history`."""
     recoveries: tuple[Recovery, ...]
-    """The solves that recovered, in execution order. A replay solves nothing and has none."""
+    """The solves that recovered, in execution order. A replay solves nothing and has none, and
+    a run that keeps no history has none either, because they are records of its tape."""
     integral: float | None
     """The functional over `time` from the start of the run to `final_time`, if the run
     configuration's `adjoint` has one."""
@@ -127,6 +130,9 @@ class ForwardRun:
     """The kind of device that computed the run, by JAX's name of its platform."""
     rounding: Rounding
     """The `RunOptions.rounding` it was computed with."""
+    accepted_states: np.ndarray | None = None
+    """[accepted steps, degrees of freedom]: the model state after each accepted step of each
+    leaf, in execution order. `None` unless `RunOptions.accepted_states` asked for them."""
 
     @property
     def succeeded(self) -> bool:

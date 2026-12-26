@@ -402,6 +402,7 @@ def record_buffers(
     masks: tuple[int, ...] | None = None,
     solutions: tuple[int, ...] | None = None,
     checkpoints: int = 0,
+    states: int = 0,
 ) -> Records:
     """Return empty record buffers for a run, with the given number of rows in each.
 
@@ -417,6 +418,7 @@ def record_buffers(
         dtype=carry.u.dtype,
         clips=(clips, context.clip_bytes),
         intervals=intervals,
+        states=states,
         masks=tuple(zip(masks or [0] * len(widths), widths, strict=True)),
         solutions=tuple(
             (rows, *of_node)

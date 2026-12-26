@@ -140,12 +140,14 @@ class Problem:
 class Capacities:
     """The sizes of a program's fixed arrays. `None`: the runtime chooses.
 
-    A size never changes what is computed, except that results of different lane
-    capacities agree to rounding only.
+    Programs of different sizes agree to the tolerances of spec/device.md §15, not bit for
+    bit. Those of records matter only to a run that keeps its history, because no other has
+    any.
     """
 
     macro_steps: int | None = None
-    """Macro steps one program call can take."""
+    """Macro steps one program call can take. Those that limits choose need no data from the
+    host, so without a history a call takes all of them up to the next stop."""
     accepted_steps: int | None = None
     """Step records one program call can keep."""
     intervals: int | None = None
@@ -179,6 +181,9 @@ class RunOptions:
     """Whether to keep the whole tape and a checkpoint at every macro-step boundary."""
     checkpoint_dir: Path | None = None
     """An existing directory for the checkpoints. `None`: they are kept in memory."""
+    accepted_states: bool = False
+    """Whether to keep the model state after every accepted step of every leaf too, in a run that
+    keeps its history. It is for the comparison of a run with its replay."""
     rounding: Rounding = "fast"
     """`"fast"`: the compiler rounds a step by what surrounds it in the program, so different
     programs of a run, such as the run and its replay, agree to the tolerances of
@@ -196,6 +201,8 @@ class RunOptions:
     def __post_init__(self) -> None:
         if self.rounding not in get_args(Rounding.__value__):
             raise ConfigError(f"no rounding {self.rounding!r}: it is 'fast' or 'reproducible'")
+        if self.accepted_states and not self.history:
+            raise ConfigError("accepted_states needs a run that keeps its history")
 
 
 @dataclass(frozen=True, kw_only=True)

@@ -195,13 +195,15 @@ class StepDoubling:
             )
             size = end - t
             accepted = error <= 1.0
-            last = end >= interval.t1
-            records = lax.cond(
-                accepted,
-                lambda records: self._recorded(records, (t, middle, end), last),
-                lambda records: records,
-                after.records,
-            )
+            records = after.records
+            if self.context.options.history:
+                last = end >= interval.t1
+                records = lax.cond(
+                    accepted,
+                    lambda records: self._recorded(records, (t, middle, end), last),
+                    lambda records: records,
+                    records,
+                )
             return Pair(
                 _restored(after._replace(records=records), before, ~accepted),
                 end,

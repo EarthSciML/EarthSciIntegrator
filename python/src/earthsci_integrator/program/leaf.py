@@ -50,7 +50,15 @@ from .context import BuildContext
 from .integrands import Integrand
 from .linearization import UNSUPPORTED_PRECISIONS
 from .method import Carried, Equations, StepMethod, StepResult, step_method
-from .records import STEPS, Records, StepRecords, append_clip, append_step, write_sample
+from .records import (
+    STEPS,
+    Records,
+    StepRecords,
+    append_clip,
+    append_state,
+    append_step,
+    write_sample,
+)
 from .status import ReturnCode, Status, first_document_fault, first_fault
 from .step_counts import FixedStepCalls, counted_by_host
 from .step_start import Lasting, StepStart
@@ -453,6 +461,8 @@ def _with_given_steps(node: LeafNode, context: BuildContext, system: LeafSystem)
                     lambda records: records,
                     records,
                 )
+            if context.keeps_states:
+                records = append_state(records, equations.place(u))
             if records.kept is not None:
                 assert table_number is not None  # every leaf of a replay has a table
                 kept = records.kept.with_step(table_number, row, made.kept)
@@ -859,6 +869,13 @@ def _with_chosen_steps(node: LeafNode, context: BuildContext, system: LeafSystem
                 records = lax.cond(
                     advances,
                     lambda records: append_step(records, row),
+                    lambda records: records,
+                    records,
+                )
+            if context.keeps_states:
+                records = lax.cond(
+                    advances,
+                    lambda records: append_state(records, equations.place(u)),
                     lambda records: records,
                     records,
                 )
