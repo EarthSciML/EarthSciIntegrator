@@ -403,3 +403,30 @@ M3's runtime cases (spec/partitioning.md §9) run small reseact-shaped problems 
 `photostationary_cells` (§1.4, its `.esm` of §4.1) runs one `TRBDF2` leaf (`reltol` 1e-6, `abstol` 1e-9, 3 shards) on $[0, 3600]$ with `step.dt` 600 and output every 600 s, as `m3.photostationary_cells.global` and `m3.photostationary_cells.cell`; the second checks `scope_agreement` with the first at 1e-5. Its cells' photolysis is phase-shifted, so their step sequences differ under `cell`.
 
 `cross_language` uses `rtol` 1e-9 and `rtol_steps_differ` 1e-3 throughout. The `Rosenbrock23` cases need the time-derivative document (spec/plan.md §6.7), since the chemistry depends on $t$; the `TRBDF2` cases do not.
+
+## 6. Iterative and single-precision linear solves on a leaf
+
+Cases that pin spec/methods.md §4.5 across runtimes. They use the M1 problems (§1) and join `m1/cases.json`, through its generator, with the first runtime that can run them. No file holds them until then. A runtime that refuses the feature skips them and names it.
+
+**The check `linsolve_agreement`** (tier 2, each runtime on its own). The case's run config is run a second time with every precision role `f64` and another `linsolve`: `dense_lu` for the `gmres` cases, the same `block_lu` without refinement for the single-precision ones. Both runs have a fixed `dt`, so they take the same steps. The output states agree to `rtol`, relative to the largest magnitude of each state component over the run, as for `reference`. The steps are fixed because an adaptive leaf's error estimate can be a small difference of stage values, which turns differences in the last digits of a solve into other step sizes.
+
+**GMRES.** `advection_reaction` (§1.5) as one leaf over `transport` and `reaction`: 128 unknowns, coupled along the grid and between the species, so `block_lu` cannot take it. Interval $[0, 1/2]$, `dt` 0.05, or 0.01 for `IMEXEuler`, with `reaction` explicit and `transport` implicit. The gradient is that of `advection_reaction.lie.gradient`.
+
+| Case | Methods | `gmres` options | Checks |
+|---|---|---|---|
+| `gmres.ilu0` | `Rodas4`, `Rosenbrock23`, `TRBDF2`, linearized `BackwardEuler`, `IMEXEuler` converged and linearized | none given | `linsolve_agreement`, `dot_product`, `invariant` and `cross_language`, all $10^{-10}$ |
+| `gmres.restarted` | `Rodas4`, `TRBDF2` | `precond` `none`, `restart` 20, `maxiter` 500 | the same |
+| `gmres.loose` | `Rodas4`, `TRBDF2` | `rtol` $10^{-8}$ | `linsolve_agreement` and `dot_product`, both $10^{-6}$ |
+| `gmres.missed` | `Rodas4`, `TRBDF2` | `precond` `none`, `maxiter` 3 | the run fails in its first step, with `Unstable` for `Rodas4` and `ConvergenceFailure` for `TRBDF2` |
+| `gmres.fallback` | `Rodas4`, `TRBDF2` | `precond` `none`, `maxiter` 8, `fallback` `bjacobi_ilu0` | `linsolve_agreement` $10^{-10}$; the same config without `fallback` fails, with the codes of `gmres.missed` |
+
+That an adaptive leaf rejects such a step is tested on one step attempt and not by a run: an attempt whose solve misses its tolerance is rejected and proposes $h\, q_{\min}$ (Rosenbrock) or $h/2$ (Newton).
+
+**Single precision.** `photostationary_cells` (§1.4) with `block_lu` without pivoting, `factors: f32` and `dt` 60.
+
+| Case | Methods | `refine` | Checks |
+|---|---|---|---|
+| `single.unrefined` | `Rosenbrock23`, `TRBDF2` | 0 | `linsolve_agreement` and `dot_product`, both $10^{-6}$; for `Rosenbrock23` also a difference above $10^{-12}$ from the f64 run, which a runtime that computed in f64 without saying so (spec/plan.md §7.5) would not have |
+| `single.refined` | `Rosenbrock23`, `TRBDF2` | 2 | `linsolve_agreement`, `dot_product` and `invariant`, all $10^{-12}$, and `cross_language` $10^{-10}$ |
+
+**Refusals**, when the plan is loaded or the leaf is built, each naming the option: `refine` 2 with f64 factors; `factors: f32` with `gmres`; `gmres` with `fallback` `asm_lu`.
