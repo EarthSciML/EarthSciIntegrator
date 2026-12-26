@@ -118,25 +118,52 @@ fn a_switch_takes_the_regime_past_it() {
     }
     assert!(bad.is_empty(), "{}", bad.join("\n"));
 
-    // In this variant the first switch stops x. The wider threshold gap
-    // lies past the margin (D303), and x never gets there under the new
-    // regime.
-    let variables = &mut model["models"]["Box"]["variables"];
-    variables["eps"]["default"] = json!(1e-8);
-    variables["rate_drop"]["default"] = json!(1.0);
-    variables["xc"]["default"] = json!([0.7, 1.4]);
+    // An isolated jump without a continuous monitor should stop at
+    // the relative tolerance, well before a time-resolution search.
     let rc = config(
         0.37,
         1e-4,
         &["Box.path", "Box.late"],
         &["Box.path", "Box.late"],
     );
+    model["models"]["Box"]["variables"]["eps"]["default"] = json!(10.0);
+    model["models"]["Box"]["variables"]["rate_drop"]["default"] = json!(0.0);
+    let (n, _, it) = locate_stats();
+    run("isolated_jump", &rc, &model);
+    let (n1, _, it1) = locate_stats();
+    assert_eq!(n1 - n, 2);
+    assert!(it1 - it <= 40, "{} iterates", it1 - it);
+
+    // The first switch stalls x before the nearby second threshold.
+    let variables = &mut model["models"]["Box"]["variables"];
+    variables["eps"]["default"] = json!(1e-8);
+    variables["rate_drop"]["default"] = json!(1.0);
+    variables["xc"]["default"] = json!([0.7, 1.4]);
     let (out, spec) = run("separate_threshold", &rc, &model);
     let x = last(&out, &spec, "Box.x");
     assert_eq!(x.len(), 2);
     for (&xi, xc) in x.iter().zip([0.7, 1.4]) {
-        // Past `xc` by the margin (D303), 1e-8 of the trial.
         assert!((xi - xc).abs() < 1e-8, "x {xi} vs {xc}");
+    }
+
+    // The two thresholds in one regime, 0, 1 and 2, with x stalled at 1:
+    // one element switches, and two of its switching functions.
+    let at = |v: &str| json!({"op": "index", "args": [v, "i"]});
+    for e in model["models"]["Box"]["equations"].as_array_mut().unwrap() {
+        if e["lhs"] == json!("path") {
+            let past = json!({"op": "*", "args": [at("xc"), {"op": "+", "args": [1, "eps"]}]});
+            e["rhs"]["expr"] = json!({"op": "ifelse", "args": [
+                {"op": ">", "args": [at("x"), past]}, 2,
+                {"op": "ifelse", "args": [{"op": ">", "args": [at("x"), at("xc")]}, 1, 0]}]});
+        } else if e["lhs"]["op"] == json!("D") {
+            e["rhs"]["expr"] = json!({"op": "-", "args": [1, {"op": "*", "args": [
+                at("path"), {"op": "-", "args": [2, at("path")]}]}]});
+        }
+    }
+    let rc = config(0.37, 1e-4, &["Box.path"], &["Box.path"]);
+    let (out, spec) = run("one_regime", &rc, &model);
+    for (&xi, xc) in last(&out, &spec, "Box.x").iter().zip([0.7, 1.4]) {
+        assert!((xi - xc).abs() < 1e-8, "one regime: x {xi} vs {xc}");
     }
 }
 

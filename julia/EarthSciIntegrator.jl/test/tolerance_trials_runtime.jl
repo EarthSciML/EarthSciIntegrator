@@ -389,7 +389,9 @@ end
     end
     held, hpp, _ = _tt_run(_tl_config("hold"), _tl_model())
     x, xh = _tt_values(loc, pp, "Box.x"), _tt_values(held, hpp, "Box.x")
-    @test all(abs.(x .- [5.0, 7.0]) .<= 1.0e-8)
+    # Past the switch by the bracket and the margin (D312, D303): 2e-4 of a
+    # trial of at most 1, times the slope's change, 3.
+    @test all(abs.(x .- [5.0, 7.0]) .<= 6.0e-4)
     @test maximum(abs.(x .- [5.0, 7.0])) < maximum(abs.(xh .- [5.0, 7.0]))
     k = [2.0, 50.0]
     ts = log(2.0) ./ k
@@ -421,8 +423,16 @@ end
 # The switch locator alone (spec/methods.md §18.6, D214), as
 # rust/earthsci-integrator/src/locate.rs tests it: a switch at `r` of a
 # trial [a, a + h], the switched test x ≥ r and φ(x, switched).
+# The tolerance is near the resolution of the times, where a location is
+# hardest.
+@testset "location tolerance" begin
+    @test TT.location_tol(1.0, 1.5, 1.0e-3) == 5.0e-4
+    @test TT.location_tol(-3.0, -1.0, 1.0e-6) == 2.0e-6
+    @test TT.location_tol(1.0, 2.0, 1.0e-18) == 4 * eps(2.0)
+end
+_sl_tol(a, h) = TT.fine_location_tol(a, a + h)
 function _sl_locate(a, h, r, φ = nothing)
-    tol = TT.location_tol(a, a + h)
+    tol = _sl_tol(a, h)
     l = φ === nothing ? TT.SwitchLocator(h, tol, Inf, Inf, false) :
         TT.SwitchLocator(h, tol, φ(0.0, false), φ(h, true), true)
     lo = 0.0
@@ -436,7 +446,7 @@ function _sl_locate(a, h, r, φ = nothing)
     @test lo < r <= l.hi[1]
     return TT.locator_iterates(l)
 end
-_sl_bisections(a, h) = ceil(Int, log2(h / TT.location_tol(a, a + h)))
+_sl_bisections(a, h) = ceil(Int, log2(h / _sl_tol(a, h)))
 
 @testset "the switch locator" begin
     r = 2.1095343
@@ -480,7 +490,7 @@ end
     m = _tl_model()
     m["models"]["Box"]["variables"]["y"]["default"] = 0.5
     run, pp, _ = _tt_run(_tl_config("locate"), m)
-    @test all(abs.(_tt_values(run, pp, "Box.x") .- [5.0, 7.0]) .<= 3.0e-8)
+    @test all(abs.(_tt_values(run, pp, "Box.x") .- [5.0, 7.0]) .<= 6.0e-4)
     ex = 0.5 .* exp.(-4 .* k)
     @test all(abs.(_tt_values(run, pp, "Box.y") .- ex) .<= 1.0e-2 .* ex .+ 1.0e-7)
 
@@ -504,7 +514,7 @@ end
     t["hold"] = ["Box.fast", "Box.on", "Box.slow"]
     t["locate"] = ["Box.on", "Box.fast", "Box.slow"]
     run, pp, _ = _tt_run(c, m)
-    @test all(abs.(_tt_values(run, pp, "Box.x") .- [5.0, 7.0]) .<= 3.0e-8)
+    @test all(abs.(_tt_values(run, pp, "Box.x") .- [5.0, 7.0]) .<= 6.0e-4)
     ex = 0.5 .* exp.(-3 .* k .* (2.0 .- log(2.0) ./ k))
     @test all(abs.(_tt_values(run, pp, "Box.y") .- ex) .<= 1.0e-2 .* ex .+ 1.0e-7)
 end
@@ -742,14 +752,15 @@ _tj_config(max, reltol) = Dict(
         run, pp, _ = _tt_run(_tj_config(max, reltol), _tj_model())
         located = TT.locate_stats()[1] - l0
         x, z = _tt_values(run, pp, "Box.x"), _tt_values(run, pp, "Box.z")
-        # In the regime poor = 0 with z = 0, x grows.
-        @test all(abs.(x .- exact) .<= 1.0e-9)
+        # In the regime poor = 0 with z = 0, x grows. The event trial passes
+        # the switch by up to 2 reltol of the trial that crossed (D312,
+        # D303), at a rate off by 3/2 k x.
+        @test all(abs.(x .- exact) .<= 3 .* reltol .* max .* k)
         @test z == [0.0, 0.0]
         @test located == 2
-        # The outcome does not depend on the trial sizes beyond the
-        # truncation error.
+        # The outcome does not depend on the trial sizes beyond that.
         first === nothing && (first = x)
-        @test all(abs.(x .- first) .<= 2.0e-9)
+        @test all(abs.(x .- first) .<= 3 .* (reltol * max + 1.0e-3 * 0.5) .* k)
     end
 end
 
@@ -896,6 +907,19 @@ _tf_config(max, reltol, hold, locate) = Dict(
     end
 end
 
+@testset "an isolated jump stops at the relative tolerance" begin
+    model = _tf_model()
+    vars = model["models"]["Box"]["variables"]
+    vars["eps"]["default"] = 10.0
+    vars["rate_drop"]["default"] = 0.0
+    rc = _tf_config(0.37, 1.0e-4, ["Box.path", "Box.late"], ["Box.path", "Box.late"])
+    n, _, it = TT.locate_stats()
+    _tt_run(rc, model)
+    n1, _, it1 = TT.locate_stats()
+    @test n1 - n == 2
+    @test it1 - it <= 40
+end
+
 @testset "a jump leaves a separate later threshold inactive" begin
     model = _tf_model()
     vars = model["models"]["Box"]["variables"]
@@ -904,7 +928,20 @@ end
     vars["xc"]["default"] = [0.7, 1.4]
     rc = _tf_config(0.37, 1.0e-4, ["Box.path", "Box.late"], ["Box.path", "Box.late"])
     run, pp, _ = _tt_run(rc, model)
-    # Past `xc` by the margin (D303), 1e-8 of the trial.
+    @test _tt_values(run, pp, "Box.x") ≈ [0.7, 1.4] atol = 1.0e-8 rtol = 0
+    # The two thresholds in one regime, 0, 1 and 2, with x stalled at 1: one
+    # element switches, and two of its switching functions.
+    op(name, args...) = Dict("op" => name, "args" => Any[args...])
+    at(v) = op("index", v, "i")
+    for e in model["models"]["Box"]["equations"]
+        if e["lhs"] == "path"
+            first_step = op("ifelse", op(">", at("x"), at("xc")), 1, 0)
+            e["rhs"]["expr"] = op("ifelse", op(">", at("x"), op("*", at("xc"), op("+", 1, "eps"))), 2, first_step)
+        elseif e["lhs"] isa AbstractDict
+            e["rhs"]["expr"] = op("-", 1, op("*", at("path"), op("-", 2, at("path"))))
+        end
+    end
+    run, pp, _ = _tt_run(_tf_config(0.37, 1.0e-4, ["Box.path"], ["Box.path"]), model)
     @test _tt_values(run, pp, "Box.x") ≈ [0.7, 1.4] atol = 1.0e-8 rtol = 0
 end
 
@@ -1002,7 +1039,7 @@ end
 
 # rust/earthsci-integrator/tests/regime_jump.rs tests the same (D303).
 @testset "an amount at its limit after a switch" begin
-    function at_limit(toy, states, flags)
+    function at_limit(toy, states, flags; reltol = 1.0e-6)
         rc = Dict(
             "esm_integrator" => "0.1.0",
             "model" => "model.esm",
@@ -1012,7 +1049,7 @@ end
                 "id" => "trials",
                 "subcycle" => Dict("leaf" => "dyn", "alg" => "ROS2", "dt" => "step", "linsolve" => "dense_lu"),
                 "limits" => [Dict("max" => 0.05)],
-                "tolerance" => Dict("reltol" => 1.0e-6, "abstol" => 1.0e-8, "hold" => flags, "locate" => flags),
+                "tolerance" => Dict("reltol" => reltol, "abstol" => 1.0e-8, "hold" => flags, "locate" => flags),
             ),
         )
         before = TT.locate_stats()[1]
@@ -1020,16 +1057,17 @@ end
         return only(_tt_values(run, pp, "Box.s")), only(_tt_values(run, pp, "Box.r")), TT.locate_stats()[1] - before
     end
     s, r, located = at_limit("regime_used_up.esm", ["Box.s", "Box.z", "Box.q", "Box.r"], ["Box.on", "Box.late"])
-    @test abs(s - (0.01 + 0.01 * (1.0e-5 * 0.08 - 0.08^2 / 2))) < 1.0e-8
-    @test abs(r - 0.04) < 1.0e-9
+    @test abs(s - (0.01 + 0.01 * (1.0e-5 * 0.08 - 0.08^2 / 2))) < 2.0e-8
+    @test abs(r - 0.04) < 1.0e-7
     @test located == 2
     s, r, located = at_limit("regime_two_tests.esm", ["Box.s", "Box.r"], ["Box.dry", "Box.on"])
-    @test abs(s - 0.01) < 1.0e-9
-    @test abs(r - 0.08) < 1.0e-8
+    @test abs(s - 0.01) < 1.1e-8
+    @test abs(r - 0.08) < 1.1e-7
     @test located == 1
 
-    # At hi the pulse is on. Its immediate reversal is held for the next 0.05 trial.
-    _, r, located = at_limit("regime_pulse.esm", ["Box.s", "Box.r"], ["Box.on"])
+    # A reltol below the location share brackets the switch more closely
+    # (D312) than the margin passes it. Its immediate reversal is held for the next 0.05 trial.
+    _, r, located = at_limit("regime_pulse.esm", ["Box.s", "Box.r"], ["Box.on"]; reltol = 1.0e-14)
     @test abs(r - 0.05) < 1.0e-12
     @test located == 1
 end

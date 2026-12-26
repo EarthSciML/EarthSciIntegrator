@@ -120,12 +120,13 @@ fn switching_document_is_planned() {
     assert_eq!(located.tape.records, unshared.tape.records);
     assert_eq!(located.outputs, unshared.outputs);
     for (x, exact) in last(&located, &spec, "Box.x").into_iter().zip([5.0, 7.0]) {
-        assert!((x - exact).abs() <= 3e-8, "x {x} vs {exact}");
+        assert!((x - exact).abs() <= 6e-4, "x {x} vs {exact}");
     }
 }
 
-/// Located, x reaches the exact (5, 7) within the margin past the switch
-/// (D303: 1e-8 of a trial of at most 1, times the slope's change, 3): each
+/// Located, x reaches the exact (5, 7) within the bracket and the margin
+/// past the switch (D312, D303: 2e-4 of a trial of at most 1, times the
+/// slope's change, 3): each
 /// trial's slope is that of its regime, and the trial that crosses ends
 /// just past the switch. Held only, x is
 /// off by up to a substep's change of slope.
@@ -134,7 +135,7 @@ fn located_switch_is_exact() {
     let (rc, model) = inputs("locate");
     let (out, spec, _) = run_case("locate", rc, &model);
     for (x, exact) in last(&out, &spec, "Box.x").into_iter().zip([5.0, 7.0]) {
-        assert!((x - exact).abs() <= 3e-8, "x {x} vs {exact}");
+        assert!((x - exact).abs() <= 6e-4, "x {x} vs {exact}");
     }
     // y: e^{-kt} until y = yc = 1/2 at t* = ln 2 / k, then twice as fast.
     for (y, k) in last(&out, &spec, "Box.y").into_iter().zip([2.0f64, 50.0]) {
@@ -155,7 +156,7 @@ fn located_switch_is_exact() {
             .fold(0.0, f64::max)
     };
     assert!(
-        err(&held, &hspec) > 1e3 * err(&out, &spec).max(1e-12),
+        err(&held, &hspec) > 1e2 * err(&out, &spec),
         "held {}",
         err(&held, &hspec)
     );

@@ -522,7 +522,7 @@ fn a_leaf_holds_its_inputs_at_every_element_it_reads() {
             for (i, x) in (1..).zip(end) {
                 let grown = if readers.contains(&i) { 1.875 } else { 0.0 };
                 let right = f64::from(i) + grown;
-                assert!((x - right).abs() < 1e-6, "{case}, cell {i}: {end:?}");
+                assert!((x - right).abs() < 2e-4, "{case}, cell {i}: {end:?}");
             }
         }
         let samples = group_samples(&spec);
@@ -563,7 +563,7 @@ fn a_leaf_holds_its_inputs_at_every_element_it_reads() {
         let end = &run.outputs.last().unwrap().1;
         for (i, x) in (1..).zip(end) {
             let right = f64::from(i) + if i == reader { 1.875 } else { 0.0 };
-            assert!((x - right).abs() < 1e-6, "{case}, cell {i}: {end:?}");
+            assert!((x - right).abs() < 2e-4, "{case}, cell {i}: {end:?}");
         }
     }
 }
