@@ -688,6 +688,7 @@ fn plan_read(
         // The host evaluates it, at its own state.
         host.observed_docs.push(planned.observed_docs.remove(at));
     }
+    planned.output = crate::output::resolve(&rc, &planned.model, planned.interval)?;
     planned.host = Some(HostPlan {
         plan: Box::new(host),
         pieces: split.pieces,
@@ -1488,7 +1489,12 @@ fn plan_side(
     trace("inputs");
     let inputs = settings::inputs(&rc, &info);
 
-    let output = crate::output::resolve(&rc, &info, interval)?;
+    // The cell of a lift with a host knows neither the run config's lift axes
+    // nor the order of the sides: [`plan_read`] resolves its output.
+    let output = match &info.lift {
+        Some(lift) if lift.has_host() => None,
+        _ => crate::output::resolve(&rc, &info, interval)?,
+    };
     let restart = crate::output::resolve_restart(&rc, &info, interval)?;
     let mut planned = Planned {
         held: held.clone(),
@@ -3180,10 +3186,12 @@ fn hand_on_observeds(
     let outcome = crate::handed::apply(
         &planned.model,
         &changeable,
-        &schedule,
-        &planned.step,
-        (planned.interval.start, planned.interval.end),
-        &planned.cuts,
+        &crate::handed::Walk {
+            schedule: &schedule,
+            step: &planned.step,
+            tspan: (planned.interval.start, planned.interval.end),
+            cuts: &planned.cuts,
+        },
         &writes_of,
         &mut docs,
     )?;
@@ -3391,10 +3399,10 @@ fn remove_stale_derived(
     let own = own.map(|(path, entry)| (path.clone(), entry));
     // §7.8: the documents of a lift's host.
     let host = previous["lifts"][0]["host"]["derived"].as_object();
-    let host = host.into_iter().flatten().filter_map(|(path, entry)| {
-        path.starts_with("derived/")
-            .then(|| (crate::lift::host_path(path), entry))
-    });
+    let host = host.into_iter().flatten();
+    let host = host
+        .filter(|(path, _)| path.starts_with("derived/"))
+        .map(|(path, entry)| (crate::lift::host_path(path), entry));
     let derived: Vec<(String, &Value)> = own.chain(host).collect();
     if !fs::symlink_metadata(dir.join("derived"))?.is_dir() {
         return Ok(());

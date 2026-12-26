@@ -647,18 +647,30 @@ fn sequences(
     out
 }
 
+/// The resolved schedule the pass walks.
+pub struct Walk<'a> {
+    pub schedule: &'a Value,
+    pub step: &'a Value,
+    pub tspan: (f64, f64),
+    /// Children of the root sequence no span may reach across (§7.8).
+    pub cuts: &'a [usize],
+}
+
 /// The pass (§6.14). `docs` are the plan's documents; the consumer kinds
 /// among them are read and, when they read handed values, rewritten.
 pub fn apply(
     info: &ModelInfo,
     changeable: &BTreeSet<String>,
-    schedule: &Value,
-    step: &Value,
-    tspan: (f64, f64),
-    cuts: &[usize],
+    walk: &Walk<'_>,
     writes_of: &dyn Fn(&str) -> Option<Vec<String>>,
     docs: &mut [Doc<'_>],
 ) -> Result<Option<Outcome>, String> {
+    let Walk {
+        schedule,
+        step,
+        tspan,
+        cuts,
+    } = *walk;
     let mut seqs = sequences(info, schedule, step.get("after"), writes_of);
     if let Some(root) = seqs.first_mut().filter(|_| !cuts.is_empty()) {
         root.boundaries.extend(cuts);

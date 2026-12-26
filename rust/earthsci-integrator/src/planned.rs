@@ -5996,6 +5996,29 @@ impl GradientFields {
 /// Each state's extents and its values, column-major.
 pub(crate) type StateValues = BTreeMap<String, (Vec<usize>, Vec<f64>)>;
 
+/// The plan's `output`, refused where this build cannot write its streams.
+pub(crate) fn planned_output(
+    plan: &Value,
+    in_memory: bool,
+) -> Result<Option<earthsci_integrator_planner::output::Output>, Error> {
+    let Some(v) = plan.get("output") else {
+        return Ok(None);
+    };
+    let output = serde_json::from_value(v.clone())
+        .map_err(|e| Error::Config(format!("plan output: {e}")))?;
+    if !cfg!(all(feature = "zarr-output", not(target_arch = "wasm32"))) {
+        return Err(Error::Unimplemented(
+            "planned Zarr sinks require the native zarr-output feature".into(),
+        ));
+    }
+    if in_memory {
+        return Err(Error::Unimplemented(
+            "planned Zarr sinks require loading from the filesystem".into(),
+        ));
+    }
+    Ok(Some(output))
+}
+
 /// Where a lifted plan is read from ([`crate::lifted`]).
 #[derive(Clone, Copy)]
 pub(crate) enum LiftedFiles<'a> {
@@ -6253,20 +6276,12 @@ fn load_plan_impl<T: Scalar>(
         (Some(a), Some(b)) => (a, b),
         _ => return Err(cfg("plan.json: no time interval".into())),
     };
-    let output: Option<earthsci_integrator_planner::output::Output> = plan
-        .get("output")
-        .map(|v| serde_json::from_value(v.clone()).map_err(|e| cfg(format!("plan output: {e}"))))
-        .transpose()?;
-    if output.is_some() && !cfg!(all(feature = "zarr-output", not(target_arch = "wasm32"))) {
-        return Err(Error::Unimplemented(
-            "planned Zarr sinks require the native zarr-output feature".into(),
-        ));
-    }
-    if output.is_some() && matches!(src, PlanFiles::Memory(..)) {
-        return Err(Error::Unimplemented(
-            "planned Zarr sinks require loading from the filesystem".into(),
-        ));
-    }
+    // The streams of a lifted plan hold the whole field, not a cell's states:
+    // `lifted` opens them (spec/plan.md §7.8).
+    let output = match lifts {
+        true => None,
+        false => planned_output(&plan, matches!(src, PlanFiles::Memory(..)))?,
+    };
     let schedule = Node::parse_schedule(&plan["schedule"])?.root;
     let mut increment_params = BTreeSet::new();
     schedule.increment_parameters(&mut increment_params);

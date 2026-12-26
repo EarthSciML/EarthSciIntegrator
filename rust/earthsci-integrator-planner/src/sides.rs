@@ -252,6 +252,8 @@ pub fn split(
         let mut value = rc.value.clone();
         if let Some(config) = value.as_object_mut().filter(|_| side == Side::Host) {
             config.remove("lifts");
+            // The whole field's, which the cell's plan holds.
+            config.remove("output");
         }
         let of_side = |n: &str| sides_of(n, components).contains(&side);
         value["schedule"]["sequence"] = Value::Array(list);

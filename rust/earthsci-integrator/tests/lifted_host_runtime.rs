@@ -442,3 +442,288 @@ fn a_cut_through_what_children_share_is_refused_at_load() {
         assert!(e.contains(message), "{case}: {e}");
     }
 }
+
+/// Nodes that fire every second or third macro step, on both sides.
+#[test]
+fn every_nodes_on_both_sides_have_the_bits_of_the_written_form() {
+    compare("every", &host(4, 3), |recorded| {
+        let mut rc = run_config(By::Coupling, recorded);
+        rc["operators"]["transport"] = json!({"select": {"variables": ["Wind.Q"]}});
+        rc["operators"]["warm"] = json!({"select": {"variables": ["Wind.T"]}});
+        let every = |node: Value, period: f64| json!({"every": node, "period": period});
+        rc["schedule"]["sequence"] = json!([
+            leaf("transport", 0.125),
+            every(leaf("warm", 0.125), 0.75),
+            {"map": "in"},
+            every(json!({"subcycle": leaf("chem", 0.05), "n": 2}), 0.5),
+            {"map": "back"}
+        ]);
+        rc
+    });
+}
+
+/// The host's own time-split step, whose slow part carries what the cells
+/// give back.
+#[test]
+fn a_split_explicit_host_has_the_bits_of_the_written_form() {
+    let mut doc = host(4, 3);
+    let grid = ["x", "y", "lev"];
+    let at = |x: &str| op("index", json!([x, "i", "j", "k"]));
+    let of =
+        |x: &str, rhs: Value, reads: &[&str]| json!({"lhs": d(x), "rhs": over(&grid, reads, rhs)});
+    let state = json!({"type": "unknown", "shape": grid, "default": 0.5});
+    let wind = &mut doc["models"]["Wind"];
+    wind["variables"]["u"] = state.clone();
+    wind["variables"]["p"] = state;
+    let equations = wind["equations"].as_array_mut().unwrap();
+    equations.push(of("u", op("*", json!([-3.0, at("p")])), &["p"]));
+    let pressure = json!([
+        op("*", json!([3.0, at("u")])),
+        op("*", json!([-0.7, at("p")])),
+        op("*", json!([0.1, at("Q")]))
+    ]);
+    equations.push(of("p", op("+", pressure), &["u", "p", "Q"]));
+    compare("split", &doc, |recorded| {
+        let mut rc = run_config(By::Coupling, recorded);
+        for (name, variables) in [
+            ("transport", json!(["Wind.Q", "Wind.T"])),
+            ("fu", json!(["Wind.u"])),
+            ("fp", json!(["Wind.p"])),
+        ] {
+            rc["operators"][name] = json!({"select": {"variables": variables}});
+        }
+        rc["schedule"]["sequence"][0] = json!({"split_explicit": {
+            "slow": "transport", "fast": ["fu", "fp"], "alg": "WRF_RK3", "substeps": 4,
+            "fast_alg": {"forward_backward": {"vertical": "implicit", "epssm": 0.1}}
+        }});
+        rc
+    });
+}
+
+/// A host whose tendency reads a field from files, over a time at which the
+/// field changes.
+#[cfg(feature = "esio")]
+#[test]
+fn a_host_fed_by_data_has_the_bits_of_the_written_form() {
+    use earthsci_integrator::lifted::load_lifted_plan;
+    use earthsci_integrator::planned::load_plan_with;
+    let data =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/conformance/toys/data/data_box");
+    let url = data
+        .canonicalize()
+        .unwrap()
+        .join("field12_{date:%Y%m%d}.nc");
+    let mut doc = host(4, 3);
+    doc["domain"] = json!({"temporal": {"reference_time": "2016-01-01T00:00:00Z"}});
+    doc["index_sets"]["gx"] = json!({"kind": "interval", "size": 12});
+    doc["index_sets"]["rec"] = json!({"kind": "interval", "size": 2, "records": true});
+    doc["data_sources"] = json!({"Field": {
+        "kind": "grid",
+        "source": {"url_template": url.to_str().unwrap()},
+        "temporal": {
+            "start": "2016-01-01T00:00:00Z", "frequency": "PT1H", "file_period": "P1D",
+            "records_per_file": 24, "time_variable": "time"
+        },
+        "metadata": {"esio_format": "netcdf"}
+    }});
+    let wind = &mut doc["models"]["Wind"];
+    wind["variables"]["F"] = json!({
+        "type": "parameter", "shape": ["rec", "gx"], "default": 0.1,
+        "update": {"kind": "data", "source": "Field", "from": {"file_variable": "F"}}
+    });
+    let warmed = |e: &mut Value| {
+        let expr = e["rhs"]["expr"].clone();
+        e["rhs"]["expr"] = op("+", json!([expr, op("index", json!(["F", 1, "i"]))]));
+        e["rhs"]["args"] = json!(["T", "F"]);
+    };
+    let equations = wind["equations"].as_array_mut().unwrap();
+    warmed(&mut equations[1]);
+    let start = 82799.5;
+    let run = |recorded: bool| -> (States, Vec<f64>) {
+        let mut rc = run_config(By::Coupling, recorded);
+        rc["time"] = json!({"start": start, "duration": 1});
+        rc["step"]["hit"] = json!(["forcing_refresh"]);
+        let dir =
+            Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("lifted-host/data-{recorded}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, v) in [
+            ("column.esm", &column()),
+            ("host.esm", &doc),
+            ("run.json", &rc),
+        ] {
+            std::fs::write(dir.join(name), v.to_string()).unwrap();
+        }
+        plan(&dir.join("run.json"), &Options::default(), &AstDiffBands)
+            .and_then(|p| p.write(&dir.join("plan")))
+            .unwrap_or_else(|e| panic!("{e}"));
+        let options = DataOptions {
+            model: Some(dir.join("host.esm")),
+            cache_dir: Some(dir.join("cache")),
+            ..Default::default()
+        };
+        let save = [start + 0.5, start + 1.0];
+        if recorded {
+            let loaded = load_lifted_plan::<f64>(&dir.join("plan"), &options).unwrap();
+            let spec = LiftedSpec::new(loaded, Some(&save)).unwrap();
+            let run = spec.forward().unwrap();
+            let states = spec.run_json(&run)["states"].clone();
+            (serde_json::from_value(states).unwrap(), Vec::new())
+        } else {
+            let loaded = load_plan_with::<f64>(&dir.join("plan"), &options).unwrap();
+            let refreshes = loaded.timeline.refresh_times().to_vec();
+            let dofs = loaded.state_dofs.clone();
+            let spec = RunSpec::with_problem(
+                loaded.problem,
+                &loaded.run_config,
+                loaded.tspan,
+                Some(&save),
+            );
+            let spec = spec.unwrap();
+            let run = spec.forward(&spec.problem.u0, &spec.problem.p).unwrap();
+            let states = earthsci_integrator::serve::states_json(&dofs, &run.outputs);
+            (
+                serde_json::from_value(states["states"].clone()).unwrap(),
+                refreshes,
+            )
+        }
+    };
+    let (want, refreshes) = run(false);
+    assert!(refreshes.contains(&82800.0), "{refreshes:?}");
+    assert_eq!(run(true).0, want);
+}
+
+/// The streams of a recorded lift hold the whole field: the same files, byte
+/// for byte, as the streams of the written form.
+#[cfg(feature = "zarr-output")]
+mod streams {
+    use super::*;
+    use earthsci_integrator::lifted::load_lifted_plan;
+    use earthsci_integrator::planned::load_plan;
+
+    /// Removes every entry `key` of `v`; whether there was one.
+    fn remove(v: &mut Value, key: &str) -> bool {
+        match v {
+            Value::Object(o) => {
+                let had = o.remove(key).is_some();
+                o.values_mut().fold(had, |had, x| remove(x, key) || had)
+            }
+            Value::Array(a) => {
+                a.iter_mut()
+                    .filter_map(|x| remove(x, key).then_some(()))
+                    .count()
+                    > 0
+            }
+            _ => false,
+        }
+    }
+
+    fn files(dir: &Path, root: &Path, out: &mut BTreeMap<String, Vec<u8>>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                files(&path, root, out);
+            } else {
+                let name = path.strip_prefix(root).unwrap().to_str().unwrap();
+                let mut bytes = std::fs::read(&path).unwrap();
+                if name.ends_with("output_manifest.json") {
+                    // Where and when the store was written.
+                    let mut manifest: Value = serde_json::from_slice(&bytes).unwrap();
+                    for key in ["base_url", "created_at"] {
+                        assert!(remove(&mut manifest, key), "{key}");
+                    }
+                    bytes = manifest.to_string().into_bytes();
+                }
+                out.insert(name.to_string(), bytes);
+            }
+        }
+    }
+
+    fn written_and_recorded(case: &str, doc: &Value, rc: impl Fn(bool) -> Value, chunk: usize) {
+        let run = |recorded: bool| {
+            let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+                .join(format!("lifted-host/streams-{case}-{recorded}"));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            for (name, v) in [
+                ("column.esm", &column()),
+                ("host.esm", doc),
+                ("run.json", &rc(recorded)),
+            ] {
+                std::fs::write(dir.join(name), v.to_string()).unwrap();
+            }
+            let to = dir.join("plan");
+            plan(&dir.join("run.json"), &Options::default(), &AstDiffBands)
+                .and_then(|p| p.write(&to))
+                .unwrap_or_else(|e| panic!("{case}: {e}"));
+            let times: Vec<f64> = if recorded {
+                let loaded = load_lifted_plan::<f64>(&to, &DataOptions::default()).unwrap();
+                let mut spec = LiftedSpec::new(loaded, None).unwrap();
+                spec.set_chunk(chunk);
+                let run = spec.forward().unwrap();
+                run.outputs.iter().map(|o| o.0).collect()
+            } else {
+                let loaded = load_plan::<f64>(&to).unwrap();
+                let spec =
+                    RunSpec::with_problem(loaded.problem, &loaded.run_config, loaded.tspan, None);
+                let spec = spec.unwrap();
+                let run = spec.forward(&spec.problem.u0, &spec.problem.p).unwrap();
+                run.outputs.iter().map(|o| o.0).collect()
+            };
+            let mut all = BTreeMap::new();
+            let store = dir.join("out.zarr");
+            files(&store, &store, &mut all);
+            (all, times)
+        };
+        let ((want, want_times), (got, times)) = (run(false), run(true));
+        assert!(want.keys().any(|k| k.contains("/c/")), "{:?}", want.keys());
+        assert_eq!(times, want_times, "{case}");
+        assert_eq!(
+            got.keys().collect::<Vec<_>>(),
+            want.keys().collect::<Vec<_>>(),
+            "{case}"
+        );
+        for (name, want) in &want {
+            assert!(&got[name] == want, "{case}: {name}");
+        }
+    }
+
+    #[test]
+    fn beside_a_host() {
+        for stream_only in [false, true] {
+            let rc = |recorded: bool| {
+                let mut rc = run_config(By::Coupling, recorded);
+                rc["step"]["hit"] = json!(["output"]);
+                rc["output"] = json!({"saveat": 0.5, "stream_only": stream_only, "sinks": [
+                    {"path": "out.zarr", "group": "all", "saveat": 0.25},
+                    {"path": "out.zarr", "group": "some", "variables": ["Column.b", "Wind.Q"]}
+                ]});
+                rc
+            };
+            written_and_recorded(&format!("host-{stream_only}"), &host(4, 3), rc, 5);
+        }
+    }
+
+    /// Records within a macro step, which each cell reaches in its own turn.
+    #[test]
+    fn within_a_macro_step_of_the_cells_alone() {
+        let mut doc = host(4, 3);
+        doc["models"].as_object_mut().unwrap().remove("Wind");
+        doc.as_object_mut().unwrap().remove("coupling");
+        let rc = |recorded: bool| {
+            let mut rc = run_config(By::Coupling, recorded);
+            rc["operators"] = json!({"chem": {"select": {"components": ["Column"]}}});
+            rc["schedule"] = leaf("chem", 0.05);
+            if recorded {
+                // Without a host the run config is one cell's (spec/run-config.md §7.7).
+                rc["axes"]["horizontal"] = json!([]);
+            }
+            rc["step"]["hit"] = json!(["output"]);
+            rc["output"] = json!({"saveat": 0.5, "sinks": [
+                {"path": "out.zarr", "group": "all", "saveat": 0.1}
+            ]});
+            rc
+        };
+        written_and_recorded("alone", &doc, rc, 5);
+    }
+}

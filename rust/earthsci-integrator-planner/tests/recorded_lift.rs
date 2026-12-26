@@ -320,10 +320,6 @@ fn constructs_without_a_recorded_form_are_refused() {
             json!({"functional": {"mean": "Column.T", "over": "time"}, "wrt": ["u0"]}),
         ),
         ("backend", json!("xla_step")),
-        (
-            "output",
-            json!({"sinks": [{"path": "out.zarr"}], "saveat": 0.5}),
-        ),
         ("restart", json!({"path": "restart"})),
     ] {
         let mut rc = recorded.clone();

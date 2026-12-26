@@ -64,14 +64,13 @@ pub(crate) fn refused(message: String, other: impl FnOnce(String) -> PlanError) 
 
 /// The run-config keys a recorded lift does not take yet (§7.8).
 pub(crate) fn check_run_config(rc: &RunConfig) -> Result<()> {
-    let refused: [(&str, bool, &str); 5] = [
+    let refused: [(&str, bool, &str); 4] = [
         ("/adjoint", rc.at("/adjoint").is_some(), "the adjoint of a recorded lift is not specified"),
         (
             "/backend",
             rc.at("/backend").is_some_and(|b| b != "host"),
             "the lowered step of a recorded lift is not specified",
         ),
-        ("/output", rc.at("/output").is_some(), "outputs of the whole field are not written yet"),
         ("/restart", rc.at("/restart").is_some(), "restart files of the whole field are not written yet"),
         (
             "/step/limits",

@@ -19,6 +19,7 @@ use crate::planned::{InitialStates, LiftedFiles, LoadedPlan};
 use crate::schedule::{check_fixed_parameters, RunSpec};
 use crate::tape::Checkpoint;
 use crate::{Error, Scalar};
+use earthsci_integrator_planner::output::Output;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, HashMap};
@@ -179,6 +180,8 @@ pub struct LiftedPlan<T: Scalar> {
     ic: Vec<Map<String, Value>>,
     /// The components that are not lifted, when they have states.
     pub host: Option<HostPlan<T>>,
+    /// The streams the run writes, of the whole field.
+    output: Option<Output>,
 }
 
 /// Loads the lifted plan in the directory `dir`.
@@ -242,6 +245,7 @@ fn load<T: Scalar>(
 ) -> Result<LiftedPlan<T>, Error> {
     let cfg = |m: String| Error::Config(m);
     let plan = files.plan()?;
+    let output = crate::planned::planned_output(&plan, matches!(files, LiftedFiles::Memory(_)))?;
     let entries: Vec<Lift> = match plan.get("lifts") {
         Some(v) => {
             serde_json::from_value(v.clone()).map_err(|e| cfg(format!("plan.json: lifts: {e}")))?
@@ -310,7 +314,12 @@ fn load<T: Scalar>(
         Some((host, extents)) => Some(join(&lift, host, &extents, &cell, &inputs, cells)?),
         None => None,
     };
+    if let Some(output) = &output {
+        let host = host.as_ref().map(|h| &h.plan.problem);
+        check_output(output, tspan, &lift.axes, &cell.problem, host)?;
+    }
     Ok(LiftedPlan {
+        output,
         cell,
         axes: lift.axes,
         components: lift.components,
@@ -319,6 +328,34 @@ fn load<T: Scalar>(
         ic,
         host,
     })
+}
+
+/// The checks of a plan's `output` against the whole field's states.
+fn check_output<T: Scalar>(
+    output: &Output,
+    tspan: (f64, f64),
+    axes: &[Axis],
+    cell: &crate::toy::ToyProblem<T>,
+    host: Option<&crate::toy::ToyProblem<T>>,
+) -> Result<(), Error> {
+    let mut lengths: BTreeMap<String, usize> = BTreeMap::new();
+    let mut shapes = BTreeMap::new();
+    let lead: Vec<String> = axes.iter().map(|a| a.index_set.clone()).collect();
+    lengths.extend(axes.iter().map(|a| (a.index_set.clone(), a.size)));
+    for (problem, lead) in host
+        .map(|h| (h, &[][..]))
+        .into_iter()
+        .chain([(cell, &lead[..])])
+    {
+        for (name, (_, extents)) in &problem.extents {
+            let Some(own) = problem.shapes.get(name) else {
+                continue;
+            };
+            lengths.extend(own.iter().cloned().zip(extents.iter().copied()));
+            shapes.insert(name.clone(), [lead, &own[..]].concat());
+        }
+    }
+    crate::output::validate(output, tspan, &shapes, &lengths)
 }
 
 /// The place of the value the state `FrozenEval.frozen_m` holds.
@@ -453,7 +490,7 @@ fn join<T: Scalar>(
                 )));
             };
             let n: usize = own.iter().product();
-            if n % times != 0 {
+            if !n.is_multiple_of(times) {
                 return Err(cfg(format!(
                     "{target} has {n} elements, not one part per cell"
                 )));
@@ -676,6 +713,10 @@ pub struct LiftedSpec<T: Scalar> {
     timeline: Arc<ForcingTimeline>,
     chunk: usize,
     host: Option<Host<T>>,
+    /// The times the run reports the state at, after the first.
+    times: Vec<f64>,
+    /// The streams it writes, of the whole field.
+    output: Option<Output>,
 }
 
 /// The run of the components that are not lifted: one plan over the whole
@@ -805,7 +846,6 @@ pub struct LiftedRun<T> {
 fn check_spec<T: Scalar>(spec: &RunSpec<T>) -> Result<(), Error> {
     for (what, present) in [
         ("step.limits", spec.limits.is_some()),
-        ("output sinks", spec.planned_output.is_some()),
         ("restart files", spec.restart.is_some()),
         ("an adjoint", spec.functional.is_some()),
         (
@@ -823,15 +863,15 @@ fn check_spec<T: Scalar>(spec: &RunSpec<T>) -> Result<(), Error> {
 }
 
 impl<T: Scalar> Host<T> {
-    fn new(host: HostPlan<T>, cell: &RunSpec<T>, saveat: Option<&[f64]>) -> Result<Self, Error> {
+    fn new(host: HostPlan<T>, cell: &RunSpec<T>, stops: &[f64]) -> Result<Self, Error> {
         let plan = host.plan;
         let start = (scalars(&plan.problem.u0), plan.problem.p.clone());
-        let spec = RunSpec::with_problem(plan.problem, &plan.run_config, plan.tspan, saveat)?;
+        let spec = RunSpec::with_problem(plan.problem, &plan.run_config, plan.tspan, Some(stops))?;
         check_spec(&spec)?;
         let same = |a: &[f64], b: &[f64]| {
             a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.to_bits() == b.to_bits())
         };
-        if !same(&spec.bounds, &cell.bounds) || !same(&spec.output_times, &cell.output_times) {
+        if !same(&spec.bounds, &cell.bounds) {
             return Err(Error::Unimplemented(
                 "macro steps of the components that are not lifted that differ from the cells' (spec/plan.md §7.8)".into(),
             ));
@@ -942,10 +982,31 @@ impl<T: Scalar> LiftedSpec<T> {
     /// [`RunSpec::with_problem`] takes them.
     pub fn new(plan: LiftedPlan<T>, saveat: Option<&[f64]>) -> Result<Self, Error> {
         let cell = plan.cell;
-        let spec = RunSpec::with_problem(cell.problem, &cell.run_config, cell.tspan, saveat)?;
+        let mut output = plan.output;
+        let end = [cell.tspan.1];
+        let times = match (&output, saveat) {
+            (Some(o), _) if o.stream_only => &end[..],
+            (_, Some(times)) => times,
+            (Some(o), None) => &o.times,
+            (None, None) => &end,
+        };
+        let mut times = times.to_vec();
+        times.sort_by(f64::total_cmp);
+        // Both sides land on every time the run writes at, and on those the
+        // host's data changes at, so that they take the same macro steps.
+        let mut stops = times.clone();
+        if let Some(host) = &plan.host {
+            stops.extend(host.plan.timeline.refresh_times());
+            stops.sort_by(f64::total_cmp);
+        }
+        stops.dedup();
+        if let Some(output) = &mut output {
+            crate::output::merge_stops(&mut stops, output, true)?;
+        }
+        let spec = RunSpec::with_problem(cell.problem, &cell.run_config, cell.tspan, Some(&stops))?;
         check_spec(&spec)?;
         let host = match plan.host {
-            Some(host) => Some(Host::new(host, &spec, saveat)?),
+            Some(host) => Some(Host::new(host, &spec, &stops)?),
             None => None,
         };
         let mut cells: Vec<Cell<T>> = Vec::with_capacity(plan.p.len());
@@ -968,6 +1029,8 @@ impl<T: Scalar> LiftedSpec<T> {
             timeline: cell.timeline,
             chunk: 1,
             host,
+            times,
+            output,
         };
         for (c, cell) in out.cells.iter().enumerate() {
             let (u, p) = cell.start();
@@ -1325,6 +1388,7 @@ impl<T: Scalar> LiftedSpec<T> {
         // Of its start a cell keeps what its solves take their guesses from.
         let (unknowns, places) = spec.schedule.unknowns(spec.problem.n);
         let guesses = |u: &[T]| -> Vec<T> { unknowns.iter().map(|&j| u[j]).collect() };
+        let cells = start.len();
         let initial: Vec<Vec<T>> = start.iter().map(|(u, _)| guesses(u)).collect();
         let mut now: Vec<Checkpoint<T>> = start
             .into_iter()
@@ -1351,7 +1415,7 @@ impl<T: Scalar> LiftedSpec<T> {
         for (c, cell) in now.iter().enumerate() {
             save(t0, c, &cell.u)?;
         }
-        let wanted = |t: f64| spec.output_times.iter().any(|x| x.to_bits() == t.to_bits());
+        let wanted = |t: f64| self.times.iter().any(|x| x.to_bits() == t.to_bits());
         let set = |k: usize,
                    t: f64,
                    first: usize,
@@ -1384,8 +1448,16 @@ impl<T: Scalar> LiftedSpec<T> {
         if let Some(field) = &field {
             out.host_outputs.push((t0, field.now[0].u.clone()));
         }
+        let output = self.output.as_ref();
+        let place = |name: &str| self.place(name);
+        let mut streams = crate::output::Streams::open(output, &place, t0, false)?;
+        if output.is_some() {
+            streams.sample(t0, &self.whole(&now, field.as_ref()))?;
+        }
         for (k, ends) in spec.bounds.windows(2).enumerate() {
             let (ta, tb) = (ends[0], ends[1]);
+            // The cells' states at the streams' times within the macro step.
+            let mut within: Vec<(f64, Vec<T>)> = Vec::new();
             let mut seen = vec![HashMap::new(); if host.is_some() { now.len() } else { 0 }];
             if let Some(field) = &mut field {
                 field.seen = [HashMap::new()];
@@ -1415,7 +1487,6 @@ impl<T: Scalar> LiftedSpec<T> {
                     (Piece::ToCells(feed), Some(field)) => {
                         field.take_outputs(self, &now, ta)?;
                         let values = field.values(feed, ta)?;
-                        let cells = now.len();
                         for (c, cell) in now.iter_mut().enumerate() {
                             feed.scatter(&values, c, cells, &mut cell.u);
                         }
@@ -1459,7 +1530,17 @@ impl<T: Scalar> LiftedSpec<T> {
                             cell.p = p;
                         }
                         for (t, u) in &step.stop_states {
-                            save(*t, c, u)?;
+                            if wanted(*t) {
+                                save(*t, c, u)?;
+                            }
+                            if streams.takes(*t) {
+                                let i = within.partition_point(|(s, _)| s < t);
+                                if within.get(i).is_none_or(|(s, _)| s != t) {
+                                    let zero = vec![T::from_f64(0.0); spec.problem.n * cells];
+                                    within.insert(i, (*t, zero));
+                                }
+                                self.put(c, u, &mut within[i].1);
+                            }
                         }
                         if host.is_none() && wanted(tb) {
                             save(tb, c, &cell.u)?;
@@ -1473,8 +1554,46 @@ impl<T: Scalar> LiftedSpec<T> {
                 }
                 out.host_outputs.push((tb, field.now[0].u.clone()));
             }
+            for (t, u) in within {
+                streams.sample(t, &u)?;
+            }
+            if streams.takes(tb) {
+                streams.sample(tb, &self.whole(&now, field.as_ref()))?;
+            }
         }
+        streams.close(spec.tspan.1)?;
         Ok(out)
+    }
+
+    /// Writes the state `u` of the cell `c` into the whole field.
+    fn put(&self, c: usize, u: &[T], field: &mut [T]) {
+        for (to, x) in field[c..].iter_mut().step_by(self.cells()).zip(u) {
+            *to = *x;
+        }
+    }
+
+    /// Every cell's state in the layout of [`LiftedRun::outputs`], then the
+    /// host's.
+    fn whole(&self, now: &[Checkpoint<T>], host: Option<&HostState<'_, T>>) -> Vec<T> {
+        let mut field = vec![T::from_f64(0.0); self.spec.problem.n * now.len()];
+        for (c, cell) in now.iter().enumerate() {
+            self.put(c, &cell.u, &mut field);
+        }
+        field.extend(host.iter().flat_map(|h| &h.now[0].u));
+        field
+    }
+
+    /// Where the state `name` is in [`whole`](Self::whole).
+    fn place(&self, name: &str) -> Range<usize> {
+        if let Some((at, _)) = self.field(name) {
+            return at;
+        }
+        let first = self.spec.problem.n * self.cells();
+        let host = self.host.as_ref();
+        let own = host.and_then(|h| h.spec.problem.extents.get(name));
+        own.map_or(0..0, |(at, extents)| {
+            first + at..first + at + extents.iter().product::<usize>()
+        })
     }
 
     fn count(&self, step: &crate::schedule::MacroOut<T>, out: &mut LiftedRun<T>) {

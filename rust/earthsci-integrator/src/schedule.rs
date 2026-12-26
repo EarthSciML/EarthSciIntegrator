@@ -7933,18 +7933,18 @@ impl<T: Scalar> RunSpec<T> {
         // The identity of the run's start, which its restart files carry.
         let start_sha256 = restart.map(|_| crate::restart::start_sha256(u0, p));
         let outputs = output.filter(|_| tape.is_none());
-        let names = &self.problem.variables;
+        let places = crate::output::places(&self.problem.variables);
         let resume = |s: Start<T>| -> Result<_, crate::output::ResumeError> {
             self.check_start(&s.cp)?;
             check_fixed_parameters(&self.problem, &s.cp.p)?;
             self.check_initial_state(&s.cp.u)?;
             let streams =
-                crate::output::Streams::resume(outputs, names, s.cp.t, s.sinks.as_deref())?;
+                crate::output::Streams::resume(outputs, &places, s.cp.t, s.sinks.as_deref())?;
             Ok((s.cp, s.counts, streams))
         };
         let fresh = |overwrite: bool| -> Result<_, Error> {
             self.check_initial_state(u0)?;
-            let mut streams = crate::output::Streams::open(outputs, names, t0, overwrite)?;
+            let mut streams = crate::output::Streams::open(outputs, &places, t0, overwrite)?;
             streams.sample(t0, u0)?;
             let cp = Checkpoint {
                 macro_index: 0,
