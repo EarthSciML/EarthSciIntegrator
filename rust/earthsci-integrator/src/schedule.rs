@@ -5257,7 +5257,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 loc.update(x, switched, run_phi(mon, &rmx, &r));
                 if switched {
                     several = l.several(masks, ra, &[&rmx, &r]);
-                    rhi = Some(r);
+                    rhi = Some((rmx, r));
                 }
             }
             let width = loc.hi() - loc.lo();
@@ -5284,7 +5284,9 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 } else {
                     (h, rb.clone())
                 };
-                let done = width <= fine || !l.several(masks, ra, &[&past]);
+                // The margin can replace the first switch with another.
+                let (mid, end) = rhi.as_ref().map_or((rm, &rb), |(m, r)| (m, r));
+                let done = width <= fine || !l.several(masks, ra, &[mid, end, &past]);
                 if inside {
                     crate::lanes::count(&LOCATE_STATS[if done { 3 } else { 2 }], 1);
                 }
@@ -5294,7 +5296,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                     }
                     // Back in the start's regime there: the switched
                     // iterate stands.
-                    return Ok((loc.lo(), loc.hi(), rhi.unwrap_or(rb)));
+                    return Ok((loc.lo(), loc.hi(), rhi.map_or(rb, |(_, r)| r)));
                 }
                 // Another switch right after the first: only the fine
                 // tolerance tells whether rounding separates them.

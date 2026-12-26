@@ -165,6 +165,29 @@ fn a_switch_takes_the_regime_past_it() {
     for (&xi, xc) in last(&out, &spec, "Box.x").iter().zip([0.7, 1.4]) {
         assert!((xi - xc).abs() < 1e-8, "one regime: x {xi} vs {xc}");
     }
+
+    // With no monitor (late's comparison starts at zero), the first
+    // probe at 1e-4 sees path alone and the margin sees late alone.
+    let mut model = fixture_model();
+    let vars = &mut model["models"]["Box"]["variables"];
+    vars["x"]["default"] = json!(1.0);
+    vars["xc"]["default"] = json!([1.00005, 1.00005]);
+    vars["rate_drop"]["default"] = json!(1.0);
+    for e in model["models"]["Box"]["equations"].as_array_mut().unwrap() {
+        if e["lhs"] == "path" {
+            e["rhs"]["expr"]["args"][0]["args"][0] =
+                json!({"op": "-", "args": [at("code"), at("late")]});
+        } else if e["lhs"] == "late" {
+            e["rhs"]["expr"]["args"][0] = json!({"op": ">", "args": [
+                {"op": "*", "args": [{"op": "-", "args": [at("x"), 1]},
+                                     {"op": "-", "args": [at("x"), 1.000100005]}]}, 0]});
+        }
+    }
+    let flags = &["Box.path", "Box.late"];
+    let (out, spec) = run("replacement", &config(1.0, 1e-4, flags, flags), &model);
+    for xi in last(&out, &spec, "Box.x") {
+        assert!((xi - 1.00005).abs() < 2e-8, "replacement: x {xi}");
+    }
 }
 
 #[test]

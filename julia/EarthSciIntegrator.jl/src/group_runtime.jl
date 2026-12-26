@@ -1847,7 +1847,7 @@ function _locate_regime(run, ctx, node, child, loc, masks, mon, ra, rm, rb, ysta
     tol = location_tol(a, b, first(node.tol))
     coarse, fine = tol, min(fine_location_tol(a, b), tol)
     sl = SwitchLocator(b - a, tol, located_phi(mon, ra), run_phi(mon, rm, rb), !isempty(mon))
-    rhi = rb
+    rmhi, rhi = rm, rb
     # Only the bracket search needs the midpoint regime.
     function iterate(x; midpoint = true)
         bx, mx = a + x, a + x / 2
@@ -1889,7 +1889,7 @@ function _locate_regime(run, ctx, node, child, loc, masks, mon, ra, rm, rb, ysta
             switched = any(locate_changed(loc, masks, ra, rmx)) || any(locate_changed(loc, masks, ra, r))
             locator_update!(sl, x, switched, run_phi(mon, rmx, r))
             if switched
-                rhi = r
+                rmhi, rhi = rmx, r
                 several = _several_switched(loc, masks, ra, (rmx, r))
             end
         end
@@ -1918,7 +1918,8 @@ function _locate_regime(run, ctx, node, child, loc, masks, mon, ra, rm, rb, ysta
             else
                 x = h
             end
-            done = hi - lo <= fine || !_several_switched(loc, masks, ra, (past,))
+            # The margin can replace the first switch with another.
+            done = hi - lo <= fine || !_several_switched(loc, masks, ra, (rmhi, rhi, past))
             inside && Threads.atomic_add!(LOCATE_STATS[done ? 4 : 3], 1)
             if done
                 any(locate_changed(loc, masks, ra, past)) && return lo, x, past
