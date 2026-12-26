@@ -930,6 +930,28 @@ pub fn check_schedule(
             }
         }
     }
+    // Rule 18 (D310): `newton.chord: "subcycle"` keeps the Jacobian for an
+    // invocation of the subcycle around the solve node, so there must be one.
+    for n in &nodes {
+        for (meth, key) in node_methods(n) {
+            let at = n.key_ptr(key);
+            let recover = meth.get("recover").and_then(Value::as_array);
+            let steps = recover.into_iter().flatten().enumerate().map(|(i, r)| {
+                let at = ptr(&ptr(&ptr(&at, "recover"), i), "method");
+                (&r["method"], at, false)
+            });
+            let own = matches!(n.kind, Kind::Solve) && at.contains("/subcycle/");
+            for (m, at, allowed) in std::iter::once((meth, at.clone(), own)).chain(steps) {
+                if !allowed && m["newton"]["chord"] == "subcycle" {
+                    return Err(refuse(
+                        codes::SOLVE_CHORD_INVALID,
+                        ptr(&ptr(&at, "newton"), "chord"),
+                        format!("newton.chord \"subcycle\" of node {} is not in the method of a solve node inside a subcycle; it keeps the Jacobian for one invocation of that subcycle (spec/run-config.md §4.10)", n.id()),
+                    ));
+                }
+            }
+        }
+    }
     check_relax(&nodes, ops, info, has_adjoint)?;
     // The solve nodes of one operator share their frozen observeds (D201),
     // apart from each node's last_pass observeds (D221, §6.5).
@@ -2082,6 +2104,10 @@ fn resolve_ptc(p: &Value) -> Value {
     if let Some(m) = p.get("dt_min").and_then(Value::as_f64) {
         out["dt_min"] = json!(m);
     }
+    // D313: likewise the step limit.
+    if let Some(m) = p.get("step_limit").and_then(Value::as_f64) {
+        out["step_limit"] = json!(m);
+    }
     out
 }
 
@@ -2303,17 +2329,22 @@ pub fn frozen_declaration(info: &ModelInfo, o: &str) -> Value {
 
 /// `D(frozen_k) = O_k`, an array observed read cell by cell (§6.5).
 pub fn frozen_rhs(info: &ModelInfo, o: &str) -> Value {
-    let shape = observed_shape(info, o);
+    read_cells(&json!(o), &observed_shape(info, o))
+}
+
+/// The array variable `o` of shape `shape`, read cell by cell; a scalar as
+/// it is.
+pub(crate) fn read_cells(o: &Value, shape: &[String]) -> Value {
     if shape.is_empty() {
-        return json!(o);
+        return o.clone();
     }
     let names = cell_names(shape.len());
     let ranges: Map<String, Value> = names
         .iter()
-        .zip(&shape)
+        .zip(shape)
         .map(|(n, s)| (n.clone(), json!({"from": s})))
         .collect();
-    let mut args = vec![json!(o)];
+    let mut args = vec![o.clone()];
     args.extend(names.iter().map(|x| json!(x)));
     json!({"op": "faq", "args": [], "output_idx": names, "ranges": ranges, "expr": {"op": "index", "args": args}})
 }

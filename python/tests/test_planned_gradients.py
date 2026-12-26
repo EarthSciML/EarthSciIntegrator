@@ -16,6 +16,7 @@ from differentiated_plans import (
     ALL,
     CONFORMANCE,
     CONTROL,
+    FIXTURES,
     GLOBAL,
     STRUCTURED,
     Pair,
@@ -32,6 +33,7 @@ from earthsci_integrator.conformance.adjoint_checks import (
 )
 from earthsci_integrator.host.replay import clock_of_run
 from earthsci_integrator.operators.documents import BoundDocument
+from earthsci_integrator.problem import DataOptions
 from plain_adjoint import differs
 from planner import needs_compiler, needs_planner
 
@@ -344,13 +346,33 @@ def test_a_parameter_that_the_plan_was_not_made_for(tmp_path):
     )
     directory = make_plan(tmp_path, config)
     made = gradient(load_plan(directory, adjoint=wanted))
-    assert np.count_nonzero(made.p) == 1 and made.u0 is None
+    assert np.isfinite(made.p).sum() == 1 and made.u0 is None
     message = (
         "'root.0'.*operator 'transport': parameter 'Reaction.k2' is outside the plan's adjoint "
         "parameter axis"
     )
     with pytest.raises(ConfigError, match=message):
         gradient(load_plan(directory, adjoint=adjoint("Reaction.B", wrt=["params:Reaction.*"])))
+
+
+INITIAL = FIXTURES / "initial_condition"
+
+
+def test_a_parameter_that_the_initial_state_depends_on():
+    def loaded(*wrt):
+        wanted = adjoint("Decay.u", wrt=list(wrt))
+        data = DataOptions(model=INITIAL / "model.esm")
+        return load_plan(INITIAL / "auto.golden", data=data, adjoint=wanted)
+
+    plan = loaded("u0", "params:Decay.c")
+    assert plan.spec.problem.initial_parameters == {"Decay.c"}
+    with pytest.raises(UnsupportedError, match=r"'Decay\.c', which the initial state depends on"):
+        gradient(plan)
+    by_state = gradient(loaded("u0"))
+    assert by_state.p is None
+    # From a state that the caller gives, the parameter acts through the steps alone.
+    made = gradient(plan, u0=2 * plan.spec.problem.u0)
+    assert made.u0 is not None and np.isfinite(made.p).sum() == 1
 
 
 def with_schedule_of_checkpoints(directory, **schedule):

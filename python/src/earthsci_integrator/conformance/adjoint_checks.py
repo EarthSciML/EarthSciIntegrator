@@ -140,7 +140,11 @@ def _products(made: Gradient | Cotangents, du: np.ndarray, dp: np.ndarray) -> li
 
 
 def _times(gradient: np.ndarray | None, change: np.ndarray) -> np.ndarray:
-    return np.zeros(0) if gradient is None else gradient * change
+    """Return the products of the inputs that change. A gradient is NaN for those not asked for."""
+    if gradient is None:
+        return np.zeros(0)
+    changes = change != 0.0
+    return gradient[changes] * change[changes]
 
 
 def _sizes(x: np.ndarray) -> np.ndarray:

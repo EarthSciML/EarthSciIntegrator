@@ -106,6 +106,27 @@ def test_a_result_with_a_gradient(name, tmp_path):
     assert ("gradient" in result) == ("functional" in result) == (name in GRADIENTS)
 
 
+@pytest.mark.parametrize(
+    ("wrt", "sizes"),
+    [
+        (["u0"], {"u0": 1}),
+        (["params:r"], {"p": 1}),
+        (["u0", "params:a"], {"u0": 1, "p": 1}),
+    ],
+)
+def test_a_result_lists_only_the_derivatives_asked_for(wrt, sizes, tmp_path):
+    case = CASES["source_decay_map.sequence.fixed"]
+    adjoint = {**case.run_config["adjoint"], "wrt": wrt}
+    case = replace(case, run_config={**case.run_config, "adjoint": adjoint})
+    path, _ = runner.result_paths(case, tmp_path)
+    runner.run_case(case, tmp_path)
+    found = json.loads(path.read_text())["gradient"]
+    assert {name: len(values) for name, values in found.items()} == sizes
+    # The checks change the inputs asked for and no others.
+    for outcome in check_case(case, tmp_path, ""):
+        assert outcome.passed, outcome.message
+
+
 @pytest.mark.parametrize("name", ["dot_product", "fd_gradient"])
 def test_gradient_checks_can_fail(name, tmp_path, monkeypatch):
     """An error of one part in 10^5 in one derivative is found."""

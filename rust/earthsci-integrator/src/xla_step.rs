@@ -2145,7 +2145,13 @@ mod lowered {
         let profiled = crate::profile::run(true);
         let spec64 = (spec as &dyn std::any::Any)
             .downcast_ref::<RunSpec<f64>>()
-            .ok_or_else(|| refuse(format!("precision {}", T::NAME)))?;
+            .ok_or_else(|| {
+                Error::Unimplemented(format!(
+                    "precision {} on the xla_step backend: {}",
+                    T::NAME,
+                    crate::F64_ONLY
+                ))
+            })?;
         let u0: Vec<f64> = u0.iter().map(|x| x.to_f64()).collect();
         let fwd = forward_f64(spec64, &u0, p, profiled.is_some())?;
         let conv = |u: Vec<f64>| u.into_iter().map(T::from_f64).collect::<Vec<T>>();
