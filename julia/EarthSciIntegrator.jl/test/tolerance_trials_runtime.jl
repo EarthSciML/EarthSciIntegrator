@@ -43,6 +43,21 @@ end
 
 _tt_substeps(run) = sum(sum(r.groups) for r in run.tape.records if r isa TT.SubcycleRecord)
 
+# As rust/earthsci-integrator/tests/unstable_trial.rs tests it.
+@testset "a trial with a non-finite state is rejected" begin
+    c, model = _tt_config("hold"), _tt_model()
+    box = model["models"]["Box"]
+    box["variables"]["y"]["default"] = -1000.0
+    y = Dict("op" => "index", "args" => ["y", "i"])
+    eq = only(e for e in box["equations"] if e["lhs"] isa AbstractDict && e["lhs"]["args"] == ["y"])
+    eq["rhs"]["expr"] = Dict("op" => "-", "args" => [1.0e4, Dict("op" => "exp", "args" => [y])])
+    node = c["schedule"]["sequence"][1]
+    node["limits"] = Any[Dict("max" => 1.0)]
+    node["tolerance"]["abstol"] = Dict("Box.x" => 1.0e-8, "Box.y" => 1.0e6)
+    run, pp, _ = _tt_run(c, model)
+    @test all(isapprox(log(1.0e4); atol = 1.0e-2), _tt_values(run, pp, "Box.y"))
+end
+
 @testset "tolerance.reuse_jacobian (D219)" begin
     # toy_regime_switch's Jacobian does not depend on the step size: reusing
     # it over a trial's start point gives the run without reuse, bit for bit.
