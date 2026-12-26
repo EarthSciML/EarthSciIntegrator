@@ -301,6 +301,22 @@ end
     @test room.left == E._kept_bytes(first)
 end
 
+@testset "replay does not charge a layout the steps share" begin
+    E = EarthSciIntegrator
+    owned(cells) = begin
+        s = E.cell_block_layout(2cells, [[2k - 1, 2k] for k in 1:cells])
+        J = E.CellBlockJacobian{Float64}(s, zeros(4cells))
+        F = E.lu_factor(E.form_W(J, 1.0), true)
+        @test F.ok && F.s === s
+        saved = F.original === nothing ? 0 : sizeof(F.original[1].data)
+        return E._kept_bytes(E.KeptStep((; F, U = (ones(2cells), nothing)), Any[])), sizeof(F.F) + sizeof(F.perm) + sizeof(F.rs) + saved + 16cells
+    end
+    for cells in (3, 300)
+        bytes, arrays = owned(cells)
+        @test bytes == arrays
+    end
+end
+
 @testset "restored bands use the current parameter scope or the saved copy" begin
     E = EarthSciIntegrator
     cache = E.BandCache()

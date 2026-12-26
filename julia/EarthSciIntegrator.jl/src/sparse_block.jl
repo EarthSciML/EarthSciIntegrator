@@ -28,6 +28,8 @@ struct SparseBlockPattern{S}
     byleaf::Vector{Int}
 end
 
+_owned_bytes(::SparseBlockPattern) = 0
+
 _block_of(s::BlockDiagonalStructure, i) = mod(i - 1, s.ncells) + 1
 _block_of(s::CellBlockStructure, i) = first(s.of[i])
 _block_count(s::BlockDiagonalStructure) = s.ncells

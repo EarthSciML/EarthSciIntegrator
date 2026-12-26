@@ -35,7 +35,18 @@ with_kept_steps(f) = task_local_storage(f, KEPT_ROOM_KEY, KeptRoom(KEPT_STEPS_LI
 
 kept_room() = get(task_local_storage(), KEPT_ROOM_KEY, nothing)::Union{Nothing, KeptRoom}
 
-_kept_bytes(k::KeptStep) = Base.summarysize(k.stages) + sum(b -> sizeof(b.u) + sizeof(b.p) + sizeof(b.vals), k.bands; init = 0)
+_kept_bytes(k::KeptStep) = _owned_bytes(k.stages) + sum(b -> sizeof(b.u) + sizeof(b.p) + sizeof(b.vals), k.bands; init = 0)
+
+"""
+The bytes of the arrays `x` holds: a step's stage vectors and factors, with the
+matrices a factorization saved. A layout, which every step's factors share,
+counts for nothing and is not walked: its size grows with the cells.
+"""
+_owned_bytes(::Structure) = 0
+_owned_bytes(x::Union{Tuple, NamedTuple}) = sum(_owned_bytes, x; init = 0)
+_owned_bytes(x::Array) = sizeof(x) + (isbitstype(eltype(x)) ? 0 : sum(i -> isassigned(x, i) ? _owned_bytes(x[i]) : 0, eachindex(x); init = 0))
+_owned_bytes(x::AbstractDict) = sum(_owned_bytes, values(x); init = 0)
+_owned_bytes(x::T) where {T} = isbitstype(T) ? 0 : sum(i -> isdefined(x, i) ? _owned_bytes(getfield(x, i)) : 0, 1:fieldcount(T); init = 0)
 
 """Charge this step's actual storage, including any numerical fallback factors."""
 function fit_kept!(room::KeptRoom, keep::KeptStep)
