@@ -188,6 +188,27 @@ fn a_switch_takes_the_regime_past_it() {
     for xi in last(&out, &spec, "Box.x") {
         assert!((xi - 1.00005).abs() < 2e-8, "replacement: x {xi}");
     }
+
+    // `path` alone at that probe's midpoint, neither at its end, `late` alone
+    // at the margin: `code` is 1 for x - 1 in (4e-5, 6e-5], 2 past 1.00005e-4
+    // and else 0, and an `==` has no switching function to narrow the bracket.
+    let past = |o: f64, a: Value, b: Value| json!({"op": "ifelse", "args": [{"op": ">", "args": [at("x"), 1.0 + o]}, a, b]});
+    let is =
+        |v: i32| json!({"op": "ifelse", "args": [{"op": "==", "args": [at("code"), v]}, 1, 0]});
+    for e in model["models"]["Box"]["equations"].as_array_mut().unwrap() {
+        if e["lhs"] == "code" {
+            let band = past(6e-5, json!(0), past(4e-5, json!(1), json!(0)));
+            e["rhs"]["expr"] = past(1.00005e-4, json!(2), band);
+        } else if e["lhs"] == "path" {
+            e["rhs"]["expr"] = is(1);
+        } else if e["lhs"] == "late" {
+            e["rhs"]["expr"] = is(2);
+        }
+    }
+    let (out, spec) = run("midpoint", &config(1.0, 1e-4, flags, flags), &model);
+    for xi in last(&out, &spec, "Box.x") {
+        assert!((xi - 1.00004).abs() < 2e-8, "midpoint: x {xi}");
+    }
 }
 
 #[test]
