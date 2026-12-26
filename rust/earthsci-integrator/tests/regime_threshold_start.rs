@@ -5,6 +5,7 @@
 
 use earthsci_integrator::planned::load_plan;
 use earthsci_integrator::schedule::{locate_stats, RunSpec};
+use earthsci_integrator::tape::TapeRecord;
 use earthsci_integrator_planner::astdiff::AstDiffBands;
 use earthsci_integrator_planner::{plan, Options};
 use serde_json::json;
@@ -15,13 +16,18 @@ fn a_start_on_a_threshold_takes_the_regime_entered() {
     let toy = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/conformance/toys/regime_threshold_start.esm");
     let flags = json!(["Box.on", "Box.along", "Box.back"]);
-    for reuse in [None, Some("trial")] {
+    for (first_pair, reuse) in [
+        (false, None),
+        (false, Some("trial")),
+        (true, None),
+        (true, Some("trial")),
+    ] {
         let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
             .join("regime_threshold_start")
             .join(reuse.unwrap_or("off"));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::copy(&toy, dir.join("model.esm")).unwrap();
+
         let mut rc = json!({
             "esm_integrator": "0.1.0",
             "model": "model.esm",
@@ -33,6 +39,17 @@ fn a_start_on_a_threshold_takes_the_regime_entered() {
                 "limits": [{"max": 0.05}],
                 "tolerance": {"reltol": 1e-6, "abstol": 1e-8, "hold": flags, "locate": flags}}
         });
+        // With r(0) = 1 and large absolute scales, both D211 estimates
+        // exceed the 0.05 cap, putting q's return inside the first pair.
+        if first_pair {
+            let mut model: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&toy).unwrap()).unwrap();
+            model["models"]["Box"]["variables"]["r"]["default"] = json!(1);
+            std::fs::write(dir.join("model.esm"), serde_json::to_vec(&model).unwrap()).unwrap();
+            rc["schedule"]["tolerance"]["abstol"] = json!(1000);
+        } else {
+            std::fs::copy(&toy, dir.join("model.esm")).unwrap();
+        }
         if let Some(mode) = reuse {
             rc["schedule"]["tolerance"]["reuse_jacobian"] = json!(mode);
         }
@@ -60,11 +77,23 @@ fn a_start_on_a_threshold_takes_the_regime_entered() {
         // s leaves its threshold at once and z never does; only q's return
         // to its threshold is located.
         assert_eq!(located, 1, "{reuse:?}");
+        if first_pair {
+            let dt = run
+                .tape
+                .records
+                .iter()
+                .find_map(|record| match record {
+                    TapeRecord::Leaf { dt, .. } => Some(*dt),
+                    _ => None,
+                })
+                .unwrap();
+            assert!((2.0 * dt - 0.04).abs() < 1e-8, "{reuse:?}: first half {dt}");
+        }
         for (name, exact) in [
             ("Box.s", 0.2),
-            ("Box.r", 0.1),
-            ("Box.z", 0.0),
             ("Box.c", 0.1),
+            ("Box.z", 0.0),
+            ("Box.r", if first_pair { 1.1 } else { 0.1 }),
             ("Box.w", 0.04),
         ] {
             let v = value(name);

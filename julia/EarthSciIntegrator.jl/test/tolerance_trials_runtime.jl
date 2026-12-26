@@ -1095,13 +1095,24 @@ end
             "tolerance" => Dict{String, Any}("reltol" => 1.0e-6, "abstol" => 1.0e-8, "hold" => flags, "locate" => flags),
         ),
     )
-    for reuse in (nothing, "trial")
-        reuse === nothing || (rc["schedule"]["tolerance"]["reuse_jacobian"] = reuse)
+    for first_pair in (false, true), reuse in (nothing, "trial")
+        config = deepcopy(rc)
+        model = JSON.parsefile(joinpath(REPO, "tests", "conformance", "toys", "regime_threshold_start.esm"))
+        tol = config["schedule"]["tolerance"]
+        # Both D211 estimates exceed the cap, so the first pair spans q's return.
+        if first_pair
+            model["models"]["Box"]["variables"]["r"]["default"] = 1
+            tol["abstol"] = 1000
+        end
+        reuse === nothing || (tol["reuse_jacobian"] = reuse)
         before = TT.locate_stats()[1]
-        run, pp, _ = _tt_run(rc, JSON.parsefile(joinpath(REPO, "tests", "conformance", "toys", "regime_threshold_start.esm")))
-        # Only q's return to its threshold is located.
+        run, pp, _ = _tt_run(config, model)
         @test TT.locate_stats()[1] - before == 1
-        for (name, exact) in ("s" => 0.2, "r" => 0.1, "z" => 0.0, "c" => 0.1, "w" => 0.04)
+        if first_pair
+            leaf = first(r for r in run.tape.records if r isa TT.LeafRecord)
+            @test abs(2 * leaf.dt - 0.04) < 1.0e-8
+        end
+        for (name, exact) in ("s" => 0.2, "r" => (first_pair ? 1.1 : 0.1), "z" => 0.0, "c" => 0.1, "w" => 0.04)
             @test abs(only(_tt_values(run, pp, "Box.$name")) - exact) < 1.0e-8
         end
     end

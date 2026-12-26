@@ -24,7 +24,7 @@
         {"lhs": "along", "rhs": {"op": "ifelse", "args": [{"op": ">", "args": ["z", 0]}, 1, 0]}},
         {"lhs": "back", "rhs": {"op": "ifelse", "args": [{"op": ">", "args": ["q", 0]}, 1, 0]}},
         {"lhs": {"op": "D", "args": ["s"], "wrt": "t"}, "rhs": {"op": "+", "args": [1, "on"]}},
-        {"lhs": {"op": "D", "args": ["r"], "wrt": "t"}, "rhs": "on"},
+        {"lhs": {"op": "D", "args": ["r"], "wrt": "t"}, "rhs": {"op": "+", "args": ["on", {"op": "*", "args": [100, {"op": "-", "args": ["on", 1]}, {"op": "-", "args": ["r", 1]}]}]}},
         {"lhs": {"op": "D", "args": ["z"], "wrt": "t"}, "rhs": "along"},
         {"lhs": {"op": "D", "args": ["c"], "wrt": "t"}, "rhs": {"op": "-", "args": [1, "along"]}},
         {"lhs": {"op": "D", "args": ["q"], "wrt": "t"}, "rhs": "v"},
