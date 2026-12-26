@@ -792,6 +792,13 @@ struct ParamScopes {
 /// evict each other.
 const SCOPED_SETS: usize = 4;
 
+/// The parameter scopes open on the thread, at least one: a lifted run takes
+/// the columns of a chunk through a node one after another, each with a
+/// scope, and none may evict what another computed.
+fn columns_open() -> usize {
+    PARAMS.with(|c| c.borrow().live.len()).max(1)
+}
+
 thread_local! {
     static PARAMS: RefCell<ParamScopes> = RefCell::new(ParamScopes::default());
 }
@@ -1573,7 +1580,7 @@ impl Kept {
             .generation
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             + 1;
-        if cache.len() >= 4 {
+        if cache.len() >= 4 * columns_open() {
             cache.remove(0);
         }
         cache.push(KeptValues {
@@ -1602,7 +1609,7 @@ impl Kept {
             bufs.insert(n.clone(), v);
         }
         let f = Arc::new(Forcing::new(bufs));
-        if cache.len() >= 8 {
+        if cache.len() >= 8 * columns_open() {
             cache.remove(0);
         }
         cache.push((base.id(), generation, f.clone()));
@@ -2032,8 +2039,9 @@ impl ArrayInputs {
             if c.sets.len() <= self.reader {
                 c.sets.resize_with(self.reader + 1, Vec::new);
             }
+            let sets = SCOPED_SETS * c.live.len().max(1);
             let kept = &mut c.sets[self.reader];
-            if kept.len() == SCOPED_SETS {
+            if kept.len() >= sets {
                 kept.remove(0);
             }
             kept.push(ScopedSet {
