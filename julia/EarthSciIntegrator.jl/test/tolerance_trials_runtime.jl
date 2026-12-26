@@ -1036,7 +1036,7 @@ end
 
 @testset "located regimes are compared without boxing" begin
     TR = EarthSciIntegrator
-    loc = TR.GroupLocate(nothing, ["M.a", "M.b"], Int[])
+    loc = TR.GroupLocate(nothing, ["M.a", "M.b"], Int[], TR.HeldInputs[])
     values(n) = Any[fill(1.0, n), fill(NaN, n)]
     a, b = values(4), values(4)
     @test TR.locate_changed(loc, Any[nothing, nothing], a, b) == [false, false]
@@ -1056,7 +1056,7 @@ end
 
 @testset "located trials visit only active elements and reuse unchanged masks" begin
     TR = EarthSciIntegrator
-    loc = TR.GroupLocate(nothing, ["M.a"], [1])
+    loc = TR.GroupLocate(nothing, ["M.a"], [1], TR.HeldInputs[])
     for n in (40, 4000)
         a = Any[ones(n), ones(n)]
         visits = Ref(0)
