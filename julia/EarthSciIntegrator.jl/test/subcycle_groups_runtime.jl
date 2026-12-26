@@ -278,7 +278,8 @@ end
     in_group(2) do
         @test SG.group_cell_program(whole_values.resid) === nothing
         regime = SG.locate_eval(loc, [2.0, 9.0], p, 0.0)
-        @test regime == [[71.0, 9.0]]
+        # Only the group's own element, not what the other group left at its.
+        @test regime == [[9.0]]
         SG.with_trial_holds(whole_h.names, SG.locate_presets(loc, regime)) do
             @test SG.trial_held(() -> SG.held_values(whole_h, u, p, 0.0), whole_h) == [[2.0, 9.0], [6.0]]
         end

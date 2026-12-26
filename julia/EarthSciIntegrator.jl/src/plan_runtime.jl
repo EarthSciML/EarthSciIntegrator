@@ -1763,7 +1763,7 @@ function hold!(op::PlannedOperator, u, p, t)
     return nothing
 end
 
-"""A located regime's values and the elements the group reads, the only ones defined (`nothing` for all)."""
+"""A located regime's values at the elements the group holds, and those elements, ascending (`nothing` for all)."""
 struct LocatedPreset
     values::Vector{Float64}
     elements::Union{Nothing, Vector{Int}}
@@ -1807,19 +1807,20 @@ function trial_held(sample, h::HeldInputs)
             preset === nothing && continue
             pv, valid = preset.values, preset.elements
             n = g === nothing ? length(v[i]) : length(h.values.fdofs[i])
-            length(pv) == n || error(
+            length(pv) == (valid === nothing ? n : length(valid)) && (valid === nothing || isempty(valid) || last(valid) <= n) || error(
                 "the located regime $o has $(length(pv)) values in the switching document and $n as a held input"
             )
             e = g === nothing ? nothing : g.elements[i]
-            if valid === nothing || valid == e
-                v[i] = e === nothing ? copy(pv) : pv[e]
+            if valid == e
+                v[i] = copy(pv)
+            elseif valid === nothing
+                v[i] = pv[e]
             elseif e === nothing
-                for k in valid
-                    v[i][k] = pv[k]
-                end
+                v[i][valid] .= pv
             else
                 for (j, k) in enumerate(e)
-                    insorted(k, valid) && (v[i][j] = pv[k])
+                    at = searchsortedfirst(valid, k)
+                    at <= length(valid) && valid[at] == k && (v[i][j] = pv[at])
                 end
             end
         end
