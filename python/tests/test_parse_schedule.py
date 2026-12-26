@@ -341,6 +341,7 @@ def test_a_subcycle():
                 "locate": ["on"],
                 "switching": ["on"],
                 "reuse_jacobian": True,
+                "first_step": "1 min",
                 "error_outputs": True,
                 "uncontrolled": ["y"],
             },
@@ -360,6 +361,7 @@ def test_a_subcycle():
         locate=("on",),
         switching=("on",),
         reuse_jacobian=True,
+        first_step=60.0,
         error_outputs=True,
         uncontrolled=("y",),
     )

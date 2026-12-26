@@ -350,6 +350,8 @@ class SubcycleTolerance:
     switching: tuple[str, ...] = ()
     """The located regime of each switching function, in the switching document's order."""
     reuse_jacobian: bool = False
+    first_step: float | None = None
+    """The first pair's size in seconds; `None` estimates it."""
     error_outputs: bool = False
     uncontrolled: tuple[str, ...] = ()
 

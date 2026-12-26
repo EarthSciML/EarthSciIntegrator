@@ -2554,6 +2554,11 @@ pub fn write(
                 if let Some(reuse) = tol.get("reuse_jacobian") {
                     t["reuse_jacobian"] = reuse.clone();
                 }
+                // The first pair's size, in seconds (spec/run-config.md §4.8).
+                if let Some(f) = tol.get("first_step") {
+                    let at = ptr(&n.key_ptr("tolerance"), "first_step");
+                    t["first_step"] = json!(dur(f, at)?);
+                }
                 out.insert("tolerance".into(), t);
             }
         }

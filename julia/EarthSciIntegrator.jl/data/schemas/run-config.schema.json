@@ -407,6 +407,10 @@
               "description": "true: the child's Rosenbrock leaves, which must use W-methods (ROS2), form their Jacobian once per start point of the step-doubling trials and reuse it for every step from that point: the trial's whole substep and first half, and the retries after a rejection (D219). \"trial\": every step of a trial, its halves and a location's iterates included, uses the Jacobian of the trial's start, and each second half takes its first half's factorization (D273). spec/run-config.md §4.8, spec/methods.md §18.3.",
               "oneOf": [{"type": "boolean"}, {"const": "trial"}]
             },
+            "first_step": {
+              "description": "The size of an invocation's first pair of substeps, at most what the limits and the interval allow; without it the size is estimated (spec/run-config.md §4.8, spec/methods.md §18.3).",
+              "$ref": "#/$defs/literalDuration"
+            },
             "switching": {
               "description": "Written by the planner (spec/plan.md §6.10, §7.1, D212): the located regime of each switching function of the subcycle's switching document, in its order.",
               "type": "array",
