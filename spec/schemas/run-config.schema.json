@@ -408,7 +408,7 @@
               "oneOf": [{"type": "boolean"}, {"const": "trial"}]
             },
             "first_step": {
-              "description": "The size of an invocation's first pair of substeps, at most what the limits and the interval allow; without it the size is estimated (spec/run-config.md §4.8, spec/methods.md §18.3, D317).",
+              "description": "The size of an invocation's first pair of substeps, at most what the limits and the interval allow; without it the size is estimated (spec/run-config.md §4.8, spec/methods.md §18.3).",
               "$ref": "#/$defs/literalDuration"
             },
             "switching": {

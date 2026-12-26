@@ -185,7 +185,7 @@ pub struct GroupTolerance {
     pub reuse_jacobian: bool,
     trial_jacobian: bool,
     /// The size of an invocation's first pair (`tolerance.first_step`,
-    /// D317), in seconds; `None` estimates it (D211).
+    /// spec/methods.md §18.3), in seconds; `None` estimates it.
     pub first_step: Option<f64>,
 }
 

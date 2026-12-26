@@ -43,7 +43,7 @@ end
 
 _tt_substeps(run) = sum(sum(r.groups) for r in run.tape.records if r isa TT.SubcycleRecord)
 
-# As rust/earthsci-integrator/tests/first_step.rs tests it (D317).
+# As rust/earthsci-integrator/tests/first_step.rs tests it.
 @testset "a given first step is shrunk where it is too large" begin
     function first_step(value)
         c = _tt_config("hold")

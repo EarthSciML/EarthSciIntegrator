@@ -324,7 +324,7 @@ mutable struct GroupedSubcycleNode <: Node
     after::Int
     tol::Union{Nothing, Tuple{Float64, Vector{Float64}}}
     reuse_jacobian::Symbol           # tolerance.reuse_jacobian: :off, :start (D219) or :trial (D273)
-    first_step::Union{Nothing, Float64}  # tolerance.first_step (D317): seconds; nothing estimates it
+    first_step::Union{Nothing, Float64}  # tolerance.first_step (spec/methods.md §18.3): seconds; nothing estimates it
     hold::Vector{String}
     locate::Any                      # a GroupLocate, or nothing
     order::Int

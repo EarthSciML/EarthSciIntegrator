@@ -1,5 +1,5 @@
 //! A given size of an invocation's first pair (`tolerance.first_step`,
-//! spec/methods.md §18.3, D317), on toy_regime_switch (spec/toy-problems.md
+//! spec/methods.md §18.3), on toy_regime_switch (spec/toy-problems.md
 //! §1.18) with `limits` 1, the macro step. One cell (k = 50) cannot take
 //! the whole step: its trial is rejected and shrunk, and the result meets
 //! the tolerance as the one from the estimated size does.
