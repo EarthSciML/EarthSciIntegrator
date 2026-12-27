@@ -166,6 +166,7 @@ pub(super) fn batch<'m, T: Scalar>(
     let mut runs: Vec<Option<LaneLeaf<'_, T>>> = (0..nl).map(|_| None).collect();
     let scope =
         |l: usize| crate::planned::CellScope::enter(sets.clone(), groups[batch[l]].cells.clone());
+    let mut factors = earthsci_integrator_solvers::ros_lanes::StaticLanes::default();
     let fail = |lane: &mut Lane, e: Error| {
         first_failed.fetch_min(lane.g, Ordering::Relaxed);
         lane.res = Some(Err(e));
@@ -265,6 +266,7 @@ pub(super) fn batch<'m, T: Scalar>(
             m,
             &mut HostLanes {
                 lanes: &mut runs,
+                factors: &mut factors,
                 scope: &scope,
             },
             &attempting,

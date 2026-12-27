@@ -11,7 +11,7 @@ const PROFILE_FORMAT_VERSION = 1
 # The counters of a leaf, solve or grouped subcycle (spec/profile.md §3), in
 # the order of the Rust runtime's `profile::Counter`.
 const _PROFILE_COUNTERS = (
-    :steps, :rejected, :jacobians, :jacobian_reuses, :factorizations, :attempts, :iterations,
+    :steps, :rejected, :singular, :jacobians, :jacobian_reuses, :factorizations, :attempts, :iterations,
     :blocks_iterated, :start_evaluations, :observed_evaluations, :rounds, :round_lanes,
 )
 _counter_index(c::Symbol) = findfirst(==(c), _PROFILE_COUNTERS)::Int
@@ -299,7 +299,7 @@ function _profile_report(t::_ProfileTable)
             if kind == "leaf"
                 push!(
                     leaves, OrderedDict{String, Any}(
-                        "layout" => layout.key, "path" => path, "invocations" => s.invocations, "steps" => c(:steps), "rejected" => c(:rejected),
+                        "layout" => layout.key, "path" => path, "invocations" => s.invocations, "steps" => c(:steps), "rejected" => c(:rejected), "singular" => c(:singular),
                         "jacobians" => c(:jacobians), "jacobian_reuses" => c(:jacobian_reuses), "factorizations" => c(:factorizations),
                     )
                 )
@@ -451,7 +451,7 @@ function profile_table(io::IO = stderr, r = profile_report())
         end
         return
     end
-    section("leaves", "leaves", ("invocations", "steps", "rejected", "jacobians", "jacobian_reuses", "factorizations"))
+    section("leaves", "leaves", ("invocations", "steps", "rejected", "singular", "jacobians", "jacobian_reuses", "factorizations"))
     section(
         "solves", "solves", (
             "invocations", "attempts", "iterations", "blocks_iterated", "jacobians", "factorizations",

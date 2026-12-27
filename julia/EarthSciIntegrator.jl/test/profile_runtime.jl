@@ -266,10 +266,13 @@ end
             leaf = _row(r, "leaves", "root/chem")
             attempts = leaf["steps"] + leaf["rejected"]
             @test attempts > 0
-            @test leaf["jacobians"] == leaf["factorizations"] == attempts
+            @test leaf["factorizations"] == attempts
+            # One Jacobian a step: an attempt after a rejection keeps it.
+            @test leaf["rejected"] > 0
+            @test leaf["jacobians"] == leaf["steps"]
             docs = Dict(d["document"] => d["served"] for d in r["documents"] if d["at"] == "lanes")
             @test docs["chemistry.rhs"] > 0
-            @test docs["chemistry.jacobian"] == attempts
+            @test docs["chemistry.jacobian"] == leaf["steps"]
         end
     end
 

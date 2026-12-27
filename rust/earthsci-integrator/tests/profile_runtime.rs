@@ -524,6 +524,7 @@ fn profile_counts() {
     for k in [
         "steps",
         "rejected",
+        "singular",
         "jacobians",
         "jacobian_reuses",
         "factorizations",
@@ -531,6 +532,8 @@ fn profile_counts() {
         assert_eq!(la[k], lb[k], "{k}");
     }
     assert!(la["rejected"].as_u64().unwrap() > 0);
+    // An attempt after a rejection takes the rejected one's Jacobian.
+    assert_eq!(la["jacobians"], la["steps"]);
     assert_eq!(
         la["factorizations"].as_u64().unwrap(),
         la["steps"].as_u64().unwrap() + la["rejected"].as_u64().unwrap()
@@ -605,7 +608,9 @@ fn profile_counts() {
         let attempts = l["steps"].as_u64().unwrap() + l["rejected"].as_u64().unwrap();
         assert!(attempts > 0);
         assert_eq!(l["factorizations"], json!(attempts));
-        assert_eq!(l["jacobians"], json!(attempts));
+        // One Jacobian a step: an attempt after a rejection keeps it.
+        assert!(l["rejected"].as_u64().unwrap() > 0);
+        assert_eq!(l["jacobians"], l["steps"]);
         let lanes_served = |name| {
             r["documents"]
                 .as_array()
@@ -617,7 +622,7 @@ fn profile_counts() {
                 .unwrap()
         };
         assert!(lanes_served("chem.rhs") > 0);
-        assert_eq!(lanes_served("chem.jacobian"), attempts);
+        assert_eq!(json!(lanes_served("chem.jacobian")), l["steps"]);
     }
 
     #[cfg(feature = "xla")]

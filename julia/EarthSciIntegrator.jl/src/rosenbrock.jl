@@ -67,17 +67,27 @@ stage_solve!(F, x, ::Nothing) = lu_solve(F, x)
 stage_solve!(F::Union{BlockLU, CellBlockLU}, x, ws::BlockRosenbrockWorkspace) = lu_solve!(F, x; scratch = ws.solve_rhs)
 stage_solve!(F::StaticBlockLU, x, ::BlockRosenbrockWorkspace) = lu_solve!(F, x)
 
-# A forward workspace's Jacobian and factors of W, cleared (block_diagonal
-# storage, or cell_block storage, D179).
-function workspace_jacobian(s::BlockDiagonalStructure, workspace, pattern)
-    if pattern !== nothing
-        data = fill!(resize!(workspace.jacobian, s.ncells * length(pattern)), 0.0)
-        return StaticBlockJacobian(s.ncells, pattern, data)
-    end
-    return BlockJacobian(s.ncells, s.n, fill!(resize!(workspace.jacobian, s.ncells * s.n^2), 0.0))
+# A forward workspace's Jacobian and factors of W, cleared unless `clear` is
+# false (block_diagonal storage, or cell_block storage, D179).
+function workspace_jacobian(s::BlockDiagonalStructure, workspace, pattern, clear = true)
+    n = pattern === nothing ? s.n^2 : length(pattern)
+    data = resize!(workspace.jacobian, s.ncells * n)
+    clear && fill!(data, 0.0)
+    return pattern === nothing ? BlockJacobian(s.ncells, s.n, data) : StaticBlockJacobian(s.ncells, pattern, data)
 end
-function workspace_jacobian(s::CellBlockStructure, workspace, pattern)
-    return CellBlockJacobian{Float64}(s, fill!(resize!(workspace.jacobian, storage_length(s)), 0.0))
+function workspace_jacobian(s::CellBlockStructure, workspace, pattern, clear = true)
+    data = resize!(workspace.jacobian, storage_length(s))
+    clear && fill!(data, 0.0)
+    return CellBlockJacobian{Float64}(s, data)
+end
+
+"""
+The Jacobian of a leaf's last attempt. `held`: that attempt was rejected, so
+the next one starts at the same point and takes it (spec/methods.md §4.2).
+"""
+mutable struct KeptJacobian
+    held::Bool
+    J::Any
 end
 function workspace_factor(J::BlockJacobian, α, ctx, workspace)
     W = BlockJacobian(J.ncells, J.n, resize!(workspace.iteration_matrix, length(J.data)))
@@ -365,13 +375,15 @@ function rosenbrock_linearization(m::RosenbrockMethod, ctx::RosenbrockContext, u
     return J, ft, F
 end
 
-function _rosenbrock_linearization(m, ctx, u, p, t, h, workspace)
+function _rosenbrock_linearization(m, ctx, u, p, t, h, workspace, kept = nothing)
     T = promote_type(eltype(u), eltype(p))
     N = length(u)
-    # Operators add their entries into J. A workspace's is cleared even after
-    # a rejected or singular step.
-    fresh() = workspace === nothing ? jacobian_storage(ctx.ls, ctx.structure, T, N) : workspace_jacobian(ctx.structure, workspace, ctx.ls.pattern)
-    J = fresh()
+    # Operators add their entries into J, so it is cleared unless it is held.
+    fresh(clear = true) = workspace === nothing ? jacobian_storage(ctx.ls, ctx.structure, T, N) :
+        workspace_jacobian(ctx.structure, workspace, ctx.ls.pattern, clear)
+    held = kept !== nothing && kept.held
+    J = fresh(!held)
+    held && workspace === nothing && (J = kept.J::typeof(J))
     # D219: within a grouped trial, a Jacobian formed at the same point.
     reuse = _trial_reuse(u)
     # D273: every step of the trial uses the start's Jacobian and the
@@ -381,7 +393,9 @@ function _rosenbrock_linearization(m, ctx, u, p, t, h, workspace)
         out === nothing || return (out..., true)
     end
     cached = reuse === nothing ? nothing : _trial_jacobian(reuse, u, t)
-    if cached === nothing
+    if held
+        # Formed by the attempt just rejected.
+    elseif cached === nothing
         jac!(ctx.ops, J, u, p, t)
         _profile_leaf_count(:jacobians)
         reuse === nothing || _save_trial_jacobian!(reuse, u, t, J)
@@ -392,6 +406,7 @@ function _rosenbrock_linearization(m, ctx, u, p, t, h, workspace)
         _profile_leaf_count(:jacobian_reuses)
         Threads.atomic_add!(JAC_REUSE_STATS[2], 1)
     end
+    kept === nothing || (kept.J = J)
     ft = nothing
     if forms_ft(m, ctx)
         ft = fill!(stage_buffer(workspace, :ft, T, N), zero(T))
@@ -480,8 +495,8 @@ number of f evaluations, and whether W was singular or a stage state violated
 `domain.check_stages`. For Rosenbrock23 `k1` is a valid stored f(uₙ) (first
 same as last, evaluated at `tk1`) or `nothing`.
 """
-function rosenbrock_stages(m::RosenbrockMethod, ctx::RosenbrockContext, u, p, t, h, k1 = nothing; tk1 = t, workspace = nothing)
-    st, reused = _rosenbrock_stages(m, ctx, u, p, t, h, k1; tk1, workspace)
+function rosenbrock_stages(m::RosenbrockMethod, ctx::RosenbrockContext, u, p, t, h, k1 = nothing; tk1 = t, workspace = nothing, kept = nothing)
+    st, reused = _rosenbrock_stages(m, ctx, u, p, t, h, k1; tk1, workspace, kept)
     # D273: retake a non-finite step that used the trial matrix or its factors.
     if reused && st.u1 !== nothing && !all(isfinite, st.u1)
         Threads.atomic_add!(TRIAL_FACTOR_STATS[5], 1)
@@ -493,9 +508,9 @@ function rosenbrock_stages(m::RosenbrockMethod, ctx::RosenbrockContext, u, p, t,
     return st
 end
 
-function _rosenbrock_stages(m::RosenbrockMethod, ctx::RosenbrockContext, u, p, t, h, k1 = nothing; tk1 = t, workspace = nothing)
+function _rosenbrock_stages(m::RosenbrockMethod, ctx::RosenbrockContext, u, p, t, h, k1 = nothing; tk1 = t, workspace = nothing, kept = nothing)
     T = promote_type(eltype(u), eltype(p))
-    J, ft, F, reused = _rosenbrock_linearization(m, ctx, u, p, t, h, workspace)
+    J, ft, F, reused = _rosenbrock_linearization(m, ctx, u, p, t, h, workspace, kept)
     N = length(u)
     nf = 0
     if !issuccess_lu(F)
@@ -607,9 +622,9 @@ and the unchanged state; the caller distinguishes it by `singular`.
 """
 function rosenbrock_step(
         m::RosenbrockMethod, ctx::RosenbrockContext, u, p, t, h, k1, adaptive::Bool, tol; tk1 = t,
-        ψ = nothing, estimate::Bool = adaptive, workspace = nothing, end_value::Bool = true
+        ψ = nothing, estimate::Bool = adaptive, workspace = nothing, end_value::Bool = true, kept = nothing
     )
-    st = rosenbrock_stages(m, ctx, u, p, t, h, k1; tk1, workspace)
+    st = rosenbrock_stages(m, ctx, u, p, t, h, k1; tk1, workspace, kept)
     if st.singular
         return StepResult(u, 2.0, nothing, st.nf, true, false)
     end

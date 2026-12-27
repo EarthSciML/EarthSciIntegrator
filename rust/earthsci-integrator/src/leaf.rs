@@ -2215,6 +2215,10 @@ impl<T: Scalar> LeafSpec<T> {
         } else {
             NewtonMode::Fixed
         };
+        // Whether `w` holds J(u, t) of the step to attempt: the attempt before
+        // it was rejected. Not with switching surfaces, whose crossings are
+        // located by further steps, nor with a trial's own reuse.
+        let jac_kept = Cell::new(false);
         // One step of size h from (u, t) into `w`: E when wanted, the time of
         // its first stage, and whether W was singular.
         let trial_reuse = call.replay.is_none()
@@ -2273,6 +2277,9 @@ impl<T: Scalar> LeafSpec<T> {
                         let match_point = use_cache && !trial;
                         let mut reused = false;
                         let mut jac = |o: &mut MatrixStorage<T>, uu: &[T], tt: f64| {
+                            if jac_kept.get() {
+                                return;
+                            }
                             if match_point {
                                 let mut cached = None;
                                 b.model(uu, &[], |state, _| {
@@ -2780,6 +2787,7 @@ impl<T: Scalar> LeafSpec<T> {
                 };
                 if let Some(hn) = reject_to {
                     out.rejected += 1;
+                    jac_kept.set(sw.is_none() && !trial_reuse && self.keeps_jacobian());
                     hctrl = hn;
                     prev_accepted = false;
                     continue;
@@ -2839,6 +2847,7 @@ impl<T: Scalar> LeafSpec<T> {
             )?;
             held.borrow_mut().commit();
             after_step(&mut cache, &mut mon, u, (t, tnew, h))?;
+            jac_kept.set(false);
             prev_accepted = true;
             t = tnew;
         }
@@ -2966,6 +2975,7 @@ impl<T: Scalar> LeafSpec<T> {
             // E = 2 can pass accept_safety); the new size is the
             // controller's rejection size for E = 2, with no change
             // to KPP's rejection flags.
+            crate::profile::count(&self.id, crate::profile::Counter::Singular, 1);
             let ev = ctrl.evaluate(cs, e);
             Decided::Reject(ctrl.rejection_size(cs, &ev, h))
         } else if newton_fail {
