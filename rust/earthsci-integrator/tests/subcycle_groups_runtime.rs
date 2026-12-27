@@ -1984,6 +1984,20 @@ fn static_block_lu_agrees_with_dense_and_batches() {
         "the recorded order is not the leaf order"
     );
     assert!(pattern.len() < 36, "the block is sparse: {}", pattern.len());
+    // The order is the one the plan's own fill belongs to: eliminating in it
+    // fills the plan's `lu_pattern` and nothing else.
+    let plan = scratch(&["static_whole", "static"]).join("plan.json");
+    let plan: Value = serde_json::from_slice(&std::fs::read(plan).unwrap()).unwrap();
+    let block = &plan["operators"]["chem"]["structure"]["block"];
+    let mut place = [0; 6];
+    for (p, &v) in pattern.order().iter().enumerate() {
+        place[v] = p + 1;
+    }
+    let mut fill: Vec<_> = (pattern.entries())
+        .map(|(i, j)| json!([place[i], place[j]]))
+        .collect();
+    fill.sort_by_key(|p| (p[0].as_u64(), p[1].as_u64()));
+    assert_eq!(json!(fill), block["lu_pattern"]);
     let (dense, _) = whole(json!({"dense_lu": {}}), "dense");
     let (block, _) = whole(json!({"block_lu": {"pivot": false}}), "block");
     for (what, reference) in [("dense_lu", &dense), ("block_lu", &block)] {

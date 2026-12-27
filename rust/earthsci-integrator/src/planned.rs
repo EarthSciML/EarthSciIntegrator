@@ -10415,19 +10415,16 @@ fn build_operator(
         }
         _ => Structure::Dense,
     };
-    // The block's elimination order (D246): `ordering` holds 1-based
-    // positions in `vars`.
+    // The block's elimination order (D246) is that of `vars`; `ordering` says
+    // where each stands among the variables sorted by name (spec/plan.md §5.4).
     let block_order = if blockable {
-        let vars = st["block"]["vars"].as_array().cloned().unwrap_or_default();
-        st["block"]["ordering"]
+        st["block"]["vars"]
             .as_array()
             .into_iter()
             .flatten()
-            .map(|k| {
-                k.as_u64()
-                    .and_then(|k| vars.get((k as usize).checked_sub(1)?))
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| bad(format!("structure.block.ordering entry {k}")))
+            .map(|v| {
+                v.as_str()
+                    .ok_or_else(|| bad(format!("structure.block.vars entry {v}")))
             })
             .filter_map(|name| name.map(|v| dofs.dofs_of(v)).transpose())
             .collect::<Result<Vec<_>, _>>()?
