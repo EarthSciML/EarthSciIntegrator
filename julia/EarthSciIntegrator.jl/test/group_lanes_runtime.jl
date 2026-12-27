@@ -92,6 +92,20 @@ function GL.frozen_values(l::_GLLimit, u, p, t)
     return [[0.1]]
 end
 
+"""The error of group `group`, which its step limit throws at its call `at`."""
+struct _GLGroupError <: Exception
+    group::Int
+end
+struct _GLGroupLimit
+    group::Int
+    at::Int
+    calls::Base.RefValue{Int}
+end
+function GL.frozen_values(l::_GLGroupLimit, u, p, t)
+    (l.calls[] += 1) == l.at && throw(_GLGroupError(l.group))
+    return [[0.1]]
+end
+
 """A program of one state per cell, `du = 2 u`, that refuses a call with one of the cells `bad`, or, with `together`, any call at several cells."""
 struct _GLProgram
     bad::Vector{Int}
@@ -150,6 +164,33 @@ end
             @test any(e -> occursin("_gl_raise", sprint(showerror, e.exception)), stack)
         finally
             node.probs[2].limits[entry] = kept
+        end
+    end
+
+    @testset "the error is the first group's, also where a later group fails before it" begin
+        kept = [p.limits[entry] for p in node.probs]
+        try
+            for on in (false, true)
+                calls = [Ref(0), Ref(0)]
+                node.probs[1].limits[entry] = _GLGroupLimit(1, 2, calls[1])
+                node.probs[2].limits[entry] = _GLGroupLimit(2, 1, calls[2])
+                ctx = GL.ExecCtx(1, 1.0, Dict{String, Int}(), GL.ForwardMode(GL.Tape(), Dict{String, GL.ControllerState}()))
+                err, _ = _gl_calls(; on) do
+                    try
+                        GL.advance!(run, ctx, node, copy(run.u0), 0.0, 1.0)
+                        nothing
+                    catch e
+                        e
+                    end
+                end
+                @test err == _GLGroupError(1)
+                # As lanes the second group has failed by then; alone it never starts.
+                @test [c[] for c in calls] == [2, on ? 1 : 0]
+            end
+        finally
+            for (p, l) in zip(node.probs, kept)
+                p.limits[entry] = l
+            end
         end
     end
 
