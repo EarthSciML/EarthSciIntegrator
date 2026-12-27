@@ -604,6 +604,81 @@ fn a_host_fed_by_data_has_the_bits_of_the_written_form() {
     assert_eq!(run(true).0, want);
 }
 
+/// A host whose `ic` equation reads a parameter fed by data that nothing else
+/// reads: its inputs document declares that parameter, so the plan loads, and
+/// the run equals the written form's.
+#[cfg(feature = "esio")]
+#[test]
+fn a_host_that_starts_from_data_has_the_bits_of_the_written_form() {
+    use earthsci_integrator::lifted::load_lifted_plan;
+    use earthsci_integrator::planned::load_plan_with;
+    let scale = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/conformance/toys/data/data_decay/scale.nc")
+        .canonicalize()
+        .unwrap();
+    let (nx, ny, nlev) = (3, 2, 3);
+    let mut doc = host(nx, ny);
+    doc["domain"] = json!({"temporal": {"reference_time": "2016-01-01T00:00:00Z"}});
+    doc["data_sources"] = json!({"Scale": {
+        "kind": "static",
+        "source": {"url_template": scale.to_str().unwrap()},
+        "metadata": {"esio_format": "netcdf"}
+    }});
+    let wind = &mut doc["models"]["Wind"];
+    wind["variables"]["S"] = json!({
+        "type": "parameter", "shape": ["x"], "default": 9.0,
+        "update": {"kind": "data", "source": "Scale", "from": {"file_variable": "S"}}
+    });
+    let equations = wind["equations"].as_array_mut().unwrap();
+    let start = equations
+        .iter_mut()
+        .find(|e| e["lhs"] == json!({"op": "ic", "args": ["Q"]}))
+        .unwrap();
+    start["rhs"] = over(&["x", "y", "lev"], &["S"], op("index", json!(["S", "i"])));
+    let run = |recorded: bool| -> States {
+        let rc = run_config(By::Coupling, recorded);
+        let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("lifted-host/start-data-{recorded}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, v) in [
+            ("column.esm", &column()),
+            ("host.esm", &doc),
+            ("run.json", &rc),
+        ] {
+            std::fs::write(dir.join(name), v.to_string()).unwrap();
+        }
+        plan(&dir.join("run.json"), &Options::default(), &AstDiffBands)
+            .and_then(|p| p.write(&dir.join("plan")))
+            .unwrap_or_else(|e| panic!("{e}"));
+        let options = DataOptions {
+            model: Some(dir.join("host.esm")),
+            cache_dir: Some(dir.join("cache")),
+            ..Default::default()
+        };
+        if recorded {
+            let loaded = load_lifted_plan::<f64>(&dir.join("plan"), &options).unwrap();
+            let spec = LiftedSpec::new(loaded, Some(&SAVE)).unwrap();
+            let run = spec.forward().unwrap();
+            serde_json::from_value(spec.run_json(&run)["states"].clone()).unwrap()
+        } else {
+            let loaded = load_plan_with::<f64>(&dir.join("plan"), &options).unwrap();
+            let dofs = loaded.state_dofs.clone();
+            let spec = RunSpec::with_problem(
+                loaded.problem,
+                &loaded.run_config,
+                loaded.tspan,
+                Some(&SAVE),
+            )
+            .unwrap();
+            let run = spec.forward(&spec.problem.u0, &spec.problem.p).unwrap();
+            let states = earthsci_integrator::serve::states_json(&dofs, &run.outputs);
+            serde_json::from_value(states["states"].clone()).unwrap()
+        }
+    };
+    assert_eq!(run(true), run(false));
+}
+
 /// [`host`] with a transport written for `_var` that is composed onto the
 /// column: it moves every state of the column along `x`, through a flux of its
 /// own, and mixes nothing else. The wind's `Q` relaxes to the column's `b`.
