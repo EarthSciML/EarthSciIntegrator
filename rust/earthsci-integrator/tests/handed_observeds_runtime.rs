@@ -246,6 +246,51 @@ fn adaptive(op: &str) -> Value {
 }
 
 #[test]
+fn frozen_hold_mode_is_not_an_adaptive_operator() {
+    let schedule = json!({"sequence": [
+        {"leaf": "tendency", "dt": "step"},
+        {"leaf": "flow", "frozen": [{"every": "radiation", "period": 600, "hold": "tendency"}]}
+    ]});
+    assert_eq!(
+        earthsci_integrator_planner::handed::adaptive_operators(&schedule),
+        ["flow".to_string(), "radiation".to_string()].into()
+    );
+}
+
+#[test]
+fn adaptive_comparison_sets_the_shared_surface_zero_side() {
+    let mut rc = run_config("unhanded");
+    rc["schedule"]["sequence"][2] = adaptive("dz");
+    let dir = planned_with("shared_surface", &rc, |m| {
+        // At the initial z, fixed dy takes the negative side, adaptive dz
+        // takes the positive side and advances z at unit speed (§16.1).
+        for (component, op, z) in [("Y", ">", "Z.z"), ("Z", ">=", "z")] {
+            m["models"][component]["equations"][0]["rhs"] = json!({
+                "op": "ifelse", "args": [{"op": op, "args": [z, 0.2]}, 1.0, 0.0]
+            });
+        }
+    });
+    let lp = load_plan::<f64>(&dir).unwrap();
+    let z = lp.state_dofs["Z.z"][0];
+    let sides = |name: &str| {
+        lp.problem
+            .operators
+            .iter()
+            .find(|op| op.name() == name)
+            .unwrap()
+            .switch_zero_sides()
+    };
+    assert!(sides("dy").is_empty());
+    assert_eq!(sides("dz"), [(0, 1)]);
+    let spec = RunSpec::with_problem(lp.problem, &lp.run_config, lp.tspan, None).unwrap();
+    let run = spec.forward(&spec.u0(), &spec.problem.p).unwrap();
+    assert!(run.outputs.len() > 1);
+    for (t, u) in run.outputs {
+        assert!((u[z] - (0.2 + t)).abs() < 1e-12);
+    }
+}
+
+#[test]
 fn a_switched_operator_of_a_fixed_step_leaf_reads_handed_values() {
     // The leaf has a `dt`, so it locates no surface and evaluates the
     // `ifelse` as written.

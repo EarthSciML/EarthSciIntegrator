@@ -65,14 +65,6 @@ pub fn may_switch(bytes: &[u8]) -> bool {
 /// leaf locates switching surfaces (spec/methods.md §16.3), so only their
 /// right-hand sides have to stay as written.
 pub fn adaptive_operators(schedule: &Value) -> BTreeSet<String> {
-    fn strings(v: &Value, out: &mut BTreeSet<String>) {
-        match v {
-            Value::String(s) => drop(out.insert(s.clone())),
-            Value::Array(a) => a.iter().for_each(|x| strings(x, out)),
-            Value::Object(m) => m.values().for_each(|x| strings(x, out)),
-            _ => {}
-        }
-    }
     fn walk(v: &Value, out: &mut BTreeSet<String>) {
         match v {
             Value::Array(a) => a.iter().for_each(|x| walk(x, out)),
@@ -381,11 +373,12 @@ struct Position {
     writes: BTreeSet<String>,
 }
 
-/// Every string of `node`'s subtree (keys excepted).
-fn strings(node: &Value, out: &mut BTreeSet<String>) {
+/// Schedule strings except keys and metadata of frozen `every` entries.
+fn strings(node: &Value, out: &mut impl Extend<String>) {
     match node {
-        Value::String(s) => {
-            out.insert(s.clone());
+        Value::String(s) => out.extend([s.clone()]),
+        Value::Object(m) if m.get("every").is_some_and(Value::is_string) => {
+            strings(&m["every"], out)
         }
         Value::Array(a) => a.iter().for_each(|v| strings(v, out)),
         Value::Object(m) => m.values().for_each(|v| strings(v, out)),
@@ -492,14 +485,6 @@ type Occurrence = Option<(String, usize)>;
 /// sequence after `after`).
 fn occurrences(schedule: &Value, step: &Value) -> BTreeMap<String, Vec<Occurrence>> {
     const CHILDREN: [&str; 4] = ["sequence", "strang", "subcycle", "every"];
-    fn strings(v: &Value, out: &mut Vec<String>) {
-        match v {
-            Value::String(s) => out.push(s.clone()),
-            Value::Array(a) => a.iter().for_each(|x| strings(x, out)),
-            Value::Object(m) => m.values().for_each(|x| strings(x, out)),
-            _ => {}
-        }
-    }
     fn walk(node: &Value, at: Occurrence, out: &mut BTreeMap<String, Vec<Occurrence>>) {
         let Some(m) = node.as_object() else { return };
         let mut docs = Vec::new();
@@ -512,7 +497,7 @@ fn occurrences(schedule: &Value, step: &Value) -> BTreeMap<String, Vec<Occurrenc
                 .or_default()
                 .push(None);
         }
-        let mut names = Vec::new();
+        let mut names = Vec::<String>::new();
         for (k, v) in m {
             if !CHILDREN.contains(&k.as_str()) && !matches!(k.as_str(), "limits" | "id" | "map") {
                 strings(v, &mut names);

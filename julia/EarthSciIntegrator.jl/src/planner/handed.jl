@@ -90,14 +90,10 @@ spec/methods.md §16.1).
 """
 function adaptive_operators(schedule)
     out = Set{String}()
-    names!(x) =
-        x isa AbstractString ? (push!(out, String(x)); nothing) :
-        x isa AbstractDict ? foreach(names!, values(x)) :
-        x isa AbstractVector ? foreach(names!, x) : nothing
     function walk(x)
         if x isa AbstractDict
             if (haskey(x, "leaf") || haskey(x, "coupled")) && !haskey(x, "dt")
-                foreach(k -> names!(get(x, k, nothing)), ("leaf", "coupled", "frozen", "imex"))
+                foreach(k -> _handed_strings!(out, get(x, k, nothing)), ("leaf", "coupled", "frozen", "imex"))
             end
             foreach(walk, values(x))
         elseif x isa AbstractVector
@@ -234,12 +230,14 @@ function _handed_frontier(p::_HandedParsed, ids::Set{String})
     return out
 end
 
-function _handed_strings!(out::Set{String}, x)
+function _handed_strings!(out, x)
     if x isa AbstractString
         push!(out, String(x))
     elseif x isa AbstractVector
         foreach(v -> _handed_strings!(out, v), x)
     elseif x isa AbstractDict
+        # A frozen every entry names only its operator.
+        get(x, "every", nothing) isa AbstractString && return _handed_strings!(out, x["every"])
         foreach(v -> _handed_strings!(out, v), values(x))
     end
     return out
@@ -308,9 +306,6 @@ after `after`).
 """
 function _handed_occurrences(schedule, step)
     out = Dict{String, Vector{Any}}()
-    strs!(acc, v) = v isa AbstractString ? push!(acc, String(v)) :
-        v isa AbstractVector ? foreach(x -> strs!(acc, x), v) :
-        v isa AbstractDict ? foreach(x -> strs!(acc, x), values(v)) : nothing
     function walk(node, at)
         node isa AbstractDict || return
         docs = String[]
@@ -323,7 +318,7 @@ function _handed_occurrences(schedule, step)
         names = String[]
         for (k, v) in node
             k in ("sequence", "strang", "subcycle", "every", "limits", "id", "map") && continue
-            strs!(names, v)
+            _handed_strings!(names, v)
         end
         append!(docs, ["derived/$n.rhs.esm" for n in names])
         for d in docs
