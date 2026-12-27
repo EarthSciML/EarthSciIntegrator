@@ -194,6 +194,15 @@ function plan(config_path::AbstractString; tspan = nothing, validate::Union{Noth
         for (_, pass!) in PLANNER_PASSES
             pass!(backend, ctx, derived[1], schedule, step)
         end
+        # §6.16: the initial-state document. The passes do not rewrite it: a
+        # runtime builds it once, before the first step.
+        doc = initial_state_document(m)
+        if doc !== nothing
+            d = DerivedDocument(doc)
+            backend.observed_docs[INITIAL_STATE_DOCUMENT] = d
+            derived[1][INITIAL_STATE_DOCUMENT] =
+                Dict{String, Any}("kind" => "initial_state", "sha256" => bytes2hex(sha256(Vector{UInt8}(d.bytes))))
+        end
     end
     return PlanDraft(ctx, stiff, schedule, step, output, restart, partition, precision, derived, gradient_output)
 end

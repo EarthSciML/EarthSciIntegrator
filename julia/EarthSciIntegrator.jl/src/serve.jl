@@ -72,6 +72,8 @@ function PlanServer(
         n = first(names)
         "derived/$n.$(get(plan["operators"][n], "kind", "rhs") == "algebraic" ? "residual" : "rhs").esm"
     end
+    # §8.4.5: the initial-state document, of a plan that has one.
+    haskey(plan["derived"], INITIAL_STATE_DOCUMENT) && (rel = INITIAL_STATE_DOCUMENT)
     path = joinpath(dir, rel)
     file = EarthSciAST.load_path(path)
     flat = EarthSciAST.flatten(file)

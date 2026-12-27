@@ -5,6 +5,12 @@
       "$.validation[1].passed"
     ]
   },
+  "guard-not-an-operation.json": {
+    "keyword": "type",
+    "at": [
+      "$.operators.pressure.structure.bands[0].where"
+    ]
+  },
   "implementation-specific-field.json": {
     "keyword": "additionalProperties",
     "at": [
