@@ -258,7 +258,9 @@ class _Reader:
 
     def tolerance(self, raw: Json, path: str) -> SubcycleTolerance:
         given: dict[str, Any] = {
-            key: tuple(value) if isinstance(value, list) else value for key, value in raw.items()
+            key: tuple(value) if isinstance(value, list) else value
+            for key, value in raw.items()
+            if key != "abstol_dims"  # Where a named abstol repeats; `abstol` still names it.
         }
         if "first_step" in raw:
             given["first_step"] = self.seconds(raw, "first_step", path)
