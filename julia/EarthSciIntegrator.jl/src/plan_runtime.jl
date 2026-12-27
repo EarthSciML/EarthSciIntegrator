@@ -1019,6 +1019,9 @@ function _acquire(d::PlanDocument, pool = d.pool)::DocWorkspace
 end
 _release(d::PlanDocument, w::DocWorkspace, pool = d.pool) = lock(() -> push!(pool, w), d.lock)
 
+"""Whether a call at state `u`, parameters `p` and time `t` carries dual numbers in any of them."""
+takes_duals(u, p, t) = !(eltype(u) <: Float64 && eltype(p) <: Float64) || t isa ForwardDiff.Dual
+
 function _check_f64(u, p)
     (eltype(u) <: Float64 && eltype(p) <: Float64) || throw(
         UnsupportedError(
@@ -1040,7 +1043,7 @@ state slots are zero. Use the model parameters `p` and the forcing set
 the program's output in its own slot order and return what `f` returns.
 """
 function evaluate(f, d::PlanDocument, u, p, t, fs = nothing, shifts = (); at_cells = true, cell_program = nothing, model_to_layout = nothing, remap = nothing)
-    if !(eltype(u) <: Float64 && eltype(p) <: Float64)
+    if takes_duals(u, p, t)
         # Dual numbers (forward sensitivities, M4): the problem's own `f!`.
         d.held === nothing || throw(
             UnsupportedError("$(basename(d.path)): dual numbers through held inputs are not implemented")
@@ -1065,7 +1068,7 @@ function evaluate(f, d::PlanDocument, u, p, t, fs = nothing, shifts = (); at_cel
         end
         # Directions in forcing records (spec/adjoint.md §7.1, D286): the
         # data-fed buffers they move enter as a gridded field's do.
-        fs === nothing || forcing_tangent_fields!(fields, fs, t, promote_type(eltype(u), eltype(p)))
+        fs === nothing || forcing_tangent_fields!(fields, fs, t, promote_type(eltype(u), eltype(p), typeof(t)))
         remap === nothing && return evaluate_generic(f, d, u, p, t, fs, shifts; fields)
         return evaluate_generic(du -> f(du[remap]), d, u, p, t, fs, shifts; fields)
     end
@@ -1084,7 +1087,7 @@ function evaluate(f, d::PlanDocument, u, p, t, fs = nothing, shifts = (); at_cel
         U, P = w.U, w.P
         # An evaluation at cells leaves the output of no whole-domain one.
         gc === nothing || (w.valid = false)
-        cell_slots = nothing
+        batches = nothing
         if gc === nothing
             fill!(U, 0.0)
             layout = model_to_layout === nothing ? eachindex(d.perm) : model_to_layout
@@ -1094,8 +1097,10 @@ function evaluate(f, d::PlanDocument, u, p, t, fs = nothing, shifts = (); at_cel
         else
             # Only the slots the cell program reads at the group's cell, as
             # the whole fill would set them (D196).
-            cell_slots = group_cell_slots(gc, d, model_to_layout)::Vector{Tuple{Int, Int}}
-            _fill_cell_slots!(U, u, cell_slots)
+            batches = _cell_slot_batches(gc, d, model_to_layout)
+            for cell_slots in batches
+                _fill_cell_slots!(U, u, cell_slots)
+            end
         end
         @inbounds for j in eachindex(d.pidx)
             P[j] = p[d.pidx[j]]
@@ -1110,16 +1115,20 @@ function evaluate(f, d::PlanDocument, u, p, t, fs = nothing, shifts = (); at_cel
             sample = vals === h.initial ? nothing : group_held(h)
             sample !== nothing && unread &&
                 error("$(basename(d.path)): evaluated in a group, though its leaf's method was taken not to evaluate it (spec/methods.md §18.5)")
-            sample !== nothing && cell_slots === nothing &&
+            sample !== nothing && batches === nothing &&
                 error("$(basename(d.path)): evaluated over the whole domain with held inputs sampled at a group's cells (spec/methods.md §18.5)")
             if sample !== nothing
-                _fill_group_held!(U, group_held_reads(sample, slots, cell_slots), vals)
-            elseif cell_slots === nothing
+                for cell_slots in batches
+                    _fill_group_held!(U, group_held_reads(sample, slots, cell_slots), vals)
+                end
+            elseif batches === nothing
                 for (sl, v) in zip(slots, vals)
                     isempty(sl) || (U[sl] .= v)
                 end
             else
-                _fill_cell_held!(U, cell_slots, slots, vals)
+                for cell_slots in batches
+                    _fill_cell_held!(U, cell_slots, slots, vals)
+                end
             end
         end
         # §6.14: a reader's handed states from the open spans' values.
@@ -1130,12 +1139,14 @@ function evaluate(f, d::PlanDocument, u, p, t, fs = nothing, shifts = (); at_cel
                 fill_handed!(U, d, cell_read_blocks(d, gc.sets), gc.cells, axes(gc.cells, 2))
             end
         end
-        if cell_slots === nothing
+        if batches === nothing
             for (slot, at, n) in shifts, c in 0:(n - 1)
                 U[slot + c] = get(p, at + c, 0.0)
             end
         else
-            _fill_cell_shifts!(U, cell_slots, p, shifts)
+            for cell_slots in batches
+                _fill_cell_shifts!(U, cell_slots, p, shifts)
+            end
         end
         set = with_array_inputs(d.array_inputs, fs === nothing ? w.fs : fs, p)
         if gc === nothing
@@ -1347,7 +1358,7 @@ function evaluate_generic(f, d::PlanDocument, u, p, t, fs = nothing, shifts = ()
 end
 
 function _evaluate_generic(f, d::PlanDocument, u, p, t, fun!, fpnames, fpidx, shifts = ())
-    T = promote_type(eltype(u), eltype(p), Float64)
+    T = promote_type(eltype(u), eltype(p), typeof(t), Float64)
     U = zeros(T, d.nslots)
     @inbounds for i in eachindex(d.perm)
         U[d.perm[i]] = u[i]
@@ -1406,7 +1417,7 @@ end
 # `_evaluate_generic` in a build whose fields are states: each field's
 # elements of `p` (and their tangents) set its states.
 function _evaluate_fields_as_states(f, d::PlanDocument, u, p, t, fun!, fpnames, fpidx, shifts, L::FieldStateLayout, fields)
-    T = promote_type(eltype(u), eltype(p), Float64)
+    T = promote_type(eltype(u), eltype(p), typeof(t), Float64)
     U = zeros(T, L.n)
     @inbounds for i in eachindex(d.perm)
         U[L.slot[d.perm[i]]] = u[i]
@@ -1755,7 +1766,7 @@ function hold!(op::PlannedOperator, u, p, t)
     return nothing
 end
 
-"""A located regime's values and the elements the group reads, the only ones defined (`nothing` for all)."""
+"""A located regime's values at the elements the group holds, and those elements, ascending (`nothing` for all)."""
 struct LocatedPreset
     values::Vector{Float64}
     elements::Union{Nothing, Vector{Int}}
@@ -1799,19 +1810,20 @@ function trial_held(sample, h::HeldInputs)
             preset === nothing && continue
             pv, valid = preset.values, preset.elements
             n = g === nothing ? length(v[i]) : length(h.values.fdofs[i])
-            length(pv) == n || error(
+            length(pv) == (valid === nothing ? n : length(valid)) && (valid === nothing || isempty(valid) || last(valid) <= n) || error(
                 "the located regime $o has $(length(pv)) values in the switching document and $n as a held input"
             )
             e = g === nothing ? nothing : g.elements[i]
-            if valid === nothing || valid == e
-                v[i] = e === nothing ? copy(pv) : pv[e]
+            if valid == e
+                v[i] = copy(pv)
+            elseif valid === nothing
+                v[i] = pv[e]
             elseif e === nothing
-                for k in valid
-                    v[i][k] = pv[k]
-                end
+                v[i][valid] .= pv
             else
                 for (j, k) in enumerate(e)
-                    insorted(k, valid) && (v[i][j] = pv[k])
+                    at = searchsortedfirst(valid, k)
+                    at <= length(valid) && valid[at] == k && (v[i][j] = pv[at])
                 end
             end
         end
@@ -2149,11 +2161,11 @@ without gathering or caching the full band. With `only`, a leaf's points
 finds them only with the same list.
 """
 function with_band_values(f, op::PlannedOperator, u, p, t, on_miss = nothing; only = nothing)
-    if !(eltype(u) <: Float64 && eltype(p) <: Float64)
+    if takes_duals(u, p, t)
         # Dual numbers (forward sensitivities): not cached.
         on_miss === nothing || return evaluate_kind(on_miss, op, :jac, u, p, t)
         vals = evaluate_kind(op, :jac, u, p, t) do du
-            [du[s] for (s, _, _) in op.points]
+            _band_gather!(Vector{eltype(du)}(), du, op.points, only)
         end
         return f(vals)
     end
@@ -2224,14 +2236,14 @@ _band_params_same(c::BandCache, sc, p) =
 # barrier: `points` is a union field and the document's output abstractly
 # typed, and an iteration over either boxes every point.
 _band_gather!(vals, du, pts, only) = _band_gather!(vals, du, point_vector(pts), only)
-function _band_gather!(vals::Vector{Float64}, du::AbstractVector{Float64}, pts::Vector{NTuple{3, Int}}, only::Vector{NTuple{3, Int}})
+function _band_gather!(vals::Vector, du::AbstractVector, pts::Vector{NTuple{3, Int}}, only::Vector{NTuple{3, Int}})
     resize!(vals, length(pts))
     for (k, _, _) in only
         vals[k] = du[pts[k][1]]
     end
     return vals
 end
-function _band_gather!(vals::Vector{Float64}, du::AbstractVector{Float64}, pts::Vector{NTuple{3, Int}}, ::Nothing)
+function _band_gather!(vals::Vector, du::AbstractVector, pts::Vector{NTuple{3, Int}}, ::Nothing)
     resize!(vals, length(pts))
     @inbounds for (k, (s, _, _)) in enumerate(pts)
         vals[k] = du[s]
@@ -2351,7 +2363,9 @@ function with_full_state(f, o::LeafOperator, x)
         # Dual numbers (forward sensitivities). A method that works on primal
         # values (Newton, W) passes a primal `x` during a replay with dual
         # numbers; the constants are then taken at their primal values too.
-        bg = eltype(o.background) <: ForwardDiff.Dual && !(eltype(x) <: ForwardDiff.Dual) ?
+        # For a crossing rate only the step size moves, even with dual x.
+        bg = eltype(o.background) <: ForwardDiff.Dual &&
+            (!(eltype(x) <: ForwardDiff.Dual) || get(task_local_storage(), :esi_crossing_rate, false)) ?
             map(primal, o.background) : o.background
         full = similar(bg, promote_type(eltype(bg), eltype(x)))
         return f(place!(copyto!(full, bg), o.leaf.dofs, x))
@@ -3661,11 +3675,12 @@ function build_plan_problem(
         vj = haskey(entry, "vjp") ? Any[param_product(n, "vjp", entry, L, pnames, doc)] : Any[]
         fv = haskey(entry, "frozen_vjp") ?
             Any[param_product(n, "frozen_vjp", entry, canonical_layout(doc(n, "frozen_residual"); skip = invariant_names(n)), pnames, doc)] : Any[]
-        blocks, axes = solve_blocks(n, entry, L, resjson, info)
-        independent = n in block_steps && blocks !== nothing && length(blocks) > 1 && residual_is_cell_local(ops[n], axes)
+        blocks, axes, block_at = solve_blocks(n, entry, L, resjson, info)
+        rhs_cells = n in block_steps && blocks !== nothing && length(blocks) > 1 ? residual_cell_program(ops[n], axes) : nothing
+        independent = rhs_cells !== nothing
         info = AlgebraicInfo(
             info.dofs, info.names, info.lower, info.upper, fz, blocks, resjson, ext, vj, fv,
-            nothing, nothing, independent, isempty(store) ? nothing : store
+            nothing, nothing, independent, isempty(store) ? nothing : store, block_cells(ops[n], axes, block_at, rhs_cells)
         )
         algebraic[n] = info
     end
@@ -3813,7 +3828,7 @@ that identify their cells, or an empty axis list when these are unknown.
 """
 function solve_blocks(name, entry, L::DofLayout, docjson, info)
     st = entry["structure"]
-    haskey(st, "block") || return nothing, String[]
+    haskey(st, "block") || return nothing, String[], Vector{Int}[]
     blk = st["block"]
     cellaxes, elems = if haskey(blk, "elements")
         String.(blk["cell_axes"]), Tuple{String, Vector{Int}}[(String(e[1]), Int.(e[2])) for e in blk["elements"]]
@@ -3846,25 +3861,44 @@ function solve_blocks(name, entry, L::DofLayout, docjson, info)
         end
     end
     k == length(info.dofs) || bad("the unknowns are not those of the plan entry")
-    out = Vector{Int}[groups[key] for key in sort!(collect(keys(groups)); by = reverse)]
+    order = sort!(collect(keys(groups)); by = reverse)
+    out = Vector{Int}[groups[key] for key in order]
     any(g -> any(==(0), g), out) && bad("a cell lacks an element of its block")
     # With block_diagonal the cell axes are the unknowns' common shape.
     axes = cellaxes === nothing ?
         (isempty(shapes) || !allequal(shapes) ? String[] : first(shapes)) : cellaxes
-    return out, axes
+    return out, axes, order
 end
 
-function residual_is_cell_local(op::PlannedOperator, axes)
-    isempty(axes) && return false
-    isdefined(EarthSciAST, :cell_program) || return false
-    (op.sw === nothing && op.held === nothing && op.rhs.held === nothing) || return false
+"""The cell program of `prog` over `axes`, one cell a batch, or `nothing` when it has none."""
+function axes_cell_program(prog, axes)
+    (isempty(axes) || !isdefined(EarthSciAST, :cell_program)) && return nothing
     try
-        EarthSciAST.cell_program(op.rhs.prog, axes; chunk = 1)
-        return true
+        return EarthSciAST.cell_program(prog, axes; chunk = 1)
     catch err
         err isa EarthSciAST.EarthSciASTError || rethrow()
-        return false
+        return nothing
     end
+end
+
+"""The residual document's cell program over a solve's block axes, or `nothing` when a block's residual can depend on more than its cell."""
+function residual_cell_program(op::PlannedOperator, axes)
+    (op.sw === nothing && op.held === nothing && op.rhs.held === nothing) || return nothing
+    return axes_cell_program(op.rhs.prog, axes)
+end
+
+"""
+The [`BlockCells`](@ref) of a solve whose blocks lie at the cells `at` of
+`axes` and whose residual has the cell program `rhs` over them; `nothing`
+without one, or when the Jacobian document has none.
+"""
+function block_cells(op, axes, at, rhs)
+    (rhs === nothing || op.jac === nothing || op.jac.held !== nothing) && return nothing
+    any(d -> repeats_cell_set(EarthSciAST.tile_layout(d.prog), axes), (op.rhs, op.jac)) && return nothing
+    jac = axes_cell_program(op.jac.prog, axes)
+    jac === nothing && return nothing
+    shared(cp) = SharedCellProgram(cp, Any[], ReentrantLock())
+    return BlockCells(axes, Int32[c[r] for r in eachindex(axes), c in at], shared(rhs), shared(jac))
 end
 
 """

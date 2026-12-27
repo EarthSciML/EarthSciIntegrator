@@ -784,7 +784,7 @@ end
 
 """The leaf's switching functions at `(u, t)`, in the order of its surfaces."""
 function switching_values(s::SwitchState, u, p, t)
-    buf = fill(NaN, last(s.ks))
+    buf = fill(convert(promote_type(eltype(u), eltype(p), typeof(t), Float64), NaN), last(s.ks))
     switching!(s.ops, buf, u, p, t)
     return buf[s.ks]
 end

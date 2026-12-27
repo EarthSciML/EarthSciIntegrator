@@ -94,6 +94,51 @@ mutable struct Run
 end
 
 """
+    match_wrt(prob, bound, w) -> (kind, matched)
+
+What the entry `w` of `adjoint.wrt` matches (spec/run-config.md §7.2): `:u0`;
+`:params` or `:fields` with the indices of the parameters or field elements;
+or `:forcing` with the names of the data-fed parameters. `bound` lists the
+parameters `bind_dt` binds. An entry that matches nothing is refused.
+"""
+function match_wrt(prob, bound, w)
+    if w == "u0"
+        return :u0, Int[]
+    elseif startswith(w, "params:")
+        pat = w[8:end]
+        # A gridded field's elements (`f[k]`, column-major, M4) are `fields:`'s.
+        scal = [i for (i, n) in enumerate(prob.pnames) if !occursin('[', n)]
+        sel = pat == "numeric" ? scal : [i for i in scal if occursin(_glob(pat), prob.pnames[i])]
+        # A name refers to one parameter, refused when bound by bind_dt
+        # (run-config §8 rule 11); a pattern skips bound ones and is
+        # refused when it then matches nothing, as in the Rust implementation.
+        is_pattern = pat == "numeric" || occursin('*', pat)
+        !is_pattern && any(in(bound), sel) &&
+            throw(ConfigError("wrt '$w' names a parameter bound by bind_dt, a constant of the frozen tape (run-config §8 rule 11, spec/adjoint.md §5.8)"))
+        sel = setdiff(sel, bound)
+        isempty(sel) && throw(ConfigError("wrt '$w' matches nothing"))
+        return :params, sel
+    elseif startswith(w, "fields:")
+        # A gridded field (M4): its elements, which a planned problem
+        # holds as parameters `f[i,j,…]` when it was built with the
+        # field (plan_problem's `fields`).
+        pat = _glob(w[8:end])
+        sel = [i for (i, n) in enumerate(prob.pnames) if occursin('[', n) && occursin(pat, first(split(n, '[')))]
+        isempty(sel) && throw(ConfigError("wrt '$w' matches no field of the problem (a planned problem holds a field when built with it)"))
+        return :fields, sel
+    elseif startswith(w, "forcing:")
+        # Data-fed parameters (spec/adjoint.md §6.3, D286): those some
+        # planned operator reads, differentiated per provider record.
+        F = problem_forcing(prob)
+        pat = _glob(w[9:end])
+        sel = F === nothing ? String[] : [n for n in F.names if occursin(pat, n)]
+        isempty(sel) && throw(ConfigError("wrt '$w' matches no data-fed parameter the run reads"))
+        return :forcing, sel
+    end
+    throw(UnsupportedError("wrt '$w': only u0, params, fields and forcing are implemented in this stage"))
+end
+
+"""
 The first firing time `phase + k·period` (`k ≥ 0`, each the binary64
 product then sum) at or after `t`, of an `every` node.
 """
@@ -471,40 +516,11 @@ function build_run(
             leaves = Dict{String, LeafNode}(root.id => root)
         end
         for w in adj["wrt"]
-            if w == "u0"
+            kind, sel = match_wrt(prob, bound, w)
+            if kind === :u0
                 wrt_u0 = true
-            elseif startswith(w, "params:")
-                pat = w[8:end]
-                # A gridded field's elements (`f[k]`, column-major, M4) are `fields:`'s.
-                scal = [i for (i, n) in enumerate(prob.pnames) if !occursin('[', n)]
-                sel = pat == "numeric" ? scal : [i for i in scal if occursin(_glob(pat), prob.pnames[i])]
-                # A name refers to one parameter, refused when bound by bind_dt
-                # (run-config §8 rule 11); a pattern skips bound ones and is
-                # refused when it then matches nothing, as in the Rust implementation.
-                is_pattern = pat == "numeric" || occursin('*', pat)
-                !is_pattern && any(in(bound), sel) &&
-                    throw(ConfigError("wrt '$w' names a parameter bound by bind_dt, a constant of the frozen tape (run-config §8 rule 11, spec/adjoint.md §5.8)"))
-                sel = setdiff(sel, bound)
-                isempty(sel) && throw(ConfigError("wrt '$w' matches nothing"))
-                append!(wrt_p, sel)
-            elseif startswith(w, "fields:")
-                # A gridded field (M4): its elements, which a planned problem
-                # holds as parameters `f[i,j,…]` when it was built with the
-                # field (plan_problem's `fields`).
-                pat = _glob(w[8:end])
-                sel = [i for (i, n) in enumerate(prob.pnames) if occursin('[', n) && occursin(pat, first(split(n, '[')))]
-                isempty(sel) && throw(ConfigError("wrt '$w' matches no field of the problem (a planned problem holds a field when built with it)"))
-                append!(wrt_p, sel)
-            elseif startswith(w, "forcing:")
-                # Data-fed parameters (spec/adjoint.md §6.3, D286): those some
-                # planned operator reads, differentiated per provider record.
-                F = problem_forcing(prob)
-                pat = _glob(w[9:end])
-                sel = F === nothing ? String[] : [n for n in F.names if occursin(pat, n)]
-                isempty(sel) && throw(ConfigError("wrt '$w' matches no data-fed parameter the run reads"))
-                append!(wrt_forcing, sel)
             else
-                throw(UnsupportedError("wrt '$w': only u0, params, fields and forcing are implemented in this stage"))
+                append!(kind === :forcing ? wrt_forcing : wrt_p, sel)
             end
         end
         sort!(unique!(wrt_p))
@@ -660,6 +676,8 @@ Replay mode: step sequences and masks from `tape`, parameters `p` (any
 element type); with `trace`, every leaf and map invocation is recorded for the
 reverse pass (a leaf's entry also holds the per-step states of
 [`leaf_replay`](@ref)); `visit(t, u)` is called after every replayed leaf step.
+With `controllers`, by leaf id, an adaptive leaf's step sizes move with the
+inputs ([`moving_leaf`](@ref), spec/adjoint.md §2.3).
 """
 struct ReplayMode{P, V}
     tape::Tape
@@ -667,8 +685,9 @@ struct ReplayMode{P, V}
     trace::Union{Nothing, Vector{Any}}
     visit::V
     qacc::Any        # a Ref accumulating the integrated functional q, or nothing
+    controllers::Any # Dict{String, StepController{T}}, or nothing with the recorded step sizes held
 end
-ReplayMode(tape, p, trace, visit) = ReplayMode(tape, p, trace, visit, nothing)
+ReplayMode(tape, p, trace, visit, qacc = nothing) = ReplayMode(tape, p, trace, visit, qacc, nothing)
 
 function next_path!(ctx::ExecCtx, id::String)
     occ = get(ctx.occ, id, 0)
@@ -771,7 +790,7 @@ function advance!(run::Run, ctx::ExecCtx, node::LeafNode, u, ta::Float64, tb::Fl
         # the one it is itself stored in).
         outer = mode.visit
         visit = outer === nothing ? nothing : (t, x) -> outer(t, _scatter(S, u, x))
-        mode = ReplayMode(mode.tape, mode.p, mode.trace, visit, mode.qacc)
+        mode = ReplayMode(mode.tape, mode.p, mode.trace, visit, mode.qacc, mode.controllers)
     end
     sample = if ctx.sample === nothing || node !== run.root
         nothing
@@ -857,6 +876,9 @@ function _advance!(
         return out.u
     else
         rec = tape_record(mode.tape, path, LeafRecord, ta, tb)
+        if mode.controllers !== nothing && is_adaptive(node)
+            return moving_leaf(node, mode.controllers, u, pinv, rec, tb, path, ctx.Δmacro, stops; visit = mode.visit, end_value, qacc = mode.qacc, qheld)
+        end
         mode.trace === nothing && return leaf_replay(node, u, pinv, rec, stops; visit = mode.visit, qacc = mode.qacc, qheld)
         # The per-step states the reverse pass needs are recorded on this replay.
         states = []
@@ -1374,19 +1396,19 @@ Replay macro step `k` from state `u` with parameters `p` (any element types)
 using the tape's step sequences and masks (spec/tape.md §3). The tape's macro
 record `k` must have the run's boundaries, `t` and `dt` bitwise.
 """
-function replay_macro(run::Run, k::Integer, u, p; tape::Tape = run.tape, trace = nothing, visit = nothing, qacc = nothing, split_history = true)
+function replay_macro(run::Run, k::Integer, u, p; tape::Tape = run.tape, trace = nothing, visit = nothing, qacc = nothing, split_history = true, controllers = nothing)
     return task_local_storage(:esi_profile_layout, nothing) do
-        _replay_macro(run, k, u, p, tape, trace, visit, qacc, split_history)
+        _replay_macro(run, k, u, p, tape, trace, visit, qacc, split_history, controllers)
     end
 end
 
-function _replay_macro(run, k, u, p, tape, trace, visit, qacc, split_history)
+function _replay_macro(run, k, u, p, tape, trace, visit, qacc, split_history, controllers)
     isempty(tape.records) && throw(ReplayMismatchError("replaying a macro step requires a recorded tape"))
     check_unscoped(run)
     ta, tb = run.bounds[k + 1], run.bounds[k + 2]
     tape_record(tape, "macro:$k", MacroRecord, ta, tb)
     isempty(run.every_at) || (run.every_last = copy(run.every_at[k + 1]))
-    ctx = ExecCtx(k, tb - ta, Dict{String, Int}(), ReplayMode(tape, p, trace, visit, qacc))
+    ctx = ExecCtx(k, tb - ta, Dict{String, Int}(), ReplayMode(tape, p, trace, visit, qacc, controllers))
     if split_history
         frozen = split_frozen_operators(run)
         if !isempty(frozen)
@@ -1403,14 +1425,20 @@ function _replay_macro(run, k, u, p, tape, trace, visit, qacc, split_history)
 end
 
 """
-    replay(run, u0=run.u0, p=run.p; tape=run.tape) -> (u_final, outputs, q)
+    replay(run, u0=run.u0, p=run.p; tape=run.tape, moving=false) -> (u_final, outputs, q)
 
 Replay the whole run on the frozen tape (spec/adjoint.md §2.2), generic over
 the element types of `u0` and `p`. `outputs` holds the state at every output
 time, in order; `q` is the integrated functional of a functional over time
-(`nothing` otherwise).
+(`nothing` otherwise). With `moving`, the adaptive leaves' step sizes carry
+the tangents of `u0` and `p` (spec/adjoint.md §2.3, `dt_tangents = true`).
 """
-function replay(run::Run, u0 = run.u0, p = run.p; tape::Tape = run.tape)
+function replay(run::Run, u0 = run.u0, p = run.p; tape::Tape = run.tape, moving::Bool = false)
+    _, u, outputs, q = replay_with_start(run, u0, p; tape, moving)
+    return u, outputs, q
+end
+
+function replay_with_start(run::Run, u0, p; tape::Tape = run.tape, moving::Bool = false)
     check_initial_state(run.prob, u0)
     K = length(run.bounds) - 1
     if isempty(tape.records) && (K > 0 || run.tspan[1] != run.tspan[2])
@@ -1419,8 +1447,10 @@ function replay(run::Run, u0 = run.u0, p = run.p; tape::Tape = run.tape)
     T = promote_type(eltype(u0), eltype(p))
     # spec/adjoint.md §6.2 (D287): from the plan's `ic` equations, the
     # initial state moves with the parameters and data they read.
-    u = convert(Vector{T}, copy(initial_tangent(run, u0, p)))
+    start = initial_tangent(run, u0, p)
+    u = convert(Vector{T}, copy(start))
     pp = convert(Vector{T}, copy(p))
+    controllers = moving ? Dict{String, StepController{T}}() : nothing
     outputs = Tuple{Float64, Vector{T}}[]
     times = run.output_times
     if run.planned_output !== nothing && run.functional !== nothing && run.functional.over === :saveat
@@ -1438,7 +1468,7 @@ function replay(run::Run, u0 = run.u0, p = run.p; tape::Tape = run.tape)
     run.every_last = Dict{String, Float64}()
     try
         for k in 0:(K - 1)
-            u = replay_macro(run, k, u, pp; tape, visit, qacc, split_history = false)
+            u = replay_macro(run, k, u, pp; tape, visit, qacc, split_history = false, controllers)
             tb = run.bounds[k + 2]
             tb in times && push!(outputs, (tb, copy(u)))
         end
@@ -1447,7 +1477,7 @@ function replay(run::Run, u0 = run.u0, p = run.p; tape::Tape = run.tape)
         finish === nothing || restore_frozen!(run, finish, frozen)
     end
     sort!(outputs; by = first)
-    return u, outputs, (timefun ? qacc[] : nothing)
+    return start, u, outputs, (timefun ? qacc[] : nothing)
 end
 
 """

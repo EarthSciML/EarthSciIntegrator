@@ -17,7 +17,9 @@
 //! batches the groups of grouped subcycles whose children are made of
 //! sequences, leaves, maps and solves (D252), and `--pooled-lanes` runs the
 //! groups of other grouped subcycles as lanes of pooled batches (D231);
-//! none changes a result.
+//! none changes a result. `--call-sizes <n>,<n>,...` gives the sizes, in
+//! lanes, of the calls that serve such lanes together (default
+//! 1,2,4,8,16,32,64,128), which changes no result either.
 //! `--threads <n>` runs a `dt_scope` leaf's units,
 //! a grouped subcycle's groups and a top-level pointwise solve's cells on
 //! `n` threads (D99, D208, D217), which changes no result.
@@ -41,6 +43,13 @@
 //! in and its total count of changes ([`LoadedPlan::passes`]), to standard
 //! error.
 //!
+//! A lifted plan (its entry `lifts`, spec/plan.md §7.8) is run for every cell
+//! of the lift. A variable is then the whole field, column-major over the lift
+//! axes followed by the variable's own, on standard output and in the `json`
+//! file. With `--serve` a request is `{"cells": [{name: value, ...}, ...],
+//! "json": <file>}`, the values of every cell, the first lift axis fastest.
+//! `--history` does not take one.
+//!
 //! `--serve` loads the plan once and runs it once per line of standard
 //! input (D218), each line a JSON object `{"values": {name: value, ...},
 //! "json": <file>}`: each name a state (its initial value), a scalar
@@ -60,6 +69,7 @@
 //! `recover` ladder (spec/methods.md §15.7) is reported on standard error.
 
 use earthsci_integrator::forcing::DataOptions;
+use earthsci_integrator::lifted::{is_lifted, load_lifted_plan_with_array_inputs, LiftedSpec};
 use earthsci_integrator::planned::{load_plan_with, load_plan_with_array_inputs, LoadedPlan};
 use earthsci_integrator::schedule::RunSpec;
 use earthsci_integrator::serve::Server;
@@ -69,7 +79,7 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 fn main() {
-    let usage = "usage: run_plan [--model <path>] [--cache-dir <dir>] [--url <source>=<template>]... [--json <file>] [--history] [--threads <n>] [--compiler native|xla] [--passes <name>=on|off,...] [--pass-summary] [--lanes <n>] [--pooled-lanes] [--lockstep-nodes] [--min-lockstep-lanes <n>] [--serve [--array-parameters <name>,...]] <plan dir> <variable>...";
+    let usage = "usage: run_plan [--model <path>] [--cache-dir <dir>] [--url <source>=<template>]... [--json <file>] [--history] [--threads <n>] [--compiler native|xla] [--passes <name>=on|off,...] [--pass-summary] [--lanes <n>] [--pooled-lanes] [--lockstep-nodes] [--min-lockstep-lanes <n>] [--call-sizes <n>,...] [--serve [--array-parameters <name>,...]] <plan dir> <variable>...";
     let mut json_out: Option<PathBuf> = None;
     let mut data = DataOptions::default();
     let mut history = false;
@@ -112,6 +122,13 @@ fn main() {
             "--min-lockstep-lanes" => {
                 min_lockstep = Some(args.next().and_then(|n| n.parse().ok()).expect(usage))
             }
+            "--call-sizes" => {
+                let sizes: Option<Vec<usize>> = args
+                    .next()
+                    .and_then(|t| t.split(',').map(|n| n.parse().ok()).collect());
+                data.call_sizes = earthsci_integrator::lanes::CallSizes::new(&sizes.expect(usage))
+                    .unwrap_or_else(|e| panic!("{e}"));
+            }
             "--cache-dir" => data.cache_dir = Some(PathBuf::from(args.next().expect(usage))),
             "--url" => {
                 let kv = args.next().expect(usage);
@@ -144,6 +161,51 @@ fn main() {
         }
     }
     let t0 = Instant::now();
+    let set_options = |spec: &RunSpec<f64>| {
+        spec.set_threads(threads);
+        if let Some(n) = lanes {
+            spec.set_lanes(n);
+        }
+        spec.set_pooled_lanes(pooled);
+        spec.set_lockstep_nodes(nodes);
+        if let Some(n) = min_lockstep {
+            spec.set_min_lockstep_lanes(n);
+        }
+    };
+    if is_lifted(&dir).unwrap_or_else(|e| panic!("load: {e}")) {
+        assert!(!history, "--history does not take a lifted plan");
+        let lp = load_lifted_plan_with_array_inputs::<f64>(&dir, &data, &array_parameters)
+            .unwrap_or_else(|e| panic!("load: {e}"));
+        report_passes(&lp.cell, &data);
+        let tally = lp.cell.passes.clone();
+        let mut spec = LiftedSpec::new(lp, None).unwrap_or_else(|e| panic!("run spec: {e}"));
+        set_options(&spec.spec);
+        if serve {
+            eprintln!("load {:.2} s", t0.elapsed().as_secs_f64());
+            serve_lifted(&mut spec);
+            if pass_summary {
+                eprint!("{}", tally.summary());
+            }
+            return;
+        }
+        let tl = t0.elapsed().as_secs_f64();
+        let run = spec.forward().unwrap_or_else(|e| panic!("forward: {e}"));
+        let total = t0.elapsed().as_secs_f64();
+        let field = |v: &str| spec.field(v).unwrap_or_else(|| panic!("no state {v}")).0;
+        let (_, u) = run.outputs.last().expect("an output");
+        for v in &vars {
+            println!("{v} = {:?}", &u[field(v)]);
+        }
+        if let Some(path) = &json_out {
+            std::fs::write(path, spec.states_json(&run.outputs).to_string())
+                .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        }
+        if pass_summary {
+            eprint!("{}", tally.summary());
+        }
+        println!("{} cells, load {tl:.2} s, total {total:.2} s", spec.cells());
+        return;
+    }
     if serve {
         let lp = load_plan_with_array_inputs::<f64, _>(&dir, &data, &array_parameters)
             .unwrap_or_else(|e| panic!("load: {e}"));
@@ -171,15 +233,7 @@ fn main() {
     let mut spec = RunSpec::with_problem(lp.problem, &lp.run_config, lp.tspan, None)
         .unwrap_or_else(|e| panic!("run spec: {e}"));
     spec.history = history;
-    spec.set_threads(threads);
-    if let Some(n) = lanes {
-        spec.set_lanes(n);
-    }
-    spec.set_pooled_lanes(pooled);
-    spec.set_lockstep_nodes(nodes);
-    if let Some(n) = min_lockstep {
-        spec.set_min_lockstep_lanes(n);
-    }
+    set_options(&spec);
     let tl = t0.elapsed().as_secs_f64();
     let run = match spec.forward(&spec.u0(), &spec.problem.p) {
         Ok(r) => r,
@@ -263,6 +317,35 @@ fn write_json(
 ) -> Result<(), String> {
     let doc = earthsci_integrator::serve::states_json(dofs, outputs);
     std::fs::write(path, doc.to_string()).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// `--serve` of a lifted plan: one run of every cell per request line.
+fn serve_lifted(spec: &mut LiftedSpec<f64>) {
+    for line in std::io::stdin().lock().lines() {
+        let line = line.unwrap_or_else(|e| panic!("stdin: {e}"));
+        if line.trim().is_empty() {
+            continue;
+        }
+        let mut run = || -> Result<f64, String> {
+            let req: serde_json::Value =
+                serde_json::from_str(&line).map_err(|e| format!("request: {e}"))?;
+            spec.set_all(&req["cells"]).map_err(|e| e.to_string())?;
+            let t = Instant::now();
+            let out = spec.forward().map_err(|e| e.to_string())?;
+            let seconds = t.elapsed().as_secs_f64();
+            eprintln!("run {seconds:.2} s");
+            if let Some(path) = req["json"].as_str() {
+                std::fs::write(path, spec.states_json(&out.outputs).to_string())
+                    .map_err(|e| format!("{path}: {e}"))?;
+            }
+            Ok(seconds)
+        };
+        let answer = match run() {
+            Ok(s) => serde_json::json!({"ok": true, "seconds": s}),
+            Err(e) => serde_json::json!({"ok": false, "error": e}),
+        };
+        println!("{answer}");
+    }
 }
 
 /// `--serve` (D218): one run of the loaded plan per request line.
