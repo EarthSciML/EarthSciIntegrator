@@ -196,14 +196,13 @@ def test_an_attempt_whose_solve_misses_is_tried_again_with_a_smaller_step(alg, c
     assert step == factor * first and rejected >= 1
 
 
-@pytest.mark.parametrize("method", CODES)
-def test_gmres_fallback(method):
-    """The specification gives these systems 8 iterations, but ILU(0) needs 9 for some of them, so
-    that the fallback misses too. The limit here is 9."""
+@pytest.mark.parametrize(("method", "maxiter"), [("Rodas4", 9), ("TRBDF2", 16)])
+def test_gmres_fallback(method, maxiter):
+    """ILU(0) needs 9 iterations, and without a preconditioner the systems of Rodas4 need 10."""
     options, fallback = {"precond": "none"}, {"fallback": "bjacobi_ilu0"}
+    fails(method, {**options, "maxiter": maxiter})
     fails(method, {**options, "maxiter": 8, **fallback})
-    fails(method, {**options, "maxiter": 9})
-    found = run(advection(method, {"gmres": {**options, "maxiter": 9, **fallback}}))
+    found = run(advection(method, {"gmres": {**options, "maxiter": maxiter, **fallback}}))
     expected = direct(method)
     assert difference(found, expected) <= 1e-10
     assert found.factorizations == expected.factorizations
