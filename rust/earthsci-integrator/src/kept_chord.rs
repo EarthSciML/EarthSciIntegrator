@@ -19,7 +19,7 @@ pub(crate) type Rows = Rc<Vec<((usize, usize), f64)>>;
 type Kept = Vec<Option<Rows>>;
 
 #[derive(Default)]
-struct Node {
+pub(crate) struct Node {
     at: Kept,
     next: Kept,
 }
@@ -65,6 +65,15 @@ impl KeptChordScope {
             }
         });
     }
+}
+
+/// The matrices of one invocation, by solve node.
+pub(crate) type Invocation = HashMap<String, Node>;
+
+/// Exchanges the calling thread's kept matrices with `parked`, those of a
+/// lane that is not running: a batch does so before and after a lane's code.
+pub(crate) fn swap(parked: &mut Option<Invocation>) {
+    KEPT.with(|k| std::mem::swap(&mut *k.borrow_mut(), parked));
 }
 
 impl Drop for KeptChordScope {
