@@ -1,0 +1,200 @@
+# The groups of a grouped subcycle under `tolerance` as lanes of a batch
+# (spec/partitioning.md §3.5): the result, tape and statistics of every group
+# run alone, bit for bit, however the calls are made; and what a failure
+# leaves.
+
+using EarthSciIntegrator
+using Test
+using JSON
+@isdefined(REPO) || include("paths.jl")
+
+const GL = EarthSciIntegrator
+
+function _gl_plan(toy, case)
+    dir = joinpath(PFIX, toy)
+    c = JSON.parsefile(joinpath(dir, "$case.run.json"))
+    model = JSON.parsefile(joinpath(dir, c["model"]))
+    tmp = mktempdir()
+    write(joinpath(tmp, "model.esm"), JSON.json(model))
+    c["model"] = "model.esm"
+    rc = joinpath(tmp, "run.json")
+    write(rc, JSON.json(c))
+    out = joinpath(tmp, "plan")
+    mkpath(out)
+    GL.write_plan(GL.plan(rc), out)
+    return out
+end
+
+"""Run `f` with the calls of `on`, `chunk` and `masked`; the counts of calls, evaluations and resumed lanes it made beside its value."""
+function _gl_calls(f; on = true, chunk = 64, masked = false)
+    c, before = GL.LANE_CALLS, [x[] for x in GL.LANE_STATS]
+    old = (c.on, c.chunk, c.masked)
+    c.on, c.chunk, c.masked = on, chunk, masked
+    try
+        r = f()
+        return r, [x[] for x in GL.LANE_STATS] .- before
+    finally
+        c.on, c.chunk, c.masked = old
+    end
+end
+
+function _gl_run(out)
+    run, _ = GL.build_plan_run(out)
+    GL.forward!(run; history = true)
+    return run
+end
+
+function _gl_same(a, b)
+    @test a.retcode == b.retcode && a.failure == b.failure
+    @test reinterpret(UInt64, a.u) == reinterpret(UInt64, b.u)
+    @test (a.accepted, a.rejected, a.nf) == (b.accepted, b.rejected, b.nf)
+    @test length(a.tape.records) == length(b.tape.records)
+    return @test all(zip(a.tape.records, b.tape.records)) do (x, y)
+        typeof(x) == typeof(y) && all(f -> isequal(getfield(x, f), getfield(y, f)), fieldnames(typeof(x)))
+    end
+end
+
+_gl_node(run) = only(n for n in GL.allnodes(run.root) if n isa GL.GroupedSubcycleNode)
+
+@testset "groups as lanes are the groups one after another" begin
+    for (toy, case) in (("toy_regime_switch", "hold"), ("toy_regime_locate", "locate"), ("toy_subcycle_groups", "tolerance"))
+        @testset "$toy $case" begin
+            out = _gl_plan(toy, case)
+            alone, counts = _gl_calls(() -> _gl_run(out); on = false)
+            @test alone.retcode == "Success"
+            @test counts == [0, 0, 0]
+            found = nothing
+            for chunk in (1, 2, 64), masked in (false, true)
+                run, counts = _gl_calls(() -> _gl_run(out); chunk, masked)
+                _gl_same(run, alone)
+                # More evaluations than calls, and the same calls every time.
+                @test counts[2] > counts[1] > 0
+                found === nothing && (found = counts)
+                @test counts == found
+            end
+        end
+    end
+end
+
+struct _GLError <: Exception end
+_gl_raise() = throw(_GLError())
+
+"""A step limit that throws at its call `at`."""
+struct _GLLimit
+    at::Int
+    calls::Base.RefValue{Int}
+end
+function GL.frozen_values(l::_GLLimit, u, p, t)
+    (l.calls[] += 1) == l.at && _gl_raise()
+    return [[0.1]]
+end
+
+"""A program of one state per cell, `du = 2 u`, that refuses a call with one of the cells `bad`, or, with `together`, any call at several cells."""
+struct _GLProgram
+    bad::Vector{Int}
+    together::Bool
+    calls::Vector{Vector{Int}}
+end
+GL.EarthSciAST.rhs_workspace(::_GLProgram) = nothing
+function GL.EarthSciAST.rhs!(du, p::_GLProgram, _, u, aux, P, t, set, cells; inputs = nothing)
+    c = Int.(vec(cells))
+    push!(p.calls, c)
+    any(in(p.bad), c) && _gl_raise()
+    p.together && length(c) > 1 && _gl_raise()
+    du[c] = 2 .* u[c]
+    return du
+end
+
+@testset "a lane's failure" begin
+    out = _gl_plan("toy_subcycle_groups", "tolerance")
+    run, _ = GL.build_plan_run(out)
+    node = _gl_node(run)
+    n = length(node.children)
+    programs, bound = node.cells[1].programs, Set{Int}()
+    entry = only(node.limits[2].entries)
+    d = node.probs[2].limits[entry].resid
+
+    @testset "the group's own error reaches the caller, with its stack, from the middle of its run" begin
+        kept = node.probs[2].limits[entry]
+        node.probs[2].limits[entry] = _GLLimit(2, Ref(0))
+        try
+            ctx = GL.ExecCtx(1, 1.0, Dict{String, Int}(), GL.ForwardMode(run.tape, Dict{String, GL.ControllerState}()))
+            stack = try
+                GL.advance!(run, ctx, node, copy(run.u0), 0.0, 1.0)
+                nothing
+            catch
+                current_exceptions()
+            end
+            @test stack !== nothing && last(stack).exception isa _GLError
+            @test any(e -> occursin("_gl_raise", sprint(showerror, e.exception)), stack)
+        finally
+            node.probs[2].limits[entry] = kept
+        end
+    end
+
+    @testset "a run that ends early is the run of the groups alone" begin
+        runs = map((false, true)) do on
+            r, _ = GL.build_plan_run(out)
+            r.u0[last(GL.variable_dofs(r.prob, "Box.x"))] = Inf
+            _gl_calls(() -> GL.forward!(r; history = true); on)
+            r
+        end
+        @test runs[1].retcode != "Success"
+        _gl_same(runs...)
+    end
+
+    @testset "a failed call" begin
+        function served(bad, together)
+            p = _GLProgram(bad, together, Vector{Int}[])
+            w = GL.DocWorkspace(d.prog, 3, 1)
+            w.U .= [1.0, 2.0, 3.0]
+            c = GL.SharedCall(p, nothing, w, Int[], [[0.5] for _ in 1:3], false)
+            shared = GL.SharedCellProgram(p, Any[], ReentrantLock())
+            set = Ref(0)
+            outcomes = Vector{Any}(nothing, 3)
+            GL.run_lanes(3, bound, programs) do i
+                outcomes[i] = try
+                    GL.lane_rhs!(c, GL.GroupCellProgram(shared, ["cell"], fill(Int32(i), 1, 1), Tuple{Vector{Int}, Union{Nothing, Vector{Int}}, Vector{Tuple{Int, Int}}}[]), 0.0, set)
+                    w.du[i]
+                catch e
+                    e
+                end
+            end
+            return outcomes, p.calls
+        end
+        values, calls = served(Int[], false)
+        @test values == [2.0, 4.0, 6.0] && calls == [[1, 2, 3]]
+        # Each alone, then the others together, then the one at fault again.
+        values, calls = served([2], false)
+        @test values[[1, 3]] == [2.0, 6.0] && values[2] isa _GLError
+        @test calls == [[1, 2, 3], [1], [2], [3], [1, 3], [2]]
+        # No lane fails alone: neither result is taken.
+        values, calls = served(Int[], true)
+        @test all(e -> e isa GL.ConfigError && occursin("the run takes neither", e.msg), values)
+        @test calls == [[1, 2, 3], [1], [2], [3]]
+    end
+
+    @testset "no lane is left when the driver fails" begin
+        ended = Int[]
+        @test_throws ErrorException GL.run_lanes(3, bound, programs) do i
+            try
+                l = GL.current_lane()
+                l.call = nothing                  # nothing the driver can serve
+                put!(l.batch.back, nothing)
+                take!(l.resume) === :stop && throw(GL.LaneStopped())
+            catch e
+                e isa GL.LaneStopped || rethrow()
+            finally
+                push!(ended, i)
+            end
+        end
+        @test ended == [1, 2, 3]
+    end
+
+    @testset "lanes run one at a time, in order, on one thread" begin
+        order = Int[]
+        GL.run_lanes(i -> push!(order, i, Threads.threadid()), n, bound, programs)
+        @test order[1:2:end] == 1:n
+        @test all(==(Threads.threadid()), order[2:2:end])
+    end
+end

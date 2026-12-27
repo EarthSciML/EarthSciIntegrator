@@ -935,8 +935,10 @@ function advance!(run::Run, ctx::ExecCtx, node::MapNode, u, ta::Float64, tb::Flo
     end
 end
 
-function advance_sequence!(run, ctx, node::SequenceNode, range, history, u, ta, tb)
+function advance_sequence!(run, ctx, node::SequenceNode, range, history, u, ta, tb, place = nothing)
     for i in range
+        # A group's position in its child, those from `place` on (spec/partitioning.md §3.5).
+        place === nothing || at_position!(place + i)
         child = node.children[i]
         # §6.14 (D262): the child inside its spans of handed-on values.
         if run.handed !== nothing
