@@ -6,7 +6,7 @@ document of its own computes from cotangents and directions that it has as state
 """
 
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, fields, replace
 from functools import cached_property
 from typing import Any
 
@@ -20,9 +20,9 @@ from ..problem import StateLayout, StateVariable
 from .bands import Band, field_size, read_band
 from .documents import BoundDocument
 from .interface import Evaluation, Forcing
-from .planned import PlannedOperator, derivative_field, offsets_of
+from .planned import PlannedObserveds, PlannedOperator, derivative_field, offsets_of
 
-OF_PARAMETERS = frozenset({"vjp_p", "hess_p", "ft_vjp_p"})
+OF_PARAMETERS = frozenset({"vjp_p", "hess_p", "ft_vjp_p", "bounds_vjp_p"})
 """The products that are derivatives with respect to the parameters."""
 
 DOCUMENT_KINDS = {
@@ -31,12 +31,20 @@ DOCUMENT_KINDS = {
     "hess_p": "hess_p",
     "ft_vjp_u": "ft_vjp_u",
     "ft_vjp_p": "ft_vjp_p",
+    "bounds_vjp_p": "frozen_vjp",
 }
 """For each product, the kind of its document, which is also its key in the operator's entry."""
+
+OF_BOUNDS = "bounds_vjp_p"
+"""The product of the observeds of a solve, which can be bounds of its unknowns."""
 
 _MOST_LENGTHS = 4
 """The largest number of lengths into which the runs of a band's elements are sorted. A band
 with more is read one element at a time, or its program would have a part for each length."""
+
+
+_WITH_ONE_COTANGENT = ("vjp", "frozen_vjp")
+"""The kinds of the documents of first derivatives, whose entries have `lam` and `vjp`."""
 
 
 @dataclass(frozen=True, eq=False)
@@ -86,14 +94,14 @@ def product_inputs(entry: Mapping[str, Any], kind: str) -> tuple[str, ...]:
 
 def component_of(kind: str) -> str:
     """Return the component whose states are the inputs and the outputs of a document."""
-    return "VjpEval" if kind == "vjp" else "HvpEval"
+    return "VjpEval" if kind in _WITH_ONE_COTANGENT else "HvpEval"
 
 
 def _pairs(
     entry: Mapping[str, Any], kind: str
 ) -> tuple[tuple[Mapping[str, str], ...], tuple[Mapping[str, str], ...]]:
     listed, component = entry[kind], component_of(kind)
-    if kind == "vjp":
+    if kind in _WITH_ONE_COTANGENT:
         sides: tuple[Sequence[Mapping[str, str]], ...] = ([listed["lam"]], [])
     else:
         sides = (listed["mu"], listed["w"])
@@ -120,7 +128,7 @@ def bind_product(
     scalars.
     """
     kind = DOCUMENT_KINDS[product]
-    outputs: Mapping[str, str] = entry[kind]["vjp" if kind == "vjp" else "hvp"]
+    outputs: Mapping[str, str] = entry[kind]["vjp" if kind in _WITH_ONE_COTANGENT else "hvp"]
     if product in OF_PARAMETERS:
         size = len(parameters)
         places = {name: (number, 1) for number, name in enumerate(parameters)}
@@ -236,8 +244,8 @@ class DifferentiatedOperator(PlannedOperator):
             u: jax.Array, p: jax.Array, t: jax.Array, forcing: Forcing, w: jax.Array
         ) -> Evaluation:
             # A document in time has one direction, which is 1.
-            values = self._inputs(product, w[None], jnp.ones((1, 1), u.dtype), {"t": (0, 1)})
-            return product(u, p, t, forcing, values)
+            time = jnp.ones((1, 1), u.dtype), {"t": (0, 1)}
+            return self._evaluate_product(product, u, p, t, forcing, w[None], *time)
 
         return call
 
@@ -252,20 +260,23 @@ class DifferentiatedOperator(PlannedOperator):
             mu: jax.Array,
             v: jax.Array,
         ) -> Evaluation:
-            values = self._inputs(product, mu, v, offsets_of(self.model.variables))
-            return product(u, p, t, forcing, values)
+            places = offsets_of(self.model.variables)
+            return self._evaluate_product(product, u, p, t, forcing, mu, v, places)
 
         return call
 
-    def _inputs(
+    def _evaluate_product(
         self,
         product: ProductDocument,
+        u: jax.Array,
+        p: jax.Array,
+        t: jax.Array,
+        forcing: Forcing,
         cotangents: jax.Array,
         directions: jax.Array,
         places: Mapping[str, tuple[int, int]],
-    ) -> dict[str, jax.Array]:
-        """Return all that a product's document takes: these pairs, zeros in the other ones, and
-        the operator's observeds.
+    ) -> Evaluation:
+        """Return a product with these pairs, and zeros in the other ones.
 
         `places` holds the start and the size of each state in a direction.
         """
@@ -276,7 +287,8 @@ class DifferentiatedOperator(PlannedOperator):
                 f"and a direction, and a step needs {count}"
             )
         sizes = {"t": 1} | {state.name: state.size for state in self.model.variables}
-        values = dict(self.values)
+        product = replace(product, document=self._shifted(product.document, p))
+        values = {**self.values, **self._shifts(product.document, p)}
         for names, rows, at in (
             (product.cotangents, cotangents, offsets_of(self.written)),
             (product.directions, directions, places),
@@ -289,7 +301,7 @@ class DifferentiatedOperator(PlannedOperator):
                     else:
                         values[name] = jnp.zeros(sizes[state], rows.dtype)
         self._require_values(product.document, values)
-        return values
+        return product(u, p, t, forcing, values)
 
     @cached_property
     def _entries_of_columns(self) -> tuple["Lattice", ...]:
@@ -309,11 +321,45 @@ class DifferentiatedOperator(PlannedOperator):
     ) -> Evaluation:
         """Return Jᵀ w, the sum over the entries of J in the storage that the plan gives it."""
         assert self.whole_jacobian is not None
-        entries, fault = self._evaluate(self.whole_jacobian, u, p, t, forcing)
+        document = self._shifted(self.whole_jacobian, p)
+        entries, fault = self._evaluate(document, u, p, t, forcing)
         result = jnp.zeros(self.model.size, u.dtype)
         for lattice in self._entries_of_columns:
             result = lattice.add_product(result, entries, w)
         return Evaluation(result, fault)
+
+
+@dataclass(frozen=True, eq=False)
+class DifferentiatedObserveds(PlannedObserveds):
+    """The observeds that a `solve` node reads, with the product that the plan has of them."""
+
+    product: ProductDocument
+    states: Mapping[str, str]
+    """For each observed, the state of the product's source document that holds its value."""
+
+    @classmethod
+    def of(
+        cls, observeds: PlannedObserveds, product: ProductDocument, states: Mapping[str, str]
+    ) -> "DifferentiatedObserveds":
+        own = {field.name: getattr(observeds, field.name) for field in fields(observeds)}
+        return cls(**own, product=product, states=states)
+
+    def vjp_p(
+        self,
+        u: jax.Array,
+        p: jax.Array,
+        t: jax.Array,
+        forcing: Forcing,
+        w: Mapping[str, jax.Array],
+    ) -> Evaluation:
+        (names,) = self.product.cotangents
+        document = self.product.document
+        values = dict(self.values)
+        given = {self.states[observed]: x for observed, x in w.items()}
+        for state, name in names.items():
+            _, size = document.blocks[name]
+            values[name] = given[state] if state in given else jnp.zeros(size)
+        return self.product(u, p, t, forcing, values)
 
 
 def _points(band: Band, start: int, row: int, column: StateVariable) -> np.ndarray:

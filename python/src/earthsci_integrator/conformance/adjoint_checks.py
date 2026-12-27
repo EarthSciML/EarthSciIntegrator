@@ -15,13 +15,14 @@ from jax import lax
 
 from ..adjoint import Gradient, prepare
 from ..adjoint.equations import Cotangents
-from ..adjoint.objective import adjoint_of, differentiated, functional_value
+from ..adjoint.objective import differentiated, functional_value
 from ..host.replay import Spans, clock_of_run
 from ..host.results import ForwardRun
 from ..kernels.explicit import RightHandSide
 from ..kernels.newton import Stage
 from ..problem import RunSpec
 from ..program.carry import Carry, SegmentInputs
+from ..program.switching import Watch
 
 _NEWTON_STEPS = 4
 """Enough to go from any error that a leaf's tolerances leave to rounding."""
@@ -76,17 +77,15 @@ def dot_product_mismatch(spec: RunSpec, gradient: Gradient) -> Mismatch:
 
     sweep.begin(clock_of_run(spec, forward.tape), forward.checkpoints)
     worst = 0.0
-    inputs: dict[int, SegmentInputs] = {}
+    starts: dict[int, tuple[Watch | None, SegmentInputs]] = {}
     for replayed in sweep.backwards():
         start = replayed.start.u
-        inputs[replayed.span.first] = jax.device_get(replayed.inputs)
+        carry = replayed.carry._replace(watch=jax.device_put(replayed.watch))
+        starts[replayed.span.first] = replayed.watch, jax.device_get(replayed.inputs)
         du, dp = random.normal(size=start.size) * _sizes(start), of_parameters()
-        _, change, of_integral = jax.device_get(
-            tangent(replayed.carry, replayed.inputs, start, du, dp)
-        )
+        _, change, of_integral = jax.device_get(tangent(carry, replayed.inputs, start, du, dp))
         w = random.normal(size=start.size) / _sizes(change)
         before = sweep.on_host(sweep.take_back(sweep.cotangents(w), replayed, with_outputs=False))
-        carry = replayed.carry
         worst = max(worst, _mismatch([*(w * change), of_integral], _products(before, du, dp)))
 
     du, dp = np.zeros(problem.u0.size), of_parameters()
@@ -96,7 +95,9 @@ def dot_product_mismatch(spec: RunSpec, gradient: Gradient) -> Mismatch:
     right = _products(gradient, du, dp)
     u, change, total = jnp.asarray(forward.checkpoints[0].u), jnp.asarray(du), 0.0
     for span in sweep.spans:
-        u, change, of_integral = tangent(carry, inputs[span.first], u, change, jnp.asarray(dp))
+        watch, inputs = starts[span.first]
+        carry = carry._replace(watch=jax.device_put(watch))
+        u, change, of_integral = tangent(carry, inputs, u, change, jnp.asarray(dp))
         total += float(of_integral)
         if (count := sweep.outputs(span)[0]) and sweep.output_gradient is not None:
             total += count * float(sweep.output_gradient @ np.asarray(change))
@@ -214,7 +215,7 @@ def finite_difference_error(
     def value(u: np.ndarray, p: np.ndarray) -> float:
         return functional_value(spec, spans.run(spans.start(u, p)))
 
-    _, parameters = differentiated(adjoint_of(spec), spec.problem)
+    _, parameters = differentiated(spec)
     chosen = {spec.problem.param_names[i]: i for i in np.flatnonzero(parameters).tolist()}
     directions = _directions(gradient, forward, chosen, random.uniform)
     exact = {

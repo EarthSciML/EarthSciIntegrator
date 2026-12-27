@@ -10,7 +10,7 @@ from ..host.replay import clock_of_run
 from ..host.results import ForwardRun
 from ..plan import LoadedPlan
 from ..problem import RunSpec
-from .objective import adjoint_of, differentiated, functional_value
+from .objective import differentiated, functional_value
 from .steps import require_parameters
 from .sweep import Sweep
 
@@ -87,9 +87,8 @@ def prepare(
     parameter that these read has a derivative through it too (spec/adjoint.md §6.2).
     """
     spec = spec_of(plan)
-    adjoint = adjoint_of(spec)
     spec = spec_of(replace(spec, options=replace(spec.options, history=True)))
-    wants_state, parameters = differentiated(adjoint, spec.problem)
+    wants_state, parameters = differentiated(spec)
     if planned_start:
         for name, wanted in zip(spec.problem.param_names, parameters, strict=True):
             if wanted and name in spec.problem.initial_parameters:

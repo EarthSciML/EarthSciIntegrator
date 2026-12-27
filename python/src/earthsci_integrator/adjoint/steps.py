@@ -23,11 +23,13 @@ from ..program.method import (
     SdirkMethod,
     step_method,
 )
+from ..program.switching import Switching
 from ..schedule import StepOptions, walk
 from .equations import AdjointMethod
 from .explicit import ExplicitAdjoint
 from .implicit import LinearizedAdjoint, OneStageAdjoint, SdirkAdjoint
 from .rosenbrock import RosenbrockAdjoint
+from .switching import AdjointInMode
 
 
 def adjoint_method(
@@ -38,6 +40,14 @@ def adjoint_method(
     Raises `UnsupportedError` for a method whose adjoint is not implemented, and for an operator
     that lacks a product the adjoint needs.
     """
+    method = _of_method(node, context, positions, wants_p)
+    surfaces = Switching.of(node, context)
+    return method if surfaces is None else AdjointInMode(method, surfaces)
+
+
+def _of_method(
+    node: StepOptions, context: BuildContext, positions: np.ndarray, wants_p: bool
+) -> AdjointMethod:
     method = step_method(node, context, positions, tolerances_of(node.control, positions, context))
     everything = (True,) * len(node.operators)
     none = (False,) * len(node.operators)

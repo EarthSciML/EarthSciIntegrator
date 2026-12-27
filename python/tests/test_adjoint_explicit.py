@@ -219,7 +219,6 @@ def in_sequence(*children):
 QUADRATIC = leaf("child", "quadratic")
 REFUSED = {
     "the adjoint of the every node": EveryNode(id="part", child=QUADRATIC, period=0.5),
-    "the adjoint of the option bind_dt": leaf("part", "quadratic", bind_dt={"p0": "leaf"}),
     "the adjoint of a map that sets parameters": MapNode(id="part", operator="swap"),
 }
 

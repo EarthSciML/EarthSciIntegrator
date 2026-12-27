@@ -524,6 +524,21 @@ class AlgebraicEquations:
         return tuple(each for each in (self.observeds, self.invariant) if each is not None)
 
 
+class AdjointObserveds(SolveObserveds, Protocol):
+    """Those that are bounds of unknowns, for an adjoint (spec/adjoint.md §4.6)."""
+
+    def vjp_p(
+        self,
+        u: jax.Array,
+        p: jax.Array,
+        t: jax.Array,
+        forcing: Forcing,
+        w: Mapping[str, jax.Array],
+    ) -> Evaluation:
+        """Return the gradient with respect to the parameters of the sum of the products of some
+        observeds with the vectors `w`. None of these observeds depends on the state."""
+
+
 class HoldingOperator(Operator, Protocol):
     """An operator that can be given the values of observeds it reads.
 

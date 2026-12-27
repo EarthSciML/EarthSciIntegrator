@@ -6,9 +6,9 @@ import numpy as np
 
 from ..errors import ConfigError, RunError, UnsupportedError
 from ..host.results import ForwardRun
-from ..problem import Problem, RunSpec
+from ..problem import RunSpec
 from ..program.integrands import Integrand
-from ..schedule import Adjoint
+from ..schedule import Adjoint, MapNode, SolveNode, StepOptions, walk
 
 
 def adjoint_of(spec: RunSpec) -> Adjoint:
@@ -21,14 +21,23 @@ def adjoint_of(spec: RunSpec) -> Adjoint:
     return spec.config.adjoint
 
 
-def differentiated(adjoint: Adjoint, problem: Problem) -> tuple[bool, np.ndarray]:
+def differentiated(spec: RunSpec) -> tuple[bool, np.ndarray]:
     """Return whether `wrt` asks for the initial state, and which parameters it asks for.
 
     `params:numeric` is every parameter, and in `params:<pattern>` a `*` stands for any
-    characters (spec/run-config.md §7.2).
+    characters (spec/run-config.md §7.2). Neither asks for a parameter that `bind_dt` sets, and
+    its name alone is refused, because it is a constant of the tape (spec/adjoint.md §5.8).
     """
+    problem = spec.problem
+    bound = {
+        name
+        for node in walk(spec.config.schedule)
+        if isinstance(node, StepOptions | MapNode | SolveNode)
+        for name in node.bind_dt
+    }
+    free = np.array([name not in bound for name in problem.param_names], bool)
     state, chosen = False, np.zeros(len(problem.param_names), bool)
-    for entry in adjoint.wrt:
+    for entry in adjoint_of(spec).wrt:
         kind, _, pattern = entry.partition(":")
         if entry == "u0":
             state = True
@@ -45,10 +54,16 @@ def differentiated(adjoint: Adjoint, problem: Problem) -> tuple[bool, np.ndarray
         else:
             glob = "*" if pattern == "numeric" else pattern
             expression = ".*".join(map(re.escape, glob.split("*")))
-            named = [re.fullmatch(expression, name, re.S) for name in problem.param_names]
-            if not any(named):
+            matches = [re.fullmatch(expression, name, re.S) for name in problem.param_names]
+            named = np.array([match is not None for match in matches], bool)
+            if "*" not in glob and np.any(named & ~free):
+                raise ConfigError(
+                    f"adjoint.wrt: {entry!r} names a parameter that bind_dt sets, which is a "
+                    "constant of the tape (spec/adjoint.md §5.8)"
+                )
+            if not np.any(named & free):
                 raise ConfigError(f"adjoint.wrt: {entry!r} matches no parameter")
-            chosen |= np.array([match is not None for match in named])
+            chosen |= named & free
     return state, chosen
 
 

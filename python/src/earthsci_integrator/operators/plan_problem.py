@@ -47,8 +47,11 @@ from .planned import (
 )
 from .planned_products import (
     DOCUMENT_KINDS,
+    OF_BOUNDS,
     OF_PARAMETERS,
+    DifferentiatedObserveds,
     DifferentiatedOperator,
+    ProductDocument,
     bind_product,
     component_of,
     product_inputs,
@@ -300,27 +303,14 @@ def plan_problem(files: "PlanFiles", data: Mapping[str, DataBuffer]) -> Problem:
         }
         observeds = _observeds(files.raw["operators"][name])
 
-        def rewritten(
-            path: str, content: Mapping[str, Any], added: Sequence[str], component: str | None
-        ) -> BoundDocument:
-            document = compile_document(path, json.dumps(content).encode(), files.tspan, at_start)
-            paths.append(f"{path} (with switching surfaces)")
-            listed = [*observeds, *added]
-            return bound_as(path, document, len(paths) - 1, listed, component)
-
         shifted = {}
         for document in documents:
             if document is None:
                 continue
-            path, component = document.path, "JacobianEval"
-            content = with_shifts(json.loads(files.documents[path].content), sites, own)
-            if content is None:
-                continue
-            is_rhs = document is documents[0]
-            made = rewritten(path, content, [*shifts], None if is_rhs else component)
-            if not is_rhs and made.blocks != document.blocks:
-                raise ConfigError(f"{path} has other fields with its comparisons shifted")
-            shifted[path] = made
+            component = None if document is documents[0] else "JacobianEval"
+            made = held_on_a_side(name, document, observeds, component)
+            if made is not None:
+                shifted[document.path] = made
         path = _path(files, name, "rhs")
         content = json.loads(files.documents[path].content)
         return SwitchingDocuments(
@@ -339,11 +329,42 @@ def plan_problem(files: "PlanFiles", data: Mapping[str, DataBuffer]) -> Problem:
                 ),
                 buffers=frozenset(read_by_sites(content, sites, own, data_names)),
             ),
-            functions=rewritten(path, switching_document(content, sites, own), (), COMPONENT),
+            functions=rewritten(
+                path, switching_document(content, sites, own), observeds, COMPONENT
+            ),
             outputs=tuple(map(function_name, own)),
             shifted=shifted,
             shifts=shifts,
         )
+
+    def rewritten(
+        path: str, content: Mapping[str, Any], given: Sequence[str], component: str | None
+    ) -> BoundDocument:
+        document = compile_document(path, json.dumps(content).encode(), files.tspan, at_start)
+        paths.append(f"{path} (with switching surfaces)")
+        return bound_as(path, document, len(paths) - 1, given, component)
+
+    def held_on_a_side(
+        name: str,
+        document: BoundDocument,
+        given: Sequence[str],
+        component: str | None,
+        *,
+        reductions: bool = False,
+    ) -> BoundDocument | None:
+        """Return a document of an operator with its comparisons shifted, if it has any.
+
+        `given` are the observeds that it takes, and `component` is as in `bound`.
+        """
+        path, own = document.path, sorted(sites_of[name])
+        content = json.loads(files.documents[path].content)
+        content = with_shifts(content, sites, own, reductions=reductions)
+        if content is None:
+            return None
+        made = rewritten(path, content, [*given, *map(shift_name, own)], component)
+        if component is not None and made.blocks != document.blocks:
+            raise ConfigError(f"{path} has other fields with its comparisons shifted")
+        return made
 
     def explain_surface(slot: int) -> str:
         number = bisect_right(first_slots, slot) - 1
@@ -374,10 +395,13 @@ def plan_problem(files: "PlanFiles", data: Mapping[str, DataBuffer]) -> Problem:
                 else None
             ),
         )
-        # The adjoint of a `solve` node is not implemented, but that of a `coupled` one is.
-        if files.config.adjoint is None or name not in with_adjoint:
-            return made
-        return differentiated(made)
+        return made if files.config.adjoint is None else differentiated(made)
+
+    def product_document(entry: Mapping[str, Any], product: str, path: str) -> ProductDocument:
+        kind = DOCUMENT_KINDS[product]
+        given = (*_observeds(entry), *product_inputs(entry, kind))
+        document = bound(path, given, component_of(kind))
+        return bind_product(entry, product, document, layout, tuple(parameters))
 
     def differentiated(operator: PlannedOperator) -> DifferentiatedOperator:
         """Return an operator with the products of its derivatives that the plan has."""
@@ -389,11 +413,25 @@ def plan_problem(files: "PlanFiles", data: Mapping[str, DataBuffer]) -> Problem:
         products = {}
         for product, kind in DOCUMENT_KINDS.items():
             path = _find(files, name, kind)
-            if path is None or (product in OF_PARAMETERS and not by_parameters):
+            if path is None or product == OF_BOUNDS:
                 continue
-            given = (*_observeds(entry), *product_inputs(entry, kind))
-            document = bound(path, given, component_of(kind))
-            products[product] = bind_product(entry, product, document, layout, tuple(parameters))
+            if product in OF_PARAMETERS and not by_parameters:
+                continue
+            products[product] = product_document(entry, product, path)
+        if operator.switches is not None:
+            switches, shifted = operator.switches, {}
+            if whole is not None and whole.path not in switches.shifted:
+                shifted[whole.path] = held_on_a_side(name, whole, _observeds(entry), "JacobianEval")
+            for product, made in products.items():
+                kind = DOCUMENT_KINDS[product]
+                given = (*_observeds(entry), *product_inputs(entry, kind))
+                shifted[made.document.path] = held_on_a_side(
+                    name, made.document, given, component_of(kind), reductions=True
+                )
+            added = {path: document for path, document in shifted.items() if document}
+            operator = replace(
+                operator, switches=replace(switches, shifted={**switches.shifted, **added})
+            )
         return DifferentiatedOperator.of(operator, tuple(parameters), whole, products)
 
     def frozen_operator(name: str, observeds: Sequence[str]) -> PlannedOperator | None:
@@ -423,6 +461,10 @@ def plan_problem(files: "PlanFiles", data: Mapping[str, DataBuffer]) -> Problem:
                 frozen=frozen_operator(name, listed),
                 unknowns=tuple(state.name for state in operators[name].written) if both else (),
             )
+            if (of_bounds := _find(files, name, DOCUMENT_KINDS[OF_BOUNDS])) is not None:
+                product = product_document(entry, OF_BOUNDS, of_bounds)
+                names = {each: f"{_VALUES}.frozen_{i}" for i, each in enumerate(listed, 1)}
+                observeds = DifferentiatedObserveds.of(observeds, product, names)
         if held := entry.get("invariant", ()):
             invariant = sampler(_path(files, name, "invariant"), held)
         limits = {
@@ -508,9 +550,6 @@ def plan_problem(files: "PlanFiles", data: Mapping[str, DataBuffer]) -> Problem:
             limit_readers=readers("limit", limit_names),
         )
 
-    with_adjoint = {
-        name for name, node in _uses(files.config.schedule) if not isinstance(node, SolveNode)
-    }
     operators = {name: operator(name) for name in names}
     algebraic = {name: algebraic_equations(name) for name in names if kinds[name] == "residual"}
     planned_maps = {name: planned_map(name) for name in map_names}

@@ -56,12 +56,20 @@ class AdjointEquations:
     wants_p: bool
     """Whether the derivative with respect to the parameters is asked for. If not, it is
     zero."""
+    held: jax.Array | None = None
+    """The parameters with the shifts after them that hold each switching surface on the side
+    that the step was taken on, for a leaf that locates surfaces."""
     integrand: jax.Array | None = None
     """The gradient, over the leaf's states, of the functional that the leaf integrates."""
 
     def place(self, u: jax.Array) -> jax.Array:
         """Return a model state with the leaf's states `u` in it."""
         return self.model.at[self.states].set(u)
+
+    @property
+    def given(self) -> jax.Array:
+        """The parameters as the operators receive them."""
+        return self.p if self.held is None else self.held
 
     def only(self, chosen: Sequence[bool]) -> "AdjointEquations":
         """Return the equations with those operators for which `chosen` holds, in order."""
@@ -76,7 +84,7 @@ class AdjointEquations:
 
         Without `of_state` the one with respect to the state is not formed, and is zero.
         """
-        arguments = self.place(u), self.p, *self.forcing.at(t)
+        arguments = self.place(u), self.given, *self.forcing.at(t)
         return self._sum(
             lambda op, part: call_operator(op.vjp_u, *arguments, w[part]) if of_state else None,
             lambda op, part: call_operator(op.vjp_p, *arguments, w[part]),
@@ -87,7 +95,7 @@ class AdjointEquations:
 
         Each row of `mu` and of `v` covers the leaf's states, `u` among them.
         """
-        arguments = self.place(u), self.p, *self.forcing.at(t)
+        arguments = self.place(u), self.given, *self.forcing.at(t)
         whole = jnp.zeros((v.shape[0], self.model.size), v.dtype).at[:, self.states].set(v)
         return self._sum(
             lambda op, part: (
@@ -98,7 +106,7 @@ class AdjointEquations:
 
     def of_time_derivative(self, u: jax.Array, t: jax.Array, w: jax.Array) -> Cotangents:
         """Return the gradient of the product of `w` with the partial time derivative."""
-        arguments = self.place(u), self.p, *self.forcing.at(t)
+        arguments = self.place(u), self.given, *self.forcing.at(t)
         return self._sum(
             lambda op, part: (
                 call_operator(op.ft_vjp_u, *arguments, w[part]) if op.depends_on_t else None

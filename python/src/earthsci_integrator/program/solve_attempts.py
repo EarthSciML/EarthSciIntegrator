@@ -153,7 +153,7 @@ type _Values = Mapping[str, jax.Array]
 
 
 @dataclass(frozen=True, eq=False)
-class _Quantity:
+class Quantity:
     """A bound or a scale of each unknown."""
 
     parts: tuple[tuple[int, Bound | np.ndarray], ...]
@@ -188,7 +188,7 @@ def _quantity(
     equations: AlgebraicEquations,
     parameters: Sequence[str],
     node: str,
-) -> _Quantity:
+) -> Quantity:
     """Resolve what `sources` names. A parameter comes before an observed, and that before an
     array parameter (spec/run-config.md §4.10)."""
     sizes = equations.observeds.sizes if equations.observeds is not None else {}
@@ -209,7 +209,7 @@ def _quantity(
                     f"elements, not {state.size}"
                 )
         parts.append((state.size, source))
-    return _Quantity(tuple(parts), absent, {name: i for i, name in enumerate(parameters)})
+    return Quantity(tuple(parts), absent, {name: i for i, name in enumerate(parameters)})
 
 
 class _Limits(NamedTuple):
@@ -316,9 +316,9 @@ class Invocation:
     """One, or several of which `equations` then says nothing."""
     equations: AlgebraicEquations
     states: tuple[StateVariable, ...]
-    lower: _Quantity
-    upper: _Quantity
-    scale: _Quantity
+    lower: Quantity
+    upper: Quantity
+    scale: Quantity
 
     @classmethod
     def of(cls, node: SolveNode, context: BuildContext) -> "Invocation":
@@ -575,6 +575,30 @@ class Invocation:
         )
 
     # The equations and the methods
+
+    def on_active_set(
+        self,
+        u: jax.Array,
+        p: jax.Array,
+        t: jax.Array,
+        forcing: Forcing,
+        lower: jax.Array,
+        upper: jax.Array,
+    ) -> RightHandSide:
+        """Return the equations of the solution whose unknowns `lower` and `upper` are at their
+        bounds (spec/adjoint.md §4.6), as `residual` does. `p` is as the recovery scaled it."""
+        system = self._system(self.node.method, u, t, forcing, {})
+
+        def equations(z: jax.Array, _: jax.Array) -> Evaluation:
+            made = system.residual(z, p)
+            values: _Values = {}
+            if self._needs_values:
+                assert system.observeds is not None
+                values = system.observeds(z, p).values
+            below, above = z - self.lower(p, values), z - self.upper(p, values)
+            return made._replace(value=jnp.where(lower, below, jnp.where(upper, above, made.value)))
+
+        return equations
 
     def residual(self, u: jax.Array, p: jax.Array, t: jax.Array, forcing: Forcing) -> RightHandSide:
         """Return the equations at a model state as a function of the unknowns and the time `t`."""

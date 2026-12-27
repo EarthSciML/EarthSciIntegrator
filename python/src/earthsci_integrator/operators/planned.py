@@ -180,13 +180,16 @@ class PlannedOperator:
         self, document: BoundDocument, u: jax.Array, p: jax.Array, t: jax.Array, forcing: Forcing
     ) -> Evaluation:
         """Evaluate a document with the observeds that this operator is given."""
-        values = self.values
-        if self.switches is not None and p.size > document.model_parameters:
-            shifts = p[document.model_parameters :]
-            own = {name: shifts[places] for name, places in self.switches.shifts.items()}
-            values = {**values, **own}
+        values = {**self.values, **self._shifts(document, p)}
         self._require_values(document, values)
         return document(u, p, t, forcing, values)
+
+    def _shifts(self, document: BoundDocument, p: jax.Array) -> dict[str, jax.Array]:
+        """Return the shifts that follow the parameters, by the states of a document for them."""
+        if self.switches is None or p.size == document.model_parameters:
+            return {}
+        shifts = p[document.model_parameters :]
+        return {name: shifts[places] for name, places in self.switches.shifts.items()}
 
     def _require_values(self, document: BoundDocument, values: Mapping[str, jax.Array]) -> None:
         if missing := set(document.observeds) - values.keys():

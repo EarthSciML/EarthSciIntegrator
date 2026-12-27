@@ -764,7 +764,9 @@ def describe_failure(status: Status, context: BuildContext) -> Failure:
     if status.code == ReturnCode.Unsupported:
         obstacle, first, second, _ = status.details.tolist()
         explain = context.problem.explain_surface or "number {}".format
-        what = describe_obstacle(Obstacle(obstacle), first, second, explain)
+        what = describe_obstacle(
+            Obstacle(obstacle), first, second, explain, for_adjoint=context.for_adjoint
+        )
         raise UnsupportedError(f"{what}, met at t = {float(status.node_t)}", node)
     macro_step, time = int(status.macro_index), float(status.node_t)
     unit = int(status.unit) if status.unit >= 0 else None
