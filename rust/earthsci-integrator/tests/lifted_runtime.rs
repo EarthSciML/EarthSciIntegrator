@@ -711,6 +711,24 @@ fn each_loader_refuses_the_other_plans() {
     assert!(e.contains("lift axes"), "{e}");
 }
 
+/// A name given as an array parameter that no document declares as one, a
+/// state's too, is refused as it is for an ordinary plan.
+#[test]
+fn a_name_that_is_no_array_parameter_is_refused() {
+    let files = lifted_files("names");
+    let load = |names: &[&str]| {
+        let names: Vec<String> = names.iter().map(|n| n.to_string()).collect();
+        load_lifted_plan_files_with_array_inputs::<f64>(&files, &DataOptions::default(), &names)
+    };
+    assert!(load(&["Column.profile"]).is_ok());
+    let e = load(&["Column.profile", "Column.T", "Column.none"]);
+    let e = e.err().unwrap().to_string();
+    assert!(
+        e.contains("array parameters Column.T, Column.none are named"),
+        "{e}"
+    );
+}
+
 /// A solve reads the array its scale names when the plan is loaded, so it
 /// cannot be one value per cell.
 #[test]

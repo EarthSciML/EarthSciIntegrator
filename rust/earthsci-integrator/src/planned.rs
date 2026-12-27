@@ -8342,14 +8342,8 @@ fn load_plan_impl<T: Scalar>(
     // declares, and a run may set only those.
     {
         let (names, declared) = (&host_slots.names, files.declared.borrow());
-        let missing: Vec<&str> = names.difference(&declared).map(String::as_str).collect();
-        if !missing.is_empty() {
-            return Err(cfg(format!(
-                "the array parameters {} are named as set at run time, and no document of the plan declares one as a shaped parameter with a value and no `update`",
-                missing.join(", ")
-            )));
-        }
         timeline.name_array_inputs(names.clone(), declared.clone());
+        timeline.check_array_inputs(names)?;
     }
     let plan = LoadedPlan {
         problem,
