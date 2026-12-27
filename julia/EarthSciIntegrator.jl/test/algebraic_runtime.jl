@@ -36,6 +36,12 @@ _algebraic_golden(fixture, case) = joinpath(PFIX, fixture, "$case.golden")
 # Several solver settings use the same residual and Jacobian documents.
 const ALGEBRAIC_DOCUMENT_CACHE = Dict()
 
+function _separate_residual(i)
+    F = i.frozen
+    F2 = AR.FrozenDocs(F.names, F.observeds, F.jac, F.nf, F.tolf, F.fdofs, F.points)
+    return AR.AlgebraicInfo(i.dofs, i.names, i.lower, i.upper, F2, i.blocks, i.doc, i.extents, i.vjp, i.fvjp, i.elems, i.keep)
+end
+
 """Run the fixture's checked plan and return the run and its problem."""
 function _run_case(fixture, case)
     run, pp = AR.build_plan_run(_algebraic_golden(fixture, case); cache = ALGEBRAIC_DOCUMENT_CACHE)
@@ -658,15 +664,19 @@ end
             @test isapprox(o.z, want; atol = 1.0e-12)
             node.cells === nothing && continue
             # The cells evaluated in one call are a setting, which changes no value.
+            op = only(node.ops)
+            sets = AR._relax_sets(node.method, op)
+            info2 = _separate_residual(node.info)
             batch = AR.RELAX_BATCH_CELLS[]
             for n in (1, 2 * batch)
                 AR.RELAX_BATCH_CELLS[] = n
-                cells = try
-                    AR.relax_cells(only(node.ops), node.info, AR._relax_sets(node.method, only(node.ops)))
+                cells, cells2 = try
+                    AR.relax_cells(op, node.info, sets), AR.relax_cells(op, info2, sets)
                 finally
                     AR.RELAX_BATCH_CELLS[] = batch
                 end
-                @test cells.fcp.lanes.C == n
+                @test cells.fcp.lanes.C == cells.bcp.lanes.C == n
+                @test cells2.fcp.lanes.C == cells2.rcp.lanes.C == n
                 b = AR.run_solve(node.ops, node.info, u, run.p, 0.0, node.method, init, init, pp.prob.pnames; cells)
                 @test reinterpret(UInt64, b.z) == reinterpret(UInt64, o.z) && b.iterations == o.iterations
             end
@@ -775,9 +785,7 @@ end
         F = node.info.frozen
         @test F.gives_residual
         # The same documents, read as two: G from the residual document.
-        F2 = AR.FrozenDocs(F.names, F.observeds, F.jac, F.nf, F.tolf, F.fdofs, F.points)
-        i = node.info
-        info2 = AR.AlgebraicInfo(i.dofs, i.names, i.lower, i.upper, F2, i.blocks, i.doc, i.extents, i.vjp, i.fvjp, i.elems, i.keep)
+        info2 = _separate_residual(node.info)
         sets = AR._relax_sets(node.method, only(node.ops))
         cells2 = AR.relax_cells(only(node.ops), info2, sets)
         if node.cells !== nothing
