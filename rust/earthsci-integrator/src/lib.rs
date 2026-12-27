@@ -27,6 +27,7 @@ pub(crate) mod kept_chord;
 pub mod kept_steps;
 pub mod lanes;
 pub mod leaf;
+pub mod lifted;
 mod locate;
 pub mod operator;
 mod output;
