@@ -24,13 +24,25 @@ const LANE_CALLS = LaneCalls(true, [4, 8], false)
 const LANE_STATS = [Threads.Atomic{Int}(0) for _ in 1:3]
 
 """
+A document's program at the cells of a batch, built for passes of `size`
+cells, with its workspace. The fields have no concrete type: the programs are
+large immutable objects, which a typed field would copy at every use.
+"""
+struct PassProgram
+    size::Int
+    program::Any
+    work::Any
+end
+
+"""
 A document's program at the cells of a batch: its build at each size of a pass
-(`programs`, by size, with a workspace), the buffers `w` that every lane fills
+(`programs`, ascending), the buffers `w` that every lane fills
 at its own cell, each lane's parameters `P`, and `own`, the program's
 parameters that a lane may have for itself, those bound to a step length.
 """
 mutable struct SharedCall
-    const programs::Vector{Pair{Int, Tuple{Any, Any}}}
+    const programs::Vector{PassProgram}
+    const lanes::Any                 # the lane program of the largest size
     const w::DocWorkspace
     const own::Vector{Int}
     const P::Vector{Vector{Float64}}
@@ -221,9 +233,9 @@ function _shared_call(b::LaneBatch, d::PlanDocument, gc::GroupCellProgram)
         entry = try
             programs = map(sizes) do chunk
                 cp = EarthSciAST.cell_program(d.prog, gc.sets; chunk, inputs = names[own])
-                Pair{Int, Tuple{Any, Any}}(chunk, (cp, EarthSciAST.rhs_workspace(cp)))
+                PassProgram(chunk, cp, EarthSciAST.rhs_workspace(cp))
             end
-            (programs, DocWorkspace(d.prog, d.nslots, length(d.pidx)))
+            (programs, last(programs).program.lanes, DocWorkspace(d.prog, d.nslots, length(d.pidx)))
         catch err
             err isa EarthSciAST.EarthSciASTError || rethrow()
             nothing
@@ -233,8 +245,8 @@ function _shared_call(b::LaneBatch, d::PlanDocument, gc::GroupCellProgram)
         lock(() -> push!(free, nothing), shared.lock)
         return nothing
     end
-    programs, w = entry
-    return SharedCall(programs, w, own, [zeros(length(d.pidx)) for _ in b.lanes], false)
+    programs, lanes, w = entry
+    return SharedCall(programs, lanes, w, own, [zeros(length(d.pidx)) for _ in b.lanes], false)
 end
 
 # The programs and buffers of a batch that ended, for the next one.
@@ -242,7 +254,7 @@ function _release_calls!(b::LaneBatch, programs::CellPrograms)
     for (pool, c) in b.calls
         c === nothing && continue
         shared = programs.progs[pool]::SharedCellProgram
-        lock(() -> push!(shared.lanes[(c.own, _lane_sizes(b))], (c.programs, c.w)), shared.lock)
+        lock(() -> push!(shared.lanes[(c.own, _lane_sizes(b))], (c.programs, c.lanes, c.w)), shared.lock)
     end
     return nothing
 end
@@ -286,13 +298,13 @@ function _lanes_rhs!(c::SharedCall, ls::Vector{GroupLane}, width::Int)
     at(k) = ls[k <= length(ls) ? k : 1]
     n = max(width, length(ls))
     p, w = c.P[ls[1].index], c.w
-    for (size, part) in lane_passes(first.(c.programs), n)
+    for (size, part) in lane_passes([x.size for x in c.programs], n)
         if length(part) == 1
             # As the group's own evaluation, whose program has one place.
             _alone!(at(only(part)), c)
             continue
         end
-        cp, cw = last(c.programs[size])
+        cp, cw = c.programs[size].program, c.programs[size].work
         cells = reduce(hcat, [at(k).program.cells for k in part])
         if c.uniform
             EarthSciAST.rhs!(w.du, cp, cw, w.U, w.aux, p, ls[1].time, ls[1].set, cells)
@@ -351,7 +363,7 @@ function refuses_lane_values(c::SharedCall, ls)
     a = ls[1]
     p = c.P[a.index]
     all(l -> _bits(l.time) == _bits(a.time) && all(j -> _bits(c.P[l.index][j]) == _bits(p[j]), c.own), ls) && return false
-    lp, n = first(last(last(c.programs))).lanes, length(ls)
+    lp, n = c.lanes, length(ls)
     try
         EarthSciAST._lane_check_times(lp, Float64[l.time for l in ls], n, n)
         EarthSciAST._lane_check_inputs(lp, p, Float64[c.P[l.index][j] for j in c.own, l in ls], n)

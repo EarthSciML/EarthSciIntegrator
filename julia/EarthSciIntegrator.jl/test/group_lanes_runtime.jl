@@ -205,34 +205,36 @@ end
         _gl_same(runs...)
     end
 
-    @testset "a failed call" begin
-        function served(bad, together; around = (f, i) -> f())
-            p = _GLProgram(bad, together, Vector{Int}[])
-            w = GL.DocWorkspace(d.prog, 3, 1)
-            w.U .= [1.0, 2.0, 3.0]
-            c = GL.SharedCall([64 => (p, nothing)], w, Int[], [[0.5] for _ in 1:3], false)
-            shared = GL.SharedCellProgram(p, Any[], ReentrantLock())
-            set = Ref(0)
-            outcomes = Vector{Any}(nothing, 3)
-            GL.run_lanes(3, bound, programs) do i
-                outcomes[i] = try
-                    gc = GL.GroupCellProgram(shared, ["cell"], fill(Int32(i), 1, 1), Tuple{Vector{Int}, Union{Nothing, Vector{Int}}, Vector{Tuple{Int, Int}}}[])
-                    around(() -> GL.lane_rhs!(c, gc, 0.0, set), i)
-                    w.du[i]
-                catch e
-                    e
-                end
+    # Three lanes that each evaluate a program at their own cell, `around` that evaluation: what each gives, and the program's calls.
+    function served(around, bad, together)
+        p = _GLProgram(bad, together, Vector{Int}[])
+        w = GL.DocWorkspace(d.prog, 3, 1)
+        w.U .= [1.0, 2.0, 3.0]
+        c = GL.SharedCall([GL.PassProgram(64, p, nothing)], nothing, w, Int[], [[0.5] for _ in 1:3], false)
+        shared = GL.SharedCellProgram(p, Any[], ReentrantLock())
+        set = Ref(0)
+        outcomes = Vector{Any}(nothing, 3)
+        GL.run_lanes(3, bound, programs) do i
+            outcomes[i] = try
+                gc = GL.GroupCellProgram(shared, ["cell"], fill(Int32(i), 1, 1), Tuple{Vector{Int}, Union{Nothing, Vector{Int}}, Vector{Tuple{Int, Int}}}[])
+                around(() -> GL.lane_rhs!(c, gc, 0.0, set), i)
+                w.du[i]
+            catch e
+                e
             end
-            return outcomes, p.calls
         end
-        values, calls = served(Int[], false)
+        return outcomes, p.calls
+    end
+
+    @testset "a failed call" begin
+        values, calls = served((f, i) -> f(), Int[], false)
         @test values == [2.0, 4.0, 6.0] && calls == [[1, 2, 3]]
         # Each alone, then the others together, then the one at fault again.
-        values, calls = served([2], false)
+        values, calls = served((f, i) -> f(), [2], false)
         @test values[[1, 3]] == [2.0, 6.0] && values[2] isa _GLError
         @test calls == [[1, 2, 3], [1], [2], [3], [1, 3], [2]]
         # No lane fails alone: neither result is taken.
-        values, calls = served(Int[], true)
+        values, calls = served((f, i) -> f(), Int[], true)
         @test all(e -> e isa GL.ConfigError && occursin("the run takes neither", e.msg), values)
         @test calls == [[1, 2, 3], [1], [2], [3]]
 
@@ -246,7 +248,7 @@ end
         for (before, after, at) in ((none, none, 0), (none, (2, 3), 3), ((2, 1), none, 1), ((2, 4), none, 4))
             node(i, f) = _GLNode("lane $i", i, before[1] == i ? before[2] : 0, after[1] == i ? after[2] : 0, f)
             u = zeros(4)
-            values, _ = served(Int[], false; around = (f, i) -> checked(node(i, f), u))
+            values, _ = served((f, i) -> checked(node(i, f), u), Int[], false)
             @test values[[1, 3]] == [2.0, 6.0]
             if at == 0
                 @test values[2] == 4.0 && u == [2.0, 4.0, 6.0, 0.0]
@@ -255,6 +257,31 @@ end
                 @test values[2] isa ErrorException && values[2].msg == alone.value.msg
                 @test occursin("lane 2", values[2].msg) && occursin("DOF $at,", values[2].msg)
             end
+        end
+    end
+
+    @testset "the lanes share a bound parameter vector, and each finds its own step length after a wait" begin
+        shared = Dict{Tuple{String, Bool}, Tuple{Any, Any}}()
+        ctx = GL.ExecCtx(1, 1.0, Dict{String, Int}(), GL.ForwardMode(GL.Tape(), Dict{String, GL.ControllerState}()))
+        p, seen, vectors = [7.0, 0.0, 0.0], Dict(i => Any[] for i in 1:3), Any[]
+        served(Int[], false) do evaluate, i
+            tls = task_local_storage()
+            tls[:esi_group_owned], tls[:esi_group_params] = true, shared
+            at(h; step) = GL.group_bound_params(ctx, "leaf", p, [(2, :leaf), (3, :node)], h, 10.0 * i, 1.0; step)
+            held, step = at(1.0 * i; step = false), at(0.5 * i; step = true)
+            push!(vectors, held, step)
+            evaluate()
+            push!(seen[i], copy(held), copy(step))
+            # A new step length takes the place of the one before.
+            at(0.25 * i; step = true)
+            evaluate()
+            push!(seen[i], copy(held), copy(step))
+        end
+        @test length(unique(objectid, vectors)) == 2
+        @test p == [7.0, 0.0, 0.0]
+        for i in 1:3
+            held = [7.0, 1.0 * i, 10.0 * i]
+            @test seen[i] == [held, [7.0, 0.5 * i, 10.0 * i], held, [7.0, 0.25 * i, 10.0 * i]]
         end
     end
 
