@@ -6129,17 +6129,20 @@ mod relax_cell_tests {
         let nz = run.z.len();
         let off = |run: &RelaxRun, i: usize| run.stopped[s.of[i]];
         let Some(snapped) = snapped else {
-            let mut any = false;
-            for i in (0..nz).filter(|&i| !off(run, i)).collect::<Vec<_>>() {
+            let on: Vec<usize> = (0..nz).filter(|&i| !off(run, i)).collect();
+            for &i in &on {
                 let (z, g) = (run.z[i], run.g[i]);
                 let out = (z <= run.l[i] && g < 0.0) || (z >= run.h[i] && g > 0.0);
                 run.rate[i] = if out { 0.0 } else { g };
                 run.phi[i] = s.meas[i].map_or(run.rate[i], |(k, e)| run.vals[k][e]);
-                if !(run.rate[i].is_finite() && run.phi[i].is_finite()) {
-                    return (Some(RelaxEnd::NotFinite), false);
-                }
-                run.z_start[i] = z;
-                if s.snap[i].is_some_and(|(k, e)| run.vals[k][e] != 0.0) && z > run.l[i] {
+            }
+            if !(on.iter()).all(|&i| run.rate[i].is_finite() && run.phi[i].is_finite()) {
+                return (Some(RelaxEnd::NotFinite), false);
+            }
+            let mut any = false;
+            for &i in &on {
+                run.z_start[i] = run.z[i];
+                if s.snap[i].is_some_and(|(k, e)| run.vals[k][e] != 0.0) && run.z[i] > run.l[i] {
                     (run.z[i], run.rate[i], run.phi[i]) = (run.l[i], 0.0, 0.0);
                     any = true;
                 }
