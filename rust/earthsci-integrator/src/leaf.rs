@@ -672,6 +672,10 @@ pub struct LeafSpec<T: Scalar> {
     pub dt_mode: DtMode,
     /// Tolerances over the leaf's state vector.
     pub tol: Tolerances,
+    /// What a named `control.abstol` gives of `tol`, evaluated once at each
+    /// invocation's start (spec/run-config.md §4.2,
+    /// [`LeafSpec::tolerances`]).
+    pub named_abstol: Option<Arc<crate::abstol::NamedAbstol>>,
     pub controller: Option<Controller>,
     pub dt0: Option<f64>,
     pub dtmin: f64,
@@ -1345,13 +1349,63 @@ impl<T: Scalar> LeafSpec<T> {
         }
     }
 
+    /// The tolerances of one invocation that starts at `t` from the leaf
+    /// state `x`, with `model` the model state (empty when the leaf writes
+    /// every DOF): a named absolute tolerance's values there, held for the
+    /// whole invocation (spec/run-config.md §4.2).
+    pub(crate) fn tolerances(
+        &self,
+        x: &[T],
+        model: &[T],
+        p: &[f64],
+        t: f64,
+    ) -> Result<std::borrow::Cow<'_, Tolerances>, Error> {
+        // The model state holds the leaf's start state at its DOFs.
+        let u = if self.is_partial() { model } else { x };
+        crate::abstol::NamedAbstol::at(
+            self.named_abstol.as_deref(),
+            &self.tol,
+            &|j| u[j].to_f64(),
+            u.len(),
+            p,
+            t,
+            &format!("leaf {}", self.id),
+            &|j| self.dof_names.describe(j),
+        )
+    }
+
+    /// [`tolerances`](Self::tolerances) for a lane, whose start state `x`
+    /// is not in `model`: the calls place it there only while they run.
+    fn tolerances_over(
+        &self,
+        x: &[T],
+        model: &RefCell<&mut [T]>,
+        p: &[f64],
+        t: f64,
+    ) -> Result<std::borrow::Cow<'_, Tolerances>, Error> {
+        let u = model.borrow();
+        crate::abstol::NamedAbstol::at(
+            self.named_abstol.as_deref(),
+            &self.tol,
+            &|j| match self.dofs.binary_search(&j) {
+                Ok(i) => x[i].to_f64(),
+                Err(_) => u[j].to_f64(),
+            },
+            u.len(),
+            p,
+            t,
+            &format!("leaf {}", self.id),
+            &|j| self.dof_names.describe(j),
+        )
+    }
+
     /// §7's error norm of an attempt's error estimate. A `shard` unit leaf
     /// also keeps each cell's squared ratios of the norm, as the attempt's
     /// candidate for the re-sharding signal (spec/partitioning.md §6.2) when
     /// it is the attempt's first error norm or larger than the candidate (a
     /// method whose estimate is the larger of two norms, the first on a tie).
-    fn error_norm_noting(&self, e: &[f64], un: &[T], unew: &[T]) -> f64 {
-        let v = error_norm(e, un, unew, &self.tol);
+    fn error_norm_noting(&self, tol: &Tolerances, e: &[f64], un: &[T], unew: &[T]) -> f64 {
+        let v = error_norm(e, un, unew, tol);
         let Some(st) = &self.unit else { return v };
         let Ok(mut sg) = st.signal.lock() else {
             return v;
@@ -1364,11 +1418,11 @@ impl<T: Scalar> LeafSpec<T> {
         sg.scratch.iter_mut().for_each(|x| *x = 0.0);
         // Unit index j = species·m + cell: per cell, the species in order.
         for (j, ((&ej, u0), u1)) in e.iter().zip(un).zip(unew).enumerate() {
-            if !self.tol.counts(j) {
+            if !tol.counts(j) {
                 continue;
             }
             let mx = u0.to_f64().abs().max(u1.to_f64().abs());
-            let r = ej / (self.tol.abstol[j] + self.tol.reltol * mx);
+            let r = ej / (tol.abstol[j] + tol.reltol * mx);
             sg.scratch[j % m] += r * r;
         }
         std::mem::swap(&mut sg.cand, &mut sg.scratch);
@@ -2149,6 +2203,11 @@ impl<T: Scalar> LeafSpec<T> {
         mut compact_steps: Option<&mut Vec<CompactStepData<T>>>,
     ) -> Result<LeafOutcome<T>, Error> {
         let LeafWork { m: w, fsal, .. } = lw;
+        let tol = match &background {
+            Background::Copy(bg) => self.tolerances(u, bg, call.p, call.t0)?,
+            Background::Shared(model) => self.tolerances(u, model, call.p, call.t0)?,
+        };
+        let tol: &Tolerances = &tol;
         let mut b = match background {
             Background::Copy(bg) => self.bound(bg),
             Background::Shared(model) => self.bound_shared(model),
@@ -2252,7 +2311,7 @@ impl<T: Scalar> LeafSpec<T> {
             match (&self.method, w) {
                 (LeafMethod::Erk(m), MethodWork::Erk(w)) => {
                     let mut norm =
-                        |e: &[f64], un: &[T], unew: &[T]| self.error_norm_noting(e, un, unew);
+                        |e: &[f64], un: &[T], unew: &[T]| self.error_norm_noting(tol, e, un, unew);
                     let norm: Option<&mut NormFn<'_, T>> =
                         if want_err { Some(&mut norm) } else { None };
                     let e = m.step(w, &mut f, u, t, h, reuse.map(|_| fsal), norm);
@@ -2319,8 +2378,9 @@ impl<T: Scalar> LeafSpec<T> {
                         };
                         let ft: Option<&mut RhsFn<'_, T>> =
                             if forms_ft { Some(&mut ftf) } else { None };
-                        let mut norm =
-                            |e: &[f64], un: &[T], unew: &[T]| self.error_norm_noting(e, un, unew);
+                        let mut norm = |e: &[f64], un: &[T], unew: &[T]| {
+                            self.error_norm_noting(tol, e, un, unew)
+                        };
                         let norm: Option<&mut NormFn<'_, T>> =
                             if want_err { Some(&mut norm) } else { None };
                         let f0 = reuse.map(|_| fsal);
@@ -2441,10 +2501,9 @@ impl<T: Scalar> LeafSpec<T> {
                         }
                     };
                     let mut nrm =
-                        |e: &[f64], un: &[T], unew: &[T]| self.error_norm_noting(e, un, unew);
+                        |e: &[f64], un: &[T], unew: &[T]| self.error_norm_noting(tol, e, un, unew);
                     // Newton increments are never the signal's (§6.2).
-                    let mut inc =
-                        |e: &[f64], un: &[T], unew: &[T]| error_norm(e, un, unew, &self.tol);
+                    let mut inc = |e: &[f64], un: &[T], unew: &[T]| error_norm(e, un, unew, tol);
                     w.reuse = call.reuse_factor;
                     w.keep_stages = call.record_stages || self.integrand.is_some();
                     let o = m.step(
@@ -2626,7 +2685,7 @@ impl<T: Scalar> LeafSpec<T> {
                         // Capped at the first stop, as OrdinaryDiffEqCore's
                         // _determine_initdt does (spec/methods.md §9).
                         dtmax: dtmax.min(stops.next_after(t0).0 - t0),
-                        tol: &self.tol,
+                        tol,
                         order: self.method.order(),
                         small: 1e-6,
                     };

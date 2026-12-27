@@ -534,6 +534,7 @@ const FIXTURES = joinpath(@__DIR__, "..", "..", "..", "tests", "conformance", "r
             "column_runtime.jl",
             "cell_block_runtime.jl",
             "map_limit_runtime.jl",
+            "named_abstol_runtime.jl",
             "subcycle_groups_runtime.jl",
             "held_outside_group_runtime.jl",
             "tolerance_trials_runtime.jl",

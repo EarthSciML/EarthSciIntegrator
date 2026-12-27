@@ -423,6 +423,7 @@ impl<T: Scalar> ScopePlan<T> {
                     (0..n * m).map(|k| tp.skip[k / m]).collect()
                 },
             },
+            named_abstol: None,
             controller: tp.controller.clone(),
             dt0: tp.dt0,
             dtmin: tp.dtmin,
@@ -724,6 +725,8 @@ pub(crate) fn invoke_sampled<T: Scalar>(
     if persist.units.len() != units.len() {
         persist.units = units.iter().map(|_| leaf.initial_persist()).collect();
     }
+    // One evaluation for every unit, whose cells take their own values.
+    let tol = leaf.tolerances(&leaf.gather(u), u, call.p, call.t0)?;
     let bg = Arc::new(u.to_vec());
     let samples = sample
         .filter(|_| !call.stops.is_empty())
@@ -816,6 +819,11 @@ pub(crate) fn invoke_sampled<T: Scalar>(
                 .flat_map(|s| cells.iter().map(move |&c| leaf.dofs[s * nc + c]))
                 .collect();
             let mut x: Vec<T> = model_dofs.iter().map(|&d| bg[d]).collect();
+            if leaf.named_abstol.is_some() {
+                for (k, a) in unit.tol.abstol.iter_mut().enumerate() {
+                    *a = tol.abstol[k / m * nc + cells[k % m]];
+                }
+            }
             // The integrand's DOFs among the unit's, ascending.
             unit.integrand = leaf.integrand.as_ref().map(|(_, w)| {
                 let local = (0..n)

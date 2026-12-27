@@ -259,7 +259,7 @@ function restrict_problems(prob::ToyProblem, keeps::Vector{Vector{Int}})
             prob.name, prob.N, prob.u0, prob.p, prob.pnames, prob.tspan,
             Dict{String, AbstractOperator}(k => o[γ] for (k, o) in ops), maps[γ], prob.variables,
             prob.invariants, prob.exact, prob.stiff, Dict{String, Any}(k => i[γ] for (k, i) in alg),
-            Dict{String, Any}(k => GroupLimit(l, γ, n) for (k, l) in prob.limits), prob.switching
+            Dict{String, Any}(k => GroupLimit(l, γ, n) for (k, l) in prob.limits), prob.switching, prob.dims, nothing, nothing, prob.abstols
         )
     end
 end
@@ -311,7 +311,8 @@ spec/methods.md §18, D196): per group, its child restricted to the group,
 its limits at the group, the error elements (the group's elements of the
 states its leaves write) and its leaves' controllers, which are the group's
 own; `after`, `resolution` as an adaptive subcycle's; `tol` the
-`(reltol, abstol per model DOF)` of `tolerance`, or `nothing`; `hold` its
+`(reltol, abstol per model DOF, per group what a named abstol gives of it)`
+of `tolerance`, or `nothing`; `hold` its
 trial-held observeds (D209), `locate` its located regimes (D212) or
 `nothing`, and `order` the child's order ([`_child_order`](@ref), D210).
 """
@@ -323,7 +324,7 @@ mutable struct GroupedSubcycleNode <: Node
     resolution::Any
     keep_chords::Bool
     after::Int
-    tol::Union{Nothing, Tuple{Float64, Vector{Float64}}}
+    tol::Union{Nothing, Tuple{Float64, Vector{Float64}, Vector{Any}}}
     reuse_jacobian::Symbol           # tolerance.reuse_jacobian: :off, :start (D219) or :trial (D273)
     hold::Vector{String}
     locate::Any                      # a GroupLocate, or nothing
@@ -533,14 +534,10 @@ function build_grouped_subcycle(spec::AbstractDict, prob::ToyProblem, id::String
         t = spec["tolerance"]
         reltol = Float64(get(t, "reltol", 1.0e-3))
         at = get(t, "abstol", 1.0e-6)
-        abstol = fill(at isa Real ? Float64(at) : 1.0e-6, prob.N)
-        if at isa AbstractDict
-            for (name, v) in at
-                abstol[variable_dofs(prob, name)] .= Float64(v)
-            end
-        end
+        abstol, _ = resolve_abstol(prob, at, get(t, "abstol_dims", Dict{String, Any}()), 1:prob.N, "subcycle $id: tolerance")
         any(isempty, errdofs) && throw(ConfigError("subcycle $id: tolerance needs a leaf in its child (D196)"))
-        tol = (reltol, abstol)
+        nameds = Any[nothing for _ in 1:ng]
+        tol = (reltol, abstol, nameds)
         # D213: the states the plan leaves out of the error elements, the
         # run's pure outputs; none when they would be all of them.
         unc = String.(get(t, "uncontrolled", Any[]))
@@ -549,6 +546,15 @@ function build_grouped_subcycle(spec::AbstractDict, prob::ToyProblem, id::String
             for γ in eachindex(errdofs)
                 kept = Int[j for j in errdofs[γ] if !(j in out)]
                 isempty(kept) || ((errdofs[γ], skipdofs[γ]) = (kept, Int[j for j in errdofs[γ] if j in out]))
+            end
+        end
+        # The named entries of `abstol` among each group's error elements.
+        if haskey(t, "abstol_dims")
+            for γ in eachindex(errdofs)
+                _, named = resolve_abstol(prob, at, t["abstol_dims"], errdofs[γ], "subcycle $id: tolerance")
+                named === nothing || (
+                    nameds[γ] = NamedAbstol(named.what, named.docs, [(d, d, k, e) for (_, d, k, e) in named.at], named.variables, named.dims)
+                )
             end
         end
         hold = String.(get(t, "hold", Any[]))
@@ -1488,8 +1494,12 @@ removed; their changes to persistent state and run statistics are discarded.
 """
 function _group_tolerance!(run, ctx, node::GroupedSubcycleNode, γ, u, ta, tb, profiled, failed, kept)
     child, prob, L, tape = node.children[γ], node.probs[γ], node.limits[γ], ctx.mode.tape
-    reltol, abstol = node.tol
-    tol = Tolerances(reltol, abstol, node.errdofs[γ], nothing, node.skipdofs[γ])
+    reltol, abstol, nameds = node.tol
+    # A named tolerance's values are those at each trial's start, set in the
+    # group's own vector (spec/run-config.md §4.2).
+    tol = Tolerances(
+        reltol, nameds[γ] === nothing ? abstol : copy(abstol), node.errdofs[γ], nothing, node.skipdofs[γ], nameds[γ]
+    )
     ctrls = node.controllers[γ]
     frozen = collect(Iterators.flatten(values(frozen_operators(run, allnodes(child)))))
     a, n, hhat = ta, 0, NaN
@@ -1546,6 +1556,10 @@ function _group_tolerance!(run, ctx, node::GroupedSubcycleNode, γ, u, ta, tb, p
             end
             p = _params(run, ctx.mode)
             Lv = first(limit_value(prob, L, at(y), p, a))
+            if tol.named !== nothing
+                fill_named!(tol, at(y), p, a)
+                tolW.abstol .= view(tol.abstol, W)
+            end
             # D211: the first pair's size is estimated from the child's leaves
             # at the state the leading nodes leave.
             first_trial = isnan(hhat)

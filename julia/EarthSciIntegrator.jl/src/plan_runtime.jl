@@ -3374,7 +3374,7 @@ function build_plan_problem(
     # The map and limit documents and the split and leaf sampling documents.
     observed = Dict{Tuple{String, String}, PlanDocument}()
     for (path, e) in plan["derived"]
-        e["kind"] in ("map", "limit", "held", "lagged", "switching") || continue
+        e["kind"] in ("map", "limit", "abstol", "held", "lagged", "switching") || continue
         e["kind"] in ("held", "lagged") && !(e["operator"] in names) && continue
         observed[(String(e["operator"]), String(e["kind"]))] = doc(String(e["operator"]), String(e["kind"]))
     end
@@ -3764,6 +3764,7 @@ function build_plan_problem(
     # §6.8 (D132): the map operators and the limits.
     maps = Dict{String, AbstractMapOperator}()
     limits = Dict{String, Any}()
+    abstols = Dict{String, Any}()
     grouped_limits = grouped_limit_names(plan["schedule"])
     # §6.10 (D212): each subcycle's switching document, of its located
     # regimes and then their switching functions.
@@ -3780,13 +3781,17 @@ function build_plan_problem(
         end
     end
     for ((n, kind), d) in observed
-        kind in ("map", "limit") || continue
+        kind in ("map", "limit", "abstol") || continue
         ev = observed_eval(n, kind, d, L, pnames; handed = get(handed_readers, "derived/" * basename(d.path), nothing))
         if haskey(handed_readers, "derived/" * basename(d.path))
             bound_readers["derived/" * basename(d.path)] = ev.resid
         end
         feeds = reads_data(d.prog, kv)
-        if kind == "map"
+        if kind == "abstol"
+            length(ev.fdofs) == 1 || throw(ConfigError("absolute tolerance '$n': derived/$n.abstol.esm must evaluate one value"))
+            feeds && F === nothing && throw(ConfigError("absolute tolerance '$n' reads forcing absent from the plan"))
+            abstols[n] = feeds ? PlannedLimit(ev, F, EpochSetRef()) : ev
+        elseif kind == "map"
             entry = plan["operators"][n]
             targets = String.(entry["writes"])
             length(targets) == length(ev.fdofs) ||
@@ -3842,7 +3847,7 @@ function build_plan_problem(
     end
     for rel in keys(handed_readers)
         haskey(bound_readers, rel) || throw(
-            ConfigError("plan.json: handed lists the reader $rel, which is not a right-hand-side, map or limit document the plan runs")
+            ConfigError("plan.json: handed lists the reader $rel, which is not a right-hand-side, map, limit or tolerance document the plan runs")
         )
     end
     # D287: the initial condition's products, when the plan gives them.
@@ -3852,7 +3857,7 @@ function build_plan_problem(
         Function[], nothing, false, algebraic, limits, switching, dims,
         isempty(hspans) ? nothing :
             (hspans, hdocs, [PlanDocument[d for d in values(bound_readers) if any(x -> x.source == key, d.handed)] for key in eachindex(hspans)]),
-        initial
+        initial, abstols
     )
     baked_defaults = Dict{String, Float64}()
     pending_baked_defaults = Tuple{PlanDocument, Set{String}}[]

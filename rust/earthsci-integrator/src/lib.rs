@@ -13,6 +13,7 @@
 //!   norm, controllers, first step and the direct linear solvers,
 //!   independent of the operator interface.
 
+pub mod abstol;
 pub mod adjoint;
 pub mod algebraic;
 pub(crate) mod clock;
