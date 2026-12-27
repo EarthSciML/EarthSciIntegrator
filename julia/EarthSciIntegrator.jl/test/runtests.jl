@@ -494,7 +494,12 @@ const FIXTURES = joinpath(@__DIR__, "..", "..", "..", "tests", "conformance", "r
         @test_throws Mismatch replay(run; tape = r3.tape)
     end
 
-    for file in (
+    # The planner suite writes only its own temporary files. In CI, overlap
+    # it with the oracle and runtime tests in an isolated Julia process so
+    # global test state and allocation measurements stay process-local.
+    # @sync waits for it and propagates a nonzero exit from run.
+    @sync for file in (
+            "planner_suite.jl",
             "test_operators.jl",
             "oracle.jl",
             "results_dir.jl",
@@ -521,9 +526,6 @@ const FIXTURES = joinpath(@__DIR__, "..", "..", "..", "tests", "conformance", "r
             "precision_runtime.jl",
             "plan_entries_runtime.jl",
             "implicit.jl",
-            "planner_pure.jl",
-            "planner.jl",
-            "planner_fixtures.jl",
             "plan_cache.jl",
             "zarr_output.jl",
             "observed.jl",
@@ -544,9 +546,16 @@ const FIXTURES = joinpath(@__DIR__, "..", "..", "..", "tests", "conformance", "r
             "m4.jl",
             "m4_products.jl",
             "m4_forcing.jl",
+            "sensitivities.jl",
             "switching.jl",
             "mosaic_eqwefic.jl",    # opt-in: EQWEFIC_DIR
         )
+        if file == "planner_suite.jl" && get(ENV, "EARTHSCIINTEGRATOR_PARALLEL_PLANNER", "") == "1"
+            suite = joinpath(@__DIR__, file)
+            @async run(`$(Base.julia_cmd()) --project=$(Base.active_project()) $suite`)
+            yield()  # Start the child before compiling the next test file.
+            continue
+        end
         @testset "$file" begin
             include(file)
         end
