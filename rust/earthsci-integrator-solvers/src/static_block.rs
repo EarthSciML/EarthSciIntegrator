@@ -242,6 +242,11 @@ impl StaticBlockPattern {
         self.slots.get(&(row * self.n + col)).copied()
     }
 
+    /// The slot of each pivot's diagonal.
+    pub(crate) fn diagonal(&self) -> &[usize] {
+        &self.diag
+    }
+
     /// Forms σM − J in slot order, rounding each diagonal subtraction once.
     pub(crate) fn shift<T: Scalar>(
         &self,
@@ -261,6 +266,72 @@ impl StaticBlockPattern {
                     let k = slot * nc + c;
                     out[k] = sigma - jac[k];
                 }
+            }
+        }
+    }
+
+    /// [`StaticBlockLu::factor_single`] over the lanes of a block at once;
+    /// whether each succeeded. The operations are the same whatever the
+    /// values are.
+    pub(crate) fn factor_block<T: Scalar, const W: usize>(&self, lu: &mut [[T; W]]) -> [bool; W] {
+        let lu = &mut lu[..self.entries.len()];
+        let mut ok = [true; W];
+        let mut u = 0;
+        for p in 0..self.n {
+            let piv = lu[self.diag[p]];
+            let mut inv = piv;
+            let mut plain = true;
+            for l in 0..W {
+                ok[l] &= piv[l] != T::zero() && piv[l].is_finite();
+                inv[l] = T::from_f64(1.0) / piv[l];
+                plain &= inv[l].is_finite();
+            }
+            for &l in &self.lower_slot[self.lower_start[p]..self.lower_start[p + 1]] {
+                let v = &mut lu[l];
+                if plain {
+                    (0..W).for_each(|l| v[l] *= inv[l]);
+                } else {
+                    (0..W).for_each(|l| v[l] = lu_multiple(v[l], piv[l], inv[l]));
+                }
+            }
+            let end = self.update_end[p];
+            for &[t, l, r] in &self.triples[u..end] {
+                let (a, b) = (lu[l as usize], lu[r as usize]);
+                let t = &mut lu[t as usize];
+                (0..W).for_each(|l| t[l] -= a[l] * b[l]);
+            }
+            u = end;
+        }
+        // Zero in a lane whose factors are all finite, else not a number.
+        let mut lost = [T::zero(); W];
+        for v in lu.iter() {
+            (0..W).for_each(|l| lost[l] += v[l] * T::zero());
+        }
+        (0..W).for_each(|l| ok[l] &= lost[l] == T::zero());
+        ok
+    }
+
+    /// [`StaticBlockLu::solve`] over the lanes of a block at once; `b` by
+    /// variable in leaf order.
+    pub(crate) fn solve_block<T: Scalar, const W: usize>(&self, lu: &[[T; W]], b: &mut [[T; W]]) {
+        let (lu, b) = (&lu[..self.entries.len()], &mut b[..self.n]);
+        for p in 0..self.n {
+            let x = b[self.order[p]];
+            let at = self.lower_start[p]..self.lower_start[p + 1];
+            for (&i, &s) in self.lower_row[at.clone()].iter().zip(&self.lower_slot[at]) {
+                let (a, y) = (&lu[s], &mut b[i]);
+                (0..W).for_each(|l| y[l] -= a[l] * x[l]);
+            }
+        }
+        for q in (0..self.n).rev() {
+            let d = &lu[self.diag[q]];
+            let y = &mut b[self.order[q]];
+            (0..W).for_each(|l| y[l] = y[l] / d[l]);
+            let x = *y;
+            let at = self.ucol_start[q]..self.ucol_start[q + 1];
+            for (&i, &s) in self.ucol_row[at.clone()].iter().zip(&self.ucol_slot[at]) {
+                let (a, y) = (&lu[s], &mut b[i]);
+                (0..W).for_each(|l| y[l] -= a[l] * x[l]);
             }
         }
     }
