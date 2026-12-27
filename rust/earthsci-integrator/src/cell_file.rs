@@ -180,7 +180,7 @@ impl CellFile {
     ) -> Result<CellSteps, Error> {
         let inputs = spec.step_inputs(names)?;
         let (steps, records) = (spec.steps(), self.records());
-        if first + steps > records {
+        if first.checked_add(steps).is_none_or(|end| end > records) {
             return Err(Error::Config(format!(
                 "{}: {steps} steps from record {first} on, and it has {records} records",
                 self.path.display()
@@ -206,8 +206,18 @@ pub struct Start {
 
 /// Starts every cell of `spec` from the variables of `parts`, as
 /// [`LiftedSpec::set`] does. A variable without a record dimension is the same
-/// at every record.
+/// at every record. An empty list restores the plan’s starts.
 pub fn start<T: Scalar>(spec: &mut LiftedSpec<T>, parts: &[Start]) -> Result<(), Error> {
+    spec.clear_starts();
+    for p in parts {
+        if p.record >= p.file.records() {
+            return Err(Error::Config(format!(
+                "record {} outside {} records",
+                p.record,
+                p.file.records()
+            )));
+        }
+    }
     let Some(part) = parts.first() else {
         return Ok(());
     };

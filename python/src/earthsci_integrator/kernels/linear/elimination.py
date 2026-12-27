@@ -14,7 +14,7 @@ computes a whole matrix or vector and keeps the part that it changes.
 """
 
 from collections.abc import Callable
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -36,7 +36,8 @@ class Factors(NamedTuple):
 class Elimination(NamedTuple):
     """The result of `eliminate`. Each flag is a scalar, or has one element per cell."""
 
-    factors: Factors
+    factors: Any
+    """What the substitutions of the same method take: here `Factors`."""
     usable: jax.Array
     """Whether no pivot is zero and every element of the factors is finite."""
     lost_multiplier: jax.Array
@@ -59,10 +60,10 @@ def eliminate(matrix: jax.Array, *, pivot: bool) -> Elimination:
     def step(k: jax.Array, state: tuple) -> tuple:
         (lu, rows), nonzero, lost = state
         if rows is not None:
-            chosen = protected(_pivot_row(lu[:, k], k))
-            lu, rows = protected((_exchange(lu, k, chosen), _exchange(rows, k, chosen)))
+            chosen = protected(largest_row(lu[:, k], k))
+            lu, rows = protected((exchange(lu, k, chosen), exchange(rows, k, chosen)))
         entries, divisor = lu[:, k], lu[k, k]
-        multipliers, pivot_row = protected((_multiples(entries, divisor), lu[k]))
+        multipliers, pivot_row = protected((multiples(entries, divisor), lu[k]))
         below = index > k
         nonzero &= divisor != 0
         lost |= jnp.any(below & (entries != 0) & (multipliers == 0), axis=0)
@@ -107,7 +108,7 @@ def _indices(size: int, ndim: int) -> jax.Array:
     return jnp.arange(size).reshape(size, *(1,) * (ndim - 1))
 
 
-def _pivot_row(column: jax.Array, k: jax.Array) -> jax.Array:
+def largest_row(column: jax.Array, k: jax.Array) -> jax.Array:
     """Return the first row from `k` on whose element of `column` is largest.
 
     The rule compares each element with the largest so far, starting from row k, and takes
@@ -121,7 +122,7 @@ def _pivot_row(column: jax.Array, k: jax.Array) -> jax.Array:
     return jnp.where(jnp.isnan(magnitude[k]), k, first_largest)
 
 
-def _exchange(x: jax.Array, k: jax.Array, chosen: jax.Array) -> jax.Array:
+def exchange(x: jax.Array, k: jax.Array, chosen: jax.Array) -> jax.Array:
     """Return `x` with rows `k` and `chosen` exchanged. `chosen` may differ by cell."""
     row = _indices(x.shape[0], x.ndim)
     index = jnp.broadcast_to(chosen, (1, *x.shape[1:]))
@@ -129,7 +130,7 @@ def _exchange(x: jax.Array, k: jax.Array, chosen: jax.Array) -> jax.Array:
     return jnp.where(row == k, other, jnp.where(row == chosen, x[k], x))
 
 
-def _multiples(entries: jax.Array, divisor: jax.Array) -> jax.Array:
+def multiples(entries: jax.Array, divisor: jax.Array) -> jax.Array:
     """Return `entries` divided by `divisor`, as products with its reciprocal.
 
     The quotient is formed directly where the reciprocal is not finite, and also where it

@@ -9,7 +9,7 @@ import jax
 import numpy as np
 
 from .errors import ConfigError
-from .operators.interface import MapOperator, Operator
+from .operators.interface import HandedObserveds, KeptObserveds, MapOperator, Operator
 from .schedule import RunConfig
 
 
@@ -83,6 +83,16 @@ class Problem:
     """Weight vectors or a function evaluating conserved quantities along the last axis."""
     documents: tuple[str, ...] = ()
     """The name of each document, indexed by the number a `DocumentFault` carries."""
+    explain_check: Callable[[int, int, np.ndarray], str] | None = None
+    """From the document, check and details of a `DocumentFault` to its message."""
+    fixed_parameters: Mapping[str, float] = field(default_factory=dict)
+    """The parameters whose values the operators hold as constants. A run cannot change them."""
+    forcing: tuple[np.ndarray, ...] = ()
+    """The buffer of each data-fed parameter, for data that is the same during the whole run."""
+    kept: KeptObserveds | None = None
+    """What the operators read of the observeds that depend on the parameters alone."""
+    handed: tuple[HandedObserveds, ...] = ()
+    """What `sequence` nodes evaluate for the maps of several of their children."""
 
     def invariant_values(self, u: np.ndarray) -> np.ndarray:
         """Evaluate the invariants of one state or a batch of states."""

@@ -276,7 +276,7 @@ class _SplitExplicit:
     ) -> tuple[Carry, Local]:
         if inputs.forcing.current:
             raise UnsupportedError("operators that read data", self.node.id)
-        step = _Step(self, carry, interval, inputs.forcing.current)
+        step = _Step(self, carry, interval, inputs.buffers)
         u, held, tally = step.take()
         usable = tally.goes_on
         number = self.context.leaf_numbers[self.node.id]

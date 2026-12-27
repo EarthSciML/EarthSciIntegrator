@@ -318,21 +318,21 @@ end
 @testset "A retry matches the held sample used by the Jacobian" begin
     input = TT.HeldInputs(["phase"], nothing, nothing, nothing, nothing, nothing)
     u, p, t = [1.0], [2.0], 0.0
-    TT.with_trial_jacobians(:start, t) do
+    task_local_storage(:esi_jac_reuse, TT.TrialJacobians(t)) do
         task_local_storage(:esi_jac_leaf, ("ros", u, p)) do
             sample(phase) = begin
                 values = task_local_storage(:esi_held_inputs)
                 values[input] = TT.trial_held(() -> [[phase]], input)
                 TT._trial_reuse(u)
             end
-            TT.with_trial_holds(["phase"]) do
+            TT.with_trial_holds(TT.trial_holds(["phase"])) do
                 TT.with_held_inputs() do
                     reuse = sample(0.0)
                     TT._save_trial_jacobian!(reuse, u, t, TT.DenseJacobian(reshape([1.0], 1, 1)))
                     @test TT._trial_jacobian(sample(1.0), u, t) !== nothing
                 end
             end
-            TT.with_trial_holds(["phase"]) do
+            TT.with_trial_holds(TT.trial_holds(["phase"])) do
                 TT.with_held_inputs(() -> sample(1.0))
                 # This half-step starts from the old point but uses the new
                 # whole-step sample, even though its own phase would be zero.
@@ -352,7 +352,7 @@ end
     run = TT.build_run(config; tspan = (0.0, 1.0))
     background = copy(run.u0)
     ctx = TT.ExecCtx(1, 1.0, Dict{String, Int}(), TT.ForwardMode(run.tape, run.controllers))
-    TT.with_trial_jacobians(:start, 0.0) do
+    task_local_storage(:esi_jac_reuse, TT.TrialJacobians(0.0)) do
         TT.advance!(run, ctx, run.root, background, 0.0, 1.0)
         cache = task_local_storage(:esi_jac_reuse)
         at = first(cache.leaves[run.root.id])
@@ -472,22 +472,113 @@ end
     again, app, _ = _tt_run(_tl_config("locate"), _tl_model())
     @test _tt_values(again, app, "Box.x") == x && _tt_values(again, app, "Box.y") == y
 
-    @testset "switch location stops before the next child substep" begin
+    @testset "a failed earlier group stops a location before its next run" begin
         node = only(n for n in TT.allnodes(loc.root) if n isa TT.GroupedSubcycleNode)
-        ctrls = node.controllers[2]
-        ctx = TT.ExecCtx(1, 1.0, Dict{String, Int}(), TT.ForwardMode(TT.Tape(), ctrls))
+        ctx = TT.ExecCtx(1, 1.0, Dict{String, Int}(), TT.ForwardMode(TT.Tape(), node.controllers[2]))
+        lane = TT.TrialLane(loc, ctx, node, 2, copy(loc.u0), loc.tspan..., nothing)
+        for _ in 1:1000
+            lane.control.phase in (TT.TRY_FIRST, TT.DONE) && break
+            TT.trial_run!(lane)
+        end
+        @test lane.control.phase === TT.TRY_FIRST
+        @test lane.location !== nothing && !lane.location.margin
         child = TLCancelChild(Threads.Atomic{Int}(3), Ref(0))
-        discarded = Ref(0)
-        discard!() = discarded[] += 1
-        a, b = loc.tspan
-        ra = TT.locate_eval(node.locate, loc.u0, loc.p, a)
-        rb = TT.locate_eval(node.locate, loc.u, loc.p, b)
-        @test TT._locate_regime(
-            loc, ctx, node, child, node.locate, fill(nothing, length(ra)), [], ra, ra, rb,
-            loc.u0, Vector{Float64}[], a, b, ctrls, Dict{String, Vector{Float64}}(), discard!, () -> child.failed[] < 2
-        ) === nothing
-        @test child.calls[] == discarded[] == 1
+        push!(lane.child.children, child)
+        try
+            @test TT._group_tolerance!(lane, nothing, child.failed) === nothing
+            @test child.calls[] == 1
+            @test lane.control.phase === TT.TRY_SECOND
+        finally
+            pop!(lane.child.children)
+        end
+        # A fresh invocation also stops before starting any run.
+        iterates = TT.locate_stats()[3]
+        ctx = TT.ExecCtx(1, 1.0, Dict{String, Int}(), TT.ForwardMode(TT.Tape(), node.controllers[2]))
+        @test TT._group_tolerance!(loc, ctx, node, 2, copy(loc.u0), loc.tspan..., nothing, child.failed, nothing) === nothing
+        @test isempty(ctx.mode.tape.records) && TT.locate_stats()[3] == iterates
     end
+
+    @testset "a failed probe restores frozen values once per run" begin
+        node = only(n for n in TT.allnodes(loc.root) if n isa TT.GroupedSubcycleNode)
+        ctx = TT.ExecCtx(1, 1.0, Dict{String, Int}(), TT.ForwardMode(TT.Tape(), node.controllers[2]))
+        lane = TT.TrialLane(loc, ctx, node, 2, copy(loc.u0), loc.tspan..., nothing)
+        TT.trial_run!(lane)
+        restores = Ref(0)
+        push!(lane.frozen, (held = zeros(1), pending = Any[nothing]))
+        push!(lane.start.held, ((restores[] += 1; x) for x in 1:1))
+        probe = TT.located(lane.control, 0.005, 0.01)
+        lane.E = 4.0
+        whole = TT.compared(TT.ran_first(TT.ran_whole(probe)), lane.E)
+        for t in (whole, TT.whole_ended(whole, true, lane.E))
+            lane.control = t
+            restores[] = 0
+            TT._close_run!(lane, false)
+            @test restores[] == 1
+        end
+    end
+end
+
+# The control of the trials alone (spec/methods.md §18.3, §18.6).
+function _tc_halves(t, E)
+    t.phase === TT.WHOLE && (t = TT.ran_whole(t))
+    @test t.phase === TT.FIRST
+    return TT.compared(TT.ran_first(t), E)
+end
+
+@testset "the trials' control" begin
+    @testset "a rejected trial is made again shorter and the last ends at the invocation's end" begin
+        t = TT.Trials(0.0, 1.0, 1, false)
+        @test t.phase === TT.START && TT.needs_first_pair(t)
+        t = TT.started(t, Inf, 5.0, false)
+        @test t.phase === TT.WHOLE && t.b == 1.0
+        t = _tc_halves(t, 4.0)
+        @test t.phase === TT.WHOLE && t.b ≈ 0.45
+        t = _tc_halves(t, NaN)
+        @test t.b ≈ 0.09
+        t = _tc_halves(t, 0.0)
+        @test t.phase === TT.START && t.a == t.b && !TT.needs_first_pair(t)
+        t = TT.started(t, 0.5, NaN, false)
+        @test t.b ≈ 0.59
+        t = TT.started(_tc_halves(t, 1.0), Inf, NaN, false)
+        @test t.b == 1.0
+        @test _tc_halves(t, 0.5).phase === TT.DONE
+    end
+    @testset "a crossing is located, checked and taken with the two halves alone" begin
+        t = _tc_halves(TT.started(TT.Trials(0.0, 1.0, 1, true), Inf, 0.5, false), 0.5)
+        @test t.phase === TT.ENDED
+        t = TT.try_size(t, 0.25)
+        @test TT.run_span(t) == (0.0, 0.125)
+        t = TT.tried_first(t)
+        @test TT.run_span(t) == (0.125, 0.25)
+        t = TT.located(t, 0.2, 0.25)
+        @test t.phase === TT.WHOLE && t.b == 0.2 && TT.opens_trial(t) && TT.is_probe(t)
+        t = _tc_halves(t, 0.1)
+        @test t.phase === TT.FIRST && t.b == 0.25 && TT.opens_trial(t)
+        t = _tc_halves(t, 0.0)
+        @test t.phase === TT.START && t.a == 0.25
+        @test TT.started(t, Inf, NaN, false).b == 0.75   # the size of the trial that crossed
+    end
+    @testset "a failed check is judged by the quarters" begin
+        t = _tc_halves(TT.started(TT.Trials(0.0, 1.0, 1, true), Inf, 1.0, false), 0.5)
+        checked = TT.located(t, 0.5, 0.6)
+        t = _tc_halves(checked, 9.0)
+        @test t.phase === TT.WHOLE_END
+        t = TT.whole_ended(t, true, 9.0)
+        for k in 1:4
+            @test t.phase === TT.QUARTER && TT.run_span(t) == (0.125 * (k - 1), 0.125 * k)
+            t = k < 4 ? TT.ran_quarter(t) : TT.judged(t, 0.5)
+        end
+        @test t.phase === TT.FIRST && t.b == 0.6
+        # Without quarters in the regime the first error stands.
+        t = TT.whole_ended(_tc_halves(checked, 4.0), false, 4.0)
+        @test t.phase === TT.WHOLE && !TT.is_event(t) && t.b ≈ 0.225
+    end
+    @testset "a start on a threshold is entered by a short run" begin
+        t = TT.started(TT.Trials(0.0, 1.0, 1, true), Inf, 0.5, true)
+        @test t.phase === TT.ENTER && TT.run_span(t) == (0.0, TT.start_run_size(0.0, 0.5))
+        @test TT.entered(t).phase === TT.WHOLE
+    end
+    @test TT.started(TT.Trials(1.0, 2.0, 1, false), Inf, 1.0e-16, false).phase === TT.TOO_SHORT
 end
 
 # The switch locator alone (spec/methods.md §18.6, D214), as
@@ -1219,6 +1310,8 @@ end
     masks = Any[[2, 3], [2, 3]]
     live, all_changed, changed = TR.locate_trial_changes(loc, masks, (a, post), a, b, a)
     @test TR.locate_monitors(loc, live, changed, a, b) == [(2, 3, 1.0)]
+    endpoint = Any[b[1], [1.0, 1.0, -1.0]]
+    @test TR.locate_monitors(loc, masks, changed, a, endpoint, b) == [(2, 3, 1.0), (2, 2, 1.0)]
     live, all_changed, changed = TR.locate_trial_changes(loc, masks, (a, b), a, a, b)
     @test all_changed == [true]
     @test changed == [false]
