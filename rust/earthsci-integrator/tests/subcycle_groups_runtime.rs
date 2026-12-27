@@ -1639,7 +1639,7 @@ fn lifted_direct_uses_each_columns_initial_guesses() {
     let _hook = REFUSE_HOOK.lock().unwrap_or_else(|e| e.into_inner());
     let mut solve = relax_solve(80);
     solve["warm_start"] = json!("initial");
-    let path = node_inputs("lifted_salts", 8, solve, &|v| v);
+    let path = node_inputs("lifted_salts", 8, solve, |v| v);
     let host = json!({
         "esm": "2.6.0", "metadata": {"name": "Host"},
         "index_sets": {"x": {"kind":"interval", "size": 4},
@@ -1678,7 +1678,7 @@ fn lifted_direct_uses_each_columns_initial_guesses() {
     };
     spec.spec.set_node_rounds(NodeRounds::Off);
     let want = bits(&spec);
-    assert!(want.chunks_exact(4).any(|v| v[0] != v[1]));
+    assert!(want.as_chunks::<4>().0.iter().any(|v| v[0] != v[1]));
     spec.spec.set_node_rounds(NodeRounds::Direct);
     for chunk in [1, 2, 4] {
         spec.set_chunk(chunk);
