@@ -30,6 +30,7 @@ from ..schedule import (
     walk,
 )
 from .integrands import Integrand
+from .storage import unique_indices
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -123,7 +124,7 @@ class BuildContext:
         A state that only a frozen operator advances is one of them.
         """
         writes = [self.problem.operators[name].writes for name in node.evaluated]
-        return np.unique(np.concatenate(writes))
+        return unique_indices(np.concatenate(writes))
 
     @property
     def buffer_shapes(self) -> tuple[jax.ShapeDtypeStruct, ...]:

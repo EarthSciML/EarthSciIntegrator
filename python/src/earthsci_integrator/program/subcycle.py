@@ -53,6 +53,7 @@ def _with_table_substeps(
 ) -> NodeFunction:
     """Return the function of a `subcycle` node whose substeps the host has."""
     tolerance = node.tolerance
+    earlier = False
     for leaf in walk(node.child) if tolerance is not None and tolerance.hold else ():
         if isinstance(leaf, StepOptions) and {"leaf", "node"} & set(leaf.bind_dt.values()):
             # The run held values from the whole substep, whose sizes a tape does not have.
@@ -60,6 +61,13 @@ def _with_table_substeps(
                 "the replay of a subcycle with tolerance.hold whose leaf binds its step size",
                 node.id,
             )
+        if isinstance(leaf, StepOptions):
+            if earlier and any(owner == leaf.id for owner, _ in context.trial_observeds):
+                # The tape omits the whole leg that supplied this leaf's starting state.
+                raise UnsupportedError(
+                    "replay of tolerance.hold sampled after another leaf", node.id
+                )
+            earlier = True
     table_number = len(context.table_numbers) + context.subcycle_numbers[node.id]
 
     def advance(

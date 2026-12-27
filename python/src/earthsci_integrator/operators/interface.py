@@ -319,7 +319,20 @@ class DecoupledLayout:
 
     @cached_property
     def decoupled(self) -> np.ndarray:
-        return np.setdiff1d(np.arange(self.positions.size), self.coupled)
+        return np.flatnonzero(self.inner_index < 0)
+
+    @cached_property
+    def inner_index(self) -> np.ndarray:
+        """The position in the inner matrix, or -1 for a frozen-only state."""
+        index = np.full(self.positions.size, -1, dtype=np.int64)
+        index[self.coupled] = np.arange(self.coupled.size)
+        return index
+
+    @cached_property
+    def _coupling_index(self) -> dict[int, int]:
+        start = self.shape[0] - self.rows.size
+        keys = self.rows * self.positions.size + self.columns
+        return {int(key): place for place, key in enumerate(keys, start)}
 
     @property
     def shape(self) -> tuple[int]:
@@ -337,15 +350,15 @@ class DecoupledLayout:
         A state is given by its place in `positions`. Raises `ConfigError` for an entry in the
         row of a decoupled state, and for one that `inner` has no place for.
         """
-        size, inner = self.positions.size, self.inner
-        if np.any(np.isin(rows, self.decoupled)):
+        row, column = self.inner_index[rows], self.inner_index[columns]
+        if np.any(row < 0):
             raise ConfigError("an entry of the Jacobian is in the row of a decoupled state")
-        between = np.isin(columns, self.decoupled)
-        couplings = self.rows * size + self.columns
-        first = self.shape[0] - self.rows.size
-        result = first + np.searchsorted(couplings, rows * size + columns)
-        own = [np.searchsorted(self.coupled, x[~between]) for x in (rows, columns)]
-        result[~between] = inner.places(*own)
+        between = column < 0
+        result = np.empty_like(row)
+        result[~between] = self.inner.places(row[~between], column[~between])
+        if np.any(between):
+            keys = rows[between] * self.positions.size + columns[between]
+            result[between] = np.fromiter(map(self._coupling_index.__getitem__, keys), np.int64)
         return result
 
 

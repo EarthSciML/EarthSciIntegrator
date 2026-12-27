@@ -334,6 +334,8 @@ def _check(node: SubcycleNode, leaves: list[LeafNode], context: BuildContext) ->
                 f"schedule node {node.id!r}: reuse_jacobian needs ROS2, and leaf {leaf.id!r} "
                 f"uses {leaf.alg}"
             )
+    if tolerance.reuse_jacobian and any(leaf.alg == "ROS2" for leaf in leaves):
+        raise UnsupportedError("a subcycle with tolerance.reuse_jacobian", node.id)
     read = {name for leaf, name in context.trial_observeds if leaf in {x.id for x in leaves}}
     if unread := sorted(set(tolerance.hold) - read):
         raise ConfigError(
