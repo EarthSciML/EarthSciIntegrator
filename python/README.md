@@ -11,8 +11,8 @@ plans of the same constructs, without maps and with data that does not change du
 the `plan` extra: EarthSciAST, whose `jax` compiler builds the operators from the plan's documents, and EarthSciIO,
 which reads the data. With `RunOptions(history=True)` a run keeps its tape and its checkpoints. `replay` repeats a
 run from its tape, and `Spans` runs any part of it again from a checkpoint. `gradient` returns the derivative of the
-functional that the run configuration's `adjoint` names, by the discrete adjoint, for schedules of explicit methods,
-`sequence`, `strang` and `subcycle` nodes and maps over the hand-written operators.
+functional that the run configuration's `adjoint` names, by the discrete adjoint, for schedules of every one-step
+method, `sequence`, `strang` and `subcycle` nodes and maps over the hand-written operators.
 A construct that is not implemented yet raises `UnsupportedError`, which names it.
 
 ## Requirements
@@ -42,8 +42,8 @@ python -m earthsci_integrator.conformance run --suite m1 --out DIR
 python -m earthsci_integrator.conformance check --suite m1 --out DIR
 ```
 
-`run --with-gradient` also writes the gradients of the cases whose adjoint is implemented. By default the result
-files have none, because `tests/conformance/m1/compare_results.py` takes a gradient from every case or from none.
+The result file of a case that asks for a gradient has one, unless the adjoint is not implemented.
+`tests/conformance/m1/compare_results.py` compares the files with those of the other implementations.
 
 The cases of suite `m2` run from plans, which the Rust planner makes. The tests of plans find the planner through
 the environment variable `EARTHSCI_PLANNER`, and are skipped without it or without the `plan` extra:

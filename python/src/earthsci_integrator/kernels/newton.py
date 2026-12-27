@@ -16,6 +16,7 @@ from jax import lax
 
 from ..operators.interface import DocumentFault, no_document_fault
 from .explicit import RightHandSide
+from .linearized import Linearized
 
 MOST_ITERATIONS = 10
 _FIRST_INCREMENT = 1e-5
@@ -37,6 +38,8 @@ class NewtonOptions:
     adaptive: bool
     """Whether the leaf chooses its own steps. At a fixed step the rate is not trusted on
     the first iteration."""
+    correct: "StageCorrection | None" = None
+    """What replaces the end of every iteration. `None` leaves it as it is."""
 
 
 class Stage(NamedTuple):
@@ -49,6 +52,11 @@ class Stage(NamedTuple):
     h: jax.Array
     sigma: jax.Array
     """1 / (h gamma), the shift of the factored matrix."""
+
+
+type StageCorrection = Callable[[RightHandSide, Linearized, Stage, jax.Array], jax.Array]
+"""Return the corrected stage increment given the right-hand side, its linearization,
+the stage and the last iterate. Gradient checks differentiate the exact stage solution."""
 
 
 class NewtonResult(NamedTuple):
