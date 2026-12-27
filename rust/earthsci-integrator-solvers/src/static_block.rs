@@ -296,6 +296,10 @@ impl<T: Scalar> StaticBlockLu<T> {
         }
     }
 
+    pub(crate) fn bytes(&self) -> usize {
+        std::mem::size_of_val(&self.lu[..]) + std::mem::size_of_val(&self.inv[..])
+    }
+
     pub(crate) fn empty_like(&self) -> Self {
         Self::new(self.ncells, self.pattern.clone())
     }

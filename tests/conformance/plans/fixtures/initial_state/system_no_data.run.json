@@ -1,0 +1,23 @@
+{
+  "esm_integrator": "0.1.0",
+  "model": "system_no_data.esm",
+  "time": {
+    "start": 0,
+    "end": 3600
+  },
+  "operators": {
+    "decay": {
+      "select": {
+        "components": "Store"
+      }
+    }
+  },
+  "schedule": {
+    "leaf": "decay",
+    "alg": "Tsit5",
+    "dt": 600
+  },
+  "step": {
+    "dt": 3600
+  }
+}

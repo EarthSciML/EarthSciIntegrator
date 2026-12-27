@@ -270,26 +270,38 @@ class Sweep:
     def backwards(self) -> Iterator[Replayed]:
         """Replay every span, the last first. The next replay reuses the memory of the one before.
 
-        A span that begins at no checkpoint is first reached from the one before it, which is
-        replayed once more when its turn comes.
+        Bisect gaps between saved checkpoints, replaying the right half first. Limit the
+        depth so even a long gap keeps at most eight extra midpoint states on the host.
         """
         spans, numbers = self.spans, self._numbers
-        last = len(spans) - 1
-        while last >= 0:
-            begin = next(k for k in range(last, -1, -1) if spans[k].first in numbers)
+
+        def gap(start: Checkpoint, first: int, end: int, depth: int) -> Iterator[Replayed]:
+            while end - first > 1 and depth:
+                middle = (first + end) // 2
+                carry = self._at(start)
+                for k in range(first, middle):
+                    carry, _ = self._replayed(carry, spans[k])
+                midpoint = Checkpoints([boundary_now(carry)])[0]
+                del carry
+                yield from gap(midpoint, middle, end, depth - 1)
+                del midpoint
+                end = middle
+            # At the depth limit recompute each remaining start from the same checkpoint.
+            for k in range(end - 1, first - 1, -1):
+                carry = self._at(start)
+                for j in range(first, k):
+                    carry, _ = self._replayed(carry, spans[j])
+                own = start if k == first else Checkpoints([boundary_now(carry)])[0]
+                carry, inputs = self._replayed(carry, spans[k])
+                yield Replayed(spans[k], own, carry, inputs)
+
+        end = len(spans)
+        while end:
+            begin = next(k for k in range(end - 1, -1, -1) if spans[k].first in numbers)
             first = spans[begin].first
             checkpoint = self._checkpoints[numbers[first]]
-            reached = {begin: replace(checkpoint, macro_index=first)}
-            carry = self._at(reached[begin])
-            for k in range(begin, last):
-                carry, _ = self._replayed(carry, spans[k])
-                reached[k + 1] = Checkpoints([boundary_now(carry)])[0]
-            carry, inputs = self._replayed(carry, spans[last])
-            yield Replayed(spans[last], reached[last], carry, inputs)
-            for k in range(last - 1, begin - 1, -1):
-                carry, inputs = self._replayed(self._at(reached[k]), spans[k])
-                yield Replayed(spans[k], reached[k], carry, inputs)
-            last = begin - 1
+            yield from gap(replace(checkpoint, macro_index=first), begin, end, 8)
+            end = begin
 
     def _at(self, checkpoint: Checkpoint) -> Carry:
         """Return the carry that goes on from a checkpoint, with the buffers of the last replay."""
@@ -364,8 +376,9 @@ class Sweep:
         """Return `ReverseInputs.outputs` for a span."""
         clock, result = self.clock, np.zeros(self._longest)
         ends = {"final": np.array([clock.macro.count]), "saveat": clock.output_steps}
-        own = ends.get(self._over, np.empty(0, int)) - 1 - span.first
-        np.add.at(result, own[(own >= 0) & (own < span.last - span.first)], 1.0)
+        steps = ends.get(self._over, np.empty(0, int))
+        first, last = np.searchsorted(steps, span, side="right")
+        np.add.at(result, steps[first:last] - 1 - span.first, 1.0)
         return result
 
     def _compile[C, I](self, segment: Callable[[C, I], C], carry: C, inputs: I) -> Callable:

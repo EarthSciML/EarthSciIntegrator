@@ -28,7 +28,6 @@ from .interface import (
     SparseBlockLayout,
     no_document_fault,
     ok,
-    places_among,
 )
 
 
@@ -68,8 +67,8 @@ class PlannedOperator:
     """A term operator of a plan.
 
     Its documents take the observeds that the plan holds for it as states. The schedule node
-    that calls it must give it all that they read. Only `sample` evaluates one that is not
-    given, at the state of the call.
+    that calls it must supply all that they read with `given`. Only `sample` evaluates
+    missing observeds at the state of the call.
 
     It has no Jacobian and no time derivative when the plan has no document for them, or
     when no leaf solves linear systems with it.
@@ -113,9 +112,9 @@ class PlannedOperator:
         for sampler in self.samplers:
             wanted = [name for name in sampler.outputs if name in names and name not in values]
             if wanted:
-                read = self.sample(sampler.document.observeds, u, p, t, forcing)
-                made = sampler.document(u, p, t, forcing, read.values)
-                fault = first_failed(fault, read.fault)
+                inputs = self.sample(sampler.document.observeds, u, p, t, forcing)
+                fault = first_failed(fault, inputs.fault)
+                made = sampler.document(u, p, t, forcing, inputs.values)
                 fault = first_failed(fault, made.fault)
                 values |= sampler.values(made.value, wanted)
         return Samples(values, fault)
@@ -124,11 +123,9 @@ class PlannedOperator:
         self, document: BoundDocument, u: jax.Array, p: jax.Array, t: jax.Array, forcing: Forcing
     ) -> Evaluation:
         """Evaluate a document with the observeds that this operator is given."""
-        if missing := set(document.observeds) - self.values.keys():
-            raise ConfigError(
-                f"operator {self.name!r} is evaluated without values of the observeds "
-                f"{sorted(missing)}, which {document.path} takes as held"
-            )
+        for name in document.observeds:
+            if name not in self.values:
+                raise ConfigError(f"operator {self.name!r} needs held observed {name!r}")
         return document(u, p, t, forcing, self.values)
 
     @property
@@ -209,11 +206,12 @@ class PlannedOperator:
         positions = _positions(states)
         rows, columns = _joined([places for _, places in self._entries])
         shapes = {variable.shape for variable in states}
-        if self.structure["class"] == "block_diagonal" and len(shapes) == 1:
+        declared = self.structure["class"] == "block_diagonal" and len(shapes) == 1
+        if declared:
             cells = states[0].size
         else:
             cells = independent_blocks(positions.size, rows, columns)
-        if cells == 1:
+        if cells == 1 and not declared:
             off = rows != columns
             return DenseLayout(positions, pattern=(rows[off], columns[off]))
         if np.any(rows % cells != columns % cells):
@@ -259,18 +257,25 @@ class PlannedOperator:
             )
         # The document numbers the bands that it has.
         has = [raw["col"] in own or not self.own_columns_only for raw in self.structure["bands"]]
+        fields = np.cumsum(has)
         layout, size = self.layout, self.layout.positions.size
+        at = None
+        if not isinstance(layout, DenseLayout):
+            positions = _positions(self._coupled)
+            if not np.array_equal(positions, layout.positions):
+                inverse = np.full(self.model.size, size, dtype=np.int64)
+                inverse[layout.positions] = np.arange(size)
+                at = inverse[positions]
         found = []
         for number, (rows, columns) in self._entries:
             raw, band = self.structure["bands"][number], self._bands[number]
-            start = _field(
-                self.jacobian, sum(has[: number + 1]), field_size(raw, coupled[band.row])
-            )
+            start = _field(self.jacobian, int(fields[number]), field_size(raw, coupled[band.row]))
             elements = band.elements
             if isinstance(layout, DenseLayout):
                 places = rows * size + columns
+            elif at is None:
+                places = layout.places(rows, columns)
             else:
-                at = places_among(_positions(self._coupled), layout.positions)
                 rows, columns = at[rows], at[columns]
                 advanced = (rows < size) & (columns < size)
                 elements = elements[advanced]
