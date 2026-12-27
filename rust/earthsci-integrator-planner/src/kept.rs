@@ -40,7 +40,7 @@ pub const SWITCH: &str = "/passes/kept_observeds";
 /// Parameter products differentiate with respect to the parameters and are
 /// not eligible (the pass does not run with `adjoint`); state documents
 /// are evaluated once.
-pub const ELIGIBLE: [&str; 15] = [
+pub const ELIGIBLE: [&str; 18] = [
     "handed",
     "rhs",
     "residual",
@@ -51,6 +51,9 @@ pub const ELIGIBLE: [&str; 15] = [
     "lagged",
     "averaged",
     "step_start",
+    "held_once",
+    "averaged_once",
+    "step_start_once",
     "invariant",
     "jacobian",
     "split_jacobian",

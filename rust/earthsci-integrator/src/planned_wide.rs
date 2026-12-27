@@ -217,7 +217,7 @@ impl PlannedFrozen {
     /// evaluation can be a lane of a shared call.
     fn wide_lanes(&self, sets: &[String], cell: &[i32]) -> Option<Arc<CellLanes>> {
         let doc = self.wide_doc();
-        if doc.held.is_some() || doc.remap.is_some() || !doc.shifts.is_empty() {
+        if doc.holds() || doc.remap.is_some() || !doc.shifts.is_empty() {
             return None;
         }
         let spans = |s: &(Source, usize, usize, usize)| matches!(s.0, Source::Span(_));

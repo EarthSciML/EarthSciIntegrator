@@ -538,6 +538,17 @@ fn a_host_fed_by_data_has_the_bits_of_the_written_form() {
     };
     let equations = wind["equations"].as_array_mut().unwrap();
     warmed(&mut equations[1]);
+    // An input of the column that the data give, too.
+    let seen = op(
+        "+",
+        json!([
+            op("index", json!(["T", "i", "j", "k"])),
+            op("index", json!(["F", 1, "i"]))
+        ]),
+    );
+    equations.push(json!({"lhs": "seen", "rhs": over(&["x", "y", "lev"], &["T", "F"], seen)}));
+    wind["variables"]["seen"] = json!({"type": "unknown", "shape": ["x", "y", "lev"]});
+    doc["coupling"][0]["from"] = json!("Wind.seen");
     let start = 82799.5;
     let run = |recorded: bool| -> (States, Vec<f64>) {
         let mut rc = run_config(By::Coupling, recorded);
@@ -737,6 +748,183 @@ fn operators_held_once_have_the_bits_of_the_written_form() {
         };
         compare_of(&format!("held-once-{more}"), &wide_column(more), &doc, rc);
     }
+}
+
+/// One operator of the run config may hold the same model mounted for two
+/// lifted components: each mount is evaluated for the states of its own.
+#[test]
+fn one_operator_moves_the_states_of_two_components() {
+    let mut doc = transported(4, 3);
+    let models = &mut doc["models"];
+    models["Second"] = models["Column"].clone();
+    models["Second_transport"] = models["Transport"].clone();
+    models["Second_transport"]["variables"]["u"]["default"] = json!(0.25);
+    let coupling = doc["coupling"].as_array_mut().unwrap();
+    coupling.push(
+        json!({"type": "variable_map", "from": "Wind.T", "to": "Second.T",
+        "transform": "param_to_var"}),
+    );
+    coupling.push(json!({"type": "operator_compose", "systems": ["Second", "Second_transport"]}));
+    compare("two-components", &doc, |recorded| {
+        let mut rc = transported_run_config(recorded);
+        rc["operators"]["transport"]["select"]["components"] =
+            json!(["Transport", "Second_transport"]);
+        rc["operators"]["chem"]["select"]["components"] = json!(["Column", "Second"]);
+        rc
+    });
+}
+
+/// Operator models on `_var` as the scalar operators of a split-explicit
+/// node, another one on its last stage: they read values averaged over the
+/// substeps, values of the same state at the start of the step, by the authored
+/// name, and the length of the stage.
+#[test]
+fn operators_held_once_run_inside_a_split_explicit_node() {
+    let grid = ["x", "y", "lev"];
+    let at = |x: &str| op("index", json!([x, "i", "j", "k"]));
+    let west = |x: &str| {
+        let i = op("max", json!([op("-", json!(["i", 1])), 1]));
+        op("index", json!([x, i, "j", "k"]))
+    };
+    let of = |lhs: Value, reads: &[&str], rhs: Value| json!({"lhs": lhs, "rhs": over(&grid, reads, rhs)});
+    let mut doc = host(4, 3);
+    let state = json!({"type": "unknown", "shape": grid, "default": 0.5});
+    let observed = json!({"type": "unknown", "shape": grid});
+    let input = json!({"type": "parameter", "shape": grid, "default": 0.0});
+    let wind = &mut doc["models"]["Wind"];
+    for (name, v) in [("u", &state), ("p", &state), ("face", &observed)] {
+        wind["variables"][name] = v.clone();
+    }
+    let equations = wind["equations"].as_array_mut().unwrap();
+    equations.push(of(d("u"), &["p"], op("*", json!([-3.0, at("p")]))));
+    let pressure = json!([
+        op("*", json!([3.0, at("u")])),
+        op("*", json!([-0.7, at("p")]))
+    ]);
+    equations.push(of(d("p"), &["u", "p"], op("+", pressure)));
+    equations.push(of(
+        json!("face"),
+        &["u"],
+        op("+", json!([0.5, op("abs", json!([at("u")]))])),
+    ));
+    // `flux` depends on the state and on the averaged wind; `start` is the
+    // state at the start of the step.
+    let flux = of(
+        json!("flux"),
+        &["_var", "face"],
+        op("*", json!([at("_var"), at("face")])),
+    );
+    let start = of(json!("start"), &["_var"], op("*", json!([1.0, at("_var")])));
+    let moved = op("-", json!([west("flux"), at("flux")]));
+    let least = op("/", json!([op("*", json!([-0.5, at("start")])), "dt"]));
+    doc["models"]["Transport"] = json!({
+        "variables": {"face": input, "flux": observed, "start": observed},
+        "equations": [
+            flux, start,
+            of(d("_var"), &["flux", "start"], op("+", json!([moved, op("*", json!([0.01, at("start")]))])))
+        ]
+    });
+    doc["models"]["Limited"] = json!({
+        "variables": {
+            "face": input, "flux": observed, "start": observed,
+            "dt": {"type": "parameter", "default": 1.0}
+        },
+        "equations": [
+            flux, start,
+            of(d("_var"), &["flux", "start", "dt"], op("max", json!([moved, least])))
+        ]
+    });
+    let coupling = doc["coupling"].as_array_mut().unwrap();
+    for x in ["Transport", "Limited"] {
+        coupling.push(
+            json!({"type": "variable_map", "from": "Wind.face", "to": format!("{x}.face"),
+            "transform": "param_to_var"}),
+        );
+        coupling.push(json!({"type": "operator_compose", "systems": ["Column", x]}));
+    }
+    let rc = |recorded: bool| {
+        let mut rc = run_config(By::Coupling, recorded);
+        for (name, variables) in [
+            ("transport", json!(["Wind.Q"])),
+            ("fu", json!(["Wind.u"])),
+            ("fp", json!(["Wind.p"])),
+            ("tracer", json!(["Wind.T"])),
+        ] {
+            rc["operators"][name] = json!({"select": {"variables": variables}});
+        }
+        rc["operators"]["species"] = json!({"select": {"components": ["Transport"]}});
+        rc["operators"]["limited"] =
+            json!({"select": {"components": ["Limited"]}, "bind_dt": {"Limited.dt": "node"}});
+        let names: Vec<String> = ["Transport", "Limited"]
+            .iter()
+            .flat_map(|x| match recorded {
+                true => vec![format!("{x}.start")],
+                false => vec![format!("{x}.Column.a.start"), format!("{x}.Column.b.start")],
+            })
+            .collect();
+        rc["schedule"]["sequence"][0] = json!({"split_explicit": {
+            "slow": "transport", "fast": ["fu", "fp"], "alg": "WRF_RK3", "substeps": 4,
+            "fast_alg": {"forward_backward": {"vertical": "implicit", "epssm": 0.1}},
+            "scalar": ["tracer", "species"], "scalar_last": ["tracer", "limited"],
+            "average": ["Wind.face"], "step_start": names
+        }});
+        rc
+    };
+    compare("split-held-once", &doc, rc);
+
+    // The averaged wind is the same for every state, and is held once.
+    let files = planned_of("split-held-plan", &column(), &doc, &rc(true)).unwrap();
+    let plan: Value = serde_json::from_slice(&files["plan.json"]).unwrap();
+    let species = &plan["lifts"][0]["host"]["operators"]["species"];
+    assert_eq!(species["applied"]["held_once"], json!(["Wind.face"]));
+    assert_eq!(species["held"].as_array().unwrap().len(), 2);
+}
+
+/// A component that is not lifted gives a state of the cells its start value,
+/// with a transport of that state and without one.
+#[test]
+fn start_values_from_the_host_have_the_bits_of_the_written_form() {
+    let grid = ["x", "y", "lev"];
+    let start = json!({
+        "variables": {"first": {"type": "unknown", "shape": grid}},
+        "equations": [
+            {"lhs": "first", "rhs": over(&grid, &[], op("+", json!([
+                0.5, op("*", json!([0.125, "i"])), op("*", json!(["j", "k"]))
+            ])))},
+            {"lhs": op("ic", json!(["Column.b"])), "rhs": "first"}
+        ]
+    });
+    let mut moved = transported(4, 3);
+    moved["models"]["Start"] = start.clone();
+    compare("started-moved", &moved, transported_run_config);
+    let mut still = host(4, 3);
+    still["models"]["Start"] = start;
+    let still_rc = |recorded| run_config(By::Coupling, recorded);
+    compare("started-still", &still, still_rc);
+
+    // A cell's own value takes its place.
+    let files = planned_of("started-set", &column(), &still, &still_rc(true)).unwrap();
+    let plan = load_lifted_plan_files::<f64>(&files, &DataOptions::default()).unwrap();
+    let mut spec = LiftedSpec::new(plan, Some(&SAVE)).unwrap();
+    let before = recorded(&spec);
+    let own = json!({"Column.b": [2.0, 2.0, 2.0]});
+    spec.set(0, own.as_object().unwrap()).unwrap();
+    let after = recorded(&spec);
+    let n = spec.cells();
+    for (d, (x, y)) in before["Column.b"][0]
+        .iter()
+        .zip(&after["Column.b"][0])
+        .enumerate()
+    {
+        assert_eq!(*y, if d % n == 0 { 2.0 } else { *x });
+    }
+
+    // What the host's `ic` equation reads is not a value of the cells.
+    let mut read = still.clone();
+    read["models"]["Start"]["equations"][0]["rhs"] = json!("Column.a_out");
+    let refusal = planned_of("started-read", &column(), &read, &still_rc(true)).unwrap_err();
+    assert!(refusal.contains("unsupported_lift"), "{refusal}");
+    assert!(refusal.contains("Column.a_out"), "{refusal}");
 }
 
 /// A state both sides have is set in the cells.

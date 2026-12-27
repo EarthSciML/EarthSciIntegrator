@@ -44,6 +44,9 @@ pub struct Lift {
     /// The cell's states that a component of the rest of the model adds terms
     /// to, by code point: `host` has each as a state in the lifted shape.
     pub shared: Vec<String>,
+    /// The cell's observeds the record leaves out: each reads the derivative of
+    /// a state that both sides move, and nothing in the model reads it.
+    left_out: Vec<String>,
 }
 
 /// Whether the run config asks for the recorded form.
@@ -145,6 +148,7 @@ pub(crate) fn take_cell(
         host,
         outputs,
         shared,
+        left_out: cell.left_out,
     };
     lift.check_sources()?;
     Ok((document, system, Arc::new(lift)))
@@ -200,16 +204,22 @@ fn extent(host: &ModelInfo, axis: &str) -> Result<i64> {
 }
 
 impl Lift {
-    /// Every input's source has one value for the whole run: it reads no
-    /// time, no data and no variable of a lifted component.
+    /// Every input's source keeps its value for as long as the cells hold it:
+    /// it reads no time and no variable of a lifted component. Cells beside a
+    /// host take it at each of their pieces, and a macro step ends where data
+    /// change; other cells take it once for the run, so it reads no data.
     fn check_sources(&self) -> Result<()> {
         let reads = crate::kept::observed_reads(&self.host);
+        let when = match self.has_host() {
+            true => "when a piece of the cells begins, and holds through it",
+            false => "once, at the start",
+        };
         for (name, input) in &self.inputs {
             for read in Self::reads(input, &reads) {
                 let owner = read.split('.').next().unwrap_or_default();
                 let why = if read == "t" {
                     "the time"
-                } else if self.host.data_fed.contains_key(&read) {
+                } else if self.host.data_fed.contains_key(&read) && !self.has_host() {
                     "a parameter fed by data"
                 } else if self.components.iter().any(|c| c == owner) {
                     "a variable of a lifted component"
@@ -218,7 +228,7 @@ impl Lift {
                 };
                 return Err(unsupported(
                     "/model",
-                    format!("the value of {name} reads {read}, {why}; an input of the cell is evaluated once, at the start"),
+                    format!("the value of {name} reads {read}, {why}; an input of the cell is evaluated {when}"),
                 ));
             }
         }
@@ -247,6 +257,12 @@ impl Lift {
             }
         }
         seen
+    }
+
+    /// The shared states whose start value the rest of the model gives.
+    fn started_states(&self) -> BTreeSet<&str> {
+        let starts = self.host.flat.field_ics.iter().map(|(x, _)| x.as_str());
+        starts.filter(|x| self.shares(x)).collect()
     }
 
     /// Whether both sides have the state `name`.
@@ -286,10 +302,51 @@ impl Lift {
         !self.host.states.is_empty()
     }
 
+    /// The run config names no observed that the record leaves out.
+    pub(crate) fn check_names(&self, rc: &RunConfig) -> Result<()> {
+        let named = |s: &str| {
+            let name = s.split('[').next().unwrap_or(s);
+            self.left_out.iter().find(|x| *x == name).cloned()
+        };
+        fn search(
+            v: &Value,
+            at: &str,
+            named: &dyn Fn(&str) -> Option<String>,
+        ) -> Option<(String, String)> {
+            match v {
+                Value::String(s) => Some((at.to_string(), named(s)?)),
+                Value::Array(a) => {
+                    (a.iter().enumerate()).find_map(|(i, x)| search(x, &format!("{at}/{i}"), named))
+                }
+                Value::Object(o) => o.iter().find_map(|(key, x)| {
+                    let at = format!("{at}/{key}");
+                    named(key)
+                        .map(|x| (at.clone(), x))
+                        .or_else(|| search(x, &at, named))
+                }),
+                _ => None,
+            }
+        }
+        match search(&rc.value, "", &named) {
+            Some((at, name)) => Err(unsupported(
+                &at,
+                format!("{name} reads the derivative of a state that a component which is not lifted also advances; neither side has the whole derivative"),
+            )),
+            None => Ok(()),
+        }
+    }
+
     /// Every value the host reads of a cell stays what it is while the host
     /// runs: it reads no time, and no input whose source the host changes.
     /// `cell` is the cell's model.
     pub(crate) fn check_outputs(&self, cell: &ModelInfo) -> Result<()> {
+        let reads = crate::model::ic_reads(&self.host.flat);
+        if let Some(x) = self.outputs.iter().find(|x| reads.contains(*x)) {
+            return Err(unsupported(
+                "/model",
+                format!("a start value of a component that is not lifted reads {x}, a variable of a lifted component"),
+            ));
+        }
         let of_cell = crate::kept::observed_reads(cell);
         let of_host = crate::kept::observed_reads(&self.host);
         for x in &self.outputs {
@@ -473,6 +530,10 @@ impl Lift {
         }
         if !self.shared.is_empty() {
             entry["shared_states"] = json!(self.shared);
+            let started = self.started_states();
+            if !started.is_empty() {
+                entry["started_states"] = json!(started);
+            }
         }
         json!([entry])
     }

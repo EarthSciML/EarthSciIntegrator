@@ -330,6 +330,44 @@ fn a_transport_shares_the_states_of_the_cell_with_the_host() {
     }
 }
 
+/// An observed of the cell that reads the derivative of a state which the host
+/// also advances has no value: the plan leaves it out while nothing reads it.
+#[test]
+fn an_unread_derivative_of_a_shared_state_is_left_out() {
+    let mut cell = column();
+    let model = &mut cell["models"]["Column"];
+    model["variables"]["rate"] = json!({"type": "unknown", "shape": ["lev"]});
+    let equations = model["equations"].as_array_mut().unwrap();
+    equations.push(eq(json!("rate"), d("a")));
+    let planned = |rc: &Value| {
+        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("recorded-lift-host/left-out");
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, v) in [
+            ("column.esm", &cell),
+            ("host.esm", &transported(4)),
+            ("run.json", rc),
+        ] {
+            std::fs::write(dir.join(name), v.to_string()).unwrap();
+        }
+        plan(&dir.join("run.json"), &Options::default(), &AstDiffBands)
+    };
+    let files = planned(&transported_run_config()).unwrap().files().unwrap();
+    for (name, bytes) in &files {
+        assert!(
+            !String::from_utf8_lossy(bytes).contains("Column.rate"),
+            "{name}"
+        );
+    }
+    let mut rc = transported_run_config();
+    rc["operators"]["seen"] = json!({"map": {"Wind.Q": "Column.rate"}});
+    let refusal = planned(&rc).map(|_| ()).unwrap_err().to_string();
+    assert!(refusal.contains("unsupported_lift"), "{refusal}");
+    assert!(
+        refusal.contains("reads the derivative of a state"),
+        "{refusal}"
+    );
+}
+
 /// The operator model has one set of documents, for the state that stands for
 /// the column's, and one operator of the run config with other terms too
 /// becomes two.

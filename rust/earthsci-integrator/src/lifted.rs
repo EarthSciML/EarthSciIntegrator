@@ -63,6 +63,9 @@ struct Lift {
     /// The cell's states that the host has too, in the lifted shape.
     #[serde(default)]
     shared_states: Vec<String>,
+    /// Those of them whose start value the host gives.
+    #[serde(default)]
+    started_states: Vec<String>,
     pieces: Option<Vec<PieceEntry>>,
     /// The host's plan, which its own loader reads.
     host: Option<Value>,
@@ -173,6 +176,8 @@ pub struct HostPlan<T: Scalar> {
 struct Shared {
     host: usize,
     cell: Range<usize>,
+    /// Whether the host gives its start value.
+    started: bool,
 }
 
 impl Shared {
@@ -335,11 +340,21 @@ fn load<T: Scalar>(
     }
     let p = parameters(cell, &inputs, cells)?;
     let ic = initial_values(cell, &inputs, cells);
-    let u0 = initial_states(cell, &ic)?;
+    let mut u0 = initial_states(cell, &ic)?;
     let host = match host {
         Some((host, extents)) => Some(join(&lift, host, &extents, &side, &inputs, cells)?),
         None => None,
     };
+    for host in &host {
+        let from = &host.plan.problem.u0;
+        for state in host.shared.iter().filter(|s| s.started) {
+            for (c, u) in u0.iter_mut().enumerate() {
+                for (d, x) in u[state.cell.clone()].iter_mut().enumerate() {
+                    *x = from[state.host + d * cells + c];
+                }
+            }
+        }
+    }
     if let Some(output) = &output {
         let host = host.as_ref().map(|h| &h.plan.problem);
         check_output(output, tspan, &lift.axes, &cell.problem, host)?;
@@ -552,6 +567,9 @@ fn join<T: Scalar>(
         });
     }
     let mut shared = Vec::new();
+    if let Some(name) = (lift.started_states.iter()).find(|x| !lift.shared_states.contains(x)) {
+        return Err(cfg(format!("{name} is started by the host and not shared")));
+    }
     for name in &lift.shared_states {
         let places = |plan: &LoadedPlan<T>| plan.problem.extents.get(name).cloned();
         let (Some((host, whole)), Some((at, own))) = (places(&host.plan), places(&cell.plan))
@@ -565,7 +583,12 @@ fn join<T: Scalar>(
             )));
         }
         let cell = at..at + own.iter().product::<usize>();
-        shared.push(Shared { host, cell });
+        let started = lift.started_states.contains(name);
+        shared.push(Shared {
+            host,
+            cell,
+            started,
+        });
     }
     Ok(HostPlan {
         plan: host.plan,
@@ -967,6 +990,8 @@ impl<T: Scalar> Host<T> {
 /// The start `plan` of a run of `spec` with `values` as its variables'
 /// defaults ([`LiftedSpec::set`]); `ic` holds the values an `ic` equation
 /// reads that are not the plan's.
+///
+/// The elements `started` keep the plan's values unless `values` names them.
 fn start_with<T: Scalar>(
     spec: &RunSpec<T>,
     initial: Option<&InitialStates>,
@@ -974,6 +999,7 @@ fn start_with<T: Scalar>(
     plan: (Vec<f64>, Vec<f64>),
     ic: &Map<String, Value>,
     values: &Map<String, Value>,
+    started: &[Range<usize>],
 ) -> Result<Start<T>, Error> {
     let problem = &spec.problem;
     let (mut u, mut p) = plan;
@@ -983,7 +1009,10 @@ fn start_with<T: Scalar>(
         if !read.is_empty() {
             let mut defaults = ic.clone();
             defaults.extend(read);
-            u = initial.with_defaults(&defaults)?;
+            let plan = std::mem::replace(&mut u, initial.with_defaults(&defaults)?);
+            for at in started {
+                u[at.clone()].copy_from_slice(&plan[at.clone()]);
+            }
         }
     }
     for (name, value) in values {
@@ -1138,7 +1167,15 @@ impl<T: Scalar> LiftedSpec<T> {
         let cell = &self.cells[c];
         let plan = (*cell.plan).clone();
         let initial = self.initial.as_ref();
-        start_with(&self.spec, initial, &self.timeline, plan, &cell.ic, values)
+        let shared = self.host.iter().flat_map(|h| &h.shared);
+        let started: Vec<_> = shared
+            .filter(|s| s.started)
+            .map(|s| s.cell.clone())
+            .collect();
+        let timeline = &self.timeline;
+        start_with(
+            &self.spec, initial, timeline, plan, &cell.ic, values, &started,
+        )
     }
 
     /// [`set`](Self::set) for the components that are not lifted.
@@ -1152,6 +1189,16 @@ impl<T: Scalar> LiftedSpec<T> {
             return Err(Error::Unimplemented(
                 "other values of the components that are not lifted, where a cell's initial state reads one of them".into(),
             ));
+        }
+        let started = host.shared.iter().any(|s| s.started);
+        let reads = |n: &&String| {
+            let initial = host.initial.as_ref();
+            initial.is_some_and(|i| i.ic_reads.contains(*n))
+        };
+        if let Some(name) = values.keys().find(reads).filter(|_| started) {
+            return Err(Error::Unimplemented(format!(
+                "another value of {name}, which the start values of the cells may read"
+            )));
         }
         let cell = &self.spec.problem.extents;
         if let Some(name) = values.keys().find(|n| cell.contains_key(*n)) {
@@ -1169,6 +1216,7 @@ impl<T: Scalar> LiftedSpec<T> {
             plan,
             &Map::new(),
             values,
+            &[],
         )?;
         Ok(())
     }

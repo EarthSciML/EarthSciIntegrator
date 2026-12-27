@@ -68,26 +68,43 @@ pub(crate) fn planned(op: &dyn Any) -> Option<&PlannedOperator> {
 pub(crate) struct AppliedOperator {
     name: String,
     each: Vec<PlannedOperator>,
-    /// The first one's names of held inputs: every state's are the same.
+    /// Holds the inputs that are the same for every state. It adds no terms.
+    once: Option<PlannedOperator>,
+    /// The names of the held inputs, those held once and the first one's:
+    /// every state's are the same.
+    held: Vec<String>,
     averaged: Vec<String>,
     started: Vec<String>,
 }
 
 impl AppliedOperator {
-    pub(crate) fn new(name: String, each: Vec<PlannedOperator>) -> AppliedOperator {
-        let names = |f: fn(&dyn Operator<f64>) -> &[String]| {
-            each.first().map_or(Vec::new(), |o| f(o).to_vec())
+    pub(crate) fn new(
+        name: String,
+        each: Vec<PlannedOperator>,
+        once: Option<PlannedOperator>,
+    ) -> AppliedOperator {
+        let names = |f: fn(&dyn Operator<f64>) -> &[String]| -> Vec<String> {
+            let holders = once.iter().chain(each.first());
+            holders.flat_map(|o| f(o).to_vec()).collect()
         };
         AppliedOperator {
+            held: names(|o| o.hold_first_inputs().unwrap_or_default()),
             averaged: names(|o| o.averaged()),
             started: names(|o| o.started()),
             name,
             each,
+            once,
         }
     }
 
     fn each<T: Scalar>(&self) -> impl Iterator<Item = &dyn Operator<T>> {
         self.each.iter().map(|o| o as &dyn Operator<T>)
+    }
+
+    /// Those that hold inputs: the shared ones first.
+    fn holders<T: Scalar>(&self) -> impl Iterator<Item = &dyn Operator<T>> {
+        let once = self.once.iter().map(|o| o as &dyn Operator<T>);
+        once.chain(self.each())
     }
 
     fn any<T: Scalar>(&self, f: impl Fn(&dyn Operator<T>) -> bool) -> bool {
@@ -131,7 +148,7 @@ impl<T: Scalar> Operator<T> for AppliedOperator {
             .map_or(Vec::new(), |o| o.forcing_refresh_times())
     }
     fn fault(&self) -> Option<String> {
-        self.each::<T>().find_map(|o| o.fault())
+        self.holders::<T>().find_map(|o| o.fault())
     }
     fn fixed_parameters(&self) -> &[(usize, f64, String)] {
         self.each
@@ -142,39 +159,38 @@ impl<T: Scalar> Operator<T> for AppliedOperator {
         Some(self)
     }
     fn holds(&self) -> bool {
-        self.any::<T>(|o| o.holds())
+        !self.held.is_empty()
     }
     fn hold(&self, u: &[T], p: &[f64], t: f64) {
-        self.each().for_each(|o| o.hold(u, p, t));
+        self.holders().for_each(|o| o.hold(u, p, t));
     }
     fn hold_for(&self, calls: &[Call], u: &[T], p: &[f64], t: f64) {
-        self.each().for_each(|o| o.hold_for(calls, u, p, t));
+        self.holders().for_each(|o| o.hold_for(calls, u, p, t));
     }
     fn prepare_held(&self, sets: &[String], calls: &[Call]) {
-        self.each::<T>().for_each(|o| o.prepare_held(sets, calls));
+        self.holders::<T>()
+            .for_each(|o| o.prepare_held(sets, calls));
     }
     fn hold_first_inputs(&self) -> Option<&[String]> {
-        self.each
-            .first()
-            .and_then(|o| Operator::<T>::hold_first_inputs(o))
+        (!self.held.is_empty()).then_some(&self.held)
     }
     fn zero_held(&self, names: &[String]) -> Result<(), Error> {
-        self.each::<T>().try_for_each(|o| o.zero_held(names))
+        self.holders::<T>().try_for_each(|o| o.zero_held(names))
     }
     fn averaged(&self) -> &[String] {
         &self.averaged
     }
     fn accumulate(&self, u: &[T], p: &[f64], t: f64) {
-        self.each().for_each(|o| o.accumulate(u, p, t));
+        self.holders().for_each(|o| o.accumulate(u, p, t));
     }
     fn average(&self, m: usize) {
-        self.each::<T>().for_each(|o| o.average(m));
+        self.holders::<T>().for_each(|o| o.average(m));
     }
     fn started(&self) -> &[String] {
         &self.started
     }
     fn start_step(&self, u: &[T], p: &[f64], t: f64) {
-        self.each().for_each(|o| o.start_step(u, p, t));
+        self.holders().for_each(|o| o.start_step(u, p, t));
     }
     fn unlocated_switching(&self) -> bool {
         self.any::<T>(|o| o.unlocated_switching())

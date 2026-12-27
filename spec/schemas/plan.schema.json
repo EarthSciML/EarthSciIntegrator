@@ -240,6 +240,13 @@
             "uniqueItems": true,
             "items": {"type": "string", "minLength": 1}
           },
+          "started_states": {
+            "description": "Those of shared_states whose start value an ic equation of the host gives; a cell's plan has its component's own start value for them.",
+            "type": "array",
+            "items": {"type": "string"},
+            "minItems": 1,
+            "uniqueItems": true
+          },
           "pieces": {
             "description": "The children of the run config's root sequence, in order, as they fall on the two sides of the lift.",
             "type": "array",
@@ -274,7 +281,7 @@
             "$ref": "#"
           }
         },
-        "dependentRequired": {"host": ["pieces"], "pieces": ["host"], "outputs": ["host"], "shared_states": ["host"]}
+        "dependentRequired": {"host": ["pieces"], "pieces": ["host"], "outputs": ["host"], "shared_states": ["host"], "started_states": ["shared_states"]}
       }
     },
     "derived": {
@@ -432,7 +439,7 @@
     "derivedKind": {
       "enum": [
         "rhs", "jacobian", "split_jacobian", "time_derivative", "frozen_jacobian", "vjp", "second_order", "param_jacobian", "forcing_jacobian",
-        "residual", "frozen_residual", "frozen_vjp", "hess_u", "hess_p", "ft_vjp_u", "ft_vjp_p", "vjp_forcing", "hess_forcing", "ft_vjp_forcing", "map", "limit", "condition", "held", "lagged", "averaged", "step_start", "switching", "state", "kept", "invariant", "handed", "initial", "initial_vjp", "initial_vjp_forcing", "lift_inputs", "lift_outputs", "crossing"
+        "residual", "frozen_residual", "frozen_vjp", "hess_u", "hess_p", "ft_vjp_u", "ft_vjp_p", "vjp_forcing", "hess_forcing", "ft_vjp_forcing", "map", "limit", "condition", "held", "lagged", "averaged", "step_start", "held_once", "averaged_once", "step_start_once", "switching", "state", "kept", "invariant", "handed", "initial", "initial_vjp", "initial_vjp_forcing", "lift_inputs", "lift_outputs", "crossing"
       ]
     },
     "mapOperatorPlan": {
@@ -595,6 +602,13 @@
           "required": ["state", "states"],
           "additionalProperties": false,
           "properties": {
+            "held_once": {
+              "description": "The observeds of the operator's held that do not depend on the state: evaluated and held once for all the states.",
+              "type": "array",
+              "minItems": 1,
+              "uniqueItems": true,
+              "items": {"$ref": "run-config.schema.json#/$defs/qualifiedName"}
+            },
             "state": {"$ref": "run-config.schema.json#/$defs/qualifiedName"},
             "states": {
               "type": "array",

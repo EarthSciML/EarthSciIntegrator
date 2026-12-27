@@ -151,6 +151,8 @@ pub struct Planned {
     /// The operators whose documents are written once for several states
     /// (§7.8), by name; their `writes` are those states.
     pub applied: BTreeMap<String, earthsci_ast::AppliedOperators>,
+    /// Those of an operator's `held` that no state of its `applied` changes.
+    pub held_once: BTreeMap<String, Vec<String>>,
     /// The operators by name (passes 1–3).
     pub operators: BTreeMap<String, Operator>,
     /// The map operators' plan entries (§5.1.5, D132).
@@ -621,6 +623,7 @@ fn plan_read(
     let Some(lift) = info.lift.clone().filter(|l| l.has_host()) else {
         return plan_side(rc, info, options, bands, Vec::new());
     };
+    lift.check_names(&rc)?;
     lift.check_outputs(&info)?;
     let owners = |model: &ModelInfo| -> BTreeSet<String> {
         let flat = &model.flat;
@@ -1549,6 +1552,10 @@ fn plan_side(
     };
     let restart = crate::output::resolve_restart(&rc, &info, interval)?;
     let mut planned = Planned {
+        held_once: applied
+            .iter()
+            .filter_map(|(name, a)| Some((name.clone(), held_once(&info, a, held.get(name)?))))
+            .collect(),
         applied,
         held: held.clone(),
         lagged: lagged.clone(),
@@ -1804,7 +1811,17 @@ fn plan_side(
                 extra: {
                     let mut e = frozen_docs.remove(name).unwrap_or_default();
                     // §6.9 (D165): the held-values document.
-                    if let Some(d) = held_docs.get(name) {
+                    let applied = planned.applied.get(name);
+                    if let Some(a) = applied {
+                        e.extend(held_for_several(
+                            &info,
+                            name,
+                            a,
+                            &held,
+                            &averaged,
+                            &step_start,
+                        ));
+                    } else if let Some(d) = held_docs.get(name) {
                         e.push(("held", derived::to_bytes(d)));
                     }
                     // D177: the lagged-values document.
@@ -1812,7 +1829,9 @@ fn plan_side(
                         e.push(("lagged", derived::to_bytes(d)));
                     }
                     // Different sample times need separate evaluation cones.
-                    if let (Some(avg), Some(start)) = (averaged.get(name), step_start.get(name)) {
+                    if let (Some(avg), Some(start), None) =
+                        (averaged.get(name), step_start.get(name), applied)
+                    {
                         for (kind, obs) in [("averaged", avg), ("step_start", start)] {
                             let doc = held_values_document(&info, name, obs);
                             e.push((kind, derived::to_bytes(&doc)));
@@ -2458,6 +2477,10 @@ impl Planned {
                 "applied".into(),
                 json!({"state": a.state, "states": a.states}),
             );
+            let once = self.held_once.get(name).filter(|x| !x.is_empty());
+            if let Some(once) = once {
+                out["applied"]["held_once"] = json!(once);
+            }
         }
         if !op.forcing.is_empty() {
             out.insert("forcing".into(), json!(op.forcing));
@@ -3429,6 +3452,50 @@ fn held_values_document(info: &ModelInfo, name: &str, held: &[String]) -> Value 
         .collect();
     let refs: BTreeSet<String> = held.iter().cloned().collect();
     derived::frozen_residual_document(info, name, &extra, &refs)
+}
+
+/// The observeds of `held` that are the same for every state `a` stands for.
+fn held_once(info: &ModelInfo, a: &earthsci_ast::AppliedOperators, held: &[String]) -> Vec<String> {
+    let reads = |x: &String| {
+        crate::model::reads_through(&info.flat, &[], std::slice::from_ref(x)).contains(&a.state)
+    };
+    held.iter().filter(|x| !reads(x)).cloned().collect()
+}
+
+/// The held-values documents of an operator evaluated for several states: of
+/// the inputs that depend on the state, and of the others (§7.8).
+fn held_for_several(
+    info: &ModelInfo,
+    name: &str,
+    a: &earthsci_ast::AppliedOperators,
+    held: &BTreeMap<String, Vec<String>>,
+    averaged: &BTreeMap<String, Vec<String>>,
+    step_start: &BTreeMap<String, Vec<String>>,
+) -> Vec<(&'static str, Vec<u8>)> {
+    let mut out = Vec::new();
+    let Some(all) = held.get(name) else {
+        return out;
+    };
+    let once = held_once(info, a, all);
+    let parts = [
+        (false, ["held", "averaged", "step_start"]),
+        (true, ["held_once", "averaged_once", "step_start_once"]),
+    ];
+    for (shared, kinds) in parts {
+        let [all, avg, start] = [held, averaged, step_start].map(|lists| {
+            let mut mine = lists.get(name).cloned().unwrap_or_default();
+            mine.retain(|x| once.contains(x) == shared);
+            mine
+        });
+        let mixed = !avg.is_empty() && !start.is_empty();
+        for (kind, names) in kinds.into_iter().zip([all, avg, start]) {
+            if !names.is_empty() && (mixed || kind == kinds[0]) {
+                let doc = held_values_document(info, name, &names);
+                out.push((kind, derived::to_bytes(&doc)));
+            }
+        }
+    }
+    out
 }
 
 /// Writes a plan directory's `files` ([`Planned::files`]) into `dir`:

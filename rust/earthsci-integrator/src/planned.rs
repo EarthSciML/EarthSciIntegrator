@@ -2199,6 +2199,9 @@ pub(crate) struct Document {
     /// values and, per held observed in order, the program offset of its
     /// state in this document.
     held: Option<(Arc<HeldState>, HeldBinding)>,
+    /// The held values that an operator evaluated for several states has once
+    /// for all of them (spec/plan.md §7.8), as those of `held`.
+    held_once: Option<(Arc<HeldState>, Vec<usize>)>,
     /// A reader of handed-on values (spec/plan.md §6.14, D262): its handed
     /// states, set from the open spans' values at every evaluation.
     handed: crate::handed::Binding,
@@ -2897,6 +2900,7 @@ impl Document {
             shifts: Vec::new(),
             remap: None,
             held: None,
+            held_once: None,
             handed,
             at_cells: Mutex::new(Vec::new()),
             relax_lanes: Mutex::new(Vec::new()),
@@ -2912,10 +2916,15 @@ impl Document {
         self.cells_over(&sets).map(|c| (c, cells))
     }
 
+    /// Whether it reads held values.
+    pub(crate) fn holds(&self) -> bool {
+        self.held.is_some() || self.held_once.is_some()
+    }
+
     /// Whether an evaluation here is at the current scope's cells and reads
     /// the state only there ([`Document::eval_by`]).
     fn plain_at_cells(&self) -> bool {
-        self.held.is_none()
+        !self.holds()
             && self.remap.is_none()
             && self.shifts.is_empty()
             && self.scope_cells().is_some()
@@ -2934,6 +2943,7 @@ impl Document {
             shifts: Vec::new(),
             remap: None,
             held: None,
+            held_once: None,
             handed: crate::handed::Binding::default(),
             at_cells: Mutex::new(Vec::new()),
             relax_lanes: Mutex::new(Vec::new()),
@@ -3234,7 +3244,7 @@ impl Document {
         t: f64,
         g: impl FnOnce(&[f64]) -> R,
     ) -> Result<R, String> {
-        let scoped = (self.held.is_none() && self.remap.is_none() && self.shifts.is_empty())
+        let scoped = (!self.holds() && self.remap.is_none() && self.shifts.is_empty())
             .then(|| self.scope_cells())
             .flatten();
         let Some((sc, cells)) = scoped else {
@@ -3333,21 +3343,28 @@ impl Document {
         // §6.14: a reader's handed states.
         let mut keep = Vec::new();
         self.handed.values(scoped.is_some(), &mut keep)?;
-        if let Some((state, binding)) = &self.held {
+        if self.holds() {
             // §5.4.1: the held states from the values held at the step's
             // start.
             let scope = StepScope::holds();
-            let id = Arc::as_ptr(state) as usize;
-            let current = match &scope {
-                Some(holds) => Some(holds.get(id).ok_or_else(|| {
+            let id = |state: &Arc<HeldState>| Arc::as_ptr(state) as usize;
+            let current = |state| {
+                match &scope {
+                Some(holds) => holds.get(id(state)).map(Some).ok_or_else(|| {
                     "its held inputs were not evaluated at the start of a step (spec/plan.md §5.4.1)".to_string()
-                })?),
-                None => None,
+                }),
+                None => Ok(None),
+            }
             };
-            let vals = current.as_deref().unwrap_or(&state.initial);
-            let offs = match binding {
-                HeldBinding::State(offs) => offs,
-                HeldBinding::Array(slots) => {
+            let mut taken: Vec<(&Arc<HeldState>, Option<HeldValues>, &[usize])> = Vec::new();
+            match &self.held {
+                None => {}
+                Some((state, HeldBinding::State(offs))) => {
+                    taken.push((state, current(state)?, offs))
+                }
+                Some((state, HeldBinding::Array(slots))) => {
+                    let current = current(state)?;
+                    let vals = current.as_deref().unwrap_or(&state.initial);
                     let fill = || {
                         let mut set = fs.clone();
                         for (&slot, v) in slots.iter().zip(vals) {
@@ -3357,8 +3374,8 @@ impl Document {
                         }
                         Ok(set)
                     };
-                    let set = match scope {
-                        Some(holds) => holds.forcing_set(id, fs.epoch(), fill)?,
+                    let set = match &scope {
+                        Some(holds) => holds.forcing_set(id(state), fs.epoch(), fill)?,
                         None => fill()?,
                     };
                     if let Some((sc, cells)) = scoped {
@@ -3384,12 +3401,15 @@ impl Document {
                         g,
                     );
                 }
-            };
-            let extra: Vec<(usize, &[f64])> = offs
-                .iter()
-                .zip(vals)
-                .map(|(&o, v)| (o, v.as_slice()))
-                .collect();
+            }
+            if let Some((state, offs)) = &self.held_once {
+                taken.push((state, current(state)?, offs));
+            }
+            let mut extra: Vec<(usize, &[f64])> = Vec::new();
+            for (state, current, offs) in &taken {
+                let vals = current.as_deref().unwrap_or(&state.initial);
+                extra.extend(offs.iter().zip(vals).map(|(&o, v)| (o, v.as_slice())));
+            }
             if let Some((sc, cells)) = scoped {
                 return self.eval_scoped(
                     &sc,
@@ -4164,7 +4184,7 @@ impl PlannedOperator {
         let docs: Vec<&Document> = std::iter::once(&self.rhs)
             .chain(self.jacobian.iter().filter(|_| calls.0))
             .chain(self.time.iter().map(|t| &t.0).filter(|_| calls.1))
-            .filter(|d| d.held.is_some())
+            .filter(|d| d.holds())
             .collect();
         let reads = docs.iter().map(|d| {
             let mut reads = d.prog.program().element_reads().ok()?;
@@ -6782,7 +6802,15 @@ fn load_plan_impl<T: Scalar>(
         }
         // The sampled observeds can be the only readers of a data slot.
         // Build their documents before selecting the timeline's providers.
-        for kind in ["held", "lagged", "averaged", "step_start"] {
+        for kind in [
+            "held",
+            "lagged",
+            "averaged",
+            "step_start",
+            "held_once",
+            "averaged_once",
+            "step_start_once",
+        ] {
             if let Some(path) = docs.get(&(name.clone(), kind.to_string())) {
                 let prog = files
                     .build_slot_program(path, tspan, &forcing, &mut slots)
@@ -7402,13 +7430,17 @@ fn load_plan_impl<T: Scalar>(
                 d.label = profile_name(path);
                 Ok(d)
             };
-            let mut samples: BTreeMap<&str, (String, Document)> = BTreeMap::new();
-            for kind in ["held", "averaged", "step_start"] {
-                if let Some(path) = docs.get(&(b.name.clone(), kind.to_string())) {
+            let mut samples: BTreeMap<String, (String, Document)> = BTreeMap::new();
+            let kinds = ["held", "averaged", "step_start"];
+            for kind in kinds
+                .map(|k| [k.to_string(), format!("{k}_once")])
+                .as_flattened()
+            {
+                if let Some(path) = docs.get(&(b.name.clone(), kind.clone())) {
                     let prog = sample_programs
                         .remove(path.as_str())
                         .expect("sample program was built before the forcing timeline");
-                    samples.insert(kind, (path.clone(), document(prog, path)?));
+                    samples.insert(kind.clone(), (path.clone(), document(prog, path)?));
                 }
             }
             let rhs = document(b.rhs_prog, &b.rhs_path)?;
@@ -7416,8 +7448,25 @@ fn load_plan_impl<T: Scalar>(
             if let Some(kept) = timeline.kept() {
                 fixed.extend_from_slice(&kept.fixed);
             }
+            let hold = |state: &str, once: bool| {
+                applied_held(
+                    entry,
+                    &samples,
+                    once,
+                    applied.state,
+                    state,
+                    &m.dofs,
+                    |d, names| HeldState::new(names, d, &m.u0, &m.p, tspan.0),
+                )
+            };
+            // What no state changes is held by one operator without writes.
+            let first = applied.states[0];
+            let shared = hold(first, true).map_err(|(path, e)| refuse(&b.name, &path, e))?;
             let mut each = Vec::new();
-            for &state in &applied.states {
+            let mut once = None;
+            let holder = shared.is_some().then_some((first, true));
+            let states = applied.states.iter().map(|&state| (state, false));
+            for (state, holds_shared) in holder.into_iter().chain(states) {
                 let bad = |path: &str, e: String| {
                     refuse(
                         &b.name,
@@ -7428,26 +7477,30 @@ fn load_plan_impl<T: Scalar>(
                 let mut rhs = rhs
                     .standing_for(applied.state, state, &m.dofs)
                     .map_err(|e| bad(&b.rhs_path, e))?;
-                let held = applied_held(
-                    entry,
-                    &samples,
-                    applied.state,
-                    state,
-                    &m.dofs,
-                    |d, names| HeldState::new(names, d, &m.u0, &m.p, tspan.0),
-                )
-                .map_err(|(path, e)| bad(&path, e))?;
-                if let Some(held) = &held {
-                    let offs = held
-                        .offsets_in(&rhs.prog)
-                        .map_err(|e| bad(&b.rhs_path, e))?;
+                let own = if holds_shared {
+                    None
+                } else {
+                    hold(state, false).map_err(|(path, e)| bad(&path, e))?
+                };
+                let offsets = |held: &HeldState, rhs: &Document| {
+                    held.offsets_in(&rhs.prog).map_err(|e| bad(&b.rhs_path, e))
+                };
+                if let Some(held) = &own {
+                    let offs = offsets(held, &rhs)?;
                     rhs.held = Some((held.clone(), HeldBinding::State(offs)));
+                }
+                if let Some(held) = &shared {
+                    rhs.held_once = Some((held.clone(), offsets(held, &rhs)?));
                 }
                 rhs.eval(&m.u0, &m.p, tspan.0, |_| ())
                     .map_err(|e| bad(&b.rhs_path, format!("at the initial state: {e}")))?;
+                let mut own_entry = applied.entry_for(entry, state);
+                if holds_shared {
+                    own_entry["writes"] = json!([]);
+                }
                 let mut op = build_operator(
                     &b.name,
-                    &applied.entry_for(entry, state),
+                    &own_entry,
                     &m.dofs,
                     &m.shapes,
                     m.ncells,
@@ -7457,14 +7510,19 @@ fn load_plan_impl<T: Scalar>(
                     None,
                     &OperatorRegistry::default(),
                     false,
-                    held,
+                    if holds_shared { shared.clone() } else { own },
                     unlocated.contains(&b.name) || switch_progs.contains_key(&b.name),
                     Some(applied.state),
                 )?;
                 op.fixed = fixed.clone();
-                each.push(op);
+                if holds_shared {
+                    once = Some(op);
+                } else {
+                    each.push(op);
+                }
             }
-            operators.push(Arc::new(crate::applied::AppliedOperator::new(b.name, each)));
+            let op = crate::applied::AppliedOperator::new(b.name, each, once);
+            operators.push(Arc::new(op));
             continue;
         }
         let (name, rhs_path, jac_path) = (&b.name, &b.rhs_path, &b.jac_path);
@@ -9145,7 +9203,7 @@ impl Document {
     /// A copy of this plain document (no shifts, no held inputs) sharing its
     /// program, for an evaluation at cells.
     fn plain_copy(&self) -> Option<Document> {
-        if self.remap.is_some() || self.held.is_some() || !self.shifts.is_empty() {
+        if self.remap.is_some() || self.holds() || !self.shifts.is_empty() {
             return None;
         }
         Some(Document {
@@ -9156,6 +9214,7 @@ impl Document {
             shifts: Vec::new(),
             remap: None,
             held: None,
+            held_once: None,
             handed: self.handed.clone(),
             at_cells: Mutex::new(Vec::new()),
             relax_lanes: Mutex::new(Vec::new()),
@@ -10859,26 +10918,35 @@ fn build_operator(
 /// error names its document.
 fn applied_held(
     entry: &Value,
-    samples: &BTreeMap<&str, (String, Document)>,
+    samples: &BTreeMap<String, (String, Document)>,
+    once: bool,
     stand_in: &str,
     state: &str,
     dofs: &Dofs,
     new: impl FnOnce(Document, Vec<String>) -> Result<HeldState, String>,
 ) -> Result<Option<Arc<HeldState>>, (String, String)> {
-    let names_of = |k: &str| -> Vec<String> {
-        entry[k]
-            .as_array()
-            .into_iter()
-            .flatten()
+    fn names_of_value(v: &Value) -> Vec<String> {
+        let names = v.as_array().into_iter().flatten();
+        names
             .filter_map(Value::as_str)
             .map(str::to_string)
             .collect()
+    }
+    let names_of = |k: &str| names_of_value(&entry[k]);
+    let shared = names_of_value(&entry["applied"]["held_once"]);
+    let mine = |mut names: Vec<String>| {
+        names.retain(|x| shared.contains(x) == once);
+        names
     };
-    let names = names_of("held");
+    let names = mine(names_of("held"));
     if names.is_empty() {
         return Ok(None);
     }
-    let Some((held_path, held)) = samples.get("held") else {
+    let kind_of = |kind: &str| match once {
+        true => format!("{kind}_once"),
+        false => kind.to_string(),
+    };
+    let Some((held_path, held)) = samples.get(&kind_of("held")) else {
         return Err(("plan.json".into(), "the plan has no held document".into()));
     };
     let at = |path: &String| {
@@ -10892,7 +10960,7 @@ fn applied_held(
         .standing_for(stand_in, state, dofs)
         .map_err(at(held_path))?;
     let mut out = new(values, names).map_err(at(held_path))?;
-    let sampled = ["averaged", "step_start"].map(names_of);
+    let sampled = ["averaged", "step_start"].map(|k| mine(names_of(k)));
     if sampled.iter().any(|s| !s.is_empty()) {
         let mut both: Vec<&String> = sampled.iter().flatten().collect();
         let mut all: Vec<&String> = out.names.iter().collect();
@@ -10909,7 +10977,7 @@ fn applied_held(
                 made.push(None);
                 continue;
             }
-            let own = samples.get(kind);
+            let own = samples.get(&kind_of(kind));
             let path = own.map_or(held_path, |(path, _)| path);
             let doc = own
                 .map(|(_, d)| d.standing_for(stand_in, state, dofs))
@@ -11335,6 +11403,7 @@ mod tests {
             false,
             None,
             false,
+            None,
         )
         .unwrap();
         let frozen = PlannedFrozen::load(

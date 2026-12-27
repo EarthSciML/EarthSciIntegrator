@@ -309,7 +309,6 @@ pub fn split_applied(
     let mut parts: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut result = Map::new();
     for (name, entry) in &operators {
-        let at = format!("/operators/{}/select", token(name));
         let mut listed = Vec::new();
         strings(&entry["select"]["components"], &mut listed);
         let selects = |c: &str| listed.iter().any(|l| crate::settings::glob(l, c));
