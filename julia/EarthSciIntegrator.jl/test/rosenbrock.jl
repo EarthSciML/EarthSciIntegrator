@@ -298,6 +298,9 @@ using LinearAlgebra: I
             m = RosenbrockMethod(TABLEAUS[alg])
             st = E.rosenbrock_stages(m, ctx, [-1.0], p, 0.0, 0.5)
             @test st.U[2] === st.U[1]
+            for buffers in (st.U, st.fv)
+                @test E._owned_bytes(buffers) == sizeof(buffers) + (m.s - 1) * sizeof(buffers[1])
+            end
             @test st.violation
         end
     end

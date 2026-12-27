@@ -2,6 +2,8 @@
 
 The model (`model.esm`): `data_decay_ic` (spec/toy-problems.md §4.4) with a scalar parameter `Decay.c`, an array parameter `Decay.g[x]`, and the initial condition `ic(u[i]) = c s[i] + g[i] + 1e4 F_k[1, i]`: it reads the scalar parameter, the field, the `const` data-fed parameter `Decay.s` and the record of the two-record hourly rate `Decay.F_k` in effect at the run's start, which the first epoch's steps also read. One operator `decay` = `{"components": "Decay"}`; the run is [81000, 91800] s (`solver.time_span`).
 
+The run's initial state is that of `derived/initial-state.esm` (kind `initial_state`, spec/plan.md §6.16), which both cases have: the `ic` equation of `u` with `Decay.s` and `Decay.F_k` declared as data.
+
 ## auto
 
 One `Tsit5` leaf, an adjoint with respect to `u0`, `params:Decay.c`, `fields:Decay.g` and `forcing:Decay.*`.

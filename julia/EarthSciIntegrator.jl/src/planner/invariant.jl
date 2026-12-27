@@ -150,7 +150,7 @@ function invariant_observeds(m::PlanModel, unknowns::Set{String}, scaled::Set{St
     end
     ic = Set{String}()
     todo = Set{String}()
-    for (_, e) in flat.field_ics
+    for e in start_expressions(flat)
         _read_strings!(todo, _ser(e))
     end
     stack = collect(todo)
