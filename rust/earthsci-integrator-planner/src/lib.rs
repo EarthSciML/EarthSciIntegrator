@@ -40,6 +40,7 @@ pub mod forcing_box;
 pub mod groups;
 pub mod handed;
 pub mod held;
+mod instances;
 pub mod invariant;
 pub mod jcs;
 pub mod kept;

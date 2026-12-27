@@ -292,19 +292,17 @@ pub fn split(
 /// more than one of those entries, or of one and of the rest of the model,
 /// becomes one operator per part, in its place in every list of the schedule: a
 /// part's document is evaluated for each state of its own entry. `others` are
-/// the components with terms in other equations, and `names` the names of the
-/// host's model.
+/// the components with terms in other equations.
 pub fn split_applied(
     config: &mut RunConfig,
     applied: &[AppliedOperators],
     others: &BTreeSet<String>,
-    names: &dyn Fn(&str) -> bool,
-) -> Result<()> {
+) {
     if applied.is_empty() {
-        return Ok(());
+        return;
     }
     let Some(operators) = config.value["operators"].as_object().cloned() else {
-        return Ok(());
+        return;
     };
     let mut parts: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut result = Map::new();
@@ -378,33 +376,7 @@ pub fn split_applied(
         }
         _ => {}
     });
-    // The authored name of an unknown that has a value for each of the states:
-    // the host's model has it for the state that stands for them.
-    let mut ambiguous = None;
-    in_names(&mut schedule, &mut |s| {
-        let Some((component, path)) = s.split_once('.').filter(|_| !names(s)) else {
-            return;
-        };
-        let held: Vec<String> = applied
-            .iter()
-            .filter(|a| a.operators.iter().any(|o| o == component))
-            .map(|a| format!("{component}.{}.{path}", a.state))
-            .filter(|n| names(n))
-            .collect();
-        match held.as_slice() {
-            [] => {}
-            [one] => *s = one.clone(),
-            _ => ambiguous = Some(s.clone()),
-        }
-    });
     config.value["schedule"] = schedule;
-    match ambiguous {
-        None => Ok(()),
-        Some(name) => Err(unsupported(
-            "/schedule",
-            format!("{name} belongs to an operator model that is composed onto states of several shapes; naming its unknowns is not accepted yet"),
-        )),
-    }
 }
 
 /// Calls `f` for every list of a schedule that may name operators, and for a
@@ -423,15 +395,6 @@ fn in_schedule(v: &mut Value, key: &str, f: &mut dyn FnMut(&mut Value)) {
             f(v);
         }
         Value::String(_) if key == "leaf" => f(v),
-        _ => {}
-    }
-}
-
-fn in_names(v: &mut Value, f: &mut dyn FnMut(&mut String)) {
-    match v {
-        Value::String(s) => f(s),
-        Value::Array(a) => a.iter_mut().for_each(|x| in_names(x, f)),
-        Value::Object(o) => o.values_mut().for_each(|x| in_names(x, f)),
         _ => {}
     }
 }

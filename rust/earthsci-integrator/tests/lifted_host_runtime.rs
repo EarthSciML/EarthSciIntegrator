@@ -824,6 +824,31 @@ fn operators_held_once_have_the_bits_of_the_written_form() {
     }
 }
 
+/// The authored name of an intermediate stands for its instances for states of
+/// every shape.
+#[test]
+fn a_frozen_intermediate_of_states_of_two_shapes_has_the_bits_of_the_written_form() {
+    let mut doc = host(4, 3);
+    doc["models"]["Spread"] = json!({
+        "variables": {"k": {"type": "parameter", "default": 0.3}, "lost": {"type": "unknown"}},
+        "equations": [
+            {"lhs": "lost", "rhs": op("*", json!(["k", "_var"]))},
+            {"lhs": d("_var"), "rhs": op("-", json!(["lost"]))}
+        ]
+    });
+    (doc["coupling"].as_array_mut().unwrap())
+        .push(json!({"type": "operator_compose", "systems": ["Column", "Spread"]}));
+    compare_of("frozen-shapes", &wide_column(4), &doc, |recorded| {
+        let mut rc = run_config(By::Coupling, recorded);
+        rc["operators"]["spread"] = json!({"select": {"components": ["Spread"]}});
+        let mut spread = leaf("spread", 0.125);
+        spread["freeze"] = json!(["Spread.lost"]);
+        let sequence = rc["schedule"]["sequence"].as_array_mut().unwrap();
+        sequence.insert(1, spread);
+        rc
+    });
+}
+
 /// One operator of the run config may hold the same model mounted for two
 /// lifted components: each mount is evaluated for the states of its own.
 #[test]
@@ -929,22 +954,64 @@ fn operators_held_once_run_inside_a_split_explicit_node() {
         rc["operators"]["species"] = json!({"select": {"components": ["Transport"]}});
         rc["operators"]["limited"] =
             json!({"select": {"components": ["Limited"]}, "bind_dt": {"Limited.dt": "node"}});
-        let names: Vec<String> = ["Transport", "Limited"]
-            .iter()
-            .flat_map(|x| match recorded {
-                true => vec![format!("{x}.start")],
-                false => vec![format!("{x}.Column.a.start"), format!("{x}.Column.b.start")],
-            })
-            .collect();
         rc["schedule"]["sequence"][0] = json!({"split_explicit": {
             "slow": "transport", "fast": ["fu", "fp"], "alg": "WRF_RK3", "substeps": 4,
             "fast_alg": {"forward_backward": {"vertical": "implicit", "epssm": 0.1}},
             "scalar": ["tracer", "species"], "scalar_last": ["tracer", "limited"],
-            "average": ["Wind.face"], "step_start": names
+            "average": ["Wind.face"], "step_start": ["Transport.start", "Limited.start"]
         }});
         rc
     };
+    // One run config serves both forms: only `lifts` differs.
+    let rc = |recorded: bool| {
+        let mut rc = rc(recorded);
+        rc["esm_integrator"] = json!("0.2.0");
+        rc["lifts"] = json!(if recorded { "recorded" } else { "written" });
+        rc
+    };
+    let (mut one, mut other) = (rc(true), rc(false));
+    one.as_object_mut().unwrap().remove("lifts");
+    other.as_object_mut().unwrap().remove("lifts");
+    assert_eq!(one, other);
     compare("split-held-once", &doc, rc);
+
+    // An authored name stands for its instances: naming them gives the same
+    // plan, but for the run config's hash.
+    let at = "/schedule/sequence/0/split_explicit/step_start";
+    let naming = |names: Value| {
+        let mut rc = rc(false);
+        *rc.pointer_mut(at).unwrap() = names;
+        planned_of("split-held-names", &column(), &doc, &rc)
+    };
+    let of = |names: Value| {
+        let mut files = naming(names).unwrap();
+        let mut plan: Value = serde_json::from_slice(&files["plan.json"]).unwrap();
+        plan["inputs"].as_object_mut().unwrap().remove("run_config");
+        files.remove("plan.report.json");
+        files.remove("plan.json");
+        (plan, files)
+    };
+    assert_eq!(
+        of(json!(["Transport.start", "Limited.start"])),
+        of(json!([
+            "Transport.Column.a.start",
+            "Transport.Column.b.start",
+            "Limited.Column.a.start",
+            "Limited.Column.b.start"
+        ]))
+    );
+    // A refusal is at the entry as written.
+    let refused = naming(json!(["Transport.start", "Limited.start", "Wind.none"])).unwrap_err();
+    assert!(
+        refused.contains("split_explicit_invalid") && refused.contains(&format!("{at}/2")),
+        "{refused}"
+    );
+    // A place that takes one name has no use for several instances.
+    let mut single = rc(false);
+    single["operators"]["back"]["map"] = json!({"Wind.Q": "Transport.start"});
+    single["schedule"]["sequence"][3] = json!({"map": "back"});
+    let refused = planned_of("split-held-single", &column(), &doc, &single).unwrap_err();
+    assert!(refused.contains("Transport.start"), "{refused}");
 
     // The averaged wind is the same for every state, and is held once.
     let files = planned_of("split-held-plan", &column(), &doc, &rc(true)).unwrap();

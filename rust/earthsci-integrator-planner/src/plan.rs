@@ -646,8 +646,7 @@ fn plan_read(
         &mut host_config,
         &lift.host.applied,
         &lift.owners_of_other_terms(),
-        &|name| lift.host.is_name(name),
-    )?;
+    );
     let cuts = |of| -> Vec<usize> {
         let start = |p: &Piece| match p {
             Piece::Children { side, range } if *side == of => Some(range.start),
@@ -714,6 +713,19 @@ fn plan_read(
 
 /// [`plan_read`] of one side of a model, or of a model without sides.
 fn plan_side(
+    mut rc: RunConfig,
+    info: ModelInfo,
+    options: &Options,
+    bands: &dyn BandSource,
+    cuts: Vec<usize>,
+) -> Result<Planned> {
+    let recorded = &info.flat.metadata.placeholder_instances;
+    let written = crate::instances::name_instances(&mut rc, &|name| recorded.get(name));
+    plan_named(rc, info, options, bands, cuts).map_err(|e| written.at(e))
+}
+
+/// [`plan_side`], every observed of the schedule by its name in the model.
+fn plan_named(
     rc: RunConfig,
     mut info: ModelInfo,
     options: &Options,
