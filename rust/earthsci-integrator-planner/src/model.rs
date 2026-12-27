@@ -1218,8 +1218,7 @@ fn check_initialization(info: &ModelInfo) -> Result<()> {
 fn reads_tendency(e: &Value) -> bool {
     match e {
         Value::Object(o) => {
-            o.get("op").and_then(Value::as_str) == Some("ic")
-                && !o["args"][0].is_string()
+            o.get("op").and_then(Value::as_str) == Some("ic") && !o["args"][0].is_string()
                 || o.values().any(reads_tendency)
         }
         Value::Array(a) => a.iter().any(reads_tendency),
