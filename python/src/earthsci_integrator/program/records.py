@@ -56,6 +56,35 @@ class ClipRecords(NamedTuple):
     in the order of `numpy.packbits`."""
 
 
+class Kept(NamedTuple):
+    """What a replay keeps for the adjoint of its steps and maps, in execution order.
+
+    The host gives every buffer the rows that its macro steps need, so none can be too small.
+    """
+
+    steps: tuple[Any, ...]
+    """`StepResult.kept` of every row of each leaf's table, indexed by
+    `BuildContext.table_numbers`. Every array has a leading axis of rows."""
+    states: tuple[jax.Array, ...]
+    """[invocations, degrees of freedom]: the model state before each invocation of each map,
+    indexed by `BuildContext.map_numbers`."""
+
+    def with_step(self, table: int, row: jax.Array, step: Any) -> "Kept":
+        """Return this with what a step of a leaf keeps."""
+        return self._replace(steps=_with_row(self.steps, table, row, step))
+
+    def with_state(self, number: int, row: jax.Array, u: jax.Array) -> "Kept":
+        """Return this with the model state before an invocation of a map."""
+        return self._replace(states=_with_row(self.states, number, row, u))
+
+
+def _with_row(buffers: tuple[Any, ...], number: int, row: jax.Array, value: Any) -> tuple[Any, ...]:
+    return tuple(
+        _write_row(buffer, value, row) if i == number else buffer
+        for i, buffer in enumerate(buffers)
+    )
+
+
 class Records(NamedTuple):
     """Every buffer of a program call."""
 
@@ -77,6 +106,8 @@ class Records(NamedTuple):
     that does not fit an empty buffer, it is the size the buffer must have."""
     full: jax.Array
     """bool: whether a record did not fit."""
+    kept: Kept | None = None
+    """`None` except in the replay that an adjoint needs."""
 
 
 def empty_records(
@@ -182,7 +213,7 @@ def write_sample(records: Records, slot: jax.Array, u: jax.Array) -> Records:
     return records._replace(samples=samples, fill=fill, needed=needed, full=full)
 
 
-def _write_row[T: tuple](buffers: T, row: T, position: jax.Array) -> T:
+def _write_row[T](buffers: T, row: T, position: jax.Array) -> T:
     return jax.tree.map(lambda buffer, value: _set_row(buffer, position, value), buffers, row)
 
 

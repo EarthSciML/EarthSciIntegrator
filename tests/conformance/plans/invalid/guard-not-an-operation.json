@@ -1,0 +1,125 @@
+{
+ "derived": {
+  "derived/pressure.rhs.esm": {
+   "kind": "rhs",
+   "operator": "pressure",
+   "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+  }
+ },
+ "esm_integrator": "0.1.0",
+ "inputs": {
+  "model": {
+   "path": "column.esm",
+   "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "run_config": {
+   "path": "column.run.json",
+   "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  }
+ },
+ "operators": {
+  "pressure": {
+   "kind": "rhs",
+   "locality": {
+    "class": "global"
+   },
+   "reads": [
+    "col.p",
+    "col.q"
+   ],
+   "stiffness": {
+    "class": "nonstiff",
+    "source": "run_config"
+   },
+   "structure": {
+    "bands": [
+     {
+      "col": "col.q",
+      "col_idx": [
+       "i",
+       "m"
+      ],
+      "contracted": [
+       [
+        "m",
+        1,
+        8
+       ]
+      ],
+      "row": "col.p",
+      "row_idx": [
+       "i",
+       "k"
+      ],
+      "rows": [
+       [
+        1,
+        4
+       ],
+       [
+        1,
+        8
+       ]
+      ],
+      "where": "m"
+     }
+    ],
+    "class": "general",
+    "depends_on_t": false,
+    "linear_in_u": true
+   },
+   "terms": [
+    {
+     "contribution": 0,
+     "locality": "global",
+     "provenance": "col",
+     "summand": 0,
+     "variable": "col.p"
+    }
+   ],
+   "writes": [
+    "col.p"
+   ]
+  }
+ },
+ "precision": {
+  "root": {
+   "factors": "f64",
+   "jacobian": "f64",
+   "rhs": "f64",
+   "state": "f64",
+   "tables": "f64"
+  }
+ },
+ "schedule": {
+  "alg": "RK4",
+  "control": {
+   "abstol": 1e-06,
+   "dt_scope": "global",
+   "reltol": 0.001
+  },
+  "domain": {
+   "check_stages": false,
+   "on_violation": "reject"
+  },
+  "dt": 60,
+  "id": "root",
+  "leaf": [
+   "pressure"
+  ]
+ },
+ "step": {
+  "dt": 60,
+  "hit": []
+ },
+ "time": {
+  "end": 600,
+  "start": 0
+ },
+ "validation": [
+  {
+   "check": "rhs_sum",
+   "passed": true
+  }
+ ]
+}
