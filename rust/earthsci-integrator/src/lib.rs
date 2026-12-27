@@ -26,6 +26,7 @@ pub mod forcing;
 pub mod forcing_adjoint;
 pub mod handed;
 pub(crate) mod kept_chord;
+pub mod kept_steps;
 pub mod lanes;
 pub mod leaf;
 pub mod lifted;

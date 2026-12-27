@@ -22,15 +22,15 @@ One spec, implemented natively in Julia ([`../julia/EarthSciIntegrator.jl`](../j
 | [`schemas/plan.schema.json`](schemas/plan.schema.json) | JSON Schema (2020-12) for `plan.json` | 0.1.0, M2 |
 | [`schemas/tableau.schema.json`](schemas/tableau.schema.json), [`schemas/cases.schema.json`](schemas/cases.schema.json), [`schemas/result.schema.json`](schemas/result.schema.json), [`schemas/planner-errors.schema.json`](schemas/planner-errors.schema.json) | Coefficient tables, conformance cases, result files, and the refusal-code list | 0.1.0 |
 
-Chapters still to come: linear and nonlinear solvers beyond what methods.md states (M1 batched block LU; Krylov and `solve` nodes at M4b), events and callbacks (with the M1 implementations), and partitioning across ranks (M5; shared memory is [`partitioning.md`](partitioning.md)).
+Chapters still to come: linear and nonlinear solvers beyond what methods.md states (batched block LU and leaf GMRES in §4, `solve` nodes in §15), events and callbacks (with the M1 implementations), and partitioning across ranks (M5; shared memory is [`partitioning.md`](partitioning.md)).
 
 ## Upstream versions
 
-The implementations use these sibling releases. Conformance tier 0 pins the EarthSciAST Python binding to `earthsci-ast==0.23.0`.
+The implementations use these sibling releases. Conformance tier 0 pins the EarthSciAST Python binding to `earthsci-ast==0.23.0`. Both planners build with the same EarthSciAST release and the same EarthSciASTDiff release: a patch release of either may change the derived documents (EarthSciAST 0.23.1 changed one, EarthSciASTDiff 0.9.3 did), and the planners MUST build a plan alike. Rust's versions are the ones in its lock file; Julia's `[compat]` pins the same ones, and CI compares them.
 
 | Package | Version | Used for |
 |---|---|---|
-| EarthSciAST (Julia, Rust, Python bindings) | 0.23, esm format 2.7.0 | loading, flattening with per-term provenance (U2), the reaction lowering of esm-libraries-spec §4.6.2 and the lifted states' index sets, `solver.external` (U1), `solver.time_span` and `resolve_time_span` (U16), right-hand-side kernels, the public reentrant right-hand side `rhs_program` (U4), the optimization-pass switches and records (`passes`, `optimization_passes`, `PassRecord`; D249), the clock accessors `time_origin` and `timestamp_to_seconds`, Rust's `initial_state` |
+| EarthSciAST (Julia, Rust, Python bindings) | 0.23.0, esm format 2.7.0 | loading, flattening with per-term provenance (U2), the reaction lowering of esm-libraries-spec §4.6.2 and the lifted states' index sets, `solver.external` (U1), `solver.time_span` and `resolve_time_span` (U16), right-hand-side kernels, the public reentrant right-hand side `rhs_program` (U4), the optimization-pass switches and records (`passes`, `optimization_passes`, `PassRecord`; D249), the clock accessors `time_origin` and `timestamp_to_seconds`, Rust's `initial_state` |
 | EarthSciASTDiff (Julia, Rust) | 0.9.6 | band models, structure-only band lists (`jacobian_bands(...; coefficients = false)`, Rust `jacobian_structure_view`), structure classes, the evaluation document with subtree sharing (the Jacobian document, spec/plan.md §6.2), the block factorization plan (`plan_factorization`, `serialize_plan`), Rust's `sysview_flat`, `stable_json` (spec/plan.md §0.2) |
 
 ## Conventions
