@@ -481,9 +481,8 @@ fn initial_state_document() {
     ] {
         let config = fixture.join(format!("{case}.run.json"));
         let planned = plan(&config, &Options::default(), &AstDiffBands).unwrap();
-        let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
-            .join("data_m2")
-            .join(format!("initial_state_{case}"));
+        let work = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("data_m2");
+        let dir = work.join(format!("initial_state_{case}"));
         planned.write(&dir).unwrap();
         if case == "system_only" {
             let doc: Value = serde_json::from_slice(
@@ -498,6 +497,7 @@ fn initial_state_document() {
         let rc: Value = serde_json::from_slice(&std::fs::read(&config).unwrap()).unwrap();
         let data = DataOptions {
             model: Some(fixture.join(rc["model"].as_str().unwrap())),
+            cache_dir: Some(work.join("esio-cache")),
             ..DataOptions::default()
         };
         let lp = load_plan_with::<f64>(&dir, &data).unwrap();
