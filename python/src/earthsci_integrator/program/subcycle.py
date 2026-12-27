@@ -187,6 +187,8 @@ def _with_doubled_substeps(
     """Return the function of a `subcycle` node whose tolerance chooses its substeps, in pairs."""
     limits = StepLimits.of(node.limits, node.resolution, node.id, context)
     doubling = StepDoubling.of(node, context, staged, limits)
+    assert node.tolerance is not None
+    first = node.tolerance.first_step
 
     def advance(
         carry: Carry, local: Local, interval: Interval, inputs: SegmentInputs
@@ -208,7 +210,8 @@ def _with_doubled_substeps(
             reached = jnp.where(made.accepted, made.end, t)
             return Substeps(made.carry, reached, taken + made.trials, made.proposal)
 
-        start = Substeps(carry, interval.t0, jnp.int32(0), jnp.float64(jnp.nan))
+        proposal = jnp.float64(jnp.nan if first is None else first)
+        start = Substeps(carry, interval.t0, jnp.int32(0), proposal)
         return run_substeps(pair, start, interval.t1, limits), local
 
     return advance

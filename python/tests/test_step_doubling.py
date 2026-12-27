@@ -53,6 +53,13 @@ def substeps_of(result):
     return [r.substeps for r in result.tape.records if isinstance(r, SubcycleRecord)]
 
 
+def test_first_step_resets_each_invocation():
+    child = leaf_of("own", "RK4", dt="step")
+    parts = doubled(child, first_step=0.03125)
+    result = compared(spec_with(sequence(parts)), **CLOSE)
+    assert [steps[0][1] for steps in substeps_of(result)] == [0.015625, 0.015625]
+
+
 @pytest.mark.parametrize("alg", tableau_names())
 def test_a_leaf_of_one_step(alg):
     options = {"imex": ImexPartition(("main",), ("plain",))} if alg == "IMEXEuler" else {}
