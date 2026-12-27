@@ -352,13 +352,17 @@ impl Lift {
         for x in &self.outputs {
             for read in Self::closure([x.clone()], &of_cell) {
                 let moving = self.inputs.get(&read).and_then(|input| {
-                    let reads = Self::reads(input, &of_host);
-                    reads.into_iter().find(|n| self.host.is_state(n))
+                    let moves = |n: &String| match self.host.data_fed.contains_key(n) {
+                        true => Some(format!("the parameter {n}, which data feed")),
+                        false => self
+                            .host
+                            .is_state(n)
+                            .then(|| format!("the state {n} of a component that is not lifted")),
+                    };
+                    Self::reads(input, &of_host).iter().find_map(moves)
                 });
                 let why = match moving {
-                    Some(state) => format!(
-                        "{read}, which follows the state {state} of a component that is not lifted"
-                    ),
+                    Some(what) => format!("{read}, which follows {what}"),
                     None if self.shares(&read) => {
                         format!(
                             "{read}, a state that a component which is not lifted adds terms to"

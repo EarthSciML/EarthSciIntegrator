@@ -602,6 +602,27 @@ fn a_host_fed_by_data_has_the_bits_of_the_written_form() {
     let (want, refreshes) = run(false);
     assert!(refreshes.contains(&82800.0), "{refreshes:?}");
     assert_eq!(run(true).0, want);
+
+    // What the column makes of such an input the host does not read: its value
+    // for the host would be that of the record before.
+    let fed = op("index", json!(["F", 1, "i"]));
+    let equations = doc["models"]["Wind"]["equations"].as_array_mut().unwrap();
+    *equations.last_mut().unwrap() =
+        json!({"lhs": "seen", "rhs": over(&["x", "y", "lev"], &["F"], fed)});
+    doc["coupling"][2]["from"] = json!("Column.hot");
+    let mut column = column();
+    let inner = &mut column["models"]["Column"];
+    inner["variables"]["hot"] = json!({"type": "unknown", "shape": ["lev"]});
+    let hot = json!({"lhs": "hot", "rhs": op("*", json!([2.0, "T"]))});
+    inner["equations"].as_array_mut().unwrap().push(hot);
+    let mut rc = run_config(By::Coupling, true);
+    rc["time"] = json!({"start": start, "duration": 1});
+    rc["step"]["hit"] = json!(["forcing_refresh"]);
+    let refused = planned_of("data-back", &column, &doc, &rc).unwrap_err();
+    assert!(
+        refused.contains("unsupported_lift") && refused.contains("Wind.F, which data feed"),
+        "{refused}"
+    );
 }
 
 /// A host whose `ic` equation reads a parameter fed by data that nothing else
