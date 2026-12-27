@@ -10,6 +10,9 @@ using JSON
 
 const GL = EarthSciIntegrator
 
+# As in runtests.jl: a node of a group writes only its targets.
+GL.GROUP_WRITE_CHECK[] = true
+
 function _gl_plan(toy, case)
     dir = joinpath(PFIX, toy)
     c = JSON.parsefile(joinpath(dir, "$case.run.json"))
@@ -144,7 +147,7 @@ end
     end
 
     @testset "a failed call" begin
-        function served(bad, together)
+        function served(bad, together; around = (f, i) -> f())
             p = _GLProgram(bad, together, Vector{Int}[])
             w = GL.DocWorkspace(d.prog, 3, 1)
             w.U .= [1.0, 2.0, 3.0]
@@ -154,7 +157,8 @@ end
             outcomes = Vector{Any}(nothing, 3)
             GL.run_lanes(3, bound, programs) do i
                 outcomes[i] = try
-                    GL.lane_rhs!(c, GL.GroupCellProgram(shared, ["cell"], fill(Int32(i), 1, 1), Tuple{Vector{Int}, Union{Nothing, Vector{Int}}, Vector{Tuple{Int, Int}}}[]), 0.0, set)
+                    gc = GL.GroupCellProgram(shared, ["cell"], fill(Int32(i), 1, 1), Tuple{Vector{Int}, Union{Nothing, Vector{Int}}, Vector{Tuple{Int, Int}}}[])
+                    around(() -> GL.lane_rhs!(c, gc, 0.0, set), i)
                     w.du[i]
                 catch e
                     e
@@ -172,6 +176,25 @@ end
         values, calls = served(Int[], true)
         @test all(e -> e isa GL.ConfigError && occursin("the run takes neither", e.msg), values)
         @test calls == [[1, 2, 3], [1], [2], [3]]
+
+        # The state before a node, for the test of its writes: it differs from
+        # the state after it where the lane itself wrote, before or after its
+        # wait, and not where another lane did meanwhile. Lane 2 also writes
+        # the element of lane 3.
+        u, wrote = zeros(6), Dict{Int, Vector{Int}}()
+        served(
+            Int[], false; around = (f, i) -> begin
+                before = copy(u)
+                GL.watched_state(before, u) do
+                    u[i] = i
+                    i == 2 && (u[3] = -1.0)
+                    f()
+                    u[3 + i] = i
+                end
+                wrote[i] = findall(before .!== u)
+            end
+        )
+        @test wrote == Dict(1 => [1, 4], 2 => [2, 3, 5], 3 => [3, 6])
     end
 
     @testset "no lane is left when the driver fails" begin

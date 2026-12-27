@@ -445,7 +445,7 @@ end
 
 @noinline function _checked_group_advance!(run, ctx, node, u, ta, tb)
     before = copy(u)
-    out = _advance_node_profiled!(run, ctx, node, u, ta, tb)
+    out = watched_state(() -> _advance_node_profiled!(run, ctx, node, u, ta, tb), before, u)
     # A node over the whole state (no `group`, spec/methods.md §18) has every
     # element among its targets.
     t = node_targets(node)

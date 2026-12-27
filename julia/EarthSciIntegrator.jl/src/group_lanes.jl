@@ -57,9 +57,12 @@ mutable struct GroupLane
     set::Any
     outcome::Symbol
     done::Bool
+    # What the test of the groups' writes compares (`GROUP_WRITE_CHECK`): a
+    # state and its values before a node, for each node that is running.
+    const watched::Vector{Tuple{Any, Any}}
 end
 GroupLane(batch, index) =
-    GroupLane(batch, index, Channel{Symbol}(1), 0, 0, nothing, nothing, nothing, NaN, nothing, :served, false)
+    GroupLane(batch, index, Channel{Symbol}(1), 0, 0, nothing, nothing, nothing, NaN, nothing, :served, false, Tuple{Any, Any}[])
 
 struct LaneBatch
     lanes::Vector{GroupLane}
@@ -98,6 +101,35 @@ function in_lane_solve(f)
     finally
         l.solve = outer
     end
+end
+
+"""
+Run `f`, which advances the state `u`, whose values were `before`. Where the
+current lane waits in it, `before` takes what the other lanes change in `u`,
+so that it differs from `u` afterwards only where this lane wrote.
+"""
+function watched_state(f, before, u)
+    l = current_lane()
+    l === nothing && return f()
+    push!(l.watched, (u, before))
+    try
+        return f()
+    finally
+        pop!(l.watched)
+    end
+end
+
+# Wait for the driver: how the lane goes on.
+function _wait!(l::GroupLane)
+    held = isempty(l.watched) ? nothing : [copy(u) for (u, _) in l.watched]
+    put!(l.batch.back, nothing)
+    outcome = take!(l.resume)
+    held === nothing && return outcome
+    for ((u, before), was) in zip(l.watched, held), j in eachindex(u)
+        # An element that this lane has changed itself stays different.
+        was[j] === u[j] || was[j] !== before[j] || (before[j] = u[j])
+    end
+    return outcome
 end
 
 """
@@ -186,8 +218,7 @@ as its group alone does.
 function lane_rhs!(c::SharedCall, gc::GroupCellProgram, t::Float64, set)
     l = current_lane()::GroupLane
     l.call, l.program, l.time, l.set = c, gc, t, set
-    put!(l.batch.back, nothing)
-    outcome = take!(l.resume)
+    outcome = _wait!(l)
     outcome === :alone && _alone!(l, c)
     outcome === :stop && throw(LaneStopped())
     outcome === :refused && throw(
