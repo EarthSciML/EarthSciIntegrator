@@ -419,7 +419,7 @@ Cases that pin spec/methods.md §4.5 across runtimes. They use the M1 problems (
 | `gmres.restarted` | `Rodas4`, `TRBDF2` | `precond` `none`, `restart` 20, `maxiter` 500 | the same |
 | `gmres.loose` | `Rodas4`, `TRBDF2` | `rtol` $10^{-8}$ | `linsolve_agreement` and `dot_product`, both $10^{-6}$ |
 | `gmres.missed` | `Rodas4`, `TRBDF2` | `precond` `none`, `maxiter` 3 | the run fails in its first step, with `Unstable` for `Rodas4` and `ConvergenceFailure` for `TRBDF2` |
-| `gmres.fallback` | `Rodas4`, `TRBDF2` | `precond` `none`, `maxiter` 8, `fallback` `bjacobi_ilu0` | `linsolve_agreement` $10^{-10}$; the same config without `fallback` fails, with the codes of `gmres.missed` |
+| `gmres.fallback` | `Rodas4`, `TRBDF2` | `precond` `none`, `fallback` `bjacobi_ilu0`, `maxiter` 9 for `Rodas4` and 16 for `TRBDF2` (ILU(0) needs 9 iterations on these systems, and without a preconditioner `Rodas4`'s converge within 10) | `linsolve_agreement` $10^{-10}$; the same config without `fallback` fails, with the codes of `gmres.missed` |
 
 Additional checks at the leaf solver boundary:
 
