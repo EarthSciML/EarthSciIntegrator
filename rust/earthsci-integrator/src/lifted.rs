@@ -345,7 +345,7 @@ fn load<T: Scalar>(
         Some((host, extents)) => Some(join(&lift, host, &extents, &side, &inputs, cells)?),
         None => None,
     };
-    for host in &host {
+    if let Some(host) = &host {
         let from = &host.plan.problem.u0;
         for state in host.shared.iter().filter(|s| s.started) {
             for (c, u) in u0.iter_mut().enumerate() {
