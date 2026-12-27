@@ -42,7 +42,9 @@ def dot_product_mismatch(spec: RunSpec, gradient: Gradient) -> Mismatch:
     """Compare a gradient, and the adjoint of each macro step, with tangents of the replay.
 
     The replay program is differentiated in forward mode at the recorded steps, clips and
-    decisions, and an implicit stage as the exact solution of its equation. Both sides of the identity are scaled as spec/adjoint.md §7.1 says.
+    decisions, an implicit stage as the exact solution of its equation, and a linear system that is
+    solved by iteration or with factors in single precision as if it were solved exactly. Both sides
+    of the identity are scaled as spec/adjoint.md §7.1 says.
     """
     forward = gradient.run
     options = spec.options
@@ -50,6 +52,7 @@ def dot_product_mismatch(spec: RunSpec, gradient: Gradient) -> Mismatch:
         options,
         capacities=replace(options.capacities, macro_steps=1),
         correct_stages=_with_exact_tangent,
+        correct_solves=_with_exact_tangent_of_solve,
     )
     spec, sweep, wants_state, parameters = prepare(replace(spec, options=single))
     problem, random = spec.problem, np.random.default_rng(7)
@@ -104,7 +107,7 @@ def dot_product_mismatch(spec: RunSpec, gradient: Gradient) -> Mismatch:
 
 def _residual(f: RightHandSide, stage: Stage, z: jax.Array) -> jax.Array:
     """Return what the equation of a stage leaves at `z`."""
-    return z - stage.h * f(stage.known + stage.gamma * z, stage.t).value
+    return stage.of_differential(z) - stage.h * f(stage.known + stage.gamma * z, stage.t).value
 
 
 def _with_exact_tangent(f: RightHandSide, stage: Stage, z: jax.Array) -> jax.Array:
@@ -117,6 +120,16 @@ def _with_exact_tangent(f: RightHandSide, stage: Stage, z: jax.Array) -> jax.Arr
     matrix = jax.jacfwd(partial(_residual, f, stage))(z)
     # The right-hand side is zero in value, so `z` is returned unchanged.
     return z - jnp.linalg.solve(lax.stop_gradient(matrix), residual - lax.stop_gradient(residual))
+
+
+def _with_exact_tangent_of_solve(
+    product: Callable[[jax.Array], jax.Array], b: jax.Array, x: jax.Array
+) -> jax.Array:
+    """Return `x` with the derivatives of the exact solution of a linear system, at `x`."""
+    x = lax.stop_gradient(x)
+    residual = b - product(x)
+    matrix = jax.jacfwd(product)(x)
+    return x + jnp.linalg.solve(lax.stop_gradient(matrix), residual - lax.stop_gradient(residual))
 
 
 def _solved_to_rounding(f: RightHandSide, stage: Stage, z: jax.Array) -> jax.Array:

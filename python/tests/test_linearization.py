@@ -379,8 +379,8 @@ def test_one_matrix_stays_whole(make, options, rng):
 
 def test_what_is_not_supported(rng):
     operators = one_dense(rng)
-    with pytest.raises(UnsupportedError, match=r"gmres.*'only'"):
-        linearize(operators, LinsolveSpec(kind="gmres"))
+    with pytest.raises(UnsupportedError, match=r"bicgstab.*'only'"):
+        linearize(operators, LinsolveSpec(kind="bicgstab"))
     with pytest.raises(ConfigError, match=r"'only'.*banded.*nothing says what .*'a' joins"):
         linearize(operators, LinsolveSpec(kind="banded"))
     with pytest.raises(UnsupportedError, match=r"jacobian 'fd'.*'only'"):

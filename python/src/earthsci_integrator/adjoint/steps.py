@@ -23,7 +23,7 @@ from ..program.method import (
     SdirkMethod,
     step_method,
 )
-from ..schedule import LeafNode, walk
+from ..schedule import StepOptions, walk
 from .equations import AdjointMethod
 from .explicit import ExplicitAdjoint
 from .implicit import LinearizedAdjoint, OneStageAdjoint, SdirkAdjoint
@@ -31,7 +31,7 @@ from .rosenbrock import RosenbrockAdjoint
 
 
 def adjoint_method(
-    node: LeafNode, context: BuildContext, positions: np.ndarray, wants_p: bool
+    node: StepOptions, context: BuildContext, positions: np.ndarray, wants_p: bool
 ) -> AdjointMethod:
     """Return the adjoint of a leaf's method. `positions` are those of the leaf's states.
 
@@ -66,7 +66,7 @@ def adjoint_method(
 
 
 def _require_products(
-    node: LeafNode,
+    node: StepOptions,
     context: BuildContext,
     wants_p: bool,
     linearized: tuple[bool, ...],
@@ -102,7 +102,7 @@ def require_parameters(spec: RunSpec, chosen: np.ndarray) -> None:
     """
     names = {spec.problem.param_names[i] for i in np.flatnonzero(chosen).tolist()}
     for node in walk(spec.config.schedule):
-        for name in node.operators if isinstance(node, LeafNode) else ():
+        for name in node.operators if isinstance(node, StepOptions) else ():
             operator = spec.problem.operators[name]
             if not isinstance(operator, DifferentiatedOperator):
                 continue
@@ -114,7 +114,7 @@ def require_parameters(spec: RunSpec, chosen: np.ndarray) -> None:
                 )
 
 
-def adjoint_operators(node: LeafNode, context: BuildContext) -> tuple[AdjointOperator, ...]:
+def adjoint_operators(node: StepOptions, context: BuildContext) -> tuple[AdjointOperator, ...]:
     """Return a leaf's operators, which `adjoint_method` found to have the products it needs."""
     return tuple(
         cast("AdjointOperator", context.problem.operators[name]) for name in node.operators

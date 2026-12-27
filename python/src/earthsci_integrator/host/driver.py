@@ -816,7 +816,7 @@ def describe_failure(status: Status, context: BuildContext) -> Failure:
         )
         if problem.explain_check is not None:
             what += ": " + problem.explain_check(number, check, details)
-    elif code == ReturnCode.SolveFailure.name:
+    elif code in (ReturnCode.SolveFailure.name, ReturnCode.InitialFailure.name):
         what += describe_invalid(status, context)
     where = f"schedule node {node!r}" + ("" if unit is None else f", unit {unit}")
     return Failure(

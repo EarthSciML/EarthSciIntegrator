@@ -32,7 +32,7 @@ from ..kernels.linearized import Work, no_work
 from ..kernels.norms import Tolerances, error_norm
 from ..numerics import maximum_with_nan
 from ..operators.interface import DocumentFault, Operator, no_document_fault
-from ..schedule import Control, LeafNode, SubcycleTolerance
+from ..schedule import Control, CoupledNode, LeafNode, StepOptions, SubcycleTolerance
 from ..tableau import tableau
 from ..time_arithmetic import clamp_step, eps, stop_rule
 from .bindings import ParameterBinding, as_index, bind_parameters
@@ -47,6 +47,14 @@ from .carry import (
     SegmentInputs,
 )
 from .context import BuildContext
+from .initialization import (
+    FROZEN_OF_COUPLED,
+    GMRES_OF_COUPLED,
+    UNKNOWNS_WITHOUT_MACRO_STEP,
+    build_initialization,
+    solved_by_gmres,
+    takes_the_macro_steps,
+)
 from .integrands import Integrand
 from .linearization import UNSUPPORTED_PRECISIONS
 from .method import Carried, Equations, StepMethod, StepResult, step_method
@@ -69,20 +77,39 @@ _MOST_ATTEMPTS = 1_000_000
 (spec/methods.md §12)."""
 
 
-def build_leaf(node: LeafNode, context: BuildContext) -> NodeFunction:
-    """Return the function of a `leaf` node.
+def build_leaf(node: LeafNode | CoupledNode, context: BuildContext) -> NodeFunction:
+    """Return the function of a `leaf` or a `coupled` node.
 
     It gathers the states the leaf's operators write, takes the steps of the invocation
-    and scatters the result into the model state.
+    and scatters the result into the model state. A `coupled` node with algebraic unknowns
+    makes these consistent first, where the invocation starts.
 
     After a fault the leaf's states are those of the step that failed. They mean nothing,
     because the macro step is discarded.
     """
     _refuse_unsupported(node, context)
     system = LeafSystem.of(node, context)
-    if node.id in context.adaptive_numbers:
-        return _with_chosen_steps(node, context, system)
-    return _with_given_steps(node, context, system)
+    build = _with_chosen_steps if node.id in context.adaptive_numbers else _with_given_steps
+    steps = build(node, context, system)
+    initialize = build_initialization(node, context) if isinstance(node, CoupledNode) else None
+    if initialize is None:
+        return steps
+
+    def advance(
+        carry: Carry, local: Local, interval: Interval, inputs: SegmentInputs
+    ) -> tuple[Carry, Local]:
+        if (part := _part_of(carry, inputs)) is None:
+            carry = initialize(carry, local, interval, inputs)
+        else:
+            carry = lax.cond(
+                part.continues,
+                lambda carry: carry,
+                lambda carry: initialize(carry, local, interval, inputs),
+                carry,
+            )
+        return steps(carry, local, interval, inputs)
+
+    return advance
 
 
 # What all of them share
@@ -103,7 +130,7 @@ class LeafSystem:
     """The surfaces that it steps to, and not across."""
 
     @classmethod
-    def of(cls, node: LeafNode, context: BuildContext) -> "LeafSystem":
+    def of(cls, node: StepOptions, context: BuildContext) -> "LeafSystem":
         operators = tuple(context.problem.operators[name] for name in node.operators)
         positions = context.positions(node)
         return cls(
@@ -209,7 +236,7 @@ def _part_of(carry: Carry, inputs: SegmentInputs) -> MacroParts | None:
 def paused_leaf(context: BuildContext) -> Paused | None:
     """Return `Carry.paused` at the start of a run, or `None` if its program reads none."""
     root = context.config.schedule
-    if not context.in_parts or not isinstance(root, LeafNode):
+    if not context.in_parts or not isinstance(root, StepOptions):
         return None
     positions = context.positions(root)
     method = step_method(root, context, positions, tolerances_of(root.control, positions, context))
@@ -312,7 +339,7 @@ class _Progress(NamedTuple):
     """In a replay of a leaf that located switching surfaces."""
 
 
-def _with_given_steps(node: LeafNode, context: BuildContext, system: LeafSystem) -> NodeFunction:
+def _with_given_steps(node: StepOptions, context: BuildContext, system: LeafSystem) -> NodeFunction:
     """Return the function of a leaf that chooses no steps.
 
     A leaf in `context.table_numbers` takes its steps from its table, advances its cursors
@@ -549,7 +576,14 @@ def _with_given_steps(node: LeafNode, context: BuildContext, system: LeafSystem)
             records=end.records,
             status=status,
             paused=_paused(
-                part, method, before.attempts, end.carried, end.reusable, end.integral, end.watch
+                carry,
+                part,
+                method,
+                before.attempts,
+                end.carried,
+                end.reusable,
+                end.integral,
+                end.watch,
             ),
         )
         return advanced, local
@@ -570,6 +604,7 @@ def _paused_at(carry: Carry, part: MacroParts | None, carried: Carried) -> Pause
 
 
 def _paused(
+    carry: Carry,
     part: MacroParts | None,
     method: StepMethod,
     attempts: jax.Array,
@@ -579,7 +614,7 @@ def _paused(
     watch: Watch | None,
 ) -> Paused | None:
     """Return what the next part begins with. A slope from before a change of data is not kept."""
-    if part is None:
+    if part is None or carry.paused is None:
         return None
     return Paused(
         attempts,
@@ -626,7 +661,9 @@ class _Lane(NamedTuple):
     """`None` for a leaf without switching surfaces."""
 
 
-def _with_chosen_steps(node: LeafNode, context: BuildContext, system: LeafSystem) -> NodeFunction:
+def _with_chosen_steps(
+    node: StepOptions, context: BuildContext, system: LeafSystem
+) -> NodeFunction:
     """Return the function of a leaf that chooses its own steps (spec/methods.md §8 to §12).
 
     Each iteration of its loop is one step attempt, and accepting it is a selection. The
@@ -939,6 +976,7 @@ def _with_chosen_steps(node: LeafNode, context: BuildContext, system: LeafSystem
             records=end.records,
             status=end.status,
             paused=_paused(
+                carry,
                 part,
                 method,
                 end.attempts,
@@ -990,7 +1028,7 @@ def tolerances_of(
     )
 
 
-def _refuse_unsupported(node: LeafNode, context: BuildContext) -> None:
+def _refuse_unsupported(node: StepOptions, context: BuildContext) -> None:
     """Raise `UnsupportedError` for the first option of a leaf that is not implemented.
 
     A `dt_scope` is no such option at a fixed step: with steps from a table, every cell
@@ -1005,10 +1043,15 @@ def _refuse_unsupported(node: LeafNode, context: BuildContext) -> None:
         "domain.check_stages of a method that is not a Rosenbrock method": (
             bool(node.domain.nonnegative) and node.domain.check_stages and family != "rosenbrock"
         ),
+        FROZEN_OF_COUPLED: isinstance(node, CoupledNode) and bool(node.frozen),
+        UNKNOWNS_WITHOUT_MACRO_STEP: (
+            isinstance(node, CoupledNode) and takes_the_macro_steps(node, context.config.step)
+        ),
+        GMRES_OF_COUPLED: isinstance(node, CoupledNode) and solved_by_gmres(node),
     }
     for construct, applies in UNSUPPORTED_PRECISIONS:
         if applies(node, context.config.precision):
-            raise UnsupportedError(construct, node.id)
+            raise UnsupportedError(construct.format(node), node.id)
     for construct, present in refused.items():
         if present:
             raise UnsupportedError(construct, node.id)

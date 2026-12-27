@@ -20,8 +20,9 @@ from .explicit import RightHandSide
 MOST_ITERATIONS = 10
 _FIRST_INCREMENT = 1e-5
 """The norm of the first increment below which one iteration is enough."""
-_TOLERANCE = 0.01
-"""The bound on the estimated norm of the error that is left, called kappa."""
+KAPPA = 0.01
+"""The bound on the estimated norm of the error that is left. The transposed systems of an
+adjoint have it as a bound on the relative residual."""
 _LARGEST_RATE = 2.0
 _ROUNDING_LIMIT = 100.0 * float(jnp.finfo(jnp.float64).eps) ** 0.5
 """How close to 1 the rate must be for rounding alone to explain the increments."""
@@ -42,7 +43,8 @@ class NewtonOptions:
 
 
 class Stage(NamedTuple):
-    """The equation z = h f(known + gamma z, t) of a stage."""
+    """The equation z = h f(known + gamma z, t) of a stage, or 0 = h f in the rows of algebraic
+    equations."""
 
     known: jax.Array
     """The part of the stage's state that does not depend on z."""
@@ -51,6 +53,8 @@ class Stage(NamedTuple):
     h: jax.Array
     sigma: jax.Array
     """1 / (h gamma), the shift of the factored matrix."""
+    of_differential: Callable[[jax.Array], jax.Array] = lambda z: z
+    """Returns its argument with zeros in the rows of algebraic equations."""
 
 
 type StageCorrection = Callable[[RightHandSide, Stage, jax.Array], jax.Array]
@@ -99,11 +103,11 @@ def newton_stage(
 ) -> NewtonResult:
     """Solve the equation of a stage for z, starting from `guess`.
 
-    `solve` applies the inverse of `sigma I - J`, `u` is the state at the start of the step
+    `solve` applies the inverse of `sigma M - J`, `u` is the state at the start of the step
     and `rate` is 1 for the first stage of an attempt and the rate of the stage before for
     the others. Unless `needed`, no iteration is made and the result has not converged.
     """
-    known, gamma, t, h, sigma = stage
+    known, gamma, t, h, sigma, of_differential = stage
 
     def keep_going(state: _State) -> jax.Array:
         return ~state.ended & (state.iterations < MOST_ITERATIONS)
@@ -111,7 +115,7 @@ def newton_stage(
     def iterate(state: _State) -> _State:
         at = known + gamma * state.z
         evaluation = f(at, t)
-        increment = solve((h * evaluation.value - state.z) * sigma)
+        increment = solve((h * evaluation.value - of_differential(state.z)) * sigma)
         size = options.norm(increment, u, at)
 
         first = state.iterations == 0
@@ -123,7 +127,7 @@ def newton_stage(
         stopped = at_limit | diverged
 
         remaining = rate / (1.0 - rate)
-        by_rate = (remaining >= 0.0) & (remaining * size < _TOLERANCE)
+        by_rate = (remaining >= 0.0) & (remaining * size < KAPPA)
         small = jnp.where(first, (size < _FIRST_INCREMENT) | (options.adaptive & by_rate), by_rate)
         failed_check = evaluation.fault.check >= 0
         converged = ~failed_check & jnp.where(stopped, at_limit & (size <= 1.0), small)

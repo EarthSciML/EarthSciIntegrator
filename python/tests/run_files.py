@@ -38,11 +38,13 @@ TIME_UNITS = "seconds since 2001-02-03T04:05:06Z"
 
 
 def sink(problem, path, times, *names, group=""):
-    """Return a stream of some states, by default all of them, with one axis per dimension."""
+    """Return a stream of some states, by default all of them, with one axis per dimension.
+
+    An axis has the name of the index set, if the state's dimensions have any."""
     states = {v.name: v for v in problem.layout.variables if not names or v.name in names}
     axes, variables = {}, {}
     for name, state in states.items():
-        own = [f"{name}_{number}" for number in range(len(state.shape))]
+        own = state.index_sets or [f"{name}_{number}" for number in range(len(state.shape))]
         for axis, length in zip(own, state.shape, strict=True):
             values = tuple(10.0 * i for i in range(length))
             axes[axis] = OutputAxis(node=axis, length=length, values=values, attrs={"units": "m"})
