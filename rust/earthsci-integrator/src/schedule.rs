@@ -221,6 +221,9 @@ pub struct GroupTolerance {
     /// Whether the child's Rosenbrock leaves reuse Jacobians in grouped trials.
     pub reuse_jacobian: bool,
     trial_jacobian: bool,
+    /// The size of an invocation's first pair (`tolerance.first_step`,
+    /// spec/methods.md §18.3), in seconds; `None` estimates it.
+    pub first_step: Option<f64>,
 }
 
 impl GroupTolerance {
@@ -1750,6 +1753,13 @@ impl<T: Scalar> Schedule<T> {
                         )))
                     }
                 };
+                let first_step = (tol.get("first_step"))
+                    .map(|v| {
+                        v.as_f64().filter(|h| *h > 0.0).ok_or_else(|| {
+                            Error::Config(format!("subcycle {id}: tolerance.first_step {v}"))
+                        })
+                    })
+                    .transpose()?;
                 let located = names("locate")?;
                 let locate = if located.is_empty() {
                     None
@@ -1782,7 +1792,7 @@ impl<T: Scalar> Schedule<T> {
                     variable_dofs(pb, n)?;
                 }
                 (
-                    Some((reltol, hold, locate, reuse_jacobian)),
+                    Some((reltol, hold, locate, reuse_jacobian, first_step)),
                     abstol,
                     uncontrolled,
                 )
@@ -1851,7 +1861,7 @@ impl<T: Scalar> Schedule<T> {
         };
         // D219: a Jacobian reused over a trial's start point keeps the
         // order of a W-method only.
-        if let Some((.., reuse)) = &reltol {
+        if let Some((.., reuse, _)) = &reltol {
             let reused = *reuse != crate::leaf::JacobianReuse::Off;
             for &k in &groups[0].leaves {
                 if let LeafMethod::Ros(m, _) = &self.leaves[k].method {
@@ -1867,11 +1877,12 @@ impl<T: Scalar> Schedule<T> {
             }
         }
         let tolerance = reltol.map(
-            |(reltol, hold, locate, reuse_jacobian): (
+            |(reltol, hold, locate, reuse_jacobian, first_step): (
                 _,
                 Vec<String>,
                 Option<GroupLocate>,
                 crate::leaf::JacobianReuse,
+                Option<f64>,
             )| {
                 let order = self.child_order(child, &groups[0].child, after, &hold);
                 let hold: Arc<[String]> = Arc::from(hold);
@@ -1883,6 +1894,7 @@ impl<T: Scalar> Schedule<T> {
                     locate,
                     reuse_jacobian: reuse_jacobian != crate::leaf::JacobianReuse::Off,
                     trial_jacobian: reuse_jacobian == crate::leaf::JacobianReuse::Trial,
+                    first_step,
                     order,
                 }
             },
@@ -5057,7 +5069,11 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
             // leaves at the state the leading nodes leave.
             let first = proposal.is_nan();
             if first {
-                proposal = self.first_pair(gr, u, a, lim.min(t1 - a), reltol, tol.order);
+                let most = lim.min(t1 - a);
+                proposal = match tol.first_step {
+                    Some(h) => first_pair_size(a, h.min(most), most),
+                    None => self.first_pair(gr, u, a, most, reltol, tol.order),
+                };
             }
             let mut h = proposal.min(lim).min(t1 - a);
             // D212: every leaf holds the located regimes at their values
