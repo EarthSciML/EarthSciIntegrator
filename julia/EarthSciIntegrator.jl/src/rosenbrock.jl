@@ -286,14 +286,6 @@ jacobian_reuse_mode(v) = v === false ? :off : v === true ? :start : v == "trial"
 """The process's counts of Rosenbrock Jacobians in trials that reuse them (D219): formed, reused."""
 const JAC_REUSE_STATS = (Threads.Atomic{Int}(0), Threads.Atomic{Int}(0))
 
-"""Run a locate probe with a fresh point cache (D219) or the enclosing trial matrix (D273)."""
-function with_trial_jacobians(f, mode::Symbol, start::Float64, writes = nothing)
-    mode === :off && return f()
-    # A probe's quarters each factor their own matrix, even inside another pair.
-    mode === :trial && return task_local_storage(f, :esi_trial_role, nothing)
-    return task_local_storage(f, :esi_jac_reuse, TrialJacobians(start, writes))
-end
-
 _same_bits(a::AbstractVector, b::AbstractVector) =
     a === b || (length(a) == length(b) && all(i -> reinterpret(UInt64, Float64(a[i])) == reinterpret(UInt64, Float64(b[i])), eachindex(a, b)))
 

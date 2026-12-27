@@ -248,21 +248,21 @@ end
 @testset "A retry matches the held sample used by the Jacobian" begin
     input = TT.HeldInputs(["phase"], nothing, nothing, nothing, nothing, nothing)
     u, p, t = [1.0], [2.0], 0.0
-    TT.with_trial_jacobians(:start, t) do
+    task_local_storage(:esi_jac_reuse, TT.TrialJacobians(t)) do
         task_local_storage(:esi_jac_leaf, ("ros", u, p)) do
             sample(phase) = begin
                 values = task_local_storage(:esi_held_inputs)
                 values[input] = TT.trial_held(() -> [[phase]], input)
                 TT._trial_reuse(u)
             end
-            TT.with_trial_holds(["phase"]) do
+            TT.with_trial_holds(TT.trial_holds(["phase"])) do
                 TT.with_held_inputs() do
                     reuse = sample(0.0)
                     TT._save_trial_jacobian!(reuse, u, t, TT.DenseJacobian(reshape([1.0], 1, 1)))
                     @test TT._trial_jacobian(sample(1.0), u, t) !== nothing
                 end
             end
-            TT.with_trial_holds(["phase"]) do
+            TT.with_trial_holds(TT.trial_holds(["phase"])) do
                 TT.with_held_inputs(() -> sample(1.0))
                 # This half-step starts from the old point but uses the new
                 # whole-step sample, even though its own phase would be zero.
@@ -282,7 +282,7 @@ end
     run = TT.build_run(config; tspan = (0.0, 1.0))
     background = copy(run.u0)
     ctx = TT.ExecCtx(1, 1.0, Dict{String, Int}(), TT.ForwardMode(run.tape, run.controllers))
-    TT.with_trial_jacobians(:start, 0.0) do
+    task_local_storage(:esi_jac_reuse, TT.TrialJacobians(0.0)) do
         TT.advance!(run, ctx, run.root, background, 0.0, 1.0)
         cache = task_local_storage(:esi_jac_reuse)
         at = first(cache.leaves[run.root.id])
@@ -351,16 +351,6 @@ const TL_FIX = joinpath(PFIX, "toy_regime_locate")
 _tl_config(case) = JSON.parsefile(joinpath(TL_FIX, "$case.run.json"))
 _tl_model() = JSON.parsefile(joinpath(TL_FIX, _tl_config("locate")["model"]))
 
-struct TLCancelChild <: TT.Node
-    failed::Threads.Atomic{Int}
-    calls::Base.RefValue{Int}
-end
-function TT.advance!(run::TT.Run, ctx::TT.ExecCtx, child::TLCancelChild, u, a::Float64, b::Float64)
-    child.calls[] += 1
-    child.failed[] = 1
-    return u
-end
-
 @testset "tolerance.locate entries are checked" begin
     for (hold, locate) in ((["Box.on"], ["Box.on", "Box.fast"]), (["Box.decay", "Box.on"], ["Box.on", "Box.decay"]))
         c = _tl_config("locate")
@@ -400,22 +390,85 @@ end
     again, app, _ = _tt_run(_tl_config("locate"), _tl_model())
     @test _tt_values(again, app, "Box.x") == x && _tt_values(again, app, "Box.y") == y
 
-    @testset "switch location stops before the next child substep" begin
+    @testset "a failed earlier group stops a location before its next run" begin
         node = only(n for n in TT.allnodes(loc.root) if n isa TT.GroupedSubcycleNode)
-        ctrls = node.controllers[2]
-        ctx = TT.ExecCtx(1, 1.0, Dict{String, Int}(), TT.ForwardMode(TT.Tape(), ctrls))
-        child = TLCancelChild(Threads.Atomic{Int}(3), Ref(0))
-        discarded = Ref(0)
-        discard!() = discarded[] += 1
-        a, b = loc.tspan
-        ra = TT.locate_eval(node.locate, loc.u0, loc.p, a)
-        rb = TT.locate_eval(node.locate, loc.u, loc.p, b)
-        @test TT._locate_regime(
-            loc, ctx, node, child, node.locate, fill(nothing, length(ra)), [], ra, ra, rb,
-            loc.u0, Vector{Float64}[], a, b, ctrls, Dict{String, Vector{Float64}}(), discard!, () -> child.failed[] < 2
-        ) === nothing
-        @test child.calls[] == discarded[] == 1
+        ctx = TT.ExecCtx(1, 1.0, Dict{String, Int}(), TT.ForwardMode(TT.Tape(), node.controllers[2]))
+        lane = TT.TrialLane(loc, ctx, node, 2, copy(loc.u0), loc.tspan..., nothing)
+        while lane.control.phase !== TT.TRY_FIRST
+            TT.trial_run!(lane)
+        end
+        @test lane.location !== nothing && !lane.location.margin
+        TT.trial_run!(lane)
+        @test lane.control.phase === TT.TRY_SECOND
+        # Group 1 has failed: group 2 begins no run.
+        iterates = TT.locate_stats()[3]
+        ctx = TT.ExecCtx(1, 1.0, Dict{String, Int}(), TT.ForwardMode(TT.Tape(), node.controllers[2]))
+        @test TT._group_tolerance!(loc, ctx, node, 2, copy(loc.u0), loc.tspan..., nothing, Threads.Atomic{Int}(1), nothing) === nothing
+        @test isempty(ctx.mode.tape.records) && TT.locate_stats()[3] == iterates
     end
+end
+
+# The control of the trials alone (spec/methods.md §18.3, §18.6).
+function _tc_halves(t, E)
+    t.phase === TT.WHOLE && (t = TT.ran_whole(t))
+    @test t.phase === TT.FIRST
+    return TT.compared(TT.ran_first(t), E)
+end
+
+@testset "the trials' control" begin
+    @testset "a rejected trial is made again shorter and the last ends at the invocation's end" begin
+        t = TT.Trials(0.0, 1.0, 1, false)
+        @test t.phase === TT.START && TT.needs_first_pair(t)
+        t = TT.started(t, Inf, 5.0, false)
+        @test t.phase === TT.WHOLE && t.b == 1.0
+        t = _tc_halves(t, 4.0)
+        @test t.phase === TT.WHOLE && t.b ≈ 0.45
+        t = _tc_halves(t, NaN)
+        @test t.b ≈ 0.09
+        t = _tc_halves(t, 0.0)
+        @test t.phase === TT.START && t.a == t.b && !TT.needs_first_pair(t)
+        t = TT.started(t, 0.5, NaN, false)
+        @test t.b ≈ 0.59
+        t = TT.started(_tc_halves(t, 1.0), Inf, NaN, false)
+        @test t.b == 1.0
+        @test _tc_halves(t, 0.5).phase === TT.DONE
+    end
+    @testset "a crossing is located, checked and taken with the two halves alone" begin
+        t = _tc_halves(TT.started(TT.Trials(0.0, 1.0, 1, true), Inf, 0.5, false), 0.5)
+        @test t.phase === TT.ENDED
+        t = TT.try_size(t, 0.25)
+        @test TT.run_span(t) == (0.0, 0.125)
+        t = TT.tried_first(t)
+        @test TT.run_span(t) == (0.125, 0.25)
+        t = TT.located(t, 0.2, 0.25)
+        @test t.phase === TT.WHOLE && t.b == 0.2 && TT.opens_trial(t) && TT.is_probe(t)
+        t = _tc_halves(t, 0.1)
+        @test t.phase === TT.FIRST && t.b == 0.25 && TT.opens_trial(t)
+        t = _tc_halves(t, 0.0)
+        @test t.phase === TT.START && t.a == 0.25
+        @test TT.started(t, Inf, NaN, false).b == 0.75   # the size of the trial that crossed
+    end
+    @testset "a failed check is judged by the quarters" begin
+        t = _tc_halves(TT.started(TT.Trials(0.0, 1.0, 1, true), Inf, 1.0, false), 0.5)
+        checked = TT.located(t, 0.5, 0.6)
+        t = _tc_halves(checked, 9.0)
+        @test t.phase === TT.WHOLE_END
+        t = TT.whole_ended(t, true, 9.0)
+        for k in 1:4
+            @test t.phase === TT.QUARTER && TT.run_span(t) == (0.125 * (k - 1), 0.125 * k)
+            t = k < 4 ? TT.ran_quarter(t) : TT.judged(t, 0.5)
+        end
+        @test t.phase === TT.FIRST && t.b == 0.6
+        # Without quarters in the regime the first error stands.
+        t = TT.whole_ended(_tc_halves(checked, 4.0), false, 4.0)
+        @test t.phase === TT.WHOLE && !TT.is_event(t) && t.b ≈ 0.225
+    end
+    @testset "a start on a threshold is entered by a short run" begin
+        t = TT.started(TT.Trials(0.0, 1.0, 1, true), Inf, 0.5, true)
+        @test t.phase === TT.ENTER && TT.run_span(t) == (0.0, TT.start_run_size(0.0, 0.5))
+        @test TT.entered(t).phase === TT.WHOLE
+    end
+    @test TT.started(TT.Trials(1.0, 2.0, 1, false), Inf, 1.0e-16, false).phase === TT.TOO_SHORT
 end
 
 # The switch locator alone (spec/methods.md §18.6, D214), as

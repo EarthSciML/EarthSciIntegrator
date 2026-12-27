@@ -1782,11 +1782,16 @@ struct TrialHolds
 end
 
 """
-Run `f` as one step-doubling trial holding the observeds `names` (D209),
-those of `preset` at the values given there (spec/methods.md §18.6, D212).
+The holds of a new step-doubling trial, of the observeds `names` (D209),
+those of `preset` at the values given there (spec/methods.md §18.6, D212);
+`nothing` without names.
 """
-with_trial_holds(f, names, preset = Dict{String, LocatedPreset}()) = isempty(names) ? f() :
-    task_local_storage(f, :esi_trial_holds, TrialHolds(Set{String}(names), IdDict{HeldInputs, Vector{Vector{Float64}}}(), preset))
+trial_holds(names, preset = Dict{String, LocatedPreset}()) = isempty(names) ? nothing :
+    TrialHolds(Set{String}(names), IdDict{HeldInputs, Vector{Vector{Float64}}}(), preset)
+
+"""Run `f` in the trial that holds `holds` ([`trial_holds`](@ref))."""
+with_trial_holds(f, ::Nothing) = f()
+with_trial_holds(f, holds::TrialHolds) = task_local_storage(f, :esi_trial_holds, holds)
 
 """
 The held values of `h` at a step's start: `sample()` outside a trial; inside
