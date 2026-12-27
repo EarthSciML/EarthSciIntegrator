@@ -59,10 +59,15 @@ from .storage import (
 
 
 def _only_factors_differ(node: StepOptions, precision: Mapping[str, PrecisionRoles]) -> bool:
-    """Return whether the leaf and its operators use f64 for all but the leaf's factors."""
-    names = ("default", node.id, *getattr(node, "evaluated", node.operators))
-    roles = (precision.get(name, PrecisionRoles()) for name in names)
-    return all(replace(own, factors="f64") == PrecisionRoles() for own in roles)
+    """Return whether the leaf and its operators use f64 for all but the leaf's factors.
+
+    A parsed configuration names every leaf. One made by hand that names only an operator or the
+    default is refused, because nothing resolves it.
+    """
+    others = ("default", *getattr(node, "evaluated", node.operators))
+    own = precision.get(node.id, PrecisionRoles())
+    given = (precision.get(name, PrecisionRoles()) for name in others)
+    return all(roles == PrecisionRoles() for roles in (replace(own, factors="f64"), *given))
 
 
 def _factors(node: StepOptions, precision: Mapping[str, PrecisionRoles]) -> str:

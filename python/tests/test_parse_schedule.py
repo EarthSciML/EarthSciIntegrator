@@ -997,6 +997,7 @@ def test_solvers_of_leaves_that_a_coupled_node_does_not_have(kind, factors, cons
 
 def test_a_low_precision_is_not_supported():
     for precision in (
+        {"default": PrecisionRoles(factors="f32")},
         {"default": PrecisionRoles(state="f32")},
         {"root": PrecisionRoles(rhs="f32")},
     ):
