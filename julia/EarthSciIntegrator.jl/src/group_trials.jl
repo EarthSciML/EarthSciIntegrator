@@ -393,11 +393,15 @@ function _start_trial!(l::TrialLane)
     p = _params(run, l.ctx.mode)
     at_position!(2 * length(children(l.child)) + 2)
     lim = first(limit_value(node.probs[l.group], node.limits[l.group], _place!(l, y), p, a))
-    # D211: the first pair's size is estimated from the child's leaves at the
-    # state the leading nodes leave.
+    # Estimate the first pair after the leading nodes unless configured.
     first_trial = needs_first_pair(l.control)
     at_position!(2 * length(children(l.child)) + 3)
-    pair = first_trial ? _first_pair(run, l.ctx, l.child, _place!(l, y), p, a, trial_room(l.control, lim), l.tol, node.order) : NaN
+    pair = NaN
+    if first_trial
+        most = trial_room(l.control, lim)
+        pair = node.first_step === nothing ? _first_pair(run, l.ctx, l.child, _place!(l, y), p, a, most, l.tol, node.order) :
+            _first_pair_size(a, min(node.first_step, most), most)
+    end
     l.start = TrialStart(
         y, history, leading, regime, loc === nothing ? Dict{String, LocatedPreset}() : locate_presets(loc, regime),
         Dict{String, ControllerState}(k => copy(v) for (k, v) in node.controllers[l.group]), Any[copy(f.held) for f in l.frozen],
