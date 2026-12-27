@@ -88,6 +88,31 @@ end
     end
 end
 
+@testset "an adaptive leaf that fails before any rejection is not retried" begin
+    # A trial of two units of the last place of t = 1: its halves are one unit
+    # long, and an adaptive leaf refuses such a first step at once.
+    c, model = _tt_overflow(0.0)
+    model["solver"]["time_span"]["start"] = 1
+    node = c["schedule"]["sequence"][1]
+    node["limits"] = [Dict("max" => 2 * eps())]
+    leaf = node["subcycle"]["sequence"][1]
+    delete!(leaf, "dt")
+    leaf["control"]["dt0"] = 0.1
+    was_enabled = profile_enabled()
+    profile_reset!()
+    profile_enable!()
+    try
+        run, _, _ = _tt_run(c, model)
+        @test run.retcode == "Unstable"
+        report = profile_report()
+        sub = only(report["subcycles"])
+        @test (sub["trials_by_group"][1], sub["rejected_by_group"][1]) == (1, 0)
+        @test all(l -> l["rejected"] == 0, report["leaves"])
+    finally
+        profile_enable!(was_enabled)
+    end
+end
+
 @testset "tolerance.reuse_jacobian (D219)" begin
     # toy_regime_switch's Jacobian does not depend on the step size: reusing
     # it over a trial's start point gives the run without reuse, bit for bit.

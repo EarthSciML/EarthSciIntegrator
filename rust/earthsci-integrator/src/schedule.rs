@@ -4337,6 +4337,13 @@ fn renumber_path(
     *path = invocation_path(macro_index, &id, b + k);
 }
 
+/// Whether `path` is an [`invocation_path`] of the node `id`.
+fn names_leaf(path: &str, id: &str) -> bool {
+    path.split_once('/')
+        .and_then(|(_, rest)| rest.strip_prefix(id))
+        .is_some_and(|k| k.is_empty() || k.starts_with('#'))
+}
+
 fn invocation_path(macro_index: usize, id: &str, occurrence: usize) -> String {
     if occurrence == 0 {
         format!("{macro_index}/{id}")
@@ -4911,16 +4918,20 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 macro_rules! run {
                     ($e:expr) => {
                         if let Err(e) = $e {
-                            if !matches!(
+                            // An adaptive leaf has shortened its step already.
+                            let retry = matches!(
                                 self.tape_out[mark..].last(),
                                 Some(TapeRecord::Leaf {
+                                    path,
                                     retcode: Retcode::Unstable,
-                                    // Adaptive exhaustion follows a rejected
-                                    // step. Fixed steps never reject internally.
-                                    rejected: 0,
                                     ..
+                                }) if gr.leaves.iter().any(|&k| {
+                                    let leaf = &self.sched.leaves[k];
+                                    leaf.dt_mode != crate::leaf::DtMode::Adaptive
+                                        && names_leaf(path, &leaf.id)
                                 })
-                            ) {
+                            );
+                            if !retry {
                                 put_own(u, writes, &y);
                                 return Err(e);
                             }

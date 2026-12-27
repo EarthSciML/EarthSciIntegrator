@@ -14,7 +14,7 @@ use std::path::Path;
 // Profiling is process-wide.
 static PROFILE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-fn trial(start: i32, initial: f64, adaptive: bool) -> RunSpec<f64> {
+fn trial(start: i32, initial: f64, adaptive: bool, max: f64) -> RunSpec<f64> {
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/conformance/plans/fixtures/toy_regime_switch");
     let read = |p: &Path| -> Value { serde_json::from_slice(&std::fs::read(p).unwrap()).unwrap() };
@@ -31,7 +31,7 @@ fn trial(start: i32, initial: f64, adaptive: bool) -> RunSpec<f64> {
     eq["rhs"]["expr"] = json!({"op": "-", "args": [
         1e4, {"op": "exp", "args": [{"op": "index", "args": ["y", "i"]}]}]});
     let node = &mut rc["schedule"]["sequence"][0];
-    node["limits"] = json!([{"max": 1.0}]);
+    node["limits"] = json!([{"max": max}]);
     node["tolerance"]["abstol"] = json!({"Box.x": 1e-8, "Box.y": 1e6});
     model["solver"]["time_span"]["start"] = json!(start);
     if adaptive {
@@ -55,7 +55,7 @@ fn trial(start: i32, initial: f64, adaptive: bool) -> RunSpec<f64> {
 #[test]
 fn a_trial_with_a_non_finite_state_is_rejected() {
     let _guard = PROFILE.lock().unwrap();
-    let spec = trial(0, -1000.0, false);
+    let spec = trial(0, -1000.0, false, 1.0);
     let out = spec
         .forward_with_history(&spec.u0(), &spec.problem.p)
         .unwrap();
@@ -74,7 +74,7 @@ fn only_fixed_steps_retry_before_reporting_the_leaf_failure() {
     // adaptive controller reaches machine precision after a few reductions.
     let _guard = PROFILE.lock().unwrap();
     for adaptive in [false, true] {
-        let spec = trial(1, 1000.0, adaptive);
+        let spec = trial(1, 1000.0, adaptive, 1.0);
         profile::reset();
         profile::set_enabled(true);
         let err = spec
@@ -92,4 +92,31 @@ fn only_fixed_steps_retry_before_reporting_the_leaf_failure() {
             .unwrap();
         assert!(if adaptive { trials == 1 } else { trials > 1 }, "{trials}");
     }
+}
+
+#[test]
+fn an_adaptive_leaf_that_fails_before_any_rejection_is_not_retried() {
+    use earthsci_integrator::profile;
+    let _guard = PROFILE.lock().unwrap();
+    // A trial of two units of the last place of t = 1: its halves are one
+    // unit long, and an adaptive leaf refuses such a first step at once.
+    let spec = trial(1, 0.0, true, 2.0 * f64::EPSILON);
+    profile::reset();
+    profile::set_enabled(true);
+    let err = spec
+        .forward_with_history(&spec.u0(), &spec.problem.p)
+        .err()
+        .unwrap();
+    profile::set_enabled(false);
+    let msg = err.to_string();
+    assert!(msg.contains("(ROS2) returned Unstable"), "{msg}");
+    let report = profile::report();
+    let count = |k: &str| report["subcycles"][0][k][0].as_u64().unwrap();
+    assert_eq!(count("trials_by_group"), 1);
+    assert_eq!(count("rejected_by_group"), 0);
+    assert!(report["leaves"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|l| l["rejected"] == 0));
 }
