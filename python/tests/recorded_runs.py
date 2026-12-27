@@ -3,6 +3,7 @@
 import jax.numpy as jnp
 import numpy as np
 
+from algebraic_problem import algebraic_problem, coupled
 from earthsci_integrator.operators.interface import MapEvaluation, no_document_fault, ok
 from earthsci_integrator.problem import Problem, StateLayout
 from earthsci_integrator.schedule import (
@@ -140,8 +141,26 @@ def _solving():
     return problem, schedule(problem, maxiter=3, recover=(SAFE,)), 0.1, ()
 
 
+def _unknowns(alg, **options):
+    """A `coupled` node whose first solve in each macro step makes its unknowns consistent."""
+    return algebraic_problem(3), coupled(alg, **options), 0.25, (0.4,)
+
+
 RUNS = {
     "a solve": _solving,
+    "unknowns, fixed": lambda: _unknowns("Rodas4", dt=0.06),
+    "unknowns, chosen": lambda: _unknowns(
+        # The first attempt is far too long, so the run rejects some.
+        "TRBDF2",
+        dt=None,
+        control=Control(reltol=1e-7, abstol=1e-9, dt0=0.25),
+    ),
+    "gmres": lambda: (
+        cell_problem(CELLS),
+        sequence(transport(), chemistry(linsolve=LinsolveSpec(kind="gmres"))),
+        0.25,
+        (),
+    ),
     "explicit, fixed": lambda: (cell_problem(CELLS), sequence(transport(dt=0.03)), 0.1, ()),
     "explicit, chosen": lambda: (
         cell_problem(CELLS),

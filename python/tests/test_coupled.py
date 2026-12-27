@@ -12,6 +12,7 @@ import numpy as np
 import pytest
 
 import algebraic_problem as system
+from agree import assert_agree
 from algebraic_problem import (
     DENSE,
     METHODS,
@@ -290,7 +291,7 @@ def test_a_run_is_reproduced_bit_for_bit(alg):
     first, second = run(spec), run(spec)
     np.testing.assert_array_equal(first.states, second.states)
     again = replay(spec, first.tape)
-    np.testing.assert_array_equal(again.final_state, first.final_state)
+    assert_agree(again.states, first.states)  # another program
 
 
 def test_a_run_from_a_checkpoint_is_the_rest_of_the_run():

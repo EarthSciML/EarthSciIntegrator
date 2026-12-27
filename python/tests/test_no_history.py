@@ -35,7 +35,14 @@ RUNS = {
     "chosen macro steps and substeps": CHOSEN,
     **{
         name: recorded_spec(name)
-        for name in ("a solve", "strang, subcycle and map", "clips", "alone", "alone, clips")
+        for name in (
+            "a solve",
+            "unknowns, chosen",
+            "strang, subcycle and map",
+            "clips",
+            "alone",
+            "alone, clips",
+        )
     },
 }
 ONE = Capacities(accepted_steps=1, intervals=1, recoveries=1, checkpoints=1)

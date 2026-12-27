@@ -13,6 +13,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from agree import assert_agree
 from earthsci_integrator import DataOptions, UnsupportedError, gradient, load_plan, replay, run
 from earthsci_integrator.conformance.adjoint_checks import (
     dot_product_mismatch,
@@ -57,7 +58,7 @@ def test_the_run_agrees_with_that_of_the_ordinary_equation(name, tolerance, expe
         assert abs(made[state] - expected[state]) <= tolerance * abs(expected[state]), state
     totals = np.asarray(result.states).sum(axis=1)[1:]  # the first is before the first solve
     assert np.abs(1.0 - totals).max() <= 1e-14
-    np.testing.assert_array_equal(replay(spec, result.tape).final_state, result.final_state)
+    assert_agree(replay(spec, result.tape).states, result.states)
 
 
 def assert_gradient_is_right(spec):

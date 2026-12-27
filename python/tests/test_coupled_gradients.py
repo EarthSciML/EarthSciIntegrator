@@ -12,6 +12,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
+from agree import assert_agree
 from algebraic_problem import METHODS, algebraic_problem, by_cell
 from algebraic_problem import coupled as node_of
 from earthsci_integrator import RunError, UnsupportedError, gradient, run
@@ -101,10 +102,10 @@ def test_a_node_that_a_subcycle_repeats(alg):
 
 
 def test_checkpoints_farther_apart_change_nothing():
-    """The steps are replayed again bit for bit."""
+    """The spans are longer, so the programs that replay the steps and go back are others."""
     first, second = (gradient(differentiated(coupled("TRBDF2"), every=n)) for n in (1, 3))
-    np.testing.assert_array_equal(first.u0, second.u0)
-    np.testing.assert_array_equal(first.p, second.p)
+    assert_agree(first.u0, second.u0)
+    assert_agree(first.p, second.p)
 
 
 def refused(match, node, **options):
