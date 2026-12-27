@@ -24,8 +24,9 @@ class Gradient:
     u0: np.ndarray | None
     """With respect to the initial state, when `adjoint.wrt` asks for it."""
     p: np.ndarray | None
-    """With respect to the parameters, zero for those `adjoint.wrt` does not name. `None` when
-    it names none."""
+    """With respect to the parameters, NaN for those `adjoint.wrt` does not match, so that no
+    number is read as a derivative that nobody asked for (spec/adjoint.md §6.1). `None` when it
+    names none."""
     run: ForwardRun
     """The run that was differentiated, with its tape and its checkpoints."""
 
@@ -64,7 +65,7 @@ def gradient(
     return Gradient(
         functional=functional_value(spec, forward),
         u0=np.array(made.u) if wants_state else None,
-        p=np.where(parameters, made.p, 0.0) if parameters.any() else None,
+        p=np.where(parameters, made.p, np.nan) if parameters.any() else None,
         run=forward,
     )
 
