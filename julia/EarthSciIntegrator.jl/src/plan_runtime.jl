@@ -3643,7 +3643,6 @@ function build_plan_problem(
             n, entry, L, r, j, tdoc, sw; nparams = length(pnames),
             docjson = column ? rhsjson : nothing, held, unlocated, shapes, vjp = vj, hvp = hv, restricted, fprod = fp
         )
-        held === nothing || (held.initial = held_values(held, u0, p, tspan[1]))
         if haskey(plan["operators"][n], "forcing") || (held !== nothing && held.forcing !== nothing)
             op = _with_forcing(op, F)
         end
@@ -3658,9 +3657,6 @@ function build_plan_problem(
     if haskey(plan["derived"], INITIAL_STATE_DOCUMENT)
         initial_path, _, _ = checked_rel(INITIAL_STATE_DOCUMENT, "the initial-state document")
         u0 = data_initial_state(EarthSciAST.load_path(initial_path), F, tspan, L, builds; fill = initial_fill)
-        for (_, op) in ops
-            op.held === nothing || (op.held.initial = held_values(op.held, u0, p, tspan[1]))
-        end
     elseif F !== nothing
         flat = EarthSciAST.flatten(EarthSciAST.load_path(first_rhs.path))
         fed = sort!([n for n in ic_read_names(flat) if haskey(plan["forcing"], n)])
@@ -3670,6 +3666,9 @@ function build_plan_problem(
                     "it was written by an older planner and has to be planned again"
             )
         )
+    end
+    for (_, op) in ops
+        op.held === nothing || (op.held.initial = held_values(op.held, u0, p, tspan[1]))
     end
     algebraic = Dict{String, Any}()
     for n in names

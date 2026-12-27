@@ -12,10 +12,14 @@ using JSON
 @testset "The initial-state document" begin
     ESI = EarthSciIntegrator
     fx = joinpath(PFIX, "initial_state")
+    indexed = ESI.EarthSciAST.flatten(ESI.EarthSciAST.load_path(joinpath(fx, "indexed.esm")))
+    @test "Store.s" in ESI.ic_read_names(indexed)
+
     s = [1.0, 1.25, 1.5]
     starts = Dict(
         "data" => Dict("Store.u" => s, "Store.v" => 2 .* s, "Store.w" => s),
         "system" => Dict("Store.u" => s, "Store.z" => s .+ 1),
+        "system_only" => Dict("Store.u" => fill(2.0, 3), "Store.z" => s .+ 2),
         "system_no_data" => Dict("Store.u" => fill(2.0, 3), "Store.z" => fill(3.0, 3)),
     )
     for (case, want) in starts
@@ -26,6 +30,10 @@ using JSON
                 model = joinpath(fx, JSON.parsefile(cfg)["model"])
                 run, pp = ESI.build_plan_run(dir; model)
                 @test pp.plan["derived"][ESI.INITIAL_STATE_DOCUMENT]["kind"] == "initial_state"
+                if case == "system_only"
+                    doc = JSON.parsefile(joinpath(dir, ESI.INITIAL_STATE_DOCUMENT))
+                    @test doc["models"]["Store"]["variables"]["s"]["update"]["kind"] == "data"
+                end
                 for (x, v) in want
                     @test run.u0[ESI.layout_dofs(pp, [x])] == v
                 end
@@ -33,6 +41,27 @@ using JSON
                 @test run.retcode == "Success"
                 @test run.u ≈ run.u0 .* exp(-3.6) rtol = 1.0e-3
             end
+        end
+    end
+
+    @testset "held inputs use the initialization solution" begin
+        mktempdir() do dir
+            held = joinpath(PFIX, "held_inputs")
+            model = JSON.parsefile(joinpath(held, "model.esm"))
+            model["esm"] = "2.5.0"
+            asm = model["models"]["Asm"]
+            asm["variables"]["T"]["default"] = -1.0
+            ic(x) = Dict("op" => "ic", "args" => [x])
+            push!(asm["equations"], Dict("lhs" => ic("T"), "rhs" => Dict("op" => "+", "args" => Any[ic("q"), 3.99])))
+            # sqrt is undefined at the operator document's placeholder T.
+            only(model["models"]["Rad"]["equations"])["rhs"] = Dict("op" => "sqrt", "args" => ["T_in"])
+            write(joinpath(dir, "model.esm"), JSON.json(model))
+            cfg = joinpath(dir, "split.run.json")
+            cp(joinpath(held, "split.run.json"), cfg)
+            out = joinpath(dir, "plan")
+            ESI.write_plan(ESI.plan(cfg), out)
+            pp = ESI.plan_problem(out)
+            @test pp.prob.operators["pbl"].held.initial == [[2.0]]
         end
     end
 

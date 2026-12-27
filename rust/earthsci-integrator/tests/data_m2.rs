@@ -475,6 +475,7 @@ fn initial_state_document() {
     let next = s.map(|x| x + 1.0);
     for (case, want) in [
         ("data", vec![s, twice, s]),
+        ("system_only", vec![[2.0; 3], [3.0, 3.25, 3.5]]),
         ("system", vec![s, next]),
         ("system_no_data", vec![[2.0; 3], [3.0; 3]]),
     ] {
@@ -484,6 +485,16 @@ fn initial_state_document() {
             .join("data_m2")
             .join(format!("initial_state_{case}"));
         planned.write(&dir).unwrap();
+        if case == "system_only" {
+            let doc: Value = serde_json::from_slice(
+                &std::fs::read(dir.join("derived/initial-state.esm")).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                doc["models"]["Store"]["variables"]["s"]["update"]["kind"],
+                "data"
+            );
+        }
         let rc: Value = serde_json::from_slice(&std::fs::read(&config).unwrap()).unwrap();
         let data = DataOptions {
             model: Some(fixture.join(rc["model"].as_str().unwrap())),

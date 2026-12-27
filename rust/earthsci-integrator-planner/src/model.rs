@@ -372,11 +372,12 @@ pub fn reads_through(
     roots: &[&Expr],
     observeds: &[String],
 ) -> BTreeSet<String> {
-    let defs: BTreeMap<&str, &Expr> = flat
-        .equations
-        .iter()
-        .filter_map(|eq| defined_observed(&eq.lhs).map(|o| (o, &eq.rhs)))
-        .collect();
+    let mut defs: BTreeMap<&str, Vec<&Expr>> = BTreeMap::new();
+    for eq in &flat.equations {
+        if let Some(name) = defined_observed(&eq.lhs) {
+            defs.entry(name).or_default().push(&eq.rhs);
+        }
+    }
     let names = |e: &Expr| {
         let mut out = Vec::new();
         collect_strings(&serde_json::to_value(e).unwrap_or(Value::Null), &mut |s| {
@@ -390,7 +391,9 @@ pub fn reads_through(
     while let Some(n) = todo.pop() {
         if out.insert(n.clone()) {
             if let Some(d) = defs.get(n.as_str()) {
-                todo.extend(names(d));
+                for rhs in d {
+                    todo.extend(names(rhs));
+                }
             }
         }
     }

@@ -19,3 +19,15 @@ A run starts from u = (1, 1.25, 1.5) and z = (2, 2.25, 2.5), not from z's `defau
 `system_no_data.esm`: the same with `s` an ordinary parameter, 2. The plan has no `forcing`, and `initial-state.esm` no `data_sources`.
 
 A run starts from u = (2, 2, 2) and z = (3, 3, 3).
+
+## system_only
+
+Only the initialization equation `ic(z) = ic(u) + s` reads `s`. Its data rule
+must survive in the initial-state document. With `ic(u) = 2`, z starts at
+(3, 3.25, 3.5). Using the default 7 would give (9, 9, 9).
+
+## indexed
+
+`indexed.esm` exercises dependency discovery on the flattened model. For
+`ic(u) = start`, only the definition of cell 1 reads `s`. The definition
+of cells 2–3 must leave that dependency intact.
