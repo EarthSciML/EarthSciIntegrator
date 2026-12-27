@@ -96,7 +96,7 @@ struct _GLProgram
     calls::Vector{Vector{Int}}
 end
 GL.EarthSciAST.rhs_workspace(::_GLProgram) = nothing
-function GL.EarthSciAST.rhs!(du, p::_GLProgram, _, u, aux, P, t, set, cells; inputs = nothing)
+function GL.EarthSciAST.rhs!(du, p::_GLProgram, work, u, aux, P, t, set, cells; inputs = nothing)
     c = Int.(vec(cells))
     push!(p.calls, c)
     any(in(p.bad), c) && _gl_raise()
@@ -112,7 +112,7 @@ end
     n = length(node.children)
     programs, bound = node.cells[1].programs, Set{Int}()
     entry = only(node.limits[2].entries)
-    d = node.probs[2].limits[entry].resid
+    d = node.probs[2].limits[entry].inner.resid
 
     @testset "the group's own error reaches the caller, with its stack, from the middle of its run" begin
         kept = node.probs[2].limits[entry]
