@@ -7451,7 +7451,15 @@ fn load_plan_impl<T: Scalar>(
                 model_path.display()
             )));
         }
-        let md = ModelData::load(model_path).map_err(cfg)?;
+        // Both sides of a recorded lift were planned from the model with its
+        // lifts recorded.
+        let recorded = lifts || matches!(src, PlanFiles::Host(..));
+        let md = if recorded {
+            ModelData::load_recording_lifts(model_path)
+        } else {
+            ModelData::load(model_path)
+        };
+        let md = md.map_err(cfg)?;
         // Data that only an `ic` equation reads has no operator slot; the
         // initial condition's documents (D287) take its buffer at t0: every
         // data-fed parameter the `ic` equations read, whichever products the

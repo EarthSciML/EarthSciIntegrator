@@ -550,12 +550,16 @@ fn a_host_fed_by_data_has_the_bits_of_the_written_form() {
     wind["variables"]["seen"] = json!({"type": "unknown", "shape": ["x", "y", "lev"]});
     doc["coupling"][0]["from"] = json!("Wind.seen");
     let start = 82799.5;
-    let run = |case: &str, column: &Value, doc: &Value, recorded: bool| -> (States, Vec<f64>) {
+    let run = |case: &str,
+               column: &Value,
+               doc: &Value,
+               recorded: bool|
+     -> Result<(States, Vec<f64>), String> {
         let mut rc = run_config(By::Coupling, recorded);
         rc["time"] = json!({"start": start, "duration": 1});
         rc["step"]["hit"] = json!(["forcing_refresh"]);
-        let dir =
-            Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("lifted-host/{case}-{recorded}"));
+        let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("lifted-host/data-{case}-{recorded}"));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         for (name, v) in [("column.esm", column), ("host.esm", doc), ("run.json", &rc)] {
@@ -563,7 +567,7 @@ fn a_host_fed_by_data_has_the_bits_of_the_written_form() {
         }
         plan(&dir.join("run.json"), &Options::default(), &AstDiffBands)
             .and_then(|p| p.write(&dir.join("plan")))
-            .unwrap_or_else(|e| panic!("{e}"));
+            .map_err(|e| e.to_string())?;
         let options = DataOptions {
             model: Some(dir.join("host.esm")),
             cache_dir: Some(dir.join("cache")),
@@ -571,11 +575,12 @@ fn a_host_fed_by_data_has_the_bits_of_the_written_form() {
         };
         let save = [start + 0.5, start + 1.0];
         if recorded {
-            let loaded = load_lifted_plan::<f64>(&dir.join("plan"), &options).unwrap();
+            let loaded = load_lifted_plan::<f64>(&dir.join("plan"), &options);
+            let loaded = loaded.map_err(|e| e.to_string())?;
             let spec = LiftedSpec::new(loaded, Some(&save)).unwrap();
             let run = spec.forward().unwrap();
             let states = spec.run_json(&run)["states"].clone();
-            (serde_json::from_value(states).unwrap(), Vec::new())
+            Ok((serde_json::from_value(states).unwrap(), Vec::new()))
         } else {
             let loaded = load_plan_with::<f64>(&dir.join("plan"), &options).unwrap();
             let refreshes = loaded.timeline.refresh_times().to_vec();
@@ -589,15 +594,42 @@ fn a_host_fed_by_data_has_the_bits_of_the_written_form() {
             let spec = spec.unwrap();
             let run = spec.forward(&spec.problem.u0, &spec.problem.p).unwrap();
             let states = earthsci_integrator::serve::states_json(&dofs, &run.outputs);
-            (
+            Ok((
                 serde_json::from_value(states["states"].clone()).unwrap(),
                 refreshes,
-            )
+            ))
         }
     };
-    let (want, refreshes) = run("data", &column(), &doc, false);
+    let (want, refreshes) = run("plain", &column(), &doc, false).unwrap();
     assert!(refreshes.contains(&82800.0), "{refreshes:?}");
-    assert_eq!(run("data", &column(), &doc, true).0, want);
+    assert_eq!(run("plain", &column(), &doc, true).unwrap().0, want);
+
+    // A column that the written form refuses, for an array constant that is
+    // an equation's whole right-hand side: the data is read from the model
+    // with its lift recorded. The same table by a formula can be written.
+    let with_table = |table: Value| {
+        let mut column = column();
+        let inner = &mut column["models"]["Column"];
+        inner["variables"]["table"] = json!({"type": "unknown", "shape": ["lev"]});
+        let equations = inner["equations"].as_array_mut().unwrap();
+        let rate = &mut equations[3]["rhs"];
+        let scaled = op(
+            "*",
+            json!([rate["expr"], op("index", json!(["table", "k"]))]),
+        );
+        rate["expr"] = scaled;
+        rate["args"] = json!(["a", "b", "T", "table"]);
+        equations.push(json!({"lhs": "table", "rhs": table}));
+        column
+    };
+    let constant = with_table(json!({"op": "const", "args": [], "value": [0.5, 0.75, 1.0]}));
+    let formula = op("+", json!([0.25, op("*", json!([0.25, "k"]))]));
+    let formula = with_table(over(&["lev"], &[], formula));
+    let refused = run("constant", &constant, &doc, false).unwrap_err();
+    assert!(refused.contains("lift_over_unsupported"), "{refused}");
+    let want = run("formula", &formula, &doc, false).unwrap().0;
+    assert_eq!(run("formula", &formula, &doc, true).unwrap().0, want);
+    assert_eq!(run("constant", &constant, &doc, true).unwrap().0, want);
 
     // What the column makes of such an input follows the data where the host
     // reads it.
@@ -611,8 +643,8 @@ fn a_host_fed_by_data_has_the_bits_of_the_written_form() {
     inner["variables"]["hot"] = json!({"type": "unknown", "shape": ["lev"]});
     let hot = json!({"lhs": "hot", "rhs": op("*", json!([2.0, "T"]))});
     inner["equations"].as_array_mut().unwrap().push(hot);
-    let (want, _) = run("data-back", &column, &doc, false);
-    assert_eq!(run("data-back", &column, &doc, true).0, want);
+    let (want, _) = run("back", &column, &doc, false).unwrap();
+    assert_eq!(run("back", &column, &doc, true).unwrap().0, want);
 }
 
 /// A host whose `ic` equation reads a parameter fed by data that nothing else
