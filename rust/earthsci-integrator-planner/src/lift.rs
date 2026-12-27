@@ -3,6 +3,7 @@
 //! run holds such cells and where a cell's parameters come from.
 
 use crate::error::{codes, refuse, PlanError, Result};
+use crate::follows::{Follows, Step};
 use crate::model::ModelInfo;
 use crate::runconfig::RunConfig;
 use earthsci_ast::{CellInput, EsmFile, FlattenedSystem};
@@ -13,8 +14,16 @@ use std::sync::Arc;
 /// The path of the inputs document.
 pub const INPUTS_DOCUMENT: &str = "derived/lift.1.inputs.esm";
 
+/// The path of the document of the inputs whose sources read values of the
+/// cells.
+pub const LATE_INPUTS_DOCUMENT: &str = "derived/lift.1.late_inputs.esm";
+
 /// The path of the document of the cell's values the host reads.
 pub const OUTPUTS_DOCUMENT: &str = "derived/lift.1.outputs.esm";
+
+/// The kind of the documents of the steps that evaluate the values that
+/// follow the host's state.
+pub const STEP_KIND: &str = "lift_steps";
 
 /// What the paths of the host's documents start with.
 pub const HOST_DOCUMENTS: &str = "derived/host.";
@@ -47,6 +56,10 @@ pub struct Lift {
     /// The cell's observeds the record leaves out: each reads the derivative of
     /// a state that both sides move, and nothing in the model reads it.
     left_out: Vec<String>,
+    /// The inputs a cell reads in its own pieces, once its plan is made; all
+    /// of them without a host. The others are read by the steps that evaluate
+    /// the values the host's state changes, and by nothing else.
+    held: Option<BTreeSet<String>>,
 }
 
 /// Whether the run config asks for the recorded form.
@@ -96,6 +109,7 @@ pub(crate) fn check_run_config(rc: &RunConfig) -> Result<()> {
 pub(crate) fn take_cell(
     file: EsmFile,
     mut flat: FlattenedSystem,
+    rc: &RunConfig,
     read: impl FnOnce(EsmFile, FlattenedSystem) -> Result<ModelInfo>,
 ) -> Result<(EsmFile, FlattenedSystem, Arc<Lift>)> {
     let mut cells = std::mem::take(&mut flat.lifted);
@@ -123,8 +137,11 @@ pub(crate) fn take_cell(
             ),
         ));
     }
-    let outputs = declare_outputs(&mut flat, &cell)?;
-    let host = read(file, flat)?;
+    let lifted = cell.components.iter().cloned().collect();
+    let mapped = crate::sides::sources_of_host_maps(rc, &lifted);
+    let outputs = declare_outputs(&mut flat, &cell, &mapped)?;
+    let mut host = read(file, flat)?;
+    host.of_cells = outputs.iter().cloned().collect();
     let shared = host
         .states
         .iter()
@@ -149,6 +166,7 @@ pub(crate) fn take_cell(
         outputs,
         shared,
         left_out: cell.left_out,
+        held: None,
     };
     lift.check_sources()?;
     Ok((document, system, Arc::new(lift)))
@@ -156,12 +174,24 @@ pub(crate) fn take_cell(
 
 /// Declares each lifted variable that `flat`, the rest of the model, reads as
 /// an array parameter of it: its value comes from the cells. Returns them. A
-/// state that `flat` adds terms to is a state of it.
+/// state that `flat` adds terms to is a state of it. `mapped` are the sources
+/// that its maps take of the cells ([`crate::sides::sources_of_host_maps`]).
 fn declare_outputs(
     flat: &mut FlattenedSystem,
     cell: &earthsci_ast::LiftedCell,
+    mapped: &BTreeMap<String, String>,
 ) -> Result<Vec<String>> {
-    let mut read = BTreeSet::new();
+    for (x, at) in mapped {
+        if !cell.system.observed_variables.contains_key(x) {
+            let (code, what) = if cell.variables.contains_key(x) {
+                (codes::NAME_WRONG_KIND, "not an observed")
+            } else {
+                (codes::NAME_UNRESOLVED, "not a name of the flattened model")
+            };
+            return Err(refuse(code, at, format!("map source {x} is {what}")));
+        }
+    }
+    let mut read: BTreeSet<String> = mapped.keys().cloned().collect();
     for eq in &flat.equations {
         crate::kept::read_strings(&eq.lhs, &mut read);
         crate::kept::read_strings(&eq.rhs, &mut read);
@@ -204,22 +234,20 @@ fn extent(host: &ModelInfo, axis: &str) -> Result<i64> {
 }
 
 impl Lift {
-    /// Every input's source keeps its value for as long as the cells hold it:
-    /// it reads no time and no variable of a lifted component. Cells beside a
-    /// host take it at each of their pieces, and a macro step ends where data
-    /// change; other cells take it once for the run, so it reads no data.
+    /// Without a host the cells take an input once for the run, so its source
+    /// reads no time, no data and no variable of a lifted component. Beside a
+    /// host [`Lift::hold`] checks those the cells hold.
     fn check_sources(&self) -> Result<()> {
+        if self.has_host() {
+            return Ok(());
+        }
         let reads = crate::kept::observed_reads(&self.host);
-        let when = match self.has_host() {
-            true => "when a piece of the cells begins, and holds through it",
-            false => "once, at the start",
-        };
         for (name, input) in &self.inputs {
             for read in Self::reads(input, &reads) {
                 let owner = read.split('.').next().unwrap_or_default();
                 let why = if read == "t" {
                     "the time"
-                } else if self.host.data_fed.contains_key(&read) && !self.has_host() {
+                } else if self.host.data_fed.contains_key(&read) {
                     "a parameter fed by data"
                 } else if self.components.iter().any(|c| c == owner) {
                     "a variable of a lifted component"
@@ -228,7 +256,7 @@ impl Lift {
                 };
                 return Err(unsupported(
                     "/model",
-                    format!("the value of {name} reads {read}, {why}; an input of the cell is evaluated {when}"),
+                    format!("the value of {name} reads {read}, {why}; an input of the cell is evaluated once, at the start"),
                 ));
             }
         }
@@ -236,14 +264,17 @@ impl Lift {
     }
 
     /// Every name a source reads, itself or through observeds.
-    fn reads(input: &CellInput, reads: &BTreeMap<String, BTreeSet<String>>) -> BTreeSet<String> {
+    pub(crate) fn reads(
+        input: &CellInput,
+        reads: &BTreeMap<String, BTreeSet<String>>,
+    ) -> BTreeSet<String> {
         let mut roots = BTreeSet::new();
         crate::kept::read_strings(&input.source, &mut roots);
         Self::closure(roots, reads)
     }
 
     /// `names` and every name their definitions read.
-    fn closure(
+    pub(crate) fn closure(
         names: impl IntoIterator<Item = String>,
         reads: &BTreeMap<String, BTreeSet<String>>,
     ) -> BTreeSet<String> {
@@ -336,10 +367,28 @@ impl Lift {
         }
     }
 
-    /// Every value the host reads of a cell stays what it is while the host
-    /// runs: it reads no time, and no input whose source the host changes.
-    /// `cell` is the cell's model.
-    pub(crate) fn check_outputs(&self, cell: &ModelInfo) -> Result<()> {
+    /// Records the inputs `held` that the cells read in their own pieces. They
+    /// take them when a piece begins, so such an input reads nothing that
+    /// changes within it.
+    pub(crate) fn hold(&mut self, held: BTreeSet<String>, follows: &Follows) -> Result<()> {
+        for name in &held {
+            let what = match follows.unsteady.get(name) {
+                None => continue,
+                Some(t) if t == "t" => "the time".to_string(),
+                Some(state) => format!("{state}, a state that the cells advance"),
+            };
+            return Err(unsupported(
+                "/model",
+                format!("the value of {name} follows {what}; an input that the cells read is evaluated when a piece of the cells begins, and holds through it"),
+            ));
+        }
+        self.held = Some(held);
+        Ok(())
+    }
+
+    /// The values the host reads that follow its state, with the steps that
+    /// evaluate them. `cell` is the cell's model.
+    pub(crate) fn follows(&self, cell: &ModelInfo) -> Result<Follows> {
         let reads = crate::model::ic_reads(&self.host.flat);
         if let Some(x) = self.outputs.iter().find(|x| reads.contains(*x)) {
             return Err(unsupported(
@@ -347,47 +396,49 @@ impl Lift {
                 format!("a start value of a component that is not lifted reads {x}, a variable of a lifted component"),
             ));
         }
-        let of_cell = crate::kept::observed_reads(cell);
+        let follows = Follows::of(self, cell).map_err(|path| {
+            unsupported(
+                "/model",
+                format!(
+                    "a lifted value reads itself through the components that are not lifted: {}",
+                    path.join(", read by ")
+                ),
+            )
+        })?;
+        // The cells start from the host's initial state, at which no value of
+        // theirs is known yet.
         let of_host = crate::kept::observed_reads(&self.host);
-        for x in &self.outputs {
-            for read in Self::closure([x.clone()], &of_cell) {
-                let moving = self.inputs.get(&read).and_then(|input| {
-                    let moves = |n: &String| match self.host.data_fed.contains_key(n) {
-                        true => Some(format!("the parameter {n}, which data feed")),
-                        false => self
-                            .host
-                            .is_state(n)
-                            .then(|| format!("the state {n} of a component that is not lifted")),
-                    };
-                    Self::reads(input, &of_host).iter().find_map(moves)
-                });
-                let why = match moving {
-                    Some(what) => format!("{read}, which follows {what}"),
-                    None if self.shares(&read) => {
-                        format!(
-                            "{read}, a state that a component which is not lifted adds terms to"
-                        )
-                    }
-                    None if read == "t" => "the time".into(),
-                    None if cell.data_fed.contains_key(&read) => {
-                        format!("{read}, a parameter fed by data")
-                    }
-                    None => continue,
-                };
-                return Err(unsupported(
-                    "/model",
-                    format!("a component that is not lifted reads {x}, whose value reads {why}; the value is taken once, before the nodes of the components that are not lifted run"),
-                ));
-            }
+        let start = crate::model::ic_reads(&cell.flat);
+        let waits = |name: &&String| {
+            let input = self.inputs.get(*name);
+            input.is_some_and(|i| {
+                Self::reads(i, &of_host)
+                    .iter()
+                    .any(|n| self.outputs.contains(n))
+            })
+        };
+        if let Some(name) = start.iter().find(waits) {
+            return Err(unsupported(
+                "/model",
+                format!("a start value of the cell reads {name}, whose value reads a variable of a lifted component"),
+            ));
         }
-        Ok(())
+        Ok(follows)
     }
 
     /// The document of the values the host reads: §6.8's map document of
     /// them, over the cell.
+    ///
+    /// Those that follow the host's state are evaluated in steps instead.
     pub fn outputs_document(&self, cell: &ModelInfo) -> Option<Value> {
-        (!self.outputs.is_empty())
-            .then(|| Self::values_document(cell, "lift.1.outputs", &self.outputs))
+        let settled = self.settled();
+        (!settled.is_empty()).then(|| Self::values_document(cell, "lift.1.outputs", &settled))
+    }
+
+    /// The values the host reads that change with the cells only.
+    fn settled(&self) -> Vec<String> {
+        let settled = |x: &&String| !self.host.following.contains(*x);
+        self.outputs.iter().filter(settled).cloned().collect()
     }
 
     /// §6.8's map document `name` of the values of `variables` of `model`.
@@ -510,27 +561,19 @@ impl Lift {
             .map(|(name, size)| json!({"index_set": name, "size": size}))
             .collect();
         let mut entry = json!({"axes": axes, "components": self.components});
-        if !self.inputs.is_empty() {
-            let parameters: Map<String, Value> = self
-                .inputs
-                .iter()
-                .enumerate()
-                .map(|(i, (name, input))| {
-                    (name.clone(), json!({"per_cell": input.per_cell, "value": crate::algebraic::frozen_state(i + 1)}))
-                })
-                .collect();
+        let (inputs, _) = self.inputs_by_source();
+        if !inputs.is_empty() {
+            let parameters = self.parameters_json(inputs.iter());
             entry["inputs"] = json!({
                 "document": if self.has_host() { host_path(INPUTS_DOCUMENT) } else { INPUTS_DOCUMENT.to_string() },
                 "evaluated": if self.has_host() { "piece" } else { "start" },
                 "parameters": parameters,
             });
         }
-        if !self.outputs.is_empty() && self.has_host() {
-            let variables = self.outputs.iter().enumerate();
-            let variables: Map<String, Value> = variables
-                .map(|(i, x)| (x.clone(), json!(crate::algebraic::frozen_state(i + 1))))
-                .collect();
-            entry["outputs"] = json!({"document": OUTPUTS_DOCUMENT, "variables": variables});
+        let settled = self.settled();
+        if !settled.is_empty() && self.has_host() {
+            entry["outputs"] =
+                json!({"document": OUTPUTS_DOCUMENT, "variables": places(settled.iter())});
         }
         if !self.shared.is_empty() {
             entry["shared_states"] = json!(self.shared);
@@ -542,16 +585,47 @@ impl Lift {
         json!([entry])
     }
 
+    /// The inputs `names` as an entry of the plan gives them: each with the
+    /// state of its document that holds it.
+    fn parameters_json<'n>(&self, names: impl Iterator<Item = &'n String>) -> Value {
+        let parameter = |(name, state): (&String, &Value)| {
+            let per_cell = self.inputs[name].per_cell;
+            (name.clone(), json!({"per_cell": per_cell, "value": state}))
+        };
+        let states = places(names);
+        states.iter().map(parameter).collect::<Map<_, _>>().into()
+    }
+
     /// The inputs document: §6.8's map document of the sources, over the
     /// host. `cell` gives each parameter's own shape. `None` with no input.
     pub fn inputs_document(&self, cell: &ModelInfo) -> Option<Value> {
-        if self.inputs.is_empty() {
-            return None;
-        }
+        let (inputs, _) = self.inputs_by_source();
+        (!inputs.is_empty()).then(|| self.sources_document(cell, "lift.1.inputs", inputs.iter()))
+    }
+
+    /// Of the inputs the cells hold, those whose sources read no value of the
+    /// cells, and the others: those have no value before the cells have a
+    /// state.
+    fn inputs_by_source(&self) -> (BTreeSet<String>, BTreeSet<String>) {
+        let of_host = crate::kept::observed_reads(&self.host);
+        let reads = |name: &String| Self::reads(&self.inputs[name], &of_host);
+        let held = |name: &&String| self.held.as_ref().is_none_or(|h| h.contains(*name));
+        let names = self.inputs.keys().filter(held).cloned();
+        names.partition(|name| reads(name).iter().all(|n| !self.outputs.contains(n)))
+    }
+
+    /// The document `document` of the values of the inputs `names`.
+    fn sources_document<'n>(
+        &self,
+        cell: &ModelInfo,
+        document: &str,
+        names: impl Iterator<Item = &'n String>,
+    ) -> Value {
         let reads = crate::kept::observed_reads(&self.host);
         let mut refs = BTreeSet::new();
         let mut extra = Vec::new();
-        for (i, (name, input)) in self.inputs.iter().enumerate() {
+        for (i, name) in names.enumerate() {
+            let input = &self.inputs[name];
             refs.extend(
                 Self::reads(input, &reads)
                     .into_iter()
@@ -573,11 +647,100 @@ impl Lift {
             };
             extra.push((crate::algebraic::frozen_state(i + 1), declaration, rhs));
         }
-        Some(crate::derived::frozen_residual_document(
-            &self.host,
-            "lift.1.inputs",
-            &extra,
-            &refs,
-        ))
+        crate::derived::frozen_residual_document(&self.host, document, &extra, &refs)
     }
+
+    /// The plan's entry `following` for the documents of the host, each with
+    /// its path in the host's plan and the values of the cells it reads
+    /// (`reads`), and the documents of its steps: those of the host by their
+    /// paths in its plan, and those of the cell.
+    pub(crate) fn following(
+        &self,
+        cell: &ModelInfo,
+        follows: &Follows,
+        reads: &BTreeMap<String, BTreeSet<String>>,
+    ) -> Option<Following> {
+        let mut reads = reads.clone();
+        let (_, late) = self.inputs_by_source();
+        if !late.is_empty() {
+            let of_host = crate::kept::observed_reads(&self.host);
+            let read = late.iter();
+            let read = read.flat_map(|n| Self::reads(&self.inputs[n], &of_host));
+            let read = read.filter(|n| self.outputs.contains(n)).collect();
+            reads.insert(LATE_INPUTS_DOCUMENT.into(), read);
+        }
+        let mut steps: Vec<Step> = Vec::new();
+        let mut documents = Map::new();
+        for (path, read) in &reads {
+            let mut of = Vec::new();
+            for step in follows.steps(read) {
+                let place = steps.iter().position(|s| *s == step);
+                of.push(place.unwrap_or_else(|| {
+                    steps.push(step);
+                    steps.len() - 1
+                }));
+            }
+            if !of.is_empty() {
+                documents.insert(host_path(path), json!(of));
+            }
+        }
+        if documents.is_empty() && late.is_empty() {
+            return None;
+        }
+        let mut found = Following {
+            entry: Value::Null,
+            host: Vec::new(),
+            cell: Vec::new(),
+        };
+        let mut entries = Vec::new();
+        for (k, step) in steps.iter().enumerate() {
+            let mut entry = Map::new();
+            if !step.inputs.is_empty() {
+                let name = format!("lift.1.step_{}.inputs", k + 1);
+                let path = format!("derived/{name}.esm");
+                let parameters = self.parameters_json(step.inputs.iter());
+                entry.insert(
+                    "inputs".into(),
+                    json!({"document": host_path(&path), "parameters": parameters}),
+                );
+                let doc = self.sources_document(cell, &name, step.inputs.iter());
+                found.host.push((path, doc));
+            }
+            let name = format!("lift.1.step_{}.outputs", k + 1);
+            let path = format!("derived/{name}.esm");
+            entry.insert(
+                "outputs".into(),
+                json!({"document": path, "variables": places(step.outputs.iter())}),
+            );
+            let outputs: Vec<String> = step.outputs.iter().cloned().collect();
+            let doc = Self::values_document(cell, &name, &outputs);
+            found.cell.push((path, doc));
+            entries.push(Value::Object(entry));
+        }
+        found.entry = json!({"steps": entries, "documents": documents});
+        if !late.is_empty() {
+            let parameters = self.parameters_json(late.iter());
+            found.entry["inputs"] = json!({
+                "document": host_path(LATE_INPUTS_DOCUMENT), "parameters": parameters
+            });
+            let doc = self.sources_document(cell, "lift.1.late_inputs", late.iter());
+            found.host.push((LATE_INPUTS_DOCUMENT.into(), doc));
+        }
+        Some(found)
+    }
+}
+
+/// The plan's entry `following` and the documents of its steps.
+pub(crate) struct Following {
+    pub entry: Value,
+    /// The host's documents, by their paths in its plan.
+    pub host: Vec<(String, Value)>,
+    pub cell: Vec<(String, Value)>,
+}
+
+/// Each of `names` with the state of its document that holds it.
+fn places<'n>(names: impl Iterator<Item = &'n String>) -> Map<String, Value> {
+    let state =
+        |(i, x): (usize, &String)| (x.clone(), json!(crate::algebraic::frozen_state(i + 1)));
+    names.enumerate().map(state).collect()
 }

@@ -2307,9 +2307,9 @@ pub fn frozen_state(k: usize) -> String {
 /// observed's state is declared with it (§5.4.1, §6.5), so an undeclared
 /// array observed is held cell by cell, not as one scalar.
 pub fn observed_shape(info: &ModelInfo, o: &str) -> Vec<String> {
-    info.flat
-        .observed_variables
-        .get(o)
+    let flat = &info.flat;
+    let of_cells = || flat.parameters.get(o).filter(|_| info.of_cells.contains(o));
+    (flat.observed_variables.get(o).or_else(of_cells))
         .and_then(|v| v.shape.clone())
         .or_else(|| info.undeclared_axes.get(o).cloned())
         .unwrap_or_default()

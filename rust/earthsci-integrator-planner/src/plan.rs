@@ -608,6 +608,9 @@ pub struct HostPlan {
     pub plan: Box<Planned>,
     /// The order in which the host and the cells run.
     pub pieces: Vec<crate::sides::Piece>,
+    /// The entry `following`: the values of the cells that follow the host's
+    /// state, and the steps that evaluate them.
+    pub following: Option<Value>,
 }
 
 /// §4 from step 8, once the run config and the model are read. Beside a
@@ -624,7 +627,8 @@ fn plan_read(
         return plan_side(rc, info, options, bands, Vec::new());
     };
     lift.check_names(&rc)?;
-    lift.check_outputs(&info)?;
+    let follows = lift.follows(&info)?;
+    std::sync::Arc::make_mut(&mut lift).host.following = follows.outputs.keys().cloned().collect();
     let owners = |model: &ModelInfo| -> BTreeSet<String> {
         let flat = &model.flat;
         let names = flat
@@ -639,7 +643,35 @@ fn plan_read(
     let host = owners(&lift.host).difference(&cell).cloned().collect();
     let components = BTreeMap::from([(Side::Host, host), (Side::Cell(0), cell)]);
     let axes: BTreeSet<String> = lift.axes.iter().map(|(a, _)| a.clone()).collect();
-    let mut split = crate::sides::split(&rc, &components, &[axes])?;
+    // Each side's model has the inline components of its own.
+    let own = |side: Side| {
+        let components = &components[&side];
+        move |c: &String| components.contains(c.split('.').next().unwrap_or(c))
+    };
+    info.inline.retain(own(Side::Cell(0)));
+    let lift_mut = std::sync::Arc::make_mut(&mut lift);
+    lift_mut.host.inline.retain(own(Side::Host));
+    let mut terms = crate::sides::Terms::new();
+    for (side, model) in [(Side::Host, &lift.host), (Side::Cell(0), &info)] {
+        let of = terms::terms(model)?.into_iter().map(|t| match t.owner {
+            Some(owner) => BTreeSet::from([owner]),
+            None => {
+                let names = terms::owner_names(model, &t.names);
+                let read = terms::read_components(&t.variable, &names, &model.inline);
+                read.into_iter().map(str::to_string).collect()
+            }
+        });
+        terms.insert(side, of.collect());
+    }
+    let mut split = crate::sides::split(&rc, &components, &terms, &[axes])?;
+    for (side, component, operator) in &split.given_up {
+        let model = if *side == Side::Host {
+            &lift.host
+        } else {
+            &info
+        };
+        check_given_up(&split.configs[side], model, component, operator)?;
+    }
     let mut config = |side| split.configs.remove(&side).expect("a config per side");
     let (cell_config, mut host_config) = (config(Side::Cell(0)), config(Side::Host));
     crate::sides::split_applied(
@@ -666,7 +698,7 @@ fn plan_read(
         bands,
         cuts(Side::Host),
     )?;
-    lift.check_set(&crate::kept::changeable_parameters(
+    lift.check_set(&crate::kept::set_parameters(
         &host.model,
         &host.run_config.value,
         &host.resolved_schedule,
@@ -698,17 +730,75 @@ fn plan_read(
             ));
         }
     }
-    let inputs = |d: &(String, &'static str, String, Vec<u8>)| d.0 == crate::lift::INPUTS_DOCUMENT;
-    if let Some(at) = planned.observed_docs.iter().position(inputs) {
+    let held = planned.held_inputs(&lift);
+    std::sync::Arc::make_mut(&mut lift).hold(held, &follows)?;
+    planned.model.lift = Some(lift.clone());
+    if let Some(doc) = lift.inputs_document(&planned.model) {
         // The host evaluates it, at its own state.
-        host.observed_docs.push(planned.observed_docs.remove(at));
+        host.observed_docs.push((
+            crate::lift::INPUTS_DOCUMENT.to_string(),
+            "lift_inputs",
+            String::new(),
+            derived::to_bytes(&doc),
+        ));
     }
+    host.check_following(&follows, &rc)?;
+    let reads = host.documents_reading(&lift.host.following);
+    let mut following = lift.following(&planned.model, &follows, &reads);
+    for (side, documents) in [
+        (
+            &mut host,
+            following.as_mut().map(|f| std::mem::take(&mut f.host)),
+        ),
+        (
+            &mut planned,
+            following.as_mut().map(|f| std::mem::take(&mut f.cell)),
+        ),
+    ] {
+        for (path, document) in documents.into_iter().flatten() {
+            let bytes = derived::to_bytes(&document);
+            side.observed_docs
+                .push((path, crate::lift::STEP_KIND, String::new(), bytes));
+        }
+    }
+    let following = following.map(|f| {
+        let mut entry = f.entry;
+        entry["evaluations"] = host.evaluations(reads.keys());
+        entry
+    });
     planned.output = crate::output::resolve(&rc, &planned.model, planned.interval)?;
     planned.host = Some(HostPlan {
         plan: Box::new(host),
         pieces: split.pieces,
+        following,
     });
     Ok(planned)
+}
+
+/// Refuses the operator `operator` of the other side that names `component`, a
+/// component of `model`, where that decides a value: an observed of it that no
+/// operator of its own side names is held within a node by nobody (§5.4.1), so
+/// it must not change within one.
+fn check_given_up(
+    config: &RunConfig,
+    model: &ModelInfo,
+    component: &str,
+    operator: &str,
+) -> Result<()> {
+    if crate::follows::owners(config, component).next().is_some() {
+        return Ok(());
+    }
+    let own = |x: &&String| x.split('.').next() == Some(component);
+    let own = model.flat.observed_variables.keys().filter(own).cloned();
+    let read = crate::lift::Lift::closure(own, &crate::kept::observed_reads(model));
+    match read.iter().find(|n| *n == "t" || model.is_state(n)) {
+        None => Ok(()),
+        Some(x) => Err(refuse(
+            codes::UNSUPPORTED_LIFT,
+            format!("/operators/{}/select/components", crate::error::token(operator)),
+            format!("the operator names {component}, a component on the other side of a recorded lift, and a variable of {component} reads {x}: whether a node holds that variable depends on the operators that name it, and only those of its own side are known there"),
+        )),
+    }
 }
 
 /// [`plan_read`] of one side of a model, or of a model without sides.
@@ -2118,7 +2208,9 @@ fn plan_named(
             &planned.resolved_schedule,
             &planned.maps,
         ))?;
-        if let Some(doc) = lift.inputs_document(&planned.model) {
+        // Beside a host the plan of both sides gives it ([`plan_read`]).
+        let doc = lift.inputs_document(&planned.model);
+        if let Some(doc) = doc.filter(|_| !lift.has_host()) {
             planned.observed_docs.push((
                 crate::lift::INPUTS_DOCUMENT.to_string(),
                 "lift_inputs",
@@ -2658,8 +2750,30 @@ impl Planned {
         }
     }
 
-    /// A leaf's resolved method (§5.5.3).
-    pub fn leaf_strategy(&self, n: &Node, facts: Option<&StructureFacts>) -> Result<LeafStrategy> {
+    /// The operators whose terms read, themselves or through observeds, a
+    /// value of the cells that follows the host's state (§7.8).
+    fn reads_following(&self) -> BTreeSet<&String> {
+        let following = &self.model.following;
+        if following.is_empty() {
+            return BTreeSet::new();
+        }
+        let of = crate::kept::observed_reads(&self.model);
+        let reads = |op: &&String| {
+            let terms = self.operators[*op].terms.iter();
+            let names = terms.flat_map(|i| self.terms[*i].names.iter().cloned());
+            !crate::lift::Lift::closure(names, &of).is_disjoint(following)
+        };
+        self.operators.keys().filter(reads).collect()
+    }
+
+    /// A leaf's resolved method (§5.5.3), where the operators `following` read
+    /// a value that only a whole field has.
+    fn leaf_strategy(
+        &self,
+        n: &Node,
+        facts: Option<&StructureFacts>,
+        following: &BTreeSet<&String>,
+    ) -> Result<LeafStrategy> {
         let mut value = n.value.clone();
         // A DAE's "auto" method is Rodas4 (spec/run-config.md §4.3).
         if crate::algebraic::is_solving(n, &self.operators)
@@ -2677,9 +2791,9 @@ impl Planned {
             .get("control")
             .and_then(|c| c.get("dt_scope"))
             .and_then(Value::as_str);
+        let whole = |o: &String| self.held.contains_key(o) || following.contains(o);
         let holds = matches!(&n.kind, Kind::Leaf { ops, .. } if
-            ops.iter().any(|o| self.held.contains_key(o))
-                || schedule::frozen_ops(n).iter().any(|(o, _)| self.held.contains_key(o))
+            ops.iter().any(whole) || schedule::frozen_ops(n).iter().any(|(o, _)| whole(o))
         );
         if holds && scope.is_none_or(|s| s == "auto") {
             resolved.dt_scope = "global".into();
@@ -2692,7 +2806,8 @@ impl Planned {
     /// classical-Rosenbrock check for those methods come before anything
     /// else writing the schedule can refuse.
     pub fn resolve_schedule(&self, facts: Option<&StructureFacts>) -> Result<Value> {
-        let strategy = |n: &Node| self.leaf_strategy(n, facts);
+        let following = self.reads_following();
+        let strategy = |n: &Node| self.leaf_strategy(n, facts, &following);
         let mut algs = BTreeMap::new();
         for n in self.schedule.leaves() {
             algs.insert(n.id().to_string(), strategy(n)?.alg);
@@ -3151,6 +3266,9 @@ impl Planned {
             let mut lifts = lift.to_json();
             if let Some(host) = &self.host {
                 lifts[0]["pieces"] = crate::sides::pieces_json(&host.pieces);
+                if let Some(following) = &host.following {
+                    lifts[0]["following"] = following.clone();
+                }
                 lifts[0]["host"] = host.plan.plan_json();
             }
             out.insert("lifts".into(), lifts);

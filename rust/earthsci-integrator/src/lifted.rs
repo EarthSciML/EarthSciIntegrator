@@ -15,7 +15,8 @@
 use crate::algebraic::FrozenEval;
 use crate::config::{increment_element, increment_range};
 use crate::forcing::{DataOptions, ForcingTimeline};
-use crate::planned::{InitialStates, LiftedFiles, LoadedPlan, LoadedSide};
+use crate::planned::{AtState, Fields, Following, InitialStates};
+use crate::planned::{LiftedFiles, LoadedPlan, LoadedSide};
 use crate::schedule::{check_fixed_parameters, RunSpec};
 use crate::tape::Checkpoint;
 use crate::{Error, Scalar};
@@ -25,7 +26,7 @@ use serde_json::{Map, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 /// One lift axis and its extent.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -67,6 +68,8 @@ struct Lift {
     #[serde(default)]
     started_states: Vec<String>,
     pieces: Option<Vec<PieceEntry>>,
+    /// What the two sides read of each other while the host runs.
+    following: Option<FollowingEntry>,
     /// The host's plan, which its own loader reads.
     host: Option<Value>,
 }
@@ -77,6 +80,35 @@ struct Lift {
 struct Outputs {
     document: String,
     variables: BTreeMap<String, String>,
+}
+
+/// The cell's values that follow the host's state.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FollowingEntry {
+    steps: Vec<StepEntry>,
+    /// The steps that each document of the host needs.
+    documents: BTreeMap<String, Vec<usize>>,
+    /// The cell's inputs whose sources read values of the cells.
+    inputs: Option<LateInputs>,
+    /// Where the schedule evaluates the documents: for the reader of a plan.
+    #[allow(dead_code)]
+    evaluations: Value,
+}
+
+/// The inputs a step gives the cells, and the values it takes of them.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StepEntry {
+    inputs: Option<LateInputs>,
+    outputs: Outputs,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LateInputs {
+    document: String,
+    parameters: BTreeMap<String, Input>,
 }
 
 /// An entry of `pieces`; a side is `"host"` or the place of its lift.
@@ -153,6 +185,88 @@ impl Feed {
     }
 }
 
+/// One step of the evaluation of values that follow the host's state.
+struct Step {
+    inputs: Option<Feed>,
+    outputs: Arc<dyn FrozenEval>,
+    document: String,
+    /// Each value's name, its place among the document's and its elements in
+    /// one cell.
+    values: Vec<(String, usize, usize)>,
+}
+
+/// The cells while the host runs: what evaluates the values that follow its
+/// state (spec/plan.md §7.8).
+struct CellsAtState<T: Scalar> {
+    steps: Vec<Step>,
+    /// The steps of each document of the host, by its name in the profile.
+    documents: HashMap<String, Vec<usize>>,
+    shared: Vec<Shared>,
+    /// Whether the cell's parameter vector holds arrays.
+    arrays: bool,
+    /// The cells, which the run puts here while the host runs.
+    cells: RwLock<Vec<Checkpoint<T>>>,
+}
+
+thread_local! {
+    /// The values of the steps so far, while the inputs of a later step are
+    /// evaluated on this thread.
+    static KNOWN: std::cell::RefCell<Option<Fields>> = const { std::cell::RefCell::new(None) };
+}
+
+impl<T: Scalar> AtState for CellsAtState<T> {
+    fn values(&self, label: &str, u: &[f64], p: &[f64], t: f64) -> Result<Fields, String> {
+        if let Some(known) = KNOWN.with(|k| k.borrow().clone()) {
+            return Ok(known);
+        }
+        let steps = self
+            .documents
+            .get(label)
+            .ok_or("the plan gives it no steps")?;
+        let cells = self.cells.read().expect("the cells");
+        if cells.is_empty() {
+            return Err("the cells are advancing".into());
+        }
+        let n = cells.len();
+        let mut fields = Fields::new();
+        let mut given: Vec<(&Feed, Vec<Vec<f64>>)> = Vec::new();
+        for step in steps.iter().map(|&k| &self.steps[k]) {
+            if let Some(feed) = &step.inputs {
+                KNOWN.with(|k| k.replace(Some(fields.clone())));
+                let values = feed.eval(u, p, t);
+                KNOWN.with(|k| k.replace(None));
+                given.push((feed, values.map_err(|e| e.to_string())?));
+            }
+            let mut out: Vec<Vec<f64>> = step.values.iter().map(|v| vec![0.0; v.2 * n]).collect();
+            for (c, cell) in cells.iter().enumerate() {
+                let mut own_u = numbers(&cell.u);
+                for state in &self.shared {
+                    let from = u[state.host..].iter().skip(c).step_by(n);
+                    for (x, y) in own_u[state.cell.clone()].iter_mut().zip(from) {
+                        *x = *y;
+                    }
+                }
+                let mut own_p = cell.p.clone();
+                for (feed, values) in &given {
+                    feed.scatter(values, c, n, &mut own_p);
+                }
+                let _scope =
+                    crate::planned::ParamScope::enter_with_binding_buffers(&own_p, self.arrays);
+                let own = (step.outputs.values(&own_u, &own_p, t))
+                    .map_err(|e| format!("{} at the cell {c}: {e}", step.document))?;
+                for ((_, k, _), field) in step.values.iter().zip(&mut out) {
+                    for (to, x) in field[c..].iter_mut().step_by(n).zip(&own[*k]) {
+                        *to = *x;
+                    }
+                }
+            }
+            let values = step.values.iter().zip(out);
+            fields.extend(values.map(|((name, ..), field)| (name.clone(), field.into())));
+        }
+        Ok(fields)
+    }
+}
+
 /// What runs in one go between two changes of side (spec/plan.md §7.8).
 enum Piece {
     Cells(Range<usize>),
@@ -167,12 +281,16 @@ pub struct HostPlan<T: Scalar> {
     plan: LoadedPlan<T>,
     inputs: Option<Feed>,
     outputs: Option<Feed>,
+    /// The inputs whose sources read values of the cells.
+    late: Option<Feed>,
+    cells: Option<Arc<CellsAtState<T>>>,
     shared: Vec<Shared>,
     pieces: Vec<Piece>,
 }
 
 /// A state both sides have: where the host's vector and one cell's hold it.
 /// The side that runs takes it from the other (spec/plan.md §7.8).
+#[derive(Clone)]
 struct Shared {
     host: usize,
     cell: Range<usize>,
@@ -271,7 +389,7 @@ impl Values {
 fn load<T: Scalar>(
     files: LiftedFiles<'_>,
     data: &DataOptions,
-    names: &[String],
+    array_names: &[String],
 ) -> Result<LiftedPlan<T>, Error> {
     let cfg = |m: String| Error::Config(m);
     let plan = files.plan()?;
@@ -296,13 +414,28 @@ fn load<T: Scalar>(
         if !host.is_object() {
             return Err(cfg("plan.json: lifts: host is not a plan".into()));
         }
-    } else if lift.pieces.is_some() || lift.outputs.is_some() || !lift.shared_states.is_empty() {
+    } else if lift.pieces.is_some()
+        || lift.outputs.is_some()
+        || lift.following.is_some()
+        || !lift.shared_states.is_empty()
+    {
         return Err(cfg(
-            "plan.json: lifts has pieces, outputs or shared states, and no host".into(),
+            "plan.json: lifts has pieces, outputs, following or shared states, and no host".into(),
         ));
     }
+    let names = lift.following.iter().flat_map(|f| &f.steps);
+    let names = names.flat_map(|s| s.outputs.variables.keys().cloned());
+    let steps = lift.following.iter().flat_map(|f| &f.steps);
+    let sources = steps.filter_map(|s| Some(&s.inputs.as_ref()?.document));
+    let documents_read = lift.following.iter().flat_map(|f| f.documents.keys());
+    let documents_read = documents_read
+        .chain(sources)
+        .map(|path| Ok(crate::planned::profile_name(&within_host(path)?)))
+        .collect::<Result<_, Error>>()?;
+    let following = Following::new(names.collect(), documents_read);
+    let late = late_shapes(files, &lift)?;
     let host = match &lift.host {
-        Some(_) => Some(load_host::<T>(files, &lift, data)?),
+        Some(_) => Some(load_host::<T>(files, &lift, data, &following)?),
         None => None,
     };
     let inputs = match (&lift.inputs, &host) {
@@ -325,9 +458,11 @@ fn load<T: Scalar>(
     };
     let arrays: Vec<String> = inputs
         .iter()
-        .filter(|(_, v)| !v.shape.is_empty())
+        .map(|(name, v)| (name, &v.shape))
+        .chain(&late)
+        .filter(|(_, shape)| !shape.is_empty())
         .map(|(name, _)| name)
-        .chain(names)
+        .chain(array_names)
         .cloned()
         .collect();
     let crossings = documents(&lift, false)?;
@@ -342,7 +477,17 @@ fn load<T: Scalar>(
     let ic = initial_values(cell, &inputs, cells);
     let mut u0 = initial_states(cell, &ic)?;
     let host = match host {
-        Some((host, extents)) => Some(join(&lift, host, &extents, &side, &inputs, cells)?),
+        Some((host, extents)) => {
+            let shapes = inputs
+                .iter()
+                .map(|(name, v)| (name.clone(), v.shape.clone()));
+            let shapes = shapes.chain(late).collect();
+            let host = join(&lift, host, &extents, &side, &shapes, cells)?;
+            if let Some(cells) = &host.cells {
+                following.set_source(cells.clone(), &host.plan.problem.extents);
+            }
+            Some(host)
+        }
         None => None,
     };
     if let Some(host) = &host {
@@ -426,8 +571,13 @@ fn documents(lift: &Lift, host: bool) -> Result<Vec<String>, Error> {
         for d in lift.inputs.iter().map(|i| &i.document) {
             out.push(within_host(d)?);
         }
+        for inputs in late_inputs(lift) {
+            out.push(within_host(&inputs.document)?);
+        }
     } else {
-        out.extend(lift.outputs.iter().map(|o| o.document.clone()));
+        let steps = lift.following.iter().flat_map(|f| &f.steps);
+        let outputs = lift.outputs.iter().chain(steps.map(|s| &s.outputs));
+        out.extend(outputs.map(|o| o.document.clone()));
     }
     for piece in lift.pieces.iter().flatten() {
         if let PieceEntry::Map(m) = piece {
@@ -443,6 +593,43 @@ fn documents(lift: &Lift, host: bool) -> Result<Vec<String>, Error> {
     Ok(out)
 }
 
+/// The inputs of the entry `following`: of its steps and of its own.
+fn late_inputs(lift: &Lift) -> impl Iterator<Item = &LateInputs> {
+    let following = lift.following.iter();
+    following.flat_map(|f| {
+        f.steps
+            .iter()
+            .filter_map(|s| s.inputs.as_ref())
+            .chain(&f.inputs)
+    })
+}
+
+/// The own shape of each of those inputs.
+fn late_shapes(files: LiftedFiles<'_>, lift: &Lift) -> Result<BTreeMap<String, Vec<usize>>, Error> {
+    let mut shapes = BTreeMap::new();
+    for inputs in late_inputs(lift) {
+        let extents = files.frozen_extents(&inputs.document)?;
+        for (name, input) in &inputs.parameters {
+            let shape = extents.get(&input.value).ok_or_else(|| {
+                Error::Config(format!(
+                    "{}: it has no state {}",
+                    inputs.document, input.value
+                ))
+            })?;
+            let lead = if input.per_cell { lift.axes.len() } else { 0 };
+            let sizes = lift.axes.iter().take(lead).map(|a| a.size);
+            if shape.len() < lead || !sizes.eq(shape[..lead].iter().copied()) {
+                return Err(Error::Config(format!(
+                    "{}: {} has the extents {shape:?}, which do not start with the lift axes'",
+                    inputs.document, input.value
+                )));
+            }
+            shapes.insert(name.clone(), shape[lead..].to_vec());
+        }
+    }
+    Ok(shapes)
+}
+
 /// The document `path` (its file in the plan directory) of the host's.
 fn crossing<T: Scalar>(host: &LoadedSide<T>, path: &str) -> Result<Arc<dyn FrozenEval>, Error> {
     Ok(Arc::clone(&host.crossings[&within_host(path)?]))
@@ -455,6 +642,7 @@ fn load_host<T: Scalar>(
     files: LiftedFiles<'_>,
     lift: &Lift,
     data: &DataOptions,
+    following: &Arc<Following>,
 ) -> Result<(LoadedSide<T>, BTreeMap<String, Vec<usize>>), Error> {
     if let Some(evaluated) = lift
         .inputs
@@ -467,7 +655,8 @@ fn load_host<T: Scalar>(
         )));
     }
     let mut extents = BTreeMap::new();
-    if let Some(outputs) = &lift.outputs {
+    let steps = lift.following.iter().flat_map(|f| &f.steps);
+    for outputs in lift.outputs.iter().chain(steps.map(|s| &s.outputs)) {
         let own = files.frozen_extents(&outputs.document)?;
         for (name, state) in &outputs.variables {
             let own = own.get(state).ok_or_else(|| {
@@ -478,32 +667,62 @@ fn load_host<T: Scalar>(
         }
     }
     let arrays: Vec<String> = extents.keys().cloned().collect();
-    let host = files.host(data, &arrays, &documents(lift, true)?)?;
+    let host = files.host(data, &arrays, &documents(lift, true)?, following)?;
     Ok((host, extents))
 }
 
 /// Puts the sides together: where each value that crosses goes.
 fn join<T: Scalar>(
     lift: &Lift,
-    host: LoadedSide<T>,
+    mut host: LoadedSide<T>,
     extents: &BTreeMap<String, Vec<usize>>,
     cell: &LoadedSide<T>,
-    supplied: &BTreeMap<String, Values>,
+    shapes: &BTreeMap<String, Vec<usize>>,
     cells: usize,
 ) -> Result<HostPlan<T>, Error> {
     let cfg = |m: String| Error::Config(format!("plan.json: lifts: {m}"));
+    // Whatever reads a value that follows the host's state, but takes it from
+    // no step, reads no number.
+    for step in lift.following.iter().flat_map(|f| &f.steps) {
+        for name in step.outputs.variables.keys() {
+            if let Some(at) = slots(&host.plan, name, &extents[name])? {
+                host.plan.problem.p[at].fill(f64::NAN);
+            }
+        }
+    }
     let value = |state: &String| place(state).ok_or_else(|| cfg(format!("no value {state}")));
-    let mut inputs = None;
-    if let Some(entry) = &lift.inputs {
+    let feed = |document: &String, parameters: &BTreeMap<String, Input>| -> Result<Feed, Error> {
         let mut values = Vec::new();
-        for (name, input) in &entry.parameters {
-            if let Some(at) = slots(&cell.plan, name, &supplied[name].shape)? {
+        for (name, input) in parameters {
+            if let Some(at) = slots(&cell.plan, name, &shapes[name])? {
                 values.push((value(&input.value)?, at, input.per_cell));
             }
         }
-        inputs = Some(Feed {
-            eval: crossing(&host, &entry.document)?,
-            document: entry.document.clone(),
+        Ok(Feed {
+            eval: crossing(&host, document)?,
+            document: document.clone(),
+            values,
+        })
+    };
+    let inputs = lift.inputs.as_ref();
+    let inputs = inputs
+        .map(|i| feed(&i.document, &i.parameters))
+        .transpose()?;
+    let of_step = |i: &LateInputs| feed(&i.document, &i.parameters);
+    let late = lift.following.as_ref().and_then(|f| f.inputs.as_ref());
+    let late = late.map(of_step).transpose()?;
+    let mut steps = Vec::new();
+    for step in lift.following.iter().flat_map(|f| &f.steps) {
+        let outputs = &step.outputs;
+        let mut values = Vec::new();
+        for (name, state) in &outputs.variables {
+            let own = extents[name][lift.axes.len()..].iter().product();
+            values.push((name.clone(), value(state)?, own));
+        }
+        steps.push(Step {
+            inputs: step.inputs.as_ref().map(of_step).transpose()?,
+            outputs: Arc::clone(&cell.crossings[&outputs.document]),
+            document: outputs.document.clone(),
             values,
         });
     }
@@ -590,10 +809,37 @@ fn join<T: Scalar>(
             started,
         });
     }
+    let cells = match &lift.following {
+        None => None,
+        Some(following) => {
+            let mut documents = HashMap::new();
+            for (path, of) in &following.documents {
+                if let Some(k) = of.iter().find(|k| **k >= steps.len()) {
+                    return Err(cfg(format!(
+                        "{path} has the step {k}, which the plan does not have"
+                    )));
+                }
+                documents.insert(
+                    crate::planned::profile_name(&within_host(path)?),
+                    of.clone(),
+                );
+            }
+            let names = &cell.plan.problem.param_names;
+            Some(Arc::new(CellsAtState {
+                steps,
+                documents,
+                shared: shared.clone(),
+                arrays: crate::schedule::has_array_parameters(names),
+                cells: RwLock::new(Vec::new()),
+            }))
+        }
+    };
     Ok(HostPlan {
         plan: host.plan,
         inputs,
         outputs,
+        late,
+        cells,
         shared,
         pieces,
     })
@@ -794,6 +1040,8 @@ struct Host<T: Scalar> {
     timeline: Arc<ForcingTimeline>,
     inputs: Option<Feed>,
     outputs: Option<Feed>,
+    late: Option<Feed>,
+    cells: Option<Arc<CellsAtState<T>>>,
     shared: Vec<Shared>,
     pieces: Vec<Piece>,
 }
@@ -981,6 +1229,8 @@ impl<T: Scalar> Host<T> {
             timeline: plan.timeline,
             inputs: host.inputs,
             outputs: host.outputs,
+            late: host.late,
+            cells: host.cells,
             shared: host.shared,
             pieces: host.pieces,
         })
@@ -1146,7 +1396,10 @@ impl<T: Scalar> LiftedSpec<T> {
     /// Refuses the parameter `name` of the cell when the host supplies it: a
     /// run would replace any other value.
     fn check_free(&self, place: &Range<usize>, name: &str) -> Result<(), Error> {
-        let supplied = self.host.iter().filter_map(|h| h.inputs.as_ref());
+        let supplied = self
+            .host
+            .iter()
+            .flat_map(|h| h.inputs.iter().chain(&h.late));
         let mut supplied = supplied.flat_map(|f| &f.values);
         match supplied.any(|(_, at, _)| at.start < place.end && place.start < at.end) {
             true => Err(Error::Config(format!(
@@ -1569,14 +1822,16 @@ impl<T: Scalar> LiftedSpec<T> {
                 let children = match (piece, &mut field) {
                     (Piece::Cells(children), None) => children,
                     (Piece::Cells(children), Some(field)) => {
-                        field.give_inputs(&mut now, ta)?;
+                        field.give_inputs(self, &mut now, ta)?;
                         field.cells_changed = true;
                         children
                     }
                     (Piece::Host(children), Some(field)) => {
                         field.take_outputs(self, &now, ta)?;
                         field.host_changed = true;
-                        let step = field.advance(k, (ta, tb), children.clone())?;
+                        let step = field.beside(&mut now, |field| {
+                            field.advance(k, (ta, tb), children.clone())
+                        })?;
                         self.count(&step, &mut out);
                         if let Some(p) = step.p {
                             field.now[0].p = p;
@@ -1586,7 +1841,7 @@ impl<T: Scalar> LiftedSpec<T> {
                     }
                     (Piece::ToCells(feed), Some(field)) => {
                         field.take_outputs(self, &now, ta)?;
-                        let values = field.values(feed, ta)?;
+                        let values = field.beside(&mut now, |field| field.values(feed, ta))?;
                         for (c, cell) in now.iter_mut().enumerate() {
                             feed.scatter(&values, c, cells, &mut cell.u);
                         }
@@ -1595,7 +1850,7 @@ impl<T: Scalar> LiftedSpec<T> {
                         continue;
                     }
                     (Piece::ToHost(feed), Some(field)) => {
-                        field.give_inputs(&mut now, ta)?;
+                        field.give_inputs(self, &mut now, ta)?;
                         let to = &mut field.now[0].u;
                         self.gather(feed, &now, ta, to)?;
                         field.host_changed = true;
@@ -1802,7 +2057,13 @@ impl<'a, T: Scalar> HostState<'a, T> {
     }
 
     /// Gives every cell the values it reads of the host.
-    fn give_inputs(&mut self, cells: &mut [Checkpoint<T>], t: f64) -> Result<(), Error> {
+    fn give_inputs(
+        &mut self,
+        run: &LiftedSpec<T>,
+        cells: &mut Vec<Checkpoint<T>>,
+        t: f64,
+    ) -> Result<(), Error> {
+        let host = self.host;
         if let Some(feed) = self.host.inputs.as_ref().filter(|_| self.host_changed) {
             let values = self.values(feed, t)?;
             let n = cells.len();
@@ -1810,8 +2071,33 @@ impl<'a, T: Scalar> HostState<'a, T> {
                 feed.scatter(&values, c, n, &mut cell.p);
             }
         }
+        // These read values that the cells give.
+        if let Some(feed) = host.late.as_ref().filter(|_| self.host_changed) {
+            self.take_outputs(run, cells, t)?;
+            let values = self.beside(cells, |field| field.values(feed, t))?;
+            let n = cells.len();
+            for (c, cell) in cells.iter_mut().enumerate() {
+                feed.scatter(&values, c, n, &mut cell.p);
+            }
+        }
         self.host_changed = false;
         Ok(())
+    }
+
+    /// `f` with the cells where the values that follow the host's state are
+    /// evaluated from them.
+    fn beside<R>(
+        &mut self,
+        cells: &mut Vec<Checkpoint<T>>,
+        f: impl FnOnce(&mut Self) -> Result<R, Error>,
+    ) -> Result<R, Error> {
+        let Some(place) = self.host.cells.clone() else {
+            return f(self);
+        };
+        std::mem::swap(cells, &mut *place.cells.write().expect("the cells"));
+        let result = f(self);
+        std::mem::swap(cells, &mut *place.cells.write().expect("the cells"));
+        result
     }
 
     /// Takes the values the host reads of the cells.

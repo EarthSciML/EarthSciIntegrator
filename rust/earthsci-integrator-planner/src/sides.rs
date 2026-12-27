@@ -54,10 +54,17 @@ pub struct Crossing {
 pub struct Split {
     pub configs: BTreeMap<Side, RunConfig>,
     pub pieces: Vec<Piece>,
+    /// The components that an operator of the other side names, each with its
+    /// side and that operator: its own side's run config does not say so.
+    pub given_up: Vec<(Side, String, String)>,
 }
 
 /// The components of each side.
 pub type Components = BTreeMap<Side, BTreeSet<String>>;
+
+/// For each term of each side, the components that a selector covers to take it:
+/// its owner, or without one every component it reads (§5.1.2).
+pub type Terms = BTreeMap<Side, Vec<BTreeSet<String>>>;
 
 fn unsupported(at: impl Into<String>, message: impl Into<String>) -> crate::error::PlanError {
     refuse(codes::UNSUPPORTED_LIFT, at, message.into())
@@ -84,6 +91,18 @@ fn strings<'a>(v: &'a Value, out: &mut Vec<&'a str>) {
     }
 }
 
+/// The components of the operator `entry`'s selector that belong to another
+/// side than `side`, the operator's.
+fn given_up(entry: &Value, side: Side, components: &Components) -> Vec<(Side, String)> {
+    let mut listed = Vec::new();
+    strings(&entry["select"]["components"], &mut listed);
+    let of = |name: &str| match sides_of(name, components).into_iter().collect::<Vec<_>>()[..] {
+        [other] if other != side => Some((other, name.to_string())),
+        _ => None,
+    };
+    listed.into_iter().filter_map(of).collect()
+}
+
 /// The one side `found` holds; a refusal at `at` when it is not one.
 fn one(found: &BTreeSet<Side>, at: &str, what: &str) -> Result<Side> {
     match found.iter().collect::<Vec<_>>()[..] {
@@ -100,10 +119,23 @@ fn one(found: &BTreeSet<Side>, at: &str, what: &str) -> Result<Side> {
 }
 
 /// The side of the operator `entry`: that of the components and variables it
-/// names.
-fn operator_side(entry: &Value, at: &str, components: &Components) -> Result<Side> {
+/// names. Of the components, those with a term decide where there is one: an
+/// operator advances terms, and a component it names beside them only says whose
+/// observeds it does not hold (§5.4.1).
+fn operator_side(entry: &Value, at: &str, components: &Components, terms: &Terms) -> Result<Side> {
     let mut names = Vec::new();
-    for key in ["components", "variables", "terms"] {
+    strings(&entry["select"]["components"], &mut names);
+    let selected = |of: &BTreeSet<String>| {
+        let covered = |c: &String| names.iter().any(|n| crate::operators::covers(n, c));
+        !of.is_empty() && of.iter().all(covered)
+    };
+    let sides = terms.iter().filter(|(_, of)| of.iter().any(selected));
+    let mut found: BTreeSet<Side> = sides.map(|(side, _)| *side).collect();
+    if found.is_empty() {
+        found.extend(names.iter().flat_map(|n| sides_of(n, components)));
+    }
+    names.clear();
+    for key in ["variables", "terms"] {
         strings(&entry["select"][key], &mut names);
     }
     for key in ["map", "mapped", "seeded"] {
@@ -112,7 +144,7 @@ fn operator_side(entry: &Value, at: &str, components: &Components) -> Result<Sid
     if let Some(bound) = entry["bind_dt"].as_object() {
         names.extend(bound.keys().map(String::as_str));
     }
-    let found = names.iter().flat_map(|n| sides_of(n, components)).collect();
+    found.extend(names.iter().flat_map(|n| sides_of(n, components)));
     one(&found, at, "the operator")
 }
 
@@ -122,9 +154,59 @@ enum Owner {
     Across(Crossing),
 }
 
-fn owner(name: &str, entry: &Value, at: &str, components: &Components) -> Result<Owner> {
+/// Whether a node of the schedule `v` other than a child of the root sequence
+/// names `map`.
+fn nested(schedule: &Value, map: &str) -> bool {
+    let children = schedule["sequence"].as_array();
+    children.into_iter().flatten().any(|child| {
+        let mut names = Vec::new();
+        strings(child, &mut names);
+        names.contains(&map) && child["map"].as_str() != Some(map)
+    })
+}
+
+/// The sources that maps of the host take of the lifted components `lifted`,
+/// each with where the run config names it: those of a map that has other
+/// sources too, or that runs within a node of the host. A map whose sources
+/// are all lifted and which runs between two pieces is a piece of its own.
+pub(crate) fn sources_of_host_maps(
+    rc: &RunConfig,
+    lifted: &BTreeSet<String>,
+) -> BTreeMap<String, String> {
+    let is_lifted = |name: &str| lifted.contains(name.split('.').next().unwrap_or(name));
+    let schedule = rc.at("/schedule").unwrap_or(&Value::Null);
+    let operators = rc.at("/operators").and_then(Value::as_object);
+    let mut out = BTreeMap::new();
+    for (name, entry) in operators.into_iter().flatten() {
+        let Some(map) = entry["map"].as_object() else {
+            continue;
+        };
+        if map.keys().any(|target| is_lifted(target)) {
+            continue;
+        }
+        let sources = map.iter().filter_map(|(t, s)| Some((t, s.as_str()?)));
+        let (of_cells, own): (Vec<_>, Vec<_>) = sources.partition(|(_, s)| is_lifted(s));
+        if own.is_empty() && !nested(schedule, name) {
+            continue;
+        }
+        for (target, source) in of_cells {
+            let at = format!("/operators/{}/map/{}", token(name), token(target));
+            out.insert(source.to_string(), at);
+        }
+    }
+    out
+}
+
+fn owner(
+    name: &str,
+    entry: &Value,
+    at: &str,
+    components: &Components,
+    terms: &Terms,
+    schedule: &Value,
+) -> Result<Owner> {
     let Some(map) = entry["map"].as_object() else {
-        return operator_side(entry, at, components).map(Owner::One);
+        return operator_side(entry, at, components, terms).map(Owner::One);
     };
     let sides = |names: Vec<&str>| -> BTreeSet<Side> {
         names.iter().flat_map(|n| sides_of(n, components)).collect()
@@ -132,13 +214,16 @@ fn owner(name: &str, entry: &Value, at: &str, components: &Components) -> Result
     let to = sides(map.keys().map(String::as_str).collect());
     let from = sides(map.values().filter_map(Value::as_str).collect());
     let only = |found: &BTreeSet<Side>| found.first().copied().filter(|_| found.len() == 1);
+    // The host reads lifted values wherever it reads its own.
+    let within_host = only(&to) == Some(Side::Host) && (from.len() > 1 || nested(schedule, name));
     let (to, from) = match (only(&to), only(&from)) {
+        _ if within_host => return Ok(Owner::One(Side::Host)),
         (Some(to), Some(from)) if to != from => (to, from),
-        (Some(_), Some(_)) => return operator_side(entry, at, components).map(Owner::One),
+        (Some(_), Some(_)) => return operator_side(entry, at, components, terms).map(Owner::One),
         _ => {
             return Err(unsupported(
                 at,
-                "the map has targets, or sources, on both sides of a recorded lift, or on none; a map either stays on one side or goes from one to the other",
+                "the map has targets on both sides of a recorded lift, or on none, or sets states of the cells from sources on both sides",
             ))
         }
     };
@@ -157,10 +242,12 @@ fn owner(name: &str, entry: &Value, at: &str, components: &Components) -> Result
     }))
 }
 
-/// Splits `rc` between the sides that `components` gives.
+/// Splits `rc` between the sides that `components` gives, with the `terms` of
+/// each.
 pub fn split(
     rc: &RunConfig,
     components: &Components,
+    terms: &Terms,
     lift_axes: &[BTreeSet<String>],
 ) -> Result<Split> {
     let children = rc.at("/schedule/sequence").and_then(Value::as_array);
@@ -183,6 +270,8 @@ pub fn split(
             entry,
             &format!("/operators/{}", token(name)),
             components,
+            terms,
+            rc.at("/schedule").unwrap_or(&Value::Null),
         )? {
             Owner::One(side) => {
                 side_of.insert(name, side);
@@ -284,7 +373,18 @@ pub fn split(
             },
         );
     }
-    Ok(Split { configs, pieces })
+    let given_up = side_of
+        .iter()
+        .flat_map(|(name, side)| {
+            let of = given_up(&operators[*name], *side, components).into_iter();
+            of.map(|(other, c)| (other, c, name.to_string()))
+        })
+        .collect();
+    Ok(Split {
+        configs,
+        pieces,
+        given_up,
+    })
 }
 
 /// Rewrites the host's run config for the operator models its model holds once

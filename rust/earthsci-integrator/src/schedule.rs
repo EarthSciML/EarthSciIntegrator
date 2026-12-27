@@ -4148,7 +4148,7 @@ impl std::ops::Deref for ExecParams<'_> {
     }
 }
 
-fn has_array_parameters(names: &[String]) -> bool {
+pub(crate) fn has_array_parameters(names: &[String]) -> bool {
     // Planned array elements follow the scalar parameters in p.
     names.last().is_some_and(|n| n.ends_with(']'))
 }

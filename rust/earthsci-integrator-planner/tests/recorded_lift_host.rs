@@ -180,7 +180,7 @@ type Refusal = (
 
 #[test]
 fn what_crosses_the_lift_otherwise_is_refused() {
-    let cases: [Refusal; 9] = [
+    let cases: [Refusal; 8] = [
         (
             "root",
             |_, rc| {
@@ -231,14 +231,6 @@ fn what_crosses_the_lift_otherwise_is_refused() {
             },
             "/operators/in/bind_dt",
             "binds no step size",
-        ),
-        (
-            "moving-output",
-            |doc, _| {
-                doc["coupling"][2]["from"] = json!("Column.warm");
-            },
-            "/model",
-            "follows the state Wind.T",
         ),
         (
             "start-reads-cell",
@@ -402,26 +394,9 @@ fn an_operator_model_on_the_placeholder_is_planned_once() {
 fn what_would_read_a_shared_state_as_it_moves_is_refused() {
     let cases: [Refusal; 6] = [
         (
-            "shared-output",
-            |doc, _| {
-                doc["models"]["Seen"] = json!({
-                    "variables": {
-                        "r": {"type": "parameter", "shape": GRID, "default": 0.0},
-                        "z": {"type": "unknown", "shape": GRID, "default": 1.0}
-                    },
-                    "equations": [eq(d("z"), json!("r"))]
-                });
-                doc["coupling"].as_array_mut().unwrap().push(
-                    json!({"type": "variable_map", "from": "Column.twice", "to": "Seen.r", "transform": "param_to_var"}),
-                );
-            },
-            "/model",
-            "Column.a, a state that a component which is not lifted adds terms to",
-        ),
-        (
             "shared-input",
             |doc, _| {
-                doc["coupling"][1]["from"] = json!("Wind.from_a");
+                doc["coupling"][0]["from"] = json!("Wind.from_a");
                 let wind = &mut doc["models"]["Wind"];
                 wind["variables"]["from_a"] = json!({"type": "unknown", "shape": GRID});
                 wind["equations"]
@@ -430,7 +405,7 @@ fn what_would_read_a_shared_state_as_it_moves_is_refused() {
                     .push(eq(json!("from_a"), times(json!(2.0), json!("a_back"))));
             },
             "/model",
-            "a variable of a lifted component",
+            "follows Column.a, a state that the cells advance",
         ),
         (
             "both-parts",
@@ -439,6 +414,25 @@ fn what_would_read_a_shared_state_as_it_moves_is_refused() {
             },
             "/operators/chem",
             "names both",
+        ),
+        (
+            "owner-on-the-other-side",
+            |doc, rc| {
+                doc["models"]["Extra"] = json!({
+                    "variables": {
+                        "T": {"type": "parameter", "shape": GRID, "default": 0.0},
+                        "x": {"type": "unknown", "shape": GRID}
+                    },
+                    "equations": [eq(json!("x"), times(json!(2.0), json!("T")))]
+                });
+                doc["coupling"].as_array_mut().unwrap().push(json!({
+                    "type": "variable_map", "from": "Wind.T", "to": "Extra.T",
+                    "transform": "param_to_var"
+                }));
+                rc["operators"]["chem"]["select"]["components"] = json!(["Column", "Extra"]);
+            },
+            "/operators/chem/select/components",
+            "names Extra, a component on the other side",
         ),
         (
             "one-of-the-states",

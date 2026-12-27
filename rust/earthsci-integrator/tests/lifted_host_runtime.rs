@@ -550,19 +550,15 @@ fn a_host_fed_by_data_has_the_bits_of_the_written_form() {
     wind["variables"]["seen"] = json!({"type": "unknown", "shape": ["x", "y", "lev"]});
     doc["coupling"][0]["from"] = json!("Wind.seen");
     let start = 82799.5;
-    let run = |recorded: bool| -> (States, Vec<f64>) {
+    let run = |case: &str, column: &Value, doc: &Value, recorded: bool| -> (States, Vec<f64>) {
         let mut rc = run_config(By::Coupling, recorded);
         rc["time"] = json!({"start": start, "duration": 1});
         rc["step"]["hit"] = json!(["forcing_refresh"]);
         let dir =
-            Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("lifted-host/data-{recorded}"));
+            Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("lifted-host/{case}-{recorded}"));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        for (name, v) in [
-            ("column.esm", &column()),
-            ("host.esm", &doc),
-            ("run.json", &rc),
-        ] {
+        for (name, v) in [("column.esm", column), ("host.esm", doc), ("run.json", &rc)] {
             std::fs::write(dir.join(name), v.to_string()).unwrap();
         }
         plan(&dir.join("run.json"), &Options::default(), &AstDiffBands)
@@ -599,12 +595,12 @@ fn a_host_fed_by_data_has_the_bits_of_the_written_form() {
             )
         }
     };
-    let (want, refreshes) = run(false);
+    let (want, refreshes) = run("data", &column(), &doc, false);
     assert!(refreshes.contains(&82800.0), "{refreshes:?}");
-    assert_eq!(run(true).0, want);
+    assert_eq!(run("data", &column(), &doc, true).0, want);
 
-    // What the column makes of such an input the host does not read: its value
-    // for the host would be that of the record before.
+    // What the column makes of such an input follows the data where the host
+    // reads it.
     let fed = op("index", json!(["F", 1, "i"]));
     let equations = doc["models"]["Wind"]["equations"].as_array_mut().unwrap();
     *equations.last_mut().unwrap() =
@@ -615,14 +611,8 @@ fn a_host_fed_by_data_has_the_bits_of_the_written_form() {
     inner["variables"]["hot"] = json!({"type": "unknown", "shape": ["lev"]});
     let hot = json!({"lhs": "hot", "rhs": op("*", json!([2.0, "T"]))});
     inner["equations"].as_array_mut().unwrap().push(hot);
-    let mut rc = run_config(By::Coupling, true);
-    rc["time"] = json!({"start": start, "duration": 1});
-    rc["step"]["hit"] = json!(["forcing_refresh"]);
-    let refused = planned_of("data-back", &column, &doc, &rc).unwrap_err();
-    assert!(
-        refused.contains("unsupported_lift") && refused.contains("Wind.F, which data feed"),
-        "{refused}"
-    );
+    let (want, _) = run("data-back", &column, &doc, false);
+    assert_eq!(run("data-back", &column, &doc, true).0, want);
 }
 
 /// A host whose `ic` equation reads a parameter fed by data that nothing else
@@ -892,6 +882,332 @@ fn one_operator_moves_the_states_of_two_components() {
         rc["operators"]["chem"]["select"]["components"] = json!(["Column", "Second"]);
         rc
     });
+}
+
+/// [`column`] beside `Phys`, a column without states: `K` of its input `T`, and
+/// `G` of `K` and its input `w`, each level reading the one below.
+fn physics_column() -> Value {
+    let mut doc = column();
+    let at = |x: &str, k: Value| op("index", json!([x, k]));
+    let below = || op("max", json!([op("-", json!(["k", 1])), 1]));
+    let input = json!({"type": "parameter", "shape": ["lev"], "default": 1.0});
+    let observed = json!({"type": "unknown", "shape": ["lev"]});
+    let k = json!([
+        op("*", json!([at("T", json!("k")), at("T", below())])),
+        op("exp", json!([op("-", json!([at("T", json!("k"))]))]))
+    ]);
+    let g = json!([
+        at("K", json!("k")),
+        op("*", json!([at("w", json!("k")), at("K", below())]))
+    ]);
+    doc["models"]["Phys"] = json!({
+        "variables": {"T": input, "w": input, "K": observed, "G": observed},
+        "equations": [
+            {"lhs": "K", "rhs": over(&["lev"], &["T"], op("+", k))},
+            {"lhs": "G", "rhs": over(&["lev"], &["K", "w"], op("+", g))}
+        ]
+    });
+    doc
+}
+
+/// [`host`] with a time-split wind that reads `Phys`: `K` follows the wind's
+/// `T`, and `G` follows `K` through the wind's `w_of`, so it takes two steps.
+/// `Drag` adds `K` to the tendency of `T`; `S` relaxes to `G`; `V` and `W` are
+/// set by maps, and `R` follows `G` too.
+fn physics_host(nx: usize, ny: usize) -> Value {
+    let grid = ["x", "y", "lev"];
+    let at = |x: &str| op("index", json!([x, "i", "j", "k"]));
+    let of = |lhs: Value, reads: &[&str], rhs: Value| json!({"lhs": lhs, "rhs": over(&grid, reads, rhs)});
+    let mut doc = host(nx, ny);
+    doc["models"]["Phys"] =
+        json!({"ref": "./column.esm", "model": "Phys", "lift_over": ["x", "y"]});
+    let state = json!({"type": "unknown", "shape": grid, "default": 0.5});
+    let observed = json!({"type": "unknown", "shape": grid});
+    let input = json!({"type": "parameter", "shape": grid, "default": 0.0});
+    let wind = &mut doc["models"]["Wind"];
+    for x in ["R", "S", "V", "W", "u", "p"] {
+        wind["variables"][x] = state.clone();
+    }
+    for x in ["w_of", "V_set", "K_start"] {
+        wind["variables"][x] = observed.clone();
+    }
+    for x in ["K", "G"] {
+        wind["variables"][x] = input.clone();
+    }
+    let equations = wind["equations"].as_array_mut().unwrap();
+    let relax = json!([
+        op("*", json!([0.2, at("G")])),
+        op("*", json!([0.01, at("K_start")])),
+        op("-", json!([at("S")]))
+    ]);
+    let pressure = json!([
+        op("*", json!([3.0, at("u")])),
+        op("*", json!([-0.7, at("p")]))
+    ]);
+    equations.extend([
+        of(
+            json!("w_of"),
+            &["K", "Q"],
+            op("*", json!([0.5, at("K"), at("Q")])),
+        ),
+        of(
+            json!("V_set"),
+            &["G", "T"],
+            op("+", json!([at("G"), at("T")])),
+        ),
+        of(json!("K_start"), &["K"], op("*", json!([1.0, at("K")]))),
+        of(d("S"), &["G", "K_start", "S"], op("+", relax)),
+        of(
+            d("R"),
+            &["G", "R"],
+            op("*", json!([-0.3, at("G"), at("R")])),
+        ),
+        of(d("V"), &["V"], op("*", json!([-0.5, at("V")]))),
+        of(d("W"), &["W"], op("*", json!([-0.25, at("W")]))),
+        of(d("u"), &["p"], op("*", json!([-3.0, at("p")]))),
+        of(d("p"), &["u", "p"], op("+", pressure)),
+    ]);
+    doc["models"]["Drag"] = json!({
+        "variables": {"T": state, "K": input},
+        "equations": [of(d("T"), &["K"], op("*", json!([-0.1, at("K")])))]
+    });
+    let coupling = doc["coupling"].as_array_mut().unwrap();
+    for (from, to) in [
+        ("Wind.T", "Phys.T"),
+        ("Wind.w_of", "Phys.w"),
+        ("Phys.K", "Wind.K"),
+        ("Phys.G", "Wind.G"),
+        ("Phys.K", "Drag.K"),
+    ] {
+        coupling.push(
+            json!({"type": "variable_map", "from": from, "to": to, "transform": "param_to_var"}),
+        );
+    }
+    coupling.push(
+        json!({"type": "operator_compose", "systems": ["Wind", "Drag"],
+        "translate": {"Wind.T": "Drag.T"}}),
+    );
+    doc
+}
+
+/// [`physics_host`] whose source of the input `to` of the cells is an observed
+/// of the wind that reads `reads`.
+fn with_input(to: &str, reads: &str) -> Value {
+    let mut doc = physics_host(4, 3);
+    let wind = &mut doc["models"]["Wind"];
+    wind["variables"]["source"] = wind["variables"]["w_of"].clone();
+    let product = op("*", json!([0.5, reads, "Q"]));
+    let equations = wind["equations"].as_array_mut().unwrap();
+    equations.push(json!({"lhs": "source", "rhs": product}));
+    let coupling = doc["coupling"].as_array_mut().unwrap();
+    let of = coupling.iter_mut().find(|c| c["to"] == to).unwrap();
+    of["from"] = json!("Wind.source");
+    doc
+}
+
+/// Every kind of read of `Phys`: by a map of the root sequence with sources on
+/// both sides and one within a subcycle, at the stages of a leaf, and by a
+/// frozen operator.
+fn physics_run_config(recorded: bool) -> Value {
+    let mut rc = run_config(By::Coupling, recorded);
+    let of = |x: Value| json!({"select": {"components": ["Wind"], "variables": x}});
+    rc["operators"]["transport"] = of(json!(["Wind.Q", "Wind.T"]));
+    // `Phys` has no terms: naming it says that the node holds nothing of it.
+    let named = |x: &str| json!({"select": {"components": ["Wind", "Phys"], "variables": [x]}});
+    rc["operators"]["fill"] = named("Wind.S");
+    rc["operators"]["again"] = named("Wind.R");
+    rc["operators"]["fu"] = of(json!(["Wind.u"]));
+    rc["operators"]["fp"] = of(json!(["Wind.p"]));
+    rc["operators"]["idle"] = of(json!(["Wind.V", "Wind.W"]));
+    rc["operators"]["drag"] = json!({"select": {"components": ["Drag", "Phys"]}});
+    rc["operators"]["both"] = json!({"map": {"Wind.V": "Wind.V_set", "Wind.W": "Phys.G"}});
+    rc["operators"]["inner"] = json!({"map": {"Wind.W": "Phys.K"}});
+    let mut frozen = leaf("transport", 0.125);
+    frozen["frozen"] = json!(["drag"]);
+    rc["schedule"]["sequence"] = json!([
+        {"map": "both"},
+        frozen,
+        leaf("idle", 0.25),
+        {"split_explicit": {
+            "slow": ["fill"], "fast": ["fu", "fp"], "alg": "WRF_RK3", "substeps": 4,
+            "fast_alg": {"forward_backward": {"vertical": "implicit", "epssm": 0.1}}
+        }},
+        {"map": "in"},
+        {"subcycle": leaf("chem", 0.05), "n": 2},
+        {"map": "back"},
+        {"subcycle": {"sequence": [leaf("again", 0.125), {"map": "inner"}]}, "n": 2}
+    ]);
+    rc
+}
+
+/// Lifted values that follow the wind's state have the values of the state
+/// that reads them, wherever the schedule reads them.
+#[test]
+fn values_that_follow_the_host_have_the_bits_of_the_written_form() {
+    let column = physics_column();
+    for (nx, ny) in [(2, 1), (4, 3), (7, 5)] {
+        let doc = physics_host(nx, ny);
+        compare_of(
+            &format!("physics-{nx}x{ny}"),
+            &column,
+            &doc,
+            physics_run_config,
+        );
+    }
+    // One of them taken at the start of the split node's step.
+    let held = |recorded: bool| {
+        let mut rc = physics_run_config(recorded);
+        let split = &mut rc["schedule"]["sequence"][3]["split_explicit"];
+        *split = json!({
+            "slow": ["idle"], "fast": ["fu", "fp"], "alg": "WRF_RK3", "substeps": 4,
+            "fast_alg": {"forward_backward": {"vertical": "implicit", "epssm": 0.1}},
+            "scalar": ["fill"], "step_start": ["Wind.K_start"]
+        });
+        rc["schedule"]["sequence"].as_array_mut().unwrap().remove(2);
+        rc
+    };
+    compare_of("physics-start", &column, &physics_host(4, 3), held);
+    // An input that the steps alone read may follow the time or a state of the
+    // cells: it is evaluated with each step.
+    for reads in ["a_back", "t"] {
+        let doc = with_input("Phys.w", reads);
+        compare_of(
+            &format!("physics-{reads}"),
+            &column,
+            &doc,
+            physics_run_config,
+        );
+    }
+    // The cells' own pieces read one through the wind.
+    let mut doc = physics_host(4, 3);
+    let wind = &mut doc["models"]["Wind"];
+    wind["variables"]["T_of"] = wind["variables"]["w_of"].clone();
+    let equations = wind["equations"].as_array_mut().unwrap();
+    equations
+        .push(json!({"lhs": "T_of", "rhs": op("+", json!(["T", op("*", json!([0.1, "K"]))]))}));
+    doc["coupling"][0]["from"] = json!("Wind.T_of");
+    compare_of("physics-late", &column, &doc, physics_run_config);
+}
+
+/// The plan says which steps each document takes and where it is evaluated.
+#[test]
+fn the_plan_gives_the_steps_of_the_values_that_follow_the_host() {
+    let files = planned_of(
+        "physics-plan",
+        &physics_column(),
+        &physics_host(2, 1),
+        &physics_run_config(true),
+    )
+    .unwrap();
+    let plan: Value = serde_json::from_slice(&files["plan.json"]).unwrap();
+    let following = &plan["lifts"][0]["following"];
+    let variables = |k: usize| -> Vec<&String> {
+        let step = &following["steps"][k]["outputs"]["variables"];
+        step.as_object().unwrap().keys().collect()
+    };
+    let documents = &following["documents"];
+    let of = |name: &str| -> Vec<Vec<&String>> {
+        let steps = documents[format!("derived/host.{name}.esm")]
+            .as_array()
+            .unwrap();
+        steps
+            .iter()
+            .map(|k| variables(k.as_u64().unwrap() as usize))
+            .collect()
+    };
+    assert_eq!(of("drag.rhs"), [["Phys.K"]]);
+    assert_eq!(of("inner.map"), [["Phys.K"]]);
+    // `G` reads `w`, which the wind gives once it has `K`.
+    assert_eq!(of("both.map"), [["Phys.K"], ["Phys.G"]]);
+    let when: Vec<(&str, &str, &str)> = following["evaluations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| {
+            let of = |k: &str| e[k].as_str().unwrap_or("");
+            (of("document"), of("node"), of("evaluated"))
+        })
+        .collect();
+    for expected in [
+        ("derived/host.both.map.esm", "root.0", "visit"),
+        ("derived/host.drag.rhs.esm", "root.1", "step"),
+        ("derived/host.fill.rhs.esm", "root.3", "stage"),
+    ] {
+        assert!(when.contains(&expected), "{expected:?} in {when:?}");
+    }
+}
+
+/// What the steps do not serve is refused by name.
+#[test]
+fn a_read_of_a_following_value_that_no_step_serves_is_refused() {
+    let refused = |case: &str, doc: &Value, rc: &Value, what: &[&str]| {
+        let refused = planned_of(case, &physics_column(), doc, rc).unwrap_err();
+        for what in what.iter().chain(&["unsupported_lift"]) {
+            assert!(refused.contains(what), "{case}: {what} in {refused}");
+        }
+    };
+    let doc = physics_host(2, 1);
+    let rc = physics_run_config(true);
+    // The Jacobian of a term that reads the value of a state it advances.
+    let mut implicit = rc.clone();
+    implicit["schedule"]["sequence"][1] = json!({
+        "leaf": ["transport", "drag"], "alg": "BackwardEuler", "dt": 0.125, "linsolve": "gmres"
+    });
+    refused(
+        "physics-implicit",
+        &doc,
+        &implicit,
+        &["Jacobian", "Phys.K", "Wind.T"],
+    );
+    // A value that a node would hold through its step, by whose operator it is.
+    let mut held = rc.clone();
+    held["operators"]["drag"]["select"]["components"] = json!(["Drag"]);
+    held["schedule"]["sequence"][1] = json!({
+        "leaf": ["transport", "drag"], "alg": "SSPRK33", "dt": 0.125
+    });
+    refused(
+        "physics-held",
+        &doc,
+        &held,
+        &["drag", "Phys.K", "fill", "would hold it"],
+    );
+    // An evaluation at a part of the field.
+    let mut grouped = rc.clone();
+    grouped["schedule"]["sequence"][7] = json!({
+        "subcycle": leaf("again", 0.125), "limits": [{"max": 0.125}], "group": ["lev"]
+    });
+    refused(
+        "physics-grouped",
+        &doc,
+        &grouped,
+        &["again", "parts of the field"],
+    );
+    // A value that reads itself.
+    let mut itself = doc.clone();
+    let wind = itself["models"]["Wind"]["equations"]
+        .as_array_mut()
+        .unwrap();
+    let of = wind.iter_mut().find(|e| e["lhs"] == "w_of").unwrap();
+    of["rhs"] = json!(op("*", json!([0.5, "G"])));
+    refused(
+        "physics-itself",
+        &itself,
+        &rc,
+        &["reads itself", "Phys.G", "Phys.w"],
+    );
+    // An input that changes while the cells hold it.
+    for (case, reads, what) in [
+        (
+            "state",
+            "a_back",
+            "Column.a, a state that the cells advance",
+        ),
+        ("time", "t", "the time"),
+    ] {
+        let case = format!("physics-moving-{case}");
+        let moving = with_input("Column.T", reads);
+        refused(&case, &moving, &rc, &["Column.T", what]);
+    }
 }
 
 /// Operator models on `_var` as the scalar operators of a split-explicit

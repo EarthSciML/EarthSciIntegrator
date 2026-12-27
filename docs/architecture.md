@@ -470,6 +470,24 @@ Yes, and the design already allows it.
 - The direct emitter accepts only Float64 today, so f32 emission (U5, U13) is needed by M5g.
 - Executors are per leaf, so chemistry shards can stay on CPU cores while transport runs on the GPU.
 
+### 7.9 Columns beside a transport: a recorded lift with a host
+
+A component mounted with `lift_over` can be planned as one cell, with its equations written once whatever the grid (`lifts: "recorded"`, spec/plan.md §7.8). The components that are not lifted, the **host**, then have a plan of their own over the whole field, and the run alternates between pieces of the host and pieces of the cells.
+
+What the two sides read of each other falls into three cases, which the planner tells apart from the equations alone:
+
+| The value | When it is evaluated |
+|---|---|
+| A value of the cells that changes with the cells only | Once, when a piece of the host begins |
+| An input of the cells, from the host | Once, when a piece of the cells begins |
+| A value of the cells that follows the host's state (a column's diffusivity read by the transport) | With every evaluation that reads it, at that evaluation's state |
+
+The third case runs in **steps** that the plan lists for each document of the host: the host's document evaluates the inputs of the columns over the field, each column's document evaluates its values, and the host's document reads them as array parameters. A second step exists only where the host makes an input of a first step's value.
+
+- The work is fixed when the plan is made. A run compares no states and keeps no value for a later evaluation, so the same form serves a batch of fixed shape on a GPU. Where a column scheme read at every stage costs too much, the model or the run config holds it (`hold`, `frozen`, `step_start`, a map into a state), which is visible in the schedule.
+- The array inputs of a document are formed in one place in the runtime, and the steps run there. Every kind of read (a stage, a frozen operator, a held input, a map) thus goes the same way.
+- The derivative of such a value with respect to the host's state crosses the lift twice and is in neither plan, so a node that needs it is refused.
+
 ## 8. Mixed precision, including float16
 
 Partly. Low precision is safe where its errors are self-correcting (linear algebra inside iterations, preconditioners, stored tables). It is not safe for the state. Adopted as D18, which amends D13 with precision **roles** per leaf, and qualified by D29:

@@ -68,12 +68,26 @@ pub fn enabled(run_config: &Value) -> bool {
     run_config.pointer(SWITCH) != Some(&Value::Bool(false)) && run_config.get("adjoint").is_none()
 }
 
-/// The changeable parameters (§6.12): the parameters some node may set to
+/// The changeable parameters (§6.12): those a node may set
+/// ([`set_parameters`]), and the lifted values that follow the state of a
+/// lift's host (§7.8).
+pub fn changeable_parameters(
+    info: &ModelInfo,
+    run_config: &Value,
+    schedule: &Value,
+    maps: &BTreeMap<String, Value>,
+) -> BTreeSet<String> {
+    let mut out = set_parameters(info, run_config, schedule, maps);
+    out.extend(info.following.iter().cloned());
+    out
+}
+
+/// The parameters some node may set to
 /// a value other than the run's: every key of a `bind_dt` anywhere in the
 /// run config or the resolved schedule, every parameter of a
 /// `uses_increment` entry's `states`, every `scale_param` of a `recover`
 /// action, and every parameter target of a map operator (D146).
-pub fn changeable_parameters(
+pub fn set_parameters(
     info: &ModelInfo,
     run_config: &Value,
     schedule: &Value,

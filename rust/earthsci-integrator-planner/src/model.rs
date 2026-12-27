@@ -85,6 +85,13 @@ pub struct ModelInfo {
     /// (spec/plan.md §7.8): [`earthsci_ast::AppliedOperators::state`], one of
     /// `states`, stands for each of them and is no state of a run.
     pub applied: Vec<earthsci_ast::AppliedOperators>,
+    /// The parameters of this model, the host of a recorded lift, that are
+    /// values of the cells (spec/plan.md §7.8).
+    pub of_cells: BTreeSet<String>,
+    /// The parameters of this model, the host of a recorded lift, whose value
+    /// follows its own state: lifted values that are evaluated anew wherever
+    /// they are read (spec/plan.md §7.8).
+    pub following: BTreeSet<String>,
 }
 
 /// A data-fed parameter (spec/plan.md §4.1): what the plan's `forcing`
@@ -836,7 +843,7 @@ fn read_loaded(
     if !recorded {
         return from_flat(rc, path, bytes, file, flat);
     }
-    let (cell, system, lift) = crate::lift::take_cell(file, flat, |file, flat| {
+    let (cell, system, lift) = crate::lift::take_cell(file, flat, rc, |file, flat| {
         from_flat(rc, path.clone(), bytes.clone(), file, flat)
     })?;
     let mut info = from_flat(rc, path, bytes, cell, system)?;
@@ -1015,6 +1022,8 @@ fn from_flat(
     }
     let mut info = ModelInfo {
         applied: flat.applied.clone(),
+        of_cells: BTreeSet::new(),
+        following: BTreeSet::new(),
         path,
         bytes,
         file,
