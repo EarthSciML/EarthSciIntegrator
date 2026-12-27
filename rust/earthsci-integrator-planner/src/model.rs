@@ -133,7 +133,7 @@ impl ModelInfo {
                 names.extend(self.names_in(&eq.rhs));
             }
         }
-        for (_, e) in &self.flat.field_ics {
+        for e in start_expressions(&self.flat) {
             names.extend(self.names_in(e));
         }
         self.used = self
@@ -345,11 +345,22 @@ impl ModelInfo {
     }
 }
 
+/// Every expression the initial state is computed from: the right-hand
+/// sides of the explicit initial conditions, then both sides of the
+/// equations of the initialization system (esm-spec §11.4.3).
+pub fn start_expressions(flat: &FlattenedSystem) -> impl Iterator<Item = &Expr> {
+    flat.field_ics.iter().map(|(_, e)| e).chain(
+        flat.initialization_equations
+            .iter()
+            .flat_map(|eq| [&eq.lhs, &eq.rhs]),
+    )
+}
+
 /// The names the `ic` equations of the flattened model `flat` read,
 /// directly or through observed definitions, transitively (spec/plan.md
 /// §4.1; spec/operator-interface.md §8.4.5).
 pub fn ic_reads(flat: &FlattenedSystem) -> BTreeSet<String> {
-    let roots: Vec<&Expr> = flat.field_ics.iter().map(|(_, e)| e).collect();
+    let roots: Vec<&Expr> = start_expressions(flat).collect();
     reads_through(flat, &roots, &[])
 }
 
@@ -1036,6 +1047,7 @@ fn from_flat(
     };
     // §4: the solved unknowns are states of the plan (D121).
     info.solved = crate::algebraic::solved_unknowns(&info);
+    check_initialization(&info)?;
     let mut starts = guess_starts(&info.flat, &info.solved);
     rewrite_mapped_guesses(&info.file, &info.flat, &mut starts)?;
     info.flat.field_ics.extend(starts);
@@ -1054,7 +1066,7 @@ fn from_flat(
         .equations
         .iter()
         .flat_map(|eq| [&eq.lhs, &eq.rhs])
-        .chain(info.flat.field_ics.iter().map(|(_, e)| e))
+        .chain(start_expressions(&info.flat))
     {
         crate::operator_refs::referenced_definitions(
             &serde_json::to_value(e).unwrap_or(Value::Null),
@@ -1161,6 +1173,58 @@ fn check_shapes(info: &ModelInfo) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Step 6: an initialization system is planned only where the initial-state
+/// document (§6.16), which holds no tendency and no algebraic equation of
+/// the model, gives the starting values esm-spec §11.4.3 means.
+fn check_initialization(info: &ModelInfo) -> Result<()> {
+    let flat = &info.flat;
+    if flat.initialization_equations.is_empty() {
+        return Ok(());
+    }
+    let scope = |m: String| Err(refuse(codes::UNSUPPORTED_INITIALIZATION, "/model", m));
+    if let Some(eq) = flat
+        .equations
+        .iter()
+        .find(|eq| crate::algebraic::is_implicit(info, &eq.lhs))
+    {
+        let mut names: Vec<String> = info.names_in(&eq.lhs).into_iter().collect();
+        names.extend(info.names_in(&eq.rhs));
+        names.sort();
+        names.dedup();
+        return scope(format!(
+            "the model has an initialization system (esm-spec §11.4.3) and an algebraic equation (over {}), which would be one of its equations; no derived document holds both",
+            names.join(", ")
+        ));
+    }
+    for e in flat
+        .initialization_equations
+        .iter()
+        .flat_map(|eq| [&eq.lhs, &eq.rhs])
+    {
+        if reads_tendency(&crate::derived::expr_json(e)) {
+            return scope(
+                "an initialization equation reads a starting tendency ic(D(x)) (esm-spec §11.4.3), which no derived document holds whole".into(),
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Whether a serialized expression reads a starting tendency `ic(D(x))`: an
+/// `ic` of anything but a name, since `flatten` writes the right-hand side of
+/// `x`'s equation in the derivative's place.
+fn reads_tendency(e: &Value) -> bool {
+    match e {
+        Value::Object(o) => {
+            o.get("op").and_then(Value::as_str) == Some("ic")
+                && !o["args"][0].is_string()
+                || o.values().any(reads_tendency)
+        }
+        Value::Array(a) => a.iter().any(reads_tendency),
+        _ => false,
+    }
 }
 
 /// The starting value of each solved unknown (§4) that no `field_ics` entry

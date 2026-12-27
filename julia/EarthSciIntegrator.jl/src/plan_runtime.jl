@@ -3648,14 +3648,22 @@ function build_plan_problem(
         r = bind_document(state_doc, L, pnames, "state")
         u0 = r.u0[r.perm]
     end
-    # §8.4.5: use the first operator's derived document to detect and
-    # evaluate initial conditions that read data. It also holds the
-    # solved-unknown guesses promoted by the planner (D167).
-    if F !== nothing
-        initial_file = EarthSciAST.load_path(first_rhs.path)
-        if ic_reads(EarthSciAST.flatten(initial_file), Set(keys(plan["forcing"])))
-            u0 = data_initial_state(initial_file, F, tspan, L, builds; fill = initial_fill)
+    # §8.4.5: the initial state is the initial-state document's, of a plan
+    # that has one (spec/plan.md §6.16).
+    if haskey(plan["derived"], INITIAL_STATE_DOCUMENT)
+        initial_path, _, _ = checked_rel(INITIAL_STATE_DOCUMENT, "the initial-state document")
+        u0 = data_initial_state(EarthSciAST.load_path(initial_path), F, tspan, L, builds; fill = initial_fill)
+        for (_, op) in ops
+            op.held === nothing || (op.held.initial = held_values(op.held, u0, p, tspan[1]))
         end
+    elseif F !== nothing
+        flat = EarthSciAST.flatten(EarthSciAST.load_path(first_rhs.path))
+        ic_reads(flat, Set(keys(plan["forcing"]))) && throw(
+            ConfigError(
+                "an ic equation reads a data-fed parameter, and the plan has no initial-state document (spec/plan.md §6.16): " *
+                    "it was written by an older planner and has to be planned again"
+            )
+        )
     end
     algebraic = Dict{String, Any}()
     for n in names
@@ -4170,16 +4178,25 @@ switches of `builds` (D249).
 data_problem(file::EarthSciAST.EsmFile, F::ForcingRuntime, tspan, builds::PassBuilds = PassBuilds()) =
     build_problem(builds, file, tspan; compiler = :native, providers = F.providers, label = "model data")
 
-"""The initial state of [`data_problem`](@ref) of `file` (the first operator's derived document), in the canonical order of `L` (§8.4.5), built by the plan's `builds` (D249)."""
+"""
+    data_initial_state(file, F, tspan, L, builds; fill = NaN) -> Vector{Float64}
+
+EarthSciAST's initial state of `file`, the initial-state document (or an
+edited copy of it), built with the providers of the data-fed parameters its
+`ic` equations read (`F`, `nothing` in a plan with no forcing) by the plan's
+`builds` (D249), in the canonical order of `L` (§8.4.5).
+"""
 function data_initial_state(file, F, tspan, L::DofLayout, builds::PassBuilds; fill = NaN)
+    read = F === nothing ? Set{String}() : ic_read_names(EarthSciAST.flatten(file))
+    providers = F === nothing ? Dict{String, Any}() : Dict{String, Any}(n => x for (n, x) in F.providers if n in read)
     prob = try
-        build_problem(builds, file, tspan; fill, compiler = :native, providers = F.providers)
+        build_problem(builds, file, tspan; fill, compiler = :native, providers)
     catch e
         e isa InterruptException && rethrow()
-        throw(ConfigError("building a derived document with the model's data, for the initial state, failed: " * sprint(showerror, e)))
+        throw(ConfigError("building the initial-state document failed: " * sprint(showerror, e)))
     end
     return initial_state_in_layout(prob.u0, prob.var_map, L) do n
-        throw(ConfigError("the derived document built with the model's data has no state element $n"))
+        throw(ConfigError("the initial-state document has no state element $n"))
     end
 end
 
