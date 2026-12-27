@@ -140,7 +140,7 @@ function parameter_observeds(m::PlanModel, changeable::Set{String})
     # The observeds the `ic` equations reach.
     ic = Set{String}()
     todo = Set{String}()
-    for (_, e) in flat.field_ics
+    for e in start_expressions(flat)
         _read_strings!(todo, _ser(e))
     end
     stack = collect(todo)

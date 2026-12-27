@@ -234,8 +234,8 @@
         "type": "object",
         "required": ["kind", "sha256"],
         "additionalProperties": false,
-        "description": "Every document but the state document (spec/plan.md §6.11, D226), the kept and handed documents (§6.12, §6.14), the initial-condition documents (§6.15, D287) and a lift’s inputs document (§7.8), which belong to no operator, names its operator.",
-        "if": {"properties": {"kind": {"enum": ["state", "kept", "handed", "initial", "initial_vjp", "initial_vjp_forcing", "lift_inputs"]}}},
+        "description": "Every document but the state document (spec/plan.md §6.11, D226), the kept and handed documents (§6.12, §6.14), the initial-condition documents (§6.15, D287), the initial-state document (§6.16) and a lift’s inputs document (§7.8), which belong to no operator, names its operator.",
+        "if": {"properties": {"kind": {"enum": ["state", "kept", "handed", "initial", "initial_state", "initial_vjp", "initial_vjp_forcing", "lift_inputs"]}}},
         "then": {"not": {"required": ["operator"]}},
         "else": {"required": ["operator"]},
         "properties": {
@@ -374,7 +374,7 @@
     "derivedKind": {
       "enum": [
         "rhs", "jacobian", "split_jacobian", "time_derivative", "frozen_jacobian", "vjp", "second_order", "param_jacobian", "forcing_jacobian",
-        "residual", "frozen_residual", "frozen_vjp", "hess_u", "hess_p", "ft_vjp_u", "ft_vjp_p", "vjp_forcing", "hess_forcing", "ft_vjp_forcing", "map", "limit", "abstol", "condition", "held", "lagged", "averaged", "step_start", "switching", "state", "kept", "invariant", "handed", "initial", "initial_vjp", "initial_vjp_forcing", "lift_inputs"
+        "residual", "frozen_residual", "frozen_vjp", "hess_u", "hess_p", "ft_vjp_u", "ft_vjp_p", "vjp_forcing", "hess_forcing", "ft_vjp_forcing", "map", "limit", "abstol", "condition", "held", "lagged", "averaged", "step_start", "switching", "state", "kept", "invariant", "handed", "initial", "initial_state", "initial_vjp", "initial_vjp_forcing", "lift_inputs"
       ]
     },
     "mapOperatorPlan": {

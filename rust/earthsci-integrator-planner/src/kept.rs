@@ -184,7 +184,7 @@ pub fn parameter_observeds(info: &ModelInfo, changeable: &BTreeSet<String>) -> B
     // The observeds the `ic` equations reach.
     let mut ic = BTreeSet::new();
     let mut todo = BTreeSet::new();
-    for (_, e) in &flat.field_ics {
+    for e in crate::model::start_expressions(flat) {
         read_strings(e, &mut todo);
     }
     let mut todo: Vec<String> = todo.into_iter().collect();

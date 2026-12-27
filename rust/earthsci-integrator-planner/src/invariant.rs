@@ -222,7 +222,7 @@ pub fn invariant_observeds(
     }
     let mut ic = BTreeSet::new();
     let mut todo = BTreeSet::new();
-    for (_, e) in &flat.field_ics {
+    for e in crate::model::start_expressions(flat) {
         strings(e, &mut todo);
     }
     let mut todo: Vec<String> = todo.into_iter().collect();

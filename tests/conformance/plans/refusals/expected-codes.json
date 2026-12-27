@@ -143,6 +143,18 @@
     "code": "unsupported_ic_adjoint",
     "at": "/adjoint/wrt"
   },
+  "initialization-adjoint": {
+    "code": "unsupported_ic_adjoint",
+    "at": "/adjoint/wrt"
+  },
+  "initialization-reads-tendency": {
+    "code": "unsupported_initialization",
+    "at": "/model"
+  },
+  "initialization-with-algebraic-equation": {
+    "code": "unsupported_initialization",
+    "at": "/model"
+  },
   "lift-of-nothing": {
     "code": "unsupported_lift",
     "at": "/lifts"

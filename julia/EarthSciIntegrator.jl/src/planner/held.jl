@@ -139,7 +139,7 @@ function held_inputs(ctx, root::SNode)
     # A held observed must not start a state: every document builds the
     # same initial state from its `ic` equations (§6.1.2).
     ic_names = String[]
-    for (_, e) in m.flat.field_ics
+    for e in start_expressions(m.flat)
         append!(ic_names, referenced_names(m, e))
     end
     reach = Set{String}(ic_names)

@@ -5,6 +5,9 @@
 """The path of the state document (spec/plan.md §6.11, D226) in a plan directory."""
 const STATE_DOCUMENT = "derived/state.esm"
 
+"""The document a run's initial state is built from (§6.16), relative to the plan directory."""
+const INITIAL_STATE_DOCUMENT = "derived/initial-state.esm"
+
 """
     DerivedDocument
 

@@ -734,7 +734,12 @@ end
                     vcat(
                         ["derived/initial-condition.rhs.esm"],
                         ["derived/initial-condition.$k.esm" for k in ("vjp", "vjp_forcing") if haskey(p["initial_condition"], k)]
-                    ) : String[]
+                    ) : String[],
+                # §6.16: the initial-state document, exactly for the models
+                # whose `ic` equations read data or that have an
+                # initialization system.
+                fixture in ("forced_column", "initial_condition", "initial_data", "initial_state") ?
+                    ["derived/initial-state.esm"] : String[]
             )
         )
         # Products exist only with `adjoint`; a frozen residual's only for an
@@ -751,7 +756,7 @@ end
             bytes = read(joinpath(dir, path))
             @test x["sha256"] == bytes2hex(EarthSciIntegrator.sha256(bytes))
             doc = JSON.parse(String(copy(bytes)))
-            @test EarthSciASTDiff.stable_json(doc) == String(bytes)
+            @test EarthSciASTDiff.stable_json(doc) == String(copy(bytes))
             # §2.2: no `const` value written as an integral float.
             @test isempty(integral_float_consts(doc))
             if x["kind"] in ("state", "kept")
@@ -770,6 +775,11 @@ end
                 # §6.13 (D269): the invariant document defines the observeds
                 # its operator's entry lists, which its readers declare as states.
                 x["kind"] == "invariant" && @test !isempty(p["operators"][x["operator"]]["invariant"])
+            elseif x["kind"] == "initial_state"
+                # §6.16: the `ic` equations, belonging to no operator.
+                @test !haskey(x, "operator")
+                @test doc["esm"] == "2.6.0" && doc["metadata"] == Dict("name" => "initial-state")
+                @test occursin("\"op\":\"ic\"", String(copy(bytes)))
             elseif x["kind"] == "initial"
                 # §6.15 (D287): a right-hand-side document whose state
                 # equations are the ic expressions, belonging to no operator.
