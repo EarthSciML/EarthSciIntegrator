@@ -153,8 +153,12 @@ class Change:
         return self.norm(new - old) <= self.tolerance * self.norm(new)
 
 
-def newton(*, backtracking=False, chord=False, omega=1.0, jacobian=None):
-    """Return the step of Newton's method, or of `picard` with the `jacobian` it freezes."""
+def newton(*, backtracking=False, chord=False, omega=1.0, jacobian=None, start=None, formed=None):
+    """Return the step of Newton's method, or of `picard` with the `jacobian` it freezes.
+
+    With `chord` the Jacobian is kept from one iteration to the next. `start` has the rows that
+    blocks start with, by the number of the block, and `formed` is given those that they form.
+    """
     kept = {}
 
     def step(e, state):
@@ -163,7 +167,13 @@ def newton(*, backtracking=False, chord=False, omega=1.0, jacobian=None):
         moving = np.zeros(size, bool)
         for block, active in zip(state["stops"], on, strict=True):
             moving[block] = active
+        if start and "J" not in kept:
+            kept["J"] = np.zeros((size, size))
+            for b, rows in start.items():
+                kept["J"][state["stops"][b]] = rows
+            kept["renew"] = [b not in start for b in range(len(on))]
         renew = kept.get("renew", [True] * len(on))
+        renew = [new and active for new, active in zip(renew, on, strict=True)]
         if jacobian is not None:
             kept["J"] = jacobian(z, state)
             e.counts["jacobians"] += 1
@@ -175,6 +185,9 @@ def newton(*, backtracking=False, chord=False, omega=1.0, jacobian=None):
             for block, new in zip(state["stops"], renew, strict=True):
                 rows[block] = new or not chord
             kept["J"] = np.where(rows[:, None], made, old)
+            for b, (block, new) in enumerate(zip(state["stops"], renew, strict=True)):
+                if new and formed is not None:
+                    formed[b] = made[block]
         scaled = e.scale * g
         held = (z + scaled <= e.lower) | (z + scaled >= e.upper)
         r = e.r(z, scaled)

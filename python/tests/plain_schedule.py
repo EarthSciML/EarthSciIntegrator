@@ -99,6 +99,9 @@ class PlainSchedule:
         self.floor = -math.inf  # the earliest time at which a map is evaluated
         self.macro = math.nan  # the size of the macro step, once it is known
         self.trial = None  # the values that each leaf holds over a trial
+        self.start_rows, self.latest_rows = {}, {}
+        """By the id of a solve that keeps its Jacobian, the rows that it starts with and those
+        with the ones formed since (spec/methods.md §15.3)."""
         self.trials = []
         """The start, the end and the error of each trial of a subcycle."""
 
@@ -240,11 +243,27 @@ class PlainSchedule:
 
     def _SolveNode(self, node, a, b):
         self.reads_at(a)
-        z, iterations = self.solves[node.operator](self.u.copy(), self.p, a)
+        solve, kept = self.solves[node.operator], {}
+        if getattr(node.method.iteration, "chord", None) == "subcycle":
+            kept = {
+                "start": self.start_rows.get(node.id, {}),
+                "formed": self.latest_rows.setdefault(node.id, {}),
+            }
+        z, iterations = solve(self.u.copy(), self.p, a, **kept)
         self.u[self.problem.operators[node.operator].writes] = z
         self.records.append(PlainRecord(node.id, a, b - a, {"z": z, "iterations": iterations}))
 
     def _SubcycleNode(self, node, a, b):
+        outer = self.start_rows, self.latest_rows
+        self.start_rows, self.latest_rows = {}, {}
+        self.substeps(node, a, b)
+        self.start_rows, self.latest_rows = outer
+
+    def hand_on(self):
+        """Let the solves that follow start with what those before them formed."""
+        self.start_rows = _copied_rows(self.latest_rows)
+
+    def substeps(self, node, a, b):
         substeps, t = [], a
         if node.tolerance is not None:
             substeps = self.doubled(node, a, b)
@@ -253,6 +272,7 @@ class PlainSchedule:
             for i in range(node.n):
                 end = b if i == node.n - 1 else a + (i + 1) * size
                 self.advance(node.child, a + i * size, end)
+                self.hand_on()
         else:
             while t != b:
                 before = len(self.records)
@@ -261,6 +281,7 @@ class PlainSchedule:
                 end = b if lands else t + h
                 self.stamp(before, end - t)
                 self.rest(node.child, node.after, states, t, end)
+                self.hand_on()
                 substeps.append((t, end - t, reason))
                 t = end
         n = len(substeps) or node.n
@@ -288,6 +309,7 @@ class PlainSchedule:
         while a != t1:
             before = len(self.records)
             states = self.lead(child, after, a)
+            self.hand_on()
             stamped = len(self.records)
             most = t1 - a
             if node.limits:
@@ -328,6 +350,7 @@ class PlainSchedule:
                 self._restored(start)
                 self.rejected_trials += 1
                 rejected_end, h = b, min(proposal, most)
+            self.hand_on()
             for record in self.records[before:stamped]:
                 record.dt = b - a
             substeps += [(a, m - a, "tolerance"), (m, b - m, "tolerance")]
@@ -368,6 +391,7 @@ class PlainSchedule:
         self.u, self.p, self.held = u.copy(), p.copy(), dict(held)
         self.memory = {k: (s, _copied(c)) for k, (s, c) in memory.items()}
         self.accepted, self.rejected = counts
+        self.latest_rows = _copied_rows(self.start_rows)
         del self.records[records:]
 
     # The leaves
@@ -453,6 +477,10 @@ class PlainSchedule:
         self.rhs += run.rhs
         self.u[own] = run.states[-1]
         return [step[:2] for step in run.steps], run.rejected, run.clips
+
+
+def _copied_rows(kept):
+    return {name: dict(rows) for name, rows in kept.items()}
 
 
 def _copied(control):

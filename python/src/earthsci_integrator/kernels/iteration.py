@@ -19,6 +19,7 @@ from .algebraic import (
     Attempt,
     Blocks,
     Box,
+    KeptRows,
     SolveWork,
     Start,
     add_work,
@@ -132,6 +133,21 @@ class _Step(NamedTuple):
     forcing: "_Forcing | tuple[()]" = ()
 
 
+def stopping_blocks(
+    system: AlgebraicSystem, method: NewtonStep | PseudoTimeStep, test: Convergence
+) -> Blocks:
+    """Return the unknowns that stop together: each block of the linear system on its own, or
+    all of them (spec/methods.md §15.2)."""
+    alone = (
+        test.by_block
+        and system.independent
+        and test.change is None
+        and not (isinstance(method, NewtonStep) and method.frozen)
+    )
+    blocks = system.linear_blocks
+    return blocks if alone else Blocks.whole(blocks.number.size)
+
+
 def iterate(
     system: AlgebraicSystem,
     method: NewtonStep | PseudoTimeStep,
@@ -139,15 +155,8 @@ def iterate(
     start: Start,
 ) -> Attempt:
     """Return where the method ends from `start`."""
-    whole = Blocks.whole(start.z.size)
-    groups = system.linear_blocks if test.by_block else whole
-    alone = (
-        test.by_block
-        and system.independent
-        and test.change is None
-        and not (isinstance(method, NewtonStep) and method.frozen)
-    )
-    blocks = groups if alone else whole
+    groups = system.linear_blocks if test.by_block else Blocks.whole(start.z.size)
+    blocks = stopping_blocks(system, method, test)
     box, scale = start.box, start.scale
     solve = _Solve(system, method, start, groups, blocks)
 
@@ -218,6 +227,11 @@ def iterate(
         converged=converged,
         iterations=end.iterations,
         report=(),
+        formed=(
+            KeptRows(end.memory.jacobian, end.memory.formed)
+            if isinstance(end.memory, _Chord)
+            else ()
+        ),
         work=more_work(end.work, iterations=end.iterations),
         # Trials that a line search left can have failed checks.
         fault=jax.tree.map(
@@ -239,6 +253,8 @@ class _Chord(NamedTuple):
     jacobian: jax.Array
     renew: jax.Array
     """bool[blocks]: those that form a new Jacobian in the next iteration."""
+    formed: jax.Array
+    """bool[blocks]: those that have formed one in this attempt."""
 
 
 class _PseudoTime(NamedTuple):
@@ -300,7 +316,10 @@ class _Solve:
             )
         if method.chord:
             assert system.layout is not None
-            return _Chord(jnp.zeros(system.layout.shape), jnp.ones(self.blocks.count, bool))
+            none = jnp.zeros(self.blocks.count, bool)
+            if (kept := self.start.kept) is not None:
+                return _Chord(kept.jacobian, ~kept.has, none)
+            return _Chord(jnp.zeros(system.layout.shape), ~none, none)
         if method.relaxes_frozen:
             return {name: self._zeros_of(name) for name in self.start.frozen_factors}
         return ()
@@ -505,20 +524,23 @@ class _Solve:
         work, one = no_work(), jnp.int64(1)
         if method.chord:
             kept: _Chord = state.memory
+            # A block that has stopped forms none.
+            renew = kept.renew & state.on
 
             def form(_: jax.Array) -> tuple[jax.Array, DocumentFault, jax.Array]:
                 made = system.jacobian(z, p, {})
-                renewed = by_row(layout, self.blocks.spread(kept.renew))
+                renewed = by_row(layout, self.blocks.spread(renew))
                 return jnp.where(renewed, made.value, kept.jacobian), made.fault, one
 
             jacobian, fault, formed = lax.cond(
-                jnp.any(kept.renew),
+                jnp.any(renew),
                 form,
                 lambda jacobian: (jacobian, no_document_fault(), jnp.int64(0)),
                 kept.jacobian,
             )
             work = more_work(work, jacobians=formed)
-            return jacobian, state.g, kept._replace(jacobian=jacobian), work, fault
+            memory = kept._replace(jacobian=jacobian, formed=kept.formed | renew)
+            return jacobian, state.g, memory, work, fault
         if not method.frozen:
             made = system.jacobian(z, p, {})
             return made.value, state.g, state.memory, more_work(work, jacobians=1), made.fault

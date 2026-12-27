@@ -11,7 +11,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from ..kernels.algebraic import SolveWork
+from ..kernels.algebraic import KeptRows, SolveWork
 from ..kernels.algebraic import no_work as no_solve_work
 from ..kernels.controllers import Controller, ControllerState
 from ..kernels.linearized import Work
@@ -107,6 +107,15 @@ class TrialHolds(NamedTuple):
         return self._replace(known=tuple(jnp.bool_(False) for _ in self.known))
 
 
+class KeptJacobian(NamedTuple):
+    """The Jacobian that a `solve` node with `newton.chord: "subcycle"` keeps."""
+
+    start: KeptRows
+    """What its solves start with."""
+    latest: KeptRows
+    """That, with the rows that the solves since have formed."""
+
+
 class Carry(NamedTuple):
     """Everything a segment passes from one macro step to the next, and returns.
 
@@ -146,6 +155,9 @@ class Carry(NamedTuple):
     paused: Paused | None = None
     """`None` unless `BuildContext.in_parts` holds. It is read only in the middle of a macro
     step, so a checkpoint does not need it."""
+    jacobians: Mapping[str, KeptJacobian] = {}
+    """Those that the `subcycle` node now running keeps for the solves below it, by their ids. It
+    is empty outside of one, so a checkpoint has none."""
 
 
 class Boundary(NamedTuple):
