@@ -1,6 +1,6 @@
 //! A given size of an invocation's first pair (`tolerance.first_step`,
 //! spec/methods.md §18.3), on toy_regime_switch (spec/toy-problems.md
-//! §1.18) with `limits` 1, the macro step. One cell (k = 50) cannot take
+//! §1.18) with a 1 s macro step. One cell (k = 50) cannot take
 //! the whole step: its trial is rejected and shrunk, and the result meets
 //! the tolerance as the one from the estimated size does.
 
@@ -14,7 +14,7 @@ use std::path::Path;
 
 /// The plan's own `first_step`, `y` at the end, the substeps of each cell
 /// and the number of macro steps.
-fn run(test: &str, first: Option<Value>) -> (Value, Vec<f64>, Vec<usize>, usize) {
+fn run(test: &str, first: Option<Value>, max: f64) -> (Value, Vec<f64>, Vec<usize>, usize) {
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/conformance/plans/fixtures/toy_regime_switch");
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
@@ -31,7 +31,7 @@ fn run(test: &str, first: Option<Value>) -> (Value, Vec<f64>, Vec<usize>, usize)
     .unwrap();
     rc["model"] = json!("model.esm");
     let node = &mut rc["schedule"]["sequence"][0];
-    node["limits"] = json!([{"max": 1.0}]);
+    node["limits"] = json!([{"max": max}]);
     if let Some(first) = first {
         node["tolerance"]["first_step"] = first;
     }
@@ -77,23 +77,33 @@ fn a_given_first_step_is_shrunk_where_it_is_too_large() {
             );
         }
     };
-    let (written, y, estimated, _) = run("estimated", None);
+    let (written, y, estimated, _) = run("estimated", None, 1.0);
     assert_eq!(written, Value::Null);
     near(&y, "estimated");
-    let (written, y, limit, steps) = run("limit", Some(json!(1.0)));
+    let (written, y, limit, steps) = run("limit", Some(json!(1.0)), 1.0);
     assert_eq!(written, json!(1));
     near(&y, "limit");
     // Accepted at the limit, a macro step of the stiff cell would be one
     // pair: more substeps show that the trial was rejected.
     assert!(limit[1] > 2 * steps, "{limit:?} over {steps} steps");
     // A duration above the limit is the limit; the plan has it in seconds.
-    let (written, y, long, _) = run("long", Some(json!("1 min")));
+    let (written, y, long, _) = run("long", Some(json!("1 min")), 1.0);
     assert_eq!((written, &long), (json!(60), &limit));
     near(&y, "long");
     // A short one takes more substeps than the limit.
-    let (written, y, short, _) = run("short", Some(json!(1e-6)));
+    let (written, y, short, _) = run("short", Some(json!(1e-6)), 1.0);
     assert_eq!(written, json!(1e-6));
     near(&y, "short");
     assert!(short[0] > limit[0], "{short:?} vs {limit:?}");
     println!("substeps: estimated {estimated:?}, limit {limit:?}, 1e-6 s {short:?}");
+}
+
+#[test]
+fn first_step_is_capped_before_the_interval_ends() {
+    // The slow cell accepts either size. At the cap it takes 128 pairs per second.
+    let cap = 1.0 / 128.0;
+    let (_, y, counts, steps) = run("capped", Some(json!(cap)), cap);
+    assert_eq!(counts[0], 2 * 128 * steps);
+    let (_, larger_y, larger_counts, _) = run("oversized", Some(json!(2.0 * cap)), cap);
+    assert_eq!((larger_y, larger_counts), (y, counts));
 }

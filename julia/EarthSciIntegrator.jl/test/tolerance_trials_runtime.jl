@@ -45,10 +45,10 @@ _tt_substeps(run) = sum(sum(r.groups) for r in run.tape.records if r isa TT.Subc
 
 # As rust/earthsci-integrator/tests/first_step.rs tests it.
 @testset "a given first step is shrunk where it is too large" begin
-    function first_step(value)
+    function first_step(value, cap = 1.0)
         c = _tt_config("hold")
         node = c["schedule"]["sequence"][1]
-        node["limits"] = Any[Dict("max" => 1.0)]
+        node["limits"] = Any[Dict("max" => cap)]
         value === nothing || (node["tolerance"]["first_step"] = value)
         run, pp, plan = _tt_run(c)
         for (y, k) in zip(_tt_values(run, pp, "Box.y"), (2.0, 50.0))
@@ -66,6 +66,13 @@ _tt_substeps(run) = sum(sum(r.groups) for r in run.tape.records if r isa TT.Subc
     written, short, _, _ = first_step(1.0e-6)
     @test written == 1.0e-6
     @test short[1] > limit[1]
+
+    # The slow cell accepts either size. At the cap it takes 128 pairs per second.
+    cap = 1 / 128
+    _, counts, steps, u = first_step(cap, cap)
+    @test counts[1] == 2 * 128 * steps
+    _, larger_counts, _, larger_u = first_step(2cap, cap)
+    @test (larger_counts, larger_u) == (counts, u)
 end
 
 # As rust/earthsci-integrator/tests/unstable_trial.rs tests it.
