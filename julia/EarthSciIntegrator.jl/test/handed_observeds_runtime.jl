@@ -170,21 +170,32 @@ using Test
     e = load_error(bad)
     @test occursin(jname, e) && occursin("after the substitution", e)
 
-    # An operator with no held inputs whose right-hand side has an `ifelse`
-    # locates its switching surfaces from it as written: it is not a reader.
+    # An operator with no held inputs whose right-hand side has an `ifelse`:
+    # a leaf with a `dt` locates no surface, so it is a reader; an adaptive
+    # leaf locates them from the right-hand side as written, so its operator
+    # is not.
     function switch_y!(eqs, y)
         e = eqs[findfirst(e -> e["lhs"] isa AbstractDict && e["lhs"]["op"] == "D" && e["lhs"]["args"][1] == y, eqs)]
         e["rhs"] = Dict("op" => "ifelse", "args" => Any[Dict("op" => ">", "args" => Any[y, 0.5]), e["rhs"], 0.0])
         return eqs
     end
     sw(m) = (switch_y!(m["models"]["Y"]["equations"], "y"); m)
-    swon = planned(run_config("handed"); edit = sw)
-    readers = JSON.parsefile(joinpath(swon, "plan.json"))["handed"][1]["readers"]
-    @test !haskey(readers, "derived/dy.rhs.esm")
-    @test haskey(readers, "derived/dz.rhs.esm") && haskey(readers, "derived/hold.map.esm")
-    @test outputs(swon) == outputs(planned(run_config("unhanded"); edit = sw))
-    # A plan whose reader has switching surfaces it locates is refused.
-    bad = copied(on)
+    readers_of(dir) = JSON.parsefile(joinpath(dir, "plan.json"))["handed"][1]["readers"]
+    adaptive_dy = Dict("leaf" => "dy", "alg" => "Tsit5", "control" => Dict("reltol" => 1.0e-8, "abstol" => 1.0e-10))
+    fixed, adaptive = run_config("handed"), run_config("handed")
+    adaptive["schedule"]["sequence"][2] = adaptive_dy
+    for (rc, reads) in ((fixed, true), (adaptive, false))
+        swon = planned(rc; edit = sw)
+        readers = readers_of(swon)
+        @test haskey(readers, "derived/dy.rhs.esm") == reads
+        @test haskey(readers, "derived/dz.rhs.esm") && haskey(readers, "derived/hold.map.esm")
+        rcoff = merge(rc, Dict("passes" => Dict("handed_observeds" => false)))
+        @test outputs(swon) == outputs(planned(rcoff; edit = sw))
+    end
+    # A plan whose reader has switching surfaces an adaptive leaf locates is
+    # refused.
+    bad = planned(adaptive)
+    @test haskey(readers_of(bad), "derived/dy.rhs.esm")
     rp = joinpath(bad, "derived", "dy.rhs.esm")
     rewrite(rd -> (switch_y!(rd["models"]["Y"]["equations"], "Y.y"); rd), rp)
     rewrite(joinpath(bad, "plan.json")) do pj

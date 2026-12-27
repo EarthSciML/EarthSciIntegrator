@@ -3012,6 +3012,7 @@ fn hand_on_observeds(
         writes.insert(n.clone(), w);
     }
     let writes_of = |n: &str| writes.get(n).cloned();
+    let adaptive = crate::handed::adaptive_operators(&planned.resolved_schedule);
     let mut docs: Vec<crate::handed::Doc<'_>> = Vec::new();
     for (op, d) in planned.documents.iter_mut() {
         // §6.14: only a right-hand-side document reads handed values. Its
@@ -3021,9 +3022,12 @@ fn hand_on_observeds(
         if d.rhs_kind != "rhs" {
             continue;
         }
-        // An operator with switching surfaces and no held inputs has
-        // switching documents built from its right-hand side.
-        if !planned.held.contains_key(op) && crate::handed::may_switch(&d.rhs) {
+        // An operator of an adaptive leaf with switching surfaces and no
+        // held inputs has switching documents built from its right-hand side.
+        if adaptive.contains(op)
+            && !planned.held.contains_key(op)
+            && crate::handed::may_switch(&d.rhs)
+        {
             continue;
         }
         docs.push(crate::handed::Doc {

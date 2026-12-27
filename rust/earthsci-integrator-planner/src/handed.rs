@@ -60,6 +60,39 @@ pub fn may_switch(bytes: &[u8]) -> bool {
     serde_json::from_slice::<Value>(bytes).is_ok_and(|v| has(&v))
 }
 
+/// The operators an adaptive `leaf` or `coupled` node of the resolved
+/// schedule names, its `frozen` and `imex` entries included: only such a
+/// leaf locates switching surfaces (spec/methods.md §16.3), so only their
+/// right-hand sides have to stay as written.
+pub fn adaptive_operators(schedule: &Value) -> BTreeSet<String> {
+    fn strings(v: &Value, out: &mut BTreeSet<String>) {
+        match v {
+            Value::String(s) => drop(out.insert(s.clone())),
+            Value::Array(a) => a.iter().for_each(|x| strings(x, out)),
+            Value::Object(m) => m.values().for_each(|x| strings(x, out)),
+            _ => {}
+        }
+    }
+    fn walk(v: &Value, out: &mut BTreeSet<String>) {
+        match v {
+            Value::Array(a) => a.iter().for_each(|x| walk(x, out)),
+            Value::Object(m) => {
+                let leaf = m.contains_key("leaf") || m.contains_key("coupled");
+                if leaf && !m.contains_key("dt") {
+                    for k in ["leaf", "coupled", "frozen", "imex"] {
+                        m.get(k).into_iter().for_each(|x| strings(x, out));
+                    }
+                }
+                m.values().for_each(|x| walk(x, out));
+            }
+            _ => {}
+        }
+    }
+    let mut out = BTreeSet::new();
+    walk(schedule, &mut out);
+    out
+}
+
 /// The identities of the observeds `p` defines that the definitions of its
 /// observed `o` read, directly or through other observeds.
 fn read_ids(p: &Parsed, o: &str) -> BTreeSet<String> {

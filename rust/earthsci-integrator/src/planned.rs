@@ -6251,6 +6251,9 @@ fn load_plan_impl<T: Scalar>(
     }
     let mut names = Vec::new();
     let grouped = schedule_operators(&plan["schedule"], &mut names);
+    // Only an adaptive leaf locates switching surfaces (spec/methods.md
+    // §16.1).
+    let locating = earthsci_integrator_planner::handed::adaptive_operators(&plan["schedule"]);
     // A plan with no right-hand-side or residual document has the state
     // document instead (spec/plan.md §6.11, D226).
     let state_path = plan["derived"]
@@ -6444,7 +6447,7 @@ fn load_plan_impl<T: Scalar>(
         let rhs_doc = files
             .doc(&rhs_path)
             .map_err(|e| refuse(name, &rhs_path, e))?;
-        let sites = if first == "rhs" {
+        let sites = if first == "rhs" && locating.contains(name) {
             crate::switching::discover(&rhs_doc)
         } else {
             Vec::new()

@@ -3170,11 +3170,13 @@ function build_plan_problem(
     doc(op, kind, observeds_only = false) =
         get!(() -> build_doc(op, kind, observeds_only), docs, (String(op), String(kind), observeds_only))
     read_docjson(op, kind) = JSON.parsefile(joinpath(dir, "derived/$op.$kind.esm"))
+    # Only an adaptive leaf locates switching surfaces (spec/methods.md §16.1).
+    locating = adaptive_operators(schedule)
     function discover_rhs(n)
         _, _, bytes = checked_path(n, "rhs")
         src = String(bytes)
         rhsjson = JSON.parse(src)
-        found = discover(rhsjson)
+        found = n in locating ? discover(rhsjson) : Site[]
         return rhsjson, found, isempty(found) ? nothing : src
     end
     # An algebraic operator's first document is its residual document

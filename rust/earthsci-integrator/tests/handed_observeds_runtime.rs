@@ -218,30 +218,50 @@ fn switch_y(eqs: &mut Value, y: &str) {
     e["rhs"] = json!({"op": "ifelse", "args": [{"op": ">", "args": [y, 0.5]}, rhs, 0.0]});
 }
 
-#[test]
-fn an_operator_that_locates_switching_surfaces_never_reads_handed_values() {
-    // dy's right-hand side has an `ifelse` on its state and dy has no held
-    // inputs: its switching surfaces are located from it as written, so it
-    // is not a reader; dz and the map still share the value.
-    let rc = run_config("handed");
-    let on = planned_with("switching", &rc, |m| {
-        switch_y(&mut m["models"]["Y"]["equations"], "y")
-    });
-    let p = plan_json(&on);
-    let readers = p["handed"][0]["readers"].as_object().unwrap();
-    assert!(!readers.contains_key("derived/dy.rhs.esm"));
-    assert!(readers.contains_key("derived/dz.rhs.esm"));
-    assert!(readers.contains_key("derived/hold.map.esm"));
+/// Plans `rc` with dy's right-hand side switched at y = 0.5, checks that
+/// the results are those with the pass off, and says whether dy reads the
+/// value handed on; dz and the map do in every case.
+fn dy_reads(name: &str, rc: &Value) -> bool {
+    let edit = |m: &mut Value| switch_y(&mut m["models"]["Y"]["equations"], "y");
+    let on = planned_with(name, rc, edit);
     let mut off_rc = rc.clone();
     off_rc["passes"] = json!({"handed_observeds": false});
-    let off = planned_with("switching_off", &off_rc, |m| {
-        switch_y(&mut m["models"]["Y"]["equations"], "y")
-    });
-    assert_eq!(outputs(&on), outputs(&off));
+    let off = planned_with(&format!("{name}_off"), &off_rc, edit);
+    assert_eq!(outputs(&on), outputs(&off), "{name}");
+    let p = plan_json(&on);
+    let readers = p["handed"][0]["readers"].as_object().unwrap();
+    assert!(readers.contains_key("derived/dz.rhs.esm"));
+    assert!(readers.contains_key("derived/hold.map.esm"));
+    readers.contains_key("derived/dy.rhs.esm")
+}
 
-    // A plan whose reader has switching surfaces it locates is refused at
-    // load.
-    let base = planned("switching_base", &run_config("handed"));
+/// An adaptive explicit leaf of dy.
+fn adaptive_dy() -> Value {
+    json!({"leaf": "dy", "alg": "Tsit5", "control": {"reltol": 1e-8, "abstol": 1e-10}})
+}
+
+#[test]
+fn a_switched_operator_of_a_fixed_step_leaf_reads_handed_values() {
+    // The leaf has a `dt`, so it locates no surface and evaluates the
+    // `ifelse` as written.
+    assert!(dy_reads("switching_fixed", &run_config("handed")));
+}
+
+#[test]
+fn an_operator_that_locates_switching_surfaces_never_reads_handed_values() {
+    // Its surfaces are located from its right-hand side as written.
+    let mut rc = run_config("handed");
+    rc["schedule"]["sequence"][1] = adaptive_dy();
+    assert!(!dy_reads("switching_adaptive", &rc));
+    // Without the `ifelse` it is a reader.
+    let base = planned("switching_base", &rc);
+    let p = plan_json(&base);
+    assert!(p["handed"][0]["readers"]
+        .get("derived/dy.rhs.esm")
+        .is_some());
+
+    // A plan whose reader has switching surfaces an adaptive leaf locates
+    // is refused at load.
     let bad = tmp("switching_bad");
     copy_dir(&base, &bad);
     let rp = bad.join("derived/dy.rhs.esm");
