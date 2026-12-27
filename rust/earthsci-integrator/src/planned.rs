@@ -42,6 +42,7 @@ use earthsci_integrator_solvers::linalg::{
     CellBlockLayout, ColumnAxis, ColumnLayout, ColumnVar, PreparedScatter, ReducedScatter,
     SparseBlockMatrix,
 };
+use earthsci_integrator_solvers::static_block::StaticBlockPattern;
 use earthsci_integrator_solvers::tableau::{tableau, Family};
 use serde_json::{json, Value};
 use std::borrow::Cow;
@@ -513,6 +514,10 @@ pub(crate) struct ColumnPoints {
 /// A cell block layout and the storage offsets resolved for one leaf operator.
 pub(crate) type BlockOffsets = (Arc<CellBlockLayout>, Vec<(usize, usize)>);
 
+/// The pattern and number of cells of a leaf's `static_block_lu` storage, and
+/// the offsets in it resolved for one operator; `None` when they cannot be.
+pub(crate) type StaticOffsets = (Arc<StaticBlockPattern>, usize, Option<Vec<(usize, usize)>>);
+
 /// Where the Jacobian's band-field values are accumulated for this leaf.
 /// A column layout is immutable, so its offsets can be resolved once.
 enum JacScatter<'a, T> {
@@ -521,6 +526,8 @@ enum JacScatter<'a, T> {
     Indexed(&'a mut MatrixStorage<T>, &'a [(usize, usize, usize)]),
     /// Sparse blocks with dense storage, at offsets resolved once.
     Offsets(&'a mut SparseBlockMatrix<T>, &'a [(usize, usize)]),
+    /// Blocks of one fixed pattern, at offsets resolved once.
+    Static(&'a mut [T], &'a [(usize, usize)]),
 }
 
 impl<'a, T: Scalar> JacScatter<'a, T> {
@@ -554,7 +561,7 @@ impl<'a, T: Scalar> JacScatter<'a, T> {
 
     fn add(&mut self, value: impl Fn(usize) -> T) {
         match self {
-            Self::Column(data, points) => {
+            Self::Column(data, points) | Self::Static(data, points) => {
                 for &(k, offset) in points.iter() {
                     data[offset] += value(k);
                 }
@@ -4491,6 +4498,33 @@ impl PlannedOperator {
             return false;
         };
         self.assemble(u, p, t, JacScatter::Offsets(matrix, offsets));
+        true
+    }
+
+    /// Assemble into blocks of one fixed pattern, resolving offsets once per
+    /// pattern. With a point outside it, use the ordinary indexed path and its
+    /// value-dependent check.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn jac_static_blocks<T: Scalar>(
+        &self,
+        (ncells, pattern, data): (usize, &Arc<StaticBlockPattern>, &mut [T]),
+        leaf_dofs: Option<&[usize]>,
+        u: &[T],
+        p: &[f64],
+        t: f64,
+        cache: &mut Option<StaticOffsets>,
+    ) -> bool {
+        if (cache.as_ref()).is_none_or(|(q, n, _)| !Arc::ptr_eq(q, pattern) || *n != ncells) {
+            let offsets = match leaf_dofs {
+                Some(dofs) => pattern.offsets(ncells, self.leaf_points(dofs)),
+                None => pattern.offsets(ncells, self.points.iter().copied()),
+            };
+            *cache = Some((Arc::clone(pattern), ncells, offsets));
+        }
+        let Some((_, _, Some(offsets))) = cache else {
+            return false;
+        };
+        self.assemble(u, p, t, JacScatter::Static(data, offsets));
         true
     }
 

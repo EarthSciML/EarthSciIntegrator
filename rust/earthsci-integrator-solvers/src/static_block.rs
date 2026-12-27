@@ -242,6 +242,28 @@ impl StaticBlockPattern {
         self.slots.get(&(row * self.n + col)).copied()
     }
 
+    /// Resolves each `(entry, row, column)` point of `ncells` blocks to
+    /// `(entry, offset)` in their storage, the cells innermost
+    /// ([`crate::linalg::MatrixStorage::StaticBlock`]). `None` when a point
+    /// is no entry of the pattern: such a point may only add zero, which
+    /// [`crate::linalg::MatrixStorage::add`] checks at each value.
+    pub fn offsets(
+        &self,
+        ncells: usize,
+        points: impl Iterator<Item = (usize, usize, usize)>,
+    ) -> Option<Vec<(usize, usize)>> {
+        points
+            .map(|(k, row, col)| {
+                let c = row % ncells;
+                if c != col % ncells {
+                    return None;
+                }
+                let slot = self.slot(row / ncells, col / ncells)?;
+                Some((k, slot * ncells + c))
+            })
+            .collect()
+    }
+
     /// The slot of each pivot's diagonal.
     pub(crate) fn diagonal(&self) -> &[usize] {
         &self.diag
@@ -817,6 +839,22 @@ mod tests {
         b[2 * n + 3] = 1e300;
         b[3 * n + 2] = 1e300;
         assert!(!lu.factor_one(&b));
+    }
+
+    #[test]
+    fn offsets_are_those_add_writes_to() {
+        let pattern = Arc::new(StaticBlockPattern::new(3, &[2, 0, 1], [(0, 2), (1, 0)]).unwrap());
+        let points = [(5, 0, 0), (4, 1, 5), (3, 2, 0), (7, 3, 3), (4, 1, 5)];
+        let offsets = pattern.offsets(2, points.into_iter()).unwrap();
+        for (&(k, row, col), &(source, at)) in points.iter().zip(&offsets) {
+            let mut m = crate::linalg::MatrixStorage::<f64>::static_block(2, pattern.clone());
+            m.add(row, col, 1.0);
+            assert_eq!(source, k);
+            assert_eq!(m.data().iter().position(|&v| v != 0.0), Some(at));
+        }
+        // Between two cells, and outside the pattern.
+        assert!(pattern.offsets(2, [(0, 0, 1)].into_iter()).is_none());
+        assert!(pattern.offsets(2, [(0, 2, 4)].into_iter()).is_none());
     }
 
     #[test]
