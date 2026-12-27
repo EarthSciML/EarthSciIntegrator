@@ -31,3 +31,7 @@ must survive in the initial-state document. With `ic(u) = 2`, z starts at
 `indexed.esm` exercises dependency discovery on the flattened model. For
 `ic(u) = start`, only the definition of cell 1 reads `s`. The definition
 of cells 2–3 must leave that dependency intact.
+
+It exercises the search only and has no plan. Both planners refuse a model
+whose data is read through an array defined by several equations: "Scoped
+reference 'Store.s' cannot be resolved".

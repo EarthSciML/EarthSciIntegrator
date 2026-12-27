@@ -60,8 +60,21 @@ using JSON
             cp(joinpath(held, "split.run.json"), cfg)
             out = joinpath(dir, "plan")
             ESI.write_plan(ESI.plan(cfg), out)
-            pp = ESI.plan_problem(out)
+            # At the placeholder T the square root is NaN, not an error, so
+            # only a count of the evaluations while loading shows that the
+            # held values are not evaluated there first.
+            layout = ESI._ProfileLayout("", NTuple{3, String}[], Dict{String, ESI._ProfileNode}())
+            ESI.profile_reset!()
+            ESI.profile_enable!()
+            pp, evaluated = try
+                loaded = task_local_storage(() -> ESI.plan_problem(out), :esi_profile_layout, layout)
+                loaded, Dict(k => d.evaluations for (k, d) in ESI._PROFILE[].documents)
+            finally
+                ESI.profile_enable!(false)
+                ESI.profile_reset!()
+            end
             @test pp.prob.operators["pbl"].held.initial == [[2.0]]
+            @test sum(n for ((path, _), n) in evaluated if occursin("pbl.held", path); init = 0) == 1
         end
     end
 
