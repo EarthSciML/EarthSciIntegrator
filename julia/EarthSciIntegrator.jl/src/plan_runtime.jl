@@ -423,6 +423,13 @@ struct CellReadBlock
     strides::Vector{Int}
 end
 
+# A document's state blocks at a cell: `all`, those its output holds, and
+# `read`, those whose values its program reads.
+struct CellBlocks
+    all::Vector{CellReadBlock}
+    read::Vector{CellReadBlock}
+end
+
 """
     DocSlots
 
@@ -523,7 +530,7 @@ mutable struct PlanDocument
     # Shared by solves restricted to groups. The inverse depends on the
     # model-to-layout binding, and the block geometry on the cell sets.
     const cell_bindings::Vector{Tuple{Union{Nothing, Vector{Int}}, Vector{Int}}}
-    const cell_blocks::Dict{Vector{String}, Union{Nothing, Vector{CellReadBlock}}}
+    const cell_blocks::Dict{Vector{String}, Union{Nothing, CellBlocks}}
 
     # The fields in order. The default constructor would be compiled for the
     # program's and the Problem's types, again for each document.
@@ -938,7 +945,7 @@ function build_flat_document(
     return PlanDocument(
         String(path), prog, nslots, Int[], Int[], ArrayInputs(), slots, Float64.(u0), threads, DocWorkspace[w], DocWorkspace[], ReentrantLock(), nothing, nothing,
         prob.f!, prob, keep ? flat : nothing, source, projection_prepared, load_builds, baked, fpnames, Int[], Ref{Any}(nothing), builds,
-        Tuple{Union{Nothing, Vector{Int}}, Vector{Int}}[], Dict{Vector{String}, Union{Nothing, Vector{CellReadBlock}}}()
+        Tuple{Union{Nothing, Vector{Int}}, Vector{Int}}[], Dict{Vector{String}, Union{Nothing, CellBlocks}}()
     )
 end
 

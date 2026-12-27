@@ -734,7 +734,7 @@ end
     # fills just the slots used by this cell reader.
     reader = SG.with_handed(F.observeds, [(1, 1, "FrozenEval.frozen_1")], "cell reader")
     U = fill(NaN, reader.nslots)
-    blocks = SG.cell_read_blocks(reader, ["cell"])
+    blocks = SG.cell_state_blocks(reader, ["cell"]).all
     store = SG.handed_store()
     store.spans[1] = full
     try
@@ -764,7 +764,11 @@ end
     producer = SG.observed_eval("handed", "handed", raw, layout, String[])
     full = SG.frozen_values(producer, collect(1.0:n), Float64[], 0.0)
     reader = SG.with_handed(producer.observeds, [(1, 1, "FrozenEval.frozen_1")], "cell reader")
-    blocks = SG.cell_read_blocks(reader, ["cell"])
+    # The document writes the frozen observed and reads the state: an
+    # evaluation at a cell fills only the state.
+    blocks = SG.cell_state_blocks(reader, ["cell"]).all
+    @test [b.base for b in SG.cell_read_blocks(reader, ["cell"])] == [first(SG.block_slots(reader.slots, "Z.x"))]
+    @test length(blocks) == 2
     cells = reshape(collect(Int32(2):Int32(2):Int32(n)), 1, :)
     active = axes(cells, 2)
     U = fill(NaN, reader.nslots)
