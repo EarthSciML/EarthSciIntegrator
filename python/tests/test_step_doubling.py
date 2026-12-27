@@ -176,7 +176,7 @@ def test_what_a_tolerance_cannot_have():
     for options, child, error, match in (
         ({"reuse_jacobian": True}, ros3, ConfigError, "reuse_jacobian needs ROS2"),
         ({"reuse_jacobian": "trial"}, ros3, UnsupportedError, "reuse_jacobian 'trial'"),
-        ({"locate": ("mix",), "hold": ("mix",)}, ros3, UnsupportedError, "tolerance.locate"),
+        ({"locate": ("mix",), "hold": ("mix",)}, ros3, ConfigError, "no switching functions"),
         ({"hold": ("other",)}, ros3, ConfigError, "no leaf of its child reads"),
         ({}, MapNode(id="relax", operator="relax"), ConfigError, "needs a leaf"),
     ):

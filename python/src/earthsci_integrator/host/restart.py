@@ -16,6 +16,7 @@ from typing import Any
 import numpy as np
 
 from ..errors import ConfigError, RunError
+from ..kernels.location import LocationCounts
 from ..output_checks import describe
 from ..program.context import BuildContext
 from ..schedule import OutputSink, SplitExplicitNode, StepOptions, walk
@@ -27,6 +28,9 @@ FORMAT = "earthsci-integrator-restart"
 VERSION = 1
 PRODUCER = "python"
 _NO_SOLVES = SolveCounts()
+_NO_LOCATIONS = LocationCounts()
+_OF_NODES = ("solves", "locations")
+"""The fields of `Counts` that have fields of their own."""
 _NAME = re.compile(r"restart_([0-9]+)\.msgpack")
 
 
@@ -40,11 +44,15 @@ class Counts:
     jacobians: int = 0
     factorizations: int = 0
     solves: SolveCounts = _NO_SOLVES
+    locations: LocationCounts = _NO_LOCATIONS
 
     def __add__(self, other: "Counts") -> "Counts":
-        own = {name: n + getattr(other, name) for name, n in vars(self).items() if name != "solves"}
-        both = zip(self.solves, other.solves, strict=True)
-        return Counts(**own, solves=SolveCounts(*map(sum, both)))
+        own = {n: getattr(self, n) + getattr(other, n) for n in vars(self) if n not in _OF_NODES}
+        return Counts(
+            **own,
+            solves=SolveCounts(*map(sum, zip(self.solves, other.solves, strict=True))),
+            locations=LocationCounts(*map(sum, zip(self.locations, other.locations, strict=True))),
+        )
 
 
 @dataclass(frozen=True, kw_only=True, eq=False)
@@ -128,7 +136,10 @@ def write_file(
 ) -> Path:
     """Write a restart file, which has its name only once it is complete and on the disk."""
     path = directory / file_name(point.checkpoint.macro_index)
-    counts = {**vars(point.counts), "solves": point.counts.solves._asdict()}
+    counts = {
+        name: count._asdict() if name in _OF_NODES else count
+        for name, count in vars(point.counts).items()
+    }
     content = {
         "format": FORMAT,
         "version": VERSION,
@@ -200,8 +211,11 @@ def read_file(
             [t for t in each if t <= checkpoint.t] for each in (content["times"], times)
         )
         counts = Counts(
-            **{name: int(content[name]) for name in vars(Counts()) if name != "solves"},
+            **{name: int(content[name]) for name in vars(Counts()) if name not in _OF_NODES},
             solves=SolveCounts(**{k: int(content["solves"][k]) for k in SolveCounts._fields}),
+            locations=LocationCounts(
+                **{k: int(content["locations"][k]) for k in LocationCounts._fields}
+            ),
         )
         records = tuple((s["path"], s["group"], int(s["records"])) for s in content["sinks"])
     except (KeyError, TypeError, ValueError) as error:

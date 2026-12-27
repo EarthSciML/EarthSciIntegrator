@@ -190,28 +190,31 @@ class StepDoubling:
             after, error = self._trial(
                 before, local, passed, (t, middle, end), interval.macro_dt, inputs
             )
-            divisor = jnp.clip(
-                error ** (1 / (self.order + 1)) / _SAFETY, _LEAST_DIVISOR, _LARGEST_DIVISOR
-            )
-            size = end - t
             accepted = error <= 1.0
             last = end >= interval.t1
             records = lax.cond(
                 accepted,
-                lambda records: self._recorded(records, (t, middle, end), last),
+                lambda records: self.recorded(records, (t, middle, end), last),
                 lambda records: records,
                 after.records,
             )
             return Pair(
-                _restored(after._replace(records=records), before, ~accepted),
+                restored(after._replace(records=records), before, ~accepted),
                 end,
-                jnp.where(jnp.isfinite(error), size / divisor, size * _REJECTED_BY_NAN),
+                self.next_size(end - t, error),
                 pair.trials + 1,
                 accepted,
             )
 
         start = Pair(carry, t, proposal, jnp.int32(0), jnp.bool_(False))
         return lax.while_loop(keep_going, attempt, start)
+
+    def next_size(self, size: jax.Array, error: jax.Array) -> jax.Array:
+        """Return the size to try after a trial of a `size` with an `error`."""
+        divisor = jnp.clip(
+            error ** (1 / (self.order + 1)) / _SAFETY, _LEAST_DIVISOR, _LARGEST_DIVISOR
+        )
+        return jnp.where(jnp.isfinite(error), size / divisor, size * _REJECTED_BY_NAN)
 
     def _trial(
         self,
@@ -232,7 +235,7 @@ class StepDoubling:
             carry: Carry, which: tuple[jax.Array, jax.Array, jax.Array]
         ) -> tuple[Carry, jax.Array]:
             number, begin, end = which
-            carry = _restored(carry, start, number == 1)
+            carry = restored(carry, start, number == 1)
             carry, own = lax.cond(
                 number == 2,
                 lambda carry: self.staged.lead(carry, local, begin, inputs),
@@ -250,7 +253,7 @@ class StepDoubling:
         error = error_norm(halves - whole, start.u[self.positions], halves, self.tolerances)
         return after, error
 
-    def _recorded(
+    def recorded(
         self, records: Records, times: tuple[jax.Array, jax.Array, jax.Array], last: jax.Array
     ) -> Records:
         """Return the records with the two halves of an accepted trial."""
@@ -267,7 +270,7 @@ class StepDoubling:
         return records
 
 
-def _restored(carry: Carry, start: Carry, which: jax.Array) -> Carry:
+def restored(carry: Carry, start: Carry, which: jax.Array) -> Carry:
     """Return `carry` with all that a trial changes as it is in `start`, if `which` holds.
 
     The work done remains, and so do the values that leaves hold over the trial, the first fault
@@ -318,7 +321,6 @@ def _check(node: SubcycleNode, leaves: list[LeafNode], context: BuildContext) ->
     tolerance = node.tolerance
     assert tolerance is not None
     for construct, present in {
-        "a subcycle with tolerance.locate": bool(tolerance.locate),
         "a subcycle with tolerance.reuse_jacobian 'trial'": tolerance.reuse_jacobian == "trial",
         "uses_increment of a leaf in a subcycle with tolerance": any(
             leaf.uses_increment for leaf in leaves

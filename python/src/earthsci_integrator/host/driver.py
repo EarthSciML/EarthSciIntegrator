@@ -20,6 +20,7 @@ from ..clock import (
     segment_inputs,
 )
 from ..errors import ConfigError, ForcingReadError, RunError, UnsupportedError
+from ..kernels.location import LocationCounts
 from ..numerics import require_64_bit
 from ..operators.interface import Forcing
 from ..parts import cut_into_parts
@@ -174,6 +175,7 @@ class Stepper:
             jacobians=int(factored + np.sum(work.jacobians)),
             factorizations=int(factored + np.sum(work.factorizations)),
             solves=SolveCounts(*(int(np.sum(count)) for count in jax.device_get(counts.solves))),
+            locations=LocationCounts(*map(int, jax.device_get(counts.locations))),
         )
 
     def run(
@@ -780,6 +782,9 @@ def describe_failure(status: Status, context: BuildContext) -> Failure:
         )
         if problem.explain_check is not None:
             what += ": " + problem.explain_check(number, int(status.check), details)
+    elif code == ReturnCode.LocationFailure.name:
+        low, high = np.asarray(status.details)[:2].view(np.float64).tolist()
+        what += f" (the regime switch is in ({low}, {high}], wider than the location tolerance)"
     elif code == ReturnCode.SolveFailure.name:
         what += describe_invalid(status, context)
     where = f"schedule node {node!r}" + ("" if unit is None else f", unit {unit}")

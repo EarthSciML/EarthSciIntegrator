@@ -553,6 +553,7 @@ def test_the_fields_of_a_file(tmp_path):
         "integrals": [],
     }
     assert raw.pop("solves") == result.solves._asdict()  # all are zero
+    assert raw.pop("locations") == result.locations._asdict()
     for name in ("accepted", "rejected", "rhs_calls", "jacobians", "factorizations"):
         assert 0 <= raw.pop(name) <= getattr(result, name)
     del raw["checkpoint"]
