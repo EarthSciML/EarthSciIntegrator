@@ -15,6 +15,30 @@ step is ordinary when `h + tol < d`; otherwise it is a stop step of size
     return min(h, d), true
 end
 
+# A step size with a tangent (spec/adjoint.md §2.3): a stop step ends at `ts`,
+# whatever its start, so its size moves against the start.
+@inline function stop_rule(t::T, h::T, ts::Float64) where {T <: ForwardDiff.Dual}
+    v, isstop = stop_rule(_f64(t), _f64(h), ts)
+    return isstop ? T(v, ForwardDiff.partials(ts - t)) : h, isstop
+end
+
+"""
+    at_recorded(h, t, steps, n) -> h
+
+`h`, the size of an attempt that may become accepted step `n`, with the value
+recorded in `steps` when the two agree to a relative 1e-6, or to the
+tolerance a crossing is located to (spec/methods.md §16.6), its tangent kept.
+A document's dual evaluation may differ from the run's in the last bits
+(spec/operator-interface.md §9), and so may the sizes computed from it; this
+keeps the difference from growing over the steps.
+"""
+at_recorded(h, t, ::Nothing, n) = h
+function at_recorded(h::T, t, steps, n) where {T <: ForwardDiff.Dual}
+    n <= length(steps) || return h
+    v = steps[n][2]
+    return abs(_f64(h) - v) <= max(1.0e-6 * abs(v), 100 * eps(abs(_f64(t)))) ? T(v, ForwardDiff.partials(h)) : h
+end
+
 """The first stop strictly after `t`; `stops` is sorted and ends with the interval end."""
 @inline function next_stop(stops::Vector{Float64}, t::Float64)
     for s in stops
@@ -47,12 +71,12 @@ proposal_base(hc, h, isstop::Bool, prev_accepted::Bool, t, dtmin, dtmax) =
 A forward leaf invocation's result: end state, its tape record, the number of
 right-hand-side evaluations, and the states at interior stops.
 """
-struct LeafOutcome
-    u::Vector{Float64}
+struct LeafOutcome{T <: Real}
+    u::Vector{T}
     record::LeafRecord
     nf::Int
-    interior::Vector{Tuple{Float64, Vector{Float64}}}
-    q::Float64          # the increment of the integrated functional over the invocation (0 without one)
+    interior::Vector{Tuple{Float64, Vector{T}}}
+    q::T                # the increment of the integrated functional over the invocation (0 without one)
 end
 
 _domain_violation(leaf::LeafNode, u) = any(j -> u[j] < 0, leaf.nonnegative)
@@ -152,32 +176,82 @@ so nothing reads the value. A property of the plan, fixed when it is loaded.
 """
 needs_end_value(leaf::LeafNode, isroot::Bool) = isroot || !(leaf.dt === :step || leaf.dt === :accumulated)
 
+# A vector's values, for the switching decisions, which are taken on them.
+_values(x) = eltype(x) <: Float64 ? x : map(primal, x)
+
 """
-    leaf_forward(leaf, cs, u, p, ta, tb, path, Δmacro, stops; sample, end_value, step_params) -> LeafOutcome
+    crossing_size(leaf, sw, mon, u, p, t, hi, step) -> h
+
+The size `hi` of an event step (spec/methods.md §16.6) with its tangent
+(spec/adjoint.md §2.3). The step from `(u, t)` ends where the switching
+function `g` of the surface it reaches is 0, so with `τ = t + h` its end,
+`dτ = -(dg at τ held) / (dg/dτ)`, both through the step, and `dh = dτ - dt`.
+Where no moving input reaches `g` at a held `τ`, the crossing's time is fixed,
+whatever its rate. `step(u, p, x)` takes the step of size `x`.
+"""
+function crossing_size(leaf, sw, mon, u::Vector{T}, p, t::T, hi::Float64, step) where {T <: ForwardDiff.Dual}
+    ended = -ForwardDiff.partials(t)
+    refuse(why) = throw(
+        UnsupportedError(
+            "sensitivities with dt_tangents = true: the time at which leaf $(leaf.id) crosses a switching surface " *
+                "after t = $(_f64(t)) has no derivative: $why (spec/adjoint.md §2.3)"
+        )
+    )
+    function g(u, p, t, h)
+        end_ = step(u, p, t, h)
+        end_ === nothing && refuse("the step to it fails")
+        return with_step_start(() -> switching_values(sw, end_, p, t + h), t)
+    end
+    held = g(u, p, t, T(hi, ended))
+    # The surface reached first, the smallest monitor (§16.6).
+    at = [i for i in eachindex(held) if mon[i] >= 0]
+    i = argmin(i -> sw.mode.side[i] * _f64(held[i]), at)
+    moved = ForwardDiff.partials(held[i])
+    iszero(moved) && return T(hi, ended)
+    # The size alone moves: no tangent in the state, parameters, data or start.
+    still(x) = T.(_values(x))
+    alone = T(hi, ForwardDiff.Partials(ntuple(_ -> 1.0, Val(ForwardDiff.npartials(T)))))
+    rate = task_local_storage(FORCING_TANGENT_KEY, nothing) do
+        task_local_storage(:esi_crossing_rate, true) do
+            ForwardDiff.partials(g(still(u), still(p), T(_f64(t)), alone)[i])[1]
+        end
+    end
+    (iszero(rate) || !isfinite(rate)) && refuse("the switching function's rate there is $rate")
+    return T(hi, ended - moved / rate)
+end
+
+"""
+    leaf_forward(leaf, cs, u, p, ta, tb, path, Δmacro, stops; sample, end_value, step_params, recorded) -> LeafOutcome
 
 Advance `leaf` over `[ta, tb]` from `u` with its controller (state `cs`,
 persistent across invocations). `stops` are the stops inside the interval,
 sorted, ending with `tb` (spec/methods.md §10). `p` already has the `node` and
 `macro` bindings applied. When supplied, `step_params(h)` provides the
 parameters with the leaf step binding for an attempt of size `h`.
+
+With `cs`, `u0` and `p` in dual numbers, the step sizes, the times and the
+controller carry tangents: the adaptive map of spec/adjoint.md §2.3. Every
+decision is taken on the values, so the steps are the ones of the run in f64,
+whose accepted steps `recorded` gives ([`at_recorded`](@ref)).
 """
 function leaf_forward(
-        leaf::LeafNode, cs::ControllerState, u0::Vector{Float64}, p, ta::Float64, tb::Float64,
-        path::String, Δmacro::Float64, stops::Vector{Float64}; sample = nothing, end_value::Bool = true, step_params = nothing
-    )
+        leaf::LeafNode, cs::StepController{T}, u0::Vector{T}, p, ta::Float64, tb::Float64,
+        path::String, Δmacro::Float64, stops::Vector{Float64}; sample = nothing, end_value::Bool = true, step_params = nothing,
+        recorded = nothing
+    ) where {T <: Real}
     held = any(holds, leaf.ops.ops)
     function advance(workspace)
-        integrate() = _leaf_forward(leaf, cs, u0, p, ta, tb, path, Δmacro, stops, held, workspace, sample, end_value, step_params)
+        integrate() = _leaf_forward(leaf, cs, u0, p, ta, tb, path, Δmacro, stops, held, workspace, sample, end_value, step_params, recorded)
         return held ? with_held_inputs(integrate) : integrate()
     end
     m = leaf.method
-    if m isa ShuOsherERK || (m isa RosenbrockMethod && leaf.linsolve.kind in (:block_lu, :static_block_lu) && structure(leaf.ops) isa Union{BlockDiagonalStructure, CellBlockStructure} && eltype(p) === Float64)
+    if T === Float64 && (m isa ShuOsherERK || (m isa RosenbrockMethod && leaf.linsolve.kind in (:block_lu, :static_block_lu) && structure(leaf.ops) isa Union{BlockDiagonalStructure, CellBlockStructure} && eltype(p) === Float64))
         return with_workspace(advance, m)
     end
     return advance(nothing)
 end
 
-function _leaf_forward(leaf, cs, u0, p, ta, tb, path, Δmacro, stops, held, workspace, sample, end_value::Bool, step_params)
+function _leaf_forward(leaf, cs::StepController{T}, u0, p, ta, tb, path, Δmacro, stops, held, workspace, sample, end_value::Bool, step_params, recorded) where {T}
     tab = leaf.tab
     adaptive = is_adaptive(leaf)
     cc = tab.controller
@@ -185,18 +259,18 @@ function _leaf_forward(leaf, cs, u0, p, ta, tb, path, Δmacro, stops, held, work
     dtmax = something(leaf.dtmax, Δ)
     dtmin = leaf.dtmin
     rec = LeafRecord(path, ta, Δ, NTuple{2, Float64}[], 0, 0, "Success", Pair{Int, Vector{Int}}[])
-    interior = Tuple{Float64, Vector{Float64}}[]
+    interior = Tuple{Float64, Vector{T}}[]
     u = copy(u0)
-    t = ta
+    t = convert(T, ta)
     nf = 0
-    qint = 0.0          # the integrated functional's increment (`q` is the controller's factor below)
+    qint = zero(T)      # the integrated functional's increment (`q` is the controller's factor below)
     # spec/methods.md §3.3: the stored first-same-as-last value f(u_{n+1}) is
     # invalid at entry to every invocation. It was evaluated with the "leaf"
     # bindings of the step that produced it (size `fsal_h`), so with any such
     # binding only a step of that same size reuses it, as in the Rust
     # implementation; leaf_replay makes the same choice.
     fsal = nothing
-    fsal_h = NaN
+    fsal_h = convert(T, NaN)
     lb = filter(b -> b.second === :leaf, leaf.bindings)
     leaf_bound = !isempty(lb)
     pstep(h) = step_params === nothing ? apply_bindings(p, lb, h, 0.0, 0.0) : step_params(h)
@@ -207,7 +281,8 @@ function _leaf_forward(leaf, cs, u0, p, ta, tb, path, Δmacro, stops, held, work
     ctx = leaf.method isa RosenbrockMethod ? rosenbrock_context(leaf, sw) : nothing
     swops = sw === nothing ? leaf.ops : Switched(leaf.ops, sw)
     fsw(pp) = (out, x, τ) -> eval_rhs!(out, swops, x, pp, τ)
-    mon = sw === nothing ? Float64[] : sw_begin!(sw, u, p, ta, Δ)
+    mon = sw === nothing ? Float64[] : sw_begin!(sw, _values(u), _values(p), ta, Δ)
+    sw === nothing || T === Float64 || check_differentiable_mode(sw)
     # A located crossing (§16.6): the step's start and the bracket (lo, hi]
     # of sizes its first crossing lies in.
     event = nothing
@@ -244,7 +319,7 @@ function _leaf_forward(leaf, cs, u0, p, ta, tb, path, Δmacro, stops, held, work
             nf += n0
         end
     end
-    hctrl = adaptive ? cs.h : NaN
+    hctrl = adaptive ? cs.h : convert(T, NaN)
     iter = 0
     # Whether the leaf's previous attempt was accepted. An invocation ends on an
     # accepted step, so at entry this is whether the leaf has accepted a step:
@@ -259,21 +334,22 @@ function _leaf_forward(leaf, cs, u0, p, ta, tb, path, Δmacro, stops, held, work
     istop = 1
     while true
         # Record states at interior stops already reached.
-        while istop < length(stops) && stops[istop] <= t
-            if stops[istop] == t
-                sample === nothing ? push!(interior, (t, copy(u))) : sample(t, u)
+        while istop < length(stops) && stops[istop] <= _f64(t)
+            if stops[istop] == _f64(t)
+                sample === nothing ? push!(interior, (_f64(t), copy(u))) : sample(_f64(t), u)
             end
             istop += 1
         end
-        t >= tb && break
+        _f64(t) >= tb && break
         ts = stops[istop]
-        hc0 = adaptive ? fix_dt_at_bounds(hctrl, t, dtmin, dtmax) : fixed_dt(leaf, Δ)
+        hc0 = adaptive ? fix_dt_at_bounds(hctrl, t, dtmin, dtmax) : convert(T, fixed_dt(leaf, Δ))
         # After a located crossing, the step from its start is at most the
         # bracket's end; one longer than its start is the event step.
-        ev = (event !== nothing && event[1] == t && event[3] <= hc0) ? event : nothing
-        hc = ev === nothing ? hc0 : ev[3]
+        ev = (event !== nothing && event[1] == _f64(t) && event[3] <= hc0) ? event : nothing
+        hc = ev === nothing ? hc0 : convert(T, ev[3])
         h, isstop = stop_rule(t, hc, ts)
         is_event = ev !== nothing && h > ev[2]
+        h = at_recorded(h, t, recorded, rec.accepted + 1)
         iter += 1
         # Limits and return codes (spec/methods.md §12), checked before the attempt
         # in OrdinaryDiffEq's order (SciMLBase `check_error`). A step sized by
@@ -286,7 +362,7 @@ function _leaf_forward(leaf, cs, u0, p, ta, tb, path, Δmacro, stops, held, work
             rec.retcode = "MaxIters"
             break
         elseif adaptive && ev === nothing && dtmin > 0 && h <= dtmin &&
-                !(kpp_rule && iter == 1 && h == dtmin) && (!prev_accepted || t + h < ts)
+                !(kpp_rule && iter == 1 && _f64(h) == dtmin) && (!prev_accepted || t + h < ts)
             rec.retcode = "DtLessThanMin"
             break
         elseif adaptive && !prev_accepted && h <= eps(abs(t))
@@ -295,12 +371,13 @@ function _leaf_forward(leaf, cs, u0, p, ta, tb, path, Δmacro, stops, held, work
         end
         if isstop && h < eps(abs(t))
             # A stop step shorter than eps(|t|) is accepted without computing it.
-            push!(rec.steps, (t, h))
+            push!(rec.steps, (_f64(t), _f64(h)))
             rec.accepted += 1
             if sw !== nothing
-                mon, _ = sw_after_step!(sw, mon, u, p, t, ts, h)
+                mon, _ = sw_after_step!(sw, mon, _values(u), _values(p), _f64(t), ts, _f64(h))
+                T === Float64 || check_differentiable_mode(sw)
             end
-            t = ts
+            t = convert(T, ts)
             fsal = nothing
             hist = nothing
             prev_accepted = true
@@ -308,14 +385,14 @@ function _leaf_forward(leaf, cs, u0, p, ta, tb, path, Δmacro, stops, held, work
         end
         pp = pstep(h)
         # A frozen sum or held input can change at the step boundary.
-        k1 = (reuse_stage && fsal !== nothing && (!leaf_bound || fsal_h == h)) ? fsal : nothing
+        k1 = (reuse_stage && fsal !== nothing && (!leaf_bound || _f64(fsal_h) == _f64(h))) ? fsal : nothing
         freeze!(leaf.ops, u, pp, t, h)
         begin_attempt!(leaf.tol)
         res = forward_attempt(ctx, leaf, fsw, pp, u, t, h, k1, adaptive, hist, sw, adaptive, workspace, end_value)
         nf += res.nf
         # A shard unit's re-sharding signal (spec/partitioning.md §6.2): the
         # ratios of the attempt's error estimate, when it has a finite one.
-        adaptive && !res.newton_fail && !res.singular && add_cell_ratios!(leaf.tol, res.E)
+        adaptive && !res.newton_fail && !res.singular && add_cell_ratios!(leaf.tol, _f64(res.E))
         unew = res.u
         # A negative stage state under domain.check_stages is a violation whatever
         # on_violation says, since a stage cannot be clipped (spec/methods.md §11).
@@ -345,24 +422,29 @@ function _leaf_forward(leaf, cs, u0, p, ta, tb, path, Δmacro, stops, held, work
             # A singular W rejects as if E were 2 (spec/methods.md §4.2, §8.5),
             # whatever the PID factor for E = 2 would say.
             if !res.singular && accepts(leaf.controller, cc, E, q)
-                tnew = isstop ? ts : t + h
+                tnew = isstop ? convert(T, ts) : t + h
                 if sw !== nothing && !is_event &&
-                        sw_crossed(mon, with_step_start(() -> monitors(sw, unew, p, tnew), t))
+                        sw_crossed(mon, with_step_start(() -> monitors(sw, _values(unew), _values(p), _f64(tnew)), t))
                     # spec/methods.md §16.6: the step crosses a switching
                     # surface. It is not taken; the crossing is located and
                     # the next attempt ends there.
+                    # With tangents it is located on the values, as the run
+                    # did, and the end of the bracket then gets its own.
                     lo, hi = let u = u, t = t, hist = hist, fsal = fsal, fsal_h = fsal_h
-                        step = x -> begin
-                            kx = (reuse_stage && fsal !== nothing && (!leaf_bound || fsal_h == x)) ? fsal : nothing
-                            px = pstep(x)
+                        function step(u, p, t, x, stored)
+                            kx = (reuse_stage && stored !== nothing && (!leaf_bound || _f64(fsal_h) == _f64(x))) ? stored : nothing
+                            px = step_params === nothing ? apply_bindings(p, lb, x, 0.0, 0.0) : step_params(x)
                             held && freeze!(leaf.ops, u, px, t, x)
                             r = forward_attempt(ctx, leaf, fsw, px, u, t, x, kx, adaptive, hist, sw, false, workspace, end_value)
                             nf += r.nf
-                            r.newton_fail || r.singular ? nothing : r.u
+                            return r.newton_fail || r.singular ? nothing : r.u
                         end
-                        with_step_start(() -> sw_locate(sw, mon, p, h, t, step), t)
+                        uv, pv, kv = _values(u), _values(p), fsal === nothing ? nothing : _values(fsal)
+                        lo, hi = with_step_start(() -> sw_locate(sw, mon, pv, _f64(h), _f64(t), x -> step(uv, pv, _f64(t), x, kv)), t)
+                        T === Float64 || (hi = crossing_size(leaf, sw, mon, u, p, t, hi, (u, p, t, x) -> step(u, p, t, x, nothing)))
+                        lo, hi
                     end
-                    event = (t, lo, hi)
+                    event = (_f64(t), lo, hi)
                     continue
                 end
                 # The event step of a located crossing (§16.6) proposes from
@@ -395,8 +477,8 @@ function _leaf_forward(leaf, cs, u0, p, ta, tb, path, Δmacro, stops, held, work
         end
         # Accept.
         commit_frozen!(leaf.ops)
-        tnew = isstop ? ts : t + h
-        push!(rec.steps, (t, h))
+        tnew = isstop ? convert(T, ts) : t + h
+        push!(rec.steps, (_f64(t), _f64(h)))
         rec.accepted += 1
         clipped = false
         if leaf.on_violation === :clip && _domain_violation(leaf, unew)
@@ -409,13 +491,14 @@ function _leaf_forward(leaf, cs, u0, p, ta, tb, path, Δmacro, stops, held, work
         # stop, as OrdinaryDiffEq does; replay reproduces this (leaf_replay).
         fsal = (res.fsal !== nothing && !clipped) ? res.fsal : nothing
         # Never reused across a forcing epoch boundary (spec/operator-interface.md §8.4.1, D88).
-        forcing_boundary(leaf.ops, tnew) && (fsal = nothing)
+        forcing_boundary(leaf.ops, _f64(tnew)) && (fsal = nothing)
         fsal_h = h
         hist = (u, t)
         res.dq === nothing || (qint = qint + res.dq)
         u = unew
         if sw !== nothing
-            mon, changed = sw_after_step!(sw, mon, u, p, t, tnew, h)
+            mon, changed = sw_after_step!(sw, mon, _values(u), _values(p), _f64(t), _f64(tnew), _f64(h))
+            T === Float64 || check_differentiable_mode(sw)
             changed && (fsal = nothing)
         end
         t = tnew
@@ -423,6 +506,40 @@ function _leaf_forward(leaf, cs, u0, p, ta, tb, path, Δmacro, stops, held, work
     end
     adaptive && (cs.h = hctrl)
     return LeafOutcome(u, rec, nf, interior, qint)
+end
+
+"""
+    moving_leaf(leaf, controllers, u, p, rec, tb, path, Δmacro, stops; visit, end_value, qacc, qheld) -> u
+
+A leaf invocation of the adaptive map (spec/adjoint.md §2.3): the leaf's
+step loop again ([`leaf_forward`](@ref)) in the dual numbers of `u` and `p`,
+its controller in `controllers`, so the step sizes move with the inputs. The
+rejected attempts, which the tape does not hold and later sizes depend on,
+are taken again. The steps, rejections and clips must be the record's.
+"""
+function moving_leaf(
+        leaf::LeafNode, controllers::Dict{String, StepController{T}}, u, p, rec::LeafRecord, tb::Float64, path, Δmacro, stops;
+        visit = nothing, end_value::Bool = true, qacc = nothing, qheld = nothing
+    ) where {T}
+    cs = get!(() -> StepController{T}(leaf.tab.controller), controllers, leaf.id)
+    sample = visit === nothing ? Returns(nothing) : visit
+    out = leaf_forward(leaf, cs, convert(Vector{T}, u), p, rec.t, tb, path, Δmacro, stops; sample, end_value, recorded = rec.steps)
+    new = out.record
+    (new.retcode == "Success" && new.steps == rec.steps && new.rejected == rec.rejected && new.clips == rec.clips) ||
+        throw(
+        ReplayMismatchError(
+            "leaf $(leaf.id) ($path): with step sizes that move, the steps are not the recorded ones " *
+                "($(new.accepted) accepted, $(new.rejected) rejected, $(new.retcode); recorded $(rec.accepted), $(rec.rejected))" *
+                step_difference(new.steps, rec.steps)
+        )
+    )
+    qacc === nothing || leaf.ψ === nothing || (qacc[] = qacc[] + (qheld === nothing ? out.q : out.q + qheld))
+    return out.u
+end
+
+function step_difference(a, b)
+    k = findfirst(i -> a[i] != b[i], 1:min(length(a), length(b)))
+    return k === nothing ? "" : "; step $k is $(a[k]), recorded $(b[k])"
 end
 
 """
@@ -536,9 +653,8 @@ function _leaf_replay(leaf, u0, p, rec, stops, held; states, visit, qacc, qheld)
     # sliding step, which combines both sides, is refused.
     sw = leaf_switching(leaf, p)
     differentiating = states !== nothing || eltype(u) <: ForwardDiff.Dual || eltype(p) <: ForwardDiff.Dual
-    _primal(x) = eltype(x) <: Float64 ? x : map(primal, x)
     if sw !== nothing
-        mon = sw_begin!(sw, _primal(u), _primal(p), rec.t, rec.dt)
+        mon = sw_begin!(sw, _values(u), _values(p), rec.t, rec.dt)
     end
     swops = sw === nothing ? leaf.ops : Switched(leaf.ops, sw)
     lb = filter(b -> b.second === :leaf, leaf.bindings)
@@ -562,7 +678,7 @@ function _leaf_replay(leaf, u0, p, rec, stops, held; states, visit, qacc, qheld)
             # own entries (D279): no copy of `p` per step.
             sp = if sw !== nothing && differentiating
                 eltype(p) <: Float64 ? StepParams(p, pp, lb, held_shifts(sw, length(pp))) :
-                    StepParams(held_parameters(sw, _primal(pp)))
+                    StepParams(held_parameters(sw, _values(pp)))
             else
                 StepParams(p, pp, lb, Float64[])
             end
@@ -587,7 +703,7 @@ function _leaf_replay(leaf, u0, p, rec, stops, held; states, visit, qacc, qheld)
             hprev = h
         end
         if sw !== nothing
-            mon, changed = sw_after_step!(sw, mon, _primal(u), _primal(p), t, tnew, h)
+            mon, changed = sw_after_step!(sw, mon, _values(u), _values(p), t, tnew, h)
             changed && (tk1_next = nothing)
         end
         visit === nothing || visit(tnew, u)
