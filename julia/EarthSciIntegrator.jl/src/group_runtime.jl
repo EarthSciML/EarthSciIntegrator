@@ -1370,7 +1370,7 @@ function _shift_failure(err::RunFailure, shift)
     path = String(only(m.captures))
     shifted = _shift_path(path, shift)
     shifted === path && return err
-    return RunFailure(err.retcode, replace(err.msg, "($path)" => "($shifted)"; count = 1))
+    return RunFailure(err.retcode, replace(err.msg, "($path)" => "($shifted)"; count = 1), err.fixed_step)
 end
 
 """Group `γ`'s substeps under its limits (spec/methods.md §18.2)."""
@@ -1394,6 +1394,13 @@ function _group_limits!(run, ctx, node::GroupedSubcycleNode, γ, u, ta, tb, prof
         _profile_group_count(profiled, γ, (n, 0, 0))
     end
     return u, n
+end
+
+# `f()`, or the failure of a leaf in it whose step gave a non-finite state.
+_unless_unstable(f) = try
+    f()
+catch err
+    err isa RunFailure && err.fixed_step && err.retcode == "Unstable" ? err : rethrow()
 end
 
 const _GROUP_GAMMA = 0.9
@@ -1598,6 +1605,7 @@ function _group_tolerance!(run, ctx, node::GroupedSubcycleNode, γ, u, ta, tb, p
                 end
             end
             rejected_end = nothing
+            unstable = nothing         # the failure of the last trial with a non-finite state
             # Verify the error just before the switch before taking the event
             # pair across it.
             event = nothing
@@ -1611,7 +1619,11 @@ function _group_tolerance!(run, ctx, node::GroupedSubcycleNode, γ, u, ta, tb, p
                     rejected_end === nothing && last(stop_rule(a, h, tb)) ? tb : a + h
                 m = a + (b - a) / 2
                 (a < m < b && (rejected_end === nothing || b < rejected_end)) ||
-                    throw(RunFailure("DtLessThanMin", "subcycle $(node.id): cannot bisect a shorter trial at t = $a with h = $h"))
+                    throw(
+                    something(
+                        unstable, RunFailure("DtLessThanMin", "subcycle $(node.id): cannot bisect a shorter trial at t = $a with h = $h")
+                    )
+                )
                 trials += 1
                 # D215: a trial tested for crossing is tested at its midpoint
                 # too, after the leading nodes there.
@@ -1619,24 +1631,39 @@ function _group_tolerance!(run, ctx, node::GroupedSubcycleNode, γ, u, ta, tb, p
                 # y₁, one substep over [a, b], off the tape. At a switch it
                 # is compared to y₂ on the pre-switch side of the bracket.
                 # D209: the trial's held observeds, from its first step on.
-                y1, p1, y2, nm, nlead2, rmid = with_trial_holds(node.hold, preset) do
-                    y1, p1 = nothing, nothing
-                    if event === nothing || probe
-                        y1 = take(_rest(run, scratch_ctx(), node, child, history, at(y), a, b))
-                        probe && (p1 = run.pcur)
-                        restore_trial!()
+                # A leaf's step that gives a non-finite state rejects the
+                # trial, as a non-finite error does (spec/methods.md §18.3).
+                pairs = _unless_unstable() do
+                    with_trial_holds(node.hold, preset) do
+                        y1, p1 = nothing, nothing
+                        if event === nothing || probe
+                            y1 = take(_rest(run, scratch_ctx(), node, child, history, at(y), a, b))
+                            probe && (p1 = run.pcur)
+                            restore_trial!()
+                        end
+                        # y₂, two substeps over [a, m] and [m, b], on the tape;
+                        # under D273 the second half takes the first's factors.
+                        roles, pair = node.reuse_jacobian === :trial, new_pair()
+                        ym = with_trial_role(() -> _rest(run, ctx, node, child, history, at(y), a, m), roles, :first, pair)
+                        nm = length(tape.records)
+                        ym, hist2 = _lead(run, ctx, node, child, ym, m)
+                        nlead2 = length(tape.records)
+                        rmid = tested ? locate_eval(loc, ym, _params(run, ctx.mode), m) : nothing
+                        y2 = take(with_trial_role(() -> _rest(run, ctx, node, child, hist2, ym, m, b), roles, :second, pair))
+                        y1, p1, y2, nm, nlead2, rmid
                     end
-                    # y₂, two substeps over [a, m] and [m, b], on the tape;
-                    # under D273 the second half takes the first's factors.
-                    roles, pair = node.reuse_jacobian === :trial, new_pair()
-                    ym = with_trial_role(() -> _rest(run, ctx, node, child, history, at(y), a, m), roles, :first, pair)
-                    nm = length(tape.records)
-                    ym, hist2 = _lead(run, ctx, node, child, ym, m)
-                    nlead2 = length(tape.records)
-                    rmid = tested ? locate_eval(loc, ym, _params(run, ctx.mode), m) : nothing
-                    y2 = take(with_trial_role(() -> _rest(run, ctx, node, child, hist2, ym, m, b), roles, :second, pair))
-                    y1, p1, y2, nm, nlead2, rmid
                 end
+                if pairs isa RunFailure
+                    unstable = pairs
+                    discard_trial!()
+                    rejected += 1
+                    rejected_end = b
+                    event = nothing
+                    event_from = nothing
+                    h = min((b - a) * _GROUP_QMIN, Lv, tb - a)
+                    continue
+                end
+                y1, p1, y2, nm, nlead2, rmid = pairs
                 # Near a switch at the trial's start, the regime labels can
                 # differ even when the states agree to tolerance.
                 E = y1 !== nothing ? error_norm(_pair_difference(y2, y1), y, y2, tolW) :
@@ -1759,6 +1786,7 @@ function _group_tolerance!(run, ctx, node::GroupedSubcycleNode, γ, u, ta, tb, p
                 # Rejected: nothing of the pair remains.
                 discard_trial!()
                 rejected += 1
+                unstable = nothing
                 rejected_end = b
                 event = nothing
                 event_from = nothing
@@ -1815,21 +1843,22 @@ function _probe_quarters(run, scratch, node, child, loc, masks, regime, y, histo
 end
 
 """
-The location share of spec/methods.md §18.6: the share of a trial that bounds
-the location tolerance ([`location_tol`](@ref)) and that an event trial ends
-past its located switch (D303).
+The location share of spec/methods.md §18.6: the least share of a trial that
+an event trial ends past its located switch (D303).
 """
 const LOCATION_SHARE = 1.0e-8
 
 """
-    location_tol(a, b) -> Float64
+    location_tol(a, b, reltol) -> Float64
 
-The location tolerance of a trial from `a` to `b` (spec/methods.md §18.6):
-`100 eps(T)`, `T = max(|a|, |b|)`, the landing tolerance of §10, where that is
-at most `1e-8` of the trial; otherwise `1e-8` of the trial, but no finer than
-`4 eps(T)`, the resolution of the times there.
+The location tolerance of a trial from `a` to `b` under the subcycle's
+relative tolerance `reltol` (spec/methods.md §18.6, D312): the share `reltol`
+of the trial, but no finer than `4 eps(T)`, `T = max(|a|, |b|)`, the
+resolution of the times there.
 """
-function location_tol(a, b)
+location_tol(a, b, reltol) = max(reltol * (b - a), 4 * eps(max(abs(a), abs(b))))
+
+function fine_location_tol(a, b)
     e = eps(max(abs(a), abs(b)))
     return max(min(100 * e, LOCATION_SHARE * (b - a)), 4 * e)
 end
@@ -1878,11 +1907,16 @@ bracket's end and the regime of the iterate there (`rb` while none
 switched). A bracket still wider than the
 tolerance after the locator's 200 iterates ends the run with
 `LocationFailure` (spec/methods.md §12).
+
+Where more than one element has switched at the bracket's end, location goes
+on at `fine_location_tol` until one has or the bracket is that narrow; and to
+that width where the run past the bracket finds another (D312).
 """
 function _locate_regime(run, ctx, node, child, loc, masks, mon, ra, rm, rb, ystart, history, a, b, ctrls, preset, discard_trial!, cancelled)
-    tol = location_tol(a, b)
+    tol = location_tol(a, b, first(node.tol))
+    coarse, fine = tol, min(fine_location_tol(a, b), tol)
     sl = SwitchLocator(b - a, tol, located_phi(mon, ra), run_phi(mon, rm, rb), !isempty(mon))
-    rhi = rb
+    rmhi, rhi = rm, rb
     # Only the bracket search needs the midpoint regime.
     function iterate(x; midpoint = true)
         bx, mx = a + x, a + x / 2
@@ -1907,44 +1941,97 @@ function _locate_regime(run, ctx, node, child, loc, masks, mon, ra, rm, rb, ysta
         discard_trial!()
         return rmx, r
     end
-    while true
-        cancelled() && return nothing
-        x = locator_next(sl)
-        x === nothing && break
-        Threads.atomic_add!(LOCATE_STATS[3], 1)
-        regimes = iterate(x)
-        regimes === nothing && return nothing
-        rmx, r = regimes
-        # D215: switched at its midpoint or its end.
-        switched = any(locate_changed(loc, masks, ra, rmx)) || any(locate_changed(loc, masks, ra, r))
-        locator_update!(sl, x, switched, run_phi(mon, rmx, r))
-        switched && (rhi = r)
-    end
-    lo, hi = sl.lo[1], sl.hi[1]
-    hi - lo > tol && throw(
-        RunFailure(
-            "LocationFailure",
-            "subcycle $(node.id): the switch of a trial from t = $a to $b is bracketed in ($(a + lo), $(a + hi)] after $(locator_iterates(sl)) iterates, wider than $tol (spec/methods.md §18.6)"
-        )
-    )
-    # D303: at `hi` rounding decides which of the switches of one quantity
-    # have switched. Past it by the margin all have, and the event trial
-    # ends there.
     h = b - a
-    x = hi + max(LOCATION_SHARE * h, tol)
-    past = rb
-    if x < h
-        cancelled() && return nothing
-        Threads.atomic_add!(LOCATE_STATS[4], 1)
-        regimes = iterate(x; midpoint = false)
-        regimes === nothing && return nothing
-        past = regimes[2]
-    else
-        x = h
+    several = _several_switched(loc, masks, ra, (rm, rb))
+    # The run past the bracket found another switch.
+    close = false
+    while true
+        while several || close || sl.hi[1] - sl.lo[1] > coarse
+            cancelled() && return nothing
+            x = locator_next(sl)
+            x === nothing && break
+            Threads.atomic_add!(LOCATE_STATS[3], 1)
+            regimes = iterate(x)
+            regimes === nothing && return nothing
+            rmx, r = regimes
+            # D215: switched at its midpoint or its end.
+            switched = any(locate_changed(loc, masks, ra, rmx)) || any(locate_changed(loc, masks, ra, r))
+            locator_update!(sl, x, switched, run_phi(mon, rmx, r))
+            if switched
+                rmhi, rhi = rmx, r
+                several = _several_switched(loc, masks, ra, (rmx, r))
+            end
+        end
+        lo, hi = sl.lo[1], sl.hi[1]
+        hi - lo > (several || close ? tol : coarse) && throw(
+            RunFailure(
+                "LocationFailure",
+                "subcycle $(node.id): the switch of a trial from t = $a to $b is bracketed in ($(a + lo), $(a + hi)] after $(locator_iterates(sl)) iterates, wider than $tol (spec/methods.md §18.6)"
+            )
+        )
+        # Under the old rates a trial can cross a second threshold that the
+        # first switch would have kept it from: where several elements have
+        # switched, location goes on at the fine tolerance until the
+        # bracket's end holds one.
+        if !several || hi - lo <= fine
+            # D303: at `hi` rounding decides which of the switches of one
+            # quantity have switched. Past it by the margin all have, and
+            # the event trial ends there.
+            x = hi + max(LOCATION_SHARE * h, fine)
+            past, inside = rb, x < h
+            if inside
+                cancelled() && return nothing
+                regimes = iterate(x; midpoint = false)
+                regimes === nothing && return nothing
+                past = regimes[2]
+            else
+                x = h
+            end
+            # The margin can replace the first switch with another.
+            done = hi - lo <= fine || !_several_switched(loc, masks, ra, (rmhi, rhi, past))
+            inside && Threads.atomic_add!(LOCATE_STATS[done ? 4 : 3], 1)
+            if done
+                any(locate_changed(loc, masks, ra, past)) && return lo, x, past
+                # Back in the start's regime there: the switched iterate stands.
+                return lo, hi, rhi
+            end
+            # Another switch right after the first: only the fine tolerance
+            # tells whether rounding separates them.
+            close = true
+        end
+        tol = fine
+        locator_tighten!(sl, tol)
     end
-    any(locate_changed(loc, masks, ra, past)) && return lo, x, past
-    # Back in the start's regime there: the switched iterate stands.
-    return lo, hi, rhi
+    return
+end
+
+# Whether the location between the regime `ra` and any of `at` has more than one
+# threshold to tell apart: more than one element of the located observeds
+# differs, bit for bit, or, where one does, more than one of its switching
+# functions has changed sign there (a regime with several values, which can
+# pass over one of them).
+function _several_switched(loc, masks, ra, at)
+    one = nothing
+    for k in eachindex(loc.located)
+        any(r -> _differ(masks[k], ra[k], r[k]), at) || continue
+        for e in _locate_elements(masks[k], ra[k])
+            any(r -> reinterpret(UInt64, r[k][e]) != reinterpret(UInt64, ra[k][e]), at) || continue
+            one === nothing || return true
+            one = (k, e)
+        end
+    end
+    one === nothing && return false
+    k, e = one
+    side(x) = Int(x > 0) - Int(x < 0)
+    n = 0
+    for (j, of) in enumerate(loc.of)
+        of == k || continue
+        j += length(loc.located)
+        crossed(i) = any(r -> side(r[j][i]) != side(ra[j][i]), at)
+        elements = _locate_elements(masks[j], ra[j])
+        n += length(ra[j]) == length(ra[k]) ? e in elements && crossed(e) : any(crossed, elements)
+    end
+    return n > 1
 end
 
 """
@@ -1971,6 +2058,8 @@ mutable struct SwitchLocator
     # A φ of the other side's sign was seen: the monitors do not predict
     # this switch, and the rest of the iterates are splits.
     misled::Bool
+    # The next iterate is the location tolerance itself.
+    at_start::Bool
 end
 
 # A size's φ where usable (`nothing` where not), and whether it has the
@@ -1984,7 +2073,17 @@ end
 function SwitchLocator(h, tol, φa, φb, monitors::Bool)
     lo = (0.0, monitors ? first(_locator_usable(φa, false)) : nothing)
     hi = (Float64(h), monitors ? first(_locator_usable(φb, true)) : nothing)
-    return SwitchLocator(Float64(tol), monitors, lo, hi, Any[nothing, nothing], [Float64(h)], false)
+    return SwitchLocator(Float64(tol), monitors, lo, hi, Any[nothing, nothing], [Float64(h)], false, !monitors)
+end
+
+"""
+Goes on to a smaller location tolerance. While no size is known not to
+switch, the next iterate is that tolerance: a switch at the trial's start.
+"""
+function locator_tighten!(l::SwitchLocator, tol)
+    l.tol = tol
+    l.at_start = l.lo[1] == 0
+    return l
 end
 
 """The iterates a `SwitchLocator` has taken."""
@@ -1998,7 +2097,7 @@ function locator_next(l::SwitchLocator)
     lo, hi, tol = l.lo[1], l.hi[1], l.tol
     n = locator_iterates(l)
     (hi - lo <= tol || n >= 200) && return nothing
-    x = if !l.monitors && n == 0
+    x = if l.at_start
         tol  # a switch at the trial's start
     elseif !l.monitors && n == 1 && lo > 0
         hi - tol  # a switch at the trial's end
@@ -2058,6 +2157,7 @@ function locator_update!(l::SwitchLocator, x, switched::Bool, φ)
     stale[2] === nothing || (l.before[side] = stale)
     switched ? (l.hi = p) : (l.lo = p)
     push!(l.widths, l.hi[1] - l.lo[1])
+    l.at_start = false
     return l
 end
 

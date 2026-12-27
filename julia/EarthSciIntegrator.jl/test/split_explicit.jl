@@ -248,12 +248,21 @@ end
     mktempdir() do dir
         model_path = joinpath(dir, "model.esm")
         input = joinpath(dir, "split.run.json")
-        @testset "state-dependent switching in an implicit fast operator" begin
-            write(model_path, JSON.json(model))
-            write(input, JSON.json(config))
+        # The split's steps are fixed, so F has switching surfaces, and its
+        # Jacobian a shifted form, only where an adaptive leaf names it too
+        # (spec/methods.md §16.1).
+        @testset "state-dependent switching in an implicit fast operator, $(located ? "" : "not ")located" for located in (false, true)
+            m, c = deepcopy(model), deepcopy(config)
+            if located
+                m["models"]["L"] = component("q", 1.0, expr("*", -1, "q"))
+                c["operators"]["L"] = Dict("select" => Dict("components" => "L"))
+                c["schedule"] = Dict("sequence" => [split, Dict("leaf" => "L", "alg" => "Tsit5", "frozen" => ["F"])])
+            end
+            write(model_path, JSON.json(m))
+            write(input, JSON.json(c))
             draft = plan(input)
             @test haskey(plan_dict(draft)["derived"], "derived/F.split_jacobian.esm")
-            out = joinpath(dir, "switching")
+            out = joinpath(dir, "switching_$located")
             write_plan(draft, out)
             run, _ = build_plan_run(out)
             forward!(run)
@@ -263,12 +272,16 @@ end
             if ESI.NAMED_ARRAY_SLOTS
                 server = ESI.PlanServer(out; array_parameters = ["F.k"])
                 op = server.pp.prob.operators["F"]
+                @test (ESI.op_switching(op) !== nothing) == located
                 j = only(ESI.layout_dofs(server.pp, ["F.p"]))
                 for k in (3.0, 5.0)
                     served = ESI.serve_run!(server, Dict("F.k" => [k, 1.0]))
-                    # Force the p <= 0 branch at the positive initial state.
-                    J = ESI.DenseJacobian{Float64}(length(served.u0))
-                    ESI.jac!(op, J, served.u0, vcat(served.p, Inf), served.tspan[1])
+                    # The p <= 0 branch: forced at the positive initial state
+                    # by the surface's shift, or at a negative one.
+                    u, p = copy(served.u0), served.p
+                    located ? (p = vcat(p, Inf)) : (u[j] = -0.5)
+                    J = ESI.DenseJacobian{Float64}(length(u))
+                    ESI.jac!(op, J, u, p, served.tspan[1])
                     @test J.A[j, j] == -k
                 end
             end

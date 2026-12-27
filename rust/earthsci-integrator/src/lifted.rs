@@ -1014,6 +1014,10 @@ fn scalars<T: Scalar>(x: &[f64]) -> Vec<T> {
     x.iter().map(|&x| T::from_f64(x)).collect()
 }
 
+/// The cells a macro step takes through the schedule together unless
+/// [`LiftedSpec::set_chunk`] says otherwise (spec/plan.md §7.8).
+const DEFAULT_CHUNK: usize = 16;
+
 /// A run of a lifted plan. Its run-time options (threads, lanes) are those of
 /// [`spec`](Self::spec), one cell's run.
 pub struct LiftedSpec<T: Scalar> {
@@ -1350,7 +1354,7 @@ impl<T: Scalar> LiftedSpec<T> {
             cells,
             initial: cell.initial,
             timeline: cell.timeline,
-            chunk: 1,
+            chunk: DEFAULT_CHUNK,
             host,
             times,
             output,
@@ -1528,7 +1532,7 @@ impl<T: Scalar> LiftedSpec<T> {
     }
 
     /// The number of cells a macro step takes through the schedule together
-    /// (at least one). It changes no result. The cells of a chunk meet at its
+    /// (at least one; 16 unless set). It changes no result. The cells of a chunk meet at its
     /// solves and grouped subcycles.
     pub fn set_chunk(&mut self, cells: usize) {
         self.chunk = cells.max(1);

@@ -65,7 +65,7 @@
 //! never in memory.
 //! `--history` does not take one. `--chunk <n>` takes `n` cells at a time
 //! through a macro step's schedule, meeting at its solves and grouped subcycles
-//! (default 1); it changes no result.
+//! (default 16); it changes no result.
 //!
 //! `--serve` loads the plan once and runs it once per line of standard
 //! input (D218), each line a JSON object `{"values": {name: value, ...},
@@ -104,7 +104,7 @@ fn main() {
     let mut history = false;
     let mut threads = 1usize;
     let mut lanes: Option<usize> = None;
-    let mut chunk = 1;
+    let mut chunk = None;
     let mut cells_json: Option<PathBuf> = None;
     let mut pooled = false;
     let mut nodes = NodeRounds::default();
@@ -138,7 +138,7 @@ fn main() {
             "--passes" => passes = Some(args.next().expect(usage)),
             "--pass-summary" => pass_summary = true,
             "--lanes" => lanes = Some(args.next().and_then(|n| n.parse().ok()).expect(usage)),
-            "--chunk" => chunk = args.next().and_then(|n| n.parse().ok()).expect(usage),
+            "--chunk" => chunk = Some(args.next().and_then(|n| n.parse().ok()).expect(usage)),
             "--cells-json" => cells_json = Some(PathBuf::from(args.next().expect(usage))),
             "--pooled-lanes" => pooled = true,
             "--lockstep-nodes" => nodes = NodeRounds::Rerun,
@@ -212,7 +212,9 @@ fn main() {
         let tally = lp.cell.passes.clone();
         let mut spec = LiftedSpec::new(lp, None).unwrap_or_else(|e| panic!("run spec: {e}"));
         set_options(&spec.spec);
-        spec.set_chunk(chunk);
+        if let Some(n) = chunk {
+            spec.set_chunk(n);
+        }
         if serve {
             eprintln!("load {:.2} s", t0.elapsed().as_secs_f64());
             serve_lifted(&mut spec);

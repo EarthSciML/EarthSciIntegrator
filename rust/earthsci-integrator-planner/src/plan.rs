@@ -80,6 +80,10 @@ impl Validate {
 /// The path of the state document (§6.11, D226) in a plan directory.
 pub const STATE_DOCUMENT: &str = "derived/state.esm";
 
+/// The document a run's initial state is built from (§6.16), relative to
+/// the plan directory.
+pub const INITIAL_STATE_DOCUMENT: &str = "derived/initial-state.esm";
+
 /// An operator's derived documents (§6), as written.
 #[derive(Debug, Clone)]
 pub struct Documents {
@@ -2199,6 +2203,16 @@ fn plan_named(
     for (_, pass) in PASSES {
         pass(&mut planned, &rhs_docs).map_err(internal)?;
     }
+    // §6.16: the initial-state document. The passes do not rewrite it: a
+    // runtime builds it once, before the first step.
+    if let Some(doc) = derived::initial_state_document(&planned.model) {
+        planned.observed_docs.push((
+            INITIAL_STATE_DOCUMENT.to_string(),
+            "initial_state",
+            String::new(),
+            derived::to_bytes(&doc),
+        ));
+    }
     // §7.8: the inputs document of a recorded lift. The passes do not
     // rewrite it: a runtime evaluates it once, before the cells start.
     if let Some(lift) = planned.model.lift.clone() {
@@ -3386,6 +3400,7 @@ fn hand_on_observeds(
         writes.insert(n.clone(), w);
     }
     let writes_of = |n: &str| writes.get(n).cloned();
+    let adaptive = crate::handed::adaptive_operators(&planned.resolved_schedule);
     let mut docs: Vec<crate::handed::Doc<'_>> = Vec::new();
     for (op, d) in planned.documents.iter_mut() {
         // §6.14: only a right-hand-side document reads handed values. Its
@@ -3400,9 +3415,12 @@ fn hand_on_observeds(
         if planned.applied.contains_key(op) {
             continue;
         }
-        // An operator with switching surfaces and no held inputs has
-        // switching documents built from its right-hand side.
-        if !planned.held.contains_key(op) && crate::handed::may_switch(&d.rhs) {
+        // An operator of an adaptive leaf with switching surfaces and no
+        // held inputs has switching documents built from its right-hand side.
+        if adaptive.contains(op)
+            && !planned.held.contains_key(op)
+            && crate::handed::may_switch(&d.rhs)
+        {
             continue;
         }
         docs.push(crate::handed::Doc {
@@ -3767,6 +3785,18 @@ fn initial_condition(
         .collect();
     if params.is_empty() && forcing.is_empty() {
         return Ok(());
+    }
+    if let (Some(w), false) = (
+        params.iter().chain(&forcing).next(),
+        info.flat.initialization_equations.is_empty(),
+    ) {
+        return Err(refuse(
+            codes::UNSUPPORTED_IC_ADJOINT,
+            "/adjoint/wrt",
+            format!(
+                "{w} is read where the model's states start, and the model has an initialization system (esm-spec §11.4.3): the gradient through the initial condition is not implemented for it (spec/adjoint.md §6.2)"
+            ),
+        ));
     }
     // Per state with an `ic` equation, what it reads.
     let per: BTreeMap<String, BTreeSet<String>> = info

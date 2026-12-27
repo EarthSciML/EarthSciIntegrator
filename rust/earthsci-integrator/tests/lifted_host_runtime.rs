@@ -616,8 +616,9 @@ fn a_host_fed_by_data_has_the_bits_of_the_written_form() {
 }
 
 /// A host whose `ic` equation reads a parameter fed by data that nothing else
-/// reads: its inputs document declares that parameter, so the plan loads, and
-/// the run equals the written form's.
+/// reads: its inputs document declares that parameter, so the plan loads, the
+/// run starts from the data by the host's initial-state document (spec/plan.md
+/// §6.16), not from the default, and it equals the written form's.
 #[cfg(feature = "esio")]
 #[test]
 fn a_host_that_starts_from_data_has_the_bits_of_the_written_form() {
@@ -667,6 +668,7 @@ fn a_host_that_starts_from_data_has_the_bits_of_the_written_form() {
             ..Default::default()
         };
         if recorded {
+            assert!(dir.join("plan/derived/host.initial-state.esm").exists());
             let loaded = load_lifted_plan::<f64>(&dir.join("plan"), &options).unwrap();
             let spec = LiftedSpec::new(loaded, Some(&SAVE)).unwrap();
             let run = spec.forward().unwrap();
@@ -686,7 +688,11 @@ fn a_host_that_starts_from_data_has_the_bits_of_the_written_form() {
             serde_json::from_value(states["states"].clone()).unwrap()
         }
     };
-    assert_eq!(run(true), run(false));
+    let got = run(true);
+    // S_i = 1 + i/4 in every cell (x fastest), not the default 9.
+    let want: Vec<f64> = (0..3 * 2 * 3).map(|n| [1.0, 1.25, 1.5][n % 3]).collect();
+    assert_eq!(got["Wind.Q"][0], want);
+    assert_eq!(got, run(false));
 }
 
 /// [`host`] with a transport written for `_var` that is composed onto the

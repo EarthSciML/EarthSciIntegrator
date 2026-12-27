@@ -28,6 +28,8 @@ struct SparseBlockPattern{S}
     byleaf::Vector{Int}
 end
 
+_owned_bytes(::SparseBlockPattern) = 0
+
 _block_of(s::BlockDiagonalStructure, i) = mod(i - 1, s.ncells) + 1
 _block_of(s::CellBlockStructure, i) = first(s.of[i])
 _block_count(s::BlockDiagonalStructure) = s.ncells
@@ -266,6 +268,10 @@ function lu_factor(W::SparseBlockJacobian{T}, pivot_rows::Bool; equilibrate = tr
     lidx, uidx, lval, uval = Int[], Int[], T[], T[]
     foreach(v -> sizehint!(v, length(nz)), (lidx, uidx, lval, uval))
     ok = _factor_blocks!(p, nz, rs, original !== nothing, perm, diag, lptr, lidx, lval, uptr, uidx, uval)
+    # Julia 1.10 does not expose backing storage to the replay budget.
+    if !isdefined(Core, :Memory) && kept_room() !== nothing
+        lidx, uidx, lval, uval = copy(lidx), copy(uidx), copy(lval), copy(uval)
+    end
     return _factor_with_retry(
         SparseBlockLU{T, R, typeof(W)}(rs, perm, diag, lptr, lidx, lval, uptr, uidx, uval, ok, original, p.seq, p.elim)
     )
