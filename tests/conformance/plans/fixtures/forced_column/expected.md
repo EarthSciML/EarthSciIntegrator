@@ -20,6 +20,8 @@ Data-fed parameters (the `loader_fields` entries):
 | `Col.c0` | `[x, lev]`, `default` 1.5 | `Surface`, `C0` | const | 1 | the `ic` equation only |
 | `Met.QV` | `[x, lev]`, no `default` | `MetFields`, `QV` | discrete | 1 | nothing: unused, not refused, and absent from the plan, the derived documents and the band-value files |
 
+Since the `ic` equation reads `Col.c0`, the plan has `derived/initial-state.esm` (kind `initial_state`, spec/plan.md §6.16), which declares it as data; the operators' documents declare it as an ordinary parameter with its `default` (§6.3).
+
 ## named
 
 `axes` `{"horizontal": ["x"], "vertical": "lev"}`; `step` `{"dt": 3600, "hit": ["forcing_refresh"]}`; schedule a `sequence` of a `TRBDF2` leaf (`dt` 600) for `default_column` and an `alg`-less (so `"auto"`) leaf for `default_pointwise`.

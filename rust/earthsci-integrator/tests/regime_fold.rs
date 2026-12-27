@@ -118,25 +118,96 @@ fn a_switch_takes_the_regime_past_it() {
     }
     assert!(bad.is_empty(), "{}", bad.join("\n"));
 
-    // In this variant the first switch stops x. The wider threshold gap
-    // lies past the margin (D303), and x never gets there under the new
-    // regime.
-    let variables = &mut model["models"]["Box"]["variables"];
-    variables["eps"]["default"] = json!(1e-8);
-    variables["rate_drop"]["default"] = json!(1.0);
-    variables["xc"]["default"] = json!([0.7, 1.4]);
+    // An isolated jump without a continuous monitor should stop at
+    // the relative tolerance, well before a time-resolution search.
     let rc = config(
         0.37,
         1e-4,
         &["Box.path", "Box.late"],
         &["Box.path", "Box.late"],
     );
+    model["models"]["Box"]["variables"]["eps"]["default"] = json!(10.0);
+    model["models"]["Box"]["variables"]["rate_drop"]["default"] = json!(0.0);
+    let (n, _, it) = locate_stats();
+    run("isolated_jump", &rc, &model);
+    let (n1, _, it1) = locate_stats();
+    assert_eq!(n1 - n, 2);
+    assert!(it1 - it <= 40, "{} iterates", it1 - it);
+
+    // The first switch stalls x before the nearby second threshold.
+    let variables = &mut model["models"]["Box"]["variables"];
+    variables["eps"]["default"] = json!(1e-8);
+    variables["rate_drop"]["default"] = json!(1.0);
+    variables["xc"]["default"] = json!([0.7, 1.4]);
     let (out, spec) = run("separate_threshold", &rc, &model);
     let x = last(&out, &spec, "Box.x");
     assert_eq!(x.len(), 2);
     for (&xi, xc) in x.iter().zip([0.7, 1.4]) {
-        // Past `xc` by the margin (D303), 1e-8 of the trial.
         assert!((xi - xc).abs() < 1e-8, "x {xi} vs {xc}");
+    }
+
+    // The two thresholds in one regime, 0, 1 and 2, with x stalled at 1:
+    // one element switches, and two of its switching functions.
+    let at = |v: &str| json!({"op": "index", "args": [v, "i"]});
+    for e in model["models"]["Box"]["equations"].as_array_mut().unwrap() {
+        if e["lhs"] == json!("path") {
+            let past = json!({"op": "*", "args": [at("xc"), {"op": "+", "args": [1, "eps"]}]});
+            e["rhs"]["expr"] = json!({"op": "ifelse", "args": [
+                {"op": ">", "args": [at("x"), past]}, 2,
+                {"op": "ifelse", "args": [{"op": ">", "args": [at("x"), at("xc")]}, 1, 0]}]});
+        } else if e["lhs"]["op"] == json!("D") {
+            e["rhs"]["expr"] = json!({"op": "-", "args": [1, {"op": "*", "args": [
+                at("path"), {"op": "-", "args": [2, at("path")]}]}]});
+        }
+    }
+    let rc = config(0.37, 1e-4, &["Box.path"], &["Box.path"]);
+    let (out, spec) = run("one_regime", &rc, &model);
+    for (&xi, xc) in last(&out, &spec, "Box.x").iter().zip([0.7, 1.4]) {
+        assert!((xi - xc).abs() < 1e-8, "one regime: x {xi} vs {xc}");
+    }
+
+    // With no monitor (late's comparison starts at zero), the first
+    // probe at 1e-4 sees path alone and the margin sees late alone.
+    let mut model = fixture_model();
+    let vars = &mut model["models"]["Box"]["variables"];
+    vars["x"]["default"] = json!(1.0);
+    vars["xc"]["default"] = json!([1.00005, 1.00005]);
+    vars["rate_drop"]["default"] = json!(1.0);
+    for e in model["models"]["Box"]["equations"].as_array_mut().unwrap() {
+        if e["lhs"] == "path" {
+            e["rhs"]["expr"]["args"][0]["args"][0] =
+                json!({"op": "-", "args": [at("code"), at("late")]});
+        } else if e["lhs"] == "late" {
+            e["rhs"]["expr"]["args"][0] = json!({"op": ">", "args": [
+                {"op": "*", "args": [{"op": "-", "args": [at("x"), 1]},
+                                     {"op": "-", "args": [at("x"), 1.000100005]}]}, 0]});
+        }
+    }
+    let flags = &["Box.path", "Box.late"];
+    let (out, spec) = run("replacement", &config(1.0, 1e-4, flags, flags), &model);
+    for xi in last(&out, &spec, "Box.x") {
+        assert!((xi - 1.00005).abs() < 2e-8, "replacement: x {xi}");
+    }
+
+    // `path` alone at that probe's midpoint, neither at its end, `late` alone
+    // at the margin: `code` is 1 for x - 1 in (4e-5, 6e-5], 2 past 1.00005e-4
+    // and else 0, and an `==` has no switching function to narrow the bracket.
+    let past = |o: f64, a: Value, b: Value| json!({"op": "ifelse", "args": [{"op": ">", "args": [at("x"), 1.0 + o]}, a, b]});
+    let is =
+        |v: i32| json!({"op": "ifelse", "args": [{"op": "==", "args": [at("code"), v]}, 1, 0]});
+    for e in model["models"]["Box"]["equations"].as_array_mut().unwrap() {
+        if e["lhs"] == "code" {
+            let band = past(6e-5, json!(0), past(4e-5, json!(1), json!(0)));
+            e["rhs"]["expr"] = past(1.00005e-4, json!(2), band);
+        } else if e["lhs"] == "path" {
+            e["rhs"]["expr"] = is(1);
+        } else if e["lhs"] == "late" {
+            e["rhs"]["expr"] = is(2);
+        }
+    }
+    let (out, spec) = run("midpoint", &config(1.0, 1e-4, flags, flags), &model);
+    for xi in last(&out, &spec, "Box.x") {
+        assert!((xi - 1.00004).abs() < 2e-8, "midpoint: x {xi}");
     }
 }
 

@@ -23,6 +23,30 @@ function m4_config(case, c1)
     return rc, adj
 end
 
+"""
+A planned Rosenbrock step's adjoint takes the Jacobian values the replay kept:
+every kept step holds some, and spoiled ones spoil the adjoint.
+"""
+function check_kept_bands(run)
+    ESI = EarthSciIntegrator
+    trace = Any[]
+    ESI.with_kept_steps(() -> replay_macro(run, 0, copy(run.checkpoints[1].u), run.p; trace))
+    seen = 0
+    for entry in trace
+        entry[1] === :leaf && entry[2].method isa ESI.RosenbrockMethod || continue
+        for (u, t, h, pp, mask, _, tk1, kept) in entry[7]
+            kept === nothing && continue
+            @test !isempty(kept.bands)
+            foreach(b -> fill!(b.vals, NaN), kept.bands)
+            λn, _ = ESI.with_step_params(q -> leaf_step_adjoint(entry[2], u, q, t, h, mask, ones(length(u)), false, tk1; kept), pp)
+            @test any(isnan, λn)
+            seen += 1
+        end
+    end
+    @test seen > 0
+    return nothing
+end
+
 @testset "M4: planned parameter gradients" begin
     m1 = Dict(c["id"] => c for c in JSON.parsefile(CASES_FILE)["cases"])
     m2 = Dict(c["id"] => c for c in JSON.parsefile(M2_CASES_FILE)["cases"])
@@ -57,6 +81,8 @@ end
             )
             @test run.retcode == "Success"
             grad = gradient(run)
+            check_kept_steps(run, grad)
+            occursin("Rodas4", id) && check_kept_bands(run)
             J, ū0, p̄ = grad
             r1 = forward!(build_case(c1))
             J1, ū1, p̄1 = gradient(r1)
@@ -129,6 +155,7 @@ const M4_RESEACT_TSPAN = (82500.0, 83400.0)
     @test any(cp -> cp.t == 82800.0, @view run.checkpoints[2:(end - 1)])
     case = Dict{String, Any}("id" => "m4.reseact_mini.adjoint_params")
     grad = gradient(run)
+    check_kept_steps(run, grad)
     check_dot_product(case, run, Dict("rtol" => 1.0e-12), grad)
     check_replay(case, run, Dict())
     check_fd_gradient(case, run, Dict("rtol" => 1.0e-6, "epsilons" => [1.0e-4, 1.0e-5, 1.0e-6]), grad)

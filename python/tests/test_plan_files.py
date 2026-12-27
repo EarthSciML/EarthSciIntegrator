@@ -14,8 +14,9 @@ from pathlib import Path
 import pytest
 
 from earthsci_integrator import ConfigError, UnsupportedError, load_plan
+from earthsci_integrator.kernels.linear import DIRECT_SOLVERS
 from earthsci_integrator.parse_schedule import require_supported, schema_problem
-from earthsci_integrator.plan import load_plan_files
+from earthsci_integrator.plan import KNOWN_ENTRIES, load_plan_files
 from earthsci_integrator.schedule import (
     Control,
     CoupledNode,
@@ -122,7 +123,7 @@ def test_what_can_run_and_what_stops_the_rest(directory):
                 extras = node.frozen or node.freeze or bounded
                 scoped = node.is_adaptive and node.control.dt_scope != "global"
                 direct = node.linsolve is None or (
-                    node.linsolve.kind in ("dense_lu", "block_lu") and node.jacobian == "symbolic"
+                    node.linsolve.kind in DIRECT_SOLVERS and node.jacobian == "symbolic"
                 )
                 double = config.precision[node.id] == PrecisionRoles()
                 return direct and double and not scoped and not extras
@@ -142,20 +143,17 @@ def test_what_can_run_and_what_stops_the_rest(directory):
     assert error.value.node == (stopped[0] if stopped else None)
 
 
-def test_loading_stops_at_the_operators_of_a_plan_that_can_run():
-    outcomes = set()
+def test_loading_refuses_a_plan_that_cannot_run_before_reading_its_documents():
+    refused = 0
     for directory in GOLDENS:
-        with pytest.raises(UnsupportedError) as error:
-            load_plan(directory)
         try:
             require_supported(load_plan_files(directory).config)
         except UnsupportedError as refusal:
+            with pytest.raises(UnsupportedError) as error:
+                load_plan(directory)
             assert error.value.construct == refusal.construct
-            outcomes.add("refused")
-        else:
-            assert error.value.construct == "building the operators of a plan"
-            outcomes.add("can run")
-    assert outcomes == {"refused", "can run"}
+            refused += 1
+    assert 0 < refused < len(GOLDENS)
 
 
 def first_document(plan):
@@ -191,6 +189,29 @@ def test_another_version_of_the_specification_is_refused(plan):
         load_plan_files(plan)
 
 
+def test_an_entry_that_is_not_known_is_refused_by_name(plan):
+    edit(plan, lambda raw: raw.update(novelty={}))
+    with pytest.raises(ConfigError, match=r"plan_entry_unknown: .*'novelty'"):
+        load_plan_files(plan)
+    edit(plan, lambda raw: raw.update(esm_integrator="0.2.0"))
+    with pytest.raises(ConfigError, match="version_unsupported"):
+        load_plan_files(plan)
+
+
+def test_the_known_entries_are_those_of_the_schema():
+    schema = PLANS.parents[2] / "spec" / "schemas" / "plan.schema.json"
+    assert set(json.loads(schema.read_text())["properties"]) == KNOWN_ENTRIES
+
+
+def test_a_plan_that_writes_gradients_by_data_is_refused(plan):
+    stores = {"Wind": {"path": "Wind.zarr", "parameters": ["A.w"]}}
+    entry = {"path": "/data/gradients", "time_units": "seconds since 1970-01-01", "stores": stores}
+    edit(plan, lambda raw: raw.update(gradient_output=entry))
+    load_plan_files(plan)
+    with pytest.raises(UnsupportedError, match="gradient_output"):
+        load_plan(plan)
+
+
 def test_an_empty_interval_is_refused(plan):
     edit(plan, lambda raw: raw["time"].update(end=raw["time"]["start"]))
     with pytest.raises(ConfigError, match="interval"):
@@ -218,7 +239,9 @@ def test_a_plan_outside_its_schema_is_refused(tmp_path, name):
         assert defect is not None
         assert defect.split(": ", 2)[1] == INVALID[name]["keyword"]
         return
-    with pytest.raises(ConfigError, match=r"plan\.json does not fit its schema"):
+    unknown = raw.keys() - KNOWN_ENTRIES
+    message = "plan_entry_unknown" if unknown else r"plan\.json does not fit its schema"
+    with pytest.raises(ConfigError, match=message):
         load_plan_files(tmp_path)
 
 

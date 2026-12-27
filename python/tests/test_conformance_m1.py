@@ -7,15 +7,16 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from earthsci_integrator import ConfigError, RunError, parse_schedule
-from earthsci_integrator.conformance import runner
+from earthsci_integrator import ConfigError, RunError, gradient, parse_schedule
+from earthsci_integrator.conformance import adjoint_checks, checks, runner
 from earthsci_integrator.conformance.cases import (
     Suite,
+    build_case,
     load_cases,
     load_expected,
     skipped_construct,
 )
-from earthsci_integrator.conformance.checks import NOT_MADE, check_case, with_step
+from earthsci_integrator.conformance.checks import check_case, reason_not_made, with_step
 from earthsci_integrator.schedule import SubcycleNode
 
 SUITE = Suite("m1", Path(__file__).resolve().parents[2])
@@ -61,9 +62,107 @@ def test_case(case, tmp_path):
 
     outcomes = check_case(CASES[case], tmp_path, SUITE.references)
     listed = [check["check"] for check in CASES[case].checks]
-    assert [outcome.check for outcome in outcomes] == [x for x in listed if x not in NOT_MADE]
+    due = [name for name in listed if reason_not_made(CASES[case], name) is None]
+    assert [outcome.check for outcome in outcomes] == due
     for outcome in outcomes:
         assert outcome.passed, outcome.message
+
+
+GRADIENTS = {
+    "forced_decay.Tsit5.gradient": None,
+    "source_decay_map.sequence.fixed": None,
+    "advection_reaction.subcycle.fixed": "Rodas4",
+    "advection_reaction.lie.gradient": "Rodas4",
+    "advection_reaction.strang.gradient": "Rodas4",
+    "forced_decay.IMEXEuler.gradient": "IMEXEuler",
+    "forced_decay.Kvaerno3.gradient": "Kvaerno3",
+    "forced_decay.Rodas4.gradient": "Rodas4",
+    "forced_decay.Theta.gradient": "Theta",
+    "photostationary_cells.Rosenbrock23.adaptive": "Rosenbrock23",
+    "robertson.Rodas4.adaptive": "Rodas4",
+    "van_der_pol.stiff.Kvaerno4.adaptive": "Kvaerno4",
+    "van_der_pol.stiff.Rodas4.adaptive": "Rodas4",
+    "van_der_pol.stiff.Rodas5P.adaptive": "Rodas5P",
+    "van_der_pol.stiff.Rosenbrock23.adaptive": "Rosenbrock23",
+    "van_der_pol.stiff.TRBDF2.adaptive": "TRBDF2",
+}
+"""The cases that ask for a gradient, and the method whose adjoint each still waits for."""
+
+
+def test_which_gradients_are_made():
+    asked = {name for name, case in CASES.items() if "adjoint" in case.run_config}
+    assert asked == GRADIENTS.keys()
+    for name, alg in GRADIENTS.items():
+        for check in ("dot_product", "fd_gradient"):
+            reason = reason_not_made(CASES[name], check)
+            assert reason is None if alg is None else f"the adjoint of alg {alg!r}" in reason
+
+
+@pytest.mark.parametrize("name", ["source_decay_map.sequence.fixed", "robertson.Rodas4.adaptive"])
+def test_a_result_with_a_gradient(name, tmp_path):
+    """It is written only when asked for, and only for a case whose adjoint is implemented."""
+    path, _ = runner.result_paths(CASES[name], tmp_path)
+    runner.run_case(CASES[name], tmp_path)
+    assert "gradient" not in json.loads(path.read_text())
+    runner.run_case(CASES[name], tmp_path, with_gradient=True)
+    result = json.loads(path.read_text())
+    assert runner.schema_errors(path, SUITE.result_schema) == []
+    assert ("gradient" in result) == ("functional" in result) == (GRADIENTS[name] is None)
+
+
+@pytest.mark.parametrize("name", ["dot_product", "fd_gradient"])
+def test_gradient_checks_can_fail(name, tmp_path, monkeypatch):
+    """An error of one part in 10^5 in one derivative is found, and a derivative that is NaN."""
+    case = CASES["source_decay_map.sequence.fixed"]
+    check = next(check for check in case.checks if check["check"] == name)
+    runner.run_case(case, tmp_path)
+
+    def times(*factors):
+        def changed(spec):
+            made = gradient(spec)
+            return replace(made, p=made.p * np.array(factors))
+
+        return changed
+
+    wrong = times(1.0, 1.0 + 1e-5), times(np.nan, 1.0), times(1.0, np.nan)
+    for function in (gradient, *wrong):
+        monkeypatch.setattr(checks, "gradient", function)
+        (outcome,) = check_case(replace(case, checks=(check,)), tmp_path, "")
+        assert outcome.passed == (function is gradient), outcome.message
+
+
+@pytest.mark.parametrize("bad", [np.nan, np.inf])
+@pytest.mark.parametrize("side", ["left", "right"])
+def test_no_bound_holds_for_a_sum_that_is_not_finite(side, bad):
+    sums = {"left": [1.0, 2.0], "right": [np.array([1.0]), np.array([2.0])]}
+    assert adjoint_checks._mismatch(**sums) == 0.0
+    sums[side] = [*sums[side][:1], bad if side == "left" else np.array([bad])]
+    assert adjoint_checks._mismatch(**sums) == np.inf
+
+
+@pytest.mark.parametrize("number", [0, 1, -1])
+def test_one_macro_step_whose_adjoint_is_nan(number, monkeypatch):
+    """The check of the macro steps reports it wherever it is among them."""
+    spec = build_case(CASES["source_decay_map.sequence.fixed"])
+    made = gradient(spec)
+    steps = adjoint_checks.dot_product_mismatch(spec, made).macro_steps
+    assert steps > 2
+    products, calls = adjoint_checks._products, []
+
+    def with_nan(of, du, dp):
+        calls.append(of)
+        found = products(of, du, dp)
+        return [each * np.nan for each in found] if len(calls) - 1 == number % steps else found
+
+    monkeypatch.setattr(adjoint_checks, "_products", with_nan)
+    mismatch = adjoint_checks.dot_product_mismatch(spec, made)
+    assert mismatch.macro_step == np.inf and mismatch.whole_run <= 1e-12
+
+
+@pytest.mark.parametrize("errors", [(np.nan, 1e-9), (1e-9, np.nan), (1e-9, np.inf)])
+def test_the_best_error_of_differences_that_are_not_all_finite(errors):
+    worst = adjoint_checks.DirectionError(direction="u0", errors=errors, directions=1)
+    assert worst.smallest == np.inf
 
 
 def write_states(case, u, directory):

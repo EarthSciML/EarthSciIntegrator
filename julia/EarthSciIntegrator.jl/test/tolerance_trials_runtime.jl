@@ -68,6 +68,76 @@ _tt_substeps(run) = sum(sum(r.groups) for r in run.tape.records if r isa TT.Subc
     @test short[1] > limit[1]
 end
 
+# As rust/earthsci-integrator/tests/unstable_trial.rs tests it.
+function _tt_overflow(initial)
+    c, model = _tt_config("hold"), _tt_model()
+    box = model["models"]["Box"]
+    box["variables"]["y"]["default"] = initial
+    y = Dict("op" => "index", "args" => ["y", "i"])
+    eq = only(e for e in box["equations"] if e["lhs"] isa AbstractDict && e["lhs"]["args"] == ["y"])
+    eq["rhs"]["expr"] = Dict("op" => "-", "args" => [1.0e4, Dict("op" => "exp", "args" => [y])])
+    node = c["schedule"]["sequence"][1]
+    node["limits"] = Any[Dict("max" => 1.0)]
+    node["tolerance"]["abstol"] = Dict("Box.x" => 1.0e-8, "Box.y" => 1.0e6)
+    return c, model
+end
+
+@testset "a trial with a non-finite state is rejected" begin
+    run, pp, _ = _tt_run(_tt_overflow(-1000.0)...)
+    @test all(isapprox(log(1.0e4); atol = 1.0e-2), _tt_values(run, pp, "Box.y"))
+end
+
+@testset "only fixed steps retry before reporting the leaf failure" begin
+    # exp(1000) overflows at every size. Start away from zero so the
+    # adaptive controller reaches machine precision after a few reductions.
+    for adaptive in (false, true)
+        c, model = _tt_overflow(1000.0)
+        model["solver"]["time_span"]["start"] = 1
+        if adaptive
+            leaf = c["schedule"]["sequence"][1]["subcycle"]["sequence"][1]
+            delete!(leaf, "dt")
+            leaf["control"]["dt0"] = 0.1
+        end
+        was_enabled = profile_enabled()
+        profile_reset!()
+        profile_enable!()
+        try
+            run, _, _ = _tt_run(c, model)
+            @test run.retcode == "Unstable"
+            @test occursin(r"leaf .* ended with Unstable", run.failure)
+            trials = only(profile_report()["subcycles"])["trials_by_group"][1]
+            @test adaptive ? trials == 1 : trials > 1
+        finally
+            profile_enable!(was_enabled)
+        end
+    end
+end
+
+@testset "an adaptive leaf that fails before any rejection is not retried" begin
+    # A trial of two units of the last place of t = 1: its halves are one unit
+    # long, and an adaptive leaf refuses such a first step at once.
+    c, model = _tt_overflow(0.0)
+    model["solver"]["time_span"]["start"] = 1
+    node = c["schedule"]["sequence"][1]
+    node["limits"] = [Dict("max" => 2 * eps())]
+    leaf = node["subcycle"]["sequence"][1]
+    delete!(leaf, "dt")
+    leaf["control"]["dt0"] = 0.1
+    was_enabled = profile_enabled()
+    profile_reset!()
+    profile_enable!()
+    try
+        run, _, _ = _tt_run(c, model)
+        @test run.retcode == "Unstable"
+        report = profile_report()
+        sub = only(report["subcycles"])
+        @test (sub["trials_by_group"][1], sub["rejected_by_group"][1]) == (1, 0)
+        @test all(l -> l["rejected"] == 0, report["leaves"])
+    finally
+        profile_enable!(was_enabled)
+    end
+end
+
 @testset "tolerance.reuse_jacobian (D219)" begin
     # toy_regime_switch's Jacobian does not depend on the step size: reusing
     # it over a trial's start point gives the run without reuse, bit for bit.
@@ -273,21 +343,21 @@ end
 @testset "A retry matches the held sample used by the Jacobian" begin
     input = TT.HeldInputs(["phase"], nothing, nothing, nothing, nothing, nothing)
     u, p, t = [1.0], [2.0], 0.0
-    TT.with_trial_jacobians(:start, t) do
+    task_local_storage(:esi_jac_reuse, TT.TrialJacobians(t)) do
         task_local_storage(:esi_jac_leaf, ("ros", u, p)) do
             sample(phase) = begin
                 values = task_local_storage(:esi_held_inputs)
                 values[input] = TT.trial_held(() -> [[phase]], input)
                 TT._trial_reuse(u)
             end
-            TT.with_trial_holds(["phase"]) do
+            TT.with_trial_holds(TT.trial_holds(["phase"])) do
                 TT.with_held_inputs() do
                     reuse = sample(0.0)
                     TT._save_trial_jacobian!(reuse, u, t, TT.DenseJacobian(reshape([1.0], 1, 1)))
                     @test TT._trial_jacobian(sample(1.0), u, t) !== nothing
                 end
             end
-            TT.with_trial_holds(["phase"]) do
+            TT.with_trial_holds(TT.trial_holds(["phase"])) do
                 TT.with_held_inputs(() -> sample(1.0))
                 # This half-step starts from the old point but uses the new
                 # whole-step sample, even though its own phase would be zero.
@@ -307,7 +377,7 @@ end
     run = TT.build_run(config; tspan = (0.0, 1.0))
     background = copy(run.u0)
     ctx = TT.ExecCtx(1, 1.0, Dict{String, Int}(), TT.ForwardMode(run.tape, run.controllers))
-    TT.with_trial_jacobians(:start, 0.0) do
+    task_local_storage(:esi_jac_reuse, TT.TrialJacobians(0.0)) do
         TT.advance!(run, ctx, run.root, background, 0.0, 1.0)
         cache = task_local_storage(:esi_jac_reuse)
         at = first(cache.leaves[run.root.id])
@@ -414,7 +484,9 @@ end
     end
     held, hpp, _ = _tt_run(_tl_config("hold"), _tl_model())
     x, xh = _tt_values(loc, pp, "Box.x"), _tt_values(held, hpp, "Box.x")
-    @test all(abs.(x .- [5.0, 7.0]) .<= 1.0e-8)
+    # Past the switch by the bracket and the margin (D312, D303): 2e-4 of a
+    # trial of at most 1, times the slope's change, 3.
+    @test all(abs.(x .- [5.0, 7.0]) .<= 6.0e-4)
     @test maximum(abs.(x .- [5.0, 7.0])) < maximum(abs.(xh .- [5.0, 7.0]))
     k = [2.0, 50.0]
     ts = log(2.0) ./ k
@@ -425,29 +497,128 @@ end
     again, app, _ = _tt_run(_tl_config("locate"), _tl_model())
     @test _tt_values(again, app, "Box.x") == x && _tt_values(again, app, "Box.y") == y
 
-    @testset "switch location stops before the next child substep" begin
+    @testset "a failed earlier group stops a location before its next run" begin
         node = only(n for n in TT.allnodes(loc.root) if n isa TT.GroupedSubcycleNode)
-        ctrls = node.controllers[2]
-        ctx = TT.ExecCtx(1, 1.0, Dict{String, Int}(), TT.ForwardMode(TT.Tape(), ctrls))
+        ctx = TT.ExecCtx(1, 1.0, Dict{String, Int}(), TT.ForwardMode(TT.Tape(), node.controllers[2]))
+        lane = TT.TrialLane(loc, ctx, node, 2, copy(loc.u0), loc.tspan..., nothing)
+        for _ in 1:1000
+            lane.control.phase in (TT.TRY_FIRST, TT.DONE) && break
+            TT.trial_run!(lane)
+        end
+        @test lane.control.phase === TT.TRY_FIRST
+        @test lane.location !== nothing && !lane.location.margin
         child = TLCancelChild(Threads.Atomic{Int}(3), Ref(0))
-        discarded = Ref(0)
-        discard!() = discarded[] += 1
-        a, b = loc.tspan
-        ra = TT.locate_eval(node.locate, loc.u0, loc.p, a)
-        rb = TT.locate_eval(node.locate, loc.u, loc.p, b)
-        @test TT._locate_regime(
-            loc, ctx, node, child, node.locate, fill(nothing, length(ra)), [], ra, ra, rb,
-            loc.u0, Vector{Float64}[], a, b, ctrls, Dict{String, Vector{Float64}}(), discard!, () -> child.failed[] < 2
-        ) === nothing
-        @test child.calls[] == discarded[] == 1
+        push!(lane.child.children, child)
+        try
+            @test TT._group_tolerance!(lane, nothing, child.failed) === nothing
+            @test child.calls[] == 1
+            @test lane.control.phase === TT.TRY_SECOND
+        finally
+            pop!(lane.child.children)
+        end
+        # A fresh invocation also stops before starting any run.
+        iterates = TT.locate_stats()[3]
+        ctx = TT.ExecCtx(1, 1.0, Dict{String, Int}(), TT.ForwardMode(TT.Tape(), node.controllers[2]))
+        @test TT._group_tolerance!(loc, ctx, node, 2, copy(loc.u0), loc.tspan..., nothing, child.failed, nothing) === nothing
+        @test isempty(ctx.mode.tape.records) && TT.locate_stats()[3] == iterates
     end
+
+    @testset "a failed probe restores frozen values once per run" begin
+        node = only(n for n in TT.allnodes(loc.root) if n isa TT.GroupedSubcycleNode)
+        ctx = TT.ExecCtx(1, 1.0, Dict{String, Int}(), TT.ForwardMode(TT.Tape(), node.controllers[2]))
+        lane = TT.TrialLane(loc, ctx, node, 2, copy(loc.u0), loc.tspan..., nothing)
+        TT.trial_run!(lane)
+        restores = Ref(0)
+        push!(lane.frozen, (held = zeros(1), pending = Any[nothing]))
+        push!(lane.start.held, ((restores[] += 1; x) for x in 1:1))
+        probe = TT.located(lane.control, 0.005, 0.01)
+        lane.E = 4.0
+        whole = TT.compared(TT.ran_first(TT.ran_whole(probe)), lane.E)
+        for t in (whole, TT.whole_ended(whole, true, lane.E))
+            lane.control = t
+            restores[] = 0
+            TT._close_run!(lane, false)
+            @test restores[] == 1
+        end
+    end
+end
+
+# The control of the trials alone (spec/methods.md §18.3, §18.6).
+function _tc_halves(t, E)
+    t.phase === TT.WHOLE && (t = TT.ran_whole(t))
+    @test t.phase === TT.FIRST
+    return TT.compared(TT.ran_first(t), E)
+end
+
+@testset "the trials' control" begin
+    @testset "a rejected trial is made again shorter and the last ends at the invocation's end" begin
+        t = TT.Trials(0.0, 1.0, 1, false)
+        @test t.phase === TT.START && TT.needs_first_pair(t)
+        t = TT.started(t, Inf, 5.0, false)
+        @test t.phase === TT.WHOLE && t.b == 1.0
+        t = _tc_halves(t, 4.0)
+        @test t.phase === TT.WHOLE && t.b ≈ 0.45
+        t = _tc_halves(t, NaN)
+        @test t.b ≈ 0.09
+        t = _tc_halves(t, 0.0)
+        @test t.phase === TT.START && t.a == t.b && !TT.needs_first_pair(t)
+        t = TT.started(t, 0.5, NaN, false)
+        @test t.b ≈ 0.59
+        t = TT.started(_tc_halves(t, 1.0), Inf, NaN, false)
+        @test t.b == 1.0
+        @test _tc_halves(t, 0.5).phase === TT.DONE
+    end
+    @testset "a crossing is located, checked and taken with the two halves alone" begin
+        t = _tc_halves(TT.started(TT.Trials(0.0, 1.0, 1, true), Inf, 0.5, false), 0.5)
+        @test t.phase === TT.ENDED
+        t = TT.try_size(t, 0.25)
+        @test TT.run_span(t) == (0.0, 0.125)
+        t = TT.tried_first(t)
+        @test TT.run_span(t) == (0.125, 0.25)
+        t = TT.located(t, 0.2, 0.25)
+        @test t.phase === TT.WHOLE && t.b == 0.2 && TT.opens_trial(t) && TT.is_probe(t)
+        t = _tc_halves(t, 0.1)
+        @test t.phase === TT.FIRST && t.b == 0.25 && TT.opens_trial(t)
+        t = _tc_halves(t, 0.0)
+        @test t.phase === TT.START && t.a == 0.25
+        @test TT.started(t, Inf, NaN, false).b == 0.75   # the size of the trial that crossed
+    end
+    @testset "a failed check is judged by the quarters" begin
+        t = _tc_halves(TT.started(TT.Trials(0.0, 1.0, 1, true), Inf, 1.0, false), 0.5)
+        checked = TT.located(t, 0.5, 0.6)
+        t = _tc_halves(checked, 9.0)
+        @test t.phase === TT.WHOLE_END
+        t = TT.whole_ended(t, true, 9.0)
+        for k in 1:4
+            @test t.phase === TT.QUARTER && TT.run_span(t) == (0.125 * (k - 1), 0.125 * k)
+            t = k < 4 ? TT.ran_quarter(t) : TT.judged(t, 0.5)
+        end
+        @test t.phase === TT.FIRST && t.b == 0.6
+        # Without quarters in the regime the first error stands.
+        t = TT.whole_ended(_tc_halves(checked, 4.0), false, 4.0)
+        @test t.phase === TT.WHOLE && !TT.is_event(t) && t.b ≈ 0.225
+    end
+    @testset "a start on a threshold is entered by a short run" begin
+        t = TT.started(TT.Trials(0.0, 1.0, 1, true), Inf, 0.5, true)
+        @test t.phase === TT.ENTER && TT.run_span(t) == (0.0, TT.start_run_size(0.0, 0.5))
+        @test TT.entered(t).phase === TT.WHOLE
+    end
+    @test TT.started(TT.Trials(1.0, 2.0, 1, false), Inf, 1.0e-16, false).phase === TT.TOO_SHORT
 end
 
 # The switch locator alone (spec/methods.md §18.6, D214), as
 # rust/earthsci-integrator/src/locate.rs tests it: a switch at `r` of a
 # trial [a, a + h], the switched test x ≥ r and φ(x, switched).
+# The tolerance is near the resolution of the times, where a location is
+# hardest.
+@testset "location tolerance" begin
+    @test TT.location_tol(1.0, 1.5, 1.0e-3) == 5.0e-4
+    @test TT.location_tol(-3.0, -1.0, 1.0e-6) == 2.0e-6
+    @test TT.location_tol(1.0, 2.0, 1.0e-18) == 4 * eps(2.0)
+end
+_sl_tol(a, h) = TT.fine_location_tol(a, a + h)
 function _sl_locate(a, h, r, φ = nothing)
-    tol = TT.location_tol(a, a + h)
+    tol = _sl_tol(a, h)
     l = φ === nothing ? TT.SwitchLocator(h, tol, Inf, Inf, false) :
         TT.SwitchLocator(h, tol, φ(0.0, false), φ(h, true), true)
     lo = 0.0
@@ -461,7 +632,7 @@ function _sl_locate(a, h, r, φ = nothing)
     @test lo < r <= l.hi[1]
     return TT.locator_iterates(l)
 end
-_sl_bisections(a, h) = ceil(Int, log2(h / TT.location_tol(a, a + h)))
+_sl_bisections(a, h) = ceil(Int, log2(h / _sl_tol(a, h)))
 
 @testset "the switch locator" begin
     r = 2.1095343
@@ -505,7 +676,7 @@ end
     m = _tl_model()
     m["models"]["Box"]["variables"]["y"]["default"] = 0.5
     run, pp, _ = _tt_run(_tl_config("locate"), m)
-    @test all(abs.(_tt_values(run, pp, "Box.x") .- [5.0, 7.0]) .<= 3.0e-8)
+    @test all(abs.(_tt_values(run, pp, "Box.x") .- [5.0, 7.0]) .<= 6.0e-4)
     ex = 0.5 .* exp.(-4 .* k)
     @test all(abs.(_tt_values(run, pp, "Box.y") .- ex) .<= 1.0e-2 .* ex .+ 1.0e-7)
 
@@ -529,7 +700,7 @@ end
     t["hold"] = ["Box.fast", "Box.on", "Box.slow"]
     t["locate"] = ["Box.on", "Box.fast", "Box.slow"]
     run, pp, _ = _tt_run(c, m)
-    @test all(abs.(_tt_values(run, pp, "Box.x") .- [5.0, 7.0]) .<= 3.0e-8)
+    @test all(abs.(_tt_values(run, pp, "Box.x") .- [5.0, 7.0]) .<= 6.0e-4)
     ex = 0.5 .* exp.(-3 .* k .* (2.0 .- log(2.0) ./ k))
     @test all(abs.(_tt_values(run, pp, "Box.y") .- ex) .<= 1.0e-2 .* ex .+ 1.0e-7)
 end
@@ -767,14 +938,15 @@ _tj_config(max, reltol) = Dict(
         run, pp, _ = _tt_run(_tj_config(max, reltol), _tj_model())
         located = TT.locate_stats()[1] - l0
         x, z = _tt_values(run, pp, "Box.x"), _tt_values(run, pp, "Box.z")
-        # In the regime poor = 0 with z = 0, x grows.
-        @test all(abs.(x .- exact) .<= 1.0e-9)
+        # In the regime poor = 0 with z = 0, x grows. The event trial passes
+        # the switch by up to 2 reltol of the trial that crossed (D312,
+        # D303), at a rate off by 3/2 k x.
+        @test all(abs.(x .- exact) .<= 3 .* reltol .* max .* k)
         @test z == [0.0, 0.0]
         @test located == 2
-        # The outcome does not depend on the trial sizes beyond the
-        # truncation error.
+        # The outcome does not depend on the trial sizes beyond that.
         first === nothing && (first = x)
-        @test all(abs.(x .- first) .<= 2.0e-9)
+        @test all(abs.(x .- first) .<= 3 .* (reltol * max + 1.0e-3 * 0.5) .* k)
     end
 end
 
@@ -921,6 +1093,19 @@ _tf_config(max, reltol, hold, locate) = Dict(
     end
 end
 
+@testset "an isolated jump stops at the relative tolerance" begin
+    model = _tf_model()
+    vars = model["models"]["Box"]["variables"]
+    vars["eps"]["default"] = 10.0
+    vars["rate_drop"]["default"] = 0.0
+    rc = _tf_config(0.37, 1.0e-4, ["Box.path", "Box.late"], ["Box.path", "Box.late"])
+    n, _, it = TT.locate_stats()
+    _tt_run(rc, model)
+    n1, _, it1 = TT.locate_stats()
+    @test n1 - n == 2
+    @test it1 - it <= 40
+end
+
 @testset "a jump leaves a separate later threshold inactive" begin
     model = _tf_model()
     vars = model["models"]["Box"]["variables"]
@@ -929,8 +1114,57 @@ end
     vars["xc"]["default"] = [0.7, 1.4]
     rc = _tf_config(0.37, 1.0e-4, ["Box.path", "Box.late"], ["Box.path", "Box.late"])
     run, pp, _ = _tt_run(rc, model)
-    # Past `xc` by the margin (D303), 1e-8 of the trial.
     @test _tt_values(run, pp, "Box.x") ≈ [0.7, 1.4] atol = 1.0e-8 rtol = 0
+    # The two thresholds in one regime, 0, 1 and 2, with x stalled at 1: one
+    # element switches, and two of its switching functions.
+    op(name, args...) = Dict("op" => name, "args" => Any[args...])
+    at(v) = op("index", v, "i")
+    for e in model["models"]["Box"]["equations"]
+        if e["lhs"] == "path"
+            first_step = op("ifelse", op(">", at("x"), at("xc")), 1, 0)
+            e["rhs"]["expr"] = op("ifelse", op(">", at("x"), op("*", at("xc"), op("+", 1, "eps"))), 2, first_step)
+        elseif e["lhs"] isa AbstractDict
+            e["rhs"]["expr"] = op("-", 1, op("*", at("path"), op("-", 2, at("path"))))
+        end
+    end
+    run, pp, _ = _tt_run(_tf_config(0.37, 1.0e-4, ["Box.path"], ["Box.path"]), model)
+    @test _tt_values(run, pp, "Box.x") ≈ [0.7, 1.4] atol = 1.0e-8 rtol = 0
+
+    # With no monitor (late's comparison starts at zero), the first
+    # probe at 1e-4 sees path alone and the margin sees late alone.
+    model = _tf_model()
+    vars = model["models"]["Box"]["variables"]
+    vars["x"]["default"] = 1.0
+    vars["xc"]["default"] = [1.00005, 1.00005]
+    vars["rate_drop"]["default"] = 1.0
+    for e in model["models"]["Box"]["equations"]
+        if e["lhs"] == "path"
+            e["rhs"]["expr"]["args"][1]["args"][1] = op("-", at("code"), at("late"))
+        elseif e["lhs"] == "late"
+            product = op("*", op("-", at("x"), 1), op("-", at("x"), 1.000100005))
+            e["rhs"]["expr"]["args"][1] = op(">", product, 0)
+        end
+    end
+    flags = ["Box.path", "Box.late"]
+    run, pp, _ = _tt_run(_tf_config(1.0, 1.0e-4, flags, flags), model)
+    @test _tt_values(run, pp, "Box.x") ≈ [1.00005, 1.00005] atol = 2.0e-8 rtol = 0
+
+    # `path` alone at that probe's midpoint, neither at its end, `late` alone
+    # at the margin: `code` is 1 for x - 1 in (4e-5, 6e-5], 2 past 1.00005e-4
+    # and else 0, and an `==` has no switching function to narrow the bracket.
+    past(o, a, b) = op("ifelse", op(">", at("x"), 1.0 + o), a, b)
+    is(v) = op("ifelse", op("==", at("code"), v), 1, 0)
+    for e in model["models"]["Box"]["equations"]
+        if e["lhs"] == "code"
+            e["rhs"]["expr"] = past(1.00005e-4, 2, past(6.0e-5, 0, past(4.0e-5, 1, 0)))
+        elseif e["lhs"] == "path"
+            e["rhs"]["expr"] = is(1)
+        elseif e["lhs"] == "late"
+            e["rhs"]["expr"] = is(2)
+        end
+    end
+    run, pp, _ = _tt_run(_tf_config(1.0, 1.0e-4, flags, flags), model)
+    @test _tt_values(run, pp, "Box.x") ≈ [1.00004, 1.00004] atol = 2.0e-8 rtol = 0
 end
 
 @testset "a located regime that only held ones read need not be held" begin
@@ -1027,7 +1261,7 @@ end
 
 # rust/earthsci-integrator/tests/regime_jump.rs tests the same (D303).
 @testset "an amount at its limit after a switch" begin
-    function at_limit(toy, states, flags)
+    function at_limit(toy, states, flags; reltol = 1.0e-6)
         rc = Dict(
             "esm_integrator" => "0.1.0",
             "model" => "model.esm",
@@ -1037,7 +1271,7 @@ end
                 "id" => "trials",
                 "subcycle" => Dict("leaf" => "dyn", "alg" => "ROS2", "dt" => "step", "linsolve" => "dense_lu"),
                 "limits" => [Dict("max" => 0.05)],
-                "tolerance" => Dict("reltol" => 1.0e-6, "abstol" => 1.0e-8, "hold" => flags, "locate" => flags),
+                "tolerance" => Dict("reltol" => reltol, "abstol" => 1.0e-8, "hold" => flags, "locate" => flags),
             ),
         )
         before = TT.locate_stats()[1]
@@ -1045,16 +1279,17 @@ end
         return only(_tt_values(run, pp, "Box.s")), only(_tt_values(run, pp, "Box.r")), TT.locate_stats()[1] - before
     end
     s, r, located = at_limit("regime_used_up.esm", ["Box.s", "Box.z", "Box.q", "Box.r"], ["Box.on", "Box.late"])
-    @test abs(s - (0.01 + 0.01 * (1.0e-5 * 0.08 - 0.08^2 / 2))) < 1.0e-8
-    @test abs(r - 0.04) < 1.0e-9
+    @test abs(s - (0.01 + 0.01 * (1.0e-5 * 0.08 - 0.08^2 / 2))) < 2.0e-8
+    @test abs(r - 0.04) < 1.0e-7
     @test located == 2
     s, r, located = at_limit("regime_two_tests.esm", ["Box.s", "Box.r"], ["Box.dry", "Box.on"])
-    @test abs(s - 0.01) < 1.0e-9
-    @test abs(r - 0.08) < 1.0e-8
+    @test abs(s - 0.01) < 1.1e-8
+    @test abs(r - 0.08) < 1.1e-7
     @test located == 1
 
-    # At hi the pulse is on. Its immediate reversal is held for the next 0.05 trial.
-    _, r, located = at_limit("regime_pulse.esm", ["Box.s", "Box.r"], ["Box.on"])
+    # A reltol below the location share brackets the switch more closely
+    # (D312) than the margin passes it. Its immediate reversal is held for the next 0.05 trial.
+    _, r, located = at_limit("regime_pulse.esm", ["Box.s", "Box.r"], ["Box.on"]; reltol = 1.0e-14)
     @test abs(r - 0.05) < 1.0e-12
     @test located == 1
 end
@@ -1094,11 +1329,53 @@ end
 
     a = Any[ones(3), ones(3)]
     b = Any[[2.0, 2.0, 2.0], -ones(3)]
+    @test !TR.locate_on_threshold(loc, Any[[2], [2]], Any[a[1], [0.0, 1.0, 0.0]])
+    @test TR.locate_on_threshold(loc, Any[[2], [2]], Any[a[1], [1.0, 0.0, 1.0]])
     post = Any[[1.0, 2.0, 1.0]]
     masks = Any[[2, 3], [2, 3]]
     live, all_changed, changed = TR.locate_trial_changes(loc, masks, (a, post), a, b, a)
     @test TR.locate_monitors(loc, live, changed, a, b) == [(2, 3, 1.0)]
+    endpoint = Any[b[1], [1.0, 1.0, -1.0]]
+    @test TR.locate_monitors(loc, masks, changed, a, endpoint, b) == [(2, 3, 1.0), (2, 2, 1.0)]
     live, all_changed, changed = TR.locate_trial_changes(loc, masks, (a, b), a, a, b)
     @test all_changed == [true]
     @test changed == [false]
+end
+
+# rust/earthsci-integrator/tests/regime_threshold_start.rs tests the same (D315).
+@testset "a start on a threshold" begin
+    flags = ["Box.on", "Box.along", "Box.back"]
+    rc = Dict(
+        "esm_integrator" => "0.1.0",
+        "model" => "model.esm",
+        "operators" => Dict("dyn" => Dict("select" => Dict("variables" => ["Box.$x" for x in "srzcqvw"]))),
+        "step" => Dict("dt" => 0.1),
+        "schedule" => Dict{String, Any}(
+            "id" => "trials",
+            "subcycle" => Dict("leaf" => "dyn", "alg" => "ROS2", "dt" => "step", "linsolve" => "dense_lu"),
+            "limits" => [Dict("max" => 0.05)],
+            "tolerance" => Dict{String, Any}("reltol" => 1.0e-6, "abstol" => 1.0e-8, "hold" => flags, "locate" => flags),
+        ),
+    )
+    for first_pair in (false, true), reuse in (nothing, "trial")
+        config = deepcopy(rc)
+        model = JSON.parsefile(joinpath(REPO, "tests", "conformance", "toys", "regime_threshold_start.esm"))
+        tol = config["schedule"]["tolerance"]
+        # Both D211 estimates exceed the cap, so the first pair spans q's return.
+        if first_pair
+            model["models"]["Box"]["variables"]["r"]["default"] = 1
+            tol["abstol"] = 1000
+        end
+        reuse === nothing || (tol["reuse_jacobian"] = reuse)
+        before = TT.locate_stats()[1]
+        run, pp, _ = _tt_run(config, model)
+        @test TT.locate_stats()[1] - before == 1
+        if first_pair
+            leaf = first(r for r in run.tape.records if r isa TT.LeafRecord)
+            @test abs(2 * leaf.dt - 0.04) < 1.0e-8
+        end
+        for (name, exact) in ("s" => 0.2, "r" => (first_pair ? 1.1 : 0.1), "z" => 0.0, "c" => 0.1, "w" => 0.04)
+            @test abs(only(_tt_values(run, pp, "Box.$name")) - exact) < 1.0e-8
+        end
+    end
 end
