@@ -1051,7 +1051,7 @@ pub struct SolveMethod {
     /// line search or pseudo-time step.
     pub per_block: bool,
     /// `relax`'s observeds (D173).
-    pub relax: Option<RelaxOpts>,
+    pub relax: Option<Arc<RelaxOpts>>,
     /// `on_maxiter` `accept` (D173): an attempt that reaches `maxiter`
     /// keeps its last iterate.
     pub accept: bool,
@@ -1601,7 +1601,7 @@ impl SolveMethod {
                 .map(|o| o.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
                 .unwrap_or_default(),
             per_block: m.get("step_scope").and_then(Value::as_str) == Some("block"),
-            relax: m.get("relax").map(RelaxOpts::parse),
+            relax: m.get("relax").map(RelaxOpts::parse).map(Arc::new),
             accept: m.get("on_maxiter").and_then(Value::as_str) == Some("accept"),
         })
     }
@@ -1839,8 +1839,8 @@ pub struct SolveEntries {
 /// The blocks of a `relax` method and where each unknown lies in them
 /// ([`Blocks`]): the plan's, whatever state the node runs from.
 struct RelaxBlocks {
-    group_dims: BTreeMap<String, Vec<usize>>,
-    blocks: Vec<Vec<usize>>,
+    options: Arc<RelaxOpts>,
+    blocks: Arc<[Vec<usize>]>,
     of: Vec<(usize, usize)>,
     elems: Vec<usize>,
     sizes: BTreeMap<String, usize>,
@@ -1849,7 +1849,7 @@ struct RelaxBlocks {
 /// The [`RelaxSlots`] of the last `relax` method, group cells and sizes of
 /// the frozen observeds used here, which they depend on and nothing else.
 struct KeptRelaxSlots {
-    options: RelaxOpts,
+    options: Arc<RelaxOpts>,
     cells: Option<Arc<[i32]>>,
     sizes: Vec<usize>,
     slots: Arc<RelaxSlots>,
@@ -1882,7 +1882,7 @@ impl SolveEntries {
     /// others'.
     fn relax_slots(
         &self,
-        rx: &RelaxOpts,
+        rx: &Arc<RelaxOpts>,
         held: Option<&HeldElements>,
         sizes: &[usize],
         build: impl FnOnce() -> Result<RelaxSlots, Error>,
@@ -1893,7 +1893,7 @@ impl SolveEntries {
                 (Some(a), Some(h)) => Arc::ptr_eq(a, &h.cells) || a == &h.cells,
                 _ => false,
             };
-            cells && k.sizes == sizes && k.options == *rx
+            cells && k.sizes == sizes && Arc::ptr_eq(&k.options, rx)
         };
         let mut kept = self.relax_slots.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(k) = kept.as_ref().filter(same) {
@@ -2649,24 +2649,26 @@ impl<'a> Blocks<'a> {
         if e.relax_blocks.get().is_none() {
             let b = Blocks::build(info, m, ops)?;
             let _ = e.relax_blocks.set(RelaxBlocks {
-                group_dims: rx.group_dims.clone(),
-                blocks: b.blocks.into_owned(),
+                options: Arc::clone(rx),
+                blocks: b.blocks.into_owned().into(),
                 of: b.of.into_owned(),
                 elems: b.elems.into_owned(),
                 sizes: b.sizes.into_owned(),
             });
         }
         match e.relax_blocks.get() {
-            Some(k) if k.group_dims == rx.group_dims => Ok(Blocks {
-                blocks: Cow::Borrowed(&k.blocks),
-                of: Cow::Borrowed(&k.of),
-                names: &info.names,
-                elems: Cow::Borrowed(&k.elems),
-                sizes: Cow::Borrowed(&k.sizes),
-                cells: Blocks::relax_cells(info, m),
-                block_cells: None,
-                independent: false,
-            }),
+            Some(k) if Arc::ptr_eq(&k.options, rx) || k.options.group_dims == rx.group_dims => {
+                Ok(Blocks {
+                    blocks: Cow::Borrowed(&k.blocks),
+                    of: Cow::Borrowed(&k.of),
+                    names: &info.names,
+                    elems: Cow::Borrowed(&k.elems),
+                    sizes: Cow::Borrowed(&k.sizes),
+                    cells: Blocks::relax_cells(info, m),
+                    block_cells: None,
+                    independent: false,
+                })
+            }
             _ => Blocks::build(info, m, ops),
         }
     }
@@ -4316,54 +4318,7 @@ fn relax_attempt<T: Scalar>(
                 Some(h) => h.sizes.clone(),
                 None => vals.iter().map(Vec::len).collect(),
             };
-            let build = || -> Result<RelaxSlots, Error> {
-                // D221: the frozen observed of each `last_pass` target.
-                let reported: Vec<usize> = rx
-                    .last_pass
-                    .values()
-                    .map(|o| {
-                        names.iter().position(|x| x == o).ok_or_else(|| {
-                            Error::Config(format!(
-                                "solve: the relax last_pass observed {o} is not among the operator's frozen observeds (spec/plan.md §6.5)"
-                            ))
-                        })
-                    })
-                    .collect::<Result<_, _>>()?;
-                let cap = relax_slots(bl, names, &rx.capacity, &sizes, held)?;
-                let meas = relax_slots(bl, names, &rx.measure, &sizes, held)?;
-                let snap = relax_slots(bl, names, &rx.snap, &sizes, held)?;
-                let stop = relax_slots(bl, names, &rx.stop, &sizes, held)?;
-                // D245: step 1's values at each cell are those at the start of its
-                // block's last pass when every cell holds one block's elements (or
-                // there is one block), so they serve the `last_pass` observeds.
-                let one_block_per_cell = match bl.cells {
-                    Some(c) => {
-                        let mut block_of: Vec<Option<usize>> = vec![None; c.n_cells()];
-                        c.cell_of().iter().enumerate().all(|(i, &cell)| {
-                            let b = bl.of[i].0;
-                            *block_of[cell].get_or_insert(b) == b
-                        })
-                    }
-                    None => bl.blocks.len() == 1,
-                };
-                Ok(RelaxSlots {
-                    reported,
-                    one_block_per_cell,
-                    cap,
-                    meas,
-                    snap,
-                    stop,
-                    of: bl.of.iter().map(|&(b, _)| b).collect(),
-                    blocks: bl.blocks.to_vec(),
-                    cell_of: bl.cells.map(|c| c.cell_of().to_vec()).unwrap_or_default(),
-                    n_cells: bl.cells.map_or(0, |c| c.n_cells()),
-                    read: OnceLock::new(),
-                })
-            };
-            let slots = match entries {
-                Some(e) => e.relax_slots(rx, held, &sizes, build)?,
-                None => Arc::new(build()?),
-            };
+            let slots = RelaxSlots::resolve(entries, bl, rx, names, &sizes, held)?;
             let tol = if m.tol.is_finite() { m.tol } else { 0.0 };
             let nb = bl.blocks.len();
             run = RelaxRun {
@@ -4386,10 +4341,11 @@ fn relax_attempt<T: Scalar>(
                 a_old: vec![0.0; nz],
                 snapped_vals: Values::default(),
                 active: Vec::new(),
+                cell_counts: Vec::new(),
                 whole: false,
                 passes: (0, 0),
             };
-            run.set_active();
+            run.init_active();
             run.begin_pass();
             run.evaluated(false)
         }
@@ -4497,7 +4453,7 @@ struct RelaxSlots {
     stop: Vec<Option<(usize, usize)>>,
     /// The block of each unknown.
     of: Vec<usize>,
-    blocks: Vec<Vec<usize>>,
+    blocks: Arc<[Vec<usize>]>,
     /// The cell of each unknown, with an evaluation at cells.
     cell_of: Vec<usize>,
     n_cells: usize,
@@ -4507,6 +4463,67 @@ struct RelaxSlots {
 }
 
 impl RelaxSlots {
+    fn resolve(
+        entries: Option<&SolveEntries>,
+        bl: &Blocks<'_>,
+        rx: &Arc<RelaxOpts>,
+        names: &[String],
+        sizes: &[usize],
+        held: Option<&HeldElements>,
+    ) -> Result<Arc<Self>, Error> {
+        let build = || -> Result<RelaxSlots, Error> {
+            // D221: the frozen observed of each `last_pass` target.
+            let reported: Vec<usize> = rx
+                    .last_pass
+                    .values()
+                    .map(|o| {
+                        names.iter().position(|x| x == o).ok_or_else(|| {
+                            Error::Config(format!(
+                                "solve: the relax last_pass observed {o} is not among the operator's frozen observeds (spec/plan.md §6.5)"
+                            ))
+                        })
+                    })
+                    .collect::<Result<_, _>>()?;
+            let cap = relax_slots(bl, names, &rx.capacity, sizes, held)?;
+            let meas = relax_slots(bl, names, &rx.measure, sizes, held)?;
+            let snap = relax_slots(bl, names, &rx.snap, sizes, held)?;
+            let stop = relax_slots(bl, names, &rx.stop, sizes, held)?;
+            // D245: step 1's values at each cell are those at the start of its
+            // block's last pass when every cell holds one block's elements (or
+            // there is one block), so they serve the `last_pass` observeds.
+            let one_block_per_cell = match bl.cells {
+                Some(c) => {
+                    let mut block_of: Vec<Option<usize>> = vec![None; c.n_cells()];
+                    c.cell_of().iter().enumerate().all(|(i, &cell)| {
+                        let b = bl.of[i].0;
+                        *block_of[cell].get_or_insert(b) == b
+                    })
+                }
+                None => bl.blocks.len() == 1,
+            };
+            Ok(RelaxSlots {
+                reported,
+                one_block_per_cell,
+                cap,
+                meas,
+                snap,
+                stop,
+                of: bl.of.iter().map(|&(b, _)| b).collect(),
+                blocks: entries
+                    .and_then(|e| e.relax_blocks.get())
+                    .filter(|k| std::ptr::eq(k.blocks.as_ref(), bl.blocks.as_ref()))
+                    .map_or_else(|| Arc::from(bl.blocks.as_ref()), |k| Arc::clone(&k.blocks)),
+                cell_of: bl.cells.map(|c| c.cell_of().to_vec()).unwrap_or_default(),
+                n_cells: bl.cells.map_or(0, |c| c.n_cells()),
+                read: OnceLock::new(),
+            })
+        };
+        match entries {
+            Some(e) => e.relax_slots(rx, held, sizes, build),
+            None => build().map(Arc::new),
+        }
+    }
+
     /// The elements of the `observeds` frozen observeds that the passes read
     /// or report, at the places of the cells' `columns`.
     fn read_slots(
@@ -4598,6 +4615,8 @@ struct RelaxRun {
     snapped_vals: Values,
     /// The cells of the blocks still taking passes, ascending.
     active: Vec<usize>,
+    /// Running unknowns in each cell, including those in different blocks.
+    cell_counts: Vec<usize>,
     /// Whether an evaluation after the first was at every cell.
     whole: bool,
     /// The passes begun and the blocks in them not yet in the profile.
@@ -4606,14 +4625,14 @@ struct RelaxRun {
 
 impl RelaxRun {
     /// The cells of the blocks still taking passes.
-    fn set_active(&mut self) {
+    fn init_active(&mut self) {
         let s = &self.slots;
-        let mut on = vec![false; s.n_cells];
+        self.cell_counts.resize(s.n_cells, 0);
         for &cell in self.on.iter().filter_map(|&i| s.cell_of.get(i)) {
-            on[cell] = true;
+            self.cell_counts[cell] += 1;
         }
-        self.active.clear();
-        self.active.extend((0..on.len()).filter(|&j| on[j]));
+        self.active
+            .extend((0..s.n_cells).filter(|&j| self.cell_counts[j] != 0));
     }
 
     /// Starts pass `k`.
@@ -4644,11 +4663,11 @@ impl RelaxRun {
         if let Some(end) = self.step(snapped) {
             return RelaxNext::Done(end);
         }
-        if self.running.len() < running {
-            self.set_active();
-        }
         if self.k >= self.maxiter {
             return RelaxNext::Done(RelaxEnd::Passes);
+        }
+        if self.running.len() < running {
+            self.active.retain(|&cell| self.cell_counts[cell] != 0);
         }
         self.k += 1;
         self.begin_pass();
@@ -4708,7 +4727,15 @@ impl RelaxRun {
         }
         if self.running.iter().any(|&b| self.stopped[b]) {
             self.running.retain(|&b| !self.stopped[b]);
-            self.on.retain(|&i| !self.stopped[s.of[i]]);
+            self.on.retain(|&i| {
+                let keep = !self.stopped[s.of[i]];
+                if !keep && self.k < self.maxiter {
+                    if let Some(&cell) = s.cell_of.get(i) {
+                        self.cell_counts[cell] -= 1;
+                    }
+                }
+                keep
+            });
         }
         if self.running.is_empty() {
             return Some(RelaxEnd::Stopped);
@@ -6255,10 +6282,11 @@ mod relax_cell_tests {
                 a_old: vec![0.0; nz],
                 snapped_vals: Values::default(),
                 active: Vec::new(),
+                cell_counts: Vec::new(),
                 whole: false,
                 passes: (0, 0),
             };
-            run.set_active();
+            run.init_active();
             run.begin_pass();
             let mut masked = run.clone();
             let mut blocks = 0;
@@ -6269,6 +6297,12 @@ mod relax_cell_tests {
                     .filter(|&c| (0..nz).any(|i| of[i] / 2 == c && !masked.stopped[of[i]]))
                     .collect();
                 assert_eq!(run.active, cells);
+                for &cell in &cells {
+                    assert_eq!(
+                        run.cell_counts[cell],
+                        run.on.iter().filter(|&&i| of[i] / 2 == cell).count()
+                    );
+                }
                 let shrink = 0.8f64.powi(run.k as i32);
                 let g: Vec<f64> = (0..nz).map(|_| (2.0 * next() - 1.0) * shrink).collect();
                 let vals: Vec<Vec<f64>> = vec![
@@ -6315,6 +6349,66 @@ mod relax_cell_tests {
                 masked.k += 1;
                 assert_eq!(run.k, masked.k);
             }
+        }
+    }
+
+    #[test]
+    fn relax_slots_follow_options_cells_and_sizes() {
+        use super::{HeldElements, RelaxBlocks, RelaxOpts, SolveEntries};
+        let entries = SolveEntries::new(0);
+        let mut rx = Arc::new(RelaxOpts::default());
+        Arc::make_mut(&mut rx)
+            .capacity
+            .insert("z".into(), "a".into());
+        let partition = entries.relax_blocks.get_or_init(|| RelaxBlocks {
+            options: rx.clone(),
+            blocks: vec![vec![0]].into(),
+            of: vec![(0, 0)],
+            elems: vec![1],
+            sizes: [("z".into(), 2)].into(),
+        });
+        let bl = Blocks {
+            blocks: std::borrow::Cow::Borrowed(&partition.blocks),
+            of: std::borrow::Cow::Borrowed(&partition.of),
+            names: &["z".into()],
+            elems: std::borrow::Cow::Borrowed(&partition.elems),
+            sizes: std::borrow::Cow::Borrowed(&partition.sizes),
+            cells: None,
+            block_cells: None,
+            independent: false,
+        };
+        let names = ["a".into(), "b".into()];
+        let mut held = HeldElements {
+            cells: vec![0, 1].into(),
+            sizes: vec![2, 2],
+            elements: vec![vec![0, 1]; 2],
+        };
+        let resolve = |rx: &Arc<RelaxOpts>, held: &HeldElements| {
+            let build = |entries| {
+                RelaxSlots::resolve(entries, &bl, rx, &names, &held.sizes, Some(held)).unwrap()
+            };
+            let cached = build(Some(&entries));
+            assert_eq!(cached.cap, build(None).cap);
+            assert!(Arc::ptr_eq(&cached.blocks, &partition.blocks));
+            cached
+        };
+        let first = resolve(&rx, &held);
+        assert_eq!(first.cap, [Some((0, 1))]);
+        held.cells = vec![0, 1].into();
+        assert!(Arc::ptr_eq(&first, &resolve(&rx, &held)));
+        Arc::make_mut(&mut rx)
+            .capacity
+            .insert("z".into(), "b".into());
+        assert_eq!(resolve(&rx, &held).cap, [Some((1, 1))]);
+        held.cells = vec![1].into();
+        held.elements = vec![vec![1]; 2];
+        assert_eq!(resolve(&rx, &held).cap, [Some((1, 0))]);
+        held.sizes[1] = 3;
+        for cache in [Some(&entries), None] {
+            assert!(
+                matches!(RelaxSlots::resolve(cache, &bl, &rx, &names, &held.sizes, Some(&held)),
+                Err(super::Error::Config(e)) if e.contains("has 3 elements"))
+            );
         }
     }
 
