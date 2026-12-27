@@ -554,7 +554,7 @@ data-fed parameters at a stage on the step's right end
 function set_step_start!(t)
     tls = task_local_storage()
     prev = get(tls, :esi_step_start, nothing)
-    t === nothing ? delete!(tls, :esi_step_start) : (tls[:esi_step_start] = Float64(t))
+    t === nothing ? delete!(tls, :esi_step_start) : (tls[:esi_step_start] = _f64(t))
     return prev
 end
 
@@ -562,7 +562,7 @@ end
 function step_start(t)
     # No dynamic call on the task-local value: it would box `t`.
     s = get(task_local_storage(), :esi_step_start, nothing)
-    return s === nothing ? Float64(t) : s::Float64
+    return s === nothing ? _f64(t) : s::Float64
 end
 
 """
