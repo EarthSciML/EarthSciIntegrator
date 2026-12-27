@@ -347,7 +347,7 @@ def test_the_shifted_matrix(masked, rng):
 
 
 def test_dense_batches_compact_once(monkeypatch):
-    from earthsci_integrator.kernels.linear.block_reduction import _where
+    from earthsci_integrator.kernels.linear.dense_fallback import replaced
 
     scans = []
     nonzero = jnp.nonzero
@@ -359,6 +359,6 @@ def test_dense_batches_compact_once(monkeypatch):
     monkeypatch.setattr(jnp, "nonzero", scan)
     x = jnp.arange(139)
     with jax.disable_jit():
-        result = _where(x > 3, lambda cells, old: old + 1, x)
+        result = replaced(x > 3, lambda cells, old: old + 1, x, size=2)
     np.testing.assert_array_equal(result, x + (x > 3))
     assert scans == [x.size]

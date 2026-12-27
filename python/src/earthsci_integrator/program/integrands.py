@@ -60,6 +60,11 @@ class Integrand:
         functional = config.adjoint.functional
         if functional.integrate_in not in (None, config.schedule.id):
             raise ConfigError(f"integrate_in names {functional.integrate_in!r}, which is no leaf")
+        return cls.named_by(functional, problem)
+
+    @classmethod
+    def named_by(cls, functional: Functional, problem: Problem) -> "Integrand":
+        """Return the sum or the mean that a functional names, whatever its `over`."""
         positions = _chosen(functional, problem)
         weight = 1.0 / positions.size if functional.reduction == "mean" else 1.0
         return cls(positions, weight)
@@ -76,6 +81,12 @@ class Integrand:
         """Return the rest of the integrand, as a function of the model state."""
         rest = np.setdiff1d(self.positions, states)
         return lambda model: total(self.weight * model[rest].astype(jnp.float64))
+
+    def gradient(self, size: int) -> np.ndarray:
+        """Return the derivative with respect to a model state of `size` elements."""
+        result = np.zeros(size)
+        result[self.positions] = self.weight
+        return result
 
 
 def _chosen(functional: Functional, problem: Problem) -> np.ndarray:
