@@ -253,6 +253,25 @@ def test_regime_pulse(tmp_path):
     assert abs(r - 0.05) < 1e-12 and found.switches == 1
 
 
+@pytest.mark.parametrize("spans_the_return", [False, True])
+def test_regime_threshold_start(tmp_path, spans_the_return):
+    """Three quantities start on their thresholds, and only the return of one is located."""
+    model = toy("regime_threshold_start")
+    flags = ["Box.on", "Box.along", "Box.back"]
+    leaf = {key: value for key, value in ROS2.items() if key != "control"}
+    # Large tolerances let the first pair pass the return, at which it is then cut short.
+    abstol = 1000 if spans_the_return else 1e-8
+    start = 1.0 if spans_the_return else 0.0
+    model["models"]["Box"]["variables"]["r"]["default"] = start
+    node = subcycle(leaf, flags, 0.05, reltol=1e-6, abstol=abstol)
+    del node["resolution"]
+    states = [f"Box.{name}" for name in "srzcqvw"]
+    values, found = solved(tmp_path, model, configured(states, 0.1, node))
+    for name, exact in {"s": 0.2, "z": 0.0, "r": start + 0.1, "c": 0.1, "w": 0.04}.items():
+        assert abs(values[name][0] - exact) < 1e-8, name
+    assert found.switches == 1
+
+
 # `regime_fold`, §1.21
 
 
