@@ -130,16 +130,6 @@ UNSUPPORTED_OPTIONS: tuple[tuple[str, Callable[[SolveNode], bool]], ...] = (
     ),
     ("newton.chord 'subcycle'", keeps_jacobian_through_subcycle),
     (
-        "ptc.step_limit",
-        lambda node: _any_method(
-            node,
-            lambda method: (
-                isinstance(method.iteration, PseudoTransient)
-                and method.iteration.step_limit is not None
-            ),
-        ),
-    ),
-    (
         "linesearch 'strong_wolfe'",
         lambda node: _any_method(node, lambda method: method.linesearch == "strong_wolfe"),
     ),
@@ -744,7 +734,10 @@ class Invocation:
             case PseudoTransient():
                 growth = np.inf if iteration.growth == "uncapped" else iteration.growth
                 step = PseudoTimeStep(
-                    dt0=iteration.dt0, growth=growth, dt_min=iteration.dt_min or 0.0
+                    dt0=iteration.dt0,
+                    growth=growth,
+                    dt_min=iteration.dt_min or 0.0,
+                    step_limit=iteration.step_limit,
                 )
         return lambda start: iterate(system, step, test, start)
 

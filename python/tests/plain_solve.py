@@ -52,17 +52,27 @@ class Equations:
         r = np.where(z + g <= self.lower, below, np.where(z + g >= self.upper, above, -g))
         return np.where(np.isnan(g), np.inf, r)
 
-    def solve(self, matrix, held, b, on):
-        """Solve the blocks `on`. The rows of the held unknowns are the identity's."""
+    def solve(self, matrix, held, b, on, yields=None):
+        """Solve the blocks `on`. The rows of the held unknowns are the identity's.
+
+        A singular block of finite entries that `yields` takes the step zero, or the whole system
+        does if there is but one entry in `yields`.
+        """
         matrix = np.where(held[:, None], np.eye(self.size), matrix)
         s = np.zeros(self.size)
         self.counts["factorizations"] += 1
-        for block, active in zip(self.blocks, on, strict=True):
+        for k, (block, active) in enumerate(zip(self.blocks, on, strict=True)):
             if active:
+                own = matrix[np.ix_(block, block)]
                 try:
-                    s[block] = np.linalg.solve(matrix[np.ix_(block, block)], b[block])
+                    s[block] = np.linalg.solve(own, b[block])
                 except np.linalg.LinAlgError:
-                    raise Failed from None
+                    if yields is None or not np.all(np.isfinite(own)):
+                        raise Failed from None
+                    if not yields[k if len(yields) > 1 else 0]:
+                        raise Failed from None
+                    if len(yields) == 1:
+                        return np.zeros(self.size)
         if not np.all(np.isfinite(s)):
             raise Failed
         return s
@@ -267,7 +277,7 @@ def search(e, state, moved, s, held, moving):
     return at, e.g(at), lengths
 
 
-def pseudo_time(*, dt0, growth=2.0, dt_min=0.0, omega=1.0):
+def pseudo_time(*, dt0=1e-3, growth=2.0, dt_min=0.0, omega=1.0, step_limit=None):
     """Return the step of pseudo-transient continuation."""
     kept = {}
 
@@ -282,6 +292,17 @@ def pseudo_time(*, dt0, growth=2.0, dt_min=0.0, omega=1.0):
         shift = np.zeros(e.size)
         for b, group in enumerate(groups):
             shift[group] = 1.0 / delta[b]
+        if step_limit is not None:
+            share = kept.setdefault("share", np.full(len(groups), step_limit))
+            width = e.upper - e.lower
+            width = np.where(width > 0, width, np.inf)
+            sigma = np.zeros(len(groups))
+            for b, group in enumerate(groups):
+                for i in group:
+                    if moving[i] and not held[i]:
+                        sigma[b] = max(sigma[b], abs(scaled[i]) / (share[b] * width[i]))
+                if sigma[b] > 0:
+                    shift[group] = sigma[b]
         jacobian = np.asarray(e.jacobian(z), float)
         e.counts["jacobians"] += 1
         linear_on = [bool(np.any(moving[block])) for block in e.blocks]
@@ -290,10 +311,21 @@ def pseudo_time(*, dt0, growth=2.0, dt_min=0.0, omega=1.0):
             held,
             np.where(held, 0.0, scaled),
             linear_on,
+            None if step_limit is None else sigma > 0,
         )
         s = np.where(held, 0.0, s)
+        if step_limit is not None:
+            for b, group in enumerate(groups):
+                if sigma[b] > 0 and np.sum(s[group] * g[group]) <= 0:
+                    s[group] = np.where(held[group], 0.0, scaled[group] / sigma[b])
+                longest = np.max(np.abs(s[group]) / (share[b] * width[group]))
+                s[group] /= max(1.0, longest)
         new = np.where(moving, mid(e.lower, z + omega * s, e.upper), z)
         g_new = np.where(moving, e.g(new), g)
+        if step_limit is not None:
+            for b, group in enumerate(groups):
+                if np.sum((new - z)[group] * g_new[group]) < 0:
+                    share[b] /= 2
         old_r, new_r = np.abs(e.r(z, scaled)), np.abs(e.r(new, e.scale * g_new))
         for b, group in enumerate(groups):
             if not np.any(moving[group]):

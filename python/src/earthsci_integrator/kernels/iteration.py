@@ -18,6 +18,7 @@ from .algebraic import (
     AlgebraicSystem,
     Attempt,
     Blocks,
+    Box,
     SolveWork,
     Start,
     add_work,
@@ -27,7 +28,14 @@ from .algebraic import (
 from .explicit import first_failed
 from .line_search import Search, SecondStep, search
 from .linear.krylov import GMRES
-from .linear.rows import by_position, by_row, product, system_matrix, without_columns
+from .linear.rows import (
+    by_position,
+    by_row,
+    finite_blocks,
+    product,
+    system_matrix,
+    without_columns,
+)
 
 _SLOWEST_CONTRACTION = 0.5
 """The ratio of successive residual norms above which `chord` forms a new Jacobian."""
@@ -88,6 +96,8 @@ class PseudoTimeStep:
     dt0: float
     growth: float
     dt_min: float
+    step_limit: float | None = None
+    """The largest share of the width of its box that a step may move an unknown, at the start."""
 
 
 class _Iterate(NamedTuple):
@@ -231,6 +241,15 @@ class _Chord(NamedTuple):
     """bool[blocks]: those that form a new Jacobian in the next iteration."""
 
 
+class _PseudoTime(NamedTuple):
+    """What `ptc` keeps for each group of unknowns that takes a step of its own."""
+
+    delta: jax.Array
+    """The pseudo-time step."""
+    share: jax.Array | tuple[()]
+    """The share of its box that the next step may move an unknown, with `step_limit`."""
+
+
 class _Forcing(NamedTuple):
     """The last forcing term, and the 2-norm of the residual that it was made for."""
 
@@ -275,7 +294,10 @@ class _Solve:
         """Return what the method keeps, before the first iteration."""
         method, system = self.method, self.system
         if isinstance(method, PseudoTimeStep):
-            return jnp.full(self.groups.count, method.dt0)
+            limit, count = method.step_limit, self.groups.count
+            return _PseudoTime(
+                jnp.full(count, method.dt0), () if limit is None else jnp.full(count, limit)
+            )
         if method.chord:
             assert system.layout is not None
             return _Chord(jnp.zeros(system.layout.shape), jnp.ones(self.blocks.count, bool))
@@ -301,17 +323,31 @@ class _Solve:
     # The methods
 
     def _pseudo_time(self, method: PseudoTimeStep, state: _Iterate) -> _Step:
-        box, groups, z, delta = self.start.box, self.groups, state.z, state.memory
+        box, groups, z = self.start.box, self.groups, state.z
+        memory: _PseudoTime = state.memory
+        delta = memory.delta
         moving = self.blocks.spread(state.on)
         g = self.start.scale * state.g
         # A component at a bound stays there while its rate points out of the box.
         held = ((z <= box.lower) & (g <= 0)) | ((z >= box.upper) & (g >= 0))
         jacobian = self.system.jacobian(z, self.start.p, {})
         free = moving & ~held
+        flow = jnp.where(free, g, 0.0)
+        limit, inverse = None, 1.0 / delta
+        if not isinstance(memory.share, tuple):
+            limit = _StepLimit.of(memory.share, box, flow, groups)
+            inverse = jnp.where(limit.applies, limit.inverse, inverse)
         solved = self._solve(
-            jacobian.value, 1.0 / groups.spread(delta), jnp.where(free, g, 0.0), free, moving
+            jacobian.value,
+            groups.spread(inverse),
+            flow,
+            free,
+            moving,
+            takes_flow=None if limit is None else limit.applies,
         )
         s = jnp.where(free, solved.s, 0.0)
+        if limit is not None:
+            s = limit.limited(s, flow, state.g)
         new = jnp.where(moving, box.project(z + self.start.underrelax * s), z)
         made = self._residual_after(solved, new)
         g_new = jnp.where(moving, made.value, state.g)
@@ -331,7 +367,10 @@ class _Solve:
             z=new,
             g=g_new,
             usable=solved.usable,
-            memory=jnp.where(keeps, delta, grown),
+            memory=_PseudoTime(
+                jnp.where(keeps, delta, grown),
+                () if limit is None else limit.share_after(new - z, g_new),
+            ),
             work=more_work(
                 no_work(),
                 jacobians=1,
@@ -531,12 +570,16 @@ class _Solve:
         free: jax.Array,
         needed: jax.Array,
         relative: jax.Array | None = None,
+        takes_flow: jax.Array | None = None,
     ) -> _Linear:
         """Solve `(shift I - scale jacobian) s = b` in the rows of the `free` unknowns, and
         `s = b` in the others. Only the blocks of the `needed` ones have to be solvable.
 
         An iterative solver stops at a residual of `relative` times the norm of `b`, by default
         at its own tolerance, and its last iterate is the solution whether it got there or not.
+
+        A group of unknowns that `takes_flow` has the solution zero, and is not singular, if a
+        direct solver finds one of its matrices singular and that matrix is finite.
         """
         layout, solver = self.system.layout, self.system.solver
         assert layout is not None and solver is not None
@@ -557,6 +600,11 @@ class _Solve:
             factors, usable = solver.factor(matrix)
             s = solver.solve(factors, b)
         singular = blocks.any(needed & ~by_position(layout, usable))
+        if takes_flow is not None and not isinstance(solver, GMRES):
+            finite = by_position(layout, finite_blocks(layout, matrix))
+            flows = needed & blocks.spread(singular) & finite & self.groups.spread(takes_flow)
+            singular &= ~blocks.any(flows)
+            s = jnp.where(self.groups.spread(self.groups.any(flows)), 0.0, s)
         return _Linear(
             s=jnp.where(needed, s, 0.0),
             singular=singular,
@@ -564,6 +612,48 @@ class _Solve:
             shift=blocks.largest(shift),
             factorizations=factored.astype(jnp.int64),
         )
+
+
+class _StepLimit(NamedTuple):
+    """The steps of `ptc.step_limit`, which move no unknown by more than a share of the width of
+    its box (spec/methods.md §15.4)."""
+
+    groups: Blocks
+    share: jax.Array
+    """f64[groups]"""
+    width: jax.Array
+    """f64[unknowns]: that of the box, infinite where it is empty or not finite."""
+    inverse: jax.Array
+    """f64[groups]: the inverse of the longest pseudo-time step with which the flow alone moves
+    no unknown too far."""
+
+    @classmethod
+    def of(cls, share: jax.Array, box: Box, flow: jax.Array, groups: Blocks) -> "_StepLimit":
+        """`flow` is the residual of the free unknowns, and zero for the others."""
+        width = box.upper - box.lower
+        width = jnp.where(width > 0, width, jnp.inf)
+        inverse = groups.largest(jnp.abs(flow) / (groups.spread(share) * width))
+        return cls(groups, share, width, inverse)
+
+    @property
+    def applies(self) -> jax.Array:
+        """bool[groups]: those with an unknown that has a rate and a finite box."""
+        return self.inverse > 0
+
+    def limited(self, s: jax.Array, flow: jax.Array, g: jax.Array) -> jax.Array:
+        """Return the step `s`, or that of the flow where `s` goes against the residual `g`,
+        which has no scale, and no more of either than the share allows."""
+        groups, spread = self.groups, self.groups.spread
+        backwards = self.applies & (groups.total(s * g) <= 0)
+        inverse = jnp.where(self.applies, self.inverse, 1.0)
+        s = jnp.where(spread(backwards), flow / spread(inverse), s)
+        longest = groups.largest(jnp.abs(s) / (spread(self.share) * self.width))
+        return s / spread(jnp.maximum(1.0, longest))
+
+    def share_after(self, moved: jax.Array, g: jax.Array) -> jax.Array:
+        """Return the shares after a step that moved the unknowns to where the residual is `g`."""
+        passed = self.groups.total(moved * g) < 0
+        return jnp.where(passed, 0.5 * self.share, self.share)
 
 
 def _shifts(

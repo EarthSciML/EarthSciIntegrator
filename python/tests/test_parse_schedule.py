@@ -927,11 +927,6 @@ NOT_IMPLEMENTED = [
         method_of({**NEWTON, "newton": {"inexact": True, "shift": 0.5}}),
     ),
     ("newton.chord 'subcycle'", method_of({**NEWTON, "newton": {"chord": "subcycle"}})),
-    ("ptc.step_limit", method_of({"ptc": {"step_limit": 0.0625}})),
-    (
-        "ptc.step_limit",
-        method_of({**NEWTON, "recover": [{"method": {"ptc": {"step_limit": 1.0}}}]}),
-    ),
     ("linesearch 'strong_wolfe'", method_of({**NEWTON, "linesearch": "strong_wolfe"})),
     ("anderson acceleration", method_of({**NEWTON, "anderson": 3})),
     ("jacobian 'fd'", parse_node({**ROSENBROCK, "jacobian": "fd"})),

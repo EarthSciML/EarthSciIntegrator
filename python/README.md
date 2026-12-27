@@ -19,7 +19,7 @@ derived, never from JAX. A plan without output streams does not keep the `adjoin
 
 A `coupled` node without algebraic operators is a leaf. One with them integrates an index-1 system, and solves for
 its unknowns at the start of each of its invocations. No `coupled` node takes `frozen` operators yet, and one with
-algebraic operators needs `step.dt` or `step.limits`, and no `ptc.step_limit` in `initialize`. It has no gradient if a
+algebraic operators needs `step.dt` or `step.limits`. It has no gradient if a
 parameter is bound to a step size with `bind_dt`, or if `initialize` recovers with `scale_param`. With a Rosenbrock
 method the gradient also needs second derivatives of the residual, which a plan does not hold: such a plan has no
 gradient by parameters, and one by the initial state only if the residual is linear.
