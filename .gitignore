@@ -1,5 +1,6 @@
 __pycache__/
 *.pyc
+*.egg-info/
 
 # Generated docs (see docs/site.toml, docs/api/)
 /build/
