@@ -1819,6 +1819,12 @@ function locate_monitors(l::GroupLocate, masks, changed, a, b)
     return out
 end
 
+# Endpoint first, then midpoint-only crossings. Both signs come from a,
+# so union! on the full tuples deduplicates by monitor and element.
+function locate_monitors(l::GroupLocate, masks, changed, a, b, middle)
+    return union!(locate_monitors(l, masks, changed, a, b), locate_monitors(l, masks, changed, a, middle))
+end
+
 """`φ` of spec/methods.md §18.6: the smallest monitor at a state, `+∞` without monitors, NaN where one is NaN."""
 function located_phi(mon, r)
     out = Inf

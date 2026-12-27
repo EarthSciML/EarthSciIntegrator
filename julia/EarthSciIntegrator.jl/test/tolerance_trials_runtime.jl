@@ -421,6 +421,16 @@ const TL_FIX = joinpath(PFIX, "toy_regime_locate")
 _tl_config(case) = JSON.parsefile(joinpath(TL_FIX, "$case.run.json"))
 _tl_model() = JSON.parsefile(joinpath(TL_FIX, _tl_config("locate")["model"]))
 
+struct TLCancelChild <: TT.Node
+    failed::Threads.Atomic{Int}
+    calls::Base.RefValue{Int}
+end
+function TT.advance!(run::TT.Run, ctx::TT.ExecCtx, child::TLCancelChild, u, a::Float64, b::Float64)
+    child.calls[] += 1
+    child.failed[] = 1
+    return u
+end
+
 @testset "tolerance.locate entries are checked" begin
     for (hold, locate) in ((["Box.on"], ["Box.on", "Box.fast"]), (["Box.decay", "Box.on"], ["Box.on", "Box.decay"]))
         c = _tl_config("locate")
@@ -466,17 +476,45 @@ end
         node = only(n for n in TT.allnodes(loc.root) if n isa TT.GroupedSubcycleNode)
         ctx = TT.ExecCtx(1, 1.0, Dict{String, Int}(), TT.ForwardMode(TT.Tape(), node.controllers[2]))
         lane = TT.TrialLane(loc, ctx, node, 2, copy(loc.u0), loc.tspan..., nothing)
-        while lane.control.phase !== TT.TRY_FIRST
+        for _ in 1:1000
+            lane.control.phase in (TT.TRY_FIRST, TT.DONE) && break
             TT.trial_run!(lane)
         end
+        @test lane.control.phase === TT.TRY_FIRST
         @test lane.location !== nothing && !lane.location.margin
-        TT.trial_run!(lane)
-        @test lane.control.phase === TT.TRY_SECOND
-        # Group 1 has failed: group 2 begins no run.
+        child = TLCancelChild(Threads.Atomic{Int}(3), Ref(0))
+        push!(lane.child.children, child)
+        try
+            @test TT._group_tolerance!(lane, nothing, child.failed) === nothing
+            @test child.calls[] == 1
+            @test lane.control.phase === TT.TRY_SECOND
+        finally
+            pop!(lane.child.children)
+        end
+        # A fresh invocation also stops before starting any run.
         iterates = TT.locate_stats()[3]
         ctx = TT.ExecCtx(1, 1.0, Dict{String, Int}(), TT.ForwardMode(TT.Tape(), node.controllers[2]))
-        @test TT._group_tolerance!(loc, ctx, node, 2, copy(loc.u0), loc.tspan..., nothing, Threads.Atomic{Int}(1), nothing) === nothing
+        @test TT._group_tolerance!(loc, ctx, node, 2, copy(loc.u0), loc.tspan..., nothing, child.failed, nothing) === nothing
         @test isempty(ctx.mode.tape.records) && TT.locate_stats()[3] == iterates
+    end
+
+    @testset "a failed probe restores frozen values once per run" begin
+        node = only(n for n in TT.allnodes(loc.root) if n isa TT.GroupedSubcycleNode)
+        ctx = TT.ExecCtx(1, 1.0, Dict{String, Int}(), TT.ForwardMode(TT.Tape(), node.controllers[2]))
+        lane = TT.TrialLane(loc, ctx, node, 2, copy(loc.u0), loc.tspan..., nothing)
+        TT.trial_run!(lane)
+        restores = Ref(0)
+        push!(lane.frozen, (held = zeros(1), pending = Any[nothing]))
+        push!(lane.start.held, ((restores[] += 1; x) for x in 1:1))
+        probe = TT.located(lane.control, 0.005, 0.01)
+        lane.E = 4.0
+        whole = TT.compared(TT.ran_first(TT.ran_whole(probe)), lane.E)
+        for t in (whole, TT.whole_ended(whole, true, lane.E))
+            lane.control = t
+            restores[] = 0
+            TT._close_run!(lane, false)
+            @test restores[] == 1
+        end
     end
 end
 
@@ -1272,6 +1310,8 @@ end
     masks = Any[[2, 3], [2, 3]]
     live, all_changed, changed = TR.locate_trial_changes(loc, masks, (a, post), a, b, a)
     @test TR.locate_monitors(loc, live, changed, a, b) == [(2, 3, 1.0)]
+    endpoint = Any[b[1], [1.0, 1.0, -1.0]]
+    @test TR.locate_monitors(loc, masks, changed, a, endpoint, b) == [(2, 3, 1.0), (2, 2, 1.0)]
     live, all_changed, changed = TR.locate_trial_changes(loc, masks, (a, b), a, a, b)
     @test all_changed == [true]
     @test changed == [false]

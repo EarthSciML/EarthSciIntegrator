@@ -145,6 +145,11 @@ removed; their changes to persistent state and run statistics are discarded.
 """
 function _group_tolerance!(run, ctx, node::GroupedSubcycleNode, γ, u, ta, tb, profiled, failed, kept)
     l = TrialLane(run, ctx, node, γ, u, ta, tb, kept)
+    return _group_tolerance!(l, profiled, failed)
+end
+
+function _group_tolerance!(l::TrialLane, profiled, failed)
+    γ = l.group
     try
         while l.control.phase !== DONE
             failed !== nothing && γ > failed[] && return nothing
@@ -333,8 +338,9 @@ function _close_run!(l::TrialLane, ran::Bool)
         # Estimate the error of the two halves against four quarters in the
         # starting regime. Passing probes do not need the extra leading solve
         # on the coarse endpoint.
-        _discard!(l)
-        _judge!(l, whole_ended(t, ran && _changed(l, l.regime), l.E))
+        to = whole_ended(t, ran && _changed(l, l.regime), l.E)
+        to.phase === QUARTER && _discard!(l)
+        _judge!(l, to)
     elseif phase === QUARTER
         # Only when every boundary remains in that regime do they say
         # anything.
@@ -343,7 +349,6 @@ function _close_run!(l::TrialLane, ran::Bool)
             l.control = ran_quarter(t)
         else
             in_regime && (l.E = 2 * error_norm(_pair_difference(l.y1, l.y2), l.start.y, l.y2, l.tolW))
-            _discard!(l)
             _judge!(l, judged(t, l.E))
         end
     elseif phase === ENDED
@@ -477,10 +482,7 @@ function _test_crossing!(l::TrialLane)
     if any(changed)
         # It crossed: located, neither accepted nor rejected.
         _discard!(l)
-        mon = locate_monitors(loc, l.masks, changed, ra, rb)
-        for x in locate_monitors(loc, l.masks, changed, ra, l.middle)
-            any(y -> y[1] == x[1] && y[2] == x[2], mon) || push!(mon, x)
-        end
+        mon = locate_monitors(loc, l.masks, changed, ra, rb, l.middle)
         coarse = location_tol(t.a, t.b, first(l.node.tol))
         fine = min(coarse, fine_location_tol(t.a, t.b))
         several = _several_switched(loc, l.masks, ra, (l.middle, rb))
