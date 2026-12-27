@@ -10,14 +10,21 @@ from dataclasses import dataclass, replace
 import jax
 import jax.numpy as jnp
 import numpy as np
+from jax import lax
 
 from ..adjoint import Gradient, prepare
+from ..adjoint.equations import Cotangents
 from ..adjoint.objective import adjoint_of, differentiated, functional_value
-from ..adjoint.steps import Cotangents
 from ..host.replay import Spans, clock_of_run
 from ..host.results import ForwardRun
+from ..kernels.explicit import RightHandSide
+from ..kernels.linearized import Linearized
+from ..kernels.newton import Stage
 from ..problem import RunSpec
 from ..program.carry import Carry, SegmentInputs
+
+_NEWTON_STEPS = 4
+"""Enough to go from any error that a leaf's tolerances leave to rounding."""
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -35,11 +42,15 @@ def dot_product_mismatch(spec: RunSpec, gradient: Gradient) -> Mismatch:
     """Compare a gradient, and the adjoint of each macro step, with tangents of the replay.
 
     The replay program is differentiated in forward mode at the recorded steps, clips and
-    decisions. Both sides of the identity are scaled as spec/adjoint.md §7.1 says.
+    decisions, and an implicit stage as the exact solution of its equation. Both sides of the identity are scaled as spec/adjoint.md §7.1 says.
     """
     forward = gradient.run
     options = spec.options
-    single = replace(options, capacities=replace(options.capacities, macro_steps=1))
+    single = replace(
+        options,
+        capacities=replace(options.capacities, macro_steps=1),
+        correct_stages=_with_exact_tangent,
+    )
     spec, sweep, wants_state, parameters = prepare(replace(spec, options=single))
     problem, random = spec.problem, np.random.default_rng(7)
     p = forward.checkpoints[0].p
@@ -91,6 +102,39 @@ def dot_product_mismatch(spec: RunSpec, gradient: Gradient) -> Mismatch:
     )
 
 
+def _correction(
+    f: RightHandSide, linear: Linearized, stage: Stage, z: jax.Array, *, tangent: bool
+) -> jax.Array:
+    """Take a Newton step with the leaf's solver for sigma I - J at the stage state."""
+    at = stage.known + stage.gamma * z
+    residual = z - stage.h * f(at, stage.t).value
+    jacobian = linear.jac(at, stage.t).value
+    if tangent:
+        # Keep the primal unchanged and differentiate only the residual.
+        residual = residual - lax.stop_gradient(residual)
+        jacobian = lax.stop_gradient(jacobian)
+    factors, _ = linear.factor(jacobian, stage.sigma)
+    return z - linear.solve(factors, stage.sigma * residual)
+
+
+def _with_exact_tangent(
+    f: RightHandSide, linear: Linearized, stage: Stage, z: jax.Array
+) -> jax.Array:
+    """Differentiate the stage equation at z, ignoring the iteration that led to z."""
+    return _correction(f, linear, stage, lax.stop_gradient(z), tangent=True)
+
+
+def _solved_to_rounding(
+    f: RightHandSide, linear: Linearized, stage: Stage, z: jax.Array
+) -> jax.Array:
+    """Refine the stage solution with a fresh Jacobian at each Newton step."""
+
+    def improved(_: int, z: jax.Array) -> jax.Array:
+        return _correction(f, linear, stage, z, tangent=False)
+
+    return lax.fori_loop(0, _NEWTON_STEPS, improved, z)
+
+
 def _products(made: Gradient | Cotangents, du: np.ndarray, dp: np.ndarray) -> list[np.ndarray]:
     """Return the terms of the derivative in a direction."""
     of_state = made.u0 if isinstance(made, Gradient) else np.asarray(made.u)
@@ -99,7 +143,11 @@ def _products(made: Gradient | Cotangents, du: np.ndarray, dp: np.ndarray) -> li
 
 
 def _times(gradient: np.ndarray | None, change: np.ndarray) -> np.ndarray:
-    return np.zeros(0) if gradient is None else gradient * change
+    """Return the products of the inputs that change. A gradient is NaN for those not asked for."""
+    if gradient is None:
+        return np.zeros(0)
+    changes = change != 0.0
+    return gradient[changes] * change[changes]
 
 
 def _sizes(x: np.ndarray) -> np.ndarray:
@@ -140,13 +188,17 @@ def finite_difference_error(
 ) -> DirectionError:
     """Compare a gradient with central differences on the frozen tape (spec/adjoint.md §7.2).
 
+    The runs solve the equation of each implicit stage to rounding, because the error that a
+    leaf's tolerances leave does not vary smoothly with the inputs.
+
     The directions are a random one in all inputs, the same in the initial state alone, and each
     parameter alone. Every error is relative to its own derivative, or to a thousandth of the
     largest if that is more.
     """
     forward = gradient.run
     assert forward.tape is not None  # a gradient's run has one
-    spans, start = Spans(spec, forward.tape), forward.checkpoints[0]
+    exactly = replace(spec, options=replace(spec.options, correct_stages=_solved_to_rounding))
+    spans, start = Spans(exactly, forward.tape), forward.checkpoints[0]
     random = np.random.default_rng(11)
 
     def value(u: np.ndarray, p: np.ndarray) -> float:
