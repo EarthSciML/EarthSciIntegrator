@@ -461,3 +461,111 @@ fn switching_monitor_reads_data() {
         [79200.0, 82800.0, 86400.0, 90000.0, 93600.0]
     );
 }
+
+/// The planner fixture `initial_state` (spec/plan.md §6.16): states that
+/// start from data no operator reads, directly, through an observed and
+/// through a `param_to_var` coupling, and from an initialization system
+/// (esm-spec §11.4.3), with data and without. No operator's document gives
+/// these values.
+#[test]
+fn initial_state_document() {
+    let fixture = repo().join("tests/conformance/plans/fixtures/initial_state");
+    let s = [1.0, 1.25, 1.5];
+    let twice = s.map(|x| 2.0 * x);
+    let next = s.map(|x| x + 1.0);
+    for (case, want) in [
+        ("data", vec![s, twice, s]),
+        ("system_only", vec![[2.0; 3], [3.0, 3.25, 3.5]]),
+        ("system", vec![s, next]),
+        ("system_no_data", vec![[2.0; 3], [3.0; 3]]),
+    ] {
+        let config = fixture.join(format!("{case}.run.json"));
+        let planned = plan(&config, &Options::default(), &AstDiffBands).unwrap();
+        let work = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("data_m2");
+        let dir = work.join(format!("initial_state_{case}"));
+        planned.write(&dir).unwrap();
+        if case == "system_only" {
+            let doc: Value = serde_json::from_slice(
+                &std::fs::read(dir.join("derived/initial-state.esm")).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                doc["models"]["Store"]["variables"]["s"]["update"]["kind"],
+                "data"
+            );
+        }
+        let rc: Value = serde_json::from_slice(&std::fs::read(&config).unwrap()).unwrap();
+        let data = DataOptions {
+            model: Some(fixture.join(rc["model"].as_str().unwrap())),
+            cache_dir: Some(work.join("esio-cache")),
+            ..DataOptions::default()
+        };
+        let lp = load_plan_with::<f64>(&dir, &data).unwrap();
+        // The states in code-point order, each over its three cells.
+        assert_eq!(lp.problem.u0, want.concat(), "{case}");
+        // The same through the defaults a server edits (D218).
+        let again = lp
+            .initial
+            .as_ref()
+            .unwrap()
+            .with_defaults(&serde_json::Map::new());
+        match (case, again) {
+            ("system_no_data", Ok(u)) => assert_eq!(u, want.concat()),
+            ("system_no_data", Err(e)) => panic!("{e}"),
+            // Defaults alone do not give a start that reads data (§8.4.5).
+            (_, r) => assert!(r.is_err(), "{case}"),
+        }
+    }
+}
+
+/// `plan.json` of the plan in `dir` as an older planner wrote it, without the
+/// initial-state document.
+fn without_initial_state(dir: &Path) {
+    let path = dir.join("plan.json");
+    let mut p: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let derived = p["derived"].as_object_mut().unwrap();
+    assert!(derived.remove("derived/initial-state.esm").is_some());
+    std::fs::write(&path, p.to_string()).unwrap();
+}
+
+/// A plan of an older planner whose `ic` equations read data is refused by
+/// name, whether an operator reads the data too (`data_decay_ic`) or none
+/// does (the fixture `initial_state`): it would start from the defaults.
+#[test]
+fn older_plan_whose_start_reads_data_is_refused() {
+    let refused = |dir: &Path, data: &DataOptions, name: &str| {
+        without_initial_state(dir);
+        let e = load_plan_with::<f64>(dir, data).err().unwrap().to_string();
+        assert!(
+            e.contains(name)
+                && e.contains("no initial-state document (spec/plan.md §6.16)")
+                && e.contains("has to be planned again"),
+            "{e}"
+        );
+    };
+    let toy = repo().join("tests/conformance/toys/data_decay_ic.esm");
+    let (_, dir, data) = planned_at("data_decay_ic_older", &toy);
+    refused(&dir, &data, "Decay.s");
+    let fixture = repo().join("tests/conformance/plans/fixtures/initial_state");
+    let config = fixture.join("data.run.json");
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("data_m2/initial_state_older");
+    plan(&config, &Options::default(), &AstDiffBands)
+        .unwrap()
+        .write(&dir)
+        .unwrap();
+    let data = DataOptions {
+        model: Some(fixture.join("model.esm")),
+        ..DataOptions::default()
+    };
+    refused(&dir, &data, "File.s");
+}
+
+/// A plan that reads data, but not in an `ic` equation, has no initial-state
+/// document and loads: it is the plan an older planner wrote.
+#[test]
+fn plan_whose_start_reads_no_data_loads() {
+    let (_, dir, data) = planned("data_decay_older", "data_decay.esm");
+    assert!(!dir.join("derived/initial-state.esm").exists());
+    let lp = load_plan_with::<f64>(&dir, &data).unwrap();
+    assert_eq!(lp.problem.u0, [1.0; 3]);
+}

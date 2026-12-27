@@ -626,6 +626,13 @@ pub struct CellProgram {
     reads: Arc<CellReads>,
 }
 
+impl CellProgram {
+    /// Maximum number of cells evaluated in one batch.
+    pub fn capacity(&self) -> usize {
+        self.compiled.capacity()
+    }
+}
+
 /// How [`Program::eval_cells_with_extra`] fills a cell program's lane
 /// buffers for one list of cells, batch by batch, straight from the
 /// caller's state: the composition of the cell program's lane slots
