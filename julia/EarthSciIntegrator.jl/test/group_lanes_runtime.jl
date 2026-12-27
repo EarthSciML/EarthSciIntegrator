@@ -25,16 +25,16 @@ function _gl_plan(toy, case)
     return out
 end
 
-"""Run `f` with the calls of `on`, `chunk` and `masked`; the counts of calls, evaluations and resumed lanes it made beside its value."""
-function _gl_calls(f; on = true, chunk = 64, masked = false)
+"""Run `f` with the calls of `on`, `sizes` and `masked`; the counts of calls, evaluations and resumed lanes it made beside its value."""
+function _gl_calls(f; on = true, sizes = [4, 8], masked = false)
     c, before = GL.LANE_CALLS, [x[] for x in GL.LANE_STATS]
-    old = (c.on, c.chunk, c.masked)
-    c.on, c.chunk, c.masked = on, chunk, masked
+    old = (c.on, c.sizes, c.masked)
+    c.on, c.sizes, c.masked = on, sizes, masked
     try
         r = f()
         return r, [x[] for x in GL.LANE_STATS] .- before
     finally
-        c.on, c.chunk, c.masked = old
+        c.on, c.sizes, c.masked = old
     end
 end
 
@@ -64,8 +64,8 @@ _gl_node(run) = only(n for n in GL.allnodes(run.root) if n isa GL.GroupedSubcycl
             @test alone.retcode == "Success"
             @test counts == [0, 0, 0]
             found = nothing
-            for chunk in (1, 2, 64), masked in (false, true)
-                run, counts = _gl_calls(() -> _gl_run(out); chunk, masked)
+            for sizes in ([1], [2], [64], [4, 8]), masked in (false, true)
+                run, counts = _gl_calls(() -> _gl_run(out); sizes, masked)
                 _gl_same(run, alone)
                 # More evaluations than calls, and the same calls every time.
                 @test counts[2] > counts[1] > 0
@@ -148,7 +148,7 @@ end
             p = _GLProgram(bad, together, Vector{Int}[])
             w = GL.DocWorkspace(d.prog, 3, 1)
             w.U .= [1.0, 2.0, 3.0]
-            c = GL.SharedCall(p, nothing, w, Int[], [[0.5] for _ in 1:3], false)
+            c = GL.SharedCall([64 => (p, nothing)], w, Int[], [[0.5] for _ in 1:3], false)
             shared = GL.SharedCellProgram(p, Any[], ReentrantLock())
             set = Ref(0)
             outcomes = Vector{Any}(nothing, 3)

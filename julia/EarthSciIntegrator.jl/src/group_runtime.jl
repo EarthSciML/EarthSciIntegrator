@@ -604,9 +604,9 @@ struct SharedCellProgram
     # The same program built for the calls of a batch of groups, by the
     # parameters that each may have for itself and the cells per pass, with
     # its buffers (group_lanes.jl).
-    lanes::Dict{Tuple{Vector{Int}, Int}, Vector{Any}}
+    lanes::Dict{Tuple{Vector{Int}, Vector{Int}}, Vector{Any}}
 end
-SharedCellProgram(cp, pool, lock) = SharedCellProgram(cp, pool, lock, Dict{Tuple{Vector{Int}, Int}, Vector{Any}}())
+SharedCellProgram(cp, pool, lock) = SharedCellProgram(cp, pool, lock, Dict{Tuple{Vector{Int}, Vector{Int}}, Vector{Any}}())
 
 """
 The cell programs over a subcycle's group sets, by program (`nothing` for a
