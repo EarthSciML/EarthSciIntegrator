@@ -754,7 +754,7 @@ end
             bytes = read(joinpath(dir, path))
             @test x["sha256"] == bytes2hex(EarthSciIntegrator.sha256(bytes))
             doc = JSON.parse(String(copy(bytes)))
-            @test EarthSciASTDiff.stable_json(doc) == String(bytes)
+            @test EarthSciASTDiff.stable_json(doc) == String(copy(bytes))
             # §2.2: no `const` value written as an integral float.
             @test isempty(integral_float_consts(doc))
             if x["kind"] in ("state", "kept")
