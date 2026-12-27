@@ -720,6 +720,11 @@ end
 function frozen_observeds_flat(flat)
     terms = [EarthSciAST.TermOrigin(; component = FROZEN_COMPONENT)]
     flat, _, _ = EarthSciAST._select_flat(flat, :all, terms)
+    return live_definitions_flat(flat)
+end
+
+"""`flat` without the definitions that none of its other equations and initial conditions reads, directly or through definitions."""
+function live_definitions_flat(flat)
     # EarthSciAST 0.20's selection treats indexed definitions as roots. Follow
     # those definitions only when a retained equation actually reads them.
     equations = EarthSciAST._tpl_augmented_equations(flat.equations, flat.template_registry)

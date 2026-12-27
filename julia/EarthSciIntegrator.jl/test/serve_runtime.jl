@@ -236,6 +236,30 @@ end
             # x starts at a and y at 2k (their `ic` equations).
             @test ESI.serve_run!(s, values).outputs == run.outputs
         end
+        @testset "the initial equations are built once and follow each run's values" begin
+            I = s.ic_program
+            @test I isa ESI.InitialProgram
+            builds() = count(b -> b.label == "initial state", pass_builds(s.pp))
+            before = builds()
+            for values in (
+                    Dict{String, Any}("M.k" => 3.0), Dict{String, Any}("M.k" => -0.0),
+                    Dict{String, Any}("M.a" => [-0.0, 1.0e-310]), Dict{String, Any}("M.k" => 0.1, "M.a" => [0.3, -7]),
+                )
+                u = ESI.initial_with_defaults(s, values, Dict())
+                @test s.ic_program === I && builds() == before
+                @test reinterpret(UInt64, u) == reinterpret(UInt64, ESI.rebuild_initial(s, values, Dict()))
+                before = builds()
+            end
+            # A parameter the build folded has the value it had there, or the
+            # state comes from a build with the run's.
+            fixed = Dict("M.k" => 2.0)
+            s.ic_program = ESI.InitialProgram(I.prog, I.ws, I.aux, I.names, I.p, fixed, I.from, I.at)
+            at(k) = ESI.evaluate_initial(s.ic_program, Dict{String, Any}("M.k" => k), s.ic_names, s.u0, 0.0)
+            @test at(2.0) == s.u0 && at(3.0) === nothing
+            @test ESI.initial_with_defaults(s, Dict{String, Any}("M.k" => 3.0), Dict())[s.dofs["M.y"]] == [6.0]
+            @test builds() == before + 1
+            s.ic_program = I
+        end
         @testset "initial rebuild uses the loaded document" begin
             fresh = ESI.PlanServer(plan)
             mv(fresh.initial_path, joinpath(dir, "initial.esm"))
