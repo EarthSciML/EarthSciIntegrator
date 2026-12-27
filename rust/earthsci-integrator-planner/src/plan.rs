@@ -610,12 +610,12 @@ pub struct HostPlan {
 /// model are planned each on its own (spec/plan.md §7.8).
 fn plan_read(
     rc: RunConfig,
-    info: ModelInfo,
+    mut info: ModelInfo,
     options: &Options,
     bands: &dyn BandSource,
 ) -> Result<Planned> {
     use crate::sides::{Piece, Side};
-    let Some(lift) = info.lift.clone().filter(|l| l.has_host()) else {
+    let Some(mut lift) = info.lift.clone().filter(|l| l.has_host()) else {
         return plan_side(rc, info, options, bands, Vec::new());
     };
     lift.check_outputs(&info)?;
@@ -661,6 +661,10 @@ fn plan_read(
         &host.resolved_schedule,
         &host.maps,
     ))?;
+    // The documents the host evaluates for the cells declare the data its
+    // `ic` equations read, which its plan has found (§4.1, §6.3).
+    std::sync::Arc::make_mut(&mut lift).host.used = host.model.used.clone();
+    info.lift = Some(lift.clone());
     let mut planned = plan_side(cell_config, info, options, bands, cuts(Side::Cell(0)))?;
     for piece in &split.pieces {
         let Piece::Map(crossing) = piece else {
