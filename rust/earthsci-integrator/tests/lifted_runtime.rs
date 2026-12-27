@@ -182,7 +182,7 @@ fn every_cell_has_the_bits_of_the_column_alone() {
         let bits = |u: &Vec<f64>| u.iter().map(|x| x.to_bits()).collect();
         run.outputs.iter().map(|(_, u)| bits(u)).collect()
     };
-    for chunk in [2, 4, X * Y, 100] {
+    for chunk in [1, 2, 4, X * Y, 100] {
         spec.set_chunk(chunk);
         let other = spec.forward().unwrap();
         assert_eq!(bits(&other), bits(&run), "{chunk} cells at a time");
