@@ -296,6 +296,19 @@ pub(in crate::schedule) fn direct_batch<T: Scalar>(
         .chain(std::iter::once(Pos::Limits))
         .chain((after..len).map(Pos::Rest))
         .collect();
+    // The width of a relaxation's masked calls, per child: the cells of all
+    // the batch's groups, those that ended or never pause included.
+    let relax_widths: Vec<Option<usize>> = (0..len)
+        .map(|i| {
+            let cells = |&(_, g): &(usize, usize)| {
+                let SNode::Solve { idx, .. } = &child_of(g).0[i] else {
+                    return None;
+                };
+                Some(sched.solves[*idx].info.relax_cells.as_ref()?.0.n_cells())
+            };
+            (!compact).then(|| batch.iter().filter_map(cells).sum())
+        })
+        .collect();
     // The spans that open at a child's entry and are evaluated at the
     // group's cells.
     let spans = |i: usize| {
@@ -457,19 +470,7 @@ pub(in crate::schedule) fn direct_batch<T: Scalar>(
                     let mut jobs: Vec<_> = (run.execs.iter_mut())
                         .filter_map(|ex| ex.started.as_mut()?.job())
                         .collect();
-                    // Include groups that ended or finished without pausing.
-                    let width = (!compact).then(|| {
-                        batch
-                            .iter()
-                            .filter_map(|&(_, g)| {
-                                let SNode::Solve { idx, .. } = &child_of(g).0[i] else {
-                                    unreachable!("the groups' children are alike");
-                                };
-                                Some(sched.solves[*idx].info.relax_cells.as_ref()?.0.n_cells())
-                            })
-                            .sum()
-                    });
-                    crate::algebraic::relax_lanes(&mut jobs, width);
+                    crate::algebraic::relax_lanes(&mut jobs, relax_widths[i]);
                 }
             }
             let docs = match &children[i] {
