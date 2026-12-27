@@ -326,6 +326,7 @@ mutable struct GroupedSubcycleNode <: Node
     after::Int
     tol::Union{Nothing, Tuple{Float64, Vector{Float64}, Vector{Any}}}
     reuse_jacobian::Symbol           # tolerance.reuse_jacobian: :off, :start (D219) or :trial (D273)
+    first_step::Union{Nothing, Float64}  # tolerance.first_step (spec/methods.md §18.3): seconds; nothing estimates it
     hold::Vector{String}
     locate::Any                      # a GroupLocate, or nothing
     order::Int
@@ -529,7 +530,7 @@ function build_grouped_subcycle(spec::AbstractDict, prob::ToyProblem, id::String
         push!(errdofs, d)
         push!(skipdofs, Int[])
     end
-    tol, hold, locate, reuse = nothing, String[], nothing, :off
+    tol, hold, locate, reuse, first_step = nothing, String[], nothing, :off, nothing
     if haskey(spec, "tolerance")
         t = spec["tolerance"]
         reltol = Float64(get(t, "reltol", 1.0e-3))
@@ -561,6 +562,11 @@ function build_grouped_subcycle(spec::AbstractDict, prob::ToyProblem, id::String
         rj = get(t, "reuse_jacobian", false)
         reuse = jacobian_reuse_mode(rj)
         reuse === nothing && throw(ConfigError("subcycle $id: tolerance.reuse_jacobian $rj"))
+        if haskey(t, "first_step")
+            f = t["first_step"]
+            f isa Real && !(f isa Bool) && 0 < f < Inf || throw(ConfigError("subcycle $id: tolerance.first_step $f"))
+            first_step = Float64(f)
+        end
         # D219: a Jacobian reused over a trial's start point keeps the order
         # of a W-method only.
         if reuse !== :off
@@ -590,7 +596,7 @@ function build_grouped_subcycle(spec::AbstractDict, prob::ToyProblem, id::String
     end
     order = _child_order(kids[1], spec["subcycle"], after, hold)
     return GroupedSubcycleNode(
-        id, kids, probs, lims, res, _needs_chords(kids[1]), after, tol, reuse, hold, locate, order, errdofs, skipdofs, something(keeps, Vector{Int}[]),
+        id, kids, probs, lims, res, _needs_chords(kids[1]), after, tol, reuse, first_step, hold, locate, order, errdofs, skipdofs, something(keeps, Vector{Int}[]),
         [Dict{String, ControllerState}() for _ in 1:ng], gcells, 1, zeros(ng)
     )
 end
