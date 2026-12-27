@@ -201,3 +201,15 @@ def test_replay_cannot_resample_a_trial_hold_after_an_earlier_leaf():
     assert result.succeeded
     with pytest.raises(UnsupportedError, match=r"tolerance\.hold sampled after another leaf"):
         replay(spec, result.tape)
+
+
+def test_replay_cannot_resample_a_trial_hold_on_a_second_half_firing():
+    # The first macro step caches main. In the second it fires only after the midpoint.
+    child = leaf_of("own", "Heun", "plain", dt="step", frozen=(FrozenOperator("main", 0.9),))
+    spec = spec_with(sequence(doubled(child, hold=("mix",), abstol=10.0)))
+    result = run(spec)
+    assert result.succeeded
+    start, size, _ = substeps_of(result)[-1][-1]
+    assert start < 0.9 < start + size
+    with pytest.raises(UnsupportedError, match=r"tolerance\.hold.*periodic"):
+        replay(spec, result.tape)
