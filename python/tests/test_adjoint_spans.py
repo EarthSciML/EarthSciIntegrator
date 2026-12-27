@@ -148,3 +148,38 @@ def test_spans_end_at_checkpoints_where_they_can():
     ]
     assert plan_spans(kept, 23, 100) == [Span(0, 23)]
     assert plan_spans(np.array([0]), 3, 2) == [Span(0, 2), Span(2, 3)]
+
+
+def test_many_spans_share_table_sizes():
+    spec, reverse, *_ = prepare(
+        with_capacities(one_leaf("Heun", "saveat", dt=1 / 32), macro_steps=1)
+    )
+    forward = run(spec)
+    times = clock_of_run(spec, forward.tape)
+    before = sweep.table_sizes.cache_info().misses
+    reverse.run(times, forward.checkpoints)
+    assert len(reverse.spans) >= 32
+    assert sweep.table_sizes.cache_info().misses - before == 1
+
+
+def test_long_gap_bounds_live_checkpoints(monkeypatch):
+    from weakref import WeakSet
+
+    spec = one_leaf("Heun", "final", dt=1 / 64, outputs=(1.0,), step=1.0)
+    spec, reverse, *_ = prepare(with_capacities(spec, every=100, macro_steps=1))
+    forward = run(spec)
+    reverse.begin(clock_of_run(spec, forward.tape), forward.checkpoints)
+    live = WeakSet()
+    peak = 0
+    original = sweep.Checkpoints.__getitem__
+
+    def tracked(self, index):
+        nonlocal peak
+        checkpoint = original(self, index)
+        live.add(checkpoint)
+        peak = max(peak, len(live))
+        return checkpoint
+
+    monkeypatch.setattr(sweep.Checkpoints, "__getitem__", tracked)
+    assert [item.span.first for item in reverse.backwards()] == list(reversed(range(64)))
+    assert peak <= 10

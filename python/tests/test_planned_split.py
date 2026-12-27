@@ -15,6 +15,7 @@ import numpy as np
 import pytest
 
 from earthsci_integrator import load_plan, run
+from earthsci_integrator.errors import ConfigError
 from earthsci_integrator.operators.interface import MapEvaluation, SparseBlockLayout
 from earthsci_integrator.problem import Problem, StateLayout
 from made_plans import at, derivative_of, op, unknown
@@ -370,10 +371,16 @@ def test_what_an_operator_reads_and_is_given(name, tmp_path, rng):
         expected = term(np, u, problem.p, 0.0, values)
         # A few additions and multiplications of numbers near 1.
         np.testing.assert_allclose(given.rhs(*here).value, expected, rtol=0, atol=1e-13)
-        np.testing.assert_allclose(
-            operator.rhs(*here).value, term(np, u, problem.p, 0.0, {}), rtol=0, atol=1e-13
-        )
+        if operator.right_hand_side.observeds:
+            with pytest.raises(ConfigError, match="held observed"):
+                operator.rhs(*here)
         samples = operator.sample(term.observeds, *here).values
+        np.testing.assert_allclose(
+            operator.given(samples).rhs(*here).value,
+            term(np, u, problem.p, 0.0, {}),
+            rtol=0,
+            atol=1e-13,
+        )
         for key, value in samples.items():
             at = term.formulas[key](
                 np, u, problem.p, 0.0, lambda k, term=term: term.formulas[k](np, u, (), 0.0, None)
@@ -407,9 +414,9 @@ def test_operators_of_a_plan_add_up_to_the_right_hand_side(tmp_path, rng):
     u = rng.uniform(0.3, 1.7, problem.u0.size)
     total = np.zeros(u.size)
     for operator in problem.operators.values():
-        total[operator.writes] += operator.rhs(
-            jnp.asarray(u), jnp.asarray(problem.p), jnp.float64(0.0), ()
-        ).value
+        here = jnp.asarray(u), jnp.asarray(problem.p), jnp.float64(0.0), ()
+        samples = operator.sample(operator.observeds, *here)
+        total[operator.writes] += operator.given(samples.values).rhs(*here).value
     cc = 0.7 * (1.0 + 0.3 * u[Q] + 0.6 * u[P] ** 2)
     expected = np.concatenate(
         [
