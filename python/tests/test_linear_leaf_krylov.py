@@ -4,6 +4,8 @@ loops of the same algorithm.
 The tolerances are those of `test_linear_krylov`.
 """
 
+from dataclasses import replace
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -48,23 +50,27 @@ def test_a_solve_and_its_transpose_agree_with_numpy(precond, rng):
 
 @pytest.mark.parametrize("precond", ["none", "bjacobi_ilu0"])
 @pytest.mark.parametrize(("restart", "maxiter"), [(None, None), (5, 400), (5, 12), (None, 3)])
-def test_the_transposed_iterations_are_those_of_the_plain_algorithm(precond, restart, maxiter, rng):
-    """The preconditioner is the transposed one, applied on the right."""
+@pytest.mark.parametrize("transposed", [False, True])
+def test_the_iterations_are_those_of_the_plain_algorithm(
+    precond, restart, maxiter, transposed, rng
+):
+    """The preconditioner of a transposed system is the transposed one, applied on the right."""
     for whole in (scattered(rng, 30), grid(5, wind=0.4)):
         layout, entries = stored(whole)
         b = rng.normal(size=len(whole))
         solver = solver_of(layout, precond=precond, restart=restart, maxiter=maxiter)
-        x, (count,), (converged,) = attempt(solver, entries, b, transposed=True)
+        x, (count,), (converged,) = attempt(solver, entries, b, transposed=transposed)
         ilu = plain_ilu0(whole)
         expected = plain_gmres(
-            whole.T,
+            whole.T if transposed else whole,
             b,
             (lambda v: v)
             if precond == "none"
-            else (lambda v, ilu=ilu: plain_ilu0_solve(ilu, v, transposed=True)),
+            else (lambda v, ilu=ilu: plain_ilu0_solve(ilu, v, transposed=transposed)),
             RTOL * np.linalg.norm(b),
             restart=restart or 30,
             maxiter=maxiter or 300,
+            by_residual=True,
         )
         assert converged == expected.converged
         assert abs(count - expected.iterations) <= (1 if converged else 0)
@@ -79,11 +85,63 @@ def test_a_column_of_zeros_has_not_converged():
     assert (count, converged) == ([1], [False]) and np.all(np.isnan(x))
 
 
+def test_a_singular_matrix_has_not_converged():
+    """With a row of zeros most systems have no solution. The vector that a full cycle has left is
+    not zero but rounding, so the estimate of the residual becomes small. The residual does not."""
+    matrices, sides = [], []
+    for seed in range(50):
+        rng = np.random.default_rng(seed)
+        matrices.append(scattered(rng, 6))
+        matrices[-1][2] = 0.0
+        sides.append(rng.normal(size=6))
+    layout, entries = in_cells(matrices)
+    b = np.stack(sides, axis=-1)
+    solver = solver_of(layout, precond="none")
+    for transposed in (False, True):
+        for own, right in zip(matrices, sides, strict=True):
+            matrix = own.T if transposed else own
+            rest = right - matrix @ np.linalg.lstsq(matrix, right)[0]
+            assert np.linalg.norm(rest) > 1e-3 * np.linalg.norm(right)
+        x, _, converged = attempt(solver, entries, b.ravel(), transposed=transposed)
+        assert not any(converged) and np.all(np.isnan(x))
+
+
+def test_a_residual_above_the_limit_starts_another_cycle():
+    """The first pivot of ILU(0) is so small that the preconditioner takes away digits of the
+    solution. The estimate of the residual does not notice."""
+    found = 0
+    for seed in range(8):
+        rng = np.random.default_rng(seed)
+        whole = 3 * np.eye(6) + np.eye(6, k=1) + np.eye(6, k=-1)
+        whole[0, 0] = 1e-5
+        layout, entries = stored(whole)
+        b, solver = rng.normal(size=6), solver_of(layout)
+        limit = RTOL * np.linalg.norm(b)
+        (own,) = solver.solvers
+        factors, _ = own.factor(jnp.asarray(entries))
+        by_estimate = replace(own, by_residual=False).solve(factors, jnp.asarray(b), limit)
+        assert by_estimate.converged
+        x, (count,), (converged,) = attempt(solver, entries, b)
+        assert converged and np.linalg.norm(b - whole @ x) <= 1.1 * limit
+        rest = np.linalg.norm(b - whole @ np.asarray(by_estimate.x))
+        if rest < 0.9 * limit:
+            assert count == by_estimate.iterations
+        elif rest > 1.1 * limit:
+            found += 1
+            assert count > by_estimate.iterations
+            # Without iterations for another cycle the solve misses.
+            short = solver_of(layout, maxiter=int(by_estimate.iterations))
+            assert attempt(short, entries, b)[1:] == ([by_estimate.iterations], [False])
+    assert found >= 3
+
+
 def test_a_residual_is_tested_before_each_cycle():
-    """The estimate of the residual reaches zero at the end of a full cycle, or a residual is small
-    enough at once: neither takes another iteration."""
+    """The residual is small enough after a full cycle with the last iteration allowed, or at once:
+    neither takes another iteration."""
     layout, entries = stored(np.diag([2.0, 2.0]))
-    x, count, converged = attempt(solver_of(layout, precond="none", restart=1), entries, np.ones(2))
+    x, count, converged = attempt(
+        solver_of(layout, precond="none", restart=1, maxiter=1), entries, np.ones(2)
+    )
     assert (count, converged) == ([1], [True])
     np.testing.assert_allclose(x, [0.5, 0.5], rtol=1e-15)
     loose = solver_of(layout, precond="none", rtol=1.0)

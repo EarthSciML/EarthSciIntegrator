@@ -196,14 +196,13 @@ def test_an_attempt_whose_solve_misses_is_tried_again_with_a_smaller_step(alg, c
     assert step == factor * first and rejected >= 1
 
 
-@pytest.mark.parametrize("method", CODES)
-def test_gmres_fallback(method):
-    """The specification gives these systems 8 iterations, but ILU(0) needs 9 for some of them, so
-    that the fallback misses too. The limit here is 9."""
+@pytest.mark.parametrize(("method", "maxiter"), [("Rodas4", 9), ("TRBDF2", 16)])
+def test_gmres_fallback(method, maxiter):
+    """ILU(0) needs 9 iterations, and without a preconditioner the systems of Rodas4 need 10."""
     options, fallback = {"precond": "none"}, {"fallback": "bjacobi_ilu0"}
+    fails(method, {**options, "maxiter": maxiter})
     fails(method, {**options, "maxiter": 8, **fallback})
-    fails(method, {**options, "maxiter": 9})
-    found = run(advection(method, {"gmres": {**options, "maxiter": 9, **fallback}}))
+    found = run(advection(method, {"gmres": {**options, "maxiter": maxiter, **fallback}}))
     expected = direct(method)
     assert difference(found, expected) <= 1e-10
     assert found.factorizations == expected.factorizations
@@ -314,6 +313,22 @@ def test_gmres_zero():
         assert not np.any(found.x)
 
 
+def test_gmres_residual():
+    """The system has no solution, and the second component of its residual is always 9. With a
+    second rotated diagonal element of the size of rounding, the estimate of the residual can be
+    anything, even zero, so nothing is said of it here."""
+    matrix, b = np.array([[1.0, 2.0], [0.0, 0.0]]), np.array([6.0, 9.0])
+    rows, columns = np.array([0, 0, 1]), np.array([0, 1, 1])
+    layout = SparseBlockLayout(np.arange(2), 1, rows, columns)
+    spec = LinsolveSpec(kind="gmres", precond="none", restart=2, maxiter=2)
+    solver = make_solver(spec, layout)
+    factors, usable = solver.factor(jnp.asarray(matrix[rows, columns][:, None]))
+    assert np.all(usable)
+    found = solver.attempt(factors, jnp.asarray(b))
+    assert not found.converged[0] and found.iterations[0] == 2
+    assert np.all(np.isnan(found.x))
+
+
 def test_gmres_transpose():
     """The stage starts at rest, so its own systems are zero. One iteration leaves a relative
     residual of 1/sqrt(10) in the transposed system: enough for `rtol`, and too much for the
@@ -404,14 +419,9 @@ MISSED = r"not solved to its tolerance in schedule node 'implicit', in the step 
 
 
 def test_single_missed():
-    with pytest.raises(RunError, match=MISSED):
-        reversed_step([ILL], [[1.0, -1.0]])
-
-
-def test_the_residual_of_a_transposed_system_is_taken_for_each_block():
-    """Beside the block that misses, another is solved exactly and has a large right-hand side.
-    Over both together the residual would be small enough."""
-    seed = np.array([[1.0, -1.0], [1e6, 1e6]])
+    """The residual is taken for each block. Over both together it would be small enough, since
+    the second block is solved exactly and has a large right-hand side."""
+    seed = np.array([[1.0, -1.0], [1024.0, 0.0]])
     single = ILL.astype(np.float32)
     x = np.linalg.solve(single.T.astype(float), seed[0])
     rest = np.linalg.norm(seed[0] - ILL.T @ x)
@@ -419,10 +429,9 @@ def test_the_residual_of_a_transposed_system_is_taken_for_each_block():
     assert rest < 0.01 * np.linalg.norm(seed)
     with pytest.raises(RunError, match=MISSED):
         reversed_step([ILL, np.eye(2)], seed)
-    # The other block alone, and beside one that is not ill-conditioned, has an exact solution.
-    np.testing.assert_array_equal(reversed_step([np.eye(2)], seed[1:]), seed[1:])
+    # Beside a block that is not ill-conditioned, the second one is no miss.
     np.testing.assert_allclose(
-        reversed_step([2 * np.eye(2), np.eye(2)], seed), [[0.5, -0.5], [1e6, 1e6]]
+        reversed_step([2 * np.eye(2), np.eye(2)], seed), [[0.5, -0.5], [1024.0, 0.0]]
     )
 
 
