@@ -154,20 +154,21 @@ def differentiated(name, alg, linsolve, factors="f64"):
     return differentiating(spec, OBSERVED[name], wrt=("u0",))
 
 
-@pytest.mark.parametrize("alg", GRADIENTS)
 @pytest.mark.parametrize(
-    ("name", "linsolve", "factors"),
+    ("name", "linsolve", "factors", "alg"),
     [
-        ("column", GMRES_ILU0, "f64"),
-        ("column", RESTARTED, "f64"),
-        ("cells", REFINED, "f32"),
+        pytest.param(name, linsolve, factors, alg, id=f"{label}-{alg}")
+        for label, name, linsolve, factors in (
+            ("ilu0", "column", GMRES_ILU0, "f64"),
+            ("restarted", "column", RESTARTED, "f64"),
+            ("f32", "cells", REFINED, "f32"),
+        )
+        for alg in GRADIENTS
+        if factors == "f64" or alg in ANY_MATRIX
     ],
-    ids=["ilu0", "restarted", "f32"],
 )
 def test_a_gradient_agrees_with_that_of_a_dense_run(name, linsolve, factors, alg):
     """The transposed solves have the tolerance of the others."""
-    if factors == "f32" and alg not in ANY_MATRIX:
-        pytest.skip("the method needs an exact matrix")
     made = gradient(differentiated(name, alg, linsolve, factors)).u0
     assert differs(made, dense_gradient(name, alg)) <= 100 * RTOL
 
