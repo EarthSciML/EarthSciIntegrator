@@ -2154,6 +2154,9 @@ impl ArrayInputs {
     }
 }
 
+#[path = "planned_wide.rs"]
+pub(crate) mod wide;
+
 /// A derived document's right-hand side (§8.1) and, for each of its
 /// parameters, where its value comes from.
 pub(crate) struct Document {
@@ -3224,7 +3227,7 @@ impl Document {
             *scratch.lock().unwrap_or_else(|e| e.into_inner()) = u;
             return out;
         };
-        let inner = || {
+        let inner = |g| {
             let pv = |i: usize| match self.p_index[i] {
                 ParamSource::P(k) => p[k],
                 ParamSource::Fixed(x) => x,
@@ -3237,11 +3240,54 @@ impl Document {
             let extra = self.handed.extra(&[], &keep);
             self.eval_scoped(&sc, &cells, &read, pv, t, &fs, &extra, &keep, g)
         };
+        // A lane of the direct driver: its values are from a shared call. One
+        // that failed there is evaluated alone for its error; a value where
+        // the call had none is an error of its own, never the result.
+        match wide::served(self) {
+            None => {}
+            Some(wide::Served::Values(results, k, lane)) => {
+                // The evaluation the group makes alone has the same bits.
+                if cfg!(debug_assertions) {
+                    let pv = |i: usize| match self.p_index[i] {
+                        ParamSource::P(k) => p[k],
+                        ParamSource::Fixed(x) => x,
+                    };
+                    let mut keep = Vec::new();
+                    self.handed.values(true, &mut keep)?;
+                    let fs = (self.array_inputs).forcing_set(&self.prog, self.timeline.at(t), p)?;
+                    let extra = self.handed.extra(&[], &keep);
+                    let same = |du: &[f64]| results[k].matches(lane, &cells, du);
+                    let same =
+                        self.eval_scoped(&sc, &cells, &read, pv, t, &fs, &extra, &keep, same)?;
+                    assert!(
+                        same,
+                        "{} at {cells:?}: not the bits of the group alone",
+                        self.label
+                    );
+                }
+                let popped = sc.pool.lock().expect("cell pool").pop();
+                let mut s = popped.unwrap_or_else(|| self.prog.cell_scratch(&sc.cp));
+                if let Some(left) = unspecified() {
+                    s.fill_result(left);
+                }
+                let out = g(s.result_from(|du| results[k].scatter(lane, &cells, du)));
+                sc.pool.lock().expect("cell pool").push(s);
+                return Ok(out);
+            }
+            Some(wide::Served::Failed(e)) => {
+                let r = inner(g);
+                match &r {
+                    Ok(_) => wide::broken(&self.label, &cells, &e),
+                    Err(_) => wide::repeated(),
+                }
+                return r;
+            }
+        }
         if !crate::profile::enabled() || crate::lanes::round_collecting() {
-            return inner();
+            return inner(g);
         }
         let served = cells.len() / sc.sets.len().max(1);
-        crate::profile::document(&self.label, crate::profile::At::Cells, served, inner)
+        crate::profile::document(&self.label, crate::profile::At::Cells, served, || inner(g))
     }
 
     fn eval_with_scope_inner<T: Scalar, R>(
@@ -8137,6 +8183,7 @@ pub(crate) struct PlannedFrozen {
     tolf: Vec<usize>,
     /// Each frozen-layout DOF's model DOF, `usize::MAX` for a frozen state.
     fromf: Arc<[usize]>,
+    read_slots_by_dof: ReadSlotsByDof,
     /// Per frozen observed: its frozen state's DOFs in the frozen layout,
     /// and its slots in the frozen residual document's output.
     fdofs: Vec<Vec<usize>>,
@@ -8157,6 +8204,8 @@ pub(crate) struct PlannedFrozen {
     cell_elements: Mutex<Vec<(Vec<String>, Arc<CellElements>)>>,
     /// The inverse, by element, found at the first located trial.
     element_cells: Mutex<Vec<(Vec<String>, ElementCells)>>,
+    /// Where the groups' columns take their inputs, for the direct driver.
+    wide: wide::WideInputs,
 }
 
 /// Per cell (its indices on some cell sets), each frozen observed's
@@ -8487,6 +8536,8 @@ impl PlannedFrozen {
             scratch: Mutex::new(Vec::new()),
             cell_elements: Mutex::new(Vec::new()),
             element_cells: Mutex::new(Vec::new()),
+            read_slots_by_dof: Default::default(),
+            wide: Default::default(),
         })
     }
 
@@ -8774,6 +8825,60 @@ struct DocCells {
 }
 
 impl DocCells {
+    /// The document's lane programs over the cell sets (D252), built on
+    /// first use, when every cell of `cells` lies in their range.
+    fn lane_programs(&self, cells: &[i32]) -> Option<Arc<crate::lanes::CellLanes>> {
+        let at = crate::profile::At::LaneBuild;
+        let build = || crate::lanes::CellLanes::new(&self.doc, &self.sets);
+        self.lanes
+            .get_or_init(|| crate::profile::document(&self.doc.label, at, 0, build))
+            .clone()
+            .filter(|l| cells.chunks_exact(self.sets.len()).all(|c| l.holds(c)))
+    }
+
+    /// What [`eval`](Self::eval) evaluates at each of `cells`, as a lane of
+    /// `lanes`.
+    fn requests(
+        &self,
+        lanes: &Arc<crate::lanes::CellLanes>,
+        read: impl Fn(usize) -> f64,
+        p: &[f64],
+        t: f64,
+        cells: &[i32],
+    ) -> Result<Vec<crate::lanes::Request>, String> {
+        let d = &self.doc;
+        let pv = |i: usize| match d.p_index[i] {
+            ParamSource::P(k) => p[k],
+            ParamSource::Fixed(x) => x,
+        };
+        let fs = d.array_inputs.forcing_set(&d.prog, d.timeline.at(t), p)?;
+        let mut keep = Vec::new();
+        d.handed.values(true, &mut keep)?;
+        let extra = d.handed.extra(&[], &keep);
+        let popped = self.pool.lock().expect("cell pool").pop();
+        let mut s = popped.unwrap_or_else(|| d.prog.cell_scratch(&self.cp));
+        d.handed.fill_cells(&keep, &mut s);
+        let mut out = Vec::new();
+        let r = d.prog.eval_cells_by(
+            &mut s,
+            read,
+            pv,
+            &extra,
+            cells,
+            |u, p, _| {
+                out.extend(
+                    cells
+                        .chunks_exact(self.sets.len())
+                        .map(|c| lanes.request(u, p, t, &fs, c)),
+                );
+                Ok(())
+            },
+            |_| (),
+        );
+        self.pool.lock().expect("cell pool").push(s);
+        r.map(|()| out)
+    }
+
     /// Evaluates at `cells` (`[D, n]`, 1-based), taking canonical state
     /// values from `read`. The program-layout result passed to `g` has
     /// unspecified values on other cells.
@@ -8807,20 +8912,7 @@ impl DocCells {
                     if stopped {
                         return Err(crate::lanes::STOPPED.to_string());
                     }
-                    let lanes = self
-                        .lanes
-                        .get_or_init(|| {
-                            crate::profile::document(
-                                &d.label,
-                                crate::profile::At::LaneBuild,
-                                0,
-                                || crate::lanes::CellLanes::new(d, &self.sets),
-                            )
-                        })
-                        .clone();
-                    if let Some(lanes) =
-                        lanes.filter(|l| cells.chunks_exact(self.sets.len()).all(|c| l.holds(c)))
-                    {
+                    if let Some(lanes) = self.lane_programs(cells) {
                         return node_eval_cells(
                             &d.prog,
                             &self.pool,
@@ -8850,6 +8942,9 @@ impl DocCells {
     }
 }
 
+/// The combined residual program's input slots by model DOF, shared by all groups.
+type ReadSlotsByDof = Arc<std::sync::OnceLock<HashMap<usize, Vec<usize>>>>;
+
 /// A `relax` node's residual and frozen observeds at cells (D190): the
 /// residual operator's right-hand-side document and the frozen residual
 /// document, each a cell program over the node's cell sets.
@@ -8872,6 +8967,12 @@ struct PlannedRelaxCells {
     frozen_at: Vec<Vec<(usize, usize, usize)>>,
     /// The frozen-to-model DOF map, shared with the other groups (D255).
     fromf: Arc<[usize]>,
+    read_slots_by_dof: ReadSlotsByDof,
+    /// The unknowns' DOFs, and where each cell's column of the combined
+    /// document's lane programs holds what the solve sets and reads, found
+    /// on first use; `None` inside when a column lacks some of it.
+    dofs: Vec<usize>,
+    columns: std::sync::OnceLock<Option<Arc<Vec<crate::algebraic::ColumnSlots>>>>,
 }
 
 impl Document {
@@ -9078,6 +9179,9 @@ impl PlannedRelaxCells {
             unknowns_at,
             frozen_at,
             fromf: Arc::clone(&fz.fromf),
+            read_slots_by_dof: Arc::clone(&fz.read_slots_by_dof),
+            dofs: dofs.to_vec(),
+            columns: std::sync::OnceLock::new(),
         }))
     }
 
@@ -9145,6 +9249,34 @@ impl crate::algebraic::RelaxCells for PlannedRelaxCells {
         self.combined.is_some()
     }
 
+    fn columns(
+        &self,
+        x: &[f64],
+        p: &[f64],
+        t: f64,
+    ) -> Result<Option<crate::algebraic::RelaxColumns>, String> {
+        let Some((doc, offsets)) = &self.combined else {
+            return Ok(None);
+        };
+        // The combined document also serves a snapped iterate, where the solve
+        // alone evaluates the frozen observeds' own document when it has one.
+        let Some(lanes) = doc.lane_programs(&self.cells) else {
+            return Ok(None);
+        };
+        let slots = self
+            .columns
+            .get_or_init(|| self.column_slots(doc, &lanes, offsets).map(Arc::new));
+        let Some(slots) = slots else {
+            return Ok(None);
+        };
+        let read = |j| read_frozen_state(&self.fromf, j, |i| x[i]);
+        Ok(Some(crate::algebraic::RelaxColumns {
+            requests: doc.requests(&lanes, read, p, t, &self.cells)?,
+            lanes,
+            slots: Arc::clone(slots),
+        }))
+    }
+
     fn both(
         &self,
         x: &[f64],
@@ -9177,6 +9309,44 @@ impl crate::algebraic::RelaxCells for PlannedRelaxCells {
 }
 
 impl PlannedRelaxCells {
+    /// Per cell, where its column holds what the solve sets and reads.
+    fn column_slots(
+        &self,
+        doc: &DocCells,
+        lanes: &crate::lanes::CellLanes,
+        offsets: &[usize],
+    ) -> Option<Vec<crate::algebraic::ColumnSlots>> {
+        let read_at = self.read_slots_by_dof.get_or_init(|| {
+            let mut slots = HashMap::<usize, Vec<usize>>::new();
+            for (j, slot) in doc.doc.prog.read_slots() {
+                if let Some(&d) = self.fromf.get(j) {
+                    if d != usize::MAX {
+                        slots.entry(d).or_default().push(slot);
+                    }
+                }
+            }
+            slots
+        });
+        self.cells
+            .chunks_exact(self.d)
+            .enumerate()
+            .map(|(c, cell)| {
+                let (inputs, outputs) = lanes.positions(cell);
+                let mut s = crate::algebraic::ColumnSlots::default();
+                for &i in &self.unknowns_at[c] {
+                    for slot in read_at.get(&self.dofs[i]).into_iter().flatten() {
+                        s.unknowns.push((*inputs.get(slot)?, i));
+                    }
+                    s.residual.push((i, *outputs.get(&offsets[i])?));
+                }
+                for &(m, e, off) in &self.frozen_at[c] {
+                    s.frozen.push((m, e, *outputs.get(&off)?));
+                }
+                Some(s)
+            })
+            .collect()
+    }
+
     fn residual_by(
         &self,
         x: &dyn Fn(usize) -> f64,
@@ -9237,6 +9407,10 @@ impl PlannedRelaxCells {
 }
 
 impl crate::algebraic::FrozenEval for PlannedFrozen {
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
+    }
+
     fn document_threads(&self) -> Option<&DocumentThreads> {
         Some(self.resid.timeline.document_threads())
     }
@@ -10918,6 +11092,26 @@ mod tests {
         }
         // One program each for the residual, frozen observeds, and combined document.
         assert_eq!(RELAX_CELL_BUILDS.with(std::cell::Cell::get) - before, 3);
+
+        // Resuming the kernel's completed passes must not resolve slots again.
+        use crate::algebraic::RELAX_SLOT_BUILDS;
+        use crate::schedule::NodeRounds;
+        spec.set_threads(1);
+        spec.set_lanes(2);
+        spec.set_min_lockstep_lanes(2);
+        let builds = |mode| {
+            spec.set_node_rounds(mode);
+            RELAX_SLOT_BUILDS.set(0);
+            spec.forward_with_history(&spec.u0(), &spec.problem.p)
+                .unwrap();
+            RELAX_SLOT_BUILDS.get()
+        };
+        let alone = builds(NodeRounds::Off);
+        assert!(alone > 0);
+        use std::sync::atomic::Ordering::Relaxed;
+        let before = crate::lanes::RELAX_KERNEL_SOLVES.load(Relaxed);
+        assert_eq!(builds(NodeRounds::Direct), alone);
+        assert!(crate::lanes::RELAX_KERNEL_SOLVES.load(Relaxed) > before);
     }
 
     #[test]
@@ -10994,6 +11188,27 @@ mod tests {
         )
         .unwrap();
 
+        // Cold cache, singleton batches. Doubling the groups must not
+        // expand the full document's read blocks a second time.
+        let store = crate::handed::Store::default();
+        wide::SOURCE_VISITS.set(0);
+        for group in 0..4 {
+            let point = wide::WidePoint {
+                group,
+                cell: &[group as i32 + 1],
+                p: &[],
+                t: 0.0,
+                store: &store,
+            };
+            frozen
+                .evaluate_wide(&["cell".into()], &[0.0; 4], &[point], None)
+                .unwrap();
+            assert_eq!(
+                wide::SOURCE_VISITS.get(),
+                frozen.resid.prog.read_slots().count()
+            );
+        }
+
         for dofs in [[0, 1], [2, 3]] {
             let group = PlannedRelaxCells::new(
                 &op,
@@ -11006,6 +11221,15 @@ mod tests {
             .unwrap()
             .unwrap();
             assert!(Arc::ptr_eq(&group.fromf, &frozen.fromf));
+            assert!(Arc::ptr_eq(
+                &group.read_slots_by_dof,
+                &frozen.read_slots_by_dof
+            ));
+            let columns = group.columns(&[0.0; 4], &[], 0.0).unwrap().unwrap();
+            for (i, slots) in columns.slots.iter().enumerate() {
+                assert_eq!(slots.unknowns.len(), 1);
+                assert_eq!(slots.unknowns[0].1, i);
+            }
             assert!(group.gives_residual());
 
             let x = [2.0, 3.0, 5.0, 7.0];

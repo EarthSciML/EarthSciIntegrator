@@ -21,6 +21,11 @@ use super::*;
 use crate::leaf::lanes::{HostLanes, LaneLeaf, LaneNext};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+#[path = "schedule_direct.rs"]
+mod direct;
+pub(super) use direct::direct_batch;
+pub use direct::direct_served;
+
 impl<T: Scalar> Exec<'_, '_, T> {
     /// The leaf (id and index) of each group of a grouped subcycle when
     /// its groups can run as lanes of lock-step batches (D232): under
@@ -311,10 +316,12 @@ fn with_own<T: Scalar, R>(
 
 /// Which lock-step batches serve a grouped subcycle: D232's, of groups
 /// whose children are one adaptive Rosenbrock leaf each, or D252's, of
-/// groups whose children are made of nodes [`Exec::lockstep_nodes`] takes.
+/// groups whose children are made of nodes [`Exec::lockstep_nodes`] takes,
+/// or the direct driver's, of the same groups.
 pub(super) enum Lockstep {
     Leaves(Vec<(String, usize)>),
     Nodes,
+    Direct { compact: bool },
 }
 
 /// Whether a lane of a lock-step batch of nodes (D252) can run `node`: a
@@ -587,9 +594,12 @@ pub(super) fn node_batch<'m, T: Scalar>(
                     };
                     let round = &mut rounds[k];
                     let alone = round.run_alone();
+                    let broken = round.kernel_broken();
                     let r = {
                         let _handed = crate::handed::StoreScope::enter(&mut lane.handed);
-                        if alone {
+                        if let Some(e) = broken {
+                            Err(Error::Run(e))
+                        } else if alone {
                             body()
                         } else {
                             round.run(body)
