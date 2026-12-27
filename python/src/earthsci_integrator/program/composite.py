@@ -1,6 +1,6 @@
 """The nodes that run other nodes, and the map node."""
 
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from itertools import chain
 from typing import cast
 
@@ -106,45 +106,77 @@ def build_strang(node: StrangNode, context: BuildContext) -> NodeFunction:
     `context.options.compile_size` decides whether each child is traced twice or once.
     """
     functions = [nodes.build_node(child, context) for child in node.children]
-    last = len(functions) - 1
-    compile_size = context.options.compile_size
 
     def advance(
         carry: Carry, local: Local, interval: Interval, inputs: SegmentInputs
     ) -> tuple[Carry, Local]:
-        middle = midpoint(jnp, interval.t0, interval.t1)
-        first_half = make_interval(interval.t0, middle, interval.macro_dt)
-        second_half = make_interval(middle, interval.t1, interval.macro_dt)
-        visits = [
-            *((child, first_half) for child in range(last)),
-            (last, interval),
-            *((child, second_half) for child in reversed(range(last))),
-        ]
-        once = compile_size == "loop" or (
-            compile_size == "auto"
-            and _has_large_operator(node.children[:-1], context, carry, inputs.buffers)
-        )
-        if not once:
-            for child, part in visits:
-                carry, local = functions[child](carry, local, part, inputs)
-            return carry, local
-
-        def visit(
-            state: tuple[Carry, Local], which: tuple[jax.Array, Interval]
-        ) -> tuple[tuple[Carry, Local], None]:
-            child, part = which
-            branches = [
-                lambda state, function=function: function(*state, part, inputs)
+        return run_visits(
+            [
+                lambda state, part, function=function: function(*state, part, inputs)
                 for function in functions
-            ]
-            return lax.switch(child, branches, state), None
-
-        children = jnp.array([child for child, _ in visits])
-        parts = jax.tree.map(lambda *times: jnp.stack(times), *(part for _, part in visits))
-        (carry, local), _ = lax.scan(visit, (carry, local), (children, parts))
-        return carry, local
+            ],
+            (carry, local),
+            strang_visits(len(functions), interval),
+            once=compiles_children_once(
+                node, context, carry.u, carry.p, carry.clock.t, inputs.buffers
+            ),
+        )
 
     return advance
+
+
+def strang_visits(count: int, interval: Interval) -> list[tuple[int, Interval]]:
+    """Return the number of the child and the interval of each invocation, in order."""
+    last = count - 1
+    middle = midpoint(jnp, interval.t0, interval.t1)
+    first_half = make_interval(interval.t0, middle, interval.macro_dt)
+    second_half = make_interval(middle, interval.t1, interval.macro_dt)
+    return [
+        *((child, first_half) for child in range(last)),
+        (last, interval),
+        *((child, second_half) for child in reversed(range(last))),
+    ]
+
+
+def run_visits[State](
+    functions: Sequence[Callable[[State, Interval], State]],
+    state: State,
+    visits: Sequence[tuple[int, Interval]],
+    *,
+    once: bool,
+) -> State:
+    """Apply to `state` the function of each visit in turn. With `once` each is traced once."""
+    if not once:
+        for child, part in visits:
+            state = functions[child](state, part)
+        return state
+
+    def visit(state: State, which: tuple[jax.Array, Interval]) -> tuple[State, None]:
+        child, part = which
+        branches = [
+            lambda state, function=function: function(state, part) for function in functions
+        ]
+        return lax.switch(child, branches, state), None
+
+    children = jnp.array([child for child, _ in visits])
+    parts = jax.tree.map(lambda *times: jnp.stack(times), *(part for _, part in visits))
+    return lax.scan(visit, state, (children, parts))[0]
+
+
+def compiles_children_once(
+    node: StrangNode,
+    context: BuildContext,
+    u: jax.Array | np.ndarray,
+    p: jax.Array,
+    t: jax.Array,
+    forcing: Forcing,
+) -> bool:
+    """Whether `compile_size` asks for a loop over the invocations of a node's children."""
+    compile_size = context.options.compile_size
+    return compile_size == "loop" or (
+        compile_size == "auto"
+        and _has_large_operator(node.children[:-1], context, u, p, t, forcing)
+    )
 
 
 def build_subcycle(node: SubcycleNode, context: BuildContext) -> NodeFunction:
@@ -240,10 +272,15 @@ def build_map(node: MapNode, context: BuildContext) -> NodeFunction:
 
 
 def _has_large_operator(
-    subtrees: Iterable[ScheduleNode], context: BuildContext, carry: Carry, forcing: Forcing
+    subtrees: Iterable[ScheduleNode],
+    context: BuildContext,
+    u: jax.Array | np.ndarray,
+    p: jax.Array,
+    t: jax.Array,
+    forcing: Forcing,
 ) -> bool:
     """Whether an operator under `subtrees` has more than `_LARGE_OPERATOR` operations."""
-    problem, u, p, t = context.problem, carry.u, carry.p, carry.clock.t
+    problem = context.problem
     for node in chain.from_iterable(map(walk, subtrees)):
         sizes: Iterable[int] = ()
         if isinstance(node, StepOptions | SplitExplicitNode):

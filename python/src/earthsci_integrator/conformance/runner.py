@@ -11,12 +11,13 @@ from pathlib import Path
 import numpy as np
 from jsonschema import Draft202012Validator
 
-from ..adjoint import gradient
+from ..adjoint import Gradient, gradient
+from ..adjoint.objective import adjoint_of, differentiated
 from ..errors import IntegratorError, RunError, UnsupportedError
 from ..host.driver import run
 from ..host.results import ForwardRun, write_result
 from ..host.tape import write_tape
-from ..problem import RunOptions
+from ..problem import RunOptions, RunSpec
 from .cases import Case, Plans, Suite, build_case, load_cases, load_expected, skipped_construct
 from .checks import check_case, gradient_refusal, reason_not_made
 
@@ -26,13 +27,11 @@ def result_paths(case: Case, out: str | PathLike[str]) -> tuple[Path, Path]:
     return Path(out) / f"{case.id}.json", Path(out) / f"{case.id}.tape.jsonl"
 
 
-def run_case(
-    case: Case, out: str | PathLike[str], plans: Plans | None = None, *, with_gradient: bool = False
-) -> ForwardRun:
+def run_case(case: Case, out: str | PathLike[str], plans: Plans | None = None) -> ForwardRun:
     """Run a case and write `<case id>.json` and its tape to the directory `out`.
 
-    `with_gradient` adds the functional and its gradient to the result of a case that asks for
-    one, if this runtime implements its adjoint.
+    The result of a case that asks for a gradient has the functional and its gradient, if this
+    runtime implements the adjoint.
 
     Files that an earlier run left for the case are removed first, so that none is there
     after a case that is skipped or fails. A run that fails raises `RunError`.
@@ -41,7 +40,7 @@ def run_case(
     for path in (result_path, tape_path):
         path.unlink(missing_ok=True)
     spec, made = build_case(case, options=RunOptions(history=True), plans=plans), None
-    if with_gradient and spec.config.adjoint is not None and gradient_refusal(spec) is None:
+    if spec.config.adjoint is not None and gradient_refusal(spec) is None:
         made = gradient(spec)
     result = run(spec) if made is None else made.run
     if result.failure is not None:
@@ -50,25 +49,31 @@ def run_case(
     if tape is None:
         raise RunError("the run kept no tape")
     result_path.parent.mkdir(parents=True, exist_ok=True)
-    derivative = None if made is None else (made.functional, {"u0": made.u0, "p": made.p})
+    columns: np.ndarray | slice = slice(None)
     if case.layout is not None:
         columns = np.concatenate([spec.problem.layout.positions(name) for name in case.layout])
         result = replace(result, states=result.states[:, columns])
-        if made is not None and made.u0 is not None:
-            derivative = made.functional, {"u0": made.u0[columns], "p": made.p}
+    derivative = None
+    if made is not None:
+        u0 = None if made.u0 is None else made.u0[columns]
+        derivative = made.functional, {"u0": u0, "p": _matched(made, spec)}
     write_result(result, case.id, result_path, derivative=derivative)
     write_tape(tape, tape_path)
     return result
 
 
-def run_cases(
-    cases: Sequence[Case], out: Path, plans: Plans | None = None, *, with_gradient: bool = False
-) -> int:
+def _matched(made: Gradient, spec: RunSpec) -> np.ndarray | None:
+    """Return the derivatives by the parameters that `adjoint.wrt` matches, and no others."""
+    _, matched = differentiated(adjoint_of(spec), spec.problem)
+    return None if made.p is None else made.p[matched]
+
+
+def run_cases(cases: Sequence[Case], out: Path, plans: Plans | None = None) -> int:
     """Run cases, print what became of each, and return the exit status."""
     counts = Counter[str]()
     for case in cases:
         try:
-            result = run_case(case, out, plans, with_gradient=with_gradient)
+            result = run_case(case, out, plans)
             outcome, detail = "RAN", f"accepted {result.accepted}, rejected {result.rejected}"
         except UnsupportedError as error:
             outcome, detail = "SKIPPED", str(error)
@@ -149,8 +154,7 @@ def main(arguments: Sequence[str] | None = None) -> int:
 
     `plan --suite m2 --plans DIR --planner PROGRAM [--only ID ...]` makes the plans of the
     suite whose cases run from plans.
-    `run --suite NAME --out DIR [--only ID ...] [--with-gradient]` runs cases and writes their
-    files.
+    `run --suite NAME --out DIR [--only ID ...]` runs cases and writes their files.
     `check --suite NAME --out DIR [--only ID ...]` makes their checks on those files, and
     compares what runs and what is skipped with the checked-in list. For suite m2, both
     take the plans with `--plans DIR`, and `run` also runs the cases of suite m1 that the
@@ -174,13 +178,11 @@ def main(arguments: Sequence[str] | None = None) -> int:
             command.add_argument("--planner", type=Path, required=True, metavar="PROGRAM")
         else:
             command.add_argument("--out", type=Path, required=True, metavar="DIR")
-        command.add_argument("--only", nargs="+", metavar="CASE", help="the ids of some cases")
         if name == "run":
             command.add_argument(
-                "--with-gradient",
-                action="store_true",
-                help="write the gradients of the cases whose adjoint is implemented",
+                "--with-gradient", action="store_true", help="deprecated, gradients are automatic"
             )
+        command.add_argument("--only", nargs="+", metavar="CASE", help="the ids of some cases")
     options = parser.parse_args(arguments)
     suite = Suite.find(options.suite)
     cases = load_cases(suite.cases)
@@ -200,5 +202,5 @@ def main(arguments: Sequence[str] | None = None) -> int:
         toys = {case.toy_case for case in cases}
         compared = load_cases(Suite("m1", suite.repository).cases) if any(toys) else ()
         cases = (*(case for case in compared if case.id in toys), *cases)
-        return run_cases(cases, options.out, plans, with_gradient=options.with_gradient)
+        return run_cases(cases, options.out, plans)
     return check_cases(suite, cases, options.out, plans)
