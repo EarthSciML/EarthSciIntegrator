@@ -30,7 +30,7 @@ from ..kernels.linearized import Work, no_work
 from ..kernels.norms import Tolerances, error_norm
 from ..numerics import maximum_with_nan
 from ..operators.interface import Operator, no_document_fault
-from ..schedule import LeafNode, PrecisionRoles
+from ..schedule import LeafNode, PrecisionRoles, names_a_value
 from ..tableau import tableau
 from ..time_arithmetic import clamp_step, eps, stop_rule
 from .bindings import ParameterBinding, as_index, bind_parameters
@@ -659,6 +659,7 @@ def _refuse_unsupported(node: LeafNode, context: BuildContext) -> None:
         "a leaf whose interval depends on the state": (
             not node.is_adaptive and node.id not in context.table_numbers
         ),
+        "an abstol that names a model value": names_a_value(node.control.abstol),
         "the leaf option frozen": bool(node.frozen),
         "the leaf option freeze": bool(node.freeze),
         "domain.check_stages of a method that is not a Rosenbrock method": (

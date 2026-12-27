@@ -79,6 +79,7 @@ from .schedule import (
     Underrelax,
     UnderrelaxFrozen,
     children,
+    names_a_value,
     walk,
 )
 from .tableau import tableau
@@ -153,18 +154,6 @@ def _nearest_branch(errors: Iterable[Any]) -> list[Any]:
 
 def _refusal(code: str, where: str, message: str) -> ConfigError:
     return ConfigError(f"{where}: {code}: {message}")
-
-
-def _check_abstol(raw: Json, where: str) -> None:
-    """Refuse an `abstol` that names a model value (spec/run-config.md §4.2)."""
-    given = raw.get("abstol")
-    for value in given.values() if isinstance(given, Mapping) else (given,):
-        if isinstance(value, str):
-            raise _refusal(
-                "unsupported_named_abstol",
-                where,
-                f"abstol names {value!r}; the Python runtime takes numbers only",
-            )
 
 
 def check_version(document: Json) -> None:
@@ -286,7 +275,7 @@ class _Reader:
             after=raw.get("after"),
             group=tuple(raw.get("group", ())),
             group_dims=_tuples(raw.get("group_dims", {})),
-            tolerance=_tolerance(raw["tolerance"], path) if "tolerance" in raw else None,
+            tolerance=_tolerance(raw["tolerance"]) if "tolerance" in raw else None,
         )
 
     def every(self, raw: Json, path: str, node_id: str) -> EveryNode:
@@ -424,7 +413,6 @@ class _Reader:
         }
 
     def control(self, raw: Json, path: str, *, adaptive: bool) -> Control:
-        _check_abstol(raw, f"schedule node {path!r}, control/abstol")
         given: dict[str, Any] = {
             key: raw[key] for key in ("reltol", "abstol", "maxiters", "error_outputs") if key in raw
         }
@@ -599,8 +587,7 @@ def _domain(raw: Json) -> Domain:
     return Domain(**given)
 
 
-def _tolerance(raw: Json, path: str) -> SubcycleTolerance:
-    _check_abstol(raw, f"schedule node {path!r}, tolerance/abstol")
+def _tolerance(raw: Json) -> SubcycleTolerance:
     given: dict[str, Any] = {
         key: tuple(value) if isinstance(value, list) else value for key, value in raw.items()
     }
@@ -984,6 +971,11 @@ _NOT_SUPPORTED: tuple[
         LeafNode,
         "dt_scope {0.control.dt_scope!r} of a leaf that chooses its own steps",
         lambda leaf, _: leaf.is_adaptive and leaf.control.dt_scope != "global",
+    ),
+    (
+        LeafNode,
+        "an abstol that names a model value",
+        lambda leaf, _: names_a_value(leaf.control.abstol),
     ),
     (LeafNode, "the leaf option frozen", lambda leaf, _: bool(leaf.frozen)),
     (LeafNode, "the leaf option freeze", lambda leaf, _: bool(leaf.freeze)),

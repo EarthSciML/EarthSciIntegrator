@@ -28,6 +28,7 @@ from earthsci_integrator.schedule import (
     StepOptions,
     StrangNode,
     SubcycleNode,
+    names_a_value,
     walk,
 )
 from earthsci_integrator.tableau import tableau
@@ -120,7 +121,7 @@ def test_what_can_run_and_what_stops_the_rest(directory):
                 clips = node.domain.on_violation == "clip" and not node.is_adaptive
                 stages = node.domain.check_stages and tableau(node.alg).family != "rosenbrock"
                 bounded = node.domain.nonnegative and (clips or stages)
-                extras = node.frozen or node.freeze or bounded
+                extras = node.frozen or node.freeze or bounded or names_a_value(node.control.abstol)
                 scoped = node.is_adaptive and node.control.dt_scope != "global"
                 direct = node.linsolve is None or (
                     node.linsolve.kind in DIRECT_SOLVERS and node.jacobian == "symbolic"
