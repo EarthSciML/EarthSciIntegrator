@@ -426,6 +426,7 @@ Additional checks at the leaf solver boundary:
 - `gmres.defaults`: for 1024 unknowns and omitted limits, check a cycle capacity of 30 and a total budget of 300. With `restart` and `maxiter` both 1024, check a single cycle of up to 1024 iterations.
 - `gmres.scope`: take one fixed linearized `BackwardEuler` step of length 1 on two independent scalar cells with $u(0)=(1,1)$ and decay rates 1 and 2. With `precond` `none` and `maxiter` 1, `cell`, `shard` (both cells together) and `global` all succeed with $(1/2,1/3)$ to $10^{-12}$.
 - `gmres.zero`: on the matrix of `gmres.ilu0`, a zero right-hand side and a zero transpose seed each return zero in zero iterations.
+- `gmres.residual`: solve $Mx=b$ with $M=((1,2),(0,0))$ (rows), $b=(6,9)$, `precond` `none`, no `fallback`, and `restart` and `maxiter` both 2. In f64, normalizing each Krylov vector by componentwise division (spec/methods.md §15.3) can give a nonzero second rotated diagonal and $|g_3|=0$. Require a missed solve regardless of the estimate. The second component of $b-Mx$ is always 9, so the relative residual is at least $9/\sqrt{117}$, above the default tolerance.
 - `gmres.transpose`: for a converged implicit stage with $W_i = \mathrm{diag}(1,2)$ in one system, $R_i=(1,1)$, `precond` `none`, `rtol` 0.5 and `maxiter` 1, the relative residual $1/\sqrt{10}$ passes the forward linear test but MUST end the reverse pass with a leaf and step error.
 
 That an adaptive leaf rejects such a step is tested on one step attempt and not by a run: an attempt whose solve misses its tolerance is rejected and proposes $h\, q_{\min}$ (Rosenbrock) or $h/2$ (Newton).
@@ -438,6 +439,6 @@ That an adaptive leaf rejects such a step is tested on one step attempt and not 
 | `single.one` | `Rosenbrock23`, `TRBDF2` | 1 | `dot_product` $10^{-10}$ |
 | `single.refined` | `Rosenbrock23`, `TRBDF2` | 2 | `linsolve_agreement`, `dot_product` and `invariant`, all $10^{-12}$, and `cross_language` $10^{-10}$ |
 
-For `single.missed`, test the implicit adjoint at a converged stage with unit scaling ($h\gamma=1$), one block $W_i = ((1,1),(1,1+3\cdot 2^{-25}))$ (rows), $R_i=(1,-1)$ and `refine` 0. The rounded block is nonsingular but the f64 residual misses the limit. Require an error naming the leaf and step.
+For `single.missed`, test the implicit adjoint at a converged stage with unit scaling ($h\gamma=1$), `refine` 0 and two diagonal blocks of $W_i$ in the same leaf. The first is $((1,1),(1,1+3\cdot 2^{-25}))$ (rows) with $R_i=(1,-1)$ on its rows. The second is $I_2$ with $R_i=(1024,0)$ on its rows. The first rounded block is nonsingular but its f64 residual misses the 1% limit. The second solves exactly and makes the combined relative residual pass. Require the reverse pass to end with an error naming the leaf and step.
 
 **Refusals**, when the plan is loaded or the leaf is built, each naming the option: `refine` 2 with f64 factors; `factors: f32` with `gmres`; `gmres` with `fallback` `asm_lu`.
