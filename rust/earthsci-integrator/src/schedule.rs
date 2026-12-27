@@ -8694,7 +8694,8 @@ impl<T: Scalar> RunSpec<T> {
             crate::profile::macro_steps(columns.len());
         }
         let arrays = has_array_parameters(&self.problem.param_names);
-        let mut lanes = Vec::with_capacity(columns.len());
+        let chunk = columns.len();
+        let mut lanes = Vec::with_capacity(chunk);
         let mut every = Vec::with_capacity(columns.len());
         for ((c, guesses), seen) in columns.iter_mut().zip(initial.1).zip(&mut *seen) {
             let mut ex = self.macro_exec(
@@ -8707,7 +8708,7 @@ impl<T: Scalar> RunSpec<T> {
             );
             ex.occ = std::mem::take(seen);
             lanes.push(ColumnLane {
-                params: crate::planned::ParamCache::new(&c.p, arrays),
+                params: crate::planned::ParamCache::new(&c.p, arrays, chunk),
                 ex,
                 u: &mut c.u,
                 handed: Default::default(),
