@@ -6,7 +6,7 @@ Shared by the Julia and Rust implementations (architecture §12, spec/README.md)
 |---|---|---|
 | `run-configs/valid/` | Run configs the schema must accept. `reseact`, `eqice` and `eqwefic` are architecture §4.4's three examples, completed with the `esm_integrator`, `model` and `operators` keys the architecture's fragments omit; their schedules are unchanged. The eqice and EqWeFiC operator selectors use illustrative component names until M4b and M7 bind them to the real documents. | `validate_schemas.py`; the Julia and Rust test suites also check their `esm_integrator` version |
 | `run-configs/invalid/` | Run configs the schema must reject, one defect each, named for the defect. | `validate_schemas.py` |
-| `plans/valid/`, `plans/invalid/` | The same for `plan.json`. The valid plan is hand-written and reseact-shaped; it exercises the schema only. | `validate_schemas.py` |
+| `plans/valid/`, `plans/invalid/` | The same for `plan.json`. The valid plans are hand-written: one is reseact-shaped, one has a Jacobian band with a guard. They exercise the schema only. | `validate_schemas.py` |
 | `plans/fixtures/` | The M2 planner fixtures, tier 1 (spec/plan.md §9); layout below. | `validate_schemas.py` (structure); the Julia and Rust planners against the goldens |
 | `plans/refusals/` | Inputs the planner must refuse, one refusal each, with the expected code (spec/planner-errors.json); layout below. | `validate_schemas.py` (structure); the planners |
 | `toys/` | The toy problems of spec/toy-problems.md §1 as esm 1.3.0 documents (spec/toy-problems.md §4.1). | `validate_schemas.py` (the pinned EarthSciAST release loads, validates and flattens them) |

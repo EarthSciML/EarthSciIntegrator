@@ -2127,7 +2127,8 @@
     },
     {
      "check": "cross_language",
-     "rtol": 1e-10
+     "rtol": 1e-10,
+     "rtol_steps_differ": 1e-10
     }
    ]
   }

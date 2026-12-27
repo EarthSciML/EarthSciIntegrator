@@ -19,8 +19,9 @@ from ..clock import (
     schedule_visits,
     segment_inputs,
 )
-from ..errors import ConfigError, UnsupportedError
+from ..errors import ConfigError, RunError, UnsupportedError
 from ..numerics import require_64_bit
+from ..operators.interface import Forcing
 from ..plan import LoadedPlan
 from ..problem import Problem, RunSpec
 from ..program.carry import Carry, NodeFunction, SegmentProgram, initial_carry, record_buffers
@@ -142,6 +143,7 @@ class Stepper:
                 f"the checkpoint before macro step {first} at t = {start.t}, or {macro_steps} macro "
                 f"steps from it, are not in this run, which has {clock.macro.count}"
             )
+        _refuse_fixed_parameters(spec.problem, start.p)
         if self._program is None:
             self._program = Program(self._root, context, clock)
         before = self._program.compilations
@@ -205,6 +207,17 @@ def _vector(name: str, given: np.ndarray | None, default: np.ndarray) -> np.ndar
     return vector
 
 
+def _refuse_fixed_parameters(problem: Problem, p: np.ndarray) -> None:
+    """Raise `ConfigError` for a value other than the one the operators were built with."""
+    for name, value in problem.fixed_parameters.items():
+        given = p[problem.param_names.index(name)]
+        if given != value:
+            raise ConfigError(
+                f"the parameter {name!r} is {given}, and it cannot change from the {value} "
+                "that the operators of the plan were built with"
+            )
+
+
 @dataclass(frozen=True, kw_only=True, eq=False)
 class Trajectory:
     """What the run loop collected."""
@@ -232,6 +245,9 @@ class Program:
         self.context, self.clock = context, clock
         self.compilations = 0
         self._segment = build_segment(root)
+        self._forcing = jax.device_put(context.problem.forcing, context.options.device)
+        self._kept_values: Forcing = ()
+        self._kept_for: bytes | None = None
         self._compiled: SegmentProgram | None = None
         capacities = context.options.capacities
         total = clock.macro.count
@@ -281,20 +297,36 @@ class Program:
             )
         )
 
+    def _keep(self, p: np.ndarray) -> None:
+        """Evaluate the kept observeds, unless they were last evaluated at these parameters.
+
+        Raises `RunError` when a check of their document fails.
+        """
+        problem = self.context.problem
+        if problem.kept is None or self._kept_for == p.tobytes():
+            return
+        values, fault = problem.kept.evaluate(jax.device_put(p, self.context.options.device))
+        if (check := int(fault.check)) >= 0:
+            document = int(fault.document)
+            what = f"check {check} of document {_document_name(problem, document)!r} failed"
+            if problem.explain_check is not None:
+                what += ": " + problem.explain_check(document, check, np.asarray(fault.details))
+            raise RunError(f"{what}, before the first step")
+        self._kept_values, self._kept_for = values, p.tobytes()
+
     def _call(self, carry: Carry, first: int, count: int) -> Carry:
         """Take `count` macro steps from number `first`, or fewer if something ends the call."""
         options = self.context.options
-        inputs = jax.device_put(
-            segment_inputs(
-                self.clock,
-                self.context,
-                first,
-                count,
-                capacity=self._most_steps,
-                kept=self._kept if options.history else None,
-            ),
-            options.device,
+        numbers = segment_inputs(
+            self.clock,
+            self.context,
+            first,
+            count,
+            capacity=self._most_steps,
+            kept=self._kept if options.history else None,
+            forcing=(self._forcing, self._forcing),
         )
+        inputs = jax.device_put(numbers._replace(kept=self._kept_values), options.device)
         if self._compiled is None:
             self._compiled = compile_segment(
                 self._segment,
@@ -316,6 +348,7 @@ class Program:
         """
         context, clock = self.context, self.clock
         history = context.options.history
+        self._keep(start.p)
         carry = carry_from(context, start)
         checkpoints = [boundary_now(carry)]
         if history and self._checkpoints == 0:
@@ -448,11 +481,15 @@ def describe_failure(status: Status, context: BuildContext) -> Failure:
     document = None
     what = code
     if status.check >= 0:
-        document = _document_name(context.problem, int(status.document))
+        problem, number = context.problem, int(status.document)
+        document = _document_name(problem, number)
+        details = np.asarray(status.details)
         what = (
             f"check {int(status.check)} of document {document!r} failed at element "
-            f"{int(status.element)} (subscripts {np.asarray(status.details).tolist()})"
+            f"{int(status.element)} (subscripts {details.tolist()})"
         )
+        if problem.explain_check is not None:
+            what += ": " + problem.explain_check(number, int(status.check), details)
     where = f"schedule node {node!r}" + ("" if unit is None else f", unit {unit}")
     return Failure(
         code=code,
