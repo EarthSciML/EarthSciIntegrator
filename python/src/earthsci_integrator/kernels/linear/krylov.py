@@ -31,7 +31,7 @@ class KrylovSolution(NamedTuple):
     iterations: jax.Array
     """int32: over all cycles."""
     converged: jax.Array
-    """Whether the residual met the tolerance, and the matrix did not turn out to be singular."""
+    """Whether the residual met the tolerance, by the rule that `gmres` was given."""
 
 
 class _Cycle(NamedTuple):
@@ -46,7 +46,7 @@ class _Cycle(NamedTuple):
     rotated: jax.Array
     """The right-hand side of the least-squares problem after the rotations."""
     rest: jax.Array
-    """Its last element, whose magnitude is the norm of the residual."""
+    """Its last element, whose magnitude is the norm of the residual but for rounding."""
     length: jax.Array
     ended: jax.Array
     singular: jax.Array
@@ -70,8 +70,13 @@ def gmres(
     tolerance: jax.Array,
     restart: int | None = None,
     maxiter: int | None = None,
+    by_residual: bool = False,
 ) -> KrylovSolution:
     """Solve A x = b from x = 0 until the 2-norm of the residual is at most `tolerance`.
+
+    A cycle ends when its own estimate of that norm is. This ends the solve too, unless
+    `by_residual` leaves the decision to b - A x alone (spec/methods.md §4.5). That is formed
+    after every cycle, and while its norm is larger another cycle starts from it.
 
     `apply` multiplies by A and `precondition` by the inverse of the preconditioner P. The
     iteration is on A P⁻¹ y = b with x = P⁻¹ y, so its residual is that of x. A cycle has at
@@ -138,17 +143,23 @@ def gmres(
         )
         x = state.x + precondition(_combination(cycle) @ cycle.basis)
         x = jnp.where(cycle.length == 0, state.x, x)
+        if by_residual:
+            # The last pass finds the iterations used up, or nothing left to do.
+            converged, ended = size_of_r <= tolerance, (cycle.length == 0) | cycle.singular
+        else:
+            converged = (jnp.abs(cycle.rest) <= tolerance) & ~cycle.singular
+            ended = cycle.ended | (state.iterations + cycle.length >= maxiter)
         return _State(
             x=jnp.where(jnp.isfinite(size_of_r), x, jnp.nan),
             cycle=cycle,
             iterations=state.iterations + cycle.length,
-            converged=(jnp.abs(cycle.rest) <= tolerance) & ~cycle.singular,
-            ended=cycle.ended,
+            converged=converged,
+            ended=ended,
         )
 
     zeros = jnp.zeros(length, b.dtype)
     end = lax.while_loop(
-        lambda state: ~state.ended & (state.iterations < maxiter),
+        lambda state: ~state.ended,
         run_cycle,
         _State(
             x=jnp.zeros_like(b),
@@ -254,6 +265,8 @@ class GMRES:
     restart: int | None = None
     maxiter: int | None = None
     rtol: float = DEFAULT_TOLERANCE
+    by_residual: bool = False
+    """As in `gmres`."""
 
     @classmethod
     def of(cls, spec: LinsolveSpec, layout: SparseBlockLayout) -> "GMRES":
@@ -301,6 +314,7 @@ class GMRES:
             tolerance=tolerance,
             restart=self.restart,
             maxiter=self.maxiter,
+            by_residual=self.by_residual,
         )
 
 
@@ -344,7 +358,8 @@ class LeafGMRES:
         specs = [first]
         if spec.fallback is not None:
             specs.append(replace(first, precond=spec.fallback))
-        return cls(layout, tuple(GMRES.of(own, cell) for own in specs))
+        solvers = (replace(GMRES.of(own, cell), by_residual=True) for own in specs)
+        return cls(layout, tuple(solvers))
 
     def at_most(self, limit: float) -> "LeafGMRES":
         """Return the same with a relative tolerance of `limit`, unless its own is smaller."""
