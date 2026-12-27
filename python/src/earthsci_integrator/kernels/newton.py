@@ -43,7 +43,8 @@ class NewtonOptions:
 
 
 class Stage(NamedTuple):
-    """The equation z = h f(known + gamma z, t) of a stage."""
+    """The equation z = h f(known + gamma z, t) of a stage, or 0 = h f in the rows of algebraic
+    equations."""
 
     known: jax.Array
     """The part of the stage's state that does not depend on z."""
@@ -52,6 +53,8 @@ class Stage(NamedTuple):
     h: jax.Array
     sigma: jax.Array
     """1 / (h gamma), the shift of the factored matrix."""
+    of_differential: Callable[[jax.Array], jax.Array] = lambda z: z
+    """Returns its argument with zeros in the rows of algebraic equations."""
 
 
 type StageCorrection = Callable[[RightHandSide, Stage, jax.Array], jax.Array]
@@ -100,11 +103,11 @@ def newton_stage(
 ) -> NewtonResult:
     """Solve the equation of a stage for z, starting from `guess`.
 
-    `solve` applies the inverse of `sigma I - J`, `u` is the state at the start of the step
+    `solve` applies the inverse of `sigma M - J`, `u` is the state at the start of the step
     and `rate` is 1 for the first stage of an attempt and the rate of the stage before for
     the others. Unless `needed`, no iteration is made and the result has not converged.
     """
-    known, gamma, t, h, sigma = stage
+    known, gamma, t, h, sigma, of_differential = stage
 
     def keep_going(state: _State) -> jax.Array:
         return ~state.ended & (state.iterations < MOST_ITERATIONS)
@@ -112,7 +115,7 @@ def newton_stage(
     def iterate(state: _State) -> _State:
         at = known + gamma * state.z
         evaluation = f(at, t)
-        increment = solve((h * evaluation.value - state.z) * sigma)
+        increment = solve((h * evaluation.value - of_differential(state.z)) * sigma)
         size = options.norm(increment, u, at)
 
         first = state.iterations == 0

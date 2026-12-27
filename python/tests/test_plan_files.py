@@ -132,7 +132,7 @@ def test_what_can_run_and_what_stops_the_rest(directory):
                 precisions = [PrecisionRoles()] + [PrecisionRoles(factors="f32")] * in_blocks
                 precise = config.precision[node.id] in precisions
                 return solvable and precise and not scoped and not bounded
-            case SequenceNode() | StrangNode() | MapNode():
+            case SequenceNode() | StrangNode() | MapNode() | CoupledNode():
                 return True
             case SubcycleNode():
                 tolerance = node.tolerance

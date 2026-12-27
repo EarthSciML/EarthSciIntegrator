@@ -102,7 +102,9 @@ def rosenbrock_step(
     if tab.form == "rosenbrock23":
         made = _rosenbrock23(tab, f, solve, u, t, h, ft, first, want_error)
     else:
-        made = _transformed(tab, f, solve, u, t, h, ft, want_error, stage_loop)
+        made = _transformed(
+            tab, f, solve, linear.of_differential, u, t, h, ft, want_error, stage_loop
+        )
     # Without factors the stages mean nothing, and so do the checks that failed in them.
     in_stages = made.fault._replace(check=jnp.where(usable, made.fault.check, -1))
     new = jnp.where(usable, made.u, u)
@@ -137,6 +139,7 @@ def _transformed(
     tab: Tableau,
     f: RightHandSide,
     solve: _Solve,
+    of_differential: _Solve,
     u: jax.Array,
     t: jax.Array,
     h: jax.Array,
@@ -147,7 +150,8 @@ def _transformed(
     """Take the stages of the transformed form.
 
     Stage i solves for k_i with the right-hand side (f(U_i) + (h d_i) f_t) + s_i, where
-    U_i = u + sum A_ij k_j and s_i = sum (C_ij / h) k_j over the stages before it.
+    U_i = u + sum A_ij k_j and s_i = sum (C_ij / h) k_j over the stages before it. The rows of
+    algebraic equations have no s_i, which `of_differential` leaves out.
     """
     matrix, coupling, c, d = tab.A, tab.C, tab.c, tab.d
     assert matrix and coupling and c and isinstance(d, tuple) and tab.b  # the form has them
@@ -164,7 +168,7 @@ def _transformed(
             slope = add_up(
                 [slope, *terms((d_i,) if isinstance(d_i, float) else d_i[None], h, [ft])]
             )
-        return solve(slope + add_up(coupled) if coupled else slope)
+        return solve(slope + of_differential(add_up(coupled)) if coupled else slope)
 
     if stage_loop:
         rows, coupling_rows, times, weights = map(jnp.asarray, (matrix, coupling, c, d))

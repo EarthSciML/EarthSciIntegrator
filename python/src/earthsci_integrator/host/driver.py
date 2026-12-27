@@ -785,7 +785,7 @@ def describe_failure(status: Status, context: BuildContext) -> Failure:
     elif code == ReturnCode.LocationFailure.name:
         low, high = np.asarray(status.details)[:2].view(np.float64).tolist()
         what += f" (the regime switch is in ({low}, {high}], wider than the location tolerance)"
-    elif code == ReturnCode.SolveFailure.name:
+    elif code in (ReturnCode.SolveFailure.name, ReturnCode.InitialFailure.name):
         what += describe_invalid(status, context)
     where = f"schedule node {node!r}" + ("" if unit is None else f", unit {unit}")
     return Failure(

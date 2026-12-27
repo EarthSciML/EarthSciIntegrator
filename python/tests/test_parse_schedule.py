@@ -886,7 +886,10 @@ def test_a_run_configuration_runs():
 ROSENBROCK = {"leaf": "a", "alg": "Rodas4", "dt": 1}
 
 NOT_IMPLEMENTED = [
-    ("the coupled node", CoupledNode(id="n", operators=("a",), alg="Rodas4")),
+    (
+        "frozen of a coupled node",
+        CoupledNode(id="n", operators=("a",), alg="Rodas4", frozen=(FrozenOperator("b"),)),
+    ),
     (
         "a subcycle with tolerance.reuse_jacobian 'trial'",
         parse_node({"subcycle": LEAF, "tolerance": {"reuse_jacobian": "trial"}}),
@@ -968,16 +971,29 @@ def test_the_table_agrees_with_the_functions_that_build_a_node(construct, node):
         assert (error.value.construct, error.value.node) == (construct, node.id)
 
 
-def test_gmres_of_a_coupled_node_is_refused_by_name():
-    linsolve = LinsolveSpec(kind="gmres")
-    node = CoupledNode(id="n", operators=("a",), alg="Rodas4", linsolve=linsolve)
-    with pytest.raises(UnsupportedError) as error:
-        require_supported(context_of(problem(), node).config)
-    assert (error.value.construct, error.value.node) == ("linsolve 'gmres' of a coupled node", "n")
+@pytest.mark.parametrize(
+    ("kind", "factors", "construct"),
+    [
+        ("gmres", "f64", "linsolve 'gmres' of a coupled node"),
+        ("block_lu", "f32", "factors in f32 of a coupled node"),
+    ],
+)
+def test_solvers_of_leaves_that_a_coupled_node_does_not_have(kind, factors, construct):
+    linsolve = LinsolveSpec(kind=kind)
+    node = CoupledNode(id="n", operators=("a",), alg="Rosenbrock23", dt=1.0, linsolve=linsolve)
+    context = context_of(problem(), node, precision={"n": PrecisionRoles(factors=factors)})
+    for refuse in (
+        lambda: require_supported(context.config),
+        lambda: build_node(node, context),
+    ):
+        with pytest.raises(UnsupportedError) as error:
+            refuse()
+        assert (error.value.construct, error.value.node) == (construct, "n")
 
 
 def test_a_low_precision_is_not_supported():
     for precision in (
+        {"default": PrecisionRoles(factors="f32")},
         {"default": PrecisionRoles(state="f32")},
         {"root": PrecisionRoles(rhs="f32")},
     ):
@@ -1037,6 +1053,21 @@ def test_a_classical_rosenbrock_method_needs_an_exact_matrix(role):
         assert "precision_low_with_classical_rosenbrock" in str(error.value)
     for alg in ("Rosenbrock23", "TRBDF2"):
         assert getattr(parsed(alg).precision["chemistry"], role) == "f32"
+
+
+@pytest.mark.parametrize("key", ["default", "a", "chemistry"])
+def test_a_precision_that_is_refused_is_named_by_the_entry_that_set_it(key):
+    # The pointers are those of the planner (spec/planner-errors.json).
+    node = {**ROSENBROCK, "alg": "Rodas4", "linsolve": "block_lu", "id": "chemistry"}
+    others = {name: {"state": "f64", "tables": "f64"} for name in ("default", "a", "chemistry")}
+    for role, code in (
+        ("rhs", "precision_rhs_below_state"),
+        ("jacobian", "precision_low_with_classical_rosenbrock"),
+        ("factors", "precision_low_with_classical_rosenbrock"),
+    ):
+        given = {**others, key: {**others[key], role: "f32"}}
+        with pytest.raises(ConfigError, match=f"^/precision/{key}: {code}: "):
+            parse(node, precision=given)
 
 
 def test_what_the_builders_accept_is_supported():

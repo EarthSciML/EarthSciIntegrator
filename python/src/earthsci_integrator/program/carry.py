@@ -62,7 +62,8 @@ class Counts(NamedTuple):
     rejected: jax.Array
     work: Work
     solves: SolveWork
-    """Each field is int64[solve nodes], indexed by `solve_numbers`."""
+    """Each field is int64[solves], first the `solve` nodes by `solve_numbers` and then
+    `BuildContext.initializations`."""
     locations: LocationCounts
     """Each field is an int64 scalar, for all `subcycle` nodes."""
 
@@ -131,7 +132,7 @@ class Carry(NamedTuple):
     """f64[`every` nodes]: the end of the last firing, or the start of the run."""
     warm: tuple[jax.Array, ...]
     """f64: the model's initial value of the unknowns of each `solve` node, indexed by
-    `solve_numbers`. A node with `warm_start: "initial"` starts from them, and so does a
+    `solve_numbers`, and then of each of `BuildContext.initializations`. A node with `warm_start: "initial"` starts from them, and so does a
     recovery that reverts to them."""
     integrals: jax.Array
     """f64[0 or 1]: the integral of `BuildContext.integrand` from the start of the run."""
@@ -368,7 +369,7 @@ def initial_carry(
         fired=jnp.full(len(context.every_numbers), t0, jnp.float64),
         warm=tuple(
             jnp.asarray(context.problem.u0[context.positions(node)], jnp.float64)
-            for node in context.solves
+            for node in (*context.solves, *context.initializations)
         ),
         integrals=jnp.zeros(0 if context.integrand is None else 1, jnp.float64),
         cursors=initial_cursors(context),
@@ -378,7 +379,8 @@ def initial_carry(
             rejected=jnp.zeros(leaves, jnp.int64),
             work=Work(*(jnp.zeros(leaves, jnp.int64) for _ in Work._fields)),
             solves=jax.tree.map(
-                lambda _: jnp.zeros(len(context.solves), jnp.int64), no_solve_work()
+                lambda _: jnp.zeros(len(context.solves) + len(context.initializations), jnp.int64),
+                no_solve_work(),
             ),
             locations=LocationCounts(*(jnp.int64(0) for _ in LocationCounts._fields)),
         ),
@@ -392,6 +394,18 @@ def initial_cursors(context: BuildContext) -> jax.Array:
     """Return `Carry.cursors` before the first invocation."""
     solves = len(context.solves) if context.replayed else 0
     return jnp.zeros((context.solve_cursors + solves, 2), jnp.int32)
+
+
+def with_kept_state(carry: Carry, number: int, context: BuildContext) -> Carry:
+    """Return the carry of a replay for an adjoint, with the model state kept for the node that
+    has this number in `map_numbers`."""
+    place = context.map_cursors + number, 0
+    kept = carry.records.kept
+    assert kept is not None  # such a replay has it
+    kept = kept.with_state(number, carry.cursors[place], carry.u)
+    return carry._replace(
+        cursors=carry.cursors.at[place].add(1), records=carry.records._replace(kept=kept)
+    )
 
 
 def record_buffers(

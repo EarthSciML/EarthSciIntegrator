@@ -165,7 +165,7 @@ A subcycle with `group` and `tolerance` whose leaf reads two regime flags, locat
 - Schedule: as §1.18's, `tolerance.hold` `["Box.fast", "Box.on"]`.
 - Case `locate`: `tolerance.locate` `["Box.on", "Box.fast"]`. The switching document reaches `on`'s comparison through the derived definition `above__switching_1(v, c) = v - c`, applied with the reference's bindings, and `fast`'s as $y_i - y_c$; nothing is expanded. $x(2)$ is within $3 \times 10^{-8}$ of $(5, 7)$ (the margin past a switch, $10^{-8}$ of a trial of at most 1, times the slope's change; D303); $y(2)$ within $10^{-2}$ relative (plus $10^{-7}$) of the exact value, and its error falls as reltol goes $10^{-3}, 10^{-4}, 10^{-5}$. On two threads the run is the one-thread run, bit for bit.
 - Case `hold`: no `locate`; $x(2)$ is off by up to a substep's change of slope, over $10^3$ times case `locate`'s error.
-- Location variants (D214), each with $x(2)$ within $3 \times 10^{-8}$ of $(5, 7)$ and $y(2)$ within $10^{-2}$ relative (plus $10^{-7}$) of the exact value, four located switches, and the location iterates counted: case `locate` at most 20; $y(0) = y_c$, where `fast`'s switching function is zero at the start, so `fast` has no monitor and switches within a few hundred location tolerances of the first trial's start ($y = \tfrac12 e^{-2kt}$), at most 32; and a third regime $\mathrm{slow} = $ `ifelse(y + d fast < ys, 1, 0)` ($d = -\tfrac12$, $y_s = \tfrac14$) in `hold` and `locate`, with $y' = -\mathrm{decay}\,(1 + \mathrm{fast} + \mathrm{slow})$: `slow` switches with `fast`, its switching function jumping from $\tfrac14$ to $-\tfrac14$ there, and $y = \tfrac12 e^{-3k(t - t^*)}$ after $t^*$; at most 24.
+- Location variants (D214), each with $x(2)$ within $3 \times 10^{-8}$ of $(5, 7)$ and $y(2)$ within $10^{-2}$ relative (plus $10^{-7}$) of the exact value, and the location iterates counted: case `locate`, four located switches, at most 20; $y(0) = y_c$, where `fast`'s switching function is zero at the start and the first trial takes `fast` = 1 (D315; $y = \tfrac12 e^{-2kt}$), two located switches, those of `on`, at most 10; and a third regime $\mathrm{slow} = $ `ifelse(y + d fast < ys, 1, 0)` ($d = -\tfrac12$, $y_s = \tfrac14$) in `hold` and `locate`, with $y' = -\mathrm{decay}\,(1 + \mathrm{fast} + \mathrm{slow})$: `slow` switches with `fast`, its switching function jumping from $\tfrac14$ to $-\tfrac14$ there, and $y = \tfrac12 e^{-3k(t - t^*)}$ after $t^*$; four located switches, at most 24.
 - Refusals (rule 23): `tolerance.locate` naming `Box.fast` with `hold` `["Box.on"]` (`subcycle-locate-not-held`), or the continuous `Box.decay` (`subcycle-locate-not-regime`), is `subcycle_locate_invalid` at the entry.
 
 ### 1.20 `regime_jump` (D215)
@@ -183,6 +183,7 @@ A located regime whose switch makes a map jump the state, and whose held regime 
 
 - In `regime_used_up.esm` (D303), an amount $s$ falls at 0.1 from 0.012 to its threshold 0.01 at $t = 0.02$ (`on`), and has then the rate $0.01\,(10^{-5} - z)$, $z$ the time since: it rises above the threshold by at most $5 \times 10^{-13}$, for $2 \times 10^{-5}$, and falls slowly after. The flag `late` switches at $t = 0.06$ and has no switching function (it compares a `floor` with `==`), so its location splits geometrically and tries points about $4 \times 10^{-8}$ after the start. One ROS2 leaf, `limits` 0.05, `reltol` $10^{-6}$, `abstol` $10^{-8}$, both flags held and located. Checks: $s(0.1)$ within $10^{-8}$ of $0.01 + 0.01\,(10^{-5} \cdot 0.08 - 0.08^2/2)$, the integral $r$ of `late` 0.04, two located switches. With the event trial ending within the location tolerance of the switch, `on` is 1 again at a tried point, which is taken for a switch: $s$ goes on falling at 0.1 until $t = 0.06$ and ends at 0.00599.
 - In `regime_two_tests.esm` (D303), with the same schedule, $s$ falls at 0.1 to 0.01, where two tests of the limit written differently switch $10^{-12}$ apart: `dry` ($s \le 0.01$), which stops the fall, and `on` ($s \le 0.01$ and $100\,s > 1 - 10^{-10}$), under which it goes on. Checks: $s(0.1)$ within $10^{-9}$ of 0.01, the integral $r$ of `dry` 0.08, one located switch. With the event trial ending within the location tolerance of the switch, `on` has switched on there; it switches off again in the next trial, which counts as repeated and is held, so $s$ falls for that whole trial.
+- In `regime_threshold_start.esm` (D315), three quantities start exactly on the threshold 0 of their flags. $s' = 1 + $ `on` leaves it at once, $z' = $ `along` stays on it, and $q' = v$, $v' = -0.5$, $v(0) = 0.01$ leaves it and is back on it at $t = 0.04$ (`back`). One ROS2 leaf, `limits` 0.05, `reltol` $10^{-6}$, `abstol` $10^{-8}$, the three flags held and located, without and with `reuse_jacobian: "trial"`. Checks, at $t = 0.1$ and within $10^{-8}$: $s = 0.2$, $z = 0$, the integrals of `on`, of $1 - $ `along` and of `back` 0.1, 0.1 and 0.04; one located switch, that of `back`. A second case sets $r(0) = 1$ and `abstol` to 1000 so the first pair spans the return and is shortened to 0.04. Before entry $r' = -100(r-1)$, then $r' = 1$, so reusing the probe Jacobian changes the increment $r(0.1)-r(0)$. With the regimes of the start itself, the switches of `on` and `back` at $t = 0$ are located too.
 
 ### 1.21 `regime_fold` (D228, D303)
 
@@ -403,3 +404,40 @@ M3's runtime cases (spec/partitioning.md §9) run small reseact-shaped problems 
 `photostationary_cells` (§1.4, its `.esm` of §4.1) runs one `TRBDF2` leaf (`reltol` 1e-6, `abstol` 1e-9, 3 shards) on $[0, 3600]$ with `step.dt` 600 and output every 600 s, as `m3.photostationary_cells.global` and `m3.photostationary_cells.cell`; the second checks `scope_agreement` with the first at 1e-5. Its cells' photolysis is phase-shifted, so their step sequences differ under `cell`.
 
 `cross_language` uses `rtol` 1e-9 and `rtol_steps_differ` 1e-3 throughout. The `Rosenbrock23` cases need the time-derivative document (spec/plan.md §6.7), since the chemistry depends on $t$; the `TRBDF2` cases do not.
+
+## 6. Iterative and single-precision linear solves on a leaf
+
+Cases that pin spec/methods.md §4.5 across runtimes. They use the M1 problems (§1) and join `m1/cases.json`, through its generator, with the first runtime that can run them. No file holds them until then. A runtime that refuses the feature skips them and names it.
+
+**The check `linsolve_agreement`** (tier 2, each runtime on its own). The case's run config is run a second time with every precision role `f64` and another `linsolve`: `dense_lu` for the `gmres` cases, the same `block_lu` without refinement for the single-precision ones. Both runs have a fixed `dt`, so they take the same steps. The output states agree to `rtol`, relative to the largest magnitude of each state component over the run, as for `reference`. The steps are fixed because an adaptive leaf's error estimate can be a small difference of stage values, which turns differences in the last digits of a solve into other step sizes.
+
+**GMRES.** `advection_reaction` (§1.5) as one leaf over `transport` and `reaction`: 128 unknowns, coupled along the grid and between the species, so `block_lu` cannot take it. Interval $[0, 1/2]$, `dt` 0.05, or 0.01 for `IMEXEuler`, with `reaction` explicit and `transport` implicit. The gradient is that of `advection_reaction.lie.gradient`.
+
+| Case | Methods | `gmres` options | Checks |
+|---|---|---|---|
+| `gmres.ilu0` | `Rodas4`, `Rosenbrock23`, `TRBDF2`, linearized `BackwardEuler`, `IMEXEuler` converged and linearized | none given | `linsolve_agreement`, `dot_product`, `invariant` and `cross_language`, all $10^{-10}$ |
+| `gmres.restarted` | `Rodas4`, `TRBDF2` | `precond` `none`, `restart` 20, `maxiter` 500 | the same |
+| `gmres.loose` | `Rodas4`, `TRBDF2` | `rtol` $10^{-8}$ | `linsolve_agreement` and `dot_product`, both $10^{-6}$ |
+| `gmres.missed` | `Rodas4`, `TRBDF2` | `precond` `none`, `maxiter` 3 | the run fails in its first step, with `Unstable` for `Rodas4` and `ConvergenceFailure` for `TRBDF2` |
+| `gmres.fallback` | `Rodas4`, `TRBDF2` | `precond` `none`, `maxiter` 8, `fallback` `bjacobi_ilu0` | `linsolve_agreement` $10^{-10}$; the same config without `fallback` fails, with the codes of `gmres.missed` |
+
+Additional checks at the leaf solver boundary:
+
+- `gmres.defaults`: for 1024 unknowns and omitted limits, check a cycle capacity of 30 and a total budget of 300. With `restart` and `maxiter` both 1024, check a single cycle of up to 1024 iterations.
+- `gmres.scope`: take one fixed linearized `BackwardEuler` step of length 1 on two independent scalar cells with $u(0)=(1,1)$ and decay rates 1 and 2. With `precond` `none` and `maxiter` 1, `cell`, `shard` (both cells together) and `global` all succeed with $(1/2,1/3)$ to $10^{-12}$.
+- `gmres.zero`: on the matrix of `gmres.ilu0`, a zero right-hand side and a zero transpose seed each return zero in zero iterations.
+- `gmres.transpose`: for a converged implicit stage with $W_i = \mathrm{diag}(1,2)$ in one system, $R_i=(1,1)$, `precond` `none`, `rtol` 0.5 and `maxiter` 1, the relative residual $1/\sqrt{10}$ passes the forward linear test but MUST end the reverse pass with a leaf and step error.
+
+That an adaptive leaf rejects such a step is tested on one step attempt and not by a run: an attempt whose solve misses its tolerance is rejected and proposes $h\, q_{\min}$ (Rosenbrock) or $h/2$ (Newton).
+
+**Single precision.** `photostationary_cells` (§1.4) with `block_lu` without pivoting, `factors: f32` and `dt` 60.
+
+| Case | Methods | `refine` | Checks |
+|---|---|---|---|
+| `single.unrefined` | `Rosenbrock23`, `TRBDF2` | 0 | `linsolve_agreement` and `dot_product`, both $10^{-6}$; for `Rosenbrock23` also a difference above $10^{-12}$ from the f64 run, which a runtime that computed in f64 without saying so (spec/plan.md §7.5) would not have |
+| `single.one` | `Rosenbrock23`, `TRBDF2` | 1 | `dot_product` $10^{-10}$ |
+| `single.refined` | `Rosenbrock23`, `TRBDF2` | 2 | `linsolve_agreement`, `dot_product` and `invariant`, all $10^{-12}$, and `cross_language` $10^{-10}$ |
+
+For `single.missed`, test the implicit adjoint at a converged stage with unit scaling ($h\gamma=1$), one block $W_i = ((1,1),(1,1+3\cdot 2^{-25}))$ (rows), $R_i=(1,-1)$ and `refine` 0. The rounded block is nonsingular but the f64 residual misses the limit. Require an error naming the leaf and step.
+
+**Refusals**, when the plan is loaded or the leaf is built, each naming the option: `refine` 2 with f64 factors; `factors: f32` with `gmres`; `gmres` with `fallback` `asm_lu`.
