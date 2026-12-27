@@ -10,7 +10,8 @@
 //! no switching surfaces, frozen operators, integrand, DAE or `dt_scope`
 //! units, invoked with no interior stops, no replay, no recorded stages and
 //! no trial Jacobian reuse. The step's stage algebra and linear solves are
-//! [`Rosenbrock`]'s own phase functions, the ones its scalar `step` calls;
+//! [`Rosenbrock`]'s own phase functions, the ones its scalar `step` calls
+//! (`static_block_lu` runs over all lanes at once, with the same results);
 //! the attempt checks and the controller's decision are the shared
 //! functions of the scalar loop ([`LeafSpec::attempt_refusal`],
 //! [`LeafSpec::decide`], [`LeafSpec::proposal_base`]). So each lane's
@@ -588,7 +589,9 @@ impl<'a, T: Scalar> LaneLeaf<'a, T> {
 /// The host's lock-step execution of a Rosenbrock attempt over a batch of
 /// [`LaneLeaf`]s (D232): each evaluation is one round of the batch
 /// ([`crate::lanes::round`]), every lane's evaluation at its cells served
-/// together in lane-program calls; the algebra is each lane's own.
+/// together in lane-program calls. The algebra is each lane's own, but for the
+/// factorizations and solves of `static_block_lu`, which run over all lanes
+/// together ([`StaticLanes`]) with each lane's bits.
 pub(crate) struct HostLanes<'l, 'a, T: Scalar> {
     pub lanes: &'l mut [Option<LaneLeaf<'a, T>>],
     /// The lanes' factors when `static_block_lu` serves them together.
