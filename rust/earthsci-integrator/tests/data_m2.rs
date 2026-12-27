@@ -507,23 +507,54 @@ fn initial_state_document() {
     }
 }
 
-/// A plan of an older planner whose `ic` equations read data, without the
-/// initial-state document, is refused: it would start from the defaults.
+/// `plan.json` of the plan in `dir` as an older planner wrote it, without the
+/// initial-state document.
+fn without_initial_state(dir: &Path) {
+    let path = dir.join("plan.json");
+    let mut p: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let derived = p["derived"].as_object_mut().unwrap();
+    assert!(derived.remove("derived/initial-state.esm").is_some());
+    std::fs::write(&path, p.to_string()).unwrap();
+}
+
+/// A plan of an older planner whose `ic` equations read data is refused by
+/// name, whether an operator reads the data too (`data_decay_ic`) or none
+/// does (the fixture `initial_state`): it would start from the defaults.
 #[test]
 fn older_plan_whose_start_reads_data_is_refused() {
-    let (_, plan_dir, data) = planned_with(
-        "data_decay_ic_older",
-        &repo().join("tests/conformance/toys/data_decay_ic.esm"),
-        |_| {},
-    );
-    let path = plan_dir.join("plan.json");
-    let mut p: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    assert!(p["derived"]
-        .as_object_mut()
+    let refused = |dir: &Path, data: &DataOptions, name: &str| {
+        without_initial_state(dir);
+        let e = load_plan_with::<f64>(dir, data).err().unwrap().to_string();
+        assert!(
+            e.contains(name)
+                && e.contains("no initial-state document (spec/plan.md §6.16)")
+                && e.contains("has to be planned again"),
+            "{e}"
+        );
+    };
+    let toy = repo().join("tests/conformance/toys/data_decay_ic.esm");
+    let (_, dir, data) = planned_at("data_decay_ic_older", &toy);
+    refused(&dir, &data, "Decay.s");
+    let fixture = repo().join("tests/conformance/plans/fixtures/initial_state");
+    let config = fixture.join("data.run.json");
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("data_m2/initial_state_older");
+    plan(&config, &Options::default(), &AstDiffBands)
         .unwrap()
-        .remove("derived/initial-state.esm")
-        .is_some());
-    std::fs::write(&path, p.to_string()).unwrap();
-    let e = load_plan_with::<f64>(&plan_dir, &data).err().unwrap();
-    assert!(e.to_string().contains("planned again"), "{e}");
+        .write(&dir)
+        .unwrap();
+    let data = DataOptions {
+        model: Some(fixture.join("model.esm")),
+        ..DataOptions::default()
+    };
+    refused(&dir, &data, "File.s");
+}
+
+/// A plan that reads data, but not in an `ic` equation, has no initial-state
+/// document and loads: it is the plan an older planner wrote.
+#[test]
+fn plan_whose_start_reads_no_data_loads() {
+    let (_, dir, data) = planned("data_decay_older", "data_decay.esm");
+    assert!(!dir.join("derived/initial-state.esm").exists());
+    let lp = load_plan_with::<f64>(&dir, &data).unwrap();
+    assert_eq!(lp.problem.u0, [1.0; 3]);
 }

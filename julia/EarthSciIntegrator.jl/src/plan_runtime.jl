@@ -3658,9 +3658,10 @@ function build_plan_problem(
         end
     elseif F !== nothing
         flat = EarthSciAST.flatten(EarthSciAST.load_path(first_rhs.path))
-        ic_reads(flat, Set(keys(plan["forcing"]))) && throw(
+        fed = sort!([n for n in ic_read_names(flat) if haskey(plan["forcing"], n)])
+        isempty(fed) || throw(
             ConfigError(
-                "an ic equation reads a data-fed parameter, and the plan has no initial-state document (spec/plan.md §6.16): " *
+                "an ic equation reads the data-fed parameter $(first(fed)), and the plan has no initial-state document (spec/plan.md §6.16): " *
                     "it was written by an older planner and has to be planned again"
             )
         )

@@ -36,32 +36,54 @@ using JSON
         end
     end
 
-    @testset "an older plan whose ic equations read data is refused" begin
+    toys = joinpath(REPO, "tests", "conformance", "toys")
+    function decay_plan(dir, toy)
+        cfg = JSON.parsefile(joinpath(fx, "data.run.json"))
+        cfg["model"] = joinpath(toys, toy)
+        cfg["time"] = Dict("start" => 79200, "end" => 93600)
+        cfg["operators"]["decay"]["select"]["components"] = "Decay"
+        cfg["step"] = Dict("dt" => 14400, "hit" => ["forcing_refresh"])
+        rc = joinpath(dir, "decay.run.json")
+        write(rc, JSON.json(cfg))
+        out = joinpath(dir, "plan")
+        ESI.write_plan(ESI.plan(rc), out)
+        return out, cfg["model"]
+    end
+
+    # `data_decay_ic`'s operator reads the data too; in the fixture no
+    # operator does. Without the document, each is the plan an older planner
+    # wrote.
+    @testset "an older plan whose ic equations read data is refused ($case)" for case in ("read by an operator", "read by none")
         mktempdir() do dir
-            # `data_decay_ic`: its operator reads the data too, so the first
-            # operator's document shows that the start does.
-            toys = joinpath(REPO, "tests", "conformance", "toys")
-            cfg = JSON.parsefile(joinpath(PFIX, "initial_state", "data.run.json"))
-            cfg["model"] = joinpath(toys, "data_decay_ic.esm")
-            cfg["time"] = Dict("start" => 79200, "end" => 93600)
-            cfg["operators"]["decay"]["select"]["components"] = "Decay"
-            cfg["step"] = Dict("dt" => 14400, "hit" => ["forcing_refresh"])
-            rc = joinpath(dir, "old.run.json")
-            write(rc, JSON.json(cfg))
-            out = joinpath(dir, "plan")
-            ESI.write_plan(ESI.plan(rc), out)
+            out, model = if case == "read by none"
+                ESI.write_plan(ESI.plan(joinpath(fx, "data.run.json")), joinpath(dir, "plan"))
+                joinpath(dir, "plan"), joinpath(fx, "model.esm")
+            else
+                decay_plan(dir, "data_decay_ic.esm")
+            end
             path = joinpath(out, "plan.json")
             p = JSON.parsefile(path)
             delete!(p["derived"], ESI.INITIAL_STATE_DOCUMENT)
             write(path, ESI.jcs(p))
             err = try
-                ESI.plan_problem(out; model = cfg["model"])
+                ESI.plan_problem(out; model)
                 nothing
             catch e
                 e
             end
             @test err isa ESI.ConfigError
-            @test occursin("planned again", sprint(showerror, err))
+            msg = sprint(showerror, err)
+            @test occursin(case == "read by none" ? "File.s" : "Decay.s", msg)
+            @test occursin("no initial-state document (spec/plan.md §6.16)", msg)
+            @test occursin("has to be planned again", msg)
+        end
+    end
+
+    @testset "a plan whose ic equations read no data loads" begin
+        mktempdir() do dir
+            out, model = decay_plan(dir, "data_decay.esm")
+            @test !isfile(joinpath(out, ESI.INITIAL_STATE_DOCUMENT))
+            @test ESI.plan_problem(out; model).prob.u0 == ones(3)
         end
     end
 end
