@@ -233,6 +233,13 @@
               "variables": {"$ref": "#/$defs/liftValues"}
             }
           },
+          "shared_states": {
+            "description": "The cell's states that components which are not lifted add terms to: states of both plans, in the host's with the lift axes in front of the cell's shape.",
+            "type": "array",
+            "minItems": 1,
+            "uniqueItems": true,
+            "items": {"type": "string", "minLength": 1}
+          },
           "pieces": {
             "description": "The children of the run config's root sequence, in order, as they fall on the two sides of the lift.",
             "type": "array",
@@ -267,7 +274,7 @@
             "$ref": "#"
           }
         },
-        "dependentRequired": {"host": ["pieces"], "pieces": ["host"], "outputs": ["host"]}
+        "dependentRequired": {"host": ["pieces"], "pieces": ["host"], "outputs": ["host"], "shared_states": ["host"]}
       }
     },
     "derived": {

@@ -593,6 +593,106 @@ fn a_host_fed_by_data_has_the_bits_of_the_written_form() {
     assert_eq!(run(true).0, want);
 }
 
+/// [`host`] with a transport written for `_var` that is composed onto the
+/// column: it moves every state of the column along `x`, through a flux of its
+/// own, and mixes nothing else. The wind's `Q` relaxes to the column's `b`.
+fn transported(nx: usize, ny: usize) -> Value {
+    let grid = ["x", "y", "lev"];
+    let mut doc = host(nx, ny);
+    let west = op("max", json!([op("-", json!(["i", 1])), 1]));
+    doc["models"]["Transport"] = json!({
+        "variables": {
+            "u": {"type": "parameter", "default": 0.75},
+            "flux": {"type": "unknown", "shape": grid}
+        },
+        "equations": [
+            {"lhs": "flux", "rhs": op("*", json!(["u", "_var"]))},
+            {"lhs": d("_var"), "rhs": over(&grid, &["flux"], op("-", json!([
+                op("index", json!(["flux", west, "j", "k"])),
+                op("index", json!(["flux", "i", "j", "k"]))
+            ])))}
+        ]
+    });
+    let coupling = doc["coupling"].as_array_mut().unwrap();
+    coupling[2]["from"] = json!("Column.b");
+    coupling.push(json!({"type": "operator_compose", "systems": ["Column", "Transport"]}));
+    doc
+}
+
+/// The transport and the wind in one leaf, and the column's own terms in two
+/// pieces of the step.
+fn transported_run_config(recorded: bool) -> Value {
+    let mut rc = run_config(By::Coupling, recorded);
+    rc["operators"]["wind"] = rc["operators"]["transport"].clone();
+    rc["operators"]["transport"] = json!({"select": {"components": ["Transport"]}});
+    let mut both = leaf("wind", 0.125);
+    both["leaf"] = json!(["wind", "transport"]);
+    rc["schedule"]["sequence"] = json!([
+        both,
+        {"map": "in"},
+        {"subcycle": leaf("chem", 0.05), "n": 2},
+        {"map": "back"}
+    ]);
+    rc
+}
+
+/// A transport composed onto the lifted column advances the column's states
+/// with the wind's, over the whole field.
+#[test]
+fn a_transport_of_the_cells_states_has_the_bits_of_the_written_form() {
+    for (nx, ny) in [(2, 1), (4, 3), (7, 5)] {
+        compare(
+            &format!("transported-{nx}x{ny}"),
+            &transported(nx, ny),
+            transported_run_config,
+        );
+    }
+}
+
+/// The sequence may start with the cells, and a transport may have a leaf of
+/// its own between two of theirs.
+#[test]
+fn a_transport_between_two_pieces_of_the_cells_has_the_bits_of_the_written_form() {
+    let mut doc = transported(4, 3);
+    doc["coupling"].as_array_mut().unwrap().remove(2);
+    compare("transport-between", &doc, |recorded| {
+        let mut rc = transported_run_config(recorded);
+        let of = |x: &str| json!({"select": {"variables": [format!("Column.{x}")]}});
+        rc["operators"] = json!({
+            "wind": rc["operators"]["wind"], "transport": rc["operators"]["transport"],
+            "da": of("a"), "db": of("b")
+        });
+        rc["schedule"]["sequence"] = json!([
+            leaf("da", 0.05),
+            leaf("transport", 0.125),
+            leaf("db", 0.05),
+            leaf("wind", 0.125)
+        ]);
+        rc
+    });
+}
+
+/// A state both sides have is set in the cells.
+#[test]
+fn a_shared_state_is_not_set_through_the_host() {
+    let rc = transported_run_config(true);
+    let files = planned_of("transported-set", &column(), &transported(2, 1), &rc).unwrap();
+    let plan = load_lifted_plan_files::<f64>(&files, &DataOptions::default()).unwrap();
+    let mut spec = LiftedSpec::new(plan, Some(&SAVE)).unwrap();
+    let before = recorded(&spec);
+    let values = json!({"Column.a": vec![vec![vec![2.0; 3]; 1]; 2]});
+    let refusal = spec.set_host(values.as_object().unwrap()).unwrap_err();
+    assert!(
+        refusal.to_string().contains("set in each cell"),
+        "{refusal}"
+    );
+    let own = json!({"Column.a": [2.0, 2.0, 2.0]});
+    spec.set(0, own.as_object().unwrap()).unwrap();
+    let after = recorded(&spec);
+    // The transport carries the first cell's change to the second.
+    assert_ne!(before["Column.b"][2][1], after["Column.b"][2][1]);
+}
+
 /// The streams of a recorded lift hold the whole field: the same files, byte
 /// for byte, as the streams of the written form.
 #[cfg(feature = "zarr-output")]
@@ -702,6 +802,20 @@ mod streams {
             };
             written_and_recorded(&format!("host-{stream_only}"), &host(4, 3), rc, 5);
         }
+    }
+
+    /// A state both sides have is written once, as the cells'.
+    #[test]
+    fn of_shared_states() {
+        let rc = |recorded: bool| {
+            let mut rc = transported_run_config(recorded);
+            rc["step"]["hit"] = json!(["output"]);
+            rc["output"] = json!({"saveat": 0.5, "sinks": [
+                {"path": "out.zarr", "group": "all", "saveat": 0.25}
+            ]});
+            rc
+        };
+        written_and_recorded("shared-states", &transported(4, 3), rc, 5);
     }
 
     /// Records within a macro step, which each cell reaches in its own turn.

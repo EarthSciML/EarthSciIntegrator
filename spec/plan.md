@@ -945,9 +945,10 @@ With `lifts` `"recorded"` (spec/run-config.md §7.7) the planner reads the model
 - `host` is the plan of the host, whole: a `0.1.0` plan, of the run config's operators and nodes that are the host's. The document it names `derived/X.esm` is the file `derived/host.X.esm`.
 - `pieces` is the run config's root `sequence`, in order. Each child belongs to one side, and `children` is a half-open range, from 0, of the children of that side's own root sequence. A child that is a map whose target is on one side and whose sources are all on the other is a piece of its own: `document` evaluates the sources on the side `from`, at the time the macro step starts, and `states` gives the state of the document that each target takes. A side is `"host"`, or the place in `lifts` of the lift, from 0.
 - `outputs` is present exactly when the host reads a variable of the cell: `document`, of kind `lift_outputs`, evaluates them in one cell. The host's plan holds each as a parameter with the shape $H$ followed by its own.
+- `shared_states` is present exactly when an `operator_compose` entry puts a component of the host, such as a transport, onto a lifted one: the states it adds terms to, by code point. The host's plan has each as a state with the shape $H$ followed by its own, and only the host's terms in its equation; the cell's plan has only the lifted components' terms. An operator of the host selects those terms by the component that wrote them, as in the written form.
 - The inputs document is a document of the host, and `evaluated` is `"piece"`.
 
-A macro step runs the pieces in order. Before a piece reads a value of the other side, by `inputs`, by `outputs` or by a map, the value is evaluated in the state the other side then has and at the time the macro step starts, and it holds until the other side changes. So a node sees what it would see in the written form, except within a node: there the values of the other side stay as they were when its piece began. Both sides take the same macro steps. At the start, a cell's initial value that reads an input reads it in the host's initial state.
+A macro step runs the pieces in order. Before a piece reads a value of the other side, by `inputs`, by `outputs` or by a map, the value is evaluated in the state the other side then has and at the time the macro step starts, and it holds until the other side changes. So a node sees what it would see in the written form, except within a node: there the values of the other side stay as they were when its piece began. A shared state has one value: a piece starts from what the last piece of either side left, and a sink, an output or an initial value names it as the lifted component's. Both sides take the same macro steps. At the start, a cell's initial value that reads an input reads it in the host's initial state.
 
 The host is planned and run once, over the whole field: a run holds its state and its derived arrays once, however many cells it advances together. The cell's plan and documents are those it has without a host.
 
@@ -969,13 +970,14 @@ The host is planned and run once, over the whole field: a run holds its state an
 
 | Construct | Pointer | Removed by |
 |---|---|---|
-| A coupling across the lift other than a `variable_map`, or a term over the whole field (transport) in the equation of a lifted variable | `/model` | L7 (#378) |
+| A coupling across the lift other than a `variable_map`, or an `operator_compose` that puts a component which is not lifted onto a lifted one | `/model` | L7 (#378) |
+| A read of the whole time derivative of a shared state | `/model` | no unit yet |
 | Beside a host: a `schedule` that is not a `sequence` | `/schedule` | L7 (#378) |
 | Beside a host: a node of the root sequence that uses both sides, and is not a map from one side to the other | `/schedule/sequence/<i>` | L7 (#378) |
 | Beside a host: `uses_increment` of a node on the other side of a piece of the other side | `/schedule/sequence/<i>/uses_increment` | L7 (#378) |
 | Beside a host: `bind_dt` of a map from one side to the other | `/operators/<name>/bind_dt` | L7 (#378) |
 | Beside a host: an operator with components of both sides, or a map whose targets, or whose sources, are on both sides | `/operators/<name>` | L7 (#378) |
-| A variable of the cell that the host reads and whose value follows a state of the host, the time or data; an initial value of the host that reads a variable of the cell | `/model` | L7 (#378) |
+| A variable of the cell that the host reads and whose value follows a state of the host, a shared state, the time or data; an initial value of the host that reads a variable of the cell | `/model` | L7 (#378) |
 | `step.limits`: the smallest limit over the whole field, a quantity of the whole field | `/step/limits` | L7 (#378) |
 | A lifted parameter fed by data, or an input whose value reads one | `/model` | L4 (#375), forcing per column |
 | An input whose value reads the time, or a variable of a lifted component | `/model` | L4 (#375), host documents |

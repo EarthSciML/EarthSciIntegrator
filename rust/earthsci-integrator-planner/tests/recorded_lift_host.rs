@@ -32,11 +32,13 @@ fn column() -> Value {
             "variables": {
                 "a": lev("unknown"), "b": lev("unknown"), "T": lev("parameter"),
                 "a_in": lev("parameter"), "a_set": {"type": "unknown", "shape": ["lev"]},
-                "warm": {"type": "unknown", "shape": ["lev"]}
+                "warm": {"type": "unknown", "shape": ["lev"]},
+                "twice": {"type": "unknown", "shape": ["lev"]}
             },
             "equations": [
                 eq(json!("a_set"), times(json!(1.0), json!("a_in"))),
                 eq(json!("warm"), times(json!(2.0), json!("T"))),
+                eq(json!("twice"), times(json!(2.0), json!("a"))),
                 eq(d("a"), times(json!(-1.0), times(json!("T"), json!("a")))),
                 eq(d("b"), times(json!("T"), json!("a")))
             ]
@@ -268,6 +270,119 @@ fn what_crosses_the_lift_otherwise_is_refused() {
     ];
     for (case, change, pointer, message) in cases {
         let (mut doc, mut rc) = (host(2), run_config());
+        change(&mut doc, &mut rc);
+        let e = match try_plan(case, &doc, &rc) {
+            Ok(_) => panic!("{case}: planned"),
+            Err(e) => e.to_string(),
+        };
+        for part in [codes::UNSUPPORTED_LIFT, pointer, message] {
+            assert!(e.contains(part), "{case}: {e}: no {part:?}");
+        }
+    }
+}
+
+/// [`host`] with a transport on `_var` composed onto the column.
+fn transported(size: usize) -> Value {
+    let mut doc = host(size);
+    let at = |i: Value| json!({"op": "index", "args": ["_var", i, "k"]});
+    let west = json!({"op": "max", "args": [{"op": "-", "args": ["i", 1]}, 1]});
+    doc["models"]["Transport"] = json!({
+        "variables": {"u": {"type": "parameter", "default": 0.5}},
+        "equations": [eq(d("_var"), json!({
+            "op": "faq", "args": ["_var", "u"], "output_idx": ["i", "k"],
+            "ranges": {"i": {"from": "x"}, "k": {"from": "lev"}},
+            "expr": times(json!("u"), json!({"op": "-", "args": [at(west), at(json!("i"))]}))
+        }))]
+    });
+    doc["coupling"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"type": "operator_compose", "systems": ["Column", "Transport"]}));
+    doc
+}
+
+fn transported_run_config() -> Value {
+    let mut rc = run_config();
+    rc["operators"]["transport"] = json!({"select": {"components": ["Transport"]}});
+    rc["schedule"]["sequence"][0]["leaf"] = json!(["wind", "transport"]);
+    rc
+}
+
+/// The host's plan has the states a component of it adds terms to, and the
+/// cell's plan is the one without such terms.
+#[test]
+fn a_transport_shares_the_states_of_the_cell_with_the_host() {
+    let (plan, files_with) = files("shared", &transported(4), &transported_run_config());
+    let lift = &plan["lifts"][0];
+    assert_eq!(lift["shared_states"], json!(["Column.a", "Column.b"]));
+    // `Column.a` is a state of the host, so it is no value it is given.
+    assert_eq!(lift["outputs"], Value::Null);
+    let without = files("unshared", &host(4), &run_config());
+    assert_eq!(without.0["lifts"][0]["shared_states"], Value::Null);
+    for (name, bytes) in &without.1 {
+        if name.starts_with("derived/") && !name.starts_with("derived/host.") {
+            // The outputs document of the plan without a transport has no
+            // counterpart.
+            if name != "derived/lift.1.outputs.esm" {
+                assert!(files_with[name] == *bytes, "{name}");
+            }
+        }
+    }
+}
+
+#[test]
+fn what_would_read_a_shared_state_as_it_moves_is_refused() {
+    let cases: [Refusal; 4] = [
+        (
+            "shared-output",
+            |doc, _| {
+                doc["models"]["Seen"] = json!({
+                    "variables": {
+                        "r": {"type": "parameter", "shape": GRID, "default": 0.0},
+                        "z": {"type": "unknown", "shape": GRID, "default": 1.0}
+                    },
+                    "equations": [eq(d("z"), json!("r"))]
+                });
+                doc["coupling"].as_array_mut().unwrap().push(
+                    json!({"type": "variable_map", "from": "Column.twice", "to": "Seen.r", "transform": "param_to_var"}),
+                );
+            },
+            "/model",
+            "Column.a, a state that a component which is not lifted adds terms to",
+        ),
+        (
+            "shared-input",
+            |doc, _| {
+                doc["coupling"][1]["from"] = json!("Wind.from_a");
+                let wind = &mut doc["models"]["Wind"];
+                wind["variables"]["from_a"] = json!({"type": "unknown", "shape": GRID});
+                wind["equations"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(eq(json!("from_a"), times(json!(2.0), json!("a_back"))));
+            },
+            "/model",
+            "a variable of a lifted component",
+        ),
+        (
+            "both-parts",
+            |_, rc| {
+                rc["operators"]["chem"]["select"]["components"] = json!(["Column", "Transport"]);
+            },
+            "/operators/chem",
+            "names both",
+        ),
+        (
+            "column-onto-host",
+            |doc, _| {
+                doc["coupling"][3]["systems"] = json!(["Transport", "Column"]);
+            },
+            "/model",
+            "in this order",
+        ),
+    ];
+    for (case, change, pointer, message) in cases {
+        let (mut doc, mut rc) = (transported(2), transported_run_config());
         change(&mut doc, &mut rc);
         let e = match try_plan(case, &doc, &rc) {
             Ok(_) => panic!("{case}: planned"),

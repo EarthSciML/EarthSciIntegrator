@@ -210,7 +210,10 @@ impl<'a> States<'a> {
     fn add(&mut self, model: &'a ModelInfo, lead: &[&'a str]) {
         for name in model.states.iter().filter(|n| !model.solved.contains(*n)) {
             let own = model.shapes[name].iter().map(String::as_str);
-            self.names.push(name);
+            // Both sides of a lift have a shared state.
+            if !self.shapes.contains_key(name.as_str()) {
+                self.names.push(name);
+            }
             self.shapes
                 .insert(name, lead.iter().copied().chain(own).collect());
             self.units

@@ -41,6 +41,9 @@ pub struct Lift {
     pub host: ModelInfo,
     /// The lifted variables the rest of the model reads, by code point.
     pub outputs: Vec<String>,
+    /// The cell's states that a component of the rest of the model adds terms
+    /// to, by code point: `host` has each as a state in the lifted shape.
+    pub shared: Vec<String>,
 }
 
 /// Whether the run config asks for the recorded form.
@@ -117,14 +120,10 @@ pub(crate) fn take_cell(
             ),
         ));
     }
-    if let Some(name) = cell.field_terms.keys().next() {
-        return Err(unsupported(
-            "/model",
-            format!("the equation of {name} has a term over the whole field"),
-        ));
-    }
     let outputs = declare_outputs(&mut flat, &cell)?;
     let host = read(file, flat)?;
+    let shared = host.states.iter().filter(|x| cell.variables.contains_key(*x));
+    let shared: Vec<String> = shared.cloned().collect();
     let axes = cell
         .over
         .iter()
@@ -142,13 +141,15 @@ pub(crate) fn take_cell(
         inputs: cell.inputs.into_iter().collect(),
         host,
         outputs,
+        shared,
     };
     lift.check_sources()?;
     Ok((document, system, Arc::new(lift)))
 }
 
 /// Declares each lifted variable that `flat`, the rest of the model, reads as
-/// an array parameter of it: its value comes from the cells. Returns them.
+/// an array parameter of it: its value comes from the cells. Returns them. A
+/// state that `flat` adds terms to is a state of it.
 fn declare_outputs(
     flat: &mut FlattenedSystem,
     cell: &earthsci_ast::LiftedCell,
@@ -170,7 +171,7 @@ fn declare_outputs(
     }
     let outputs: Vec<String> = read
         .into_iter()
-        .filter(|x| cell.variables.contains_key(x))
+        .filter(|x| cell.variables.contains_key(x) && !flat.state_variables.contains_key(x))
         .collect();
     for x in &outputs {
         let mut var = cell.variables[x].clone();
@@ -245,6 +246,13 @@ impl Lift {
         seen
     }
 
+    /// Whether both sides have the state `name`.
+    pub fn shares(&self, name: &str) -> bool {
+        self.shared
+            .binary_search_by(|s| s.as_str().cmp(name))
+            .is_ok()
+    }
+
     /// Whether the rest of the model is advanced too.
     pub fn has_host(&self) -> bool {
         !self.host.states.is_empty()
@@ -266,6 +274,11 @@ impl Lift {
                     Some(state) => format!(
                         "{read}, which follows the state {state} of a component that is not lifted"
                     ),
+                    None if self.shares(&read) => {
+                        format!(
+                            "{read}, a state that a component which is not lifted adds terms to"
+                        )
+                    }
                     None if read == "t" => "the time".into(),
                     None if cell.data_fed.contains_key(&read) => {
                         format!("{read}, a parameter fed by data")
@@ -429,6 +442,9 @@ impl Lift {
                 .map(|(i, x)| (x.clone(), json!(crate::algebraic::frozen_state(i + 1))))
                 .collect();
             entry["outputs"] = json!({"document": OUTPUTS_DOCUMENT, "variables": variables});
+        }
+        if !self.shared.is_empty() {
+            entry["shared_states"] = json!(self.shared);
         }
         json!([entry])
     }

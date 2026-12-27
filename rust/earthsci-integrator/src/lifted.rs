@@ -60,6 +60,9 @@ struct Lift {
     components: Vec<String>,
     inputs: Option<Inputs>,
     outputs: Option<Outputs>,
+    /// The cell's states that the host has too, in the lifted shape.
+    #[serde(default)]
+    shared_states: Vec<String>,
     pieces: Option<Vec<PieceEntry>>,
     /// The host's plan, which its own loader reads.
     host: Option<Value>,
@@ -161,7 +164,29 @@ pub struct HostPlan<T: Scalar> {
     plan: LoadedPlan<T>,
     inputs: Option<Feed>,
     outputs: Option<Feed>,
+    shared: Vec<Shared>,
     pieces: Vec<Piece>,
+}
+
+/// A state both sides have: where the host's vector and one cell's hold it.
+/// The side that runs takes it from the other (spec/plan.md §7.8).
+struct Shared {
+    host: usize,
+    cell: Range<usize>,
+}
+
+impl Shared {
+    /// The elements of the cell `c` of `n` in the host's vector `u`, element
+    /// `d` of the state at `d * n + c`.
+    fn of_host<'u, T>(
+        &self,
+        u: &'u mut [T],
+        c: usize,
+        n: usize,
+    ) -> impl Iterator<Item = &'u mut T> {
+        let all = u[self.host..self.host + self.cell.len() * n].iter_mut();
+        all.skip(c).step_by(n)
+    }
 }
 
 /// A loaded lifted plan: its one cell, and what each cell starts from.
@@ -266,9 +291,9 @@ fn load<T: Scalar>(
         if !host.is_object() {
             return Err(cfg("plan.json: lifts: host is not a plan".into()));
         }
-    } else if lift.pieces.is_some() || lift.outputs.is_some() {
+    } else if lift.pieces.is_some() || lift.outputs.is_some() || !lift.shared_states.is_empty() {
         return Err(cfg(
-            "plan.json: lifts has pieces or outputs, and no host".into()
+            "plan.json: lifts has pieces, outputs or shared states, and no host".into(),
         ));
     }
     let host = match &lift.host {
@@ -526,10 +551,27 @@ fn join<T: Scalar>(
             },
         });
     }
+    let mut shared = Vec::new();
+    for name in &lift.shared_states {
+        let places = |plan: &LoadedPlan<T>| plan.problem.extents.get(name).cloned();
+        let (Some((host, whole)), Some((at, own))) = (places(&host.plan), places(&cell.plan))
+        else {
+            return Err(cfg(format!("{name} is not a state of both sides")));
+        };
+        let lead = lift.axes.iter().map(|a| a.size);
+        if !lead.chain(own.iter().copied()).eq(whole.iter().copied()) {
+            return Err(cfg(format!(
+                "the shared state {name} has the extents {whole:?} beside a cell's {own:?}"
+            )));
+        }
+        let cell = at..at + own.iter().product::<usize>();
+        shared.push(Shared { host, cell });
+    }
     Ok(HostPlan {
         plan: host.plan,
         inputs,
         outputs,
+        shared,
         pieces,
     })
 }
@@ -729,6 +771,7 @@ struct Host<T: Scalar> {
     timeline: Arc<ForcingTimeline>,
     inputs: Option<Feed>,
     outputs: Option<Feed>,
+    shared: Vec<Shared>,
     pieces: Vec<Piece>,
 }
 
@@ -915,6 +958,7 @@ impl<T: Scalar> Host<T> {
             timeline: plan.timeline,
             inputs: host.inputs,
             outputs: host.outputs,
+            shared: host.shared,
             pieces: host.pieces,
         })
     }
@@ -1109,6 +1153,12 @@ impl<T: Scalar> LiftedSpec<T> {
                 "other values of the components that are not lifted, where a cell's initial state reads one of them".into(),
             ));
         }
+        let cell = &self.spec.problem.extents;
+        if let Some(name) = values.keys().find(|n| cell.contains_key(*n)) {
+            return Err(Error::Config(format!(
+                "{name}: a state of the cells, which is set in each cell"
+            )));
+        }
         let problem = &host.spec.problem;
         let plan = (problem.u0.clone(), problem.p.clone());
         let initial = host.initial.as_ref();
@@ -1215,6 +1265,7 @@ impl<T: Scalar> LiftedSpec<T> {
         if let Some(host) = &self.host {
             let extents = host.spec.problem.extents.iter();
             let dofs = extents
+                .filter(|(v, _)| !self.spec.problem.extents.contains_key(*v))
                 .map(|(v, (at, ext))| {
                     let n = ext.iter().product::<usize>();
                     (v.clone(), (*at..at + n).collect())
@@ -1411,9 +1462,6 @@ impl<T: Scalar> LiftedSpec<T> {
             spec.check_initial_state(&cell.u)
                 .map_err(|e| self.at_cell(c, e))?;
         }
-        if let Some(host) = &self.host {
-            host.spec.check_initial_state(&host.start.0)?;
-        }
         for (c, cell) in now.iter().enumerate() {
             save(t0, c, &cell.u)?;
         }
@@ -1446,8 +1494,9 @@ impl<T: Scalar> LiftedSpec<T> {
         let host = self.host.as_ref();
         let whole = [Piece::Cells(0..spec.schedule.root_children())];
         let pieces = host.map_or(&whole[..], |h| &h.pieces);
-        let mut field = host.map(HostState::new);
+        let mut field = host.map(|host| HostState::new(host, &now));
         if let Some(field) = &field {
+            field.host.spec.check_initial_state(&field.now[0].u)?;
             out.host_outputs.push((t0, field.now[0].u.clone()));
         }
         let output = self.output.as_ref();
@@ -1484,6 +1533,7 @@ impl<T: Scalar> LiftedSpec<T> {
                         if let Some(p) = step.p {
                             field.now[0].p = p;
                         }
+                        field.give_states(&mut now);
                         continue;
                     }
                     (Piece::ToCells(feed), Some(field)) => {
@@ -1492,6 +1542,7 @@ impl<T: Scalar> LiftedSpec<T> {
                         for (c, cell) in now.iter_mut().enumerate() {
                             feed.scatter(&values, c, cells, &mut cell.u);
                         }
+                        field.take_states(&now);
                         field.cells_changed = true;
                         continue;
                     }
@@ -1548,6 +1599,9 @@ impl<T: Scalar> LiftedSpec<T> {
                             save(tb, c, &cell.u)?;
                         }
                     }
+                }
+                if let Some(field) = &mut field {
+                    field.take_states(&now);
                 }
             }
             if let Some(field) = field.as_ref().filter(|_| wanted(tb)) {
@@ -1636,13 +1690,26 @@ struct HostState<'a, T: Scalar> {
     host_changed: bool,
 }
 
+/// Writes the shared states of the cells into the host's vector `u`.
+fn take_shared<T: Scalar>(shared: &[Shared], cells: &[Checkpoint<T>], u: &mut [T]) {
+    for (c, cell) in cells.iter().enumerate() {
+        for state in shared {
+            let to = state.of_host(u, c, cells.len());
+            for (to, x) in to.zip(&cell.u[state.cell.clone()]) {
+                *to = *x;
+            }
+        }
+    }
+}
+
 fn numbers<T: Scalar>(u: &[T]) -> Vec<f64> {
     u.iter().map(|x| x.to_f64()).collect()
 }
 
 impl<'a, T: Scalar> HostState<'a, T> {
-    fn new(host: &'a Host<T>) -> Self {
-        let (u, p) = host.start.clone();
+    fn new(host: &'a Host<T>, cells: &[Checkpoint<T>]) -> Self {
+        let (mut u, p) = host.start.clone();
+        take_shared(&host.shared, cells, &mut u);
         let (unknowns, places) = host.spec.schedule.unknowns(host.spec.problem.n);
         HostState {
             host,
@@ -1666,6 +1733,24 @@ impl<'a, T: Scalar> HostState<'a, T> {
         let now = &self.now[0];
         let _scope = self.host.spec.param_scope(&now.p);
         feed.eval(&numbers(&now.u), &now.p, t)
+    }
+
+    /// Takes the shared states of the cells, once those have run.
+    fn take_states(&mut self, cells: &[Checkpoint<T>]) {
+        take_shared(&self.host.shared, cells, &mut self.now[0].u);
+    }
+
+    /// Gives the cells the shared states, once the host has run.
+    fn give_states(&mut self, cells: &mut [Checkpoint<T>]) {
+        let n = cells.len();
+        for (c, cell) in cells.iter_mut().enumerate() {
+            for state in &self.host.shared {
+                let from = state.of_host(&mut self.now[0].u, c, n);
+                for (to, x) in cell.u[state.cell.clone()].iter_mut().zip(from) {
+                    *to = *x;
+                }
+            }
+        }
     }
 
     /// Gives every cell the values it reads of the host.
