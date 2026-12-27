@@ -229,30 +229,45 @@ fn dy_reads(name: &str, rc: &Value) -> bool {
     let off = planned_with(&format!("{name}_off"), &off_rc, edit);
     assert_eq!(outputs(&on), outputs(&off), "{name}");
     let p = plan_json(&on);
-    let readers = p["handed"][0]["readers"].as_object().unwrap();
-    assert!(readers.contains_key("derived/dz.rhs.esm"));
+    // Nothing is handed on for one reader.
+    let Some(readers) = p["handed"][0]["readers"].as_object() else {
+        return false;
+    };
+    // A leaf with frozen operators has no reader documents (§6.14).
+    let frozen = !rc["schedule"]["sequence"][2]["frozen"].is_null();
+    assert_eq!(readers.contains_key("derived/dz.rhs.esm"), !frozen);
     assert!(readers.contains_key("derived/hold.map.esm"));
     readers.contains_key("derived/dy.rhs.esm")
 }
 
-/// An adaptive explicit leaf of dy.
-fn adaptive_dy() -> Value {
-    json!({"leaf": "dy", "alg": "Tsit5", "control": {"reltol": 1e-8, "abstol": 1e-10}})
+/// An adaptive explicit leaf of `op`.
+fn adaptive(op: &str) -> Value {
+    json!({"leaf": op, "alg": "Tsit5", "control": {"reltol": 1e-8, "abstol": 1e-10}})
 }
 
 #[test]
 fn a_switched_operator_of_a_fixed_step_leaf_reads_handed_values() {
     // The leaf has a `dt`, so it locates no surface and evaluates the
     // `ifelse` as written.
-    assert!(dy_reads("switching_fixed", &run_config("handed")));
+    let mut rc = run_config("handed");
+    assert!(dy_reads("switching_fixed", &rc));
+    // Nor does another fixed-step leaf that holds the operator `frozen`.
+    rc["schedule"]["sequence"][2]["frozen"] = json!(["dy"]);
+    assert!(dy_reads("switching_fixed_frozen", &rc));
 }
 
 #[test]
 fn an_operator_that_locates_switching_surfaces_never_reads_handed_values() {
     // Its surfaces are located from its right-hand side as written.
     let mut rc = run_config("handed");
-    rc["schedule"]["sequence"][1] = adaptive_dy();
+    rc["schedule"]["sequence"][1] = adaptive("dy");
     assert!(!dy_reads("switching_adaptive", &rc));
+    // So it is when a fixed-step leaf advances dy and an adaptive leaf holds
+    // it `frozen`: that leaf locates its surfaces too.
+    let mut frozen = run_config("handed");
+    frozen["schedule"]["sequence"][2] = adaptive("dz");
+    frozen["schedule"]["sequence"][2]["frozen"] = json!(["dy"]);
+    assert!(!dy_reads("switching_frozen", &frozen));
     // Without the `ifelse` it is a reader.
     let base = planned("switching_base", &rc);
     let p = plan_json(&base);

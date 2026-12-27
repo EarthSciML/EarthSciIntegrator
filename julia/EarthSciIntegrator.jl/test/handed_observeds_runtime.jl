@@ -173,7 +173,8 @@ using Test
     # An operator with no held inputs whose right-hand side has an `ifelse`:
     # a leaf with a `dt` locates no surface, so it is a reader; an adaptive
     # leaf locates them from the right-hand side as written, so its operator
-    # is not.
+    # is not, nor is one that a fixed-step leaf advances and an adaptive leaf
+    # holds `frozen`.
     function switch_y!(eqs, y)
         e = eqs[findfirst(e -> e["lhs"] isa AbstractDict && e["lhs"]["op"] == "D" && e["lhs"]["args"][1] == y, eqs)]
         e["rhs"] = Dict("op" => "ifelse", "args" => Any[Dict("op" => ">", "args" => Any[y, 0.5]), e["rhs"], 0.0])
@@ -181,14 +182,24 @@ using Test
     end
     sw(m) = (switch_y!(m["models"]["Y"]["equations"], "y"); m)
     readers_of(dir) = JSON.parsefile(joinpath(dir, "plan.json"))["handed"][1]["readers"]
-    adaptive_dy = Dict("leaf" => "dy", "alg" => "Tsit5", "control" => Dict("reltol" => 1.0e-8, "abstol" => 1.0e-10))
-    fixed, adaptive = run_config("handed"), run_config("handed")
-    adaptive["schedule"]["sequence"][2] = adaptive_dy
-    for (rc, reads) in ((fixed, true), (adaptive, false))
+    adaptive_leaf(op) = Dict{String, Any}("leaf" => op, "alg" => "Tsit5", "control" => Dict("reltol" => 1.0e-8, "abstol" => 1.0e-10))
+    fixed, fixed_frozen, adaptive, frozen = (run_config("handed") for _ in 1:4)
+    fixed_frozen["schedule"]["sequence"][3]["frozen"] = ["dy"]
+    adaptive["schedule"]["sequence"][2] = adaptive_leaf("dy")
+    frozen["schedule"]["sequence"][3] = merge(adaptive_leaf("dz"), Dict("frozen" => ["dy"]))
+    for (rc, reads) in ((fixed, true), (fixed_frozen, true), (adaptive, false), (frozen, false))
         swon = planned(rc; edit = sw)
-        readers = readers_of(swon)
-        @test haskey(readers, "derived/dy.rhs.esm") == reads
-        @test haskey(readers, "derived/dz.rhs.esm") && haskey(readers, "derived/hold.map.esm")
+        # Nothing is handed on for the one reader left when dz holds dy
+        # frozen and dy is none.
+        spans = get(JSON.parsefile(joinpath(swon, "plan.json")), "handed", [])
+        @test isempty(spans) == (rc === frozen)
+        readers = isempty(spans) ? nothing : readers_of(swon)
+        if readers !== nothing
+            @test haskey(readers, "derived/dy.rhs.esm") == reads
+            # A leaf with frozen operators has no reader documents (§6.14).
+            @test haskey(readers, "derived/dz.rhs.esm") == !haskey(rc["schedule"]["sequence"][3], "frozen")
+            @test haskey(readers, "derived/hold.map.esm")
+        end
         rcoff = merge(rc, Dict("passes" => Dict("handed_observeds" => false)))
         @test outputs(swon) == outputs(planned(rcoff; edit = sw))
     end
