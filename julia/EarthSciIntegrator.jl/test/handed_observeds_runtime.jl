@@ -185,10 +185,12 @@ using Test
     adaptive_leaf(op) = Dict{String, Any}("leaf" => op, "alg" => "Tsit5", "control" => Dict("reltol" => 1.0e-8, "abstol" => 1.0e-10))
 
     @testset "frozen hold mode is not an adaptive operator" begin
-        schedule = Dict("sequence" => Any[
-            Dict("leaf" => "tendency", "dt" => "step"),
-            Dict("leaf" => "flow", "frozen" => [Dict("every" => "radiation", "period" => 600, "hold" => "tendency")]),
-        ])
+        schedule = Dict(
+            "sequence" => Any[
+                Dict("leaf" => "tendency", "dt" => "step"),
+                Dict("leaf" => "flow", "frozen" => [Dict("every" => "radiation", "period" => 600, "hold" => "tendency")]),
+            ]
+        )
         @test MP.adaptive_operators(schedule) == Set(["flow", "radiation"])
     end
 
