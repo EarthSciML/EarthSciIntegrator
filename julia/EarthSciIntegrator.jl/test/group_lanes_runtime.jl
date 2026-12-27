@@ -108,6 +108,24 @@ function GL.EarthSciAST.rhs!(du, p::_GLProgram, work, u, aux, P, t, set, cells; 
     return du
 end
 
+"""A node of a group that writes its element `own` before and after an evaluation `f`, and the elements `before` and `after`, if any, which are not its own."""
+struct _GLNode <: GL.Node
+    id::String
+    own::Int
+    before::Int
+    after::Int
+    f::Any
+end
+GL.node_targets(node::_GLNode) = [node.own]
+function GL.advance!(run, ctx, node::_GLNode, u, ta::Float64, tb::Float64)
+    u[node.own] = node.own
+    node.before > 0 && (u[node.before] = -5.0)
+    node.f()
+    node.after > 0 && (u[node.after] = -5.0)
+    u[node.own] += node.own
+    return u
+end
+
 @testset "a lane's failure" begin
     out = _gl_plan("toy_subcycle_groups", "tolerance")
     run, _ = GL.build_plan_run(out)
@@ -177,24 +195,26 @@ end
         @test all(e -> e isa GL.ConfigError && occursin("the run takes neither", e.msg), values)
         @test calls == [[1, 2, 3], [1], [2], [3]]
 
-        # The state before a node, for the test of its writes: it differs from
-        # the state after it where the lane itself wrote, before or after its
-        # wait, and not where another lane did meanwhile. Lane 2 also writes
-        # the element of lane 3.
-        u, wrote = zeros(6), Dict{Int, Vector{Int}}()
-        served(
-            Int[], false; around = (f, i) -> begin
-                before = copy(u)
-                GL.watched_state(before, u) do
-                    u[i] = i
-                    i == 2 && (u[3] = -1.0)
-                    f()
-                    u[3 + i] = i
-                end
-                wrote[i] = findall(before .!== u)
+        # The check that a node of a group writes only its targets. The other
+        # lanes change their own elements while one waits, which is no fault.
+        # A stray write is the writer's fault, whether it comes before or after
+        # its own wait and although the lane whose element it is waits then or
+        # writes the element again, and the error is the one without lanes.
+        checked(node, u) = GL._checked_group_advance!(nothing, nothing, node, u, 0.0, 1.0)
+        none = (0, 0)
+        for (before, after, at) in ((none, none, 0), (none, (2, 3), 3), ((2, 1), none, 1), ((2, 4), none, 4))
+            node(i, f) = _GLNode("lane $i", i, before[1] == i ? before[2] : 0, after[1] == i ? after[2] : 0, f)
+            u = zeros(4)
+            values, _ = served(Int[], false; around = (f, i) -> checked(node(i, f), u))
+            @test values[[1, 3]] == [2.0, 6.0]
+            if at == 0
+                @test values[2] == 4.0 && u == [2.0, 4.0, 6.0, 0.0]
+            else
+                alone = @test_throws ErrorException checked(node(2, () -> nothing), zeros(4))
+                @test values[2] isa ErrorException && values[2].msg == alone.value.msg
+                @test occursin("lane 2", values[2].msg) && occursin("DOF $at,", values[2].msg)
             end
-        )
-        @test wrote == Dict(1 => [1, 4], 2 => [2, 3, 5], 3 => [3, 6])
+        end
     end
 
     @testset "no lane is left when the driver fails" begin

@@ -106,7 +106,9 @@ end
 """
 Run `f`, which advances the state `u`, whose values were `before`. Where the
 current lane waits in it, `before` takes what the other lanes change in `u`,
-so that it differs from `u` afterwards only where this lane wrote.
+so that it differs from `u` afterwards only where this lane wrote. It takes
+every such change, also one that is a fault of its writer: that lane's own
+`before` does not take it.
 """
 function watched_state(f, before, u)
     l = current_lane()
