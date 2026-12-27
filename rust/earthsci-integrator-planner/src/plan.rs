@@ -665,6 +665,15 @@ fn plan_read(
         &host.resolved_schedule,
         &host.maps,
     ))?;
+    // The host's plan lists the data that only a value it hands to the cells
+    // reads too (§7.8), so that a run supplies it.
+    let sources = split.pieces.iter().flat_map(|p| match p {
+        Piece::Map(c) if c.from == Side::Host => c.map.values().cloned().collect(),
+        _ => Vec::new(),
+    });
+    let handed = lift.data_handed_on(&sources.collect())?;
+    schedule::handed_refresh_hit(&rc, &host.model, &handed)?;
+    host.model.used.extend(handed);
     // The documents the host evaluates for the cells declare the data its
     // `ic` equations read, which its plan has found (§4.1, §6.3).
     std::sync::Arc::make_mut(&mut lift).host.used = host.model.used.clone();

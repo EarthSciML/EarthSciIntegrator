@@ -251,6 +251,54 @@ fn declared_array_parameters_of_text(text: &str) -> Result<BTreeSet<String>, Str
     Ok(out)
 }
 
+/// The parameters that the document `text` takes from the model's data
+/// (spec/plan.md §6.3).
+fn data_fed_of_text(text: &str) -> Result<BTreeSet<String>, String> {
+    #[derive(serde::Deserialize)]
+    struct Doc {
+        #[serde(default)]
+        models: BTreeMap<String, Model>,
+        #[serde(default)]
+        data_sources: BTreeMap<String, Value>,
+    }
+    #[derive(serde::Deserialize, Default)]
+    #[serde(default)]
+    struct Model {
+        variables: BTreeMap<String, Var>,
+        subsystems: BTreeMap<String, Model>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Var {
+        #[serde(default)]
+        update: Value,
+    }
+    fn walk(model: &Model, prefix: &str, fed: &mut dyn FnMut(String, &Value)) {
+        for (name, v) in &model.variables {
+            fed(format!("{prefix}{name}"), &v.update);
+        }
+        for (name, sub) in &model.subsystems {
+            walk(sub, &format!("{prefix}{name}."), fed);
+        }
+    }
+    const URL: &str = earthsci_integrator_planner::derived::FORCING_STUB_URL;
+    if !text.contains(URL) {
+        return Ok(BTreeSet::new());
+    }
+    let doc: Doc = serde_json::from_str(text).map_err(|e| e.to_string())?;
+    let mut out = BTreeSet::new();
+    let mut fed = |name: String, update: &Value| {
+        let source = update["source"].as_str();
+        let source = source.and_then(|s| doc.data_sources.get(s));
+        if source.is_some_and(|s| s["source"]["url_template"] == URL) {
+            out.insert(name);
+        }
+    };
+    for (name, model) in &doc.models {
+        walk(model, &format!("{name}."), &mut fed);
+    }
+    Ok(out)
+}
+
 impl<'a> PlanFiles<'a> {
     fn with_slots(self, slots: &'a ArraySlots) -> Self {
         match self {
@@ -6497,6 +6545,28 @@ fn load_plan_impl<T: Scalar>(
             }
         }
     }
+    // Before anything is built: a run supplies only the data that the plan's
+    // `forcing` lists (§8.4).
+    let forcing = plan_forcing(&plan).map_err(cfg)?;
+    let crossing_paths = part.map_or(&[][..], |p| p.crossings);
+    let mut crossing_data = BTreeSet::new();
+    for path in plan["derived"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .map(|d| d.0)
+    {
+        let text = files.src.read(path).map_err(cfg)?;
+        let read = data_fed_of_text(&text).map_err(|e| cfg(format!("{path}: {e}")))?;
+        if let Some(name) = read.iter().find(|n| !forcing.contains_key(*n)) {
+            return Err(cfg(format!(
+                "{path} reads the data-fed parameter {name}, which is not in the plan's forcing (spec/plan.md §4.1)"
+            )));
+        }
+        if crossing_paths.contains(path) {
+            crossing_data.extend(read);
+        }
+    }
     let mut names = Vec::new();
     let grouped = schedule_operators(&plan["schedule"], &mut names);
     // Only an adaptive leaf locates switching surfaces (spec/methods.md
@@ -6547,7 +6617,6 @@ fn load_plan_impl<T: Scalar>(
         /// one (§8.3).
         ncells: Option<usize>,
     }
-    let forcing = plan_forcing(&plan).map_err(cfg)?;
     let new_model = |path: &str,
                      prob: &earthsci_ast::EsmProblem,
                      prog: &RhsProgram,
@@ -7066,32 +7135,34 @@ fn load_plan_impl<T: Scalar>(
         // data-fed parameter the `ic` equations read, whichever products the
         // plan gives, so a parameter product reads the provider's values and
         // not the declared defaults.
+        // So has data that only a value handed to the cells of a lift reads
+        // (spec/plan.md §7.8), whose documents are built below.
+        let mut unslotted = crossing_data;
         if plan.get("initial_condition").is_some_and(|v| !v.is_null()) {
-            for name in m.ic_reads.iter().filter(|n| forcing.contains_key(*n)) {
-                if slots.contains_key(name) {
-                    continue;
-                }
-                let planned = &forcing[name];
-                let shape: Option<Vec<usize>> = planned
-                    .shape
-                    .iter()
-                    .map(|x| m.sizes.get(x).copied())
-                    .collect();
-                let shape = shape.ok_or_else(|| {
-                    cfg(format!(
-                        "{}: {name}'s shape {:?} names an index set the document does not declare",
-                        m.path, planned.shape
-                    ))
-                })?;
-                slots.insert(
-                    name.clone(),
-                    earthsci_ast::ForcingSlot {
-                        name: name.clone(),
-                        shape,
-                        kind: SlotKind::Forcing,
-                    },
-                );
-            }
+            unslotted.extend(m.ic_reads.iter().cloned());
+        }
+        unslotted.retain(|n| forcing.contains_key(n) && !slots.contains_key(n));
+        for name in &unslotted {
+            let planned = &forcing[name];
+            let shape: Option<Vec<usize>> = planned
+                .shape
+                .iter()
+                .map(|x| m.sizes.get(x).copied())
+                .collect();
+            let shape = shape.ok_or_else(|| {
+                cfg(format!(
+                    "{}: {name}'s shape {:?} names an index set the document does not declare",
+                    m.path, planned.shape
+                ))
+            })?;
+            slots.insert(
+                name.clone(),
+                earthsci_ast::ForcingSlot {
+                    name: name.clone(),
+                    shape,
+                    kind: SlotKind::Forcing,
+                },
+            );
         }
         let read: BTreeMap<String, PlanForcing> = forcing
             .iter()
@@ -8039,7 +8110,7 @@ fn load_plan_impl<T: Scalar>(
     // §7.8: the documents of values the other side of a lift takes, each a
     // document of observeds as a map document is.
     let mut crossings = Crossings::new();
-    for path in part.map_or(&[][..], |p| p.crossings) {
+    for path in crossing_paths {
         let f = PlannedFrozen::load(
             &files,
             tspan,

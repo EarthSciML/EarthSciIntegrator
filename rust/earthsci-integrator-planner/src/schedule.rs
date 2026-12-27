@@ -1975,10 +1975,16 @@ fn forcing_refresh_hit(root: &Node, cx: &CheckContext) -> Result<()> {
                 .find(is_discrete)
         })
         .or_else(|| map_forcing(cx.rc, cx.info).into_iter().find(is_discrete));
-    let Some(p) = discrete else {
-        return Ok(());
-    };
-    let hit = cx.rc.at("/step/hit");
+    match discrete {
+        Some(p) => require_refresh_hit(cx.rc, &p),
+        None => Ok(()),
+    }
+}
+
+/// §7.3: `step.hit` names `forcing_refresh`, as the time-varying data-fed
+/// parameter `p` requires.
+fn require_refresh_hit(rc: &RunConfig, p: &str) -> Result<()> {
+    let hit = rc.at("/step/hit");
     if hit
         .and_then(Value::as_array)
         .is_some_and(|a| a.iter().any(|h| h == "forcing_refresh"))
@@ -1992,6 +1998,20 @@ fn forcing_refresh_hit(root: &Node, cx: &CheckContext) -> Result<()> {
             "an operator or step limit reads the time-varying data-fed parameter {p}, so step.hit must name forcing_refresh"
         ),
     ))
+}
+
+/// The same rule for data that only a value handed to the cells of a recorded
+/// lift reads (§7.8), of which `names` are the parameters.
+pub(crate) fn handed_refresh_hit(
+    rc: &RunConfig,
+    info: &ModelInfo,
+    names: &BTreeSet<String>,
+) -> Result<()> {
+    let discrete = |p: &&String| info.data_fed[*p].cadence == "discrete";
+    match names.iter().find(discrete) {
+        Some(p) => require_refresh_hit(rc, p),
+        None => Ok(()),
+    }
 }
 
 /// Rule 13: a leaf with `dt` omitted uses a method with an error estimate.
