@@ -519,6 +519,13 @@ impl<T: Scalar> LiftedSpec<T> {
         Ok(())
     }
 
+    #[cfg(all(feature = "esio", not(target_arch = "wasm32")))]
+    pub(crate) fn clear_starts(&mut self) {
+        for cell in &mut self.cells {
+            cell.set = None;
+        }
+    }
+
     /// Starts the cell `c` (the first lift axis fastest) from the plan with
     /// `values` as its variables' defaults: states, scalar parameters, and
     /// the array parameters named at the load, each a number or nested arrays
@@ -596,6 +603,20 @@ impl<T: Scalar> LiftedSpec<T> {
         }
         let first = steps[0][0].as_object();
         let names: Vec<String> = first.into_iter().flat_map(|v| v.keys().cloned()).collect();
+        if names.is_empty() {
+            // No fill calls will be made for zero-width inputs.
+            for k in 0..given {
+                let valid = steps[k].as_array().is_some_and(|row| {
+                    row.len() == self.cells()
+                        && row.iter().all(|v| v.as_object().is_some_and(Map::is_empty))
+                });
+                if !valid {
+                    return Err(Error::Config(format!(
+                        "step {k}: expected an empty object for each cell"
+                    )));
+                }
+            }
+        }
         let inputs = self.step_inputs(&names)?;
         let (cells, places) = (self.cells(), inputs.clone());
         let fill = move |at: &StepCells, rows: &mut [f64]| {
@@ -807,6 +828,17 @@ impl<T: Scalar> LiftedSpec<T> {
         S: FnMut(f64, usize, &[T]) -> Result<(), String>,
     {
         let spec = &self.spec;
+        // Resolve once against the running plan, since StepInputs can be
+        // reused across runs. Only supplied slots can change here.
+        let fixed: Vec<_> = if inputs.width == 0 {
+            vec![]
+        } else {
+            crate::schedule::fixed_parameters(&spec.problem)
+                .flat_map(|(_, slots)| slots)
+                .filter(|(i, _, _)| inputs.places.iter().any(|r| r.contains(i)))
+                .map(|(i, built, _)| (*i, built.to_bits()))
+                .collect()
+        };
         let mut rows = vec![0.0; inputs.width * self.chunk.min(start.len())];
         for (c, (u, _)) in start.iter().enumerate() {
             spec.check_initial_state(u)
@@ -866,8 +898,11 @@ impl<T: Scalar> LiftedSpec<T> {
                     let rows = rows.chunks_exact(inputs.width);
                     for (c, (cell, row)) in (first..).zip(chunk.iter_mut().zip(rows)) {
                         inputs.set(row, &mut cell.p);
-                        check_fixed_parameters(&spec.problem, &cell.p)
-                            .map_err(|e| self.at_cell(c, e))?;
+                        if fixed.iter().any(|&(i, bits)| cell.p[i].to_bits() != bits) {
+                            // Use the full check for its document-specific diagnostic.
+                            check_fixed_parameters(&spec.problem, &cell.p)
+                                .map_err(|e| self.at_cell(c, e))?;
+                        }
                     }
                 }
                 // Each cell's own guesses, as in a run of it alone.

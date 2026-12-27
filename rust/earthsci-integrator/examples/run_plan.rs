@@ -393,6 +393,15 @@ fn run_lifted(
     Ok(run)
 }
 
+#[cfg(feature = "esio")]
+fn first_record(part: &serde_json::Value) -> Result<usize, String> {
+    part.get("first").map_or(Ok(0), |v| {
+        v.as_u64()
+            .and_then(|i| usize::try_from(i).ok())
+            .ok_or_else(|| format!("files: invalid first record {v}"))
+    })
+}
+
 /// A run of the lifted plan with its cells' values from files, as the request's
 /// `files` says.
 #[cfg(feature = "esio")]
@@ -407,7 +416,6 @@ fn from_files(
     };
     let axes = names(&files["axes"])?;
     let record = files["record"].as_str().ok_or("files: no record")?;
-    let first = |v: &serde_json::Value| v["first"].as_u64().unwrap_or(0) as usize;
     let open = |spec: &LiftedSpec<f64>, v: &serde_json::Value| {
         let path = v["path"].as_str().ok_or("files: no path")?;
         CellFile::open(std::path::Path::new(path), record, &axes, spec).map_err(|e| e.to_string())
@@ -417,7 +425,7 @@ fn from_files(
         parts.push(Start {
             file: open(spec, part)?,
             names: names(&part["names"])?,
-            record: first(part),
+            record: first_record(part)?,
         });
     }
     start(spec, &parts).map_err(|e| e.to_string())?;
@@ -428,7 +436,7 @@ fn from_files(
     }
     let file = open(spec, part)?;
     let mut steps = file
-        .steps(spec, &names(&part["names"])?, first(part))
+        .steps(spec, &names(&part["names"])?, first_record(part)?)
         .map_err(|e| e.to_string())?;
     let inputs = steps.inputs().clone();
     let mut reading = std::time::Duration::ZERO;
@@ -567,6 +575,16 @@ mod tests {
     use earthsci_integrator_planner::{astdiff::AstDiffBands, plan, Options};
     use serde_json::{json, Value};
     use std::path::Path;
+
+    #[cfg(feature = "esio")]
+    #[test]
+    fn file_request_record_defaults_only_when_omitted() {
+        assert_eq!(first_record(&json!({})).unwrap(), 0);
+        assert_eq!(first_record(&json!({"first": 2})).unwrap(), 2);
+        for first in [json!(-1), json!("2"), Value::Null, json!(1.5)] {
+            assert!(first_record(&json!({"first": first})).is_err());
+        }
+    }
 
     /// `--passes` passes EarthSciAST's refusal of a name it does not know
     /// on, naming the option, and takes this binding's names.

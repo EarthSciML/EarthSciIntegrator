@@ -309,6 +309,17 @@ fn forcing(k: usize, c: usize) -> [f64; 4] {
     [a(0), a(1), a(2), 0.05 * (1 + (k + c) % 5) as f64]
 }
 
+#[test]
+fn empty_first_cell_does_not_hide_later_forcing() {
+    let plan = load_lifted_plan_files::<f64>(&lifted_files("empty_steps"), &DataOptions::default())
+        .unwrap();
+    let spec = LiftedSpec::new(plan, None).unwrap();
+    let mut steps = json!(vec![vec![json!({}); spec.cells()]; spec.steps()]);
+    assert!(spec.step_values(&steps).is_ok());
+    steps[1][1] = json!({"Column.flux": 1});
+    assert!(spec.forward_steps(&steps).is_err());
+}
+
 /// Inputs given before every macro step reach the cells they are for, whatever
 /// the chunk: a cell has the bits of the column alone, stepped by hand with the
 /// same parameters.
@@ -586,6 +597,18 @@ fn a_file_supplies_the_cells() {
             );
         }
     }
+
+    // A steps-only request after a non-streaming run starts from the plan.
+    cell_file::start(&mut spec, &[]).unwrap();
+    let forced = |s: &LiftedSpec<f64>| {
+        let mut steps = file.clone().steps(s, &fed, first).unwrap();
+        s.forward_with(&inputs, |at, rows| steps.fill(at, rows))
+            .unwrap()
+            .outputs
+    };
+    assert_eq!(forced(&spec), forced(&load()));
+    assert_ne!(forced(&spec), want);
+    assert!(file.clone().steps(&spec, &fed, usize::MAX).is_err());
 
     // A run that hands its outputs over as they are made, cell by cell.
     let mut last = load();

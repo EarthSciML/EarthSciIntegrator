@@ -159,6 +159,27 @@ fn a_run_is_refused_another_value_of_a_baked_parameter() {
             ],
         }},
     });
+    // Step forcing can update rate but must preserve the baked join key.
+    let host = json!({
+        "esm": "2.6.0", "metadata": {"name":"Host"},
+        "index_sets": {"x":{"kind":"interval","size":2}},
+        "models": {"M":{"ref":"./cell.esm","model":"M","lift_over":["x"]}}
+    });
+    let dir = planned("lifted_baked", &host, |rc| {
+        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("run_values_lifted_baked");
+        std::fs::write(dir.join("cell.esm"), model.to_string()).unwrap();
+        rc["esm_integrator"] = json!("0.2.0");
+        rc["lifts"] = json!("recorded");
+    });
+    use earthsci_integrator::lifted::{load_lifted_plan, LiftedSpec};
+    let lifted = load_lifted_plan::<f64>(&dir, &Default::default()).unwrap();
+    let lifted = LiftedSpec::new(lifted, None).unwrap();
+    let mut steps = json!(vec![vec![json!({"M.rate":2,"M.offset":0}); 2]; 2]);
+    lifted.forward_steps(&steps).unwrap();
+    steps[1][1]["M.offset"] = json!(1);
+    let err = lifted.forward_steps(&steps).err().unwrap().to_string();
+    assert!(err.contains("M.offset"), "{err}");
+
     let lp = load_plan::<f64>(&planned("baked", &model, |_| {})).unwrap();
     let names: Vec<String> = lp.problem.param_names.clone();
     let at = |n: &str| {
