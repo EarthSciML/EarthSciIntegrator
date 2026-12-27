@@ -5,12 +5,15 @@ is built, and every part of the runtime takes them from here.
 """
 
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import cached_property
+from typing import cast
 
 import jax
+import jax.numpy as jnp
 import numpy as np
 
+from ..operators.interface import MapOperator, ReadingMap
 from ..problem import Problem, RunOptions, RunSpec
 from ..schedule import (
     EveryNode,
@@ -60,10 +63,42 @@ class BuildContext:
     integrand: Integrand | None
     """The functional that the run accumulates over time."""
 
+    for_adjoint: bool = False
+    """Whether this is a replay that keeps what the adjoint of its steps reads."""
+    map_numbers: Mapping[str, int] = field(default_factory=dict)
+    """`map` nodes, in a replay for an adjoint only. Their cursors, which count invocations,
+    follow those of the tables."""
+
+    @property
+    def map_cursors(self) -> int:
+        """The position in `Carry.cursors` of the first map."""
+        return len(self.table_numbers) + len(self.subcycle_numbers)
+
     def positions(self, node: StepOptions) -> np.ndarray:
         """Return the canonical positions of a leaf's states, ascending."""
         writes = [self.problem.operators[name].writes for name in node.operators]
         return np.unique(np.concatenate(writes))
+
+    @property
+    def buffer_shapes(self) -> tuple[jax.ShapeDtypeStruct, ...]:
+        """The shape of each of `SegmentInputs.buffers`."""
+        kept = self.problem.kept
+        shapes = [data.shape for data in self.problem.forcing]
+        shapes += [] if kept is None else [(size,) for size in kept.sizes.values()]
+        return tuple(jax.ShapeDtypeStruct(shape, np.float64) for shape in shapes)
+
+    def ready_map(self, name: str) -> MapOperator:
+        """Return a map operator that can be traced to learn the shape or size of a call.
+
+        The observeds that a `sequence` hands on to it are zero.
+        """
+        zeros = {
+            own: jnp.zeros(handed.sizes[observed])
+            for handed in self.problem.handed
+            for own, observed in handed.readers.get(name, {}).items()
+        }
+        operator = self.problem.maps[name]
+        return cast(ReadingMap, operator).given(zeros) if zeros else operator
 
     @cached_property
     def decisions(self) -> Mapping[str, int]:
@@ -74,9 +109,10 @@ class BuildContext:
         if not self.options.history:
             return {}
         problem, t = self.problem, jax.ShapeDtypeStruct((), np.float64)
+        forcing = self.buffer_shapes
         sizes = {
             node.id: jax.eval_shape(
-                problem.maps[node.operator].apply, problem.u0, problem.p, t, t, ()
+                self.ready_map(node.operator).apply, problem.u0, problem.p, t, t, forcing
             ).mask.size
             for node in walk(self.config.schedule)
             if isinstance(node, MapNode)
@@ -95,8 +131,14 @@ class BuildContext:
         return (max(sizes, default=0) + 7) // 8 if self.options.history else 0
 
 
-def build_context(spec: RunSpec, *, replayed: bool = False) -> BuildContext:
-    """Return the context of a run, or of a replay, in which the host has every leaf's steps."""
+def build_context(
+    spec: RunSpec, *, replayed: bool = False, for_adjoint: bool = False
+) -> BuildContext:
+    """Return the context of a run, or of a replay, in which the host has every leaf's steps.
+
+    `for_adjoint` asks for a replay that keeps what an adjoint reads.
+    """
+    replayed = replayed or for_adjoint
     root = spec.config.schedule
     nodes = tuple(walk(root))
     leaves = [node for node in nodes if isinstance(node, StepOptions)]
@@ -124,6 +166,8 @@ def build_context(spec: RunSpec, *, replayed: bool = False) -> BuildContext:
             if entry.period is not None
         ),
         integrand=Integrand.of(spec.config, spec.problem),
+        for_adjoint=for_adjoint,
+        map_numbers=_number(node.id for node in nodes if for_adjoint and isinstance(node, MapNode)),
     )
 
 

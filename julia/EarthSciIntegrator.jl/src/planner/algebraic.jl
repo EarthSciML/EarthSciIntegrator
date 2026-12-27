@@ -1698,6 +1698,10 @@ function initial_condition!(b, ctx, derived, wrt_params, wrt_forcing)
     forcing = String[f for f in wrt_forcing if f in ic_all]
     isempty(params) && isempty(forcing) && return nothing
     wanted = vcat(params, forcing)
+    isempty(m.flat.initialization_equations) || refuse(
+        "unsupported_ic_adjoint", "/adjoint/wrt",
+        "$(wanted[1]) is read where the model's states start, and the model has an initialization system (esm-spec §11.4.3): the gradient through the initial condition is not implemented for it (spec/adjoint.md §6.2)"
+    )
     per = Dict{String, Set{String}}(String(x) => reads_from(m.flat, ASTExpr[e]) for (x, e) in m.flat.field_ics)
     for x in sort!(collect(keys(per))), y in sort!(collect(per[x]))
         (y == x || !haskey(per, y)) && continue

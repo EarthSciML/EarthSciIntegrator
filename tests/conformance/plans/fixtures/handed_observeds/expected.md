@@ -20,3 +20,13 @@ and `derived/root.1.handed.esm`, kind `handed` with no operator: a map document 
 ## unhanded
 
 The same run config with `"passes": {"handed_observeds": false}`: no `handed`, no handed document, and every document as without the pass.
+
+## switching
+
+The model `switching.esm` is `model.esm` with `D(y) = ifelse(y > 0.5, −R.q·y, 0)` and `D(z) = ifelse(z < 0.25, R.p − R.r·z, 0)`. `dy` keeps its ForwardEuler leaf with `dt` "step"; `dz` is an adaptive `Tsit5` leaf. A leaf with a `dt` locates no switching surface, so `dy.rhs.esm` is a reader although its operator has no held inputs and its document has an `ifelse`. The adaptive leaf locates `dz`'s surface from `dz.rhs.esm` as written, so that document is not a reader and keeps its definitions of `p`, `q` and `r` (spec/plan.md §6.14, "Switching surfaces"). The map still reads `q` through `q2`:
+
+```
+"handed": [{"node": "root", "from": 1, "to": 3, "document": "derived/root.1.handed.esm",
+            "observeds": ["R.q"],
+            "readers": {"derived/dy.rhs.esm": {"R.q": "R.q"}, "derived/hold.map.esm": {"R.q": "R.q"}}}]
+```

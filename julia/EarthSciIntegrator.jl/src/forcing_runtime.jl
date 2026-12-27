@@ -70,7 +70,7 @@ end
 discrete_epochs(F::ForcingRuntime) = F.epochs[2:end]
 
 """The epoch a call at model time `t` takes (§8.4.1): the last `k` with `B_k ≤ t`, the first for `t` before it."""
-epoch_of(F::ForcingRuntime, t::Real) = max(1, searchsortedlast(F.epochs, Float64(t)))
+epoch_of(F::ForcingRuntime, t::Real) = max(1, searchsortedlast(F.epochs, _f64(t)))
 
 const _EPOCHS_KEPT = 4
 
@@ -179,7 +179,7 @@ function epoch_forcing_set(F, prog, key)
 end
 
 """Whether `t` starts a forcing epoch other than the first (§8.4.1, D88)."""
-is_epoch_start(F::ForcingRuntime, t::Real) = length(F.epochs) > 1 && insorted(Float64(t), @view F.epochs[2:end])
+is_epoch_start(F::ForcingRuntime, t::Real) = length(F.epochs) > 1 && insorted(_f64(t), @view F.epochs[2:end])
 
 """
     ShiftedProvider(inner, shift)

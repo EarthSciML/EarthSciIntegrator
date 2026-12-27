@@ -358,7 +358,40 @@ function plan_model(inp::PlanInputs)
         Any[], sort!(collect(solved)), Set{String}(), undeclared_axes(flat)
     )
     append!(m.residuals, build_residuals(m))
+    check_initialization(m)
     return m
+end
+
+"""
+    check_initialization(m)
+
+§4 step 6: an initialization system (esm-spec §11.4.3) is planned only where
+the initial-state document (§6.16), which holds no tendency and no algebraic
+equation of the model, gives the starting values the specification means.
+"""
+function check_initialization(m::PlanModel)
+    eqs = m.flat.initialization_equations
+    isempty(eqs) && return nothing
+    if !isempty(m.residuals)
+        names = sort!(unique!(String.(copy(first(m.residuals).refs))))
+        refuse(
+            "unsupported_initialization", "/model",
+            "the model has an initialization system (esm-spec §11.4.3) and an algebraic equation (over $(join(names, ", "))), which would be one of its equations; no derived document holds both"
+        )
+    end
+    any(eq -> _reads_tendency(_ser(eq.lhs)) || _reads_tendency(_ser(eq.rhs)), eqs) && refuse(
+        "unsupported_initialization", "/model",
+        "an initialization equation reads a starting tendency ic(D(x)) (esm-spec §11.4.3), which no derived document holds whole"
+    )
+    return nothing
+end
+
+"""Whether a serialized expression reads a starting tendency `ic(D(x))`: an `ic` of anything but a name."""
+function _reads_tendency(x)
+    x isa AbstractVector && return any(_reads_tendency, x)
+    x isa AbstractDict || return false
+    get(x, "op", nothing) == "ic" && !(first(x["args"]) isa AbstractString) && return true
+    return any(_reads_tendency, values(x))
 end
 
 """

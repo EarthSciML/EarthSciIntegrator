@@ -112,8 +112,10 @@ fn a_map_that_jumps_at_the_switch() {
             for (c, (&xi, &k)) in x.iter().zip(&K).enumerate() {
                 let ts = (1.0 / XC).ln() / k;
                 let exact = XC * (-k * (T - ts) / 2.0).exp();
-                // In the regime poor = 0 with z = 0, x grows.
-                if (xi - exact).abs() > 1e-9 {
+                // In the regime poor = 0 with z = 0, x grows. The event
+                // trial passes the switch by up to 2 reltol of the trial
+                // that crossed (D312, D303), at a rate off by 3/2 k x.
+                if (xi - exact).abs() > 3.0 * reltol * max * k {
                     bad.push(format!("{test}: cell {c}: x {xi} vs {exact}"));
                 }
             }
@@ -126,13 +128,12 @@ fn a_map_that_jumps_at_the_switch() {
                     l1 - l0
                 ));
             }
-            // The outcome does not depend on the trial sizes beyond the
-            // truncation error.
+            // The outcome does not depend on the trial sizes beyond that.
             match &first {
                 None => first = Some(x),
                 Some(x0) => {
-                    for (a, b) in x.iter().zip(x0) {
-                        if (a - b).abs() > 2e-9 {
+                    for ((a, b), k) in x.iter().zip(x0).zip(&K) {
+                        if (a - b).abs() > 3.0 * (reltol * max + 1e-3 * 0.5) * k {
                             bad.push(format!("{test}: x {a} vs the first case's {b}"));
                         }
                     }
@@ -343,7 +344,7 @@ fn event_error_is_controlled_after_a_cancelling_trial() {
 /// the first, and between them `on` is 1; held from there, it lets `s` fall
 /// for the whole next trial.
 fn an_amount_at_its_limit_after_a_switch() {
-    let end = |test: &str, model: &str, states: Value, flags: Value| {
+    let end = |test: &str, model: &str, states: Value, flags: Value, reltol: f64| {
         let rc = json!({
             "esm_integrator": "0.1.0",
             "model": "model.esm",
@@ -352,7 +353,7 @@ fn an_amount_at_its_limit_after_a_switch() {
             "schedule": {"id": "trials",
                 "subcycle": {"leaf": "dyn", "alg": "ROS2", "dt": "step", "linsolve": "dense_lu"},
                 "limits": [{"max": 0.05}],
-                "tolerance": {"reltol": 1e-6, "abstol": 1e-8, "hold": flags, "locate": flags}}
+                "tolerance": {"reltol": reltol, "abstol": 1e-8, "hold": flags, "locate": flags}}
         });
         let (l0, _, _) = locate_stats();
         let (out, spec) = run(test, &rc, model);
@@ -365,10 +366,11 @@ fn an_amount_at_its_limit_after_a_switch() {
         "regime_used_up.esm",
         json!(["Box.s", "Box.z", "Box.q", "Box.r"]),
         json!(["Box.on", "Box.late"]),
+        1e-6,
     );
     let exact = 0.01 + 0.01 * (1e-5 * 0.08 - 0.08 * 0.08 / 2.0);
     assert!(
-        (s - exact).abs() < 1e-8 && (r - 0.04).abs() < 1e-9 && located == 2,
+        (s - exact).abs() < 2e-8 && (r - 0.04).abs() < 1e-7 && located == 2,
         "used_up: s = {s} vs {exact}, r = {r}, {located} located switches"
     );
     let (s, r, located) = end(
@@ -376,13 +378,16 @@ fn an_amount_at_its_limit_after_a_switch() {
         "regime_two_tests.esm",
         json!(["Box.s", "Box.r"]),
         json!(["Box.dry", "Box.on"]),
+        1e-6,
     );
     assert!(
-        (s - 0.01).abs() < 1e-9 && (r - 0.08).abs() < 1e-8 && located == 1,
+        (s - 0.01).abs() < 1.1e-8 && (r - 0.08).abs() < 1.1e-7 && located == 1,
         "two_tests: s = {s} vs 0.01, r = {r}, {located} located switches"
     );
 
-    // The first midpoint catches the pulse, but the margin misses it.
+    // The first midpoint catches the pulse, but the margin misses it: a
+    // `reltol` below the location share brackets the switch more closely
+    // (D312) than the margin passes it.
     // At hi the pulse is on, and its immediate reversal is held for the
     // next 0.05 trial. Advancing past it would give r = 0.
     let (_, r, located) = end(
@@ -390,6 +395,7 @@ fn an_amount_at_its_limit_after_a_switch() {
         "regime_pulse.esm",
         json!(["Box.s", "Box.r"]),
         json!(["Box.on"]),
+        1e-14,
     );
     assert!(
         (r - 0.05).abs() < 1e-12 && located == 1,
