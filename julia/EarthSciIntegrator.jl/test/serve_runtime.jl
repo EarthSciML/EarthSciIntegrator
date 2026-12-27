@@ -258,6 +258,11 @@ end
             @test at(2.0) == s.u0 && at(3.0) === nothing
             @test ESI.initial_with_defaults(s, Dict{String, Any}("M.k" => 3.0), Dict())[s.dofs["M.y"]] == [6.0]
             @test builds() == before + 1
+            # A program that fails gives no run, though a build succeeds.
+            s.ic_program = ESI.InitialProgram(I.prog, nothing, I.aux, I.names, I.p, I.fixed, I.from, I.at)
+            @test_throws r"program of the `ic` equations failed \(.*MethodError.*gave a state; the run does not take it"s ESI.serve_run!(
+                s, Dict{String, Any}("M.k" => 3.0)
+            )
             s.ic_program = I
         end
         @testset "initial rebuild uses the loaded document" begin

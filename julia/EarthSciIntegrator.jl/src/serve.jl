@@ -181,8 +181,8 @@ Each `ic` equation of the initial document as the derivative of its state,
 with the definitions it reads and nothing else, built once for the plan. A
 program computes with a parameter what a build computes with it folded in, bit
 for bit, so its right-hand side is the initial state a build with the run's
-values would give. `nothing` when EarthSciAST cannot build it, or when a
-separate initialization system also sets the initial state.
+values would give. `nothing` when a separate initialization system also sets
+the initial state.
 """
 function initial_program(s::PlanServer)
     flat = s.initial_input isa EarthSciAST.PreparedRun ? s.initial_input.flat : s.initial_input
@@ -201,16 +201,11 @@ function initial_program(s::PlanServer)
             state_variables = filter(kv -> first(kv) in targets || first(kv) in defined, flat.state_variables)
         )
     )
-    prob = try
-        build_problem(
-            s.pp.builds, system, s.run.tspan; fill = 0.0, compiler = :native, program_build = true,
-            projection_prepared = true, runtime_array_parameters = runtime_arrays_for(s.pp.array_slots, system, nothing),
-            note = false
-        )
-    catch e
-        e isa EarthSciAST.EarthSciASTError || rethrow()
-        return nothing
-    end
+    prob = build_problem(
+        s.pp.builds, system, s.run.tspan; fill = 0.0, compiler = :native, program_build = true,
+        projection_prepared = true, runtime_array_parameters = runtime_arrays_for(s.pp.array_slots, system, nothing),
+        note = false
+    )
     from, at = Int[], Int[]
     for n in sort!(collect(targets))
         elements = s.pp.layout.names[s.dofs[n]]
@@ -237,7 +232,7 @@ end
 
 The plan's initial state `u0` with its `ic` equations evaluated at the run's
 `defaults` and start `t`; `nothing` when a value the equations read is one the
-program does not take at a call, or when they cannot be evaluated at it.
+program does not take at a call.
 """
 function evaluate_initial(I::InitialProgram, defaults, ic_names, u0, t)
     p = copy(I.p)
@@ -259,13 +254,7 @@ function evaluate_initial(I::InitialProgram, defaults, ic_names, u0, t)
         end
     end
     du = zeros(length(I.from))
-    try
-        EarthSciAST.rhs!(du, I.prog, I.ws, zeros(length(du)), I.aux, p, t, EarthSciAST.forcing_set(I.prog, bufs))
-    catch e
-        e isa InterruptException && rethrow()
-        # A build with these values fails too, and names the equation.
-        return nothing
-    end
+    EarthSciAST.rhs!(du, I.prog, I.ws, zeros(length(du)), I.aux, p, t, EarthSciAST.forcing_set(I.prog, bufs))
     u = copy(u0)
     u[I.at] = du[I.from]
     return u
@@ -296,7 +285,9 @@ document writes it), before the request's states in `given` are applied
 loaded state. Otherwise, evaluate the IC equations at the run's parameters
 with the program built for them once ([`initial_program`](@ref)). When it does
 not take a value the equations read, such as a parameter that sizes an index
-set, rebuild from the cached document with parameter overrides. IC equations
+set, rebuild from the cached document with parameter overrides. A program that
+fails ends the run: with the error of a rebuild, which names the equation, or
+with one that names both outcomes if the rebuild succeeds. IC equations
 can read parameters but cannot read states. When an IC equation reads data,
 rebuild from the edited document with providers.
 The IC dependencies are found when the plan is loaded.
@@ -313,15 +304,22 @@ function initial_with_defaults(s::PlanServer, defaults::AbstractDict, given)
         validate_serve_initial!(s, u, given)
         return u
     end
-    s.ic_program === missing && (s.ic_program = initial_program(s))
-    if s.ic_program !== nothing
-        u = evaluate_initial(s.ic_program, defaults, s.ic_names, s.u0, s.run.tspan[1])
-        if u !== nothing
-            validate_serve_initial!(s, u, given)
-            return u
-        end
+    u = try
+        s.ic_program === missing && (s.ic_program = initial_program(s))
+        s.ic_program === nothing ? nothing : evaluate_initial(s.ic_program, defaults, s.ic_names, s.u0, s.run.tspan[1])
+    catch e
+        e isa InterruptException && rethrow()
+        rebuild_initial(s, defaults, given)
+        throw(
+            ConfigError(
+                "initial state: the program of the `ic` equations failed (" * sprint(showerror, e) *
+                    "), but a build of $(basename(s.initial_path)) with the run's values gave a state; the run does not take it"
+            )
+        )
     end
-    return rebuild_initial(s, defaults, given)
+    u === nothing && return rebuild_initial(s, defaults, given)
+    validate_serve_initial!(s, u, given)
+    return u
 end
 
 # The initial state of a build of the cached document with `defaults` as overrides.
