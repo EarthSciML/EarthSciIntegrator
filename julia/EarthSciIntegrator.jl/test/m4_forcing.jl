@@ -110,6 +110,11 @@ function check_product_allocations(run)
         ox = zeros(length(x))
         op.vjp === nothing || note(() -> ESI.vjp_p!(op, op̄, u, p, t, v), "$name.vjp_p")
         for kind in keys(op.hvp)
+            if kind == "vjp_u" # of first order: one cotangent
+                note(() -> ESI.state_product!(op, ou, u, p, t, v), "$name.$kind")
+                note(() -> ESI.state_product!(o, ox, x, p, t, w), "$name leaf $kind")
+                continue
+            end
             pairs = startswith(kind, "ft") ? [(v, 1.0)] : [(v, v)]
             note(() -> ESI._hvp!(op, kind, endswith(kind, "_u") ? ou : op̄, u, p, t, pairs), "$name.$kind")
             call = getfield(ESI, Symbol(kind, "!"))
@@ -125,7 +130,7 @@ function check_product_allocations(run)
             note(() -> ESI.forcing_cotangent!(o, kind, x, p, t, leaf_input), "$name leaf $doc")
         end
         note(() -> ESI.rhs!(o, ox, x, p, t), "$name leaf rhs")
-        note(() -> ESI.vjp_u!(o, ox, x, p, t, w), "$name leaf vjp_u")
+        note(() -> ESI.vjp_u!(o, ox, x, p, t, w), "$name leaf vjp_u by the Jacobian")
         op.vjp === nothing || note(() -> ESI.vjp_p!(o, op̄, x, p, t, w), "$name leaf vjp_p")
     end
     F.adjoint = nothing
