@@ -129,8 +129,8 @@ class Carry(NamedTuple):
     """f64[`every` nodes]: the end of the last firing, or the start of the run."""
     warm: tuple[jax.Array, ...]
     """f64: the model's initial value of the unknowns of each `solve` node, indexed by
-    `solve_numbers`, and then of each of `BuildContext.initializations`. A node with `warm_start: "initial"` starts from them, and so does a
-    recovery that reverts to them."""
+    `solve_numbers`, and then of each of `BuildContext.initializations`. A node with
+    `warm_start: "initial"` starts from them, and so does a recovery that reverts to them."""
     integrals: jax.Array
     """f64[0 or 1]: the integral of `BuildContext.integrand` from the start of the run."""
     cursors: jax.Array

@@ -6,6 +6,7 @@ import jax
 import numpy as np
 import pytest
 
+from algebraic_problem import algebraic_problem, coupled
 from earthsci_integrator import ConfigError, Spans, gradient, replay, run
 from earthsci_integrator.conformance import runner
 from earthsci_integrator.conformance.cases import Suite, load_cases
@@ -13,6 +14,7 @@ from earthsci_integrator.conformance.checks import check_case, rounding_of
 from earthsci_integrator.program.segment import compiler_options
 from exact_operators import cell_problem
 from hand_built import leaf
+from plain_adjoint import differentiating
 from plain_run import spec_of
 from recorded_runs import RUNS, assert_same_checkpoints, recorded_spec
 from run_files import needs_writer, resumed_from_each_file
@@ -20,7 +22,14 @@ from test_adjoint_explicit import one_leaf
 from test_restart import ROOT, SCHEDULES
 
 ROUNDINGS = ("fast", "reproducible")
-NAMES = ("a solve", "explicit, chosen", "split_explicit, linearized", "alone, clips")
+NAMES = (
+    "a solve",
+    "unknowns, chosen",
+    "gmres",
+    "explicit, chosen",
+    "split_explicit, linearized",
+    "alone, clips",
+)
 
 
 def test_a_rounding_that_does_not_exist_is_refused():
@@ -28,8 +37,14 @@ def test_a_rounding_that_does_not_exist_is_refused():
         recorded_spec("explicit, fixed", rounding="exact")
 
 
+def _unknowns():
+    problem = algebraic_problem(2, products=True)
+    return differentiating(spec_of(problem, coupled("TRBDF2"), (0.0, 1.0), 0.25), "y", "final")
+
+
 @pytest.mark.parametrize("rounding", ROUNDINGS)
-def test_every_program_of_a_run_is_compiled_with_it(monkeypatch, rounding):
+@pytest.mark.parametrize("made", [lambda: one_leaf("BS3", "final"), _unknowns], ids=["a leaf", "unknowns"])
+def test_every_program_of_a_run_is_compiled_with_it(monkeypatch, made, rounding):
     asked = []
     original = jax.stages.Lowered.compile
 
@@ -38,7 +53,7 @@ def test_every_program_of_a_run_is_compiled_with_it(monkeypatch, rounding):
         return original(self, compiler_options)
 
     monkeypatch.setattr(jax.stages.Lowered, "compile", compiled)
-    spec = one_leaf("BS3", "final")
+    spec = made()
     spec = replace(spec, options=replace(spec.options, history=True, rounding=rounding))
     result = run(spec)
     replay(spec, result.tape)
