@@ -97,53 +97,37 @@
         },
         {
           "lhs": {
-            "op": "faq",
-            "args": [],
-            "output_idx": [
-              "i"
-            ],
-            "ranges": {
-              "i": [
-                1,
-                1
-              ]
-            },
-            "expr": {
-              "op": "index",
-              "args": [
-                "start",
-                "i"
-              ]
-            }
+            "op": "index",
+            "args": [
+              "start",
+              1
+            ]
           },
           "rhs": {
             "op": "index",
             "args": [
               "s",
-              "i"
+              1
             ]
           }
         },
         {
           "lhs": {
-            "op": "faq",
-            "args": [],
-            "output_idx": [
-              "i"
-            ],
-            "ranges": {
-              "i": [
-                2,
-                3
-              ]
-            },
-            "expr": {
-              "op": "index",
-              "args": [
-                "start",
-                "i"
-              ]
-            }
+            "op": "index",
+            "args": [
+              "start",
+              2
+            ]
+          },
+          "rhs": 2.0
+        },
+        {
+          "lhs": {
+            "op": "index",
+            "args": [
+              "start",
+              3
+            ]
           },
           "rhs": 2.0
         }
