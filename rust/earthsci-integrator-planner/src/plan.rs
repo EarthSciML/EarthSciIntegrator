@@ -2791,11 +2791,25 @@ impl Planned {
             .get("control")
             .and_then(|c| c.get("dt_scope"))
             .and_then(Value::as_str);
-        let whole = |o: &String| self.held.contains_key(o) || following.contains(o);
-        let holds = matches!(&n.kind, Kind::Leaf { ops, .. } if
-            ops.iter().any(whole) || schedule::frozen_ops(n).iter().any(|(o, _)| whole(o))
-        );
-        if holds && scope.is_none_or(|s| s == "auto") {
+        let of_leaf = |of: &dyn Fn(&String) -> bool| {
+            matches!(&n.kind, Kind::Leaf { ops, .. } if
+                ops.iter().any(of) || schedule::frozen_ops(n).iter().any(|(o, _)| of(o))
+            )
+        };
+        let open = scope.is_none_or(|s| s == "auto");
+        if open && of_leaf(&|o| self.held.contains_key(o)) {
+            resolved.dt_scope = "global".into();
+        }
+        if open && resolved.dt_scope == "cell" && of_leaf(&|o| following.contains(o)) {
+            // Cells that take the same steps by an explicit method have the
+            // same values whether they step alone or not; others do not.
+            if !(n.dt_given() && strategy::is_explicit(Some(&resolved.alg))) {
+                return Err(refuse(
+                    codes::UNSUPPORTED_LIFT,
+                    crate::error::ptr(&n.key_ptr("control"), "dt_scope"),
+                    format!("each cell of leaf {} would take its own steps, and the leaf reads a lifted value that follows the state of the components that are not lifted, which is evaluated for the whole field at one state; dt_scope \"global\" gives the leaf one step size and one error norm for the field", n.id()),
+                ));
+            }
             resolved.dt_scope = "global".into();
         }
         Ok(resolved)

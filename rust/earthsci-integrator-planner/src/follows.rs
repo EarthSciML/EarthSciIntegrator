@@ -515,7 +515,8 @@ impl Planned {
     /// Where the schedule evaluates each of the `documents`, and when: once
     /// at each `visit` of the node or each `step` it takes, at each `stage`,
     /// at the `last_stage`, at each `substep`, or before each `piece` of the
-    /// cells or map across the lift.
+    /// cells or map across the lift. A document that no run evaluates there has
+    /// no entry: the Jacobian of an explicit leaf, and [`Self::sampled`].
     pub(crate) fn evaluations<'p>(&self, documents: impl Iterator<Item = &'p String>) -> Value {
         let mut out = Vec::new();
         for path in documents {
@@ -527,12 +528,23 @@ impl Planned {
                 let when = match (part, kind) {
                     _ if op == node.id() => "substep",
                     (Some(b), _) => match part_of(b, op, kind) {
+                        Some("sampled") => match self.sampled(op, kind) {
+                            Some(when) => when,
+                            None => {
+                                found = true;
+                                continue;
+                            }
+                        },
                         Some(when) => when,
                         None => continue,
                     },
                     _ if !own_names(node).contains(op) => continue,
                     (None, "map") => "visit",
                     (None, "limit") => "substep",
+                    (None, "jacobian") if !node.value.contains_key("linsolve") => {
+                        found = true;
+                        continue;
+                    }
                     (None, "rhs") if !lists(&node.value, "frozen", op) => "stage",
                     _ => "step",
                 };
@@ -546,6 +558,24 @@ impl Planned {
             }
         }
         Value::Array(out)
+    }
+
+    /// When a node with averaged inputs evaluates the document `held` or
+    /// `held_once` (`kind`) of its scalar operator `op`. The document serves
+    /// the only group of samples the operator has; where it has both, each
+    /// has a document of its own and this one is not evaluated (§6.9).
+    fn sampled(&self, op: &str, kind: &str) -> Option<&'static str> {
+        let once = self.held_once.get(op);
+        let shared = |x: &String| once.is_some_and(|o| o.contains(x));
+        let any = |lists: &BTreeMap<String, Vec<String>>| {
+            let mut names = lists.get(op).into_iter().flatten();
+            names.any(|x| shared(x) == (kind == "held_once"))
+        };
+        match (any(&self.averaged), any(&self.step_start)) {
+            (true, true) => None,
+            (false, true) => Some("step"),
+            _ => Some("substep"),
+        }
     }
 }
 
@@ -563,7 +593,8 @@ fn lists(node: &Map<String, Value>, key: &str, op: &str) -> bool {
 }
 
 /// When a `split_explicit` node evaluates the document `kind` of `op`
-/// (spec/run-config.md §4.11).
+/// (spec/run-config.md §4.11): `sampled` where the operator's own groups of
+/// inputs decide it ([`Planned::sampled`]).
 fn part_of(body: &Value, op: &str, kind: &str) -> Option<&'static str> {
     let body = body.as_object()?;
     let of = |key: &str| lists(body, key, op);
@@ -585,10 +616,9 @@ fn part_of(body: &Value, op: &str, kind: &str) -> Option<&'static str> {
     }
     Some(match kind {
         "held" | "held_once" if fast => "stage",
-        // Beside averaged inputs those of the step's start have a kind of
-        // their own.
         "held" | "held_once" if !body.contains_key("average") => "step",
-        "held" | "held_once" | "lagged" | "averaged" | "averaged_once" => "substep",
+        "held" | "held_once" => "sampled",
+        "lagged" | "averaged" | "averaged_once" => "substep",
         "step_start" | "step_start_once" => "step",
         _ if of("frozen") || of("frozen_first") => "step",
         _ if fast => "substep",

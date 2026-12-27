@@ -1040,6 +1040,38 @@ fn physics_run_config(recorded: bool) -> Value {
     rc
 }
 
+/// `physics_run_config` with `fill` a scalar operator of the split node, which
+/// takes `K_start` at the start of the node's step.
+fn start_run_config(recorded: bool) -> Value {
+    let mut rc = physics_run_config(recorded);
+    rc["schedule"]["sequence"][3]["split_explicit"] = json!({
+        "slow": ["idle"], "fast": ["fu", "fp"], "alg": "WRF_RK3", "substeps": 4,
+        "fast_alg": {"forward_backward": {"vertical": "implicit", "epssm": 0.1}},
+        "scalar": ["fill"], "step_start": ["Wind.K_start"]
+    });
+    rc["schedule"]["sequence"].as_array_mut().unwrap().remove(2);
+    rc
+}
+
+/// `physics_host` in which `S` also reads `u_of`, an observed of the fast `u`.
+fn averaged_host(nx: usize, ny: usize) -> Value {
+    let mut doc = physics_host(nx, ny);
+    let wind = &mut doc["models"]["Wind"];
+    wind["variables"]["u_of"] = wind["variables"]["w_of"].clone();
+    let equations = wind["equations"].as_array_mut().unwrap();
+    let s = equations.iter_mut().find(|e| e["lhs"] == d("S")).unwrap();
+    s["rhs"] = op("+", json!([s["rhs"], op("*", json!([0.1, "u_of"]))]));
+    equations.push(json!({"lhs": "u_of", "rhs": op("*", json!([2.0, "u"]))}));
+    doc
+}
+
+/// `start_run_config` with `u_of` averaged over the substeps.
+fn average_run_config(recorded: bool) -> Value {
+    let mut rc = start_run_config(recorded);
+    rc["schedule"]["sequence"][2]["split_explicit"]["average"] = json!(["Wind.u_of"]);
+    rc
+}
+
 /// Lifted values that follow the wind's state have the values of the state
 /// that reads them, wherever the schedule reads them.
 #[test]
@@ -1055,18 +1087,19 @@ fn values_that_follow_the_host_have_the_bits_of_the_written_form() {
         );
     }
     // One of them taken at the start of the split node's step.
-    let held = |recorded: bool| {
-        let mut rc = physics_run_config(recorded);
-        let split = &mut rc["schedule"]["sequence"][3]["split_explicit"];
-        *split = json!({
-            "slow": ["idle"], "fast": ["fu", "fp"], "alg": "WRF_RK3", "substeps": 4,
-            "fast_alg": {"forward_backward": {"vertical": "implicit", "epssm": 0.1}},
-            "scalar": ["fill"], "step_start": ["Wind.K_start"]
-        });
-        rc["schedule"]["sequence"].as_array_mut().unwrap().remove(2);
-        rc
-    };
-    compare_of("physics-start", &column, &physics_host(4, 3), held);
+    compare_of(
+        "physics-start",
+        &column,
+        &physics_host(4, 3),
+        start_run_config,
+    );
+    // And beside it an input averaged over the substeps.
+    compare_of(
+        "physics-average",
+        &column,
+        &averaged_host(4, 3),
+        average_run_config,
+    );
     // An input that the steps alone read may follow the time or a state of the
     // cells: it is evaluated with each step.
     for reads in ["a_back", "t"] {
@@ -1137,6 +1170,37 @@ fn the_plan_gives_the_steps_of_the_values_that_follow_the_host() {
     }
 }
 
+/// The plan lists a document of held inputs at the time the run samples them,
+/// and none that the run does not evaluate.
+#[test]
+fn the_plan_lists_only_what_a_run_evaluates() {
+    let listed = |case: &str, doc: &Value, rc: &Value| -> Vec<(String, String)> {
+        let files = planned_of(case, &physics_column(), doc, rc).unwrap();
+        let plan: Value = serde_json::from_slice(&files["plan.json"]).unwrap();
+        let entries = plan["lifts"][0]["following"]["evaluations"].as_array();
+        let of = |e: &Value, k: &str| e[k].as_str().unwrap_or("").to_string();
+        let all = entries.unwrap().iter();
+        all.map(|e| (of(e, "document"), of(e, "evaluated")))
+            .filter(|(document, _)| document.contains("host.fill."))
+            .collect()
+    };
+    let entry = |kind: &str, when: &str| (format!("derived/host.fill.{kind}.esm"), when.into());
+    let rc = physics_run_config(true);
+    // An explicit method evaluates no Jacobian.
+    assert_eq!(
+        listed("listed", &physics_host(2, 1), &rc),
+        [entry("rhs", "stage")]
+    );
+    // The held inputs are all taken at the start of the step.
+    let start = [entry("held", "step"), entry("rhs", "stage")];
+    let rc = start_run_config(true);
+    assert_eq!(listed("listed-start", &physics_host(2, 1), &rc), start);
+    // Beside averaged ones they have a document of their own.
+    let average = [entry("rhs", "stage"), entry("step_start", "step")];
+    let rc = average_run_config(true);
+    assert_eq!(listed("listed-average", &averaged_host(2, 1), &rc), average);
+}
+
 /// What the steps do not serve is refused by name.
 #[test]
 fn a_read_of_a_following_value_that_no_step_serves_is_refused() {
@@ -1182,6 +1246,20 @@ fn a_read_of_a_following_value_that_no_step_serves_is_refused() {
         &grouped,
         &["again", "parts of the field"],
     );
+    // Cells that would choose their own steps; one step size for the field is
+    // the run config's to ask for.
+    let mut alone = rc.clone();
+    let leaf = &mut alone["schedule"]["sequence"][7]["subcycle"]["sequence"][0];
+    *leaf = json!({"leaf": "again", "alg": "Tsit5"});
+    refused(
+        "physics-alone",
+        &doc,
+        &alone,
+        &["dt_scope", "root.5", "its own steps"],
+    );
+    let leaf = &mut alone["schedule"]["sequence"][7]["subcycle"]["sequence"][0];
+    leaf["control"] = json!({"dt_scope": "global"});
+    planned_of("physics-one-step", &physics_column(), &doc, &alone).unwrap();
     // A value that reads itself.
     let mut itself = doc.clone();
     let wind = itself["models"]["Wind"]["equations"]

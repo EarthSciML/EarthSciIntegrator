@@ -371,15 +371,21 @@ impl Lift {
     /// take them when a piece begins, so such an input reads nothing that
     /// changes within it.
     pub(crate) fn hold(&mut self, held: BTreeSet<String>, follows: &Follows) -> Result<()> {
-        for name in &held {
-            let what = match follows.unsteady.get(name) {
-                None => continue,
-                Some(t) if t == "t" => "the time".to_string(),
-                Some(state) => format!("{state}, a state that the cells advance"),
-            };
+        // Every one, so that a model is put right in one pass.
+        let moving: Vec<String> = held
+            .iter()
+            .filter_map(|name| {
+                let what = match follows.unsteady.get(name)?.as_str() {
+                    "t" => "the time".to_string(),
+                    state => format!("{state}, a state that the cells advance"),
+                };
+                Some(format!("the value of {name} follows {what}"))
+            })
+            .collect();
+        if !moving.is_empty() {
             return Err(unsupported(
                 "/model",
-                format!("the value of {name} follows {what}; an input that the cells read is evaluated when a piece of the cells begins, and holds through it"),
+                format!("{}; an input that the cells read is evaluated when a piece of the cells begins, and holds through it", moving.join(", ")),
             ));
         }
         self.held = Some(held);
