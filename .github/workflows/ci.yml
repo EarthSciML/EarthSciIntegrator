@@ -335,7 +335,7 @@ jobs:
         # Any number of parts will do: the job's place in the matrix says which
         # of them it runs. python/tests/shards.py divides the test files, and
         # python/tests/test_shards.py checks that no file is left out.
-        part: [1, 2, 3, 4, 5, 6]
+        part: [1, 2, 3, 4, 5, 6, 7, 8]
     env: &python-env
       # Times, parameters and error norms are 64-bit; the package checks this.
       JAX_ENABLE_X64: "1"
