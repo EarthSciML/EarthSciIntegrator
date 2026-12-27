@@ -92,7 +92,7 @@ The counts of a `solve` node's solves, and of a leaf's consistent initialization
 
 ### 3.4 Grouped subcycles
 
-A failed invocation contributes the work it reached, including accepted substeps, started trials and lock-step rounds.
+A failed invocation contributes the work it reached, including accepted substeps, started trials and lock-step rounds. Groups after the one that failed may have started before it failed when the groups run on several threads or as lanes, and have not started when they run one after another. So the counts of these groups in a failed invocation depend on how the groups ran. Those of an invocation that succeeds do not.
 
 | Field | Meaning |
 |---|---|
