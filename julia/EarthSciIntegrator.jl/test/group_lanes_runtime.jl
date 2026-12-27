@@ -176,7 +176,7 @@ end
 
     @testset "no lane is left when the driver fails" begin
         ended = Int[]
-        @test_throws ErrorException GL.run_lanes(3, bound, programs) do i
+        @test_throws TypeError GL.run_lanes(3, bound, programs) do i
             try
                 l = GL.current_lane()
                 l.call = nothing                  # nothing the driver can serve
