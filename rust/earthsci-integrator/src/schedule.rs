@@ -8665,6 +8665,7 @@ impl<T: Scalar> RunSpec<T> {
             integral: 0.0,
             occ: HashMap::new(),
             invocation_failure: None,
+            started: None,
             tight_newton: false,
             every_last: every.cloned().unwrap_or_default(),
             t_start: self.tspan.0,
