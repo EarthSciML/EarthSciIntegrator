@@ -4,6 +4,3 @@
 # is a commit of https://github.com/EarthSciML/EarthSciAST/pull/1227. When a release has the
 # compiler, delete this requirement and give `earthsci-ast[jax]` in pyproject.toml a lower bound.
 earthsci-ast[jax] @ git+https://github.com/ctessum-claude/EarthSciSerialization@919229bea4af1aaa148b44011029523fe4d71b0d#subdirectory=pkg/earthsci-ast-py
-
-# The data files of the tests are netCDF, which the `plan` extra does not ask EarthSciIO to read.
-earthsciio[netcdf]

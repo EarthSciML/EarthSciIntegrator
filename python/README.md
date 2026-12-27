@@ -62,8 +62,7 @@ export JAX_PLATFORMS=cpu
 ruff check . && ruff format --check .
 ```
 
-`requirements-plan.txt` takes EarthSciAST from a fixed commit, because no release has the `jax` compiler yet, and adds
-EarthSciIO's netCDF reader, which the data of the tests needs.
+`requirements-plan.txt` takes EarthSciAST from a fixed commit, because no release has the `jax` compiler yet.
 `EARTHSCI_PLANNER` is the example `plan_one` of the Rust planner, which makes the plans. Without the `plan` extra or
 the planner, the tests of plans are skipped. CI sets `EARTHSCI_SKIPS_FAIL=1`, which makes a skipped test fail.
 

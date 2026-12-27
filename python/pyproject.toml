@@ -35,12 +35,12 @@ Repository = "https://github.com/EarthSciML/EarthSciIntegrator.git"
 Issues = "https://github.com/EarthSciML/EarthSciIntegrator/issues"
 
 [project.optional-dependencies]
-# What running a plan needs: the compiler of its documents, the reader of its data, which
-# also writes output streams, and the encoding of restart files. They are imported on first
-# use, so hand-written problems run without them.
+# What running a plan needs: the compiler of its documents, the reader of its data (netCDF
+# and Zarr), which also writes output streams, and the encoding of restart files. They are
+# imported on first use, so hand-written problems run without them.
 plan = [
     "earthsci-ast[jax]",
-    "earthsciio[zarr]",
+    "earthsciio[netcdf,zarr]",
     "msgpack>=1.0",
 ]
 test = [
