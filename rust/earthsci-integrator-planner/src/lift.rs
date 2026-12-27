@@ -228,6 +228,22 @@ impl Lift {
         Self::closure(roots, reads)
     }
 
+    /// The host's data-fed parameters that its observeds `sources`, handed to
+    /// the cells, read. Each needs a default: a program is built with it
+    /// before the data are known (§6.3).
+    pub(crate) fn data_handed_on(&self, sources: &BTreeSet<String>) -> Result<BTreeSet<String>> {
+        let data = crate::derived::forcing_of(&self.host, sources);
+        let no_default = |n: &&String| self.host.default_column_major(n).is_none();
+        match data.iter().find(no_default) {
+            Some(n) => Err(refuse(
+                codes::FORCING_WITHOUT_SCALE,
+                "/model",
+                format!("the data-fed parameter {n}, which a value handed to the cells of a recorded lift reads, has no default that fits its shape"),
+            )),
+            None => Ok(data),
+        }
+    }
+
     /// `names` and every name their definitions read.
     fn closure(
         names: impl IntoIterator<Item = String>,
