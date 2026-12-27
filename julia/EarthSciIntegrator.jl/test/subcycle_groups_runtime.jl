@@ -162,7 +162,7 @@ end
 
     # So a request whose group's held element is the kept Jacobian's reuses
     # it after the other group ran, and one whose element differs does not.
-    SG.with_trial_jacobians(:start, 0.0) do
+    task_local_storage(:esi_jac_reuse, SG.TrialJacobians(0.0)) do
         task_local_storage(:esi_jac_leaf, ("ros", u, p)) do
             function reuse(x)
                 in_group(2) do
@@ -186,7 +186,7 @@ end
     # A located regime's values are given over the whole domain, those the
     # group reads (or all, `nothing`) in place of the sample's.
     in_group(2) do
-        SG.with_trial_holds(["Z.h"], Dict("Z.h" => SG.LocatedPreset([8.0, 9.0], nothing))) do
+        SG.with_trial_holds(SG.trial_holds(["Z.h"], Dict("Z.h" => SG.LocatedPreset([8.0, 9.0], nothing)))) do
             @test SG.trial_held(() -> SG.held_values(h, u, p, 0.0), h) == [[9.0]]
             @test SG.trial_held(() -> error("sampled twice"), h) == [[9.0]]
         end
@@ -280,7 +280,7 @@ end
         regime = SG.locate_eval(loc, [2.0, 9.0], p, 0.0)
         # Only the group's own element, not what the other group left at its.
         @test regime == [[9.0]]
-        SG.with_trial_holds(whole_h.names, SG.locate_presets(loc, regime)) do
+        SG.with_trial_holds(SG.trial_holds(whole_h.names, SG.locate_presets(loc, regime))) do
             @test SG.trial_held(() -> SG.held_values(whole_h, u, p, 0.0), whole_h) == [[2.0, 9.0], [6.0]]
         end
     end

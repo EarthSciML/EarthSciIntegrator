@@ -128,7 +128,7 @@ impl ReaderCells {
     }
 
     /// Whether every reader has a cell program over `sets`.
-    fn at_cells(&self, sets: &[String]) -> bool {
+    pub(crate) fn at_cells(&self, sets: &[String]) -> bool {
         let mut by = self.by_sets.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((_, b)) = by.iter().find(|(s, _)| s[..] == sets[..]) {
             return *b;
@@ -177,6 +177,18 @@ pub(crate) struct Store {
     /// The number of children run on this store: a span evaluated before
     /// its entry is taken at the entry only when none ran between.
     runs: u64,
+}
+
+impl Store {
+    /// The values of span `key`, when it is open.
+    pub(crate) fn values(&self, key: usize) -> Option<Arc<Values>> {
+        self.spans.get(&key).cloned()
+    }
+
+    /// Whether [`take_pre`] would take span `key`'s values.
+    pub(crate) fn has_pre(&self, key: usize) -> bool {
+        self.pre.get(&key) == Some(&self.runs) && self.spans.contains_key(&key)
+    }
 }
 
 thread_local! {
