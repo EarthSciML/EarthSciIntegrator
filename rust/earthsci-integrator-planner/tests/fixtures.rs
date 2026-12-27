@@ -53,6 +53,10 @@ const CASES: &[(&str, &str)] = &[
     ("initial_data", "all"),
     ("initial_data", "params_only"),
     ("initial_data", "fields_only"),
+    ("initial_state", "data"),
+    ("initial_state", "system_only"),
+    ("initial_state", "system"),
+    ("initial_state", "system_no_data"),
     ("reseact_mini", "adjoint_params"),
     ("reseact_mini", "adjoint_rosenbrock"),
     ("reseact_mini", "cell"),
@@ -250,6 +254,14 @@ fn run_config(fixture: &str, case: &str) -> PathBuf {
         .join("plans/fixtures")
         .join(fixture)
         .join(format!("{case}.run.json"))
+}
+
+#[test]
+fn ic_reads_follow_all_indexed_definitions() {
+    let path = conformance().join("plans/fixtures/initial_state/indexed.esm");
+    let file = earthsci_ast::load_path(&path).unwrap();
+    let flat = earthsci_ast::flatten(&file).unwrap();
+    assert!(earthsci_integrator_planner::model::ic_reads(&flat).contains("Store.s"));
 }
 
 /// The planner's `u_0` (spec/plan.md §4): the initial state the first

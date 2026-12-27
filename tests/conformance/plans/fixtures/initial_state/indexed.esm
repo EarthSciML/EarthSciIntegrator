@@ -1,0 +1,137 @@
+{
+  "esm": "2.5.0",
+  "metadata": {
+    "name": "initial_state_indexed",
+    "description": "Only the first indexed definition of start reads s."
+  },
+  "domain": {
+    "temporal": {
+      "reference_time": "2016-01-01T00:00:00Z"
+    }
+  },
+  "index_sets": {
+    "x": {
+      "kind": "interval",
+      "size": 3
+    }
+  },
+  "data_sources": {
+    "Scale": {
+      "kind": "static",
+      "source": {
+        "url_template": "../../../toys/data/data_decay/scale.nc"
+      },
+      "metadata": {
+        "esio_format": "netcdf"
+      }
+    }
+  },
+  "models": {
+    "Store": {
+      "variables": {
+        "k": {
+          "type": "parameter",
+          "units": "1/s",
+          "default": 0.001
+        },
+        "s": {
+          "type": "parameter",
+          "units": "1",
+          "shape": [
+            "x"
+          ],
+          "default": 4.0,
+          "update": {
+            "kind": "data",
+            "source": "Scale",
+            "from": {
+              "file_variable": "S"
+            }
+          }
+        },
+        "u": {
+          "type": "unknown",
+          "units": "1",
+          "shape": [
+            "x"
+          ]
+        },
+        "start": {
+          "type": "unknown",
+          "units": "1",
+          "shape": [
+            "x"
+          ]
+        }
+      },
+      "equations": [
+        {
+          "lhs": {
+            "op": "ic",
+            "args": [
+              "u"
+            ]
+          },
+          "rhs": "start"
+        },
+        {
+          "lhs": {
+            "op": "D",
+            "args": [
+              "u"
+            ],
+            "wrt": "t"
+          },
+          "rhs": {
+            "op": "*",
+            "args": [
+              {
+                "op": "-",
+                "args": [
+                  "k"
+                ]
+              },
+              "u"
+            ]
+          }
+        },
+        {
+          "lhs": {
+            "op": "index",
+            "args": [
+              "start",
+              1
+            ]
+          },
+          "rhs": {
+            "op": "index",
+            "args": [
+              "s",
+              1
+            ]
+          }
+        },
+        {
+          "lhs": {
+            "op": "index",
+            "args": [
+              "start",
+              2
+            ]
+          },
+          "rhs": 2.0
+        },
+        {
+          "lhs": {
+            "op": "index",
+            "args": [
+              "start",
+              3
+            ]
+          },
+          "rhs": 2.0
+        }
+      ]
+    }
+  }
+}
