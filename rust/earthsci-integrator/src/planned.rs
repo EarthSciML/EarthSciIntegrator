@@ -2214,6 +2214,7 @@ type ResolvedScope = (Arc<ScopeCells>, Arc<[i32]>);
 /// A document's evaluations at cells, by cell sets; `None` for sets it has
 /// no cell program over.
 type ScopePrograms = Mutex<Vec<(Arc<[String]>, Option<Arc<ScopeCells>>)>>;
+type CellsTogether = (CellProgram, Mutex<Vec<CellScratch>>);
 type RelaxPrograms = Mutex<Vec<(Vec<String>, Option<Arc<DocCells>>)>>;
 
 /// A document's evaluation at the cells of some sets (EarthSciAST's
@@ -2221,6 +2222,10 @@ type RelaxPrograms = Mutex<Vec<(Vec<String>, Option<Arc<DocCells>>)>>;
 pub(crate) struct ScopeCells {
     cp: CellProgram,
     pool: Mutex<Vec<CellScratch>>,
+    /// The cell program of a call at more than one cell, which evaluates
+    /// [`SCOPE_CELLS_TOGETHER`] of them together, with its callers' buffers:
+    /// built at the first such call. The values are the same bits.
+    several: std::sync::OnceLock<Option<CellsTogether>>,
     /// The sets the cell program is over.
     sets: Arc<[String]>,
     /// Per cell, the runs of the operator's written fields that lie on it
@@ -2236,6 +2241,7 @@ impl ScopeCells {
         Arc::new(ScopeCells {
             cp,
             pool: Mutex::new(Vec::new()),
+            several: std::sync::OnceLock::new(),
             sets,
             writes: Mutex::new(HashMap::new()),
             lanes: std::sync::OnceLock::new(),
@@ -2246,9 +2252,17 @@ impl ScopeCells {
 /// Runs `(canonical start, program offset, length)` of written fields.
 type WriteRuns = Arc<[(usize, usize, usize)]>;
 
-/// How many cells one batch of an evaluation inside a [`CellScope`] holds:
-/// a scope lists one group's cells.
+/// How many cells one batch of an evaluation inside a [`CellScope`] of one
+/// cell holds, a group's of a grouped subcycle.
 const SCOPE_CELL_CAPACITY: usize = 1;
+
+/// How many cells one batch holds inside a [`CellScope`] of several, such as
+/// the blocks a solve has yet to converge (spec/methods.md §15.2). EarthSciAST's
+/// `smaller_batches` runs each batch at the smallest capacity that fits
+/// among 32, 8, 2 and 1. Of 1, 16, 32 and 64 it
+/// takes the least work on the chemistry column, whose solves have two or
+/// about fifty blocks left.
+const SCOPE_CELLS_TOGETHER: usize = 32;
 
 thread_local! {
     /// The cells of the innermost [`CellScope`] on this thread: the sets and
@@ -3033,8 +3047,19 @@ impl Document {
                 g,
             ));
         }
-        let popped = sc.pool.lock().expect("cell pool").pop();
-        let mut s = popped.unwrap_or_else(|| self.prog.cell_scratch(&sc.cp));
+        let several = (cells.len() > sc.sets.len()).then(|| {
+            let build = || {
+                let cp = self.prog.cell_program(&sc.sets, SCOPE_CELLS_TOGETHER)?;
+                Some((cp, Mutex::default()))
+            };
+            sc.several.get_or_init(build).as_ref()
+        });
+        let (cp, pool) = match several.flatten() {
+            Some((cp, pool)) => (cp, pool),
+            None => (&sc.cp, &sc.pool),
+        };
+        let popped = pool.lock().expect("cell pool").pop();
+        let mut s = popped.unwrap_or_else(|| self.prog.cell_scratch(cp));
         if let Some(left) = unspecified() {
             s.fill_result(left);
         }
@@ -3061,7 +3086,7 @@ impl Document {
                     .prog
                     .eval_cells_with_extra(&mut s, &read, pv, t, fs, extra, cells, g),
             };
-            sc.pool.lock().expect("cell pool").push(s);
+            pool.lock().expect("cell pool").push(s);
             return r;
         }
         // A group run as a lane of a batch (D231) posts its one cell's
@@ -3086,7 +3111,7 @@ impl Document {
                 .prog
                 .eval_cells_with_extra(&mut s, &read, pv, t, fs, extra, cells, g),
         };
-        sc.pool.lock().expect("cell pool").push(s);
+        pool.lock().expect("cell pool").push(s);
         r
     }
 
@@ -4380,13 +4405,27 @@ impl PlannedOperator {
     }
 
     fn assemble<T: Scalar>(&self, u: &[T], p: &[f64], t: f64, mut scatter: JacScatter<'_, T>) {
-        let done = self
-            .jac_doc(p)
-            .eval(u, p, t, |du| scatter.add(|k| T::from_f64(du[k])));
+        let done = self.jac_doc(p).eval(u, p, t, |du| {
+            scatter.add(|k| T::from_f64(du[k]));
+            self.note_bands(du);
+        });
         if let Err(e) = done {
             self.record("Jacobian", e);
             scatter.add(|_| T::from_f64(f64::NAN));
         }
+    }
+
+    /// This operator's key among kept Jacobian values.
+    fn bands_key(&self) -> usize {
+        self as *const Self as usize
+    }
+
+    /// Offers the Jacobian document's values at the band points to a replay
+    /// that keeps them for the adjoint.
+    fn note_bands(&self, du: &[f64]) {
+        crate::kept_steps::note_bands(self.bands_key(), || {
+            self.points.iter().map(|&(k, _, _)| du[k]).collect()
+        });
     }
 
     pub(crate) fn jac_column<T: Scalar>(
@@ -4510,15 +4549,25 @@ impl PlannedOperator {
         acc.resize(out.len(), 0.0);
         // Each output's contributions are summed in f64, then added into
         // out once.
-        let done = self.jac_doc(p).eval(u, p, t, |du| {
-            for &(k, r, c) in &self.points {
-                if transpose {
-                    acc[c] += du[k] * v[r].to_f64();
-                } else {
-                    acc[r] += du[k] * v[c].to_f64();
+        let kept = transpose
+            && crate::kept_steps::given(self.bands_key(), |values| {
+                for (&(_, r, c), &a) in self.points.iter().zip(values) {
+                    acc[c] += a * v[r].to_f64();
                 }
-            }
-        });
+            })
+            .is_some();
+        let eval = |acc: &mut Vec<f64>| {
+            self.jac_doc(p).eval(u, p, t, |du| {
+                for &(k, r, c) in &self.points {
+                    if transpose {
+                        acc[c] += du[k] * v[r].to_f64();
+                    } else {
+                        acc[r] += du[k] * v[c].to_f64();
+                    }
+                }
+            })
+        };
+        let done = if kept { Ok(()) } else { eval(&mut acc) };
         if let Err(e) = done {
             // A fault of EarthSciAST's evaluation makes the product NaN,
             // which the leaf's step rejects.
@@ -5398,6 +5447,7 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
             for &(k, r, c) in &self.points {
                 out.add(r, c, T::from_f64(du[k]));
             }
+            self.note_bands(du);
         });
         if let Err(e) = done {
             self.record("Jacobian", e);
@@ -5470,10 +5520,11 @@ pub struct LoadedPlan<T: Scalar> {
 }
 
 /// A loaded plan's initial state with other `default`s of its variables
-/// (D218): EarthSciAST's initial state of the first operator's
-/// right-hand-side document (its defaults and `ic` equations, spec/
-/// operator-interface.md §8.2), with those defaults replaced, as a plan
-/// whose documents' defaults were edited would start.
+/// (D218): EarthSciAST's initial state of the initial-state document, or
+/// in a plan without one of the first operator's right-hand-side document
+/// (its defaults and `ic` equations, spec/operator-interface.md §8.2,
+/// §8.4.5), with those defaults replaced, as a plan whose documents'
+/// defaults were edited would start.
 #[derive(Clone)]
 pub struct InitialStates {
     /// The document's file, or for a plan held in memory its path relative
@@ -6251,6 +6302,9 @@ fn load_plan_impl<T: Scalar>(
     }
     let mut names = Vec::new();
     let grouped = schedule_operators(&plan["schedule"], &mut names);
+    // Only an adaptive leaf locates switching surfaces (spec/methods.md
+    // §16.1).
+    let locating = earthsci_integrator_planner::handed::adaptive_operators(&plan["schedule"]);
     // A plan with no right-hand-side or residual document has the state
     // document instead (spec/plan.md §6.11, D226).
     let state_path = plan["derived"]
@@ -6444,7 +6498,7 @@ fn load_plan_impl<T: Scalar>(
         let rhs_doc = files
             .doc(&rhs_path)
             .map_err(|e| refuse(name, &rhs_path, e))?;
-        let sites = if first == "rhs" {
+        let sites = if first == "rhs" && locating.contains(name) {
             crate::switching::discover(&rhs_doc)
         } else {
             Vec::new()
@@ -6743,9 +6797,41 @@ fn load_plan_impl<T: Scalar>(
         }
     }
 
+    // §8.4.5: the initial-state document, of a plan whose initial state no
+    // operator's document gives (spec/plan.md §6.16). What the `ic`
+    // equations read is then read from it, the only document that holds all
+    // of them.
+    let initial_path = plan["derived"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .find(|(_, d)| d["kind"].as_str() == Some("initial_state"))
+        .map(|(path, _)| path.clone());
+    if let Some(path) = &initial_path {
+        let what = |e: String| cfg(format!("{path}: {e}"));
+        let doc = files.doc(path).map_err(what)?;
+        let flat = earthsci_ast::load_string(&doc.to_string())
+            .map_err(|e| e.to_string())
+            .and_then(|file| earthsci_ast::flatten(&file).map_err(|e| e.to_string()))
+            .map_err(what)?;
+        m.ic_reads = earthsci_integrator_planner::model::ic_reads(&flat);
+    }
+    let started_by: BTreeMap<String, PlanForcing> = forcing
+        .iter()
+        .filter(|(n, _)| m.ic_reads.contains(*n))
+        .map(|(n, f)| (n.clone(), f.clone()))
+        .collect();
+    let ic_reads_data = !started_by.is_empty();
+    if ic_reads_data && initial_path.is_none() {
+        return Err(cfg(format!(
+            "an ic equation reads the data-fed parameter {}, and the plan has no initial-state \
+             document (spec/plan.md §6.16): it was written by an older planner and has to be \
+             planned again",
+            started_by.keys().next().map_or("", String::as_str)
+        )));
+    }
     // The data (§8.4): the plan's model, its providers, the forcing epochs
     // and, when an `ic` equation reads data, the initial state at t0.
-    let mut ic_reads_data = false;
     let timeline = if forcing.is_empty() {
         Arc::new(ForcingTimeline::empty(tspan.0).with_call_sizes(data.call_sizes.clone()))
     } else {
@@ -6810,20 +6896,32 @@ fn load_plan_impl<T: Scalar>(
         let timeline = md
             .timeline(&read, &slots, tspan, data)
             .map_err(|e| cfg(format!("the data: {e}")))?;
-        if forcing.keys().any(|name| m.ic_reads.contains(name)) {
-            ic_reads_data = true;
-            // §8.4.5: the initial state of EarthSciAST's Problem of the first
-            // operator's derived document with the model's providers,
-            // permuted into canonical order. Its initial conditions include
-            // the solved-unknown guesses the planner promoted (D167).
+        if let (Some(path), true) = (&initial_path, ic_reads_data) {
+            // §8.4.5: the initial state of EarthSciAST's Problem of the
+            // initial-state document with the providers of the parameters
+            // it reads, permuted into canonical order.
             let prob = md
-                .derived_problem(&dir.join(&m.path), &forcing, tspan, data, &files.builds)
+                .derived_problem(&dir.join(path), &started_by, tspan, data, &files.builds)
                 .map_err(|e| cfg(format!("the data: {e}")))?;
             m.u0 = initial_state(&prob, &m.dofs)
                 .map_err(|e| cfg(format!("the initial state with data: {e}")))?;
         }
         Arc::new(timeline.with_call_sizes(data.call_sizes.clone()))
     };
+    if let (Some(path), false) = (&initial_path, ic_reads_data) {
+        let what = |e: String| cfg(format!("the initial state: {path}: {e}"));
+        let doc = files.doc(path).map_err(what)?;
+        let prob = build_native_problem(
+            "initial state",
+            ProblemInput::Json(&doc),
+            tspan,
+            RuntimeArrayParameters::None,
+            src.base_path(path),
+            &files.builds,
+        )
+        .map_err(what)?;
+        m.u0 = initial_state(&prob, &m.dofs).map_err(what)?;
+    }
     timeline.register_parameter_fields(parameter_fields);
     // What loading evaluates whole, a grouped subcycle may evaluate at cells
     // only: the first step makes the workspaces it needs.
@@ -6906,13 +7004,14 @@ fn load_plan_impl<T: Scalar>(
         )?;
         invariants.insert(op.clone(), Arc::new(Invariant::new(f, names.clone())));
     }
-    // D218: the initial state with other defaults, from the first
-    // operator's right-hand-side document.
+    // D218: the initial state with other defaults, from the document the
+    // plan's own is taken from.
+    let initial_path = initial_path.as_ref().unwrap_or(&m.path);
     let (path, text) = match src {
-        PlanFiles::Dir(dir, _) => (dir.join(&m.path), None),
+        PlanFiles::Dir(dir, _) => (dir.join(initial_path), None),
         PlanFiles::Memory(files, _) => (
-            std::path::PathBuf::from(&m.path),
-            files.get(&m.path).map(|b| Arc::from(b.as_slice())),
+            std::path::PathBuf::from(initial_path),
+            files.get(initial_path).map(|b| Arc::from(b.as_slice())),
         ),
     };
     let initial = Some(InitialStates {
@@ -10695,6 +10794,65 @@ mod tests {
             .eval_resolved_scope(&[2.0, 3.0], &[], 0.0, Some(resolved), |du| du[1])
             .unwrap();
         assert_eq!(value, 3.0);
+    }
+
+    /// A scope of several cells evaluates them together, each to the bits it
+    /// has alone and over the whole domain (spec/partitioning.md §3.1 rule 4).
+    #[test]
+    fn a_scope_of_several_cells_evaluates_them_together() {
+        let x = json!({"op": "index", "args": ["x", "i"]});
+        let rhs =
+            json!({"op": "*", "args": [{"op": "exp", "args": [x]}, {"op": "sin", "args": [x]}]});
+        let source = json!({
+            "esm": "2.4.0", "metadata": {"name": "several-cells"},
+            "index_sets": {"cell": {"kind": "interval", "size": 40}},
+            "models": {"Z": {
+                "variables": {"x": {"type": "unknown", "shape": ["cell"], "default": 0.0}},
+                "equations": [{"lhs": {"op": "D", "args": ["x"], "wrt": "t"},
+                    "rhs": {"op": "faq", "args": [], "output_idx": ["i"],
+                            "ranges": {"i": {"from": "cell"}}, "expr": rhs}}]
+            }}
+        });
+        let (_, prog) = build_input(
+            "several-cells.esm",
+            ProblemInput::Json(&source),
+            (0.0, 1.0),
+            RuntimeArrayParameters::None,
+            None,
+            &test_builds(),
+        )
+        .unwrap();
+        let doc = Document::new(
+            prog,
+            &Dofs::from_shapes([("Z.x".into(), vec![40])]),
+            &[],
+            &BTreeMap::new(),
+            Arc::new(ForcingTimeline::empty(0.0)),
+        )
+        .unwrap();
+        let u: Vec<f64> = (0..40).map(|i| 0.1 + 0.37 * f64::from(i)).collect();
+        let whole = doc.eval(&u, &[], 0.0, |du| du.to_vec()).unwrap();
+        let sets: Arc<[String]> = Arc::from(["cell".into()]);
+        for n in [1, 2, 5, 17, 33] {
+            let cells: Vec<i32> = (0..n).map(|k| (7 * k) % 40 + 1).collect();
+            let _scope = CellScope::enter(sets.clone(), Arc::from(&cells[..]));
+            let du = doc.eval(&u, &[], 0.0, |du| du.to_vec()).unwrap();
+            for &c in &cells {
+                let c = c as usize - 1;
+                assert_eq!(du[c].to_bits(), whole[c].to_bits(), "{n} cells, cell {c}");
+            }
+            let programs = doc.cells_over(&sets).expect("cell programs");
+            // Drain the returned workspace so each call proves which pool it used.
+            let single = programs.pool.lock().unwrap().pop();
+            assert_eq!(single.is_some(), n == 1, "{n} cells");
+            if n == 1 {
+                assert!(programs.several.get().is_none());
+            } else {
+                let (cp, pool) = programs.several.get().unwrap().as_ref().unwrap();
+                assert_eq!(cp.capacity(), 32);
+                assert!(pool.lock().unwrap().pop().is_some(), "{n} cells");
+            }
+        }
     }
 
     #[test]

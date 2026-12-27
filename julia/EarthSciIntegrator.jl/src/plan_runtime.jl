@@ -2468,6 +2468,73 @@ function vjp_p!(o::LeafOperator, out, x, p, t, w)
     end
 end
 
+# The band values a replayed step leaves for its adjoint (kept_steps.jl): the
+# caches' own buffers change hands, so keeping them copies nothing. `_planned`
+# (scope.jl) is the planned operator under a leaf's.
+
+"""Forget the operators' band values, so that those [`take_bands!`](@ref) finds are the next step's."""
+function clear_bands!(S::OperatorSum)
+    for o in S.ops
+        op = _planned(o)
+        op === nothing && continue
+        c = band_cache(op.cache)
+        lock(() -> (c.valid = false), c.lock)
+    end
+    return nothing
+end
+
+"""
+Move the band values the operators' caches hold into `bands`, with the point
+they were evaluated at. A group's values cover its cells only, and are left.
+"""
+function take_bands!(bands, S::OperatorSum)
+    for o in S.ops
+        op = _planned(o)
+        op === nothing && continue
+        c = band_cache(op.cache)
+        lock(c.lock) do
+            c.valid && c.group === nothing || return
+            p = if c.pvalid
+                copy(c.p)
+            else
+                sc = current_param_scope()
+                sc !== nothing && sc.id == c.pscope ? sc.p : return
+            end
+            push!(bands, (; op, c.slots, c.u, p, c.pvalid, c.t, c.fkey, c.held, c.vals, c.only))
+            c.valid = false
+            c.u, c.vals = Float64[], Float64[]
+        end
+    end
+    return bands
+end
+
+"""
+Give the operators' caches the values of `bands` back, for calls at the
+parameters `p`. A call takes them only at the point they were evaluated at.
+"""
+function put_bands!(bands, p)
+    sc = scope_of(p)
+    for b in bands
+        sc !== nothing && !bitwise_same(b.p, p) && continue
+        c = band_cache(b.op.cache)
+        lock(c.lock) do
+            c.slots, c.u, c.vals, c.only = b.slots, b.u, b.vals, b.only
+            if sc === nothing
+                # Transfer the saved copy. A scope's shared vector must stay read-only.
+                c.p = b.pvalid ? b.p : copy(b.p)
+                c.pvalid, c.pscope = true, UInt64(0)
+            else
+                c.pvalid, c.pscope = false, sc.id
+            end
+            c.t, c.fkey, c.held = b.t, b.fkey, b.held
+            c.group = get(task_local_storage(), :esi_group_cells, nothing)
+            c.valid = true
+        end
+    end
+    empty!(bands)
+    return nothing
+end
+
 """`f(vm)`, with `vm` the leaf-sized vector `v` spread to the model state's `N` DOFs, zero at the states the leaf does not advance. `f` does not keep it."""
 with_spread(f, o::LeafOperator, v, N) = with_zeros(vm -> f(place!(vm, o.leaf.dofs, v)), o.scratch, N)
 
@@ -3180,11 +3247,13 @@ function build_plan_problem(
     doc(op, kind, observeds_only = false) =
         get!(() -> build_doc(op, kind, observeds_only), docs, (String(op), String(kind), observeds_only))
     read_docjson(op, kind) = JSON.parsefile(joinpath(dir, "derived/$op.$kind.esm"))
+    # Only an adaptive leaf locates switching surfaces (spec/methods.md §16.1).
+    locating = adaptive_operators(schedule)
     function discover_rhs(n)
         _, _, bytes = checked_path(n, "rhs")
         src = String(bytes)
         rhsjson = JSON.parse(src)
-        found = discover(rhsjson)
+        found = n in locating ? discover(rhsjson) : Site[]
         return rhsjson, found, isempty(found) ? nothing : src
     end
     # An algebraic operator's first document is its residual document
@@ -3648,7 +3717,6 @@ function build_plan_problem(
             n, entry, L, r, j, tdoc, sw; nparams = length(pnames),
             docjson = column ? rhsjson : nothing, held, unlocated, shapes, vjp = vj, hvp = hv, restricted, fprod = fp
         )
-        held === nothing || (held.initial = held_values(held, u0, p, tspan[1]))
         if haskey(plan["operators"][n], "forcing") || (held !== nothing && held.forcing !== nothing)
             op = _with_forcing(op, F)
         end
@@ -3658,14 +3726,23 @@ function build_plan_problem(
         r = bind_document(state_doc, L, pnames, "state")
         u0 = r.u0[r.perm]
     end
-    # §8.4.5: use the first operator's derived document to detect and
-    # evaluate initial conditions that read data. It also holds the
-    # solved-unknown guesses promoted by the planner (D167).
-    if F !== nothing
-        initial_file = EarthSciAST.load_path(first_rhs.path)
-        if ic_reads(EarthSciAST.flatten(initial_file), Set(keys(plan["forcing"])))
-            u0 = data_initial_state(initial_file, F, tspan, L, builds; fill = initial_fill)
-        end
+    # §8.4.5: the initial state is the initial-state document's, of a plan
+    # that has one (spec/plan.md §6.16).
+    if haskey(plan["derived"], INITIAL_STATE_DOCUMENT)
+        initial_path, _, _ = checked_rel(INITIAL_STATE_DOCUMENT, "the initial-state document")
+        u0 = data_initial_state(EarthSciAST.load_path(initial_path), F, tspan, L, builds; fill = initial_fill)
+    elseif F !== nothing
+        flat = EarthSciAST.flatten(EarthSciAST.load_path(first_rhs.path))
+        fed = sort!([n for n in ic_read_names(flat) if haskey(plan["forcing"], n)])
+        isempty(fed) || throw(
+            ConfigError(
+                "an ic equation reads the data-fed parameter $(first(fed)), and the plan has no initial-state document (spec/plan.md §6.16): " *
+                    "it was written by an older planner and has to be planned again"
+            )
+        )
+    end
+    for (_, op) in ops
+        op.held === nothing || (op.held.initial = held_values(op.held, u0, p, tspan[1]))
     end
     algebraic = Dict{String, Any}()
     for n in names
@@ -4180,16 +4257,25 @@ switches of `builds` (D249).
 data_problem(file::EarthSciAST.EsmFile, F::ForcingRuntime, tspan, builds::PassBuilds = PassBuilds()) =
     build_problem(builds, file, tspan; compiler = :native, providers = F.providers, label = "model data")
 
-"""The initial state of [`data_problem`](@ref) of `file` (the first operator's derived document), in the canonical order of `L` (§8.4.5), built by the plan's `builds` (D249)."""
+"""
+    data_initial_state(file, F, tspan, L, builds; fill = NaN) -> Vector{Float64}
+
+EarthSciAST's initial state of `file`, the initial-state document (or an
+edited copy of it), built with the providers of the data-fed parameters its
+`ic` equations read (`F`, `nothing` in a plan with no forcing) by the plan's
+`builds` (D249), in the canonical order of `L` (§8.4.5).
+"""
 function data_initial_state(file, F, tspan, L::DofLayout, builds::PassBuilds; fill = NaN)
+    read = F === nothing ? Set{String}() : ic_read_names(EarthSciAST.flatten(file))
+    providers = F === nothing ? Dict{String, Any}() : Dict{String, Any}(n => x for (n, x) in F.providers if n in read)
     prob = try
-        build_problem(builds, file, tspan; fill, compiler = :native, providers = F.providers)
+        build_problem(builds, file, tspan; fill, compiler = :native, providers)
     catch e
         e isa InterruptException && rethrow()
-        throw(ConfigError("building a derived document with the model's data, for the initial state, failed: " * sprint(showerror, e)))
+        throw(ConfigError("building the initial-state document failed: " * sprint(showerror, e)))
     end
     return initial_state_in_layout(prob.u0, prob.var_map, L) do n
-        throw(ConfigError("the derived document built with the model's data has no state element $n"))
+        throw(ConfigError("the initial-state document has no state element $n"))
     end
 end
 

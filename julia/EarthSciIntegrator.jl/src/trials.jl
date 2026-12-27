@@ -12,21 +12,22 @@ const _GROUP_QMIN = 0.2
 const _GROUP_QMAX = 10.0
 
 """
-The location share of spec/methods.md §18.6: the share of a trial that bounds
-the location tolerance ([`location_tol`](@ref)) and that an event trial ends
-past its located switch (D303).
+The location share of spec/methods.md §18.6: the least share of a trial that
+an event trial ends past its located switch (D303).
 """
 const LOCATION_SHARE = 1.0e-8
 
 """
-    location_tol(a, b) -> Float64
+    location_tol(a, b, reltol) -> Float64
 
-The location tolerance of a trial from `a` to `b` (spec/methods.md §18.6):
-`100 eps(T)`, `T = max(|a|, |b|)`, the landing tolerance of §10, where that is
-at most `1e-8` of the trial; otherwise `1e-8` of the trial, but no finer than
-`4 eps(T)`, the resolution of the times there.
+The location tolerance of a trial from `a` to `b` under the subcycle's
+relative tolerance `reltol` (spec/methods.md §18.6): the share `reltol`
+of the trial, but no finer than `4 eps(T)`, `T = max(|a|, |b|)`, the
+resolution of the times there.
 """
-function location_tol(a, b)
+location_tol(a, b, reltol) = max(reltol * (b - a), 4 * eps(max(abs(a), abs(b))))
+
+function fine_location_tol(a, b)
     e = eps(max(abs(a), abs(b)))
     return max(min(100 * e, LOCATION_SHARE * (b - a)), 4 * e)
 end
