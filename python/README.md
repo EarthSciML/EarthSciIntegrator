@@ -53,10 +53,10 @@ EarthSciIO's netCDF reader, which the data of the tests needs.
 the planner, the tests of plans are skipped. CI sets `EARTHSCI_SKIPS_FAIL=1`, which makes a skipped test fail.
 
 The whole suite takes long, so CI divides the test files into parts of about equal duration, one job each. A new file
-goes into one of them by itself. To run the first part of four, from `python/`:
+goes into one of them by itself. To run the first part of six, from `python/`:
 
 ```sh
-python -m pytest -q -n auto $(python tests/shards.py files 0 4)
+python -m pytest -q -n auto $(python tests/shards.py files 0 6)
 ```
 
 When the parts have become too unequal, record the durations again with
