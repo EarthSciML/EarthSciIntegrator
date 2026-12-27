@@ -805,12 +805,12 @@ end
         # The memo of an invocation's last evaluation: G at the same
         # unknowns and parameters is the stored one, a different z evaluates.
         E = AR.SolveEvals()
-        g1 = AR.eval_residual!(E, node.ops, i.dofs, u, init, run.p, 0.0)
+        g1 = AR.eval_residual!(E, node.ops, node.info.dofs, u, init, run.p, 0.0)
         @test E.g == g1 && E.vals === nothing
-        v, g2 = AR.eval_both!(E, node.ops, F, i.dofs, u, init, run.p, 0.0)
+        v, g2 = AR.eval_both!(E, node.ops, F, node.info.dofs, u, init, run.p, 0.0)
         @test reinterpret(UInt64, g2) == reinterpret(UInt64, g1) && E.vals == v
         z2 = init .+ 0.5
-        g3 = AR.eval_residual!(E, node.ops, i.dofs, u, z2, run.p, 0.0)
+        g3 = AR.eval_residual!(E, node.ops, node.info.dofs, u, z2, run.p, 0.0)
         @test E.z == z2 && E.vals === nothing && g3 != g1
         # -0.0 is not 0.0 to the memo.
         @test !AR._same_values([0.0], [-0.0]) && AR._same_values([NaN], [NaN])
