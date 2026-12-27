@@ -44,6 +44,8 @@ struct SparseBlockOrderCache
     patterns::Vector{Any}
 end
 
+_owned_bytes(::SparseBlockOrderCache) = 0
+
 """Which linear solver a leaf uses for W, and its options."""
 struct LinsolveSpec
     kind::Symbol      # :dense_lu, :block_lu, :sparse_block_lu, :static_block_lu or :banded

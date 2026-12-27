@@ -86,6 +86,7 @@ The counts of a `solve` node's solves, and of a leaf's consistent initialization
 | `factorizations` | the linear solves' block matrices factored, a retry with the fallback shift (D235) counted again; `0` for a leaf's initialization |
 | `start_evaluations` | evaluations of the frozen documents for the bounds and scales (D125) and the attempt's start values |
 | `observed_evaluations` | evaluations of the frozen documents for the reported `last_pass` observeds (D221) |
+| `kernel_solves` | in the Rust runtime, when there are some: the `relax` solves whose passes were made together with those of other groups (spec/partitioning.md §3.1, D318) |
 
 `start_evaluations` and `observed_evaluations` count the evaluations made: values an invocation takes from its last evaluation, or `last_pass` observeds taken from the passes (spec/methods.md §15.10, D245), are not counted. The document evaluations within a `relax` pass count in §3.5. When the combined-evaluation conditions of [spec/methods.md §15.10](methods.md#1510-evaluations-within-an-invocation-d245) hold, including f64 precision, step 1 of the pass can get both results from one `frozen_residual` evaluation (at `cells` or `domain`). Otherwise it uses separate evaluations for the residual and frozen observeds. The first pass skips only the results already cached at its starting iterate. If the warm-start evaluation cached only the observeds, the first pass still evaluates the residual. A snap can add one evaluation for the frozen observeds at the snapped iterate.
 

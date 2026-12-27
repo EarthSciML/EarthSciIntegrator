@@ -54,7 +54,7 @@ function mark_used_forcing!(m::PlanModel, terms)
     for r in m.residuals
         append!(names, r.refs)
     end
-    for (_, e) in m.flat.field_ics
+    for e in start_expressions(m.flat)
         append!(names, referenced_names(m, e))
     end
     for n in observed_closure(m, unique!(names))

@@ -1,0 +1,55 @@
+{
+  "esm_integrator": "0.1.0",
+  "description": "The right-hand sides of dy and dz have an ifelse on their own state. dy has a fixed step and reads the value handed on; dz is adaptive and locates its switching surface from its right-hand side as written, so it does not.",
+  "model": "switching.esm",
+  "operators": {
+    "dx": {
+      "select": {
+        "components": "X"
+      }
+    },
+    "dy": {
+      "select": {
+        "components": "Y"
+      }
+    },
+    "dz": {
+      "select": {
+        "components": "Z"
+      }
+    },
+    "hold": {
+      "map": {
+        "W.w": "W.src"
+      }
+    }
+  },
+  "step": {
+    "dt": 0.25
+  },
+  "schedule": {
+    "sequence": [
+      {
+        "leaf": "dx",
+        "alg": "ForwardEuler",
+        "dt": "step"
+      },
+      {
+        "leaf": "dy",
+        "alg": "ForwardEuler",
+        "dt": "step"
+      },
+      {
+        "leaf": "dz",
+        "alg": "Tsit5",
+        "control": {
+          "reltol": 1e-08,
+          "abstol": 1e-10
+        }
+      },
+      {
+        "map": "hold"
+      }
+    ]
+  }
+}

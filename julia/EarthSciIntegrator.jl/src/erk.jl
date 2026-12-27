@@ -254,11 +254,12 @@ evaluated, and with `estimate` the error estimate of spec/methods.md §3.2 is
 formed and normed (a location step, §16.6, takes an adaptive leaf's stages
 without it).
 """
-function erk_step(m::ButcherERK, f!, u, t, h, k1, adaptive::Bool, tol; tk1 = t + m.c[1] * h, ψ = nothing, estimate::Bool = adaptive, end_value::Bool = true)
+function erk_step(m::ButcherERK, f!, u, t, h, k1, adaptive::Bool, tol; tk1 = t + m.c[1] * h, ψ = nothing, estimate::Bool = adaptive, end_value::Bool = true, keep = nothing)
     est = m.tab.error_estimate
     fsal_method = m.tab.first_same_as_last
     nstages = (adaptive || (fsal_method && m.last_stage_is_end)) ? m.s : findlast(m.active)
     U, K, nf = butcher_stages(m, f!, u, t, h, k1, nstages; tk1)
+    _keep_stages!(keep, (U, nothing, nf))
     unew = butcher_update(m, u, h, K)
     E = NaN
     fsal = nothing
@@ -365,10 +366,10 @@ are recomputed from `u` (replay), then swept `i = s..1` with
 `p̄ = Σᵢ f_p(Uᵢ)ᵀκᵢ`, both summed over ascending stages (§6.4). Stages with
 structurally zero `κᵢ` are skipped.
 """
-function erk_adjoint_step(m::ButcherERK, ops, u, p, t, h, λ; tk1 = t + m.c[1] * h, ψ = nothing, np = length(p))
+function erk_adjoint_step(m::ButcherERK, ops, u, p, t, h, λ; tk1 = t + m.c[1] * h, ψ = nothing, np = length(p), kept = nothing)
     f! = (out, x, τ) -> eval_rhs!(out, ops, x, p, τ)
     nact = findlast(m.active)
-    U, _, nf = butcher_stages(m, f!, u, t, h, nothing, nact; tk1)
+    U, _, nf = _stages_of(kept, () -> butcher_stages(m, f!, u, t, h, nothing, nact; tk1))
     N, P = length(u), np
     σ = Vector{Union{Nothing, Vector{Float64}}}(nothing, m.s)
     pc = Vector{Union{Nothing, Vector{Float64}}}(nothing, m.s)
@@ -461,8 +462,9 @@ function shu_osher_combine!(dest, us, F, α, β, h)
     return dest
 end
 
-function erk_step(m::ShuOsherERK, f!, u, t, h, k1, adaptive::Bool, tol; tk1 = t, ψ = nothing, estimate::Bool = adaptive, workspace = nothing, end_value::Bool = true)
+function erk_step(m::ShuOsherERK, f!, u, t, h, k1, adaptive::Bool, tol; tk1 = t, ψ = nothing, estimate::Bool = adaptive, workspace = nothing, end_value::Bool = true, keep = nothing)
     us, F, nf = shu_osher_stages(m, f!, u, t, h, workspace)
+    _keep_stages!(keep, (us, nothing, nf))
     unew = us[m.s + 1]
     E = NaN
     if estimate
@@ -486,9 +488,9 @@ spec/adjoint.md §4.1, Shu–Osher form: with `ū⁽ˢ⁾ = λ`, for `j = s-1..0
 `wⱼ = Σ_{i>j} (h βᵢⱼ) ū⁽ⁱ⁾` and `ū⁽ʲ⁾ = Σ_{i>j} αᵢⱼ ū⁽ⁱ⁾ + J(u⁽ʲ⁾)ᵀ wⱼ`, both
 over ascending `i`; one `vjp_u` and one `vjp_p` per evaluated stage.
 """
-function erk_adjoint_step(m::ShuOsherERK, ops, u, p, t, h, λ; tk1 = t, ψ = nothing, np = length(p))
+function erk_adjoint_step(m::ShuOsherERK, ops, u, p, t, h, λ; tk1 = t, ψ = nothing, np = length(p), kept = nothing)
     f! = (out, x, τ) -> eval_rhs!(out, ops, x, p, τ)
-    us, _, nf = shu_osher_stages(m, f!, u, t, h)
+    us, _, nf = _stages_of(kept, () -> shu_osher_stages(m, f!, u, t, h))
     s = m.s
     N, P = length(u), np
     ū = Vector{Vector{Float64}}(undef, s + 1)

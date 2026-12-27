@@ -32,6 +32,11 @@ mutable struct TrialLocation
     # switched iterate (the trial's while none switched).
     const crossed::Any
     switched::Any
+    switched_mid::Any
+    const coarse::Float64
+    const fine::Float64
+    several::Bool
+    close::Bool
     # The run in progress is the one past the switch (D303).
     margin::Bool
 end
@@ -102,6 +107,7 @@ mutable struct TrialLane
     substeps::Int
     trials::Int
     rejected::Int
+    unstable::Union{Nothing, RunFailure}
 end
 
 function TrialLane(run, ctx, node::GroupedSubcycleNode, γ, u, ta, tb, kept)
@@ -118,7 +124,7 @@ function TrialLane(run, ctx, node::GroupedSubcycleNode, γ, u, ta, tb, kept)
         Trials(ta, tb, node.order, node.locate !== nothing), run, ctx, node, γ, child, W, tol, tolW, frozen, kept,
         u, y, nothing, node.locate === nothing ? nothing : locate_masks(node.locate), nothing, nothing, nothing, nothing,
         ctx, u, nothing, nothing, nothing, nothing, nothing, y, NaN, (0, 0), 0, nothing,
-        nothing, nothing, nothing, 0, 0, 0, 0
+        nothing, nothing, nothing, 0, 0, 0, 0, nothing
     )
 end
 
@@ -139,6 +145,11 @@ removed; their changes to persistent state and run statistics are discarded.
 """
 function _group_tolerance!(run, ctx, node::GroupedSubcycleNode, γ, u, ta, tb, profiled, failed, kept)
     l = TrialLane(run, ctx, node, γ, u, ta, tb, kept)
+    return _group_tolerance!(l, profiled, failed)
+end
+
+function _group_tolerance!(l::TrialLane, profiled, failed)
+    γ = l.group
     try
         while l.control.phase !== DONE
             failed !== nothing && γ > failed[] && return nothing
@@ -186,6 +197,7 @@ function _open_run!(l::TrialLane)
         l.holds = _new_holds(l)
     end
     if phase === START
+        l.unstable = nothing
         l.at, l.start, l.location, l.event_from = l.ctx, nothing, nothing, nothing
         # Kept until an accepted pair moves the start.
         l.jacobians = _new_jacobians(l)
@@ -213,6 +225,7 @@ function _open_run!(l::TrialLane)
         l.before_end = (copy(l.ctx.occ), l.run.pcur, _counts(l.run), length(l.run.pending_outputs), _records(l))
         l.u = _place!(l, l.y2)
     elseif phase === TOO_SHORT
+        l.unstable === nothing || throw(l.unstable)
         throw(RunFailure("DtLessThanMin", "subcycle $(l.node.id): cannot bisect a shorter trial at t = $(t.a) with h = $(t.h)"))
     end
     return nothing
@@ -255,6 +268,11 @@ function _run_pieces!(l::TrialLane)
         end
         true
     catch err
+        # A non-finite leaf step rejects the pair like a non-finite error
+        # (spec/methods.md §18.3).
+        if phase in (WHOLE, FIRST, SECOND) && err isa RunFailure && err.fixed_step && err.retcode == "Unstable"
+            return _judge!(l, judged(l.control, Inf), err)
+        end
         # Where the error of a check before a switch is looked at again, a
         # failure only leaves the question open.
         phase in (WHOLE_END, QUARTER) && err isa Union{RunFailure, DomainError} || rethrow()
@@ -322,8 +340,9 @@ function _close_run!(l::TrialLane, ran::Bool)
         # Estimate the error of the two halves against four quarters in the
         # starting regime. Passing probes do not need the extra leading solve
         # on the coarse endpoint.
-        _discard!(l)
-        _judge!(l, whole_ended(t, ran && _changed(l, l.regime), l.E))
+        to = whole_ended(t, ran && _changed(l, l.regime), l.E)
+        to.phase === QUARTER && _discard!(l)
+        _judge!(l, to)
     elseif phase === QUARTER
         # Only when every boundary remains in that regime do they say
         # anything.
@@ -332,7 +351,6 @@ function _close_run!(l::TrialLane, ran::Bool)
             l.control = ran_quarter(t)
         else
             in_regime && (l.E = 2 * error_norm(_pair_difference(l.y1, l.y2), l.start.y, l.y2, l.tolW))
-            _discard!(l)
             _judge!(l, judged(t, l.E))
         end
     elseif phase === ENDED
@@ -349,7 +367,10 @@ function _close_run!(l::TrialLane, ran::Bool)
             # D215: switched at its midpoint or its end.
             switched = _changed(l, l.middle) || _changed(l, l.regime)
             locator_update!(w.locator, t.x, switched, run_phi(w.monitors, l.middle, l.regime))
-            switched && (w.switched = l.regime)
+            if switched
+                w.switched_mid, w.switched = l.middle, l.regime
+                w.several = _several_switched(l.node.locate, l.masks, l.start.regime, (l.middle, l.regime))
+            end
             _next_location!(l)
         end
     end
@@ -429,7 +450,7 @@ end
 
 # A trial was judged, and its control is now `to`: what the outcome changes
 # besides it.
-function _judge!(l::TrialLane, to::Trials)
+function _judge!(l::TrialLane, to::Trials, unstable = nothing)
     was, l.control = l.control, to
     if to.phase === START || to.phase === DONE
         # Accepted, without a test for crossing.
@@ -443,6 +464,7 @@ function _judge!(l::TrialLane, to::Trials)
         _discard!(l)
         l.y1 = nothing
         if !is_event(to)
+            l.unstable = unstable
             l.rejected += 1
             l.event_from = nothing
         end
@@ -464,12 +486,12 @@ function _test_crossing!(l::TrialLane)
     if any(changed)
         # It crossed: located, neither accepted nor rejected.
         _discard!(l)
-        mon = locate_monitors(loc, l.masks, changed, ra, rb)
-        for x in locate_monitors(loc, l.masks, changed, ra, l.middle)
-            any(y -> y[1] == x[1] && y[2] == x[2], mon) || push!(mon, x)
-        end
-        sl = SwitchLocator(t.b - t.a, location_tol(t.a, t.b), located_phi(mon, ra), run_phi(mon, l.middle, rb), !isempty(mon))
-        l.location = TrialLocation(sl, mon, rb, rb, false)
+        mon = locate_monitors(loc, l.masks, changed, ra, rb, l.middle)
+        coarse = location_tol(t.a, t.b, first(l.node.tol))
+        fine = min(coarse, fine_location_tol(t.a, t.b))
+        several = _several_switched(loc, l.masks, ra, (l.middle, rb))
+        sl = SwitchLocator(t.b - t.a, coarse, located_phi(mon, ra), run_phi(mon, l.middle, rb), !isempty(mon))
+        l.location = TrialLocation(sl, mon, rb, rb, l.middle, coarse, fine, several, false, false)
         return _next_location!(l)
     end
     # Not crossed, or, right after an event, crossed only the switches it took
@@ -520,26 +542,31 @@ locator's 200 iterates ends the run with `LocationFailure` (spec/methods.md
 function _next_location!(l::TrialLane)
     t, w = l.control, l.location
     sl = w.locator
-    x = locator_next(sl)
+    lo, hi = sl.lo[1], sl.hi[1]
+    # Refine until the bracket isolates one switch. A second switch in
+    # the margin requires the fine width throughout (spec/methods.md §18.6).
+    if w.several && hi - lo <= w.coarse && sl.tol > w.fine
+        locator_tighten!(sl, w.fine)
+    end
+    tol = w.several || w.close ? sl.tol : w.coarse
+    x = hi - lo > tol ? locator_next(sl) : nothing
     if x !== nothing
         Threads.atomic_add!(LOCATE_STATS[3], 1)
         l.control = try_size(t, x)
         return nothing
     end
-    lo, hi = sl.lo[1], sl.hi[1]
-    hi - lo > sl.tol && throw(
+    hi - lo > tol && throw(
         RunFailure(
             "LocationFailure",
-            "subcycle $(l.node.id): the switch of a trial from t = $(t.a) to $(t.b) is bracketed in ($(t.a + lo), $(t.a + hi)] after $(locator_iterates(sl)) iterates, wider than $(sl.tol) (spec/methods.md §18.6)"
+            "subcycle $(l.node.id): the switch of a trial from t = $(t.a) to $(t.b) is bracketed in ($(t.a + lo), $(t.a + hi)] after $(locator_iterates(sl)) iterates, wider than $tol (spec/methods.md §18.6)"
         )
     )
     # D303: at `hi` rounding decides which of the switches of one quantity
     # have switched. Past it by the margin all have, and the event trial ends
     # there.
     h = t.b - t.a
-    x = hi + max(LOCATION_SHARE * h, sl.tol)
+    x = hi + max(LOCATION_SHARE * h, w.fine)
     x < h || return _located!(l, h, w.crossed)
-    Threads.atomic_add!(LOCATE_STATS[4], 1)
     w.margin = true
     l.control = try_size(t, x)
     return nothing
@@ -551,7 +578,16 @@ trial takes its size, or, back in the start's regime there, that of the
 switched iterate.
 """
 function _located!(l::TrialLane, x, past)
-    sl = l.location.locator
+    w = l.location
+    sl = w.locator
+    if sl.hi[1] - sl.lo[1] > w.fine &&
+            _several_switched(l.node.locate, l.masks, l.start.regime, (w.switched_mid, w.switched, past))
+        w.margin && Threads.atomic_add!(LOCATE_STATS[3], 1)
+        w.close, w.margin = true, false
+        locator_tighten!(sl, w.fine)
+        return _next_location!(l)
+    end
+    w.margin && Threads.atomic_add!(LOCATE_STATS[4], 1)
     hi, regime = _changed(l, past) ? (x, past) : (sl.hi[1], l.location.switched)
     Threads.atomic_add!(LOCATE_STATS[1], 1)
     # The error just before the switch is verified before the event pair

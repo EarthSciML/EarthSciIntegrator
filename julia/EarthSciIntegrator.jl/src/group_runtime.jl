@@ -1444,7 +1444,7 @@ function _shift_failure(err::RunFailure, shift)
     path = String(only(m.captures))
     shifted = _shift_path(path, shift)
     shifted === path && return err
-    return RunFailure(err.retcode, replace(err.msg, "($path)" => "($shifted)"; count = 1))
+    return RunFailure(err.retcode, replace(err.msg, "($path)" => "($shifted)"; count = 1), err.fixed_step)
 end
 
 """Group `γ`'s substeps under its limits (spec/methods.md §18.2)."""
@@ -1555,6 +1555,35 @@ locate_stats() = (LOCATE_STATS[1][], LOCATE_STATS[2][], LOCATE_STATS[3][])
 """The runs past a located switch (D303): [`LOCATE_STATS`](@ref)'s fourth count."""
 located_margins() = LOCATE_STATS[4][]
 
+# Whether the location between the regime `ra` and any of `at` has more than one
+# threshold to tell apart: more than one element of the located observeds
+# differs, bit for bit, or, where one does, more than one of its switching
+# functions has changed sign there (a regime with several values, which can
+# pass over one of them).
+function _several_switched(loc, masks, ra, at)
+    one = nothing
+    for k in eachindex(loc.located)
+        any(r -> _differ(masks[k], ra[k], r[k]), at) || continue
+        for e in _locate_elements(masks[k], ra[k])
+            any(r -> reinterpret(UInt64, r[k][e]) != reinterpret(UInt64, ra[k][e]), at) || continue
+            one === nothing || return true
+            one = (k, e)
+        end
+    end
+    one === nothing && return false
+    k, e = one
+    side(x) = Int(x > 0) - Int(x < 0)
+    n = 0
+    for (j, of) in enumerate(loc.of)
+        of == k || continue
+        j += length(loc.located)
+        crossed(i) = any(r -> side(r[j][i]) != side(ra[j][i]), at)
+        elements = _locate_elements(masks[j], ra[j])
+        n += length(ra[j]) == length(ra[k]) ? e in elements && crossed(e) : any(crossed, elements)
+    end
+    return n > 1
+end
+
 """
     SwitchLocator(h, tol, φa, φb, monitors)
 
@@ -1579,6 +1608,8 @@ mutable struct SwitchLocator
     # A φ of the other side's sign was seen: the monitors do not predict
     # this switch, and the rest of the iterates are splits.
     misled::Bool
+    # The next iterate is the location tolerance itself.
+    at_start::Bool
 end
 
 # A size's φ where usable (`nothing` where not), and whether it has the
@@ -1592,7 +1623,17 @@ end
 function SwitchLocator(h, tol, φa, φb, monitors::Bool)
     lo = (0.0, monitors ? first(_locator_usable(φa, false)) : nothing)
     hi = (Float64(h), monitors ? first(_locator_usable(φb, true)) : nothing)
-    return SwitchLocator(Float64(tol), monitors, lo, hi, Any[nothing, nothing], [Float64(h)], false)
+    return SwitchLocator(Float64(tol), monitors, lo, hi, Any[nothing, nothing], [Float64(h)], false, !monitors)
+end
+
+"""
+Goes on to a smaller location tolerance. While no size is known not to
+switch, the next iterate is that tolerance: a switch at the trial's start.
+"""
+function locator_tighten!(l::SwitchLocator, tol)
+    l.tol = tol
+    l.at_start = l.lo[1] == 0
+    return l
 end
 
 """The iterates a `SwitchLocator` has taken."""
@@ -1606,7 +1647,7 @@ function locator_next(l::SwitchLocator)
     lo, hi, tol = l.lo[1], l.hi[1], l.tol
     n = locator_iterates(l)
     (hi - lo <= tol || n >= 200) && return nothing
-    x = if !l.monitors && n == 0
+    x = if l.at_start
         tol  # a switch at the trial's start
     elseif !l.monitors && n == 1 && lo > 0
         hi - tol  # a switch at the trial's end
@@ -1666,6 +1707,7 @@ function locator_update!(l::SwitchLocator, x, switched::Bool, φ)
     stale[2] === nothing || (l.before[side] = stale)
     switched ? (l.hi = p) : (l.lo = p)
     push!(l.widths, l.hi[1] - l.lo[1])
+    l.at_start = false
     return l
 end
 
@@ -1849,6 +1891,12 @@ function locate_monitors(l::GroupLocate, masks, changed, a, b)
         end
     end
     return out
+end
+
+# Endpoint first, then midpoint-only crossings. Both signs come from a,
+# so union! on the full tuples deduplicates by monitor and element.
+function locate_monitors(l::GroupLocate, masks, changed, a, b, middle)
+    return union!(locate_monitors(l, masks, changed, a, b), locate_monitors(l, masks, changed, a, middle))
 end
 
 """`φ` of spec/methods.md §18.6: the smallest monitor at a state, `+∞` without monitors, NaN where one is NaN."""
