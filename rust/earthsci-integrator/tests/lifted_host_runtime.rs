@@ -616,8 +616,7 @@ fn a_host_that_starts_from_data_has_the_bits_of_the_written_form() {
         .join("../../tests/conformance/toys/data/data_decay/scale.nc")
         .canonicalize()
         .unwrap();
-    let (nx, ny, nlev) = (3, 2, 3);
-    let mut doc = host(nx, ny);
+    let mut doc = host(3, 2);
     doc["domain"] = json!({"temporal": {"reference_time": "2016-01-01T00:00:00Z"}});
     doc["data_sources"] = json!({"Scale": {
         "kind": "static",
