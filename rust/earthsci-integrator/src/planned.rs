@@ -809,6 +809,44 @@ struct ScopedSet {
     set: ForcingSet,
 }
 
+/// Entries searched from where the last search ended: at the entry it found,
+/// then the one after it, then all of them, the most recent first. The lanes
+/// of a shared call ask for their columns in order, so a call of many columns
+/// finds each in one or two comparisons.
+struct InOrder<E> {
+    entries: Vec<E>,
+    at: std::cell::Cell<usize>,
+}
+
+impl<E> Default for InOrder<E> {
+    fn default() -> Self {
+        Self {
+            entries: Vec::new(),
+            at: std::cell::Cell::new(0),
+        }
+    }
+}
+
+impl<E> InOrder<E> {
+    fn find(&self, wanted: impl Fn(&E) -> bool) -> Option<&E> {
+        let n = self.entries.len();
+        let last = self.at.get();
+        let next = if last + 1 < n { last + 1 } else { 0 };
+        let i = [last, next]
+            .into_iter()
+            .find(|&i| self.entries.get(i).is_some_and(&wanted))
+            .or_else(|| self.entries.iter().rposition(&wanted))?;
+        self.at.set(i);
+        Some(&self.entries[i])
+    }
+
+    /// Adds `new`; the next search starts at the last of them.
+    fn push(&mut self, new: impl IntoIterator<Item = E>) {
+        self.entries.extend(new);
+        self.at.set(self.entries.len().saturating_sub(1));
+    }
+}
+
 /// The parameter scopes live on a thread: each parameter vector's address,
 /// length and id. And the forcing sets each array inputs last took under
 /// them on this thread, by its reader index, the most recent last: a copy
@@ -816,9 +854,9 @@ struct ScopedSet {
 /// hit takes no lock.
 #[derive(Default)]
 struct ParamScopes {
-    live: Vec<LiveParams>,
+    live: InOrder<LiveParams>,
     bound: HashMap<(usize, usize), BoundParams>,
-    sets: Vec<Vec<ScopedSet>>,
+    sets: Vec<InOrder<ScopedSet>>,
     /// Idle binding buffers for scopes without array parameters, by scope id.
     copies: Vec<(u64, Vec<f64>)>,
 }
@@ -833,7 +871,7 @@ const SCOPED_SETS: usize = 4;
 /// the columns of a chunk through a node one after another, each with a
 /// scope, and none may evict what another computed.
 fn columns_open() -> usize {
-    PARAMS.with(|c| c.borrow().live.len()).max(1)
+    PARAMS.with(|c| c.borrow().live.entries.len()).max(1)
 }
 
 thread_local! {
@@ -1203,7 +1241,7 @@ impl<'p> ParamScope<'p> {
         pushed: Vec<LiveParams>,
         #[cfg(debug_assertions)] origin: Option<Arc<std::sync::atomic::AtomicBool>>,
     ) -> ParamScope<'p> {
-        PARAMS.with(|c| c.borrow_mut().live.extend_from_slice(&pushed));
+        PARAMS.with(|c| c.borrow_mut().live.push(pushed.iter().cloned()));
         ParamScope {
             pushed,
             #[cfg(debug_assertions)]
@@ -1214,7 +1252,7 @@ impl<'p> ParamScope<'p> {
 
     /// The calling thread's live scopes.
     pub(crate) fn context() -> ParamContext {
-        ParamContext(PARAMS.with(|c| c.borrow().live.clone()))
+        ParamContext(PARAMS.with(|c| c.borrow().live.entries.clone()))
     }
 
     pub(crate) fn has_binding_buffers(p: &[f64]) -> bool {
@@ -1251,13 +1289,14 @@ impl Drop for ParamScope<'_> {
         PARAMS.with(|c| {
             let mut c = c.borrow_mut();
             for e in self.pushed.iter().rev() {
-                if let Some(i) = c.live.iter().rposition(|x| x == e) {
-                    c.live.remove(i);
+                if let Some(i) = c.live.entries.iter().rposition(|x| x == e) {
+                    c.live.entries.remove(i);
                 }
             }
             let ParamScopes {
                 live, copies, sets, ..
             } = &mut *c;
+            let live = &live.entries;
             copies.retain(|(id, _)| live.iter().any(|e| e.id == *id));
             if live.is_empty() {
                 sets.clear();
@@ -1269,7 +1308,7 @@ impl Drop for ParamScope<'_> {
 /// The live parameter scope of `p` on this thread, if any.
 fn live_params<'a>(c: &'a ParamScopes, p: &[f64]) -> Option<&'a LiveParams> {
     let at = (p.as_ptr() as usize, p.len());
-    let e = c.live.iter().rev().find(|e| e.at == at)?;
+    let e = c.live.find(|e| e.at == at)?;
     #[cfg(debug_assertions)]
     debug_assert!(
         e.origin.load(std::sync::atomic::Ordering::Acquire),
@@ -1393,7 +1432,7 @@ impl Drop for BoundParamBuffer {
                     .lock()
                     .expect("parameter buffers")
                     .push(values),
-                BindingPool::Local(id) if c.live.iter().any(|e| e.id == *id) => {
+                BindingPool::Local(id) if c.live.find(|e| e.id == *id).is_some() => {
                     c.copies.push((*id, values));
                 }
                 BindingPool::Local(_) => {}
@@ -2069,7 +2108,7 @@ impl ArrayInputs {
         if changed {
             return None;
         }
-        c.live.iter().rev().find(|e| e.id == bound.source)
+        c.live.find(|e| e.id == bound.source)
     }
 
     /// The forcing set: under a parameter scope of `p` the set built first
@@ -2097,9 +2136,7 @@ impl ArrayInputs {
             let c = c.borrow();
             let live = self.scope_of(&c, p)?;
             let hit = c.sets.get(self.reader).and_then(|kept| {
-                kept.iter()
-                    .rev()
-                    .find(|e| (e.inputs, e.params, e.forcing, e.arrays) == key(live.id))
+                kept.find(|e| (e.inputs, e.params, e.forcing, e.arrays) == key(live.id))
                     .map(|e| e.set.clone())
             });
             Some(match hit {
@@ -2126,24 +2163,24 @@ impl ArrayInputs {
         };
         PARAMS.with(|c| {
             let mut c = c.borrow_mut();
-            if c.live.is_empty() {
+            if c.live.entries.is_empty() {
                 return;
             }
             if c.sets.len() <= self.reader {
-                c.sets.resize_with(self.reader + 1, Vec::new);
+                c.sets.resize_with(self.reader + 1, Default::default);
             }
-            let sets = SCOPED_SETS * c.live.len().max(1);
+            let sets = SCOPED_SETS * c.live.entries.len().max(1);
             let kept = &mut c.sets[self.reader];
-            if kept.len() >= sets {
-                kept.remove(0);
+            if kept.entries.len() >= sets {
+                kept.entries.remove(0);
             }
-            kept.push(ScopedSet {
+            kept.push([ScopedSet {
                 inputs: self.id,
                 params,
                 forcing: forcing.id(),
                 arrays,
                 set: set.clone(),
-            });
+            }]);
         });
         Ok(set)
     }
@@ -11487,6 +11524,34 @@ mod tests {
     }
 
     #[test]
+    fn entries_are_found_in_order_and_out_of_it() {
+        let mut list = InOrder::default();
+        assert_eq!(list.find(|_: &i32| true), None);
+        list.push(0..64);
+        let compared = std::cell::Cell::new(0);
+        let find = |list: &InOrder<i32>, k| {
+            compared.set(0);
+            list.find(|&e| {
+                compared.set(compared.get() + 1);
+                e == k
+            })
+            .copied()
+        };
+        // Every column twice, round after round.
+        for k in (0..3).flat_map(|_| 0..64).flat_map(|k| [k, k]) {
+            assert_eq!(find(&list, k), Some(k));
+            assert!(compared.get() <= 2);
+        }
+        for k in [7, 50, 3, 64] {
+            assert_eq!(find(&list, k), (k < 64).then_some(k));
+        }
+        // After removals the place kept may be past the end.
+        assert_eq!(find(&list, 63), Some(63));
+        list.entries.truncate(2);
+        assert_eq!(find(&list, 1), Some(1));
+    }
+
+    #[test]
     fn scoped_forcing_sets_reuse_invalidate_and_clear() {
         let prog = array_forcing_program(true);
         let timeline = ForcingTimeline::empty(0.0);
@@ -11517,7 +11582,7 @@ mod tests {
             assert_eq!(switched.buffer(0), [3.0, 4.0]);
             PARAMS.with(|c| {
                 let c = c.borrow();
-                let cached = c.sets[inputs.reader].last().unwrap();
+                let cached = c.sets[inputs.reader].entries.last().unwrap();
                 assert_eq!(cached.set.epoch(), switched.epoch());
             });
         }
@@ -13122,7 +13187,7 @@ mod bound_params {
         drop(scope);
         PARAMS.with(|c| {
             let c = c.borrow();
-            assert!(c.live.is_empty() && c.copies.is_empty());
+            assert!(c.live.entries.is_empty() && c.copies.is_empty());
         });
         assert_eq!(BoundParamBuffer::new(&p, [1].into_iter()).as_slice(), p);
         assert!(BoundParamBuffer::new(&p, [].into_iter())
